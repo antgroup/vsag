@@ -155,6 +155,56 @@ AttributeBucketInvertedDataCell::Insert(const AttributeSet& attr_set,
     }
 }
 
+void
+AttributeBucketInvertedDataCell::Append(const AttributeSet& attributes,
+                                        InnerIdType id,
+                                        const std::function<void()>& publish) {
+    std::lock_guard lock(global_mutex_);
+    struct Field {
+        const std::string* name;
+        AttrValueType type;
+        bool created;
+    };
+    std::vector<Field> touched;
+    touched.reserve(attributes.attrs_.size());
+    try {
+        for (const auto* attr : attributes.attrs_) {
+            const auto& name = attr->name_;
+            const auto type = attr->GetValueType();
+            auto iter = field_2_value_map_.find(name);
+            const bool created = iter == field_2_value_map_.end();
+            if (created) {
+                auto map = std::make_shared<AttrValueMap>(allocator_, bitset_type_);
+                iter = field_2_value_map_.emplace(name, std::move(map)).first;
+            } else if (field_type_map_.GetTypeOfField(name) != type) {
+                throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                    "Attribute field type mismatch: " + name);
+            }
+            touched.push_back({&name, type, created});
+            if (created) {
+                field_type_map_.SetTypeOfField(name, type);
+            }
+            insert_by_type(iter.value(), attr, id, 0);
+        }
+        publish();
+    } catch (...) {
+        // An attribute may have written only some values. Clear the private ID
+        // without invoking user attribute methods again during exception handling.
+        while (!touched.empty()) {
+            const auto& entry = touched.back();
+            if (entry.created) {
+                field_type_map_.RemoveField(*entry.name);
+                field_2_value_map_.erase(*entry.name);
+            } else {
+                auto field = field_2_value_map_.find(*entry.name);
+                erase_by_type(field.value(), entry.type, id, 0);
+            }
+            touched.pop_back();
+        }
+        throw;
+    }
+}
+
 std::vector<const MultiBitsetManager*>
 AttributeBucketInvertedDataCell::GetBitsetsByAttr(const Attribute& attr) {
     std::shared_lock lock(this->global_mutex_);

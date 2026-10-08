@@ -40,10 +40,16 @@ public:
     void
     Insert(T value, InnerIdType inner_id, BucketIdType bucket_id = 0) {
         auto& map = this->get_map_by_type<T>();
-        if (map.find(value) == map.end()) {
-            map[value] = new MultiBitsetManager(allocator_, 1, this->bitset_type_);
+        auto iter = map.find(value);
+        if (iter != map.end()) {
+            iter->second->InsertValue(bucket_id, inner_id, true);
+            return;
         }
-        map[value]->InsertValue(bucket_id, inner_id, true);
+        // Finish the first posting before making this manager visible to readers or rollback.
+        auto manager = std::make_unique<MultiBitsetManager>(allocator_, 1, this->bitset_type_);
+        manager->InsertValue(bucket_id, inner_id, true);
+        auto& slot = map[value];
+        slot = manager.release();
     }
 
     template <class T>

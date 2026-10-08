@@ -135,6 +135,11 @@ public:
     }
 
     void
+    SerializePrefix(StreamWriter& writer, uint64_t size) const {
+        io_->SerializePrefix(writer, size);
+    }
+
+    void
     Deserialize(LvalueOrRvalue<StreamReader> reader) {
         io_->Deserialize(reader);
     }
