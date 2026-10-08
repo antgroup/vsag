@@ -7,17 +7,19 @@ languages: cpp, python
 
 # BruteForce
 
-BruteForce 是 VSAG 面向稠密单向量检索的精确扁平索引。查询时它不经过任何图路由或分桶裁剪，直接对所有存活向量执行全量距离计算，常用于生成 100% 召回的评测真值（Ground Truth）或承载免调参的小规模集合。
+BruteForce 是 VSAG 面向稠密和稀疏单向量检索的精确扁平索引。查询时它不经过任何图路由或分桶裁剪，直接对所有存活向量执行全量距离计算，常用于生成 100% 召回的评测真值（Ground Truth）或承载免调参的小规模集合。
 
 | 能力项 | 取值 |
 | --- | --- |
 | 工厂名称 | `"brute_force"` |
 | 层级 / 状态 | Tier 2 — 专用索引 |
-| 支持的 `dtype` | `float32`、`float16`、`bfloat16` |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16`、`sparse` |
 | 支持的 `metric_type` | `l2`、`ip`、`cosine` |
 | 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq` |
 | 支持的操作 | `Build`、`Train`、`Add`、`Remove`（`MARK_REMOVE` 与 `FORCE_REMOVE`）、`UpdateVector`、`UpdateAttribute`、`UpdateExtraInfo`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone` |
 | 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（`pyvsag` 中为 `save` / `load`） |
+
+使用 `dtype: "sparse"` 时，指定 `metric_type: "ip"` 并通过 `Dataset::SparseVectors` 传入 FP32 权重。索引保存原始词项和权重，返回距离 `1 - inner_product`。`dim` 表示每条向量的最大非零项数。单个和批量 ID 距离查询均需使用稀疏数据集。稀疏索引仅支持标记删除，不支持更新向量或导出稠密向量。稀疏 BruteForce 的 `base_io_type` 仅支持 `memory_io` 和 `block_memory_io`，以确保克隆和重新加载的索引拥有独立存储。
 
 ## 适用场景与选型边界
 

@@ -225,7 +225,7 @@ export const INDEX_SPECS = [
             {
                 file: 'src/algorithm/bruteforce/bruteforce.cpp',
                 fn: 'BruteForce::CheckAndMappingExternalParam',
-                after: 'build_default_brute_force_param(external_param, false)',
+                after: 'build_default_brute_force_param(external_param, false, is_sparse)',
                 mode: 'dispatch'
             }
         ],
@@ -249,7 +249,7 @@ export const INDEX_SPECS = [
                 file: 'src/algorithm/bruteforce/bruteforce.cpp',
                 fn: 'BruteForce::CheckAndMappingExternalParam',
                 after: 'if (is_warp)',
-                before: 'build_default_brute_force_param(external_param, false)',
+                before: 'build_default_brute_force_param(external_param, false, is_sparse)',
                 mode: 'dispatch'
             }
         ],

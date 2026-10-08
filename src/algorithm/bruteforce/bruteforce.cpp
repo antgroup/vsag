@@ -15,6 +15,7 @@
 #include "bruteforce.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -86,11 +87,19 @@ require_bool_or_string_member(const JsonType& json, const std::string& key) {
 
 BruteForce::BruteForce(const BruteForceParameterPtr& param, const IndexCommonParam& common_param)
     : InnerIndexInterface(param, common_param) {
-    inner_codes_ = FlattenInterface::MakeInstance(param->base_codes_param, common_param);
     is_multi_vector_ = (param->base_codes_param->name == MULTI_VECTOR_DATA_CELL);
+    is_sparse_vector_ = (param->base_codes_param->name == SPARSE_VECTOR_DATA_CELL);
+    if (is_sparse_vector_) {
+        const auto& base_io_type = param->base_codes_param->io_parameter->GetTypeName();
+        // Fork and streaming load reuse the creation parameters, including any file path.
+        const bool in_memory = base_io_type == IO_TYPE_VALUE_MEMORY_IO or
+                               base_io_type == IO_TYPE_VALUE_BLOCK_MEMORY_IO;
+        CHECK_ARGUMENT(in_memory, "sparse BruteForce requires memory_io or block_memory_io");
+    }
+    inner_codes_ = FlattenInterface::MakeInstance(param->base_codes_param, common_param);
     this->resize_increase_count_bit_ = param->resize_increase_count_bit;
     this->use_attribute_filter_ = param->use_attribute_filter;
-    this->has_raw_vector_ = !is_multi_vector_;
+    this->has_raw_vector_ = !is_multi_vector_ && !is_sparse_vector_;
 }
 
 uint64_t
@@ -99,6 +108,11 @@ BruteForce::EstimateMemory(uint64_t num_elements) const {
         uint64_t avg_vectors_per_doc = 10;
         return num_elements * (avg_vectors_per_doc * this->dim_ * sizeof(float) +
                                sizeof(LabelType) * 2 + sizeof(InnerIdType) + sizeof(uint32_t) * 2);
+    }
+    if (is_sparse_vector_) {
+        return num_elements *
+               (sizeof(uint32_t) + this->dim_ * (sizeof(uint32_t) + sizeof(float)) +
+                sizeof(uint64_t) + sizeof(uint32_t) + sizeof(LabelType) * 2 + sizeof(InnerIdType));
     }
     return num_elements *
            (this->dim_ * sizeof(float) + sizeof(LabelType) * 2 + sizeof(InnerIdType));
@@ -322,20 +336,37 @@ BruteForce::Add(const DatasetPtr& data) {
     }
 
     std::vector<int64_t> failed_ids;
-    auto base_dim = data->GetDim();
-    CHECK_ARGUMENT(base_dim == dim_,
-                   fmt::format("base.dim({}) must be equal to index.dim({})", base_dim, dim_));
     const auto total = data->GetNumElements();
     CHECK_ARGUMENT(total >= 0, "base count must be non-negative");
-    void* vectors = nullptr;
+    const void* first = nullptr;
     uint64_t row_bytes = 0;
-    get_vectors(data_type_, dim_, data, &vectors, &row_bytes);
-    CHECK_ARGUMENT(vectors != nullptr, "base.float_vector is nullptr");
+    if (is_sparse_vector_) {
+        const bool has_labels = total == 0 || data->GetIds() != nullptr;
+        CHECK_ARGUMENT(has_labels, "sparse base requires IDs");
+        const auto* sparse = data->GetSparseVectors();
+        CHECK_ARGUMENT(sparse != nullptr, "base.sparse_vectors is nullptr");
+        first = sparse;
+        row_bytes = sizeof(SparseVector);
+    } else {
+        const auto base_dim = data->GetDim();
+        CHECK_ARGUMENT(base_dim == dim_,
+                       fmt::format("base.dim({}) must be equal to index.dim({})", base_dim, dim_));
+        void* vectors = nullptr;
+        get_vectors(data_type_, dim_, data, &vectors, &row_bytes);
+        CHECK_ARGUMENT(vectors != nullptr, "base.float_vector is nullptr");
+        first = vectors;
+    }
     const bool valid_extent =
         static_cast<uint64_t>(total) <=
         static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) / row_bytes;
     CHECK_ARGUMENT(valid_extent, "base vectors size overflows");
-    const auto* first_row = static_cast<const uint8_t*>(vectors);
+    const auto* first_row = static_cast<const uint8_t*>(first);
+    if (is_sparse_vector_) {
+        const auto* vectors = data->GetSparseVectors();
+        for (int64_t i = 0; i < data->GetNumElements(); ++i) {
+            this->validate_sparse_vector(vectors[i], "base vector");
+        }
+    }
 
     {
         std::lock_guard lock(this->add_mutex_);
@@ -344,10 +375,32 @@ BruteForce::Add(const DatasetPtr& data) {
         }
     }
 
-    auto add_func = [&](const void* data,
+    auto add_func = [&](const void* vector,
                         const int64_t label,
                         const AttributeSet* attr,
                         const char* extra_info) -> std::optional<int64_t> {
+        if (this->is_sparse_vector_) {
+            // A sparse row can still fail to allocate during encoding or payload growth.
+            // Keep this slot private until its location is readable, even with queued writers.
+            std::scoped_lock add_lock(this->label_lookup_mutex_, this->add_mutex_);
+            if (this->label_table_->CheckLabel(label)) {
+                return label;
+            }
+            const auto inner_id = this->total_count_.load();
+            this->resize(inner_id + 1);
+            std::unique_lock global_lock(this->global_mutex_);
+            this->label_table_->Reserve(this->max_capacity_.load());
+            this->add_one(vector, inner_id);
+            if (this->extra_infos_ != nullptr) {
+                this->extra_infos_->InsertExtraInfo(extra_info, inner_id);
+            }
+            if (this->use_attribute_filter_ && attr != nullptr) {
+                this->attr_filter_index_->Insert(*attr, inner_id);
+            }
+            this->label_table_->Insert(inner_id, label);
+            ++this->total_count_;
+            return std::nullopt;
+        }
         auto slot = this->claim_slot(label, attr);
         if (not slot.has_value()) {
             return label;
@@ -356,7 +409,7 @@ BruteForce::Add(const DatasetPtr& data) {
             std::lock_guard lock(this->add_mutex_);
             this->extra_infos_->InsertExtraInfo(extra_info, slot.value());
         }
-        this->add_one(data, slot.value());
+        this->add_one(vector, slot.value());
         return std::nullopt;
     };
 
@@ -420,11 +473,11 @@ BruteForce::Add(const DatasetPtr& data) {
 
 uint32_t
 BruteForce::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
-    if (is_multi_vector_ && mode != RemoveMode::MARK_REMOVE) {
+    if ((is_multi_vector_ || is_sparse_vector_) && mode != RemoveMode::MARK_REMOVE) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
-                            "multi-vector mode only supports MARK_REMOVE");
+                            "multi-vector and sparse modes only support MARK_REMOVE");
     }
-    if (not is_multi_vector_) {
+    if (not is_multi_vector_ && not is_sparse_vector_) {
         CHECK_ARGUMENT(not use_attribute_filter_,
                        "remove is not supported when use_attribute_filter is true");
     }
@@ -650,9 +703,14 @@ BruteForce::search_with_request(const SearchRequest& request,
 
     auto search_func = [&](InnerIdType start, InnerIdType end, const DistHeapPtr& cur_heap) {
         uint32_t dist_cmp_local = 0;
+        constexpr uint64_t sparse_batch_size = 64;
+        const uint64_t native_batch_size = is_sparse_vector_ ? sparse_batch_size : 1;
         std::vector<InnerIdType> custom_inner_ids;
         std::vector<int64_t> custom_labels;
         std::vector<float> custom_dists;
+        std::array<InnerIdType, sparse_batch_size> native_inner_ids;
+        std::array<float, sparse_batch_size> native_dists;
+        InnerIdType native_count = 0;
         if (use_custom_distance) {
             const uint64_t batch_capacity =
                 std::min<uint64_t>(request.distance_batch_size_, end - start);
@@ -687,6 +745,33 @@ BruteForce::search_with_request(const SearchRequest& request,
         // Worker distances are counted locally and merged once below. Keep the statistics sink for
         // legacy IO counters, but suppress only the datacell's per-call distance aggregation.
         local_query_context.track_distance_evaluations = false;
+        auto flush_native_batch = [&]() {
+            if (native_count == 0) {
+                return;
+            }
+            inner_codes_->Query(native_dists.data(),
+                                computer,
+                                native_inner_ids.data(),
+                                native_count,
+                                &local_query_context);
+            for (uint64_t j = 0; j < native_count; ++j) {
+                const float dist = native_dists[j];
+                const auto inner_id = native_inner_ids[j];
+                if (statistics != nullptr) {
+                    ++dist_cmp_local;
+                }
+                if (reasoning != nullptr) {
+                    reasoning->RecordVisit(inner_id, dist, 0);
+                }
+                if (is_range and dist > radius) {
+                    continue;
+                }
+                if (is_range || not request.threshold_.has_value() || std::isfinite(dist)) {
+                    cur_heap->Push(dist, inner_id);
+                }
+            }
+            native_count = 0;
+        };
         for (InnerIdType i = start; i < end; ++i) {
             if (attr_filter != nullptr and not attr_filter->CheckValid(i)) {
                 if (reasoning != nullptr) {
@@ -702,19 +787,9 @@ BruteForce::search_with_request(const SearchRequest& request,
                         flush_custom_batch();
                     }
                 } else {
-                    float dist = 0.0F;
-                    inner_codes_->Query(&dist, computer, &i, 1, &local_query_context);
-                    if (statistics != nullptr) {
-                        ++dist_cmp_local;
-                    }
-                    if (reasoning != nullptr) {
-                        reasoning->RecordVisit(i, dist, 0);  // [reasoning]
-                    }
-                    if (is_range and dist > radius) {
-                        continue;
-                    }
-                    if (is_range or not request.threshold_.has_value() or std::isfinite(dist)) {
-                        cur_heap->Push(dist, i);
+                    native_inner_ids[native_count++] = i;
+                    if (native_count == native_batch_size) {
+                        flush_native_batch();
                     }
                 }
             } else {
@@ -724,6 +799,7 @@ BruteForce::search_with_request(const SearchRequest& request,
             }
         }
         flush_custom_batch();
+        flush_native_batch();
         if (statistics != nullptr) {
             dist_cmp.fetch_add(dist_cmp_local, std::memory_order_relaxed);
             statistics->AddDistance(
@@ -843,9 +919,16 @@ BruteForce::make_search_computer(const DatasetPtr& query) const {
         }
         return this->inner_codes_->FactoryComputer(input.fp32);
     }
-    const auto* vectors = this->get_data(query);
-    CHECK_ARGUMENT(vectors != nullptr, "query.float_vector is nullptr");
-    return this->inner_codes_->FactoryComputer(vectors);
+    if (is_sparse_vector_) {
+        CHECK_ARGUMENT(query->GetNumElements() == 1, "sparse search expects one query");
+        const auto* vectors = query->GetSparseVectors();
+        CHECK_ARGUMENT(vectors != nullptr, "query.sparse_vectors is nullptr");
+        this->validate_sparse_vector(vectors[0], "query vector");
+        return this->inner_codes_->FactoryComputer(vectors);
+    }
+    const auto* vector = this->get_data(query);
+    CHECK_ARGUMENT(vector != nullptr, "query.float_vector is nullptr");
+    return this->inner_codes_->FactoryComputer(vector);
 }
 
 float
@@ -854,12 +937,12 @@ BruteForce::CalcDistanceById(const DatasetPtr& query,
                              bool calculate_precise_distance) const {
     const bool half =
         data_type_ == DataTypes::DATA_TYPE_FP16 || data_type_ == DataTypes::DATA_TYPE_BF16;
-    if (!is_multi_vector_ && !half) {
+    if (!is_multi_vector_ && !half && !is_sparse_vector_) {
         return InnerIndexInterface::CalcDistanceById(query, id, calculate_precise_distance);
     }
     CHECK_ARGUMENT(query != nullptr, "distance query must not be null");
     CHECK_ARGUMENT(query->GetNumElements() == 1, "single-ID distance requires one query");
-    if (!is_multi_vector_) {
+    if (!is_multi_vector_ && !is_sparse_vector_) {
         CHECK_ARGUMENT(query->GetDim() == dim_, "distance query dimension mismatch");
     }
     auto computer = this->make_search_computer(query);
@@ -899,6 +982,31 @@ BruteForce::CalcDistanceById(const float* vector,
 }
 
 void
+BruteForce::serialize_labels(StreamWriter& writer) const {
+    label_table_->Serialize(writer);
+    if (is_sparse_vector_) {
+        StreamWriter::WriteVector(writer, label_table_->GetAllDeletedIds(allocator_));
+    }
+}
+
+void
+BruteForce::deserialize_labels(StreamReader& reader, const JsonType& basic_info) {
+    label_table_->Deserialize(reader);
+    if (is_sparse_vector_ && basic_info.Contains("sparse_deletion_mask") &&
+        basic_info["sparse_deletion_mask"].GetBool()) {
+        uint64_t count = 0;
+        StreamReader::ReadObj(reader, count);
+        const uint64_t total = total_count_.load();
+        CHECK_ARGUMENT(count <= total, "invalid sparse deletion count");
+        Vector<InnerIdType> removed(count, allocator_);
+        if (count != 0) {
+            reader.Read(reinterpret_cast<char*>(removed.data()), count * sizeof(InnerIdType));
+        }
+        label_table_->RestoreDeletedIds(removed, total);
+    }
+}
+
+void
 BruteForce::Serialize(StreamWriter& writer) const {
     if (this->use_attribute_filter_ and this->attr_filter_index_ != nullptr) {
         this->attr_filter_index_->Serialize(writer);
@@ -907,7 +1015,7 @@ BruteForce::Serialize(StreamWriter& writer) const {
         this->extra_infos_->Serialize(writer);
     }
     this->inner_codes_->Serialize(writer);
-    this->label_table_->Serialize(writer);
+    this->serialize_labels(writer);
 
     // serialize footer (introduced since v0.15)
     JsonType basic_info;
@@ -918,6 +1026,10 @@ BruteForce::Serialize(StreamWriter& writer) const {
     basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
     basic_info["total_count"].SetUint64(total_count_.load());
     basic_info["is_multi_vector"].SetBool(is_multi_vector_);
+    basic_info["is_sparse_vector"].SetBool(is_sparse_vector_);
+    if (is_sparse_vector_) {
+        basic_info["sparse_deletion_mask"].SetBool(true);
+    }
     basic_info["extra_info_size"].SetUint64(this->extra_info_size_);
     basic_info["has_extra_info"].SetBool(this->extra_info_size_ > 0 and
                                          this->extra_infos_ != nullptr);
@@ -937,6 +1049,11 @@ BruteForce::collect_streaming_header() const {
     basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
     basic_info["total_count"].SetUint64(total_count_.load());
     basic_info["is_multi_vector"].SetBool(is_multi_vector_);
+    basic_info["is_sparse_vector"].SetBool(is_sparse_vector_);
+    if (is_sparse_vector_) {
+        basic_info["sparse_deletion_mask"].SetBool(true);
+        basic_info["extra_info_size"].SetUint64(this->extra_info_size_);
+    }
     basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
     metadata->Set("basic_info", basic_info);
 
@@ -958,6 +1075,13 @@ BruteForce::collect_streaming_header() const {
                                  label_table_tag,
                                  StreamSerializationBlockCurrentVersion(label_table_tag),
                                  StreamSerializationTagCritical(label_table_tag));
+    if (is_sparse_vector_ && this->extra_info_size_ > 0) {
+        const auto tag = static_cast<uint32_t>(StreamSerializationTag::EXTRA_INFO);
+        AppendStreamingManifestBlock(manifest,
+                                     tag,
+                                     StreamSerializationBlockCurrentVersion(tag),
+                                     StreamSerializationTagCritical(tag));
+    }
     metadata->Set("block_manifest", manifest);
     metadata->SetEmptyIndex(this->GetNumElements() == 0);
     return metadata;
@@ -984,7 +1108,15 @@ BruteForce::serialize_streaming_body(StreamWriter& writer) const {
         writer,
         label_table_tag,
         StreamSerializationTagCritical(label_table_tag),
-        [this](StreamWriter& block_writer) { this->label_table_->Serialize(block_writer); });
+        [this](StreamWriter& block_writer) { this->serialize_labels(block_writer); });
+    if (is_sparse_vector_ && this->extra_info_size_ > 0) {
+        CHECK_ARGUMENT(this->extra_infos_ != nullptr, "missing sparse BruteForce extra info");
+        const auto tag = static_cast<uint32_t>(StreamSerializationTag::EXTRA_INFO);
+        WriteStreamingBlock(
+            writer, tag, StreamSerializationTagCritical(tag), [this](StreamWriter& block_writer) {
+                this->extra_infos_->Serialize(block_writer);
+            });
+    }
 }
 
 void
@@ -1105,6 +1237,10 @@ BruteForce::read_streaming_body(StreamReader& reader,
                                 const StreamingLoadPlan& plan,
                                 bool full_deserialize) {
     auto basic_info = metadata->Get("basic_info");
+    if (basic_info.Contains("is_sparse_vector")) {
+        CHECK_ARGUMENT(basic_info["is_sparse_vector"].GetBool() == is_sparse_vector_,
+                       "BruteForce sparse representation mismatch");
+    }
     if (basic_info.Contains(INDEX_PARAM)) {
         std::string index_param_string = basic_info[INDEX_PARAM].GetString();
         auto index_param = std::make_shared<BruteForceParameter>();
@@ -1126,6 +1262,13 @@ BruteForce::read_streaming_body(StreamReader& reader,
     dim_ = basic_info["dim"].GetInt();
     total_count_.store(basic_info["total_count"].GetUint64());
 
+    const auto stored_width =
+        basic_info.Contains("extra_info_size") ? basic_info["extra_info_size"].GetUint64() : 0;
+    if (is_sparse_vector_) {
+        CHECK_ARGUMENT(stored_width == this->extra_info_size_,
+                       "sparse BruteForce extra_info_size mismatch");
+    }
+    bool loaded_extra_info = false;
     bool loaded_base_codes = false;
     bool loaded_label_table = false;
     bool loaded_attribute_filter = false;
@@ -1176,10 +1319,29 @@ BruteForce::read_streaming_body(StreamReader& reader,
                 });
                 loaded_base_codes = true;
                 break;
-            case StreamSerializationTag::LABEL_TABLE:
+            case StreamSerializationTag::EXTRA_INFO:
+                if (!is_sparse_vector_) {
+                    break;
+                }
+                if (loaded_extra_info || stored_width == 0 || this->extra_infos_ == nullptr) {
+                    throw VsagException(ErrorType::INVALID_BINARY,
+                                        "unexpected sparse BruteForce extra info block");
+                }
                 ReadSeekableBlockPayload(block_reader, block_header, [this](StreamReader& block) {
-                    this->label_table_->Deserialize(block);
+                    this->extra_infos_->Deserialize(block);
                 });
+                if (this->extra_infos_->ExtraInfoSize() != stored_width ||
+                    this->extra_infos_->TotalCount() != total_count_.load()) {
+                    throw VsagException(ErrorType::INVALID_BINARY,
+                                        "invalid sparse BruteForce extra info dimensions");
+                }
+                loaded_extra_info = true;
+                break;
+            case StreamSerializationTag::LABEL_TABLE:
+                ReadSeekableBlockPayload(
+                    block_reader, block_header, [this, &basic_info](StreamReader& block) {
+                        this->deserialize_labels(block, basic_info);
+                    });
                 loaded_label_table = true;
                 break;
             default:
@@ -1199,6 +1361,9 @@ BruteForce::read_streaming_body(StreamReader& reader,
         block_reader.SkipRemaining();
     }
 
+    if (is_sparse_vector_ && stored_width > 0 && !loaded_extra_info) {
+        throw VsagException(ErrorType::READ_ERROR, "missing sparse BruteForce extra info block");
+    }
     if (not loaded_base_codes || not loaded_label_table) {
         throw VsagException(ErrorType::READ_ERROR,
                             "BruteForce streaming serialization required block is missing");
@@ -1263,9 +1428,13 @@ BruteForce::Deserialize(StreamReader& reader) {
                            "BruteForce index extra_info_size not match");
         }
 
+        if (basic_info.Contains("is_sparse_vector")) {
+            CHECK_ARGUMENT(basic_info["is_sparse_vector"].GetBool() == is_sparse_vector_,
+                           "BruteForce sparse representation mismatch");
+        }
         if (basic_info.Contains("is_multi_vector")) {
             is_multi_vector_ = basic_info["is_multi_vector"].GetBool();
-            this->has_raw_vector_ = !is_multi_vector_;
+            this->has_raw_vector_ = !is_multi_vector_ && !is_sparse_vector_;
         }
 
         if (this->use_attribute_filter_ and this->attr_filter_index_ != nullptr) {
@@ -1282,7 +1451,7 @@ BruteForce::Deserialize(StreamReader& reader) {
         }
 
         this->inner_codes_->Deserialize(buffer_reader);
-        this->label_table_->Deserialize(buffer_reader);
+        this->deserialize_labels(buffer_reader, basic_info);
     }
     delete_count_.store(label_table_->GetAllDeletedIds().size(), std::memory_order_relaxed);
     this->cal_memory_usage();
@@ -1297,7 +1466,13 @@ BruteForce::InitFeatures() {
         data_type_ == DataTypes::DATA_TYPE_FP16 or data_type_ == DataTypes::DATA_TYPE_BF16;
     const std::string_view name =
         native_half ? GetBaseQuantizerName(quantizer_name) : std::string_view(quantizer_name);
-    if (is_multi_vector_) {
+    if (is_sparse_vector_) {
+        this->index_feature_list_->SetFeatures({IndexFeature::SUPPORT_ADD_FROM_EMPTY,
+                                                IndexFeature::SUPPORT_RANGE_SEARCH,
+                                                IndexFeature::SUPPORT_CAL_DISTANCE_BY_ID,
+                                                IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID,
+                                                IndexFeature::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER});
+    } else if (is_multi_vector_) {
         if (name != QUANTIZATION_TYPE_VALUE_FP32 and name != QUANTIZATION_TYPE_VALUE_BF16) {
             this->index_feature_list_->SetFeature(IndexFeature::NEED_TRAIN);
         } else {
@@ -1363,11 +1538,13 @@ BruteForce::InitFeatures() {
         this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_KNN_SEARCH_WITH_EX_FILTER);
         this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT);
     }
-    this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_UPDATE_VECTOR_CONCURRENT);
+    if (!is_sparse_vector_) {
+        this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_UPDATE_VECTOR_CONCURRENT);
+    }
 }
 
 JsonType
-build_default_brute_force_param(const JsonType& external_param, bool warp) {
+build_default_brute_force_param(const JsonType& external_param, bool warp, bool sparse) {
     const auto base_io_type = external_param.Contains(BRUTE_FORCE_BASE_IO_TYPE)
                                   ? external_param[BRUTE_FORCE_BASE_IO_TYPE].GetString()
                                   : IO_TYPE_VALUE_BLOCK_MEMORY_IO;
@@ -1378,6 +1555,14 @@ build_default_brute_force_param(const JsonType& external_param, bool warp) {
     if (warp) {
         json[BASE_CODES_KEY].SetJson(
             MultiVectorDataCellParameter::CreateDefault(base_io_type)->ToJson());
+    } else if (sparse) {
+        auto sparse_codes =
+            FlattenDataCellParameter::CreateDefault(QUANTIZATION_TYPE_VALUE_SPARSE, base_io_type)
+                ->ToJson();
+        sparse_codes[CODES_TYPE_KEY].SetString(SPARSE_CODES);
+        json[BASE_CODES_KEY].SetJson(sparse_codes);
+        json[EXTRA_INFO_KEY][IO_PARAMS_KEY].SetJson(
+            IOParameter::CreateDefault(IO_TYPE_VALUE_BLOCK_MEMORY_IO)->ToJson());
     } else {
         const auto base_quantization_type =
             external_param.Contains(BRUTE_FORCE_BASE_QUANTIZATION_TYPE)
@@ -1421,7 +1606,7 @@ BruteForce::CheckAndMappingExternalParam(const JsonType& external_param,
                                 fmt::format("WARP not support {} datatype", DATATYPE_INT8));
         }
 
-        auto inner_json = build_default_brute_force_param(warp_external_param, true);
+        auto inner_json = build_default_brute_force_param(warp_external_param, true, false);
         for (const auto& [key, value] : warp_external_param.GetInnerJson()->items()) {
             (void)value;
             auto field = warp_external_param[key];
@@ -1449,30 +1634,47 @@ BruteForce::CheckAndMappingExternalParam(const JsonType& external_param,
                             fmt::format("BruteForce not support {} datatype", DATATYPE_INT8));
     }
 
-    auto inner_json = build_default_brute_force_param(external_param, false);
+    const bool is_sparse = common_param.data_type_ == DataTypes::DATA_TYPE_SPARSE;
+    if (is_sparse) {
+        CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_IP,
+                       "sparse BruteForce only supports inner product metric");
+    }
+
+    auto inner_json = build_default_brute_force_param(external_param, false, is_sparse);
     for (const auto& [key, value] : external_param.GetInnerJson()->items()) {
         (void)value;
         auto field = external_param[key];
         if (key == RESIZE_INCREASE_COUNT_BIT) {
             inner_json[RESIZE_INCREASE_COUNT_BIT].SetJson(field);
         } else if (key == BRUTE_FORCE_BASE_QUANTIZATION_TYPE) {
+            if (is_sparse) {
+                CHECK_ARGUMENT(
+                    field.IsString() && field.GetString() == QUANTIZATION_TYPE_VALUE_SPARSE,
+                    "sparse BruteForce only supports sparse quantization");
+            }
             inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(field);
         } else if (key == BRUTE_FORCE_BASE_IO_TYPE) {
             inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(field);
         } else if (key == BRUTE_FORCE_BASE_PQ_DIM) {
+            CHECK_ARGUMENT(!is_sparse, "base_pq_dim is not supported by sparse BruteForce");
             inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][PRODUCT_QUANTIZATION_DIM_KEY]
                 .SetJson(field);
         } else if (key == BRUTE_FORCE_BASE_FILE_PATH) {
             inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(field);
         } else if (key == BRUTE_FORCE_PRECISE_QUANTIZATION_TYPE) {
+            CHECK_ARGUMENT(!is_sparse,
+                           "precise_quantization_type is not supported by sparse BruteForce");
             inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(field);
         } else if (key == BRUTE_FORCE_PRECISE_IO_TYPE) {
+            CHECK_ARGUMENT(!is_sparse, "precise_io_type is not supported by sparse BruteForce");
             inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(field);
         } else if (key == BRUTE_FORCE_PRECISE_FILE_PATH) {
+            CHECK_ARGUMENT(!is_sparse, "precise_file_path is not supported by sparse BruteForce");
             inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(field);
         } else if (key == BRUTE_FORCE_THREAD_COUNT) {
             inner_json[BUILD_THREAD_COUNT_KEY].SetJson(field);
         } else if (key == STORE_RAW_VECTOR) {
+            CHECK_ARGUMENT(!is_sparse, "store_raw_vector is not supported by sparse BruteForce");
             inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY].SetJson(ApplyHoldMoldsToQuantizer(
                 inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY], field.GetBool()));
             inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY].SetJson(
@@ -1481,6 +1683,7 @@ BruteForce::CheckAndMappingExternalParam(const JsonType& external_param,
         } else if (key == USE_ATTRIBUTE_FILTER) {
             inner_json[USE_ATTRIBUTE_FILTER_KEY].SetJson(field);
         } else if (key == BRUTE_FORCE_USE_RESIDUAL) {
+            CHECK_ARGUMENT(!is_sparse, "use_residual is not supported by sparse BruteForce");
             inner_json[USE_REORDER_KEY].SetJson(field);
         } else {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
@@ -1542,7 +1745,18 @@ BruteForce::add_one(const void* data, InnerIdType inner_id) {
 }
 
 void
+BruteForce::validate_sparse_vector(const SparseVector& vector, std::string_view name) const {
+    CHECK_ARGUMENT(
+        vector.len_ <= static_cast<uint64_t>(dim_),
+        fmt::format("{}.len_({}) must not exceed index.dim({})", name, vector.len_, dim_));
+    const bool has_valid_data =
+        vector.len_ == 0 || (vector.ids_ != nullptr && vector.vals_ != nullptr);
+    CHECK_ARGUMENT(has_valid_data, fmt::format("{} requires term IDs and values", name));
+}
+
+void
 BruteForce::GetFloat32VectorByInnerId(InnerIdType inner_id, float* data) const {
+    CHECK_ARGUMENT(!is_sparse_vector_, "sparse BruteForce does not expose dense vectors");
     if (is_multi_vector_) {
         this->GetVectorByInnerId(inner_id, data);
         return;
@@ -1564,6 +1778,7 @@ BruteForce::GetFloat32VectorByInnerId(InnerIdType inner_id, float* data) const {
 
 void
 BruteForce::GetVectorByInnerId(InnerIdType inner_id, float* data) const {
+    CHECK_ARGUMENT(!is_sparse_vector_, "sparse BruteForce does not expose dense vectors");
     if (is_multi_vector_) {
         auto codes = inner_codes_->AcquireCodesById(inner_id);
         if (not codes) {
@@ -1587,6 +1802,7 @@ BruteForce::GetVectorByInnerId(InnerIdType inner_id, float* data) const {
 bool
 BruteForce::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
     (void)force_update;
+    CHECK_ARGUMENT(!is_sparse_vector_, "sparse BruteForce does not support UpdateVector");
     CHECK_ARGUMENT(new_base != nullptr, "new_base is nullptr");
     auto base_dim = new_base->GetDim();
     CHECK_ARGUMENT(base_dim == dim_,

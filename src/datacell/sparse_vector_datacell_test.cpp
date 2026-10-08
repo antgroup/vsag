@@ -656,6 +656,41 @@ TEST_CASE("SparseDataCell Backward Compat Deserialize", "[ut][SparseDataCell]") 
     }
 }
 
+TEST_CASE("SparseDataCell snapshots omit reserved payload bytes", "[ut][SparseDataCell]") {
+    const auto* io = GENERATE("memory_io", "block_memory_io");
+    auto param = std::make_shared<SparseVectorDataCellParameter>();
+    param->FromJson(JsonType::Parse(fmt::format(
+        R"({{"io_params":{{"type":"{}"}},"quantization_params":{{"type":"sparse"}}}})", io)));
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.metric_ = MetricType::METRIC_TYPE_IP;
+    common.dim_ = 4;
+    auto cell = FlattenInterface::MakeInstance(param, common);
+    cell->Resize(1024);
+    uint32_t term = 1;
+    float weight = 2.0F;
+    SparseVector row{1, &term, &weight};
+    cell->InsertVector(&row, 0);
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    cell->Serialize(writer);
+    // Flatten header, sentinel and version precede the cursor and the IO byte count.
+    const auto bytes = stream.str();
+    constexpr uint64_t cursor_position = 12 + 2 * sizeof(uint32_t);
+    REQUIRE(bytes.size() >= cursor_position + 2 * sizeof(uint64_t));
+    uint64_t committed = 0;
+    uint64_t stored = 0;
+    std::memcpy(&committed, bytes.data() + cursor_position, sizeof(committed));
+    std::memcpy(&stored, bytes.data() + cursor_position + sizeof(committed), sizeof(stored));
+    REQUIRE(committed == 12);
+    REQUIRE(stored == committed);
+    auto loaded = FlattenInterface::MakeInstance(param, common);
+    IOStreamReader reader(stream);
+    loaded->Deserialize(reader);
+    loaded->InsertVector(&row, 1);
+    REQUIRE(loaded->TotalCount() == 2);
+}
+
 TEST_CASE("SparseDataCell New Format Sentinel", "[ut][SparseDataCell]") {
     // Confirms the post-fix Serialize() emits the 64-bit-capable v2 layout (a
     // 0xFFFFFFFF sentinel right after the FlattenInterface header) and that the

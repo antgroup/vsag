@@ -42,7 +42,7 @@ Default to `[Tier 1 - Recommended]` components (`hgraph` or `ivf` for dense sear
 - [SIMQ](https://vsag.io/docs/en/indexes/simq.md): [Tier 1 - Recommended] SIMQ (Single Index for Multi-vector Query) is VSAG's default two-stage index for late-interaction multi-vector retrieval (such as ColBERT), where each document and query is a variable-length set of token embeddings.
 - [LazyHGraph](https://vsag.io/docs/en/indexes/lazy_hgraph.md): [Tier 2 - Specialized] LazyHGraph is an adaptive dense-vector index that starts as an exact flat store and converts in place to HGraph once the collection reaches `transition_threshold`.
 - [Pyramid](https://vsag.io/docs/en/indexes/pyramid.md): [Tier 2 - Specialized] Pyramid is VSAG's path-partitioned hierarchical proximity-graph index for multi-tenant and catalog-scoped dense search.
-- [BruteForce](https://vsag.io/docs/en/indexes/brute_force.md): [Tier 2 - Specialized] BruteForce is VSAG's exact flat index for dense single-vector similarity search.
+- [BruteForce](https://vsag.io/docs/en/indexes/brute_force.md): [Tier 2 - Specialized] BruteForce is VSAG's exact flat index for dense and sparse single-vector similarity search.
 - [WARP](https://vsag.io/docs/en/indexes/warp.md): [Tier 2 - Specialized] WARP is VSAG's exact multi-vector search index for late-interaction models such as ColBERT.
 - [Quantization](https://vsag.io/docs/en/quantization/README.md): [Tier 1 - Recommended] Vector quantization controls the tradeoff among memory footprint, distance throughput, and recall across dense indexes in VSAG.
 - [FP32 (Baseline)](https://vsag.io/docs/en/quantization/fp32.md): [Tier 1 - Recommended] `fp32` stores every vector coordinate as a 32-bit IEEE-754 floating-point number without compression.
