@@ -152,6 +152,28 @@ public:
     bool
     GetCodesById(InnerIdType id, uint8_t* codes) const override;
 
+    // Opt-in validation for restored cells with a contiguous range of populated IDs.
+    [[nodiscard]] bool
+    HasValidRecordLengths() const {
+        std::shared_lock lock(mutex_);
+        const auto count = TotalCount();
+        if (layout_.Locations().GetIOSize() / sizeof(DocLocation) < count) {
+            return false;
+        }
+        for (InnerIdType id = 0; id < count; ++id) {
+            const auto location = layout_.ReadLocation(id);
+            uint32_t terms = 0;
+            if (location.length < sizeof(terms) || location.offset % alignof(uint32_t) != 0 ||
+                !layout_.IsValidLocation(location) ||
+                !layout_.Payload().Read(
+                    location.offset, sizeof(terms), reinterpret_cast<uint8_t*>(&terms)) ||
+                typed_quantizer().GetCodeSizeByLength(terms) != location.length) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void
     Serialize(StreamWriter& writer) override;
 

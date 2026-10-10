@@ -74,6 +74,7 @@
         { "$ref": "pyramid.schema.json#/$defs/build" },
         { "$ref": "brute_force.schema.json#/$defs/build" },
         { "$ref": "warp.schema.json#/$defs/build" },
+        { "$ref": "uhg.schema.json#/$defs/build" },
         { "$ref": "sindi.schema.json#/$defs/build" }
       ]
     }
@@ -91,6 +92,7 @@
         { "$ref": "pyramid.schema.json#/$defs/index_param" },
         { "$ref": "brute_force.schema.json#/$defs/index_param" },
         { "$ref": "warp.schema.json#/$defs/index_param" },
+        { "$ref": "uhg.schema.json#/$defs/index_param" },
         { "$ref": "sindi.schema.json#/$defs/index_param" }
       ]
     }

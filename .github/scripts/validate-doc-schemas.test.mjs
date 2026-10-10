@@ -101,6 +101,29 @@ describe('docs/schemas/*.schema.json meta-validation', () => {
     });
 });
 
+describe('UHG hybrid graph parameters', () => {
+    const registry = loadSchemas();
+    const build = {
+        dtype: 'float32',
+        metric_type: 'ip',
+        dim: 128,
+        index_param: { alpha_intervals: 10, hgraph: { max_degree: 32 }, sindi: { window_size: 10000 } }
+    };
+
+    it('accepts paired guides and rejects lossy sparse storage', () => {
+        assert.deepEqual(validateBuildConfig(build, { registry }), []);
+        const invalid = { ...build, index_param: { sindi: { use_quantization: true } } };
+        assert.ok(validateBuildConfig(invalid, { indexName: 'uhg', registry }).length > 0);
+    });
+
+    it('accepts endpoint weights and rejects out-of-range weights', () => {
+        for (const alpha of [0, 1]) {
+            assert.deepEqual(validateSearchConfig({ uhg: { alpha } }, { registry }), []);
+        }
+        assert.ok(validateSearchConfig({ uhg: { alpha: 1.01 } }, { registry }).length > 0);
+    });
+});
+
 describe('valid Build JSON configurations across all VSAG indexes', () => {
     const registry = loadSchemas();
 
