@@ -15,7 +15,7 @@ HGraph 是 VSAG 面向稠密向量相似性检索的默认分层近邻图索引�
 | 层级 / 状态 | Tier 1 — 推荐默认索引 |
 | 支持的 `dtype` | `float32`、`float16`、`bfloat16`、`int8` |
 | 支持的 `metric_type` | `l2`、`ip`、`cosine` |
-| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`、`tq` |
+| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`sq4_local_shared`、`pq`、`pqfs`、`rabitq`、`saq`、`tq` |
 | 支持的操作 | `Build`、`Train`、`Add`、`UpdateId`、`UpdateVector`、`UpdateExtraInfo`、`UpdateAttribute`、`Remove`、`Merge`、`KnnSearch`、`RangeSearch`、`Tune` |
 | 持久化接口 | `SerializeStreaming` / `Index::Load`（开启 `use_mci: true` 或 `pipnn_incremental_add: true` 时除外）与 `Serialize` / `Deserialize` |
 
@@ -151,7 +151,7 @@ print(hit_ids, hit_dists)
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `base_quantization_type` | string | `"fp32"` | 图遍历基础量化器（`fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`、`tq`）；详见[量化章节](../quantization/)。 |
+| `base_quantization_type` | string | `"fp32"` | 图遍历基础量化器（`fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`sq4_local_shared`、`pq`、`pqfs`、`rabitq`、`saq`、`tq`）；详见[量化章节](../quantization/)。 |
 | `use_reorder` | bool | `false` | 额外保存高精度向量表示，对粗排候选集重新打分排序。 |
 | `precise_quantization_type` | string | `"fp32"` | `use_reorder: true` 时精排存储使用的量化类型。 |
 | `reorder_source` | string | `"precise"` | 精排数据源：`"precise"` 或 `"base"`（RaBitQ `x+y` 拆分模式自动设为 `"base"`）。 |
@@ -208,6 +208,8 @@ print(hit_ids, hit_dists)
 
 - 定长附加字节载荷通过顶层整型字段 `"extra_info_size"`（位于 `index_param` 之外）开启；详见 [Extra Info](../advanced/extra_info.md)。
 - 开启 `deduplicate_storage: true` 后，不支持 `support_force_remove`、`Merge`、`ImportCache`，也不支持对共享槽位的 ID 调用 `UpdateVector`。
+
+`sq4_local_shared` 使用同一份 SQ8 local 字节流进行 SQ4 粗排与 SQ8 local 精排，必须设置 `precise_quantization_type: "sq8_local"`、`use_reorder: true` 和 `ignore_reorder: false`。详见[共享 local SQ4/SQ8](../quantization/sq.md#共用编码的-local-sq4-粗排与-sq8-精排)。
 
 ## 搜索参数
 
