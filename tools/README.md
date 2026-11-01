@@ -9,6 +9,7 @@ nearby entry points for local development and AI coding agents.
 | `check_compatibility` | [check_compatibility/README.md](check_compatibility/README.md) | [docs/docs/en/src/tuning/runtime_integration.md](../docs/docs/en/src/tuning/runtime_integration.md#binary-compatibility-verification) | <https://vsag.io/docs/tuning/runtime_integration.html#binary-compatibility-verification> |
 | `eval_performance` | [eval/README.md](eval/README.md) | [docs/docs/en/src/tuning/autotune_and_eval.md](../docs/docs/en/src/tuning/autotune_and_eval.md#evaluation-tool) | <https://vsag.io/docs/tuning/autotune_and_eval.html#evaluation-tool> |
 | `autotune` | [autotune/README.md](autotune/README.md) | [docs/docs/en/src/tuning/autotune_and_eval.md](../docs/docs/en/src/tuning/autotune_and_eval.md#autotune) | <https://vsag.io/docs/tuning/autotune_and_eval.html#autotune> |
+| `profile_dataset` | [profile_dataset/README.md](profile_dataset/README.md) | [docs/docs/en/src/resources/profile_dataset.md](../docs/docs/en/src/resources/profile_dataset.md) | <https://vsag.io/docs/resources/profile_dataset.html> |
 
 Chinese documentation is available under `docs/docs/zh/src/tuning/` and on the Chinese website
 paths under <https://vsag.io/docs/zh/>.
