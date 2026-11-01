@@ -261,6 +261,7 @@ What to expect when you enable it:
 
 - Later `Add` calls place vectors in their nearest bucket, so bucket sizes drift as the index grows.
 - With `buckets_per_data` above `1`, only the first copy of each vector is balanced.
+- A `Build` on a trained or exported model may bring fewer vectors than buckets; each vector then gets a bucket of its own.
 - `enable_gpu_build` keeps training and the buckets of the first `Build` on the host; the device only finds nearest buckets for later `Add` calls.
 - `"gno_imi"` rejects `"balanced_kmeans"`, as it rejects `"e_means"` and `"kmedoids"`.
 - The trainer is not part of the compatibility check, so an index loads into a reader configured with another one.

@@ -151,10 +151,9 @@ IVF::Build(const DatasetPtr& base) {
     const auto nodes = base->GetNumElements();
     const auto build_begin = std::chrono::steady_clock::now();
     logger::info("[ivf_build] build starting nodes={}", nodes);
-    const bool trains_now = not this->is_trained_;
-    this->Train(base);
+    const bool trained_on_base = this->train(base);
     // TODO(LHT): duplicate
-    auto result = this->add(base, true, trains_now);
+    auto result = this->add(base, true, trained_on_base);
     if (graph_build_threshold_ > 0) {
         const auto graph_build_begin = std::chrono::steady_clock::now();
         this->build_bucket_graphs();
@@ -174,8 +173,13 @@ IVF::Build(const DatasetPtr& base) {
 
 void
 IVF::Train(const DatasetPtr& data) {
+    this->train(data);
+}
+
+bool
+IVF::train(const DatasetPtr& data) {
     if (this->is_trained_) {
-        return;
+        return false;
     }
 
     if (common_param_.data_type_ != DataTypes::DATA_TYPE_FLOAT) {
@@ -242,6 +246,8 @@ IVF::Train(const DatasetPtr& data) {
         this->reorder_codes_->Train(data->GetFloat32Vectors(), data->GetNumElements());
     }
     this->is_trained_ = true;
+    // sample_train_data hands back `data` itself when it draws no sample.
+    return train_data == data;
 }
 
 std::vector<int64_t>
