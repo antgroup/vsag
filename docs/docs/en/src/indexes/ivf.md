@@ -240,7 +240,7 @@ Plain k-means lets the data decide how large each bucket is, so skewed or duplic
 }
 ```
 
-Each training iteration assigns the sample under that size limit and then moves every centroid to the mean of its cluster, as k-means does. The assignment is an auction with one price per cluster: a vector bids for the cluster with the lowest distance plus price, and a full cluster keeps its highest bidders. Within a small tolerance the result is optimal for the current centroids and cluster sizes, so the loss does not grow between iterations. Each vector remembers its 16 cheapest clusters and a lower bound for the others, so no `n x buckets_count` distance matrix is needed. If dense data exceeds a fixed work budget, training switches to a two-level split that keeps the exact sizes.
+Each training iteration assigns the sample under that size limit and then moves every centroid to the mean of its cluster, as k-means does. The assignment is an auction with one price per cluster: a vector bids for the cluster with the lowest distance plus price, and a full cluster keeps its highest bidders. Within a small tolerance, for the distances as computed in `float32`, the result is optimal for the current centroids and cluster sizes, so the loss does not grow between iterations. Each vector remembers its 16 cheapest clusters and a lower bound for the others, so no `n x buckets_count` distance matrix is needed. If dense data exceeds a fixed work budget, training switches to a two-level split that keeps the exact sizes.
 
 | Per iteration, for `n` vectors and `k` buckets | `"kmeans"` | `"balanced_kmeans"` |
 | --- | --- | --- |
@@ -252,7 +252,7 @@ Each training iteration assigns the sample under that size limit and then moves 
 Trade-offs against `"kmeans"`, measured with [`cluster_benchmark`](../resources/cluster_benchmark.md#measured-results):
 
 - **Loss:** within 0.3% on uniform and SIFT data and lower on GloVe, but 1.2% to 4.6% higher on overlapping skewed mixtures. It is several times higher when small, far-apart groups have to share clusters.
-- **Training cost:** 1.4 to 3.8 times faster with 10 to 17 times less memory at 4096 buckets; on small skewed sets it can take about four times as long.
+- **Training cost:** 1.6 to 3.9 times faster with 10 to 17 times less memory at 4096 buckets; on small skewed sets it can take about four times as long.
 - **Search:** at the same `scan_buckets_count` a query scans fewer vectors, with about the same recall on SIFT and lower recall on GloVe. At about the same throughput, recall is equal or higher.
 
 Choose it when the largest bucket matters: skewed or duplicated data, buckets kept on disk or moved between shards, or latency that must stay predictable. On evenly spread data it builds about the same index as `"kmeans"`.
