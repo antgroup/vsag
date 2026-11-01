@@ -329,6 +329,7 @@ When comparing two indexes or quantizers:
 ## Next steps
 
 - Look up every AutoTune JSON field, status code, and report record in [AutoTune V1 CLI JSON Contract](../resources/autotune_api_v1.md).
+- Compare the IVF trainers `"kmeans"` and `"balanced_kmeans"` on cluster sizes, loss, time, and memory with [Clustering Benchmark](../resources/cluster_benchmark.md).
 - Pick baseline index families and quantizers in [Index and Quantizer Selection Guide](selection_guide.md).
 - Tune live HGraph runtime pipelines and diagnose missed neighbors in [Online Optimization and Diagnostics](diagnostics.md).
 - Configure custom allocators, thread pools, and compatibility checks in [Production Runtime Integration](runtime_integration.md).

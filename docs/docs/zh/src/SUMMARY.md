@@ -25,6 +25,7 @@
 - [索引与量化选型指南](tuning/selection_guide.md)
 - [自动调优与性能评估](tuning/autotune_and_eval.md)
   - [AutoTune V1 CLI JSON 契约](resources/autotune_api_v1.md)
+  - [聚类基准](resources/cluster_benchmark.md)
 - [在线调优与索引诊断](tuning/diagnostics.md)
 - [生产运行时与内核集成](tuning/runtime_integration.md)
 

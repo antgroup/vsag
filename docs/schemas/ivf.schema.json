@@ -48,7 +48,7 @@
         },
         "ivf_train_type": {
           "type": "string",
-          "enum": ["kmeans", "e_means", "kmedoids", "random"],
+          "enum": ["kmeans", "e_means", "kmedoids", "balanced_kmeans", "random"],
           "default": "kmeans",
           "description": "Centroid training algorithm.",
           "x-vsag-tier": 1

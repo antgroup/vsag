@@ -129,7 +129,7 @@ See `examples/cpp/103_index_hgraph.cpp` and `examples/python/103_index_hgraph.py
 
 ## Large-scale partitioned search (IVF)
 
-[IVF](../indexes/ivf.md) clusters vectors into `buckets_count` inverted lists (a common starting range is `sqrt(N)` to `4 * sqrt(N)`) using `ivf_train_type` (`"kmeans"` by default, or `"e_means"`, `"kmedoids"`, `"random"`). For hundred-million-scale corpora, setting `"partition_strategy_type": "gno_imi"` replaces single-level centroids with a two-level product partition (`first_order_buckets_count` x `second_order_buckets_count`; see `examples/cpp/108_index_gno_imi.cpp`). At query time, tune recall and throughput with `"scan_buckets_count"` (probed buckets) and `"factor"` (coarse candidate multiplier before reranking).
+[IVF](../indexes/ivf.md) clusters vectors into `buckets_count` inverted lists (a common starting range is `sqrt(N)` to `4 * sqrt(N)`) using `ivf_train_type` (`"kmeans"` by default, or `"e_means"`, `"kmedoids"`, `"balanced_kmeans"`, `"random"`). For hundred-million-scale corpora, setting `"partition_strategy_type": "gno_imi"` replaces single-level centroids with a two-level product partition (`first_order_buckets_count` x `second_order_buckets_count`; see `examples/cpp/108_index_gno_imi.cpp`). At query time, tune recall and throughput with `"scan_buckets_count"` (probed buckets) and `"factor"` (coarse candidate multiplier before reranking).
 
 ### Python (`pyvsag`)
 

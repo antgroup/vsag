@@ -25,6 +25,7 @@
 - [Index and Quantizer Selection Guide](tuning/selection_guide.md)
 - [Automated Tuning and Evaluation](tuning/autotune_and_eval.md)
   - [AutoTune V1 CLI JSON Contract](resources/autotune_api_v1.md)
+  - [Clustering Benchmark](resources/cluster_benchmark.md)
 - [Online Optimization and Diagnostics](tuning/diagnostics.md)
 - [Production Runtime Integration](tuning/runtime_integration.md)
 

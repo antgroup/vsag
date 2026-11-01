@@ -217,7 +217,7 @@ VSAG 在 C++、Python（`pyvsag`）、C 与 TypeScript（`vsag`）各语言绑�
 | --- | --- | --- | --- | --- |
 | `partition_strategy_type` | 构建 | string | `"ivf"` | 分区策略：`"ivf"`（单层质心）或 `"gno_imi"`（双层正交乘积质心）。 |
 | `buckets_count` | 构建 | int | `10` | `"ivf"` 模式下的倒排桶总数（生产环境通常取 `sqrt(N)` 至 `4 * sqrt(N)`）。 |
-| `ivf_train_type` | 构建 | string | `"kmeans"` | 质心训练器：`"kmeans"`、`"e_means"`、`"kmedoids"`（仅 `float32`）或 `"random"`。 |
+| `ivf_train_type` | 构建 | string | `"kmeans"` | 质心训练器：`"kmeans"`、`"e_means"`、`"kmedoids"`（仅 `float32`）、`"balanced_kmeans"` 或 `"random"`。 |
 | `use_residual` | 构建 | bool | `false` | 按所属桶质心的残差（`x - c`）对向量编码。 |
 | `precise_codes_layout` | 构建 | string | `"flat"` | 精排存储布局：`"flat"` 或按桶聚合的 `"bucket"`（要求 `buckets_per_data: 1`）。 |
 | `thread_count` | 构建 | int | `1` | IVF 构建任务内部创建的工作线程池大小。 |
