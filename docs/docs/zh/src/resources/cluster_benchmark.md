@@ -7,7 +7,9 @@ languages: cpp
 
 # 聚类基准（`cluster_benchmark`）
 
-`cluster_benchmark` 在同一批向量上比较 IVF 的两种训练方式 `kmeans` 与 `balanced_kmeans`：报告簇大小的均匀程度、聚类损失、训练时间，以及训练器分配的峰值内存；加上 `--ivf` 时，它会分别用两种训练方式构建 IVF 索引并执行检索。每次运行都有固定种子，结果可以复现。
+`cluster_benchmark` 在同一批向量上比较 IVF 的两种训练方式 `kmeans` 与 `balanced_kmeans`：报告簇大小的均匀程度、聚类损失、训练时间，以及训练器分配的峰值内存；加上 `--ivf` 时，它会分别用两种训练方式构建 IVF 索引并执行检索。
+
+聚类比较使用固定种子，`balanced_kmeans` 每次得到完全相同的结果。`kmeans` 按索引构建时的方式运行，各块的累加和按完成顺序合并，所以它的数字在不同运行之间略有差异。`--ivf` 的构建走公开接口，该接口不接受种子。
 
 均衡训练器的原理见 [IVF：均衡 k-means 训练](../indexes/ivf.md#均衡-k-means-训练)，用本工具测得的数字见[实测结果](#实测结果)。
 
