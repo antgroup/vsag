@@ -100,7 +100,7 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
                 dataset->GetFloat32Vectors(),
                 static_cast<uint64_t>(dataset->GetNumElements()),
                 options);
-        memcpy(data.data(), cls.k_centroids_, dim * this->bucket_count_ * sizeof(float));
+        std::memcpy(data.data(), cls.k_centroids_, dim * this->bucket_count_ * sizeof(float));
     } else {
         TrainFlatCentroids(dataset,
                            common_param_.data_type_,
