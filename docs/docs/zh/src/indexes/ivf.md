@@ -262,7 +262,7 @@ vsag::IndexPtr LoadIvfWithExternalPreciseReader(
 - 之后 `Add` 的向量写入最近的桶，因此桶大小会随索引增长逐渐偏离。
 - `buckets_per_data` 大于 `1` 时，只有每条向量的第一份副本是均衡的。
 - 在已训练或导出的模型上执行 `Build` 时，向量数可以少于桶数，此时每条向量独占一个桶。
-- 以质心残差存储的编码（`use_residual`、RaBitQ 拆分）使用均衡桶的残差训练。
+- 以质心残差存储的编码（`use_residual`、RaBitQ 拆分）同时使用均衡桶和最近桶的残差训练，因此既覆盖 `Build`，也覆盖后续 `Add`。
 - 开启 `enable_gpu_build` 时，训练和首次 `Build` 的分桶仍在主机上执行；设备只负责为后续 `Add` 查找最近桶。
 - `"gno_imi"` 会拒绝 `"balanced_kmeans"`，与拒绝 `"e_means"`、`"kmedoids"` 一致。
 - 训练方式不参与兼容性检查，因此索引可以由配置了其他训练方式的读取端加载。
