@@ -4505,7 +4505,7 @@ Each training iteration assigns the sample under that size limit and then moves 
 Trade-offs against `"kmeans"`, measured with [`cluster_benchmark`](../resources/cluster_benchmark.md#measured-results):
 
 - **Loss:** within 0.3% on uniform and SIFT data and lower on GloVe, but 1.2% to 4.6% higher on overlapping skewed mixtures. It is several times higher when small, far-apart groups have to share clusters.
-- **Training cost:** 1.4 to 4.0 times faster with 11 to 17 times less memory at 4096 buckets; on small skewed sets it can take about four times as long.
+- **Training cost:** 1.4 to 3.9 times faster with 11 to 17 times less memory at 4096 buckets; on small skewed sets it can take about four times as long.
 - **Search:** at the same `scan_buckets_count` a query scans fewer vectors, with about the same recall on SIFT and lower recall on GloVe. At about the same throughput, recall is equal or higher.
 
 Choose it when the largest bucket matters: skewed or duplicated data, buckets kept on disk or moved between shards, or latency that must stay predictable. On evenly spread data it builds about the same index as `"kmeans"`.
