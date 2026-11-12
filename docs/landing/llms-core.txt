@@ -9363,6 +9363,22 @@ print(pyvsag.__version__)
 - **OpenMP coexistence and `multiprocessing`:** `pyvsag` isolates its bundled OpenMP symbols so it can be imported alongside PyTorch and scikit-learn in any order (verified against `torch==2.15.0` and `scikit-learn==1.9.1` with `KMP_DUPLICATE_LIB_OK=FALSE`). With `multiprocessing`, always use the `spawn` start method — never share an `Index` across `fork`.
 - **Shallow copies:** `copy.copy(index)` shares the underlying native handle; the native index is destroyed when the last Python reference is garbage-collected.
 
+## LangChain Integration
+
+LangChain support is an optional extra and is not installed by `pip install pyvsag`:
+
+```bash
+pip install "pyvsag[langchain]"
+```
+
+```python
+from pyvsag.langchain import VSAGVectorStore
+```
+
+See [LangChain Integration](langchain.md) for usage, score semantics, and
+limitations. It requires CPython 3.10+ and
+`langchain-core>=0.3.77,<2`.
+
 ## Next steps
 
 - [5-Minute Quickstart](quickstart.md) and [Core Concepts](core_concepts.md) — review end-to-end index creation, distance metrics, and JSON parameter structure.
@@ -9370,6 +9386,40 @@ print(pyvsag.__version__)
 - [Persistence and Serialization](../scenarios/persistence.md) and [Index Lifecycle and Mutability](../scenarios/index_lifecycle.md) — manage snapshots, incremental `add` / `remove`, and cross-language C++/Python loading.
 - [Online Optimization and Diagnostics](../tuning/diagnostics.md) and [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md) — run `pyvsag analyze` and `pyvsag.eval`.
 - [C++ API Reference](../api/), [C API](c_api.md), and [Node.js / TypeScript (`vsag`)](../api/typescript.md) — compare capabilities across language bindings.
+
+---
+
+Source: https://vsag.io/docs/en/guide/langchain.md | [Tier 2 - Specialized] | Part: Reference Manual
+
+# LangChain Integration
+
+`pyvsag.langchain.VSAGVectorStore` implements LangChain's `VectorStore` interface
+on top of `pyvsag.Index`. Dense embeddings and synchronous operations only.
+
+## Quick Start
+
+```python
+from langchain_core.embeddings import DeterministicFakeEmbedding
+from pyvsag.langchain import VSAGVectorStore
+
+store = VSAGVectorStore.from_texts(
+    ["HGraph is a graph index", "SQ8 compresses dense vectors"],
+    DeterministicFakeEmbedding(size=64),  # wiring demo; fake vectors carry no semantics
+    metadatas=[{"topic": "index"}, {"topic": "quantization"}],
+    ids=["doc-1", "doc-2"],
+)
+
+store.similarity_search("graph index", k=1)
+store.as_retriever(search_kwargs={"k": 1}).invoke("vector compression")
+```
+
+The standard `VectorStore` methods — `from_texts`, `from_documents`,
+`add_texts`, `add_documents`, `get_by_ids`, `delete`, `similarity_search`,
+`similarity_search_with_score`, `similarity_search_by_vector`,
+`similarity_search_with_score_by_vector` and `as_retriever` — follow LangChain's
+contracts.
+
+> Full reference: https://vsag.io/docs/en/guide/langchain.md
 
 ---
 

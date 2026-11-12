@@ -280,6 +280,22 @@ print(pyvsag.__version__)
 - **OpenMP coexistence and `multiprocessing`:** `pyvsag` isolates its bundled OpenMP symbols so it can be imported alongside PyTorch and scikit-learn in any order (verified against `torch==2.15.0` and `scikit-learn==1.9.1` with `KMP_DUPLICATE_LIB_OK=FALSE`). With `multiprocessing`, always use the `spawn` start method — never share an `Index` across `fork`.
 - **Shallow copies:** `copy.copy(index)` shares the underlying native handle; the native index is destroyed when the last Python reference is garbage-collected.
 
+## LangChain Integration
+
+LangChain support is an optional extra and is not installed by `pip install pyvsag`:
+
+```bash
+pip install "pyvsag[langchain]"
+```
+
+```python
+from pyvsag.langchain import VSAGVectorStore
+```
+
+See [LangChain Integration](langchain.md) for usage, score semantics, and
+limitations. It requires CPython 3.10+ and
+`langchain-core>=0.3.77,<2`.
+
 ## Next steps
 
 - [5-Minute Quickstart](quickstart.md) and [Core Concepts](core_concepts.md) — review end-to-end index creation, distance metrics, and JSON parameter structure.

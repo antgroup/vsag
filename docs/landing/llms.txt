@@ -65,6 +65,7 @@ Default to `[Tier 1 - Recommended]` components (`hgraph` or `ivf` for dense sear
 - [Resource Management](https://vsag.io/docs/en/api/resource.md): [Tier 1 - Recommended] VSAG lets host applications control memory allocation, background worker threads, and logging.
 - [Auxiliary Types](https://vsag.io/docs/en/api/types.md): [Tier 1 - Recommended] This page documents the remaining public C++ declarations: attributes (`include/vsag/attribute.h`), `IndexFeature` capability flags (`include/vsag/index_features.h`), index detail info introspection types (`include/vsag/index_detail_info.h`), utility functions (`include/vsag/utils.h`), and JSON key constants (`include/vsag/constants.h`).
 - [Python (pyvsag)](https://vsag.io/docs/en/guide/pyvsag.md): [Tier 1 - Recommended] `pyvsag` is the official Python binding for VSAG.
+- [LangChain Integration](https://vsag.io/docs/en/guide/langchain.md): [Tier 2 - Specialized] `pyvsag.langchain.VSAGVectorStore` implements LangChain's `VectorStore` interface on top of `pyvsag.Index`.
 - [C API](https://vsag.io/docs/en/guide/c_api.md): [Tier 2 - Specialized] VSAG exports a versioned pure C ABI in `include/vsag/vsag_c_api.h`, backed by the shared library `libvsag_c`.
 - [Node.js / TypeScript (vsag)](https://vsag.io/docs/en/api/typescript.md): [Tier 2 - Specialized] The `vsag` npm package wraps VSAG through a C++17 Node-API v8 native addon (`vsag_node.node`) paired with TypeScript declarations (`dist/index.d.ts`).
 
