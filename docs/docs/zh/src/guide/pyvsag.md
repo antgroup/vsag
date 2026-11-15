@@ -197,7 +197,7 @@ new_index = pyvsag.Index("hgraph", index_params)
 new_index.load("index.bin")
 ```
 
-文件打开或最终 stream I/O 失败时，`save` 与 `load` 抛出 `OSError`；核心序列化/反序列化失败抛出 `VsagError`。保存失败不保证事务性回滚，可能留下部分文件。这里沿用 native stream 格式，不引入 Python 专属持久化格式。
+文件打开或最终 stream I/O 失败时，`save` 与 `load` 抛出 `OSError`；核心序列化/反序列化失败抛出 `VsagError`。保存失败不保证事务性回滚，可能留下部分文件。这里沿用 native stream 格式，不引入 Python 专属持久化格式。`load` 会恢复保存时的维度；即使加载用的索引创建时给了另一个 `dim`，`binary` 索引此后也按恢复的维度检查查询长度。
 
 ## 诊断
 

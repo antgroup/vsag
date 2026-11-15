@@ -224,7 +224,7 @@ new_index = pyvsag.Index("hgraph", index_params)
 new_index.load("index.bin")
 ```
 
-`save` and `load` raise `OSError` for file open/final stream I/O failures, and `VsagError` for native serialization/deserialization failures. A failed save is not transactional: it may leave a partial file. These methods use the native stream format; they do not add a new Python-only persistence format.
+`save` and `load` raise `OSError` for file open/final stream I/O failures, and `VsagError` for native serialization/deserialization failures. A failed save is not transactional: it may leave a partial file. These methods use the native stream format; they do not add a new Python-only persistence format. `load` restores the saved dimension; a `binary` index then sizes its queries by that dimension, even when the loading index was created with another `dim`.
 
 ## Diagnosis
 
