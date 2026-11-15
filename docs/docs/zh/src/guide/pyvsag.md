@@ -140,7 +140,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 | `calc_distances_by_id(query, ids)` | `ndarray` | 计算单条一维 `float32` 查询（`binary` 索引为打包的 `uint8`）到一维候选 `ids` 的距离（缺失或已删除 ID 返回 `NaN`）。 |
 | `cal_distance_by_id(query, ids)` | `ndarray` | `calc_distances_by_id(query, ids)` 的兼容旧别名。 |
 | `save(filename)` | `None` | 以原生流格式将索引写入 `filename`；文件 I/O 失败抛出 `OSError`。 |
-| `load(filename)` | `None` | 将 `filename` 反序列化至参数匹配的 `Index` 实例；文件 I/O 失败抛出 `OSError`。 |
+| `load(filename)` | `None` | 将 `filename` 反序列化至参数匹配的 `Index` 实例；文件 I/O 失败抛出 `OSError`。`binary` 索引随后按保存时的维度校验查询。 |
 | `get_num_elements()` | `int` | 返回索引当前包含的向量条数。 |
 | `get_memory_usage()` | `int` | 返回索引当前占用的内存字节数。 |
 | `check_id_exist(id)` | `bool` | 判断指定 `id` 当前是否存在于索引中。 |

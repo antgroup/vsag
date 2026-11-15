@@ -140,7 +140,7 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 | `calc_distances_by_id(query, ids)` | `ndarray` | Computes `float32` distances from one 1D dense `float32` query (packed `uint8` for `binary`) to 1D `ids` (`NaN` for missing or deleted IDs). |
 | `cal_distance_by_id(query, ids)` | `ndarray` | Legacy alias for `calc_distances_by_id(query, ids)`. |
 | `save(filename)` | `None` | Writes the index to `filename` in native VSAG stream format; raises `OSError` on file I/O failure. |
-| `load(filename)` | `None` | Deserializes `filename` into an `Index` constructed with matching parameters; raises `OSError` on file I/O failure. |
+| `load(filename)` | `None` | Deserializes `filename` into an `Index` constructed with matching parameters; raises `OSError` on file I/O failure. A `binary` index then sizes its queries by the saved dimension. |
 | `get_num_elements()` | `int` | Returns the number of vectors currently stored in the index. |
 | `get_memory_usage()` | `int` | Returns the current index memory footprint in bytes. |
 | `check_id_exist(id)` | `bool` | Returns `True` if `id` currently exists in the index. |

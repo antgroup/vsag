@@ -327,7 +327,7 @@ Read-only introspection methods on `vsag::Index` (`include/vsag/index.h`) let ho
 | `GetRawVectorByIds` | `tl::expected<DatasetPtr, Error> GetRawVectorByIds(const int64_t* ids, int64_t count, Allocator* alloc = nullptr) const` | C `vsag_index_get_vectors_by_ids`. Reconstructs vectors (approximate when quantized; guard with `vsag::SUPPORT_GET_RAW_VECTOR_BY_IDS`). |
 | `GetExtraInfoByIds` | `tl::expected<void, Error> GetExtraInfoByIds(const int64_t* ids, int64_t count, char* extra_infos) const` | Copies fixed-width metadata into a `count * extra_info_size` byte buffer (`vsag::SUPPORT_GET_EXTRA_INFO_BY_ID`). |
 | `CalcDistanceById` / `CalcDistancesById` | `tl::expected<DatasetPtr, Error> CalcDistancesById(..., bool precise = true, int64_t topk = -1) const` | Python `calc_distances_by_id`, C `vsag_index_calc_distances_by_ids` (`examples/cpp/306_feature_calculate_distance_by_id.cpp`; see [Query Modes](../scenarios/query_modes.md#calculate-distance-by-id)). |
-| `GetIndexDetailInfos` / `GetDetailDataByName` | `tl::expected<std::vector<IndexDetailInfo>, Error>` / `tl::expected<DetailDataPtr, Error>` | Typed metadata inspection (`INDEX_DETAIL_NAME_NUM_ELEMENTS`, `INDEX_DETAIL_NAME_LABEL_TABLE`, `INDEX_DETAIL_DATA_TYPE`; `examples/cpp/317_feature_get_detail_data.cpp`). |
+| `GetIndexDetailInfos` / `GetDetailDataByName` | `tl::expected<std::vector<IndexDetailInfo>, Error>` / `tl::expected<DetailDataPtr, Error>` | Typed metadata inspection (`INDEX_DETAIL_NAME_NUM_ELEMENTS`, `INDEX_DETAIL_NAME_DIM` (C `vsag_index_get_dim`), `INDEX_DETAIL_NAME_LABEL_TABLE`, `INDEX_DETAIL_DATA_TYPE`; `examples/cpp/317_feature_get_detail_data.cpp`). |
 
 ```cpp
 #include <vsag/vsag.h>

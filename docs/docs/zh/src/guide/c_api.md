@@ -164,7 +164,7 @@ run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const f
 | `vsag_search_result_count` / `ids` / `distances` / `statistics` / `destroy` | 读取命中数量、`int64_t*` ID、`float*` 距离及统计信息 JSON，随后销毁结果句柄。 |
 | `vsag_index_calc_distances_by_ids(index, query, ids, count, out_dists)` | 计算单条 `query` 到 `count` 个候选 ID 的距离并写入 `out_dists`（缺失 ID 为 `NaN`）。 |
 | `vsag_index_get_vectors_by_ids(index, ids, count, out_vectors)` | 将 `count` 条存储的 `float32` 向量（共 `count * dim` 个 `float`）复制到 `out_vectors`。 |
-| `vsag_index_get_num_elements` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | 读取元素总数、内存占用字节数、ID 存在性（`0`/`1`）或最小/最大有效 ID。 |
+| `vsag_index_get_num_elements` / `get_dim` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | 读取元素总数、已存向量的维度（`binary` 索引按 bit 计，反序列化后为保存时的维度）、内存占用字节数、ID 存在性（`0`/`1`）或最小/最大有效 ID。 |
 
 `vsag_index_knn_search_float32` 写入说明：普通 k-NN 检索时，`out_counts[i] <= k`，每行超出 `min(out_counts[i], k)` 的槽位保持不变。若启用了 IVF 分桶路由（`ivf.disable_bucket_scan` 配合 `ivf.scan_buckets_count`），`out_counts[i]` 表示路由出的分桶总数，但每行最多只拷出前 `k` 个元素；当 `scan_buckets_count > k` 时请相应调大 `k` 或改用 `vsag_index_knn_search`。
 

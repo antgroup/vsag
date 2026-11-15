@@ -164,7 +164,7 @@ A `vsag_dataset_t` wraps caller-owned buffers for both base vectors and queries.
 | `vsag_search_result_count` / `ids` / `distances` / `statistics` / `destroy` | Reads hit count, `int64_t*` IDs, `float*` distances, and statistics JSON, then destroys the handle. |
 | `vsag_index_calc_distances_by_ids(index, query, ids, count, out_dists)` | Writes `count` distances from single-query `query` into `out_dists` (`NaN` for missing IDs). |
 | `vsag_index_get_vectors_by_ids(index, ids, count, out_vectors)` | Copies `count` stored `float32` vectors (`count * dim` floats) into `out_vectors`. |
-| `vsag_index_get_num_elements` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | Reads element count, byte footprint, ID existence (`0`/`1`), or `[min_id, max_id]`. |
+| `vsag_index_get_num_elements` / `get_dim` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | Reads element count, dimension of the stored vectors (bits for `binary` indexes; deserialization restores the saved one), byte footprint, ID existence (`0`/`1`), or `[min_id, max_id]`. |
 
 Note on `vsag_index_knn_search_float32`: for ordinary k-NN queries, `out_counts[i] <= k` and slots beyond `min(out_counts[i], k)` in row `i` are untouched. When IVF bucket routing (`ivf.disable_bucket_scan` with `ivf.scan_buckets_count`) is active, `out_counts[i]` reports total routed buckets while at most `k` entries are copied; size `k >= scan_buckets_count` or call `vsag_index_knn_search` when routing exceeds `k`.
 
