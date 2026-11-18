@@ -832,7 +832,9 @@ InnerIndexInterface::FastCreateIndex(const std::string& index_fast_str,
                                                     use_reorder,
                                                     precise_quantization_type));
         auto param_ptr = HGraph::CheckAndMappingExternalParam(json, common_param);
-        return std::make_shared<HGraph>(param_ptr, common_param);
+        auto index = std::make_shared<HGraph>(param_ptr, common_param);
+        index->SetInternalCreate(true);
+        return index;
     }
     if (strs[0] == INDEX_BRUTE_FORCE) {
         constexpr const char* build_string_temp = R"(
@@ -842,7 +844,9 @@ InnerIndexInterface::FastCreateIndex(const std::string& index_fast_str,
         )";
         JsonType json = JsonType::Parse(fmt::format(build_string_temp, strs[1]));
         auto param_ptr = BruteForce::CheckAndMappingExternalParam(json, common_param);
-        return std::make_shared<BruteForce>(param_ptr, common_param);
+        auto index = std::make_shared<BruteForce>(param_ptr, common_param);
+        index->SetInternalCreate(true);
+        return index;
     }
     throw VsagException(ErrorType::INVALID_ARGUMENT,
                         fmt::format("not support fast string create type: {},"
