@@ -4516,6 +4516,7 @@ What to expect when you enable it:
 - With `buckets_per_data` above `1`, only the first copy of each vector is balanced.
 - A `Build` on a trained or exported model may bring fewer vectors than buckets; each vector then gets a bucket of its own.
 - Codes stored relative to a centroid (`use_residual`, RaBitQ split) are trained on residuals from both the balanced and the nearest buckets, so they cover `Build` and later `Add` calls.
+- With `dtype` `float16` or `bfloat16`, a `Build` into an empty index decodes all its vectors to `float32` for the assignment, which takes `4 * n * dim` bytes.
 - `enable_gpu_build` keeps training and the buckets of the first `Build` on the host; the device only finds nearest buckets, for later `Add` calls and for training residual codes.
 - `"gno_imi"` rejects `"balanced_kmeans"`, as it rejects `"e_means"` and `"kmedoids"`.
 - The trainer is not part of the compatibility check, so an index loads into a reader configured with another one.
