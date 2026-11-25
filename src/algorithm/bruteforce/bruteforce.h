@@ -245,6 +245,11 @@ private:
     void
     add_one(const void* data, InnerIdType inner_id);
 
+    /// Bytes of one stored dense row for memory estimates: ceil(dim / 8) for binary indexes,
+    /// dim float32 values otherwise.
+    uint64_t
+    dense_row_bytes() const;
+
     /**
      * @brief Recalculate and cache the memory-usage counter.
      *

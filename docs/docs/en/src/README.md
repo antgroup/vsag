@@ -12,7 +12,7 @@ VSAG is a C++ vector indexing library for similarity search across dense, sparse
 | At a glance | Details |
 | --- | --- |
 | First steps | [Installation](guide/installation.md) -> [5-Minute Quickstart](guide/quickstart.md) -> [Core Concepts](guide/core_concepts.md) |
-| Supported metrics | `l2` (squared Euclidean), `ip` (`1 - dot(q, x)`), `cosine` (`1 - cos(q, x)`) |
+| Supported metrics | `l2` (squared Euclidean), `ip` (`1 - dot(q, x)`), `cosine` (`1 - cos(q, x)`), `hamming` (differing bits of binary vectors) |
 | Platforms | Linux (`x86_64`, `aarch64`, glibc 2.28+) and macOS Apple Silicon (`arm64`) |
 | Runnable samples | C++ (`examples/cpp/103_index_hgraph.cpp`, `examples/cpp/403_persistent_streaming_load.cpp`) and Python (`examples/python/103_index_hgraph.py`) |
 | License | Apache License 2.0 |
