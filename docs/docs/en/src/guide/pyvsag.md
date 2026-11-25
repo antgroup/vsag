@@ -15,7 +15,7 @@ languages: python
 | Tier / Status | Tier 1 — Recommended Python API |
 | Python & runtime | CPython 3.10+ (verified on 3.10–3.14); installs `numpy` and `cffi>=1.15` automatically with bundled OpenMP |
 | Prebuilt wheels | Linux `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64` (glibc 2.28+), and macOS 15+ `macosx_15_0_arm64` (Apple Silicon) |
-| Vector modalities | Dense (`float32`, `float16`, `bfloat16` as `uint16` bits) and sparse CSR (`uint32` pointers/indices, `float32` values) |
+| Vector modalities | Dense (`float32`, `float16`, `bfloat16` as `uint16` bits), bit-packed `binary` (`uint8`), and sparse CSR (`uint32` pointers/indices, `float32` values) |
 | CLI entry points | `pyvsag` (`pyvsag analyze`, `pyvsag eval`), `pyvsag-analyze-index`, `pyvsag-eval` |
 | Related | [Installation](installation.md), [5-Minute Quickstart](quickstart.md), [Online Optimization and Diagnostics](../tuning/diagnostics.md) |
 
@@ -137,7 +137,7 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 | `knn_search_with_statistics(...)` | `(ndarray, ndarray, str \| list[str])` | Runs dense or sparse `knn_search` and appends per-query search statistics JSON (`str` for dense, `list[str]` for sparse). |
 | `range_search(point, threshold, parameters)` | `(ndarray, ndarray)` | Returns 1D `(ids, distances)` arrays for all vectors within distance `threshold` of one dense query. |
 | `range_search_with_statistics(point, threshold, parameters)` | `(ndarray, ndarray, str)` | Runs `range_search` and appends the search statistics JSON string. |
-| `calc_distances_by_id(query, ids)` | `ndarray` | Computes `float32` distances from one 1D dense `float32` query to 1D `ids` (`NaN` for missing or deleted IDs). |
+| `calc_distances_by_id(query, ids)` | `ndarray` | Computes `float32` distances from one 1D dense `float32` query (packed `uint8` for `binary`) to 1D `ids` (`NaN` for missing or deleted IDs). |
 | `cal_distance_by_id(query, ids)` | `ndarray` | Legacy alias for `calc_distances_by_id(query, ids)`. |
 | `save(filename)` | `None` | Writes the index to `filename` in native VSAG stream format; raises `OSError` on file I/O failure. |
 | `load(filename)` | `None` | Deserializes `filename` into an `Index` constructed with matching parameters; raises `OSError` on file I/O failure. |
@@ -153,7 +153,7 @@ Operation notes:
 
 - **No separate `train()` method:** `pyvsag.Index` trains and inserts vectors together inside `build(...)`. Callers that need standalone `Train` followed by incremental `Add` batches should use the [C++ API](../api/) or `vsag_index_train` in the [C API](c_api.md).
 - **Capabilities outside `pyvsag`:** ID/attribute filter objects, extra-info payloads, iterator search, in-place ID/vector updates, and multi-vector datasets (`simq` / `warp`) are currently exposed only in C++ (with data/callback ID filters also available in the [C API](c_api.md)).
-- **`calc_distances_by_id` input handling:** Unlike `build` and `knn_search`, `calc_distances_by_id` automatically converts strided 1D NumPy views to contiguous `float32` / `int64` arrays in logical order. Empty or wrong-dimension queries raise `VsagError`, while missing IDs yield `NaN` (check with `np.isnan`).
+- **`calc_distances_by_id` input handling:** Unlike `build` and `knn_search`, `calc_distances_by_id` automatically converts strided 1D NumPy views to contiguous `float32` / `int64` arrays in logical order. Empty or wrong-dimension queries raise `VsagError`, while missing IDs yield `NaN` (check with `np.isnan`). A `binary` index instead takes a contiguous `numpy.uint8` query of exactly `ceil(dim / 8)` bytes, never converts it, and raises `ValueError` for anything else.
 
 ## Dense NumPy and sparse CSR inputs
 
@@ -162,6 +162,7 @@ Operation notes:
 | `float32` | `numpy.float32` 1D array or row-major 2D `(num_elements, dim)` matrix |
 | `float16` | `numpy.float16` 1D array or row-major 2D `(num_elements, dim)` matrix |
 | `bfloat16` | `numpy.uint16` array holding raw 16-bit `bfloat16` bit patterns |
+| `binary` | `numpy.uint8` array of bit-packed vectors, packed MSB-first like `numpy.packbits`: 1D, or a row-major 2D `(num_elements, ceil(dim / 8))` matrix, where `dim` counts bits (see [Binary Vectors](binary_vectors.md)) |
 | `sparse` | CSR arrays: `index_pointers` (`uint32`), `indices` (`uint32`), `values` (`float32`) |
 
 Validation rules:

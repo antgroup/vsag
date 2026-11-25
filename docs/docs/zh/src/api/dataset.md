@@ -74,6 +74,7 @@ DatasetPtr DeepCopy(Allocator* allocator = nullptr) const;  // 深拷贝独立�
 | `Float32Vectors(const float*)` | `GetFloat32Vectors()` | `float` | `dtype: "float32"`（行主序 `NumElements * Dim`） |
 | `Float16Vectors(const uint16_t*)` | `GetFloat16Vectors()` | `uint16_t` | `dtype: "float16"` 或 `"bfloat16"`（原始 16 位编码值） |
 | `Int8Vectors(const int8_t*)` | `GetInt8Vectors()` | `int8_t` | `dtype: "int8"`（行主序 `NumElements * Dim`） |
+| `BinaryVectors(const uint8_t*)` | `GetBinaryVectors()` | `uint8_t` | `dtype: "binary"`（共 `NumElements` 行，每行 `ceil(Dim / 8)` 字节，高位在前打包；见[二进制向量](../guide/binary_vectors.md)） |
 | `SparseVectors(const SparseVector*)` | `GetSparseVectors()` | [`SparseVector`](#sparsevector) | `dtype: "sparse"`（`sindi_v2`、旧版 `sindi`） |
 
 ### 多向量负载

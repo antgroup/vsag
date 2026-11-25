@@ -60,6 +60,7 @@ together when the directory is listed:
 | [`110_index_warp.cpp`](110_index_warp.cpp) | Warp | Hybrid index. |
 | [`111_index_lazy_hgraph.cpp`](111_index_lazy_hgraph.cpp) | LazyHGraph | Starts as exact BruteForce for small data, then converts to HGraph after a threshold. |
 | [`115_index_pyramid_fused_split.cpp`](115_index_pyramid_fused_split.cpp) | Pyramid | Build fused 3+5 once with PiPNN and compare top-10 results from memory and disk supplements. |
+| [`115_index_binary_hamming.cpp`](115_index_binary_hamming.cpp) | BruteForce / HGraph + binary | Bit-packed binary vectors with the Hamming distance; verifies every returned distance. |
 | [`316_index_int8_hgraph.cpp`](316_index_int8_hgraph.cpp) | HGraph + INT8 | HGraph with INT8-quantized vectors. |
 | [`321_index_fp16_hgraph.cpp`](321_index_fp16_hgraph.cpp) | HGraph + FP16 | HGraph with FP16-quantized vectors. |
 

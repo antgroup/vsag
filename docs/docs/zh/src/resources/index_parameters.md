@@ -57,8 +57,8 @@ VSAG 在 C++、Python（`pyvsag`）、C 与 TypeScript（`vsag`）各语言绑�
 
 | 顶层字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `dtype` | string | 必填 | 输入缓冲区标量类型：`"float32"`、`"float16"`、`"bfloat16"`、`"int8"` 或 `"sparse"`。 |
-| `metric_type` | string | 必填 | 距离度量：`"l2"`（平方欧氏距离）、`"ip"`（`1 - dot`）或 `"cosine"`（`1 - cos_sim`）。 |
+| `dtype` | string | 必填 | 输入缓冲区标量类型：`"float32"`、`"float16"`、`"bfloat16"`、`"int8"`、`"sparse"` 或 `"binary"`（按位打包，`dim` 按 bit 计，见[二进制向量](../guide/binary_vectors.md)）。 |
+| `metric_type` | string | 必填 | 距离度量：`"l2"`（平方欧氏距离）、`"ip"`（`1 - dot`）、`"cosine"`（`1 - cos_sim`）或 `"hamming"`（取值不同的 bit 数，与 `dtype: "binary"` 必须同时使用）。 |
 | `dim` | int | 必填（`"sparse"` 默认 `4096`） | 正整数向量或 Token 维度；`dtype` 非 `"sparse"` 时必填。 |
 | `repr` | string | 自动推断 | 可选记录布局：`"dense"`、`"sparse"` 或 `"multi_vector"`（`dtype: "sparse"` 显式指定时须为 `"sparse"`）。 |
 | `extra_info_size` | int | `0` | 每条记录附加定长二进制元数据的字节宽度（`0` 表示关闭）；见[附加信息（Extra Info）](../advanced/extra_info.md)。 |

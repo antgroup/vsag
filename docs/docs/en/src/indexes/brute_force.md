@@ -13,9 +13,9 @@ BruteForce is VSAG's exact flat index for dense single-vector similarity search.
 | --- | --- |
 | Factory name | `"brute_force"` |
 | Tier / Status | Tier 2 — Specialized |
-| Supported `dtype` | `float32`, `float16`, `bfloat16` |
-| Supported `metric_type` | `l2`, `ip`, `cosine` |
-| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq` |
+| Supported `dtype` | `float32`, `float16`, `bfloat16`, `binary` |
+| Supported `metric_type` | `l2`, `ip`, `cosine`; `hamming` for `binary` vectors |
+| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`; always `binary` for `binary` vectors |
 | Operations | `Build`, `Train`, `Add`, `Remove` (`MARK_REMOVE` and `FORCE_REMOVE`), `UpdateVector`, `UpdateAttribute`, `UpdateExtraInfo`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone` |
 | Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (`pyvsag` `save` / `load`) |
 
@@ -108,7 +108,7 @@ print(hit_ids, hit_dists)
 
 ## Build parameters
 
-`index_param` is optional; omit it for default `fp32` in-memory storage. Common fields (`dtype`, `metric_type`, `dim`, and optional `extra_info_size`) sit at the top level (`dtype: "int8"` is not supported). For `dtype: "float16"` or `"bfloat16"`, pass packed 16-bit buffers via `Dataset::Float16Vectors` in C++ (`numpy.float16` or raw `numpy.uint16` bits in `pyvsag`).
+`index_param` is optional; omit it for default `fp32` in-memory storage. Common fields (`dtype`, `metric_type`, `dim`, and optional `extra_info_size`) sit at the top level (`dtype: "int8"` is not supported). For `dtype: "float16"` or `"bfloat16"`, pass packed 16-bit buffers via `Dataset::Float16Vectors` in C++ (`numpy.float16` or raw `numpy.uint16` bits in `pyvsag`). For `dtype: "binary"` with `metric_type: "hamming"`, pass bit-packed rows via `Dataset::BinaryVectors` (`numpy.uint8` in `pyvsag`); see [Binary Vectors](../guide/binary_vectors.md).
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |

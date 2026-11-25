@@ -132,6 +132,7 @@ A `vsag_dataset_t` wraps caller-owned buffers for both base vectors and queries.
 | `vsag_dataset_set_float32_vectors` | `(vsag_dataset_t* ds, const float* vectors)` | Row-major buffer of `num_elements * dim` `float` values (`dtype: "float32"`). |
 | `vsag_dataset_set_float16_vectors` | `(vsag_dataset_t* ds, const uint16_t* vectors)` | Raw 16-bit elements for indexes created with `dtype: "float16"` or `"bfloat16"`. |
 | `vsag_dataset_set_int8_vectors` | `(vsag_dataset_t* ds, const int8_t* vectors)` | Row-major buffer of `num_elements * dim` `int8_t` values (`dtype: "int8"`). |
+| `vsag_dataset_set_binary_vectors` | `(vsag_dataset_t* ds, const uint8_t* vectors)` | Bit-packed rows of `ceil(dim / 8)` bytes, where `dim` counts bits (`dtype: "binary"`; see [Binary Vectors](binary_vectors.md)). |
 | `vsag_dataset_set_sparse_vectors` | `(vsag_dataset_t* ds, const uint32_t* ptrs, const uint32_t* idx, const float* vals)` | CSR sparse vectors: `ptrs` holds `num_elements + 1` offsets starting at `0`. |
 
 ## Index lifecycle and mutation
@@ -240,7 +241,7 @@ Feature tokens correspond to `vsag::IndexFeature` in `include/vsag/index_feature
 | --- | --- |
 | Build & mutation | `need_train`, `build`, `add_after_build`, `add_from_empty`, `delete_by_id`, `reset`, `merge_index`, `clone`, `export_model`, `tune` |
 | Search & filters | `knn_search`, `knn_search_with_id_filter`, `knn_search_with_ex_filter`, `knn_iterator_filter_search`, `range_search`, `range_search_with_id_filter`, `batch_search`, `continue_search_session`, `feedback` |
-| Metrics | `metric_type_l2`, `metric_type_inner_product`, `metric_type_cosine` |
+| Metrics | `metric_type_l2`, `metric_type_inner_product`, `metric_type_cosine`, `metric_type_hamming` |
 | Serialization | `serialize_file`, `serialize_binary_set`, `serialize_write_func`, `deserialize_file`, `deserialize_binary_set`, `deserialize_reader_set` |
 | Data & distance | `cal_distance_by_id`, `batch_calc_distance_by_id`, `estimate_memory`, `get_memory_usage`, `check_id_exist`, `get_extra_info_by_id`, `get_raw_vector_by_ids`, `get_data_by_ids`, `export_ids` |
 | Multi-threading | `train_with_multi_thread`, `build_with_multi_thread`, `batch_add_with_multi_thread`, `search_one_with_multi_thread`, `batch_search_with_multi_thread` |

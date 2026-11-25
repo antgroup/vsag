@@ -40,6 +40,7 @@ In [Python (`pyvsag`)](pyvsag.md), `pyvsag.Index(name, build_params)` wraps the 
 | Dense `"float32"` | `Float32Vectors(const float*)` | Row-major array of `NumElements() * Dim()` 32-bit floats. |
 | Dense `"float16"` or `"bfloat16"` | `Float16Vectors(const uint16_t*)` | Row-major `NumElements() * Dim()` 16-bit bit patterns (`Float16Vectors` serves both `"float16"` and `"bfloat16"`). |
 | Dense `"int8"` | `Int8Vectors(const int8_t*)` | Row-major array of `NumElements() * Dim()` signed 8-bit integers. |
+| Bit-packed `"binary"` | `BinaryVectors(const uint8_t*)` | `NumElements()` rows of `ceil(Dim() / 8)` bytes. `Dim()` counts bits, packed MSB-first; see [Binary Vectors](binary_vectors.md). |
 | Sparse `"sparse"` | `SparseVectors(const SparseVector*)` | Array of `NumElements()` `SparseVector` structs (`len_`, `ids_`, `vals_`). |
 | Multi-vector (MaxSim) | `MultiVectors(const MultiVector*)` or `Float16MultiVectors(const MultiVector16*)` + `MultiVectorDim(dim)` | Array of `NumElements()` per-document token sets, each holding `len_ * MultiVectorDim()` values. |
 | Filtering & metadata | `AttributeSets(const AttributeSet*)`, `ExtraInfos(const char*)` + `ExtraInfoSize(bytes)`, `Paths(...)` | Per-element structured attributes, fixed-width byte payloads, or `/` hierarchy paths. |
@@ -71,7 +72,7 @@ auto owned = vsag::Dataset::Make()
                  ->Owner(true);
 ```
 
-In `pyvsag`, pass C-contiguous NumPy arrays matching `dtype` (`np.float32` for `"float32"`, `np.float16` for `"float16"`, `np.uint16` raw bits for `"bfloat16"`) and 1D `np.int64` IDs, or 1D CSR arrays for `"sparse"` indexes; `pyvsag` borrows the NumPy memory automatically for the duration of each native call:
+In `pyvsag`, pass C-contiguous NumPy arrays matching `dtype` (`np.float32` for `"float32"`, `np.float16` for `"float16"`, `np.uint16` raw bits for `"bfloat16"`, bit-packed `np.uint8` rows for `"binary"`) and 1D `np.int64` IDs, or 1D CSR arrays for `"sparse"` indexes; `pyvsag` borrows the NumPy memory automatically for the duration of each native call:
 
 ```python
 # Dense vectors: C-contiguous (N, dim) matrix + 1D int64 IDs
@@ -97,11 +98,12 @@ VSAG enforces a universal **"smaller distance = closer match"** convention acros
 | `"l2"` | `L2Sqr(q, x) = sum((q_i - x_i)^2)` | `[0, +inf)` | Uses squared Euclidean distance (`L2Sqr`) without `sqrt`. Returned distances, `RangeSearch` `radius`, and `"threshold"` are all **squared**. |
 | `"ip"` | `1 - dot(q, x)` | `(-inf, +inf)` | Larger dot products produce smaller distances; values are **negative** whenever `dot(q, x) > 1`. Multi-vector MaxSim (`simq`) sums per-query-token minimum `1 - dot` distances. |
 | `"cosine"` | `1 - cosine_similarity(q, x)` | Ideal `[0, 2]` | Normalizes vectors (or caches norms) internally to reuse inner-product kernels; floating-point rounding can push scores slightly outside `[0, 2]`. |
+| `"hamming"` | Number of bits that differ | Integers in `[0, dim]` | Requires `dtype: "binary"`, and `"binary"` requires it. Distances are exact, so a `radius` of `3` keeps vectors that differ in at most 3 bits. See [Binary Vectors](binary_vectors.md). |
 
 Keep three rules in mind when choosing and evaluating metrics:
 
-- **`metric_type` is immutable**: an index fixes its metric at creation time; `l2`, `ip`, and `cosine` cannot be switched at query time or when reloading snapshots.
-- **Modality constraints**: dense indexes (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) support `l2`, `ip`, and `cosine`. Sparse indexes ([SINDI_V2](../indexes/sindi_v2.md), `sindi`) and [SIMQ](../indexes/simq.md) require `metric_type: "ip"`; [WARP](../indexes/warp.md) supports `ip` and `l2`.
+- **`metric_type` is immutable**: an index fixes its metric at creation time; `l2`, `ip`, `cosine`, and `hamming` cannot be switched at query time or when reloading snapshots.
+- **Modality constraints**: dense indexes (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) support `l2`, `ip`, and `cosine`; `hgraph` and `brute_force` also support `hamming` for `"binary"` vectors. Sparse indexes ([SINDI_V2](../indexes/sindi_v2.md), `sindi`) and [SIMQ](../indexes/simq.md) require `metric_type: "ip"`; [WARP](../indexes/warp.md) supports `ip` and `l2`.
 - **Ground-truth alignment**: when computing recall or comparing against external libraries that output raw inner products, cosine similarities, or unsquared L2 norms, convert thresholds and reference scores to `L2Sqr`, `1 - dot`, or `1 - cos` first.
 
 ## Quantization and reorder pipeline
@@ -119,7 +121,7 @@ Dense indexes separate **input `dtype`** (the scalar format you pass in `Dataset
 
 ### Training requirement (`Build` vs `Train` + `Add`)
 
-Lossless and direct float formats (`fp32`, `fp16`, `bf16`) need no training: you can call `Add` immediately on an empty `hgraph` index. Data-dependent quantizers (`sq8*`, `sq4*`, `pq`, `pqfs`, `rabitq`, `saq`) and centroid-partitioned indexes (`ivf`) must learn codebooks, bounds, or centroids first:
+Lossless and direct formats (`fp32`, `fp16`, `bf16`, `binary`) need no training: you can call `Add` immediately on an empty `hgraph` index. Data-dependent quantizers (`sq8*`, `sq4*`, `pq`, `pqfs`, `rabitq`, `saq`) and centroid-partitioned indexes (`ivf`) must learn codebooks, bounds, or centroids first:
 
 - `Build(base)` trains automatically on the input dataset and inserts all vectors in one step.
 - For incremental ingestion via `Add`, call `Train(sample)` on a representative sample (`>= 512` vectors recommended) before the first `Add`. See [Build vs. Train and Add](../scenarios/index_lifecycle.md#build-and-train).

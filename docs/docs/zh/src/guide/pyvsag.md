@@ -15,7 +15,7 @@ languages: python
 | 层级 / 状态 | Tier 1 — 推荐使用的 Python 接口 |
 | Python 与运行时 | CPython 3.10+（已在 3.10–3.14 验证）；自动安装 `numpy` 与 `cffi>=1.15`，自带 OpenMP 运行时 |
 | 预编译 wheel | Linux `manylinux_2_28_x86_64`、`manylinux_2_28_aarch64`（glibc 2.28+），以及 macOS 15+ `macosx_15_0_arm64`（Apple Silicon） |
-| 支持的向量模态 | 稠密向量（`float32`、`float16`、以 `uint16` 位模式传入的 `bfloat16`）与稀疏 CSR 向量（`uint32` 指针/下标、`float32` 权重） |
+| 支持的向量模态 | 稠密向量（`float32`、`float16`、以 `uint16` 位模式传入的 `bfloat16`）、按位打包的 `binary` 向量（`uint8`）与稀疏 CSR 向量（`uint32` 指针/下标、`float32` 权重） |
 | 命令行入口 | `pyvsag`（`pyvsag analyze`、`pyvsag eval`）、`pyvsag-analyze-index`、`pyvsag-eval` |
 | 相关文档 | [安装](installation.md)、[5 分钟快速上手](quickstart.md)、[在线调优与索引诊断](../tuning/diagnostics.md) |
 
@@ -137,7 +137,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 | `knn_search_with_statistics(...)` | `(ndarray, ndarray, str \| list[str])` | 执行稠密或稀疏 `knn_search`，并附带查询统计 JSON（稠密为 `str`，稀疏批量为 `list[str]`）。 |
 | `range_search(point, threshold, parameters)` | `(ndarray, ndarray)` | 单条稠密查询范围检索，返回距离不超过 `threshold` 的一维 `(ids, distances)` 数组。 |
 | `range_search_with_statistics(point, threshold, parameters)` | `(ndarray, ndarray, str)` | 执行 `range_search`，并额外返回查询统计 JSON 字符串。 |
-| `calc_distances_by_id(query, ids)` | `ndarray` | 计算单条一维 `float32` 查询到一维候选 `ids` 的距离（缺失或已删除 ID 返回 `NaN`）。 |
+| `calc_distances_by_id(query, ids)` | `ndarray` | 计算单条一维 `float32` 查询（`binary` 索引为打包的 `uint8`）到一维候选 `ids` 的距离（缺失或已删除 ID 返回 `NaN`）。 |
 | `cal_distance_by_id(query, ids)` | `ndarray` | `calc_distances_by_id(query, ids)` 的兼容旧别名。 |
 | `save(filename)` | `None` | 以原生流格式将索引写入 `filename`；文件 I/O 失败抛出 `OSError`。 |
 | `load(filename)` | `None` | 将 `filename` 反序列化至参数匹配的 `Index` 实例；文件 I/O 失败抛出 `OSError`。 |
@@ -153,7 +153,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 
 - **不提供单独的 `train()` 方法：** `pyvsag.Index` 在 `build(...)` 内一次性完成训练与建库。如需先独立 `Train` 再分批 `Add`，请使用 [C++ API](../api/) 或 [C API](c_api.md) 中的 `vsag_index_train`。
 - **尚未在 `pyvsag` 暴露的能力：** ID/属性过滤器、附加信息（Extra Info）、迭代式搜索、原地更新 ID/向量，以及多向量检索（`simq` / `warp`）目前仅在 C++ 接口提供（数据型与回调型 ID 过滤器亦可通过 [C API](c_api.md) 调用）。
-- **`calc_distances_by_id` 的输入转换：** 与 `build` / `knn_search` 不同，`calc_distances_by_id` 会按逻辑顺序将带步长的一维 NumPy 视图自动转换为连续的 `float32` / `int64` 数组。空查询或维度不匹配会抛出 `VsagError`，缺失或已删除的候选 ID 则产出 `NaN`（用 `np.isnan` 检测）。
+- **`calc_distances_by_id` 的输入转换：** 与 `build` / `knn_search` 不同，`calc_distances_by_id` 会按逻辑顺序将带步长的一维 NumPy 视图自动转换为连续的 `float32` / `int64` 数组。空查询或维度不匹配会抛出 `VsagError`，缺失或已删除的候选 ID 则产出 `NaN`（用 `np.isnan` 检测）。`binary` 索引只接收长度恰为 `ceil(dim / 8)` 字节的连续 `numpy.uint8` 查询，不做任何转换，其他输入抛出 `ValueError`。
 
 ## 稠密 NumPy 与稀疏 CSR 输入
 
@@ -162,6 +162,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 | `float32` | `numpy.float32` 一维连续数组，或行优先二维 `(num_elements, dim)` 矩阵 |
 | `float16` | `numpy.float16` 一维连续数组，或行优先二维 `(num_elements, dim)` 矩阵 |
 | `bfloat16` | 保存原始 16 位 `bfloat16` 位模式的 `numpy.uint16` 数组 |
+| `binary` | 按位打包的 `numpy.uint8` 数组，高位在前，与 `numpy.packbits` 一致：一维数组，或行优先二维 `(num_elements, ceil(dim / 8))` 矩阵，`dim` 按 bit 计（见[二进制向量](binary_vectors.md)） |
 | `sparse` | CSR 数组：`index_pointers`（`uint32`）、`indices`（`uint32`）、`values`（`float32`） |
 
 输入校验规则：

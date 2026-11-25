@@ -21,7 +21,7 @@ VSAG 通过统一的 `Factory::CreateIndex` 与 `pyvsag.Index` 构建接口覆�
 
 | 索引 | 工厂名称 | 支持的 `dtype` 与 `metric_type` | 语言绑定 | 核心适用场景 |
 | --- | --- | --- | --- | --- |
-| [HGraph](hgraph.md) | `"hgraph"` | `float32`、`float16`、`bfloat16`、`int8`；`l2`、`ip`、`cosine` | C++、Python | 通用稠密分层近邻图，支持量化遍历、高精度精排与在线 `Add` / `Remove` 更新。 |
+| [HGraph](hgraph.md) | `"hgraph"` | `float32`、`float16`、`bfloat16`、`int8`；`l2`、`ip`、`cosine`；`binary` 搭配 `hamming` | C++、Python | 通用稠密分层近邻图，支持量化遍历、高精度精排与在线 `Add` / `Remove` 更新。 |
 | [IVF](ivf.md) | `"ivf"` | `float32`、`float16`、`bfloat16`；`l2`、`ip`、`cosine` | C++、Python | 基于质心分桶的倒排索引，适合亿级以上低内存部署与高吞吐批量扫描。 |
 | [SINDI_V2](sindi_v2.md) | `"sindi_v2"` | `sparse`；`ip`（`1 - inner_product`） | C++、Python | 按词项组织的稀疏倒排索引，面向 BM25 与学习型稀疏向量，支持内存与磁盘 I/O。 |
 | [SIMQ](simq.md) | `"simq"` | `float32`、`float16`；`ip`（MaxSim） | C++ | 代表图粗排结合 MaxSim 文档精排的两阶段索引，面向 ColBERT 类多向量检索。 |
@@ -34,7 +34,7 @@ VSAG 通过统一的 `Factory::CreateIndex` 与 `pyvsag.Index` 构建接口覆�
 | --- | --- | --- | --- | --- |
 | [LazyHGraph](lazy_hgraph.md) | `"lazy_hgraph"` | `float32`、`float16`、`bfloat16`；`l2`、`ip`、`cosine` | C++、Python | 起步规模极小的集合：低于 `transition_threshold` 时直接精确平扫，超阈值后原地转为 HGraph。 |
 | [Pyramid](pyramid.md) | `"pyramid"` | `float32`、`float16`、`bfloat16`；`l2`、`ip`、`cosine` | C++ | 查询严格限定在 `/` 层级路径前缀内（`Dataset::Paths`）的多租户或目录检索场景。 |
-| [BruteForce](brute_force.md) | `"brute_force"` | `float32`、`float16`、`bfloat16`；`l2`、`ip`、`cosine` | C++、Python | 全量线性扫描，用于生成精确召回真值（Ground Truth）或数万条以内的小表精确检索。 |
+| [BruteForce](brute_force.md) | `"brute_force"` | `float32`、`float16`、`bfloat16`；`l2`、`ip`、`cosine`；`binary` 搭配 `hamming` | C++、Python | 全量线性扫描，用于生成精确召回真值（Ground Truth）或数万条以内的小表精确检索。 |
 | [WARP](warp.md) | `"warp"` | `float32`、`float16`；`ip`、`l2`（MaxSim） | C++ | 多向量集合的并行全量 MaxSim 精确扫描基线，适合小规模文档库或评估 SIMQ 召回率。 |
 
 ### Tier 3 — 旧版兼容与实验特性
@@ -55,8 +55,8 @@ Tier 3 收录历史快照兼容索引以及需显式开启的实验性算法与�
 
 | 顶层字段 | 类型 | 约束与取值说明 |
 | --- | --- | --- |
-| `dtype` | string | 必填：`"float32"`、`"float16"`、`"bfloat16"`、`"int8"` 或 `"sparse"`（`"sparse"` 专用于 `sindi_v2` 与旧版 `sindi`）。 |
-| `metric_type` | string | 必填：`"l2"`、`"ip"` 或 `"cosine"`（`sindi_v2`、`sindi` 与 `simq` 仅支持 `"ip"`；`warp` 支持 `"ip"` 与 `"l2"`）。 |
+| `dtype` | string | 必填：`"float32"`、`"float16"`、`"bfloat16"`、`"int8"`、`"sparse"` 或 `"binary"`（`"sparse"` 专用于 `sindi_v2` 与旧版 `sindi`；`"binary"` 用于 `hgraph` 与 `brute_force`）。 |
+| `metric_type` | string | 必填：`"l2"`、`"ip"`、`"cosine"` 或 `"hamming"`（`sindi_v2`、`sindi` 与 `simq` 仅支持 `"ip"`；`warp` 支持 `"ip"` 与 `"l2"`；`"hamming"` 搭配 `dtype: "binary"`）。 |
 | `dim` | int | 正整数向量或 token 维度；除 `dtype: "sparse"` 可省略（默认 `4096`）外均为必填。 |
 | `repr` | string | 可选数据形态标识（`"dense"`、`"sparse"` 或 `"multi_vector"`）；`dtype: "sparse"` 时若显式传入须为 `"sparse"`。 |
 | `extra_info_size` | int | 可选定长附加字节宽度（默认 `0`），在支持的索引上随向量存储二进制元数据；见 [Extra Info](../advanced/extra_info.md)。 |

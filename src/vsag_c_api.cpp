@@ -635,6 +635,7 @@ constexpr FeatureNameEntry FEATURE_NAMES[] = {
     {"continue_search_session", vsag::IndexFeature::SUPPORT_CONTINUE_SEARCH_SESSION},
     {"get_stats", vsag::IndexFeature::SUPPORT_GET_STATS},
     {"analyze_index_by_search", vsag::IndexFeature::SUPPORT_ANALYZE_INDEX_BY_SEARCH},
+    {"metric_type_hamming", vsag::IndexFeature::SUPPORT_METRIC_TYPE_HAMMING},
 };
 
 static_assert(sizeof(FEATURE_NAMES) / sizeof(FEATURE_NAMES[0]) ==
@@ -787,6 +788,13 @@ vsag_error_t*
 vsag_dataset_set_int8_vectors(vsag_dataset_t* dataset, const int8_t* vectors) {
     VSAG_REQUIRE(dataset != nullptr, "dataset is NULL");
     dataset->int8_vectors = vectors;
+    return nullptr;
+}
+
+vsag_error_t*
+vsag_dataset_set_binary_vectors(vsag_dataset_t* dataset, const uint8_t* vectors) {
+    VSAG_REQUIRE(dataset != nullptr, "dataset is NULL");
+    dataset->binary_vectors = vectors;
     return nullptr;
 }
 

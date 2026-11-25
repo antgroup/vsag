@@ -108,6 +108,8 @@ metric_type_to_string(MetricType metric_type) {
             return METRIC_IP;
         case MetricType::METRIC_TYPE_COSINE:
             return METRIC_COSINE;
+        case MetricType::METRIC_TYPE_HAMMING:
+            return METRIC_HAMMING;
     }
     return METRIC_L2;
 }

@@ -132,6 +132,7 @@ run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const f
 | `vsag_dataset_set_float32_vectors` | `(vsag_dataset_t* ds, const float* vectors)` | 行优先连续 `num_elements * dim` 个 `float`（对应 `dtype: "float32"`）。 |
 | `vsag_dataset_set_float16_vectors` | `(vsag_dataset_t* ds, const uint16_t* vectors)` | 原始 16 位元素缓冲区，用于 `dtype: "float16"` 或 `"bfloat16"` 索引。 |
 | `vsag_dataset_set_int8_vectors` | `(vsag_dataset_t* ds, const int8_t* vectors)` | 行优先连续 `num_elements * dim` 个 `int8_t`（对应 `dtype: "int8"`）。 |
+| `vsag_dataset_set_binary_vectors` | `(vsag_dataset_t* ds, const uint8_t* vectors)` | 按位打包的向量，每行 `ceil(dim / 8)` 字节，`dim` 按 bit 计（对应 `dtype: "binary"`，见[二进制向量](binary_vectors.md)）。 |
 | `vsag_dataset_set_sparse_vectors` | `(vsag_dataset_t* ds, const uint32_t* ptrs, const uint32_t* idx, const float* vals)` | CSR 稀疏向量：`ptrs` 含 `num_elements + 1` 个偏移量且首元素为 `0`。 |
 
 ## 索引生命周期与变更操作
@@ -240,7 +241,7 @@ inspect_and_diagnose(const char* path) {
 | --- | --- |
 | 构建与变更 | `need_train`、`build`、`add_after_build`、`add_from_empty`、`delete_by_id`、`reset`、`merge_index`、`clone`、`export_model`、`tune` |
 | 检索与过滤 | `knn_search`、`knn_search_with_id_filter`、`knn_search_with_ex_filter`、`knn_iterator_filter_search`、`range_search`、`range_search_with_id_filter`、`batch_search`、`continue_search_session`、`feedback` |
-| 距离度量 | `metric_type_l2`、`metric_type_inner_product`、`metric_type_cosine` |
+| 距离度量 | `metric_type_l2`、`metric_type_inner_product`、`metric_type_cosine`、`metric_type_hamming` |
 | 序列化 | `serialize_file`、`serialize_binary_set`、`serialize_write_func`、`deserialize_file`、`deserialize_binary_set`、`deserialize_reader_set` |
 | 数据与距离计算 | `cal_distance_by_id`、`batch_calc_distance_by_id`、`estimate_memory`、`get_memory_usage`、`check_id_exist`、`get_extra_info_by_id`、`get_raw_vector_by_ids`、`get_data_by_ids`、`export_ids` |
 | 单操作多线程 | `train_with_multi_thread`、`build_with_multi_thread`、`batch_add_with_multi_thread`、`search_one_with_multi_thread`、`batch_search_with_multi_thread` |

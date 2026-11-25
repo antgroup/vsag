@@ -13,9 +13,9 @@ BruteForce 是 VSAG 面向稠密单向量检索的精确扁平索引。查询时
 | --- | --- |
 | 工厂名称 | `"brute_force"` |
 | 层级 / 状态 | Tier 2 — 专用索引 |
-| 支持的 `dtype` | `float32`、`float16`、`bfloat16` |
-| 支持的 `metric_type` | `l2`、`ip`、`cosine` |
-| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq` |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16`、`binary` |
+| 支持的 `metric_type` | `l2`、`ip`、`cosine`；`binary` 向量使用 `hamming` |
+| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`；`binary` 向量固定使用 `binary` |
 | 支持的操作 | `Build`、`Train`、`Add`、`Remove`（`MARK_REMOVE` 与 `FORCE_REMOVE`）、`UpdateVector`、`UpdateAttribute`、`UpdateExtraInfo`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone` |
 | 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（`pyvsag` 中为 `save` / `load`） |
 
@@ -108,7 +108,7 @@ print(hit_ids, hit_dists)
 
 ## 构建参数
 
-`index_param` 为可选项；省略时默认采用内存 `fp32` 扁平存储。公共字段（`dtype`、`metric_type`、`dim` 及可选的 `extra_info_size`）位于顶层（不支持 `dtype: "int8"`）。使用 `dtype: "float16"` 或 `"bfloat16"` 时，C++ 通过 `Dataset::Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区（`pyvsag` 传入 `numpy.float16` 或保存原始位模式的 `numpy.uint16` 数组）。
+`index_param` 为可选项；省略时默认采用内存 `fp32` 扁平存储。公共字段（`dtype`、`metric_type`、`dim` 及可选的 `extra_info_size`）位于顶层（不支持 `dtype: "int8"`）。使用 `dtype: "float16"` 或 `"bfloat16"` 时，C++ 通过 `Dataset::Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区（`pyvsag` 传入 `numpy.float16` 或保存原始位模式的 `numpy.uint16` 数组）。使用 `dtype: "binary"` 搭配 `metric_type: "hamming"` 时，通过 `Dataset::BinaryVectors` 传入按位打包的向量（`pyvsag` 传入 `numpy.uint8`），见[二进制向量](../guide/binary_vectors.md)。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
