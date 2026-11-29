@@ -18,8 +18,10 @@
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
+#include <vector>
 
 #include "impl/allocator/safe_allocator.h"
+#include "vsag/utils.h"
 #include "vsag_exception.h"
 
 namespace vsag {
@@ -100,6 +102,59 @@ TEST_CASE("Balanced KMeans rejects invalid input", "[ut][BalancedKMeans]") {
             balanced_kmeans_partition(rows.data(), rows.size(), 1, 2, 0, allocator.get()),
             VsagException);
     }
+}
+
+TEST_CASE("Balanced KMeans public API returns bounded buckets of row IDs", "[ut][BalancedKMeans]") {
+    const std::array<float, 7> rows = {0.0F, 10.0F, 1.0F, 20.0F, 2.0F, 11.0F, 21.0F};
+    BalancedKMeansPartitionParams params;
+    params.bucket_size = 3;
+    params.seed = 42;
+    const auto result = balanced_kmeans_partition(1, rows.size(), rows.data(), params);
+    REQUIRE(result.has_value());
+    REQUIRE(result->size() == 3);
+
+    std::array<uint64_t, 3> sizes{};
+    std::vector<int64_t> ids;
+    for (uint64_t i = 0; i < result->size(); ++i) {
+        sizes[i] = (*result)[i].size();
+        ids.insert(ids.end(), (*result)[i].begin(), (*result)[i].end());
+    }
+    std::sort(sizes.begin(), sizes.end());
+    std::sort(ids.begin(), ids.end());
+    CHECK(sizes == std::array<uint64_t, 3>{2, 2, 3});
+    CHECK(ids == std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6});
+
+    params.bucket_size = std::numeric_limits<uint64_t>::max();
+    const auto single = balanced_kmeans_partition(1, rows.size(), rows.data(), params);
+    REQUIRE(single.has_value());
+    REQUIRE(single->size() == 1);
+    CHECK(single->front() == ids);
+}
+
+TEST_CASE("Balanced KMeans public API handles empty and invalid input", "[ut][BalancedKMeans]") {
+    const float invalid_row = std::numeric_limits<float>::quiet_NaN();
+    BalancedKMeansPartitionParams params;
+
+    const auto empty = balanced_kmeans_partition(2, 0, nullptr, params);
+    REQUIRE(empty.has_value());
+    CHECK(empty->empty());
+
+    const auto zero_dim = balanced_kmeans_partition(0, 0, nullptr, params);
+    REQUIRE_FALSE(zero_dim.has_value());
+    CHECK(zero_dim.error().type == ErrorType::INVALID_ARGUMENT);
+
+    const auto null_data = balanced_kmeans_partition(1, 1, nullptr, params);
+    REQUIRE_FALSE(null_data.has_value());
+    CHECK(null_data.error().type == ErrorType::INVALID_ARGUMENT);
+
+    const auto nonfinite = balanced_kmeans_partition(1, 1, &invalid_row, params);
+    REQUIRE_FALSE(nonfinite.has_value());
+    CHECK(nonfinite.error().type == ErrorType::INVALID_ARGUMENT);
+
+    params.bucket_size = 0;
+    const auto zero_capacity = balanced_kmeans_partition(1, 0, nullptr, params);
+    REQUIRE_FALSE(zero_capacity.has_value());
+    CHECK(zero_capacity.error().type == ErrorType::INVALID_ARGUMENT);
 }
 
 }  // namespace vsag

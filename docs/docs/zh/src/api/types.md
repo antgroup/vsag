@@ -188,6 +188,50 @@ float kmeans_clustering(uint64_t d, uint64_t n, uint64_t k, const float* x,
 对 `n` 个维度为 `d` 的点运行 k-means，将 `k` 个聚类中心写入预分配的 `centroids`（大小 `k * d`）。
 `dis_type` 是 `"l2"`、`"cosine"`、`"ip"` 之一。返回最终的量化误差。
 
+### `balanced_kmeans_partition`
+
+```cpp
+struct BalancedKMeansPartitionParams {
+    uint64_t bucket_size{1000};
+    uint64_t seed{0};
+};
+
+tl::expected<std::vector<std::vector<int64_t>>, Error>
+balanced_kmeans_partition(uint64_t d, uint64_t n, const float* x,
+                          const BalancedKMeansPartitionParams& params);
+```
+
+输入是按行连续存储的 `n` 个 `d` 维 FP32 向量。缓冲区由调用方持有，函数只在调用期间读取。
+每次递归切分先用平方 L2 距离训练两个质心，再按向量到两个质心的距离差划分。
+
+输入非空且桶上限 `L = params.bucket_size` 为正时，返回 `K = ceil(n / L)` 个非空桶。
+每个从 0 开始的原始行号恰好出现一次，每桶包含 `floor(n / K)` 或 `ceil(n / K)` 行。
+在相同构建环境下使用相同的输入和种子可以复现划分。
+
+维度和桶上限为正时，`n == 0` 返回空列表，此时 `x` 可以为空指针。维度为零、桶上限为零、
+非空输入传入空指针，或输入尺寸或数值超出支持范围，均返回 `INVALID_ARGUMENT`。非空输入的
+`n` 必须能用有符号 32 位整数表示，`d` 不得超过 `INT32_MAX` 的一半，缓冲区字节数必须能用
+`ptrdiff_t` 表示。每行向量须为有限值，平方 L2 范数不超过 `FLT_MAX / 8`，为 FP32 距离计算留出余量。
+
+```cpp
+vsag::BalancedKMeansPartitionParams params;
+params.bucket_size = 3;
+params.seed = 42;
+auto result = vsag::balanced_kmeans_partition(dim, count, vectors.data(), params);
+if (result.has_value()) {
+    const auto& buckets = result.value();  // 按桶分组的原始行号。
+}
+```
+
+[完整 C++ 示例](https://github.com/antgroup/vsag/blob/main/examples/cpp/602_utils_balanced_kmeans_partition.cpp)
+只包含公开头文件，将 7 个二维向量分成 3 个桶并打印结果。在仓库根目录构建并运行：
+
+```bash
+cmake -S . -B build-examples -DENABLE_EXAMPLES=ON
+cmake --build build-examples --target 602_utils_balanced_kmeans_partition
+./build-examples/examples/cpp/602_utils_balanced_kmeans_partition
+```
+
 ### `l2_and_filtering`
 
 ```cpp

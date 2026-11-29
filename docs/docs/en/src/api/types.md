@@ -193,6 +193,55 @@ Runs k-means over `n` points of dimension `d`, writing `k` centroids into the pr
 `centroids` (size `k * d`). `dis_type` is one of `"l2"`, `"cosine"`, `"ip"`. Returns the final
 quantization error.
 
+### `balanced_kmeans_partition`
+
+```cpp
+struct BalancedKMeansPartitionParams {
+    uint64_t bucket_size{1000};
+    uint64_t seed{0};
+};
+
+tl::expected<std::vector<std::vector<int64_t>>, Error>
+balanced_kmeans_partition(uint64_t d, uint64_t n, const float* x,
+                          const BalancedKMeansPartitionParams& params);
+```
+
+Pass `n` contiguous FP32 vectors of dimension `d` in row-major order. The function reads the
+caller-owned buffer only during the call. It uses squared L2 distance and recursively trains
+two centroids, then splits rows by the difference in their distances to the centroids.
+
+For nonempty input and a positive bucket limit `L = params.bucket_size`, the result has
+`K = ceil(n / L)` nonempty buckets. Each zero-based input row index appears exactly once,
+and each bucket holds `floor(n / K)` or `ceil(n / K)` rows. Use the same input, seed,
+and build environment to reproduce a partition.
+
+With a positive dimension and bucket limit, `n == 0` returns an empty list and `x` may be null.
+Zero dimension, zero bucket limit, a null pointer for nonempty input, and unsupported sizes
+or values return `INVALID_ARGUMENT`. For nonempty input, `n` must fit in a signed 32-bit integer,
+`d` must be at most half of `INT32_MAX`, and the buffer size in bytes must fit in `ptrdiff_t`.
+Rows must be finite, with squared L2 norms no greater than `FLT_MAX / 8` to leave headroom
+for FP32 distance calculations.
+
+```cpp
+vsag::BalancedKMeansPartitionParams params;
+params.bucket_size = 3;
+params.seed = 42;
+auto result = vsag::balanced_kmeans_partition(dim, count, vectors.data(), params);
+if (result.has_value()) {
+    const auto& buckets = result.value();  // Input row indices grouped by bucket.
+}
+```
+
+The [complete C++ example](https://github.com/antgroup/vsag/blob/main/examples/cpp/602_utils_balanced_kmeans_partition.cpp)
+uses only public headers and prints the three buckets for seven two-dimensional vectors.
+Build and run it from the repository root:
+
+```bash
+cmake -S . -B build-examples -DENABLE_EXAMPLES=ON
+cmake --build build-examples --target 602_utils_balanced_kmeans_partition
+./build-examples/examples/cpp/602_utils_balanced_kmeans_partition
+```
+
 ### `l2_and_filtering`
 
 ```cpp

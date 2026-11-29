@@ -16,13 +16,16 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <exception>
 #include <limits>
 #include <numeric>
 #include <random>
 
+#include "impl/allocator/safe_allocator.h"
 #include "impl/cluster/kmeans_cluster.h"
 #include "simd/fp32_simd.h"
 #include "utils/float_utils.h"
+#include "vsag/utils.h"
 #include "vsag_exception.h"
 
 namespace vsag {
@@ -30,7 +33,7 @@ namespace {
 
 class BalancedPartitioner {
 public:
-    //this project will reuse the kmeas which is already implemented in the project, so we can use it to implement the balanced partitioner. So we create a kemams object.
+    // Reuse the same KMeansCluster for training at each split.
     BalancedPartitioner(
         const float* data, uint64_t count, uint64_t dim, uint64_t seed, Allocator* allocator)
         : data_(data),
@@ -60,7 +63,7 @@ public:
         const uint64_t mid = begin + left_count;
 
         const float* training_data = this->get_training_data(begin, end);
-        //find the center of the cluster using kmeans.
+        // Train the two centroids used to score the split.
         kmeans_.Run(2,
                     training_data,
                     count,
@@ -181,6 +184,36 @@ balanced_kmeans_partition(const float* data,
     BalancedPartitioner partitioner(data, count, dim, seed, allocator);
     partitioner.Split(0, count, k, 0, labels.data());
     return labels;
+}
+
+tl::expected<std::vector<std::vector<int64_t>>, Error>
+balanced_kmeans_partition(uint64_t d,
+                          uint64_t n,
+                          const float* x,
+                          const BalancedKMeansPartitionParams& params) {
+    if (d == 0 || params.bucket_size == 0) {
+        return tl::unexpected(
+            Error(ErrorType::INVALID_ARGUMENT, "dimension and bucket_size must be positive"));
+    }
+    if (n == 0) {
+        return std::vector<std::vector<int64_t>>{};
+    }
+
+    try {
+        const uint64_t k =
+            n / params.bucket_size + static_cast<uint64_t>(n % params.bucket_size != 0);
+        auto allocator = SafeAllocator::FactoryDefaultAllocator();
+        const auto labels = balanced_kmeans_partition(x, n, d, k, params.seed, allocator.get());
+        std::vector<std::vector<int64_t>> buckets(k);
+        for (uint64_t row = 0; row < n; ++row) {
+            buckets[static_cast<uint64_t>(labels[row])].push_back(static_cast<int64_t>(row));
+        }
+        return buckets;
+    } catch (const VsagException& e) {
+        return tl::unexpected(e.error_);
+    } catch (const std::exception& e) {
+        return tl::unexpected(Error(ErrorType::INTERNAL_ERROR, e.what()));
+    }
 }
 
 }  // namespace vsag

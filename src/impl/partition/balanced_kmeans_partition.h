@@ -20,11 +20,22 @@
 
 namespace vsag {
 
-/// Recursively partitions contiguous FP32 rows using 2-means with squared L2 distance.
-/// Returns one label in [0, k) per row; every label occurs floor(count / k) or
-/// ceil(count / k) times. The allocator must outlive the returned labels.
-/// Throws INVALID_ARGUMENT for invalid sizes, null pointers, or data outside the
-/// finite FP32 training range.
+/**
+ * @brief Recursively partitions FP32 rows using 2-means with squared L2 distance.
+ *
+ * @param data Caller-owned pointer to `count * dim` contiguous float values in row-major
+ *             order. Read only during the call.
+ * @param count Number of rows. Must be positive.
+ * @param dim Number of dimensions. Must be positive.
+ * @param k Number of partitions in `[1, count]`.
+ * @param seed Random seed used to derive each node's training seed.
+ * @param allocator Allocator for the training buffers and labels. Must be non-null and
+ *                  outlive the returned labels.
+ * @return One label in `[0, k)` per input row. Every label occurs `floor(count / k)`
+ *         or `ceil(count / k)` times.
+ * @throws VsagException with INVALID_ARGUMENT for invalid sizes, null pointers,
+ *         or data outside the supported FP32 L2 range.
+ */
 Vector<int32_t>
 balanced_kmeans_partition(const float* data,
                           uint64_t count,
