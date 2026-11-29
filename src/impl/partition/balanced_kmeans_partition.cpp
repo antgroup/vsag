@@ -30,6 +30,7 @@ namespace {
 
 class BalancedPartitioner {
 public:
+    //this project will reuse the kmeas which is already implemented in the project, so we can use it to implement the balanced partitioner. So we create a kemams object.
     BalancedPartitioner(
         const float* data, uint64_t count, uint64_t dim, uint64_t seed, Allocator* allocator)
         : data_(data),
@@ -59,6 +60,7 @@ public:
         const uint64_t mid = begin + left_count;
 
         const float* training_data = this->get_training_data(begin, end);
+        //find the center of the cluster using kmeans.
         kmeans_.Run(2,
                     training_data,
                     count,
