@@ -28,9 +28,11 @@
 #include <tuple>
 #include <vector>
 
+#include "core/temp_dir.h"
 #include "datacell/flatten_datacell.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
+#include "framework/test_reader.h"
 #include "hgraph.h"
 #include "hgraph_fast_build.h"
 #include "impl/allocator/safe_allocator.h"
@@ -110,6 +112,11 @@ public:
         REQUIRE(graph.rabitq_fused_datacell_->GetFusedCodeView(
             graph.label_table_->GetIdByLabel(label), view));
         return view;
+    }
+
+    static uint64_t
+    FusedStride(const HGraph& graph) {
+        return graph.rabitq_fused_datacell_->RecordSize();
     }
 };
 
@@ -340,6 +347,282 @@ const std::string kBruteForceSearchParams =
 
 }  // namespace
 
+TEST_CASE("HGraph scans hot fused records and batch reranks separate supplements",
+          "[ut][hgraph][external_supplement]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 96;
+    const auto bits = GENERATE(1U, 3U);
+    const auto metric =
+        GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_IP);
+    const auto graph_type = GENERATE("nsw", "pipnn");
+    fixtures::TempDir dir("hgraph_external_fused");
+    auto common = MakeCommonParam(dim, 1);
+    common.metric_ = metric;
+    auto json = MakeFusedPiPNNJson(bits, 1, false);
+    json["graph_type"].SetString(graph_type);
+    json["max_degree"].SetInt(64);
+    json["ef_construction"].SetInt(80);
+    json["base_io_type"].SetString("block_memory_io");
+    json["rabitq_fused_layout"].SetString("external_supplement");
+    auto memory = MakeHGraphIndex(json, common);
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    std::iota(labels.begin(), labels.end(), 1000);
+    for (int64_t i = 0; i < count * dim; ++i) {
+        vectors[i] = std::sin(0.017F * i) + std::cos(0.013F * (i + i / dim));
+    }
+    REQUIRE(memory->Build(MakeFloatDataset(vectors, labels, dim, count)).has_value());
+    const auto graph = std::dynamic_pointer_cast<vsag::HGraph>(memory->GetInnerIndex());
+    REQUIRE(vsag::HGraphCodeWriteTestAccess::FusedStride(*graph) == 320);
+    const auto snapshot = memory->Serialize();
+    REQUIRE(snapshot.has_value());
+    json["base_supplement_io_type"].SetString("async_io");
+    const auto path = dir.GenerateRandomFile(false);
+    json["base_supplement_file_path"].SetString(path);
+    auto disk = MakeHGraphIndex(json, common);
+    SECTION("restore writable supplement from a ReaderSet") {
+        vsag::ReaderSet readers;
+        for (const auto& key : snapshot.value().GetKeys()) {
+            readers.Set(key, std::make_shared<fixtures::TestReader>(snapshot.value().Get(key)));
+        }
+        REQUIRE(disk->Deserialize(readers).has_value());
+    }
+    SECTION("restore writable supplement from a BinarySet") {
+        REQUIRE(disk->Deserialize(snapshot.value()).has_value());
+    }
+    REQUIRE(std::filesystem::file_size(path) >= count * ((8 - bits) * 8 + 20));
+    const auto query = MakeFloatQuery(vectors, dim);
+    for (int ef : {16, 80}) {
+        const auto search =
+            fmt::format(R"({{"hgraph":{{"ef_search":{},"rabitq_rerank_candidates":12}}}})", ef);
+        auto expected = memory->KnnSearch(query, 5, search);
+        auto actual = disk->KnnSearch(query, 5, search);
+        REQUIRE(expected.has_value());
+        REQUIRE(actual.has_value());
+        REQUIRE(actual.value()->GetDim() == 5);
+        const auto stats = vsag::JsonType::Parse(actual.value()->GetStatistics());
+        const auto full = stats["rabitq_full_count"].GetUint64();
+        CAPTURE(bits, metric, ef, full);
+        REQUIRE(full >= 5);
+        REQUIRE(full <= 12);
+        REQUIRE(stats["rabitq_filter_count"].GetUint64() >= full);
+        REQUIRE(stats["reorder_distance_count"].GetUint64() == full);
+        REQUIRE(stats["rabitq_reorder_hint_full_count"].GetUint64() == (bits == 1 ? 0 : full));
+        for (int row = 0; row < 5; ++row) {
+            REQUIRE(actual.value()->GetIds()[row] == expected.value()->GetIds()[row]);
+            REQUIRE(actual.value()->GetDistances()[row] == expected.value()->GetDistances()[row]);
+            auto by_id = disk->CalcDistanceById(vectors.data(), actual.value()->GetIds()[row]);
+            REQUIRE(by_id.has_value());
+            REQUIRE(std::abs(by_id.value() - actual.value()->GetDistances()[row]) < 0.001F);
+        }
+    }
+    REQUIRE_FALSE(
+        disk->KnnSearch(query, 5, R"({"hgraph":{"ef_search":16,"rabitq_rerank_candidates":4}})")
+            .has_value());
+    REQUIRE_FALSE(
+        disk->KnnSearch(query, 5, R"({"hgraph":{"ef_search":16,"rabitq_one_bit_search":false}})")
+            .has_value());
+
+    class EvenLabels : public vsag::Filter {
+    public:
+        bool
+        CheckValid(int64_t label) const override {
+            return label % 2 == 0;
+        }
+    };
+    const auto filter = std::make_shared<EvenLabels>();
+    const auto filter_params = fmt::format(
+        R"({{"hgraph":{{"ef_search":{},"rabitq_rerank_candidates":{},"parallelism":2}}}})",
+        count,
+        count);
+    const auto candidates = memory->KnnSearch(query, count, filter_params);
+    REQUIRE(candidates.has_value());
+    const auto filtered = disk->KnnSearch(query, 5, filter_params, filter);
+    REQUIRE(filtered.has_value());
+    const auto filtered_stats = vsag::JsonType::Parse(filtered.value()->GetStatistics());
+    REQUIRE(filtered_stats["parallel_search_fallback_count"].GetUint64() >= 1);
+    int64_t matched = 0;
+    for (int64_t row = 0; row < candidates.value()->GetDim() and matched < 5; ++row) {
+        const auto id = candidates.value()->GetIds()[row];
+        if (filter->CheckValid(id)) {
+            REQUIRE(matched < filtered.value()->GetDim());
+            REQUIRE(filtered.value()->GetIds()[matched] == id);
+            REQUIRE(filtered.value()->GetDistances()[matched] ==
+                    candidates.value()->GetDistances()[row]);
+            ++matched;
+        }
+    }
+    REQUIRE(matched > 0);
+    REQUIRE(filtered.value()->GetDim() == matched);
+
+    std::vector<int64_t> extra_id{1000 + count};
+    std::vector<float> extra(vectors.begin() + dim, vectors.begin() + 2 * dim);
+    auto extra_row = MakeFloatDataset(extra, extra_id, dim, 1);
+    auto added = disk->Add(extra_row);
+    REQUIRE(added.has_value());
+    REQUIRE(added.value().empty());
+    for (auto& value : extra) {
+        value += 0.4F;
+    }
+    auto updated = disk->UpdateVector(extra_id.front(), extra_row, true);
+    REQUIRE(updated.has_value());
+    REQUIRE(updated.value());
+    auto saved = disk->Serialize();
+    REQUIRE(saved.has_value());
+    auto restored_json = MakeFusedPiPNNJson(bits, 1, false);
+    restored_json["graph_type"].SetString(graph_type);
+    restored_json["max_degree"].SetInt(64);
+    restored_json["ef_construction"].SetInt(80);
+    restored_json["base_io_type"].SetString("block_memory_io");
+    restored_json["rabitq_fused_layout"].SetString("external_supplement");
+    auto restored = MakeHGraphIndex(restored_json, common);
+    REQUIRE(restored->Deserialize(saved.value()).has_value());
+    const auto before = disk->CalcDistanceById(vectors.data(), extra_id.front());
+    const auto after = restored->CalcDistanceById(vectors.data(), extra_id.front());
+    REQUIRE(before.has_value());
+    REQUIRE(after.has_value());
+    REQUIRE(before.value() == after.value());
+    const auto unlocked = R"({"hgraph":{"ef_search":16,"parallelism":1,"search_no_lock":true}})";
+    REQUIRE_FALSE(restored->KnnSearch(query, 5, unlocked).has_value());
+    REQUIRE(restored->SetImmutable().has_value());
+    REQUIRE(restored->KnnSearch(query, 5, unlocked).has_value());
+    std::filesystem::resize_file(path, 0);
+    const auto truncated = disk->KnnSearch(query, 5, R"({"hgraph":{"ef_search":16}})");
+    REQUIRE_FALSE(truncated.has_value());
+    // File backends throw INTERNAL_ERROR on a short read. A false MultiRead returns READ_ERROR.
+    const auto error = truncated.error().type;
+    REQUIRE((error == vsag::ErrorType::INTERNAL_ERROR or error == vsag::ErrorType::READ_ERROR));
+}
+
+TEST_CASE("External fused KNN preserves survivors across queue modes",
+          "[ut][hgraph][external_supplement]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 64;
+    const auto bits = GENERATE(1U, 3U);
+    const bool support_duplicate = GENERATE(false, true);
+    CAPTURE(bits, support_duplicate);
+    auto json = MakeFusedPiPNNJson(bits, 1, false);
+    json["graph_type"].SetString("nsw");
+    json["max_degree"].SetInt(64);
+    json["ef_construction"].SetInt(80);
+    json["rabitq_fused_layout"].SetString("external_supplement");
+    json["support_duplicate"].SetBool(support_duplicate);
+    auto index = MakeHGraphIndex(json, MakeCommonParam(dim, 1));
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    std::iota(labels.begin(), labels.end(), 1000);
+    for (int64_t i = 0; i < count * dim; ++i) {
+        vectors[i] = std::sin(0.017F * i) + std::cos(0.013F * (i + i / dim));
+    }
+    std::copy_n(vectors.begin(), dim, vectors.begin() + dim);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, labels, dim, count)).has_value());
+    const auto query = MakeFloatQuery(vectors, dim);
+    class AtLeastLabel : public vsag::Filter {
+    public:
+        explicit AtLeastLabel(int64_t first) : first_(first) {
+        }
+        bool
+        CheckValid(int64_t label) const override {
+            return label >= first_;
+        }
+
+    private:
+        int64_t first_;
+    };
+    const auto accept_all = std::make_shared<AtLeastLabel>(labels.front());
+    for (int ef : {8, 32, 96}) {
+        const auto search = fmt::format(R"({{"hgraph":{{"ef_search":{}}}}})", ef);
+        const auto plain = index->KnnSearch(query, 5, search);
+        const auto filtered = index->KnnSearch(query, 5, search, accept_all);
+        REQUIRE(plain.has_value());
+        REQUIRE(filtered.has_value());
+        REQUIRE(plain.value()->GetDim() == 5);
+        REQUIRE(filtered.value()->GetDim() == 5);
+        for (int64_t i = 0; i < 5; ++i) {
+            REQUIRE(plain.value()->GetIds()[i] == filtered.value()->GetIds()[i]);
+            REQUIRE(plain.value()->GetDistances()[i] == filtered.value()->GetDistances()[i]);
+        }
+        const auto plain_stats = vsag::JsonType::Parse(plain.value()->GetStatistics());
+        const auto filtered_stats = vsag::JsonType::Parse(filtered.value()->GetStatistics());
+        for (const auto* key : {"hops", "reorder_candidate_count", "reorder_distance_count"}) {
+            REQUIRE(plain_stats[key].GetUint64() == filtered_stats[key].GetUint64());
+        }
+    }
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = 5;
+    request.params_str_ = R"({"hgraph":{"ef_search":96}})";
+    const auto plain = index->SearchWithRequest(request);
+    REQUIRE(plain.has_value());
+    REQUIRE(plain.value()->GetDim() == 5);
+    const auto cutoff = plain.value()->GetDistances()[2];
+    request.threshold_ = cutoff;
+    const auto limited = index->SearchWithRequest(request);
+    REQUIRE(limited.has_value());
+    const auto* distances = plain.value()->GetDistances();
+    const auto eligible =
+        std::count_if(distances, distances + 5, [cutoff](float d) { return d <= cutoff; });
+    REQUIRE(limited.value()->GetDim() == eligible);
+    for (int64_t i = 0; i < eligible; ++i) {
+        REQUIRE(limited.value()->GetIds()[i] == plain.value()->GetIds()[i]);
+        REQUIRE(limited.value()->GetDistances()[i] == distances[i]);
+    }
+    // Only the last two labels are eligible, but traversal may expand any node.
+    const auto first = labels[count - 2];
+    const auto selective = index->KnnSearch(
+        query, 5, R"({"hgraph":{"ef_search":96}})", std::make_shared<AtLeastLabel>(first));
+    REQUIRE(selective.has_value());
+    REQUIRE(selective.value()->GetDim() == 2);
+    const auto* ids = selective.value()->GetIds();
+    REQUIRE(std::min(ids[0], ids[1]) == first);
+    REQUIRE(std::max(ids[0], ids[1]) == labels.back());
+}
+
+TEST_CASE("External fused reranking follows the kth full distance",
+          "[ut][hgraph][external_supplement]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 96;
+    auto json = MakeFusedPiPNNJson(3, 1, false);
+    json["graph_type"].SetString("nsw");
+    json["max_degree"].SetInt(64);
+    json["ef_construction"].SetInt(80);
+    json["rabitq_fused_layout"].SetString("external_supplement");
+    auto index = MakeHGraphIndex(json, MakeCommonParam(dim, 1));
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    std::iota(labels.begin(), labels.end(), 1000);
+    for (int64_t i = 0; i < count * dim; ++i) {
+        vectors[i] = std::sin(0.017F * i) + std::cos(0.013F * (i + i / dim));
+    }
+    REQUIRE(index->Build(MakeFloatDataset(vectors, labels, dim, count)).has_value());
+    const auto query = MakeFloatQuery(vectors, dim);
+    const auto run = [&](float error_rate, uint32_t cap) {
+        auto params = vsag::JsonType::Parse(R"({"hgraph":{"ef_search":8}})");
+        params["hgraph"]["rabitq_error_rate"].SetFloat(error_rate);
+        if (cap != 0) {
+            params["hgraph"]["rabitq_rerank_candidates"].SetUint64(cap);
+        }
+        const auto result = index->KnnSearch(query, 1, params.Dump());
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 1);
+        const auto stats = vsag::JsonType::Parse(result.value()->GetStatistics());
+        const auto candidates = stats["reorder_candidate_count"].GetUint64();
+        const auto full = stats["reorder_distance_count"].GetUint64();
+        REQUIRE(full == stats["rabitq_full_count"].GetUint64());
+        return std::make_pair(full, candidates);
+    };
+    // Tight bounds let the bootstrap establish a threshold well before the explicit cap.
+    const auto [tight_full, tight_candidates] = run(0.001F, 32);
+    REQUIRE(tight_full < tight_candidates);
+    REQUIRE(tight_full < 8);
+
+    // Loose bounds require more than ef full scores unless a caller supplies a hard cap.
+    const auto [loose_full, loose_candidates] = run(100000.0F, 0);
+    REQUIRE(loose_full > 8);
+    REQUIRE(loose_full <= loose_candidates);
+    REQUIRE(run(100000.0F, 3).first == 3);
+}
+
 TEST_CASE("HGraph PiPNN encodes each fused input once and preserves compacted rows",
           "[ut][hgraph][pipnn][fused][preencode]") {
     constexpr int64_t dim = 32;
@@ -485,7 +768,7 @@ TEST_CASE("HGraph Tune requires a complete source after Add",
         "base_quantization_type": "sq8",
         "max_degree": 8,
         "ef_construction": 32,
-        "build_thread_count": 1,
+        "build_thread_count": 2,
         "store_raw_vector": true
     })");
     if (source == "precise") {
@@ -592,6 +875,38 @@ TEST_CASE("HGraph Tune requires a complete source after Add",
     }
 }
 
+TEST_CASE("HGraph build_thread_count 1 inserts serially even with an attached pool",
+          "[ut][hgraph][add]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 64;
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = 1000 + i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = std::sin(static_cast<float>(i * dim + d));
+        }
+    }
+    // The pool is attached the way an Engine Resource attaches one; any submission fails.
+    auto pool = std::make_shared<ArmableRejectingThreadPool>();
+    auto pooled_common = MakeCommonParam(dim);
+    pooled_common.thread_pool_ = std::make_shared<vsag::SafeThreadPool>(pool);
+    auto pooled = MakeHGraphIndex(MakeFp32HGraphJson(false), pooled_common);
+    auto unpooled = MakeHGraphIndex(MakeFp32HGraphJson(false), MakeCommonParam(dim));
+    pool->SetRejectSubmissions(true);
+    std::vector<std::string> serialized;
+    for (const auto& index : {pooled, unpooled}) {
+        auto added = index->Add(MakeFloatDataset(vectors, ids, dim, count));
+        REQUIRE(added.has_value());
+        REQUIRE(added.value().empty());
+        std::stringstream stream;
+        REQUIRE(index->Serialize(stream).has_value());
+        serialized.push_back(stream.str());
+    }
+    // Serial insertion with the seeded level generator gives the same graph as no pool.
+    REQUIRE(serialized[0] == serialized[1]);
+}
+
 TEST_CASE("HGraph restore preserves unfinished reservations before a later Add",
           "[ut][hgraph][add][hgraph_tune_incomplete_source][hgraph_restore_reservation]") {
     const auto restore_mode =
@@ -600,7 +915,7 @@ TEST_CASE("HGraph restore preserves unfinished reservations before a later Add",
     auto pool = std::make_shared<ArmableRejectingThreadPool>();
     auto common = MakeCommonParam(4);
     common.thread_pool_ = std::make_shared<vsag::SafeThreadPool>(pool);
-    auto parameters = MakeFp32HGraphJson(false);
+    auto parameters = MakeFp32HGraphJson(false, 2);
     auto index = MakeHGraphIndex(parameters, common);
     std::vector<float> vectors{0, 0, 0, 0, 1, 1, 1, 1};
     std::vector<int64_t> labels{10, 20};
@@ -699,7 +1014,7 @@ TEST_CASE("HGraph Tune coverage follows code compaction",
     auto pool = std::make_shared<ArmableRejectingThreadPool>();
     auto common_param = MakeCommonParam(dim);
     common_param.thread_pool_ = std::make_shared<vsag::SafeThreadPool>(pool);
-    auto parameters = MakeFp32HGraphJson(false);
+    auto parameters = MakeFp32HGraphJson(false, 2);
     parameters["support_force_remove"].SetBool(true);
     auto index = MakeHGraphIndex(parameters, common_param);
     std::vector<float> vectors{0, 0, 0, 0, 1, 1, 1, 1};
@@ -2571,7 +2886,7 @@ TEST_CASE("HGraph Merge rejects unfinished inputs before copying any unit",
     auto pool = std::make_shared<ArmableRejectingThreadPool>();
     auto common = MakeCommonParam(4);
     common.thread_pool_ = std::make_shared<vsag::SafeThreadPool>(pool);
-    auto param = MakeFp32HGraphJson(false);
+    auto param = MakeFp32HGraphJson(false, 2);
     auto source = MakeHGraphIndex(param, common);
     std::vector<float> vectors{0, 0, 0, 0, 1, 1, 1, 1};
     std::vector<int64_t> labels{10, 20};

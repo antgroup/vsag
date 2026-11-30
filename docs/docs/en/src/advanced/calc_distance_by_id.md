@@ -107,13 +107,16 @@ PQFS is supported as IVF base bucket encoding, not as flat reorder encoding: fla
   detect missing IDs.
 - With `topk == -1`, the raw-pointer batch overload returns one row with `count` distances. The
   `DatasetPtr` overload returns `NumElements()` rows with `count` distances each. Both preserve
-  input order and do not return IDs. `GetValids()` has `NumElements() * count` entries, aligned with
-  the input ID order (row-major for multi-query).
+  input order and do not return IDs. `GetValids()` has one flag per requested ID, in the same order
+  (row-major for multi-query), so in this mode its length equals `NumElements() * Dim()`.
 - With `topk > 0`, the batch overload returns the smallest `min(topk, count)` distances per
-  query, sorted ascending, and `GetIds()` contains the corresponding IDs. `GetValids()` has
-  `NumElements() * Dim()` entries aligned with the output order. Missing IDs are ordered after valid
+  query, sorted ascending, and `GetIds()` contains the corresponding IDs. `GetValids()` has one flag
+  per returned distance, i.e. `min(topk, count)` per query row. Missing IDs are ordered after valid
   distances regardless of their sign: they only appear when fewer than `topk` valid IDs exist, with a
   `NaN` distance and `Valids` false.
+- In both modes `GetValids()` has one entry per entry of `GetDistances()`, i.e.
+  `NumElements() * Dim()` entries; batch results always populate `NumElements()`/`Dim()`. In top-k
+  mode the per-row flag count is the truncated `min(topk, count)`, not the number of requested IDs.
 - The distance metric (IP / L2 / cosine) follows the `metric_type` chosen at index
   construction; see [Metric Semantics](../resources/metric_semantics.md).
 
@@ -237,7 +240,10 @@ Indexes that do not implement the API surface for a given overload return an
 - The query dimension (for dense overloads) must match the index dimension.
 - The batch overload has a default implementation that loops over single-ID calls;
   some indexes override it for batch-level optimization.
-- Binding surfaces (Python, Node.js, C API) keep their existing signatures: batch calls report
-  missing IDs as `NaN` distances, and single-ID calls on a missing ID return an error.
+- The Python and Node.js bindings expose only the batch form (`calc_distances_by_id` /
+  `calcDistancesById`); they return distances without the validity flags, so a missing or removed
+  ID surfaces as a `NaN` distance (test with `numpy.isnan` / `Number.isNaN`) instead of an error.
+  Errors are reserved for invalid calls, such as a mismatched query length or an unsupported index
+  type.
 - Like all VSAG read-only APIs, these methods are safe to call concurrently with other
   read-only operations (e.g. `KnnSearch`).

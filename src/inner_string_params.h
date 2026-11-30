@@ -50,6 +50,7 @@ const char* const HGRAPH_USE_ELP_OPTIMIZER_KEY = "use_elp_optimizer";
 const char* const HGRAPH_IGNORE_REORDER_KEY = "ignore_reorder";
 const char* const HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY = "build_by_base";
 const char* const HGRAPH_RABITQ_FUSED_DATACELL_KEY = "rabitq_fused_datacell";
+inline constexpr char HGRAPH_RABITQ_FUSED_LAYOUT_KEY[] = "rabitq_fused_layout";
 const char* const HGRAPH_USE_REVERSE_EDGES_KEY = "use_reverse_edges";
 const char* const HGRAPH_PERSIST_SOURCE_ID_KEY = "persist_source_id";
 const char* const HGRAPH_MCI_KEY = "mci";
@@ -66,6 +67,15 @@ const char* const PYRAMID_PERSIST_SOURCE_ID_KEY = "persist_source_id";
 const char* const PYRAMID_STORE_PATHS_KEY = "store_paths";
 const char* const HGRAPH_MCI_DELETE_CLIQUE_SIZE_THRESHOLD_KEY = "mci_delete_clique_size_threshold";
 const char* const HGRAPH_MCI_DELETE_NODE_MCT_THRESHOLD_KEY = "mci_delete_node_mct_threshold";
+
+// hgraph search param keys
+const char* const SEARCH_NO_LOCK_KEY = "search_no_lock";
+const char* const MCI_PACKED_FILTER_KEY = "mci_packed_filter";
+const char* const MCI_BATCH_DISTANCE_KEY = "mci_batch_distance";
+const char* const MCI_ACTIVATION_CAP_KEY = "mci_activation_cap";
+const char* const MCI_HOPS_LIMIT_KEY = "mci_hops_limit";
+const char* const MCI_EXPANSION_IDLE_WINDOW_KEY = "mci_expansion_idle_window";
+
 const char* const LABEL_REMAP_TYPE_VALUE_ROBIN = "robin";
 const char* const LABEL_REMAP_TYPE_VALUE_PG = "pg";
 const char* const GRAPH_KEY = "graph";

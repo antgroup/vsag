@@ -4,10 +4,12 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -21,7 +23,96 @@ import daily_window as window_helper
 from tests.scripts.test_team_test_shards import MOCK
 
 
+def use_fixture_quarantines(test_case):
+    matrix = dp.load(dp.HERE / "daily_matrix.json")
+    matrix["quarantine"] = [
+        {"key": dp.digest(["fixture", metric]), "case": "(Daily) HGraph Duplicate",
+         "reason": "Known fixture failure",
+         "tracking": "https://github.com/antgroup/vsag/issues/3225"}
+        for metric in ("l2", "cosine")
+    ]
+    original = dp.load
+
+    def load(path):
+        return matrix if Path(path).name == "daily_matrix.json" else original(path)
+
+    patcher = patch.object(dp, "load", side_effect=load)
+    patcher.start()
+    test_case.addCleanup(patcher.stop)
+    return matrix["quarantine"]
+
 class DailyPlanTests(unittest.TestCase):
+    def test_pipnn_cache_is_shared_functional_ownership(self):
+        case = {"name": "PiPNN cache version and structural validation",
+                "tags": "[ft][pipnn_cache]"}
+        self.assertEqual(dp.owner(case, "functional"), "other")
+        self.assertEqual(dp.owner({**case, "tags": "[ft][hgraph][pipnn_cache]"},
+                                  "functional"), "hgraph")
+
+    def test_pr_inventory_command_checks_compiled_daily_registrations(self):
+        checker = ROOT / "scripts/testing/check_daily_functional_inventory.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "functests"
+            fixture = MOCK.replace(
+                "if args[0] == '~[daily]':",
+                "if args[0] == '~[.]':\n"
+                "    selected = [case for case in cases if '[.]' not in case['tags']]\n"
+                "elif args[0] == '~[daily]':",
+            ).replace("root = ET.Element('Catch2TestRun')",
+                      "raise AssertionError('The checker must only list tests')")
+            binary.write_text("#!" + sys.executable + "\n" + fixture)
+            binary.chmod(0o755)
+            pipnn = {"name": "PiPNN cache version and structural validation",
+                     "tags": "[ft][pipnn_cache]"}
+            for i, (extra, expected) in enumerate((
+                ([], ""),
+                ([{"name": "unclassified daily", "tags": "[ft][daily][new_family]"}],
+                 "Unclassified functional test: unclassified daily"),
+                ([{"name": "ambiguous index", "tags": "[ft][hgraph][pyramid]"}],
+                 "Ambiguous index ownership: ambiguous index"),
+                ([{"name": pipnn["name"].upper(), "tags": "[ft][pyramid]"}],
+                 "A case-insensitive Catch2 group crosses budget owners: "
+                 "'PIPNN CACHE VERSION AND STRUCTURAL VALIDATION' (pyramid), "
+                 "'PiPNN cache version and structural validation' (other)"),
+            )):
+                with self.subTest(expected=expected):
+                    binary.with_suffix(".json").write_text(json.dumps({"cases": [pipnn, *extra]}))
+                    result = subprocess.run([sys.executable, checker, binary, root / str(i)],
+                                            capture_output=True, text=True)
+                    if expected:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn(expected, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("ownership verified for 1 tests", result.stdout)
+
+    def test_pr_inventory_command_preserves_cancellation_signal(self):
+        checker = ROOT / "scripts/testing/check_daily_functional_inventory.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary, started = root / "functests", root / "started"
+            binary.write_text("#!" + sys.executable + "\n" + MOCK)
+            binary.chmod(0o755)
+            binary.with_suffix(".json").write_text(json.dumps({
+                "cases": [], "listing_started": str(started), "listing_sleep": 10,
+            }))
+            with subprocess.Popen([sys.executable, checker, binary, root / "logs"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    deadline = time.monotonic() + 5
+                    while not started.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.025)
+                    self.assertTrue(started.exists(), "Catch2 listing did not start")
+                    process.send_signal(signal.SIGTERM)
+                    _, stderr = process.communicate(timeout=5)
+                    self.assertEqual(process.returncode, 128 + signal.SIGTERM, stderr)
+                    self.assertNotIn("Nightly functional inventory failed", stderr)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+
     def context(self, date="2026-11-02"):
         return dp.context("a" * 40, "2026-11-01T18:00:00Z", date)
 
@@ -51,11 +142,13 @@ class DailyPlanTests(unittest.TestCase):
         self.assertIsNone(unknown["estimate_seconds"])
 
     def test_quarantine_is_exact_rotation_only_and_visible_not_passed(self):
-        rule = dp.load(dp.HERE / "daily_matrix.json")["quarantine"][0]
+        rules = use_fixture_quarantines(self)
+        rule = rules[0]
         bad = {**self.unit(rule["key"]), "mode": "rotation", "configuration": {"metric": "l2", "dim": 1536},
                "tests": [{"name": rule["case"]}]}
         other = {**bad, "key": "other"}
-        plan = dp.build_plan(self.context(), "env", [self.unit()], [bad, other, {**bad, "key": dp.load(dp.HERE / "daily_matrix.json")["quarantine"][1]["key"]}])
+        second_bad = {**bad, "key": rules[1]["key"]}
+        plan = dp.build_plan(self.context(), "env", [self.unit()], [bad, other, second_bad])
         self.assertEqual([u["key"] for day in plan["rotation"] for u in day], ["other"])
         self.assertEqual(plan["quarantines"][0]["status"], "not_validated")
         self.assertEqual(plan["quarantines"][0]["configuration"], bad["configuration"])
@@ -88,8 +181,8 @@ class DailyPlanTests(unittest.TestCase):
             dp.quarantine_extensions([bad], [rule, rule])
 
     def test_execution_parts_keep_the_parent_rotation_and_quarantine(self):
-        rules = dp.load(dp.HERE / "daily_matrix.json")["quarantine"]
-        rule = next(rule for rule in rules if rule["case"] == "(Daily) HGraph Duplicate")
+        rules = use_fixture_quarantines(self)
+        rule = rules[0]
         core = {**self.unit(), "tests": [{"name": "core", "source_file": "tests/core.cpp",
                                          "tags": "[build]"}]}
         date = dt.date.fromisoformat(self.context()["logical_date"])
@@ -131,10 +224,11 @@ class DailyPlanTests(unittest.TestCase):
                 self.assertCountEqual(shard_keys, [u["key"] for u in split["selected"]])
 
     def test_quarantine_is_not_duplicated_in_four_shard_summary(self):
-        rule = dp.load(dp.HERE / "daily_matrix.json")["quarantine"][0]
+        rules = use_fixture_quarantines(self)
+        rule = rules[0]
         bad = {**self.unit(rule["key"]), "mode": "rotation", "tests": [{"name": rule["case"]}]}
         parent = dp.build_plan(self.context(), "env", [self.unit(str(i)) for i in range(4)],
-                               [{**bad, "key": r["key"]} for r in dp.load(dp.HERE / "daily_matrix.json")["quarantine"]])
+                               [{**bad, "key": r["key"]} for r in rules])
         results = []
         for i in range(4):
             plan = dp.shard_plan(parent, i, 4)
@@ -410,7 +504,7 @@ class DailyPlanTests(unittest.TestCase):
         with patch.object(dp, "policy", return_value=policy):
             text = report.markdown(summary)
         self.assertIn("23:00–09:00", text)
-        self.assertNotIn("22:00–08:00", text)
+        self.assertNotIn("21:17–07:17", text)
 
     def test_stage_guard_exports_only_remaining_job_minutes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -784,7 +878,7 @@ class DailyNamedCountTests(unittest.TestCase):
         self.assertEqual(counts["selected"], 0)
         self.assertEqual(counts["command_groups"], {"linux": "passed"})
 
-    def test_summary_requires_extra_proposal_when_planner_succeeded(self):
+    def test_summary_skips_extra_proposal_for_skipped_or_cancelled_planner(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             dp.write(root / "result.json", self.named_result())
@@ -792,13 +886,16 @@ class DailyNamedCountTests(unittest.TestCase):
                        str(root / "result.json"), "--expected-lanes", "x86",
                        "--extra-proposal", str(root / "missing-proposal.json"),
                        "--summary", str(root / "summary.md"), "--json", str(root / "summary.json")]
-            for planner_result in ("skipped", "success"):
+            for base_result, planner_result, extra_result, failure in (
+                    ("failure", "skipped", "skipped", "daily_test_asan_x86: failure"),
+                    ("success", "cancelled", "cancelled", "daily-extra-plan: cancelled"),
+                    ("success", "failure", "skipped", "daily-extra-plan: failure"),
+                    ("success", "success", "success", None)):
                 with self.subTest(planner_result=planner_result):
-                    base_result = "failure" if planner_result == "skipped" else "success"
                     env = {**os.environ, "NEEDS_JSON": json.dumps({
                         "daily_test_asan_x86": {"result": base_result},
                         "daily-extra-plan": {"result": planner_result},
-                        "daily-extra-x86": {"result": "skipped" if base_result == "failure" else "success"},
+                        "daily-extra-x86": {"result": extra_result},
                     })}
                     process = subprocess.run(command, env=env, capture_output=True)
                     self.assertEqual(process.returncode, 1, process.stderr)
@@ -806,8 +903,9 @@ class DailyNamedCountTests(unittest.TestCase):
                     self.assertEqual(summary["status"], "failed")
                     self.assertEqual(summary["case_counts"]["selected"], 1)
                     self.assertNotIn("extra_coverage", summary)
-                    if planner_result == "skipped":
-                        self.assertIn("Workflow dependency daily_test_asan_x86: failure", summary["failures"])
+                    if failure is not None:
+                        self.assertIn("Workflow dependency " + failure, summary["failures"])
+                    if planner_result in ("skipped", "cancelled"):
                         self.assertEqual(summary["coverage_gaps"], [])
                         self.assertFalse(summary["incomplete"])
                     else:
@@ -870,6 +968,50 @@ class DailyNamedCountTests(unittest.TestCase):
                         if supplemental != "success":
                             self.assertIn("Workflow dependency daily-extra-x86: " + supplemental,
                                           result["failures"])
+
+    def test_summary_reconciles_manifest_after_planner_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dp.write(root / "result.json", self.named_result())
+            extra_lanes = [f"daily-extra-x86-functests-shard{i}" for i in range(4)]
+            command = [sys.executable, str(ROOT / "scripts/testing/daily_report.py"),
+                       str(root / "result.json"), "--expected-file", str(root / "expected.json"),
+                       "--extra-proposal", str(root / "missing-proposal.json"),
+                       "--summary", str(root / "summary.md"), "--json", str(root / "summary.json")]
+            for supplemental, has_extra, missing_base in (
+                    ("skipped", False, False),
+                    ("cancelled", False, True),
+                    ("cancelled", True, False)):
+                with self.subTest(supplemental=supplemental, has_extra=has_extra, missing_base=missing_base):
+                    mandatory = ["x86", "required-lane"] if missing_base else ["x86"]
+                    dp.write(root / "expected.json", mandatory + extra_lanes)
+                    args = command.copy()
+                    if has_extra:
+                        dp.write(root / "extra.json", self.named_result(extra_lanes[0]))
+                        args.insert(3, str(root / "extra.json"))
+                    env = {**os.environ, "NEEDS_JSON": json.dumps({
+                        "daily_test_asan_x86": {"result": "cancelled" if missing_base else "success"},
+                        "daily-extra-plan": {"result": "cancelled"},
+                        "daily-extra-x86": {"result": supplemental},
+                    })}
+                    process = subprocess.run(args, env=env, capture_output=True)
+                    self.assertEqual(process.returncode, 1, process.stderr)
+                    result = dp.load(root / "summary.json")
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(result["case_counts"]["selected"], 1)
+                    self.assertEqual(result.get("extra_coverage_blocked", False), not has_extra)
+                    self.assertEqual(result["incomplete"], has_extra or missing_base)
+                    gaps = " ".join(result["coverage_gaps"])
+                    self.assertNotIn("missing-proposal.json", gaps)
+                    self.assertEqual("required-lane" in gaps, missing_base)
+                    self.assertNotIn(extra_lanes[0], gaps)
+                    for lane in extra_lanes[1:]:
+                        self.assertEqual(lane in gaps, has_extra)
+                    self.assertIn("Workflow dependency daily-extra-plan: cancelled", result["failures"])
+                    self.assertEqual("Workflow dependency daily-extra-x86: cancelled" in result["failures"],
+                                     supplemental == "cancelled")
+                    self.assertEqual("Skipped after a required job" in (root / "summary.md").read_text(),
+                                     not has_extra)
 
     def test_missing_lane_preserves_counts_and_fails(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -935,9 +1077,9 @@ class DailyNamedCountTests(unittest.TestCase):
         self.assertNotEqual(daily_counts.case_identity({"source_file": "src/a_test.cpp", "name": "a"}),
                             daily_counts.case_identity({"source_file": "tests/a_test.cpp", "name": "a"}))
 
-    def test_second_quarantine_keeps_other_duplicate_configurations(self):
-        rules = dp.load(dp.HERE / "daily_matrix.json")["quarantine"]
-        cosine = next(r for r in rules if r["key"] == "df2ccbce1f3092b1dc00a580b4e6e2176e55e694eca7ed7c222ae100d1618bb5")
+    def test_exact_quarantine_keeps_other_duplicate_configurations(self):
+        rules = use_fixture_quarantines(self)
+        cosine = rules[1]
         unit = {**self.unit(cosine["key"]), "mode": "rotation", "tests": [{"name": cosine["case"]}]}
         kept, excluded = dp.quarantine_extensions([unit, {**unit, "key": "different-configuration"}], [cosine])
         self.assertEqual([u["key"] for u in kept], ["different-configuration"])
@@ -996,7 +1138,8 @@ class DailyNamedCountTests(unittest.TestCase):
         self.assertEqual(daily_counts.named_status(unit, skipped, tests[0], "failed"), "not_run")
 
     def test_stale_quarantine_fails_and_unrelated_profiles_stay_independent(self):
-        rule = dp.load(dp.HERE / "daily_matrix.json")["quarantine"][0]
+        rules = use_fixture_quarantines(self)
+        rule = rules[0]
         for extension in ([], [{**self.unit("changed-key"), "mode": "rotation", "tests": [{"name": "renamed case"}]}]):
             with self.assertRaisesRegex(dp.PlanError, "Stale or mistargeted"):
                 dp.quarantine_extensions(extension, [rule])
@@ -1037,7 +1180,8 @@ class DailyNamedCountTests(unittest.TestCase):
                     self.assertTrue(all(r["configuration"] is None for r in plan["quarantines"]))
 
     def test_inactive_quarantine_is_visible_once_per_sharded_lane_not_a_pass(self):
-        rule = dp.load(dp.HERE / "daily_matrix.json")["quarantine"][0]
+        rules = use_fixture_quarantines(self)
+        rule = rules[0]
         extension = {**self.unit("new-configuration"), "mode": "rotation",
                      "tests": [{"name": rule["case"]}]}
         core = [{**self.unit(str(i)), "tests": [{"name": f"core{i}", "binary": "functests",
@@ -1068,7 +1212,8 @@ class DailyNamedCountTests(unittest.TestCase):
         self.assertEqual(report.summarize(results)["status"], "failed")
 
     def test_core_quarantine_is_rejected_even_with_rotating_siblings(self):
-        rule = dp.load(dp.HERE / "daily_matrix.json")["quarantine"][0]
+        rules = use_fixture_quarantines(self)
+        rule = rules[0]
         core = {**self.unit(rule["key"]), "tests": [{"name": rule["case"]}]}
         sibling = {**core, "key": "sibling", "mode": "rotation"}
         with self.assertRaisesRegex(dp.PlanError, "core configuration"):

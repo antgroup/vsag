@@ -2,7 +2,7 @@
 
 Tracking: [CI layering plan #3225](https://github.com/antgroup/vsag/issues/3225).
 Nightly CI runs the complete regression profile on upstream `main` every day at
-**22:00 Asia/Shanghai (14:00 UTC, `0 14 * * *`)**. Only that cron in the canonical
+**21:17 Asia/Shanghai (13:17 UTC, `17 13 * * *`)**. Only that cron in the canonical
 repository selects regression; the weekly build-performance cron remains separate.
 The former weekday runtime Performance cron is removed; its manual profile remains
 available. Future performance regression on dedicated Team CI resources is separate
@@ -11,15 +11,17 @@ work, not enabled here.
 The workflow filename `daily_test.yml`, helper names, `VSAG_DAILY_*` variables,
 `[daily]` test tags and artifact identifiers stay unchanged for compatibility.
 The Actions entry is **Nightly CI**, with one final **Nightly Summary**.
-GitHub may delay scheduled dispatch: 22:00–08:00 is the intended operating window,
+The same run updates the README coverage badge after Summary when its Coverage
+job succeeds. Publication only runs for the upstream main regression schedule.
+GitHub may delay scheduled dispatch: 21:17–07:17 is the intended operating window,
 not a guaranteed local-clock finish. The enforced ten-hour allowance starts at the
-actual attempt start; a delayed dispatch can therefore finish after 08:00.
+actual attempt start; a delayed dispatch can therefore finish after 07:17.
 
 ## Budget contract
 
-The operating target is **22:00–08:00 Asia/Shanghai**, or **600 elapsed minutes**
+The operating target is **21:17–07:17 Asia/Shanghai**, or **600 elapsed minutes**
 per attempt: 570 minutes for execution, 30 for cleanup/reporting. Manual runs use
-the same ten-hour duration starting at the attempt's start, without waiting for 22:00.
+the same ten-hour duration starting at the attempt's start, without waiting for 21:17.
 The execution cutoff is frozen separately from the original source/date context,
 so retrying a failed lane gets a fresh execution window while retaining its original
 weekly selection. A local invocation without `window.json` gets a fresh process-local
@@ -53,13 +55,21 @@ all shard indices exactly once. A failed shard does not cancel its siblings.
 ARM uses one shared OpenBLAS build for tests and examples. Its former duplicate
 build/core lane and artifact-overwriting cleanup are removed. x86's bundled-OpenBLAS
 source build and MKL build remain separate because they validate different backends.
-Coverage case names and thresholds remain unchanged; four expensive HGraph functional cases use a smaller, explicitly bounded Coverage dataset as described below.
+Coverage case names and thresholds remain unchanged; six expensive HGraph functional cases use a smaller, explicitly bounded Coverage dataset as described below.
 
-## Linux Python matrix
+macOS ASan restores the same compiler cache in Branch CI and Nightly. Only
+Branch CI on pushes to the upstream main branch can publish, once per cache
+key. A change to the top-level `CMakeLists.txt` or
+`.circleci/fresh_ci_cache.commit` rotates the key. Existing timestamped caches
+for the same key can seed the first fixed snapshot.
+
+## Python installed-wheel matrix
 
 Nightly builds one manylinux 2.28 `py3-none` wheel per Linux architecture
 (x86_64 and aarch64), using the same action and container-mounted compiler cache
-as PR, Branch and TestPyPI. TestPyPI publication remains independent.
+as PR, Branch and TestPyPI. It also builds one native macOS 15 arm64
+`py3-none` wheel with the shared macOS wheel build and audits its platform tag
+and libraries. TestPyPI publication remains independent.
 Every environment installs the matching source/architecture/SHA-256-verified wheel.
 
 | Python | NumPy 1.x | NumPy 2.x | Ordinary suite |
@@ -71,13 +81,13 @@ Each architecture also has one mandatory Python 3.12 / NumPy 2 OpenMP lane with
 CPU torch and scikit-learn installed. Missing dependencies, fewer than six import
 orders, any skipped integration test or a failed process makes the lane fail.
 This is eight ordinary environments plus one OpenMP environment per architecture:
-**two builds and 18 required test environments**, with no daily rotation of Python.
-macOS Python is deferred to its separate packaging adaptation; existing macOS C++
-checks are unchanged. These results do not certify Windows or macOS wheels.
+**three builds and 27 required test environments**, with no daily rotation of Python.
+The macOS environments use clean virtual environments, and the OpenMP lane uses the
+pinned macOS torch and scikit-learn packages.
 
 The matrix shares the existing ten-hour execution window. The remaining-window
 check bounds dependency installation and testing, and optional x86 C++ supplemental
-planning waits for all 18 environments. Mandatory failures do not become budget
+planning waits for all 27 environments. Mandatory failures do not become budget
 skips; incomplete work fails final reconciliation. No new wall-time quota is added.
 
 Per-job artifacts carry JUnit plus JSON counts, source/wheel hashes, installed import
@@ -142,6 +152,15 @@ Suppression file paths must be absolute before listing or running isolated child
 No Daily environment means existing local, PR, Branch and release test behavior.
 The Examples runner now requires the generated binary manifest and propagates
 each example's exit status.
+
+## Functional ownership check
+
+The Team and Community Linux ASan builds in PR CI list the compiled
+`functests` inventory, including Daily-only cases, and validate ownership
+with the Nightly resolver. Keep the tags or explicit owners in
+`scripts/testing/daily_matrix.json` current when adding functional tests.
+The check lists registrations without running test bodies or building a
+Nightly plan.
 
 ## Parameter-adapter preflight
 
@@ -233,9 +252,12 @@ contains the same `case_counts` values for local analysis.
 
 When a required job fails or is cancelled and both x86 supplemental jobs are
 skipped, Nightly Summary reports the supplemental stage as skipped. It retains
-the required job failure. Missing required results, missing evidence from an
-attempted supplemental stage, and unexplained supplemental skips still fail
-reconciliation.
+the required job failure. When the planner is cancelled, Summary records the
+cancellation and skips its quota plan lookup. If there is no supplemental
+execution evidence and the dependent jobs are skipped or cancelled, Summary
+also omits those unstarted shards from reconciliation. Missing required results,
+missing evidence from an attempted supplemental stage, and unexplained
+supplemental skips still fail reconciliation.
 
 A per-case timeout in the base x86 OpenBLAS functional rotation is advisory
 when captured evidence contains no assertion or sanitizer failure. The
@@ -267,8 +289,7 @@ The complete manual replay [43714378490](https://github.com/antgroup/vsag/action
 on #3293 head `af70a508` passed in 7h48m, including all four supplemental x86 shards.
 Scheduling is enabled by the separately reviewed activation change; that replay
 validates its source and selected rotation, not all seven days or later main commits.
-Its 86.29% scoped line coverage remains below the 90% target, and the two exact
-HGraph Duplicate quarantines below remain not validated. A fast individual
+Its 86.29% scoped line coverage remains below the 90% target. A fast individual
 configuration is not proof of whole-night performance. Completed PR CI does not
 substitute for macOS/ARM/full Daily acceptance.
 Multiline DAILY_GENERATE plans include both opening and closing source-line aliases
@@ -277,6 +298,8 @@ for GCC/Clang. Aliases select the same value and collisions fail closed.
 ## HGraph long-tail diagnostics
 
 Daily configuration groups split Build, Reverse Edges, ODescent Build, Serialize File, Multi-Query Range, With Extra Info, Compressed Graph Build and concurrent Add/Search/Remove by quantizer. Disk groups select one legal quantizer/backend tuple while retaining its original graph-IO cursor. The seven-day union preserves the effective combinations and assertions. Extra Info retains its original dataset sizes; splitting only isolates quantizers. The 1,800-second per-configuration timeout remains unchanged; logical cost estimates are not measured runtime guarantees.
+
+Daily Reverse Edges enables reverse edges in the build parameters, checks recall, and serializes that single built graph. A separately loaded index checks recall again. Support Get Raw Vector retains its metric/dimension groups for weekly selection, then runs each of its three fixed quantizers with a separate 30-minute limit.
 
 Daily Tune restores a verified snapshot of the original built index for the separate disable-future-tuning check, avoiding a second identical build. Ordinary PR/Branch invocations retain the original setup. All Tune, restored-index and general-contract assertions remain enabled.
 
@@ -298,13 +321,16 @@ validation obligation, not an implied Daily pass.
 
 `daily_matrix.json` may quarantine an exact extension configuration key with its
 case name, reason and tracking issue. Wildcards, ambiguous identity and core
-exclusions are rejected. The known HGraph Duplicate filtered-recall configuration
-is temporarily excluded after repeated failure in runs 42792695081 and 42989404023.
-The existing L2 / 1536-dimensional group contains 15 quantizers; the observed
-failure is in its fp32 path, but the quarantine excludes the entire atomic group,
-not only that assertion. Run 43169422580 also exposed a distinct cosine / 1536-dimensional / 600-row group; the same fp32 filtered-recall failure reproduced on rebased main, including a wider-search diagnostic. That exact atomic group is now separately quarantined. Other configurations and original assertions remain enabled. A dedicated Summary
-section lists quarantines as **not validated**, including when their weekly slot
-is not today's slot. Explicit full-coverage planning ignores this quarantine.
+exclusions are rejected. A dedicated Summary section lists quarantines as
+**not validated**, including when their weekly slot is not today's slot.
+Explicit full-coverage planning ignores quarantines.
+
+The L2 and cosine HGraph Duplicate groups at 1536 dimensions and 600 rows were
+restored after replaying their original seed and supported quantizers. The
+ordinary and filtered KNN reference now includes the appended labels and counts only the
+available slots for exact distance ties. The original recall thresholds are
+preserved. [Issue #3504](https://github.com/antgroup/vsag/issues/3504).
+
 Weekly seeds can change the effective parameter inventory. If the testcase still has
 rotation configurations but an exact quarantined key is absent, the rule is reported
 separately as **inactive / not in this inventory**; no current configuration is excluded
@@ -312,8 +338,8 @@ by that rule and no pass is credited. The rule remains configured and applies ag
 if that exact key returns in a later week. Missing/renamed testcases, malformed rules,
 identity mismatches and rules targeting core configurations still fail planning.
 This does not broaden an exclusion to other configurations of the same testcase.
-Remove the entry after a root-cause fix and a successful targeted replay, tracked
-in #3225. Unexpected test skips, failures or missing planned results still fail.
+Remove an entry after a root-cause fix and a successful targeted replay.
+Unexpected test skips, failures or missing planned results still fail.
 
 Scheduling uses exact configuration/environment observations when available;
 case-level observations are fallback ordering hints for previously unseen tuples.
@@ -339,7 +365,7 @@ streamed samples. Exit 137 alone is not proof of an OOM kill.
 ### Coverage-specific workload bound
 
 `VSAG_DAILY_COVERAGE=1` caps the original PR variants of HGraph Duplicate Build,
-Export Model, Search Over Time, and Estimate Memory And Get Memory Usage at
+Export Model, Search Over Time, Mark Remove, Reverse Edges, and Estimate Memory And Get Memory Usage at
 **256 rows after fixed-workload normalization and before cost-budget selection**.
 Coverage's `-O0` and atomic counters amplify the repeated distance/pruning work;
 these functional contracts do not require large-data stress. The bound preserves

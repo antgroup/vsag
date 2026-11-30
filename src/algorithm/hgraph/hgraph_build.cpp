@@ -270,6 +270,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
     auto pipnn_parameter = this->pipnn_param_;
     if (use_pipnn) {
         pipnn_parameter.alpha = this->alpha_;
+        pipnn_parameter.duplicate_distance_threshold = this->duplicate_distance_threshold_;
         pipnn_parameter.Validate(bottom_graph_->MaximumDegree());
     }
     auto total = data->GetNumElements();
@@ -800,7 +801,9 @@ HGraph::prepare_add_context(const DatasetPtr& data) {
     AddContext context;
     context.use_dedup_storage = this->using_dedup_storage();
     context.need_temporary_sq8_build_data = this->need_temporary_sq8_build_data_for_add();
-    context.use_parallel_add = this->thread_pool_ != nullptr;
+    // A pool can come from the Resource even when build_thread_count is 1. Gate on the
+    // count like the other build steps, so that 1 keeps insertion order deterministic.
+    context.use_parallel_add = this->thread_pool_ != nullptr and this->build_thread_count_ > 1;
 
     if (context.need_temporary_sq8_build_data and this->total_count_ != 0 and
         raw_vector_ == nullptr) {
@@ -1084,7 +1087,7 @@ HGraph::insert_fused_optimized_build_codes(const void* data, InnerIdType inner_i
 }
 
 void
-HGraph::sync_fused_node_codes(InnerIdType inner_id, const void* data) {
+HGraph::sync_fused_node_codes(InnerIdType inner_id, const void* data, bool replacing) {
     if (rabitq_fused_datacell_ == nullptr) {
         return;
     }
@@ -1099,7 +1102,7 @@ HGraph::sync_fused_node_codes(InnerIdType inner_id, const void* data) {
             fused_float_input(data, 1, scratch), one_bit.data, supplement.data, &cluster_id),
         "failed to encode fused RaBitQ node codes");
     rabitq_fused_datacell_->SetNodeCodes(
-        inner_id, label, cluster_id, one_bit.data, supplement.data);
+        inner_id, label, cluster_id, one_bit.data, supplement.data, replacing);
 }
 
 void
@@ -1494,9 +1497,12 @@ HGraph::can_estimate_build_memory() const {
         // The first version estimates the in-memory NSW build path only.
         return false;
     }
-    if (this->has_loaded_cache()) {
+    if (this->has_retained_imported_cache()) {
         // An imported build cache switches Build() onto the warm-start/refine path, which has
-        // different temporaries than a cold in-memory build.
+        // different temporaries than a cold in-memory build. This also covers imported caches
+        // whose neighbor table is empty but whose source-id rows still retain storage (e.g. a
+        // cache exported from an index without SourceID metadata): has_loaded_cache() ignores
+        // them for build-path selection, but the retained bytes must not be left unaccounted.
         return false;
     }
     if (this->mci_parameters_.enabled) {
@@ -1923,9 +1929,15 @@ HGraph::elp_optimize() {
     param.is_inner_id_allowed = nullptr;
     searcher_->SetMockParameters(bottom_graph_, basic_flatten_codes_, pool_, param, dim_);
     // TODO(ZXY): optimize PREFETCH_DEPTH_CODE and add default value for the others
+    const auto stride = static_cast<float>(basic_flatten_codes_->prefetch_stride_code_);
+    if (stride > 1) {
+        // Start at the current stride so an unsuccessful sweep restores it.
+        optimizer_->RegisterParameter(RuntimeParameter(PREFETCH_STRIDE_CODE, stride, 1, -1));
+    } else {
+        optimizer_->RegisterParameter(RuntimeParameter(PREFETCH_STRIDE_CODE, 1, 10, 1));
+    }
     // PREFETCH_STRIDE_VISIT is not swept: the unfiltered search measured here prefetches all
     // visited tags upfront, so every candidate value would run the same code.
-    optimizer_->RegisterParameter(RuntimeParameter(PREFETCH_STRIDE_CODE, 1, 10, 1));
     optimizer_->Optimize(searcher_);
 }
 

@@ -48,6 +48,8 @@ For relevant C++ and CI changes, the workflow follows this sequence:
 
 The workflow uses `--batch-target-seconds 25 --batch-size 32` to pack known short groups from one binary while keeping slow, unknown and oversized indivisible groups alone. All identity and XML checks remain mandatory. Disabling precompiled headers can change source locations reported by Catch2, so duration hints must match the freshly generated inventory's exact IDs. Old path identities are not normalized by the PR workflow; unmatched hints are ignored and unmatched groups run alone.
 
+Team CI reads scheduling weights from the cache's read-only `history.json` after verifying it against the sealed cache manifest. The planner receives that file through `--durations` and keeps only exact IDs in the current test and example inventory. If the history is missing or fails verification, Team CI plans the full inventory using its default estimates.
+
 ### Local artifacts and cache
 
 Large build outputs stay on shared local storage. The build job writes a fresh artifact directory, including the complete regular-file Git tree of the tested commit; test and compatibility jobs consume the completed directory read-only. The source export excludes `.git`, credentials in Git configuration, untracked downloads and logs. Symlinks, submodules and other non-regular tracked modes are rejected. Consumer jobs do not fetch the repository again: an inline bootstrap approved with the workflow validates the source manifest, exact file inventory, modes and hashes before copying files into each empty private workspace. The copy preserves the canonical checkout path used by the build and does not write to shared artifacts. Each publication is bound to the repository ID, workflow run ID, attempt, PR head SHA, tested SHA and image digest. Every consumer verifies the execution identity and complete manifests before running exported scripts or binaries. The manifest includes the source-file hashes and is only a consistency check; the deployment authenticates the admitted run and the approved workflow bootstrap. GitHub artifacts carry the small plan, results, merged summary and diagnostics, rather than transferring the compiled build tree between jobs.
@@ -196,7 +198,7 @@ The image upgrade can land on main ahead of the C++20 migration. Copy the follow
 - `docker/Dockerfile.aarch64.base`
 - `scripts/deps/install_toolchain_ubuntu.sh`
 - `.github/workflows/update-ci-image.yml`
-- the `performance` profile in `.github/workflows/daily_test.yml` (use a virtual environment with the CI image Python)
+- the `performance` profile in `.github/workflows/nightly-performance.yml` (use a virtual environment with the CI image Python)
 
 These changes build independently of the CMake, source, formatter configuration and release-package changes in the toolchain PR. The existing x86 MKL/OpenBLAS and aarch64 OpenBLAS Dockerfiles inherit the upgraded bases without edits. The manylinux `Dockerfile.dist_*` changes belong to the toolchain/release migration and are not required for this image-only PR.
 
@@ -298,7 +300,7 @@ failed diff operations conservatively select heavy checks and full lint.
 | Layer | Checks |
 | --- | --- |
 | Each main push | ARM64/macOS ASan builds plus fixed platform smoke inventory; Python X86 wheel plus Python 3.12 / NumPy 2 ordinary tests; existing TSan concurrent tests; changed implementation lint, expanded to full lint for headers/build/dependencies/unknown changes |
-| Nightly scheduled/manual | Existing daily/SIMD/bundled-OpenBLAS/concurrent tests plus full X86/ARM64/macOS ASan suites, all numbered examples (including macOS), both Python architectures, full lint, Coverage and historical compatibility |
+| Nightly scheduled/manual | Existing daily/SIMD/bundled-OpenBLAS/concurrent tests plus full X86/ARM64/macOS ASan suites, all numbered examples (including macOS), the Linux x86_64, Linux aarch64 and macOS arm64 installed-wheel matrices, full lint, Coverage and historical compatibility |
 | Version branches and standalone manual workflows | Existing full scope; reusable workflow inputs default to full behavior |
 
 Format and path-selected documentation checks use `main-ci.yml`; image publishing remains separate.
@@ -474,10 +476,11 @@ job runners, dependencies, selection and permissions. No workflow generator is n
 - Manual Checks offers full PR/branch profiles and individual ASan, TSan, Python,
   lint, Coverage, compatibility, SIMD, toolchain and performance checks. The actual
   selected jobs appear inside that manual run, not a separately dispatched run.
-- Nightly CI runs complete regression on upstream main at 22:00 Asia/Shanghai daily
-  (`0 14 * * *` UTC), including supplemental x86 work and the final Nightly Summary.
-  The workflow filename remains `daily_test.yml`; manual/reusable regression is
-  still available. The weekday runtime-performance schedule is removed; runtime
+- Nightly CI runs complete regression on upstream main at 21:17 Asia/Shanghai daily
+  (`17 13 * * *` UTC), including supplemental x86 work and the final Nightly Summary.
+  The workflow filename remains `daily_test.yml`; manual regression is available
+  through that entry. The two performance jobs also support the read-only
+  `nightly-performance.yml` reusable workflow used by Manual Checks. Runtime
   performance remains manual. The weekly build-performance schedule is unchanged
   and never selects regression. No compiler-cache or package-publishing schedule changes.
 - Maintenance preserves docs-only push filtering for docs synchronization and
@@ -747,7 +750,7 @@ CPU-core consumption. The initial cutoff is an operating target, not a guarantee
 against GitHub capacity delays. No separate Weekly full rerun is introduced: the
 seven-day planned union still needs execution evidence, and release-only scope
 remains a separate obligation. Scheduled regression uses the same checked execution
-and reporting path as manual regression. The intended 22:00–08:00 window may shift
+and reporting path as manual regression. The intended 21:17–07:17 window may shift
 when GitHub delays dispatch; the ten-hour allowance is measured from attempt start.
 
 Daily diagnostic identity (source SHA, run ID, attempt, job and job status) is required. Missing identity fails with an explicit diagnostic; optional compiler-cache measurements may be unavailable without failing collection. Full functional inventories must match every configured quarantine exactly; stale or core-targeted rules fail planning instead of silently disappearing.

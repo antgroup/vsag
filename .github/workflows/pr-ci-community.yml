@@ -237,6 +237,22 @@ jobs:
           # on this disposable GitHub-hosted VM; no compiler cache is restored or saved.
           ccache --zero-stats
           /usr/bin/time -p make asan COMPILE_JOBS=3
+      - name: Check Nightly functional test ownership
+        id: nightly-inventory
+        run: |
+          printf 'leak:libomp.so\nleak:libgomp.so\n' > "$RUNNER_TEMP/nightly-inventory-omp.supp"
+          LSAN_OPTIONS="suppressions=$RUNNER_TEMP/nightly-inventory-omp.supp" \
+            python3 scripts/testing/check_daily_functional_inventory.py \
+            build/tests/functests "$RUNNER_TEMP/nightly-functional-inventory"
+      - name: Upload Nightly functional inventory diagnostics
+        if: ${{ failure() && steps.nightly-inventory.outcome == 'failure' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: community-nightly-functional-inventory-${{ github.run_id }}
+          path: ${{ runner.temp }}/nightly-functional-inventory/inventory/
+          if-no-files-found: warn
+          retention-days: 3
+          overwrite: true
       - name: Show compiler cache diagnostics
         if: always()
         run: |
@@ -294,11 +310,7 @@ jobs:
           clang++ --version
           cmake --version
       - name: Load Cache
-        uses: hendrikmuhs/ccache-action@v1.2.25
-        with:
-          max-size: "2G"
-          save: ${{ github.event_name != 'pull_request' }}
-          key: build-macos-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+        uses: ./.github/actions/setup-macos-asan-cache
       - name: Make Asan
         run: export CMAKE_GENERATOR="Ninja" CMAKE_EXPORT_COMPILE_COMMANDS=ON; make asan VSAG_ENABLE_EXAMPLES=ON COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1
 
@@ -350,6 +362,16 @@ jobs:
           ./scripts/testing/test_parallel_by_name.sh unittests
           ./build/tools/eval/eval_dataset_test -d yes
           ./build/tools/autotune/autotune_test -d yes
+      - name: Test evaluation query preparation
+        run: |
+          python3 -m venv "$RUNNER_TEMP/query-split-tests"
+          "$RUNNER_TEMP/query-split-tests/bin/pip" install --disable-pip-version-check numpy h5py
+          chmod +x ./build/tools/eval/eval_performance
+          export LD_LIBRARY_PATH="$PWD/build/src:$PWD/build/tools/autotune"
+          export LSAN_OPTIONS="suppressions=$PWD/omp.supp"
+          export OPENBLAS_NUM_THREADS=1
+          VSAG_EVAL_BINARY="$PWD/build/tools/eval/eval_performance" \
+            "$RUNNER_TEMP/query-split-tests/bin/python" -m unittest tests/scripts/test_prepare_query_split.py -v
       - name: Upload Log
         uses: actions/upload-artifact@v6
         with:

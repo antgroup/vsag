@@ -495,17 +495,17 @@ VSAG draws on the following works for graph construction, vector quantization, f
                 </a>
             </td>
             <td align="center">
-                <a href="https://github.com/misaka0714">
-                    <img src="https://avatars.githubusercontent.com/u/129934985?v=4" width="100" alt="misaka0714"/>
-                    <br />
-                    <sub><b>baoyuan</b></sub>
-                </a>
-            </td>
-            <td align="center">
                 <a href="https://github.com/159753a52">
                     <img src="https://avatars.githubusercontent.com/u/137481623?v=4" width="100" alt="159753a52"/>
                     <br />
                     <sub><b>Zelong Fang</b></sub>
+                </a>
+            </td>
+            <td align="center">
+                <a href="https://github.com/misaka0714">
+                    <img src="https://avatars.githubusercontent.com/u/129934985?v=4" width="100" alt="misaka0714"/>
+                    <br />
+                    <sub><b>baoyuan</b></sub>
                 </a>
             </td>
             <td align="center">
@@ -522,6 +522,13 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <img src="https://avatars.githubusercontent.com/u/204556736?v=4" width="100" alt="Sia-Sheerland"/>
                     <br />
                     <sub><b>Wen Huanzhi</b></sub>
+                </a>
+            </td>
+            <td align="center">
+                <a href="https://github.com/Utopia-V">
+                    <img src="https://avatars.githubusercontent.com/u/195247624?v=4" width="100" alt="Utopia-V"/>
+                    <br />
+                    <sub><b>uranox</b></sub>
                 </a>
             </td>
             <td align="center">
@@ -552,6 +559,8 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Sun Jiayu</b></sub>
                 </a>
             </td>
+        </tr>
+        <tr>
             <td align="center">
                 <a href="https://github.com/thlurte">
                     <img src="https://avatars.githubusercontent.com/u/86393801?v=4" width="100" alt="thlurte"/>
@@ -559,8 +568,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Adheeb Ahmed</b></sub>
                 </a>
             </td>
-        </tr>
-        <tr>
             <td align="center">
                 <a href="https://github.com/Danbaiwq">
                     <img src="https://avatars.githubusercontent.com/u/212493818?v=4" width="100" alt="Danbaiwq"/>
@@ -596,6 +603,8 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Liyao Xiong</b></sub>
                 </a>
             </td>
+        </tr>
+        <tr>
             <td align="center">
                 <a href="https://github.com/mly5269">
                     <img src="https://avatars.githubusercontent.com/u/130448862?v=4" width="100" alt="mly5269"/>
@@ -603,8 +612,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>mly</b></sub>
                 </a>
             </td>
-        </tr>
-        <tr>
             <td align="center">
                 <a href="https://github.com/Ningsir">
                     <img src="https://avatars.githubusercontent.com/u/34963409?v=4" width="100" alt="Ningsir"/>
@@ -640,6 +647,8 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Charles xu</b></sub>
                 </a>
             </td>
+        </tr>
+        <tr>
             <td align="center">
                 <a href="https://github.com/cubicc">
                     <img src="https://avatars.githubusercontent.com/u/51120671?v=4" width="100" alt="cubicc"/>
@@ -647,8 +656,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>cubicc</b></sub>
                 </a>
             </td>
-        </tr>
-        <tr>
             <td align="center">
                 <a href="https://github.com/Fightingzzy">
                     <img src="https://avatars.githubusercontent.com/u/94771814?v=4" width="100" alt="Fightingzzy"/>
@@ -684,6 +691,8 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>liric24</b></sub>
                 </a>
             </td>
+        </tr>
+        <tr>
             <td align="center">
                 <a href="https://github.com/Lss-lmj">
                     <img src="https://avatars.githubusercontent.com/u/102685785?v=4" width="100" alt="Lss-lmj"/>
@@ -691,8 +700,13 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Lss-lmj</b></sub>
                 </a>
             </td>
-        </tr>
-        <tr>
+            <td align="center">
+                <a href="https://github.com/Meliodas-011">
+                    <img src="https://avatars.githubusercontent.com/u/357744474?v=4" width="100" alt="Meliodas-011"/>
+                    <br />
+                    <sub><b>Meliodas-011</b></sub>
+                </a>
+            </td>
             <td align="center">
                 <a href="https://github.com/mingyu-hkustgz">
                     <img src="https://avatars.githubusercontent.com/u/151442761?v=4" width="100" alt="mingyu-hkustgz"/>
@@ -721,6 +735,8 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>lhd</b></sub>
                 </a>
             </td>
+        </tr>
+        <tr>
             <td align="center">
                 <a href="https://github.com/stuBirdFly">
                     <img src="https://avatars.githubusercontent.com/u/84010733?v=4" width="100" alt="stuBirdFly"/>
@@ -735,8 +751,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>He Dong</b></sub>
                 </a>
             </td>
-        </tr>
-        <tr>
             <td align="center">
                 <a href="https://github.com/XiaoZhijiayou">
                     <img src="https://avatars.githubusercontent.com/u/132753484?v=4" width="100" alt="XiaoZhijiayou"/>

@@ -174,11 +174,12 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
         CHECK_ARGUMENT(graph_param != nullptr, "rabitq_fused_datacell requires flat graph storage");
         rabitq_fused_searcher_ =
             std::make_shared<HGraphRaBitQSearcher>(common_param, neighbors_mutex_);
-        rabitq_fused_datacell_ =
-            std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
-                                                        split_codes->OneBitCodeSize(),
-                                                        split_codes->SupplementCodeSize(),
-                                                        common_param);
+        rabitq_fused_datacell_ = std::make_shared<HGraphRaBitQFusedDataCell>(
+            graph_param,
+            split_codes->OneBitCodeSize(),
+            split_codes->SupplementCodeSize(),
+            common_param,
+            hgraph_param->external_fused_supplement ? split_codes : nullptr);
         split_codes->AttachFusedCodeStorage(rabitq_fused_datacell_.get());
         this->bottom_graph_ = rabitq_fused_datacell_;
     } else {
@@ -521,7 +522,6 @@ HGraph::EstimateMemory(uint64_t num_elements) const {
             estimate_memory += retained_store_memory(bottom_graph_memory, graph_io);
         }
     }
-
     if (this->basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_SQ8) {
         // ScalarQuantizer owns lower_bound_ and diff_ as default-heap std::vector<float>s.
         // They live for the quantizer's lifetime but are invisible to the index allocator.
@@ -561,6 +561,14 @@ HGraph::EstimateMemory(uint64_t num_elements) const {
     auto label_map_memory =
         element_count * (sizeof(std::pair<LabelType, InnerIdType>) + 2 * sizeof(void*));
     estimate_memory += label_map_memory;
+
+    // prepare_add_batch() copies every non-empty Dataset::SourceID into
+    // label_table_::source_id_table_ regardless of persist_source_id, and Build() retains
+    // that table for the index lifetime. Count one std::string per element: the SSO buffer
+    // covers short ids entirely, while longer payloads (whose sizes only the caller's
+    // dataset knows) remain a documented lower bound, matching this model's conservative
+    // treatment of input-dependent storage.
+    estimate_memory += element_count * sizeof(std::string);
 
     auto sparse_graph_memory = (this->mult_ * 0.05 * static_cast<double>(element_count)) *
                                sizeof(InnerIdType) *
@@ -1192,11 +1200,18 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
             }
 
             float neighbor_dist = 0;
+            const auto neighbor_label = this->label_table_->GetLabelById(neighbor_inner_id);
             try {
-                neighbor_dist = this->calc_native_distance_by_id(
-                    new_base_vec, this->label_table_->GetLabelById(neighbor_inner_id), true);
-            } catch (const std::runtime_error& e) {
-                // incase that neighbor has been deleted
+                neighbor_dist =
+                    this->calc_native_distance_by_id(new_base_vec, neighbor_label, true);
+            } catch (const VsagException& e) {
+                // A mark-removed neighbor is still linked in the graph but its label can no
+                // longer be addressed. Skip it instead of failing the whole update; any other
+                // failure (including a live label) keeps propagating.
+                if (e.error_.type != ErrorType::INVALID_ARGUMENT or
+                    this->label_table_->CheckLabel(neighbor_label)) {
+                    throw;
+                }
                 continue;
             }
             if (neighbor_dist < self_dist) {
@@ -1233,7 +1248,7 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
     // codes lock here would invert a brute-force reader's codes -> node order.
     bool update_status = basic_flatten_codes_->UpdateVector(new_base_vec, inner_id);
     if (update_status and rabitq_fused_datacell_ != nullptr) {
-        this->sync_fused_node_codes(inner_id, new_base_vec);
+        this->sync_fused_node_codes(inner_id, new_base_vec, true);
     }
     if (has_precise_reorder()) {
         update_status = update_status && high_precise_codes_->UpdateVector(new_base_vec, inner_id);

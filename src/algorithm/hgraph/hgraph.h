@@ -524,7 +524,7 @@ public:
     insert_persistent_codes_to_slot(const void* data, CodeSlotIdType code_slot_id);
 
     void
-    sync_fused_node_codes(InnerIdType inner_id, const void* data);
+    sync_fused_node_codes(InnerIdType inner_id, const void* data, bool replacing = false);
 
     void
     restore_fused_codec();
@@ -1080,6 +1080,18 @@ private:
                not this->cache_->neighbors_.empty();
     }
 
+    /// An imported cache retains storage whenever it carries any source-id rows, even if every
+    /// neighbor list is empty (a cache exported from an index without SourceID metadata writes
+    /// one empty source string per row, and Deserialize() keeps the whole vector).
+    /// has_loaded_cache() above ignores such a cache for build-path selection, but Build() on
+    /// top of it still retains the imported storage for the rebuilt index's lifetime, so
+    /// memory estimation must reject it.
+    bool
+    has_retained_imported_cache() const {
+        return this->cache_is_imported_ && this->cache_ != nullptr &&
+               not this->cache_->source_ids_.empty();
+    }
+
     /// Build from imported cache: warm-start, refine, and rebuild route graphs.
     std::vector<int64_t>
     build_with_cache(const DatasetPtr& data);
@@ -1380,6 +1392,8 @@ private:
     mutable MutexArrayPtr neighbors_mutex_;         // per-node locks for neighbor lists
     mutable std::shared_mutex add_mutex_;           // serializes Add() operations
     mutable std::shared_mutex force_remove_mutex_;  // serializes force-remove operations
+    // Logs the early-stop skip warning once per index.
+    mutable std::once_flag early_stop_skip_warned_;
     // Single-flights physical code growth before taking the global writer lock.
     mutable std::mutex physical_code_resize_mutex_;
     std::atomic<bool> physical_code_resize_pending_{false};

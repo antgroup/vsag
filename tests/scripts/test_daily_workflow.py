@@ -40,7 +40,11 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertIn("daily-extra-x86", summary)
         self.assertIn("--extra-proposal", summary)
         download = summary.split("- name: Download extra quota plan\n", 1)[1].split("- name:", 1)[0]
-        self.assertIn("if: ${{ always() && needs.daily-extra-plan.result != 'skipped' }}", download)
+        self.assertIn(
+            "if: ${{ always() && needs.daily-extra-plan.result != 'skipped' "
+            "&& needs.daily-extra-plan.result != 'cancelled' }}",
+            download,
+        )
         self.assertNotIn("continue-on-error", download)
         self.assertIn("--job-reports", summary)
 
@@ -78,8 +82,9 @@ class DailyWorkflowTests(unittest.TestCase):
                 self.assertIn("job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1'", text, str(p))
         self.assertIn('name: Nightly Summary', job_text(WORKFLOW,'daily-summary'))
         self.assertIn('name: Coverage — C++ lines and branches',job_text(WORKFLOW,'full-coverage-coverage'))
+        benchmark = ROOT / ".github/workflows/nightly-performance.yml"
         for name in ('performance-performance', 'build-performance-benchmark-x86'):
-            self.assertNotIn('daily-job-report', job_text(WORKFLOW, name))
+            self.assertNotIn('daily-job-report', job_text(benchmark, name))
         readme=(ROOT/'README.md').read_text()
         self.assertIn('Nightly-10h%20regression',readme)
         self.assertNotIn('img.shields.io/circleci/',readme)
@@ -93,7 +98,8 @@ class DailyWorkflowTests(unittest.TestCase):
         for name in ("daily_build_asan_x86", "daily_build_asan_aarch64", "daily_build_simd",
                      "daily_build_tsan", "full-platform-build-asan-x86",
                      "full-platform-build-asan-macos-arm64", "full-python-build-python-wheel-x86",
-                     "full-python-build-python-wheel-aarch64", "full-lint-clang-tidy-check",
+                     "full-python-build-python-wheel-aarch64", "full-python-build-python-wheel-macos-arm64",
+                     "full-lint-clang-tidy-check",
                      "full-coverage-coverage", "full-compatibility-compatibility"):
             body = job_text(WORKFLOW, name)
             needs = re.search(r"(?m)^    needs:([^\n]*(?:\n      - [^\n]+)*)", body)
@@ -156,7 +162,7 @@ class DailyWorkflowTests(unittest.TestCase):
     def test_nightly_schedule_and_display_name(self):
         text = WORKFLOW.read_text()
         self.assertEqual(re.findall(r'(?m)^    - cron: ["\x27]([^"\x27]+)', text),
-                         ["0 14 * * *", "23 3 * * 1"])
+                         ["17 13 * * *", "23 3 * * 1"])
         self.assertTrue(text.startswith("name: Nightly CI\n"))
         self.assertNotIn("01 08 * * 1-5", text)
 
@@ -225,6 +231,12 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertIn("contents: read", caller)
         self.assertNotIn("actions: write", WORKFLOW.read_text())
         self.assertNotIn("actions: write", caller)
+        self.assertNotIn("contents: write", caller)
+        self.assertIn("uses: ./.github/workflows/nightly-performance.yml", caller)
+        benchmark = (ROOT / ".github/workflows/nightly-performance.yml").read_text()
+        self.assertIn("  workflow_call:", benchmark)
+        self.assertNotIn("contents: write", benchmark)
+        self.assertNotIn("workflow_call:", WORKFLOW.read_text())
 
     def test_suppressions_survive_isolated_working_directories(self):
         sources = [WORKFLOW] + [ROOT / f".github/actions/asan-build-and-test-test-asan-{arch}/action.yml"

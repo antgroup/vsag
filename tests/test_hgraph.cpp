@@ -18,12 +18,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
@@ -31,6 +33,7 @@
 #include <tuple>
 #include <vector>
 
+#include "algorithm/hgraph/hgraph.h"
 #include "core/test_budget.h"
 #include "framework/daily_test_plan.h"
 #include "framework/test_budget_context.h"
@@ -268,8 +271,9 @@ HGraphDailyGroups(const HGraphResourcePtr& resource, bool include_execution_part
     const auto title = HGraphCaseTitle(resource->identity);
     const bool disk_io = title == "HGraph Disk IO Type Index";
     const bool split_execution =
-        include_execution_parts && (title == "HGraph Reader IO" || title == "HGraph Duplicate" ||
-                                    title == "HGraph Multi-Query Knn Search");
+        include_execution_parts &&
+        (title == "HGraph Reader IO" || title == "HGraph Duplicate" ||
+         title == "HGraph Multi-Query Knn Search" || title == "HGraph Support Get Raw Vector");
     for (const auto& metric : resource->metric_types) {
         for (const auto dim : resource->dims) {
             nlohmann::json group = {{"metric", metric},
@@ -437,7 +441,8 @@ BoundDailyCoverage(const HGraphResourcePtr& resource, bool coverage) {
     const auto title = HGraphCaseTitle(resource->identity);
     if (!coverage || !resource->sample || resource->identity.name != "(PR) " + title ||
         (title != "HGraph Duplicate Build" && title != "HGraph Export Model" &&
-         title != "HGraph Search Over Time" &&
+         title != "HGraph Search Over Time" && title != "HGraph Mark Remove" &&
+         title != "HGraph Reverse Edges" &&
          title != "HGraph Estimate Memory And Get Memory Usage")) {
         return;
     }
@@ -606,9 +611,8 @@ ApplyHGraphBudget(const HGraphResourcePtr& resource, bool daily_coverage = false
                         work.train_num = 2 * count;
                         work.update_num = count;
                     } else if (title == "HGraph Reverse Edges") {
-                        work.build_runs = 2;
-                        work.train_runs *= 2;  // Each branch builds an independent index.
-                        work.search_runs = 3;
+                        // Reuse the pre-serialization index for the round-trip check.
+                        work.search_runs = 2;
                         work.serialize_runs = 1;
                     } else if (title == "HGraph Export Model" || title == "HGraph Clone" ||
                                title == "HGraph Merge") {
@@ -680,6 +684,8 @@ TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
                                 "HGraph Export Model",
                                 "HGraph Search Over Time",
                                 "HGraph Estimate Memory And Get Memory Usage",
+                                "HGraph Mark Remove",
+                                "HGraph Reverse Edges",
                                 "HGraph Concurrent Add",
                                 "HGraph Build Test");
     const bool enabled = GENERATE(false, true);
@@ -696,6 +702,8 @@ TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
                          (std::string(title) == "HGraph Duplicate Build" ||
                           std::string(title) == "HGraph Export Model" ||
                           std::string(title) == "HGraph Search Over Time" ||
+                          std::string(title) == "HGraph Mark Remove" ||
+                          std::string(title) == "HGraph Reverse Edges" ||
                           std::string(title) == "HGraph Estimate Memory And Get Memory Usage");
     BoundDailyCoverage(resource, enabled);
     REQUIRE(resource->base_count == (bounded ? 256 : 600));
@@ -1830,6 +1838,34 @@ TEST_CASE("HGraph Daily quantizer splitting preserves the complete tuple invento
     }
 }
 
+TEST_CASE("HGraph Daily Raw Vector preserves each fixed quantizer as an execution part",
+          "[ft][hgraph][test_budget][daily_plan][pr]") {
+    using namespace fixtures;
+    const auto whole = HGraphTestIndex::GetResource(
+        false, {"(Daily) HGraph Support Get Raw Vector", "", __FILE__, 0}, false);
+    const std::vector<std::pair<std::string, float>> quantizers = {
+        {"fp32", 0.99F}, {"sq8", 0.99F}, {"sq4_uniform,fp32", 0.95F}};
+    REQUIRE(whole->test_cases == quantizers);
+    const auto parents = HGraphDailyGroups(whole);
+    const auto inventory = HGraphDailyGroups(whole, true);
+    REQUIRE(inventory.size() == parents.size());
+    for (uint64_t i = 0; i < inventory.size(); ++i) {
+        auto parent = inventory.at(i);
+        const auto parts = parent.at("execution_parts");
+        parent.erase("execution_parts");
+        REQUIRE(parent == parents.at(i));
+        REQUIRE(parts.size() == quantizers.size());
+        for (uint64_t j = 0; j < parts.size(); ++j) {
+            auto selected = std::make_shared<HGraphTestResource>(*whole);
+            SelectHGraphDailyGroup(selected, parts.at(j));
+            REQUIRE(selected->test_cases ==
+                    std::vector<std::pair<std::string, float>>{quantizers.at(j)});
+            REQUIRE(selected->base_count == whole->base_count);
+            REQUIRE(selected->query_count == whole->query_count);
+        }
+    }
+}
+
 TEST_CASE("HGraph Daily disk IO splitting preserves the original backend sequence",
           "[ft][hgraph][test_budget][daily_plan][pr]") {
     using namespace fixtures;
@@ -2035,7 +2071,8 @@ TEST_CASE("HGraph budget respects partial PQ training and independent memory bui
             const bool needs_training = std::string(quantizer).rfind("pq", 0) == 0;
             const auto& training = planned->budget_plan->Runs().front().workload;
             REQUIRE(training.train_num == (duplicate ? 2 : 1) * planned->base_count);
-            REQUIRE(training.train_runs == (needs_training ? (duplicate ? 1 : 2) : 0));
+            REQUIRE(training.build_runs == (duplicate ? 2 : 1));
+            REQUIRE(training.train_runs == (needs_training ? 1 : 0));
             REQUIRE(training.repetitions == (duplicate ? 2 : 1));
             REQUIRE(planned->budget_plan->Runs()[1].workload.train_runs == 0);
             REQUIRE(planned->budget_plan->TotalCost().Total() <= planned->budget_plan->Cap());
@@ -3225,6 +3262,71 @@ TEST_CASE("HGraph CalcDistancesById default topk returns shaped result", "[ft][h
     REQUIRE(result.value()->GetDim() == count);
 }
 
+TEST_CASE("(PR) HGraph CalcDistanceById reports removed labels", "[ft][hgraph][remove][pr]") {
+    using namespace fixtures;
+    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
+    build_param.support_remove = true;
+    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
+    TestIndex::TestBuildIndex(index, dataset, true);
+
+    TestIndex::TestCalcDistanceByIdAfterRemove(index, dataset);
+}
+
+TEST_CASE("HGraph UpdateVector skips mark-removed neighbors",
+          "[ft][hgraph][remove][update_vector][pr]") {
+    // Regression: a MARK_REMOVE'd node stays linked in the graph while its label can no longer
+    // be addressed. UpdateVector's neighbor-distance loop only caught std::runtime_error, so the
+    // VsagException(INVALID_ARGUMENT) raised for such a neighbor escaped and failed the update.
+    using namespace fixtures;
+
+    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
+    build_param.support_remove = true;
+    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
+    // The generated parameters use a large max_degree, so a 32-point graph links every node to
+    // nearly every other one and the removed label is certainly some node's neighbor.
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 32, "l2");
+    TestIndex::TestBuildIndex(index, dataset, true);
+
+    const int64_t dim = dataset->base_->GetDim();
+    const int64_t count = static_cast<int64_t>(dataset->base_->GetNumElements());
+    const auto* base_vectors = dataset->base_->GetFloat32Vectors();
+    const auto* base_ids = dataset->base_->GetIds();
+    REQUIRE(count > 1);
+
+    const int64_t removed_id = base_ids[0];
+    auto remove_result = index->Remove(removed_id, vsag::RemoveMode::MARK_REMOVE);
+    REQUIRE(remove_result.has_value());
+    REQUIRE(remove_result.value() == 1);
+    REQUIRE_FALSE(index->CheckIdExist(removed_id));
+    // MARK_REMOVE only drops the logical count and the label lookup; the node stays in the graph.
+    REQUIRE(index->GetNumElements() == static_cast<uint64_t>(count - 1));
+
+    // Perturb every surviving vector enough that the self-distance shortcut does not return
+    // early, so the neighbor-distance loop really runs for each update.
+    std::vector<float> updated(dim);
+    int64_t accepted_id = -1;
+    for (int64_t i = 1; i < count; ++i) {
+        for (int64_t d = 0; d < dim; ++d) {
+            updated[d] = base_vectors[i * dim + d] * 1.125F;
+        }
+        auto update = vsag::Dataset::Make();
+        update->NumElements(1)->Dim(dim)->Float32Vectors(updated.data())->Owner(false);
+        auto result = index->UpdateVector(base_ids[i], update);
+        REQUIRE(result.has_value());
+        if (result.value() and accepted_id == -1) {
+            accepted_id = base_ids[i];
+            // The stored vector must actually be replaced by the new one.
+            auto after = index->CalcDistanceById(update, accepted_id);
+            REQUIRE(after.has_value());
+            REQUIRE(after.value() < 1e-4F);
+        }
+    }
+    REQUIRE(accepted_id != -1);
+}
+
 TEST_CASE("(PR) HGraph SearchWithRequest Reasoning", "[ft][hgraph][pr]") {
     using namespace fixtures;
 
@@ -3573,12 +3675,10 @@ static void
 TestHGraphGetRawVector(const fixtures::HGraphTestIndexPtr& test_index,
                        const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    const std::vector<std::pair<std::string, float>> test_cases = {
-        {"fp32", 0.99}, {"sq8", 0.99}, {"sq4_uniform,fp32", 0.95}};
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
     ForEachHGraphCase(
         resource,
-        test_cases,
+        resource->test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
                 HGraphTestIndex::HGraphBuildParam build_param(
@@ -4129,6 +4229,59 @@ TEST_CASE("HGraph Test NonstandardID", "[ft][build][hgraph][pr]") {
     TestHGraphNonstandardID(test_index, resource);
 }
 
+// See #3504 for the Nightly failure caused by omitting added labels from the oracle.
+TEST_CASE("HGraph Duplicate filtered recall preserves slots for nearer labels",
+          "[ft][hgraph][duplicate][pr][regression]") {
+    using namespace fixtures;
+    auto dataset = TestDataset::CreateTestDataset(4, 16, "l2");
+    const int64_t ids[] = {0, 1, 2};
+    const float vectors[] = {1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0};
+    const float query[] = {0, 0, 0, 0};
+    const float top_k_distances[] = {0, 1};
+    dataset->base_ =
+        vsag::Dataset::Make()->Dim(4)->NumElements(3)->Ids(ids)->Float32Vectors(vectors)->Owner(
+            false);
+    dataset->filter_query_ =
+        vsag::Dataset::Make()->Dim(4)->NumElements(1)->Float32Vectors(query)->Owner(false);
+    dataset->filter_ground_truth_ =
+        vsag::Dataset::Make()->Dim(2)->NumElements(1)->Distances(top_k_distances)->Owner(false);
+    dataset->filter_function_ = [](int64_t) { return false; };
+    dataset->top_k = 2;
+
+    const std::vector<int64_t> aliases = {3, 4};
+    const int64_t base_and_alias[] = {1, 3};
+    const int64_t both_tied[] = {3, 4};
+    auto result = vsag::Dataset::Make()->Dim(2)->Ids(base_and_alias)->Owner(false);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 2);
+    result->Ids(both_tied);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 1);
+
+    // Adding multiple labels of the nearest row can tighten the exact top-k cutoff.
+    const float nearest_first[] = {0, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0};
+    dataset->base_->Float32Vectors(nearest_first);
+    result->Ids(base_and_alias);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 1);
+
+    dataset->query_ = dataset->filter_query_;
+    dataset->ground_truth_ = dataset->filter_ground_truth_;
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, false) == 1);
+
+    // A strict filter can leave unused slots in the base-only oracle.
+    const float partial_top_k[] = {1, -1};
+    dataset->filter_ground_truth_->Distances(partial_top_k);
+    dataset->filter_function_ = [](int64_t id) { return id != 1; };
+    result->Dim(1);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 1);
+
+    dataset->filter_function_ = [](int64_t id) { return id != 1 && id != 3; };
+    result->Dim(2);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 2);
+
+    dataset->filter_function_ = [](int64_t) { return true; };
+    result->Dim(0);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 0);
+}
+
 static void
 RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                          const fixtures::HGraphResourcePtr& resource,
@@ -4169,18 +4322,36 @@ RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                     auto index = TestIndex::TestFactory(test_index->name, param, true);
                     auto dataset = HGraphTestIndex::pool.GetDuplicateDataset(
                         dim, resource->base_count, metric_type);
-                    TestIndex::TestBuildDuplicateIndex(index, dataset, duplicate_pos, true);
+                    const auto first_row_aliases =
+                        TestIndex::TestBuildDuplicateIndex(index, dataset, duplicate_pos, true);
                     if (run_full_search_checks) {
-                        TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
+                        const auto count_knn_hits = [&](uint64_t query,
+                                                        const vsag::DatasetPtr& result) {
+                            return dataset->CountDenseKnnHits(
+                                query, result, metric_type, first_row_aliases, false);
+                        };
+                        TestIndex::TestKnnSearch(
+                            index, dataset, search_param, recall, true, count_knn_hits);
                         // TODO(inabao): Fix knn search iter test
                         // TestIndex::TestKnnSearchIter(index, dataset, search_param, recall, true);
                         TestIndex::TestConcurrentKnnSearch(
-                            index, dataset, search_param, recall, true);
+                            index, dataset, search_param, recall, true, count_knn_hits);
+                        // Range checks use base-only radius ground truth. They can undercount
+                        // eligible appended aliases and need a separate radius-based oracle.
                         TestIndex::TestRangeSearch(index, dataset, search_param, recall, 10, true);
                         TestIndex::TestRangeSearch(
                             index, dataset, search_param, recall / 2.0, 5, true);
                         TestIndex::TestFilterSearch(
-                            index, dataset, search_param, recall, true, true);
+                            index,
+                            dataset,
+                            search_param,
+                            recall,
+                            true,
+                            true,
+                            [&](uint64_t query, const vsag::DatasetPtr& result) {
+                                return dataset->CountDenseKnnHits(
+                                    query, result, metric_type, first_row_aliases, true);
+                            });
                         TestIndex::TestCheckIdExist(index, dataset);
                         // Duplicate indexes can retain lossy codes without FP32 originals.
                         // Check stored-distance consistency for every configuration, while
@@ -4192,7 +4363,8 @@ RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                         }
                         TestIndex::TestGetRawVectorByIds(index, dataset);
                         TestIndex::TestMultiQueryBatchCalcDistanceById(index, dataset);
-                        TestIndex::TestSearchAllocator(index, dataset, search_param, recall, true);
+                        TestIndex::TestSearchAllocator(
+                            index, dataset, search_param, recall, true, count_knn_hits);
                     }
                     if (run_serialize_check) {
                         auto index2 = TestIndex::TestFactory(test_index->name, param, true);
@@ -5417,6 +5589,13 @@ TEST_CASE("HGraph Build honors NSW insertion thread count on a supplied pool",
         auto build = std::async(std::launch::async,
                                 [&] { return index.value()->Build(dataset->base_).has_value(); });
         const bool started = pool->WaitForFirstTask();
+        // Wait for the second submission instead of assuming it lands within a fixed delay.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (pool->Submissions() < 2 and std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        // Waiting longer can only expose an over-cap enqueue, so this settle keeps
+        // REQUIRE(submissions == 2) meaningful.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         const auto submissions = pool->Submissions();
         pool->ReleaseFirstTask();
@@ -6039,58 +6218,38 @@ TestHGraphReverseEdges(const fixtures::HGraphTestIndexPtr& test_index,
                     metric_type, dim, base_quantization_str);
                 build_param.thread_count = 1;
                 build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+                auto param_json = vsag::JsonType::Parse(
+                    HGraphTestIndex::GenerateHGraphBuildParametersString(build_param));
+                auto index_param = param_json["index_param"];
+                index_param[vsag::HGRAPH_USE_REVERSE_EDGES].SetBool(true);
+                const auto mapped = vsag::HGraph::map_hgraph_param(index_param);
+                REQUIRE(mapped[vsag::GRAPH_KEY][vsag::HGRAPH_USE_REVERSE_EDGES_KEY].GetBool());
+                const auto param = param_json.Dump();
+                REQUIRE(vsag::JsonType::Parse(param)["index_param"][vsag::HGRAPH_USE_REVERSE_EDGES]
+                            .GetBool());
 
+                auto index = TestIndex::TestFactory(test_index->name, param, true);
+                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
+                    dim, resource->base_count, metric_type);
+                // #3435: Serialize the same graph after checking its pre-round-trip recall.
+                TestIndex::TestBuildIndex(index, dataset, true);
+                TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
+
+                fixtures::TempDir dir("hgraph_reverse_edge");
+                const auto path = dir.GenerateRandomFile();
                 {
-                    INFO("Build with use_reverse_edges enabled");
-                    auto param_with_reverse = param;
-                    uint64_t pos =
-                        static_cast<uint64_t>(param_with_reverse.find("\"index_param\": {{"));
-                    if (pos != static_cast<uint64_t>(std::string::npos)) {
-                        param_with_reverse.insert(static_cast<size_t>(pos) + 17,
-                                                  "\"use_reverse_edges\": true, ");
-                    }
-
-                    auto index = TestIndex::TestFactory(test_index->name, param_with_reverse, true);
-                    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
-
-                    TestIndex::TestBuildIndex(index, dataset, true);
-                    TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
-                }
-
-                {
-                    INFO("Serialize and Deserialize with reverse edges");
-                    auto param_with_reverse = param;
-                    uint64_t pos =
-                        static_cast<uint64_t>(param_with_reverse.find("\"index_param\": {{"));
-                    if (pos != static_cast<uint64_t>(std::string::npos)) {
-                        param_with_reverse.insert(static_cast<size_t>(pos) + 17,
-                                                  "\"use_reverse_edges\": true, ");
-                    }
-
-                    auto index = TestIndex::TestFactory(test_index->name, param_with_reverse, true);
-                    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
-
-                    TestIndex::TestBuildIndex(index, dataset, true);
-
-                    fixtures::TempDir dir("hgraph_reverse_edge");
-                    std::string path = dir.GenerateRandomFile();
-
+                    fixtures::daily::Phase serialize_phase("Serialize");
                     std::ofstream out_file(path, std::ios::binary);
-                    index->Serialize(out_file);
-                    out_file.close();
-
-                    std::ifstream in_file(path, std::ios::binary);
-                    auto deserialized_index =
-                        TestIndex::TestFactory(test_index->name, param_with_reverse, true);
-                    deserialized_index->Deserialize(in_file);
-                    in_file.close();
-
-                    TestIndex::TestKnnSearch(
-                        deserialized_index, dataset, search_param, recall, true);
+                    REQUIRE(index->Serialize(out_file).has_value());
                 }
+
+                auto deserialized_index = TestIndex::TestFactory(test_index->name, param, true);
+                {
+                    fixtures::daily::Phase deserialize_phase("Deserialize");
+                    std::ifstream in_file(path, std::ios::binary);
+                    REQUIRE(deserialized_index->Deserialize(in_file).has_value());
+                }
+                TestIndex::TestKnnSearch(deserialized_index, dataset, search_param, recall, true);
             }
         }
     }
@@ -8088,4 +8247,262 @@ TEST_CASE("(PR) HGraph iterator search via SearchWithRequest with k>1 paging",
     }
 
     delete iter_ctx;
+}
+
+namespace {
+
+// Gaussian clusters: a query's nearest neighbours sit clearly closer than the rest of the base,
+// as in embedding data, so the distance early stop has something to cut.
+struct EarlyStopData {
+    static constexpr int64_t kDim = 32;
+    static constexpr int64_t kBaseCount = 2000;
+    static constexpr int64_t kQueryCount = 40;
+    std::vector<float> base;
+    std::vector<float> queries;
+    std::vector<int64_t> ids;
+};
+
+const EarlyStopData&
+GetEarlyStopData() {
+    static const EarlyStopData data = []() {
+        EarlyStopData result;
+        constexpr int64_t kClusters = 40;
+        std::mt19937 rng(20261023);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        std::vector<float> centers(kClusters * EarlyStopData::kDim);
+        for (auto& value : centers) {
+            value = normal(rng);
+        }
+        auto sample = [&](std::vector<float>& out, int64_t count) {
+            out.resize(count * EarlyStopData::kDim);
+            for (int64_t i = 0; i < count; ++i) {
+                const auto cluster = static_cast<int64_t>(rng() % kClusters);
+                for (int64_t d = 0; d < EarlyStopData::kDim; ++d) {
+                    out[i * EarlyStopData::kDim + d] =
+                        centers[cluster * EarlyStopData::kDim + d] + 0.35F * normal(rng);
+                }
+            }
+        };
+        sample(result.base, EarlyStopData::kBaseCount);
+        sample(result.queries, EarlyStopData::kQueryCount);
+        result.ids.resize(EarlyStopData::kBaseCount);
+        std::iota(result.ids.begin(), result.ids.end(), 1000);
+        return result;
+    }();
+    return data;
+}
+
+float
+EarlyStopDistance(const float* a, const float* b, const std::string& metric) {
+    double dot = 0;
+    double norm_a = 0;
+    double norm_b = 0;
+    double l2 = 0;
+    for (int64_t d = 0; d < EarlyStopData::kDim; ++d) {
+        dot += static_cast<double>(a[d]) * b[d];
+        norm_a += static_cast<double>(a[d]) * a[d];
+        norm_b += static_cast<double>(b[d]) * b[d];
+        l2 += (static_cast<double>(a[d]) - b[d]) * (static_cast<double>(a[d]) - b[d]);
+    }
+    if (metric == "cosine") {
+        return static_cast<float>(1.0 - dot / std::sqrt(norm_a * norm_b));
+    }
+    return static_cast<float>(l2);
+}
+
+std::vector<std::vector<int64_t>>
+EarlyStopTruth(const std::string& metric, int64_t k) {
+    const auto& data = GetEarlyStopData();
+    std::vector<std::vector<int64_t>> truth(EarlyStopData::kQueryCount);
+    for (int64_t q = 0; q < EarlyStopData::kQueryCount; ++q) {
+        std::vector<std::pair<float, int64_t>> scored(EarlyStopData::kBaseCount);
+        for (int64_t i = 0; i < EarlyStopData::kBaseCount; ++i) {
+            scored[i] = {EarlyStopDistance(data.queries.data() + q * EarlyStopData::kDim,
+                                           data.base.data() + i * EarlyStopData::kDim,
+                                           metric),
+                         data.ids[i]};
+        }
+        std::partial_sort(scored.begin(), scored.begin() + k, scored.end());
+        for (int64_t i = 0; i < k; ++i) {
+            truth[q].push_back(scored[i].second);
+        }
+    }
+    return truth;
+}
+
+vsag::IndexPtr
+BuildEarlyStopIndex(const std::string& metric,
+                    const std::string& index_param,
+                    int64_t base_count = EarlyStopData::kBaseCount) {
+    const auto& data = GetEarlyStopData();
+    auto params = vsag::JsonType::Parse(R"({"dtype":"float32","dim":32})");
+    params["metric_type"].SetString(metric);
+    params["index_param"].SetJson(vsag::JsonType::Parse(index_param));
+    auto created = vsag::Factory::CreateIndex("hgraph", params.Dump());
+    REQUIRE(created.has_value());
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(base_count)
+                    ->Dim(EarlyStopData::kDim)
+                    ->Ids(data.ids.data())
+                    ->Float32Vectors(data.base.data())
+                    ->Owner(false);
+    REQUIRE(created.value()->Build(base).has_value());
+    return created.value();
+}
+
+vsag::DatasetPtr
+EarlyStopQuery(int64_t q) {
+    return vsag::Dataset::Make()
+        ->NumElements(1)
+        ->Dim(EarlyStopData::kDim)
+        ->Float32Vectors(GetEarlyStopData().queries.data() + q * EarlyStopData::kDim)
+        ->Owner(false);
+}
+
+std::string
+EarlyStopParams(const std::string& extra) {
+    return R"({"hgraph":{"ef_search":100)" + extra + "}}";
+}
+
+const std::string kEarlyStopDefault = R"(,"early_stop":{"type":"distance"})";
+const std::string kEarlyStopTight = R"(,"early_stop":{"type":"distance","alpha":1.1})";
+
+// Recall over all queries, and how many searches the rule ended. Every search must report the
+// count exactly when the rule is armed.
+struct EarlyStopRun {
+    double recall{0};
+    uint64_t stops{0};
+};
+
+EarlyStopRun
+RunEarlyStopQueries(const vsag::IndexPtr& index,
+                    const std::string& params,
+                    const std::vector<std::vector<int64_t>>& truth,
+                    bool armed) {
+    constexpr int64_t k = 10;
+    EarlyStopRun run;
+    uint64_t hits = 0;
+    for (int64_t q = 0; q < EarlyStopData::kQueryCount; ++q) {
+        auto result = index->KnnSearch(EarlyStopQuery(q), k, params);
+        REQUIRE(result.has_value());
+        const auto count = result.value()->GetStatistics({"early_stop_count"})[0];
+        REQUIRE(count.empty() == not armed);
+        if (armed) {
+            run.stops += std::stoull(count);
+        }
+        for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
+            hits += std::count(truth[q].begin(), truth[q].end(), result.value()->GetIds()[i]);
+        }
+    }
+    run.recall = static_cast<double>(hits) / static_cast<double>(k * EarlyStopData::kQueryCount);
+    return run;
+}
+
+class EarlyStopValidIdsFilter : public vsag::Filter {
+public:
+    explicit EarlyStopValidIdsFilter(std::vector<int64_t> ids) : ids_(std::move(ids)) {
+    }
+
+    bool
+    CheckValid(int64_t id) const override {
+        return std::binary_search(ids_.begin(), ids_.end(), id);
+    }
+
+    float
+    ValidRatio() const override {
+        return 0.5F;
+    }
+
+    void
+    GetValidIds(const int64_t** valid_ids, int64_t& count) const override {
+        *valid_ids = ids_.data();
+        count = static_cast<int64_t>(ids_.size());
+    }
+
+private:
+    std::vector<int64_t> ids_;
+};
+
+}  // namespace
+
+TEST_CASE("(PR) HGraph distance early stop keeps recall on clustered data",
+          "[ft][hgraph][distance_early_stop][pr]") {
+    const auto metric = GENERATE(std::string("l2"), std::string("cosine"));
+    CAPTURE(metric);
+    auto index = BuildEarlyStopIndex(
+        metric, R"({"base_quantization_type":"fp32","max_degree":16,"ef_construction":100})");
+    const auto truth = EarlyStopTruth(metric, 10);
+    const auto fixed = RunEarlyStopQueries(index, EarlyStopParams(""), truth, false);
+    const auto by_default =
+        RunEarlyStopQueries(index, EarlyStopParams(kEarlyStopDefault), truth, true);
+    const auto tight = RunEarlyStopQueries(index, EarlyStopParams(kEarlyStopTight), truth, true);
+    CAPTURE(fixed.recall, by_default.recall, by_default.stops, tight.recall, tight.stops);
+    REQUIRE(fixed.recall >= 0.9);
+    REQUIRE(by_default.recall >= fixed.recall - 0.02);
+    REQUIRE(tight.recall >= fixed.recall - 0.05);
+    REQUIRE(tight.stops > 0);
+    REQUIRE(tight.stops >= by_default.stops);
+}
+
+TEST_CASE("(PR) HGraph distance early stop runs on RaBitQ codes with reordering",
+          "[ft][hgraph][distance_early_stop][pr]") {
+    auto index = BuildEarlyStopIndex("l2",
+                                     R"({"base_quantization_type":"rabitq","use_reorder":true,
+        "precise_quantization_type":"fp32","max_degree":16,"ef_construction":100})");
+    const auto quantized = RunEarlyStopQueries(
+        index, EarlyStopParams(kEarlyStopTight), EarlyStopTruth("l2", 10), true);
+    CAPTURE(quantized.recall, quantized.stops);
+    REQUIRE(quantized.recall > 0.5);
+}
+
+TEST_CASE("(PR) HGraph distance early stop is rejected on fused RaBitQ split storage",
+          "[ft][hgraph][distance_early_stop][pr]") {
+    constexpr int64_t k = 10;
+    auto index = BuildEarlyStopIndex(
+        "l2",
+        R"({"base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
+        "rabitq_bits_per_dim_base":1,"rabitq_bits_per_dim_precise":7,"rabitq_fused_datacell":true,
+        "base_io_type":"memory_io","graph_io_type":"memory_io","graph_storage_type":"flat",
+        "use_reorder":true,"reorder_source":"base","max_degree":16,"ef_construction":100})",
+        200);
+    // The index answers the same search without the option, so the error is the option's.
+    REQUIRE(index->KnnSearch(EarlyStopQuery(0), k, EarlyStopParams("")).has_value());
+    auto rejected = index->KnnSearch(EarlyStopQuery(0), k, EarlyStopParams(kEarlyStopTight));
+    REQUIRE_FALSE(rejected.has_value());
+    REQUIRE(rejected.error().message.find("fused RaBitQ split storage") != std::string::npos);
+}
+
+TEST_CASE("(PR) HGraph distance early stop reports only the traversals it ran on",
+          "[ft][hgraph][distance_early_stop][mci][pr]") {
+    constexpr int64_t k = 10;
+    constexpr int64_t kBaseCount = 400;
+    auto index = BuildEarlyStopIndex("l2",
+                                     R"({"base_quantization_type":"fp32","graph_type":"odescent",
+        "max_degree":12,"alpha":1.2,"graph_iter_turn":6,"neighbor_sample_rate":0.3,
+        "mci_mcs":8,"mci_clique_max":4,"mci_incremental_clique_max":4,"mci_alpha":1.2})",
+                                     kBaseCount);
+    std::vector<int64_t> valid_ids;
+    for (int64_t i = 0; i < kBaseCount; i += 2) {
+        valid_ids.push_back(GetEarlyStopData().ids[i]);
+    }
+    auto filter = std::make_shared<EarlyStopValidIdsFilter>(valid_ids);
+    auto search = [&](const std::string& extra) {
+        auto result = index->KnnSearch(EarlyStopQuery(0), k, EarlyStopParams(extra), filter);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() > 0);
+        return vsag::JsonType::Parse(result.value()->GetStatistics());
+    };
+    // Routes that do not traverse the graph run as before and report no count.
+    for (const auto& [extra, route] : std::vector<std::pair<std::string, std::string>>{
+             {R"(,"use_mci":true,"hgraph_valid_ratio_threshold":1.0)", "mci"},
+             {R"(,"use_mci":false,"use_hybrid_traversal":true)", "hybrid"},
+             {R"(,"brute_force_threshold":1.0)", "brute_force"}}) {
+        CAPTURE(extra);
+        auto stats = search(extra + kEarlyStopTight);
+        REQUIRE(stats["mci_hybrid_route"].GetString() == route);
+        REQUIRE_FALSE(stats.Contains("early_stop_count"));
+    }
+    auto graph = search(R"(,"use_mci":true,"hgraph_valid_ratio_threshold":0.0)" + kEarlyStopTight);
+    REQUIRE(graph["mci_hybrid_route"].GetString() == "hgraph");
+    REQUIRE(graph.Contains("early_stop_count"));
 }
