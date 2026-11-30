@@ -27,7 +27,7 @@ def job_text(workflow: Path, job_name: str) -> str:
 
 class DependencyWorkflowTest(unittest.TestCase):
     def test_release_pr_checks_include_the_1_1_base_branch(self) -> None:
-        for name in ("pr-ci.yml", "tsan_build_and_test.yml", "pr-issue-link.yml"):
+        for name in ("pr-ci.yml", "pr-issue-link.yml"):
             workflow = (ROOT / ".github/workflows" / name).read_text()
             with self.subTest(workflow=name):
                 trigger = re.search(r"(?m)^  pull_request:\n((?:    [^\n]*\n)+)", workflow)
@@ -55,9 +55,7 @@ class DependencyWorkflowTest(unittest.TestCase):
 
     def test_release_push_checks_include_the_1_1_branch(self) -> None:
         for name in (
-            "asan_build_and_test.yml", "tsan_build_and_test.yml",
-            "lint.yml", "coverage.yml", "check_compatibility.yml",
-            "asan_with_simd_option.yml", "format.yml", "python_build_and_test.yml",
+            "main-ci.yml", "asan_with_simd_option.yml",
         ):
             workflow = (ROOT / ".github/workflows" / name).read_text()
             with self.subTest(workflow=name):
@@ -141,7 +139,7 @@ class DependencyWorkflowTest(unittest.TestCase):
 
 
 class TsanCleanupTest(unittest.TestCase):
-    workflow_name = "tsan_build_and_test.yml"
+    workflow_name = "main-ci.yml"
     job_name = "build_tsan"
 
     def cleanup_script(self, sandbox: Path) -> str:

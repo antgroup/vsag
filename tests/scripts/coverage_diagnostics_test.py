@@ -18,7 +18,7 @@ COVERAGE_VERIFIER = ROOT / "scripts/coverage/verify_cpp_coverage.py"
 CODECOV_CONFIG = ROOT / ".github/codecov.yml"
 PARALLEL_TEST_RUNNER = ROOT / "scripts/testing/test_parallel_bg.sh"
 PR_CI_WORKFLOW = ROOT / ".github/workflows/pr-ci.yml"
-COVERAGE_WORKFLOW = ROOT / ".github/workflows/coverage.yml"
+COVERAGE_WORKFLOW = ROOT / ".github/workflows/main-ci.yml"
 
 
 class DiagnosticRunnerTest(unittest.TestCase):

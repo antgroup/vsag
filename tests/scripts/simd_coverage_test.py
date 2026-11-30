@@ -305,7 +305,9 @@ class ComparisonTest(unittest.TestCase):
 
     def test_workflow_has_no_privileged_pr_or_cache_upload_path(self):
         workflow = (ROOT / ".github/workflows/pr-ci.yml").read_text()
-        job = workflow.split("\n  simd-coverage:\n", 1)[1]
+        match = re.search(r"(?ms)^  simd-coverage:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow)
+        self.assertIsNotNone(match)
+        job = match.group(1)
         self.assertIn("github.event_name == 'pull_request'", job)
         self.assertIn("needs.changes.outputs.simd == 'true'", job)
         for trigger in ("pull_request_target:", "workflow_run:"):
