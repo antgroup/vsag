@@ -24,6 +24,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <ranges>
 #include <unordered_set>
 
 #include "algorithm/inner_index_interface.h"
@@ -258,9 +259,9 @@ Pyramid::init_fused_root() {
     auto graph_param = std::dynamic_pointer_cast<GraphDataCellParameter>(make_root_graph_param(
         root.child_graph_param_, GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT));
     CHECK_ARGUMENT(graph_param->max_degree_ == 64, "Pyramid fused root requires max_degree=64");
-    CHECK_ARGUMENT(common_param_.metric_ == MetricType::METRIC_TYPE_L2SQR ||
-                       common_param_.metric_ == MetricType::METRIC_TYPE_IP,
-                   "Pyramid fused split requires L2 or IP");
+    const bool supports_fused_metric = common_param_.metric_ == MetricType::METRIC_TYPE_L2SQR ||
+                                       common_param_.metric_ == MetricType::METRIC_TYPE_IP;
+    CHECK_ARGUMENT(supports_fused_metric, "Pyramid fused split requires L2 or IP");
     fused_codes_ = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(base_codes_);
     CHECK_ARGUMENT(fused_codes_ != nullptr, "Pyramid fused root requires RaBitQ split codes");
     fused_root_ = std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
@@ -280,13 +281,14 @@ Pyramid::restore_fused_model() {
     if (fused_root_ == nullptr) {
         return;
     }
-    CHECK_ARGUMENT(fused_root_->TotalCount() <= base_codes_->TotalCount() &&
-                       base_codes_->TotalCount() <= fused_root_->Capacity(),
-                   "fused Pyramid graph and code counts are inconsistent");
+    const auto code_count = base_codes_->TotalCount();
+    CHECK_ARGUMENT(fused_root_->TotalCount() <= code_count, "fused Pyramid root is missing codes");
+    CHECK_ARGUMENT(code_count <= fused_root_->Capacity(),
+                   "fused Pyramid codes exceed root capacity");
     if (!fused_root_->CodecModel().empty()) {
         fused_codes_->ImportFusedCodec(fused_root_->CodecModel());
     } else {
-        CHECK_ARGUMENT(base_codes_->TotalCount() == 0, "missing fused Pyramid codec");
+        CHECK_ARGUMENT(code_count == 0, "missing fused Pyramid codec");
     }
 }
 
@@ -1298,9 +1300,9 @@ Pyramid::search_fused_root(const IndexNode& root,
     params.ep = root.entry_point_;
     if (root.has_routing()) {
         ScopedDistancePhase route_phase(ctx, DistanceEvaluationPhase::ROUTING);
-        for (auto i = root.routing_->graphs.rbegin(); i != root.routing_->graphs.rend(); ++i) {
+        for (const auto& graph : std::views::reverse(root.routing_->graphs)) {
             params.ep = fused_searcher_->Route(
-                *i, fused_root_, base_codes_, params.rabitq_fused_computer, params.ep, true);
+                graph, fused_root_, base_codes_, params.rabitq_fused_computer, params.ep, true);
         }
     }
     params.topk = final_topk;
