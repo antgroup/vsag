@@ -163,7 +163,7 @@ FP16 或 BF16 的单向量存储码占 `2 * dim` 字节，FP32 则占 `4 * dim` 
 | `base_pq_dim` | int | `1` | Product Quantizer（PQ）子空间维度。仅在 `base_quantization_type` 为 `pq` 或 `pqfs` 时生效。 |
 | `base_supplement_io_type` | string | — | RaBitQ split 补充 plane 的独立 IO 后端。支持的值：`block_memory_io`、`async_io`、`buffer_io`。不传该键时补充 plane 共享 `base_io_type`。后端同构（base 与 supplement 使用同一 IO 类型）始终支持。混合后端仅支持 `base_io_type` = `block_memory_io` 搭配 `base_supplement_io_type` = `async_io`（无 libaio 时回退为 `buffer_io`）。无论 base 使用何种后端，split 补充 plane 均不支持 `uring_io`。仅在 RaBitQ split 模式下生效。 |
 | `base_supplement_file_path` | string | — | RaBitQ 补充 IO 后端的文件路径；`base_supplement_io_type` 为磁盘后端时必须设置。 |
-| `build_block_size` | int | `10000` | ODescent 构图的分块大小；仅在 `graph_type: "odescent"` 时生效。 |
+| `build_block_size` | int | `10000` | ODescent 每个构建分块的点数。PiPNN 单线程构建根导航层时，非正值表示整层作为一个分块。多线程构建导航层时，按该层点数和线程数分块。 |
 | `min_in_degree` | int | `1` | ODescent 节点的最小入度；仅在 `graph_type: "odescent"` 时生效。 |
 | `extra_info` | object | `{"io_params": {...block_memory_io...}}` | 每个底图节点附加信息块的 IO 配置。在公共参数中设置 `extra_info_size` 时使用。 |
 | `persist_source_id` | bool | `false` | 持久化 SourceID 表，使构建缓存在跨构建时可以匹配源标识。在对缓存在后续构建中将重用的索引进行序列化前设为 `true`。 |

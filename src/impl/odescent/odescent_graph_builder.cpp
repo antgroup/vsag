@@ -81,6 +81,8 @@ ODescent::BuildRouteGraph(const Vector<InnerIdType>& ids,
     if (thread_pool_ != nullptr and build_thread_count > 1) {
         const auto workers = std::min<uint64_t>(build_thread_count, ids.size());
         odescent_param_->block_size = static_cast<int64_t>((ids.size() + workers - 1) / workers);
+    } else if (odescent_param_->block_size <= 0) {
+        odescent_param_->block_size = static_cast<int64_t>(ids.size());
     }
     Build(ids);
     SaveGraph(graph);
