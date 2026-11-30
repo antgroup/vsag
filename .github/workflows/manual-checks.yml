@@ -1,0 +1,18 @@
+name: Manual Checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      check:
+        description: Maintenance branch check to run
+        type: choice
+        default: full-branch
+        options: [full-branch, asan, tsan, python, lint, coverage, compatibility, format]
+
+jobs:
+  branch:
+    name: Manual Branch
+    uses: ./.github/workflows/main-ci.yml
+    with:
+      check: ${{ inputs.check }}
+    secrets: inherit

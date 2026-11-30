@@ -1,0 +1,18 @@
+name: Branch CI
+
+on:
+  push:
+    branches: ["main", "0.*"]
+  workflow_call:
+    inputs:
+      check:
+        type: string
+        default: full-branch
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/pr-ci.yml
+    with:
+      check: ${{ inputs.check || 'full-branch' }}
+    secrets: inherit
