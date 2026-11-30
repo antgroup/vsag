@@ -83,6 +83,16 @@ supports_parallel_encode(const FlattenInterfacePtr& codes) {
                                  terminal_name == QUANTIZATION_TYPE_VALUE_SQ8);
 }
 
+bool
+needs_rabitq_route_fallback(const FlattenInterface& codes, const QuantizerParamPtr& quantizer) {
+    if (const auto tq = std::dynamic_pointer_cast<TransformQuantizerParameter>(quantizer)) {
+        // Transformed split codes already support symmetric distances in their own space.
+        return not codes.SupportSplitCodeStorage() and
+               tq->GetBottomQuantizationName() == QUANTIZATION_TYPE_VALUE_RABITQ;
+    }
+    return quantizer->GetTypeName() == QUANTIZATION_TYPE_VALUE_RABITQ;
+}
+
 void
 drain_futures(Vector<std::future<void>>& futures, std::exception_ptr first_exception = nullptr) {
     for (auto& future : futures) {
@@ -883,9 +893,11 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 if (max_route != route_levels.end() and max_route_level >= 0) {
                     if (route_codes == nullptr) {
                         route_codes = codes;
-                        if (not has_precise_reorder() and
-                            GetBaseQuantizerName(codes->GetQuantizerName()) ==
-                                QUANTIZATION_TYPE_VALUE_RABITQ) {
+                        const auto& params =
+                            static_cast<const PyramidParameters&>(*create_param_ptr_);
+                        const auto& route_param = has_precise_reorder() ? params.precise_codes_param
+                                                                        : params.base_codes_param;
+                        if (needs_rabitq_route_fallback(*codes, route_param->quantizer_parameter)) {
                             route_codes = raw_vector_;
                             if (route_codes == nullptr) {
                                 route_codes = ODescent::MakeSQ8BuildFlatten(common_param_);

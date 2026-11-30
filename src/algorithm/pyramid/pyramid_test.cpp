@@ -2950,22 +2950,34 @@ TEST_CASE("Pyramid joins accepted node tasks before reporting failures",
 TEST_CASE("Pyramid PiPNN root navigation connects separated neighborhoods",
           "[ut][pyramid][pipnn][pyramid_route_odescent]") {
     constexpr uint64_t count = 1536;
-    const auto block_size = GENERATE(7, 0, -1);
-    const auto with_pool = GENERATE(false, true);
-    CAPTURE(block_size, with_pool);
     vsag::IndexCommonParam common;
     common.dim_ = PYRAMID_TEST_DIM;
     common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
     common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
     common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
-    if (with_pool) {
-        common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
-    }
     auto config = vsag::JsonType::Parse(R"({
         "base_quantization_type":"fp32", "graph_type":"pipnn", "max_degree":64,
         "root_graph_type":"multi_layer", "no_build_levels":[1], "build_thread_count":1
     })");
-    config["build_block_size"].SetInt(block_size);
+    SECTION("single-thread route block sizes") {
+        const auto block_size = GENERATE(7, 0, -1);
+        const auto with_pool = GENERATE(false, true);
+        CAPTURE(block_size, with_pool);
+        if (with_pool) {
+            common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+        }
+        config["build_block_size"].SetInt(block_size);
+    }
+    SECTION("transform ending in RaBitQ without reorder") {
+        config["base_quantization_type"].SetString("tq");
+        config["tq_chain"].SetString("rom, rabitq");
+        config["use_reorder"].SetBool(false);
+    }
+    SECTION("precise RaBitQ without raw storage") {
+        config["precise_quantization_type"].SetString("rabitq");
+        config["use_reorder"].SetBool(true);
+        config["store_raw_vector"].SetBool(false);
+    }
     vsag::Pyramid index(vsag::Pyramid::CheckAndMappingExternalParam(config, common), common);
     std::vector<float> vectors(count * PYRAMID_TEST_DIM, 0.0F);
     std::vector<int64_t> ids(count);
