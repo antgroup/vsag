@@ -494,6 +494,90 @@ TEST_CASE("HGraph scans hot fused records and batch reranks separate supplements
     REQUIRE((error == vsag::ErrorType::INTERNAL_ERROR or error == vsag::ErrorType::READ_ERROR));
 }
 
+TEST_CASE("External fused KNN preserves survivors across queue modes",
+          "[ut][hgraph][external_supplement]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 64;
+    const auto bits = GENERATE(1U, 3U);
+    const bool support_duplicate = GENERATE(false, true);
+    CAPTURE(bits, support_duplicate);
+    auto json = MakeFusedPiPNNJson(bits, 1, false);
+    json["graph_type"].SetString("nsw");
+    json["max_degree"].SetInt(64);
+    json["ef_construction"].SetInt(80);
+    json["rabitq_fused_layout"].SetString("external_supplement");
+    json["support_duplicate"].SetBool(support_duplicate);
+    auto index = MakeHGraphIndex(json, MakeCommonParam(dim, 1));
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    std::iota(labels.begin(), labels.end(), 1000);
+    for (int64_t i = 0; i < count * dim; ++i) {
+        vectors[i] = std::sin(0.017F * i) + std::cos(0.013F * (i + i / dim));
+    }
+    std::copy_n(vectors.begin(), dim, vectors.begin() + dim);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, labels, dim, count)).has_value());
+    const auto query = MakeFloatQuery(vectors, dim);
+    class AtLeastLabel : public vsag::Filter {
+    public:
+        explicit AtLeastLabel(int64_t first) : first_(first) {
+        }
+        bool
+        CheckValid(int64_t label) const override {
+            return label >= first_;
+        }
+
+    private:
+        int64_t first_;
+    };
+    const auto accept_all = std::make_shared<AtLeastLabel>(labels.front());
+    for (int ef : {8, 32, 96}) {
+        const auto search = fmt::format(R"({{"hgraph":{{"ef_search":{}}}}})", ef);
+        const auto plain = index->KnnSearch(query, 5, search);
+        const auto filtered = index->KnnSearch(query, 5, search, accept_all);
+        REQUIRE(plain.has_value());
+        REQUIRE(filtered.has_value());
+        REQUIRE(plain.value()->GetDim() == 5);
+        REQUIRE(filtered.value()->GetDim() == 5);
+        for (int64_t i = 0; i < 5; ++i) {
+            REQUIRE(plain.value()->GetIds()[i] == filtered.value()->GetIds()[i]);
+            REQUIRE(plain.value()->GetDistances()[i] == filtered.value()->GetDistances()[i]);
+        }
+        const auto plain_stats = vsag::JsonType::Parse(plain.value()->GetStatistics());
+        const auto filtered_stats = vsag::JsonType::Parse(filtered.value()->GetStatistics());
+        for (const auto* key : {"hops", "reorder_candidate_count", "reorder_distance_count"}) {
+            REQUIRE(plain_stats[key].GetUint64() == filtered_stats[key].GetUint64());
+        }
+    }
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = 5;
+    request.params_str_ = R"({"hgraph":{"ef_search":96}})";
+    const auto plain = index->SearchWithRequest(request);
+    REQUIRE(plain.has_value());
+    REQUIRE(plain.value()->GetDim() == 5);
+    const auto cutoff = plain.value()->GetDistances()[2];
+    request.threshold_ = cutoff;
+    const auto limited = index->SearchWithRequest(request);
+    REQUIRE(limited.has_value());
+    const auto* distances = plain.value()->GetDistances();
+    const auto eligible =
+        std::count_if(distances, distances + 5, [cutoff](float d) { return d <= cutoff; });
+    REQUIRE(limited.value()->GetDim() == eligible);
+    for (int64_t i = 0; i < eligible; ++i) {
+        REQUIRE(limited.value()->GetIds()[i] == plain.value()->GetIds()[i]);
+        REQUIRE(limited.value()->GetDistances()[i] == distances[i]);
+    }
+    // Only the last two labels are eligible, but traversal may expand any node.
+    const auto first = labels[count - 2];
+    const auto selective = index->KnnSearch(
+        query, 5, R"({"hgraph":{"ef_search":96}})", std::make_shared<AtLeastLabel>(first));
+    REQUIRE(selective.has_value());
+    REQUIRE(selective.value()->GetDim() == 2);
+    const auto* ids = selective.value()->GetIds();
+    REQUIRE(std::min(ids[0], ids[1]) == first);
+    REQUIRE(std::max(ids[0], ids[1]) == labels.back());
+}
+
 TEST_CASE("External fused reranking follows the kth full distance",
           "[ut][hgraph][external_supplement]") {
     constexpr int64_t dim = 64;

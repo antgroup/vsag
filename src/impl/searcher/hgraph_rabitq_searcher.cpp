@@ -63,7 +63,10 @@ struct SearchBufferRecord {
     float distance;
     InnerIdType id;
     bool checked;
+    bool has_saved_bound;
 };
+
+static_assert(sizeof(SearchBufferRecord) == 12);
 
 struct BoundedResultRecord {
     float distance;
@@ -87,7 +90,7 @@ static_assert(sizeof(BoundedResultRecord) == 16);
 class BoundedResults {
 public:
     BoundedResults(uint64_t capacity, Allocator* allocator)
-        : data_(capacity + 1, allocator), capacity_(capacity) {
+        : data_(capacity == 0 ? 0 : capacity + 1, allocator), capacity_(capacity) {
     }
 
     void
@@ -118,7 +121,8 @@ public:
 
     [[nodiscard]] float
     WorstDistance() const {
-        return size_ == capacity_ ? data_[size_ - 1].distance : std::numeric_limits<float>::max();
+        return size_ != 0 and size_ == capacity_ ? data_[size_ - 1].distance
+                                                 : std::numeric_limits<float>::max();
     }
 
     [[nodiscard]] const BoundedResultRecord&
@@ -538,14 +542,14 @@ public:
     }
 
     void
-    Insert(InnerIdType id, float distance) {
+    Insert(InnerIdType id, float distance, bool has_saved_bound = false) {
         if (IsFull(distance)) {
             return;
         }
         const auto pos = binary_search(distance);
         std::memmove(
             data_.data() + pos + 1, data_.data() + pos, (size_ - pos) * sizeof(SearchBufferRecord));
-        data_[pos] = {distance, id, false};
+        data_[pos] = {distance, id, false, has_saved_bound};
         size_ += static_cast<uint64_t>(size_ < capacity_);
         current_ = std::min(current_, pos);
     }
@@ -569,6 +573,22 @@ public:
     [[nodiscard]] InnerIdType
     NextId() const {
         return data_[current_].id;
+    }
+
+    [[nodiscard]] uint64_t
+    Size() const {
+        return size_;
+    }
+
+    [[nodiscard]] float
+    WorstDistance() const {
+        return size_ != 0 and size_ == capacity_ ? data_[size_ - 1].distance
+                                                 : std::numeric_limits<float>::max();
+    }
+
+    [[nodiscard]] const SearchBufferRecord&
+    operator[](uint64_t index) const {
+        return data_[index];
     }
 
     [[nodiscard]] bool
@@ -633,7 +653,14 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         external or (not range_search and HGraphRaBitQSearcher::ShouldDeferRerank(search_param));
     const uint64_t deferred_rerank_count = std::max<uint64_t>(search_param.ef, 2 * rerank_topk);
     const auto estimate_limit = external ? search_param.ef : deferred_rerank_count;
-    BoundedResults results(deferred_rerank ? estimate_limit : result_limit, allocator);
+    // In plain external KNN every traversed ID is eligible, and both queues retain
+    // the same ef survivors in the same tie order, including already-expanded nodes.
+    const bool share_candidates =
+        external and not range_search and not search_param.consider_duplicate and
+        search_param.is_inner_id_allowed == nullptr and search_param.executors.empty() and
+        not search_param.distance_threshold.has_value();
+    const auto result_capacity = deferred_rerank ? estimate_limit : result_limit;
+    BoundedResults results(share_candidates ? 0 : result_capacity, allocator);
     SearchBuffer candidate_set(search_param.ef, allocator);
 
     uint32_t rabitq_filter_count = 0;
@@ -715,10 +742,15 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         }
         // As in BasicSearcher, retain additional candidates once the ef estimate heap is full.
         // A missing bound must survive for full scoring.
-        if (external and (results.Size() < search_param.ef or
-                          (lower_bound >= results.WorstDistance() and
-                           lower_bound < std::numeric_limits<float>::max()))) {
-            return K_INVALID_CANDIDATE_INDEX;
+        if (external) {
+            const auto skip_bound = [&](const auto& survivors) {
+                return survivors.Size() < search_param.ef or
+                       (lower_bound >= survivors.WorstDistance() and
+                        lower_bound < std::numeric_limits<float>::max());
+            };
+            if (share_candidates ? skip_bound(candidate_set) : skip_bound(results)) {
+                return K_INVALID_CANDIDATE_INDEX;
+            }
         }
         const auto candidate_index = lower_bound_candidates->size();
         if (candidate_index >= K_INVALID_CANDIDATE_INDEX) {
@@ -805,9 +837,10 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         entry_filter_ip,
         entry_allowed,
         entry_full_distance_available ? entry_distance : std::numeric_limits<float>::quiet_NaN());
-    candidate_set.Insert(search_param.ep, entry_distance);
+    candidate_set.Insert(
+        search_param.ep, entry_distance, entry_candidate_index != K_INVALID_CANDIDATE_INDEX);
     visited_list->Set(search_param.ep);
-    if (entry_allowed and result_eligible(entry_distance)) {
+    if (not share_candidates and entry_allowed and result_eligible(entry_distance)) {
         results.Insert(
             search_param.ep,
             entry_distance,
@@ -851,11 +884,9 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 filter_inner_product,
                 allowed,
                 full_distance_available ? distance : std::numeric_limits<float>::quiet_NaN());
-            if (not candidate_set.IsFull(distance)) {
-                candidate_set.Insert(neighbor, distance);
-            }
+            candidate_set.Insert(neighbor, distance, candidate_index != K_INVALID_CANDIDATE_INDEX);
             if (allowed) {
-                if (result_eligible(distance)) {
+                if (not share_candidates and result_eligible(distance)) {
                     results.Insert(neighbor,
                                    distance,
                                    filter_inner_product,
@@ -1035,17 +1066,26 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     if (external) {
         // Supply the final ef survivors as well as the traversal's lower-bound candidates.
         // Probe only survivors without a saved hint, using the hot filter even for disk layouts.
-        for (uint64_t i = 0; i < results.Size(); ++i) {
-            const auto& candidate = results[i];
-            if (candidate.CandidateIndex() != K_INVALID_CANDIDATE_INDEX) {
-                continue;
-            }
+        const auto probe_survivor = [&](InnerIdType id) {
             float estimate = 0.0F;
             float bound = 0.0F;
             float hint = 0.0F;
             bool full = false;
-            if (score_node(graph->GetCodeView(candidate.id), &estimate, &bound, &hint, &full)) {
-                lower_bound_candidates->push_back({bound, hint, candidate.id});
+            if (score_node(graph->GetCodeView(id), &estimate, &bound, &hint, &full)) {
+                lower_bound_candidates->push_back({bound, hint, id});
+            }
+        };
+        if (share_candidates) {
+            for (uint64_t i = 0; i < candidate_set.Size(); ++i) {
+                if (not candidate_set[i].has_saved_bound) {
+                    probe_survivor(candidate_set[i].id);
+                }
+            }
+        } else {
+            for (uint64_t i = 0; i < results.Size(); ++i) {
+                if (results[i].CandidateIndex() == K_INVALID_CANDIDATE_INDEX) {
+                    probe_survivor(results[i].id);
+                }
             }
         }
     } else if (deferred_rerank) {
