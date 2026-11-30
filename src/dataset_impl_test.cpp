@@ -1317,3 +1317,521 @@ TEST_CASE("Dataset MultiVector DeepCopy Test", "[ut][dataset]") {
         REQUIRE(dst_mv[1].len_ == dataset->GetMultiVectors()[1].len_);
     }
 }
+
+namespace {
+
+class StubDataset : public vsag::Dataset {
+public:
+    using vsag::Dataset::GetPaths;
+    using vsag::Dataset::Owner;
+    using vsag::Dataset::Paths;
+
+    vsag::DatasetPtr
+    Owner(bool /*is_owner*/, vsag::Allocator* /*allocator*/) override {
+        return shared_from_this();
+    }
+
+    vsag::DatasetPtr
+    Append(const vsag::DatasetPtr& /*other*/) override {
+        return shared_from_this();
+    }
+
+    vsag::DatasetPtr
+    DeepCopy(vsag::Allocator* /*allocator*/ = nullptr) const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    NumElements(int64_t num_elements) override {
+        num_elements_ = num_elements;
+        return shared_from_this();
+    }
+
+    int64_t
+    GetNumElements() const override {
+        return num_elements_;
+    }
+
+    vsag::DatasetPtr
+    Dim(int64_t dim) override {
+        dim_ = dim;
+        return shared_from_this();
+    }
+
+    int64_t
+    GetDim() const override {
+        return dim_;
+    }
+
+    vsag::DatasetPtr
+    Ids(const int64_t* /*ids*/) override {
+        return shared_from_this();
+    }
+
+    const int64_t*
+    GetIds() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    Distances(const float* /*dists*/) override {
+        return shared_from_this();
+    }
+
+    const float*
+    GetDistances() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    Int8Vectors(const int8_t* /*vectors*/) override {
+        return shared_from_this();
+    }
+
+    const int8_t*
+    GetInt8Vectors() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    Float32Vectors(const float* /*vectors*/) override {
+        return shared_from_this();
+    }
+
+    const float*
+    GetFloat32Vectors() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    Float16Vectors(const uint16_t* /*vectors*/) override {
+        return shared_from_this();
+    }
+
+    const uint16_t*
+    GetFloat16Vectors() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    SparseVectors(const vsag::SparseVector* /*sparse_vectors*/) override {
+        return shared_from_this();
+    }
+
+    const vsag::SparseVector*
+    GetSparseVectors() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    AttributeSets(const vsag::AttributeSet* /*attr_sets*/) override {
+        return shared_from_this();
+    }
+
+    const vsag::AttributeSet*
+    GetAttributeSets() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    Paths(const std::string* paths) override {
+        paths_ = paths;
+        return shared_from_this();
+    }
+
+    vsag::DatasetPtr
+    Paths(const std::string& /*hierarchy_name*/, const std::string* paths) override {
+        paths_ = paths;
+        return shared_from_this();
+    }
+
+    const std::string*
+    GetPaths() const override {
+        return paths_;
+    }
+
+    const std::string*
+    GetPaths(const std::string& /*hierarchy_name*/) const override {
+        return paths_;
+    }
+
+    vsag::DatasetPtr
+    UInt32Metadata(const std::string& /*name*/, const uint32_t* /*values*/) override {
+        return shared_from_this();
+    }
+
+    const uint32_t*
+    GetUInt32Metadata(const std::string& /*name*/) const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    StringMetadata(const std::string& /*name*/, const std::string* /*values*/) override {
+        return shared_from_this();
+    }
+
+    const std::string*
+    GetStringMetadata(const std::string& /*name*/) const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    ExtraInfos(const char* /*extra_info*/) override {
+        return shared_from_this();
+    }
+
+    const char*
+    GetExtraInfos() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    ExtraInfoSize(int64_t extra_info_size) override {
+        extra_info_size_ = extra_info_size;
+        return shared_from_this();
+    }
+
+    int64_t
+    GetExtraInfoSize() const override {
+        return extra_info_size_;
+    }
+
+    vsag::DatasetPtr
+    Statistics(const std::string& /*stats*/) override {
+        return shared_from_this();
+    }
+
+    std::string
+    GetStatistics() const override {
+        return "{}";
+    }
+
+    std::vector<std::string>
+    GetStatistics(const std::vector<std::string>& /*stat_keys*/) const override {
+        return {};
+    }
+
+    vsag::DatasetPtr
+    Reasoning(const std::string& /*reasoning_json*/) override {
+        return shared_from_this();
+    }
+
+    const std::string&
+    GetReasoning() const override {
+        static const std::string empty = "{}";
+        return empty;
+    }
+
+    vsag::DatasetPtr
+    VectorCounts(const uint32_t* /*counts*/) override {
+        return shared_from_this();
+    }
+
+    const uint32_t*
+    GetVectorCounts() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    MultiVectors(const vsag::MultiVector* /*multi_vectors*/) override {
+        return shared_from_this();
+    }
+
+    const vsag::MultiVector*
+    GetMultiVectors() const override {
+        return nullptr;
+    }
+
+    vsag::DatasetPtr
+    MultiVectorDim(int64_t dim) override {
+        mv_dim_ = dim;
+        return shared_from_this();
+    }
+
+    int64_t
+    GetMultiVectorDim() const override {
+        return mv_dim_;
+    }
+
+    vsag::DatasetPtr
+    SourceID(const std::string* /*source_id*/) override {
+        return shared_from_this();
+    }
+
+    const std::string*
+    GetSourceID() const override {
+        return nullptr;
+    }
+
+private:
+    int64_t num_elements_{0};
+    int64_t dim_{0};
+    int64_t extra_info_size_{0};
+    int64_t mv_dim_{0};
+    const std::string* paths_{nullptr};
+};
+
+}  // namespace
+
+TEST_CASE("Dataset base fallbacks and DatasetImpl edge cases", "[ut][dataset]") {
+    SECTION("non-DatasetImpl base fallbacks and GetDatasetPaths") {
+        auto stub = std::make_shared<StubDataset>();
+        stub->NumElements(2)->Dim(2);
+
+        REQUIRE_THROWS_AS(stub->Paths("h", std::vector<std::vector<std::string>>{{"a"}, {"b"}}),
+                          vsag::VsagException);
+        REQUIRE_THROWS_AS(stub->Int64Metadata("m", nullptr), vsag::VsagException);
+        REQUIRE(stub->GetInt64Metadata("m") == nullptr);
+        REQUIRE_THROWS_AS(stub->Valids(nullptr), vsag::VsagException);
+        REQUIRE(stub->GetValids() == nullptr);
+
+        std::vector<std::vector<std::string>> out_paths;
+        REQUIRE_FALSE(stub->GetPaths("h", out_paths));
+        uint64_t path_count = 99;
+        REQUIRE(vsag::GetDatasetPaths(*stub, "h", 0, path_count) == nullptr);
+        REQUIRE(path_count == 0);
+
+        std::string legacy_paths[2]{"root/a", "root/b"};
+        stub->Paths("h", legacy_paths);
+        REQUIRE(stub->GetPaths("h", out_paths));
+        REQUIRE(out_paths.size() == 2);
+        REQUIRE(out_paths[0] == std::vector<std::string>{"root/a"});
+        REQUIRE(out_paths[1] == std::vector<std::string>{"root/b"});
+
+        const auto* row_paths = vsag::GetDatasetPaths(*stub, "h", 1, path_count);
+        REQUIRE(row_paths != nullptr);
+        REQUIRE(path_count == 1);
+        REQUIRE(*row_paths == "root/b");
+        REQUIRE_THROWS_AS(vsag::GetDatasetPaths(*stub, "h", 2, path_count), vsag::VsagException);
+
+        stub->NumElements(-1);
+        REQUIRE_THROWS_AS(stub->GetPaths("h", out_paths), vsag::VsagException);
+        REQUIRE_THROWS_AS(vsag::GetDatasetPaths(*stub, "h", 0, path_count), vsag::VsagException);
+    }
+
+    SECTION("DatasetImpl GetPaths and CopyPaths error branches") {
+        auto ds = std::make_shared<vsag::DatasetImpl>();
+        std::string legacy[2]{"a", "b"};
+        ds->NumElements(2)->Dim(1)->Paths("h", legacy)->Owner(false);
+        uint64_t count = 0;
+        REQUIRE_THROWS_AS(ds->GetPaths("h", 2, count), vsag::VsagException);
+
+        ds->NumElements(-1);
+        std::vector<std::vector<std::string>> copied;
+        REQUIRE_THROWS_AS(ds->CopyPaths("h", copied), vsag::VsagException);
+
+        auto null_path_ds = std::make_shared<vsag::DatasetImpl>();
+        null_path_ds->NumElements(1)
+            ->Dim(1)
+            ->Paths("h", static_cast<const std::string*>(nullptr))
+            ->Owner(false);
+        REQUIRE_FALSE(null_path_ds->CopyPaths("h", copied));
+
+        auto mp_ds = std::make_shared<vsag::DatasetImpl>();
+        mp_ds->NumElements(2)->Dim(1)->Paths("h",
+                                             std::vector<std::vector<std::string>>{{"a"}, {"b"}});
+        REQUIRE_THROWS_AS(mp_ds->GetPaths("h", 2, count), vsag::VsagException);
+        mp_ds->NumElements(3);
+        REQUIRE_THROWS_AS(mp_ds->CopyPaths("h", copied), vsag::VsagException);
+    }
+
+    SECTION(
+        "DeepCopy edge cases: fp16, null paths, zero count, sparse token_sequence with allocator") {
+        fixtures::MemoryRecordAllocator tracked_allocator;
+        {
+            uint16_t fp16_data[2] = {0x3C00, 0x4000};
+            auto fp16_ds = vsag::Dataset::Make();
+            fp16_ds->NumElements(1)
+                ->Dim(2)
+                ->Float16Vectors(fp16_data)
+                ->Paths("empty_h", static_cast<const std::string*>(nullptr))
+                ->Owner(false);
+            auto fp16_copy = fp16_ds->DeepCopy(&tracked_allocator);
+            REQUIRE(fp16_copy->GetFloat16Vectors() != nullptr);
+            REQUIRE(fp16_copy->GetFloat16Vectors()[0] == 0x3C00);
+            REQUIRE(fp16_copy->GetFloat16Vectors()[1] == 0x4000);
+            REQUIRE(fp16_copy->GetPaths("empty_h") == nullptr);
+
+            int64_t dummy_id = 1;
+            vsag::SparseVector dummy_sv;
+            vsag::MultiVector dummy_mv;
+            auto zero_ds = vsag::Dataset::Make();
+            zero_ds->NumElements(0)
+                ->Dim(2)
+                ->MultiVectorDim(2)
+                ->Ids(&dummy_id)
+                ->SparseVectors(&dummy_sv)
+                ->MultiVectors(&dummy_mv)
+                ->Owner(false);
+            auto zero_copy = zero_ds->DeepCopy(&tracked_allocator);
+            REQUIRE(zero_copy->GetIds() == nullptr);
+            REQUIRE(zero_copy->GetSparseVectors() == nullptr);
+            REQUIRE(zero_copy->GetMultiVectors() == nullptr);
+
+            uint32_t sv_ids[2] = {1, 3};
+            float sv_vals[2] = {0.5F, 1.5F};
+            uint32_t sv_tokens[3] = {3, 1, 3};
+            vsag::SparseVector sv;
+            sv.len_ = 2;
+            sv.ids_ = sv_ids;
+            sv.vals_ = sv_vals;
+            sv.token_seq_len_ = 3;
+            sv.token_sequence_ = sv_tokens;
+            auto sparse_ds = vsag::Dataset::Make();
+            sparse_ds->NumElements(1)->Dim(4)->SparseVectors(&sv)->Owner(false);
+            auto sparse_copy = sparse_ds->DeepCopy(&tracked_allocator);
+            REQUIRE(sparse_copy->GetSparseVectors() != nullptr);
+            REQUIRE(sparse_copy->GetSparseVectors()[0].token_seq_len_ == 3);
+            REQUIRE(sparse_copy->GetSparseVectors()[0].token_sequence_[2] == 3);
+        }
+        REQUIRE(tracked_allocator.GetCurrentMemory() == 0);
+    }
+
+    SECTION("Destructor deduplicates aliased metadata with and without allocator") {
+        fixtures::MemoryRecordAllocator tracked_allocator;
+        {
+            auto* u32_shared =
+                static_cast<uint32_t*>(tracked_allocator.Allocate(2 * sizeof(uint32_t)));
+            u32_shared[0] = 10;
+            u32_shared[1] = 20;
+            auto* i64_shared =
+                static_cast<int64_t*>(tracked_allocator.Allocate(2 * sizeof(int64_t)));
+            i64_shared[0] = 100;
+            i64_shared[1] = 200;
+
+            auto ds = vsag::Dataset::Make();
+            ds->NumElements(2)
+                ->UInt32Metadata("u1", u32_shared)
+                ->UInt32Metadata("u2", u32_shared)
+                ->Int64Metadata("i1", i64_shared)
+                ->Int64Metadata("i2", i64_shared)
+                ->Owner(true, &tracked_allocator);
+        }
+        REQUIRE(tracked_allocator.GetCurrentMemory() == 0);
+
+        auto* u32_raw = new uint32_t[2]{1, 2};
+        auto* i64_raw = new int64_t[2]{3, 4};
+        auto ds_raw = vsag::Dataset::Make();
+        ds_raw->NumElements(2)
+            ->UInt32Metadata("u1", u32_raw)
+            ->UInt32Metadata("u2", u32_raw)
+            ->Int64Metadata("i1", i64_raw)
+            ->Int64Metadata("i2", i64_raw)
+            ->Owner(true);
+    }
+
+    SECTION("Append validation, StubDataset paths, retired paths, and allocate_and_copy guards") {
+        auto non_owner = vsag::Dataset::Make()->NumElements(1)->Dim(2)->Owner(false);
+        auto other_basic = vsag::Dataset::Make()->NumElements(1)->Dim(2)->Owner(false);
+        REQUIRE_THROWS_AS(non_owner->Append(other_basic), vsag::VsagException);
+
+        auto owner_dim2 = vsag::Dataset::Make()->NumElements(1)->Dim(2)->Owner(true);
+        auto diff_dim = vsag::Dataset::Make()->NumElements(1)->Dim(3)->Owner(false);
+        REQUIRE_THROWS_AS(owner_dim2->Append(diff_dim), vsag::VsagException);
+
+        auto diff_extra =
+            vsag::Dataset::Make()->NumElements(1)->Dim(2)->ExtraInfoSize(4)->Owner(false);
+        REQUIRE_THROWS_AS(owner_dim2->Append(diff_extra), vsag::VsagException);
+
+        // allocate_and_copy guards: old_dest == nullptr && old_count > 0; old_dest != nullptr && old_count == 0
+        int64_t other_id = 7;
+        auto other_with_id =
+            vsag::Dataset::Make()->NumElements(1)->Dim(2)->Ids(&other_id)->Owner(false);
+        auto null_id_owner =
+            vsag::Dataset::Make()->NumElements(1)->Dim(2)->Ids(nullptr)->Owner(true);
+        REQUIRE_THROWS_AS(null_id_owner->Append(other_with_id), vsag::VsagException);
+
+        auto zero_count_owner =
+            vsag::Dataset::Make()->NumElements(0)->Dim(2)->Ids(new int64_t[1]{5})->Owner(true);
+        REQUIRE_THROWS_AS(zero_count_owner->Append(other_with_id), vsag::VsagException);
+
+        // Append with StubDataset paths (non-DatasetImpl other)
+        auto with_paths = vsag::Dataset::Make()
+                              ->NumElements(1)
+                              ->Dim(2)
+                              ->Paths("h", new std::string[1]{"p0"})
+                              ->Owner(true);
+        auto stub_with_paths = std::make_shared<StubDataset>();
+        std::string stub_path_arr[1]{"p1"};
+        stub_with_paths->NumElements(1)->Dim(2)->Paths("h", stub_path_arr);
+        REQUIRE_NOTHROW(with_paths->Append(stub_with_paths));
+        REQUIRE(with_paths->GetNumElements() == 2);
+        REQUIRE(with_paths->GetPaths("h")[1] == "p1");
+
+        auto stub_no_paths_zero = std::make_shared<StubDataset>();
+        stub_no_paths_zero->NumElements(0)->Dim(2);
+        REQUIRE_THROWS_AS(with_paths->Append(stub_no_paths_zero), vsag::VsagException);
+
+        auto stub_no_paths_one = std::make_shared<StubDataset>();
+        stub_no_paths_one->NumElements(1)->Dim(2);
+        REQUIRE_THROWS_AS(with_paths->Append(stub_no_paths_one), vsag::VsagException);
+
+        // Null legacy paths on this/other skipped cleanly, and retired_paths_ cleaned during Append
+        auto retired_ds = vsag::Dataset::Make()
+                              ->NumElements(1)
+                              ->Dim(2)
+                              ->Paths("null_h", static_cast<const std::string*>(nullptr))
+                              ->Paths(new std::string[1]{"old_p"})
+                              ->Paths(new std::string[1]{"cur_p"})
+                              ->Owner(true);
+        std::string other_p[1]{"next_p"};
+        auto other_with_null_h =
+            vsag::Dataset::Make()
+                ->NumElements(1)
+                ->Dim(2)
+                ->Paths("other_null_h", static_cast<const std::string*>(nullptr))
+                ->Paths(other_p)
+                ->Owner(false);
+        REQUIRE_NOTHROW(retired_ds->Append(other_with_null_h));
+        REQUIRE(retired_ds->GetNumElements() == 2);
+        REQUIRE(retired_ds->GetPaths()[0] == "cur_p");
+        REQUIRE(retired_ds->GetPaths()[1] == "next_p");
+
+        // Mismatched metadata / fields in Append
+        std::string sm_val[1]{"s"};
+        auto other_sm = vsag::Dataset::Make()
+                            ->NumElements(1)
+                            ->Dim(2)
+                            ->StringMetadata("sm", sm_val)
+                            ->Owner(false);
+        REQUIRE_THROWS_AS(owner_dim2->Append(other_sm), vsag::VsagException);
+
+        int64_t i64_val[1]{9};
+        auto other_i64 = vsag::Dataset::Make()
+                             ->NumElements(1)
+                             ->Dim(2)
+                             ->Int64Metadata("im", i64_val)
+                             ->Owner(false);
+        REQUIRE_THROWS_AS(owner_dim2->Append(other_i64), vsag::VsagException);
+
+        uint32_t u32_val[1]{9};
+        auto other_u32 = vsag::Dataset::Make()
+                             ->NumElements(1)
+                             ->Dim(2)
+                             ->UInt32Metadata("um", u32_val)
+                             ->Owner(false);
+        REQUIRE_THROWS_AS(owner_dim2->Append(other_u32), vsag::VsagException);
+
+        auto* sv_arr = new vsag::SparseVector[1];
+        sv_arr[0].len_ = 1;
+        sv_arr[0].ids_ = new uint32_t[1]{1};
+        sv_arr[0].vals_ = new float[1]{1.0F};
+        auto with_sv =
+            vsag::Dataset::Make()->NumElements(1)->Dim(2)->SparseVectors(sv_arr)->Owner(true);
+        REQUIRE_THROWS_AS(with_sv->Append(other_basic), vsag::VsagException);
+
+        auto with_attrs = vsag::Dataset::Make()
+                              ->NumElements(1)
+                              ->Dim(2)
+                              ->AttributeSets(new vsag::AttributeSet[1])
+                              ->Owner(true);
+        REQUIRE_THROWS_AS(with_attrs->Append(other_basic), vsag::VsagException);
+
+        auto with_src = vsag::Dataset::Make()
+                            ->NumElements(1)
+                            ->Dim(2)
+                            ->SourceID(new std::string[1]{"src0"})
+                            ->Owner(true);
+        REQUIRE_THROWS_AS(with_src->Append(other_basic), vsag::VsagException);
+    }
+}

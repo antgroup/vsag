@@ -17,10 +17,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <sstream>
 
 #include "allocator/memory_record_allocator.h"
 #include "flatten_datacell_parameter.h"
@@ -28,8 +30,18 @@
 #include "hgraph_rabitq_fused_datacell.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/distance_provider_for_graph.h"
+#include "impl/thread_pool/safe_thread_pool.h"
 #include "index_common_param.h"
+#include "io/buffer_io/buffer_io.h"
+#include "io/buffer_io/buffer_io_parameter.h"
 #include "io/memory_io/memory_io_parameter.h"
+#include "io/mmap_io/mmap_io.h"
+#include "io/mmap_io/mmap_io_parameter.h"
+#include "io/reader_io/reader_io_parameter.h"
+#include "quantization/quantizer_parameter.h"
+#include "rabitq_split_datacell_factory.h"
+#include "simd/bf16_simd.h"
+#include "simd/fp16_simd.h"
 #include "unittest.h"
 
 namespace vsag {
@@ -426,6 +438,769 @@ TEST_CASE("RaBitQ split pairwise cache reuses reads and bounds its lifetime",
     REQUIRE(first.get());
     REQUIRE(second.get());
     REQUIRE(recorded->GetCurrentMemory() == memory_before);
+}
+
+TEST_CASE("RaBitQ split non-memory IO query paths across metrics", "[ut][RaBitQSplitDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    fixtures::TempDir temp_dir("vsag_rabitq_split_nonmem_io");
+    const std::string io_type = GENERATE(std::string("buffer_io"), std::string("mmap_io"));
+    const auto metric = GENERATE(
+        MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_IP, MetricType::METRIC_TYPE_COSINE);
+    CAPTURE(io_type, metric);
+
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 20;
+    constexpr InnerIdType id_count = 11;
+    auto vectors = fixtures::generate_vectors(count, dim, true, 137);
+    auto query = fixtures::generate_vectors(1, dim, true, 251);
+
+    const std::string file_path = temp_dir.GenerateRandomFile(false);
+    auto param_json = JsonType::Parse(R"({
+        "codes_type": "rabitq_split",
+        "io_params": {"type": "buffer_io", "file_path": ""},
+        "quantization_params": {
+            "type": "rabitq",
+            "rabitq_version": "split",
+            "rabitq_bits_per_dim_query": 32,
+            "rabitq_bits_per_dim_base": 8,
+            "rabitq_bits_per_dim_filter": 2,
+            "use_fht": true
+        }
+    })");
+    param_json["io_params"]["type"].SetString(io_type);
+    param_json["io_params"]["file_path"].SetString(file_path);
+
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(param_json);
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = metric;
+
+    auto flatten = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE(flatten != nullptr);
+    REQUIRE_FALSE(flatten->InMemory());
+    REQUIRE(flatten->SupportSplitCodeStorage());
+    REQUIRE(flatten->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ);
+    (void)flatten->GetMetricType();
+    REQUIRE(flatten->ExportCommonParam().metric_ == metric);
+    REQUIRE(flatten->ExportCommonParam().dim_ == static_cast<int64_t>(dim));
+    REQUIRE_FALSE(flatten->HoldMolds());
+    REQUIRE(flatten->GetMemoryUsage() > 0);
+
+    auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(flatten);
+    REQUIRE(split != nullptr);
+    REQUIRE_FALSE(split->SupplementInMemory());
+
+    flatten->Train(vectors.data(), count);
+    flatten->Resize(count);
+    flatten->BatchInsertVector(vectors.data(), count);
+    REQUIRE(flatten->TotalCount() == count);
+    REQUIRE(flatten->HasFilterCodes());
+
+    UnorderedMap<std::string, float> rt_params(allocator.get());
+    rt_params[PREFETCH_DEPTH_CODE] = 2.0F;
+    rt_params[PREFETCH_STRIDE_CODE] = 2.0F;
+    REQUIRE(flatten->SetRuntimeParameters(rt_params));
+    flatten->Prefetch(0);
+    flatten->PrefetchSupplement(0);
+
+    std::array<InnerIdType, id_count> ids{};
+    std::iota(ids.begin(), ids.end(), 0);
+    auto computer = flatten->FactoryComputer(query.data());
+    REQUIRE(computer != nullptr);
+
+    SearchStatistics stats;
+    QueryContext ctx;
+    ctx.alloc = allocator.get();
+    ctx.stats = &stats;
+    ctx.track_distance_evaluations = true;
+
+    // Query (multiread for id_count=11 + single-id path for id_count=1).
+    std::array<float, id_count> full_dists{};
+    flatten->Query(full_dists.data(), computer, ids.data(), id_count, &ctx);
+    float single_dist = 0.0F;
+    flatten->Query(&single_dist, computer, ids.data(), 1, &ctx);
+    REQUIRE(std::abs(full_dists[0] - single_dist) < 1e-5F);
+    REQUIRE(stats.io_cnt.load() > 0);
+
+    // QueryWithDistanceLowerBound (Batch4 + tail via multiread, non-null and null bounds).
+    std::array<float, id_count> coarse_dists{};
+    std::array<float, id_count> lower_bounds{};
+    flatten->QueryWithDistanceLowerBound(
+        coarse_dists.data(), lower_bounds.data(), computer, ids.data(), id_count, &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(std::isfinite(coarse_dists[i]));
+        REQUIRE(std::isfinite(lower_bounds[i]));
+    }
+    flatten->QueryWithDistanceLowerBound(
+        coarse_dists.data(), nullptr, computer, ids.data(), 1, &ctx);
+
+    // QueryWithDistanceHint (with hints and nullptr hints, multiread + single-id).
+    std::array<float, id_count> hint_dists{};
+    flatten->QueryWithDistanceHint(
+        hint_dists.data(), coarse_dists.data(), computer, ids.data(), id_count, &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(std::isfinite(hint_dists[i]));
+    }
+    flatten->QueryWithDistanceHint(&single_dist, nullptr, computer, ids.data(), 1, &ctx);
+    REQUIRE(std::isfinite(single_dist));
+
+    // QueryWithDistanceFilter: tight threshold pruning + loose threshold with reorder true/false.
+    const float min_lb = *std::min_element(lower_bounds.begin(), lower_bounds.end());
+    const float tight_threshold = min_lb - 10.0F;
+    const float loose_threshold = 1e6F;
+    std::array<float, id_count> filtered_tight{};
+    flatten->QueryWithDistanceFilter(
+        filtered_tight.data(), computer, ids.data(), id_count, tight_threshold, &ctx);
+    for (const float d : filtered_tight) {
+        REQUIRE(d == tight_threshold);
+    }
+    std::array<float, id_count> filtered_loose{};
+    ctx.enable_rabitq_reorder = true;
+    flatten->QueryWithDistanceFilter(
+        filtered_loose.data(), computer, ids.data(), id_count, loose_threshold, &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(std::abs(filtered_loose[i] - full_dists[i]) < 1e-4F);
+    }
+    ctx.enable_rabitq_reorder = false;
+    flatten->QueryWithDistanceFilter(
+        filtered_loose.data(), computer, ids.data(), id_count, loose_threshold, &ctx);
+    ctx.enable_rabitq_reorder = true;
+
+    // QueryWithDistanceLowerBoundAndFilterIP, QueryWithFilterIPHint, QueryWithFilterInnerProduct.
+    std::array<float, id_count> filter_ips{};
+    split->QueryWithDistanceLowerBoundAndFilterIP(coarse_dists.data(),
+                                                  lower_bounds.data(),
+                                                  filter_ips.data(),
+                                                  computer,
+                                                  ids.data(),
+                                                  id_count,
+                                                  &ctx);
+    std::array<float, id_count> ip_hint_dists{};
+    split->QueryWithFilterIPHint(
+        ip_hint_dists.data(), filter_ips.data(), computer, ids.data(), id_count, &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(std::isfinite(ip_hint_dists[i]));
+    }
+    auto mixed_ips = filter_ips;
+    mixed_ips[1] = std::numeric_limits<float>::quiet_NaN();
+    std::array<float, id_count> filter_ip_dists{};
+    flatten->QueryWithFilterInnerProduct(
+        filter_ip_dists.data(), mixed_ips.data(), computer, ids.data(), id_count, &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(std::isfinite(filter_ip_dists[i]));
+    }
+
+    // QueryWithFilterCodes, ComputeOneBitWithFilterIP, ComputeFullWithFilterIP, ComputeFull.
+    std::vector<uint8_t> packed_filters(id_count * split->OneBitCodeSize());
+    std::vector<uint8_t> one_bit_buf(split->OneBitCodeSize());
+    std::vector<uint8_t> supp_buf(split->SupplementCodeSize());
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(split->CopySplitCodes(
+            ids[i], packed_filters.data() + i * split->OneBitCodeSize(), supp_buf.data()));
+    }
+    std::array<float, id_count> ext_filter_dists{};
+    flatten->QueryWithFilterCodes(ext_filter_dists.data(),
+                                  coarse_dists.data(),
+                                  mixed_ips.data(),
+                                  computer,
+                                  ids.data(),
+                                  packed_filters.data(),
+                                  id_count,
+                                  &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(std::isfinite(ext_filter_dists[i]));
+    }
+    REQUIRE(split->CopySplitCodes(0, one_bit_buf.data(), supp_buf.data()));
+    float one_bit_dist = 0.0F;
+    float one_bit_lb = 0.0F;
+    float one_bit_fip = 0.0F;
+    REQUIRE(split->ComputeOneBitWithFilterIP(
+        computer, one_bit_buf.data(), &one_bit_dist, &one_bit_lb, &one_bit_fip, &ctx));
+    float full_with_fip = 0.0F;
+    const bool computed_with_fip = split->ComputeFullWithFilterIP(
+        computer, one_bit_buf.data(), supp_buf.data(), one_bit_fip, &full_with_fip, &ctx);
+    float full_direct = 0.0F;
+    REQUIRE(split->ComputeFull(computer, one_bit_buf.data(), supp_buf.data(), &full_direct, &ctx));
+    if (metric == MetricType::METRIC_TYPE_COSINE) {
+        REQUIRE_FALSE(computed_with_fip);
+    } else {
+        REQUIRE(computed_with_fip);
+        REQUIRE(std::abs(full_with_fip - full_direct) < 1e-4F);
+    }
+
+    // CompareRawVectorWithId (non-fused).
+    REQUIRE_FALSE(flatten->CompareRawVectorWithId(nullptr, 0));
+    REQUIRE(flatten->CompareRawVectorWithId(vectors.data(), 0));
+    REQUIRE_FALSE(flatten->CompareRawVectorWithId(vectors.data() + dim, 0));
+
+    // QueryById (valid + error paths).
+    std::array<float, id_count> by_id_dists{};
+    flatten->QueryById(by_id_dists.data(), 0, ids.data(), id_count, &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(by_id_dists[i] == flatten->ComputePairVectors(0, ids[i]));
+    }
+    InnerIdType invalid_id = count + 100;
+    REQUIRE_THROWS_AS(flatten->QueryById(&single_dist, invalid_id, ids.data(), 1), VsagException);
+    REQUIRE_THROWS_AS(flatten->QueryById(&single_dist, 0, &invalid_id, 1), VsagException);
+}
+
+TEST_CASE("RaBitQ split dim=70 QueryById and hybrid supplement multiread",
+          "[ut][RaBitQSplitDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    fixtures::TempDir temp_dir("vsag_rabitq_split_hybrid_io");
+    constexpr uint64_t dim = 70;
+    constexpr InnerIdType count = 16;
+    constexpr InnerIdType id_count = 11;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 311);
+    auto query = fixtures::generate_vectors(1, dim, false, 317);
+
+    auto quant_param = QuantizerParameter::GetQuantizerParameterByJson(JsonType::Parse(R"({
+        "type": "rabitq",
+        "rabitq_version": "split",
+        "rabitq_bits_per_dim_query": 32,
+        "rabitq_bits_per_dim_base": 8,
+        "rabitq_bits_per_dim_filter": 2,
+        "use_fht": true
+    })"));
+    auto one_bit_io = std::make_shared<MemoryIOParameter>();
+    auto supp_io = IOParameter::GetIOParameterByJson(JsonType::Parse(fmt::format(
+        R"({{"type": "buffer_io", "file_path": "{}"}})", temp_dir.GenerateRandomFile(false))));
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    using HybridSplit = RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR,
+                                            MemoryIO,
+                                            BufferIO,
+                                            RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR>>;
+    auto cell = std::make_shared<HybridSplit>(quant_param, one_bit_io, supp_io, common_param);
+    REQUIRE_FALSE(cell->InMemory());
+    cell->Train(vectors.data(), count);
+    cell->Resize(count);
+    cell->BatchInsertVector(vectors.data(), count, nullptr);
+
+    std::array<InnerIdType, id_count> ids{};
+    std::iota(ids.begin(), ids.end(), 0);
+    auto computer = cell->FactoryComputer(query.data());
+    SearchStatistics stats;
+    QueryContext ctx;
+    ctx.alloc = allocator.get();
+    ctx.stats = &stats;
+    ctx.track_distance_evaluations = true;
+
+    // Hits query_full_dist_by_supplement_multiread (OneBit in memory, Supplement on disk).
+    std::array<float, id_count> dists{};
+    cell->Query(dists.data(), computer, ids.data(), id_count, &ctx);
+    std::array<float, id_count> hinted{};
+    cell->QueryWithDistanceHint(hinted.data(), dists.data(), computer, ids.data(), id_count, &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(std::isfinite(dists[i]));
+        REQUIRE(std::isfinite(hinted[i]));
+    }
+    REQUIRE(stats.io_cnt.load() >= 2 * id_count);
+
+    std::array<float, id_count> by_id{};
+    cell->QueryById(by_id.data(), 0, ids.data(), id_count, &ctx);
+    for (InnerIdType i = 0; i < id_count; ++i) {
+        REQUIRE(by_id[i] == cell->ComputePairVectors(0, ids[i]));
+    }
+
+    // InitIO(one_bit, supplement) and InitIO(single) with recorded supplement_io_type_.
+    auto new_supp_io = IOParameter::GetIOParameterByJson(JsonType::Parse(fmt::format(
+        R"({{"type": "buffer_io", "file_path": "{}"}})", temp_dir.GenerateRandomFile(false))));
+    cell->InitIO(one_bit_io, new_supp_io);
+    REQUIRE(cell->GetOneBitPrefetchBytes() > 0);
+    REQUIRE(cell->GetSupplementPrefetchBytes() > 0);
+    REQUIRE_THROWS_AS(cell->InitIO(one_bit_io), VsagException);
+    auto combined_buffer_io = IOParameter::GetIOParameterByJson(JsonType::Parse(fmt::format(
+        R"({{"type": "buffer_io", "file_path": "{}"}})", temp_dir.GenerateRandomFile(false))));
+    cell->InitIO(combined_buffer_io);
+}
+
+TEST_CASE("RaBitQ split FP16 and BF16 input paths", "[ut][RaBitQSplitDataCell][half]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    const auto data_type = GENERATE(DataTypes::DATA_TYPE_FP16, DataTypes::DATA_TYPE_BF16);
+    const uint64_t pca_dim = GENERATE(uint64_t{0}, uint64_t{32});
+    CAPTURE(data_type, pca_dim);
+
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 32;
+    auto float_vectors = fixtures::generate_vectors(count, dim, false, 401);
+    auto float_query = fixtures::generate_vectors(1, dim, false, 409);
+
+    auto to_half = [&](const std::vector<float>& src) {
+        std::vector<uint16_t> out(src.size());
+        for (uint64_t i = 0; i < src.size(); ++i) {
+            out[i] = data_type == DataTypes::DATA_TYPE_FP16 ? generic::FloatToFP16(src[i])
+                                                            : generic::FloatToBF16(src[i]);
+        }
+        return out;
+    };
+    const auto half_vectors = to_half(float_vectors);
+    const auto half_query = to_half(float_query);
+
+    auto param_json = JsonType::Parse(R"({
+        "codes_type": "rabitq_split",
+        "io_params": {"type": "memory_io"},
+        "quantization_params": {
+            "type": "rabitq",
+            "rabitq_version": "split",
+            "rabitq_bits_per_dim_query": 32,
+            "rabitq_bits_per_dim_base": 8,
+            "rabitq_bits_per_dim_filter": 2,
+            "pca_dim": 0,
+            "use_fht": true
+        }
+    })");
+    param_json["quantization_params"]["pca_dim"].SetUint64(pca_dim);
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(param_json);
+
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common_param.data_type_ = data_type;
+
+    auto flatten = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE(flatten != nullptr);
+    flatten->Train(half_vectors.data(), count);
+    flatten->Resize(count);
+    flatten->InsertVector(half_vectors.data(), 0);
+    flatten->BatchInsertVector(half_vectors.data() + dim, count - 1);
+    REQUIRE(flatten->TotalCount() == count);
+
+    REQUIRE(flatten->UpdateVector(half_vectors.data() + 2 * dim, 1));
+    REQUIRE_FALSE(flatten->UpdateVector(half_vectors.data(), count + 10));
+    REQUIRE(flatten->CompareRawVectorWithId(half_vectors.data(), 0));
+    REQUIRE_FALSE(flatten->CompareRawVectorWithId(half_vectors.data() + dim, 0));
+    REQUIRE_THROWS_AS(flatten->InsertVector(nullptr, 0), VsagException);
+
+    auto computer = flatten->FactoryComputer(half_query.data());
+    REQUIRE(computer != nullptr);
+    std::array<InnerIdType, 5> ids{0, 1, 2, 3, 4};
+    std::array<float, 5> dists{};
+    flatten->Query(dists.data(), computer, ids.data(), static_cast<InnerIdType>(ids.size()));
+    for (const float d : dists) {
+        REQUIRE(std::isfinite(d));
+    }
+
+    if (pca_dim == 0) {
+        auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(flatten);
+        REQUIRE(split != nullptr);
+        split->TrainFusedCodec(float_vectors.data(), count, 16);
+        auto fused_comp = split->FactoryFusedComputer(half_query.data());
+        REQUIRE(fused_comp != nullptr);
+    }
+}
+
+TEST_CASE("RaBitQ split TransformQuantizer mrle and invalid factory throws",
+          "[ut][RaBitQSplitDataCell][mrle]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 32;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 503);
+    auto query = fixtures::generate_vectors(1, dim, false, 509);
+
+    auto param_json = JsonType::Parse(R"({
+        "codes_type": "rabitq_split",
+        "io_params": {"type": "memory_io"},
+        "quantization_params": {
+            "type": "tq",
+            "tq_chain": "mrle, rabitq",
+            "mrle_dim": 32,
+            "rabitq_version": "split",
+            "rabitq_bits_per_dim_query": 32,
+            "rabitq_bits_per_dim_base": 8,
+            "rabitq_bits_per_dim_filter": 2
+        }
+    })");
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(param_json);
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    auto flatten = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE(flatten != nullptr);
+    flatten->Train(vectors.data(), count);
+    flatten->Resize(count);
+    flatten->BatchInsertVector(vectors.data(), count);
+
+    REQUIRE_FALSE(flatten->SupportResidualQueryTransform());
+    REQUIRE(flatten->GetResidualQueryTransformSize() == 0);
+    std::vector<float> transformed(dim, 0.0F);
+    REQUIRE_THROWS_AS(flatten->TransformResidualQuery(query.data(), transformed.data()),
+                      VsagException);
+    REQUIRE_THROWS_AS(flatten->FactoryComputerFromResidualQuery(transformed.data()), VsagException);
+    ComputerInterfacePtr comp;
+    REQUIRE_THROWS_AS(flatten->ResetComputerFromResidualQuery(transformed.data(), comp),
+                      VsagException);
+    REQUIRE_THROWS_AS(flatten->ComputeTransformedResidualQueryNormSqr(transformed.data()),
+                      VsagException);
+
+    auto regular_comp = flatten->FactoryComputer(query.data());
+    std::array<InnerIdType, 4> ids{0, 1, 2, 3};
+    std::array<float, 4> dists{};
+    flatten->Query(dists.data(), regular_comp, ids.data(), 4);
+    for (const float d : dists) {
+        REQUIRE(std::isfinite(d));
+    }
+
+    // Invalid factory configurations.
+    SECTION("rejects non-mrle transform chain, unsupported hybrid IO, and non-split quantizer") {
+        auto bad_tq_json = param_json;
+        bad_tq_json["quantization_params"]["tq_chain"].SetString("rom, rabitq");
+        auto bad_tq_param = std::make_shared<FlattenDataCellParameter>();
+        bad_tq_param->FromJson(bad_tq_json);
+        REQUIRE_THROWS_AS(FlattenInterface::MakeInstance(bad_tq_param, common_param),
+                          VsagException);
+
+        fixtures::TempDir temp_dir("vsag_rabitq_split_invalid_hybrid");
+        auto bad_hybrid_json = JsonType::Parse(R"({
+            "codes_type": "rabitq_split",
+            "io_params": {"type": "memory_io"},
+            "supplement_io_params": {"type": "buffer_io", "file_path": ""},
+            "quantization_params": {
+                "type": "rabitq",
+                "rabitq_version": "split",
+                "rabitq_bits_per_dim_query": 32,
+                "rabitq_bits_per_dim_base": 8,
+                "rabitq_bits_per_dim_filter": 2
+            }
+        })");
+        bad_hybrid_json["supplement_io_params"]["file_path"].SetString(
+            temp_dir.GenerateRandomFile(false));
+        auto bad_hybrid_param = std::make_shared<FlattenDataCellParameter>();
+        bad_hybrid_param->FromJson(bad_hybrid_json);
+        REQUIRE_THROWS_AS(FlattenInterface::MakeInstance(bad_hybrid_param, common_param),
+                          VsagException);
+
+        auto standard_quant = QuantizerParameter::GetQuantizerParameterByJson(JsonType::Parse(R"({
+            "type": "rabitq",
+            "rabitq_version": "standard",
+            "rabitq_bits_per_dim_query": 32,
+            "rabitq_bits_per_dim_base": 1
+        })"));
+        REQUIRE_THROWS_AS((RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR, MemoryIO>(
+                              standard_quant, std::make_shared<MemoryIOParameter>(), common_param)),
+                          VsagException);
+
+        auto valid_json = JsonType::Parse(R"({
+            "codes_type": "rabitq_split",
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {
+                "type": "rabitq",
+                "rabitq_version": "split",
+                "rabitq_bits_per_dim_query": 32,
+                "rabitq_bits_per_dim_base": 8,
+                "rabitq_bits_per_dim_filter": 2
+            }
+        })");
+        auto valid_param = std::make_shared<FlattenDataCellParameter>();
+        valid_param->FromJson(valid_json);
+        IndexCommonParam bad_metric = common_param;
+        bad_metric.metric_ = static_cast<MetricType>(99);
+        REQUIRE(MakeRaBitQSplitDataCell(valid_param, bad_metric, false) == nullptr);
+    }
+}
+
+TEST_CASE("RaBitQ split external supplement, legacy fused codec, and error guards",
+          "[ut][RaBitQSplitDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 32;
+    auto vectors = fixtures::generate_vectors(count, dim, true, 601);
+    auto query = fixtures::generate_vectors(1, dim, true, 607);
+
+    auto make_split = [&](MetricType metric, uint64_t filter_bits) {
+        auto json = JsonType::Parse(R"({
+            "codes_type": "rabitq_split",
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {
+                "type": "rabitq",
+                "rabitq_version": "split",
+                "rabitq_bits_per_dim_query": 32,
+                "rabitq_bits_per_dim_base": 8,
+                "rabitq_bits_per_dim_filter": 1,
+                "use_fht": true
+            }
+        })");
+        json["quantization_params"]["rabitq_bits_per_dim_filter"].SetUint64(filter_bits);
+        auto param = std::make_shared<FlattenDataCellParameter>();
+        param->FromJson(json);
+        IndexCommonParam common;
+        common.allocator_ = allocator;
+        common.dim_ = dim;
+        common.metric_ = metric;
+        return std::make_pair(FlattenInterface::MakeInstance(param, common), common);
+    };
+
+    SECTION("external supplement storage roundtrip and ReaderIO InitIO guard") {
+        auto [flatten, common] = make_split(MetricType::METRIC_TYPE_L2SQR, 2);
+        auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(flatten);
+        REQUIRE(split != nullptr);
+        flatten->Train(vectors.data(), count);
+        split->TrainFusedCodec(vectors.data(), count, 16);
+        REQUIRE(split->SupplementInMemory());
+
+        const uint64_t supp_size = split->SupplementCodeSize();
+        split->ResizeSupplement(4);
+        std::vector<uint8_t> written(4 * supp_size);
+        for (InnerIdType id = 0; id < 4; ++id) {
+            std::fill_n(written.data() + id * supp_size, supp_size, static_cast<uint8_t>(id + 11));
+            split->WriteSupplement(id, written.data() + id * supp_size);
+        }
+        std::array<InnerIdType, 4> ids{0, 1, 2, 3};
+        std::vector<uint8_t> read_back(4 * supp_size, 0);
+        split->ReadSupplements(ids.data(), ids.size(), read_back.data());
+        REQUIRE(read_back == written);
+
+        InnerIdType bad_id = 999;
+        std::vector<uint8_t> one_supp(supp_size, 0);
+        REQUIRE_THROWS_AS(split->ReadSupplements(&bad_id, 1, one_supp.data()), VsagException);
+
+        std::stringstream ss;
+        IOStreamWriter writer(ss);
+        split->SerializeSupplement(writer);
+        const std::string payload = ss.str();
+
+        auto [restored_flatten, restored_common] = make_split(MetricType::METRIC_TYPE_L2SQR, 2);
+        auto restored_split =
+            std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(restored_flatten);
+        restored_flatten->Train(vectors.data(), count);
+        {
+            std::stringstream bad_in(payload);
+            IOStreamReader bad_reader(bad_in);
+            REQUIRE_THROWS_AS(restored_split->DeserializeSupplement(bad_reader, 1), VsagException);
+        }
+        {
+            std::stringstream in(payload);
+            IOStreamReader reader(in);
+            restored_split->DeserializeSupplement(reader, 4 * supp_size);
+            std::vector<uint8_t> restored_back(4 * supp_size, 0);
+            restored_split->ReadSupplements(ids.data(), ids.size(), restored_back.data());
+            REQUIRE(restored_back == written);
+        }
+
+        // Attach external-supplement fused graph and verify InitIO(reader_io) is a no-op.
+        auto graph_param = std::make_shared<GraphDataCellParameter>();
+        graph_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+        graph_param->max_degree_ = 4;
+        graph_param->init_max_capacity_ = 4;
+        auto ext_graph = std::make_shared<HGraphRaBitQFusedDataCell>(
+            graph_param,
+            split->OneBitCodeSize(),
+            split->SupplementCodeSize(),
+            common,
+            std::static_pointer_cast<FusedSupplementStorage>(split));
+        split->AttachFusedCodeStorage(ext_graph.get());
+        auto reader_io = std::make_shared<ReaderIOParameter>();
+        REQUIRE_NOTHROW(flatten->InitIO(reader_io));
+    }
+
+    SECTION("legacy 1+7 codec ComputeFusedFull on IP and L2SQR plus fused error guards") {
+        for (const auto metric : {MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_IP}) {
+            CAPTURE(metric);
+            auto [flatten, common] = make_split(metric, 1);
+            auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(flatten);
+            REQUIRE(split != nullptr);
+            REQUIRE(split->UsesLegacyHnswFusedCodec());
+            REQUIRE(split->ExportFusedCodec().empty());
+            flatten->Train(vectors.data(), count);
+            split->TrainFusedCodec(vectors.data(), count, 16);
+
+            auto graph_param = std::make_shared<GraphDataCellParameter>();
+            graph_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+            graph_param->max_degree_ = 4;
+            graph_param->init_max_capacity_ = 4;
+            auto graph = std::make_shared<HGraphRaBitQFusedDataCell>(
+                graph_param, split->OneBitCodeSize(), split->SupplementCodeSize(), common);
+            split->AttachFusedCodeStorage(graph.get());
+            REQUIRE(split->UsesExternalFusedCodeStorage());
+            flatten->Resize(4);
+
+            std::vector<uint8_t> one_bit(split->OneBitCodeSize());
+            std::vector<uint8_t> supp(split->SupplementCodeSize());
+            uint32_t cluster_id = 0;
+            REQUIRE(split->EncodeFused(vectors.data(), one_bit.data(), supp.data(), &cluster_id));
+            flatten->InsertVector(vectors.data(), 0);
+            graph->SetNodeCodes(0, 0, cluster_id, one_bit.data(), supp.data());
+
+            auto comp = split->FactoryFusedComputer(query.data());
+            float dist = 0.0F;
+            float lb = 0.0F;
+            float fip = 0.0F;
+            REQUIRE(split->ComputeFusedOneBitWithFilterIP(
+                comp, cluster_id, one_bit.data(), supp.data(), &dist, &lb, &fip, nullptr));
+            REQUIRE(std::isfinite(dist));
+            REQUIRE_FALSE(split->ComputeFusedFullWithFilterIP(
+                comp, cluster_id, one_bit.data(), supp.data(), fip, &dist, nullptr));
+            REQUIRE(split->ComputeFusedFull(
+                comp, cluster_id, one_bit.data(), supp.data(), &dist, nullptr));
+            REQUIRE(std::isfinite(dist));
+
+            // Fused QueryWithDistanceFilter and QueryWithDistanceLowerBound (reorder true/false).
+            InnerIdType zero_id = 0;
+            float fused_dist = 0.0F;
+            float fused_lb = 0.0F;
+            QueryContext fused_ctx;
+            fused_ctx.enable_rabitq_reorder = true;
+            flatten->QueryWithDistanceFilter(&fused_dist, comp, &zero_id, 1, -1e6F, &fused_ctx);
+            flatten->QueryWithDistanceFilter(&fused_dist, comp, &zero_id, 1, 1e6F, &fused_ctx);
+            fused_ctx.enable_rabitq_reorder = false;
+            flatten->QueryWithDistanceFilter(&fused_dist, comp, &zero_id, 1, -1e6F, &fused_ctx);
+            flatten->QueryWithDistanceLowerBound(
+                &fused_dist, &fused_lb, comp, &zero_id, 1, &fused_ctx);
+            REQUIRE(std::isfinite(fused_dist));
+
+            // Fused CompareRawVectorWithId & Prefetch & UpdateVector & unsupported mutations.
+            REQUIRE(flatten->CompareRawVectorWithId(vectors.data(), 0));
+            REQUIRE_FALSE(flatten->CompareRawVectorWithId(vectors.data() + dim, 0));
+            REQUIRE_FALSE(flatten->CompareRawVectorWithId(vectors.data(), 999));
+            flatten->Prefetch(0);
+            REQUIRE(flatten->UpdateVector(vectors.data(), 0));
+            REQUIRE_FALSE(flatten->UpdateVector(vectors.data(), 999));
+            REQUIRE_THROWS_AS(flatten->MergeOther(flatten, 0), VsagException);
+            REQUIRE_THROWS_AS(flatten->Move(0, 1), VsagException);
+            REQUIRE_THROWS_AS(flatten->ShrinkToFit(2), VsagException);
+
+            // ComputeFullWithFilterIP returns false for filter_bits == 1.
+            auto non_fused_pair = make_split(metric, 1);
+            auto nf_flatten = non_fused_pair.first;
+            auto nf_split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(nf_flatten);
+            nf_flatten->Train(vectors.data(), count);
+            auto nf_comp = nf_flatten->FactoryComputer(query.data());
+            REQUIRE_FALSE(nf_split->ComputeFullWithFilterIP(
+                nf_comp, one_bit.data(), supp.data(), 0.0F, &dist, nullptr));
+
+            // Fused model-only Serialize / Deserialize roundtrip.
+            std::stringstream fused_ss;
+            IOStreamWriter fused_writer(fused_ss);
+            flatten->Serialize(fused_writer);
+            fused_ss.seekg(0, std::ios::beg);
+            IOStreamReader fused_reader(fused_ss);
+            auto [reloaded_flatten, reloaded_common] = make_split(metric, 1);
+            auto reloaded_split =
+                std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(reloaded_flatten);
+            reloaded_split->AttachFusedCodeStorage(graph.get());
+            reloaded_flatten->Deserialize(fused_reader);
+            REQUIRE(reloaded_flatten->TotalCount() == flatten->TotalCount());
+        }
+
+        // Fused COSINE ComputePairVectors throws UNSUPPORTED_INDEX_OPERATION.
+        {
+            auto [cos_flatten, cos_common] = make_split(MetricType::METRIC_TYPE_COSINE, 2);
+            auto cos_split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(cos_flatten);
+            cos_flatten->Train(vectors.data(), count);
+            cos_split->TrainFusedCodec(vectors.data(), count, 16);
+            auto graph_param = std::make_shared<GraphDataCellParameter>();
+            graph_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+            graph_param->max_degree_ = 4;
+            graph_param->init_max_capacity_ = 4;
+            auto graph =
+                std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
+                                                            cos_split->OneBitCodeSize(),
+                                                            cos_split->SupplementCodeSize(),
+                                                            cos_common);
+            cos_split->AttachFusedCodeStorage(graph.get());
+            cos_flatten->Resize(2);
+            std::vector<uint8_t> ob(cos_split->OneBitCodeSize());
+            std::vector<uint8_t> sp(cos_split->SupplementCodeSize());
+            uint32_t cid = 0;
+            for (InnerIdType id = 0; id < 2; ++id) {
+                REQUIRE_FALSE(cos_split->EncodeFused(
+                    vectors.data() + static_cast<uint64_t>(id) * dim, ob.data(), sp.data(), &cid));
+                cos_flatten->InsertVector(vectors.data() + static_cast<uint64_t>(id) * dim, id);
+                graph->SetNodeCodes(id, id, cid, ob.data(), sp.data());
+            }
+            REQUIRE_THROWS_AS(cos_flatten->ComputePairVectors(0, 1), VsagException);
+        }
+
+        // Deserialize skips legacy detached split payload when fused storage is attached.
+        {
+            auto [legacy_flatten, common] = make_split(MetricType::METRIC_TYPE_L2SQR, 2);
+            legacy_flatten->Train(vectors.data(), count);
+            legacy_flatten->Resize(4);
+            legacy_flatten->BatchInsertVector(vectors.data(), 4);
+            std::stringstream legacy_ss;
+            IOStreamWriter legacy_writer(legacy_ss);
+            legacy_flatten->Serialize(legacy_writer);
+
+            auto [fused_flatten, fused_common] = make_split(MetricType::METRIC_TYPE_L2SQR, 2);
+            auto fused_split =
+                std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(fused_flatten);
+            auto graph_param = std::make_shared<GraphDataCellParameter>();
+            graph_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+            graph_param->max_degree_ = 4;
+            graph_param->init_max_capacity_ = 4;
+            auto graph =
+                std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
+                                                            fused_split->OneBitCodeSize(),
+                                                            fused_split->SupplementCodeSize(),
+                                                            fused_common);
+            fused_split->AttachFusedCodeStorage(graph.get());
+            legacy_ss.seekg(0, std::ios::beg);
+            IOStreamReader legacy_reader(legacy_ss);
+            REQUIRE_NOTHROW(fused_flatten->Deserialize(legacy_reader));
+            REQUIRE(fused_flatten->TotalCount() == 4);
+        }
+
+        // Optimized-build guards: InsertVectorWithFilterCode* and AttachFusedCodeStorage throw.
+        {
+            auto [opt_flatten, opt_common] = make_split(MetricType::METRIC_TYPE_L2SQR, 2);
+            opt_flatten->Train(vectors.data(), count);
+            auto opt_build = std::dynamic_pointer_cast<FlattenOptimizedBuildInterface>(opt_flatten);
+            auto opt_split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(opt_flatten);
+            auto opt_res =
+                std::dynamic_pointer_cast<RaBitQSplitResidualOriginalQueryInterface>(opt_flatten);
+            REQUIRE(opt_build != nullptr);
+            REQUIRE(opt_res != nullptr);
+            auto pool = SafeThreadPool::FactoryDefaultThreadPool();
+            pool->SetPoolSize(2);
+            FlattenOptimizedBuildContext build_ctx{pool, 2};
+            REQUIRE(opt_build->BeginOptimizedBuild(build_ctx));
+            opt_flatten->Resize(4);
+            opt_flatten->InsertVector(vectors.data(), 0);
+            opt_flatten->InsertVector(vectors.data() + dim, 1);
+
+            std::vector<uint8_t> filter_buf(opt_split->OneBitCodeSize());
+            float full_add = 0.0F;
+            std::vector<float> zero_centroid(dim, 0.0F);
+            REQUIRE_THROWS_AS(
+                opt_flatten->InsertVectorWithFilterCode(vectors.data(), 2, filter_buf.data()),
+                VsagException);
+            REQUIRE_THROWS_AS(
+                opt_res->InsertVectorWithFilterCodeAndResidualFullFactor(
+                    vectors.data(), 2, zero_centroid.data(), filter_buf.data(), &full_add),
+                VsagException);
+            std::stringstream ss;
+            IOStreamWriter writer(ss);
+            REQUIRE_THROWS_AS(opt_flatten->Serialize(writer), VsagException);
+
+            // QueryWithFilterInnerProduct and QueryWithDistanceLowerBound during optimized build.
+            auto build_comp = opt_build->FactoryComputerForBuild(vectors.data(), 0);
+            std::array<InnerIdType, 2> ids{0, 1};
+            std::array<float, 2> dists{};
+            std::array<float, 2> lbs{};
+            std::array<float, 2> fips{0.0F, 0.0F};
+            opt_flatten->QueryWithDistanceLowerBound(
+                dists.data(), lbs.data(), build_comp, ids.data(), 2);
+            opt_flatten->QueryWithFilterInnerProduct(
+                dists.data(), fips.data(), build_comp, ids.data(), 2);
+            opt_flatten->QueryById(dists.data(), 0, ids.data(), 2);
+            opt_flatten->Prefetch(0);
+            opt_flatten->Move(0, 2);
+            opt_flatten->ShrinkToFit(4);
+
+            opt_build->FinalizeOptimizedBuild();
+            REQUIRE_FALSE(opt_build->IsOptimizedBuildActive());
+        }
+    }
 }
 
 }  // namespace vsag

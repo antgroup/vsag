@@ -33,10 +33,16 @@
 #include "index_common_param.h"
 #include "storage/chunked_manifest.h"
 #include "storage/serialization.h"
+#include "storage/serialization_tags.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
+#include "storage/streaming_serialization_test_utils.h"
+#include "storage/tlv_section.h"
 #include "unittest.h"
+#include "vsag/attribute.h"
 #include "vsag/deserialize_reader.h"
+#include "vsag/factory.h"
+#include "vsag/load_parameters.h"
 #include "vsag/serialize_writer.h"
 
 namespace {
@@ -1111,4 +1117,693 @@ TEST_CASE("HGraph ParallelDeserialize Rejects Non-Empty Index",
     REQUIRE_FALSE(result.has_value());
     REQUIRE(result.error().type == vsag::ErrorType::INDEX_NOT_EMPTY);
     REQUIRE(non_empty->GetNumElements() == data.count);
+}
+
+namespace {
+
+std::string
+RewriteFooterMetadata(const std::string& buffer,
+                      const std::function<void(vsag::MetadataPtr&)>& mutate) {
+    auto read_func = [&buffer](uint64_t offset, uint64_t len, void* dest) {
+        if (len > 0) {
+            std::memcpy(dest, buffer.data() + offset, len);
+        }
+    };
+    vsag::ReadFuncStreamReader footer_reader(read_func, 0, buffer.size());
+    auto footer = vsag::Footer::Parse(footer_reader);
+    REQUIRE(footer != nullptr);
+    auto metadata = footer->GetMetadata();
+    mutate(metadata);
+    auto new_footer = std::make_shared<vsag::Footer>(metadata);
+    std::ostringstream footer_out(std::ios::out | std::ios::binary);
+    vsag::IOStreamWriter footer_writer(footer_out);
+    new_footer->Write(footer_writer);
+    return buffer.substr(0, buffer.size() - footer->Length()) + footer_out.str();
+}
+
+std::string
+InsertZeroByteIntoChunkedBody(const std::string& buffer,
+                              uint64_t insert_pos,
+                              const std::string& comp_name,
+                              const std::string& field_name) {
+    auto read_func = [&buffer](uint64_t offset, uint64_t len, void* dest) {
+        if (len > 0) {
+            std::memcpy(dest, buffer.data() + offset, len);
+        }
+    };
+    vsag::ReadFuncStreamReader footer_reader(read_func, 0, buffer.size());
+    auto footer = vsag::Footer::Parse(footer_reader);
+    REQUIRE(footer != nullptr);
+
+    const uint64_t body_len = buffer.size() - footer->Length();
+    std::string body = buffer.substr(0, body_len);
+    body.insert(static_cast<std::string::size_type>(insert_pos), 1, '\0');
+
+    auto metadata = footer->GetMetadata();
+    auto layout_json = metadata->Get(vsag::CHUNKED_LAYOUT_KEY);
+    auto& layout = *layout_json.GetInnerJson();
+    for (auto& comp : layout.at("components")) {
+        const auto name = comp.at("name").get<std::string>();
+        const auto type = comp.at("type").get<std::string>();
+        if (type == "whole") {
+            auto off = comp.at("offset").get<uint64_t>();
+            if (off >= insert_pos) {
+                comp["offset"] = off + 1;
+            }
+        } else {
+            auto head_off = comp.at("head").at("offset").get<uint64_t>();
+            auto head_sz = comp.at("head").at("size").get<uint64_t>();
+            if (name == comp_name && field_name == "head") {
+                comp["head"]["size"] = head_sz + 1;
+            } else if (head_off >= insert_pos) {
+                comp["head"]["offset"] = head_off + 1;
+            }
+            for (auto& ch : comp.at("chunks")) {
+                auto coff = ch.at("offset").get<uint64_t>();
+                if (coff >= insert_pos) {
+                    ch["offset"] = coff + 1;
+                }
+            }
+            auto tail_off = comp.at("tail").at("offset").get<uint64_t>();
+            auto tail_sz = comp.at("tail").at("size").get<uint64_t>();
+            if (name == comp_name && field_name == "tail") {
+                comp["tail"]["size"] = tail_sz + 1;
+            } else if (tail_off >= insert_pos) {
+                comp["tail"]["offset"] = tail_off + 1;
+            }
+        }
+    }
+    metadata->Set(vsag::CHUNKED_LAYOUT_KEY, layout_json);
+    auto new_footer = std::make_shared<vsag::Footer>(metadata);
+    std::ostringstream footer_out(std::ios::out | std::ios::binary);
+    vsag::IOStreamWriter footer_writer(footer_out);
+    new_footer->Write(footer_writer);
+    return body + footer_out.str();
+}
+
+}  // namespace
+
+TEST_CASE(
+    "HGraph Serialize coverage: GetMemoryUsageDetail, v0.14 guardrails, and basic_info errors",
+    "[ut][hgraph][serialize][coverage]") {
+    auto data = MakeTestData(4, 8, /*with_duplicates=*/true);
+
+    SECTION("GetMemoryUsageDetail reports all enabled components") {
+        auto common = MakeCommonParam(data.dim);
+        common.extra_info_size_ = 4;
+        auto json = MakeSq8ReorderHGraphJson();
+        json["store_raw_vector"].SetBool(true);
+        json["use_conjugate_graph"].SetBool(true);
+        json["support_duplicate"].SetBool(true);
+        json["deduplicate_storage"].SetBool(true);
+        auto index = MakeHGraphIndex(common, json);
+        std::vector<char> extra(static_cast<uint64_t>(data.count) * 4, 'e');
+        auto ds = MakeDataset(data);
+        ds->ExtraInfoSize(4)->ExtraInfos(extra.data());
+        REQUIRE(index->Build(ds).has_value());
+
+        auto detail = index->GetMemoryUsageDetail();
+        REQUIRE(detail.count("pipnn_build_cache") == 1);
+        REQUIRE(detail.count("neighbors_mutex") == 1);
+        REQUIRE(detail.count("pool") == 1);
+        REQUIRE(detail.count("label_table") == 1);
+        REQUIRE(detail.count("basic_flatten_codes") == 1);
+        REQUIRE(detail.count("code_slot_map") == 1);
+        REQUIRE(detail.count("bottom_graph") == 1);
+        REQUIRE(detail.count("route_graph") == 1);
+        REQUIRE(detail.count("high_precise_codes") == 1);
+        REQUIRE(detail.count("extra_infos") == 1);
+        REQUIRE(detail.count("conjugate_graph") == 1);
+
+        // Separate raw_vector storage is created when use_reorder=false and store_raw_vector=true.
+        auto rv_json = MakeHGraphJson();
+        rv_json["base_quantization_type"].SetString("sq8");
+        rv_json["store_raw_vector"].SetBool(true);
+        auto rv_index = MakeHGraphIndex(MakeCommonParam(data.dim), rv_json);
+        REQUIRE(rv_index->Build(MakeDataset(data)).has_value());
+        auto rv_detail = rv_index->GetMemoryUsageDetail();
+        REQUIRE(rv_detail.count("raw_vector") == 1);
+    }
+
+    SECTION("v0.14 legacy format guardrails and valid roundtrip") {
+        // Reject conjugate graph in v0.14
+        {
+            auto common = MakeCommonParam(data.dim);
+            common.use_old_serial_format_ = true;
+            auto index = MakeHGraphIndex(common, MakeConjugateHGraphJson());
+            REQUIRE(index->Build(MakeDataset(data)).has_value());
+            std::ostringstream oss(std::ios::binary);
+            auto res = index->Serialize(oss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        }
+
+        // Reject dedup storage in v0.14
+        {
+            auto common = MakeCommonParam(data.dim);
+            common.use_old_serial_format_ = true;
+            auto index = MakeHGraphIndex(common, MakeDedupHGraphJson());
+            REQUIRE(index->Build(MakeDataset(data)).has_value());
+            std::ostringstream oss(std::ios::binary);
+            auto res = index->Serialize(oss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        }
+
+        // Reject chunked serialize in v0.14
+        {
+            auto common = MakeCommonParam(data.dim);
+            common.use_old_serial_format_ = true;
+            auto index = MakeHGraphIndex(common, MakeHGraphJson());
+            REQUIRE(index->Build(MakeDataset(data)).has_value());
+            BufferSerializeWriter writer;
+            auto res = index->Serialize(writer, 4096);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        }
+
+        // Valid v0.14 serialize + deserialize roundtrip with reorder + extra_info
+        {
+            auto common = MakeCommonParam(data.dim);
+            common.use_old_serial_format_ = true;
+            common.extra_info_size_ = 4;
+            auto json = MakeSq8ReorderHGraphJson();
+            auto index = MakeHGraphIndex(common, json);
+            std::vector<char> extra(static_cast<uint64_t>(data.count) * 4, 'z');
+            auto ds = MakeDataset(data);
+            ds->ExtraInfoSize(4)->ExtraInfos(extra.data());
+            REQUIRE(index->Build(ds).has_value());
+
+            std::ostringstream oss(std::ios::binary);
+            REQUIRE(index->Serialize(oss).has_value());
+            const std::string bytes = oss.str();
+
+            auto loaded = MakeHGraphIndex(common, json);
+            std::istringstream iss(bytes, std::ios::binary);
+            REQUIRE(loaded->Deserialize(iss).has_value());
+            REQUIRE(loaded->GetNumElements() == data.count);
+
+            // Dedup target rejects v0.14 blob
+            auto dedup_target = MakeHGraphIndex(MakeCommonParam(data.dim), MakeDedupHGraphJson());
+            std::istringstream iss_dedup(bytes, std::ios::binary);
+            REQUIRE_FALSE(dedup_target->Deserialize(iss_dedup).has_value());
+        }
+    }
+
+    SECTION("deserialize_basic_info bounds/param errors and non-chunked compressed rejection") {
+        auto common = MakeCommonParam(data.dim);
+        auto index = MakeHGraphIndex(common, MakeHGraphJson());
+        REQUIRE(index->Build(MakeDataset(data)).has_value());
+
+        // Compressed chunked layout rejected by non-chunked Deserialize(istream)
+        {
+            FrameSerializeWriter writer;
+            REQUIRE(index->Serialize(writer, 4096).has_value());
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), MakeHGraphJson());
+            std::istringstream iss(writer.buffer_, std::ios::binary);
+            auto res = loaded->Deserialize(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        }
+
+        std::ostringstream oss(std::ios::binary);
+        REQUIRE(index->Serialize(oss).has_value());
+        const std::string plain_bytes = oss.str();
+
+        // max_capacity > InnerIdType::max()
+        {
+            auto bad = RewriteFooterMetadata(plain_bytes, [](vsag::MetadataPtr& meta) {
+                auto bi = meta->Get(vsag::BASIC_INFO);
+                bi["max_capacity"].SetUint64(
+                    static_cast<uint64_t>(std::numeric_limits<vsag::InnerIdType>::max()) + 1ULL);
+                meta->Set(vsag::BASIC_INFO, bi);
+            });
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), MakeHGraphJson());
+            std::istringstream iss(bad, std::ios::binary);
+            auto res = loaded->Deserialize(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_BINARY);
+        }
+
+        // total_count > max_capacity
+        {
+            auto bad = RewriteFooterMetadata(plain_bytes, [](vsag::MetadataPtr& meta) {
+                auto bi = meta->Get(vsag::BASIC_INFO);
+                auto cap = bi["max_capacity"].GetUint64();
+                bi["total_count"].SetUint64(cap + 10);
+                meta->Set(vsag::BASIC_INFO, bi);
+            });
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), MakeHGraphJson());
+            std::istringstream iss(bad, std::ios::binary);
+            auto res = loaded->Deserialize(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_BINARY);
+        }
+
+        // Incompatible INDEX_PARAM
+        {
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), MakeSq8ReorderHGraphJson());
+            std::istringstream iss(plain_bytes, std::ios::binary);
+            auto res = loaded->Deserialize(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        }
+    }
+}
+
+TEST_CASE("HGraph streaming serialization error paths and PayloadChecksumStreamReader",
+          "[ut][hgraph][streaming][coverage]") {
+    auto data = MakeTestData(4, 8);
+
+    SECTION(
+        "Unknown blocks, unsupported versions, missing/unexpected blocks, and conjugate mismatch") {
+        auto common = MakeCommonParam(data.dim);
+        auto json = MakeSq8ReorderHGraphJson();
+        json["store_raw_vector"].SetBool(true);
+        auto index = MakeHGraphIndex(common, json);
+        REQUIRE(index->Build(MakeDataset(data)).has_value());
+
+        std::ostringstream oss(std::ios::binary);
+        REQUIRE(index->SerializeStreaming(oss).has_value());
+        const std::string bytes = oss.str();
+
+        const auto end_blk =
+            vsag::test::FindStreamingBlock(bytes, vsag::StreamSerializationTag::SECTION_END);
+
+        // Unknown non-critical block is skipped cleanly
+        {
+            std::ostringstream blk_oss(std::ios::binary);
+            vsag::IOStreamWriter bw(blk_oss);
+            vsag::WriteStreamingBlock(
+                bw, 9998U, false, [](vsag::StreamWriter& w) { w.Write("1234", 4); });
+            std::string mutated = bytes.substr(0, end_blk.header_offset) + blk_oss.str() +
+                                  bytes.substr(end_blk.header_offset);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+            std::istringstream iss(mutated, std::ios::binary);
+            REQUIRE(loaded->DeserializeStreaming(iss).has_value());
+            REQUIRE(loaded->GetNumElements() == data.count);
+        }
+
+        // Unknown critical block fails with UNSUPPORTED_INDEX_OPERATION
+        {
+            std::ostringstream blk_oss(std::ios::binary);
+            vsag::IOStreamWriter bw(blk_oss);
+            vsag::WriteStreamingBlock(
+                bw, 9999U, true, [](vsag::StreamWriter& w) { w.Write("1234", 4); });
+            std::string mutated = bytes.substr(0, end_blk.header_offset) + blk_oss.str() +
+                                  bytes.substr(end_blk.header_offset);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+            std::istringstream iss(mutated, std::ios::binary);
+            auto res = loaded->DeserializeStreaming(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        }
+
+        // Unsupported critical block version fails; unsupported non-critical version is skipped
+        {
+            auto bad_crit = vsag::test::SetStreamingBlockVersion(
+                bytes, vsag::StreamSerializationTag::BASE_CODES, 99U);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+            std::istringstream iss(bad_crit, std::ios::binary);
+            auto res = loaded->DeserializeStreaming(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+
+            // Append non-critical block with unsupported version 99 -> skipped
+            std::ostringstream blk_oss(std::ios::binary);
+            vsag::IOStreamWriter bw(blk_oss);
+            vsag::StreamBlockHeader hdr;
+            hdr.tag = static_cast<uint32_t>(vsag::StreamSerializationTag::EXTRA_INFO);
+            hdr.block_version = 99U;
+            hdr.flags = 0;
+            hdr.value_len = 4;
+            hdr.payload_checksum = vsag::StreamHeader::CalculateChecksum("abcd");
+            vsag::StreamBlockHeader::Write(bw, hdr);
+            bw.Write("abcd", 4);
+            std::string with_nc_ver = bytes.substr(0, end_blk.header_offset) + blk_oss.str() +
+                                      bytes.substr(end_blk.header_offset);
+            auto loaded_ok = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+            std::istringstream iss_ok(with_nc_ver, std::ios::binary);
+            REQUIRE(loaded_ok->DeserializeStreaming(iss_ok).has_value());
+        }
+
+        // Missing required/optional blocks
+        for (const auto tag : {vsag::StreamSerializationTag::LABEL_TABLE,
+                               vsag::StreamSerializationTag::HIGH_PRECISION_CODES}) {
+            auto erased = vsag::test::EraseStreamingBlock(bytes, tag);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+            std::istringstream iss(erased, std::ios::binary);
+            auto res = loaded->DeserializeStreaming(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::READ_ERROR);
+        }
+
+        // Missing RAW_VECTOR block when store_raw_vector=true with use_reorder=false
+        {
+            auto rv_json = MakeHGraphJson();
+            rv_json["base_quantization_type"].SetString("sq8");
+            rv_json["store_raw_vector"].SetBool(true);
+            auto rv_index = MakeHGraphIndex(MakeCommonParam(data.dim), rv_json);
+            REQUIRE(rv_index->Build(MakeDataset(data)).has_value());
+            std::ostringstream rv_oss(std::ios::binary);
+            REQUIRE(rv_index->SerializeStreaming(rv_oss).has_value());
+            auto erased_rv = vsag::test::EraseStreamingBlock(
+                rv_oss.str(), vsag::StreamSerializationTag::RAW_VECTOR);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), rv_json);
+            std::istringstream iss(erased_rv, std::ios::binary);
+            auto res = loaded->DeserializeStreaming(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::READ_ERROR);
+        }
+
+        // Unexpected CODE_SLOT_MAP when dedup is off
+        {
+            std::ostringstream blk_oss(std::ios::binary);
+            vsag::IOStreamWriter bw(blk_oss);
+            vsag::WriteStreamingBlock(
+                bw,
+                static_cast<uint32_t>(vsag::StreamSerializationTag::CODE_SLOT_MAP),
+                true,
+                [](vsag::StreamWriter& w) { w.Write("1234", 4); });
+            std::string with_csm = bytes.substr(0, end_blk.header_offset) + blk_oss.str() +
+                                   bytes.substr(end_blk.header_offset);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+            std::istringstream iss(with_csm, std::ios::binary);
+            auto res = loaded->DeserializeStreaming(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_BINARY);
+        }
+
+        // Unexpected CONJUGATE_GRAPH when conjugate graph is disabled
+        {
+            std::ostringstream blk_oss(std::ios::binary);
+            vsag::IOStreamWriter bw(blk_oss);
+            vsag::WriteStreamingBlock(
+                bw,
+                static_cast<uint32_t>(vsag::StreamSerializationTag::CONJUGATE_GRAPH),
+                false,
+                [](vsag::StreamWriter& w) { w.Write("1234", 4); });
+            std::string with_cg = bytes.substr(0, end_blk.header_offset) + blk_oss.str() +
+                                  bytes.substr(end_blk.header_offset);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+            std::istringstream iss(with_cg, std::ios::binary);
+            auto res = loaded->DeserializeStreaming(iss);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        }
+    }
+
+    SECTION(
+        "PayloadChecksumStreamReader via streaming precise_reader: valid, null, size, bad CRC") {
+        auto json = MakeSq8ReorderHGraphJson();
+        auto index = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+        REQUIRE(index->Build(MakeDataset(data)).has_value());
+
+        std::ostringstream oss(std::ios::binary);
+        REQUIRE(index->SerializeStreaming(oss).has_value());
+        const std::string bytes = oss.str();
+
+        const auto hp_blk = vsag::test::FindStreamingBlock(
+            bytes, vsag::StreamSerializationTag::HIGH_PRECISION_CODES);
+        std::string hp_payload = bytes.substr(hp_blk.payload_offset, hp_blk.payload_size);
+
+        // Valid streaming load with precise_reader + precise_io_type=reader_io
+        // (exercises forward Seek + checksum_range + Validate)
+        {
+            auto reader = vsag::Factory::CreateReadFuncReader(
+                [&](uint64_t offset, uint64_t len, void* dest) {
+                    std::memcpy(dest, hp_payload.data() + offset, len);
+                },
+                hp_payload.size());
+            vsag::LoadParameters lp;
+            lp.Set(vsag::HGRAPH_PRECISE_IO_TYPE, "reader_io").SetReader("precise_reader", reader);
+            std::istringstream iss(bytes, std::ios::binary);
+            auto loaded = vsag::Index::Load(iss, lp);
+            REQUIRE(loaded.has_value());
+            REQUIRE(loaded.value()->GetNumElements() == data.count);
+        }
+
+        // Null precise_reader fails
+        {
+            vsag::LoadParameters lp;
+            lp.Set(vsag::HGRAPH_PRECISE_IO_TYPE, "reader_io").SetReader("precise_reader", nullptr);
+            std::istringstream iss(bytes, std::ios::binary);
+            auto loaded = vsag::Index::Load(iss, lp);
+            REQUIRE_FALSE(loaded.has_value());
+            REQUIRE(loaded.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        }
+
+        // Size mismatch precise_reader fails
+        {
+            auto short_reader =
+                vsag::Factory::CreateReadFuncReader([](uint64_t, uint64_t, void*) {}, 1);
+            vsag::LoadParameters lp;
+            lp.Set(vsag::HGRAPH_PRECISE_IO_TYPE, "reader_io")
+                .SetReader("precise_reader", short_reader);
+            std::istringstream iss(bytes, std::ios::binary);
+            auto loaded = vsag::Index::Load(iss, lp);
+            REQUIRE_FALSE(loaded.has_value());
+            REQUIRE(loaded.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        }
+
+        // Bad CRC in precise_reader payload fails with INVALID_BINARY
+        {
+            std::string corrupt_hp = hp_payload;
+            corrupt_hp.back() ^= static_cast<char>(0xFF);
+            auto bad_reader = vsag::Factory::CreateReadFuncReader(
+                [&](uint64_t offset, uint64_t len, void* dest) {
+                    std::memcpy(dest, corrupt_hp.data() + offset, len);
+                },
+                corrupt_hp.size());
+            vsag::LoadParameters lp;
+            lp.Set(vsag::HGRAPH_PRECISE_IO_TYPE, "reader_io")
+                .SetReader("precise_reader", bad_reader);
+            std::istringstream iss(bytes, std::ios::binary);
+            auto loaded = vsag::Index::Load(iss, lp);
+            REQUIRE_FALSE(loaded.has_value());
+            REQUIRE(loaded.error().type == vsag::ErrorType::INVALID_BINARY);
+        }
+    }
+}
+
+TEST_CASE("HGraph ParallelDeserialize coverage: manifest mismatches, reader_io, and probe paths",
+          "[ut][hgraph][parallel_deserialize][coverage]") {
+    auto data = MakeTestData(4, 8);
+    auto pool = MakeThreadPool(2);
+
+    SECTION("Manifest io_size, head size, and tail size mismatches are rejected") {
+        auto index = MakeHGraphIndex(MakeCommonParam(data.dim), MakeHGraphJson());
+        REQUIRE(index->Build(MakeDataset(data)).has_value());
+
+        BufferSerializeWriter writer;
+        REQUIRE(index->Serialize(writer, 64).has_value());
+        const std::string plain = writer.buffer_;
+
+        auto read_fn = [&plain](uint64_t off, uint64_t len, void* dest) {
+            if (len > 0) {
+                std::memcpy(dest, plain.data() + off, len);
+            }
+        };
+        vsag::ReadFuncStreamReader fr(read_fn, 0, plain.size());
+        auto footer = vsag::Footer::Parse(fr);
+        REQUIRE(footer != nullptr);
+        auto manifest =
+            vsag::ChunkedManifest::FromJson(footer->GetMetadata()->Get(vsag::CHUNKED_LAYOUT_KEY));
+        const vsag::ComponentManifestEntry* base_comp = nullptr;
+        for (const auto& c : manifest.components_) {
+            if (c.name == "base_codes" && c.granularity == vsag::ComponentGranularity::Byte) {
+                base_comp = &c;
+                break;
+            }
+        }
+        REQUIRE(base_comp != nullptr);
+
+        // io_size mismatch: corrupt the on-disk io_size field at the end of base_codes head
+        {
+            std::string bad = plain;
+            const uint64_t io_size_off =
+                base_comp->head_offset + base_comp->head_size - sizeof(uint64_t);
+            uint64_t wrong_io_size = base_comp->io_size + 1;
+            std::memcpy(bad.data() + io_size_off, &wrong_io_size, sizeof(wrong_io_size));
+            PlainMemoryReader reader(bad);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, pool), MakeHGraphJson());
+            auto res = loaded->ParallelDeserialize(reader);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_BINARY);
+        }
+
+        // head size mismatch: insert 1 extra trailing byte into base_codes head
+        {
+            auto bad = InsertZeroByteIntoChunkedBody(
+                plain, base_comp->head_offset + base_comp->head_size, "base_codes", "head");
+            PlainMemoryReader reader(bad);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, pool), MakeHGraphJson());
+            auto res = loaded->ParallelDeserialize(reader);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_BINARY);
+        }
+
+        // tail size mismatch: insert 1 extra trailing byte into base_codes tail
+        {
+            auto bad = InsertZeroByteIntoChunkedBody(
+                plain, base_comp->tail_offset + base_comp->tail_size, "base_codes", "tail");
+            PlainMemoryReader reader(bad);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, pool), MakeHGraphJson());
+            auto res = loaded->ParallelDeserialize(reader);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_BINARY);
+        }
+    }
+
+    SECTION("reader_io rejects compressed chunked layout and succeeds on uncompressed/probe") {
+        auto json = MakeSq8ReorderHGraphJson();
+        auto index = MakeHGraphIndex(MakeCommonParam(data.dim), json);
+        REQUIRE(index->Build(MakeDataset(data)).has_value());
+
+        auto reader_json = MakeSq8ReorderHGraphJson();
+        reader_json["precise_io_type"].SetString("reader_io");
+
+        // Compressed chunked layout + reader_io -> UNSUPPORTED_INDEX_OPERATION
+        {
+            FrameSerializeWriter writer;
+            REQUIRE(index->Serialize(writer, 64).has_value());
+            FrameMemoryReader reader(writer.buffer_);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, pool), reader_json);
+            auto res = loaded->ParallelDeserialize(reader);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        }
+
+        // Uncompressed chunked layout + reader_io -> in-place fallback
+        {
+            BufferSerializeWriter writer;
+            REQUIRE(index->Serialize(writer, 64).has_value());
+            PlainMemoryReader reader(writer.buffer_);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, pool), reader_json);
+            REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+            REQUIRE(loaded->GetNumElements() == data.count);
+        }
+
+        // Probe path without layout + reader_io -> ReserveIO fallback
+        {
+            std::ostringstream oss(std::ios::binary);
+            REQUIRE(index->Serialize(oss).has_value());
+            PlainMemoryReader reader(oss.str());
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, pool), reader_json);
+            REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+            REQUIRE(loaded->GetNumElements() == data.count);
+        }
+    }
+
+    SECTION("Seekable conjugate_graph frame early EOF and trailing bytes fail") {
+        auto index = MakeHGraphIndex(MakeCommonParam(data.dim), MakeConjugateHGraphJson());
+        REQUIRE(index->Build(MakeDataset(data)).has_value());
+        auto q0 = vsag::Dataset::Make()
+                      ->NumElements(1)
+                      ->Dim(data.dim)
+                      ->Float32Vectors(data.vectors.data())
+                      ->Owner(false);
+        auto fb = index->Feedback(q0, 1, R"({"hgraph":{"ef_search":16}})", data.ids.back());
+        REQUIRE(fb.has_value());
+
+        FrameSerializeWriter writer;
+        REQUIRE(index->Serialize(writer, 64).has_value());
+
+        auto read_fn = [&](uint64_t off, uint64_t len, void* dest) {
+            if (len > 0) {
+                std::memcpy(dest, writer.buffer_.data() + off, len);
+            }
+        };
+        vsag::ReadFuncStreamReader fr(read_fn, 0, writer.buffer_.size());
+        auto footer = vsag::Footer::Parse(fr);
+        REQUIRE(footer != nullptr);
+        auto manifest =
+            vsag::ChunkedManifest::FromJson(footer->GetMetadata()->Get(vsag::CHUNKED_LAYOUT_KEY));
+        uint64_t cg_offset = 0;
+        bool found = false;
+        for (const auto& c : manifest.components_) {
+            if (c.name == "conjugate_graph") {
+                cg_offset = c.offset;
+                found = true;
+                break;
+            }
+        }
+        REQUIRE(found);
+
+        CorruptingFrameReader short_reader(writer.buffer_, cg_offset, -1);
+        auto loaded_short =
+            MakeHGraphIndex(MakeCommonParam(data.dim, pool), MakeConjugateHGraphJson());
+        REQUIRE_FALSE(loaded_short->ParallelDeserialize(short_reader).has_value());
+
+        CorruptingFrameReader long_reader(writer.buffer_, cg_offset, 1);
+        auto loaded_long =
+            MakeHGraphIndex(MakeCommonParam(data.dim, pool), MakeConjugateHGraphJson());
+        REQUIRE_FALSE(loaded_long->ParallelDeserialize(long_reader).has_value());
+    }
+
+    SECTION("deserialize_whole_component require_enabled failures") {
+        auto index = MakeHGraphIndex(MakeCommonParam(data.dim), MakeHGraphJson());
+        REQUIRE(index->Build(MakeDataset(data)).has_value());
+
+        BufferSerializeWriter writer;
+        REQUIRE(index->Serialize(writer, 4096).has_value());
+
+        for (const std::string& comp_name :
+             {"code_slot_map", "extra_infos", "attr_filter", "raw_vector", "mci_cliques"}) {
+            auto tampered = RewriteFooterMetadata(writer.buffer_, [&](vsag::MetadataPtr& meta) {
+                auto bi = meta->Get(vsag::BASIC_INFO);
+                bi.Erase(vsag::INDEX_PARAM);
+                meta->Set(vsag::BASIC_INFO, bi);
+                auto layout = meta->Get(vsag::CHUNKED_LAYOUT_KEY);
+                nlohmann::json extra_comp;
+                extra_comp["name"] = comp_name;
+                extra_comp["type"] = "whole";
+                extra_comp["offset"] = 0;
+                extra_comp["csize"] = 0;
+                extra_comp["lsize"] = 0;
+                layout.GetInnerJson()->at("components").push_back(std::move(extra_comp));
+                meta->Set(vsag::CHUNKED_LAYOUT_KEY, layout);
+            });
+            PlainMemoryReader reader(tampered);
+            auto loaded = MakeHGraphIndex(MakeCommonParam(data.dim, pool), MakeHGraphJson());
+            auto res = loaded->ParallelDeserialize(reader);
+            INFO(comp_name);
+            REQUIRE_FALSE(res.has_value());
+            REQUIRE(res.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        }
+    }
+
+    SECTION("parallel_deserialize_probe restores extra_info, attr_filter, and raw_vector") {
+        auto common = MakeCommonParam(data.dim);
+        common.extra_info_size_ = 4;
+        auto json = MakeSq8ReorderHGraphJson();
+        json["store_raw_vector"].SetBool(true);
+        json["use_attribute_filter"].SetBool(true);
+        auto index = MakeHGraphIndex(common, json);
+
+        std::vector<char> extra(static_cast<uint64_t>(data.count) * 4, 'm');
+        std::vector<vsag::AttributeSet> attrs(static_cast<uint64_t>(data.count));
+        std::vector<std::unique_ptr<vsag::AttributeValue<int32_t>>> attr_vals;
+        for (int64_t i = 0; i < data.count; ++i) {
+            auto val = std::make_unique<vsag::AttributeValue<int32_t>>();
+            val->name_ = "k";
+            val->GetValue().push_back(static_cast<int32_t>(i % 2));
+            attrs[static_cast<uint64_t>(i)].attrs_.push_back(val.get());
+            attr_vals.push_back(std::move(val));
+        }
+        auto ds = MakeDataset(data);
+        ds->ExtraInfoSize(4)->ExtraInfos(extra.data())->AttributeSets(attrs.data());
+        REQUIRE(index->Build(ds).has_value());
+
+        std::ostringstream oss(std::ios::binary);
+        REQUIRE(index->Serialize(oss).has_value());
+        PlainMemoryReader reader(oss.str());
+
+        auto load_common = MakeCommonParam(data.dim, pool);
+        load_common.extra_info_size_ = 4;
+        auto loaded = MakeHGraphIndex(load_common, json);
+        REQUIRE(loaded->ParallelDeserialize(reader).has_value());
+        REQUIRE(loaded->GetNumElements() == data.count);
+        RequireSameKnnResults(index, loaded, data);
+    }
 }
