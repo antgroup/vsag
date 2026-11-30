@@ -85,6 +85,11 @@ public:
 
     [[nodiscard]] virtual uint64_t
     FusedSupplementCodeSize() const = 0;
+
+    [[nodiscard]] virtual bool
+    GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
+        return GetFusedCodeView(id, view);
+    }
 };
 
 }  // namespace vsag

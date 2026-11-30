@@ -34,6 +34,7 @@
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/flatten_interface.h"
 #include "datacell/graph_datacell_parameter.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "dataset_impl.h"
 #include "impl/distance_provider_for_graph.h"
 #include "impl/graph_build_helper.h"
@@ -56,21 +57,6 @@
 #include "utils/slow_task_timer.h"
 #include "utils/util_functions.h"
 namespace vsag {
-
-namespace {
-
-uint64_t
-hash_construction_code(const uint8_t* data, uint64_t size) {
-    // FNV-1a over CompareVectors' exact construction-code bytes. Callers retain
-    // their acquired code lease for the entire call, including unavailable-code handling.
-    uint64_t hash = 14695981039346656037ULL;
-    for (uint64_t byte = 0; byte < size; ++byte) {
-        hash = (hash ^ data[byte]) * 1099511628211ULL;
-    }
-    return hash;
-}
-
-}  // namespace
 
 namespace {
 
@@ -257,6 +243,51 @@ Pyramid::create_root_node(const GraphInterfaceParamPtr& child_graph_param,
         root->enable_routing(make_route_graph_param(child_graph_param));
     }
     return root;
+}
+
+void
+Pyramid::init_fused_root() {
+    // A vector may belong to many paths. Store the shared codes once, alongside the
+    // lexicographically first root. This selects the same owner even when a reader
+    // lists named hierarchies in a different order.
+    const auto owner = std::min_element(
+        hierarchies_.begin(), hierarchies_.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.first < rhs.first;
+        });
+    auto& root = *owner->second->root;
+    auto graph_param = std::dynamic_pointer_cast<GraphDataCellParameter>(make_root_graph_param(
+        root.child_graph_param_, GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT));
+    CHECK_ARGUMENT(graph_param->max_degree_ == 64, "Pyramid fused root requires max_degree=64");
+    CHECK_ARGUMENT(common_param_.metric_ == MetricType::METRIC_TYPE_L2SQR ||
+                       common_param_.metric_ == MetricType::METRIC_TYPE_IP,
+                   "Pyramid fused split requires L2 or IP");
+    fused_codes_ = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(base_codes_);
+    CHECK_ARGUMENT(fused_codes_ != nullptr, "Pyramid fused root requires RaBitQ split codes");
+    fused_root_ = std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
+                                                              fused_codes_->OneBitCodeSize(),
+                                                              fused_codes_->SupplementCodeSize(),
+                                                              common_param_,
+                                                              fused_codes_);
+    fused_codes_->AttachFusedCodeStorage(fused_root_.get());
+    root.graph_param_ = graph_param;
+    root.graph_ = fused_root_;
+    root.owns_shared_codes_ = true;
+    fused_searcher_ = std::make_unique<HGraphRaBitQSearcher>(common_param_, points_mutex_);
+}
+
+void
+Pyramid::restore_fused_model() {
+    if (fused_root_ == nullptr) {
+        return;
+    }
+    CHECK_ARGUMENT(fused_root_->TotalCount() <= base_codes_->TotalCount() &&
+                       base_codes_->TotalCount() <= fused_root_->Capacity(),
+                   "fused Pyramid graph and code counts are inconsistent");
+    if (!fused_root_->CodecModel().empty()) {
+        fused_codes_->ImportFusedCodec(fused_root_->CodecModel());
+    } else {
+        CHECK_ARGUMENT(base_codes_->TotalCount() == 0, "missing fused Pyramid codec");
+    }
 }
 
 int
@@ -681,7 +712,7 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         }
     }
 
-    if (optimized_build_codes_ != nullptr) {
+    if (optimized_build_codes_ != nullptr || fused_root_ != nullptr) {
         AddBatch batch(allocator_);
         batch.storage_preallocated = storage_preallocated;
         batch.input_indices = input_indices;
@@ -1250,6 +1281,34 @@ Pyramid::SearchWithRequest(const SearchRequest& request) const {
     return result;
 }
 
+DistHeapPtr
+Pyramid::search_fused_root(const IndexNode& root,
+                           const VisitedListPtr& vl,
+                           const DatasetPtr& query,
+                           InnerSearchParam params,
+                           int64_t final_topk,
+                           QueryContext& ctx) const {
+    std::shared_lock root_lock(root.mutex_);
+    if (root.status_ != IndexNode::Status::GRAPH) {
+        return nullptr;
+    }
+    bool fused_finalized = false;
+    const auto* vector = get_data(query);
+    params.rabitq_fused_computer = fused_codes_->FactoryFusedComputer(vector);
+    params.ep = root.entry_point_;
+    if (root.has_routing()) {
+        ScopedDistancePhase route_phase(ctx, DistanceEvaluationPhase::ROUTING);
+        for (auto i = root.routing_->graphs.rbegin(); i != root.routing_->graphs.rend(); ++i) {
+            params.ep = fused_searcher_->Route(
+                *i, fused_root_, base_codes_, params.rabitq_fused_computer, params.ep, true);
+        }
+    }
+    params.topk = final_topk;
+    auto result = fused_searcher_->Search(
+        fused_root_, base_codes_, vl, vector, params, &ctx, nullptr, &fused_finalized);
+    return fused_finalized ? result : nullptr;
+}
+
 DatasetPtr
 Pyramid::search_impl(const DatasetPtr& query,
                      const SearchFunc& search_func,
@@ -1286,9 +1345,11 @@ Pyramid::search_impl(const DatasetPtr& query,
     if (not has_query_paths && not hierarchy_name.empty()) {
         has_query_paths = load_query_paths("");
     }
-    // NOLINTNEXTLINE(readability-simplify-boolean-expr)
-    CHECK_ARGUMENT(has_query_paths || h.root->status_ != IndexNode::Status::NO_INDEX,
-                   "query_path is required when level0 is not built");
+    if (!has_query_paths) {
+        std::shared_lock root_lock(h.root->mutex_);
+        CHECK_ARGUMENT(h.root->status_ != IndexNode::Status::NO_INDEX,
+                       "query_path is required when level0 is not built");
+    }
     CHECK_ARGUMENT(get_data(query) != nullptr, "query vectors is required");
 
     DistHeapPtr search_result = std::make_shared<StandardHeap<true, false>>(ctx.alloc, -1);
@@ -1296,6 +1357,16 @@ Pyramid::search_impl(const DatasetPtr& query,
     std::shared_lock<std::shared_mutex> lock(resize_mutex_);
     VisitedListGuard vl_guard(pool_.get());
     const VisitedListPtr& vl = vl_guard.get();
+    bool fused_finalized = false;
+    if (!has_query_paths && h.root->owns_shared_codes_ && search_param.search_mode == KNN_SEARCH &&
+        search_param.enable_rabitq_one_bit_search && !reorder_candidate_limit.has_value() &&
+        ctx.reasoning_ctx == nullptr) {
+        auto result = search_fused_root(*h.root, vl, query, search_param, final_topk, ctx);
+        if (result != nullptr) {
+            search_result = std::move(result);
+            fused_finalized = true;
+        }
+    }
     if (has_query_paths) {
         if (search_param.parallel_search_thread_count > 1 and this->thread_pool_ == nullptr) {
             std::call_once(parallel_without_pool_warned_, []() {
@@ -1307,11 +1378,11 @@ Pyramid::search_impl(const DatasetPtr& query,
         }
         search_hierarchy(
             h, search_func, vl, search_result, parsed_query_paths, search_param, ctx.reasoning_ctx);
-    } else {
+    } else if (!fused_finalized) {
         h.root->Search(search_func, vl, search_result, search_param.ef, ctx.reasoning_ctx);
     }
 
-    if (use_reorder_) {
+    if (use_reorder_ && !fused_finalized) {
         if (reorder_candidate_limit.has_value()) {
             while (search_result->Size() > reorder_candidate_limit.value()) {
                 search_result->Pop();
@@ -1420,6 +1491,20 @@ Pyramid::GetMemoryUsageDetail() const {
     memory_usage["hierarchies"] = hierarchy_memory;
     memory_usage["root_route_graphs"] = route_memory;
     return memory_usage;
+}
+
+bool
+Pyramid::UpdateId(int64_t old_id, int64_t new_id) {
+    if (fused_root_ == nullptr || old_id == new_id) {
+        return InnerIndexInterface::UpdateId(old_id, new_id);
+    }
+    std::unique_lock storage_lock(resize_mutex_);
+    std::scoped_lock label_lock(label_lookup_mutex_);
+    const auto [found, inner_id] = label_table_->TryGetIdByLabel(old_id, true);
+    CHECK_ARGUMENT(found, "old label does not exist");
+    label_table_->UpdateLabel(old_id, new_id);
+    fused_root_->SetLabel(inner_id, new_id);
+    return true;
 }
 
 uint32_t
@@ -1829,6 +1914,7 @@ Pyramid::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) 
                             "Pyramid streaming serialization extra_info block is missing");
     }
 
+    restore_fused_model();
     label_table_->TrimUnusedSlots(base_codes_->TotalCount());
     resize(max_capacity);
     this->current_memory_usage_ = static_cast<int64_t>(this->CalSerializeSize());
@@ -1900,6 +1986,7 @@ Pyramid::Deserialize(StreamReader& reader) {
         extra_infos_->Deserialize(buffer_reader);
     }
 
+    restore_fused_model();
     resize(max_capacity);
     this->current_memory_usage_ = this->CalSerializeSize();
 }
@@ -1912,6 +1999,10 @@ Pyramid::ExportModel(const IndexCommonParam& param) const {
                             "Export model's pyramid reorder config mismatched");
     }
     this->base_codes_->ExportModel(index->base_codes_);
+    if (fused_root_ != nullptr && !fused_root_->CodecModel().empty()) {
+        index->fused_root_->SetCodecModel(fused_root_->CodecModel());
+        index->restore_fused_model();
+    }
     if (has_precise_reorder()) {
         if (index->precise_codes_ == nullptr) {
             throw VsagException(ErrorType::INTERNAL_ERROR,
@@ -1942,6 +2033,16 @@ Pyramid::validate_input_vectors(const DatasetPtr& base) const {
                    "Pyramid input representation must match index dtype");
     // Validate the last source-row offset before training or mutating index state.
     static_cast<void>(element_ptr(get_data(base), base->GetNumElements() - 1));
+    if (fused_root_ != nullptr) {
+        Vector<float> scratch(allocator_);
+        for (int64_t i = 0; i < base->GetNumElements(); ++i) {
+            const auto* row = fused_float_input(get_data(base, i), 1, scratch);
+            for (int64_t d = 0; d < dim_; ++d) {
+                CHECK_ARGUMENT(IsFiniteRaBitQValue(row[d]),
+                               "fused Pyramid requires finite vectors");
+            }
+        }
+    }
 }
 
 std::vector<int64_t>
@@ -2038,12 +2139,28 @@ Pyramid::encode_add_batch(const DatasetPtr& base, const AddBatch& batch) {
     const auto* data_vectors = get_data(base);
     const auto* extra_infos = base->GetExtraInfos();
     const auto extra_info_size = extra_info_size_;
-    const auto encode_range = [this, data_vectors, extra_infos, extra_info_size, &batch](
+    const auto* labels = base->GetIds();
+    const auto encode_range = [this, data_vectors, labels, extra_infos, extra_info_size, &batch](
                                   uint64_t begin, uint64_t end) {
+        Vector<float> scratch(allocator_);
+        Vector<uint8_t> code(allocator_);
+        if (fused_root_ != nullptr) {
+            code.resize(fused_codes_->OneBitCodeSize() + fused_codes_->SupplementCodeSize());
+        }
         for (uint64_t offset = begin; offset < end; ++offset) {
             const auto input_index = batch.input_indices[offset];
             const auto* vector = element_ptr(data_vectors, static_cast<int64_t>(input_index));
             const auto inner_id = static_cast<InnerIdType>(batch.first_inner_id + offset);
+            if (fused_root_ != nullptr) {
+                auto* supplement = code.data() + fused_codes_->OneBitCodeSize();
+                uint32_t cluster = 0;
+                CHECK_ARGUMENT(
+                    fused_codes_->EncodeFused(
+                        fused_float_input(vector, 1, scratch), code.data(), supplement, &cluster),
+                    "failed to encode fused Pyramid row");
+                fused_root_->SetNodeCodes(
+                    inner_id, labels[input_index], cluster, code.data(), supplement);
+            }
             base_codes_->InsertVector(vector, inner_id);
             if (has_precise_reorder()) {
                 precise_codes_->InsertVector(vector, inner_id);
@@ -2315,6 +2432,10 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
             key == "adaptive_pruning_apply_to_upper" || key == "adaptive_pruning_fill_rejected" ||
             key == "fill_rejected") {
             inner_json[key].SetJson(value);
+        } else if (key == HGRAPH_RABITQ_FUSED_DATACELL) {
+            inner_json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetJson(value);
+        } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY) {
+            inner_json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetJson(value);
         } else if (key == PYRAMID_EF_CONSTRUCTION) {
             inner_json[EF_CONSTRUCTION_KEY].SetJson(value);
         } else if (key == PYRAMID_USE_REORDER) {
@@ -2455,7 +2576,28 @@ Pyramid::Train(const DatasetPtr& base) {
     if (base->GetNumElements() == 0) {
         return;
     }
-    this->base_codes_->Train(get_data(base), base->GetNumElements());
+    if (fused_root_ != nullptr) {
+        CHECK_ARGUMENT(base_codes_->TotalCount() == 0, "cannot retrain a populated fused Pyramid");
+        if (!fused_root_->CodecModel().empty()) {
+            return;
+        }
+        auto sample = sample_train_data(base,
+                                        base->GetNumElements(),
+                                        dim_,
+                                        train_sample_count_,
+                                        allocator_,
+                                        0x52425131U,
+                                        data_type_);
+        const auto n = sample->GetNumElements();
+        const auto* rows = get_data(sample);
+        base_codes_->Train(rows, n);
+        Vector<float> scratch(allocator_);
+        fused_codes_->TrainFusedCodec(
+            fused_float_input(rows, n, scratch), n, K_FUSED_CLUSTER_COUNT);
+        fused_root_->SetCodecModel(fused_codes_->ExportFusedCodec());
+    } else {
+        this->base_codes_->Train(get_data(base), base->GetNumElements());
+    }
     if (has_precise_reorder()) {
         this->precise_codes_->Train(get_data(base), base->GetNumElements());
     }
@@ -2560,19 +2702,19 @@ Pyramid::repair_duplicate_connectivity(IndexNode& node,
     // supplies newly published owners. Never infer ownership from dense storage holes.
     if (cached_representatives != nullptr) {
         if (node.duplicate_admission_ == nullptr) {
-            node.duplicate_admission_ =
-                std::make_unique<IndexNode::DuplicateAdmission>(codes, allocator_);
+            node.duplicate_admission_ = std::make_unique<IndexNode::DuplicateAdmission>(
+                IndexNode::DuplicateAdmission::CodeLess{codes, fused_root_}, allocator_);
         }
         for (const auto id : *cached_representatives) {
             add_member(id);
             // Cache metadata names physical owners even when filtering erased their
             // last outgoing edge. Seed them explicitly before any miss admission.
-            auto lease = codes->AcquireCodesById(id);
-            CHECK_ARGUMENT(lease, "Pyramid cached representative requires construction codes");
-            const auto hash = hash_construction_code(lease.Data(), codes->code_size_);
+            const auto hash = IndexNode::DuplicateAdmission::CodeLess{codes, fused_root_}.Hash(id);
+            CHECK_ARGUMENT(hash.has_value(),
+                           "Pyramid cached representative requires construction codes");
             auto& admission = *node.duplicate_admission_;
-            if (admission.stripes[hash % IndexNode::DuplicateAdmission::Stripe::kStripeCount]
-                    ->representatives.emplace(IndexNode::DuplicateAdmission::Key{hash, id}, id)
+            if (admission.stripes[*hash % IndexNode::DuplicateAdmission::Stripe::kStripeCount]
+                    ->representatives.emplace(IndexNode::DuplicateAdmission::Key{*hash, id}, id)
                     .second) {
                 admission.representative_count.fetch_add(1, std::memory_order_relaxed);
             }
@@ -2833,12 +2975,10 @@ Pyramid::add_graph_point(const Hierarchy& hierarchy,
     if (support_duplicate_ && not use_self_as_entry) {
         const auto codes = construction_codes();
         const auto code_key = [&](InnerIdType id) {
-            auto lease = codes->AcquireCodesById(id);
-            CHECK_ARGUMENT(lease, "Pyramid duplicate admission requires construction codes");
-            // FNV-1a's 64-bit offset basis and prime hash the exact code_size_ bytes
-            // used by CompareVectors; a raw dimension/stride can describe different bytes.
-            const auto hash = hash_construction_code(lease.Data(), codes->code_size_);
-            return IndexNode::DuplicateAdmission::Key{hash, id};
+            const auto hash = IndexNode::DuplicateAdmission::CodeLess{codes, fused_root_}.Hash(id);
+            CHECK_ARGUMENT(hash.has_value(),
+                           "Pyramid duplicate admission requires construction codes");
+            return IndexNode::DuplicateAdmission::Key{*hash, id};
         };
         key = code_key(inner_id);
         {
@@ -2850,8 +2990,8 @@ Pyramid::add_graph_point(const Hierarchy& hierarchy,
                 lock.unlock();
                 std::unique_lock init_lock(node.mutex_);
                 if (node.duplicate_admission_ == nullptr) {
-                    auto admission =
-                        std::make_unique<IndexNode::DuplicateAdmission>(codes, allocator_);
+                    auto admission = std::make_unique<IndexNode::DuplicateAdmission>(
+                        IndexNode::DuplicateAdmission::CodeLess{codes, fused_root_}, allocator_);
                     // Cache restore and deserialize do not persist this transient index.
                     for (const auto id : node.get_ids_unlocked()) {
                         // Sparse GetIds enumerates explicit physical rows, including
@@ -3177,8 +3317,9 @@ Pyramid::add_one_point(const Hierarchy& hierarchy,
             // The moved maps retain their original CodeLess comparators (which use the
             // same construction_codes pointer), so the new admission's constructor
             // argument is effective only for any new stripes added later.
-            auto admission =
-                std::make_unique<IndexNode::DuplicateAdmission>(construction_codes(), allocator_);
+            auto admission = std::make_unique<IndexNode::DuplicateAdmission>(
+                IndexNode::DuplicateAdmission::CodeLess{construction_codes(), fused_root_},
+                allocator_);
             for (uint64_t stripe = 0; stripe < admission->stripes.size(); ++stripe) {
                 admission->stripes[stripe]->representatives =
                     std::move(graph_node.duplicate_admission_->stripes[stripe]->representatives);
@@ -3538,6 +3679,9 @@ Pyramid::SetImmutable() {
     this->points_mutex_.reset();
     this->points_mutex_ = std::make_shared<EmptyMutex>();
     this->searcher_->SetMutexArray(this->points_mutex_);
+    if (fused_searcher_ != nullptr) {
+        fused_searcher_->SetMutexArray(points_mutex_);
+    }
     this->immutable_.store(true, std::memory_order_release);
 }
 
@@ -3636,6 +3780,11 @@ void
 Pyramid::GetVectorByInnerId(InnerIdType inner_id, float* data) const {
     std::shared_lock<std::shared_mutex> lock(resize_mutex_);
     auto codes = decodable_codes();
+    if (fused_root_ != nullptr && codes == base_codes_) {
+        CHECK_ARGUMENT(fused_codes_->DecodeFusedById(inner_id, data),
+                       "failed to decode fused Pyramid vector");
+        return;
+    }
     auto buffer = codes->AcquireCodesById(inner_id);
     const bool decoded = buffer and codes->Decode(buffer.Data(), data);
     if (not decoded) {
@@ -3652,6 +3801,11 @@ Pyramid::GetFloat32VectorByInnerId(InnerIdType inner_id, float* data) const {
     }
     std::shared_lock<std::shared_mutex> lock(resize_mutex_);
     auto codes = decodable_codes();
+    if (fused_root_ != nullptr && codes == base_codes_) {
+        CHECK_ARGUMENT(fused_codes_->DecodeFusedById(inner_id, data),
+                       "failed to decode fused Pyramid vector");
+        return;
+    }
     auto buffer = codes->AcquireCodesById(inner_id);
     bool decoded = false;
     if (buffer) {
@@ -3706,6 +3860,9 @@ Pyramid::GetStats() const {
     uint64_t total_route_graph_size = 0;
     for (const auto& [name, hierarchy] : hierarchies_) {
         auto root_stats = hierarchy->root->get_graph_stats();
+        if (fused_root_ != nullptr && hierarchy->root->owns_shared_codes_) {
+            root_stats[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetString("external_supplement");
+        }
         stats["root_graphs"][name.empty() ? "default" : name].SetJson(root_stats);
         total_route_graph_size += root_stats["route_graph_size"].GetUint64();
     }
@@ -3925,24 +4082,34 @@ Pyramid::build_with_cache(const DatasetPtr& base) {
         label_table_->Insert(inner_id, data_ids[i]);
         label_table_->InsertSourceId(inner_id, source_ids[i]);
     }
-    const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
-        // resize() preallocates the full ID range, but not every store supports disjoint writes.
-        // Keep unsupported quantizers and non-memory IO on the serial path, as in cold Add.
-        ParallelBatchInsertVector(
-            codes,
-            static_cast<InnerIdType>(data_num),
-            nullptr,
-            supports_parallel_encode(codes) ? this->thread_pool_.get() : nullptr,
-            this->build_thread_count_,
-            [this, data_vectors](InnerIdType begin) { return element_ptr(data_vectors, begin); });
-    };
-    // ParallelBatchInsertVector joins all accepted tasks before propagating failures.
-    insert_codes(base_codes_);
-    if (has_precise_reorder()) {
-        insert_codes(precise_codes_);
-    }
-    if (raw_vector_ != nullptr) {
-        insert_codes(raw_vector_);
+    if (fused_root_ != nullptr) {
+        AddBatch batch(allocator_);
+        batch.input_indices.resize(data_num);
+        std::iota(batch.input_indices.begin(), batch.input_indices.end(), 0);
+        batch.storage_preallocated = true;
+        encode_add_batch(base, batch);
+    } else {
+        const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
+            // resize() preallocates the full ID range, but not every store supports disjoint writes.
+            // Keep unsupported quantizers and non-memory IO on the serial path, as in cold Add.
+            ParallelBatchInsertVector(
+                codes,
+                static_cast<InnerIdType>(data_num),
+                nullptr,
+                supports_parallel_encode(codes) ? this->thread_pool_.get() : nullptr,
+                this->build_thread_count_,
+                [this, data_vectors](InnerIdType begin) {
+                    return element_ptr(data_vectors, begin);
+                });
+        };
+        // ParallelBatchInsertVector joins all accepted tasks before propagating failures.
+        insert_codes(base_codes_);
+        if (has_precise_reorder()) {
+            insert_codes(precise_codes_);
+        }
+        if (raw_vector_ != nullptr) {
+            insert_codes(raw_vector_);
+        }
     }
     cur_element_count_ = data_num;
 
@@ -4052,22 +4219,20 @@ Pyramid::build_with_cache(const DatasetPtr& base) {
                              InnerIdType,
                              Admission::CodeLess,
                              AllocatorWrapper<Entry>>
-                        unique_codes(Admission::CodeLess{codes},
+                        unique_codes(Admission::CodeLess{codes, fused_root_},
                                      AllocatorWrapper<Entry>(allocator_));
                     for (uint64_t old = 0; valid && old < remap.size(); ++old) {
                         if ((*owners)[old] != old || remap[old] == invalid_id ||
                             reusable[old] == 0) {
                             continue;
                         }
-                        auto lease = codes->AcquireCodesById(remap[old]);
-                        if (not lease) {
+                        const auto hash = unique_codes.key_comp().Hash(remap[old]);
+                        if (!hash.has_value()) {
                             reusable[old] = 0;
                             continue;
                         }
-                        // FNV-1a offset basis/prime over CompareVectors' exact code bytes.
-                        const auto hash = hash_construction_code(lease.Data(), codes->code_size_);
                         const auto [found, inserted] = unique_codes.emplace(
-                            Admission::Key{hash, remap[old]}, static_cast<InnerIdType>(old));
+                            Admission::Key{*hash, remap[old]}, static_cast<InnerIdType>(old));
                         if (not inserted) {
                             reusable[old] = 0;
                             reusable[found->second] = 0;

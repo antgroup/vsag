@@ -143,6 +143,8 @@ FP16 或 BF16 的单向量存储码占 `2 * dim` 字节，FP32 则占 `4 * dim` 
 | `precise_quantization_type` | string | `"fp32"` | 精排使用的量化类型。与 `rabitq_bits_per_dim_precise` 配合设为 `"rabitq"` 时，可启用从 base storage 重排的 RaBitQ x+y split。 |
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ 底库存储码的每维位数。在 x+y split 模式下表示 `x`，即图遍历使用的 filter bits；范围为 `[1, 8]`。 |
 | `rabitq_bits_per_dim_precise` | int | 未设置 | RaBitQ split 的 `y` bits。和 `base_quantization_type: "rabitq"`、`precise_quantization_type: "rabitq"` 一起设置时，Pyramid 使用 split storage；`rabitq_bits_per_dim_base` 仍表示 `x`，且 `x + y <= 8`。 |
+| `rabitq_fused_datacell` | bool | `false` | 将根图的 64 个邻居槽、label、cluster ID 和 RaBitQ 短码放入同一条记录。需要 L2 或 IP、内存短码、`max_degree=64`、RaBitQ split 和精排。 |
+| `rabitq_fused_layout` | string | 启用时为 `"external_supplement"` | 每个内部 ID 对应一份独立的 supplement 记录，可放内存或磁盘。全库根图 KNN 复用 fused 扫描和下界精排。路径子图保留自己的邻接表并共享向量码。多命名层级按名称字典序选择第一个根图保存融合记录。 |
 | `fast_encode_rabitq` | bool | `true` | 对 RaBitQ 底层或精排存储使用多 bit 快速编码器；设为 `false` 使用精确编码器 |
 | `fast_encode_rabitq_rounds` | int | `6` | RaBitQ 快速编码的微调轮数，范围 `[1, 32]` |
 | `saq_avg_bits` | float | `4.0` | SAQ 每维平均记录位预算，范围 `[1, 8]` |

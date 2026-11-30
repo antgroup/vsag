@@ -245,23 +245,28 @@ HGraphRaBitQFusedDataCell::SetLabel(InnerIdType id, LabelType label) {
 
 bool
 HGraphRaBitQFusedDataCell::GetFusedCodeView(InnerIdType id, RaBitQFusedCodeView& view) const {
-    // Logical duplicate aliases own encoded records but no graph edges, so their IDs may be
-    // greater than the graph-node high-water mark. Callers validate logical IDs through the
-    // label table; this layer only enforces the allocated record capacity.
-    if (id >= max_capacity_) {
-        view = {};
+    if (!GetFusedFilterView(id, view)) {
         return false;
     }
-    const auto* record = GetNodeRecord(id);
-    view.one_bit_code = record + one_bit_offset_;
     if (external_supplement_ != nullptr) {
         view.owned_supplement = std::make_shared<ByteBuffer>(supplement_code_size_, allocator_);
         ReadSupplements(&id, 1, view.owned_supplement->data);
         view.supplement_code = view.owned_supplement->data;
-    } else {
-        view.supplement_code = record + supplement_offset_;
     }
-    std::memcpy(&view.cluster_id, record + cluster_id_offset_, sizeof(view.cluster_id));
+    return true;
+}
+
+bool
+HGraphRaBitQFusedDataCell::GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
+    // Logical aliases own codes even when they have no adjacency row.
+    view = {};
+    if (id >= max_capacity_) {
+        return false;
+    }
+    const auto code = GetCodeView(id);
+    view.one_bit_code = code.one_bit_code;
+    view.supplement_code = code.supplement_code;
+    view.cluster_id = code.cluster_id;
     return true;
 }
 

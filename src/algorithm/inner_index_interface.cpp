@@ -37,6 +37,7 @@
 #include "index_detail_data.h"
 #include "index_feature_list.h"
 #include "inner_string_params.h"
+#include "simd/bf16_simd.h"
 #include "storage/empty_index_binary_set.h"
 #include "storage/serialization.h"
 #include "storage/tlv_section.h"
@@ -46,6 +47,33 @@
 #include "vsag/allocator.h"
 
 namespace vsag {
+
+const float*
+InnerIndexInterface::fused_float_input(const void* data,
+                                       uint64_t count,
+                                       Vector<float>& scratch) const {
+    if (data_type_ != DataTypes::DATA_TYPE_FP16 and data_type_ != DataTypes::DATA_TYPE_BF16) {
+        return static_cast<const float*>(data);
+    }
+    CHECK_ARGUMENT(dim_ > 0, "fused RaBitQ input dimension must be positive");
+    if (data == nullptr and count != 0) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            "fused RaBitQ half input must not be null");
+    }
+    const auto dim = static_cast<uint64_t>(dim_);
+    CHECK_ARGUMENT(count <= std::numeric_limits<uint64_t>::max() / dim,
+                   "fused RaBitQ input element count overflows");
+    const auto size = count * dim;
+    CHECK_ARGUMENT(size <= std::numeric_limits<size_t>::max() / sizeof(float),
+                   "fused RaBitQ converted input size overflows");
+    scratch.resize(size);
+    const auto* half = static_cast<const uint16_t*>(data);
+    for (uint64_t i = 0; i < size; ++i) {
+        scratch[i] = data_type_ == DataTypes::DATA_TYPE_FP16 ? half_input::FP16ToFloat(half[i])
+                                                             : generic::BF16ToFloat(half[i]);
+    }
+    return scratch.data();
+}
 
 namespace {
 

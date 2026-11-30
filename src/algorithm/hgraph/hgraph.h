@@ -692,9 +692,6 @@ private:
     void
     validate_add_data(const DatasetPtr& data) const;
 
-    const float*
-    fused_float_input(const void* data, uint64_t count, Vector<float>& scratch) const;
-
     std::unique_ptr<FusedBatchCodes>
     prepare_fused_codes(const DatasetPtr& data) const;
 

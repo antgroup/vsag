@@ -113,6 +113,9 @@ public:
     [[nodiscard]] bool
     GetFusedCodeView(InnerIdType id, RaBitQFusedCodeView& view) const override;
 
+    [[nodiscard]] bool
+    GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const override;
+
     [[nodiscard]] RaBitQFusedCodeView
     GetFullCodeView(InnerIdType id) const;
 

@@ -35,6 +35,7 @@
 #include "impl/odescent/odescent_graph_builder.h"
 #include "impl/reorder/flatten_reorder.h"
 #include "impl/searcher/basic_searcher.h"
+#include "impl/searcher/hgraph_rabitq_searcher.h"
 #include "index_common_param.h"
 #include "index_feature_list.h"
 #include "io/memory_io/memory_io_parameter.h"
@@ -56,6 +57,8 @@ split(const std::string& str, char delimiter);
  * path labels (e.g. "country/city"). Search traverses matching branches.
  * Introduced since v0.14.
  */
+class RaBitQSplitDataCellInterface;
+
 class Pyramid : public InnerIndexInterface {
 public:
     static ParamPtr
@@ -151,6 +154,9 @@ public:
         }
         points_mutex_ = std::make_shared<PointsMutex>(max_capacity_, allocator_);
         searcher_ = std::make_unique<BasicSearcher>(common_param, points_mutex_);
+        if (pyramid_param->fused_split) {
+            init_fused_root();
+        }
         if (has_precise_reorder()) {
             precise_codes_ =
                 FlattenInterface::MakeInstance(pyramid_param->precise_codes_param, common_param);
@@ -237,6 +243,9 @@ public:
 
     [[nodiscard]] std::unordered_map<std::string, uint64_t>
     GetMemoryUsageDetail() const override;
+
+    bool
+    UpdateId(int64_t old_id, int64_t new_id) override;
 
     uint32_t
     Remove(const std::vector<int64_t>& ids, RemoveMode mode) override;
@@ -667,6 +676,23 @@ private:
     ODescentParameterPtr odescent_param_{nullptr};  // ODescent build parameters
     UnorderedMap<std::string, std::unique_ptr<Hierarchy>> hierarchies_;  // named hierarchies
     FlattenOptimizedBuildInterfacePtr optimized_build_codes_{nullptr};
+    void
+    init_fused_root();
+
+    void
+    restore_fused_model();
+
+    DistHeapPtr
+    search_fused_root(const IndexNode& root,
+                      const VisitedListPtr& vl,
+                      const DatasetPtr& query,
+                      InnerSearchParam params,
+                      int64_t final_topk,
+                      QueryContext& ctx) const;
+
+    HGraphRaBitQFusedDataCellPtr fused_root_;
+    std::unique_ptr<HGraphRaBitQSearcher> fused_searcher_;
+    std::shared_ptr<RaBitQSplitDataCellInterface> fused_codes_;
     FlattenInterfacePtr base_codes_{nullptr};     // coarse codes for online graph traversal
     FlattenInterfacePtr precise_codes_{nullptr};  // default construction/reorder codes when present
     FlattenInterfacePtr raw_vector_{nullptr};     // original vectors for decode-only paths

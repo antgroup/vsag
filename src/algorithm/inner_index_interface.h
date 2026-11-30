@@ -599,6 +599,9 @@ public:
     }
 
 protected:
+    const float*
+    fused_float_input(const void* data, uint64_t count, Vector<float>& scratch) const;
+
     void
     expand_native_half_row(const void* native_data, float* data) const;
 
