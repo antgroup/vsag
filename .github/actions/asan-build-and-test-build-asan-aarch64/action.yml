@@ -12,6 +12,9 @@ runs:
         key: build-aarch-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
     - name: Make Asan
       shell: sh
+      env:
+        # Match the Nightly consumer and keep ccache keys independent of Python startup.
+        LC_CTYPE: C.UTF-8
       run: |
         export CMAKE_GENERATOR="Ninja"
         python3 scripts/ci/monitor_build.py --output-dir "$RUNNER_TEMP/arm-build-diagnostics" -- \

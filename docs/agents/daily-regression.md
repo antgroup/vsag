@@ -57,6 +57,11 @@ build/core lane and artifact-overwriting cleanup are removed. x86's bundled-Open
 source build and MKL build remain separate because they validate different backends.
 Coverage case names and thresholds remain unchanged; six expensive HGraph functional cases use a smaller, explicitly bounded Coverage dataset as described below.
 
+Linux AArch64 ASan reads the shared Branch CI compiler cache. Both builds
+set `LC_CTYPE=C.UTF-8` explicitly because ccache hashes the locale. This
+matches existing Branch CI entries and makes cache reuse independent of
+whether the build is launched through the Python resource monitor.
+
 macOS ASan restores the same compiler cache in Branch CI and Nightly. Only
 Branch CI on pushes to the upstream main branch can publish, once per cache
 key. A change to the top-level `CMakeLists.txt` or

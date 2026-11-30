@@ -106,6 +106,16 @@ class DailyWorkflowTests(unittest.TestCase):
             self.assertIsNotNone(needs, name)
             self.assertIn("daily-plan", needs[1], name)
 
+    def test_aarch64_asan_cache_producer_and_consumer_pin_the_same_locale(self):
+        for workflow, job in (
+                (ROOT / ".github/workflows/main-ci.yml", "platforms-build-asan-aarch64"),
+                (WORKFLOW, "daily_build_asan_aarch64")):
+            with self.subTest(job=job):
+                build = job_text(workflow, job).split("      - name: Make Asan\n", 1)[1]
+                build = build.split("\n      - ", 1)[0]
+                self.assertIn("        env:\n", build)
+                self.assertIn("          LC_CTYPE: C.UTF-8\n", build)
+
     def test_shared_arm_artifact_and_x86_shard_artifact_names(self):
         workflow = WORKFLOW.read_text()
         self.assertNotIn("  full-platform-build-asan-aarch64:", workflow)

@@ -198,7 +198,11 @@ jobs:
         uses: ./.github/actions/daily-execution-window
       - name: Make Asan
         timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}
-        run: export CMAKE_GENERATOR="Ninja"; make asan COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1 VSAG_ENABLE_EXAMPLES=ON
+        env:
+          # Match the Branch CI producer because ccache hashes the compiler locale.
+          LC_CTYPE: C.UTF-8
+          CMAKE_GENERATOR: Ninja
+        run: make asan COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1 VSAG_ENABLE_EXAMPLES=ON
       - name: Clean
         run: find ./build -type f -name "*.o" -exec rm -f {} +
       - name: Save Test
