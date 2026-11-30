@@ -1,0 +1,138 @@
+name: Temporary Nightly ARM cache probe
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: [.github/workflows/nightly-arm-cache-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  context:
+    if: >-
+      github.repository == 'antgroup/vsag' &&
+      github.event.pull_request.head.repo.full_name == 'wxyucs/vsag' &&
+      github.head_ref == 'codex/diagnose-nightly-arm-cache'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: printf '%s\n' '{}' > context.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: arm-probe-context
+          path: context.json
+          retention-days: 1
+  probe:
+    name: ARM cache probe (${{ matrix.path }})
+    needs: context
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        path: [branch, nightly]
+    container:
+      image: ghcr.io/antgroup/vsag:ci-main-openblas@sha256:a49b45ce3198000c4167b659cd671fc09122e44b1be864ae251a00e043a3d684
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 7dc8e368d3a4628fd150488cfe9cbf3d0fbeec5c
+          persist-credentials: false
+      - name: Match Branch CI checkout shape
+        if: matrix.path == 'branch'
+        run: git -c safe.directory="$GITHUB_WORKSPACE" switch -c main
+      - name: Restore the exact Branch CI snapshot used by Nightly 522
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-build-aarch-45cc53e94cc578c342fd0e396e6ace7065b030656eba354719f0e29edf903ee2-5cf3bfbc70e37de3ca994554b8efb4b24c6c42be7f44750aef88ed9502f9bc9b-2026-11-27T11:04:08.628Z
+          fail-on-cache-miss: true
+      - name: Configure the restored compiler cache
+        uses: hendrikmuhs/ccache-action@v1.2.25
+        with:
+          max-size: 2G
+          restore: false
+          save: false
+      - name: Match the Nightly context download
+        if: matrix.path == 'nightly'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: arm-probe-context
+          path: daily-context
+      - name: Verify the restored snapshot before compiling
+        run: |
+          test -n "$(find .ccache -type f -name '*R' -print -quit)"
+          ccache -s
+          ccache --version
+      - name: Configure ASan
+        env:
+          CMAKE_GENERATOR: Ninja
+          VSAG_DAILY_AGGREGATE: ${{ matrix.path == 'nightly' && '1' || '' }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          make configure-asan COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1 VSAG_ENABLE_EXAMPLES=ON
+      - name: Probe selected translation units and capture ccache hash inputs
+        env:
+          CCACHE_READONLY: '1'
+          CCACHE_DEBUG: '1'
+          VSAG_DAILY_AGGREGATE: ${{ matrix.path == 'nightly' && '1' || '' }}
+        run: |
+          export CCACHE_DEBUGDIR="$RUNNER_TEMP/ccache-probe"
+          mkdir -p "$CCACHE_DEBUGDIR"
+          export PROBE_SHELL_LC_CTYPE="${LC_CTYPE-__unset__}"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          build = Path("build").resolve()
+          entries = json.loads((build / "compile_commands.json").read_text())
+          names = ("_deps/cpuinfo-src/src/api.c", "src/simd/neon.cpp",
+                   "src/io/reader_io/reader_io.cpp",
+                   "src/impl/searcher/hgraph_rabitq_searcher.cpp")
+          shell_ctype = os.environ["PROBE_SHELL_LC_CTYPE"]
+          print(f"Shell LC_CTYPE={shell_ctype}, Python LC_CTYPE={os.getenv('LC_CTYPE')!r}", flush=True)
+          branch_env = os.environ.copy()
+          nightly_env = os.environ.copy()
+          if shell_ctype == "__unset__":
+              nightly_env.pop("LC_CTYPE", None)
+          else:
+              nightly_env["LC_CTYPE"] = shell_ctype
+          modes = [("python", branch_env)] if os.getenv("VSAG_DAILY_AGGREGATE") != "1" else [
+              ("shell", nightly_env), ("aligned", {**nightly_env, "LC_CTYPE": "C.UTF-8"})
+          ]
+          for label, probe_env in modes:
+              debug_dir = Path(os.environ["CCACHE_DEBUGDIR"]) / label
+              debug_dir.mkdir()
+              probe_env["CCACHE_DEBUGDIR"] = str(debug_dir)
+              subprocess.run(["ccache", "--zero-stats"], cwd=build, check=True)
+              print(f"Mode {label}, LC_CTYPE={probe_env.get('LC_CTYPE')!r}", flush=True)
+              for suffix in names:
+                  entry = next(item for item in entries if item["file"].endswith("/" + suffix))
+                  target = re.search(r" -o (\S+) -c ", entry["command"]).group(1)
+                  (build / target).parent.mkdir(parents=True, exist_ok=True)
+                  command = subprocess.check_output(
+                      ["ninja", "-t", "commands", target], cwd=build, text=True
+                  ).splitlines()[-1]
+                  if "/ccache " not in command:
+                      raise RuntimeError("Expected the actual Ninja command to use ccache")
+                  print(f"Probing {suffix}", flush=True)
+                  subprocess.run(["sh", "-ec", command], cwd=build, env=probe_env, check=True, timeout=180)
+                  raw_stats = subprocess.check_output(["ccache", "--print-stats"], cwd=build, text=True)
+                  counters = dict(line.split() for line in raw_stats.splitlines())
+                  for key in ("direct_cache_hit", "preprocessed_cache_hit", "cache_miss",
+                              "local_storage_read_miss", "could_not_use_precompiled_header"):
+                      print(f"{key}={counters.get(key, 'unknown')}", flush=True)
+          PY
+      - name: Upload the bounded probe diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: arm-ccache-${{ matrix.path }}
+          path: |
+            ${{ runner.temp }}/ccache-probe/**/*.ccache-input-text
+            ${{ runner.temp }}/ccache-probe/**/*.ccache-log
+          if-no-files-found: ignore
+          retention-days: 1
