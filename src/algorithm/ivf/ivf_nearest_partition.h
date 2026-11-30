@@ -51,6 +51,14 @@ public:
                            const InnerSearchParam& param,
                            QueryContext* ctx) override;
 
+    const Vector<LabelType>&
+    GetMedoidLabels() const {
+        return medoid_labels_;
+    }
+
+    bool
+    IsMedoidLabel(LabelType label) const;
+
     void
     GetCentroid(BucketIdType bucket_id, Vector<float>& centroid) override;
 
@@ -105,6 +113,12 @@ private:
     //     normalized during training)
     Vector<float> centroids_{allocator_};
     Vector<float> norms_{allocator_};
+    // Indexed by bucket ID; sorted copy supports label mutation checks.
+    Vector<LabelType> medoid_labels_{allocator_};
+    Vector<LabelType> sorted_medoid_labels_{allocator_};
+
+    void
+    set_medoid_labels(Vector<LabelType> labels);
 
     // Copied common param, used to lazily create the routing HGraph when a route-graph-layout
     // index is deserialized by a reader configured with use_route_graph=false.

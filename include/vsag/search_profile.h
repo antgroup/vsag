@@ -30,6 +30,9 @@ namespace vsag {
  * scan includes worker submission, execution and drain; total includes the public IVF call.
  * Worker CPU is measured on its own thread only, excluding callback-created threads.
  * Attribute and callback timings are wall durations and may include blocking.
+ * Medoid routing callbacks are included in total wall time, but not in scan or worker
+ * timings, candidate counts, or batch counts. SearchStatistics counts the center
+ * evaluations in the ROUTING phase.
  * Worker times overlap: never add them and interpret the sum as wall latency.
  * Read/serialize only after search returns or throws. Do not mutate fields during search.
  */

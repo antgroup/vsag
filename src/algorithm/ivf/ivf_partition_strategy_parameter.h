@@ -28,6 +28,7 @@ enum class IVFNearestPartitionTrainerType {
     RandomTrainer = 0,
     KMeansTrainer = 1,
     EMeansTrainer = 2,
+    KMedoidsTrainer = 3,
 };
 
 enum class IVFPartitionStrategyType {
