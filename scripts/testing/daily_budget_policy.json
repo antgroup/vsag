@@ -31,8 +31,8 @@
   "timezone": "Asia/Shanghai",
   "window": {
     "timezone": "Asia/Shanghai",
-    "start": "21:17",
-    "end": "07:17",
+    "start": "19:17",
+    "end": "05:17",
     "wall_minutes": 600,
     "execution_minutes": 570,
     "cleanup_minutes": 30,
