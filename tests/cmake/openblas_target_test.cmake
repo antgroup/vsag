@@ -50,7 +50,7 @@ assert_match_count ("${openblas_cmake}" "\\$\\{_openblas_target_arg\\}" 2
 assert_match_count ("${openblas_cmake}" "DYNAMIC_ARCH=1" 2
                     "OpenBLAS dynamic architecture preservation")
 
-file (READ "${VSAG_SOURCE_DIR}/.github/workflows/python_build_and_test.yml" python_workflow)
+file (READ "${VSAG_SOURCE_DIR}/.github/workflows/main-ci.yml" python_workflow)
 assert_match_count ("${python_workflow}" "VSAG_OPENBLAS_TARGET=GENERIC" 2
                     "Python x86 wheel target propagation")
 

@@ -72,7 +72,7 @@ class ReleaseImageWorkflowTest(unittest.TestCase):
 
 
 class TsanCleanupTest(unittest.TestCase):
-    workflow_name = "tsan_build_and_test.yml"
+    workflow_name = "main-ci.yml"
     job_name = "build_tsan"
 
     def cleanup_script(self, sandbox: Path) -> str:

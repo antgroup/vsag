@@ -1,0 +1,839 @@
+name: Branch CI
+
+on:
+  push:
+    branches: ["main", "0.*", "1.*"]
+    paths-ignore:
+      - 'docs/**'
+  workflow_call:
+    inputs:
+      check:
+        type: string
+        default: full-branch
+
+jobs:
+  build_asan_x86:
+    name: Asan Build X86
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'asan')
+    runs-on: ubuntu-22.04
+    container:
+      image: vsaglib/vsag:ci-v1.0-mkl
+      volumes:
+        - /opt:/useless
+    concurrency:
+      group: asan_build_x86-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /useless/hostedtoolcache
+      - uses: actions/checkout@v4
+      - name: Load Cache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: "2G"
+          save: ${{ github.event_name != 'pull_request' }}
+          key: build-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      - name: Make Asan
+        run: export VSAG_ENABLE_INTEL_MKL=ON CMAKE_GENERATOR="Ninja"; make asan COMPILE_JOBS=4 VSAG_ENABLE_EXAMPLES=ON
+      - name: Clean
+        run: |
+          find ./build -type f -name "*.o" -exec rm -f {} +
+          find ./build -type f -name "*.cpp" -exec rm -f {} +
+          find ./build -type f -name "*.a" -exec rm -f {} +
+          rm -rf ./build/hdf5
+          rm -rf ./build/boost
+          rm -rf ./build/tools
+      - name: Save Test
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./build
+          name: test_x86-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+
+  build_asan_aarch64:
+    name: Asan Build Aarch64
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'asan')
+    runs-on: ubuntu-22.04-arm
+    container:
+      image: vsaglib/vsag:ci-v1.0-openblas
+      volumes:
+        - /opt:/useless
+    concurrency:
+      group: asan_build_aarch-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /useless/hostedtoolcache
+      - uses: actions/checkout@v4
+      - name: Load Cache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: "2G"
+          save: ${{ github.event_name != 'pull_request' }}
+          key: build-aarch-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      - name: Make Asan
+        run: export CMAKE_GENERATOR="Ninja"; make asan COMPILE_JOBS=4 VSAG_ENABLE_EXAMPLES=ON
+      - name: Clean
+        run: find ./build -type f -name "*.o" -exec rm -f {} +
+      - name: Save Test
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./build/
+          name: test_aarch64-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+
+  build_asan_macos_arm64:
+    name: Asan Build macOS arm64
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'asan')
+    runs-on: macos-15
+    concurrency:
+      group: asan_build_macos-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Free Disk Space
+        run: rm -rf "${RUNNER_TOOL_CACHE:-/Users/runner/hostedtoolcache}"
+      - uses: actions/checkout@v4
+      - name: Install Dependencies
+        run: bash ./scripts/deps/install_deps.sh
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      - name: Show Toolchain
+        run: |
+          clang++ --version
+          cmake --version
+      - name: Load Cache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: "2G"
+          save: true
+          key: build-macos-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      - name: Make Asan
+        run: export CMAKE_GENERATOR="Ninja" CMAKE_EXPORT_COMPILE_COMMANDS=ON; make asan VSAG_ENABLE_EXAMPLES=ON COMPILE_JOBS=3
+      - name: Clean
+        run: |
+          find ./build -type f -name "*.o" -exec rm -f {} +
+          find ./build -type f -name "*.cpp" -exec rm -f {} +
+          find ./build -type f -name "*.a" -exec rm -f {} +
+          find ./build -type d -name "*.dSYM" -prune -exec rm -rf {} +
+          rm -rf ./build/hdf5
+          rm -rf ./build/boost
+          rm -rf ./build/tools
+      - name: Save Test
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./build
+          name: test_macos_arm64-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+
+  test_asan_x86:
+    name: Test X86
+    needs: build_asan_x86
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: test_asan_x86-${{ matrix.test_type }}-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      matrix:
+        test_type: [ unittests, functests ]
+    container:
+      image: vsaglib/vsag:ci-v1.0-mkl
+      volumes:
+        - /opt:/useless
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+      - name: Clean Env
+        run: rm -rf ./build
+      - name: Download Test
+        uses: actions/download-artifact@v5
+        with:
+          name: test_x86-${{ github.run_id }}
+          path: ./build
+      - name: Do Asan Test In ${{ matrix.test_type }}
+        run: |
+          echo leak:libomp.so > omp.supp
+          echo leak:libgomp.so >> omp.supp
+          export LSAN_OPTIONS=suppressions=omp.supp
+          chmod +x ./build/tests/${{ matrix.test_type }}
+          ./scripts/testing/test_parallel_by_name.sh ${{ matrix.test_type }}
+      - name: Upload Log
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./log
+          name: log-x86-${{ matrix.test_type }}-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+
+  test_asan_aarch64:
+    name: Test Aarch64
+    needs: build_asan_aarch64
+    runs-on: ubuntu-22.04-arm
+    strategy:
+      matrix:
+        test_type: [ unittests, functests ]
+    container:
+      image: vsaglib/vsag:ci-v1.0-openblas
+      volumes:
+        - /opt:/useless
+    concurrency:
+      group: test_asan_aarch64-${{ matrix.test_type }}-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /useless/hostedtoolcache
+      - uses: actions/checkout@v4
+      - name: Clean Build
+        run: rm -rf ./build
+      - name: Download Test
+        uses: actions/download-artifact@v5
+        with:
+          name: test_aarch64-${{ github.run_id }}
+          path: ./build
+      - name: Do Asan Test In ${{ matrix.test_type }}
+        run: |
+          echo leak:libomp.so > omp.supp
+          echo leak:libgomp.so >> omp.supp
+          export LSAN_OPTIONS=suppressions=omp.supp
+          chmod +x ./build/tests/${{ matrix.test_type }}
+          ./scripts/testing/test_parallel_by_name.sh ${{ matrix.test_type }}
+      - name: Upload Log
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./log
+          name: log-aarch64-${{ matrix.test_type }}-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+
+  test_asan_macos_arm64:
+    name: Test macOS arm64
+    needs: build_asan_macos_arm64
+    runs-on: macos-15
+    strategy:
+      matrix:
+        test_type: [ unittests, functests ]
+    concurrency:
+      group: test_asan_macos-${{ matrix.test_type }}-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Dependencies
+        run: bash ./scripts/deps/install_deps.sh
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      - name: Clean Env
+        run: rm -rf ./build
+      - name: Download Test
+        uses: actions/download-artifact@v5
+        with:
+          name: test_macos_arm64-${{ github.run_id }}
+          path: ./build
+      - name: Do Asan Test In ${{ matrix.test_type }}
+        env:
+          ASAN_OPTIONS: detect_container_overflow=0
+        run: |
+          chmod +x ./build/tests/${{ matrix.test_type }}
+          ./scripts/testing/test_parallel_by_name.sh ${{ matrix.test_type }}
+      - name: Upload Log
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./log
+          name: log-macos-${{ matrix.test_type }}-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+
+  test_example_x86:
+    name: Test Example X86
+    needs: build_asan_x86
+    runs-on: ubuntu-22.04
+    container:
+      image: vsaglib/vsag:ci-v1.0-mkl
+      volumes:
+        - /opt:/useless
+    concurrency:
+      group: test_example_x86--${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+      - name: Clean Env
+        run: rm -rf ./build
+      - name: Download Test
+        uses: actions/download-artifact@v5
+        with:
+          name: test_x86-${{ github.run_id }}
+          path: ./build
+      - name: Do Test In example
+        run: |
+          cd ./build/examples/cpp
+          for example in ./*; do
+            filename=$(basename "$example")
+            if [[ $filename =~ ^[0-9]{3} ]]; then
+              chmod +x $example
+              echo "Run $example"
+              $example
+            fi
+          done
+
+  test_example_aarch64:
+    name: Test Example Aarch64
+    needs: build_asan_aarch64
+    runs-on: ubuntu-22.04-arm
+    container:
+      image: vsaglib/vsag:ci-v1.0-openblas
+      volumes:
+        - /opt:/useless
+    concurrency:
+      group: test_example_aarch64--${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /useless/hostedtoolcache
+      - uses: actions/checkout@v4
+      - name: Prepare Env
+        run: sudo bash ./scripts/deps/install_deps_ubuntu.sh
+      - name: Clean Env
+        run: rm -rf ./build
+      - name: Download Test
+        uses: actions/download-artifact@v5
+        with:
+          name: test_aarch64-${{ github.run_id }}
+          path: ./build
+      - name: Do Test In example
+        run: |
+          cd ./build/examples/cpp
+          echo "leak:libgomp.so" > lsan.supp
+          echo "leak:libgomp.so.1" >> lsan.supp
+          export LSAN_OPTIONS=suppressions=$(pwd)/lsan.supp
+          for example in ./*; do
+            filename=$(basename "$example")
+            if [[ $filename =~ ^[0-9]{3} ]]; then
+              chmod +x $example
+              echo "Run $example"
+              $example
+            fi
+          done
+
+  asan_clean_up:
+    name: Clean Up ASan
+    needs: [ test_asan_x86, test_asan_aarch64, test_asan_macos_arm64 ]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Create Empty File
+        run: touch /tmp/clean_up
+      - name: Overwrite Test Artifact X86
+        uses: actions/upload-artifact@v5
+        with:
+          path: /tmp/clean_up
+          name: test_x86-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+      - name: Overwrite Test Artifact Aarch64
+        uses: actions/upload-artifact@v5
+        with:
+          path: /tmp/clean_up
+          name: test_aarch64-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+      - name: Overwrite Test Artifact macOS arm64
+        uses: actions/upload-artifact@v5
+        with:
+          path: /tmp/clean_up
+          name: test_macos_arm64-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+
+  tsan_changes:
+    name: Detect TSAN Changes
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'tsan')
+    runs-on: ubuntu-latest
+    outputs:
+      non_markdown: ${{ steps.changes.outputs.non_markdown }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: changes
+        with:
+          # 'every' is REQUIRED here: with the default 'some' quantifier, the broad '**'
+          # pattern would always match and the negation patterns ('!docs/**', '!**/*.md')
+          # would have no effect, causing docs-only PRs to incorrectly trigger TSan.
+          predicate-quantifier: 'every'
+          filters: |
+            non_markdown:
+              - '**'
+              - '!docs/**'
+              - '!**/*.md'
+
+  build_tsan:
+    name: Build with TSAN
+    needs: tsan_changes
+    if: github.event_name != 'pull_request' || needs.tsan_changes.outputs.non_markdown == 'true'
+    runs-on: ubuntu-22.04
+    env:
+      # TSan instruments VSAG, not third-party dependencies. Daily TSan stays on MKL
+      # to preserve coverage of that backend.
+      EXTRA_DEFINED: -DVSAG_USE_SYSTEM_OPENBLAS=ON
+    concurrency:
+      group: test_tsan_x86-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    container:
+      image: vsaglib/vsag:ci-v1.0-openblas
+      volumes:
+        - /opt:/useless
+    steps:
+      - name: Free Disk Space
+        run: |
+          node24_diagnostics() {
+            echo "::group::Node.js 24 diagnostics ($1 cleanup)"
+            date -u '+%Y-%m-%dT%H:%M:%SZ' || true
+            ls -ld /__e /__e/node24 /__e/node24/bin /__e/node24/bin/node || true
+            for path in /__e /__e/node24 /__e/node24/bin /__e/node24/bin/node; do
+              readlink "$path" || true
+              readlink -f "$path" || true
+              stat -L "$path" || true
+            done
+            awk '$5 ~ /^\/(__e|useless|__t)(\/|$)/' /proc/self/mountinfo || true
+            timeout -k 1s 5s /__e/node24/bin/node --version || echo "node --version exit=$?"
+            echo "::endgroup::"
+          }
+          node24_diagnostics before
+          cleanup_failed=0
+          for path in /useless/*; do
+            case "$path" in
+              /useless/runner-cache) continue ;;
+            esac
+            rm -rf -- "$path" || cleanup_failed=1
+          done
+          node24_diagnostics after
+          exit "$cleanup_failed"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: '0'
+      - name: Load Cache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: "5G"
+          save: ${{ github.event_name != 'pull_request' }}
+          key: build-tsan-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      - name: Make Tsan
+        run: export CMAKE_GENERATOR="Ninja"; make tsan
+      - name: Clean
+        run: find ./build -type f -name "*.o" -exec rm -f {} +
+      - name: Save Test
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./build
+          name: test_x86-${{ github.run_id }}-tsan
+          compression-level: 1
+          retention-days: 3
+          overwrite: 'true'
+
+  test_tsan:
+    name: Run TSAN Tests
+    needs: [tsan_changes, build_tsan]
+    if: github.event_name != 'pull_request' || needs.tsan_changes.outputs.non_markdown == 'true'
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: test_tsan_x86-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    container:
+      image: vsaglib/vsag:ci-v1.0-openblas
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clean Env
+        run: rm -rf ./build
+      - name: Download Test
+        uses: actions/download-artifact@v5
+        with:
+          name: test_x86-${{ github.run_id }}-tsan
+          path: ./build/
+      - name: Run TSAN tests
+        run: |
+          echo race:libomp.so > omp.supp
+          echo race:libomp.so.5 >> omp.supp
+          echo race:fmt::v10::detail::format_decimal >> omp.supp
+          echo "race:libmkl_intel_thread.so.2" >> omp.supp
+          export TSAN_OPTIONS=suppressions=omp.supp
+          chmod +x ./build/tests/functests
+          ./build/tests/functests "[concurrent]~[daily]"
+
+  coverage_changes:
+    name: Detect Coverage Changes
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'coverage')
+    runs-on: ubuntu-latest
+    outputs:
+      non_markdown: ${{ steps.changes.outputs.non_markdown }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: changes
+        with:
+          # 'every' is REQUIRED here: with the default 'some' quantifier, the broad '**'
+          # pattern would always match and the negation patterns ('!docs/**', '!**/*.md')
+          # would have no effect, causing docs-only pushes to incorrectly trigger Coverage.
+          predicate-quantifier: 'every'
+          filters: |
+            non_markdown:
+              - '**'
+              - '!docs/**'
+              - '!**/*.md'
+
+  coverage:
+    name: Test Coverage
+    needs: coverage_changes
+    if: github.event_name == 'workflow_dispatch' || needs.coverage_changes.outputs.non_markdown == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: coverage-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    container:
+      image: vsaglib/vsag:ci-v1.0-openblas
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: '0'
+      - name: Install lcov
+        run: |
+          apt update
+          apt install -y libcapture-tiny-perl libdatetime-perl curl jq
+          git clone https://github.com/linux-test-project/lcov.git
+          cd lcov && git checkout v2.3 && make install
+          lcov --version
+      - name: Load Cache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: "5G"
+          save: ${{ github.event_name != 'pull_request' }}
+          key: build-cov-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      - name: Compile with Coverage Flags
+        # `make cov` defaults to the OpenBLAS backend. Use the system-installed
+        # OpenBLAS in the ci-v1.0-openblas image instead of building OpenBLAS
+        # from source every run.
+        run: export CMAKE_GENERATOR="Ninja" EXTRA_DEFINED="-DUSE_SYSTEM_OPENBLAS=ON"; make cov
+      - name: Run Test
+        run: |
+          ./scripts/testing/test_parallel_bg.sh
+      - name: Collect Coverage Info
+        run: |
+          bash scripts/coverage/collect_cpp_coverage.sh
+          head -n10 coverage/coverage.info
+      - name: Upload Coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          fail_ci_if_error: true
+          files: coverage/coverage.info
+          disable_search: true
+          flags: cpp
+          token: ${{ secrets.CODECOV_TOKEN }}
+          verbose: true
+
+  clang-format-check:
+    name: Format Check
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'format')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Install Clang format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format-15
+          sudo ln -sf /usr/bin/clang-format-15 /usr/bin/clang-format
+          clang-format --version
+      - name: Run Clang format check
+        run: ./scripts/format/check_format.sh
+
+  clang-tidy-check:
+    name: Lint
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'lint')
+    runs-on: ubuntu-latest
+    # runs-on: self-hosted
+    container:
+      image: vsaglib/vsag:ci-v1.0-openblas
+    concurrency:
+      group: lint-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Install clang-tidy 15
+        run: sudo apt install clang-tidy-15 -y
+      - name: Load Cache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: "5G"
+          save: ${{ github.event_name != 'pull_request' }}
+          key: build-lint-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      - name: Run lint
+        # `make release` defaults to the OpenBLAS backend. Reuse the system
+        # OpenBLAS shipped in the ci-v1.0-openblas image so lint doesn't have
+        # to rebuild OpenBLAS from source on every run.
+        run: export CMAKE_GENERATOR="Ninja" EXTRA_DEFINED="-DUSE_SYSTEM_OPENBLAS=ON" && make release && make lint
+
+  compatibility:
+    name: Check Compatibility
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'compatibility')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: compatibility-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    container:
+      image: vsaglib/vsag:ci-v1.0-openblas
+    steps:
+      - name: Install GitHub CLI
+        env:
+          GH_VERSION: 2.75.0
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh --version
+            exit 0
+          fi
+          wget --tries=3 --timeout=30 -q "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" -O /tmp/gh.tar.gz
+          tar xzf /tmp/gh.tar.gz -C /tmp
+          install -m 0755 /tmp/gh_${GH_VERSION}_linux_amd64/bin/gh /usr/local/bin/gh
+          rm -rf /tmp/gh.tar.gz /tmp/gh_${GH_VERSION}_linux_amd64
+          gh --version
+      - name: Download Compatibility Indexes from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download compatibility-indexes \
+            --repo antgroup/vsag \
+            --dir /tmp \
+            --pattern "*.index" \
+            --pattern "*.bin" \
+            --pattern "*.json" \
+            || echo "Warning: Failed to download compatibility indexes"
+      - uses: actions/checkout@v4
+      - name: Compile Check Compatibility Tools
+        run: export CMAKE_GENERATOR="Ninja" EXTRA_DEFINED="-DUSE_SYSTEM_OPENBLAS=ON"; make release VSAG_ENABLE_TOOLS=ON
+      - name: Run Check Compatibility
+        run: bash ./scripts/check_compatibility.sh
+
+  build_python_wheel_x86:
+    name: Python Wheel Build X86
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'python')
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: python_build_x86-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /useless/hostedtoolcache
+
+      - uses: actions/checkout@v4
+      - name: Prepare Env
+        run: sudo bash ./scripts/deps/install_deps_ubuntu.sh
+      - name: Load Cache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: "2G"
+          save: ${{ github.event_name != 'pull_request' }}
+          key: build-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      - name: Make Python Wheel
+        run: |
+            sudo apt update
+            sudo apt install -y python3-venv
+            export CMAKE_GENERATOR="Ninja"
+            export VSAG_OPENBLAS_TARGET=GENERIC
+            export CIBW_ENVIRONMENT="${CIBW_ENVIRONMENT:+$CIBW_ENVIRONMENT }VSAG_OPENBLAS_TARGET=GENERIC"
+            make pyvsag
+      - name: Save Wheel
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./wheelhouse
+          name: wheelhouse_x86-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 1
+          overwrite: 'true'
+
+  build_python_wheel_aarch64:
+    name: Python Wheel Build Aarch64
+    if: (github.event_name != 'workflow_dispatch' || inputs.check == 'full-branch' || inputs.check == 'python')
+    runs-on: ubuntu-22.04-arm
+    concurrency:
+      group: python_build_aarch64-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+      - name: Prepare Env
+        run: sudo bash ./scripts/deps/install_deps_ubuntu.sh
+      - name: Load Cache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: "2G"
+          save: ${{ github.event_name != 'pull_request' }}
+          key: build-aarch-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      - name: Make Python Wheel
+        run: |
+            sudo apt update
+            sudo apt install -y python3-venv
+            export CMAKE_GENERATOR="Ninja"; make pyvsag
+      - name: Save Wheel
+        uses: actions/upload-artifact@v5
+        with:
+          path: ./wheelhouse
+          name: wheelhouse_aarch64-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 1
+          overwrite: 'true'
+
+  test_python_x86:
+    name: Test Python X86
+    needs: build_python_wheel_x86
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: test_python_x86-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+
+      - name: Prepare Env
+        run: sudo bash ./scripts/deps/install_deps_ubuntu.sh
+      - name: Download Test
+        uses: actions/download-artifact@v5
+        with:
+          name: wheelhouse_x86-${{ github.run_id }}
+          path: ./wheelhouse
+      - name: Install Python Wheel
+        run: |
+            pip3 uninstall pyvsag -y
+            pip3 install ./wheelhouse/*.whl
+            pip3 install numpy pyjson pytest
+
+      - name: Run Python Test
+        run: |
+            cd ./tests/python/
+            echo "=== Running pytest with detailed output ==="
+            python3 -m pytest . -v --tb=short 2>&1 | tee test-output.log
+            echo "=== Test execution completed ==="
+        continue-on-error: true
+
+      - name: Analyze Test Results
+        run: |
+            cd ./tests/python/
+            echo "=== Analyzing test results ==="
+            if grep -q "FAILED\|ERROR" test-output.log; then
+              echo "❌ Some tests failed!"
+              echo "=== Failed tests summary ==="
+              grep -A 5 "FAILED\|ERROR" test-output.log || true
+              exit 1
+            elif grep -q "passed" test-output.log && ! grep -q "FAILED" test-output.log; then
+              PASSED=$(grep -oP '\d+(?= passed)' test-output.log || echo "0")
+              echo "✅ All tests passed! ($PASSED tests)"
+            else
+              echo "⚠️ Could not determine test results"
+              cat test-output.log
+              exit 1
+            fi
+
+      - name: Upload Test Logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: pytest-logs-x86-${{ github.run_id }}
+          path: ./tests/python/test-output.log
+          retention-days: 30
+          if-no-files-found: ignore
+
+  test_python_aarch64:
+    name: Test Python Aarch64
+    needs: build_python_wheel_aarch64
+    runs-on: ubuntu-22.04-arm
+    concurrency:
+      group: test_python_aarch64-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Free Disk Space
+        run: rm -rf /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+      - name: Prepare Env
+        run: sudo bash ./scripts/deps/install_deps_ubuntu.sh
+      - name: Download Test
+        uses: actions/download-artifact@v5
+        with:
+          name: wheelhouse_aarch64-${{ github.run_id }}
+          path: ./wheelhouse
+      - name: Install Python Wheel
+        run: |
+          pip3 uninstall pyvsag -y
+          pip3 install ./wheelhouse/*.whl
+          pip3 install numpy pyjson pytest
+
+      - name: Run Python Test
+        run: |
+            cd ./tests/python/
+            echo "=== Running pytest with detailed output ==="
+            python3 -m pytest . -v --tb=short 2>&1 | tee test-output.log
+            echo "=== Test execution completed ==="
+        continue-on-error: true
+
+      - name: Analyze Test Results
+        run: |
+            cd ./tests/python/
+            echo "=== Analyzing test results ==="
+            if grep -q "FAILED\|ERROR" test-output.log; then
+              echo "❌ Some tests failed!"
+              echo "=== Failed tests summary ==="
+              grep -A 5 "FAILED\|ERROR" test-output.log || true
+              exit 1
+            elif grep -q "passed" test-output.log && ! grep -q "FAILED" test-output.log; then
+              PASSED=$(grep -oP '\d+(?= passed)' test-output.log || echo "0")
+              echo "✅ All tests passed! ($PASSED tests)"
+            else
+              echo "⚠️ Could not determine test results"
+              cat test-output.log
+              exit 1
+            fi
+
+      - name: Upload Test Logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: pytest-logs-aarch64-${{ github.run_id }}
+          path: ./tests/python/test-output.log
+          retention-days: 30
+          if-no-files-found: ignore
+
+  python_clean_up:
+    name: Clean Up Python
+    needs: [ test_python_x86, test_python_aarch64 ]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Create Empty File
+        run: touch /tmp/clean_up
+      - name: Overwrite Test Artifact X86
+        uses: actions/upload-artifact@v5
+        with:
+          path: /tmp/clean_up
+          name: wheelhouse_x86-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 1
+          overwrite: 'true'
+      - name: Overwrite Test Artifact Aarch64
+        uses: actions/upload-artifact@v5
+        with:
+          path: /tmp/clean_up
+          name: wheelhouse_aarch64-${{ github.run_id }}
+          compression-level: 1
+          retention-days: 1
+          overwrite: 'true'
