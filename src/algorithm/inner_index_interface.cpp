@@ -55,17 +55,21 @@ InnerIndexInterface::fused_float_input(const void* data,
     if (data_type_ != DataTypes::DATA_TYPE_FP16 and data_type_ != DataTypes::DATA_TYPE_BF16) {
         return static_cast<const float*>(data);
     }
-    CHECK_ARGUMENT(dim_ > 0, "fused RaBitQ input dimension must be positive");
+    const auto input_error = [this](const char* reason) {
+        const auto index = GetIndexType() == IndexType::HGRAPH ? "HGraph" : GetName();
+        return fmt::format("fused {} {}", index, reason);
+    };
+    CHECK_ARGUMENT(dim_ > 0, input_error("input dimension must be positive"));
     if (data == nullptr and count != 0) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
-                            "fused RaBitQ half input must not be null");
+                            input_error("half input must not be null"));
     }
     const auto dim = static_cast<uint64_t>(dim_);
     CHECK_ARGUMENT(count <= std::numeric_limits<uint64_t>::max() / dim,
-                   "fused RaBitQ input element count overflows");
+                   input_error("input element count overflows"));
     const auto size = count * dim;
     CHECK_ARGUMENT(size <= std::numeric_limits<size_t>::max() / sizeof(float),
-                   "fused RaBitQ converted input size overflows");
+                   input_error("converted input size overflows"));
     scratch.resize(size);
     const auto* half = static_cast<const uint16_t*>(data);
     for (uint64_t i = 0; i < size; ++i) {
