@@ -72,6 +72,21 @@ ODescent::Build(const Vector<InnerIdType>& ids_sequence, const GraphInterfacePtr
 }
 
 void
+ODescent::BuildRouteGraph(const Vector<InnerIdType>& ids,
+                          GraphInterfacePtr& graph,
+                          uint64_t build_thread_count) {
+    if (ids.empty()) {
+        return;
+    }
+    if (thread_pool_ != nullptr and build_thread_count > 1) {
+        const auto workers = std::min<uint64_t>(build_thread_count, ids.size());
+        odescent_param_->block_size = static_cast<int64_t>((ids.size() + workers - 1) / workers);
+    }
+    Build(ids);
+    SaveGraph(graph);
+}
+
+void
 ODescent::prepare_build_flatten() {
     if (this->build_flatten_interface_ == nullptr) {
         this->build_flatten_interface_ = CreateBuildFlatten(
@@ -91,15 +106,18 @@ ODescent::CreateBuildFlatten(const FlattenInterfacePtr& flatten_interface,
         return nullptr;
     }
 
-    auto sq8_param = std::make_shared<FlattenDataCellParameter>();
-    sq8_param->quantizer_parameter = std::make_shared<ScalarQuantizerParameter<8>>();
-    sq8_param->io_parameter = std::make_shared<MemoryIOParameter>();
-
-    auto common_param = flatten_interface->ExportCommonParam();
-    auto build_flatten = FlattenInterface::MakeInstance(sq8_param, common_param);
+    auto build_flatten = MakeSQ8BuildFlatten(flatten_interface->ExportCommonParam());
     build_flatten->Train(build_vectors, build_vector_count);
     build_flatten->BatchInsertVector(build_vectors, build_vector_count);
     return build_flatten;
+}
+
+FlattenInterfacePtr
+ODescent::MakeSQ8BuildFlatten(const IndexCommonParam& common_param) {
+    auto sq8_param = std::make_shared<FlattenDataCellParameter>();
+    sq8_param->quantizer_parameter = std::make_shared<ScalarQuantizerParameter<8>>();
+    sq8_param->io_parameter = std::make_shared<MemoryIOParameter>();
+    return FlattenInterface::MakeInstance(sq8_param, common_param);
 }
 
 void

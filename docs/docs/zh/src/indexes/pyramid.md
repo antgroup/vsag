@@ -122,7 +122,7 @@ FP16 或 BF16 的单向量存储码占 `2 * dim` 字节，FP32 则占 `4 * dim` 
 | `tq_chain` | string | — | `base_quantization_type` 为 `tq` 时使用的变换链，例如 `"mrle, rabitq"`。 |
 | `mrle_dim` | int | `0` | MRLE 保留的前缀维度；`0` 表示保持输入维度。 |
 | `max_degree` | int | `64` | 子图内节点的最大出度 |
-| `graph_type` | string | `"nsw"` | `nsw`、`odescent` 或 `pipnn`。PiPNN 批量构建每棵 hierarchy 中所有实际构建的图，包括 `multi_layer` 根节点的 routing 层。 |
+| `graph_type` | string | `"nsw"` | `nsw`、`odescent` 或 `pipnn`。选择 `pipnn` 时，PiPNN 构建根节点底图和路径子图，ODescent 构建 `multi_layer` 根节点的各个导航层，与 HGraph 一致。 |
 | `graph_storage_type` | string | `"flat"` | `multi_layer` 根节点的底图存储：`flat` 偏向构建和检索速度，`compressed` 减少图内存。压缩存储要求 `max_degree <= 255`。单层根图、路由图和子图仍使用 Sparse。 |
 | `ef_construction` | int | `400` | `nsw` 构图时的候选集大小 |
 | `alpha` | float | `1.2` | 构图剪枝系数；PiPNN 要求有限且不小于 `1.0` |

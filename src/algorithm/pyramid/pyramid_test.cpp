@@ -438,8 +438,7 @@ public:
             for (auto id : ids) {
                 rows.emplace_back(vectors + id * PYRAMID_TEST_DIM);
             }
-            // HGraph uses this same builder. Compare every constructed graph against
-            // a serial invocation, including hierarchy overrides and sparse route IDs.
+            // Verify root bottom graphs and path graphs against the serial PiPNN builder.
             PiPNNGraphBuilder builder(
                 policy, PYRAMID_TEST_DIM, MetricType::METRIC_TYPE_L2SQR, index.allocator_);
             builder.Build(expected, ids, rows);
@@ -466,10 +465,44 @@ public:
             if (hierarchy->root->has_routing()) {
                 REQUIRE_FALSE(hierarchy->root->routing_->graphs.empty());
                 for (const auto& graph : hierarchy->root->routing_->graphs) {
-                    check_graph(graph, graph->GetIds(), hierarchy->alpha);
+                    Vector<InnerIdType> neighbors(index.allocator_);
+                    for (auto id : graph->GetIds()) {
+                        graph->GetNeighbors(id, neighbors);
+                        CHECK(neighbors.size() <= graph->MaximumDegree());
+                        for (auto neighbor : neighbors) {
+                            REQUIRE(graph->CheckIdExists(neighbor));
+                        }
+                    }
                 }
             }
         }
+    }
+
+    static void
+    CheckSeparatedRouteConnectivity(Pyramid& index) {
+        const auto& root = Root(index);
+        REQUIRE_FALSE(root.routing_->graphs.empty());
+        const auto& graph = root.routing_->graphs.front();
+        const auto route_ids = graph->GetIds();
+        const auto left = std::count_if(
+            route_ids.begin(), route_ids.end(), [](InnerIdType id) { return id % 2 == 0; });
+        REQUIRE(left > 5);
+        REQUIRE(route_ids.size() - left > 5);
+
+        std::set<InnerIdType> reached{root.entry_point_};
+        std::vector<InnerIdType> pending{root.entry_point_};
+        Vector<InnerIdType> neighbors(index.allocator_);
+        while (not pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            graph->GetNeighbors(id, neighbors);
+            for (auto neighbor : neighbors) {
+                if (reached.insert(neighbor).second) {
+                    pending.push_back(neighbor);
+                }
+            }
+        }
+        REQUIRE(reached.size() == route_ids.size());
     }
 
     static IndexNode&
@@ -2914,7 +2947,34 @@ TEST_CASE("Pyramid joins accepted node tasks before reporting failures",
     pool->before_task = {};
     CHECK(pool->running == 0);
 }
-TEST_CASE("Pyramid adaptive PiPNN reuses the shared builder for every graph",
+TEST_CASE("Pyramid PiPNN root navigation connects separated neighborhoods",
+          "[ut][pyramid][pipnn][pyramid_route_odescent]") {
+    constexpr uint64_t count = 1536;
+    vsag::IndexCommonParam common;
+    common.dim_ = PYRAMID_TEST_DIM;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type":"fp32", "graph_type":"pipnn", "max_degree":64,
+        "root_graph_type":"multi_layer", "no_build_levels":[1], "build_thread_count":1
+    })");
+    vsag::Pyramid index(vsag::Pyramid::CheckAndMappingExternalParam(config, common), common);
+    std::vector<float> vectors(count * PYRAMID_TEST_DIM, 0.0F);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> paths(count, "tenant");
+    // Two disjoint intervals on a line. The five nearest route neighbors stay
+    // in each interval, while the closest pair across the gap connects them.
+    for (uint64_t i = 0; i < count; ++i) {
+        vectors[i * PYRAMID_TEST_DIM] = static_cast<float>(i) / count + (i % 2 == 0 ? 0.0F : 10.0F);
+    }
+    REQUIRE(
+        index.Build(MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count)).empty());
+    vsag::PyramidDuplicateTestPeer::CheckSeparatedRouteConnectivity(index);
+}
+
+TEST_CASE("Pyramid adaptive PiPNN builds root bottom and path graphs",
           "[ut][pyramid][pipnn][pyramid_pipnn_adaptive]") {
     const auto root_type = GENERATE(std::string("single_layer"), std::string("multi_layer"));
     const auto threads = GENERATE(1, 4);

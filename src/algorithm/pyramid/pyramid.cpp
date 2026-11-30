@@ -681,28 +681,28 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         }
     }
 
+    const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
+        if (data_num == input_count) {
+            ParallelBatchInsertVector(codes,
+                                      static_cast<InnerIdType>(data_num),
+                                      nullptr,
+                                      this->thread_pool_.get(),
+                                      this->build_thread_count_,
+                                      [this, data_vectors](InnerIdType begin) {
+                                          return element_ptr(data_vectors, begin);
+                                      });
+            return;
+        }
+        for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
+            codes->InsertVector(element_ptr(data_vectors, input_indices[inner_id]), inner_id);
+        }
+    };
     if (optimized_build_codes_ != nullptr) {
         AddBatch batch(allocator_);
         batch.storage_preallocated = storage_preallocated;
         batch.input_indices = input_indices;
         encode_add_batch(base, batch);
     } else {
-        const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
-            if (data_num == input_count) {
-                ParallelBatchInsertVector(codes,
-                                          static_cast<InnerIdType>(data_num),
-                                          nullptr,
-                                          this->thread_pool_.get(),
-                                          this->build_thread_count_,
-                                          [this, data_vectors](InnerIdType begin) {
-                                              return element_ptr(data_vectors, begin);
-                                          });
-                return;
-            }
-            for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
-                codes->InsertVector(element_ptr(data_vectors, input_indices[inner_id]), inner_id);
-            }
-        };
         insert_codes(base_codes_);
         if (has_precise_reorder()) {
             insert_codes(precise_codes_);
@@ -777,6 +777,7 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 rows.emplace_back(static_cast<const float*>(row));
             }
         }
+        FlattenInterfacePtr route_codes;
         for (const auto& [hname, hierarchy] : hierarchies_) {
             auto pipnn_parameter = pipnn_param_;
             pipnn_parameter.alpha = hierarchy->alpha;
@@ -880,32 +881,38 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 const auto max_route = std::max_element(route_levels.begin(), route_levels.end());
                 const int max_route_level = max_route == route_levels.end() ? -1 : *max_route;
                 if (max_route != route_levels.end() and max_route_level >= 0) {
+                    if (route_codes == nullptr) {
+                        route_codes = codes;
+                        if (not has_precise_reorder() and
+                            GetBaseQuantizerName(codes->GetQuantizerName()) ==
+                                QUANTIZATION_TYPE_VALUE_RABITQ) {
+                            route_codes = raw_vector_;
+                            if (route_codes == nullptr) {
+                                route_codes = ODescent::MakeSQ8BuildFlatten(common_param_);
+                                route_codes->Train(data_vectors, input_count);
+                                route_codes->Resize(data_num);
+                                insert_codes(route_codes);
+                            }
+                        }
+                    }
                     root.entry_point_ =
                         static_cast<InnerIdType>(std::distance(route_levels.begin(), max_route));
                     root.routing_->graphs.reserve(static_cast<uint64_t>(max_route_level) + 1);
                 }
                 for (int level = 0; level <= max_route_level; ++level) {
                     Vector<InnerIdType> route_ids(allocator_);
-                    Vector<const float*> route_rows(allocator_);
-                    Vector<const uint16_t*> half_route_rows(allocator_);
                     for (InnerIdType id = 0; id < data_num; ++id) {
                         if (route_levels[id] >= level) {
                             route_ids.emplace_back(id);
-                            if (half_input) {
-                                half_route_rows.emplace_back(half_rows[id]);
-                            } else {
-                                route_rows.emplace_back(rows[id]);
-                            }
                         }
                     }
                     auto route_graph = root.make_route_graph();
                     route_graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
-                    if (half_input) {
-                        pipnn_builder.Build(
-                            route_graph, route_ids, half_route_rows, common_param_.data_type_);
-                    } else {
-                        pipnn_builder.Build(route_graph, route_ids, route_rows);
-                    }
+                    auto route_param = std::make_shared<ODescentParameter>(*odescent_param_);
+                    route_param->max_degree = route_graph->MaximumDegree();
+                    route_param->alpha = hierarchy->alpha;
+                    ODescent builder(route_param, route_codes, allocator_, thread_pool_.get());
+                    builder.BuildRouteGraph(route_ids, route_graph, build_thread_count_);
                     root.routing_->graphs.emplace_back(std::move(route_graph));
                 }
             }
