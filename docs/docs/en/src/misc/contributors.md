@@ -1,6 +1,6 @@
 # Contributors
 
-The following is the list of VSAG contributors (updated 2026-08-21), ordered by the date of their
+The following is the list of VSAG contributors (updated 2026-11-30), ordered by the date of their
 first contribution:
 
 - 2024-07-26 Xiangyu Wang ([wxyucs](https://github.com/wxyucs/)) from AntGroup
@@ -38,3 +38,17 @@ first contribution:
 - 2026-06-29 Wen Huanzhi ([Sia-Sheerland](https://github.com/Sia-Sheerland))
 - 2026-08-04 Siyang Tang ([Hastyshell](https://github.com/Hastyshell)) from Xiaohongshu
 - 2026-08-16 Charles xu ([CharlesXu-HQ](https://github.com/CharlesXu-HQ)) from AntGroup
+- 2026-09-15 [geerniman](https://github.com/geerniman) from Xidian University
+- 2026-09-23 [seuclkzsd](https://github.com/seuclkzsd)
+- 2026-10-14 guoquan ([shenguoquan](https://github.com/shenguoquan)) from Alibaba
+- 2026-10-14 He Dong ([wellkilo](https://github.com/wellkilo)) from Beijing Institute of Technology
+- 2026-10-15 Adheeb Ahmed ([thlurte](https://github.com/thlurte)) from Tanderrum.ai
+- 2026-10-27 [ykindred](https://github.com/ykindred)
+- 2026-10-29 Nannan Wang ([nw9663644-eng](https://github.com/nw9663644-eng)) from Southwest Minzu University
+- 2026-11-06 [Lss-lmj](https://github.com/Lss-lmj)
+- 2026-11-09 Zelong Fang ([159753a52](https://github.com/159753a52))
+- 2026-11-09 Fighting ([Fightingzzy](https://github.com/Fightingzzy))
+- 2026-11-11 [binggozju](https://github.com/binggozju)
+- 2026-11-20 MK ([XiaoZhijiayou](https://github.com/XiaoZhijiayou)) from AntGroup
+- 2026-11-24 [Meliodas-011](https://github.com/Meliodas-011)
+- 2026-11-26 uranox ([Utopia-V](https://github.com/Utopia-V))
