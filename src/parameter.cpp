@@ -23,6 +23,53 @@ namespace vsag {
 
 namespace {
 
+template <typename IsKnown>
+void
+validate_parameter_keys(const JsonType& json, IsKnown is_known, const std::string& context) {
+    if (not json.IsObject()) {
+        return;
+    }
+    for (const auto& entry : json.GetInnerJson()->items()) {
+        const auto& key = entry.key();
+        CHECK_ARGUMENT(is_known(key), "unknown parameter for " + context + ": " + key);
+    }
+}
+
+}  // namespace
+
+void
+RejectUnknownParameterKeys(const JsonType& json,
+                           std::initializer_list<const char*> allowed_keys,
+                           const std::string& context) {
+    RejectUnknownParameterKeys(json, allowed_keys, context, nullptr);
+}
+
+void
+RejectUnknownParameterKeys(const JsonType& json,
+                           std::initializer_list<const char*> allowed_keys,
+                           const std::string& context,
+                           bool (*is_additional_key)(std::string_view)) {
+    validate_parameter_keys(
+        json,
+        [&](std::string_view key) {
+            return std::any_of(
+                       allowed_keys.begin(),
+                       allowed_keys.end(),
+                       [&](const char* allowed) { return allowed != nullptr && key == allowed; }) ||
+                   (is_additional_key != nullptr && is_additional_key(key));
+        },
+        context);
+}
+
+void
+RejectUnknownParameterKeys(const JsonType& json,
+                           bool (*is_known)(std::string_view),
+                           const std::string& context) {
+    validate_parameter_keys(json, is_known, context);
+}
+
+namespace {
+
 std::string
 escape_json_pointer_token(const std::string& token) {
     std::string escaped;

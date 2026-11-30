@@ -17,8 +17,23 @@
 
 #include "impl/transform/vector_transformer_parameter.h"
 #include "utils/param_compat_macros.h"
+#include "vsag/constants.h"
 
 namespace vsag {
+namespace {
+const auto* const kTransformChainKey = TQ_CHAIN_KEY;
+}  // namespace
+
+bool
+TransformQuantizerParameter::MapExternalChain(std::string_view key,
+                                              const JsonType& value,
+                                              JsonType& parameters) {
+    if (key != INDEX_TQ_CHAIN) {
+        return false;
+    }
+    parameters[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][kTransformChainKey].SetJson(value);
+    return true;
+}
 
 TransformQuantizerParamPtr
 TransformQuantizerParameter::CreateDefault(const std::string& chain) {
@@ -27,11 +42,8 @@ TransformQuantizerParameter::CreateDefault(const std::string& chain) {
                    "tq_chain must contain at least one transformer and one quantizer");
     const auto& bottom_type = chain_items.back();
     auto json = QuantizerParameter::CreateDefault(bottom_type)->ToJson();
-    const auto transformer_json = VectorTransformerParameter().ToJson();
-    json[INPUT_DIM_KEY].SetJson(transformer_json[INPUT_DIM_KEY]);
-    json[PCA_DIM_KEY].SetJson(transformer_json[PCA_DIM_KEY]);
-    json[MRLE_DIM_KEY].SetJson(transformer_json[MRLE_DIM_KEY]);
-    json[TQ_CHAIN_KEY].SetString(chain);
+    VectorTransformerParameter().WriteDimensions(json);
+    json[kTransformChainKey].SetString(chain);
     auto parameter = std::make_shared<TransformQuantizerParameter>();
     parameter->FromJson(json);
     return parameter;
@@ -44,8 +56,8 @@ TransformQuantizerParameter::TransformQuantizerParameter()
 void
 TransformQuantizerParameter::FromJson(const JsonType& json) {
     std::string chain_str;
-    if (json.Contains(TQ_CHAIN_KEY)) {
-        chain_str = json[TQ_CHAIN_KEY].GetString();
+    if (json.Contains(kTransformChainKey)) {
+        chain_str = json[kTransformChainKey].GetString();
         this->tq_chain_ = SplitString(chain_str);
     }
     if (this->tq_chain_.size() <= 1) {
@@ -107,9 +119,19 @@ JsonType
 TransformQuantizerParameter::ToJson() const {
     JsonType json = base_quantizer_json_;
     auto tmp_tq_chain = tq_chain_;
-    tmp_tq_chain.emplace_back(json[TYPE_KEY].GetString());
-    json[TQ_CHAIN_KEY].SetString(MergeStrings(tmp_tq_chain));
-    json[TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_TQ);
+    tmp_tq_chain.emplace_back(GetBottomQuantizationName());
+    json[kTransformChainKey].SetString(MergeStrings(tmp_tq_chain));
+    WriteType(json);
+    return json;
+}
+
+JsonType
+TransformQuantizerParameter::BottomQuantizerConfig() const {
+    JsonType json = base_quantizer_json_;
+    json.Erase(kTransformChainKey);
+    // The legacy flat TQ envelope shares pca_dim with the RaBitQ child.
+    VectorTransformerParameter::EraseDimensions(
+        json, GetBottomQuantizationName() == QUANTIZATION_TYPE_VALUE_RABITQ);
     return json;
 }
 
@@ -126,9 +148,9 @@ TransformQuantizerParameter::CheckCompatibility(const ParamPtr& other) const {
         return false;
     }
 
-    auto bottom_param = QuantizerParameter::GetQuantizerParameterByJson(this->base_quantizer_json_);
+    auto bottom_param = QuantizerParameter::GetQuantizerParameterByJson(BottomQuantizerConfig());
     auto other_bottom_param =
-        QuantizerParameter::GetQuantizerParameterByJson(p->base_quantizer_json_);
+        QuantizerParameter::GetQuantizerParameterByJson(p->BottomQuantizerConfig());
     return bottom_param->CheckCompatibility(other_bottom_param);
 }
 }  // namespace vsag

@@ -15,66 +15,69 @@
 
 #include "bucket_datacell_parameter.h"
 
-#include <fmt/format.h>
-
 #include "inner_string_params.h"
 #include "utils/param_compat_macros.h"
+#include "vsag/constants.h"
 
 namespace vsag {
+namespace {
+const char* const kBucketCountKey = BUCKETS_COUNT_KEY;
+const char* const kUseResidualKey = BUCKET_USE_RESIDUAL_KEY;
+}  // namespace
+
 BucketDataCellParameter::BucketDataCellParameter() = default;
 
 std::shared_ptr<BucketDataCellParameter>
 BucketDataCellParameter::CreateDefault(const std::string& quantization_type,
                                        const std::string& io_type) {
     auto parameter = std::make_shared<BucketDataCellParameter>();
-    parameter->io_parameter = IOParameter::CreateDefault(io_type);
-    parameter->quantizer_parameter = QuantizerParameter::CreateDefault(quantization_type);
+    parameter->SetDefaultStorage(quantization_type, io_type);
     return parameter;
+}
+
+bool
+BucketDataCellParameter::MapExternalIVFOption(std::string_view key,
+                                              const JsonType& value,
+                                              JsonType& parameters) {
+    const char* field = nullptr;
+    if (key == IVF_BUCKETS_COUNT) {
+        field = kBucketCountKey;
+    } else if (key == IVF_USE_RESIDUAL) {
+        field = kUseResidualKey;
+    } else {
+        return false;
+    }
+    parameters[BUCKET_PARAMS_KEY][field].SetJson(value);
+    return true;
 }
 
 void
 BucketDataCellParameter::FromJson(const JsonType& json) {
-    CHECK_ARGUMENT(json.Contains(IO_PARAMS_KEY),
-                   fmt::format("bucket interface parameters must contains {}", IO_PARAMS_KEY));
-    this->io_parameter = IOParameter::GetIOParameterByJson(json[IO_PARAMS_KEY]);
+    RejectUnknownParameterKeys(
+        json,
+        [](std::string_view key) {
+            return IsStorageConfigKey(key) || key == kBucketCountKey || key == kUseResidualKey;
+        },
+        "bucket");
+    ReadStorageIO(json, "bucket");
 
-    if (json.Contains(SUPPLEMENT_IO_PARAMS_KEY)) {
-        auto supplement_json = json[SUPPLEMENT_IO_PARAMS_KEY];
-        if (not supplement_json.Contains(IO_FILE_PATH_KEY)) {
-            const auto& base_io_json = json[IO_PARAMS_KEY];
-            std::string base_path = base_io_json.Contains(IO_FILE_PATH_KEY)
-                                        ? base_io_json[IO_FILE_PATH_KEY].GetString()
-                                        : std::string(DEFAULT_FILE_PATH_VALUE);
-            supplement_json[IO_FILE_PATH_KEY].SetString(base_path + "_supplement");
-        }
-        this->supplement_io_parameter = IOParameter::GetIOParameterByJson(supplement_json);
+    ReadStorageQuantizer(RequireStorageQuantizerConfig(json, "bucket"));
+
+    if (json.Contains(kBucketCountKey)) {
+        this->buckets_count = json[kBucketCountKey].GetInt();
     }
 
-    CHECK_ARGUMENT(
-        json.Contains(QUANTIZATION_PARAMS_KEY),
-        fmt::format("bucket interface parameters must contains {}", QUANTIZATION_PARAMS_KEY));
-    this->quantizer_parameter =
-        QuantizerParameter::GetQuantizerParameterByJson(json[QUANTIZATION_PARAMS_KEY]);
-
-    if (json.Contains(BUCKETS_COUNT_KEY)) {
-        this->buckets_count = json[BUCKETS_COUNT_KEY].GetInt();
-    }
-
-    if (json.Contains(BUCKET_USE_RESIDUAL_KEY)) {
-        this->use_residual_ = json[BUCKET_USE_RESIDUAL_KEY].GetBool();
+    if (json.Contains(kUseResidualKey)) {
+        this->use_residual_ = json[kUseResidualKey].GetBool();
     }
 }
 
 JsonType
 BucketDataCellParameter::ToJson() const {
     JsonType json;
-    json[IO_PARAMS_KEY].SetJson(this->io_parameter->ToJson());
-    if (this->supplement_io_parameter != nullptr) {
-        json[SUPPLEMENT_IO_PARAMS_KEY].SetJson(this->supplement_io_parameter->ToJson());
-    }
-    json[BUCKET_USE_RESIDUAL_KEY].SetBool(this->use_residual_);
-    json[QUANTIZATION_PARAMS_KEY].SetJson(this->quantizer_parameter->ToJson());
-    json[BUCKETS_COUNT_KEY].SetInt(this->buckets_count);
+    WriteStorageParameters(json);
+    json[kUseResidualKey].SetBool(this->use_residual_);
+    json[kBucketCountKey].SetInt(this->buckets_count);
     return json;
 }
 bool

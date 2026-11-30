@@ -35,62 +35,107 @@
 #include "vsag/constants.h"
 
 namespace vsag {
+namespace {
+struct BuildFlag {
+    const char* external_key;
+    const char* key;
+    bool HGraphParameter::* member;
+    bool omit_false;
+};
+
+const BuildFlag kBuildFlags[] = {
+    {HGRAPH_USE_ELP_OPTIMIZER,
+     HGRAPH_USE_ELP_OPTIMIZER_KEY,
+     &HGraphParameter::use_elp_optimizer,
+     false},
+    {HGRAPH_IGNORE_REORDER, HGRAPH_IGNORE_REORDER, &HGraphParameter::ignore_reorder, false},
+    {HGRAPH_BUILD_BY_BASE_QUANTIZATION,
+     HGRAPH_BUILD_BY_BASE_QUANTIZATION,
+     &HGraphParameter::build_by_base,
+     true},
+    {HGRAPH_RABITQ_FUSED_DATACELL,
+     HGRAPH_RABITQ_FUSED_DATACELL,
+     &HGraphParameter::rabitq_fused_datacell,
+     false},
+};
+
+void
+WriteBuildFlags(const HGraphParameter& parameter, JsonType& json, bool write_defaults) {
+    for (const auto& flag : kBuildFlags) {
+        const bool value = parameter.*flag.member;
+        if (write_defaults || !flag.omit_false || value) {
+            json[flag.key].SetBool(value);
+        }
+    }
+}
+}  // namespace
+
+bool
+HGraphParameter::MapExternalBuildFlag(std::string_view key, const JsonType& value, JsonType& json) {
+    for (const auto& flag : kBuildFlags) {
+        if (key == flag.external_key) {
+            json[flag.key].SetJson(value);
+            return true;
+        }
+    }
+    return false;
+}
 
 HGraphParameter::HGraphParameter(const JsonType& json) : HGraphParameter() {
     this->FromJson(json);
 }
 
 HGraphParameter::HGraphParameter() : name(INDEX_TYPE_HGRAPH) {
+    alpha = 1.0F;
+}
+
+bool
+HGraphParameter::MapExternalStoragePolicy(const std::string& key,
+                                          const JsonType& value,
+                                          JsonType& json) {
+    if (key != HGRAPH_SUPPORT_FORCE_REMOVE && key != HGRAPH_DEDUPLICATE_STORAGE &&
+        key != HGRAPH_DUPLICATE_DISTANCE_THRESHOLD && key != PARAMETER_USE_CONJUGATE_GRAPH) {
+        return false;
+    }
+    json[key].SetJson(value);
+    return true;
+}
+
+void
+HGraphParameter::WriteExternalBuildDefaults(JsonType& json) {
+    const HGraphParameter defaults;
+    defaults.WriteResizeParameter(json);
+    WriteBuildFlags(defaults, json, /*write_defaults=*/true);
+    json[SUPPORT_DUPLICATE].SetBool(defaults.support_duplicate);
+    json[HGRAPH_DEDUPLICATE_STORAGE].SetBool(defaults.deduplicate_storage);
+    json[HGRAPH_SUPPORT_FORCE_REMOVE].SetBool(defaults.support_force_remove);
+    defaults.WriteSourceId(json);
+    json[EF_CONSTRUCTION_KEY].SetInt64(defaults.ef_construction);
 }
 
 void
 HGraphParameter::FromJson(const JsonType& json) {
     InnerIndexParameter::FromJson(json);
-    if (json.Contains("merge_strategy")) {
-        CHECK_ARGUMENT(json["merge_strategy"].IsString(), "merge_strategy must be a string");
-        merge_strategy = json["merge_strategy"].GetString();
+    if (json.Contains(kMergeStrategyKey)) {
+        CHECK_ARGUMENT(json[kMergeStrategyKey].IsString(), "merge_strategy must be a string");
+        merge_strategy = json[kMergeStrategyKey].GetString();
     }
     static constexpr std::array<std::string_view, 2> merge_strategies{"odescent", "fgim"};
     CHECK_ARGUMENT(std::find(merge_strategies.begin(), merge_strategies.end(), merge_strategy) !=
                        merge_strategies.end(),
                    "merge_strategy must be odescent or fgim");
-    if (json.Contains("fgim_refinement_iterations")) {
-        CHECK_ARGUMENT(json["fgim_refinement_iterations"].IsNumberUnsigned(),
+    if (json.Contains(kFgimRefinementIterationsKey)) {
+        CHECK_ARGUMENT(json[kFgimRefinementIterationsKey].IsNumberUnsigned(),
                        "fgim_refinement_iterations must be a non-negative integer");
-        fgim_refinement_iterations = json["fgim_refinement_iterations"].GetUint64();
+        fgim_refinement_iterations = json[kFgimRefinementIterationsKey].GetUint64();
     }
 
-    if (json.Contains(RESIZE_INCREASE_COUNT_BIT)) {
-        CHECK_ARGUMENT(json[RESIZE_INCREASE_COUNT_BIT].IsNumberInteger(),
-                       "resize_increase_count_bit must be an integer (log2 of slot count)");
-        CHECK_ARGUMENT(json[RESIZE_INCREASE_COUNT_BIT].IsNumberUnsigned(),
-                       "resize_increase_count_bit must be in range [1, 31] (log2 of slot count)");
-        this->resize_increase_count_bit = json[RESIZE_INCREASE_COUNT_BIT].GetUint64();
-        CHECK_ARGUMENT(
-            this->resize_increase_count_bit >= MIN_RESIZE_INCREASE_COUNT_BIT,
-            fmt::format("resize_increase_count_bit must be in range [{}, {}] (log2 of slot count)",
-                        MIN_RESIZE_INCREASE_COUNT_BIT,
-                        MAX_RESIZE_INCREASE_COUNT_BIT));
-        CHECK_ARGUMENT(
-            this->resize_increase_count_bit <= MAX_RESIZE_INCREASE_COUNT_BIT,
-            fmt::format("resize_increase_count_bit must be in range [{}, {}] (log2 of slot count)",
-                        MIN_RESIZE_INCREASE_COUNT_BIT,
-                        MAX_RESIZE_INCREASE_COUNT_BIT));
-    }
+    ReadResizeParameter(json);
 
-    if (json.Contains(HGRAPH_USE_ELP_OPTIMIZER_KEY)) {
-        this->use_elp_optimizer = json[HGRAPH_USE_ELP_OPTIMIZER_KEY].GetBool();
-    }
-
-    if (json.Contains(HGRAPH_IGNORE_REORDER_KEY)) {
-        this->ignore_reorder = json[HGRAPH_IGNORE_REORDER_KEY].GetBool();
-    }
-
-    if (json.Contains(HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY)) {
-        this->build_by_base = json[HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY].GetBool();
-    }
-    if (json.Contains(HGRAPH_RABITQ_FUSED_DATACELL_KEY)) {
-        this->rabitq_fused_datacell = json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].GetBool();
+    for (const auto& flag : kBuildFlags) {
+        if (json.Contains(flag.key)) {
+            this->*flag.member = json[flag.key].GetBool();
+        }
     }
 
     CHECK_ARGUMENT(json.Contains(BASE_CODES_KEY),
@@ -98,31 +143,12 @@ HGraphParameter::FromJson(const JsonType& json) {
     const auto& base_codes_json = json[BASE_CODES_KEY];
     this->base_codes_param = CreateFlattenParam(base_codes_json);
 
-    if (use_reorder && this->reorder_source != HGRAPH_REORDER_SOURCE_BASE) {
-        CHECK_ARGUMENT(json.Contains(PRECISE_CODES_KEY),
-                       fmt::format("hgraph parameters must contains {}", PRECISE_CODES_KEY));
-        const auto& precise_codes_json = json[PRECISE_CODES_KEY];
-        this->precise_codes_param = CreateFlattenParam(precise_codes_json);
-    }
-
     CHECK_ARGUMENT(json.Contains(GRAPH_KEY),
                    fmt::format("hgraph parameters must contains {}", GRAPH_KEY));
     const auto& graph_json = json[GRAPH_KEY];
 
-    GraphStorageTypes graph_storage_type = GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT;
-    if (graph_json.Contains(GRAPH_STORAGE_TYPE_KEY)) {
-        const auto graph_storage_type_str = graph_json[GRAPH_STORAGE_TYPE_KEY].GetString();
-        if (graph_storage_type_str == GRAPH_STORAGE_TYPE_VALUE_COMPRESSED) {
-            graph_storage_type = GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_COMPRESSED;
-        }
-
-        if (graph_storage_type_str != GRAPH_STORAGE_TYPE_VALUE_COMPRESSED &&
-            graph_storage_type_str != GRAPH_STORAGE_TYPE_VALUE_FLAT) {
-            throw VsagException(
-                ErrorType::INVALID_ARGUMENT,
-                fmt::format("invalid graph_storage_type: {}", graph_storage_type_str));
-        }
-    }
+    const auto graph_storage_type =
+        ReadGraphStorageType(graph_json, GraphStorageStringValidation::Legacy);
     this->bottom_graph_param =
         GraphInterfaceParameter::GetGraphParameterByJson(graph_storage_type, graph_json);
 
@@ -133,38 +159,26 @@ HGraphParameter::FromJson(const JsonType& json) {
             std::dynamic_pointer_cast<GraphDataCellParameter>(this->bottom_graph_param);
         if (graph_param != nullptr) {
             hierarchical_graph_param->remove_flag_bit_ = graph_param->remove_flag_bit_;
-            hierarchical_graph_param->support_delete_ = graph_param->support_remove_;
+            hierarchical_graph_param->support_remove_ = graph_param->support_remove_;
             hierarchical_graph_param->use_reverse_edges_ = graph_param->use_reverse_edges_;
         } else {
-            hierarchical_graph_param->support_delete_ = false;
+            hierarchical_graph_param->support_remove_ = false;
         }
     } else {
-        hierarchical_graph_param->support_delete_ = false;
+        hierarchical_graph_param->support_remove_ = false;
     }
 
-    if (json.Contains(EF_CONSTRUCTION_KEY)) {
-        this->ef_construction = json[EF_CONSTRUCTION_KEY].GetUint64();
-        CHECK_ARGUMENT(this->ef_construction > 0, "ef_construction must be positive");
-    }
+    ReadConstructionBudget(json);
 
     // FromJson replaces the whole sub-struct, so it must run before any field that lives on
     // AdaptivePruningParameter is parsed. alpha stays on HGraphParameter and is unaffected.
     adaptive_pruning.FromJson(json);
-    if (json.Contains(ALPHA_KEY)) {
-        this->alpha = json[ALPHA_KEY].GetFloat();
-    }
+    ReadPruningAlpha(json);
 
-    if (json.Contains(BUILD_THREAD_COUNT_KEY)) {
-        this->build_thread_count = json[BUILD_THREAD_COUNT_KEY].GetUint64();
-    }
-
-    if (graph_json.Contains(GRAPH_TYPE_KEY)) {
-        graph_type = graph_json[GRAPH_TYPE_KEY].GetString();
-        CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_NSW or
-                           graph_type == GRAPH_TYPE_VALUE_ODESCENT or
-                           graph_type == GRAPH_TYPE_VALUE_PIPNN,
-                       fmt::format("invalid graph_type: {}", graph_type));
-        if (graph_type == GRAPH_TYPE_VALUE_ODESCENT or graph_type == GRAPH_TYPE_VALUE_PIPNN) {
+    if (graph_json.Contains(GraphBuildTypeKey())) {
+        graph_type = ReadGraphBuildType(graph_json);
+        ValidateGraphBuildType(graph_type);
+        if (UsesODescentBuildParameters(graph_type)) {
             odescent_param = std::make_shared<ODescentParameter>();
             odescent_param->FromJson(graph_json);
         }
@@ -175,11 +189,7 @@ HGraphParameter::FromJson(const JsonType& json) {
         }
     }
 
-    if (graph_json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING) and
-        graph_json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()) {
-        CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
-                       "pipnn_adaptive_pruning requires graph_type=pipnn");
-    }
+    PiPNNGraphBuilderParameter::ValidateAdaptivePruningGraphType(graph_json, graph_type);
 
     if (json.Contains(SUPPORT_DUPLICATE)) {
         this->support_duplicate = json[SUPPORT_DUPLICATE].GetBool();
@@ -187,18 +197,18 @@ HGraphParameter::FromJson(const JsonType& json) {
             this->bottom_graph_param->support_duplicate_ = this->support_duplicate;
         }
     }
-    if (json.Contains(DEDUPLICATE_STORAGE)) {
-        this->deduplicate_storage = json[DEDUPLICATE_STORAGE].GetBool();
+    if (json.Contains(HGRAPH_DEDUPLICATE_STORAGE)) {
+        this->deduplicate_storage = json[HGRAPH_DEDUPLICATE_STORAGE].GetBool();
     }
     if (this->deduplicate_storage && not this->support_duplicate) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "deduplicate_storage requires support_duplicate to be true");
     }
-    if (json.Contains(DUPLICATE_DISTANCE_THRESHOLD)) {
-        this->duplicate_distance_threshold = json[DUPLICATE_DISTANCE_THRESHOLD].GetFloat();
+    if (json.Contains(HGRAPH_DUPLICATE_DISTANCE_THRESHOLD)) {
+        this->duplicate_distance_threshold = json[HGRAPH_DUPLICATE_DISTANCE_THRESHOLD].GetFloat();
     }
-    if (json.Contains(SUPPORT_FORCE_REMOVE)) {
-        this->support_force_remove = json[SUPPORT_FORCE_REMOVE].GetBool();
+    if (json.Contains(HGRAPH_SUPPORT_FORCE_REMOVE)) {
+        this->support_force_remove = json[HGRAPH_SUPPORT_FORCE_REMOVE].GetBool();
     }
     if (this->deduplicate_storage && this->support_force_remove) {
         throw VsagException(
@@ -206,9 +216,7 @@ HGraphParameter::FromJson(const JsonType& json) {
             "deduplicate_storage does not support force remove because duplicate groups share "
             "physical vector slots");
     }
-    if (json.Contains(HGRAPH_PERSIST_SOURCE_ID_KEY)) {
-        this->persist_source_id = json[HGRAPH_PERSIST_SOURCE_ID_KEY].GetBool();
-    }
+    ReadSourceId(json);
     if (json.Contains(PARAMETER_USE_CONJUGATE_GRAPH)) {
         this->use_conjugate_graph = json[PARAMETER_USE_CONJUGATE_GRAPH].GetBool();
     }
@@ -275,30 +283,27 @@ HGraphParameter::FromJson(const JsonType& json) {
 JsonType
 HGraphParameter::ToJson() const {
     JsonType json = InnerIndexParameter::ToJson();
-    json["merge_strategy"].SetString(merge_strategy);
-    json["fgim_refinement_iterations"].SetUint64(fgim_refinement_iterations);
+    json[kMergeStrategyKey].SetString(merge_strategy);
+    json[kFgimRefinementIterationsKey].SetUint64(fgim_refinement_iterations);
     json[TYPE_KEY].SetString(INDEX_TYPE_HGRAPH);
 
-    json[HGRAPH_USE_ELP_OPTIMIZER_KEY].SetBool(this->use_elp_optimizer);
-    json[HGRAPH_IGNORE_REORDER_KEY].SetBool(this->ignore_reorder);
-    json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetBool(this->rabitq_fused_datacell);
-    json[REORDER_SOURCE_KEY].SetString(this->reorder_source);
+    WriteBuildFlags(*this, json, /*write_defaults=*/false);
     json[BASE_CODES_KEY].SetJson(this->base_codes_param->ToJson());
     auto graph_json = this->bottom_graph_param->ToJson();
     if (this->graph_type == GRAPH_TYPE_VALUE_PIPNN) {
-        graph_json[GRAPH_TYPE_KEY].SetString(this->graph_type);
+        WriteGraphBuildType(graph_json, this->graph_type);
         graph_json.UpdateJson(this->pipnn_param.ToJson());
     }
     json[GRAPH_KEY].SetJson(graph_json);
-    json[EF_CONSTRUCTION_KEY].SetUint64(this->ef_construction);
-    json[RESIZE_INCREASE_COUNT_BIT].SetUint64(this->resize_increase_count_bit);
-    json[ALPHA_KEY].SetFloat(this->alpha);
+    WriteConstructionBudget(json);
+    WriteResizeParameter(json);
+    WritePruningAlpha(json);
     json.UpdateJson(adaptive_pruning.ToJson());
     json[SUPPORT_DUPLICATE].SetBool(this->support_duplicate);
-    json[DEDUPLICATE_STORAGE].SetBool(this->deduplicate_storage);
-    json[DUPLICATE_DISTANCE_THRESHOLD].SetFloat(this->duplicate_distance_threshold);
-    json[SUPPORT_FORCE_REMOVE].SetBool(this->support_force_remove);
-    json[HGRAPH_PERSIST_SOURCE_ID_KEY].SetBool(this->persist_source_id);
+    json[HGRAPH_DEDUPLICATE_STORAGE].SetBool(this->deduplicate_storage);
+    json[HGRAPH_DUPLICATE_DISTANCE_THRESHOLD].SetFloat(this->duplicate_distance_threshold);
+    json[HGRAPH_SUPPORT_FORCE_REMOVE].SetBool(this->support_force_remove);
+    WriteSourceId(json);
     json[PARAMETER_USE_CONJUGATE_GRAPH].SetBool(this->use_conjugate_graph);
     if (this->mci_parameters.enabled) {
         json[HGRAPH_USE_MCI].SetBool(true);
@@ -306,7 +311,6 @@ HGraphParameter::ToJson() const {
             WriteHGraphMCIField(this->mci_parameters, json, field);
         }
     }
-    json[TRAIN_SAMPLE_COUNT_KEY].SetInt(this->train_sample_count);
     return json;
 }
 
@@ -465,26 +469,32 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
     CHECK_ARGUMENT(params[INDEX_TYPE_HGRAPH].IsObject(), "hgraph parameters must be an object");
     obj.IndexSearchParameter::FromJson(params[INDEX_TYPE_HGRAPH]);
 
-    CHECK_ARGUMENT(
-        params[INDEX_TYPE_HGRAPH].Contains(HGRAPH_PARAMETER_EF_RUNTIME),
-        fmt::format(
-            "parameters[{}] must contains {}", INDEX_TYPE_HGRAPH, HGRAPH_PARAMETER_EF_RUNTIME));
-    const auto& ef_search_json = params[INDEX_TYPE_HGRAPH][HGRAPH_PARAMETER_EF_RUNTIME];
-    CHECK_ARGUMENT(ef_search_json.IsNumberInteger(), "ef_search must be an integer");
-    if (ef_search_json.IsNumberUnsigned()) {
-        CHECK_ARGUMENT(ef_search_json.GetUint64() <=
-                           static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
-                       "ef_search exceeds int64_t range");
-    }
-    obj.ef_search = ef_search_json.GetInt();
+    obj.ReadEfSearch(params[INDEX_TYPE_HGRAPH], INDEX_TYPE_HGRAPH, EfSearchPolicy::RequiredInteger);
 
     // From here on every parameter is optional and goes through the same presence-guarded reader,
     // so the only per-key code left is the range rule that applies to that one field.
     const auto& hgraph = params[INDEX_TYPE_HGRAPH];
+    RejectUnknownParameterKeys(
+        hgraph,
+        [](std::string_view key) {
+            return IsTraversalSearchKey(key) || key == HGRAPH_USE_EXTRA_INFO_FILTER ||
+                   key == HGRAPH_USE_MCI || key == HGRAPH_USE_HYBRID_TRAVERSAL ||
+                   key == SEARCH_NO_LOCK_KEY || key == MCI_PACKED_FILTER_KEY ||
+                   key == MCI_BATCH_DISTANCE_KEY || key == MCI_ACTIVATION_CAP_KEY ||
+                   key == MCI_HOPS_LIMIT_KEY || key == MCI_EXPANSION_IDLE_WINDOW_KEY ||
+                   key == HGRAPH_HYBRID_VOB || key == HGRAPH_HYBRID_FILTER_COST_RATIO ||
+                   key == PARAMETER_USE_CONJUGATE_GRAPH_SEARCH ||
+                   key == HGRAPH_MCI_SEED_COUNT_KEY || key == HGRAPH_MCI_SEED_RATIO ||
+                   key == HGRAPH_MCI_SEED_COVERAGE || key == HGRAPH_MCI_SEED_MAX_COUNT ||
+                   key == HGRAPH_MCI_HGRAPH_VALID_RATIO_THRESHOLD ||
+                   key == HGRAPH_PARAMETER_BRUTE_FORCE_THRESHOLD ||
+                   key == HGRAPH_PARAMETER_SKIP_RATIO || key == HGRAPH_PARAMETER_SKIP_STRATEGY;
+        },
+        "hgraph search");
 
-    read_optional_uint32(hgraph, HGRAPH_PARAMETER_HOPS_LIMIT, obj.hops_limit);
+    obj.ReadTraversalHopLimit(hgraph, true);
     read_optional_bool(hgraph, HGRAPH_USE_EXTRA_INFO_FILTER, obj.use_extra_info_filter);
-    read_optional_bool(hgraph, HGRAPH_PARAMETER_RABITQ_ONE_BIT_SEARCH, obj.rabitq_one_bit_search);
+    obj.ReadOneBitSearch(hgraph, true);
     read_optional_bool(hgraph, HGRAPH_USE_MCI, obj.use_mci);
     read_optional_bool(hgraph, HGRAPH_USE_HYBRID_TRAVERSAL, obj.use_hybrid_traversal);
 
@@ -543,14 +553,7 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
             fmt::format("brute_force_threshold({}) must in range[0.0, 1.0]",
                         obj.brute_force_threshold));
     }
-    if (read_optional_float(hgraph, RABITQ_QUANTIZATION_ERROR_RATE_KEY, obj.rabitq_error_rate)) {
-        // One message for both checks: a NaN and a zero are the same operator mistake, and tests
-        // assert on the text.
-        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
-            std::isfinite(obj.rabitq_error_rate) and obj.rabitq_error_rate > 0.0F,
-            fmt::format("rabitq_error_rate must be finite and positive, got {}",
-                        obj.rabitq_error_rate));
-    }
+    obj.ReadRaBitQErrorRate(hgraph, true);
     if (read_optional_float(hgraph, HGRAPH_PARAMETER_SKIP_RATIO, obj.skip_ratio)) {
         CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
             0.0F <= obj.skip_ratio and obj.skip_ratio <= 1.0F,

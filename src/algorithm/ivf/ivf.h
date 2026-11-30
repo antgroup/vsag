@@ -193,23 +193,30 @@ public:
     GetMemoryUsage() const override;
 
 private:
+    DatasetPtr
+    execute_search_request(const SearchRequest& request, const JsonType* parsed_params) const;
+
     // Collect into caller-owned statistics without JSON on internal children.
     DatasetPtr
     search_with_request(const SearchRequest& request,
                         SearchStatistics& stats,
-                        DataTypes query_type) const;
+                        DataTypes query_type,
+                        const JsonType* parsed_params,
+                        const IVFSearchParameters* child_options = nullptr) const;
     DatasetPtr
-    search_float_request(const SearchRequest& request, DataTypes query_type) const;
+    search_float_request(const SearchRequest& request,
+                         DataTypes query_type,
+                         const JsonType* parsed_params) const;
 
     std::vector<int64_t>
     add(const DatasetPtr& base, bool try_optimized_build);
 
     /**
-     * @brief Parse the JSON search parameter string and populate an
+     * @brief Convert typed search options into an
      *        InnerSearchParam (nprobe, ef_search, etc.).
      */
     InnerSearchParam
-    create_search_param(const std::string& parameters, const FilterPtr& filter) const;
+    create_search_param(const IVFSearchParameters& options) const;
 
     DatasetPtr
     route_buckets_only(const DatasetPtr& query,

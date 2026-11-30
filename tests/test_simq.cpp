@@ -73,6 +73,15 @@
 
 using namespace vsag;
 
+TEST_CASE("SIMQ rejects misspelled search parameters", "[simq][parameter]") {
+    REQUIRE_THROWS_AS(SIMQSearchParameters::FromJson(R"({"simq":{"coasre_k":5}})"),
+                      VsagException);
+    const auto options = SIMQSearchParameters::FromJson(
+        R"({"simq":{"coarse_k":5,"rerank_k":3},"threshold":0.5})");
+    REQUIRE(options.coarse_k == 5);
+    REQUIRE(options.rerank_k == 3);
+}
+
 TEST_CASE("SIMQ rejects unsupported common parameters", "[simq][parameter]") {
     IndexCommonParam common_param;
     common_param.data_type_ = DataTypes::DATA_TYPE_FLOAT;

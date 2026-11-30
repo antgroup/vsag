@@ -19,16 +19,10 @@
 #include "utils/pointer_define.h"
 namespace vsag {
 DEFINE_POINTER2(SQ8UniformQuantizerParam, SQ8UniformQuantizerParameter)
-class SQ8UniformQuantizerParameter : public QuantizerParameter {
+class SQ8UniformQuantizerParameter : public TypeOnlyQuantizerParameter {
 public:
     SQ8UniformQuantizerParameter();
 
     ~SQ8UniformQuantizerParameter() override = default;
-
-    void
-    FromJson(const JsonType& json) override;
-
-    JsonType
-    ToJson() const override;
 };
 }  // namespace vsag

@@ -38,8 +38,9 @@ namespace vsag {
 static GraphInterfaceParamPtr
 get_ivf_graph_param(const std::string& graph_param_string) {
     auto graph_json = JsonType::Parse(graph_param_string);
-    if (!graph_json.Contains(IO_PARAMS_KEY) || !graph_json.Contains(GRAPH_STORAGE_TYPE_KEY) ||
-        graph_json[GRAPH_STORAGE_TYPE_KEY].GetString() != GRAPH_STORAGE_TYPE_VALUE_FLAT) {
+    if (!graph_json.Contains(IO_PARAMS_KEY) ||
+        !HasExplicitGraphStorageType(graph_json,
+                                     GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT)) {
         throw VsagException(ErrorType::INVALID_BINARY,
                             "bucket graph requires flat storage with memory-backed IO");
     }
@@ -62,7 +63,7 @@ get_ivf_graph_param(const std::string& graph_param_string) {
 static JsonType
 serialize_ivf_graph_param(const GraphInterfaceParamPtr& graph_param) {
     auto graph_json = graph_param->ToJson();
-    graph_json[GRAPH_STORAGE_TYPE_KEY].SetString(GRAPH_STORAGE_TYPE_VALUE_FLAT);
+    WriteGraphStorageType(graph_json, GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT);
     return graph_json;
 }
 

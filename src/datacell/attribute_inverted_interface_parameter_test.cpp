@@ -15,6 +15,7 @@
 
 #include "attribute_inverted_interface_parameter.h"
 
+#include "extra_info_datacell_parameter.h"
 #include "parameter_test.h"
 #include "unittest.h"
 
@@ -60,4 +61,14 @@ TEST_CASE("AttributeInvertedInterfaceParameter CheckCompatibility Test",
     auto other_param = std::make_shared<AttributeInvertedInterfaceParameter>();
     other_param->FromJson(other_json);
     REQUIRE(param->CheckCompatibility(other_param) == false);
+}
+
+TEST_CASE("DataCell metadata parameters reject misspelled keys", "[ut][DataCellParameter]") {
+    AttributeInvertedInterfaceParameter attribute;
+    REQUIRE_THROWS(attribute.FromJson(JsonType::Parse(R"({"has_bukets":true})")));
+    ExtraInfoDataCellParameter extra_info;
+    REQUIRE_THROWS(extra_info.FromJson(
+        JsonType::Parse(R"({"io_params":{"type":"memory_io"},"io_param":{}})")));
+    extra_info.FromJson(JsonType::Parse(R"({"io_params":{"type":"memory_io"}})"));
+    ParameterTest::TestToJson(std::make_shared<ExtraInfoDataCellParameter>(extra_info));
 }

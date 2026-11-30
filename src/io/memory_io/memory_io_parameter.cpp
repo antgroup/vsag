@@ -33,9 +33,6 @@ MemoryIOParameter::FromJson(const JsonType& json) {
 
 JsonType
 MemoryIOParameter::ToJson() const {
-    JsonType json;
-    json[TYPE_KEY].SetString(IO_TYPE_VALUE_MEMORY_IO);
-    AppendCommonConfig(json);
-    return json;
+    return CommonConfigToJson();
 }
 }  // namespace vsag

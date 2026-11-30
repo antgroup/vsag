@@ -237,3 +237,11 @@ TEST_CASE("RaBitQ fast encode parameters", "[ut][RaBitQuantizerParameter]") {
         REQUIRE_THROWS(param->FromString(R"({"type":"rabitq","fast_encode_rabitq":"true"})"));
     }
 }
+
+TEST_CASE("RaBitQ rejects unknown keys while retaining legacy envelopes", "[ut][RaBitQParameter]") {
+    RaBitQuantizerParameter param;
+    REQUIRE_NOTHROW(param.FromString(
+        R"({"type":"rabitq","tq_chain":"mrle, rabitq","mrle_dim":127,"rabitq_use_fht":true})"));
+    REQUIRE_FALSE(param.use_fht_);
+    REQUIRE_THROWS(param.FromString(R"({"type":"rabitq","rabitq_bits_per_dim_bsae":4})"));
+}

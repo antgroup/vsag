@@ -25,6 +25,18 @@ class LazyHGraphParameter : public InnerIndexParameter {
 public:
     LazyHGraphParameter() = default;
 
+    static uint64_t
+    ReadTransitionThreshold(const JsonType& json);
+
+    static JsonType
+    BuildConfig(uint64_t threshold,
+                const ParamPtr& flat,
+                const ParamPtr& graph,
+                JsonType json = {});
+
+    static const char* const kGraphKey;
+    static const char* const kFlatKey;
+
     void
     FromJson(const JsonType& json) override;
 
@@ -35,9 +47,12 @@ public:
     CheckCompatibility(const ParamPtr& other) const override;
 
 public:
-    uint64_t transition_threshold{1000};
+    uint64_t transition_threshold{kDefaultTransitionThreshold};
     BruteForceParameterPtr flat_param{nullptr};
     HGraphParameterPtr graph_param{nullptr};
+
+private:
+    static constexpr uint64_t kDefaultTransitionThreshold = 1000;
 };
 
 }  // namespace vsag

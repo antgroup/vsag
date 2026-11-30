@@ -40,7 +40,46 @@ public:
 protected:
     explicit QuantizerParameter(std::string name);
 
+    void
+    WriteType(JsonType& json) const;
+
+    // Opt in only where legacy envelopes already accept these inactive codec keys.
+    void
+    ValidateWithLegacyEnvelope(const JsonType& json,
+                               std::initializer_list<const char*> allowed_keys) const;
+
     std::string name_{};
+};
+
+// Quantizers whose configuration consists solely of their registered type.
+class TypeOnlyQuantizerParameter : public QuantizerParameter {
+public:
+    void
+    FromJson(const JsonType& json) override;
+
+    JsonType
+    ToJson() const override;
+
+protected:
+    using QuantizerParameter::QuantizerParameter;
+};
+
+// Raw quantizers that retain original values for cosine distance share this option.
+class MoldQuantizerParameter : public QuantizerParameter {
+public:
+    bool hold_molds{false};
+
+    static void
+    WriteHoldMolds(JsonType& json, bool hold_molds);
+
+    void
+    FromJson(const JsonType& json) override;
+
+    JsonType
+    ToJson() const override;
+
+protected:
+    using QuantizerParameter::QuantizerParameter;
 };
 
 }  // namespace vsag

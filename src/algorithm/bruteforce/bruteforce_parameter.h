@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #pragma once
+#include "algorithm/index_resize_parameter.h"
 #include "algorithm/index_search_parameter.h"
 #include "algorithm/inner_index_parameter.h"
 #include "typing.h"
@@ -21,7 +22,7 @@
 #include "vsag/constants.h"
 namespace vsag {
 DEFINE_POINTER2(FlattenDataCellParam, FlattenDataCellParameter);
-class BruteForceParameter : public InnerIndexParameter {
+class BruteForceParameter : public InnerIndexParameter, public IndexResizeParameter {
 public:
     explicit BruteForceParameter();
 
@@ -36,7 +37,6 @@ public:
 
 public:
     FlattenInterfaceParamPtr base_codes_param{nullptr};
-    uint64_t resize_increase_count_bit{DEFAULT_RESIZE_INCREASE_COUNT_BIT};
 };
 
 DEFINE_POINTER(BruteForceParameter);
@@ -50,25 +50,26 @@ public:
         }
         auto params = JsonType::Parse(json_string);
         BruteForceSearchParameters obj;
+        // Keep the legacy precedence and allow caller metadata in reused requests.
+        const auto read_options = [&](const JsonType& options) {
+            obj.IndexSearchParameter::FromJson(options);
+            if (options.Contains(HGRAPH_USE_EXTRA_INFO_FILTER)) {
+                obj.use_extra_info_filter = options[HGRAPH_USE_EXTRA_INFO_FILTER].GetBool();
+            }
+        };
         if (params.Contains(INDEX_TYPE_HGRAPH)) {
-            obj.IndexSearchParameter::FromJson(params[INDEX_TYPE_HGRAPH]);
-            if (params[INDEX_TYPE_HGRAPH].Contains(HGRAPH_USE_EXTRA_INFO_FILTER)) {
-                obj.use_extra_info_filter =
-                    params[INDEX_TYPE_HGRAPH][HGRAPH_USE_EXTRA_INFO_FILTER].GetBool();
-            }
-            return obj;
-        }
-        if (params.Contains(INDEX_TYPE_BRUTE_FORCE)) {
-            obj.IndexSearchParameter::FromJson(params[INDEX_TYPE_BRUTE_FORCE]);
-            if (params[INDEX_TYPE_BRUTE_FORCE].Contains(HGRAPH_USE_EXTRA_INFO_FILTER)) {
-                obj.use_extra_info_filter =
-                    params[INDEX_TYPE_BRUTE_FORCE][HGRAPH_USE_EXTRA_INFO_FILTER].GetBool();
-            }
-            return obj;
-        }
-        obj.IndexSearchParameter::FromJson(params);
-        if (params.Contains(HGRAPH_USE_EXTRA_INFO_FILTER)) {
-            obj.use_extra_info_filter = params[HGRAPH_USE_EXTRA_INFO_FILTER].GetBool();
+            read_options(params[INDEX_TYPE_HGRAPH]);
+        } else if (params.Contains(INDEX_TYPE_BRUTE_FORCE)) {
+            const auto options = params[INDEX_TYPE_BRUTE_FORCE];
+            RejectUnknownParameterKeys(
+                options,
+                [](std::string_view key) {
+                    return IsCommonSearchKey(key) || key == HGRAPH_USE_EXTRA_INFO_FILTER;
+                },
+                INDEX_TYPE_BRUTE_FORCE);
+            read_options(options);
+        } else {
+            read_options(params);
         }
         return obj;
     }

@@ -30,6 +30,32 @@ TEST_CASE("FP32 Quantizer Parameter ToJson Test", "[ut][FP32QuantizerParameter]"
     ParameterTest::TestToJson(param);
 }
 
+TEST_CASE("Mold quantizers retain explicit hold_molds on round trip",
+          "[ut][FP32QuantizerParameter][INT8QuantizerParameter]") {
+    for (const auto* type : {"fp32", "int8"}) {
+        CAPTURE(type);
+        auto input = JsonType::Parse(R"({"hold_molds":true})");
+        input["type"].SetString(type);
+        auto original = std::dynamic_pointer_cast<MoldQuantizerParameter>(
+            QuantizerParameter::GetQuantizerParameterByJson(input));
+        REQUIRE(original != nullptr);
+        REQUIRE(original->hold_molds);
+        // Omitting the option on an existing object does not overwrite its state.
+        original->FromJson(JsonType::Parse("{}"));
+        REQUIRE(original->hold_molds);
+        for (bool hold_molds : {true, false}) {
+            CAPTURE(hold_molds);
+            original->hold_molds = hold_molds;
+            auto restored = std::dynamic_pointer_cast<MoldQuantizerParameter>(
+                QuantizerParameter::GetQuantizerParameterByJson(original->ToJson()));
+            REQUIRE(restored != nullptr);
+            REQUIRE(restored->GetTypeName() == type);
+            REQUIRE(restored->hold_molds == hold_molds);
+            REQUIRE(restored->ToJson()["hold_molds"].GetBool() == hold_molds);
+        }
+    }
+}
+
 namespace {
 class CompatibilityTestParameter : public Parameter {
 public:

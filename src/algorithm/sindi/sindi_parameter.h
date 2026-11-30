@@ -21,31 +21,21 @@
 #include "algorithm/index_search_parameter.h"
 #include "algorithm/inner_index_parameter.h"
 #include "index_common_param.h"
+#include "sindi_shared_parameter.h"
 #include "utils/pointer_define.h"
 
 namespace vsag {
 
 DEFINE_POINTER(SINDIParameter);
 
-enum class SparseValueQuantizationType {
-    FP32,
-    SQ8,
-    FP16,
-};
-
-static constexpr const char* SPARSE_RERANK_TYPE = "rerank_type";
-static constexpr const char* SPARSE_RERANK_TYPE_FP32 = "fp32";
-static constexpr const char* SPARSE_RERANK_TYPE_FP16 = "fp16";
-static constexpr const char* SPARSE_RERANK_TYPE_DMQ8 = "dmq8";
-
-static constexpr const char* SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD = "dmq_shared_codebook_threshold";
-static constexpr uint32_t DEFAULT_SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD = 1024;
-
 std::string
 SparseValueQuantizationTypeToString(SparseValueQuantizationType type);
 
-class SINDIParameter : public InnerIndexParameter {
+class SINDIParameter : public InnerIndexParameter, public SparseIndexBuildParameters {
 public:
+    static bool
+    IsExternalBuildKey(std::string_view key);
+
     void
     FromJson(const JsonType& json) override;
 
@@ -59,35 +49,17 @@ public:
 
 public:
     // index
-    uint32_t term_id_limit{0};
-
-    uint32_t window_size{0};
-
-    float doc_prune_ratio{0};
-
-    float term_prune_ratio{0};
-
-    uint64_t term_retain_threshold{0};
 
     bool use_reorder{false};
-
-    SparseValueQuantizationType sparse_value_quant_type{SparseValueQuantizationType::FP32};
-
-    bool remap_term_ids{false};
-
-    std::string rerank_type{SPARSE_RERANK_TYPE_FP32};
-
-    uint32_t dmq_shared_codebook_threshold{DEFAULT_SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD};
-
-    bool immutable{false};
 
     // temporal parameter
     bool deserialize_without_footer{false};
     bool deserialize_without_buffer{false};
-    uint32_t avg_doc_term_length{100};
 };
 
-class SINDISearchParameter : public Parameter, public IndexSearchParameter {
+class SINDISearchParameter : public Parameter,
+                             public IndexSearchParameter,
+                             public SparseSearchParameters {
 public:
     void
     FromJson(const JsonType& json) override;
@@ -99,17 +71,12 @@ public:
 
 public:
     // search
-    uint32_t n_candidate{0};
     uint32_t window_parallelism{1};
     static constexpr double DEFAULT_PARALLEL_N_CANDIDATE_RATIO = 2.0;
     double parallel_n_candidate_ratio{DEFAULT_PARALLEL_N_CANDIDATE_RATIO};
     bool profile_cpu{false};
-    uint64_t filter_callback_limit{0};
 
     // data cell
-    float query_prune_ratio{0};
-    float term_prune_ratio{0};
-    uint64_t term_retain_threshold{0};
 };
 
 }  // namespace vsag

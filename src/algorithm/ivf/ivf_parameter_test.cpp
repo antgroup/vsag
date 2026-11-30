@@ -1118,3 +1118,36 @@ TEST_CASE("IVF e_means training parameters", "[ut][IVFParameter]") {
         })")));
     }
 }
+
+TEST_CASE("IVF search budget preserves legacy fallback", "[ut][IVFParameter]") {
+    const auto parse = [](const char* json) { return vsag::IVFSearchParameters::FromJson(json); };
+    CHECK(parse(R"({"ivf":{"scan_buckets_count":1}})").ef_search == 100);
+    CHECK(parse(R"({"ivf":{"scan_buckets_count":1,"ef_search":0}})").ef_search == 100);
+    CHECK(parse(R"({"ivf":{"scan_buckets_count":1,"ef_search":-1}})").ef_search == 100);
+    CHECK(parse(R"({"ivf":{"scan_buckets_count":1,"ef_search":23}})").ef_search == 23);
+}
+
+TEST_CASE("IVF search rejects misspelled tuning keys", "[ut][IVFParameter]") {
+    REQUIRE_THROWS(
+        vsag::IVFSearchParameters::FromJson(R"({"ivf":{"scan_buckets_count":4,"ef_seach":23}})"));
+    const auto parsed = vsag::IVFSearchParameters::FromJson(
+        R"({"ivf":{"scan_buckets_count":4,"ef_search":23,"parallelism":2},"threshold":0.5})");
+    REQUIRE(parsed.ef_search == 23);
+    REQUIRE(parsed.parallel_search_thread_count == 2);
+}
+
+TEST_CASE("IVF partition GNO-IMI envelope survives a round trip", "[ut][IVFParameter]") {
+    vsag::IVFPartitionStrategyParameters original;
+    original.FromString(R"({
+        "ivf_train_type":"kmeans", "partition_strategy_type":"gno_imi",
+        "gno_imi":{"first_order_buckets_count":7,"second_order_buckets_count":13}
+    })");
+    const auto serialized = original.ToJson();
+    REQUIRE(serialized.Contains("gno_imi"));
+    vsag::IVFPartitionStrategyParameters restored;
+    restored.FromJson(serialized);
+    REQUIRE(restored.gnoimi_param != nullptr);
+    REQUIRE(restored.gnoimi_param->first_order_buckets_count == 7);
+    REQUIRE(restored.gnoimi_param->second_order_buckets_count == 13);
+    REQUIRE(restored.ToJson().Dump() == serialized.Dump());
+}

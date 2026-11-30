@@ -19,21 +19,6 @@
 
 namespace vsag {
 FP32QuantizerParameter::FP32QuantizerParameter()
-    : QuantizerParameter(QUANTIZATION_TYPE_VALUE_FP32) {
-}
-
-void
-FP32QuantizerParameter::FromJson(const JsonType& json) {
-    if (json.Contains(HOLD_MOLDS)) {
-        hold_molds = json[HOLD_MOLDS].GetBool();
-    }
-}
-
-JsonType
-FP32QuantizerParameter::ToJson() const {
-    JsonType json;
-    json[TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_FP32);
-    json[HOLD_MOLDS].SetBool(hold_molds);
-    return json;
+    : MoldQuantizerParameter(QUANTIZATION_TYPE_VALUE_FP32) {
 }
 }  // namespace vsag

@@ -27,9 +27,11 @@
 #include <optional>
 #include <tuple>
 
+#include "algorithm/quantizer_parameter_mapping.h"
 #include "attr/argparse.h"
 #include "attr/executor/executor.h"
 #include "datacell/attribute_inverted_interface.h"
+#include "datacell/datacell_storage_parameters.h"
 #include "datacell/flatten_datacell.h"
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/flatten_interface.h"
@@ -52,8 +54,6 @@
 namespace vsag {
 
 namespace {
-
-constexpr const char* WARP_MODE_MARKER = "_warp_mode";
 
 void
 require_string_member(const JsonType& json, const std::string& key) {
@@ -1276,8 +1276,8 @@ build_default_brute_force_param(const JsonType& external_param, bool warp) {
         json[EXTRA_INFO_KEY][IO_PARAMS_KEY].SetJson(
             IOParameter::CreateDefault(IO_TYPE_VALUE_BLOCK_MEMORY_IO)->ToJson());
     }
-    json[BUILD_THREAD_COUNT_KEY].SetInt(1);
-    json[USE_ATTRIBUTE_FILTER_KEY].SetBool(false);
+    InnerIndexParameter::WriteDefaultBuildThreads(json);
+    InnerIndexParameter::WriteDefaultAttributeFilterOption(json);
     json[ATTR_PARAMS_KEY][ATTR_HAS_BUCKETS_KEY].SetBool(true);
     return json;
 }
@@ -1285,80 +1285,44 @@ build_default_brute_force_param(const JsonType& external_param, bool warp) {
 ParamPtr
 BruteForce::CheckAndMappingExternalParam(const JsonType& external_param,
                                          const IndexCommonParam& common_param) {
-    // Detect if this is a WARP (multi-vector) index request
-    bool is_warp = external_param.Contains(WARP_MODE_MARKER);
-
-    if (is_warp) {
-        // Remove the marker key before mapping (it would cause "invalid config param" error)
-        JsonType warp_external_param = external_param;
-        warp_external_param.Erase(WARP_MODE_MARKER);
-
-        if (common_param.data_type_ == DataTypes::DATA_TYPE_INT8) {
-            throw VsagException(ErrorType::INVALID_ARGUMENT,
-                                fmt::format("WARP not support {} datatype", DATATYPE_INT8));
-        }
-
-        auto inner_json = build_default_brute_force_param(warp_external_param, true);
-        for (const auto& [key, value] : warp_external_param.GetInnerJson()->items()) {
-            (void)value;
-            auto field = warp_external_param[key];
-            if (key == RESIZE_INCREASE_COUNT_BIT) {
-                inner_json[RESIZE_INCREASE_COUNT_BIT].SetJson(field);
-            } else if (key == BRUTE_FORCE_BASE_QUANTIZATION_TYPE) {
-                inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(field);
-            } else if (key == BRUTE_FORCE_BASE_IO_TYPE) {
-                inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(field);
-            } else if (key == BRUTE_FORCE_BASE_FILE_PATH) {
-                inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(field);
-            } else {
-                throw VsagException(ErrorType::INVALID_ARGUMENT,
-                                    fmt::format("invalid config param: {}", key));
-            }
-        }
-
-        auto brute_force_parameter = std::make_shared<BruteForceParameter>();
-        brute_force_parameter->FromJson(inner_json);
-        return brute_force_parameter;
-    }
-
+    const bool is_warp = external_param.Contains(WARP_MODE_MARKER);
     if (common_param.data_type_ == DataTypes::DATA_TYPE_INT8) {
-        throw VsagException(ErrorType::INVALID_ARGUMENT,
-                            fmt::format("BruteForce not support {} datatype", DATATYPE_INT8));
+        throw VsagException(
+            ErrorType::INVALID_ARGUMENT,
+            fmt::format(
+                "{} not support {} datatype", is_warp ? "WARP" : "BruteForce", DATATYPE_INT8));
     }
 
-    auto inner_json = build_default_brute_force_param(external_param, false);
+    auto inner_json = build_default_brute_force_param(external_param, is_warp);
     for (const auto& [key, value] : external_param.GetInnerJson()->items()) {
         (void)value;
+        if (is_warp && key == WARP_MODE_MARKER) {
+            continue;
+        }
         auto field = external_param[key];
-        if (key == RESIZE_INCREASE_COUNT_BIT) {
-            inner_json[RESIZE_INCREASE_COUNT_BIT].SetJson(field);
-        } else if (key == BRUTE_FORCE_BASE_QUANTIZATION_TYPE) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(field);
-        } else if (key == BRUTE_FORCE_BASE_IO_TYPE) {
-            inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(field);
-        } else if (key == BRUTE_FORCE_BASE_PQ_DIM) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][PRODUCT_QUANTIZATION_DIM_KEY]
-                .SetJson(field);
-        } else if (key == BRUTE_FORCE_BASE_FILE_PATH) {
-            inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(field);
-        } else if (key == BRUTE_FORCE_PRECISE_QUANTIZATION_TYPE) {
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(field);
-        } else if (key == BRUTE_FORCE_PRECISE_IO_TYPE) {
-            inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(field);
-        } else if (key == BRUTE_FORCE_PRECISE_FILE_PATH) {
-            inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(field);
-        } else if (key == BRUTE_FORCE_THREAD_COUNT) {
-            inner_json[BUILD_THREAD_COUNT_KEY].SetJson(field);
+        if (IndexResizeParameter::MapExternalResizeOption(key, field, inner_json)) {
+            continue;
+        } else if (DataCellStorageParameters::MapExternalStorageOption(
+                       key,
+                       field,
+                       inner_json,
+                       BASE_CODES_KEY,
+                       is_warp ? DataCellStorageParameters::StorageRoutes::BaseOnly
+                               : DataCellStorageParameters::StorageRoutes::BaseAndPrecise)) {
+            continue;
+        } else if (is_warp) {
+            throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                fmt::format("invalid config param: {}", key));
+        } else if (MapProductQuantizerDimension(key, field, inner_json, BASE_CODES_KEY)) {
+            continue;
         } else if (key == STORE_RAW_VECTOR) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY].SetJson(ApplyHoldMoldsToQuantizer(
-                inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY], field.GetBool()));
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY].SetJson(
-                ApplyHoldMoldsToQuantizer(inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY],
-                                          field.GetBool()));
-        } else if (key == USE_ATTRIBUTE_FILTER) {
-            inner_json[USE_ATTRIBUTE_FILTER_KEY].SetJson(field);
-        } else if (key == BRUTE_FORCE_USE_RESIDUAL) {
-            inner_json[USE_REORDER_KEY].SetJson(field);
+            ApplyHoldMoldsToIndexCodes(inner_json, field.GetBool());
+        } else if (InnerIndexParameter::MapExternalBuildOption(
+                       InnerIndexParameter::BuildOptionProfile::BruteForce,
+                       key,
+                       field,
+                       inner_json)) {
+            continue;
         } else {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 fmt::format("invalid config param: {}", key));

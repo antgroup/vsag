@@ -21,33 +21,35 @@
 
 namespace vsag {
 
-UringIOParameter::UringIOParameter() : IOParameter(IO_TYPE_VALUE_URING_IO) {
+UringIOParameter::UringIOParameter() : FileIOParameter(IO_TYPE_VALUE_URING_IO) {
 }
 
 UringIOParameter::UringIOParameter(const vsag::JsonType& json)
-    : IOParameter(IO_TYPE_VALUE_URING_IO) {
+    : FileIOParameter(IO_TYPE_VALUE_URING_IO) {
     this->FromJson(json);  // NOLINT(clang-analyzer-optin.cplusplus.VirtualCall)
 }
 
 void
 UringIOParameter::FromJson(const vsag::JsonType& json) {
     this->direct_read_ = false;
-    CHECK_ARGUMENT(json.Contains(IO_FILE_PATH_KEY), "missing file_path parameter for uring_io");
-    CHECK_ARGUMENT(json[IO_FILE_PATH_KEY].IsString(), "file_path must be a string");
-    this->path_ = json[IO_FILE_PATH_KEY].GetString();
-    if (json.Contains(IO_DIRECT_READ_KEY)) {
-        CHECK_ARGUMENT(json[IO_DIRECT_READ_KEY].IsBool(), "direct_read must be a boolean");
-        this->direct_read_ = json[IO_DIRECT_READ_KEY].GetBool();
+    ReadFilePath(json, "missing file_path parameter for uring_io", true);
+    this->direct_read_ = ReadDirectReadOption(json);
+}
+
+bool
+UringIOParameter::ReadDirectReadOption(const JsonType& json) {
+    if (not json.Contains(IO_DIRECT_READ_KEY)) {
+        return false;
     }
+    const auto value = json[IO_DIRECT_READ_KEY];
+    CHECK_ARGUMENT(value.IsBool(), "direct_read must be a boolean");
+    return value.GetBool();
 }
 
 JsonType
 UringIOParameter::ToJson() const {
-    JsonType json;
-    json[TYPE_KEY].SetString(IO_TYPE_VALUE_URING_IO);
-    json[IO_FILE_PATH_KEY].SetString(this->path_);
+    auto json = FileConfigToJson();
     json[IO_DIRECT_READ_KEY].SetBool(this->direct_read_);
-    AppendCommonConfig(json);
     return json;
 }
 }  // namespace vsag

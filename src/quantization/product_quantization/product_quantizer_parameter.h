@@ -15,11 +15,11 @@
 
 #pragma once
 
-#include "quantization/quantizer_parameter.h"
+#include "product_quantizer_common_parameter.h"
 #include "utils/pointer_define.h"
 namespace vsag {
 DEFINE_POINTER2(ProductQuantizerParam, ProductQuantizerParameter);
-class ProductQuantizerParameter : public QuantizerParameter {
+class ProductQuantizerParameter : public ProductQuantizerCommonParameter {
 public:
     ProductQuantizerParameter();
 
@@ -35,7 +35,6 @@ public:
     CheckCompatibility(const vsag::ParamPtr& other) const override;
 
 public:
-    int64_t pq_dim_{1};
     int64_t pq_bits_{8};
 };
 }  // namespace vsag

@@ -170,12 +170,16 @@ IVF::KnnSearch(const DatasetPtr& query,
     req.query_ = query;
     req.topk_ = k;
     req.params_str_ = parameters;
-    req.threshold_ = ParseSearchThreshold(parameters);
     if (filter != nullptr) {
         req.enable_filter_ = true;
         req.filter_ = filter;
     }
-    return this->SearchWithRequest(req);
+    if (parameters.empty()) {
+        return SearchWithRequest(req);
+    }
+    const auto parsed_params = JsonType::Parse(parameters);
+    req.threshold_ = ReadSearchThreshold(parsed_params);
+    return execute_search_request(req, &parsed_params);
 }
 
 DatasetPtr
@@ -198,10 +202,8 @@ IVF::RangeSearch(const DatasetPtr& query,
 }
 
 InnerSearchParam
-IVF::create_search_param(const std::string& parameters, const FilterPtr& filter) const {
+IVF::create_search_param(const IVFSearchParameters& search_param) const {
     InnerSearchParam param;
-    param.is_inner_id_allowed = this->create_search_filter(filter);
-    auto search_param = IVFSearchParameters::FromJson(parameters);
     if (search_param.disable_bucket_scan) {
         param.scan_bucket_size = static_cast<BucketIdType>(search_param.scan_buckets_count);
     } else {
@@ -737,6 +739,11 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
 
 DatasetPtr
 IVF::SearchWithRequest(const SearchRequest& request) const {
+    return execute_search_request(request, nullptr);
+}
+
+DatasetPtr
+IVF::execute_search_request(const SearchRequest& request, const JsonType* parsed_params) const {
     auto* profile = request.profile_.get();
     if (profile != nullptr) {
         CHECK_ARGUMENT(profile->Begin(),
@@ -746,7 +753,7 @@ IVF::SearchWithRequest(const SearchRequest& request) const {
     auto execute = [&]() -> DatasetPtr {
         if (common_param_.data_type_ == DataTypes::DATA_TYPE_FLOAT or request.query_ == nullptr or
             request.query_->GetNumElements() != 1) {
-            return search_float_request(request, common_param_.data_type_);
+            return search_float_request(request, common_param_.data_type_, parsed_params);
         }
         CHECK_ARGUMENT(request.query_->GetDim() == dim_,
                        "query dimension must match index dimension");
@@ -758,7 +765,7 @@ IVF::SearchWithRequest(const SearchRequest& request) const {
                                    ->Dim(request.query_->GetDim())
                                    ->Float32Vectors(input.Rows(0, 1, row))
                                    ->Owner(false);
-        return search_float_request(float_request, DataTypes::DATA_TYPE_FLOAT);
+        return search_float_request(float_request, DataTypes::DATA_TYPE_FLOAT, parsed_params);
     };
     auto result = execute();
     if (profile != nullptr) {
@@ -768,9 +775,11 @@ IVF::SearchWithRequest(const SearchRequest& request) const {
 }
 
 DatasetPtr
-IVF::search_float_request(const SearchRequest& request, DataTypes query_type) const {
+IVF::search_float_request(const SearchRequest& request,
+                          DataTypes query_type,
+                          const JsonType* parsed_params) const {
     SearchStatistics stats;
-    auto result = this->search_with_request(request, stats, query_type);
+    auto result = this->search_with_request(request, stats, query_type, parsed_params);
     // Only the public boundary serializes statistics, including all early-return paths.
     result->Statistics(stats.Dump());
     return result;
@@ -779,7 +788,9 @@ IVF::search_float_request(const SearchRequest& request, DataTypes query_type) co
 DatasetPtr
 IVF::search_with_request(const SearchRequest& request,
                          SearchStatistics& stats,
-                         DataTypes query_type) const {
+                         DataTypes query_type,
+                         const JsonType* parsed_params,
+                         const IVFSearchParameters* child_options) const {
     auto* profile = request.profile_.get();
     if (profile != nullptr) {
         CHECK_ARGUMENT(request.distance_batch_func_ != nullptr,
@@ -793,7 +804,13 @@ IVF::search_with_request(const SearchRequest& request,
     bool is_range = (request.mode_ == SearchMode::RANGE_SEARCH);
 
     const auto filter = request.enable_filter_ ? request.filter_ : nullptr;
-    auto param = this->create_search_param(request.params_str_, filter);
+    auto allowed = this->create_search_filter(filter);
+    const auto options = child_options != nullptr ? *child_options
+                         : parsed_params != nullptr
+                             ? IVFSearchParameters::FromParsedJson(*parsed_params)
+                             : IVFSearchParameters::FromJson(request.params_str_);
+    auto param = this->create_search_param(options);
+    param.is_inner_id_allowed = std::move(allowed);
     const bool use_custom_distance = request.distance_batch_func_ != nullptr;
     if (use_custom_distance) {
         CHECK_ARGUMENT(request.distance_batch_size_ > 0,
@@ -889,6 +906,9 @@ IVF::search_with_request(const SearchRequest& request,
         if (not request.bucket_ids_.empty()) {
             base_request.bucket_ids_.clear();
         }
+        // Force serial work within each child; outer batch parallelism is unchanged.
+        auto serial_options = options;
+        serial_options.parallel_search_thread_count = 1;
         auto search_func = [&](int64_t query_idx) -> void {
             Vector<float> row(allocator_);
             auto one_query = Dataset::Make();
@@ -902,15 +922,10 @@ IVF::search_with_request(const SearchRequest& request,
             if (not request.bucket_ids_.empty()) {
                 one_request.bucket_ids_ = {request.bucket_ids_[query_idx]};
             }
-            JsonType json = JsonType::Parse(base_request.params_str_);
-            if (json.Contains("ivf")) {
-                json["ivf"]["parallelism"].SetInt64(1);
-            }
-            one_request.params_str_ = json.Dump();
             // Keep each child isolated until its workers finish, then reduce without JSON.
             SearchStatistics one_stats;
-            auto one_result =
-                this->search_with_request(one_request, one_stats, DataTypes::DATA_TYPE_FLOAT);
+            auto one_result = this->search_with_request(
+                one_request, one_stats, DataTypes::DATA_TYPE_FLOAT, nullptr, &serial_options);
             // Relaxed reads are safe after child workers finish; atomic destination updates
             // allow sibling reductions to overlap. Preserve legacy wrapping and 64-bit saturation.
             auto add_legacy_counter = [&](const std::atomic<uint32_t>& child_counter,

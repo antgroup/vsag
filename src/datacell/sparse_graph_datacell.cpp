@@ -27,7 +27,7 @@ SparseGraphDataCell::SparseGraphDataCell(const SparseGraphDatacellParamPtr& grap
     : allocator_(allocator),
       neighbors_(allocator),
       node_version_(allocator),
-      is_support_delete_(graph_param->support_delete_) {
+      is_support_delete_(graph_param->support_remove_) {
     this->maximum_degree_ = graph_param->max_degree_;
     this->remove_flag_bit_ = graph_param->remove_flag_bit_;
     this->id_bit_ = sizeof(InnerIdType) * 8 - this->remove_flag_bit_;

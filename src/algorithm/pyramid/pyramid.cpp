@@ -26,7 +26,9 @@
 #include <numeric>
 #include <unordered_set>
 
+#include "algorithm/graph_parameter_mapping.h"
 #include "algorithm/inner_index_interface.h"
+#include "algorithm/quantizer_parameter_mapping.h"
 #include "analyzer/analyzer.h"
 #include "analyzer/pyramid_analyzer.h"
 #include "datacell/compressed_graph_datacell_parameter.h"
@@ -39,6 +41,7 @@
 #include "impl/graph_build_helper.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/odescent/odescent_graph_builder.h"
+#include "impl/odescent/odescent_graph_parameter.h"
 #include "impl/pipnn/pipnn_graph_builder.h"
 #include "impl/pruning_strategy.h"
 #include "impl/reasoning/reasoning_context.h"
@@ -180,9 +183,8 @@ Pyramid::create_knn_search_param(const PyramidSearchParameters& parsed_param,
     search_param.enable_reorder = use_reorder_;
     search_param.search_mode = KNN_SEARCH;
     search_param.parallel_search_thread_count = parsed_param.parallel_search_thread_count;
-    search_param.enable_rabitq_one_bit_search = parsed_param.has_rabitq_one_bit_search
-                                                    ? parsed_param.rabitq_one_bit_search
-                                                    : default_rabitq_one_bit_search_;
+    search_param.enable_rabitq_one_bit_search =
+        parsed_param.ResolveRaBitQOneBitSearch(default_rabitq_one_bit_search_);
 
     // Keep the same contract as HGraph: a useful hop cap must exceed ef_search.
     if (static_cast<uint64_t>(parsed_param.hops_limit) <= parsed_param.ef_search) {
@@ -234,7 +236,7 @@ Pyramid::make_root_graph_param(const GraphInterfaceParamPtr& child_graph_param,
     }
     auto root = std::make_shared<GraphDataCellParameter>();
     root->max_degree_ = child->max_degree_;
-    root->support_remove_ = child->support_delete_;
+    root->support_remove_ = child->support_remove_;
     root->remove_flag_bit_ = child->remove_flag_bit_;
     root->support_duplicate_ = child->support_duplicate_;
     root->use_reverse_edges_ = child->use_reverse_edges_;
@@ -961,8 +963,9 @@ Pyramid::KnnSearch(const DatasetPtr& query,
     SearchStatistics stats;
     QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
 
-    const auto threshold = ParseSearchThreshold(parameters);
-    auto parsed_param = PyramidSearchParameters::FromJson(parameters);
+    const auto params = JsonType::Parse(parameters);
+    const auto threshold = ReadSearchThreshold(params);
+    auto parsed_param = PyramidSearchParameters::FromParsedJson(params);
     ctx.rabitq_error_rate = parsed_param.rabitq_error_rate;
     auto search_param = this->create_knn_search_param(parsed_param, k, filter, threshold);
     const auto reorder_candidate_limit =
@@ -1026,9 +1029,8 @@ Pyramid::RangeSearch(const DatasetPtr& query,
     search_param.radius = radius * RADIUS_EPSILON;
     search_param.search_mode = RANGE_SEARCH;
     search_param.parallel_search_thread_count = parsed_param.parallel_search_thread_count;
-    search_param.enable_rabitq_one_bit_search = parsed_param.has_rabitq_one_bit_search
-                                                    ? parsed_param.rabitq_one_bit_search
-                                                    : default_rabitq_one_bit_search_;
+    search_param.enable_rabitq_one_bit_search =
+        parsed_param.ResolveRaBitQOneBitSearch(default_rabitq_one_bit_search_);
     search_param.topk = limited_size == -1 ? std::numeric_limits<int64_t>::max() : limited_size;
 
     if (parsed_param.enable_time_record) {
@@ -1122,9 +1124,8 @@ Pyramid::SearchWithRequest(const SearchRequest& request) const {
         search_param.search_mode = RANGE_SEARCH;
         search_param.enable_reorder = use_reorder_;
         search_param.parallel_search_thread_count = parsed_param.parallel_search_thread_count;
-        search_param.enable_rabitq_one_bit_search = parsed_param.has_rabitq_one_bit_search
-                                                        ? parsed_param.rabitq_one_bit_search
-                                                        : default_rabitq_one_bit_search_;
+        search_param.enable_rabitq_one_bit_search =
+            parsed_param.ResolveRaBitQOneBitSearch(default_rabitq_one_bit_search_);
         search_param.topk = request.limited_size_ == -1 ? std::numeric_limits<int64_t>::max()
                                                         : request.limited_size_;
         if (this->support_duplicate_) {
@@ -2231,53 +2232,26 @@ build_default_pyramid_param(const JsonType& external_param) {
     const auto tq_chain = external_param.Contains(INDEX_TQ_CHAIN)
                               ? external_param[INDEX_TQ_CHAIN].GetString()
                               : std::string();
-    auto build_flatten = [](const std::string& quantization_type,
-                            const std::string& io_type,
-                            const std::string& chain,
-                            bool hold_molds) {
-        auto parameter = FlattenDataCellParameter::CreateDefault(
-            quantization_type == QUANTIZATION_TYPE_VALUE_TQ ? QUANTIZATION_TYPE_VALUE_FP32
-                                                            : quantization_type,
-            io_type,
-            hold_molds);
-        if (quantization_type == QUANTIZATION_TYPE_VALUE_TQ) {
-            parameter->quantizer_parameter = TransformQuantizerParameter::CreateDefault(chain);
-        }
-        auto json = parameter->ToJson();
-        json[QUANTIZATION_PARAMS_KEY].SetJson(
-            ApplyHoldMoldsToQuantizer(json[QUANTIZATION_PARAMS_KEY], hold_molds));
-        return json;
-    };
-
     JsonType json;
     json[TYPE_KEY].SetString(INDEX_TYPE_PYRAMID);
-    json[USE_REORDER_KEY].SetBool(false);
+    InnerIndexParameter::WriteDefaultReorderOption(json);
     json[GRAPH_KEY][IO_PARAMS_KEY].SetJson(
         IOParameter::CreateDefault(IO_TYPE_VALUE_BLOCK_MEMORY_IO)->ToJson());
-    json[GRAPH_KEY][GRAPH_TYPE_KEY].SetString(GRAPH_TYPE_VALUE_NSW);
-    json[GRAPH_KEY][GRAPH_STORAGE_TYPE_KEY].SetString(GRAPH_STORAGE_TYPE_VALUE_FLAT);
-    json[GRAPH_KEY][ODESCENT_PARAMETER_BUILD_BLOCK_SIZE].SetInt(10000);
-    json[GRAPH_KEY][ODESCENT_PARAMETER_MIN_IN_DEGREE].SetInt(1);
-    json[GRAPH_KEY][ODESCENT_PARAMETER_ALPHA].SetFloat(1.2F);
-    json[GRAPH_KEY][ODESCENT_PARAMETER_GRAPH_ITER_TURN].SetInt(30);
-    json[GRAPH_KEY][ODESCENT_PARAMETER_NEIGHBOR_SAMPLE_RATE].SetFloat(0.2F);
-    json[GRAPH_KEY][GRAPH_PARAM_MAX_DEGREE_KEY].SetInt(64);
-    json[GRAPH_KEY][GRAPH_PARAM_INIT_MAX_CAPACITY_KEY].SetInt(100);
-    json[GRAPH_KEY][GRAPH_SUPPORT_REMOVE].SetBool(false);
-    json[GRAPH_KEY][REMOVE_FLAG_BIT].SetInt(8);
-    json[GRAPH_KEY][SUPPORT_DUPLICATE].SetBool(false);
+    auto graph_config = json[GRAPH_KEY];
+    WriteGraphBuildType(graph_config, GRAPH_TYPE_VALUE_NSW);
+    WriteGraphStorageType(graph_config);
+    ODescentParameter::WriteIndexGraphDefaults(graph_config);
+    GraphDataCellParameter::WriteDefaultCapacityAndRemoval(graph_config);
+    GraphInterfaceParameter::WriteExternalGraphDefaults(graph_config, false);
     json[BASE_CODES_KEY].SetJson(
-        build_flatten(base_quantization_type, base_io_type, tq_chain, false));
+        BuildDefaultGraphFlattenConfig(base_quantization_type, base_io_type, tq_chain));
     json[PRECISE_CODES_KEY].SetJson(
-        build_flatten(precise_quantization_type, precise_io_type, "", false));
-    json[STORE_RAW_VECTOR_KEY].SetBool(false);
-    json[RAW_VECTOR_KEY].SetJson(
-        build_flatten(QUANTIZATION_TYPE_VALUE_FP32, IO_TYPE_VALUE_BLOCK_MEMORY_IO, "", true));
-    json[BUILD_THREAD_COUNT_KEY].SetInt(1);
-    json[EF_CONSTRUCTION_KEY].SetInt(400);
-    json[NO_BUILD_LEVELS].SetJson(JsonType::Parse("[]"));
-    json[INDEX_MIN_SIZE].SetInt(0);
-    json[PYRAMID_ROOT_GRAPH_TYPE].SetString(PYRAMID_ROOT_GRAPH_TYPE_SINGLE_LAYER);
+        BuildDefaultGraphFlattenConfig(precise_quantization_type, precise_io_type));
+    InnerIndexParameter::WriteDefaultRawVectorOption(json);
+    json[RAW_VECTOR_KEY].SetJson(BuildDefaultGraphFlattenConfig(
+        QUANTIZATION_TYPE_VALUE_FP32, IO_TYPE_VALUE_BLOCK_MEMORY_IO, "", true));
+    InnerIndexParameter::WriteDefaultBuildThreads(json);
+    PyramidHierarchyBuildOptions::WriteDefaultHierarchyOptions(json);
     json[SUPPORT_DUPLICATE].SetBool(false);
     json[PYRAMID_STORE_PATHS_KEY].SetBool(false);
     JsonType extra_info;
@@ -2310,126 +2284,16 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
     for (const auto& [key, ignored] : external_param.GetInnerJson()->items()) {
         (void)ignored;
         auto value = external_param[key];
-        if (key == PYRAMID_ADAPTIVE_PRUNING || key == "adaptive_pruning_adjust_step" ||
-            key == "adaptive_pruning_apply_to_reverse" ||
-            key == "adaptive_pruning_apply_to_upper" || key == "adaptive_pruning_fill_rejected" ||
-            key == "fill_rejected") {
-            inner_json[key].SetJson(value);
-        } else if (key == PYRAMID_EF_CONSTRUCTION) {
-            inner_json[EF_CONSTRUCTION_KEY].SetJson(value);
-        } else if (key == PYRAMID_USE_REORDER) {
-            inner_json[USE_REORDER_KEY].SetJson(value);
-        } else if (key == PYRAMID_BASE_QUANTIZATION_TYPE) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == INDEX_TQ_CHAIN) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TQ_CHAIN_KEY].SetJson(value);
-        } else if (key == INDEX_MRLE_DIM) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][MRLE_DIM_KEY].SetJson(value);
-        } else if (key == PYRAMID_RABITQ_BITS_PER_DIM_BASE) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY]
-                      [RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY]
-                          .SetJson(value);
-        } else if (key == PYRAMID_RABITQ_BITS_PER_DIM_QUERY) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY]
-                      [RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY]
-                          .SetJson(value);
-        } else if (key == PYRAMID_RABITQ_BITS_PER_DIM_PRECISE) {
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY]
-                      [RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY]
-                          .SetJson(value);
-        } else if (key == PYRAMID_RABITQ_PCA_DIM) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][PCA_DIM_KEY].SetJson(value);
-        } else if (key == PYRAMID_RABITQ_USE_FHT) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][USE_FHT_KEY].SetJson(value);
-        } else if (key == RABITQ_ERROR_RATE) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][RABITQ_QUANTIZATION_ERROR_RATE_KEY]
-                .SetJson(value);
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY]
-                      [RABITQ_QUANTIZATION_ERROR_RATE_KEY]
-                          .SetJson(value);
-        } else if (key == PYRAMID_FAST_ENCODE_RABITQ) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][FAST_ENCODE_RABITQ_KEY].SetJson(
-                value);
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY][FAST_ENCODE_RABITQ_KEY].SetJson(
-                value);
-        } else if (key == PYRAMID_FAST_ENCODE_RABITQ_ROUNDS) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][FAST_ENCODE_RABITQ_ROUNDS_KEY]
-                .SetJson(value);
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY][FAST_ENCODE_RABITQ_ROUNDS_KEY]
-                .SetJson(value);
-        } else if (key == SAQ_AVG_BITS) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][SAQ_AVG_BITS_KEY].SetJson(value);
-        } else if (key == SAQ_SEGMENT_COUNT) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][SAQ_SEGMENT_COUNT_KEY].SetJson(
-                value);
-        } else if (key == SAQ_RANDOM_ROTATION) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][SAQ_RANDOM_ROTATION_KEY].SetJson(
-                value);
-        } else if (key == PYRAMID_PRECISE_QUANTIZATION_TYPE) {
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == PYRAMID_GRAPH_MAX_DEGREE) {
-            inner_json[GRAPH_KEY][GRAPH_PARAM_MAX_DEGREE_KEY].SetJson(value);
-        } else if (key == PYRAMID_BASE_IO_TYPE) {
-            inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == PYRAMID_BASE_SUPPLEMENT_IO_TYPE) {
-            inner_json[BASE_CODES_KEY][SUPPLEMENT_IO_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == PYRAMID_BASE_SUPPLEMENT_FILE_PATH) {
-            inner_json[BASE_CODES_KEY][SUPPLEMENT_IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(value);
-        } else if (key == PYRAMID_BUILD_ALPHA) {
-            inner_json[GRAPH_KEY][ODESCENT_PARAMETER_ALPHA].SetJson(value);
-        } else if (key == PYRAMID_GRAPH_TYPE) {
-            inner_json[GRAPH_KEY][GRAPH_TYPE_KEY].SetJson(value);
-        } else if (key == PYRAMID_GRAPH_STORAGE_TYPE) {
-            inner_json[GRAPH_KEY][GRAPH_STORAGE_TYPE_KEY].SetJson(value);
-        } else if (key == PYRAMID_PRECISE_IO_TYPE) {
-            inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == PYRAMID_BUILD_THREAD_COUNT) {
-            inner_json[BUILD_THREAD_COUNT_KEY].SetJson(value);
-        } else if (key == STORE_RAW_VECTOR) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY].SetJson(ApplyHoldMoldsToQuantizer(
-                inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY], value.GetBool()));
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY].SetJson(
-                ApplyHoldMoldsToQuantizer(inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY],
-                                          value.GetBool()));
-            inner_json[STORE_RAW_VECTOR_KEY].SetJson(value);
-        } else if (key == PYRAMID_NO_BUILD_LEVELS) {
-            inner_json[NO_BUILD_LEVELS].SetJson(value);
+        if (MapCommonGraphParameter(key, value, inner_json) ||
+            PyramidHierarchyBuildOptions::MapExternalHierarchyOption(key, value, inner_json)) {
+            continue;
+        }
+        if (MapRaBitQIndexOption(key, value, inner_json, RaBitQIndexConfig::Pyramid)) {
+            continue;
         } else if (key == PYRAMID_HIERARCHIES) {
             inner_json[PYRAMID_HIERARCHIES].SetJson(value);
-        } else if (key == PYRAMID_PERSIST_SOURCE_ID) {
-            inner_json[PYRAMID_PERSIST_SOURCE_ID_KEY].SetJson(value);
         } else if (key == PYRAMID_STORE_PATHS) {
             inner_json[PYRAMID_STORE_PATHS_KEY].SetJson(value);
-        } else if (key == PYRAMID_BASE_PQ_DIM) {
-            inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][PRODUCT_QUANTIZATION_DIM_KEY]
-                .SetJson(value);
-        } else if (key == PYRAMID_BASE_FILE_PATH) {
-            inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(value);
-        } else if (key == PYRAMID_PRECISE_FILE_PATH) {
-            inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(value);
-        } else if (key == ODESCENT_PARAMETER_BUILD_BLOCK_SIZE) {
-            inner_json[GRAPH_KEY][ODESCENT_PARAMETER_BUILD_BLOCK_SIZE].SetJson(value);
-        } else if (key == ODESCENT_PARAMETER_MIN_IN_DEGREE) {
-            inner_json[GRAPH_KEY][ODESCENT_PARAMETER_MIN_IN_DEGREE].SetJson(value);
-        } else if (key == ODESCENT_PARAMETER_GRAPH_ITER_TURN) {
-            inner_json[GRAPH_KEY][ODESCENT_PARAMETER_GRAPH_ITER_TURN].SetJson(value);
-        } else if (key == ODESCENT_PARAMETER_NEIGHBOR_SAMPLE_RATE) {
-            inner_json[GRAPH_KEY][ODESCENT_PARAMETER_NEIGHBOR_SAMPLE_RATE].SetJson(value);
-        } else if (key == PIPNN_PARAMETER_MAX_LEAF_SIZE or key == PIPNN_PARAMETER_MIN_LEAF_SIZE or
-                   key == PIPNN_PARAMETER_LEADER_SAMPLE_RATE or key == PIPNN_PARAMETER_FANOUT or
-                   key == PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT or
-                   key == PIPNN_PARAMETER_HASH_PLANE_COUNT or
-                   key == PIPNN_PARAMETER_RESERVOIR_SIZE or
-                   key == PIPNN_PARAMETER_ADAPTIVE_PRUNING or
-                   key == PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP) {
-            inner_json[GRAPH_KEY][key].SetJson(value);
-        } else if (key == PYRAMID_INDEX_MIN_SIZE) {
-            inner_json[INDEX_MIN_SIZE].SetJson(value);
-        } else if (key == PYRAMID_ROOT_GRAPH_TYPE) {
-            inner_json[PYRAMID_ROOT_GRAPH_TYPE].SetJson(value);
-        } else if (key == PYRAMID_SUPPORT_DUPLICATE) {
-            inner_json[SUPPORT_DUPLICATE].SetJson(value);
-            inner_json[GRAPH_KEY][SUPPORT_DUPLICATE].SetJson(value);
         } else if (key == EXTRA_INFO_KEY) {
             inner_json[EXTRA_INFO_KEY].SetJson(value);
         } else {

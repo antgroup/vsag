@@ -21,7 +21,7 @@
 #include "utils/pointer_define.h"
 namespace vsag {
 DEFINE_POINTER(UringIOParameter);
-class UringIOParameter : public IOParameter {
+class UringIOParameter : public FileIOParameter {
 public:
     UringIOParameter();
 
@@ -34,7 +34,9 @@ public:
     ToJson() const override;
 
 public:
-    std::string path_{};
+    static bool
+    ReadDirectReadOption(const JsonType& json);
+
     bool direct_read_{false};
 };
 }  // namespace vsag

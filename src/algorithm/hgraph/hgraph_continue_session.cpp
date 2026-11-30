@@ -111,13 +111,7 @@ HGraphContinueSession::ValidateParameters(const std::string& parameters) const {
     const bool ordinary_filter =
         not options.Contains("skip_ratio") and not options.Contains("skip_strategy");
     CHECK_ARGUMENT(ordinary_filter, "session explores filtered bridges without skip strategies");
-    std::optional<float> threshold;
-    if (parsed.Contains(SEARCH_THRESHOLD)) {
-        CHECK_ARGUMENT(parsed[SEARCH_THRESHOLD].IsNumber(), "search threshold must be a number");
-        threshold = parsed[SEARCH_THRESHOLD].GetFloat();
-        ValidateSearchThreshold(threshold);
-    }
-    return {params, threshold};
+    return {params, ReadSearchThreshold(parsed)};
 }
 
 HGraphContinueSession::HGraphContinueSession(

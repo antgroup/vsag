@@ -35,8 +35,6 @@
 namespace vsag {
 namespace {
 
-constexpr const char* WARP_MODE_MARKER = "_warp_mode";
-
 JsonType
 get_index_param_or_empty(const JsonType& parsed_params) {
     JsonType json;

@@ -232,7 +232,7 @@ TransformQuantizer<QuantTmpl, metric>::TransformQuantizer(const TransformQuantiz
     IndexCommonParam copy_common_param = common_param;
     copy_common_param.dim_ = transformer_param.input_dim_;
     auto detailed_quantizer_param =
-        QuantizerParameter::GetQuantizerParameterByJson(param->base_quantizer_json_);
+        QuantizerParameter::GetQuantizerParameterByJson(param->BottomQuantizerConfig());
     this->quantizer_ = std::make_shared<QuantTmpl>(detailed_quantizer_param, copy_common_param);
 
     // 3. compute align_size

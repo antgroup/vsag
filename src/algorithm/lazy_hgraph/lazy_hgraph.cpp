@@ -45,9 +45,6 @@ phase_to_string(LazyHGraph::Phase phase) {
 
 namespace {
 
-const char* const LAZY_HGRAPH_TRANSITION_THRESHOLD = "transition_threshold";
-const char* const LAZY_HGRAPH_HGRAPH = "hgraph";
-
 constexpr uint64_t LAZY_HGRAPH_MAGIC = 0x4C415A5948475246ULL;  // "LAZYHGRF"
 constexpr uint64_t LAZY_HGRAPH_VERSION = 1;
 
@@ -56,32 +53,6 @@ reject_flat_param(const JsonType& external_param, const char* key) {
     CHECK_ARGUMENT(
         not external_param.Contains(key),
         fmt::format("lazy_hgraph flat phase is fixed to fp32 and does not accept {}", key));
-}
-
-uint64_t
-parse_transition_threshold(const JsonType& threshold_json) {
-    CHECK_ARGUMENT(threshold_json.IsNumberInteger(),
-                   "lazy_hgraph transition_threshold must be an integer");
-    if (threshold_json.IsNumberUnsigned()) {
-        const auto threshold_value = threshold_json.GetUint64();
-        CHECK_ARGUMENT(threshold_value > 0, "lazy_hgraph transition_threshold must be positive");
-        return threshold_value;
-    }
-    const auto threshold_value = threshold_json.GetInt();
-    CHECK_ARGUMENT(threshold_value > 0, "lazy_hgraph transition_threshold must be positive");
-    return static_cast<uint64_t>(threshold_value);
-}
-
-JsonType
-make_lazy_inner_json(uint64_t transition_threshold,
-                     const ParamPtr& flat_param,
-                     const ParamPtr& graph_param) {
-    JsonType inner_json;
-    inner_json["type"].SetString(INDEX_LAZY_HGRAPH);
-    inner_json[LAZY_HGRAPH_TRANSITION_THRESHOLD].SetUint64(transition_threshold);
-    inner_json["flat"].SetJson(flat_param->ToJson());
-    inner_json[LAZY_HGRAPH_HGRAPH].SetJson(graph_param->ToJson());
-    return inner_json;
 }
 
 LazyHGraphParameterPtr
@@ -117,20 +88,15 @@ LazyHGraph::CheckAndMappingExternalParam(const JsonType& external_param,
                    "lazy_hgraph only supports float32, float16 or bfloat16 vectors");
     reject_flat_param(external_param, INDEX_BRUTE_FORCE);
     reject_flat_param(external_param, "bruteforce");
-    reject_flat_param(external_param, "flat");
+    reject_flat_param(external_param, LazyHGraphParameter::kFlatKey);
     reject_flat_param(external_param, "flat_quantization_type");
     reject_flat_param(external_param, "flat_base_quantization_type");
 
-    uint64_t transition_threshold = 1000;
-    if (external_param.Contains(LAZY_HGRAPH_TRANSITION_THRESHOLD)) {
-        transition_threshold =
-            parse_transition_threshold(external_param[LAZY_HGRAPH_TRANSITION_THRESHOLD]);
-    }
-    CHECK_ARGUMENT(transition_threshold > 0, "lazy_hgraph transition_threshold must be positive");
+    const auto transition_threshold = LazyHGraphParameter::ReadTransitionThreshold(external_param);
 
     JsonType hgraph_json;
-    if (external_param.Contains(LAZY_HGRAPH_HGRAPH)) {
-        hgraph_json = external_param[LAZY_HGRAPH_HGRAPH];
+    if (external_param.Contains(LazyHGraphParameter::kGraphKey)) {
+        hgraph_json = external_param[LazyHGraphParameter::kGraphKey];
     }
 
     // Precise FP32 user-defined IO pairs cannot be reused across temporary HGraph instances
@@ -141,22 +107,9 @@ LazyHGraph::CheckAndMappingExternalParam(const JsonType& external_param,
     //
     // Check every possible placement of the io type key so an outer default like
     // "block_memory_io" does not mask a nested "user_defined_io" in index_param.hgraph.
-    {
-        std::string pt;
-        if (external_param.Contains("precise_io_type")) {
-            pt = external_param["precise_io_type"].GetString();
-        }
-        if (!pt.empty() && pt == IO_TYPE_VALUE_USER_DEFINED_IO) {
-            throw VsagException(
-                ErrorType::UNSUPPORTED_INDEX_OPERATION,
-                "lazy_hgraph does not support user_defined_io: its temporary instances "
-                "would share the Reader/Writer pair and truncate the backing store");
-        }
-        pt.clear();
-        if (hgraph_json.Contains("precise_io_type")) {
-            pt = hgraph_json["precise_io_type"].GetString();
-        }
-        if (!pt.empty() && pt == IO_TYPE_VALUE_USER_DEFINED_IO) {
+    for (const auto* config : {&external_param, static_cast<const JsonType*>(&hgraph_json)}) {
+        if (config->Contains(HGRAPH_PRECISE_IO_TYPE) &&
+            (*config)[HGRAPH_PRECISE_IO_TYPE].GetString() == IO_TYPE_VALUE_USER_DEFINED_IO) {
             throw VsagException(
                 ErrorType::UNSUPPORTED_INDEX_OPERATION,
                 "lazy_hgraph does not support user_defined_io: its temporary instances "
@@ -175,7 +128,8 @@ LazyHGraph::CheckAndMappingExternalParam(const JsonType& external_param,
     auto graph_param = HGraph::CheckAndMappingExternalParam(hgraph_json, common_param);
 
     auto lazy_param = std::make_shared<LazyHGraphParameter>();
-    lazy_param->FromJson(make_lazy_inner_json(transition_threshold, flat_param, graph_param));
+    lazy_param->FromJson(
+        LazyHGraphParameter::BuildConfig(transition_threshold, flat_param, graph_param));
     return lazy_param;
 }
 

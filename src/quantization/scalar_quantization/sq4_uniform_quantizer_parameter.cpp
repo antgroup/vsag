@@ -27,8 +27,21 @@ SQ4UniformQuantizerParameter::SQ4UniformQuantizerParameter()
 
 void
 SQ4UniformQuantizerParameter::FromJson(const JsonType& json) {
-    if (json.Contains(SQ4_UNIFORM_QUANTIZATION_TRUNC_RATE_KEY)) {
-        this->trunc_rate_ = json[SQ4_UNIFORM_QUANTIZATION_TRUNC_RATE_KEY].GetFloat();
+    // Index mappers can forward recognized options for an inactive codec.
+    ValidateWithLegacyEnvelope(json,
+                               {TYPE_KEY,
+                                SQ4_UNIFORM_TRUNC_RATE,
+                                PCA_DIM_KEY,
+                                RABITQ_BITS_PER_DIM_BASE,
+                                RABITQ_BITS_PER_DIM_QUERY,
+                                RABITQ_BITS_PER_DIM_FILTER,
+                                RABITQ_VERSION,
+                                USE_FHT_KEY,
+                                RABITQ_ERROR_RATE,
+                                FAST_ENCODE_RABITQ,
+                                FAST_ENCODE_RABITQ_ROUNDS});
+    if (json.Contains(SQ4_UNIFORM_TRUNC_RATE)) {
+        this->trunc_rate_ = json[SQ4_UNIFORM_TRUNC_RATE].GetFloat();
     }
     ValidateTruncRate(this->trunc_rate_);
 }
@@ -46,8 +59,8 @@ SQ4UniformQuantizerParameter::ValidateTruncRate(float trunc_rate) {
 JsonType
 SQ4UniformQuantizerParameter::ToJson() const {
     JsonType json;
-    json[TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_SQ4_UNIFORM);
-    json[SQ4_UNIFORM_QUANTIZATION_TRUNC_RATE_KEY].SetFloat(this->trunc_rate_);
+    WriteType(json);
+    json[SQ4_UNIFORM_TRUNC_RATE].SetFloat(this->trunc_rate_);
     return json;
 }
 bool

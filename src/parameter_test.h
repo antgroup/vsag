@@ -22,12 +22,13 @@
 namespace vsag {
 class ParameterTest {
 public:
+    template <typename T>
     static void
-    TestToJson(const ParamPtr& param) {
-        auto json1 = param->ToJson();
-        auto str1 = param->ToString();
-        param->FromJson(json1);
-        REQUIRE(param->ToString() == str1);
+    TestToJson(const std::shared_ptr<T>& param) {
+        const auto serialized = param->ToString();
+        T restored;
+        restored.FromString(serialized);
+        REQUIRE(restored.ToString() == serialized);
     }
 };
 

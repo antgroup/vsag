@@ -21,15 +21,13 @@
 namespace vsag {
 
 ProductQuantizerParameter::ProductQuantizerParameter()
-    : QuantizerParameter(QUANTIZATION_TYPE_VALUE_PQ) {
+    : ProductQuantizerCommonParameter(QUANTIZATION_TYPE_VALUE_PQ) {
 }
 
 void
 ProductQuantizerParameter::FromJson(const JsonType& json) {
-    if (json.Contains(PRODUCT_QUANTIZATION_DIM_KEY) &&
-        json[PRODUCT_QUANTIZATION_DIM_KEY].IsNumberInteger()) {
-        this->pq_dim_ = json[PRODUCT_QUANTIZATION_DIM_KEY].GetInt();
-    }
+    ValidateProductKeys(json, PRODUCT_QUANTIZATION_BITS_KEY);
+    ReadProductDimension(json);
 
     if (json.Contains(PRODUCT_QUANTIZATION_BITS_KEY) &&
         json[PRODUCT_QUANTIZATION_BITS_KEY].IsNumberInteger()) {
@@ -40,8 +38,8 @@ ProductQuantizerParameter::FromJson(const JsonType& json) {
 JsonType
 ProductQuantizerParameter::ToJson() const {
     JsonType json;
-    json[TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_PQ);
-    json[PRODUCT_QUANTIZATION_DIM_KEY].SetInt(this->pq_dim_);
+    WriteType(json);
+    WriteProductDimension(json);
     json[PRODUCT_QUANTIZATION_BITS_KEY].SetInt(this->pq_bits_);
     return json;
 }

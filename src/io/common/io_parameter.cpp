@@ -31,7 +31,79 @@
 namespace vsag {
 
 namespace {
-std::once_flag uring_io_fallback_warn_once;
+
+// Keep the recognized keys and their read/write policies together. Preserve the
+// wire rule that a cache size is emitted only when the read cache is enabled.
+struct IOCommonField {
+    const char* key;
+    const char* type_error;
+    bool IOParameter::* flag{nullptr};
+    uint64_t IOParameter::* size{nullptr};
+};
+
+const IOCommonField kIOCommonFields[] = {
+    {READ_CACHE_ENABLED_KEY,
+     "enable_read_cache must be a boolean",
+     &IOParameter::enable_read_cache_},
+    {READ_CACHE_TOTAL_CACHE_SIZE_KEY,
+     "total_cache_size must be a non-negative integer",
+     nullptr,
+     &IOParameter::read_cache_total_size_},
+    {IO_PREFETCH_HINT_KEY,
+     "enable_prefetch_hint must be a boolean",
+     &IOParameter::enable_prefetch_hint_},
+};
+
+bool
+IsIOConfigKey(std::string_view key) {
+    if (key == TYPE_KEY || key == IO_FILE_PATH_KEY || key == IO_DIRECT_READ_KEY ||
+        key == IO_USER_DEFINED_IO_KEY) {
+        return true;
+    }
+    for (const auto& field : kIOCommonFields) {
+        if (key == field.key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct IORegistration {
+    std::string_view name;
+    IOKind kind;
+    IOParamPtr (*create)();
+};
+
+template <typename T>
+IOParamPtr
+CreateIOParameter() {
+    return std::make_shared<T>();
+}
+
+const IORegistration*
+FindIORegistration(std::string_view name) {
+    static const IORegistration registrations[] = {
+        {IO_TYPE_VALUE_MEMORY_IO, IOKind::MEMORY, CreateIOParameter<MemoryIOParameter>},
+        {IO_TYPE_VALUE_BLOCK_MEMORY_IO,
+         IOKind::BLOCK_MEMORY,
+         CreateIOParameter<MemoryBlockIOParameter>},
+        {IO_TYPE_VALUE_BUFFER_IO, IOKind::BUFFER, CreateIOParameter<BufferIOParameter>},
+        {IO_TYPE_VALUE_ASYNC_IO, IOKind::ASYNC, CreateIOParameter<AsyncIOParameter>},
+        {IO_TYPE_VALUE_URING_IO, IOKind::URING, CreateIOParameter<UringIOParameter>},
+        {IO_TYPE_VALUE_MMAP_IO, IOKind::MMAP, CreateIOParameter<MMapIOParameter>},
+        {IO_TYPE_VALUE_READER_IO, IOKind::READER, CreateIOParameter<ReaderIOParameter>},
+        {IO_TYPE_VALUE_USER_DEFINED_IO,
+         IOKind::USER_DEFINED,
+         CreateIOParameter<UserDefinedIOParameter>},
+    };
+    for (const auto& registration : registrations) {
+        if (registration.name == name) {
+            return &registration;
+        }
+    }
+    return nullptr;
+}
+
 }  // namespace
 
 IOParamPtr
@@ -48,54 +120,26 @@ IOParamPtr
 IOParameter::GetIOParameterByJson(const JsonType& json) {
     IOParamPtr io_ptr = nullptr;
     try {
-        auto type_name = Parameter::TryToParseType(json);
-        switch (KindFromName(type_name)) {
-            case IOKind::MEMORY:
-                io_ptr = std::make_shared<MemoryIOParameter>();
-                io_ptr->FromJson(json);
-                break;
-            case IOKind::BLOCK_MEMORY:
-                io_ptr = std::make_shared<MemoryBlockIOParameter>();
-                io_ptr->FromJson(json);
-                break;
-            case IOKind::BUFFER:
-                io_ptr = std::make_shared<BufferIOParameter>();
-                io_ptr->FromJson(json);
-                break;
-            case IOKind::ASYNC:
-                io_ptr = std::make_shared<AsyncIOParameter>();
-                io_ptr->FromJson(json);
-                break;
-            case IOKind::URING:
-                // Validate uring_io-specific keys even in fallback builds
-                if (json.Contains(IO_DIRECT_READ_KEY)) {
-                    CHECK_ARGUMENT(json[IO_DIRECT_READ_KEY].IsBool(),
-                                   "direct_read must be a boolean");
-                }
-#if !HAVE_LIBURING
-                std::call_once(uring_io_fallback_warn_once, []() {
-                    logger::warn(
-                        "liburing is unavailable, uring_io is using its buffered fallback backend");
-                });
-#endif
-                io_ptr = std::make_shared<UringIOParameter>();
-                io_ptr->FromJson(json);
-                break;
-            case IOKind::MMAP:
-                io_ptr = std::make_shared<MMapIOParameter>();
-                io_ptr->FromJson(json);
-                break;
-            case IOKind::READER:
-                io_ptr = std::make_shared<ReaderIOParameter>();
-                io_ptr->FromJson(json);
-                break;
-            case IOKind::USER_DEFINED:
-                io_ptr = std::make_shared<UserDefinedIOParameter>();
-                io_ptr->FromJson(json);
-                break;
-            case IOKind::UNKNOWN:
-                break;
+        const auto* registration = FindIORegistration(Parameter::TryToParseType(json));
+        if (registration == nullptr) {
+            return nullptr;
         }
+        // Mappers can set a recognized IO key before the backing implementation is selected.
+        RejectUnknownParameterKeys(json, IsIOConfigKey, "IO configuration");
+        if (registration->kind == IOKind::URING) {
+            // Validate uring_io-specific keys even in fallback builds.
+            // Preserve factory validation before the fallback warning and file-path parsing.
+            UringIOParameter::ReadDirectReadOption(json);
+#if !HAVE_LIBURING
+            static std::once_flag warn_once;
+            std::call_once(warn_once, []() {
+                logger::warn(
+                    "liburing is unavailable, uring_io is using its buffered fallback backend");
+            });
+#endif
+        }
+        io_ptr = registration->create();
+        io_ptr->FromJson(json);
     } catch (std::invalid_argument& error) {
         return nullptr;
     }
@@ -107,61 +151,38 @@ IOParameter::GetIOParameterByJson(const JsonType& json) {
 
 void
 IOParameter::LoadCommonConfig(const JsonType& json) {
-    if (json.Contains(READ_CACHE_ENABLED_KEY)) {
-        CHECK_ARGUMENT(json[READ_CACHE_ENABLED_KEY].IsBool(),
-                       "enable_read_cache must be a boolean");
-        enable_read_cache_ = json[READ_CACHE_ENABLED_KEY].GetBool();
-    }
-    if (json.Contains(READ_CACHE_TOTAL_CACHE_SIZE_KEY)) {
-        const auto& val = json[READ_CACHE_TOTAL_CACHE_SIZE_KEY];
-        CHECK_ARGUMENT(val.IsNumberUnsigned(), "total_cache_size must be a non-negative integer");
-        read_cache_total_size_ = val.GetUint64();
-    }
-    if (json.Contains(IO_PREFETCH_HINT_KEY)) {
-        CHECK_ARGUMENT(json[IO_PREFETCH_HINT_KEY].IsBool(),
-                       "enable_prefetch_hint must be a boolean");
-        enable_prefetch_hint_ = json[IO_PREFETCH_HINT_KEY].GetBool();
+    for (const auto& field : kIOCommonFields) {
+        if (not json.Contains(field.key)) {
+            continue;
+        }
+        const auto value = json[field.key];
+        if (field.flag != nullptr) {
+            CHECK_ARGUMENT(value.IsBool(), field.type_error);
+            this->*field.flag = value.GetBool();
+        } else {
+            CHECK_ARGUMENT(value.IsNumberUnsigned(), field.type_error);
+            this->*field.size = value.GetUint64();
+        }
     }
 }
 
 void
 IOParameter::AppendCommonConfig(JsonType& json) const {
-    if (enable_read_cache_) {
-        json[READ_CACHE_ENABLED_KEY].SetBool(true);
-        json[READ_CACHE_TOTAL_CACHE_SIZE_KEY].SetUint64(read_cache_total_size_);
-    }
-    if (enable_prefetch_hint_) {
-        json[IO_PREFETCH_HINT_KEY].SetBool(true);
+    for (const auto& field : kIOCommonFields) {
+        if (field.flag != nullptr) {
+            if (this->*field.flag) {
+                json[field.key].SetBool(true);
+            }
+        } else if (enable_read_cache_) {
+            json[field.key].SetUint64(this->*field.size);
+        }
     }
 }
 
 IOKind
 IOParameter::KindFromName(std::string_view name) {
-    if (name == IO_TYPE_VALUE_MEMORY_IO) {
-        return IOKind::MEMORY;
-    }
-    if (name == IO_TYPE_VALUE_BLOCK_MEMORY_IO) {
-        return IOKind::BLOCK_MEMORY;
-    }
-    if (name == IO_TYPE_VALUE_MMAP_IO) {
-        return IOKind::MMAP;
-    }
-    if (name == IO_TYPE_VALUE_BUFFER_IO) {
-        return IOKind::BUFFER;
-    }
-    if (name == IO_TYPE_VALUE_ASYNC_IO) {
-        return IOKind::ASYNC;
-    }
-    if (name == IO_TYPE_VALUE_URING_IO) {
-        return IOKind::URING;
-    }
-    if (name == IO_TYPE_VALUE_READER_IO) {
-        return IOKind::READER;
-    }
-    if (name == IO_TYPE_VALUE_USER_DEFINED_IO) {
-        return IOKind::USER_DEFINED;
-    }
-    return IOKind::UNKNOWN;
+    const auto* registration = FindIORegistration(name);
+    return registration == nullptr ? IOKind::UNKNOWN : registration->kind;
 }
 
 IOKind
@@ -170,5 +191,32 @@ IOParameter::Kind() const {
 }
 
 IOParameter::IOParameter(std::string name) : name_(std::move(name)) {
+}
+
+JsonType
+IOParameter::CommonConfigToJson() const {
+    JsonType json;
+    json[TYPE_KEY].SetString(GetTypeName());
+    AppendCommonConfig(json);
+    return json;
+}
+
+void
+FileIOParameter::ReadFilePath(const JsonType& json,
+                              const char* missing_message,
+                              bool strict_string) {
+    CHECK_ARGUMENT(json.Contains(IO_FILE_PATH_KEY), missing_message);
+    const auto value = json[IO_FILE_PATH_KEY];
+    if (strict_string) {
+        CHECK_ARGUMENT(value.IsString(), "file_path must be a string");
+    }
+    path_ = value.GetString();
+}
+
+JsonType
+FileIOParameter::FileConfigToJson() const {
+    auto json = CommonConfigToJson();
+    json[IO_FILE_PATH_KEY].SetString(path_);
+    return json;
 }
 }  // namespace vsag

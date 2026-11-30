@@ -34,3 +34,52 @@ TEST_CASE("Product Quantizer Parameter ToJson Test", "[ut][ProductQuantizerParam
 
     TestParamCheckCompatibility<ProductQuantizerParameter>(param_str);
 }
+
+TEST_CASE("PQ dimension round-trips through the quantizer factory",
+          "[ut][ProductQuantizerParameter]") {
+    for (const auto* type : {"pq", "pqfs"}) {
+        CAPTURE(type);
+        auto input = JsonType::Parse(R"({"pq_dim":13})");
+        input["type"].SetString(type);
+        const auto original = QuantizerParameter::GetQuantizerParameterByJson(input);
+        const auto restored = QuantizerParameter::GetQuantizerParameterByJson(original->ToJson());
+        REQUIRE(restored->GetTypeName() == type);
+        REQUIRE(restored->ToJson()["pq_dim"].GetInt() == 13);
+        REQUIRE(original->CheckCompatibility(restored));
+    }
+}
+
+TEST_CASE("Product quantizers preserve legacy value handling", "[ut][ProductQuantizerParameter]") {
+    for (const auto* type : {"pq", "pqfs"}) {
+        CAPTURE(type);
+        auto input = JsonType::Parse(R"({"pq_dim":13,"pca_dim":16,"sq4_uniform_trunc_rate":0.1})");
+        input["type"].SetString(type);
+        const bool has_pq_bits = std::string_view(type) == "pq";
+        if (has_pq_bits) {
+            input["pq_bits"].SetInt(5);
+        }
+        const auto param = QuantizerParameter::GetQuantizerParameterByJson(input);
+        const auto restored = QuantizerParameter::GetQuantizerParameterByJson(param->ToJson());
+        auto non_integer = JsonType::Parse(R"({"pq_dim":1.5})");
+        if (has_pq_bits) {
+            non_integer["pq_bits"].SetString("4");
+        }
+        restored->FromJson(non_integer);
+        const auto json = restored->ToJson();
+        REQUIRE(json["pq_dim"].GetInt() == 13);
+        REQUIRE_FALSE(json.Contains("pca_dim"));
+        REQUIRE_FALSE(json.Contains("sq4_uniform_trunc_rate"));
+        if (has_pq_bits) {
+            REQUIRE(json["pq_bits"].GetInt() == 5);
+        } else {
+            REQUIRE_FALSE(json.Contains("pq_bits"));
+        }
+    }
+}
+
+TEST_CASE("Product quantizers reject misspelled keys", "[ut][ProductQuantizerParameter]") {
+    ProductQuantizerParameter pq;
+    REQUIRE_THROWS(pq.FromJson(JsonType::Parse(R"({"pq_dmi":13})")));
+    REQUIRE_THROWS(QuantizerParameter::GetQuantizerParameterByJson(
+        JsonType::Parse(R"({"type":"pqfs","pq_dmi":13})")));
+}

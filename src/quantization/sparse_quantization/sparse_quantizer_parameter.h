@@ -43,6 +43,8 @@ public:
 
     void
     FromJson(const JsonType& json) override {
+        RejectUnknownParameterKeys(
+            json, {TYPE_KEY, SPARSE_QUANTIZER_VALUE_TYPE_KEY}, GetTypeName());
         value_type = SparseQuantizerValueType::FP32;
         if (json.Contains(SPARSE_QUANTIZER_VALUE_TYPE_KEY)) {
             const auto value_type_json = json[SPARSE_QUANTIZER_VALUE_TYPE_KEY];
@@ -61,7 +63,7 @@ public:
     JsonType
     ToJson() const override {
         JsonType json;
-        json[TYPE_KEY].SetString(this->GetTypeName());
+        WriteType(json);
         if (value_type == SparseQuantizerValueType::FP16) {
             json[SPARSE_QUANTIZER_VALUE_TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_FP16);
         }

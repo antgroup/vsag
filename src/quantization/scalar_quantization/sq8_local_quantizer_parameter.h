@@ -19,18 +19,9 @@
 #include "quantization/quantizer_parameter.h"
 
 namespace vsag {
-class SQ8LocalQuantizerParameter : public QuantizerParameter {
+class SQ8LocalQuantizerParameter : public TypeOnlyQuantizerParameter {
 public:
-    SQ8LocalQuantizerParameter() : QuantizerParameter(QUANTIZATION_TYPE_VALUE_SQ8_LOCAL) {
-    }
-    void
-    FromJson(const JsonType& json) override {
-    }
-    [[nodiscard]] JsonType
-    ToJson() const override {
-        JsonType json;
-        json[TYPE_KEY].SetString(this->GetTypeName());
-        return json;
+    SQ8LocalQuantizerParameter() : TypeOnlyQuantizerParameter(QUANTIZATION_TYPE_VALUE_SQ8_LOCAL) {
     }
 };
 }  // namespace vsag

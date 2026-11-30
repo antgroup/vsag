@@ -141,9 +141,10 @@ HGraph::KnnSearch(const DatasetPtr& query,
     }
     this->validate_knn_args(query, k);
 
-    auto params = HGraphSearchParameters::FromJson(parameters);
+    const auto parsed = JsonType::Parse(parameters);
+    auto params = HGraphSearchParameters::FromParsedJson(parsed);
     const SearchLockScope search_lock_scope(params.search_no_lock);
-    const auto threshold = ParseSearchThreshold(parameters);
+    const auto threshold = ReadSearchThreshold(parsed);
     ctx.rabitq_error_rate = params.rabitq_error_rate;
     ctx.enable_rabitq_reorder = params.enable_reorder;
     CHECK_ARGUMENT(  // NOLINT

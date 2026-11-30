@@ -15,29 +15,23 @@
 
 #pragma once
 
-#include "io/common/io_parameter.h"
+#include "datacell_storage_parameters.h"
 #include "parameter.h"
-#include "quantization/quantizer_parameter.h"
 #include "utils/pointer_define.h"
 
 namespace vsag {
 DEFINE_POINTER2(FlattenInterfaceParam, FlattenInterfaceParameter);
 
-class FlattenInterfaceParameter : public Parameter {
+class FlattenInterfaceParameter : public Parameter, public DataCellStorageParameters {
 public:
     FlattenInterfaceParameter(std::string name) : name(std::move(name)) {
     }
 
-    QuantizerParamPtr quantizer_parameter{nullptr};
-
-    IOParamPtr io_parameter{nullptr};
-
-    // Optional supplement IO parameter for RaBitQSplitDataCell. When nullptr,
-    // the supplement storage falls back to `io_parameter`. Allows e.g. keeping
-    // the one-bit codes in memory while spilling supplement codes to disk.
-    IOParamPtr supplement_io_parameter{nullptr};
-
     std::string name;
+
+protected:
+    static void
+    ValidateVectorConfigKeys(const JsonType& json, const char* context);
 };
 
 FlattenInterfaceParamPtr

@@ -17,15 +17,35 @@
 #include <fmt/format.h>
 
 #include "impl/logger/logger.h"
+#include "inner_string_params.h"
 #include "vsag/constants.h"
 
 namespace vsag {
 
 namespace {
 const char* const LAZY_HGRAPH_TRANSITION_THRESHOLD = "transition_threshold";
-const char* const LAZY_HGRAPH_GRAPH = "hgraph";
-const char* const LAZY_HGRAPH_FLAT = "flat";
 }  // namespace
+
+const char* const LazyHGraphParameter::kGraphKey = "hgraph";
+const char* const LazyHGraphParameter::kFlatKey = "flat";
+
+uint64_t
+LazyHGraphParameter::ReadTransitionThreshold(const JsonType& json) {
+    if (not json.Contains(LAZY_HGRAPH_TRANSITION_THRESHOLD)) {
+        return kDefaultTransitionThreshold;
+    }
+    const auto threshold_json = json[LAZY_HGRAPH_TRANSITION_THRESHOLD];
+    CHECK_ARGUMENT(threshold_json.IsNumberInteger(),
+                   "lazy_hgraph transition_threshold must be an integer");
+    if (threshold_json.IsNumberUnsigned()) {
+        const auto threshold_value = threshold_json.GetUint64();
+        CHECK_ARGUMENT(threshold_value > 0, "lazy_hgraph transition_threshold must be positive");
+        return threshold_value;
+    }
+    const auto threshold_value = threshold_json.GetInt();
+    CHECK_ARGUMENT(threshold_value > 0, "lazy_hgraph transition_threshold must be positive");
+    return static_cast<uint64_t>(threshold_value);
+}
 
 void
 LazyHGraphParameter::FromJson(const JsonType& json) {
@@ -33,36 +53,33 @@ LazyHGraphParameter::FromJson(const JsonType& json) {
     CHECK_ARGUMENT(
         json.Contains(LAZY_HGRAPH_TRANSITION_THRESHOLD),
         fmt::format("lazy_hgraph parameters must contain {}", LAZY_HGRAPH_TRANSITION_THRESHOLD));
-    CHECK_ARGUMENT(json.Contains(LAZY_HGRAPH_GRAPH),
-                   fmt::format("lazy_hgraph parameters must contain {}", LAZY_HGRAPH_GRAPH));
-    CHECK_ARGUMENT(json.Contains(LAZY_HGRAPH_FLAT),
-                   fmt::format("lazy_hgraph parameters must contain {}", LAZY_HGRAPH_FLAT));
+    CHECK_ARGUMENT(json.Contains(kGraphKey),
+                   fmt::format("lazy_hgraph parameters must contain {}", kGraphKey));
+    CHECK_ARGUMENT(json.Contains(kFlatKey),
+                   fmt::format("lazy_hgraph parameters must contain {}", kFlatKey));
 
-    const auto threshold_json = json[LAZY_HGRAPH_TRANSITION_THRESHOLD];
-    CHECK_ARGUMENT(threshold_json.IsNumberInteger(),
-                   "lazy_hgraph transition_threshold must be an integer");
-    if (threshold_json.IsNumberUnsigned()) {
-        this->transition_threshold = threshold_json.GetUint64();
-        CHECK_ARGUMENT(this->transition_threshold > 0,
-                       "lazy_hgraph transition_threshold must be positive");
-    } else {
-        const auto threshold = threshold_json.GetInt();
-        CHECK_ARGUMENT(threshold > 0, "lazy_hgraph transition_threshold must be positive");
-        this->transition_threshold = static_cast<uint64_t>(threshold);
-    }
+    this->transition_threshold = ReadTransitionThreshold(json);
     this->graph_param = std::make_shared<HGraphParameter>();
-    this->graph_param->FromJson(json[LAZY_HGRAPH_GRAPH]);
+    this->graph_param->FromJson(json[kGraphKey]);
     this->flat_param = std::make_shared<BruteForceParameter>();
-    this->flat_param->FromJson(json[LAZY_HGRAPH_FLAT]);
+    this->flat_param->FromJson(json[kFlatKey]);
 }
 
 JsonType
 LazyHGraphParameter::ToJson() const {
-    JsonType json = InnerIndexParameter::ToJson();
-    json["type"].SetString(INDEX_LAZY_HGRAPH);
-    json[LAZY_HGRAPH_TRANSITION_THRESHOLD].SetUint64(this->transition_threshold);
-    json[LAZY_HGRAPH_GRAPH].SetJson(this->graph_param->ToJson());
-    json[LAZY_HGRAPH_FLAT].SetJson(this->flat_param->ToJson());
+    return BuildConfig(
+        transition_threshold, flat_param, graph_param, InnerIndexParameter::ToJson());
+}
+
+JsonType
+LazyHGraphParameter::BuildConfig(uint64_t threshold,
+                                 const ParamPtr& flat,
+                                 const ParamPtr& graph,
+                                 JsonType json) {
+    json[TYPE_KEY].SetString(INDEX_LAZY_HGRAPH);
+    json[LAZY_HGRAPH_TRANSITION_THRESHOLD].SetUint64(threshold);
+    json[kGraphKey].SetJson(graph->ToJson());
+    json[kFlatKey].SetJson(flat->ToJson());
     return json;
 }
 

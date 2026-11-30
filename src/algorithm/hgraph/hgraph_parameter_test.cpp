@@ -288,6 +288,26 @@ TEST_CASE("HGraph maps resize increase count bit", "[ut][HGraphParameter]") {
         vsag::JsonType::Parse(R"({"resize_increase_count_bit": -1})"), common_param));
 }
 
+TEST_CASE("HGraph preserves the build source across a parameter round-trip",
+          "[ut][HGraphParameter]") {
+    vsag::IndexCommonParam common_param;
+    common_param.dim_ = 128;
+    common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    for (bool build_by_base : {false, true}) {
+        CAPTURE(build_by_base);
+        auto external = vsag::JsonType::Parse("{}");
+        external[vsag::HGRAPH_BUILD_BY_BASE_QUANTIZATION].SetBool(build_by_base);
+        const auto original = std::dynamic_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(external, common_param));
+        REQUIRE(original != nullptr);
+        REQUIRE(original->build_by_base == build_by_base);
+        const auto output = original->ToJson();
+        REQUIRE(output.Contains(vsag::HGRAPH_BUILD_BY_BASE_QUANTIZATION) == build_by_base);
+        const vsag::HGraphParameter restored(output);
+        REQUIRE(restored.build_by_base == build_by_base);
+    }
+}
+
 TEST_CASE("HGraph maps train sample count", "[ut][HGraphParameter][train_sample_count]") {
     vsag::IndexCommonParam common_param;
     common_param.dim_ = 128;
@@ -1417,4 +1437,13 @@ TEST_CASE("HGraph maps SAQ parameters", "[ut][HGraphParameter][SAQ]") {
     REQUIRE(quantization["saq_avg_bits"].GetFloat() == 3.5F);
     REQUIRE(quantization["saq_segment_count"].GetUint64() == 2);
     REQUIRE_FALSE(quantization["saq_random_rotation"].GetBool());
+}
+
+TEST_CASE("HGraph rejects misspelled search parameters", "[ut][HGraphParameter]") {
+    REQUIRE_THROWS(
+        vsag::HGraphSearchParameters::FromJson(R"({"hgraph":{"ef_search":32,"parallelisim":2}})"));
+    const auto params = vsag::HGraphSearchParameters::FromJson(
+        R"({"hgraph":{"ef_search":32,"parallelism":2},"threshold":0.5})");
+    REQUIRE(params.ef_search == 32);
+    REQUIRE(params.parallel_search_thread_count == 2);
 }

@@ -42,16 +42,15 @@ public:
 
     void
     FromJson(const JsonType& json) override {
-        CHECK_ARGUMENT(
-            json.Contains(IO_PARAMS_KEY),
-            fmt::format("multi-vector datacell parameters must contain {}", IO_PARAMS_KEY));
-        this->io_parameter = IOParameter::GetIOParameterByJson(json[IO_PARAMS_KEY]);
+        ValidateVectorConfigKeys(json, "multi-vector datacell");
+        const auto error =
+            fmt::format("multi-vector datacell parameters must contain {}", IO_PARAMS_KEY);
+        ReadPrimaryIO(json, error.c_str());
 
         // Quantizer selection: defaults to FP32 (no compression).
         // Supported values: "fp32", "fp16", "bf16", "sq8_uniform", "int8", etc.
         if (json.Contains(QUANTIZATION_PARAMS_KEY)) {
-            this->quantizer_parameter =
-                QuantizerParameter::GetQuantizerParameterByJson(json[QUANTIZATION_PARAMS_KEY]);
+            ReadStorageQuantizer(json[QUANTIZATION_PARAMS_KEY]);
         } else {
             this->quantizer_parameter = std::make_shared<FP32QuantizerParameter>();
         }
@@ -60,9 +59,8 @@ public:
     JsonType
     ToJson() const override {
         JsonType json;
-        json[IO_PARAMS_KEY].SetJson(this->io_parameter->ToJson());
+        WriteStorageParameters(json, /*include_supplement=*/false);
         json[CODES_TYPE_KEY].SetString(MULTI_VECTOR_CODES);
-        json[QUANTIZATION_PARAMS_KEY].SetJson(this->quantizer_parameter->ToJson());
         return json;
     }
 

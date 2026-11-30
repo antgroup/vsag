@@ -935,7 +935,7 @@ build_mci_knn_graph_by_odescent(const FlattenInterfacePtr& build_codes,
     const auto candidate_limit = std::min<uint64_t>(mcs, total - 1);
     auto graph_param = std::make_shared<SparseGraphDatacellParameter>();
     graph_param->max_degree_ = candidate_limit;
-    graph_param->support_delete_ = false;
+    graph_param->support_remove_ = false;
     graph.row_stride = candidate_limit;
     graph.neighbors.assign(total * candidate_limit, total);
     graph.counts.assign(total, 0);

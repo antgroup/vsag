@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "parameter.h"
 #include "utils/pointer_define.h"
 namespace vsag {
@@ -22,6 +24,12 @@ DEFINE_POINTER(ODescentParameter);
 class ODescentParameter : public Parameter {
 public:
     ODescentParameter() = default;
+
+    static void
+    WriteIndexGraphDefaults(JsonType& graph_json);
+
+    static bool
+    IsOptionalGraphKey(std::string_view key);
 
     void
     FromJson(const JsonType& json) override;
@@ -36,5 +44,9 @@ public:
     int64_t min_in_degree{1};
     int64_t max_degree{32};
     int64_t block_size{10000};
+
+private:
+    void
+    WriteOptionalFields(JsonType& json) const;
 };
 }  // namespace vsag

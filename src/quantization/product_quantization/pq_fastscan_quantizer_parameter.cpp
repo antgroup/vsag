@@ -21,22 +21,20 @@
 namespace vsag {
 
 PQFastScanQuantizerParameter::PQFastScanQuantizerParameter()
-    : QuantizerParameter(QUANTIZATION_TYPE_VALUE_PQFS) {
+    : ProductQuantizerCommonParameter(QUANTIZATION_TYPE_VALUE_PQFS) {
 }
 
 void
 PQFastScanQuantizerParameter::FromJson(const JsonType& json) {
-    if (json.Contains(PRODUCT_QUANTIZATION_DIM_KEY) &&
-        json[PRODUCT_QUANTIZATION_DIM_KEY].IsNumberInteger()) {
-        this->pq_dim_ = json[PRODUCT_QUANTIZATION_DIM_KEY].GetInt();
-    }
+    ValidateProductKeys(json);
+    ReadProductDimension(json);
 }
 
 JsonType
 PQFastScanQuantizerParameter::ToJson() const {
     JsonType json;
-    json[TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_PQFS);
-    json[PRODUCT_QUANTIZATION_DIM_KEY].SetInt(this->pq_dim_);
+    WriteType(json);
+    WriteProductDimension(json);
     return json;
 }
 

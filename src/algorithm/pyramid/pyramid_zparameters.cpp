@@ -34,6 +34,12 @@
 namespace vsag {
 namespace {
 
+constexpr const char* kHierarchyNameKey = "name";
+const auto* const kHierarchyLevelsKey = NO_BUILD_LEVELS;
+const auto* const kHierarchyMinSizeKey = INDEX_MIN_SIZE;
+const auto* const kHierarchyRootTypeKey = PYRAMID_ROOT_GRAPH_TYPE;
+const auto* const kHierarchyDegreeKey = GRAPH_PARAM_MAX_DEGREE_KEY;
+
 void
 validate_root_graph_type(const std::string& root_graph_type, const std::string& context) {
     CHECK_ARGUMENT(root_graph_type == PYRAMID_ROOT_GRAPH_TYPE_SINGLE_LAYER ||
@@ -43,30 +49,6 @@ validate_root_graph_type(const std::string& root_graph_type, const std::string& 
                                PYRAMID_ROOT_GRAPH_TYPE_SINGLE_LAYER,
                                PYRAMID_ROOT_GRAPH_TYPE_MULTI_LAYER,
                                root_graph_type));
-}
-
-GraphStorageTypes
-parse_root_graph_storage_type(const JsonType& graph_json) {
-    if (not graph_json.Contains(GRAPH_STORAGE_TYPE_KEY)) {
-        return GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT;
-    }
-    CHECK_ARGUMENT(graph_json[GRAPH_STORAGE_TYPE_KEY].IsString(),
-                   "graph_storage_type must be a string");
-    const auto storage_type = graph_json[GRAPH_STORAGE_TYPE_KEY].GetString();
-    CHECK_ARGUMENT(storage_type == GRAPH_STORAGE_TYPE_VALUE_FLAT ||
-                       storage_type == GRAPH_STORAGE_TYPE_VALUE_COMPRESSED,
-                   fmt::format("invalid graph_storage_type: {}", storage_type));
-    return storage_type == GRAPH_STORAGE_TYPE_VALUE_COMPRESSED
-               ? GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_COMPRESSED
-               : GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT;
-}
-
-const char*
-root_graph_storage_type_to_string(GraphStorageTypes storage_type) {
-    if (storage_type == GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_COMPRESSED) {
-        return GRAPH_STORAGE_TYPE_VALUE_COMPRESSED;
-    }
-    return GRAPH_STORAGE_TYPE_VALUE_FLAT;
 }
 
 bool
@@ -131,7 +113,7 @@ append_hierarchy_selector(PyramidSearchParameters& params,
 void
 validate_pyramid_external_root_graph_config(const JsonType& external_param,
                                             const PyramidParameters& params) {
-    const bool root_graph_type_is_explicit = external_param.Contains(PYRAMID_ROOT_GRAPH_TYPE);
+    const bool root_graph_type_is_explicit = external_param.Contains(kHierarchyRootTypeKey);
     const auto validate_explicit_root_graph_type = [](bool is_explicit,
                                                       const std::vector<int32_t>& no_build_levels,
                                                       const std::string& context) {
@@ -154,11 +136,82 @@ validate_pyramid_external_root_graph_config(const JsonType& external_param,
         *hierarchy_json.GetInnerJson() = hierarchy_values[i];
         const bool hierarchy_root_graph_type_is_explicit =
             root_graph_type_is_explicit ||
-            (hierarchy_json.IsObject() && hierarchy_json.Contains(PYRAMID_ROOT_GRAPH_TYPE));
+            (hierarchy_json.IsObject() && hierarchy_json.Contains(kHierarchyRootTypeKey));
         validate_explicit_root_graph_type(hierarchy_root_graph_type_is_explicit,
                                           params.hierarchies[i].no_build_levels,
                                           fmt::format("hierarchy {}", params.hierarchies[i].name));
     }
+}
+
+void
+PyramidHierarchyBuildOptions::ReadNoBuildLevels(const JsonType& json, const std::string& error) {
+    if (json.Contains(kHierarchyLevelsKey)) {
+        const auto value = json[kHierarchyLevelsKey];
+        CHECK_ARGUMENT(value.IsArray(), error);
+        no_build_levels = value.GetVector();
+        std::sort(no_build_levels.begin(), no_build_levels.end());
+    }
+}
+
+void
+PyramidHierarchyBuildOptions::ReadRootGraphType(const JsonType& json, const std::string& error) {
+    if (json.Contains(kHierarchyRootTypeKey)) {
+        const auto value = json[kHierarchyRootTypeKey];
+        CHECK_ARGUMENT(value.IsString(), error);
+        root_graph_type = value.GetString();
+    }
+}
+
+void
+PyramidHierarchyBuildOptions::ReadIndexMinSize(const JsonType& json,
+                                               const std::string* hierarchy_name) {
+    if (not json.Contains(kHierarchyMinSizeKey)) {
+        return;
+    }
+    const auto value = json[kHierarchyMinSizeKey].GetInt();
+    if (hierarchy_name != nullptr) {
+        CHECK_ARGUMENT(
+            value >= 0,
+            fmt::format("hierarchy {} index_min_size must be non-negative", *hierarchy_name));
+        CHECK_ARGUMENT(
+            value <= std::numeric_limits<uint32_t>::max(),
+            fmt::format("hierarchy {} index_min_size exceeds uint32_t", *hierarchy_name));
+    }
+    index_min_size = static_cast<uint32_t>(value);
+}
+
+void
+PyramidHierarchyBuildOptions::WriteDefaultHierarchyOptions(JsonType& json) {
+    const PyramidHierarchyBuildOptions options;
+    options.WriteHierarchyOptions(json);
+    options.WriteConstructionBudget(json);
+    json[GRAPH_KEY][kHierarchyDegreeKey].SetInt(options.max_degree);
+}
+
+bool
+PyramidHierarchyBuildOptions::MapExternalHierarchyOption(std::string_view key,
+                                                         const JsonType& value,
+                                                         JsonType& json) {
+    const char* internal_key = nullptr;
+    if (key == PYRAMID_NO_BUILD_LEVELS) {
+        internal_key = kHierarchyLevelsKey;
+    } else if (key == PYRAMID_INDEX_MIN_SIZE) {
+        internal_key = kHierarchyMinSizeKey;
+    } else if (key == kHierarchyRootTypeKey) {
+        internal_key = kHierarchyRootTypeKey;
+    }
+    if (internal_key == nullptr) {
+        return false;
+    }
+    json[internal_key].SetJson(value);
+    return true;
+}
+
+void
+PyramidHierarchyBuildOptions::WriteHierarchyOptions(JsonType& json) const {
+    json[kHierarchyLevelsKey].SetVector(no_build_levels);
+    json[kHierarchyMinSizeKey].SetInt(index_min_size);
+    json[kHierarchyRootTypeKey].SetString(root_graph_type);
 }
 
 void
@@ -172,46 +225,33 @@ PyramidHierarchyParameters::FromJson(const JsonType& json) {
     }
 
     CHECK_ARGUMENT(json.IsObject(), "hierarchy definition must be a string or an object");
-    CHECK_ARGUMENT(json.Contains("name"), "hierarchy must contain name");
-    CHECK_ARGUMENT(json["name"].IsString(), "hierarchy name must be a string");
-    name = json["name"].GetString();
+    CHECK_ARGUMENT(json.Contains(kHierarchyNameKey), "hierarchy must contain name");
+    CHECK_ARGUMENT(json[kHierarchyNameKey].IsString(), "hierarchy name must be a string");
+    name = json[kHierarchyNameKey].GetString();
     CHECK_ARGUMENT(not name.empty(), "hierarchy name must not be empty");
+    RejectUnknownParameterKeys(json,
+                               {kHierarchyNameKey,
+                                kHierarchyLevelsKey,
+                                kHierarchyDegreeKey,
+                                EF_CONSTRUCTION_KEY,
+                                PruningAlphaKey(),
+                                kHierarchyMinSizeKey,
+                                kHierarchyRootTypeKey},
+                               "Pyramid hierarchy");
 
-    if (json.Contains(NO_BUILD_LEVELS)) {
-        const auto& no_build_levels_json = json[NO_BUILD_LEVELS];
-        CHECK_ARGUMENT(no_build_levels_json.IsArray(),
-                       fmt::format("hierarchy {} no_build_levels must be an array", name));
-        no_build_levels = no_build_levels_json.GetVector();
-        std::sort(no_build_levels.begin(), no_build_levels.end());
-    }
-    if (json.Contains(GRAPH_PARAM_MAX_DEGREE_KEY)) {
-        max_degree = json[GRAPH_PARAM_MAX_DEGREE_KEY].GetInt();
+    ReadNoBuildLevels(json, fmt::format("hierarchy {} no_build_levels must be an array", name));
+    if (json.Contains(kHierarchyDegreeKey)) {
+        max_degree = json[kHierarchyDegreeKey].GetInt();
         CHECK_ARGUMENT(max_degree > 0,
                        fmt::format("hierarchy {} max_degree must be positive", name));
     }
-    if (json.Contains(EF_CONSTRUCTION_KEY)) {
-        const auto ef_construction_value = json[EF_CONSTRUCTION_KEY].GetUint64();
-        CHECK_ARGUMENT(ef_construction_value > 0,
-                       fmt::format("hierarchy {} ef_construction must be positive", name));
-        ef_construction = ef_construction_value;
-    }
-    if (json.Contains(ALPHA_KEY)) {
-        alpha = json[ALPHA_KEY].GetFloat();
+    ReadConstructionBudget(json,
+                           fmt::format("hierarchy {} ef_construction must be positive", name));
+    if (ReadPruningAlpha(json)) {
         CHECK_ARGUMENT(alpha > 0.0F, fmt::format("hierarchy {} alpha must be positive", name));
     }
-    if (json.Contains(INDEX_MIN_SIZE)) {
-        const auto index_min_size_value = json[INDEX_MIN_SIZE].GetInt();
-        CHECK_ARGUMENT(index_min_size_value >= 0,
-                       fmt::format("hierarchy {} index_min_size must be non-negative", name));
-        CHECK_ARGUMENT(index_min_size_value <= std::numeric_limits<uint32_t>::max(),
-                       fmt::format("hierarchy {} index_min_size exceeds uint32_t", name));
-        index_min_size = static_cast<uint32_t>(index_min_size_value);
-    }
-    if (json.Contains(PYRAMID_ROOT_GRAPH_TYPE)) {
-        CHECK_ARGUMENT(json[PYRAMID_ROOT_GRAPH_TYPE].IsString(),
-                       fmt::format("hierarchy {} root_graph_type must be a string", name));
-        root_graph_type = json[PYRAMID_ROOT_GRAPH_TYPE].GetString();
-    }
+    ReadIndexMinSize(json, &name);
+    ReadRootGraphType(json, fmt::format("hierarchy {} root_graph_type must be a string", name));
     for (auto level : no_build_levels) {
         CHECK_ARGUMENT(
             level >= 0,
@@ -224,13 +264,11 @@ PyramidHierarchyParameters::FromJson(const JsonType& json) {
 JsonType
 PyramidHierarchyParameters::ToJson() const {
     JsonType json;
-    json["name"].SetString(name);
-    json[NO_BUILD_LEVELS].SetVector(no_build_levels);
-    json[GRAPH_PARAM_MAX_DEGREE_KEY].SetInt(max_degree);
-    json[EF_CONSTRUCTION_KEY].SetUint64(ef_construction);
-    json[ALPHA_KEY].SetFloat(alpha);
-    json[INDEX_MIN_SIZE].SetInt(index_min_size);
-    json[PYRAMID_ROOT_GRAPH_TYPE].SetString(root_graph_type);
+    json[kHierarchyNameKey].SetString(name);
+    WriteHierarchyOptions(json);
+    json[kHierarchyDegreeKey].SetInt(max_degree);
+    WriteConstructionBudget(json);
+    WritePruningAlpha(json);
     return json;
 }
 
@@ -268,69 +306,53 @@ PyramidParameters::FromJson(const JsonType& json) {
 
     graph_param = GraphInterfaceParameter::GetGraphParameterByJson(
         GraphStorageTypes::GRAPH_STORAGE_TYPE_SPARSE, graph_json);
-    this->root_graph_storage_type = parse_root_graph_storage_type(graph_json);
-    this->alpha = graph_json[ALPHA_KEY].GetFloat();
-    this->max_degree = graph_json[GRAPH_PARAM_MAX_DEGREE_KEY].GetInt();
+    this->root_graph_storage_type =
+        ReadGraphStorageType(graph_json, GraphStorageStringValidation::RequireString);
+    ReadPruningAlpha(graph_json, /*required=*/true);
+    this->max_degree = graph_json[kHierarchyDegreeKey].GetInt();
 
     this->pipnn_param = PiPNNGraphBuilderParameter{};
-    this->graph_type = graph_json[GRAPH_TYPE_KEY].GetString();
-    if (graph_json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING) and
-        graph_json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()) {
-        CHECK_ARGUMENT(this->graph_type == GRAPH_TYPE_VALUE_PIPNN,
-                       "pipnn_adaptive_pruning requires graph_type=pipnn");
-    }
-    CHECK_ARGUMENT(this->graph_type == GRAPH_TYPE_VALUE_NSW or
-                       this->graph_type == GRAPH_TYPE_VALUE_ODESCENT or
-                       this->graph_type == GRAPH_TYPE_VALUE_PIPNN,
-                   fmt::format("invalid graph_type: {}", this->graph_type));
-    if (this->graph_type == GRAPH_TYPE_VALUE_ODESCENT or
-        this->graph_type == GRAPH_TYPE_VALUE_PIPNN) {
+    this->graph_type = ReadGraphBuildType(graph_json);
+    PiPNNGraphBuilderParameter::ValidateAdaptivePruningGraphType(graph_json, this->graph_type);
+    ValidateGraphBuildType(this->graph_type);
+    if (UsesODescentBuildParameters(this->graph_type)) {
         this->odescent_param = std::make_shared<ODescentParameter>();
         this->odescent_param->FromJson(graph_json);
         if (this->graph_type == GRAPH_TYPE_VALUE_PIPNN) {
             this->pipnn_param.FromJson(graph_json);
             this->pipnn_param.alpha = this->alpha;
         }
-    } else if (json.Contains(EF_CONSTRUCTION_KEY)) {
-        this->ef_construction = json[EF_CONSTRUCTION_KEY].GetUint64();
-        CHECK_ARGUMENT(this->ef_construction > 0, "ef_construction must be positive");
+    } else {
+        ReadConstructionBudget(json);
     }
 
     this->base_codes_param = CreateFlattenParam(json[BASE_CODES_KEY]);
     const bool use_split_codes = this->base_codes_param->name == RABITQ_SPLIT_DATA_CELL;
+    const bool parsed_precise_codes =
+        this->use_reorder && this->reorder_source != HGRAPH_REORDER_SOURCE_BASE;
     this->reorder_source =
         use_split_codes ? HGRAPH_REORDER_SOURCE_BASE : HGRAPH_REORDER_SOURCE_PRECISE;
 
-    if (json.Contains(NO_BUILD_LEVELS)) {
-        const auto& no_build_levels_json = json[NO_BUILD_LEVELS];
-        CHECK_ARGUMENT(no_build_levels_json.IsArray(),
-                       fmt::format("build_without_levels must be a list of integers"));
-        this->no_build_levels = no_build_levels_json.GetVector();
-        std::sort(this->no_build_levels.begin(), this->no_build_levels.end());
-    }
+    ReadNoBuildLevels(json, "build_without_levels must be a list of integers");
 
-    this->use_reorder = json[USE_REORDER_KEY].GetBool();
+    ReadUseReorder(json, /*required=*/true);
     if (this->use_reorder && not use_split_codes) {
-        this->precise_codes_param = CreateFlattenParam(json[PRECISE_CODES_KEY]);
+        // Pyramid derives the reorder source from the code layout. The common parser may
+        // have skipped precise codes if the incoming configuration specified base reorder.
+        if (not parsed_precise_codes) {
+            this->precise_codes_param = CreateFlattenParam(json[PRECISE_CODES_KEY]);
+        }
     } else {
         this->precise_codes_param = nullptr;
     }
 
-    if (json.Contains(INDEX_MIN_SIZE)) {
-        this->index_min_size = json[INDEX_MIN_SIZE].GetInt();
-    }
-    if (json.Contains(PYRAMID_ROOT_GRAPH_TYPE)) {
-        CHECK_ARGUMENT(json[PYRAMID_ROOT_GRAPH_TYPE].IsString(),
-                       "root_graph_type must be a string");
-        this->root_graph_type = json[PYRAMID_ROOT_GRAPH_TYPE].GetString();
-    }
+    ReadIndexMinSize(json);
+    ReadRootGraphType(json, "root_graph_type must be a string");
     validate_root_graph_config(
         this->root_graph_type, this->no_build_levels, this->max_degree, "Pyramid");
     validate_root_graph_algorithm(this->root_graph_type, this->graph_type, "Pyramid");
 
-    if (json.Contains(PYRAMID_PERSIST_SOURCE_ID_KEY)) {
-        this->persist_source_id = json[PYRAMID_PERSIST_SOURCE_ID_KEY].GetBool();
-    }
+    ReadSourceId(json);
 
     if (json.Contains(PYRAMID_STORE_PATHS_KEY)) {
         this->store_paths = json[PYRAMID_STORE_PATHS_KEY].GetBool();
@@ -355,12 +377,7 @@ PyramidParameters::FromJson(const JsonType& json) {
             *hierarchy_json.GetInnerJson() = hierarchy_raw_json;
 
             PyramidHierarchyParameters hierarchy;
-            hierarchy.no_build_levels = this->no_build_levels;
-            hierarchy.max_degree = this->max_degree;
-            hierarchy.ef_construction = this->ef_construction;
-            hierarchy.alpha = this->alpha;
-            hierarchy.index_min_size = this->index_min_size;
-            hierarchy.root_graph_type = this->root_graph_type;
+            static_cast<PyramidHierarchyBuildOptions&>(hierarchy) = *this;
             hierarchy.FromJson(hierarchy_json);
             validate_root_graph_algorithm(hierarchy.root_graph_type,
                                           this->graph_type,
@@ -382,34 +399,26 @@ PyramidParameters::FromJson(const JsonType& json) {
 JsonType
 PyramidParameters::ToJson() const {
     JsonType json = InnerIndexParameter::ToJson();
-    json[NO_BUILD_LEVELS].SetVector(no_build_levels);
+    WriteHierarchyOptions(json);
     json.UpdateJson(adaptive_pruning.ToJson());
     json[BASE_CODES_KEY].SetJson(base_codes_param->ToJson());
 
     auto graph_json = graph_param->ToJson();
-    graph_json[GRAPH_STORAGE_TYPE_KEY].SetString(
-        root_graph_storage_type_to_string(this->root_graph_storage_type));
-    graph_json[ALPHA_KEY].SetFloat(this->alpha);
-    graph_json[GRAPH_TYPE_KEY].SetString(this->graph_type);
-    if (this->graph_type == GRAPH_TYPE_VALUE_ODESCENT or
-        this->graph_type == GRAPH_TYPE_VALUE_PIPNN) {
+    WriteGraphStorageType(graph_json, this->root_graph_storage_type);
+    WritePruningAlpha(graph_json);
+    WriteGraphBuildType(graph_json, this->graph_type);
+    if (UsesODescentBuildParameters(this->graph_type)) {
         graph_json.UpdateJson(odescent_param->ToJson());
         if (this->graph_type == GRAPH_TYPE_VALUE_PIPNN) {
             graph_json.UpdateJson(pipnn_param.ToJson());
         }
     } else {
-        json[EF_CONSTRUCTION_KEY].SetUint64(this->ef_construction);
+        WriteConstructionBudget(json);
     }
     json[GRAPH_KEY].SetJson(graph_json);
-    json[USE_REORDER_KEY].SetBool(this->use_reorder);
-    json[INDEX_MIN_SIZE].SetInt(index_min_size);
-    json[PYRAMID_ROOT_GRAPH_TYPE].SetString(root_graph_type);
     json[SUPPORT_DUPLICATE].SetBool(support_duplicate);
-    json[PYRAMID_PERSIST_SOURCE_ID_KEY].SetBool(persist_source_id);
+    WriteSourceId(json);
     json[PYRAMID_STORE_PATHS_KEY].SetBool(store_paths);
-    if (this->use_reorder && this->reorder_source != HGRAPH_REORDER_SOURCE_BASE) {
-        json[PRECISE_CODES_KEY].SetJson(precise_codes_param->ToJson());
-    }
     if (this->has_hierarchies) {
         auto* hierarchies_json = json[PYRAMID_HIERARCHIES].GetInnerJson();
         *hierarchies_json = nlohmann::json::array();
@@ -500,72 +509,88 @@ PyramidParameters::CheckCompatibility(const ParamPtr& other) const {
 
 PyramidSearchParameters
 PyramidSearchParameters::FromJson(const std::string& json_string) {
-    JsonType params = JsonType::Parse(json_string);
+    return FromParsedJson(JsonType::Parse(json_string));
+}
 
+namespace {
+struct PyramidSearchField {
+    const char* key;
+    void (*read)(const PyramidSearchField&, const JsonType&, PyramidSearchParameters&);
+
+    void
+    Read(const JsonType& json, PyramidSearchParameters& param) const {
+        read(*this, json, param);
+    }
+};
+
+const PyramidSearchField kSubindexEfSearch{
+    PYRAMID_PARAMETER_SUBINDEX_EF_SEARCH,
+    [](const PyramidSearchField& field, const JsonType& pyramid, PyramidSearchParameters& obj) {
+        if (pyramid.Contains(field.key)) {
+            obj.subindex_ef_search = pyramid[field.key].GetInt();
+        }
+    }};
+
+const PyramidSearchField kHierarchySelection{
+    PYRAMID_PARAMETER_HIERARCHIES,
+    [](const PyramidSearchField& field, const JsonType& pyramid, PyramidSearchParameters& obj) {
+        std::unordered_set<std::string> seen_names;
+        if (pyramid.Contains(field.key)) {
+            const auto& hierarchies_json = pyramid[field.key];
+            CHECK_ARGUMENT(hierarchies_json.IsArray(), "pyramid hierarchies must be an array");
+            CHECK_ARGUMENT(not hierarchies_json.GetInnerJson()->empty(),
+                           "pyramid hierarchies must not be empty");
+
+            for (const auto& hierarchy_raw_json : *hierarchies_json.GetInnerJson()) {
+                JsonType hierarchy_json;
+                *hierarchy_json.GetInnerJson() = hierarchy_raw_json;
+                CHECK_ARGUMENT(hierarchy_json.IsString(),
+                               "pyramid hierarchy name must be a string");
+                append_hierarchy_selector(obj, seen_names, hierarchy_json.GetString());
+            }
+        }
+    }};
+
+const PyramidSearchField kHierarchyOperation{
+    PYRAMID_PARAMETER_HIERARCHY_OP,
+    [](const PyramidSearchField& field, const JsonType& pyramid, PyramidSearchParameters& obj) {
+        if (pyramid.Contains(field.key)) {
+            CHECK_ARGUMENT(obj.hierarchies.size() >= 2,
+                           "pyramid hierarchy_op requires at least two hierarchies");
+            CHECK_ARGUMENT(pyramid[field.key].IsString(), "pyramid hierarchy_op must be a string");
+            obj.hierarchy_op = parse_hierarchy_op(pyramid[field.key].GetString());
+        }
+    }};
+}  // namespace
+
+PyramidSearchParameters
+PyramidSearchParameters::FromParsedJson(const JsonType& params) {
     PyramidSearchParameters obj;
 
     // set obj.ef_search
     CHECK_ARGUMENT(params.Contains(INDEX_PYRAMID),
                    fmt::format("parameters must contains {}", INDEX_PYRAMID));
-    obj.IndexSearchParameter::FromJson(params[INDEX_PYRAMID]);
-    if (params[INDEX_PYRAMID].Contains(SEARCH_PARAM_FACTOR)) {
+    const auto pyramid = params[INDEX_PYRAMID];
+    RejectUnknownParameterKeys(
+        pyramid,
+        [](std::string_view key) {
+            return IsTraversalSearchKey(key) || key == kSubindexEfSearch.key ||
+                   key == kHierarchySelection.key || key == kHierarchyOperation.key;
+        },
+        INDEX_PYRAMID);
+    obj.IndexSearchParameter::FromJson(pyramid);
+    if (pyramid.Contains(SEARCH_PARAM_FACTOR)) {
         CHECK_ARGUMENT(std::isfinite(obj.topk_factor) && obj.topk_factor > 0.0F,
                        fmt::format("factor({}) must be finite and positive", obj.topk_factor));
     }
 
-    CHECK_ARGUMENT(
-        params[INDEX_PYRAMID].Contains(PYRAMID_PARAMETER_EF_SEARCH),
-        fmt::format("parameters[{}] must contains {}", INDEX_PYRAMID, PYRAMID_PARAMETER_EF_SEARCH));
-    obj.ef_search = params[INDEX_PYRAMID][PYRAMID_PARAMETER_EF_SEARCH].GetInt();
-    if (params[INDEX_PYRAMID].Contains(PYRAMID_PARAMETER_SUBINDEX_EF_SEARCH)) {
-        obj.subindex_ef_search =
-            params[INDEX_PYRAMID][PYRAMID_PARAMETER_SUBINDEX_EF_SEARCH].GetInt();
-    }
-    if (params[INDEX_PYRAMID].Contains(PYRAMID_PARAMETER_HOPS_LIMIT)) {
-        const auto hops_limit = params[INDEX_PYRAMID][PYRAMID_PARAMETER_HOPS_LIMIT].GetInt();
-        CHECK_ARGUMENT(hops_limit >= 0 && static_cast<uint64_t>(hops_limit) <=
-                                              std::numeric_limits<uint32_t>::max(),
-                       fmt::format("hops_limit({}) must be in range[0, {}]",
-                                   hops_limit,
-                                   std::numeric_limits<uint32_t>::max()));
-        obj.hops_limit = static_cast<uint32_t>(hops_limit);
-    }
-    if (params[INDEX_PYRAMID].Contains(PYRAMID_PARAMETER_RABITQ_ONE_BIT_SEARCH)) {
-        obj.has_rabitq_one_bit_search = true;
-        obj.rabitq_one_bit_search =
-            params[INDEX_PYRAMID][PYRAMID_PARAMETER_RABITQ_ONE_BIT_SEARCH].GetBool();
-    }
-    if (params[INDEX_PYRAMID].Contains(RABITQ_ERROR_RATE)) {
-        obj.rabitq_error_rate = params[INDEX_PYRAMID][RABITQ_ERROR_RATE].GetFloat();
-        CHECK_ARGUMENT(std::isfinite(obj.rabitq_error_rate),
-                       fmt::format("rabitq_error_rate must be finite and positive, got {}",
-                                   obj.rabitq_error_rate));
-        CHECK_ARGUMENT(obj.rabitq_error_rate > 0.0F,
-                       fmt::format("rabitq_error_rate must be finite and positive, got {}",
-                                   obj.rabitq_error_rate));
-    }
-    std::unordered_set<std::string> seen_names;
-    if (params[INDEX_PYRAMID].Contains(PYRAMID_PARAMETER_HIERARCHIES)) {
-        const auto& hierarchies_json = params[INDEX_PYRAMID][PYRAMID_PARAMETER_HIERARCHIES];
-        CHECK_ARGUMENT(hierarchies_json.IsArray(), "pyramid hierarchies must be an array");
-        CHECK_ARGUMENT(not hierarchies_json.GetInnerJson()->empty(),
-                       "pyramid hierarchies must not be empty");
-
-        for (const auto& hierarchy_raw_json : *hierarchies_json.GetInnerJson()) {
-            JsonType hierarchy_json;
-            *hierarchy_json.GetInnerJson() = hierarchy_raw_json;
-            CHECK_ARGUMENT(hierarchy_json.IsString(), "pyramid hierarchy name must be a string");
-            append_hierarchy_selector(obj, seen_names, hierarchy_json.GetString());
-        }
-    }
-    if (params[INDEX_PYRAMID].Contains(PYRAMID_PARAMETER_HIERARCHY_OP)) {
-        CHECK_ARGUMENT(obj.hierarchies.size() >= 2,
-                       "pyramid hierarchy_op requires at least two hierarchies");
-        CHECK_ARGUMENT(params[INDEX_PYRAMID][PYRAMID_PARAMETER_HIERARCHY_OP].IsString(),
-                       "pyramid hierarchy_op must be a string");
-        obj.hierarchy_op =
-            parse_hierarchy_op(params[INDEX_PYRAMID][PYRAMID_PARAMETER_HIERARCHY_OP].GetString());
-    }
+    obj.ReadEfSearch(pyramid, INDEX_PYRAMID, EfSearchPolicy::RequiredLegacy);
+    kSubindexEfSearch.Read(pyramid, obj);
+    obj.ReadTraversalHopLimit(pyramid, false);
+    obj.has_rabitq_one_bit_search = obj.ReadOneBitSearch(pyramid, false);
+    obj.ReadRaBitQErrorRate(pyramid, false);
+    kHierarchySelection.Read(pyramid, obj);
+    kHierarchyOperation.Read(pyramid, obj);
     CHECK_ARGUMENT(obj.hierarchies.size() <= 1 || obj.hierarchy_op != HierarchyOp::SINGLE,
                    "pyramid hierarchy_op is required for multiple hierarchies");
     return obj;

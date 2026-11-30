@@ -19,19 +19,51 @@
 
 #include <algorithm>
 #include <limits>
+#include <nlohmann/json.hpp>
 
 #include "inner_string_params.h"
+#include "ivf_search_parameter_probe.h"
 #include "utils/param_compat_macros.h"
 #include "vsag/constants.h"
 namespace vsag {
+
+namespace {
+struct BuildOptionRoute {
+    const char* outer;
+    const char* inner;
+};
+const BuildOptionRoute kPreciseLayout{IVF_PRECISE_CODES_LAYOUT, PRECISE_CODES_LAYOUT_KEY};
+const BuildOptionRoute kBucketsPerData{BUCKET_PER_DATA_KEY, BUCKET_PER_DATA_KEY};
+const BuildOptionRoute kGraphThreshold{GRAPH_BUILD_THRESHOLD_KEY, GRAPH_BUILD_THRESHOLD_KEY};
+}  // namespace
+
+bool
+IVFParameter::MapBuildOption(std::string_view key, const JsonType& value, JsonType& json) {
+    for (const auto& route : {kPreciseLayout, kBucketsPerData, kGraphThreshold}) {
+        if (key == route.outer) {
+            json[route.inner].SetJson(value);
+            return true;
+        }
+    }
+    return false;
+}
+
+void
+IVFParameter::ValidateRaBitQSplitLayout(const JsonType& json) {
+    // Check the mapped JSON before narrowing buckets_per_data into BucketIdType.
+    CHECK_ARGUMENT(json[kBucketsPerData.inner].GetInt() == 1,
+                   "IVF RaBitQ split storage requires buckets_per_data=1");
+    CHECK_ARGUMENT(json[kGraphThreshold.inner].GetInt() == 0,
+                   "IVF RaBitQ split storage does not support bucket graphs");
+}
 
 void
 IVFParameter::FromJson(const JsonType& json) {
     InnerIndexParameter::FromJson(json);
 
     this->precise_codes_layout = PRECISE_CODES_LAYOUT_VALUE_FLAT;
-    if (json.Contains(PRECISE_CODES_LAYOUT_KEY)) {
-        this->precise_codes_layout = json[PRECISE_CODES_LAYOUT_KEY].GetString();
+    if (json.Contains(kPreciseLayout.inner)) {
+        this->precise_codes_layout = json[kPreciseLayout.inner].GetString();
     }
     CHECK_ARGUMENT(
         this->precise_codes_layout == PRECISE_CODES_LAYOUT_VALUE_FLAT ||
@@ -41,8 +73,8 @@ IVFParameter::FromJson(const JsonType& json) {
                     PRECISE_CODES_LAYOUT_VALUE_FLAT,
                     PRECISE_CODES_LAYOUT_VALUE_BUCKET));
 
-    if (json.Contains(BUCKET_PER_DATA_KEY)) {
-        this->buckets_per_data = static_cast<BucketIdType>(json[BUCKET_PER_DATA_KEY].GetInt());
+    if (json.Contains(kBucketsPerData.inner)) {
+        this->buckets_per_data = static_cast<BucketIdType>(json[kBucketsPerData.inner].GetInt());
     }
 
     if (this->use_reorder && this->precise_codes_layout == PRECISE_CODES_LAYOUT_VALUE_FLAT &&
@@ -106,8 +138,8 @@ IVFParameter::FromJson(const JsonType& json) {
             std::max(static_cast<int64_t>(MAX_TRAIN_COUNT), bucket_sample_count);
     }
 
-    if (json.Contains(GRAPH_BUILD_THRESHOLD_KEY)) {
-        this->graph_build_threshold = json[GRAPH_BUILD_THRESHOLD_KEY].GetInt();
+    if (json.Contains(kGraphThreshold.inner)) {
+        this->graph_build_threshold = json[kGraphThreshold.inner].GetInt();
         if (this->graph_build_threshold < 0) {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 fmt::format("graph_build_threshold must be non-negative, got {}",
@@ -127,6 +159,13 @@ IVFParameter::FromJson(const JsonType& json) {
     }
 }
 
+void
+IVFParameter::WriteBuildOptions(JsonType& json) const {
+    json[kPreciseLayout.inner].SetString(this->precise_codes_layout);
+    json[kBucketsPerData.inner].SetInt(this->buckets_per_data);
+    json[kGraphThreshold.inner].SetInt(this->graph_build_threshold);
+}
+
 JsonType
 IVFParameter::ToJson() const {
     JsonType json = InnerIndexParameter::ToJson();
@@ -134,9 +173,7 @@ IVFParameter::ToJson() const {
     json[BUCKET_PARAMS_KEY].SetJson(this->bucket_param->ToJson());
     json[IVF_PARTITION_STRATEGY_PARAMS_KEY].SetJson(
         this->ivf_partition_strategy_parameter->ToJson());
-    json[PRECISE_CODES_LAYOUT_KEY].SetString(this->precise_codes_layout);
-    json[BUCKET_PER_DATA_KEY].SetInt(this->buckets_per_data);
-    json[GRAPH_BUILD_THRESHOLD_KEY].SetInt(this->graph_build_threshold);
+    WriteBuildOptions(json);
     return json;
 }
 bool
@@ -156,41 +193,87 @@ IVFParameter::CheckCompatibility(const ParamPtr& other) const {
     return true;
 }
 
+namespace {
+
+struct SearchOption {
+    const char* key;
+    bool required;
+    void (*read)(IVFSearchParameters&, const JsonType&);
+};
+
+const SearchOption kDisableBucketScan{
+    IVF_SEARCH_PARAM_DISABLE_BUCKET_SCAN,
+    false,
+    [](IVFSearchParameters& param, const JsonType& value) {
+        param.disable_bucket_scan = value.GetBool();
+    },
+};
+
+const SearchOption kSearchOptions[] = {
+    {IVF_SEARCH_PARAM_SCAN_BUCKETS_COUNT,
+     true,
+     [](IVFSearchParameters& param, const JsonType& value) {
+         param.scan_buckets_count = value.GetInt();
+     }},
+    kDisableBucketScan,
+    {GNO_IMI_SEARCH_PARAM_FIRST_ORDER_SCAN_RATIO,
+     false,
+     [](IVFSearchParameters& param, const JsonType& value) {
+         param.first_order_scan_ratio = value.GetFloat();
+     }},
+};
+
+}  // namespace
+
+bool
+IsIVFBucketScanDisabled(const nlohmann::json& params) {
+    const auto ivf = params.find(INDEX_TYPE_IVF);
+    if (ivf == params.end()) {
+        return false;
+    }
+    const auto disable_scan = ivf->find(kDisableBucketScan.key);
+    return disable_scan != ivf->end() && disable_scan->is_boolean() && disable_scan->get<bool>();
+}
+
 IVFSearchParameters
 IVFSearchParameters::FromJson(const std::string& json_string) {
-    JsonType params = JsonType::Parse(json_string);
+    return FromParsedJson(JsonType::Parse(json_string));
+}
 
+IVFSearchParameters
+IVFSearchParameters::FromParsedJson(const JsonType& params) {
     IVFSearchParameters obj;
 
     CHECK_ARGUMENT(params.Contains(INDEX_TYPE_IVF),
                    fmt::format("parameters must contains {}", INDEX_TYPE_IVF));
 
-    obj.IndexSearchParameter::FromJson(params[INDEX_TYPE_IVF]);
+    const auto ivf = params[INDEX_TYPE_IVF];
+    RejectUnknownParameterKeys(
+        ivf,
+        [](std::string_view key) {
+            if (IsGraphBudgetSearchKey(key)) {
+                return true;
+            }
+            for (const auto& option : kSearchOptions) {
+                if (key == option.key) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        INDEX_TYPE_IVF);
+    obj.IndexSearchParameter::FromJson(ivf);
 
-    // set obj.scan_buckets_count
-    CHECK_ARGUMENT(params[INDEX_TYPE_IVF].Contains(IVF_SEARCH_PARAM_SCAN_BUCKETS_COUNT),
-                   fmt::format("parameters[{}] must contains {}",
-                               INDEX_TYPE_IVF,
-                               IVF_SEARCH_PARAM_SCAN_BUCKETS_COUNT));
-    obj.scan_buckets_count = params[INDEX_TYPE_IVF][IVF_SEARCH_PARAM_SCAN_BUCKETS_COUNT].GetInt();
-
-    if (params[INDEX_TYPE_IVF].Contains(IVF_SEARCH_PARAM_DISABLE_BUCKET_SCAN)) {
-        obj.disable_bucket_scan =
-            params[INDEX_TYPE_IVF][IVF_SEARCH_PARAM_DISABLE_BUCKET_SCAN].GetBool();
-    }
-
-    // set obj.first_order_scan_ratio
-    if (params[INDEX_TYPE_IVF].Contains(GNO_IMI_SEARCH_PARAM_FIRST_ORDER_SCAN_RATIO)) {
-        obj.first_order_scan_ratio =
-            params[INDEX_TYPE_IVF][GNO_IMI_SEARCH_PARAM_FIRST_ORDER_SCAN_RATIO].GetFloat();
-    }
-
-    if (params[INDEX_TYPE_IVF].Contains(IVF_SEARCH_PARAM_EF_SEARCH)) {
-        auto ef_val = params[INDEX_TYPE_IVF][IVF_SEARCH_PARAM_EF_SEARCH].GetInt();
-        if (ef_val > 0) {
-            obj.ef_search = ef_val;
+    for (const auto& option : kSearchOptions) {
+        if (ivf.Contains(option.key)) {
+            option.read(obj, ivf[option.key]);
+        } else if (option.required) {
+            CHECK_ARGUMENT(
+                false, fmt::format("parameters[{}] must contains {}", INDEX_TYPE_IVF, option.key));
         }
     }
+
+    obj.ReadEfSearch(ivf, INDEX_TYPE_IVF, EfSearchPolicy::OptionalPositiveLegacy);
 
     return obj;
 }

@@ -126,3 +126,39 @@ TEST_CASE("Invalid Cases Test", "[ut][TransformQuantizerParameter]") {
     REQUIRE_THROWS(param->FromString(invalid_chain3));
     REQUIRE_THROWS(param->FromString(invalid_chain4));
 }
+
+TEST_CASE("Transform quantizer preserves PQ and transform settings through JSON",
+          "[ut][TransformQuantizerParameter]") {
+    const auto input =
+        JsonType::Parse(R"({"type":"tq","tq_chain":"pca,pq","pca_dim":32,"pq_dim":8})");
+    const auto original = QuantizerParameter::GetQuantizerParameterByJson(input);
+    const auto json = original->ToJson();
+    REQUIRE(json[PCA_DIM_KEY].GetInt() == 32);
+    REQUIRE(json[PRODUCT_QUANTIZATION_DIM_KEY].GetInt() == 8);
+    const auto restored = QuantizerParameter::GetQuantizerParameterByJson(json);
+    REQUIRE(original->CheckCompatibility(restored));
+}
+
+TEST_CASE("TQ preserves the shared PCA dimension for its RaBitQ child",
+          "[ut][TransformQuantizerParameter]") {
+    TransformQuantizerParameter param;
+    param.FromString(R"({"tq_chain":"pca,rabitq","pca_dim":32,"input_dim":64})");
+    const auto child_config = param.BottomQuantizerConfig();
+    REQUIRE_FALSE(child_config.Contains(TQ_CHAIN_KEY));
+    REQUIRE_FALSE(child_config.Contains(INPUT_DIM_KEY));
+    const auto child = QuantizerParameter::GetQuantizerParameterByJson(child_config);
+    REQUIRE(child->ToJson()[PCA_DIM_KEY].GetUint64() == 32);
+}
+
+TEST_CASE("TQ projection isolates transformer dimensions from PQ",
+          "[ut][TransformQuantizerParameter]") {
+    TransformQuantizerParameter param;
+    param.FromString(R"({"tq_chain":"pca,pq","pca_dim":32,"input_dim":64,"pq_dim":8})");
+    const auto before = param.ToJson().Dump();
+    const auto child = param.BottomQuantizerConfig();
+    REQUIRE(child[TYPE_KEY].GetString() == "pq");
+    REQUIRE_FALSE(child.Contains(PCA_DIM_KEY));
+    REQUIRE_FALSE(child.Contains(INPUT_DIM_KEY));
+    REQUIRE(child[PRODUCT_QUANTIZATION_DIM_KEY].GetInt() == 8);
+    REQUIRE(param.ToJson().Dump() == before);
+}

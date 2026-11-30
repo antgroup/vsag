@@ -17,34 +17,52 @@
 
 #include <fmt/format.h>
 
-#include "inner_string_params.h"
 #include "utils/param_compat_macros.h"
+#include "vsag/constants.h"
 
 namespace vsag {
 
+namespace {
+struct BucketCountField {
+    const char* key;
+    int32_t GNOIMIParameter::* member;
+};
+
+const BucketCountField kFirstOrder{GNO_IMI_FIRST_ORDER_BUCKETS_COUNT,
+                                   &GNOIMIParameter::first_order_buckets_count};
+const BucketCountField kSecondOrder{GNO_IMI_SECOND_ORDER_BUCKETS_COUNT,
+                                    &GNOIMIParameter::second_order_buckets_count};
+}  // namespace
+
 GNOIMIParameter::GNOIMIParameter() = default;
+
+const char*
+GNOIMIParameter::FindBucketCountKey(std::string_view key) {
+    for (const auto& field : {kFirstOrder, kSecondOrder}) {
+        if (key == field.key) {
+            return field.key;
+        }
+    }
+    return nullptr;
+}
 
 void
 GNOIMIParameter::FromJson(const JsonType& json) {
-    CHECK_ARGUMENT(
-        json.Contains(GNO_IMI_FIRST_ORDER_BUCKETS_COUNT_KEY),
-        fmt::format("ivf parameters must contains {}", GNO_IMI_FIRST_ORDER_BUCKETS_COUNT_KEY));
-    this->first_order_buckets_count =
-        static_cast<int32_t>(json[GNO_IMI_FIRST_ORDER_BUCKETS_COUNT_KEY].GetInt());
-
-    if (json.Contains(GNO_IMI_SECOND_ORDER_BUCKETS_COUNT_KEY)) {
-        this->second_order_buckets_count =
-            static_cast<int32_t>(json[GNO_IMI_SECOND_ORDER_BUCKETS_COUNT_KEY].GetInt());
-    } else {
-        this->second_order_buckets_count = this->first_order_buckets_count;
-    }
+    RejectUnknownParameterKeys(json, {kFirstOrder.key, kSecondOrder.key}, "gno_imi");
+    CHECK_ARGUMENT(json.Contains(kFirstOrder.key),
+                   fmt::format("ivf parameters must contains {}", kFirstOrder.key));
+    this->*kFirstOrder.member = static_cast<int32_t>(json[kFirstOrder.key].GetInt());
+    this->*kSecondOrder.member = json.Contains(kSecondOrder.key)
+                                     ? static_cast<int32_t>(json[kSecondOrder.key].GetInt())
+                                     : this->*kFirstOrder.member;
 }
 
 JsonType
 GNOIMIParameter::ToJson() const {
     JsonType json;
-    json[GNO_IMI_FIRST_ORDER_BUCKETS_COUNT_KEY].SetInt(this->first_order_buckets_count);
-    json[GNO_IMI_SECOND_ORDER_BUCKETS_COUNT_KEY].SetInt(this->second_order_buckets_count);
+    for (const auto& field : {kFirstOrder, kSecondOrder}) {
+        json[field.key].SetInt(this->*field.member);
+    }
     return json;
 }
 bool

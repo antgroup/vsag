@@ -19,26 +19,21 @@
 
 namespace vsag {
 
-BufferIOParameter::BufferIOParameter() : IOParameter(IO_TYPE_VALUE_BUFFER_IO) {
+BufferIOParameter::BufferIOParameter() : FileIOParameter(IO_TYPE_VALUE_BUFFER_IO) {
 }
 
 BufferIOParameter::BufferIOParameter(const vsag::JsonType& json)
-    : IOParameter(IO_TYPE_VALUE_BUFFER_IO) {
+    : FileIOParameter(IO_TYPE_VALUE_BUFFER_IO) {
     this->FromJson(json);  // NOLINT(clang-analyzer-optin.cplusplus.VirtualCall)
 }
 
 void
 BufferIOParameter::FromJson(const JsonType& json) {
-    CHECK_ARGUMENT(json.Contains(IO_FILE_PATH_KEY), "miss file_path param in buffer io type");
-    this->path_ = json[IO_FILE_PATH_KEY].GetString();
+    ReadFilePath(json, "miss file_path param in buffer io type");
 }
 
 JsonType
 BufferIOParameter::ToJson() const {
-    JsonType json;
-    json[TYPE_KEY].SetString(IO_TYPE_VALUE_BUFFER_IO);
-    json[IO_FILE_PATH_KEY].SetString(this->path_);
-    AppendCommonConfig(json);
-    return json;
+    return FileConfigToJson();
 }
 }  // namespace vsag

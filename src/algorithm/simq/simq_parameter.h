@@ -22,8 +22,27 @@
 
 namespace vsag {
 
-class SIMQParameter : public InnerIndexParameter {
+// Index defaults and query overrides use the same keys and value types.
+struct SIMQSearchBudget {
+    int64_t coarse_k;
+    int64_t rerank_k;
+
+protected:
+    void
+    ReadSearchBudget(const JsonType& json);
+
+    void
+    WriteSearchBudget(JsonType& json) const;
+};
+
+class SIMQParameter : public InnerIndexParameter, public SIMQSearchBudget {
 public:
+    SIMQParameter() : SIMQSearchBudget{8, 100} {
+    }
+
+    static bool
+    IsFlatBuildOption(std::string_view key);
+
     void
     FromJson(const JsonType& json) override;
 
@@ -40,10 +59,6 @@ public:
     int64_t split_start_idx{32};     // index within sorted cluster where new cluster begins
     int64_t random_seed{42};
     bool enable_build_centroid_updates{false};
-
-    // Search parameters (index-level defaults, overridable per-query)
-    int64_t coarse_k{8};    // clusters searched per query token
-    int64_t rerank_k{100};  // docs reranked with exact MaxSim
 
     // Token-vector quantization: "fp32" (default), "fp16", "bf16",
     // "sq8_uniform", or "int8".  Controls the storage format of multi-vector
@@ -69,13 +84,16 @@ public:
 
 DEFINE_POINTER(SIMQParameter);
 
-class SIMQSearchParameters : public IndexSearchParameter {
+class SIMQSearchParameters : public IndexSearchParameter, public SIMQSearchBudget {
 public:
-    int64_t coarse_k{-1};  // -1 means use index default
-    int64_t rerank_k{-1};  // -1 means use index default
+    SIMQSearchParameters() : SIMQSearchBudget{-1, -1} {
+    }
 
     static SIMQSearchParameters
     FromJson(const std::string& json_string);
+
+    static SIMQSearchParameters
+    FromParsedJson(const JsonType& params);
 };
 
 }  // namespace vsag

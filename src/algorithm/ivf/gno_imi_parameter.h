@@ -16,6 +16,8 @@
 #pragma once
 #include <fmt/format.h>
 
+#include <string_view>
+
 #include "datacell/bucket_datacell_parameter.h"
 #include "inner_string_params.h"
 #include "parameter.h"
@@ -25,6 +27,9 @@ namespace vsag {
 class GNOIMIParameter : public Parameter {
 public:
     explicit GNOIMIParameter();
+
+    static const char*
+    FindBucketCountKey(std::string_view key);
 
     void
     FromJson(const JsonType& json) override;

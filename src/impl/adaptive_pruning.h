@@ -16,6 +16,7 @@
 #pragma once
 
 #include <functional>
+#include <string_view>
 
 #include "parameter.h"
 
@@ -26,6 +27,9 @@ struct AdaptivePruningParameter {
     float adjust_step{0.06F};
     bool apply_to_reverse{false};
     bool apply_to_upper{false};
+
+    static bool
+    IsConfigKey(std::string_view key);
 
     void
     FromJson(const JsonType& json);

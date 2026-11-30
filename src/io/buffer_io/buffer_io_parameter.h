@@ -19,7 +19,7 @@
 #include "utils/pointer_define.h"
 namespace vsag {
 DEFINE_POINTER(BufferIOParameter);
-class BufferIOParameter : public IOParameter {
+class BufferIOParameter : public FileIOParameter {
 public:
     BufferIOParameter();
 
@@ -30,9 +30,6 @@ public:
 
     JsonType
     ToJson() const override;
-
-public:
-    std::string path_{};
 };
 
 }  // namespace vsag

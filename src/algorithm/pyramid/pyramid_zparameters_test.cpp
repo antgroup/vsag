@@ -138,6 +138,33 @@ TEST_CASE("Pyramid Parameters Test", "[ut][PyramidParameters]") {
     vsag::ParameterTest::TestToJson(param);
 }
 
+TEST_CASE("Pyramid derives precise reorder source from ordinary storage",
+          "[ut][PyramidParameters]") {
+    PyramidDefaultParam defaults;
+    auto input = vsag::JsonType::Parse(generate_pyramid(defaults));
+    input[vsag::REORDER_SOURCE_KEY].SetString(vsag::HGRAPH_REORDER_SOURCE_BASE);
+
+    vsag::PyramidParameters original;
+    original.FromJson(input);
+    REQUIRE(original.use_reorder);
+    REQUIRE(original.reorder_source == vsag::HGRAPH_REORDER_SOURCE_PRECISE);
+    REQUIRE(original.precise_codes_param != nullptr);
+    const auto output = original.ToJson();
+    REQUIRE(output.Contains(vsag::PRECISE_CODES_KEY));
+
+    vsag::PyramidParameters restored;
+    restored.FromJson(output);
+    REQUIRE(restored.reorder_source == vsag::HGRAPH_REORDER_SOURCE_PRECISE);
+    REQUIRE(restored.precise_codes_param != nullptr);
+    REQUIRE(original.precise_codes_param->CheckCompatibility(restored.precise_codes_param));
+
+    input[vsag::USE_REORDER_KEY].SetBool(false);
+    original.FromJson(input);
+    REQUIRE_FALSE(original.use_reorder);
+    REQUIRE(original.precise_codes_param == nullptr);
+    REQUIRE_FALSE(original.ToJson().Contains(vsag::PRECISE_CODES_KEY));
+}
+
 TEST_CASE("Pyramid accepts PiPNN as a batch graph builder", "[ut][PyramidParameters][pipnn]") {
     PyramidDefaultParam index_param;
     index_param.graph_type = vsag::GRAPH_TYPE_VALUE_PIPNN;
@@ -268,6 +295,13 @@ TEST_CASE("Pyramid Hierarchy Parameters Test", "[ut][PyramidParameters][hierarch
         REQUIRE((*h_json)[0]["alpha"] == 1.5F);
         REQUIRE((*h_json)[1]["ef_construction"] == 800);
         REQUIRE((*h_json)[1]["index_min_size"] == 50);
+        vsag::PyramidParameters restored;
+        restored.FromJson(output);
+        REQUIRE(restored.hierarchies.size() == param->hierarchies.size());
+        for (uint64_t i = 0; i < restored.hierarchies.size(); ++i) {
+            CAPTURE(i);
+            REQUIRE(restored.hierarchies[i].CheckCompatibility(param->hierarchies[i]));
+        }
     }
 
     SECTION("string shorthand inherits all top-level build params") {
@@ -301,6 +335,10 @@ TEST_CASE("Pyramid Hierarchy Parameters Test", "[ut][PyramidParameters][hierarch
         REQUIRE_THROWS(ParsePyramidWithHierarchies(
             nlohmann::json::array({{{"name", "site"}, {"index_min_size", -1}}})));
         REQUIRE_THROWS(ParsePyramidWithHierarchies(nlohmann::json::array({{{"foo", "site"}}})));
+        // A valid name must not hide a misspelled optional field.
+        REQUIRE_THROWS_AS(ParsePyramidWithHierarchies(
+                              nlohmann::json::array({{{"name", "site"}, {"max_degre", 64}}})),
+                          vsag::VsagException);
         REQUIRE_THROWS_AS(ParsePyramidWithHierarchies(nlohmann::json::array({1})),
                           vsag::VsagException);
         REQUIRE_THROWS_AS(ParsePyramidWithHierarchies(nlohmann::json::array({true})),
@@ -1096,4 +1134,13 @@ TEST_CASE("Pyramid PiPNN adaptive policy maps validates and restores",
         config["pipnn_adaptive_pruning_adjust_step"].SetFloat(0.51F);
         REQUIRE_THROWS(parse(config));
     }
+}
+
+TEST_CASE("Pyramid search rejects misspelled tuning keys", "[ut][PyramidParameter]") {
+    REQUIRE_THROWS(
+        vsag::PyramidSearchParameters::FromJson(R"({"pyramid":{"ef_search":20,"hops_limt":5}})"));
+    const auto parsed = vsag::PyramidSearchParameters::FromJson(
+        R"({"pyramid":{"ef_search":20,"hops_limit":5,"factor":1.5},"threshold":0.5})");
+    REQUIRE(parsed.hops_limit == 5);
+    REQUIRE(parsed.topk_factor == 1.5F);
 }

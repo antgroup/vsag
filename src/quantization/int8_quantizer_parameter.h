@@ -17,22 +17,12 @@
 
 #include "quantizer_parameter.h"
 
-// TODO: refactor with FP32QuantizerParameter
 namespace vsag {
-class INT8QuantizerParameter : public QuantizerParameter {
+class INT8QuantizerParameter : public MoldQuantizerParameter {
 public:
     INT8QuantizerParameter();
 
     ~INT8QuantizerParameter() override = default;
-
-    void
-    FromJson(const JsonType& json) override;
-
-    JsonType
-    ToJson() const override;
-
-public:
-    bool hold_molds{false};
 };
 
 using INT8QuantizerParamPtr = std::shared_ptr<INT8QuantizerParameter>;

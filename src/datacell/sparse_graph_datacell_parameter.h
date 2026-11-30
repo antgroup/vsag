@@ -23,7 +23,7 @@
 
 namespace vsag {
 DEFINE_POINTER2(SparseGraphDatacellParam, SparseGraphDatacellParameter);
-class SparseGraphDatacellParameter : public GraphInterfaceParameter {
+class SparseGraphDatacellParameter : public RemovableGraphParameter {
 public:
     SparseGraphDatacellParameter();
 
@@ -37,7 +37,5 @@ public:
     CheckCompatibility(const vsag::ParamPtr& other) const override;
 
 public:
-    bool support_delete_{false};
-    uint32_t remove_flag_bit_{8};
 };
 }  // namespace vsag

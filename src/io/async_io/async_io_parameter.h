@@ -20,7 +20,7 @@
 
 namespace vsag {
 DEFINE_POINTER(AsyncIOParameter);
-class AsyncIOParameter : public IOParameter {
+class AsyncIOParameter : public FileIOParameter {
 public:
     AsyncIOParameter();
 
@@ -31,8 +31,5 @@ public:
 
     JsonType
     ToJson() const override;
-
-public:
-    std::string path_{};
 };
 }  // namespace vsag

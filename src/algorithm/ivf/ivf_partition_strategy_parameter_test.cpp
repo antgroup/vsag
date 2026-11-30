@@ -201,3 +201,12 @@ TEST_CASE("IVF Partition Strategy GPU Settings Do Not Affect Compatibility",
     REQUIRE(host->CheckCompatibility(device));
     REQUIRE(device->CheckCompatibility(host));
 }
+
+TEST_CASE("IVF partition rejects misspelled keys", "[ut][IVFPartitionStrategyParameters]") {
+    vsag::IVFPartitionStrategyParameters param;
+    REQUIRE_THROWS(param.FromString(R"({
+        "partition_strategy_type": "ivf",
+        "ivf_train_type": "kmeans",
+        "route_max_degre": 128
+    })"));
+}

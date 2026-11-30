@@ -48,7 +48,7 @@ TEST_CASE("SparseGraphDataCell Basic Test", "[ut][SparseGraphDataCell]") {
     common_param.allocator_ = allocator;
     auto graph_param = std::make_shared<SparseGraphDatacellParameter>();
     graph_param->max_degree_ = max_degree;
-    graph_param->support_delete_ = is_support_delete;
+    graph_param->support_remove_ = is_support_delete;
     TestSparseGraphDataCell(graph_param, common_param, is_support_delete);
 }
 
@@ -64,7 +64,7 @@ TEST_CASE("SparseGraphDataCell Remove Test", "[ut][SparseGraphDataCell]") {
     common_param.allocator_ = allocator;
     auto graph_param = std::make_shared<SparseGraphDatacellParameter>();
     graph_param->max_degree_ = max_degree;
-    graph_param->support_delete_ = is_support_delete;
+    graph_param->support_remove_ = is_support_delete;
     graph_param->remove_flag_bit_ = remove_flag_bit;
     TestSparseGraphDataCell(graph_param, common_param, is_support_delete);
 }
@@ -81,7 +81,7 @@ TEST_CASE("SparseGraphDataCell Merge Test", "[ut][SparseGraphDataCell]") {
     common_param.allocator_ = allocator;
     auto graph_param = std::make_shared<SparseGraphDatacellParameter>();
     graph_param->max_degree_ = max_degree;
-    graph_param->support_delete_ = is_support_delete;
+    graph_param->support_remove_ = is_support_delete;
 
     auto graph = GraphInterface::MakeInstance(graph_param, common_param);
     GraphInterfaceTest test(graph);
@@ -167,7 +167,7 @@ TEST_CASE("SparseGraphDataCell decodes stored neighbors for reverse-edge updates
     common_param.allocator_ = allocator;
     auto graph_param = std::make_shared<SparseGraphDatacellParameter>();
     graph_param->max_degree_ = 8;
-    graph_param->support_delete_ = true;
+    graph_param->support_remove_ = true;
     graph_param->remove_flag_bit_ = 4;
     graph_param->use_reverse_edges_ = true;
 

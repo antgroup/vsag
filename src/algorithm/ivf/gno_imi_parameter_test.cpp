@@ -54,3 +54,14 @@ TEST_CASE("GNO-IMI CheckCompatibility", "[ut][GNOIMIParameter]") {
     auto other_type_param = std::make_shared<vsag::EmptyParameter>();
     REQUIRE_FALSE(param->CheckCompatibility(other_type_param));
 }
+
+TEST_CASE("GNO-IMI rejects misspelled keys and preserves the fallback", "[ut][GNOIMIParameter]") {
+    vsag::GNOIMIParameter original;
+    REQUIRE_THROWS(original.FromJson(vsag::JsonType::Parse(
+        R"({"first_order_buckets_count":31,"second_order_bucket_count":7})")));
+    original.FromJson(vsag::JsonType::Parse(R"({"first_order_buckets_count":31})"));
+    vsag::GNOIMIParameter restored;
+    restored.FromJson(original.ToJson());
+    REQUIRE(restored.first_order_buckets_count == 31);
+    REQUIRE(restored.second_order_buckets_count == 31);
+}

@@ -15,17 +15,25 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "graph_interface_parameter.h"
 #include "io/common/io_parameter.h"
 #include "utils/pointer_define.h"
 
 namespace vsag {
 DEFINE_POINTER2(GraphDataCellParam, GraphDataCellParameter);
-class GraphDataCellParameter : public GraphInterfaceParameter {
+class GraphDataCellParameter : public RemovableGraphParameter {
 public:
     GraphDataCellParameter()
-        : GraphInterfaceParameter(GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT) {
+        : RemovableGraphParameter(GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT) {
     }
+
+    static void
+    WriteDefaultCapacityAndRemoval(JsonType& json);
+
+    static bool
+    MapExternalCapacity(std::string_view key, const JsonType& value, JsonType& graph_json);
 
     void
     FromJson(const JsonType& json) override;
@@ -40,8 +48,5 @@ public:
     IOParamPtr io_parameter_{nullptr};
 
     uint64_t init_max_capacity_{100};
-
-    bool support_remove_{false};
-    uint32_t remove_flag_bit_{8};
 };
 }  // namespace vsag

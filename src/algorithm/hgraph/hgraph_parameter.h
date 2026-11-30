@@ -17,9 +17,12 @@
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
 
 #include "../index_search_parameter.h"
 #include "../inner_index_parameter.h"
+#include "algorithm/graph_build_budget_parameter.h"
+#include "algorithm/index_resize_parameter.h"
 #include "data_type.h"
 #include "impl/adaptive_pruning.h"
 #include "impl/pipnn/pipnn_graph_builder.h"
@@ -65,11 +68,26 @@ struct HGraphMCIParameters {
                                                     mcs / incremental_degree_mcs_divisor)));
     }
 };
-class HGraphParameter : public InnerIndexParameter {
+class HGraphParameter : public InnerIndexParameter,
+                        public IndexResizeParameter,
+                        public GraphBuildBudgetParameter,
+                        public GraphSourceIdParameter {
 public:
     explicit HGraphParameter(const JsonType& json);
 
     HGraphParameter();
+
+    static void
+    WriteExternalBuildDefaults(JsonType& json);
+
+    static bool
+    MapExternalBuildFlag(std::string_view key, const JsonType& value, JsonType& json);
+
+    static bool
+    MapExternalStoragePolicy(const std::string& key, const JsonType& value, JsonType& json);
+
+    static constexpr const char* kMergeStrategyKey = "merge_strategy";
+    static constexpr const char* kFgimRefinementIterationsKey = "fgim_refinement_iterations";
 
     void
     FromJson(const JsonType& json) override;
@@ -98,9 +116,6 @@ public:
     bool build_by_base{false};
     bool rabitq_fused_datacell{false};
 
-    uint64_t ef_construction{400};
-    uint64_t resize_increase_count_bit{DEFAULT_RESIZE_INCREASE_COUNT_BIT};
-    float alpha{1.0F};
     AdaptivePruningParameter adaptive_pruning;
 
     bool support_duplicate{false};
@@ -108,7 +123,6 @@ public:
     float duplicate_distance_threshold{0.0F};
     bool support_force_remove{false};
 
-    bool persist_source_id{false};
     bool use_conjugate_graph{false};
 
     HGraphMCIParameters mci_parameters{};
@@ -118,7 +132,7 @@ public:
     std::string name;
 };
 
-class HGraphSearchParameters : public IndexSearchParameter {
+class HGraphSearchParameters : public GraphTraversalSearchParameter {
 public:
     static HGraphSearchParameters
     FromJson(const std::string& json_string);
@@ -128,11 +142,8 @@ public:
     FromParsedJson(const JsonType& params);
 
 public:
-    int64_t ef_search{30};
-    uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
     bool use_reorder{false};
     bool use_extra_info_filter{false};
-    bool rabitq_one_bit_search{false};
     bool use_mci{true};
     // Dynamic neighbor traversal: expand the sparse Hgraph neighbors and the MCI
     // clique members inside one traversal, with the MCI part bounded by the
@@ -169,13 +180,14 @@ public:
     // valid inner ids using the best available flatten codes. Default 0
     // preserves existing behaviour.
     float brute_force_threshold{0.0F};
-    float rabitq_error_rate{std::numeric_limits<float>::quiet_NaN()};
     float skip_ratio{0.2F};
     FilterSearchSkipStrategyType skip_strategy_type{
         FilterSearchSkipStrategyType::DETERMINISTIC_ACCUMULATIVE};
 
 private:
-    HGraphSearchParameters() = default;
+    HGraphSearchParameters() {
+        ef_search = 30;
+    }
 };
 
 }  // namespace vsag

@@ -218,6 +218,28 @@ TEST_CASE("SINDIV2 rerank io derives file path", "[ut][SINDIV2Parameter]") {
             "/tmp/sindi_v2.index.rerank");
 }
 
+TEST_CASE("SINDIV2 storage configuration survives a fresh-object round trip",
+          "[ut][SINDIV2Parameter]") {
+    auto input = JsonType::Parse(R"({
+        "use_reorder": true,
+        "posting_cache_capacity_bytes": 8192,
+        "rerank_layout": 8,
+        "term_io": {"type": "mmap_io", "file_path": "/tmp/sindi_v2.roundtrip"},
+        "rerank_io": {"type": "mmap_io"}
+    })");
+    SINDIV2Parameter original;
+    original.FromJson(input);
+    const auto output = original.ToJson();
+    REQUIRE(output["term_io"][IO_FILE_PATH_KEY].GetString() == "/tmp/sindi_v2.roundtrip");
+    REQUIRE(output["rerank_io"][IO_FILE_PATH_KEY].GetString() == "/tmp/sindi_v2.roundtrip.rerank");
+
+    SINDIV2Parameter restored;
+    restored.FromJson(output);
+    REQUIRE(restored.posting_cache_capacity_bytes == 8192);
+    REQUIRE(restored.rerank_layout == 8);
+    REQUIRE(restored.ToString() == original.ToString());
+}
+
 TEST_CASE("SINDIV2 parameter compatibility ignores io type", "[ut][SINDIV2Parameter]") {
     auto mmap_param_str = R"({
         "term_id_limit": 30109,
@@ -481,4 +503,11 @@ TEST_CASE("SINDIV2 posting cache capacity", "[ut][SINDIV2Parameter]") {
         REQUIRE_THROWS(parameter.FromJson(
             JsonType::Parse(std::string("{\"posting_cache_capacity_bytes\":") + invalid + "}")));
     }
+}
+
+TEST_CASE("sindi_v2 rejects misspelled sparse search parameters", "[ut][SINDIV2Parameter]") {
+    vsag::SINDIV2SearchParameter params;
+    REQUIRE_THROWS(params.FromJson(vsag::JsonType::Parse(R"({"sindi_v2":{"n_canddiate":32}})")));
+    params.FromJson(vsag::JsonType::Parse(R"({"sindi_v2":{"n_candidate":32},"threshold":0.5})"));
+    REQUIRE(params.n_candidate == 32);
 }

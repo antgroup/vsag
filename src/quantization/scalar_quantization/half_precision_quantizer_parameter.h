@@ -23,23 +23,12 @@
 namespace vsag {
 
 template <typename Format>
-class HalfPrecisionQuantizerParameter : public QuantizerParameter {
+class HalfPrecisionQuantizerParameter : public TypeOnlyQuantizerParameter {
 public:
-    HalfPrecisionQuantizerParameter() : QuantizerParameter(Format::TYPE_NAME) {
+    HalfPrecisionQuantizerParameter() : TypeOnlyQuantizerParameter(Format::TYPE_NAME) {
     }
 
     ~HalfPrecisionQuantizerParameter() override = default;
-
-    void
-    FromJson(const JsonType& json) override {
-    }
-
-    JsonType
-    ToJson() const override {
-        JsonType json;
-        json[TYPE_KEY].SetString(Format::TYPE_NAME);
-        return json;
-    }
 };
 
 using FP16QuantizerParameter = HalfPrecisionQuantizerParameter<FP16Format>;

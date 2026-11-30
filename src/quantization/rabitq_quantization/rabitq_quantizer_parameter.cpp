@@ -16,11 +16,70 @@
 #include "rabitq_quantizer_parameter.h"
 
 #include <cmath>
+#include <type_traits>
 
 #include "inner_string_params.h"
 #include "utils/param_compat_macros.h"
 
 namespace vsag {
+
+namespace {
+template <typename T>
+struct Field {
+    const char* key;
+    T RaBitQuantizerParameter::* member;
+    T (JsonType::*get)() const;
+
+    template <typename Validate = void (*)(const JsonType&)>
+    void
+    Read(const JsonType& json,
+         RaBitQuantizerParameter& parameter,
+         Validate validate = nullptr) const {
+        if (json.Contains(key)) {
+            const auto value = json[key];
+            parameter.*member = (value.*get)();
+            if (validate != nullptr) {
+                validate(value);
+            }
+        }
+    }
+
+    void
+    Write(JsonType& json, const RaBitQuantizerParameter& parameter) const {
+        if constexpr (std::is_same_v<T, uint64_t>) {
+            json[key].SetUint64(parameter.*member);
+        } else if constexpr (std::is_same_v<T, float>) {
+            json[key].SetFloat(parameter.*member);
+        } else if constexpr (std::is_same_v<T, bool>) {
+            json[key].SetBool(parameter.*member);
+        } else {
+            static_assert(std::is_same_v<T, std::string>);
+            json[key].SetString(parameter.*member);
+        }
+    }
+};
+
+const Field kPCADim{PCA_DIM_KEY, &RaBitQuantizerParameter::pca_dim_, &JsonType::GetUint64};
+const Field kQueryBits{RABITQ_BITS_PER_DIM_QUERY,
+                       &RaBitQuantizerParameter::num_bits_per_dim_query_,
+                       &JsonType::GetUint64};
+const Field kBaseBits{RABITQ_BITS_PER_DIM_BASE,
+                      &RaBitQuantizerParameter::num_bits_per_dim_base_,
+                      &JsonType::GetUint64};
+const Field kFilterBits{RABITQ_BITS_PER_DIM_FILTER,
+                        &RaBitQuantizerParameter::num_bits_per_dim_filter_,
+                        &JsonType::GetUint64};
+const Field kVersion{
+    RABITQ_VERSION, &RaBitQuantizerParameter::rabitq_version_, &JsonType::GetString};
+const Field kErrorRate{
+    RABITQ_ERROR_RATE, &RaBitQuantizerParameter::rabitq_error_rate_, &JsonType::GetFloat};
+const Field kUseFht{USE_FHT_KEY, &RaBitQuantizerParameter::use_fht_, &JsonType::GetBool};
+const Field kFastEncode{
+    FAST_ENCODE_RABITQ, &RaBitQuantizerParameter::fast_encode_rabitq_, &JsonType::GetBool};
+const Field kFastEncodeRounds{FAST_ENCODE_RABITQ_ROUNDS,
+                              &RaBitQuantizerParameter::fast_encode_rabitq_rounds_,
+                              &JsonType::GetUint64};
+}  // namespace
 
 RaBitQuantizerParameter::RaBitQuantizerParameter()
     : QuantizerParameter(QUANTIZATION_TYPE_VALUE_RABITQ) {
@@ -28,13 +87,20 @@ RaBitQuantizerParameter::RaBitQuantizerParameter()
 
 void
 RaBitQuantizerParameter::FromJson(const JsonType& json) {
-    if (json.Contains(PCA_DIM_KEY)) {
-        this->pca_dim_ = json[PCA_DIM_KEY].GetUint64();
-    }
-    if (json.Contains(RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY)) {
-        this->num_bits_per_dim_query_ =
-            json[RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY].GetUint64();
-    }
+    ValidateWithLegacyEnvelope(json,
+                               {TYPE_KEY,
+                                kPCADim.key,
+                                kQueryBits.key,
+                                kBaseBits.key,
+                                kFilterBits.key,
+                                kVersion.key,
+                                kErrorRate.key,
+                                kUseFht.key,
+                                kFastEncode.key,
+                                kFastEncodeRounds.key,
+                                SQ4_UNIFORM_TRUNC_RATE});
+    kPCADim.Read(json, *this);
+    kQueryBits.Read(json, *this);
 
     if (num_bits_per_dim_query_ != 4 and num_bits_per_dim_query_ != 32) {
         throw VsagException(
@@ -43,9 +109,7 @@ RaBitQuantizerParameter::FromJson(const JsonType& json) {
                         num_bits_per_dim_query_));
     }
 
-    if (json.Contains(RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY)) {
-        this->num_bits_per_dim_base_ = json[RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY].GetUint64();
-    }
+    kBaseBits.Read(json, *this);
 
     if (num_bits_per_dim_base_ > 8 or num_bits_per_dim_base_ < 1) {
         throw VsagException(
@@ -53,10 +117,7 @@ RaBitQuantizerParameter::FromJson(const JsonType& json) {
             fmt::format("currently, only support rabitq_bits_per_dim_base in [1, 8], but got {}",
                         num_bits_per_dim_base_));
     }
-    if (json.Contains(RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY)) {
-        this->num_bits_per_dim_filter_ =
-            json[RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY].GetUint64();
-    }
+    kFilterBits.Read(json, *this);
     if (num_bits_per_dim_filter_ < 1 or num_bits_per_dim_filter_ > num_bits_per_dim_base_) {
         throw VsagException(
             ErrorType::INVALID_ARGUMENT,
@@ -65,9 +126,7 @@ RaBitQuantizerParameter::FromJson(const JsonType& json) {
                         num_bits_per_dim_filter_,
                         num_bits_per_dim_base_));
     }
-    if (json.Contains(RABITQ_QUANTIZATION_VERSION_KEY)) {
-        this->rabitq_version_ = json[RABITQ_QUANTIZATION_VERSION_KEY].GetString();
-    }
+    kVersion.Read(json, *this);
     if (this->rabitq_version_ != DEFAULT_RABITQ_VERSION and
         not IsSplitVersion(this->rabitq_version_)) {
         throw VsagException(
@@ -82,27 +141,21 @@ RaBitQuantizerParameter::FromJson(const JsonType& json) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "rabitq_version=split requires rabitq_bits_per_dim_query=32");
     }
-    if (json.Contains(RABITQ_QUANTIZATION_ERROR_RATE_KEY)) {
-        this->rabitq_error_rate_ = json[RABITQ_QUANTIZATION_ERROR_RATE_KEY].GetFloat();
-    }
+    kErrorRate.Read(json, *this);
     if (not std::isfinite(this->rabitq_error_rate_) || this->rabitq_error_rate_ <= 0.0F) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             fmt::format("rabitq_error_rate must be finite and positive, got {}",
                                         rabitq_error_rate_));
     }
-    if (json.Contains(USE_FHT_KEY)) {
-        this->use_fht_ = json[USE_FHT_KEY].GetBool();
-    }
-    if (json.Contains(FAST_ENCODE_RABITQ_KEY)) {
-        this->fast_encode_rabitq_ = json[FAST_ENCODE_RABITQ_KEY].GetBool();
-    }
-    if (json.Contains(FAST_ENCODE_RABITQ_ROUNDS_KEY)) {
-        this->fast_encode_rabitq_rounds_ = json[FAST_ENCODE_RABITQ_ROUNDS_KEY].GetUint64();
-        if (not json[FAST_ENCODE_RABITQ_ROUNDS_KEY].IsNumberInteger()) {
-            throw VsagException(ErrorType::INVALID_ARGUMENT,
-                                "fast_encode_rabitq_rounds must be an integer");
-        }
-    }
+    kUseFht.Read(json, *this);
+    kFastEncode.Read(json, *this);
+    kFastEncodeRounds.Read(
+        json, *this, +[](const JsonType& value) {
+            if (not value.IsNumberInteger()) {
+                throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                    "fast_encode_rabitq_rounds must be an integer");
+            }
+        });
     if (this->fast_encode_rabitq_rounds_ < MIN_FAST_ENCODE_RABITQ_ROUNDS or
         this->fast_encode_rabitq_rounds_ > MAX_FAST_ENCODE_RABITQ_ROUNDS) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
@@ -116,16 +169,16 @@ RaBitQuantizerParameter::FromJson(const JsonType& json) {
 JsonType
 RaBitQuantizerParameter::ToJson() const {
     JsonType json;
-    json[TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_RABITQ);
-    json[PCA_DIM_KEY].SetUint64(this->pca_dim_);
-    json[RABITQ_QUANTIZATION_VERSION_KEY].SetString(this->rabitq_version_);
-    json[RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY].SetUint64(this->num_bits_per_dim_query_);
-    json[RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY].SetUint64(this->num_bits_per_dim_base_);
-    json[RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY].SetUint64(this->num_bits_per_dim_filter_);
-    json[RABITQ_QUANTIZATION_ERROR_RATE_KEY].SetFloat(this->rabitq_error_rate_);
-    json[USE_FHT_KEY].SetBool(this->use_fht_);
-    json[FAST_ENCODE_RABITQ_KEY].SetBool(this->fast_encode_rabitq_);
-    json[FAST_ENCODE_RABITQ_ROUNDS_KEY].SetUint64(this->fast_encode_rabitq_rounds_);
+    WriteType(json);
+    kPCADim.Write(json, *this);
+    kVersion.Write(json, *this);
+    kQueryBits.Write(json, *this);
+    kBaseBits.Write(json, *this);
+    kFilterBits.Write(json, *this);
+    kErrorRate.Write(json, *this);
+    kUseFht.Write(json, *this);
+    kFastEncode.Write(json, *this);
+    kFastEncodeRounds.Write(json, *this);
     return json;
 }
 

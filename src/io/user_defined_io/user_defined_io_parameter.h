@@ -32,25 +32,33 @@ public:
 
     JsonType
     ToJson() const override {
-        JsonType json;
-        json[TYPE_KEY].SetString(IO_TYPE_VALUE_USER_DEFINED_IO);
+        auto json = CommonConfigToJson();
         json[IO_USER_DEFINED_IO_KEY].SetString(user_defined_io);
-        AppendCommonConfig(json);
         return json;
     }
 
     void
     FromJson(const JsonType& json) override {
         if (json.Contains(IO_USER_DEFINED_IO_KEY)) {
-            CHECK_ARGUMENT(json[IO_USER_DEFINED_IO_KEY].IsString(),
-                           "user_defined_io must be a string");
-            user_defined_io = json[IO_USER_DEFINED_IO_KEY].GetString();
-            CHECK_ARGUMENT(not user_defined_io.empty(), "user_defined_io must not be empty");
+            ReadStorageName(json[IO_USER_DEFINED_IO_KEY],
+                            user_defined_io,
+                            "user_defined_io must be a string",
+                            "user_defined_io must not be empty");
         }
         // Common config (read cache, prefetch hint) is loaded centrally by
         // IOParameter::GetIOParameterByJson on every io_ptr, matching the other IOParameter
         // subclasses: no FromJson override parses it. Loading it here as well would be a second
         // owner of the same keys.
+    }
+
+    static void
+    ReadStorageName(const JsonType& value,
+                    std::string& name,
+                    const char* type_error,
+                    const char* empty_error) {
+        CHECK_ARGUMENT(value.IsString(), type_error);
+        name = value.GetString();
+        CHECK_ARGUMENT(not name.empty(), empty_error);
     }
 
     // Registered name of the Reader/Writer pair. Mutating this after a WithStorage binding does not

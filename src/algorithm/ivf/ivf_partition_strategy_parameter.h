@@ -45,6 +45,9 @@ class IVFPartitionStrategyParameters : public Parameter {
 public:
     explicit IVFPartitionStrategyParameters();
 
+    static void
+    WriteExternalIndexDefaults(JsonType& index_json);
+
     void
     FromJson(const JsonType& json) override;
 
@@ -53,6 +56,9 @@ public:
 
     bool
     CheckCompatibility(const vsag::ParamPtr& other) const override;
+
+    static bool
+    MapExternalParameter(const std::string& key, const JsonType& value, JsonType& index_json);
 
     // Resolved kmeans training iteration count: the configured value when set, otherwise the
     // historical per-strategy default. Always positive.

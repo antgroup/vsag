@@ -87,3 +87,24 @@ TEST_CASE("BruteForce maps store raw vector to flatten quantizers", "[ut][BruteF
         json[vsag::PRECISE_CODES_KEY][vsag::QUANTIZATION_PARAMS_KEY][vsag::HOLD_MOLDS].GetBool());
     REQUIRE_FALSE(json.Contains(vsag::QUANTIZATION_PARAMS_KEY));
 }
+
+TEST_CASE("BruteForce retains search envelope precedence", "[ut][BruteForceParameter]") {
+    using vsag::BruteForceSearchParameters;
+    REQUIRE(
+        BruteForceSearchParameters::FromJson(R"({"parallelism":2})").parallel_search_thread_count ==
+        2);
+    REQUIRE(BruteForceSearchParameters::FromJson(R"({"brute_force":{"parallelism":3}})")
+                .parallel_search_thread_count == 3);
+    const auto params = BruteForceSearchParameters::FromJson(
+        R"({"hgraph":{"parallelism":4,"ef_search":32},"brute_force":{"parallelism":3}})");
+    REQUIRE(params.parallel_search_thread_count == 4);
+}
+
+TEST_CASE("BruteForce rejects unknown native search keys", "[ut][BruteForceParameter]") {
+    using vsag::BruteForceSearchParameters;
+    REQUIRE_THROWS(BruteForceSearchParameters::FromJson(R"({"brute_force":{"paralellism":3}})"));
+    const auto native = BruteForceSearchParameters::FromJson(
+        R"({"threshold":0.5,"brute_force":{"parallelism":3,"use_extra_info_filter":true}})");
+    REQUIRE(native.parallel_search_thread_count == 3);
+    REQUIRE(native.use_extra_info_filter);
+}

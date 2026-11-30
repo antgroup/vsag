@@ -22,6 +22,7 @@ namespace vsag {
 
 void
 AttributeInvertedInterfaceParameter::FromJson(const JsonType& json) {
+    RejectUnknownParameterKeys(json, {ATTR_HAS_BUCKETS_KEY}, "attr_params");
     if (json.Contains(ATTR_HAS_BUCKETS_KEY)) {
         this->has_buckets_ = json[ATTR_HAS_BUCKETS_KEY].GetBool();
     }

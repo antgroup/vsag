@@ -19,19 +19,10 @@
 #include "utils/pointer_define.h"
 namespace vsag {
 DEFINE_POINTER2(FP32QuantizerParam, FP32QuantizerParameter);
-class FP32QuantizerParameter : public QuantizerParameter {
+class FP32QuantizerParameter : public MoldQuantizerParameter {
 public:
     FP32QuantizerParameter();
 
     ~FP32QuantizerParameter() override = default;
-
-    void
-    FromJson(const JsonType& json) override;
-
-    JsonType
-    ToJson() const override;
-
-public:
-    bool hold_molds{false};
 };
 }  // namespace vsag

@@ -18,8 +18,10 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "algorithm/graph_build_budget_parameter.h"
 #include "algorithm/hgraph/hgraph_parameter.h"
 #include "algorithm/index_search_parameter.h"
 #include "algorithm/inner_index_parameter.h"
@@ -36,7 +38,35 @@
 namespace vsag {
 
 DEFINE_POINTER2(PyramidParam, PyramidParameters);
-struct PyramidHierarchyParameters {
+// Build defaults shared by the index and inherited by each hierarchy.
+struct PyramidHierarchyBuildOptions : public GraphBuildBudgetParameter {
+    static void
+    WriteDefaultHierarchyOptions(JsonType& json);
+
+    static bool
+    MapExternalHierarchyOption(std::string_view key, const JsonType& value, JsonType& json);
+
+    std::vector<int32_t> no_build_levels;
+    int64_t max_degree{GraphInterfaceParameter::kDefaultMaxDegree};
+    uint32_t index_min_size{0};
+    std::string root_graph_type{PYRAMID_ROOT_GRAPH_TYPE_SINGLE_LAYER};
+
+protected:
+    void
+    ReadNoBuildLevels(const JsonType& json, const std::string& error);
+
+    void
+    ReadRootGraphType(const JsonType& json, const std::string& error);
+
+    // Explicit hierarchy overrides are checked before narrowing; index defaults retain legacy conversion.
+    void
+    ReadIndexMinSize(const JsonType& json, const std::string* hierarchy_name = nullptr);
+
+    void
+    WriteHierarchyOptions(JsonType& json) const;
+};
+
+struct PyramidHierarchyParameters : public PyramidHierarchyBuildOptions {
 public:
     void
     FromJson(const JsonType& json);
@@ -49,15 +79,11 @@ public:
 
 public:
     std::string name;
-    std::vector<int32_t> no_build_levels;
-    int64_t max_degree{64};
-    uint64_t ef_construction{400};
-    float alpha{1.2F};
-    uint32_t index_min_size{0};
-    std::string root_graph_type{PYRAMID_ROOT_GRAPH_TYPE_SINGLE_LAYER};
 };
 
-struct PyramidParameters : public InnerIndexParameter {
+struct PyramidParameters : public InnerIndexParameter,
+                           public PyramidHierarchyBuildOptions,
+                           public GraphSourceIdParameter {
 public:
     void
     FromJson(const JsonType& json) override;
@@ -74,24 +100,17 @@ public:
     ODescentParameterPtr odescent_param{nullptr};
     PiPNNGraphBuilderParameter pipnn_param{};
 
-    std::vector<int32_t> no_build_levels;
     std::vector<PyramidHierarchyParameters> hierarchies;
-    uint64_t ef_construction{400};
-    int64_t max_degree{64};
     std::string graph_type{GRAPH_TYPE_VALUE_NSW};
     AdaptivePruningParameter adaptive_pruning;
-    float alpha{1.2F};
-    uint32_t index_min_size{0};
-    std::string root_graph_type{PYRAMID_ROOT_GRAPH_TYPE_SINGLE_LAYER};
     GraphStorageTypes root_graph_storage_type{GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT};
 
     bool support_duplicate{false};
     bool has_hierarchies{false};
-    bool persist_source_id{false};
     bool store_paths{false};
 };
 
-class PyramidSearchParameters : public IndexSearchParameter {
+class PyramidSearchParameters : public GraphTraversalSearchParameter {
 public:
     enum class HierarchyOp {
         SINGLE,
@@ -102,16 +121,20 @@ public:
     static PyramidSearchParameters
     FromJson(const std::string& json_string);
 
+    static PyramidSearchParameters
+    FromParsedJson(const JsonType& params);
+
     bool
     HasHierarchySelector() const;
 
+    [[nodiscard]] bool
+    ResolveRaBitQOneBitSearch(bool index_default) const {
+        return has_rabitq_one_bit_search ? rabitq_one_bit_search : index_default;
+    }
+
 public:
-    uint64_t ef_search{100};
     uint64_t subindex_ef_search{50};
-    uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
     bool has_rabitq_one_bit_search{false};
-    bool rabitq_one_bit_search{false};
-    float rabitq_error_rate{std::numeric_limits<float>::quiet_NaN()};
     std::vector<std::string> hierarchies;
     HierarchyOp hierarchy_op{HierarchyOp::SINGLE};
 

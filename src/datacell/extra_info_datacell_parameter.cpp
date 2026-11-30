@@ -24,6 +24,7 @@ ExtraInfoDataCellParameter::ExtraInfoDataCellParameter() = default;
 
 void
 ExtraInfoDataCellParameter::FromJson(const JsonType& json) {
+    RejectUnknownParameterKeys(json, {IO_PARAMS_KEY}, "extra_info");
     CHECK_ARGUMENT(json.Contains(IO_PARAMS_KEY),
                    fmt::format("extra info interface parameters must contains {}", IO_PARAMS_KEY));
     this->io_parameter = IOParameter::GetIOParameterByJson(json[IO_PARAMS_KEY]);

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "data_type.h"
@@ -34,6 +35,12 @@ DEFINE_POINTER(GraphInterface);
 
 /** Internal PiPNN policy shared by indexes that use the batch graph builder. */
 struct PiPNNGraphBuilderParameter {
+    static bool
+    IsGraphConfigKey(std::string_view key);
+
+    static void
+    ValidateAdaptivePruningGraphType(const JsonType& json, std::string_view graph_type);
+
     uint64_t max_leaf_size{1024};
     uint64_t min_leaf_size{64};
     float leader_sample_rate{0.005F};
@@ -44,8 +51,10 @@ struct PiPNNGraphBuilderParameter {
     float alpha{1.0F};
     // Supplied by the owning index, not by the PiPNN tuning JSON.
     float duplicate_distance_threshold{0.0F};
-    bool adaptive_pruning{false};
-    float adaptive_pruning_adjust_step{0.06F};
+    static constexpr bool kDefaultAdaptivePruning = false;
+    static constexpr float kDefaultAdaptivePruningAdjustStep = 0.06F;
+    bool adaptive_pruning{kDefaultAdaptivePruning};
+    float adaptive_pruning_adjust_step{kDefaultAdaptivePruningAdjustStep};
 
     void
     FromJson(const JsonType& json);

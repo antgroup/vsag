@@ -32,10 +32,7 @@ public:
 
     JsonType
     ToJson() const override {
-        JsonType json;
-        json[TYPE_KEY].SetString(IO_TYPE_VALUE_READER_IO);
-        AppendCommonConfig(json);
-        return json;
+        return CommonConfigToJson();
     }
 
     void

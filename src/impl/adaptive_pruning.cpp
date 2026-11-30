@@ -23,41 +23,56 @@
 
 namespace vsag {
 
+namespace {
+constexpr const char* kEnabledKey = "adaptive_pruning";
+constexpr const char* kStepKey = "adaptive_pruning_adjust_step";
+constexpr const char* kReverseKey = "adaptive_pruning_apply_to_reverse";
+constexpr const char* kUpperKey = "adaptive_pruning_apply_to_upper";
+constexpr const char* kRemovedFillKey = "fill_rejected";
+constexpr const char* kRemovedPrefixedFillKey = "adaptive_pruning_fill_rejected";
+}  // namespace
+
+bool
+AdaptivePruningParameter::IsConfigKey(std::string_view key) {
+    return key == kEnabledKey || key == kStepKey || key == kReverseKey || key == kUpperKey ||
+           key == kRemovedFillKey || key == kRemovedPrefixedFillKey;
+}
+
 void
 AdaptivePruningParameter::FromJson(const JsonType& json) {
     CHECK_ARGUMENT(json.IsObject(),
                    "adaptive_pruning must be an object; use the flat bool field "
                    "adaptive_pruning under index_param");
     const bool has_removed_fill =
-        json.Contains("fill_rejected") || json.Contains("adaptive_pruning_fill_rejected");
+        json.Contains(kRemovedFillKey) || json.Contains(kRemovedPrefixedFillKey);
     CHECK_ARGUMENT(not has_removed_fill,
                    "fill_rejected has been removed; rejected neighbors are never filled");
     // Parse a complete configuration: omitted fields reset to defaults on every call.
     *this = AdaptivePruningParameter{};
-    if (json.Contains("adaptive_pruning")) {
-        CHECK_ARGUMENT(json["adaptive_pruning"].IsBool(),
+    if (json.Contains(kEnabledKey)) {
+        CHECK_ARGUMENT(json[kEnabledKey].IsBool(),
                        "adaptive_pruning must be a boolean; the experimental nested object "
                        "schema is no longer supported, rebuild the index with flat keys");
-        enabled = json["adaptive_pruning"].GetBool();
+        enabled = json[kEnabledKey].GetBool();
     }
-    if (json.Contains("adaptive_pruning_adjust_step")) {
-        adjust_step = json["adaptive_pruning_adjust_step"].GetFloat();
+    if (json.Contains(kStepKey)) {
+        adjust_step = json[kStepKey].GetFloat();
     }
-    if (json.Contains("adaptive_pruning_apply_to_reverse")) {
-        apply_to_reverse = json["adaptive_pruning_apply_to_reverse"].GetBool();
+    if (json.Contains(kReverseKey)) {
+        apply_to_reverse = json[kReverseKey].GetBool();
     }
-    if (json.Contains("adaptive_pruning_apply_to_upper")) {
-        apply_to_upper = json["adaptive_pruning_apply_to_upper"].GetBool();
+    if (json.Contains(kUpperKey)) {
+        apply_to_upper = json[kUpperKey].GetBool();
     }
 }
 
 JsonType
 AdaptivePruningParameter::ToJson() const {
     JsonType json;
-    json["adaptive_pruning"].SetBool(enabled);
-    json["adaptive_pruning_adjust_step"].SetFloat(adjust_step);
-    json["adaptive_pruning_apply_to_reverse"].SetBool(apply_to_reverse);
-    json["adaptive_pruning_apply_to_upper"].SetBool(apply_to_upper);
+    json[kEnabledKey].SetBool(enabled);
+    json[kStepKey].SetFloat(adjust_step);
+    json[kReverseKey].SetBool(apply_to_reverse);
+    json[kUpperKey].SetBool(apply_to_upper);
     return json;
 }
 

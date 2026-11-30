@@ -17,7 +17,7 @@
 
 #include <fmt/format.h>
 
-#include <unordered_set>
+#include <unordered_map>
 
 #include "fp32_quantizer_parameter.h"
 #include "inner_string_params.h"
@@ -31,6 +31,43 @@
 #include "transform_quantization/transform_quantizer_parameter.h"
 
 namespace vsag {
+namespace {
+
+using QuantizerParameterFactory = QuantizerParamPtr (*)();
+
+template <typename ParameterType>
+QuantizerParamPtr
+CreateQuantizerParameter() {
+    return std::make_shared<ParameterType>();
+}
+
+const std::unordered_map<std::string, QuantizerParameterFactory>&
+QuantizerParameterFactories() {
+    static const std::unordered_map<std::string, QuantizerParameterFactory> factories{
+        {QUANTIZATION_TYPE_VALUE_FP32, CreateQuantizerParameter<FP32QuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_SQ4_LOCAL, CreateQuantizerParameter<SQ4LocalQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_SQ8_LOCAL, CreateQuantizerParameter<SQ8LocalQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_SQ8, CreateQuantizerParameter<ScalarQuantizerParameter<8>>},
+        {QUANTIZATION_TYPE_VALUE_SQ8_UNIFORM,
+         CreateQuantizerParameter<SQ8UniformQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_PQ, CreateQuantizerParameter<ProductQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_SQ4, CreateQuantizerParameter<ScalarQuantizerParameter<4>>},
+        {QUANTIZATION_TYPE_VALUE_SQ4_UNIFORM,
+         CreateQuantizerParameter<SQ4UniformQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_BF16, CreateQuantizerParameter<BF16QuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_FP16, CreateQuantizerParameter<FP16QuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_RABITQ, CreateQuantizerParameter<RaBitQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_SAQ, CreateQuantizerParameter<SAQQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_SPARSE, CreateQuantizerParameter<SparseQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_PQFS, CreateQuantizerParameter<PQFastScanQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_TQ, CreateQuantizerParameter<TransformQuantizerParameter>},
+        {QUANTIZATION_TYPE_VALUE_INT8, CreateQuantizerParameter<INT8QuantizerParameter>},
+    };
+    return factories;
+}
+
+}  // namespace
+
 QuantizerParamPtr
 QuantizerParameter::CreateDefault(const std::string& type_name) {
     CHECK_ARGUMENT(type_name != QUANTIZATION_TYPE_VALUE_TQ,
@@ -43,87 +80,68 @@ QuantizerParameter::CreateDefault(const std::string& type_name) {
 
 QuantizerParamPtr
 QuantizerParameter::GetQuantizerParameterByJson(const JsonType& json) {
-    std::shared_ptr<QuantizerParameter> quantizer_param = nullptr;
-
-    auto type_name = Parameter::TryToParseType(json);
-    if (type_name == QUANTIZATION_TYPE_VALUE_FP32) {
-        quantizer_param = std::make_shared<FP32QuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_SQ4_LOCAL) {
-        quantizer_param = std::make_shared<SQ4LocalQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_SQ8_LOCAL) {
-        quantizer_param = std::make_shared<SQ8LocalQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_SQ8) {
-        quantizer_param = std::make_shared<ScalarQuantizerParameter<8>>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_SQ8_UNIFORM) {
-        quantizer_param = std::make_shared<SQ8UniformQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_PQ) {
-        quantizer_param = std::make_shared<ProductQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_SQ4) {
-        quantizer_param = std::make_shared<ScalarQuantizerParameter<4>>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_SQ4_UNIFORM) {
-        quantizer_param = std::make_shared<SQ4UniformQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_BF16) {
-        quantizer_param = std::make_shared<BF16QuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_FP16) {
-        quantizer_param = std::make_shared<FP16QuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_RABITQ) {
-        quantizer_param = std::make_shared<RaBitQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_SAQ) {
-        quantizer_param = std::make_shared<SAQQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_SPARSE) {
-        quantizer_param = std::make_shared<SparseQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_PQFS) {
-        quantizer_param = std::make_shared<PQFastScanQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_TQ) {
-        quantizer_param = std::make_shared<TransformQuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else if (type_name == QUANTIZATION_TYPE_VALUE_INT8) {
-        quantizer_param = std::make_shared<INT8QuantizerParameter>();
-        quantizer_param->FromJson(json);
-    } else {
-        throw VsagException(ErrorType::INVALID_ARGUMENT,
-                            fmt::format("invalid quantizer name {}", type_name));
-    }
-
-    return quantizer_param;
+    const auto type_name = Parameter::TryToParseType(json);
+    const auto& factories = QuantizerParameterFactories();
+    const auto found = factories.find(type_name);
+    CHECK_ARGUMENT(found != factories.end(), fmt::format("invalid quantizer name {}", type_name));
+    auto parameter = found->second();
+    parameter->FromJson(json);
+    return parameter;
 }
 
 bool
 QuantizerParameter::IsValidQuantizationType(const std::string& type_name) {
-    static const std::unordered_set<std::string> valid_types = {QUANTIZATION_TYPE_VALUE_FP32,
-                                                                QUANTIZATION_TYPE_VALUE_SQ8_LOCAL,
-                                                                QUANTIZATION_TYPE_VALUE_SQ4_LOCAL,
-                                                                QUANTIZATION_TYPE_VALUE_SQ8,
-                                                                QUANTIZATION_TYPE_VALUE_SQ8_UNIFORM,
-                                                                QUANTIZATION_TYPE_VALUE_PQ,
-                                                                QUANTIZATION_TYPE_VALUE_SQ4,
-                                                                QUANTIZATION_TYPE_VALUE_SQ4_UNIFORM,
-                                                                QUANTIZATION_TYPE_VALUE_BF16,
-                                                                QUANTIZATION_TYPE_VALUE_FP16,
-                                                                QUANTIZATION_TYPE_VALUE_RABITQ,
-                                                                QUANTIZATION_TYPE_VALUE_SAQ,
-                                                                QUANTIZATION_TYPE_VALUE_SPARSE,
-                                                                QUANTIZATION_TYPE_VALUE_PQFS,
-                                                                QUANTIZATION_TYPE_VALUE_TQ,
-                                                                QUANTIZATION_TYPE_VALUE_INT8};
-
-    return valid_types.find(type_name) != valid_types.end();
+    const auto& factories = QuantizerParameterFactories();
+    return factories.find(type_name) != factories.end();
 }
 
 QuantizerParameter::QuantizerParameter(std::string name) : name_(std::move(name)) {
 }
+
+void
+QuantizerParameter::WriteType(JsonType& json) const {
+    json[TYPE_KEY].SetString(name_);
+}
+
+void
+QuantizerParameter::ValidateWithLegacyEnvelope(
+    const JsonType& json, std::initializer_list<const char*> allowed_keys) const {
+    RejectUnknownParameterKeys(json, allowed_keys, name_, [](std::string_view key) {
+        return key == TQ_CHAIN_KEY || key == INPUT_DIM_KEY || key == MRLE_DIM_KEY ||
+               key == RABITQ_USE_FHT || key == PRODUCT_QUANTIZATION_DIM_KEY ||
+               SAQQuantizerParameter::IsOptionKey(key);
+    });
+}
+
+void
+TypeOnlyQuantizerParameter::FromJson(const JsonType&) {
+}
+
+JsonType
+TypeOnlyQuantizerParameter::ToJson() const {
+    JsonType json;
+    WriteType(json);
+    return json;
+}
+
+void
+MoldQuantizerParameter::FromJson(const JsonType& json) {
+    if (json.Contains(HOLD_MOLDS)) {
+        hold_molds = json[HOLD_MOLDS].GetBool();
+    }
+}
+
+JsonType
+MoldQuantizerParameter::ToJson() const {
+    JsonType json;
+    WriteType(json);
+    WriteHoldMolds(json, hold_molds);
+    return json;
+}
+
+void
+MoldQuantizerParameter::WriteHoldMolds(JsonType& json, bool hold_molds) {
+    json[HOLD_MOLDS].SetBool(hold_molds);
+}
+
 }  // namespace vsag

@@ -19,7 +19,7 @@
 
 namespace vsag {
 
-AsyncIOParameter::AsyncIOParameter() : IOParameter(IO_TYPE_VALUE_ASYNC_IO) {
+AsyncIOParameter::AsyncIOParameter() : FileIOParameter(IO_TYPE_VALUE_ASYNC_IO) {
 }
 
 AsyncIOParameter::AsyncIOParameter(const vsag::JsonType& json) : AsyncIOParameter() {
@@ -28,16 +28,11 @@ AsyncIOParameter::AsyncIOParameter(const vsag::JsonType& json) : AsyncIOParamete
 
 void
 AsyncIOParameter::FromJson(const JsonType& json) {
-    CHECK_ARGUMENT(json.Contains(IO_FILE_PATH_KEY), "miss file_path param in async io type");
-    this->path_ = json[IO_FILE_PATH_KEY].GetString();
+    ReadFilePath(json, "miss file_path param in async io type");
 }
 
 JsonType
 AsyncIOParameter::ToJson() const {
-    JsonType json;
-    json[TYPE_KEY].SetString(IO_TYPE_VALUE_ASYNC_IO);
-    json[IO_FILE_PATH_KEY].SetString(this->path_);
-    AppendCommonConfig(json);
-    return json;
+    return FileConfigToJson();
 }
 }  // namespace vsag

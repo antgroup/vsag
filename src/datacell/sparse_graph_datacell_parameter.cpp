@@ -19,47 +19,26 @@
 
 namespace vsag {
 SparseGraphDatacellParameter::SparseGraphDatacellParameter()
-    : GraphInterfaceParameter(GraphStorageTypes::GRAPH_STORAGE_TYPE_SPARSE) {
+    : RemovableGraphParameter(GraphStorageTypes::GRAPH_STORAGE_TYPE_SPARSE) {
 }
 
 void
 SparseGraphDatacellParameter::FromJson(const JsonType& json) {
-    if (json.Contains(GRAPH_PARAM_MAX_DEGREE_KEY)) {
-        this->max_degree_ = json[GRAPH_PARAM_MAX_DEGREE_KEY].GetUint64();
-    }
-    if (json.Contains(GRAPH_SUPPORT_REMOVE)) {
-        this->support_delete_ = json[GRAPH_SUPPORT_REMOVE].GetBool();
-    }
-    if (json.Contains(REMOVE_FLAG_BIT)) {
-        this->remove_flag_bit_ = static_cast<uint32_t>(json[REMOVE_FLAG_BIT].GetInt());
-    }
-    if (json.Contains(SUPPORT_DUPLICATE)) {
-        this->support_duplicate_ = json[SUPPORT_DUPLICATE].GetBool();
-    }
-    if (json.Contains(HGRAPH_USE_REVERSE_EDGES_KEY)) {
-        this->use_reverse_edges_ = json[HGRAPH_USE_REVERSE_EDGES_KEY].GetBool();
-    }
+    ReadGraphFields(json);
+    ReadRemovalFields(json);
 }
 
 JsonType
 SparseGraphDatacellParameter::ToJson() const {
     JsonType json;
-    json[GRAPH_PARAM_MAX_DEGREE_KEY].SetUint64(this->max_degree_);
-    json[GRAPH_SUPPORT_REMOVE].SetBool(this->support_delete_);
-    json[REMOVE_FLAG_BIT].SetInt(this->remove_flag_bit_);
-    json[SUPPORT_DUPLICATE].SetBool(this->support_duplicate_);
-    json[HGRAPH_USE_REVERSE_EDGES_KEY].SetBool(this->use_reverse_edges_);
+    WriteGraphFields(json);
+    WriteRemovalFields(json);
     return json;
 }
 
 bool
 SparseGraphDatacellParameter::CheckCompatibility(const ParamPtr& other) const {
     PARAM_CAST_OR_RETURN(SparseGraphDatacellParameter, p, other);
-    CHECK_FIELD_EQ(*this, *p, max_degree_);
-    CHECK_FIELD_EQ(*this, *p, support_delete_);
-    CHECK_FIELD_EQ(*this, *p, remove_flag_bit_);
-    CHECK_FIELD_EQ(*this, *p, support_duplicate_);
-    CHECK_FIELD_EQ(*this, *p, use_reverse_edges_);
-    return true;
+    return CheckRemovableGraphFields(*p, /*reverse_edges_first=*/false);
 }
 }  // namespace vsag

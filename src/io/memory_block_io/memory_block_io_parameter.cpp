@@ -20,26 +20,30 @@
 
 namespace vsag {
 
+namespace {
+
+uint64_t
+DefaultBlockSize() {
+    return MemoryBlockIOParameter::NearestPowerOfTwo(Options::Instance().block_size_limit());
+}
+
+}  // namespace
+
 MemoryBlockIOParameter::MemoryBlockIOParameter(const JsonType& json) : MemoryBlockIOParameter() {
     this->FromJson(json);
 }
-MemoryBlockIOParameter::MemoryBlockIOParameter() : IOParameter(IO_TYPE_VALUE_BLOCK_MEMORY_IO) {
-    auto block_size = Options::Instance().block_size_limit();
-    this->block_size_ = NearestPowerOfTwo(block_size);
+MemoryBlockIOParameter::MemoryBlockIOParameter()
+    : IOParameter(IO_TYPE_VALUE_BLOCK_MEMORY_IO), block_size_(DefaultBlockSize()) {
 }
 
 void
-MemoryBlockIOParameter::FromJson(const JsonType& json) {
-    auto block_size = Options::Instance().block_size_limit();
-    this->block_size_ = NearestPowerOfTwo(block_size);
+MemoryBlockIOParameter::FromJson(const JsonType&) {
+    block_size_ = DefaultBlockSize();
 }
 
 JsonType
 MemoryBlockIOParameter::ToJson() const {
-    JsonType json;
-    json[TYPE_KEY].SetString(IO_TYPE_VALUE_BLOCK_MEMORY_IO);
-    AppendCommonConfig(json);
-    return json;
+    return CommonConfigToJson();
 }
 
 uint64_t

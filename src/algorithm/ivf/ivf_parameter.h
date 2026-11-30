@@ -35,6 +35,15 @@ public:
     explicit IVFParameter() = default;
 
     void
+    WriteBuildOptions(JsonType& json) const;
+
+    static bool
+    MapBuildOption(std::string_view key, const JsonType& value, JsonType& json);
+
+    static void
+    ValidateRaBitQSplitLayout(const JsonType& json);
+
+    void
     FromJson(const JsonType& json) override;
 
     JsonType
@@ -52,10 +61,13 @@ public:
     int64_t graph_build_threshold{0};
 };
 
-class IVFSearchParameters : public IndexSearchParameter {
+class IVFSearchParameters : public GraphBudgetSearchParameter {
 public:
     static IVFSearchParameters
     FromJson(const std::string& json_string);
+
+    static IVFSearchParameters
+    FromParsedJson(const JsonType& params);
 
 public:
     static constexpr int64_t DEFAULT_SCAN_BUCKETS_COUNT = 30;
@@ -63,7 +75,6 @@ public:
     int64_t scan_buckets_count{DEFAULT_SCAN_BUCKETS_COUNT};
     bool disable_bucket_scan{false};
     float first_order_scan_ratio{1.0F};
-    int64_t ef_search{100};
 
 private:
     IVFSearchParameters() {

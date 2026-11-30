@@ -92,6 +92,9 @@ protected:
      */
     explicit IOParameter(std::string name);
 
+    [[nodiscard]] JsonType
+    CommonConfigToJson() const;
+
     /**
      * @brief Default destructor.
      */
@@ -100,6 +103,21 @@ protected:
 private:
     /// Type name identifying the IO implementation type.
     std::string name_{};
+};
+
+// Shared configuration for IO backends that require a file path.
+class FileIOParameter : public IOParameter {
+public:
+    std::string path_{};
+
+protected:
+    using IOParameter::IOParameter;
+
+    void
+    ReadFilePath(const JsonType& json, const char* missing_message, bool strict_string = false);
+
+    [[nodiscard]] JsonType
+    FileConfigToJson() const;
 };
 
 }  // namespace vsag

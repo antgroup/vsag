@@ -20,6 +20,7 @@
 #include "algorithm/index_search_parameter.h"
 #include "algorithm/inner_index_parameter.h"
 #include "algorithm/sindi/sindi_parameter.h"
+#include "algorithm/sindi/sindi_shared_parameter.h"
 #include "index_common_param.h"
 #include "io/common/io_parameter.h"
 #include "utils/pointer_define.h"
@@ -28,8 +29,11 @@ namespace vsag {
 
 DEFINE_POINTER(SINDIV2Parameter);
 
-class SINDIV2Parameter : public InnerIndexParameter {
+class SINDIV2Parameter : public InnerIndexParameter, public SparseIndexBuildParameters {
 public:
+    static bool
+    IsExternalBuildKey(std::string_view key);
+
     void
     FromJson(const JsonType& json) override;
 
@@ -43,33 +47,12 @@ public:
 
 public:
     // index
-    uint32_t term_id_limit{0};
-
-    uint32_t window_size{0};
-
-    float doc_prune_ratio{0};
-
-    float term_prune_ratio{0};
-
-    uint64_t term_retain_threshold{0};
 
     bool use_reorder{false};
 
     bool use_quantization{false};
 
-    SparseValueQuantizationType sparse_value_quant_type{SparseValueQuantizationType::FP32};
-
-    bool remap_term_ids{false};
-
-    std::string rerank_type{SPARSE_RERANK_TYPE_FP32};
-
-    uint32_t dmq_shared_codebook_threshold{DEFAULT_SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD};
-
-    bool immutable{false};
-
     uint32_t rerank_layout{0};
-
-    uint32_t avg_doc_term_length{100};
 
     uint64_t posting_cache_capacity_bytes{0};
 
@@ -77,7 +60,9 @@ public:
     IOParamPtr rerank_io_parameter{nullptr};
 };
 
-class SINDIV2SearchParameter : public Parameter, public IndexSearchParameter {
+class SINDIV2SearchParameter : public Parameter,
+                               public IndexSearchParameter,
+                               public SparseSearchParameters {
 public:
     void
     FromJson(const JsonType& json) override;
@@ -89,13 +74,8 @@ public:
 
 public:
     // search
-    uint32_t n_candidate{0};
-    uint64_t filter_callback_limit{0};
 
     // data cell
-    float query_prune_ratio{0};
-    float term_prune_ratio{0};
-    uint64_t term_retain_threshold{0};
 };
 
 }  // namespace vsag

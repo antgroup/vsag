@@ -475,6 +475,28 @@ TEST_CASE("LazyHGraph rejects flat quantization parameters", "[ut][lazy_hgraph]"
     REQUIRE_THROWS(vsag::LazyHGraph::CheckAndMappingExternalParam(flat_param, common_param));
 }
 
+TEST_CASE("LazyHGraph checks precise IO at both configuration levels", "[ut][lazy_hgraph]") {
+    auto common_param = MakeCommonParam();
+    auto input = MakeLazyParam(4);
+
+    SECTION("outer user-defined IO is rejected even when the nested IO is allowed") {
+        input["precise_io_type"].SetString("user_defined_io");
+        input["hgraph"]["precise_io_type"].SetString("block_memory_io");
+        REQUIRE_THROWS(vsag::LazyHGraph::CheckAndMappingExternalParam(input, common_param));
+    }
+    SECTION("an outer allowed IO does not hide a nested user-defined IO") {
+        input["precise_io_type"].SetString("block_memory_io");
+        input["hgraph"]["precise_io_type"].SetString("user_defined_io");
+        REQUIRE_THROWS(vsag::LazyHGraph::CheckAndMappingExternalParam(input, common_param));
+    }
+    SECTION("outer HGraph options remain ignored") {
+        const auto baseline = vsag::LazyHGraph::CheckAndMappingExternalParam(input, common_param);
+        input["max_degree"].SetInt(96);
+        const auto mapped = vsag::LazyHGraph::CheckAndMappingExternalParam(input, common_param);
+        REQUIRE(mapped->ToString() == baseline->ToString());
+    }
+}
+
 TEST_CASE("LazyHGraph rejects invalid parameter types", "[ut][lazy_hgraph]") {
     auto common_param = MakeCommonParam();
 

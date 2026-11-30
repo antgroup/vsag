@@ -22,53 +22,116 @@
 
 namespace vsag {
 
-static constexpr const char* SIMQ_INIT_CLUSTER_RATIO = "init_cluster_ratio";
-static constexpr const char* SIMQ_MAX_CLUSTER_SIZE = "max_cluster_size";
-static constexpr const char* SIMQ_SPLIT_START_IDX = "split_start_idx";
-static constexpr const char* SIMQ_RANDOM_SEED = "random_seed";
-static constexpr const char* SIMQ_COARSE_K = "coarse_k";
-static constexpr const char* SIMQ_RERANK_K = "rerank_k";
-static constexpr const char* SIMQ_SPLIT_DELAY_SECONDS = "split_delay_seconds";
-static constexpr const char* SIMQ_QUANTIZATION_TYPE = "quantization_type";
-static constexpr const char* SIMQ_ENABLE_BUILD_CENTROID_UPDATES = "enable_build_centroid_updates";
-static constexpr const char* SIMQ_SUPPORT_DUPLICATE = "support_duplicate";
-static constexpr const char* SIMQ_DEDUPLICATE_STORAGE = "deduplicate_storage";
+namespace {
+struct BuildField {
+    const char* key;
+    void (*read)(SIMQParameter&, const JsonType&, const char*);
+    void (*write)(const SIMQParameter&, JsonType&, const char*);
+};
+
+template <auto Member, auto Getter, auto Setter, bool ResetWhenMissing = false>
+constexpr BuildField
+BuildOption(const char* key) {
+    return {key,
+            [](SIMQParameter& param, const JsonType& json, const char* field) {
+                if (json.Contains(field)) {
+                    param.*Member = (json[field].*Getter)();
+                } else if constexpr (ResetWhenMissing) {
+                    param.*Member = false;
+                }
+            },
+            [](const SIMQParameter& param, JsonType& json, const char* field) {
+                auto value = json[field];
+                (value.*Setter)(param.*Member);
+            }};
+}
+
+constexpr BuildField kClusteringFields[] = {
+    BuildOption<&SIMQParameter::init_cluster_ratio, &JsonType::GetFloat, &JsonType::SetFloat>(
+        "init_cluster_ratio"),
+    BuildOption<&SIMQParameter::max_cluster_size, &JsonType::GetInt, &JsonType::SetInt64>(
+        "max_cluster_size"),
+    BuildOption<&SIMQParameter::split_start_idx, &JsonType::GetInt, &JsonType::SetInt64>(
+        "split_start_idx"),
+    BuildOption<&SIMQParameter::random_seed, &JsonType::GetInt, &JsonType::SetInt64>("random_seed"),
+};
+
+constexpr BuildField kStorageFields[] = {
+    BuildOption<&SIMQParameter::split_delay_seconds, &JsonType::GetFloat, &JsonType::SetDouble>(
+        "split_delay_seconds"),
+    BuildOption<&SIMQParameter::quantization_type, &JsonType::GetString, &JsonType::SetString>(
+        "quantization_type"),
+    BuildOption<&SIMQParameter::enable_build_centroid_updates,
+                &JsonType::GetBool,
+                &JsonType::SetBool,
+                true>("enable_build_centroid_updates"),
+    BuildOption<&SIMQParameter::support_duplicate, &JsonType::GetBool, &JsonType::SetBool>(
+        "support_duplicate"),
+    BuildOption<&SIMQParameter::deduplicate_storage, &JsonType::GetBool, &JsonType::SetBool>(
+        "deduplicate_storage"),
+};
+
+struct BudgetField {
+    const char* key;
+    int64_t SIMQSearchBudget::* member;
+};
+
+constexpr BudgetField kBudgetFields[] = {
+    {"coarse_k", &SIMQSearchBudget::coarse_k},
+    {"rerank_k", &SIMQSearchBudget::rerank_k},
+};
+
+bool
+IsSearchBudgetKey(std::string_view key) {
+    for (const auto& field : kBudgetFields) {
+        if (key == field.key) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
+bool
+SIMQParameter::IsFlatBuildOption(std::string_view key) {
+    const auto contains = [key](const auto& fields) {
+        for (const auto& field : fields) {
+            if (key == field.key) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return key == BUILD_THREAD_COUNT_KEY || IsSearchBudgetKey(key) || contains(kClusteringFields) ||
+           contains(kStorageFields);
+}
+
+void
+SIMQSearchBudget::ReadSearchBudget(const JsonType& json) {
+    for (const auto& field : kBudgetFields) {
+        if (json.Contains(field.key)) {
+            this->*field.member = json[field.key].GetInt();
+        }
+    }
+}
+
+void
+SIMQSearchBudget::WriteSearchBudget(JsonType& json) const {
+    for (const auto& field : kBudgetFields) {
+        json[field.key].SetInt(this->*field.member);
+    }
+}
 
 void
 SIMQParameter::FromJson(const JsonType& json) {
     InnerIndexParameter::FromJson(json);
 
-    if (json.Contains(SIMQ_INIT_CLUSTER_RATIO)) {
-        init_cluster_ratio = json[SIMQ_INIT_CLUSTER_RATIO].GetFloat();
+    for (const auto& field : kClusteringFields) {
+        field.read(*this, json, field.key);
     }
-    if (json.Contains(SIMQ_MAX_CLUSTER_SIZE)) {
-        max_cluster_size = json[SIMQ_MAX_CLUSTER_SIZE].GetInt();
-    }
-    if (json.Contains(SIMQ_SPLIT_START_IDX)) {
-        split_start_idx = json[SIMQ_SPLIT_START_IDX].GetInt();
-    }
-    if (json.Contains(SIMQ_RANDOM_SEED)) {
-        random_seed = json[SIMQ_RANDOM_SEED].GetInt();
-    }
-    if (json.Contains(SIMQ_COARSE_K)) {
-        coarse_k = json[SIMQ_COARSE_K].GetInt();
-    }
-    if (json.Contains(SIMQ_RERANK_K)) {
-        rerank_k = json[SIMQ_RERANK_K].GetInt();
-    }
-    if (json.Contains(SIMQ_SPLIT_DELAY_SECONDS)) {
-        split_delay_seconds = json[SIMQ_SPLIT_DELAY_SECONDS].GetFloat();
-    }
-    if (json.Contains(SIMQ_QUANTIZATION_TYPE)) {
-        quantization_type = json[SIMQ_QUANTIZATION_TYPE].GetString();
-    }
-    enable_build_centroid_updates = json.Contains(SIMQ_ENABLE_BUILD_CENTROID_UPDATES) and
-                                    json[SIMQ_ENABLE_BUILD_CENTROID_UPDATES].GetBool();
-    if (json.Contains(SIMQ_SUPPORT_DUPLICATE)) {
-        support_duplicate = json[SIMQ_SUPPORT_DUPLICATE].GetBool();
-    }
-    if (json.Contains(SIMQ_DEDUPLICATE_STORAGE)) {
-        deduplicate_storage = json[SIMQ_DEDUPLICATE_STORAGE].GetBool();
+    ReadSearchBudget(json);
+    for (const auto& field : kStorageFields) {
+        field.read(*this, json, field.key);
     }
 
     // NOLINTNEXTLINE(readability-simplify-boolean-expr)
@@ -103,17 +166,13 @@ SIMQParameter::ToJson() const {
     CHECK_ARGUMENT(base_codes_param != nullptr, "simq: base_codes_param is not initialized");
     JsonType json = InnerIndexParameter::ToJson();
     json[TYPE_KEY].SetString(INDEX_SIMQ);
-    json[SIMQ_INIT_CLUSTER_RATIO].SetFloat(init_cluster_ratio);
-    json[SIMQ_MAX_CLUSTER_SIZE].SetInt(max_cluster_size);
-    json[SIMQ_SPLIT_START_IDX].SetInt(split_start_idx);
-    json[SIMQ_RANDOM_SEED].SetInt(random_seed);
-    json[SIMQ_COARSE_K].SetInt(coarse_k);
-    json[SIMQ_RERANK_K].SetInt(rerank_k);
-    json[SIMQ_SPLIT_DELAY_SECONDS].SetDouble(split_delay_seconds);
-    json[SIMQ_QUANTIZATION_TYPE].SetString(quantization_type);
-    json[SIMQ_ENABLE_BUILD_CENTROID_UPDATES].SetBool(enable_build_centroid_updates);
-    json[SIMQ_SUPPORT_DUPLICATE].SetBool(support_duplicate);
-    json[SIMQ_DEDUPLICATE_STORAGE].SetBool(deduplicate_storage);
+    for (const auto& field : kClusteringFields) {
+        field.write(*this, json, field.key);
+    }
+    WriteSearchBudget(json);
+    for (const auto& field : kStorageFields) {
+        field.write(*this, json, field.key);
+    }
     json[BASE_CODES_KEY].SetJson(base_codes_param->ToJson());
     return json;
 }
@@ -130,22 +189,23 @@ SIMQParameter::CheckCompatibility(const vsag::ParamPtr& other) const {
 
 SIMQSearchParameters
 SIMQSearchParameters::FromJson(const std::string& json_string) {
+    return json_string.empty() ? SIMQSearchParameters{}
+                               : FromParsedJson(JsonType::Parse(json_string));
+}
+
+SIMQSearchParameters
+SIMQSearchParameters::FromParsedJson(const JsonType& params) {
     SIMQSearchParameters obj;
-    if (json_string.empty()) {
-        return obj;
-    }
-    auto params = JsonType::Parse(json_string);
     if (!params.Contains(INDEX_SIMQ)) {
         return obj;
     }
     const auto& simq_params = params[INDEX_SIMQ];
+    RejectUnknownParameterKeys(
+        simq_params,
+        [](std::string_view key) { return IsCommonSearchKey(key) || IsSearchBudgetKey(key); },
+        "simq search");
     obj.IndexSearchParameter::FromJson(simq_params);
-    if (simq_params.Contains(SIMQ_COARSE_K)) {
-        obj.coarse_k = simq_params[SIMQ_COARSE_K].GetInt();
-    }
-    if (simq_params.Contains(SIMQ_RERANK_K)) {
-        obj.rerank_k = simq_params[SIMQ_RERANK_K].GetInt();
-    }
+    obj.ReadSearchBudget(simq_params);
     return obj;
 }
 

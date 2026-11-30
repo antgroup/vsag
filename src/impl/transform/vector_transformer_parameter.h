@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "index_common_param.h"
 #include "quantization/quantizer_parameter.h"
 
@@ -22,6 +24,9 @@ namespace vsag {
 class VectorTransformerParameter : public Parameter {
 public:
     VectorTransformerParameter() = default;
+
+    static bool
+    MapExternalDimension(std::string_view key, const JsonType& value, JsonType& transformer_json);
 
     ~VectorTransformerParameter() override = default;
 
@@ -35,6 +40,13 @@ public:
     CheckCompatibility(const vsag::ParamPtr& other) const override;
 
 public:
+    // The legacy TQ envelope places transformer and quantizer fields in one object.
+    void
+    WriteDimensions(JsonType& json) const;
+
+    static void
+    EraseDimensions(JsonType& json, bool preserve_pca_dim);
+
     uint32_t input_dim_{0};
     uint32_t pca_dim_{0};
     uint32_t mrle_dim_{0};

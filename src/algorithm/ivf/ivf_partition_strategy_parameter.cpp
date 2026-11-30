@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include <cstddef>
 #include <iostream>
 #include <limits>
 
@@ -27,6 +28,87 @@
 namespace vsag {
 
 namespace {
+
+struct PartitionKey {
+    const char* external;
+    const char* internal;
+};
+
+const PartitionKey kTrainTypeKey{IVF_TRAIN_TYPE, IVF_TRAIN_TYPE_KEY};
+const PartitionKey kStrategyTypeKey{IVF_PARTITION_STRATEGY_TYPE_KEY,
+                                    IVF_PARTITION_STRATEGY_TYPE_KEY};
+
+template <typename T>
+struct PartitionEnumValue {
+    const char* name;
+    T value;
+};
+
+const PartitionEnumValue<IVFNearestPartitionTrainerType> kTrainerTypes[] = {
+    {IVF_TRAIN_TYPE_KMEANS, IVFNearestPartitionTrainerType::KMeansTrainer},
+    {IVF_TRAIN_TYPE_RANDOM, IVFNearestPartitionTrainerType::RandomTrainer},
+    {IVF_TRAIN_TYPE_E_MEANS, IVFNearestPartitionTrainerType::EMeansTrainer},
+};
+const PartitionEnumValue<IVFPartitionStrategyType> kStrategyTypes[] = {
+    {IVF_PARTITION_STRATEGY_TYPE_NEAREST, IVFPartitionStrategyType::IVF},
+    {IVF_PARTITION_STRATEGY_TYPE_GNO_IMI, IVFPartitionStrategyType::GNO_IMI},
+};
+
+template <typename T, std::size_t N>
+void
+ReadPartitionEnum(const JsonType& json,
+                  const PartitionKey& key,
+                  const PartitionEnumValue<T> (&values)[N],
+                  T& target) {
+    const auto name = json[key.internal].GetString();
+    for (const auto& entry : values) {
+        if (name == entry.name) {
+            target = entry.value;
+            return;
+        }
+    }
+}
+
+template <typename T, std::size_t N>
+void
+WritePartitionEnum(JsonType& json,
+                   const PartitionKey& key,
+                   const PartitionEnumValue<T> (&values)[N],
+                   T value) {
+    for (const auto& entry : values) {
+        if (value == entry.value) {
+            json[key.internal].SetString(entry.name);
+            return;
+        }
+    }
+}
+
+const PartitionKey kUseRouteGraphKey{IVF_USE_ROUTE_GRAPH, IVF_USE_ROUTE_GRAPH_KEY};
+const PartitionKey kEnableGpuBuildKey{IVF_ENABLE_GPU_BUILD, IVF_ENABLE_GPU_BUILD_KEY};
+const PartitionKey kGpuDeviceIdKey{IVF_GPU_DEVICE_ID, IVF_GPU_DEVICE_ID_KEY};
+const PartitionKey kGpuMemoryBudgetKey{IVF_GPU_MEMORY_BUDGET, IVF_GPU_MEMORY_BUDGET_KEY};
+const PartitionKey kGpuMinWorkThresholdKey{IVF_GPU_MIN_WORK_THRESHOLD,
+                                           IVF_GPU_MIN_WORK_THRESHOLD_KEY};
+const PartitionKey kKMeansIterCountKey{IVF_KMEANS_ITER_COUNT, IVF_KMEANS_ITER_COUNT_KEY};
+const PartitionKey kEMeansEpochsKey{IVF_E_MEANS_EPOCHS, IVF_E_MEANS_EPOCHS_KEY};
+const PartitionKey kRouteMaxDegreeKey{nullptr, IVF_ROUTE_MAX_DEGREE_KEY};
+const PartitionKey kRouteEfConstructionKey{nullptr, IVF_ROUTE_EF_CONSTRUCTION_KEY};
+const PartitionKey kGnoIMIConfigKey{nullptr, IVF_PARTITION_STRATEGY_TYPE_GNO_IMI};
+
+const PartitionKey kPartitionKeys[] = {
+    kTrainTypeKey,
+    kStrategyTypeKey,
+    kUseRouteGraphKey,
+    kEnableGpuBuildKey,
+    kGpuDeviceIdKey,
+    kGpuMemoryBudgetKey,
+    kGpuMinWorkThresholdKey,
+    kKMeansIterCountKey,
+    kEMeansEpochsKey,
+    kRouteMaxDegreeKey,
+    kRouteEfConstructionKey,
+    kGnoIMIConfigKey,
+};
 
 /// The unsigned GPU knobs, read without letting a value past INT64_MAX through.
 ///
@@ -67,63 +149,98 @@ gpu_unsigned_or_throw(const JsonType& json, const std::string& key) {
 IVFPartitionStrategyParameters::IVFPartitionStrategyParameters() = default;
 
 void
-IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
-    if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_KMEANS) {
-        this->partition_train_type = IVFNearestPartitionTrainerType::KMeansTrainer;
-    } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_RANDOM) {
-        this->partition_train_type = IVFNearestPartitionTrainerType::RandomTrainer;
-    } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_E_MEANS) {
-        this->partition_train_type = IVFNearestPartitionTrainerType::EMeansTrainer;
-    }
+IVFPartitionStrategyParameters::WriteExternalIndexDefaults(JsonType& index_json) {
+    const IVFPartitionStrategyParameters defaults;
+    // Preserve the legacy root trainer entry and the smaller construction envelope.
+    WritePartitionEnum(index_json, kTrainTypeKey, kTrainerTypes, defaults.partition_train_type);
+    JsonType partition;
+    WritePartitionEnum(
+        partition, kStrategyTypeKey, kStrategyTypes, defaults.partition_strategy_type);
+    WritePartitionEnum(partition, kTrainTypeKey, kTrainerTypes, defaults.partition_train_type);
+    partition[kUseRouteGraphKey.internal].SetBool(defaults.use_route_graph);
+    GNOIMIParameter gno_defaults;
+    gno_defaults.first_order_buckets_count = 10;
+    gno_defaults.second_order_buckets_count = 10;
+    partition[kGnoIMIConfigKey.internal].SetJson(gno_defaults.ToJson());
+    index_json[IVF_PARTITION_STRATEGY_PARAMS_KEY].SetJson(partition);
+}
 
-    if (json[IVF_PARTITION_STRATEGY_TYPE_KEY].GetString() == IVF_PARTITION_STRATEGY_TYPE_NEAREST) {
-        this->partition_strategy_type = IVFPartitionStrategyType::IVF;
-    } else if (json[IVF_PARTITION_STRATEGY_TYPE_KEY].GetString() ==
-               IVF_PARTITION_STRATEGY_TYPE_GNO_IMI) {
-        this->partition_strategy_type = IVFPartitionStrategyType::GNO_IMI;
+bool
+IVFPartitionStrategyParameters::MapExternalParameter(const std::string& key,
+                                                     const JsonType& value,
+                                                     JsonType& index_json) {
+    for (const auto& field : kPartitionKeys) {
+        if (field.external != nullptr && key == field.external) {
+            index_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][field.internal].SetJson(value);
+            return true;
+        }
     }
-    if (json.Contains(IVF_ROUTE_MAX_DEGREE_KEY)) {
-        this->route_max_degree = static_cast<int32_t>(json[IVF_ROUTE_MAX_DEGREE_KEY].GetInt());
+    if (const auto* bucket_key = GNOIMIParameter::FindBucketCountKey(key); bucket_key != nullptr) {
+        index_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][kGnoIMIConfigKey.internal][bucket_key]
+            .SetJson(value);
+        return true;
+    }
+    return false;
+}
+
+void
+IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
+    RejectUnknownParameterKeys(
+        json,
+        [](std::string_view key) {
+            for (const auto& field : kPartitionKeys) {
+                if (key == field.internal) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        "IVF partition strategy");
+    ReadPartitionEnum(json, kTrainTypeKey, kTrainerTypes, this->partition_train_type);
+    ReadPartitionEnum(json, kStrategyTypeKey, kStrategyTypes, this->partition_strategy_type);
+    if (json.Contains(kRouteMaxDegreeKey.internal)) {
+        this->route_max_degree = static_cast<int32_t>(json[kRouteMaxDegreeKey.internal].GetInt());
         CHECK_ARGUMENT(this->route_max_degree > 0, "route_max_degree must be positive");
     }
-    if (json.Contains(IVF_ROUTE_EF_CONSTRUCTION_KEY)) {
+    if (json.Contains(kRouteEfConstructionKey.internal)) {
         this->route_ef_construction =
-            static_cast<int32_t>(json[IVF_ROUTE_EF_CONSTRUCTION_KEY].GetInt());
+            static_cast<int32_t>(json[kRouteEfConstructionKey.internal].GetInt());
         CHECK_ARGUMENT(this->route_ef_construction > 0, "route_ef_construction must be positive");
     }
     CHECK_ARGUMENT(this->route_max_degree >= 4, "route_max_degree must be at least 4");
     CHECK_ARGUMENT(this->route_ef_construction >= this->route_max_degree,
                    "route_ef_construction must be no less than route_max_degree");
 
-    if (json.Contains(IVF_USE_ROUTE_GRAPH_KEY)) {
-        this->use_route_graph = json[IVF_USE_ROUTE_GRAPH_KEY].GetBool();
+    if (json.Contains(kUseRouteGraphKey.internal)) {
+        this->use_route_graph = json[kUseRouteGraphKey.internal].GetBool();
     }
 
-    if (json.Contains(IVF_ENABLE_GPU_BUILD_KEY)) {
-        this->enable_gpu_build = json[IVF_ENABLE_GPU_BUILD_KEY].GetBool();
+    if (json.Contains(kEnableGpuBuildKey.internal)) {
+        this->enable_gpu_build = json[kEnableGpuBuildKey.internal].GetBool();
     }
     // Each is checked against what it has to fit, so an out-of-range value is
     // refused with a message naming the bound it broke rather than taken.
-    if (json.Contains(IVF_GPU_DEVICE_ID_KEY)) {
-        const uint64_t device_id = gpu_unsigned_or_throw(json, IVF_GPU_DEVICE_ID_KEY);
+    if (json.Contains(kGpuDeviceIdKey.internal)) {
+        const uint64_t device_id = gpu_unsigned_or_throw(json, kGpuDeviceIdKey.internal);
         CHECK_ARGUMENT(device_id <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
-                       fmt::format("{} must fit in 32 bits", IVF_GPU_DEVICE_ID_KEY));
+                       fmt::format("{} must fit in 32 bits", kGpuDeviceIdKey.internal));
         this->gpu_device_id = static_cast<int32_t>(device_id);
     }
-    if (json.Contains(IVF_GPU_MEMORY_BUDGET_KEY)) {
-        this->gpu_memory_budget = gpu_unsigned_or_throw(json, IVF_GPU_MEMORY_BUDGET_KEY);
+    if (json.Contains(kGpuMemoryBudgetKey.internal)) {
+        this->gpu_memory_budget = gpu_unsigned_or_throw(json, kGpuMemoryBudgetKey.internal);
     }
-    if (json.Contains(IVF_GPU_MIN_WORK_THRESHOLD_KEY)) {
-        this->gpu_min_work_threshold = gpu_unsigned_or_throw(json, IVF_GPU_MIN_WORK_THRESHOLD_KEY);
+    if (json.Contains(kGpuMinWorkThresholdKey.internal)) {
+        this->gpu_min_work_threshold =
+            gpu_unsigned_or_throw(json, kGpuMinWorkThresholdKey.internal);
     }
 
-    if (json.Contains(IVF_KMEANS_ITER_COUNT_KEY)) {
-        this->kmeans_iter_count = static_cast<int32_t>(json[IVF_KMEANS_ITER_COUNT_KEY].GetInt());
+    if (json.Contains(kKMeansIterCountKey.internal)) {
+        this->kmeans_iter_count = static_cast<int32_t>(json[kKMeansIterCountKey.internal].GetInt());
         CHECK_ARGUMENT(this->kmeans_iter_count > 0, "kmeans_iter_count must be positive");
     }
 
-    if (json.Contains(IVF_E_MEANS_EPOCHS_KEY)) {
-        const auto epochs = json[IVF_E_MEANS_EPOCHS_KEY].GetInt();
+    if (json.Contains(kEMeansEpochsKey.internal)) {
+        const auto epochs = json[kEMeansEpochsKey.internal].GetInt();
         const bool valid_epochs = epochs > 0 && epochs <= std::numeric_limits<int32_t>::max();
         CHECK_ARGUMENT(valid_epochs, "e_means_epochs must be in [1, INT32_MAX]");
         this->e_means_epochs = static_cast<int32_t>(epochs);
@@ -137,41 +254,30 @@ IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
     this->gnoimi_param = std::make_shared<GNOIMIParameter>();
     if (this->partition_strategy_type == IVFPartitionStrategyType::GNO_IMI) {
         CHECK_ARGUMENT(
-            json.Contains(IVF_PARTITION_STRATEGY_TYPE_GNO_IMI),
+            json.Contains(kGnoIMIConfigKey.internal),
             fmt::format("partition strategy parameters must contains {} when strategy type is {}",
-                        IVF_PARTITION_STRATEGY_TYPE_GNO_IMI,
+                        kGnoIMIConfigKey.internal,
                         IVF_PARTITION_STRATEGY_TYPE_GNO_IMI));
-        this->gnoimi_param->FromJson(json[IVF_PARTITION_STRATEGY_TYPE_GNO_IMI]);
+        this->gnoimi_param->FromJson(json[kGnoIMIConfigKey.internal]);
     }
 }
 
 JsonType
 IVFPartitionStrategyParameters::ToJson() const {
     JsonType json;
-    if (this->partition_train_type == IVFNearestPartitionTrainerType::KMeansTrainer) {
-        json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_KMEANS);
-    } else if (this->partition_train_type == IVFNearestPartitionTrainerType::RandomTrainer) {
-        json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_RANDOM);
-    } else if (this->partition_train_type == IVFNearestPartitionTrainerType::EMeansTrainer) {
-        json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_E_MEANS);
-    }
-
-    if (this->partition_strategy_type == IVFPartitionStrategyType::IVF) {
-        json[IVF_PARTITION_STRATEGY_TYPE_KEY].SetString(IVF_PARTITION_STRATEGY_TYPE_NEAREST);
-    } else if (this->partition_strategy_type == IVFPartitionStrategyType::GNO_IMI) {
-        json[IVF_PARTITION_STRATEGY_TYPE_KEY].SetString(IVF_PARTITION_STRATEGY_TYPE_GNO_IMI);
-    }
-    json[IVF_ROUTE_MAX_DEGREE_KEY].SetInt(this->route_max_degree);
-    json[IVF_ROUTE_EF_CONSTRUCTION_KEY].SetInt(this->route_ef_construction);
-    json[IVF_USE_ROUTE_GRAPH_KEY].SetBool(this->use_route_graph);
-    json[IVF_ENABLE_GPU_BUILD_KEY].SetBool(this->enable_gpu_build);
-    json[IVF_GPU_DEVICE_ID_KEY].SetInt(this->gpu_device_id);
-    json[IVF_GPU_MEMORY_BUDGET_KEY].SetUint64(this->gpu_memory_budget);
-    json[IVF_GPU_MIN_WORK_THRESHOLD_KEY].SetUint64(this->gpu_min_work_threshold);
-    json[IVF_KMEANS_ITER_COUNT_KEY].SetInt(this->GetKMeansIterCount());
-    json[IVF_E_MEANS_EPOCHS_KEY].SetInt(this->e_means_epochs);
+    WritePartitionEnum(json, kTrainTypeKey, kTrainerTypes, this->partition_train_type);
+    WritePartitionEnum(json, kStrategyTypeKey, kStrategyTypes, this->partition_strategy_type);
+    json[kRouteMaxDegreeKey.internal].SetInt(this->route_max_degree);
+    json[kRouteEfConstructionKey.internal].SetInt(this->route_ef_construction);
+    json[kUseRouteGraphKey.internal].SetBool(this->use_route_graph);
+    json[kEnableGpuBuildKey.internal].SetBool(this->enable_gpu_build);
+    json[kGpuDeviceIdKey.internal].SetInt(this->gpu_device_id);
+    json[kGpuMemoryBudgetKey.internal].SetUint64(this->gpu_memory_budget);
+    json[kGpuMinWorkThresholdKey.internal].SetUint64(this->gpu_min_work_threshold);
+    json[kKMeansIterCountKey.internal].SetInt(this->GetKMeansIterCount());
+    json[kEMeansEpochsKey.internal].SetInt(this->e_means_epochs);
     if (this->partition_strategy_type == IVFPartitionStrategyType::GNO_IMI) {
-        json[IVF_PARTITION_STRATEGY_TYPE_GNO_IMI].SetJson(this->gnoimi_param->ToJson());
+        json[kGnoIMIConfigKey.internal].SetJson(this->gnoimi_param->ToJson());
     }
     return json;
 }

@@ -47,7 +47,7 @@ TEST_CASE("SQ4 Uniform Quantizer Parameter validates truncation rate",
         for (const float rate : {0.0F, 0.05F, 0.5F}) {
             CAPTURE(rate);
             JsonType json;
-            json[SQ4_UNIFORM_QUANTIZATION_TRUNC_RATE_KEY].SetFloat(rate);
+            json[SQ4_UNIFORM_TRUNC_RATE].SetFloat(rate);
 
             auto param = std::make_shared<SQ4UniformQuantizerParameter>();
             REQUIRE_NOTHROW(param->FromJson(json));
@@ -64,7 +64,7 @@ TEST_CASE("SQ4 Uniform Quantizer Parameter validates truncation rate",
         for (const float rate : invalid_rates) {
             CAPTURE(rate);
             JsonType json;
-            json[SQ4_UNIFORM_QUANTIZATION_TRUNC_RATE_KEY].SetFloat(rate);
+            json[SQ4_UNIFORM_TRUNC_RATE].SetFloat(rate);
             auto param = std::make_shared<SQ4UniformQuantizerParameter>();
 
             try {
@@ -75,4 +75,13 @@ TEST_CASE("SQ4 Uniform Quantizer Parameter validates truncation rate",
             }
         }
     }
+}
+
+TEST_CASE("SQ4 uniform rejects misspelled keys and accepts inactive codec options",
+          "[ut][SQ4UniformQuantizerParameter]") {
+    SQ4UniformQuantizerParameter param;
+    REQUIRE_NOTHROW(param.FromString(
+        R"({"sq4_uniform_trunc_rate":0.25,"pca_dim":16,"rabitq_bits_per_dim_base":4})"));
+    REQUIRE(param.trunc_rate_ == 0.25F);
+    REQUIRE_THROWS(param.FromString(R"({"sq4_uniform_truc_rate":0.25})"));
 }

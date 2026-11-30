@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "inner_string_params.h"
 #include "quantization/quantizer_parameter.h"
 #include "utils/pointer_define.h"
@@ -25,6 +27,9 @@ class TransformQuantizerParameter : public QuantizerParameter {
 public:
     static TransformQuantizerParamPtr
     CreateDefault(const std::string& chain);
+
+    static bool
+    MapExternalChain(std::string_view key, const JsonType& value, JsonType& parameters);
 
     TransformQuantizerParameter();
 
@@ -49,6 +54,9 @@ public:
     GetBottomQuantizationName() const {
         return base_quantizer_json_[TYPE_KEY].GetString();
     }
+
+    JsonType
+    BottomQuantizerConfig() const;
 
 public:
     std::vector<std::string> tq_chain_;

@@ -1681,12 +1681,13 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
     CHECK_ARGUMENT(query_mvs[0].vectors_ != nullptr,
                    "simq search: query multi_vector vectors is nullptr");
 
-    auto sp = SIMQSearchParameters::FromJson(parameters);
+    const auto parsed = parameters.empty() ? JsonType{} : JsonType::Parse(parameters);
+    auto sp = SIMQSearchParameters::FromParsedJson(parsed);
     int64_t coarse_k = sp.coarse_k > 0 ? sp.coarse_k : default_coarse_k_;
     int64_t rerank_k = sp.rerank_k > 0 ? sp.rerank_k : default_rerank_k_;
     rerank_k = std::min(rerank_k, static_cast<int64_t>(total_count_));
     k = std::min(k, static_cast<int64_t>(total_count_));
-    const auto threshold = ParseSearchThreshold(parameters);
+    const auto threshold = ReadSearchThreshold(parsed);
     std::shared_ptr<Timer> timer;
     if (sp.enable_time_record) {
         timer = std::make_shared<Timer>();
@@ -2340,12 +2341,7 @@ SIMQ::CheckAndMappingExternalParam(const JsonType& external_param,
         } else if (key == "base_cache_total_size") {
             inner_json[BASE_CODES_KEY][IO_PARAMS_KEY][READ_CACHE_TOTAL_CACHE_SIZE_KEY].SetJson(
                 value);
-        } else if (key == "init_cluster_ratio" || key == "max_cluster_size" ||
-                   key == "split_start_idx" || key == "random_seed" || key == "coarse_k" ||
-                   key == "rerank_k" || key == "quantization_type" ||
-                   key == BUILD_THREAD_COUNT_KEY || key == "split_delay_seconds" ||
-                   key == "support_duplicate" || key == "deduplicate_storage" ||
-                   key == "enable_build_centroid_updates") {
+        } else if (SIMQParameter::IsFlatBuildOption(key)) {
             inner_json[key].SetJson(value);
         } else {
             throw VsagException(ErrorType::INVALID_ARGUMENT,

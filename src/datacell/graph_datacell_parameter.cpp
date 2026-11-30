@@ -23,51 +23,48 @@
 namespace vsag {
 
 void
+GraphDataCellParameter::WriteDefaultCapacityAndRemoval(JsonType& json) {
+    const GraphDataCellParameter defaults;
+    json[GRAPH_PARAM_INIT_MAX_CAPACITY_KEY].SetInt64(defaults.init_max_capacity_);
+    defaults.WriteRemovalFields(json);
+}
+
+bool
+GraphDataCellParameter::MapExternalCapacity(std::string_view key,
+                                            const JsonType& value,
+                                            JsonType& graph_json) {
+    if (key != HGRAPH_INIT_CAPACITY) {
+        return false;
+    }
+    graph_json[GRAPH_PARAM_INIT_MAX_CAPACITY_KEY].SetJson(value);
+    return true;
+}
+
+void
 GraphDataCellParameter::FromJson(const JsonType& json) {
     CHECK_ARGUMENT(json.Contains(IO_PARAMS_KEY),
                    fmt::format("graph interface parameters must contains {}", IO_PARAMS_KEY));
     this->io_parameter_ = IOParameter::GetIOParameterByJson(json[IO_PARAMS_KEY]);
-    if (json.Contains(GRAPH_PARAM_MAX_DEGREE_KEY)) {
-        this->max_degree_ = json[GRAPH_PARAM_MAX_DEGREE_KEY].GetUint64();
-    }
+    ReadGraphFields(json);
     if (json.Contains(GRAPH_PARAM_INIT_MAX_CAPACITY_KEY)) {
         this->init_max_capacity_ = json[GRAPH_PARAM_INIT_MAX_CAPACITY_KEY].GetUint64();
     }
-    if (json.Contains(GRAPH_SUPPORT_REMOVE)) {
-        this->support_remove_ = json[GRAPH_SUPPORT_REMOVE].GetBool();
-    }
-    if (json.Contains(REMOVE_FLAG_BIT)) {
-        this->remove_flag_bit_ = json[REMOVE_FLAG_BIT].GetInt();
-    }
-    if (json.Contains(HGRAPH_USE_REVERSE_EDGES_KEY)) {
-        this->use_reverse_edges_ = json[HGRAPH_USE_REVERSE_EDGES_KEY].GetBool();
-    }
-    if (json.Contains(SUPPORT_DUPLICATE)) {
-        this->support_duplicate_ = json[SUPPORT_DUPLICATE].GetBool();
-    }
+    ReadRemovalFields(json);
 }
 
 JsonType
 GraphDataCellParameter::ToJson() const {
     JsonType json;
     json[IO_PARAMS_KEY].SetJson(this->io_parameter_->ToJson());
-    json[GRAPH_PARAM_MAX_DEGREE_KEY].SetUint64(this->max_degree_);
+    WriteGraphFields(json);
     json[GRAPH_PARAM_INIT_MAX_CAPACITY_KEY].SetUint64(this->init_max_capacity_);
-    json[GRAPH_SUPPORT_REMOVE].SetBool(this->support_remove_);
-    json[REMOVE_FLAG_BIT].SetInt(this->remove_flag_bit_);
-    json[HGRAPH_USE_REVERSE_EDGES_KEY].SetBool(this->use_reverse_edges_);
-    json[SUPPORT_DUPLICATE].SetBool(this->support_duplicate_);
+    WriteRemovalFields(json);
     return json;
 }
 bool
 GraphDataCellParameter::CheckCompatibility(const ParamPtr& other) const {
     PARAM_CAST_OR_RETURN(GraphDataCellParameter, p, other);
-    CHECK_FIELD_EQ(*this, *p, max_degree_);
-    CHECK_FIELD_EQ(*this, *p, support_remove_);
-    CHECK_FIELD_EQ(*this, *p, remove_flag_bit_);
-    CHECK_FIELD_EQ(*this, *p, use_reverse_edges_);
-    CHECK_FIELD_EQ(*this, *p, support_duplicate_);
-    return true;
+    return CheckRemovableGraphFields(*p, /*reverse_edges_first=*/true);
 }
 
 }  // namespace vsag

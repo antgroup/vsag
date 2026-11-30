@@ -15,6 +15,7 @@
 
 #include "sparse_vector_datacell_parameter.h"
 
+#include "multi_vector_datacell_parameter.h"
 #include "parameter_test.h"
 #include "quantization/sparse_quantization/sparse_quantizer_parameter.h"
 #include "unittest.h"
@@ -60,6 +61,29 @@ TEST_CASE("SparseVectorDataCellParameter FP16 value type", "[ut][SparseVectorDat
     auto invalid = fp16->ToJson();
     invalid[QUANTIZATION_PARAMS_KEY][SPARSE_QUANTIZER_VALUE_TYPE_KEY].SetString("bf16");
     REQUIRE_THROWS(restored->FromJson(invalid));
+}
+
+TEST_CASE("SparseVectorDataCellParameter rejects misspelled sparse quantizer keys",
+          "[ut][SparseVectorDataCellParameter]") {
+    SparseVectorDataCellParameter parameter;
+    REQUIRE_THROWS_AS(parameter.FromJson(JsonType::Parse(R"({
+        "io_params": {"type": "memory_io"},
+        "quantization_params": {"type": "sparse", "value_tpye": "fp16"}
+    })")),
+                      VsagException);
+}
+
+TEST_CASE("Vector datacells reject misspelled envelope keys", "[ut][DataCellParameter]") {
+    SparseVectorDataCellParameter sparse;
+    MultiVectorDataCellParameter multi;
+    auto input = JsonType::Parse(R"({"io_params":{"type":"memory_io"}})");
+    REQUIRE_NOTHROW(multi.FromJson(input));
+    REQUIRE(multi.quantizer_parameter->GetTypeName() == QUANTIZATION_TYPE_VALUE_FP32);
+    input[QUANTIZATION_PARAMS_KEY].SetJson(JsonType::Parse(R"({"type":"sparse"})"));
+    REQUIRE_NOTHROW(sparse.FromJson(input));
+    input["quantizaton_params"].SetJson(JsonType::Parse(R"({"type":"sparse"})"));
+    REQUIRE_THROWS_AS(sparse.FromJson(input), VsagException);
+    REQUIRE_THROWS_AS(multi.FromJson(input), VsagException);
 }
 
 }  // namespace vsag

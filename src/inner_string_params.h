@@ -28,6 +28,8 @@ const char* const INDEX_TYPE_GNO_IMI = "gno_imi";
 const char* const INDEX_TYPE_PYRAMID = "pyramid";
 
 const char* const TYPE_KEY = "type";
+// Internal marker passed by the WARP factory to the BruteForce mapper.
+inline constexpr const char* WARP_MODE_MARKER = "_warp_mode";
 const char* const USE_REORDER_KEY = "use_reorder";
 const char* const REORDER_SOURCE_KEY = "reorder_source";
 const char* const USE_QUANTIZATION = "use_quantization";
@@ -47,11 +49,7 @@ const char* const ATTR_PARAMS_KEY = "attr_params";
 
 // Parameter key for hgraph
 const char* const HGRAPH_USE_ELP_OPTIMIZER_KEY = "use_elp_optimizer";
-const char* const HGRAPH_IGNORE_REORDER_KEY = "ignore_reorder";
-const char* const HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY = "build_by_base";
-const char* const HGRAPH_RABITQ_FUSED_DATACELL_KEY = "rabitq_fused_datacell";
 const char* const HGRAPH_USE_REVERSE_EDGES_KEY = "use_reverse_edges";
-const char* const HGRAPH_PERSIST_SOURCE_ID_KEY = "persist_source_id";
 const char* const HGRAPH_MCI_KEY = "mci";
 const char* const HGRAPH_MCI_SEED_COUNT_KEY = "mci_seed_count";
 const char* const HGRAPH_MCI_KNNG_PATH_KEY = "mci_knng_path";
@@ -62,7 +60,6 @@ const char* const HGRAPH_MCI_INCREMENTAL_DEGREE_N_DIVISOR_KEY = "mci_incremental
 const char* const HGRAPH_MCI_INCREMENTAL_DEGREE_MCS_DIVISOR_KEY =
     "mci_incremental_degree_mcs_divisor";
 const char* const HGRAPH_MCI_INCREMENTAL_CLIQUE_MAX_KEY = "mci_incremental_clique_max";
-const char* const PYRAMID_PERSIST_SOURCE_ID_KEY = "persist_source_id";
 const char* const PYRAMID_STORE_PATHS_KEY = "store_paths";
 const char* const HGRAPH_MCI_DELETE_CLIQUE_SIZE_THRESHOLD_KEY = "mci_delete_clique_size_threshold";
 const char* const HGRAPH_MCI_DELETE_NODE_MCT_THRESHOLD_KEY = "mci_delete_node_mct_threshold";
@@ -151,17 +148,6 @@ const char* const USE_FHT_KEY = "use_fht";
 
 // quantization param
 const char* const TQ_CHAIN_KEY = "tq_chain";
-const char* const RABITQ_QUANTIZATION_VERSION_KEY = "rabitq_version";
-const char* const RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY = "rabitq_bits_per_dim_query";
-const char* const RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY = "rabitq_bits_per_dim_base";
-const char* const RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY = "rabitq_bits_per_dim_filter";
-const char* const RABITQ_QUANTIZATION_ERROR_RATE_KEY = "rabitq_error_rate";
-const char* const FAST_ENCODE_RABITQ_KEY = "fast_encode_rabitq";
-const char* const FAST_ENCODE_RABITQ_ROUNDS_KEY = "fast_encode_rabitq_rounds";
-const char* const SAQ_AVG_BITS_KEY = "saq_avg_bits";
-const char* const SAQ_SEGMENT_COUNT_KEY = "saq_segment_count";
-const char* const SAQ_RANDOM_ROTATION_KEY = "saq_random_rotation";
-const char* const SQ4_UNIFORM_QUANTIZATION_TRUNC_RATE_KEY = "sq4_uniform_trunc_rate";
 const char* const PRODUCT_QUANTIZATION_DIM_KEY = "pq_dim";
 const char* const PRODUCT_QUANTIZATION_BITS_KEY = "pq_bits";
 
@@ -221,9 +207,6 @@ const char* const IVF_GPU_MIN_WORK_THRESHOLD_KEY = "gpu_min_work_threshold";
 const char* const IVF_KMEANS_ITER_COUNT_KEY = "kmeans_iter_count";
 const char* const IVF_E_MEANS_EPOCHS_KEY = "e_means_epochs";
 
-const char* const GNO_IMI_FIRST_ORDER_BUCKETS_COUNT_KEY = "first_order_buckets_count";
-const char* const GNO_IMI_SECOND_ORDER_BUCKETS_COUNT_KEY = "second_order_buckets_count";
-
 const char* const GNO_IMI_SEARCH_PARAM_FIRST_ORDER_SCAN_RATIO = "first_order_scan_ratio";
 const char* const FLATTEN_DATA_CELL = "flatten_data_cell";
 const char* const RABITQ_SPLIT_DATA_CELL = "rabitq_split_data_cell";
@@ -236,13 +219,8 @@ const char* const MULTI_VECTOR_CODES = "multi_vector";
 const char* const NO_BUILD_LEVELS = "no_build_levels";
 const char* const INDEX_MIN_SIZE = "index_min_size";
 
-const char* const GRAPH_SUPPORT_REMOVE = "support_remove";
-const char* const REMOVE_FLAG_BIT = "remove_flag_bit";
 const char* const HOLD_MOLDS = "hold_molds";
 const char* const SUPPORT_DUPLICATE = "support_duplicate";
-const char* const DEDUPLICATE_STORAGE = "deduplicate_storage";
-const char* const DUPLICATE_DISTANCE_THRESHOLD = "duplicate_distance_threshold";
-const char* const SUPPORT_FORCE_REMOVE = "support_force_remove";
 const char* const SUPPORT_AUTOTUNE = "support_autotune";
 
 const char* const DATACELL_OFFSETS = "datacell_offsets";
@@ -263,6 +241,5 @@ const char* const SEARCH_MAX_TIME_COST_MS = "timeout_ms";
 const char* const SPARSE_N_CANDIDATE = "n_candidate";
 
 const char* const GRAPH_BUILD_THRESHOLD_KEY = "graph_build_threshold";
-const char* const IVF_SEARCH_PARAM_EF_SEARCH = "ef_search";
 
 }  // namespace vsag

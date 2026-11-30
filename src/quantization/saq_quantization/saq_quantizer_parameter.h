@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "quantization/quantizer_parameter.h"
 #include "utils/pointer_define.h"
 
@@ -29,6 +31,9 @@ public:
     static constexpr uint64_t DEFAULT_RANDOM_ROTATION_SEED = 20260825;
 
     SAQQuantizerParameter();
+
+    static bool
+    IsOptionKey(std::string_view key);
 
     ~SAQQuantizerParameter() override = default;
 

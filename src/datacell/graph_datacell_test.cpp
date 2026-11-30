@@ -39,7 +39,7 @@ TEST_CASE("Graph deserialization restores incoming edges before tail moves",
     GraphInterfaceParamPtr param;
     if (sparse) {
         auto sparse_param = std::make_shared<SparseGraphDatacellParameter>();
-        sparse_param->support_delete_ = versioned;
+        sparse_param->support_remove_ = versioned;
         param = sparse_param;
     } else {
         auto flat_param = std::make_shared<GraphDataCellParameter>();

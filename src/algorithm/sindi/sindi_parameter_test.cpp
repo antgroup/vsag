@@ -577,3 +577,47 @@ TEST_CASE("SINDI rejects removed execution controls for every slot count", "[ut]
         }
     }
 }
+
+TEST_CASE("Sparse search options survive a fresh JSON round-trip", "[ut][SINDIParameter]") {
+    const auto input = JsonType::Parse(
+        R"({"sindi":{"parallelism":3,"timeout_ms":9007199254740993,"factor":1.25,
+                     "enable_reorder":false}})");
+    SINDISearchParameter original;
+    original.FromJson(input);
+    const auto serialized = original.ToJson();
+    REQUIRE(serialized[INDEX_SINDI]["timeout_ms"].GetInt() == 9007199254740993LL);
+    SINDISearchParameter restored;
+    restored.FromJson(serialized);
+    REQUIRE(restored.parallel_search_thread_count == 3);
+    REQUIRE(restored.enable_time_record);
+    REQUIRE(restored.timeout_ms == original.timeout_ms);
+    REQUIRE(restored.topk_factor == 1.25F);
+    REQUIRE_FALSE(restored.enable_reorder);
+}
+
+TEST_CASE("sindi rejects misspelled sparse search parameters", "[ut][SINDIParameter]") {
+    vsag::SINDISearchParameter params;
+    REQUIRE_THROWS(params.FromJson(vsag::JsonType::Parse(R"({"sindi":{"n_canddiate":32}})")));
+    params.FromJson(vsag::JsonType::Parse(R"({"sindi":{"n_candidate":32},"threshold":0.5})"));
+    REQUIRE(params.n_candidate == 32);
+}
+
+TEST_CASE("SINDI legacy load flags survive parameter serialization", "[ut][SINDIParameter]") {
+    for (bool without_footer : {false, true}) {
+        for (bool without_buffer : {false, true}) {
+            CAPTURE(without_footer, without_buffer);
+            vsag::JsonType input;
+            input[vsag::SPARSE_DESERIALIZE_WITHOUT_FOOTER].SetBool(without_footer);
+            input[vsag::SPARSE_DESERIALIZE_WITHOUT_BUFFER].SetBool(without_buffer);
+            vsag::SINDIParameter original;
+            original.FromJson(input);
+            const auto json = original.ToJson();
+            REQUIRE(json.Contains(vsag::SPARSE_DESERIALIZE_WITHOUT_FOOTER) == without_footer);
+            REQUIRE(json.Contains(vsag::SPARSE_DESERIALIZE_WITHOUT_BUFFER) == without_buffer);
+            vsag::SINDIParameter restored;
+            restored.FromJson(json);
+            REQUIRE(restored.deserialize_without_footer == without_footer);
+            REQUIRE(restored.deserialize_without_buffer == without_buffer);
+        }
+    }
+}

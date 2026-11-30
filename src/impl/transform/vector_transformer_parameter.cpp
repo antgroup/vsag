@@ -17,39 +17,79 @@
 
 #include "inner_string_params.h"
 #include "utils/param_compat_macros.h"
+#include "vsag/constants.h"
 
 namespace vsag {
+namespace {
+
+struct DimensionField {
+    const char* key;
+    uint32_t VectorTransformerParameter::* member;
+    const char* external_key{nullptr};
+};
+
+const DimensionField kDimensions[] = {
+    {INPUT_DIM_KEY, &VectorTransformerParameter::input_dim_},
+    {PCA_DIM_KEY, &VectorTransformerParameter::pca_dim_},
+    {MRLE_DIM_KEY, &VectorTransformerParameter::mrle_dim_, INDEX_MRLE_DIM},
+};
+
+}  // namespace
+
+bool
+VectorTransformerParameter::MapExternalDimension(std::string_view key,
+                                                 const JsonType& value,
+                                                 JsonType& transformer_json) {
+    for (const auto& field : kDimensions) {
+        if (field.external_key != nullptr && key == field.external_key) {
+            transformer_json[field.key].SetJson(value);
+            return true;
+        }
+    }
+    return false;
+}
 
 void
 VectorTransformerParameter::FromJson(const JsonType& json) {
-    if (json.Contains(INPUT_DIM_KEY)) {
-        input_dim_ = json[INPUT_DIM_KEY].GetInt();
-    }
-
-    if (json.Contains(PCA_DIM_KEY)) {
-        pca_dim_ = json[PCA_DIM_KEY].GetInt();
-    }
-
-    if (json.Contains(MRLE_DIM_KEY)) {
-        mrle_dim_ = json[MRLE_DIM_KEY].GetInt();
+    for (const auto& [key, field, external_key] : kDimensions) {
+        if (json.Contains(key)) {
+            this->*field = json[key].GetInt();
+        }
     }
 }
 
 JsonType
 VectorTransformerParameter::ToJson() const {
     JsonType json;
-    json[PCA_DIM_KEY].SetInt(pca_dim_);
-    json[MRLE_DIM_KEY].SetInt(mrle_dim_);
-    json[INPUT_DIM_KEY].SetInt(input_dim_);
+    WriteDimensions(json);
     return json;
+}
+
+void
+VectorTransformerParameter::WriteDimensions(JsonType& json) const {
+    for (const auto& [key, field, external_key] : kDimensions) {
+        json[key].SetInt(this->*field);
+    }
+}
+
+void
+VectorTransformerParameter::EraseDimensions(JsonType& json, bool preserve_pca_dim) {
+    for (const auto& [key, field, external_key] : kDimensions) {
+        if (not preserve_pca_dim || field != &VectorTransformerParameter::pca_dim_) {
+            json.Erase(key);
+        }
+    }
 }
 
 bool
 VectorTransformerParameter::CheckCompatibility(const ParamPtr& other) const {
     PARAM_CAST_OR_RETURN(VectorTransformerParameter, p, other);
-    CHECK_FIELD_EQ(*this, *p, pca_dim_);
-    CHECK_FIELD_EQ(*this, *p, input_dim_);
-    CHECK_FIELD_EQ(*this, *p, mrle_dim_);
+    for (const auto& [key, field, external_key] : kDimensions) {
+        if (this->*field != p.get()->*field) {
+            logger::error("Vector transformer parameter mismatch: {}", key);
+            return false;
+        }
+    }
     return true;
 }
 

@@ -15,11 +15,7 @@
 
 #include "flatten_datacell_parameter.h"
 
-#include <fmt/format.h>
-
 #include "inner_string_params.h"
-#include "quantization/fp32_quantizer_parameter.h"
-#include "quantization/int8_quantizer_parameter.h"
 #include "quantization/rabitq_quantization/rabitq_quantizer_parameter.h"
 #include "utils/param_compat_macros.h"
 
@@ -29,16 +25,11 @@ FlattenDataCellParameter::CreateDefault(const std::string& quantization_type,
                                         const std::string& io_type,
                                         bool hold_molds) {
     auto parameter = std::make_shared<FlattenDataCellParameter>();
-    parameter->io_parameter = IOParameter::CreateDefault(io_type);
-    parameter->quantizer_parameter = QuantizerParameter::CreateDefault(quantization_type);
-    if (auto fp32 =
-            std::dynamic_pointer_cast<FP32QuantizerParameter>(parameter->quantizer_parameter);
-        fp32 != nullptr) {
-        fp32->hold_molds = hold_molds;
-    } else if (auto int8 = std::dynamic_pointer_cast<INT8QuantizerParameter>(
-                   parameter->quantizer_parameter);
-               int8 != nullptr) {
-        int8->hold_molds = hold_molds;
+    parameter->SetDefaultStorage(quantization_type, io_type);
+    if (auto molds =
+            std::dynamic_pointer_cast<MoldQuantizerParameter>(parameter->quantizer_parameter);
+        molds != nullptr) {
+        molds->hold_molds = hold_molds;
     }
     return parameter;
 }
@@ -49,41 +40,20 @@ FlattenDataCellParameter::FlattenDataCellParameter()
 
 void
 FlattenDataCellParameter::FromJson(const JsonType& json) {
-    CHECK_ARGUMENT(json.Contains(IO_PARAMS_KEY),
-                   fmt::format("flatten interface parameters must contains {}", IO_PARAMS_KEY));
-    this->io_parameter = IOParameter::GetIOParameterByJson(json[IO_PARAMS_KEY]);
+    ValidateVectorConfigKeys(json, "flatten");
+    ReadStorageIO(json, "flatten");
 
-    if (json.Contains(SUPPLEMENT_IO_PARAMS_KEY)) {
-        // Auto-fill file_path for file-backed supplement IO if not provided
-        // explicitly, by appending "_supplement" to the base io_params'
-        // file_path. This keeps the user-facing config minimal: only
-        // base_supplement_io_type is required to enable mixed IO.
-        auto supplement_json = json[SUPPLEMENT_IO_PARAMS_KEY];
-        if (not supplement_json.Contains(IO_FILE_PATH_KEY)) {
-            const auto& base_io_json = json[IO_PARAMS_KEY];
-            std::string base_path = base_io_json.Contains(IO_FILE_PATH_KEY)
-                                        ? base_io_json[IO_FILE_PATH_KEY].GetString()
-                                        : std::string(DEFAULT_FILE_PATH_VALUE);
-            supplement_json[IO_FILE_PATH_KEY].SetString(base_path + "_supplement");
-        }
-        this->supplement_io_parameter = IOParameter::GetIOParameterByJson(supplement_json);
-    }
-
-    CHECK_ARGUMENT(
-        json.Contains(QUANTIZATION_PARAMS_KEY),
-        fmt::format("flatten interface parameters must contains {}", QUANTIZATION_PARAMS_KEY));
+    const auto quantizer_config = RequireStorageQuantizerConfig(json, "flatten");
 
     const bool is_split_codes =
         json.Contains(CODES_TYPE_KEY) && json[CODES_TYPE_KEY].GetString() == RABITQ_SPLIT_CODES;
-    this->quantizer_parameter =
-        QuantizerParameter::GetQuantizerParameterByJson(json[QUANTIZATION_PARAMS_KEY]);
+    ReadStorageQuantizer(quantizer_config);
     if (is_split_codes) {
         const auto canonical_quantizer_json = this->quantizer_parameter->ToJson();
-        CHECK_ARGUMENT(
-            canonical_quantizer_json.Contains(RABITQ_QUANTIZATION_VERSION_KEY) &&
-                RaBitQuantizerParameter::IsSplitVersion(
-                    canonical_quantizer_json[RABITQ_QUANTIZATION_VERSION_KEY].GetString()),
-            "codes_type=rabitq_split requires a split RaBitQ quantizer");
+        CHECK_ARGUMENT(canonical_quantizer_json.Contains(RABITQ_VERSION) &&
+                           RaBitQuantizerParameter::IsSplitVersion(
+                               canonical_quantizer_json[RABITQ_VERSION].GetString()),
+                       "codes_type=rabitq_split requires a split RaBitQ quantizer");
     }
     this->name = FLATTEN_DATA_CELL;
     if (is_split_codes) {
@@ -96,11 +66,7 @@ FlattenDataCellParameter::ToJson() const {
     JsonType json;
     json[CODES_TYPE_KEY].SetString(this->name == RABITQ_SPLIT_DATA_CELL ? RABITQ_SPLIT_CODES
                                                                         : FLATTEN_CODES);
-    json[IO_PARAMS_KEY].SetJson(this->io_parameter->ToJson());
-    if (this->supplement_io_parameter != nullptr) {
-        json[SUPPLEMENT_IO_PARAMS_KEY].SetJson(this->supplement_io_parameter->ToJson());
-    }
-    json[QUANTIZATION_PARAMS_KEY].SetJson(this->quantizer_parameter->ToJson());
+    WriteStorageParameters(json);
     return json;
 }
 bool

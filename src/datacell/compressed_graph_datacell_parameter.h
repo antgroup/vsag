@@ -30,34 +30,21 @@ public:
 
     void
     FromJson(const JsonType& json) override {
-        if (json.Contains(GRAPH_PARAM_MAX_DEGREE_KEY)) {
-            this->max_degree_ = json[GRAPH_PARAM_MAX_DEGREE_KEY].GetUint64();
-        }
-        if (json.Contains(SUPPORT_DUPLICATE)) {
-            this->support_duplicate_ = json[SUPPORT_DUPLICATE].GetBool();
-        }
-        if (json.Contains(HGRAPH_USE_REVERSE_EDGES_KEY)) {
-            this->use_reverse_edges_ = json[HGRAPH_USE_REVERSE_EDGES_KEY].GetBool();
-        }
+        ReadGraphFields(json);
     }
 
     JsonType
     ToJson() const override {
         JsonType json;
-        json[GRAPH_PARAM_MAX_DEGREE_KEY].SetUint64(this->max_degree_);
-        json[GRAPH_STORAGE_TYPE_KEY].SetString(GRAPH_STORAGE_TYPE_VALUE_COMPRESSED);
-        json[SUPPORT_DUPLICATE].SetBool(this->support_duplicate_);
-        json[HGRAPH_USE_REVERSE_EDGES_KEY].SetBool(this->use_reverse_edges_);
+        WriteGraphFields(json);
+        WriteGraphStorageType(json, GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_COMPRESSED);
         return json;
     }
 
     bool
     CheckCompatibility(const vsag::ParamPtr& other) const override {
         PARAM_CAST_OR_RETURN(CompressedGraphDatacellParameter, p, other);
-        CHECK_FIELD_EQ(*this, *p, max_degree_);
-        CHECK_FIELD_EQ(*this, *p, support_duplicate_);
-        CHECK_FIELD_EQ(*this, *p, use_reverse_edges_);
-        return true;
+        return CheckGraphFields(*p, /*reverse_edges_first=*/false);
     }
 };
 }  // namespace vsag

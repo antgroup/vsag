@@ -15,15 +15,19 @@
 
 #pragma once
 
-#include "io/common/io_parameter.h"
+#include <string_view>
+
+#include "datacell_storage_parameters.h"
 #include "parameter.h"
-#include "quantization/quantizer_parameter.h"
 
 namespace vsag {
 
-class BucketDataCellParameter : public Parameter {
+class BucketDataCellParameter : public Parameter, public DataCellStorageParameters {
 public:
     explicit BucketDataCellParameter();
+
+    static bool
+    MapExternalIVFOption(std::string_view key, const JsonType& value, JsonType& parameters);
 
     static std::shared_ptr<BucketDataCellParameter>
     CreateDefault(const std::string& quantization_type, const std::string& io_type);
@@ -38,12 +42,6 @@ public:
     CheckCompatibility(const ParamPtr& other) const override;
 
 public:
-    QuantizerParamPtr quantizer_parameter{nullptr};
-
-    IOParamPtr io_parameter{nullptr};
-
-    IOParamPtr supplement_io_parameter{nullptr};
-
     bool use_residual_{false};
 
     int64_t buckets_count{1};

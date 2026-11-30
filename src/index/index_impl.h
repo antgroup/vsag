@@ -20,11 +20,13 @@
 #include <utility>
 
 #include "algorithm/inner_index_interface.h"
+#include "algorithm/ivf/ivf_search_parameter_probe.h"
 #include "common.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "index/search_session_provider.h"
 #include "index_common_param.h"
+#include "inner_string_params.h"
 #include "query_context.h"
 #include "search_metrics_internal.h"
 #include "utils/search_lock.h"
@@ -686,16 +688,10 @@ public:
                     }
                 }
             }
-            try {
-                if (parsed_params and parsed_params->contains("ivf") and
-                    (*parsed_params)["ivf"].contains("disable_bucket_scan") and
-                    (*parsed_params)["ivf"]["disable_bucket_scan"].get<bool>()) {
-                    return tl::unexpected(
-                        Error(ErrorType::INVALID_ARGUMENT,
-                              "bucket_ids_ is incompatible with disable_bucket_scan mode"));
-                }
-            } catch (const nlohmann::json::exception&) {
-                // Preserve the existing concrete-index validation for malformed IVF parameters.
+            if (parsed_params and IsIVFBucketScanDisabled(*parsed_params)) {
+                return tl::unexpected(
+                    Error(ErrorType::INVALID_ARGUMENT,
+                          "bucket_ids_ is incompatible with disable_bucket_scan mode"));
             }
         }
         // Iterator search is only implemented for HGraph; reject it early
@@ -897,10 +893,7 @@ private:
             return false;
         }
         try {
-            auto params_json = nlohmann::json::parse(params_str);
-            return params_json.contains("ivf") &&
-                   params_json["ivf"].contains("disable_bucket_scan") &&
-                   params_json["ivf"]["disable_bucket_scan"].get<bool>();
+            return IsIVFBucketScanDisabled(nlohmann::json::parse(params_str));
         } catch (const nlohmann::json::exception&) {
             return false;
         }

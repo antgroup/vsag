@@ -2386,36 +2386,72 @@ PiPNNPipeline::parallel_for(uint64_t total,
 
 }  // namespace
 
+namespace {
+
+const std::pair<const char*, uint64_t PiPNNGraphBuilderParameter::*> kPiPNNIntegerFields[] = {
+    {PIPNN_PARAMETER_MAX_LEAF_SIZE, &PiPNNGraphBuilderParameter::max_leaf_size},
+    {PIPNN_PARAMETER_MIN_LEAF_SIZE, &PiPNNGraphBuilderParameter::min_leaf_size},
+    {PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT, &PiPNNGraphBuilderParameter::leaf_neighbor_count},
+    {PIPNN_PARAMETER_HASH_PLANE_COUNT, &PiPNNGraphBuilderParameter::hash_plane_count},
+    {PIPNN_PARAMETER_RESERVOIR_SIZE, &PiPNNGraphBuilderParameter::reservoir_size},
+};
+const auto* const kAdaptivePruningKey = PIPNN_PARAMETER_ADAPTIVE_PRUNING;
+const auto* const kAdaptiveStepKey = PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP;
+const auto* const kLeaderSampleRateKey = PIPNN_PARAMETER_LEADER_SAMPLE_RATE;
+const auto* const kFanoutKey = PIPNN_PARAMETER_FANOUT;
+
+bool
+read_adaptive_pruning(const JsonType& json) {
+    return json.Contains(kAdaptivePruningKey) ? json[kAdaptivePruningKey].GetBool()
+                                              : PiPNNGraphBuilderParameter::kDefaultAdaptivePruning;
+}
+
+}  // namespace
+
+bool
+PiPNNGraphBuilderParameter::IsGraphConfigKey(std::string_view key) {
+    if (key == kAdaptivePruningKey || key == kAdaptiveStepKey || key == kLeaderSampleRateKey ||
+        key == kFanoutKey) {
+        return true;
+    }
+    for (const auto& field : kPiPNNIntegerFields) {
+        if (key == field.first) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
+PiPNNGraphBuilderParameter::ValidateAdaptivePruningGraphType(const JsonType& json,
+                                                             std::string_view graph_type) {
+    // Read an explicit value even for PiPNN to retain legacy JSON type validation.
+    if (read_adaptive_pruning(json)) {
+        CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
+                       "pipnn_adaptive_pruning requires graph_type=pipnn");
+    }
+}
+
 void
 PiPNNGraphBuilderParameter::FromJson(const JsonType& json) {
-    adaptive_pruning = json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING)
-                           ? json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()
-                           : false;
-    adaptive_pruning_adjust_step =
-        json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP)
-            ? json[PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP].GetFloat()
-            : 0.06F;
-    auto read_uint = [&](const char* key, uint64_t& target) {
-        if (not json.Contains(key)) {
-            return;
+    adaptive_pruning = read_adaptive_pruning(json);
+    adaptive_pruning_adjust_step = json.Contains(kAdaptiveStepKey)
+                                       ? json[kAdaptiveStepKey].GetFloat()
+                                       : kDefaultAdaptivePruningAdjustStep;
+    for (const auto& [key, field] : kPiPNNIntegerFields) {
+        if (json.Contains(key)) {
+            require_argument(json[key].IsNumberUnsigned(),
+                             fmt::format("PiPNN {} must be a non-negative integer", key));
+            this->*field = json[key].GetUint64();
         }
-        require_argument(json[key].IsNumberUnsigned(),
-                         fmt::format("PiPNN {} must be a non-negative integer", key));
-        target = json[key].GetUint64();
-    };
-    read_uint(PIPNN_PARAMETER_MAX_LEAF_SIZE, max_leaf_size);
-    read_uint(PIPNN_PARAMETER_MIN_LEAF_SIZE, min_leaf_size);
-    read_uint(PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT, leaf_neighbor_count);
-    read_uint(PIPNN_PARAMETER_HASH_PLANE_COUNT, hash_plane_count);
-    read_uint(PIPNN_PARAMETER_RESERVOIR_SIZE, reservoir_size);
-
-    if (json.Contains(PIPNN_PARAMETER_LEADER_SAMPLE_RATE)) {
-        require_argument(json[PIPNN_PARAMETER_LEADER_SAMPLE_RATE].IsNumber(),
-                         "PiPNN pipnn_leader_sample_rate must be a number");
-        leader_sample_rate = json[PIPNN_PARAMETER_LEADER_SAMPLE_RATE].GetFloat();
     }
-    if (json.Contains(PIPNN_PARAMETER_FANOUT)) {
-        const auto fanout_json = json[PIPNN_PARAMETER_FANOUT];
+    if (json.Contains(kLeaderSampleRateKey)) {
+        require_argument(json[kLeaderSampleRateKey].IsNumber(),
+                         "PiPNN pipnn_leader_sample_rate must be a number");
+        leader_sample_rate = json[kLeaderSampleRateKey].GetFloat();
+    }
+    if (json.Contains(kFanoutKey)) {
+        const auto fanout_json = json[kFanoutKey];
         require_argument(fanout_json.IsArray(), "PiPNN pipnn_fanout must be an array");
         fanout.clear();
         for (const auto& value : *fanout_json.GetInnerJson()) {
@@ -2434,15 +2470,13 @@ PiPNNGraphBuilderParameter::FromJson(const JsonType& json) {
 JsonType
 PiPNNGraphBuilderParameter::ToJson() const {
     JsonType json;
-    json[PIPNN_PARAMETER_MAX_LEAF_SIZE].SetUint64(max_leaf_size);
-    json[PIPNN_PARAMETER_MIN_LEAF_SIZE].SetUint64(min_leaf_size);
-    json[PIPNN_PARAMETER_LEADER_SAMPLE_RATE].SetFloat(leader_sample_rate);
-    *json[PIPNN_PARAMETER_FANOUT].GetInnerJson() = fanout;
-    json[PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT].SetUint64(leaf_neighbor_count);
-    json[PIPNN_PARAMETER_HASH_PLANE_COUNT].SetUint64(hash_plane_count);
-    json[PIPNN_PARAMETER_RESERVOIR_SIZE].SetUint64(reservoir_size);
-    json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].SetBool(adaptive_pruning);
-    json[PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP].SetFloat(adaptive_pruning_adjust_step);
+    for (const auto& [key, field] : kPiPNNIntegerFields) {
+        json[key].SetUint64(this->*field);
+    }
+    json[kLeaderSampleRateKey].SetFloat(leader_sample_rate);
+    *json[kFanoutKey].GetInnerJson() = fanout;
+    json[kAdaptivePruningKey].SetBool(adaptive_pruning);
+    json[kAdaptiveStepKey].SetFloat(adaptive_pruning_adjust_step);
     return json;
 }
 

@@ -27,8 +27,10 @@
 #include <unordered_map>
 
 #include "algorithm/inner_index_interface.h"
+#include "algorithm/quantizer_parameter_mapping.h"
 #include "analyzer/analyzer.h"
 #include "datacell/bucket_datacell_parameter.h"
+#include "datacell/datacell_storage_parameters.h"
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/flatten_interface.h"
 #include "flat_bucket_searcher.h"
@@ -52,6 +54,42 @@
 namespace vsag {
 
 namespace {
+
+struct IVFStorageRoute {
+    const char* base_key;
+    const char* precise_key;
+    const char* section;
+    const char* field;
+};
+
+const IVFStorageRoute kIVFStorageRoutes[] = {
+    {IVF_BASE_CACHE_TOTAL_SIZE,
+     IVF_PRECISE_CACHE_TOTAL_SIZE,
+     IO_PARAMS_KEY,
+     READ_CACHE_TOTAL_CACHE_SIZE_KEY},
+    {IVF_BASE_ENABLE_READ_CACHE,
+     IVF_PRECISE_ENABLE_READ_CACHE,
+     IO_PARAMS_KEY,
+     READ_CACHE_ENABLED_KEY},
+};
+
+bool
+map_ivf_storage_option(const std::string& key, const JsonType& value, JsonType& json) {
+    if (DataCellStorageParameters::MapExternalStorageOption(key, value, json, BUCKET_PARAMS_KEY)) {
+        return true;
+    }
+    for (const auto& route : kIVFStorageRoutes) {
+        if (key == route.base_key) {
+            json[BUCKET_PARAMS_KEY][route.section][route.field].SetJson(value);
+            return true;
+        }
+        if (key == route.precise_key) {
+            json[PRECISE_CODES_KEY][route.section][route.field].SetJson(value);
+            return true;
+        }
+    }
+    return false;
+}
 
 void
 check_ivf_data_type(DataTypes data_type) {
@@ -202,35 +240,22 @@ build_default_ivf_param(const JsonType& external_param) {
                                      : IO_TYPE_VALUE_BLOCK_MEMORY_IO;
     JsonType json;
     json[TYPE_KEY].SetString(INDEX_TYPE_IVF);
-    json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_KMEANS);
-    json[USE_ATTRIBUTE_FILTER_KEY].SetBool(false);
-    json[USE_REORDER_KEY].SetBool(false);
-    json[BUILD_THREAD_COUNT_KEY].SetInt(1);
+    InnerIndexParameter::WriteDefaultAttributeFilterOption(json);
+    InnerIndexParameter::WriteDefaultReorderOption(json);
+    InnerIndexParameter::WriteDefaultBuildThreads(json);
 
-    auto bucket =
-        BucketDataCellParameter::CreateDefault(base_quantization_type, base_io_type)->ToJson();
-    bucket[BUCKETS_COUNT_KEY].SetInt(10);
-    bucket[BUCKET_USE_RESIDUAL_KEY].SetBool(false);
-    json[BUCKET_PARAMS_KEY].SetJson(bucket);
+    auto bucket = BucketDataCellParameter::CreateDefault(base_quantization_type, base_io_type);
+    bucket->buckets_count = 10;
+    json[BUCKET_PARAMS_KEY].SetJson(bucket->ToJson());
 
-    JsonType partition;
-    partition[IVF_PARTITION_STRATEGY_TYPE_KEY].SetString(IVF_PARTITION_STRATEGY_TYPE_NEAREST);
-    partition[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_KMEANS);
-    partition[IVF_USE_ROUTE_GRAPH_KEY].SetBool(true);
-    partition[IVF_PARTITION_STRATEGY_TYPE_GNO_IMI][GNO_IMI_FIRST_ORDER_BUCKETS_COUNT_KEY].SetInt(
-        10);
-    partition[IVF_PARTITION_STRATEGY_TYPE_GNO_IMI][GNO_IMI_SECOND_ORDER_BUCKETS_COUNT_KEY].SetInt(
-        10);
-    json[IVF_PARTITION_STRATEGY_PARAMS_KEY].SetJson(partition);
-    json[BUCKET_PER_DATA_KEY].SetInt(1);
-    json[PRECISE_CODES_LAYOUT_KEY].SetString(PRECISE_CODES_LAYOUT_VALUE_FLAT);
+    IVFPartitionStrategyParameters::WriteExternalIndexDefaults(json);
+    IVFParameter{}.WriteBuildOptions(json);
 
     auto precise =
         FlattenDataCellParameter::CreateDefault(precise_quantization_type, precise_io_type)
             ->ToJson();
     json[PRECISE_CODES_KEY].SetJson(precise);
     json[ATTR_PARAMS_KEY][ATTR_HAS_BUCKETS_KEY].SetBool(true);
-    json[GRAPH_BUILD_THRESHOLD_KEY].SetInt(0);
     return json;
 }
 
@@ -243,123 +268,27 @@ IVF::CheckAndMappingExternalParam(const JsonType& external_param,
     for (const auto& [key, ignored] : external_param.GetInnerJson()->items()) {
         (void)ignored;
         auto value = external_param[key];
-        if (key == IVF_BASE_QUANTIZATION_TYPE) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == IVF_BASE_IO_TYPE) {
-            inner_json[BUCKET_PARAMS_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == IVF_BASE_FILE_PATH) {
-            inner_json[BUCKET_PARAMS_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(value);
-        } else if (key == IVF_BASE_CACHE_TOTAL_SIZE) {
-            inner_json[BUCKET_PARAMS_KEY][IO_PARAMS_KEY][READ_CACHE_TOTAL_CACHE_SIZE_KEY].SetJson(
-                value);
-        } else if (key == IVF_PRECISE_QUANTIZATION_TYPE) {
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == IVF_PRECISE_IO_TYPE) {
-            inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == IVF_PRECISE_FILE_PATH) {
-            inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(value);
-        } else if (key == IVF_PRECISE_CACHE_TOTAL_SIZE) {
-            inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][READ_CACHE_TOTAL_CACHE_SIZE_KEY].SetJson(
-                value);
-        } else if (key == IVF_BUCKETS_COUNT) {
-            inner_json[BUCKET_PARAMS_KEY][BUCKETS_COUNT_KEY].SetJson(value);
-        } else if (key == IVF_TRAIN_TYPE) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_TRAIN_TYPE_KEY].SetJson(value);
-        } else if (key == IVF_PARTITION_STRATEGY_TYPE_KEY) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_PARTITION_STRATEGY_TYPE_KEY].SetJson(
-                value);
-        } else if (key == IVF_USE_ROUTE_GRAPH) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_USE_ROUTE_GRAPH_KEY].SetJson(value);
-        } else if (key == IVF_ENABLE_GPU_BUILD) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_ENABLE_GPU_BUILD_KEY].SetJson(value);
-        } else if (key == IVF_GPU_DEVICE_ID) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_GPU_DEVICE_ID_KEY].SetJson(value);
-        } else if (key == IVF_GPU_MEMORY_BUDGET) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_GPU_MEMORY_BUDGET_KEY].SetJson(value);
-        } else if (key == IVF_GPU_MIN_WORK_THRESHOLD) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_GPU_MIN_WORK_THRESHOLD_KEY].SetJson(
-                value);
-        } else if (key == IVF_KMEANS_ITER_COUNT) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_KMEANS_ITER_COUNT_KEY].SetJson(value);
-        } else if (key == IVF_E_MEANS_EPOCHS) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_E_MEANS_EPOCHS_KEY].SetJson(value);
-        } else if (key == GNO_IMI_FIRST_ORDER_BUCKETS_COUNT) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_PARTITION_STRATEGY_TYPE_GNO_IMI]
-                      [GNO_IMI_FIRST_ORDER_BUCKETS_COUNT_KEY]
-                          .SetJson(value);
-        } else if (key == GNO_IMI_SECOND_ORDER_BUCKETS_COUNT) {
-            inner_json[IVF_PARTITION_STRATEGY_PARAMS_KEY][IVF_PARTITION_STRATEGY_TYPE_GNO_IMI]
-                      [GNO_IMI_SECOND_ORDER_BUCKETS_COUNT_KEY]
-                          .SetJson(value);
-        } else if (key == BUCKET_PER_DATA_KEY) {
-            inner_json[BUCKET_PER_DATA_KEY].SetJson(value);
-        } else if (key == IVF_USE_REORDER) {
-            inner_json[USE_REORDER_KEY].SetJson(value);
-        } else if (key == IVF_PRECISE_CODES_LAYOUT) {
-            inner_json[PRECISE_CODES_LAYOUT_KEY].SetJson(value);
-        } else if (key == IVF_USE_RESIDUAL) {
-            inner_json[BUCKET_PARAMS_KEY][BUCKET_USE_RESIDUAL_KEY].SetJson(value);
-        } else if (key == USE_ATTRIBUTE_FILTER) {
-            inner_json[USE_ATTRIBUTE_FILTER_KEY].SetJson(value);
-        } else if (key == IVF_BASE_PQ_DIM) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][PRODUCT_QUANTIZATION_DIM_KEY]
-                .SetJson(value);
-        } else if (key == RABITQ_PCA_DIM) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][PCA_DIM_KEY].SetJson(value);
-        } else if (key == RABITQ_BITS_PER_DIM_QUERY) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY]
-                      [RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY]
-                          .SetJson(value);
-        } else if (key == RABITQ_BITS_PER_DIM_BASE) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY]
-                      [RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY]
-                          .SetJson(value);
-        } else if (key == RABITQ_BITS_PER_DIM_PRECISE) {
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY]
-                      [RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY]
-                          .SetJson(value);
-        } else if (key == HGRAPH_BASE_SUPPLEMENT_IO_TYPE) {
-            inner_json[BUCKET_PARAMS_KEY][SUPPLEMENT_IO_PARAMS_KEY][TYPE_KEY].SetJson(value);
-        } else if (key == HGRAPH_BASE_SUPPLEMENT_FILE_PATH) {
-            inner_json[BUCKET_PARAMS_KEY][SUPPLEMENT_IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetJson(
-                value);
-        } else if (key == RABITQ_VERSION) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][RABITQ_QUANTIZATION_VERSION_KEY]
-                .SetJson(value);
-        } else if (key == RABITQ_ERROR_RATE) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY]
-                      [RABITQ_QUANTIZATION_ERROR_RATE_KEY]
-                          .SetJson(value);
-        } else if (key == RABITQ_USE_FHT) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][USE_FHT_KEY].SetJson(value);
-        } else if (key == FAST_ENCODE_RABITQ) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][FAST_ENCODE_RABITQ_KEY].SetJson(
-                value);
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY][FAST_ENCODE_RABITQ_KEY].SetJson(
-                value);
-        } else if (key == FAST_ENCODE_RABITQ_ROUNDS) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][FAST_ENCODE_RABITQ_ROUNDS_KEY]
-                .SetJson(value);
-            inner_json[PRECISE_CODES_KEY][QUANTIZATION_PARAMS_KEY][FAST_ENCODE_RABITQ_ROUNDS_KEY]
-                .SetJson(value);
-        } else if (key == SAQ_AVG_BITS) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][SAQ_AVG_BITS_KEY].SetJson(value);
-        } else if (key == SAQ_SEGMENT_COUNT) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][SAQ_SEGMENT_COUNT_KEY].SetJson(
-                value);
-        } else if (key == SAQ_RANDOM_ROTATION) {
-            inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY][SAQ_RANDOM_ROTATION_KEY].SetJson(
-                value);
-        } else if (key == IVF_THREAD_COUNT) {
-            inner_json[BUILD_THREAD_COUNT_KEY].SetJson(value);
-        } else if (key == TRAIN_SAMPLE_COUNT_KEY) {
-            inner_json[TRAIN_SAMPLE_COUNT_KEY].SetJson(value);
-        } else if (key == GRAPH_BUILD_THRESHOLD_KEY) {
-            inner_json[GRAPH_BUILD_THRESHOLD_KEY].SetJson(value);
-        } else if (key == IVF_BASE_ENABLE_READ_CACHE) {
-            inner_json[BUCKET_PARAMS_KEY][IO_PARAMS_KEY][READ_CACHE_ENABLED_KEY].SetJson(value);
-        } else if (key == IVF_PRECISE_ENABLE_READ_CACHE) {
-            inner_json[PRECISE_CODES_KEY][IO_PARAMS_KEY][READ_CACHE_ENABLED_KEY].SetJson(value);
+        if (map_ivf_storage_option(key, value, inner_json)) {
+            continue;
+        } else if (BucketDataCellParameter::MapExternalIVFOption(key, value, inner_json)) {
+            continue;
+        } else if (IVFParameter::MapBuildOption(key, value, inner_json)) {
+            continue;
+        } else if (IVFPartitionStrategyParameters::MapExternalParameter(key, value, inner_json)) {
+            continue;
+        } else if (InnerIndexParameter::MapExternalBuildOption(
+                       InnerIndexParameter::BuildOptionProfile::IVF, key, value, inner_json)) {
+            continue;
+        } else if (MapProductQuantizerDimension(key, value, inner_json, BUCKET_PARAMS_KEY) ||
+                   MapRaBitQQuantizerOption(key, value, inner_json, BUCKET_PARAMS_KEY)) {
+            continue;
+        } else if (DataCellStorageParameters::MapExternalSupplementOption(
+                       key, value, inner_json, BUCKET_PARAMS_KEY)) {
+            continue;
+        } else if (MapRaBitQIndexOption(key, value, inner_json, RaBitQIndexConfig::IVF)) {
+            continue;
+        } else if (MapSAQQuantizerOption(key, value, inner_json, BUCKET_PARAMS_KEY)) {
+            continue;
         } else {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 fmt::format("invalid config param: {}", key));
@@ -367,9 +296,7 @@ IVF::CheckAndMappingExternalParam(const JsonType& external_param,
     }
 
     if (external_param.Contains(RABITQ_BITS_PER_DIM_PRECISE)) {
-        CHECK_ARGUMENT(
-            external_param.Contains(RABITQ_BITS_PER_DIM_BASE),
-            fmt::format("{} requires {}", RABITQ_BITS_PER_DIM_PRECISE, RABITQ_BITS_PER_DIM_BASE));
+        RaBitQSplitConfig::RequireBaseBits(external_param);
         CHECK_ARGUMENT(external_param.Contains(IVF_BASE_QUANTIZATION_TYPE) and
                            external_param[IVF_BASE_QUANTIZATION_TYPE].GetString() ==
                                QUANTIZATION_TYPE_VALUE_RABITQ,
@@ -384,43 +311,14 @@ IVF::CheckAndMappingExternalParam(const JsonType& external_param,
                                    RABITQ_BITS_PER_DIM_PRECISE,
                                    IVF_PRECISE_QUANTIZATION_TYPE,
                                    QUANTIZATION_TYPE_VALUE_RABITQ));
-        CHECK_ARGUMENT(
-            external_param.Contains(IVF_USE_REORDER) and
-                external_param[IVF_USE_REORDER].IsBool() and
-                external_param[IVF_USE_REORDER].GetBool(),
-            fmt::format("{} requires {}=true", RABITQ_BITS_PER_DIM_PRECISE, IVF_USE_REORDER));
+        RaBitQSplitConfig::RequireReorder(external_param);
 
-        const int64_t filter_bits = external_param[RABITQ_BITS_PER_DIM_BASE].GetInt();
-        const int64_t supplement_bits = external_param[RABITQ_BITS_PER_DIM_PRECISE].GetInt();
-        const auto filter_bits_error =
-            fmt::format("{} must be in [1, 8], got {}", RABITQ_BITS_PER_DIM_BASE, filter_bits);
-        CHECK_ARGUMENT(filter_bits >= 1, filter_bits_error);
-        CHECK_ARGUMENT(filter_bits <= 8, filter_bits_error);
-        const auto supplement_bits_error = fmt::format(
-            "{} must be in [1, 8], got {}", RABITQ_BITS_PER_DIM_PRECISE, supplement_bits);
-        CHECK_ARGUMENT(supplement_bits >= 1, supplement_bits_error);
-        CHECK_ARGUMENT(supplement_bits <= 8, supplement_bits_error);
-        CHECK_ARGUMENT(filter_bits + supplement_bits <= 8,
-                       fmt::format("{} + {} must be no greater than 8, got {}",
-                                   RABITQ_BITS_PER_DIM_BASE,
-                                   RABITQ_BITS_PER_DIM_PRECISE,
-                                   filter_bits + supplement_bits));
-        if (external_param.Contains(RABITQ_BITS_PER_DIM_QUERY)) {
-            CHECK_ARGUMENT(
-                external_param[RABITQ_BITS_PER_DIM_QUERY].GetInt() == 32,
-                fmt::format("split storage requires {} to be 32", RABITQ_BITS_PER_DIM_QUERY));
-        }
-        CHECK_ARGUMENT(inner_json[BUCKET_PER_DATA_KEY].GetInt() == 1,
-                       "IVF RaBitQ split storage requires buckets_per_data=1");
-        CHECK_ARGUMENT(inner_json[GRAPH_BUILD_THRESHOLD_KEY].GetInt() == 0,
-                       "IVF RaBitQ split storage does not support bucket graphs");
+        const auto split = RaBitQSplitConfig::ReadBitLayout(external_param,
+                                                            RaBitQSplitDiagnostics::OmitQueryValue);
+        IVFParameter::ValidateRaBitQSplitLayout(inner_json);
 
         auto quant_json = inner_json[BUCKET_PARAMS_KEY][QUANTIZATION_PARAMS_KEY];
-        quant_json[RABITQ_QUANTIZATION_VERSION_KEY].SetString(
-            RaBitQuantizerParameter::RABITQ_VERSION_SPLIT);
-        quant_json[RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY].SetInt(32);
-        quant_json[RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY].SetInt(filter_bits);
-        quant_json[RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY].SetInt(filter_bits + supplement_bits);
+        split.WriteQuantizerConfig(quant_json);
     }
 
     auto ivf_parameter = std::make_shared<IVFParameter>();

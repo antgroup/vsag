@@ -16,50 +16,94 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <string_view>
 
 #include "inner_string_params.h"
 #include "utils/param_compat_macros.h"
 #include "vsag_exception.h"
 
 namespace vsag {
+namespace {
+struct SAQField {
+    const char* key;
+    void (*read)(SAQQuantizerParameter&, const JsonType&, const char*);
+    void (*write)(const SAQQuantizerParameter&, JsonType&, const char*);
+};
+
+const std::array<SAQField, 3> kSAQFields{{
+    {SAQ_AVG_BITS,
+     [](SAQQuantizerParameter& p, const JsonType& json, const char* key) {
+         if (json.Contains(key)) {
+             const auto value = json[key];
+             CHECK_ARGUMENT(value.IsNumber(), "saq_avg_bits must be a number");
+             p.avg_bits_ = value.GetFloat();
+         }
+         const bool valid =
+             std::isfinite(p.avg_bits_) and p.avg_bits_ >= 1.0F and p.avg_bits_ <= 8.0F;
+         CHECK_ARGUMENT(
+             valid, fmt::format("saq_avg_bits must be finite and in [1, 8], got {}", p.avg_bits_));
+     },
+     [](const SAQQuantizerParameter& p, JsonType& json, const char* key) {
+         json[key].SetFloat(p.avg_bits_);
+     }},
+    {SAQ_SEGMENT_COUNT,
+     [](SAQQuantizerParameter& p, const JsonType& json, const char* key) {
+         if (json.Contains(key)) {
+             const auto value = json[key];
+             CHECK_ARGUMENT(value.IsNumberInteger(), "saq_segment_count must be an integer");
+             CHECK_ARGUMENT(value.IsNumberUnsigned(), "saq_segment_count must not be negative");
+             p.segment_count_ = value.GetUint64();
+         }
+     },
+     [](const SAQQuantizerParameter& p, JsonType& json, const char* key) {
+         json[key].SetUint64(p.segment_count_);
+     }},
+    {SAQ_RANDOM_ROTATION,
+     [](SAQQuantizerParameter& p, const JsonType& json, const char* key) {
+         if (json.Contains(key)) {
+             const auto value = json[key];
+             CHECK_ARGUMENT(value.IsBool(), "saq_random_rotation must be a boolean");
+             p.random_rotation_ = value.GetBool();
+         }
+     },
+     [](const SAQQuantizerParameter& p, JsonType& json, const char* key) {
+         json[key].SetBool(p.random_rotation_);
+     }},
+}};
+
+}  // namespace
+
+bool
+SAQQuantizerParameter::IsOptionKey(std::string_view key) {
+    return std::any_of(kSAQFields.begin(), kSAQFields.end(), [key](const auto& field) {
+        return key == field.key;
+    });
+}
 
 SAQQuantizerParameter::SAQQuantizerParameter() : QuantizerParameter(QUANTIZATION_TYPE_VALUE_SAQ) {
 }
 
 void
 SAQQuantizerParameter::FromJson(const JsonType& json) {
-    if (json.Contains(SAQ_AVG_BITS_KEY)) {
-        CHECK_ARGUMENT(json[SAQ_AVG_BITS_KEY].IsNumber(), "saq_avg_bits must be a number");
-        avg_bits_ = json[SAQ_AVG_BITS_KEY].GetFloat();
-    }
-    const bool valid_avg_bits =
-        std::isfinite(avg_bits_) and avg_bits_ >= 1.0F and avg_bits_ <= 8.0F;
-    CHECK_ARGUMENT(valid_avg_bits,
-                   fmt::format("saq_avg_bits must be finite and in [1, 8], got {}", avg_bits_));
-
-    if (json.Contains(SAQ_SEGMENT_COUNT_KEY)) {
-        CHECK_ARGUMENT(json[SAQ_SEGMENT_COUNT_KEY].IsNumberInteger(),
-                       "saq_segment_count must be an integer");
-        CHECK_ARGUMENT(json[SAQ_SEGMENT_COUNT_KEY].IsNumberUnsigned(),
-                       "saq_segment_count must not be negative");
-        segment_count_ = json[SAQ_SEGMENT_COUNT_KEY].GetUint64();
-    }
-
-    if (json.Contains(SAQ_RANDOM_ROTATION_KEY)) {
-        CHECK_ARGUMENT(json[SAQ_RANDOM_ROTATION_KEY].IsBool(),
-                       "saq_random_rotation must be a boolean");
-        random_rotation_ = json[SAQ_RANDOM_ROTATION_KEY].GetBool();
+    RejectUnknownParameterKeys(
+        json,
+        [](std::string_view key) { return key == TYPE_KEY || IsOptionKey(key); },
+        GetTypeName());
+    for (const auto& field : kSAQFields) {
+        field.read(*this, json, field.key);
     }
 }
 
 JsonType
 SAQQuantizerParameter::ToJson() const {
     JsonType json;
-    json[TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_SAQ);
-    json[SAQ_AVG_BITS_KEY].SetFloat(avg_bits_);
-    json[SAQ_SEGMENT_COUNT_KEY].SetUint64(segment_count_);
-    json[SAQ_RANDOM_ROTATION_KEY].SetBool(random_rotation_);
+    WriteType(json);
+    for (const auto& field : kSAQFields) {
+        field.write(*this, json, field.key);
+    }
     return json;
 }
 

@@ -33,7 +33,7 @@ TEST_CASE("DataCell default factories", "[ut][DataCellParameter][CreateDefault]"
         REQUIRE(json[IO_PARAMS_KEY][TYPE_KEY].GetString() == IO_TYPE_VALUE_BLOCK_MEMORY_IO);
         REQUIRE(json[QUANTIZATION_PARAMS_KEY][TYPE_KEY].GetString() ==
                 QUANTIZATION_TYPE_VALUE_RABITQ);
-        REQUIRE(json[QUANTIZATION_PARAMS_KEY][RABITQ_QUANTIZATION_ERROR_RATE_KEY].GetFloat() ==
+        REQUIRE(json[QUANTIZATION_PARAMS_KEY][RABITQ_ERROR_RATE].GetFloat() ==
                 RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE);
     }
 
@@ -63,7 +63,7 @@ TEST_CASE("DataCell default factories", "[ut][DataCellParameter][CreateDefault]"
         REQUIRE(json[TQ_CHAIN_KEY].GetString() == "mrle,rabitq");
         REQUIRE(json[MRLE_DIM_KEY].GetInt() == 0);
         REQUIRE(json[TYPE_KEY].GetString() == QUANTIZATION_TYPE_VALUE_TQ);
-        REQUIRE(json[RABITQ_QUANTIZATION_ERROR_RATE_KEY].GetFloat() ==
+        REQUIRE(json[RABITQ_ERROR_RATE].GetFloat() ==
                 RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE);
     }
 }
@@ -152,6 +152,21 @@ TEST_CASE("BucketDataCellParameter Parse Exception", "[ut][BucketDataCellParamet
     }
 }
 
+TEST_CASE("BucketDataCellParameter rejects misspelled fields", "[ut][BucketDataCellParameter]") {
+    auto json = JsonType::Parse(R"({"io_params":{"type":"memory_io"},
+                                   "quantization_params":{"type":"sq8"},
+                                   "buckets_count":7,"use_residual":true})");
+    BucketDataCellParameter original;
+    REQUIRE_NOTHROW(original.FromJson(json));
+    BucketDataCellParameter restored;
+    const auto saved = original.ToJson();
+    REQUIRE_NOTHROW(restored.FromJson(saved));
+    REQUIRE(restored.ToJson()["buckets_count"].GetInt() == 7);
+    REQUIRE(restored.ToJson()["use_residual"].GetBool());
+    json["bucket_count"].SetInt(9);
+    REQUIRE_THROWS(original.FromJson(json));
+}
+
 TEST_CASE("bucket CheckCompatibility", "[ut][BucketDataCellParameter]") {
     std::string param_str = R"(
     {
@@ -168,4 +183,15 @@ TEST_CASE("bucket CheckCompatibility", "[ut][BucketDataCellParameter]") {
     REQUIRE(param->CheckCompatibility(param));
     auto other_type_param = std::make_shared<vsag::EmptyParameter>();
     REQUIRE_FALSE(param->CheckCompatibility(other_type_param));
+}
+
+TEST_CASE("Dense flatten rejects unknown envelope keys", "[ut][DataCellParameter]") {
+    const auto original = FlattenDataCellParameter::CreateDefault(QUANTIZATION_TYPE_VALUE_FP32,
+                                                                  IO_TYPE_VALUE_MEMORY_IO);
+    const auto output = original->ToJson();
+    const auto restored = CreateFlattenParam(output);
+    REQUIRE(original->CheckCompatibility(restored));
+    auto typo = output;
+    typo["code_type"].SetString("flatten");
+    REQUIRE_THROWS_AS(CreateFlattenParam(typo), VsagException);
 }

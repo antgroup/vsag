@@ -48,4 +48,5 @@ TEST_CASE("SAQ Quantizer Parameter validation", "[ut][SAQQuantizerParameter]") {
     REQUIRE_THROWS(parse(R"({"saq_segment_count": 1.5})"));
     REQUIRE_THROWS(parse(R"({"saq_segment_count": -1})"));
     REQUIRE_THROWS(parse(R"({"saq_random_rotation": 1})"));
+    REQUIRE_THROWS(parse(R"({"saq_avg_btis": 3.5})"));
 }

@@ -20,7 +20,7 @@
 namespace vsag {
 DEFINE_POINTER2(MMapIOParam, MMapIOParameter);
 
-class MMapIOParameter : public IOParameter {
+class MMapIOParameter : public FileIOParameter {
 public:
     MMapIOParameter();
 
@@ -33,8 +33,5 @@ public:
 
     JsonType
     ToJson() const override;
-
-public:
-    std::string path_{};
 };
 }  // namespace vsag

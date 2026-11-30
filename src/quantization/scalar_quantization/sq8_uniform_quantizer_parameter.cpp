@@ -19,17 +19,7 @@
 
 namespace vsag {
 SQ8UniformQuantizerParameter::SQ8UniformQuantizerParameter()
-    : QuantizerParameter(QUANTIZATION_TYPE_VALUE_SQ8_UNIFORM) {
+    : TypeOnlyQuantizerParameter(QUANTIZATION_TYPE_VALUE_SQ8_UNIFORM) {
 }
 
-void
-SQ8UniformQuantizerParameter::FromJson(const JsonType& json) {
-}
-
-JsonType
-SQ8UniformQuantizerParameter::ToJson() const {
-    JsonType json;
-    json[TYPE_KEY].SetString(QUANTIZATION_TYPE_VALUE_SQ8_UNIFORM);
-    return json;
-}
 }  // namespace vsag
