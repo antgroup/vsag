@@ -26,7 +26,7 @@ def job_text(workflow: Path, job_name: str) -> str:
 
 
 class TsanCleanupTest(unittest.TestCase):
-    workflow_name = "tsan_build_and_test.yml"
+    workflow_name = "pr-ci.yml"
     job_name = "build_tsan"
 
     def cleanup_script(self, sandbox: Path) -> str:
