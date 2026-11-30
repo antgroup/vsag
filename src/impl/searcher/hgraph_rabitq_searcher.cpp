@@ -121,7 +121,8 @@ public:
 
     [[nodiscard]] float
     WorstDistance() const {
-        return size_ == capacity_ ? data_[size_ - 1].distance : std::numeric_limits<float>::max();
+        return size_ != 0 and size_ == capacity_ ? data_[size_ - 1].distance
+                                                 : std::numeric_limits<float>::max();
     }
 
     [[nodiscard]] const BoundedResultRecord&
