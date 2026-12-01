@@ -35,9 +35,16 @@
 #include "index_common_param.h"
 #include "io/memory_block_io/memory_block_io_parameter.h"
 #include "io/memory_io/memory_io_parameter.h"
+#include "io/reader_io/reader_io_parameter.h"
+#include "simd/bf16_simd.h"
+#include "simd/fp16_simd.h"
+#include "storage/empty_index_binary_set.h"
+#include "storage/serialization.h"
 #include "storage/serialization_tags.h"
 #include "storage/streaming_serialization_test_utils.h"
+#include "storage/tlv_section.h"
 #include "unittest.h"
+#include "vsag/factory.h"
 
 using namespace vsag;
 
@@ -2326,5 +2333,546 @@ TEST_CASE("SINDI V2 timeout triggers is_timeout", "[ut][SINDIV2][timeout]") {
     for (int64_t i = 0; i < normal_range->GetDim(); ++i) {
         REQUIRE(range->GetIds()[i] == normal_range->GetIds()[i]);
         REQUIRE(range->GetDistances()[i] == normal_range->GetDistances()[i]);
+    }
+}
+
+TEST_CASE("SINDIV2 FP16 and BF16 build, rerank layout, and search", "[ut][SINDIV2][half]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    for (const auto dtype : {DataTypes::DATA_TYPE_FP16, DataTypes::DATA_TYPE_BF16}) {
+        IndexCommonParam common_param;
+        common_param.allocator_ = allocator;
+        common_param.metric_ = MetricType::METRIC_TYPE_IP;
+        common_param.data_type_ = dtype;
+
+        auto parameter = std::make_shared<SINDIV2Parameter>();
+        parameter->term_id_limit = 16;
+        parameter->window_size = 8;
+        parameter->use_reorder = true;
+        parameter->remap_term_ids = true;
+        parameter->rerank_layout = 2;
+        parameter->doc_prune_ratio = 0.0F;
+        parameter->term_io_parameter = std::make_shared<MemoryIOParameter>();
+        parameter->rerank_io_parameter = std::make_shared<MemoryBlockIOParameter>();
+
+        const auto encode = [&](float v) -> uint16_t {
+            return dtype == DataTypes::DATA_TYPE_FP16 ? generic::FloatToFP16(v)
+                                                      : generic::FloatToBF16(v);
+        };
+
+        std::vector<std::vector<uint32_t>> doc_terms = {
+            {100, 200, 300}, {100, 400}, {200, 300, 400}, {300}};
+        std::vector<std::vector<uint16_t>> doc_vals(doc_terms.size());
+        std::vector<int64_t> labels = {10, 20, 30, 40};
+        std::vector<SparseVector> docs(doc_terms.size());
+        for (uint64_t i = 0; i < doc_terms.size(); ++i) {
+            for (uint64_t j = 0; j < doc_terms[i].size(); ++j) {
+                doc_vals[i].push_back(
+                    encode(static_cast<float>(i + 1) + 0.5F * static_cast<float>(j)));
+            }
+            docs[i].len_ = static_cast<uint32_t>(doc_terms[i].size());
+            docs[i].ids_ = doc_terms[i].data();
+            docs[i].vals_ = reinterpret_cast<float*>(doc_vals[i].data());
+        }
+        auto base = Dataset::Make()
+                        ->NumElements(static_cast<int64_t>(docs.size()))
+                        ->SparseVectors(docs.data())
+                        ->Ids(labels.data())
+                        ->Owner(false);
+
+        SINDIV2 index(parameter, common_param);
+        REQUIRE(index.Build(base).empty());
+        REQUIRE(index.GetNumElements() == 4);
+
+        auto query = Dataset::Make()->NumElements(1)->SparseVectors(&docs[0])->Owner(false);
+        const std::string search_params = R"({"sindi_v2": {"n_candidate": 4}})";
+        auto res = index.KnnSearch(query, 2, search_params, nullptr);
+        REQUIRE(res->GetDim() == 2);
+        REQUIRE(res->GetIds()[0] == 30);
+    }
+}
+
+TEST_CASE("SINDIV2 DMQ8 rerank, memory estimation, stats, and utility APIs",
+          "[ut][SINDIV2][coverage]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.metric_ = MetricType::METRIC_TYPE_IP;
+
+    SECTION("DMQ8 build, memory detail, estimate, search, and incremental Add rejection") {
+        for (const bool immutable : {false, true}) {
+            auto param = std::make_shared<SINDIV2Parameter>();
+            param->term_id_limit = 16;
+            param->window_size = 8;
+            param->use_reorder = true;
+            param->rerank_type = SPARSE_RERANK_TYPE_DMQ8;
+            param->dmq_shared_codebook_threshold = immutable ? 0U : 2U;
+            param->immutable = immutable;
+            param->term_io_parameter = std::make_shared<MemoryIOParameter>();
+            param->rerank_io_parameter = std::make_shared<MemoryBlockIOParameter>();
+
+            SINDIV2 index(param, common_param);
+            index.InitFeatures();
+            REQUIRE(index.EstimateMemory(100) > 0);
+            REQUIRE(index.GetMemoryUsageDetail().count("rerank_backend") == 1);
+
+            std::vector<uint32_t> t0 = {1, 2};
+            std::vector<float> v0 = {3.0F, 1.0F};
+            std::vector<uint32_t> t1 = {2, 3};
+            std::vector<float> v1 = {2.0F, 4.0F};
+            std::vector<uint32_t> t2 = {1, 3};
+            std::vector<float> v2 = {1.5F, 2.5F};
+            std::vector<uint32_t> t3 = {4};
+            std::vector<float> v3 = {5.0F};
+            std::vector<SparseVector> docs = {
+                {2, t0.data(), v0.data()},
+                {2, t1.data(), v1.data()},
+                {2, t2.data(), v2.data()},
+                {1, t3.data(), v3.data()},
+            };
+            std::vector<int64_t> ids = {11, 22, 33, 44};
+            auto base = Dataset::Make()
+                            ->NumElements(4)
+                            ->SparseVectors(docs.data())
+                            ->Ids(ids.data())
+                            ->Owner(false);
+            REQUIRE(index.Build(base).empty());
+            REQUIRE(index.GetMemoryUsageDetail().at("rerank_backend") > 0);
+
+            auto q = Dataset::Make()->NumElements(1)->SparseVectors(&docs[0])->Owner(false);
+            auto res = index.KnnSearch(q, 2, R"({"sindi_v2":{"n_candidate":4}})", nullptr);
+            REQUIRE(res->GetDim() == 2);
+
+            if (!immutable) {
+                int64_t extra_id = 55;
+                auto extra =
+                    Dataset::Make()->NumElements(1)->SparseVectors(&docs[0])->Ids(&extra_id)->Owner(
+                        false);
+                REQUIRE_THROWS_AS(index.Add(extra), VsagException);
+            }
+        }
+    }
+
+    SECTION(
+        "GetStats, UpdateVector, SetImmutable, GetMinAndMaxId, GetSparseVectorByInnerId, "
+        "CalcDistance") {
+        // Invalid external param key throws
+        REQUIRE_THROWS_AS(SINDIV2::CheckAndMappingExternalParam(
+                              JsonType::Parse(R"({"invalid_key_xyz": 1})"), common_param),
+                          VsagException);
+
+        // Non-reorder with remap_term_ids=true
+        auto param_no_reorder = std::make_shared<SINDIV2Parameter>();
+        param_no_reorder->term_id_limit = 16;
+        param_no_reorder->window_size = 4;
+        param_no_reorder->use_reorder = false;
+        param_no_reorder->remap_term_ids = true;
+        param_no_reorder->term_io_parameter = std::make_shared<MemoryIOParameter>();
+        param_no_reorder->rerank_io_parameter = std::make_shared<MemoryBlockIOParameter>();
+
+        SINDIV2 index_nr(param_no_reorder, common_param);
+        REQUIRE(index_nr.GetMemoryUsageDetail().empty());
+        REQUIRE_THROWS_AS(index_nr.GetMinAndMaxId(), VsagException);
+        REQUIRE_THROWS_AS(index_nr.UpdateVector(1, nullptr, false), VsagException);
+        auto empty_stats = JsonType::Parse(index_nr.GetStats());
+        REQUIRE(empty_stats["total_count"].GetInt() == 0);
+
+        // Empty index search returns 0 results
+        uint32_t qterm = 100;
+        float qval = 1.0F;
+        SparseVector qsv{1, &qterm, &qval};
+        auto qds = Dataset::Make()->NumElements(1)->SparseVectors(&qsv)->Owner(false);
+        REQUIRE(
+            index_nr.KnnSearch(qds, 2, R"({"sindi_v2":{"n_candidate":4}})", nullptr)->GetDim() ==
+            0);
+        REQUIRE(index_nr.RangeSearch(qds, 1.0F, R"({"sindi_v2":{"n_candidate":4}})", nullptr, 2)
+                    ->GetDim() == 0);
+        {
+            SearchRequest empty_req;
+            empty_req.query_ = qds;
+            empty_req.topk_ = 2;
+            empty_req.params_str_ = R"({"sindi_v2":{"n_candidate":4}})";
+            empty_req.expected_labels_ = {10};
+            auto empty_res = index_nr.SearchWithRequest(empty_req);
+            REQUIRE(empty_res->GetDim() == 0);
+            REQUIRE_FALSE(empty_res->GetReasoning().empty());
+        }
+
+        std::vector<uint32_t> t0 = {100, 200};
+        std::vector<float> v0 = {2.0F, 1.0F};
+        std::vector<uint32_t> t1 = {200, 300};
+        std::vector<float> v1 = {3.0F, 0.5F};
+        std::vector<uint32_t> t2 = {100, 300};
+        std::vector<float> v2 = {1.0F, 4.0F};
+        std::vector<SparseVector> docs = {
+            {2, t0.data(), v0.data()},
+            {2, t1.data(), v1.data()},
+            {2, t2.data(), v2.data()},
+        };
+        std::vector<int64_t> ids = {30, 10, 20};
+        auto base = Dataset::Make()
+                        ->NumElements(3)
+                        ->SparseVectors(docs.data())
+                        ->Ids(ids.data())
+                        ->Owner(false);
+        REQUIRE(index_nr.Build(base).empty());
+
+        auto full_stats = JsonType::Parse(index_nr.GetStats());
+        REQUIRE(full_stats["total_count"].GetInt() == 3);
+        REQUIRE(index_nr.GetMinAndMaxId() == std::pair<int64_t, int64_t>{10, 30});
+
+        // GetSparseVectorByInnerId without reorder exercises ReverseMap
+        SparseVector fetched{};
+        index_nr.GetSparseVectorByInnerId(0, &fetched, allocator.get());
+        REQUIRE(fetched.len_ == 2);
+        allocator->Deallocate(fetched.ids_);
+        allocator->Deallocate(fetched.vals_);
+
+        // CalcDistanceById & CalcDistancesById on non-reorder remapped index
+        REQUIRE(std::isfinite(index_nr.CalcDistanceById(qds, 30, false)));
+        REQUIRE_THROWS_AS(index_nr.CalcDistanceById(qds, 999, false), VsagException);
+        REQUIRE_THROWS_AS(index_nr.CalcDistanceById(nullptr, 30, false), VsagException);
+
+        std::vector<int64_t> probe_ids = {30, 999, 10};
+        auto dists_all = index_nr.CalcDistancesById(qds, probe_ids.data(), 3, false, -1);
+        REQUIRE(dists_all->GetDim() == 3);
+        REQUIRE(std::isfinite(dists_all->GetDistances()[0]));
+        REQUIRE(std::isnan(dists_all->GetDistances()[1]));
+        REQUIRE(std::isfinite(dists_all->GetDistances()[2]));
+
+        auto dists_topk = index_nr.CalcDistancesById(qds, probe_ids.data(), 3, false, 1);
+        REQUIRE(dists_topk->GetDim() == 1);
+
+        auto dists_zero = index_nr.CalcDistancesById(qds, nullptr, 0, false, -1);
+        REQUIRE(dists_zero->GetDim() == 0);
+
+        REQUIRE_THROWS_AS(index_nr.CalcDistancesById(qds, probe_ids.data(), 3, false, 0),
+                          VsagException);
+        REQUIRE_THROWS_AS(index_nr.CalcDistancesById(qds, nullptr, 2, false, -1), VsagException);
+
+        index_nr.SetImmutable();
+
+        // Reorder with FP16 rerank: EstimateMemory, GetSparseVectorByInnerId, CalcDistancesById
+        auto param_reorder = std::make_shared<SINDIV2Parameter>();
+        param_reorder->term_id_limit = 16;
+        param_reorder->window_size = 4;
+        param_reorder->use_reorder = true;
+        param_reorder->rerank_type = SPARSE_RERANK_TYPE_FP16;
+        param_reorder->remap_term_ids = true;
+        param_reorder->term_io_parameter = std::make_shared<MemoryIOParameter>();
+        param_reorder->rerank_io_parameter = std::make_shared<MemoryBlockIOParameter>();
+        SINDIV2 index_rr(param_reorder, common_param);
+        REQUIRE(index_rr.EstimateMemory(100) > 0);
+        REQUIRE(index_rr.Build(base).empty());
+
+        SparseVector fetched_rr{};
+        index_rr.GetSparseVectorByInnerId(0, &fetched_rr, allocator.get());
+        REQUIRE(fetched_rr.len_ == 2);
+        allocator->Deallocate(fetched_rr.ids_);
+        allocator->Deallocate(fetched_rr.vals_);
+
+        REQUIRE(std::isfinite(index_rr.CalcDistanceById(qds, 30, true)));
+        auto rr_dists = index_rr.CalcDistancesById(qds, probe_ids.data(), 3, true, -1);
+        REQUIRE(std::isfinite(rr_dists->GetDistances()[0]));
+        REQUIRE(std::isnan(rr_dists->GetDistances()[1]));
+    }
+}
+
+TEST_CASE("SINDIV2 SearchWithRequest covers unmapped terms, reasoning, threshold, and range",
+          "[ut][SINDIV2][reasoning]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.metric_ = MetricType::METRIC_TYPE_IP;
+
+    auto param = std::make_shared<SINDIV2Parameter>();
+    param->term_id_limit = 16;
+    param->window_size = 10000;
+    param->use_reorder = true;
+    param->remap_term_ids = true;
+    param->term_io_parameter = std::make_shared<MemoryIOParameter>();
+    param->rerank_io_parameter = std::make_shared<MemoryBlockIOParameter>();
+    param->extra_info_param = std::make_shared<ExtraInfoDataCellParameter>();
+    param->extra_info_param->io_parameter = std::make_shared<MemoryBlockIOParameter>();
+
+    std::vector<uint32_t> t0 = {10, 20};
+    std::vector<float> v0 = {4.0F, 1.0F};
+    std::vector<uint32_t> t1 = {10, 30};
+    std::vector<float> v1 = {2.0F, 2.0F};
+    std::vector<uint32_t> t2 = {20, 30};
+    std::vector<float> v2 = {1.0F, 3.0F};
+    std::vector<uint32_t> t3 = {10};
+    std::vector<float> v3 = {0.5F};
+    std::vector<SparseVector> docs = {
+        {2, t0.data(), v0.data()},
+        {2, t1.data(), v1.data()},
+        {2, t2.data(), v2.data()},
+        {1, t3.data(), v3.data()},
+    };
+    std::vector<int64_t> ids = {1, 2, 3, 4};
+    auto base =
+        Dataset::Make()->NumElements(4)->SparseVectors(docs.data())->Ids(ids.data())->Owner(false);
+    SINDIV2 index(param, common_param);
+    REQUIRE(index.Build(base).empty());
+
+    // Normal KNN SearchWithRequest with reasoning, reorder eviction, and distance threshold
+    {
+        auto q = Dataset::Make()->NumElements(1)->SparseVectors(&docs[0])->Owner(false);
+        SearchRequest req;
+        req.mode_ = SearchMode::KNN_SEARCH;
+        req.query_ = q;
+        req.topk_ = 1;
+        req.threshold_ = 0.0F;
+        req.params_str_ = R"({"sindi_v2":{"n_candidate":4}})";
+        req.expected_labels_ = {1, 2, 3, 4};
+        auto res = index.SearchWithRequest(req);
+        REQUIRE(res->GetDim() == 1);
+        REQUIRE_FALSE(res->GetReasoning().empty());
+    }
+
+    // Range SearchWithRequest with reasoning, radius rejection, and range_search_limit_size eviction
+    {
+        auto q = Dataset::Make()->NumElements(1)->SparseVectors(&docs[0])->Owner(false);
+        SearchRequest req;
+        req.mode_ = SearchMode::RANGE_SEARCH;
+        req.query_ = q;
+        req.radius_ = 0.0F;
+        req.limited_size_ = 1;
+        req.params_str_ = R"({"sindi_v2":{"n_candidate":4}})";
+        req.expected_labels_ = {1, 2, 3, 4};
+        auto res = index.SearchWithRequest(req);
+        REQUIRE(res->GetDim() == 1);
+        REQUIRE_FALSE(res->GetReasoning().empty());
+    }
+
+    // All query terms unmapped (!has_effective_query_terms) for both KNN and Range + reasoning
+    {
+        uint32_t unknown_term = 999;
+        float qval = 1.0F;
+        SparseVector qsv{1, &unknown_term, &qval};
+        auto q = Dataset::Make()->NumElements(1)->SparseVectors(&qsv)->Owner(false);
+
+        SearchRequest knn_req;
+        knn_req.mode_ = SearchMode::KNN_SEARCH;
+        knn_req.query_ = q;
+        knn_req.topk_ = 1;
+        knn_req.enable_filter_ = true;
+        knn_req.filter_ = std::make_shared<AllowLabelFilter>(2);
+        knn_req.params_str_ = R"({"sindi_v2":{"n_candidate":2}})";
+        knn_req.expected_labels_ = {1, 2, 3};
+        auto knn_res = index.SearchWithRequest(knn_req);
+        REQUIRE(knn_res->GetDim() == 1);
+        REQUIRE(knn_res->GetIds()[0] == 2);
+        REQUIRE_FALSE(knn_res->GetReasoning().empty());
+
+        SearchRequest range_req;
+        range_req.mode_ = SearchMode::RANGE_SEARCH;
+        range_req.query_ = q;
+        range_req.radius_ = 2.0F;
+        range_req.limited_size_ = 1;
+        range_req.params_str_ = R"({"sindi_v2":{"n_candidate":2}})";
+        range_req.expected_labels_ = {1, 2, 3};
+        auto range_res = index.SearchWithRequest(range_req);
+        REQUIRE(range_res->GetDim() == 1);
+        REQUIRE_FALSE(range_res->GetReasoning().empty());
+    }
+
+    // ValidateSearchRequest error paths
+    {
+        SearchRequest bad_req;
+        bad_req.query_ = nullptr;
+        REQUIRE_THROWS_AS(index.SearchWithRequest(bad_req), VsagException);
+
+        auto q = Dataset::Make()->NumElements(1)->SparseVectors(&docs[0])->Owner(false);
+        bad_req.query_ = q;
+        bad_req.topk_ = 0;
+        REQUIRE_THROWS_AS(index.SearchWithRequest(bad_req), VsagException);
+
+        bad_req.mode_ = SearchMode::RANGE_SEARCH;
+        bad_req.radius_ = -1.0F;
+        REQUIRE_THROWS_AS(index.SearchWithRequest(bad_req), VsagException);
+    }
+}
+
+TEST_CASE("SINDIV2 streaming and non-streaming deserialize error checks and SetIO",
+          "[ut][SINDIV2][serialization][coverage]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.metric_ = MetricType::METRIC_TYPE_IP;
+    common_param.extra_info_size_ = 4;
+
+    auto param = std::make_shared<SINDIV2Parameter>();
+    param->term_id_limit = 16;
+    param->window_size = 10000;
+    param->use_reorder = true;
+    param->remap_term_ids = true;
+    param->sparse_value_quant_type = SparseValueQuantizationType::SQ8;
+    param->term_io_parameter = std::make_shared<MemoryIOParameter>();
+    param->rerank_io_parameter = std::make_shared<MemoryBlockIOParameter>();
+    param->extra_info_param = std::make_shared<ExtraInfoDataCellParameter>();
+    param->extra_info_param->io_parameter = std::make_shared<MemoryBlockIOParameter>();
+
+    std::vector<uint32_t> t0 = {1, 2};
+    std::vector<float> v0 = {1.0F, 2.0F};
+    std::vector<uint32_t> t1 = {2, 3};
+    std::vector<float> v1 = {3.0F, 4.0F};
+    std::vector<SparseVector> docs = {{2, t0.data(), v0.data()}, {2, t1.data(), v1.data()}};
+    std::vector<int64_t> ids = {10, 20};
+    std::vector<char> extras(8, 'x');
+    auto base = Dataset::Make()
+                    ->NumElements(2)
+                    ->SparseVectors(docs.data())
+                    ->Ids(ids.data())
+                    ->ExtraInfoSize(4)
+                    ->ExtraInfos(extras.data())
+                    ->Owner(false);
+
+    SINDIV2 source(param, common_param);
+    REQUIRE(source.Build(base).empty());
+
+    SECTION("BinarySet EmptyIndex / BLANK_INDEX and non-streaming Deserialize errors") {
+        SINDIV2 empty_target(param, common_param);
+        BinarySet bs_blank;
+        Binary empty_bin{};
+        bs_blank.Set(BLANK_INDEX, empty_bin);
+        REQUIRE_NOTHROW(empty_target.Deserialize(bs_blank));
+
+        auto empty_bs = EmptyIndexBinarySet::Make("EMPTY_SINDI_V2");
+        REQUIRE_NOTHROW(empty_target.Deserialize(empty_bs));
+
+        // EmptyIndex footer in StreamReader
+        {
+            std::stringstream ss;
+            IOStreamWriter w(ss);
+            auto meta = std::make_shared<Metadata>();
+            meta->SetEmptyIndex(true);
+            Footer footer(meta);
+            footer.Write(w);
+            ss.seekg(0, std::ios::beg);
+            IOStreamReader r(ss);
+            REQUIRE_NOTHROW(empty_target.Deserialize(r));
+        }
+
+        // Missing footer throws
+        {
+            std::stringstream ss("not_a_valid_footer");
+            IOStreamReader r(ss);
+            REQUIRE_THROWS_AS(empty_target.Deserialize(r), VsagException);
+        }
+
+        // Incompatible INDEX_PARAM in non-streaming Deserialize
+        std::stringstream legacy_ss;
+        IOStreamWriter legacy_w(legacy_ss);
+        source.Serialize(legacy_w);
+        const std::string legacy_bytes = legacy_ss.str();
+
+        auto incompat_param = std::make_shared<SINDIV2Parameter>(*param);
+        incompat_param->use_reorder = false;
+        SINDIV2 incompat_target(incompat_param, common_param);
+        std::istringstream incompat_iss(legacy_bytes, std::ios::binary);
+        IOStreamReader incompat_r(incompat_iss);
+        REQUIRE_THROWS_AS(incompat_target.Deserialize(incompat_r), VsagException);
+
+        // Corrupt SQ8 diff <= 0 in non-streaming Deserialize (right after cur_element_count_ + min + max)
+        {
+            std::string bad_sq8 = legacy_bytes;
+            float bad_diff = -1.0F;
+            std::memcpy(
+                bad_sq8.data() + sizeof(int64_t) + 2 * sizeof(float), &bad_diff, sizeof(float));
+            SINDIV2 target(param, common_param);
+            std::istringstream iss(bad_sq8, std::ios::binary);
+            IOStreamReader r(iss);
+            REQUIRE_THROWS_AS(target.Deserialize(r), VsagException);
+        }
+    }
+
+    SECTION("Streaming deserialize SQ8 calibration, duplicate, unexpected, and missing blocks") {
+        std::ostringstream oss(std::ios::binary);
+        REQUIRE_NOTHROW(source.SerializeStreaming(oss));
+        const std::string bytes = oss.str();
+
+        // Valid SQ8 streaming roundtrip
+        {
+            SINDIV2 ok(param, common_param);
+            std::istringstream iss(bytes, std::ios::binary);
+            REQUIRE_NOTHROW(ok.DeserializeStreaming(iss));
+            REQUIRE(ok.GetNumElements() == 2);
+        }
+
+        // Incompatible INDEX_PARAM in streaming deserialize
+        {
+            auto incompat_param = std::make_shared<SINDIV2Parameter>(*param);
+            incompat_param->term_id_limit = 32;
+            SINDIV2 incompat(incompat_param, common_param);
+            std::istringstream iss(bytes, std::ios::binary);
+            REQUIRE_THROWS_AS(incompat.DeserializeStreaming(iss), VsagException);
+        }
+
+        // Missing required/optional configured blocks
+        for (const auto tag : {StreamSerializationTag::LABEL_TABLE,
+                               StreamSerializationTag::SINDI_RERANK_INDEX,
+                               StreamSerializationTag::EXTRA_INFO,
+                               StreamSerializationTag::SINDI_TERM_ID_MAPPER}) {
+            auto erased = EraseStreamingBlock(bytes, tag);
+            SINDIV2 target(param, common_param);
+            std::istringstream iss(erased, std::ios::binary);
+            REQUIRE_THROWS_AS(target.DeserializeStreaming(iss), VsagException);
+        }
+
+        // Duplicate block (duplicate LABEL_TABLE right before SECTION_END)
+        {
+            const auto lbl =
+                vsag::test::FindStreamingBlock(bytes, StreamSerializationTag::LABEL_TABLE);
+            const auto end_blk =
+                vsag::test::FindStreamingBlock(bytes, StreamSerializationTag::SECTION_END);
+            std::string dup =
+                bytes.substr(0, end_blk.header_offset) +
+                bytes.substr(lbl.header_offset, lbl.end_offset() - lbl.header_offset) +
+                bytes.substr(end_blk.header_offset);
+            SINDIV2 target(param, common_param);
+            std::istringstream iss(dup, std::ios::binary);
+            REQUIRE_THROWS_AS(target.DeserializeStreaming(iss), VsagException);
+        }
+
+        // Unknown critical block rejected; unknown non-critical block skipped
+        {
+            const auto end_blk =
+                vsag::test::FindStreamingBlock(bytes, StreamSerializationTag::SECTION_END);
+            std::ostringstream blk_oss(std::ios::binary);
+            IOStreamWriter bw(blk_oss);
+            WriteStreamingBlock(bw, 9999U, true, [](StreamWriter& w) { w.Write("1234", 4); });
+            std::string with_crit = bytes.substr(0, end_blk.header_offset) + blk_oss.str() +
+                                    bytes.substr(end_blk.header_offset);
+            SINDIV2 target(param, common_param);
+            std::istringstream iss(with_crit, std::ios::binary);
+            REQUIRE_THROWS_AS(target.DeserializeStreaming(iss), VsagException);
+
+            std::ostringstream nc_oss(std::ios::binary);
+            IOStreamWriter ncw(nc_oss);
+            WriteStreamingBlock(ncw, 9998U, false, [](StreamWriter& w) { w.Write("1234", 4); });
+            std::string with_nc = bytes.substr(0, end_blk.header_offset) + nc_oss.str() +
+                                  bytes.substr(end_blk.header_offset);
+            SINDIV2 target_ok(param, common_param);
+            std::istringstream iss_ok(with_nc, std::ios::binary);
+            REQUIRE_NOTHROW(target_ok.DeserializeStreaming(iss_ok));
+        }
+
+        // Unexpected EXTRA_INFO block when extra_info_size == 0
+        {
+            IndexCommonParam no_extra_common = common_param;
+            no_extra_common.extra_info_size_ = 0;
+            SINDIV2 target(param, no_extra_common);
+            std::istringstream iss(bytes, std::ios::binary);
+            REQUIRE_THROWS_AS(target.DeserializeStreaming(iss), VsagException);
+        }
+
+        // SetIO with reader_io rerank
+        {
+            auto reader_param = std::make_shared<SINDIV2Parameter>(*param);
+            reader_param->rerank_io_parameter = std::make_shared<ReaderIOParameter>();
+            SINDIV2 reader_idx(reader_param, common_param);
+            auto dummy_reader = Factory::CreateReadFuncReader([](uint64_t, uint64_t, void*) {}, 64);
+            REQUIRE_NOTHROW(reader_idx.SetIO(dummy_reader));
+        }
     }
 }

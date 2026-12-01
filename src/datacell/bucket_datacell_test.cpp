@@ -2729,3 +2729,485 @@ TEST_CASE("RaBitQ split bucket validates loaded code IDs before allocating locat
         }
     }
 }
+
+TEST_CASE("RaBitQ split bucket IP, COSINE, thread pool, batch insert, and pair queries",
+          "[ut][BucketDataCell][rabitq_split]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 24;
+    constexpr BucketIdType bucket_count = 3;
+    auto vectors = fixtures::generate_vectors(count, dim, true, 701);
+    auto query = fixtures::generate_vectors(1, dim, true, 709);
+
+    auto make_bucket = [&](MetricType metric,
+                           bool use_residual,
+                           uint32_t filter_bits,
+                           const std::shared_ptr<SafeThreadPool>& pool = nullptr) {
+        auto json = JsonType::Parse(R"({
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {
+                "type": "rabitq",
+                "rabitq_version": "split",
+                "rabitq_bits_per_dim_query": 32,
+                "rabitq_bits_per_dim_base": 8,
+                "rabitq_bits_per_dim_filter": 2,
+                "fast_encode_rabitq": true
+            },
+            "buckets_count": 3,
+            "use_residual": false
+        })");
+        json["quantization_params"]["rabitq_bits_per_dim_filter"].SetUint64(filter_bits);
+        json["use_residual"].SetBool(use_residual);
+        auto param = std::make_shared<BucketDataCellParameter>();
+        param->FromJson(json);
+        IndexCommonParam common_param;
+        common_param.allocator_ = allocator;
+        common_param.dim_ = dim;
+        common_param.metric_ = metric;
+        common_param.thread_pool_ = pool;
+        auto bucket = BucketInterface::MakeInstance(param, common_param);
+        bucket->SetStrategy(
+            std::make_shared<FixedCentroidPartitionStrategy>(common_param, bucket_count));
+        return bucket;
+    };
+
+    SECTION("IP and COSINE with use_residual=false/true, BatchInsertVector, Prefetch, Pair") {
+        const auto metric = GENERATE(MetricType::METRIC_TYPE_IP, MetricType::METRIC_TYPE_COSINE);
+        const bool use_residual = GENERATE(false, true);
+        CAPTURE(metric, use_residual);
+
+        auto bucket = make_bucket(metric, use_residual, 2);
+        REQUIRE(bucket->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ);
+        REQUIRE(bucket->GetMetricType() == metric);
+        bucket->Train(vectors.data(), count);
+
+        // BatchInsertVector validation and execution.
+        REQUIRE_NOTHROW(bucket->BatchInsertVector(nullptr, nullptr, nullptr, 0, nullptr));
+        std::vector<BucketIdType> b_ids(count);
+        std::vector<InnerIdType> i_ids(count);
+        std::vector<InnerIdType> offsets(count, std::numeric_limits<InnerIdType>::max());
+        for (InnerIdType i = 0; i < count; ++i) {
+            b_ids[i] = static_cast<BucketIdType>(i % bucket_count);
+            i_ids[i] = i;
+        }
+        REQUIRE_THROWS_AS(
+            bucket->BatchInsertVector(nullptr, b_ids.data(), i_ids.data(), count, offsets.data()),
+            VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->BatchInsertVector(vectors.data(), nullptr, i_ids.data(), count, offsets.data()),
+            VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->BatchInsertVector(vectors.data(), b_ids.data(), nullptr, count, offsets.data()),
+            VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->BatchInsertVector(vectors.data(), b_ids.data(), i_ids.data(), count, nullptr),
+            VsagException);
+
+        bucket->BatchInsertVector(
+            vectors.data(), b_ids.data(), i_ids.data(), count, offsets.data());
+        for (InnerIdType i = 0; i < count; ++i) {
+            REQUIRE(offsets[i] == i / bucket_count);
+        }
+
+        // Prefetch and ComputePairVectors.
+        bucket->Prefetch(0, 0);
+        REQUIRE_THROWS_AS(bucket->Prefetch(bucket_count, 0), VsagException);
+        REQUIRE_THROWS_AS(bucket->Prefetch(0, 999), VsagException);
+        const float pair_dist = bucket->ComputePairVectors(0, 0, 1);
+        REQUIRE(std::isfinite(pair_dist));
+        REQUIRE_THROWS_AS(bucket->ComputePairVectors(bucket_count, 0, 1), VsagException);
+        REQUIRE_THROWS_AS(bucket->ComputePairVectors(0, 0, 999), VsagException);
+
+        // Scan, QueryOneById, QueryWithDistanceHintByInnerId, and QueryWithCandidate...
+        auto computer = bucket->FactoryComputer(query.data());
+        for (BucketIdType b = 0; b < bucket_count; ++b) {
+            const auto bsize = bucket->GetBucketSize(b);
+            std::vector<float> dists(bsize);
+            std::vector<float> fips(bsize);
+            std::vector<InnerIdType> scanned_ids(bsize);
+            InnerIdType scanned_size = 0;
+            const uint64_t ver = bucket->ScanBucketWithFilterInnerProduct(dists.data(),
+                                                                          fips.data(),
+                                                                          computer,
+                                                                          b,
+                                                                          nullptr,
+                                                                          scanned_ids.data(),
+                                                                          bsize,
+                                                                          &scanned_size);
+            REQUIRE(scanned_size == bsize);
+            REQUIRE(std::isfinite(dists[0]));
+            const float one_dist = bucket->QueryOneById(computer, b, 0);
+            REQUIRE(std::isfinite(one_dist));
+
+            float reorder_dist = 0.0F;
+            InnerIdType first_id = scanned_ids[0];
+            InnerIdType zero_offset = 0;
+            bucket->QueryWithCandidateFilterInnerProductBySource(&reorder_dist,
+                                                                 nullptr,
+                                                                 fips.data(),
+                                                                 &b,
+                                                                 &zero_offset,
+                                                                 &ver,
+                                                                 computer,
+                                                                 &first_id,
+                                                                 1);
+            REQUIRE(std::abs(reorder_dist - one_dist) < 1e-3F);
+        }
+
+        // Non-residual stale invalid source bucket falls back to query_current_by_inner_id.
+        float stale_dist = 0.0F;
+        float nan_fip = std::numeric_limits<float>::quiet_NaN();
+        BucketIdType invalid_src_bucket = -1;
+        InnerIdType src_off = 0;
+        uint64_t src_ver = 0;
+        InnerIdType target_id = 0;
+        bucket->QueryWithCandidateFilterInnerProductBySource(&stale_dist,
+                                                             nullptr,
+                                                             &nan_fip,
+                                                             &invalid_src_bucket,
+                                                             &src_off,
+                                                             &src_ver,
+                                                             computer,
+                                                             &target_id,
+                                                             1);
+        REQUIRE(std::abs(stale_dist - bucket->QueryOneById(computer, 0, 0)) < 1e-4F);
+    }
+
+    SECTION("thread_pool != nullptr during Train and filter_bits=4 non-FastScan path") {
+        auto pool = SafeThreadPool::FactoryDefaultThreadPool();
+        pool->SetPoolSize(2);
+        auto l2_res = make_bucket(MetricType::METRIC_TYPE_L2SQR, true, 2, pool);
+        l2_res->Train(vectors.data(), count);
+        l2_res->InsertVector(vectors.data(), 0, 0);
+        auto comp = l2_res->FactoryComputer(query.data());
+        REQUIRE(std::isfinite(l2_res->QueryOneById(comp, 0, 0)));
+
+        // filter_bits = 4 disables FastScan32; exercise non-FastScan scan_bucket_by_id paths.
+        for (const bool use_residual : {false, true}) {
+            CAPTURE(use_residual);
+            auto fb4 = make_bucket(MetricType::METRIC_TYPE_L2SQR, use_residual, 4);
+            fb4->Train(vectors.data(), count);
+            REQUIRE_THROWS_AS(fb4->InsertVector(vectors.data(), 0, 0), VsagException);
+
+            FlattenOptimizedBuildContext build_ctx{pool, 2};
+            REQUIRE(fb4->BeginOptimizedBuild(build_ctx, 4));
+            // Write at offset 1 to leave an EMPTY_INNER_ID hole at offset 0.
+            fb4->InsertVectorWithOffset(vectors.data(), 0, 0, 1);
+            fb4->FinalizeOptimizedBuild();
+
+            auto fb4_comp = fb4->FactoryComputer(query.data());
+            // Empty bucket (bucket 1) returns cleanly through non-FastScan path.
+            InnerIdType scanned_size = 99;
+            fb4->ScanBucketById(nullptr, fb4_comp, 1, nullptr, nullptr, 10, &scanned_size);
+            REQUIRE(scanned_size == 0);
+
+            // Scanning only the hole (max_scan_size = 1) sets FLT_MAX and NaN filter IP.
+            float hole_dist = 0.0F;
+            float hole_fip = 0.0F;
+            InnerIdType hole_id = 0;
+            fb4->ScanBucketWithFilterInnerProduct(
+                &hole_dist, &hole_fip, fb4_comp, 0, nullptr, &hole_id, 1, &scanned_size);
+            REQUIRE(scanned_size == 1);
+            REQUIRE(hole_id == std::numeric_limits<InnerIdType>::max());
+            REQUIRE(hole_dist == std::numeric_limits<float>::max());
+            REQUIRE(std::isnan(hole_fip));
+
+            // Scanning past the hole into the live entry throws due to unpacked filter_bits=4.
+            std::array<float, 2> both_dists{};
+            REQUIRE_THROWS_AS(fb4->ScanBucketById(both_dists.data(), fb4_comp, 0), VsagException);
+
+            // QueryWithDistanceHintByInnerId on filter_bits=4 hits unpack guard.
+            float hint_dist = 0.0F;
+            InnerIdType id0 = 0;
+            REQUIRE_THROWS_AS(
+                fb4->QueryWithDistanceHintByInnerId(&hint_dist, nullptr, fb4_comp, &id0, 1),
+                VsagException);
+        }
+    }
+}
+
+TEST_CASE("RaBitQ split bucket holes, fallback, relocations, merges, and error guards",
+          "[ut][BucketDataCell][rabitq_split]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 32;
+    constexpr BucketIdType bucket_count = 3;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 809);
+    auto query = fixtures::generate_vectors(1, dim, false, 811);
+
+    auto make_bucket = [&](bool use_residual, uint32_t filter_bits, BucketIdType buckets = 3) {
+        auto json = JsonType::Parse(R"({
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {
+                "type": "rabitq",
+                "rabitq_version": "split",
+                "rabitq_bits_per_dim_query": 32,
+                "rabitq_bits_per_dim_base": 8,
+                "rabitq_bits_per_dim_filter": 2,
+                "fast_encode_rabitq": true
+            },
+            "buckets_count": 3,
+            "use_residual": true
+        })");
+        json["quantization_params"]["rabitq_bits_per_dim_filter"].SetUint64(filter_bits);
+        json["buckets_count"].SetInt(buckets);
+        json["use_residual"].SetBool(use_residual);
+        auto param = std::make_shared<BucketDataCellParameter>();
+        param->FromJson(json);
+        IndexCommonParam common_param;
+        common_param.allocator_ = allocator;
+        common_param.dim_ = dim;
+        common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+        auto bucket = BucketInterface::MakeInstance(param, common_param);
+        bucket->SetStrategy(
+            std::make_shared<FixedCentroidPartitionStrategy>(common_param, buckets));
+        return bucket;
+    };
+
+    SECTION("residual holes, FastScan fallback, max_scan_size, and same-bucket relocation") {
+        auto bucket = make_bucket(true, 2);
+        IndexCommonParam strategy_common;
+        strategy_common.allocator_ = allocator;
+        strategy_common.dim_ = dim;
+        strategy_common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+        auto strategy =
+            std::make_shared<FixedCentroidPartitionStrategy>(strategy_common, bucket_count);
+        bucket->SetStrategy(strategy);
+        bucket->Train(vectors.data(), count);
+
+        // Insert a vector equal to bucket 0's centroid so its residual is zero, triggering
+        // FastScan fallback (computed_masks bit == 0) in scan_bucket_by_id.
+        Vector<float> centroid0(dim, allocator.get());
+        strategy->GetCentroid(0, centroid0);
+        bucket->InsertVectorWithOffset(centroid0.data(), 0, 0, 1);
+        bucket->InsertVectorWithOffset(vectors.data() + dim, 0, 1, 3);
+        bucket->InsertVector(vectors.data() + 2 * dim, 1, 2);
+
+        // Same-bucket relocation via InsertVector (append) and InsertVectorWithOffset (sparse +
+        // in-place overwrite + displacing another ID).
+        const InnerIdType appended_off = bucket->InsertVector(vectors.data() + 3 * dim, 0, 1);
+        REQUIRE(appended_off == 4);
+        REQUIRE(bucket->GetInnerIds(0)[3] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(bucket->GetInnerIds(0)[4] == 1);
+
+        bucket->InsertVectorWithOffset(vectors.data() + 4 * dim, 0, 1, 5);
+        REQUIRE(bucket->GetInnerIds(0)[4] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(bucket->GetInnerIds(0)[5] == 1);
+
+        // In-place overwrite at the same offset.
+        bucket->InsertVectorWithOffset(vectors.data() + 5 * dim, 0, 1, 5);
+        REQUIRE(bucket->GetInnerIds(0)[5] == 1);
+
+        // Displace occupant at offset 5 with a new inner ID 3.
+        bucket->InsertVectorWithOffset(vectors.data() + 6 * dim, 0, 3, 5);
+        REQUIRE(bucket->GetInnerIds(0)[5] == 3);
+
+        // Scan with max_scan_size < bucket_size and full scan hitting holes + zero-residual
+        // fallback.
+        auto unrouted_comp = bucket->FactoryComputer(query.data());
+        std::array<float, 3> partial_dists{};
+        std::array<InnerIdType, 3> partial_ids{};
+        InnerIdType scanned_size = 0;
+        bucket->ScanBucketById(
+            partial_dists.data(), unrouted_comp, 0, nullptr, partial_ids.data(), 3, &scanned_size);
+        REQUIRE(scanned_size == 3);
+        REQUIRE(partial_ids[0] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(partial_dists[0] == std::numeric_limits<float>::max());
+        REQUIRE(partial_ids[1] == 0);
+        REQUIRE(std::isfinite(partial_dists[1]));
+
+        const auto full_bsize = bucket->GetBucketSize(0);
+        std::vector<float> full_dists(full_bsize);
+        std::vector<float> full_fips(full_bsize);
+        bucket->ScanBucketWithFilterInnerProduct(
+            full_dists.data(), full_fips.data(), unrouted_comp, 0);
+        REQUIRE(std::isfinite(full_dists[1]));
+        REQUIRE(std::isfinite(full_dists[5]));
+        REQUIRE(full_dists[0] == std::numeric_limits<float>::max());
+        REQUIRE(full_dists[3] == std::numeric_limits<float>::max());
+
+        // QueryWithDistanceHintByInnerId on live IDs across buckets with unrouted computer.
+        std::array<InnerIdType, 3> live_ids{0, 2, 3};
+        std::array<float, 3> hint_dists{};
+        bucket->QueryWithDistanceHintByInnerId(
+            hint_dists.data(), nullptr, unrouted_comp, live_ids.data(), 3);
+        REQUIRE(std::abs(hint_dists[0] - bucket->QueryOneById(unrouted_comp, 0, 1)) < 1e-4F);
+        REQUIRE(std::abs(hint_dists[1] - bucket->QueryOneById(unrouted_comp, 1, 0)) < 1e-4F);
+        REQUIRE(std::abs(hint_dists[2] - bucket->QueryOneById(unrouted_comp, 0, 5)) < 1e-4F);
+
+        // Stale invalid source_bucket_id (-1) in residual mode re-resolves via
+        // query_current_by_inner_id.
+        float re_resolved = 0.0F;
+        float nan_fip = std::numeric_limits<float>::quiet_NaN();
+        BucketIdType bad_bucket = -1;
+        InnerIdType dummy_off = 0;
+        uint64_t dummy_ver = 0;
+        InnerIdType id3 = 3;
+        bucket->QueryWithCandidateFilterInnerProductBySource(&re_resolved,
+                                                             nullptr,
+                                                             &nan_fip,
+                                                             &bad_bucket,
+                                                             &dummy_off,
+                                                             &dummy_ver,
+                                                             unrouted_comp,
+                                                             &id3,
+                                                             1);
+        REQUIRE(std::abs(re_resolved - hint_dists[2]) < 1e-4F);
+
+        // Routed computer validation guards.
+        REQUIRE_THROWS_AS(bucket->FactoryComputerForBuckets(query.data(), nullptr, 1),
+                          VsagException);
+        std::array<BucketIdType, 3> routed{-1, 0, 0};
+        auto routed_comp = bucket->FactoryComputerForBuckets(query.data(), routed.data(), 3);
+        REQUIRE(std::isfinite(bucket->QueryOneById(routed_comp, 0, 1)));
+        REQUIRE_THROWS_AS(bucket->QueryOneById(routed_comp, 1, 0), VsagException);
+        REQUIRE_THROWS_AS(bucket->ScanBucketById(full_dists.data(), routed_comp, 1), VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->ScanBucketWithFilterInnerProduct(full_dists.data(), nullptr, routed_comp, 0),
+            VsagException);
+        REQUIRE_THROWS_AS(
+            bucket->QueryWithCandidateFilterInnerProductBySource(
+                &re_resolved, nullptr, nullptr, nullptr, nullptr, nullptr, routed_comp, &id3, 1),
+            VsagException);
+    }
+
+    SECTION("optimized build no-op finalize/abort, append path, and sparse offset path") {
+        auto bucket = make_bucket(true, 2);
+        bucket->Train(vectors.data(), count);
+        // No-op when not active.
+        REQUIRE_NOTHROW(bucket->FinalizeOptimizedBuild());
+        REQUIRE_NOTHROW(bucket->AbortOptimizedBuild());
+        REQUIRE_FALSE(bucket->IsOptimizedBuildActive());
+
+        auto pool = SafeThreadPool::FactoryDefaultThreadPool();
+        pool->SetPoolSize(2);
+        FlattenOptimizedBuildContext build_ctx{pool, 2};
+        REQUIRE(bucket->BeginOptimizedBuild(build_ctx, 8));
+        REQUIRE(bucket->InsertVector(vectors.data(), 0, 0) == 0);
+        bucket->InsertVectorWithOffset(vectors.data() + dim, 1, 1, 2);
+        bucket->FinalizeOptimizedBuild();
+        REQUIRE_FALSE(bucket->IsOptimizedBuildActive());
+        REQUIRE(bucket->GetBucketSize(0) == 1);
+        REQUIRE(bucket->GetBucketSize(1) == 3);
+        REQUIRE(bucket->GetInnerIds(1)[0] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(bucket->GetInnerIds(1)[2] == 1);
+    }
+
+    SECTION("MergeOther mismatches and holes, ExportModel mismatch, and bad computer") {
+        auto dst = make_bucket(true, 2, 3);
+        dst->Train(vectors.data(), count);
+        dst->InsertVectorWithOffset(vectors.data(), 0, 0, 1);
+
+        auto src = make_bucket(true, 2, 3);
+        dst->ExportModel(src);
+        src->InsertVectorWithOffset(vectors.data() + dim, 0, 0, 1);
+        dst->MergeOther(src, 1);
+        REQUIRE(dst->GetBucketSize(0) == 4);
+        REQUIRE(dst->GetInnerIds(0)[0] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(dst->GetInnerIds(0)[1] == 0);
+        REQUIRE(dst->GetInnerIds(0)[2] == std::numeric_limits<InnerIdType>::max());
+        REQUIRE(dst->GetInnerIds(0)[3] == 1);
+
+        // Non-residual merge with holes in both dst and src.
+        auto nr_dst = make_bucket(false, 2, 3);
+        nr_dst->Train(vectors.data(), count);
+        nr_dst->InsertVectorWithOffset(vectors.data(), 0, 0, 1);
+        auto nr_src = make_bucket(false, 2, 3);
+        nr_dst->ExportModel(nr_src);
+        nr_src->InsertVectorWithOffset(vectors.data() + dim, 0, 0, 1);
+        nr_dst->MergeOther(nr_src, 1);
+        REQUIRE(nr_dst->GetBucketSize(0) == 4);
+
+        // Mismatched bucket count & mismatched filter_bits & mismatched concrete type.
+        auto wrong_count = make_bucket(true, 2, 2);
+        REQUIRE_THROWS_AS(dst->MergeOther(wrong_count, 5), VsagException);
+        auto wrong_bits = make_bucket(true, 3, 3);
+        REQUIRE_THROWS_AS(dst->MergeOther(wrong_bits, 5), VsagException);
+
+        auto fp32_param = std::make_shared<BucketDataCellParameter>();
+        fp32_param->FromJson(JsonType::Parse(R"({
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {"type": "fp32"},
+            "buckets_count": 3
+        })"));
+        IndexCommonParam fp32_common;
+        fp32_common.allocator_ = allocator;
+        fp32_common.dim_ = dim;
+        fp32_common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+        auto fp32_bucket = BucketInterface::MakeInstance(fp32_param, fp32_common);
+        REQUIRE_THROWS_AS(dst->MergeOther(fp32_bucket, 5), VsagException);
+        REQUIRE_THROWS_AS(dst->ExportModel(fp32_bucket), VsagException);
+        auto wrong_comp = fp32_bucket->FactoryComputer(query.data());
+        REQUIRE_THROWS_AS(dst->QueryOneById(wrong_comp, 0, 1), VsagException);
+    }
+
+    SECTION("corrupted and legacy Deserialize guards") {
+        auto bucket = make_bucket(true, 2, 3);
+        bucket->Train(vectors.data(), count);
+        bucket->InsertVector(vectors.data(), 0, 0);
+        bucket->InsertVector(vectors.data() + dim, 1, 1);
+
+        std::stringstream ss;
+        IOStreamWriter writer(ss);
+        bucket->Serialize(writer);
+        const std::string valid_bytes = ss.str();
+
+        // Find the packed filter storage magic in the serialized stream.
+        constexpr uint64_t kPackedMagic = 0x3154425346514252ULL;
+        std::string magic_needle(sizeof(kPackedMagic), '\0');
+        std::memcpy(magic_needle.data(), &kPackedMagic, sizeof(kPackedMagic));
+        const auto magic_pos = valid_bytes.find(magic_needle);
+        REQUIRE(magic_pos != std::string::npos);
+
+        auto try_deserialize = [&](const std::string& data, BucketIdType expected_buckets = 3) {
+            auto restored = make_bucket(true, 2, expected_buckets);
+            std::stringstream in(data);
+            IOStreamReader reader(in);
+            restored->Deserialize(reader);
+        };
+
+        // 1. Mismatched bucket count on target instance.
+        REQUIRE_THROWS_AS(try_deserialize(valid_bytes, 2), VsagException);
+
+        // 2. Corrupted magic falls into legacy branch and throws because filter codes were
+        // discarded.
+        {
+            auto bad_magic = valid_bytes;
+            const uint64_t zero = 0;
+            std::memcpy(bad_magic.data() + magic_pos, &zero, sizeof(zero));
+            REQUIRE_THROWS_AS(try_deserialize(bad_magic), VsagException);
+        }
+
+        // 3. Wrong packed storage version.
+        {
+            auto bad_version = valid_bytes;
+            const uint32_t wrong_ver = 99;
+            std::memcpy(bad_version.data() + magic_pos + 8, &wrong_ver, sizeof(wrong_ver));
+            REQUIRE_THROWS_AS(try_deserialize(bad_version), VsagException);
+        }
+
+        // 4. Wrong FastScan block size.
+        {
+            auto bad_block_size = valid_bytes;
+            const uint64_t wrong_bs = 1;
+            std::memcpy(bad_block_size.data() + magic_pos + 12, &wrong_bs, sizeof(wrong_bs));
+            REQUIRE_THROWS_AS(try_deserialize(bad_block_size), VsagException);
+        }
+
+        // 5. Wrong bucket count in packed filter header.
+        {
+            auto bad_bcount = valid_bytes;
+            const uint64_t wrong_bc = 7;
+            std::memcpy(bad_bcount.data() + magic_pos + 20, &wrong_bc, sizeof(wrong_bc));
+            REQUIRE_THROWS_AS(try_deserialize(bad_bcount), VsagException);
+        }
+
+        // 6. Wrong block vector byte length for bucket 0.
+        {
+            auto bad_vec = valid_bytes;
+            const uint64_t zero_len = 0;
+            std::memcpy(bad_vec.data() + magic_pos + 28, &zero_len, sizeof(zero_len));
+            REQUIRE_THROWS_AS(try_deserialize(bad_vec), VsagException);
+        }
+    }
+}
