@@ -101,7 +101,7 @@ class EntryTests(unittest.TestCase):
             'scripts/linters/prepare_lint_base.py', 'src/algorithm/hgraph.cpp',
             'src/algorithm/hgraph_test.cpp', 'tests/test_hgraph.cpp', 'examples/cpp/101_index.cpp',
             '.github/workflows/pr-ci.yml',
-            '.github/workflows/main-ci.yml', '.github/workflows/daily_test.yml',
+            '.github/workflows/main-ci.yml', '.github/workflows/nightly-ci.yml',
             '.github/workflows/pyvsag-testpypi.yml', '.github/workflows/pr-ci-team.yml',
             '.github/workflows/release.yml', '.github/workflows/pr-issue-link.yml',
             '.github/actions/python-macos-wheel-build/action.yml',
@@ -205,7 +205,7 @@ class EntryTests(unittest.TestCase):
 
     def test_exact_workflow_files_and_local_workflow_targets_exist(self):
         expected = {'pr-ci.yml', 'pr-ci-team.yml', 'pr-ci-community.yml', 'pr-issue-link.yml',
-                    'main-ci.yml', 'daily_test.yml', 'nightly-performance.yml', 'manual-checks.yml', 'release.yml',
+                    'main-ci.yml', 'nightly-ci.yml', 'nightly-performance.yml', 'manual-checks.yml', 'release.yml',
                     'maintenance.yml', 'update-ci-image.yml', 'pyvsag-testpypi.yml'}
         files = list((ROOT / '.github/workflows').glob('*.y*ml'))
         self.assertEqual({p.name for p in files}, expected)
@@ -350,7 +350,7 @@ class EntryTests(unittest.TestCase):
                     'github.event_name': event, 'github.workflow_ref': ref,
                 }), allowed)
 
-        nightly = job('daily_test.yml', 'full-platform-build-asan-macos-arm64')
+        nightly = job('nightly-ci.yml', 'full-platform-build-asan-macos-arm64')
         self.assertIn('uses: ' + action, nightly)
         self.assertNotIn('save-cache:', nightly)
         build = (ROOT / action / 'action.yml').read_text()
@@ -424,7 +424,7 @@ class EntryTests(unittest.TestCase):
         self.assertTrue(condition('main-ci.yml', 'platforms-test-asan-aarch64', values))
 
     def test_nightly_schedule_selects_complete_regression_only(self):
-        text = (ROOT / '.github/workflows/daily_test.yml').read_text()
+        text = (ROOT / '.github/workflows/nightly-ci.yml').read_text()
         self.assertEqual(re.findall(r"(?m)^    - cron: ['\"]([^'\"]+)", text),
                          ['1 9 * * *', '23 3 * * 1'])
         names = re.findall(r'(?m)^  ([\w-]+):$', text.split('jobs:\n', 1)[1])
@@ -450,11 +450,11 @@ class EntryTests(unittest.TestCase):
                 # are separately checked below and by the final result reconciler.
                 values.update({f'needs.{name}.result': 'success' for name in names})
                 for name in names:
-                    self.assertEqual(condition('daily_test.yml', name, values), name in selected, name)
+                    self.assertEqual(condition('nightly-ci.yml', name, values), name in selected, name)
                 self.assertEqual(expression(aggregate, values), '1' if selected == regression else '0')
 
     def test_nightly_openblas_uses_its_own_cache_and_only_canonical_schedule_can_save(self):
-        body = job('daily_test.yml', 'daily_build_asan_x86')
+        body = job('nightly-ci.yml', 'daily_build_asan_x86')
         cache = body.split('- name: Load Cache\n', 1)[1].split('- name:', 1)[0]
         key = re.search(r'(?m)^          key: (.+)$', cache)[1]
         self.assertTrue(key.startswith('build-x86-asan-openblas-source-'), key)
@@ -475,7 +475,7 @@ class EntryTests(unittest.TestCase):
                 self.assertIs(expression(save, values), expected)
 
     def test_nightly_manual_and_reusable_profiles_keep_their_scope(self):
-        text = (ROOT / '.github/workflows/daily_test.yml').read_text()
+        text = (ROOT / '.github/workflows/nightly-ci.yml').read_text()
         names = re.findall(r'(?m)^  ([\w-]+):$', text.split('jobs:\n', 1)[1])
         benchmarks = {'performance-benchmarks'}
         for event in ('workflow_dispatch', 'push'):
@@ -488,15 +488,15 @@ class EntryTests(unittest.TestCase):
                               'needs.full-coverage-changes.outputs.non_markdown': 'true'}
                     values.update({f'needs.{name}.result': 'success' for name in names})
                     for name in names:
-                        self.assertEqual(condition('daily_test.yml', name, values), name in selected, name)
+                        self.assertEqual(condition('nightly-ci.yml', name, values), name in selected, name)
         # Manual regression replay of a PR/validation branch remains available.
         values.update({'github.event_name': 'workflow_dispatch', 'inputs.profile': 'regression',
                        'github.ref': 'refs/heads/validation'})
         for name in names:
-            self.assertEqual(condition('daily_test.yml', name, values), name not in benchmarks | {'publish-coverage-badge'}, name)
+            self.assertEqual(condition('nightly-ci.yml', name, values), name not in benchmarks | {'publish-coverage-badge'}, name)
 
     def test_weekly_nightly_passes_the_build_benchmark_profile(self):
-        body = job('daily_test.yml', 'performance-benchmarks')
+        body = job('nightly-ci.yml', 'performance-benchmarks')
         profile = re.search(r'(?m)^      profile: (.+)$', body)[1]
         self.assertEqual(expression(profile, {}), 'build-performance')
         for manual in ('performance', 'build-performance'):
@@ -504,7 +504,7 @@ class EntryTests(unittest.TestCase):
 
     def test_inline_badge_requires_successful_coverage_and_trusted_schedule(self):
         name = 'publish-coverage-badge'
-        body = job('daily_test.yml', name)
+        body = job('nightly-ci.yml', name)
         self.assertIn('needs: [daily-summary, full-coverage-coverage]', body)
         self.assertIn('continue-on-error: true', body)
         self.assertIn('        run: |\n          set -euo pipefail\n', body)
@@ -519,7 +519,7 @@ class EntryTests(unittest.TestCase):
             for coverage in ('success', 'failure', 'cancelled', 'skipped'):
                 values = {**trusted, 'needs.daily-summary.result': summary,
                           'needs.full-coverage-coverage.result': coverage}
-                self.assertEqual(condition('daily_test.yml', name, values), coverage == 'success')
+                self.assertEqual(condition('nightly-ci.yml', name, values), coverage == 'success')
         trusted['needs.full-coverage-coverage.result'] = 'success'
         for key, value in (
             ('github.event_name', 'workflow_dispatch'),
@@ -528,7 +528,7 @@ class EntryTests(unittest.TestCase):
             ('github.ref', 'refs/heads/feature'),
             ('cancelled()', True),
         ):
-            self.assertFalse(condition('daily_test.yml', name, {**trusted, key: value}), key)
+            self.assertFalse(condition('nightly-ci.yml', name, {**trusted, key: value}), key)
 
     def test_nightly_summary_is_selected_even_after_upstream_failure(self):
         values = {'github.event_name': 'schedule', 'github.event.schedule': '1 9 * * *',
@@ -536,10 +536,10 @@ class EntryTests(unittest.TestCase):
         for result in ('failure', 'cancelled', 'skipped'):
             values['needs.daily-plan.result'] = result
             values['needs.daily-extra-x86.result'] = result
-            self.assertTrue(condition('daily_test.yml', 'daily-summary', values))
-        self.assertIn('always()', job('daily_test.yml', 'daily-summary'))
-        self.assertIn('NEEDS_JSON: ${{ toJSON(needs) }}', job('daily_test.yml', 'daily-summary'))
-        self.assertIn('--expected-file', job('daily_test.yml', 'daily-summary'))
+            self.assertTrue(condition('nightly-ci.yml', 'daily-summary', values))
+        self.assertIn('always()', job('nightly-ci.yml', 'daily-summary'))
+        self.assertIn('NEEDS_JSON: ${{ toJSON(needs) }}', job('nightly-ci.yml', 'daily-summary'))
+        self.assertIn('--expected-file', job('nightly-ci.yml', 'daily-summary'))
 
     def test_gate_rejects_missing_failed_cancelled_and_unexpected_skip(self):
         good = {'build': {'result': 'success'}, 'tests': {'result': 'success'}, 'unused': {'result': 'skipped'}}
@@ -590,7 +590,7 @@ class EntryTests(unittest.TestCase):
         for locale in ('en', 'zh'):
             docs = (ROOT / f'docs/docs/{locale}/src/development/building.md').read_text()
             self.assertNotIn('build_performance.yml', docs)
-            self.assertIn('gh workflow run daily_test.yml --ref main -f profile=build-performance -f ref=', docs)
+            self.assertIn('gh workflow run nightly-ci.yml --ref main -f profile=build-performance -f ref=', docs)
 
     def test_runtime_benchmark_requires_trusted_main_context(self):
         for event in ('workflow_dispatch', 'push', 'pull_request', 'schedule'):

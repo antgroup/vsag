@@ -245,16 +245,16 @@ class PythonCITests(unittest.TestCase):
         for arch in ('x86', 'aarch64'):
             action = (ROOT / f'.github/actions/python-build-and-test-build-python-wheel-{arch}/action.yml').read_text()
             self.assertIn('uses: ./.github/actions/python-wheel-build', action)
-            nightly = job('daily_test.yml', f'full-python-test-python-{arch}')
+            nightly = job('nightly-ci.yml', f'full-python-test-python-{arch}')
             self.assertNotIn('concurrency:', nightly)
             self.assertIn('fail-fast: false', nightly)
             self.assertIn('matrix.key', nightly)
             self.assertIn('matrix.python', nightly)
-            self.assertIn(f'full-python-test-python-{arch}', job('daily_test.yml', 'daily-extra-plan'))
+            self.assertIn(f'full-python-test-python-{arch}', job('nightly-ci.yml', 'daily-extra-plan'))
         self.assertIn('uses: ./.github/actions/python-wheel-build', job('pr-ci-community.yml', 'build-python-x86'))
         self.assertIn('uses: ./.github/actions/python-wheel-build', job('pyvsag-testpypi.yml', 'build'))
-        self.assertIn('python_ci.lanes()', job('daily_test.yml', 'daily-plan'))
-        self.assertIn('--python-reports', job('daily_test.yml', 'daily-summary'))
+        self.assertIn('python_ci.lanes()', job('nightly-ci.yml', 'daily-plan'))
+        self.assertIn('--python-reports', job('nightly-ci.yml', 'daily-summary'))
         test = (ROOT / '.github/actions/python-wheel-test/action.yml').read_text()
         self.assertIn('source "$SOURCE_SHA"', test)
         self.assertIn('if-no-files-found: error', test)
@@ -263,8 +263,8 @@ class PythonCITests(unittest.TestCase):
     def test_nightly_macos_uses_verified_wheel_and_is_required_for_summary_and_extras(self):
         build_name = 'full-python-build-python-wheel-macos-arm64'
         test_name = 'full-python-test-python-macos-arm64'
-        build = job('daily_test.yml', build_name)
-        test = job('daily_test.yml', test_name)
+        build = job('nightly-ci.yml', build_name)
+        test = job('nightly-ci.yml', test_name)
         for entry in (build, test):
             self.assertIn('runs-on: macos-15', entry)
             self.assertIn('uses: ./.github/actions/daily-execution-window', entry)
@@ -281,8 +281,8 @@ class PythonCITests(unittest.TestCase):
         report_prefix = 'python-report-full-python-test-python-'
         self.assertIn('name: ' + report_prefix + 'macos-arm64-', test)
         self.assertIn('name: daily-results-full-python-test-python-macos-arm64-', test)
-        self.assertIn(test_name, job('daily_test.yml', 'daily-extra-plan'))
-        summary = job('daily_test.yml', 'daily-summary')
+        self.assertIn(test_name, job('nightly-ci.yml', 'daily-extra-plan'))
+        summary = job('nightly-ci.yml', 'daily-summary')
         self.assertIn('pattern: ' + report_prefix + '*', summary)
         for name in (build_name, test_name):
             self.assertIn(name, summary.split('needs: [', 1)[1].split(']', 1)[0])

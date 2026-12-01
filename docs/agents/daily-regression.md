@@ -8,9 +8,9 @@ The former weekday runtime Performance cron is removed; its manual profile remai
 available. Future performance regression on dedicated Team CI resources is separate
 work, not enabled here.
 
-The workflow filename `daily_test.yml`, helper names, `VSAG_DAILY_*` variables,
-`[daily]` test tags and artifact identifiers stay unchanged for compatibility.
-The Actions entry is **Nightly CI**, with one final **Nightly Summary**.
+**Nightly CI** is defined in `.github/workflows/nightly-ci.yml` and publishes
+one final **Nightly Summary**. Helper names, `VSAG_DAILY_*` variables,
+`[daily]` test tags, and artifact identifiers retain their existing names.
 The same run updates the README coverage badge after Summary when its Coverage
 job succeeds. Publication only runs for the upstream main regression schedule.
 GitHub may delay scheduled dispatch: 17:01–03:01 is the intended operating window,
