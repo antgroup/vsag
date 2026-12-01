@@ -641,7 +641,7 @@ Pyramid::run_parallel_insertions(
 FlattenInterfacePtr
 Pyramid::existing_route_build_codes() const {
     const bool use_precise = has_precise_reorder();
-    const auto codes = construction_codes();
+    auto codes = construction_codes();
     const auto& params = static_cast<const PyramidParameters&>(*create_param_ptr_);
     const auto& quantizer =
         (use_precise ? params.precise_codes_param : params.base_codes_param)->quantizer_parameter;
