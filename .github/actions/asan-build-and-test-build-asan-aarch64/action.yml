@@ -3,13 +3,11 @@ description: Shared build_asan_aarch64 execution; callers own runners and depend
 runs:
   using: composite
   steps:
-    - name: Load Cache
-      uses: hendrikmuhs/ccache-action@v1.2.25
+    - name: Restore compiler cache
+      id: compiler-cache
+      uses: ./.github/actions/setup-hosted-compiler-cache
       with:
-        job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1' && 'CCache Statistics' || '' }}
-        max-size: "2G"
-        save: ${{ github.event_name != 'pull_request' }}
-        key: build-aarch-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+        lane: arm64-asan
     - name: Make Asan
       shell: sh
       env:

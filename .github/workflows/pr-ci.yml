@@ -137,7 +137,12 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/check-selection-tests"
           "$RUNNER_TEMP/check-selection-tests/bin/pip" install --disable-pip-version-check -r scripts/ci/check-selection-requirements.txt
           "$RUNNER_TEMP/check-selection-tests/bin/python" -m unittest tests.scripts.test_simd_check_selection
-      - run: node --test tests/scripts/ci_runner_route.test.cjs tests/scripts/ci_team_slot.test.cjs
+      - name: Test routing and cache retention
+        run: >-
+          node --test
+          tests/scripts/ci_runner_route.test.cjs
+          tests/scripts/ci_team_slot.test.cjs
+          tests/scripts/hosted_cache_policy.test.cjs
       - name: Python packaging helper regressions (no native build)
         run: >-
           python3 -m unittest

@@ -445,13 +445,48 @@ class EntryTests(unittest.TestCase):
         ):
             with self.subTest(cron=cron, repo=repo, ref=ref):
                 values = {'github.event_name': 'schedule', 'github.event.schedule': cron,
-                          'github.ref': ref, 'github.repository': repo}
+                          'github.ref': ref, 'github.repository': repo,
+                          'github.workflow_ref': f'{repo}/.github/workflows/nightly-ci.yml@{ref}'}
                 # Evaluate routing with successful dependencies; dependency failures
                 # are separately checked below and by the final result reconciler.
                 values.update({f'needs.{name}.result': 'success' for name in names})
                 for name in names:
                     self.assertEqual(condition('nightly-ci.yml', name, values), name in selected, name)
                 self.assertEqual(expression(aggregate, values), '1' if selected == regression else '0')
+
+    def test_only_designated_hosted_compiler_cache_publishers_write(self):
+        prefix = '.github/actions/'
+        arm = (ROOT / prefix / 'asan-build-and-test-build-asan-aarch64/action.yml').read_text()
+        self.assertIn('lane: arm64-asan', arm)
+        self.assertNotIn('actions/cache/save', arm)
+        for source, lane in (
+            (job('nightly-ci.yml', 'daily_build_asan_aarch64'), 'arm64-asan'),
+            (job('nightly-ci.yml', 'daily_build_tsan'), 'x86-tsan-nightly'),
+            ((ROOT / prefix / 'tsan-build-and-test-build-tsan/action.yml').read_text(), 'x86-tsan-system'),
+            ((ROOT / prefix / 'asan-with-simd-option-build-asan-simd/action.yml').read_text(), 'x86-asan-simd-'),
+        ):
+            self.assertIn('lane: ' + lane, source)
+            self.assertEqual(source.count('uses: actions/cache/save@v5'), 1)
+            save = re.search(r'- name: Save weekly compiler cache\n +if: (.+)', source)[1]
+            save = save.replace('success()', "steps.build.outcome == 'success'")
+            nightly = lane in ('arm64-asan', 'x86-tsan-nightly')
+            workflow = 'nightly-ci.yml' if nightly else 'main-ci.yml'
+            trusted = {'github.event_name': 'schedule' if nightly else 'push',
+                       'github.event.schedule': '1 9 * * *',
+                       'github.workflow_ref': f'antgroup/vsag/.github/workflows/{workflow}@refs/heads/main',
+                       'steps.build.outcome': 'success', 'steps.compiler-cache.outputs.hit': 'false'}
+            self.assertTrue(expression(save, trusted), lane)
+            for key, value in (
+                ('github.event_name', 'workflow_dispatch'),
+                ('github.event_name', 'pull_request'),
+                ('github.workflow_ref', trusted['github.workflow_ref'].replace('refs/heads/main', 'refs/heads/1.1')),
+                ('github.workflow_ref', trusted['github.workflow_ref'].replace('antgroup/', 'fork/')),
+                ('steps.compiler-cache.outputs.hit', 'true'),
+                ('steps.build.outcome', 'failure'),
+            ):
+                self.assertFalse(expression(save, {**trusted, key: value}), (lane, key, value))
+            if nightly:
+                self.assertFalse(expression(save, {**trusted, 'github.event.schedule': '23 3 * * 1'}))
 
     def test_nightly_openblas_uses_its_own_cache_and_only_canonical_schedule_can_save(self):
         body = job('nightly-ci.yml', 'daily_build_asan_x86')
@@ -481,7 +516,7 @@ class EntryTests(unittest.TestCase):
         for event in ('workflow_dispatch', 'push'):
             for profile in ('', 'regression', 'performance', 'build-performance'):
                 with self.subTest(event=event, profile=profile):
-                    selected = (set(names) - benchmarks - {'publish-coverage-badge'}
+                    selected = (set(names) - benchmarks - {'publish-coverage-badge', 'prune-compiler-caches'}
                                 if profile in ('', 'regression') else benchmarks)
                     values = {'github.event_name': event, 'inputs.profile': profile,
                               'github.repository': 'antgroup/vsag', 'github.ref': 'refs/heads/main',
@@ -493,7 +528,7 @@ class EntryTests(unittest.TestCase):
         values.update({'github.event_name': 'workflow_dispatch', 'inputs.profile': 'regression',
                        'github.ref': 'refs/heads/validation'})
         for name in names:
-            self.assertEqual(condition('nightly-ci.yml', name, values), name not in benchmarks | {'publish-coverage-badge'}, name)
+            self.assertEqual(condition('nightly-ci.yml', name, values), name not in benchmarks | {'publish-coverage-badge', 'prune-compiler-caches'}, name)
 
     def test_weekly_nightly_passes_the_build_benchmark_profile(self):
         body = job('nightly-ci.yml', 'performance-benchmarks')
