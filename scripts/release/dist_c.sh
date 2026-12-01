@@ -57,8 +57,11 @@ image_name=vsag-builder-c
 
 docker build -t "$image_name" -f docker/Dockerfile.dist_cxx11_x86 .
 
+# OpenBLAS otherwise compiles kernels for the build machine's CPU and can SIGILL on older x86_64
+# hosts; pin GENERIC exactly as the x86 wheel does through CIBW_ENVIRONMENT.
 docker run -u "$CURRENT_UID:$CURRENT_GID" --rm -i -w /work -v "$(pwd):/work" \
        -e COMPILE_JOBS="$compile_jobs" -e TAG="$version" \
+       -e VSAG_OPENBLAS_TARGET=GENERIC \
        "${thirdparty_env_args[@]+"${thirdparty_env_args[@]}"}" "$image_name" \
        bash -s <<'CONTAINER'
 set -euo pipefail

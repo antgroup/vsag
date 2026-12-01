@@ -10,6 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / 'scripts/release/check_c_archive.sh'
+DIST_SCRIPT = ROOT / 'scripts/release/dist_c.sh'
 RELEASE_WORKFLOW = ROOT / '.github/workflows/release.yml'
 REAL_CLIENT = ROOT / 'tests/c_client/vsag_c_client.c'
 
@@ -62,9 +63,23 @@ def have_cc():
     return shutil.which(os.environ.get('CC', 'cc')) is not None
 
 
+def can_link_library(name):
+    """True when a plain C program can be linked against -l<name> on this machine."""
+    if not have_cc():
+        return False
+    with tempfile.TemporaryDirectory() as directory:
+        directory = Path(directory)
+        (directory / 'probe.c').write_text('int main(void) { return 0; }\n')
+        result = subprocess.run(
+            [os.environ.get('CC', 'cc'), str(directory / 'probe.c'),
+             '-Wl,--no-as-needed', f'-l{name}', '-o', str(directory / 'probe')],
+            capture_output=True, check=False)
+        return result.returncode == 0
+
+
 def build_stub_archive(directory, *, tag='v9.9.9', marker=None, broken_header=None,
                        extra_export=False, extra_declaration=False, link_libstdcpp=False,
-                       with_readme=True, nested_library=False):
+                       with_readme=True, nested_library=False, extra_link_args=()):
     """Builds a self-consistent fake archive and returns (archive, client source)."""
     directory = Path(directory)
     prefix = directory / 'vsag-c'
@@ -93,6 +108,7 @@ def build_stub_archive(directory, *, tag='v9.9.9', marker=None, broken_header=No
                str(libdir / 'libvsag_c.so'), str(source), f'-Wl,--version-script={script}']
     if link_libstdcpp:
         command += ['-Wl,--no-as-needed', '-lstdc++']
+    command += list(extra_link_args)
     subprocess.run(command, check=True, capture_output=True)
 
     client = directory / 'client.c'
@@ -110,6 +126,23 @@ def run_checker(archive, client, tag='v9.9.9', max_glibc='999', report=None):
     return subprocess.run(
         ['bash', str(CHECKER), str(archive), tag, str(report)],
         capture_output=True, text=True, env=environment, check=False)
+
+
+def docker_run_command(text):
+    """Joins the backslash continuations of the `docker run` command found in a script."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith('docker run'):
+            parts = []
+            while index < len(lines):
+                current = lines[index].rstrip()
+                continued = current.endswith('\\')
+                parts.append(current[:-1] if continued else current)
+                if not continued:
+                    break
+                index += 1
+            return ' '.join(parts)
+    return ''
 
 
 @unittest.skipUnless(have_cc(), 'a C compiler is required to build stub archives')
@@ -150,6 +183,32 @@ class CheckCArchiveTests(unittest.TestCase):
         result = run_checker(archive, client)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('libstdc++', result.stderr)
+
+    def test_absolute_rpath_is_rejected(self):
+        archive, client = build_stub_archive(
+            self.path, extra_link_args=['-Wl,-rpath,/opt/leak'])
+        result = run_checker(archive, client)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('build-machine path leaked into ELF RUNPATH/RPATH', result.stderr)
+
+    @unittest.skipUnless(can_link_library('z'),
+                         'libz is required to add an unlisted DT_NEEDED entry')
+    def test_unlisted_dynamic_dependency_is_rejected(self):
+        archive, client = build_stub_archive(
+            self.path, extra_link_args=['-Wl,--no-as-needed', '-lz'])
+        result = run_checker(archive, client)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not in the runtime allowlist', result.stderr)
+        self.assertIn('libz.so', result.stderr)
+
+    @unittest.skipUnless(can_link_library('gcc_s'),
+                         'libgcc_s is required to add a forbidden DT_NEEDED entry')
+    def test_forbidden_runtime_dependency_is_rejected(self):
+        archive, client = build_stub_archive(
+            self.path, extra_link_args=['-Wl,--no-as-needed', '-lgcc_s'])
+        result = run_checker(archive, client)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('must not depend on libgcc_s', result.stderr)
 
     def test_library_without_the_embedded_marker_is_rejected(self):
         archive, client = build_stub_archive(self.path, marker='VSAG_RELEASE_VERSION=v8.8.8')
@@ -213,6 +272,15 @@ class CheckCArchiveTests(unittest.TestCase):
              '-I', str(ROOT / 'include'), '-fsyntax-only', str(REAL_CLIENT)],
             capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class CArchiveBuildScriptTests(unittest.TestCase):
+    def test_archive_build_pins_the_generic_openblas_target(self):
+        # Unlike the x86 wheel, a plain docker run forwards no build environment, so OpenBLAS
+        # would compile kernels for the build CPU and SIGILL on older x86_64 hosts.
+        run_command = docker_run_command(DIST_SCRIPT.read_text())
+        self.assertTrue(run_command, 'dist_c.sh must build inside docker')
+        self.assertIn('-e VSAG_OPENBLAS_TARGET=GENERIC', run_command)
 
 
 class ReleaseCArchiveWorkflowTests(unittest.TestCase):
