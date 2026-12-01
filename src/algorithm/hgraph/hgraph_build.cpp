@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_build_utils.h"
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
@@ -574,10 +575,11 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
             materialize_storage();
         }
         if (this->support_duplicate_) {
-            entry_point_id_ = bottom_graph_->GetGroupId(entry_point_id_);
+            DuplicateGroupResolver resolver(bottom_graph_.get(), allocator_);
+            entry_point_id_ = resolver.Resolve(entry_point_id_);
             for (auto& route_graph_id : route_graph_ids) {
                 for (auto& id : route_graph_id) {
-                    id = bottom_graph_->GetGroupId(id);
+                    id = resolver.Resolve(id);
                 }
                 std::sort(route_graph_id.begin(), route_graph_id.end());
                 route_graph_id.erase(std::unique(route_graph_id.begin(), route_graph_id.end()),

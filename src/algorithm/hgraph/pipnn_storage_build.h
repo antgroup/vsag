@@ -24,6 +24,7 @@
 #include "common.h"
 #include "container_types.h"
 #include "datacell/code_slot_map.h"
+#include "datacell/duplicate_group_resolver.h"
 #include "datacell/graph_interface.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 
@@ -49,9 +50,10 @@ materialize_pipnn_storage(const Vector<InnerIdType>& inner_ids,
         int64_t row;
     };
     Vector<Representative> representatives(allocator);
+    DuplicateGroupResolver resolver(graph.get(), allocator);
     for (uint64_t i = 0; i < inner_ids.size(); ++i) {
         const auto id = inner_ids[i];
-        if (graph->GetGroupId(id) == id) {
+        if (resolver.Resolve(id) == id) {
             representatives.push_back({id, 0, valid_indices[i]});
         }
     }
@@ -108,7 +110,7 @@ materialize_pipnn_storage(const Vector<InnerIdType>& inner_ids,
         slot_map.PublishSlot(representative.inner_id, slot_map.AllocateSlot());
     }
     for (auto id : inner_ids) {
-        const auto group = graph->GetGroupId(id);
+        const auto group = resolver.Resolve(id);
         if (group != id) {
             slot_map.PublishSlot(id, slot_map.Resolve(group));
         }

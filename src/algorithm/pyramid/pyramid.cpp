@@ -31,6 +31,7 @@
 #include "analyzer/analyzer.h"
 #include "analyzer/pyramid_analyzer.h"
 #include "datacell/compressed_graph_datacell_parameter.h"
+#include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_build_utils.h"
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/flatten_interface.h"
@@ -949,8 +950,9 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 if (support_duplicate_) {
                     auto sampled_levels = route_levels;
                     std::fill(route_levels.begin(), route_levels.end(), -1);
+                    DuplicateGroupResolver resolver(root.graph_.get(), allocator_);
                     for (InnerIdType id = 0; id < data_num; ++id) {
-                        const auto representative = root.graph_->GetGroupId(id);
+                        const auto representative = resolver.Resolve(id);
                         route_levels[representative] =
                             std::max(route_levels[representative], sampled_levels[id]);
                     }

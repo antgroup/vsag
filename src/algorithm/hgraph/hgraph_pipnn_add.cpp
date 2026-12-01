@@ -6,6 +6,7 @@
 #include <array>
 #include <future>
 
+#include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_code_writer.h"
 #include "hgraph_fast_build.h"
 #include "pipnn_storage_build.h"
@@ -234,8 +235,9 @@ HGraph::PiPNNAdd::Add(HGraph& graph, const DatasetPtr& data) {
         context.need_temporary_sq8_build_data = graph.need_temporary_sq8_build_data_for_add();
         graph.prepare_graph_read_codes(data, context);
     }
+    DuplicateGroupResolver duplicate_resolver(graph.bottom_graph_.get(), graph.allocator_);
     for (const auto& row : batch.rows) {
-        if (row.level >= 0 && graph.bottom_graph_->GetGroupId(row.inner_id) == row.inner_id) {
+        if (row.level >= 0 && duplicate_resolver.Resolve(row.inner_id) == row.inner_id) {
             bool highest = row.level >= static_cast<int>(graph.route_graphs_.size());
             graph.ensure_route_graphs_for_level(row.level);
             InnerSearchParam param;
