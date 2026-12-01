@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
@@ -50,6 +51,11 @@ struct RaBitQFusedCodeView {
     const uint8_t* supplement_code{nullptr};
     uint32_t cluster_id{0};
     std::shared_ptr<ByteBuffer> owned_supplement{};
+
+    [[nodiscard]] bool
+    HasSupplement() const {
+        return supplement_code != nullptr;
+    }
 };
 
 /**
@@ -80,12 +86,24 @@ public:
     virtual void
     PrefetchFusedCodes(InnerIdType id, bool include_supplement) const = 0;
 
+    // Used for external storage only. Includes any retained records from failed updates.
+    virtual void
+    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const = 0;
+
+    [[nodiscard]] uint64_t
+    SupplementBatchSize(uint64_t count) const {
+        constexpr uint64_t max_batch_bytes = 256 * 1024;
+        return std::min(count, std::max<uint64_t>(1, max_batch_bytes / FusedSupplementCodeSize()));
+    }
+
     [[nodiscard]] virtual uint64_t
     FusedOneBitCodeSize() const = 0;
 
     [[nodiscard]] virtual uint64_t
     FusedSupplementCodeSize() const = 0;
 
+    // A filter view always exposes the hot code and cluster. With an external supplement
+    // it can omit the cold code. Full-distance evaluation requires a complete view.
     [[nodiscard]] virtual bool
     GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
         return GetFusedCodeView(id, view);

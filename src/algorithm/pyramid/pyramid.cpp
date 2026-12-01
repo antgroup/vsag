@@ -829,7 +829,12 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 // the whole [0, data_num) range: the public path API currently requires at
                 // least one path per element, but that caller-side invariant is not something
                 // this builder should depend on.
-                graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
+                if (graph == fused_root_) {
+                    // The fused slab and its external supplement grow together.
+                    graph->Resize(static_cast<InnerIdType>(data_num));
+                } else {
+                    graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
+                }
                 if (half_input) {
                     Vector<const uint16_t*> node_rows(allocator_);
                     node_rows.reserve(ids.size());
@@ -1502,10 +1507,8 @@ Pyramid::UpdateId(int64_t old_id, int64_t new_id) {
     }
     std::unique_lock storage_lock(resize_mutex_);
     std::scoped_lock label_lock(label_lookup_mutex_);
-    const auto [found, inner_id] = label_table_->TryGetIdByLabel(old_id, true);
-    CHECK_ARGUMENT(found, "old label does not exist");
-    label_table_->UpdateLabel(old_id, new_id);
-    fused_root_->SetLabel(inner_id, new_id);
+    label_table_->UpdateLabel(
+        old_id, new_id, [&](InnerIdType id) { fused_root_->SetLabel(id, new_id); });
     return true;
 }
 

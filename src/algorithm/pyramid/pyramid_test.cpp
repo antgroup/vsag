@@ -19,11 +19,14 @@
 #include <array>
 #include <atomic>
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <filesystem>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <random>
@@ -34,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/temp_dir.h"
 #include "datacell/sparse_graph_datacell.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/thread_pool/safe_thread_pool.h"
@@ -2993,6 +2997,7 @@ TEST_CASE("Pyramid fused split searches shared codes across root and path graphs
     common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
     common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
     common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
     auto config = vsag::JsonType::Parse(R"({
         "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
         "rabitq_fused_datacell":true,"rabitq_fused_layout":"external_supplement",
@@ -3041,7 +3046,7 @@ TEST_CASE("Pyramid fused split searches shared codes across root and path graphs
     auto stats = vsag::JsonType::Parse(index->GetStats());
     REQUIRE(stats["root_graphs"]["default"]["rabitq_fused_layout"].GetString() ==
             "external_supplement");
-    auto search = [&](const auto& ix, bool path) {
+    auto search = [&](const auto& ix, bool path, int parallelism = 1) {
         auto q = vsag::Dataset::Make()
                      ->NumElements(1)
                      ->Dim(dim)
@@ -3050,7 +3055,9 @@ TEST_CASE("Pyramid fused split searches shared codes across root and path graphs
         if (path) {
             q->Paths(&paths[count]);
         }
-        const auto result = ix->KnnSearch(q, 5, R"({"pyramid":{"ef_search":120}})", nullptr);
+        const auto params =
+            fmt::format(R"({{"pyramid":{{"ef_search":120,"parallelism":{}}}}})", parallelism);
+        const auto result = ix->KnnSearch(q, 5, params, nullptr);
         REQUIRE(result->GetDim() == 5);
         std::vector<std::pair<int64_t, float>> found;
         for (int i = 0; i < 5; ++i) {
@@ -3084,6 +3091,10 @@ TEST_CASE("Pyramid fused split searches shared codes across root and path graphs
     rows[0] = original;
 
     std::stringstream stream;
+    fixtures::TempDir dir("pyramid_fused_supplement");
+    const auto supplement_path = dir.GenerateRandomFile(false);
+    config["base_supplement_io_type"].SetString("async_io");
+    config["base_supplement_file_path"].SetString(supplement_path);
     auto restored = create();
     if (streaming) {
         index->SerializeStreaming(stream);
@@ -3097,6 +3108,24 @@ TEST_CASE("Pyramid fused split searches shared codes across root and path graphs
     restored->SetImmutable();
     CHECK(search(restored, false) == global);
     CHECK(search(restored, true) == scoped);
+    CHECK(search(restored, false, 2) == global);
+    CHECK(search(restored, true, 2) == scoped);
+    CHECK(std::filesystem::file_size(supplement_path) > 0);
+    const auto radius = global.back().second + 0.01F;
+    const auto range = [&](const auto& target) {
+        auto result =
+            target->RangeSearch(query, radius, R"({"pyramid":{"ef_search":192}})", nullptr);
+        std::map<int64_t, float> labels_in_range;
+        for (int64_t i = 0; i < result->GetDim(); ++i) {
+            REQUIRE(result->GetDistances()[i] <= radius);
+            labels_in_range.emplace(result->GetIds()[i], result->GetDistances()[i]);
+        }
+        REQUIRE(labels_in_range.count(9000) == 1);
+        return labels_in_range;
+    };
+    CHECK(range(restored) == range(index));
+    REQUIRE_THROWS_WITH(index->UpdateId(99999, 100000),
+                        Catch::Matchers::ContainsSubstring("old label 99999 does not exist"));
 
     config["rabitq_fused_datacell"].SetBool(false);
     REQUIRE_THROWS_AS(create(), vsag::VsagException);
@@ -3140,6 +3169,20 @@ TEST_CASE("Pyramid stores fused codes once across named roots and exports an emp
     const auto stats = vsag::JsonType::Parse(index->GetStats());
     REQUIRE(stats["root_graphs"]["category"].Contains("rabitq_fused_layout"));
     REQUIRE_FALSE(stats["root_graphs"]["site"].Contains("rabitq_fused_layout"));
+    for (bool streaming : {false, true}) {
+        std::stringstream snapshot;
+        auto loaded = std::make_shared<vsag::Pyramid>(param, common);
+        if (streaming) {
+            index->SerializeStreaming(snapshot);
+            loaded->DeserializeStreaming(snapshot);
+        } else {
+            vsag::IOStreamWriter output(snapshot);
+            index->Serialize(output);
+            vsag::IOStreamReader input(snapshot);
+            loaded->Deserialize(input);
+        }
+        REQUIRE(loaded->GetNumElements() == n);
+    }
     auto empty = index->ExportModel(common);
     REQUIRE(empty->GetNumElements() == 0);
     std::stringstream model;
@@ -3164,4 +3207,31 @@ TEST_CASE("Pyramid stores fused codes once across named roots and exports an emp
             REQUIRE(result->GetIds()[0] == labels[0]);
         }
     }
+
+    // Import the cold NSW graph so every root row goes through cached refinement.
+    auto nsw = config;
+    nsw["graph_type"].SetString("nsw");
+    nsw["fast_encode_rabitq"].SetBool(true);
+    const auto nsw_param = vsag::Pyramid::CheckAndMappingExternalParam(nsw, common);
+    std::vector<std::string> sources(n);
+    std::transform(labels.begin(), labels.end(), sources.begin(), [](int64_t id) {
+        return std::to_string(id);
+    });
+    data->SourceID(sources.data());
+    auto cold = std::make_shared<vsag::Pyramid>(nsw_param, common);
+    REQUIRE(cold->Build(data).empty());
+    std::stringstream cache;
+    cold->ExportCache(cache);
+    auto warm = std::make_shared<vsag::Pyramid>(nsw_param, common);
+    warm->ImportCache(cache);
+    REQUIRE(warm->Build(data).empty());
+    const auto warm_stats = vsag::JsonType::Parse(warm->GetStats());
+    REQUIRE(warm_stats["build_cache_hit_rate"].GetFloat() == 1.0F);
+    REQUIRE(warm_stats["build_cache_restored_edges"].GetUint64() > 0);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(dim)->Float32Vectors(rows.data())->Owner(false);
+    const auto result = warm->KnnSearch(
+        query, 1, R"({"pyramid":{"ef_search":80,"hierarchies":["category"]}})", nullptr);
+    REQUIRE(result->GetDim() == 1);
+    CHECK(result->GetIds()[0] == labels[0]);
 }

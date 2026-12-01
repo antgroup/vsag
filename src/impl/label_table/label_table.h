@@ -185,7 +185,9 @@ public:
     }
 
     void
-    UpdateLabel(LabelType old_label, LabelType new_label) {
+    UpdateLabel(LabelType old_label,
+                LabelType new_label,
+                const std::function<void(InnerIdType)>& on_relabel = {}) {
         // A search can pin the deleted-ID view while invoking a user filter callback. For an
         // ordinary relabel into an absent destination, no deletion state changes or reads are
         // needed: acquire storage only so callback UpdateId does not self-deadlock on the view.
@@ -195,7 +197,7 @@ public:
                 use_reverse_map_ ? get_id_by_label_with_reverse_map(new_label) != INVALID_ID
                                  : get_id_by_label_with_label_table(new_label) != INVALID_ID;
             if (not destination_present) {
-                UpdateLabelStorageLocked(old_label, new_label);
+                UpdateLabelStorageLocked(old_label, new_label, on_relabel);
                 return;
             }
         }
@@ -208,7 +210,7 @@ public:
                 throw VsagException(ErrorType::INTERNAL_ERROR,
                                     fmt::format("new label {} has been in Index", new_label));
             }
-            UpdateLabelStorageLocked(old_label, new_label);
+            UpdateLabelStorageLocked(old_label, new_label, on_relabel);
             return;
         }
         std::scoped_lock dlock(delete_ids_mutex_);
@@ -217,19 +219,25 @@ public:
             throw VsagException(ErrorType::INTERNAL_ERROR,
                                 fmt::format("new label {} has been in Index", new_label));
         }
-        UpdateLabelStorageLocked(old_label, new_label);
+        UpdateLabelStorageLocked(old_label, new_label, on_relabel);
     }
 
     // Both callers hold storage_mutex_. The caller has already checked that the new label
     // is not occupied; ordinary non-padding relabels do not mutate deletion state.
     void
-    UpdateLabelStorageLocked(LabelType old_label, LabelType new_label) {
+    UpdateLabelStorageLocked(LabelType old_label,
+                             LabelType new_label,
+                             const std::function<void(InnerIdType)>& on_relabel) {
         // 2. update label_table_
         // Important: there may be multiple occurrences of old_label, so we need to update every one
+        const auto count = static_cast<uint64_t>(total_count_.load(std::memory_order_relaxed));
         bool found = false;
         for (size_t i = 0; i < label_table_.size(); ++i) {
             if (label_table_[i] == old_label) {
                 label_table_[i] = new_label;
+                if (on_relabel && i < count) {
+                    on_relabel(static_cast<InnerIdType>(i));
+                }
                 if (old_label == -1 || new_label == -1) {
                     // Only the padding call path can enter here; it holds delete_ids_mutex_
                     // exclusively. Ordinary relabels never touch deletion bookkeeping.
