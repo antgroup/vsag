@@ -17,6 +17,7 @@
 // serializes the index through host memory, deserializes it into a fresh index and searches
 // again. It must compile with: cc -std=c11 -Wall -Wextra -Werror -pedantic.
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,9 +160,9 @@ check_top1(const vsag_index_t* index, const float* queries, const int64_t* expec
                     (int)ids[query * TOP_K], (int)expected[query]);
             return -1;
         }
-        if (distance > 1e-5F) {
-            fprintf(stderr, "error: query %d returned distance %f, expected 0\n", (int)query,
-                    (double)distance);
+        if (!(isfinite(distance) && fabs(distance) <= 1e-5)) {
+            fprintf(stderr, "error: query %d returned distance %f, expected a finite 0\n",
+                    (int)query, (double)distance);
             return -1;
         }
     }

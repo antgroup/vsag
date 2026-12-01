@@ -276,12 +276,14 @@ cc -std=c11 -I<prefix>/include client.c -L<prefix>/lib -lvsag_c
 ```
 
 `bash scripts/release/check_c_archive.sh <archive> <tag>` 不需要构建目录即可校验产物：检查目录结构，
-所有必需的 glibc 符号版本不超过 `VSAG_MAX_GLIBC`（默认 `2.28`），所有导出的动态符号以 `vsag_`
-开头且随包头文件声明的每个函数都已导出，`DT_NEEDED` 位于运行时白名单内（不允许 `libstdc++`、
-`libgcc_s`、`libgfortran`、`libaio`、`liburing`），没有泄漏绝对 `RPATH`/`RUNPATH`，并且库中嵌入了
-发布标签。随后它把 `tests/c_client/vsag_c_client.c` 当作纯 C 客户端编译、不带 `-lstdc++` 链接，并用
-包中的库运行。`Release` 工作流在 AlmaLinux 8（glibc 2.28）容器中运行该校验，因此产物在支持的最老
-glibc 上得到验证。该 C 产物当前由工作流构建并校验，但尚未发布。
+所有必需的 glibc 符号版本不超过 `VSAG_MAX_GLIBC`（默认 `2.28`），随包的每个头文件都能针对包内
+`include/` 目录正常完成预处理（编译失败即校验失败），所有导出的动态符号以 `vsag_` 开头且这些头文件
+声明的每个函数都已导出，`DT_NEEDED` 位于运行时白名单内（不允许 `libstdc++`、`libgcc_s`、`libgfortran`、
+`libaio`、`liburing`），没有泄漏绝对 `RPATH`/`RUNPATH`，并且库中包含完整的、以 NUL 结尾的标记串
+`VSAG_RELEASE_VERSION=<tag>`。该行必须整行匹配，因此 `v1.2.30` 或 `v1.2.3-dirty` 无法满足 `v1.2.3`
+的产物。随后它把 `tests/c_client/vsag_c_client.c` 当作纯 C 客户端编译（`-std=c11`，不带 `-lstdc++`，
+并链接 `-lm`），并用包中的库运行。`Release` 工作流在 AlmaLinux 8（glibc 2.28）容器中运行该校验，因此
+产物在支持的最老 glibc 上得到验证。该 C 产物当前由工作流构建并校验，但尚未发布。
 
 ### Datacell 编译并行度
 

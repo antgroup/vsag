@@ -268,12 +268,15 @@ cc -std=c11 -I<prefix>/include client.c -L<prefix>/lib -lvsag_c
 
 `bash scripts/release/check_c_archive.sh <archive> <tag>` validates an archive without a
 build tree. It checks the layout, that every required glibc symbol version is at most
-`VSAG_MAX_GLIBC` (default `2.28`), that every exported dynamic symbol starts with `vsag_`
-and that every function declared by the shipped headers is exported, that `DT_NEEDED`
-stays within the runtime allowlist (no `libstdc++`, `libgcc_s`, `libgfortran`, `libaio` or
-`liburing`), that no absolute `RPATH`/`RUNPATH` leaked, and that the library embeds the
-release tag. It then compiles `tests/c_client/vsag_c_client.c` as a pure C client, links it
-without `-lstdc++` and runs it against the packaged library. The `Release` workflow runs
+`VSAG_MAX_GLIBC` (default `2.28`), that every shipped header preprocesses cleanly against the
+packaged `include/` directory (a compiler failure fails the check), that every exported dynamic
+symbol starts with `vsag_` and that every function declared by those headers is exported, that
+`DT_NEEDED` stays within the runtime allowlist (no `libstdc++`, `libgcc_s`, `libgfortran`,
+`libaio` or `liburing`), that no absolute `RPATH`/`RUNPATH` leaked, and that the library
+contains the exact NUL-terminated marker string `VSAG_RELEASE_VERSION=<tag>`. That line must
+match in full, so `v1.2.30` or `v1.2.3-dirty` never satisfies a `v1.2.3` archive. It then
+compiles `tests/c_client/vsag_c_client.c` against the packaged headers and library as a pure C
+client (`-std=c11`, no `-lstdc++`, linked with `-lm`), and runs it. The `Release` workflow runs
 that verifier in an AlmaLinux 8 (glibc 2.28) container, so the archive is proven on its
 oldest supported glibc. The C archive is built and verified by the workflow but not
 published yet.

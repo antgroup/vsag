@@ -97,15 +97,23 @@ for symbol in "${exported[@]}"; do
     exported_set[$symbol]=1
 done
 
-# Every function declared by a shipped header must be exported: preprocess first so comments
-# and macros cannot be mistaken for declarations.
+# Every function declared by a shipped header must be exported. Each header is preprocessed into a
+# temp file first: a process substitution would hide a compiler failure from `set -e`, so the exit
+# status is checked explicitly before the declarations are parsed.
 declare -A declared=()
+preprocessed=$work/preprocessed.h
+preprocess_error=$work/preprocessed.err
 for header in "$prefix"/include/vsag/*.h; do
+    if ! "$cc" -E -P -w -x c -I"$prefix/include" "$header" \
+        >"$preprocessed" 2>"$preprocess_error"; then
+        echo "::error::failed to preprocess shipped header '${header#"$prefix"/}':" \
+            "$(tr '\n' ' ' <"$preprocess_error")" >&2
+        exit 1
+    fi
     while IFS= read -r function; do
         declared[$function]=1
-    done < <("$cc" -E -P -w -x c -I"$prefix/include" "$header" |
-        grep -oE '\bvsag_[A-Za-z0-9_]+[[:space:]]*\(' | sed 's/[[:space:](]//g' |
-        LC_ALL=C sort -u)
+    done < <(grep -oE '\bvsag_[A-Za-z0-9_]+[[:space:]]*\(' "$preprocessed" |
+        sed 's/[[:space:](]//g' | LC_ALL=C sort -u)
 done
 [[ ${#declared[@]} -gt 0 ]] || fail "shipped headers declare no vsag_* functions"
 missing=()
@@ -119,16 +127,18 @@ if [[ ${#missing[@]} -gt 0 ]]; then
     exit 1
 fi
 
-# The embedded version proves the archive was built from the pinned source tree: an optimizing
-# build turns short literals into immediates, so src/vsag.cpp keeps a used kVersionMarker in
-# .rodata for exactly this check.
-if ! grep -aqF -- "$tag" "$library"; then
+# The embedded marker proves the archive was built from the pinned source tree: an optimizing
+# build materializes a short literal such as "v1.2.3" as an immediate instead of .rodata, so
+# src/vsag.cpp emits kVersionMarker as the delimited string "VSAG_RELEASE_VERSION=<version>".
+# Match the whole line: a substring test would accept v1.2.3-dirty or v1.2.30 for v1.2.3.
+strings -a "$library" >"$work/library-strings.txt"
+if ! grep -Fxq -- "VSAG_RELEASE_VERSION=$tag" "$work/library-strings.txt"; then
     fail "libvsag_c.so does not embed the release version '$tag'"
 fi
 
 # A pure C client: no C++ includes, no -lstdc++.
 "$cc" -std=c11 -Wall -Wextra -Werror -pedantic -I"$prefix/include" \
-    "$client_source" -L"$prefix/lib" -Wl,-rpath-link,"$prefix/lib" -lvsag_c \
+    "$client_source" -L"$prefix/lib" -Wl,-rpath-link,"$prefix/lib" -lvsag_c -lm \
     -o "$work/client/vsag_c_client"
 
 ldd "$library" > "$report_dir/dependencies.txt"

@@ -16,7 +16,7 @@ REAL_CLIENT = ROOT / 'tests/c_client/vsag_c_client.c'
 STUB_HEADER = """\
 #pragma once
 #include <stdint.h>
-uint32_t vsag_stub_version(void);
+{preamble}uint32_t vsag_stub_version(void);
 void vsag_stub_reset(void);
 {extra}
 """
@@ -29,18 +29,18 @@ STUB_EVAL_HEADER = """\
 STUB_LIBRARY = """\
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
-static const char vsag_stub_tag[] = "{tag}";
+static const char vsag_stub_marker[] = "{marker}";
 
 uint32_t vsag_stub_version(void)
 {{
-    return (uint32_t)strlen(vsag_stub_tag);
+    return (uint32_t)(sizeof(vsag_stub_marker) - 1U);
 }}
 
 void vsag_stub_reset(void)
 {{
-    printf("%s\\n", vsag_stub_tag);
+    /* Touch libc so the stub library carries a DT_NEEDED entry, like the real one. */
+    (void)printf("%s", vsag_stub_marker);
 }}
 
 {extra}
@@ -51,7 +51,7 @@ STUB_CLIENT = """\
 
 int main(void)
 {{
-    return vsag_stub_version() == 6 ? 0 : 1;
+    return vsag_stub_version() > 0U ? 0 : 1;
 }}
 """
 
@@ -62,9 +62,9 @@ def have_cc():
     return shutil.which(os.environ.get('CC', 'cc')) is not None
 
 
-def build_stub_archive(directory, *, tag='v9.9.9', embedded_tag=None, extra_export=False,
-                       extra_declaration=False, link_libstdcpp=False, with_readme=True,
-                       nested_library=False):
+def build_stub_archive(directory, *, tag='v9.9.9', marker=None, broken_header=None,
+                       extra_export=False, extra_declaration=False, link_libstdcpp=False,
+                       with_readme=True, nested_library=False):
     """Builds a self-consistent fake archive and returns (archive, client source)."""
     directory = Path(directory)
     prefix = directory / 'vsag-c'
@@ -72,15 +72,21 @@ def build_stub_archive(directory, *, tag='v9.9.9', embedded_tag=None, extra_expo
     libdir = prefix / 'lib' if not nested_library else prefix / 'lib64'
     libdir.mkdir(parents=True)
 
+    broken_include = '#include "does_not_exist.h"\n'
+    preamble = broken_include if broken_header == 'vsag_c_api.h' else ''
     extra_header = 'void vsag_stub_missing(void);\n' if extra_declaration else ''
-    (prefix / 'include/vsag/vsag_c_api.h').write_text(STUB_HEADER.format(extra=extra_header))
-    (prefix / 'include/vsag/vsag_eval_c_api.h').write_text(STUB_EVAL_HEADER)
+    (prefix / 'include/vsag/vsag_c_api.h').write_text(
+        STUB_HEADER.format(preamble=preamble, extra=extra_header))
+    eval_prefix = broken_include if broken_header == 'vsag_eval_c_api.h' else ''
+    (prefix / 'include/vsag/vsag_eval_c_api.h').write_text(eval_prefix + STUB_EVAL_HEADER)
     if with_readme:
         (prefix / 'README.txt').write_text('stub archive\n')
 
     extra_library = 'void not_a_vsag_symbol(void) {}\n' if extra_export else ''
+    if marker is None:
+        marker = f'VSAG_RELEASE_VERSION={tag}'
     source = directory / 'stub.c'
-    source.write_text(STUB_LIBRARY.format(tag=embedded_tag or tag, extra=extra_library))
+    source.write_text(STUB_LIBRARY.format(marker=marker, extra=extra_library))
     script = directory / 'stub.map'
     script.write_text(VERSION_SCRIPT)
     command = [os.environ.get('CC', 'cc'), '-shared', '-fPIC', '-o',
@@ -145,11 +151,42 @@ class CheckCArchiveTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('libstdc++', result.stderr)
 
-    def test_library_without_the_embedded_tag_is_rejected(self):
-        archive, client = build_stub_archive(self.path, tag='v9.9.9', embedded_tag='v8.8.8')
+    def test_library_without_the_embedded_marker_is_rejected(self):
+        archive, client = build_stub_archive(self.path, marker='VSAG_RELEASE_VERSION=v8.8.8')
         result = run_checker(archive, client, tag='v9.9.9')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('does not embed the release version', result.stderr)
+
+    def test_superset_version_markers_are_rejected(self):
+        # A substring match would accept both of these for v9.9.9.
+        for marker in ('VSAG_RELEASE_VERSION=v9.9.90', 'VSAG_RELEASE_VERSION=v9.9.9-dirty'):
+            with self.subTest(marker=marker):
+                directory = self.path / marker.replace('=', '-')
+                directory.mkdir()
+                archive, client = build_stub_archive(directory, marker=marker)
+                result = run_checker(archive, client, tag='v9.9.9')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('does not embed the release version', result.stderr)
+
+    def test_unprefixed_version_string_is_rejected(self):
+        archive, client = build_stub_archive(self.path, marker='v9.9.9')
+        result = run_checker(archive, client, tag='v9.9.9')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('does not embed the release version', result.stderr)
+
+    def test_broken_shipped_header_fails_the_check(self):
+        # Only one header is broken; the other still declares functions, so a preprocessor failure
+        # swallowed by a process substitution would let the check pass.
+        for header in ('vsag_c_api.h', 'vsag_eval_c_api.h'):
+            with self.subTest(header=header):
+                directory = self.path / header
+                directory.mkdir()
+                archive, client = build_stub_archive(directory, broken_header=header)
+                result = run_checker(archive, client)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('::error::', result.stderr)
+                self.assertIn(header, result.stderr)
+                self.assertIn('does_not_exist.h', result.stderr)
 
     def test_wrong_layout_is_rejected(self):
         archive, client = build_stub_archive(self.path, with_readme=False)
