@@ -683,7 +683,8 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(pins['permissions'], {'contents': 'read'})
         self.assertEqual(pins['outputs'], {key: '${{ steps.candidate.outputs.%s }}' % key
                                            for key in ('version', 'tag', 'sha')})
-        role, validate = pins['steps'][0], pins['steps'][-1]
+        role = pins['steps'][0]
+        validate = next(step for step in pins['steps'] if step.get('id') == 'candidate')
         self.assertIn('collaborators/', role['run'])
         self.assertIn('/permission', role['run'])
         self.assertIn('github.actor', role['env']['ACTOR'])
