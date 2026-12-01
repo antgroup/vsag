@@ -105,18 +105,24 @@ jobs:
       - name: Require release tooling in the candidate
         env:
           SOURCE_SHA: ${{ steps.candidate.outputs.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
 
           # Release jobs run helpers from the pinned checkout, so the candidate must already contain
-          # every release helper of this workflow revision. Older commits are not releasable here.
+          # every release helper of the executing workflow revision. Older commits are not releasable.
+          helpers="$(git ls-tree -r --name-only "$WORKFLOW_SHA" -- scripts/release)"
+          if [ -z "$helpers" ]; then
+            echo "::error::Workflow revision $WORKFLOW_SHA has no scripts/release helpers."
+            exit 1
+          fi
           missing=0
           while IFS= read -r path; do
             if ! git cat-file -e "$SOURCE_SHA:$path" 2>/dev/null; then
               echo "::error::Candidate $SOURCE_SHA lacks $path; choose a newer source_sha."
               missing=1
             fi
-          done < <(git ls-tree -r --name-only HEAD -- scripts/release)
+          done <<< "$helpers"
           exit "$missing"
 
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
