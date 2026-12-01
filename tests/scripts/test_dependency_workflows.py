@@ -62,7 +62,7 @@ class DependencyWorkflowTest(unittest.TestCase):
 
     def test_daily_x86_build_explicitly_disables_system_openblas(self) -> None:
         daily_x86 = job_text(
-            ROOT / ".github/workflows/daily_test.yml", "daily_build_asan_x86"
+            ROOT / ".github/workflows/nightly-ci.yml", "daily_build_asan_x86"
         )
 
         self.assertIn("-DVSAG_USE_SYSTEM_OPENBLAS=OFF", daily_x86)
@@ -711,7 +711,7 @@ class DatacellCompileJobsTest(unittest.TestCase):
         )
         for name in files:
             self.assertIn("COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1", (ROOT / name).read_text())
-        daily = job_text(ROOT / ".github/workflows/daily_test.yml", "daily_build_asan_aarch64")
+        daily = job_text(ROOT / ".github/workflows/nightly-ci.yml", "daily_build_asan_aarch64")
         self.assertIn("COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1", daily)
         community = job_text(ROOT / ".github/workflows/pr-ci-community.yml", "build-asan-macos-arm64")
         self.assertIn("COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1", community)
