@@ -501,6 +501,23 @@ uses it would suppress that branch's checks. Keep historical run records unless
 separate deletion is explicitly requested. A smaller workflow directory does not
 by itself remove historical entries from the Actions sidebar.
 
+### Linux hosted compiler cache generations
+
+Branch CI and Nightly share the AArch64 ASan compiler cache. The scheduled
+upstream Nightly regression publishes ARM ASan and Nightly TSan. Upstream
+`main` pushes publish the system-OpenBLAS TSan and Branch SIMD caches.
+PRs, manual runs, and forks only restore these caches. Nightly TSan and Branch
+TSan use different build environments. The three Branch SIMD flags have separate
+keys. Nightly SIMD continues to use a per-job cache.
+
+Managed keys are `vsag-ccache-v2-<lane>-<configuration>-<UTC ISO week>`. A
+configuration fingerprints the build inputs, OS and compiler. A successful
+designated build saves only on an exact-key miss. Restore may seed a new week
+from the same configuration. ARM ASan also accepts the previous compatible key
+prefix during migration. The scheduled upstream Nightly prunes the managed
+`main` snapshots to two per lane and 8 GiB total after the publisher jobs.
+Legacy snapshots age out under GitHub's existing retention policy.
+
 ### Performance profile source and concurrency
 
 The Nightly CI `performance` profile runs only in the canonical repository's main

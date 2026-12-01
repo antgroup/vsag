@@ -181,13 +181,11 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
-      - name: Load Cache
-        uses: hendrikmuhs/ccache-action@v1.2.25
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/setup-hosted-compiler-cache
         with:
-          job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1' && 'CCache Statistics' || '' }}
-          max-size: "2G"
-          save: false
-          key: build-aarch-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+          lane: arm64-asan
       - name: Download frozen Nightly plan
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -199,10 +197,17 @@ jobs:
       - name: Make Asan
         timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}
         env:
-          # Match the Branch CI producer because ccache hashes the compiler locale.
+          # Match the Branch CI consumer because ccache hashes the compiler locale.
           LC_CTYPE: C.UTF-8
           CMAKE_GENERATOR: Ninja
         run: make asan COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1 VSAG_ENABLE_EXAMPLES=ON
+      - name: Save weekly compiler cache
+        if: ${{ success() && steps.compiler-cache.outputs.hit != 'true' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Clean
         run: find ./build -type f -name "*.o" -exec rm -f {} +
       - name: Save Test
@@ -555,13 +560,11 @@ jobs:
         with:
           fetch-depth: '0'
           ref: ${{ github.sha }}
-      - name: Load Cache
-        uses: hendrikmuhs/ccache-action@v1.2.25
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/setup-hosted-compiler-cache
         with:
-          job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1' && 'CCache Statistics' || '' }}
-          max-size: "2G"
-          save: false
-          key: build-tsan-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+          lane: x86-tsan-nightly
       - name: Download frozen Nightly plan
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -575,6 +578,13 @@ jobs:
         env:
           VSAG_OPENBLAS_TARGET: GENERIC
         run: export CMAKE_GENERATOR="Ninja"; make tsan COMPILE_JOBS=3
+      - name: Save weekly compiler cache
+        if: ${{ success() && steps.compiler-cache.outputs.hit != 'true' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Clean
         run: find ./build -type f -name "*.o" -exec rm -f {} +
       - name: Save Test
@@ -1584,6 +1594,29 @@ jobs:
             daily-job-metrics.json
           retention-days: 30
           if-no-files-found: error
+
+  prune-compiler-caches:
+    name: Retain hosted compiler cache generations
+    needs: [daily-plan, daily_build_asan_aarch64, daily_build_tsan]
+    if: ${{ always() && !cancelled() && needs.daily-plan.result == 'success' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    concurrency:
+      group: prune-hosted-compiler-caches
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const { prune } = require('./scripts/ci/hosted_cache_policy.cjs');
+            await prune(github, core, context);
 
   publish-coverage-badge:
     name: Publish Nightly C++ line coverage badge
