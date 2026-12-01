@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <set>
 #include <string>
 #include <tuple>
@@ -45,6 +46,7 @@
 #include "inner_string_params.h"
 #include "ivf.h"  // IWYU pragma: keep
 #include "ivf_input.h"
+#include "ivf_nearest_partition.h"
 #include "query_context.h"
 #include "simd/normalize.h"
 #include "utils/search_threshold.h"
@@ -505,11 +507,65 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
                                  ReasoningContext* reasoning_ctx) const {
     auto* profile = request.profile_.get();
     const auto* query_data = query->GetFloat32Vectors();
+    auto is_timed_out = [&]() {
+        if (param.time_cost == nullptr or not param.time_cost->CheckOvertime()) {
+            return false;
+        }
+        if (ctx.stats != nullptr) {
+            ctx.stats->is_timeout.store(true, std::memory_order_relaxed);
+        }
+        return true;
+    };
     Vector<BucketIdType> candidate_buckets(allocator_);
     if (not param.bucket_ids.empty()) {
         candidate_buckets.reserve(param.bucket_ids.size());
         for (auto id : param.bucket_ids) {
             candidate_buckets.push_back(static_cast<BucketIdType>(id));
+        }
+    } else if (const auto* nearest =
+                   dynamic_cast<const IVFNearestPartition*>(partition_strategy_.get());
+               nearest != nullptr && not nearest->GetMedoidLabels().empty()) {
+        const auto& labels = nearest->GetMedoidLabels();
+        const auto limit = static_cast<uint64_t>(std::max(0, param.scan_bucket_size));
+        if (limit > 0) {
+            using RouteKey = std::pair<float, BucketIdType>;
+            auto* alloc = select_query_allocator(ctx.alloc, allocator_);
+            Vector<RouteKey> storage(alloc);
+            storage.reserve(limit);
+            std::priority_queue<RouteKey, Vector<RouteKey>, std::less<>> best(std::less<>{},
+                                                                              std::move(storage));
+            const auto capacity = std::min<uint64_t>(request.distance_batch_size_, labels.size());
+            Vector<float> scores(capacity, alloc);
+            uint64_t first = 0;
+            while (first < labels.size() && not is_timed_out()) {
+                const auto count = std::min<uint64_t>(capacity, labels.size() - first);
+                request.distance_batch_func_(labels.data() + first, count, scores.data());
+                if (ctx.stats != nullptr) {
+                    ctx.stats->AddDistance(SearchStatistics::DistancePhase::ROUTING,
+                                           DistanceEvaluationBackend::UNKNOWN,
+                                           count);
+                }
+                for (uint64_t i = 0; i < count; ++i) {
+                    CHECK_ARGUMENT(std::isfinite(scores[i]),
+                                   "custom query distance callback must return finite scores");
+                    RouteKey key{scores[i], static_cast<BucketIdType>(first + i)};
+                    if (best.size() < limit) {
+                        best.push(key);
+                    } else if (key < best.top()) {
+                        best.pop();
+                        best.push(key);
+                    }
+                }
+                first += count;
+            }
+            if (first == labels.size() && not is_timed_out()) {
+                candidate_buckets.resize(best.size());
+                for (auto& bucket : candidate_buckets) {
+                    bucket = best.top().second;
+                    best.pop();
+                }
+                std::reverse(candidate_buckets.begin(), candidate_buckets.end());
+            }
         }
     } else {
         candidate_buckets = partition_strategy_->ClassifyDatasForSearch(query_data, 1, param, &ctx);
@@ -530,15 +586,6 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
     const auto topk_u = static_cast<uint64_t>(topk);
     const uint64_t batch_capacity = std::min<uint64_t>(
         request.distance_batch_size_, std::max<uint64_t>(1, this->GetNumElements()));
-    auto is_timed_out = [&]() {
-        if (param.time_cost == nullptr or not param.time_cost->CheckOvertime()) {
-            return false;
-        }
-        if (ctx.stats != nullptr) {
-            ctx.stats->is_timeout.store(true, std::memory_order_relaxed);
-        }
-        return true;
-    };
     const auto search_thread_count =
         this->thread_pool_ == nullptr ? 1 : param.parallel_search_thread_count;
     std::vector<DistHeapPtr> heaps(search_thread_count);

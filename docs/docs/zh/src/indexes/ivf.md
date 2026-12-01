@@ -73,7 +73,7 @@ auto result = index->KnnSearch(
 | `buckets_count` | int | `10` | 倒排列表数量（`ivf` 策略下生效） |
 | `first_order_buckets_count` | int | `10` | 第一级桶数（`gno_imi` 策略下生效） |
 | `second_order_buckets_count` | int | `10` | 第二级桶数（`gno_imi` 策略下生效） |
-| `ivf_train_type` | string | `"kmeans"` | 中心训练方式：`kmeans`、`e_means`（mini-batch EMA 聚类，[arXiv:2611.09501](https://arxiv.org/abs/2611.09501)，仅 `partition_strategy_type: "ivf"` 支持）或 `random` |
+| `ivf_train_type` | string | `"kmeans"` | 中心训练方式：`kmeans`、`e_means`（mini-batch EMA 聚类，[arXiv:2611.09501](https://arxiv.org/abs/2611.09501)，仅 `partition_strategy_type: "ivf"` 支持）、`kmedoids`（真实文档作为中心，仅支持 FP32 和 `partition_strategy_type: "ivf"`）或 `random` |
 | `e_means_epochs` | int | `3` | 训练采样的遍历轮数（`ivf_train_type: "e_means"` 时生效）。 |
 | `kmeans_iter_count` | int | `25`（`ivf`）、`30`（`gno_imi`） | KMeans 质心训练的迭代次数（`ivf_train_type: "kmeans"` 时生效）。越大桶划分质量越好，构建越慢。 |
 | `enable_gpu_build` | bool | `false` | 构建时使用 CUDA 后端（`ivf` 策略下生效），参见 [GPU 加速构建](#gpu-加速构建) |
@@ -114,6 +114,8 @@ auto result = index->KnnSearch(
 | `base_supplement_io_type` | string | 未设置 | RaBitQ split 补充码可选的 IO 后端 |
 | `base_supplement_file_path` | string | 自动派生 | 磁盘型 RaBitQ 补充码可选的文件路径 |
 | `precise_io_type` | string | `"block_memory_io"` | 精排向量的存储后端（`memory_io`、`block_memory_io`、`mmap_io`、`buffer_io`、`async_io`、`uring_io`、`reader_io`） |
+
+设为 `ivf_train_type: "kmedoids"` 时，单查询 KNN 若提供 `distance_batch_func_`，会按 `distance_batch_size_` 分批对所有 medoid 文档 ID 打分，选出分数最低的 `scan_buckets_count` 个桶（同分按桶号排序），再用同一回调给桶内候选打分。显式指定 `bucket_ids_` 时跳过回调选桶；无回调或其他训练方式仍按向量距离选桶。查询过滤器不影响选桶时的 medoid 打分。即使使用单独训练或导出的模型，也要保证所有 medoid ID 可打分。删除或重命名 medoid ID 会被拒绝。
 
 `precise_codes_layout: "bucket"` 要求 `use_reorder: true`，支持 `memory_io`、
 `block_memory_io`、`buffer_io`、`async_io` 和 `uring_io`

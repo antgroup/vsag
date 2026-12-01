@@ -63,7 +63,7 @@ jobs:
               - '.github/codecov.yml'
               - '.github/actions/coverage-*/**'
               - '.github/workflows/main-ci.yml'
-              - '.github/workflows/daily_test.yml'
+              - '.github/workflows/nightly-ci.yml'
               - '.github/workflows/pr-ci.yml'
               - '.github/workflows/pr-ci-community.yml'
               - '.github/workflows/pr-ci-team.yml'
@@ -100,7 +100,7 @@ jobs:
               - '.github/workflows/pr-ci.yml'
               - '.github/workflows/pr-ci-community.yml'
               - '.github/workflows/main-ci.yml'
-              - '.github/workflows/daily_test.yml'
+              - '.github/workflows/nightly-ci.yml'
               - '.github/workflows/pyvsag-testpypi.yml'
             # Main PR wheel inputs; python/cmake above retain formatting and legacy scope.
             # Ordinary installed tests need a fresh, same-SHA artifact (no published fallback).
@@ -226,7 +226,7 @@ jobs:
           restore-keys: |
             external-${{ runner.os }}-${{ runner.arch }}-
       - name: Make Asan
-        # The source-build OpenBLAS path remains covered by daily_test.yml.
+        # The source-build OpenBLAS path remains covered by nightly-ci.yml.
         run: |
           export CMAKE_GENERATOR="Ninja"
           export CMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -359,7 +359,7 @@ jobs:
           export LSAN_OPTIONS=suppressions=omp.supp
           chmod +x ./build/tests/unittests ./build/tools/eval/eval_dataset_test \
             ./build/tools/autotune/autotune_test
-          ./scripts/testing/test_parallel_by_name.sh unittests
+          ./scripts/testing/test_parallel_by_name.sh unittests '~[daily]~[nightly_matrix]'
           ./build/tools/eval/eval_dataset_test -d yes
           ./build/tools/autotune/autotune_test -d yes
       - name: Test evaluation query preparation
@@ -410,7 +410,7 @@ jobs:
           echo leak:libgomp.so >> omp.supp
           export LSAN_OPTIONS=suppressions=omp.supp
           chmod +x ./build/tests/functests
-          ./scripts/testing/test_parallel_by_name.sh functests
+          ./scripts/testing/test_parallel_by_name.sh functests '~[daily]~[nightly_matrix]'
           chmod +x ./build/tests/eval_monitor_test
           ./build/tests/eval_monitor_test -d yes
       - name: Upload Log

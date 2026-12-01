@@ -722,3 +722,106 @@ TEST_CASE("LazyHGraph supports concurrent search during transition", "[ut][lazy_
     REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
     REQUIRE(index->CheckIdExist(2000));
 }
+
+TEST_CASE("LazyHGraph parameter validation covers signed threshold and user_defined_io",
+          "[ut][lazy_hgraph][coverage]") {
+    auto common_param = MakeCommonParam();
+
+    SECTION("signed integer transition_threshold is accepted") {
+        auto param = MakeLazyParam(4);
+        param["transition_threshold"].SetInt(6);
+        auto mapped = vsag::LazyHGraph::CheckAndMappingExternalParam(param, common_param);
+        REQUIRE(mapped != nullptr);
+        REQUIRE(mapped->ToJson()["transition_threshold"].GetUint64() == 6);
+    }
+
+    SECTION("rejects user_defined_io at top-level precise_io_type") {
+        auto param = MakeLazyParam(4);
+        param["precise_io_type"].SetString("user_defined_io");
+        REQUIRE_THROWS_AS(vsag::LazyHGraph::CheckAndMappingExternalParam(param, common_param),
+                          vsag::VsagException);
+    }
+
+    SECTION("rejects user_defined_io inside nested hgraph precise_io_type") {
+        auto param = MakeLazyParam(4);
+        param["hgraph"]["precise_io_type"].SetString("user_defined_io");
+        REQUIRE_THROWS_AS(vsag::LazyHGraph::CheckAndMappingExternalParam(param, common_param),
+                          vsag::VsagException);
+    }
+}
+
+TEST_CASE("LazyHGraph exposes inspection, memory, extra info update, and analysis in both phases",
+          "[ut][lazy_hgraph][coverage]") {
+    constexpr uint64_t extra_info_size = 4;
+    auto index = MakeLazyIndex(4, "fp32", false, extra_info_size);
+
+    // EstimateMemory routes to BruteForce below threshold and HGraph at/above threshold.
+    REQUIRE(index->EstimateMemory(2) > 0);
+    REQUIRE(index->EstimateMemory(10) > 0);
+
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    auto data = MakeDataset(3, 2100, vectors, ids);
+    std::vector<char> extra_infos;
+    AttachExtraInfos(data, {'A', 'B', 'C'}, extra_infos, extra_info_size);
+    REQUIRE(index->Add(data).empty());
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::FLAT);
+
+    auto check_phase_apis = [&](const char* expected_phase, char new_tag) {
+        REQUIRE(index->GetMemoryUsage() > 0);
+
+        auto exported = index->ExportIDs();
+        REQUIRE(exported != nullptr);
+        REQUIRE(exported->GetNumElements() >= 3);
+
+        std::vector<float> vec_buf(DIM, 0.0F);
+        index->GetVectorByInnerId(0, vec_buf.data());
+        REQUIRE(std::isfinite(vec_buf[0]));
+
+        auto flagged = index->GetDataByIdsWithFlag(ids.data(), 2, DATA_FLAG_ID);
+        REQUIRE(flagged != nullptr);
+        REQUIRE(flagged->GetNumElements() == 2);
+
+        auto batch_dists = index->CalcDistancesById(vectors.data(), ids.data(), 3, true, 2);
+        REQUIRE(batch_dists != nullptr);
+        REQUIRE(batch_dists->GetDim() == 2);
+        REQUIRE(batch_dists->GetIds()[0] == 2100);
+        REQUIRE(batch_dists->GetDistances()[0] == 0.0F);
+
+        std::vector<int64_t> update_ids{2101};
+        std::vector<char> updated_extra(extra_info_size, '\0');
+        updated_extra[0] = new_tag;
+        auto extra_update = vsag::Dataset::Make()
+                                ->NumElements(1)
+                                ->Ids(update_ids.data())
+                                ->ExtraInfos(updated_extra.data())
+                                ->ExtraInfoSize(static_cast<int64_t>(extra_info_size))
+                                ->Owner(false);
+        REQUIRE(index->UpdateExtraInfo(extra_update));
+        std::vector<char> fetched_extra(extra_info_size, '\0');
+        index->GetExtraInfoByIds(update_ids.data(), 1, fetched_extra.data());
+        REQUIRE(fetched_extra[0] == new_tag);
+
+        vsag::SearchRequest request;
+        request.query_ = MakeQuery(vectors, 0);
+        request.topk_ = 2;
+        request.params_str_ = R"({"hgraph":{"ef_search":16}})";
+        auto analysis = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+        REQUIRE(analysis["_analysis"]["index_type"].GetString() == "lazy_hgraph");
+        REQUIRE(analysis["_analysis"]["phase"].GetString() == expected_phase);
+        REQUIRE(analysis["_analysis"]["transition_threshold"].GetUint64() == 4);
+    };
+
+    check_phase_apis("flat", 'X');
+
+    // Cross transition_threshold to enter GRAPH phase and verify all forwarding APIs again.
+    std::vector<float> more_vectors;
+    std::vector<int64_t> more_ids;
+    auto more = MakeDataset(2, 2200, more_vectors, more_ids);
+    std::vector<char> more_extra;
+    AttachExtraInfos(more, {'D', 'E'}, more_extra, extra_info_size);
+    REQUIRE(index->Add(more).empty());
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
+
+    check_phase_apis("graph", 'Y');
+}

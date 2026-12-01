@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,7 @@
 #include "impl/blas/blas_function.h"
 #include "impl/cluster/e_means_cluster.h"
 #include "impl/cluster/kmeans_cluster.h"
+#include "impl/cluster/kmedoids_cluster.h"
 #include "inner_string_params.h"
 #include "ivf_input.h"
 #include "query_context.h"
@@ -45,6 +47,7 @@ namespace vsag {
 namespace {
 
 constexpr uint64_t K_CENTROID_SCAN_LAYOUT_MARKER = 0x565341475343414EULL;  // "VSAGSCAN"
+constexpr uint64_t K_MEDOID_LABELS_MARKER = 0x565341474D45444FULL;         // "VSAGMEDO"
 constexpr uint64_t K_CENTROID_SCAN_DOTS_BUFFER_SIZE_BYTES = 256ULL * 1024ULL * 1024ULL;
 
 constexpr BucketIdType INVALID_BUCKET_ID = static_cast<BucketIdType>(-1);
@@ -91,6 +94,11 @@ IVFNearestPartition::IVFNearestPartition(BucketIdType bucket_count,
       ivf_partition_strategy_param_(std::move(param)),
       use_route_graph_(this->ivf_partition_strategy_param_->use_route_graph),
       common_param_(common_param) {
+    if (ivf_partition_strategy_param_->partition_train_type ==
+        IVFNearestPartitionTrainerType::KMedoidsTrainer) {
+        CHECK_ARGUMENT(common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT,
+                       "ivf_train_type kmedoids requires float32 data");
+    }
     if (this->use_route_graph_) {
         this->factory_router_index(common_param);
     }
@@ -101,6 +109,7 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
     auto dim = this->dim_;
     CHECK_ARGUMENT(dim > 0, "IVF partition dimension must be positive");
     CHECK_ARGUMENT(dim <= INT32_MAX, "IVF partition dimension exceeds int32_t");
+    Vector<LabelType> medoid_labels(allocator_);
     auto centroids = Dataset::Make();
     Vector<float> data(bucket_count_ * dim, allocator_);
     Vector<LabelType> ids(this->bucket_count_, allocator_);
@@ -158,6 +167,19 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
         }
         std::memcpy(data.data(), cls.k_centroids_, dim * this->bucket_count_ * sizeof(float));
     } else if (ivf_partition_strategy_param_->partition_train_type ==
+               IVFNearestPartitionTrainerType::KMedoidsTrainer) {
+        const auto* labels = dataset->GetIds();
+        CHECK_ARGUMENT(labels != nullptr, "IVF kmedoids training requires document IDs");
+        CHECK_ARGUMENT(dataset->GetNumElements() >= this->bucket_count_,
+                       "IVF kmedoids training requires at least one sample per bucket");
+        KMedoidsCluster cls(static_cast<int32_t>(dim), allocator_, thread_pool_);
+        cls.Run(this->bucket_count_, dataset->GetFloat32Vectors(), dataset->GetNumElements());
+        std::memcpy(data.data(), cls.k_centroids_, data.size() * sizeof(float));
+        medoid_labels.reserve(this->bucket_count_);
+        for (auto row : cls.medoid_ids_) {
+            medoid_labels.push_back(labels[row]);
+        }
+    } else if (ivf_partition_strategy_param_->partition_train_type ==
                IVFNearestPartitionTrainerType::RandomTrainer) {
         auto selected = select_k_numbers(dataset->GetNumElements(), this->bucket_count_);
         const IVFInput input(dataset, common_param_.data_type_);
@@ -199,6 +221,7 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
             std::fill(this->norms_.begin(), this->norms_.end(), 1.0F);
         }
     }
+    this->set_medoid_labels(std::move(medoid_labels));
     this->is_trained_ = true;
 }
 
@@ -404,8 +427,26 @@ IVFNearestPartition::classify_datas_on_host(const void* datas,
 }
 
 void
+IVFNearestPartition::set_medoid_labels(Vector<LabelType> labels) {
+    auto sorted = labels;
+    std::sort(sorted.begin(), sorted.end());
+    medoid_labels_ = std::move(labels);
+    sorted_medoid_labels_ = std::move(sorted);
+}
+
+bool
+IVFNearestPartition::IsMedoidLabel(LabelType label) const {
+    return std::binary_search(sorted_medoid_labels_.begin(), sorted_medoid_labels_.end(), label);
+}
+
+void
 IVFNearestPartition::Serialize(StreamWriter& writer) {
     IVFPartitionStrategy::Serialize(writer);
+    if (not medoid_labels_.empty()) {
+        // Prefix the existing layout instead of appending to the nested HGraph footer.
+        StreamWriter::WriteObj(writer, K_MEDOID_LABELS_MARKER);
+        StreamWriter::WriteVector(writer, medoid_labels_);
+    }
     if (this->use_route_graph_) {
         // Keep the route-graph layout byte-for-byte compatible with the legacy format.
         this->route_index_ptr_->Serialize(writer);
@@ -420,9 +461,29 @@ IVFNearestPartition::Deserialize(LvalueOrRvalue<StreamReader> reader) {
     IVFPartitionStrategy::Deserialize(reader);
     // Peek the layout marker without consuming bytes so legacy (marker-less) route-graph
     // indices remain loadable with any reader configuration.
-    const auto cursor = reader->GetCursor();
+    auto cursor = reader->GetCursor();
     uint64_t layout = 0;
     StreamReader::ReadObj(reader, layout);
+    Vector<LabelType> medoid_labels(allocator_);
+    const bool expect_medoids =
+        this->is_trained_ && ivf_partition_strategy_param_->partition_train_type ==
+                                 IVFNearestPartitionTrainerType::KMedoidsTrainer;
+    if ((layout == K_MEDOID_LABELS_MARKER) != expect_medoids) {
+        throw VsagException(ErrorType::INVALID_BINARY, "invalid IVF medoid routing layout");
+    }
+    if (expect_medoids) {
+        uint64_t count = 0;
+        StreamReader::ReadObj(reader, count);
+        if (this->bucket_count_ <= 0 || count != static_cast<uint64_t>(this->bucket_count_)) {
+            throw VsagException(ErrorType::INVALID_BINARY, "invalid IVF medoid label count");
+        }
+        medoid_labels.resize(count);
+        reader->Read(reinterpret_cast<char*>(medoid_labels.data()), count * sizeof(LabelType));
+        // Give the nested route graph a reader relative to its own start. Its footer offsets
+        // are relative to the graph payload, not the enclosing IVF partition.
+        cursor = reader->GetCursor();
+        StreamReader::ReadObj(reader, layout);
+    }
     reader->Seek(cursor);
     if (layout == K_CENTROID_SCAN_LAYOUT_MARKER) {
         StreamReader::ReadObj(reader, layout);
@@ -445,11 +506,17 @@ IVFNearestPartition::Deserialize(LvalueOrRvalue<StreamReader> reader) {
         if (this->route_index_ptr_ == nullptr) {
             this->factory_router_index(this->common_param_);
         }
-        this->route_index_ptr_->Deserialize(reader);
+        if (expect_medoids) {
+            auto graph_reader = reader->Slice(cursor, reader->Length() - cursor);
+            this->route_index_ptr_->Deserialize(graph_reader);
+        } else {
+            this->route_index_ptr_->Deserialize(reader);
+        }
         this->centroids_.clear();
         this->norms_.clear();
         this->use_route_graph_ = true;
     }
+    this->set_medoid_labels(std::move(medoid_labels));
 }
 void
 IVFNearestPartition::factory_router_index(const IndexCommonParam& common_param) {
@@ -489,6 +556,7 @@ IVFNearestPartition::GetMemoryUsage() const {
     }
     memory += this->centroids_.size() * sizeof(float);
     memory += this->norms_.size() * sizeof(float);
+    memory += (medoid_labels_.size() + sorted_medoid_labels_.size()) * sizeof(LabelType);
     return memory;
 }
 Vector<BucketIdType>

@@ -357,7 +357,7 @@ SparseQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const 
     if (sv.len_ < 2 || std::is_sorted(sv.ids_, sv.ids_ + sv.len_)) {
         for (uint32_t i = 0; i < sv.len_; ++i) {
             ids[i] = sv.ids_[i];
-            float val = sv.vals_[i];
+            float val = 0.0F;
             if (need_convert) {
                 const auto* fp16_vals = reinterpret_cast<const uint16_t*>(sv.vals_);
                 if (data_type_ == DataTypes::DATA_TYPE_FP16) {
@@ -365,6 +365,8 @@ SparseQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const 
                 } else {
                     val = generic::BF16ToFloat(fp16_vals[i]);
                 }
+            } else {
+                val = sv.vals_[i];
             }
             values[i] = generic::FloatToFP16(val);
         }
@@ -374,7 +376,6 @@ SparseQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const 
     Vector<BufferEntry> entries(sv.len_, this->allocator_);
     for (uint32_t i = 0; i < sv.len_; ++i) {
         entries[i].id = sv.ids_[i];
-        entries[i].val = sv.vals_[i];
         if (need_convert) {
             const auto* fp16_vals = reinterpret_cast<const uint16_t*>(sv.vals_);
             if (data_type_ == DataTypes::DATA_TYPE_FP16) {
@@ -382,6 +383,8 @@ SparseQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const 
             } else {
                 entries[i].val = generic::BF16ToFloat(fp16_vals[i]);
             }
+        } else {
+            entries[i].val = sv.vals_[i];
         }
     }
     std::sort(entries.begin(), entries.end(), [](const BufferEntry& a, const BufferEntry& b) {
@@ -403,7 +406,6 @@ SparseQuantizer<metric>::EncodeFP32(const SparseVector& sparse_vector, uint8_t* 
         (data_type_ == DataTypes::DATA_TYPE_FP16 || data_type_ == DataTypes::DATA_TYPE_BF16);
     for (uint32_t i = 0; i < sparse_vector.len_; ++i) {
         entries[i].id = sparse_vector.ids_[i];
-        entries[i].val = sparse_vector.vals_[i];
         if (need_convert) {
             const auto* fp16_vals = reinterpret_cast<const uint16_t*>(sparse_vector.vals_);
             if (data_type_ == DataTypes::DATA_TYPE_FP16) {
@@ -411,6 +413,8 @@ SparseQuantizer<metric>::EncodeFP32(const SparseVector& sparse_vector, uint8_t* 
             } else {
                 entries[i].val = generic::BF16ToFloat(fp16_vals[i]);
             }
+        } else {
+            entries[i].val = sparse_vector.vals_[i];
         }
     }
     std::sort(entries,

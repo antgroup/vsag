@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <vsag/logger.h>
+#include <vsag/options.h>
 #include <vsag/vsag_c_api.h>
 
 #include <algorithm>
@@ -954,4 +956,336 @@ TEST_CASE("vsag_c_api logger callback", "[vsag_c_api][ut]") {
     REQUIRE_OK(vsag_set_logger(nullptr, nullptr));
     REQUIRE_OK(vsag_index_serialize_file(index.get(), paths[0].c_str()));
     REQUIRE(records.count.load() == before);
+}
+
+namespace {
+
+struct ToggleReallocState {
+    std::atomic<int> reallocs{0};
+    std::atomic<bool> fail_realloc{false};
+};
+
+void*
+toggle_allocate(void* /*user_data*/, uint64_t size) {
+    return std::malloc(size == 0 ? 1 : size);
+}
+
+void
+toggle_deallocate(void* /*user_data*/, void* pointer) {
+    std::free(pointer);
+}
+
+void*
+toggle_reallocate(void* user_data, void* pointer, uint64_t size) {
+    auto* state = static_cast<ToggleReallocState*>(user_data);
+    state->reallocs.fetch_add(1);
+    if (state->fail_realloc.load() and size > 0) {
+        return nullptr;
+    }
+    return std::realloc(pointer, size == 0 ? 1 : size);
+}
+
+}  // namespace
+
+TEST_CASE("vsag_c_api edge paths, error propagation, and callbacks", "[vsag_c_api][ut]") {
+    SECTION("bitmap bounds, filtered range search, error propagation, and int8 dataset") {
+        const char* small_hgraph_param = R"({
+            "dtype": "float32", "metric_type": "l2", "dim": 4,
+            "index_param": {"base_quantization_type": "fp32", "max_degree": 8,
+                            "ef_construction": 32, "build_thread_count": 1}
+        })";
+        auto empty_idx = make_index("hgraph", small_hgraph_param);
+        int64_t min_id = 0;
+        int64_t max_id = 0;
+        REQUIRE(code_of(vsag_index_get_min_max_id(empty_idx.get(), &min_id, &max_id)) !=
+                VSAG_SUCCESS);
+
+        std::vector<int64_t> ids{-5, 0, 1, 100};
+        std::vector<float> vecs{
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            1.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            1.0F,
+            0.0F,
+            0.0F,
+            10.0F,
+            10.0F,
+            10.0F,
+            10.0F,
+        };
+        auto make_small_dense = [&](const float* v, int64_t count, int64_t d, const int64_t* idp) {
+            vsag_dataset_t* raw = nullptr;
+            REQUIRE_OK(vsag_dataset_create(&raw));
+            DatasetPtr ds(raw);
+            REQUIRE_OK(vsag_dataset_set_num_elements(raw, count));
+            REQUIRE_OK(vsag_dataset_set_dim(raw, d));
+            REQUIRE_OK(vsag_dataset_set_float32_vectors(raw, v));
+            if (idp != nullptr) {
+                REQUIRE_OK(vsag_dataset_set_ids(raw, idp));
+            }
+            return ds;
+        };
+
+        auto idx = make_index("hgraph", small_hgraph_param);
+        REQUIRE_OK(
+            vsag_index_build(idx.get(), make_small_dense(vecs.data(), 4, 4, ids.data()).get()));
+
+        // Bitmap covers ids [0, 4); ids -5 and 100 hit BitmapFilter out-of-range check.
+        uint8_t bits = 0xFF;
+        vsag_filter_t* raw_filter = nullptr;
+        REQUIRE_OK(vsag_filter_create_bitmap(&bits, 4, &raw_filter));
+        FilterPtr filter(raw_filter);
+
+        auto query = make_small_dense(vecs.data() + 4, 1, 4, nullptr);
+        vsag_search_result_t* raw_res = nullptr;
+        REQUIRE_OK(vsag_index_knn_search(
+            idx.get(), query.get(), 4, R"({"hgraph":{"ef_search":32}})", filter.get(), &raw_res));
+        ResultPtr knn_res(raw_res);
+        for (int64_t i = 0; i < vsag_search_result_count(knn_res.get()); ++i) {
+            const auto id = vsag_search_result_ids(knn_res.get())[i];
+            REQUIRE(id >= 0);
+            REQUIRE(id < 4);
+        }
+
+        // Filtered range search hits the non-null filter branch in vsag_index_range_search.
+        raw_res = nullptr;
+        REQUIRE_OK(vsag_index_range_search(idx.get(),
+                                           query.get(),
+                                           100.0F,
+                                           4,
+                                           R"({"hgraph":{"ef_search":32}})",
+                                           filter.get(),
+                                           &raw_res));
+        ResultPtr range_res(raw_res);
+        REQUIRE(vsag_search_result_count(range_res.get()) >= 1);
+
+        // Invalid search parameters hit make_result error path.
+        raw_res = nullptr;
+        REQUIRE(code_of(vsag_index_knn_search(
+                    idx.get(), query.get(), 2, "{invalid_json", nullptr, &raw_res)) !=
+                VSAG_SUCCESS);
+
+        // Mismatched dimension hits Add and CalcDistancesById error paths.
+        std::vector<float> bad_vec{1.0F, 2.0F};
+        int64_t bad_id = 77;
+        auto bad_ds = make_small_dense(bad_vec.data(), 1, 2, &bad_id);
+        REQUIRE(code_of(vsag_index_add(idx.get(), bad_ds.get(), nullptr)) != VSAG_SUCCESS);
+        float out_dist = 0.0F;
+        int64_t calc_id = 0;
+        REQUIRE(code_of(vsag_index_calc_distances_by_ids(
+                    idx.get(), bad_ds.get(), &calc_id, 1, &out_dist)) != VSAG_SUCCESS);
+
+        // UpdateVector without force_update returns false when new vector is closer to a neighbor.
+        auto neighbor_vec = make_small_dense(vecs.data() + 12, 1, 4, nullptr);
+        REQUIRE(code_of(vsag_index_update_vector(idx.get(), 0, neighbor_vec.get(), 0)) ==
+                VSAG_INTERNAL_ERROR);
+
+        // int8 dataset setter and build.
+        const char* int8_hgraph_param = R"({
+            "dtype": "int8", "metric_type": "l2", "dim": 4,
+            "index_param": {"base_quantization_type": "int8", "max_degree": 8,
+                            "ef_construction": 32, "build_thread_count": 1}
+        })";
+        auto int8_idx = make_index("hgraph", int8_hgraph_param);
+        std::vector<int8_t> i8_vecs{1, 2, 3, 4, 5, 6, 7, 8};
+        std::vector<int64_t> i8_ids{0, 1};
+        vsag_dataset_t* raw_i8 = nullptr;
+        REQUIRE_OK(vsag_dataset_create(&raw_i8));
+        DatasetPtr i8_ds(raw_i8);
+        REQUIRE_OK(vsag_dataset_set_num_elements(raw_i8, 2));
+        REQUIRE_OK(vsag_dataset_set_dim(raw_i8, 4));
+        REQUIRE_OK(vsag_dataset_set_ids(raw_i8, i8_ids.data()));
+        REQUIRE_OK(vsag_dataset_set_int8_vectors(raw_i8, i8_vecs.data()));
+        REQUIRE_OK(vsag_index_build(int8_idx.get(), i8_ds.get()));
+    }
+
+    SECTION("unsupported operations on sindi and ivf hit C API error branches") {
+        const char* sindi_param = R"({
+            "dim": 16, "dtype": "sparse", "metric_type": "ip",
+            "index_param": {"use_reorder": true, "doc_prune_ratio": 0.0,
+                            "window_size": 10000, "term_id_limit": 16}
+        })";
+        auto sindi = make_index("sindi", sindi_param);
+        std::vector<uint32_t> ptrs{0, 2, 3};
+        std::vector<uint32_t> inds{1, 3, 5};
+        std::vector<float> vals{1.0F, 2.0F, 3.0F};
+        std::vector<int64_t> ids{10, 20};
+        vsag_dataset_t* raw_sp = nullptr;
+        REQUIRE_OK(vsag_dataset_create(&raw_sp));
+        DatasetPtr sp_ds(raw_sp);
+        REQUIRE_OK(vsag_dataset_set_num_elements(raw_sp, 2));
+        REQUIRE_OK(vsag_dataset_set_ids(raw_sp, ids.data()));
+        REQUIRE_OK(vsag_dataset_set_sparse_vectors(raw_sp, ptrs.data(), inds.data(), vals.data()));
+        REQUIRE_OK(vsag_index_build(sindi.get(), sp_ds.get()));
+
+        // GetRawVectorByIds on sindi returns sparse (non-float32) vectors.
+        std::vector<float> out_vec(16, 0.0F);
+        int64_t existing_id = 10;
+        REQUIRE(code_of(vsag_index_get_vectors_by_ids(
+                    sindi.get(), &existing_id, 1, out_vec.data())) == VSAG_INTERNAL_ERROR);
+        int64_t missing_id = 999;
+        REQUIRE(code_of(vsag_index_get_vectors_by_ids(
+                    sindi.get(), &missing_id, 1, out_vec.data())) != VSAG_SUCCESS);
+
+        const char* fused_rabitq_hgraph_param = R"({
+            "dtype": "float32", "metric_type": "l2", "dim": 64,
+            "index_param": {
+                "base_quantization_type": "rabitq",
+                "precise_quantization_type": "rabitq",
+                "base_io_type": "memory_io",
+                "base_supplement_io_type": "memory_io",
+                "rabitq_bits_per_dim_base": 2,
+                "rabitq_bits_per_dim_precise": 6,
+                "graph_io_type": "memory_io",
+                "graph_storage_type": "flat",
+                "graph_type": "odescent",
+                "max_degree": 8,
+                "ef_construction": 32,
+                "build_thread_count": 1,
+                "use_reorder": true,
+                "reorder_source": "base",
+                "rabitq_fused_datacell": true
+            }
+        })";
+        auto fused_hgraph = make_index("hgraph", fused_rabitq_hgraph_param);
+        vsag_index_t* out_idx = nullptr;
+        REQUIRE(code_of(vsag_index_clone(fused_hgraph.get(), &out_idx)) != VSAG_SUCCESS);
+        REQUIRE(code_of(vsag_index_export_model(fused_hgraph.get(), &out_idx)) != VSAG_SUCCESS);
+
+        const char* ivf_param = R"({
+            "dtype": "float32", "metric_type": "l2", "dim": 4,
+            "index_param": {"buckets_count": 2, "base_quantization_type": "sq8",
+                            "use_reorder": false}
+        })";
+        auto ivf = make_index("ivf", ivf_param);
+        std::vector<float> ivf_vecs(8 * 4, 1.0F);
+        for (uint64_t i = 0; i < ivf_vecs.size(); ++i) {
+            ivf_vecs[i] = static_cast<float>(i % 7);
+        }
+        std::vector<int64_t> ivf_ids{0, 1, 2, 3, 4, 5, 6, 7};
+        vsag_dataset_t* raw_ivf = nullptr;
+        REQUIRE_OK(vsag_dataset_create(&raw_ivf));
+        DatasetPtr ivf_ds(raw_ivf);
+        REQUIRE_OK(vsag_dataset_set_num_elements(raw_ivf, 8));
+        REQUIRE_OK(vsag_dataset_set_dim(raw_ivf, 4));
+        REQUIRE_OK(vsag_dataset_set_ids(raw_ivf, ivf_ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_vectors(raw_ivf, ivf_vecs.data()));
+        REQUIRE_OK(vsag_index_build(ivf.get(), ivf_ds.get()));
+
+        const char* attr_bf_param = R"({
+            "dtype": "float32", "metric_type": "l2", "dim": 4,
+            "index_param": {"base_quantization_type": "fp32", "use_attribute_filter": true}
+        })";
+        auto attr_bf = make_index("brute_force", attr_bf_param);
+        int64_t rm_id = 0;
+        REQUIRE(code_of(vsag_index_remove(attr_bf.get(), &rm_id, 1, nullptr)) != VSAG_SUCCESS);
+        vsag_dataset_t* raw_one = nullptr;
+        REQUIRE_OK(vsag_dataset_create(&raw_one));
+        DatasetPtr one_ds(raw_one);
+        REQUIRE_OK(vsag_dataset_set_num_elements(raw_one, 1));
+        REQUIRE_OK(vsag_dataset_set_dim(raw_one, 4));
+        REQUIRE_OK(vsag_dataset_set_float32_vectors(raw_one, ivf_vecs.data()));
+        REQUIRE(code_of(vsag_index_update_vector(ivf.get(), 0, one_ds.get(), 1)) != VSAG_SUCCESS);
+    }
+
+    SECTION("CallbackAllocator Reallocate, CallbackThreadPool SetPoolSize, and Critical logger") {
+        ToggleReallocState alloc_state;
+        ThreadPerTaskPool pool;
+
+        vsag_engine_options_t* raw_opts = nullptr;
+        REQUIRE_OK(vsag_engine_options_create(&raw_opts));
+        OptionsPtr opts(raw_opts);
+        REQUIRE_OK(vsag_engine_options_set_allocator(raw_opts,
+                                                     "toggle_realloc",
+                                                     toggle_allocate,
+                                                     toggle_deallocate,
+                                                     toggle_reallocate,
+                                                     &alloc_state));
+        REQUIRE_OK(vsag_engine_options_set_thread_pool(raw_opts, submit_to_thread, &pool));
+
+        vsag_engine_t* raw_engine = nullptr;
+        REQUIRE_OK(vsag_engine_create(raw_opts, &raw_engine));
+        EnginePtr engine(raw_engine);
+
+        vsag_index_t* bad_idx = nullptr;
+        REQUIRE(code_of(vsag_engine_create_index(
+                    engine.get(), "no_such_index", index_param, &bad_idx)) ==
+                VSAG_UNSUPPORTED_INDEX);
+
+        // IVF with CallbackThreadPool triggers CallbackThreadPool::SetPoolSize.
+        const char* ivf_param = R"({
+            "dtype": "float32", "metric_type": "l2", "dim": 4,
+            "index_param": {"buckets_count": 2, "base_quantization_type": "sq8",
+                            "use_reorder": false}
+        })";
+        vsag_index_t* raw_ivf_idx = nullptr;
+        REQUIRE_OK(vsag_engine_create_index(engine.get(), "ivf", ivf_param, &raw_ivf_idx));
+        IndexPtr ivf_idx(raw_ivf_idx);
+        std::vector<float> ivf_vecs(8 * 4, 0.5F);
+        std::vector<int64_t> ivf_ids{0, 1, 2, 3, 4, 5, 6, 7};
+        vsag_dataset_t* raw_ivf_ds = nullptr;
+        REQUIRE_OK(vsag_dataset_create(&raw_ivf_ds));
+        DatasetPtr ivf_ds(raw_ivf_ds);
+        REQUIRE_OK(vsag_dataset_set_num_elements(raw_ivf_ds, 8));
+        REQUIRE_OK(vsag_dataset_set_dim(raw_ivf_ds, 4));
+        REQUIRE_OK(vsag_dataset_set_ids(raw_ivf_ds, ivf_ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_vectors(raw_ivf_ds, ivf_vecs.data()));
+        REQUIRE_OK(vsag_index_build(ivf_idx.get(), ivf_ds.get()));
+
+        // HGraph with memory_io triggers HeapRegion -> CallbackAllocator::Reallocate.
+        const char* mem_hgraph_param = R"({
+            "dtype": "float32", "metric_type": "l2", "dim": 4,
+            "index_param": {"base_quantization_type": "fp32", "base_io_type": "memory_io",
+                            "max_degree": 8, "ef_construction": 32, "build_thread_count": 1}
+        })";
+        vsag_index_t* raw_mem_idx = nullptr;
+        REQUIRE_OK(
+            vsag_engine_create_index(engine.get(), "hgraph", mem_hgraph_param, &raw_mem_idx));
+        IndexPtr mem_idx(raw_mem_idx);
+
+        std::vector<float> init_vecs(4 * 4, 1.0F);
+        std::vector<int64_t> init_ids{0, 1, 2, 3};
+        vsag_dataset_t* raw_init = nullptr;
+        REQUIRE_OK(vsag_dataset_create(&raw_init));
+        DatasetPtr init_ds(raw_init);
+        REQUIRE_OK(vsag_dataset_set_num_elements(raw_init, 4));
+        REQUIRE_OK(vsag_dataset_set_dim(raw_init, 4));
+        REQUIRE_OK(vsag_dataset_set_ids(raw_init, init_ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_vectors(raw_init, init_vecs.data()));
+        REQUIRE_OK(vsag_index_build(mem_idx.get(), init_ds.get()));
+        REQUIRE(alloc_state.reallocs.load() > 0);
+
+        // Failing Reallocate during CreateIndex/Build returns VSAG_NO_ENOUGH_MEMORY.
+        alloc_state.fail_realloc.store(true);
+        vsag_index_t* raw_fail_idx = nullptr;
+        auto realloc_err = code_of(
+            vsag_engine_create_index(engine.get(), "hgraph", mem_hgraph_param, &raw_fail_idx));
+        if (realloc_err == VSAG_SUCCESS) {
+            IndexPtr fail_idx(raw_fail_idx);
+            realloc_err = code_of(vsag_index_build(fail_idx.get(), init_ds.get()));
+        }
+        alloc_state.fail_realloc.store(false);
+        REQUIRE(realloc_err == VSAG_NO_ENOUGH_MEMORY);
+
+        // CallbackLogger::Critical with sink and fallback forwarding.
+        LogRecords records;
+        struct LoggerRestoreGuard {
+            ~LoggerRestoreGuard() {
+                vsag_error_destroy(vsag_set_logger(nullptr, nullptr));
+                vsag_error_destroy(vsag_set_log_level(VSAG_LOG_OFF));
+            }
+        } logger_guard;
+        REQUIRE_OK(vsag_set_log_level(VSAG_LOG_INFO));
+        REQUIRE_OK(vsag_set_logger(collect_log, &records));
+        vsag::Options::Instance().logger()->Critical("c_api critical with sink");
+        REQUIRE(records.count.load() > 0);
+        REQUIRE_OK(vsag_set_logger(nullptr, nullptr));
+        vsag::Options::Instance().logger()->Critical("c_api critical fallback");
+    }
 }

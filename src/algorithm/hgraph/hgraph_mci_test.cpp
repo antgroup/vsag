@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <future>
 #include <numeric>
 #include <set>
@@ -35,6 +36,8 @@
 #include "hgraph_component_names.h"
 #include "impl/allocator/default_allocator.h"
 #include "impl/allocator/safe_allocator.h"
+#include "simd/bf16_simd.h"
+#include "simd/fp16_simd.h"
 #include "storage/chunked_manifest.h"
 #include "storage/serialization.h"
 #include "unittest.h"
@@ -3852,5 +3855,767 @@ TEST_CASE("HGraph MCI parallel incremental add keeps full coverage",
                 REQUIRE(unique.insert(id).second);
             }
         }
+    }
+}
+
+TEST_CASE("HGraph MCI clique activation order builds and searches for FP32 and INT8",
+          "[ut][HGraph][MCI]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t total = 48;
+    std::vector<int64_t> ids(total);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<int64_t> valid_ids;
+    for (int64_t i = 0; i < total; i += 2) {
+        valid_ids.push_back(ids[i]);
+    }
+    auto filter = std::make_shared<HalfRatioAllValidFilter>(valid_ids);
+    const std::string search_params =
+        R"({"hgraph":{"ef_search":64,"use_mci":true,"hgraph_valid_ratio_threshold":0.9}})";
+
+    SECTION("fp32 activation order") {
+        std::vector<float> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<float>(i / 6);
+            vectors[i * dim + 1] = static_cast<float>(i % 6);
+            vectors[i * dim + 2] = static_cast<float>((i * 3) % 7);
+            vectors[i * dim + 3] = static_cast<float>((i * 5) % 11);
+        }
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["build_thread_count"].SetInt(2);
+        params["index_param"]["mci_mcs"].SetInt(16);
+        params["index_param"]["mci_clique_max"].SetInt(3);
+        params["index_param"]["mci_clique_activation_order"].SetBool(true);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_dataset(ids, vectors, 0, total, dim)).has_value());
+        const auto stats = vsag::JsonType::Parse(index.value()->GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
+
+        auto res = index.value()->KnnSearch(
+            make_dataset(ids, vectors, 0, 1, dim), 8, search_params, filter);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        REQUIRE(res.value()->GetDim() == 8);
+        for (int64_t i = 0; i < res.value()->GetDim(); ++i) {
+            REQUIRE(filter->CheckValid(res.value()->GetIds()[i]));
+        }
+    }
+
+    SECTION("int8 generic activation order") {
+        std::vector<int8_t> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<int8_t>((i / 6) * 4);
+            vectors[i * dim + 1] = static_cast<int8_t>((i % 6) * 5);
+            vectors[i * dim + 2] = static_cast<int8_t>((i * 3) % 19);
+            vectors[i * dim + 3] = static_cast<int8_t>((i * 7) % 23);
+        }
+        auto make_int8_dataset = [&](int64_t offset, int64_t count) {
+            auto dataset = vsag::Dataset::Make();
+            dataset->NumElements(count)
+                ->Dim(dim)
+                ->Ids(ids.data() + offset)
+                ->Int8Vectors(vectors.data() + offset * dim)
+                ->Owner(false);
+            return dataset;
+        };
+
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["dtype"].SetString("int8");
+        params["index_param"]["base_quantization_type"].SetString("int8");
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["build_thread_count"].SetInt(2);
+        params["index_param"]["mci_mcs"].SetInt(16);
+        params["index_param"]["mci_clique_max"].SetInt(3);
+        params["index_param"]["mci_clique_activation_order"].SetBool(true);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_int8_dataset(0, total)).has_value());
+        const auto stats = vsag::JsonType::Parse(index.value()->GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
+
+        auto res = index.value()->KnnSearch(make_int8_dataset(0, 1), 8, search_params, filter);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        REQUIRE(res.value()->GetDim() == 8);
+        for (int64_t i = 0; i < res.value()->GetDim(); ++i) {
+            REQUIRE(filter->CheckValid(res.value()->GetIds()[i]));
+        }
+    }
+}
+
+TEST_CASE("HGraph MCI external knng_path loads binary graph and rejects invalid files",
+          "[ut][HGraph][MCI]") {
+    fixtures::TempDir temp_dir("hgraph_mci_knng");
+    constexpr int64_t dim = 4;
+    constexpr int64_t total = 24;
+    constexpr uint64_t file_degree = 6;
+
+    std::vector<int64_t> ids(total);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<float> fp32_vectors(total * dim);
+    std::vector<int8_t> int8_vectors(total * dim);
+    for (int64_t i = 0; i < total; ++i) {
+        fp32_vectors[i * dim] = static_cast<float>(i / 4);
+        fp32_vectors[i * dim + 1] = static_cast<float>(i % 4);
+        fp32_vectors[i * dim + 2] = static_cast<float>((i * 3) % 7);
+        fp32_vectors[i * dim + 3] = static_cast<float>((i * 5) % 11);
+        for (int64_t d = 0; d < dim; ++d) {
+            int8_vectors[i * dim + d] = static_cast<int8_t>(fp32_vectors[i * dim + d] * 3.0F);
+        }
+    }
+
+    auto make_hgraph_with_knng =
+        [&](const std::string& knng_path, vsag::DataTypes dtype, const std::string& quant) {
+            auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+            auto index_param = config["index_param"];
+            index_param["graph_type"].SetString("nsw");
+            index_param["base_quantization_type"].SetString(quant);
+            index_param["build_thread_count"].SetInt(1);
+            index_param["mci_mcs"].SetInt(static_cast<int64_t>(file_degree));
+            index_param["mci_clique_max"].SetInt(3);
+
+            vsag::IndexCommonParam common;
+            common.dim_ = dim;
+            common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+            common.data_type_ = dtype;
+            auto param = std::dynamic_pointer_cast<vsag::HGraphParameter>(
+                vsag::HGraph::CheckAndMappingExternalParam(index_param, common));
+            REQUIRE(param != nullptr);
+            param->mci_parameters.knng_path = knng_path;
+            // Keep common (and its SafeAllocator) before index so index is destroyed first.
+            auto index = std::make_unique<vsag::HGraph>(param, common);
+            return std::make_pair(std::move(common), std::move(index));
+        };
+
+    SECTION("valid external KNNG binary file builds FP32 and INT8 MCI") {
+        const std::string knng_file = temp_dir.GenerateRandomFile(false);
+        std::vector<vsag::InnerIdType> knng_entries(total * file_degree);
+        for (uint64_t u = 0; u < static_cast<uint64_t>(total); ++u) {
+            for (uint64_t j = 0; j < file_degree; ++j) {
+                knng_entries[u * file_degree + j] =
+                    static_cast<vsag::InnerIdType>((u + 1 + j) % static_cast<uint64_t>(total));
+            }
+        }
+        // Place one out-of-range neighbor to exercise ForEachNeighbor bounds filtering.
+        knng_entries[file_degree - 1] = static_cast<vsag::InnerIdType>(total + 10);
+        {
+            std::ofstream out(knng_file, std::ios::binary);
+            REQUIRE(out.good());
+            out.write(
+                reinterpret_cast<const char*>(knng_entries.data()),
+                static_cast<std::streamsize>(knng_entries.size() * sizeof(vsag::InnerIdType)));
+            REQUIRE(out.good());
+        }
+
+        std::vector<int64_t> valid_ids;
+        for (int64_t i = 0; i < total; i += 2) {
+            valid_ids.push_back(ids[i]);
+        }
+        auto filter = std::make_shared<HalfRatioAllValidFilter>(valid_ids);
+        const std::string search_params =
+            R"({"hgraph":{"ef_search":64,"use_mci":true,"hgraph_valid_ratio_threshold":0.9}})";
+
+        auto [fp32_common, fp32_index] =
+            make_hgraph_with_knng(knng_file, vsag::DataTypes::DATA_TYPE_FLOAT, "fp32");
+        REQUIRE(fp32_index->Build(make_dataset(ids, fp32_vectors, 0, total, dim)).empty());
+        const auto fp32_stats = vsag::JsonType::Parse(fp32_index->GetStats());
+        REQUIRE(fp32_stats["mci_has_index"].GetBool());
+        REQUIRE(fp32_stats["mci_covered_nodes"].GetInt() == total);
+        auto fp32_res = fp32_index->KnnSearch(
+            make_dataset(ids, fp32_vectors, 0, 1, dim), 6, search_params, filter);
+        REQUIRE(fp32_res->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        REQUIRE(fp32_res->GetDim() == 6);
+
+        auto int8_data = vsag::Dataset::Make();
+        int8_data->NumElements(total)
+            ->Dim(dim)
+            ->Ids(ids.data())
+            ->Int8Vectors(int8_vectors.data())
+            ->Owner(false);
+        auto [int8_common, int8_index] =
+            make_hgraph_with_knng(knng_file, vsag::DataTypes::DATA_TYPE_INT8, "int8");
+        REQUIRE(int8_index->Build(int8_data).empty());
+        const auto int8_stats = vsag::JsonType::Parse(int8_index->GetStats());
+        REQUIRE(int8_stats["mci_has_index"].GetBool());
+        REQUIRE(int8_stats["mci_covered_nodes"].GetInt() == total);
+    }
+
+    SECTION("non-existent, empty, misaligned, and non-divisible KNNG files throw") {
+        const std::string missing_file = temp_dir.path + "/does_not_exist.knng";
+        const std::string empty_file = temp_dir.GenerateRandomFile(true);
+        const std::string misaligned_file = temp_dir.GenerateRandomFile(false);
+        {
+            std::ofstream out(misaligned_file, std::ios::binary);
+            const char bytes[5]{1, 2, 3, 4, 5};
+            out.write(bytes, sizeof(bytes));
+        }
+        const std::string non_divisible_file = temp_dir.GenerateRandomFile(false);
+        {
+            std::ofstream out(non_divisible_file, std::ios::binary);
+            std::vector<vsag::InnerIdType> bad_entries(static_cast<uint64_t>(total + 1), 0);
+            out.write(reinterpret_cast<const char*>(bad_entries.data()),
+                      static_cast<std::streamsize>(bad_entries.size() * sizeof(vsag::InnerIdType)));
+        }
+
+        for (const auto& bad_path :
+             {missing_file, empty_file, misaligned_file, non_divisible_file}) {
+            CAPTURE(bad_path);
+            auto [common, index] =
+                make_hgraph_with_knng(bad_path, vsag::DataTypes::DATA_TYPE_FLOAT, "fp32");
+            REQUIRE_THROWS_AS(index->Build(make_dataset(ids, fp32_vectors, 0, total, dim)),
+                              vsag::VsagException);
+        }
+    }
+}
+
+TEST_CASE("HGraph MCI generic build handles serial INT8, IP negative similarities, FP16, and BF16",
+          "[ut][HGraph][MCI]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t total = 24;
+    std::vector<int64_t> ids(total);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<int64_t> valid_ids;
+    for (int64_t i = 0; i < total; i += 2) {
+        valid_ids.push_back(ids[i]);
+    }
+    auto filter = std::make_shared<HalfRatioAllValidFilter>(valid_ids);
+    const std::string search_params =
+        R"({"hgraph":{"ef_search":64,"use_mci":true,"hgraph_valid_ratio_threshold":0.9}})";
+
+    SECTION("int8 serial build with build_thread_count 1") {
+        std::vector<int8_t> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<int8_t>((i * 5) % 41 - 20);
+            vectors[i * dim + 1] = static_cast<int8_t>((i * 7) % 37 - 18);
+            vectors[i * dim + 2] = static_cast<int8_t>((i * 11) % 31 - 15);
+            vectors[i * dim + 3] = static_cast<int8_t>((i * 13) % 29 - 14);
+        }
+        auto make_int8 = [&](int64_t offset, int64_t count) {
+            auto ds = vsag::Dataset::Make();
+            ds->NumElements(count)
+                ->Dim(dim)
+                ->Ids(ids.data() + offset)
+                ->Int8Vectors(vectors.data() + offset * dim)
+                ->Owner(false);
+            return ds;
+        };
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["dtype"].SetString("int8");
+        params["index_param"]["base_quantization_type"].SetString("int8");
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["build_thread_count"].SetInt(1);
+        params["index_param"]["mci_mcs"].SetInt(10);
+        params["index_param"]["mci_clique_max"].SetInt(3);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_int8(0, total)).has_value());
+        const auto stats = vsag::JsonType::Parse(index.value()->GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
+
+        auto res = index.value()->KnnSearch(make_int8(0, 1), 6, search_params, filter);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        REQUIRE(res.value()->GetDim() == 6);
+    }
+
+    SECTION("int8 ip metric with negative similarities and small clique_max") {
+        std::vector<int8_t> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            if (i == 12) {
+                // Strictly negative inner product with every other vector -> nearest_similarity < 0.
+                vectors[i * dim] = -10;
+                vectors[i * dim + 1] = -10;
+                vectors[i * dim + 2] = -10;
+                vectors[i * dim + 3] = -10;
+            } else {
+                vectors[i * dim] = static_cast<int8_t>(5 + (i % 7));
+                vectors[i * dim + 1] = static_cast<int8_t>(4 + (i % 5));
+                vectors[i * dim + 2] = static_cast<int8_t>(3 + (i % 3));
+                vectors[i * dim + 3] = 2;
+            }
+        }
+        auto make_int8 = [&](int64_t offset, int64_t count) {
+            auto ds = vsag::Dataset::Make();
+            ds->NumElements(count)
+                ->Dim(dim)
+                ->Ids(ids.data() + offset)
+                ->Int8Vectors(vectors.data() + offset * dim)
+                ->Owner(false);
+            return ds;
+        };
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["dtype"].SetString("int8");
+        params["metric_type"].SetString("ip");
+        params["index_param"]["base_quantization_type"].SetString("int8");
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["build_thread_count"].SetInt(1);
+        params["index_param"]["mci_mcs"].SetInt(8);
+        params["index_param"]["mci_clique_max"].SetInt(2);
+        params["index_param"]["mci_alpha"].SetFloat(1.1F);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_int8(0, total)).has_value());
+        const auto stats = vsag::JsonType::Parse(index.value()->GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
+
+        auto res = index.value()->KnnSearch(make_int8(12, 1), 6, search_params, filter);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        REQUIRE(res.value()->GetDim() == 6);
+    }
+
+    SECTION("float16 and bfloat16 generic builds") {
+        const bool is_bf16 = GENERATE(false, true);
+        CAPTURE(is_bf16);
+        std::vector<uint16_t> half_vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            for (int64_t d = 0; d < dim; ++d) {
+                const float value = static_cast<float>(((i * (d + 2) + d * 3) % 19) - 9) * 0.25F;
+                half_vectors[i * dim + d] =
+                    is_bf16 ? vsag::generic::FloatToBF16(value) : vsag::generic::FloatToFP16(value);
+            }
+        }
+        auto make_half = [&](int64_t offset, int64_t count) {
+            auto ds = vsag::Dataset::Make();
+            ds->NumElements(count)
+                ->Dim(dim)
+                ->Ids(ids.data() + offset)
+                ->Float16Vectors(half_vectors.data() + offset * dim)
+                ->Owner(false);
+            return ds;
+        };
+
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["dtype"].SetString(is_bf16 ? "bfloat16" : "float16");
+        params["index_param"]["base_quantization_type"].SetString(is_bf16 ? "bf16" : "fp16");
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["build_thread_count"].SetInt(1);
+        params["index_param"]["mci_mcs"].SetInt(8);
+        params["index_param"]["mci_clique_max"].SetInt(3);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_half(0, total)).has_value());
+        const auto stats = vsag::JsonType::Parse(index.value()->GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
+
+        auto res = index.value()->KnnSearch(make_half(0, 1), 6, search_params, filter);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        REQUIRE(res.value()->GetDim() == 6);
+    }
+}
+
+TEST_CASE(
+    "HGraph MCI search handles RangeSearch, extra_info filter, conjugate graph, and packed filter",
+    "[ut][HGraph][MCI]") {
+    constexpr int64_t dim = 4;
+
+    SECTION("RangeSearch on MCI-enabled HGraph falls back to hgraph route") {
+        constexpr int64_t total = 32;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::vector<float> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<float>(i % 8);
+            vectors[i * dim + 1] = static_cast<float>(i / 8);
+            vectors[i * dim + 2] = static_cast<float>((i * 3) % 5);
+            vectors[i * dim + 3] = 0.0F;
+        }
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["index_param"]["graph_type"].SetString("nsw");
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_dataset(ids, vectors, 0, total, dim)).has_value());
+
+        std::vector<int64_t> valid_ids;
+        for (int64_t i = 0; i < total; i += 2) {
+            valid_ids.push_back(ids[i]);
+        }
+        auto filter = std::make_shared<HalfRatioAllValidFilter>(valid_ids);
+        auto res = index.value()->RangeSearch(
+            make_dataset(ids, vectors, 0, 1, dim),
+            20.0F,
+            R"({"hgraph":{"ef_search":64,"use_mci":true,"hgraph_valid_ratio_threshold":0.9}})",
+            filter,
+            total);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
+        REQUIRE(res.value()->GetDim() > 0);
+        for (int64_t i = 0; i < res.value()->GetDim(); ++i) {
+            REQUIRE(filter->CheckValid(res.value()->GetIds()[i]));
+        }
+    }
+
+    SECTION("use_extra_info_filter routes through ExtraInfoWrapperFilter in MCI") {
+        class ExtraInfoAndIdsFilter : public vsag::Filter {
+        public:
+            explicit ExtraInfoAndIdsFilter(std::vector<int64_t> ids) : ids_(std::move(ids)) {
+            }
+
+            bool
+            CheckValid(int64_t id) const override {
+                return std::find(ids_.begin(), ids_.end(), id) != ids_.end();
+            }
+
+            bool
+            CheckValid(const char* data) const override {
+                extra_checks_.fetch_add(1, std::memory_order_relaxed);
+                return data != nullptr and data[0] == 'Y';
+            }
+
+            float
+            ValidRatio() const override {
+                return 0.25F;
+            }
+
+            void
+            GetValidIds(const int64_t** valid_ids, int64_t& count) const override {
+                *valid_ids = ids_.data();
+                count = static_cast<int64_t>(ids_.size());
+            }
+
+            [[nodiscard]] uint64_t
+            ExtraChecks() const {
+                return extra_checks_.load(std::memory_order_relaxed);
+            }
+
+        private:
+            std::vector<int64_t> ids_;
+            mutable std::atomic<uint64_t> extra_checks_{0};
+        };
+
+        constexpr int64_t total = 32;
+        constexpr int64_t extra_info_size = 4;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::vector<float> vectors(total * dim);
+        std::vector<char> extra_infos(static_cast<uint64_t>(total * extra_info_size), 'N');
+        std::vector<int64_t> valid_ids;
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<float>(i % 8);
+            vectors[i * dim + 1] = static_cast<float>(i / 8);
+            vectors[i * dim + 2] = static_cast<float>((i * 3) % 7);
+            vectors[i * dim + 3] = static_cast<float>((i * 5) % 9);
+            if (i % 2 == 0) {
+                extra_infos[static_cast<uint64_t>(i * extra_info_size)] = 'Y';
+                valid_ids.push_back(ids[i]);
+            }
+        }
+
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["extra_info_size"].SetInt(extra_info_size);
+        params["index_param"]["graph_type"].SetString("nsw");
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+
+        auto base = make_dataset(ids, vectors, 0, total, dim);
+        base->ExtraInfos(extra_infos.data())->ExtraInfoSize(extra_info_size);
+        REQUIRE(index.value()->Build(base).has_value());
+
+        auto filter = std::make_shared<ExtraInfoAndIdsFilter>(valid_ids);
+        const std::string search_params =
+            R"({"hgraph":{"ef_search":64,"use_mci":true,"use_extra_info_filter":true,)"
+            R"("mci_seed_coverage":0.0,"mci_seed_ratio":0.3,"hgraph_valid_ratio_threshold":0.9}})";
+        auto res = index.value()->KnnSearch(
+            make_dataset(ids, vectors, 0, 1, dim), 6, search_params, filter);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        REQUIRE(res.value()->GetDim() > 0);
+        REQUIRE(filter->ExtraChecks() > 0);
+        for (int64_t i = 0; i < res.value()->GetDim(); ++i) {
+            REQUIRE(res.value()->GetIds()[i] % 2 == 0);
+        }
+    }
+
+    SECTION("use_conjugate_graph with MCI expands rerank_topk") {
+        constexpr int64_t total = 32;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::vector<float> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<float>(i % 8);
+            vectors[i * dim + 1] = static_cast<float>(i / 8);
+            vectors[i * dim + 2] = static_cast<float>((i * 5) % 7);
+            vectors[i * dim + 3] = static_cast<float>((i * 3) % 11);
+        }
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["use_conjugate_graph"].SetBool(true);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_dataset(ids, vectors, 0, total, dim)).has_value());
+
+        std::vector<int64_t> valid_ids;
+        for (int64_t i = 0; i < total; i += 2) {
+            valid_ids.push_back(ids[i]);
+        }
+        auto filter = std::make_shared<HalfRatioAllValidFilter>(valid_ids);
+        const std::string search_params =
+            R"({"hgraph":{"ef_search":40,"use_mci":true,"use_conjugate_graph_search":true,)"
+            R"("hgraph_valid_ratio_threshold":0.9}})";
+        auto res = index.value()->KnnSearch(
+            make_dataset(ids, vectors, 0, 1, dim), 5, search_params, filter);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("mci")");
+        REQUIRE(res.value()->GetDim() == 5);
+        for (int64_t i = 0; i < res.value()->GetDim(); ++i) {
+            REQUIRE(filter->CheckValid(res.value()->GetIds()[i]));
+        }
+    }
+
+    SECTION("non-exhaustive seeds with mci_packed_filter cover identity and remapped labels") {
+        const bool identity_labels = GENERATE(true, false);
+        CAPTURE(identity_labels);
+        constexpr int64_t total = 64;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), identity_labels ? 0 : 1000);
+        std::vector<float> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<float>(i % 8);
+            vectors[i * dim + 1] = static_cast<float>(i / 8);
+            vectors[i * dim + 2] = static_cast<float>((i * 3) % 9);
+            vectors[i * dim + 3] = static_cast<float>((i * 7) % 13);
+        }
+
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["build_thread_count"].SetInt(1);
+        params["index_param"]["mci_mcs"].SetInt(12);
+        params["index_param"]["mci_clique_max"].SetInt(3);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_dataset(ids, vectors, 0, total, dim)).has_value());
+        // Mark-remove one valid ID to cover deleted-ID filtering in collect_mci_valid_inner_ids.
+        REQUIRE(index.value()->Remove(ids[2]).value() == 1);
+
+        // Unsorted valid IDs with duplicates and out-of-range/unknown entries.
+        std::vector<int64_t> valid_ids;
+        for (int64_t i = total - 2; i >= 0; i -= 2) {
+            valid_ids.push_back(ids[i]);
+        }
+        valid_ids.push_back(ids[0]);
+        valid_ids.push_back(-5);
+        valid_ids.push_back(99999);
+        auto filter = std::make_shared<HalfRatioAllValidFilter>(valid_ids);
+
+        const std::string search_params =
+            R"({"hgraph":{"ef_search":64,"use_mci":true,"mci_seed_coverage":0.0,)"
+            R"("mci_seed_ratio":0.2,"mci_packed_filter":true,)"
+            R"("hgraph_valid_ratio_threshold":0.9}})";
+        auto res = index.value()->KnnSearch(
+            make_dataset(ids, vectors, 0, 1, dim), 8, search_params, filter);
+        REQUIRE(res.has_value());
+        const auto stats = vsag::JsonType::Parse(res.value()->GetStatistics());
+        REQUIRE(stats["mci_hybrid_route"].GetString() == "mci");
+        REQUIRE(stats["mci_seed_count"].GetInt() < 32);
+        REQUIRE(res.value()->GetDim() > 0);
+        for (int64_t i = 0; i < res.value()->GetDim(); ++i) {
+            const auto returned = res.value()->GetIds()[i];
+            REQUIRE(returned != ids[2]);
+            REQUIRE(filter->CheckValid(returned));
+        }
+    }
+}
+
+TEST_CASE(
+    "HGraph MCI covers duplicate build, sparse, int8 fallback, async add, and dense activation",
+    "[ut][HGraph][MCI]") {
+    constexpr int64_t dim = 4;
+
+    SECTION("fp32 build with duplicate labels uses contiguous persistent codes") {
+        constexpr int64_t total = 24;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), 0);
+        ids[5] = ids[0];  // Duplicate label triggers build_mci_clique_index(nullptr).
+        std::vector<float> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<float>(i % 6);
+            vectors[i * dim + 1] = static_cast<float>(i / 6);
+            vectors[i * dim + 2] = static_cast<float>((i * 3) % 7);
+            vectors[i * dim + 3] = static_cast<float>((i * 5) % 11);
+        }
+
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["build_thread_count"].SetInt(1);
+        params["index_param"]["mci_mcs"].SetInt(8);
+        params["index_param"]["mci_clique_max"].SetInt(3);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        auto build_res = index.value()->Build(make_dataset(ids, vectors, 0, total, dim));
+        REQUIRE(build_res.has_value());
+        REQUIRE(build_res.value().size() == 1);
+        const auto stats = vsag::JsonType::Parse(index.value()->GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total - 1);
+    }
+
+    SECTION("sparse HGraph with MCI covers sparse build and search") {
+        constexpr int64_t total = 16;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::vector<std::vector<uint32_t>> term_ids(total);
+        std::vector<std::vector<float>> term_vals(total);
+        std::vector<vsag::SparseVector> sparse_vecs(total);
+        for (int64_t i = 0; i < total; ++i) {
+            term_ids[i] = {static_cast<uint32_t>(i % 4), static_cast<uint32_t>(4 + (i % 4))};
+            term_vals[i] = {1.0F + static_cast<float>(i % 3), 0.5F + static_cast<float>(i % 5)};
+            sparse_vecs[i].len_ = static_cast<uint32_t>(term_ids[i].size());
+            sparse_vecs[i].ids_ = term_ids[i].data();
+            sparse_vecs[i].vals_ = term_vals[i].data();
+        }
+        auto base = vsag::Dataset::Make();
+        base->NumElements(total)
+            ->Dim(16)
+            ->Ids(ids.data())
+            ->SparseVectors(sparse_vecs.data())
+            ->Owner(false);
+
+        auto params = vsag::JsonType::Parse(R"({
+            "dtype": "sparse",
+            "metric_type": "ip",
+            "dim": 16,
+            "index_param": {
+                "base_quantization_type": "sparse",
+                "graph_type": "nsw",
+                "max_degree": 8,
+                "ef_construction": 32,
+                "build_thread_count": 1,
+                "mci_mcs": 8,
+                "mci_clique_max": 3,
+                "mci_alpha": 1.2
+            }
+        })");
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        auto build_res = index.value()->Build(base);
+        REQUIRE(build_res.has_value());
+        REQUIRE(build_res.value().empty());
+        auto query = vsag::Dataset::Make();
+        query->NumElements(1)->Dim(16)->SparseVectors(&sparse_vecs[0])->Owner(false);
+        auto search_res = index.value()->KnnSearch(query, 4, R"({"hgraph":{"ef_search":16}})");
+        REQUIRE(search_res.has_value());
+        REQUIRE(search_res.value()->GetDim() > 0);
+    }
+
+    SECTION("generic int8 MCI with outlier covers high-alpha fallback and coverage repair") {
+        constexpr int64_t total = 20;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::vector<int8_t> vectors(total * dim, 0);
+        for (int64_t i = 0; i < total - 1; ++i) {
+            vectors[i * dim] = static_cast<int8_t>((i / 5) * 20);
+            vectors[i * dim + 1] = static_cast<int8_t>((i % 5) * 2);
+            vectors[i * dim + 2] = static_cast<int8_t>((i * 3) % 7);
+            vectors[i * dim + 3] = static_cast<int8_t>((i * 5) % 9);
+        }
+        // Place last vector far away so it requires high-alpha fallback / coverage repair.
+        vectors[(total - 1) * dim] = 120;
+        vectors[(total - 1) * dim + 1] = -120;
+        vectors[(total - 1) * dim + 2] = 120;
+        vectors[(total - 1) * dim + 3] = -120;
+
+        auto base = vsag::Dataset::Make();
+        base->NumElements(total)
+            ->Dim(dim)
+            ->Ids(ids.data())
+            ->Int8Vectors(vectors.data())
+            ->Owner(false);
+
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["dtype"].SetString("int8");
+        params["index_param"]["base_quantization_type"].SetString("int8");
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["build_thread_count"].SetInt(1);
+        params["index_param"]["mci_mcs"].SetInt(6);
+        params["index_param"]["mci_clique_max"].SetInt(6);
+        params["index_param"]["mci_alpha"].SetFloat(1.05F);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(base).has_value());
+        const auto stats = vsag::JsonType::Parse(index.value()->GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
+    }
+
+    SECTION("parallel incremental add without thread pool uses std::async fallback") {
+        constexpr int64_t init_count = 16;
+        constexpr int64_t add_count = 260;
+        constexpr int64_t total = init_count + add_count;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::vector<float> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<float>(i % 8);
+            vectors[i * dim + 1] = static_cast<float>((i / 8) % 8);
+            vectors[i * dim + 2] = static_cast<float>((i * 3) % 11);
+            vectors[i * dim + 3] = static_cast<float>((i * 5) % 13);
+        }
+
+        auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        auto params = config["index_param"];
+        params["graph_type"].SetString("nsw");
+        params["build_thread_count"].SetInt(2);
+        params["mci_mcs"].SetInt(8);
+        params["mci_clique_max"].SetInt(3);
+        params["mci_incremental_clique_max"].SetInt(8);
+
+        vsag::IndexCommonParam common;
+        common.dim_ = dim;
+        common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+        common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+        common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+        common.thread_pool_ = nullptr;
+
+        vsag::HGraph index(vsag::HGraph::CheckAndMappingExternalParam(params, common), common);
+        REQUIRE(index.Build(make_dataset(ids, vectors, 0, init_count, dim)).empty());
+        REQUIRE(index.Add(make_dataset(ids, vectors, init_count, add_count, dim)).empty());
+        const auto stats = vsag::JsonType::Parse(index.GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
+    }
+
+    SECTION("dense activation order build exercises high-membership clique ranking") {
+        constexpr int64_t total = 96;
+        std::vector<int64_t> ids(total);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::vector<float> vectors(total * dim);
+        for (int64_t i = 0; i < total; ++i) {
+            vectors[i * dim] = static_cast<float>(i % 12) * 0.25F;
+            vectors[i * dim + 1] = static_cast<float>(i / 12) * 0.25F;
+            vectors[i * dim + 2] = static_cast<float>((i * 3) % 9) * 0.1F;
+            vectors[i * dim + 3] = static_cast<float>((i * 5) % 7) * 0.1F;
+        }
+        auto params = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+        params["index_param"]["graph_type"].SetString("nsw");
+        params["index_param"]["max_degree"].SetInt(48);
+        params["index_param"]["ef_construction"].SetInt(128);
+        params["index_param"]["build_thread_count"].SetInt(2);
+        params["index_param"]["mci_mcs"].SetInt(70);
+        params["index_param"]["mci_clique_max"].SetInt(2);
+        params["index_param"]["mci_alpha"].SetFloat(2.5F);
+        params["index_param"]["mci_clique_activation_order"].SetBool(true);
+
+        auto index = vsag::Factory::CreateIndex("hgraph", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->Build(make_dataset(ids, vectors, 0, total, dim)).has_value());
+        const auto stats = vsag::JsonType::Parse(index.value()->GetStats());
+        REQUIRE(stats["mci_has_index"].GetBool());
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == total);
     }
 }

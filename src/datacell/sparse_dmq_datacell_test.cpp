@@ -124,4 +124,89 @@ TEST_CASE("SparseDmqDataCell serializes an empty model", "[ut][SparseDmqDataCell
     REQUIRE(restored.TotalCount() == 0);
 }
 
+TEST_CASE("SparseDmqDataCell covers train, insert, codes, and model APIs",
+          "[ut][SparseDmqDataCell]") {
+    IndexCommonParam common_param;
+    common_param.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common_param.metric_ = MetricType::METRIC_TYPE_IP;
+    common_param.dim_ = 1024;
+
+    std::vector<uint32_t> ids_0{9, 2, 5};
+    std::vector<float> vals_0{0.8F, 0.2F, 0.5F};
+    std::vector<uint32_t> ids_1{7, 2, 9};
+    std::vector<float> vals_1{0.3F, 0.6F, 0.4F};
+    std::vector<SparseVector> vectors{
+        {static_cast<uint32_t>(ids_0.size()), ids_0.data(), vals_0.data()},
+        {static_cast<uint32_t>(ids_1.size()), ids_1.data(), vals_1.data()},
+    };
+
+    SECTION("train, resize, insert, prefetch, pair distance, and codes") {
+        auto cell = std::make_shared<SparseDmqDataCell>(1024, common_param);
+        REQUIRE_THROWS_AS(cell->Train(nullptr, 1), VsagException);
+        REQUIRE_THROWS_AS(cell->Train(vectors.data(), 0), VsagException);
+        REQUIRE_NOTHROW(cell->Train(vectors.data(), vectors.size()));
+
+        const uint64_t mem_before_resize = cell->GetMemoryUsage();
+        cell->Resize(1024);
+        REQUIRE(cell->GetMemoryUsage() >= mem_before_resize);
+
+        std::vector<InnerIdType> bad_idx{0, 5};
+        REQUIRE_THROWS_AS(cell->BatchInsertVector(vectors.data(), vectors.size(), bad_idx.data()),
+                          VsagException);
+
+        cell->BatchInsertVector(vectors.data(), vectors.size());
+        REQUIRE(cell->TotalCount() == 2);
+
+        const float pair_dist = cell->ComputePairVectors(0, 1);
+        REQUIRE(std::isfinite(pair_dist));
+        REQUIRE_THROWS_AS(cell->ComputePairVectors(0, 99), VsagException);
+
+        cell->Prefetch(0);
+        cell->Prefetch(99);
+
+        bool need_release = true;
+        const uint8_t* code_ptr = cell->GetCodesById(0, need_release);
+        REQUIRE(code_ptr != nullptr);
+        REQUIRE_FALSE(need_release);
+        cell->Release(code_ptr);
+
+        std::vector<uint8_t> code_copy(256, 0);
+        REQUIRE(cell->GetCodesById(0, code_copy.data()));
+        REQUIRE_THROWS_AS(cell->GetCodesById(0, static_cast<uint8_t*>(nullptr)), VsagException);
+        REQUIRE_THROWS_AS(cell->GetCodesById(99, code_copy.data()), VsagException);
+
+        std::vector<uint8_t> encoded(256, 0);
+        REQUIRE(cell->Encode(reinterpret_cast<const float*>(&vectors[0]), encoded.data()));
+        SparseVector decoded_via_decode;
+        REQUIRE(cell->Decode(encoded.data(), reinterpret_cast<float*>(&decoded_via_decode)));
+        REQUIRE(decoded_via_decode.len_ == vectors[0].len_);
+        common_param.allocator_->Deallocate(decoded_via_decode.ids_);
+        common_param.allocator_->Deallocate(decoded_via_decode.vals_);
+
+        auto other_allocator = SafeAllocator::FactoryDefaultAllocator();
+        SparseVector decoded_other;
+        cell->GetSparseVectorByInnerId(0, &decoded_other, other_allocator.get());
+        REQUIRE(decoded_other.len_ == vectors[0].len_);
+        other_allocator->Deallocate(decoded_other.ids_);
+        other_allocator->Deallocate(decoded_other.vals_);
+
+        REQUIRE_THROWS_AS(cell->ExportModel(nullptr), VsagException);
+        REQUIRE_NOTHROW(cell->ExportModel(cell));
+        auto exported_cell = std::make_shared<SparseDmqDataCell>(1024, common_param);
+        REQUIRE_NOTHROW(cell->ExportModel(exported_cell));
+        REQUIRE(exported_cell->GetMemoryUsage() > 0);
+    }
+
+    SECTION("single InsertVector with default and explicit id") {
+        auto default_id_cell = std::make_shared<SparseDmqDataCell>(1024, common_param);
+        REQUIRE_THROWS_AS(default_id_cell->InsertVector(nullptr), VsagException);
+        default_id_cell->InsertVector(&vectors[0]);
+        REQUIRE(default_id_cell->TotalCount() == 1);
+
+        auto explicit_id_cell = std::make_shared<SparseDmqDataCell>(1024, common_param);
+        explicit_id_cell->InsertVector(&vectors[0], 0);
+        REQUIRE(explicit_id_cell->TotalCount() == 1);
+    }
+}
+
 }  // namespace vsag

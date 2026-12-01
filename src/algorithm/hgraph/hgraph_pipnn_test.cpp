@@ -456,6 +456,18 @@ TEST_CASE("HGraph validates PiPNN graph type and data boundary", "[ut][pipnn][hg
         parameter["deduplicate_storage"].SetBool(true);
         REQUIRE_NOTHROW(MakePiPNNIndex(parameter, common_param));
     }
+    SECTION("incremental L2 duplicate detection requires exact rows") {
+        auto parameter = MakePiPNNHGraphParam();
+        parameter["pipnn_incremental_add"].SetBool(true);
+        parameter["support_duplicate"].SetBool(true);
+        REQUIRE_NOTHROW(MakePiPNNIndex(parameter, common_param));
+
+        parameter["duplicate_distance_threshold"].SetFloat(0.25F);
+        REQUIRE_THROWS_AS(MakePiPNNIndex(parameter, common_param), vsag::VsagException);
+
+        parameter["pipnn_incremental_add"].SetBool(false);
+        REQUIRE_NOTHROW(MakePiPNNIndex(parameter, common_param));
+    }
     SECTION("non-fp32 base codes") {
         auto parameter = MakePiPNNHGraphParam();
         parameter["base_quantization_type"].SetString("sq8");
@@ -700,24 +712,43 @@ CheckHalfPiPNNQuantizer(bool bf16, vsag::MetricType metric, const std::string& c
     }
 }
 
+void
+CheckHalfPiPNNRepresentative(vsag::MetricType metric) {
+    const bool bf16 = GENERATE(false, true);
+    const std::string configuration = GENERATE("fp32", "sq8", "pq", "rom, sq8_uniform", "split3+5");
+    CheckHalfPiPNNQuantizer(bf16, metric, configuration);
+}
+
 }  // namespace
 
-TEST_CASE("HGraph PiPNN sampled half input covers FP32 quantizers and split3+5",
+TEST_CASE("HGraph PiPNN sampled half input representative quantizers l2",
           "[ut][pipnn][hgraph][half_input][quantizer_matrix]") {
+    CheckHalfPiPNNRepresentative(vsag::MetricType::METRIC_TYPE_L2SQR);
+}
+
+TEST_CASE("HGraph PiPNN sampled half input representative quantizers ip",
+          "[ut][pipnn][hgraph][half_input][quantizer_matrix]") {
+    CheckHalfPiPNNRepresentative(vsag::MetricType::METRIC_TYPE_IP);
+}
+
+TEST_CASE("HGraph PiPNN sampled half input representative quantizers cosine",
+          "[ut][pipnn][hgraph][half_input][quantizer_matrix]") {
+    CheckHalfPiPNNRepresentative(vsag::MetricType::METRIC_TYPE_COSINE);
+}
+
+TEST_CASE("HGraph PiPNN sampled half input extended quantizer matrix",
+          "[ut][pipnn][hgraph][half_input][quantizer_matrix][nightly_matrix]") {
     const bool bf16 = GENERATE(false, true);
     const auto metric = GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR,
                                  vsag::MetricType::METRIC_TYPE_IP,
                                  vsag::MetricType::METRIC_TYPE_COSINE);
-    const std::string configuration = GENERATE("fp32",
-                                               "fp16",
+    const std::string configuration = GENERATE("fp16",
                                                "bf16",
-                                               "sq8",
                                                "sq4",
                                                "sq8_uniform",
                                                "sq4_uniform",
                                                "sq8_local",
                                                "sq4_local",
-                                               "pq",
                                                "pqfs",
                                                "rabitq",
                                                "rom, fp32",
@@ -725,7 +756,6 @@ TEST_CASE("HGraph PiPNN sampled half input covers FP32 quantizers and split3+5",
                                                "rom, bf16",
                                                "rom, sq8",
                                                "rom, sq4",
-                                               "rom, sq8_uniform",
                                                "rom, sq4_uniform",
                                                "rom, pq",
                                                "rom, pqfs",
@@ -733,7 +763,6 @@ TEST_CASE("HGraph PiPNN sampled half input covers FP32 quantizers and split3+5",
                                                "pca, rom, sq8_uniform",
                                                "fht, sq8_uniform",
                                                "mrle, fp32",
-                                               "split3+5",
                                                "mrle, split3+5");
     CheckHalfPiPNNQuantizer(bf16, metric, configuration);
 }
