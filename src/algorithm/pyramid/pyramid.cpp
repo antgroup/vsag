@@ -682,6 +682,23 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
     }
     const auto data_num = static_cast<int64_t>(input_indices.size());
 
+    const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
+        if (data_num == input_count) {
+            ParallelBatchInsertVector(codes,
+                                      static_cast<InnerIdType>(data_num),
+                                      nullptr,
+                                      this->thread_pool_.get(),
+                                      this->build_thread_count_,
+                                      [this, data_vectors](InnerIdType begin) {
+                                          return element_ptr(data_vectors, begin);
+                                      });
+            return;
+        }
+        for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
+            codes->InsertVector(element_ptr(data_vectors, input_indices[inner_id]), inner_id);
+        }
+    };
+
     // A datacell's initial logical capacity may not have physical backing yet. As in
     // prepare_add_batch(), parallel writes are safe only after Resize actually grows each store.
     const bool storage_preallocated =
@@ -699,22 +716,6 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         }
     }
 
-    const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
-        if (data_num == input_count) {
-            ParallelBatchInsertVector(codes,
-                                      static_cast<InnerIdType>(data_num),
-                                      nullptr,
-                                      this->thread_pool_.get(),
-                                      this->build_thread_count_,
-                                      [this, data_vectors](InnerIdType begin) {
-                                          return element_ptr(data_vectors, begin);
-                                      });
-            return;
-        }
-        for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
-            codes->InsertVector(element_ptr(data_vectors, input_indices[inner_id]), inner_id);
-        }
-    };
     if (optimized_build_codes_ != nullptr) {
         AddBatch batch(allocator_);
         batch.storage_preallocated = storage_preallocated;
