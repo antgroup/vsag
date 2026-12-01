@@ -639,6 +639,23 @@ Pyramid::run_parallel_insertions(
     drain_futures(futures, submit_exception);
 }
 
+FlattenInterfacePtr
+Pyramid::existing_route_build_codes() const {
+    const bool use_precise = has_precise_reorder();
+    auto codes = construction_codes();
+    const auto& params = static_cast<const PyramidParameters&>(*create_param_ptr_);
+    const auto& quantizer =
+        (use_precise ? params.precise_codes_param : params.base_codes_param)->quantizer_parameter;
+    const auto tq = std::dynamic_pointer_cast<TransformQuantizerParameter>(quantizer);
+    // Plain base split follows HGraph's raw/SQ8 routing policy. Precise split and
+    // transformed split stores can supply their own symmetric distances.
+    if (codes->SupportSplitCodeStorage() and (use_precise or tq != nullptr)) {
+        return codes;
+    }
+    const auto name = tq ? tq->GetBottomQuantizationName() : quantizer->GetTypeName();
+    return name == QUANTIZATION_TYPE_VALUE_RABITQ ? raw_vector_ : codes;
+}
+
 std::vector<int64_t>
 Pyramid::build_by_batch_graph(const DatasetPtr& base) {
     const int64_t input_count = base->GetNumElements();
@@ -665,6 +682,23 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
     }
     const auto data_num = static_cast<int64_t>(input_indices.size());
 
+    const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
+        if (data_num == input_count) {
+            ParallelBatchInsertVector(codes,
+                                      static_cast<InnerIdType>(data_num),
+                                      nullptr,
+                                      this->thread_pool_.get(),
+                                      this->build_thread_count_,
+                                      [this, data_vectors](InnerIdType begin) {
+                                          return element_ptr(data_vectors, begin);
+                                      });
+            return;
+        }
+        for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
+            codes->InsertVector(element_ptr(data_vectors, input_indices[inner_id]), inner_id);
+        }
+    };
+
     // A datacell's initial logical capacity may not have physical backing yet. As in
     // prepare_add_batch(), parallel writes are safe only after Resize actually grows each store.
     const bool storage_preallocated =
@@ -688,22 +722,6 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         batch.input_indices = input_indices;
         encode_add_batch(base, batch);
     } else {
-        const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
-            if (data_num == input_count) {
-                ParallelBatchInsertVector(codes,
-                                          static_cast<InnerIdType>(data_num),
-                                          nullptr,
-                                          this->thread_pool_.get(),
-                                          this->build_thread_count_,
-                                          [this, data_vectors](InnerIdType begin) {
-                                              return element_ptr(data_vectors, begin);
-                                          });
-                return;
-            }
-            for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
-                codes->InsertVector(element_ptr(data_vectors, input_indices[inner_id]), inner_id);
-            }
-        };
         insert_codes(base_codes_);
         if (has_precise_reorder()) {
             insert_codes(precise_codes_);
@@ -792,6 +810,7 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 std::copy_n(rows[i], dim_, pipnn_exact_rows_.Row(i));
             }
         }
+        FlattenInterfacePtr route_codes;
         for (const auto& [hname, hierarchy] : hierarchies_) {
             auto pipnn_parameter = pipnn_param_;
             pipnn_parameter.alpha = hierarchy->alpha;
@@ -901,38 +920,38 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 const auto max_route = std::max_element(route_levels.begin(), route_levels.end());
                 const int max_route_level = max_route == route_levels.end() ? -1 : *max_route;
                 if (max_route != route_levels.end() and max_route_level >= 0) {
+                    if (!pipnn_parameter.incremental_add && route_codes == nullptr) {
+                        route_codes = existing_route_build_codes();
+                        if (route_codes == nullptr) {
+                            route_codes = ODescent::MakeSQ8BuildFlatten(common_param_);
+                            route_codes->Train(data_vectors, input_count);
+                            route_codes->Resize(data_num);
+                            insert_codes(route_codes);
+                        }
+                    }
                     root.entry_point_ =
                         static_cast<InnerIdType>(std::distance(route_levels.begin(), max_route));
                     root.routing_->graphs.reserve(static_cast<uint64_t>(max_route_level) + 1);
                 }
                 for (int level = 0; level <= max_route_level; ++level) {
                     Vector<InnerIdType> route_ids(allocator_);
-                    Vector<const float*> route_rows(allocator_);
-                    Vector<const uint16_t*> half_route_rows(allocator_);
                     for (InnerIdType id = 0; id < data_num; ++id) {
                         if (route_levels[id] >= level) {
                             route_ids.emplace_back(id);
-                            if (half_input) {
-                                half_route_rows.emplace_back(half_rows[id]);
-                            } else {
-                                route_rows.emplace_back(rows[id]);
-                            }
                         }
                     }
                     auto route_graph = root.make_route_graph();
                     route_graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
-                    if (half_input) {
-                        pipnn_builder.Build(
-                            route_graph, route_ids, half_route_rows, common_param_.data_type_);
+                    if (pipnn_parameter.incremental_add) {
+                        auto state = std::make_shared<PiPNNIncrementalState>();
+                        pipnn_builder.UpdateFromSharedRows(route_graph, route_ids, rows, *state);
+                        pipnn_graph_states_[route_graph.get()] = std::move(state);
                     } else {
-                        if (pipnn_parameter.incremental_add) {
-                            auto state = std::make_shared<PiPNNIncrementalState>();
-                            pipnn_builder.UpdateFromSharedRows(
-                                route_graph, route_ids, rows, *state);
-                            pipnn_graph_states_[route_graph.get()] = std::move(state);
-                        } else {
-                            pipnn_builder.Build(route_graph, route_ids, route_rows);
-                        }
+                        auto route_param = std::make_shared<ODescentParameter>(*odescent_param_);
+                        route_param->max_degree = route_graph->MaximumDegree();
+                        route_param->alpha = hierarchy->alpha;
+                        ODescent builder(route_param, route_codes, allocator_, thread_pool_.get());
+                        builder.BuildRouteGraph(route_ids, route_graph, build_thread_count_);
                     }
                     root.routing_->graphs.emplace_back(std::move(route_graph));
                 }

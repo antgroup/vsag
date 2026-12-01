@@ -657,6 +657,10 @@ private:
         return base_codes_;
     }
 
+    // Null requests a temporary SQ8 store for PiPNN root routing.
+    [[nodiscard]] FlattenInterfacePtr
+    existing_route_build_codes() const;
+
     [[nodiscard]] FlattenInterfacePtr
     decodable_codes() const {
         return raw_vector_ != nullptr ? raw_vector_

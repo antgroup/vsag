@@ -41,7 +41,6 @@
 #include "io/memory_io/memory_io_parameter.h"
 #include "io/user_defined_io/user_defined_io_parameter.h"
 #include "pipnn_storage_build.h"
-#include "quantization/scalar_quantization/scalar_quantizer_parameter.h"
 #include "simd/bf16_simd.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
@@ -58,10 +57,6 @@ make_temporary_sq8_flatten(MetricType metric,
                            int64_t extra_info_size,
                            const std::shared_ptr<SafeThreadPool>& thread_pool,
                            Allocator* allocator) {
-    auto sq8_param = std::make_shared<FlattenDataCellParameter>();
-    sq8_param->quantizer_parameter = std::make_shared<ScalarQuantizerParameter<8>>();
-    sq8_param->io_parameter = std::make_shared<MemoryIOParameter>();
-
     IndexCommonParam common_param;
     common_param.metric_ = metric;
     common_param.data_type_ = data_type;
@@ -69,7 +64,7 @@ make_temporary_sq8_flatten(MetricType metric,
     common_param.extra_info_size_ = extra_info_size;
     common_param.thread_pool_ = thread_pool;
     common_param.allocator_ = std::shared_ptr<Allocator>(allocator, [](Allocator*) {});
-    return FlattenInterface::MakeInstance(sq8_param, common_param);
+    return ODescent::MakeSQ8BuildFlatten(common_param);
 }
 
 static FlattenInterfacePtr
@@ -631,18 +626,11 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
             use_pipnn ? std::make_shared<ODescentParameter>(*route_odescent_param)
                       : route_odescent_param;
         current_route_odescent_param->max_degree = bottom_graph_->MaximumDegree() / 2;
-        if (use_pipnn and this->thread_pool_ != nullptr and this->build_thread_count_ > 1 and
-            not route_graph_id.empty()) {
-            const uint64_t worker_count =
-                std::min<uint64_t>(this->build_thread_count_, route_graph_id.size());
-            current_route_odescent_param->block_size =
-                static_cast<int64_t>((route_graph_id.size() + worker_count - 1) / worker_count);
-        }
         ODescent sparse_odescent_builder(
             current_route_odescent_param, build_data, allocator_, this->thread_pool_.get());
         auto graph = this->generate_one_route_graph();
-        sparse_odescent_builder.Build(route_graph_id);
-        sparse_odescent_builder.SaveGraph(graph);
+        sparse_odescent_builder.BuildRouteGraph(
+            route_graph_id, graph, use_pipnn ? this->build_thread_count_ : 1);
         this->route_graphs_.emplace_back(graph);
     }
     // The level walk above is the only place that selects an entry point, and a fixed-seed

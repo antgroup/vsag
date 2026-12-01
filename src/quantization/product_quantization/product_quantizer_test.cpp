@@ -15,6 +15,7 @@
 
 #include "product_quantizer.h"
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -90,6 +91,20 @@ TEST_CASE("ProductQuantizer Compute", "[ut][ProductQuantizer]") {
             TestComputeMetricPQ<metrics[2]>(dim, pq_dim, count, error);
         }
     }
+}
+
+TEMPLATE_TEST_CASE("ProductQuantizer pairwise distance ranks aligned codes first",
+                   "[ut][ProductQuantizer][pq_pair_order]",
+                   ProductQuantizer<MetricType::METRIC_TYPE_IP>,
+                   ProductQuantizer<MetricType::METRIC_TYPE_COSINE>) {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    TestType quantizer(1, 1, allocator.get());
+    quantizer.codebooks_[0] = 1.0F;
+    quantizer.codebooks_[1] = -1.0F;
+    const uint8_t positive = 0;
+    const uint8_t negative = 1;
+    CHECK(quantizer.Compute(&positive, &positive) == 0.0F);
+    CHECK(quantizer.Compute(&positive, &negative) == 2.0F);
 }
 
 template <MetricType metric>
