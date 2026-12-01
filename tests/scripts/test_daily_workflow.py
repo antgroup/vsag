@@ -14,7 +14,7 @@ from scripts.testing import daily_entry, daily_plan
 from tests.scripts.test_dependency_workflows import job_text
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW = ROOT / ".github/workflows/daily_test.yml"
+WORKFLOW = ROOT / ".github/workflows/nightly-ci.yml"
 
 
 def job_dependencies(body):
@@ -172,7 +172,7 @@ class DailyWorkflowTests(unittest.TestCase):
     def test_nightly_schedule_and_display_name(self):
         text = WORKFLOW.read_text()
         self.assertEqual(re.findall(r'(?m)^    - cron: ["\x27]([^"\x27]+)', text),
-                         ["17 11 * * *", "23 3 * * 1"])
+                         ["1 9 * * *", "23 3 * * 1"])
         self.assertTrue(text.startswith("name: Nightly CI\n"))
         self.assertNotIn("01 08 * * 1-5", text)
 

@@ -2,26 +2,26 @@
 
 Tracking: [CI layering plan #3225](https://github.com/antgroup/vsag/issues/3225).
 Nightly CI runs the complete regression profile on upstream `main` every day at
-**19:17 Asia/Shanghai (11:17 UTC, `17 11 * * *`)**. Only that cron in the canonical
+**17:01 Asia/Shanghai (09:01 UTC, `1 9 * * *`)**. Only that cron in the canonical
 repository selects regression; the weekly build-performance cron remains separate.
 The former weekday runtime Performance cron is removed; its manual profile remains
 available. Future performance regression on dedicated Team CI resources is separate
 work, not enabled here.
 
-The workflow filename `daily_test.yml`, helper names, `VSAG_DAILY_*` variables,
-`[daily]` test tags and artifact identifiers stay unchanged for compatibility.
-The Actions entry is **Nightly CI**, with one final **Nightly Summary**.
+**Nightly CI** is defined in `.github/workflows/nightly-ci.yml` and publishes
+one final **Nightly Summary**. Helper names, `VSAG_DAILY_*` variables,
+`[daily]` test tags, and artifact identifiers retain their existing names.
 The same run updates the README coverage badge after Summary when its Coverage
 job succeeds. Publication only runs for the upstream main regression schedule.
-GitHub may delay scheduled dispatch: 19:17–05:17 is the intended operating window,
+GitHub may delay scheduled dispatch: 17:01–03:01 is the intended operating window,
 not a guaranteed local-clock finish. The enforced ten-hour allowance starts at the
-actual attempt start; a delayed dispatch can therefore finish after 05:17.
+actual attempt start; a delayed dispatch can therefore finish after 03:01.
 
 ## Budget contract
 
-The operating target is **19:17–05:17 Asia/Shanghai**, or **600 elapsed minutes**
+The operating target is **17:01–03:01 Asia/Shanghai**, or **600 elapsed minutes**
 per attempt: 570 minutes for execution, 30 for cleanup/reporting. Manual runs use
-the same ten-hour duration starting at the attempt's start, without waiting for 19:17.
+the same ten-hour duration starting at the attempt's start, without waiting for 17:01.
 The execution cutoff is frozen separately from the original source/date context,
 so retrying a failed lane gets a fresh execution window while retaining its original
 weekly selection. A local invocation without `window.json` gets a fresh process-local

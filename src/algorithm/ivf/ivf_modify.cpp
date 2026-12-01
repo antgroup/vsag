@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "ivf.h"  // IWYU pragma: keep
+#include "ivf_nearest_partition.h"
 
 namespace vsag {
 
@@ -24,10 +25,26 @@ IVF::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
     uint32_t delete_count = 0;
     if (mode == RemoveMode::MARK_REMOVE) {
         std::scoped_lock label_lock(this->label_lookup_mutex_);
+        const auto* nearest = dynamic_cast<const IVFNearestPartition*>(partition_strategy_.get());
+        if (nearest != nullptr && not nearest->GetMedoidLabels().empty()) {
+            // Validate the entire batch before modifying the label table.
+            for (auto id : ids) {
+                CHECK_ARGUMENT(not nearest->IsMedoidLabel(id), "cannot remove an IVF medoid ID");
+            }
+        }
         delete_count = this->label_table_->MarkRemove(ids);
         delete_count_ += delete_count;
     }
     return delete_count;
+}
+
+bool
+IVF::UpdateId(int64_t old_id, int64_t new_id) {
+    const auto* nearest = dynamic_cast<const IVFNearestPartition*>(partition_strategy_.get());
+    const bool renames_medoid =
+        old_id != new_id && nearest != nullptr && nearest->IsMedoidLabel(old_id);
+    CHECK_ARGUMENT(not renames_medoid, "cannot rename an IVF medoid ID");
+    return InnerIndexInterface::UpdateId(old_id, new_id);
 }
 
 void

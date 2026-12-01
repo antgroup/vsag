@@ -16,10 +16,14 @@
 
 #include <algorithm>
 #include <catch2/generators/catch_generators.hpp>
+#include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <vector>
 
+#include "attr/executor/executor.h"
+#include "datacell/attribute_inverted_interface.h"
 #include "datacell/flatten_datacell.h"
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
@@ -31,7 +35,10 @@
 #include "impl/reorder/flatten_reorder.h"
 #include "index_common_param.h"
 #include "io/memory_io/memory_io_parameter.h"
+#include "quantization/quantizer_parameter.h"
 #include "unittest.h"
+#include "utils/lock_strategy.h"
+#include "utils/timer.h"
 
 namespace vsag {
 
@@ -618,6 +625,863 @@ TEST_CASE("HGraph RaBitQ route honors one-bit search switch", "[ut][HGraphRaBitQ
         REQUIRE(failed_candidate != failed_full_candidates.end());
         REQUIRE(failed_candidate->full_distance == std::numeric_limits<float>::max());
         REQUIRE(failed_full_statistics.rabitq_full_count.load() == 2);
+    }
+}
+
+namespace {
+
+class TestAttrExecutor final : public Executor {
+public:
+    TestAttrExecutor(Allocator* allocator,
+                     const AttrInvertedInterfacePtr& attr_index,
+                     std::function<bool(LabelType)> predicate)
+        : Executor(allocator, nullptr, attr_index) {
+        this->filter_ = new WhiteListFilter(std::move(predicate));
+    }
+
+    Filter*
+    Run(BucketIdType /*bucket_id*/) override {
+        return this->filter_;
+    }
+};
+
+class FallbackTraversalSplitDataCell final
+    : public RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR, MemoryIO> {
+public:
+    using Base = RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR, MemoryIO>;
+    using Base::Base;
+
+    bool
+    GetFusedTraversalQuery(const ComputerInterfacePtr& /*computer*/,
+                           RaBitQFusedTraversalQuery* /*query*/) const override {
+        return false;
+    }
+};
+
+struct FusedGraphFixture {
+    FlattenInterfacePtr flatten;
+    std::shared_ptr<RaBitQSplitDataCellInterface> split;
+    HGraphRaBitQFusedDataCellPtr graph;
+    std::vector<float> vectors;
+    std::vector<std::vector<uint8_t>> filters;
+    std::vector<std::vector<uint8_t>> supplements;
+    std::vector<uint32_t> clusters;
+};
+
+FusedGraphFixture
+make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
+                   uint64_t dim,
+                   uint64_t base_bits,
+                   uint64_t filter_bits,
+                   InnerIdType node_count,
+                   bool support_duplicate,
+                   bool external_supplement,
+                   bool force_fallback_traversal) {
+    constexpr InnerIdType train_count = 256;
+    constexpr uint32_t cluster_count = 16;
+    FusedGraphFixture fixture;
+    fixture.vectors = fixtures::generate_vectors(train_count, dim, false, 101);
+
+    auto quant_json = JsonType::Parse(R"({
+        "type": "rabitq",
+        "rabitq_version": "split",
+        "rabitq_bits_per_dim_query": 32,
+        "rabitq_bits_per_dim_base": 8,
+        "rabitq_bits_per_dim_filter": 2,
+        "use_fht": true
+    })");
+    quant_json["rabitq_bits_per_dim_base"].SetUint64(base_bits);
+    quant_json["rabitq_bits_per_dim_filter"].SetUint64(filter_bits);
+
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = static_cast<int64_t>(dim);
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    if (force_fallback_traversal) {
+        auto quant_param = QuantizerParameter::GetQuantizerParameterByJson(quant_json);
+        auto io_param = std::make_shared<MemoryIOParameter>();
+        fixture.flatten =
+            std::make_shared<FallbackTraversalSplitDataCell>(quant_param, io_param, common_param);
+    } else {
+        auto param_json = JsonType::Parse(R"({
+            "codes_type": "rabitq_split",
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {}
+        })");
+        param_json["quantization_params"].SetJson(quant_json);
+        auto param = std::make_shared<FlattenDataCellParameter>();
+        param->FromJson(param_json);
+        fixture.flatten = FlattenInterface::MakeInstance(param, common_param);
+    }
+    fixture.flatten->Train(fixture.vectors.data(), train_count);
+    fixture.split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(fixture.flatten);
+    REQUIRE(fixture.split != nullptr);
+    fixture.split->TrainFusedCodec(fixture.vectors.data(), train_count, cluster_count);
+
+    auto graph_param = std::make_shared<GraphDataCellParameter>();
+    graph_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    graph_param->max_degree_ = 8;
+    graph_param->init_max_capacity_ = node_count;
+    graph_param->support_duplicate_ = support_duplicate;
+    std::shared_ptr<FusedSupplementStorage> ext_storage =
+        external_supplement ? std::static_pointer_cast<FusedSupplementStorage>(fixture.split)
+                            : nullptr;
+    fixture.graph = std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
+                                                                fixture.split->OneBitCodeSize(),
+                                                                fixture.split->SupplementCodeSize(),
+                                                                common_param,
+                                                                ext_storage);
+    fixture.filters.resize(node_count);
+    fixture.supplements.resize(node_count);
+    fixture.clusters.resize(node_count);
+    for (InnerIdType id = 0; id < node_count; ++id) {
+        fixture.filters[id].resize(fixture.split->OneBitCodeSize());
+        fixture.supplements[id].resize(fixture.split->SupplementCodeSize());
+        REQUIRE(fixture.split->EncodeFused(fixture.vectors.data() + static_cast<uint64_t>(id) * dim,
+                                           fixture.filters[id].data(),
+                                           fixture.supplements[id].data(),
+                                           &fixture.clusters[id]));
+        fixture.graph->SetNodeCodes(id,
+                                    static_cast<LabelType>(id),
+                                    fixture.clusters[id],
+                                    fixture.filters[id].data(),
+                                    fixture.supplements[id].data());
+    }
+
+    // Build a 2-hop graph with >5 neighbors from node 0 so both Batch4 and tail loops execute.
+    Vector<InnerIdType> neighbors0(allocator.get());
+    for (InnerIdType id = 1; id < std::min<InnerIdType>(node_count, 7); ++id) {
+        neighbors0.push_back(id);
+    }
+    fixture.graph->InsertNeighborsById(0, neighbors0);
+    Vector<InnerIdType> neighbors1(allocator.get());
+    for (InnerIdType id = 7; id < node_count; ++id) {
+        neighbors1.push_back(id);
+    }
+    fixture.graph->InsertNeighborsById(1, neighbors1);
+    Vector<InnerIdType> empty_neighbors(allocator.get());
+    for (InnerIdType id = 2; id < node_count; ++id) {
+        fixture.graph->InsertNeighborsById(id, empty_neighbors);
+    }
+    if (support_duplicate and node_count >= 12) {
+        fixture.graph->SetDuplicateId(0, node_count - 1);
+        fixture.graph->SetDuplicateId(2, node_count - 2);
+    }
+    return fixture;
+}
+
+void
+init_reasoning_targets(ReasoningContext& reasoning, InnerIdType node_count, Allocator* allocator) {
+    Vector<int64_t> labels(allocator);
+    UnorderedMap<int64_t, InnerIdType> map(allocator);
+    for (InnerIdType id = 0; id < node_count; ++id) {
+        labels.push_back(static_cast<int64_t>(id));
+        map[static_cast<int64_t>(id)] = id;
+    }
+    reasoning.InitializeExpectedTargets(labels, map);
+}
+
+}  // namespace
+
+TEST_CASE("HGraph RaBitQ searcher AffineScorer<1> and LegacyOneBitScorer",
+          "[ut][HGraphRaBitQSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr InnerIdType node_count = 12;
+
+    SECTION("filter_bits=1 reorder_bits=3 uses AffineScorer<1> in Search and Route") {
+        constexpr uint64_t dim = 64;
+        auto fx = make_fused_fixture(allocator, dim, 4, 1, node_count, false, false, false);
+        REQUIRE_FALSE(fx.split->UsesLegacyHnswFusedCodec());
+        REQUIRE(fx.split->FusedFilterBits() == 1);
+        REQUIRE(fx.split->FusedSupplementBits() == 3);
+
+        IndexCommonParam common_param;
+        common_param.allocator_ = allocator;
+        common_param.dim_ = dim;
+        common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+        HGraphRaBitQSearcher searcher(common_param, nullptr);
+
+        auto computer = fx.split->FactoryFusedComputer(fx.vectors.data());
+        REQUIRE(computer != nullptr);
+        const auto routed_fast = searcher.Route(fx.graph, fx.graph, fx.flatten, computer, 0, true);
+        const auto routed_full = searcher.Route(fx.graph, fx.graph, fx.flatten, computer, 0, false);
+        REQUIRE(routed_fast < node_count);
+        REQUIRE(routed_full < node_count);
+
+        for (const uint64_t ef : {uint64_t{8}, uint64_t{50}}) {
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = ef;
+            param.topk = 4;
+            param.rerank_topk = 4;
+            param.enable_rabitq_one_bit_search = true;
+            param.enable_reorder = true;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            RaBitQCandidateVector candidates(allocator.get());
+            SearchStatistics stats;
+            QueryContext ctx;
+            ctx.alloc = allocator.get();
+            ctx.stats = &stats;
+            ctx.rabitq_error_rate = 1.5F;
+            bool finalized = false;
+            auto res = searcher.Search(fx.graph,
+                                       fx.flatten,
+                                       visited,
+                                       fx.vectors.data(),
+                                       param,
+                                       &ctx,
+                                       &candidates,
+                                       &finalized);
+            REQUIRE(res != nullptr);
+            REQUIRE(finalized);
+            REQUIRE(res->Size() == 4);
+            REQUIRE(stats.rabitq_filter_count.load() > 0);
+            REQUIRE(stats.rabitq_full_count.load() > 0);
+        }
+
+        // Corrupt filter metadata on node 1 to cover invalid-estimate fallback in AffineScorer<1>.
+        RaBitQFusedTraversalQuery tq;
+        REQUIRE(fx.split->GetFusedTraversalQuery(computer, &tq));
+        const float nan_val = std::numeric_limits<float>::quiet_NaN();
+        auto broken_filter = fx.filters[1];
+        std::memcpy(broken_filter.data() + tq.one_bit_metadata_offset, &nan_val, sizeof(nan_val));
+        fx.graph->SetNodeCodes(
+            1, 1, fx.clusters[1], broken_filter.data(), fx.supplements[1].data());
+        REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, computer, 0, true) < node_count);
+
+        InnerSearchParam no_reorder_param;
+        no_reorder_param.ep = 0;
+        no_reorder_param.ef = 10;
+        no_reorder_param.topk = 4;
+        no_reorder_param.enable_rabitq_one_bit_search = true;
+        no_reorder_param.enable_reorder = false;
+        auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+        auto res = searcher.Search(
+            fx.graph, fx.flatten, visited, fx.vectors.data(), no_reorder_param, nullptr, nullptr);
+        REQUIRE(res != nullptr);
+        REQUIRE(res->Size() == 4);
+    }
+
+    SECTION("filter_bits=1 reorder_bits=7 uses LegacyOneBitScorer on dim=64 and dim=70") {
+        for (const uint64_t dim : {uint64_t{64}, uint64_t{70}}) {
+            CAPTURE(dim);
+            auto fx = make_fused_fixture(allocator, dim, 8, 1, node_count, false, false, false);
+            REQUIRE(fx.split->UsesLegacyHnswFusedCodec());
+
+            IndexCommonParam common_param;
+            common_param.allocator_ = allocator;
+            common_param.dim_ = static_cast<int64_t>(dim);
+            common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+            HGraphRaBitQSearcher searcher(common_param, nullptr);
+
+            auto computer = fx.split->FactoryFusedComputer(fx.vectors.data());
+            REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, computer, 0, true) < node_count);
+            REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, computer, 0, false) <
+                    node_count);
+
+            for (const uint64_t ef : {uint64_t{8}, uint64_t{50}}) {
+                InnerSearchParam param;
+                param.ep = 0;
+                param.ef = ef;
+                param.topk = 4;
+                param.rerank_topk = 4;
+                param.enable_rabitq_one_bit_search = true;
+                param.enable_reorder = true;
+                auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+                RaBitQCandidateVector candidates(allocator.get());
+                SearchStatistics stats;
+                QueryContext ctx;
+                ctx.alloc = allocator.get();
+                ctx.stats = &stats;
+                ctx.rabitq_error_rate = 2.0F;
+                auto res = searcher.Search(
+                    fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, &candidates);
+                REQUIRE(res != nullptr);
+                REQUIRE(res->Size() == 4);
+                REQUIRE(stats.rabitq_full_count.load() > 0);
+            }
+
+            // Full-direct mode (enable_rabitq_one_bit_search = false).
+            InnerSearchParam full_only;
+            full_only.ep = 0;
+            full_only.ef = 10;
+            full_only.topk = 4;
+            full_only.enable_rabitq_one_bit_search = false;
+            full_only.enable_reorder = false;
+            auto visited_full = std::make_shared<VisitedList>(node_count, allocator.get());
+            auto res_full = searcher.Search(
+                fx.graph, fx.flatten, visited_full, fx.vectors.data(), full_only, nullptr, nullptr);
+            REQUIRE(res_full != nullptr);
+            REQUIRE(res_full->Size() == 4);
+
+            // Corrupt filter metadata on node 1 to cover LegacyOneBitScorer fallback paths.
+            RaBitQFusedTraversalQuery tq;
+            REQUIRE(fx.split->GetFusedTraversalQuery(computer, &tq));
+            const float nan_val = std::numeric_limits<float>::quiet_NaN();
+            auto broken_filter = fx.filters[1];
+            std::memcpy(
+                broken_filter.data() + tq.one_bit_metadata_offset, &nan_val, sizeof(nan_val));
+            fx.graph->SetNodeCodes(
+                1, 1, fx.clusters[1], broken_filter.data(), fx.supplements[1].data());
+            REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, computer, 0, true) < node_count);
+            auto visited_broken = std::make_shared<VisitedList>(node_count, allocator.get());
+            InnerSearchParam broken_param;
+            broken_param.ep = 0;
+            broken_param.ef = 8;
+            broken_param.topk = 4;
+            broken_param.enable_rabitq_one_bit_search = true;
+            broken_param.enable_reorder = true;
+            auto res_broken = searcher.Search(fx.graph,
+                                              fx.flatten,
+                                              visited_broken,
+                                              fx.vectors.data(),
+                                              broken_param,
+                                              nullptr,
+                                              nullptr);
+            REQUIRE(res_broken != nullptr);
+            REQUIRE(res_broken->Size() == 4);
+        }
+    }
+}
+
+TEST_CASE("HGraph RaBitQ searcher direct fused feature matrix", "[ut][HGraphRaBitQSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType node_count = 12;
+    auto fx = make_fused_fixture(allocator, dim, 8, 2, node_count, true, false, false);
+
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto mutexes = std::make_shared<PointsMutex>(node_count, allocator.get());
+    HGraphRaBitQSearcher searcher(common_param, nullptr);
+    searcher.SetMutexArray(mutexes);
+
+    SECTION("input guards for Search and Route") {
+        auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 8;
+        param.topk = 4;
+        param.enable_rabitq_one_bit_search = true;
+
+        REQUIRE(searcher.Search(
+                    nullptr, fx.flatten, visited, fx.vectors.data(), param, nullptr, nullptr) ==
+                nullptr);
+        REQUIRE(searcher.Search(
+                    fx.graph, nullptr, visited, fx.vectors.data(), param, nullptr, nullptr) ==
+                nullptr);
+        REQUIRE(searcher.Search(fx.graph, fx.flatten, visited, nullptr, param, nullptr, nullptr) ==
+                nullptr);
+
+        auto dup_param = param;
+        dup_param.find_duplicate = true;
+        auto dup_res = searcher.Search(
+            fx.graph, fx.flatten, visited, fx.vectors.data(), dup_param, nullptr, nullptr);
+        REQUIRE(dup_res == nullptr);
+
+        auto zero_ef = param;
+        zero_ef.ef = 0;
+        auto empty_ef = searcher.Search(
+            fx.graph, fx.flatten, visited, fx.vectors.data(), zero_ef, nullptr, nullptr);
+        REQUIRE(empty_ef != nullptr);
+        REQUIRE(empty_ef->Empty());
+
+        auto bad_ep = param;
+        bad_ep.ep = node_count + 5;
+        auto empty_ep = searcher.Search(
+            fx.graph, fx.flatten, visited, fx.vectors.data(), bad_ep, nullptr, nullptr);
+        REQUIRE(empty_ep != nullptr);
+        REQUIRE(empty_ep->Empty());
+
+        // Non-finite transformed query is rejected cleanly.
+        auto fused_comp = fx.split->FactoryFusedComputer(fx.vectors.data());
+        using SplitL2Mem = RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR, MemoryIO>;
+        auto* raw_comp = static_cast<SplitL2Mem::FusedComputer*>(fused_comp.get());
+        raw_comp->transformed_query_[0] = std::numeric_limits<float>::quiet_NaN();
+        auto nan_param = param;
+        nan_param.rabitq_fused_computer = fused_comp;
+        auto nan_res = searcher.Search(
+            fx.graph, fx.flatten, visited, fx.vectors.data(), nan_param, nullptr, nullptr);
+        REQUIRE(nan_res == nullptr);
+
+        // Route input guards.
+        auto valid_comp = fx.split->FactoryFusedComputer(fx.vectors.data());
+        REQUIRE(searcher.Route(nullptr, fx.graph, fx.flatten, valid_comp, 0, true) == 0);
+        REQUIRE(searcher.Route(fx.graph, nullptr, fx.flatten, valid_comp, 0, true) == 0);
+        REQUIRE(searcher.Route(fx.graph, fx.graph, nullptr, valid_comp, 0, true) == 0);
+        REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, nullptr, 0, true) == 0);
+        REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, valid_comp, node_count + 3, true) ==
+                node_count + 3);
+    }
+
+    SECTION("RANGE_SEARCH, consider_duplicate, executors, hops_limit, timeout, and ef > 40") {
+        auto attr_index = AttributeInvertedInterface::MakeInstance(allocator.get(), false);
+        auto even_executor = std::make_shared<TestAttrExecutor>(
+            allocator.get(), attr_index, [](LabelType id) { return id % 2 == 0; });
+
+        // RANGE_SEARCH with limit and without limit.
+        for (const int range_limit : {-1, 3}) {
+            InnerSearchParam range_param;
+            range_param.ep = 0;
+            range_param.ef = 10;
+            range_param.topk = 4;
+            range_param.search_mode = RANGE_SEARCH;
+            range_param.radius = 1e6F;
+            range_param.range_search_limit_size = range_limit;
+            range_param.enable_rabitq_one_bit_search = true;
+            range_param.enable_reorder = true;
+            range_param.consider_duplicate = true;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            auto res = searcher.Search(
+                fx.graph, fx.flatten, visited, fx.vectors.data(), range_param, nullptr, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE_FALSE(res->Empty());
+            if (range_limit > 0) {
+                REQUIRE(res->Size() <= static_cast<uint64_t>(range_limit));
+            }
+        }
+
+        // ef = 50 (> K_DEFERRED_RERANK_MAX_EF) with >5 neighbors, duplicates, executor filter,
+        // and reasoning context.
+        {
+            ReasoningContext reasoning(allocator.get());
+            init_reasoning_targets(reasoning, node_count, allocator.get());
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 50;
+            param.topk = 4;
+            param.rerank_topk = 4;
+            param.enable_rabitq_one_bit_search = true;
+            param.enable_reorder = true;
+            param.consider_duplicate = true;
+            param.executors.push_back(even_executor);
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            RaBitQCandidateVector candidates(allocator.get());
+            SearchStatistics stats;
+            QueryContext ctx;
+            ctx.alloc = allocator.get();
+            ctx.stats = &stats;
+            ctx.reasoning_ctx = &reasoning;
+            ctx.track_distance_evaluations = true;
+            bool finalized = false;
+            auto res = searcher.Search(fx.graph,
+                                       fx.flatten,
+                                       visited,
+                                       fx.vectors.data(),
+                                       param,
+                                       &ctx,
+                                       &candidates,
+                                       &finalized);
+            REQUIRE(res != nullptr);
+            REQUIRE(finalized);
+            REQUIRE_FALSE(res->Empty());
+            const auto* data = res->GetData();
+            for (uint64_t i = 0; i < res->Size(); ++i) {
+                REQUIRE(data[i].second % 2 == 0);
+            }
+            REQUIRE(reasoning.total_hops_ > 0);
+        }
+
+        // hops_limit = 1 with reasoning context.
+        {
+            ReasoningContext reasoning(allocator.get());
+            init_reasoning_targets(reasoning, node_count, allocator.get());
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 10;
+            param.topk = 4;
+            param.hops_limit = 1;
+            param.enable_rabitq_one_bit_search = true;
+            param.enable_reorder = true;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            QueryContext ctx;
+            ctx.alloc = allocator.get();
+            ctx.reasoning_ctx = &reasoning;
+            auto res = searcher.Search(
+                fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE(reasoning.termination_ == ReasoningTermination::kHopsLimitReached);
+        }
+
+        // time_cost timeout with QueryContext stats + reasoning.
+        {
+            ReasoningContext reasoning(allocator.get());
+            init_reasoning_targets(reasoning, node_count, allocator.get());
+            auto timer = std::make_shared<Timer>();
+            timer->SetThreshold(-1.0);
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 10;
+            param.topk = 4;
+            param.time_cost = timer;
+            param.enable_rabitq_one_bit_search = true;
+            param.enable_reorder = true;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            SearchStatistics stats;
+            QueryContext ctx;
+            ctx.alloc = allocator.get();
+            ctx.stats = &stats;
+            ctx.reasoning_ctx = &reasoning;
+            auto res = searcher.Search(
+                fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE(stats.is_timeout.load());
+            REQUIRE(reasoning.termination_ == ReasoningTermination::kTimeout);
+        }
+
+        // enable_rabitq_one_bit_search = false in direct fused search.
+        {
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 10;
+            param.topk = 4;
+            param.enable_rabitq_one_bit_search = false;
+            param.enable_reorder = false;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            SearchStatistics stats;
+            QueryContext ctx;
+            ctx.stats = &stats;
+            auto res = searcher.Search(
+                fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE(res->Size() == 4);
+            REQUIRE(stats.rabitq_filter_count.load() == 0);
+            REQUIRE(stats.rabitq_full_count.load() > 0);
+        }
+    }
+
+    SECTION("external supplement valid KNN, filters, duplicates, and validation throws") {
+        auto ext = make_fused_fixture(allocator, dim, 8, 2, node_count, true, true, false);
+        REQUIRE(ext.graph->HasExternalSupplement());
+
+        // Plain external KNN (share_candidates == true) with ef < node_count to trigger
+        // skip_bound and probe_survivor.
+        {
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 4;
+            param.topk = 3;
+            param.rerank_topk = 3;
+            param.enable_rabitq_one_bit_search = true;
+            param.enable_reorder = true;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            bool finalized = false;
+            auto res = searcher.Search(ext.graph,
+                                       ext.flatten,
+                                       visited,
+                                       ext.vectors.data(),
+                                       param,
+                                       nullptr,
+                                       nullptr,
+                                       &finalized);
+            REQUIRE(res != nullptr);
+            REQUIRE(finalized);
+            REQUIRE(res->Size() == 3);
+        }
+
+        // External KNN with filter + duplicates (share_candidates == false).
+        {
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 5;
+            param.topk = 3;
+            param.rerank_topk = 3;
+            param.enable_rabitq_one_bit_search = true;
+            param.enable_reorder = true;
+            param.consider_duplicate = true;
+            param.is_inner_id_allowed =
+                std::make_shared<WhiteListFilter>([](LabelType id) { return id % 2 == 0; });
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            SearchStatistics stats;
+            QueryContext ctx;
+            ctx.alloc = allocator.get();
+            ctx.stats = &stats;
+            auto res = searcher.Search(
+                ext.graph, ext.flatten, visited, ext.vectors.data(), param, &ctx, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE_FALSE(res->Empty());
+        }
+
+        // External KNN with invalid filter metadata on a neighbor hits external fallback branch.
+        {
+            auto comp = ext.split->FactoryFusedComputer(ext.vectors.data());
+            RaBitQFusedTraversalQuery tq;
+            REQUIRE(ext.split->GetFusedTraversalQuery(comp, &tq));
+            const float nan_val = std::numeric_limits<float>::quiet_NaN();
+            auto bad_filter = ext.filters[1];
+            std::memcpy(bad_filter.data() + tq.one_bit_metadata_offset, &nan_val, sizeof(nan_val));
+            ext.graph->SetNodeCodes(
+                1, 1, ext.clusters[1], bad_filter.data(), ext.supplements[1].data());
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 6;
+            param.topk = 3;
+            param.enable_rabitq_one_bit_search = true;
+            param.enable_reorder = true;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            auto res = searcher.Search(
+                ext.graph, ext.flatten, visited, ext.vectors.data(), param, nullptr, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE_FALSE(res->Empty());
+        }
+
+        // External supplement Search guards return nullptr for unsupported modes.
+        {
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            InnerSearchParam bad_one_bit;
+            bad_one_bit.ep = 0;
+            bad_one_bit.ef = 4;
+            bad_one_bit.topk = 2;
+            bad_one_bit.enable_rabitq_one_bit_search = false;
+            bad_one_bit.enable_reorder = true;
+            REQUIRE(searcher.Search(ext.graph,
+                                    ext.flatten,
+                                    visited,
+                                    ext.vectors.data(),
+                                    bad_one_bit,
+                                    nullptr,
+                                    nullptr) == nullptr);
+
+            InnerSearchParam bad_reorder = bad_one_bit;
+            bad_reorder.enable_rabitq_one_bit_search = true;
+            bad_reorder.enable_reorder = false;
+            REQUIRE(searcher.Search(ext.graph,
+                                    ext.flatten,
+                                    visited,
+                                    ext.vectors.data(),
+                                    bad_reorder,
+                                    nullptr,
+                                    nullptr) == nullptr);
+
+            InnerSearchParam bad_mode = bad_one_bit;
+            bad_mode.enable_rabitq_one_bit_search = true;
+            bad_mode.enable_reorder = true;
+            bad_mode.search_mode = RANGE_SEARCH;
+            REQUIRE(searcher.Search(ext.graph,
+                                    ext.flatten,
+                                    visited,
+                                    ext.vectors.data(),
+                                    bad_mode,
+                                    nullptr,
+                                    nullptr) == nullptr);
+        }
+
+        // Route with enable_one_bit_search = false on external supplement throws.
+        auto comp = ext.split->FactoryFusedComputer(ext.vectors.data());
+        REQUIRE_THROWS_AS(searcher.Route(ext.graph, ext.graph, ext.flatten, comp, 0, false),
+                          VsagException);
+
+        // Search on external supplement without direct traversal codec throws.
+        auto ext_fallback = make_fused_fixture(allocator, dim, 8, 2, node_count, false, true, true);
+        InnerSearchParam ext_fb_param;
+        ext_fb_param.ep = 0;
+        ext_fb_param.ef = 4;
+        ext_fb_param.topk = 2;
+        ext_fb_param.enable_rabitq_one_bit_search = true;
+        ext_fb_param.enable_reorder = true;
+        auto ext_visited = std::make_shared<VisitedList>(node_count, allocator.get());
+        REQUIRE_THROWS_AS(searcher.Search(ext_fallback.graph,
+                                          ext_fallback.flatten,
+                                          ext_visited,
+                                          ext_fallback.vectors.data(),
+                                          ext_fb_param,
+                                          nullptr,
+                                          nullptr),
+                          VsagException);
+    }
+}
+
+TEST_CASE("HGraph RaBitQ searcher fallback traversal path", "[ut][HGraphRaBitQSearcher]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType node_count = 12;
+
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    HGraphRaBitQSearcher searcher(common_param, nullptr);
+
+    SECTION("filter_bits=4 with fallback wrapper hits fallback Route and full-scoring Search") {
+        auto fx = make_fused_fixture(allocator, dim, 8, 4, node_count, false, false, true);
+        REQUIRE(fx.split->FusedFilterBits() == 4);
+        auto comp = fx.split->FactoryFusedComputer(fx.vectors.data());
+        REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, comp, 0, true) < node_count);
+        REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, comp, 0, false) < node_count);
+
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 10;
+        param.topk = 4;
+        param.enable_rabitq_one_bit_search = false;
+        param.enable_reorder = false;
+        auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+        SearchStatistics stats;
+        QueryContext ctx;
+        ctx.stats = &stats;
+        auto res =
+            searcher.Search(fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+        REQUIRE(res != nullptr);
+        REQUIRE(res->Size() == 4);
+        REQUIRE(stats.rabitq_full_count.load() > 0);
+    }
+
+    SECTION("fallback Search and Route cover score_node, deferred_rerank, refine, and controls") {
+        auto attr_index = AttributeInvertedInterface::MakeInstance(allocator.get(), false);
+        auto even_executor = std::make_shared<TestAttrExecutor>(
+            allocator.get(), attr_index, [](LabelType id) { return id % 2 == 0; });
+
+        for (const uint64_t filter_bits : {uint64_t{1}, uint64_t{2}, uint64_t{3}, uint64_t{4}}) {
+            CAPTURE(filter_bits);
+            auto fx =
+                make_fused_fixture(allocator, dim, 8, filter_bits, node_count, true, false, true);
+            auto comp = fx.split->FactoryFusedComputer(fx.vectors.data());
+            REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, comp, 0, true) < node_count);
+            REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, comp, 0, false) < node_count);
+
+            // Deferred rerank (ef <= 40) with executor filter + reasoning.
+            {
+                ReasoningContext reasoning(allocator.get());
+                init_reasoning_targets(reasoning, node_count, allocator.get());
+                InnerSearchParam param;
+                param.ep = 0;
+                param.ef = 8;
+                param.topk = 3;
+                param.rerank_topk = 3;
+                param.enable_rabitq_one_bit_search = true;
+                param.enable_reorder = true;
+                param.executors.push_back(even_executor);
+                auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+                SearchStatistics stats;
+                QueryContext ctx;
+                ctx.alloc = allocator.get();
+                ctx.stats = &stats;
+                ctx.reasoning_ctx = &reasoning;
+                auto res = searcher.Search(
+                    fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+                REQUIRE(res != nullptr);
+                REQUIRE_FALSE(res->Empty());
+                REQUIRE(stats.rabitq_filter_count.load() > 0);
+                REQUIRE(stats.rabitq_full_count.load() > 0);
+            }
+
+            // Immediate rerank (ef = 50 > 40) with duplicates + executor filter + reasoning.
+            {
+                ReasoningContext reasoning(allocator.get());
+                init_reasoning_targets(reasoning, node_count, allocator.get());
+                InnerSearchParam param;
+                param.ep = 0;
+                param.ef = 50;
+                param.topk = 4;
+                param.rerank_topk = 4;
+                param.enable_rabitq_one_bit_search = true;
+                param.enable_reorder = true;
+                param.consider_duplicate = true;
+                param.executors.push_back(even_executor);
+                auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+                SearchStatistics stats;
+                QueryContext ctx;
+                ctx.alloc = allocator.get();
+                ctx.stats = &stats;
+                ctx.reasoning_ctx = &reasoning;
+                auto res = searcher.Search(
+                    fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+                REQUIRE(res != nullptr);
+                REQUIRE_FALSE(res->Empty());
+                REQUIRE(reasoning.total_hops_ > 0);
+            }
+        }
+
+        // Additional fallback control paths on filter_bits = 4:
+        // RANGE_SEARCH, hops_limit, timeout, enable_rabitq_one_bit_search = false,
+        // and invalid filter metadata fallback.
+        auto fx = make_fused_fixture(allocator, dim, 8, 4, node_count, true, false, true);
+        {
+            InnerSearchParam range_param;
+            range_param.ep = 0;
+            range_param.ef = 10;
+            range_param.topk = 4;
+            range_param.search_mode = RANGE_SEARCH;
+            range_param.radius = 1e6F;
+            range_param.range_search_limit_size = 3;
+            range_param.enable_rabitq_one_bit_search = true;
+            range_param.enable_reorder = true;
+            range_param.consider_duplicate = true;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            auto res = searcher.Search(
+                fx.graph, fx.flatten, visited, fx.vectors.data(), range_param, nullptr, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE(res->Size() <= 3);
+        }
+        {
+            ReasoningContext reasoning(allocator.get());
+            init_reasoning_targets(reasoning, node_count, allocator.get());
+            InnerSearchParam hops_param;
+            hops_param.ep = 0;
+            hops_param.ef = 10;
+            hops_param.topk = 4;
+            hops_param.hops_limit = 1;
+            hops_param.enable_rabitq_one_bit_search = true;
+            hops_param.enable_reorder = false;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            QueryContext ctx;
+            ctx.alloc = allocator.get();
+            ctx.reasoning_ctx = &reasoning;
+            auto res = searcher.Search(
+                fx.graph, fx.flatten, visited, fx.vectors.data(), hops_param, &ctx, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE(reasoning.termination_ == ReasoningTermination::kHopsLimitReached);
+        }
+        {
+            ReasoningContext reasoning(allocator.get());
+            init_reasoning_targets(reasoning, node_count, allocator.get());
+            auto timer = std::make_shared<Timer>();
+            timer->SetThreshold(-1.0);
+            InnerSearchParam timeout_param;
+            timeout_param.ep = 0;
+            timeout_param.ef = 10;
+            timeout_param.topk = 4;
+            timeout_param.time_cost = timer;
+            timeout_param.enable_rabitq_one_bit_search = false;
+            timeout_param.enable_reorder = false;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            SearchStatistics stats;
+            QueryContext ctx;
+            ctx.alloc = allocator.get();
+            ctx.stats = &stats;
+            ctx.reasoning_ctx = &reasoning;
+            auto res = searcher.Search(
+                fx.graph, fx.flatten, visited, fx.vectors.data(), timeout_param, &ctx, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE(stats.is_timeout.load());
+            REQUIRE(reasoning.termination_ == ReasoningTermination::kTimeout);
+        }
+        {
+            // Invalid filter metadata forces fallback full scoring inside score_node & Route.
+            auto comp = fx.split->FactoryFusedComputer(fx.vectors.data());
+            auto bad_filter = fx.filters[1];
+            std::fill(bad_filter.begin(), bad_filter.end(), static_cast<uint8_t>(0xFF));
+            fx.graph->SetNodeCodes(
+                1, 1, fx.clusters[1], bad_filter.data(), fx.supplements[1].data());
+            REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, comp, 0, true) < node_count);
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 10;
+            param.topk = 4;
+            param.enable_rabitq_one_bit_search = true;
+            param.enable_reorder = true;
+            auto visited = std::make_shared<VisitedList>(node_count, allocator.get());
+            SearchStatistics stats;
+            QueryContext ctx;
+            ctx.stats = &stats;
+            auto res = searcher.Search(
+                fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+            REQUIRE(res != nullptr);
+            REQUIRE(stats.rabitq_filter_fallback_full_count.load() > 0);
+        }
     }
 }
 

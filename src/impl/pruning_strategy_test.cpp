@@ -17,9 +17,19 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
+#ifdef __linux__
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 #include "datacell/flatten_datacell.h"
 #include "datacell/flatten_datacell_parameter.h"
@@ -462,6 +472,324 @@ TEST_CASE("Adaptive reverse pruning preserves append and prunes full lists",
     } else {
         REQUIRE(neighbors.size() == 1);
         CHECK(neighbors[0] == 1);
+    }
+}
+
+namespace {
+
+class ComputerByIdDistanceProvider final : public DistanceProviderForGraph {
+public:
+    ComputerByIdDistanceProvider(FlattenInterfacePtr flatten,
+                                 const std::vector<std::vector<float>>& vectors)
+        : flatten_(std::move(flatten)), vectors_(vectors) {
+    }
+
+    [[nodiscard]] float
+    QueryDistance(InnerIdType id, QueryContext* ctx = nullptr) const override {
+        auto computer = flatten_->FactoryComputer(vectors_[0].data());
+        float distance = 0.0F;
+        flatten_->Query(&distance, computer, &id, 1, ctx);
+        return distance;
+    }
+
+    [[nodiscard]] float
+    PairwiseDistance(InnerIdType id1,
+                     InnerIdType id2,
+                     const ComputerInterfacePtr& computer = nullptr) const override {
+        auto active = computer != nullptr ? computer : FactoryComputerById(id1);
+        float distance = 0.0F;
+        flatten_->Query(&distance, active, &id2, 1, nullptr);
+        return distance;
+    }
+
+    [[nodiscard]] ComputerInterfacePtr
+    FactoryComputerById(InnerIdType id) const override {
+        return flatten_->FactoryComputer(vectors_[static_cast<uint64_t>(id)].data());
+    }
+
+    [[nodiscard]] bool
+    SupportsComputerById() const override {
+        return true;
+    }
+
+private:
+    FlattenInterfacePtr flatten_;
+    const std::vector<std::vector<float>>& vectors_;
+};
+
+class MutatingTestGraph final : public GraphInterface {
+public:
+    MutatingTestGraph(uint32_t max_degree, std::vector<std::vector<InnerIdType>> neighbors)
+        : neighbors_(std::move(neighbors)) {
+        maximum_degree_ = max_degree;
+        total_count_ = static_cast<InnerIdType>(neighbors_.size());
+        max_capacity_ = static_cast<InnerIdType>(neighbors_.size());
+    }
+
+    void
+    SetNextReadMutation(InnerIdType target, std::vector<InnerIdType> next_neighbors) {
+        mutate_target_ = target;
+        mutate_neighbors_ = std::move(next_neighbors);
+        mutate_armed_ = true;
+    }
+
+    void
+    InsertNeighborsById(InnerIdType id, const Vector<InnerIdType>& neighbor_ids) override {
+        neighbors_[static_cast<uint64_t>(id)].assign(neighbor_ids.begin(), neighbor_ids.end());
+    }
+
+    uint32_t
+    GetNeighborSize(InnerIdType id) const override {
+        return static_cast<uint32_t>(neighbors_[static_cast<uint64_t>(id)].size());
+    }
+
+    void
+    GetNeighbors(InnerIdType id, Vector<InnerIdType>& neighbor_ids) const override {
+        const auto idx = static_cast<uint64_t>(id);
+        neighbor_ids.assign(neighbors_[idx].begin(), neighbors_[idx].end());
+        if (mutate_armed_ and id == mutate_target_) {
+            neighbors_[idx] = mutate_neighbors_;
+            mutate_armed_ = false;
+        }
+    }
+
+    [[nodiscard]] bool
+    CheckIdExists(InnerIdType id) const override {
+        return id < static_cast<InnerIdType>(neighbors_.size());
+    }
+
+    void
+    Resize(InnerIdType new_size) override {
+        neighbors_.resize(static_cast<uint64_t>(new_size));
+        total_count_ = new_size;
+        max_capacity_ = new_size;
+    }
+
+    void
+    Prefetch(InnerIdType /*id*/, uint32_t /*neighbor_i*/) override {
+    }
+
+private:
+    mutable std::vector<std::vector<InnerIdType>> neighbors_;
+    mutable bool mutate_armed_{false};
+    InnerIdType mutate_target_{0};
+    std::vector<InnerIdType> mutate_neighbors_;
+};
+
+}  // namespace
+
+TEST_CASE("Pruning strategy computer-by-id provider and error guards",
+          "[ut][pruning_strategy][coverage]") {
+    auto allocator = Engine::CreateDefaultAllocator();
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.dim_ = 4;
+
+    auto flatten_param = std::make_shared<FlattenDataCellParameter>();
+    flatten_param->quantizer_parameter = std::make_shared<FP32QuantizerParameter>();
+    flatten_param->io_parameter = std::make_shared<MemoryIOParameter>();
+    auto flatten = FlattenInterface::MakeInstance(flatten_param, common);
+
+    std::vector<std::vector<float>> vecs = {
+        {0.0F, 0.0F, 0.0F, 0.0F},
+        {1.0F, 0.0F, 0.0F, 0.0F},
+        {0.0F, 2.0F, 0.0F, 0.0F},
+        {0.0F, 0.0F, 3.0F, 0.0F},
+        {0.0F, 0.0F, 0.0F, 4.0F},
+    };
+    std::vector<float> flat_data;
+    for (const auto& v : vecs) {
+        flat_data.insert(flat_data.end(), v.begin(), v.end());
+    }
+    flatten->Train(flat_data.data(), vecs.size());
+    flatten->BatchInsertVector(flat_data.data(), vecs.size());
+
+    ComputerByIdDistanceProvider provider(flatten, vecs);
+
+    SECTION("PairwiseDistanceComputer caches computers by ID for heuristic and adaptive pruning") {
+        auto edges = std::make_shared<StandardHeap<true, false>>(allocator.get(), -1);
+        edges->Push(1.0F, 1);
+        edges->Push(4.0F, 2);
+        edges->Push(9.0F, 3);
+        edges->Push(16.0F, 4);
+        select_edges_by_heuristic(edges, 3, provider, allocator.get(), 1.5F);
+        REQUIRE(edges->Size() >= 1);
+        REQUIRE(edges->Size() <= 3);
+
+        auto graph = std::make_shared<MutatingTestGraph>(
+            3, std::vector<std::vector<InnerIdType>>(vecs.size()));
+        auto adaptive_edges = std::make_shared<StandardHeap<true, false>>(allocator.get(), -1);
+        adaptive_edges->Push(1.0F, 1);
+        adaptive_edges->Push(4.0F, 2);
+        adaptive_edges->Push(9.0F, 3);
+        adaptive_edges->Push(16.0F, 4);
+        AdaptivePruningParameter policy;
+        policy.enabled = true;
+        Vector<InnerIdType> selected(allocator.get());
+        auto ep = build_forward_links(
+            0, adaptive_edges, graph, provider, allocator.get(), 1.06F, selected, &policy);
+        REQUIRE(ep < vecs.size());
+        REQUIRE(not selected.empty());
+    }
+
+    SECTION("link_back_edges rejects self-connection and oversized neighbor lists") {
+        auto mutexes = std::make_shared<EmptyMutex>();
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{}, {2, 3, 4}, {}, {}, {}});
+
+        Vector<InnerIdType> self_target(allocator.get());
+        self_target.push_back(0);
+        REQUIRE_THROWS_AS(
+            link_back_edges(0, self_target, graph, provider, mutexes, allocator.get(), 1.0F),
+            VsagException);
+
+        Vector<InnerIdType> oversized_target(allocator.get());
+        oversized_target.push_back(1);
+        REQUIRE_THROWS_AS(
+            link_back_edges(0, oversized_target, graph, provider, mutexes, allocator.get(), 1.0F),
+            VsagException);
+    }
+}
+
+TEST_CASE("Optimistic reverse edge linking via VSAG_OPTIMISTIC_EDGE",
+          "[ut][pruning_strategy][optimistic_edge_child]") {
+    const char* env = std::getenv("VSAG_OPTIMISTIC_EDGE");
+    if (env == nullptr || env[0] != '1') {
+#ifdef __linux__
+        std::vector<std::string> env_storage;
+        bool replaced = false;
+        if (environ != nullptr) {
+            for (char** cur = environ; *cur != nullptr; ++cur) {
+                std::string entry(*cur);
+                if (entry.rfind("VSAG_OPTIMISTIC_EDGE=", 0) == 0) {
+                    env_storage.emplace_back("VSAG_OPTIMISTIC_EDGE=1");
+                    replaced = true;
+                } else {
+                    env_storage.emplace_back(std::move(entry));
+                }
+            }
+        }
+        if (not replaced) {
+            env_storage.emplace_back("VSAG_OPTIMISTIC_EDGE=1");
+        }
+        std::vector<char*> envp;
+        envp.reserve(env_storage.size() + 1);
+        for (auto& entry : env_storage) {
+            envp.push_back(entry.data());
+        }
+        envp.push_back(nullptr);
+
+        std::string exe_arg = "/proc/self/exe";
+        std::string filter_arg = "[optimistic_edge_child]";
+        char* argv[] = {exe_arg.data(), filter_arg.data(), nullptr};
+        pid_t pid = -1;
+        const int spawn_rc =
+            posix_spawn(&pid, exe_arg.c_str(), nullptr, nullptr, argv, envp.data());
+        REQUIRE(spawn_rc == 0);
+        int status = 0;
+        pid_t wait_rc = -1;
+        do {
+            wait_rc = waitpid(pid, &status, 0);
+        } while (wait_rc == -1 && errno == EINTR);
+        REQUIRE(wait_rc == pid);
+        REQUIRE(WIFEXITED(status));
+        REQUIRE(WEXITSTATUS(status) == 0);
+#else
+        SKIP("requires Linux /proc/self/exe");
+#endif
+        return;
+    }
+
+    auto allocator = Engine::CreateDefaultAllocator();
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.dim_ = 4;
+
+    auto flatten_param = std::make_shared<FlattenDataCellParameter>();
+    flatten_param->quantizer_parameter = std::make_shared<FP32QuantizerParameter>();
+    flatten_param->io_parameter = std::make_shared<MemoryIOParameter>();
+    auto flatten = FlattenInterface::MakeInstance(flatten_param, common);
+
+    std::vector<std::vector<float>> vecs = {
+        {0.0F, 0.0F, 0.0F, 0.0F},
+        {1.0F, 0.0F, 0.0F, 0.0F},
+        {0.0F, 2.0F, 0.0F, 0.0F},
+        {0.0F, 0.0F, 3.0F, 0.0F},
+        {0.0F, 0.0F, 0.0F, 4.0F},
+    };
+    std::vector<float> flat_data;
+    for (const auto& v : vecs) {
+        flat_data.insert(flat_data.end(), v.begin(), v.end());
+    }
+    flatten->Train(flat_data.data(), vecs.size());
+    flatten->BatchInsertVector(flat_data.data(), vecs.size());
+    const FlattenDistanceProvider provider(flatten, nullptr);
+    auto mutexes = std::make_shared<PointsMutex>(vecs.size(), allocator.get());
+
+    // 1. Oversized snapshot throws.
+    {
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{}, {2, 3, 4}, {}, {}, {}});
+        Vector<InnerIdType> targets(allocator.get());
+        targets.push_back(1);
+        REQUIRE_THROWS_AS(
+            link_back_edges(0, targets, graph, provider, mutexes, allocator.get(), 1.0F),
+            VsagException);
+    }
+
+    // 2. Cheap append happy path.
+    {
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{}, {2}, {}, {}, {}});
+        Vector<InnerIdType> targets(allocator.get());
+        targets.push_back(1);
+        link_back_edges(0, targets, graph, provider, mutexes, allocator.get(), 1.0F);
+        Vector<InnerIdType> out(allocator.get());
+        graph->GetNeighbors(1, out);
+        REQUIRE(out.size() == 2);
+    }
+
+    // 3. Cheap append stale-snapshot fallback to locked_update().
+    {
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{}, {2}, {}, {}, {}});
+        graph->SetNextReadMutation(1, {2, 3});
+        Vector<InnerIdType> targets(allocator.get());
+        targets.push_back(1);
+        link_back_edges(0, targets, graph, provider, mutexes, allocator.get(), 1.0F);
+        Vector<InnerIdType> out(allocator.get());
+        graph->GetNeighbors(1, out);
+        REQUIRE(out.size() <= 2);
+        REQUIRE(not out.empty());
+    }
+
+    // 4. Full-list prune happy path (phase 2 + phase 3 commit).
+    {
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{}, {2, 3}, {}, {}, {}});
+        Vector<InnerIdType> targets(allocator.get());
+        targets.push_back(1);
+        link_back_edges(0, targets, graph, provider, mutexes, allocator.get(), 1.0F);
+        Vector<InnerIdType> out(allocator.get());
+        graph->GetNeighbors(1, out);
+        REQUIRE(out.size() <= 2);
+        REQUIRE(not out.empty());
+    }
+
+    // 5. Full-list prune stale-snapshot fallback to locked_update().
+    {
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{}, {2, 3}, {}, {}, {}});
+        graph->SetNextReadMutation(1, {2, 4});
+        Vector<InnerIdType> targets(allocator.get());
+        targets.push_back(1);
+        link_back_edges(0, targets, graph, provider, mutexes, allocator.get(), 1.0F);
+        Vector<InnerIdType> out(allocator.get());
+        graph->GetNeighbors(1, out);
+        REQUIRE(out.size() <= 2);
+        REQUIRE(not out.empty());
     }
 }
 
