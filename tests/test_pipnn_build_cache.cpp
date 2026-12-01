@@ -37,7 +37,7 @@ TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache]") {
     constexpr uint64_t count = 384;
     constexpr uint64_t dim = 16;
     auto config = vsag::JsonType::Parse(R"({
-        "dtype":"float32", "metric_type":"l2", "dim":16,
+        "dtype":"float32",
         "index_param":{"graph_type":"pipnn", "max_degree":8,
             "ef_construction":32,"build_thread_count":1,
             "base_quantization_type":"fp32","persist_source_id":true}
@@ -51,6 +51,7 @@ TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache]") {
     config["index_param"]["pipnn_min_leaf_size"].SetInt(16);
     config["index_param"]["pipnn_leaf_neighbor_count"].SetInt(16);
     config["metric_type"].SetString(metric);
+    config["dim"].SetInt(dim);
     config["index_param"]["build_thread_count"].SetInt(threads);
     std::mt19937 generator(42);
     std::normal_distribution<float> distribution;
@@ -107,7 +108,9 @@ TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache]") {
         const auto* root = cache.GetGraphCache("", "");
         REQUIRE(root != nullptr);
         REQUIRE(root->pipnn != nullptr);
-        REQUIRE(cache.GetGraphCache("", "a/leaf")->pipnn != nullptr);
+        const auto* leaf = cache.GetGraphCache("", "a/leaf");
+        REQUIRE(leaf != nullptr);
+        REQUIRE(leaf->pipnn != nullptr);
     }
     SECTION("unchanged data reuses all rows") {
         auto warmed = create();
@@ -172,6 +175,8 @@ TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache]") {
         }
     }
     SECTION("incompatible policies and missing identities fall back to cold build") {
+        // Keep the baseline policy for the missing-identity check below.
+        auto anonymous = create();
         config["index_param"]["max_degree"].SetInt(24);
         auto warmed = create();
         std::stringstream input(bytes);
@@ -179,7 +184,6 @@ TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache]") {
         REQUIRE(warmed->Build(dataset()).has_value());
         REQUIRE(vsag::JsonType::Parse(warmed->GetStats())["build_cache_hit_rate"].GetFloat() ==
                 0.0F);
-        auto anonymous = create();
         std::stringstream second(bytes);
         REQUIRE(anonymous->ImportCache(second).has_value());
         auto base = dataset();
@@ -324,6 +328,7 @@ TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") 
     vsag::BuildCache restored(allocator.get());
     vsag::IOStreamReader reader(encoded);
     restored.Deserialize(reader);
+    REQUIRE(restored.pipnn != nullptr);
     REQUIRE(restored.pipnn->targets == original.pipnn->targets);
     REQUIRE(restored.pipnn->targets.get_allocator().allocator_ == allocator.get());
     REQUIRE(restored.pipnn->distances.get_allocator().allocator_ == allocator.get());
@@ -390,6 +395,7 @@ TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") 
         vsag::IOStreamReader legacy(input);
         restored.Deserialize(legacy);
         REQUIRE(restored.pipnn == nullptr);
+        REQUIRE(restored.source_ids_.size() == 1);
         REQUIRE(restored.source_ids_[0] == "a");
     }
 }
@@ -424,9 +430,10 @@ TEST_CASE("PiPNN rejects invalid public imports before publishing index state",
     const auto threads = GENERATE(1, 4);
     constexpr uint64_t count = 32;
     constexpr uint64_t dim = 8;
-    auto config = vsag::JsonType::Parse(R"({"dtype":"float32","metric_type":"l2","dim":8,
+    auto config = vsag::JsonType::Parse(R"({"dtype":"float32","metric_type":"l2",
         "index_param":{"graph_type":"pipnn","max_degree":8,
             "base_quantization_type":"fp32"}})");
+    config["dim"].SetInt(dim);
     config["index_param"]["build_thread_count"].SetInt(threads);
     if (index_type == "pyramid") {
         config["index_param"]["root_graph_type"].SetString("single_layer");
@@ -481,14 +488,21 @@ TEST_CASE("PiPNN rejects invalid public imports before publishing index state",
         if (index_type == "hgraph") {
             vsag::BuildCache cache(allocator.get());
             cache.Deserialize(reader);
+            REQUIRE(cache.pipnn != nullptr);
+            REQUIRE(cache.pipnn->graph_offsets.size() > 1);
             REQUIRE(cache.pipnn->graph_offsets[1] > 0);
+            REQUIRE_FALSE(cache.pipnn->graph_targets.empty());
             cache.pipnn->graph_targets[0] = 0;
             cache.Serialize(writer);
         } else {
             vsag::PyramidBuildCache cache(allocator.get());
             cache.Deserialize(reader);
             auto* root = cache.GetGraphCache("", "");
+            REQUIRE(root != nullptr);
+            REQUIRE(root->pipnn != nullptr);
+            REQUIRE(root->pipnn->graph_offsets.size() > 1);
             REQUIRE(root->pipnn->graph_offsets[1] > 0);
+            REQUIRE_FALSE(root->pipnn->graph_targets.empty());
             root->pipnn->graph_targets[0] = 0;
             cache.Serialize(writer);
         }

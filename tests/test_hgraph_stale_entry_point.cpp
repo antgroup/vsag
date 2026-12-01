@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <future>
@@ -37,7 +38,12 @@ constexpr int64_t EF_SEARCH = 20;
 
 vsag::IndexPtr
 CreateForceRemoveHGraphIndex(const nlohmann::json& extra = {}) {
-    auto origin_size = vsag::Options::Instance().block_size_limit();
+    const struct RestoreBlockSize {
+        uint64_t original = vsag::Options::Instance().block_size_limit();
+        ~RestoreBlockSize() {
+            vsag::Options::Instance().set_block_size_limit(original);
+        }
+    } restore_block_size;
     vsag::Options::Instance().set_block_size_limit(1024 * 1024 * 50);
 
     nlohmann::json index_param;
@@ -60,14 +66,14 @@ CreateForceRemoveHGraphIndex(const nlohmann::json& extra = {}) {
     auto index = vsag::Factory::CreateIndex("hgraph", param.dump());
     REQUIRE(index.has_value());
 
-    vsag::Options::Instance().set_block_size_limit(origin_size);
     return index.value();
 }
 
 // Verify that after force-removing elements from the tail of the index,
 // re-adding elements works correctly (no crash, valid search results).
-bool
-TestRemoveFromEndThenAdd(int64_t build_count, int64_t remove_count, uint64_t seed) {
+void
+CheckRemoveFromEndThenAdd(int64_t build_count, int64_t remove_count, uint64_t seed) {
+    CAPTURE(build_count, remove_count, seed);
     auto index = CreateForceRemoveHGraphIndex();
 
     std::mt19937 rng(seed);
@@ -90,9 +96,8 @@ TestRemoveFromEndThenAdd(int64_t build_count, int64_t remove_count, uint64_t see
         ->Float32Vectors(vectors.data())
         ->Owner(false);
     auto build_result = index->Build(base_dataset);
-    if (not build_result.has_value()) {
-        return false;
-    }
+    REQUIRE(build_result.has_value());
+    REQUIRE(build_result.value().empty());
 
     // Remove the last `remove_count` labels — these are the highest labels,
     // which map to the highest inner_ids when using Build with sequential label
@@ -104,12 +109,11 @@ TestRemoveFromEndThenAdd(int64_t build_count, int64_t remove_count, uint64_t see
         remove_ids[i] = build_count - 1 - i;
     }
     auto remove_result = index->Remove(remove_ids, vsag::RemoveMode::FORCE_REMOVE);
-    if (not remove_result.has_value()) {
-        return false;
-    }
+    REQUIRE(remove_result.has_value());
+    REQUIRE(remove_result.value() == remove_count);
 
     // Re-add new labels beyond the original range.
-    int64_t add_count = 3;
+    constexpr int64_t add_count = 3;
     std::vector<int64_t> new_ids(static_cast<size_t>(add_count));
     std::vector<float> new_vectors(DIM * static_cast<size_t>(add_count));
     for (int64_t i = 0; i < add_count; ++i) {
@@ -126,34 +130,27 @@ TestRemoveFromEndThenAdd(int64_t build_count, int64_t remove_count, uint64_t see
         ->Float32Vectors(new_vectors.data())
         ->Owner(false);
     auto add_result = index->Add(add_dataset);
-    if (not add_result.has_value()) {
-        return false;
-    }
+    REQUIRE(add_result.has_value());
+    REQUIRE(add_result.value().empty());
 
-    // Search should work and return all added elements.
-    std::string search_param = nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
+    const auto search_param = nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
+    const auto expected_count = build_count - remove_count + add_count;
+    REQUIRE(index->GetNumElements() == expected_count);
     auto query = vsag::Dataset::Make();
     query->Dim(DIM)->NumElements(1)->Float32Vectors(new_vectors.data())->Owner(false);
-    auto search_result = index->KnnSearch(
-        query, static_cast<int64_t>(build_count - remove_count + add_count), search_param);
-    if (not search_result.has_value()) {
-        return false;
-    }
-    auto result_count = search_result.value()->GetDim();
-    if (result_count <= 0) {
-        return false;
-    }
+    auto search_result = index->KnnSearch(query, expected_count, search_param);
+    REQUIRE(search_result.has_value());
+    const auto result_count = search_result.value()->GetDim();
+    REQUIRE(result_count > 0);
 
-    // At least one of the newly added labels should appear in the results.
     const auto* result_ids = search_result.value()->GetIds();
-    for (int64_t j = 0; j < result_count; ++j) {
-        for (int64_t k = 0; k < add_count; ++k) {
-            if (result_ids[j] == new_ids[k]) {
-                return true;
-            }
-        }
-    }
-    return false;
+    const auto* result_end = result_ids + result_count;
+    REQUIRE(std::any_of(new_ids.begin(), new_ids.end(), [&](int64_t id) {
+        return std::find(result_ids, result_end, id) != result_end;
+    }));
+    REQUIRE(std::none_of(remove_ids.begin(), remove_ids.end(), [&](int64_t id) {
+        return std::find(result_ids, result_end, id) != result_end;
+    }));
 }
 
 }  // namespace
@@ -182,8 +179,7 @@ TEST_CASE("HGraph stale entry point after tail force-remove (small)",
         CAPTURE(seed);
         // 12 elements: small enough that ~1-2 get upper level
         // remove 10 to leave 2, then add 3 back.
-        bool ok = TestRemoveFromEndThenAdd(12, 10, seed);
-        REQUIRE(ok);
+        CheckRemoveFromEndThenAdd(12, 10, seed);
     }
 }
 
@@ -194,9 +190,8 @@ TEST_CASE("HGraph stale entry point after tail force-remove (medium)",
     constexpr int kSeeds = 5;
     for (uint64_t seed = 200; seed < 200 + kSeeds; ++seed) {
         CAPTURE(seed);
-        // 30 elements, remove 25, add back 5.
-        bool ok = TestRemoveFromEndThenAdd(30, 25, seed);
-        REQUIRE(ok);
+        // 30 elements, remove 25, then add 3.
+        CheckRemoveFromEndThenAdd(30, 25, seed);
     }
 }
 
@@ -208,8 +203,7 @@ TEST_CASE("HGraph stale entry point after removing almost all (degenerate)",
     for (uint64_t seed = 300; seed < 300 + kSeeds; ++seed) {
         CAPTURE(seed);
         // Build 10, remove 9 (leave 1), then add 3.
-        bool ok = TestRemoveFromEndThenAdd(10, 9, seed);
-        REQUIRE(ok);
+        CheckRemoveFromEndThenAdd(10, 9, seed);
     }
 }
 
@@ -248,7 +242,7 @@ TEST_CASE("HGraph stale entry point after sequential tail force-removes",
         REQUIRE(remove_result.value() > 0);
     }
 
-    REQUIRE(index->GetNumElements() >= 3);
+    REQUIRE(index->GetNumElements() == 4);
 
     // Add new element — the probe uses entry_point_id_ to start searching.
     // A stale entry point causes an out-of-bounds read, which will segfault
@@ -262,6 +256,7 @@ TEST_CASE("HGraph stale entry point after sequential tail force-removes",
         ->Owner(false);
     auto add_result = index->Add(add_dataset);
     REQUIRE(add_result.has_value());
+    REQUIRE(add_result.value().empty());
 
     std::string search_param = nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
     auto query = vsag::Dataset::Make();
@@ -269,6 +264,9 @@ TEST_CASE("HGraph stale entry point after sequential tail force-removes",
     auto search_result = index->KnnSearch(query, 10, search_param);
     REQUIRE(search_result.has_value());
     REQUIRE(search_result.value()->GetDim() > 0);
+    const auto* result_ids = search_result.value()->GetIds();
+    const auto* end = result_ids + search_result.value()->GetDim();
+    REQUIRE(std::find(result_ids, end, new_id) != end);
 }
 
 TEST_CASE("HGraph stale entry point with concurrent Add (stress)",
@@ -382,7 +380,7 @@ TEST_CASE("HGraph stale entry point: remove EP tail then Add single",
         ->Owner(false);
     REQUIRE(index->Build(base_dataset).has_value());
 
-    // After force-removing all but 1 element (ids 0 through kN-2),
+    // After force-removing labels 1 through kN-1,
     // the remaining element must be a valid entry point.
     for (int64_t i = kN - 1; i > 0; --i) {
         auto remove_result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);

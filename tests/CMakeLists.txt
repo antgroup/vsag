@@ -144,9 +144,12 @@ add_dependencies (eval_monitor_test Catch2)
 # function tests
 file (GLOB FUNCTION_TESTS "test_*.cpp")
 file (GLOB FUNCTION_TEST_INDEX_SOURCES "test_index/*.cpp")
+file (GLOB_RECURSE FUNCTION_INDEX_SCENARIO_SOURCES CONFIGURE_DEPENDS "index/test_*.cpp")
 add_executable (functests
         ${FUNCTION_TESTS}
         ${FUNCTION_TEST_INDEX_SOURCES}
+        ${FUNCTION_INDEX_SCENARIO_SOURCES}
+        index/hgraph/hgraph_test_fixture.cpp
         $<TARGET_OBJECTS:fixtures_allocator>
         $<TARGET_OBJECTS:fixtures_core>
         $<TARGET_OBJECTS:fixtures_data>

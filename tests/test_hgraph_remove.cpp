@@ -16,14 +16,13 @@
 #include <catch2/catch_test_macros.hpp>
 #include <future>
 #include <limits>
-#include <mutex>
 #include <nlohmann/json.hpp>
+#include <numeric>
 #include <random>
 #include <thread>
-#include <unordered_set>
+#include <vector>
 
 #include "fixtures/functest.h"
-#include "test_index.h"
 #include "vsag/options.h"
 #include "vsag/vsag.h"
 
@@ -35,11 +34,74 @@ constexpr int64_t MAX_DEGREE = 8;
 constexpr int64_t EF_CONSTRUCTION = 30;
 constexpr int64_t EF_SEARCH = 20;
 constexpr int64_t THREAD_COUNT = 4;
+constexpr int64_t SEARCH_TOPK = 10;
+
+class RemoveTestRows {
+public:
+    explicit RemoveTestRows(int64_t count, uint32_t seed = 47) : ids(count), vectors(DIM * count) {
+        std::iota(ids.begin(), ids.end(), int64_t{0});
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> distribution(0.1F, 0.9F);
+        for (auto& value : vectors) {
+            value = distribution(rng);
+        }
+    }
+
+    vsag::DatasetPtr
+    Base() const {
+        return vsag::Dataset::Make()
+            ->Dim(DIM)
+            ->NumElements(ids.size())
+            ->Ids(ids.data())
+            ->Float32Vectors(vectors.data())
+            ->Owner(false);
+    }
+
+    vsag::DatasetPtr
+    Row(int64_t row) const {
+        return RowWithLabel(row, ids[row]);
+    }
+
+    vsag::DatasetPtr
+    RowWithLabel(int64_t row, const int64_t& label) const {
+        return Query(row)->Ids(&label);
+    }
+
+    vsag::DatasetPtr
+    Query(int64_t row) const {
+        return vsag::Dataset::Make()
+            ->Dim(DIM)
+            ->NumElements(1)
+            ->Float32Vectors(&vectors[row * DIM])
+            ->Owner(false);
+    }
+
+    std::vector<int64_t> ids;
+    std::vector<float> vectors;
+};
+
+std::string
+RemoveTestSearchParams() {
+    return nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
+}
+
+class ScopedBlockSizeLimit {
+public:
+    explicit ScopedBlockSizeLimit(uint64_t limit) {
+        vsag::Options::Instance().set_block_size_limit(limit);
+    }
+
+    ~ScopedBlockSizeLimit() {
+        vsag::Options::Instance().set_block_size_limit(previous_);
+    }
+
+private:
+    const uint64_t previous_ = vsag::Options::Instance().block_size_limit();
+};
 
 vsag::IndexPtr
 CreateHGraphIndex(bool support_force_remove = true) {
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    vsag::Options::Instance().set_block_size_limit(1024 * 1024 * 2);
+    const ScopedBlockSizeLimit small_blocks(2 * 1024 * 1024);
 
     nlohmann::json index_param;
     index_param["base_quantization_type"] = "fp32";
@@ -58,7 +120,6 @@ CreateHGraphIndex(bool support_force_remove = true) {
     auto index = vsag::Factory::CreateIndex("hgraph", param.dump());
     REQUIRE(index.has_value());
 
-    vsag::Options::Instance().set_block_size_limit(origin_size);
     return index.value();
 }
 
@@ -69,26 +130,12 @@ TEST_CASE("HGraph Sequential Add and ForceRemove", "[ft][hgraph]") {
 
     auto index = CreateHGraphIndex();
 
-    std::vector<int64_t> ids(NUM_ELEMENTS);
-    std::vector<float> vectors(DIM * NUM_ELEMENTS);
-    std::mt19937 rng(47);
-    std::uniform_real_distribution<float> distrib(0.1, 0.9);
-    for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * NUM_ELEMENTS; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(NUM_ELEMENTS);
 
-    std::string search_param = nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
+    const auto search_param = RemoveTestSearchParams();
 
     for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        auto dataset = vsag::Dataset::Make();
-        dataset->Dim(DIM)
-            ->NumElements(1)
-            ->Ids(&ids[i])
-            ->Float32Vectors(&vectors[i * DIM])
-            ->Owner(false);
+        auto dataset = input.Row(i);
         auto result = index->Add(dataset);
         REQUIRE(result.has_value());
     }
@@ -96,17 +143,28 @@ TEST_CASE("HGraph Sequential Add and ForceRemove", "[ft][hgraph]") {
     REQUIRE(index->GetNumElements() == NUM_ELEMENTS);
 
     for (int64_t i = 0; i < NUM_ELEMENTS / 2; ++i) {
-        auto result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);
+        auto result = index->Remove(input.ids[i], vsag::RemoveMode::FORCE_REMOVE);
         REQUIRE(result.has_value());
     }
 
     REQUIRE(index->GetNumElements() == NUM_ELEMENTS / 2);
+    for (int64_t i = 0; i < NUM_ELEMENTS / 2; ++i) {
+        CAPTURE(input.ids[i]);
+        REQUIRE_FALSE(index->CheckIdExist(input.ids[i]));
+    }
 
     for (int64_t i = NUM_ELEMENTS / 2; i < NUM_ELEMENTS; ++i) {
-        auto query = vsag::Dataset::Make();
-        query->Dim(DIM)->NumElements(1)->Float32Vectors(&vectors[i * DIM])->Owner(false);
-        auto result = index->KnnSearch(query, 10, search_param);
+        auto query = input.Query(i);
+        auto result = index->KnnSearch(query, SEARCH_TOPK, search_param);
         REQUIRE(result.has_value());
+        CAPTURE(input.ids[i]);
+        REQUIRE(result.value()->GetDim() > 0);
+        for (int64_t hit = 0; hit < result.value()->GetDim(); ++hit) {
+            const auto found_label = result.value()->GetIds()[hit];
+            CAPTURE(found_label);
+            REQUIRE(found_label >= input.ids[NUM_ELEMENTS / 2]);
+            REQUIRE(found_label <= input.ids.back());
+        }
     }
 }
 
@@ -115,16 +173,7 @@ TEST_CASE("HGraph Concurrent Add and ForceRemove", "[ft][hgraph][concurrent]") {
 
     auto index = CreateHGraphIndex();
 
-    std::vector<int64_t> ids(NUM_ELEMENTS);
-    std::vector<float> vectors(DIM * NUM_ELEMENTS);
-    std::mt19937 rng(47);
-    std::uniform_real_distribution<float> distrib(0.1, 0.9);
-    for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * NUM_ELEMENTS; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(NUM_ELEMENTS);
 
     fixtures::ThreadPool pool(THREAD_COUNT);
     std::vector<std::future<bool>> futures;
@@ -133,12 +182,7 @@ TEST_CASE("HGraph Concurrent Add and ForceRemove", "[ft][hgraph][concurrent]") {
     std::atomic<int64_t> remove_success{0};
 
     auto add_func = [&](int64_t i) -> bool {
-        auto dataset = vsag::Dataset::Make();
-        dataset->Dim(DIM)
-            ->NumElements(1)
-            ->Ids(&ids[i])
-            ->Float32Vectors(&vectors[i * DIM])
-            ->Owner(false);
+        auto dataset = input.Row(i);
 
         auto add_result = index->Add(dataset);
         if (add_result.has_value()) {
@@ -149,7 +193,7 @@ TEST_CASE("HGraph Concurrent Add and ForceRemove", "[ft][hgraph][concurrent]") {
     };
 
     auto remove_func = [&](int64_t i) -> bool {
-        auto remove_result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);
+        auto remove_result = index->Remove(input.ids[i], vsag::RemoveMode::FORCE_REMOVE);
         if (remove_result.has_value()) {
             remove_success++;
             return true;
@@ -186,26 +230,12 @@ TEST_CASE("HGraph Sequential Add Remove ReAdd", "[ft][hgraph]") {
 
     auto index = CreateHGraphIndex();
 
-    std::vector<int64_t> ids(NUM_ELEMENTS);
-    std::vector<float> vectors(DIM * NUM_ELEMENTS);
-    std::mt19937 rng(47);
-    std::uniform_real_distribution<float> distrib(0.1, 0.9);
-    for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * NUM_ELEMENTS; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(NUM_ELEMENTS);
 
-    std::string search_param = nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
+    const auto search_param = RemoveTestSearchParams();
 
     for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        auto dataset = vsag::Dataset::Make();
-        dataset->Dim(DIM)
-            ->NumElements(1)
-            ->Ids(&ids[i])
-            ->Float32Vectors(&vectors[i * DIM])
-            ->Owner(false);
+        auto dataset = input.Row(i);
         auto result = index->Add(dataset);
         REQUIRE(result.has_value());
     }
@@ -213,19 +243,14 @@ TEST_CASE("HGraph Sequential Add Remove ReAdd", "[ft][hgraph]") {
     REQUIRE(index->GetNumElements() == NUM_ELEMENTS);
 
     for (int64_t i = 0; i < NUM_ELEMENTS / 2; ++i) {
-        auto result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);
+        auto result = index->Remove(input.ids[i], vsag::RemoveMode::FORCE_REMOVE);
         REQUIRE(result.has_value());
     }
 
     REQUIRE(index->GetNumElements() == NUM_ELEMENTS / 2);
 
     for (int64_t i = 0; i < NUM_ELEMENTS / 2; ++i) {
-        auto dataset = vsag::Dataset::Make();
-        dataset->Dim(DIM)
-            ->NumElements(1)
-            ->Ids(&ids[i])
-            ->Float32Vectors(&vectors[i * DIM])
-            ->Owner(false);
+        auto dataset = input.Row(i);
         auto result = index->Add(dataset);
         REQUIRE(result.has_value());
     }
@@ -233,9 +258,10 @@ TEST_CASE("HGraph Sequential Add Remove ReAdd", "[ft][hgraph]") {
     REQUIRE(index->GetNumElements() == NUM_ELEMENTS);
 
     for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        auto query = vsag::Dataset::Make();
-        query->Dim(DIM)->NumElements(1)->Float32Vectors(&vectors[i * DIM])->Owner(false);
-        auto result = index->KnnSearch(query, 10, search_param);
+        CAPTURE(input.ids[i]);
+        REQUIRE(index->CheckIdExist(input.ids[i]));
+        auto query = input.Query(i);
+        auto result = index->KnnSearch(query, SEARCH_TOPK, search_param);
         REQUIRE(result.has_value());
     }
 }
@@ -245,48 +271,32 @@ TEST_CASE("HGraph ForceRemove All Elements", "[ft][hgraph]") {
 
     auto index = CreateHGraphIndex();
 
-    std::vector<int64_t> ids(NUM_ELEMENTS);
-    std::vector<float> vectors(DIM * NUM_ELEMENTS);
-    std::mt19937 rng(47);
-    std::uniform_real_distribution<float> distrib(0.1, 0.9);
-    for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * NUM_ELEMENTS; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(NUM_ELEMENTS);
 
-    std::string search_param = nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
+    const auto search_param = RemoveTestSearchParams();
 
-    auto base_dataset = vsag::Dataset::Make();
-    base_dataset->Dim(DIM)
-        ->NumElements(NUM_ELEMENTS)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto base_dataset = input.Base();
     auto build_result = index->Build(base_dataset);
     REQUIRE(build_result.has_value());
     REQUIRE(index->GetNumElements() == NUM_ELEMENTS);
 
     for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        auto query = vsag::Dataset::Make();
-        query->Dim(DIM)->NumElements(1)->Float32Vectors(&vectors[i * DIM])->Owner(false);
-        auto result = index->KnnSearch(query, 10, search_param);
+        auto query = input.Query(i);
+        auto result = index->KnnSearch(query, SEARCH_TOPK, search_param);
         REQUIRE(result.has_value());
         REQUIRE(result.value()->GetDim() > 0);
     }
 
     for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        auto remove_result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);
+        auto remove_result = index->Remove(input.ids[i], vsag::RemoveMode::FORCE_REMOVE);
         REQUIRE(remove_result.has_value());
         REQUIRE(remove_result.value() > 0);
     }
 
     REQUIRE(index->GetNumElements() == 0);
 
-    auto empty_query = vsag::Dataset::Make();
-    empty_query->Dim(DIM)->NumElements(1)->Float32Vectors(vectors.data())->Owner(false);
-    auto empty_result = index->KnnSearch(empty_query, 10, search_param);
+    auto empty_query = input.Query(0);
+    auto empty_result = index->KnnSearch(empty_query, SEARCH_TOPK, search_param);
     REQUIRE(empty_result.has_value());
     REQUIRE(empty_result.value()->GetDim() == 0);
 
@@ -296,16 +306,11 @@ TEST_CASE("HGraph ForceRemove All Elements", "[ft][hgraph]") {
     REQUIRE(empty_range_result.value()->GetDim() == 0);
 
     int64_t new_id = NUM_ELEMENTS;
-    auto new_dataset = vsag::Dataset::Make();
-    new_dataset->Dim(DIM)
-        ->NumElements(1)
-        ->Ids(&new_id)
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto new_dataset = input.RowWithLabel(0, new_id);
     auto add_result = index->Add(new_dataset);
     REQUIRE(add_result.has_value());
 
-    auto rebuilt_result = index->KnnSearch(empty_query, 10, search_param);
+    auto rebuilt_result = index->KnnSearch(empty_query, SEARCH_TOPK, search_param);
     REQUIRE(rebuilt_result.has_value());
     REQUIRE(rebuilt_result.value()->GetDim() == 1);
     REQUIRE(rebuilt_result.value()->GetIds()[0] == new_id);
@@ -317,29 +322,15 @@ TEST_CASE("HGraph ForceRemove All Elements Twice", "[ft][hgraph]") {
     auto index = CreateHGraphIndex();
 
     constexpr int64_t FULL_REMOVE_NUM_ELEMENTS = 100;
-    std::vector<int64_t> ids(FULL_REMOVE_NUM_ELEMENTS);
-    std::vector<float> vectors(DIM * FULL_REMOVE_NUM_ELEMENTS);
-    std::mt19937 rng(47);
-    std::uniform_real_distribution<float> distrib(0.1, 0.9);
-    for (int64_t i = 0; i < FULL_REMOVE_NUM_ELEMENTS; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * FULL_REMOVE_NUM_ELEMENTS; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(FULL_REMOVE_NUM_ELEMENTS);
 
-    auto base_dataset = vsag::Dataset::Make();
-    base_dataset->Dim(DIM)
-        ->NumElements(FULL_REMOVE_NUM_ELEMENTS)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto base_dataset = input.Base();
     auto build_result = index->Build(base_dataset);
     REQUIRE(build_result.has_value());
     REQUIRE(index->GetNumElements() == FULL_REMOVE_NUM_ELEMENTS);
 
     for (int64_t i = 0; i < FULL_REMOVE_NUM_ELEMENTS; ++i) {
-        auto first_remove_result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);
+        auto first_remove_result = index->Remove(input.ids[i], vsag::RemoveMode::FORCE_REMOVE);
         REQUIRE(first_remove_result.has_value());
         REQUIRE(first_remove_result.value() > 0);
     }
@@ -347,7 +338,7 @@ TEST_CASE("HGraph ForceRemove All Elements Twice", "[ft][hgraph]") {
     REQUIRE(index->GetNumElements() == 0);
 
     for (int64_t i = 0; i < FULL_REMOVE_NUM_ELEMENTS; ++i) {
-        auto second_remove_result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);
+        auto second_remove_result = index->Remove(input.ids[i], vsag::RemoveMode::FORCE_REMOVE);
         REQUIRE(second_remove_result.has_value());
         REQUIRE(second_remove_result.value() == 0);
     }
@@ -361,48 +352,34 @@ TEST_CASE("HGraph ForceRemove MarkRemoved Elements", "[ft][hgraph]") {
     auto index = CreateHGraphIndex();
 
     constexpr int64_t MARK_REMOVE_NUM_ELEMENTS = 6;
-    std::vector<int64_t> ids(MARK_REMOVE_NUM_ELEMENTS);
-    std::vector<float> vectors(DIM * MARK_REMOVE_NUM_ELEMENTS);
-    std::mt19937 rng(47);
-    std::uniform_real_distribution<float> distrib(0.1, 0.9);
-    for (int64_t i = 0; i < MARK_REMOVE_NUM_ELEMENTS; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * MARK_REMOVE_NUM_ELEMENTS; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(MARK_REMOVE_NUM_ELEMENTS);
 
-    auto base_dataset = vsag::Dataset::Make();
-    base_dataset->Dim(DIM)
-        ->NumElements(MARK_REMOVE_NUM_ELEMENTS)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto base_dataset = input.Base();
     auto build_result = index->Build(base_dataset);
     REQUIRE(build_result.has_value());
     REQUIRE(index->GetNumElements() == MARK_REMOVE_NUM_ELEMENTS);
     REQUIRE(index->GetNumberRemoved() == 0);
 
-    std::vector<int64_t> remove_ids{ids.front(), ids.back()};
+    std::vector<int64_t> remove_ids{input.ids.front(), input.ids.back()};
     auto mark_remove_result = index->Remove(remove_ids, vsag::RemoveMode::MARK_REMOVE);
     REQUIRE(mark_remove_result.has_value());
     REQUIRE(mark_remove_result.value() == remove_ids.size());
     REQUIRE(index->GetNumElements() == MARK_REMOVE_NUM_ELEMENTS - remove_ids.size());
     REQUIRE(index->GetNumberRemoved() == remove_ids.size());
 
-    auto first_force_remove = index->Remove(ids.front(), vsag::RemoveMode::FORCE_REMOVE);
+    auto first_force_remove = index->Remove(input.ids.front(), vsag::RemoveMode::FORCE_REMOVE);
     REQUIRE(first_force_remove.has_value());
     REQUIRE(first_force_remove.value() > 0);
     REQUIRE(index->GetNumElements() == MARK_REMOVE_NUM_ELEMENTS - remove_ids.size());
     REQUIRE(index->GetNumberRemoved() == 1);
 
-    auto second_force_remove = index->Remove(ids.back(), vsag::RemoveMode::FORCE_REMOVE);
+    auto second_force_remove = index->Remove(input.ids.back(), vsag::RemoveMode::FORCE_REMOVE);
     REQUIRE(second_force_remove.has_value());
     REQUIRE(second_force_remove.value() > 0);
     REQUIRE(index->GetNumElements() == MARK_REMOVE_NUM_ELEMENTS - remove_ids.size());
     REQUIRE(index->GetNumberRemoved() == 0);
 
-    auto duplicate_force_remove = index->Remove(ids.back(), vsag::RemoveMode::FORCE_REMOVE);
+    auto duplicate_force_remove = index->Remove(input.ids.back(), vsag::RemoveMode::FORCE_REMOVE);
     REQUIRE(duplicate_force_remove.has_value());
     REQUIRE(duplicate_force_remove.value() == 0);
 }
@@ -412,27 +389,13 @@ TEST_CASE("HGraph Batch ForceRemove", "[ft][hgraph]") {
 
     auto index = CreateHGraphIndex();
 
-    std::vector<int64_t> ids(NUM_ELEMENTS);
-    std::vector<float> vectors(DIM * NUM_ELEMENTS);
-    std::mt19937 rng(47);
-    std::uniform_real_distribution<float> distrib(0.1, 0.9);
-    for (int64_t i = 0; i < NUM_ELEMENTS; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * NUM_ELEMENTS; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(NUM_ELEMENTS);
 
-    auto base_dataset = vsag::Dataset::Make();
-    base_dataset->Dim(DIM)
-        ->NumElements(NUM_ELEMENTS)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto base_dataset = input.Base();
     auto build_result = index->Build(base_dataset);
     REQUIRE(build_result.has_value());
 
-    std::vector<int64_t> remove_ids(ids.begin(), ids.begin() + 5);
+    std::vector<int64_t> remove_ids(input.ids.begin(), input.ids.begin() + 5);
     auto remove_result = index->Remove(remove_ids, vsag::RemoveMode::FORCE_REMOVE);
     REQUIRE(remove_result.has_value());
     REQUIRE(remove_result.value() == remove_ids.size());
@@ -455,6 +418,7 @@ TEST_CASE("HGraph ForceRemove Requires support_force_remove", "[ft][hgraph]") {
     auto force_remove_result = index->Remove(id, vsag::RemoveMode::FORCE_REMOVE);
     REQUIRE_FALSE(force_remove_result.has_value());
     REQUIRE(force_remove_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    REQUIRE(index->CheckIdExist(id));
 
     auto mark_remove_result = index->Remove(id, vsag::RemoveMode::MARK_REMOVE);
     REQUIRE(mark_remove_result.has_value());
@@ -477,29 +441,15 @@ TEST_CASE("HGraph ForceRemove tail then Add (regression)", "[ft][hgraph]") {
     // Use a separate seeded random generator so data differs from the other
     // tests; build_thread_count=0 gives deterministic level assignment.
     constexpr int64_t kN = 8;
-    std::vector<int64_t> ids(kN);
-    std::vector<float> vectors(DIM * kN);
-    std::mt19937 rng(77);
-    std::uniform_real_distribution<float> distrib(0.1F, 0.9F);
-    for (int64_t i = 0; i < kN; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * kN; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(kN, 77);
 
-    auto base_dataset = vsag::Dataset::Make();
-    base_dataset->Dim(DIM)
-        ->NumElements(kN)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto base_dataset = input.Base();
     REQUIRE(index->Build(base_dataset).has_value());
 
     // Force-remove from the tail — each removal shrinks storage and may
     // leave entry_point_id_ pointing past the live range.
     for (int64_t i = kN - 1; i > 0; --i) {
-        auto remove_result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);
+        auto remove_result = index->Remove(input.ids[i], vsag::RemoveMode::FORCE_REMOVE);
         REQUIRE(remove_result.has_value());
         REQUIRE(remove_result.value() > 0);
     }
@@ -507,18 +457,12 @@ TEST_CASE("HGraph ForceRemove tail then Add (regression)", "[ft][hgraph]") {
 
     // Add — must not crash.
     int64_t new_id = kN;
-    auto add_dataset = vsag::Dataset::Make();
-    add_dataset->Dim(DIM)
-        ->NumElements(1)
-        ->Ids(&new_id)
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto add_dataset = input.RowWithLabel(0, new_id);
     auto add_result = index->Add(add_dataset);
     REQUIRE(add_result.has_value());
 
-    std::string search_param = nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
-    auto query = vsag::Dataset::Make();
-    query->Dim(DIM)->NumElements(1)->Float32Vectors(vectors.data())->Owner(false);
+    const auto search_param = RemoveTestSearchParams();
+    auto query = input.Query(0);
     auto search_result = index->KnnSearch(query, 2, search_param);
     REQUIRE(search_result.has_value());
     REQUIRE(search_result.value()->GetDim() >= 1);
@@ -540,31 +484,17 @@ TEST_CASE("HGraph ForceRemove all then Add (regression)", "[ft][hgraph]") {
     auto index = CreateHGraphIndex();
 
     constexpr int64_t kN = 50;
-    std::vector<int64_t> ids(kN);
-    std::vector<float> vectors(DIM * kN);
-    std::mt19937 rng(47);
-    std::uniform_real_distribution<float> distrib(0.1F, 0.9F);
-    for (int64_t i = 0; i < kN; ++i) {
-        ids[i] = i;
-    }
-    for (int64_t i = 0; i < DIM * kN; ++i) {
-        vectors[i] = distrib(rng);
-    }
+    const RemoveTestRows input(kN);
 
-    std::string search_param = nlohmann::json{{"hgraph", {{"ef_search", EF_SEARCH}}}}.dump();
+    const auto search_param = RemoveTestSearchParams();
 
-    auto base_dataset = vsag::Dataset::Make();
-    base_dataset->Dim(DIM)
-        ->NumElements(kN)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto base_dataset = input.Base();
     REQUIRE(index->Build(base_dataset).has_value());
     REQUIRE(index->GetNumElements() == kN);
 
     // Force-remove all.
     for (int64_t i = 0; i < kN; ++i) {
-        auto remove_result = index->Remove(ids[i], vsag::RemoveMode::FORCE_REMOVE);
+        auto remove_result = index->Remove(input.ids[i], vsag::RemoveMode::FORCE_REMOVE);
         REQUIRE(remove_result.has_value());
         REQUIRE(remove_result.value() > 0);
     }
@@ -572,18 +502,14 @@ TEST_CASE("HGraph ForceRemove all then Add (regression)", "[ft][hgraph]") {
 
     // Add after full clear — must not crash.
     int64_t new_id = kN;
-    auto add_dataset = vsag::Dataset::Make();
-    add_dataset->Dim(DIM)
-        ->NumElements(1)
-        ->Ids(&new_id)
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
+    auto add_dataset = input.RowWithLabel(0, new_id);
     auto add_result = index->Add(add_dataset);
     REQUIRE(add_result.has_value());
 
-    auto query = vsag::Dataset::Make();
-    query->Dim(DIM)->NumElements(1)->Float32Vectors(vectors.data())->Owner(false);
-    auto search_result = index->KnnSearch(query, 10, search_param);
+    auto query = input.Query(0);
+    auto search_result = index->KnnSearch(query, SEARCH_TOPK, search_param);
     REQUIRE(search_result.has_value());
     REQUIRE(search_result.value()->GetDim() > 0);
+    REQUIRE(search_result.value()->GetDim() == 1);
+    REQUIRE(search_result.value()->GetIds()[0] == new_id);
 }

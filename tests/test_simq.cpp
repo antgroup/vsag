@@ -53,6 +53,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -165,6 +166,31 @@ make_search_param(int64_t coarse_k = 10, int64_t rerank_k = 1000) {
     return fmt::format(R"({{"simq": {{"coarse_k": {}, "rerank_k": {}}}}})", coarse_k, rerank_k);
 }
 
+// These lifecycle cases use the same wide candidate budget before and after restoring.
+static std::string
+make_wide_search_param() {
+    constexpr int64_t candidate_budget = 10000;
+    return make_search_param(candidate_budget, candidate_budget);
+}
+
+// The caller keeps the row descriptors, token storage, and optional labels alive.
+static DatasetPtr
+borrow_multivector_rows(int64_t dim,
+                        const MultiVector* rows,
+                        int64_t count,
+                        const int64_t* labels = nullptr) {
+    auto data = Dataset::Make()
+                    ->NumElements(count)
+                    ->Dim(dim)
+                    ->MultiVectorDim(dim)
+                    ->MultiVectors(rows)
+                    ->Owner(false);
+    if (labels != nullptr) {
+        data->Ids(labels);
+    }
+    return data;
+}
+
 // Generate normalized random vectors (unit sphere for IP metric)
 static void
 fill_normalized(float* buf, int64_t n, int64_t dim, std::mt19937& rng) {
@@ -215,6 +241,18 @@ struct MultiVectorDataset {
 
     vsag::DatasetPtr base_dataset;
     vsag::DatasetPtr query_dataset;
+
+    // Query views borrow this fixture's MultiVector descriptors and token storage.
+    vsag::DatasetPtr
+    QueryRows(uint64_t first, int64_t count = 1) const {
+        return borrow_multivector_rows(SIMQ_DIM, query_mvs.data() + first, count);
+    }
+
+    vsag::DatasetPtr
+    BaseRows(uint64_t first, int64_t count) const {
+        return borrow_multivector_rows(
+            SIMQ_DIM, base_mvs.data() + first, count, base_ids.data() + first);
+    }
 };
 
 static MultiVectorDataset
@@ -265,21 +303,8 @@ generate_dataset(uint64_t seed = 42) {
         }
     }
 
-    // ── VSAG Dataset wrappers ─────────────────────────────────────────────
-    ds.base_dataset = vsag::Dataset::Make();
-    ds.base_dataset->NumElements(static_cast<int64_t>(BASE_DOCS))
-        ->Dim(SIMQ_DIM)
-        ->Ids(ds.base_ids.data())
-        ->MultiVectors(ds.base_mvs.data())
-        ->MultiVectorDim(SIMQ_DIM)
-        ->Owner(false);
-
-    ds.query_dataset = vsag::Dataset::Make();
-    ds.query_dataset->NumElements(static_cast<int64_t>(QUERY_DOCS))
-        ->Dim(SIMQ_DIM)
-        ->MultiVectors(ds.query_mvs.data())
-        ->MultiVectorDim(SIMQ_DIM)
-        ->Owner(false);
+    ds.base_dataset = ds.BaseRows(0, BASE_DOCS);
+    ds.query_dataset = ds.QueryRows(0, QUERY_DOCS);
 
     return ds;
 }
@@ -354,25 +379,15 @@ TEST_CASE("SIMQ: one centroid counts nested HGraph entry point", "[simq][statist
     vector[0] = 1.0F;
     MultiVector base_mv{1, vector.data()};
     int64_t id = 7;
-    auto base = Dataset::Make()
-                    ->NumElements(1)
-                    ->Dim(SIMQ_DIM)
-                    ->Ids(&id)
-                    ->MultiVectors(&base_mv)
-                    ->MultiVectorDim(SIMQ_DIM)
-                    ->Owner(false);
+    auto base = borrow_multivector_rows(SIMQ_DIM, &base_mv, 1, &id);
+    auto query = borrow_multivector_rows(SIMQ_DIM, &base_mv, 1);
+    const auto search_param = make_search_param(1, 1);
 
     auto created = Factory::CreateIndex("simq", make_build_param(tmp.path, 1.0F, 4, 2, 1, 1));
     REQUIRE(created.has_value());
     auto index = created.value();
     REQUIRE(index->Build(base).has_value());
 
-    auto query = Dataset::Make()
-                     ->NumElements(1)
-                     ->Dim(SIMQ_DIM)
-                     ->MultiVectors(&base_mv)
-                     ->MultiVectorDim(SIMQ_DIM)
-                     ->Owner(false);
     auto require_statistics = [](const DatasetPtr& result) {
         auto statistics = JsonType::Parse(result->GetStatistics());
         REQUIRE(statistics["simq_coarse_dist_cmp"].GetUint64() == 1);
@@ -383,11 +398,11 @@ TEST_CASE("SIMQ: one centroid counts nested HGraph entry point", "[simq][statist
         REQUIRE(statistics["complete"].GetBool());
     };
 
-    auto searched = index->KnnSearch(query, 1, make_search_param(1, 1), FilterPtr{});
+    auto searched = index->KnnSearch(query, 1, search_param, FilterPtr{});
     REQUIRE(searched.has_value());
     require_statistics(searched.value());
 
-    auto ranged = index->RangeSearch(query, 1.0F, make_search_param(1, 1), FilterPtr{});
+    auto ranged = index->RangeSearch(query, 1.0F, search_param, FilterPtr{});
     REQUIRE(ranged.has_value());
     require_statistics(ranged.value());
 }
@@ -441,12 +456,7 @@ TEST_CASE("SIMQ: build and knn search recall", "[simq][build][search]") {
     // KNN search
     float total_recall = 0.0f;
     for (uint64_t q = 0; q < QUERY_DOCS; ++q) {
-        vsag::DatasetPtr one_query = vsag::Dataset::Make();
-        one_query->NumElements(1)
-            ->Dim(SIMQ_DIM)
-            ->MultiVectors(&ds.query_mvs[q])
-            ->MultiVectorDim(SIMQ_DIM)
-            ->Owner(false);
+        auto one_query = ds.QueryRows(q);
 
         auto search_result =
             index->KnnSearch(one_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
@@ -467,6 +477,7 @@ TEST_CASE("SIMQ: build and knn search recall", "[simq][build][search]") {
             REQUIRE(threshold_stats.result_count == 0);
         }
 
+        REQUIRE(search_result.value()->GetDim() == TOP_K);
         auto* ret_ids = search_result.value()->GetIds();
         float r = recall_at_k(ret_ids, TOP_K, ds.gt_ids[q].data(), static_cast<int64_t>(TOP_K));
         total_recall += r;
@@ -509,17 +520,14 @@ TEST_CASE("SIMQ: serialize and deserialize preserves recall", "[simq][serializat
     // Compare recall between original and deserialized index
     float recall_orig = 0.0f, recall_deser = 0.0f;
     for (uint64_t q = 0; q < QUERY_DOCS; ++q) {
-        vsag::DatasetPtr one_query = vsag::Dataset::Make();
-        one_query->NumElements(1)
-            ->Dim(SIMQ_DIM)
-            ->MultiVectors(&ds.query_mvs[q])
-            ->MultiVectorDim(SIMQ_DIM)
-            ->Owner(false);
+        auto one_query = ds.QueryRows(q);
 
         auto sr1 = index->KnnSearch(one_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
         auto sr2 = index2->KnnSearch(one_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
         REQUIRE(sr1.has_value());
         REQUIRE(sr2.has_value());
+        REQUIRE(sr1.value()->GetDim() == TOP_K);
+        REQUIRE(sr2.value()->GetDim() == TOP_K);
 
         recall_orig += recall_at_k(sr1.value()->GetIds(), TOP_K, ds.gt_ids[q].data(), TOP_K);
         recall_deser += recall_at_k(sr2.value()->GetIds(), TOP_K, ds.gt_ids[q].data(), TOP_K);
@@ -548,12 +556,7 @@ TEST_CASE("SIMQ: range search", "[simq][range_search]") {
     auto build_result = index->Build(ds.base_dataset);
     REQUIRE(build_result.has_value());
 
-    vsag::DatasetPtr one_query = vsag::Dataset::Make();
-    one_query->NumElements(1)
-        ->Dim(SIMQ_DIM)
-        ->MultiVectors(&ds.query_mvs[0])
-        ->MultiVectorDim(SIMQ_DIM)
-        ->Owner(false);
+    auto one_query = ds.QueryRows(0);
 
     // Use KNN distances to pick a sensible radius: the worst distance in top-k
     auto knn_result = index->KnnSearch(one_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
@@ -605,13 +608,7 @@ TEST_CASE("SIMQ rejects multi-query batch search", "[simq][batch]") {
     // A batch dataset carrying two distinct queries. SIMQ only evaluates the first
     // multi-vector, so accepting this silently would drop the remaining queries and
     // return a single-query sized result.
-    vsag::MultiVector two_mvs[2] = {ds.query_mvs[0], ds.query_mvs[1]};
-    vsag::DatasetPtr batch_query = vsag::Dataset::Make();
-    batch_query->NumElements(2)
-        ->Dim(SIMQ_DIM)
-        ->MultiVectors(two_mvs)
-        ->MultiVectorDim(SIMQ_DIM)
-        ->Owner(false);
+    auto batch_query = ds.QueryRows(0, 2);
 
     SECTION("knn search rejects a batch query") {
         auto result = index->KnnSearch(batch_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
@@ -626,12 +623,7 @@ TEST_CASE("SIMQ rejects multi-query batch search", "[simq][batch]") {
     }
 
     SECTION("single query still works") {
-        vsag::DatasetPtr one_query = vsag::Dataset::Make();
-        one_query->NumElements(1)
-            ->Dim(SIMQ_DIM)
-            ->MultiVectors(&ds.query_mvs[0])
-            ->MultiVectorDim(SIMQ_DIM)
-            ->Owner(false);
+        auto one_query = ds.QueryRows(0);
 
         auto knn_result =
             index->KnnSearch(one_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
@@ -676,15 +668,11 @@ TEST_CASE("SIMQ: parameter sweep on coarse_k and rerank_k", "[simq][sweep]") {
         auto sp = make_search_param(c.ck, c.rk);
         float total = 0.0f;
         for (uint64_t q = 0; q < QUERY_DOCS; ++q) {
-            vsag::DatasetPtr one_query = vsag::Dataset::Make();
-            one_query->NumElements(1)
-                ->Dim(SIMQ_DIM)
-                ->MultiVectors(&ds.query_mvs[q])
-                ->MultiVectorDim(SIMQ_DIM)
-                ->Owner(false);
+            auto one_query = ds.QueryRows(q);
 
             auto sr = index->KnnSearch(one_query, TOP_K, sp, vsag::FilterPtr(nullptr));
             REQUIRE(sr.has_value());
+            REQUIRE(sr.value()->GetDim() == TOP_K);
             total += recall_at_k(sr.value()->GetIds(), TOP_K, ds.gt_ids[q].data(), TOP_K);
         }
         float recall = total / static_cast<float>(QUERY_DOCS);
@@ -702,39 +690,29 @@ TEST_CASE("SIMQ: incremental Add triggers split and preserves recall", "[simq][a
     auto ds = generate_dataset();
     TempFile tmp;
 
+    constexpr int64_t coarse_k = 20;
+    constexpr int64_t rerank_k = 1000;
     // Small max_cluster_size (20) with ~5% init ratio → splits happen quickly during Add
     auto build_param = make_build_param(tmp.path,
                                         /*init_cluster_ratio=*/0.05f,
                                         /*max_cluster_size=*/20,
                                         /*split_start_idx=*/10,
-                                        /*coarse_k=*/20,
-                                        /*rerank_k=*/1000);
-    auto search_param = make_search_param(20, 1000);
+                                        coarse_k,
+                                        rerank_k);
+    auto search_param = make_search_param(coarse_k, rerank_k);
 
     auto r = vsag::Factory::CreateIndex("simq", build_param);
     REQUIRE(r.has_value());
     auto index = r.value();
 
     // Build on first half
-    auto build_ds = vsag::Dataset::Make();
-    build_ds->NumElements(static_cast<int64_t>(BUILD_DOCS))
-        ->Dim(SIMQ_DIM)
-        ->Ids(ds.base_ids.data())
-        ->MultiVectors(ds.base_mvs.data())
-        ->MultiVectorDim(SIMQ_DIM)
-        ->Owner(false);
+    auto build_ds = ds.BaseRows(0, BUILD_DOCS);
     REQUIRE(index->Build(build_ds).has_value());
     REQUIRE(index->GetNumElements() == static_cast<int64_t>(BUILD_DOCS));
 
     // Add second half one doc at a time to maximize split triggers
-    for (uint64_t i = BUILD_DOCS; i < BASE_DOCS; ++i) {
-        auto add_ds = vsag::Dataset::Make();
-        add_ds->NumElements(1)
-            ->Dim(SIMQ_DIM)
-            ->Ids(&ds.base_ids[i])
-            ->MultiVectors(&ds.base_mvs[i])
-            ->MultiVectorDim(SIMQ_DIM)
-            ->Owner(false);
+    for (uint64_t i = BUILD_DOCS; i < BUILD_DOCS + ADD_DOCS; ++i) {
+        auto add_ds = ds.BaseRows(i, 1);
         REQUIRE(index->Add(add_ds).has_value());
     }
     REQUIRE(index->GetNumElements() == static_cast<int64_t>(BASE_DOCS));
@@ -742,15 +720,11 @@ TEST_CASE("SIMQ: incremental Add triggers split and preserves recall", "[simq][a
     // Compute ground truth over full BASE_DOCS then check recall
     float total_recall = 0.0f;
     for (uint64_t q = 0; q < QUERY_DOCS; ++q) {
-        vsag::DatasetPtr one_query = vsag::Dataset::Make();
-        one_query->NumElements(1)
-            ->Dim(SIMQ_DIM)
-            ->MultiVectors(&ds.query_mvs[q])
-            ->MultiVectorDim(SIMQ_DIM)
-            ->Owner(false);
+        auto one_query = ds.QueryRows(q);
 
         auto sr = index->KnnSearch(one_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
         REQUIRE(sr.has_value());
+        REQUIRE(sr.value()->GetDim() == TOP_K);
         auto* ret_ids = sr.value()->GetIds();
         // Returned ids must all be valid (in range [0, BASE_DOCS))
         for (int64_t ki = 0; ki < TOP_K; ++ki) REQUIRE(ret_ids[ki] >= 0);
@@ -770,13 +744,14 @@ TEST_CASE("SIMQ distance-by-ID native query contract", "[simq][distance_contract
     values[0] = 2.0F;
     MultiVector mv{1, values.data()};
     int64_t label = 7;
-    auto base = Dataset::Make()
-                    ->NumElements(1)
-                    ->Dim(SIMQ_DIM)
-                    ->Ids(&label)
-                    ->MultiVectors(&mv)
-                    ->MultiVectorDim(SIMQ_DIM)
-                    ->Owner(false);
+    auto base = borrow_multivector_rows(SIMQ_DIM, &mv, 1, &label);
+    constexpr int64_t missing_label = 999;
+    constexpr int64_t query_count = 2;
+    constexpr int64_t candidates_per_query = 2;
+    MultiVector queries[] = {mv, mv};
+    auto query = borrow_multivector_rows(SIMQ_DIM, queries, query_count);
+    // Two query rows: the known ID is second on the first row and first on the second.
+    int64_t ids[] = {missing_label, label, label, missing_label};
     auto created = Factory::CreateIndex("simq", make_build_param(tmp.path, 1.0F, 4, 2, 1, 1));
     REQUIRE(created.has_value());
     auto index = created.value();
@@ -792,21 +767,14 @@ TEST_CASE("SIMQ distance-by-ID native query contract", "[simq][distance_contract
     const auto expected = search.value()->GetDistances()[0];
     REQUIRE(expected < 0.0F);
     for (const auto precise : {false, true}) {
+        CAPTURE(precise);
         auto single = index->CalcDistanceById(base, label, precise);
         REQUIRE(single.has_value());
         REQUIRE(single.value() == expected);
-        MultiVector queries[] = {mv, mv};
-        auto query = Dataset::Make()
-                         ->NumElements(2)
-                         ->Dim(SIMQ_DIM)
-                         ->MultiVectors(queries)
-                         ->MultiVectorDim(SIMQ_DIM)
-                         ->Owner(false);
-        int64_t ids[] = {999, label, label, 999};
-        auto batch = index->CalcDistancesById(query, ids, 2, precise);
+        auto batch = index->CalcDistancesById(query, ids, candidates_per_query, precise);
         REQUIRE(batch.has_value());
-        REQUIRE(batch.value()->GetNumElements() == 2);
-        REQUIRE(batch.value()->GetDim() == 2);
+        REQUIRE(batch.value()->GetNumElements() == query_count);
+        REQUIRE(batch.value()->GetDim() == candidates_per_query);
         REQUIRE(std::isnan(batch.value()->GetDistances()[0]));
         REQUIRE(batch.value()->GetDistances()[1] == expected);
         REQUIRE(batch.value()->GetDistances()[2] == expected);
@@ -816,8 +784,9 @@ TEST_CASE("SIMQ distance-by-ID native query contract", "[simq][distance_contract
         REQUIRE(batch.value()->GetValids()[1]);
         REQUIRE(batch.value()->GetValids()[2]);
         REQUIRE_FALSE(batch.value()->GetValids()[3]);
-        auto top = index->CalcDistancesById(query, ids, 2, precise, 1);
+        auto top = index->CalcDistancesById(query, ids, candidates_per_query, precise, 1);
         REQUIRE(top.has_value());
+        REQUIRE(top.value()->GetNumElements() == query_count);
         REQUIRE(top.value()->GetDim() == 1);
         REQUIRE(top.value()->GetIds()[0] == label);
         REQUIRE(top.value()->GetIds()[1] == label);
@@ -832,73 +801,63 @@ TEST_CASE("SIMQ distance-by-ID native query contract", "[simq][distance_contract
 TEST_CASE("SIMQ timeout search", "[simq][timeout]") {
     TempFile tf;
     auto build_param = make_build_param(tf.path);
-    auto search_param = make_search_param();
+    constexpr int64_t coarse_k = 10;
+    constexpr int64_t rerank_k = 1000;
+    constexpr float radius = 100.0F;
+    const auto search_param = make_search_param(coarse_k, rerank_k);
+    const auto deadline_params = [&](int64_t candidates, std::chrono::milliseconds timeout) {
+        return fmt::format(R"({{"simq":{{"coarse_k":{},"rerank_k":{},"timeout_ms":{}}}}})",
+                           coarse_k,
+                           candidates,
+                           timeout.count());
+    };
+    const auto timeout_param = deadline_params(rerank_k, std::chrono::milliseconds(0));
+    const auto generous_param = deadline_params(rerank_k, std::chrono::milliseconds(60000));
+    const auto require_timeout_stat =
+        [](const DatasetPtr& result, bool timed_out, const char* stage) {
+            CAPTURE(stage);
+            const auto stats = result->GetStatistics({"is_timeout"});
+            REQUIRE(stats.size() == 1);
+            REQUIRE(stats[0] == (timed_out ? "true" : "false"));
+        };
     auto ds = generate_dataset();
     auto r = vsag::Factory::CreateIndex("simq", build_param);
     REQUIRE(r.has_value());
     auto index = r.value();
 
-    auto build_ds = vsag::Dataset::Make();
-    build_ds->NumElements(static_cast<int64_t>(BASE_DOCS))
-        ->Dim(SIMQ_DIM)
-        ->Ids(ds.base_ids.data())
-        ->MultiVectors(ds.base_mvs.data())
-        ->MultiVectorDim(SIMQ_DIM)
-        ->Owner(false);
-    REQUIRE(index->Build(build_ds).has_value());
-
-    auto query_ds = vsag::Dataset::Make();
-    query_ds->NumElements(1)
-        ->Dim(SIMQ_DIM)
-        ->MultiVectors(&ds.query_mvs[0])
-        ->MultiVectorDim(SIMQ_DIM)
-        ->Owner(false);
+    REQUIRE(index->Build(ds.base_dataset).has_value());
+    const auto query_ds = ds.QueryRows(0);
 
     // Test with a very short timeout — should trigger timeout
-    const std::string timeout_param = R"({"simq":{"coarse_k":10,"rerank_k":1000,"timeout_ms":0}})";
     auto sr = index->KnnSearch(query_ds, TOP_K, timeout_param, vsag::FilterPtr(nullptr));
     REQUIRE(sr.has_value());
-    auto result = sr.value();
-    auto stats = result->GetStatistics({"is_timeout"});
-    REQUIRE(stats.size() == 1);
-    REQUIRE(stats[0] == "true");
+    require_timeout_stat(sr.value(), true, "KNN zero deadline");
 
     // Test without timeout — should complete normally
-    sr = index->KnnSearch(query_ds, TOP_K, search_param, vsag::FilterPtr(nullptr));
-    REQUIRE(sr.has_value());
-    result = sr.value();
-    stats = result->GetStatistics({"is_timeout"});
-    REQUIRE(stats.size() == 1);
-    REQUIRE(stats[0] == "false");
+    auto normal = index->KnnSearch(query_ds, TOP_K, search_param, FilterPtr{});
+    REQUIRE(normal.has_value());
+    const auto normal_result = normal.value();
+    require_timeout_stat(normal_result, false, "KNN no deadline");
 
-    const auto normal_result = result;
-    const std::string generous_param =
-        R"({"simq":{"coarse_k":10,"rerank_k":1000,"timeout_ms":60000}})";
     auto complete = index->KnnSearch(query_ds, TOP_K, generous_param);
     REQUIRE(complete.has_value());
     REQUIRE(complete.value()->GetDim() == normal_result->GetDim());
-    stats = complete.value()->GetStatistics({"is_timeout"});
-    REQUIRE(stats.size() == 1);
-    REQUIRE(stats[0] == "false");
+    require_timeout_stat(complete.value(), false, "KNN generous deadline");
     for (int64_t i = 0; i < normal_result->GetDim(); ++i) {
         REQUIRE(complete.value()->GetIds()[i] == normal_result->GetIds()[i]);
         REQUIRE(complete.value()->GetDistances()[i] == normal_result->GetDistances()[i]);
     }
 
     auto range =
-        index->RangeSearch(query_ds, 100.0F, timeout_param, vsag::FilterPtr(nullptr), TOP_K);
+        index->RangeSearch(query_ds, radius, timeout_param, vsag::FilterPtr(nullptr), TOP_K);
     REQUIRE(range.has_value());
-    stats = range.value()->GetStatistics({"is_timeout"});
-    REQUIRE(stats.size() == 1);
-    REQUIRE(stats[0] == "true");
+    require_timeout_stat(range.value(), true, "Range zero deadline");
     REQUIRE(range.value()->GetDim() == 0);
-    range = index->RangeSearch(query_ds, 100.0F, generous_param, vsag::FilterPtr(nullptr), TOP_K);
+    range = index->RangeSearch(query_ds, radius, generous_param, vsag::FilterPtr(nullptr), TOP_K);
     REQUIRE(range.has_value());
-    stats = range.value()->GetStatistics({"is_timeout"});
-    REQUIRE(stats.size() == 1);
-    REQUIRE(stats[0] == "false");
+    require_timeout_stat(range.value(), false, "Range generous deadline");
     auto normal_range =
-        index->RangeSearch(query_ds, 100.0F, search_param, vsag::FilterPtr(nullptr), TOP_K);
+        index->RangeSearch(query_ds, radius, search_param, vsag::FilterPtr(nullptr), TOP_K);
     REQUIRE(normal_range.has_value());
     REQUIRE(normal_range.value()->GetDim() <= TOP_K);
     REQUIRE(normal_range.value()->GetDim() > 0);
@@ -925,23 +884,18 @@ TEST_CASE("SIMQ timeout search", "[simq][timeout]") {
         std::chrono::milliseconds delay_;
     };
     constexpr auto timeout = std::chrono::milliseconds(1);
-    const auto short_param = fmt::format(
-        R"({{"simq":{{"coarse_k":10,"rerank_k":1,"timeout_ms":{}}}}})", timeout.count());
+    const auto short_param = deadline_params(1, timeout);
     // Exercise the real clock with a delay well beyond the budget. Scheduling
     // delays may lengthen the sleep; this test asserts no wall-clock upper bound.
     auto filter = std::make_shared<SlowRejectFilter>(10 * timeout);
     auto filtered = index->KnnSearch(query_ds, 1, short_param, filter);
     REQUIRE(filtered.has_value());
     REQUIRE(filtered.value()->GetDim() == 0);
-    stats = filtered.value()->GetStatistics({"is_timeout"});
-    REQUIRE(stats.size() == 1);
-    REQUIRE(stats[0] == "true");
-    range = index->RangeSearch(query_ds, 100.0F, short_param, filter, 1);
+    require_timeout_stat(filtered.value(), true, "KNN slow filter");
+    range = index->RangeSearch(query_ds, radius, short_param, filter, 1);
     REQUIRE(range.has_value());
     REQUIRE(range.value()->GetDim() == 0);
-    stats = range.value()->GetStatistics({"is_timeout"});
-    REQUIRE(stats.size() == 1);
-    REQUIRE(stats[0] == "true");
+    require_timeout_stat(range.value(), true, "Range slow filter");
 }
 
 TEST_CASE("SIMQ GetStats reports doc vector count distribution", "[simq][stats][analyzer]") {
@@ -985,25 +939,21 @@ TEST_CASE("SIMQ native quantized build lifecycle", "[simq][quantized_build]") {
     CAPTURE(quantization, build_centroid_updates);
     constexpr int64_t dim = 32;
     constexpr int64_t docs = 96;
+    constexpr int64_t append_docs = 8;
+    constexpr int64_t top_k = 10;
     constexpr uint32_t tokens = 4;
     std::mt19937 random(424242);
-    std::vector<float> values((docs + 8) * tokens * dim);
-    fill_normalized(values.data(), (docs + 8) * tokens, dim, random);
+    std::vector<float> values((docs + append_docs) * tokens * dim);
+    fill_normalized(values.data(), (docs + append_docs) * tokens, dim, random);
     std::fill(values.begin(), values.begin() + dim, 0.0F);
-    std::vector<MultiVector> mvs(docs + 8);
-    std::vector<int64_t> labels(docs + 8);
-    for (int64_t i = 0; i < docs + 8; ++i) {
+    std::vector<MultiVector> mvs(docs + append_docs);
+    std::vector<int64_t> labels(docs + append_docs);
+    for (int64_t i = 0; i < docs + append_docs; ++i) {
         mvs[i] = MultiVector{tokens, values.data() + i * tokens * dim};
         labels[i] = 1000 + i;
     }
     auto data = [&](int64_t start, int64_t count) {
-        return Dataset::Make()
-            ->NumElements(count)
-            ->Dim(dim)
-            ->MultiVectorDim(dim)
-            ->MultiVectors(mvs.data() + start)
-            ->Ids(labels.data() + start)
-            ->Owner(false);
+        return borrow_multivector_rows(dim, mvs.data() + start, count, labels.data() + start);
     };
     const auto parameters = fmt::format(
         R"({{"dtype":"float32","metric_type":"ip","dim":{},"index_param":{{)"
@@ -1023,16 +973,11 @@ TEST_CASE("SIMQ native quantized build lifecycle", "[simq][quantized_build]") {
     REQUIRE(index->Add(data(docs / 2, docs / 2)).has_value());
     std::vector<float> zero_values(2 * dim, 0.0F);
     MultiVector zero_mv{2, zero_values.data()};
-    auto zero_query = Dataset::Make()
-                          ->NumElements(1)
-                          ->Dim(dim)
-                          ->MultiVectorDim(dim)
-                          ->MultiVectors(&zero_mv)
-                          ->Owner(false);
-    auto zero_result =
-        index->KnnSearch(zero_query, 10, R"({"simq":{"coarse_k":10000,"rerank_k":10000}})");
+    auto zero_query = borrow_multivector_rows(dim, &zero_mv, 1);
+    const auto search = make_wide_search_param();
+    auto zero_result = index->KnnSearch(zero_query, top_k, search);
     REQUIRE(zero_result.has_value());
-    REQUIRE(zero_result.value()->GetDim() == 10);
+    REQUIRE(zero_result.value()->GetDim() == top_k);
     const std::vector<int64_t> zero_result_ids(
         zero_result.value()->GetIds(),
         zero_result.value()->GetIds() + zero_result.value()->GetDim());
@@ -1042,11 +987,10 @@ TEST_CASE("SIMQ native quantized build lifecycle", "[simq][quantized_build]") {
     for (int64_t i = 0; i < zero_result.value()->GetDim(); ++i) {
         REQUIRE(zero_ids.insert(zero_result.value()->GetIds()[i]).second);
     }
-    const char* search = R"({"simq":{"coarse_k":10000,"rerank_k":10000}})";
     auto query = data(3, 1);
-    auto result = index->KnnSearch(query, 10, search);
+    auto result = index->KnnSearch(query, top_k, search);
     REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 10);
+    REQUIRE(result.value()->GetDim() == top_k);
     const std::vector<int64_t> result_ids(result.value()->GetIds(),
                                           result.value()->GetIds() + result.value()->GetDim());
     CAPTURE(labels, result_ids);
@@ -1062,16 +1006,16 @@ TEST_CASE("SIMQ native quantized build lifecycle", "[simq][quantized_build]") {
     REQUIRE(serialized.has_value());
     auto restored = Factory::CreateIndex("simq", parameters).value();
     REQUIRE(restored->Deserialize(serialized.value()).has_value());
-    auto roundtrip = restored->KnnSearch(query, 10, search);
+    auto roundtrip = restored->KnnSearch(query, top_k, search);
     REQUIRE(roundtrip.has_value());
     REQUIRE(roundtrip.value()->GetDim() == result.value()->GetDim());
     for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
         REQUIRE(roundtrip.value()->GetIds()[i] == result.value()->GetIds()[i]);
         REQUIRE(roundtrip.value()->GetDistances()[i] == result.value()->GetDistances()[i]);
     }
-    REQUIRE(restored->Add(data(docs, 8)).has_value());
-    REQUIRE(restored->GetNumElements() == docs + 8);
-    auto added = restored->KnnSearch(data(docs, 1), 10, search);
+    REQUIRE(restored->Add(data(docs, append_docs)).has_value());
+    REQUIRE(restored->GetNumElements() == docs + append_docs);
+    auto added = restored->KnnSearch(data(docs, 1), top_k, search);
     REQUIRE(added.has_value());
     bool found = false;
     for (int64_t i = 0; i < added.value()->GetDim(); ++i) {
@@ -1102,13 +1046,7 @@ TEST_CASE("SIMQ collects each candidate once across zero coarse scores",
         labels[i] = 1000 + i;
     }
     auto data = [&](int64_t start, int64_t count) {
-        return Dataset::Make()
-            ->NumElements(count)
-            ->Dim(dim)
-            ->MultiVectorDim(dim)
-            ->MultiVectors(mvs.data() + start)
-            ->Ids(labels.data() + start)
-            ->Owner(false);
+        return borrow_multivector_rows(dim, mvs.data() + start, count, labels.data() + start);
     };
     const auto parameters = fmt::format(
         R"({{"dtype":"float32","metric_type":"ip","dim":{},
@@ -1121,25 +1059,26 @@ TEST_CASE("SIMQ collects each candidate once across zero coarse scores",
     auto index = Factory::CreateIndex("simq", parameters).value();
     REQUIRE(index->Build(data(0, docs / 2)).has_value());
     REQUIRE(index->Add(data(docs / 2, docs / 2)).has_value());
-    const auto search = R"({"simq":{"coarse_k":10000,"rerank_k":10000}})";
-    auto check = [&](const IndexPtr& current) {
+    const auto search = make_wide_search_param();
+    auto check = [&](const IndexPtr& current, const char* stage) {
+        CAPTURE(stage);
         // A single token is the negative control. Later query tokens must not
         // register a document again when its running score is zero, including
         // after cancellation.
-        const std::vector<float> queries[] = {{1.0F}, {0.0F, 1.0F}, {1.0F, -1.0F, 1.0F}};
-        const auto& weights = queries[query_case];
-        CAPTURE(weights);
+        const struct {
+            const char* name;
+            std::vector<float> weights;
+        } queries[] = {{"single-token control", {1.0F}},
+                       {"zero first", {0.0F, 1.0F}},
+                       {"cancels then resumes", {1.0F, -1.0F, 1.0F}}};
+        const auto& [scenario, weights] = queries[query_case];
+        CAPTURE(scenario, weights);
         std::vector<float> query_values(weights.size() * dim, 0.0F);
         for (uint64_t t = 0; t < weights.size(); ++t) {
             query_values[t * dim] = weights[t];
         }
         MultiVector mv{static_cast<uint32_t>(weights.size()), query_values.data()};
-        auto query = Dataset::Make()
-                         ->NumElements(1)
-                         ->Dim(dim)
-                         ->MultiVectorDim(dim)
-                         ->MultiVectors(&mv)
-                         ->Owner(false);
+        auto query = borrow_multivector_rows(dim, &mv, 1);
         auto check_result = [&](const DatasetPtr& result) {
             // PiPNN can form fewer cluster centers than docs on tiny fp16/bf16 datasets
             // (undersized-leaf policy). fp32/sq8 maintain full coverage on this dataset.
@@ -1174,32 +1113,30 @@ TEST_CASE("SIMQ collects each candidate once across zero coarse scores",
         REQUIRE(range.has_value());
         check_result(range.value());
     };
-    check(index);
+    check(index, "built+added");
     auto serialized = index->Serialize();
     REQUIRE(serialized.has_value());
     auto restored = Factory::CreateIndex("simq", parameters).value();
     REQUIRE(restored->Deserialize(serialized.value()).has_value());
-    check(restored);
+    check(restored, "restored");
     restored->SetImmutable();
-    check(restored);
+    check(restored, "immutable");
 }
 
 TEST_CASE("SIMQ serialized version and representative bounds", "[simq][serialization]") {
-    const auto mode =
+    const std::string_view mode =
         GENERATE("future", "count", "empty_v1", "metadata_v2", "populated_v2", "legacy");
-    const std::string parameters =
-        R"({"dtype":"float32","metric_type":"ip","dim":4,"index_param":{"base_io_type":"memory_io","build_thread_count":2,"init_cluster_ratio":1.0}})";
+    CAPTURE(mode);
+    constexpr int64_t dim = 4;
+    constexpr uint32_t tokens = 2;
+    const auto parameters = fmt::format(
+        R"({{"dtype":"float32","metric_type":"ip","dim":{},"index_param":{{"base_io_type":"memory_io","build_thread_count":2,"init_cluster_ratio":1.0}}}})",
+        dim);
     auto index = Factory::CreateIndex("simq", parameters).value();
     float values[] = {1, 0, 0, 0, 0, 1, 0, 0};
-    MultiVector mv{2, values};
+    MultiVector mv{tokens, values};
     int64_t id = 10;
-    auto data = Dataset::Make()
-                    ->NumElements(1)
-                    ->Dim(4)
-                    ->MultiVectorDim(4)
-                    ->MultiVectors(&mv)
-                    ->Ids(&id)
-                    ->Owner(false);
+    auto data = borrow_multivector_rows(dim, &mv, 1, &id);
     REQUIRE(index->Build(data).has_value());
     std::stringstream original;
     REQUIRE(index->Serialize(original).has_value());
@@ -1210,40 +1147,40 @@ TEST_CASE("SIMQ serialized version and representative bounds", "[simq][serializa
     auto metadata = footer->GetMetadata();
     auto info = metadata->Get("basic_info");
     REQUIRE(info["simq_format_version"].GetInt() == 1);
-    // init ratio1 with two distinct tokens produces two representatives,16B each.
+    // With init ratio 1, each distinct token contributes a float32 representative.
     const uint64_t payload_end = bytes.size() - footer->Length();
-    const uint64_t cache_bytes = 2 * 4 * sizeof(float);
+    const uint64_t cache_bytes = tokens * dim * sizeof(float);
     REQUIRE(payload_end >= cache_bytes + sizeof(uint64_t));
     const uint64_t cache_offset = payload_end - cache_bytes - sizeof(uint64_t);
     uint64_t stored = 0;
     std::memcpy(&stored, bytes.data() + cache_offset, sizeof(stored));
     REQUIRE(stored == cache_bytes);
-    if (std::string(mode) == "future")
+    const bool empty_codes = mode == "empty_v1" or mode == "metadata_v2";
+    const bool legacy = mode == "legacy";
+    if (mode == "future")
         info["simq_format_version"].SetInt(999);
-    if (std::string(mode) == "count") {
+    if (mode == "count") {
         stored = std::numeric_limits<uint64_t>::max();
         std::memcpy(bytes.data() + cache_offset, &stored, sizeof(stored));
     }
-    if (std::string(mode) == "empty_v1" or std::string(mode) == "metadata_v2") {
+    if (empty_codes) {
         stored = 0;
         std::memcpy(bytes.data() + cache_offset, &stored, sizeof(stored));
         bytes.erase(cache_offset + sizeof(stored), cache_bytes);
     }
-    if (std::string(mode) == "populated_v2") {
+    if (mode == "populated_v2") {
         info["simq_format_version"].SetInt(2);
     }
-    if (std::string(mode) == "metadata_v2") {
+    if (mode == "metadata_v2") {
         info["simq_format_version"].SetInt(2);
         info.Erase("representative_quantization_type");
     }
-    if (std::string(mode) == "legacy") {
+    if (legacy) {
         info["simq_format_version"].SetInt(0);
         bytes.resize(cache_offset);
-    } else
-        bytes.resize(payload_end -
-                     ((std::string(mode) == "empty_v1" or std::string(mode) == "metadata_v2")
-                          ? cache_bytes
-                          : 0));
+    } else {
+        bytes.resize(payload_end - (empty_codes ? cache_bytes : 0));
+    }
     metadata->Set("basic_info", info);
     std::stringstream rebuilt;
     rebuilt.write(bytes.data(), bytes.size());
@@ -1253,18 +1190,18 @@ TEST_CASE("SIMQ serialized version and representative bounds", "[simq][serializa
     rebuilt.seekg(0);
     auto restored = Factory::CreateIndex("simq", parameters).value();
     auto loaded = restored->Deserialize(rebuilt);
-    if (std::string(mode) != "legacy") {
+    if (not legacy) {
         REQUIRE_FALSE(loaded.has_value());
-        if (std::string(mode) == "empty_v1") {
+        if (mode == "empty_v1") {
             REQUIRE(loaded.error().message.find("SIMQ representative code count mismatch") !=
                     std::string::npos);
         }
-        if (std::string(mode) == "metadata_v2") {
+        if (mode == "metadata_v2") {
             REQUIRE(loaded.error().message.find(
                         "SIMQ version 1/2 requires representative quantization metadata") !=
                     std::string::npos);
         }
-        if (std::string(mode) == "populated_v2") {
+        if (mode == "populated_v2") {
             REQUIRE(loaded.error().message.find("SIMQ v2 requires absent representative codes") !=
                     std::string::npos);
         }
@@ -1272,6 +1209,7 @@ TEST_CASE("SIMQ serialized version and representative bounds", "[simq][serializa
         REQUIRE(loaded.has_value());
         auto result = restored->KnnSearch(data, 1, "{}");
         REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 1);
         REQUIRE(result.value()->GetIds()[0] == id);
         id = 11;
         REQUIRE(restored->Add(data).has_value());
@@ -1307,22 +1245,27 @@ TEST_CASE("SIMQParameter: support_duplicate JSON round-trip", "[simq][parameter]
     common_param.metric_ = MetricType::METRIC_TYPE_IP;
     common_param.dim_ = SIMQ_DIM;
 
+    const auto check_round_trip =
+        [](const JsonType& serialized, bool expected_support, bool expected_deduplication) {
+            SIMQParameter restored;
+            // Preload opposite values so this tests restoring both fields, not defaults.
+            restored.support_duplicate = not serialized["support_duplicate"].GetBool();
+            restored.deduplicate_storage = not serialized["deduplicate_storage"].GetBool();
+            restored.FromJson(serialized);
+            auto out = restored.ToJson();
+            REQUIRE(restored.support_duplicate == serialized["support_duplicate"].GetBool());
+            REQUIRE(restored.deduplicate_storage == serialized["deduplicate_storage"].GetBool());
+            REQUIRE(out["support_duplicate"].GetBool() == expected_support);
+            REQUIRE(out["deduplicate_storage"].GetBool() == expected_deduplication);
+        };
+
     SECTION("default both false") {
         std::string json = fmt::format(
             R"({{"base_io_type": "memory_io", "base_file_path": "/tmp/simq_rt_default"}})");
         auto param = SIMQ::CheckAndMappingExternalParam(JsonType::Parse(json), common_param);
         REQUIRE_NOTHROW(param->ToJson());
         const auto serialized = param->ToJson();
-        SIMQParameter restored;
-        restored.support_duplicate = not serialized["support_duplicate"].GetBool();
-        restored.deduplicate_storage = not serialized["deduplicate_storage"].GetBool();
-        restored.FromJson(serialized);
-        auto out = restored.ToJson();
-        REQUIRE(restored.support_duplicate == serialized["support_duplicate"].GetBool());
-        REQUIRE(restored.deduplicate_storage == serialized["deduplicate_storage"].GetBool());
-        // Backward compatibility: when no flags are provided, both default to false.
-        REQUIRE(out["support_duplicate"].GetBool() == false);
-        REQUIRE(out["deduplicate_storage"].GetBool() == false);
+        check_round_trip(serialized, false, false);
     }
 
     SECTION("support_duplicate=true round-trip") {
@@ -1330,15 +1273,7 @@ TEST_CASE("SIMQParameter: support_duplicate JSON round-trip", "[simq][parameter]
             R"({{"base_io_type": "memory_io", "base_file_path": "/tmp/simq_rt_sd", "support_duplicate": true}})");
         auto param = SIMQ::CheckAndMappingExternalParam(JsonType::Parse(json), common_param);
         const auto serialized = param->ToJson();
-        SIMQParameter restored;
-        restored.support_duplicate = not serialized["support_duplicate"].GetBool();
-        restored.deduplicate_storage = not serialized["deduplicate_storage"].GetBool();
-        restored.FromJson(serialized);
-        auto out = restored.ToJson();
-        REQUIRE(restored.support_duplicate == serialized["support_duplicate"].GetBool());
-        REQUIRE(restored.deduplicate_storage == serialized["deduplicate_storage"].GetBool());
-        REQUIRE(out["support_duplicate"].GetBool() == true);
-        REQUIRE(out["deduplicate_storage"].GetBool() == false);
+        check_round_trip(serialized, true, false);
     }
 
     SECTION("both true round-trip") {
@@ -1346,15 +1281,7 @@ TEST_CASE("SIMQParameter: support_duplicate JSON round-trip", "[simq][parameter]
             R"({{"base_io_type": "memory_io", "base_file_path": "/tmp/simq_rt_both", "support_duplicate": true, "deduplicate_storage": true}})");
         auto param = SIMQ::CheckAndMappingExternalParam(JsonType::Parse(json), common_param);
         const auto serialized = param->ToJson();
-        SIMQParameter restored;
-        restored.support_duplicate = not serialized["support_duplicate"].GetBool();
-        restored.deduplicate_storage = not serialized["deduplicate_storage"].GetBool();
-        restored.FromJson(serialized);
-        auto out = restored.ToJson();
-        REQUIRE(restored.support_duplicate == serialized["support_duplicate"].GetBool());
-        REQUIRE(restored.deduplicate_storage == serialized["deduplicate_storage"].GetBool());
-        REQUIRE(out["support_duplicate"].GetBool() == true);
-        REQUIRE(out["deduplicate_storage"].GetBool() == true);
+        check_round_trip(serialized, true, true);
     }
 
     SECTION("support_duplicate=false explicit round-trip") {
@@ -1362,15 +1289,7 @@ TEST_CASE("SIMQParameter: support_duplicate JSON round-trip", "[simq][parameter]
             R"({{"base_io_type": "memory_io", "base_file_path": "/tmp/simq_rt_sd_false", "support_duplicate": false, "deduplicate_storage": false}})");
         auto param = SIMQ::CheckAndMappingExternalParam(JsonType::Parse(json), common_param);
         const auto serialized = param->ToJson();
-        SIMQParameter restored;
-        restored.support_duplicate = not serialized["support_duplicate"].GetBool();
-        restored.deduplicate_storage = not serialized["deduplicate_storage"].GetBool();
-        restored.FromJson(serialized);
-        auto out = restored.ToJson();
-        REQUIRE(restored.support_duplicate == serialized["support_duplicate"].GetBool());
-        REQUIRE(restored.deduplicate_storage == serialized["deduplicate_storage"].GetBool());
-        REQUIRE(out["support_duplicate"].GetBool() == false);
-        REQUIRE(out["deduplicate_storage"].GetBool() == false);
+        check_round_trip(serialized, false, false);
     }
 }
 
@@ -1397,14 +1316,18 @@ TEST_CASE("SIMQParameter: deduplicate_storage without support_duplicate is rejec
 }
 
 TEST_CASE("SIMQ: Factory creates index with support_duplicate", "[simq][parameter][build]") {
-    auto ds = generate_dataset();
     TempFile tmp;
+    const auto build_parameters = [&](const char* flag) {
+        return fmt::format(
+            R"({{"dtype":"float32","metric_type":"ip","dim":{},"index_param":{{"base_io_type":"async_io","base_file_path":"{}","{}":true}}}})",
+            SIMQ_DIM,
+            tmp.path,
+            flag);
+    };
 
     SECTION("Factory accepts support_duplicate=true in parameter") {
-        auto build_param = fmt::format(
-            R"({{"dtype": "float32", "metric_type": "ip", "dim": {}, "index_param": {{"base_io_type": "async_io", "base_file_path": "{}", "support_duplicate": true}}}})",
-            SIMQ_DIM,
-            tmp.path);
+        auto ds = generate_dataset();
+        auto build_param = build_parameters("support_duplicate");
         auto r = vsag::Factory::CreateIndex("simq", build_param);
         REQUIRE(r.has_value());
         auto index = r.value();
@@ -1415,10 +1338,7 @@ TEST_CASE("SIMQ: Factory creates index with support_duplicate", "[simq][paramete
     }
 
     SECTION("Factory rejects deduplicate_storage=true alone") {
-        auto build_param = fmt::format(
-            R"({{"dtype": "float32", "metric_type": "ip", "dim": {}, "index_param": {{"base_io_type": "async_io", "base_file_path": "{}", "deduplicate_storage": true}}}})",
-            SIMQ_DIM,
-            tmp.path);
+        auto build_param = build_parameters("deduplicate_storage");
         auto r = vsag::Factory::CreateIndex("simq", build_param);
         REQUIRE(not r.has_value());
         // Verify the rejection is the intended guard, not a generic parse error.
@@ -1432,27 +1352,25 @@ TEST_CASE("SIMQ multi-vector duplicate flags and aliases survive two serializati
           "[simq][parameter][serialization][duplicate_roundtrip]") {
     const bool duplicate_tokens = GENERATE(false, true);
     CAPTURE(duplicate_tokens);
-    const std::string parameters =
-        R"({"dtype":"float32","metric_type":"ip","dim":4,"repr":"multi_vector","index_param":{"base_io_type":"memory_io","build_thread_count":1,"init_cluster_ratio":1.0,"support_duplicate":true,"deduplicate_storage":true}})";
+    constexpr int64_t dim = 4;
+    constexpr uint32_t tokens = 2;
+    const auto parameters = fmt::format(
+        R"({{"dtype":"float32","metric_type":"ip","dim":{},"repr":"multi_vector","index_param":{{"base_io_type":"memory_io","build_thread_count":1,"init_cluster_ratio":1.0,"support_duplicate":true,"deduplicate_storage":true}}}})",
+        dim);
     // Restore into defaults to ensure the serialized flags, not constructor flags, win.
-    const std::string restore_parameters =
-        R"({"dtype":"float32","metric_type":"ip","dim":4,"repr":"multi_vector","index_param":{"base_io_type":"memory_io","build_thread_count":1}})";
+    const auto restore_parameters = fmt::format(
+        R"({{"dtype":"float32","metric_type":"ip","dim":{},"repr":"multi_vector","index_param":{{"base_io_type":"memory_io","build_thread_count":1}}}})",
+        dim);
     auto created = Factory::CreateIndex("simq", parameters);
     REQUIRE(created.has_value());
     auto index = created.value();
     float values[] = {1, 0, 0, 0, 0, 1, 0, 0};
     if (duplicate_tokens) {
-        std::copy_n(values, 4, values + 4);
+        std::copy_n(values, dim, values + dim);
     }
-    MultiVector mv{2, values};
+    MultiVector mv{tokens, values};
     int64_t id = 10;
-    auto data = Dataset::Make()
-                    ->NumElements(1)
-                    ->Dim(4)
-                    ->MultiVectorDim(4)
-                    ->MultiVectors(&mv)
-                    ->Ids(&id)
-                    ->Owner(false);
+    auto data = borrow_multivector_rows(dim, &mv, 1, &id);
     REQUIRE(index->Build(data).has_value());
     const auto check_representative_group = [&](const IndexPtr& current) {
         auto stats = JsonType::Parse(current->GetStats());
@@ -1460,7 +1378,7 @@ TEST_CASE("SIMQ multi-vector duplicate flags and aliases survive two serializati
         // With init_cluster_ratio=1, both token IDs remain representatives even when
         // their vectors are identical. With support_duplicate enabled, this ratio
         // counts actual HGraph tracker aliases, rather than comparing vector values.
-        REQUIRE(graph_stats["total_count"].GetInt() == 2);
+        REQUIRE(graph_stats["total_count"].GetInt() == tokens);
         REQUIRE(graph_stats["duplicate_ratio"].GetFloat() == (duplicate_tokens ? 0.5F : 0.0F));
     };
     check_representative_group(index);
@@ -1485,8 +1403,8 @@ TEST_CASE("SIMQ multi-vector duplicate flags and aliases survive two serializati
         StreamReader::ReadObj(reader, clusters);
         StreamReader::ReadObj(reader, lists);
         REQUIRE(count == 1);
-        REQUIRE(clusters == 2);
-        REQUIRE(lists == 2);
+        REQUIRE(clusters == tokens);
+        REQUIRE(lists == tokens);
         std::vector<InnerIdType> ids;
         for (uint64_t i = 0; i < lists; ++i) {
             StreamReader::ReadVector(reader, ids);
@@ -1541,19 +1459,9 @@ TEST_CASE("SIMQ immutable representative release and serving roundtrip", "[simq]
         mvs[i] = MultiVector{tokens, values.data() + i * tokens * dim};
         ids[i] = 1000 + i;
     }
-    auto data = Dataset::Make()
-                    ->NumElements(docs)
-                    ->Dim(dim)
-                    ->MultiVectorDim(dim)
-                    ->MultiVectors(mvs.data())
-                    ->Ids(ids.data())
-                    ->Owner(false);
-    auto query = Dataset::Make()
-                     ->NumElements(1)
-                     ->Dim(dim)
-                     ->MultiVectorDim(dim)
-                     ->MultiVectors(mvs.data())
-                     ->Owner(false);
+    CAPTURE(quantization, load_before_transition);
+    auto data = borrow_multivector_rows(dim, mvs.data(), docs, ids.data());
+    auto query = borrow_multivector_rows(dim, mvs.data(), 1);
     auto parameters = fmt::format(
         R"({{"dtype":"float32","metric_type":"ip","dim":{},"index_param":{{"base_io_type":"memory_io","quantization_type":"{}","init_cluster_ratio":0.25,"build_thread_count":2}}}})",
         dim,
@@ -1568,10 +1476,11 @@ TEST_CASE("SIMQ immutable representative release and serving roundtrip", "[simq]
         REQUIRE(loaded->Deserialize(serial.value()).has_value());
         index = loaded;
     }
-    const auto search = R"({"simq":{"coarse_k":10000,"rerank_k":10000}})";
+    const auto search = make_wide_search_param();
     auto before = index->KnnSearch(query, 10, search);
     REQUIRE(before.has_value());
-    auto check_result = [&](const std::shared_ptr<Index>& serving) {
+    auto check_result = [&](const std::shared_ptr<Index>& serving, const char* stage) {
+        CAPTURE(stage);
         auto after = serving->KnnSearch(query, 10, search);
         REQUIRE(after.has_value());
         REQUIRE(after.value()->GetDim() == before.value()->GetDim());
@@ -1591,7 +1500,7 @@ TEST_CASE("SIMQ immutable representative release and serving roundtrip", "[simq]
     const auto memory_after = allocator.GetCurrentMemory();
     REQUIRE(index->SetImmutable().has_value());
     REQUIRE(allocator.GetCurrentMemory() == memory_after);
-    check_result(index);
+    check_result(index, "immutable");
     // Model an Add that passed the outer immutable check before SetImmutable:
     // resume directly at the backend entry point after the transition.
     // This deterministically exercises the mutex-protected recheck rather than
@@ -1608,7 +1517,7 @@ TEST_CASE("SIMQ immutable representative release and serving roundtrip", "[simq]
         REQUIRE(std::string(error.what()) == "simq: cannot add to an immutable index");
     }
     REQUIRE(backend->GetNumElements() == count_before_add);
-    check_result(index);
+    check_result(index, "after rejected backend Add");
     std::stringstream serialized;
     REQUIRE(index->Serialize(serialized).has_value());
     IOStreamReader reader(serialized);
@@ -1618,9 +1527,9 @@ TEST_CASE("SIMQ immutable representative release and serving roundtrip", "[simq]
     serialized.seekg(0);
     auto restored = Factory::CreateIndex("simq", parameters).value();
     REQUIRE(restored->Deserialize(serialized).has_value());
-    check_result(restored);
+    check_result(restored, "restored immutable");
     REQUIRE(restored->SetImmutable().has_value());
-    check_result(restored);
+    check_result(restored, "restored and marked immutable again");
 }
 
 TEST_CASE("SIMQ Add completes cluster splitting with a bounded shared pool",
@@ -1648,15 +1557,7 @@ TEST_CASE("SIMQ Add completes cluster splitting with a bounded shared pool",
     MultiVector mv;
     mv.len_ = tokens;
     mv.vectors_ = vectors.data();
-    auto make_doc = [&](int64_t& label) {
-        return Dataset::Make()
-            ->NumElements(1)
-            ->Dim(dim)
-            ->Ids(&label)
-            ->MultiVectors(&mv)
-            ->MultiVectorDim(dim)
-            ->Owner(false);
-    };
+    auto make_doc = [&](int64_t& label) { return borrow_multivector_rows(dim, &mv, 1, &label); };
     int64_t first = 0;
     REQUIRE(index->Build(make_doc(first)).has_value());
     for (int64_t label = 1; label <= 5; ++label) {
@@ -1666,10 +1567,8 @@ TEST_CASE("SIMQ Add completes cluster splitting with a bounded shared pool",
         REQUIRE(added.value().empty());
     }
     REQUIRE(index->GetNumElements() == 6);
-    auto query =
-        Dataset::Make()->NumElements(1)->Dim(dim)->MultiVectors(&mv)->MultiVectorDim(dim)->Owner(
-            false);
-    auto result = index->KnnSearch(query, 6, R"({"simq":{"coarse_k":10000,"rerank_k":10000}})");
+    auto query = borrow_multivector_rows(dim, &mv, 1);
+    auto result = index->KnnSearch(query, 6, make_wide_search_param());
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 6);
     std::unordered_set<int64_t> labels;
@@ -1683,26 +1582,19 @@ TEST_CASE("SIMQ ReadCache with async_io survives serialize round-trip",
     TempFile tmp_build;
     TempFile tmp_deser;
 
-    // Build with async_io + read cache enabled
-    auto build_param = fmt::format(
-        R"({{
-            "dtype": "float32",
-            "metric_type": "ip",
-            "dim": {},
-            "index_param": {{
-                "base_io_type": "async_io",
-                "base_file_path": "{}",
-                "base_enable_read_cache": true,
-                "base_cache_total_size": 1048576,
-                "init_cluster_ratio": 0.01,
-                "max_cluster_size": 200,
-                "split_start_idx": 100,
-                "coarse_k": 20,
-                "rerank_k": 1000
-            }}
-        }})",
+    constexpr uint64_t cache_bytes = 1048576;
+    const auto cached_io_params = [&](const TempFile& file) {
+        return fmt::format(
+            R"("base_io_type":"async_io","base_file_path":"{}","base_enable_read_cache":true,"base_cache_total_size":{})",
+            file.path,
+            cache_bytes);
+    };
+    const auto build_param = fmt::format(
+        R"({{"dtype":"float32","metric_type":"ip","dim":{},"index_param":{{{},
+            "init_cluster_ratio":0.01,"max_cluster_size":200,"split_start_idx":100,
+            "coarse_k":20,"rerank_k":1000}}}})",
         SIMQ_DIM,
-        tmp_build.path);
+        cached_io_params(tmp_build));
 
     auto search_param = make_search_param();
     auto r1 = vsag::Factory::CreateIndex("simq", build_param);
@@ -1723,22 +1615,21 @@ TEST_CASE("SIMQ ReadCache with async_io survives serialize round-trip",
     REQUIRE(mapped->base_codes_param != nullptr);
     REQUIRE(mapped->base_codes_param->io_parameter != nullptr);
     REQUIRE(mapped->base_codes_param->io_parameter->enable_read_cache_);
-    REQUIRE(mapped->base_codes_param->io_parameter->read_cache_total_size_ == uint64_t{1048576});
+    REQUIRE(mapped->base_codes_param->io_parameter->read_cache_total_size_ == cache_bytes);
 
-    // Search with original index
-    float recall_orig = 0.0f;
-    for (uint64_t q = 0; q < QUERY_DOCS; ++q) {
-        vsag::DatasetPtr one_query = vsag::Dataset::Make();
-        one_query->NumElements(1)
-            ->Dim(SIMQ_DIM)
-            ->MultiVectors(&ds.query_mvs[q])
-            ->MultiVectorDim(SIMQ_DIM)
-            ->Owner(false);
-        auto sr = index->KnnSearch(one_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
-        REQUIRE(sr.has_value());
-        recall_orig += recall_at_k(sr.value()->GetIds(), TOP_K, ds.gt_ids[q].data(), TOP_K);
-    }
-    recall_orig /= static_cast<float>(QUERY_DOCS);
+    const auto measure_recall = [&](const IndexPtr& current, const char* stage) {
+        CAPTURE(stage);
+        float recall = 0.0F;
+        for (uint64_t q = 0; q < QUERY_DOCS; ++q) {
+            CAPTURE(q);
+            auto sr = current->KnnSearch(ds.QueryRows(q), TOP_K, search_param, FilterPtr{});
+            REQUIRE(sr.has_value());
+            REQUIRE(sr.value()->GetDim() == TOP_K);
+            recall += recall_at_k(sr.value()->GetIds(), TOP_K, ds.gt_ids[q].data(), TOP_K);
+        }
+        return recall / static_cast<float>(QUERY_DOCS);
+    };
+    const auto recall_orig = measure_recall(index, "original");
     REQUIRE(recall_orig >= 0.5f);
 
     // Serialize
@@ -1746,20 +1637,10 @@ TEST_CASE("SIMQ ReadCache with async_io survives serialize round-trip",
     REQUIRE(serial.has_value());
 
     // Deserialize into fresh index with same cache config
-    auto load_param = fmt::format(
-        R"({{
-            "dtype": "float32",
-            "metric_type": "ip",
-            "dim": {},
-            "index_param": {{
-                "base_io_type": "async_io",
-                "base_file_path": "{}",
-                "base_enable_read_cache": true,
-                "base_cache_total_size": 1048576
-            }}
-        }})",
-        SIMQ_DIM,
-        tmp_deser.path);
+    const auto load_param =
+        fmt::format(R"({{"dtype":"float32","metric_type":"ip","dim":{},"index_param":{{{}}}}})",
+                    SIMQ_DIM,
+                    cached_io_params(tmp_deser));
 
     auto r2 = vsag::Factory::CreateIndex("simq", load_param);
     REQUIRE(r2.has_value());
@@ -1768,20 +1649,7 @@ TEST_CASE("SIMQ ReadCache with async_io survives serialize round-trip",
     REQUIRE(deser.has_value());
     REQUIRE(index2->GetNumElements() == static_cast<int64_t>(BASE_DOCS));
 
-    // Compare recall between original and deserialized index
-    float recall_deser = 0.0f;
-    for (uint64_t q = 0; q < QUERY_DOCS; ++q) {
-        vsag::DatasetPtr one_query = vsag::Dataset::Make();
-        one_query->NumElements(1)
-            ->Dim(SIMQ_DIM)
-            ->MultiVectors(&ds.query_mvs[q])
-            ->MultiVectorDim(SIMQ_DIM)
-            ->Owner(false);
-        auto sr = index2->KnnSearch(one_query, TOP_K, search_param, vsag::FilterPtr(nullptr));
-        REQUIRE(sr.has_value());
-        recall_deser += recall_at_k(sr.value()->GetIds(), TOP_K, ds.gt_ids[q].data(), TOP_K);
-    }
-    recall_deser /= static_cast<float>(QUERY_DOCS);
+    const auto recall_deser = measure_recall(index2, "restored");
 
     std::cout << "\n[SIMQ ReadCache] Original recall@" << TOP_K << " = " << recall_orig
               << "  Deserialized recall@" << TOP_K << " = " << recall_deser << "\n";

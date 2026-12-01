@@ -16,6 +16,7 @@
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <initializer_list>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
@@ -37,8 +38,10 @@ struct PyramidPathRow {
     std::string category_path;
 };
 
+enum class PathStorage { DefaultOmitted, Enabled };
+
 std::string
-MakePyramidPathParameters(bool store_paths) {
+MakePyramidPathParameters(PathStorage storage) {
     nlohmann::json index_param = {
         {"base_quantization_type", "fp32"},
         {"max_degree", 4},
@@ -50,7 +53,7 @@ MakePyramidPathParameters(bool store_paths) {
         {"index_min_size", 100},
         {"hierarchies", {"site", "category"}},
     };
-    if (store_paths) {
+    if (storage == PathStorage::Enabled) {
         index_param["store_paths"] = true;
     }
     return nlohmann::json({{"dtype", "float32"},
@@ -61,8 +64,8 @@ MakePyramidPathParameters(bool store_paths) {
 }
 
 vsag::IndexPtr
-MakePyramidPathIndex(bool store_paths) {
-    auto result = vsag::Factory::CreateIndex("pyramid", MakePyramidPathParameters(store_paths));
+MakePyramidPathIndex(PathStorage storage) {
+    auto result = vsag::Factory::CreateIndex("pyramid", MakePyramidPathParameters(storage));
     REQUIRE(result.has_value());
     return result.value();
 }
@@ -93,11 +96,12 @@ MakePyramidPathDataset(const std::vector<PyramidPathRow>& rows) {
 
 void
 RequirePyramidPaths(const vsag::IndexPtr& index,
-                    const std::vector<int64_t>& ids,
-                    const std::vector<std::string>& expected_site_paths,
-                    const std::vector<std::string>& expected_category_paths) {
-    REQUIRE(ids.size() == expected_site_paths.size());
-    REQUIRE(ids.size() == expected_category_paths.size());
+                    std::initializer_list<PyramidPathRow> expected_rows) {
+    std::vector<int64_t> ids;
+    ids.reserve(expected_rows.size());
+    for (const auto& row : expected_rows) {
+        ids.push_back(row.id);
+    }
     auto result = index->GetDataByIdsWithFlag(
         ids.data(), static_cast<int64_t>(ids.size()), DATA_FLAG_ID | DATA_FLAG_PATH);
     REQUIRE(result.has_value());
@@ -107,10 +111,13 @@ RequirePyramidPaths(const vsag::IndexPtr& index,
     const auto* category_paths = data->GetPaths("category");
     REQUIRE(site_paths != nullptr);
     REQUIRE(category_paths != nullptr);
-    for (uint64_t offset = 0; offset < ids.size(); ++offset) {
-        REQUIRE(data->GetIds()[offset] == ids[offset]);
-        REQUIRE(site_paths[offset] == expected_site_paths[offset]);
-        REQUIRE(category_paths[offset] == expected_category_paths[offset]);
+    uint64_t offset = 0;
+    for (const auto& row : expected_rows) {
+        CAPTURE(offset, row.id);
+        REQUIRE(data->GetIds()[offset] == row.id);
+        REQUIRE(site_paths[offset] == row.site_path);
+        REQUIRE(category_paths[offset] == row.category_path);
+        ++offset;
     }
 }
 
@@ -122,40 +129,34 @@ HasPyramidPathsBlock(const std::string& bytes) {
     });
 }
 
-const std::vector<PyramidPathRow> INITIAL_ROWS = {
-    {101, {1.0F, 0.0F}, "us/news", "media/news"},
-    {205, {0.0F, 1.0F}, "uk/sports", "media/sports"},
-};
+const PyramidPathRow NEWS_ROW{101, {1.0F, 0.0F}, "us/news", "media/news"};
+const PyramidPathRow SPORTS_ROW{205, {0.0F, 1.0F}, "uk/sports", "media/sports"};
+const std::vector<PyramidPathRow> INITIAL_ROWS{NEWS_ROW, SPORTS_ROW};
 
 }  // namespace
 
 TEST_CASE("Pyramid BinarySet serialization preserves paths and supports Add",
           "[ft][pyramid][paths][serialization]") {
-    auto index = MakePyramidPathIndex(true);
+    auto index = MakePyramidPathIndex(PathStorage::Enabled);
     REQUIRE(index->Build(MakePyramidPathDataset(INITIAL_ROWS)).has_value());
 
     auto binary_set = index->Serialize();
     REQUIRE(binary_set.has_value());
-    auto restored = MakePyramidPathIndex(true);
+    auto restored = MakePyramidPathIndex(PathStorage::Enabled);
     REQUIRE(restored->Deserialize(binary_set.value()).has_value());
-    RequirePyramidPaths(
-        restored, {205, 101}, {"uk/sports", "us/news"}, {"media/sports", "media/news"});
+    // The lookup order differs from the build order.
+    RequirePyramidPaths(restored, {SPORTS_ROW, NEWS_ROW});
 
-    const std::vector<PyramidPathRow> added_rows = {
-        {309, {0.5F, 0.5F}, "jp/technology", "media/technology"},
-    };
-    auto add_result = restored->Add(MakePyramidPathDataset(added_rows));
+    const PyramidPathRow technology_row{309, {0.5F, 0.5F}, "jp/technology", "media/technology"};
+    auto add_result = restored->Add(MakePyramidPathDataset({technology_row}));
     REQUIRE(add_result.has_value());
     REQUIRE(add_result.value().empty());
-    RequirePyramidPaths(restored,
-                        {309, 101, 205},
-                        {"jp/technology", "us/news", "uk/sports"},
-                        {"media/technology", "media/news", "media/sports"});
+    RequirePyramidPaths(restored, {technology_row, NEWS_ROW, SPORTS_ROW});
 }
 
 TEST_CASE("Pyramid streaming serialization preserves required paths block",
           "[ft][pyramid][paths][serialization][streaming]") {
-    auto index = MakePyramidPathIndex(true);
+    auto index = MakePyramidPathIndex(PathStorage::Enabled);
     REQUIRE(index->Build(MakePyramidPathDataset(INITIAL_ROWS)).has_value());
 
     std::stringstream stream;
@@ -163,21 +164,20 @@ TEST_CASE("Pyramid streaming serialization preserves required paths block",
     const auto bytes = stream.str();
     REQUIRE(HasPyramidPathsBlock(bytes));
 
-    auto restored = MakePyramidPathIndex(true);
+    auto restored = MakePyramidPathIndex(PathStorage::Enabled);
     std::stringstream deserialize_stream(bytes);
     REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
-    RequirePyramidPaths(
-        restored, {205, 101}, {"uk/sports", "us/news"}, {"media/sports", "media/news"});
+    // The lookup order differs from the build order.
+    RequirePyramidPaths(restored, {SPORTS_ROW, NEWS_ROW});
 
     std::stringstream load_stream(bytes);
     auto loaded = vsag::Index::Load(load_stream, "{}");
     REQUIRE(loaded.has_value());
-    RequirePyramidPaths(
-        loaded.value(), {101, 205}, {"us/news", "uk/sports"}, {"media/news", "media/sports"});
+    RequirePyramidPaths(loaded.value(), {NEWS_ROW, SPORTS_ROW});
 
     const auto missing_paths =
         vsag::test::EraseStreamingBlock(bytes, vsag::StreamSerializationTag::PYRAMID_PATHS);
-    auto missing_paths_target = MakePyramidPathIndex(true);
+    auto missing_paths_target = MakePyramidPathIndex(PathStorage::Enabled);
     std::stringstream missing_deserialize_stream(missing_paths);
     REQUIRE_FALSE(
         missing_paths_target->DeserializeStreaming(missing_deserialize_stream).has_value());
@@ -188,7 +188,7 @@ TEST_CASE("Pyramid streaming serialization preserves required paths block",
 
 TEST_CASE("Pyramid default streaming serialization omits paths block",
           "[ft][pyramid][paths][serialization][streaming]") {
-    auto index = MakePyramidPathIndex(false);
+    auto index = MakePyramidPathIndex(PathStorage::DefaultOmitted);
     REQUIRE(index->Build(MakePyramidPathDataset(INITIAL_ROWS)).has_value());
 
     std::stringstream stream;
@@ -198,15 +198,15 @@ TEST_CASE("Pyramid default streaming serialization omits paths block",
 
 TEST_CASE("Pyramid default BinarySet roundtrip does not return paths",
           "[ft][pyramid][paths][serialization]") {
-    auto index = MakePyramidPathIndex(false);
+    auto index = MakePyramidPathIndex(PathStorage::DefaultOmitted);
     REQUIRE(index->Build(MakePyramidPathDataset(INITIAL_ROWS)).has_value());
 
     auto binary_set = index->Serialize();
     REQUIRE(binary_set.has_value());
-    auto restored = MakePyramidPathIndex(false);
+    auto restored = MakePyramidPathIndex(PathStorage::DefaultOmitted);
     REQUIRE(restored->Deserialize(binary_set.value()).has_value());
 
-    const std::array<int64_t, 2> ids = {205, 101};
+    const std::array<int64_t, 2> ids = {SPORTS_ROW.id, NEWS_ROW.id};
     auto data = restored->GetDataByIds(ids.data(), static_cast<int64_t>(ids.size()));
     REQUIRE(data.has_value());
     REQUIRE(data.value()->GetPaths("site") == nullptr);
@@ -216,22 +216,22 @@ TEST_CASE("Pyramid default BinarySet roundtrip does not return paths",
 TEST_CASE("Pyramid BinarySet path storage configuration must match",
           "[ft][pyramid][paths][serialization]") {
     SECTION("stored paths require an enabled reader") {
-        auto index = MakePyramidPathIndex(true);
+        auto index = MakePyramidPathIndex(PathStorage::Enabled);
         REQUIRE(index->Build(MakePyramidPathDataset(INITIAL_ROWS)).has_value());
         auto binary_set = index->Serialize();
         REQUIRE(binary_set.has_value());
 
-        auto restored = MakePyramidPathIndex(false);
+        auto restored = MakePyramidPathIndex(PathStorage::DefaultOmitted);
         REQUIRE_FALSE(restored->Deserialize(binary_set.value()).has_value());
     }
 
     SECTION("a reader requiring paths rejects an index without them") {
-        auto index = MakePyramidPathIndex(false);
+        auto index = MakePyramidPathIndex(PathStorage::DefaultOmitted);
         REQUIRE(index->Build(MakePyramidPathDataset(INITIAL_ROWS)).has_value());
         auto binary_set = index->Serialize();
         REQUIRE(binary_set.has_value());
 
-        auto restored = MakePyramidPathIndex(true);
+        auto restored = MakePyramidPathIndex(PathStorage::Enabled);
         REQUIRE_FALSE(restored->Deserialize(binary_set.value()).has_value());
     }
 }
@@ -239,28 +239,30 @@ TEST_CASE("Pyramid BinarySet path storage configuration must match",
 TEST_CASE("Pyramid path storage supports empty serialization roundtrips",
           "[ft][pyramid][paths][serialization][streaming]") {
     SECTION("Clone") {
-        auto index = MakePyramidPathIndex(true);
+        auto index = MakePyramidPathIndex(PathStorage::Enabled);
         auto clone = index->Clone();
         REQUIRE(clone.has_value());
         REQUIRE(clone.value()->GetNumElements() == 0);
     }
 
     SECTION("BinarySet") {
-        auto index = MakePyramidPathIndex(true);
+        auto index = MakePyramidPathIndex(PathStorage::Enabled);
         auto binary_set = index->Serialize();
         REQUIRE(binary_set.has_value());
 
-        auto restored = MakePyramidPathIndex(true);
+        auto restored = MakePyramidPathIndex(PathStorage::Enabled);
         REQUIRE(restored->Deserialize(binary_set.value()).has_value());
+        REQUIRE(restored->GetNumElements() == 0);
     }
 
     SECTION("streaming") {
-        auto index = MakePyramidPathIndex(true);
+        auto index = MakePyramidPathIndex(PathStorage::Enabled);
         std::stringstream stream;
         REQUIRE(index->SerializeStreaming(stream).has_value());
 
-        auto restored = MakePyramidPathIndex(true);
+        auto restored = MakePyramidPathIndex(PathStorage::Enabled);
         std::stringstream deserialize_stream(stream.str());
         REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
+        REQUIRE(restored->GetNumElements() == 0);
     }
 }

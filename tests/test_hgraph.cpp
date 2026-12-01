@@ -34,12 +34,15 @@
 #include <vector>
 
 #include "algorithm/hgraph/hgraph.h"
+#include "allocator/memory_record_allocator.h"
+#include "build_and_search.h"
 #include "core/test_budget.h"
 #include "framework/daily_test_plan.h"
 #include "framework/test_budget_context.h"
 #include "framework/test_reader.h"
 #include "functest.h"
 #include "impl/filter/iterator_filter.h"
+#include "index/hgraph/hgraph_test_fixture.h"
 #include "inner_string_params.h"
 #include "storage/serialization_tags.h"
 #include "storage/streaming_serialization_test_utils.h"
@@ -55,106 +58,6 @@
 
 namespace fixtures {
 
-class HGraphTestResource {
-public:
-    std::vector<int> dims;
-    std::vector<std::pair<std::string, float>> test_cases;
-    std::vector<std::string> metric_types;
-    uint64_t base_count;
-    std::string graph_type{"nsw"};
-    bool sample{true};
-    uint64_t query_count{100};
-    uint64_t disk_graph_io_start{0};
-    int64_t disk_case_index{-1};
-    fixtures::budget::CaseIdentity identity;
-    std::vector<std::pair<std::string, std::string>> tune_cases;
-    std::shared_ptr<const budget::CasePlan> budget_plan;
-    bool report_budget{true};
-};
-
-using HGraphResourcePtr = std::shared_ptr<HGraphTestResource>;
-class HGraphTestIndex : public fixtures::TestIndex {
-public:
-    struct HGraphBuildParam {
-        std::string metric_type;
-        int64_t dim;
-        std::string quantization_str = "sq8";
-        uint32_t rabitq_num_bit_base = 1;
-        uint32_t rabitq_num_bit_query = 32;
-        int thread_count = 5;
-        int extra_info_size = 0;
-        std::string data_type = "float32";
-        std::string graph_type = "nsw";
-        std::string graph_storage = "flat";
-        bool support_remove = false;
-        bool use_attr_filter = false;
-        bool store_raw_vector = false;
-        bool support_duplicate = false;
-        std::string graph_io_type = "block_memory_io";
-        std::string graph_file_path = "./graph_storage";
-        HGraphBuildParam(const std::string& metric_type,
-                         int64_t dim,
-                         const std::string& quantization_str)
-            : metric_type(metric_type), dim(dim), quantization_str(quantization_str) {
-        }
-    };
-
-    static std::string
-    GenerateHGraphBuildParametersString(const HGraphBuildParam& param);
-
-    static HGraphResourcePtr
-    GetResource(bool sample, const budget::CaseIdentity& identity, bool report_budget = true);
-
-    static HGraphResourcePtr
-    GetPiPNNResource(const budget::CaseIdentity& identity, bool report_budget = true);
-
-    static bool
-    IsRaBitQ(const std::string& quantization_str);
-
-    static void
-    TestGeneral(const IndexPtr& index,
-                const TestDatasetPtr& dataset,
-                const std::string& search_param,
-                float recall,
-                bool expect_success = true);
-
-    static void
-    TestMemoryUsageDetail(const IndexPtr& index);
-
-    static TestDatasetPool pool;
-
-    static fixtures::TempDir dir;
-
-    static uint64_t base_count;
-
-    static const std::string name;
-
-    static const std::vector<std::pair<std::string, float>> all_test_cases;
-};
-using HGraphTestIndexPtr = std::shared_ptr<HGraphTestIndex>;
-
-class RejectAllFilter : public vsag::Filter {
-public:
-    bool
-    CheckValid(int64_t) const override {
-        return false;
-    }
-
-    bool
-    CheckValid(const char*) const override {
-        return false;
-    }
-
-    float
-    ValidRatio() const override {
-        return 0.0F;
-    }
-};
-
-TestDatasetPool HGraphTestIndex::pool{};
-fixtures::TempDir HGraphTestIndex::dir{"hgraph_test"};
-uint64_t HGraphTestIndex::base_count = 600;
-const std::string HGraphTestIndex::name = "hgraph";
 const std::vector<std::pair<std::string, float>> HGraphTestIndex::all_test_cases = {
     {"fp32", 0.99},
     {"bf16", 0.98},
@@ -172,14 +75,6 @@ const std::vector<std::pair<std::string, float>> HGraphTestIndex::all_test_cases
     {"sq8_uniform,fp16", 0.98},
     {"sq8_uniform,bf16", 0.98},
 };
-
-constexpr static const char* search_param_tmp = R"(
-        {{
-            "hgraph": {{
-                "ef_search": {},
-                "use_extra_info_filter": {}
-            }}
-        }})";
 
 namespace {
 
@@ -689,6 +584,7 @@ TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
                                 "HGraph Build Test");
     const bool enabled = GENERATE(false, true);
     const bool sample = GENERATE(false, true);
+    CAPTURE(title, enabled, sample);
     auto resource = std::make_shared<HGraphTestResource>();
     resource->sample = sample;
     resource->identity.name = std::string(sample ? "(PR) " : "(Daily) ") + title;
@@ -718,6 +614,7 @@ TEST_CASE("HGraph memory Coverage cap survives budget normalization",
     const auto prefix = GENERATE("(PR) ", "(Daily) ");
     const bool pipnn = GENERATE(false, true);
     const auto quantizer = GENERATE("sq8", "pq", "rabitq,fp32");
+    CAPTURE(coverage, prefix, pipnn, quantizer);
     auto resource = std::make_shared<HGraphTestResource>();
     resource->sample = std::string(prefix) == "(PR) ";
     resource->graph_type = pipnn ? "pipnn" : "nsw";
@@ -844,135 +741,6 @@ HGraphTestIndex::GetPiPNNResource(const budget::CaseIdentity& identity, bool rep
     return resource;
 }
 
-std::string
-HGraphTestIndex::GenerateHGraphBuildParametersString(const HGraphBuildParam& param) {
-    std::string build_parameters_str;
-
-    constexpr auto parameter_temp_reorder = R"(
-    {{
-        "dtype": "{}",
-        "metric_type": "{}",
-        "dim": {},
-        "extra_info_size": {},
-        "index_param": {{
-            "use_reorder": {},
-            "base_quantization_type": "{}",
-            "max_degree": 96,
-            "ef_construction": 500,
-            "build_thread_count": {},
-            "base_pq_dim": {},
-            "precise_quantization_type": "{}",
-            "precise_io_type": "{}",
-            "precise_file_path": "{}",
-            "graph_type": "{}",
-            "graph_storage_type": "{}",
-            "graph_iter_turn": 10,
-            "neighbor_sample_rate": 0.3,
-            "alpha": 1.2,
-            "support_remove": {},
-            "use_attribute_filter": {},
-            "store_raw_vector": {},
-            "support_duplicate": {},
-            "graph_io_type": "{}",
-            "graph_file_path": "{}",
-            "rabitq_bits_per_dim_base": {},
-            "rabitq_bits_per_dim_query": {}
-        }}
-    }}
-    )";
-
-    constexpr auto parameter_temp_origin = R"(
-    {{
-        "dtype": "{}",
-        "metric_type": "{}",
-        "dim": {},
-        "extra_info_size": {},
-        "index_param": {{
-            "base_quantization_type": "{}",
-            "max_degree": 96,
-            "base_pq_dim": {},
-            "ef_construction": 500,
-            "build_thread_count": {},
-            "graph_type": "{}",
-            "graph_storage_type": "{}",
-            "graph_iter_turn": 10,
-            "neighbor_sample_rate": 0.3,
-            "alpha": 1.2,
-            "support_remove": {},
-            "use_attribute_filter": {},
-            "store_raw_vector": {},
-            "support_duplicate": {},
-            "graph_io_type": "{}",
-            "graph_file_path": "{}",
-            "rabitq_bits_per_dim_base": {},
-            "rabitq_bits_per_dim_query": {}
-        }}
-    }}
-    )";
-
-    int pq_dim = param.dim;
-    if (pq_dim % 2 == 0) {
-        pq_dim /= 2;
-    }
-
-    auto strs = fixtures::SplitString(param.quantization_str, ',');
-    std::string high_quantizer_str, precise_io_type = "block_memory_io";
-    auto& base_quantizer_str = strs[0];
-    uint32_t rabitq_num_bit_query = 32, rabitq_num_bit_base = 1;
-    if (strs.size() > 1) {
-        high_quantizer_str = strs[1];
-        if (strs.size() > 2) {
-            precise_io_type = strs[2];
-        }
-        if (strs.size() > 4 and base_quantizer_str == vsag::QUANTIZATION_TYPE_VALUE_RABITQ) {
-            rabitq_num_bit_query = std::stoi(strs[3]);
-            rabitq_num_bit_base = std::stoi(strs[4]);
-        }
-        build_parameters_str = fmt::format(parameter_temp_reorder,
-                                           param.data_type,
-                                           param.metric_type,
-                                           param.dim,
-                                           param.extra_info_size,
-                                           true, /* reorder */
-                                           base_quantizer_str,
-                                           param.thread_count,
-                                           pq_dim,
-                                           high_quantizer_str,
-                                           precise_io_type,
-                                           dir.GenerateRandomFile(),
-                                           param.graph_type,
-                                           param.graph_storage,
-                                           param.support_remove,
-                                           param.use_attr_filter,
-                                           param.store_raw_vector,
-                                           param.support_duplicate,
-                                           param.graph_io_type,
-                                           param.graph_file_path,
-                                           rabitq_num_bit_base,
-                                           rabitq_num_bit_query);
-    } else {
-        build_parameters_str = fmt::format(parameter_temp_origin,
-                                           param.data_type,
-                                           param.metric_type,
-                                           param.dim,
-                                           param.extra_info_size,
-                                           base_quantizer_str,
-                                           pq_dim,
-                                           param.thread_count,
-                                           param.graph_type,
-                                           param.graph_storage,
-                                           param.support_remove,
-                                           param.use_attr_filter,
-                                           param.store_raw_vector,
-                                           param.support_duplicate,
-                                           param.graph_io_type,
-                                           param.graph_file_path,
-                                           param.rabitq_num_bit_base,
-                                           param.rabitq_num_bit_query);
-    }
-    return build_parameters_str;
-}
-
 bool
 HGraphTestIndex::IsRaBitQ(const std::string& quantization_str) {
     return (quantization_str.find(vsag::QUANTIZATION_TYPE_VALUE_RABITQ) != std::string::npos);
@@ -1061,14 +829,29 @@ RequireRangeSearchDisableReorderChangesResult(const fixtures::TestIndex::IndexPt
     REQUIRE(found_difference);
 }
 
+class HGraphBuildBlockLimit {
+public:
+    HGraphBuildBlockLimit() : original_(vsag::Options::Instance().block_size_limit()) {
+        vsag::Options::Instance().set_block_size_limit(2ULL * 1024 * 1024);
+    }
+
+    ~HGraphBuildBlockLimit() {
+        vsag::Options::Instance().set_block_size_limit(original_);
+    }
+
+    HGraphBuildBlockLimit(const HGraphBuildBlockLimit&) = delete;
+    HGraphBuildBlockLimit&
+    operator=(const HGraphBuildBlockLimit&) = delete;
+
+private:
+    uint64_t original_;
+};
+
 template <typename Fn>
 void
 RunWithGeneratedBlockSizeLimit(Fn&& fn) {
-    const auto origin_size = vsag::Options::Instance().block_size_limit();
-    const auto size = 1024 * 1024 * 2;
-    vsag::Options::Instance().set_block_size_limit(size);
+    const HGraphBuildBlockLimit block_limit;
     fn();
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 template <typename Cases, typename Fn>
@@ -1232,13 +1015,6 @@ using vsag::test::SetStreamingBlockVersion;
 using vsag::test::SetStreamingMajorVersion;
 using vsag::test::SetStreamingMinorVersion;
 
-std::string
-WithHGraphGraphType(const std::string& parameters, const std::string& graph_type) {
-    auto parsed = vsag::JsonType::Parse(parameters);
-    parsed[vsag::INDEX_PARAM]["graph_type"].SetString(graph_type);
-    return parsed.Dump();
-}
-
 struct HGraphStreamingFixture {
     std::string param;
     fixtures::TestDatasetPtr dataset;
@@ -1246,11 +1022,17 @@ struct HGraphStreamingFixture {
     std::string bytes;
 };
 
+enum class StreamingCodes { Flat, Reordered, Deduplicated };
+
 HGraphStreamingFixture
-MakeHGraphStreamingFixture(const std::string& quantization = "fp32",
-                           bool deduplicate_storage = false) {
+MakeHGraphStreamingFixture(StreamingCodes codes = StreamingCodes::Flat) {
     using namespace fixtures;
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, quantization);
+    constexpr int64_t dim = 16;
+    constexpr uint64_t base_count = 100;
+    constexpr auto metric = "l2";
+    const bool deduplicate_storage = codes == StreamingCodes::Deduplicated;
+    const auto quantization = codes == StreamingCodes::Reordered ? "sq8,fp32" : "fp32";
+    HGraphTestIndex::HGraphBuildParam build_param(metric, dim, quantization);
     build_param.support_duplicate = deduplicate_storage;
     auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
     if (deduplicate_storage) {
@@ -1259,7 +1041,7 @@ MakeHGraphStreamingFixture(const std::string& quantization = "fp32",
         param = param_json.Dump();
     }
     auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 100, "l2");
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
 
     std::stringstream stream;
@@ -1287,21 +1069,24 @@ TEST_CASE("HGraph deduplicated storage streaming serialization",
     param_json[vsag::INDEX_PARAM]["deduplicate_storage"].SetBool(true);
     auto param = param_json.Dump();
 
-    std::vector<float> base_vectors(static_cast<uint64_t>(dim * 3), 0.0F);
-    std::fill(base_vectors.begin() + dim, base_vectors.begin() + dim * 2, 1.0F);
-    std::copy(
-        base_vectors.begin() + dim, base_vectors.begin() + dim * 2, base_vectors.begin() + dim * 2);
-    std::vector<int64_t> base_ids = {10, 20, 30};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(3)
-        ->Dim(dim)
-        ->Ids(base_ids.data())
-        ->Float32Vectors(base_vectors.data())
-        ->Owner(false);
+    const std::vector<int64_t> base_ids = {10, 20, 30};
+    const auto base_count = static_cast<int64_t>(base_ids.size());
+    const auto borrow_rows = [dim](const float* vectors, const int64_t* ids, int64_t count) {
+        return vsag::Dataset::Make()
+            ->NumElements(count)
+            ->Dim(dim)
+            ->Ids(ids)
+            ->Float32Vectors(vectors)
+            ->Owner(false);
+    };
+    // Labels 20 and 30 share the same vector; label 10 is distinct.
+    std::vector<float> base_vectors(base_count * dim, 1.0F);
+    std::fill_n(base_vectors.begin(), dim, 0.0F);
+    auto base = borrow_rows(base_vectors.data(), base_ids.data(), base_count);
 
     auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
     REQUIRE(index->Build(base).has_value());
-    REQUIRE(index->GetNumElements() == 3);
+    REQUIRE(index->GetNumElements() == base_count);
 
     std::stringstream stream;
     REQUIRE(index->SerializeStreaming(stream).has_value());
@@ -1310,32 +1095,22 @@ TEST_CASE("HGraph deduplicated storage streaming serialization",
         vsag::test::FindStreamingBlock(bytes, vsag::StreamSerializationTag::CODE_SLOT_MAP);
     REQUIRE(code_slot_map.payload_size > 0);
 
-    auto verify_restored_index = [dim](const TestIndex::IndexPtr& restored) {
-        REQUIRE(restored->GetNumElements() == 3);
+    auto verify_restored_index = [&](const TestIndex::IndexPtr& restored) {
+        REQUIRE(restored->GetNumElements() == base_count);
         REQUIRE(restored->CheckIdExist(20));
         REQUIRE(restored->CheckIdExist(30));
 
-        std::vector<float> unique_vector(static_cast<uint64_t>(dim), 2.0F);
-        std::vector<int64_t> unique_id = {40};
-        auto unique = vsag::Dataset::Make();
-        unique->NumElements(1)
-            ->Dim(dim)
-            ->Ids(unique_id.data())
-            ->Float32Vectors(unique_vector.data())
-            ->Owner(false);
+        // Add one new code, then a second label borrowing the same vector.
+        std::vector<float> unique_vector(dim, 2.0F);
+        const int64_t unique_id = 40;
+        const int64_t duplicate_id = 50;
+        auto unique = borrow_rows(unique_vector.data(), &unique_id, 1);
         REQUIRE(restored->Add(unique).has_value());
-
-        std::vector<int64_t> duplicate_id = {50};
-        auto duplicate = vsag::Dataset::Make();
-        duplicate->NumElements(1)
-            ->Dim(dim)
-            ->Ids(duplicate_id.data())
-            ->Float32Vectors(unique_vector.data())
-            ->Owner(false);
+        auto duplicate = borrow_rows(unique_vector.data(), &duplicate_id, 1);
         REQUIRE(restored->Add(duplicate).has_value());
-        REQUIRE(restored->GetNumElements() == 5);
+        REQUIRE(restored->GetNumElements() == base_count + 2);
 
-        auto distance = restored->CalcDistanceById(unique_vector.data(), duplicate_id[0]);
+        auto distance = restored->CalcDistanceById(unique_vector.data(), duplicate_id);
         REQUIRE(distance.has_value());
         REQUIRE(distance.value() == 0.0F);
 
@@ -1343,9 +1118,9 @@ TEST_CASE("HGraph deduplicated storage streaming serialization",
         auto result = restored->KnnSearch(unique, 5, search_param);
         REQUIRE(result.has_value());
         auto* result_ids = result.value()->GetIds();
-        REQUIRE(std::find(result_ids, result_ids + result.value()->GetDim(), unique_id[0]) !=
+        REQUIRE(std::find(result_ids, result_ids + result.value()->GetDim(), unique_id) !=
                 result_ids + result.value()->GetDim());
-        REQUIRE(std::find(result_ids, result_ids + result.value()->GetDim(), duplicate_id[0]) !=
+        REQUIRE(std::find(result_ids, result_ids + result.value()->GetDim(), duplicate_id) !=
                 result_ids + result.value()->GetDim());
     };
 
@@ -1394,18 +1169,27 @@ RequireHGraphSearchMatches(const fixtures::TestIndex::IndexPtr& expected,
     }
 }
 
+constexpr int64_t feedback_dim = 2;
+
+vsag::JsonType
+ConjugateFeedbackBuildParameters(const std::string& graph_type, bool with_attributes) {
+    using fixtures::HGraphTestIndex;
+    HGraphTestIndex::HGraphBuildParam build_param("l2", feedback_dim, "fp32");
+    build_param.graph_type = graph_type;
+    build_param.thread_count = 1;
+    build_param.use_attr_filter = with_attributes;
+    auto params =
+        vsag::JsonType::Parse(HGraphTestIndex::GenerateHGraphBuildParametersString(build_param));
+    params[vsag::INDEX_PARAM][vsag::PARAMETER_USE_CONJUGATE_GRAPH].SetBool(true);
+    return params;
+}
+
 TEST_CASE("HGraph conjugate graph feedback, update, and serialization",
           "[ft][hgraph][conjugate_graph][pipnn]") {
     using namespace fixtures;
-    constexpr int64_t dim = 2;
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    HGraphTestIndex::HGraphBuildParam build_param("l2", dim, "fp32");
-    build_param.graph_type = graph_type;
-    build_param.thread_count = 1;
-    build_param.use_attr_filter = true;
-    auto param_json =
-        vsag::JsonType::Parse(HGraphTestIndex::GenerateHGraphBuildParametersString(build_param));
-    param_json[vsag::INDEX_PARAM][vsag::PARAMETER_USE_CONJUGATE_GRAPH].SetBool(true);
+    CAPTURE(graph_type);
+    auto param_json = ConjugateFeedbackBuildParameters(graph_type, /*with_attributes=*/true);
     auto param = param_json.Dump();
 
     std::vector<int64_t> ids = {10, 20, 30};
@@ -1419,13 +1203,16 @@ TEST_CASE("HGraph conjugate graph feedback, update, and serialization",
     }
     auto base = vsag::Dataset::Make();
     base->NumElements(3)
-        ->Dim(dim)
+        ->Dim(feedback_dim)
         ->Ids(ids.data())
         ->Float32Vectors(vectors.data())
         ->AttributeSets(attribute_sets.data())
         ->Owner(false);
     auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data() + dim)->Owner(false);
+    query->NumElements(1)
+        ->Dim(feedback_dim)
+        ->Float32Vectors(vectors.data() + feedback_dim)
+        ->Owner(false);
 
     auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
     REQUIRE(index->Build(base).has_value());
@@ -1448,8 +1235,8 @@ TEST_CASE("HGraph conjugate graph feedback, update, and serialization",
 
     auto filtered_query = vsag::Dataset::Make();
     filtered_query->NumElements(1)
-        ->Dim(dim)
-        ->Float32Vectors(vectors.data() + 2 * dim)
+        ->Dim(feedback_dim)
+        ->Float32Vectors(vectors.data() + 2 * feedback_dim)
         ->Owner(false);
     vsag::SearchRequest filtered_request;
     filtered_request.query_ = filtered_query;
@@ -1529,28 +1316,28 @@ TEST_CASE("HGraph conjugate graph feedback, update, and serialization",
 TEST_CASE("HGraph feedback exact search is safe during concurrent Add",
           "[ft][hgraph][conjugate_graph][concurrent][pipnn]") {
     using namespace fixtures;
-    constexpr int64_t dim = 2;
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    HGraphTestIndex::HGraphBuildParam build_param("l2", dim, "fp32");
-    build_param.graph_type = graph_type;
-    build_param.thread_count = 1;
-    auto param_json =
-        vsag::JsonType::Parse(HGraphTestIndex::GenerateHGraphBuildParametersString(build_param));
-    param_json[vsag::INDEX_PARAM][vsag::PARAMETER_USE_CONJUGATE_GRAPH].SetBool(true);
+    CAPTURE(graph_type);
+    auto param_json = ConjugateFeedbackBuildParameters(graph_type, /*with_attributes=*/false);
     param_json[vsag::INDEX_PARAM][vsag::HGRAPH_INIT_CAPACITY].SetUint64(2);
     param_json[vsag::INDEX_PARAM][vsag::RESIZE_INCREASE_COUNT_BIT].SetUint64(1);
 
     std::vector<int64_t> ids = {10, 20};
     std::vector<float> vectors = {0.0F, 0.0F, 1.0F, 0.0F};
     auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(dim)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
+    base->NumElements(2)
+        ->Dim(feedback_dim)
+        ->Ids(ids.data())
+        ->Float32Vectors(vectors.data())
+        ->Owner(false);
     auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    query->NumElements(1)->Dim(feedback_dim)->Float32Vectors(vectors.data())->Owner(false);
 
     auto index = TestIndex::TestFactory(HGraphTestIndex::name, param_json.Dump(), true);
     REQUIRE(index->Build(base).has_value());
     const auto search_parameters =
         R"({"hgraph":{"ef_search":8,"use_conjugate_graph_search":false}})";
+    constexpr int64_t operation_count = 128;
     std::atomic<bool> start{false};
     std::atomic<bool> add_succeeded{true};
     std::atomic<bool> feedback_succeeded{true};
@@ -1559,12 +1346,12 @@ TEST_CASE("HGraph feedback exact search is safe during concurrent Add",
         while (not start.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        for (int64_t i = 0; i < 128; ++i) {
+        for (int64_t i = 0; i < operation_count; ++i) {
             std::vector<int64_t> add_ids = {1000 + i};
             std::vector<float> add_vectors = {static_cast<float>(i + 2), 0.0F};
             auto add = vsag::Dataset::Make();
             add->NumElements(1)
-                ->Dim(dim)
+                ->Dim(feedback_dim)
                 ->Ids(add_ids.data())
                 ->Float32Vectors(add_vectors.data())
                 ->Owner(false);
@@ -1578,7 +1365,7 @@ TEST_CASE("HGraph feedback exact search is safe during concurrent Add",
         while (not start.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        for (int64_t i = 0; i < 128; ++i) {
+        for (int64_t i = 0; i < operation_count; ++i) {
             if (not index->Feedback(query, 1, search_parameters).has_value()) {
                 feedback_succeeded.store(false, std::memory_order_release);
                 return;
@@ -1591,7 +1378,7 @@ TEST_CASE("HGraph feedback exact search is safe during concurrent Add",
     reader.join();
     REQUIRE(add_succeeded.load(std::memory_order_acquire));
     REQUIRE(feedback_succeeded.load(std::memory_order_acquire));
-    REQUIRE(index->GetNumElements() == 130);
+    REQUIRE(index->GetNumElements() == base->GetNumElements() + operation_count);
 }
 
 TEST_CASE("HGraph conjugate graph does not widen range reorder",
@@ -1603,7 +1390,8 @@ TEST_CASE("HGraph conjugate graph does not widen range reorder",
     })";
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
     auto index =
-        vsag::Factory::CreateIndex("hgraph", WithHGraphGraphType(params, graph_type)).value();
+        vsag::Factory::CreateIndex("hgraph", fixtures::WithHGraphGraphType(params, graph_type))
+            .value();
     constexpr int64_t count = 20;
     std::vector<float> vectors(count);
     std::vector<int64_t> ids(count);
@@ -1616,34 +1404,15 @@ TEST_CASE("HGraph conjugate graph does not widen range reorder",
     const float query_vector = 0.0F;
     auto query = vsag::Dataset::Make();
     query->NumElements(1)->Dim(1)->Float32Vectors(&query_vector)->Owner(false);
+    constexpr int64_t limit = 2;
     auto result = index->RangeSearch(query,
                                      std::numeric_limits<float>::max(),
                                      R"({"hgraph":{"ef_search":20,"enable_reorder":true}})",
-                                     2);
+                                     limit);
     REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 2);
+    REQUIRE(result.value()->GetDim() == limit);
     auto statistics = vsag::JsonType::Parse(result.value()->GetStatistics());
-    REQUIRE(statistics["distance_evaluations_by_phase"]["rerank"].GetUint64() == 2);
-}
-
-std::string
-MakeHGraphQueryComputerCountParam(const std::string& quantization,
-                                  const std::string& reorder_source,
-                                  bool store_raw_vector = false,
-                                  int build_thread_count = 4,
-                                  const std::string& graph_type = "nsw") {
-    using namespace fixtures;
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, quantization);
-    build_param.thread_count = build_thread_count;
-    build_param.graph_io_type = "memory_io";
-    build_param.store_raw_vector = store_raw_vector;
-    build_param.graph_type = graph_type;
-
-    auto param =
-        vsag::JsonType::Parse(HGraphTestIndex::GenerateHGraphBuildParametersString(build_param));
-    param["index_param"]["use_reorder"].SetBool(true);
-    param["index_param"]["reorder_source"].SetString(reorder_source);
-    return param.Dump();
+    REQUIRE(statistics["distance_evaluations_by_phase"]["rerank"].GetUint64() == limit);
 }
 
 #define HGRAPH_PR_DAILY_CASE(title, tags, helper)                                            \
@@ -1684,6 +1453,7 @@ TEST_CASE("HGraph Daily quantizer splitting preserves the complete tuple invento
                                     "HGraph Concurrent Add Search Remove",
                                     "HGraph With Extra Info",
                                     "HGraph Compressed Graph Build");
+        CAPTURE(title);
         whole->identity = {std::string("(Daily) ") + title, "", __FILE__, 0};
         whole->base_count = 1000;
         whole->query_count = 100;
@@ -1726,6 +1496,7 @@ TEST_CASE("HGraph Daily quantizer splitting preserves the complete tuple invento
         auto whole = std::make_shared<HGraphTestResource>();
         const auto title =
             GENERATE("HGraph Reader IO", "HGraph Duplicate", "HGraph Multi-Query Knn Search");
+        CAPTURE(title);
         whole->identity = {std::string("(Daily) ") + title, "", __FILE__, 0};
         whole->base_count = 1000;
         whole->query_count = 100;
@@ -1739,6 +1510,7 @@ TEST_CASE("HGraph Daily quantizer splitting preserves the complete tuple invento
         const auto inventory = HGraphDailyGroups(whole, true);
         REQUIRE(inventory.size() == parents.size());
         for (uint64_t i = 0; i < inventory.size(); ++i) {
+            CAPTURE(i);
             auto parent = inventory.at(i);
             auto parts = parent.at("execution_parts");
             parent.erase("execution_parts");
@@ -2059,51 +1831,59 @@ TEST_CASE("HGraph budget counts serialization roundtrips for each title",
     }
 }
 
+namespace {
+
+struct HGraphQueryComputerInput {
+    static constexpr int64_t dim = 16;
+    // The fixed level RNG samples route-layer nodes within this prefix.
+    static constexpr uint64_t base_count = 200;
+    static constexpr int64_t result_size = 10;
+
+    std::string
+    BuildParameters(bool precise_reorder, int build_threads, const std::string& graph_type) const {
+        return fixtures::MakeHGraphQueryComputerCountParam(
+            precise_reorder ? "fp32,fp32,memory_io" : "fp32",
+            precise_reorder ? "precise" : "base",
+            false,
+            build_threads,
+            graph_type);
+    }
+
+    static std::string
+    SearchParameters(int parallelism, float brute_force_threshold = 0.0F) {
+        return nlohmann::json{{"hgraph",
+                               {{"ef_search", 32},
+                                {"parallelism", parallelism},
+                                {"enable_reorder", true},
+                                {"brute_force_threshold", brute_force_threshold}}}}
+            .dump();
+    }
+
+    const fixtures::TestDatasetPtr dataset =
+        fixtures::HGraphTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
+};
+
+}  // namespace
+
 TEST_CASE("(PR) HGraph query computer count follows cell identity",
           "[ft][hgraph][query_computer][pipnn][pr]") {
     using namespace fixtures;
-    constexpr int64_t kDim = 16;
-    // HGraph's fixed level RNG samples route-layer nodes within this prefix.
-    constexpr uint64_t kBaseCount = 200;
-    constexpr int64_t kResultSize = 10;
+    const HGraphQueryComputerInput input;
+    constexpr auto kResultSize = HGraphQueryComputerInput::result_size;
     const bool precise_reorder = GENERATE(false, true);
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
     INFO(fmt::format("reorder_source={}", precise_reorder ? "precise" : "base"));
 
-    auto param = MakeHGraphQueryComputerCountParam(precise_reorder ? "fp32,fp32,memory_io" : "fp32",
-                                                   precise_reorder ? "precise" : "base",
-                                                   false,
-                                                   4,
-                                                   graph_type);
+    CAPTURE(graph_type, precise_reorder);
+    const auto param = input.BuildParameters(precise_reorder, /*build_threads=*/4, graph_type);
     auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(kDim, kBaseCount, "l2");
+    const auto& dataset = input.dataset;
     TestIndex::TestBuildIndex(index, dataset, true);
     auto query = fixtures::get_one_query(dataset->query_, 0);
 
-    constexpr const char* kSearchParam = R"({
-        "hgraph": {
-            "ef_search": 32,
-            "parallelism": 1,
-            "enable_reorder": true,
-            "brute_force_threshold": 0.0
-        }
-    })";
-    constexpr const char* kParallelSearchParam = R"({
-        "hgraph": {
-            "ef_search": 32,
-            "parallelism": 4,
-            "enable_reorder": true,
-            "brute_force_threshold": 0.0
-        }
-    })";
-    constexpr const char* kBruteForceSearchParam = R"({
-        "hgraph": {
-            "ef_search": 32,
-            "parallelism": 1,
-            "enable_reorder": true,
-            "brute_force_threshold": 1.0
-        }
-    })";
+    const auto kSearchParam = input.SearchParameters(1);
+    const auto kParallelSearchParam = input.SearchParameters(4);
+    const auto kBruteForceSearchParam = input.SearchParameters(1, /*brute_force_threshold=*/1.0F);
     const uint64_t expected_count = precise_reorder ? 2 : 1;
     auto require_count = [](const auto& result, uint64_t expected) {
         REQUIRE(result.has_value());
@@ -2158,96 +1938,24 @@ TEST_CASE("(PR) HGraph query computer count follows cell identity",
     delete empty_iter_ctx;
 }
 
-TEST_CASE("(PR) HGraph reasoning query computer count follows raw cell identity",
-          "[ft][hgraph][query_computer][reasoning][pipnn][pr]") {
-    using namespace fixtures;
-    constexpr int64_t kDim = 16;
-    constexpr uint64_t kBaseCount = 200;
-    constexpr int64_t kResultSize = 10;
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    constexpr const char* kSearchParam = R"({
-        "hgraph": {
-            "ef_search": 32,
-            "parallelism": 1,
-            "enable_reorder": true,
-            "brute_force_threshold": 0.0
-        }
-    })";
-
-    struct TestCase {
-        const char* quantization;
-        const char* reorder_source;
-        uint64_t expected_count;
-    };
-    const TestCase test_cases[] = {
-        {"sq8", "base", 2},
-        {"sq8,sq8,memory_io", "precise", 3},
-        {"sq8,fp32,memory_io", "precise", 2},
-    };
-
-    for (const auto& test_case : test_cases) {
-        DYNAMIC_SECTION("quantization=" << test_case.quantization
-                                        << ", reorder_source=" << test_case.reorder_source) {
-            auto param = MakeHGraphQueryComputerCountParam(
-                test_case.quantization, test_case.reorder_source, true, 4, graph_type);
-            auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-            auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(kDim, kBaseCount, "l2");
-            TestIndex::TestBuildIndex(index, dataset, true);
-            auto query = fixtures::get_one_query(dataset->query_, 0);
-
-            vsag::SearchRequest request;
-            request.topk_ = kResultSize;
-            request.params_str_ = kSearchParam;
-            request.query_ = query;
-            request.expected_labels_ = {dataset->base_->GetIds()[0]};
-
-            auto result = index->SearchWithRequest(request);
-            REQUIRE(result.has_value());
-            REQUIRE(result.value()->GetDim() > 0);
-            REQUIRE_FALSE(result.value()->GetReasoning().empty());
-            auto values = result.value()->GetStatistics({"query_computer_count"});
-            REQUIRE(values.size() == 1);
-            REQUIRE(std::stoull(values.front()) == test_case.expected_count);
-        }
-    }
-}
-
 TEST_CASE("(PR) HGraph parallel search falls back without an executor",
           "[ft][hgraph][parallel_fallback][pipnn][pr]") {
     using namespace fixtures;
-    constexpr int64_t kDim = 16;
-    constexpr uint64_t kBaseCount = 200;
-    constexpr int64_t kResultSize = 10;
+    const HGraphQueryComputerInput input;
+    constexpr auto kResultSize = HGraphQueryComputerInput::result_size;
     const bool precise_reorder = GENERATE(false, true);
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
     INFO(fmt::format("reorder_source={}", precise_reorder ? "precise" : "base"));
 
-    auto param = MakeHGraphQueryComputerCountParam(precise_reorder ? "fp32,fp32,memory_io" : "fp32",
-                                                   precise_reorder ? "precise" : "base",
-                                                   false,
-                                                   1,
-                                                   graph_type);
+    CAPTURE(graph_type, precise_reorder);
+    const auto param = input.BuildParameters(precise_reorder, /*build_threads=*/1, graph_type);
     auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(kDim, kBaseCount, "l2");
+    const auto& dataset = input.dataset;
     TestIndex::TestBuildIndex(index, dataset, true);
     auto query = fixtures::get_one_query(dataset->query_, 0);
 
-    constexpr const char* kSerialSearchParam = R"({
-        "hgraph": {
-            "ef_search": 32,
-            "parallelism": 1,
-            "enable_reorder": true,
-            "brute_force_threshold": 0.0
-        }
-    })";
-    constexpr const char* kParallelSearchParam = R"({
-        "hgraph": {
-            "ef_search": 32,
-            "parallelism": 4,
-            "enable_reorder": true,
-            "brute_force_threshold": 0.0
-        }
-    })";
+    const auto kSerialSearchParam = input.SearchParameters(1);
+    const auto kParallelSearchParam = input.SearchParameters(4);
     const uint64_t expected_computer_count = precise_reorder ? 2 : 1;
     auto require_fallback = [expected_computer_count](const auto& result) {
         REQUIRE(result.has_value());
@@ -2293,21 +2001,30 @@ TEST_CASE("(PR) HGraph parallel search falls back without an executor",
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                              "HGraph Factory Test With Exceptions",
                              "[ft][hgraph]") {
+    const auto require_invalid_parameters = [&](const std::string& param) {
+        // A syntax error must not stand in for the parameter validation under test.
+        REQUIRE(nlohmann::json::accept(param));
+        INFO(param);
+        const auto result = vsag::Factory::CreateIndex(name, param);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    };
+
     SECTION("Empty parameters") {
         auto param = "{}";
-        REQUIRE_THROWS(TestFactory(name, param, false));
+        require_invalid_parameters(param);
     }
 
     SECTION("No dim param") {
         auto param = R"(
-        {{
+        {
             "dtype": "float32",
             "metric_type": "l2",
-            "index_param": {{
+            "index_param": {
                 "base_quantization_type": "sq8"
-            }}
-        }})";
-        REQUIRE_THROWS(TestFactory(name, param, false));
+            }
+        })";
+        require_invalid_parameters(param);
     }
 
     SECTION("Invalid param") {
@@ -2322,7 +2039,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
             }}
         }})";
         auto param = fmt::format(param_tmp, metric);
-        REQUIRE_THROWS(TestFactory(name, param, false));
+        require_invalid_parameters(param);
     }
 
     SECTION("Invalid datatype param") {
@@ -2337,7 +2054,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
             }}
         }})";
         auto param = fmt::format(param_tmp, datatype);
-        REQUIRE_THROWS(TestFactory(name, param, false));
+        require_invalid_parameters(param);
     }
 
     SECTION("Invalid dim param") {
@@ -2352,7 +2069,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
             }}
         }})";
         auto param = fmt::format(param_tmp, dim);
-        REQUIRE_THROWS(TestFactory(name, param, false));
+        require_invalid_parameters(param);
         auto float_param = R"(
         {
             "dtype": "float32",
@@ -2362,24 +2079,27 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                 "base_quantization_type": "sq8"
             }
         })";
-        REQUIRE_THROWS(TestFactory(name, float_param, false));
+        require_invalid_parameters(float_param);
     }
 
     SECTION("Miss hgraph param") {
         auto param = GENERATE(
-            R"({{
+            R"({
                 "dtype": "float32",
                 "metric_type": "l2",
                 "dim": 35,
-                "index_param": {{
-                }}
-            }})",
-            R"({{
+                "index_param": {
+                }
+            })",
+            R"({
                 "dtype": "float32",
                 "metric_type": "l2",
                 "dim": 35
-            }})");
-        REQUIRE_THROWS(TestFactory(name, param, false));
+            })");
+        // Both an empty object and an omitted object use the HGraph defaults.
+        REQUIRE(nlohmann::json::accept(param));
+        INFO(param);
+        REQUIRE(vsag::Factory::CreateIndex(name, param).has_value());
     }
 
     SECTION(
@@ -2396,7 +2116,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                 }}
             }})";
         auto param = fmt::format(param_temp, base_quantization_types);
-        REQUIRE_THROWS(TestFactory(name, param, false));
+        require_invalid_parameters(param);
     }
 
     SECTION("Invalid hgraph param key") {
@@ -2411,7 +2131,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                 }}
             }})";
         auto param = fmt::format(param_temp, param_keys);
-        REQUIRE_THROWS(TestFactory(name, param, false));
+        require_invalid_parameters(param);
     }
 
     SECTION(
@@ -2428,7 +2148,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                 }}
             }})";
         auto param = fmt::format(param_temp, graph_storage_type);
-        REQUIRE_THROWS(TestFactory(name, param, false));
+        require_invalid_parameters(param);
     }
 }
 
@@ -2512,19 +2232,58 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex, "HGraph GetStatus", "[ft
                 auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
                     dim, resource->base_count, metric_type);
                 TestIndex::TestBuildIndex(index, dataset, true);
-                INFO(index->GetStats());
+                const auto stats = vsag::JsonType::Parse(index->GetStats());
+                REQUIRE(stats["total_count"].GetInt() == dataset->base_->GetNumElements());
+
+                constexpr int64_t sample_count = 10;
+                constexpr int64_t topk = 100;
+                REQUIRE(dataset->query_->GetNumElements() >= sample_count);
+                // Borrow ten rows without changing the metadata of the pooled dataset.
+                auto sample = vsag::Dataset::Make()
+                                  ->NumElements(sample_count)
+                                  ->Dim(dim)
+                                  ->Float32Vectors(dataset->query_->GetFloat32Vectors())
+                                  ->Owner(false);
                 vsag::SearchRequest request;
-                request.topk_ = 100;
+                request.topk_ = topk;
                 request.params_str_ = fmt::format(fixtures::search_param_tmp, 200, false);
-                request.query_ = dataset->query_;
-                auto raw_num = dataset->query_->GetNumElements();
-                dataset->query_->NumElements(10);
-                INFO(index->AnalyzeIndexBySearch(request));
-                dataset->query_->NumElements(raw_num);
+                request.query_ = sample;
+                const auto analysis = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+                REQUIRE(analysis["_analysis"]["analysis_type"].GetString() == "search");
+                REQUIRE(analysis["_analysis"]["sample_count"].GetUint64() == sample_count);
+                REQUIRE(analysis["_analysis"]["topk"].GetInt() == topk);
+                const auto recall_query = analysis["recall_query"].GetFloat();
+                REQUIRE(recall_query >= 0.0F);
+                REQUIRE(recall_query <= 1.0F);
             }
         }
     }
 }
+
+namespace {
+
+struct HGraphBuildInput {
+    fixtures::HGraphTestIndex::HGraphBuildParam build;
+    uint64_t base_count;
+
+    vsag::IndexPtr
+    Create(const std::string& name) const {
+        return fixtures::TestIndex::TestFactory(
+            name, fixtures::HGraphTestIndex::GenerateHGraphBuildParametersString(build), true);
+    }
+
+    fixtures::TestDatasetPtr
+    MakeDataset() const {
+        return fixtures::HGraphTestIndex::pool.GetDatasetAndCreate(build.dim,
+                                                                   base_count,
+                                                                   build.metric_type,
+                                                                   /*with_path=*/false,
+                                                                   /*valid_ratio=*/0.8,
+                                                                   build.extra_info_size);
+    }
+};
+
+}  // namespace
 
 static void
 TestHGraphBuildAndContinueAdd(const fixtures::HGraphTestIndexPtr& test_index,
@@ -2536,13 +2295,11 @@ TestHGraphBuildAndContinueAdd(const fixtures::HGraphTestIndexPtr& test_index,
         resource->test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestContinueAdd(index, dataset, true);
                 HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
                 TestIndex::TestIndexDetailData(index);
@@ -2558,8 +2315,7 @@ static void
 TestHGraphFactor(const fixtures::HGraphTestIndexPtr& test_index,
                  const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
+    constexpr std::array<float, 4> factors{4.0F, 0.5F, -2.0F, 100.0F};
 
     constexpr static const char* search_param_template = R"(
         {{
@@ -2581,305 +2337,20 @@ TestHGraphFactor(const fixtures::HGraphTestIndexPtr& test_index,
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
-                float factors[4]{4, 0.5, -2.0F, 100};
-                for (int i = 0; i < 4; i++) {
-                    auto search_param = fmt::format(search_param_template, factors[i], false);
+                for (const auto factor : factors) {
+                    CAPTURE(factor);
+                    auto search_param = fmt::format(search_param_template, factor);
                     TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
                 }
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
-    }
-}
-
-TEST_CASE("HGraph user-defined precise IO builds and searches", "[ft][hgraph][user_defined_io]") {
-    struct Store {
-        std::mutex mutex;
-        std::vector<uint8_t> bytes;
-        uint64_t reads{0};
-        uint64_t writes{0};
-        uint64_t resizes{0};
-    };
-    auto make_storage = [](const std::shared_ptr<Store>& store) {
-        return vsag::Factory::CreateUserDefinedIO(
-            [store](uint64_t offset, uint64_t len, void* destination) {
-                std::lock_guard<std::mutex> lock(store->mutex);
-                if (offset > store->bytes.size() or len > store->bytes.size() - offset) {
-                    throw std::runtime_error("read out of bounds");
-                }
-                if (len > 0) {
-                    std::memcpy(destination, store->bytes.data() + offset, len);
-                }
-                ++store->reads;
-            },
-            [store](uint64_t offset, uint64_t len, const void* source) {
-                std::lock_guard<std::mutex> lock(store->mutex);
-                if (offset > UINT64_MAX - len) {
-                    throw std::runtime_error("write overflow");
-                }
-                if (offset + len > store->bytes.size()) {
-                    store->bytes.resize(offset + len);
-                }
-                if (len > 0) {
-                    std::memcpy(store->bytes.data() + offset, source, len);
-                }
-                ++store->writes;
-            },
-            [store](uint64_t size) {
-                std::lock_guard<std::mutex> lock(store->mutex);
-                store->bytes.resize(size);
-                ++store->resizes;
-            },
-            0);
-    };
-    auto store = std::make_shared<Store>();
-    auto storage = make_storage(store);
-    vsag::UserDefinedIOSet storages;
-    storages.Set("hgraph_precise", storage.reader, storage.writer);
-
-    constexpr int64_t dim = 16;
-    constexpr int64_t count = 256;
-    std::vector<int64_t> ids(count);
-    std::vector<float> vectors(count * dim);
-    std::mt19937 generator(424242);
-    std::uniform_real_distribution<float> distribution(-1.0F, 1.0F);
-    for (int64_t i = 0; i < count; ++i) {
-        ids[i] = 1000 + i;
-        for (int64_t j = 0; j < dim; ++j) {
-            vectors[i * dim + j] = distribution(generator);
-        }
-    }
-    auto base = vsag::Dataset::Make();
-    base->NumElements(count)
-        ->Dim(dim)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
-
-    const std::string external_param = R"({
-        "dtype":"float32","metric_type":"l2","dim":16,
-        "index_param":{"use_reorder":true,"build_by_base":false,
-        "base_quantization_type":"sq8","base_io_type":"block_memory_io",
-        "precise_quantization_type":"fp32","precise_io_type":"user_defined_io",
-        "precise_user_defined_io":"hgraph_precise","graph_io_type":"block_memory_io",
-        "graph_type":"odescent","max_degree":32,"ef_construction":100,
-        "build_thread_count":1,"graph_iter_turn":5}}
-    )";
-    auto external = vsag::Factory::CreateIndex("hgraph", external_param, storages);
-    REQUIRE(external.has_value());
-    REQUIRE(external.value()->Build(base).has_value());
-    REQUIRE(store->writes > 0);
-    REQUIRE(store->resizes > 0);
-    REQUIRE(store->reads > 0);
-    REQUIRE_FALSE(store->bytes.empty());
-
-    const std::string memory_param = R"({
-        "dtype":"float32","metric_type":"l2","dim":16,
-        "index_param":{"use_reorder":true,"build_by_base":false,
-        "base_quantization_type":"sq8","base_io_type":"block_memory_io",
-        "precise_quantization_type":"fp32","precise_io_type":"block_memory_io",
-        "graph_io_type":"block_memory_io","graph_type":"odescent","max_degree":32,
-        "ef_construction":100,"build_thread_count":1,"graph_iter_turn":5}}
-    )";
-    auto baseline = vsag::Factory::CreateIndex("hgraph", memory_param).value();
-    REQUIRE(baseline->Build(base).has_value());
-
-    std::vector<float> query_vector(dim);
-    for (int64_t j = 0; j < dim; ++j) {
-        query_vector[j] = vectors[37 * dim + j] + static_cast<float>(j + 1) * 0.0001F;
-    }
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(query_vector.data())->Owner(false);
-    const auto reads_before_search = store->reads;
-    auto actual = external.value()->KnnSearch(query, 10, R"({"hgraph":{"ef_search":200}})");
-    auto expected = baseline->KnnSearch(query, 10, R"({"hgraph":{"ef_search":200}})");
-    REQUIRE(actual.has_value());
-    REQUIRE(expected.has_value());
-    REQUIRE(store->reads > reads_before_search);
-    // Search results report their count through GetDim() in this codebase (see the
-    // GetDim() == topk assertions across tests/); GetNumElements() would be the query count.
-    REQUIRE(actual.value()->GetDim() == 10);
-    REQUIRE(expected.value()->GetDim() == 10);
-    for (int64_t i = 0; i < 10; ++i) {
-        REQUIRE(actual.value()->GetIds()[i] == expected.value()->GetIds()[i]);
-        REQUIRE(std::abs(actual.value()->GetDistances()[i] - expected.value()->GetDistances()[i]) <
-                0.0001F);
-    }
-
-    SECTION("ReaderSet restore preserves the independent writable pair") {
-        const auto source_bytes = store->bytes;
-        auto serialized = external.value()->Serialize();
-        REQUIRE(serialized.has_value());
-        auto restored_store = std::make_shared<Store>();
-        auto restored_storage = make_storage(restored_store);
-        vsag::UserDefinedIOSet restored_storages;
-        restored_storages.Set("hgraph_precise", restored_storage.reader, restored_storage.writer);
-        auto restored =
-            vsag::Factory::CreateIndex("hgraph", external_param, restored_storages).value();
-        REQUIRE(restored->CheckFeature(vsag::IndexFeature::SUPPORT_DESERIALIZE_READER_SET));
-        {
-            vsag::ReaderSet readers;
-            for (const auto& key : serialized.value().GetKeys()) {
-                readers.Set(key,
-                            std::make_shared<fixtures::TestReader>(serialized.value().Get(key)));
-            }
-            auto result = restored->Deserialize(readers);
-            REQUIRE(result.has_value());
-        }
-        REQUIRE(restored->GetNumElements() == count);
-        REQUIRE(restored_store->writes > 0);
-        REQUIRE(restored_store->bytes == source_bytes);
-        const auto reads_before = restored_store->reads;
-        auto restored_result = restored->KnnSearch(query, 10, R"({"hgraph":{"ef_search":200}})");
-        REQUIRE(restored_result.has_value());
-        REQUIRE(restored_store->reads > reads_before);
-        for (int64_t i = 0; i < 10; ++i) {
-            REQUIRE(restored_result.value()->GetIds()[i] == actual.value()->GetIds()[i]);
-            REQUIRE(std::abs(restored_result.value()->GetDistances()[i] -
-                             actual.value()->GetDistances()[i]) < 0.0001F);
-        }
-        auto appended = vsag::Dataset::Make();
-        int64_t appended_id = 9000;
-        appended->NumElements(1)
-            ->Dim(dim)
-            ->Ids(&appended_id)
-            ->Float32Vectors(query_vector.data())
-            ->Owner(false);
-        const auto writes_before = restored_store->writes;
-        REQUIRE(restored->Add(appended).has_value());
-        REQUIRE(restored_store->writes > writes_before);
-        REQUIRE(restored->GetNumElements() == count + 1);
-        REQUIRE(store->bytes == source_bytes);
-    }
-}
-
-TEST_CASE("HGraph user-defined IO rejects missing pair", "[ft][hgraph][user_defined_io]") {
-    const std::string param = R"({
-        "dtype":"float32","metric_type":"l2","dim":16,
-        "index_param":{"use_reorder":true,"base_quantization_type":"sq8",
-        "precise_quantization_type":"fp32","precise_io_type":"user_defined_io",
-        "precise_user_defined_io":"missing"}}
-    )";
-    vsag::UserDefinedIOSet storages;
-    REQUIRE_FALSE(vsag::Factory::CreateIndex("hgraph", param, storages).has_value());
-}
-
-TEST_CASE("HGraph user-defined IO lifecycle copies are guarded", "[ft][hgraph][user_defined_io]") {
-    struct Store {
-        std::mutex mutex;
-        std::vector<uint8_t> bytes;
-    };
-    auto store = std::make_shared<Store>();
-    auto storage = vsag::Factory::CreateUserDefinedIO(
-        [store](uint64_t offset, uint64_t len, void* destination) {
-            std::lock_guard<std::mutex> lock(store->mutex);
-            if (offset > store->bytes.size() or len > store->bytes.size() - offset) {
-                throw std::runtime_error("read out of bounds");
-            }
-            if (len > 0) {
-                std::memcpy(destination, store->bytes.data() + offset, len);
-            }
-        },
-        [store](uint64_t offset, uint64_t len, const void* source) {
-            std::lock_guard<std::mutex> lock(store->mutex);
-            if (offset + len > store->bytes.size()) {
-                store->bytes.resize(offset + len);
-            }
-            if (len > 0) {
-                std::memcpy(store->bytes.data() + offset, source, len);
-            }
-        },
-        [store](uint64_t size) {
-            std::lock_guard<std::mutex> lock(store->mutex);
-            store->bytes.resize(size);
-        },
-        0);
-    vsag::UserDefinedIOSet storages;
-    storages.Set("hgraph_precise", storage.reader, storage.writer);
-
-    constexpr int64_t dim = 16;
-    constexpr int64_t count = 128;
-    std::vector<int64_t> ids(count);
-    std::vector<float> vectors(count * dim);
-    std::mt19937 generator(97);
-    std::uniform_real_distribution<float> distribution(-1.0F, 1.0F);
-    for (int64_t i = 0; i < count; ++i) {
-        ids[i] = 1000 + i;
-        for (int64_t j = 0; j < dim; ++j) {
-            vectors[i * dim + j] = distribution(generator);
-        }
-    }
-    auto base = vsag::Dataset::Make();
-    base->NumElements(count)
-        ->Dim(dim)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
-
-    const std::string param = R"({
-        "dtype":"float32","metric_type":"l2","dim":16,
-        "index_param":{"use_reorder":true,"build_by_base":false,
-        "base_quantization_type":"sq8","base_io_type":"block_memory_io",
-        "precise_quantization_type":"fp32","precise_io_type":"user_defined_io",
-        "precise_user_defined_io":"hgraph_precise","graph_io_type":"block_memory_io",
-        "graph_type":"odescent","max_degree":32,"ef_construction":100,
-        "build_thread_count":1,"graph_iter_turn":5}}
-    )";
-    auto index = vsag::Factory::CreateIndex("hgraph", param, storages).value();
-    REQUIRE(index->Build(base).has_value());
-    const auto size_after_build = store->bytes.size();
-
-    // Clone / ExportModel would re-bind this storage pair into a second HGraph and
-    // resize or overwrite the shared backing bytes; both must stay unsupported.
-    REQUIRE_FALSE(index->CheckFeature(vsag::IndexFeature::SUPPORT_CLONE));
-    REQUIRE_FALSE(index->CheckFeature(vsag::IndexFeature::SUPPORT_EXPORT_MODEL));
-    auto cloned = index->Clone();
-    REQUIRE_FALSE(cloned.has_value());
-    REQUIRE(cloned.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
-    auto model = index->ExportModel();
-    REQUIRE_FALSE(model.has_value());
-    REQUIRE(model.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
-
-    // A memory-IO index with the same other parameters keeps lifecycle copies.
-    const std::string memory_param = R"({
-        "dtype":"float32","metric_type":"l2","dim":16,
-        "index_param":{"use_reorder":true,"build_by_base":false,
-        "base_quantization_type":"sq8","base_io_type":"block_memory_io",
-        "precise_quantization_type":"fp32","precise_io_type":"block_memory_io",
-        "graph_io_type":"block_memory_io","graph_type":"odescent","max_degree":32,
-        "ef_construction":100,"build_thread_count":1,"graph_iter_turn":5}}
-    )";
-    auto memory_index = vsag::Factory::CreateIndex("hgraph", memory_param).value();
-    REQUIRE(memory_index->Build(base).has_value());
-    REQUIRE(memory_index->CheckFeature(vsag::IndexFeature::SUPPORT_CLONE));
-    REQUIRE(memory_index->CheckFeature(vsag::IndexFeature::SUPPORT_EXPORT_MODEL));
-    REQUIRE(store->bytes.size() == size_after_build);
-}
-
-TEST_CASE("HGraph user-defined IO rejects invalid binding names", "[ft][hgraph][user_defined_io]") {
-    for (const auto* name : {"null", "42", "false", "[]", "{}", "\"\""}) {
-        const std::string param = std::string(R"({
-            "dtype":"float32","metric_type":"l2","dim":16,
-            "index_param":{"use_reorder":true,"base_quantization_type":"sq8",
-            "precise_quantization_type":"fp32","precise_io_type":"user_defined_io",
-            "precise_user_defined_io":)") +
-                                  name + "}}";
-        vsag::UserDefinedIOSet storages;
-        auto result = vsag::Factory::CreateIndex("hgraph", param, storages);
-        REQUIRE_FALSE(result.has_value());
-        const auto* expected = std::string(name) == "\"\""
-                                   ? "precise_user_defined_io must be non-empty"
-                                   : "precise_user_defined_io must be a string";
-        REQUIRE(result.error().message.find(expected) != std::string::npos);
     }
 }
 
@@ -2905,12 +2376,10 @@ TestHGraphTrainAndAddTest(const fixtures::HGraphTestIndexPtr& test_index,
         resource->test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                const HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                             resource->base_count};
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestTrainAndAdd(index, dataset, true);
                 HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
             });
@@ -2922,8 +2391,10 @@ HGRAPH_PR_DAILY_CASE("HGraph Train & Add Test", "[ft][build][hgraph]", TestHGrap
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                              "HGraph Search Empty Index",
                              "[ft][hgraph]") {
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
+    constexpr int64_t query_count = 2;
+    constexpr int64_t topk = 10;
+    constexpr float batch_range_radius = 10.0F;
+    constexpr int64_t batch_range_limit = 1;
     auto resource =
         HGraphTestIndex::GetResource(true, fixtures::budget::CurrentCaseIdentity(__FILE__));
     for (const auto& metric_type : resource->metric_types) {
@@ -2931,56 +2402,49 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
         auto ex_search_param = fmt::format(fixtures::search_param_tmp, 200, true);
         auto dim = resource->dims.front();
         auto& [base_quantization_str, recall] = all_test_cases[0];
-        vsag::Options::Instance().set_block_size_limit(size);
-        HGraphTestIndex::HGraphBuildParam build_param(metric_type, dim, base_quantization_str);
-        auto param = GenerateHGraphBuildParametersString(build_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, resource->base_count, metric_type);
+        const HGraphBuildBlockLimit block_size;
+        const HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                     resource->base_count};
+        auto index = input.Create(name);
+        auto dataset = input.MakeDataset();
         auto batch_query = vsag::Dataset::Make();
-        batch_query->NumElements(2)
+        batch_query->NumElements(query_count)
             ->Dim(dataset->query_->GetDim())
             ->Float32Vectors(dataset->query_->GetFloat32Vectors())
             ->Owner(false);
-        auto batch_result = index->KnnSearch(batch_query, 10, search_param);
-        REQUIRE(batch_result.has_value());
-        REQUIRE(batch_result.value()->GetNumElements() == batch_query->GetNumElements());
-        // Batch KNN preserves requested row width on an empty index; every
-        // slot is padding rather than dropping the two-query shape.
-        REQUIRE(batch_result.value()->GetDim() == 10);
-        for (int64_t i = 0; i < 20; ++i) {
-            REQUIRE(batch_result.value()->GetIds()[i] == -1);
-            REQUIRE(batch_result.value()->GetDistances()[i] ==
-                    std::numeric_limits<float>::infinity());
-        }
+        // Both an unbuilt and a fully deleted index must return rectangular padding.
+        const auto check_padding = [&](const vsag::IndexPtr& target) {
+            auto result = target->KnnSearch(batch_query, topk, search_param);
+            REQUIRE(result.has_value());
+            REQUIRE(result.value()->GetNumElements() == batch_query->GetNumElements());
+            REQUIRE(result.value()->GetDim() == topk);
+            for (int64_t i = 0; i < query_count * topk; ++i) {
+                REQUIRE(result.value()->GetIds()[i] == -1);
+                REQUIRE(result.value()->GetDistances()[i] ==
+                        std::numeric_limits<float>::infinity());
+            }
+        };
+        check_padding(index);
 
-        auto removed_index = TestFactory(name, param, true);
+        auto removed_index = input.Create(name);
         TestIndex::TestBuildIndex(removed_index, dataset, true);
         std::vector<int64_t> removed_ids(
             dataset->base_->GetIds(), dataset->base_->GetIds() + dataset->base_->GetNumElements());
         auto remove_result = removed_index->Remove(removed_ids, vsag::RemoveMode::MARK_REMOVE);
         REQUIRE(remove_result.has_value());
         REQUIRE(remove_result.value() == removed_ids.size());
-        auto removed_batch_result = removed_index->KnnSearch(batch_query, 10, search_param);
-        REQUIRE(removed_batch_result.has_value());
-        REQUIRE(removed_batch_result.value()->GetNumElements() == batch_query->GetNumElements());
-        // Batch KNN preserves requested row width on an empty index; every
-        // slot is padding rather than dropping the two-query shape.
-        REQUIRE(removed_batch_result.value()->GetDim() == 10);
-        for (int64_t i = 0; i < 20; ++i) {
-            REQUIRE(removed_batch_result.value()->GetIds()[i] == -1);
-            REQUIRE(removed_batch_result.value()->GetDistances()[i] ==
-                    std::numeric_limits<float>::infinity());
-        }
+        check_padding(removed_index);
 
         vsag::SearchRequest batch_range_request;
         batch_range_request.mode_ = vsag::SearchMode::RANGE_SEARCH;
         batch_range_request.query_ = batch_query;
-        batch_range_request.radius_ = 10.0F;
-        batch_range_request.limited_size_ = 1;
+        batch_range_request.radius_ = batch_range_radius;
+        batch_range_request.limited_size_ = batch_range_limit;
         batch_range_request.params_str_ = search_param;
         auto batch_range_result = index->SearchWithRequest(batch_range_request);
         REQUIRE_FALSE(batch_range_result.has_value());
-        auto direct_batch_range_result = index->RangeSearch(batch_query, 10.0F, search_param, 1);
+        auto direct_batch_range_result =
+            index->RangeSearch(batch_query, batch_range_radius, search_param, batch_range_limit);
         REQUIRE_FALSE(direct_batch_range_result.has_value());
         TestGetMinAndMaxId(index, dataset, false);
         TestKnnSearch(index, dataset, search_param, recall, false);
@@ -2995,23 +2459,21 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
         TestMultiQueryBatchCalcDistanceById(index, dataset, 2e-6, false, false, true);
         TestKnnSearchExFilter(index, dataset, ex_search_param, recall, false);
         TestKnnSearchIter(index, dataset, ex_search_param, recall, false, true);
-        // with ex info empty index
-        build_param.extra_info_size = 256;
-        auto ex_param = GenerateHGraphBuildParametersString(build_param);
-        auto ex_index = TestFactory(name, param, true);
-        auto ex_dataset = pool.GetDatasetAndCreate(
-            dim, resource->base_count, metric_type, false, 0.8, build_param.extra_info_size);
+        auto extra_info_input = input;
+        extra_info_input.build.extra_info_size = 256;
+        auto ex_index = extra_info_input.Create(name);
+        REQUIRE(ex_index->CheckFeature(vsag::IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID));
+        auto ex_dataset = extra_info_input.MakeDataset();
         TestKnnSearchExFilter(ex_index, ex_dataset, ex_search_param, recall, false);
         TestKnnSearchIter(ex_index, ex_dataset, ex_search_param, recall, false, true);
-        auto index2 = TestIndex::TestFactory(name, param, true);
+        auto index2 = input.Create(name);
         TestIndex::TestSerializeFile(index, index2, dataset, search_param, true);
-        index2 = TestIndex::TestFactory(name, param, true);
+        index2 = input.Create(name);
         TestIndex::TestSerializeBinarySet(index, index2, dataset, search_param, true);
-        index2 = TestIndex::TestFactory(name, param, true);
+        index2 = input.Create(name);
         TestIndex::TestSerializeReaderSet(index, index2, dataset, search_param, name, true);
-        index2 = TestIndex::TestFactory(name, param, true);
+        index2 = input.Create(name);
         TestIndex::TestSerializeWriteFunc(index, index2, dataset, search_param, true);
-        vsag::Options::Instance().set_block_size_limit(origin_size);
     }
 }
 
@@ -3026,15 +2488,11 @@ TestHGraphBuild(const fixtures::HGraphTestIndexPtr& test_index,
         resource->test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
-
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
                 TestIndex::TestExportIDs(index, dataset);
                 HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
@@ -3054,14 +2512,13 @@ TEST_CASE("HGraph PiPNN reuses core HGraph build checks", "[ft][build][hgraph][p
     const auto metric_type = GENERATE(std::string("l2"), std::string("ip"), std::string("cosine"));
     CAPTURE(quantization, graph_storage, metric_type);
 
-    HGraphTestIndex::HGraphBuildParam build_param(metric_type, dim, quantization);
-    build_param.graph_type = "pipnn";
-    build_param.graph_storage = graph_storage;
-    build_param.thread_count = 4;
-    build_param.store_raw_vector = true;
-    const auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim, count, metric_type);
+    HGraphBuildInput input{{metric_type, dim, quantization}, count};
+    input.build.graph_type = "pipnn";
+    input.build.graph_storage = graph_storage;
+    input.build.thread_count = 4;
+    input.build.store_raw_vector = true;
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = input.MakeDataset();
     const auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
 
     TestIndex::TestBuildIndex(index, dataset, true);
@@ -3069,21 +2526,34 @@ TEST_CASE("HGraph PiPNN reuses core HGraph build checks", "[ft][build][hgraph][p
     const float recall = quantization == "fp32" ? 0.99F : quantization == "sq8" ? 0.95F : 0.3F;
     TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
 
-    auto restored = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
+    auto restored = input.Create(HGraphTestIndex::name);
     TestIndex::TestSerializeBinarySet(index, restored, dataset, search_param, true);
+}
+
+TEST_CASE("HGraph builds and searches dense configurations", "[ft][hgraph][pr][build_search]") {
+    using namespace fixtures;
+    const auto quantization = GENERATE(std::string("fp32"), std::string("sq8"));
+    constexpr uint64_t dim = 64;
+    HGraphTestIndex::HGraphBuildParam build_param("l2", dim, quantization);
+    TestBuildAndSearch({HGraphTestIndex::name,
+                        HGraphTestIndex::GenerateHGraphBuildParametersString(build_param),
+                        fmt::format(fixtures::search_param_tmp, 200, false),
+                        dim,
+                        500,
+                        "l2",
+                        0.95F});
 }
 
 TEST_CASE("HGraph PiPNN supports remove after build", "[ft][hgraph][remove][pipnn][pr]") {
     using namespace fixtures;
     constexpr int64_t dim = 128;
     constexpr uint64_t count = 200;
-    HGraphTestIndex::HGraphBuildParam build_param("l2", dim, "fp32");
-    build_param.graph_type = "pipnn";
-    build_param.support_remove = true;
-    build_param.thread_count = 4;
-    const auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim, count, "l2");
+    HGraphBuildInput input{{"l2", dim, "fp32"}, count};
+    input.build.graph_type = "pipnn";
+    input.build.support_remove = true;
+    input.build.thread_count = 4;
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = input.MakeDataset();
     REQUIRE(index->Build(dataset->base_).has_value());
     const auto removed_label = dataset->base_->GetIds()[0];
     auto remove_result = index->Remove(removed_label, vsag::RemoveMode::MARK_REMOVE);
@@ -3102,17 +2572,18 @@ TEST_CASE("HGraph PiPNN preserves duplicate-vector search quality",
         std::string("fp32"), std::string("sq8"), std::string("rabitq,sq8,block_memory_io,32,1"));
     CAPTURE(graph_storage, quantization);
 
-    HGraphTestIndex::HGraphBuildParam build_param("l2", dim, quantization);
-    build_param.graph_type = "pipnn";
-    build_param.graph_storage = graph_storage;
-    build_param.support_duplicate = true;
-    build_param.thread_count = 4;
-    const auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDuplicateDataset(dim, count, "l2");
+    HGraphBuildInput input{{"l2", dim, quantization}, count};
+    input.build.graph_type = "pipnn";
+    input.build.graph_storage = graph_storage;
+    input.build.support_duplicate = true;
+    input.build.thread_count = 4;
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = HGraphTestIndex::pool.GetDuplicateDataset(
+        input.build.dim, input.base_count, input.build.metric_type);
     const auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
 
     TestIndex::TestBuildDuplicateIndex(index, dataset, "prefix", true);
+    constexpr int64_t duplicate_topk = 10;
     auto duplicate_query = vsag::Dataset::Make();
     duplicate_query->NumElements(1)
         ->Dim(dim)
@@ -3122,9 +2593,10 @@ TEST_CASE("HGraph PiPNN preserves duplicate-vector search quality",
         const auto duplicate_search_param =
             fmt::format(R"({{"hgraph":{{"ef_search":200,"parallel_search_thread_count":{}}}}})",
                         search_thread_count);
-        auto duplicate_result = index->KnnSearch(duplicate_query, 10, duplicate_search_param);
+        auto duplicate_result =
+            index->KnnSearch(duplicate_query, duplicate_topk, duplicate_search_param);
         REQUIRE(duplicate_result.has_value());
-        REQUIRE(duplicate_result.value()->GetDim() == 10);
+        REQUIRE(duplicate_result.value()->GetDim() == duplicate_topk);
         const auto duplicate_distance = duplicate_result.value()->GetDistances()[0];
         for (int64_t i = 0; i < duplicate_result.value()->GetDim(); ++i) {
             REQUIRE(std::abs(duplicate_result.value()->GetDistances()[i] - duplicate_distance) <=
@@ -3133,7 +2605,7 @@ TEST_CASE("HGraph PiPNN preserves duplicate-vector search quality",
     }
     const float recall = quantization == "fp32" ? 0.99F : quantization == "sq8" ? 0.95F : 0.3F;
     TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
-    auto restored = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
+    auto restored = input.Create(HGraphTestIndex::name);
     TestIndex::TestSerializeBinarySet(index, restored, dataset, search_param, true);
 }
 
@@ -3151,15 +2623,13 @@ TestHGraphWithAttr(const fixtures::HGraphTestIndexPtr& test_index,
         tmp_test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = resource->graph_type;
-                build_param.use_attr_filter = true;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = resource->graph_type;
+                input.build.use_attr_filter = true;
 
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
 
                 if (not index->CheckFeature(vsag::SUPPORT_BUILD)) {
                     return;
@@ -3167,7 +2637,7 @@ TestHGraphWithAttr(const fixtures::HGraphTestIndexPtr& test_index,
                 auto build_result = index->Build(dataset->base_);
                 REQUIRE(build_result.has_value());
                 TestIndex::TestWithAttr(index, dataset, search_param, false);
-                auto index2 = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
+                auto index2 = input.Create(HGraphTestIndex::name);
 
                 REQUIRE_NOTHROW(test_serializion_file(*index, *index2, "serialize_hgraph"));
                 TestIndex::TestWithAttr(index2, dataset, search_param, true);
@@ -3182,10 +2652,9 @@ HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph With Attr",
 TEST_CASE("HGraph CalcDistancesById default topk returns shaped result", "[ft][hgraph][pr]") {
     using namespace fixtures;
 
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
+    const HGraphBuildInput input{{"l2", 16, "fp32"}, 256};
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
 
     const auto count = dataset->top_k;
@@ -3266,288 +2735,12 @@ TEST_CASE("HGraph UpdateVector skips mark-removed neighbors",
     REQUIRE(accepted_id != -1);
 }
 
-TEST_CASE("(PR) HGraph SearchWithRequest Reasoning", "[ft][hgraph][pr]") {
-    using namespace fixtures;
-
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = fmt::format(fixtures::search_param_tmp, 32, false);
-    req.query_ = query;
-    req.expected_labels_ = {dataset->base_->GetIds()[0]};
-
-    auto result = index->SearchWithRequest(req);
-    REQUIRE(result.has_value());
-    REQUIRE_FALSE(result.value()->GetReasoning().empty());
-    REQUIRE(result.value()->GetReasoning().find("missed_targets") != std::string::npos);
-    auto statistics = vsag::JsonType::Parse(result.value()->GetStatistics());
-    REQUIRE(statistics["distance_evaluations_by_phase"]["routing"].GetUint64() > 0);
-    REQUIRE(statistics["distance_evaluations_by_phase"]["approximate"].GetUint64() > 0);
-    REQUIRE(statistics["distance_evaluations"].GetUint64() ==
-            statistics["distance_evaluations_by_phase"]["routing"].GetUint64() +
-                statistics["distance_evaluations_by_phase"]["approximate"].GetUint64() +
-                statistics["distance_evaluations_by_phase"]["rerank"].GetUint64());
-
-    vsag::IteratorContext* iter_ctx = nullptr;
-    auto iterator_result = index->KnnSearch(
-        query, 5, req.params_str_, std::make_shared<RejectAllFilter>(), iter_ctx, false);
-    REQUIRE(iterator_result.has_value());
-    REQUIRE(iterator_result.value()->GetDim() == 0);
-    auto iterator_statistics = vsag::JsonType::Parse(iterator_result.value()->GetStatistics());
-    REQUIRE(iterator_statistics["distance_evaluations"].GetUint64() > 0);
-    REQUIRE(iterator_statistics["distance_evaluations"].GetUint64() ==
-            iterator_statistics["distance_evaluations_by_phase"]["routing"].GetUint64() +
-                iterator_statistics["distance_evaluations_by_phase"]["approximate"].GetUint64() +
-                iterator_statistics["distance_evaluations_by_phase"]["rerank"].GetUint64());
-    REQUIRE(iterator_statistics["complete"].GetBool());
-    delete iter_ctx;
-
-    req.enable_filter_ = true;
-    req.filter_ = std::make_shared<RejectAllFilter>();
-
-    auto empty_result = index->SearchWithRequest(req);
-    REQUIRE(empty_result.has_value());
-    REQUIRE(empty_result.value()->GetDim() == 0);
-    REQUIRE_FALSE(empty_result.value()->GetReasoning().empty());
-    REQUIRE(empty_result.value()->GetReasoning().find("missed_targets") != std::string::npos);
-    REQUIRE(empty_result.value()->GetReasoning().find("diagnosis") != std::string::npos);
-}
-
-TEST_CASE("(PR) HGraph Reasoning Found Verification", "[ft][hgraph][reasoning][pr]") {
-    using namespace fixtures;
-
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 10;
-    req.params_str_ = fmt::format(fixtures::search_param_tmp, 200, false);
-    req.query_ = query;
-
-    auto baseline = index->SearchWithRequest(req);
-    REQUIRE(baseline.has_value());
-    REQUIRE(baseline.value()->GetDim() > 0);
-
-    auto* ids = baseline.value()->GetIds();
-    int64_t found_label = ids[0];
-
-    req.expected_labels_ = {found_label};
-    auto result = index->SearchWithRequest(req);
-    REQUIRE(result.has_value());
-    REQUIRE_FALSE(result.value()->GetReasoning().empty());
-
-    auto reasoning = result.value()->GetReasoning();
-    REQUIRE(reasoning.find("1/1") != std::string::npos);
-    REQUIRE(reasoning.find("0 missed") != std::string::npos);
-}
-
-TEST_CASE("(PR) HGraph Reasoning Multiple Labels Mixed", "[ft][hgraph][reasoning][pr]") {
-    using namespace fixtures;
-
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = fmt::format(fixtures::search_param_tmp, 200, false);
-    req.query_ = query;
-
-    auto baseline = index->SearchWithRequest(req);
-    REQUIRE(baseline.has_value());
-    REQUIRE(baseline.value()->GetDim() > 0);
-
-    auto* ids = baseline.value()->GetIds();
-    int64_t found_label = ids[0];
-    int64_t unlikely_label = dataset->base_->GetNumElements() + 99999;
-
-    req.expected_labels_ = {found_label, unlikely_label};
-    auto result = index->SearchWithRequest(req);
-    REQUIRE(result.has_value());
-    REQUIRE_FALSE(result.value()->GetReasoning().empty());
-
-    auto reasoning = result.value()->GetReasoning();
-    REQUIRE(reasoning.find("expected_analysis") != std::string::npos);
-}
-
-TEST_CASE("(PR) HGraph Reasoning Does Not Affect Results", "[ft][hgraph][reasoning][pr]") {
-    using namespace fixtures;
-
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req_without;
-    req_without.topk_ = 10;
-    req_without.params_str_ = fmt::format(fixtures::search_param_tmp, 200, false);
-    req_without.query_ = query;
-
-    auto result_without = index->SearchWithRequest(req_without);
-    REQUIRE(result_without.has_value());
-    REQUIRE(result_without.value()->GetDim() > 0);
-
-    vsag::SearchRequest req_with;
-    req_with.topk_ = 10;
-    req_with.params_str_ = fmt::format(fixtures::search_param_tmp, 200, false);
-    req_with.query_ = query;
-    req_with.expected_labels_ = {result_without.value()->GetIds()[0]};
-
-    auto result_with = index->SearchWithRequest(req_with);
-    REQUIRE(result_with.has_value());
-    REQUIRE(result_with.value()->GetDim() == result_without.value()->GetDim());
-
-    auto dim_without = result_without.value()->GetDim();
-    for (int64_t i = 0; i < dim_without; ++i) {
-        REQUIRE(result_with.value()->GetIds()[i] == result_without.value()->GetIds()[i]);
-        REQUIRE(result_with.value()->GetDistances()[i] ==
-                result_without.value()->GetDistances()[i]);
-    }
-}
-
-TEST_CASE("(PR) HGraph Reasoning Empty Expected Labels", "[ft][hgraph][reasoning][pr]") {
-    using namespace fixtures;
-
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = fmt::format(fixtures::search_param_tmp, 32, false);
-    req.query_ = query;
-    req.expected_labels_ = {};
-
-    auto result = index->SearchWithRequest(req);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() > 0);
-    REQUIRE(result.value()->GetReasoning().find("expected_analysis") == std::string::npos);
-}
-
-TEST_CASE("(PR) HGraph Reasoning Zero Overhead When Disabled", "[ft][hgraph][reasoning][pr]") {
-    using namespace fixtures;
-
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 64, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(64, 1000, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    constexpr uint64_t warmup_rounds = 20;
-    constexpr uint64_t measure_rounds = 20;
-    constexpr uint64_t measure_samples = 7;
-    // CI runs this test beside six other functional-test processes. Alternating the order and
-    // taking the median prevents one scheduler interruption from looking like request overhead.
-
-    std::string search_params = fmt::format(fixtures::search_param_tmp, 100, false);
-
-    vsag::SearchRequest req_no_reasoning;
-    req_no_reasoning.topk_ = 10;
-    req_no_reasoning.params_str_ = search_params;
-    req_no_reasoning.query_ = query;
-    req_no_reasoning.expected_labels_ = {};
-
-    for (uint64_t i = 0; i < warmup_rounds; ++i) {
-        REQUIRE(index->KnnSearch(query, 10, search_params, vsag::BitsetPtr(nullptr)).has_value());
-        REQUIRE(index->SearchWithRequest(req_no_reasoning).has_value());
-    }
-
-    auto measure = [&](const auto& search) {
-        auto start = std::chrono::steady_clock::now();
-        for (uint64_t i = 0; i < measure_rounds; ++i) {
-            auto result = search();
-            REQUIRE(result.has_value());
-        }
-        return std::chrono::steady_clock::now() - start;
-    };
-    auto baseline_search = [&] {
-        return index->KnnSearch(query, 10, search_params, vsag::BitsetPtr(nullptr));
-    };
-    auto no_reasoning_search = [&] { return index->SearchWithRequest(req_no_reasoning); };
-
-    std::vector<double> ratios;
-    ratios.reserve(measure_samples);
-    for (uint64_t sample = 0; sample < measure_samples; ++sample) {
-        std::chrono::steady_clock::duration baseline_duration;
-        std::chrono::steady_clock::duration no_reasoning_duration;
-        if (sample % 2 == 0) {
-            baseline_duration = measure(baseline_search);
-            no_reasoning_duration = measure(no_reasoning_search);
-        } else {
-            no_reasoning_duration = measure(no_reasoning_search);
-            baseline_duration = measure(baseline_search);
-        }
-        ratios.push_back(static_cast<double>(no_reasoning_duration.count()) /
-                         static_cast<double>(std::max(baseline_duration.count(),
-                                                      decltype(baseline_duration.count()){1})));
-    }
-
-    std::sort(ratios.begin(), ratios.end());
-    REQUIRE(ratios[measure_samples / 2] < 1.5);
-}
-
 TEST_CASE("(PR) HGraph Custom Batch Distance", "[ft][hgraph][custom_distance][pr]") {
     using namespace fixtures;
 
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
+    const HGraphBuildInput input{{"l2", 16, "fp32"}, 256};
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
 
     uint64_t max_batch_size = 0;
@@ -3576,36 +2769,41 @@ TEST_CASE("(PR) HGraph Custom Batch Distance", "[ft][hgraph][custom_distance][pr
                 static_cast<float>(result.value()->GetIds()[i]));
     }
 
-    request.distance_batch_size_ = 0;
-    auto invalid_batch_size = index->SearchWithRequest(request);
+    auto invalid_batch_request = request;
+    invalid_batch_request.distance_batch_size_ = 0;
+    auto invalid_batch_size = index->SearchWithRequest(invalid_batch_request);
     REQUIRE_FALSE(invalid_batch_size.has_value());
     REQUIRE(invalid_batch_size.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.distance_batch_size_ = 1;
-    request.distance_batch_func_ = [](const int64_t*, uint64_t, float* distances) {
+    auto non_finite_request = request;
+    non_finite_request.distance_batch_size_ = 1;
+    non_finite_request.distance_batch_func_ = [](const int64_t*, uint64_t, float* distances) {
         distances[0] = std::numeric_limits<float>::quiet_NaN();
     };
-    auto non_finite_score = index->SearchWithRequest(request);
+    auto non_finite_score = index->SearchWithRequest(non_finite_request);
     REQUIRE_FALSE(non_finite_score.has_value());
     REQUIRE(non_finite_score.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.distance_batch_func_ = [](const int64_t*, uint64_t count, float* distances) {
+    auto validation_request = request;
+    validation_request.distance_batch_size_ = 1;
+    validation_request.distance_batch_func_ = [](const int64_t*, uint64_t count, float* distances) {
         std::fill(distances, distances + count, 0.0F);
     };
-    request.mode_ = vsag::SearchMode::RANGE_SEARCH;
-    auto unsupported_range = index->SearchWithRequest(request);
+    auto range_request = validation_request;
+    range_request.mode_ = vsag::SearchMode::RANGE_SEARCH;
+    auto unsupported_range = index->SearchWithRequest(range_request);
     REQUIRE_FALSE(unsupported_range.has_value());
     REQUIRE(unsupported_range.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.mode_ = vsag::SearchMode::KNN_SEARCH;
-    request.topk_ = 5;
-    request.params_str_ = R"({"hgraph":{"ef_search":256,"parallelism":2}})";
-    auto unsupported_parallel = index->SearchWithRequest(request);
+    auto parallel_request = validation_request;
+    parallel_request.params_str_ = R"({"hgraph":{"ef_search":256,"parallelism":2}})";
+    auto unsupported_parallel = index->SearchWithRequest(parallel_request);
     REQUIRE_FALSE(unsupported_parallel.has_value());
     REQUIRE(unsupported_parallel.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.params_str_ = R"({"hgraph":{"ef_search":256,"brute_force_threshold":0.1}})";
-    auto unsupported_brute_force = index->SearchWithRequest(request);
+    auto brute_force_request = validation_request;
+    brute_force_request.params_str_ = R"({"hgraph":{"ef_search":256,"brute_force_threshold":0.1}})";
+    auto unsupported_brute_force = index->SearchWithRequest(brute_force_request);
     REQUIRE_FALSE(unsupported_brute_force.has_value());
     REQUIRE(unsupported_brute_force.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 }
@@ -3620,15 +2818,13 @@ TestHGraphGetRawVector(const fixtures::HGraphTestIndexPtr& test_index,
         resource->test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = resource->graph_type;
-                build_param.store_raw_vector = true;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = resource->graph_type;
+                input.build.store_raw_vector = true;
 
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
 
                 TestIndex::TestBuildIndex(index, dataset, true);
                 HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
@@ -3644,8 +2840,6 @@ static void
 TestHGraphTune(const fixtures::HGraphTestIndexPtr& test_index,
                const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     const auto& test_cases = resource->tune_cases;
 
     bool is_tested_disable_future_tuning = false;
@@ -3670,42 +2864,32 @@ TestHGraphTune(const fixtures::HGraphTestIndexPtr& test_index,
                     continue;  // Skip invalid RaBitQ configurations
                 }
 
-                // Set block size limit for current test iteration
-                vsag::Options::Instance().set_block_size_limit(size);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput source{{metric_type, dim, base_quantization_str1},
+                                        resource->base_count};
+                source.build.graph_type = resource->graph_type;
+                source.build.store_raw_vector = true;
+                auto target = source;
+                target.build.quantization_str = base_quantization_str2;
+                const auto target_params =
+                    HGraphTestIndex::GenerateHGraphBuildParametersString(target.build);
 
-                // Generate index parameters with attribute support enabled
-                HGraphTestIndex::HGraphBuildParam build_param1(
-                    metric_type, dim, base_quantization_str1);
-                build_param1.graph_type = resource->graph_type;
-                build_param1.store_raw_vector = true;
-                auto param1 = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param1);
-
-                // Generate alter index param
-                HGraphTestIndex::HGraphBuildParam build_param2(
-                    metric_type, dim, base_quantization_str2);
-                build_param2.graph_type = resource->graph_type;
-                build_param2.store_raw_vector = true;
-                auto param2 = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param2);
-
-                // Create index and dataset
-                auto index1 = TestIndex::TestFactory(
-                    test_index->name, param1, true);  // non-empty, used for test tune
-                auto index2 = TestIndex::TestFactory(
-                    test_index->name, param2, true);  // empty, used for test serialize and general
-
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim,
-                                                                         resource->base_count,
-                                                                         metric_type,
-                                                                         false,
-                                                                         0.8,
-                                                                         0,
-                                                                         16,
-                                                                         "dense",
-                                                                         resource->query_count);
+                auto index1 = source.Create(test_index->name);
+                auto index2 = target.Create(test_index->name);
+                auto dataset =
+                    HGraphTestIndex::pool.GetDatasetAndCreate(source.build.dim,
+                                                              source.base_count,
+                                                              source.build.metric_type,
+                                                              /*with_path=*/false,
+                                                              /*valid_ratio=*/0.8,
+                                                              source.build.extra_info_size,
+                                                              /*id_shift=*/16,
+                                                              "dense",
+                                                              resource->query_count);
                 TestIndex::TestBuildIndex(index1, dataset, true);
 
                 if (not is_tested_disable_future_tuning) {
-                    auto index3 = TestIndex::TestFactory(test_index->name, param1, true);
+                    auto index3 = source.Create(test_index->name);
                     if (resource->sample) {
                         TestIndex::TestBuildIndex(index3, dataset, true);
                     } else {
@@ -3719,18 +2903,18 @@ TestHGraphTune(const fixtures::HGraphTestIndexPtr& test_index,
                         TestIndex::TestKnnSearch(index3, dataset, search_param, 0.7, true);
                     }
                     // set disable_future_tuning
-                    auto set_result = index3->Tune(param2, true);
+                    auto set_result = index3->Tune(target_params, true);
                     REQUIRE(set_result.has_value());
                     REQUIRE(set_result.value());
 
-                    set_result = index3->Tune(param2, false);
+                    set_result = index3->Tune(target_params, false);
                     REQUIRE(set_result.has_value());
                     REQUIRE_FALSE(set_result.value());
                     is_tested_disable_future_tuning = true;
                 }
 
                 // set index param
-                auto set_result = index1->Tune(param2);
+                auto set_result = index1->Tune(target_params);
                 REQUIRE(set_result.has_value());
                 REQUIRE(set_result.value());
 
@@ -3746,9 +2930,6 @@ TestHGraphTune(const fixtures::HGraphTestIndexPtr& test_index,
                     HGraphTestIndex::TestGeneral(index1, dataset, search_param, 0.7);
                     HGraphTestIndex::TestGeneral(index2, dataset, search_param, 0.7);
                 }
-
-                // Restore original block size limit
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -3869,51 +3050,37 @@ TEST_CASE("HGraph Tune uses available codes", "[ft][search][hgraph][tune_codes]"
 
 TEST_CASE("(PR) HGraph Tune with ignore_reorder", "[ft][search][hgraph][pipnn][pr]") {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    vsag::Options::Instance().set_block_size_limit(size);
-
-    int64_t dim = 128;
-    auto metric_type = "l2";
+    const HGraphBuildBlockLimit block_size;
+    constexpr int64_t dim = 128;
+    constexpr uint64_t base_count = 200;
+    constexpr auto metric = "l2";
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
+    CAPTURE(graph_type);
 
-    std::string param1 = fmt::format(R"({{
-        "dtype": "float32",
-        "metric_type": "{}",
-        "dim": {},
-        "index_param": {{
-            "base_quantization_type": "fp32",
-            "max_degree": 32,
-            "ef_construction": 100,
-            "build_thread_count": 0,
-            "store_raw_vector": true
-        }}
-    }})",
-                                     metric_type,
-                                     dim);
-
-    param1 = WithHGraphGraphType(param1, graph_type);
-    auto index = TestIndex::TestFactory("hgraph", param1, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim, 200, metric_type);
+    const nlohmann::json common = {
+        {"dtype", "float32"},
+        {"metric_type", metric},
+        {"dim", dim},
+        {"index_param",
+         {{"base_quantization_type", "fp32"},
+          {"max_degree", 32},
+          {"ef_construction", 100},
+          {"build_thread_count", 0}}},
+    };
+    auto source = common;
+    source["index_param"]["store_raw_vector"] = true;
+    auto index =
+        TestIndex::TestFactory("hgraph", WithHGraphGraphType(source.dump(), graph_type), true);
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
 
-    std::string param2 = fmt::format(R"({{
-        "dtype": "float32",
-        "metric_type": "{}",
-        "dim": {},
-        "index_param": {{
-            "use_reorder": true,
-            "ignore_reorder": true,
-            "base_quantization_type": "fp32",
-            "precise_quantization_type": "fp32",
-            "precise_io_type": "block_memory_io",
-            "max_degree": 32,
-            "ef_construction": 100,
-            "build_thread_count": 0
-        }}
-    }})",
-                                     metric_type,
-                                     dim);
+    auto target = common;
+    auto& reorder = target["index_param"];
+    reorder["use_reorder"] = true;
+    reorder["ignore_reorder"] = true;
+    reorder["precise_quantization_type"] = "fp32";
+    reorder["precise_io_type"] = "block_memory_io";
+    const auto param2 = target.dump();
 
     auto tune_result = index->Tune(param2, true);
     REQUIRE(tune_result.has_value());
@@ -3934,16 +3101,12 @@ TEST_CASE("(PR) HGraph Tune with ignore_reorder", "[ft][search][hgraph][pipnn][p
     auto search_result = index->KnnSearch(query_dataset, 5, search_param_obj);
     REQUIRE(search_result.has_value());
     REQUIRE(search_result.value()->GetDim() > 0);
-
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 static void
 TestHGraphODescentBuild(const fixtures::HGraphTestIndexPtr& test_index,
                         const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
 
     for (auto metric_type : resource->metric_types) {
@@ -3964,25 +3127,14 @@ TestHGraphODescentBuild(const fixtures::HGraphTestIndexPtr& test_index,
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
 
-                // Set block size limit for current test iteration
-                vsag::Options::Instance().set_block_size_limit(size);
-
-                // Generate index parameters with attribute support enabled
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = "odescent";
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                // Create index and dataset
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
-
-                // Execute build test
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = "odescent";
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
                 HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
-
-                // Restore original block size limit
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -4000,13 +3152,11 @@ TestHGraphMarkRemove(const fixtures::HGraphTestIndexPtr& test_index,
         resource->test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.support_remove = true;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.support_remove = true;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestMarkRemoveIndex(index, dataset, search_param, true);
                 HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
             });
@@ -4026,14 +3176,12 @@ TestHGraphCompressedBuild(const fixtures::HGraphTestIndexPtr& test_index,
         resource->test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = resource->graph_type;
-                build_param.graph_storage = "compressed";
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = resource->graph_type;
+                input.build.graph_storage = "compressed";
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
                 HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
             });
@@ -4048,8 +3196,6 @@ static void
 TestHGraphMerge(const fixtures::HGraphTestIndexPtr& test_index,
                 const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
 
     for (auto metric_type : resource->metric_types) {
@@ -4065,18 +3211,17 @@ TestHGraphMerge(const fixtures::HGraphTestIndexPtr& test_index,
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto model = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                auto model = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
+                constexpr uint64_t partition_count = 5;
                 auto ret = model->Train(dataset->base_);
                 REQUIRE(ret.has_value() == true);
-                auto merge_index = TestIndex::TestMergeIndexWithSameModel(model, dataset, 5, true);
+                auto merge_index =
+                    TestIndex::TestMergeIndexWithSameModel(model, dataset, partition_count, true);
                 HGraphTestIndex::TestGeneral(merge_index, dataset, search_param, recall);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -4088,38 +3233,22 @@ static void
 TestHGraphAdd(const fixtures::HGraphTestIndexPtr& test_index,
               const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-
-    for (auto metric_type : resource->metric_types) {
-        for (auto raw_dim : resource->dims) {
-            for (auto& [base_quantization_str, recall] : resource->test_cases) {
-                auto dim = raw_dim;
-                INFO(fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, recall: {}",
-                                 metric_type,
-                                 dim,
-                                 base_quantization_str,
-                                 recall));
-                if (HGraphTestIndex::IsRaBitQ(base_quantization_str) &&
-                    dim < fixtures::RABITQ_MIN_RACALL_DIM) {
-                    dim = fixtures::RABITQ_MIN_RACALL_DIM;
-                }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+    const auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
+    ForEachHGraphCase(
+        resource,
+        resource->test_cases,
+        [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
+            RunWithGeneratedBlockSizeLimit([&] {
+                const HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                             resource->base_count};
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestAddIndex(index, dataset, true);
                 if (index->CheckFeature(vsag::SUPPORT_ADD_FROM_EMPTY)) {
                     HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
                 }
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
-        }
-    }
+            });
+        });
 }
 
 HGRAPH_PR_DAILY_CASE("HGraph Add", "[ft][build][hgraph]", TestHGraphAdd)
@@ -4128,8 +3257,7 @@ static void
 TestHGraphNonstandardID(const fixtures::HGraphTestIndexPtr& test_index,
                         const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
+    constexpr int64_t label_shift = 48;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
 
     for (auto metric_type : resource->metric_types) {
@@ -4145,18 +3273,29 @@ TestHGraphNonstandardID(const fixtures::HGraphTestIndexPtr& test_index,
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type, false, 0.8, 0, 48);
-                TestIndex::TestAddIndex(index, dataset, true);
+                const HGraphBuildBlockLimit block_size;
+                const HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                             resource->base_count};
+                auto index = input.Create(test_index->name);
+                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(input.build.dim,
+                                                                         input.base_count,
+                                                                         input.build.metric_type,
+                                                                         /*with_path=*/false,
+                                                                         /*valid_ratio=*/0.8,
+                                                                         /*extra_info_size=*/0,
+                                                                         label_shift);
                 if (index->CheckFeature(vsag::SUPPORT_ADD_FROM_EMPTY)) {
+                    TestIndex::TestAddIndex(index, dataset, true);
                     HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
+                } else {
+                    REQUIRE(index->CheckFeature(vsag::SUPPORT_BUILD));
+                    TestIndex::TestBuildIndex(index, dataset, true);
                 }
-                vsag::Options::Instance().set_block_size_limit(origin_size);
+                // The test must store a label that cannot fit in a 32-bit ID.
+                REQUIRE(dataset->base_->GetNumElements() > 1);
+                const auto high_label = dataset->base_->GetIds()[1];
+                REQUIRE(high_label == (int64_t{1} << label_shift));
+                REQUIRE(index->CheckIdExist(high_label));
             }
         }
     }
@@ -4228,8 +3367,6 @@ RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                          bool run_full_search_checks,
                          bool run_serialize_check) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
     for (const auto* duplicate_pos : {"prefix", "suffix", "middle"}) {
         for (auto metric_type : resource->metric_types) {
@@ -4251,16 +3388,15 @@ RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                         dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                         dim = fixtures::RABITQ_MIN_RACALL_DIM;
                     }
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    HGraphTestIndex::HGraphBuildParam build_param(
-                        metric_type, dim, base_quantization_str);
-                    build_param.graph_type = resource->graph_type;
-                    build_param.support_duplicate = true;
-                    build_param.graph_storage = graph_storage;
-                    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                    auto index = TestIndex::TestFactory(test_index->name, param, true);
+                    const HGraphBuildBlockLimit block_size;
+                    HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                           resource->base_count};
+                    input.build.graph_type = resource->graph_type;
+                    input.build.support_duplicate = true;
+                    input.build.graph_storage = graph_storage;
+                    auto index = input.Create(test_index->name);
                     auto dataset = HGraphTestIndex::pool.GetDuplicateDataset(
-                        dim, resource->base_count, metric_type);
+                        input.build.dim, input.base_count, input.build.metric_type);
                     const auto first_row_aliases =
                         TestIndex::TestBuildDuplicateIndex(index, dataset, duplicate_pos, true);
                     if (run_full_search_checks) {
@@ -4306,10 +3442,9 @@ RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                             index, dataset, search_param, recall, true, count_knn_hits);
                     }
                     if (run_serialize_check) {
-                        auto index2 = TestIndex::TestFactory(test_index->name, param, true);
+                        auto index2 = input.Create(test_index->name);
                         TestIndex::TestSerializeFile(index, index2, dataset, search_param, true);
                     }
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -4350,13 +3485,11 @@ static void
 TestHGraphSearchWithDirtyVector(const fixtures::HGraphTestIndexPtr& test_index,
                                 const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
 
     for (auto metric_type : resource->metric_types) {
         auto dataset = HGraphTestIndex::pool.GetNanDataset(metric_type);
-        auto dim = dataset->dim_;
+        const auto dim = static_cast<int64_t>(dataset->dim_);
 
         for (auto& [base_quantization_str, recall] : resource->test_cases) {
             INFO(fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, recall: {}",
@@ -4368,14 +3501,12 @@ TestHGraphSearchWithDirtyVector(const fixtures::HGraphTestIndexPtr& test_index,
                 dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                 continue;  // Skip invalid RaBitQ configurations
             }
-            vsag::Options::Instance().set_block_size_limit(size);
-            HGraphTestIndex::HGraphBuildParam build_param(metric_type, dim, base_quantization_str);
-            build_param.graph_type = resource->graph_type;
-            auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-            auto index = TestIndex::TestFactory(test_index->name, param, true);
+            const HGraphBuildBlockLimit block_size;
+            HGraphBuildInput input{{metric_type, dim, base_quantization_str}, resource->base_count};
+            input.build.graph_type = resource->graph_type;
+            auto index = input.Create(test_index->name);
             TestIndex::TestBuildIndex(index, dataset, true);
             TestIndex::TestSearchWithDirtyVector(index, dataset, search_param, true);
-            vsag::Options::Instance().set_block_size_limit(origin_size);
         }
     }
 }
@@ -4387,32 +3518,27 @@ HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Search with Dirty Vector",
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                              "HGraph Search with Sparse Vector",
                              "[ft][concurrent][hgraph]") {
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    auto metric_type = "ip";
-    INFO(fmt::format("metric_type: {}", metric_type));
-    auto dim = 128;
+    constexpr int64_t dim = 128;
+    constexpr auto metric = "ip";
+    constexpr auto sparse_encoding = "sparse";
+    constexpr auto min_recall = 1.0F;
+    INFO(fmt::format("metric_type: {}", metric));
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, dim, 0.8);
-    auto search_param = fmt::format(fixtures::search_param_tmp, 100, false);
-    vsag::Options::Instance().set_block_size_limit(size);
-
-    HGraphTestIndex::HGraphBuildParam build_param(metric_type, dim, "sparse");
-    build_param.data_type = "sparse";
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestFactory(name, param, true);
+    const auto search_param = fmt::format(fixtures::search_param_tmp, 100, false);
+    const HGraphBuildBlockLimit block_size;
+    HGraphBuildInput input{{metric, dim, sparse_encoding}, base_count};
+    input.build.data_type = sparse_encoding;
+    auto index = input.Create(name);
     TestConcurrentAdd(index, dataset, true);
-    TestGeneral(index, dataset, search_param, true);
-    auto index2 = TestIndex::TestFactory(name, param, true);
+    TestGeneral(index, dataset, search_param, min_recall);
+    auto index2 = input.Create(name);
     TestIndex::TestSerializeFile(index, index2, dataset, search_param, true);
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 static void
 TestHGraphConcurrentAdd(const fixtures::HGraphTestIndexPtr& test_index,
                         const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
 
     for (auto metric_type : resource->metric_types) {
@@ -4429,24 +3555,17 @@ TestHGraphConcurrentAdd(const fixtures::HGraphTestIndexPtr& test_index,
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
 
-                // Set block size limit for current test iteration
-                vsag::Options::Instance().set_block_size_limit(size);
+                const HGraphBuildBlockLimit block_size;
 
-                // Generate index parameters with attribute support enabled
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
 
-                // Execute build test
                 TestIndex::TestConcurrentAdd(index, dataset, true);
                 if (index->CheckFeature(vsag::SUPPORT_ADD_CONCURRENT)) {
                     HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
                 }
-                // Restore original block size limit
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -4460,10 +3579,8 @@ static void
 TestHGraphConcurrentAddSearchRemove(const fixtures::HGraphTestIndexPtr& test_index,
                                     const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    vsag::Options::Instance().set_block_size_limit(size);
+    const HGraphBuildBlockLimit block_size;
 
     for (auto metric_type : resource->metric_types) {
         for (auto raw_dim : resource->dims) {
@@ -4482,21 +3599,16 @@ TestHGraphConcurrentAddSearchRemove(const fixtures::HGraphTestIndexPtr& test_ind
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
 
-                // Generate index parameters with attribute support enabled
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.support_remove = true;
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
-                // Execute build test
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.support_remove = true;
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestConcurrentAddSearchRemove(index, dataset, search_param, true);
             }
         }
     }
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Concurrent Add Search Remove",
@@ -4507,10 +3619,8 @@ static void
 TestHGraphSerialize(const fixtures::HGraphTestIndexPtr& test_index,
                     const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    uint64_t extra_info_size = 64;
+    constexpr uint64_t extra_info_size = 64;
 
     for (auto metric_type : resource->metric_types) {
         for (auto raw_dim : resource->dims) {
@@ -4528,30 +3638,23 @@ TestHGraphSerialize(const fixtures::HGraphTestIndexPtr& test_index,
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.extra_info_size = extra_info_size;
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim,
-                                                                         resource->base_count,
-                                                                         metric_type,
-                                                                         false /*with_path*/,
-                                                                         0.8 /*valid_ratio*/,
-                                                                         extra_info_size);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.extra_info_size = extra_info_size;
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
-                auto index2 = TestIndex::TestFactory(test_index->name, param, true);
+                auto index2 = input.Create(test_index->name);
                 TestIndex::TestSerializeFile(index, index2, dataset, search_param, true);
-                index2 = TestIndex::TestFactory(test_index->name, param, true);
+                index2 = input.Create(test_index->name);
                 TestIndex::TestSerializeBinarySet(index, index2, dataset, search_param, true);
-                index2 = TestIndex::TestFactory(test_index->name, param, true);
+                index2 = input.Create(test_index->name);
                 TestIndex::TestSerializeReaderSet(
                     index, index2, dataset, search_param, test_index->name, true);
-                index2 = TestIndex::TestFactory(test_index->name, param, true);
+                index2 = input.Create(test_index->name);
                 TestIndex::TestSerializeWriteFunc(index, index2, dataset, search_param, true);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -4565,10 +3668,10 @@ TEST_CASE("HGraph Chunked Serialize And Parallel Deserialize",
           "[ft][serialize][parallel_deserialize][hgraph][pr]") {
     using namespace fixtures;
 
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    build_param.thread_count = 4;
-    const auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    const auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 100, "l2");
+    HGraphBuildInput input{{"l2", 16, "fp32"}, 100};
+    input.build.thread_count = 4;
+    const auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(input.build);
+    const auto dataset = input.MakeDataset();
 
     auto delegate = vsag::Engine::CreateThreadPool(4);
     REQUIRE(delegate.has_value());
@@ -4617,11 +3720,10 @@ TEST_CASE("HGraph Serialize Streaming", "[ft][serialize][hgraph][streaming][pipn
     using namespace fixtures;
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
     CAPTURE(graph_type);
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    build_param.graph_type = graph_type;
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 100, "l2");
+    HGraphBuildInput input{{"l2", 16, "fp32"}, 100};
+    input.build.graph_type = graph_type;
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
 
     std::stringstream stream;
@@ -4630,7 +3732,7 @@ TEST_CASE("HGraph Serialize Streaming", "[ft][serialize][hgraph][streaming][pipn
     auto bytes = stream.str();
     REQUIRE(bytes.substr(0, 8) == vsag::SERIAL_STREAM_MAGIC);
 
-    auto index2 = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
+    auto index2 = input.Create(HGraphTestIndex::name);
     std::stringstream deserialize_stream(bytes);
     auto deserialize_result = index2->DeserializeStreaming(deserialize_stream);
     REQUIRE(deserialize_result.has_value());
@@ -4644,9 +3746,10 @@ TEST_CASE("HGraph Serialize Streaming", "[ft][serialize][hgraph][streaming][pipn
 
     auto query = get_one_query(dataset->query_, 0);
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    auto result = index->KnnSearch(query, 10, search_param);
-    auto result2 = index2->KnnSearch(query, 10, search_param);
-    auto result3 = index3->KnnSearch(query, 10, search_param);
+    constexpr int64_t topk = 10;
+    auto result = index->KnnSearch(query, topk, search_param);
+    auto result2 = index2->KnnSearch(query, topk, search_param);
+    auto result3 = index3->KnnSearch(query, topk, search_param);
     REQUIRE(result.has_value());
     REQUIRE(result2.has_value());
     REQUIRE(result3.has_value());
@@ -4664,13 +3767,12 @@ TEST_CASE("HGraph streaming Load applies IO parameters",
           "[ft][serialize][hgraph][streaming][pipnn]") {
     using namespace fixtures;
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 128, "rabitq,sq8,block_memory_io,32,3");
-    build_param.graph_type = graph_type;
-    build_param.graph_storage = "compressed";
-    build_param.thread_count = 1;
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(128, 200, "l2");
+    HGraphBuildInput input{{"l2", 128, "rabitq,sq8,block_memory_io,32,3"}, 200};
+    input.build.graph_type = graph_type;
+    input.build.graph_storage = "compressed";
+    input.build.thread_count = 1;
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
 
     std::stringstream stream;
@@ -4739,21 +3841,21 @@ TEST_CASE("HGraph streaming serialization compatibility",
     }
 
     SECTION("rejects missing conditional high precision block") {
-        auto fixture = MakeHGraphStreamingFixture("sq8,fp32");
+        auto fixture = MakeHGraphStreamingFixture(StreamingCodes::Reordered);
         auto bytes =
             EraseStreamingBlock(fixture.bytes, vsag::StreamSerializationTag::HIGH_PRECISION_CODES);
         RequireHGraphStreamingDeserializeFails(fixture.param, bytes);
     }
 
     SECTION("rejects missing deduplicated code slot map") {
-        auto fixture = MakeHGraphStreamingFixture("fp32", true);
+        auto fixture = MakeHGraphStreamingFixture(StreamingCodes::Deduplicated);
         auto bytes =
             EraseStreamingBlock(fixture.bytes, vsag::StreamSerializationTag::CODE_SLOT_MAP);
         RequireHGraphStreamingDeserializeFails(fixture.param, bytes);
     }
 
     SECTION("rejects a code slot map in a non-deduplicated stream") {
-        auto deduplicated = MakeHGraphStreamingFixture("fp32", true);
+        auto deduplicated = MakeHGraphStreamingFixture(StreamingCodes::Deduplicated);
         const auto map_block = vsag::test::FindStreamingBlock(
             deduplicated.bytes, vsag::StreamSerializationTag::CODE_SLOT_MAP);
         const auto map_bytes = deduplicated.bytes.substr(
@@ -4773,10 +3875,8 @@ static void
 TestHGraphReaderIO(const fixtures::HGraphTestIndexPtr& test_index,
                    const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    uint64_t extra_info_size = 64;
+    constexpr uint64_t extra_info_size = 64;
 
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
@@ -4789,30 +3889,21 @@ TestHGraphReaderIO(const fixtures::HGraphTestIndexPtr& test_index,
                 if (!SupportsHGraphReaderQuantizer(metric_type, dim, base_quantization_str)) {
                     continue;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.extra_info_size = extra_info_size;
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim,
-                                                                         resource->base_count,
-                                                                         metric_type,
-                                                                         false /*with_path*/,
-                                                                         0.8 /*valid_ratio*/,
-                                                                         extra_info_size);
-
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.extra_info_size = extra_info_size;
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
+                auto reader_input = input;
                 if (base_quantization_str.find(',') != std::string::npos) {
-                    build_param.quantization_str += ",reader_io";
+                    reader_input.build.quantization_str += ",reader_io";
                 }
-                auto reader_param =
-                    HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index2 = TestIndex::TestFactory(test_index->name, reader_param, true);
+                auto index2 = reader_input.Create(test_index->name);
                 TestIndex::TestSerializeReaderSet(
                     index, index2, dataset, search_param, test_index->name, true);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -4824,10 +3915,8 @@ static void
 TestHGraphClone(const fixtures::HGraphTestIndexPtr& test_index,
                 const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    uint64_t extra_info_size = 32;
+    constexpr uint64_t extra_info_size = 32;
 
     for (auto metric_type : resource->metric_types) {
         for (auto raw_dim : resource->dims) {
@@ -4842,22 +3931,15 @@ TestHGraphClone(const fixtures::HGraphTestIndexPtr& test_index,
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.extra_info_size = extra_info_size;
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim,
-                                                                         resource->base_count,
-                                                                         metric_type,
-                                                                         false /*with_path*/,
-                                                                         0.8 /*valid_ratio*/,
-                                                                         extra_info_size);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.extra_info_size = extra_info_size;
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
                 TestIndex::TestClone(index, dataset, search_param);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -4869,10 +3951,8 @@ static void
 TestHGraphExportModel(const fixtures::HGraphTestIndexPtr& test_index,
                       const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    uint64_t extra_info_size = 64;
+    constexpr uint64_t extra_info_size = 64;
 
     for (auto metric_type : resource->metric_types) {
         for (auto raw_dim : resource->dims) {
@@ -4887,23 +3967,16 @@ TestHGraphExportModel(const fixtures::HGraphTestIndexPtr& test_index,
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.extra_info_size = extra_info_size;
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto index2 = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim,
-                                                                         resource->base_count,
-                                                                         metric_type,
-                                                                         false /*with_path*/,
-                                                                         0.8 /*valid_ratio*/,
-                                                                         extra_info_size);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.extra_info_size = extra_info_size;
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto index2 = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
                 TestIndex::TestExportModel(index, index2, dataset, search_param);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -4917,43 +3990,81 @@ static void
 TestHGraphRandomAllocator(const fixtures::HGraphTestIndexPtr& test_index,
                           const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto allocator = std::make_shared<fixtures::RandomAllocator>();
+    constexpr uint32_t allocator_seed = 1544291908U;
+    RandomAllocator allocator(allocator_seed);
+    CAPTURE(allocator_seed, resource->graph_type);
+    const auto rows = [](const vsag::DatasetPtr& base, int64_t first, int64_t count) {
+        const auto dim = base->GetDim();
+        return vsag::Dataset::Make()
+            ->Dim(dim)
+            ->NumElements(count)
+            ->Ids(base->GetIds() + first)
+            ->Paths(base->GetPaths() + first)
+            ->Float32Vectors(base->GetFloat32Vectors() + first * dim)
+            ->Owner(false);
+    };
+    const auto create = [&](const HGraphBuildInput& input, vsag::Allocator& alloc) {
+        auto build = input.build;
+        build.thread_count = 1;
+        build.graph_type = resource->graph_type;
+        return vsag::Factory::CreateIndex(
+            test_index->name, HGraphTestIndex::GenerateHGraphBuildParametersString(build), &alloc);
+    };
+    ForEachHGraphCase(resource,
+                      resource->test_cases,
+                      [&](const auto& metric, int dim, const auto& quantizer, float) {
+                          const HGraphBuildBlockLimit block_size;
+                          const HGraphBuildInput input{{metric, dim, quantizer},
+                                                       resource->base_count};
+                          const auto created = create(input, allocator);
+                          if (not created.has_value()) {
+                              REQUIRE(created.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
+                              return;
+                          }
+                          const auto dataset = input.MakeDataset();
+                          const auto& base = dataset->base_;
+                          const auto count = base->GetNumElements();
+                          const auto halfway = count / 2;
+                          const auto& index = created.value();
+                          const auto built = index->Build(rows(base, 0, halfway));
+                          if (not built.has_value()) {
+                              REQUIRE(built.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
+                              return;
+                          }
+                          REQUIRE(index->GetNumElements() == halfway);
+                          for (int64_t row = halfway; row < count; ++row) {
+                              const auto added = index->Add(rows(base, row, 1));
+                              if (not added.has_value()) {
+                                  REQUIRE(added.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
+                                  break;
+                              }
+                              REQUIRE(added.value().empty());
+                              REQUIRE(index->GetNumElements() == row + 1);
+                          }
+                      });
 
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    uint64_t extra_info_size = 64;
-
-    for (auto metric_type : resource->metric_types) {
-        for (auto raw_dim : resource->dims) {
-            for (auto& [base_quantization_str, recall] : resource->test_cases) {
-                auto dim = raw_dim;
-                INFO(fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, recall: {}",
-                                 metric_type,
-                                 dim,
-                                 base_quantization_str,
-                                 recall));
-                if (HGraphTestIndex::IsRaBitQ(base_quantization_str) &&
-                    dim < fixtures::RABITQ_MIN_RACALL_DIM) {
-                    dim = fixtures::RABITQ_MIN_RACALL_DIM;
-                }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.thread_count = 1;
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = vsag::Factory::CreateIndex(test_index->name, param, allocator.get());
-                if (not index.has_value()) {
-                    continue;
-                }
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
-                TestIndex::TestContinueAddIgnoreRequire(index.value(), dataset);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
-        }
+    // The fault run can stop before Add, so verify continuation independently.
+    const HGraphBuildBlockLimit block_size;
+    const HGraphBuildInput control{{"l2", 16, "fp32"}, 64};
+    const auto dataset = control.MakeDataset();
+    const auto& base = dataset->base_;
+    const auto count = base->GetNumElements();
+    const auto halfway = count / 2;
+    MemoryRecordAllocator recording;
+    {
+        auto created = create(control, recording);
+        REQUIRE(created.has_value());
+        const auto& index = created.value();
+        REQUIRE(index->Build(rows(base, 0, halfway)).has_value());
+        REQUIRE(index->GetNumElements() == halfway);
+        const auto added = index->Add(rows(base, halfway, count - halfway));
+        REQUIRE(added.has_value());
+        REQUIRE(added.value().empty());
+        REQUIRE(index->GetNumElements() == count);
+        REQUIRE(index->CheckIdExist(base->GetIds()[count - 1]));
+        REQUIRE(recording.GetCurrentMemory() > 0);
     }
+    REQUIRE(recording.GetCurrentMemory() == 0);
 }
 
 HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Build & ContinueAdd Test With Random Allocator",
@@ -4964,10 +4075,7 @@ static void
 TestHGraphDuplicateBuild(const fixtures::HGraphTestIndexPtr& test_index,
                          const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    uint64_t extra_info_size = 64;
 
     for (const auto* graph_storage : {"flat", "compressed"}) {
         for (auto metric_type : resource->metric_types) {
@@ -4984,20 +4092,17 @@ TestHGraphDuplicateBuild(const fixtures::HGraphTestIndexPtr& test_index,
                         dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                         dim = fixtures::RABITQ_MIN_RACALL_DIM;
                     }
-                    vsag::Options::Instance().set_block_size_limit(size);
+                    const HGraphBuildBlockLimit block_size;
 
-                    HGraphTestIndex::HGraphBuildParam build_param(
-                        metric_type, dim, base_quantization_str);
-                    build_param.support_duplicate = true;
-                    build_param.graph_storage = graph_storage;
-                    build_param.graph_type = resource->graph_type;
-                    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                    auto index = TestIndex::TestFactory(test_index->name, param, true);
-                    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                           resource->base_count};
+                    input.build.support_duplicate = true;
+                    input.build.graph_storage = graph_storage;
+                    input.build.graph_type = resource->graph_type;
+                    auto index = input.Create(test_index->name);
+                    auto dataset = input.MakeDataset();
                     TestIndex::TestDuplicateAdd(index, dataset);
                     HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -5012,10 +4117,7 @@ static void
 TestHGraphEstimateMemoryAndGetMemoryUsage(const fixtures::HGraphTestIndexPtr& test_index,
                                           const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    uint64_t extra_info_size = 64;
+    constexpr uint64_t extra_info_size = 64;
     const auto estimate_count = resource->base_count;
 
     for (auto metric_type : resource->metric_types) {
@@ -5031,22 +4133,15 @@ TestHGraphEstimateMemoryAndGetMemoryUsage(const fixtures::HGraphTestIndexPtr& te
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.extra_info_size = extra_info_size;
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim,
-                                                                         estimate_count,
-                                                                         metric_type,
-                                                                         false /*with_path*/,
-                                                                         0.8 /*valid_ratio*/,
-                                                                         extra_info_size);
-                TestIndex::TestEstimateMemory(test_index->name, param, dataset);
-                TestIndex::TestGetMemoryUsage(test_index->name, param, dataset);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str}, estimate_count};
+                input.build.extra_info_size = extra_info_size;
+                input.build.graph_type = resource->graph_type;
+                const auto params =
+                    HGraphTestIndex::GenerateHGraphBuildParametersString(input.build);
+                auto dataset = input.MakeDataset();
+                TestIndex::TestEstimateMemory(test_index->name, params, dataset);
+                TestIndex::TestGetMemoryUsage(test_index->name, params, dataset);
             }
         }
     }
@@ -5062,12 +4157,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
     fixtures::logger::LoggerReplacer _;
     vsag::Options::Instance().logger()->SetLevel(vsag::Logger::Level::kDEBUG);
 
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto metric_type = fixtures::RandomSelect<std::string>({"l2", "ip", "cosine"})[0];
     INFO(fmt::format("metric_type: {}", metric_type));
 
-    auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
     constexpr auto parameter_temp = R"(
     {{
         "dtype": "float32",
@@ -5085,24 +4177,23 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
     }}
     )";
 
-    auto dim = 128;
-    vsag::Options::Instance().set_block_size_limit(size);
-    auto base = pool.GetDatasetAndCreate(dim, 100, metric_type);
-    std::string param_weak = fmt::format(parameter_temp, metric_type, dim, false);
-    std::string param_strong = fmt::format(parameter_temp, metric_type, dim, true);
-    auto index_weak = TestFactory(name, param_weak, true);
-    TestBuildIndex(index_weak, base);
-    auto index_strong = TestFactory(name, param_strong, true);
-    TestBuildIndex(index_strong, base);
-    vsag::Options::Instance().set_block_size_limit(origin_size);
+    constexpr int64_t dim = 128;
+    constexpr int64_t base_count = 100;
+    const HGraphBuildBlockLimit block_size;
+    auto base = pool.GetDatasetAndCreate(dim, base_count, metric_type);
+    for (const bool use_elp_optimizer : {false, true}) {
+        CAPTURE(use_elp_optimizer);
+        const auto params = fmt::format(parameter_temp, metric_type, dim, use_elp_optimizer);
+        auto index = TestFactory(name, params, true);
+        REQUIRE(index->CheckFeature(vsag::SUPPORT_BUILD));
+        TestBuildIndex(index, base);
+    }
 }
 
 static void
 TestHGraphIgnoreReorder(const fixtures::HGraphTestIndexPtr& test_index,
                         const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
     constexpr auto parameter_temp_reorder = R"(
     {{
@@ -5124,7 +4215,7 @@ TestHGraphIgnoreReorder(const fixtures::HGraphTestIndexPtr& test_index,
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
             INFO(fmt::format("metric_type: {}, dim: {}, recall: {}", metric_type, dim, recall));
-            vsag::Options::Instance().set_block_size_limit(size);
+            const HGraphBuildBlockLimit block_size;
             auto dataset =
                 HGraphTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, metric_type);
             std::string param =
@@ -5132,7 +4223,6 @@ TestHGraphIgnoreReorder(const fixtures::HGraphTestIndexPtr& test_index,
             auto index = TestIndex::TestFactory(test_index->name, param, true);
             TestIndex::TestBuildIndex(index, dataset);
             HGraphTestIndex::TestGeneral(index, dataset, search_param, recall);
-            vsag::Options::Instance().set_block_size_limit(origin_size);
         }
     }
 }
@@ -5145,14 +4235,15 @@ static void
 TestHGraphSearchDisableReorder(const fixtures::HGraphTestIndexPtr& test_index,
                                const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     constexpr const char* search_param_tmp_disable_reorder = R"({{
             "hgraph": {{
                 "ef_search": 200,
                 "enable_reorder": {}
             }}
         }})";
+
+    const auto search_param_with_reorder = fmt::format(search_param_tmp_disable_reorder, true);
+    const auto search_param_without_reorder = fmt::format(search_param_tmp_disable_reorder, false);
 
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
@@ -5167,46 +4258,24 @@ TestHGraphSearchDisableReorder(const fixtures::HGraphTestIndexPtr& test_index,
                             base_quantization_str,
                             recall_with_reorder,
                             recall_without_reorder));
-            vsag::Options::Instance().set_block_size_limit(size);
-            HGraphTestIndex::HGraphBuildParam build_param(metric_type, dim, base_quantization_str);
-            build_param.graph_type = resource->graph_type;
-            auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-            auto index = TestIndex::TestFactory(test_index->name, param, true);
-            auto dataset =
-                HGraphTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, metric_type);
+            const HGraphBuildBlockLimit block_size;
+            HGraphBuildInput input{{metric_type, dim, base_quantization_str}, resource->base_count};
+            input.build.graph_type = resource->graph_type;
+            auto index = input.Create(test_index->name);
+            auto dataset = input.MakeDataset();
             TestIndex::TestBuildIndex(index, dataset, true);
-            auto recall_result_with_reorder =
-                TestIndex::TestKnnSearch(index,
-                                         dataset,
-                                         fmt::format(search_param_tmp_disable_reorder, true),
-                                         recall_with_reorder,
-                                         true);
-            auto recall_result_without_reorder =
-                TestIndex::TestKnnSearch(index,
-                                         dataset,
-                                         fmt::format(search_param_tmp_disable_reorder, false),
-                                         recall_without_reorder,
-                                         true);
-            auto iter_recall_result_with_reorder =
-                TestIndex::TestKnnSearchIter(index,
-                                             dataset,
-                                             fmt::format(search_param_tmp_disable_reorder, true),
-                                             recall_with_reorder,
-                                             true);
-            auto iter_recall_result_without_reorder =
-                TestIndex::TestKnnSearchIter(index,
-                                             dataset,
-                                             fmt::format(search_param_tmp_disable_reorder, false),
-                                             recall_without_reorder,
-                                             true);
-            auto search_param_with_reorder = fmt::format(search_param_tmp_disable_reorder, true);
-            auto search_param_without_reorder =
-                fmt::format(search_param_tmp_disable_reorder, false);
+            auto recall_result_with_reorder = TestIndex::TestKnnSearch(
+                index, dataset, search_param_with_reorder, recall_with_reorder, true);
+            auto recall_result_without_reorder = TestIndex::TestKnnSearch(
+                index, dataset, search_param_without_reorder, recall_without_reorder, true);
+            auto iter_recall_result_with_reorder = TestIndex::TestKnnSearchIter(
+                index, dataset, search_param_with_reorder, recall_with_reorder, true);
+            auto iter_recall_result_without_reorder = TestIndex::TestKnnSearchIter(
+                index, dataset, search_param_without_reorder, recall_without_reorder, true);
             REQUIRE(recall_result_with_reorder > recall_result_without_reorder);
             REQUIRE(iter_recall_result_with_reorder > iter_recall_result_without_reorder);
             RequireRangeSearchDisableReorderChangesResult(
                 index, dataset, search_param_with_reorder, search_param_without_reorder);
-            vsag::Options::Instance().set_block_size_limit(origin_size);
         }
     }
 }
@@ -5219,10 +4288,8 @@ static void
 TestHGraphWithExtraInfo(const fixtures::HGraphTestIndexPtr& test_index,
                         const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
-    uint64_t extra_info_size = 256;
+    constexpr uint64_t extra_info_size = 256;
     auto search_ex_filter_param = fmt::format(fixtures::search_param_tmp, 500, true);
 
     for (auto metric_type : resource->metric_types) {
@@ -5238,21 +4305,14 @@ TestHGraphWithExtraInfo(const fixtures::HGraphTestIndexPtr& test_index,
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.extra_info_size = extra_info_size;
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim,
-                                                                         resource->base_count,
-                                                                         metric_type,
-                                                                         false /*with_path*/,
-                                                                         0.8 /*valid_ratio*/,
-                                                                         extra_info_size);
-                TestIndex::TestBuildIndex(index, dataset, true);
-                TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.extra_info_size = extra_info_size;
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
+                TestBuildAndSearch(index, dataset, search_param, recall);
                 TestIndex::TestKnnSearchIter(index, dataset, search_param, recall, true);
                 TestIndex::TestRangeSearch(index, dataset, search_param, recall, 10, true);
                 TestIndex::TestGetExtraInfoById(index, dataset, extra_info_size);
@@ -5263,7 +4323,6 @@ TestHGraphWithExtraInfo(const fixtures::HGraphTestIndexPtr& test_index,
                     index, dataset, search_ex_filter_param, recall, true);
                 TestIndex::TestKnnSearchIter(
                     index, dataset, search_ex_filter_param, recall, true, true);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -5277,8 +4336,6 @@ static void
 TestHGraphSearchOverTime(const fixtures::HGraphTestIndexPtr& test_index,
                          const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     constexpr const char* search_param = R"({
             "hgraph": {
                 "ef_search": 200,
@@ -5298,17 +4355,14 @@ TestHGraphSearchOverTime(const fixtures::HGraphTestIndexPtr& test_index,
                     dim < fixtures::RABITQ_MIN_RACALL_DIM) {
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
                 TestIndex::TestBuildIndex(index, dataset, true);
                 TestIndex::TestSearchOvertime(index, dataset, search_param);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -5322,8 +4376,6 @@ static void
 TestHGraphDiskIOType(const fixtures::HGraphTestIndexPtr& test_index,
                      const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
     float recall = 0.98;
     ForEachHGraphDiskIOCase(
@@ -5346,21 +4398,18 @@ TestHGraphDiskIOType(const fixtures::HGraphTestIndexPtr& test_index,
                 memory_io_str,
                 disk_io_str,
                 graph_io_type));
-            vsag::Options::Instance().set_block_size_limit(size);
-            HGraphTestIndex::HGraphBuildParam build_param(metric_type, dim, memory_io_str);
-            build_param.graph_type = resource->graph_type;
-            auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-            auto index = TestIndex::TestFactory(test_index->name, param, true);
-            auto dataset =
-                HGraphTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, metric_type);
+            const HGraphBuildBlockLimit block_size;
+            HGraphBuildInput source{{metric_type, dim, memory_io_str}, resource->base_count};
+            source.build.graph_type = resource->graph_type;
+            auto index = source.Create(test_index->name);
+            auto dataset = source.MakeDataset();
             TestIndex::TestBuildIndex(index, dataset, true);
-            build_param.quantization_str = disk_io_str;
-            build_param.graph_io_type = graph_io_type;
-            param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-            auto disk_index = TestIndex::TestFactory(test_index->name, param, true);
+            auto restored = source;
+            restored.build.quantization_str = disk_io_str;
+            restored.build.graph_io_type = graph_io_type;
+            auto disk_index = restored.Create(test_index->name);
             TestIndex::TestSerializeFile(index, disk_index, dataset, search_param, true);
             HGraphTestIndex::TestGeneral(disk_index, dataset, search_param, recall);
-            vsag::Options::Instance().set_block_size_limit(origin_size);
         });
 }
 
@@ -5369,15 +4418,15 @@ HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Disk IO Type Index",
                                 TestHGraphDiskIOType)
 
 TEST_CASE("HGraph Concurrent Read Write", "[ft][concurrent][hgraph]") {
-    uint32_t op_num = 10000;
-    uint32_t dim = 128;
-    uint32_t top_k = 5;
-    float read_ratio = 0.8;
-    float thread_num = 5;
+    constexpr uint32_t op_num = 10000;
+    constexpr uint32_t dim = 128;
+    constexpr uint32_t top_k = 5;
+    constexpr float read_ratio = 0.8F;
+    constexpr uint32_t thread_num = 5;
+    constexpr uint32_t seed = 424242;
 
     std::vector<std::vector<float>> dataset;
     dataset.reserve(op_num);
-    auto seed = std::chrono::high_resolution_clock::now().time_since_epoch().count();
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-10.0, 10.0);
     for (uint32_t i = 0; i < op_num; ++i) {
@@ -5395,31 +4444,34 @@ TEST_CASE("HGraph Concurrent Read Write", "[ft][concurrent][hgraph]") {
         }
     })";
 
-    std::string hgraph_params = R"({
+    const auto hgraph_params = fmt::format(R"({{
         "dtype": "float32",
         "metric_type": "l2",
-        "dim": 128,
-        "index_param": {
+        "dim": {},
+        "index_param": {{
             "base_quantization_type": "fp32",
             "base_io_type": "block_memory_io",
             "max_degree": 32,
             "ef_construction": 100,
             "alpha":1.2,
             "use_reorder": false
-        }
-    })";
+        }}
+    }})",
+                                           dim);
     auto build_res = vsag::Factory::CreateIndex("hgraph", hgraph_params);
+    REQUIRE(build_res.has_value());
     auto vsag_index = std::move(build_res.value());
 
     std::atomic<uint32_t> actual_read_num{0};
     std::atomic<uint32_t> actual_write_num{0};
-    uint32_t expect_read_num = op_num * read_ratio;
-    uint32_t expect_write_num = op_num - expect_read_num;
+    constexpr uint32_t expect_read_num = op_num * read_ratio;
+    constexpr uint32_t expect_write_num = op_num - expect_read_num;
+    std::atomic<uint32_t> successful_reads{0};
+    std::atomic<uint32_t> successful_writes{0};
 
-    auto test_func = [&]() {
+    auto test_func = [&](uint32_t worker) {
         // Decide whether each operation is a write or a read.
-        std::random_device rd;
-        std::mt19937 gen(rd());
+        std::mt19937 gen(seed + 1 + worker);
         std::uniform_real_distribution<float> dist(0.0, 1.0);
 
         uint32_t local_read_num{0};
@@ -5443,9 +4495,9 @@ TEST_CASE("HGraph Concurrent Read Write", "[ft][concurrent][hgraph]") {
             auto res = vsag_index->Add(base);
             if (!res.has_value()) {
                 std::cout << "put error: " << res.error().message << std::endl;
+            } else if (res.value().empty()) {
+                ++local_write_num;
             }
-
-            ++local_write_num;
         };
 
         auto read_func = [&]() {
@@ -5464,9 +4516,9 @@ TEST_CASE("HGraph Concurrent Read Write", "[ft][concurrent][hgraph]") {
             auto res = vsag_index->KnnSearch(query, top_k, search_params);
             if (!res.has_value()) {
                 std::cout << "query error: " << res.error().message << std::endl;
+            } else {
+                ++local_read_num;
             }
-
-            ++local_read_num;
         };
 
         while (true) {
@@ -5484,18 +4536,23 @@ TEST_CASE("HGraph Concurrent Read Write", "[ft][concurrent][hgraph]") {
                 read_func();
             }
         }
+        successful_reads += local_read_num;
+        successful_writes += local_write_num;
     };
 
-    auto threads = std::make_unique<std::vector<std::thread>>();
-    threads->reserve(thread_num);
+    std::vector<std::thread> threads;
+    threads.reserve(thread_num);
     for (uint32_t i = 0; i < thread_num; ++i) {
-        threads->emplace_back(test_func);
+        threads.emplace_back(test_func, i);
     }
 
-    // Wait write completed.
-    for (auto& thread : *threads) {
+    for (auto& thread : threads) {
         thread.join();
     }
+    // Catch2 assertions run only on the test thread, after all operations finish.
+    REQUIRE(successful_reads.load() == expect_read_num);
+    REQUIRE(successful_writes.load() == expect_write_num);
+    REQUIRE(vsag_index->GetNumElements() == expect_write_num);
 }
 
 // Tests for hops_limit search parameter
@@ -5503,8 +4560,6 @@ static void
 TestHGraphHopsLimit(const fixtures::HGraphTestIndexPtr& test_index,
                     const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
 
     // Test with valid hops_limit (> ef_search)
     constexpr static const char* search_param_with_hops_limit = R"({
@@ -5543,14 +4598,12 @@ TestHGraphHopsLimit(const fixtures::HGraphTestIndexPtr& test_index,
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
 
-                vsag::Options::Instance().set_block_size_limit(size);
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                const HGraphBuildBlockLimit block_size;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.graph_type = resource->graph_type;
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
 
                 TestIndex::TestBuildIndex(index, dataset, true);
 
@@ -5565,8 +4618,6 @@ TestHGraphHopsLimit(const fixtures::HGraphTestIndexPtr& test_index,
                 // Test with invalid hops_limit - should warn but still work
                 TestIndex::TestKnnSearch(
                     index, dataset, search_param_invalid_hops_limit, recall, true);
-
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -5599,12 +4650,12 @@ TestHGraphReverseEdges(const fixtures::HGraphTestIndexPtr& test_index,
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
 
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                build_param.thread_count = 1;
-                build_param.graph_type = resource->graph_type;
+                HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                       resource->base_count};
+                input.build.thread_count = 1;
+                input.build.graph_type = resource->graph_type;
                 auto param_json = vsag::JsonType::Parse(
-                    HGraphTestIndex::GenerateHGraphBuildParametersString(build_param));
+                    HGraphTestIndex::GenerateHGraphBuildParametersString(input.build));
                 auto index_param = param_json["index_param"];
                 index_param[vsag::HGRAPH_USE_REVERSE_EDGES].SetBool(true);
                 const auto mapped = vsag::HGraph::map_hgraph_param(index_param);
@@ -5614,8 +4665,7 @@ TestHGraphReverseEdges(const fixtures::HGraphTestIndexPtr& test_index,
                             .GetBool());
 
                 auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                auto dataset = input.MakeDataset();
                 // #3435: Serialize the same graph after checking its pre-round-trip recall.
                 TestIndex::TestBuildIndex(index, dataset, true);
                 TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
@@ -5625,6 +4675,7 @@ TestHGraphReverseEdges(const fixtures::HGraphTestIndexPtr& test_index,
                 {
                     fixtures::daily::Phase serialize_phase("Serialize");
                     std::ofstream out_file(path, std::ios::binary);
+                    REQUIRE(out_file.is_open());
                     REQUIRE(index->Serialize(out_file).has_value());
                 }
 
@@ -5632,6 +4683,7 @@ TestHGraphReverseEdges(const fixtures::HGraphTestIndexPtr& test_index,
                 {
                     fixtures::daily::Phase deserialize_phase("Deserialize");
                     std::ifstream in_file(path, std::ios::binary);
+                    REQUIRE(in_file.is_open());
                     REQUIRE(deserialized_index->Deserialize(in_file).has_value());
                 }
                 TestIndex::TestKnnSearch(deserialized_index, dataset, search_param, recall, true);
@@ -5644,188 +4696,6 @@ HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Reverse Edges",
                                 "[ft][build][hgraph]",
                                 TestHGraphReverseEdges)
 
-namespace {
-
-class ModuloFilter : public vsag::Filter {
-public:
-    ModuloFilter(int64_t modulus, int64_t residue, float valid_ratio)
-        : modulus_(modulus), residue_(residue), valid_ratio_(valid_ratio) {
-    }
-
-    bool
-    CheckValid(int64_t id) const override {
-        return (id % modulus_) == residue_;
-    }
-
-    float
-    ValidRatio() const override {
-        return valid_ratio_;
-    }
-
-private:
-    int64_t modulus_;
-    int64_t residue_;
-    float valid_ratio_;
-};
-
-}  // namespace
-
-TEST_CASE("(PR) HGraph brute_force_threshold", "[ft][hgraph][pipnn][pr][brute_force_threshold]") {
-    constexpr int64_t dim = 16;
-    constexpr int64_t base_count = 1000;
-    constexpr int64_t modulus = 50;
-    constexpr int64_t residue = 7;
-    constexpr int64_t topk = 5;
-
-    std::string hgraph_params = R"({
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 16,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 32,
-            "ef_construction": 100,
-            "use_reorder": false
-        }
-    })";
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    auto factory_res =
-        vsag::Factory::CreateIndex("hgraph", WithHGraphGraphType(hgraph_params, graph_type));
-    REQUIRE(factory_res.has_value());
-    auto index = std::move(factory_res.value());
-
-    std::mt19937 rng(20260528);
-    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-    std::vector<float> base_vectors(base_count * dim);
-    std::vector<int64_t> ids(base_count);
-    for (int64_t i = 0; i < base_count; ++i) {
-        ids[i] = i;
-        for (int64_t j = 0; j < dim; ++j) {
-            base_vectors[i * dim + j] = dist(rng);
-        }
-    }
-    auto base = vsag::Dataset::Make();
-    base->NumElements(base_count)
-        ->Dim(dim)
-        ->Ids(ids.data())
-        ->Float32Vectors(base_vectors.data())
-        ->Owner(false);
-    auto build_res = index->Build(base);
-    REQUIRE(build_res.has_value());
-
-    std::vector<float> query_vec(dim);
-    for (int64_t j = 0; j < dim; ++j) {
-        query_vec[j] = dist(rng);
-    }
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(query_vec.data())->Owner(false);
-
-    auto filter =
-        std::make_shared<ModuloFilter>(modulus, residue, 1.0F / static_cast<float>(modulus));
-
-    auto search_param_graph = R"({"hgraph": {"ef_search": 200}})";
-    auto search_param_brute = R"({"hgraph": {"ef_search": 200, "brute_force_threshold": 0.5}})";
-
-    auto res_graph = index->KnnSearch(query, topk, search_param_graph, filter);
-    auto res_brute = index->KnnSearch(query, topk, search_param_brute, filter);
-
-    REQUIRE(res_graph.has_value());
-    REQUIRE(res_brute.has_value());
-    REQUIRE(res_brute.value()->GetDim() == topk);
-
-    // Independent reference: scan all base ids that pass the filter, compute L2.
-    std::vector<std::pair<float, int64_t>> reference;
-    for (int64_t i = 0; i < base_count; ++i) {
-        if ((i % modulus) != residue) {
-            continue;
-        }
-        float d = 0.0F;
-        for (int64_t j = 0; j < dim; ++j) {
-            float diff = base_vectors[i * dim + j] - query_vec[j];
-            d += diff * diff;
-        }
-        reference.emplace_back(d, ids[i]);
-    }
-    std::sort(reference.begin(), reference.end());
-    REQUIRE(static_cast<int64_t>(reference.size()) >= topk);
-
-    const auto* brute_ids = res_brute.value()->GetIds();
-    const auto* brute_dists = res_brute.value()->GetDistances();
-    for (int64_t k = 0; k < topk; ++k) {
-        REQUIRE(brute_ids[k] == reference[k].second);
-        REQUIRE(std::abs(brute_dists[k] - reference[k].first) < 1e-5F);
-    }
-}
-
-TEST_CASE("(PR) HGraph brute_force_threshold default is no-op",
-          "[ft][hgraph][pipnn][pr][brute_force_threshold]") {
-    constexpr int64_t dim = 8;
-    constexpr int64_t base_count = 200;
-    constexpr int64_t topk = 3;
-
-    std::string hgraph_params = R"({
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 8,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 16,
-            "ef_construction": 64,
-            "use_reorder": false
-        }
-    })";
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    auto index =
-        vsag::Factory::CreateIndex("hgraph", WithHGraphGraphType(hgraph_params, graph_type))
-            .value();
-
-    std::mt19937 rng(42);
-    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-    std::vector<float> base_vectors(base_count * dim);
-    std::vector<int64_t> ids(base_count);
-    for (int64_t i = 0; i < base_count; ++i) {
-        ids[i] = i;
-        for (int64_t j = 0; j < dim; ++j) {
-            base_vectors[i * dim + j] = dist(rng);
-        }
-    }
-    auto base = vsag::Dataset::Make();
-    base->NumElements(base_count)
-        ->Dim(dim)
-        ->Ids(ids.data())
-        ->Float32Vectors(base_vectors.data())
-        ->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    std::vector<float> query_vec(dim);
-    for (int64_t j = 0; j < dim; ++j) {
-        query_vec[j] = dist(rng);
-    }
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(query_vec.data())->Owner(false);
-
-    auto baseline = index->KnnSearch(query, topk, R"({"hgraph": {"ef_search": 64}})");
-    auto with_zero = index->KnnSearch(
-        query, topk, R"({"hgraph": {"ef_search": 64, "brute_force_threshold": 0.0}})");
-    REQUIRE(baseline.has_value());
-    REQUIRE(with_zero.has_value());
-    REQUIRE(baseline.value()->GetDim() == with_zero.value()->GetDim());
-    for (int64_t k = 0; k < baseline.value()->GetDim(); ++k) {
-        REQUIRE(baseline.value()->GetIds()[k] == with_zero.value()->GetIds()[k]);
-        REQUIRE(std::abs(baseline.value()->GetDistances()[k] -
-                         with_zero.value()->GetDistances()[k]) < 1e-6F);
-    }
-
-    auto large_ef = index->KnnSearch(query, topk, R"({"hgraph": {"ef_search": 1001}})");
-    REQUIRE(large_ef.has_value());
-    REQUIRE(large_ef.value()->GetDim() == topk);
-
-    auto zero_ef = index->KnnSearch(query, topk, R"({"hgraph": {"ef_search": 0}})");
-    auto negative_ef = index->KnnSearch(query, topk, R"({"hgraph": {"ef_search": -1}})");
-    REQUIRE_FALSE(zero_ef.has_value());
-    REQUIRE_FALSE(negative_ef.has_value());
-}
-
 TEST_CASE("(PR) HGraph threshold iterator consumes rejected pages",
           "[ft][hgraph][threshold][iterator][pipnn][pr]") {
     constexpr int64_t dim = 1;
@@ -5836,8 +4706,11 @@ TEST_CASE("(PR) HGraph threshold iterator consumes rejected pages",
         "ef_construction":64,"use_reorder":false}
     })";
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    auto index =
-        vsag::Factory::CreateIndex("hgraph", WithHGraphGraphType(params, graph_type)).value();
+    CAPTURE(graph_type);
+    auto created =
+        vsag::Factory::CreateIndex("hgraph", fixtures::WithHGraphGraphType(params, graph_type));
+    REQUIRE(created.has_value());
+    auto index = created.value();
     std::vector<float> vectors(base_count);
     std::vector<int64_t> ids(base_count);
     for (int64_t i = 0; i < base_count; ++i) {
@@ -5859,302 +4732,12 @@ TEST_CASE("(PR) HGraph threshold iterator consumes rejected pages",
     const auto search_params = R"({"hgraph":{"ef_search":8},"threshold":-1.0})";
     auto first =
         index->KnnSearch(query, 1, search_params, vsag::FilterPtr(nullptr), iter_ctx, false);
+    const std::unique_ptr<vsag::IteratorContext> context(iter_ctx);
     REQUIRE(first.has_value());
     REQUIRE(first.value()->GetDim() == 0);
-    auto* filter_ctx = static_cast<vsag::IteratorFilterContext*>(iter_ctx);
+    auto* filter_ctx = dynamic_cast<vsag::IteratorFilterContext*>(context.get());
+    REQUIRE(filter_ctx != nullptr);
     REQUIRE(filter_ctx->GetDiscardElementNum() == 0);
-    delete iter_ctx;
-}
-
-TEST_CASE("(PR) HGraph ignores non-finite entry distances",
-          "[ft][hgraph][threshold][nonfinite][pipnn][pr]") {
-    const auto params = R"({
-        "dtype":"float32", "metric_type":"l2", "dim":1,
-        "index_param":{"base_quantization_type":"fp32","max_degree":16,
-        "ef_construction":32,"use_reorder":false}
-    })";
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    auto index =
-        vsag::Factory::CreateIndex("hgraph", WithHGraphGraphType(params, graph_type)).value();
-    std::vector<float> vectors = {0.0F, std::numeric_limits<float>::max()};
-    std::vector<int64_t> ids = {0, 1};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    float overflow_query_value = std::numeric_limits<float>::max();
-    auto overflow_query = vsag::Dataset::Make();
-    overflow_query->NumElements(1)->Dim(1)->Float32Vectors(&overflow_query_value)->Owner(false);
-    auto overflow_result = index->KnnSearch(overflow_query, 1, R"({"hgraph":{"ef_search":8}})");
-    REQUIRE(overflow_result.has_value());
-    REQUIRE(overflow_result.value()->GetDim() == 1);
-    REQUIRE(overflow_result.value()->GetIds()[0] == 1);
-    REQUIRE(overflow_result.value()->GetDistances()[0] == 0.0F);
-
-    float nan_query_value = std::numeric_limits<float>::quiet_NaN();
-    auto nan_query = vsag::Dataset::Make();
-    nan_query->NumElements(1)->Dim(1)->Float32Vectors(&nan_query_value)->Owner(false);
-    auto nan_result = index->KnnSearch(nan_query, 1, R"({"hgraph":{"ef_search":8}})");
-    REQUIRE(nan_result.has_value());
-    for (int64_t i = 0; i < nan_result.value()->GetDim(); ++i) {
-        REQUIRE(std::isfinite(nan_result.value()->GetDistances()[i]));
-    }
-}
-
-TEST_CASE("(PR) HGraph filters non-finite candidates before threshold selection",
-          "[ft][hgraph][threshold][nonfinite][pr]") {
-    const auto params = R"({
-        "dtype":"float32", "metric_type":"ip", "dim":1,
-        "index_param":{"base_quantization_type":"fp32","max_degree":16,
-        "ef_construction":32,"use_reorder":false}
-    })";
-    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
-    std::vector<float> vectors = {std::numeric_limits<float>::max(), 0.0F};
-    std::vector<int64_t> ids = {10, 20};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    float query_value = std::numeric_limits<float>::max();
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(&query_value)->Owner(false);
-    auto result = index->KnnSearch(query, 1, R"({"threshold":1.0,"hgraph":{"ef_search":1}})");
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 1);
-    REQUIRE(result.value()->GetIds()[0] == 20);
-    REQUIRE(result.value()->GetDistances()[0] == 1.0F);
-
-    auto brute_result = index->KnnSearch(
-        query, 1, R"({"threshold":1.0,"hgraph":{"ef_search":1,"brute_force_threshold":1.0}})");
-    REQUIRE(brute_result.has_value());
-    REQUIRE(brute_result.value()->GetDim() == 1);
-    REQUIRE(brute_result.value()->GetIds()[0] == 20);
-    REQUIRE(brute_result.value()->GetDistances()[0] == 1.0F);
-}
-
-TEST_CASE("(PR) HGraph continues below an unrankable route seed",
-          "[ft][hgraph][threshold][nonfinite][route][pr]") {
-    const auto params = R"({
-        "dtype":"float32", "metric_type":"ip", "dim":2,
-        "index_param":{"base_quantization_type":"fp32","max_degree":16,
-        "ef_construction":32,"use_reorder":false}
-    })";
-    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
-    const auto max = std::numeric_limits<float>::max();
-    const auto min = std::numeric_limits<float>::min();
-    std::vector<float> vectors = {max, -max, 0.0F, min};
-    std::vector<int64_t> ids = {10, 20};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(2)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    std::vector<float> query_vector = {max, max};
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(2)->Float32Vectors(query_vector.data())->Owner(false);
-    const auto search_params = R"({"hgraph":{"ef_search":2},"threshold":0.0})";
-
-    auto result = index->KnnSearch(query, 1, search_params);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 1);
-    REQUIRE(result.value()->GetIds()[0] == 20);
-    REQUIRE(std::isfinite(result.value()->GetDistances()[0]));
-
-    vsag::IteratorContext* iter_ctx = nullptr;
-    auto iterator_result =
-        index->KnnSearch(query, 1, search_params, vsag::FilterPtr(nullptr), iter_ctx, false);
-    REQUIRE(iterator_result.has_value());
-    REQUIRE(iterator_result.value()->GetDim() == 1);
-    REQUIRE(iterator_result.value()->GetIds()[0] == 20);
-    REQUIRE(std::isfinite(iterator_result.value()->GetDistances()[0]));
-    delete iter_ctx;
-}
-
-TEST_CASE("(PR) HGraph iterator preserves infinity without threshold",
-          "[ft][hgraph][threshold][iterator][nonfinite][pr]") {
-    const auto params = R"({
-        "dtype":"float32", "metric_type":"ip", "dim":1,
-        "index_param":{"base_quantization_type":"fp32","max_degree":16,
-        "ef_construction":32,"use_reorder":false}
-    })";
-    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
-    std::vector<float> vectors = {std::numeric_limits<float>::max(), 0.0F};
-    std::vector<int64_t> ids = {42, 43};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(vectors.data())->Owner(false);
-    const auto search_params = R"({"hgraph":{"ef_search":8}})";
-
-    vsag::IteratorContext* iter_ctx = nullptr;
-    auto ordinary =
-        index->KnnSearch(query, 1, search_params, vsag::FilterPtr(nullptr), iter_ctx, false);
-    REQUIRE(ordinary.has_value());
-    REQUIRE(ordinary.value()->GetDim() == 1);
-    REQUIRE(ordinary.value()->GetIds()[0] == ids[0]);
-    REQUIRE(std::isinf(ordinary.value()->GetDistances()[0]));
-    REQUIRE(ordinary.value()->GetDistances()[0] < 0.0F);
-    delete iter_ctx;
-
-    for (const int64_t thread_count : {1, 2}) {
-        const auto params_with_threads = fmt::format(
-            R"({{"hgraph":{{"ef_search":8,"parallel_search_thread_count":{}}}}})", thread_count);
-        auto range = index->RangeSearch(query, 1.0F, params_with_threads);
-        REQUIRE(range.has_value());
-        REQUIRE(range.value()->GetDim() == 2);
-        REQUIRE(range.value()->GetIds()[0] == ids[0]);
-        REQUIRE(std::isinf(range.value()->GetDistances()[0]));
-        REQUIRE(range.value()->GetDistances()[0] < 0.0F);
-    }
-
-    iter_ctx = nullptr;
-    auto threshold = index->KnnSearch(query,
-                                      1,
-                                      R"({"hgraph":{"ef_search":1},"threshold":1.0})",
-                                      vsag::FilterPtr(nullptr),
-                                      iter_ctx,
-                                      false);
-    REQUIRE(threshold.has_value());
-    REQUIRE(threshold.value()->GetDim() == 1);
-    REQUIRE(threshold.value()->GetIds()[0] == ids[1]);
-    REQUIRE(threshold.value()->GetDistances()[0] == 1.0F);
-    delete iter_ctx;
-}
-
-TEST_CASE("HGraph build tolerates empty non-finite graph probes",
-          "[ft][hgraph][build][nonfinite][pipnn]") {
-    const auto params = R"({
-        "dtype":"float32", "metric_type":"l2", "dim":64,
-        "index_param":{"base_quantization_type":"fp32","max_degree":16,
-        "ef_construction":32,"use_reorder":false}
-    })";
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    auto index =
-        vsag::Factory::CreateIndex("hgraph", WithHGraphGraphType(params, graph_type)).value();
-    constexpr int64_t count = 128;
-    std::vector<float> vectors(count * 64, std::numeric_limits<float>::quiet_NaN());
-    std::vector<int64_t> ids(count);
-    std::iota(ids.begin(), ids.end(), 0);
-    auto base = vsag::Dataset::Make();
-    base->NumElements(count)
-        ->Dim(64)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    std::iota(ids.begin(), ids.end(), count);
-    REQUIRE(index->Add(base).has_value());
-
-    std::vector<float> query_vector(64, 0.0F);
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(64)->Float32Vectors(query_vector.data())->Owner(false);
-    for (uint64_t i = 0; i < 4; ++i) {
-        auto result = index->KnnSearch(query, 1, R"({"hgraph":{"ef_search":8}})");
-        REQUIRE(result.has_value());
-        REQUIRE(result.value()->GetDim() == 0);
-    }
-}
-
-TEST_CASE("HGraph range reorder ignores KNN threshold",
-          "[ft][hgraph][range][reorder][threshold][pipnn]") {
-    const auto params = R"({
-        "dtype":"float32", "metric_type":"l2", "dim":1,
-        "index_param":{"base_quantization_type":"sq8","precise_quantization_type":"fp32",
-        "max_degree":16,"ef_construction":32,"use_reorder":true}
-    })";
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    auto index =
-        vsag::Factory::CreateIndex("hgraph", WithHGraphGraphType(params, graph_type)).value();
-    std::vector<float> vectors = {0.0F, 1.0F};
-    std::vector<int64_t> ids = {10, 20};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    const float query_vector = 0.0F;
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(&query_vector)->Owner(false);
-    vsag::SearchRequest request;
-    request.mode_ = vsag::SearchMode::RANGE_SEARCH;
-    request.query_ = query;
-    request.radius_ = 1.0F;
-    request.limited_size_ = 2;
-    request.threshold_ = 0.0F;
-    request.params_str_ = R"({"hgraph":{"ef_search":8,"enable_reorder":true}})";
-
-    auto result = index->SearchWithRequest(request);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 2);
-}
-
-TEST_CASE("HGraph returns non-finite duplicate labels within ef",
-          "[ft][hgraph][duplicate][nonfinite]") {
-    const auto params = R"({
-        "dtype":"float32", "metric_type":"ip", "dim":1,
-        "index_param":{"base_quantization_type":"fp32","max_degree":16,
-        "ef_construction":32,"use_reorder":false,"support_duplicate":true,
-        "deduplicate_storage":true}
-    })";
-    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
-    std::vector<float> vectors = {
-        0.0F, std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
-    std::vector<int64_t> ids = {10, 20, 30};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(3)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    const float query_vector = std::numeric_limits<float>::max();
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(&query_vector)->Owner(false);
-    for (const int64_t thread_count : {1, 2}) {
-        const auto search_params = fmt::format(
-            R"({{"hgraph":{{"ef_search":2,"parallel_search_thread_count":{}}}}})", thread_count);
-        auto result = index->KnnSearch(query, 2, search_params);
-        REQUIRE(result.has_value());
-        REQUIRE(result.value()->GetDim() == 2);
-        std::set<int64_t> result_ids(result.value()->GetIds(),
-                                     result.value()->GetIds() + result.value()->GetDim());
-        REQUIRE(result_ids == std::set<int64_t>{20, 30});
-        REQUIRE(std::isinf(result.value()->GetDistances()[0]));
-        REQUIRE(std::isinf(result.value()->GetDistances()[1]));
-    }
-}
-
-TEST_CASE("HGraph returns non-finite duplicate labels at the entry point within ef",
-          "[ft][hgraph][duplicate][nonfinite]") {
-    // Both labels hold the same non-finite-distance vector, so the expectation does not depend on
-    // which label owns the entry point (level sampling is platform dependent).
-    const auto params = R"({
-        "dtype":"float32", "metric_type":"ip", "dim":1,
-        "index_param":{"base_quantization_type":"fp32","max_degree":16,
-        "ef_construction":32,"use_reorder":false,"support_duplicate":true,
-        "deduplicate_storage":true}
-    })";
-    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
-    std::vector<float> vectors = {std::numeric_limits<float>::max(),
-                                  std::numeric_limits<float>::max()};
-    std::vector<int64_t> ids = {10, 20};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    const float query_vector = std::numeric_limits<float>::max();
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(&query_vector)->Owner(false);
-    for (const int64_t thread_count : {1, 2}) {
-        const auto search_params = fmt::format(
-            R"({{"hgraph":{{"ef_search":2,"parallel_search_thread_count":{}}}}})", thread_count);
-        auto result = index->KnnSearch(query, 2, search_params);
-        REQUIRE(result.has_value());
-        REQUIRE(result.value()->GetDim() == 2);
-        std::set<int64_t> result_ids(result.value()->GetIds(),
-                                     result.value()->GetIds() + result.value()->GetDim());
-        REQUIRE(result_ids == std::set<int64_t>{10, 20});
-        REQUIRE(std::isinf(result.value()->GetDistances()[0]));
-        REQUIRE(std::isinf(result.value()->GetDistances()[1]));
-    }
 }
 
 TEST_CASE("HGraph returns finite duplicate labels at the entry point within ef",
@@ -6167,22 +4750,33 @@ TEST_CASE("HGraph returns finite duplicate labels at the entry point within ef",
         "ef_construction":32,"use_reorder":false,"support_duplicate":true,
         "deduplicate_storage":true}
     })";
-    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
-    std::vector<float> vectors = {0.5F, 0.5F};
-    std::vector<int64_t> ids = {10, 20};
+    auto created = vsag::Factory::CreateIndex("hgraph", params);
+    REQUIRE(created.has_value());
+    auto index = created.value();
+    constexpr int64_t dim = 1;
+    constexpr float shared_value = 0.5F;
+    const std::vector<int64_t> ids = {10, 20};
+    const auto label_count = static_cast<int64_t>(ids.size());
+    const std::vector<float> vectors(label_count * dim, shared_value);
     auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
+    base->NumElements(label_count)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->Float32Vectors(vectors.data())
+        ->Owner(false);
     REQUIRE(index->Build(base).has_value());
 
-    const float query_vector = 0.5F;
+    const float query_vector = shared_value;
     auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(&query_vector)->Owner(false);
+    query->NumElements(1)->Dim(dim)->Float32Vectors(&query_vector)->Owner(false);
     for (const int64_t thread_count : {1, 2}) {
-        const auto search_params = fmt::format(
-            R"({{"hgraph":{{"ef_search":2,"parallel_search_thread_count":{}}}}})", thread_count);
-        auto result = index->KnnSearch(query, 2, search_params);
+        const auto search_params =
+            fmt::format(R"({{"hgraph":{{"ef_search":{},"parallel_search_thread_count":{}}}}})",
+                        label_count,
+                        thread_count);
+        auto result = index->KnnSearch(query, label_count, search_params);
         REQUIRE(result.has_value());
-        REQUIRE(result.value()->GetDim() == 2);
+        REQUIRE(result.value()->GetDim() == label_count);
         std::set<int64_t> result_ids(result.value()->GetIds(),
                                      result.value()->GetIds() + result.value()->GetDim());
         REQUIRE(result_ids == std::set<int64_t>{10, 20});
@@ -6191,564 +4785,126 @@ TEST_CASE("HGraph returns finite duplicate labels at the entry point within ef",
     }
 }
 
-TEST_CASE("HGraph ExportCache + ImportCache + Build acceleration smoke test",
-          "[ft][hgraph][cache][concurrent][pr]") {
-    // End-to-end smoke test for the cache-accelerated Build path:
-    //   (1) Build a baseline HGraph with N points carrying source_id.
-    //   (2) ExportCache to an in-memory stream.
-    //   (3) Create a fresh HGraph, ImportCache, then Build the same dataset.
-    //       Build() should automatically take the warm-start + two-phase
-    //       refine path because cache_ has been populated.
-    //   (4) Verify the warmed index returns reasonable knn results on a few
-    //       random queries (we don't compare absolute recall against the
-    //       baseline, only that the index is non-empty, searchable, and
-    //       returns the inserted ids).
-    constexpr int64_t TEST_DIM = 32;
-    constexpr int64_t TEST_COUNT = 200;
-    constexpr int64_t TOPK = 10;
+namespace {
 
-    const auto* param = R"(
-    {
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 32,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 16,
-            "ef_construction": 50
-        }
-    }
-    )";
-
-    // Prepare deterministic data and source_ids.
-    std::mt19937 rng(42);
-    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-    std::vector<float> vectors(TEST_DIM * TEST_COUNT);
-    for (auto& v : vectors) {
-        v = dist(rng);
-    }
-    std::vector<int64_t> ids(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        ids[i] = i + 1;
-    }
-    std::vector<std::string> source_ids(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        source_ids[i] = fmt::format("sid_{}", i);
-    }
-
-    auto make_dataset = [&]() {
-        auto base = vsag::Dataset::Make();
-        base->NumElements(TEST_COUNT)
-            ->Dim(TEST_DIM)
-            ->Ids(ids.data())
-            ->Float32Vectors(vectors.data())
-            ->SourceID(source_ids.data())
-            ->Owner(false);
-        return base;
-    };
-
-    // ---- (1) baseline build ----
-    auto baseline = vsag::Factory::CreateIndex("hgraph", param).value();
-    auto baseline_build = baseline->Build(make_dataset());
-    REQUIRE(baseline_build.has_value());
-    REQUIRE(baseline->GetNumElements() == TEST_COUNT);
-
-    // ---- (2) export cache ----
-    std::stringstream cache_buf;
-    auto export_result = baseline->ExportCache(cache_buf);
-    REQUIRE(export_result.has_value());
-    REQUIRE(cache_buf.tellp() > 0);
-
-    // ---- (3) fresh index, import cache, build again ----
-    auto warmed = vsag::Factory::CreateIndex("hgraph", param).value();
-    auto import_result = warmed->ImportCache(cache_buf);
-    REQUIRE(import_result.has_value());
-    auto* logger_ptr = vsag::Options::Instance().logger();
-    if (logger_ptr != nullptr) {
-        logger_ptr->SetLevel(vsag::Logger::Level::kINFO);
-    }
-    auto warmed_build = warmed->Build(make_dataset());
-    if (logger_ptr != nullptr) {
-        logger_ptr->SetLevel(vsag::Logger::Level::kWARN);
-    }
-    REQUIRE(warmed_build.has_value());
-    REQUIRE(warmed->GetNumElements() == TEST_COUNT);
-
-    // ---- (4) sanity-check knn search on the warmed index ----
-    std::vector<float> query_vec(TEST_DIM);
-    std::copy(vectors.begin(), vectors.begin() + TEST_DIM, query_vec.begin());
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(TEST_DIM)->Float32Vectors(query_vec.data())->Owner(false);
-
-    const auto* search_param = R"({"hgraph": {"ef_search": 50}})";
-    auto search_result = warmed->KnnSearch(query, TOPK, search_param);
-    REQUIRE(search_result.has_value());
-    auto knn = search_result.value();
-    REQUIRE(knn->GetNumElements() == 1);
-    REQUIRE(knn->GetDim() > 0);
-    REQUIRE(knn->GetDim() <= TOPK);
-    // The first inserted vector (id=1) is identical to the query: it must be
-    // returned and its distance must be (approximately) zero.
-    bool found_self = false;
-    for (int64_t i = 0; i < knn->GetDim(); ++i) {
-        if (knn->GetIds()[i] == ids[0]) {
-            found_self = true;
-            REQUIRE(knn->GetDistances()[i] < 1e-4F);
-            break;
-        }
-    }
-    REQUIRE(found_self);
-}
-
-TEST_CASE("HGraph ExportCache + ImportCache + Build miss-only path",
-          "[ft][hgraph][cache][concurrent][pr]") {
-    // Force every node to take the *missed* branch of build_with_cache:
-    //   (1) Build baseline with source_id="sid_A" and ExportCache.
-    //   (2) Fresh index, ImportCache (so cache_->neighbors_ has key "sid_A"),
-    //       then Build with a DIFFERENT source_id "sid_B". Every inserted
-    //       node will fail the warm_start lookup and go through the
-    //       missed-refine loop. Verifies the missed path does not crash and
-    //       still produces a searchable index.
-    constexpr int64_t TEST_DIM = 32;
-    constexpr int64_t TEST_COUNT = 200;
-    constexpr int64_t TOPK = 10;
-
-    const auto* param = R"(
-    {
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 32,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 16,
-            "ef_construction": 50
-        }
-    }
-    )";
-
-    std::mt19937 rng(7);
-    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-    std::vector<float> vectors(TEST_DIM * TEST_COUNT);
-    for (auto& v : vectors) {
-        v = dist(rng);
-    }
-    std::vector<int64_t> ids(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        ids[i] = i + 1;
-    }
-    const std::string source_id_a = "sid_A";
-    const std::string source_id_b = "sid_B";
-    // Each vector must carry a unique source_id (semantics of source_id are
-    // per-vector identifiers, not group tags). Use disjoint prefixes so the
-    // second Build cannot match any source_id in the imported cache.
-    std::vector<std::string> source_ids_a(TEST_COUNT);
-    std::vector<std::string> source_ids_b(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        source_ids_a[i] = fmt::format("A_{}", i);
-        source_ids_b[i] = fmt::format("B_{}", i);
-    }
-
-    auto make_dataset = [&](const std::vector<std::string>& sids) {
-        auto base = vsag::Dataset::Make();
-        base->NumElements(TEST_COUNT)
-            ->Dim(TEST_DIM)
-            ->Ids(ids.data())
-            ->Float32Vectors(vectors.data())
-            ->SourceID(sids.data())
-            ->Owner(false);
-        return base;
-    };
-
-    // ---- (1) baseline build with source_id "sid_A" ----
-    auto baseline = vsag::Factory::CreateIndex("hgraph", param).value();
-    auto baseline_build = baseline->Build(make_dataset(source_ids_a));
-    REQUIRE(baseline_build.has_value());
-    REQUIRE(baseline->GetNumElements() == TEST_COUNT);
-
-    // ---- (2) export cache (contains only "sid_A") ----
-    std::stringstream cache_buf;
-    auto export_result = baseline->ExportCache(cache_buf);
-    REQUIRE(export_result.has_value());
-    REQUIRE(cache_buf.tellp() > 0);
-
-    // ---- (3) fresh index, import cache, build with DIFFERENT source_id ----
-    auto warmed = vsag::Factory::CreateIndex("hgraph", param).value();
-    auto import_result = warmed->ImportCache(cache_buf);
-    REQUIRE(import_result.has_value());
-    auto* logger_ptr = vsag::Options::Instance().logger();
-    if (logger_ptr != nullptr) {
-        logger_ptr->SetLevel(vsag::Logger::Level::kINFO);
-    }
-    // sid_B is not present in cache_->neighbors_ => 100% missed nodes.
-    auto warmed_build = warmed->Build(make_dataset(source_ids_b));
-    if (logger_ptr != nullptr) {
-        logger_ptr->SetLevel(vsag::Logger::Level::kWARN);
-    }
-    REQUIRE(warmed_build.has_value());
-    REQUIRE(warmed->GetNumElements() == TEST_COUNT);
-
-    // ---- (4) sanity-check knn search on the warmed index ----
-    std::vector<float> query_vec(TEST_DIM);
-    std::copy(vectors.begin(), vectors.begin() + TEST_DIM, query_vec.begin());
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(TEST_DIM)->Float32Vectors(query_vec.data())->Owner(false);
-
-    const auto* search_param = R"({"hgraph": {"ef_search": 50}})";
-    auto search_result = warmed->KnnSearch(query, TOPK, search_param);
-    REQUIRE(search_result.has_value());
-    auto knn = search_result.value();
-    REQUIRE(knn->GetNumElements() == 1);
-    REQUIRE(knn->GetDim() > 0);
-    REQUIRE(knn->GetDim() <= TOPK);
-    // The first inserted vector (id=1) is identical to the query: it must be
-    // returned and its distance must be (approximately) zero. This exercises
-    // the all-missed code path end-to-end.
-    bool found_self = false;
-    for (int64_t i = 0; i < knn->GetDim(); ++i) {
-        if (knn->GetIds()[i] == ids[0]) {
-            found_self = true;
-            REQUIRE(knn->GetDistances()[i] < 1e-4F);
-            break;
-        }
-    }
-    REQUIRE(found_self);
-}
-
-TEST_CASE("HGraph GetStats reports build cache hit-rate", "[ft][hgraph][cache][pr]") {
-    // Verify that the build-time warm-start hit-rate computed during
-    // build_with_cache() is surfaced through GetStats():
-    //   (1) A normal Build() (no imported cache) reports a skipped_reason.
-    //   (2) A Build() after ImportCache() reports a numeric hit-rate plus the
-    //       hit / missed node counts, and the counts sum to the index size.
-    constexpr int64_t TEST_DIM = 32;
-    constexpr int64_t TEST_COUNT = 200;
-
-    const auto* param = R"(
-    {
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 32,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 16,
-            "ef_construction": 50
-        }
-    }
-    )";
-
-    std::mt19937 rng(42);
-    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-    std::vector<float> vectors(TEST_DIM * TEST_COUNT);
-    for (auto& v : vectors) {
-        v = dist(rng);
-    }
-    std::vector<int64_t> ids(TEST_COUNT);
-    std::vector<std::string> source_ids(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        ids[i] = i + 1;
-        source_ids[i] = fmt::format("sid_{}", i);
-    }
-
-    auto make_dataset = [&]() {
-        auto base = vsag::Dataset::Make();
-        base->NumElements(TEST_COUNT)
-            ->Dim(TEST_DIM)
-            ->Ids(ids.data())
-            ->Float32Vectors(vectors.data())
-            ->SourceID(source_ids.data())
-            ->Owner(false);
-        return base;
-    };
-
-    // ---- (1) normal build: hit-rate is skipped ----
-    auto baseline = vsag::Factory::CreateIndex("hgraph", param).value();
-    REQUIRE(baseline->Build(make_dataset()).has_value());
-    auto baseline_stats = baseline->GetStats();
-    INFO(baseline_stats);
-    auto baseline_parsed = vsag::JsonType::Parse(baseline_stats);
-    REQUIRE(baseline_parsed.Contains("build_cache_hit_rate"));
-    // Without an imported cache the rate is not a number but a skipped_reason
-    // object nested under the build_cache_hit_rate key.
-    REQUIRE(baseline_parsed["build_cache_hit_rate"].Contains("skipped_reason"));
-    REQUIRE(baseline_parsed["build_cache_hit_rate"]["skipped_reason"].GetString() ==
-            std::string("index was not built from an imported cache"));
-    REQUIRE_FALSE(baseline_parsed.Contains("build_cache_hit_nodes"));
-    REQUIRE_FALSE(baseline_parsed.Contains("build_cache_missed_nodes"));
-
-    // ---- (2) cache-accelerated build: hit-rate is reported ----
-    std::stringstream cache_buf;
-    REQUIRE(baseline->ExportCache(cache_buf).has_value());
-
-    auto warmed = vsag::Factory::CreateIndex("hgraph", param).value();
-    REQUIRE(warmed->ImportCache(cache_buf).has_value());
-    REQUIRE(warmed->Build(make_dataset()).has_value());
-    REQUIRE(warmed->GetNumElements() == TEST_COUNT);
-
-    auto warmed_stats = warmed->GetStats();
-    INFO(warmed_stats);
-    auto parsed = vsag::JsonType::Parse(warmed_stats);
-    REQUIRE(parsed.Contains("build_cache_hit_rate"));
-    REQUIRE(parsed.Contains("build_cache_hit_nodes"));
-    REQUIRE(parsed.Contains("build_cache_missed_nodes"));
-    const float hit_rate = parsed["build_cache_hit_rate"].GetFloat();
-    REQUIRE(hit_rate >= 0.0F);
-    REQUIRE(hit_rate <= 1.0F);
-    const auto hit_nodes = parsed["build_cache_hit_nodes"].GetInt();
-    const auto missed_nodes = parsed["build_cache_missed_nodes"].GetInt();
-    REQUIRE(hit_nodes + missed_nodes == TEST_COUNT);
-}
-TEST_CASE("HGraph Concurrent Tune and CalcDistancesById", "[ft][concurrent][hgraph][pipnn]") {
-    constexpr uint32_t dim = 64;
-    constexpr uint32_t num_vectors = 1000;
-
-    std::string build_params = R"({
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 64,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 32,
-            "ef_construction": 200,
-            "build_thread_count": 0,
-            "store_raw_vector": true
-        }
-    })";
-
-    std::string tune_params = R"({
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 64,
-        "index_param": {
-            "base_quantization_type": "sq8",
-            "max_degree": 32,
-            "ef_construction": 100,
-            "build_thread_count": 0
-        }
-    })";
-
-    auto seed = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    std::mt19937 rng(seed);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-
-    std::vector<float> vectors(num_vectors * dim);
-    std::vector<int64_t> ids(num_vectors);
-    for (uint32_t i = 0; i < num_vectors; ++i) {
-        ids[i] = static_cast<int64_t>(i);
-        for (uint32_t j = 0; j < dim; ++j) {
-            vectors[i * dim + j] = dist(rng);
-        }
-    }
-
-    auto base = vsag::Dataset::Make();
-    base->NumElements(num_vectors)
-        ->Dim(dim)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
-
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    build_params = WithHGraphGraphType(build_params, graph_type);
-    auto index = vsag::Factory::CreateIndex("hgraph", build_params);
-    REQUIRE(index.has_value());
-    REQUIRE(index.value()->Build(base).has_value());
-
-    std::vector<float> query(vectors.begin(), vectors.begin() + dim);
-    std::vector<int64_t> batch_ids = {0, 1, 2};
-
-    std::atomic<bool> stop{false};
-    std::atomic<uint64_t> cal_count{0};
-
-    std::vector<std::thread> readers;
-    for (int i = 0; i < 4; ++i) {
-        readers.emplace_back([&]() {
-            while (!stop.load(std::memory_order_relaxed)) {
-                (void)index.value()->CalcDistancesById(query.data(), batch_ids.data(), 3);
-                cal_count.fetch_add(1, std::memory_order_relaxed);
+class ConcurrentTuneScenario {
+public:
+    explicit ConcurrentTuneScenario(const std::string& graph_type)
+        : vectors_(num_vectors * dim), ids_(num_vectors) {
+        auto seed = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+        for (uint32_t i = 0; i < num_vectors; ++i) {
+            ids_[i] = static_cast<int64_t>(i);
+            for (uint32_t j = 0; j < dim; ++j) {
+                vectors_[i * dim + j] = dist(rng);
             }
-        });
+        }
+        auto base = vsag::Dataset::Make();
+        base->NumElements(num_vectors)
+            ->Dim(dim)
+            ->Ids(ids_.data())
+            ->Float32Vectors(vectors_.data())
+            ->Owner(false);
+        auto index = vsag::Factory::CreateIndex(
+            "hgraph", fixtures::WithHGraphGraphType(Parameters(false, true), graph_type));
+        REQUIRE(index.has_value());
+        index_ = index.value();
+        REQUIRE(index_->Build(base).has_value());
+        query_.assign(vectors_.begin(), vectors_.begin() + dim);
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    auto tune_result = index.value()->Tune(tune_params, true);
-    CHECK(tune_result.has_value());
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    stop.store(true, std::memory_order_relaxed);
-    for (auto& t : readers) {
-        t.join();
+    void
+    ReadBatch() const {
+        (void)index_->CalcDistancesById(query_.data(), batch_ids_.data(), batch_ids_.size());
     }
 
-    REQUIRE(cal_count.load() > 0);
+    void
+    ReadSingle() const {
+        (void)index_->CalcDistanceById(query_.data(), 0);
+    }
+
+    template <typename Read>
+    void
+    CheckTuneWithReaders(bool disable_future_tuning, Read read) const {
+        // Start readers before Tune and let them keep running after it returns.
+        constexpr int reader_count = 4;
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> cal_count{0};
+        std::vector<std::thread> readers;
+        for (int i = 0; i < reader_count; ++i) {
+            readers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_relaxed)) {
+                    read();
+                    cal_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // When future tuning is allowed, retain raw vectors for the next Tune.
+        auto tune_result =
+            index_->Tune(Parameters(true, !disable_future_tuning), disable_future_tuning);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        stop.store(true, std::memory_order_relaxed);
+        for (auto& thread : readers) {
+            thread.join();
+        }
+        CHECK(tune_result.has_value());
+        REQUIRE(cal_count.load() > 0);
+    }
+
+private:
+    static std::string
+    Parameters(bool tuning, bool store_raw_vector) {
+        return fmt::format(R"({{
+            "dtype": "float32",
+            "metric_type": "l2",
+            "dim": {},
+            "index_param": {{
+                "base_quantization_type": "{}",
+                "max_degree": 32,
+                "ef_construction": {},
+                "build_thread_count": 0{}
+            }}
+        }})",
+                           dim,
+                           tuning ? "sq8" : "fp32",
+                           tuning ? 100 : 200,
+                           store_raw_vector ? ", \"store_raw_vector\": true" : "");
+    }
+
+    static constexpr uint32_t dim = 64;
+    static constexpr uint32_t num_vectors = 1000;
+    std::vector<float> vectors_;
+    std::vector<int64_t> ids_;
+    std::vector<float> query_;
+    const std::array<int64_t, 3> batch_ids_{0, 1, 2};
+    vsag::IndexPtr index_;
+};
+
+}  // namespace
+
+TEST_CASE("HGraph Concurrent Tune and CalcDistancesById", "[ft][concurrent][hgraph][pipnn]") {
+    const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
+    CAPTURE(graph_type);
+    const ConcurrentTuneScenario scenario(graph_type);
+    scenario.CheckTuneWithReaders(true, [&] { scenario.ReadBatch(); });
 }
 
 TEST_CASE("HGraph Concurrent Tune and CalcDistanceById (single id)",
           "[ft][concurrent][hgraph][pipnn]") {
-    constexpr uint32_t dim = 64;
-    constexpr uint32_t num_vectors = 1000;
-
-    std::string build_params = R"({
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 64,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 32,
-            "ef_construction": 200,
-            "build_thread_count": 0,
-            "store_raw_vector": true
-        }
-    })";
-
-    std::string tune_params = R"({
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 64,
-        "index_param": {
-            "base_quantization_type": "sq8",
-            "max_degree": 32,
-            "ef_construction": 100,
-            "build_thread_count": 0
-        }
-    })";
-
-    auto seed = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    std::mt19937 rng(seed);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-
-    std::vector<float> vectors(num_vectors * dim);
-    std::vector<int64_t> ids(num_vectors);
-    for (uint32_t i = 0; i < num_vectors; ++i) {
-        ids[i] = static_cast<int64_t>(i);
-        for (uint32_t j = 0; j < dim; ++j) {
-            vectors[i * dim + j] = dist(rng);
-        }
-    }
-
-    auto base = vsag::Dataset::Make();
-    base->NumElements(num_vectors)
-        ->Dim(dim)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
-
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    build_params = WithHGraphGraphType(build_params, graph_type);
-    auto index = vsag::Factory::CreateIndex("hgraph", build_params);
-    REQUIRE(index.has_value());
-    REQUIRE(index.value()->Build(base).has_value());
-
-    std::vector<float> query(vectors.begin(), vectors.begin() + dim);
-
-    std::atomic<bool> stop{false};
-    std::atomic<uint64_t> cal_count{0};
-
-    std::vector<std::thread> readers;
-    for (int i = 0; i < 4; ++i) {
-        readers.emplace_back([&]() {
-            while (!stop.load(std::memory_order_relaxed)) {
-                (void)index.value()->CalcDistanceById(query.data(), 0);
-                cal_count.fetch_add(1, std::memory_order_relaxed);
-            }
-        });
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    auto tune_result = index.value()->Tune(tune_params, true);
-    CHECK(tune_result.has_value());
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    stop.store(true, std::memory_order_relaxed);
-    for (auto& t : readers) {
-        t.join();
-    }
-
-    REQUIRE(cal_count.load() > 0);
+    CAPTURE(graph_type);
+    const ConcurrentTuneScenario scenario(graph_type);
+    scenario.CheckTuneWithReaders(true, [&] { scenario.ReadSingle(); });
 }
 
 TEST_CASE("HGraph Concurrent Tune(disable_future_tuning=false) and CalcDistancesById",
           "[ft][concurrent][hgraph][pipnn]") {
-    constexpr uint32_t dim = 64;
-    constexpr uint32_t num_vectors = 1000;
-
-    std::string build_params = R"({
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 64,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 32,
-            "ef_construction": 200,
-            "build_thread_count": 0,
-            "store_raw_vector": true
-        }
-    })";
-
-    std::string tune_params = R"({
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 64,
-        "index_param": {
-            "base_quantization_type": "sq8",
-            "max_degree": 32,
-            "ef_construction": 100,
-            "build_thread_count": 0,
-            "store_raw_vector": true
-        }
-    })";
-
-    auto seed = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    std::mt19937 rng(seed);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-
-    std::vector<float> vectors(num_vectors * dim);
-    std::vector<int64_t> ids(num_vectors);
-    for (uint32_t i = 0; i < num_vectors; ++i) {
-        ids[i] = static_cast<int64_t>(i);
-        for (uint32_t j = 0; j < dim; ++j) {
-            vectors[i * dim + j] = dist(rng);
-        }
-    }
-
-    auto base = vsag::Dataset::Make();
-    base->NumElements(num_vectors)
-        ->Dim(dim)
-        ->Ids(ids.data())
-        ->Float32Vectors(vectors.data())
-        ->Owner(false);
-
     const auto graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
-    build_params = WithHGraphGraphType(build_params, graph_type);
-    auto index = vsag::Factory::CreateIndex("hgraph", build_params);
-    REQUIRE(index.has_value());
-    REQUIRE(index.value()->Build(base).has_value());
-
-    std::vector<float> query(vectors.begin(), vectors.begin() + dim);
-    std::vector<int64_t> batch_ids = {0, 1, 2};
-
-    std::atomic<bool> stop{false};
-    std::atomic<uint64_t> cal_count{0};
-
-    std::vector<std::thread> readers;
-    for (int i = 0; i < 4; ++i) {
-        readers.emplace_back([&]() {
-            while (!stop.load(std::memory_order_relaxed)) {
-                (void)index.value()->CalcDistancesById(query.data(), batch_ids.data(), 3);
-                cal_count.fetch_add(1, std::memory_order_relaxed);
-            }
-        });
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    auto tune_result = index.value()->Tune(tune_params, false);
-    CHECK(tune_result.has_value());
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    stop.store(true, std::memory_order_relaxed);
-    for (auto& t : readers) {
-        t.join();
-    }
-
-    REQUIRE(cal_count.load() > 0);
+    CAPTURE(graph_type);
+    const ConcurrentTuneScenario scenario(graph_type);
+    scenario.CheckTuneWithReaders(false, [&] { scenario.ReadBatch(); });
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
@@ -6756,16 +4912,19 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                              "[ft][hgraph][cacheio][pr]") {
     auto resource =
         HGraphTestIndex::GetResource(true, fixtures::budget::CurrentCaseIdentity(__FILE__));
-    auto dim = 128;
-    std::string search_param = R"({"hgraph": {"ef_search": 200}})";
+    constexpr int64_t dim = 128;
+    constexpr auto metric = "l2";
+    constexpr uint64_t precise_cache_bytes = 256ULL * 1024 * 1024;
+    constexpr float expected_recall = 0.98F;
+    const std::string search_param = R"({"hgraph": {"ef_search": 200}})";
 
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, "l2");
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, metric);
 
     auto precise_file_path = HGraphTestIndex::dir.GenerateRandomFile(false);
     std::string read_cache_param = fmt::format(R"(
     {{
         "dtype": "float32",
-        "metric_type": "l2",
+        "metric_type": "{}",
         "dim": {},
         "index_param": {{
             "use_reorder": true,
@@ -6778,19 +4937,53 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
              "precise_io_type": "async_io",
              "precise_enable_read_cache": true,
             "precise_file_path": "{}",
-            "precise_cache_total_size": 268435456,
+            "precise_cache_total_size": {},
             "graph_io_type": "block_memory_io"
         }}
     }}
     )",
+                                               metric,
                                                dim,
                                                dim,
-                                               precise_file_path);
+                                               precise_file_path,
+                                               precise_cache_bytes);
 
     auto cache_index = TestIndex::TestFactory(name, read_cache_param, true);
     TestIndex::TestBuildIndex(cache_index, dataset, true);
-    HGraphTestIndex::TestGeneral(cache_index, dataset, search_param, 0.98f);
+    HGraphTestIndex::TestGeneral(cache_index, dataset, search_param, expected_recall);
 }
+
+namespace {
+
+// Own the repeated query rows for both the batch and its single-query oracle.
+class HGraphMultiQueryInput {
+public:
+    HGraphMultiQueryInput(const vsag::DatasetPtr& source, int64_t count)
+        : dim_(source->GetDim()), vectors_(count * dim_) {
+        const auto available = source->GetNumElements();
+        REQUIRE(available > 0);
+        for (int64_t i = 0; i < count; ++i) {
+            std::copy_n(source->GetFloat32Vectors() + (i % available) * dim_,
+                        dim_,
+                        vectors_.data() + i * dim_);
+        }
+    }
+
+    vsag::DatasetPtr
+    Rows(int64_t first, int64_t count) const {
+        return vsag::Dataset::Make()
+            ->NumElements(count)
+            ->Dim(dim_)
+            ->Float32Vectors(vectors_.data() + first * dim_)
+            ->Owner(false);
+    }
+
+private:
+    int64_t dim_;
+    std::vector<float> vectors_;
+};
+
+}  // namespace
 
 static void
 test_hgraph_multi_query_knn_search(const fixtures::HGraphTestIndexPtr& test_index,
@@ -6813,35 +5006,18 @@ test_hgraph_multi_query_knn_search(const fixtures::HGraphTestIndexPtr& test_inde
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
 
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                const HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                             resource->base_count};
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
 
                 TestIndex::TestBuildIndex(index, dataset, true);
 
                 const int64_t num_queries = 5;
                 const int64_t k = 10;
-                int64_t dim_val = dataset->query_->GetDim();
-                int64_t available_queries = dataset->query_->GetNumElements();
 
-                std::vector<float> multi_query_data(num_queries * dim_val);
-                const float* original_queries = dataset->query_->GetFloat32Vectors();
-                for (int64_t i = 0; i < num_queries; ++i) {
-                    int64_t src_idx = i % available_queries;
-                    std::copy(original_queries + src_idx * dim_val,
-                              original_queries + (src_idx + 1) * dim_val,
-                              multi_query_data.data() + i * dim_val);
-                }
-
-                auto multi_query = vsag::Dataset::Make();
-                multi_query->NumElements(num_queries)
-                    ->Dim(dim_val)
-                    ->Float32Vectors(multi_query_data.data())
-                    ->Owner(false);
+                const HGraphMultiQueryInput queries(dataset->query_, num_queries);
+                auto multi_query = queries.Rows(0, num_queries);
 
                 auto multi_result = index->KnnSearch(multi_query, k, search_param_str);
                 REQUIRE(multi_result.has_value());
@@ -6850,11 +5026,7 @@ test_hgraph_multi_query_knn_search(const fixtures::HGraphTestIndexPtr& test_inde
 
                 const auto* multi_ids = multi_result.value()->GetIds();
                 for (int64_t q_idx = 0; q_idx < num_queries; ++q_idx) {
-                    auto single_query = vsag::Dataset::Make();
-                    single_query->NumElements(1)
-                        ->Dim(dim_val)
-                        ->Float32Vectors(multi_query_data.data() + q_idx * dim_val)
-                        ->Owner(false);
+                    auto single_query = queries.Rows(q_idx, 1);
                     auto single_result = index->KnnSearch(single_query, k, search_param_str);
                     REQUIRE(single_result.has_value());
 
@@ -6900,36 +5072,19 @@ test_hgraph_multi_query_range_search(const fixtures::HGraphTestIndexPtr& test_in
                     dim = fixtures::RABITQ_MIN_RACALL_DIM;
                 }
 
-                HGraphTestIndex::HGraphBuildParam build_param(
-                    metric_type, dim, base_quantization_str);
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-
-                auto index = TestIndex::TestFactory(test_index->name, param, true);
-                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                    dim, resource->base_count, metric_type);
+                const HGraphBuildInput input{{metric_type, dim, base_quantization_str},
+                                             resource->base_count};
+                auto index = input.Create(test_index->name);
+                auto dataset = input.MakeDataset();
 
                 TestIndex::TestBuildIndex(index, dataset, true);
 
                 const int64_t num_queries = 3;
-                int64_t dim_val = dataset->query_->GetDim();
-                int64_t available_queries = dataset->query_->GetNumElements();
                 const float radius = 0.5F;
                 const int64_t limited_size = 10;
 
-                std::vector<float> multi_query_data(num_queries * dim_val);
-                const float* original_queries = dataset->query_->GetFloat32Vectors();
-                for (int64_t i = 0; i < num_queries; ++i) {
-                    int64_t src_idx = i % available_queries;
-                    std::copy(original_queries + src_idx * dim_val,
-                              original_queries + (src_idx + 1) * dim_val,
-                              multi_query_data.data() + i * dim_val);
-                }
-
-                auto multi_query = vsag::Dataset::Make();
-                multi_query->NumElements(num_queries)
-                    ->Dim(dim_val)
-                    ->Float32Vectors(multi_query_data.data())
-                    ->Owner(false);
+                const HGraphMultiQueryInput queries(dataset->query_, num_queries);
+                auto multi_query = queries.Rows(0, num_queries);
 
                 auto multi_result =
                     index->RangeSearch(multi_query, radius, search_param_str, limited_size);
@@ -6945,42 +5100,48 @@ HGRAPH_PR_DAILY_CASE("HGraph Multi-Query Range Search",
 
 TEST_CASE("(PR) HGraph Batch SearchWithRequest layout and restore", "[ft][hgraph][pr][batch]") {
     using namespace fixtures;
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
+    constexpr int64_t dim = 16;
+    constexpr int64_t base_count = 128;
+    constexpr int64_t query_count = 2;
+    constexpr int64_t topk = 5;
+    constexpr int64_t padding_label = -1;
+    constexpr auto metric = "l2";
+    HGraphTestIndex::HGraphBuildParam build_param(metric, dim, "fp32");
     const auto params = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
     auto index = TestIndex::TestFactory(HGraphTestIndex::name, params, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 128, "l2");
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
     // Batched queries are a public capability and must be discoverable by callers.
     REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_BATCH_SEARCH));
     auto query = vsag::Dataset::Make();
-    query->NumElements(2)
-        ->Dim(16)
+    query->NumElements(query_count)
+        ->Dim(dim)
         ->Float32Vectors(dataset->base_->GetFloat32Vectors())
         ->Owner(false);
     vsag::SearchRequest request;
     request.mode_ = vsag::SearchMode::KNN_SEARCH;
     request.query_ = query;
-    request.topk_ = 5;
+    request.topk_ = topk;
     request.params_str_ = fmt::format(fixtures::search_param_tmp, 200, false);
     const auto check_batch = [&](const vsag::IndexPtr& target) {
         auto result = target->SearchWithRequest(request);
         REQUIRE(result.has_value());
-        REQUIRE(result.value()->GetNumElements() == 2);
-        REQUIRE(result.value()->GetDim() == 5);
-        for (int64_t row = 0; row < 2; ++row) {
+        REQUIRE(result.value()->GetNumElements() == query_count);
+        REQUIRE(result.value()->GetDim() == topk);
+        for (int64_t row = 0; row < query_count; ++row) {
             auto one_query = vsag::Dataset::Make();
             one_query->NumElements(1)
-                ->Dim(16)
-                ->Float32Vectors(query->GetFloat32Vectors() + row * 16)
+                ->Dim(dim)
+                ->Float32Vectors(query->GetFloat32Vectors() + row * dim)
                 ->Owner(false);
             auto one_request = request;
             one_request.query_ = one_query;
             auto one = target->SearchWithRequest(one_request);
             REQUIRE(one.has_value());
-            REQUIRE(one.value()->GetDim() == 5);
-            for (int64_t col = 0; col < 5; ++col) {
-                REQUIRE(result.value()->GetIds()[row * 5 + col] == one.value()->GetIds()[col]);
-                REQUIRE(result.value()->GetDistances()[row * 5 + col] ==
+            REQUIRE(one.value()->GetDim() == topk);
+            for (int64_t col = 0; col < topk; ++col) {
+                REQUIRE(result.value()->GetIds()[row * topk + col] == one.value()->GetIds()[col]);
+                REQUIRE(result.value()->GetDistances()[row * topk + col] ==
                         one.value()->GetDistances()[col]);
             }
         }
@@ -6992,38 +5153,67 @@ TEST_CASE("(PR) HGraph Batch SearchWithRequest layout and restore", "[ft][hgraph
     REQUIRE(restored->Deserialize(serialized.value()).has_value());
     check_batch(restored);
 
+    const auto check_padding = [&](const vsag::DatasetPtr& result) {
+        REQUIRE(result->GetNumElements() == query_count);
+        REQUIRE(result->GetDim() == topk);
+        for (int64_t i = 0; i < query_count * topk; ++i) {
+            REQUIRE(result->GetIds()[i] == padding_label);
+            REQUIRE(std::isinf(result->GetDistances()[i]));
+        }
+    };
+
+    class RelabelFilter : public vsag::Filter {
+    public:
+        RelabelFilter(vsag::IndexPtr index, int64_t old_label, int64_t new_label)
+            : index_(std::move(index)), old_label_(old_label), new_label_(new_label) {
+        }
+        bool
+        CheckValid(int64_t /*id*/) const override {
+            if (not updated_) {
+                updated_ = true;
+                // Publish during the filter callback, before results are packed.
+                auto result = index_->UpdateId(old_label_, new_label_);
+                update_ok_ = result.has_value() and result.value();
+            }
+            return true;
+        }
+        bool
+        CheckValid(const char* /*data*/) const override {
+            return true;
+        }
+        float
+        ValidRatio() const override {
+            return 1.0F;
+        }
+        vsag::IndexPtr index_;
+        int64_t old_label_;
+        int64_t new_label_;
+        mutable bool updated_ = false;
+        mutable bool update_ok_ = false;
+    };
+
     SECTION("filtered rows are padded") {
         request.enable_filter_ = true;
         request.filter_ = std::make_shared<RejectAllFilter>();
         auto result = restored->SearchWithRequest(request);
         REQUIRE(result.has_value());
-        REQUIRE(result.value()->GetNumElements() == 2);
-        REQUIRE(result.value()->GetDim() == 5);
-        for (int64_t i = 0; i < 10; ++i) {
-            REQUIRE(result.value()->GetIds()[i] == -1);
-            REQUIRE(std::isinf(result.value()->GetDistances()[i]));
-        }
+        check_padding(result.value());
         const auto statistics = vsag::JsonType::Parse(result.value()->GetStatistics());
         REQUIRE(statistics["batch_routes"]["hgraph"].GetUint64() +
                     statistics["batch_routes"]["mci"].GetUint64() +
                     statistics["batch_routes"]["hybrid"].GetUint64() +
                     statistics["batch_routes"]["brute_force"].GetUint64() ==
-                2);
+                query_count);
     }
     SECTION("empty index retains rectangular shape") {
         auto empty = TestIndex::TestFactory(HGraphTestIndex::name, params, true);
         auto result = empty->SearchWithRequest(request);
         REQUIRE(result.has_value());
-        REQUIRE(result.value()->GetNumElements() == 2);
-        REQUIRE(result.value()->GetDim() == 5);
-        for (int64_t i = 0; i < 10; ++i) {
-            REQUIRE(result.value()->GetIds()[i] == -1);
-            REQUIRE(std::isinf(result.value()->GetDistances()[i]));
-        }
+        check_padding(result.value());
     }
     SECTION("active padding label is rejected") {
         const auto old_label = dataset->base_->GetIds()[0];
-        auto update = restored->UpdateId(old_label, -1);
+        auto update = restored->UpdateId(old_label, padding_label);
         REQUIRE(update.has_value());
         REQUIRE(update.value());
         auto result = restored->SearchWithRequest(request);
@@ -7031,37 +5221,8 @@ TEST_CASE("(PR) HGraph Batch SearchWithRequest layout and restore", "[ft][hgraph
         REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
     }
     SECTION("label update during filtering cannot escape as padding") {
-        class RelabelDuringSearchFilter : public vsag::Filter {
-        public:
-            explicit RelabelDuringSearchFilter(vsag::IndexPtr target, int64_t label)
-                : target_(std::move(target)), label_(label) {
-            }
-            bool
-            CheckValid(int64_t /*id*/) const override {
-                if (not updated_) {
-                    updated_ = true;
-                    // Deterministically publish after the initial -1 snapshot,
-                    // before result packing, without timing-dependent sleeps.
-                    auto result = target_->UpdateId(label_, -1);
-                    update_ok_ = result.has_value() and result.value();
-                }
-                return true;
-            }
-            bool
-            CheckValid(const char* /*data*/) const override {
-                return true;
-            }
-            float
-            ValidRatio() const override {
-                return 1.0F;
-            }
-            vsag::IndexPtr target_;
-            int64_t label_;
-            mutable bool updated_ = false;
-            mutable bool update_ok_ = false;
-        };
         auto filter =
-            std::make_shared<RelabelDuringSearchFilter>(restored, dataset->base_->GetIds()[0]);
+            std::make_shared<RelabelFilter>(restored, dataset->base_->GetIds()[0], padding_label);
         request.enable_filter_ = true;
         request.filter_ = filter;
         auto result = restored->SearchWithRequest(request);
@@ -7071,34 +5232,6 @@ TEST_CASE("(PR) HGraph Batch SearchWithRequest layout and restore", "[ft][hgraph
         REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
     }
     SECTION("ordinary callback relabel with a pinned deletion view") {
-        class RelabelFilter : public vsag::Filter {
-        public:
-            RelabelFilter(vsag::IndexPtr index, int64_t old_label, int64_t new_label)
-                : index_(std::move(index)), old_label_(old_label), new_label_(new_label) {
-            }
-            bool
-            CheckValid(int64_t /*id*/) const override {
-                if (not updated_) {
-                    updated_ = true;
-                    auto result = index_->UpdateId(old_label_, new_label_);
-                    update_ok_ = result.has_value() and result.value();
-                }
-                return true;
-            }
-            bool
-            CheckValid(const char* /*data*/) const override {
-                return true;
-            }
-            float
-            ValidRatio() const override {
-                return 1.0F;
-            }
-            vsag::IndexPtr index_;
-            int64_t old_label_;
-            int64_t new_label_;
-            mutable bool updated_ = false;
-            mutable bool update_ok_ = false;
-        };
         const auto old_label = dataset->base_->GetIds()[0];
         const auto removed_label = dataset->base_->GetIds()[1];
         REQUIRE(restored->Remove(removed_label, vsag::RemoveMode::MARK_REMOVE).value());
@@ -7111,38 +5244,10 @@ TEST_CASE("(PR) HGraph Batch SearchWithRequest layout and restore", "[ft][hgraph
         REQUIRE(result.has_value());
     }
     SECTION("callback relabel into a tombstoned label with a pinned deletion view") {
-        class TombstoneRelabelFilter : public vsag::Filter {
-        public:
-            TombstoneRelabelFilter(vsag::IndexPtr index, int64_t old_label, int64_t new_label)
-                : index_(std::move(index)), old_label_(old_label), new_label_(new_label) {
-            }
-            bool
-            CheckValid(int64_t /*id*/) const override {
-                if (not updated_) {
-                    updated_ = true;
-                    auto result = index_->UpdateId(old_label_, new_label_);
-                    update_ok_ = result.has_value() and result.value();
-                }
-                return true;
-            }
-            bool
-            CheckValid(const char* /*data*/) const override {
-                return true;
-            }
-            float
-            ValidRatio() const override {
-                return 1.0F;
-            }
-            vsag::IndexPtr index_;
-            int64_t old_label_;
-            int64_t new_label_;
-            mutable bool updated_ = false;
-            mutable bool update_ok_ = false;
-        };
         const auto old_label = dataset->base_->GetIds()[0];
         const auto removed_label = dataset->base_->GetIds()[1];
         REQUIRE(restored->Remove(removed_label, vsag::RemoveMode::MARK_REMOVE).value());
-        auto filter = std::make_shared<TombstoneRelabelFilter>(restored, old_label, removed_label);
+        auto filter = std::make_shared<RelabelFilter>(restored, old_label, removed_label);
         request.enable_filter_ = true;
         request.filter_ = filter;
         auto result = restored->SearchWithRequest(request);
@@ -7160,44 +5265,148 @@ TEST_CASE("(PR) HGraph Batch SearchWithRequest layout and restore", "[ft][hgraph
     }
 }
 
+TEST_CASE("(PR) HGraph Batch KNN preserves partially filtered rows",
+          "[ft][hgraph][pr][batch][filter]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t base_count = 16;
+    constexpr int64_t query_count = 2;
+    constexpr int64_t topk = 5;
+    constexpr std::array<int64_t, 3> admitted_ids{101, 104, 109};
+    constexpr auto admitted_count = static_cast<int64_t>(admitted_ids.size());
+    class SelectiveFilter : public vsag::Filter {
+    public:
+        explicit SelectiveFilter(std::array<int64_t, admitted_count> ids) : ids_(ids) {
+        }
+
+        bool
+        CheckValid(int64_t id) const override {
+            return std::find(ids_.begin(), ids_.end(), id) != ids_.end();
+        }
+        float
+        ValidRatio() const override {
+            return static_cast<float>(ids_.size()) / base_count;
+        }
+
+    private:
+        const std::array<int64_t, admitted_count> ids_;
+    };
+
+    std::array<int64_t, base_count> ids{};
+    std::array<float, base_count * dim> vectors{};
+    for (int64_t i = 0; i < base_count; ++i) {
+        ids[i] = 100 + i;
+        vectors[i * dim] = 4 * i;
+    }
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(base_count)
+                    ->Dim(dim)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Owner(false);
+    const auto build_params = fmt::format(R"({{
+        "dtype":"float32", "metric_type":"l2", "dim":{},
+        "index_param":{{"base_quantization_type":"fp32","max_degree":8,"ef_construction":32}}
+    }})",
+                                          dim);
+    const auto created = vsag::Factory::CreateIndex("hgraph", build_params);
+    REQUIRE(created.has_value());
+    const auto& index = created.value();
+    REQUIRE(index->CheckFeature(vsag::SUPPORT_BATCH_SEARCH));
+    REQUIRE(index->Build(base).has_value());
+
+    std::array<float, query_count * dim> queries{5, 0, 0, 0, 35, 0, 0, 0};
+    const auto query_rows = [&](int64_t first_row, int64_t count) {
+        return vsag::Dataset::Make()
+            ->NumElements(count)
+            ->Dim(dim)
+            ->Float32Vectors(queries.data() + first_row * dim)
+            ->Owner(false);
+    };
+    vsag::SearchRequest request;
+    request.mode_ = vsag::SearchMode::KNN_SEARCH;
+    request.query_ = query_rows(0, query_count);
+    request.topk_ = topk;
+    request.enable_filter_ = true;
+    request.filter_ = std::make_shared<SelectiveFilter>(admitted_ids);
+    // Force exact filtered search so this checks layout, not approximate recall.
+    request.params_str_ = R"({"hgraph":{"ef_search":32,"brute_force_threshold":1.0}})";
+    const auto batch = index->SearchWithRequest(request);
+    REQUIRE(batch.has_value());
+    REQUIRE(batch.value()->GetNumElements() == query_count);
+    REQUIRE(batch.value()->GetDim() == topk);
+
+    // The same eligible labels rank differently for each query row.
+    constexpr int64_t expected_ids[query_count][admitted_count]{{101, 104, 109}, {109, 104, 101}};
+    constexpr float expected_l2[query_count][admitted_count]{{1, 121, 961}, {1, 361, 961}};
+    for (int64_t row = 0; row < query_count; ++row) {
+        CAPTURE(row);
+        auto single_request = request;
+        single_request.query_ = query_rows(row, 1);
+        const auto single = index->SearchWithRequest(single_request);
+        REQUIRE(single.has_value());
+        REQUIRE(single.value()->GetNumElements() == 1);
+        REQUIRE(single.value()->GetDim() == admitted_count);
+        for (int64_t col = 0; col < topk; ++col) {
+            CAPTURE(col);
+            const auto offset = row * topk + col;
+            if (col < admitted_count) {
+                REQUIRE(batch.value()->GetIds()[offset] == expected_ids[row][col]);
+                REQUIRE(batch.value()->GetDistances()[offset] == expected_l2[row][col]);
+                REQUIRE(batch.value()->GetIds()[offset] == single.value()->GetIds()[col]);
+                REQUIRE(batch.value()->GetDistances()[offset] ==
+                        single.value()->GetDistances()[col]);
+            } else {
+                REQUIRE(batch.value()->GetIds()[offset] == -1);
+                REQUIRE(batch.value()->GetDistances()[offset] ==
+                        std::numeric_limits<float>::infinity());
+            }
+        }
+    }
+}
+
 TEST_CASE("HGraph dense Dataset single-ID distance contract", "[hgraph][distance_contract]") {
     using namespace fixtures;
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
-    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
+    constexpr int64_t dim = 16;
+    const HGraphBuildInput input{{"l2", dim, "fp32"}, 256};
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
-    auto query = vsag::Dataset::Make()
-                     ->NumElements(1)
-                     ->Dim(16)
-                     ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-                     ->Owner(false);
+    const auto query_view = [&](int64_t rows, int64_t query_dim) {
+        return vsag::Dataset::Make()
+            ->NumElements(rows)
+            ->Dim(query_dim)
+            ->Float32Vectors(dataset->base_->GetFloat32Vectors())
+            ->Owner(false);
+    };
+    const auto query = query_view(1, dim);
     const auto id = dataset->base_->GetIds()[0];
     auto raw = index->CalcDistanceById(query->GetFloat32Vectors(), id);
     auto wrapped = index->CalcDistanceById(query, id);
     REQUIRE(raw.has_value());
     REQUIRE(wrapped.has_value());
     REQUIRE(raw.value() == wrapped.value());
-    query->Dim(15);
-    REQUIRE_FALSE(index->CalcDistanceById(query, id).has_value());
-    query->Dim(16)->NumElements(2);
-    REQUIRE_FALSE(index->CalcDistanceById(query, id).has_value());
+    const auto wrong_dim = query_view(1, dim - 1);
+    REQUIRE_FALSE(index->CalcDistanceById(wrong_dim, id).has_value());
+    const auto multiple_rows = query_view(2, dim);
+    REQUIRE_FALSE(index->CalcDistanceById(multiple_rows, id).has_value());
     REQUIRE_FALSE(index->CalcDistanceById(vsag::DatasetPtr{}, id).has_value());
 }
 
 TEST_CASE("HGraph empty index distance validation", "[hgraph][distance_contract]") {
     using namespace fixtures;
-    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
+    constexpr int64_t dim = 16;
+    HGraphTestIndex::HGraphBuildParam build_param("l2", dim, "fp32");
     auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
     auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
-    float query[16] = {};
+    float query[dim] = {};
     int64_t ids[] = {100, 200};
+    constexpr int64_t id_count = std::size(ids);
     auto single = index->CalcDistanceById(query, ids[0]);
     REQUIRE_FALSE(single.has_value());
     REQUIRE(single.error().type == vsag::ErrorType::INVALID_ARGUMENT);
-    auto batch = index->CalcDistancesById(query, ids, 2);
+    auto batch = index->CalcDistancesById(query, ids, id_count);
     REQUIRE(batch.has_value());
-    REQUIRE(batch.value()->GetDim() == 2);
+    REQUIRE(batch.value()->GetDim() == id_count);
     REQUIRE(std::isnan(batch.value()->GetDistances()[0]));
     REQUIRE(std::isnan(batch.value()->GetDistances()[1]));
     REQUIRE_FALSE(batch.value()->GetValids()[0]);
@@ -7206,30 +5415,33 @@ TEST_CASE("HGraph empty index distance validation", "[hgraph][distance_contract]
     REQUIRE(empty.has_value());
     REQUIRE(empty.value()->GetDim() == 0);
     REQUIRE_FALSE(index->CalcDistancesById(query, ids, -1).has_value());
-    REQUIRE_FALSE(index->CalcDistancesById(query, ids, 2, true, 0).has_value());
-    REQUIRE_FALSE(index->CalcDistancesById(query, nullptr, 2).has_value());
+    REQUIRE_FALSE(index->CalcDistancesById(query, ids, id_count, true, 0).has_value());
+    REQUIRE_FALSE(index->CalcDistancesById(query, nullptr, id_count).has_value());
     REQUIRE_FALSE(index->CalcDistanceById(static_cast<const float*>(nullptr), ids[0]).has_value());
 }
 
-TEST_CASE("HGraph concurrent Add with small resize step does not race",
-          "[hgraph][concurrent][tsan]") {
-    // End-to-end counterpart of the LabelTable unit test.  Adding
-    // concurrently from many threads without a prior Build forces
-    // frequent HGraph::resize -> LabelTable::Resize.  With
-    // resize_increase_count_bit:1, every insertion batch can trigger
-    // a reallocation, maximising overlap between the Insert on one
-    // thread and the Resize on another.  TSan must find no data race.
+namespace {
+
+void
+CheckConcurrentAddWithSmallResize(bool force_remove) {
     constexpr int kThreads = 8;
     constexpr int64_t kVectorCount = 2000;
     constexpr int64_t kDim = 32;
 
-    const char* kHgraphParam = R"END(
-        {"dtype":"float32","metric_type":"l2","dim":32,
-         "index_param":{"max_degree":8,"ef_construction":20,
-                        "build_thread_count":1,"resize_increase_count_bit":1}}
-    )END";
-
-    auto index = vsag::Factory::CreateIndex("hgraph", kHgraphParam).value();
+    nlohmann::json params = {
+        {"dtype", "float32"},
+        {"metric_type", "l2"},
+        {"dim", kDim},
+        {"index_param",
+         {{"max_degree", 8},
+          {"ef_construction", 20},
+          {"build_thread_count", 1},
+          {"resize_increase_count_bit", 1}}},
+    };
+    if (force_remove) {
+        params["index_param"]["support_force_remove"] = true;
+    }
+    auto index = vsag::Factory::CreateIndex("hgraph", params.dump()).value();
 
     std::vector<float> vectors(static_cast<size_t>(kVectorCount * kDim), 0.5f);
     for (int64_t i = 0; i < kVectorCount; ++i) {
@@ -7274,6 +5486,19 @@ TEST_CASE("HGraph concurrent Add with small resize step does not race",
 
     REQUIRE(add_failures.load() == 0);
     REQUIRE(index->GetNumElements() == kVectorCount);
+}
+
+}  // namespace
+
+TEST_CASE("HGraph concurrent Add with small resize step does not race",
+          "[hgraph][concurrent][tsan]") {
+    // End-to-end counterpart of the LabelTable unit test.  Adding
+    // concurrently from many threads without a prior Build forces
+    // frequent HGraph::resize -> LabelTable::Resize.  With
+    // resize_increase_count_bit:1, every insertion batch can trigger
+    // a reallocation, maximising overlap between the Insert on one
+    // thread and the Resize on another.  TSan must find no data race.
+    CheckConcurrentAddWithSmallResize(/*force_remove=*/false);
 }
 
 TEST_CASE("HGraph concurrent Add with force-remove flag does not race in codes storage",
@@ -7286,62 +5511,7 @@ TEST_CASE("HGraph concurrent Add with force-remove flag does not race in codes s
     // in prepare_add_batch).  Before the fix the two paths had no common
     // lock and a concurrent resize could free storage while InsertVector
     // was writing into it, yielding garbage offset/size in ByteIO::Write.
-    constexpr int kThreads = 8;
-    constexpr int64_t kVectorCount = 2000;
-    constexpr int64_t kDim = 32;
-
-    const char* kHgraphParam = R"END(
-        {"dtype":"float32","metric_type":"l2","dim":32,
-         "index_param":{"max_degree":8,"ef_construction":20,
-                        "build_thread_count":1,"resize_increase_count_bit":1,
-                        "support_force_remove":true}}
-    )END";
-
-    auto index = vsag::Factory::CreateIndex("hgraph", kHgraphParam).value();
-
-    std::vector<float> vectors(static_cast<size_t>(kVectorCount * kDim), 0.5f);
-    for (int64_t i = 0; i < kVectorCount; ++i) {
-        vectors[static_cast<size_t>(i * kDim)] += static_cast<float>(i) * 1e-6f;
-    }
-
-    std::atomic<bool> go{false};
-    std::atomic<int> ready{0};
-    std::atomic<int> add_failures{0};
-    std::vector<std::thread> threads;
-    threads.reserve(kThreads);
-
-    for (int t = 0; t < kThreads; ++t) {
-        threads.emplace_back([&, t]() {
-            ready.fetch_add(1, std::memory_order_release);
-            while (not go.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
-            int64_t chunk = kVectorCount / kThreads;
-            int64_t start = t * chunk;
-            int64_t end = (t == kThreads - 1) ? kVectorCount : start + chunk;
-            auto ds = vsag::Dataset::Make();
-            ds->Dim(kDim)->NumElements(1)->Owner(false);
-            for (int64_t i = start; i < end; ++i) {
-                ds->Ids(&i)->Float32Vectors(vectors.data() + i * kDim);
-                auto res = index->Add(ds);
-                if (not res.has_value()) {
-                    add_failures.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-        });
-    }
-
-    while (ready.load(std::memory_order_acquire) < kThreads) {
-        std::this_thread::yield();
-    }
-    go.store(true, std::memory_order_release);
-
-    for (auto& th : threads) {
-        th.join();
-    }
-
-    REQUIRE(add_failures.load() == 0);
-    REQUIRE(index->GetNumElements() == kVectorCount);
+    CheckConcurrentAddWithSmallResize(/*force_remove=*/true);
 }
 
 namespace {
@@ -7380,10 +5550,19 @@ TEST_CASE("HGraph filtered search keeps bridges between filter-rejected nodes",
 
     // The eligible vectors sit at the far end of a chain of rejected vectors, so a search that
     // discards rejected neighbors can never reach them from the query side.
-    auto build_param = R"({"dtype":"float32","metric_type":"l2","dim":4,
-        "index_param":{"base_quantization_type":"fp32","max_degree":16,"ef_construction":100}})";
-    auto search_param = R"({"hgraph":{"ef_search":50,"skip_ratio":1.0}})";
-    auto wide_search_param = R"({"hgraph":{"ef_search":400,"skip_ratio":1.0}})";
+    const auto build_param = fmt::format(R"({{"dtype":"float32","metric_type":"l2","dim":{},
+        "index_param":{{"base_quantization_type":"fp32","max_degree":16,"ef_construction":100}}}})",
+                                         dim);
+    constexpr int64_t search_ef = 50;
+    const auto search_parameters = [](int64_t ef_search, int parallelism = 0) {
+        nlohmann::json params{{"hgraph", {{"ef_search", ef_search}, {"skip_ratio", 1.0}}}};
+        if (parallelism > 0) {
+            params["hgraph"]["parallelism"] = parallelism;
+        }
+        return params.dump();
+    };
+    const auto search_param = search_parameters(search_ef);
+    const auto wide_search_param = search_parameters(count);
 
     std::vector<float> query_vector(dim, 0.0F);
     auto query = vsag::Dataset::Make();
@@ -7409,7 +5588,9 @@ TEST_CASE("HGraph filtered search keeps bridges between filter-rejected nodes",
                 vectors[i * dim + d] = noise(rng);
             }
         }
-        auto candidate = engine.CreateIndex("hgraph", build_param).value();
+        auto created = engine.CreateIndex("hgraph", build_param);
+        REQUIRE(created.has_value());
+        auto candidate = created.value();
         auto base = vsag::Dataset::Make();
         base->NumElements(count)
             ->Dim(dim)
@@ -7456,8 +5637,8 @@ TEST_CASE("HGraph filtered search keeps bridges between filter-rejected nodes",
     }
     SECTION("parallel search") {
         auto filter = std::make_shared<IdSetFilter3290>(eligible, static_cast<uint64_t>(count));
-        auto result = index->KnnSearch(
-            query, k, R"({"hgraph":{"ef_search":50,"skip_ratio":1.0,"parallelism":2}})", filter);
+        auto result =
+            index->KnnSearch(query, k, search_parameters(search_ef, /*parallelism=*/2), filter);
         REQUIRE(result.has_value());
         REQUIRE(result.value()->GetDim() == k);
         for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
@@ -7504,10 +5685,9 @@ TEST_CASE("(PR) HGraph iterator search via SearchWithRequest with k>1 paging",
         }
     })";
 
-    HGraphTestIndex::HGraphBuildParam build_param("l2", kDim, "fp32");
-    auto build_str = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
-    auto index = TestIndex::TestFactory(HGraphTestIndex::name, build_str, true);
-    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(kDim, kBaseCount, "l2");
+    const HGraphBuildInput input{{"l2", kDim, "fp32"}, kBaseCount};
+    auto index = input.Create(HGraphTestIndex::name);
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
 
     auto query = vsag::Dataset::Make();
@@ -7527,6 +5707,16 @@ TEST_CASE("(PR) HGraph iterator search via SearchWithRequest with k>1 paging",
     std::vector<int64_t> baseline_ids(baseline_result.value()->GetIds(),
                                       baseline_result.value()->GetIds() + kTopK);
 
+    const auto page_request =
+        [&](int64_t page_size, vsag::IteratorContext*& context, bool is_last) {
+            auto request = baseline_req;
+            request.topk_ = page_size;
+            request.enable_iterator_search_ = true;
+            request.p_iter_ctx_ = &context;
+            request.is_last_search_ = is_last;
+            return request;
+        };
+
     // Iterator search via SearchWithRequest with kPageK > 1.
     vsag::IteratorContext* iter_ctx = nullptr;
     std::vector<int64_t> pages_ids;
@@ -7537,13 +5727,7 @@ TEST_CASE("(PR) HGraph iterator search via SearchWithRequest with k>1 paging",
             is_last = true;
         }
 
-        vsag::SearchRequest req;
-        req.topk_ = kPageK;
-        req.params_str_ = kSearchParam;
-        req.query_ = query;
-        req.enable_iterator_search_ = true;
-        req.p_iter_ctx_ = &iter_ctx;
-        req.is_last_search_ = is_last;
+        const auto req = page_request(kPageK, iter_ctx, is_last);
 
         auto page = index->SearchWithRequest(req);
         REQUIRE(page.has_value());
@@ -7585,13 +5769,7 @@ TEST_CASE("(PR) HGraph iterator search via SearchWithRequest with k>1 paging",
     {
         // Do a few regular page fetches to fill the discard heap.
         for (int i = 0; i < 3; ++i) {
-            vsag::SearchRequest fill_req;
-            fill_req.topk_ = 1;
-            fill_req.params_str_ = kSearchParam;
-            fill_req.query_ = query;
-            fill_req.enable_iterator_search_ = true;
-            fill_req.p_iter_ctx_ = &iter_ctx;
-            fill_req.is_last_search_ = false;
+            const auto fill_req = page_request(1, iter_ctx, /*is_last=*/false);
 
             auto page = index->SearchWithRequest(fill_req);
             REQUIRE(page.has_value());
@@ -7599,13 +5777,7 @@ TEST_CASE("(PR) HGraph iterator search via SearchWithRequest with k>1 paging",
         }
 
         // Now drain with is_last=true — should return accumulated discard heap.
-        vsag::SearchRequest drain_req;
-        drain_req.topk_ = 100;  // large enough to get all discarded
-        drain_req.params_str_ = kSearchParam;
-        drain_req.query_ = query;
-        drain_req.enable_iterator_search_ = true;
-        drain_req.p_iter_ctx_ = &iter_ctx;
-        drain_req.is_last_search_ = true;
+        const auto drain_req = page_request(100, iter_ctx, /*is_last=*/true);
 
         auto drain_result = index->SearchWithRequest(drain_req);
         REQUIRE(drain_result.has_value());
@@ -7617,13 +5789,7 @@ TEST_CASE("(PR) HGraph iterator search via SearchWithRequest with k>1 paging",
     // is_last_search=true with no prior discard: should return empty.
     {
         vsag::IteratorContext* fresh_ctx = nullptr;
-        vsag::SearchRequest direct_drain_req;
-        direct_drain_req.topk_ = 1;
-        direct_drain_req.params_str_ = kSearchParam;
-        direct_drain_req.query_ = query;
-        direct_drain_req.enable_iterator_search_ = true;
-        direct_drain_req.p_iter_ctx_ = &fresh_ctx;
-        direct_drain_req.is_last_search_ = true;
+        const auto direct_drain_req = page_request(1, fresh_ctx, /*is_last=*/true);
 
         auto result = index->SearchWithRequest(direct_drain_req);
         REQUIRE(result.has_value());

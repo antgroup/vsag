@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fmt/format.h>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include "vsag/vsag.h"
@@ -20,17 +22,24 @@ TEST_CASE("Engine uses the supported index registry", "[ft][engine]") {
     vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(), nullptr);
     vsag::Engine engine(&resource);
 
-    auto supported = engine.CreateIndex("brute_force", R"(
-    {
+    constexpr int64_t kDim = 4;
+    constexpr int64_t kQueryRow = 2;
+    constexpr int64_t kTopK = 1;
+    const auto params = fmt::format(R"(
+    {{
         "dtype": "float32",
         "metric_type": "l2",
-        "dim": 4,
-        "index_param": {
+        "dim": {},
+        "index_param": {{
             "base_quantization_type": "fp32"
-        }
-    }
-    )");
+        }}
+    }}
+    )",
+                                    kDim);
+    auto supported = engine.CreateIndex("brute_force", params);
     REQUIRE(supported.has_value());
+
+    CHECK(supported.value()->GetIndexType() == vsag::IndexType::BRUTEFORCE);
 
     std::vector<int64_t> ids = {0, 1, 2, 3};
     std::vector<float> vectors = {
@@ -53,7 +62,7 @@ TEST_CASE("Engine uses the supported index registry", "[ft][engine]") {
     };
     auto base = vsag::Dataset::Make()
                     ->NumElements(ids.size())
-                    ->Dim(4)
+                    ->Dim(kDim)
                     ->Ids(ids.data())
                     ->Float32Vectors(vectors.data())
                     ->Owner(false);
@@ -62,13 +71,14 @@ TEST_CASE("Engine uses the supported index registry", "[ft][engine]") {
 
     auto query = vsag::Dataset::Make()
                      ->NumElements(1)
-                     ->Dim(4)
-                     ->Float32Vectors(vectors.data() + 8)
+                     ->Dim(kDim)
+                     ->Float32Vectors(vectors.data() + kQueryRow * kDim)
                      ->Owner(false);
-    auto search_result = supported.value()->KnnSearch(query, 1, "{}");
+    auto search_result = supported.value()->KnnSearch(query, kTopK, "{}");
     REQUIRE(search_result.has_value());
-    REQUIRE(search_result.value()->GetDim() == 1);
-    REQUIRE(search_result.value()->GetIds()[0] == 2);
+    REQUIRE(search_result.value()->GetDim() == kTopK);
+    REQUIRE(search_result.value()->GetIds()[0] == ids[kQueryRow]);
+    CHECK(search_result.value()->GetDistances()[0] == 0.0F);
 
     for (const auto* removed_name : {"hnsw", "fresh_hnsw", "diskann"}) {
         auto removed =

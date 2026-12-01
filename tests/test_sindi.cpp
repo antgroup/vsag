@@ -19,6 +19,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <unordered_set>
 
 #include "allocator/memory_record_allocator.h"
 #include "framework/daily_test_plan.h"
@@ -103,6 +104,55 @@ TestDatasetPool SINDITestIndex::pool{};
 
 }  // namespace fixtures
 
+namespace {
+
+class ScopedBlockSizeLimit {
+public:
+    explicit ScopedBlockSizeLimit(uint64_t limit)
+        : original_(vsag::Options::Instance().block_size_limit()) {
+        vsag::Options::Instance().set_block_size_limit(limit);
+    }
+    ScopedBlockSizeLimit(const ScopedBlockSizeLimit&) = delete;
+    ScopedBlockSizeLimit&
+    operator=(const ScopedBlockSizeLimit&) = delete;
+    ~ScopedBlockSizeLimit() {
+        vsag::Options::Instance().set_block_size_limit(original_);
+    }
+
+private:
+    uint64_t original_;
+};
+
+vsag::DatasetPtr
+BorrowFirstSparseQuery(const vsag::DatasetPtr& base) {
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->SparseVectors(base->GetSparseVectors())->Owner(false);
+    return query;
+}
+
+constexpr int64_t reasoning_topk = 5;
+constexpr int64_t unknown_label = 99999999;
+constexpr int64_t sindi_v2_window_size = 10000;
+constexpr int64_t sindi_v2_base_count = sindi_v2_window_size + 1;
+
+std::string
+SindiV2ReasoningBuildParams() {
+    return fmt::format(R"({{
+        "dim": 16, "dtype": "sparse", "metric_type": "ip",
+        "index_param": {{
+            "use_reorder": true, "doc_prune_ratio": 0.0, "window_size": {},
+            "term_id_limit": 2000, "use_quantization": false, "remap_term_ids": false
+        }}
+    }})",
+                       sindi_v2_window_size);
+}
+
+constexpr auto sindi_v2_search_params = R"({"sindi_v2":{
+    "n_candidate": 20, "query_prune_ratio": 0.0, "term_prune_ratio": 0.0
+}})";
+
+}  // namespace
+
 // RejectAllFilter for testing
 class RejectAllFilter : public vsag::Filter {
 public:
@@ -119,63 +169,50 @@ public:
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "Invalid Build and Search Parameter",
                              "[ft][build][search][sindi]") {
+    const fixtures::SINDIParam baseline;
+    const auto require_invalid_build = [](const fixtures::SINDIParam& params) {
+        const auto result = vsag::Factory::CreateIndex("sindi", GenerateBuildParameter(params));
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    };
+
     SECTION("invalid doc_prune_ratio") {
-        fixtures::SINDIParam param;
-        param.doc_prune_ratio = 0.99;
-        REQUIRE_NOTHROW(
-            TestFactory("sindi", fixtures::SINDITestIndex::GenerateBuildParameter(param), true));
-        param.doc_prune_ratio = 1.0;
-        REQUIRE_THROWS(
-            TestFactory("sindi", fixtures::SINDITestIndex::GenerateBuildParameter(param), false));
-        param.doc_prune_ratio = -0.1;
-        REQUIRE_THROWS(
-            TestFactory("sindi", fixtures::SINDITestIndex::GenerateBuildParameter(param), false));
+        auto params = baseline;
+        params.doc_prune_ratio = 0.99;
+        REQUIRE_NOTHROW(TestFactory("sindi", GenerateBuildParameter(params), true));
+        for (const float ratio : {1.0F, -0.1F}) {
+            CAPTURE(ratio);
+            params.doc_prune_ratio = ratio;
+            require_invalid_build(params);
+        }
     }
 
     SECTION("invalid window_size") {
-        fixtures::SINDIParam param;
-        param.window_size = 5000;
-        REQUIRE_THROWS(
-            TestFactory("sindi", fixtures::SINDITestIndex::GenerateBuildParameter(param), false));
-        param.window_size = 1100000;
-        REQUIRE_THROWS(
-            TestFactory("sindi", fixtures::SINDITestIndex::GenerateBuildParameter(param), false));
+        for (const int window_size : {5000, 1100000}) {
+            CAPTURE(window_size);
+            auto params = baseline;
+            params.window_size = window_size;
+            require_invalid_build(params);
+        }
     }
-    fixtures::SINDIParam param;
-    param.window_size = 10000;
-    auto build_param = fixtures::SINDITestIndex::GenerateBuildParameter(param);
-    auto index = TestFactory("sindi", build_param, true);
+
+    auto index = TestFactory("sindi", GenerateBuildParameter(baseline), true);
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     REQUIRE(index->GetIndexType() == vsag::IndexType::SINDI);
     TestBuildIndex(index, dataset, true);
-    {
-        auto invalid_search_param = R"({
-            "sindi": {
-                "n_candidate": -1,
-                "query_prune_ratio": 0.0,
-                "term_prune_ratio": 0.0
-            }
-        })";
-        TestKnnSearch(index, dataset, invalid_search_param, 0.99, false);
-        invalid_search_param = R"({
-            "sindi":{
-                "n_candidate": 10,
-                "query_prune_ratio": 1.0,
-                "term_prune_ratio": 0.0
-            }
-        })";
-        TestKnnSearch(index, dataset, invalid_search_param, 0.99, false);
-        invalid_search_param = R"({
-            "sindi":{
-                "n_candidate": 10,
-                "query_prune_ratio": 0.0,
-                "term_prune_ratio": -0.1
-            }
-        })";
-        TestKnnSearch(index, dataset, invalid_search_param, 0.99, false);
+
+    for (const auto* invalid_search :
+         {R"({"sindi":{"n_candidate":-1,"query_prune_ratio":0.0,"term_prune_ratio":0.0}})",
+          R"({"sindi":{"n_candidate":10,"query_prune_ratio":1.0,"term_prune_ratio":0.0}})",
+          R"({"sindi":{"n_candidate":10,"query_prune_ratio":0.0,"term_prune_ratio":-0.1}})"}) {
+        CAPTURE(invalid_search);
+        TestKnnSearch(index, dataset, invalid_search, 0.99, false);
     }
+
     // invalid multi data
-    int64_t ids[2] = {114, 514};
+    constexpr int64_t good_id = 114;
+    constexpr int64_t bad_id = 514;
+    int64_t ids[2] = {good_id, bad_id};
     vsag::SparseVector invalid_sv_array[2];
     std::vector<uint32_t> sv_ids = {100};
     std::vector<float> sv_vals = {0.5};
@@ -190,18 +227,19 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     REQUIRE(insert_result.has_value());
     auto failed_ids = insert_result.value();
     REQUIRE(failed_ids.size() == 1);
-    REQUIRE(failed_ids[0] == ids[1]);
+    REQUIRE(failed_ids[0] == bad_id);
 
     // invalid single data
+    constexpr int64_t invalid_id = 7777;
     vsag::SparseVector sparse_vector;
-    int64_t id = 7777;
     sparse_vector.len_ = 0;
     auto data = vsag::Dataset::Make();
-    data->NumElements(1)->Owner(false)->SparseVectors(&sparse_vector)->Ids(&id);
+    data->NumElements(1)->Owner(false)->SparseVectors(&sparse_vector)->Ids(&invalid_id);
     insert_result = index->Add(data);
     REQUIRE(insert_result.has_value());
     failed_ids = insert_result.value();
-    REQUIRE(failed_ids[0] == id);
+    REQUIRE(failed_ids.size() == 1);
+    REQUIRE(failed_ids[0] == invalid_id);
     auto search_result = index->KnnSearch(data, 1, search_param);
     REQUIRE_FALSE(search_result.has_value());
 }
@@ -217,12 +255,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     REQUIRE(index->GetIndexType() == vsag::IndexType::SINDI);
     TestContinueAdd(index, dataset, true);
     TestGetRawVectorByIds(index, dataset, true);
-    TestKnnSearch(index, dataset, search_param, 0.99, true);
-    TestSearchAllocator(index, dataset, search_param, 0.99, true);
-    TestRangeSearch(index, dataset, search_param, 0.99, 10, true);
+    constexpr float expected_recall = 0.99F;
+    TestKnnSearch(index, dataset, search_param, expected_recall, true);
+    TestSearchAllocator(index, dataset, search_param, expected_recall, true);
+    TestRangeSearch(index, dataset, search_param, expected_recall, 10, true);
     TestRangeSearch(index, dataset, search_param, 0.49, 5, true);
-    TestFilterSearch(index, dataset, search_param, 0.99, true);
-    TestConcurrentKnnSearch(index, dataset, search_param, 0.99, true);
+    TestFilterSearch(index, dataset, search_param, expected_recall, true);
+    TestConcurrentKnnSearch(index, dataset, search_param, expected_recall, true);
     TestGetMinAndMaxId(index, dataset, true);
     TestCalcDistanceById(index, dataset, 1e-4, true, true);
     TestBatchCalcDistanceById(index, dataset, 1e-4, true, true);
@@ -259,10 +298,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     vsag::SparseVector query_vector{1, term_ids.data(), query_value.data()};
     auto query = vsag::Dataset::Make();
     query->NumElements(1)->SparseVectors(&query_vector)->Owner(false);
-    auto result = index->KnnSearch(query,
-                                   1,
-                                   R"({"sindi":{"n_candidate":1,"query_prune_ratio":0.0,
-                                   "term_prune_ratio":0.0},"threshold":1.0})");
+    const std::string search_params = R"({"sindi":{"n_candidate":1,"query_prune_ratio":0.0,
+        "term_prune_ratio":0.0},"threshold":1.0})";
+    auto result = index->KnnSearch(query, 1, search_params);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 1);
     REQUIRE(result.value()->GetIds()[0] == 20);
@@ -297,10 +335,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     vsag::SparseVector query_vector{1, &query_term, &query_value};
     auto query = vsag::Dataset::Make();
     query->NumElements(1)->SparseVectors(&query_vector)->Owner(false);
-    auto result = index->KnnSearch(query,
-                                   1,
-                                   R"({"sindi":{"n_candidate":1,"query_prune_ratio":0.0,
-                                   "term_prune_ratio":0.0},"threshold":0.5})");
+    const std::string search_params = R"({"sindi":{"n_candidate":1,"query_prune_ratio":0.0,
+        "term_prune_ratio":0.0},"threshold":0.5})";
+    auto result = index->KnnSearch(query, 1, search_params);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 0);
 }
@@ -332,10 +369,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     vsag::SparseVector query_vector{1, &query_term, &query_value};
     auto query = vsag::Dataset::Make();
     query->NumElements(1)->SparseVectors(&query_vector)->Owner(false);
-    auto result = index->KnnSearch(query,
-                                   2,
-                                   R"({"sindi":{"n_candidate":2,"query_prune_ratio":0.0,
-                                   "term_prune_ratio":0.0},"threshold":0.5})");
+    const std::string search_params = R"({"sindi":{"n_candidate":2,"query_prune_ratio":0.0,
+        "term_prune_ratio":0.0},"threshold":0.5})";
+    auto result = index->KnnSearch(query, 2, search_params);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 1);
     REQUIRE(result.value()->GetIds()[0] == 10);
@@ -360,14 +396,20 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex, "SINDI Analyze", "[ft][an
     REQUIRE(stats.Contains("mean_doc_retained"));
     REQUIRE(stats.Contains("recall_base"));
 
+    constexpr int64_t analysis_query_count = 5;
+    constexpr int64_t analysis_topk = 10;
+    constexpr float query_prune_ratio = 0.2F;
+    REQUIRE(dataset->query_->GetNumElements() >= analysis_query_count);
+    auto queries = vsag::Dataset::Make();
+    queries->NumElements(analysis_query_count)
+        ->Dim(dataset->query_->GetDim())
+        ->SparseVectors(dataset->query_->GetSparseVectors())
+        ->Owner(false);
     vsag::SearchRequest request;
-    request.topk_ = 10;
-    request.params_str_ = fixtures::SINDITestIndex::GenerateSearchParameter(0.2F);
-    request.query_ = dataset->query_;
-    auto raw_query_count = dataset->query_->GetNumElements();
-    dataset->query_->NumElements(5);
+    request.topk_ = analysis_topk;
+    request.params_str_ = GenerateSearchParameter(query_prune_ratio);
+    request.query_ = queries;
     auto analyze = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
-    dataset->query_->NumElements(raw_query_count);
 
     REQUIRE(analyze.Contains("recall_query"));
     REQUIRE(analyze.Contains("time_cost_query"));
@@ -403,14 +445,19 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto build_param = fixtures::SINDITestIndex::GenerateBuildParameter(param);
     auto search_param_with_prune_ratio =
         fixtures::SINDITestIndex::GenerateSearchParameter(DAILY_GENERATE(0.0F, 0.2F));
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = DAILY_GENERATE(1024 * 1024 * 2);
-    auto metric_type = DAILY_GENERATE("ip");
+    const auto size = DAILY_GENERATE(1024 * 1024 * 2);
+    const auto metric_type = DAILY_GENERATE("ip");
+    CAPTURE(metric_type,
+            param.sparse_value_quant_type,
+            param.use_reorder,
+            param.remap_term_ids,
+            param.deserialize_without_footer);
+    const ScopedBlockSizeLimit block_size_guard(size);
     const std::string name = "sindi";
-    vsag::Options::Instance().set_block_size_limit(size);
-    auto index = TestFactory(name, build_param, true);
+    const auto make_index = [&] { return TestFactory(name, build_param, true); };
+    auto index = make_index();
     SECTION("serialize empty index") {
-        auto index2 = TestFactory(name, build_param, true);
+        auto index2 = make_index();
         auto serialize_binary = index->Serialize();
         REQUIRE(serialize_binary.has_value());
         auto deserialize_index = index2->Deserialize(serialize_binary.value());
@@ -419,18 +466,17 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
     SECTION("serialize/deserialize by binary") {
-        auto index2 = TestFactory(name, build_param, true);
+        auto index2 = make_index();
         TestSerializeBinarySet(index, index2, dataset, search_param_with_prune_ratio, true);
     }
     SECTION("serialize/deserialize by readerset") {
-        auto index2 = TestFactory(name, build_param, true);
+        auto index2 = make_index();
         TestSerializeReaderSet(index, index2, dataset, search_param_with_prune_ratio, name, true);
     }
     SECTION("serialize/deserialize by file") {
-        auto index2 = TestFactory(name, build_param, true);
+        auto index2 = make_index();
         TestSerializeFile(index, index2, dataset, search_param_with_prune_ratio, true);
     }
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
@@ -500,6 +546,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex, "SINDI Mark Remove", "[ft
     // mark remove half of the base data
     int64_t remove_count = base_num / 2;
     std::vector<int64_t> remove_ids(ids, ids + remove_count);
+    const std::unordered_set<int64_t> removed_labels(remove_ids.begin(), remove_ids.end());
     auto remove_result = index->Remove(remove_ids, vsag::RemoveMode::MARK_REMOVE);
     REQUIRE(remove_result.has_value());
     REQUIRE(remove_result.value() == remove_count);
@@ -517,7 +564,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex, "SINDI Mark Remove", "[ft
         auto search_result = index->KnnSearch(query, 10, search_param);
         REQUIRE(search_result.has_value());
         for (int64_t j = 0; j < search_result.value()->GetDim(); ++j) {
-            REQUIRE(search_result.value()->GetIds()[j] != ids[i]);
+            REQUIRE(removed_labels.count(search_result.value()->GetIds()[j]) == 0);
         }
     }
 }
@@ -531,14 +578,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->SparseVectors(dataset->base_->GetSparseVectors())->Owner(false);
+    auto query = BorrowFirstSparseQuery(dataset->base_);
 
     vsag::SearchRequest req;
-    req.topk_ = 5;
+    req.topk_ = reasoning_topk;
     req.params_str_ = fixtures::SINDITestIndex::search_param;
     req.query_ = query;
-    req.expected_labels_ = {99999999};
+    req.expected_labels_ = {unknown_label};
 
     auto result = index->SearchWithRequest(req);
     REQUIRE(result.has_value());
@@ -556,11 +602,10 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->SparseVectors(dataset->base_->GetSparseVectors())->Owner(false);
+    auto query = BorrowFirstSparseQuery(dataset->base_);
 
     vsag::SearchRequest req_no_reasoning;
-    req_no_reasoning.topk_ = 5;
+    req_no_reasoning.topk_ = reasoning_topk;
     req_no_reasoning.params_str_ = fixtures::SINDITestIndex::search_param;
     req_no_reasoning.query_ = query;
 
@@ -569,20 +614,17 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     REQUIRE(result_no_reasoning.value()->GetNumElements() > 0);
     REQUIRE(result_no_reasoning.value()->GetIds() != nullptr);
 
-    REQUIRE(result_no_reasoning.value()->GetDim() == 5);
+    REQUIRE(result_no_reasoning.value()->GetDim() == reasoning_topk);
 
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = fixtures::SINDITestIndex::search_param;
-    req.query_ = query;
+    auto req = req_no_reasoning;
     req.expected_labels_.assign(result_no_reasoning.value()->GetIds(),
-                                result_no_reasoning.value()->GetIds() + 5);
+                                result_no_reasoning.value()->GetIds() + reasoning_topk);
 
     auto result = index->SearchWithRequest(req);
     REQUIRE(result.has_value());
     REQUIRE_FALSE(result.value()->GetReasoning().empty());
-    REQUIRE(result.value()->GetDim() == 5);
-    for (int64_t i = 0; i < 5; ++i) {
+    REQUIRE(result.value()->GetDim() == reasoning_topk);
+    for (int64_t i = 0; i < reasoning_topk; ++i) {
         REQUIRE(result.value()->GetIds()[i] == result_no_reasoning.value()->GetIds()[i]);
         REQUIRE(result.value()->GetDistances()[i] ==
                 result_no_reasoning.value()->GetDistances()[i]);
@@ -635,19 +677,18 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto index = created.value();
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->SparseVectors(dataset->base_->GetSparseVectors())->Owner(false);
+    auto query = BorrowFirstSparseQuery(dataset->base_);
 
     vsag::SearchRequest request;
     request.query_ = query;
-    request.topk_ = 5;
+    request.topk_ = reasoning_topk;
     request.params_str_ = search_param;
     request.mode_ = DAILY_GENERATE(vsag::SearchMode::KNN_SEARCH, vsag::SearchMode::RANGE_SEARCH);
     request.radius_ = 100.0F;
-    request.limited_size_ = 5;
+    request.limited_size_ = reasoning_topk;
     auto baseline = index->SearchWithRequest(request);
     REQUIRE(baseline.has_value());
-    REQUIRE(baseline.value()->GetDim() == 5);
+    REQUIRE(baseline.value()->GetDim() == reasoning_topk);
 
     uint64_t single_label_index_calls = 0;
     uint64_t single_label_request_peak = 0;
@@ -673,7 +714,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                 REQUIRE(result.value()->GetDistances()[i] == baseline.value()->GetDistances()[i]);
             }
             auto report = vsag::JsonType::Parse(result.value()->GetReasoning());
-            const auto found = all_labels ? 5 : 1;
+            const auto found = all_labels ? reasoning_topk : 1;
             const auto expected = all_labels ? base_count : 1;
             REQUIRE(
                 report["expected_analysis"]["summary"].GetString() ==
@@ -707,11 +748,10 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->SparseVectors(dataset->base_->GetSparseVectors())->Owner(false);
+    auto query = BorrowFirstSparseQuery(dataset->base_);
 
     vsag::SearchRequest req;
-    req.topk_ = 5;
+    req.topk_ = reasoning_topk;
     req.params_str_ = fixtures::SINDITestIndex::search_param;
     req.query_ = query;
     req.expected_labels_ = {};
@@ -730,11 +770,10 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->SparseVectors(dataset->base_->GetSparseVectors())->Owner(false);
+    auto query = BorrowFirstSparseQuery(dataset->base_);
 
     vsag::SearchRequest req;
-    req.topk_ = 5;
+    req.topk_ = reasoning_topk;
     req.params_str_ = fixtures::SINDITestIndex::search_param;
     req.query_ = query;
     req.expected_labels_ = {dataset->base_->GetIds()[0]};
@@ -764,55 +803,54 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->SparseVectors(dataset->base_->GetSparseVectors())->Owner(false);
+    auto query = BorrowFirstSparseQuery(dataset->base_);
 
-    // Test with timeout_ms=0 — should trigger timeout immediately
-    std::string timeout_param = R"(
-        {
-            "sindi":
-            {
-                "n_candidate": 20,
-                "query_prune_ratio": 0.0,
-                "term_prune_ratio": 0.0,
-                "timeout_ms": 0
-            }
-        })";
-    auto result = index->KnnSearch(query, 5, timeout_param);
+    constexpr int64_t topk = 5;
+    constexpr float radius = 100.0F;
+    constexpr int64_t immediate_deadline_ms = 0;
+    constexpr int64_t generous_deadline_ms = 60000;
+    const auto deadline_params = [](int64_t timeout_ms, bool parallel) {
+        auto params = nlohmann::json::parse(search_param);
+        auto& sindi = params["sindi"];
+        sindi["timeout_ms"] = timeout_ms;
+        if (parallel) {
+            sindi["window_parallelism"] = 2;
+        }
+        return params.dump();
+    };
+    const auto timeout_param = deadline_params(immediate_deadline_ms, false);
+    auto result = index->KnnSearch(query, topk, timeout_param);
     REQUIRE(result.has_value());
     auto stats = result.value()->GetStatistics({"is_timeout"});
     REQUIRE(stats.size() == 1);
     REQUIRE(stats[0] == "true");
 
     // Test without timeout — should complete normally
-    result = index->KnnSearch(query, 5, fixtures::SINDITestIndex::search_param);
+    result = index->KnnSearch(query, topk, fixtures::SINDITestIndex::search_param);
     REQUIRE(result.has_value());
     stats = result.value()->GetStatistics({"is_timeout"});
     REQUIRE(stats.size() == 1);
     REQUIRE(stats[0] == "false");
 
-    const std::string parallel_timeout_param = R"({"sindi":{"n_candidate":20,
-        "query_prune_ratio":0.0,"term_prune_ratio":0.0,
-        "window_parallelism":2,"timeout_ms":0}})";
-    auto generous_parallel = nlohmann::json::parse(parallel_timeout_param);
-    generous_parallel["sindi"]["timeout_ms"] = 60000;
-    auto parallel = index->KnnSearch(query, 5, generous_parallel.dump());
+    const auto parallel_timeout_param = deadline_params(immediate_deadline_ms, true);
+    const auto generous_parallel = deadline_params(generous_deadline_ms, true);
+    auto parallel = index->KnnSearch(query, topk, generous_parallel);
     REQUIRE(parallel.has_value());
-    REQUIRE(parallel.value()->GetDim() == 5);
+    REQUIRE(parallel.value()->GetDim() == topk);
     REQUIRE(nlohmann::json::parse(parallel.value()->GetStatistics())["sindi_strategy"] ==
             "accel_v1");
-    parallel = index->KnnSearch(query, 5, parallel_timeout_param);
+    parallel = index->KnnSearch(query, topk, parallel_timeout_param);
     REQUIRE_FALSE(parallel.has_value());
     REQUIRE(parallel.error().type == vsag::ErrorType::INTERNAL_ERROR);
     REQUIRE(parallel.error().message.find("deadline") != std::string::npos);
 
     vsag::SearchRequest request;
     request.query_ = query;
-    request.topk_ = 5;
-    request.params_str_ = generous_parallel.dump();
+    request.topk_ = topk;
+    request.params_str_ = generous_parallel;
     auto parallel_request = index->SearchWithRequest(request);
     REQUIRE(parallel_request.has_value());
-    REQUIRE(parallel_request.value()->GetDim() == 5);
+    REQUIRE(parallel_request.value()->GetDim() == topk);
     REQUIRE(nlohmann::json::parse(parallel_request.value()->GetStatistics())["sindi_strategy"] ==
             "accel_v1");
     request.params_str_ = parallel_timeout_param;
@@ -821,28 +859,27 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     REQUIRE(parallel_request.error().type == vsag::ErrorType::INTERNAL_ERROR);
     REQUIRE(parallel_request.error().message.find("deadline") != std::string::npos);
 
-    auto range = index->RangeSearch(query, 100.0F, timeout_param, 5);
+    auto range = index->RangeSearch(query, radius, timeout_param, topk);
     REQUIRE(range.has_value());
     stats = range.value()->GetStatistics({"is_timeout"});
     REQUIRE(stats.size() == 1);
     REQUIRE(stats[0] == "true");
     // Cooperative timeout may retain results from the current window.
-    REQUIRE(range.value()->GetDim() <= 5);
+    REQUIRE(range.value()->GetDim() <= topk);
 
-    auto parallel_range = index->RangeSearch(query, 100.0F, parallel_timeout_param, 5);
+    auto parallel_range = index->RangeSearch(query, radius, parallel_timeout_param, topk);
     REQUIRE_FALSE(parallel_range.has_value());
 
     auto normal_range =
-        index->RangeSearch(query, 100.0F, fixtures::SINDITestIndex::search_param, 5);
+        index->RangeSearch(query, radius, fixtures::SINDITestIndex::search_param, topk);
     REQUIRE(normal_range.has_value());
     stats = normal_range.value()->GetStatistics({"is_timeout"});
     REQUIRE(stats.size() == 1);
     REQUIRE(stats[0] == "false");
     REQUIRE(normal_range.value()->GetDim() > 0);
 
-    const std::string generous_param = R"({"sindi":{"n_candidate":20,
-        "query_prune_ratio":0.0,"term_prune_ratio":0.0,"timeout_ms":60000}})";
-    range = index->RangeSearch(query, 100.0F, generous_param, 5);
+    const auto generous_param = deadline_params(generous_deadline_ms, false);
+    range = index->RangeSearch(query, radius, generous_param, topk);
     REQUIRE(range.has_value());
     stats = range.value()->GetStatistics({"is_timeout"});
     REQUIRE(stats.size() == 1);
@@ -857,37 +894,18 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI_V2 Reasoning Basic",
                              "[ft][sindi_v2][reasoning][pr]") {
-    auto build_param = R"({
-        "dim": 16,
-        "dtype": "sparse",
-        "metric_type": "ip",
-        "index_param": {
-            "use_reorder": true,
-            "doc_prune_ratio": 0.0,
-            "window_size": 10000,
-            "term_id_limit": 2000,
-            "use_quantization": false,
-            "remap_term_ids": false
-        }
-    })";
+    const auto build_param = SindiV2ReasoningBuildParams();
     auto index = TestFactory("sindi_v2", build_param, true);
-    auto dataset = pool.GetSparseDatasetAndCreate(10001, 128, 0.8);
+    auto dataset = pool.GetSparseDatasetAndCreate(sindi_v2_base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->SparseVectors(dataset->base_->GetSparseVectors())->Owner(false);
+    auto query = BorrowFirstSparseQuery(dataset->base_);
 
     vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = R"({
-        "sindi_v2": {
-            "n_candidate": 20,
-            "query_prune_ratio": 0.0,
-            "term_prune_ratio": 0.0
-        }
-    })";
+    req.topk_ = reasoning_topk;
+    req.params_str_ = sindi_v2_search_params;
     req.query_ = query;
-    req.expected_labels_ = {99999999};
+    req.expected_labels_ = {unknown_label};
 
     auto result = index->SearchWithRequest(req);
     REQUIRE(result.has_value());
@@ -898,53 +916,25 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI_V2 Reasoning Parity",
                              "[ft][sindi_v2][reasoning][pr]") {
-    auto build_param = R"({
-        "dim": 16,
-        "dtype": "sparse",
-        "metric_type": "ip",
-        "index_param": {
-            "use_reorder": true,
-            "doc_prune_ratio": 0.0,
-            "window_size": 10000,
-            "term_id_limit": 2000,
-            "use_quantization": false,
-            "remap_term_ids": false
-        }
-    })";
+    const auto build_param = SindiV2ReasoningBuildParams();
     auto index = TestFactory("sindi_v2", build_param, true);
-    auto dataset = pool.GetSparseDatasetAndCreate(10001, 128, 0.8);
+    auto dataset = pool.GetSparseDatasetAndCreate(sindi_v2_base_count, 128, 0.8);
     TestBuildIndex(index, dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->SparseVectors(dataset->base_->GetSparseVectors())->Owner(false);
+    auto query = BorrowFirstSparseQuery(dataset->base_);
 
     vsag::SearchRequest req_no_reasoning;
-    req_no_reasoning.topk_ = 5;
-    req_no_reasoning.params_str_ = R"({
-        "sindi_v2": {
-            "n_candidate": 20,
-            "query_prune_ratio": 0.0,
-            "term_prune_ratio": 0.0
-        }
-    })";
+    req_no_reasoning.topk_ = reasoning_topk;
+    req_no_reasoning.params_str_ = sindi_v2_search_params;
     req_no_reasoning.query_ = query;
 
     auto result_no_reasoning = index->SearchWithRequest(req_no_reasoning);
     REQUIRE(result_no_reasoning.has_value());
 
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = R"({
-        "sindi_v2": {
-            "n_candidate": 20,
-            "query_prune_ratio": 0.0,
-            "term_prune_ratio": 0.0
-        }
-    })";
-    req.query_ = query;
-    REQUIRE(result_no_reasoning.value()->GetDim() == 5);
+    auto req = req_no_reasoning;
+    REQUIRE(result_no_reasoning.value()->GetDim() == reasoning_topk);
     req.expected_labels_.assign(result_no_reasoning.value()->GetIds(),
-                                result_no_reasoning.value()->GetIds() + 5);
+                                result_no_reasoning.value()->GetIds() + reasoning_topk);
 
     auto result = index->SearchWithRequest(req);
     REQUIRE(result.has_value());
@@ -977,12 +967,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
         unknown_query->NumElements(1)->SparseVectors(&unknown)->Owner(false);
         req.query_ = unknown_query;
         req.topk_ = 1;
-        req.expected_labels_.assign(dataset->base_->GetIds(), dataset->base_->GetIds() + 10001);
+        req.expected_labels_.assign(dataset->base_->GetIds(),
+                                    dataset->base_->GetIds() + sindi_v2_base_count);
         auto result = remapped_index->SearchWithRequest(req);
         REQUIRE(result.has_value());
         auto report = nlohmann::json::parse(result.value()->GetReasoning());
         const auto& missed = report.at("expected_analysis").at("missed_targets");
-        REQUIRE(missed.size() == 10000);
+        REQUIRE(missed.size() == sindi_v2_base_count - 1);
         uint64_t evicted_count = 0;
         for (const auto& target : missed) {
             REQUIRE(target.at("was_visited").get<bool>());
@@ -998,7 +989,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
         REQUIRE(truncated.value()->GetDim() == 1);
         auto truncated_report = nlohmann::json::parse(truncated.value()->GetReasoning());
         const auto& missed = truncated_report.at("expected_analysis").at("missed_targets");
-        REQUIRE(missed.size() == 4);
+        REQUIRE(missed.size() == reasoning_topk - 1);
         for (const auto& target : missed) {
             REQUIRE(target.at("was_visited").get<bool>());
             REQUIRE(target.at("reorder_evicted").get<bool>());
@@ -1021,7 +1012,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
         req.filter_ = nullptr;
         auto without_filter = index->SearchWithRequest(req);
         REQUIRE(without_filter.has_value());
-        REQUIRE(without_filter.value()->GetDim() == 5);
+        REQUIRE(without_filter.value()->GetDim() == reasoning_topk);
     }
     SECTION("External label filters match KnnSearch") {
         class AllowLabel final : public vsag::Filter {
@@ -1054,7 +1045,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
         REQUIRE(filter->calls_ == baseline_calls);
         auto filtered_report = nlohmann::json::parse(filtered.value()->GetReasoning());
         const auto& missed = filtered_report.at("expected_analysis").at("missed_targets");
-        REQUIRE(missed.size() == 4);
+        REQUIRE(missed.size() == reasoning_topk - 1);
         for (const auto& target : missed) {
             REQUIRE(target.at("was_visited").get<bool>());
             REQUIRE(target.at("filter_rejected").get<bool>());

@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_exception.hpp>
 #include <fstream>
@@ -155,18 +156,20 @@ TEST_CASE("Canonical batch virtual dispatch and deprecated aliases",
     // 1) Canonical override -> canonical + deprecated both work
     IndexPtr canonical_index = std::make_shared<CanonicalBatchIndex>();
     float distance = 1.0F;
-    int64_t ids[] = {1, 2, 3};
+    const std::array<int64_t, 3> ids{1, 2, 3};
+    const auto count = static_cast<int64_t>(ids.size());
+    constexpr int64_t kTopK = 2;
     auto query = Dataset::Make()->Owner(false)->NumElements(1)->Float32Vectors(&distance);
-    auto raw = canonical_index->CalcDistancesById(&distance, ids, 3, false, 2);
-    auto native = canonical_index->CalcDistancesById(query, ids, 3, false, 2);
+    auto raw = canonical_index->CalcDistancesById(&distance, ids.data(), count, false, kTopK);
+    auto native = canonical_index->CalcDistancesById(query, ids.data(), count, false, kTopK);
     REQUIRE(raw.has_value());
     REQUIRE(native.has_value());
     REQUIRE(raw.value()->GetDistances() == &distance);
     REQUIRE(native.value()->GetDistances() == &distance);
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    auto legacy_raw = canonical_index->CalDistanceById(&distance, ids, 3, false, 2);
-    auto legacy_native = canonical_index->CalDistanceById(query, ids, 3, false, 2);
+    auto legacy_raw = canonical_index->CalDistanceById(&distance, ids.data(), count, false, kTopK);
+    auto legacy_native = canonical_index->CalDistanceById(query, ids.data(), count, false, kTopK);
 #pragma GCC diagnostic pop
     REQUIRE(legacy_raw.has_value());
     REQUIRE(legacy_native.has_value());
@@ -179,23 +182,25 @@ TEST_CASE("Canonical batch virtual dispatch and deprecated aliases",
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     auto deprecated_index = std::make_shared<DeprecatedOnlyBatchIndex>();
-    auto dep_legacy = deprecated_index->CalDistanceById(&distance, ids, 3, true);
+    auto dep_legacy = deprecated_index->CalDistanceById(&distance, ids.data(), count, true);
     REQUIRE(dep_legacy.has_value());
 #pragma GCC diagnostic pop
     // Canonical dispatch through the Index* pointer hits the base
     // UNSUPPORTED fallback because DeprecatedOnlyBatchIndex does not
     // override CalcDistancesById.
     IndexPtr base_ptr = deprecated_index;
-    auto dep_canonical = base_ptr->CalcDistancesById(&distance, ids, 3, true);
+    auto dep_canonical = base_ptr->CalcDistancesById(&distance, ids.data(), count, true);
     REQUIRE_FALSE(dep_canonical.has_value());
+    CHECK(dep_canonical.error().type == ErrorType::UNSUPPORTED_INDEX_OPERATION);
 }
 
 TEST_CASE("Test Simple Index", "[ft][simple_index]") {
     IndexPtr index = std::make_shared<SimpleIndex>();
     auto pool = std::make_shared<fixtures::TestDatasetPool>();
-    auto dim = 12;
-    auto base_count = 100;
-    auto dataset = pool->GetDatasetAndCreate(dim, base_count, "l2");
+    constexpr int64_t kDim = 12;
+    constexpr int64_t kBaseCount = 100;
+    constexpr int64_t kTopK = 10;
+    auto dataset = pool->GetDatasetAndCreate(kDim, kBaseCount, "l2");
     BinarySet binary;
     std::vector<int64_t> pretrain_ids;
     FilterPtr filter = nullptr;
@@ -204,19 +209,23 @@ TEST_CASE("Test Simple Index", "[ft][simple_index]") {
     std::string search_param = "{}";
     SearchParam param(true, search_param, filter, nullptr);
 
-    REQUIRE_FALSE(index->Add(dataset->base_).has_value());
-    REQUIRE_FALSE(index->Remove(0).has_value());
+    const auto add = index->Add(dataset->base_);
+    REQUIRE_FALSE(add.has_value());
+    CHECK(add.error().type == ErrorType::UNSUPPORTED_INDEX_OPERATION);
+    const auto remove = index->Remove(0);
+    REQUIRE_FALSE(remove.has_value());
+    CHECK(remove.error().type == ErrorType::UNSUPPORTED_INDEX_OPERATION);
     REQUIRE_FALSE(index->CheckFeature(IndexFeature::SUPPORT_ESTIMATE_MEMORY));
     REQUIRE_THROWS(index->EstimateMemory(1000));
     REQUIRE_THROWS(index->EstimateBuildMemory(1000));
-    REQUIRE_FALSE(index->Feedback(dataset->query_, 10, "").has_value());
+    REQUIRE_FALSE(index->Feedback(dataset->query_, kTopK, "").has_value());
     REQUIRE_THROWS_MATCHES(index->GetStats(),
                            std::runtime_error,
                            Catch::Matchers::Message("Index does not support GetStats"));
     REQUIRE_FALSE(index->UpdateId(0, 1).has_value());
     REQUIRE_FALSE(index->UpdateVector(0, dataset->query_).has_value());
     REQUIRE_FALSE(index->ContinueBuild(dataset->base_, binary).has_value());
-    REQUIRE_FALSE(index->Pretrain(pretrain_ids, 10, "").has_value());
+    REQUIRE_FALSE(index->Pretrain(pretrain_ids, kTopK, "").has_value());
     REQUIRE_THROWS(index->CheckIdExist(0));
     REQUIRE_FALSE(index->CalcDistanceById(dataset->base_->GetFloat32Vectors(), 1).has_value());
     REQUIRE_FALSE(index->CalcDistanceById(dataset->query_, 1).has_value());
@@ -230,9 +239,9 @@ TEST_CASE("Test Simple Index", "[ft][simple_index]") {
     REQUIRE_FALSE(index->ExportModel().has_value());
     REQUIRE_FALSE(index->Train(dataset->base_).has_value());
     REQUIRE_FALSE(
-        index->KnnSearch(dataset->query_, 10, search_param, filter, itex, true).has_value());
-    REQUIRE_FALSE(index->KnnSearch(dataset->query_, 10, search_param, filter).has_value());
-    REQUIRE_FALSE(index->KnnSearch(dataset->query_, 10, param).has_value());
+        index->KnnSearch(dataset->query_, kTopK, search_param, filter, itex, true).has_value());
+    REQUIRE_FALSE(index->KnnSearch(dataset->query_, kTopK, search_param, filter).has_value());
+    REQUIRE_FALSE(index->KnnSearch(dataset->query_, kTopK, param).has_value());
     REQUIRE_FALSE(index->SearchWithRequest(req).has_value());
     REQUIRE_FALSE(index->RangeSearch(dataset->query_, 1.0F, search_param, filter).has_value());
     REQUIRE_THROWS(index->GetMemoryUsageDetail());

@@ -18,7 +18,7 @@
 
 #include "vsag/options.h"
 
-void
+static void
 info(const std::string& msg) {
     vsag::Options::Instance().logger()->Info(msg);
 }
@@ -48,7 +48,7 @@ TEST_CASE("Test Set External Logger", "[ft][options]") {
         inline void
         Info(const std::string& msg) override {
             if (level_ <= 2) {
-                std::cout << "[info]" << msg << std::endl;
+                last_info = msg;
             }
         }
 
@@ -74,11 +74,25 @@ TEST_CASE("Test Set External Logger", "[ft][options]") {
         }
 
         int64_t level_ = 0;
+        std::string last_info;
     };
 
     MyLogger logger;
+    auto& options = vsag::Options::Instance();
+    auto* previous = options.logger();
+    struct LoggerRestore {
+        vsag::Logger* previous;
+        ~LoggerRestore() {
+            vsag::Options::Instance().set_logger(previous);
+        }
+    } restore{previous};
     info("test test, by default logger");
-    vsag::Options::Instance().set_logger(&logger);
-    info("test test, by my logger");
-    vsag::Options::Instance().set_logger(nullptr);
+    options.set_logger(&logger);
+    REQUIRE(options.logger() == &logger);
+    constexpr auto kMessage = "test test, by my logger";
+    info(kMessage);
+    CHECK(logger.last_info == kMessage);
+    options.set_logger(nullptr);
+    CHECK(options.logger() != nullptr);
+    CHECK(options.logger() != &logger);
 }

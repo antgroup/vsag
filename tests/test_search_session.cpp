@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "algorithm/hgraph/hgraph_continue_session.h"
@@ -42,6 +43,12 @@
 namespace {
 constexpr int64_t kCount = 128;
 constexpr int64_t kBatch = 8;
+constexpr float kBeforeFirstVector = -0.25F;
+
+constexpr int64_t
+SessionLabelForRow(int64_t row) {
+    return 1000 + 3 * row;
+}
 constexpr const char* kSearch =
     R"({"hgraph":{"ef_search":128,"parallelism":1,"brute_force_threshold":0.0}})";
 
@@ -62,7 +69,7 @@ make_session_index(bool populate = true, int64_t count = kCount) {
         for (int64_t i = 0; i < count; ++i) {
             vectors[i] = static_cast<float>(i);
             // Exercise external labels rather than internal graph offsets.
-            ids[i] = 1000 + 3 * i;
+            ids[i] = SessionLabelForRow(i);
         }
         auto base = vsag::Dataset::Make();
         base->NumElements(count)
@@ -131,21 +138,45 @@ struct LegacyContext {
         delete value;
     }
 };
+
+void
+RequireEmptyPage(const vsag::SearchSession& session, const vsag::DatasetPtr& page, bool has_more) {
+    REQUIRE(page != nullptr);
+    REQUIRE(page->GetDim() == 0);
+    REQUIRE(session.HasMore() == has_more);
+}
+
+struct OwnedLegacyPage {
+    std::vector<int64_t> labels;
+    std::vector<float> distances;
+};
+
+void
+RequireExactLegacyPage(const vsag::DatasetPtr& page, const OwnedLegacyPage& expected) {
+    REQUIRE(page->GetDim() == expected.labels.size());
+    for (int64_t row = 0; row < page->GetDim(); ++row) {
+        INFO("row=" << row);
+        REQUIRE(page->GetIds()[row] == expected.labels[row]);
+        REQUIRE(page->GetDistances()[row] == expected.distances[row]);
+    }
+}
 }  // namespace
 
 TEST_CASE("HGraph search session three batches compare legacy recall",
           "[ft][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
     auto query = MakeSessionQuery(value);
     auto opened = index->OpenSearchSession(query, kBatch, kSearch);
     REQUIRE(opened.has_value());
     auto session = std::move(opened.value());
     REQUIRE(session != nullptr);
+    constexpr int64_t page_count = 3;
+    constexpr int64_t exact_neighbor_count = page_count * kBatch;
     LegacyContext legacy;
     std::set<int64_t> session_labels;
     std::set<int64_t> legacy_labels;
-    for (int batch = 0; batch < 3; ++batch) {
+    for (int batch = 0; batch < page_count; ++batch) {
         INFO("batch=" << batch);
         REQUIRE(session->HasMore());
         auto actual = session->Next(kBatch);
@@ -154,28 +185,29 @@ TEST_CASE("HGraph search session three batches compare legacy recall",
         REQUIRE(actual.has_value());
         REQUIRE(expected.has_value());
         REQUIRE(actual.value()->GetDim() == kBatch);
+        REQUIRE(expected.value()->GetDim() == kBatch);
         // Compare measured recall below, not an algorithm-specific sequence.
         for (int64_t i = 0; i < kBatch; ++i) {
             REQUIRE(session_labels.insert(actual.value()->GetIds()[i]).second);
             REQUIRE(legacy_labels.insert(expected.value()->GetIds()[i]).second);
         }
     }
-    // For this one-dimensional dataset the exact nearest 24 labels are known.
+    // The query lies before row zero, so the first rows are the exact nearest neighbors.
     int session_hits = 0;
     int legacy_hits = 0;
-    for (int64_t i = 0; i < 3 * kBatch; ++i) {
-        session_hits += session_labels.count(1000 + 3 * i);
-        legacy_hits += legacy_labels.count(1000 + 3 * i);
+    for (int64_t i = 0; i < exact_neighbor_count; ++i) {
+        session_hits += session_labels.count(SessionLabelForRow(i));
+        legacy_hits += legacy_labels.count(SessionLabelForRow(i));
     }
-    const double session_recall = session_hits / static_cast<double>(3 * kBatch);
-    const double legacy_recall = legacy_hits / static_cast<double>(3 * kBatch);
+    const double session_recall = session_hits / static_cast<double>(exact_neighbor_count);
+    const double legacy_recall = legacy_hits / static_cast<double>(exact_neighbor_count);
     REQUIRE(session_recall >= legacy_recall);
 }
 
 TEST_CASE("HGraph search session splits pending batch without skipping or duplicate labels",
           "[ut][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
     auto opened = index->OpenSearchSession(MakeSessionQuery(value), kBatch, kSearch);
     REQUIRE(opened.has_value());
     auto session = std::move(opened.value());
@@ -200,8 +232,10 @@ TEST_CASE("HGraph search session splits pending batch without skipping or duplic
     }
     std::set<int64_t> labels;
     int64_t offset = 0;
-    // The first two calls split the initial eight candidates; the third resumes search.
-    for (int64_t requested : {3, 5, 8}) {
+    constexpr int64_t first_slice = 3;
+    constexpr int64_t remaining_pending = kBatch - first_slice;
+    // Drain the initially pending batch in two slices, then resume search for a full batch.
+    for (int64_t requested : {first_slice, remaining_pending, kBatch}) {
         INFO("requested=" << requested << ", offset=" << offset);
         REQUIRE(session->HasMore());
         auto page = session->Next(requested);
@@ -216,14 +250,14 @@ TEST_CASE("HGraph search session splits pending batch without skipping or duplic
         }
         offset += requested;
     }
-    REQUIRE(offset == 16);
-    REQUIRE(labels.size() == 16);
+    REQUIRE(offset == expected_ids.size());
+    REQUIRE(labels.size() == expected_ids.size());
 }
 
 TEST_CASE("HGraph search session Close is idempotent and Next is empty",
           "[ut][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
     auto opened = index->OpenSearchSession(MakeSessionQuery(value), kBatch, kSearch);
     REQUIRE(opened.has_value());
     auto session = std::move(opened.value());
@@ -237,9 +271,7 @@ TEST_CASE("HGraph search session Close is idempotent and Next is empty",
         REQUIRE_FALSE(session->HasMore());
         auto empty = session->Next(kBatch);
         REQUIRE(empty.has_value());
-        REQUIRE(empty.value() != nullptr);
-        REQUIRE(empty.value()->GetDim() == 0);
-        REQUIRE_FALSE(session->HasMore());
+        RequireEmptyPage(*session, empty.value(), /*has_more=*/false);
     }
     session.reset();
     REQUIRE(first.value()->GetIds()[0] == saved_id);
@@ -248,39 +280,37 @@ TEST_CASE("HGraph search session Close is idempotent and Next is empty",
 
 TEST_CASE("HGraph search session empty index is terminal", "[ut][hgraph][search_session]") {
     auto index = make_session_index(false);
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
     auto opened = index->OpenSearchSession(MakeSessionQuery(value), kBatch, kSearch);
     REQUIRE(opened.has_value());
     for (int repeat = 0; repeat < 2; ++repeat) {
         auto empty = opened.value()->Next(kBatch);
         REQUIRE(empty.has_value());
-        REQUIRE(empty.value() != nullptr);
-        REQUIRE(empty.value()->GetDim() == 0);
-        REQUIRE_FALSE(opened.value()->HasMore());
+        RequireEmptyPage(*opened.value(), empty.value(), /*has_more=*/false);
     }
 }
 
 TEST_CASE("HGraph search session reject-all filter retains undelivered candidates",
           "[ut][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
     auto opened = index->OpenSearchSession(
         MakeSessionQuery(value), kBatch, kSearch, std::make_shared<SessionFilter>(false));
     REQUIRE(opened.has_value());
     for (int repeat = 0; repeat < 2; ++repeat) {
         auto empty = opened.value()->Next(kBatch);
         REQUIRE(empty.has_value());
-        REQUIRE(empty.value() != nullptr);
-        REQUIRE(empty.value()->GetDim() == 0);
-        REQUIRE(opened.value()->HasMore());
+        RequireEmptyPage(*opened.value(), empty.value(), /*has_more=*/true);
     }
 }
 
 TEST_CASE("HGraph search session deeply copies query before first Next",
           "[ut][hgraph][search_session]") {
     auto index = make_session_index();
-    float original = -0.25F;
+    float original = kBeforeFirstVector;
     auto control = index->OpenSearchSession(MakeSessionQuery(original), kBatch, kSearch);
+    constexpr float overwritten_query_value = 127.25F;
+    constexpr int64_t page_count = 3;
     REQUIRE(control.has_value());
     std::unique_ptr<vsag::SearchSession> session;
     {
@@ -290,7 +320,7 @@ TEST_CASE("HGraph search session deeply copies query before first Next",
         REQUIRE(opened.has_value());
         session = std::move(opened.value());
         // Mutate both borrowed vector storage and Dataset metadata before Next.
-        mutable_value = 127.25F;
+        mutable_value = overwritten_query_value;
         query->Dim(0)->NumElements(0);
         auto actual = session->Next(kBatch);
         auto expected = control.value()->Next(kBatch);
@@ -300,7 +330,7 @@ TEST_CASE("HGraph search session deeply copies query before first Next",
         RequireSamePage(actual.value(), expected.value());
     }
     // The caller's Dataset and vector storage no longer exist for later pages.
-    for (int batch = 1; batch < 3; ++batch) {
+    for (int batch = 1; batch < page_count; ++batch) {
         auto actual = session->Next(kBatch);
         auto expected = control.value()->Next(kBatch);
         REQUIRE(actual.has_value());
@@ -323,12 +353,11 @@ TEST_CASE("HGraph search session retains index and destructor releases ownership
         auto index = make_session_index(true, count);
         auto filter = std::make_shared<SessionFilter>(true);
         std::weak_ptr<SessionFilter> weak_filter = filter;
-        float value = -0.25F;
+        float value = kBeforeFirstVector;
         auto opened = index->OpenSearchSession(MakeSessionQuery(value), kBatch, kSearch, filter);
         REQUIRE(opened.has_value());
         auto session = std::move(opened.value());
-        std::vector<std::vector<int64_t>> expected_ids;
-        std::vector<std::vector<float>> expected_distances;
+        std::vector<OwnedLegacyPage> expected_pages;
         if (consume) {
             // Collect the baseline before dropping the public index and destroy
             // its iterator so it cannot accidentally keep session state alive.
@@ -345,12 +374,12 @@ TEST_CASE("HGraph search session retains index and destructor releases ownership
                 }
                 // Copy into standard-library storage: legacy Dataset buffers
                 // may use the index allocator and must die before index.reset().
-                expected_ids.emplace_back(expected.value()->GetIds(),
-                                          expected.value()->GetIds() + expected_count);
-                expected_distances.emplace_back(expected.value()->GetDistances(),
-                                                expected.value()->GetDistances() + expected_count);
+                const auto* labels = expected.value()->GetIds();
+                const auto* distances = expected.value()->GetDistances();
+                expected_pages.push_back(
+                    {{labels, labels + expected_count}, {distances, distances + expected_count}});
             }
-            REQUIRE_FALSE(expected_ids.empty());
+            REQUIRE_FALSE(expected_pages.empty());
         }
         index.reset();
         filter.reset();
@@ -358,14 +387,11 @@ TEST_CASE("HGraph search session retains index and destructor releases ownership
         REQUIRE_FALSE(weak_filter.expired());
         vsag::DatasetPtr retained_page;
         if (consume) {
-            for (uint64_t batch = 0; batch < expected_ids.size(); ++batch) {
+            for (size_t batch = 0; batch < expected_pages.size(); ++batch) {
                 auto page = session->Next(kBatch);
                 REQUIRE(page.has_value());
-                REQUIRE(page.value()->GetDim() == expected_ids[batch].size());
-                for (int64_t i = 0; i < page.value()->GetDim(); ++i) {
-                    REQUIRE(page.value()->GetIds()[i] == expected_ids[batch][i]);
-                    REQUIRE(page.value()->GetDistances()[i] == expected_distances[batch][i]);
-                }
+                INFO("batch=" << batch);
+                RequireExactLegacyPage(page.value(), expected_pages[batch]);
                 if (batch == 0) {
                     retained_page = page.value();
                 }
@@ -375,16 +401,26 @@ TEST_CASE("HGraph search session retains index and destructor releases ownership
         session.reset();
         REQUIRE(weak_filter.expired());
         if (retained_page) {
-            REQUIRE(retained_page->GetDim() == expected_ids.front().size());
-            for (int64_t i = 0; i < retained_page->GetDim(); ++i) {
-                REQUIRE(retained_page->GetIds()[i] == expected_ids.front()[i]);
-                REQUIRE(retained_page->GetDistances()[i] == expected_distances.front()[i]);
-            }
+            INFO("first result retained after session destruction");
+            RequireExactLegacyPage(retained_page, expected_pages.front());
         }
     }
 }
 
 namespace {
+std::string
+SessionSearchParameters(uint64_t ef, vsag::JsonType options = vsag::JsonType::Parse("{}")) {
+    options["hgraph"]["ef_search"].SetUint64(ef);
+    return options.Dump();
+}
+
+std::string
+SessionThresholdParameters(uint64_t ef, float threshold) {
+    auto options = vsag::JsonType::Parse("{}");
+    options["threshold"].SetFloat(threshold);
+    return SessionSearchParameters(ef, options);
+}
+
 uint64_t
 SessionCounter(const vsag::DatasetPtr& page, const std::string& name) {
     const auto stats = vsag::JsonType::Parse(page->GetStatistics());
@@ -400,12 +436,13 @@ SessionCounter(const vsag::DatasetPtr& page, const std::string& name) {
 TEST_CASE("HGraph dynamic session rechecks mutable filters and thresholds without traversal",
           "[ut][ft][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
+    constexpr float threshold = 2.0F;
     auto opened = index->OpenSearchSession(MakeSessionQuery(value));
     REQUIRE(opened.has_value());
     auto& session = opened.value();
     auto filter = std::make_shared<SessionFilter>(false);
-    vsag::SearchSessionNextOptions options{8, kSearch, filter};
+    vsag::SearchSessionNextOptions options{kBatch, kSearch, filter};
     auto rejected = session->Next(options);
     REQUIRE(rejected.has_value());
     REQUIRE(rejected.value()->GetDim() == 0);
@@ -416,14 +453,14 @@ TEST_CASE("HGraph dynamic session rechecks mutable filters and thresholds withou
     REQUIRE(SessionCounter(rejected.value(), "routing_runs") == 1);
     // Same pointer, changed contents: no identity-based eligibility cache.
     filter->SetAccept(true);
-    options.search_parameters = R"({"hgraph":{"ef_search":3},"threshold":2.0})";
+    options.search_parameters = SessionThresholdParameters(3, threshold);
     auto tight = session->Next(options);
     REQUIRE(tight.has_value());
     REQUIRE(tight.value()->GetDim() == 2);
     std::set<int64_t> seen;
     for (int64_t i = 0; i < tight.value()->GetDim(); ++i) {
         REQUIRE(seen.insert(tight.value()->GetIds()[i]).second);
-        REQUIRE(tight.value()->GetDistances()[i] <= 2.0F);
+        REQUIRE(tight.value()->GetDistances()[i] <= threshold);
     }
     for (const auto* invalid : {"null",
                                 "[]",
@@ -433,6 +470,7 @@ TEST_CASE("HGraph dynamic session rechecks mutable filters and thresholds withou
                                 R"({"hgraph":3})",
                                 R"({"hgraph":{"ef_search":3},"threshold":"bad"})",
                                 R"({"hgraph":{"ef_search":3},"threshold":1e100})"}) {
+        CAPTURE(invalid);
         options.search_parameters = invalid;
         auto failed = session->Next(options);
         REQUIRE_FALSE(failed.has_value());
@@ -447,13 +485,13 @@ TEST_CASE("HGraph dynamic session rechecks mutable filters and thresholds withou
     options.search_parameters = kSearch;
     auto wide = session->Next(options);
     REQUIRE(wide.has_value());
-    REQUIRE(wide.value()->GetDim() == 8);
+    REQUIRE(wide.value()->GetDim() == kBatch);
     for (int64_t i = 0; i < wide.value()->GetDim(); ++i) {
         REQUIRE(seen.insert(wide.value()->GetIds()[i]).second);
-        REQUIRE(wide.value()->GetDistances()[i] > 2.0F);
+        REQUIRE(wide.value()->GetDistances()[i] > threshold);
     }
     // Tightening must discard ready eligibility, not the candidate registry.
-    options.search_parameters = R"({"hgraph":{"ef_search":1},"threshold":2.0})";
+    options.search_parameters = SessionThresholdParameters(1, threshold);
     auto stricter = session->Next(options);
     REQUIRE(stricter.has_value());
     REQUIRE(stricter.value()->GetDim() == 0);
@@ -472,13 +510,21 @@ TEST_CASE("HGraph dynamic session rechecks mutable filters and thresholds withou
     }
     REQUIRE(seen.size() == discovered);
     REQUIRE_FALSE(session->HasMore());
-    for (auto page :
-         {tight.value(), wide.value(), stricter.value(), changed.value(), rest.value()}) {
+    const auto initial_scores = SessionCounter(rejected.value(), "scored");
+    const std::pair<const char*, vsag::DatasetPtr> eligibility_rounds[] = {
+        {"enable original filter with threshold", tight.value()},
+        {"remove threshold", wide.value()},
+        {"restore threshold", stricter.value()},
+        {"replace filter with reject-all", changed.value()},
+        {"clear filter and drain", rest.value()},
+    };
+    for (const auto& [stage, page] : eligibility_rounds) {
+        CAPTURE(stage);
         REQUIRE(SessionCounter(page, "round_routing_runs") == 0);
         REQUIRE(SessionCounter(page, "round_computer_creations") == 0);
         REQUIRE(SessionCounter(page, "round_scored") == 0);
         REQUIRE(SessionCounter(page, "round_expanded") == 0);
-        REQUIRE(SessionCounter(page, "scored") == SessionCounter(rejected.value(), "scored"));
+        REQUIRE(SessionCounter(page, "scored") == initial_scores);
     }
 }
 
@@ -499,15 +545,20 @@ TEST_CASE("HGraph session retires permanent NaN candidates but traverses bridges
 TEST_CASE("HGraph dynamic session changes ef and demand without resetting work",
           "[ut][ft][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
     auto opened = index->OpenSearchSession(MakeSessionQuery(value));
     REQUIRE(opened.has_value());
     std::set<int64_t> seen;
     uint64_t total = 0;
-    for (uint64_t ef : {4, 9, 3}) {
-        vsag::SearchSessionNextOptions options;
-        options.max_candidates = ef == 3 ? 6 : 2;
-        options.search_parameters = "{\"hgraph\":{\"ef_search\":" + std::to_string(ef) + "}}";
+    struct Round {
+        uint64_t ef;
+        uint64_t demand;
+        uint64_t expected_initializations;
+    };
+    const Round rounds[] = {{4, 2, 1}, {9, 2, 0}, {3, 6, 0}};
+    for (const auto& [ef, demand, expected_initializations] : rounds) {
+        CAPTURE(ef, demand);
+        const vsag::SearchSessionNextOptions options{demand, SessionSearchParameters(ef)};
         auto page = opened.value()->Next(options);
         REQUIRE(page.has_value());
         const auto effort = std::max(ef, options.max_candidates);
@@ -515,8 +566,9 @@ TEST_CASE("HGraph dynamic session changes ef and demand without resetting work",
         REQUIRE(SessionCounter(page.value(), "round_expanded") == effort);
         REQUIRE(SessionCounter(page.value(), "expanded") == total);
         REQUIRE(SessionCounter(page.value(), "routing_runs") == 1);
-        REQUIRE(SessionCounter(page.value(), "round_routing_runs") == (ef == 4 ? 1 : 0));
-        REQUIRE(SessionCounter(page.value(), "round_computer_creations") == (ef == 4 ? 1 : 0));
+        REQUIRE(SessionCounter(page.value(), "round_routing_runs") == expected_initializations);
+        REQUIRE(SessionCounter(page.value(), "round_computer_creations") ==
+                expected_initializations);
         REQUIRE(SessionCounter(page.value(), "scored") <= kCount);
         for (int64_t i = 0; i < page.value()->GetDim(); ++i) {
             REQUIRE(seen.insert(page.value()->GetIds()[i]).second);
@@ -527,21 +579,24 @@ TEST_CASE("HGraph dynamic session changes ef and demand without resetting work",
 TEST_CASE("HGraph native session resumes expansion and reuses scores and computers",
           "[ut][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
-    const auto params = R"({"hgraph":{"ef_search":8,"parallelism":1}})";
-    auto opened = index->OpenSearchSession(MakeSessionQuery(value), 4, params);
+    float value = kBeforeFirstVector;
+    constexpr uint64_t ef = 8;
+    constexpr int64_t page_size = 4;
+    const auto params =
+        SessionSearchParameters(ef, vsag::JsonType::Parse(R"({"hgraph":{"parallelism":1}})"));
+    auto opened = index->OpenSearchSession(MakeSessionQuery(value), page_size, params);
     REQUIRE(opened.has_value());
     auto session = std::move(opened.value());
-    auto first = session->Next(4);
+    auto first = session->Next(page_size);
     REQUIRE(first.has_value());
     const auto first_expanded = SessionCounter(first.value(), "expanded");
-    REQUIRE(first_expanded == 8);
+    REQUIRE(first_expanded == ef);
     REQUIRE(first_expanded < kCount);
     REQUIRE(SessionCounter(first.value(), "routing_runs") == 1);
     REQUIRE(SessionCounter(first.value(), "computers") == 1);
-    auto second = session->Next(4);
+    auto second = session->Next(page_size);
     REQUIRE(second.has_value());
-    REQUIRE(SessionCounter(second.value(), "expanded") == first_expanded + 8);
+    REQUIRE(SessionCounter(second.value(), "expanded") == first_expanded + ef);
     REQUIRE(SessionCounter(second.value(), "routing_runs") == 1);
     REQUIRE(SessionCounter(second.value(), "computers") == 1);
     REQUIRE(SessionCounter(second.value(), "scored") >= SessionCounter(first.value(), "scored"));
@@ -555,8 +610,9 @@ TEST_CASE("HGraph native session resumes expansion and reuses scores and compute
     uint64_t scored = 0;
     uint64_t expanded_total = 0;
     while (session->HasMore()) {
+        CAPTURE(calls);
         REQUIRE(++calls <= kCount);
-        auto page = session->Next(4);
+        auto page = session->Next(page_size);
         REQUIRE(page.has_value());
         scored = SessionCounter(page.value(), "scored");
         expanded_total = SessionCounter(page.value(), "expanded");
@@ -573,67 +629,90 @@ TEST_CASE("HGraph native session resumes expansion and reuses scores and compute
     REQUIRE(ids.size() > 16);
     REQUIRE(expanded_total == ids.size());
     REQUIRE(scored >= ids.size());
-    auto terminal = session->Next(4);
+    auto terminal = session->Next(page_size);
     REQUIRE(terminal.has_value());
     REQUIRE(terminal.value()->GetDim() == 0);
 }
 
 TEST_CASE("HGraph native session threshold and invalid options", "[ut][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
+    constexpr float threshold = 2.0F;
+    constexpr int64_t page_size = 4;
     auto query = MakeSessionQuery(value);
     for (const auto* params : {R"({"hgraph":{"ef_search":8,"parallelism":2}})",
                                R"({"hgraph":{"ef_search":8,"brute_force_threshold":0.5}})",
                                R"({"hgraph":{"ef_search":8,"rabitq_one_bit_search":true}})"}) {
-        REQUIRE_FALSE(index->OpenSearchSession(query, 4, params).has_value());
+        CAPTURE(params);
+        REQUIRE_FALSE(index->OpenSearchSession(query, page_size, params).has_value());
     }
     auto opened =
-        index->OpenSearchSession(query, 4, R"({"hgraph":{"ef_search":8},"threshold":2.0})");
+        index->OpenSearchSession(query, page_size, SessionThresholdParameters(8, threshold));
     REQUIRE(opened.has_value());
-    auto first = opened.value()->Next(4);
+    auto first = opened.value()->Next(page_size);
     REQUIRE(first.has_value());
     REQUIRE(first.value()->GetDim() == 2);
     for (int64_t i = 0; i < first.value()->GetDim(); ++i) {
-        REQUIRE(first.value()->GetDistances()[i] <= 2.0F);
+        REQUIRE(first.value()->GetDistances()[i] <= threshold);
     }
     REQUIRE(opened.value()->HasMore());
 }
 
+namespace {
+float
+SquaredL2(const float* base, const float* query, int64_t dim) {
+    float distance = 0;
+    for (int64_t j = 0; j < dim; ++j) {
+        const float delta = base[j] - query[j];
+        distance += delta * delta;
+    }
+    return distance;
+}
+}  // namespace
+
 TEST_CASE("HGraph native session retains precise reorder computers and result storage",
           "[ut][hgraph][search_session]") {
-    auto made = vsag::Factory::CreateIndex("hgraph", R"({
-        "dtype":"float32","metric_type":"l2","dim":8,
+    constexpr int64_t dim = 8;
+    constexpr int64_t page_size = 4;
+    constexpr int64_t first_label = 2000;
+    constexpr float precise_tolerance = 0.001F;
+    auto build = vsag::JsonType::Parse(R"({
+        "dtype":"float32","metric_type":"l2",
         "index_param":{"base_quantization_type":"sq8","use_reorder":true,
         "precise_quantization_type":"fp32","max_degree":16,"ef_construction":128}
     })");
+    build["dim"].SetUint64(dim);
+    auto made = vsag::Factory::CreateIndex("hgraph", build.Dump());
     REQUIRE(made.has_value());
     auto index = made.value();
     made.value().reset();
-    std::vector<float> data(kCount * 8);
+    std::vector<float> data(kCount * dim);
     std::vector<int64_t> ids(kCount);
     for (int64_t i = 0; i < kCount; ++i) {
-        ids[i] = 2000 + i;
-        for (int64_t j = 0; j < 8; ++j) {
-            data[i * 8 + j] = static_cast<float>(i) * 0.1F + static_cast<float>(j) * 0.03F;
+        ids[i] = first_label + i;
+        for (int64_t j = 0; j < dim; ++j) {
+            data[i * dim + j] = static_cast<float>(i) * 0.1F + static_cast<float>(j) * 0.03F;
         }
     }
     auto base = vsag::Dataset::Make()
                     ->NumElements(kCount)
-                    ->Dim(8)
+                    ->Dim(dim)
                     ->Float32Vectors(data.data())
                     ->Ids(ids.data())
                     ->Owner(false);
     REQUIRE(index->Build(base).has_value());
-    std::vector<float> query_data(8, -0.1F);
+    std::vector<float> query_data(dim, -0.1F);
     auto query = vsag::Dataset::Make()
                      ->NumElements(1)
-                     ->Dim(8)
+                     ->Dim(dim)
                      ->Float32Vectors(query_data.data())
                      ->Owner(false);
     auto dynamic = index->OpenSearchSession(query);
     REQUIRE(dynamic.has_value());
     vsag::SearchSessionNextOptions options{
-        4, R"({"hgraph":{"ef_search":128,"enable_reorder":false},"threshold":-1})", nullptr};
+        page_size,
+        R"({"hgraph":{"ef_search":128,"enable_reorder":false},"threshold":-1})",
+        nullptr};
     auto coarse = dynamic.value()->Next(options);
     REQUIRE(coarse.has_value());
     REQUIRE(coarse.value()->GetDim() == 0);
@@ -651,12 +730,13 @@ TEST_CASE("HGraph native session retains precise reorder computers and result st
     REQUIRE(coarse_oracle.has_value());
     bool witnessed_coarse_difference = false;
     for (bool reorder : {false, true}) {
+        CAPTURE(reorder);
         options.search_parameters = reorder
                                         ? R"({"hgraph":{"ef_search":1,"enable_reorder":true}})"
                                         : R"({"hgraph":{"ef_search":1,"enable_reorder":false}})";
         auto page = dynamic.value()->Next(options);
         REQUIRE(page.has_value());
-        REQUIRE(page.value()->GetDim() == 4);
+        REQUIRE(page.value()->GetDim() == page_size);
         REQUIRE(SessionCounter(page.value(), "round_reordered") == 0);
         REQUIRE(SessionCounter(page.value(), "round_scored") == 0);
         REQUIRE(SessionCounter(page.value(), "round_expanded") == 0);
@@ -664,16 +744,12 @@ TEST_CASE("HGraph native session retains precise reorder computers and result st
         REQUIRE(SessionCounter(page.value(), "round_computer_creations") == 0);
         for (int64_t i = 0; i < page.value()->GetDim(); ++i) {
             const auto label = page.value()->GetIds()[i];
-            const auto id = label - 2000;
+            const auto id = label - first_label;
             REQUIRE(id >= 0);
             REQUIRE(id < kCount);
-            float exact = 0;
-            for (int64_t j = 0; j < 8; ++j) {
-                const auto delta = data[id * 8 + j] - query_data[j];
-                exact += delta * delta;
-            }
+            const auto exact = SquaredL2(data.data() + id * dim, query_data.data(), dim);
             if (reorder) {
-                REQUIRE(std::abs(page.value()->GetDistances()[i] - exact) < 0.001F);
+                REQUIRE(std::abs(page.value()->GetDistances()[i] - exact) < precise_tolerance);
             } else {
                 const auto* begin = coarse_oracle.value()->GetIds();
                 const auto* end = begin + coarse_oracle.value()->GetDim();
@@ -681,13 +757,13 @@ TEST_CASE("HGraph native session retains precise reorder computers and result st
                 REQUIRE(found != end);
                 const auto expected = coarse_oracle.value()->GetDistances()[found - begin];
                 REQUIRE(std::abs(page.value()->GetDistances()[i] - expected) <= 1e-5F);
-                witnessed_coarse_difference |= std::abs(expected - exact) > 0.001F;
+                witnessed_coarse_difference |= std::abs(expected - exact) > precise_tolerance;
             }
         }
     }
     REQUIRE(witnessed_coarse_difference);  // An always-precise implementation must fail.
     coarse_oracle.value().reset();         // Ordinary KNN buffers use the index allocator.
-    auto opened = index->OpenSearchSession(query, 4, R"({"hgraph":{"ef_search":8}})");
+    auto opened = index->OpenSearchSession(query, page_size, R"({"hgraph":{"ef_search":8}})");
     REQUIRE(opened.has_value());
     auto session = std::move(opened.value());
     dynamic.value().reset();
@@ -695,24 +771,21 @@ TEST_CASE("HGraph native session retains precise reorder computers and result st
     vsag::DatasetPtr retained;
     uint64_t previous = 0;
     for (int call = 0; call < 3; ++call) {
-        auto page = session->Next(4);
+        CAPTURE(call);
+        auto page = session->Next(page_size);
         REQUIRE(page.has_value());
-        REQUIRE(page.value()->GetDim() == 4);
+        REQUIRE(page.value()->GetDim() == page_size);
         REQUIRE(SessionCounter(page.value(), "computers") == 2);
         REQUIRE(SessionCounter(page.value(), "routing_runs") == 1);
         REQUIRE(SessionCounter(page.value(), "expanded") > previous);
         previous = SessionCounter(page.value(), "expanded");
         REQUIRE(SessionCounter(page.value(), "reordered") <= kCount);
-        for (int64_t i = 0; i < 4; ++i) {
-            const auto id = page.value()->GetIds()[i] - 2000;
+        for (int64_t i = 0; i < page_size; ++i) {
+            const auto id = page.value()->GetIds()[i] - first_label;
             REQUIRE(id >= 0);
             REQUIRE(id < kCount);
-            float exact = 0;
-            for (int64_t j = 0; j < 8; ++j) {
-                const float delta = data[id * 8 + j] - query_data[j];
-                exact += delta * delta;
-            }
-            REQUIRE(std::abs(page.value()->GetDistances()[i] - exact) < 0.001F);
+            const auto exact = SquaredL2(data.data() + id * dim, query_data.data(), dim);
+            REQUIRE(std::abs(page.value()->GetDistances()[i] - exact) < precise_tolerance);
         }
         retained = page.value();
     }
@@ -728,10 +801,15 @@ TEST_CASE("HGraph native session measured multidimensional recall versus legacy"
     constexpr int64_t count = 1024;
     constexpr int64_t dim = 16;
     constexpr int64_t page_size = 10;
-    auto made = vsag::Factory::CreateIndex("hgraph", R"({
-        "dtype":"float32","metric_type":"l2","dim":16,
+    constexpr uint64_t page_count = 3;
+    constexpr uint64_t ef = 64;
+    constexpr int64_t truth_count = page_count * page_size;
+    auto build = vsag::JsonType::Parse(R"({
+        "dtype":"float32","metric_type":"l2",
         "index_param":{"base_quantization_type":"fp32","use_reorder":false,
         "max_degree":24,"ef_construction":160}})");
+    build["dim"].SetUint64(dim);
+    auto made = vsag::Factory::CreateIndex("hgraph", build.Dump());
     REQUIRE(made.has_value());
     auto index = made.value();
     std::mt19937 random(424242);
@@ -754,23 +832,22 @@ TEST_CASE("HGraph native session measured multidimensional recall versus legacy"
     uint64_t native_hits = 0;
     uint64_t legacy_hits = 0;
     constexpr uint64_t queries = 8;
+    const auto params =
+        SessionSearchParameters(ef, vsag::JsonType::Parse(R"({"hgraph":{"parallelism":1}})"));
     for (uint64_t q = 0; q < queries; ++q) {
+        CAPTURE(q);
         std::vector<float> vector(dim);
         for (auto& component : vector) {
             component = uniform(random);
         }
         std::vector<std::pair<float, int64_t>> exact;
         for (int64_t id = 0; id < count; ++id) {
-            float distance = 0;
-            for (int64_t j = 0; j < dim; ++j) {
-                const float delta = data[id * dim + j] - vector[j];
-                distance += delta * delta;
-            }
+            const auto distance = SquaredL2(data.data() + id * dim, vector.data(), dim);
             exact.emplace_back(distance, id);
         }
         std::sort(exact.begin(), exact.end());
         std::set<int64_t> truth;
-        for (int64_t i = 0; i < 3 * page_size; ++i) {
+        for (int64_t i = 0; i < truth_count; ++i) {
             truth.insert(exact[i].second);
         }
         auto query = vsag::Dataset::Make()
@@ -778,7 +855,6 @@ TEST_CASE("HGraph native session measured multidimensional recall versus legacy"
                          ->Dim(dim)
                          ->Float32Vectors(vector.data())
                          ->Owner(false);
-        const auto params = R"({"hgraph":{"ef_search":64,"parallelism":1}})";
         using Clock = std::chrono::steady_clock;
         const auto open_start = Clock::now();
         auto opened = index->OpenSearchSession(query, page_size, params);
@@ -790,7 +866,8 @@ TEST_CASE("HGraph native session measured multidimensional recall versus legacy"
         REQUIRE(opened.has_value());
         LegacyContext legacy;
         std::set<int64_t> native_seen;
-        for (uint64_t call = 0; call < 3; ++call) {
+        for (uint64_t call = 0; call < page_count; ++call) {
+            CAPTURE(call);
             tl::expected<vsag::DatasetPtr, vsag::Error> page;
             tl::expected<vsag::DatasetPtr, vsag::Error> old;
             double native_us = 0;
@@ -823,8 +900,8 @@ TEST_CASE("HGraph native session measured multidimensional recall versus legacy"
                           << " native_stats=" << page.value()->GetStatistics()
                           << " legacy_stats=" << old.value()->GetStatistics() << '\n';
             }
-            REQUIRE(SessionCounter(page.value(), "expanded") == (call + 1) * 64);
-            REQUIRE(SessionCounter(page.value(), "round_expanded") == 64);
+            REQUIRE(SessionCounter(page.value(), "expanded") == (call + 1) * ef);
+            REQUIRE(SessionCounter(page.value(), "round_expanded") == ef);
             REQUIRE(SessionCounter(page.value(), "round_routing_runs") == (call == 0 ? 1 : 0));
             REQUIRE(SessionCounter(page.value(), "round_computer_creations") ==
                     (call == 0 ? 1 : 0));
@@ -838,7 +915,7 @@ TEST_CASE("HGraph native session measured multidimensional recall versus legacy"
             }
         }
     }
-    const double denominator = queries * 3 * page_size;
+    const double denominator = queries * truth_count;
     if (perf_log) {
         std::cout << "Native session recall@30=" << native_hits / denominator
                   << " legacy=" << legacy_hits / denominator << '\n';
@@ -865,6 +942,57 @@ public:
 };
 }  // namespace
 
+namespace {
+constexpr int64_t kPayloadBytes = 1;
+constexpr int64_t kPayloadFirstLabel = 1000;
+constexpr uint64_t kPayloadSearchEf = 8;
+
+std::string
+PayloadSearchParameters(bool filter_by_payload) {
+    return SessionSearchParameters(
+        kPayloadSearchEf,
+        vsag::JsonType::Parse(filter_by_payload ? R"({"hgraph":{"use_extra_info_filter":true}})"
+                                                : "{}"));
+}
+
+vsag::DatasetPtr
+MakePayloadBase(const std::vector<float>& vectors,
+                const std::vector<int64_t>& labels,
+                const char* payload) {
+    return vsag::Dataset::Make()
+        ->NumElements(labels.size())
+        ->Dim(1)
+        ->Ids(labels.data())
+        ->Float32Vectors(vectors.data())
+        ->ExtraInfos(payload)
+        ->ExtraInfoSize(kPayloadBytes)
+        ->Owner(false);
+}
+
+vsag::IndexPtr
+MakePayloadIndex(bool support_duplicate) {
+    auto build = vsag::JsonType::Parse(R"({
+        "dtype":"float32","metric_type":"l2","dim":1,
+        "index_param":{"base_quantization_type":"fp32","use_reorder":false,
+        "max_degree":16,"ef_construction":128}})");
+    build["extra_info_size"].SetUint64(kPayloadBytes);
+    if (support_duplicate) {
+        build["index_param"]["support_duplicate"].SetBool(true);
+    }
+    auto made = vsag::Factory::CreateIndex("hgraph", build.Dump());
+    REQUIRE(made.has_value());
+    return made.value();
+}
+
+int64_t
+RequirePayloadRow(int64_t label, int64_t row_count) {
+    REQUIRE(label >= kPayloadFirstLabel);
+    const auto row = label - kPayloadFirstLabel;
+    REQUIRE(row < row_count);
+    return row;
+}
+}  // namespace
+
 TEST_CASE("HGraph native session preserves label and extra-info filtering and bytes",
           "[ut][hgraph][search_session]") {
     NativeEvenFilter byte_filter;
@@ -872,56 +1000,45 @@ TEST_CASE("HGraph native session preserves label and extra-info filtering and by
         const auto extra = static_cast<uint8_t>(byte);
         REQUIRE(byte_filter.CheckValid(reinterpret_cast<const char*>(&extra)) == (byte % 2 == 0));
     }
-    auto made = vsag::Factory::CreateIndex("hgraph", R"({
-        "dtype":"float32","metric_type":"l2","dim":1,"extra_info_size":1,
-        "index_param":{"base_quantization_type":"fp32","use_reorder":false,
-        "max_degree":16,"ef_construction":128}})");
-    REQUIRE(made.has_value());
-    auto index = made.value();
-    made.value().reset();
+    constexpr int64_t page_size = 4;
+    auto index = MakePayloadIndex(/*support_duplicate=*/false);
     std::vector<float> data(kCount);
     std::vector<int64_t> labels(kCount);
     std::vector<uint8_t> extra(kCount);
     for (int64_t i = 0; i < kCount; ++i) {
         data[i] = static_cast<float>(i);
-        labels[i] = 1000 + i;
+        labels[i] = kPayloadFirstLabel + i;
         extra[i] = static_cast<uint8_t>(128 + i % 100);
     }
-    auto base = vsag::Dataset::Make()
-                    ->NumElements(kCount)
-                    ->Dim(1)
-                    ->Ids(labels.data())
-                    ->Float32Vectors(data.data())
-                    ->ExtraInfos(reinterpret_cast<const char*>(extra.data()))
-                    ->ExtraInfoSize(1)
-                    ->Owner(false);
+    auto base = MakePayloadBase(data, labels, reinterpret_cast<const char*>(extra.data()));
     REQUIRE(index->Build(base).has_value());
-    float value = -0.25F;
+    float value = kBeforeFirstVector;
+    auto query = MakeSessionQuery(value);
     auto filter = std::make_shared<NativeEvenFilter>();
     auto label_session = index->OpenSearchSession(
-        MakeSessionQuery(value), 4, R"({"hgraph":{"ef_search":8}})", filter);
-    auto extra_session =
-        index->OpenSearchSession(MakeSessionQuery(value),
-                                 4,
-                                 R"({"hgraph":{"ef_search":8,"use_extra_info_filter":true}})",
-                                 filter);
+        query, page_size, PayloadSearchParameters(/*filter_by_payload=*/false), filter);
+    auto extra_session = index->OpenSearchSession(
+        query, page_size, PayloadSearchParameters(/*filter_by_payload=*/true), filter);
     REQUIRE(label_session.has_value());
     REQUIRE(extra_session.has_value());
     index.reset();
     vsag::DatasetPtr retained;
     for (uint64_t call = 0; call < 3; ++call) {
-        auto a = label_session.value()->Next(4);
-        auto b = extra_session.value()->Next(4);
+        CAPTURE(call);
+        auto a = label_session.value()->Next(page_size);
+        auto b = extra_session.value()->Next(page_size);
         REQUIRE(a.has_value());
         REQUIRE(b.has_value());
-        REQUIRE(a.value()->GetDim() <= 4);
+        REQUIRE(a.value()->GetDim() <= page_size);
         REQUIRE(a.value()->GetDim() > 0);
         RequireSamePage(a.value(), b.value());
-        REQUIRE(b.value()->GetExtraInfoSize() == 1);
-        for (int64_t i = 0; i < 4; ++i) {
-            REQUIRE(b.value()->GetIds()[i] % 2 == 0);
-            REQUIRE(static_cast<uint8_t>(b.value()->GetExtraInfos()[i]) ==
-                    extra[b.value()->GetIds()[i] - 1000]);
+        REQUIRE(b.value()->GetExtraInfoSize() == kPayloadBytes);
+        for (int64_t i = 0; i < b.value()->GetDim(); ++i) {
+            const auto label = b.value()->GetIds()[i];
+            CAPTURE(i, label);
+            REQUIRE(label % 2 == 0);
+            const auto row = RequirePayloadRow(label, kCount);
+            REQUIRE(static_cast<uint8_t>(b.value()->GetExtraInfos()[i]) == extra[row]);
         }
         retained = b.value();
     }
@@ -933,38 +1050,29 @@ TEST_CASE("HGraph native session preserves label and extra-info filtering and by
 
 TEST_CASE("HGraph native session ordinary duplicate labels preserve extra info",
           "[ut][hgraph][search_session]") {
-    auto made = vsag::Factory::CreateIndex("hgraph", R"({
-        "dtype":"float32","metric_type":"l2","dim":1,"extra_info_size":1,
-        "index_param":{"base_quantization_type":"fp32","use_reorder":false,
-        "support_duplicate":true,"max_degree":16,"ef_construction":128}})");
-    REQUIRE(made.has_value());
-    auto index = made.value();
-    std::vector<float> data(32, 1.0F);
-    std::vector<int64_t> labels(32);
-    std::vector<char> extra(32);
-    for (int64_t i = 0; i < 32; ++i) {
-        labels[i] = 1000 + i;
+    constexpr int64_t count = 32;
+    constexpr int64_t filtered_count = count / 2;
+    constexpr int64_t page_size = 3;
+    constexpr float duplicate_coordinate = 1.0F;
+    auto index = MakePayloadIndex(/*support_duplicate=*/true);
+    std::vector<float> data(count, duplicate_coordinate);
+    std::vector<int64_t> labels(count);
+    std::vector<char> extra(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = kPayloadFirstLabel + i;
         extra[i] = static_cast<char>(i);
     }
-    auto base = vsag::Dataset::Make()
-                    ->NumElements(32)
-                    ->Dim(1)
-                    ->Ids(labels.data())
-                    ->Float32Vectors(data.data())
-                    ->ExtraInfos(extra.data())
-                    ->ExtraInfoSize(1)
-                    ->Owner(false);
+    auto base = MakePayloadBase(data, labels, extra.data());
     REQUIRE(index->Build(base).has_value());
     float value = 0;
-    auto opened =
-        index->OpenSearchSession(MakeSessionQuery(value),
-                                 3,
-                                 R"({"hgraph":{"ef_search":8,"use_extra_info_filter":true}})",
-                                 std::make_shared<NativeEvenFilter>());
+    auto opened = index->OpenSearchSession(MakeSessionQuery(value),
+                                           page_size,
+                                           PayloadSearchParameters(/*filter_by_payload=*/true),
+                                           std::make_shared<NativeEvenFilter>());
     REQUIRE(opened.has_value());
     std::set<int64_t> seen;
     while (opened.value()->HasMore()) {
-        auto page = opened.value()->Next(3);
+        auto page = opened.value()->Next(page_size);
         REQUIRE(page.has_value());
         if (page.value()->GetDim() == 0) {
             break;  // Current filter is exhausted, but rejected aliases remain available.
@@ -973,22 +1081,24 @@ TEST_CASE("HGraph native session ordinary duplicate labels preserve extra info",
             const auto label = page.value()->GetIds()[i];
             REQUIRE(seen.insert(label).second);
             REQUIRE(label % 2 == 0);
-            REQUIRE(page.value()->GetExtraInfos()[i] == label - 1000);
+            const auto row = RequirePayloadRow(label, count);
+            REQUIRE(page.value()->GetExtraInfos()[i] == extra[row]);
             REQUIRE(page.value()->GetDistances()[i] == 1.0F);
         }
     }
-    REQUIRE(seen.size() == 16);
+    REQUIRE(seen.size() == filtered_count);
     REQUIRE(opened.value()->HasMore());
-    auto remaining = opened.value()->Next(vsag::SearchSessionNextOptions{32, kSearch, nullptr});
+    auto remaining = opened.value()->Next(vsag::SearchSessionNextOptions{count, kSearch, nullptr});
     REQUIRE(remaining.has_value());
-    REQUIRE(remaining.value()->GetDim() == 16);
+    REQUIRE(remaining.value()->GetDim() == count - filtered_count);
     REQUIRE(SessionCounter(remaining.value(), "round_scored") == 0);
     REQUIRE(SessionCounter(remaining.value(), "round_expanded") == 0);
     for (int64_t i = 0; i < remaining.value()->GetDim(); ++i) {
         const auto label = remaining.value()->GetIds()[i];
         REQUIRE(seen.insert(label).second);
         REQUIRE(label % 2 == 1);
-        REQUIRE(remaining.value()->GetExtraInfos()[i] == label - 1000);
+        const auto row = RequirePayloadRow(label, count);
+        REQUIRE(remaining.value()->GetExtraInfos()[i] == extra[row]);
     }
     REQUIRE_FALSE(opened.value()->HasMore());
 }
@@ -996,24 +1106,26 @@ TEST_CASE("HGraph native session ordinary duplicate labels preserve extra info",
 TEST_CASE("HGraph native session invalid demand is retryable and skip keys are parsed",
           "[ut][hgraph][search_session]") {
     auto index = make_session_index();
-    float value = -0.25F;
+    constexpr int64_t page_size = 4;
+    constexpr int64_t invalid_demand = 0;
+    float value = kBeforeFirstVector;
     auto query = MakeSessionQuery(value);
-    REQUIRE_FALSE(
-        index->OpenSearchSession(query, 4, R"({"hgraph":{"ef_search":8,"skip_\u0072atio":0.2}})")
-            .has_value());
-    auto opened =
-        index->OpenSearchSession(query, 4, R"({"hgraph":{"ef_search":8},"note":"skip_ratio"})");
+    // An escaped key must still be rejected; the same text in a string value is allowed.
+    constexpr auto escaped_skip_key = R"({"hgraph":{"ef_search":8,"skip_\u0072atio":0.2}})";
+    constexpr auto skip_in_note = R"({"hgraph":{"ef_search":8},"note":"skip_ratio"})";
+    REQUIRE_FALSE(index->OpenSearchSession(query, page_size, escaped_skip_key).has_value());
+    auto opened = index->OpenSearchSession(query, page_size, skip_in_note);
     REQUIRE(opened.has_value());
-    auto invalid = opened.value()->Next(0);
+    auto invalid = opened.value()->Next(invalid_demand);
     REQUIRE_FALSE(invalid.has_value());
     REQUIRE(opened.value()->HasMore());
-    auto first = opened.value()->Next(4);
+    auto first = opened.value()->Next(page_size);
     REQUIRE(first.has_value());
-    REQUIRE(first.value()->GetDim() == 4);
+    REQUIRE(first.value()->GetDim() == page_size);
     REQUIRE(SessionCounter(first.value(), "round_computer_creations") == 1);
     REQUIRE(SessionCounter(first.value(), "round_routing_runs") == 1);
-    REQUIRE_FALSE(opened.value()->Next(0).has_value());
-    auto second = opened.value()->Next(4);
+    REQUIRE_FALSE(opened.value()->Next(invalid_demand).has_value());
+    auto second = opened.value()->Next(page_size);
     REQUIRE(second.has_value());
     REQUIRE(SessionCounter(second.value(), "round_computer_creations") == 0);
     REQUIRE(SessionCounter(second.value(), "round_routing_runs") == 0);
@@ -1087,25 +1199,27 @@ public:
 
 TEST_CASE("HGraph native session external allocator releases before results die",
           "[ut][hgraph][search_session]") {
+    constexpr int64_t page_size = 4;
+    constexpr uint64_t ef = 8;
     vsag::DatasetPtr retained;
-    int64_t saved_id = 0;
-    float saved_distance = 0;
+    std::vector<int64_t> saved_ids;
+    std::vector<float> saved_distances;
     {
         SessionCountingAllocator allocator;
         auto index = make_session_index();
-        float value = -0.25F;
+        float value = kBeforeFirstVector;
         auto opened = index->OpenSearchSession(
-            MakeSessionQuery(value), 4, R"({"hgraph":{"ef_search":8}})", nullptr, &allocator);
+            MakeSessionQuery(value), page_size, SessionSearchParameters(ef), nullptr, &allocator);
         REQUIRE(opened.has_value());
         REQUIRE(allocator.allocations > 0);
         REQUIRE(allocator.live > 0);  // Deep query copy stays alive until Close.
         index.reset();
-        auto page = opened.value()->Next(4);
+        auto page = opened.value()->Next(page_size);
         REQUIRE(page.has_value());
-        REQUIRE(page.value()->GetDim() == 4);
+        REQUIRE(page.value()->GetDim() == page_size);
         retained = page.value();
-        saved_id = retained->GetIds()[0];
-        saved_distance = retained->GetDistances()[0];
+        saved_ids.assign(retained->GetIds(), retained->GetIds() + page_size);
+        saved_distances.assign(retained->GetDistances(), retained->GetDistances() + page_size);
         opened.value()->Close();
         REQUIRE(allocator.live == 0);
         REQUIRE_FALSE(opened.value()->HasMore());
@@ -1116,30 +1230,36 @@ TEST_CASE("HGraph native session external allocator releases before results die"
         REQUIRE(allocator.live == 0);
     }
     // The caller allocator object itself no longer exists.
-    REQUIRE(retained->GetIds()[0] == saved_id);
-    REQUIRE(retained->GetDistances()[0] == saved_distance);
+    for (int64_t rank = 0; rank < page_size; ++rank) {
+        CAPTURE(rank);
+        REQUIRE(retained->GetIds()[rank] == saved_ids[rank]);
+        REQUIRE(retained->GetDistances()[rank] == saved_distances[rank]);
+    }
     retained.reset();
 }
 
 TEST_CASE("HGraph native reject-all empty page retains traversal statistics",
           "[ut][hgraph][search_session]") {
+    constexpr int64_t page_size = 4;
+    constexpr uint64_t ef = 8;
     auto index = make_session_index();
     float value = 0;
     auto opened = index->OpenSearchSession(MakeSessionQuery(value),
-                                           4,
-                                           R"({"hgraph":{"ef_search":8}})",
+                                           page_size,
+                                           SessionSearchParameters(ef),
                                            std::make_shared<SessionFilter>(false));
     REQUIRE(opened.has_value());
-    auto page = opened.value()->Next(4);
+    auto page = opened.value()->Next(page_size);
     REQUIRE(page.has_value());
     REQUIRE(page.value()->GetDim() == 0);
     REQUIRE(SessionCounter(page.value(), "expanded") > 0);
     REQUIRE(SessionCounter(page.value(), "scored") > 0);
     REQUIRE(SessionCounter(page.value(), "round_computer_creations") == 1);
     REQUIRE(opened.value()->HasMore());
-    auto terminal = opened.value()->Next(4);
-    REQUIRE(terminal.has_value());
-    REQUIRE(terminal.value()->GetDim() == 0);
+    // An empty filtered page does not by itself mean traversal is terminal.
+    auto next_filtered_page = opened.value()->Next(page_size);
+    REQUIRE(next_filtered_page.has_value());
+    REQUIRE(next_filtered_page.value()->GetDim() == 0);
 }
 
 TEST_CASE("HGraph native nonfinite priorities match legacy bridge and result eligibility",
@@ -1188,6 +1308,7 @@ void
 RequireIdleStatistics(const vsag::DatasetPtr& idle, const vsag::DatasetPtr& previous) {
     REQUIRE(idle->GetDim() == 0);
     for (const auto* key : {"routing_runs", "computers", "scored", "reordered", "expanded"}) {
+        CAPTURE(key);
         REQUIRE(SessionCounter(idle, key) == SessionCounter(previous, key));
     }
     for (const auto* key : {"round_routing_runs",
@@ -1195,6 +1316,7 @@ RequireIdleStatistics(const vsag::DatasetPtr& idle, const vsag::DatasetPtr& prev
                             "round_scored",
                             "round_reordered",
                             "round_expanded"}) {
+        CAPTURE(key);
         REQUIRE(SessionCounter(idle, key) == 0);
     }
 }
@@ -1212,35 +1334,41 @@ public:
 
 TEST_CASE("HGraph session terminal and closed pages preserve cumulative statistics",
           "[ut][hgraph][search_session]") {
+    constexpr int64_t page_size = 4;
+    constexpr int64_t idle_demand = 0;
     for (bool populate : {false, true}) {
+        CAPTURE(populate);
         auto index = make_session_index(populate);
         float value = 0;
-        auto opened = index->OpenSearchSession(MakeSessionQuery(value), 4, kSearch);
+        auto opened = index->OpenSearchSession(MakeSessionQuery(value), page_size, kSearch);
         REQUIRE(opened.has_value());
         auto& session = opened.value();
         auto page = session->Next(kCount);
         REQUIRE(page.has_value());
+        REQUIRE(page.value()->GetDim() == (populate ? kCount : 0));
         REQUIRE_FALSE(session->HasMore());
         for (int repeat = 0; repeat < 2; ++repeat) {
-            auto terminal = session->Next(0);
+            CAPTURE(repeat);
+            auto terminal = session->Next(idle_demand);
             REQUIRE(terminal.has_value());
             RequireIdleStatistics(terminal.value(), page.value());
         }
         session->Close();
         session->Close();
-        auto closed = session->Next(0);
+        auto closed = session->Next(idle_demand);
         REQUIRE(closed.has_value());
         RequireIdleStatistics(closed.value(), page.value());
         REQUIRE(SessionCounter(closed.value(), "state_payload_bytes") == 0);
         REQUIRE(SessionCounter(closed.value(), "frontier_nodes") == 0);
         REQUIRE(SessionCounter(closed.value(), "pending_nodes") == 0);
     }
+    INFO("Closing a populated session before its first page does no search work");
     auto index = make_session_index();
     float value = 0;
-    auto opened = index->OpenSearchSession(MakeSessionQuery(value), 4, kSearch);
+    auto opened = index->OpenSearchSession(MakeSessionQuery(value), page_size, kSearch);
     REQUIRE(opened.has_value());
     opened.value()->Close();
-    auto closed = opened.value()->Next(0);
+    auto closed = opened.value()->Next(idle_demand);
     REQUIRE(closed.has_value());
     REQUIRE(SessionCounter(closed.value(), "scored") == 0);
     REQUIRE(SessionCounter(closed.value(), "computers") == 0);
@@ -1268,33 +1396,38 @@ TEST_CASE("HGraph session nonstandard traversal exception closes and retains wor
 
 TEST_CASE("HGraph session retires marked removals but preserves traversal and reversible filters",
           "[ut][ft][hgraph][search_session]") {
+    constexpr int64_t count = 32;
+    constexpr int64_t first_label = 1000;
+    const std::set<int64_t> removed_labels{first_label, first_label + 3, first_label + 6};
+    const auto survivor_count = count - removed_labels.size();
     for (bool duplicates : {false, true}) {
-        auto made = vsag::Factory::CreateIndex("hgraph",
-                                               duplicates ? R"({
-            "dtype":"float32","metric_type":"l2","dim":1,
-            "index_param":{"base_quantization_type":"fp32","use_reorder":false,
-            "support_duplicate":true,"max_degree":16,"ef_construction":128}})"
-                                                          : R"({
+        CAPTURE(duplicates);
+        auto build = vsag::JsonType::Parse(R"({
             "dtype":"float32","metric_type":"l2","dim":1,
             "index_param":{"base_quantization_type":"fp32","use_reorder":false,
             "max_degree":16,"ef_construction":128}})");
+        if (duplicates) {
+            build["index_param"]["support_duplicate"].SetBool(true);
+        }
+        auto made = vsag::Factory::CreateIndex("hgraph", build.Dump());
         REQUIRE(made.has_value());
         auto index = made.value();
-        std::vector<float> vectors(32);
-        std::vector<int64_t> labels(32);
-        for (int64_t i = 0; i < 32; ++i) {
+        std::vector<float> vectors(count);
+        std::vector<int64_t> labels(count);
+        for (int64_t i = 0; i < count; ++i) {
             vectors[i] = duplicates ? 1.0F : static_cast<float>(i);
-            labels[i] = 1000 + i;
+            labels[i] = first_label + i;
         }
         auto base = vsag::Dataset::Make()
-                        ->NumElements(32)
+                        ->NumElements(count)
                         ->Dim(1)
                         ->Ids(labels.data())
                         ->Float32Vectors(vectors.data())
                         ->Owner(false);
         REQUIRE(index->Build(base).has_value());
         // First record covers a duplicate representative; later records cover aliases.
-        for (auto label : {1000, 1003, 1006}) {
+        for (auto label : removed_labels) {
+            CAPTURE(label);
             auto removed = index->Remove(label);
             REQUIRE(removed.has_value());
             REQUIRE(removed.value() == 1);
@@ -1304,7 +1437,7 @@ TEST_CASE("HGraph session retires marked removals but preserves traversal and re
         REQUIRE(opened.has_value());
         auto& session = opened.value();
         auto rejected = session->Next(
-            vsag::SearchSessionNextOptions{32, kSearch, std::make_shared<SessionFilter>(false)});
+            vsag::SearchSessionNextOptions{count, kSearch, std::make_shared<SessionFilter>(false)});
         REQUIRE(rejected.has_value());
         REQUIRE(rejected.value()->GetDim() == 0);
         REQUIRE(session->HasMore());
@@ -1312,9 +1445,9 @@ TEST_CASE("HGraph session retires marked removals but preserves traversal and re
         REQUIRE(SessionCounter(rejected.value(), "frontier_nodes") == 0);
         const auto expected = SessionCounter(rejected.value(), "undelivered_nodes");
         REQUIRE(expected > 0);
-        REQUIRE(expected <= 29);
+        REQUIRE(expected <= survivor_count);
         if (duplicates) {
-            REQUIRE(expected == 29);
+            REQUIRE(expected == survivor_count);
         }
         // INT64_MAX is a valid upper bound; only the small actual result is allocated.
         auto page = session->Next(vsag::SearchSessionNextOptions{
@@ -1324,9 +1457,8 @@ TEST_CASE("HGraph session retires marked removals but preserves traversal and re
         std::set<int64_t> seen;
         for (int64_t i = 0; i < page.value()->GetDim(); ++i) {
             const auto label = page.value()->GetIds()[i];
-            REQUIRE(label != 1000);
-            REQUIRE(label != 1003);
-            REQUIRE(label != 1006);
+            CAPTURE(i, label);
+            REQUIRE(removed_labels.count(label) == 0);
             REQUIRE(seen.insert(label).second);
         }
         REQUIRE(SessionCounter(page.value(), "undelivered_nodes") == 0);
@@ -1401,11 +1533,18 @@ TEST_CASE("Search session nonvirtual dispatch rejects external indexes without p
     ExternalSessionIndex implementation;
     const vsag::Index& index = implementation;
     float value = 0;
-    for (bool legacy : {false, true}) {
-        auto opened = legacy ? index.OpenSearchSession(MakeSessionQuery(value), 4, kSearch)
-                             : index.OpenSearchSession(MakeSessionQuery(value));
+    auto query = MakeSessionQuery(value);
+    auto require_unsupported = [](const auto& opened) {
         REQUIRE_FALSE(opened.has_value());
         REQUIRE(opened.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
+    };
+    {
+        INFO("OpenSearchSession(query)");
+        require_unsupported(index.OpenSearchSession(query));
+    }
+    {
+        INFO("OpenSearchSession(query, page_size, params)");
+        require_unsupported(index.OpenSearchSession(query, 4, kSearch));
     }
 }
 
@@ -1444,17 +1583,21 @@ TEST_CASE("Search session rejects invalid demand before parsing but ignores term
 
 TEST_CASE("Search session nonfinite routing has a bounded visited registry",
           "[ut][ft][search_session]") {
+    constexpr uint64_t visit_limit = 4;
+    constexpr auto first_node = vsag::InnerIdType{0};
+    constexpr auto last_allowed_node = static_cast<vsag::InnerIdType>(visit_limit - 1);
     auto nan_score = [](vsag::InnerIdType) { return std::numeric_limits<float>::quiet_NaN(); };
     uint64_t expanded = 0;
     auto neighbors = [&](vsag::InnerIdType id) {
         ++expanded;
         return std::vector<vsag::InnerIdType>{static_cast<vsag::InnerIdType>(id + 1)};
     };
-    REQUIRE_THROWS_AS(vsag::FindFiniteSessionRoute(0, nan_score, neighbors, 4),
+    REQUIRE_THROWS_AS(vsag::FindFiniteSessionRoute(first_node, nan_score, neighbors, visit_limit),
                       vsag::VsagException);
-    REQUIRE(expanded == 4);
+    REQUIRE(expanded == visit_limit);
     auto finite_exit = [](vsag::InnerIdType id) {
-        return id == 3 ? 1.0F : std::numeric_limits<float>::quiet_NaN();
+        return id == last_allowed_node ? 1.0F : std::numeric_limits<float>::quiet_NaN();
     };
-    REQUIRE(vsag::FindFiniteSessionRoute(0, finite_exit, neighbors, 4) == 3);
+    REQUIRE(vsag::FindFiniteSessionRoute(first_node, finite_exit, neighbors, visit_limit) ==
+            last_allowed_node);
 }

@@ -269,10 +269,10 @@ TEST_CASE("Pyramid half storage serializes smaller than fp32 storage",
     const bool bf16 = GENERATE(false, true);
     CAPTURE(bf16);
     HalfInputFixture data(bf16);
-    std::vector<uint64_t> sizes;
-    for (const std::string quantization :
-         {std::string(bf16 ? "bf16" : "fp16"), std::string("fp32")}) {
-        const auto param = HalfPyramidParam(bf16 ? "bfloat16" : "float16", quantization);
+    const auto dtype = bf16 ? "bfloat16" : "float16";
+    const auto serialized_bytes = [&](const std::string& storage_quantization) {
+        CAPTURE(storage_quantization);
+        const auto param = HalfPyramidParam(dtype, storage_quantization);
         auto index = MakeHalfIndex(param);
         auto built = index->Build(data.Dataset(0, HALF_COUNT));
         REQUIRE(built.has_value());
@@ -283,12 +283,14 @@ TEST_CASE("Pyramid half storage serializes smaller than fp32 storage",
         for (const auto& key : binary.value().GetKeys()) {
             size += binary.value().Get(key).size;
         }
-        sizes.push_back(size);
         CheckHalfRoundTrip(index, param, data, HALF_COUNT);
-    }
+        return size;
+    };
+    const auto half_storage_bytes = serialized_bytes(bf16 ? "bf16" : "fp16");
+    const auto fp32_storage_bytes = serialized_bytes("fp32");
     // Total serialized bytes include graphs/metadata, so do not claim that the
     // entire index shrinks by 50%; exact code-size checks belong to datacell UT.
-    REQUIRE(sizes[0] < sizes[1]);
+    REQUIRE(half_storage_bytes < fp32_storage_bytes);
 }
 
 namespace {
@@ -334,9 +336,8 @@ CheckPyramidHalfPiPNNQuantizer(bool bf16,
         return half ? data->Float16Vectors(halves.data() + row * dim)
                     : data->Float32Vectors(decoded.data() + row * dim);
     };
-    const auto parameters = [&](bool half) {
-        auto json = JsonWrapper::Parse(HalfPyramidParam(
-            half ? (bf16 ? "bfloat16" : "float16") : "float32", "fp32", "pipnn", true, dim));
+    const auto parameters = [&](const std::string& dtype) {
+        auto json = JsonWrapper::Parse(HalfPyramidParam(dtype, "fp32", "pipnn", true, dim));
         json["metric_type"].SetString(metric);
         auto param = json["index_param"];
         param["ef_construction"].SetInt(64);
@@ -361,9 +362,10 @@ CheckPyramidHalfPiPNNQuantizer(bool bf16,
         }
         return json.Dump();
     };
-    auto half_param = parameters(true);
+    const auto half_param = parameters(bf16 ? "bfloat16" : "float16");
+    const auto control_param = parameters("float32");
     auto half_index = MakeHalfIndex(half_param);
-    auto control = MakeHalfIndex(parameters(false));
+    auto control = MakeHalfIndex(control_param);
     for (const bool half : {true, false}) {
         auto target = half ? half_index : control;
         auto built = target->Build(dataset(0, count, half));
@@ -388,7 +390,7 @@ CheckPyramidHalfPiPNNQuantizer(bool bf16,
     for (const bool half : {true, false}) {
         auto binary = (half ? half_index : control)->Serialize();
         REQUIRE(binary.has_value());
-        auto restored = MakeHalfIndex(half ? half_param : parameters(false));
+        auto restored = MakeHalfIndex(half ? half_param : control_param);
         REQUIRE(restored->Deserialize(binary.value()).has_value());
         REQUIRE(restored->GetNumElements() == count);
         check(restored, half);
@@ -505,23 +507,31 @@ TEST_CASE("Pyramid half input native distance by ID", "[ft][pyramid][half_input]
         REQUIRE(expected.has_value());
         REQUIRE(distance.value() == Catch::Approx(expected.value()).epsilon(2e-5F).margin(1e-4F));
     }
+    constexpr int64_t query_rows = 2;
+    constexpr int64_t ids_per_query = 3;
+    constexpr int64_t all_distances = -1;
+    constexpr int64_t limited_topk = 2;
+    const auto half_queries = data.Dataset(first_row, query_rows);
+    const auto float_queries = data.Dataset(first_row, query_rows, false);
     // IDs are row-major and deliberately differ for the two query rows.
-    const int64_t ids[] = {data.ids[first_row],
-                           data.ids[0],
-                           -123,
-                           data.ids[BUILD_COUNT - 1],
-                           -456,
-                           data.ids[first_row + 1]};
-    for (const int64_t topk : {int64_t{-1}, int64_t{2}}) {
+    const int64_t ids[query_rows * ids_per_query] = {data.ids[first_row],
+                                                     data.ids[0],
+                                                     -123,
+                                                     data.ids[BUILD_COUNT - 1],
+                                                     -456,
+                                                     data.ids[first_row + 1]};
+    for (const int64_t topk : {all_distances, limited_topk}) {
         const auto distances =
-            index->CalcDistancesById(data.Dataset(first_row, 2), ids, 3, precise, topk);
+            index->CalcDistancesById(half_queries, ids, ids_per_query, precise, topk);
         const auto expected =
-            baseline->CalcDistancesById(data.Dataset(first_row, 2, false), ids, 3, precise, topk);
+            baseline->CalcDistancesById(float_queries, ids, ids_per_query, precise, topk);
         REQUIRE(distances.has_value());
         REQUIRE(expected.has_value());
-        REQUIRE(distances.value()->GetNumElements() == 2);
-        REQUIRE(distances.value()->GetDim() == (topk == -1 ? 3 : 2));
-        for (int64_t i = 0; i < 2 * distances.value()->GetDim(); ++i) {
+        REQUIRE(distances.value()->GetNumElements() == query_rows);
+        REQUIRE(expected.value()->GetNumElements() == query_rows);
+        REQUIRE(distances.value()->GetDim() == (topk == all_distances ? ids_per_query : topk));
+        REQUIRE(expected.value()->GetDim() == distances.value()->GetDim());
+        for (int64_t i = 0; i < query_rows * distances.value()->GetDim(); ++i) {
             REQUIRE(distances.value()->GetValids() != nullptr);
             REQUIRE(expected.value()->GetValids() != nullptr);
             REQUIRE(distances.value()->GetValids()[i] == expected.value()->GetValids()[i]);
@@ -533,7 +543,7 @@ TEST_CASE("Pyramid half input native distance by ID", "[ft][pyramid][half_input]
             } else {
                 REQUIRE(std::isnan(distances.value()->GetDistances()[i]));
             }
-            if (topk != -1) {
+            if (topk != all_distances) {
                 REQUIRE(distances.value()->GetIds()[i] == expected.value()->GetIds()[i]);
             }
         }
@@ -541,13 +551,14 @@ TEST_CASE("Pyramid half input native distance by ID", "[ft][pyramid][half_input]
     const auto raw_single = index->CalcDistanceById(data.floats.data(), data.ids[0], precise);
     REQUIRE_FALSE(raw_single.has_value());
     REQUIRE(raw_single.error().type == ErrorType::INVALID_ARGUMENT);
-    const auto raw_batch = index->CalcDistancesById(data.floats.data(), ids, 3, precise);
+    const auto raw_batch =
+        index->CalcDistancesById(data.floats.data(), ids, ids_per_query, precise);
     REQUIRE_FALSE(raw_batch.has_value());
     REQUIRE(raw_batch.error().type == ErrorType::INVALID_ARGUMENT);
     const auto float_single = index->CalcDistanceById(float_query, data.ids[0], precise);
     REQUIRE_FALSE(float_single.has_value());
     REQUIRE(float_single.error().type == ErrorType::INVALID_ARGUMENT);
-    const auto float_batch = index->CalcDistancesById(float_query, ids, 3, precise);
+    const auto float_batch = index->CalcDistancesById(float_query, ids, ids_per_query, precise);
     REQUIRE_FALSE(float_batch.has_value());
     REQUIRE(float_batch.error().type == ErrorType::INVALID_ARGUMENT);
     auto malformed = data.Dataset(first_row, 1);
@@ -555,10 +566,10 @@ TEST_CASE("Pyramid half input native distance by ID", "[ft][pyramid][half_input]
     const auto bad_dim_single = index->CalcDistanceById(malformed, data.ids[0], precise);
     REQUIRE_FALSE(bad_dim_single.has_value());
     REQUIRE(bad_dim_single.error().type == ErrorType::INVALID_ARGUMENT);
-    const auto bad_dim_batch = index->CalcDistancesById(malformed, ids, 3, precise);
+    const auto bad_dim_batch = index->CalcDistancesById(malformed, ids, ids_per_query, precise);
     REQUIRE_FALSE(bad_dim_batch.has_value());
     REQUIRE(bad_dim_batch.error().type == ErrorType::INVALID_ARGUMENT);
-    const auto multiple = index->CalcDistanceById(data.Dataset(first_row, 2), data.ids[0], precise);
+    const auto multiple = index->CalcDistanceById(half_queries, data.ids[0], precise);
     REQUIRE_FALSE(multiple.has_value());
     REQUIRE(multiple.error().type == ErrorType::INVALID_ARGUMENT);
     const auto empty_ids = index->CalcDistancesById(query, nullptr, 0, precise);
@@ -567,7 +578,8 @@ TEST_CASE("Pyramid half input native distance by ID", "[ft][pyramid][half_input]
     REQUIRE(empty_ids.value()->GetDim() == 0);
     // Existing float32 raw-pointer overloads remain supported.
     REQUIRE(baseline->CalcDistanceById(data.floats.data(), data.ids[0], precise).has_value());
-    REQUIRE(baseline->CalcDistancesById(data.floats.data(), ids, 3, precise).has_value());
+    REQUIRE(
+        baseline->CalcDistancesById(data.floats.data(), ids, ids_per_query, precise).has_value());
 }
 
 TEST_CASE("Pyramid half input validates Build and Add before mutation",
@@ -684,7 +696,8 @@ TEST_CASE("Pyramid analyzer preserves native half queries above the graph statis
         return data;
     };
     const auto parameters = std::string(R"({"dtype":")") + dtype +
-                            R"(","metric_type":"l2","dim":32,"index_param":{"max_degree":16,
+                            R"(","metric_type":"l2","dim":)" + std::to_string(dim) +
+                            R"(,"index_param":{"max_degree":16,
         "ef_construction":64,"build_thread_count":1,"index_min_size":8,
         "base_quantization_type":"sq8","precise_quantization_type":"fp32",
         "use_reorder":true,"graph_storage_type":"compressed"}})";
@@ -699,9 +712,11 @@ TEST_CASE("Pyramid analyzer preserves native half queries above the graph statis
     REQUIRE(std::isfinite(stats["recall_base"].GetFloat()));
     REQUIRE(stats["recall_base"].GetFloat() > 0.5F);
 
+    constexpr int64_t query_count = 2;
+    constexpr int64_t topk = 5;
     SearchRequest request;
-    request.query_ = input(0, 2);
-    request.topk_ = 5;
+    request.query_ = input(0, query_count);
+    request.topk_ = topk;
     request.params_str_ = R"({"pyramid":{"ef_search":500}})";
     const auto batch = JsonType::Parse(index->AnalyzeIndexBySearch(request));
     REQUIRE(std::isfinite(batch["quantization_error_query"].GetFloat()));
@@ -709,36 +724,39 @@ TEST_CASE("Pyramid analyzer preserves native half queries above the graph statis
     float mean_distance = 0;
     float mean_recall = 0;
     float mean_quantization_error = 0;
-    for (uint64_t row = 0; row < 2; ++row) {
+    for (uint64_t row = 0; row < query_count; ++row) {
         request.query_ = input(row, 1);
         const auto single = JsonType::Parse(index->AnalyzeIndexBySearch(request));
-        mean_distance += single["avg_distance_query"].GetFloat() / 2;
-        mean_recall += single["recall_query"].GetFloat() / 2;
+        mean_distance += single["avg_distance_query"].GetFloat() / query_count;
+        mean_recall += single["recall_query"].GetFloat() / query_count;
         auto distances = index->CalcDistancesById(request.query_, ids.data(), count, true);
         REQUIRE(distances.has_value());
+        REQUIRE(distances.value()->GetDim() == count);
         const auto* values = distances.value()->GetDistances();
         std::vector<float> sorted(values, values + count);
         std::sort(sorted.begin(), sorted.end());
-        const auto reference = std::accumulate(sorted.begin(), sorted.begin() + 5, 0.0F) / 5;
+        const auto reference = std::accumulate(sorted.begin(), sorted.begin() + topk, 0.0F) / topk;
         REQUIRE(single["avg_distance_query"].GetFloat() == Catch::Approx(reference));
 
-        auto neighbors = index->KnnSearch(request.query_, 5, request.params_str_);
+        auto neighbors = index->KnnSearch(request.query_, topk, request.params_str_);
         REQUIRE(neighbors.has_value());
-        REQUIRE(neighbors.value()->GetDim() == 5);
+        REQUIRE(neighbors.value()->GetDim() == topk);
         auto base_distances =
-            index->CalcDistancesById(request.query_, neighbors.value()->GetIds(), 5, false);
+            index->CalcDistancesById(request.query_, neighbors.value()->GetIds(), topk, false);
         auto precise_distances =
-            index->CalcDistancesById(request.query_, neighbors.value()->GetIds(), 5, true);
+            index->CalcDistancesById(request.query_, neighbors.value()->GetIds(), topk, true);
         REQUIRE(base_distances.has_value());
         REQUIRE(precise_distances.has_value());
+        REQUIRE(base_distances.value()->GetDim() == topk);
+        REQUIRE(precise_distances.value()->GetDim() == topk);
         float reference_error = 0;
-        for (uint64_t i = 0; i < 5; ++i) {
+        for (uint64_t i = 0; i < topk; ++i) {
             reference_error += std::abs(base_distances.value()->GetDistances()[i] -
                                         precise_distances.value()->GetDistances()[i]) /
-                               5;
+                               topk;
         }
         REQUIRE(single["quantization_error_query"].GetFloat() == Catch::Approx(reference_error));
-        mean_quantization_error += reference_error / 2;
+        mean_quantization_error += reference_error / query_count;
     }
     REQUIRE(batch["avg_distance_query"].GetFloat() == Catch::Approx(mean_distance));
     REQUIRE(batch["recall_query"].GetFloat() == Catch::Approx(mean_recall));
