@@ -79,7 +79,7 @@ Build-time parameters live under `index_param`. See
 | `buckets_count` | int | `10` | Number of inverted lists (effective for `ivf`) |
 | `first_order_buckets_count` | int | `10` | First-level count (effective for `gno_imi`) |
 | `second_order_buckets_count` | int | `10` | Second-level count (effective for `gno_imi`) |
-| `ivf_train_type` | string | `"kmeans"` | Centroid training: `kmeans`, `e_means` (mini-batch EMA clustering, [arXiv:2611.09501](https://arxiv.org/abs/2611.09501); `partition_strategy_type: "ivf"` only) or `random` |
+| `ivf_train_type` | string | `"kmeans"` | Centroid training: `kmeans`, `e_means` (mini-batch EMA clustering, [arXiv:2611.09501](https://arxiv.org/abs/2611.09501); `partition_strategy_type: "ivf"` only), `kmedoids` (real document centers, FP32 and `partition_strategy_type: "ivf"` only), or `random` |
 | `e_means_epochs` | int | `3` | Passes over the training sample (effective with `ivf_train_type: "e_means"`). |
 | `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | KMeans training iterations for centroid training (effective with `ivf_train_type: "kmeans"`). Higher → better bucket quality, longer build. |
 | `enable_gpu_build` | bool | `false` | Use the CUDA backend while building (effective for `ivf`); see [GPU-accelerated build](#gpu-accelerated-build) |
@@ -120,6 +120,8 @@ Build-time parameters live under `index_param`. See
 | `base_supplement_io_type` | string | unset | Optional IO backend for RaBitQ split supplement codes |
 | `base_supplement_file_path` | string | derived | Optional file path for disk-backed RaBitQ supplement codes |
 | `precise_io_type` | string | `"block_memory_io"` | Storage backend for precise codes (`memory_io`, `block_memory_io`, `mmap_io`, `buffer_io`, `async_io`, `uring_io`, `reader_io`) |
+
+With `ivf_train_type: "kmedoids"`, single-query KNN requests with `distance_batch_func_` score every medoid document ID in batches of up to `distance_batch_size_`, select the `scan_buckets_count` lowest-scoring buckets (ties by bucket ID), and use the same callback on candidates in those buckets. Explicit `bucket_ids_` bypasses callback routing. Without a callback, routing still uses vector distances; other training modes continue to use vector routing even with a callback. Query filters do not apply to medoids during routing. Keep all medoid IDs scoreable, including when using a separately trained or exported model. Removing or renaming medoid IDs is rejected.
 
 `precise_codes_layout: "bucket"` requires `use_reorder: true`. It supports
 `memory_io`, `block_memory_io`, `buffer_io`, `async_io`, and `uring_io`
