@@ -1,0 +1,258 @@
+"""Contracts for the standalone C archive: packaging checks, verifier and release jobs."""
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+CHECKER = ROOT / 'scripts/release/check_c_archive.sh'
+RELEASE_WORKFLOW = ROOT / '.github/workflows/release.yml'
+REAL_CLIENT = ROOT / 'tests/c_client/vsag_c_client.c'
+
+STUB_HEADER = """\
+#pragma once
+#include <stdint.h>
+uint32_t vsag_stub_version(void);
+void vsag_stub_reset(void);
+{extra}
+"""
+
+STUB_EVAL_HEADER = """\
+#pragma once
+#include "vsag/vsag_c_api.h"
+"""
+
+STUB_LIBRARY = """\
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char vsag_stub_tag[] = "{tag}";
+
+uint32_t vsag_stub_version(void)
+{{
+    return (uint32_t)strlen(vsag_stub_tag);
+}}
+
+void vsag_stub_reset(void)
+{{
+    printf("%s\\n", vsag_stub_tag);
+}}
+
+{extra}
+"""
+
+STUB_CLIENT = """\
+#include <vsag/vsag_c_api.h>
+
+int main(void)
+{{
+    return vsag_stub_version() == 6 ? 0 : 1;
+}}
+"""
+
+VERSION_SCRIPT = '{ global: *; local: *; };\n'
+
+
+def have_cc():
+    return shutil.which(os.environ.get('CC', 'cc')) is not None
+
+
+def build_stub_archive(directory, *, tag='v9.9.9', embedded_tag=None, extra_export=False,
+                       extra_declaration=False, link_libstdcpp=False, with_readme=True,
+                       nested_library=False):
+    """Builds a self-consistent fake archive and returns (archive, client source)."""
+    directory = Path(directory)
+    prefix = directory / 'vsag-c'
+    (prefix / 'include/vsag').mkdir(parents=True)
+    libdir = prefix / 'lib' if not nested_library else prefix / 'lib64'
+    libdir.mkdir(parents=True)
+
+    extra_header = 'void vsag_stub_missing(void);\n' if extra_declaration else ''
+    (prefix / 'include/vsag/vsag_c_api.h').write_text(STUB_HEADER.format(extra=extra_header))
+    (prefix / 'include/vsag/vsag_eval_c_api.h').write_text(STUB_EVAL_HEADER)
+    if with_readme:
+        (prefix / 'README.txt').write_text('stub archive\n')
+
+    extra_library = 'void not_a_vsag_symbol(void) {}\n' if extra_export else ''
+    source = directory / 'stub.c'
+    source.write_text(STUB_LIBRARY.format(tag=embedded_tag or tag, extra=extra_library))
+    script = directory / 'stub.map'
+    script.write_text(VERSION_SCRIPT)
+    command = [os.environ.get('CC', 'cc'), '-shared', '-fPIC', '-o',
+               str(libdir / 'libvsag_c.so'), str(source), f'-Wl,--version-script={script}']
+    if link_libstdcpp:
+        command += ['-Wl,--no-as-needed', '-lstdc++']
+    subprocess.run(command, check=True, capture_output=True)
+
+    client = directory / 'client.c'
+    client.write_text(STUB_CLIENT)
+    archive = directory / 'stub.tar.gz'
+    subprocess.run(['tar', 'czf', str(archive), '-C', str(directory), 'vsag-c'], check=True)
+    return archive, client
+
+
+def run_checker(archive, client, tag='v9.9.9', max_glibc='999', report=None):
+    environment = dict(os.environ)
+    environment['VSAG_C_CLIENT_SOURCE'] = str(client)
+    environment['VSAG_MAX_GLIBC'] = max_glibc
+    report = report or Path(archive).parent / 'report'
+    return subprocess.run(
+        ['bash', str(CHECKER), str(archive), tag, str(report)],
+        capture_output=True, text=True, env=environment, check=False)
+
+
+@unittest.skipUnless(have_cc(), 'a C compiler is required to build stub archives')
+class CheckCArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name)
+
+    def test_good_archive_passes_and_writes_elf_reports(self):
+        archive, client = build_stub_archive(self.path)
+        result = run_checker(archive, client)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('passed', result.stdout)
+        report = self.path / 'report'
+        for name in ('symbol-versions.txt', 'dynamic.txt', 'exported-symbols.txt',
+                     'dependencies.txt', 'client-dependencies.txt'):
+            self.assertTrue((report / name).is_file(), name)
+        symbols = (report / 'exported-symbols.txt').read_text()
+        self.assertIn('vsag_stub_version', symbols)
+
+    def test_non_vsag_export_is_rejected(self):
+        archive, client = build_stub_archive(self.path, extra_export=True)
+        result = run_checker(archive, client)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('non-vsag symbol', result.stderr)
+        self.assertIn('not_a_vsag_symbol', result.stderr)
+
+    def test_header_function_missing_from_library_is_rejected(self):
+        archive, client = build_stub_archive(self.path, extra_declaration=True)
+        result = run_checker(archive, client)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing from libvsag_c.so', result.stderr)
+        self.assertIn('vsag_stub_missing', result.stderr)
+
+    def test_dynamic_libstdcxx_dependency_is_rejected(self):
+        archive, client = build_stub_archive(self.path, link_libstdcpp=True)
+        result = run_checker(archive, client)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('libstdc++', result.stderr)
+
+    def test_library_without_the_embedded_tag_is_rejected(self):
+        archive, client = build_stub_archive(self.path, tag='v9.9.9', embedded_tag='v8.8.8')
+        result = run_checker(archive, client, tag='v9.9.9')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('does not embed the release version', result.stderr)
+
+    def test_wrong_layout_is_rejected(self):
+        archive, client = build_stub_archive(self.path, with_readme=False)
+        result = run_checker(archive, client)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing', result.stderr)
+
+        nested = self.path / 'nested'
+        nested.mkdir()
+        archive, client = build_stub_archive(nested, nested_library=True)
+        result = run_checker(archive, client)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing 'vsag-c/lib/libvsag_c.so'", result.stderr)
+
+    def test_glibc_ceiling_override_is_enforced(self):
+        archive, client = build_stub_archive(self.path)
+        result = run_checker(archive, client, max_glibc='2.0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('release baseline 2.0', result.stderr)
+
+    def test_real_client_compiles_against_the_public_header(self):
+        result = subprocess.run(
+            [os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-pedantic',
+             '-I', str(ROOT / 'include'), '-fsyntax-only', str(REAL_CLIENT)],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class ReleaseCArchiveWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = RELEASE_WORKFLOW.read_text()
+        cls.workflow = yaml.safe_load(cls.text)
+        cls.jobs = cls.workflow['jobs']
+
+    def test_jobs_exist_between_build_and_release_and_toolchain_client(self):
+        order = list(self.jobs)
+        self.assertLess(order.index('build-and-release'), order.index('c-archive'))
+        self.assertLess(order.index('c-archive'), order.index('c-archive-verify'))
+        self.assertLess(order.index('c-archive-verify'), order.index('toolchain-installed-client'))
+
+    def test_c_archive_job_builds_the_pinned_source(self):
+        job = self.jobs['c-archive']
+        self.assertEqual(job['needs'], ['candidate'])
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertEqual(job['permissions'], {'contents': 'read'})
+        self.assertEqual(job['timeout-minutes'], 120)
+        self.assertEqual(job['if'],
+                         "${{ github.event_name == 'workflow_dispatch' && "
+                         "inputs.operation == 'release' }}")
+
+        checkout = next(step for step in job['steps'] if 'checkout' in step.get('uses', ''))
+        self.assertEqual(checkout['with']['ref'], '${{ needs.candidate.outputs.sha }}')
+        self.assertEqual(checkout['with']['fetch-depth'], 0)
+        self.assertFalse(checkout['with']['persist-credentials'])
+
+        tag_step = next(step for step in job['steps']
+                        if 'tag_source.sh' in step.get('run', ''))
+        self.assertEqual(tag_step['env']['TAG_NAME'], '${{ needs.candidate.outputs.tag }}')
+        self.assertEqual(tag_step['env']['PINNED_SHA'], '${{ needs.candidate.outputs.sha }}')
+
+        self.assertTrue(any('scripts/release/dist_c.sh' in step.get('run', '')
+                            for step in job['steps']))
+
+        upload = next(step for step in job['steps'] if 'upload-artifact' in step.get('uses', ''))
+        self.assertEqual(upload['with']['name'], 'release-c-archive')
+        self.assertEqual(upload['with']['if-no-files-found'], 'error')
+        self.assertIn('sha256sum', self.text)
+
+    def test_verifier_runs_in_a_glibc_228_container(self):
+        job = self.jobs['c-archive-verify']
+        self.assertEqual(job['needs'], ['candidate', 'c-archive'])
+        self.assertEqual(job['container'], 'almalinux:8')
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertEqual(job['permissions'], {'contents': 'read'})
+
+        install = job['steps'][0]
+        self.assertIn('dnf', install['run'])
+        for package in ('gcc', 'binutils', 'libgomp', 'git'):
+            self.assertIn(package, install['run'])
+
+        checkout = next(step for step in job['steps'] if 'checkout' in step.get('uses', ''))
+        self.assertEqual(checkout['with']['ref'], '${{ needs.candidate.outputs.sha }}')
+
+        download = next(step for step in job['steps']
+                        if 'download-artifact' in step.get('uses', ''))
+        self.assertEqual(download['with']['name'], 'release-c-archive')
+
+        verify = next(step for step in job['steps']
+                      if 'check_c_archive.sh' in step.get('run', ''))
+        self.assertEqual(verify['env']['VSAG_MAX_GLIBC'], '2.28')
+        self.assertIn('dist/vsag-c-$TAG_NAME-linux-x86_64.tar.gz', verify['run'])
+
+        report = next(step for step in job['steps']
+                      if step.get('with', {}).get('name') == 'release-c-archive-report')
+        self.assertEqual(report['if'], 'always()')
+
+    def test_build_and_release_waits_for_the_c_archive_verifier(self):
+        self.assertIn('c-archive-verify', self.jobs['build-and-release']['needs'])
+        # The C archive is published later (#3540/#3541), never as part of build-and-release.
+        publish = self.jobs['build-and-release']['steps']
+        self.assertFalse(any('vsag-c-' in step.get('run', '') for step in publish))
+
+
+if __name__ == '__main__':
+    unittest.main()

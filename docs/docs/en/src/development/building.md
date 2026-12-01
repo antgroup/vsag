@@ -241,6 +241,43 @@ An unset path preserves existing behavior; an explicitly empty or unreadable pat
 You can increase `COMPILE_JOBS` if your machine has enough memory, but the default is conservative
 to avoid out-of-memory failures in CI runners.
 
+### Standalone C archive
+
+`bash scripts/release/dist_c.sh` builds `dist/vsag-c-<tag>-linux-x86_64.tar.gz`, a C-only
+package for hosts that have no C++ toolchain. Docker is required. The archive is built in
+the same `manylinux_2_28` image as the C++ packages, with the `vsag_c` options of
+`python/setup.py` (`ENABLE_PYBINDS=ON`), so it ships exactly the library `pyvsag` loads.
+`COMPILE_JOBS` and the optional `VSAG_THIRDPARTY_ENV_FILE` behave as in `dist.sh`.
+
+The tarball contains:
+
+- `include/vsag/vsag_c_api.h`: the public C ABI (`vsag_*` functions and opaque handles).
+- `include/vsag/vsag_eval_c_api.h`: the evaluation extension of the same ABI.
+- `lib/libvsag_c.so`: the shared library. `libstdc++` and `libgcc` are linked statically and
+  only `vsag_*` symbols are exported.
+- `README.txt`: the runtime requirements of that exact binary.
+- `LICENSE` and `NOTICE` when the source tree provides them.
+
+Runtime requirements are Linux x86_64 with glibc >= 2.28, plus the `DT_NEEDED` libraries
+listed in `README.txt` (the C library and the GCC OpenMP runtime `libgomp.so.1`). No C++
+runtime package is needed, so a C client builds with:
+
+```bash
+cc -std=c11 -I<prefix>/include client.c -L<prefix>/lib -lvsag_c
+```
+
+`bash scripts/release/check_c_archive.sh <archive> <tag>` validates an archive without a
+build tree. It checks the layout, that every required glibc symbol version is at most
+`VSAG_MAX_GLIBC` (default `2.28`), that every exported dynamic symbol starts with `vsag_`
+and that every function declared by the shipped headers is exported, that `DT_NEEDED`
+stays within the runtime allowlist (no `libstdc++`, `libgcc_s`, `libgfortran`, `libaio` or
+`liburing`), that no absolute `RPATH`/`RUNPATH` leaked, and that the library embeds the
+release tag. It then compiles `tests/c_client/vsag_c_client.c` as a pure C client, links it
+without `-lstdc++` and runs it against the packaged library. The `Release` workflow runs
+that verifier in an AlmaLinux 8 (glibc 2.28) container, so the archive is proven on its
+oldest supported glibc. The C archive is built and verified by the workflow but not
+published yet.
+
 ### Datacell compile parallelism
 
 `COMPILE_JOBS` controls the whole build. `DATACELL_COMPILE_JOBS=0` (the default)

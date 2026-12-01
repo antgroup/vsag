@@ -131,6 +131,13 @@ version() {
     return VSAG_VERSION;
 }
 
+namespace {
+// The release check reads this marker from the shipped library. version() is not reachable
+// through the C ABI, and an optimizing build materializes a short literal such as "v1.2.3" as an
+// immediate instead of .rodata, so the release tag would otherwise be absent from libvsag_c.
+__attribute__((used)) const char kVersionMarker[] = VSAG_VERSION;
+}  // namespace
+
 bool
 init() {
 #ifndef NDEBUG
