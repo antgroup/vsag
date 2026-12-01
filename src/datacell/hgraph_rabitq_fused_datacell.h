@@ -67,7 +67,7 @@ public:
     }
 
     void
-    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const;
+    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const override;
 
     void
     InsertNeighborsById(InnerIdType id, const Vector<InnerIdType>& neighbor_ids) override;
@@ -112,6 +112,9 @@ public:
 
     [[nodiscard]] bool
     GetFusedCodeView(InnerIdType id, RaBitQFusedCodeView& view) const override;
+
+    [[nodiscard]] bool
+    GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const override;
 
     [[nodiscard]] RaBitQFusedCodeView
     GetFullCodeView(InnerIdType id) const;
@@ -219,12 +222,6 @@ public:
         uint32_t cluster_id = 0;
         std::memcpy(&cluster_id, record + cluster_id_offset_, sizeof(cluster_id));
         return {record + one_bit_offset_, GetSupplementCode(record), cluster_id};
-    }
-
-    [[nodiscard]] uint64_t
-    SupplementBatchSize(uint64_t count) const {
-        constexpr uint64_t max_batch_bytes = 256 * 1024;
-        return std::min(count, std::max<uint64_t>(1, max_batch_bytes / supplement_code_size_));
     }
 
     // A view borrows the hot record and (for external full codes) the current batch buffer.

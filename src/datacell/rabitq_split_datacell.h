@@ -1115,6 +1115,12 @@ public:
               const InnerIdType* idx,
               InnerIdType id_count,
               QueryContext* ctx = nullptr) override {
+        if (this->fused_code_storage_ != nullptr && !this->optimized_build_active_) {
+            // Fused residuals may belong to different clusters and have no global merged code.
+            FlattenInterface::QueryById(result_dists, query_id, idx, id_count, ctx);
+            this->add_distance_evaluations(ctx, id_count);
+            return;
+        }
         if (not this->optimized_build_active_) {
             // Persisted split storage has no temporary scalar codes. Merge the query once and
             // reuse its full code; optimized builds use the scalar-code path below.
@@ -1506,7 +1512,8 @@ public:
 
     ComputerInterfacePtr
     FactoryComputer(const void* query) override {
-        if (fused_code_storage_ != nullptr) {
+        // Query uses scalar build codes until the optimized build session commits.
+        if (fused_code_storage_ != nullptr and not this->optimized_build_active_) {
             return this->FactoryFusedComputer(query);
         }
         auto computer = this->quantizer_->FactoryComputer();
@@ -3274,9 +3281,10 @@ private:
     }
 
     [[nodiscard]] RaBitQFusedCodeView
-    get_fused_code_view(InnerIdType id) const {
+    get_fused_code_view(InnerIdType id, bool full = true) const {
         RaBitQFusedCodeView view;
-        if (not fused_code_storage_->GetFusedCodeView(id, view)) {
+        if (!(full ? fused_code_storage_->GetFusedCodeView(id, view)
+                   : fused_code_storage_->GetFusedFilterView(id, view))) {
             throw VsagException(
                 ErrorType::INTERNAL_ERROR, "failed to read fused RaBitQ code for id ", id);
         }
@@ -3316,6 +3324,37 @@ private:
     }
 
     void
+    query_external_survivors(float* distances,
+                             const ComputerInterfacePtr& computer,
+                             const InnerIdType* ids,
+                             const Vector<InnerIdType>& positions,
+                             QueryContext* ctx) const {
+        if (positions.empty()) {
+            return;
+        }
+        const auto batch = fused_code_storage_->SupplementBatchSize(positions.size());
+        Vector<InnerIdType> batch_ids(batch, this->allocator_);
+        ByteBuffer supplements(batch * supplement_code_size_, this->allocator_);
+        for (uint64_t begin = 0; begin < positions.size(); begin += batch) {
+            const auto count = std::min<uint64_t>(batch, positions.size() - begin);
+            for (uint64_t i = 0; i < count; ++i) {
+                batch_ids[i] = ids[positions[begin + i]];
+            }
+            fused_code_storage_->ReadSupplements(batch_ids.data(), count, supplements.data);
+            for (uint64_t i = 0; i < count; ++i) {
+                const auto view = get_fused_code_view(batch_ids[i], false);
+                CHECK_ARGUMENT(ComputeFusedFull(computer,
+                                                view.cluster_id,
+                                                view.one_bit_code,
+                                                supplements.data + i * supplement_code_size_,
+                                                distances + positions[begin + i],
+                                                ctx),
+                               "failed to compute fused RaBitQ distance");
+            }
+        }
+    }
+
+    void
     query_fused_lower_bound(float* result_dists,
                             float* lower_bounds,
                             float* filter_inner_products,
@@ -3323,13 +3362,14 @@ private:
                             const InnerIdType* ids,
                             InnerIdType id_count,
                             QueryContext* ctx) const {
+        Vector<InnerIdType> pending(this->allocator_);
         const bool enable_reorder = ctx == nullptr or ctx->enable_rabitq_reorder;
         this->prefetch_fused_codes(ids, id_count, false);
         for (InnerIdType i = 0; i < id_count; ++i) {
             if (i + prefetch_stride_code_ < id_count) {
                 fused_code_storage_->PrefetchFusedCodes(ids[i + prefetch_stride_code_], false);
             }
-            const auto view = this->get_fused_code_view(ids[i]);
+            auto view = this->get_fused_code_view(ids[i], false);
             float local_lower_bound = std::numeric_limits<float>::max();
             float local_filter_ip = std::numeric_limits<float>::quiet_NaN();
             const bool computed = this->ComputeFusedOneBitWithFilterIP(computer,
@@ -3347,13 +3387,17 @@ private:
                 local_lower_bound = result_dists[i];
                 local_filter_ip = std::numeric_limits<float>::quiet_NaN();
             } else if (not computed) {
-                CHECK_ARGUMENT(this->ComputeFusedFull(computer,
-                                                      view.cluster_id,
-                                                      view.one_bit_code,
-                                                      view.supplement_code,
-                                                      result_dists + i,
-                                                      ctx),
-                               "failed to compute fused RaBitQ distance");
+                if (!view.HasSupplement()) {
+                    pending.push_back(i);
+                } else {
+                    CHECK_ARGUMENT(this->ComputeFusedFull(computer,
+                                                          view.cluster_id,
+                                                          view.one_bit_code,
+                                                          view.supplement_code,
+                                                          result_dists + i,
+                                                          ctx),
+                                   "failed to compute fused RaBitQ distance");
+                }
                 local_lower_bound = std::numeric_limits<float>::max();
                 local_filter_ip = std::numeric_limits<float>::quiet_NaN();
             }
@@ -3364,6 +3408,7 @@ private:
                 filter_inner_products[i] = local_filter_ip;
             }
         }
+        query_external_survivors(result_dists, computer, ids, pending, ctx);
     }
 
     void
@@ -3373,10 +3418,11 @@ private:
                                      InnerIdType id_count,
                                      float threshold,
                                      QueryContext* ctx) const {
+        Vector<InnerIdType> pending(this->allocator_);
         const bool enable_reorder = ctx == nullptr or ctx->enable_rabitq_reorder;
         this->prefetch_fused_codes(ids, id_count, false);
         for (InnerIdType i = 0; i < id_count; ++i) {
-            const auto view = this->get_fused_code_view(ids[i]);
+            auto view = this->get_fused_code_view(ids[i], false);
             float lower_bound = std::numeric_limits<float>::max();
             float filter_inner_product = std::numeric_limits<float>::quiet_NaN();
             const bool computed = this->ComputeFusedOneBitWithFilterIP(computer,
@@ -3400,6 +3446,10 @@ private:
                 result_dists[i] = threshold;
                 continue;
             }
+            if (!view.HasSupplement()) {
+                pending.push_back(i);
+                continue;
+            }
             CHECK_ARGUMENT(this->ComputeFusedFull(computer,
                                                   view.cluster_id,
                                                   view.one_bit_code,
@@ -3408,6 +3458,7 @@ private:
                                                   ctx),
                            "failed to compute fused RaBitQ distance");
         }
+        query_external_survivors(result_dists, computer, ids, pending, ctx);
     }
 
     void

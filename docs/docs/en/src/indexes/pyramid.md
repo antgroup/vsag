@@ -153,6 +153,8 @@ Build-time parameters live under `index_param`.
 | `precise_quantization_type` | string | `"fp32"` | Quantizer for reordering. Use `"rabitq"` with `rabitq_bits_per_dim_precise` to enable RaBitQ x+y split reorder from base storage. |
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ stored-code bits. In x+y split mode, this is `x`, the filter bits used during graph traversal; allowed range is `[1, 8]`. |
 | `rabitq_bits_per_dim_precise` | int | unset | RaBitQ split `y` bits. When set with `base_quantization_type: "rabitq"` and `precise_quantization_type: "rabitq"`, Pyramid uses split storage; `rabitq_bits_per_dim_base` remains `x`, and `x + y <= 8`. |
+| `rabitq_fused_datacell` | bool | `false` | Store the 64-slot root adjacency, label, cluster ID and short RaBitQ code together. Requires L2 or IP, in-memory filter codes, `max_degree=64`, split RaBitQ and reordering. |
+| `rabitq_fused_layout` | string | `"external_supplement"` when enabled | Each internal ID has one separate supplement record, in memory or on disk. Full-root KNN uses the fused filter scan and lower-bound reranker. Routed path graphs retain their own adjacency and access the same vector codes. In a named hierarchy configuration the lexicographically first root owns the records. |
 | `fast_encode_rabitq` | bool | `true` | Use the fast multi-bit RaBitQ encoder for RaBitQ base or precise storage; set to `false` for the exact encoder. |
 | `fast_encode_rabitq_rounds` | int | `6` | Fast RaBitQ refinement rounds in `[1, 32]`. |
 | `saq_avg_bits` | float | `4.0` | SAQ average record bits per dimension, in `[1, 8]`. |

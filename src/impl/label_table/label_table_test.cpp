@@ -754,6 +754,19 @@ TEST_CASE("LabelTable relabel under pinned deletion view", "[ut][LabelTable]") {
     REQUIRE_FALSE(deletion_view->CheckValid(1));
 }
 
+TEST_CASE("LabelTable relabel notifies every materialized occurrence", "[ut][LabelTable]") {
+    auto allocator = std::make_shared<DefaultAllocator>();
+    LabelTable table(allocator.get());
+    table.Insert(0, -1);
+    table.Insert(1, 42);
+    table.Insert(2, -1);
+    std::vector<InnerIdType> changed;
+    table.UpdateLabel(-1, 7, [&](InnerIdType id) { changed.push_back(id); });
+    REQUIRE(changed == std::vector<InnerIdType>{0, 2});
+    CHECK(table.GetLabelById(0) == 7);
+    CHECK(table.GetLabelById(2) == 7);
+}
+
 TEST_CASE("LabelTable reports identity label mappings", "[ut][LabelTable]") {
     auto allocator = std::make_shared<DefaultAllocator>();
 

@@ -947,6 +947,7 @@ TEST_CASE("RaBitQSplitDataCell fused residual clusters", "[ut][RaBitQSplitDataCe
 }
 
 TEST_CASE("RaBitQSplitDataCell native fused bit splits", "[ut][RaBitQSplitDataCell]") {
+    const bool external = GENERATE(false, true);
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     constexpr uint32_t cluster_count = 16;
     constexpr InnerIdType count = 64;
@@ -1011,8 +1012,11 @@ TEST_CASE("RaBitQSplitDataCell native fused bit splits", "[ut][RaBitQSplitDataCe
         graph_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
         graph_param->max_degree_ = 8;
         graph_param->init_max_capacity_ = 4;
-        auto graph = std::make_shared<HGraphRaBitQFusedDataCell>(
-            graph_param, split->OneBitCodeSize(), split->SupplementCodeSize(), common_param);
+        auto graph = std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
+                                                                 split->OneBitCodeSize(),
+                                                                 split->SupplementCodeSize(),
+                                                                 common_param,
+                                                                 external ? split : nullptr);
         split->AttachFusedCodeStorage(graph.get());
         auto optimized_build = std::dynamic_pointer_cast<FlattenOptimizedBuildInterface>(flatten);
         REQUIRE(optimized_build != nullptr);
@@ -1175,6 +1179,17 @@ TEST_CASE("RaBitQSplitDataCell native fused bit splits", "[ut][RaBitQSplitDataCe
                                                                   nullptr));
             }
         }
+
+        const std::array<InnerIdType, 5> ids{2, 0, 1, 2, 0};
+        std::array<float, 5> expected{}, actual{};
+        flatten->Query(expected.data(), computer, ids.data(), ids.size(), nullptr);
+        flatten->QueryWithDistanceFilter(actual.data(),
+                                         computer,
+                                         ids.data(),
+                                         ids.size(),
+                                         std::numeric_limits<float>::max(),
+                                         nullptr);
+        REQUIRE(actual == expected);
 
         constexpr InnerIdType alias_id = 3;
         flatten->InsertVector(encoded_vectors.data(), alias_id);

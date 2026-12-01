@@ -26,6 +26,7 @@
 #include "impl/logger/logger.h"
 #include "io/memory_io/memory_io_parameter.h"
 #include "quantization/fp32_quantizer_parameter.h"
+#include "quantization/rabitq_quantization/rabitq_quantizer_parameter.h"
 #include "utils/param_compat_macros.h"
 #include "vsag/constants.h"
 
@@ -340,6 +341,33 @@ PyramidParameters::FromJson(const JsonType& json) {
         this->support_duplicate = json[SUPPORT_DUPLICATE].GetBool();
     }
 
+    const bool fused = json.Contains(HGRAPH_RABITQ_FUSED_DATACELL_KEY) &&
+                       json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].GetBool();
+    const auto layout = json.Contains(HGRAPH_RABITQ_FUSED_LAYOUT_KEY)
+                            ? json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].GetString()
+                            : std::string{};
+    CHECK_ARGUMENT(layout.empty() || layout == "external_supplement",
+                   "unknown Pyramid fused layout");
+    CHECK_ARGUMENT(fused || layout.empty(), "external_supplement requires rabitq_fused_datacell");
+    this->fused_split = fused;
+    if (fused) {
+        CHECK_ARGUMENT(use_split_codes && use_reorder,
+                       "Pyramid fused split requires RaBitQ split and reorder");
+        CHECK_ARGUMENT(root_graph_storage_type == GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT,
+                       "Pyramid fused split requires flat root storage");
+        const auto rq = std::dynamic_pointer_cast<RaBitQuantizerParameter>(
+            base_codes_param->quantizer_parameter);
+        CHECK_ARGUMENT(
+            rq && rq->pca_dim_ == 0 && rq->num_bits_per_dim_filter_ >= 1 &&
+                rq->num_bits_per_dim_filter_ <= 4 &&
+                rq->num_bits_per_dim_filter_ < rq->num_bits_per_dim_base_ &&
+                rq->num_bits_per_dim_base_ <= 8,
+            "Pyramid fused split requires untransformed RaBitQ x+y with 1 <= x <= 4 and x+y <= 8");
+        const auto io = base_codes_param->io_parameter->GetTypeName();
+        CHECK_ARGUMENT(io == IO_TYPE_VALUE_MEMORY_IO || io == IO_TYPE_VALUE_BLOCK_MEMORY_IO,
+                       "Pyramid fused split requires in-memory filter codes");
+    }
+
     this->has_hierarchies = false;
     this->hierarchies.clear();
     if (json.Contains(PYRAMID_HIERARCHIES)) {
@@ -404,6 +432,10 @@ PyramidParameters::ToJson() const {
     json[USE_REORDER_KEY].SetBool(this->use_reorder);
     json[INDEX_MIN_SIZE].SetInt(index_min_size);
     json[PYRAMID_ROOT_GRAPH_TYPE].SetString(root_graph_type);
+    if (fused_split) {
+        json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetBool(true);
+        json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetString("external_supplement");
+    }
     json[SUPPORT_DUPLICATE].SetBool(support_duplicate);
     json[PYRAMID_PERSIST_SOURCE_ID_KEY].SetBool(persist_source_id);
     json[PYRAMID_STORE_PATHS_KEY].SetBool(store_paths);
@@ -442,6 +474,7 @@ PyramidParameters::CheckCompatibility(const ParamPtr& other) const {
         CHECK_FIELD_EQ(*this, *p, alpha);
         CHECK_FIELD_EQ(*this, *p, pipnn_param.adaptive_pruning_adjust_step);
     }
+    CHECK_FIELD_EQ(*this, *p, fused_split);
     CHECK_SUB_PARAM(*this, *p, base_codes_param);
     if (this->has_hierarchies != p->has_hierarchies) {
         logger::error(

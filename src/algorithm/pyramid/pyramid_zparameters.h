@@ -85,6 +85,7 @@ public:
     std::string root_graph_type{PYRAMID_ROOT_GRAPH_TYPE_SINGLE_LAYER};
     GraphStorageTypes root_graph_storage_type{GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT};
 
+    bool fused_split{false};
     bool support_duplicate{false};
     bool has_hierarchies{false};
     bool persist_source_id{false};
