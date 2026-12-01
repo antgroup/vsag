@@ -202,12 +202,18 @@ The produced tarballs contain headers, static/shared libraries, and version meta
 
 ## Release Publishing
 
-To publish a new GitHub Release, use the `Build and Publish Release` workflow in the GitHub
-Actions tab and run it manually with:
+To publish a new GitHub Release, run the `Release` workflow from `main` in the GitHub Actions tab
+with `operation=release` and these inputs:
 
-- `branch`: the branch, tag, or commit SHA to release from
-- `tag_name`: the new release tag, such as `v1.0.0`
-- `prerelease`: whether to mark the release as a prerelease
+- `release_version`: the stable release version as `X.Y.Z` without the `v` prefix. The workflow
+  derives the tag `vX.Y.Z`, which must not already exist on the remote.
+- `source_sha`: the full 40-character commit SHA to release; it must be a commit reachable from
+  `main`.
+
+Only users with the `Maintain` or `Admin` repository role may start the workflow. Any other
+initiator, a non-`main` ref, an invalid version, or a commit outside `main` is rejected before any
+build starts. Every job builds from the pinned commit, so the release keeps that SHA even if `main`
+advances during the run. Prereleases are not supported.
 
 For a local dry run of the same packaging script, run:
 

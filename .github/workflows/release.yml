@@ -3,20 +3,14 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      branch:
-        description: The branch, tag, or commit SHA to release from
-        required: true
-        default: main
-        type: string
-      tag_name:
-        description: The tag for the new release (e.g., v1.0.0)
+      release_version:
+        description: Stable release version X.Y.Z without the v prefix (operation=release only)
         required: false
         type: string
-      prerelease:
-        description: Mark this release as a prerelease
+      source_sha:
+        description: Full 40-character commit SHA reachable from main (operation=release only)
         required: false
-        default: false
-        type: boolean
+        type: string
 
       operation:
         description: Release operation
@@ -45,29 +39,74 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ inputs.operation || github.event_name }}-${{ inputs.tag_name || github.ref }}
+  group: release-${{ inputs.operation || github.event_name }}-${{ inputs.release_version || github.ref }}
   cancel-in-progress: false
 
 jobs:
-  resolve-source:
-    name: Pin release source
+  candidate:
+    name: Pin release candidate
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     outputs:
-      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.candidate.outputs.version }}
+      tag: ${{ steps.candidate.outputs.tag }}
+      sha: ${{ steps.candidate.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - name: Check initiator role
+        id: role
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+
+          if ! actor_role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq .role_name)"; then
+            echo "::error::Failed to read the repository role of '$ACTOR'."
+            exit 1
+          fi
+          if ! triggering_role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$TRIGGERING_ACTOR/permission" --jq .role_name)"; then
+            echo "::error::Failed to read the repository role of '$TRIGGERING_ACTOR'."
+            exit 1
+          fi
+
+          echo "actor_role=$actor_role" >> "$GITHUB_OUTPUT"
+          echo "triggering_actor_role=$triggering_role" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout main
+        uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.branch }}
+          ref: main
+          fetch-depth: 0
           persist-credentials: false
-      - name: Resolve immutable release commit
-        id: source
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch main ref
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+      - name: Validate release candidate
+        id: candidate
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          ACTOR_ROLE: ${{ steps.role.outputs.actor_role }}
+          TRIGGERING_ACTOR_ROLE: ${{ steps.role.outputs.triggering_actor_role }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/release_candidate.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF" \
+            --role "$ACTOR_ROLE" \
+            --role "$TRIGGERING_ACTOR_ROLE" \
+            --version "$RELEASE_VERSION" \
+            --sha "$SOURCE_SHA"
 
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
   build-and-release:
     name: Build, Test, and Publish Release
     needs:
-      - resolve-source
+      - candidate
       - toolchain-installed-client
       - toolchain-source-baseline
     runs-on: ubuntu-24.04
@@ -87,14 +126,15 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
         with:
-          ref: ${{ needs.resolve-source.outputs.sha }}
+          ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
 
       - name: Validate release target
         id: release_target
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ inputs.tag_name }}
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
         run: |
           set -euo pipefail
 
@@ -122,20 +162,33 @@ jobs:
           fi
 
           release_sha="$(git rev-parse HEAD)"
+          if [ "$release_sha" != "$PINNED_SHA" ]; then
+            echo "::error::Checked out commit '$release_sha' does not match the pinned release SHA '$PINNED_SHA'."
+            exit 1
+          fi
+
           git tag "$TAG_NAME" "$release_sha"
+          described="$(git describe --tags --always --dirty --match "v*")"
+          if [ "$described" != "$TAG_NAME" ]; then
+            echo "::error::Expected git describe to return '$TAG_NAME' for the pinned commit but it returned '$described'; another 'v*' tag on '$release_sha' would change the package and embedded version."
+            exit 1
+          fi
           echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
 
       - name: Package release assets
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
         run: |
           set -euo pipefail
-          echo "Packaging release assets for ${{ inputs.tag_name }}..."
+          echo "Packaging release assets for $TAG_NAME..."
           bash ./scripts/release/dist.sh
 
       - name: Add build metadata to release assets
         env:
           RELEASE_SHA: ${{ steps.release_target.outputs.sha }}
-          SOURCE_REF: ${{ inputs.branch }}
-          TAG_NAME: ${{ inputs.tag_name }}
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+          SOURCE_REF: main
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -151,6 +204,7 @@ jobs:
 
           cat > "$workdir/BUILD_INFO" <<EOF
           tag=$TAG_NAME
+          version=$RELEASE_VERSION
           commit=$RELEASE_SHA
           source_ref=$SOURCE_REF
           repository=$GITHUB_REPOSITORY
@@ -171,14 +225,14 @@ jobs:
       - name: Create GitHub Release and Upload Assets
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ inputs.tag_name }}
-          name: ${{ inputs.tag_name }}
-          target_commitish: ${{ steps.release_target.outputs.sha }}
+          tag_name: ${{ needs.candidate.outputs.tag }}
+          name: ${{ needs.candidate.outputs.tag }}
+          target_commitish: ${{ needs.candidate.outputs.sha }}
           generate_release_notes: true
           files: dist/*.tar.gz
           fail_on_unmatched_files: true
           draft: false
-          prerelease: ${{ inputs.prerelease }}
+          prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
@@ -201,10 +255,10 @@ jobs:
         with:
           matrix-compiler: ${{ matrix.compiler }}
           matrix-abi: ${{ matrix.abi }}
-          target-ref: ${{ needs.resolve-source.outputs.sha || github.sha }}
+          target-ref: ${{ needs.candidate.outputs.sha }}
     needs:
-      - resolve-source
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.operation == 'release') && (true) }}
+      - candidate
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
     permissions:
       contents: read
   toolchain-source-baseline:
@@ -233,10 +287,10 @@ jobs:
         with:
           matrix-compiler: ${{ matrix.compiler }}
           matrix-abi: ${{ matrix.abi }}
-          target-ref: ${{ needs.resolve-source.outputs.sha || github.sha }}
+          target-ref: ${{ needs.candidate.outputs.sha }}
     needs:
-      - resolve-source
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.operation == 'release') && (true) }}
+      - candidate
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
     permissions:
       contents: read
   wheels-build:
