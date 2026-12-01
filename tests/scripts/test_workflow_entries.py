@@ -634,6 +634,51 @@ class EntryTests(unittest.TestCase):
         self.assertIn("needs.scope.outputs.docs == 'true'", job('maintenance.yml', 'sync'))
         self.assertIn("github.event_name == 'push'", job('maintenance.yml', 'contributors'))
 
+    def test_release_candidate_pins_downstream_jobs(self):
+        import yaml
+        text = (ROOT / '.github/workflows/release.yml').read_text()
+        workflow = yaml.safe_load(text)
+        dispatch = workflow[True]['workflow_dispatch']['inputs']
+        self.assertIn('release_version', dispatch)
+        self.assertIn('source_sha', dispatch)
+        for removed in ('branch', 'tag_name', 'prerelease'):
+            self.assertNotIn(removed, dispatch)
+
+        pins = workflow['jobs']['candidate']
+        self.assertEqual(pins['permissions'], {'contents': 'read'})
+        self.assertEqual(pins['outputs'], {key: '${{ steps.candidate.outputs.%s }}' % key
+                                           for key in ('version', 'tag', 'sha')})
+        role, validate = pins['steps'][0], pins['steps'][-1]
+        self.assertIn('collaborators/', role['run'])
+        self.assertIn('/permission', role['run'])
+        self.assertIn('github.actor', role['env']['ACTOR'])
+        self.assertIn('github.triggering_actor', role['env']['TRIGGERING_ACTOR'])
+        self.assertIn('scripts/release/release_candidate.py', validate['run'])
+        self.assertEqual(validate['env']['RELEASE_VERSION'], '${{ inputs.release_version }}')
+        self.assertEqual(validate['env']['SOURCE_SHA'], '${{ inputs.source_sha }}')
+        self.assertEqual(validate['env']['ACTOR_ROLE'], '${{ steps.role.outputs.actor_role }}')
+        self.assertEqual(validate['env']['TRIGGERING_ACTOR_ROLE'],
+                         '${{ steps.role.outputs.triggering_actor_role }}')
+        self.assertEqual(re.findall(r'--(role|version|sha)\b', validate['run']),
+                         ['role', 'role', 'version', 'sha'])
+
+        for name in ('build-and-release', 'toolchain-installed-client', 'toolchain-source-baseline'):
+            body = job('release.yml', name)
+            self.assertIn('candidate', re.findall(r'^      - (\S+)$', body, re.M), name)
+            self.assertIn('needs.candidate.outputs.sha', body, name)
+            self.assertNotIn('github.sha', body, name)
+            job_if = re.search(r'(?m)^    if: (.+)$', body)[0]
+            for forbidden in ('always()', 'failure()', 'cancelled()'):
+                self.assertNotIn(forbidden, job_if, name)
+
+        release = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'release'}
+        self.assertTrue(condition('release.yml', 'candidate', release))
+        self.assertTrue(condition('release.yml', 'build-and-release', release))
+        self.assertFalse(condition('release.yml', 'build-and-release',
+                                   dict(release, **{'inputs.operation': 'wheels'})))
+        for removed in ('inputs.tag_name', 'inputs.branch', 'inputs.prerelease', 'resolve-source'):
+            self.assertNotIn(removed, text)
+
 
 if __name__ == '__main__':
     unittest.main()

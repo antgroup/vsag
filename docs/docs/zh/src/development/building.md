@@ -223,11 +223,12 @@ VSAG 会在配置 / 构建阶段下载第三方库。在离线或网络受限的
 
 ## 发布流程
 
-如果要在 GitHub 上手动发布 Release，请到 GitHub Actions 页面运行 `Build and Publish Release` 工作流，并填写以下参数：
+如果要在 GitHub 上手动发布 Release，请在 `main` 分支上运行 `Release` 工作流，选择 `operation=release` 并填写以下参数：
 
-- `branch`：要发布的分支、tag 或 commit SHA
-- `tag_name`：新的发布标签，例如 `v1.0.0`
-- `prerelease`：是否标记为预发布版本
+- `release_version`：稳定版本号 `X.Y.Z`（不带 `v` 前缀）。工作流据此推导发布标签 `vX.Y.Z`，该标签不能已存在于远端。
+- `source_sha`：要发布的完整 40 位 commit SHA，必须是 `main` 上可达的提交。
+
+只有仓库角色为 `Maintain` 或 `Admin` 的用户才能启动该工作流。其他发起人、非 `main` 的分支、非法版本号或在 `main` 之外的提交都会在开始构建前被拒绝。所有 job 都基于该固定提交构建，即使运行期间 `main` 继续前进，发布内容也保持不变。不支持预发布版本。
 
 如果你想在本地手动执行同样的打包流程，可以运行：
 
