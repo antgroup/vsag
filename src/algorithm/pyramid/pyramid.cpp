@@ -83,16 +83,6 @@ supports_parallel_encode(const FlattenInterfacePtr& codes) {
                                  terminal_name == QUANTIZATION_TYPE_VALUE_SQ8);
 }
 
-bool
-needs_rabitq_route_fallback(const FlattenInterface& codes, const QuantizerParamPtr& quantizer) {
-    if (const auto tq = std::dynamic_pointer_cast<TransformQuantizerParameter>(quantizer)) {
-        // Transformed split codes already support symmetric distances in their own space.
-        return not codes.SupportSplitCodeStorage() and
-               tq->GetBottomQuantizationName() == QUANTIZATION_TYPE_VALUE_RABITQ;
-    }
-    return quantizer->GetTypeName() == QUANTIZATION_TYPE_VALUE_RABITQ;
-}
-
 void
 drain_futures(Vector<std::future<void>>& futures, std::exception_ptr first_exception = nullptr) {
     for (auto& future : futures) {
@@ -648,6 +638,23 @@ Pyramid::run_parallel_insertions(
     drain_futures(futures, submit_exception);
 }
 
+FlattenInterfacePtr
+Pyramid::existing_route_build_codes() const {
+    const bool use_precise = has_precise_reorder();
+    const auto codes = construction_codes();
+    const auto& params = static_cast<const PyramidParameters&>(*create_param_ptr_);
+    const auto& quantizer =
+        (use_precise ? params.precise_codes_param : params.base_codes_param)->quantizer_parameter;
+    const auto tq = std::dynamic_pointer_cast<TransformQuantizerParameter>(quantizer);
+    // Plain base split follows HGraph's raw/SQ8 routing policy. Precise split and
+    // transformed split stores can supply their own symmetric distances.
+    if (codes->SupportSplitCodeStorage() and (use_precise or tq != nullptr)) {
+        return codes;
+    }
+    const auto name = tq ? tq->GetBottomQuantizationName() : quantizer->GetTypeName();
+    return name == QUANTIZATION_TYPE_VALUE_RABITQ ? raw_vector_ : codes;
+}
+
 std::vector<int64_t>
 Pyramid::build_by_batch_graph(const DatasetPtr& base) {
     const int64_t input_count = base->GetNumElements();
@@ -892,19 +899,12 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 const int max_route_level = max_route == route_levels.end() ? -1 : *max_route;
                 if (max_route != route_levels.end() and max_route_level >= 0) {
                     if (route_codes == nullptr) {
-                        route_codes = codes;
-                        const auto& params =
-                            static_cast<const PyramidParameters&>(*create_param_ptr_);
-                        const auto& route_param = has_precise_reorder() ? params.precise_codes_param
-                                                                        : params.base_codes_param;
-                        if (needs_rabitq_route_fallback(*codes, route_param->quantizer_parameter)) {
-                            route_codes = raw_vector_;
-                            if (route_codes == nullptr) {
-                                route_codes = ODescent::MakeSQ8BuildFlatten(common_param_);
-                                route_codes->Train(data_vectors, input_count);
-                                route_codes->Resize(data_num);
-                                insert_codes(route_codes);
-                            }
+                        route_codes = existing_route_build_codes();
+                        if (route_codes == nullptr) {
+                            route_codes = ODescent::MakeSQ8BuildFlatten(common_param_);
+                            route_codes->Train(data_vectors, input_count);
+                            route_codes->Resize(data_num);
+                            insert_codes(route_codes);
                         }
                     }
                     root.entry_point_ =

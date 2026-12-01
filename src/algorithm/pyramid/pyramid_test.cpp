@@ -479,6 +479,15 @@ public:
     }
 
     static void
+    CheckPreciseRaBitQRouteStore(Pyramid& index, bool split, bool store_raw) {
+        REQUIRE(index.has_precise_reorder());
+        REQUIRE(index.precise_codes_->SupportSplitCodeStorage() == split);
+        REQUIRE((index.raw_vector_ != nullptr) == store_raw);
+        CHECK(index.existing_route_build_codes() ==
+              (split ? index.precise_codes_ : index.raw_vector_));
+    }
+
+    static void
     CheckSeparatedRouteConnectivity(Pyramid& index) {
         const auto& root = Root(index);
         REQUIRE_FALSE(root.routing_->graphs.empty());
@@ -2991,6 +3000,46 @@ TEST_CASE("Pyramid PiPNN root navigation connects separated neighborhoods",
     REQUIRE(
         index.Build(MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count)).empty());
     vsag::PyramidDuplicateTestPeer::CheckSeparatedRouteConnectivity(index);
+}
+
+TEST_CASE("Pyramid routes with native split precise codes or reuses raw vectors",
+          "[ut][pyramid][pipnn][pyramid_route_odescent]") {
+    const auto split = GENERATE(false, true);
+    const auto store_raw = GENERATE(false, true);
+    CAPTURE(split, store_raw);
+    vsag::IndexCommonParam common;
+    common.dim_ = PYRAMID_TEST_DIM;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto config = vsag::JsonType::Parse(R"({
+        "graph_type":"pipnn", "root_graph_type":"multi_layer", "build_thread_count":1,
+        "max_degree":8, "no_build_levels":[1], "base_quantization_type":"fp32",
+        "use_reorder":true, "precise_quantization_type":"rabitq"
+    })");
+    config["store_raw_vector"].SetBool(store_raw);
+    auto json = vsag::Pyramid::CheckAndMappingExternalParam(config, common)->ToJson();
+    if (split) {
+        auto precise = json[vsag::PRECISE_CODES_KEY];
+        precise[vsag::CODES_TYPE_KEY].SetString(vsag::RABITQ_SPLIT_CODES);
+        auto quantizer = precise[vsag::QUANTIZATION_PARAMS_KEY];
+        quantizer[vsag::RABITQ_QUANTIZATION_VERSION_KEY].SetString("split");
+        quantizer[vsag::RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY].SetInt(8);
+        quantizer[vsag::RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY].SetInt(3);
+        quantizer[vsag::RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY].SetInt(32);
+    }
+    auto params = std::make_shared<vsag::PyramidParameters>();
+    params->FromJson(json);
+    vsag::Pyramid index(params, common);
+    constexpr int64_t count = 256;
+    std::vector<float> vectors(count * PYRAMID_TEST_DIM);
+    FillRootVectors(vectors, count);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> paths(count, "tenant");
+    REQUIRE(
+        index.Build(MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count)).empty());
+    vsag::PyramidDuplicateTestPeer::CheckPreciseRaBitQRouteStore(index, split, store_raw);
 }
 
 TEST_CASE("Pyramid adaptive PiPNN builds root bottom and path graphs",
