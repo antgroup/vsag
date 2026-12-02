@@ -60,6 +60,18 @@ class ReleaseSealTests(unittest.TestCase):
         block = re.search(r'entry_points=\(\n(.*?)\n\s*\)', gate['run'], re.S)[1]
         return set(re.findall(r'(?m)^\s+(\S+)$', block))
 
+    def expanded_entry_points(self, paths):
+        """A referenced directory stands for the files it ships, so the gate must list each one."""
+        expanded = set()
+        for path in paths:
+            target = ROOT / path
+            if target.is_dir():
+                expanded |= {str(child.relative_to(ROOT))
+                             for child in target.rglob('*') if child.is_file()}
+            else:
+                expanded.add(path)
+        return expanded
+
     def test_workflow_side_scripts_run_from_the_workflow_commit(self):
         prefix = TOOLING + '/'
         for name, body in self.jobs.items():
@@ -106,12 +118,18 @@ class ReleaseSealTests(unittest.TestCase):
                 uses = step.get('uses') or ''
                 if uses.startswith('./') and not from_workflow_commit:
                     referenced.add(uses.removeprefix('./'))
+        referenced = self.expanded_entry_points(referenced)
         # Only source paths that exist in the repository are candidate-side; build outputs such
         # as ./build-release/tests/functests are produced by the candidate, not shipped by it.
         referenced = {path for path in referenced
                       if path not in WORKFLOW_SIDE and (ROOT / path).exists()}
         self.assertEqual(sorted(referenced - declared), [],
                          'the candidate gate would let a missing entry point through')
+
+    def test_candidate_gate_entry_points_are_real_files(self):
+        for path in sorted(self.candidate_gate_paths()):
+            self.assertTrue((ROOT / path).is_file(),
+                            f'{path} is listed as a release entry point but HEAD has no such file')
 
     def test_extraction_covers_every_workflow_side_script(self):
         listed = self.extraction_paths()
@@ -162,7 +180,7 @@ class ReleaseSealTests(unittest.TestCase):
                      if str(step.get('uses', '')).startswith('actions/download-artifact')
                      and 'name' in step['with'] and step['with']['name'].startswith('release-')]
         self.assertEqual(len({item['path'] for item in downloads}), len(downloads))
-        self.assertEqual(len(downloads), 10)
+        self.assertEqual(len(downloads), 11)
 
         runs = '\n'.join(step.get('run') or '' for step in seal['steps'])
         self.assertIn('files="$bundle/files"', runs)
@@ -187,6 +205,64 @@ class ReleaseSealTests(unittest.TestCase):
         self.assertIn('release-compatibility-report',
                       [step['with'].get('name') for step in seal['steps']
                        if str(step.get('uses', '')).startswith('actions/download-artifact')])
+
+    def step(self, job, name):
+        return next(step for step in self.jobs[job]['steps'] if step.get('name') == name)
+
+    def test_release_uploads_are_retry_safe(self):
+        seal = {step.get('id'): step for step in self.jobs['release-manifest']['steps']
+                if str(step.get('uses', '')).startswith('actions/upload-artifact')}
+        uploads = [
+            self.step('release-compatibility', 'Upload compatibility evidence'),
+            seal['bundle'],
+            seal['reports'],
+            self.step('c-archive-verify', 'Upload verified C archive digest'),
+        ]
+        for step in uploads:
+            # A re-run of the same attempt must replace the artifact, not collide with it.
+            self.assertIs(step['with'].get('overwrite'), True, step['with']['name'])
+
+    def test_seal_job_bundles_every_gate_report(self):
+        downloads = {step['with'].get('pattern') or step['with'].get('name'): step['with']
+                     for step in self.jobs['release-manifest']['steps']
+                     if str(step.get('uses', '')).startswith('actions/download-artifact')}
+        wheel_tests = downloads['python-report-release-wheels-test-linux-*-${{ github.run_id }}']
+        toolchain = downloads['compatibility-*-abi*']
+        for item in (wheel_tests, toolchain):
+            self.assertEqual(item['path'], '${{ runner.temp }}/seal/reports')
+            # One directory per source artifact, so a report never overwrites another.
+            self.assertNotIn('merge-multiple', item)
+        self.assertEqual(downloads['release-c-verified']['path'],
+                         '${{ runner.temp }}/seal/download/release-c-verified')
+
+    def test_c_archive_digest_is_recorded_and_rechecked(self):
+        names = [step.get('name') for step in self.jobs['c-archive-verify']['steps']]
+        record = names.index('Record the verified C archive digest')
+        self.assertLess(names.index('Verify archive on glibc 2.28'), record)
+        self.assertLess(record, names.index('Upload verification report'))
+        run = self.jobs['c-archive-verify']['steps'][record]['run']
+        self.assertIn('mkdir -p dist/release-c-verified', run)
+        self.assertIn('dist/release-c-verified/c-archive.sha256', run)
+        upload = self.step('c-archive-verify', 'Upload verified C archive digest')
+        self.assertEqual(upload['uses'], 'actions/upload-artifact@v6')
+        self.assertEqual(upload['with'], {'name': 'release-c-verified',
+                                          'path': 'dist/release-c-verified',
+                                          'if-no-files-found': 'error',
+                                          'overwrite': True})
+        # Only a successful verification records a digest, so the upload never runs early.
+        self.assertNotIn('if', upload)
+
+        seal = self.jobs['release-manifest']
+        seal_names = [step.get('name') for step in seal['steps']]
+        check = seal_names.index('Assert the C archive matches its verification digest')
+        self.assertLess(seal_names.index('Assert archives match every verification digest'), check)
+        self.assertLess(check, seal_names.index('Seal the six verified files into a manifest'))
+        self.assertLess(seal_names.index('Download verified C archive digest'), check)
+        script = seal['steps'][check]['run']
+        self.assertIn('name="vsag-c-$TAG_NAME-linux-x86_64.tar.gz"', script)
+        self.assertIn('seal/download/release-c-archive', script)
+        self.assertIn('::error::', script)
+        self.assertIn('exit 1', script)
 
     def test_the_extracted_tooling_is_runnable(self):
         with tempfile.TemporaryDirectory() as tmp:

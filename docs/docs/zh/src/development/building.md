@@ -351,8 +351,9 @@ time64 重建版本 `libaio.so.1t64`，此时需要为压缩包创建 `libaio.so
 最终的六个文件：`vsag-vX.Y.Z-pre-cxx11-abi.tar.gz`、`vsag-vX.Y.Z-cxx11-abi.tar.gz`、
 `vsag-c-vX.Y.Z-linux-x86_64.tar.gz`，以及
 `pyvsag-X.Y.Z-py3-none-{manylinux_2_28_x86_64,manylinux_2_28_aarch64,macosx_15_0_arm64}.whl`
-三个 wheel。它会按各校验任务记录的摘要重新核对两个 C++ 压缩包，并用
-`scripts/release/make_release_manifest.py create` 写出 `release-manifest.json`。
+三个 wheel。它会按各校验任务记录的摘要重新核对两个 C++ 压缩包，并按 glibc 2.28 校验任务记录的
+摘要重新核对 C 产物包，然后用 `scripts/release/make_release_manifest.py create` 写出
+`release-manifest.json`。
 
 清单按固定顺序记录 `schema_version`（`1`）、`repository`、`version`、`tag`、`source_sha`、
 `run_id`、`run_attempt` 和 `files`；`files` 中的每一项包含 `name`、`kind`
@@ -379,7 +380,8 @@ time64 重建版本 `libaio.so.1t64`，此时需要为压缩包创建 `libaio.so
 
 该任务上传 `release-bundle-vX.Y.Z` 与 `release-reports-vX.Y.Z`，两者均自上传时起保留 30 天：
 前者包含 `files/` 目录，其中恰好是这六个文件加上 `release-manifest.json`；后者包含全部校验
-报告与清单，每个来源产物一个目录。恢复截止时间取两个产物实际 `expires_at` 中较早的一个；
+报告与清单（包括 Linux wheel 安装测试报告与已安装客户端工具链报告），每个来源产物一个目录。恢复
+截止时间取两个产物实际 `expires_at` 中较早的一个；
 如果仓库的产物保留期限会让它短于 29 天，该任务会直接失败。发布与恢复都必须在该截止时间之前
 使用这个 bundle；一旦过期，需要重新发起一次发布运行。
 

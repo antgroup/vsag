@@ -117,9 +117,9 @@ jobs:
           fi
 
           entry_points=(
-            .github/actions/python-wheel-build
-            .github/actions/python-wheel-build-macos
-            .github/actions/python-wheel-test
+            .github/actions/python-wheel-build/action.yml
+            .github/actions/python-wheel-build-macos/action.yml
+            .github/actions/python-wheel-test/action.yml
             scripts/check_compatibility.sh
             scripts/ci/collect_python_cache.sh
             scripts/ci/configure-git-safe-directory.sh
@@ -138,7 +138,8 @@ jobs:
             scripts/testing/daily_plan.py
             scripts/testing/team_test_shards.py
             tests/c_client/vsag_c_client.c
-            tests/compatibility
+            tests/compatibility/CMakeLists.txt
+            tests/compatibility/main.cpp
             tests/python/run_test.py
             tests/scripts/test_python_ci.py
           )
@@ -279,6 +280,7 @@ jobs:
           path: ${{ runner.temp }}/release-compatibility-report
           if-no-files-found: warn
           retention-days: 30
+          overwrite: true
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
   release-hgraph-concurrency:
     name: Release HGraph concurrency
@@ -476,6 +478,52 @@ jobs:
             "$RUNNER_TEMP/seal/download/release-cxx-archives" \
             "$TAG_NAME"
 
+      - name: Download verified C archive digest
+        uses: actions/download-artifact@v7
+        with:
+          name: release-c-verified
+          path: ${{ runner.temp }}/seal/download/release-c-verified
+
+      - name: Assert the C archive matches its verification digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          name="vsag-c-$TAG_NAME-linux-x86_64.tar.gz"
+          archive="$RUNNER_TEMP/seal/download/release-c-archive/$name"
+          digest_dir="$RUNNER_TEMP/seal/download/release-c-verified"
+          shopt -s nullglob
+          recorded=("$digest_dir"/*.sha256)
+          shopt -u nullglob
+          if [ ${#recorded[@]} -ne 1 ]; then
+            echo "::error::Expected exactly one recorded C archive digest in $digest_dir, found ${#recorded[@]}." >&2
+            exit 1
+          fi
+          lines=0
+          expected=""
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] && continue
+            lines=$((lines + 1))
+            if [[ ! "$line" =~ ^([0-9a-f]{64})\ \ ([^/[:space:]]+)$ ]]; then
+              echo "::error::Malformed C archive digest line in ${recorded[0]}: $line" >&2
+              exit 1
+            fi
+            if [ "${BASH_REMATCH[2]}" != "$name" ]; then
+              echo "::error::The recorded C archive digest covers ${BASH_REMATCH[2]}, not $name." >&2
+              exit 1
+            fi
+            expected="${BASH_REMATCH[1]}"
+          done < "${recorded[0]}"
+          if [ "$lines" -ne 1 ]; then
+            echo "::error::Expected one digest line in ${recorded[0]}, found $lines." >&2
+            exit 1
+          fi
+          actual="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::The C archive sha256 $actual does not match the verified digest $expected." >&2
+            exit 1
+          fi
+
       - name: Seal the six verified files into a manifest
         env:
           RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
@@ -591,6 +639,18 @@ jobs:
           pattern: provenance-release-wheel-*
           path: ${{ runner.temp }}/seal/reports
 
+      - name: Download Linux wheel install-test reports
+        uses: actions/download-artifact@v7
+        with:
+          pattern: python-report-release-wheels-test-linux-*-${{ github.run_id }}
+          path: ${{ runner.temp }}/seal/reports
+
+      - name: Download installed-client toolchain reports
+        uses: actions/download-artifact@v7
+        with:
+          pattern: compatibility-*-abi*
+          path: ${{ runner.temp }}/seal/reports
+
       - name: Copy the sealed manifest into the reports
         run: |
           set -euo pipefail
@@ -606,6 +666,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
           compression-level: 0
+          overwrite: true
 
       - name: Upload the verification reports
         id: reports
@@ -615,6 +676,7 @@ jobs:
           path: ${{ runner.temp }}/seal/reports
           retention-days: 30
           if-no-files-found: error
+          overwrite: true
 
       - name: Record the recovery deadline
         id: deadline
@@ -935,6 +997,23 @@ jobs:
           VSAG_C_CLIENT_SOURCE="$GITHUB_WORKSPACE/tests/c_client/vsag_c_client.c" \
             bash "$RUNNER_TEMP/release-tooling/scripts/release/check_c_archive.sh" \
               "dist/vsag-c-$TAG_NAME-linux-x86_64.tar.gz" "$TAG_NAME" dist/release-c-report
+
+      - name: Record the verified C archive digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Recorded once the archive passed on glibc 2.28, so the seal job can re-check it.
+          mkdir -p dist/release-c-verified
+          (cd dist && sha256sum "vsag-c-$TAG_NAME-linux-x86_64.tar.gz") > dist/release-c-verified/c-archive.sha256
+
+      - name: Upload verified C archive digest
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-c-verified
+          path: dist/release-c-verified
+          if-no-files-found: error
+          overwrite: true
 
       - name: Upload verification report
         if: always()

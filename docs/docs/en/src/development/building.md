@@ -366,8 +366,9 @@ archive verification matrix, toolchain checks, and the wheel checks and install 
 `vsag-vX.Y.Z-pre-cxx11-abi.tar.gz`, `vsag-vX.Y.Z-cxx11-abi.tar.gz`,
 `vsag-c-vX.Y.Z-linux-x86_64.tar.gz`, and the three
 `pyvsag-X.Y.Z-py3-none-{manylinux_2_28_x86_64,manylinux_2_28_aarch64,macosx_15_0_arm64}.whl`
-wheels. It re-checks the two C++ archives against the digests recorded by the verification jobs
-and writes `release-manifest.json` with `scripts/release/make_release_manifest.py create`.
+wheels. It re-checks the two C++ archives against the digests recorded by the verification jobs,
+and the C archive against the digest recorded by the glibc 2.28 verification job, then writes
+`release-manifest.json` with `scripts/release/make_release_manifest.py create`.
 
 The manifest records `schema_version` (`1`), `repository`, `version`, `tag`, `source_sha`,
 `run_id`, `run_attempt` and `files`, in that fixed order; every entry in `files` lists `name`,
@@ -395,7 +396,8 @@ artifact IDs and the recovery deadline.
 
 The job uploads `release-bundle-vX.Y.Z`, which holds a `files/` directory with exactly the six
 files plus `release-manifest.json`, and `release-reports-vX.Y.Z`, which holds every validation
-report plus the manifest, one directory per source artifact. Both are kept for 30 days from
+report — including the Linux wheel install-test reports and the installed-client toolchain
+reports — plus the manifest, one directory per source artifact. Both are kept for 30 days from
 upload. The recovery deadline is the earlier of the two artifacts' actual `expires_at`, and the
 job fails if the repository's artifact retention limit would make it shorter than 29 days.
 Publication and recovery must use this bundle before the deadline; after it expires, start a new
