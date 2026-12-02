@@ -2805,6 +2805,46 @@ TEST_CASE("RaBitQ FastScan32 helpers across filter_bits, MRQ, zero query, and me
     }
 }
 
+TEST_CASE("Fused affine encoding preserves split records across reused workspaces",
+          "[ut][RaBitQuantizer][fused]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64, count = 128;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 41);
+    std::fill_n(vectors.data(), dim, 0.0F);
+    RaBitQEncodeWorkspace workspace(allocator.get());
+    const bool reduce = GENERATE(false, true);
+    const uint64_t filter_bits = GENERATE(1U, 2U, 3U, 4U);
+    const auto check = [&]<MetricType M>() {
+        RaBitQuantizer<M> q(dim,
+                            reduce ? dim / 2 : dim,
+                            32,
+                            8,
+                            true,
+                            reduce,
+                            allocator.get(),
+                            RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                            RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                            filter_bits,
+                            true);
+        REQUIRE(q.TrainImpl(vectors.data(), count));
+        std::vector<uint8_t> full(q.GetCodeSize());
+        std::vector<uint8_t> filter(q.GetOneBitCodeSize()), supplement(q.GetSupplementCodeSize());
+        std::vector<uint8_t> actual_filter(filter.size()), actual_supplement(supplement.size());
+        for (uint64_t i = 0; i < 8; ++i) {
+            const auto* row = vectors.data() + i * dim;
+            REQUIRE(q.EncodeOneImpl(row, full.data()));
+            q.SplitCode(full.data(), filter.data(), supplement.data());
+            REQUIRE(q.EncodeFusedAffineMetadata(row, filter.data(), supplement.data()));
+            REQUIRE(q.EncodeFusedAffineSplit(
+                row, actual_filter.data(), actual_supplement.data(), workspace));
+            REQUIRE(actual_filter == filter);
+            REQUIRE(actual_supplement == supplement);
+        }
+    };
+    check.template operator()<MetricType::METRIC_TYPE_L2SQR>();
+    check.template operator()<MetricType::METRIC_TYPE_IP>();
+}
+
 TEST_CASE("RaBitQ fused affine, pair distance, and legacy HNSW paths for dim=64 and dim=70",
           "[ut][RaBitQuantizer][fused][coverage]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

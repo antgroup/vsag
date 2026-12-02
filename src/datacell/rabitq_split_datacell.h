@@ -32,6 +32,7 @@
 #include "flatten_interface.h"
 #include "flatten_optimized_build_interface.h"
 #include "flatten_pairwise_distance_interface.h"
+#include "impl/cluster/e_means_cluster.h"
 #include "impl/cluster/kmeans_cluster.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "inner_string_params.h"
@@ -195,13 +196,17 @@ public:
                 QueryContext* ctx) const = 0;
 
     virtual void
-    TrainFusedCodec(const float* data, uint64_t count, uint32_t cluster_count) = 0;
+    TrainFusedCodec(const float* data,
+                    uint64_t count,
+                    uint32_t cluster_count,
+                    bool use_e_means = false) = 0;
 
     virtual bool
     EncodeFused(const float* data,
                 uint8_t* one_bit_code,
                 uint8_t* supplement_code,
-                uint32_t* cluster_id) const = 0;
+                uint32_t* cluster_id,
+                RaBitQEncodeWorkspace* workspace = nullptr) const = 0;
 
     virtual ComputerInterfacePtr
     FactoryFusedComputer(const void* query) const = 0;
@@ -2288,7 +2293,10 @@ public:
     }
 
     void
-    TrainFusedCodec(const float* data, uint64_t count, uint32_t cluster_count) override {
+    TrainFusedCodec(const float* data,
+                    uint64_t count,
+                    uint32_t cluster_count,
+                    bool use_e_means = false) override {
         CHECK_ARGUMENT(data != nullptr and count > 0,
                        "fused RaBitQ training data must not be empty");
         CHECK_ARGUMENT(cluster_count == 16, "fused RaBitQ requires exactly 16 clusters");
@@ -2297,27 +2305,36 @@ public:
         CHECK_ARGUMENT(this->AreFusedVectorsFinite(data, count),
                        "fused RaBitQ training data must contain only finite values");
 
-        KMeansCluster kmeans(
-            static_cast<int32_t>(common_param_.dim_), allocator_, common_param_.thread_pool_);
         const auto trained_cluster_count =
             static_cast<uint32_t>(std::min<uint64_t>(cluster_count, count));
-        kmeans.Run(trained_cluster_count,
-                   data,
-                   count,
-                   25,
-                   nullptr,
-                   false,
-                   1e-6F,
-                   KMeansInitMethod::KMEANS_PLUS_PLUS,
-                   0x52425131U,
-                   true);
-        fused_centroids_.resize(static_cast<uint64_t>(cluster_count) * common_param_.dim_);
-        for (uint32_t cluster_id = 0; cluster_id < cluster_count; ++cluster_id) {
-            const auto source_cluster = cluster_id % trained_cluster_count;
-            std::copy_n(
-                kmeans.k_centroids_ + static_cast<uint64_t>(source_cluster) * common_param_.dim_,
-                common_param_.dim_,
-                fused_centroids_.data() + static_cast<uint64_t>(cluster_id) * common_param_.dim_);
+        const auto dim = common_param_.dim_;
+        constexpr auto seed = 0x52425131U;
+        auto set_fused_centroids = [&](const float* centroids) {
+            fused_centroids_.resize(static_cast<uint64_t>(cluster_count) * dim);
+            for (uint32_t id = 0; id < cluster_count; ++id) {
+                const auto offset = static_cast<uint64_t>(id % trained_cluster_count) * dim;
+                std::copy_n(centroids + offset, dim, fused_centroids_.data() + id * dim);
+            }
+        };
+        if (use_e_means) {
+            EMeansCluster trainer(
+                static_cast<int32_t>(dim), allocator_, common_param_.thread_pool_);
+            trainer.Run(trained_cluster_count, data, count, 3, nullptr, seed);
+            set_fused_centroids(trainer.k_centroids_);
+        } else {
+            KMeansCluster trainer(
+                static_cast<int32_t>(dim), allocator_, common_param_.thread_pool_);
+            trainer.Run(trained_cluster_count,
+                        data,
+                        count,
+                        25,
+                        nullptr,
+                        false,
+                        1e-6F,
+                        KMeansInitMethod::KMEANS_PLUS_PLUS,
+                        seed,
+                        true);
+            set_fused_centroids(trainer.k_centroids_);
         }
 
         fused_quantizers_.clear();
@@ -2337,7 +2354,8 @@ public:
     EncodeFused(const float* data,
                 uint8_t* one_bit_code,
                 uint8_t* supplement_code,
-                uint32_t* cluster_id) const override {
+                uint32_t* cluster_id,
+                RaBitQEncodeWorkspace* workspace = nullptr) const override {
         if (data == nullptr or one_bit_code == nullptr or supplement_code == nullptr or
             cluster_id == nullptr or fused_quantizers_.empty()) {
             return false;
@@ -2346,8 +2364,12 @@ public:
             return false;
         }
         *cluster_id = NearestFusedCluster(data);
-        ByteBuffer full_code(code_size_, allocator_);
         auto& quantizer = fused_quantizers_[*cluster_id];
+        if (workspace != nullptr && !IsLegacyHnswFusedCodec()) {
+            return quantizer->EncodeFusedAffineSplit(
+                data, one_bit_code, supplement_code, *workspace);
+        }
+        ByteBuffer full_code(code_size_, allocator_);
         if (not quantizer->EncodeOne(data, full_code.data)) {
             return false;
         }

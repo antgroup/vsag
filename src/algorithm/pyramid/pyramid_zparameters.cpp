@@ -350,6 +350,16 @@ PyramidParameters::FromJson(const JsonType& json) {
                    "unknown Pyramid fused layout");
     CHECK_ARGUMENT(fused || layout.empty(), "external_supplement requires rabitq_fused_datacell");
     this->fused_split = fused;
+    this->fused_use_e_means = false;
+    if (json.Contains(PYRAMID_RABITQ_FUSED_TRAIN_TYPE)) {
+        CHECK_ARGUMENT(fused, "rabitq_fused_train_type requires rabitq_fused_datacell");
+        const auto& option = json[PYRAMID_RABITQ_FUSED_TRAIN_TYPE];
+        CHECK_ARGUMENT(option.IsString(), "rabitq_fused_train_type must be a string");
+        const auto type = option.GetString();
+        CHECK_ARGUMENT(type == "kmeans" || type == "e_means",
+                       "rabitq_fused_train_type must be kmeans or e_means");
+        this->fused_use_e_means = type == "e_means";
+    }
     if (fused) {
         CHECK_ARGUMENT(use_split_codes && use_reorder,
                        "Pyramid fused split requires RaBitQ split and reorder");
@@ -435,6 +445,9 @@ PyramidParameters::ToJson() const {
     if (fused_split) {
         json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetBool(true);
         json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetString("external_supplement");
+        if (fused_use_e_means) {
+            json[PYRAMID_RABITQ_FUSED_TRAIN_TYPE].SetString("e_means");
+        }
     }
     json[SUPPORT_DUPLICATE].SetBool(support_duplicate);
     json[PYRAMID_PERSIST_SOURCE_ID_KEY].SetBool(persist_source_id);
