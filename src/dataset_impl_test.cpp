@@ -1835,3 +1835,37 @@ TEST_CASE("Dataset base fallbacks and DatasetImpl edge cases", "[ut][dataset]") 
         REQUIRE_THROWS_AS(with_src->Append(other_basic), vsag::VsagException);
     }
 }
+
+TEST_CASE("Dataset FP16 multi-vector ownership and copy semantics", "[ut][dataset]") {
+    auto allocator = GENERATE(false, true) ? vsag::Engine::CreateDefaultAllocator() : nullptr;
+    uint16_t words[] = {0x0001, 0x8000, 0x3C00, 0x7E01};
+    vsag::MultiVector16 records[] = {{2, words}, {0, nullptr}};
+    auto view = vsag::Dataset::Make()
+                    ->Owner(false)
+                    ->NumElements(2)
+                    ->Dim(2)
+                    ->MultiVectorDim(2)
+                    ->Float16MultiVectors(records);
+    REQUIRE(view->GetFloat16MultiVectors() == records);
+    REQUIRE(view->GetMultiVectors() == nullptr);
+    auto owned = view->DeepCopy(allocator.get());
+    auto* copy = owned->GetFloat16MultiVectors();
+    REQUIRE(copy != records);
+    REQUIRE(copy[0].vectors_ != words);
+    REQUIRE(std::memcmp(copy[0].vectors_, words, sizeof(words)) == 0);
+    REQUIRE(copy[1].len_ == 0);
+    REQUIRE(copy[1].vectors_ == nullptr);
+    owned->Append(view);
+    REQUIRE(owned->GetNumElements() == 4);
+    REQUIRE(owned->GetMultiVectorDim() == 2);
+    copy = owned->GetFloat16MultiVectors();
+    for (auto i : {0, 2}) {
+        REQUIRE(copy[i].len_ == 2);
+        REQUIRE(copy[i].vectors_ != words);
+        REQUIRE(std::memcmp(copy[i].vectors_, words, sizeof(words)) == 0);
+    }
+    REQUIRE(copy[3].vectors_ == nullptr);
+    view->MultiVectorDim(3);
+    REQUIRE_THROWS(owned->Append(view));
+    REQUIRE(owned->GetNumElements() == 4);
+}

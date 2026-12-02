@@ -38,11 +38,13 @@
 #include "inner_string_params.h"
 #include "metric_type.h"
 #include "query_context.h"
+#include "simd/pipnn_half_simd.h"
 #include "simq_utils.h"
 #include "storage/serialization.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "typing.h"
+#include "utils/multi_vector_input.h"
 #include "utils/search_threshold.h"
 #include "utils/timer.h"
 #include "utils/util_functions.h"
@@ -710,20 +712,21 @@ SIMQ::Build(const DatasetPtr& data) {
     std::unique_lock lock(global_mutex_);
 
     final_graph_build_count_ = 0;
-    const MultiVector* mvs = data->GetMultiVectors();
-    CHECK_ARGUMENT(mvs != nullptr, "simq build: data.multi_vectors is nullptr");
+    const MultiVectorInput input(
+        *data, common_param_.data_type_ == DataTypes::DATA_TYPE_FP16, dim_);
 
     int64_t mv_dim = data->GetMultiVectorDim();
-    CHECK_ARGUMENT(mv_dim == dim_,
-                   fmt::format("simq build: multi_vector_dim({}) != index dim({})", mv_dim, dim_));
-
     int64_t num_docs = data->GetNumElements();
+    CHECK_ARGUMENT(num_docs >= 0, "SIMQ document count must not be negative");
+    CHECK_ARGUMENT(static_cast<uint64_t>(num_docs) <= std::numeric_limits<InnerIdType>::max(),
+                   "SIMQ document count exceeds capacity");
     const int64_t* labels = data->GetIds();
     CHECK_ARGUMENT(labels != nullptr, "simq build: labels (ids) is nullptr");
 
     uint64_t total_vecs = 0;
     for (int64_t i = 0; i < num_docs; ++i) {
-        total_vecs += mvs[i].len_;
+        input.validate(i);
+        total_vecs += input.length(i);
     }
     CHECK_ARGUMENT(total_vecs > 0, "simq build: total number of vectors must be > 0");
 
@@ -737,17 +740,12 @@ SIMQ::Build(const DatasetPtr& data) {
 
     uint64_t vec_off = 0;
     for (int64_t i = 0; i < num_docs; ++i) {
-        uint64_t n = static_cast<uint64_t>(mvs[i].len_) * static_cast<uint64_t>(mv_dim);
-        if (n > 0) {
-            CHECK_ARGUMENT(mvs[i].vectors_ != nullptr,
-                           fmt::format("simq build: vectors for doc {} is nullptr", i));
-        }
-        for (uint32_t t = 0; t < mvs[i].len_; ++t) {
+        for (uint32_t t = 0; t < input.length(i); ++t) {
             vec_to_doc[vec_off + t] = static_cast<InnerIdType>(i);
             token_to_doc_[vec_off + t] = static_cast<InnerIdType>(i);
             token_to_offset_[vec_off + t] = t;
         }
-        vec_off += mvs[i].len_;
+        vec_off += input.length(i);
     }
 
     total_count_ = static_cast<uint64_t>(num_docs);
@@ -764,14 +762,24 @@ SIMQ::Build(const DatasetPtr& data) {
         std::uniform_int_distribution<uint64_t> pick(0, total_vecs - 1);
         for (uint64_t i = 0; i < sample_count; ++i) {
             const auto tid = sample_count == total_vecs ? i : pick(rng);
-            const auto* token = mvs[token_to_doc_[tid]].vectors_ +
-                                static_cast<uint64_t>(token_to_offset_[tid]) * mv_dim;
-            std::memcpy(sample.data() + i * mv_dim, token, mv_dim * sizeof(float));
+            auto* output = sample.data() + i * mv_dim;
+            const auto* token = input.token(token_to_doc_[tid], token_to_offset_[tid], output);
+            if (input.fp16 == nullptr) {
+                std::memcpy(output, token, mv_dim * sizeof(float));
+            }
         }
         mv_codes_->Train(sample.data(), sample_count);
     }
     mv_codes_->Resize(static_cast<InnerIdType>(num_docs));
-    mv_codes_->BatchInsertVector(mvs, static_cast<InnerIdType>(num_docs), nullptr);
+    Vector<float> token_scratch(input.fp16 == nullptr ? 0 : input.dim, allocator_);
+    if (input.fp16 != nullptr) {
+        for (int64_t i = 0; i < num_docs; ++i) {
+            token_codes_->InsertFloat16Document(
+                input.fp16[i], static_cast<InnerIdType>(i), token_scratch.data());
+        }
+    } else {
+        mv_codes_->BatchInsertVector(input.fp32, static_cast<InnerIdType>(num_docs), nullptr);
+    }
 
     for (int64_t i = 0; i < num_docs; ++i) {
         this->label_table_->Insert(static_cast<InnerIdType>(i), labels[i]);
@@ -783,8 +791,8 @@ SIMQ::Build(const DatasetPtr& data) {
                    "SIMQ token code size overflow");
     Vector<uint8_t> encoded_tokens(total_vecs * code_size, allocator_);
     for (uint64_t tid = 0; tid < total_vecs; ++tid) {
-        const auto* token = mvs[token_to_doc_[tid]].vectors_ +
-                            static_cast<uint64_t>(token_to_offset_[tid]) * mv_dim;
+        const auto* token =
+            input.token(token_to_doc_[tid], token_to_offset_[tid], token_scratch.data());
         token_codes_->EncodeToken(token, encoded_tokens.data() + tid * code_size);
     }
     run_clustering(encoded_tokens.data(), vec_to_doc, static_cast<int64_t>(total_vecs), mv_dim);
@@ -1064,27 +1072,35 @@ SIMQ::Add(const DatasetPtr& data) {
                             "simq: must call Build before Add");
     }
 
-    const MultiVector* mvs = data->GetMultiVectors();
-    CHECK_ARGUMENT(mvs != nullptr, "simq add: data.multi_vectors is nullptr");
+    const MultiVectorInput input(
+        *data, common_param_.data_type_ == DataTypes::DATA_TYPE_FP16, dim_);
 
     int64_t num_docs = data->GetNumElements();
+    CHECK_ARGUMENT(num_docs >= 0, "SIMQ document count must not be negative");
+    CHECK_ARGUMENT(static_cast<uint64_t>(num_docs) <= std::numeric_limits<InnerIdType>::max(),
+                   "SIMQ document count exceeds capacity");
     const int64_t* labels = data->GetIds();
     CHECK_ARGUMENT(labels != nullptr, "simq add: labels (ids) is nullptr");
 
-    CHECK_ARGUMENT(data->GetMultiVectorDim() == dim_, "simq add dimension mismatch");
+    CHECK_ARGUMENT(static_cast<uint64_t>(num_docs) <=
+                       std::numeric_limits<InnerIdType>::max() - total_count_.load(),
+                   "SIMQ document count exceeds capacity");
     uint64_t old_token_count = vec_to_cluster_.size();
 
     Vector<uint64_t> doc_token_offsets(num_docs + 1, allocator_);
     doc_token_offsets[0] = old_token_count;
     uint64_t total_new_tokens = 0;
     for (int64_t i = 0; i < num_docs; ++i) {
-        total_new_tokens += mvs[i].len_;
+        input.validate(i);
+        total_new_tokens += input.length(i);
         doc_token_offsets[i + 1] = old_token_count + total_new_tokens;
     }
 
     auto base_inner_id = static_cast<InnerIdType>(total_count_);
 
     uint64_t new_token_count = old_token_count + total_new_tokens;
+    CHECK_ARGUMENT(new_token_count <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
+                   "simq token count exceeds clustering ID capacity");
     vec_to_cluster_.resize(new_token_count);
     token_to_doc_.resize(new_token_count);
     token_to_offset_.resize(new_token_count);
@@ -1095,9 +1111,14 @@ SIMQ::Add(const DatasetPtr& data) {
     // mv_codes_ and label_table_ have internal locks; inserting serially here
     // avoids contention during the parallel phase.  With MemoryIO this is
     // essentially free (memcpy).
+    Vector<float> token_scratch(input.fp16 == nullptr ? 0 : input.dim, allocator_);
     for (int64_t i = 0; i < num_docs; ++i) {
         auto inner_id = static_cast<InnerIdType>(base_inner_id + i);
-        mv_codes_->InsertVector(&mvs[i], inner_id);
+        if (input.fp16 != nullptr) {
+            token_codes_->InsertFloat16Document(input.fp16[i], inner_id, token_scratch.data());
+        } else {
+            mv_codes_->InsertVector(&input.fp32[i], inner_id);
+        }
         this->label_table_->Insert(inner_id, labels[i]);
     }
 
@@ -1129,18 +1150,21 @@ SIMQ::Add(const DatasetPtr& data) {
 
         for (int64_t i = 0; i < num_docs; ++i) {
             futures.emplace_back(this->thread_pool_->GeneralEnqueue(
-                [this, i, mvs, &per_thread, &doc_token_offsets, base_inner_id, udim]() {
+                [this, i, input, &per_thread, &doc_token_offsets, base_inner_id, udim]() {
                     auto inner_id = static_cast<InnerIdType>(base_inner_id + i);
                     uint64_t tok_off = doc_token_offsets[i];
                     auto& td = per_thread[i];
 
                     std::unordered_set<InnerIdType> clusters_seen;
-                    for (uint32_t t = 0; t < mvs[i].len_; ++t) {
+                    thread_local std::vector<float> worker_scratch;
+                    if (input.fp16 != nullptr) {
+                        worker_scratch.resize(udim);
+                    }
+                    for (uint32_t t = 0; t < input.length(i); ++t) {
                         thread_local std::vector<uint8_t> token_code;
                         token_code.resize(mv_codes_->GetQuantizerCodeSize());
-                        token_codes_->EncodeToken(mvs[i].vectors_ + t * udim, token_code.data());
-                        // The token is already FP32 here; no decode round-trip needed.
-                        const auto* token_vec = mvs[i].vectors_ + t * udim;
+                        const auto* token_vec = input.token(i, t, worker_scratch.data());
+                        token_codes_->EncodeToken(token_vec, token_code.data());
                         auto query_ds = Dataset::Make();
                         query_ds->NumElements(1)
                             ->Dim(static_cast<int64_t>(udim))
@@ -1170,7 +1194,7 @@ SIMQ::Add(const DatasetPtr& data) {
                     }
 
                     add_completed_docs_.fetch_add(1, std::memory_order_relaxed);
-                    add_completed_tokens_.fetch_add(mvs[i].len_, std::memory_order_relaxed);
+                    add_completed_tokens_.fetch_add(input.length(i), std::memory_order_relaxed);
 
                     uint64_t completed = add_completed_docs_.load(std::memory_order_relaxed);
                     int pct = static_cast<int>(100.0 * static_cast<double>(completed) /
@@ -1210,10 +1234,9 @@ SIMQ::Add(const DatasetPtr& data) {
             uint64_t tok_off = doc_token_offsets[i];
 
             std::unordered_set<InnerIdType> clusters_seen;
-            for (uint32_t t = 0; t < mvs[i].len_; ++t) {
-                token_codes_->EncodeToken(mvs[i].vectors_ + t * udim, token_code.data());
-                // The token is already FP32 here; no decode round-trip needed.
-                const auto* token_vec = mvs[i].vectors_ + t * udim;
+            for (uint32_t t = 0; t < input.length(i); ++t) {
+                const auto* token_vec = input.token(i, t, token_scratch.data());
+                token_codes_->EncodeToken(token_vec, token_code.data());
 
                 auto query_ds = Dataset::Make();
                 query_ds->NumElements(1)
@@ -1246,7 +1269,7 @@ SIMQ::Add(const DatasetPtr& data) {
             }
 
             add_completed_docs_.fetch_add(1, std::memory_order_relaxed);
-            add_completed_tokens_.fetch_add(mvs[i].len_, std::memory_order_relaxed);
+            add_completed_tokens_.fetch_add(input.length(i), std::memory_order_relaxed);
 
             uint64_t completed = add_completed_docs_.load(std::memory_order_relaxed);
             int pct = static_cast<int>(100.0 * static_cast<double>(completed) /
@@ -1676,11 +1699,10 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
     CHECK_ARGUMENT(query->GetNumElements() > 0, "simq search: query.num_elements must be > 0");
     CHECK_ARGUMENT(query->GetNumElements() == 1,
                    "simq search: query.num_elements must be 1, batch search is not supported");
-    const MultiVector* query_mvs = query->GetMultiVectors();
-    CHECK_ARGUMENT(query_mvs != nullptr, "simq search: query.multi_vectors is nullptr");
-    CHECK_ARGUMENT(query_mvs[0].len_ > 0, "simq search: query multi_vector length must be > 0");
-    CHECK_ARGUMENT(query_mvs[0].vectors_ != nullptr,
-                   "simq search: query multi_vector vectors is nullptr");
+    Vector<float> query_scratch(allocator_);
+    const auto query_vector =
+        MultiVectorInput(*query, common_param_.data_type_ == DataTypes::DATA_TYPE_FP16, dim_)
+            .query(query_scratch);
 
     auto sp = SIMQSearchParameters::FromJson(parameters);
     int64_t coarse_k = sp.coarse_k > 0 ? sp.coarse_k : default_coarse_k_;
@@ -1698,7 +1720,7 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
     uint64_t coarse_probe_count = 0;
     auto t_coarse_start = std::chrono::steady_clock::now();
     auto coarse_results = coarse_search(
-        query_mvs[0].vectors_, query_mvs[0].len_, coarse_k, &coarse_dist_cmp, &coarse_probe_count);
+        query_vector.vectors_, query_vector.len_, coarse_k, &coarse_dist_cmp, &coarse_probe_count);
     double coarse_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_coarse_start)
             .count();
@@ -1713,7 +1735,7 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
     }
     uint64_t rerank_candidate_count = coarse_results.size();
 
-    auto computer = mv_codes_->FactoryComputer(&query_mvs[0]);
+    auto computer = mv_codes_->FactoryComputer(&query_vector);
     std::vector<std::pair<float, InnerIdType>> reranked;
     reranked.reserve(coarse_results.size());
     uint64_t filtered_candidate_count = 0;
@@ -1854,12 +1876,10 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
     CHECK_ARGUMENT(
         query->GetNumElements() == 1,
         "simq range search: query.num_elements must be 1, batch search is not supported");
-    const MultiVector* query_mvs = query->GetMultiVectors();
-    CHECK_ARGUMENT(query_mvs != nullptr, "simq range search: query.multi_vectors is nullptr");
-    CHECK_ARGUMENT(query_mvs[0].len_ > 0,
-                   "simq range search: query multi_vector length must be > 0");
-    CHECK_ARGUMENT(query_mvs[0].vectors_ != nullptr,
-                   "simq range search: query multi_vector vectors is nullptr");
+    Vector<float> query_scratch(allocator_);
+    const auto query_vector =
+        MultiVectorInput(*query, common_param_.data_type_ == DataTypes::DATA_TYPE_FP16, dim_)
+            .query(query_scratch);
 
     auto sp = SIMQSearchParameters::FromJson(parameters);
     int64_t coarse_k = sp.coarse_k > 0 ? sp.coarse_k : default_coarse_k_;
@@ -1875,7 +1895,7 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
     uint64_t coarse_probe_count = 0;
     auto t_coarse_start = std::chrono::steady_clock::now();
     auto coarse_results = coarse_search(
-        query_mvs[0].vectors_, query_mvs[0].len_, coarse_k, &coarse_dist_cmp, &coarse_probe_count);
+        query_vector.vectors_, query_vector.len_, coarse_k, &coarse_dist_cmp, &coarse_probe_count);
     double coarse_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_coarse_start)
             .count();
@@ -1890,7 +1910,7 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
     }
     uint64_t rerank_candidate_count = coarse_results.size();
 
-    auto computer = mv_codes_->FactoryComputer(&query_mvs[0]);
+    auto computer = mv_codes_->FactoryComputer(&query_vector);
     std::vector<std::pair<float, InnerIdType>> in_range;
     uint64_t filtered_candidate_count = 0;
     auto t_query_start = std::chrono::steady_clock::now();
@@ -1994,17 +2014,16 @@ float
 SIMQ::CalcDistanceById(const DatasetPtr& query, int64_t id, bool calculate_precise_distance) const {
     CHECK_ARGUMENT(query != nullptr, "distance query must not be null");
     CHECK_ARGUMENT(query->GetNumElements() == 1, "single-ID distance requires one query");
-    CHECK_ARGUMENT(query->GetMultiVectorDim() == dim_, "query multi-vector dimension mismatch");
-    const auto* vectors = query->GetMultiVectors();
-    CHECK_ARGUMENT(vectors != nullptr, "query must contain multi-vectors");
-    const bool valid_vector = vectors[0].len_ > 0 && vectors[0].vectors_ != nullptr;
-    CHECK_ARGUMENT(valid_vector, "query multi-vector must contain token vectors");
+    Vector<float> query_scratch(allocator_);
+    const auto query_vector =
+        MultiVectorInput(*query, common_param_.data_type_ == DataTypes::DATA_TYPE_FP16, dim_)
+            .query(query_scratch);
     auto compute = [&]() {
         const auto [valid, inner_id] = label_table_->TryGetIdByLabel(id);
         if (not valid) {
             ThrowLabelNotFound(id);
         }
-        auto computer = mv_codes_->FactoryComputer(vectors);
+        auto computer = mv_codes_->FactoryComputer(&query_vector);
         float distance = 0.0F;
         mv_codes_->Query(&distance, computer, &inner_id, 1);
         return distance;
@@ -2321,8 +2340,10 @@ build_default_simq_param(const JsonType& external_param) {
 ParamPtr
 SIMQ::CheckAndMappingExternalParam(const JsonType& external_param,
                                    const IndexCommonParam& common_param) {
-    if (common_param.data_type_ != DataTypes::DATA_TYPE_FLOAT) {
-        throw VsagException(ErrorType::INVALID_ARGUMENT, "simq only supports float32 datatype");
+    if (common_param.data_type_ != DataTypes::DATA_TYPE_FLOAT &&
+        common_param.data_type_ != DataTypes::DATA_TYPE_FP16) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            "simq only supports float32 or float16 datatype");
     }
     if (common_param.metric_ != MetricType::METRIC_TYPE_IP) {
         throw VsagException(ErrorType::INVALID_ARGUMENT, "simq only supports ip metric type");

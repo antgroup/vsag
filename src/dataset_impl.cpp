@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -30,6 +31,22 @@ namespace vsag {
 DatasetPtr
 Dataset::Make() {
     return std::make_shared<DatasetImpl>();
+}
+
+DatasetPtr
+Dataset::Float16MultiVectors(const MultiVector16* multi_vectors) {
+    auto* dataset = dynamic_cast<DatasetImpl*>(this);
+    if (dataset == nullptr) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "This Dataset implementation does not support FP16 multi-vectors");
+    }
+    return dataset->Float16MultiVectors(multi_vectors);
+}
+
+const MultiVector16*
+Dataset::GetFloat16MultiVectors() const {
+    const auto* dataset = dynamic_cast<const DatasetImpl*>(this);
+    return dataset == nullptr ? nullptr : dataset->GetFloat16MultiVectors();
 }
 
 std::optional<SearchResultMetrics>
@@ -369,9 +386,10 @@ copy_sparse_vector(const SparseVector& src, SparseVector* dest, Allocator* alloc
     }
 }
 
+template <typename Document>
 static void
-copy_multi_vector(const MultiVector& src,
-                  MultiVector* dest,
+copy_multi_vector(const Document& src,
+                  Document* dest,
                   int64_t multi_vector_dim,
                   Allocator* allocator) {
     dest->len_ = src.len_;
@@ -379,37 +397,39 @@ copy_multi_vector(const MultiVector& src,
         dest->vectors_ = nullptr;
         return;
     }
-    uint64_t num_floats = static_cast<uint64_t>(src.len_) * multi_vector_dim;
+    using Value = std::remove_pointer_t<decltype(src.vectors_)>;
+    uint64_t num_values = static_cast<uint64_t>(src.len_) * multi_vector_dim;
     if (allocator != nullptr) {
-        dest->vectors_ = static_cast<float*>(allocator->Allocate(num_floats * sizeof(float)));
+        dest->vectors_ = static_cast<Value*>(allocator->Allocate(num_values * sizeof(Value)));
     } else {
-        dest->vectors_ = new float[num_floats];
+        dest->vectors_ = new Value[num_values];
     }
-    std::memcpy(dest->vectors_, src.vectors_, num_floats * sizeof(float));
+    std::memcpy(dest->vectors_, src.vectors_, num_values * sizeof(Value));
 }
 
-static MultiVector*
-allocate_and_copy_multi_vectors(const MultiVector* src,
+template <typename Document>
+static Document*
+allocate_and_copy_multi_vectors(const Document* src,
                                 uint64_t count,
                                 int64_t multi_vector_dim,
                                 Allocator* allocator,
-                                MultiVector* old_dest = nullptr,
+                                Document* old_dest = nullptr,
                                 uint64_t old_count = 0) {
     if (src == nullptr || count == 0) {
         return old_dest;
     }
 
     uint64_t new_total = old_count + count;
-    MultiVector* dest = nullptr;
+    Document* dest = nullptr;
 
     if (allocator != nullptr) {
-        dest = allocator_element<MultiVector>(allocator, old_dest, new_total * sizeof(MultiVector));
+        dest = allocator_element<Document>(allocator, old_dest, new_total * sizeof(Document));
     } else {
-        dest = new_element<MultiVector>(old_dest, old_count, new_total);
+        dest = new_element<Document>(old_dest, old_count, new_total);
     }
 
     for (uint64_t i = old_count; i < new_total; ++i) {
-        const MultiVector& src_vec = src[i - old_count];
+        const Document& src_vec = src[i - old_count];
         copy_multi_vector(src_vec, &dest[i], multi_vector_dim, allocator);
     }
     return dest;
@@ -589,6 +609,21 @@ DatasetImpl::~DatasetImpl() {  // NOLINT
             delete[] DatasetImpl::GetMultiVectors();
         }
     }
+    if (const auto* documents = this->GetFloat16MultiVectors()) {
+        if (allocator_ != nullptr) {
+            for (int64_t i = 0; i < this->GetNumElements(); ++i) {
+                if (documents[i].vectors_ != nullptr) {
+                    allocator_->Deallocate(void_ptr(documents[i].vectors_));
+                }
+            }
+            allocator_->Deallocate(void_ptr(documents));
+        } else {
+            for (int64_t i = 0; i < this->GetNumElements(); ++i) {
+                delete[] documents[i].vectors_;
+            }
+            delete[] documents;
+        }
+    }
     std::unordered_set<const std::string*> released_strings;
     auto release_strings = [&released_strings](const std::string* values) {
         if (values != nullptr && released_strings.insert(values).second) {
@@ -673,6 +708,12 @@ DatasetImpl::DeepCopy(Allocator* allocator) const {
         copy_dataset->MultiVectorDim(mv_dim);
         copy_dataset->MultiVectors(allocate_and_copy_multi_vectors(
             this->GetMultiVectors(), num_elements, mv_dim, allocator_ref));
+    }
+    if (const auto* documents = this->GetFloat16MultiVectors()) {
+        const int64_t mv_dim = this->GetMultiVectorDim();
+        copy_dataset->MultiVectorDim(mv_dim);
+        copy_dataset->Float16MultiVectors(
+            allocate_and_copy_multi_vectors(documents, num_elements, mv_dim, allocator_ref));
     }
     for (const auto& [key, value] : this->data_) {
         if (not IsPathsKey(key)) {
@@ -919,6 +960,14 @@ DatasetImpl::Append(const DatasetPtr& other) {
     }
 
     // check multi-vectors
+    const auto* half_docs = this->GetFloat16MultiVectors();
+    const auto* other_half_docs = other->GetFloat16MultiVectors();
+    if ((half_docs == nullptr) != (other_half_docs == nullptr) ||
+        (half_docs != nullptr && (this->GetMultiVectorDim() <= 0 ||
+                                  this->GetMultiVectorDim() != other->GetMultiVectorDim()))) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            "Cannot append datasets with different FP16 multi-vector layouts");
+    }
     if (this->data_.find(MULTI_VECTORS) != this->data_.end()) {
         if (other->GetMultiVectors() == nullptr) {
             throw VsagException(
@@ -1139,6 +1188,15 @@ DatasetImpl::Append(const DatasetPtr& other) {
     }
 
     // append multi-vectors
+    if (half_docs != nullptr) {
+        this->Float16MultiVectors(
+            allocate_and_copy_multi_vectors(other_half_docs,
+                                            new_num_elements,
+                                            this->GetMultiVectorDim(),
+                                            this->allocator_,
+                                            const_cast<MultiVector16*>(half_docs),
+                                            old_num_elements));
+    }
     if (auto iter = this->data_.find(MULTI_VECTORS); iter != this->data_.end()) {
         int64_t mv_dim = this->GetMultiVectorDim();
         auto* ptr = const_cast<MultiVector*>(std::get<const MultiVector*>(iter->second));

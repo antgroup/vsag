@@ -75,7 +75,7 @@ BruteForce 的检索参数解析器，`{"warp": {...}}` 会被当作根对象处
 | 参数 | 取值 | 说明 |
 |------|------|------|
 | `dim` | 正整数 | token 维度，必填 |
-| `dtype` | `float32` | WARP 拒绝 `int8`（`WARP not support int8 datatype`）；其他取值未被验证 |
+| `dtype` | `float32` / `float16` | token 输入类型，与 `base_quantization_type` 独立。 |
 | `metric_type` | `ip` / `l2` | `cosine` 会在检索阶段被 `MultiVectorComputer` 拒绝 |
 
 `index_param` 只接受下面这些键，其他键会抛 `invalid config param: <key>`：
@@ -91,6 +91,8 @@ WARP 比 [BruteForce](brute_force.md) 更窄。以下 BruteForce 构建键**不�
 `invalid config param`：`precise_quantization_type`、`precise_io_type`、`precise_file_path`、
 `base_pq_dim`、`thread_count`、`store_raw_vector`、`use_attribute_filter`、`use_residual`。
 WARP 只构建一份多向量底座存储，没有精排编码，也没有 extra info 存储。
+
+使用 `dtype: "float16"` 时，将 IEEE FP16 位模式放入 `vsag::MultiVector16`，通过 `Dataset::Float16MultiVectors(...)` 传入，并照常设置 `MultiVectorDim`。构建、增量写入、检索及基于 Dataset 的按 ID 计算距离均使用同一种输入表示。序列化的 token 存储格式不变。
 
 ## 检索参数
 

@@ -31,6 +31,12 @@ class MultiVectorDataCell : public FlattenInterface, public TokenCodeInterface {
 public:
     MultiVectorDataCell() = default;
 
+private:
+    template <typename Document>
+    void
+    insert_document(const Document& document, InnerIdType idx, float* scratch);
+
+public:
     MultiVectorDataCell(const QuantizerParamPtr& quantization_param,
                         const IOParamPtr& io_param,
                         const IndexCommonParam& common_param);
@@ -79,6 +85,15 @@ public:
 
     void
     InsertVector(const void* vector, InnerIdType idx) override;
+
+    bool
+    SupportsTokenTrainingRows() const override;
+    void
+    TrainTokenRows(const TrainingRows& rows) override;
+    ComputerInterfacePtr
+    MakeFloat16QueryComputer(const MultiVector16& query) override;
+    void
+    InsertFloat16Document(const MultiVector16& document, InnerIdType id, float* scratch) override;
 
     void
     BatchInsertVector(const void* vectors, InnerIdType count, InnerIdType* idx_vec) override;
