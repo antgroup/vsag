@@ -284,7 +284,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
     def test_release_gates_pin_candidate_and_follow_it(self):
         order = list(self.jobs)
         self.assertEqual(order[:4], ["candidate", *self.names, "release-manifest"])
-        self.assertEqual(order[4], "build-and-release")
+        self.assertEqual(order[4:6], ["recover-locate", "publish"])
         for name in self.names:
             job = self.jobs[name]
             self.assertEqual(job["needs"], "candidate", name)
@@ -294,7 +294,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
                              {"image": "ghcr.io/antgroup/vsag:ci-main-openblas"}, name)
             self.assertEqual(job["if"], "${{ github.event_name == 'workflow_dispatch' "
                                         "&& inputs.operation == 'release' }}", name)
-            self.assertIn(name, self.jobs["build-and-release"]["needs"])
+            # The gates seal the bundle; publication only consumes it.
+            self.assertIn(name, self.jobs["release-manifest"]["needs"])
+            self.assertIn("release-manifest", self.jobs["publish"]["needs"])
         self.assertEqual(self.jobs["release-compatibility"]["timeout-minutes"], 120)
         self.assertEqual(self.jobs["release-hgraph-concurrency"]["timeout-minutes"], 300)
 

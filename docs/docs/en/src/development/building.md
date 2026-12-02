@@ -245,8 +245,9 @@ That job checks each wheel's `METADATA` name/version, its `WHEEL` tag, the requi
 its SHA-256 and size. The marker must match exactly, including its `VSAG_RELEASE_VERSION=` prefix
 and its NUL terminator, so a library carrying `vX.Y.Z0` or `vX.Y.Z-dirty` is rejected. Every wheel
 is then installed and exercised on its target platform (Linux x86_64, Linux aarch64 and macOS 15
-arm64), and the installed `pyvsag.__version__` must equal `X.Y.Z`. Publishing these wheels to
-PyPI and GitHub Releases is a separate, later step; this workflow only builds and validates them.
+arm64), and the installed `pyvsag.__version__` must equal `X.Y.Z`. The verified wheels are then
+sealed into the release bundle and, once the release is approved, published as GitHub Release
+assets and to the package index; see [Approving and publishing a release](#approving-and-publishing-a-release).
 
 For a local dry run of the same packaging script, run:
 
@@ -311,8 +312,8 @@ match in full, so `v1.2.30` or `v1.2.3-dirty` never satisfies a `v1.2.3` archive
 compiles `tests/c_client/vsag_c_client.c` against the packaged headers and library as a pure C
 client (`-std=c11`, no `-lstdc++`, linked with `-lm`), and runs it. The `Release` workflow runs
 that verifier in an AlmaLinux 8 (glibc 2.28) container, so the archive is proven on its
-oldest supported glibc. The C archive is built and verified by the workflow but not
-published yet.
+oldest supported glibc. The archive is then sealed into the release bundle and published with
+the other verified files.
 
 ### Release C++ archives
 
@@ -342,12 +343,13 @@ pinned commit from source with GCC 13 and Clang 20 for both libstdc++ ABI values
 existing unit tests, audits the C++ standard level of the debug and release objects, and runs a
 C++17 client against the installed library. The archive check exercises the two produced
 archives the way users receive them, as described above. Only when both gates succeed does the
-workflow publish, and publication requires the archive bytes to match the SHA-256 digests
-recorded by each successful archive verification job: every verification job records the digest
-of the archive it verified, and the publish job asserts that all four records exist, that each
-archive has two matching records, and that every recorded digest equals the digest of the file
-it uploads. Publication therefore only re-uploads archives that the verification jobs themselves
-digested; it is not a byte-for-byte reproducibility claim about independent rebuilds.
+workflow seal the archives for publication, and sealing requires the archive bytes to match the
+SHA-256 digests recorded by each successful archive verification job: every verification job
+records the digest of the archive it verified, and the `release-manifest` job asserts that all
+four records exist, that each archive has two matching records, and that every recorded digest
+equals the digest of the file it seals. Publication therefore only uploads archives that the
+verification jobs themselves digested; it is not a byte-for-byte reproducibility claim about
+independent rebuilds.
 
 Both archives need a C++17 toolchain configured for the matching ABI
 (`-D_GLIBCXX_USE_CXX11_ABI=0` or `1`; a mismatch fails to link) and the following runtime
@@ -410,8 +412,119 @@ set, every size and every SHA-256:
 python3 scripts/release/make_release_manifest.py verify --manifest release-manifest.json --files-dir files [--version X.Y.Z --tag vX.Y.Z --source-sha <sha>]
 ```
 
-`build-and-release` now waits for `release-manifest`, so nothing is published unless the sealed
-bundle was created and re-verified.
+`publish` now waits for the sealed bundle and for approval in the `release` environment, so
+nothing is published unless the bundle was created and re-verified.
+
+### Approving and publishing a release
+
+The "Seal the verified release files" job resolves the package index from the repository variable
+`VSAG_RELEASE_PYPI` (`testpypi` by default, or `pypi`) as soon as the release is sealed, and
+records it in the `release-publish-intent-vX.Y.Z` artifact next to `release-bundle-vX.Y.Z`.
+Changing `VSAG_RELEASE_PYPI` after sealing therefore does not affect that run: publication, and any
+recovery started from the same sealed bundle, always use the recorded index.
+
+Once `release-manifest` succeeds, the `publish` job ("Publish the approved release") waits for a
+required reviewer of the protected GitHub environment `release` to approve the run. Repository
+admins designate the reviewers; "Prevent self-review" is left disabled, so an eligible initiator
+who is also a reviewer may approve their own run, and mandatory second-person approval is
+deferred.
+
+After approval the job downloads `release-bundle-vX.Y.Z` and `release-publish-intent-vX.Y.Z` by
+artifact ID, re-verifies the bundle with `make_release_manifest.py verify` before contacting any
+external service, and checks that the intent belongs to the same tag and the same run. It then:
+
+- publishes to the index recorded in the publication intent, so a changed `VSAG_RELEASE_PYPI`
+  cannot redirect an approved release;
+- creates the tag `vX.Y.Z` at the pinned `source_sha`; an existing tag must already point to it;
+- creates or reuses a draft GitHub Release and uploads the six files plus `release-manifest.json`.
+  Assets that already match are skipped, incomplete uploads are replaced, and a conflicting asset
+  stops the run;
+- uploads the three wheels with PyPI Trusted Publishing: existing identical files are skipped and a
+  different file with the same name stops the run. It then polls the index JSON until all three
+  files match the manifest;
+- makes the GitHub Release public.
+
+On `antgroup/vsag`, a run whose index is `testpypi` keeps the GitHub Release as a draft:
+production releases are only made public once the wheels go to PyPI
+([#3420](https://github.com/antgroup/vsag/issues/3420)). Publication of one tag is serialized by a
+concurrency group per tag. `publish-report` always runs after a publication attempt and writes
+the tag, release, asset and index state to the run summary, so a partial publication is visible.
+
+Prerequisites: the `release` environment must exist; a Trusted Publisher must be registered on
+the target index (TestPyPI now, PyPI for #3420) for repository `antgroup/vsag`, workflow
+`release.yml` and environment `release`, which is separate from the publisher used by
+`pyvsag-testpypi.yml`; and the repository variable `VSAG_RELEASE_PYPI` must be set. Until #3420
+the `release.published` event still triggers the `wheels-build`/`wheels-publish` path that uses
+`PYPI_API_TOKEN`; releases published by the workflow's `GITHUB_TOKEN` do not trigger it.
+
+### Verifying the published release
+
+`publish-verify` runs on Linux x86_64, Linux aarch64 and macOS 15 arm64 after a publication. Each
+job checks that the public tag points at `source_sha` and that the release is public, then
+downloads the public `release-manifest.json` (its hash must equal the sealed one) and, on x86_64,
+every asset, comparing size and SHA-256. Each job then installs `pyvsag==X.Y.Z` from the index
+with `pip`, retrying while the CDN catches up, checks that the file is the manifest wheel for
+that platform with the same SHA-256 and that the installed version is `X.Y.Z`, and runs the smoke
+test `scripts/release/smoke_pyvsag.py`.
+
+### Recovering an interrupted publication
+
+If `publish` stops partway through, do not start a new release run while `release-bundle-vX.Y.Z`
+is still available. Dispatch the same workflow with `operation=recover` and `original_run_id` set
+to the release run whose bundle should be published:
+
+```bash
+gh workflow run release.yml -f operation=recover -f original_run_id=<release run id>
+```
+
+`recover-locate` checks that the initiator has the `Maintain` or `Admin` role, that the original
+run is a completed `workflow_dispatch` run of `release.yml` on `main` whose "Seal the verified
+release files" job succeeded, and that exactly one non-expired `release-bundle-v*` artifact
+exists. An expired bundle, or more than one candidate bundle, is rejected; start a new release
+run instead.
+
+`recover-locate` also requires the `release-publish-intent-v*` artifact of that same run: recovery
+publishes to the index recorded there, so a run without an intent is rejected. The intent is
+written by the seal job, so every run whose "Seal the verified release files" job succeeded has
+one; a run that never sealed has to be replaced by a new release run.
+
+`publish` then runs again with a fresh approval and skips everything already published with
+matching hashes — the tag, existing release assets and existing wheels — uploading only what is
+missing. It stops on a hash conflict or on a tag that points to a different commit. Recovery must
+start before the recovery deadline shown in the original run's summary; the bundle, its reports and
+the intent are all kept for 30 days.
+
+### Handling a defective release
+
+Never delete the published tag or the GitHub Release record: users and mirrors may already hold
+it, and a moved or removed tag breaks reproducibility. Instead:
+
+1. Edit the GitHub Release title and notes to state that the release is defective, what is wrong,
+   and which version replaces it.
+2. Decide whether to yank the version on the index: see
+   [Yanking](https://docs.pypi.org/project-management/yanking/). Yanking keeps existing pinned
+   installs working while new resolution avoids the version, so a wheel that installs incorrectly
+   should be yanked.
+3. Never reuse a version number. Publish a fixed `X.Y.(Z+1)` through a new release run.
+
+### Rehearsing the release
+
+Rehearse the whole flow after the workflow is merged and before the first production release, in
+a test repository (a fork) against TestPyPI:
+
+- Register a TestPyPI Trusted Publisher for that repository, workflow `release.yml` and
+  environment `release`, and create the `release` environment there.
+- Keep `VSAG_RELEASE_PYPI=testpypi`.
+- Use a version not yet used on TestPyPI. `scripts/release/release_candidate.py` only accepts
+  `antgroup/vsag`, so the test repository must adapt `REPOSITORY` in its copy of that script.
+- Scenario 1, normal publication: run `operation=release`, approve `publish`, and confirm the
+  release, assets, wheels and all three `publish-verify` jobs.
+- Scenario 2, interruption and recovery: cancel `publish` after some assets were uploaded, then
+  run `operation=recover` and confirm that only the missing files are uploaded.
+- Scenario 3, hash conflict: replace one draft asset with a different file, run
+  `operation=recover`, and confirm that `publish` stops instead of overwriting it.
+
+Record the run links in [#3541](https://github.com/antgroup/vsag/issues/3541).
 
 ### Datacell compile parallelism
 

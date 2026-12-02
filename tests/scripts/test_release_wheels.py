@@ -367,10 +367,13 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
         self.assertEqual(macos_test.count('2.*'), 1)
 
     def test_release_wheel_install_tests_gate_the_github_release(self):
-        body = job('release.yml', 'build-and-release')
+        # The install tests gate the sealed bundle, and publication only ships that bundle.
+        body = job('release.yml', 'release-manifest')
         needs = re.findall(r'(?m)^      - (\S+)$', body)
         for name in ('candidate', 'release-wheels-test-linux', 'release-wheel-test-macos'):
             self.assertIn(name, needs)
+        self.assertIn('release-manifest',
+                      re.findall(r'(?m)^      - (\S+)$', job('release.yml', 'publish')))
 
     def test_new_jobs_sit_before_index_generate_and_legacy_publishing_is_untouched(self):
         text = (ROOT / '.github/workflows/release.yml').read_text()
