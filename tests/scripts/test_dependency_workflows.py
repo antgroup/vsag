@@ -60,6 +60,16 @@ class DependencyWorkflowTest(unittest.TestCase):
         self.assertIn("tests/scripts/test_collect_build_metrics.py", asan)
         self.assertIn("tests/scripts/test_dependency_workflows.py", asan)
 
+    def test_hosted_lint_caches_dependency_archives_without_a_compiler_cache(self) -> None:
+        action = ROOT / ".github/actions/lint-clang-tidy-check/action.yml"
+        lint = action.read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/actions/prepare-fetchcontent", lint)
+        self.assertIn("uses: actions/cache@v5", lint)
+        self.assertIn("path: .ci-downloads", lint)
+        self.assertIn("key: external-", lint)
+        self.assertNotIn("ccache-action", lint)
+        self.assertNotIn("build-lint-", lint)
+
     def test_daily_x86_build_explicitly_disables_system_openblas(self) -> None:
         daily_x86 = job_text(
             ROOT / ".github/workflows/nightly-ci.yml", "daily_build_asan_x86"
