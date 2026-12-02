@@ -17,9 +17,29 @@ Bits(float value) {
     std::memcpy(&bits, &value, sizeof(bits));
     return bits;
 }
+float
+FromBits(uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
 bool
 Finite(float value) {
     return (Bits(value) & 0x7f800000U) != 0x7f800000U;
+}
+bool
+SameFloatClass(float actual, float expected) {
+    const uint32_t a = Bits(actual);
+    const uint32_t e = Bits(expected);
+    const bool actual_finite = Finite(actual);
+    const bool expected_finite = Finite(expected);
+    if (actual_finite != expected_finite) {
+        return false;
+    }
+    if (!expected_finite) {
+        return ((a & 0x007fffffU) == 0U) == ((e & 0x007fffffU) == 0U);
+    }
+    return std::abs(actual - expected) <= 1e-5F;
 }
 void
 CheckRows(int64_t dim, const std::vector<float>& rows) {
@@ -242,14 +262,19 @@ TEST_CASE("Half cosine nonfinite follows Normalize classification", "[half_cosin
     std::vector<uint8_t> refs(4 * normal.GetCodeSize());
     REQUIRE(raw.EncodeBatch(rows.data(), codes.data(), 4));
     REQUIRE(normal.EncodeBatch(rows.data(), refs.data(), 4));
+    // Finite values with different exponent bits within tolerance pass, while
+    // nonfinite classification still distinguishes infinity from NaN.
+    REQUIRE(SameFloatClass(FromBits(0x34000000U), FromBits(0x34800000U)));
+    REQUIRE_FALSE(SameFloatClass(0.0F, 1e-4F));
+    REQUIRE(SameFloatClass(FromBits(0x7f800000U), FromBits(0xff800000U)));
+    REQUIRE(SameFloatClass(FromBits(0x7fc00000U), FromBits(0x7fc10000U)));
+    REQUIRE_FALSE(SameFloatClass(FromBits(0x7f800000U), FromBits(0x7fc10000U)));
+    REQUIRE_FALSE(SameFloatClass(0.0F, FromBits(0x7f800000U)));
+    REQUIRE_FALSE(SameFloatClass(0.0F, FromBits(0x7fc10000U)));
+
     auto same_class = [](float actual, float expected) {
-        const uint32_t a = Bits(actual), e = Bits(expected);
-        REQUIRE((a & 0x7f800000U) == (e & 0x7f800000U));
-        if ((e & 0x7f800000U) == 0x7f800000U) {
-            REQUIRE(((a & 0x007fffffU) == 0U) == ((e & 0x007fffffU) == 0U));
-        } else {
-            REQUIRE(std::abs(actual - expected) <= 1e-5F);
-        }
+        INFO("actual bits=" << Bits(actual) << " expected bits=" << Bits(expected));
+        REQUIRE(SameFloatClass(actual, expected));
     };
     for (uint64_t i = 0; i < 4; ++i) {
         auto rc = raw.FactoryComputer();
