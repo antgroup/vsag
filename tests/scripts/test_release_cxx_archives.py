@@ -316,7 +316,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIs(checkout['with']['persist-credentials'], False)
 
         runs = self.run_commands('cxx-archives')
-        self.assertIn('scripts/release/tag_source.sh "$TAG_NAME" "$RELEASE_SHA"', runs)
+        self.assertIn('bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" '
+                      '"$TAG_NAME" "$RELEASE_SHA"', runs)
         self.assertIn('./scripts/release/dist.sh', runs)
         self.assertIn('vsag-$TAG_NAME-pre-cxx11-abi.tar.gz', runs)
         self.assertIn('vsag-$TAG_NAME-cxx11-abi.tar.gz', runs)
@@ -425,7 +426,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
         assertion = steps[assert_index]
         self.assertEqual(assertion['run'],
-                         'bash scripts/release/check_verified_digests.sh verified dist "$TAG_NAME"')
+                         'bash "$RUNNER_TEMP/release-tooling/scripts/release/'
+                         'check_verified_digests.sh" verified dist "$TAG_NAME"')
         self.assertEqual(assertion['env']['TAG_NAME'], '${{ needs.candidate.outputs.tag }}')
 
     def test_release_jobs_share_the_candidate_condition(self):

@@ -208,9 +208,20 @@ with `operation=release` and these inputs:
 - `release_version`: the stable release version as `X.Y.Z` without the `v` prefix. The workflow
   derives the tag `vX.Y.Z`, which must not already exist on the remote.
 - `source_sha`: the full 40-character commit SHA to release; it must be a commit reachable from
-  `main`. The candidate's `scripts/release/` must be identical to the workflow revision
-  running the release, because release jobs run those helpers from the pinned checkout;
-  otherwise the `candidate` job rejects it and a newer `source_sha` must be chosen.
+  `main`. The candidate gate (`Require release entry points in the candidate`) only requires that
+  `src/vsag.cpp` contains the `VSAG_RELEASE_VERSION` marker line and that every candidate-side
+  build entry point exists at `source_sha`, so an older candidate commit can be released as long
+  as it has them.
+
+Release tooling is split by what it touches. Verifiers that only inspect finished artifacts
+(`release_candidate.py`, `tag_source.sh`, `fetch_compatibility_fixtures.py` with
+`compatibility_fixtures.json`, `check_concurrency_report.py`, `check_c_archive.sh`,
+`check_cxx_archive.sh`, `check_verified_digests.sh`, `check_release_wheels.py` and
+`make_release_manifest.py`) run from the workflow commit (`github.workflow_sha`), extracted
+outside the source tree, so fixing a verifier does not require a new release source; note that
+`check_c_archive.sh` still compiles the candidate's own `tests/c_client`. Build steps and checks
+that build the candidate's own sources (`dist.sh`, `dist_c.sh`, the wheel build/test composite
+actions and the compatibility tests) come from the candidate.
 
 Only users with the `Maintain` or `Admin` repository role may start the workflow. Any other
 initiator, a non-`main` ref, an invalid version, or a commit outside `main` is rejected before any
@@ -346,6 +357,61 @@ C++ standard library is linked into `libvsag.so` statically, so the archive adds
 runtime dependency; your client still links the standard library from its own toolchain.
 Ubuntu 24.04 and later ship only the time64 rebuild of `libaio` as `libaio.so.1t64`; there the
 archive needs a `libaio.so.1` compatibility link, which the verification environments create.
+
+### Sealing the verified release files
+
+After every gate passes — compatibility, HGraph concurrency, C archive verification, the C++
+archive verification matrix, toolchain checks, and the wheel checks and install tests — the
+`release-manifest` job ("Seal the verified release files") downloads the six final files:
+`vsag-vX.Y.Z-pre-cxx11-abi.tar.gz`, `vsag-vX.Y.Z-cxx11-abi.tar.gz`,
+`vsag-c-vX.Y.Z-linux-x86_64.tar.gz`, and the three
+`pyvsag-X.Y.Z-py3-none-{manylinux_2_28_x86_64,manylinux_2_28_aarch64,macosx_15_0_arm64}.whl`
+wheels. It re-checks the two C++ archives against the digests recorded by the verification jobs,
+and the C archive against the digest recorded by the glibc 2.28 verification job, then writes
+`release-manifest.json` with `scripts/release/make_release_manifest.py create`.
+
+The manifest records `schema_version` (`1`), `repository`, `version`, `tag`, `source_sha`,
+`run_id`, `run_attempt` and `files`, in that fixed order; every entry in `files` lists `name`,
+`kind` (`cxx-archive`, `c-archive` or `wheel`), `size` and `sha256`:
+
+```json
+{
+  "schema_version": 1,
+  "repository": "antgroup/vsag",
+  "version": "X.Y.Z",
+  "tag": "vX.Y.Z",
+  "source_sha": "<40-character commit sha>",
+  "run_id": 1234567890,
+  "run_attempt": 1,
+  "files": [
+    {"name": "vsag-vX.Y.Z-pre-cxx11-abi.tar.gz", "kind": "cxx-archive",
+     "size": 96234051, "sha256": "<64 lowercase hex characters>"},
+    ...
+  ]
+}
+```
+
+The run summary shows that manifest table, a table with the result of every gate job, the
+artifact IDs and the recovery deadline.
+
+The job uploads `release-bundle-vX.Y.Z`, which holds a `files/` directory with exactly the six
+files plus `release-manifest.json`, and `release-reports-vX.Y.Z`, which holds every validation
+report — including the Linux wheel install-test reports and the installed-client toolchain
+reports — plus the manifest, one directory per source artifact. Both are kept for 30 days from
+upload. The recovery deadline is the earlier of the two artifacts' actual `expires_at`, and the
+job fails if the repository's artifact retention limit would make it shorter than 29 days.
+Publication and recovery must use this bundle before the deadline; after it expires, start a new
+release run.
+
+Anyone can re-check a downloaded bundle against the manifest, which enforces the exact six-file
+set, every size and every SHA-256:
+
+```bash
+python3 scripts/release/make_release_manifest.py verify --manifest release-manifest.json --files-dir files [--version X.Y.Z --tag vX.Y.Z --source-sha <sha>]
+```
+
+`build-and-release` now waits for `release-manifest`, so nothing is published unless the sealed
+bundle was created and re-verified.
 
 ### Datacell compile parallelism
 

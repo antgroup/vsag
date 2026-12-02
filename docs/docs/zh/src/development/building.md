@@ -226,7 +226,19 @@ VSAG 会在配置 / 构建阶段下载第三方库。在离线或网络受限的
 如果要在 GitHub 上手动发布 Release，请在 `main` 分支上运行 `Release` 工作流，选择 `operation=release` 并填写以下参数：
 
 - `release_version`：稳定版本号 `X.Y.Z`（不带 `v` 前缀）。工作流据此推导发布标签 `vX.Y.Z`，该标签不能已存在于远端。
-- `source_sha`：要发布的完整 40 位 commit SHA，必须是 `main` 上可达的提交。候选提交的 `scripts/release/` 必须与执行发布的工作流版本完全一致（发布任务从固定的候选提交运行这些脚本），否则会在 candidate 阶段被拒绝，需要选择更新的 `source_sha`。
+- `source_sha`：要发布的完整 40 位 commit SHA，必须是 `main` 上可达的提交。候选校验
+  （`Require release entry points in the candidate`）只要求 `src/vsag.cpp` 中包含
+  `VSAG_RELEASE_VERSION` 标记行，且 `source_sha` 处存在候选侧的全部构建入口，因此只要满足这些
+  条件，较旧的候选提交同样可以发布。
+
+发布工具按作用对象分成两层：只检查最终产物的校验脚本（`release_candidate.py`、
+`tag_source.sh`、`fetch_compatibility_fixtures.py` 及其 `compatibility_fixtures.json`、
+`check_concurrency_report.py`、`check_c_archive.sh`、`check_cxx_archive.sh`、
+`check_verified_digests.sh`、`check_release_wheels.py`、`make_release_manifest.py`）都取自
+工作流版本（`github.workflow_sha`），并解压到源码树之外运行，因此修复校验脚本不需要重新选择
+发布源码；其中 `check_c_archive.sh` 仍会编译候选提交自带的 `tests/c_client`。构建候选自身源码
+的构建步骤与检查（`dist.sh`、`dist_c.sh`、wheel 构建/测试复合 action 以及兼容性测试）则取自
+候选提交。
 
 只有仓库角色为 `Maintain` 或 `Admin` 的用户才能启动该工作流。其他发起人、非 `main` 的分支、非法版本号或在 `main` 之外的提交都会在开始构建前被拒绝。所有 job 都基于该固定提交构建，即使运行期间 `main` 继续前进，发布内容也保持不变。不支持预发布版本。
 
@@ -331,6 +343,56 @@ glibc、`libaio`（`libaio.so.1`）、GNU OpenMP 运行时（`libgomp.so.1`）�
 运行时依赖；客户端仍会从自己的工具链链接标准库。Ubuntu 24.04 及更高版本只提供 libaio 的
 time64 重建版本 `libaio.so.1t64`，此时需要为压缩包创建 `libaio.so.1` 兼容链接，校验环境
 即按此方式准备。
+
+### 封存已验证的发布文件
+
+当所有校验都通过后——兼容性、HGraph 并发、C 产物包校验、C++ 压缩包校验矩阵、工具链校验，
+以及 wheel 校验与安装测试——`release-manifest` 任务（“Seal the verified release files”）会下载
+最终的六个文件：`vsag-vX.Y.Z-pre-cxx11-abi.tar.gz`、`vsag-vX.Y.Z-cxx11-abi.tar.gz`、
+`vsag-c-vX.Y.Z-linux-x86_64.tar.gz`，以及
+`pyvsag-X.Y.Z-py3-none-{manylinux_2_28_x86_64,manylinux_2_28_aarch64,macosx_15_0_arm64}.whl`
+三个 wheel。它会按各校验任务记录的摘要重新核对两个 C++ 压缩包，并按 glibc 2.28 校验任务记录的
+摘要重新核对 C 产物包，然后用 `scripts/release/make_release_manifest.py create` 写出
+`release-manifest.json`。
+
+清单按固定顺序记录 `schema_version`（`1`）、`repository`、`version`、`tag`、`source_sha`、
+`run_id`、`run_attempt` 和 `files`；`files` 中的每一项包含 `name`、`kind`
+（`cxx-archive`、`c-archive` 或 `wheel`）、`size` 与 `sha256`：
+
+```json
+{
+  "schema_version": 1,
+  "repository": "antgroup/vsag",
+  "version": "X.Y.Z",
+  "tag": "vX.Y.Z",
+  "source_sha": "<40 位 commit sha>",
+  "run_id": 1234567890,
+  "run_attempt": 1,
+  "files": [
+    {"name": "vsag-vX.Y.Z-pre-cxx11-abi.tar.gz", "kind": "cxx-archive",
+     "size": 96234051, "sha256": "<64 位小写十六进制>"},
+    ...
+  ]
+}
+```
+
+运行摘要中会展示该清单表格、每个校验任务的结果表格、产物 ID 以及恢复截止时间。
+
+该任务上传 `release-bundle-vX.Y.Z` 与 `release-reports-vX.Y.Z`，两者均自上传时起保留 30 天：
+前者包含 `files/` 目录，其中恰好是这六个文件加上 `release-manifest.json`；后者包含全部校验
+报告与清单（包括 Linux wheel 安装测试报告与已安装客户端工具链报告），每个来源产物一个目录。恢复
+截止时间取两个产物实际 `expires_at` 中较早的一个；
+如果仓库的产物保留期限会让它短于 29 天，该任务会直接失败。发布与恢复都必须在该截止时间之前
+使用这个 bundle；一旦过期，需要重新发起一次发布运行。
+
+任何人都可以针对已下载的 bundle 用清单重新校验，校验会要求文件集合恰好为这六个，并核对每个
+文件的大小与 SHA-256：
+
+```bash
+python3 scripts/release/make_release_manifest.py verify --manifest release-manifest.json --files-dir files [--version X.Y.Z --tag vX.Y.Z --source-sha <sha>]
+```
+
+`build-and-release` 现在会等待 `release-manifest`，因此只有在封存的 bundle 创建并重新校验通过后才会发布。
 
 ### Datacell 编译并行度
 

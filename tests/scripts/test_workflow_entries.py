@@ -690,7 +690,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(re.findall(r'--(role|version|sha)\b', validate['run']),
                          ['role', 'role', 'version', 'sha'])
 
-        for name in ('build-and-release', 'cxx-archives', 'cxx-archive-verify',
+        for name in ('build-and-release', 'release-manifest', 'cxx-archives', 'cxx-archive-verify',
                      'toolchain-installed-client', 'toolchain-source-baseline'):
             body = job('release.yml', name)
             self.assertIn('candidate', re.findall(r'^      - (\S+)$', body, re.M), name)
@@ -708,7 +708,7 @@ class EntryTests(unittest.TestCase):
         for removed in ('inputs.tag_name', 'inputs.branch', 'inputs.prerelease', 'resolve-source'):
             self.assertNotIn(removed, text)
 
-    def test_release_candidate_requires_matching_release_tooling(self):
+    def test_release_candidate_gate_requires_the_marker_and_entry_points(self):
         import yaml
         text = (ROOT / '.github/workflows/release.yml').read_text()
         workflow = yaml.safe_load(text)
@@ -716,15 +716,25 @@ class EntryTests(unittest.TestCase):
         names = [step.get('name') for step in pins['steps']]
         validate_index = next(index for index, step in enumerate(pins['steps'])
                               if step.get('id') == 'candidate')
-        gate_index = names.index('Require release tooling in the candidate')
+        gate_index = names.index('Require release entry points in the candidate')
         self.assertGreater(gate_index, validate_index)
+
+        checkout = next(step for step in pins['steps']
+                        if str(step.get('uses', '')).startswith('actions/checkout'))
+        self.assertEqual(checkout['with']['ref'], '${{ github.workflow_sha }}')
+        self.assertIn('git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main',
+                      [step.get('run', '') for step in pins['steps']])
+
         gate = pins['steps'][gate_index]
-        self.assertEqual(gate['env'], {'SOURCE_SHA': '${{ steps.candidate.outputs.sha }}',
-                                       'WORKFLOW_SHA': '${{ github.workflow_sha }}'})
-        self.assertIn('git diff --name-status "$WORKFLOW_SHA^{commit}" "$SOURCE_SHA^{commit}" '
-                      '-- scripts/release', gate['run'])
-        self.assertIn('if [ -n "$stale" ]', gate['run'])
+        self.assertEqual(gate['env'], {'SOURCE_SHA': '${{ steps.candidate.outputs.sha }}'})
+        self.assertIn('kVersionMarker[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;', gate['run'])
+        self.assertIn('git show "$SOURCE_SHA:src/vsag.cpp" | grep -qxF -- "$marker"', gate['run'])
+        self.assertIn('git cat-file -e "$SOURCE_SHA:$path"', gate['run'])
+        self.assertIn('::error::', gate['run'])
         self.assertIn('exit 1', gate['run'])
+        # The candidate no longer has to mirror scripts/release: verifiers run from the workflow
+        # commit, so the old whole-directory diff gate must be gone.
+        self.assertNotIn('git diff --name-status', gate['run'])
 
 
 if __name__ == '__main__':
