@@ -81,7 +81,10 @@ The `readability-identifier-naming` check enforces these names:
 
 `make lint` also runs `scripts/linters/check-struct-names.py`. It checks named struct definitions
 across tracked project C/C++ files, including files outside the normal clang-tidy source scope.
-Therefore, all new named structs must use `CamelCase`.
+Therefore, all new named structs must use `CamelCase` (except the explicitly allowlisted public C
+ABI opaque handles). For the rationale behind this boundary across C ABI, C++ implementation, and
+pure C test files, see the
+[FAQ](../resources/faq.md#why-do-c-abi-structs-use-lower_case-while-internal-c-and-test-structs-use-camelcase).
 
 For entities without an explicit project rule, follow the Google C++ style and the convention in
 the surrounding code.

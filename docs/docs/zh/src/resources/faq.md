@@ -330,3 +330,42 @@ HGraph 可以在图遍历过程中基于这段字节做过滤。
 相关页面：[带过滤的搜索](../advanced/filtered_search.md)、
 [属性过滤](../advanced/attribute_filter.md)、
 [Extra Info（附加信息）](../advanced/extra_info.md)。
+
+## 为什么公开 C ABI 结构体使用小写，而内部 C++ 和测试代码中的结构体要求 `CamelCase`？
+
+VSAG 在不同代码层次上刻意采用了分层命名策略，核心目标是在**对外保持地道 C/FFI 习惯**与**对内保持统一、低维护成本的代码风格**之间取得平衡。
+
+1. **公开 C ABI 的不透明句柄使用小写 `lower_case`（`vsag_*`）**
+
+   在 `include/vsag/vsag_c_api.h` 中，公开 C ABI 暴露的不透明句柄（opaque handle）统一采用带库前缀的小写形式，例如 `struct vsag_index`（`vsag_index_t`）、`struct vsag_dataset`（`vsag_dataset_t`）、`struct vsag_error`（`vsag_error_t`）。
+
+   原因：
+   - C ABI 面向纯 C 宿主和跨语言 FFI 绑定（Python、Go、Rust、Java、Node.js），而不是 C++ 调用方。
+   - 带库前缀的小写 `snake_case`（`<lib>_<type>` / `<lib>_<type>_t`）是 C 生态最常见、最自然的约定，也被 RocksDB、DuckDB、SQLite、libuv、libgit2 等主流引擎的 C API 广泛采用。
+   - 如果为了迎合 C++ 规则把公开句柄改成 `CamelCase`，既违背 C 生态习惯，也会影响 ABI 与源码层面的稳定性。因此 VSAG 仅在 `.clang-tidy`（`StructIgnoredRegexp`）和 `scripts/linters/check-struct-names.py` 中对这一组有限的公开句柄做了精确白名单豁免。
+
+2. **内部 C++ 结构体一律使用 `CamelCase`（包括 C ABI 的实现文件内部）**
+
+   即使是在 `src/vsag_c_api.cpp` 和 `src/vsag_c_api_internal.h` 中，除了上述公开句柄的定义外，所有内部辅助结构体（例如 `DatasetView`、`EngineState`、`LogSink`）都必须使用 `CamelCase`。
+
+   原因：
+   - VSAG 是以 C++ 为主的代码库，整体遵循 Google C++ 命名风格：类型名（`class`、`struct`、类型模板参数）用 `CamelCase`，变量和自由函数用 `lower_case`。
+   - 让类型名在视觉上与变量名、函数名清晰区分，有助于阅读复杂的模板、RAII 封装和距离计算代码。
+   - 将小写白名单严格收敛在“公开声明的 C ABI 句柄”上，可以防止 C 风格内部结构体蔓延到 C++ 实现中，避免代码库分裂成两套风格。
+
+3. **纯 `.c` 测试与客户端文件目前也统一使用 `CamelCase` 结构体**
+
+   像 `tests/c_client/vsag_c_client.c` 这样的纯 C 客户端测试同样在 `scripts/linters/check-struct-names.py` 的检查范围内，因此其中的局部结构体也使用 `CamelCase`（例如 `struct MemoryStorage`）。
+
+   原因：
+   - 在 C/C++ 混合仓库里，对 `.c` 文件通常有两种工程取舍：
+     - **按语言分治**：把 `.c` 文件排除在 C++ 命名检查之外，允许 `.c` 代码使用 C 惯用的 `snake_case` 结构体。当仓库维护了较大规模的独立 C 代码或大量 C 示例时，这种方式更友好。
+     - **全仓统一规则 + 最小白名单**：对所有被跟踪的 C/C++ 文件统一执行 `CamelCase`，仅对公开 C ABI 句柄做白名单豁免。
+   - VSAG 目前 99% 以上是 C++ 代码，`.c` 文件极少（主要是 C ABI 冒烟测试和构建探针）。采用全仓单一规则能够让 lint 工具保持简单、避免按后缀豁免带来的规则裂口，同时 `struct MemoryStorage` 在标准 C11 中也是完全合法的写法。如果未来 VSAG 扩展出大规模的独立 C SDK 或大量纯 C 示例，再把 `.c` 文件单独拆分规则会是更自然的演进方向。
+
+给贡献者的实践准则：
+
+- 在 `include/vsag/vsag_c_api.h` 中新增**公开 C ABI 不透明句柄**：使用 `vsag_<name>` / `vsag_<name>_t`，并同步更新 `scripts/linters/check-struct-names.py` 中的 `C_ABI_TAGS` 与 `.clang-tidy` 中的 `StructIgnoredRegexp`（由 `tests/scripts/check_struct_names_test.py` 校验两者一致）。
+- 新增**其他任何具名 `struct`**（无论是 C++ 核心代码、C ABI 内部辅助结构，还是 C 客户端测试）：统一使用 `CamelCase`。
+
+相关页面：[C++ 编码指南](../development/coding_style.md)、[C API](../guide/c_api.md)。
