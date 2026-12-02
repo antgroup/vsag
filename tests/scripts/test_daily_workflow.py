@@ -167,7 +167,7 @@ class DailyWorkflowTests(unittest.TestCase):
             self.assertIn("id: window", body, name)
             self.assertIn("timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}", body, name)
         build = job_text(WORKFLOW, "daily_build_asan_x86")
-        self.assertLess(build.index("Load Cache"), build.index("Check build/lint execution window"))
+        self.assertLess(build.index("Restore compiler cache"), build.index("Check build/lint execution window"))
 
     def test_nightly_schedule_and_display_name(self):
         text = WORKFLOW.read_text()

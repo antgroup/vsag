@@ -462,6 +462,8 @@ class EntryTests(unittest.TestCase):
         for source, lane in (
             (job('nightly-ci.yml', 'daily_build_asan_aarch64'), 'arm64-asan'),
             (job('nightly-ci.yml', 'daily_build_tsan'), 'x86-tsan-nightly'),
+            (job('nightly-ci.yml', 'daily_build_asan_x86'), 'x86-asan-openblas-source'),
+            ((ROOT / prefix / 'asan-build-and-test-build-asan-x86/action.yml').read_text(), 'x86-asan-mkl'),
             ((ROOT / prefix / 'tsan-build-and-test-build-tsan/action.yml').read_text(), 'x86-tsan-system'),
             ((ROOT / prefix / 'asan-with-simd-option-build-asan-simd/action.yml').read_text(), 'x86-asan-simd-'),
         ):
@@ -469,7 +471,7 @@ class EntryTests(unittest.TestCase):
             self.assertEqual(source.count('uses: actions/cache/save@v5'), 1)
             save = re.search(r'- name: Save weekly compiler cache\n +if: (.+)', source)[1]
             save = save.replace('success()', "steps.build.outcome == 'success'")
-            nightly = lane in ('arm64-asan', 'x86-tsan-nightly')
+            nightly = lane in ('arm64-asan', 'x86-tsan-nightly', 'x86-asan-mkl', 'x86-asan-openblas-source')
             workflow = 'nightly-ci.yml' if nightly else 'main-ci.yml'
             trusted = {'github.event_name': 'schedule' if nightly else 'push',
                        'github.event.schedule': '1 9 * * *',
@@ -479,6 +481,7 @@ class EntryTests(unittest.TestCase):
             for key, value in (
                 ('github.event_name', 'workflow_dispatch'),
                 ('github.event_name', 'pull_request'),
+                ('github.event_name', 'push' if nightly else 'schedule'),
                 ('github.workflow_ref', trusted['github.workflow_ref'].replace('refs/heads/main', 'refs/heads/1.1')),
                 ('github.workflow_ref', trusted['github.workflow_ref'].replace('antgroup/', 'fork/')),
                 ('steps.compiler-cache.outputs.hit', 'true'),
@@ -488,26 +491,15 @@ class EntryTests(unittest.TestCase):
             if nightly:
                 self.assertFalse(expression(save, {**trusted, 'github.event.schedule': '23 3 * * 1'}))
 
-    def test_nightly_openblas_uses_its_own_cache_and_only_canonical_schedule_can_save(self):
-        body = job('nightly-ci.yml', 'daily_build_asan_x86')
-        cache = body.split('- name: Load Cache\n', 1)[1].split('- name:', 1)[0]
-        key = re.search(r'(?m)^          key: (.+)$', cache)[1]
-        self.assertTrue(key.startswith('build-x86-asan-openblas-source-'), key)
-        self.assertIn("hashFiles('./CMakeLists.txt')", key)
-        self.assertIn("hashFiles('./.circleci/fresh_ci_cache.commit')", key)
-        self.assertNotIn('restore-keys:', cache)
-        save = re.search(r'(?m)^          save: (.+)$', cache)[1]
-        for event, repository, ref, expected in (
-                ('schedule', 'antgroup/vsag', 'refs/heads/main', True),
-                ('workflow_dispatch', 'antgroup/vsag', 'refs/heads/main', False),
-                ('pull_request', 'antgroup/vsag', 'refs/heads/main', False),
-                ('push', 'antgroup/vsag', 'refs/heads/main', False),
-                ('schedule', 'contributor/vsag', 'refs/heads/main', False),
-                ('schedule', 'antgroup/vsag', 'refs/heads/1.2', False),
-                ('schedule', 'antgroup/vsag', 'refs/tags/main', False)):
-            with self.subTest(event=event, repository=repository, ref=ref):
-                values = {'github.event_name': event, 'github.repository': repository, 'github.ref': ref}
-                self.assertIs(expression(save, values), expected)
+    def test_x86_asan_weekly_caches_are_retained_after_both_publishers(self):
+        nightly_mkl = job('nightly-ci.yml', 'full-platform-build-asan-x86')
+        branch_mkl = job('main-ci.yml', 'platforms-build-asan-x86')
+        for caller in (nightly_mkl, branch_mkl):
+            self.assertIn('uses: ./.github/actions/asan-build-and-test-build-asan-x86', caller)
+        pruner = job('nightly-ci.yml', 'prune-compiler-caches')
+        needs = re.search(r'(?m)^    needs: \[(.+)\]$', pruner)[1].split(', ')
+        self.assertIn('daily_build_asan_x86', needs)
+        self.assertIn('full-platform-build-asan-x86', needs)
 
     def test_nightly_manual_and_reusable_profiles_keep_their_scope(self):
         text = (ROOT / '.github/workflows/nightly-ci.yml').read_text()

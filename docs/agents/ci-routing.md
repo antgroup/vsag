@@ -503,9 +503,11 @@ by itself remove historical entries from the Actions sidebar.
 
 ### Linux hosted compiler cache generations
 
-Branch CI and Nightly share the AArch64 ASan compiler cache. The scheduled
-upstream Nightly regression publishes ARM ASan and Nightly TSan. Upstream
-`main` pushes publish the system-OpenBLAS TSan and Branch SIMD caches.
+Branch CI and Nightly share the AArch64 ASan and x86 ASan MKL compiler caches.
+The scheduled upstream Nightly regression publishes ARM ASan, Nightly TSan,
+x86 ASan MKL, and x86 ASan with bundled OpenBLAS. MKL and bundled OpenBLAS
+use separate lanes. Upstream `main` pushes publish the system-OpenBLAS TSan
+and Branch SIMD caches.
 PRs, manual runs, and forks only restore these caches. Nightly TSan and Branch
 TSan use different build environments. The three Branch SIMD flags have separate
 keys. Nightly SIMD continues to use a per-job cache.

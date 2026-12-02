@@ -22,6 +22,22 @@ test('restricts deletion to canonical managed keys and keeps two per lane', () =
   assert.equal(retainedBytes, 20);
 });
 
+test('keeps two independent generations of each x86 ASan cache', () => {
+  const items = [
+    entry(1, 'x86-asan-mkl', 4, main, '47'),
+    entry(2, 'x86-asan-openblas-source', 4, main, '48'),
+    entry(3, 'x86-asan-mkl', 4, main, '48'),
+    entry(4, 'x86-asan-mkl', 4),
+    entry(5, 'x86-asan-openblas-source', 4),
+    { ...entry(6, 'x86-asan-openblas-source', 4), key: 'ccache-build-x86-asan-openblas-source-legacy' },
+    entry(7, 'x86-asan-generic', 4),
+  ];
+  const { kept, removed, retainedBytes } = retentionPlan(items);
+  assert.deepEqual(removed.map(x => x.id), [1]);
+  assert.deepEqual(kept.map(x => x.id), [5, 4, 3, 2]);
+  assert.equal(retainedBytes, 16);
+});
+
 test('drops rollback generations before the latest snapshot of any lane', () => {
   const items = [entry(1, 'x86-tsan-system', 3), entry(2, 'arm64-asan', 4), entry(3, 'arm64-asan', 5)];
   assert.deepEqual(retentionPlan(items, 8).kept.map(x => x.id), [3, 1]);
