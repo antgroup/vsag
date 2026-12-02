@@ -298,9 +298,9 @@ class ReleaseCArchiveWorkflowTests(unittest.TestCase):
         cls.workflow = yaml.safe_load(cls.text)
         cls.jobs = cls.workflow['jobs']
 
-    def test_jobs_exist_between_build_and_release_and_toolchain_client(self):
+    def test_jobs_exist_between_publish_and_toolchain_client(self):
         order = list(self.jobs)
-        self.assertLess(order.index('build-and-release'), order.index('c-archive'))
+        self.assertLess(order.index('publish'), order.index('c-archive'))
         self.assertLess(order.index('c-archive'), order.index('c-archive-verify'))
         self.assertLess(order.index('c-archive-verify'), order.index('toolchain-installed-client'))
 
@@ -360,11 +360,15 @@ class ReleaseCArchiveWorkflowTests(unittest.TestCase):
                       if step.get('with', {}).get('name') == 'release-c-archive-report')
         self.assertEqual(report['if'], 'always()')
 
-    def test_build_and_release_waits_for_the_c_archive_verifier(self):
-        self.assertIn('c-archive-verify', self.jobs['build-and-release']['needs'])
-        # The C archive is published later (#3540/#3541), never as part of build-and-release.
-        publish = self.jobs['build-and-release']['steps']
-        self.assertFalse(any('vsag-c-' in step.get('run', '') for step in publish))
+    def test_publish_ships_the_sealed_c_archive_without_rebuilding_it(self):
+        # The C archive is one of the six files sealed into the bundle: its verifier gates the seal
+        # and the seal gates publication, so publish only hands out the verified files.
+        self.assertIn('c-archive-verify', self.jobs['release-manifest']['needs'])
+        self.assertIn('release-manifest', self.jobs['publish']['needs'])
+        runs = [step.get('run', '') for step in self.jobs['publish']['steps']]
+        self.assertFalse(any('vsag-c-' in run for run in runs))
+        self.assertFalse(any('dist_c.sh' in run or 'package_c_archive.sh' in run
+                             for run in runs))
 
 
 if __name__ == '__main__':

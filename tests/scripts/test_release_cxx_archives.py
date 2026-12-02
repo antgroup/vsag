@@ -385,57 +385,75 @@ class ReleaseWorkflowTest(unittest.TestCase):
                           'if-no-files-found': 'error'})
 
     def test_publication_only_reuploads_the_validated_archives(self):
-        job = self.jobs['build-and-release']
-        # Publication waits for the source-build gate and for every archive verifier.
+        job = self.jobs['publish']
+        # Publication consumes the sealed bundle, which waits for the source-build gate and for
+        # every archive verifier; publish itself never rebuilds or repackages an archive.
+        self.assertIn('release-manifest', job['needs'])
+        seal = self.jobs['release-manifest']
         self.assertLessEqual({'candidate', 'toolchain-installed-client',
                               'toolchain-source-baseline', 'c-archive-verify',
-                              'cxx-archive-verify'}, set(job['needs']))
-        runs = self.run_commands('build-and-release')
+                              'cxx-archive-verify'}, set(seal['needs']))
+        runs = self.run_commands('publish')
         self.assertNotIn('dist.sh', runs)
         self.assertNotIn('install -m 0644', runs)
-        self.assertIn('sha256sum --check --strict SHA256SUMS', runs)
-        self.assertIn("vsag-$TAG_NAME-pre-cxx11-abi.tar.gz", runs)
-        self.assertIn("vsag-$TAG_NAME-cxx11-abi.tar.gz", runs)
+        self.assertIn('make_release_manifest.py verify', runs)
+        self.assertIn('publish_github.py stage', runs)
+        self.assertIn('publish_github.py publish', runs)
 
         steps = job['steps']
         download = next(step for step in steps
                         if step.get('uses', '').startswith('actions/download-artifact'))
-        self.assertEqual(download['with']['name'], 'release-cxx-archives')
+        self.assertEqual(download['with']['artifact-ids'], '${{ env.BUNDLE_ARTIFACT_ID }}')
+        self.assertEqual(download['with']['path'], '${{ env.PUBLISH_DIR }}/bundle')
 
         publish = next(step for step in steps
-                       if step.get('uses', '').startswith('softprops/action-gh-release'))
-        self.assertEqual(publish['with']['files'], 'dist/*.tar.gz')
-        self.assertIs(publish['with']['fail_on_unmatched_files'], True)
+                       if 'publish_github.py publish' in step.get('run', ''))
+        self.assertIn('--allow-public "$allow_public"', publish['run'])
 
     def test_publication_requires_the_digests_recorded_by_the_verification_jobs(self):
-        steps = self.jobs['build-and-release']['steps']
+        steps = self.jobs['release-manifest']['steps']
         names = [step.get('name') for step in steps]
-        sums_index = names.index('Verify archives are exactly the validated build')
         download_index = names.index('Download verified archive digests')
         assert_index = names.index('Assert archives match every verification digest')
-        publish_index = names.index('Create GitHub Release and Upload Assets')
-        self.assertLess(sums_index, download_index)
+        c_assert_index = names.index('Assert the C archive matches its verification digest')
+        seal_index = names.index('Seal the six verified files into a manifest')
+        upload_index = names.index('Upload the sealed release bundle')
         self.assertLess(download_index, assert_index)
-        self.assertLess(assert_index, publish_index)
+        self.assertLess(assert_index, seal_index)
+        self.assertLess(c_assert_index, seal_index)
+        # The digest assertions run before the bundle is sealed and uploaded, and publish only
+        # downloads that bundle, so an archive never reaches publication unverified.
+        self.assertLess(seal_index, upload_index)
 
         download = steps[download_index]
         self.assertTrue(download['uses'].startswith('actions/download-artifact'))
         self.assertEqual(download['with'], {'pattern': 'release-cxx-verified-*',
                                             'merge-multiple': True,
-                                            'path': 'verified'})
+                                            'path': '${{ runner.temp }}/seal/download/'
+                                                    'release-cxx-verified'})
 
         assertion = steps[assert_index]
-        self.assertEqual(assertion['run'],
-                         'bash "$RUNNER_TEMP/release-tooling/scripts/release/'
-                         'check_verified_digests.sh" verified dist "$TAG_NAME"')
+        self.assertIn('check_verified_digests.sh', assertion['run'])
+        self.assertIn('release-cxx-verified', assertion['run'])
+        self.assertIn('release-cxx-archives', assertion['run'])
         self.assertEqual(assertion['env']['TAG_NAME'], '${{ needs.candidate.outputs.tag }}')
+
+        publish = self.jobs['publish']
+        self.assertIn('release-manifest', publish['needs'])
+        self.assertIn('needs.release-manifest.outputs.bundle-artifact-id',
+                      publish['env']['BUNDLE_ARTIFACT_ID'])
 
     def test_release_jobs_share_the_candidate_condition(self):
         expected = self.jobs['candidate']['if']
-        for name in ('cxx-archives', 'cxx-archive-verify', 'toolchain-installed-client',
-                     'build-and-release'):
+        for name in ('cxx-archives', 'cxx-archive-verify', 'toolchain-installed-client'):
             with self.subTest(job=name):
                 self.assertEqual(self.jobs[name]['if'], expected)
+        # publish can also resume an earlier run, so it accepts either sealed bundle instead of
+        # the plain candidate condition.
+        publish_if = self.jobs['publish']['if']
+        self.assertNotEqual(publish_if, expected)
+        self.assertIn("needs.release-manifest.result == 'success'", publish_if)
+        self.assertIn("needs.recover-locate.result == 'success'", publish_if)
 
     def test_source_build_gate_and_archive_gate_both_block_publication(self):
         job = self.jobs['toolchain-installed-client']
@@ -461,7 +479,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertLess(self.text.index('\n  cxx-archives:\n'),
                         self.text.index('\n  cxx-archive-verify:\n'))
         for name in ('toolchain-installed-client', 'cxx-archive-verify'):
-            self.assertIn(name, self.jobs['build-and-release']['needs'])
+            self.assertIn(name, self.jobs['release-manifest']['needs'])
 
 
 class VerifiedDigestCheckTest(unittest.TestCase):

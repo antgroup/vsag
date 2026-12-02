@@ -29,7 +29,10 @@ WORKFLOW_SIDE = {
     'scripts/release/check_cxx_archive.sh',
     'scripts/release/check_c_archive.sh',
     'scripts/release/make_release_manifest.py',
+    'scripts/release/publish_github.py',
+    'scripts/release/publish_index.py',
     'scripts/release/release_candidate.py',
+    'scripts/release/smoke_pyvsag.py',
     'scripts/ci/verify_compatibility_cache.py',
 }
 TOKEN = re.compile(r'(?<![\w.-])(\./(?:scripts|tests)/[\w./-]+|(?:scripts|tests)/[\w./-]+)')
@@ -155,11 +158,13 @@ class ReleaseSealTests(unittest.TestCase):
 
     def test_seal_job_blocks_publication_and_records_the_recovery_window(self):
         seal = self.jobs['release-manifest']
-        publish = self.jobs['build-and-release']
+        publish = self.jobs['publish']
         self.assertIn('release-manifest', publish['needs'])
-        self.assertLessEqual(set(publish['needs']) - {'release-manifest'}, set(seal['needs']))
+        # Publication reads nothing but the sealed bundle and the recovery locator.
+        self.assertLessEqual(set(publish['needs']) - {'release-manifest', 'recover-locate'},
+                             set(seal['needs']))
         self.assertNotIn('release-manifest', seal['needs'])
-        self.assertEqual(seal['if'], publish['if'])
+        self.assertIn("needs.release-manifest.result == 'success'", publish['if'])
         self.assertEqual(seal['permissions'], {'contents': 'read', 'actions': 'read'})
         checkout = next(step for step in seal['steps']
                         if str(step.get('uses', '')).startswith('actions/checkout'))
@@ -168,13 +173,19 @@ class ReleaseSealTests(unittest.TestCase):
 
         uploads = {step.get('id'): step for step in seal['steps']
                    if str(step.get('uses', '')).startswith('actions/upload-artifact')}
-        self.assertEqual(set(uploads), {'bundle', 'reports'})
+        self.assertEqual(set(uploads), {'bundle', 'reports', 'intent'})
         for step in uploads.values():
             self.assertEqual(step['with']['retention-days'], 30)
             self.assertEqual(step['with']['if-no-files-found'], 'error')
         self.assertEqual(uploads['bundle']['with']['compression-level'], 0)
         self.assertTrue(uploads['bundle']['with']['path'].endswith('/seal/bundle'))
         self.assertTrue(uploads['reports']['with']['path'].endswith('/seal/reports'))
+        # The publication intent travels with the bundle, so a sealed run always has one.
+        self.assertEqual(uploads['intent']['with']['name'],
+                         'release-publish-intent-${{ needs.candidate.outputs.tag }}')
+        self.assertTrue(uploads['intent']['with']['path'].endswith('/publish-intent'))
+        self.assertEqual(seal['outputs']['intent-artifact-id'],
+                         '${{ steps.intent.outputs.artifact-id }}')
 
         downloads = [step['with'] for step in seal['steps']
                      if str(step.get('uses', '')).startswith('actions/download-artifact')
@@ -216,6 +227,7 @@ class ReleaseSealTests(unittest.TestCase):
             self.step('release-compatibility', 'Upload compatibility evidence'),
             seal['bundle'],
             seal['reports'],
+            seal['intent'],
             self.step('c-archive-verify', 'Upload verified C archive digest'),
         ]
         for step in uploads:

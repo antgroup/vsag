@@ -690,7 +690,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(re.findall(r'--(role|version|sha)\b', validate['run']),
                          ['role', 'role', 'version', 'sha'])
 
-        for name in ('build-and-release', 'release-manifest', 'cxx-archives', 'cxx-archive-verify',
+        for name in ('release-manifest', 'cxx-archives', 'cxx-archive-verify',
                      'toolchain-installed-client', 'toolchain-source-baseline'):
             body = job('release.yml', name)
             self.assertIn('candidate', re.findall(r'^      - (\S+)$', body, re.M), name)
@@ -700,11 +700,30 @@ class EntryTests(unittest.TestCase):
             for forbidden in ('always()', 'failure()', 'cancelled()'):
                 self.assertNotIn(forbidden, job_if, name)
 
-        release = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'release'}
+        # publish keeps the pinned candidate for its tag fallback, but it evaluates the sealed
+        # bundle of either the release or the recovery path, so it uses always() explicitly.
+        publish = job('release.yml', 'publish')
+        self.assertIn('candidate', re.findall(r'^      - (\S+)$', publish, re.M))
+        self.assertIn('needs.candidate.outputs.sha', publish)
+        self.assertNotIn('github.sha', publish)
+        self.assertIn("needs.release-manifest.result == 'success'", publish)
+        self.assertIn("needs.recover-locate.result == 'success'", publish)
+
+        release = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'release',
+                   'needs.release-manifest.result': 'success',
+                   'needs.recover-locate.result': 'skipped'}
+        recover = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'recover',
+                   'needs.release-manifest.result': 'skipped',
+                   'needs.recover-locate.result': 'success'}
         self.assertTrue(condition('release.yml', 'candidate', release))
-        self.assertTrue(condition('release.yml', 'build-and-release', release))
-        self.assertFalse(condition('release.yml', 'build-and-release',
+        self.assertTrue(condition('release.yml', 'publish', release))
+        self.assertTrue(condition('release.yml', 'publish', recover))
+        self.assertFalse(condition('release.yml', 'publish',
                                    dict(release, **{'inputs.operation': 'wheels'})))
+        self.assertFalse(condition('release.yml', 'publish',
+                                   dict(release, **{'needs.release-manifest.result': 'failure'})))
+        self.assertFalse(condition('release.yml', 'publish',
+                                   dict(recover, **{'needs.recover-locate.result': 'failure'})))
         for removed in ('inputs.tag_name', 'inputs.branch', 'inputs.prerelease', 'resolve-source'):
             self.assertNotIn(removed, text)
 

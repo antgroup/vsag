@@ -18,8 +18,13 @@ on:
         default: release
         options:
           - release
+          - recover
           - wheels
           - index
+      original_run_id:
+        description: Original release run ID to resume (operation=recover only)
+        required: false
+        type: string
       arch:
         description: Architecture to build (x86_64 or aarch64). If empty, builds all.
         required: false
@@ -339,7 +344,7 @@ jobs:
         # GCC 13 at -O3 reports a pre-existing false-positive -Wnonnull error in an unrelated
         # unit-test translation unit (src/io/user_defined_io/user_defined_io_test.cpp), so the
         # test build keeps warnings visible but does not fail on them. The published artifact
-        # build (build-and-release) keeps -Werror enabled.
+        # build (cxx-archives, which feeds the sealed bundle) keeps -Werror enabled.
         env:
           CMAKE_GENERATOR: Ninja
           EXTRA_DEFINED: -DUSE_SYSTEM_OPENBLAS=ON -DENABLE_WERROR=OFF
@@ -423,6 +428,7 @@ jobs:
     outputs:
       bundle-artifact-id: ${{ steps.bundle.outputs.artifact-id }}
       reports-artifact-id: ${{ steps.reports.outputs.artifact-id }}
+      intent-artifact-id: ${{ steps.intent.outputs.artifact-id }}
       recovery-deadline: ${{ steps.deadline.outputs.recovery-deadline }}
     steps:
       - name: Checkout workflow revision
@@ -678,6 +684,53 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+      # The package index is chosen when the run is sealed, so the approval gate and any recovery
+      # publish to the same index even if VSAG_RELEASE_PYPI changes afterwards.
+      - name: Resolve the package index
+        id: index
+        env:
+          INDEX_VAR: ${{ vars.VSAG_RELEASE_PYPI }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_index.py resolve \
+            --index-var "$INDEX_VAR" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Record the publication intent
+        env:
+          TAG: ${{ needs.candidate.outputs.tag }}
+          INDEX: ${{ steps.index.outputs.index }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path(os.environ['RUNNER_TEMP']) / 'publish-intent'
+          directory.mkdir(parents=True, exist_ok=True)
+          intent = {
+              'tag': os.environ['TAG'],
+              'index': os.environ['INDEX'],
+              'run_id': int(os.environ['RUN_ID']),
+          }
+          (directory / 'publish-intent.json').write_text(
+              json.dumps(intent, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+          PY
+
+      - name: Upload the publication intent
+        id: intent
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-publish-intent-${{ needs.candidate.outputs.tag }}
+          path: ${{ runner.temp }}/publish-intent
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
       - name: Record the recovery deadline
         id: deadline
         env:
@@ -721,138 +774,280 @@ jobs:
           echo "bundle-artifact-id=$BUNDLE_ARTIFACT_ID" >> "$GITHUB_OUTPUT"
           echo "reports-artifact-id=$REPORTS_ARTIFACT_ID" >> "$GITHUB_OUTPUT"
           echo "recovery-deadline=$deadline" >> "$GITHUB_OUTPUT"
-  build-and-release:
-    name: Build, Test, and Publish Release
-    needs:
-      - candidate
-      - toolchain-installed-client
-      - toolchain-source-baseline
-      - c-archive-verify
-      - release-compatibility
-      - release-hgraph-concurrency
-      - cxx-archive-verify
-      - release-wheels-test-linux
-      - release-wheel-test-macos
-      - release-manifest
+  # Recovery reuses the sealed bundle and the publication intent that the seal job recorded for an
+  # earlier run instead of rebuilding anything, so a failed publication can be resumed without a new
+  # release candidate. The intent pins the package index, so a run without one is rejected.
+  recover-locate:
+    name: Locate the original release run
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'recover' }}
     runs-on: ubuntu-24.04
-
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      bundle-artifact-id: ${{ steps.locate.outputs.bundle-artifact-id }}
+      run-id: ${{ steps.locate.outputs.run-id }}
+      tag: ${{ steps.locate.outputs.tag }}
+      intent-artifact-id: ${{ steps.locate.outputs.intent-artifact-id }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.candidate.outputs.sha }}
-          fetch-depth: 0
-
-      - name: Extract release tooling from the workflow commit
-        env:
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: |
-          set -euo pipefail
-          # Full clones usually have the commit already; only fetch it when missing so the
-          # candidate history is never turned into a shallow graft.
-          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
-          fi
-          mkdir -p "$RUNNER_TEMP/release-tooling"
-          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
-            | tar -x -C "$RUNNER_TEMP/release-tooling"
-
-      - name: Validate release target
+      - name: Check initiator role
+        id: role
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.candidate.outputs.tag }}
-          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
           set -euo pipefail
 
-          case "$TAG_NAME" in
-            v*) ;;
-            *)
-              echo "Release tag must start with 'v' because release assets are named from v* tags."
-              exit 1
-              ;;
-          esac
-
-          if ! git check-ref-format --allow-onelevel "$TAG_NAME"; then
-            echo "Release tag '$TAG_NAME' is not a valid Git tag name."
+          if ! actor_role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq .role_name)"; then
+            echo "::error::Failed to read the repository role of '$ACTOR'."
+            exit 1
+          fi
+          if ! triggering_role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$TRIGGERING_ACTOR/permission" --jq .role_name)"; then
+            echo "::error::Failed to read the repository role of '$TRIGGERING_ACTOR'."
             exit 1
           fi
 
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG_NAME" >/dev/null 2>&1; then
-            echo "Tag '$TAG_NAME' already exists on origin. Refusing to overwrite an existing release tag."
-            exit 1
-          fi
+          echo "actor_role=$actor_role" >> "$GITHUB_OUTPUT"
+          echo "triggering_actor_role=$triggering_role" >> "$GITHUB_OUTPUT"
 
-          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "GitHub Release '$TAG_NAME' already exists. Refusing to overwrite existing release assets."
-            exit 1
-          fi
-
-          release_sha="$(git rev-parse HEAD)"
-          if [ "$release_sha" != "$PINNED_SHA" ]; then
-            echo "::error::Checked out commit '$release_sha' does not match the pinned release SHA '$PINNED_SHA'."
-            exit 1
-          fi
-
-      - name: Download verified release C++ archives
-        uses: actions/download-artifact@v7
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
         with:
-          name: release-cxx-archives
-          path: dist
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
 
-      - name: Verify archives are exactly the validated build
+      - name: Validate the original release run
+        id: locate
         env:
-          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_RUN_ID: ${{ inputs.original_run_id }}
+          ACTOR_ROLE: ${{ steps.role.outputs.actor_role }}
+          TRIGGERING_ACTOR_ROLE: ${{ steps.role.outputs.triggering_actor_role }}
         run: |
           set -euo pipefail
 
-          sums="dist/SHA256SUMS"
-          if [ ! -f "$sums" ]; then
-            echo "::error::The C++ archive job did not record archive digests."
-            exit 1
-          fi
+          python3 scripts/release/publish_github.py locate \
+            --repository "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF" \
+            --role "$ACTOR_ROLE" \
+            --role "$TRIGGERING_ACTOR_ROLE" \
+            --run-id "$ORIGINAL_RUN_ID" \
+            --output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+  # Publication is the only job that touches the outside world: it publishes the six sealed
+  # files, uploads the wheels to the package index and only then makes the GitHub Release public.
+  # The `release` environment above it holds the required-reviewer approval, so a release only
+  # goes out once a human approves this job.
+  publish:
+    name: Publish the approved release
+    needs:
+      - candidate
+      - release-manifest
+      - recover-locate
+    # Recovery only depends on the locate gate; a release needs the complete sealed bundle.
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && ((inputs.operation == 'release' && needs.release-manifest.result == 'success') || (inputs.operation == 'recover' && needs.recover-locate.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: release
+      url: ${{ github.server_url }}/${{ github.repository }}/releases
+    concurrency:
+      group: 'release-publish-${{ github.repository }}-${{ inputs.operation == ''recover'' && needs.recover-locate.outputs.tag || needs.candidate.outputs.tag }}'
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.tag || needs.candidate.outputs.tag }}
+      BUNDLE_ARTIFACT_ID: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.bundle-artifact-id || needs.release-manifest.outputs.bundle-artifact-id }}
+      BUNDLE_RUN_ID: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.run-id || github.run_id }}
+      INTENT_ARTIFACT_ID: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.intent-artifact-id || needs.release-manifest.outputs.intent-artifact-id }}
+      PUBLISH_DIR: ${{ github.workspace }}/publish
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      tag: ${{ steps.manifest.outputs.tag }}
+      sha: ${{ steps.manifest.outputs.sha }}
+      manifest-sha256: ${{ steps.manifest.outputs.manifest-sha256 }}
+      index: ${{ steps.index.outputs.index }}
+      public: ${{ steps.release.outputs.public }}
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
 
-          expected=( "vsag-$TAG_NAME-pre-cxx11-abi.tar.gz" "vsag-$TAG_NAME-cxx11-abi.tar.gz" )
-          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
-          recorded_sorted="$(awk '{print $2}' "$sums" | sed 's/^\*//' | LC_ALL=C sort)"
-          published_sorted="$(find dist -maxdepth 1 -type f -name '*.tar.gz' -printf '%f\n' | LC_ALL=C sort)"
-          if [ "$recorded_sorted" != "$expected_sorted" ] ||
-             [ "$published_sorted" != "$expected_sorted" ]; then
-            echo "::error::Expected exactly the two validated C++ archives '${expected[*]}'; recorded '${recorded_sorted:-nothing}', published '${published_sorted:-nothing}'."
-            exit 1
-          fi
-
-          cd dist
-          sha256sum --check --strict SHA256SUMS
-
-      - name: Download verified archive digests
+      - name: Download the sealed release bundle
         uses: actions/download-artifact@v7
         with:
-          pattern: release-cxx-verified-*
+          artifact-ids: ${{ env.BUNDLE_ARTIFACT_ID }}
+          run-id: ${{ env.BUNDLE_RUN_ID }}
+          github-token: ${{ github.token }}
           merge-multiple: true
-          path: verified
+          path: ${{ env.PUBLISH_DIR }}/bundle
 
-      - name: Assert archives match every verification digest
-        env:
-          TAG_NAME: ${{ needs.candidate.outputs.tag }}
-        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/check_verified_digests.sh" verified dist "$TAG_NAME"
-
-      - name: Create GitHub Release and Upload Assets
-        uses: softprops/action-gh-release@v3
+      # Both a release and a recovery download the intent recorded when the run was sealed, so the
+      # approval gate never changes the package index the run publishes to.
+      - name: Download the publication intent
+        uses: actions/download-artifact@v7
         with:
-          tag_name: ${{ needs.candidate.outputs.tag }}
-          name: ${{ needs.candidate.outputs.tag }}
-          target_commitish: ${{ needs.candidate.outputs.sha }}
-          generate_release_notes: true
-          files: dist/*.tar.gz
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: false
+          artifact-ids: ${{ env.INTENT_ARTIFACT_ID }}
+          run-id: ${{ env.BUNDLE_RUN_ID }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ env.PUBLISH_DIR }}/intent
+
+      - name: Verify the sealed bundle
+        id: manifest
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
-  # The C archive is built and verified here, but it is not published yet: release asset
-  # publication for it is tracked in #3540/#3541.
+          OPERATION: ${{ inputs.operation }}
+          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          args=(
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json"
+            --files-dir "$PUBLISH_DIR/bundle/files"
+            --tag "$RELEASE_TAG"
+          )
+          if [ "$OPERATION" = 'release' ]; then
+            args+=(--version "$CANDIDATE_VERSION" --source-sha "$CANDIDATE_SHA")
+          fi
+          python3 scripts/release/make_release_manifest.py verify "${args[@]}"
+
+          # The bundle must belong to this repository and to the run it was downloaded from.
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path(os.environ['PUBLISH_DIR']) / 'bundle' / 'release-manifest.json'
+          manifest = json.loads(path.read_text())
+          repository = os.environ['GITHUB_REPOSITORY']
+          if manifest.get('repository') != repository:
+              raise SystemExit(
+                  "::error::The sealed manifest belongs to "
+                  f"{manifest.get('repository')!r}, not {repository}.")
+          run_id = os.environ['BUNDLE_RUN_ID']
+          if str(manifest.get('run_id')) != run_id:
+              raise SystemExit(
+                  f"::error::The sealed manifest was created by run {manifest.get('run_id')!r}, "
+                  f"not {run_id}.")
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"version={manifest['version']}\n")
+              output.write(f"tag={manifest['tag']}\n")
+              output.write(f"sha={manifest['source_sha']}\n")
+              output.write(
+                  f"manifest-sha256={hashlib.sha256(path.read_bytes()).hexdigest()}\n")
+          PY
+
+      - name: Resolve the package index
+        id: index
+        env:
+          INDEX_VAR: ${{ vars.VSAG_RELEASE_PYPI }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_index.py resolve \
+            --index-var "$INDEX_VAR" \
+            --intent "$PUBLISH_DIR/intent/publish-intent.json" \
+            --expect-tag "$RELEASE_TAG" \
+            --expect-run-id "$BUNDLE_RUN_ID" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Create the release tag at the pinned commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          SHA: ${{ steps.manifest.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_github.py tag \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --sha "$SHA"
+
+      - name: Stage the draft GitHub Release
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          SHA: ${{ steps.manifest.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_github.py stage \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --sha "$SHA" \
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json" \
+            --files-dir "$PUBLISH_DIR/bundle/files" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Plan the wheel upload
+        id: plan
+        run: |
+          set -euo pipefail
+
+          # The upload directory must stay inside the workspace: the publishing action below is a
+          # Docker action that can only mount the workspace.
+          python3 scripts/release/publish_index.py plan \
+            --index "${{ steps.index.outputs.index }}" \
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json" \
+            --files-dir "$PUBLISH_DIR/bundle/files" \
+            --upload-dir "$PUBLISH_DIR/upload" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Upload the wheels to the package index
+        if: ${{ steps.plan.outputs.pending != '0' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: publish/upload/
+          repository-url: ${{ steps.index.outputs.repository-url }}
+          skip-existing: true
+          verbose: true
+
+      - name: Verify the wheels on the package index
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_index.py verify \
+            --index "${{ steps.index.outputs.index }}" \
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json"
+
+      - name: Make the GitHub Release public
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          SHA: ${{ steps.manifest.outputs.sha }}
+          INDEX: ${{ steps.index.outputs.index }}
+        run: |
+          set -euo pipefail
+
+          # A production release backed only by TestPyPI stays a draft until #3420 switches
+          # VSAG_RELEASE_PYPI to pypi.
+          if [ "$INDEX" = 'pypi' ] || [ "$GITHUB_REPOSITORY" != 'antgroup/vsag' ]; then
+            allow_public='true'
+          else
+            allow_public='false'
+          fi
+          python3 scripts/release/publish_github.py publish \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --sha "$SHA" \
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json" \
+            --files-dir "$PUBLISH_DIR/bundle/files" \
+            --allow-public "$allow_public" \
+            --output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+  # The C archive is built and verified here and sealed into the release bundle; the publish job
+  # ships it with the C++ archives, the three wheels and their manifest.
   c-archive:
     name: Build release C archive
     needs:
@@ -1446,9 +1641,9 @@ jobs:
   # Release wheels: build the three final pyvsag wheels from the pinned release commit with the
   # shared TestPyPI build configuration, verify the expected filenames and version metadata, and
   # install-test each wheel on its target platform. The install tests are required by
-  # build-and-release, so a broken wheel blocks the GitHub Release; publishing these wheels to
-  # PyPI and GitHub Releases is a separate change (#3541). The legacy wheels-build/wheels-publish
-  # jobs above stay untouched.
+  # release-manifest, so a broken wheel blocks the sealed bundle, and the publish job (#3541) then
+  # uploads all six sealed files to the package index and GitHub Releases. The legacy
+  # wheels-build/wheels-publish jobs above stay untouched until #3420 retires them.
   release-wheels-linux:
     name: Build release wheel on Linux ${{ matrix.arch }}
     needs: candidate
@@ -1701,6 +1896,145 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
           overwrite: true
+
+  # Verification happens after publication, from the public internet: the release assets are
+  # re-downloaded and checked against the sealed manifest, and each pinned wheel is installed from
+  # the package index and smoke-tested on its target platform.
+  publish-verify:
+    name: Verify the published release on ${{ matrix.platform }}
+    needs:
+      - publish
+    # always() is required: one ancestor of publish (recover-locate, or candidate/release-manifest)
+    # is always skipped, which would otherwise make the implicit success() skip this job.
+    if: ${{ always() && needs.publish.result == 'success' && needs.publish.outputs.public == 'true' }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, runner: ubuntu-latest,
+             wheel-tag: manylinux_2_28_x86_64, full: true}
+          - {platform: linux-aarch64, runner: ubuntu-24.04-arm,
+             wheel-tag: manylinux_2_28_aarch64, full: false}
+          - {platform: macos-arm64, runner: macos-15,
+             wheel-tag: macosx_15_0_arm64, full: false}
+    env:
+      # Must match the NumPy line release-wheel-test-macos exercised the wheels with.
+      RELEASE_TEST_NUMPY: '2.*'
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Verify the public release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.publish.outputs.tag }}
+          SHA: ${{ needs.publish.outputs.sha }}
+          MANIFEST_SHA256: ${{ needs.publish.outputs.manifest-sha256 }}
+          FULL: ${{ matrix.full }}
+        run: |
+          set -euo pipefail
+
+          args=(
+            --repository "$GITHUB_REPOSITORY"
+            --tag "$TAG"
+            --sha "$SHA"
+            --manifest-sha256 "$MANIFEST_SHA256"
+            --download-dir "$RUNNER_TEMP/public"
+          )
+          # One platform downloads and checks every asset; the others only re-check the manifest
+          # digest so a release does not multiply the download traffic.
+          if [ "$FULL" != 'true' ]; then
+            args+=(--manifest-only)
+          fi
+          python3 scripts/release/publish_github.py verify-public "${args[@]}"
+
+      - name: Download the pinned wheel from the package index
+        id: wheel
+        run: |
+          set -euo pipefail
+
+          python3 -m venv "$RUNNER_TEMP/venv"
+          python3 scripts/release/publish_index.py download \
+            --index "${{ needs.publish.outputs.index }}" \
+            --manifest "$RUNNER_TEMP/public/release-manifest.json" \
+            --platform-tag "${{ matrix.wheel-tag }}" \
+            --dest "$RUNNER_TEMP/wheel" \
+            --python "$RUNNER_TEMP/venv/bin/python" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Install and smoke-test the pinned wheel
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet \
+            "${{ steps.wheel.outputs.wheel }}" "numpy==$RELEASE_TEST_NUMPY"
+          python3 scripts/release/check_release_wheels.py --installed \
+            --version "$VERSION" --python "$RUNNER_TEMP/venv/bin/python"
+          "$RUNNER_TEMP/venv/bin/python" scripts/release/smoke_pyvsag.py --version "$VERSION"
+
+  # Always reports where publication stopped, including half-published states, so a failed or
+  # interrupted release leaves its state on the run summary instead of only in the logs.
+  publish-report:
+    name: Report the publication state
+    needs:
+      - candidate
+      - recover-locate
+      - release-manifest
+      - publish
+      - publish-verify
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && needs.publish.result != 'skipped' }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Download the sealed release bundle
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          artifact-ids: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.bundle-artifact-id || needs.release-manifest.outputs.bundle-artifact-id }}
+          run-id: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.run-id || github.run_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bundle
+
+      - name: Report the publication state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.tag || needs.candidate.outputs.tag }}
+          INDEX: ${{ needs.publish.outputs.index }}
+        run: |
+          set -euo pipefail
+
+          manifest="$RUNNER_TEMP/bundle/release-manifest.json"
+          args=(--repository "$GITHUB_REPOSITORY" --tag "$TAG")
+          if [ -f "$manifest" ]; then
+            args+=(--manifest "$manifest")
+          fi
+          python3 scripts/release/publish_github.py report "${args[@]}" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          if [ -f "$manifest" ] && [ -n "$INDEX" ]; then
+            python3 scripts/release/publish_index.py report \
+              --index "$INDEX" --manifest "$manifest" --summary "$GITHUB_STEP_SUMMARY"
+          fi
 
   index-generate:
     runs-on: ubuntu-latest
