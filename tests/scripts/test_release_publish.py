@@ -61,10 +61,26 @@ class ReleasePublishTests(unittest.TestCase):
         # release action that would also upload an incomplete file set.
         self.assertFalse(any('action-gh-release' in use for use in uses))
 
+    def test_legacy_token_publishing_path_is_retired(self):
+        text = WORKFLOW.read_text()
+        # A hand-published GitHub Release must no longer build or upload anything.
+        self.assertNotIn('release', self.workflow[True])
+        for retired in ('wheels-build', 'wheels-publish'):
+            self.assertNotIn(retired, self.jobs)
+        self.assertNotIn('PYPI_API_TOKEN', text)
+        self.assertNotIn('password:', text)
+        # Trusted Publishing is the only upload path, and it needs the approval environment.
+        uploaders = [name for name, job in self.jobs.items()
+                     if any('pypa/gh-action-pypi-publish' in str(step.get('uses', ''))
+                            for step in job.get('steps', []))]
+        self.assertEqual(uploaders, ['publish'])
+        self.assertEqual(self.publish['environment']['name'], 'release')
+        self.assertEqual(self.publish['permissions']['id-token'], 'write')
+
     def test_workflow_dispatch_offers_recovery(self):
         dispatch = self.workflow[True]['workflow_dispatch']['inputs']
         self.assertEqual(dispatch['operation']['options'],
-                         ['release', 'recover', 'wheels', 'index'])
+                         ['release', 'recover', 'index'])
         original = dispatch['original_run_id']
         self.assertEqual(original['type'], 'string')
         self.assertIs(original['required'], False)
@@ -281,8 +297,8 @@ class ReleasePublishTests(unittest.TestCase):
 
     def test_release_stays_a_draft_until_the_product_index_has_the_wheels(self):
         run = self.step('Make the GitHub Release public')['run']
-        # A production release backed only by TestPyPI stays a draft until #3420 switches
-        # VSAG_RELEASE_PYPI to pypi.
+        # A release backed only by TestPyPI stays a draft on antgroup/vsag; only a production
+        # release published to PyPI becomes public.
         self.assertIn("'pypi'", run)
         self.assertIn("'antgroup/vsag'", run)
         self.assertIn('--allow-public "$allow_public"', run)
