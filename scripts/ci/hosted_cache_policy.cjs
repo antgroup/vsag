@@ -2,7 +2,7 @@
 
 const PREFIX = 'vsag-ccache-v2-';
 const MAIN_REF = 'refs/heads/main';
-const CACHE_KEY = /^vsag-ccache-v2-(arm64-asan|x86-tsan-system|x86-tsan-nightly|x86-asan-simd-(?:avx|sse|generic))-[0-9a-f]{64}-[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])$/;
+const CACHE_KEY = /^vsag-ccache-v2-(arm64-asan|x86-tsan-system|x86-tsan-nightly|x86-asan-(?:mkl|openblas-source|simd-(?:avx|sse|generic)))-[0-9a-f]{64}-[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])$/;
 const MAX_PER_LANE = 2;
 const MAX_BYTES = 8 * 1024 ** 3;
 

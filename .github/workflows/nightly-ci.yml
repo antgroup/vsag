@@ -119,13 +119,11 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
-      - name: Load Cache
-        uses: hendrikmuhs/ccache-action@v1.2.25
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: ./.github/actions/setup-hosted-compiler-cache
         with:
-          job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1' && 'CCache Statistics' || '' }}
-          max-size: "2G"
-          save: ${{ github.event_name == 'schedule' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main' }}
-          key: build-x86-asan-openblas-source-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+          lane: x86-asan-openblas-source
       - name: Download frozen Nightly plan
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -143,6 +141,13 @@ jobs:
           CMAKE_GENERATOR: Ninja
           EXTRA_DEFINED: -DVSAG_USE_SYSTEM_OPENBLAS=OFF
         run: make asan COMPILE_JOBS=3 VSAG_ENABLE_EXAMPLES=ON
+      - name: Save weekly compiler cache
+        if: ${{ success() && steps.compiler-cache.outputs.hit != 'true' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ steps.compiler-cache.outputs.key }}
       - name: Clean
         run: find ./build -type f -name "*.o" -exec rm -f {} +
       - name: Save Test
@@ -1597,7 +1602,7 @@ jobs:
 
   prune-compiler-caches:
     name: Retain hosted compiler cache generations
-    needs: [daily-plan, daily_build_asan_aarch64, daily_build_tsan]
+    needs: [daily-plan, daily_build_asan_x86, daily_build_asan_aarch64, daily_build_tsan, full-platform-build-asan-x86]
     if: ${{ always() && !cancelled() && needs.daily-plan.result == 'success' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
