@@ -55,7 +55,9 @@ runs:
       env:
         CIBW_ARCHS: ${{ inputs.arch }}
         CIBW_CONTAINER_ENGINE: "docker; create_args: -v ${{ runner.temp }}/pyvsag-ccache:/ccache -v ${{ github.workspace }}/python-build-report:/ci-report"
-        CIBW_BEFORE_ALL: yum install -y gcc gcc-c++ ca-certificates epel-release && yum install -y ccache && (CCACHE_DIR=/ccache ccache -z || true)
+        # git is required by cmake/VSAGVersion.cmake: the release check reads the git-describe tag
+        # embedded in libvsag_c, so the container must find the copied .git directory.
+        CIBW_BEFORE_ALL: yum install -y gcc gcc-c++ ca-certificates git epel-release && yum install -y ccache && (CCACHE_DIR=/ccache ccache -z || true)
         CIBW_ENVIRONMENT: ${{ format('VSAG_USE_SYSTEM_DEPS=OFF VSAG_ENABLE_CCACHE=ON CCACHE_DIR=/ccache CCACHE_MAXSIZE=3G CCACHE_COMPRESS=1 CCACHE_COMPILERCHECK=content CCACHE_BASEDIR=/project CCACHE_NOHASHDIR=1 CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime CCACHE_LOGFILE=/tmp/ccache.log VSAG_CI_SOURCE_SHA={1} {0}', inputs.arch == 'x86_64' && 'VSAG_OPENBLAS_TARGET=GENERIC' || '', inputs.source-sha) }}
         CIBW_BEFORE_TEST: bash /project/scripts/ci/collect_python_cache.sh /ci-report
         CIBW_TEST_COMMAND: pip install numpy pytest && python /project/scripts/ci/python_ci.py test --output /ci-report/build-tests.json

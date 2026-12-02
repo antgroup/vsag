@@ -13,6 +13,9 @@ inputs:
   mode:
     description: ordinary or openmp
     default: ordinary
+  source-sha:
+    description: Exact caller checkout SHA (defaults to the workflow SHA)
+    default: ''
 runs:
   using: composite
   steps:
@@ -27,7 +30,7 @@ runs:
     - name: Verify and install wheel
       shell: bash
       env:
-        SOURCE_SHA: ${{ github.sha }}
+        SOURCE_SHA: ${{ inputs.source-sha || github.sha }}
         WHEEL_ARCH: ${{ inputs.arch }}
         NUMPY_REQUIREMENT: ${{ inputs.numpy-version }}
       run: |

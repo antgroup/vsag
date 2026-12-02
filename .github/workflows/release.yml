@@ -333,6 +333,8 @@ jobs:
       - release-compatibility
       - release-hgraph-concurrency
       - cxx-archive-verify
+      - release-wheels-test-linux
+      - release-wheel-test-macos
     runs-on: ubuntu-24.04
 
     steps:
@@ -950,6 +952,214 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: dist/*.whl
+
+  # Release wheels: build the three final pyvsag wheels from the pinned release commit with the
+  # shared TestPyPI build configuration, verify the expected filenames and version metadata, and
+  # install-test each wheel on its target platform. The install tests are required by
+  # build-and-release, so a broken wheel blocks the GitHub Release; publishing these wheels to
+  # PyPI and GitHub Releases is a separate change (#3541). The legacy wheels-build/wheels-publish
+  # jobs above stay untouched.
+  release-wheels-linux:
+    name: Build release wheel on Linux ${{ matrix.arch }}
+    needs: candidate
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-latest}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag the pinned release commit
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+      - uses: ./.github/actions/python-wheel-build
+        with:
+          arch: ${{ matrix.arch }}
+          artifact: release-wheel-${{ matrix.arch }}
+          source-sha: ${{ needs.candidate.outputs.sha }}
+
+  release-wheel-macos:
+    name: Build release wheel on macOS arm64
+    needs: candidate
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+    permissions:
+      contents: read
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag the pinned release commit
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+      - uses: ./.github/actions/python-wheel-build-macos
+        with:
+          artifact: release-wheel-macos-arm64
+          source-sha: ${{ needs.candidate.outputs.sha }}
+
+  release-wheels-check:
+    name: Verify release wheel names and metadata
+    needs: [candidate, release-wheels-linux, release-wheel-macos]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag the pinned release commit
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Download Linux x86_64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-x86_64
+          path: wheelhouse
+      - name: Download Linux aarch64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-aarch64
+          path: wheelhouse
+      - name: Download macOS arm64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-macos-arm64
+          path: wheelhouse
+      - name: Check the three release wheels
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/check_release_wheels.py \
+            --version "$RELEASE_VERSION" --tag "$TAG_NAME" --directory wheelhouse \
+            --report release-wheels-report.json --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-wheels-report
+          path: release-wheels-report.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  release-wheels-test-linux:
+    name: Install and test the release wheel on Linux ${{ matrix.arch }}
+    needs: [candidate, release-wheels-check]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-latest}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag the pinned release commit
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/python-wheel-test
+        with:
+          artifact: release-wheel-${{ matrix.arch }}
+          arch: ${{ matrix.arch }}
+          source-sha: ${{ needs.candidate.outputs.sha }}
+          numpy-version: '2.*'
+          mode: ordinary
+      - name: Assert the installed release version
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+        run: python3 scripts/release/check_release_wheels.py --installed --version "$RELEASE_VERSION"
+
+  release-wheel-test-macos:
+    name: Install and test the release wheel on macOS arm64
+    needs: [candidate, release-wheels-check]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+    permissions:
+      contents: read
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      # Single source of truth for the NumPy line used to exercise and then re-install the wheel.
+      RELEASE_TEST_NUMPY: '2.*'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag the pinned release commit
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-macos-arm64
+          path: wheelhouse
+      - uses: actions/download-artifact@v7
+        with:
+          name: provenance-release-wheel-macos-arm64
+      - name: Install and exercise the verified wheel in a clean environment
+        env:
+          SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: python3 scripts/ci/macos_wheel_ci.py test --source "$SOURCE_SHA" --numpy "$RELEASE_TEST_NUMPY" --mode ordinary
+      - name: Assert the installed release version
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -m venv release-venv
+          release-venv/bin/python -m pip install --quiet wheelhouse/*.whl "numpy==$RELEASE_TEST_NUMPY"
+          python3 scripts/release/check_release_wheels.py --installed \
+            --version "$RELEASE_VERSION" --python release-venv/bin/python
+      - name: Upload wheel test report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-wheel-test-report-macos-arm64-${{ github.run_id }}
+          path: python-test-report
+          if-no-files-found: ignore
+          retention-days: 30
+          overwrite: true
+
   index-generate:
     runs-on: ubuntu-latest
     permissions:
