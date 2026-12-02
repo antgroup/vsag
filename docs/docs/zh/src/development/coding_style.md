@@ -76,8 +76,10 @@ private:
 | 全局常量 | `UPPER_CASE` | `DEFAULT_RESIZE_INCREASE_COUNT_BIT` |
 
 `make lint` 还会运行 `scripts/linters/check-struct-names.py`，检查所有已被 Git 跟踪的项目 C/C++
-文件中的具名结构体，包括 clang-tidy 常规检查范围之外的文件。因此，新建的具名结构体都必须使用
-`CamelCase`。
+文件中的具名结构体，包括 clang-tidy 常规检查范围之外的文件。因此，除显式白名单豁免的公开 C ABI
+不透明句柄外，新建的具名结构体都必须使用 `CamelCase`。关于公开 C ABI、内部 C++ 与纯 C 测试文件
+之间这一命名边界的设计原因，请参阅
+[FAQ 常见问题](../resources/faq.md#为什么公开-c-abi-结构体使用小写而内部-c-和测试代码中的结构体要求-camelcase)。
 
 对于没有项目专用规则的对象，请遵循 Google C++ 风格以及所在模块的现有约定。
 

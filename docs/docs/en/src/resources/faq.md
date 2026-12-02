@@ -335,3 +335,77 @@ to brute-force scanning.
 
 Related pages: [Filtered Search](../advanced/filtered_search.md),
 [Attribute Filter](../advanced/attribute_filter.md), [Extra Info](../advanced/extra_info.md).
+
+## Why do C ABI structs use `lower_case` while internal C++ and test structs use `CamelCase`?
+
+VSAG intentionally separates naming rules across three layers so the public C
+interface stays idiomatic for C/FFI callers while the rest of the repository
+stays consistent and easy to lint.
+
+1. **Public C ABI opaque handles use `lower_case` (`vsag_*`)**
+
+   The public C ABI in `include/vsag/vsag_c_api.h` exposes opaque handles such as
+   `struct vsag_index` (`vsag_index_t`), `struct vsag_dataset` (`vsag_dataset_t`),
+   and `struct vsag_error` (`vsag_error_t`).
+
+   Why:
+   - This boundary is designed for pure C hosts and cross-language FFI bindings
+     (Python, Go, Rust, Java, Node.js), not C++ callers.
+   - Prefixed lowercase `snake_case` (`<lib>_<type>` / `<lib>_<type>_t`) is the
+     established C ecosystem convention used by widely adopted C APIs of C++
+     engines (for example RocksDB, DuckDB, SQLite, libuv, and libgit2).
+   - Renaming these public handle tags to `CamelCase` would go against C idioms
+     and break ABI/source expectations, so VSAG explicitly allowlists only this
+     finite set of public C ABI handle tags in both `.clang-tidy`
+     (`StructIgnoredRegexp`) and `scripts/linters/check-struct-names.py`.
+
+2. **Internal C++ structs use `CamelCase` (including inside C ABI implementation files)**
+
+   Even inside `src/vsag_c_api.cpp` and `src/vsag_c_api_internal.h`, internal
+   helper structs such as `DatasetView`, `EngineState`, and `LogSink` must use
+   `CamelCase`.
+
+   Why:
+   - VSAG is a C++-first codebase following Google C++ naming conventions: types
+     (`class`, `struct`, type template parameters) use `CamelCase`, while
+     variables and free functions use `lower_case`.
+   - Keeping types visually distinct from variables and functions makes
+     template-heavy code, RAII wrappers, and distance kernels easier to read.
+   - Limiting the `lower_case` allowlist to the declared public opaque handles
+     prevents C-style internal structs from leaking into the C++ implementation
+     and splitting the codebase into two competing styles.
+
+3. **Pure `.c` test and client files also use `CamelCase` structs today**
+
+   Files such as `tests/c_client/vsag_c_client.c` are also checked by
+   `scripts/linters/check-struct-names.py` and therefore name local structs in
+   `CamelCase` (for example `struct MemoryStorage`).
+
+   Why:
+   - Mixed C/C++ repositories generally choose between two trade-offs for `.c`
+     files:
+     - *Language-split rules*: exempt `.c` files from C++ naming checks so C
+       tests and examples can use C-style `snake_case` structs. This pays off
+       when a repository maintains a large standalone C codebase or many C
+       examples.
+     - *Single repository-wide rule with a minimal allowlist*: enforce
+       `CamelCase` across all tracked C/C++ files and exempt only the declared
+       public C ABI handles.
+   - Because VSAG is predominantly C++ and only maintains a handful of `.c`
+     files (mainly C ABI smoke tests and build probes), a single repository-wide
+     rule keeps linter maintenance minimal, avoids file-extension loopholes, and
+     remains completely valid standard C11. If VSAG later grows a large
+     standalone C SDK or extensive C examples, scoping `.c` files under a
+     separate C naming rule would be a natural evolution.
+
+Practical rule of thumb for contributors:
+
+- Adding a new **public C ABI opaque handle** in `include/vsag/vsag_c_api.h`:
+  use `vsag_<name>` / `vsag_<name>_t`, and update both `C_ABI_TAGS` in
+  `scripts/linters/check-struct-names.py` and `StructIgnoredRegexp` in
+  `.clang-tidy` (verified by `tests/scripts/check_struct_names_test.py`).
+- Adding **any other named `struct`** (in C++ code, C ABI implementation
+  helpers, or C client tests): use `CamelCase`.
+
+Related pages: [C++ Coding Guide](../development/coding_style.md),
+[C API](../guide/c_api.md).
