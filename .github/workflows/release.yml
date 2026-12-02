@@ -119,6 +119,210 @@ jobs:
           fi
 
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  release-compatibility:
+    name: Release old-index compatibility
+    needs: candidate
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    container:
+      # Docker Hub alternative: vsaglib/vsag:ci-main-openblas
+      image: ghcr.io/antgroup/vsag:ci-main-openblas
+    timeout-minutes: 120
+    # Container steps default to `sh` (dash), where `set -euo pipefail` aborts.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout pinned release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      # A fresh container starts with an empty workspace, so the helper script only
+      # exists after the checkout; the pinned-SHA assertion below needs the safe
+      # directory to be configured before it can run `git rev-parse`.
+      - name: Configure Git safe directory
+        run: bash scripts/ci/configure-git-safe-directory.sh
+
+      - name: Assert checkout matches pinned release commit
+        env:
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [ "$checked_out_sha" != "$PINNED_SHA" ]; then
+            echo "::error::Checked out commit '$checked_out_sha' does not match the pinned release SHA '$PINNED_SHA'."
+            exit 1
+          fi
+
+      - name: Install GitHub CLI
+        env:
+          GH_VERSION: 2.75.0
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh --version
+            exit 0
+          fi
+          wget --tries=3 --timeout=30 -q "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" -O /tmp/gh.tar.gz
+          tar xzf /tmp/gh.tar.gz -C /tmp
+          install -m 0755 /tmp/gh_${GH_VERSION}_linux_amd64/bin/gh /usr/local/bin/gh
+          rm -rf /tmp/gh.tar.gz /tmp/gh_${GH_VERSION}_linux_amd64
+          gh --version
+
+      - name: Fetch pinned compatibility fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/fetch_compatibility_fixtures.py \
+            --manifest scripts/release/compatibility_fixtures.json \
+            --directory "$RUNNER_TEMP/compatibility" \
+            --identifiers "$RUNNER_TEMP/compatibility-identifiers.txt" \
+            | tee "$RUNNER_TEMP/compatibility-summary.json"
+
+      - name: Build compatibility tool
+        env:
+          CMAKE_GENERATOR: Ninja
+          EXTRA_DEFINED: -DUSE_SYSTEM_OPENBLAS=ON
+        run: make release VSAG_ENABLE_TOOLS=ON
+
+      - name: Run pinned compatibility checks
+        run: |
+          set -euo pipefail
+
+          COMPATIBILITY_INDEX_DIR="$RUNNER_TEMP/compatibility" \
+            bash scripts/check_compatibility.sh | tee "$RUNNER_TEMP/compatibility.log"
+
+      - name: Confirm every pinned fixture was checked
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/fetch_compatibility_fixtures.py \
+            --check-log "$RUNNER_TEMP/compatibility.log" \
+            --identifiers "$RUNNER_TEMP/compatibility-identifiers.txt"
+
+      - name: Write step summary
+        run: |
+          set -euo pipefail
+
+          verified="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["assets"])' "$RUNNER_TEMP/compatibility-summary.json")"
+          checked="$(wc -l < "$RUNNER_TEMP/compatibility-identifiers.txt")"
+          {
+            echo "### Release old-index compatibility"
+            echo ""
+            echo "- Fixtures verified against the pinned manifest: ${verified}"
+            echo "- Pinned HGraph identifiers checked: ${checked}"
+            echo "- Nightly evidence is not reused: this gate always runs for the candidate commit."
+          } >> "$GITHUB_STEP_SUMMARY"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  release-hgraph-concurrency:
+    name: Release HGraph concurrency
+    needs: candidate
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    container:
+      # Docker Hub alternative: vsaglib/vsag:ci-main-openblas
+      image: ghcr.io/antgroup/vsag:ci-main-openblas
+    timeout-minutes: 300
+    # Container steps default to `sh` (dash), where `set -euo pipefail` aborts.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout pinned release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      # A fresh container starts with an empty workspace, so the helper script only
+      # exists after the checkout; the pinned-SHA assertion below needs the safe
+      # directory to be configured before it can run `git rev-parse`.
+      - name: Configure Git safe directory
+        run: bash scripts/ci/configure-git-safe-directory.sh
+
+      - name: Assert checkout matches pinned release commit
+        env:
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [ "$checked_out_sha" != "$PINNED_SHA" ]; then
+            echo "::error::Checked out commit '$checked_out_sha' does not match the pinned release SHA '$PINNED_SHA'."
+            exit 1
+          fi
+
+      - name: Build functional tests
+        # GCC 13 at -O3 reports a pre-existing false-positive -Wnonnull error in an unrelated
+        # unit-test translation unit (src/io/user_defined_io/user_defined_io_test.cpp), so the
+        # test build keeps warnings visible but does not fail on them. The published artifact
+        # build (build-and-release) keeps -Werror enabled.
+        env:
+          CMAKE_GENERATOR: Ninja
+          EXTRA_DEFINED: -DUSE_SYSTEM_OPENBLAS=ON -DENABLE_WERROR=OFF
+        run: make release VSAG_ENABLE_TESTS=ON
+
+      # Release gate design decision (v1): Nightly evidence is never reused. The full-size
+      # HGraph concurrency cases always run here on Linux x86_64, and every VSAG_DAILY_*
+      # variable is cleared so the Daily planner cannot shrink the workload.
+      - name: Run full HGraph concurrency cases
+        # Pin the BLAS thread count so it cannot oversubscribe the concurrent writer pool;
+        # the Nightly TSAN job sets the same variable for the same reason.
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+
+          report="$RUNNER_TEMP/release-hgraph-concurrency.xml"
+          env \
+            -u VSAG_DAILY_CONTEXT \
+            -u VSAG_DAILY_LANE \
+            -u VSAG_DAILY_ENVIRONMENT \
+            -u VSAG_DAILY_COVERAGE \
+            -u VSAG_DAILY_ENUMERATE \
+            -u VSAG_DAILY_HGRAPH \
+            -u VSAG_DAILY_SHARD_INDEX \
+            -u VSAG_DAILY_SHARD_COUNT \
+            -u VSAG_DAILY_WORKERS \
+            -u VSAG_DAILY_CORE_ONLY \
+            -u VSAG_DAILY_CHOICES \
+            -u VSAG_DAILY_EVENTS \
+            -u VSAG_DAILY_PHASE_FILE \
+            ./build-release/tests/functests \
+              '"(Daily) HGraph Concurrent Add","(Daily) HGraph Concurrent Add Search Remove"' \
+              --reporter junit --out "$report"
+
+      - name: Verify concurrency report
+        run: python3 scripts/release/check_concurrency_report.py "$RUNNER_TEMP/release-hgraph-concurrency.xml"
+
+      - name: Upload concurrency report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-hgraph-concurrency-report
+          path: ${{ runner.temp }}/release-hgraph-concurrency.xml
+          if-no-files-found: error
+
+      - name: Write step summary
+        run: |
+          set -euo pipefail
+
+          {
+            echo "### Release HGraph concurrency"
+            echo ""
+            echo "- Ran the full-size \`(Daily) HGraph Concurrent Add\` case."
+            echo "- Ran the full-size \`(Daily) HGraph Concurrent Add Search Remove\` case."
+            echo "- Linux x86_64, all \`VSAG_DAILY_*\` variables unset, 300-minute timeout."
+            echo "- Nightly evidence is not reused: this gate always runs for the candidate commit."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
   build-and-release:
     name: Build, Test, and Publish Release
     needs:
@@ -126,6 +330,8 @@ jobs:
       - toolchain-installed-client
       - toolchain-source-baseline
       - c-archive-verify
+      - release-compatibility
+      - release-hgraph-concurrency
     runs-on: ubuntu-24.04
 
     steps:

@@ -70,6 +70,48 @@ CI cache/download producers must separately verify the complete expected asset m
 hashes before publishing inputs. In particular, an entirely missing triplet or a same-size
 corrupted vector file cannot be detected from directory enumeration and size alone.
 
+## Release Gate
+
+Release candidates are gated on the pinned compatibility fixtures by two jobs in
+`.github/workflows/release.yml` that run on the pinned candidate commit.
+
+### Pinned fixture inventory
+
+`scripts/release/compatibility_fixtures.json` is the reviewed inventory of the fixtures a
+release must load. It records the `compatibility-indexes` release id and the name, asset id,
+size and SHA-256 digest of every fixture: `random_512d_10K.bin`, plus, for each published
+`v*_hgraph.index`, that index and its `_build.json` and `_search.json` sidecars. HNSW,
+fresh-HNSW and DiskANN fixtures and orphan sidecars without an index are excluded.
+
+Refresh the inventory with an authenticated `gh` and review the result like any other code
+change:
+
+```bash
+python3 scripts/release/pin_compatibility_fixtures.py \
+  --output scripts/release/compatibility_fixtures.json
+```
+
+`scripts/release/fetch_compatibility_fixtures.py` downloads exactly the pinned assets by
+asset id into a fresh directory, copies the manifest into it, and verifies the complete
+inventory, sizes and digests. A missing fixture or asset id is a hard failure that names the
+fixture. The release job then runs `scripts/check_compatibility.sh` against that directory
+and requires `Checking compatibility for: <identifier>` for every pinned identifier and the
+final `All compatibility checks passed` line.
+
+### HGraph concurrency
+
+On Linux x86_64 the release runs the full-size `(Daily) HGraph Concurrent Add` and
+`(Daily) HGraph Concurrent Add Search Remove` cases from `tests/test_hgraph.cpp` with a
+300-minute timeout. Every `VSAG_DAILY_*` variable is explicitly unset so the Daily planner
+cannot reduce the workload. The Catch2 JUnit report must contain exactly those two passed
+cases, with no failures, errors or skipped cases.
+
+### Nightly evidence
+
+Version 1 of these gates never reuses Nightly evidence: both gates always run for the
+candidate commit, so their result never depends on matching a Nightly source SHA, fixture
+inventory or test configuration.
+
 ## Local Entry Point
 
 A short local pointer is kept at `tools/check_compatibility/README.md` for developers browsing the
