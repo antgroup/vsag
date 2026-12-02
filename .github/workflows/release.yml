@@ -102,6 +102,22 @@ jobs:
             --version "$RELEASE_VERSION" \
             --sha "$SOURCE_SHA"
 
+      - name: Require release tooling in the candidate
+        env:
+          SOURCE_SHA: ${{ steps.candidate.outputs.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+
+          # Release jobs run helpers from the pinned checkout, so the candidate's scripts/release must
+          # match the executing workflow revision exactly; otherwise pin a newer source_sha.
+          stale="$(git diff --name-status "$WORKFLOW_SHA^{commit}" "$SOURCE_SHA^{commit}" -- scripts/release)"
+          if [ -n "$stale" ]; then
+            echo "::error::Candidate $SOURCE_SHA scripts/release differs from workflow $WORKFLOW_SHA:"
+            printf '%s\n' "$stale"
+            exit 1
+          fi
+
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
   build-and-release:
     name: Build, Test, and Publish Release
@@ -109,6 +125,7 @@ jobs:
       - candidate
       - toolchain-installed-client
       - toolchain-source-baseline
+      - c-archive-verify
     runs-on: ubuntu-24.04
 
     steps:
@@ -235,6 +252,129 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  # The C archive is built and verified here, but it is not published yet: release asset
+  # publication for it is tracked in #3540/#3541.
+  c-archive:
+    name: Build release C archive
+    needs:
+      - candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: true
+
+      - name: Checkout pinned source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag pinned source
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+
+      - name: Build standalone C archive
+        env:
+          COMPILE_JOBS: 6
+        run: |
+          set -euo pipefail
+          bash scripts/release/dist_c.sh
+
+      - name: Assert archive name
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          assets=(dist/*.tar.gz)
+          expected="dist/vsag-c-$TAG_NAME-linux-x86_64.tar.gz"
+          if [ ${#assets[@]} -ne 1 ] || [ "${assets[0]}" != "$expected" ]; then
+            echo "::error::Expected exactly '$expected', found: ${assets[*]}"
+            exit 1
+          fi
+
+      - name: Upload C archive
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-c-archive
+          path: dist/vsag-c-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Record archive checksum
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Standalone C archive"
+            echo '```'
+            (cd dist && sha256sum "vsag-c-$TAG_NAME-linux-x86_64.tar.gz")
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  # AlmaLinux 8 keeps the process running on glibc 2.28, the oldest glibc VSAG targets, so the
+  # archive is proven on that baseline instead of on the newer glibc of ubuntu-24.04.
+  c-archive-verify:
+    name: Verify release C archive on glibc 2.28
+    needs:
+      - candidate
+      - c-archive
+    runs-on: ubuntu-24.04
+    container: almalinux:8
+    permissions:
+      contents: read
+    steps:
+      - name: Install C client toolchain
+        run: |
+          set -euo pipefail
+          dnf -y install git tar gzip gcc binutils libgomp
+
+      - name: Checkout verification sources
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download C archive
+        uses: actions/download-artifact@v7
+        with:
+          name: release-c-archive
+          path: dist
+
+      - name: Verify archive on glibc 2.28
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          VSAG_MAX_GLIBC: '2.28'
+        run: |
+          set -euo pipefail
+          bash scripts/release/check_c_archive.sh \
+            "dist/vsag-c-$TAG_NAME-linux-x86_64.tar.gz" "$TAG_NAME" dist/release-c-report
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-c-archive-report
+          path: dist/release-c-report
+          if-no-files-found: warn
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
   toolchain-installed-client:
     runs-on: ubuntu-24.04

@@ -253,6 +253,38 @@ CMake 优先使用带版本后缀的变量，再使用旧变量，并保留默�
 如果机器内存足够，可以适当调大 `COMPILE_JOBS`；默认值会比较保守，以避免 CI 里再次触发
 内存不足。
 
+### 独立 C 产物包
+
+`bash scripts/release/dist_c.sh` 生成 `dist/vsag-c-<tag>-linux-x86_64.tar.gz`，供没有 C++ 工具链的
+宿主使用，需要 Docker。产物在与 C++ 包相同的 `manylinux_2_28` 镜像中构建，使用
+`python/setup.py` 里 `vsag_c` 的选项（`ENABLE_PYBINDS=ON`），因此其中就是 `pyvsag` 加载的那个库。
+`COMPILE_JOBS` 与可选的 `VSAG_THIRDPARTY_ENV_FILE` 的用法与 `dist.sh` 相同。
+
+压缩包内容：
+
+- `include/vsag/vsag_c_api.h`：公开 C ABI（`vsag_*` 函数与不透明句柄）。
+- `include/vsag/vsag_eval_c_api.h`：同一 ABI 的评测扩展。
+- `lib/libvsag_c.so`：共享库；`libstdc++` 与 `libgcc` 静态链接，只导出 `vsag_*` 符号。
+- `README.txt`：该二进制自身的运行时依赖说明。
+- 源码树提供时包含 `LICENSE` 和 `NOTICE`。
+
+运行时要求为 Linux x86_64、glibc >= 2.28，以及 `README.txt` 中列出的 `DT_NEEDED` 依赖
+（C 库与 GCC OpenMP 运行时 `libgomp.so.1`）。不需要任何 C++ 运行时包，C 客户端可直接构建：
+
+```bash
+cc -std=c11 -I<prefix>/include client.c -L<prefix>/lib -lvsag_c
+```
+
+`bash scripts/release/check_c_archive.sh <archive> <tag>` 不需要构建目录即可校验产物：检查目录结构，
+所有必需的 glibc 符号版本不超过 `VSAG_MAX_GLIBC`（默认 `2.28`），随包的每个头文件都能针对包内
+`include/` 目录正常完成预处理（编译失败即校验失败），所有导出的动态符号以 `vsag_` 开头且这些头文件
+声明的每个函数都已导出，`DT_NEEDED` 位于运行时白名单内（不允许 `libstdc++`、`libgcc_s`、`libgfortran`、
+`libaio`、`liburing`），没有泄漏绝对 `RPATH`/`RUNPATH`，并且库中包含完整的、以 NUL 结尾的标记串
+`VSAG_RELEASE_VERSION=<tag>`。该行必须整行匹配，因此 `v1.2.30` 或 `v1.2.3-dirty` 无法满足 `v1.2.3`
+的产物。随后它把 `tests/c_client/vsag_c_client.c` 当作纯 C 客户端编译（`-std=c11`，不带 `-lstdc++`，
+并链接 `-lm`），并用包中的库运行。`Release` 工作流在 AlmaLinux 8（glibc 2.28）容器中运行该校验，因此
+产物在支持的最老 glibc 上得到验证。该 C 产物当前由工作流构建并校验，但尚未发布。
+
 ### Datacell 编译并行度
 
 `COMPILE_JOBS` 控制整个项目的编译并行度。`DATACELL_COMPILE_JOBS=0`（默认值）

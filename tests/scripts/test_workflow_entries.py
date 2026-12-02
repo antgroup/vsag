@@ -683,7 +683,8 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(pins['permissions'], {'contents': 'read'})
         self.assertEqual(pins['outputs'], {key: '${{ steps.candidate.outputs.%s }}' % key
                                            for key in ('version', 'tag', 'sha')})
-        role, validate = pins['steps'][0], pins['steps'][-1]
+        role = pins['steps'][0]
+        validate = next(step for step in pins['steps'] if step.get('id') == 'candidate')
         self.assertIn('collaborators/', role['run'])
         self.assertIn('/permission', role['run'])
         self.assertIn('github.actor', role['env']['ACTOR'])
@@ -713,6 +714,24 @@ class EntryTests(unittest.TestCase):
                                    dict(release, **{'inputs.operation': 'wheels'})))
         for removed in ('inputs.tag_name', 'inputs.branch', 'inputs.prerelease', 'resolve-source'):
             self.assertNotIn(removed, text)
+
+    def test_release_candidate_requires_matching_release_tooling(self):
+        import yaml
+        text = (ROOT / '.github/workflows/release.yml').read_text()
+        workflow = yaml.safe_load(text)
+        pins = workflow['jobs']['candidate']
+        names = [step.get('name') for step in pins['steps']]
+        validate_index = next(index for index, step in enumerate(pins['steps'])
+                              if step.get('id') == 'candidate')
+        gate_index = names.index('Require release tooling in the candidate')
+        self.assertGreater(gate_index, validate_index)
+        gate = pins['steps'][gate_index]
+        self.assertEqual(gate['env'], {'SOURCE_SHA': '${{ steps.candidate.outputs.sha }}',
+                                       'WORKFLOW_SHA': '${{ github.workflow_sha }}'})
+        self.assertIn('git diff --name-status "$WORKFLOW_SHA^{commit}" "$SOURCE_SHA^{commit}" '
+                      '-- scripts/release', gate['run'])
+        self.assertIn('if [ -n "$stale" ]', gate['run'])
+        self.assertIn('exit 1', gate['run'])
 
 
 if __name__ == '__main__':

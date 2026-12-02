@@ -7,6 +7,10 @@ VSAG 在 `include/vsag/vsag_c_api.h` 中导出 C ABI。它封装了与 C++ API �
 `libvsag_c`（共享库，需 `ENABLE_PYBINDS=ON` 构建）只导出 `vsag_*` 符号。C API 通过
 `VSAG_C_API_VERSION` 标识版本，绑定在加载库时应将其与 `vsag_c_api_version()` 比较。
 
+面向 Linux x86_64 的独立 C 产物包（`vsag-c-<version>-linux-x86_64.tar.gz`）包含 C 头文件、
+`libvsag_c.so` 及其运行时依赖说明，纯 C 程序无需 C++ 工具链即可使用 VSAG。参见
+[独立 C 产物包](../development/building.md#独立-c-产物包)。
+
 ## 约定
 
 - **不透明句柄：** `vsag_index_t`、`vsag_dataset_t`、`vsag_filter_t`、`vsag_search_result_t` 和
