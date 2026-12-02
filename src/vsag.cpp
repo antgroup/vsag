@@ -135,7 +135,7 @@ namespace {
 // Release verification reads this delimited marker from the shipped libraries. version() is not
 // reachable through the C ABI, and an optimizing build may materialize a short literal as an
 // immediate, so the plain version string is not reliably present in .rodata.
-__attribute__((used)) const char kVersionMarker[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;
+__attribute__((used)) const char K_VERSION_MARKER[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;
 }  // namespace
 
 bool
