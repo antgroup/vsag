@@ -230,6 +230,16 @@ VSAG 会在配置 / 构建阶段下载第三方库。在离线或网络受限的
 
 只有仓库角色为 `Maintain` 或 `Admin` 的用户才能启动该工作流。其他发起人、非 `main` 的分支、非法版本号或在 `main` 之外的提交都会在开始构建前被拒绝。所有 job 都基于该固定提交构建，即使运行期间 `main` 继续前进，发布内容也保持不变。不支持预发布版本。
 
+### pyvsag 发布 wheel
+
+同一次 `operation=release` 运行还会基于固定提交构建最终发布的三个 pyvsag wheel：Linux x86_64、Linux aarch64（manylinux 2.28）和 macOS 15 arm64。构建前会把该检出打上 `vX.Y.Z` 标签，因此 wheel 元数据和内置的 `libvsag_c` 都恰好报告 `X.Y.Z`，校验 job 只接受以下三个文件：
+
+- `pyvsag-X.Y.Z-py3-none-manylinux_2_28_x86_64.whl`
+- `pyvsag-X.Y.Z-py3-none-manylinux_2_28_aarch64.whl`
+- `pyvsag-X.Y.Z-py3-none-macosx_15_0_arm64.whl`
+
+该校验 job 会检查每个 wheel 的 `METADATA` 名称与版本、`WHEEL` 标签、必需的 `pyvsag/_version.py`（其内容必须声明 `X.Y.Z`），以及原生库中嵌入的、带分隔符的 `VSAG_RELEASE_VERSION=vX.Y.Z` 标记，并记录其 SHA-256 和大小。该标记必须精确匹配，包括前缀 `VSAG_RELEASE_VERSION=` 和结尾的 NUL 字节，因此携带 `vX.Y.Z0` 或 `vX.Y.Z-dirty` 的原生库会被拒绝。随后每个 wheel 都会在对应的目标平台上安装并实际运行测试（Linux x86_64、Linux aarch64 和 macOS 15 arm64），安装后的 `pyvsag.__version__` 必须等于 `X.Y.Z`。把这些 wheel 发布到 PyPI 和 GitHub Releases 属于后续独立步骤；本工作流只负责构建与校验。
+
 如果你想在本地手动执行同样的打包流程，可以运行：
 
 ```bash

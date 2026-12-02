@@ -217,6 +217,26 @@ initiator, a non-`main` ref, an invalid version, or a commit outside `main` is r
 build starts. Every job builds from the pinned commit, so the release keeps that SHA even if `main`
 advances during the run. Prereleases are not supported.
 
+### pyvsag release wheels
+
+The same `operation=release` run also builds the three final pyvsag wheels from the pinned
+commit: Linux x86_64, Linux aarch64 (manylinux 2.28) and macOS 15 arm64. The checkout is tagged
+`vX.Y.Z` before the build, so the wheel metadata and the bundled `libvsag_c` both report exactly
+`X.Y.Z`, and a verification job accepts exactly these three files:
+
+- `pyvsag-X.Y.Z-py3-none-manylinux_2_28_x86_64.whl`
+- `pyvsag-X.Y.Z-py3-none-manylinux_2_28_aarch64.whl`
+- `pyvsag-X.Y.Z-py3-none-macosx_15_0_arm64.whl`
+
+That job checks each wheel's `METADATA` name/version, its `WHEEL` tag, the required
+`pyvsag/_version.py` member (which must declare `X.Y.Z`) and the delimited
+`VSAG_RELEASE_VERSION=vX.Y.Z` marker embedded in the native library, and records
+its SHA-256 and size. The marker must match exactly, including its `VSAG_RELEASE_VERSION=` prefix
+and its NUL terminator, so a library carrying `vX.Y.Z0` or `vX.Y.Z-dirty` is rejected. Every wheel
+is then installed and exercised on its target platform (Linux x86_64, Linux aarch64 and macOS 15
+arm64), and the installed `pyvsag.__version__` must equal `X.Y.Z`. Publishing these wheels to
+PyPI and GitHub Releases is a separate, later step; this workflow only builds and validates them.
+
 For a local dry run of the same packaging script, run:
 
 ```bash
