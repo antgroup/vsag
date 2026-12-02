@@ -74,10 +74,10 @@ jobs:
           echo "actor_role=$actor_role" >> "$GITHUB_OUTPUT"
           echo "triggering_actor_role=$triggering_role" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout main
+      - name: Checkout workflow revision
         uses: actions/checkout@v5
         with:
-          ref: main
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -102,19 +102,56 @@ jobs:
             --version "$RELEASE_VERSION" \
             --sha "$SOURCE_SHA"
 
-      - name: Require release tooling in the candidate
+      - name: Require release entry points in the candidate
         env:
           SOURCE_SHA: ${{ steps.candidate.outputs.sha }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
 
-          # Release jobs run helpers from the pinned checkout, so the candidate's scripts/release must
-          # match the executing workflow revision exactly; otherwise pin a newer source_sha.
-          stale="$(git diff --name-status "$WORKFLOW_SHA^{commit}" "$SOURCE_SHA^{commit}" -- scripts/release)"
-          if [ -n "$stale" ]; then
-            echo "::error::Candidate $SOURCE_SHA scripts/release differs from workflow $WORKFLOW_SHA:"
-            printf '%s\n' "$stale"
+          # Verifiers run from the workflow commit; the candidate only needs the release version
+          # marker and the build entry points that compile its own sources.
+          marker='__attribute__((used)) const char kVersionMarker[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;'
+          if ! git show "$SOURCE_SHA:src/vsag.cpp" | grep -qxF -- "$marker"; then
+            echo "::error::Candidate $SOURCE_SHA src/vsag.cpp is missing the release version marker."
+            exit 1
+          fi
+
+          entry_points=(
+            .github/actions/python-wheel-build
+            .github/actions/python-wheel-build-macos
+            .github/actions/python-wheel-test
+            scripts/check_compatibility.sh
+            scripts/ci/collect_python_cache.sh
+            scripts/ci/configure-git-safe-directory.sh
+            scripts/ci/macos_wheel_ci.py
+            scripts/ci/python_ci.py
+            scripts/deps/install_deps_centos.sh
+            scripts/deps/install_toolchain_ubuntu.sh
+            scripts/python/check_macos_wheel.py
+            scripts/python/check_wheel_libs.py
+            scripts/python/prepare_python_build.sh
+            scripts/release/check_compatibility.sh
+            scripts/release/dist.sh
+            scripts/release/dist_c.sh
+            scripts/release/package_c_archive.sh
+            scripts/testing/daily_measure.py
+            scripts/testing/daily_plan.py
+            scripts/testing/team_test_shards.py
+            tests/c_client/vsag_c_client.c
+            tests/compatibility
+            tests/python/run_test.py
+            tests/scripts/test_python_ci.py
+          )
+          missing=()
+          for path in "${entry_points[@]}"; do
+            if ! git cat-file -e "$SOURCE_SHA:$path" 2>/dev/null; then
+              missing+=("$path")
+            fi
+          done
+          if [ ${#missing[@]} -ne 0 ]; then
+            for path in "${missing[@]}"; do
+              echo "::error::Candidate $SOURCE_SHA is missing the release build entry point '$path'."
+            done
             exit 1
           fi
 
@@ -158,6 +195,20 @@ jobs:
             exit 1
           fi
 
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Install GitHub CLI
         env:
           GH_VERSION: 2.75.0
@@ -178,11 +229,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          python3 scripts/release/fetch_compatibility_fixtures.py \
-            --manifest scripts/release/compatibility_fixtures.json \
+          mkdir -p "$RUNNER_TEMP/release-compatibility-report"
+          python3 "$RUNNER_TEMP/release-tooling/scripts/release/fetch_compatibility_fixtures.py" \
+            --manifest "$RUNNER_TEMP/release-tooling/scripts/release/compatibility_fixtures.json" \
             --directory "$RUNNER_TEMP/compatibility" \
-            --identifiers "$RUNNER_TEMP/compatibility-identifiers.txt" \
-            | tee "$RUNNER_TEMP/compatibility-summary.json"
+            --identifiers "$RUNNER_TEMP/release-compatibility-report/pinned-identifiers.txt" \
+            | tee "$RUNNER_TEMP/release-compatibility-report/summary.json"
 
       - name: Build compatibility tool
         env:
@@ -195,22 +247,22 @@ jobs:
           set -euo pipefail
 
           COMPATIBILITY_INDEX_DIR="$RUNNER_TEMP/compatibility" \
-            bash scripts/check_compatibility.sh | tee "$RUNNER_TEMP/compatibility.log"
+            bash scripts/check_compatibility.sh | tee "$RUNNER_TEMP/release-compatibility-report/compatibility.log"
 
       - name: Confirm every pinned fixture was checked
         run: |
           set -euo pipefail
 
-          python3 scripts/release/fetch_compatibility_fixtures.py \
-            --check-log "$RUNNER_TEMP/compatibility.log" \
-            --identifiers "$RUNNER_TEMP/compatibility-identifiers.txt"
+          python3 "$RUNNER_TEMP/release-tooling/scripts/release/fetch_compatibility_fixtures.py" \
+            --check-log "$RUNNER_TEMP/release-compatibility-report/compatibility.log" \
+            --identifiers "$RUNNER_TEMP/release-compatibility-report/pinned-identifiers.txt"
 
       - name: Write step summary
         run: |
           set -euo pipefail
 
-          verified="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["assets"])' "$RUNNER_TEMP/compatibility-summary.json")"
-          checked="$(wc -l < "$RUNNER_TEMP/compatibility-identifiers.txt")"
+          verified="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["assets"])' "$RUNNER_TEMP/release-compatibility-report/summary.json")"
+          checked="$(wc -l < "$RUNNER_TEMP/release-compatibility-report/pinned-identifiers.txt")"
           {
             echo "### Release old-index compatibility"
             echo ""
@@ -218,6 +270,15 @@ jobs:
             echo "- Pinned HGraph identifiers checked: ${checked}"
             echo "- Nightly evidence is not reused: this gate always runs for the candidate commit."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compatibility evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-compatibility-report
+          path: ${{ runner.temp }}/release-compatibility-report
+          if-no-files-found: warn
+          retention-days: 30
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
   release-hgraph-concurrency:
     name: Release HGraph concurrency
@@ -257,6 +318,20 @@ jobs:
             echo "::error::Checked out commit '$checked_out_sha' does not match the pinned release SHA '$PINNED_SHA'."
             exit 1
           fi
+
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
 
       - name: Build functional tests
         # GCC 13 at -O3 reports a pre-existing false-positive -Wnonnull error in an unrelated
@@ -299,7 +374,7 @@ jobs:
               --reporter junit --out "$report"
 
       - name: Verify concurrency report
-        run: python3 scripts/release/check_concurrency_report.py "$RUNNER_TEMP/release-hgraph-concurrency.xml"
+        run: python3 "$RUNNER_TEMP/release-tooling/scripts/release/check_concurrency_report.py" "$RUNNER_TEMP/release-hgraph-concurrency.xml"
 
       - name: Upload concurrency report
         if: ${{ always() }}
@@ -323,6 +398,267 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  # Seals the six verified release files and their evidence into artifacts that can be recovered
+  # after the GitHub Release, and records when recovery stops being possible.
+  release-manifest:
+    name: Seal the verified release files
+    needs:
+      - candidate
+      - release-compatibility
+      - release-hgraph-concurrency
+      - c-archive-verify
+      - cxx-archive-verify
+      - toolchain-installed-client
+      - toolchain-source-baseline
+      - release-wheels-check
+      - release-wheels-test-linux
+      - release-wheel-test-macos
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      bundle-artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+      reports-artifact-id: ${{ steps.reports.outputs.artifact-id }}
+      recovery-deadline: ${{ steps.deadline.outputs.recovery-deadline }}
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Download release C++ archives
+        uses: actions/download-artifact@v7
+        with:
+          name: release-cxx-archives
+          path: ${{ runner.temp }}/seal/download/release-cxx-archives
+
+      - name: Download release C archive
+        uses: actions/download-artifact@v7
+        with:
+          name: release-c-archive
+          path: ${{ runner.temp }}/seal/download/release-c-archive
+
+      - name: Download Linux x86_64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-x86_64
+          path: ${{ runner.temp }}/seal/download/release-wheel-x86_64
+
+      - name: Download Linux aarch64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-aarch64
+          path: ${{ runner.temp }}/seal/download/release-wheel-aarch64
+
+      - name: Download macOS arm64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-macos-arm64
+          path: ${{ runner.temp }}/seal/download/release-wheel-macos-arm64
+
+      - name: Download verified archive digests
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-cxx-verified-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/seal/download/release-cxx-verified
+
+      - name: Assert archives match every verification digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bash scripts/release/check_verified_digests.sh \
+            "$RUNNER_TEMP/seal/download/release-cxx-verified" \
+            "$RUNNER_TEMP/seal/download/release-cxx-archives" \
+            "$TAG_NAME"
+
+      - name: Seal the six verified files into a manifest
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          download="$RUNNER_TEMP/seal/download"
+          bundle="$RUNNER_TEMP/seal/bundle"
+          files="$bundle/files"
+          mkdir -p "$files"
+
+          expected=(
+            "vsag-$TAG_NAME-pre-cxx11-abi.tar.gz:$download/release-cxx-archives"
+            "vsag-$TAG_NAME-cxx11-abi.tar.gz:$download/release-cxx-archives"
+            "vsag-c-$TAG_NAME-linux-x86_64.tar.gz:$download/release-c-archive"
+            "pyvsag-$RELEASE_VERSION-py3-none-manylinux_2_28_x86_64.whl:$download/release-wheel-x86_64"
+            "pyvsag-$RELEASE_VERSION-py3-none-manylinux_2_28_aarch64.whl:$download/release-wheel-aarch64"
+            "pyvsag-$RELEASE_VERSION-py3-none-macosx_15_0_arm64.whl:$download/release-wheel-macos-arm64"
+          )
+          missing=()
+          for entry in "${expected[@]}"; do
+            name=${entry%%:*}
+            source_dir=${entry#*:}
+            if [ ! -f "$source_dir/$name" ]; then
+              missing+=("$source_dir/$name")
+              continue
+            fi
+            install -m 0644 "$source_dir/$name" "$files/$name"
+          done
+          if [ ${#missing[@]} -ne 0 ]; then
+            for path in "${missing[@]}"; do
+              echo "::error::The verified release file '$path' is missing."
+            done
+            exit 1
+          fi
+
+          python3 scripts/release/make_release_manifest.py create \
+            --repository "$GITHUB_REPOSITORY" \
+            --version "$RELEASE_VERSION" \
+            --tag "$TAG_NAME" \
+            --source-sha "$SOURCE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --files-dir "$files" \
+            --output "$bundle/release-manifest.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+          python3 scripts/release/make_release_manifest.py verify \
+            --manifest "$bundle/release-manifest.json" \
+            --files-dir "$files" \
+            --version "$RELEASE_VERSION" \
+            --tag "$TAG_NAME" \
+            --source-sha "$SOURCE_SHA"
+
+      - name: Append verification results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 - "$NEEDS_JSON" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import sys
+
+          needs = json.loads(sys.argv[1])
+          lines = ['### Verification results', '', '| Job | Result |', '| --- | --- |']
+          for name in sorted(needs):
+              lines.append(f"| `{name}` | {needs[name].get('result', 'unknown')} |")
+          print('\n'.join(lines))
+          print()
+          PY
+
+      - name: Download HGraph concurrency report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-hgraph-concurrency-report
+          path: ${{ runner.temp }}/seal/reports/release-hgraph-concurrency-report
+
+      - name: Download C archive report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-c-archive-report
+          path: ${{ runner.temp }}/seal/reports/release-c-archive-report
+
+      - name: Download compatibility report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-compatibility-report
+          path: ${{ runner.temp }}/seal/reports/release-compatibility-report
+
+      - name: Download C++ archive verification reports
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-cxx-verify-*
+          path: ${{ runner.temp }}/seal/reports
+
+      - name: Download wheel report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheels-report
+          path: ${{ runner.temp }}/seal/reports/release-wheels-report
+
+      - name: Download macOS wheel test report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-test-report-macos-arm64-${{ github.run_id }}
+          path: ${{ runner.temp }}/seal/reports/release-wheel-test-report-macos-arm64
+
+      - name: Download macOS wheel provenance
+        uses: actions/download-artifact@v7
+        with:
+          pattern: provenance-release-wheel-*
+          path: ${{ runner.temp }}/seal/reports
+
+      - name: Copy the sealed manifest into the reports
+        run: |
+          set -euo pipefail
+          install -m 0644 "$RUNNER_TEMP/seal/bundle/release-manifest.json" \
+            "$RUNNER_TEMP/seal/reports/release-manifest.json"
+
+      - name: Upload the sealed release bundle
+        id: bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-bundle-${{ needs.candidate.outputs.tag }}
+          path: ${{ runner.temp }}/seal/bundle
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload the verification reports
+        id: reports
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-reports-${{ needs.candidate.outputs.tag }}
+          path: ${{ runner.temp }}/seal/reports
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Record the recovery deadline
+        id: deadline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_ARTIFACT_ID: ${{ steps.bundle.outputs.artifact-id }}
+          REPORTS_ARTIFACT_ID: ${{ steps.reports.outputs.artifact-id }}
+          BUNDLE_ARTIFACT_NAME: release-bundle-${{ needs.candidate.outputs.tag }}
+          REPORTS_ARTIFACT_NAME: release-reports-${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          artifact_deadline() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1" --jq .expires_at
+          }
+          bundle_deadline="$(artifact_deadline "$BUNDLE_ARTIFACT_ID")"
+          reports_deadline="$(artifact_deadline "$REPORTS_ARTIFACT_ID")"
+          # Recovery must start before the first artifact disappears.
+          if [[ "$bundle_deadline" < "$reports_deadline" ]]; then
+            deadline=$bundle_deadline
+          else
+            deadline=$reports_deadline
+          fi
+
+          now="$(date -u +%s)"
+          minimum="$((now + 29 * 24 * 60 * 60))"
+          if [ "$(date -u -d "$deadline" +%s)" -lt "$minimum" ]; then
+            echo "::error::Artifacts expire at $deadline, less than 29 days from now; the repository retention policy cannot cover the recovery window."
+            exit 1
+          fi
+
+          {
+            echo "### Verified release artifacts"
+            echo ""
+            echo "- Bundle: \`$BUNDLE_ARTIFACT_NAME\` (artifact id $BUNDLE_ARTIFACT_ID)"
+            echo "- Reports: \`$REPORTS_ARTIFACT_NAME\` (artifact id $REPORTS_ARTIFACT_ID)"
+            echo "- Recovery deadline: $deadline (UTC)"
+            echo ""
+            echo "Recovery must start before the deadline; both artifacts are deleted then."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "bundle-artifact-id=$BUNDLE_ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+          echo "reports-artifact-id=$REPORTS_ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+          echo "recovery-deadline=$deadline" >> "$GITHUB_OUTPUT"
   build-and-release:
     name: Build, Test, and Publish Release
     needs:
@@ -335,6 +671,7 @@ jobs:
       - cxx-archive-verify
       - release-wheels-test-linux
       - release-wheel-test-macos
+      - release-manifest
     runs-on: ubuntu-24.04
 
     steps:
@@ -343,6 +680,20 @@ jobs:
         with:
           ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
+
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
 
       - name: Validate release target
         env:
@@ -422,7 +773,7 @@ jobs:
       - name: Assert archives match every verification digest
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
-        run: bash scripts/release/check_verified_digests.sh verified dist "$TAG_NAME"
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/check_verified_digests.sh" verified dist "$TAG_NAME"
 
       - name: Create GitHub Release and Upload Assets
         uses: softprops/action-gh-release@v3
@@ -467,13 +818,27 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Tag pinned source
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
         run: |
           set -euo pipefail
-          bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+          bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
 
       - name: Build standalone C archive
         env:
@@ -538,6 +903,22 @@ jobs:
           ref: ${{ needs.candidate.outputs.sha }}
           persist-credentials: false
 
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # The bind-mounted workspace is owned by the runner user, not root.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Download C archive
         uses: actions/download-artifact@v7
         with:
@@ -550,8 +931,10 @@ jobs:
           VSAG_MAX_GLIBC: '2.28'
         run: |
           set -euo pipefail
-          bash scripts/release/check_c_archive.sh \
-            "dist/vsag-c-$TAG_NAME-linux-x86_64.tar.gz" "$TAG_NAME" dist/release-c-report
+          # Compile the candidate's own client; github.workspace is the host path in containers.
+          VSAG_C_CLIENT_SOURCE="$GITHUB_WORKSPACE/tests/c_client/vsag_c_client.c" \
+            bash "$RUNNER_TEMP/release-tooling/scripts/release/check_c_archive.sh" \
+              "dist/vsag-c-$TAG_NAME-linux-x86_64.tar.gz" "$TAG_NAME" dist/release-c-report
 
       - name: Upload verification report
         if: always()
@@ -589,11 +972,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Tag pinned commit with the final version
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           RELEASE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: bash ./scripts/release/tag_source.sh "$TAG_NAME" "$RELEASE_SHA"
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$RELEASE_SHA"
 
       - name: Build both libstdc++ ABI archives
         env:
@@ -727,6 +1124,20 @@ jobs:
         with:
           ref: ${{ needs.candidate.outputs.sha }}
           persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Download release C++ archives
         uses: actions/download-artifact@v7
         with:
@@ -772,7 +1183,7 @@ jobs:
       - name: Check archive layout, metadata and exported symbols
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
-        run: bash scripts/release/check_cxx_archive.sh "$RUNNER_TEMP/vsag-install" "$TAG_NAME"
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/check_cxx_archive.sh" "$RUNNER_TEMP/vsag-install" "$TAG_NAME"
       - name: Compile, link and run the installed C++17 client
         env:
           COMPILER: ${{ matrix.compiler }}
@@ -978,11 +1389,25 @@ jobs:
           ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Tag the pinned release commit
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
-        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
       - uses: ./.github/actions/python-wheel-build
         with:
           arch: ${{ matrix.arch }}
@@ -1003,11 +1428,25 @@ jobs:
           ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Tag the pinned release commit
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
-        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
       - uses: ./.github/actions/python-wheel-build-macos
         with:
           artifact: release-wheel-macos-arm64
@@ -1021,16 +1460,12 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     steps:
+      # This job only inspects the already-built wheels, so it runs the verifier from the
+      # workflow commit instead of checking out the candidate source at all.
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.candidate.outputs.sha }}
-          fetch-depth: 0
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - name: Tag the pinned release commit
-        env:
-          TAG_NAME: ${{ needs.candidate.outputs.tag }}
-          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
-        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -1085,11 +1520,25 @@ jobs:
           ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Tag the pinned release commit
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
-        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -1103,7 +1552,7 @@ jobs:
       - name: Assert the installed release version
         env:
           RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
-        run: python3 scripts/release/check_release_wheels.py --installed --version "$RELEASE_VERSION"
+        run: python3 "$RUNNER_TEMP/release-tooling/scripts/release/check_release_wheels.py" --installed --version "$RELEASE_VERSION"
 
   release-wheel-test-macos:
     name: Install and test the release wheel on macOS arm64
@@ -1122,11 +1571,25 @@ jobs:
           ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
       - name: Tag the pinned release commit
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
-        run: bash scripts/release/tag_source.sh "$TAG_NAME" "$PINNED_SHA"
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -1148,7 +1611,7 @@ jobs:
           set -euo pipefail
           python3 -m venv release-venv
           release-venv/bin/python -m pip install --quiet wheelhouse/*.whl "numpy==$RELEASE_TEST_NUMPY"
-          python3 scripts/release/check_release_wheels.py --installed \
+          python3 "$RUNNER_TEMP/release-tooling/scripts/release/check_release_wheels.py" --installed \
             --version "$RELEASE_VERSION" --python release-venv/bin/python
       - name: Upload wheel test report
         if: always()

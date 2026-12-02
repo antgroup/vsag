@@ -283,7 +283,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     def test_release_gates_pin_candidate_and_follow_it(self):
         order = list(self.jobs)
-        self.assertEqual(order[:4], ["candidate", *self.names, "build-and-release"])
+        self.assertEqual(order[:4], ["candidate", *self.names, "release-manifest"])
+        self.assertEqual(order[4], "build-and-release")
         for name in self.names:
             job = self.jobs[name]
             self.assertEqual(job["needs"], "candidate", name)
@@ -342,15 +343,20 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     def test_release_gate_commands_and_artifact(self):
         compatibility, concurrency = self.runs[self.names[0]], self.runs[self.names[1]]
-        for expected in ("scripts/release/fetch_compatibility_fixtures.py",
-                         "--manifest scripts/release/compatibility_fixtures.json",
+        for expected in ('$RUNNER_TEMP/release-tooling/scripts/release/fetch_compatibility_fixtures.py',
+                         '--manifest "$RUNNER_TEMP/release-tooling/scripts/release/compatibility_fixtures.json"',
                          "make release VSAG_ENABLE_TOOLS=ON",
                          "scripts/check_compatibility.sh", "--check-log"):
             self.assertIn(expected, compatibility)
         for expected in ("make release VSAG_ENABLE_TESTS=ON",
                          "./build-release/tests/functests", DAILY_CASES[0], DAILY_CASES[1],
-                         "--reporter junit", "--out", "check_concurrency_report.py"):
+                         "--reporter junit", "--out",
+                         '$RUNNER_TEMP/release-tooling/scripts/release/check_concurrency_report.py'):
             self.assertIn(expected, concurrency)
+        # Both gates extract the verifiers from the workflow commit before using them.
+        for name in self.names:
+            names = [step.get("name") for step in self.jobs[name]["steps"]]
+            self.assertIn("Extract release tooling from the workflow commit", names, name)
         self.assertNotIn("--allow-running-no-tests", concurrency)
         # Catch2 accumulates separate positional specs into one AND filter, so both case
         # names must be a single comma-separated test spec.

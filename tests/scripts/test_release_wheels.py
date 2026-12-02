@@ -251,8 +251,9 @@ class ReleaseWheelCheckTests(unittest.TestCase):
 
 
 class ReleaseWheelWorkflowTests(unittest.TestCase):
-    JOBS = ('release-wheels-linux', 'release-wheel-macos', 'release-wheels-check',
+    JOBS = ('release-wheels-linux', 'release-wheel-macos',
             'release-wheels-test-linux', 'release-wheel-test-macos')
+    TAG = 'bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh"'
 
     def test_release_wheel_jobs_pin_and_tag_the_candidate(self):
         release = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'release'}
@@ -263,14 +264,17 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
                 self.assertIn('needs.candidate.outputs.sha', body)
                 self.assertNotIn('github.sha', body)
                 self.assertIn('persist-credentials: false', body)
-                self.assertIn('bash scripts/release/tag_source.sh', body)
+                self.assertIn(self.TAG, body)
+                self.assertIn('Extract release tooling from the workflow commit', body)
                 self.assertTrue(condition('release.yml', name, release))
                 self.assertFalse(condition('release.yml', name,
                                            dict(release, **{'inputs.operation': 'wheels'})))
                 self.assertFalse(condition('release.yml', name,
                                            {'github.event_name': 'push'}))
-                tag = body.index('bash scripts/release/tag_source.sh')
-                self.assertGreater(tag, body.index('- uses: actions/checkout'))
+                tag = body.index(self.TAG)
+                extraction = body.index('Extract release tooling from the workflow commit')
+                self.assertGreater(extraction, body.index('- uses: actions/checkout'))
+                self.assertLess(extraction, tag)
                 markers = [marker for marker in (
                     'uses: ./.github/actions/python-wheel-build',
                     'uses: ./.github/actions/python-wheel-test',
@@ -280,6 +284,19 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
                 for marker in markers:
                     self.assertLess(tag, body.index(marker), marker)
                 self.assertIn('permissions:\n      contents: read', body)
+
+    def test_wheel_name_check_runs_the_verifier_from_the_workflow_commit(self):
+        # The wheel-name check only inspects built artifacts, so it must not pin the candidate
+        # source: verifier fixes ship with the workflow, not with a new release source.
+        body = job('release.yml', 'release-wheels-check')
+        checkout = re.search(r'(?m)^      - uses: actions/checkout@v5\n((?:        .*\n)+)', body)
+        self.assertIsNotNone(checkout)
+        self.assertIn('ref: ${{ github.workflow_sha }}', checkout[1])
+        self.assertIn('persist-credentials: false', checkout[1])
+        self.assertNotIn('needs.candidate.outputs.sha', body)
+        self.assertNotIn('tag_source.sh', body)
+        self.assertNotIn('$RUNNER_TEMP/release-tooling', body)
+        self.assertIn('python3 scripts/release/check_release_wheels.py', body)
 
     def test_release_wheel_build_matrix_and_test_wiring(self):
         linux = job('release.yml', 'release-wheels-linux')
@@ -308,7 +325,7 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
         self.assertIn('uses: ./.github/actions/python-wheel-test', linux_test)
         self.assertIn('source-sha: ${{ needs.candidate.outputs.sha }}', linux_test)
         self.assertIn('artifact: release-wheel-${{ matrix.arch }}', linux_test)
-        self.assertIn('check_release_wheels.py --installed', linux_test)
+        self.assertIn('check_release_wheels.py" --installed', linux_test)
         self.assertIn('{arch: aarch64, runner: ubuntu-24.04-arm}', linux_test)
 
         macos_test = job('release.yml', 'release-wheel-test-macos')
@@ -316,7 +333,7 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
         self.assertIn('runs-on: macos-15', macos_test)
         self.assertIn('SOURCE_SHA: ${{ needs.candidate.outputs.sha }}', macos_test)
         self.assertIn('scripts/ci/macos_wheel_ci.py test', macos_test)
-        self.assertIn('check_release_wheels.py --installed', macos_test)
+        self.assertIn('check_release_wheels.py" --installed', macos_test)
 
     def test_macos_wheel_test_report_upload_and_numpy_pin(self):
         macos_test = job('release.yml', 'release-wheel-test-macos')
@@ -337,7 +354,7 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
         self.assertIn(upload, macos_test)
         # The report exists even when the gate fails, so it is uploaded after the assertions.
         self.assertGreater(macos_test.index(upload),
-                           macos_test.index('check_release_wheels.py --installed'))
+                           macos_test.index('check_release_wheels.py" --installed'))
         # The NumPy line is declared once at job level and read by every consumer.
         self.assertRegex(macos_test,
                          r"(?m)^    env:\n(?:      #.*\n)*      RELEASE_TEST_NUMPY: '2\.\*'\n    steps:\n")
