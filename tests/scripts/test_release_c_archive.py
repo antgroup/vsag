@@ -2,6 +2,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -272,6 +273,13 @@ class CheckCArchiveTests(unittest.TestCase):
              '-I', str(ROOT / 'include'), '-fsyntax-only', str(REAL_CLIENT)],
             capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_real_client_passes_struct_name_lint(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/linters/check-struct-names.py'),
+             '--root', str(ROOT), str(REAL_CLIENT)],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class CArchiveBuildScriptTests(unittest.TestCase):

@@ -49,7 +49,7 @@ check(vsag_error_t* error, const char* what) {
 }
 
 // A growable byte buffer owned by this client, used by the serialization callbacks.
-struct memory_storage {
+struct MemoryStorage {
     unsigned char* data;
     uint64_t size;
     uint64_t capacity;
@@ -57,7 +57,7 @@ struct memory_storage {
 
 static int32_t
 write_storage(void* user_data, uint64_t offset, uint64_t size, const void* data) {
-    struct memory_storage* storage = (struct memory_storage*)user_data;
+    struct MemoryStorage* storage = (struct MemoryStorage*)user_data;
     const uint64_t end = offset + size;
     if (end < offset) {
         return -1;
@@ -86,7 +86,7 @@ write_storage(void* user_data, uint64_t offset, uint64_t size, const void* data)
 
 static int32_t
 read_storage(void* user_data, uint64_t offset, uint64_t size, void* dest) {
-    const struct memory_storage* storage = (const struct memory_storage*)user_data;
+    const struct MemoryStorage* storage = (const struct MemoryStorage*)user_data;
     if (offset + size < offset || offset + size > storage->size) {
         return -1;
     }
@@ -98,7 +98,7 @@ read_storage(void* user_data, uint64_t offset, uint64_t size, void* dest) {
 
 static uint64_t
 size_storage(void* user_data) {
-    return ((const struct memory_storage*)user_data)->size;
+    return ((const struct MemoryStorage*)user_data)->size;
 }
 
 // Deterministic vectors: query i is a copy of base vector i, so its nearest neighbour is
@@ -179,7 +179,7 @@ main(void) {
     vsag_dataset_t* queries = NULL;
     vsag_index_t* index = NULL;
     vsag_index_t* loaded = NULL;
-    struct memory_storage storage;
+    struct MemoryStorage storage;
     int64_t num_elements = 0;
     int64_t i = 0;
     int status = 1;
