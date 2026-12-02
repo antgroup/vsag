@@ -332,20 +332,10 @@ jobs:
       - c-archive-verify
       - release-compatibility
       - release-hgraph-concurrency
+      - cxx-archive-verify
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: false
-          docker-images: false
-          swap-storage: true
-
       - name: Checkout code
         uses: actions/checkout@v5
         with:
@@ -353,7 +343,6 @@ jobs:
           fetch-depth: 0
 
       - name: Validate release target
-        id: release_target
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
@@ -390,60 +379,48 @@ jobs:
             exit 1
           fi
 
-          git tag "$TAG_NAME" "$release_sha"
-          described="$(git describe --tags --always --dirty --match "v*")"
-          if [ "$described" != "$TAG_NAME" ]; then
-            echo "::error::Expected git describe to return '$TAG_NAME' for the pinned commit but it returned '$described'; another 'v*' tag on '$release_sha' would change the package and embedded version."
-            exit 1
-          fi
-          echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
+      - name: Download verified release C++ archives
+        uses: actions/download-artifact@v7
+        with:
+          name: release-cxx-archives
+          path: dist
 
-      - name: Package release assets
+      - name: Verify archives are exactly the validated build
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
         run: |
           set -euo pipefail
-          echo "Packaging release assets for $TAG_NAME..."
-          bash ./scripts/release/dist.sh
 
-      - name: Add build metadata to release assets
-        env:
-          RELEASE_SHA: ${{ steps.release_target.outputs.sha }}
-          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
-          SOURCE_REF: main
-          TAG_NAME: ${{ needs.candidate.outputs.tag }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          assets=(dist/*.tar.gz)
-          if [ ${#assets[@]} -eq 0 ]; then
-            echo "No release assets found in dist/."
+          sums="dist/SHA256SUMS"
+          if [ ! -f "$sums" ]; then
+            echo "::error::The C++ archive job did not record archive digests."
             exit 1
           fi
 
-          workdir="$(mktemp -d)"
-          trap 'rm -rf "$workdir"' EXIT
+          expected=( "vsag-$TAG_NAME-pre-cxx11-abi.tar.gz" "vsag-$TAG_NAME-cxx11-abi.tar.gz" )
+          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+          recorded_sorted="$(awk '{print $2}' "$sums" | sed 's/^\*//' | LC_ALL=C sort)"
+          published_sorted="$(find dist -maxdepth 1 -type f -name '*.tar.gz' -printf '%f\n' | LC_ALL=C sort)"
+          if [ "$recorded_sorted" != "$expected_sorted" ] ||
+             [ "$published_sorted" != "$expected_sorted" ]; then
+            echo "::error::Expected exactly the two validated C++ archives '${expected[*]}'; recorded '${recorded_sorted:-nothing}', published '${published_sorted:-nothing}'."
+            exit 1
+          fi
 
-          cat > "$workdir/BUILD_INFO" <<EOF
-          tag=$TAG_NAME
-          version=$RELEASE_VERSION
-          commit=$RELEASE_SHA
-          source_ref=$SOURCE_REF
-          repository=$GITHUB_REPOSITORY
-          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          EOF
+          cd dist
+          sha256sum --check --strict SHA256SUMS
 
-          for asset in "${assets[@]}"; do
-            asset_name="$(basename "$asset")"
-            asset_dir="$workdir/$asset_name.contents"
-            mkdir -p "$asset_dir"
+      - name: Download verified archive digests
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-cxx-verified-*
+          merge-multiple: true
+          path: verified
 
-            tar -xzf "$asset" -C "$asset_dir"
-            install -m 0644 "$workdir/BUILD_INFO" "$asset_dir/vsag/BUILD_INFO"
-            tar -czf "$asset" -C "$asset_dir" vsag
-          done
+      - name: Assert archives match every verification digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: bash scripts/release/check_verified_digests.sh verified dist "$TAG_NAME"
 
       - name: Create GitHub Release and Upload Assets
         uses: softprops/action-gh-release@v3
@@ -582,6 +559,276 @@ jobs:
           path: dist/release-c-report
           if-no-files-found: warn
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  cxx-archives:
+    name: Build release C++ archives
+    needs:
+      - candidate
+    runs-on: ubuntu-24.04
+    # The last in-job dist.sh run took about 155 minutes; keep headroom for slower runners.
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: true
+
+      - name: Checkout pinned release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag pinned commit with the final version
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash ./scripts/release/tag_source.sh "$TAG_NAME" "$RELEASE_SHA"
+
+      - name: Build both libstdc++ ABI archives
+        env:
+          COMPILE_JOBS: 6
+        run: bash ./scripts/release/dist.sh
+
+      - name: Add build metadata to release archives
+        env:
+          RELEASE_SHA: ${{ needs.candidate.outputs.sha }}
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+          SOURCE_REF: main
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          expected=("vsag-$TAG_NAME-pre-cxx11-abi.tar.gz" "vsag-$TAG_NAME-cxx11-abi.tar.gz")
+          assets=()
+          unexpected=()
+          for asset in dist/*.tar.gz; do
+            asset_name="$(basename "$asset")"
+            if [[ " ${expected[*]} " == *" $asset_name "* ]]; then
+              assets+=("$asset")
+            else
+              unexpected+=("$asset_name")
+            fi
+          done
+          if [ ${#unexpected[@]} -ne 0 ] || [ ${#assets[@]} -ne 2 ]; then
+            echo "::error::dist/ must contain exactly: ${expected[*]}; unexpected: ${unexpected[*]:-none}"
+            exit 1
+          fi
+
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+
+          cat > "$workdir/BUILD_INFO" <<EOF
+          tag=$TAG_NAME
+          version=$RELEASE_VERSION
+          commit=$RELEASE_SHA
+          source_ref=$SOURCE_REF
+          repository=$GITHUB_REPOSITORY
+          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+
+          for asset in "${assets[@]}"; do
+            asset_name="$(basename "$asset")"
+            asset_dir="$workdir/$asset_name.contents"
+            mkdir -p "$asset_dir"
+
+            tar -xzf "$asset" -C "$asset_dir"
+            install -m 0644 "$workdir/BUILD_INFO" "$asset_dir/vsag/BUILD_INFO"
+            tar -czf "$asset" -C "$asset_dir" vsag
+          done
+
+      - name: Assert archive names and embedded release version
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          expected=( "vsag-$TAG_NAME-pre-cxx11-abi.tar.gz" "vsag-$TAG_NAME-cxx11-abi.tar.gz" )
+          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+          actual_sorted="$(find dist -maxdepth 1 -type f -name '*.tar.gz' -printf '%f\n' | LC_ALL=C sort)"
+          if [ "$actual_sorted" != "$expected_sorted" ]; then
+            echo "::error::Expected exactly '${expected[*]}' but dist/ contains '${actual_sorted:-nothing}'."
+            exit 1
+          fi
+
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+
+          for archive in "${expected[@]}"; do
+            extracted="$workdir/$archive.contents"
+            mkdir -p "$extracted"
+            tar -xzf "dist/$archive" -C "$extracted"
+
+            library=
+            while IFS= read -r candidate; do
+              library=$candidate
+              break
+            done < <(find "$extracted/vsag/lib" -maxdepth 1 -type f -name 'libvsag.so*' -print | LC_ALL=C sort)
+            if [ -z "$library" ]; then
+              echo "::error::$archive does not contain vsag/lib/libvsag.so."
+              exit 1
+            fi
+            strings -a "$library" > "$workdir/$archive.strings"
+            if ! grep -Fxq -- "VSAG_RELEASE_VERSION=$TAG_NAME" "$workdir/$archive.strings"; then
+              echo "::error::$archive/libvsag.so does not embed the release version marker 'VSAG_RELEASE_VERSION=$TAG_NAME'; the container build did not see the release tag."
+              exit 1
+            fi
+          done
+
+      - name: Record archive digests
+        run: |
+          set -euo pipefail
+
+          cd dist
+          sha256sum -- *.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          {
+            echo '### Release C++ archive digests'
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release C++ archives
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-cxx-archives
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  cxx-archive-verify:
+    name: Verify release C++ archive (${{ matrix.compiler }}, ABI ${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - gcc13
+          - clang20
+        abi: [0, 1]
+    steps:
+      - name: Checkout pinned release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+      - name: Download release C++ archives
+        uses: actions/download-artifact@v7
+        with:
+          name: release-cxx-archives
+          path: ${{ runner.temp }}/dist
+      - name: Install toolchain and archive runtime dependencies
+        run: |
+          set -euo pipefail
+          sudo bash scripts/deps/install_toolchain_ubuntu.sh
+          # libvsag.so NEEDED entries on Ubuntu 24.04: libaio, the GNU OpenMP runtime and glibc.
+          # Everything else comes from the base image and the compiler runtime packages;
+          # check_compatibility.sh still fails on any unresolved entry.
+          sudo apt-get install -y --no-install-recommends libaio1t64 libgomp1
+          # The archives are built in manylinux images against libaio.so.1, while Ubuntu 24.04
+          # only ships the time64 rebuild, whose x86_64 ABI is identical.
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then
+            sudo ln -sfn libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
+            sudo ldconfig
+          fi
+          ldd --version | head -n 1
+          readlink -f /usr/lib/x86_64-linux-gnu/libaio.so.1
+      - name: Install matching ABI archive
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+
+          case "$ABI" in
+            0) suffix=pre-cxx11-abi; baseline=2.17 ;;
+            1) suffix=cxx11-abi; baseline=2.28 ;;
+            *)
+              echo "::error::Unsupported ABI '$ABI'."
+              exit 1
+              ;;
+          esac
+          echo "VSAG_GLIBC_BASELINE=$baseline" >> "$GITHUB_ENV"
+
+          rm -rf "$RUNNER_TEMP/vsag-install"
+          mkdir -p "$RUNNER_TEMP/vsag-install"
+          tar -xzf "$RUNNER_TEMP/dist/vsag-$TAG_NAME-$suffix.tar.gz" \
+            -C "$RUNNER_TEMP/vsag-install" --strip-components=1
+      - name: Check archive layout, metadata and exported symbols
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: bash scripts/release/check_cxx_archive.sh "$RUNNER_TEMP/vsag-install" "$TAG_NAME"
+      - name: Compile, link and run the installed C++17 client
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          case "$COMPILER" in
+            gcc13) export CC=gcc-13 CXX=g++-13 ;;
+            clang20) export CC=clang-20 CXX=clang++-20 ;;
+            *)
+              echo "Unknown compiler: $COMPILER" >&2
+              exit 1
+              ;;
+          esac
+          VSAG_MAX_GLIBC="$VSAG_GLIBC_BASELINE" bash scripts/release/check_compatibility.sh \
+            "$RUNNER_TEMP/vsag-install" "$ABI" "$RUNNER_TEMP/report"
+      - name: Record the verified archive digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+
+          case "$ABI" in
+            0) suffix=pre-cxx11-abi ;;
+            1) suffix=cxx11-abi ;;
+            *)
+              echo "::error::Unsupported ABI '$ABI'."
+              exit 1
+              ;;
+          esac
+
+          mkdir -p "$RUNNER_TEMP/verified"
+          (
+            cd "$RUNNER_TEMP/dist"
+            sha256sum "vsag-$TAG_NAME-$suffix.tar.gz"
+          ) > "$RUNNER_TEMP/verified/${{ matrix.compiler }}-abi${{ matrix.abi }}.sha256"
+          cat "$RUNNER_TEMP/verified/${{ matrix.compiler }}-abi${{ matrix.abi }}.sha256" \
+            >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the verified archive digest
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-cxx-verified-${{ matrix.compiler }}-abi${{ matrix.abi }}
+          path: ${{ runner.temp }}/verified/*.sha256
+          if-no-files-found: error
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-cxx-verify-${{ matrix.compiler }}-abi${{ matrix.abi }}
+          path: ${{ runner.temp }}/report
+          if-no-files-found: warn
+    needs:
+      - candidate
+      - cxx-archives
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+    permissions:
+      contents: read
   toolchain-installed-client:
     runs-on: ubuntu-24.04
     strategy:

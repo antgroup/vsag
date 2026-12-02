@@ -698,7 +698,8 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(re.findall(r'--(role|version|sha)\b', validate['run']),
                          ['role', 'role', 'version', 'sha'])
 
-        for name in ('build-and-release', 'toolchain-installed-client', 'toolchain-source-baseline'):
+        for name in ('build-and-release', 'cxx-archives', 'cxx-archive-verify',
+                     'toolchain-installed-client', 'toolchain-source-baseline'):
             body = job('release.yml', name)
             self.assertIn('candidate', re.findall(r'^      - (\S+)$', body, re.M), name)
             self.assertIn('needs.candidate.outputs.sha', body, name)

@@ -226,7 +226,7 @@ VSAG 会在配置 / 构建阶段下载第三方库。在离线或网络受限的
 如果要在 GitHub 上手动发布 Release，请在 `main` 分支上运行 `Release` 工作流，选择 `operation=release` 并填写以下参数：
 
 - `release_version`：稳定版本号 `X.Y.Z`（不带 `v` 前缀）。工作流据此推导发布标签 `vX.Y.Z`，该标签不能已存在于远端。
-- `source_sha`：要发布的完整 40 位 commit SHA，必须是 `main` 上可达的提交。
+- `source_sha`：要发布的完整 40 位 commit SHA，必须是 `main` 上可达的提交。候选提交的 `scripts/release/` 必须与执行发布的工作流版本完全一致（发布任务从固定的候选提交运行这些脚本），否则会在 candidate 阶段被拒绝，需要选择更新的 `source_sha`。
 
 只有仓库角色为 `Maintain` 或 `Admin` 的用户才能启动该工作流。其他发起人、非 `main` 的分支、非法版本号或在 `main` 之外的提交都会在开始构建前被拒绝。所有 job 都基于该固定提交构建，即使运行期间 `main` 继续前进，发布内容也保持不变。不支持预发布版本。
 
@@ -284,6 +284,43 @@ cc -std=c11 -I<prefix>/include client.c -L<prefix>/lib -lvsag_c
 的产物。随后它把 `tests/c_client/vsag_c_client.c` 当作纯 C 客户端编译（`-std=c11`，不带 `-lstdc++`，
 并链接 `-lm`），并用包中的库运行。`Release` 工作流在 AlmaLinux 8（glibc 2.28）容器中运行该校验，因此
 产物在支持的最老 glibc 上得到验证。该 C 产物当前由工作流构建并校验，但尚未发布。
+
+### 发布用 C++ 压缩包
+
+两个 Linux x86_64 C++ 压缩包 `vsag-vX.Y.Z-pre-cxx11-abi.tar.gz` 与
+`vsag-vX.Y.Z-cxx11-abi.tar.gz` 只基于固定的 `source_sha` 构建一次。容器构建前，
+`scripts/release/tag_source.sh` 会用最终版本号给检出的提交打标签，并断言 `git describe`
+只会解析出该标签，因此 `libvsag.so` 中嵌入的版本与 `BUILD_INFO` 记录的版本就是发布版本。
+每个压缩包都必须包含精确、带分隔符的标记 `VSAG_RELEASE_VERSION=<tag>`；由其他修订构建的库
+（例如 `v9.9.90` 或 `v9.9.9-dirty`）不会被当作子串命中，而是直接失败。
+
+随后按用户实际获取的方式校验每个压缩包：下载到干净的 Ubuntu 24.04 环境、安装，并针对每种
+受支持的 libstdc++ ABI，分别使用 GCC 13 与 Clang 20 执行以下检查：
+
+- 使用匹配的 `_GLIBCXX_USE_CXX11_ABI` 值编译、链接并运行 C++17 客户端；
+- 最高所需的 glibc 符号版本不超过压缩包基线：pre-C++11 ABI 为 2.17（manylinux2014），
+  C++11 ABI 为 2.28（manylinux_2_28）；
+- `libvsag.so` 导出 `vsag::init()`、`vsag::version()` 与 `vsag::Factory::CreateIndex(...)`，
+  嵌入精确的 `VSAG_RELEASE_VERSION=vX.Y.Z` 标记，并附带公开头文件、`vsag` CMake 包，以及与
+  tag、version、commit 匹配的 `BUILD_INFO`；
+- 所有 `NEEDED` 条目均可解析，且 `RPATH`/`RUNPATH` 中不残留构建机路径。
+
+发布前必须通过两道相互独立的校验。源码构建校验会在固定提交上用 GCC 13 与 Clang 20、针对
+两种 libstdc++ ABI 从源码构建 VSAG，运行既有单元测试，审计 debug 与 release 产物的 C++
+标准等级，并针对安装后的库编译运行 C++17 客户端。压缩包校验则按用户实际获取的方式校验
+上述两个压缩包。只有两道校验都通过才会发布；同时，发布要求压缩包的实际字节与每个成功的
+压缩包校验任务记录的 SHA-256 摘要一致：每个校验任务都会记录它所校验压缩包的摘要，发布
+任务会断言四条记录齐备、每个压缩包各有两条匹配记录，且每条记录的摘要都等于它即将上传的
+文件摘要。因此发布阶段只会重新上传已被校验任务记录摘要的压缩包，这并不等于声称独立重建
+可以逐字节复现。
+
+两个压缩包在构建时需要按对应 ABI 配置的 C++17 工具链（`-D_GLIBCXX_USE_CXX11_ABI=0` 或
+`1`，不匹配会导致链接失败），运行时需要以下库，主流发行版均已提供：不低于上述基线的
+glibc、`libaio`（`libaio.so.1`）、GNU OpenMP 运行时（`libgomp.so.1`）、`libm` 与
+`libgcc_s`。C++ 标准库已静态链接进 `libvsag.so`，因此该压缩包不会额外引入 `libstdc++`
+运行时依赖；客户端仍会从自己的工具链链接标准库。Ubuntu 24.04 及更高版本只提供 libaio 的
+time64 重建版本 `libaio.so.1t64`，此时需要为压缩包创建 `libaio.so.1` 兼容链接，校验环境
+即按此方式准备。
 
 ### Datacell 编译并行度
 
