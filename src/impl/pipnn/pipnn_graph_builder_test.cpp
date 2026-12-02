@@ -2280,3 +2280,240 @@ TEST_CASE("PiPNN cached target positions widen across leaf size boundaries", "[u
     REQUIRE(cache.Row(0).Get(0).target == limit);
     REQUIRE(cache.Row(0).Distance(0) == 2.5F);
 }
+
+TEST_CASE("PiPNN validates build_quantization_type parameter", "[ut][pipnn]") {
+    vsag::PiPNNGraphBuilderParameter param;
+    REQUIRE(param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_FP32);
+    REQUIRE_NOTHROW(param.Validate(16));
+
+    // Legacy JSON without pipnn_build_quantization_type defaults to fp32.
+    auto legacy = param.ToJson();
+    legacy.Erase(vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE);
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+    param.FromJson(legacy);
+    REQUIRE(param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_FP32);
+
+    // Explicit sq8_local round-trips cleanly.
+    vsag::JsonType json;
+    json[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("sq8_local");
+    param.FromJson(json);
+    REQUIRE(param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL);
+    REQUIRE(param.ToJson()[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].GetString() ==
+            "sq8_local");
+    REQUIRE_NOTHROW(param.Validate(16));
+
+    // Unsupported string values fail validation.
+    json[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("sq8");
+    param.FromJson(json);
+    REQUIRE_THROWS(param.Validate(16));
+
+    // Non-string values fail parsing.
+    json[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetInt(8);
+    REQUIRE_THROWS(param.FromJson(json));
+
+    // Dimensions > 65535 are rejected for sq8_local to prevent integer dot overflow.
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+    auto common = MakeCommonParam(8);
+    REQUIRE_THROWS(vsag::PiPNNGraphBuilder(param, 65536, common.metric_, common.allocator_.get()));
+
+    // sq8_local is rejected when incremental Add is enabled or when calling Update directly.
+    param.incremental_add = true;
+    REQUIRE_THROWS(param.Validate(16));
+    param.incremental_add = false;
+    {
+        auto* allocator = common.allocator_.get();
+        auto graph = MakeGraph(common, 8, 8);
+        auto vectors = MakeVectors(4, 8);
+        vsag::Vector<vsag::InnerIdType> ids(allocator);
+        for (uint32_t i = 0; i < 4; ++i) {
+            ids.emplace_back(i);
+        }
+        auto rows = MakeRows(vectors, ids, 8, allocator);
+        vsag::PiPNNGraphBuilder sq8_builder(param, 8, common.metric_, allocator);
+        vsag::PiPNNIncrementalState state;
+        REQUIRE_THROWS(sq8_builder.Update(graph, ids, rows, state));
+    }
+
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_FP32;
+    REQUIRE_NOTHROW(vsag::PiPNNGraphBuilder(param, 65536, common.metric_, common.allocator_.get()));
+}
+
+TEST_CASE("PiPNN sq8_local preserves invariants and serial-parallel determinism across metrics",
+          "[ut][pipnn]") {
+    const auto metric = GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR,
+                                 vsag::MetricType::METRIC_TYPE_IP,
+                                 vsag::MetricType::METRIC_TYPE_COSINE);
+    constexpr uint64_t count = 320;
+    constexpr uint64_t dimensions = 64;
+    auto common = MakeCommonParam(dimensions, metric);
+    auto* allocator = common.allocator_.get();
+    auto vectors = MakeVectors(count, dimensions);
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    for (uint64_t i = 0; i < count; ++i) {
+        ids.emplace_back(static_cast<vsag::InnerIdType>(i));
+    }
+    auto rows = MakeRows(vectors, ids, dimensions, allocator);
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 64;
+    param.min_leaf_size = 16;
+    param.leader_sample_rate = 0.05F;
+    param.fanout = {4, 2};
+    param.leaf_neighbor_count = 5;
+    param.reservoir_size = 32;
+    param.alpha = 1.2F;
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+
+    auto serial = MakeGraph(common, count, 16);
+    auto parallel = MakeGraph(common, count, 16);
+    vsag::PiPNNGraphBuilder(param, dimensions, metric, allocator).Build(serial, ids, rows);
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    pool->SetPoolSize(4);
+    vsag::PiPNNGraphBuilder(param, dimensions, metric, allocator, pool.get(), 4)
+        .Build(parallel, ids, rows);
+
+    RequireGraphInvariants(serial, ids, 16, allocator);
+    RequireGraphInvariants(parallel, ids, 16, allocator);
+    for (const auto id : ids) {
+        vsag::Vector<vsag::InnerIdType> expected(allocator), actual(allocator);
+        serial->GetNeighbors(id, expected);
+        parallel->GetNeighbors(id, actual);
+        REQUIRE(actual == expected);
+    }
+}
+
+TEST_CASE("PiPNN sq8_local supports native FP16 and BF16 rows", "[ut][pipnn]") {
+    const auto dtype = GENERATE(vsag::DataTypes::DATA_TYPE_FP16, vsag::DataTypes::DATA_TYPE_BF16);
+    const auto metric =
+        GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_COSINE);
+    constexpr uint64_t count = 160;
+    constexpr uint64_t dimensions = 32;
+    auto common = MakeCommonParam(dimensions, metric);
+    auto* allocator = common.allocator_.get();
+    auto fp32_vectors = MakeVectors(count, dimensions);
+    std::vector<uint16_t> half_storage(count * dimensions);
+    for (uint64_t i = 0; i < count * dimensions; ++i) {
+        half_storage[i] = dtype == vsag::DataTypes::DATA_TYPE_FP16
+                              ? vsag::generic::FloatToFP16(fp32_vectors[i])
+                              : vsag::generic::FloatToBF16(fp32_vectors[i]);
+    }
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    vsag::Vector<const uint16_t*> rows(allocator);
+    for (uint64_t i = 0; i < count; ++i) {
+        ids.emplace_back(static_cast<vsag::InnerIdType>(i));
+        rows.emplace_back(half_storage.data() + i * dimensions);
+    }
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 48;
+    param.min_leaf_size = 16;
+    param.reservoir_size = 24;
+    param.alpha = 1.2F;
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+
+    auto graph = MakeGraph(common, count, 12);
+    vsag::PiPNNGraphBuilder(param, dimensions, metric, allocator).Build(graph, ids, rows, dtype);
+    RequireGraphInvariants(graph, ids, 12, allocator);
+}
+
+TEST_CASE("PiPNN sq8_local integrates with adaptive pruning and build cache",
+          "[ut][pipnn][pipnn_cache]") {
+    constexpr uint64_t count = 128;
+    constexpr uint64_t dimensions = 16;
+    auto common = MakeCommonParam(dimensions, vsag::MetricType::METRIC_TYPE_L2SQR);
+    auto* allocator = common.allocator_.get();
+    auto vectors = MakeVectors(count + 32, dimensions);
+    std::mt19937 generator(42);
+    std::normal_distribution<float> distribution;
+    for (auto& value : vectors) {
+        value = distribution(generator);
+    }
+    vsag::Vector<vsag::InnerIdType> original_ids(allocator);
+    std::vector<std::string> original_sources;
+    for (uint32_t id = 0; id < count; ++id) {
+        original_ids.push_back(id);
+        original_sources.push_back("sq8-src-" + std::to_string(id));
+    }
+    auto original_rows = MakeRows(vectors, original_ids, dimensions, allocator);
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.reservoir_size = 32;
+    param.leaf_neighbor_count = 16;
+    param.min_leaf_size = 1;
+    param.alpha = 1.2F;
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+
+    // Adaptive pruning (step == 0 and step > 0) works cleanly with sq8_local.
+    {
+        auto g_base = MakeGraph(common, count, 8);
+        vsag::PiPNNGraphBuilder(param, dimensions, common.metric_, allocator)
+            .Build(g_base, original_ids, original_rows);
+        auto adaptive_param = param;
+        adaptive_param.adaptive_pruning = true;
+        adaptive_param.adaptive_pruning_adjust_step = 0.0F;
+        auto g_zero = MakeGraph(common, count, 8);
+        vsag::PiPNNGraphBuilder(adaptive_param, dimensions, common.metric_, allocator)
+            .Build(g_zero, original_ids, original_rows);
+        for (const auto id : original_ids) {
+            vsag::Vector<vsag::InnerIdType> a(allocator), b(allocator);
+            g_base->GetNeighbors(id, a);
+            g_zero->GetNeighbors(id, b);
+            REQUIRE(a == b);
+        }
+        adaptive_param.adaptive_pruning_adjust_step = 0.06F;
+        auto g_step = MakeGraph(common, count, 8);
+        vsag::PiPNNGraphBuilder(adaptive_param, dimensions, common.metric_, allocator)
+            .Build(g_step, original_ids, original_rows);
+        RequireGraphInvariants(g_step, original_ids, 8, allocator);
+    }
+
+    // Build cache policy isolates sq8_local from fp32 and reuses sq8_local snapshots cleanly.
+    std::shared_ptr<vsag::PiPNNBuildCache> sq8_snapshot;
+    auto g_cold = MakeGraph(common, count + 32, 8);
+    vsag::PiPNNGraphBuilder(param, dimensions, common.metric_, allocator)
+        .Build(g_cold, original_ids, original_rows, &original_sources, nullptr, &sq8_snapshot);
+    REQUIRE(sq8_snapshot != nullptr);
+
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    std::vector<std::string> sources;
+    for (uint32_t id = 0; id < count; ++id) {
+        if (id % 20 != 0) {
+            ids.push_back(id);
+        }
+    }
+    for (uint32_t id = count; ids.size() < count; ++id) {
+        ids.push_back(id);
+    }
+    for (const auto id : ids) {
+        sources.push_back("sq8-src-" + std::to_string(id));
+    }
+    auto rows = MakeRows(vectors, ids, dimensions, allocator);
+
+    // FP32 build must NOT reuse an sq8_local cache snapshot.
+    auto fp32_param = param;
+    fp32_param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_FP32;
+    std::shared_ptr<vsag::PiPNNBuildCache> fp32_result;
+    auto g_fp32 = MakeGraph(common, count + 32, 8);
+    vsag::PiPNNGraphBuilder(fp32_param, dimensions, common.metric_, allocator)
+        .Build(g_fp32, ids, rows, &sources, sq8_snapshot.get(), &fp32_result);
+    REQUIRE(fp32_result != nullptr);
+    REQUIRE(fp32_result->reused_rows == 0);
+
+    // Matching sq8_local build reuses graph rows and matches reference pruning.
+    std::shared_ptr<vsag::PiPNNBuildCache> sq8_warm_result;
+    auto g_reused = MakeGraph(common, count + 32, 8);
+    auto g_ref = MakeGraph(common, count + 32, 8);
+    vsag::PiPNNGraphBuilder(param, dimensions, common.metric_, allocator)
+        .Build(g_reused, ids, rows, &sources, sq8_snapshot.get(), &sq8_warm_result);
+    REQUIRE(sq8_warm_result != nullptr);
+    REQUIRE(sq8_warm_result->reused_graph_rows > 0);
+    sq8_snapshot->reuse_final_graph = false;
+    vsag::PiPNNGraphBuilder(param, dimensions, common.metric_, allocator)
+        .Build(g_ref, ids, rows, &sources, sq8_snapshot.get());
+    for (const auto id : ids) {
+        vsag::Vector<vsag::InnerIdType> actual(allocator), expected(allocator);
+        g_reused->GetNeighbors(id, actual);
+        g_ref->GetNeighbors(id, expected);
+        REQUIRE(actual == expected);
+    }
+}

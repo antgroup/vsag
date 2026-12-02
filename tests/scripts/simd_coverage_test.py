@@ -111,14 +111,47 @@ class ComparisonTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp) / "head.log"
             log.write_text("cpu sse >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx >> dist_support:Y + platform:Y = using:Y\n"
                            "cpu avx2 >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avxvnni >> dist_support:Y + platform:N = using:N\n"
                            "\x1b[0mcpu avx512f >> dist_support:Y + platform:N = using:N\n"
+                           "cpu avx512vnni >> dist_support:Y + platform:N = using:N\n"
                            "cpu avx512vpopcntdq >> dist_support:Y + platform:N = using:N\n"
                            "cpu neon >> dist_support:N + platform:N = using:N\n"
+                           "cpu neondotprod >> dist_support:N + platform:N = using:N\n"
                            "cpu sve >> dist_support:N + platform:N = using:N\n")
             self.assertEqual(coverage.unavailable_isa_files(log),
                              {"src/simd/avx512.cpp", "src/simd/avx512vpopcntdq.cpp",
-                              "src/simd/neon.cpp", "src/simd/sve.cpp"})
+                              "src/simd/pipnn_sq8_avx_vnni.cpp",
+                              "src/simd/pipnn_sq8_avx512.cpp",
+                              "src/simd/pipnn_sq8_avx512_vnni.cpp",
+                              "src/simd/neon.cpp", "src/simd/pipnn_sq8_neon.cpp",
+                              "src/simd/pipnn_sq8_neon_dotprod.cpp",
+                              "src/simd/sve.cpp"})
+
+    def test_runner_with_avx512_without_vnni_gates_only_vnni_steps(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "head.log"
+            log.write_text("cpu sse >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx2 >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avxvnni >> dist_support:Y + platform:N = using:N\n"
+                           "cpu avx512f >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512dq >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512bw >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512vl >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512vnni >> dist_support:Y + platform:N = using:N\n"
+                           "cpu avx512vpopcntdq >> dist_support:Y + platform:N = using:N\n"
+                           "cpu neon >> dist_support:N + platform:N = using:N\n"
+                           "cpu neondotprod >> dist_support:N + platform:N = using:N\n"
+                           "cpu sve >> dist_support:N + platform:N = using:N\n")
+            self.assertEqual(coverage.unavailable_isa_files(log),
+                             {"src/simd/avx512vpopcntdq.cpp",
+                              "src/simd/pipnn_sq8_avx_vnni.cpp",
+                              "src/simd/pipnn_sq8_avx512_vnni.cpp",
+                              "src/simd/neon.cpp", "src/simd/pipnn_sq8_neon.cpp",
+                              "src/simd/pipnn_sq8_neon_dotprod.cpp",
+                              "src/simd/sve.cpp"})
 
     def test_runner_with_every_step_enabled_marks_nothing_unavailable(self):
         with tempfile.TemporaryDirectory() as temp:
