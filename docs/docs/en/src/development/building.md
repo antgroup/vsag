@@ -208,7 +208,9 @@ with `operation=release` and these inputs:
 - `release_version`: the stable release version as `X.Y.Z` without the `v` prefix. The workflow
   derives the tag `vX.Y.Z`, which must not already exist on the remote.
 - `source_sha`: the full 40-character commit SHA to release; it must be a commit reachable from
-  `main`.
+  `main`. The candidate's `scripts/release/` must be identical to the workflow revision
+  running the release, because release jobs run those helpers from the pinned checkout;
+  otherwise the `candidate` job rejects it and a newer `source_sha` must be chosen.
 
 Only users with the `Maintain` or `Admin` repository role may start the workflow. Any other
 initiator, a non-`main` ref, an invalid version, or a commit outside `main` is rejected before any
@@ -280,6 +282,50 @@ client (`-std=c11`, no `-lstdc++`, linked with `-lm`), and runs it. The `Release
 that verifier in an AlmaLinux 8 (glibc 2.28) container, so the archive is proven on its
 oldest supported glibc. The C archive is built and verified by the workflow but not
 published yet.
+
+### Release C++ archives
+
+The two Linux x86_64 C++ archives, `vsag-vX.Y.Z-pre-cxx11-abi.tar.gz` and
+`vsag-vX.Y.Z-cxx11-abi.tar.gz`, are built exactly once from the pinned `source_sha`. Before the
+container build, `scripts/release/tag_source.sh` tags the checked-out commit with the final
+version and asserts that `git describe` resolves to that tag alone, so the version embedded in
+`libvsag.so` and recorded in `BUILD_INFO` is the release version. Each archive must contain the
+exact, delimited marker `VSAG_RELEASE_VERSION=<tag>`; a library built from another revision (for
+example `v9.9.90` or `v9.9.9-dirty`) fails instead of matching the tag as a substring.
+
+Each archive is then verified the way users receive it: downloaded into a clean Ubuntu 24.04
+environment, installed, and exercised once per supported libstdc++ ABI with GCC 13 and Clang 20.
+For every combination the workflow checks that
+
+- a C++17 client compiles, links and runs against the archive with the matching
+  `_GLIBCXX_USE_CXX11_ABI` value;
+- the highest required glibc symbol version stays within the archive baseline: 2.17 for the
+  pre-C++11 ABI (manylinux2014) and 2.28 for the C++11 ABI (manylinux_2_28);
+- `libvsag.so` exports `vsag::init()`, `vsag::version()` and `vsag::Factory::CreateIndex(...)`,
+  embeds the exact `VSAG_RELEASE_VERSION=vX.Y.Z` marker, and ships the public headers, the `vsag`
+  CMake package and a `BUILD_INFO` whose tag, version and commit match;
+- every `NEEDED` entry resolves and no build-machine path leaks into `RPATH`/`RUNPATH`.
+
+Two independent gates must pass before anything is published. The source-build check builds the
+pinned commit from source with GCC 13 and Clang 20 for both libstdc++ ABI values, runs the
+existing unit tests, audits the C++ standard level of the debug and release objects, and runs a
+C++17 client against the installed library. The archive check exercises the two produced
+archives the way users receive them, as described above. Only when both gates succeed does the
+workflow publish, and publication requires the archive bytes to match the SHA-256 digests
+recorded by each successful archive verification job: every verification job records the digest
+of the archive it verified, and the publish job asserts that all four records exist, that each
+archive has two matching records, and that every recorded digest equals the digest of the file
+it uploads. Publication therefore only re-uploads archives that the verification jobs themselves
+digested; it is not a byte-for-byte reproducibility claim about independent rebuilds.
+
+Both archives need a C++17 toolchain configured for the matching ABI
+(`-D_GLIBCXX_USE_CXX11_ABI=0` or `1`; a mismatch fails to link) and the following runtime
+libraries, which mainstream distributions provide: glibc at or above the baseline above,
+`libaio` (`libaio.so.1`), the GNU OpenMP runtime (`libgomp.so.1`), `libm` and `libgcc_s`. The
+C++ standard library is linked into `libvsag.so` statically, so the archive adds no `libstdc++`
+runtime dependency; your client still links the standard library from its own toolchain.
+Ubuntu 24.04 and later ship only the time64 rebuild of `libaio` as `libaio.so.1t64`; there the
+archive needs a `libaio.so.1` compatibility link, which the verification environments create.
 
 ### Datacell compile parallelism
 
