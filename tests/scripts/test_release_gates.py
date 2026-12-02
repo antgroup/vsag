@@ -22,7 +22,7 @@ DAILY_VARIABLES = ("VSAG_DAILY_CONTEXT", "VSAG_DAILY_LANE", "VSAG_DAILY_ENVIRONM
                    "VSAG_DAILY_CORE_ONLY", "VSAG_DAILY_CHOICES", "VSAG_DAILY_EVENTS",
                    "VSAG_DAILY_PHASE_FILE")
 DAILY_HARNESS_SOURCES = ("tests/fixtures/framework/*.h", "tests/fixtures/framework/*.cpp",
-                         "scripts/testing/daily_run.py")
+                         "scripts/testing/daily_run.py", "tests/test_hgraph.cpp")
 DAILY_VARIABLE_PATTERN = re.compile(r"VSAG_DAILY_[A-Z_]+")
 
 
