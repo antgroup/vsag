@@ -54,6 +54,43 @@ SQ8UniformComputeCodesIP(const uint8_t* RESTRICT codes1,
 
 #if defined(ENABLE_AMX)
 
+// Compiler-only fence used by the tile wrappers below.
+static inline void
+TileScratchFence() {
+#if defined(_MSC_VER)
+    _ReadWriteBarrier();
+#else
+    __asm__ volatile("" ::: "memory");
+#endif
+}
+
+// `_tile_loadd` / `_tile_stored` move data between an AMX tile register and
+// memory, but GCC's amxtileintrin.h implements them as inline asm whose only
+// operand is the buffer address in a general purpose register: there is no
+// memory operand and no "memory" clobber, so the compiler does not know that
+// the asm reads (or writes) the buffer.  It is therefore free to move surrounding
+// stores and loads across the tile access -- for example sinking the stores
+// that fill a scratch tile below the `_tile_loadd` that consumes it, which
+// makes the kernel multiply against uninitialized bytes.
+//
+// These wrappers pair every tile<->scratch-buffer transfer with a fence, so
+// the buffer contents are fully materialized before a load and are not read
+// before a store.  The tile index must remain an immediate for the
+// instruction, hence the non-type template parameter.
+template <int Tile>
+static inline void
+TileLoadD(const void* base, int stride) {
+    TileScratchFence();
+    _tile_loadd(Tile, base, stride);
+}
+
+template <int Tile>
+static inline void
+TileStoreD(void* base, int stride) {
+    _tile_stored(Tile, base, stride);
+    TileScratchFence();
+}
+
 // AMX tile-config used by the batch IP kernel.
 //
 //   palette   = 1
@@ -195,15 +232,15 @@ TileDotOne16Block(const uint8_t* query,
         PackQueryAsBTile_AVX512(query + k0, b_tile);
         // A is loaded directly from the codes array. Row stride = code_stride.
         // 16 rows of 64 bytes each -- starting at codes_block_base + k0.
-        // _tile_loadd takes a signed 32-bit stride; guard against an
+        // TileLoadD/StoreD take a 32-bit stride; guard against an
         // implausibly large code_stride that would overflow the cast.
         assert(code_stride <= static_cast<uint64_t>(INT32_MAX));
-        _tile_loadd(0, codes_block_base + k0, static_cast<int>(code_stride));
-        _tile_loadd(1, b_tile, 64);
+        TileLoadD<0>(codes_block_base + k0, static_cast<int>(code_stride));
+        TileLoadD<1>(b_tile, 64);
         _tile_dpbuud(2, 0, 1);
     }
 
-    _tile_stored(2, c_full, 16 * sizeof(int32_t));
+    TileStoreD<2>(c_full, 16 * sizeof(int32_t));
 
     // C[m][n] is the same across all n. Take column 0.
     for (int m = 0; m < 16; ++m) {
@@ -273,7 +310,7 @@ SQ8UniformComputeCodesIPBatch(const uint8_t* RESTRICT query,
     // and the per-iteration tile_zero / tile_stored overhead.
     uint64_t dim_aligned = dim & ~uint64_t{63};
     uint64_t tail = dim - dim_aligned;
-    // _tile_loadd takes a signed 32-bit stride. In practice code_stride is
+    // The tile-load stride is a 32-bit value. In practice code_stride is
     // O(dim) bytes and never anywhere near 2 GiB, but fall back to the
     // AVX-512 batch kernel in release builds rather than truncating the cast.
     if (n_codes < kAmxMinCount || dim_aligned == 0 ||
@@ -607,11 +644,11 @@ SgemmBF16IPColMajorOut(int64_t m,
 
                 _tile_zero(2);
                 for (int64_t kb = 0; kb < k_blocks; ++kb) {
-                    _tile_loadd(0, a_block_base + kb * kMT * kKT, 64);
-                    _tile_loadd(1, b_block_base + kb * kMT * kKT, 64);
+                    TileLoadD<0>(a_block_base + kb * kMT * kKT, 64);
+                    TileLoadD<1>(b_block_base + kb * kMT * kKT, 64);
                     _tile_dpbf16ps(2, 0, 1);
                 }
-                _tile_stored(2, c_tile, kNT * sizeof(float));
+                TileStoreD<2>(c_tile, kNT * sizeof(float));
 
                 // Scale by alpha and write to col-major output.
                 // c_tile[r * 16 + c] corresponds to logical (m_base+r, n_base+c).
