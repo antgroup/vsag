@@ -86,7 +86,7 @@ choose_reorder_target(bool use_reorder, bool enable_reorder, bool rabitq_one_bit
 // checks lock every input combination of the constexpr helper, so
 // changing the decision logic, reordering enum values, or adding a
 // branch will fire a static_assert at build time.
-static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0u,
+static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0U,
               "ReorderTarget::NONE must be 0 (no-op)");
 static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) >
                   static_cast<uint8_t>(ReorderTarget::NONE),
@@ -102,10 +102,8 @@ static_assert(choose_reorder_target(false, true, false) == ReorderTarget::NONE,
               "(F,T,F) -> NONE");
 static_assert(choose_reorder_target(false, true, true) == ReorderTarget::BASIC_FLATTEN,
               "(F,T,T) -> BASIC_FLATTEN");
-static_assert(choose_reorder_target(true, false, false) == ReorderTarget::NONE,
-              "(T,F,F) -> NONE");
-static_assert(choose_reorder_target(true, false, true) == ReorderTarget::NONE,
-              "(T,F,T) -> NONE");
+static_assert(choose_reorder_target(true, false, false) == ReorderTarget::NONE, "(T,F,F) -> NONE");
+static_assert(choose_reorder_target(true, false, true) == ReorderTarget::NONE, "(T,F,T) -> NONE");
 static_assert(choose_reorder_target(true, true, false) == ReorderTarget::REORDER_FLATTEN,
               "(T,T,F) -> REORDER_FLATTEN");
 static_assert(choose_reorder_target(true, true, true) == ReorderTarget::REORDER_FLATTEN,
