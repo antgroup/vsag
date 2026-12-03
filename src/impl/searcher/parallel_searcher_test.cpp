@@ -15,8 +15,11 @@
 
 #include "parallel_searcher.h"
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -29,6 +32,44 @@
 #include "utils/lock_strategy.h"
 
 using namespace vsag;
+
+namespace {
+
+// Serial and thread-chunked searches evaluate distances through different kernels, so release
+// builds (-ffast-math, AVX512) can differ by one ULP. Compare per ID with a relative tolerance;
+// ordered sets are not walked directly because near-equal distances may swap order.
+void
+RequireSameResults(const std::set<std::pair<float, InnerIdType>>& actual,
+                   const std::set<std::pair<float, InnerIdType>>& expected) {
+    REQUIRE(actual.size() == expected.size());
+    std::map<InnerIdType, float> actual_by_id;
+    std::map<InnerIdType, float> expected_by_id;
+    for (const auto& [distance, id] : actual) {
+        actual_by_id[id] = distance;
+    }
+    for (const auto& [distance, id] : expected) {
+        expected_by_id[id] = distance;
+    }
+    REQUIRE(actual_by_id.size() == expected_by_id.size());
+    auto actual_it = actual_by_id.begin();
+    for (const auto& [id, expected_distance] : expected_by_id) {
+        CAPTURE(id);
+        REQUIRE(actual_it != actual_by_id.end());
+        REQUIRE(actual_it->first == id);
+        const float actual_distance = actual_it->second;
+        CAPTURE(actual_distance, expected_distance);
+        // Exact matches (including equal infinities) pass first; std::isfinite is unreliable
+        // under -ffast-math.
+        if (actual_distance != expected_distance) {
+            const float scale =
+                std::max({1.0F, std::abs(actual_distance), std::abs(expected_distance)});
+            REQUIRE(std::abs(actual_distance - expected_distance) <= 1e-5F * scale);
+        }
+        ++actual_it;
+    }
+}
+
+}  // namespace
 
 TEST_CASE("ParallelSearcher matches BasicSearcher on a generic graph",
           "[ut][ParallelSearcher][regression]") {
@@ -96,14 +137,7 @@ TEST_CASE("ParallelSearcher matches BasicSearcher on a generic graph",
             for (uint64_t repeat = 0; repeat < 16; ++repeat) {
                 CAPTURE(threads, repeat, graph->MaximumDegree());
                 const auto actual = run_search(parallel, graph);
-                REQUIRE(actual.size() == expected.size());
-                auto found = actual.begin();
-                for (const auto& value : expected) {
-                    CAPTURE(found->second, value.second, found->first, value.first);
-                    REQUIRE(found->second == value.second);
-                    REQUIRE(found->first == value.first);
-                    ++found;
-                }
+                RequireSameResults(actual, expected);
             }
         }
     }
@@ -311,12 +345,12 @@ TEST_CASE("ParallelSearcher distance early stop matches BasicSearcher",
             CAPTURE(alpha);
             const auto expected = run_search(basic, graph, alpha, 1);
             const auto actual = run_search(parallel, graph, alpha, 4);
-            REQUIRE(actual.values == expected.values);
+            RequireSameResults(actual.values, expected.values);
             REQUIRE(actual.early_stops == expected.early_stops);
             total_stops += actual.early_stops;
         }
-        REQUIRE(run_search(parallel, graph, 1e30F, 4).values ==
-                run_search(parallel, graph, 0.0F, 4).values);
+        RequireSameResults(run_search(parallel, graph, 1e30F, 4).values,
+                           run_search(parallel, graph, 0.0F, 4).values);
     }
     REQUIRE(total_stops > 0);
 }
