@@ -13,7 +13,7 @@ inputs:
     description: Pinned source to validate
     required: true
   build-tests:
-    description: Also compile unit/functional test sources (VSAG_ENABLE_TESTS=ON)
+    description: Also compile unit/functional test sources (VSAG_ENABLE_TESTS=ON) using pinned offline FetchContent sources
     required: false
     default: 'false'
 runs:
@@ -22,6 +22,11 @@ runs:
     - uses: actions/checkout@v5
       with:
         ref: ${{ inputs.target-ref }}
+    - name: Prepare pinned FetchContent sources for tests
+      if: ${{ inputs.build-tests == 'true' }}
+      uses: ./.github/actions/prepare-fetchcontent
+      with:
+        include-tests: "true"
     - name: Install retained source-baseline compilers
       shell: sh
       run: |
@@ -42,7 +47,10 @@ runs:
           *) echo "Unknown compiler: $COMPILER" >&2; exit 1 ;;
         esac
         tests=OFF
-        if [ "$BUILD_TESTS" = "true" ]; then tests=ON; fi
+        if [ "$BUILD_TESTS" = "true" ]; then
+          tests=ON
+          export VSAG_FETCHCONTENT_BASE_DIR="$GITHUB_WORKSPACE/.ci-fetchcontent"
+        fi
         "$cxx" --version
         make debug COMPILE_JOBS=2 VSAG_ENABLE_TESTS=$tests EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
         cmake --install build --prefix /tmp/vsag-baseline
