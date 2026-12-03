@@ -17,6 +17,29 @@ X86_ASAN_LANE = "daily_test_asan_x86"
 X86_ASAN_ENVIRONMENT = f"{X86_ASAN_LANE}/Linux/x86_64"
 BUCKETS = {"hgraph", "pyramid", "sindi", "other", "concurrent", "simd",
            "unit-coverage", "bindings-examples-compatibility", "reserve"}
+RUNTIME_CAPABILITY_RULES = (
+    ("RaBitQ unpacks eight bit planes into exact bytes and their sum",
+     "src/simd/rabitq_simd_test.cpp", "avx512", False, "HOST_AVX512",
+     "Host CPU lacks AVX-512 support; AVX-512 eight-plane unpack kernel is not validated"),
+)
+
+
+def match_runtime_capability_exclusion(unit, host_capabilities):
+    """Return verified execution-host exclusion metadata for an exact single-case unit."""
+    if not isinstance(host_capabilities, dict):
+        return None
+    tests = unit.get("tests") or []
+    if len(tests) != 1:
+        return None
+    test = tests[0]
+    source = test.get("source_file", "").replace("\\", "/")
+    for name, rel_source, host_key, expected_value, capability, reason in RUNTIME_CAPABILITY_RULES:
+        if (test.get("name") == name
+                and (source == rel_source or source.endswith("/" + rel_source))
+                and host_capabilities.get(host_key) is expected_value):
+            return {"test": test, "reason": reason,
+                    "capability": capability, "value": expected_value}
+    return None
 
 
 class PlanError(ValueError):

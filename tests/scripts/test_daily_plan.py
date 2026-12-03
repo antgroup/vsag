@@ -783,6 +783,182 @@ class DailyPlanTests(unittest.TestCase):
             with self.assertRaises(dp.PlanError):
                 run.capability_inventory(binary, [gpu, {**gpu, "name": gpu["name"].upper()}])
 
+    def test_platform_and_isa_capability_exclusions_are_exact_and_fail_closed(self):
+        rabitq = {"name": "RaBitQ unpacks eight bit planes into exact bytes and their sum",
+                  "source_file": "/checkout/src/simd/rabitq_simd_test.cpp"}
+        optimistic = {"name": "Optimistic reverse edge linking via VSAG_OPTIMISTIC_EDGE",
+                      "source_file": "src/impl/pruning_strategy_test.cpp"}
+        other_rabitq = {**rabitq, "source_file": "src/simd/other_test.cpp"}
+        other_opt = {**optimistic, "source_file": "src/impl/other_test.cpp"}
+        unknown_host = {"os": None, "machine": None, "linux": None, "avx512": None}
+        linux_avx512 = {"os": "Linux", "machine": "x86_64", "linux": True, "avx512": True}
+        linux_no_avx512 = {"os": "Linux", "machine": "x86_64", "linux": True, "avx512": False}
+        linux_arm64 = {"os": "Linux", "machine": "aarch64", "linux": True, "avx512": False}
+        macos_arm64 = {"os": "Darwin", "machine": "arm64", "linux": False, "avx512": False}
+        full_avx512_cache = (
+            "DISABLE_SSE_FORCE:BOOL=OFF\nDISABLE_AVX_FORCE:BOOL=OFF\n"
+            "DISABLE_AVX2_FORCE:BOOL=OFF\nDISABLE_AVX512_FORCE:BOOL=OFF\n"
+            "COMPILER_SSE_SUPPORTED:INTERNAL=TRUE\nCOMPILER_AVX_SUPPORTED:INTERNAL=TRUE\n"
+            "COMPILER_AVX2_SUPPORTED:INTERNAL=TRUE\nCOMPILER_AVX512_SUPPORTED:INTERNAL=TRUE\n"
+        )
+        arm_cache = (
+            "DISABLE_SSE_FORCE:BOOL=OFF\nDISABLE_AVX_FORCE:BOOL=OFF\n"
+            "DISABLE_AVX2_FORCE:BOOL=OFF\nDISABLE_AVX512_FORCE:BOOL=OFF\n"
+            "COMPILER_SSE_SUPPORTED:INTERNAL=FALSE\nCOMPILER_AVX_SUPPORTED:INTERNAL=FALSE\n"
+            "COMPILER_AVX2_SUPPORTED:INTERNAL=FALSE\nCOMPILER_AVX512_SUPPORTED:INTERNAL=FALSE\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            binary = build / "tests/unittests"
+            cases = [rabitq, optimistic]
+            # Unknown build and host metadata never exclude either test.
+            selected, evidence = run.capability_inventory(binary, cases, host_capabilities=unknown_host)
+            self.assertEqual(selected, cases)
+            self.assertEqual(evidence["exclusions"], [])
+
+            # Full AVX-512 build on Linux keeps both tests in the shared plan; volatile
+            # per-runner avx512 state is intentionally excluded from parent plan inventory.
+            (build / "CMakeCache.txt").write_text(full_avx512_cache)
+            selected_a, evidence_a = run.capability_inventory(binary, cases, host_capabilities=linux_avx512)
+            selected_b, evidence_b = run.capability_inventory(binary, cases, host_capabilities=linux_no_avx512)
+            self.assertEqual(selected_a, cases)
+            self.assertEqual(selected_b, cases)
+            self.assertEqual(evidence_a, evidence_b)
+            self.assertIs(evidence_a["build_capabilities"]["flags"]["ENABLE_AVX512"], True)
+
+            # CMake writes `-DDISABLE_*_FORCE=1` verbatim as `:BOOL=1`; verify 1/ON/TRUE forms.
+            for disable_flag in ("DISABLE_SSE_FORCE", "DISABLE_AVX_FORCE",
+                                 "DISABLE_AVX2_FORCE", "DISABLE_AVX512_FORCE"):
+                for truthy in ("1", "ON", "TRUE"):
+                    (build / "CMakeCache.txt").write_text(
+                        full_avx512_cache.replace(
+                            f"{disable_flag}:BOOL=OFF", f"{disable_flag}:BOOL={truthy}"))
+                    selected, evidence = run.capability_inventory(
+                        binary, cases, host_capabilities=linux_avx512)
+                    self.assertEqual(selected, [optimistic])
+                    self.assertEqual([e["capability"] for e in evidence["exclusions"]], ["ENABLE_AVX512"])
+                    self.assertIs(evidence["build_capabilities"]["flags"]["ENABLE_AVX512"], False)
+
+            # Linux ARM64 excludes RaBitQ (build) and keeps optimistic-edge (Linux).
+            (build / "CMakeCache.txt").write_text(arm_cache)
+            selected, evidence = run.capability_inventory(binary, cases, host_capabilities=linux_arm64)
+            self.assertEqual(selected, [optimistic])
+            self.assertEqual([e["capability"] for e in evidence["exclusions"]], ["ENABLE_AVX512"])
+
+            # macOS arm64 excludes both RaBitQ and optimistic-edge, while mismatched sources stay selected.
+            selected, evidence = run.capability_inventory(binary, cases, host_capabilities=macos_arm64)
+            self.assertEqual(selected, [])
+            self.assertEqual(
+                [(e["test"]["name"], e["capability"]) for e in evidence["exclusions"]],
+                [(rabitq["name"], "ENABLE_AVX512"), (optimistic["name"], "HOST_LINUX")])
+            self.assertEqual(
+                run.capability_inventory(binary, [other_rabitq, other_opt], host_capabilities=macos_arm64)[0],
+                [other_rabitq, other_opt])
+
+            # Case-insensitive group split still fails closed.
+            with self.assertRaises(dp.PlanError):
+                run.capability_inventory(
+                    binary, [optimistic, {**optimistic, "name": optimistic["name"].upper()}],
+                    host_capabilities=macos_arm64)
+
+            # Duplicate SIMD build capability flags (including unparseable first entry) fail closed.
+            for bad_cache in (
+                "DISABLE_AVX2_FORCE:BOOL=1\nDISABLE_AVX2_FORCE:BOOL=0\n",
+                "COMPILER_AVX512_SUPPORTED:INTERNAL=MAYBE\nCOMPILER_AVX512_SUPPORTED:INTERNAL=FALSE\n",
+            ):
+                (build / "CMakeCache.txt").write_text(bad_cache)
+                with self.assertRaises(dp.PlanError):
+                    run.capability_inventory(binary, cases, host_capabilities=linux_avx512)
+
+    def test_sharded_heterogeneous_x86_host_avx512_preserves_parent_digest_and_counts(self):
+        rabitq_test = {"name": "RaBitQ unpacks eight bit planes into exact bytes and their sum",
+                       "source_file": "src/simd/rabitq_simd_test.cpp", "tags": "[ut][simd]"}
+        normal_tests = [{"name": f"unit-{i}", "source_file": "src/simd/other_test.cpp", "tags": "[ut]"}
+                        for i in range(4)]
+        units = [{**self.unit(f"u{i}"), "tests": [t]}
+                 for i, t in enumerate([rabitq_test, *normal_tests])]
+        inventory = {"named_cases": [rabitq_test, *normal_tests],
+                     "build_capabilities": {"cache_sha256": "0" * 64, "flags": {"ENABLE_AVX512": True}},
+                     "platform_capabilities": {"os": "Linux", "machine": "x86_64", "linux": True},
+                     "exclusions": []}
+        parent = dp.build_plan(self.context(), dp.X86_ASAN_ENVIRONMENT, units, [],
+                               inventory=inventory, profile="unit")
+        # Simulate mixed x86 shard hosts: shard 0 has AVX-512, shards 1..3 lack AVX-512.
+        hosts = [{"os": "Linux", "machine": "x86_64", "linux": True, "avx512": idx == 0}
+                 for idx in range(4)]
+        # Make sure RaBitQ lands on a non-AVX-512 shard (rotate hosts if it landed on shard 0).
+        shard_plans = [dp.shard_plan(parent, idx, 4) for idx in range(4)]
+        rabitq_shard = next(idx for idx, sp in enumerate(shard_plans)
+                            if any(u["key"] == "u0" for u in sp["selected"]))
+        hosts[rabitq_shard]["avx512"] = False
+        hosts[(rabitq_shard + 1) % 4]["avx512"] = True
+
+        results = []
+        for idx, sp in enumerate(shard_plans):
+            records = []
+            for unit in sp["selected"]:
+                excl = dp.match_runtime_capability_exclusion(unit, hosts[idx])
+                if excl is not None:
+                    records.append({"key": unit["key"], "status": "capability_excluded",
+                                    "seconds": 0.0, "tests": [], "exclusion": excl})
+                else:
+                    records.append({"key": unit["key"], "status": "passed", "seconds": 1.0,
+                                    "tests": [{**unit["tests"][0], "success": True, "skips": 0}]})
+            results.append(dp.sealed({
+                "schema_version": 1, "kind": "daily-result", "plan": sp,
+                "lane": f"{dp.X86_ASAN_LANE}-unittests-shard{idx}",
+                "host_capabilities": hosts[idx], "records": records}))
+
+        summary = report.summarize(results)
+        self.assertEqual(summary["status"], "passed")
+        self.assertEqual(len(summary["exclusions"]), 1)
+        self.assertEqual(summary["exclusions"][0]["capability"], "HOST_AVX512")
+        self.assertEqual(summary["exclusions"][0]["lane"], f"{dp.X86_ASAN_LANE}-unittests")
+        self.assertEqual(summary["case_counts"]["global"], 5)
+        self.assertEqual(summary["case_counts"]["selected"], 4)
+        self.assertEqual(summary["case_counts"]["passed"], 4)
+        self.assertEqual(summary["case_counts"]["failed"], 0)
+        self.assertEqual(summary["case_counts"]["pending"], 0)
+        self.assertIn("Host CPU lacks AVX-512 support", report.markdown(summary))
+
+        # Forged runtime exclusion on an AVX-512-capable host (or for another test) must fail.
+        forged_results = [dict(r) for r in results]
+        forged_shard = dict(results[rabitq_shard])
+        forged_shard.pop("digest")
+        forged_shard["host_capabilities"] = {**hosts[rabitq_shard], "avx512": True}
+        forged_results[rabitq_shard] = dp.sealed(forged_shard)
+        with self.assertRaises(dp.PlanError):
+            report.summarize(forged_results)
+
+    def test_host_capability_parsers(self):
+        full_flags = ("processor : 0\n"
+                      "flags : sse4_1 avx avx2 fma popcnt avx512f avx512dq avx512bw avx512vl avx512cd\n"
+                      "processor : 1\n"
+                      "flags : sse4_1 avx avx2 fma popcnt avx512f avx512dq avx512bw avx512vl avx512cd\n")
+        self.assertIs(run.parse_linux_avx512_flags(full_flags), True)
+        self.assertIs(run.parse_linux_avx512_flags(full_flags.replace(" avx512vl", "", 1)), False)
+        self.assertIs(run.parse_linux_avx512_flags("processor : 0\nflags :\n"), None)
+        self.assertIs(run.parse_linux_avx512_flags("processor : 0\nmodel name : unknown\n"), None)
+
+        full_darwin = "SSE4.1 AVX1.0 FMA POPCNT\nAVX2 AVX512F AVX512DQ AVX512BW AVX512VL AVX512CD\n"
+        self.assertIs(run.parse_darwin_avx512_features(full_darwin), True)
+        self.assertIs(run.parse_darwin_avx512_features("SSE4.1 AVX1.0 AVX2 FMA POPCNT\n"), False)
+        self.assertIs(run.parse_darwin_avx512_features(""), None)
+
+        with tempfile.TemporaryDirectory() as directory:
+            cpuinfo = Path(directory) / "cpuinfo"
+            cpuinfo.write_text(full_flags)
+            self.assertEqual(
+                run.detect_host_capabilities(system="Linux", machine="x86_64", cpuinfo_path=cpuinfo),
+                {"os": "Linux", "machine": "x86_64", "linux": True, "avx512": True})
+            self.assertEqual(
+                run.detect_host_capabilities(system="Darwin", machine="arm64", cpuinfo_path=cpuinfo),
+                {"os": "Darwin", "machine": "arm64", "linux": False, "avx512": False})
+            self.assertEqual(
+                run.detect_host_capabilities(system="Linux", machine="x86_64",
+                                             cpuinfo_path=Path(directory) / "missing"),
+                {"os": "Linux", "machine": "x86_64", "linux": True, "avx512": None})
+
     def test_capability_exclusions_are_sealed_and_visible(self):
         evidence = {"exclusions": [{"test": {"name": "GPU case"},
                                      "reason": "CUDA disabled; not validated"}]}

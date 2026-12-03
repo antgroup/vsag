@@ -149,15 +149,22 @@ four-number Catch/C++ logical-case inventory; they do not inflate that inventory
   coverage uses the original OpenBLAS x86 and ARM build lanes. All repeated test
   executions are charged separately.
 
-Capability exclusions are determined before selection, from the matching build's
-`CMakeCache.txt` beside the `tests/` binary directory. Only two exact name/source
-pairs are excluded: the Kmeans resident-budget test when CUDA is explicitly off,
-and the allocator reallocation-failure probe when ASan is explicitly on. The
-sealed plan records the build flags, cache digest, full excluded identities and
-reasons; the final summary lists these as **not validated**, not passed tests.
-Missing build metadata grants no exclusion. CUDA-enabled builds without a suitable
-device still fail on unexpected runtime skips; they are not certified by a CPU run.
-Any skip within a selected group fails, even if another case in that group passes.
+Capability exclusions are determined from the matching build's `CMakeCache.txt`
+beside the `tests/` binary directory and explicit execution-host capabilities
+(OS and CPU ISA flags). Only four exact name/source pairs are excluded: the
+Kmeans resident-budget test when CUDA is explicitly off, the allocator
+reallocation-failure probe when ASan is explicitly on, the RaBitQ eight-plane
+unpack test when AVX-512 is disabled/unsupported in the build or absent on the
+execution host CPU, and the optimistic reverse-edge subprocess test on
+non-Linux hosts without `/proc/self/exe`. Deterministic build and platform
+exclusions are sealed in the shared plan; volatile per-runner x86 host AVX-512
+checks are evaluated per shard after sharding and sealed in the lane result so
+heterogeneous x86 runners preserve an identical shared parent digest. The final
+summary lists all capability exclusions as **not validated**, not passed tests.
+Missing build or host metadata grants no exclusion. CUDA-enabled builds without
+a suitable device still fail on unexpected runtime skips; they are not certified
+by a CPU run. Any skip within a selected group fails, even if another case in
+that group passes.
 Suppression file paths must be absolute before listing or running isolated children.
 
 No Daily environment means existing local, PR, Branch and release test behavior.

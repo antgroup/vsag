@@ -97,6 +97,14 @@ def summarize(results, allow_incomplete=False):
                 architecture = "x86" if env.endswith("/linux/x86_64") else "arm" if env.endswith(("/linux/aarch64", "/linux/arm64")) else None
                 if architecture:
                     expansion_seconds[architecture] += seconds
+            if record["status"] == "capability_excluded":
+                expected_exclusion = dp.match_runtime_capability_exclusion(
+                    unit, result.get("host_capabilities"))
+                if expected_exclusion is None or record.get("exclusion") != expected_exclusion:
+                    raise dp.PlanError("Invalid runtime capability exclusion: " + record["key"])
+                label = re.sub(r"-shard[0-9]+$", "", result["lane"]) if plan.get("sharding") else result["lane"]
+                exclusions.append({"lane": label, **expected_exclusion})
+                continue
             execution = {"lane": result["lane"], "key": record["key"], "seconds": seconds,
                          "name": unit.get("tests", [{}])[0].get("name", result["lane"]),
                          "mode": unit.get("mode", "core"), "status": record["status"]}
