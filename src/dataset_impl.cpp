@@ -611,14 +611,14 @@ DatasetImpl::~DatasetImpl() {  // NOLINT
     }
     if (const auto* documents = this->GetFloat16MultiVectors()) {
         if (allocator_ != nullptr) {
-            for (int64_t i = 0; i < this->GetNumElements(); ++i) {
+            for (int64_t i = 0; i < DatasetImpl::GetNumElements(); ++i) {
                 if (documents[i].vectors_ != nullptr) {
                     allocator_->Deallocate(void_ptr(documents[i].vectors_));
                 }
             }
             allocator_->Deallocate(void_ptr(documents));
         } else {
-            for (int64_t i = 0; i < this->GetNumElements(); ++i) {
+            for (int64_t i = 0; i < DatasetImpl::GetNumElements(); ++i) {
                 delete[] documents[i].vectors_;
             }
             delete[] documents;
