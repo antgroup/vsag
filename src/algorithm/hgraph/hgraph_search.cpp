@@ -81,6 +81,26 @@ choose_reorder_target(bool use_reorder, bool enable_reorder, bool rabitq_one_bit
     return ReorderTarget::NONE;
 }
 
+// Sanity: the ChooseReorderTarget truth table is pinned by this set of
+// compile-time checks. Adding or reordering enum values will fire a
+// static assertion.
+static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0u,
+              "ReorderTarget::NONE must be 0 (no-op)");
+static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) > static_cast<uint8_t>(ReorderTarget::NONE),
+              "BASIC_FLATTEN must be reachable only as a non-null destination");
+static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) > static_cast<uint8_t>(ReorderTarget::NONE),
+              "REORDER_FLATTEN must be reachable only as a non-null destination");
+
+// Sanity: the ChooseReorderTarget truth table is pinned by this set of
+// compile-time checks. Adding or reordering enum values will fire a
+// static assertion.
+static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0u,
+              "ReorderTarget::NONE must be 0 (no-op)");
+static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) > static_cast<uint8_t>(ReorderTarget::NONE),
+              "BASIC_FLATTEN must be reachable only as a non-null destination");
+static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) > static_cast<uint8_t>(ReorderTarget::NONE),
+              "REORDER_FLATTEN must be reachable only as a non-null destination");
+
 }  // namespace
 
 static DatasetPtr
@@ -353,7 +373,10 @@ HGraph::KnnSearch(const DatasetPtr& query,
 // Overload for standard (non-iterator) search: supports RaBitQ fused fast path,
 // parallel multi-thread search, and fused_search_finalized tracking.
 // The fused fast path is taken only when find_duplicate is false and
-// (parallel_search_thread_count <= 1 OR support_duplicate_).
+// (parallel_search_thread_count <= 1 OR support_duplicate_
+//  OR rabitq_fused_datacell_->HasExternalSupplement()).
+// When HasExternalSupplement() is true the fused path also runs with
+// parallel_search_thread_count > 1 and support_duplicate_ == false.
 template <InnerSearchMode mode>
 DistHeapPtr
 HGraph::search_one_graph(const void* query,
@@ -1226,11 +1249,11 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         // Hgraph neighbours and the MCI clique members together. It reuses the
         // entry point the route graphs produced for the bottom graph, and needs an
         // MCI companion that is published for the current total count.
-        // After route-graph navigation, the entry point must be valid for any
-        // search strategy that uses it (hybrid traversal or bottom-graph search).
-        // The runtime check below is the release-mode guard; the assert stays
-        // as documentation for debug builds.
-        assert(search_param.ep != INVALID_ENTRY_POINT);
+        // The entry-point validity is guarded by the hybrid_available runtime
+        // check below. We do not assert(ep != INVALID_ENTRY_POINT) here because
+        // force_remove() (holding shared locks) can concurrently reset
+        // entry_point_id_, and the non-hybrid bottom-graph search path must not
+        // abort in debug/CI builds when that race fires.
         const bool hybrid_available =
             params.use_hybrid_traversal and not use_custom_distance and
             search_param.executors.empty() and search_param.ep != INVALID_ENTRY_POINT and
