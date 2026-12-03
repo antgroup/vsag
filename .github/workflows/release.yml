@@ -1986,7 +1986,7 @@ jobs:
 
           git config --global --add safe.directory /__w/vsag/vsag
           if [ "$EVENT_NAME" = "push" ]; then
-            VERSION=$(git for-each-ref --sort=-committerdate refs/tags --format='%(refname:short)' | head -n 1)
+            VERSION=$(git for-each-ref --sort=-committerdate --count=1 --format='%(refname:short)' refs/tags)
           else
             # operation=index must name the tag that was just released, never a stale default.
             VERSION="$INPUT_VERSION"
