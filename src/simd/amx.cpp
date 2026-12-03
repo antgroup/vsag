@@ -27,6 +27,10 @@
 #if defined(ENABLE_AMX)
 #include <immintrin.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <climits>
@@ -674,9 +678,6 @@ SgemmBF16IPColMajorOut(int64_t m,
     }
     _tile_release();
     return true;
-
-#undef VSAG_TILE_LOADD
-#undef VSAG_TILE_STORED
 #else
     (void)m;
     (void)n;
@@ -689,5 +690,7 @@ SgemmBF16IPColMajorOut(int64_t m,
     return false;
 #endif
 }
+#undef VSAG_TILE_LOADD
+#undef VSAG_TILE_STORED
 
 }  // namespace vsag::amx
