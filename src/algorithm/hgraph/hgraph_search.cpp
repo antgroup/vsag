@@ -70,7 +70,7 @@ struct HGraphVisitedListGuard {
 // Returns which flatten to use for reorder. NONE means skip reorder.
 enum class ReorderTarget : uint8_t { NONE = 0, REORDER_FLATTEN = 1, BASIC_FLATTEN = 2 };
 
-[[nodiscard]] ReorderTarget
+[[nodiscard]] constexpr ReorderTarget
 choose_reorder_target(bool use_reorder, bool enable_reorder, bool rabitq_one_bit_search) {
     if (use_reorder and enable_reorder) {
         return ReorderTarget::REORDER_FLATTEN;
@@ -81,9 +81,11 @@ choose_reorder_target(bool use_reorder, bool enable_reorder, bool rabitq_one_bit
     return ReorderTarget::NONE;
 }
 
-// Sanity: the ChooseReorderTarget truth table is pinned by this set of
-// compile-time checks. Adding or reordering enum values will fire a
-// static assertion.
+// ChooseReorderTarget truth table pinned by compile-time checks.
+// The first three static_asserts guard enum integrity; the remaining
+// checks lock every input combination of the constexpr helper, so
+// changing the decision logic, reordering enum values, or adding a
+// branch will fire a static_assert at build time.
 static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0u,
               "ReorderTarget::NONE must be 0 (no-op)");
 static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) >
@@ -92,18 +94,22 @@ static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) >
 static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) >
                   static_cast<uint8_t>(ReorderTarget::NONE),
               "REORDER_FLATTEN must be reachable only as a non-null destination");
-
-// Sanity: the ChooseReorderTarget truth table is pinned by this set of
-// compile-time checks. Adding or reordering enum values will fire a
-// static assertion.
-static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0u,
-              "ReorderTarget::NONE must be 0 (no-op)");
-static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) >
-                  static_cast<uint8_t>(ReorderTarget::NONE),
-              "BASIC_FLATTEN must be reachable only as a non-null destination");
-static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) >
-                  static_cast<uint8_t>(ReorderTarget::NONE),
-              "REORDER_FLATTEN must be reachable only as a non-null destination");
+static_assert(choose_reorder_target(false, false, false) == ReorderTarget::NONE,
+              "(F,F,F) -> NONE");
+static_assert(choose_reorder_target(false, false, true) == ReorderTarget::NONE,
+              "(F,F,T) -> NONE");
+static_assert(choose_reorder_target(false, true, false) == ReorderTarget::BASIC_FLATTEN,
+              "(F,T,F) -> BASIC_FLATTEN");
+static_assert(choose_reorder_target(false, true, true) == ReorderTarget::BASIC_FLATTEN,
+              "(F,T,T) -> BASIC_FLATTEN");
+static_assert(choose_reorder_target(true, false, false) == ReorderTarget::NONE,
+              "(T,F,F) -> NONE");
+static_assert(choose_reorder_target(true, false, true) == ReorderTarget::NONE,
+              "(T,F,T) -> NONE");
+static_assert(choose_reorder_target(true, true, false) == ReorderTarget::REORDER_FLATTEN,
+              "(T,T,F) -> REORDER_FLATTEN");
+static_assert(choose_reorder_target(true, true, true) == ReorderTarget::REORDER_FLATTEN,
+              "(T,T,T) -> REORDER_FLATTEN");
 
 }  // namespace
 
