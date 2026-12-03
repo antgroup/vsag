@@ -727,8 +727,10 @@ class EntryTests(unittest.TestCase):
 
         gate = pins['steps'][gate_index]
         self.assertEqual(gate['env'], {'SOURCE_SHA': '${{ steps.candidate.outputs.sha }}'})
+        self.assertIn('K_VERSION_MARKER[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;', gate['run'])
         self.assertIn('kVersionMarker[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;', gate['run'])
-        self.assertIn('git show "$SOURCE_SHA:src/vsag.cpp" | grep -qxF -- "$marker"', gate['run'])
+        self.assertIn('git show "$SOURCE_SHA:src/vsag.cpp" | '
+                      'grep -qxF -e "$marker" -e "$legacy_marker"', gate['run'])
         self.assertIn('git cat-file -e "$SOURCE_SHA:$path"', gate['run'])
         self.assertIn('::error::', gate['run'])
         self.assertIn('exit 1', gate['run'])

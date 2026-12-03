@@ -129,7 +129,7 @@ fi
 
 # The embedded marker proves the archive was built from the pinned source tree: an optimizing
 # build materializes a short literal such as "v1.2.3" as an immediate instead of .rodata, so
-# src/vsag.cpp emits kVersionMarker as the delimited string "VSAG_RELEASE_VERSION=<version>".
+# src/vsag.cpp embeds the delimited string "VSAG_RELEASE_VERSION=<version>".
 # Match the whole line: a substring test would accept v1.2.3-dirty or v1.2.30 for v1.2.3.
 strings -a "$library" >"$work/library-strings.txt"
 if ! grep -Fxq -- "VSAG_RELEASE_VERSION=$tag" "$work/library-strings.txt"; then
