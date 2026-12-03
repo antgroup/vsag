@@ -115,8 +115,9 @@ jobs:
 
           # Verifiers run from the workflow commit; the candidate only needs the release version
           # marker and the build entry points that compile its own sources.
-          marker='__attribute__((used)) const char kVersionMarker[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;'
-          if ! git show "$SOURCE_SHA:src/vsag.cpp" | grep -qxF -- "$marker"; then
+          marker='__attribute__((used)) const char K_VERSION_MARKER[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;'
+          legacy_marker='__attribute__((used)) const char kVersionMarker[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;'
+          if ! git show "$SOURCE_SHA:src/vsag.cpp" | grep -qxF -e "$marker" -e "$legacy_marker"; then
             echo "::error::Candidate $SOURCE_SHA src/vsag.cpp is missing the release version marker."
             exit 1
           fi

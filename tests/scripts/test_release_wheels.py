@@ -411,7 +411,7 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
                       'short literal as an\n'
                       '// immediate, so the plain version string is not reliably present in '
                       '.rodata.\n'
-                      '__attribute__((used)) const char kVersionMarker[] = '
+                      '__attribute__((used)) const char K_VERSION_MARKER[] = '
                       '"VSAG_RELEASE_VERSION=" VSAG_VERSION;\n'
                       '}  // namespace\n', source)
         cmake = (ROOT / 'cmake/VSAGVersion.cmake').read_text()
