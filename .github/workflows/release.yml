@@ -25,10 +25,9 @@ on:
         required: false
         type: string
       version:
-        description: 'Enter the version tag number, eg: v0.14.2'
+        description: 'Released tag for operation=index (vX.Y.Z)'
         required: false
         type: string
-        default: v0.14.0
   push:
     tags:
       - v*.*.*
@@ -1978,15 +1977,30 @@ jobs:
           fetch-depth: '0'
       - name: Determine version to use
         id: set-version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
+
           git config --global --add safe.directory /__w/vsag/vsag
-          if [ "${{ github.event_name }}" = "push" ]; then
+          if [ "$EVENT_NAME" = "push" ]; then
             VERSION=$(git for-each-ref --sort=-committerdate refs/tags --format='%(refname:short)' | head -n 1)
           else
-            VERSION=${{ github.event.inputs.version }}
+            # operation=index must name the tag that was just released, never a stale default.
+            VERSION="$INPUT_VERSION"
+            if ! [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::version must be a vX.Y.Z tag (operation=index), got '${VERSION}'" >&2
+              exit 1
+            fi
+            if ! git rev-parse -q --verify "refs/tags/${VERSION}^{commit}" >/dev/null; then
+              echo "::error::tag ${VERSION} does not exist in this checkout" >&2
+              exit 1
+            fi
           fi
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          cd ${GITHUB_WORKSPACE}
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          cd "${GITHUB_WORKSPACE}"
       - name: Install GitHub CLI
         env:
           GH_VERSION: 2.75.0

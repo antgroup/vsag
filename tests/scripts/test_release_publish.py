@@ -7,6 +7,8 @@ Release public. Recovery resumes that path from the sealed bundle of an earlier 
 rebuilding anything.
 """
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -393,6 +395,58 @@ class ReleasePublishTests(unittest.TestCase):
             for path in expected[name]:
                 self.assertIn(path, body, name)
         self.assertEqual(referenced, set().union(*expected.values()))
+
+
+class IndexGenerateDispatchTests(unittest.TestCase):
+    """operation=index must name the released tag; a stale default would target the wrong tag."""
+
+    @classmethod
+    def setUpClass(cls):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        cls.dispatch = workflow[True]['workflow_dispatch']['inputs']
+        steps = workflow['jobs']['index-generate']['steps']
+        cls.step = next(step for step in steps if step.get('id') == 'set-version')
+
+    def test_version_input_has_no_default(self):
+        version = self.dispatch['version']
+        # A default would silently build the compatibility index for an old tag on operation=index.
+        self.assertNotIn('default', version)
+        self.assertIs(version['required'], False)
+        self.assertEqual(version['type'], 'string')
+        self.assertIn('operation=index', version['description'])
+
+    def test_index_dispatch_reads_the_input_through_env(self):
+        run = self.step['run']
+        # The dispatch input reaches the script through env, never through expression interpolation.
+        self.assertEqual(self.step['env'], {'EVENT_NAME': '${{ github.event_name }}',
+                                            'INPUT_VERSION': '${{ inputs.version }}'})
+        self.assertNotIn('${{', run)
+        self.assertIn('"$INPUT_VERSION"', run)
+        # The job checks out with fetch-depth 0, so the released tag must resolve to a commit.
+        self.assertIn('git rev-parse -q --verify "refs/tags/${VERSION}^{commit}"', run)
+        self.assertIn('::error::', run)
+
+    def test_index_dispatch_validates_the_released_tag(self):
+        run = self.step['run']
+        expected = publish_github.TAG_RE.pattern.replace('\\d', '[0-9]')
+        self.assertIn(f'=~ {expected}', run)
+        match = re.search(r'=~ (\^\S+\$)', run)
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], expected)
+        if not shutil.which('bash'):
+            self.skipTest('bash is required to exercise the validation pattern')
+        for tag in ('v1.2.3', 'v0.0.1', 'v10.20.30'):
+            self.assertTrue(self.matches(match[1], tag), tag)
+            self.assertIsNotNone(publish_github.TAG_RE.fullmatch(tag), tag)
+        for tag in ('', 'v0.14', 'v1.2', 'v1.2.3.4', '1.2.3', 'v01.2.3', 'v1.02.3', 'v1.2.03',
+                    'latest'):
+            self.assertFalse(self.matches(match[1], tag), tag)
+            self.assertIsNone(publish_github.TAG_RE.fullmatch(tag), tag)
+
+    @staticmethod
+    def matches(pattern, tag):
+        return subprocess.run(['bash', '-c', '[[ "$1" =~ $2 ]]', '_', tag, pattern],
+                              capture_output=True).returncode == 0
 
 
 def _subcommand_options(parser, command):

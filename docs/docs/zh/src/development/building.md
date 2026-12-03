@@ -451,7 +451,9 @@ token。
 SHA-256 相同、安装后的版本为 `X.Y.Z`，并运行冒烟测试 `scripts/release/smoke_pyvsag.py`。
 
 标签由工作流的 `GITHUB_TOKEN` 创建，因此不会触发 `push: tags` 的兼容性索引生成。公开版本发布
-后，需要显式调度一次，为该标签补充兼容性索引：
+后，需要显式调度一次，为该标签补充兼容性索引。将 `version` 填成刚刚发布的标签：工作流不为
+`version` 提供默认值，并会拒绝任何不是已存在 `vX.Y.Z` 标签的取值，因此漏填时会直接失败，而不会
+为错误的标签生成索引：
 
 ```bash
 gh workflow run release.yml -f operation=index -f version=vX.Y.Z

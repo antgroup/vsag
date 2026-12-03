@@ -483,7 +483,9 @@ test `scripts/release/smoke_pyvsag.py`.
 
 The tag is created with the workflow's `GITHUB_TOKEN`, which does not trigger the `push: tags`
 compatibility-index generation. After a public release, dispatch it explicitly to add the
-compatibility index for that tag:
+compatibility index for that tag. Set `version` to the tag that was just released. The workflow
+defines no default for `version` and rejects any value that is not an existing `vX.Y.Z` tag, so a
+dispatch that forgets it fails instead of building an index for the wrong tag:
 
 ```bash
 gh workflow run release.yml -f operation=index -f version=vX.Y.Z
