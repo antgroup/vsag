@@ -3313,13 +3313,30 @@ TEST_CASE("Pyramid stores fused codes once across named roots and exports an emp
     common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
     common.metric_ = vsag::MetricType::METRIC_TYPE_IP;
     common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
-    const auto config = vsag::JsonType::Parse(R"({
+    auto config = vsag::JsonType::Parse(R"({
         "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
         "rabitq_fused_datacell":true,"rabitq_bits_per_dim_base":3,"rabitq_bits_per_dim_precise":5,
         "rabitq_bits_per_dim_query":32,"use_reorder":true,"max_degree":64,
         "graph_type":"pipnn","index_min_size":8,"hierarchies":["site","category"]
     })");
+    const bool use_e_means = GENERATE(false, true);
+    if (use_e_means) {
+        config[vsag::PYRAMID_RABITQ_FUSED_TRAIN_TYPE].SetString("e_means");
+    }
     auto param = vsag::Pyramid::CheckAndMappingExternalParam(config, common);
+    auto params = std::dynamic_pointer_cast<vsag::PyramidParameters>(param);
+    REQUIRE(params->fused_use_e_means == use_e_means);
+    vsag::PyramidParameters round_trip;
+    round_trip.FromJson(params->ToJson());
+    REQUIRE(round_trip.fused_use_e_means == use_e_means);
+    auto invalid = config;
+    invalid[vsag::PYRAMID_RABITQ_FUSED_TRAIN_TYPE].SetString("unknown");
+    REQUIRE_THROWS_AS(vsag::Pyramid::CheckAndMappingExternalParam(invalid, common),
+                      vsag::VsagException);
+    invalid[vsag::PYRAMID_RABITQ_FUSED_TRAIN_TYPE].SetString("e_means");
+    invalid["rabitq_fused_datacell"].SetBool(false);
+    REQUIRE_THROWS_AS(vsag::Pyramid::CheckAndMappingExternalParam(invalid, common),
+                      vsag::VsagException);
     auto index = std::make_shared<vsag::Pyramid>(param, common);
     std::vector<float> rows(n * dim);
     std::vector<int64_t> labels(n);

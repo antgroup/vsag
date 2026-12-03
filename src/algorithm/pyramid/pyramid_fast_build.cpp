@@ -21,7 +21,7 @@
 namespace vsag {
 
 PyramidOptimizedBuildSession::PyramidOptimizedBuildSession(Pyramid& pyramid) : pyramid_(&pyramid) {
-    if (pyramid.optimized_build_codes_ != nullptr) {
+    if (pyramid.optimized_build_codes_ != nullptr || !pyramid.needs_scalar_build_codes()) {
         return;
     }
     auto optimized_build_codes =

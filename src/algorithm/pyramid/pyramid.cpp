@@ -690,6 +690,19 @@ Pyramid::existing_route_build_codes() const {
     return name == QUANTIZATION_TYPE_VALUE_RABITQ ? raw_vector_ : codes;
 }
 
+bool
+Pyramid::needs_scalar_build_codes() const {
+    if (fused_root_ == nullptr || graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
+        return true;
+    }
+    // Fused PiPNN builds the bottom graph from input rows. The remaining consumer
+    // can only be an ODescent route using this same store; incremental routes use rows.
+    return !pipnn_param_.incremental_add && existing_route_build_codes() == construction_codes() &&
+           std::any_of(hierarchies_.begin(), hierarchies_.end(), [](const auto& item) {
+               return item.second->root->has_routing();
+           });
+}
+
 std::vector<int64_t>
 Pyramid::build_by_batch_graph(const DatasetPtr& base) {
     const int64_t input_count = base->GetNumElements();
@@ -2254,6 +2267,11 @@ Pyramid::validate_input_vectors(const DatasetPtr& base) const {
 std::vector<int64_t>
 Pyramid::Add(const DatasetPtr& base) {
     validate_input_vectors(base);
+    return add_validated(base);
+}
+
+std::vector<int64_t>
+Pyramid::add_validated(const DatasetPtr& base) {
     if (base->GetNumElements() == 0) {
         return {};
     }
@@ -2268,7 +2286,6 @@ Pyramid::Add(const DatasetPtr& base) {
 
 Pyramid::AddBatch
 Pyramid::prepare_add_batch(const DatasetPtr& base) {
-    validate_input_vectors(base);
     const int64_t data_num = base->GetNumElements();
     const auto* data_ids = base->GetIds();
     const auto* source_ids = base->GetSourceID();
@@ -2319,7 +2336,7 @@ Pyramid::prepare_add_batch(const DatasetPtr& base) {
     }
 
     if (batch.first_inner_id == 0 and not batch.input_indices.empty()) {
-        Train(base);
+        train_for_build(base);
     }
     encode_add_batch(base, batch);
     cur_element_count_ += static_cast<int64_t>(batch.input_indices.size());
@@ -2354,6 +2371,7 @@ Pyramid::encode_add_batch(const DatasetPtr& base, const AddBatch& batch) {
                                   uint64_t begin, uint64_t end) {
         Vector<float> scratch(allocator_);
         Vector<uint8_t> code(allocator_);
+        RaBitQEncodeWorkspace encode_workspace(allocator_);
         if (fused_root_ != nullptr) {
             code.resize(fused_codes_->OneBitCodeSize() + fused_codes_->SupplementCodeSize());
         }
@@ -2364,10 +2382,12 @@ Pyramid::encode_add_batch(const DatasetPtr& base, const AddBatch& batch) {
             if (fused_root_ != nullptr) {
                 auto* supplement = code.data() + fused_codes_->OneBitCodeSize();
                 uint32_t cluster = 0;
-                CHECK_ARGUMENT(
-                    fused_codes_->EncodeFused(
-                        fused_float_input(vector, 1, scratch), code.data(), supplement, &cluster),
-                    "failed to encode fused Pyramid row");
+                CHECK_ARGUMENT(fused_codes_->EncodeFused(fused_float_input(vector, 1, scratch),
+                                                         code.data(),
+                                                         supplement,
+                                                         &cluster,
+                                                         &encode_workspace),
+                               "failed to encode fused Pyramid row");
                 fused_root_->SetNodeCodes(
                     inner_id, labels[input_index], cluster, code.data(), supplement);
             }
@@ -2882,12 +2902,11 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
         if (key == PYRAMID_ADAPTIVE_PRUNING || key == "adaptive_pruning_adjust_step" ||
             key == "adaptive_pruning_apply_to_reverse" ||
             key == "adaptive_pruning_apply_to_upper" || key == "adaptive_pruning_fill_rejected" ||
-            key == "fill_rejected") {
+            key == "fill_rejected" || key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY ||
+            key == PYRAMID_RABITQ_FUSED_TRAIN_TYPE) {
             inner_json[key].SetJson(value);
         } else if (key == HGRAPH_RABITQ_FUSED_DATACELL) {
             inner_json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetJson(value);
-        } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY) {
-            inner_json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetJson(value);
         } else if (key == PYRAMID_EF_CONSTRUCTION) {
             inner_json[EF_CONSTRUCTION_KEY].SetJson(value);
         } else if (key == PYRAMID_USE_REORDER) {
@@ -3026,6 +3045,21 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
 void
 Pyramid::Train(const DatasetPtr& base) {
     validate_input_vectors(base);
+    train_validated(base);
+}
+
+void
+Pyramid::train_for_build(const DatasetPtr& base) {
+    if (fused_root_ != nullptr) {
+        // Build/Add validated all fused rows before mutating the index.
+        train_validated(base);
+    } else {
+        Train(base);
+    }
+}
+
+void
+Pyramid::train_validated(const DatasetPtr& base) {
     if (base->GetNumElements() == 0) {
         return;
     }
@@ -3046,7 +3080,7 @@ Pyramid::Train(const DatasetPtr& base) {
         base_codes_->Train(rows, n);
         Vector<float> scratch(allocator_);
         fused_codes_->TrainFusedCodec(
-            fused_float_input(rows, n, scratch), n, K_FUSED_CLUSTER_COUNT);
+            fused_float_input(rows, n, scratch), n, K_FUSED_CLUSTER_COUNT, fused_use_e_means_);
         fused_root_->SetCodecModel(fused_codes_->ExportFusedCodec());
     } else {
         this->base_codes_->Train(get_data(base), base->GetNumElements());
@@ -3109,7 +3143,7 @@ Pyramid::Build(const DatasetPtr& base) {
     PyramidOptimizedBuildSession optimized_build(*this);
     std::vector<int64_t> result;
     if (graph_type_ == GRAPH_TYPE_VALUE_NSW) {
-        auto failed = this->Add(base);
+        auto failed = fused_root_ != nullptr ? add_validated(base) : this->Add(base);
         if (support_duplicate_ and failed.empty()) {
             for (const auto& [name, hierarchy] : hierarchies_) {
                 std::vector<std::pair<std::string, IndexNode*>> nodes;
@@ -3121,7 +3155,7 @@ Pyramid::Build(const DatasetPtr& base) {
         }
         result = failed;
     } else {
-        this->Train(base);
+        train_for_build(base);
         result = this->build_by_batch_graph(base);
     }
     // All build workers must be drained before releasing their temporary scalar codes;
@@ -4531,7 +4565,7 @@ Pyramid::build_with_cache(const DatasetPtr& base) {
     logger::debug("[pyramid_build_cache] optimized RaBitQ build session active: {}",
                   optimized_build.Active());
 
-    this->Train(base);
+    train_for_build(base);
     resize(data_num);
     for (int64_t i = 0; i < data_num; ++i) {
         auto inner_id = static_cast<InnerIdType>(i);

@@ -45,6 +45,19 @@ enum class RaBitQFusedIPPrecision : uint8_t {
     APPROXIMATE = 2,
 };
 
+// Owned by one encoding task. The rotated vector and per-dimension values are
+// also the inputs to the fused affine metadata for the same row.
+struct RaBitQEncodeWorkspace {
+    explicit RaBitQEncodeWorkspace(Allocator* allocator)
+        : pca(allocator), rotated(allocator), normalized(allocator), quantized(allocator) {
+    }
+
+    Vector<float> pca;
+    Vector<float> rotated;
+    Vector<float> normalized;
+    Vector<uint8_t> quantized;
+};
+
 /** Implement of RaBitQ Quantization, Integrate MRQ (Minimized Residual Quantization) and Extend-RaBitQ
  *
  *  RaBitQ: Supports bit-level quantization
@@ -241,6 +254,12 @@ public:
     EncodeFusedAffineMetadata(const float* data,
                               uint8_t* one_bit_code,
                               uint8_t* supplement_code) const;
+
+    bool
+    EncodeFusedAffineSplit(const float* data,
+                           uint8_t* filter,
+                           uint8_t* supplement,
+                           RaBitQEncodeWorkspace& workspace) const;
 
     // Reconstructs the stored vector. `apply_inverse_rotation == false` stops after the
     // rotated-domain reconstruction; the result is then the inverse-rotation preimage, which
@@ -823,7 +842,15 @@ private:
     encode_one_internal(const float* data,
                         uint8_t* codes,
                         uint8_t* scalar_code,
-                        uint64_t* code_sum) const;
+                        uint64_t* code_sum,
+                        RaBitQEncodeWorkspace& workspace) const;
+
+    bool
+    write_fused_affine_metadata(const float* transformed_data,
+                                const uint8_t* quantized,
+                                float mrq_norm_sqr,
+                                uint8_t* one_bit_code,
+                                uint8_t* supplement_code) const;
 
     uint64_t
     unpack_scalar_planes(const std::array<const uint8_t*, 8>& planes,

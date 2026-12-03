@@ -79,6 +79,7 @@ public:
           default_rabitq_one_bit_search_(pyramid_param->use_reorder and
                                          pyramid_param->base_codes_param->name ==
                                              RABITQ_SPLIT_DATA_CELL),
+          fused_use_e_means_(pyramid_param->fused_use_e_means),
           support_duplicate_(pyramid_param->support_duplicate),
           persist_source_id_(pyramid_param->persist_source_id),
           store_paths_(pyramid_param->store_paths),
@@ -320,6 +321,15 @@ public:
 private:
     void
     validate_input_vectors(const DatasetPtr& base) const;
+
+    void
+    train_validated(const DatasetPtr& base);
+
+    void
+    train_for_build(const DatasetPtr& base);
+
+    std::vector<int64_t>
+    add_validated(const DatasetPtr& base);
 
     float
     calc_native_distance_by_id(const void* query,
@@ -670,6 +680,9 @@ private:
     [[nodiscard]] FlattenInterfacePtr
     existing_route_build_codes() const;
 
+    [[nodiscard]] bool
+    needs_scalar_build_codes() const;
+
     [[nodiscard]] FlattenInterfacePtr
     decodable_codes() const {
         return raw_vector_ != nullptr ? raw_vector_
@@ -761,6 +774,7 @@ private:
     PiPNNGraphBuilderParameter pipnn_param_{};   // PiPNN build parameters
     AdaptivePruningParameter adaptive_pruning_;  // bottom-layer adaptive NSW policy
     bool default_rabitq_one_bit_search_{false};  // default split lower-bound search
+    bool fused_use_e_means_{false};
 
     std::mutex random_generator_mutex_;
     std::default_random_engine level_generator_{

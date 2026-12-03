@@ -131,8 +131,11 @@ public:
     using Base::Base;
 
     void
-    TrainFusedCodec(const float* data, uint64_t count, uint32_t cluster_count) override {
-        Base::TrainFusedCodec(data, count, cluster_count);
+    TrainFusedCodec(const float* data,
+                    uint64_t count,
+                    uint32_t cluster_count,
+                    bool use_e_means) override {
+        Base::TrainFusedCodec(data, count, cluster_count, use_e_means);
         if (after_training) {
             after_training();
         }
@@ -142,12 +145,13 @@ public:
     EncodeFused(const float* data,
                 uint8_t* one_bit_code,
                 uint8_t* supplement_code,
-                uint32_t* cluster_id) const override {
+                uint32_t* cluster_id,
+                vsag::RaBitQEncodeWorkspace* workspace) const override {
         encode_calls.fetch_add(1, std::memory_order_relaxed);
         if (fail_encoding) {
             return false;
         }
-        return Base::EncodeFused(data, one_bit_code, supplement_code, cluster_id);
+        return Base::EncodeFused(data, one_bit_code, supplement_code, cluster_id, workspace);
     }
 
     mutable std::atomic<uint64_t> encode_calls{0};

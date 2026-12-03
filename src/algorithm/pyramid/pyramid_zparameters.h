@@ -35,6 +35,8 @@
 
 namespace vsag {
 
+inline constexpr char PYRAMID_RABITQ_FUSED_TRAIN_TYPE[] = "rabitq_fused_train_type";
+
 DEFINE_POINTER2(PyramidParam, PyramidParameters);
 struct PyramidHierarchyParameters {
 public:
@@ -86,6 +88,7 @@ public:
     GraphStorageTypes root_graph_storage_type{GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT};
 
     bool fused_split{false};
+    bool fused_use_e_means{false};
     bool support_duplicate{false};
     bool has_hierarchies{false};
     bool persist_source_id{false};

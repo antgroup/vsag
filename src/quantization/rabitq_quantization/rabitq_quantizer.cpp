@@ -849,7 +849,8 @@ RaBitQuantizer<metric>::FastEncodeRaBitQ(const float* o_prime, uint8_t* code, fl
 template <MetricType metric>
 bool
 RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
-    return encode_one_internal(data, codes, nullptr, nullptr);
+    RaBitQEncodeWorkspace workspace(this->allocator_);
+    return encode_one_internal(data, codes, nullptr, nullptr, workspace);
 }
 
 template <MetricType metric>
@@ -860,7 +861,8 @@ RaBitQuantizer<metric>::EncodeOneToScalarCode(const float* data,
     if (not SupportScalarCodeBuild()) {
         return false;
     }
-    return encode_one_internal(data, nullptr, scalar_code, &code_sum);
+    RaBitQEncodeWorkspace workspace(this->allocator_);
+    return encode_one_internal(data, nullptr, scalar_code, &code_sum, workspace);
 }
 
 template <MetricType metric>
@@ -868,15 +870,19 @@ bool
 RaBitQuantizer<metric>::encode_one_internal(const float* data,
                                             uint8_t* codes,
                                             uint8_t* build_scalar_code,
-                                            uint64_t* code_sum) const {
+                                            uint64_t* code_sum,
+                                            RaBitQEncodeWorkspace& workspace) const {
     // Multi-bit scalar encoding may omit the packed output, but one-bit encoding cannot.
     if (data == nullptr or (codes == nullptr and build_scalar_code == nullptr) or
         (num_bits_per_dim_base_ == 1 and codes == nullptr)) {
         return false;
     }
-    Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
-    Vector<float> transformed_data(this->dim_, 0, this->allocator_);
-    Vector<float> normed_data(this->dim_, 0, this->allocator_);
+    auto& pca_data = workspace.pca;
+    auto& transformed_data = workspace.rotated;
+    auto& normed_data = workspace.normalized;
+    pca_data.resize(this->original_dim_);
+    transformed_data.resize(this->dim_);
+    normed_data.resize(this->dim_);
     if (codes != nullptr) {
         memset(codes, 0, this->code_size_);
     }
@@ -920,11 +926,10 @@ RaBitQuantizer<metric>::encode_one_internal(const float* data,
         transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_);
 
     if (num_bits_per_dim_base_ != 1) {
-        Vector<uint8_t> local_scalar_code(this->allocator_);
         uint8_t* scalar_code = build_scalar_code;
         if (scalar_code == nullptr) {
-            local_scalar_code.resize(this->dim_, 0);
-            scalar_code = local_scalar_code.data();
+            workspace.quantized.resize(this->dim_);
+            scalar_code = workspace.quantized.data();
         }
 
         norm_type norm_code = 0;
@@ -3895,6 +3900,53 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
         return false;
     }
 
+    Vector<float> transformed_data(this->dim_, 0.0F, this->allocator_);
+    float raw_norm = 0.0F;
+    norm_type mrq_norm_sqr = 0.0F;
+    TransformFusedQuery(data, transformed_data, raw_norm, mrq_norm_sqr);
+    Vector<uint8_t> quantized(GetScalarCodeSize(), 0, this->allocator_);
+    UnpackSplitScalarCode(one_bit_code, supplement_code, quantized.data());
+    return write_fused_affine_metadata(
+        transformed_data.data(), quantized.data(), mrq_norm_sqr, one_bit_code, supplement_code);
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::EncodeFusedAffineSplit(const float* data,
+                                               uint8_t* filter,
+                                               uint8_t* supplement,
+                                               RaBitQEncodeWorkspace& workspace) const {
+    if constexpr (metric != MetricType::METRIC_TYPE_L2SQR and
+                  metric != MetricType::METRIC_TYPE_IP) {
+        return false;
+    }
+    if (data == nullptr || filter == nullptr || supplement == nullptr ||
+        !SupportSplitCodeStorage() || FilterBits() < 1 || FilterBits() > 4 || ReorderBits() == 0) {
+        return false;
+    }
+    workspace.quantized.resize(GetScalarCodeSize());
+    auto* scalar = workspace.quantized.data();
+    if (!encode_one_internal(data, nullptr, scalar, nullptr, workspace)) {
+        return false;
+    }
+    PackScalarCodeToSplitCode(scalar, filter, supplement);
+    float mrq_norm_sqr = 0.0F;
+    if (pca_dim_ != original_dim_ && use_mrq_) {
+        std::memcpy(&mrq_norm_sqr,
+                    supplement + split_layout_.supplement_mrq_norm_offset,
+                    sizeof(mrq_norm_sqr));
+    }
+    return write_fused_affine_metadata(
+        workspace.rotated.data(), scalar, mrq_norm_sqr, filter, supplement);
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::write_fused_affine_metadata(const float* transformed_data,
+                                                    const uint8_t* quantized,
+                                                    float mrq_norm_sqr,
+                                                    uint8_t* one_bit_code,
+                                                    uint8_t* supplement_code) const {
     const auto read_float = [](const uint8_t* address) {
         float value = 0.0F;
         std::memcpy(&value, address, sizeof(value));
@@ -3907,7 +3959,6 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
     const uint32_t filter_bits = FilterBits();
     const uint32_t supplement_bits = ReorderBits();
     const uint32_t base_bits = filter_bits + supplement_bits;
-    const uint64_t plane_bytes = PlaneBytes();
     const uint64_t filter_meta_offset = OneBitRecordNormOffset();
     const uint64_t supplement_meta_offset = SupplementMetaOffset();
     const auto* supplement_meta = supplement_code + supplement_meta_offset;
@@ -3928,11 +3979,6 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
         full_error = full_error >= 0.0F ? 1.0F : -1.0F;
     }
 
-    Vector<float> transformed_data(this->dim_, 0.0F, this->allocator_);
-    float raw_norm = 0.0F;
-    norm_type mrq_norm_sqr = 0.0F;
-    TransformFusedQuery(data, transformed_data, raw_norm, mrq_norm_sqr);
-
     const float filter_center = 0.5F * static_cast<float>((1U << filter_bits) - 1U);
     const float full_center = 0.5F * static_cast<float>((1U << base_bits) - 1U);
     double centroid_filter_ip = 0.0;
@@ -3940,26 +3986,8 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
     double centroid_residual_ip = 0.0;
     double residual_norm_sqr = 0.0;
     for (uint64_t d = 0; d < this->dim_; ++d) {
-        const uint64_t byte_idx = d >> 3U;
-        const auto bit_mask = static_cast<uint8_t>(1U << (d & 7U));
-
-        uint32_t filter_code = 0;
-        for (uint32_t bit = 0; bit < filter_bits; ++bit) {
-            const auto* plane = one_bit_code + static_cast<uint64_t>(bit) * plane_bytes;
-            if ((plane[byte_idx] & bit_mask) != 0U) {
-                filter_code |= 1U << (filter_bits - bit - 1U);
-            }
-        }
-
-        uint32_t supplement = 0;
-        for (uint32_t bit = 0; bit < supplement_bits; ++bit) {
-            const auto* plane = supplement_code + static_cast<uint64_t>(bit) * plane_bytes;
-            if ((plane[byte_idx] & bit_mask) != 0U) {
-                supplement |= 1U << bit;
-            }
-        }
-
-        const uint32_t full_code = (filter_code << supplement_bits) | supplement;
+        const uint32_t full_code = quantized[d];
+        const uint32_t filter_code = full_code >> supplement_bits;
         const auto centroid = static_cast<double>(centroid_[d]);
         const double residual =
             static_cast<double>(transformed_data[d]) - static_cast<double>(centroid_[d]);
