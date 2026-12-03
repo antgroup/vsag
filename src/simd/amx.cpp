@@ -75,21 +75,19 @@ TileScratchFence() {
 //
 // These wrappers pair every tile<->scratch-buffer transfer with a fence, so
 // the buffer contents are fully materialized before a load and are not read
-// before a store.  The tile index must remain an immediate for the
-// instruction, hence the non-type template parameter.
-template <int Tile>
-static inline void
-TileLoadD(const void* base, int stride) {
-    TileScratchFence();
-    _tile_loadd(Tile, base, stride);
-}
-
-template <int Tile>
-static inline void
-TileStoreD(void* base, int stride) {
-    _tile_stored(Tile, base, stride);
-    TileScratchFence();
-}
+// before a store.  The tile index must stay a literal token rather than a
+// function-template parameter, because some GCC versions stringify it into
+// the asm template instead of emitting the value, hence the macros below.
+#define VSAG_TILE_LOADD(tile, base, stride) \
+    do {                                    \
+        TileScratchFence();                 \
+        _tile_loadd(tile, base, stride);    \
+    } while (0)
+#define VSAG_TILE_STORED(tile, base, stride) \
+    do {                                     \
+        _tile_stored(tile, base, stride);    \
+        TileScratchFence();                  \
+    } while (0)
 
 // AMX tile-config used by the batch IP kernel.
 //
@@ -232,15 +230,15 @@ TileDotOne16Block(const uint8_t* query,
         PackQueryAsBTile_AVX512(query + k0, b_tile);
         // A is loaded directly from the codes array. Row stride = code_stride.
         // 16 rows of 64 bytes each -- starting at codes_block_base + k0.
-        // TileLoadD/StoreD take a 32-bit stride; guard against an
-        // implausibly large code_stride that would overflow the cast.
+        // VSAG_TILE_LOADD/VSAG_TILE_STORED take a 32-bit stride; guard
+        // against an implausibly large code_stride that would overflow the cast.
         assert(code_stride <= static_cast<uint64_t>(INT32_MAX));
-        TileLoadD<0>(codes_block_base + k0, static_cast<int>(code_stride));
-        TileLoadD<1>(b_tile, 64);
+        VSAG_TILE_LOADD(0, codes_block_base + k0, static_cast<int>(code_stride));
+        VSAG_TILE_LOADD(1, b_tile, 64);
         _tile_dpbuud(2, 0, 1);
     }
 
-    TileStoreD<2>(c_full, 16 * sizeof(int32_t));
+    VSAG_TILE_STORED(2, c_full, 16 * sizeof(int32_t));
 
     // C[m][n] is the same across all n. Take column 0.
     for (int m = 0; m < 16; ++m) {
@@ -644,11 +642,11 @@ SgemmBF16IPColMajorOut(int64_t m,
 
                 _tile_zero(2);
                 for (int64_t kb = 0; kb < k_blocks; ++kb) {
-                    TileLoadD<0>(a_block_base + kb * kMT * kKT, 64);
-                    TileLoadD<1>(b_block_base + kb * kMT * kKT, 64);
+                    VSAG_TILE_LOADD(0, a_block_base + kb * kMT * kKT, 64);
+                    VSAG_TILE_LOADD(1, b_block_base + kb * kMT * kKT, 64);
                     _tile_dpbf16ps(2, 0, 1);
                 }
-                TileStoreD<2>(c_tile, kNT * sizeof(float));
+                VSAG_TILE_STORED(2, c_tile, kNT * sizeof(float));
 
                 // Scale by alpha and write to col-major output.
                 // c_tile[r * 16 + c] corresponds to logical (m_base+r, n_base+c).
@@ -676,6 +674,9 @@ SgemmBF16IPColMajorOut(int64_t m,
     }
     _tile_release();
     return true;
+
+#undef VSAG_TILE_LOADD
+#undef VSAG_TILE_STORED
 #else
     (void)m;
     (void)n;

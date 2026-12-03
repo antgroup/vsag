@@ -165,6 +165,7 @@ init() {
         ss << "\ncpu avx512vl >> " << simd_status.avx512vl();
         ss << "\ncpu avx512vnni >> " << simd_status.avx512vnni();
         ss << "\ncpu avx512vpopcntdq >> " << simd_status.avx512vpopcntdq();
+        ss << "\ncpu amx >> " << simd_status.amx();
         ss << "\ncpu neon >> " << simd_status.neon();
         ss << "\ncpu neondotprod >> " << simd_status.neondotprod();
         ss << "\ncpu sve >> " << simd_status.sve();
