@@ -846,11 +846,11 @@ private:
                         RaBitQEncodeWorkspace& workspace) const;
 
     bool
-    write_fused_affine_metadata(const float* rotated,
+    write_fused_affine_metadata(const float* transformed_data,
                                 const uint8_t* quantized,
                                 float mrq_norm_sqr,
-                                uint8_t* filter,
-                                uint8_t* supplement) const;
+                                uint8_t* one_bit_code,
+                                uint8_t* supplement_code) const;
 
     uint64_t
     unpack_scalar_planes(const std::array<const uint8_t*, 8>& planes,
