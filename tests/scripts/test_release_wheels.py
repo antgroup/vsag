@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
@@ -334,6 +335,18 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
         self.assertIn('SOURCE_SHA: ${{ needs.candidate.outputs.sha }}', macos_test)
         self.assertIn('scripts/ci/macos_wheel_ci.py test', macos_test)
         self.assertIn('check_release_wheels.py" --installed', macos_test)
+
+    def test_linux_repair_command_pins_the_requested_platform_tag(self):
+        # Newer auditwheel tags a repaired wheel with every policy it qualifies for, so a
+        # manylinux_2_28 wheel that also satisfies the older policy would ship as
+        # manylinux_2_27_<arch>.manylinux_2_28_<arch> and break the release wheel-name contract.
+        # --only-plat keeps the single manylinux_2_28_<arch> tag the release verifier expects.
+        config = tomllib.loads((ROOT / 'python/pyproject.toml').read_text())['tool']['cibuildwheel']
+        linux = config['linux']
+        self.assertEqual(linux['manylinux-x86_64-image'], 'manylinux_2_28')
+        self.assertEqual(linux['manylinux-aarch64-image'], 'manylinux_2_28')
+        self.assertIn('auditwheel repair --only-plat -w {dest_dir} {wheel}',
+                      linux['repair-wheel-command'])
 
     def test_macos_wheel_test_report_upload_and_numpy_pin(self):
         macos_test = job('release.yml', 'release-wheel-test-macos')
