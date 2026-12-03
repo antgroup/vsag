@@ -26,15 +26,15 @@ namespace vsag {
 //
 // Each kernel specialisation is compiled with the target ISA and dispatched at runtime.
 
-#define DECLARE_MCI_PACKED_FILTER_KERNELS(ns)                                   \
-    namespace ns {                                                              \
-    uint64_t                                                                     \
-    filter_packed(const uint32_t* words,                                        \
-                  InnerIdType* selected,                                        \
-                  const InnerIdType* members,                                   \
-                  uint64_t count,                                               \
-                  uint64_t total,                                               \
-                  uint64_t& selected_count);                                    \
+#define DECLARE_MCI_PACKED_FILTER_KERNELS(ns) \
+    namespace ns {                            \
+    uint64_t                                  \
+    filter_packed(const uint32_t* words,      \
+                  InnerIdType* selected,      \
+                  const InnerIdType* members, \
+                  uint64_t count,             \
+                  uint64_t total,             \
+                  uint64_t& selected_count);  \
     }  // namespace ns
 
 DECLARE_MCI_PACKED_FILTER_KERNELS(generic)
