@@ -29,6 +29,7 @@
 #include "impl/reasoning/reasoning_context.h"
 #include "searcher_test.h"
 #include "unittest.h"
+#include "utils/float_utils.h"
 #include "utils/lock_strategy.h"
 
 using namespace vsag;
@@ -58,9 +59,11 @@ RequireSameResults(const std::set<std::pair<float, InnerIdType>>& actual,
         REQUIRE(actual_it->first == id);
         const float actual_distance = actual_it->second;
         CAPTURE(actual_distance, expected_distance);
-        // Exact matches (including equal infinities) pass first; std::isfinite is unreliable
-        // under -ffast-math.
+        // Exact matches (including equal infinities) pass first. Otherwise both values must be
+        // finite (bit check, since std::isfinite folds under -ffast-math) and within tolerance.
         if (actual_distance != expected_distance) {
+            REQUIRE(IsFiniteFloatBits(actual_distance));
+            REQUIRE(IsFiniteFloatBits(expected_distance));
             const float scale =
                 std::max({1.0F, std::abs(actual_distance), std::abs(expected_distance)});
             REQUIRE(std::abs(actual_distance - expected_distance) <= 1e-5F * scale);
