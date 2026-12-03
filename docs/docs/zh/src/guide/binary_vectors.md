@@ -140,7 +140,7 @@ Hamming kernel 位于 `src/simd/hamming_simd.{h,cpp}`。通用标量实现（64 
 | `avx512vpopcntdq` | 512 位块上的 `_mm512_popcnt_epi64`，尾部使用掩码加载 | AVX-512 VPOPCNTDQ |
 | `avx512` | 512 位块上的 4 bit 查表（`vpshufb`）与 `vpsadbw` | AVX-512 F/BW/DQ/VL |
 | `avx2` | 256 位块上的 4 bit 查表（`vpshufb`）与 `vpsadbw` | AVX2 |
-| `sse` | 64 位字上的标量 `POPCNT` | 以 SSE4.2 编译且 CPU 报告支持 POPCNT |
+| `sse` | 64 位字上的标量 `POPCNT` | CPU 报告支持 SSE4.1 与 POPCNT |
 | `sve` | `svcnt_u64` 与 `svwhilelt_b8` 谓词加载 | SVE |
 | `neon` | `vcntq_u8` 与成对加宽累加 | NEON |
 | `generic` | 可移植的标量实现 | 总是可用 |

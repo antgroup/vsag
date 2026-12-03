@@ -326,6 +326,12 @@ TEST_CASE("Hamming dispatch selects the best available kernel", "[ut][simd][hamm
     REQUIRE(vsag::HammingDistanceScan == expected.scan);
 }
 
+TEST_CASE("Hamming POPCNT kernels run only where the SSE unit may run", "[ut][simd][hamming]") {
+    // The SSE unit is built for SSE4.1, and its Hamming kernels add POPCNT on top of it, so the
+    // POPCNT predicate must never hold on a CPU the SSE unit does not support.
+    REQUIRE((not SimdStatus::SupportPOPCNT() or SimdStatus::SupportSSE()));
+}
+
 #define BENCHMARK_HAMMING(Simd)                                                           \
     BENCHMARK_ADVANCED(#Simd) {                                                           \
         uint64_t sum = 0;                                                                 \

@@ -167,10 +167,10 @@ namespace vsag {
 //     VSAG_DEFINE_SIMD_DISPATCH_PREFETCH(Prefetch, PrefetchFuncType);
 // Register a dispatch for population-count kernels. AVX-512 VPOPCNTDQ counts 64-bit lanes
 // directly and, like the AVX-512BW kernels, uses byte-masked loads for tails, so it is selected
-// only together with AVX-512 F/BW/DQ/VL. AVX2 counts bytes with a nibble lookup; the SSE unit is
-// built with
-// SSE4.2, which enables the scalar POPCNT instruction, so it is selected only when the CPU
-// reports POPCNT. AVX without AVX2 has no 256-bit integer instructions and is skipped.
+// only together with AVX-512 F/BW/DQ/VL. AVX2 counts bytes with a nibble lookup. The SSE unit is
+// built for SSE4.1 and its Hamming kernels enable the scalar POPCNT instruction themselves, so it
+// is selected only when the CPU reports SSE4.1 and POPCNT. AVX without AVX2 has no 256-bit integer
+// instructions and is skipped.
 //
 // Usage:
 //     VSAG_DEFINE_SIMD_DISPATCH_POPCOUNT(HammingDistance, HammingDistanceType);
