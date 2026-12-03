@@ -86,9 +86,11 @@ choose_reorder_target(bool use_reorder, bool enable_reorder, bool rabitq_one_bit
 // static assertion.
 static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0u,
               "ReorderTarget::NONE must be 0 (no-op)");
-static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) > static_cast<uint8_t>(ReorderTarget::NONE),
+static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) >
+                  static_cast<uint8_t>(ReorderTarget::NONE),
               "BASIC_FLATTEN must be reachable only as a non-null destination");
-static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) > static_cast<uint8_t>(ReorderTarget::NONE),
+static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) >
+                  static_cast<uint8_t>(ReorderTarget::NONE),
               "REORDER_FLATTEN must be reachable only as a non-null destination");
 
 // Sanity: the ChooseReorderTarget truth table is pinned by this set of
@@ -96,9 +98,11 @@ static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) > static_cast
 // static assertion.
 static_assert(static_cast<uint8_t>(ReorderTarget::NONE) == 0u,
               "ReorderTarget::NONE must be 0 (no-op)");
-static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) > static_cast<uint8_t>(ReorderTarget::NONE),
+static_assert(static_cast<uint8_t>(ReorderTarget::BASIC_FLATTEN) >
+                  static_cast<uint8_t>(ReorderTarget::NONE),
               "BASIC_FLATTEN must be reachable only as a non-null destination");
-static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) > static_cast<uint8_t>(ReorderTarget::NONE),
+static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) >
+                  static_cast<uint8_t>(ReorderTarget::NONE),
               "REORDER_FLATTEN must be reachable only as a non-null destination");
 
 }  // namespace
