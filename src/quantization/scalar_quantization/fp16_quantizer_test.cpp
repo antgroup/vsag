@@ -13,13 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <bit>
 #include <vector>
 
 #include "half_precision_quantizer.h"
 #include "impl/allocator/safe_allocator.h"
 #include "quantization/quantizer_test.h"
 #include "unittest.h"
+#include "utils/float_utils.h"
 using namespace vsag;
 
 const auto dims = fixtures::get_common_used_dims(3, 225);
@@ -106,8 +106,8 @@ TEST_CASE("FP16 storage decode preserves legacy bit mapping", "[ut][FP16Quantize
         REQUIRE(
             quantizer.DecodeOne(reinterpret_cast<const uint8_t*>(codes.data()), decoded.data()));
         for (uint64_t i = 0; i < dim; ++i) {
-            REQUIRE(std::bit_cast<uint32_t>(decoded[i]) ==
-                    std::bit_cast<uint32_t>(generic::FP16ToFloat(codes[i])));
+            REQUIRE(BitCast<uint32_t>(decoded[i]) ==
+                    BitCast<uint32_t>(generic::FP16ToFloat(codes[i])));
         }
     }
 }

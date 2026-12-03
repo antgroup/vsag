@@ -46,7 +46,7 @@ running `tests/python`. See the [pyvsag guide](../docs/en/src/guide/pyvsag.md).
   published to both `vsaglib/vsag` on Docker Hub and
   `ghcr.io/antgroup/vsag` on GitHub Container Registry.
 - Supported local environments include Ubuntu 20.04+ and CentOS 7+.
-- Compiler baseline: GCC 9.4.0+ or Clang 13.0.0+. Development/CI uses GCC 13 and Clang 20.
+- Compiler baseline: GCC 10.5.0+ or Clang 13.0.0+. Development/CI uses GCC 13 and Clang 20.
 - Build baseline: CMake 3.18.0+.
 
 See [`DEVELOPMENT.md`](../../DEVELOPMENT.md) for the full setup walkthrough.

@@ -60,6 +60,7 @@
 #include "simd/pipnn_ip_tile.h"
 #include "simd/pipnn_sq8_simd.h"
 #include "utils/cpu_relax.h"
+#include "utils/float_utils.h"
 
 namespace vsag {
 namespace {
@@ -1056,7 +1057,7 @@ PiPNNPipeline::cache_policy() const {
     return "pipnn-reservoir-v3/" + std::to_string(dimensions_) + "/" +
            std::to_string(static_cast<int>(metric_)) + "/" +
            std::to_string(graph_->MaximumDegree()) + "/" +
-           std::to_string(std::bit_cast<uint32_t>(parameter_.alpha)) + "/" +
+           std::to_string(BitCast<uint32_t>(parameter_.alpha)) + "/" +
            std::to_string(hyperplane_signature_) + "/" + parameter_.ToJson().Dump();
 }
 
@@ -1064,7 +1065,7 @@ uint64_t
 PiPNNPipeline::fingerprint(uint32_t source) const {
     uint64_t hash = 14695981039346656037ULL;
     for (uint64_t dimension = 0; dimension < dimensions_; ++dimension) {
-        const auto bits = std::bit_cast<uint32_t>(rows_[source][dimension]);
+        const auto bits = BitCast<uint32_t>(rows_[source][dimension]);
         for (uint64_t byte = 0; byte < sizeof(bits); ++byte) {
             hash ^= (bits >> (byte * 8)) & 0xffU;
             hash *= 1099511628211ULL;
@@ -1506,7 +1507,7 @@ PiPNNPipeline::prepare_sketches(PiPNNProjectionState* state,
         }
         require_argument(hyperplanes.size() == plane_values, "bad PiPNN projection plane shape");
         for (const auto value : hyperplanes) {
-            hyperplane_signature_ ^= std::bit_cast<uint32_t>(value);
+            hyperplane_signature_ ^= BitCast<uint32_t>(value);
             hyperplane_signature_ *= 1099511628211ULL;
         }
     }

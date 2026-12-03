@@ -23,7 +23,7 @@ runs:
       run: |
         apt-get update
         DEBIAN_FRONTEND=noninteractive apt-get install -y \
-          gcc-9 g++-9 clang-13 gfortran gfortran-9 cmake ninja-build make git \
+          gcc-10 g++-10 clang-13 gfortran gfortran-10 cmake ninja-build make git \
           ca-certificates libaio-dev libopenblas-dev liblapacke-dev libomp-13-dev
     - name: Build C++20 library with the older compiler
       shell: bash
@@ -32,7 +32,7 @@ runs:
         ABI: ${{ inputs.matrix-abi }}
       run: |
         case "$COMPILER" in
-          gcc9) cc=gcc-9; cxx=g++-9 ;;
+          gcc10) cc=gcc-10; cxx=g++-10 ;;
           clang13) cc=clang-13; cxx=clang++-13 ;;
           *) echo "Unknown compiler: $COMPILER" >&2; exit 1 ;;
         esac
@@ -46,7 +46,7 @@ runs:
         ABI: ${{ inputs.matrix-abi }}
       run: |
         case "$COMPILER" in
-          gcc9) export CXX=g++-9 ;;
+          gcc10) export CXX=g++-10 ;;
           clang13) export CXX=clang++-13 ;;
           *) echo "Unknown compiler: $COMPILER" >&2; exit 1 ;;
         esac

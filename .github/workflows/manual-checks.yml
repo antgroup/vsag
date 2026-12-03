@@ -119,7 +119,7 @@ jobs:
     name: Manual Toolchain Installed Client
   toolchain-source-baseline:
     runs-on: ubuntu-24.04
-    # Retain Ubuntu 22.04 for the GCC 9 / Clang 13 source and C++17 client baseline.
+    # Retain Ubuntu 22.04 for the GCC 10 / Clang 13 source and C++17 client baseline.
     # Requires old compilers, Fortran, CMake/Ninja/Make, Git, OpenBLAS/LAPACKE,
     # libaio and LLVM 13 OpenMP; installed by toolchain-compatibility-source-baseline.
     # docker/ CI images use Ubuntu 26.04 + GCC 13/LLVM 20; dist images use manylinux.
@@ -130,7 +130,7 @@ jobs:
       fail-fast: false
       matrix:
         compiler:
-          - gcc9
+          - gcc10
           - clang13
         abi: [0, 1]
     steps:

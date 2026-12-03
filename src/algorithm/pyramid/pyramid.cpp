@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -24,7 +25,6 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <numeric>
-#include <ranges>
 #include <unordered_set>
 
 #include "algorithm/inner_index_interface.h"
@@ -867,6 +867,8 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                                             allocator_,
                                             this->thread_pool_.get(),
                                             this->build_thread_count_);
+            // Clang < 16 cannot capture structured bindings in lambdas, so alias `hname`.
+            const auto& hierarchy_name = hname;
             GraphBuildFunc build_graph = [&](GraphInterfacePtr& graph,
                                              const Vector<InnerIdType>& ids,
                                              uint32_t level,
@@ -910,7 +912,7 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                         node_sources.emplace_back(source_ids[input_indices[id]]);
                     }
                 }
-                auto& graph_cache = cache_->CreateGraphCache(hname, node_path);
+                auto& graph_cache = cache_->CreateGraphCache(hierarchy_name, node_path);
                 const auto imported_snapshot = graph_cache.pipnn;
                 const uint64_t old_memory =
                     imported_snapshot == nullptr ? 0 : imported_snapshot->GetMemoryUsage();
@@ -1367,7 +1369,9 @@ Pyramid::search_fused_root(const IndexNode& root,
     params.ep = root.entry_point_;
     if (root.has_routing()) {
         ScopedDistancePhase route_phase(ctx, DistanceEvaluationPhase::ROUTING);
-        for (const auto& graph : std::views::reverse(root.routing_->graphs)) {
+        const auto& routing_graphs = root.routing_->graphs;
+        for (uint64_t i = routing_graphs.size(); i > 0; --i) {
+            const auto& graph = routing_graphs[i - 1];
             params.ep = fused_searcher_->Route(
                 graph, fused_root_, base_codes_, params.rabitq_fused_computer, params.ep, true);
         }

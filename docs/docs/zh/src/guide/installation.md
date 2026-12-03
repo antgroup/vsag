@@ -51,7 +51,7 @@ arm64。macOS 当前验证范围是核心 C++ 库的 `make debug`、`make releas
   - 或 **CentOS 7** 或更高版本
   - 或 **macOS 15** 或更高版本（Apple Silicon）
 - 编译器：
-  - **GCC 9.4.0** 或更高版本
+  - **GCC 10.5.0** 或更高版本
   - 或 **Clang 13.0.0** 或更高版本
   - macOS 使用 Xcode Command Line Tools 提供的 Apple Clang
 - 构建工具：
