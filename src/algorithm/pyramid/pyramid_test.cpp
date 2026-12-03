@@ -2889,7 +2889,7 @@ TEST_CASE("Pyramid parallel routing preserves results and distance phases",
     vsag::SearchRequest request;
     request.query_ = query;
     request.topk_ = 10;
-    request.expected_labels_ = {37};
+    request.expected_labels_.assign(1, 37);
     request.params_str_ = R"({"pyramid":{"ef_search":512,"subindex_ef_search":512}})";
     const auto serial = fixture.index->SearchWithRequest(request);
     REQUIRE(serial->GetDim() == 10);

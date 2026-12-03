@@ -16,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -394,6 +395,20 @@ TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") 
     }
 }
 
+namespace {
+
+// Mirrors PiPNNBuildCache::GetMemoryUsage: only out-of-object (heap) string data is charged, so
+// the result does not depend on whether the standard library implements a small string
+// optimization.
+uint64_t
+HeapStringBytes(const std::string& value) {
+    const auto data = reinterpret_cast<std::uintptr_t>(value.data());
+    const auto object = reinterpret_cast<std::uintptr_t>(&value);
+    return data >= object and data - object < sizeof(value) ? 0 : value.capacity() + 1;
+}
+
+}  // namespace
+
 TEST_CASE("PiPNN snapshot buffers use the supplied allocator and charge capacity",
           "[ft][pipnn_cache]") {
     fixtures::MemoryRecordAllocator allocator;
@@ -410,8 +425,13 @@ TEST_CASE("PiPNN snapshot buffers use the supplied allocator and charge capacity
         snapshot.fingerprints.reserve(128);
         snapshot.inner_ids.reserve(128);
         snapshot.reuse_mask.reserve(128);
+        uint64_t snapshot_string_bytes = HeapStringBytes(snapshot.policy);
+        for (const auto& source : snapshot.source_ids) {
+            snapshot_string_bytes += HeapStringBytes(source);
+        }
         REQUIRE(allocator.GetCurrentMemory() >= 4096 * 8 + 2048 * 6);
-        REQUIRE(snapshot.GetMemoryUsage() == sizeof(snapshot) + allocator.GetCurrentMemory());
+        REQUIRE(snapshot.GetMemoryUsage() ==
+                sizeof(snapshot) + allocator.GetCurrentMemory() + snapshot_string_bytes);
         snapshot.source_ids[0] = std::string(256, 'x');
         REQUIRE(snapshot.GetMemoryUsage() >= sizeof(snapshot) + allocator.GetCurrentMemory() + 257);
     }
