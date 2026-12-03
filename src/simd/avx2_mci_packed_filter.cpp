@@ -14,8 +14,8 @@
 
 #include <immintrin.h>
 
-#include "mci_packed_filter_simd.h"
 #include "basic_types.h"
+#include "mci_packed_filter_simd.h"
 
 namespace vsag::avx2 {
 
@@ -35,12 +35,11 @@ filter_packed(const uint32_t* words,
         const auto upper = _mm256_set1_epi32(static_cast<int32_t>(total));
         const auto in_range =
             _mm256_cmpgt_epi32(_mm256_xor_si256(upper, sign), _mm256_xor_si256(ids, sign));
-        const auto gathered = _mm256_mask_i32gather_epi32(
-            _mm256_setzero_si256(),
-            reinterpret_cast<const int*>(words),
-            _mm256_srli_epi32(ids, 5),
-            in_range,
-            4);
+        const auto gathered = _mm256_mask_i32gather_epi32(_mm256_setzero_si256(),
+                                                          reinterpret_cast<const int*>(words),
+                                                          _mm256_srli_epi32(ids, 5),
+                                                          in_range,
+                                                          4);
         const auto shifted = _mm256_srlv_epi32(gathered, _mm256_and_si256(ids, low));
         const auto valid = _mm256_cmpeq_epi32(_mm256_and_si256(shifted, ones), ones);
         auto mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(valid)));

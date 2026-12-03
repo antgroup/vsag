@@ -65,12 +65,8 @@ public:
         uint64_t selected = 0;
         uint64_t offset = 0;
         if (simd) {
-            offset = FilterPackedKernel(words_.data(),
-                                     selected_.data(),
-                                     members,
-                                     count,
-                                     total,
-                                     selected);
+            offset = FilterPackedKernel(
+                words_.data(), selected_.data(), members, count, total, selected);
         }
         for (; offset < count; ++offset) {
             const auto id = members[offset];

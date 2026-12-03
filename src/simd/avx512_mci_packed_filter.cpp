@@ -14,8 +14,8 @@
 
 #include <immintrin.h>
 
-#include "mci_packed_filter_simd.h"
 #include "basic_types.h"
+#include "mci_packed_filter_simd.h"
 
 namespace vsag::avx512 {
 
