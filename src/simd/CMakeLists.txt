@@ -46,6 +46,8 @@ set (SIMD_SRCS
         sq8_uniform_simd.cpp
         rabitq_simd.cpp
         normalize.cpp
+        generic_mci_packed_filter.cpp
+        mci_packed_filter_simd.cpp
 )
 # SSE kernels require SSE4.1. Older x86 CPUs use the generic fallback.
 if (DIST_CONTAINS_SSE)
@@ -58,7 +60,7 @@ if (DIST_CONTAINS_AVX)
     set_source_files_properties (avx.cpp PROPERTIES COMPILE_FLAGS "-mavx -mf16c")
 endif ()
 if (DIST_CONTAINS_AVX2)
-    list (APPEND SIMD_SRCS pipnn_half_avx2.cpp pipnn_sq8_avx2.cpp)
+    list (APPEND SIMD_SRCS pipnn_half_avx2.cpp pipnn_sq8_avx2.cpp avx2_mci_packed_filter.cpp)
     check_cxx_compiler_flag ("-mf16c" PIPNN_COMPILER_F16C_SUPPORTED)
     if (PIPNN_COMPILER_F16C_SUPPORTED)
         list (APPEND SIMD_SRCS pipnn_half_f16c.cpp)
@@ -78,6 +80,7 @@ if (DIST_CONTAINS_AVX2)
         set_source_files_properties (pipnn_sq8_avx_vnni.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mavxvnni")
     endif ()
     set_source_files_properties (avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -mf16c")
+    set_source_files_properties (avx2_mci_packed_filter.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
     set_source_files_properties (pipnn_half_avx2.cpp pipnn_sq8_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2")
     # This kernel promises ordered, non-contracted FP32 accumulation. Cancel
     # Release fast-math for this TU before setting contraction explicitly; Clang
@@ -93,9 +96,15 @@ set(AVX512_FLAGS "-mavx512f -mavx512cd -mavx512vl -mavx512bw -mavx512dq")
 set(PIPNN_AVX512_FLAGS "-mavx512f -mavx512vl -mavx512bw -mavx512dq")
 
 if (DIST_CONTAINS_AVX512)
-    list (APPEND SIMD_SRCS pipnn_sq8_avx512.cpp)
+    list (APPEND SIMD_SRCS pipnn_sq8_avx512.cpp avx512_mci_packed_filter.cpp)
     set_source_files_properties (
             avx512.cpp
+            PROPERTIES
+            COMPILE_FLAGS
+            "${AVX512_FLAGS}"
+    )
+    set_source_files_properties (
+            avx512_mci_packed_filter.cpp
             PROPERTIES
             COMPILE_FLAGS
             "${AVX512_FLAGS}"
