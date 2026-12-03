@@ -433,21 +433,55 @@ TEST_CASE("HGraph budget candidate counts preserve bounds and coverage", "[test_
     REQUIRE(HGraphBudgetCounts(largest, largest) == std::vector<uint64_t>{largest});
 }
 
+uint64_t
+HGraphMinBaseCount(const HGraphResourcePtr& resource) {
+    const auto title = HGraphCaseTitle(resource->identity);
+    const bool tune = title == "HGraph Tune";
+    const bool dirty = title == "HGraph Search with Dirty Vector";
+    const bool continue_add = title == "HGraph Build & ContinueAdd Test" ||
+                              title == "HGraph Build & ContinueAdd Test With Random Allocator";
+    const bool concurrent_partial_build =
+        title == "HGraph Concurrent Add" || title == "HGraph Concurrent Add Search Remove";
+    uint64_t minimum = dirty ? 1000 : 128;
+    for (const auto& [quantizer, recall] : resource->test_cases) {
+        if (!tune && quantizer.rfind("pq", 0) == 0) {
+            const uint64_t training_minimum = continue_add || title == "HGraph Merge"
+                                                  ? 512
+                                                  : (concurrent_partial_build ? 320 : 256);
+            minimum = std::max(minimum, training_minimum);
+        }
+    }
+    return minimum;
+}
+
 // Coverage instruments hot distance/pruning paths with atomic counters. Keep these
 // functional contracts at a small dataset size; ASan and TSan retain their workloads.
 void
 BoundDailyCoverage(const HGraphResourcePtr& resource, bool coverage) {
     const auto title = HGraphCaseTitle(resource->identity);
-    if (!coverage || !resource->sample || resource->identity.name != "(PR) " + title ||
-        (title != "HGraph Duplicate Build" && title != "HGraph Export Model" &&
-         title != "HGraph Search Over Time" && title != "HGraph Mark Remove" &&
-         title != "HGraph Reverse Edges" &&
-         title != "HGraph Estimate Memory And Get Memory Usage")) {
+    if (!coverage || !resource->sample) {
         return;
     }
-    // 256 also preserves the PQ training floor. Do not change dimensions, metrics,
-    // quantizers, query counts, construction threads, or any correctness assertion.
-    resource->base_count = std::min(resource->base_count, uint64_t{256});
+    uint64_t cap = 0;
+    if (resource->identity.name == title && title == "HGraph Search Empty Index") {
+        cap = 128;
+    } else if (resource->identity.name == "(PR) " + title) {
+        if (title == "HGraph Build & ContinueAdd Test" || title == "HGraph Mark Remove") {
+            cap = 128;
+        } else if (title == "HGraph Duplicate Build" || title == "HGraph Export Model" ||
+                   title == "HGraph Search Over Time" || title == "HGraph Reverse Edges" ||
+                   title == "HGraph Estimate Memory And Get Memory Usage") {
+            cap = 256;
+        }
+    }
+    if (cap == 0) {
+        return;
+    }
+    // Preserve the legal training floor (e.g. PQ needs 256 rows, or 512 when ContinueAdd
+    // builds half the dataset first). Do not change dimensions, metrics, quantizers,
+    // query counts, construction threads, or any correctness assertion.
+    const uint64_t target = std::max(cap, HGraphMinBaseCount(resource));
+    resource->base_count = std::min(resource->base_count, target);
 }
 
 void
@@ -504,15 +538,7 @@ ApplyHGraphBudget(const HGraphResourcePtr& resource, bool daily_coverage = false
     // the memory contract resets the Coverage cap to 1000 and the plan becomes stale.
     BoundDailyCoverage(resource, daily_coverage);
 
-    uint64_t minimum = dirty ? 1000 : 128;
-    for (const auto& [quantizer, recall] : resource->test_cases) {
-        if (!tune && quantizer.rfind("pq", 0) == 0) {
-            const uint64_t training_minimum = continue_add || title == "HGraph Merge"
-                                                  ? 512
-                                                  : (concurrent_partial_build ? 320 : 256);
-            minimum = std::max(minimum, training_minimum);
-        }
-    }
+    const uint64_t minimum = HGraphMinBaseCount(resource);
     const auto counts = HGraphBudgetCounts(minimum, resource->base_count);
 
     std::vector<std::vector<budget::RunSpec>> candidates;
@@ -685,31 +711,131 @@ TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
                                 "HGraph Estimate Memory And Get Memory Usage",
                                 "HGraph Mark Remove",
                                 "HGraph Reverse Edges",
+                                "HGraph Build & ContinueAdd Test",
+                                "HGraph Search Empty Index",
                                 "HGraph Concurrent Add",
                                 "HGraph Build Test");
     const bool enabled = GENERATE(false, true);
     const bool sample = GENERATE(false, true);
     auto resource = std::make_shared<HGraphTestResource>();
     resource->sample = sample;
-    resource->identity.name = std::string(sample ? "(PR) " : "(Daily) ") + title;
+    const std::string title_str(title);
+    resource->identity.name = title_str == "HGraph Search Empty Index"
+                                  ? title_str
+                                  : std::string(sample ? "(PR) " : "(Daily) ") + title_str;
     resource->base_count = 600;
     resource->dims = {64, 1536};
     resource->metric_types = {"l2", "cosine"};
-    resource->test_cases = HGraphTestIndex::all_test_cases;
+    const std::vector<std::pair<std::string, float>> expected_test_cases = {
+        {"fp32", 0.99F}, {"rabitq,fp32,block_memory_io,4,1", 0.3F}};
+    resource->test_cases = expected_test_cases;
     resource->query_count = 100;
-    const bool bounded = enabled && sample &&
-                         (std::string(title) == "HGraph Duplicate Build" ||
-                          std::string(title) == "HGraph Export Model" ||
-                          std::string(title) == "HGraph Search Over Time" ||
-                          std::string(title) == "HGraph Mark Remove" ||
-                          std::string(title) == "HGraph Reverse Edges" ||
-                          std::string(title) == "HGraph Estimate Memory And Get Memory Usage");
+    uint64_t expected_count = 600;
+    if (enabled && sample) {
+        if (title_str == "HGraph Mark Remove" || title_str == "HGraph Build & ContinueAdd Test" ||
+            title_str == "HGraph Search Empty Index") {
+            expected_count = 128;
+        } else if (title_str == "HGraph Duplicate Build" || title_str == "HGraph Export Model" ||
+                   title_str == "HGraph Search Over Time" || title_str == "HGraph Reverse Edges" ||
+                   title_str == "HGraph Estimate Memory And Get Memory Usage") {
+            expected_count = 256;
+        }
+    }
     BoundDailyCoverage(resource, enabled);
-    REQUIRE(resource->base_count == (bounded ? 256 : 600));
+    REQUIRE(resource->base_count == expected_count);
     REQUIRE(resource->dims == std::vector<int>{64, 1536});
     REQUIRE(resource->metric_types == std::vector<std::string>{"l2", "cosine"});
-    REQUIRE(resource->test_cases == HGraphTestIndex::all_test_cases);
+    REQUIRE(resource->test_cases == expected_test_cases);
     REQUIRE(resource->query_count == 100);
+}
+
+TEST_CASE("Daily coverage caps respect PQ training floors and preserve non-PR scopes",
+          "[ft][hgraph][daily_plan][test_budget]") {
+    SECTION("PR and empty-index cases honor PQ floors under Coverage") {
+        const auto title = GENERATE(
+            "HGraph Build & ContinueAdd Test", "HGraph Mark Remove", "HGraph Search Empty Index");
+        const auto quantizer = GENERATE("fp32", "pq,fp32", "rabitq,fp32,block_memory_io,4,1");
+        const bool coverage = GENERATE(false, true);
+        auto resource = std::make_shared<HGraphTestResource>();
+        resource->sample = true;
+        const std::string title_str(title);
+        resource->identity.name =
+            title_str == "HGraph Search Empty Index" ? title_str : "(PR) " + title_str;
+        resource->identity.source_file = __FILE__;
+        resource->report_budget = false;
+        resource->base_count = 600;
+        resource->dims = {64};
+        resource->metric_types = {"l2"};
+        resource->test_cases = {{quantizer, 0.95F}};
+        ApplyHGraphBudget(resource, coverage);
+        const bool is_pq = std::string(quantizer).rfind("pq", 0) == 0;
+        uint64_t expected_count = 600;
+        if (coverage) {
+            if (title_str == "HGraph Search Empty Index") {
+                expected_count = 128;
+            } else if (title_str == "HGraph Build & ContinueAdd Test") {
+                expected_count = is_pq ? 512 : 128;
+            } else if (title_str == "HGraph Mark Remove") {
+                expected_count = is_pq ? 256 : 128;
+            }
+        }
+        REQUIRE(resource->base_count == expected_count);
+        for (const auto& run : resource->budget_plan->Runs()) {
+            REQUIRE(run.workload.num == expected_count);
+            REQUIRE(run.workload.train_num >= run.workload.min_train_num);
+        }
+    }
+
+    SECTION("Mixed PQ and RaBitQ pairs preserve PQ training floors") {
+        const auto title = GENERATE("HGraph Build & ContinueAdd Test", "HGraph Mark Remove");
+        auto resource = std::make_shared<HGraphTestResource>();
+        resource->sample = true;
+        const std::string title_str(title);
+        resource->identity.name = "(PR) " + title_str;
+        resource->identity.source_file = __FILE__;
+        resource->report_budget = false;
+        resource->base_count = 600;
+        resource->dims = {64};
+        resource->metric_types = {"l2"};
+        resource->test_cases = {{"pq,fp32", 0.95F}, {"rabitq,fp32,block_memory_io,4,1", 0.3F}};
+        ApplyHGraphBudget(resource, true);
+        const uint64_t expected_count = title_str == "HGraph Build & ContinueAdd Test" ? 512 : 256;
+        REQUIRE(resource->base_count == expected_count);
+        for (const auto& run : resource->budget_plan->Runs()) {
+            REQUIRE(run.workload.num == expected_count);
+            REQUIRE(run.workload.train_num >= run.workload.min_train_num);
+        }
+    }
+
+    SECTION("Daily, PiPNN, and sibling ContinueAdd scopes stay uncapped under Coverage") {
+        struct UncappedCase {
+            std::string name;
+            bool sample;
+            std::string graph_type;
+            uint64_t initial_count;
+        };
+        const std::vector<UncappedCase> cases = {
+            {"(Daily) HGraph Build & ContinueAdd Test", false, "nsw", 1800},
+            {"(Daily) HGraph Mark Remove", false, "nsw", 1800},
+            {"(PR) HGraph Build & ContinueAdd Test PiPNN", true, "pipnn", 600},
+            {"(PR) HGraph Build & ContinueAdd Test With Random Allocator", true, "nsw", 600},
+        };
+        for (const auto& item : cases) {
+            CAPTURE(item.name);
+            auto resource = std::make_shared<HGraphTestResource>();
+            resource->sample = item.sample;
+            resource->graph_type = item.graph_type;
+            resource->identity.name = item.name;
+            resource->identity.source_file = __FILE__;
+            resource->report_budget = false;
+            resource->base_count = item.initial_count;
+            resource->dims = {64};
+            resource->metric_types = {"l2"};
+            resource->test_cases = {{"fp32", 0.99F}};
+            ApplyHGraphBudget(resource, true);
+            REQUIRE(resource->base_count == item.initial_count);
+        }
+    }
 }
 
 TEST_CASE("HGraph memory Coverage cap survives budget normalization",
