@@ -18,7 +18,7 @@ docker run -it --rm -v $(pwd):/work -w /work vsaglib/vsag:ubuntu bash
 ### Requirements
 
 - **Operating System**: Ubuntu 20.04+, CentOS 7+, or macOS 15+ on Apple Silicon
-- **Compiler**: GCC 9.4.0+, Clang 13.0.0+, or Apple Clang from Xcode Command Line Tools
+- **Compiler**: GCC 10.5.0+, Clang 13.0.0+, or Apple Clang from Xcode Command Line Tools
 - **CMake**: 3.18.0+
 - **clang-format / clang-tidy**: exactly version **20** (enforced by `make fmt` / `make lint`)
 

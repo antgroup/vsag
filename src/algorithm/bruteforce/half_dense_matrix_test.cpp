@@ -243,8 +243,8 @@ TEST_CASE("Half cosine flat mutation preserves raw replay", "[half_cosine_flat]"
             REQUIRE(actual->UpdateVector(100, replacement.Data(true, 0, 1), true));
             REQUIRE(reference->UpdateVector(100, replacement.Data(false, 0, 1), true));
             MatrixCheck(actual, reference, replacement);
-            actual->Remove({101}, vsag::RemoveMode::FORCE_REMOVE);
-            reference->Remove({101}, vsag::RemoveMode::FORCE_REMOVE);
+            actual->Remove(101, vsag::RemoveMode::FORCE_REMOVE);
+            reference->Remove(101, vsag::RemoveMode::FORCE_REMOVE);
             REQUIRE_FALSE(actual->CheckIdExist(101));
             auto binary = actual->Serialize();
             actual = make(true);

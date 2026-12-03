@@ -467,7 +467,9 @@ public:
                 REQUIRE(actual_neighbors == expected_neighbors);
             }
         };
-        for (const auto& [name, hierarchy] : index.hierarchies_) {
+        for (const auto& entry : index.hierarchies_) {
+            // Clang < 16 cannot capture structured bindings in lambdas, so name the entry.
+            const auto& hierarchy = entry.second;
             const auto walk = [&](const auto& self, IndexNode& node) -> void {
                 if (node.status_ == IndexNode::Status::GRAPH) {
                     check_graph(node.graph_, node.get_ids_unlocked(), hierarchy->alpha);

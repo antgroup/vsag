@@ -14,12 +14,12 @@
 
 #include "half_precision_quantizer.h"
 
-#include <bit>
 #include <cstring>
 #include <type_traits>
 
 #include "simd/normalize.h"
 #include "typing.h"
+#include "utils/float_utils.h"
 #include "utils/half_input.h"
 #include "vsag_exception.h"
 
@@ -136,7 +136,7 @@ HalfPrecisionQuantizer<Format, metric>::DecodeOneImpl(const uint8_t* codes, floa
             const uint32_t sign = (bits & 0x8000U) << 16U;
             const uint32_t exponent = ((bits & 0x7c00U) + (112U << 10U)) << 13U;
             const uint32_t mantissa = (bits & 0x03ffU) << 13U;
-            data[d] = std::bit_cast<float>(sign | exponent | mantissa);
+            data[d] = BitCast<float>(sign | exponent | mantissa);
         } else {
             data[d] = Format::HalfToFloat(codes_half[d]);
         }

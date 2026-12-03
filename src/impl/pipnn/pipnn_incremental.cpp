@@ -65,7 +65,7 @@ PiPNNLeafTopK::PiPNNLeafTopK(uint32_t rows, uint32_t width)
     const auto entries = uint64_t{rows} * width;
     CHECK_ARGUMENT(entries <= SIZE_MAX / stride_, "bad PiPNN top-k shape");
     if (entries != 0U) {
-        base_ = std::make_unique_for_overwrite<uint8_t[]>(entries * stride_);
+        base_ = std::unique_ptr<uint8_t[]>(new uint8_t[entries * stride_]);
     }
 }
 
@@ -88,7 +88,7 @@ PiPNNLeafTopK::AppendRows(uint32_t count) {
     const uint64_t needed = (end - base_rows_ + BLOCK_ROWS - 1) / BLOCK_ROWS;
     while ((width_ != 0U) && blocks_.size() < needed) {
         blocks_.emplace_back(
-            std::make_unique_for_overwrite<uint8_t[]>(uint64_t{BLOCK_ROWS} * width_ * stride_));
+            std::unique_ptr<uint8_t[]>(new uint8_t[uint64_t{BLOCK_ROWS} * width_ * stride_]));
     }
     rows_ = end;
 }

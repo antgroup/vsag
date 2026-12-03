@@ -26,7 +26,7 @@ docker pull vsaglib/vsag:ubuntu
   - or CentOS 7 or later
   - or macOS 15 or later (arm64, C++ build path)
 - Compiler:
-  - GCC version 9.4.0 or later
+  - GCC version 10.5.0 or later
   - or Clang version 13.0.0 or later
 - Build Tools: 
   - CMake version 3.18.0 or later (3.20+ for native macOS Python wheels)

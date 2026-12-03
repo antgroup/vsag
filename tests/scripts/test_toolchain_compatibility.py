@@ -192,12 +192,12 @@ add_subdirectory("${VSAG_SOURCE_DIR}/src/simd" simd)
                 'with open(os.environ["TEST_TRACE"], "a") as output:\n'
                 '    output.write(json.dumps([sys.argv, os.environ.get("CXX")]) + "\\n")\n')
             runner.chmod(0o755)
-            for name in ['make', 'cmake', 'g++-9', 'clang++-13']:
+            for name in ['make', 'cmake', 'g++-10', 'clang++-13']:
                 (binaries / name).symlink_to(runner.name)
             helper = checkout / 'scripts/release/check_compatibility.sh'
             helper.parent.mkdir(parents=True)
             helper.write_text('#!/bin/sh\nexec trace-command "$@"\n')
-            for compiler, cxx in [('gcc9', 'g++-9'), ('clang13', 'clang++-13')]:
+            for compiler, cxx in [('gcc10', 'g++-10'), ('clang13', 'clang++-13')]:
                 for abi in ['0', '1']:
                     trace.write_text('')
                     env = dict(os.environ, COMPILER=compiler, ABI=abi,

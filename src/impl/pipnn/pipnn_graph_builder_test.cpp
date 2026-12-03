@@ -48,6 +48,7 @@
 #include "simd/bf16_simd.h"
 #include "simd/fp32_simd.h"
 #include "unittest.h"
+#include "utils/float_utils.h"
 #include "utils/half_input.h"
 #include "vsag_exception.h"
 
@@ -2275,7 +2276,7 @@ TEST_CASE("PiPNN cached target positions widen across leaf size boundaries", "[u
     REQUIRE(cache.MemoryUsage() == (limit + 1) * (limit == 256 ? 6 : 8));
     auto incumbent = cache.Row(0).Get(0);
     REQUIRE(incumbent.target == limit - 1);
-    REQUIRE(std::bit_cast<uint32_t>(incumbent.distance) == 0x80000000U);
+    REQUIRE(vsag::BitCast<uint32_t>(incumbent.distance) == 0x80000000U);
     cache.Row(0).Set(0, {limit, 2.5F});
     REQUIRE(cache.Row(0).Get(0).target == limit);
     REQUIRE(cache.Row(0).Distance(0) == 2.5F);
