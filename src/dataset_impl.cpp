@@ -609,16 +609,17 @@ DatasetImpl::~DatasetImpl() {  // NOLINT
             delete[] DatasetImpl::GetMultiVectors();
         }
     }
-    if (const auto* documents = this->GetFloat16MultiVectors()) {
+    if (const auto* documents = DatasetImpl::GetFloat16MultiVectors()) {
+        const int64_t num_elements = DatasetImpl::GetNumElements();
         if (allocator_ != nullptr) {
-            for (int64_t i = 0; i < this->GetNumElements(); ++i) {
+            for (int64_t i = 0; i < num_elements; ++i) {
                 if (documents[i].vectors_ != nullptr) {
                     allocator_->Deallocate(void_ptr(documents[i].vectors_));
                 }
             }
             allocator_->Deallocate(void_ptr(documents));
         } else {
-            for (int64_t i = 0; i < this->GetNumElements(); ++i) {
+            for (int64_t i = 0; i < num_elements; ++i) {
                 delete[] documents[i].vectors_;
             }
             delete[] documents;
