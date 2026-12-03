@@ -27,11 +27,14 @@ public:
     bool dist_support_sse = false;
     bool dist_support_avx = false;
     bool dist_support_avx2 = false;
+    bool dist_support_avxvnni = false;
     bool dist_support_avx512f = false;
     bool dist_support_avx512dq = false;
     bool dist_support_avx512bw = false;
     bool dist_support_avx512vl = false;
+    bool dist_support_avx512vnni = false;
     bool dist_support_neon = false;
+    bool dist_support_neondotprod = false;
     bool dist_support_sve = false;
     bool dist_support_avx512vpopcntdq = false;
     bool dist_support_amx = false;
@@ -39,11 +42,14 @@ public:
     bool runtime_has_sse = false;
     bool runtime_has_avx = false;
     bool runtime_has_avx2 = false;
+    bool runtime_has_avxvnni = false;
     bool runtime_has_avx512f = false;
     bool runtime_has_avx512dq = false;
     bool runtime_has_avx512bw = false;
     bool runtime_has_avx512vl = false;
+    bool runtime_has_avx512vnni = false;
     bool runtime_has_neon = false;
+    bool runtime_has_neondotprod = false;
     bool runtime_has_sve = false;
     bool runtime_has_avx512vpopcntdq = false;
     bool runtime_has_amx = false;
@@ -97,6 +103,11 @@ public:
 #endif
         ret &= RuntimeSupportsAVX512();
         return ret;
+    }
+
+    static inline bool
+    SupportAVX512VNNI() {
+        return SupportAVX512() && cpuinfo_has_x86_avx512vnni();
     }
 
     static inline bool
@@ -166,6 +177,11 @@ public:
     }
 
     static inline bool
+    SupportAVXVNNI() {
+        return SupportAVX2() && cpuinfo_has_x86_avxvnni();
+    }
+
+    static inline bool
     SupportAVX() {
         if (!Init()) {
             return false;
@@ -206,6 +222,11 @@ public:
     }
 
     static inline bool
+    SupportNEONDotProd() {
+        return SupportNEON() && cpuinfo_has_arm_neon_dot();
+    }
+
+    static inline bool
     SupportSVE() {
         if (!Init()) {
             return false;
@@ -234,6 +255,11 @@ public:
     }
 
     [[nodiscard]] std::string
+    avxvnni() const {
+        return status_to_string(dist_support_avxvnni, runtime_has_avxvnni);
+    }
+
+    [[nodiscard]] std::string
     avx512f() const {
         return status_to_string(dist_support_avx512f, runtime_has_avx512f);
     }
@@ -254,8 +280,18 @@ public:
     }
 
     [[nodiscard]] std::string
+    avx512vnni() const {
+        return status_to_string(dist_support_avx512vnni, runtime_has_avx512vnni);
+    }
+
+    [[nodiscard]] std::string
     neon() const {
         return status_to_string(dist_support_neon, runtime_has_neon);
+    }
+
+    [[nodiscard]] std::string
+    neondotprod() const {
+        return status_to_string(dist_support_neondotprod, runtime_has_neondotprod);
     }
 
     [[nodiscard]] std::string
