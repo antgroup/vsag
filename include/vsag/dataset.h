@@ -60,6 +60,16 @@ struct MultiVector {
     float* vectors_ = nullptr;  // flat array of len_ * MultiVectorDim floats
 };
 
+/**
+ * @brief One document's contiguous IEEE 754 binary16 token vectors.
+ * @details The array contains len_ * MultiVectorDim() FP16 bit patterns. The same independent
+ * buffer ownership rules as MultiVector apply when Owner(true) is set.
+ */
+struct MultiVector16 {
+    uint32_t len_ = 0;
+    uint16_t* vectors_ = nullptr;
+};
+
 class Dataset;
 using DatasetPtr = std::shared_ptr<Dataset>;
 
@@ -617,6 +627,14 @@ public:
      */
     virtual const MultiVector*
     GetMultiVectors() const = 0;
+
+    /** @brief Set the FP16 multi-vector payload (one entry per dataset element). */
+    DatasetPtr
+    Float16MultiVectors(const MultiVector16* multi_vectors);
+
+    /** @brief Return the FP16 multi-vector payload, or nullptr if absent. */
+    const MultiVector16*
+    GetFloat16MultiVectors() const;
 
     /**
      * @brief Sets the sub-vector dimensionality for multi-vector data.

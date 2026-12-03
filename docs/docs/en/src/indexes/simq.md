@@ -93,16 +93,29 @@ for (int64_t i = 0; i < result_count; ++i) {
 ## Build parameters
 
 SIMQ-specific build parameters live under `index_param`; common fields stay at the top level.
-Input is FP32 `MultiVector` data regardless of the internal storage quantization.
+For FP16 input, set `"dtype": "float16"` and pass `vsag::MultiVector16` records through `Dataset::Float16MultiVectors(...)` for both base data and queries. Each record points to `len_ * dim` contiguous IEEE binary16 bit patterns (`uint16_t`), not integer-valued coordinates. Set `MultiVectorDim(dim)` as in the FP32 example. Do not set both multi-vector fields on one Dataset.
+
+In the example above, use the following in place of the FP32 payload setters (before Build or search). `doc_token_bits[i]` and `query_token_bits` point to existing `uint16_t` FP16 buffers.
+
+```cpp
+std::vector<vsag::MultiVector16> half_docs(num_docs);
+for (int64_t i = 0; i < num_docs; ++i) {
+    half_docs[i] = {doc_token_counts[i], doc_token_bits[i]};
+}
+base->Float16MultiVectors(half_docs.data());
+
+vsag::MultiVector16 half_query{query_token_count, query_token_bits};
+query->Float16MultiVectors(&half_query);
+```
 
 ### Top-level common fields
 
 | Parameter | Type | Default | Constraints and effect |
 |-----------|------|---------|------------------------|
 | `dim` | int | required | Positive dimension of every document/query token. |
-| `dtype` | string | required | Must be `"float32"`; this is the input scalar type, not the storage quantizer. |
+| `dtype` | string | required | Accepts `"float32"` or `"float16"`; this is the input scalar type, not the storage quantizer. |
 | `metric_type` | string | required | Must be `"ip"`. |
-| `repr` | string | `"dense"` (common-parser default) | Optional common layout field; use `"multi_vector"` to describe this data explicitly. SIMQ's Build/Add/search APIs still require `MultiVectors`, not single dense vectors. |
+| `repr` | string | `"dense"` (common-parser default) | Optional common layout field; use `"multi_vector"` to describe this data explicitly. SIMQ's Build/Add/search APIs require the multi-vector field matching `dtype`, not single dense vectors. |
 | `extra_info_size` | int | `0` | Shared parser accepts an integer without a non-negative check; positive values initialize inherited extra-info storage, but SIMQ Build/Add and search do not populate or return it. Leave at `0` for this workflow. |
 | `use_old_serial_format` | bool | `false` | Common compatibility flag; SIMQ does not consume it to select its serialization format. |
 
@@ -116,7 +129,7 @@ These are all 16 public SIMQ build fields. Other keys under `index_param` are re
 | `base_file_path` | string | `"./default_file_path"` | Provide a usable file path for disk-backed storage (`async_io`, `uring_io`, `buffer_io`, `mmap_io`); the default is a placeholder. |
 | `base_enable_read_cache` | bool | `false` | Enable the optional LRU page cache for `async_io`, `uring_io`, `buffer_io`, and `reader_io`. Ignored by `memory_io`, `block_memory_io`, and `mmap_io` (`NoCache`). |
 | `base_cache_total_size` | unsigned int | `268435456` (256 MiB) | Non-negative byte budget for that cache. Capacity is rounded down to 128 KiB pages; less than one page (including `0`) disables caching even when enabled. Applies to the document-code IO instance, not the representative graph. |
-| `quantization_type` | string | `"fp32"` | Factory-supported document/graph storage types: `fp32`, `fp16`, `bf16`, `sq8_uniform`, `int8`. See the `int8` caveat below; this does not change FP32 input requirements. |
+| `quantization_type` | string | `"fp32"` | Factory-supported document/graph storage types: `fp32`, `fp16`, `bf16`, `sq8_uniform`, `int8`. See the `int8` caveat below; this is independent of the input `dtype`. |
 | `build_thread_count` | unsigned int | `1` | Shared parser accepts non-negative integers without a SIMQ-specific positive check; use `>= 1`. Controls construction/representative HGraphs and clustering work, not a per-query parallelism override. Clustering uses at least one worker. |
 | `enable_build_centroid_updates` | bool | `false` | Update cluster centers as tokens are inserted during the initial Build and enable parallel token insertion. The final representative graph uses cluster means. The default uses fixed seed centers during clustering and selects a representative token per cluster. |
 | `init_cluster_ratio` | float | `0.2` | In `(0, 1]`; fraction of tokens selected as initial seeds. Smaller values tend to produce fewer, larger partitions. |
@@ -225,7 +238,7 @@ reranking, and output-limit effects when tuning recall and latency.
   two-stage coarse-then-rerank pipeline provides the right recall/latency
   tradeoff.
 
-SIMQ only accepts `float32` multi-vector data with inner-product similarity. It
+SIMQ accepts `float32` and `float16` multi-vector data with inner-product similarity. It
 does **not** accept single dense vectors or sparse vectors (use HGraph or SINDI
 for those).
 
@@ -248,7 +261,7 @@ for those).
 | Field | Type | Description |
 |-------|------|-------------|
 | `len_` | `uint32_t` | Number of token vectors in this document or query. |
-| `vectors_` | `float*` | Contiguous array of `len_ * dim` floats |
+| `vectors_` | `float*` (`MultiVector`) or `uint16_t*` (`MultiVector16`) | Contiguous array of `len_ * dim` FP32 values or FP16 bit patterns |
 
 ## See also
 
@@ -258,11 +271,11 @@ for those).
 
 ## Quantized construction and incremental ingestion
 
-The Dataset input remains FP32 `MultiVector`, including when `quantization_type` is `fp16`, `bf16`, or `sq8_uniform`. SIMQ encodes tokens before partition construction and uses the selected quantizer's native code-to-code distance for partition maintenance. Both construction and representative HGraphs use quantized base storage without an FP32 reorder copy. Temporary FP32 decoding remains necessary for graph insertion/query APIs and mean accumulation; this is not zero-decode construction.
+Dataset input type and storage quantization are independent. SIMQ encodes tokens before partition construction and uses the selected quantizer's native code-to-code distance for partition maintenance. Both construction and representative HGraphs use quantized base storage without an FP32 reorder copy. Temporary FP32 decoding remains necessary for graph insertion/query APIs and mean accumulation; this is not zero-decode construction.
 
-Construction avoids a full FP32 flattened token copy. It uses a temporary encoded token pool, token-address metadata, and at most 4096 FP32 tokens per training/staging buffer. The encoded pool duplicates document codes until Build returns. Caller-owned FP32 input and O(tokens) metadata still contribute to peak memory. Build passes a deterministic sample of at most 4096 tokens to the document quantizer’s Train method (sampling with replacement for larger inputs); whether training learns data-dependent state is quantizer-specific. Subsequent Add calls reuse the document model without retraining. HGraphs own separate models and never exchange encoded bytes across models.
+Construction avoids a full FP32 flattened token copy. It uses a temporary encoded token pool, token-address metadata, and at most 4096 FP32 tokens per training/staging buffer. The encoded pool duplicates document codes until Build returns. Caller-owned input and O(tokens) metadata still contribute to peak memory. Build passes a deterministic sample of at most 4096 tokens to the document quantizer’s Train method (sampling with replacement for larger inputs); whether training learns data-dependent state is quantizer-specific. Subsequent Add calls reuse the document model without retraining. HGraphs own separate models and never exchange encoded bytes across models.
 
-Use `Build(first_batch)` followed by `Add(next_batch)` for incremental ingestion. The first batch should represent subsequent data. A quantized or incrementally built index need not produce the same partitions or recall as an all-at-once FP32 build; benchmark your workload. FP32/BF16/FP16/SQ8 input and storage types must not be confused. SIMQ continues to accept only FP32 input and inner-product metric.
+Use `Build(first_batch)` followed by `Add(next_batch)` for incremental ingestion. The first batch should represent subsequent data. A quantized or incrementally built index need not produce the same partitions or recall as an all-at-once FP32 build; benchmark your workload. SIMQ supports only the inner-product metric. FP16 input avoids a full FP32 input copy, but individual tokens and queries may still be widened for computation.
 
 ### Serialization compatibility
 

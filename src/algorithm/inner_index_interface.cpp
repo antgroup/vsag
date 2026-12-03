@@ -563,10 +563,10 @@ InnerIndexInterface::CalcDistancesById(const DatasetPtr& query,
     CHECK_ARGUMENT(not distance_count_overflows,
                    "CalcDistancesById distance buffer size overflows");
     const bool is_sparse = (query->GetSparseVectors() != nullptr);
-    const bool is_float_query = query->GetFloat32Vectors() != nullptr && !is_sparse &&
-                                query->GetMultiVectors() == nullptr &&
-                                query->GetInt8Vectors() == nullptr &&
-                                query->GetFloat16Vectors() == nullptr;
+    const bool is_float_query =
+        query->GetFloat32Vectors() != nullptr && !is_sparse &&
+        query->GetMultiVectors() == nullptr && query->GetFloat16MultiVectors() == nullptr &&
+        query->GetInt8Vectors() == nullptr && query->GetFloat16Vectors() == nullptr;
     if (is_float_query) {
         CHECK_ARGUMENT(query->GetDim() == dim_, "CalcDistancesById query dimension mismatch");
     }
@@ -659,6 +659,10 @@ InnerIndexInterface::CalcDistancesById(const DatasetPtr& query,
             }
             if (query->GetMultiVectors() != nullptr) {
                 sub->MultiVectors(query->GetMultiVectors() + q)
+                    ->MultiVectorDim(query->GetMultiVectorDim());
+            }
+            if (query->GetFloat16MultiVectors() != nullptr) {
+                sub->Float16MultiVectors(query->GetFloat16MultiVectors() + q)
                     ->MultiVectorDim(query->GetMultiVectorDim());
             }
             if (query->GetPaths() != nullptr) {

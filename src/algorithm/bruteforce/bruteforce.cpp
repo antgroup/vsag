@@ -14,11 +14,13 @@
 
 #include "bruteforce.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -26,6 +28,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include "attr/argparse.h"
 #include "attr/executor/executor.h"
@@ -34,6 +37,7 @@
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/flatten_interface.h"
 #include "datacell/multi_vector_datacell_parameter.h"
+#include "datacell/token_code_interface.h"
 #include "fmt/chrono.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/reasoning/reasoning_context.h"
@@ -46,8 +50,10 @@
 #include "storage/serialization_tags.h"
 #include "storage/tlv_section.h"
 #include "typing.h"
+#include "utils/multi_vector_input.h"
 #include "utils/search_threshold.h"
 #include "utils/slow_task_timer.h"
+#include "utils/training_rows.h"
 #include "utils/util_functions.h"
 namespace vsag {
 
@@ -104,22 +110,73 @@ BruteForce::Build(const vsag::DatasetPtr& data) {
 
 void
 BruteForce::train_multi_vector(const DatasetPtr& data) {
-    const MultiVector* multi_vectors = data->GetMultiVectors();
-    CHECK_ARGUMENT(multi_vectors != nullptr, "data.multi_vectors is nullptr");
-    int64_t mv_dim = data->GetMultiVectorDim();
-    CHECK_ARGUMENT(
-        mv_dim == dim_,
-        fmt::format("data.multi_vector_dim({}) must be equal to index.dim({})", mv_dim, dim_));
-    int64_t num_elements = data->GetNumElements();
+    const MultiVectorInput input(*data, data_type_ == DataTypes::DATA_TYPE_FP16, dim_);
+    const int64_t num_elements = data->GetNumElements();
+    if (num_elements == 0) {
+        return;
+    }
+    CHECK_ARGUMENT(num_elements > 0, "invalid WARP document count");
+    if (input.fp16 != nullptr) {
+        auto& cell = dynamic_cast<TokenCodeInterface&>(*inner_codes_);
+        if (!cell.SupportsTokenTrainingRows()) {
+            // The other WARP storage codecs do not calibrate on the input.
+            // Pass one valid token to initialize them without materializing the dataset.
+            input.validate(0);
+            Vector<float> scratch(dim_, allocator_);
+            inner_codes_->Train(input.token(0, 0, scratch.data()), 1);
+            return;
+        }
+        struct TokenRows {
+            const MultiVectorInput& input;
+            Vector<uint64_t> starts;
+
+            [[nodiscard]] const uint16_t*
+            Find(uint64_t row) const {
+                const auto doc =
+                    std::upper_bound(starts.begin(), starts.end(), row) - starts.begin() - 1;
+                return input.fp16[doc].vectors_ + (row - starts[doc]) * input.dim;
+            }
+        } provider{input, Vector<uint64_t>(static_cast<uint64_t>(num_elements) + 1, allocator_)};
+        for (int64_t i = 0; i < num_elements; ++i) {
+            input.validate(i);
+            CHECK_ARGUMENT(input.length(i) <= UINT64_MAX - provider.starts[i],
+                           "WARP token count overflow");
+            provider.starts[i + 1] = provider.starts[i] + input.length(i);
+        }
+        const auto read = +[](const void* context, uint64_t row, float* output) {
+            const auto& provider = *static_cast<const TokenRows*>(context);
+            pipnn_half::GetDispatch().decode_fp16(provider.Find(row), output, provider.input.dim);
+        };
+        const auto columns =
+            +[](const void* context, uint64_t row, uint64_t first, uint64_t count, float* output) {
+                const auto& provider = *static_cast<const TokenRows*>(context);
+                pipnn_half::GetDispatch().decode_fp16(provider.Find(row) + first, output, count);
+            };
+        CHECK_ARGUMENT(dim_ <= std::numeric_limits<int32_t>::max(), "WARP dimension overflow");
+        cell.TrainTokenRows(TrainingRows(
+            provider.starts.back(), static_cast<int32_t>(dim_), read, &provider, columns));
+        return;
+    }
+    const auto* multi_vectors = input.fp32;
+    const auto mv_dim = input.dim;
     uint64_t total_vectors = 0;
     for (int64_t i = 0; i < num_elements; ++i) {
-        total_vectors += multi_vectors[i].len_;
+        if (input.length(i) != 0) {
+            input.validate(i);
+        }
+        CHECK_ARGUMENT(input.length(i) <= UINT64_MAX - total_vectors, "WARP token count overflow");
+        total_vectors += input.length(i);
     }
+    CHECK_ARGUMENT(total_vectors <= static_cast<uint64_t>(PTRDIFF_MAX) / sizeof(float) / mv_dim,
+                   "WARP training size overflow");
     Vector<float> buffer(total_vectors * mv_dim, allocator_);
     uint64_t offset = 0;
     for (int64_t i = 0; i < num_elements; ++i) {
         uint64_t num_floats = static_cast<uint64_t>(multi_vectors[i].len_) * mv_dim;
-        std::memcpy(buffer.data() + offset, multi_vectors[i].vectors_, num_floats * sizeof(float));
+        if (num_floats != 0) {
+            std::memcpy(
+                buffer.data() + offset, multi_vectors[i].vectors_, num_floats * sizeof(float));
+        }
         offset += num_floats;
     }
     this->inner_codes_->Train(buffer.data(), total_vectors);
@@ -160,12 +217,19 @@ BruteForce::claim_slot(int64_t label, const AttributeSet* attr) {
 std::vector<int64_t>
 BruteForce::add_multi_vector(const DatasetPtr& data) {
     std::vector<int64_t> failed_ids;
-    const MultiVector* multi_vectors = data->GetMultiVectors();
-    CHECK_ARGUMENT(multi_vectors != nullptr, "data.multi_vectors is nullptr");
-    int64_t mv_dim = data->GetMultiVectorDim();
-    CHECK_ARGUMENT(
-        mv_dim == dim_,
-        fmt::format("data.multi_vector_dim({}) must be equal to index.dim({})", mv_dim, dim_));
+    const MultiVectorInput input(*data, data_type_ == DataTypes::DATA_TYPE_FP16, dim_);
+    const int64_t num_elements = data->GetNumElements();
+    CHECK_ARGUMENT(num_elements >= 0, "invalid WARP document count");
+    const int64_t* labels = data->GetIds();
+    if (num_elements > 0) {
+        CHECK_ARGUMENT(labels != nullptr, "WARP document IDs are null");
+    }
+    // Keep the FP32 duplicate check ahead of document validation, as before.
+    if (input.fp16 != nullptr) {
+        for (int64_t i = 0; i < num_elements; ++i) {
+            input.validate(i);
+        }
+    }
 
     {
         std::lock_guard lock(this->add_mutex_);
@@ -174,49 +238,65 @@ BruteForce::add_multi_vector(const DatasetPtr& data) {
         }
     }
 
-    const int64_t num_elements = data->GetNumElements();
-    const int64_t* labels = data->GetIds();
     const AttributeSet* attrs = data->GetAttributeSets();
-
-    auto add_func = [&](const MultiVector* mv,
-                        const int64_t label,
-                        const AttributeSet* attr) -> std::optional<int64_t> {
+    auto* token_cell =
+        input.fp16 == nullptr ? nullptr : &dynamic_cast<TokenCodeInterface&>(*inner_codes_);
+    Vector<float> serial_scratch(allocator_);
+    if (token_cell != nullptr && this->thread_pool_ == nullptr) {
+        serial_scratch.resize(dim_);
+    }
+    auto add_func =
+        [&](int64_t i, const int64_t label, const AttributeSet* attr) -> std::optional<int64_t> {
         auto slot = this->claim_slot(label, attr);
         if (not slot.has_value()) {
             return label;
         }
-        this->inner_codes_->InsertVector(mv, slot.value());
+        if (token_cell == nullptr) {
+            this->inner_codes_->InsertVector(input.fp32 + i, slot.value());
+        } else if (this->thread_pool_ == nullptr) {
+            token_cell->InsertFloat16Document(input.fp16[i], slot.value(), serial_scratch.data());
+        } else {
+            thread_local std::vector<float> scratch;
+            scratch.resize(dim_);
+            token_cell->InsertFloat16Document(input.fp16[i], slot.value(), scratch.data());
+        }
         return std::nullopt;
     };
 
     std::vector<std::future<std::optional<int64_t>>> futures;
-    for (int64_t i = 0; i < num_elements; ++i) {
-        const int64_t label = labels[i];
-        {
-            std::lock_guard label_lock(this->label_lookup_mutex_);
-            if (this->label_table_->CheckLabel(label)) {
-                failed_ids.emplace_back(label);
-                continue;
+    try {
+        for (int64_t i = 0; i < num_elements; ++i) {
+            const int64_t label = labels[i];
+            {
+                std::lock_guard label_lock(this->label_lookup_mutex_);
+                if (this->label_table_->CheckLabel(label)) {
+                    failed_ids.emplace_back(label);
+                    continue;
+                }
+            }
+            const auto* attr = attrs == nullptr ? nullptr : attrs + i;
+            if (this->thread_pool_ != nullptr) {
+                // Allocate the slot before submitting: once queued, the future must be tracked.
+                auto& future = futures.emplace_back();
+                future = this->thread_pool_->GeneralEnqueue(add_func, i, label, attr);
+            } else if (auto reply = add_func(i, label, attr); reply.has_value()) {
+                failed_ids.emplace_back(reply.value());
             }
         }
-        if (this->thread_pool_ != nullptr) {
-            auto future = this->thread_pool_->GeneralEnqueue(
-                add_func, &multi_vectors[i], label, attrs == nullptr ? nullptr : attrs + i);
-            futures.emplace_back(std::move(future));
-        } else {
-            if (auto add_res =
-                    add_func(&multi_vectors[i], label, attrs == nullptr ? nullptr : attrs + i);
-                add_res.has_value()) {
-                failed_ids.emplace_back(add_res.value());
-            }
-        }
-    }
-    if (this->thread_pool_ != nullptr) {
         for (auto& future : futures) {
             if (auto reply = future.get(); reply.has_value()) {
                 failed_ids.emplace_back(reply.value());
             }
         }
+    } catch (...) {
+        // A packaged-task future does not join when destroyed. Keep inputs and captures
+        // alive until every accepted task exits, then propagate the original exception.
+        for (auto& future : futures) {
+            if (future.valid()) {
+                future.wait();
+            }
+        }
+        throw;
     }
     return failed_ids;
 }
@@ -722,9 +802,14 @@ ComputerInterfacePtr
 BruteForce::make_search_computer(const DatasetPtr& query) const {
     CHECK_ARGUMENT(query != nullptr, "query is nullptr");
     if (is_multi_vector_) {
-        const MultiVector* query_multi_vectors = query->GetMultiVectors();
-        CHECK_ARGUMENT(query_multi_vectors != nullptr, "query.multi_vectors is nullptr");
-        return this->inner_codes_->FactoryComputer(&query_multi_vectors[0]);
+        CHECK_ARGUMENT(query->GetNumElements() == 1, "WARP expects one query document");
+        const MultiVectorInput input(*query, data_type_ == DataTypes::DATA_TYPE_FP16, dim_);
+        input.validate(0);
+        if (input.fp16 != nullptr) {
+            auto& cell = dynamic_cast<TokenCodeInterface&>(*inner_codes_);
+            return cell.MakeFloat16QueryComputer(input.fp16[0]);
+        }
+        return this->inner_codes_->FactoryComputer(input.fp32);
     }
     const auto* vectors = this->get_data(query);
     CHECK_ARGUMENT(vectors != nullptr, "query.float_vector is nullptr");
@@ -740,11 +825,7 @@ BruteForce::CalcDistanceById(const DatasetPtr& query,
     }
     CHECK_ARGUMENT(query != nullptr, "distance query must not be null");
     CHECK_ARGUMENT(query->GetNumElements() == 1, "single-ID distance requires one query");
-    CHECK_ARGUMENT(query->GetMultiVectorDim() == dim_, "query multi-vector dimension mismatch");
-    const auto* vectors = query->GetMultiVectors();
-    CHECK_ARGUMENT(vectors != nullptr, "query must contain multi-vectors");
-    const bool valid_vector = vectors[0].len_ > 0 && vectors[0].vectors_ != nullptr;
-    CHECK_ARGUMENT(valid_vector, "query multi-vector must contain token vectors");
+    auto computer = this->make_search_computer(query);
     std::shared_lock global_lock(global_mutex_, std::defer_lock);
     std::shared_lock label_lock(label_lookup_mutex_, std::defer_lock);
     std::lock(global_lock, label_lock);
@@ -752,7 +833,6 @@ BruteForce::CalcDistanceById(const DatasetPtr& query,
     if (not valid) {
         ThrowLabelNotFound(id);
     }
-    auto computer = inner_codes_->FactoryComputer(vectors);
     float distance = 0.0F;
     inner_codes_->Query(&distance, computer, &inner_id, 1);
     return distance;

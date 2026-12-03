@@ -81,7 +81,7 @@ The top-level fields are `dim`, `dtype`, and `metric_type`:
 | Field | Values | Notes |
 |-------|--------|-------|
 | `dim` | positive integer | Token dimensionality; required |
-| `dtype` | `float32` | WARP rejects `int8` (`WARP not support int8 datatype`); other values are not exercised |
+| `dtype` | `float32` / `float16` | Input token type; independent of `base_quantization_type`. |
 | `metric_type` | `ip` / `l2` | `cosine` is rejected at query time by `MultiVectorComputer` |
 
 `index_param` accepts exactly the following keys; any other key raises
@@ -99,6 +99,8 @@ keys are **not** accepted by WARP and raise `invalid config param`: `precise_qua
 `precise_io_type`, `precise_file_path`, `base_pq_dim`, `thread_count`, `store_raw_vector`,
 `use_attribute_filter`, `use_residual`. WARP builds a single multi-vector base store with no
 precise codes and no extra-info store.
+
+For `dtype: "float16"`, pass IEEE FP16 bit patterns in `vsag::MultiVector16` rows using `Dataset::Float16MultiVectors(...)` and set `MultiVectorDim` as for FP32. Use the same representation for Build, Add, search, and Dataset-based distance by ID. Serialized token storage is unchanged.
 
 ## Search parameters
 
