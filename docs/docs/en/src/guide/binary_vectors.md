@@ -175,7 +175,7 @@ are selected at run time from the instructions the CPU reports:
 | `avx512vpopcntdq` | `_mm512_popcnt_epi64` on 512-bit blocks, masked tail loads | AVX-512 VPOPCNTDQ |
 | `avx512` | 4-bit lookup (`vpshufb`) and `vpsadbw` on 512-bit blocks | AVX-512 F/BW/DQ/VL |
 | `avx2` | 4-bit lookup (`vpshufb`) and `vpsadbw` on 256-bit blocks | AVX2 |
-| `sse` | scalar `POPCNT` on 64-bit words | SSE4.2 build and POPCNT reported |
+| `sse` | scalar `POPCNT` on 64-bit words | SSE4.1 and POPCNT reported |
 | `sve` | `svcnt_u64` with `svwhilelt_b8` predicated loads | SVE |
 | `neon` | `vcntq_u8` with pairwise widening accumulation | NEON |
 | `generic` | portable scalar code | always |

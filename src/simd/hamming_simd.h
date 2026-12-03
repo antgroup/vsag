@@ -70,7 +70,7 @@ using HammingDistanceScanType = void (*)(
     const uint8_t* query, const uint8_t* codes, uint64_t dim, uint64_t count, float* dists);
 
 // Runtime-dispatched entry points: AVX-512 VPOPCNTDQ (with AVX-512BW), AVX-512BW, AVX2, POPCNT
-// (built with the SSE4.2 unit), SVE, NEON, then the generic scalar fallback.
+// (in the SSE4.1 unit), SVE, NEON, then the generic scalar fallback.
 extern HammingDistanceType HammingDistance;
 extern HammingDistanceBatch4Type HammingDistanceBatch4;
 extern HammingDistanceScanType HammingDistanceScan;
