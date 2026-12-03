@@ -208,19 +208,11 @@ public:
         return ret;
     }
 
-    // Every SSE4.2 CPU has POPCNT, but POPCNT has its own CPUID bit. The popcount kernels of the
-    // SSE unit check it so that a CPU or VM hiding POPCNT never executes the instruction.
+    // The SSE unit is built for SSE4.1; its Hamming kernels also execute POPCNT, which has its own
+    // CPUID bit. They need both, so a CPU or VM hiding POPCNT never executes the instruction.
     static inline bool
     SupportPOPCNT() {
-        if (!Init()) {
-            return false;
-        }
-        bool ret = false;
-#if defined(ENABLE_SSE)
-        ret = true;
-#endif
-        ret &= cpuinfo_has_x86_popcnt();
-        return ret;
+        return SupportSSE() && cpuinfo_has_x86_popcnt();
     }
 
     static inline bool

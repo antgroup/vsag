@@ -1362,15 +1362,20 @@ SQ4LocalComputeCodesIP(const uint8_t* a, const uint8_t* b, uint64_t dim) {
 #endif
 }
 
+// This unit is built for SSE4.1, which does not include POPCNT. The Hamming kernels enable it for
+// themselves and flatten the shared scalar helpers into their bodies, so every __builtin_popcountll
+// they run is a single POPCNT instruction; the dispatcher selects them only when the CPU reports
+// SSE4.1 and POPCNT (SimdStatus::SupportPOPCNT).
 #if defined(ENABLE_SSE)
 namespace {
 struct HammingSseTag {};
 }  // namespace
+#define VSAG_HAMMING_SSE_POPCNT __attribute__((target("popcnt"), flatten))
+#else
+#define VSAG_HAMMING_SSE_POPCNT
 #endif
 
-// This unit is compiled with SSE4.2, which enables POPCNT: every __builtin_popcountll below is a
-// single POPCNT instruction. The dispatcher selects it only when the CPU reports POPCNT.
-uint64_t
+VSAG_HAMMING_SSE_POPCNT uint64_t
 HammingDistance(const uint8_t* x, const uint8_t* y, uint64_t dim) {
 #if defined(ENABLE_SSE)
     const uint64_t full_bytes = simd::HammingFullBytes(dim);
@@ -1396,7 +1401,7 @@ HammingDistance(const uint8_t* x, const uint8_t* y, uint64_t dim) {
 #endif
 }
 
-void
+VSAG_HAMMING_SSE_POPCNT void
 HammingDistanceBatch4(const uint8_t* query,
                       const uint8_t* codes1,
                       const uint8_t* codes2,
@@ -1416,7 +1421,7 @@ HammingDistanceBatch4(const uint8_t* query,
 #endif
 }
 
-void
+VSAG_HAMMING_SSE_POPCNT void
 HammingDistanceScan(
     const uint8_t* query, const uint8_t* codes, uint64_t dim, uint64_t count, float* dists) {
 #if defined(ENABLE_SSE)
@@ -1426,4 +1431,6 @@ HammingDistanceScan(
     generic::HammingDistanceScan(query, codes, dim, count, dists);
 #endif
 }
+
+#undef VSAG_HAMMING_SSE_POPCNT
 }  // namespace vsag::sse
