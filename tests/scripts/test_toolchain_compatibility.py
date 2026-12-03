@@ -215,6 +215,56 @@ add_subdirectory("${VSAG_SOURCE_DIR}/src/simd" simd)
                     self.assertEqual(calls[-1][0][1:], ['/tmp/vsag-baseline', abi])
                     self.assertEqual(calls[-1][1], cxx)
 
+    def test_source_baseline_compiles_tests_only_when_requested(self):
+        from tests.scripts.test_build_benchmark_workflow import block, step
+
+        action = ROOT / '.github/actions/toolchain-compatibility-source-baseline/action.yml'
+        build = step(action.read_text(), 'Build C++20 library with the older compiler')
+        self.assertIn('BUILD_TESTS: ${{ inputs.build-tests }}', build)
+        script = textwrap.dedent(build.split('run: |\n', 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            binaries = checkout / 'bin'
+            binaries.mkdir()
+            trace = checkout / 'trace.jsonl'
+            runner = binaries / 'trace-command'
+            runner.write_text(
+                '#!/usr/bin/env python3\nimport json, os, sys\n'
+                'with open(os.environ["TEST_TRACE"], "a") as output:\n'
+                '    output.write(json.dumps([sys.argv, os.environ.get("CXX")]) + "\\n")')
+            runner.chmod(0o755)
+            for name in ['make', 'cmake', 'g++-10', 'clang++-13']:
+                (binaries / name).symlink_to(runner.name)
+            for build_tests, expected in [(None, 'VSAG_ENABLE_TESTS=OFF'),
+                                          ('false', 'VSAG_ENABLE_TESTS=OFF'),
+                                          ('true', 'VSAG_ENABLE_TESTS=ON')]:
+                with self.subTest(build_tests=build_tests):
+                    trace.write_text('')
+                    env = dict(os.environ, COMPILER='gcc10', ABI='1', TEST_TRACE=str(trace),
+                               PATH=str(binaries) + os.pathsep + os.environ['PATH'])
+                    env.pop('BUILD_TESTS', None)
+                    if build_tests is not None:
+                        env['BUILD_TESTS'] = build_tests
+                    result = subprocess.run(['bash', '-e', '-c', script], cwd=checkout,
+                                            env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+                    make = next(args for args, _ in calls if Path(args[0]).name == 'make')
+                    self.assertIn(expected, make)
+                    self.assertEqual(
+                        sum(token.startswith('VSAG_ENABLE_TESTS=') for token in make), 1)
+                    self.assertIn('COMPILE_JOBS=2', make)
+        # Release and manual callers keep the library-only default.
+        for workflow in (ROOT / '.github/workflows/manual-checks.yml',
+                         ROOT / '.github/workflows/release.yml'):
+            with self.subTest(workflow=workflow.name):
+                caller = block(workflow.read_text(),
+                               r'toolchain-source-baseline:',
+                               f'toolchain-source-baseline job in {workflow.name}')
+                self.assertIn('uses: ./.github/actions/toolchain-compatibility-source-baseline',
+                              caller)
+                self.assertNotIn('build-tests', caller)
+
     def test_missing_compile_arguments_fail_with_a_standard_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
             for fields in [{}, {'arguments': []}, {'command': ''}, {'command': None}]:
