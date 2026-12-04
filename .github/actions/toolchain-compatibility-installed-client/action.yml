@@ -32,7 +32,7 @@ runs:
           clang20) cc=clang-20; cxx=clang++-20 ;;
           *) echo "Unknown compiler: $COMPILER" >&2; exit 1 ;;
         esac
-        make test COMPILE_JOBS=2 EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
+        make test COMPILE_JOBS=2 UT_FILTER='"~[daily]"' EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
         python3 scripts/ci/check-cxx-standards.py build
         make release COMPILE_JOBS=2 EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
         python3 scripts/ci/check-cxx-standards.py build-release
