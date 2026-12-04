@@ -168,6 +168,8 @@ LazyHGraph 只支持 `dtype: "float32"`。搜索参数使用 `hgraph` 对象，�
 
 ## Pyramid
 
+启用融合 RaBitQ 时，设置 `rabitq_fused_datacell=true` 和 `rabitq_fused_layout="external_supplement"`。`rabitq_fused_train_type` 可选 `kmeans`（默认）或 `e_means`。完整的 3+5 配置和磁盘补码加载参数见 [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split)。
+
 `adaptive_pruning` 默认值为 `false`。实验性 NSW 底图正向/反向 L2 剪枝配置见 [Pyramid](../indexes/pyramid.md#实验性-nsw-自适应剪枝)。
 
 Pyramid 构建参数同样放在 `index_param` 下：

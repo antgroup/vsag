@@ -252,6 +252,64 @@ Pyramid uses split-code code-to-code distances for incremental flat-to-graph pro
 not retain an internal FP32 copy by default. Set `store_raw_vector` to `true` at build time when
 raw-vector access and complete analyzer metrics are required.
 
+### Pyramid fused split
+
+In the 3+5 layout, each in-memory root record holds 64 neighbor slots, the label, cluster ID and 3-bit filter code. The separate 5-bit supplement can live in memory or on disk. Pyramid’s only fused layout is `external_supplement`. It requires L2 or inner product, flat root storage, `max_degree=64`, reordering and an in-memory RaBitQ filter. Use plain RaBitQ without PCA or a transform chain. Use 1–4 filter bits and at least one supplement bit, with at most 8 bits in total. HGraph also offers an inline layout.
+
+Pass the following configuration to `CreateIndex("pyramid", …)`. PiPNN builds the bottom graph and ODescent builds the upper navigation layers of the multi-layer root with the default `pipnn_incremental_add=false`. The codec trains 16 centers with K-means by default. Set `rabitq_fused_train_type` to `e_means` before building to train them with E-means.
+
+```json
+{
+  "dtype": "float32",
+  "metric_type": "l2",
+  "dim": 64,
+  "index_param": {
+    "graph_type": "pipnn",
+    "root_graph_type": "multi_layer",
+    "graph_storage_type": "flat",
+    "max_degree": 64,
+    "no_build_levels": [
+      1
+    ],
+    "index_min_size": 8,
+    "build_thread_count": 4,
+    "base_io_type": "block_memory_io",
+    "use_reorder": true,
+    "base_quantization_type": "rabitq",
+    "precise_quantization_type": "rabitq",
+    "rabitq_bits_per_dim_base": 3,
+    "rabitq_bits_per_dim_precise": 5,
+    "rabitq_bits_per_dim_query": 32,
+    "rabitq_use_fht": true,
+    "rabitq_fused_datacell": true,
+    "rabitq_fused_layout": "external_supplement"
+  }
+}
+```
+
+Build once in memory and serialize the index. To load memory-backed supplements, create the destination index with the same configuration and call `Deserialize`. To load disk-backed supplements, add these two fields to the destination’s `index_param` before calling `Deserialize` on the same snapshot. Use a dedicated writable backing path for this index. Builds without libaio use buffered file I/O.
+
+```json
+{
+  "base_supplement_io_type": "async_io",
+  "base_supplement_file_path": "./pyramid-supplement.codes"
+}
+```
+
+For root KNN, omit query paths and pass these search parameters to `KnnSearch`. The traversal scores the 3-bit filters in memory. Reranking reads 5-bit supplements in batches while the remaining distance bounds can improve the current top-k.
+
+```json
+{"pyramid": {"ef_search": 128, "rabitq_one_bit_search": true}}
+```
+
+The [C++ example](https://github.com/antgroup/vsag/blob/main/examples/cpp/115_index_pyramid_fused_split.cpp) checks `root_graphs.default.rabitq_fused_layout` in `GetStats()` on both loaded indexes, verifies that the disk supplement file contains data, and compares the ordered top-10 IDs and distances for 16 queries. Run it from the repository root.
+
+```bash
+cmake -S . -B build -DENABLE_EXAMPLES=ON
+cmake --build build --target 115_index_pyramid_fused_split
+./build/examples/cpp/115_index_pyramid_fused_split
+```
+
 ### MRLE with split RaBitQ
 
 Pyramid can truncate embeddings trained with Matryoshka Representation Learning before encoding

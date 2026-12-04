@@ -88,7 +88,7 @@ are released before `Build` returns. For an 8-bit total code the scalar and pack
 payloads have the same size; lower total bit counts trade extra build memory for faster
 graph-distance evaluation.
 
-Pyramid also uses the scalar SIMD build path described above for ordinary initial `Build` calls (NSW and ODescent), including `3+5` split configurations. Construction uses symmetric distances from the full `x+y`-bit codes, then packs filter/supplement records once and releases temporary storage. Setting `fast_encode_rabitq=false` selects the existing build path. Builds that use an imported Build Cache and subsequent `Add` calls do not enable this temporary build mode. Pyramid encodes in parallel when storage is preallocated and the IO supports it, and sequentially otherwise; both cases use scalar SIMD graph distances. Pyramid does not require the HGraph-only `rabitq_fused_datacell` option.
+Pyramid also uses the scalar SIMD build path described above for ordinary initial `Build` calls (NSW and ODescent), including `3+5` split configurations. Construction uses symmetric distances from the full `x+y`-bit codes, then packs filter/supplement records once and releases temporary storage. Setting `fast_encode_rabitq=false` selects the existing build path. Builds that use an imported Build Cache and subsequent `Add` calls do not enable this temporary build mode. Pyramid encodes in parallel when storage is preallocated and the IO supports it, and sequentially otherwise; both cases use scalar SIMD graph distances. For the optional fused root layout, see [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split).
 
 ```json
 {

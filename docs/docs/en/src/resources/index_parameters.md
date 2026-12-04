@@ -179,6 +179,8 @@ for the full parameter table.
 
 ## Pyramid
 
+For fused RaBitQ, enable `rabitq_fused_datacell` and use `rabitq_fused_layout="external_supplement"`. The optional `rabitq_fused_train_type` accepts `kmeans` (default) or `e_means`. See [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split) for the complete 3+5 configuration and disk loading parameters.
+
 `adaptive_pruning` defaults to `false`. For experimental NSW bottom forward/reverse L2 pruning, see [Pyramid](../indexes/pyramid.md#experimental-adaptive-nsw-pruning).
 
 Pyramid build parameters also live under `index_param`:

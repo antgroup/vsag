@@ -239,6 +239,64 @@ Pyramid 使用 split code 的 code-code 距离完成增量 FLAT→GRAPH 晋升�
 内部 FP32 副本。需要访问原始向量或完整 Analyzer 指标时，可在构建时将
 `store_raw_vector` 设置为 `true`。
 
+### Pyramid fused split
+
+在 3+5 布局中，根图的每条内存记录保存 64 个邻居槽、外部标签、簇 ID 和 3-bit 过滤码。独立的 5-bit 补码可放在内存或磁盘。Pyramid 的融合布局仅支持 `external_supplement`，要求 L2 或内积、flat 根图、`max_degree=64`、开启精排，以及常驻内存的 RaBitQ 过滤码。使用原生 RaBitQ，关闭 PCA 和变换链。过滤码可选 1 到 4 位，补码至少 1 位，两者合计最多 8 位。HGraph 还支持 inline 布局。
+
+将以下配置传给 `CreateIndex("pyramid", …)`。PiPNN 构建底图，保留默认的 `pipnn_incremental_add=false` 时，ODescent 构建多层根图的上层导航图。量化器默认用 K-means 训练 16 个簇中心。如需使用 E-means，在构建前设置 `rabitq_fused_train_type="e_means"`。
+
+```json
+{
+  "dtype": "float32",
+  "metric_type": "l2",
+  "dim": 64,
+  "index_param": {
+    "graph_type": "pipnn",
+    "root_graph_type": "multi_layer",
+    "graph_storage_type": "flat",
+    "max_degree": 64,
+    "no_build_levels": [
+      1
+    ],
+    "index_min_size": 8,
+    "build_thread_count": 4,
+    "base_io_type": "block_memory_io",
+    "use_reorder": true,
+    "base_quantization_type": "rabitq",
+    "precise_quantization_type": "rabitq",
+    "rabitq_bits_per_dim_base": 3,
+    "rabitq_bits_per_dim_precise": 5,
+    "rabitq_bits_per_dim_query": 32,
+    "rabitq_use_fht": true,
+    "rabitq_fused_datacell": true,
+    "rabitq_fused_layout": "external_supplement"
+  }
+}
+```
+
+在内存中构建一次并序列化。加载内存补码时，用相同配置创建目标索引，然后调用 `Deserialize`。加载磁盘补码时，先在目标索引的 `index_param` 中加入以下两个字段，再从同一份快照调用 `Deserialize`。为该索引指定独立且可写的补码文件路径。未编入 libaio 时，补码使用缓冲文件 I/O。
+
+```json
+{
+  "base_supplement_io_type": "async_io",
+  "base_supplement_file_path": "./pyramid-supplement.codes"
+}
+```
+
+检索根图时，查询数据省略路径，并将以下参数传给 `KnnSearch`。遍历先在内存中对 3-bit 过滤码打分。精排按批读取 5-bit 补码，当剩余候选的距离下界无法改善当前 top-k 时停止。
+
+```json
+{"pyramid": {"ef_search": 128, "rabitq_one_bit_search": true}}
+```
+
+[C++ 示例](https://github.com/antgroup/vsag/blob/main/examples/cpp/115_index_pyramid_fused_split.cpp) 在两份加载后的索引上分别检查 `GetStats()` 中的 `root_graphs.default.rabitq_fused_layout`，确认磁盘补码文件非空，再按排名比较 16 条查询的 top-10 ID 和距离。在仓库根目录运行以下命令。
+
+```bash
+cmake -S . -B build -DENABLE_EXAMPLES=ON
+cmake --build build --target 115_index_pyramid_fused_split
+./build/examples/cpp/115_index_pyramid_fused_split
+```
+
 ### MRLE 与 split RaBitQ
 
 对于使用 Matryoshka Representation Learning 训练的向量，Pyramid 可以先截断维度，再编码
