@@ -124,7 +124,7 @@ print(hit_ids, hit_dists)
 - 基础 `float32` 构建与检索：`examples/cpp/103_index_hgraph.cpp` 与 `examples/python/103_index_hgraph.py`。
 - 磁盘精排编码与块读缓存：`examples/cpp/406_feature_read_cache.cpp` 将 `sq8` 基础编码留在内存，通过 `async_io` 与 `precise_enable_read_cache: true` 在磁盘上存放 `fp32` 精排编码，并设置 `build_by_base: true` 让构图直接读取内存基础编码，避免建图阶段反复触发磁盘换页。
 - 非 FP32 输入类型：`examples/cpp/316_index_int8_hgraph.cpp`（通过 `Int8Vectors` 传入 `int8`）、`examples/cpp/321_index_fp16_hgraph.cpp`（`float16` 与 `bfloat16` 在 C++ 中均通过 `Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区）以及 `examples/python/104_index_hgraph_fp16_bf16.py`。
-- 使用 Hamming 距离的二进制向量（`dtype: "binary"`，通过 `BinaryVectors` 传入）：`examples/cpp/115_index_binary_hamming.cpp` 与 `examples/python/115_index_binary_hamming.py`。
+- 使用 Hamming 距离的二进制向量（`dtype: "binary"`，通过 `BinaryVectors` 传入）：`examples/cpp/116_index_binary_hamming.cpp` 与 `examples/python/116_index_binary_hamming.py`。
 
 ## 构建参数
 
