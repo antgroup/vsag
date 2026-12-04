@@ -7,6 +7,8 @@ Release public. Recovery resumes that path from the sealed bundle of an earlier 
 rebuilding anything.
 """
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -61,10 +63,26 @@ class ReleasePublishTests(unittest.TestCase):
         # release action that would also upload an incomplete file set.
         self.assertFalse(any('action-gh-release' in use for use in uses))
 
+    def test_legacy_token_publishing_path_is_retired(self):
+        text = WORKFLOW.read_text()
+        # A hand-published GitHub Release must no longer build or upload anything.
+        self.assertNotIn('release', self.workflow[True])
+        for retired in ('wheels-build', 'wheels-publish'):
+            self.assertNotIn(retired, self.jobs)
+        self.assertNotIn('PYPI_API_TOKEN', text)
+        self.assertNotIn('password:', text)
+        # Trusted Publishing is the only upload path, and it needs the approval environment.
+        uploaders = [name for name, job in self.jobs.items()
+                     if any('pypa/gh-action-pypi-publish' in str(step.get('uses', ''))
+                            for step in job.get('steps', []))]
+        self.assertEqual(uploaders, ['publish'])
+        self.assertEqual(self.publish['environment']['name'], 'release')
+        self.assertEqual(self.publish['permissions']['id-token'], 'write')
+
     def test_workflow_dispatch_offers_recovery(self):
         dispatch = self.workflow[True]['workflow_dispatch']['inputs']
         self.assertEqual(dispatch['operation']['options'],
-                         ['release', 'recover', 'wheels', 'index'])
+                         ['release', 'recover', 'index'])
         original = dispatch['original_run_id']
         self.assertEqual(original['type'], 'string')
         self.assertIs(original['required'], False)
@@ -281,8 +299,8 @@ class ReleasePublishTests(unittest.TestCase):
 
     def test_release_stays_a_draft_until_the_product_index_has_the_wheels(self):
         run = self.step('Make the GitHub Release public')['run']
-        # A production release backed only by TestPyPI stays a draft until #3420 switches
-        # VSAG_RELEASE_PYPI to pypi.
+        # A release backed only by TestPyPI stays a draft on antgroup/vsag; only a production
+        # release published to PyPI becomes public.
         self.assertIn("'pypi'", run)
         self.assertIn("'antgroup/vsag'", run)
         self.assertIn('--allow-public "$allow_public"', run)
@@ -377,6 +395,58 @@ class ReleasePublishTests(unittest.TestCase):
             for path in expected[name]:
                 self.assertIn(path, body, name)
         self.assertEqual(referenced, set().union(*expected.values()))
+
+
+class IndexGenerateDispatchTests(unittest.TestCase):
+    """operation=index must name the released tag; a stale default would target the wrong tag."""
+
+    @classmethod
+    def setUpClass(cls):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        cls.dispatch = workflow[True]['workflow_dispatch']['inputs']
+        steps = workflow['jobs']['index-generate']['steps']
+        cls.step = next(step for step in steps if step.get('id') == 'set-version')
+
+    def test_version_input_has_no_default(self):
+        version = self.dispatch['version']
+        # A default would silently build the compatibility index for an old tag on operation=index.
+        self.assertNotIn('default', version)
+        self.assertIs(version['required'], False)
+        self.assertEqual(version['type'], 'string')
+        self.assertIn('operation=index', version['description'])
+
+    def test_index_dispatch_reads_the_input_through_env(self):
+        run = self.step['run']
+        # The dispatch input reaches the script through env, never through expression interpolation.
+        self.assertEqual(self.step['env'], {'EVENT_NAME': '${{ github.event_name }}',
+                                            'INPUT_VERSION': '${{ inputs.version }}'})
+        self.assertNotIn('${{', run)
+        self.assertIn('"$INPUT_VERSION"', run)
+        # The job checks out with fetch-depth 0, so the released tag must resolve to a commit.
+        self.assertIn('git rev-parse -q --verify "refs/tags/${VERSION}^{commit}"', run)
+        self.assertIn('::error::', run)
+
+    def test_index_dispatch_validates_the_released_tag(self):
+        run = self.step['run']
+        expected = publish_github.TAG_RE.pattern.replace('\\d', '[0-9]')
+        self.assertIn(f'=~ {expected}', run)
+        match = re.search(r'=~ (\^\S+\$)', run)
+        self.assertIsNotNone(match)
+        self.assertEqual(match[1], expected)
+        if not shutil.which('bash'):
+            self.skipTest('bash is required to exercise the validation pattern')
+        for tag in ('v1.2.3', 'v0.0.1', 'v10.20.30'):
+            self.assertTrue(self.matches(match[1], tag), tag)
+            self.assertIsNotNone(publish_github.TAG_RE.fullmatch(tag), tag)
+        for tag in ('', 'v0.14', 'v1.2', 'v1.2.3.4', '1.2.3', 'v01.2.3', 'v1.02.3', 'v1.2.03',
+                    'latest'):
+            self.assertFalse(self.matches(match[1], tag), tag)
+            self.assertIsNone(publish_github.TAG_RE.fullmatch(tag), tag)
+
+    @staticmethod
+    def matches(pattern, tag):
+        return subprocess.run(['bash', '-c', '[[ "$1" =~ $2 ]]', '_', tag, pattern],
+                              capture_output=True).returncode == 0
 
 
 def _subcommand_options(parser, command):

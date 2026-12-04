@@ -417,16 +417,30 @@ python3 scripts/release/make_release_manifest.py verify --manifest release-manif
   文件会终止本次运行；随后轮询索引 JSON，直到三个文件都与清单一致；
 - 把 GitHub Release 转为公开。
 
-在 `antgroup/vsag` 上，如果包索引是 `testpypi`，GitHub Release 会保持草稿状态：只有 wheel 进入
-PyPI 后才会公开生产版本（[#3420](https://github.com/antgroup/vsag/issues/3420)）。同一标签的发布
-由按标签划分的 concurrency 组串行化。`publish-report` 总会在发布尝试之后运行，把标签、Release、
-资产与索引状态写入运行摘要，使只完成一部分的发布可见。
+在 `antgroup/vsag` 上，如果包索引是 `testpypi`，GitHub Release 会保持草稿状态；只有发布到 PyPI 的
+生产版本才会公开。同一标签的发布由按标签划分的 concurrency 组串行化。`publish-report` 总会在发布
+尝试之后运行，把标签、Release、资产与索引状态写入运行摘要，使只完成一部分的发布可见。
 
-前提条件：`release` 环境已存在；在目标索引（当前为 TestPyPI，#3420 后为 PyPI）上为仓库
-`antgroup/vsag`、工作流 `release.yml` 和环境 `release` 注册 Trusted Publisher，它不同于
-`pyvsag-testpypi.yml` 使用的发布者；仓库变量 `VSAG_RELEASE_PYPI` 已设置。在 #3420 之前，
-`release.published` 事件仍会触发使用 `PYPI_API_TOKEN` 的 `wheels-build`/`wheels-publish` 路径；
-由工作流 `GITHUB_TOKEN` 发布的 Release 不会触发它。
+本工作流是唯一的发布路径：手动发布 GitHub Release 不再构建或上传 wheel，也不再使用 PyPI API
+token。
+
+前提条件：`release` 环境已存在；在目标索引上为仓库 `antgroup/vsag`、工作流 `release.yml` 和环境
+`release` 注册 Trusted Publisher，它不同于 `pyvsag-testpypi.yml` 使用的发布者；仓库变量
+`VSAG_RELEASE_PYPI` 已设置。
+
+### 切换生产发布到 PyPI
+
+`VSAG_RELEASE_PYPI` 默认为 `testpypi`，因此在它保持 `testpypi` 期间，`antgroup/vsag` 上的每次发布
+都会保持草稿状态。要将生产发布切换到 PyPI：
+
+1. 完成 TestPyPI 预演（见“预演发布”一节）。
+2. 为项目 `pyvsag` 注册 PyPI Trusted Publisher：owner 为 `antgroup`，repository 为 `vsag`，
+   workflow 为 `release.yml`，environment 为 `release`。
+3. 将 `release` 环境的部署分支限制为 `main`。
+4. 将仓库变量 `VSAG_RELEASE_PYPI` 设置为 `pypi`。
+5. 运行首次生产发布，确认 `publish` 与三个 `publish-verify` 任务全部成功，且 GitHub Release
+   已公开。
+6. 完成以上步骤后，再删除仓库 secret `PYPI_API_TOKEN`，并在 PyPI 上吊销该 token。
 
 ### 校验发布结果
 
@@ -435,6 +449,15 @@ PyPI 后才会公开生产版本（[#3420](https://github.com/antgroup/vsag/issu
 与封存版本一致），并在 x86_64 上下载每个资产，比较大小与 SHA-256。随后每个任务用 `pip` 从索引
 安装 `pyvsag==X.Y.Z`（CDN 尚未同步时重试），确认下载到的文件就是该平台对应的清单 wheel 且
 SHA-256 相同、安装后的版本为 `X.Y.Z`，并运行冒烟测试 `scripts/release/smoke_pyvsag.py`。
+
+标签由工作流的 `GITHUB_TOKEN` 创建，因此不会触发 `push: tags` 的兼容性索引生成。公开版本发布
+后，需要显式调度一次，为该标签补充兼容性索引。将 `version` 填成刚刚发布的标签：工作流不为
+`version` 提供默认值，并会拒绝任何不是已存在 `vX.Y.Z` 标签的取值，因此漏填时会直接失败，而不会
+为错误的标签生成索引：
+
+```bash
+gh workflow run release.yml -f operation=index -f version=vX.Y.Z
+```
 
 ### 恢复中断的发布
 
@@ -478,7 +501,8 @@ release files” 任务成功的运行都具备；从未完成封存的运行只
   `release` 环境。
 - 保持 `VSAG_RELEASE_PYPI=testpypi`。
 - 使用 TestPyPI 上尚未使用过的版本号。`scripts/release/release_candidate.py` 只接受
-  `antgroup/vsag`，因此测试仓库必须修改其副本中的 `REPOSITORY`。
+  `antgroup/vsag` 和 `refs/heads/main`，因此测试仓库必须修改其副本中的 `REPOSITORY` 和 `REF`。
+  如果从 `main` 以外的分支触发，`REF` 必须指向该分支，且 `release` environment 必须允许该分支。
 - 场景一，正常发布：以 `operation=release` 运行并批准 `publish`，确认 Release、资产、wheel 以及
   三个 `publish-verify` 任务全部正确。
 - 场景二，中断与恢复：在部分资产已上传后取消 `publish`，然后执行 `operation=recover`，确认只上传

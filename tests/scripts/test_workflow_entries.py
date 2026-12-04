@@ -719,7 +719,7 @@ class EntryTests(unittest.TestCase):
         self.assertTrue(condition('release.yml', 'publish', release))
         self.assertTrue(condition('release.yml', 'publish', recover))
         self.assertFalse(condition('release.yml', 'publish',
-                                   dict(release, **{'inputs.operation': 'wheels'})))
+                                   dict(release, **{'inputs.operation': 'index'})))
         self.assertFalse(condition('release.yml', 'publish',
                                    dict(release, **{'needs.release-manifest.result': 'failure'})))
         self.assertFalse(condition('release.yml', 'publish',

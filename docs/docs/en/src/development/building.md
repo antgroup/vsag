@@ -444,18 +444,32 @@ external service, and checks that the intent belongs to the same tag and the sam
   files match the manifest;
 - makes the GitHub Release public.
 
-On `antgroup/vsag`, a run whose index is `testpypi` keeps the GitHub Release as a draft:
-production releases are only made public once the wheels go to PyPI
-([#3420](https://github.com/antgroup/vsag/issues/3420)). Publication of one tag is serialized by a
+On `antgroup/vsag`, a run whose index is `testpypi` keeps the GitHub Release as a draft; only a
+production release published to PyPI becomes public. Publication of one tag is serialized by a
 concurrency group per tag. `publish-report` always runs after a publication attempt and writes
 the tag, release, asset and index state to the run summary, so a partial publication is visible.
 
+This workflow is the only publishing path: publishing a GitHub Release by hand no longer builds
+or uploads wheels, and no PyPI API token is used.
+
 Prerequisites: the `release` environment must exist; a Trusted Publisher must be registered on
-the target index (TestPyPI now, PyPI for #3420) for repository `antgroup/vsag`, workflow
-`release.yml` and environment `release`, which is separate from the publisher used by
-`pyvsag-testpypi.yml`; and the repository variable `VSAG_RELEASE_PYPI` must be set. Until #3420
-the `release.published` event still triggers the `wheels-build`/`wheels-publish` path that uses
-`PYPI_API_TOKEN`; releases published by the workflow's `GITHUB_TOKEN` do not trigger it.
+the target index for repository `antgroup/vsag`, workflow `release.yml` and environment
+`release`, which is separate from the publisher used by `pyvsag-testpypi.yml`; and the
+repository variable `VSAG_RELEASE_PYPI` must be set.
+
+### Switching production to PyPI
+
+`VSAG_RELEASE_PYPI` defaults to `testpypi`, so while it stays `testpypi` every release on
+`antgroup/vsag` remains a draft. To switch production publishing to PyPI:
+
+1. Complete the TestPyPI rehearsal (see [Rehearsing the release](#rehearsing-the-release)).
+2. Register a PyPI Trusted Publisher for project `pyvsag`: owner `antgroup`, repository `vsag`,
+   workflow `release.yml`, environment `release`.
+3. Restrict the `release` environment's deployment branches to `main`.
+4. Set the repository variable `VSAG_RELEASE_PYPI` to `pypi`.
+5. Run the first production release and confirm that `publish` and all three `publish-verify`
+   jobs succeed and that the GitHub Release is public.
+6. Only then delete the repository secret `PYPI_API_TOKEN` and revoke that token on PyPI.
 
 ### Verifying the published release
 
@@ -466,6 +480,16 @@ every asset, comparing size and SHA-256. Each job then installs `pyvsag==X.Y.Z` 
 with `pip`, retrying while the CDN catches up, checks that the file is the manifest wheel for
 that platform with the same SHA-256 and that the installed version is `X.Y.Z`, and runs the smoke
 test `scripts/release/smoke_pyvsag.py`.
+
+The tag is created with the workflow's `GITHUB_TOKEN`, which does not trigger the `push: tags`
+compatibility-index generation. After a public release, dispatch it explicitly to add the
+compatibility index for that tag. Set `version` to the tag that was just released. The workflow
+defines no default for `version` and rejects any value that is not an existing `vX.Y.Z` tag, so a
+dispatch that forgets it fails instead of building an index for the wrong tag:
+
+```bash
+gh workflow run release.yml -f operation=index -f version=vX.Y.Z
+```
 
 ### Recovering an interrupted publication
 
@@ -516,7 +540,9 @@ a test repository (a fork) against TestPyPI:
   environment `release`, and create the `release` environment there.
 - Keep `VSAG_RELEASE_PYPI=testpypi`.
 - Use a version not yet used on TestPyPI. `scripts/release/release_candidate.py` only accepts
-  `antgroup/vsag`, so the test repository must adapt `REPOSITORY` in its copy of that script.
+  `antgroup/vsag` and `refs/heads/main`, so the test repository must adapt `REPOSITORY` and `REF`
+  in its copy of that script. If it dispatches from a branch other than `main`, `REF` must name
+  that branch, and the `release` environment must allow it.
 - Scenario 1, normal publication: run `operation=release`, approve `publish`, and confirm the
   release, assets, wheels and all three `publish-verify` jobs.
 - Scenario 2, interruption and recovery: cancel `publish` after some assets were uploaded, then

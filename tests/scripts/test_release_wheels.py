@@ -269,7 +269,7 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
                 self.assertIn('Extract release tooling from the workflow commit', body)
                 self.assertTrue(condition('release.yml', name, release))
                 self.assertFalse(condition('release.yml', name,
-                                           dict(release, **{'inputs.operation': 'wheels'})))
+                                           dict(release, **{'inputs.operation': 'index'})))
                 self.assertFalse(condition('release.yml', name,
                                            {'github.event_name': 'push'}))
                 tag = body.index(self.TAG)
@@ -388,17 +388,12 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
         self.assertIn('release-manifest',
                       re.findall(r'(?m)^      - (\S+)$', job('release.yml', 'publish')))
 
-    def test_new_jobs_sit_before_index_generate_and_legacy_publishing_is_untouched(self):
+    def test_release_wheel_jobs_sit_before_index_generate(self):
         text = (ROOT / '.github/workflows/release.yml').read_text()
-        order = [text.index(f'\n  {name}:\n') for name in
-                 ('wheels-publish', *self.JOBS, 'index-generate')]
+        order = [text.index(f'\n  {name}:\n') for name in (*self.JOBS, 'index-generate')]
         self.assertEqual(order, sorted(order))
-        publish = job('release.yml', 'wheels-publish')
-        self.assertIn('needs:\n      - wheels-build', publish)
-        self.assertNotIn('release-wheel', publish)
-        self.assertNotIn('release-wheel', job('release.yml', 'wheels-build'))
-        self.assertIn("|| 'VSAG_OPENBLAS_TARGET=ARMV8'", job('release.yml', 'wheels-build'))
-        self.assertIn('#3541', text)
+        for retired in ('wheels-build', 'wheels-publish'):
+            self.assertNotIn(f'\n  {retired}:\n', text)
 
     def test_native_library_keeps_the_release_tag_marker(self):
         # The optimized build turns a bare version accessor into immediates, so the embedded C++

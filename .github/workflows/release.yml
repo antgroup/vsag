@@ -19,24 +19,15 @@ on:
         options:
           - release
           - recover
-          - wheels
           - index
       original_run_id:
         description: Original release run ID to resume (operation=recover only)
         required: false
         type: string
-      arch:
-        description: Architecture to build (x86_64 or aarch64). If empty, builds all.
-        required: false
-        type: string
       version:
-        description: 'Enter the version tag number, eg: v0.14.2'
+        description: 'Released tag for operation=index (vX.Y.Z)'
         required: false
         type: string
-        default: v0.14.0
-  release:
-    types:
-      - published
   push:
     tags:
       - v*.*.*
@@ -1031,8 +1022,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          # A production release backed only by TestPyPI stays a draft until #3420 switches
-          # VSAG_RELEASE_PYPI to pypi.
+          # A release backed only by TestPyPI stays a draft on antgroup/vsag; only a production
+          # release published to PyPI becomes public.
           if [ "$INDEX" = 'pypi' ] || [ "$GITHUB_REPOSITORY" != 'antgroup/vsag' ]; then
             allow_public='true'
           else
@@ -1574,77 +1565,12 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
     permissions:
       contents: read
-  wheels-build:
-    name: Build py3-none wheel on ${{ matrix.arch }}
-    if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'wheels') }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {arch: x86_64, runner: ubuntu-latest}
-          - {arch: aarch64, runner: ubuntu-24.04-arm}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Prepare build environment
-        run: bash ./scripts/python/prepare_python_build.sh
-      - name: Build wheel
-        if: ${{ github.event_name == 'release' || inputs.arch == '' || inputs.arch == matrix.arch }}
-        uses: pypa/cibuildwheel@v3.3.1
-        with:
-          package-dir: python
-        env:
-          CIBW_ARCHS: ${{ matrix.arch }}
-          CIBW_ENVIRONMENT: ${{ matrix.arch == 'x86_64' && 'VSAG_OPENBLAS_TARGET=GENERIC' || 'VSAG_OPENBLAS_TARGET=ARMV8' }}
-          CIBW_TEST_COMMAND: pip install numpy pytest && python /project/tests/python/run_test.py
-      - uses: actions/upload-artifact@v6
-        if: ${{ github.event_name == 'release' || inputs.arch == '' || inputs.arch == matrix.arch }}
-        with:
-          name: wheels-${{ matrix.arch }}
-          path: ./wheelhouse/*.whl
-          if-no-files-found: error
-  wheels-publish:
-    name: Publish packages
-    needs:
-      - wheels-build
-    runs-on: ubuntu-latest
-    if: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'wheels')) && (github.event_name == 'release' && github.event.action == 'published' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')) }}
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          path: dist
-          merge-multiple: true
-      - name: List distribution files
-        id: list_files
-        run: |
-          if [ -z "$(ls -A dist)" ]; then
-            echo "No build artifacts found. Skipping publish."
-            echo "should_publish=false" >> $GITHUB_OUTPUT
-          else
-            echo "Found artifacts to publish."
-            ls -la dist/
-            echo "should_publish=true" >> $GITHUB_OUTPUT
-          fi
-      - name: Publish to PyPI
-        if: steps.list_files.outputs.should_publish == 'true'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          verbose: true
-      - name: Upload to GitHub Release
-        if: steps.list_files.outputs.should_publish == 'true'
-        uses: softprops/action-gh-release@v3
-        with:
-          files: dist/*.whl
 
   # Release wheels: build the three final pyvsag wheels from the pinned release commit with the
   # shared TestPyPI build configuration, verify the expected filenames and version metadata, and
   # install-test each wheel on its target platform. The install tests are required by
-  # release-manifest, so a broken wheel blocks the sealed bundle, and the publish job (#3541) then
-  # uploads all six sealed files to the package index and GitHub Releases. The legacy
-  # wheels-build/wheels-publish jobs above stay untouched until #3420 retires them.
+  # release-manifest, so a broken wheel blocks the sealed bundle, and the publish job then uploads
+  # all six sealed files to the package index and GitHub Releases.
   release-wheels-linux:
     name: Build release wheel on Linux ${{ matrix.arch }}
     needs: candidate
@@ -2051,15 +1977,30 @@ jobs:
           fetch-depth: '0'
       - name: Determine version to use
         id: set-version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
+
           git config --global --add safe.directory /__w/vsag/vsag
-          if [ "${{ github.event_name }}" = "push" ]; then
-            VERSION=$(git for-each-ref --sort=-committerdate refs/tags --format='%(refname:short)' | head -n 1)
+          if [ "$EVENT_NAME" = "push" ]; then
+            VERSION=$(git for-each-ref --sort=-committerdate --count=1 --format='%(refname:short)' refs/tags)
           else
-            VERSION=${{ github.event.inputs.version }}
+            # operation=index must name the tag that was just released, never a stale default.
+            VERSION="$INPUT_VERSION"
+            if ! [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::version must be a vX.Y.Z tag (operation=index), got '${VERSION}'" >&2
+              exit 1
+            fi
+            if ! git rev-parse -q --verify "refs/tags/${VERSION}^{commit}" >/dev/null; then
+              echo "::error::tag ${VERSION} does not exist in this checkout" >&2
+              exit 1
+            fi
           fi
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          cd ${GITHUB_WORKSPACE}
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          cd "${GITHUB_WORKSPACE}"
       - name: Install GitHub CLI
         env:
           GH_VERSION: 2.75.0

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -377,6 +378,18 @@ class PublishGitHubTests(unittest.TestCase):
                 with self.assertRaises(pg.PublishError) as raised:
                     self.locate()
                 self.assertIn(needle, str(raised.exception))
+
+    def test_locate_follows_the_configured_release_branch(self):
+        self.add_run(head_branch='rehearsal/x')
+        self.add_bundle()
+        self.add_intent()
+        with mock.patch.object(pg, 'REF', 'refs/heads/rehearsal/x'):
+            with redirect_stdout(io.StringIO()):
+                self.locate(ref='refs/heads/rehearsal/x')
+            self.client.runs[42]['head_branch'] = 'main'
+            with self.assertRaises(pg.PublishError) as raised:
+                self.locate(ref='refs/heads/rehearsal/x')
+        self.assertIn('not rehearsal/x', str(raised.exception))
 
     def test_locate_requires_a_successful_seal_job(self):
         self.add_run()

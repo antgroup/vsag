@@ -402,8 +402,9 @@ def locate(client, repository, ref, roles, run_id, output=None, summary=None):
     if run.get('event') != 'workflow_dispatch':
         raise PublishError(
             f"run {run_id} was triggered by {run.get('event')!r}, not workflow_dispatch")
-    if run.get('head_branch') != 'main':
-        raise PublishError(f"run {run_id} ran on {run.get('head_branch')!r}, not main")
+    branch = REF.removeprefix('refs/heads/')
+    if run.get('head_branch') != branch:
+        raise PublishError(f"run {run_id} ran on {run.get('head_branch')!r}, not {branch}")
     if run.get('status') != 'completed':
         raise PublishError(f"run {run_id} is {run.get('status')!r}, not completed")
 
