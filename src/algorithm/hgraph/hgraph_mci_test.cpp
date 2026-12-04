@@ -618,6 +618,177 @@ TEST_CASE("HGraph MCI mark removal projects the complete batch before repair",
     REQUIRE(snapshot_degree(snapshot, 3) > 2);
 }
 
+TEST_CASE("MCI retires whole cliques oldest first and publishes both CSR directions together",
+          "[ut][hgraph][mci][clique_retirement]") {
+    using Row = std::vector<vsag::InnerIdType>;
+    constexpr uint64_t total = 11;
+    FlushFailureAllocator allocator;
+    vsag::CliqueDataCell cell(&allocator);
+    cell.Clear(total);
+    auto append = [&](std::initializer_list<vsag::InnerIdType> row) {
+        cell.AppendNewClique(vsag::Vector<vsag::InnerIdType>(row, &allocator), total);
+    };
+    append({0, 1, 2});
+    append({0, 1});
+    append({6, 7});
+    append({3, 4, 5, 10});
+    cell.Flush(total);
+    REQUIRE(cell.AppendNodeToClique(8, 3, total, 8));
+    append({0, 1, 2, 3});
+    append({2, 4});
+    append({6, 9});
+    append({0, 1, 2});
+    append({6, 7});
+    append({9, 10});
+    REQUIRE(cell.AppendNodeToClique(6, 3, total, 8));
+    cell.CommitDelete({{10}, &allocator}, {{9}, &allocator}, total);
+    cell.MarkAvailable(total);
+
+    auto read_rows = [&](bool inverse) {
+        std::vector<Row> rows(inverse ? total : cell.TotalLogicalCliqueCount());
+        vsag::Vector<vsag::InnerIdType> row(&allocator);
+        for (vsag::InnerIdType i = 0; i < rows.size(); ++i) {
+            row.clear();
+            if (inverse) {
+                cell.CollectNodeCliqueIds(i, row);
+            } else {
+                cell.GetCliqueMembers(i, row);
+            }
+            rows[i].assign(row.begin(), row.end());
+        }
+        return rows;
+    };
+    const auto original = read_rows(false);
+    const auto inverse = read_rows(true);
+    // Fail each scratch allocation in turn, including those used to compact the survivors.
+    uint64_t retired = 0;
+    for (int64_t budget = 0; budget < 256; ++budget) {
+        allocator.remaining = budget;
+        try {
+            retired = cell.RetireRedundantCliques(total, 2);
+        } catch (const std::bad_alloc&) {
+            allocator.remaining = -1;
+            REQUIRE(cell.HasCliqueIndex(total));
+            REQUIRE(read_rows(false) == original);
+            REQUIRE(read_rows(true) == inverse);
+            continue;
+        }
+        allocator.remaining = -1;
+        break;
+    }
+    REQUIRE(retired == 4);
+    // Size two is below the qualifying size three. All small cliques of 7 and 9 survive,
+    // even the duplicate. Of the overlapping large cliques of 0/1/2 the newest wins.
+    const std::vector<Row> survivors{{6, 7}, {3, 4, 5, 8, 6}, {6, 9}, {0, 1, 2}, {6, 7}};
+    REQUIRE(read_rows(false) == survivors);
+    // Node 6 joined old clique 3 last. Renumbering must preserve that entrance order.
+    const std::vector<Row> expected_inverse{
+        {3}, {3}, {3}, {1}, {1}, {1}, {0, 2, 4, 1}, {0, 4}, {1}, {2}, {}};
+    REQUIRE(read_rows(true) == expected_inverse);
+    REQUIRE(cell.GetInactiveNodeIds() == vsag::Vector<vsag::InnerIdType>({10}, &allocator));
+    REQUIRE(cell.RetireRedundantCliques(total, 2) == 0);
+    REQUIRE(cell.CollectStats(total).delta_clique_count == 0);
+}
+
+TEST_CASE("HGraph single Add checkpoints retire entire cliques across native snapshot resume",
+          "[ut][hgraph][mci][clique_retirement]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t total = 8;
+    auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    auto params = config["index_param"];
+    params["graph_type"].SetString("nsw");
+    params["max_degree"].SetInt(16);
+    params["ef_construction"].SetInt(32);
+    params["mci_mcs"].SetInt(16);
+    params["build_thread_count"].SetInt(1);
+    const auto defaults = config.Dump();
+    params["mci_clique_retirement_interval"].SetInt(4);
+    const auto enabled = config.Dump();
+    std::vector<int64_t> labels(total);
+    std::iota(labels.begin(), labels.end(), 100);
+    // Every candidate fits the first radius, so every Add after the first creates one
+    // maximal clique containing the entire prefix.
+    std::vector<float> vectors(total * dim, 0.0F);
+    auto add = [&](const vsag::IndexPtr& index, int64_t start, int64_t end) {
+        for (auto row = start; row < end; ++row) {
+            auto result = index->Add(make_dataset(labels, vectors, row, 1, dim));
+            REQUIRE(result.has_value());
+            REQUIRE(result.value().empty());
+        }
+    };
+    auto count = [](const vsag::IndexPtr& index) {
+        return vsag::JsonType::Parse(index->GetStats())["mci_total_clique_count"].GetInt();
+    };
+    auto check_checkpoint = [&](const vsag::IndexPtr& index, int64_t rows) {
+        const auto stats = vsag::JsonType::Parse(index->GetStats());
+        REQUIRE(stats["mci_total_clique_count"].GetInt() == 1);
+        REQUIRE(stats["mci_total_membership_count"].GetInt() == rows);
+        REQUIRE(stats["mci_covered_nodes"].GetInt() == rows);
+    };
+    auto index = vsag::Factory::CreateIndex("hgraph", enabled).value();
+    add(index, 0, 4);
+    check_checkpoint(index, 4);
+    add(index, 4, 6);
+    REQUIRE(count(index) == 3);
+    std::stringstream stream;
+    REQUIRE(index->Serialize(stream).has_value());
+    check_checkpoint(index, 6);
+    auto resumed = vsag::Factory::CreateIndex("hgraph", enabled).value();
+    REQUIRE(resumed->Deserialize(stream).has_value());
+    check_checkpoint(resumed, 6);
+    add(resumed, 6, 7);
+    REQUIRE(count(resumed) == 2);
+    add(resumed, 7, 8);
+    check_checkpoint(resumed, 8);
+
+    // The policy belongs to the receiving index. A default reader can continue an
+    // already compacted v2 stream; an enabled reader can continue an unpruned one.
+    auto unpruned = vsag::Factory::CreateIndex("hgraph", defaults).value();
+    stream.seekg(0);
+    REQUIRE(unpruned->Deserialize(stream).has_value());
+    add(unpruned, 6, 7);
+    REQUIRE(count(unpruned) == 2);
+    std::stringstream unpruned_stream;
+    REQUIRE(unpruned->Serialize(unpruned_stream).has_value());
+    REQUIRE(count(unpruned) == 2);
+    add(unpruned, 7, 8);
+    REQUIRE(count(unpruned) == 3);
+    auto enabled_reader = vsag::Factory::CreateIndex("hgraph", enabled).value();
+    REQUIRE(enabled_reader->Deserialize(unpruned_stream).has_value());
+    REQUIRE(count(enabled_reader) == 2);
+    add(enabled_reader, 7, 8);
+    check_checkpoint(enabled_reader, 8);
+
+    const std::vector<int64_t> valid{labels[0], labels[2], labels[4], labels[6]};
+    auto filter = std::make_shared<HalfRatioAllValidFilter>(valid);
+    auto search = [&](const vsag::IndexPtr& target) {
+        auto result = target->KnnSearch(make_dataset(labels, vectors, 6, 1, dim),
+                                        valid.size(),
+                                        R"({"hgraph":{"ef_search":16,"use_mci":true,
+                                            "hgraph_valid_ratio_threshold":0.9,
+                                            "mci_seed_ratio":0.1,"mci_seed_coverage":0}})",
+                                        filter);
+        REQUIRE(result.has_value());
+        const auto stats =
+            result.value()->GetStatistics({"mci_hybrid_route", "mci_seed_count", "hops"});
+        REQUIRE(stats[0] == R"("mci")");
+        REQUIRE(std::stoull(stats[1]) == 1);
+        REQUIRE(std::stoull(stats[2]) > 0);
+        REQUIRE(result.value()->GetDim() == valid.size());
+        const auto* ids = result.value()->GetIds();
+        std::vector<int64_t> found(ids, ids + valid.size());
+        std::sort(found.begin(), found.end());
+        REQUIRE(found == valid);
+    };
+    search(resumed);
+
+    add(index, 6, 7);
+    REQUIRE(count(index) == 2);
+    REQUIRE(index->SetImmutable().has_value());
+    check_checkpoint(index, 7);
+    search(index);
+}
+
 TEST_CASE("MCI default deletion threshold retires only affected cliques below thirty members",
           "[ut][hgraph][mci]") {
     const bool flush_before_delete = GENERATE(false, true);

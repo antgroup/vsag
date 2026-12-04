@@ -10,8 +10,9 @@ HGraph 可以选择构建一个 MCI（Maximal Clique Index）挂件，用于带�
 
 ## 构建配置
 
-MCI 构建参数直接放在 `index_param` 下，不再使用嵌套对象。满足以下任一条件即
-启用挂件：`use_mci` 为 true，或出现任意 MCI 构建参数。`mci_knng_source` 用于
+MCI 构建参数直接放在 `index_param` 下。将 `use_mci` 设为 true 或提供 MCI 构建参数
+即可启用挂件。若唯一的 MCI 选项是 `mci_clique_retirement_interval`，正值会启用 MCI，
+设为零或省略该字段时使用普通 HGraph。`mci_knng_source` 用于
 选择构团所需 KNN 图的来源：可以从已经构建好的 HGraph bottom graph 派生，也可以
 单独构建一张 ODescent 图。
 
@@ -86,6 +87,7 @@ MCS 除数默认 `2`，是为了在应用度数下限之前，将自适应项限
 | 参数 | 默认值与取值范围 | 含义 |
 | --- | --- | --- |
 | `mci_single_add_degree` | 默认 `98`。 | 单条 Add 的不同邻居数目标。正整数指定固定目标，`0` 使用自适应公式。 |
+| `mci_clique_retirement_interval` | 非负整数，默认 `0`（关闭）。 | 单条 Add 成功后，物理行数达到该间隔的整数倍时，检查并淘汰冗余整团。 |
 | `mci_incremental_join_ratio_threshold` | 默认 `0.6`；范围 `[0, 1]`。 | 多行 Add 和删除修复加入已有团时使用的重叠比例阈值，比例为当前点的 KNN 候选与团有效成员的交集数量，除以该团有效成员数量。例如团有 10 个有效成员，其中 6 个在 KNN 候选中，比例为 `0.6`：阈值 `0.6` 时满足条件，`0.7` 时不满足。还需满足团未满、加入后能增加新邻居等条件；该比例不是与每个成员逐一验证距离约束。降低阈值会放宽加入条件，提高阈值则更严格，可能使更多度数缺口依赖新建团补足。可比较 `0.5 / 0.6 / 0.7`，同时观察 recall、ADD 耗时和成员关系总量。 |
 | `mci_incremental_degree_min` | 默认 `50`；正整数。 | 度数目标公式中的下限，最终仍受 `N-1` 限制。例如 `N=10000、mcs=200` 时，自适应目标为 `50`；将本参数改为 `70`，目标变为 `70`。但 `N≈3m、mcs=200` 时，下限为 `50` 或 `70`，目标都是 `100`。低度数点较多时可尝试提高下限，验证 recall 是否改善；降低下限可减少达到目标所需的维护工作，但可能减少搜索连接。调参前应先确认本参数是否实际决定目标。 |
 | `mci_incremental_degree_n_divisor` | 默认 `10000`；正整数。 | 控制规模项 `N / divisor`。例如 `N=800000、mcs=200、degree_min=50` 时，自适应目标为 `80`；将除数改为 `20000`，规模项变为 `40`，最终目标受下限约束，为 `50`。减小除数会提高规模项，增大除数会降低规模项，适合调整目标随数据规模增长的速度；效果仍受度数下限和 MCS 项限制，被其他项限制时可能没有变化。 |
@@ -292,6 +294,7 @@ MCI FORCE_REMOVE 要求 flat 图存储，会自动启用反向边，并拒绝不
 | `mci_alpha` | 1.2 | `--mci-alpha`；构团扩展系数 |
 | `mci_incremental_join_ratio_threshold` | 0.6 | `--mci-incremental-join-ratio-threshold`；范围 [0,1] |
 | `mci_single_add_degree` | 98 | 单条 Add 的固定邻居目标，设为零使用自适应公式 |
+| `mci_clique_retirement_interval` | 0 | 单条 Add 触发整团淘汰检查的物理行数间隔 |
 | `mci_incremental_degree_min` | 50 | 度数目标下限，正整数，随索引参数序列化 |
 | `mci_incremental_degree_n_divisor` | 10000 | 度数目标中的存活点数除数，正整数 |
 | `mci_incremental_degree_mcs_divisor` | 2 | 度数目标中的 MCS 除数，正整数 |
@@ -371,12 +374,35 @@ Remove 使用外部标签，不接受把内部槽位当成标签；物理删除�
 1.0 上没有分块规划阶段、没有跨行共享的冻结只读视图，也没有并行计划合并，因此维护顺序就是
 插入顺序。不同线程数仍可能得到不同的候选 KNN 集合，因为候选检索本身由 HGraph 构建线程并发执行。
 
-建议先用 `Build()` 构建初始索引，再通过增量添加路径追加向量。
-空索引上的 `Add()` 可以触发构建，但不建议用大量小批 Add 替代全量 Build。
+初始数据已经齐备时，建议先用 `Build()` 批量构建。流式写入可创建空 HGraph，
+每次向 `Add()` 传入只含一条向量的 Dataset。
 
 单条 Add 创建新团时，先从度数缺口、未覆盖候选数和 `mci_incremental_clique_max - 1` 三者中
 取最小值，作为初始需要补充的近邻数。找到初始团后再扩展为局部极大团，因此最终人数可以超过初始门槛，
 新增邻居也可以超过度数缺口。孤立点没有可用邻居时会得到单点团。
+
+从空索引逐条写入时，可以把 `index_param.mci_clique_retirement_interval` 设为正整数，
+定期检查冗余团。检查过程从旧到新考察有效团，只使用团成员关系，与查询过滤条件无关。
+成员数严格大于当前单条 Add 有效度数目标的团
+算作大团。目标为 98 时，99 人团中的每个点都有 98 个不同邻居。原先有大团的点至少保留一个
+大团。原先没有大团的点保留全部原有团入口。只有删除后每个成员都满足对应条件，才淘汰整团。
+
+整团淘汰同时更新团到成员、点到团这两个压缩稀疏行（CSR）映射。留下的团保持完整成员和构团时
+建立的局部极大性。查询能到达的不同邻居数可能减少，应在实际过滤选择率下测量召回率与
+吞吐。每次检查会扫描 MCI，增大间隔可以降低扫描频率，但两次检查之间会积累更多成员关系。
+
+该间隔作用于单条 `Add()`。若还有单条写入等待检查，`Serialize()` 和 `SetImmutable()` 都会
+先执行一次收尾检查。从快照恢复时，
+用相同参数创建新的 HGraph，调用 `Deserialize()` 后继续写入下一条向量。
+[C++ 示例](https://github.com/antgroup/vsag/blob/1.0/examples/cpp/325_feature_hgraph_mci_clique_retirement.cpp)逐条插入 152 个
+独热向量，在两个定期检查点之间序列化，恢复后用带过滤的 MCI 查询找到新插入的向量。
+在仓库根目录执行以下命令。
+
+```sh
+cmake -S . -B build -DENABLE_EXAMPLES=ON
+cmake --build build --target 325_feature_hgraph_mci_clique_retirement
+./build/examples/cpp/325_feature_hgraph_mci_clique_retirement
+```
 
 `MARK_REMOVE` 会同步更新 MCI 挂件。删除一个点后，若受影响团剩余的有效成员数
 不小于 `mci_delete_clique_size_threshold`，该团会被保留；只有更小的团才会被废弃。
@@ -476,7 +502,7 @@ MCI 挂件会自动恢复。
 | --- | --- |
 | `stage`、`active_vectors`、`index_elements` | 阶段、存活数量、索引对外元素计数；后者不能代替物理存储统计 |
 | `ef_search`、`recall_at_k`、`qps` | 搜索宽度、recall、计时吞吐；固定 ef 不等于固定质量 |
-| `build_seconds`、`mutation_seconds`、`flush_seconds` | 历史构建、增删与显式整理耗时。单条 Add 将整理延至序列化或后续批量维护。 |
+| `build_seconds`、`mutation_seconds`、`flush_seconds` | 历史构建、增删与显式整理耗时。启用定期淘汰后，单条 Add 也会在检查点整理团存储。 |
 | `index_memory_bytes`、`vector_memory_bytes`、`graph_memory_bytes`、`mci_memory_bytes` | 索引及分项统计，不是进程 RSS |
 | `mci_route_ratio`、`mci_raw_float_ratio` | MCI 路由与直接 FP32 路径命中比例；不能只看配置判断路由 |
 | `mci_total_cliques`、`mci_delta_cliques`、`mci_total_memberships` | 团数、增量团数、成员关系总数 |

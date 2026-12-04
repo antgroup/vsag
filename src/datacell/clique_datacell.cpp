@@ -184,6 +184,75 @@ CliqueDataCell::Flush(uint64_t total) {
     }
 }
 
+uint64_t
+CliqueDataCell::RetireRedundantCliques(uint64_t total, uint64_t degree_target) {
+    CapacityMutation mutation(*this);
+    CHECK_ARGUMENT(delta_node_to_cids_.size() == total, "cannot retire from an incomplete MCI");
+    if (active_clique_count_ == 0 or degree_target >= total) {
+        return 0;
+    }
+    Vector<InnerIdType> retained_clique_ids(allocator_);
+    const auto retired =
+        select_redundant_cliques_unlocked(total, degree_target, retained_clique_ids);
+    if (retired != 0) {
+        compact_unlocked(total, nullptr, &retained_clique_ids);
+    }
+    return retired;
+}
+
+uint64_t
+CliqueDataCell::select_redundant_cliques_unlocked(uint64_t total,
+                                                  uint64_t degree_target,
+                                                  Vector<InnerIdType>& retained_clique_ids) const {
+    const auto count = total_logical_clique_count_unlocked();
+    Vector<InnerIdType> large_memberships(total, 0, allocator_);
+    Vector<InnerIdType> row(allocator_);
+    bool has_large_clique = false;
+    for (uint64_t cid = 0; cid < count; ++cid) {
+        row.clear();
+        get_clique_members_unlocked(static_cast<InnerIdType>(cid), row);
+        if (row.size() > degree_target) {
+            has_large_clique = true;
+            for (auto id : row) {
+                ++large_memberships[id];
+            }
+        }
+    }
+    if (not has_large_clique) {
+        return 0;
+    }
+
+    constexpr auto removed = std::numeric_limits<InnerIdType>::max();
+    retained_clique_ids.assign(count, removed);
+    uint64_t retired = 0;
+    InnerIdType next_id = 0;
+    for (uint64_t cid = 0; cid < count; ++cid) {
+        if (is_clique_retired_unlocked(static_cast<InnerIdType>(cid))) {
+            continue;
+        }
+        row.clear();
+        get_clique_members_unlocked(static_cast<InnerIdType>(cid), row);
+        const bool large = row.size() > degree_target;
+        // Removing a large clique costs each member one certificate. A small clique costs
+        // none, but a node that never had a certificate must retain every original entrance.
+        const bool required = std::any_of(row.begin(), row.end(), [&](auto id) {
+            return large_memberships[id] <= (large ? 1U : 0U);
+        });
+        if (required) {
+            CHECK_ARGUMENT(next_id != removed, "MCI CSR clique count exceeds ID capacity");
+            retained_clique_ids[cid] = next_id++;
+        } else {
+            ++retired;
+            if (large) {
+                for (auto id : row) {
+                    --large_memberships[id];
+                }
+            }
+        }
+    }
+    return retired;
+}
+
 void
 CliqueDataCell::RemapNodes(const Vector<InnerIdType>& old_to_new, uint64_t total) {
     CapacityMutation mutation(*this);
@@ -208,7 +277,9 @@ CliqueDataCell::GetInactiveNodeIds() const {
 }
 
 void
-CliqueDataCell::compact_unlocked(uint64_t total, const Vector<InnerIdType>* old_to_new) {
+CliqueDataCell::compact_unlocked(uint64_t total,
+                                 const Vector<InnerIdType>* old_to_new,
+                                 const Vector<InnerIdType>* retained_clique_ids) {
     Vector<uint8_t> new_inactive(allocator_);
     uint64_t inactive_count = 0;
     if (old_to_new != nullptr) {
@@ -235,6 +306,10 @@ CliqueDataCell::compact_unlocked(uint64_t total, const Vector<InnerIdType>* old_
     offsets.push_back(0);
     Vector<InnerIdType> row(allocator_);
     for (uint64_t cid = 0; cid < total_logical_clique_count_unlocked(); ++cid) {
+        if (retained_clique_ids != nullptr and
+            (*retained_clique_ids)[cid] == std::numeric_limits<InnerIdType>::max()) {
+            continue;
+        }
         row.clear();
         get_clique_members_unlocked(static_cast<InnerIdType>(cid), row);
         if (old_to_new != nullptr) {
@@ -261,12 +336,31 @@ CliqueDataCell::compact_unlocked(uint64_t total, const Vector<InnerIdType>* old_
     for (uint64_t id = 0; id < total; ++id) {
         inverse_offsets[id + 1] += inverse_offsets[id];
     }
-    Vector<InnerIdType> inverse(members.size(), 0, allocator_);
-    Vector<InnerIdType> cursor(inverse_offsets, allocator_);
+    Vector<InnerIdType> inverse(allocator_);
     const auto count = offsets.size() - 1;
-    for (uint64_t cid = 0; cid < count; ++cid) {
-        for (auto offset = offsets[cid]; offset < offsets[cid + 1]; ++offset) {
-            inverse[cursor[members[offset]]++] = static_cast<InnerIdType>(cid);
+    if (retained_clique_ids != nullptr) {
+        // A Build may assign a per-node activation order. Filter and remap the original
+        // base and delta reverse rows in that order when retiring whole cliques.
+        inverse.reserve(members.size());
+        for (uint64_t id = 0; id < total; ++id) {
+            row.clear();
+            collect_node_clique_ids_unlocked(static_cast<InnerIdType>(id), row);
+            for (auto cid : row) {
+                const auto mapped = (*retained_clique_ids)[cid];
+                if (mapped != std::numeric_limits<InnerIdType>::max()) {
+                    inverse.push_back(mapped);
+                }
+            }
+            CHECK_ARGUMENT(inverse.size() == inverse_offsets[id + 1],
+                           "inconsistent MCI reverse memberships during retirement");
+        }
+    } else {
+        inverse.resize(members.size());
+        Vector<InnerIdType> cursor(inverse_offsets, allocator_);
+        for (uint64_t cid = 0; cid < count; ++cid) {
+            for (auto offset = offsets[cid]; offset < offsets[cid + 1]; ++offset) {
+                inverse[cursor[members[offset]]++] = static_cast<InnerIdType>(cid);
+            }
         }
     }
     // Allocate every replacement before publishing, so allocation failure leaves the index intact.

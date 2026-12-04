@@ -10,8 +10,10 @@ companion by comparing `Filter::ValidRatio()` with a threshold.
 
 ## Build Configuration
 
-MCI build parameters are flat fields in `index_param`. The companion is enabled when
-`use_mci` is true or when any MCI build parameter is present. The `mci_knng_source`
+MCI build parameters are flat fields in `index_param`. Set `use_mci` to true or specify
+an MCI build parameter to enable the companion. If `mci_clique_retirement_interval` is
+the only MCI option, a positive value enables MCI. With zero or the field omitted,
+HGraph uses its ordinary graph. The `mci_knng_source`
 parameter selects whether clique construction derives its KNN graph from the completed
 HGraph bottom graph or builds a dedicated ODescent graph:
 
@@ -93,6 +95,7 @@ can exceed the target.
 | Parameter | Default and range | Meaning |
 | --- | --- | --- |
 | `mci_single_add_degree` | Default `98`. | Target distinct neighbors for single-row Add. A positive integer selects a fixed target, and `0` selects the adaptive target. |
+| `mci_clique_retirement_interval` | Nonnegative integer, default `0` (off). | Check for redundant whole cliques after a single-row Add brings the physical row count to a multiple of the interval. |
 | `mci_incremental_join_ratio_threshold` | Default `0.6`; range `[0, 1]`. | Overlap threshold for joining an existing clique during multi-row Add and deletion repair: the number of its live members present in the point's KNN candidates, divided by its live member count. For a 10-member clique with 6 members in the candidates, the ratio is `0.6`: threshold `0.6` qualifies, whereas `0.7` does not. The clique must also have room and add new neighbors. This ratio does not revalidate distance constraints against every member. Lowering the threshold relaxes joining; raising it is stricter and may leave more degree deficits for new-clique construction. Compare `0.5 / 0.6 / 0.7` while measuring recall, ADD time, and total memberships. |
 | `mci_incremental_degree_min` | Default `50`; positive integer. | Floor in the degree-target formula, still capped at `N-1`. At `N=10000, mcs=200`, the adaptive target is `50`; setting the floor to `70` makes the target `70`. At `N≈3m, mcs=200`, both floors produce target `100`. If many points have low degree, try a higher floor and verify recall; a lower floor can reduce maintenance needed to reach the target but may reduce search connectivity. First check whether the floor actually determines the target. |
 | `mci_incremental_degree_n_divisor` | Default `10000`; positive integer. | Controls the size-dependent term `N / divisor`. At `N=800000, mcs=200, degree_min=50`, the adaptive target is `80`. Changing the divisor to `20000` makes this term `40`, so the floor sets the final target to `50`. A smaller divisor raises the size-dependent term; a larger divisor lowers it. Use it to adjust how the target grows with the dataset, noting that the floor or MCS term can make a change ineffective. |
@@ -323,6 +326,7 @@ enables reverse edges, and rejects incompatible deduplication, duplicate-group, 
 | `mci_alpha` | 1.2 | `--mci-alpha`; expansion coefficient |
 | `mci_incremental_join_ratio_threshold` | 0.6 | `--mci-incremental-join-ratio-threshold`; [0,1] |
 | `mci_single_add_degree` | 98 | Fixed neighbor target for single-row Add, or zero for the adaptive formula |
+| `mci_clique_retirement_interval` | 0 | Physical row interval for whole-clique retirement after single-row Add |
 | `mci_incremental_degree_min` | 50 | Positive degree-target floor; serialized with the index |
 | `mci_incremental_degree_n_divisor` | 10000 | Positive live-count divisor for the degree target |
 | `mci_incremental_degree_mcs_divisor` | 2 | Positive MCS divisor for the degree target |
@@ -403,15 +407,42 @@ no parallel plan merge, so the maintenance order is simply the insertion order. 
 counts can still yield different candidate KNN sets, because the candidate search itself runs on
 the HGraph build threads.
 
-Prefer `Build()` for the initial index, followed by incremental additions. Add on an empty
-index can trigger construction, but many tiny Adds are not recommended as a replacement
-for bulk Build.
+Prefer `Build()` when the initial data is available in bulk. To ingest a stream from an empty
+index, create the HGraph and call `Add()` with a one-row dataset for each vector.
 
 For single-row Add, the initial number of new neighbors sought is the smallest of the remaining
 degree deficit, the number of uncovered candidates, and `mci_incremental_clique_max - 1`.
 After finding that group, Add extends it to a locally maximal clique. The resulting membership
 can exceed both the initial size and the degree target. If no neighbors are available to cover
 an isolated point, it receives a singleton clique.
+
+For a stream of single-row additions, set `index_param.mci_clique_retirement_interval` to a
+positive integer to periodically remove redundant cliques. A checkpoint examines live cliques
+from oldest to newest using their memberships, independently of query filters. A clique
+qualifies as large when its member count exceeds the effective
+single-row degree target. At a target of 98, a clique of 99 members gives each member 98 distinct
+neighbors. Each point that had a large clique keeps at least one. A point without a large clique
+keeps all its existing clique memberships. A clique can retire only if every member satisfies
+its rule after removal.
+
+Retiring a whole clique updates both compressed sparse row (CSR) maps, from clique to member
+and from point to clique. Each surviving clique keeps its full membership and the local
+maximality established at construction. Queries can reach fewer different neighbors, so measure
+recall and throughput at the intended filter selectivity. Each checkpoint scans the companion.
+A longer interval trades less frequent scans for more accumulated memberships between checks.
+
+The interval applies to single-row `Add()`. Both `Serialize()` and `SetImmutable()` run a final
+checkpoint when single-row additions are pending. To resume from a snapshot, create a fresh
+HGraph with the same parameters, call `Deserialize()`, then add the next row. The
+[C++ example](https://github.com/antgroup/vsag/blob/1.0/examples/cpp/325_feature_hgraph_mci_clique_retirement.cpp) ingests 152
+one-hot vectors, serializes between periodic checkpoints, restores the index, and finds the next
+inserted vector with a filtered MCI query. Run these commands from the repository root.
+
+```sh
+cmake -S . -B build -DENABLE_EXAMPLES=ON
+cmake --build build --target 325_feature_hgraph_mci_clique_retirement
+./build/examples/cpp/325_feature_hgraph_mci_clique_retirement
+```
 
 `MARK_REMOVE` updates the MCI companion as part of the same operation. After removing a node, MCI
 keeps every affected clique whose remaining live size is at least
@@ -527,7 +558,7 @@ Do not mix their recall conclusions.
 | --- | --- |
 | `stage`, `active_vectors`, `index_elements` | Stage, live count, public element count; the last is not physical storage accounting |
 | `ef_search`, `recall_at_k`, `qps` | Search width, recall, timed throughput; fixed ef is not fixed quality |
-| `build_seconds`, `mutation_seconds`, `flush_seconds` | Historical build, mutation, and explicit-flush timings. Single-row Add defers compaction to serialization or a later batch mutation. |
+| `build_seconds`, `mutation_seconds`, `flush_seconds` | Historical build, mutation, and explicit-flush timings. Configured retirement checkpoints can also compact during single-row Add. |
 | `index_memory_bytes`, `vector_memory_bytes`, `graph_memory_bytes`, `mci_memory_bytes` | Index/component accounting, not RSS |
 | `mci_route_ratio`, `mci_raw_float_ratio` | Actual MCI/direct FP32 route rates |
 | `mci_total_cliques`, `mci_delta_cliques`, `mci_total_memberships` | Clique, delta-clique, and membership counts |

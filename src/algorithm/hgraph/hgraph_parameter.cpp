@@ -172,12 +172,21 @@ HGraphParameter::FromJson(const JsonType& json) {
     if (json.Contains(HGRAPH_PERSIST_SOURCE_ID_KEY)) {
         this->persist_source_id = json[HGRAPH_PERSIST_SOURCE_ID_KEY].GetBool();
     }
+    this->mci_parameters.clique_retirement_interval = 0;
+    if (json.Contains(HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL)) {
+        const auto interval = json[HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL];
+        CHECK_ARGUMENT(
+            interval.IsNumberInteger() and (interval.IsNumberUnsigned() or interval.GetInt() >= 0),
+            "hgraph mci_clique_retirement_interval must be a nonnegative integer");
+        this->mci_parameters.clique_retirement_interval = interval.GetUint64();
+    }
     const bool has_mci_parameter =
         json.Contains("mci_clique_activation_order") or json.Contains(HGRAPH_MCI_MCS) or
         json.Contains(HGRAPH_MCI_CLIQUE_MAX) or json.Contains(HGRAPH_MCI_ALPHA) or
         json.Contains(HGRAPH_MCI_KNNG_SOURCE) or json.Contains(HGRAPH_MCI_KNNG_PATH_KEY) or
         json.Contains(HGRAPH_MCI_INCREMENTAL_JOIN_RATIO_THRESHOLD_KEY) or
         json.Contains(HGRAPH_MCI_SINGLE_ADD_DEGREE_KEY) or
+        this->mci_parameters.clique_retirement_interval != 0 or
         json.Contains(HGRAPH_MCI_INCREMENTAL_DEGREE_MIN_KEY) or
         json.Contains(HGRAPH_MCI_INCREMENTAL_DEGREE_N_DIVISOR_KEY) or
         json.Contains(HGRAPH_MCI_INCREMENTAL_DEGREE_MCS_DIVISOR_KEY) or
@@ -338,6 +347,10 @@ HGraphParameter::ToJson() const {
             this->mci_parameters.incremental_join_ratio_threshold);
         json[HGRAPH_MCI_SINGLE_ADD_DEGREE_KEY].SetInt(
             static_cast<int64_t>(this->mci_parameters.single_add_degree));
+        if (this->mci_parameters.clique_retirement_interval != 0) {
+            json[HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL].SetUint64(
+                this->mci_parameters.clique_retirement_interval);
+        }
         json[HGRAPH_MCI_INCREMENTAL_DEGREE_MIN_KEY].SetInt(
             static_cast<int64_t>(this->mci_parameters.incremental_degree_min));
         json[HGRAPH_MCI_INCREMENTAL_DEGREE_N_DIVISOR_KEY].SetInt(

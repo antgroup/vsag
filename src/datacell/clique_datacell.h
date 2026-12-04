@@ -154,6 +154,12 @@ public:
     void
     Flush(uint64_t total);
 
+    // Retire whole cliques in logical ID order. Each live node keeps an entrance to a clique
+    // with more than degree_target members, or all its entrances if it had no such clique.
+    // Returns the number newly retired; a nonzero result also compacts both CSR directions.
+    uint64_t
+    RetireRedundantCliques(uint64_t total, uint64_t degree_target);
+
     // Compact into CSR while remapping vector slots. The maximum InnerIdType removes a slot.
     // The caller must exclude mutations and publish only after vector moves and repair finish.
     void
@@ -283,7 +289,14 @@ private:
     validate(uint64_t total) const;
 
     void
-    compact_unlocked(uint64_t total, const Vector<InnerIdType>* old_to_new);
+    compact_unlocked(uint64_t total,
+                     const Vector<InnerIdType>* old_to_new,
+                     const Vector<InnerIdType>* retained_clique_ids = nullptr);
+
+    uint64_t
+    select_redundant_cliques_unlocked(uint64_t total,
+                                      uint64_t degree_target,
+                                      Vector<InnerIdType>& retained_clique_ids) const;
 
 private:
     struct CapacityMutation;

@@ -151,3 +151,6 @@ target_link_libraries(324_feature_lazy_hgraph_extra_info vsag)
 
 add_executable(324_feature_hgraph_mci_companion 324_feature_hgraph_mci_companion.cpp)
 target_link_libraries(324_feature_hgraph_mci_companion vsag)
+
+add_executable(325_feature_hgraph_mci_clique_retirement 325_feature_hgraph_mci_clique_retirement.cpp)
+target_link_libraries(325_feature_hgraph_mci_clique_retirement vsag)
