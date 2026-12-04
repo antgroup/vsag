@@ -124,7 +124,7 @@ print(hit_ids, hit_dists)
 - Basic `float32` build and search: `examples/cpp/103_index_hgraph.cpp` and `examples/python/103_index_hgraph.py`.
 - Disk-backed precise reranking with a block read cache: `examples/cpp/406_feature_read_cache.cpp` keeps `sq8` base codes in memory, stores `fp32` precise codes via `async_io` with `precise_enable_read_cache: true`, and sets `build_by_base: true` so graph construction reads in-memory base codes instead of paging disk storage.
 - Non-FP32 inputs: `examples/cpp/316_index_int8_hgraph.cpp` (`int8` via `Int8Vectors`), `examples/cpp/321_index_fp16_hgraph.cpp` (`float16` and `bfloat16` both pass packed `uint16_t` buffers via `Float16Vectors`), and `examples/python/104_index_hgraph_fp16_bf16.py`.
-- Bit-packed binary vectors with the Hamming distance (`dtype: "binary"`, passed via `BinaryVectors`): `examples/cpp/115_index_binary_hamming.cpp` and `examples/python/115_index_binary_hamming.py`.
+- Bit-packed binary vectors with the Hamming distance (`dtype: "binary"`, passed via `BinaryVectors`): `examples/cpp/116_index_binary_hamming.cpp` and `examples/python/116_index_binary_hamming.py`.
 
 ## Build parameters
 
