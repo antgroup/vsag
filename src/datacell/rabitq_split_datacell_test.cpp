@@ -394,7 +394,10 @@ TEST_CASE("RaBitQ split pairwise cache reuses reads and bounds its lifetime",
         FlattenDistanceProvider provider(flatten, nullptr);
         for (int i = 0; i < 100; ++i) {
             REQUIRE(provider.PairwiseDistance(0, 1, nullptr) == expected);
-            REQUIRE(provider.PairwiseDistance(1, 0, nullptr) == expected);
+            // The swapped pair runs the kernel with the operands reversed, which may round
+            // differently in release builds.
+            REQUIRE(std::abs(provider.PairwiseDistance(1, 0, nullptr) - expected) <=
+                    1e-5F * std::max(1.0F, std::abs(expected)));
         }
         REQUIRE(counts.reads == 2);
         for (InnerIdType id = 2; id < 512; ++id) {

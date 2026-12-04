@@ -2491,7 +2491,7 @@ TEST_CASE("SINDIV2 DMQ8 rerank, memory estimation, stats, and utility APIs",
             empty_req.query_ = qds;
             empty_req.topk_ = 2;
             empty_req.params_str_ = R"({"sindi_v2":{"n_candidate":4}})";
-            empty_req.expected_labels_ = {10};
+            empty_req.expected_labels_.assign(1, 10);
             auto empty_res = index_nr.SearchWithRequest(empty_req);
             REQUIRE(empty_res->GetDim() == 0);
             REQUIRE_FALSE(empty_res->GetReasoning().empty());

@@ -16,6 +16,7 @@
 #define VSAG_SINDI_TEST_ACCESS
 #include "sindi.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -1110,7 +1111,10 @@ TEST_CASE("SINDI FP16 rerank build search add and serialize", "[ut][SINDI][fp16]
     const float expected_distance = 1.0F - values0[0] * rounded(values0[0]) -
                                     values0[1] * rounded(values0[1]) -
                                     values0[2] * rounded(values0[2]);
-    REQUIRE(std::abs(loaded.CalcDistanceById(query, 10, true) - expected_distance) < 1e-6F);
+    // The distance is about -1e4, so compare relatively; release kernels may sum terms in a
+    // different order.
+    REQUIRE(std::abs(loaded.CalcDistanceById(query, 10, true) - expected_distance) <=
+            1e-6F * std::max(1.0F, std::abs(expected_distance)));
 
     float added_value = 0.75F;
     uint32_t added_id = 4;
