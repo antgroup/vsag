@@ -557,9 +557,14 @@ run ID or source SHA). Only successful canonical-main **Nightly CI** scheduled/m
 save, and only on an exact-key miss; PR, Branch and TestPyPI restore only. Thus unchanged
 configuration writes at most two snapshots a week. Older snapshots remain subject to GitHub
 cache eviction; this cap is not a repository-wide storage guarantee. New namespaces start cold.
-Changes to hashed build inputs (including `python/setup.py`, `extern/**/*.cmake` and the
-shared build action) create a new namespace: without a compatible entry, PR builds stay cold
-until that configuration reaches main and a successful Nightly CI build populates it.
+The Linux x86 wheel restores the exact weekly key first, then an earlier generation of the
+same configuration, then the newest entry for the same build environment. The last lookup
+is scoped to the same architecture, digest-pinned manylinux image, container bootstrap
+command and ccache settings. The pinned x86 image matches the default of the pinned
+cibuildwheel version. Update both together when changing the build environment.
+ccache checks the compiler contents and compilation inputs for each object, and the x86
+build does not ignore source time macros. Existing x86 v2 caches are outside the new
+namespace. Linux AArch64 remains scoped to its existing configuration-specific prefix.
 Fork PRs can read base-branch caches subject to GitHub's cache scope rules; they do not write
 trusted main entries. Restoring an entry does not prove compilation hits.
 

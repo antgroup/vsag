@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from textwrap import dedent
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -171,7 +172,7 @@ class PythonCITests(unittest.TestCase):
                             self.assertEqual(actual, repo == 'antgroup/vsag' and ref == 'refs/heads/main'
                                 and workflow == 'Nightly CI' and event in ('schedule', 'workflow_dispatch') and hit != 'true')
         cache = build.split('name: Restore trusted compiler cache', 1)[1].split('    - name:', 1)[0]
-        self.assertIn('steps.cache-epoch.outputs.week', cache)
+        self.assertIn('steps.cache-keys.outputs.key', cache)
         self.assertNotIn('github.run_id', cache)
         self.assertNotIn('inputs.source-sha', cache)
         self.assertIn('CCACHE_MAXSIZE=3G', build)
@@ -186,7 +187,7 @@ class PythonCITests(unittest.TestCase):
 
     def test_before_all_resets_mounted_cache_without_inherited_environment(self):
         build = (ROOT / '.github/actions/python-wheel-build/action.yml').read_text()
-        command = re.search(r'(?m)^        CIBW_BEFORE_ALL: (.+)$', build)[1]
+        command = re.search(r'(?m)^        WHEEL_BOOTSTRAP: (.+)$', build)[1]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name, script in {
@@ -200,6 +201,41 @@ class PythonCITests(unittest.TestCase):
             env['PATH'] = str(root) + os.pathsep + env['PATH']
             result = subprocess.check_output(['bash', '-e', '-c', command], env=env, text=True)
             self.assertEqual(result.strip(), '/ccache -z')
+
+    def test_x86_cache_fallback_is_limited_to_the_same_build_environment(self):
+        build = (ROOT / '.github/actions/python-wheel-build/action.yml').read_text()
+        keys = build.split('name: Select compiler cache keys', 1)[1].split('    - name:', 1)[0]
+        script = dedent(keys.split('      run: |\n', 1)[1])
+        image = re.search(r'(?m)^        X86_IMAGE: (.+)$', keys)[1]
+        bootstrap = re.search(r'(?m)^        WHEEL_BOOTSTRAP: (.+)$', keys)[1]
+        self.assertRegex(image, r'@sha256:[a-f0-9]{64}$')
+        self.assertIn('CIBW_MANYLINUX_X86_64_IMAGE: ${{ steps.cache-keys.outputs.image }}', build)
+        self.assertIn('CIBW_BEFORE_ALL: ${{ steps.cache-keys.outputs.bootstrap }}', build)
+        self.assertIn('CCACHE_COMPILERCHECK=content', build)
+
+        def select(arch, config, container=image, recipe=bootstrap):
+            with tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp, 'output')
+                env = dict(os.environ, BUILD_ARCH=arch, CONFIG_HASH=config, X86_IMAGE=container,
+                           WHEEL_BOOTSTRAP=recipe, GITHUB_OUTPUT=str(output))
+                subprocess.run(['bash', '-c', script], env=env, check=True)
+                return output.read_text()
+
+        x86 = select('x86_64', 'a' * 64)
+        primary = re.search(r'(?m)^key=(.+)$', x86)[1]
+        exact, fallback = x86.split('restore-keys<<PYVSAG_CACHE_KEYS\n')[1].splitlines()[:2]
+        self.assertEqual(exact, fallback + 'a' * 64 + '-')
+        self.assertRegex(primary, re.escape(exact) + r'\d{4}-W\d{2}$')
+        self.assertIn('\n' + fallback + '\n', select('x86_64', 'b' * 64))
+        self.assertNotIn(fallback, select('x86_64', 'a' * 64, container=image.replace(
+            image.split(':')[-1], 'b' * 64)))
+        self.assertNotIn(fallback, select('x86_64', 'a' * 64, recipe=bootstrap + ' && true'))
+        self.assertIn('sloppiness=include_file_mtime,include_file_ctime\n', x86)
+
+        arm = select('aarch64', 'a' * 64)
+        self.assertNotIn(fallback, arm)
+        self.assertIn('restore-keys<<PYVSAG_CACHE_KEYS\npyvsag-v2-Linux-aarch64-'
+                      + 'a' * 64 + '-\nPYVSAG_CACHE_KEYS\n', arm)
 
     def test_cache_diagnostics_are_optional_and_never_mislabel_fallback(self):
         script = ROOT / 'scripts/ci/collect_python_cache.sh'
