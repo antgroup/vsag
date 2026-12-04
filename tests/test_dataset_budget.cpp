@@ -17,28 +17,73 @@
 
 #include "framework/test_dataset_pool.h"
 
+namespace {
+
+constexpr uint64_t kDim = 8;
+constexpr uint64_t kBaseRows = 32;
+constexpr uint64_t kSmallQueryCount = 4;
+constexpr uint64_t kLargeQueryCount = 12;
+constexpr auto kMetric = "l2";
+constexpr bool kWithPath = false;
+constexpr float kValidRatio = 0.8F;
+constexpr uint64_t kExtraInfoSize = 0;
+constexpr uint64_t kGroundTruthTopK = 16;
+constexpr auto kRepresentation = "dense";
+
+}  // namespace
+
 TEST_CASE("Test dataset budget query count is part of the cache key", "[ft][test_budget]") {
     fixtures::TestDatasetPool pool;
-    auto small = pool.GetDatasetAndCreate(8, 32, "l2", false, 0.8F, 0, 16, "dense", 4);
-    auto large = pool.GetDatasetAndCreate(8, 32, "l2", false, 0.8F, 0, 16, "dense", 12);
+    const auto get_dataset = [&](uint64_t query_count) {
+        return pool.GetDatasetAndCreate(kDim,
+                                        kBaseRows,
+                                        kMetric,
+                                        kWithPath,
+                                        kValidRatio,
+                                        kExtraInfoSize,
+                                        kGroundTruthTopK,
+                                        kRepresentation,
+                                        query_count);
+    };
+    const auto small = get_dataset(kSmallQueryCount);
+    const auto large = get_dataset(kLargeQueryCount);
+    REQUIRE(small != nullptr);
+    REQUIRE(large != nullptr);
     CHECK(small != large);
-    CHECK(small->query_->GetNumElements() == 4);
-    CHECK(small->ground_truth_->GetNumElements() == 4);
-    CHECK(large->query_->GetNumElements() == 12);
-    CHECK(large->ground_truth_->GetNumElements() == 12);
-    CHECK(pool.GetDatasetAndCreate(8, 32, "l2", false, 0.8F, 0, 16, "dense", 4) == small);
-    CHECK(pool.GetDatasetAndCreate(8, 32)->query_->GetNumElements() == 100);
+    CHECK(small->query_->GetNumElements() == kSmallQueryCount);
+    CHECK(small->ground_truth_->GetNumElements() == kSmallQueryCount);
+    CHECK(large->query_->GetNumElements() == kLargeQueryCount);
+    CHECK(large->ground_truth_->GetNumElements() == kLargeQueryCount);
+    CHECK(get_dataset(kSmallQueryCount) == small);
+    CHECK(get_dataset(kLargeQueryCount) == large);
+    CHECK(pool.GetDatasetAndCreate(kDim, kBaseRows)->query_->GetNumElements() == 100);
 }
 
 TEST_CASE("Duplicate dataset budget query counts remain independent", "[ft][test_budget]") {
     fixtures::TestDatasetPool pool;
-    auto small = pool.GetDuplicateDataset(8, 32, "l2", false, 0.8F, 0, 4);
-    auto large = pool.GetDuplicateDataset(8, 32, "l2", false, 0.8F, 0, 12);
+    const auto get_duplicate = [&](uint64_t query_count) {
+        return pool.GetDuplicateDataset(
+            kDim, kBaseRows, kMetric, kWithPath, kValidRatio, kExtraInfoSize, query_count);
+    };
+    const auto small = get_duplicate(kSmallQueryCount);
+    const auto large = get_duplicate(kLargeQueryCount);
+    REQUIRE(small != nullptr);
+    REQUIRE(large != nullptr);
     CHECK(small != large);
-    CHECK(small->query_->GetNumElements() == 4);
-    CHECK(large->query_->GetNumElements() == 12);
-    CHECK(pool.GetDuplicateDataset(8, 32, "l2", false, 0.8F, 0, 4) == small);
-    REQUIRE_THROWS_AS(fixtures::TestDataset::CreateTestDataset(
-                          8, 32, "l2", false, 0.8F, "dense", 0, false, 16, true, 0),
+    CHECK(small->query_->GetNumElements() == kSmallQueryCount);
+    CHECK(large->query_->GetNumElements() == kLargeQueryCount);
+    CHECK(get_duplicate(kSmallQueryCount) == small);
+    CHECK(get_duplicate(kLargeQueryCount) == large);
+    REQUIRE_THROWS_AS(fixtures::TestDataset::CreateTestDataset(kDim,
+                                                               kBaseRows,
+                                                               kMetric,
+                                                               kWithPath,
+                                                               kValidRatio,
+                                                               kRepresentation,
+                                                               kExtraInfoSize,
+                                                               false,
+                                                               kGroundTruthTopK,
+                                                               true,
+                                                               0),
                       std::invalid_argument);
 }

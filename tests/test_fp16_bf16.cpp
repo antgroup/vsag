@@ -31,37 +31,20 @@
 namespace vsag {
 
 static DatasetPtr
-CreateFP16Dataset(int64_t dim, int64_t count, const std::vector<float>& fp32_data) {
-    auto* fp16_data = new uint16_t[dim * count];
+CreateHalfDataset(int64_t dim, int64_t count, const std::vector<float>& fp32_data, bool bf16) {
+    auto* half_data = new uint16_t[dim * count];
     for (int64_t i = 0; i < dim * count; ++i) {
-        fp16_data[i] = generic::FloatToFP16(fp32_data[i]);
+        half_data[i] =
+            bf16 ? generic::FloatToBF16(fp32_data[i]) : generic::FloatToFP16(fp32_data[i]);
     }
-
     auto* ids = new int64_t[count];
-    for (int64_t i = 0; i < count; ++i) {
-        ids[i] = i;
-    }
-
-    auto dataset = Dataset::Make();
-    dataset->NumElements(count)->Dim(dim)->Ids(ids)->Float16Vectors(fp16_data)->Owner(true);
-    return dataset;
-}
-
-static DatasetPtr
-CreateBF16Dataset(int64_t dim, int64_t count, const std::vector<float>& fp32_data) {
-    auto* bf16_data = new uint16_t[dim * count];
-    for (int64_t i = 0; i < dim * count; ++i) {
-        bf16_data[i] = generic::FloatToBF16(fp32_data[i]);
-    }
-
-    auto* ids = new int64_t[count];
-    for (int64_t i = 0; i < count; ++i) {
-        ids[i] = i;
-    }
-
-    auto dataset = Dataset::Make();
-    dataset->NumElements(count)->Dim(dim)->Ids(ids)->Float16Vectors(bf16_data)->Owner(true);
-    return dataset;
+    std::iota(ids, ids + count, 0);
+    return Dataset::Make()
+        ->NumElements(count)
+        ->Dim(dim)
+        ->Ids(ids)
+        ->Float16Vectors(half_data)
+        ->Owner(true);
 }
 
 static std::vector<float>
@@ -98,116 +81,78 @@ TEST_CASE("FP16 Dataset API Test", "[ut][dataset][fp16]") {
     REQUIRE(dataset->GetFloat16Vectors()[0] == 0x3C00);
 }
 
-TEST_CASE("HGraph with FP16 Test", "[ft][hgraph][fp16]") {
+static void
+CheckHGraphHalfBuildAndSearch(const char* dtype, const char* quant, bool bf16) {
     constexpr int64_t TEST_DIM = 32;
     constexpr int64_t TEST_COUNT = 100;
+    constexpr int64_t topk = 10;
+    auto params = JsonType::Parse(R"({"metric_type":"l2",
+        "index_param":{"max_degree":16,"ef_construction":50}})");
+    params["dtype"].SetString(dtype);
+    params["dim"].SetInt(TEST_DIM);
+    params["index_param"]["base_quantization_type"].SetString(quant);
+    const auto index = Factory::CreateIndex("hgraph", params.Dump()).value();
 
-    auto param = R"(
-    {
-        "dtype": "float16",
-        "metric_type": "l2",
-        "dim": 32,
-        "index_param": {
-            "base_quantization_type": "fp16",
-            "max_degree": 16,
-            "ef_construction": 50
-        }
-    }
-    )";
-
-    auto index = vsag::Factory::CreateIndex("hgraph", param).value();
-
-    auto fp32_data = GenerateRandomFP32Vectors(TEST_DIM, TEST_COUNT);
-    auto base = CreateFP16Dataset(TEST_DIM, TEST_COUNT, fp32_data);
+    auto base = CreateHalfDataset(
+        TEST_DIM, TEST_COUNT, GenerateRandomFP32Vectors(TEST_DIM, TEST_COUNT), bf16);
     auto build_result = index->Build(base);
-
     REQUIRE(build_result.has_value());
-    auto failed_ids = build_result.value();
+    const auto& failed_ids = build_result.value();
     INFO("Failed IDs count: " << failed_ids.size());
     REQUIRE(index->GetNumElements() == TEST_COUNT - failed_ids.size());
+    REQUIRE(failed_ids.empty());
 
-    if (index->GetNumElements() > 0) {
-        std::vector<uint16_t> query_fp16(TEST_DIM);
-        for (int64_t i = 0; i < TEST_DIM; ++i) {
-            query_fp16[i] = generic::FloatToFP16(fp32_data[i]);
-        }
-        auto query = vsag::Dataset::Make();
-        query->NumElements(1)->Dim(TEST_DIM)->Float16Vectors(query_fp16.data())->Owner(false);
+    // Query the exact encoded first row; `base` owns the borrowed buffer.
+    auto query = Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(TEST_DIM)
+                     ->Float16Vectors(base->GetFloat16Vectors())
+                     ->Owner(false);
+    const auto search_param = R"({"hgraph": {"ef_search": 50}})";
+    auto search_result = index->KnnSearch(query, topk, search_param);
+    REQUIRE(search_result.has_value());
+    REQUIRE(search_result.value()->GetDim() == topk);
+    REQUIRE(search_result.value()->GetIds()[0] == base->GetIds()[0]);
+    REQUIRE(search_result.value()->GetDistances()[0] == 0.0F);
+}
 
-        auto search_param = R"({"hgraph": {"ef_search": 50}})";
-        auto search_result = index->KnnSearch(query, 10, search_param);
-        REQUIRE(search_result.has_value());
-    }
+TEST_CASE("HGraph with FP16 Test", "[ft][hgraph][fp16]") {
+    CheckHGraphHalfBuildAndSearch("float16", "fp16", false);
 }
 
 TEST_CASE("HGraph with BF16 Test", "[ft][hgraph][bf16]") {
-    constexpr int64_t TEST_DIM = 32;
-    constexpr int64_t TEST_COUNT = 100;
-
-    auto param = R"(
-    {
-        "dtype": "bfloat16",
-        "metric_type": "l2",
-        "dim": 32,
-        "index_param": {
-            "base_quantization_type": "bf16",
-            "max_degree": 16,
-            "ef_construction": 50
-        }
-    }
-    )";
-
-    auto index = vsag::Factory::CreateIndex("hgraph", param).value();
-
-    auto fp32_data = GenerateRandomFP32Vectors(TEST_DIM, TEST_COUNT);
-    auto base = CreateBF16Dataset(TEST_DIM, TEST_COUNT, fp32_data);
-    auto build_result = index->Build(base);
-
-    REQUIRE(build_result.has_value());
-    auto failed_ids = build_result.value();
-    INFO("Failed IDs count: " << failed_ids.size());
-    REQUIRE(index->GetNumElements() == TEST_COUNT - failed_ids.size());
-
-    if (index->GetNumElements() > 0) {
-        std::vector<uint16_t> query_bf16(TEST_DIM);
-        for (int64_t i = 0; i < TEST_DIM; ++i) {
-            query_bf16[i] = generic::FloatToBF16(fp32_data[i]);
-        }
-        auto query = vsag::Dataset::Make();
-        query->NumElements(1)->Dim(TEST_DIM)->Float16Vectors(query_bf16.data())->Owner(false);
-
-        auto search_param = R"({"hgraph": {"ef_search": 50}})";
-        auto search_result = index->KnnSearch(query, 10, search_param);
-        REQUIRE(search_result.has_value());
-    }
+    CheckHGraphHalfBuildAndSearch("bfloat16", "bf16", true);
 }
 
 TEST_CASE("HGraph typed native distance contract", "[ft][hgraph][distance_contract]") {
+    constexpr int64_t dim = 32;
+    constexpr int64_t rows = 2;
+    constexpr int64_t ids_per_row = 2;
     for (const auto& dtype :
          {std::string("float16"), std::string("bfloat16"), std::string("int8")}) {
         const std::string quant = dtype == "float16"    ? "fp16"
                                   : dtype == "bfloat16" ? "bf16"
                                                         : "int8";
-        const std::string params =
-            "{\"dtype\":\"" + dtype +
-            "\",\"metric_type\":\"l2\",\"dim\":32,\"index_param\":{\"base_quantization_type\":\"" +
-            quant + "\",\"max_degree\":16,\"ef_construction\":50}}";
+        const std::string params = "{\"dtype\":\"" + dtype +
+                                   "\",\"metric_type\":\"l2\",\"dim\":" + std::to_string(dim) +
+                                   ",\"index_param\":{\"base_quantization_type\":\"" + quant +
+                                   "\",\"max_degree\":16,\"ef_construction\":50}}";
         auto made = vsag::Factory::CreateIndex("hgraph", params);
         REQUIRE(made.has_value());
         auto index = made.value();
         REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_CAL_DISTANCE_BY_ID));
         REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID));
-        uint16_t half[64] = {};
-        int8_t ints[64] = {};
-        float wrong[32] = {};
+        uint16_t half[rows * dim] = {};
+        int8_t ints[rows * dim] = {};
+        float wrong[dim] = {};
         int64_t labels[] = {11, 22};
-        auto base = vsag::Dataset::Make()->Owner(false)->Dim(32)->NumElements(2)->Ids(labels);
+        auto base = vsag::Dataset::Make()->Owner(false)->Dim(dim)->NumElements(rows)->Ids(labels);
         if (dtype == "int8")
             base->Int8Vectors(ints);
         else
             base->Float16Vectors(half);
         REQUIRE(index->Build(base).has_value());
-        auto single = vsag::Dataset::Make()->Owner(false)->Dim(32)->NumElements(1);
+        auto single = vsag::Dataset::Make()->Owner(false)->Dim(dim)->NumElements(1);
         if (dtype == "int8")
             single->Int8Vectors(ints);
         else
@@ -217,10 +162,11 @@ TEST_CASE("HGraph typed native distance contract", "[ft][hgraph][distance_contra
         REQUIRE(distance.value() == 0);
         REQUIRE(!index->CalcDistanceById(wrong, 11).has_value());
         int64_t candidates[] = {11, 999, 22, 999};
-        for (int64_t topk : {-1, 2}) {
-            auto batch = index->CalcDistancesById(base, candidates, 2, true, topk);
+        for (int64_t topk : {int64_t{-1}, ids_per_row}) {
+            auto batch = index->CalcDistancesById(base, candidates, ids_per_row, true, topk);
             REQUIRE(batch.has_value());
-            REQUIRE(batch.value()->GetNumElements() == 2);
+            REQUIRE(batch.value()->GetNumElements() == rows);
+            REQUIRE(batch.value()->GetDim() == ids_per_row);
             REQUIRE(batch.value()->GetDistances()[0] == 0);
             REQUIRE(std::isnan(batch.value()->GetDistances()[1]));
             REQUIRE(batch.value()->GetDistances()[2] == 0);
@@ -242,6 +188,7 @@ TEST_CASE("HGraph analyzer preserves native half queries and batch strides",
     constexpr int64_t dim = 33;
     constexpr int64_t count = 256;
     constexpr int64_t topk = 5;
+    constexpr int64_t query_rows = 2;
     std::vector<float> floats(count * dim);
     std::vector<uint16_t> halves(count * dim);
     std::vector<int64_t> ids(count);
@@ -265,7 +212,8 @@ TEST_CASE("HGraph analyzer preserves native half queries and batch strides",
     };
     const std::string transform = quant == "tq" ? R"(,"tq_chain":"mrle,rabitq","mrle_dim":24)" : "";
     const auto parameters = std::string(R"({"dtype":")") + dtype +
-                            R"(","metric_type":"l2","dim":33,"index_param":{"max_degree":16,
+                            R"(","metric_type":"l2","dim":)" + std::to_string(dim) +
+                            R"(,"index_param":{"max_degree":16,
         "ef_construction":64,"build_thread_count":1,"base_quantization_type":")" +
                             quant + R"(","rabitq_bits_per_dim_base":3)" + transform + R"(,
         "precise_quantization_type":"sq8","use_reorder":true,"support_duplicate":true,
@@ -283,20 +231,22 @@ TEST_CASE("HGraph analyzer preserves native half queries and batch strides",
     REQUIRE(stats["recall_base"].GetFloat() > 0.5F);
 
     SearchRequest request;
-    request.query_ = input(0, 2);
+    request.query_ = input(0, query_rows);
     request.topk_ = topk;
     request.params_str_ = R"({"hgraph":{"ef_search":100}})";
     const auto batch = JsonType::Parse(index->AnalyzeIndexBySearch(request));
     REQUIRE(std::isfinite(batch["quantization_bias_ratio_query"].GetFloat()));
     float mean_distance = 0;
     float mean_recall = 0;
-    for (uint64_t row = 0; row < 2; ++row) {
+    for (uint64_t row = 0; row < query_rows; ++row) {
         request.query_ = input(row, 1);
         const auto single = JsonType::Parse(index->AnalyzeIndexBySearch(request));
-        mean_distance += single["avg_distance_query"].GetFloat() / 2;
-        mean_recall += single["recall_query"].GetFloat() / 2;
+        mean_distance += single["avg_distance_query"].GetFloat() / query_rows;
+        mean_recall += single["recall_query"].GetFloat() / query_rows;
         auto distances = index->CalcDistancesById(request.query_, ids.data(), count, true);
         REQUIRE(distances.has_value());
+        REQUIRE(distances.value()->GetNumElements() == 1);
+        REQUIRE(distances.value()->GetDim() == count);
         const auto* values = distances.value()->GetDistances();
         std::vector<float> sorted(values, values + count);
         std::sort(sorted.begin(), sorted.end());
@@ -317,6 +267,7 @@ TEST_CASE("HGraph analyzer preserves INT8 queries and batch strides",
     constexpr int64_t dim = 33;
     constexpr int64_t count = 128;
     constexpr int64_t topk = 5;
+    constexpr int64_t query_rows = 2;
     std::vector<int8_t> vectors(count * dim);
     std::vector<int64_t> ids(count);
     std::iota(ids.begin(), ids.end(), 1000);
@@ -332,7 +283,9 @@ TEST_CASE("HGraph analyzer preserves INT8 queries and batch strides",
             ->Ids(ids.data() + row)
             ->Int8Vectors(vectors.data() + row * dim);
     };
-    auto made = Factory::CreateIndex("hgraph", R"({"dtype":"int8","metric_type":"l2","dim":33,
+    auto made = Factory::CreateIndex(
+        "hgraph",
+        std::string(R"({"dtype":"int8","metric_type":"l2","dim":)") + std::to_string(dim) + R"(,
         "index_param":{"max_degree":16,"ef_construction":64,"build_thread_count":1,
         "base_quantization_type":"int8","use_reorder":false,"graph_storage_type":"compressed"}})");
     REQUIRE(made.has_value());
@@ -345,25 +298,27 @@ TEST_CASE("HGraph analyzer preserves INT8 queries and batch strides",
     REQUIRE(stats["recall_base"].GetFloat() > 0.5F);
 
     SearchRequest request;
-    request.query_ = input(0, 2);
+    request.query_ = input(0, query_rows);
     request.topk_ = topk;
     request.params_str_ = R"({"hgraph":{"ef_search":100}})";
     const auto batch = JsonType::Parse(index->AnalyzeIndexBySearch(request));
     REQUIRE(batch["recall_query"].GetFloat() > 0.5F);
     float mean_distance = 0;
     float mean_recall = 0;
-    for (uint64_t row = 0; row < 2; ++row) {
+    for (uint64_t row = 0; row < query_rows; ++row) {
         request.query_ = input(row, 1);
         const auto single = JsonType::Parse(index->AnalyzeIndexBySearch(request));
         auto distances = index->CalcDistancesById(request.query_, ids.data(), count, true);
         REQUIRE(distances.has_value());
+        REQUIRE(distances.value()->GetNumElements() == 1);
+        REQUIRE(distances.value()->GetDim() == count);
         const auto* values = distances.value()->GetDistances();
         std::vector<float> sorted(values, values + count);
         std::sort(sorted.begin(), sorted.end());
         const auto reference = std::accumulate(sorted.begin(), sorted.begin() + topk, 0.0F) / topk;
         REQUIRE(single["avg_distance_query"].GetFloat() == Catch::Approx(reference));
-        mean_distance += reference / 2;
-        mean_recall += single["recall_query"].GetFloat() / 2;
+        mean_distance += reference / query_rows;
+        mean_recall += single["recall_query"].GetFloat() / query_rows;
     }
     REQUIRE(batch["avg_distance_query"].GetFloat() == Catch::Approx(mean_distance));
     REQUIRE(batch["recall_query"].GetFloat() == Catch::Approx(mean_recall));
@@ -401,7 +356,8 @@ TEST_CASE("HGraph fused RaBitQ analysis preserves native half samples",
         return data;
     };
     const auto parameters = std::string(R"({"dtype":")") + dtype +
-                            R"(","metric_type":"l2","dim":64,"index_param":{
+                            R"(","metric_type":"l2","dim":)" + std::to_string(dim) +
+                            R"(,"index_param":{
         "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
         "base_io_type":"memory_io","base_supplement_io_type":"memory_io",
         "rabitq_bits_per_dim_base":3,"rabitq_bits_per_dim_precise":5,"rabitq_use_fht":true,
@@ -422,6 +378,8 @@ TEST_CASE("HGraph fused RaBitQ analysis preserves native half samples",
     for (uint64_t row = 0; row < count; ++row) {
         auto distances = index->CalcDistancesById(input(row, 1), ids.data(), count, true);
         REQUIRE(distances.has_value());
+        REQUIRE(distances.value()->GetNumElements() == 1);
+        REQUIRE(distances.value()->GetDim() == count);
         reference_distance += std::accumulate(distances.value()->GetDistances(),
                                               distances.value()->GetDistances() + count,
                                               0.0F) /

@@ -58,11 +58,13 @@ TEST_CASE("gh#369", "[ft][github]") {
         }
     };
 
-    auto dim = 32;
+    constexpr int64_t dim = 32;
+    constexpr int64_t kRows = 11000;
     MyAllocator vsag_allocator;
-    int64_t ids[11000];
-    float vector_list[11000 * dim];
-    float query_vector[dim];
+    std::vector<int64_t> ids(kRows);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<float> vector_list(kRows * dim, 1.0F);
+    std::vector<float> query_vector(dim, 1.0F);
     auto search_parameters = R"(
     {
         "hgraph": {
@@ -88,16 +90,21 @@ TEST_CASE("gh#369", "[ft][github]") {
     auto hgraph = create_result.value();
 
     auto dataset = Dataset::Make();
-    dataset->Dim(dim)->NumElements(11000)->Ids(ids)->Float32Vectors(vector_list)->Owner(false);
+    dataset->Dim(dim)
+        ->NumElements(kRows)
+        ->Ids(ids.data())
+        ->Float32Vectors(vector_list.data())
+        ->Owner(false);
 
     auto build_result = hgraph->Build(dataset);
     REQUIRE(build_result.has_value());
 
     auto query = Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(query_vector)->Owner(false);
+    query->NumElements(1)->Dim(dim)->Float32Vectors(query_vector.data())->Owner(false);
 
     auto search_result = hgraph->KnnSearch(query, 10, search_parameters.dump(), filter);
     REQUIRE(search_result.has_value());
+    REQUIRE(search_result.value()->GetDim() == 0);
 }
 
 // https://github.com/antgroup/vsag/issues/1974

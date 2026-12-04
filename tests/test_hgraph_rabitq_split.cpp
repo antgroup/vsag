@@ -256,20 +256,28 @@ TEST_CASE("HGraph RaBitQ Split Homogeneous IO", "[ft][rabitq_split][hgraph]") {
     TestIndex::TestKnnSearch(index, dataset, kSplitSearchParam, 0.1F, true);
 }
 
+namespace {
+std::string
+MrleSplitBuildParameters(const std::string& metric, int64_t input_dim, int64_t projected_dim) {
+    auto params = vsag::JsonType::Parse(fixtures::HGraphRaBitQSplitTestIndex::GenerateBuildParam(
+        metric, input_dim, "memory_io", ""));
+    params["index_param"]["base_quantization_type"].SetString("tq");
+    params["index_param"]["tq_chain"].SetString("mrle, rabitq");
+    params["index_param"]["mrle_dim"].SetInt(projected_dim);
+    return params.Dump();
+}
+}  // namespace
+
 TEST_CASE("HGraph MRLE RaBitQ Split", "[ft][rabitq_split][hgraph][MRLE]") {
     using namespace fixtures;
     constexpr int64_t dim = 128;
     constexpr uint64_t base_count = 600;
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 3, 5, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["base_quantization_type"].SetString("tq");
-    param_json["index_param"]["tq_chain"].SetString("mrle, rabitq");
-    param_json["index_param"]["mrle_dim"].SetInt(64);
-
-    auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param_json.Dump(), true);
-    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
+    constexpr int64_t projected_dim = 64;
+    constexpr auto metric = "l2";
+    const auto params = MrleSplitBuildParameters(metric, dim, projected_dim);
+    auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, params, true);
+    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
     REQUIRE_NOTHROW(index->GetStats());
     TestIndex::TestKnnSearch(index, dataset, kSplitSearchParam, 0.05F, true);
@@ -280,9 +288,11 @@ TEST_CASE("HGraph tunes FP32 to MRLE RaBitQ Split", "[ft][rabitq_split][hgraph][
     constexpr int64_t dim = 128;
     constexpr uint64_t base_count = 600;
 
+    constexpr int64_t projected_dim = 64;
+    constexpr auto metric = "l2";
     auto source_param = fmt::format(R"({{
         "dtype": "float32",
-        "metric_type": "l2",
+        "metric_type": "{}",
         "dim": {},
         "index_param": {{
             "base_quantization_type": "fp32",
@@ -292,17 +302,12 @@ TEST_CASE("HGraph tunes FP32 to MRLE RaBitQ Split", "[ft][rabitq_split][hgraph][
             "graph_storage_type": "compressed"
         }}
     }})",
+                                    metric,
                                     dim);
-    auto target_param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 3, 5, true);
-    auto target_json = vsag::JsonType::Parse(target_param);
-    target_json["index_param"]["base_quantization_type"].SetString("tq");
-    target_json["index_param"]["tq_chain"].SetString("mrle, rabitq");
-    target_json["index_param"]["mrle_dim"].SetInt(64);
-    target_param = target_json.Dump();
+    const auto target_param = MrleSplitBuildParameters(metric, dim, projected_dim);
 
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, source_param, true);
-    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
+    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
 
     auto tune_result = index->Tune(target_param, true);
@@ -321,14 +326,16 @@ TEST_CASE("HGraph RaBitQ reorder work uses the rerank statistics phase",
     constexpr int64_t dim = 128;
     constexpr uint64_t base_count = 200;
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 3, 5, true);
+    constexpr auto metric = "l2";
+    auto param = HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, "memory_io", "");
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
-    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
+    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
 
-    auto query = get_one_query(dataset->query_, 0);
-    auto result = index->KnnSearch(query, 10, kSplitSearchParam);
+    constexpr int64_t query_row = 0;
+    constexpr int64_t topk = 10;
+    auto query = get_one_query(dataset->query_, query_row);
+    auto result = index->KnnSearch(query, topk, kSplitSearchParam);
     REQUIRE(result.has_value());
     auto statistics = vsag::JsonType::Parse(result.value()->GetStatistics());
     const auto lower_bound_probes = statistics["reorder_lower_bound_probe_count"].GetUint64();
@@ -338,6 +345,7 @@ TEST_CASE("HGraph RaBitQ reorder work uses the rerank statistics phase",
     // Direct fused traversal can supply lower-bound hints for every candidate, so a search may
     // legitimately need no additional lower-bound probes. It must still perform rerank work, and
     // every distance evaluated by either reorder path must be attributed to the rerank phase.
+    CAPTURE(lower_bound_probes, reorder_distances, rerank);
     REQUIRE(lower_bound_probes + reorder_distances > 0);
     REQUIRE(rerank == lower_bound_probes + reorder_distances);
 }
@@ -347,6 +355,7 @@ TEST_CASE("HGraph RaBitQ Split ODescent optimized build", "[ft][rabitq_split][hg
     constexpr int64_t dim = 128;
     constexpr uint64_t base_count = 600;
     const std::string metric = GENERATE("l2", "ip", "cosine");
+    CAPTURE(metric);
 
     auto param = HGraphRaBitQSplitTestIndex::GenerateBuildParam(
         metric, dim, "block_memory_io", "", 3, 5, true);
@@ -366,24 +375,72 @@ TEST_CASE("HGraph RaBitQ Split validates dimension before optimized training",
     constexpr int64_t dim = 64;
     constexpr uint64_t base_count = 32;
     const int64_t invalid_dim = GENERATE(dim - 1, dim + 1);
+    CAPTURE(dim, invalid_dim);
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 3, 5, true);
+    constexpr auto metric = "l2";
+    auto param = HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, "memory_io", "");
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
     auto invalid_dataset =
-        HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(invalid_dim, base_count, "l2");
+        HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(invalid_dim, base_count, metric);
 
     auto invalid_result = index->Build(invalid_dataset->base_);
     REQUIRE_FALSE(invalid_result.has_value());
     REQUIRE(index->GetNumElements() == 0);
 
     auto valid_dataset =
-        HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
+        HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     auto valid_result = index->Build(valid_dataset->base_);
     REQUIRE(valid_result.has_value());
     REQUIRE(valid_result.value().empty());
     REQUIRE(index->GetNumElements() == base_count);
 }
+
+namespace {
+vsag::JsonType
+FusedSplitBuildConfig(const std::string& metric,
+                      int64_t dim,
+                      uint32_t filter_bits,
+                      uint32_t supplement_bits,
+                      int64_t build_threads,
+                      const std::string& graph_type = {}) {
+    auto param_json =
+        vsag::JsonType::Parse(fixtures::HGraphRaBitQSplitTestIndex::GenerateBuildParam(
+            metric, dim, "memory_io", "", filter_bits, supplement_bits));
+    param_json["index_param"]["graph_io_type"].SetString("memory_io");
+    param_json["index_param"]["graph_storage_type"].SetString("flat");
+    if (!graph_type.empty()) {
+        param_json["index_param"]["graph_type"].SetString(graph_type);
+    }
+    param_json["index_param"]["reorder_source"].SetString("base");
+    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
+    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
+    param_json["index_param"]["store_raw_vector"].SetBool(false);
+    param_json["index_param"]["use_mci"].SetBool(false);
+    param_json["index_param"]["build_thread_count"].SetInt(build_threads);
+    return param_json;
+}
+
+std::string
+FusedSplitSearchParameters(uint32_t ef_search, bool enable_reorder, uint32_t parallelism) {
+    return fmt::format(R"({{"hgraph":{{"ef_search":{},"rabitq_one_bit_search":true,
+                                      "enable_reorder":{},"parallelism":{}}}}})",
+                       ef_search,
+                       enable_reorder,
+                       parallelism);
+}
+
+// The caller keeps the pooled dataset alive while a slice borrows its storage.
+vsag::DatasetPtr
+BorrowBaseRows(const vsag::DatasetPtr& base, int64_t offset, int64_t count) {
+    const auto dim = base->GetDim();
+    return vsag::Dataset::Make()
+        ->Dim(dim)
+        ->NumElements(count)
+        ->Ids(base->GetIds() + offset)
+        ->Float32Vectors(base->GetFloat32Vectors() + offset * dim)
+        ->Owner(false);
+}
+}  // namespace
 
 TEST_CASE("HGraph PiPNN publishes fused RaBitQ codes during batch build",
           "[ft][rabitq_split][hgraph][fused][pipnn]") {
@@ -391,21 +448,11 @@ TEST_CASE("HGraph PiPNN publishes fused RaBitQ codes during batch build",
     constexpr int64_t dim = 128;
     constexpr uint64_t base_count = 64;
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 3, 5, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["graph_type"].SetString("pipnn");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
-    param_json["index_param"]["build_thread_count"].SetInt(4);
+    constexpr auto metric = "l2";
+    const auto param = FusedSplitBuildConfig(metric, dim, 3, 5, 4, "pipnn").Dump();
 
-    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
-    auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param_json.Dump(), true);
+    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
+    auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
     REQUIRE(index->Build(dataset->base_).has_value());
 
     const auto* vectors = dataset->base_->GetFloat32Vectors();
@@ -423,6 +470,7 @@ TEST_CASE("HGraph PiPNN publishes fused RaBitQ codes during batch build",
         1,
         R"({"hgraph":{"ef_search":32,"rabitq_one_bit_search":true,"enable_reorder":false}})");
     REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == 1);
     REQUIRE(result.value()->GetIds()[0] == labels[0]);
 }
 
@@ -434,21 +482,10 @@ TEST_CASE("HGraph fused RaBitQ rejects ExportModel",
     const std::string graph_type = GENERATE("odescent", "nsw");
     CAPTURE(graph_type);
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 1, 7, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["graph_type"].SetString(graph_type);
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
-    param_json["index_param"]["build_thread_count"].SetInt(1);
-    param = param_json.Dump();
+    constexpr auto metric = "l2";
+    const auto param = FusedSplitBuildConfig(metric, dim, 1, 7, 1, graph_type).Dump();
 
-    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
+    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     auto source = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
     auto source_build = source->Build(dataset->base_);
     REQUIRE(source_build.has_value());
@@ -465,20 +502,10 @@ TEST_CASE("HGraph fused RaBitQ remains mutable until explicitly immutable",
     constexpr uint64_t base_count = 64;
     constexpr int64_t topk = 10;
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 1, 7, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
-    param_json["index_param"]["build_thread_count"].SetInt(1);
-    param = param_json.Dump();
+    constexpr auto metric = "l2";
+    const auto param = FusedSplitBuildConfig(metric, dim, 1, 7, 1).Dump();
 
-    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
+    auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     auto query = get_one_query(dataset->query_, 0);
     auto get_hgraph = [](const TestIndex::IndexPtr& index) {
         auto index_impl = std::dynamic_pointer_cast<vsag::IndexImpl<vsag::HGraph>>(index);
@@ -503,23 +530,41 @@ TEST_CASE("HGraph fused RaBitQ remains mutable until explicitly immutable",
 
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
     REQUIRE(index->Build(dataset->base_).has_value());
-    require_mutable(index);
+    {
+        INFO("original built index");
+        require_mutable(index);
+    }
 
     auto binary = index->Serialize();
     REQUIRE(binary.has_value());
     auto binary_restored = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
     REQUIRE(binary_restored->Deserialize(binary.value()).has_value());
-    require_mutable(binary_restored);
+    {
+        INFO("binary-set restoration");
+        require_mutable(binary_restored);
+    }
 
     std::stringstream stream;
     REQUIRE(index->SerializeStreaming(stream).has_value());
     auto streaming_restored = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
     REQUIRE(streaming_restored->DeserializeStreaming(stream).has_value());
-    require_mutable(streaming_restored);
+    {
+        INFO("streaming restoration");
+        require_mutable(streaming_restored);
+    }
 
-    require_explicit_immutable(index);
-    require_explicit_immutable(binary_restored);
-    require_explicit_immutable(streaming_restored);
+    {
+        INFO("original built index");
+        require_explicit_immutable(index);
+    }
+    {
+        INFO("binary-set restoration");
+        require_explicit_immutable(binary_restored);
+    }
+    {
+        INFO("streaming restoration");
+        require_explicit_immutable(streaming_restored);
+    }
 }
 
 TEST_CASE("HGraph RaBitQ Split drains accepted build tasks after enqueue failure",
@@ -553,25 +598,15 @@ TEST_CASE("HGraph RaBitQ Split Build then batched Add", "[ft][rabitq_split][hgra
     constexpr uint64_t initial_count = base_count / 2;
     const std::string metric = "l2";
 
-    auto param =
+    const auto reload_params =
         HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, "memory_io", "", 3, 5, true);
-    auto param_json = vsag::JsonType::Parse(param);
+    auto param_json = vsag::JsonType::Parse(reload_params);
     param_json["index_param"]["store_raw_vector"].SetBool(true);
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param_json.Dump(), true);
     auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
 
-    auto initial = vsag::Dataset::Make();
-    initial->Dim(dim)
-        ->NumElements(initial_count)
-        ->Ids(dataset->base_->GetIds())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-    auto added = vsag::Dataset::Make();
-    added->Dim(dim)
-        ->NumElements(base_count - initial_count)
-        ->Ids(dataset->base_->GetIds() + initial_count)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors() + initial_count * dim)
-        ->Owner(false);
+    const auto initial = BorrowBaseRows(dataset->base_, 0, initial_count);
+    const auto added = BorrowBaseRows(dataset->base_, initial_count, base_count - initial_count);
 
     auto build_result = index->Build(initial);
     REQUIRE(build_result.has_value());
@@ -583,7 +618,7 @@ TEST_CASE("HGraph RaBitQ Split Build then batched Add", "[ft][rabitq_split][hgra
     REQUIRE_NOTHROW(index->GetStats());
     TestIndex::TestKnnSearch(index, dataset, kSplitSearchParam, 0.1F, true);
 
-    auto reloaded = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
+    auto reloaded = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, reload_params, true);
     TestIndex::TestSerializeFile(index, reloaded, dataset, kSplitSearchParam, true);
 }
 
@@ -599,18 +634,8 @@ TEST_CASE("HGraph RaBitQ Split rejects unsupported non-empty Add", "[ft][rabitq_
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
     auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
 
-    auto initial = vsag::Dataset::Make();
-    initial->Dim(dim)
-        ->NumElements(initial_count)
-        ->Ids(dataset->base_->GetIds())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-    auto added = vsag::Dataset::Make();
-    added->Dim(dim)
-        ->NumElements(base_count - initial_count)
-        ->Ids(dataset->base_->GetIds() + initial_count)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors() + initial_count * dim)
-        ->Owner(false);
+    const auto initial = BorrowBaseRows(dataset->base_, 0, initial_count);
+    const auto added = BorrowBaseRows(dataset->base_, initial_count, base_count - initial_count);
 
     auto build_result = index->Build(initial);
     REQUIRE(build_result.has_value());
@@ -625,9 +650,12 @@ TEST_CASE("HGraph RaBitQ Split Hybrid IO (memory + async supplement)",
     constexpr int64_t dim = 128;
     constexpr uint64_t base_count = 600;
     const std::string metric = GENERATE("l2", "ip");
+    CAPTURE(metric);
+    constexpr auto filter_io = "block_memory_io";
+    constexpr auto supplement_io = "async_io";
 
     auto build_param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, "block_memory_io", "async_io");
+        HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, filter_io, supplement_io);
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, build_param, true);
     auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
@@ -638,7 +666,7 @@ TEST_CASE("HGraph RaBitQ Split Hybrid IO (memory + async supplement)",
     // in FlattenDataCellParameter::ToJson and FlattenInterface::MakeInstance
     // is exercised end-to-end.
     auto reload_param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, "block_memory_io", "async_io");
+        HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, filter_io, supplement_io);
     auto reloaded = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, reload_param, true);
     TestIndex::TestSerializeFile(index, reloaded, dataset, kSplitSearchParam, true);
 }
@@ -664,17 +692,7 @@ TEST_CASE("HGraph fused RaBitQ split rejects non-finite one-bit queries",
     constexpr int64_t dim = 64;
     constexpr uint64_t base_count = 64;
     constexpr int64_t topk = 10;
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 1, 7, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
-    param_json["index_param"]["build_thread_count"].SetInt(1);
+    const auto param_json = FusedSplitBuildConfig("l2", dim, 1, 7, 1);
 
     auto source = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param_json.Dump(), true);
@@ -727,19 +745,9 @@ TEST_CASE("HGraph fused RaBitQ split rejects non-finite base vectors",
     constexpr int64_t dim = 64;
     constexpr uint64_t base_count = 64;
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 1, 7, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["graph_type"].SetString("odescent");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
+    auto param_json = FusedSplitBuildConfig("l2", dim, 1, 7, 1, "odescent");
     param_json["index_param"]["store_raw_vector"].SetBool(true);
-    param_json["index_param"]["use_mci"].SetBool(false);
-    param_json["index_param"]["build_thread_count"].SetInt(1);
-    param = param_json.Dump();
+    const auto param = param_json.Dump();
 
     auto source = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
     const float invalid_values[] = {std::numeric_limits<float>::quiet_NaN(),
@@ -867,19 +875,8 @@ TEST_CASE("HGraph fused RaBitQ split compact round trip",
     const uint32_t supplement_bits = 8U - filter_bits;
     INFO(fmt::format("fused split {}+{}", filter_bits, supplement_bits));
 
-    auto param = HGraphRaBitQSplitTestIndex::GenerateBuildParam(
-        "l2", dim, "memory_io", "", filter_bits, supplement_bits, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["graph_type"].SetString("odescent");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
-    param_json["index_param"]["build_thread_count"].SetInt(4);
-    param = param_json.Dump();
+    const auto param =
+        FusedSplitBuildConfig("l2", dim, filter_bits, supplement_bits, 4, "odescent").Dump();
 
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
     auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
@@ -981,19 +978,9 @@ TEST_CASE("HGraph fused RaBitQ split trailing duplicate label round trip",
     constexpr uint64_t base_count = 64;
     constexpr int64_t topk = 10;
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 1, 7, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
+    auto param_json = FusedSplitBuildConfig("l2", dim, 1, 7, 4);
     param_json["index_param"]["support_duplicate"].SetBool(true);
-    param_json["index_param"]["build_thread_count"].SetInt(4);
-    param = param_json.Dump();
+    const auto param = param_json.Dump();
 
     auto source = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
     std::vector<int64_t> labels(source->base_->GetIds(), source->base_->GetIds() + base_count);
@@ -1063,19 +1050,9 @@ TEST_CASE("HGraph fused RaBitQ split preserves trailing vector aliases",
     constexpr uint64_t base_count = 64;
     constexpr int64_t duplicate_count = 3;
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 1, 7, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
+    auto param_json = FusedSplitBuildConfig("l2", dim, 1, 7, 1);
     param_json["index_param"]["support_duplicate"].SetBool(true);
-    param_json["index_param"]["build_thread_count"].SetInt(1);
-    param = param_json.Dump();
+    const auto param = param_json.Dump();
 
     auto source = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
     std::vector<float> vectors(source->base_->GetFloat32Vectors(),
@@ -1173,18 +1150,9 @@ TEST_CASE("HGraph fused RaBitQ split honors disabled reorder",
     const bool support_duplicate = GENERATE(false, true);
     const bool store_raw_vector = GENERATE(false, true);
 
-    auto param = HGraphRaBitQSplitTestIndex::GenerateBuildParam(
-        "l2", dim, "memory_io", "", filter_bits, 8U - filter_bits, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
+    auto param_json = FusedSplitBuildConfig("l2", dim, filter_bits, 8U - filter_bits, 4);
     param_json["index_param"]["store_raw_vector"].SetBool(store_raw_vector);
-    param_json["index_param"]["use_mci"].SetBool(false);
     param_json["index_param"]["support_duplicate"].SetBool(support_duplicate);
-    param_json["index_param"]["build_thread_count"].SetInt(4);
 
     auto source = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
     auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param_json.Dump(), true);
@@ -1196,17 +1164,7 @@ TEST_CASE("HGraph fused RaBitQ split honors disabled reorder",
     for (const uint32_t ef_search : {20U, 80U}) {
         for (const uint32_t parallelism : {1U, 2U}) {
             CAPTURE(filter_bits, support_duplicate, store_raw_vector, ef_search, parallelism);
-            const auto search_param = fmt::format(
-                R"({{
-                    "hgraph": {{
-                        "ef_search": {},
-                        "rabitq_one_bit_search": true,
-                        "enable_reorder": false,
-                        "parallelism": {}
-                    }}
-                }})",
-                ef_search,
-                parallelism);
+            const auto search_param = FusedSplitSearchParameters(ef_search, false, parallelism);
             auto result = index->KnnSearch(query, topk, search_param);
             REQUIRE(result.has_value());
             REQUIRE(result.value()->GetDim() == topk);
@@ -1242,18 +1200,8 @@ TEST_CASE("HGraph fused RaBitQ split reuses full distances across deferred final
     const std::string metric_type = GENERATE("l2", "ip");
     const uint32_t supplement_bits = filter_bits == 1U ? 3U : 5U;
 
-    auto param = HGraphRaBitQSplitTestIndex::GenerateBuildParam(
-        metric_type, dim, "memory_io", "", filter_bits, supplement_bits, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
+    auto param_json = FusedSplitBuildConfig(metric_type, dim, filter_bits, supplement_bits, 1);
     param_json["index_param"]["support_duplicate"].SetBool(false);
-    param_json["index_param"]["build_thread_count"].SetInt(1);
 
     auto source =
         HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric_type);
@@ -1269,16 +1217,7 @@ TEST_CASE("HGraph fused RaBitQ split reuses full distances across deferred final
         uint64_t reorder_distance_count = 0;
         for (uint64_t query_index = 0; query_index < query_count; ++query_index) {
             CAPTURE(filter_bits, supplement_bits, metric_type, ef_search, query_index);
-            const auto search_param = fmt::format(
-                R"({{
-                    "hgraph": {{
-                        "ef_search": {},
-                        "rabitq_one_bit_search": true,
-                        "enable_reorder": true,
-                        "parallelism": 1
-                    }}
-                }})",
-                ef_search);
+            const auto search_param = FusedSplitSearchParameters(ef_search, true, 1);
             auto query = get_one_query(source->query_, query_index);
             auto result = index->KnnSearch(query, topk, search_param);
             REQUIRE(result.has_value());
@@ -1319,18 +1258,8 @@ TEST_CASE("HGraph fused RaBitQ split keeps zero-residual nodes without reorder",
     constexpr int64_t topk = 10;
     const uint32_t filter_bits = GENERATE(1U, 2U, 3U, 4U);
 
-    auto param = HGraphRaBitQSplitTestIndex::GenerateBuildParam(
-        "l2", dim, "memory_io", "", filter_bits, 3U, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
+    auto param_json = FusedSplitBuildConfig("l2", dim, filter_bits, 3U, 1);
     param_json["index_param"]["support_duplicate"].SetBool(false);
-    param_json["index_param"]["build_thread_count"].SetInt(1);
 
     std::vector<float> vectors(base_count * static_cast<uint64_t>(dim));
     for (int64_t d = 0; d < dim; ++d) {
@@ -1355,14 +1284,7 @@ TEST_CASE("HGraph fused RaBitQ split keeps zero-residual nodes without reorder",
     REQUIRE(build_result.has_value());
     REQUIRE(build_result.value().empty());
 
-    const auto search_param = R"({
-        "hgraph": {
-            "ef_search": 20,
-            "rabitq_one_bit_search": true,
-            "enable_reorder": false,
-            "parallelism": 1
-        }
-    })";
+    const auto search_param = FusedSplitSearchParameters(20, false, 1);
     auto result = index->KnnSearch(query, topk, search_param);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == topk);
@@ -1387,20 +1309,10 @@ TEST_CASE("HGraph fused RaBitQ split expands a sole representative and its alias
     constexpr int64_t dim = 128;
     constexpr uint64_t base_count = 3;
 
-    auto param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam("l2", dim, "memory_io", "", 2, 6, true);
-    auto param_json = vsag::JsonType::Parse(param);
-    param_json["index_param"]["graph_io_type"].SetString("memory_io");
-    param_json["index_param"]["graph_storage_type"].SetString("flat");
-    param_json["index_param"]["reorder_source"].SetString("base");
-    param_json["index_param"]["rabitq_fused_datacell"].SetBool(true);
-    param_json["index_param"]["rabitq_use_fht"].SetBool(true);
-    param_json["index_param"]["store_raw_vector"].SetBool(false);
-    param_json["index_param"]["use_mci"].SetBool(false);
+    auto param_json = FusedSplitBuildConfig("l2", dim, 2, 6, 1);
     param_json["index_param"]["support_duplicate"].SetBool(true);
     param_json["index_param"]["duplicate_distance_threshold"].SetFloat(1.0F);
-    param_json["index_param"]["build_thread_count"].SetInt(1);
-    param = param_json.Dump();
+    const auto param = param_json.Dump();
 
     std::vector<float> vectors(base_count * dim);
     for (int64_t d = 0; d < dim; ++d) {

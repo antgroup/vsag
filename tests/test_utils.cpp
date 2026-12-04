@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <iostream>
@@ -24,19 +25,19 @@
 using namespace vsag;
 
 TEST_CASE("Test Utils: l2_and_filtering()", "[ft][utils]") {
-    int64_t dim = 4;
-    int64_t nb = 10;
-    float* base = new float[nb * dim];
+    constexpr int64_t dim = 4;
+    constexpr int64_t nb = 10;
+    std::array<float, nb * dim> base{};
     for (int64_t i = 0; i < nb; ++i) {
         for (int64_t d = 0; d < dim; ++d) {
             base[i * dim + d] = i;
         }
     }
 
-    float* query = new float[dim]{5, 5, 5, 5};
-    auto res = l2_and_filtering(dim, nb, base, query, 20.0f);
-    delete[] base;
-    delete[] query;
+    constexpr std::array<float, dim> query{5, 5, 5, 5};
+    constexpr float kSquaredRadius = 20.0F;
+    auto res = l2_and_filtering(dim, nb, base.data(), query.data(), kSquaredRadius);
+    REQUIRE(res != nullptr);
     CHECK(res->Count() == 5);
     CHECK_FALSE(res->Test(0));
     CHECK_FALSE(res->Test(1));
@@ -51,5 +52,7 @@ TEST_CASE("Test Utils: l2_and_filtering()", "[ft][utils]") {
 }
 
 TEST_CASE("Test Version", "[ft][version]") {
-    std::cout << "version: " << vsag::version() << std::endl;
+    const auto version = vsag::version();
+    CHECK_FALSE(version.empty());
+    std::cout << "version: " << version << std::endl;
 }

@@ -24,76 +24,24 @@
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
 
 #include "allocator/memory_record_allocator.h"
+#include "build_and_search.h"
 #include "framework/test_budget_context.h"
 #include "functest.h"
+#include "index/ivf/ivf_test_fixture.h"
 #include "simd/fp32_simd.h"
 #include "storage/serialization_tags.h"
 #include "storage/serialization_template_test.h"
 #include "storage/streaming_serialization_test_utils.h"
 #include "test_index.h"
 #include "vsag/engine.h"
+
 namespace fixtures {
-
-class IVFTestResource {
-public:
-    std::vector<int> dims;
-    std::vector<std::pair<std::string, float>> test_cases;
-    std::vector<std::string> metric_types;
-    std::vector<std::string> train_types;
-    uint64_t base_count;
-};
-using IVFResourcePtr = std::shared_ptr<IVFTestResource>;
-
-class IVFTestIndex : public fixtures::TestIndex {
-public:
-    static std::string
-    GenerateIVFBuildParametersString(const std::string& metric_type,
-                                     int64_t dim,
-                                     const std::string& quantization_str = "sq8",
-                                     int buckets_count = 210,
-                                     const std::string& train_type = "kmeans",
-                                     bool use_residual = false,
-                                     int buckets_per_data = 1,
-                                     bool use_attr_filter = false,
-                                     int thread_count = 1,
-                                     int64_t sample_count = 10000L);
-
-    static IVFResourcePtr
-    GetResource(bool sample = true);
-
-    static std::string
-    GenerateGNOIMIBuildParametersString(const std::string& metric_type,
-                                        int64_t dim,
-                                        const std::string& quantization_str = "sq8",
-                                        int first_order_buckets_count = 15,
-                                        int second_order_buckets_count = 15,
-                                        const std::string& train_type = "kmeans",
-                                        bool use_residual = false,
-                                        int buckets_per_data = 1,
-                                        int thread_count = 1);
-    static void
-    TestGeneral(const IndexPtr& index,
-                const TestDatasetPtr& dataset,
-                const std::string& search_param,
-                float recall);
-
-    static TestDatasetPool pool;
-
-    static fixtures::TempDir dir;
-
-    static const std::string name;
-
-    constexpr static uint64_t base_count = 800;
-
-    static const std::vector<std::pair<std::string, float>> all_test_cases;
-};
-
-using IVFTestIndexPtr = std::shared_ptr<IVFTestIndex>;
 
 TestDatasetPool IVFTestIndex::pool{};
 fixtures::TempDir IVFTestIndex::dir{"ivf_test"};
@@ -448,22 +396,49 @@ ExtractPreciseCodesPayload(const std::string& bytes, const std::string& precise_
     return bytes.substr(block.payload_offset, block.payload_size);
 }
 
+struct IVFPreciseInput {
+    static constexpr int64_t dim = 16;
+    static constexpr uint64_t base_count = 128;
+    static constexpr int bucket_count = 16;
+    static constexpr auto metric = "l2";
+    // One 128-KiB cache page per bucket.
+    static constexpr uint64_t cache_size = bucket_count * 128ULL * 1024;
+
+    static TestDatasetPtr
+    MakeDataset() {
+        return IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
+    }
+
+    static std::string
+    SearchParameters() {
+        return fmt::format(fixtures::search_param_tmp, bucket_count);
+    }
+};
+
 std::string
 GenerateBucketPreciseParameters(const std::string& precise_io_type = "block_memory_io",
                                 const std::string& precise_file_path = "",
                                 int thread_count = 1,
                                 bool enable_read_cache = false) {
-    auto params = nlohmann::json::parse(IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", 16, "sq8,fp32", 16, "random", false, 1, false, thread_count));
+    auto params = nlohmann::json::parse(
+        IVFTestIndex::GenerateIVFBuildParametersString(IVFPreciseInput::metric,
+                                                       IVFPreciseInput::dim,
+                                                       "sq8,fp32",
+                                                       IVFPreciseInput::bucket_count,
+                                                       "random",
+                                                       false,
+                                                       1,
+                                                       false,
+                                                       thread_count));
     params["index_param"]["precise_codes_layout"] = "bucket";
     params["index_param"]["precise_io_type"] = precise_io_type;
     params["index_param"]["precise_file_path"] = precise_file_path;
     if (enable_read_cache) {
         params["index_param"]["precise_enable_read_cache"] = true;
-        // BucketDataCell divides the cache budget across the 16 buckets. Allocate
+        // BucketDataCell divides the cache budget across the buckets. Allocate
         // one 128-KiB cache page per bucket so this case exercises the read-cache
         // path.
-        params["index_param"]["precise_cache_total_size"] = 16 * 128 * 1024;
+        params["index_param"]["precise_cache_total_size"] = IVFPreciseInput::cache_size;
     }
     return params.dump();
 }
@@ -473,8 +448,15 @@ GeneratePreciseParameters(const std::string& precise_codes_layout) {
     if (precise_codes_layout == "bucket") {
         return GenerateBucketPreciseParameters();
     }
-    return IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", 16, "sq8,fp32", 16, "random", false, 1, false, 1);
+    return IVFTestIndex::GenerateIVFBuildParametersString(IVFPreciseInput::metric,
+                                                          IVFPreciseInput::dim,
+                                                          "sq8,fp32",
+                                                          IVFPreciseInput::bucket_count,
+                                                          "random",
+                                                          false,
+                                                          1,
+                                                          false,
+                                                          1);
 }
 
 void
@@ -529,16 +511,20 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex, "IVF GetStatus", "[ft][ivf]
                 vsag::SearchRequest request;
                 request.topk_ = 100;
                 request.params_str_ = fmt::format(fixtures::search_param_tmp, 200);
-                request.query_ = dataset->query_;
-                auto raw_num = dataset->query_->GetNumElements();
-                dataset->query_->NumElements(10);
+                constexpr int64_t sample_count = 10;
+                REQUIRE(dataset->query_->GetNumElements() >= sample_count);
+                // Borrow the first rows without mutating the pooled query descriptor.
+                request.query_ = vsag::Dataset::Make()
+                                     ->NumElements(sample_count)
+                                     ->Dim(dataset->query_->GetDim())
+                                     ->Float32Vectors(dataset->query_->GetFloat32Vectors())
+                                     ->Owner(false);
                 INFO(index->AnalyzeIndexBySearch(request));
                 request.params_str_ = "default";
                 const auto default_analysis =
                     vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
                 REQUIRE(default_analysis["_analysis"]["analysis_type"].GetString() == "search");
-                REQUIRE(default_analysis["_analysis"]["sample_count"].GetInt() == 10);
-                dataset->query_->NumElements(raw_num);
+                REQUIRE(default_analysis["_analysis"]["sample_count"].GetInt() == sample_count);
             }
         }
     }
@@ -624,33 +610,49 @@ IVFTestIndex::TestGeneral(const TestIndex::IndexPtr& index,
     TestCheckIdExist(index, dataset);
 }
 
+TEST_CASE("IVF builds and searches dense configurations", "[ft][ivf][pr][build_search]") {
+    const uint64_t dim = GENERATE(32, 64);
+    fixtures::TestBuildAndSearch(
+        {IVFTestIndex::name,
+         IVFTestIndex::GenerateIVFBuildParametersString("l2", dim, "fp32", 8),
+         R"({"ivf":{"scan_buckets_count":8}})",
+         dim,
+         320,
+         "l2",
+         0.99F});
+}
+
 TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
                              "IVF streaming compatibility",
                              "[ft][serialize][streaming][ivf]") {
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    vsag::Options::Instance().set_block_size_limit(1024 * 1024 * 2);
-
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString("l2", 16, "sq8,fp32", 32, "random");
+    const BlockSizeLimitGuard block_size(2ULL * 1024 * 1024);
+    constexpr int64_t dim = 16;
+    constexpr uint64_t base_count = 200;
+    constexpr int bucket_count = 32;
+    constexpr auto metric = "l2";
+    constexpr float min_recall = 0.70F;
+    const auto param = IVFTestIndex::GenerateIVFBuildParametersString(
+        metric, dim, "sq8,fp32", bucket_count, "random");
     auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(16, 200, "l2");
+    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
 
     std::stringstream stream;
     REQUIRE(index->SerializeStreaming(stream).has_value());
     const auto bytes = stream.str();
-    const auto search_param = fmt::format(search_param_tmp, 32);
+    const auto search_param = fmt::format(search_param_tmp, bucket_count);
 
     SECTION("skips unknown non-critical block") {
         auto mutated = InsertUnknownStreamingBlock(bytes, false);
         auto restored = TestIndex::TestFactory(IVFTestIndex::name, param, true);
         std::stringstream deserialize_stream(mutated);
         REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
-        IVFTestIndex::TestGeneral(restored, dataset, search_param, 0.70F);
+        IVFTestIndex::TestGeneral(restored, dataset, search_param, min_recall);
 
         std::stringstream load_stream(mutated);
         auto loaded = vsag::Index::Load(load_stream, "{}");
         REQUIRE(loaded.has_value());
-        IVFTestIndex::TestGeneral(loaded.value(), dataset, search_param, 0.70F);
+        IVFTestIndex::TestGeneral(loaded.value(), dataset, search_param, min_recall);
     }
 
     SECTION("rejects unknown critical block") {
@@ -672,8 +674,6 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
         std::stringstream load_stream(mutated);
         REQUIRE_FALSE(vsag::Index::Load(load_stream, "{}").has_value());
     }
-
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 TEST_CASE("IVF bucket precise rejects multiple postings per data", "[ft][ivf][reorder][pr]") {
@@ -692,9 +692,6 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
                              "IVF bucket precise mirrors basic postings",
                              "[ft][ivf][reorder][serialize][pr]") {
     BlockSizeLimitGuard block_size_limit_guard(2ULL * 1024 * 1024);
-    constexpr int64_t dim = 16;
-    constexpr int64_t base_count = 128;
-    constexpr int64_t buckets_count = 16;
     const auto precise_io_type = GENERATE("block_memory_io", "buffer_io");
     const bool enable_read_cache = precise_io_type == std::string("buffer_io");
     INFO(fmt::format("precise_io_type: {}", precise_io_type));
@@ -704,24 +701,25 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
         precise_io_type == std::string("buffer_io") ? dir.GenerateRandomFile(false) : std::string();
     const auto params =
         GenerateBucketPreciseParameters(precise_io_type, precise_file_path, 1, enable_read_cache);
-    const auto search_param = fmt::format(search_param_tmp, buckets_count);
-    auto dataset = pool.GetDatasetAndCreate(dim, base_count, "l2");
+    const auto search_param = IVFPreciseInput::SearchParameters();
+    auto dataset = IVFPreciseInput::MakeDataset();
     auto index = TestFactory(name, params, true);
 
-    constexpr int64_t first_batch_count = base_count / 2;
+    constexpr auto base_count = IVFPreciseInput::base_count;
+    constexpr auto first_batch_count = base_count / 2;
     auto first_batch = vsag::Dataset::Make()
                            ->NumElements(first_batch_count)
-                           ->Dim(dim)
+                           ->Dim(IVFPreciseInput::dim)
                            ->Ids(dataset->base_->GetIds())
                            ->Float32Vectors(dataset->base_->GetFloat32Vectors())
                            ->Owner(false);
-    auto second_batch =
-        vsag::Dataset::Make()
-            ->NumElements(base_count - first_batch_count)
-            ->Dim(dim)
-            ->Ids(dataset->base_->GetIds() + first_batch_count)
-            ->Float32Vectors(dataset->base_->GetFloat32Vectors() + first_batch_count * dim)
-            ->Owner(false);
+    auto second_batch = vsag::Dataset::Make()
+                            ->NumElements(base_count - first_batch_count)
+                            ->Dim(IVFPreciseInput::dim)
+                            ->Ids(dataset->base_->GetIds() + first_batch_count)
+                            ->Float32Vectors(dataset->base_->GetFloat32Vectors() +
+                                             first_batch_count * IVFPreciseInput::dim)
+                            ->Owner(false);
     REQUIRE(index->Build(first_batch).has_value());
     REQUIRE(index->Add(second_batch).has_value());
     REQUIRE(index->GetNumElements() == base_count);
@@ -745,12 +743,9 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
                              "IVF bucket precise streaming",
                              "[ft][ivf][reorder][serialize][streaming][pr]") {
     BlockSizeLimitGuard block_size_limit_guard(2ULL * 1024 * 1024);
-    constexpr int64_t dim = 16;
-    constexpr int64_t base_count = 128;
-    constexpr int64_t buckets_count = 16;
     const auto params = GenerateBucketPreciseParameters("block_memory_io", "", 4);
-    const auto search_param = fmt::format(search_param_tmp, buckets_count);
-    auto dataset = pool.GetDatasetAndCreate(dim, base_count, "l2");
+    const auto search_param = IVFPreciseInput::SearchParameters();
+    auto dataset = IVFPreciseInput::MakeDataset();
     auto index = TestFactory(name, params, true);
     TestBuildIndex(index, dataset, true);
     REQUIRE(index->ExportModel().has_value());
@@ -784,20 +779,17 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
                              "IVF precise codes load from an external reader",
                              "[ft][ivf][reorder][serialize][streaming][reader_io][pr]") {
     BlockSizeLimitGuard block_size_limit_guard(2ULL * 1024 * 1024);
-    constexpr int64_t dim = 16;
-    constexpr int64_t base_count = 128;
-    constexpr int64_t buckets_count = 16;
     constexpr int64_t query_id = 3;
     constexpr int64_t batch_count = 8;
-    constexpr uint64_t precise_cache_total_size = 16ULL * 128 * 1024;
+    constexpr uint64_t precise_cache_total_size = IVFPreciseInput::cache_size;
     const auto precise_codes_layout = GENERATE(std::string("flat"), std::string("bucket"));
     const bool enable_read_cache = GENERATE(false, true);
     CAPTURE(precise_codes_layout);
     CAPTURE(enable_read_cache);
 
     const auto params = GeneratePreciseParameters(precise_codes_layout);
-    const auto search_param = fmt::format(search_param_tmp, buckets_count);
-    auto dataset = pool.GetDatasetAndCreate(dim, base_count, "l2");
+    const auto search_param = IVFPreciseInput::SearchParameters();
+    auto dataset = IVFPreciseInput::MakeDataset();
     auto index = TestFactory(name, params, true);
     TestBuildIndex(index, dataset, true);
 
@@ -821,8 +813,8 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
 
     auto query = vsag::Dataset::Make();
     query->NumElements(1)
-        ->Dim(dim)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors() + query_id * dim)
+        ->Dim(IVFPreciseInput::dim)
+        ->Float32Vectors(dataset->base_->GetFloat32Vectors() + query_id * IVFPreciseInput::dim)
         ->Owner(false);
     auto expected_search = index->KnnSearch(query, 1, search_param);
     REQUIRE(expected_search.has_value());
@@ -902,7 +894,7 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
     const auto precise_codes_layout = GENERATE(std::string("flat"), std::string("bucket"));
     CAPTURE(precise_codes_layout);
     const auto params = GeneratePreciseParameters(precise_codes_layout);
-    auto dataset = pool.GetDatasetAndCreate(16, 128, "l2");
+    auto dataset = IVFPreciseInput::MakeDataset();
     auto index = TestFactory(name, params, true);
     TestBuildIndex(index, dataset, true);
 
@@ -1009,8 +1001,12 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
                              "IVF rejects a precise reader without precise codes",
                              "[ft][ivf][reader_io][pr]") {
-    const auto params = GenerateIVFBuildParametersString("l2", 16, "sq8", 16, "random");
-    auto dataset = pool.GetDatasetAndCreate(16, 128, "l2");
+    const auto params = GenerateIVFBuildParametersString(IVFPreciseInput::metric,
+                                                         IVFPreciseInput::dim,
+                                                         "sq8",
+                                                         IVFPreciseInput::bucket_count,
+                                                         "random");
+    auto dataset = IVFPreciseInput::MakeDataset();
     auto index = TestFactory(name, params, true);
     TestBuildIndex(index, dataset, true);
 
@@ -1029,11 +1025,9 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
                              "IVF disk bucket precise",
                              "[ft][ivf][reorder][serialize][streaming][pr]") {
     BlockSizeLimitGuard block_size_limit_guard(2ULL * 1024 * 1024);
-    constexpr int64_t dim = 16;
-    constexpr int64_t base_count = 128;
     const auto precise_file_path = dir.GenerateRandomFile(false);
     const auto params = GenerateBucketPreciseParameters("buffer_io", precise_file_path);
-    auto dataset = pool.GetDatasetAndCreate(dim, base_count, "l2");
+    auto dataset = IVFPreciseInput::MakeDataset();
     auto index = TestFactory(name, params, true);
     TestBuildIndex(index, dataset, true);
 
@@ -1055,12 +1049,12 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
         auto restored = TestFactory(name, restored_params, true);
         std::stringstream deserialize_stream(stream.str());
         REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
-        const auto search_param = fmt::format(search_param_tmp, 16);
+        const auto search_param = IVFPreciseInput::SearchParameters();
         CheckBucketPreciseIndex(restored, dataset, search_param);
         TestBatchCalcDistanceById(restored, dataset, 2e-6F, true);
     }
 
-    const auto search_param = fmt::format(search_param_tmp, 16);
+    const auto search_param = IVFPreciseInput::SearchParameters();
     CheckBucketPreciseIndex(index, dataset, search_param);
     TestBatchCalcDistanceById(index, dataset, 2e-6F, true);
 }
@@ -1069,12 +1063,9 @@ TEST_CASE_PERSISTENT_FIXTURE(IVFTestIndex,
                              "IVF bucket precise merge",
                              "[ft][ivf][reorder][merge][pr]") {
     BlockSizeLimitGuard block_size_limit_guard(2ULL * 1024 * 1024);
-    constexpr int64_t dim = 16;
-    constexpr int64_t base_count = 128;
-    constexpr int64_t buckets_count = 16;
     const auto params = GenerateBucketPreciseParameters();
-    const auto search_param = fmt::format(search_param_tmp, buckets_count);
-    auto dataset = pool.GetDatasetAndCreate(dim, base_count, "l2");
+    const auto search_param = IVFPreciseInput::SearchParameters();
+    auto dataset = IVFPreciseInput::MakeDataset();
     auto model = TestFactory(name, params, true);
     REQUIRE(model->Train(dataset->base_).has_value());
 
@@ -1334,7 +1325,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF ReadCache With Async Backend",
                              "[ft][ivf][cacheio][pr]") {
-    auto dim = 64;
+    constexpr int64_t dim = 64;
+    constexpr uint64_t base_count = 512;
+    constexpr int bucket_count = 32;
     auto precise_file_path = fixtures::IVFTestIndex::dir.GenerateRandomFile(false);
     std::string param = fmt::format(R"(
     {{
@@ -1342,11 +1335,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
         "metric_type": "l2",
         "dim": {},
         "index_param": {{
-            "buckets_count": 32,
+            "buckets_count": {},
             "base_quantization_type": "fp32",
             "partition_strategy_type": "ivf",
             "ivf_train_type": "random",
-            "train_sample_count": 512,
+            "train_sample_count": {},
             "use_reorder": true,
             "precise_quantization_type": "fp32",
             "base_io_type": "memory_io",
@@ -1358,10 +1351,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     }}
     )",
                                     dim,
+                                    bucket_count,
+                                    base_count,
                                     precise_file_path);
 
     auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, 512, "l2");
+    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
     fixtures::TestIndex::TestBuildIndex(index, dataset, true);
 
     auto serialize_result = index->Serialize();
@@ -1370,20 +1365,23 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     auto restored = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
     REQUIRE(restored->Deserialize(serialize_result.value()).has_value());
 
-    auto search_param = fmt::format(fixtures::search_param_tmp, 32);
+    auto search_param = fmt::format(fixtures::search_param_tmp, bucket_count);
     fixtures::IVFTestIndex::TestGeneral(restored, dataset, search_param, 0.90F);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF RabitQ base quantization",
                              "[ft][ivf][rabitq]") {
+    constexpr int64_t dim = 64;
+    constexpr uint64_t base_count = 512;
+    constexpr int bucket_count = 32;
     constexpr const char* params_template = R"(
     {{
         "dtype": "float32",
         "metric_type": "l2",
-        "dim": 64,
+        "dim": {},
         "index_param": {{
-            "buckets_count": 32,
+            "buckets_count": {},
             "base_quantization_type": "rabitq",
             "rabitq_bits_per_dim_base": 8,
             "fast_encode_rabitq": {},
@@ -1392,14 +1390,15 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
             "precise_quantization_type": "fp32",
             "partition_strategy_type": "ivf",
             "ivf_train_type": "random",
-            "train_sample_count": 512
+            "train_sample_count": {}
         }}
     }}
     )";
 
     auto fast_encode = GENERATE(false, true);
     auto use_reorder = GENERATE(false, true);
-    auto params = fmt::format(params_template, fast_encode, use_reorder);
+    auto params =
+        fmt::format(params_template, dim, bucket_count, fast_encode, use_reorder, base_count);
     CAPTURE(fast_encode, use_reorder);
 
     SECTION(use_reorder ? "with fp32 reorder" : "without reorder") {
@@ -1407,46 +1406,91 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
         REQUIRE(index.has_value());
         REQUIRE(index.value()->GetIndexType() == vsag::IndexType::IVF);
 
-        auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(64, 512, "l2");
+        auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
         auto build_result = index.value()->Build(dataset->base_);
         REQUIRE(build_result.has_value());
 
         constexpr int64_t topk = 10;
         auto query = fixtures::get_one_query(dataset->query_, 0);
-        auto search_result =
-            index.value()->KnnSearch(query, topk, R"({"ivf":{"scan_buckets_count":32}})");
+        auto search_result = index.value()->KnnSearch(
+            query, topk, fmt::format(fixtures::search_param_tmp, bucket_count));
         REQUIRE(search_result.has_value());
         REQUIRE(search_result.value()->GetDim() == topk);
         REQUIRE(search_result.value()->GetNumElements() == query->GetNumElements());
     }
 }
 
+namespace {
+
+struct IVFDenseBuildInput {
+    static constexpr int32_t default_bucket_count = 300;
+    const std::string& metric;
+    int64_t dim;
+    const std::string& training;
+    const std::string& quantizer;
+    uint64_t base_count;
+    int32_t bucket_count = default_bucket_count;
+
+    vsag::IndexPtr
+    Create(bool residual = false, int build_threads = 1, int buckets_per_data = 1) const {
+        return fixtures::IVFTestIndex::TestFactory(
+            fixtures::IVFTestIndex::name,
+            BuildParameters(residual, build_threads, buckets_per_data),
+            true);
+    }
+
+    std::string
+    BuildParameters(bool residual = false, int build_threads = 1, int buckets_per_data = 1) const {
+        using namespace fixtures;
+        return IVFTestIndex::GenerateIVFBuildParametersString(metric,
+                                                              dim,
+                                                              quantizer,
+                                                              bucket_count,
+                                                              training,
+                                                              residual,
+                                                              buckets_per_data,
+                                                              false,
+                                                              build_threads);
+    }
+
+    fixtures::TestDatasetPtr
+    MakeDataset() const {
+        return fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
+    }
+
+    int32_t
+    ScanBuckets(int32_t minimum) const {
+        return std::max(minimum, std::min(bucket_count, static_cast<int32_t>(dim / 4)));
+    }
+};
+
+}  // namespace
+
 static void
 TestIVFBuildAndContinueAdd(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    ForEachIVFCase(resource,
-                   resource->test_cases,
-                   [&](const auto& metric_type,
-                       int64_t dim,
-                       const auto& train_type,
-                       const auto& base_quantization_str,
-                       float recall) {
-                       RunWithGeneratedBlockSizeLimit([&] {
-                           const auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                           const auto search_param =
-                               fmt::format(fixtures::search_param_tmp, std::max(250, count));
-                           auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                               metric_type, dim, base_quantization_str, 300, train_type);
-                           auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-                           auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                               dim, resource->base_count, metric_type);
-                           TestIndex::TestContinueAdd(index, dataset, true);
-                           if (index->CheckFeature(vsag::SUPPORT_ADD_AFTER_BUILD)) {
-                               IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
-                               TestIndex::TestExportIDs(index, dataset);
-                           }
-                       });
-                   });
+    ForEachIVFCase(
+        resource,
+        resource->test_cases,
+        [&](const auto& metric_type,
+            int64_t dim,
+            const auto& train_type,
+            const auto& base_quantization_str,
+            float recall) {
+            RunWithGeneratedBlockSizeLimit([&] {
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
+                const auto search_param =
+                    fmt::format(fixtures::search_param_tmp, input.ScanBuckets(250));
+                auto index = input.Create();
+                auto dataset = input.MakeDataset();
+                TestIndex::TestContinueAdd(index, dataset, true);
+                if (index->CheckFeature(vsag::SUPPORT_ADD_AFTER_BUILD)) {
+                    IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
+                    TestIndex::TestExportIDs(index, dataset);
+                }
+            });
+        });
 }
 
 IVF_PR_DAILY_CASE("IVF Build & ContinueAdd Test",
@@ -1464,28 +1508,27 @@ TestIVFBuildWithResidual(const fixtures::IVFResourcePtr& resource) {
         {"pq,fp32", 0.82},
         {"pqfs,fp32", 0.82},
     };
-    ForEachIVFCase(resource,
-                   tmp_test_cases,
-                   [&](const auto& metric_type,
-                       int64_t dim,
-                       const auto& train_type,
-                       const auto& base_quantization_str,
-                       float recall) {
-                       RunWithGeneratedBlockSizeLimit([&] {
-                           const auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                           const auto search_param =
-                               fmt::format(fixtures::search_param_tmp, std::max(250, count));
-                           auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                               metric_type, dim, base_quantization_str, 300, train_type, true);
-                           auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                           auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                               dim, resource->base_count, metric_type);
-                           IVFTestIndex::TestContinueAdd(index, dataset, true);
-                           if (index->CheckFeature(vsag::SUPPORT_ADD_AFTER_BUILD)) {
-                               IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
-                           }
-                       });
-                   });
+    ForEachIVFCase(
+        resource,
+        tmp_test_cases,
+        [&](const auto& metric_type,
+            int64_t dim,
+            const auto& train_type,
+            const auto& base_quantization_str,
+            float recall) {
+            RunWithGeneratedBlockSizeLimit([&] {
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
+                const auto search_param =
+                    fmt::format(fixtures::search_param_tmp, input.ScanBuckets(250));
+                auto index = input.Create(/*residual=*/true);
+                auto dataset = input.MakeDataset();
+                IVFTestIndex::TestContinueAdd(index, dataset, true);
+                if (index->CheckFeature(vsag::SUPPORT_ADD_AFTER_BUILD)) {
+                    IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
+                }
+            });
+        });
 }
 
 IVF_PR_DAILY_CASE("IVF Build with Residual", "[ft][build][ivf]", TestIVFBuildWithResidual)
@@ -1512,17 +1555,15 @@ TestIVFBuild(const fixtures::IVFResourcePtr& resource) {
             const auto& base_quantization_str,
             float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                const auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                    metric_type, dim, base_quantization_str, 300, train_type, false, 1, false, 3);
-                auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                auto dataset =
-                    IVFTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, metric_type);
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
+                auto index = input.Create(/*residual=*/false, /*build_threads=*/3);
+                auto dataset = input.MakeDataset();
                 IVFTestIndex::TestBuildIndex(index, dataset, true);
                 if (index->CheckFeature(vsag::SUPPORT_BUILD)) {
                     for (auto search_thread_count : search_threads_counts) {
                         auto search_param = fmt::format(
-                            search_param_tmp2, std::max(200, count), search_thread_count);
+                            search_param_tmp2, input.ScanBuckets(200), search_thread_count);
                         IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
                     }
                 }
@@ -1536,27 +1577,31 @@ static void
 TestIVFCalcDistanceByIdMissingId(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
     const auto base_count = resource->base_count;
-    ForEachIVFCase(
-        resource,
-        resource->test_cases,
-        [base_count](const auto& metric_type,
-                     auto dim,
-                     const auto& train_type,
-                     const auto& base_quantization_str,
-                     auto recall) {
-            const auto build_param = IVFTestIndex::GenerateIVFBuildParametersString(
-                metric_type, dim, base_quantization_str, 210, train_type);
-            auto index = TestIndex::TestFactory(IVFTestIndex::name, build_param, true);
-            auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric_type);
-            TestIndex::TestBuildIndex(index, dataset, true);
+    ForEachIVFCase(resource,
+                   resource->test_cases,
+                   [base_count](const auto& metric_type,
+                                auto dim,
+                                const auto& train_type,
+                                const auto& base_quantization_str,
+                                auto recall) {
+                       const IVFDenseBuildInput input{metric_type,
+                                                      dim,
+                                                      train_type,
+                                                      base_quantization_str,
+                                                      base_count,
+                                                      /*bucket_count=*/210};
+                       auto index = input.Create();
+                       auto dataset = input.MakeDataset();
+                       TestIndex::TestBuildIndex(index, dataset, true);
 
-            auto query = get_one_query(dataset->query_, 0);
-            const auto missing_id = fixtures::get_missing_id(dataset->base_);
-            auto distance = index->CalcDistanceById(query->GetFloat32Vectors(), missing_id);
+                       auto query = get_one_query(dataset->query_, 0);
+                       const auto missing_id = fixtures::get_missing_id(dataset->base_);
+                       auto distance =
+                           index->CalcDistanceById(query->GetFloat32Vectors(), missing_id);
 
-            REQUIRE_FALSE(distance.has_value());
-            REQUIRE(distance.error().type == vsag::ErrorType::INVALID_ARGUMENT);
-        });
+                       REQUIRE_FALSE(distance.has_value());
+                       REQUIRE(distance.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+                   });
 }
 IVF_PR_DAILY_CASE("IVF CalcDistanceById missing id fails",
                   "[ft][distance][ivf]",
@@ -1565,7 +1610,6 @@ IVF_PR_DAILY_CASE("IVF CalcDistanceById missing id fails",
 static void
 TestIVFSearchOvertime(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
     constexpr static const char* search_param_tmp2 = R"(
         {{
@@ -1581,13 +1625,14 @@ TestIVFSearchOvertime(const fixtures::IVFResourcePtr& resource) {
         for (auto dim : resource->dims) {
             for (auto train_type : resource->train_types) {
                 for (auto [base_quantization_str, recall] : resource->test_cases) {
-                    auto count = std::min(300, static_cast<int32_t>(dim / 4));
+                    const IVFDenseBuildInput input{
+                        metric_type, dim, train_type, base_quantization_str, resource->base_count};
                     if (train_type == "kmeans") {
                         recall *= 0.8F;  // Kmeans may not achieve high recall in random datasets
                     }
                     auto search_thread_count = GENERATE(1, 3);
                     auto search_param =
-                        fmt::format(search_param_tmp2, std::max(200, count), search_thread_count);
+                        fmt::format(search_param_tmp2, input.ScanBuckets(200), search_thread_count);
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
                                     "train_type: {}, recall: {}",
@@ -1596,23 +1641,11 @@ TestIVFSearchOvertime(const fixtures::IVFResourcePtr& resource) {
                                     base_quantization_str,
                                     train_type,
                                     recall));
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param =
-                        IVFTestIndex::GenerateIVFBuildParametersString(metric_type,
-                                                                       dim,
-                                                                       base_quantization_str,
-                                                                       300,
-                                                                       train_type,
-                                                                       false,
-                                                                       1,
-                                                                       false,
-                                                                       3);
-                    auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    const BlockSizeLimitGuard block_size(size);
+                    auto index = input.Create(/*residual=*/false, /*build_threads=*/3);
+                    auto dataset = input.MakeDataset();
                     IVFTestIndex::TestBuildIndex(index, dataset, true);
                     IVFTestIndex::TestSearchOvertime(index, dataset, search_param);
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -1624,7 +1657,6 @@ IVF_PR_DAILY_CASE("IVF Search Overtime", "[ft][search][ivf]", TestIVFSearchOvert
 static void
 TestIVFSearchDisableReorder(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
     constexpr static const char* search_param_tmp_disable_reorder = R"(
         {{
@@ -1637,10 +1669,11 @@ TestIVFSearchDisableReorder(const fixtures::IVFResourcePtr& resource) {
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
             for (auto train_type : resource->train_types) {
-                auto base_quantization_str = "sq4_uniform,fp32";
+                const std::string base_quantization_str = "sq4_uniform,fp32";
                 float recall_with_reorder = 0.89F;
                 float recall_without_reorder = 0.55F;
-                auto count = std::min(300, static_cast<int32_t>(dim / 4));
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
                 if (train_type == "kmeans") {
                     recall_with_reorder *= 0.8F;
                     recall_without_reorder *= 0.8F;
@@ -1655,33 +1688,21 @@ TestIVFSearchDisableReorder(const fixtures::IVFResourcePtr& resource) {
                                 train_type,
                                 recall_with_reorder,
                                 recall_without_reorder));
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                    metric_type, dim, base_quantization_str, 300, train_type, false, 1, false, 3);
-                auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                auto dataset =
-                    IVFTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, metric_type);
+                const BlockSizeLimitGuard block_size(size);
+                auto index = input.Create(/*residual=*/false, /*build_threads=*/3);
+                auto dataset = input.MakeDataset();
                 IVFTestIndex::TestBuildIndex(index, dataset, true);
-                auto recall_result_with_reorder = TestIndex::TestKnnSearch(
-                    index,
-                    dataset,
-                    fmt::format(search_param_tmp_disable_reorder, std::max(200, count), true),
-                    recall_with_reorder,
-                    true);
-                auto recall_result_without_reorder = TestIndex::TestKnnSearch(
-                    index,
-                    dataset,
-                    fmt::format(search_param_tmp_disable_reorder, std::max(200, count), false),
-                    recall_without_reorder,
-                    true);
                 auto search_param_with_reorder =
-                    fmt::format(search_param_tmp_disable_reorder, std::max(200, count), true);
+                    fmt::format(search_param_tmp_disable_reorder, input.ScanBuckets(200), true);
                 auto search_param_without_reorder =
-                    fmt::format(search_param_tmp_disable_reorder, std::max(200, count), false);
+                    fmt::format(search_param_tmp_disable_reorder, input.ScanBuckets(200), false);
+                auto recall_result_with_reorder = TestIndex::TestKnnSearch(
+                    index, dataset, search_param_with_reorder, recall_with_reorder, true);
+                auto recall_result_without_reorder = TestIndex::TestKnnSearch(
+                    index, dataset, search_param_without_reorder, recall_without_reorder, true);
                 REQUIRE(recall_result_with_reorder > recall_result_without_reorder);
                 RequireRangeSearchDisableReorderChangesResult(
                     index, dataset, search_param_with_reorder, search_param_without_reorder);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
             }
         }
     }
@@ -1692,7 +1713,6 @@ IVF_PR_DAILY_CASE("IVF Search Disable Reorder", "[ft][search][ivf]", TestIVFSear
 static void
 TestIVFBuildWithLargeK(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
     std::vector<std::pair<std::string, float>> tmp_test_cases = {
         {"fp32", 0.75},
@@ -1704,6 +1724,12 @@ TestIVFBuildWithLargeK(const fixtures::IVFResourcePtr& resource) {
                     if (train_type == "kmeans") {
                         recall *= 0.8F;  // Kmeans may not achieve high recall in random datasets
                     }
+                    const IVFDenseBuildInput input{metric_type,
+                                                   dim,
+                                                   train_type,
+                                                   base_quantization_str,
+                                                   /*base_count=*/3000,
+                                                   /*bucket_count=*/1000};
                     auto search_param = fmt::format(fixtures::search_param_tmp, 400);
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
@@ -1714,16 +1740,13 @@ TestIVFBuildWithLargeK(const fixtures::IVFResourcePtr& resource) {
                                     train_type,
                                     recall));
 
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                        metric_type, dim, base_quantization_str, 1000, train_type);
-                    auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, 3000, metric_type);
+                    const BlockSizeLimitGuard block_size(size);
+                    auto index = input.Create();
+                    auto dataset = input.MakeDataset();
                     IVFTestIndex::TestBuildIndex(index, dataset, true);
                     if (index->CheckFeature(vsag::SUPPORT_BUILD)) {
                         IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
                     }
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -1735,26 +1758,25 @@ IVF_PR_DAILY_CASE("IVF Build With Large K", "[ft][build][ivf]", TestIVFBuildWith
 static void
 TestIVFMarkRemove(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    ForEachIVFCase(resource,
-                   resource->test_cases,
-                   [&](const auto& metric_type,
-                       int64_t dim,
-                       const auto& train_type,
-                       const auto& base_quantization_str,
-                       float recall) {
-                       RunWithGeneratedBlockSizeLimit([&] {
-                           const auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                           const auto search_param =
-                               fmt::format(fixtures::search_param_tmp, std::max(250, count));
-                           auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                               metric_type, dim, base_quantization_str, 300, train_type);
-                           auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-                           auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                               dim, resource->base_count, metric_type);
-                           TestIndex::TestMarkRemoveIndex(index, dataset, search_param, true);
-                           IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
-                       });
-                   });
+    ForEachIVFCase(
+        resource,
+        resource->test_cases,
+        [&](const auto& metric_type,
+            int64_t dim,
+            const auto& train_type,
+            const auto& base_quantization_str,
+            float recall) {
+            RunWithGeneratedBlockSizeLimit([&] {
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
+                const auto search_param =
+                    fmt::format(fixtures::search_param_tmp, input.ScanBuckets(250));
+                auto index = input.Create();
+                auto dataset = input.MakeDataset();
+                TestIndex::TestMarkRemoveIndex(index, dataset, search_param, true);
+                IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
+            });
+        });
 }
 
 IVF_PR_DAILY_CASE("IVF Mark Remove", "[ft][remove][ivf]", TestIVFMarkRemove)
@@ -1762,9 +1784,8 @@ IVF_PR_DAILY_CASE("IVF Mark Remove", "[ft][remove][ivf]", TestIVFMarkRemove)
 static void
 TestIVFWithAttr(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
-    bool use_attribute_filter = true;
+    constexpr bool use_attribute_filter = true;
     std::vector<std::pair<std::string, float>> tmp_test_cases = {
         {"fp32", 0.75},
     };
@@ -1779,9 +1800,10 @@ TestIVFWithAttr(const fixtures::IVFResourcePtr& resource) {
                     if (base_quantization_str == "fp16") {
                         recall *= (1 - dim / 8192.0F);
                     }
-                    auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                    auto search_param =
-                        fmt::format(fixtures::search_param_tmp, std::max(200, count));
+                    const IVFDenseBuildInput input{
+                        metric_type, dim, train_type, base_quantization_str, resource->base_count};
+                    const auto search_param =
+                        fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
                                     "train_type: {}, recall: {}",
@@ -1790,20 +1812,19 @@ TestIVFWithAttr(const fixtures::IVFResourcePtr& resource) {
                                     base_quantization_str,
                                     train_type,
                                     recall));
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param =
-                        IVFTestIndex::GenerateIVFBuildParametersString(metric_type,
-                                                                       dim,
-                                                                       base_quantization_str,
-                                                                       300,
-                                                                       train_type,
-                                                                       false,
-                                                                       1,
+                    const BlockSizeLimitGuard block_size(size);
+                    const auto param =
+                        IVFTestIndex::GenerateIVFBuildParametersString(input.metric,
+                                                                       input.dim,
+                                                                       input.quantizer,
+                                                                       input.bucket_count,
+                                                                       input.training,
+                                                                       /*use_residual=*/false,
+                                                                       /*buckets_per_data=*/1,
                                                                        use_attribute_filter,
                                                                        thread_count);
                     auto index1 = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    auto dataset = input.MakeDataset();
                     if (not index1->CheckFeature(vsag::SUPPORT_BUILD)) {
                         continue;
                     }
@@ -1816,7 +1837,6 @@ TestIVFWithAttr(const fixtures::IVFResourcePtr& resource) {
                     REQUIRE_NOTHROW(test_serializion_file(*index1, *index, "serialize"));
 
                     IVFTestIndex::TestWithAttr(index, dataset, search_param);
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -1828,7 +1848,6 @@ IVF_PR_DAILY_CASE("IVF Build With Attribute", "[ft][filter_search][ivf][build]",
 static void
 TestIVFExportModel(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
@@ -1837,9 +1856,10 @@ TestIVFExportModel(const fixtures::IVFResourcePtr& resource) {
                     if (train_type == "kmeans") {
                         recall *= 0.8F;  // Kmeans may not achieve high recall in random datasets
                     }
-                    auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                    auto search_param =
-                        fmt::format(fixtures::search_param_tmp, std::max(200, count));
+                    const IVFDenseBuildInput input{
+                        metric_type, dim, train_type, base_quantization_str, resource->base_count};
+                    const auto search_param =
+                        fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
                                     "train_type: {}, recall: {}",
@@ -1848,18 +1868,13 @@ TestIVFExportModel(const fixtures::IVFResourcePtr& resource) {
                                     base_quantization_str,
                                     train_type,
                                     recall));
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                        metric_type, dim, base_quantization_str, 300, train_type);
-                    auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                    auto index2 = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    const BlockSizeLimitGuard block_size(size);
+                    auto index = input.Create();
+                    auto index2 = input.Create();
+                    auto dataset = input.MakeDataset();
 
                     IVFTestIndex::TestBuildIndex(index, dataset, true);
                     IVFTestIndex::TestExportModel(index, index2, dataset, search_param);
-
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -1881,28 +1896,27 @@ TEST_CASE("(Daily) IVF IVF Export Model", "[ft][export][ivf][daily]") {
 static void
 TestIVFAdd(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    ForEachIVFCase(resource,
-                   resource->test_cases,
-                   [&](const auto& metric_type,
-                       int64_t dim,
-                       const auto& train_type,
-                       const auto& base_quantization_str,
-                       float recall) {
-                       RunWithGeneratedBlockSizeLimit([&] {
-                           const auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                           const auto search_param =
-                               fmt::format(fixtures::search_param_tmp, std::max(200, count));
-                           auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                               metric_type, dim, base_quantization_str, 300, train_type);
-                           auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                           auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                               dim, resource->base_count, metric_type);
-                           IVFTestIndex::TestAddIndex(index, dataset, true);
-                           if (index->CheckFeature(vsag::SUPPORT_ADD_FROM_EMPTY)) {
-                               IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
-                           }
-                       });
-                   });
+    ForEachIVFCase(
+        resource,
+        resource->test_cases,
+        [&](const auto& metric_type,
+            int64_t dim,
+            const auto& train_type,
+            const auto& base_quantization_str,
+            float recall) {
+            RunWithGeneratedBlockSizeLimit([&] {
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
+                const auto search_param =
+                    fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
+                auto index = input.Create();
+                auto dataset = input.MakeDataset();
+                IVFTestIndex::TestAddIndex(index, dataset, true);
+                if (index->CheckFeature(vsag::SUPPORT_ADD_FROM_EMPTY)) {
+                    IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
+                }
+            });
+        });
 }
 
 IVF_PR_DAILY_CASE("IVF Add", "[ft][build][ivf]", TestIVFAdd)
@@ -1919,14 +1933,12 @@ TestIVFMerge(const fixtures::IVFResourcePtr& resource) {
             const auto& base_quantization_str,
             float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                const auto count = std::min(300, static_cast<int32_t>(dim / 4));
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
                 const auto search_param =
-                    fmt::format(fixtures::search_param_tmp, std::max(200, count));
-                auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                    metric_type, dim, base_quantization_str, 300, train_type);
-                auto model = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                auto dataset =
-                    IVFTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, metric_type);
+                    fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
+                auto model = input.Create();
+                auto dataset = input.MakeDataset();
                 auto ret = model->Train(dataset->base_);
                 REQUIRE(ret.has_value() == true);
                 auto merge_index =
@@ -1952,14 +1964,13 @@ TestIVFMergeMultiBucketsPerData(const fixtures::IVFResourcePtr& resource) {
             const auto& base_quantization_str,
             float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                const auto count = std::min(300, static_cast<int32_t>(dim / 4));
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
                 const auto search_param =
-                    fmt::format(fixtures::search_param_tmp, std::max(200, count));
-                auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                    metric_type, dim, base_quantization_str, 300, train_type, false, 2);
-                auto model = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                auto dataset =
-                    IVFTestIndex::pool.GetDatasetAndCreate(dim, resource->base_count, metric_type);
+                    fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
+                auto model =
+                    input.Create(/*residual=*/false, /*build_threads=*/1, /*buckets_per_data=*/2);
+                auto dataset = input.MakeDataset();
                 auto ret = model->Train(dataset->base_);
                 REQUIRE(ret.has_value());
                 auto merge_index =
@@ -1978,32 +1989,31 @@ IVF_PR_DAILY_CASE("IVF Merge Multi Buckets Per Data",
 static void
 TestIVFConcurrentAdd(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    ForEachIVFCase(resource,
-                   resource->test_cases,
-                   AdjustIVFRecall,
-                   [&](const auto& metric_type,
-                       int64_t dim,
-                       const auto& train_type,
-                       const auto& base_quantization_str,
-                       float recall) {
-                       if (base_quantization_str == "pqfs,fp16") {
-                           return;
-                       }
-                       RunWithGeneratedBlockSizeLimit([&] {
-                           const auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                           const auto search_param =
-                               fmt::format(fixtures::search_param_tmp, std::max(200, count));
-                           auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                               metric_type, dim, base_quantization_str, 300, train_type);
-                           auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                           auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                               dim, resource->base_count, metric_type);
-                           IVFTestIndex::TestConcurrentAdd(index, dataset, true);
-                           if (index->CheckFeature(vsag::SUPPORT_ADD_CONCURRENT)) {
-                               IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
-                           }
-                       });
-                   });
+    ForEachIVFCase(
+        resource,
+        resource->test_cases,
+        AdjustIVFRecall,
+        [&](const auto& metric_type,
+            int64_t dim,
+            const auto& train_type,
+            const auto& base_quantization_str,
+            float recall) {
+            if (base_quantization_str == "pqfs,fp16") {
+                return;
+            }
+            RunWithGeneratedBlockSizeLimit([&] {
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
+                const auto search_param =
+                    fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
+                auto index = input.Create();
+                auto dataset = input.MakeDataset();
+                IVFTestIndex::TestConcurrentAdd(index, dataset, true);
+                if (index->CheckFeature(vsag::SUPPORT_ADD_CONCURRENT)) {
+                    IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
+                }
+            });
+        });
 }
 
 IVF_PR_DAILY_CASE("IVF Concurrent Add", "[ft][build][concurrent][ivf]", TestIVFConcurrentAdd)
@@ -2028,41 +2038,39 @@ TestIVFSerialize(const fixtures::IVFResourcePtr& resource) {
             const auto& base_quantization_str,
             float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
-                const auto count = std::min(300, static_cast<int32_t>(dim / 4));
+                const IVFDenseBuildInput input{
+                    metric_type, dim, train_type, base_quantization_str, resource->base_count};
                 const auto search_param =
-                    fmt::format(fixtures::search_param_tmp, std::max(200, count));
-                auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                    metric_type, dim, base_quantization_str, 300, train_type);
-                auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
+                    fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
+                auto index = input.Create();
 
                 if (index->CheckFeature(vsag::SUPPORT_BUILD)) {
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    auto dataset = input.MakeDataset();
                     IVFTestIndex::TestBuildIndex(index, dataset, true);
                     if (index->CheckFeature(vsag::SUPPORT_SERIALIZE_FILE) and
                         index->CheckFeature(vsag::SUPPORT_DESERIALIZE_FILE)) {
-                        auto index2 = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
+                        auto index2 = input.Create();
                         IVFTestIndex::TestSerializeFile(index, index2, dataset, search_param, true);
                     }
                     if (index->CheckFeature(vsag::SUPPORT_SERIALIZE_BINARY_SET) and
                         index->CheckFeature(vsag::SUPPORT_DESERIALIZE_BINARY_SET)) {
-                        auto index2 = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
+                        auto index2 = input.Create();
                         IVFTestIndex::TestSerializeBinarySet(
                             index, index2, dataset, search_param, true);
                     }
                     if (index->CheckFeature(vsag::SUPPORT_SERIALIZE_FILE) and
                         index->CheckFeature(vsag::SUPPORT_DESERIALIZE_READER_SET)) {
-                        auto index2 = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
+                        auto index2 = input.Create();
                         IVFTestIndex::TestSerializeReaderSet(
                             index, index2, dataset, search_param, IVFTestIndex::name, true);
                     }
                     if (index->CheckFeature(vsag::SUPPORT_SERIALIZE_WRITE_FUNC)) {
-                        auto index2 = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
+                        auto index2 = input.Create();
                         IVFTestIndex::TestSerializeWriteFunc(
                             index, index2, dataset, search_param, true);
                     }
                     {
-                        auto index2 = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
+                        auto index2 = input.Create();
                         std::stringstream stream;
                         REQUIRE(index->SerializeStreaming(stream).has_value());
                         const auto bytes = stream.str();
@@ -2095,9 +2103,10 @@ TestIVFClone(const fixtures::IVFResourcePtr& resource) {
                     if (train_type == "kmeans") {
                         recall *= 0.8F;  // Kmeans may not achieve high recall in random datasets
                     }
-                    auto count = std::min(300, static_cast<int32_t>(dim / 4));
+                    const IVFDenseBuildInput input{
+                        metric_type, dim, train_type, base_quantization_str, resource->base_count};
                     auto search_param =
-                        fmt::format(fixtures::search_param_tmp, std::max(200, count));
+                        fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
                                     "train_type: {}, recall: {}",
@@ -2107,12 +2116,9 @@ TestIVFClone(const fixtures::IVFResourcePtr& resource) {
                                     train_type,
                                     recall));
                     vsag::Options::Instance().set_block_size_limit(size);
-                    auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                        metric_type, dim, base_quantization_str, 300, train_type);
-                    auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
+                    auto index = input.Create();
 
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    auto dataset = input.MakeDataset();
                     IVFTestIndex::TestBuildIndex(index, dataset, true);
                     IVFTestIndex::TestClone(index, dataset, search_param);
                     vsag::Options::Instance().set_block_size_limit(origin_size);
@@ -2127,45 +2133,94 @@ IVF_PR_DAILY_CASE("IVF Clone", "[ft][clone][ivf]", TestIVFClone)
 static void
 TestIVFRandomAllocator(const fixtures::IVFResourcePtr& resource) {
     constexpr uint32_t allocator_seed = 1544291908U;
-    auto allocator = std::make_shared<fixtures::RandomAllocator>(allocator_seed);
-    INFO(fmt::format("allocator_seed: {}", allocator_seed));
-    using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    constexpr auto size = 1024 * 1024 * 2;
-    for (auto metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            for (auto train_type : resource->train_types) {
-                for (auto [base_quantization_str, recall] : resource->test_cases) {
-                    if (train_type == "kmeans") {
-                        recall *= 0.8F;  // Kmeans may not achieve high recall in random datasets
-                    }
-                    auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                    auto search_param =
-                        fmt::format(fixtures::search_param_tmp, std::max(200, count));
-                    INFO(
-                        fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
-                                    "train_type: {}, recall: {}",
-                                    metric_type,
-                                    dim,
-                                    base_quantization_str,
-                                    train_type,
-                                    recall));
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                        metric_type, dim, base_quantization_str, 1);
-                    auto index =
-                        vsag::Factory::CreateIndex(IVFTestIndex::name, param, allocator.get());
-                    if (not index.has_value()) {
+    constexpr int bucket_count = 1;
+    constexpr uint64_t block_size_bytes = 2ULL * 1024 * 1024;
+    fixtures::RandomAllocator allocator(allocator_seed);
+    CAPTURE(allocator_seed);
+    for (const auto& metric : resource->metric_types) {
+        for (const auto dim : resource->dims) {
+            // Keep one attempt per original matrix lane; this case uses the default trainer.
+            for (const auto& training_lane : resource->train_types) {
+                for (const auto& [quantizer, recall] : resource->test_cases) {
+                    CAPTURE(metric, dim, training_lane, quantizer);
+                    const fixtures::BlockSizeLimitGuard block_size(block_size_bytes);
+                    const auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+                        metric, dim, quantizer, bucket_count);
+                    auto created = vsag::Factory::CreateIndex(
+                        fixtures::IVFTestIndex::name, params, &allocator);
+                    if (not created.has_value()) {
+                        REQUIRE(created.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
                         continue;
                     }
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
-                    IVFTestIndex::TestContinueAddIgnoreRequire(index.value(), dataset);
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
+                    const auto& index = created.value();
+                    const auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(
+                        dim, resource->base_count, metric);
+                    const auto& base = dataset->base_;
+                    const auto rows = [&](int64_t first, int64_t count) {
+                        return vsag::Dataset::Make()
+                            ->Dim(dim)
+                            ->NumElements(count)
+                            ->Ids(base->GetIds() + first)
+                            ->Paths(base->GetPaths() + first)
+                            ->Float32Vectors(base->GetFloat32Vectors() + first * dim)
+                            ->Owner(false);
+                    };
+                    const auto count = base->GetNumElements();
+                    const auto halfway = count / 2;
+                    const auto built = index->Build(rows(0, halfway));
+                    if (not built.has_value()) {
+                        REQUIRE(built.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
+                        continue;
+                    }
+                    REQUIRE(index->GetNumElements() == halfway);
+                    for (int64_t row = halfway; row < count; ++row) {
+                        const auto added = index->Add(rows(row, 1));
+                        if (not added.has_value()) {
+                            REQUIRE(added.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
+                            break;
+                        }
+                        REQUIRE(added.value().empty());
+                        REQUIRE(index->GetNumElements() == row + 1);
+                    }
                 }
             }
         }
     }
+
+    // The seeded fault run may never reach Add. Exercise it with a recording
+    // allocator that does not inject failures, independently of that sequence.
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 64;
+    constexpr int64_t halfway = count / 2;
+    constexpr auto metric = "l2";
+    const fixtures::BlockSizeLimitGuard block_size(block_size_bytes);
+    fixtures::MemoryRecordAllocator recording;
+    const auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, count, metric);
+    const auto& base = dataset->base_;
+    const auto rows = [&](int64_t first, int64_t size) {
+        return vsag::Dataset::Make()
+            ->Dim(dim)
+            ->NumElements(size)
+            ->Ids(base->GetIds() + first)
+            ->Paths(base->GetPaths() + first)
+            ->Float32Vectors(base->GetFloat32Vectors() + first * dim)
+            ->Owner(false);
+    };
+    {
+        const auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+            metric, dim, "fp32", bucket_count);
+        auto control = vsag::Factory::CreateIndex(fixtures::IVFTestIndex::name, params, &recording);
+        REQUIRE(control.has_value());
+        REQUIRE(control.value()->Build(rows(0, halfway)).has_value());
+        REQUIRE(control.value()->GetNumElements() == halfway);
+        const auto added = control.value()->Add(rows(halfway, count - halfway));
+        REQUIRE(added.has_value());
+        REQUIRE(added.value().empty());
+        REQUIRE(control.value()->GetNumElements() == count);
+        REQUIRE(control.value()->CheckIdExist(base->GetIds()[count - 1]));
+        REQUIRE(recording.GetCurrentMemory() > 0);
+    }
+    REQUIRE(recording.GetCurrentMemory() == 0);
 }
 
 IVF_PR_DAILY_CASE("IVF Build & ContinueAdd Test With Random Allocator",
@@ -2175,9 +2230,8 @@ IVF_PR_DAILY_CASE("IVF Build & ContinueAdd Test With Random Allocator",
 static void
 TestIVFEstimateMemoryAndGetMemoryUsage(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
-    uint64_t estimate_count = 1000;
+    constexpr uint64_t estimate_count = 1000;
 
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
@@ -2186,9 +2240,6 @@ TestIVFEstimateMemoryAndGetMemoryUsage(const fixtures::IVFResourcePtr& resource)
                     if (train_type == "kmeans") {
                         recall *= 0.8F;  // Kmeans may not achieve high recall in random datasets
                     }
-                    auto count = std::min(300, static_cast<int32_t>(dim / 4));
-                    auto search_param =
-                        fmt::format(fixtures::search_param_tmp, std::max(200, count));
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
                                     "train_type: {}, recall: {}",
@@ -2197,14 +2248,13 @@ TestIVFEstimateMemoryAndGetMemoryUsage(const fixtures::IVFResourcePtr& resource)
                                     base_quantization_str,
                                     train_type,
                                     recall));
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                        metric_type, dim, base_quantization_str, 300, train_type);
-                    auto dataset =
-                        IVFTestIndex::pool.GetDatasetAndCreate(dim, estimate_count, metric_type);
+                    const BlockSizeLimitGuard block_size(size);
+                    const IVFDenseBuildInput input{
+                        metric_type, dim, train_type, base_quantization_str, estimate_count};
+                    const auto param = input.BuildParameters();
+                    auto dataset = input.MakeDataset();
                     IVFTestIndex::TestEstimateMemory(IVFTestIndex::name, param, dataset);
                     IVFTestIndex::TestGetMemoryUsage(IVFTestIndex::name, param, dataset);
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -2226,7 +2276,6 @@ TEST_CASE("(Daily) IVF Estimate Memory", "[ft][memory][ivf][daily]") {
 static void
 TestIVFBuildMultiBucketsPerData(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
@@ -2238,9 +2287,10 @@ TestIVFBuildMultiBucketsPerData(const fixtures::IVFResourcePtr& resource) {
                     if (base_quantization_str == "fp16") {
                         recall *= (1 - dim / 8192.0F);
                     }
-                    auto count = std::min(300, static_cast<int32_t>(dim / 4));
+                    const IVFDenseBuildInput input{
+                        metric_type, dim, train_type, base_quantization_str, resource->base_count};
                     auto search_param =
-                        fmt::format(fixtures::search_param_tmp, std::max(200, count));
+                        fmt::format(fixtures::search_param_tmp, input.ScanBuckets(200));
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
                                     "train_type: {}, recall: {}",
@@ -2249,17 +2299,14 @@ TestIVFBuildMultiBucketsPerData(const fixtures::IVFResourcePtr& resource) {
                                     base_quantization_str,
                                     train_type,
                                     recall));
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param = IVFTestIndex::GenerateIVFBuildParametersString(
-                        metric_type, dim, base_quantization_str, 300, train_type, false, 2);
-                    auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    const BlockSizeLimitGuard block_size(size);
+                    auto index = input.Create(
+                        /*residual=*/false, /*build_threads=*/1, /*buckets_per_data=*/2);
+                    auto dataset = input.MakeDataset();
                     IVFTestIndex::TestBuildIndex(index, dataset, true);
                     if (index->CheckFeature(vsag::SUPPORT_BUILD)) {
                         IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
                     }
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -2273,7 +2320,6 @@ IVF_PR_DAILY_CASE("IVF Build Multi Buckets Per Data",
 static void
 TestIVFGNOIMIBuild(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
@@ -2282,9 +2328,15 @@ TestIVFGNOIMIBuild(const fixtures::IVFResourcePtr& resource) {
                     if (base_quantization_str == "fp16") {
                         recall *= (1 - dim / 8192.0F);
                     }
-                    auto count = std::min(400, static_cast<int32_t>(dim / 4));
+                    constexpr int partition_count = 20;
+                    const IVFDenseBuildInput input{metric_type,
+                                                   dim,
+                                                   train_type,
+                                                   base_quantization_str,
+                                                   resource->base_count,
+                                                   partition_count * partition_count};
                     auto search_param =
-                        fmt::format(fixtures::search_param_tmp, std::max(350, count));
+                        fmt::format(fixtures::search_param_tmp, input.ScanBuckets(350));
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
                                     "train_type: {}, recall: {}",
@@ -2293,17 +2345,22 @@ TestIVFGNOIMIBuild(const fixtures::IVFResourcePtr& resource) {
                                     base_quantization_str,
                                     train_type,
                                     recall));
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param = IVFTestIndex::GenerateGNOIMIBuildParametersString(
-                        metric_type, dim, base_quantization_str, 20, 20, train_type, false, 1);
+                    const BlockSizeLimitGuard block_size(size);
+                    auto param =
+                        IVFTestIndex::GenerateGNOIMIBuildParametersString(metric_type,
+                                                                          dim,
+                                                                          base_quantization_str,
+                                                                          partition_count,
+                                                                          partition_count,
+                                                                          train_type,
+                                                                          false,
+                                                                          1);
                     auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    auto dataset = input.MakeDataset();
                     IVFTestIndex::TestBuildIndex(index, dataset, true);
                     if (index->CheckFeature(vsag::SUPPORT_BUILD)) {
                         IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
                     }
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -2315,7 +2372,6 @@ IVF_PR_DAILY_CASE("IVF GNO-IMI Build", "[ft][build][ivf]", TestIVFGNOIMIBuild)
 static void
 TestIVFGNOIMIBuildWithResidual(const fixtures::IVFResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     constexpr auto size = 1024 * 1024 * 2;
 
     for (auto metric_type : resource->metric_types) {
@@ -2332,9 +2388,15 @@ TestIVFGNOIMIBuildWithResidual(const fixtures::IVFResourcePtr& resource) {
                         continue;  // sq8_uniform reduce recall when using residual in
                                    // GNO-IMI
                     }
-                    auto count = std::min(400, static_cast<int32_t>(dim / 4));
+                    constexpr int partition_count = 20;
+                    const IVFDenseBuildInput input{metric_type,
+                                                   dim,
+                                                   train_type,
+                                                   base_quantization_str,
+                                                   resource->base_count,
+                                                   partition_count * partition_count};
                     auto search_param =
-                        fmt::format(fixtures::search_param_tmp, std::max(400, count));
+                        fmt::format(fixtures::search_param_tmp, input.ScanBuckets(400));
                     INFO(
                         fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, "
                                     "train_type: {}, recall: {}",
@@ -2343,17 +2405,22 @@ TestIVFGNOIMIBuildWithResidual(const fixtures::IVFResourcePtr& resource) {
                                     base_quantization_str,
                                     train_type,
                                     recall));
-                    vsag::Options::Instance().set_block_size_limit(size);
-                    auto param = IVFTestIndex::GenerateGNOIMIBuildParametersString(
-                        metric_type, dim, base_quantization_str, 20, 20, train_type, true, 1);
+                    const BlockSizeLimitGuard block_size(size);
+                    auto param =
+                        IVFTestIndex::GenerateGNOIMIBuildParametersString(metric_type,
+                                                                          dim,
+                                                                          base_quantization_str,
+                                                                          partition_count,
+                                                                          partition_count,
+                                                                          train_type,
+                                                                          true,
+                                                                          1);
                     auto index = IVFTestIndex::TestFactory(IVFTestIndex::name, param, true);
-                    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
+                    auto dataset = input.MakeDataset();
                     IVFTestIndex::TestBuildIndex(index, dataset, true);
                     if (index->CheckFeature(vsag::SUPPORT_BUILD)) {
                         IVFTestIndex::TestGeneral(index, dataset, search_param, recall);
                     }
-                    vsag::Options::Instance().set_block_size_limit(origin_size);
                 }
             }
         }
@@ -2370,6 +2437,14 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     constexpr auto dim = 32;
     constexpr auto buckets_count = 10;
     constexpr auto scan_buckets_count = 3;
+    constexpr int64_t topk = 1;
+    const auto routing_parameters = [](int count, bool disable_bucket_scan) {
+        nlohmann::json params{{"ivf", {{"scan_buckets_count", count}}}};
+        if (disable_bucket_scan) {
+            params["ivf"]["disable_bucket_scan"] = true;
+        }
+        return params.dump();
+    };
     auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, 200, "l2");
     std::vector<float> query_vector(dataset->base_->GetFloat32Vectors(),
                                     dataset->base_->GetFloat32Vectors() + dim);
@@ -2402,18 +2477,19 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
     TestIndex::TestBuildIndex(index, dataset, true);
 
-    auto normal_result = index->KnnSearch(query, 1, R"({"ivf":{"scan_buckets_count":3}})");
+    auto normal_result =
+        index->KnnSearch(query, topk, routing_parameters(scan_buckets_count, false));
     REQUIRE(normal_result.has_value());
     REQUIRE(normal_result.value()->GetDistances() != nullptr);
 
-    const auto route_params = R"({"ivf":{"scan_buckets_count":3,"disable_bucket_scan":true}})";
-    auto knn_result = index->KnnSearch(query, 1, route_params);
+    const auto route_params = routing_parameters(scan_buckets_count, true);
+    auto knn_result = index->KnnSearch(query, topk, route_params);
     REQUIRE(knn_result.has_value());
     check_bucket_result(knn_result.value(), 1, scan_buckets_count, buckets_count);
 
     vsag::SearchRequest request;
     request.query_ = query;
-    request.topk_ = 1;
+    request.topk_ = topk;
     request.params_str_ = route_params;
     auto request_result = index->SearchWithRequest(request);
     REQUIRE(request_result.has_value());
@@ -2427,8 +2503,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     TestIndex::TestBuildIndex(gno_imi_index, dataset, true);
 
     constexpr auto gno_scan = 20;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":20,"disable_bucket_scan":true}})";
-    auto gno_imi_result = gno_imi_index->SearchWithRequest(request);
+    auto gno_request = request;
+    gno_request.params_str_ = routing_parameters(gno_scan, true);
+    auto gno_imi_result = gno_imi_index->SearchWithRequest(gno_request);
     REQUIRE(gno_imi_result.has_value());
     check_bucket_result(gno_imi_result.value(),
                         1,
@@ -2436,28 +2513,25 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                         gno_imi_first_order_bucket_count * gno_imi_second_order_bucket_count);
 
     SECTION("batch queries") {
-        std::vector<float> batch(dim * 3);
-        std::memcpy(batch.data(), query_vector.data(), dim * sizeof(float));
-        std::memcpy(batch.data() + dim, query_vector.data(), dim * sizeof(float));
-        std::memcpy(batch.data() + 2 * dim, query_vector.data(), dim * sizeof(float));
+        constexpr int64_t query_count = 3;
+        std::vector<float> batch(dim * query_count);
+        for (int64_t row = 0; row < query_count; ++row) {
+            std::copy(query_vector.begin(), query_vector.end(), batch.data() + row * dim);
+        }
         auto batch_query = vsag::Dataset::Make();
-        batch_query->NumElements(3)->Dim(dim)->Float32Vectors(batch.data())->Owner(false);
-        vsag::SearchRequest batch_req;
+        batch_query->NumElements(query_count)->Dim(dim)->Float32Vectors(batch.data())->Owner(false);
+        auto batch_req = request;
         batch_req.query_ = batch_query;
-        batch_req.topk_ = 1;
-        batch_req.params_str_ = route_params;
         auto batch_result = index->SearchWithRequest(batch_req);
         REQUIRE(batch_result.has_value());
-        check_bucket_result(batch_result.value(), 3, scan_buckets_count, buckets_count);
+        check_bucket_result(batch_result.value(), query_count, scan_buckets_count, buckets_count);
     }
 
     SECTION("reject zero queries") {
         auto zero_query = vsag::Dataset::Make();
         zero_query->NumElements(0)->Dim(dim)->Owner(false);
-        vsag::SearchRequest bad_request;
+        auto bad_request = request;
         bad_request.query_ = zero_query;
-        bad_request.topk_ = 1;
-        bad_request.params_str_ = route_params;
         auto bad_result = index->SearchWithRequest(bad_request);
         REQUIRE_FALSE(bad_result.has_value());
     }
@@ -2465,10 +2539,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     SECTION("reject null float32 vectors") {
         auto null_query = vsag::Dataset::Make();
         null_query->NumElements(1)->Dim(dim)->Owner(false);
-        vsag::SearchRequest null_request;
+        auto null_request = request;
         null_request.query_ = null_query;
-        null_request.topk_ = 1;
-        null_request.params_str_ = route_params;
         auto null_result = index->SearchWithRequest(null_request);
         REQUIRE_FALSE(null_result.has_value());
     }
@@ -2480,8 +2552,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     constexpr int64_t dim = 16;
     constexpr int64_t count = 200;
     constexpr uint64_t batch_size = 7;
+    constexpr int bucket_count = 4;
     auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, count, "l2");
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString("l2", dim, "fp32", 4);
+    auto param = IVFTestIndex::GenerateIVFBuildParametersString("l2", dim, "fp32", bucket_count);
     auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
     TestIndex::TestBuildIndex(index, dataset, true);
 
@@ -2494,7 +2567,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     vsag::SearchRequest request;
     request.query_ = query;
     request.topk_ = 3;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":4}})";
+    const auto all_buckets = nlohmann::json{{"ivf", {{"scan_buckets_count", bucket_count}}}};
+    request.params_str_ = all_buckets.dump();
     request.distance_batch_size_ = batch_size;
     request.distance_batch_func_ = [&largest_batch](
                                        const int64_t* ids, uint64_t size, float* distances) {
@@ -2522,31 +2596,37 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                 static_cast<float>(result.value()->GetIds()[i]));
     }
 
-    request.threshold_ = -1.0F;
-    auto threshold_result = index->SearchWithRequest(request);
+    auto threshold_request = request;
+    threshold_request.threshold_ = -1.0F;
+    auto threshold_result = index->SearchWithRequest(threshold_request);
     REQUIRE(threshold_result.has_value());
     REQUIRE(threshold_result.value()->GetDim() == 0);
-    request.threshold_.reset();
 
-    request.mode_ = vsag::SearchMode::RANGE_SEARCH;
-    auto range_result = index->SearchWithRequest(request);
+    auto range_request = request;
+    range_request.mode_ = vsag::SearchMode::RANGE_SEARCH;
+    auto range_result = index->SearchWithRequest(range_request);
     REQUIRE_FALSE(range_result.has_value());
     REQUIRE(range_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.mode_ = vsag::SearchMode::KNN_SEARCH;
-    request.distance_batch_size_ = 0;
-    auto invalid_batch_result = index->SearchWithRequest(request);
+    auto invalid_batch_request = request;
+    invalid_batch_request.distance_batch_size_ = 0;
+    auto invalid_batch_result = index->SearchWithRequest(invalid_batch_request);
     REQUIRE_FALSE(invalid_batch_result.has_value());
     REQUIRE(invalid_batch_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.distance_batch_size_ = batch_size;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":4,"disable_bucket_scan":true}})";
-    auto route_only_result = index->SearchWithRequest(request);
+    auto route_params = all_buckets;
+    route_params["ivf"]["disable_bucket_scan"] = true;
+    auto route_only_request = request;
+    route_only_request.params_str_ = route_params.dump();
+    auto route_only_result = index->SearchWithRequest(route_only_request);
     REQUIRE_FALSE(route_only_result.has_value());
     REQUIRE(route_only_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":4,"parallelism":2}})";
-    auto parallel_result = index->SearchWithRequest(request);
+    auto parallel_params = all_buckets;
+    parallel_params["ivf"]["parallelism"] = 2;
+    auto parallel_request = request;
+    parallel_request.params_str_ = parallel_params.dump();
+    auto parallel_result = index->SearchWithRequest(parallel_request);
     REQUIRE(parallel_result.has_value());
     REQUIRE(parallel_result.value()->GetDim() == result.value()->GetDim());
     for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
@@ -2559,7 +2639,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF reorder applies threshold to exact distances",
                              "[ft][search][ivf][threshold][pr]") {
     constexpr int64_t dim = 16;
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString("l2", dim, "sq8,fp32", 10);
+    constexpr int bucket_count = 10;
+    constexpr int64_t topk = 2;
+    constexpr float exact_threshold = 0.0F;
+    constexpr float permissive_threshold = 1e9F;
+    auto param =
+        IVFTestIndex::GenerateIVFBuildParametersString("l2", dim, "sq8,fp32", bucket_count);
     auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
     auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, 200, "l2");
     TestIndex::TestBuildIndex(index, dataset, true);
@@ -2569,14 +2654,20 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
         ->Dim(dim)
         ->Float32Vectors(dataset->base_->GetFloat32Vectors())
         ->Owner(false);
-    auto result = index->KnnSearch(
-        query, 2, R"({"ivf":{"scan_buckets_count":10,"factor":4.0},"threshold":0.0})");
+    const auto search_params =
+        nlohmann::json{{"ivf", {{"scan_buckets_count", bucket_count}, {"factor", 4.0}}}};
+    const auto with_threshold = [&](float threshold) {
+        auto params = search_params;
+        params["threshold"] = threshold;
+        return params.dump();
+    };
+    auto result = index->KnnSearch(query, topk, with_threshold(exact_threshold));
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() >= 1);
-    REQUIRE(result.value()->GetDim() <= 2);
+    REQUIRE(result.value()->GetDim() <= topk);
     REQUIRE(result.value()->GetIds()[0] == dataset->base_->GetIds()[0]);
     for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
-        REQUIRE(result.value()->GetDistances()[i] <= 0.0F);
+        REQUIRE(result.value()->GetDistances()[i] <= exact_threshold);
         if (i > 0) {
             REQUIRE(result.value()->GetDistances()[i - 1] <= result.value()->GetDistances()[i]);
         }
@@ -2584,8 +2675,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
 
     vsag::SearchRequest reasoning_request;
     reasoning_request.query_ = query;
-    reasoning_request.topk_ = 2;
-    reasoning_request.params_str_ = R"({"ivf":{"scan_buckets_count":10,"factor":4.0}})";
+    reasoning_request.topk_ = topk;
+    reasoning_request.params_str_ = search_params.dump();
     reasoning_request.threshold_ = -1.0F;
     reasoning_request.expected_labels_ = {dataset->base_->GetIds()[0]};
     auto reasoning_result = index->SearchWithRequest(reasoning_request);
@@ -2594,11 +2685,10 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     REQUIRE(reasoning_result.value()->GetReasoning().find("0/1 expected labels found") !=
             std::string::npos);
 
-    auto post_filter_baseline = index->KnnSearch(
-        query, 2, R"({"ivf":{"scan_buckets_count":10,"factor":4.0},"threshold":1e9})");
+    auto post_filter_baseline = index->KnnSearch(query, topk, with_threshold(permissive_threshold));
     REQUIRE(post_filter_baseline.has_value());
-    REQUIRE(post_filter_baseline.value()->GetDim() == 2);
-    reasoning_request.threshold_ = 1e9F;
+    REQUIRE(post_filter_baseline.value()->GetDim() == topk);
+    reasoning_request.threshold_ = permissive_threshold;
     reasoning_request.expected_labels_ = {post_filter_baseline.value()->GetIds()[1]};
     auto post_filter_reasoning = index->SearchWithRequest(reasoning_request);
     REQUIRE(post_filter_reasoning.has_value());
@@ -2606,20 +2696,57 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
             std::string::npos);
 }
 
+namespace {
+
+struct IVFNonFiniteThresholdInput {
+    static constexpr int64_t dim = 1;
+    static constexpr int bucket_count = 1;
+
+    vsag::IndexPtr
+    Build(const std::string& quantizer) const {
+        const auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+            "ip", dim, quantizer, bucket_count, "random");
+        auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
+        auto base = vsag::Dataset::Make()
+                        ->NumElements(ids.size())
+                        ->Dim(dim)
+                        ->Ids(ids.data())
+                        ->Float32Vectors(vectors.data())
+                        ->Owner(false);
+        REQUIRE(index->Build(base).has_value());
+        return index;
+    }
+
+    vsag::DatasetPtr
+    Query() const {
+        return vsag::Dataset::Make()
+            ->NumElements(1)
+            ->Dim(dim)
+            ->Float32Vectors(vectors.data())
+            ->Owner(false);
+    }
+
+    std::string
+    SearchParameters(std::optional<float> factor = std::nullopt) const {
+        nlohmann::json params{{"ivf", {{"scan_buckets_count", bucket_count}}}, {"threshold", 1.0F}};
+        if (factor.has_value()) {
+            params["ivf"]["factor"] = *factor;
+        }
+        return params.dump();
+    }
+
+    const std::array<float, 2> vectors{std::numeric_limits<float>::max(), 0.0F};
+    const std::array<int64_t, 2> ids{10, 20};
+};
+
+}  // namespace
+
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF threshold filters before top-k selection",
                              "[ft][search][ivf][threshold][nonfinite][pr]") {
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString("ip", 1, "fp32", 1, "random");
-    auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    std::vector<float> vectors = {std::numeric_limits<float>::max(), 0.0F};
-    std::vector<int64_t> ids = {10, 20};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(vectors.data())->Owner(false);
-    auto result = index->KnnSearch(query, 1, R"({"ivf":{"scan_buckets_count":1},"threshold":1.0})");
+    const IVFNonFiniteThresholdInput input;
+    auto index = input.Build("fp32");
+    auto result = index->KnnSearch(input.Query(), 1, input.SearchParameters());
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 1);
     REQUIRE(result.value()->GetIds()[0] == 20);
@@ -2629,18 +2756,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF reorder filters non-finite exact distances before selection",
                              "[ft][search][ivf][reorder][threshold][nonfinite][pr]") {
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString("ip", 1, "sq8,fp32", 1, "random");
-    auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    std::vector<float> vectors = {std::numeric_limits<float>::max(), 0.0F};
-    std::vector<int64_t> ids = {10, 20};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(vectors.data())->Owner(false);
-    auto result = index->KnnSearch(
-        query, 1, R"({"ivf":{"scan_buckets_count":1,"factor":2.0},"threshold":1.0})");
+    const IVFNonFiniteThresholdInput input;
+    auto index = input.Build("sq8,fp32");
+    auto result = index->KnnSearch(input.Query(), 1, input.SearchParameters(2.0F));
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 1);
     REQUIRE(result.value()->GetIds()[0] == 20);
@@ -2650,435 +2768,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF reorder filters non-finite approximate distances before capping",
                              "[ft][search][ivf][reorder][threshold][nonfinite][pr]") {
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString("ip", 1, "fp32,fp32", 1, "random");
-    auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    std::vector<float> vectors = {std::numeric_limits<float>::max(), 0.0F};
-    std::vector<int64_t> ids = {10, 20};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(vectors.data())->Owner(false);
-    auto result = index->KnnSearch(
-        query, 1, R"({"ivf":{"scan_buckets_count":1,"factor":1.0},"threshold":1.0})");
+    const IVFNonFiniteThresholdInput input;
+    auto index = input.Build("fp32,fp32");
+    auto result = index->KnnSearch(input.Query(), 1, input.SearchParameters(1.0F));
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 1);
     REQUIRE(result.value()->GetIds()[0] == 20);
     REQUIRE(result.value()->GetDistances()[0] == 1.0F);
-}
-
-class AllowEveryFourthLabelFilter : public vsag::Filter {
-public:
-    bool
-    CheckValid(int64_t label) const override {
-        return (label >> 16) % 4 == 0;
-    }
-};
-
-TEST_CASE("IVF custom distance applies general filtering after attribute callback",
-          "[ft][search][ivf][attribute][pr]") {
-    constexpr int64_t dim = 4;
-    constexpr int64_t count = 12;
-    auto base = vsag::Dataset::Make();
-    auto* vectors = new float[count * dim]{};
-    auto* labels = new int64_t[count];
-    auto* attribute_sets = new vsag::AttributeSet[count];
-    for (int64_t i = 0; i < count; ++i) {
-        labels[i] = i << 16;
-        auto* attribute = new vsag::AttributeValue<std::string>();
-        attribute->name_ = "group";
-        attribute->GetValue() = {i % 2 == 0 ? "callback" : "excluded"};
-        attribute_sets[i].attrs_.push_back(attribute);
-    }
-    base->NumElements(count)
-        ->Dim(dim)
-        ->Float32Vectors(vectors)
-        ->Ids(labels)
-        ->AttributeSets(attribute_sets)
-        ->Owner(true);
-
-    auto param = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", dim, "fp32", 1, "kmeans", false, 1, true);
-    auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
-    REQUIRE(index->Build(base).has_value());
-
-    std::vector<int64_t> callback_labels;
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors)->Owner(false);
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 3;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":1}})";
-    request.enable_filter_ = true;
-    request.filter_ = std::make_shared<AllowEveryFourthLabelFilter>();
-    request.enable_attribute_filter_ = true;
-    request.attribute_filter_str_ = R"(multi_in(group, "callback", "|"))";
-    request.distance_batch_size_ = 2;
-    request.distance_batch_func_ = [&callback_labels](
-                                       const int64_t* ids, uint64_t size, float* distances) {
-        callback_labels.insert(callback_labels.end(), ids, ids + size);
-        for (uint64_t i = 0; i < size; ++i) {
-            distances[i] = static_cast<float>(ids[i]);
-        }
-    };
-
-    auto result = index->SearchWithRequest(request);
-    REQUIRE(result.has_value());
-    REQUIRE(callback_labels.size() == 6);
-    for (int64_t i = 0; i < count; ++i) {
-        const auto found = std::find(callback_labels.begin(), callback_labels.end(), labels[i]);
-        REQUIRE((found != callback_labels.end()) == (i % 2 == 0));
-    }
-    REQUIRE(result.value()->GetDim() == 3);
-    for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
-        REQUIRE(result.value()->GetIds()[i] == labels[i * 4]);
-        REQUIRE(result.value()->GetDistances()[i] == static_cast<float>(labels[i * 4]));
-    }
-}
-
-namespace {
-class CountingCustomDistanceFilter : public vsag::Filter {
-public:
-    bool
-    CheckValid(int64_t label) const override {
-        calls.fetch_add(1);
-        return (label >> 16) % 4 == 0;
-    }
-    mutable std::atomic<uint64_t> calls{0};
-};
-}  // namespace
-
-TEST_CASE("IVF custom distance parallel attribute and post filtering",
-          "[ft][search][ivf][attribute][custom_parallel][pr]") {
-    const auto buckets_per_data = GENERATE(1, 2);
-    constexpr int64_t count = 256;
-    constexpr int64_t dim = 4;
-    auto base = vsag::Dataset::Make();
-    auto* vectors = new float[count * dim];
-    auto* labels = new int64_t[count];
-    auto* attrs = new vsag::AttributeSet[count];
-    for (int64_t i = 0; i < count; ++i) {
-        labels[i] = i << 16;
-        for (int64_t j = 0; j < dim; ++j) {
-            vectors[i * dim + j] = static_cast<float>((i * (j + 1)) % 37);
-        }
-        auto* attr = new vsag::AttributeValue<std::string>();
-        attr->name_ = "group";
-        attr->GetValue() = {i % 2 == 0 ? "callback" : "excluded"};
-        attrs[i].attrs_.push_back(attr);
-    }
-    base->NumElements(count)
-        ->Dim(dim)
-        ->Float32Vectors(vectors)
-        ->Ids(labels)
-        ->AttributeSets(attrs)
-        ->Owner(true);
-    auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", dim, "fp32", 8, "random", false, buckets_per_data, true, 4);
-    auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
-    REQUIRE(index->Build(base).has_value());
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors)->Owner(false);
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 3;
-    request.profile_ = std::make_shared<vsag::SearchProfile>();
-    request.distance_batch_size_ = 7;
-    request.enable_attribute_filter_ = true;
-    request.attribute_filter_str_ = R"(multi_in(group, "callback", "|"))";
-    auto filter = std::make_shared<CountingCustomDistanceFilter>();
-    request.filter_ = filter;
-    request.enable_filter_ = true;
-    for (const auto parallelism : {1, 4}) {
-        CAPTURE(buckets_per_data, parallelism);
-        std::mutex mutex;
-        std::condition_variable cv;
-        uint64_t entered = 0;
-        bool overlapped = false;
-        std::vector<int64_t> seen;
-        filter->calls.store(0);
-        request.params_str_ =
-            fmt::format(R"({{"ivf":{{"scan_buckets_count":8,"parallelism":{}}}}})", parallelism);
-        request.distance_batch_func_ = [&](const int64_t* ids, uint64_t size, float* scores) {
-            std::unique_lock<std::mutex> lock(mutex);
-            ++entered;
-            cv.notify_all();
-            if (parallelism > 1 and entered == 1) {
-                overlapped =
-                    cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered > 1; });
-            }
-            seen.insert(seen.end(), ids, ids + size);
-            for (uint64_t i = 0; i < size; ++i) {
-                scores[i] = static_cast<float>(ids[i] >> 16);
-            }
-        };
-        auto result = index->SearchWithRequest(request);
-        REQUIRE(result.has_value());
-        REQUIRE(result.value()->GetDim() == 3);
-        for (int64_t i = 0; i < 3; ++i) {
-            REQUIRE(result.value()->GetIds()[i] == labels[i * 4]);
-            REQUIRE(result.value()->GetDistances()[i] == static_cast<float>(i * 4));
-        }
-        REQUIRE(seen.size() == count / 2 * buckets_per_data);
-        REQUIRE(request.profile_->complete);
-        REQUIRE(request.profile_->workers.size() == parallelism);
-        uint64_t scored = 0;
-        for (const auto& worker : request.profile_->workers) scored += worker.distance_candidates;
-        REQUIRE(scored == seen.size());
-        for (auto label : seen) {
-            REQUIRE((label >> 16) % 2 == 0);
-        }
-        REQUIRE(filter->calls.load() < seen.size());
-        if (parallelism > 1) {
-            REQUIRE(overlapped);
-        }
-    }
-}
-
-TEST_CASE("IVF custom distance prunes before expensive filter and records visits",
-          "[ft][search][ivf][custom_parallel][pr]") {
-    auto params =
-        fixtures::IVFTestIndex::GenerateIVFBuildParametersString("l2", 1, "fp32", 1, "random");
-    auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
-    std::vector<float> vectors(12, 0.0F);
-    std::vector<int64_t> labels;
-    for (int64_t i = 0; i < 12; ++i) {
-        labels.push_back(i << 16);
-    }
-    auto base = vsag::Dataset::Make();
-    base->NumElements(12)->Dim(1)->Float32Vectors(vectors.data())->Ids(labels.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(vectors.data())->Owner(false);
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 1;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":1}})";
-    request.distance_batch_size_ = 5;
-    auto filter = std::make_shared<CountingCustomDistanceFilter>();
-    request.filter_ = filter;
-    request.enable_filter_ = true;
-    request.expected_labels_ = {labels.back()};
-    uint64_t scored = 0;
-    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t size, float* scores) {
-        scored += size;
-        for (uint64_t i = 0; i < size; ++i) {
-            scores[i] = static_cast<float>(ids[i] >> 16);
-        }
-    };
-    auto result = index->SearchWithRequest(request);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetIds()[0] == labels[0]);
-    REQUIRE(scored == 12);
-    REQUIRE(filter->calls.load() == 1);
-    const auto report = nlohmann::json::parse(result.value()->GetReasoning());
-    const auto& missed = report["expected_analysis"]["missed_targets"];
-    REQUIRE(missed.size() == 1);
-    REQUIRE(missed[0]["was_visited"].get<bool>());
-    REQUIRE_FALSE(missed[0]["filter_rejected"].get<bool>());
-
-    // Rejected excellent scores must not tighten the gate or fill the heap.
-    filter->calls.store(0);
-    request.expected_labels_.clear();
-    request.topk_ = 3;
-    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t size, float* scores) {
-        for (uint64_t i = 0; i < size; ++i) {
-            const auto id = ids[i] >> 16;
-            scores[i] = id % 4 == 0 ? static_cast<float>(id) : -1000.0F;
-        }
-    };
-    result = index->SearchWithRequest(request);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 3);
-    for (int64_t i = 0; i < 3; ++i) {
-        REQUIRE(result.value()->GetIds()[i] == labels[i * 4]);
-    }
-    REQUIRE(filter->calls.load() == 12);
-
-    // Even a score that would fail a full heap's gate must satisfy the contract.
-    request.topk_ = 1;
-    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t size, float* scores) {
-        for (uint64_t i = 0; i < size; ++i) {
-            scores[i] = ids[i] == labels[0] ? 0.0F : std::numeric_limits<float>::infinity();
-        }
-    };
-    result = index->SearchWithRequest(request);
-    REQUIRE_FALSE(result.has_value());
-    REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
-}
-
-TEST_CASE("IVF custom distance drains workers on callback errors",
-          "[ft][search][ivf][custom_parallel][pr]") {
-    const auto error_kind = GENERATE(0, 1, 2);
-    auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", 4, "fp32", 8, "random", false, 1, false, 4);
-    auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(4, 256, "l2");
-    REQUIRE(index->Build(dataset->base_).has_value());
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(4)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 1;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":8,"parallelism":4}})";
-    request.distance_batch_size_ = 1;
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::atomic<uint64_t> entered{0};
-    std::atomic<uint64_t> active{0};
-    std::atomic<bool> slow_finished{false};
-    std::atomic<bool> overlapped{false};
-    request.distance_batch_func_ = [&](const int64_t*, uint64_t size, float* scores) {
-        active.fetch_add(1);
-        struct ActiveGuard {
-            std::atomic<uint64_t>& value;
-            ~ActiveGuard() {
-                value.fetch_sub(1);
-            }
-        } guard{active};
-        const auto call = entered.fetch_add(1);
-        cv.notify_all();
-        if (call == 0) {
-            std::unique_lock<std::mutex> lock(mutex);
-            overlapped.store(
-                cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered.load() > 1; }));
-            if (error_kind == 0) {
-                throw std::runtime_error("custom distance regression error");
-            }
-            scores[0] = error_kind == 1 ? std::numeric_limits<float>::quiet_NaN()
-                                        : std::numeric_limits<float>::infinity();
-            return;
-        }
-        if (call == 1) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            slow_finished.store(true);
-        }
-        std::fill(scores, scores + size, 1.0F);
-    };
-    auto result = index->SearchWithRequest(request);
-    REQUIRE_FALSE(result.has_value());
-    REQUIRE(overlapped.load());
-    REQUIRE(slow_finished.load());
-    REQUIRE(active.load() == 0);
-    if (error_kind != 0) {
-        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
-    }
-}
-
-namespace {
-class RejectSecondSearchSubmissionPool : public vsag::ThreadPool {
-public:
-    explicit RejectSecondSearchSubmissionPool(std::shared_ptr<vsag::ThreadPool> pool)
-        : pool_(std::move(pool)) {
-    }
-    std::future<void>
-    Enqueue(std::function<void()> task) override {
-        if (armed and submissions.fetch_add(1) == 1) {
-            throw std::runtime_error("injected search submission failure");
-        }
-        return pool_->Enqueue(std::move(task));
-    }
-    void
-    WaitUntilEmpty() override {
-        pool_->WaitUntilEmpty();
-    }
-    void
-    SetQueueSizeLimit(uint64_t limit) override {
-        pool_->SetQueueSizeLimit(limit);
-    }
-    void
-    SetPoolSize(uint64_t limit) override {
-        pool_->SetPoolSize(limit);
-    }
-    bool armed{false};
-    std::atomic<uint64_t> submissions{0};
-
-private:
-    std::shared_ptr<vsag::ThreadPool> pool_;
-};
-}  // namespace
-
-TEST_CASE("IVF custom distance submission failure drains accepted worker",
-          "[ft][search][ivf][custom_parallel][pr]") {
-    auto default_pool = vsag::Engine::CreateThreadPool(2);
-    REQUIRE(default_pool.has_value());
-    auto pool = std::make_shared<RejectSecondSearchSubmissionPool>(default_pool.value());
-    vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(), pool);
-    vsag::Engine engine(&resource);
-    auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", 4, "fp32", 4, "random", false, 1, false, 2);
-    auto created = engine.CreateIndex(fixtures::IVFTestIndex::name, params);
-    REQUIRE(created.has_value());
-    auto index = created.value();
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(4, 64, "l2");
-    REQUIRE(index->Build(dataset->base_).has_value());
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(4)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 1;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":4,"parallelism":2}})";
-    std::atomic<uint64_t> scored{0};
-    request.distance_batch_func_ = [&](const int64_t*, uint64_t size, float* scores) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        std::fill(scores, scores + size, 1.0F);
-        scored.fetch_add(size);
-    };
-    pool->armed = true;
-    auto result = index->SearchWithRequest(request);
-    REQUIRE_FALSE(result.has_value());
-    REQUIRE(pool->submissions.load() == 2);
-    REQUIRE(scored.load() == 64);
-}
-
-TEST_CASE("IVF custom distance parallel request without pool falls back",
-          "[ft][search][ivf][custom_parallel][pr]") {
-    vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(),
-                            std::shared_ptr<vsag::ThreadPool>{});
-    vsag::Engine engine(&resource);
-    auto params =
-        fixtures::IVFTestIndex::GenerateIVFBuildParametersString("l2", 1, "fp32", 1, "random");
-    auto created = engine.CreateIndex(fixtures::IVFTestIndex::name, params);
-    REQUIRE(created.has_value());
-    std::vector<float> vectors(3, 0.0F);
-    std::vector<int64_t> labels{10, 20, 30};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(3)->Dim(1)->Float32Vectors(vectors.data())->Ids(labels.data())->Owner(false);
-    REQUIRE(created.value()->Build(base).has_value());
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(vectors.data())->Owner(false);
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 10;
-    request.profile_ = std::make_shared<vsag::SearchProfile>();
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":1,"parallelism":4}})";
-    request.distance_batch_size_ = 2;
-    const auto caller = std::this_thread::get_id();
-    bool on_caller = true;
-    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t size, float* scores) {
-        on_caller = on_caller and std::this_thread::get_id() == caller;
-        for (uint64_t i = 0; i < size; ++i) {
-            scores[i] = static_cast<float>(ids[i]);
-        }
-    };
-    auto result = created.value()->SearchWithRequest(request);
-    REQUIRE(result.has_value());
-    REQUIRE(on_caller);
-    REQUIRE(request.profile_->complete);
-    REQUIRE(request.profile_->workers.size() == 1);
-    REQUIRE(request.profile_->workers[0].start_ns <= request.profile_->wall.scan_ns);
-    REQUIRE(request.profile_->workers[0].distance_candidates == 3);
-    REQUIRE(result.value()->GetDim() == 3);
-    for (int64_t i = 0; i < 3; ++i) {
-        REQUIRE(result.value()->GetIds()[i] == labels[i]);
-    }
 }
 
 // RejectAllFilter for testing empty results
@@ -3150,27 +2846,47 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     }
 }
 
+namespace {
+struct IVFReasoningInput {
+    static constexpr int64_t dim = 32;
+    static constexpr uint64_t base_count = 200;
+    static constexpr int bucket_count = 10;
+    static constexpr int64_t topk = 5;
+    static constexpr auto metric = "l2";
+
+    std::string
+    BuildParameters(const std::string& quantizer = "fp32") const {
+        return fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+            metric, dim, quantizer, bucket_count);
+    }
+
+    vsag::SearchRequest
+    Request() const {
+        vsag::SearchRequest request;
+        request.topk_ = topk;
+        request.params_str_ = fmt::format(fixtures::search_param_tmp, bucket_count);
+        request.query_ = vsag::Dataset::Make()
+                             ->NumElements(1)
+                             ->Dim(dim)
+                             ->Float32Vectors(dataset->base_->GetFloat32Vectors())
+                             ->Owner(false);
+        return request;
+    }
+
+    const fixtures::TestDatasetPtr dataset =
+        fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
+};
+}  // namespace
+
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF Reasoning Basic",
                              "[ft][ivf][reasoning][pr]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString(metric, dim, "fp32", 10);
-    auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, 200, metric);
-    TestIndex::TestBuildIndex(index, dataset, true);
+    const IVFReasoningInput input;
+    auto index = TestIndex::TestFactory(IVFTestIndex::name, input.BuildParameters(), true);
+    TestIndex::TestBuildIndex(index, input.dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dim)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = fmt::format(fixtures::search_param_tmp, 10);
-    req.query_ = query;
-    req.expected_labels_ = {dataset->base_->GetIds()[0]};
+    auto req = input.Request();
+    req.expected_labels_ = {input.dataset->base_->GetIds()[0]};
 
     auto result = index->SearchWithRequest(req);
     REQUIRE(result.has_value());
@@ -3182,24 +2898,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF Reasoning Found Target",
                              "[ft][ivf][reasoning][pr]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString(metric, dim, "fp32", 10);
-    auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, 200, metric);
-    TestIndex::TestBuildIndex(index, dataset, true);
+    const IVFReasoningInput input;
+    auto index = TestIndex::TestFactory(IVFTestIndex::name, input.BuildParameters(), true);
+    TestIndex::TestBuildIndex(index, input.dataset, true);
 
-    // First search to find a result
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dim)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req_no_reasoning;
-    req_no_reasoning.topk_ = 5;
-    req_no_reasoning.params_str_ = fmt::format(fixtures::search_param_tmp, 10);
-    req_no_reasoning.query_ = query;
+    // First search to find a result.
+    auto req_no_reasoning = input.Request();
 
     auto result_no_reasoning = index->SearchWithRequest(req_no_reasoning);
     REQUIRE(result_no_reasoning.has_value());
@@ -3208,10 +2912,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     auto found_label = result_no_reasoning.value()->GetIds()[0];
 
     // Now search with reasoning for that label
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = fmt::format(fixtures::search_param_tmp, 10);
-    req.query_ = query;
+    auto req = req_no_reasoning;
     req.expected_labels_ = {found_label};
 
     auto result = index->SearchWithRequest(req);
@@ -3249,25 +2950,16 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
         std::atomic<uint64_t> allocation_calls{0};
     } index_allocator;
 
-    constexpr int64_t dim = 32;
-    constexpr uint64_t count = 200;
     const auto quantization = GENERATE("fp32", "sq8,fp32");
-    auto param = GenerateIVFBuildParametersString("l2", dim, quantization, 10);
+    const IVFReasoningInput input;
+    constexpr auto count = IVFReasoningInput::base_count;
+    auto param = input.BuildParameters(quantization);
     auto created = vsag::Factory::CreateIndex("ivf", param, &index_allocator);
     REQUIRE(created.has_value());
     auto index = created.value();
-    auto dataset = pool.GetDatasetAndCreate(dim, count, "l2");
-    TestBuildIndex(index, dataset, true);
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dim)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
+    TestBuildIndex(index, input.dataset, true);
 
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 5;
-    request.params_str_ = fmt::format(fixtures::search_param_tmp, 10);
+    auto request = input.Request();
     request.mode_ = GENERATE(vsag::SearchMode::KNN_SEARCH, vsag::SearchMode::RANGE_SEARCH);
     request.radius_ = 100.0F;
     request.limited_size_ = 5;
@@ -3281,8 +2973,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
         CAPTURE(all_labels, quantization, request.mode_);
         request.expected_labels_ = {baseline.value()->GetIds()[0]};
         if (all_labels) {
-            request.expected_labels_.assign(dataset->base_->GetIds(),
-                                            dataset->base_->GetIds() + count);
+            request.expected_labels_.assign(input.dataset->base_->GetIds(),
+                                            input.dataset->base_->GetIds() + count);
         }
         fixtures::MemoryRecordAllocator request_allocator;
         request.search_allocator_ = &request_allocator;
@@ -3327,23 +3019,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF Reasoning Empty Labels No Overhead",
                              "[ft][ivf][reasoning][pr]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString(metric, dim, "fp32", 10);
-    auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, 200, metric);
-    TestIndex::TestBuildIndex(index, dataset, true);
+    const IVFReasoningInput input;
+    auto index = TestIndex::TestFactory(IVFTestIndex::name, input.BuildParameters(), true);
+    TestIndex::TestBuildIndex(index, input.dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dim)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = fmt::format(fixtures::search_param_tmp, 10);
-    req.query_ = query;
+    auto req = input.Request();
     req.expected_labels_ = {};  // empty
 
     auto result = index->SearchWithRequest(req);
@@ -3355,24 +3035,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF Reasoning With Filter All",
                              "[ft][ivf][reasoning][pr]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString(metric, dim, "fp32", 10);
-    auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, 200, metric);
-    TestIndex::TestBuildIndex(index, dataset, true);
+    const IVFReasoningInput input;
+    auto index = TestIndex::TestFactory(IVFTestIndex::name, input.BuildParameters(), true);
+    TestIndex::TestBuildIndex(index, input.dataset, true);
 
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dim)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = fmt::format(fixtures::search_param_tmp, 10);
-    req.query_ = query;
-    req.expected_labels_ = {dataset->base_->GetIds()[0]};
+    auto req = input.Request();
+    req.expected_labels_ = {input.dataset->base_->GetIds()[0]};
     req.enable_filter_ = true;
     req.filter_ = std::make_shared<RejectAllFilter>();
 
@@ -3383,727 +3051,40 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     REQUIRE(result.value()->GetReasoning().find("missed_targets") != std::string::npos);
 }
 
-// ============ Graph Bucket Searcher Tests ============
+namespace {
 
-static std::string
-GenerateIVFGraphBuildParametersString(const std::string& metric_type,
-                                      int64_t dim,
-                                      int buckets_count,
-                                      int64_t graph_build_threshold) {
-    constexpr auto parameter_temp = R"(
-    {{
-        "dtype": "float32",
-        "metric_type": "{}",
-        "dim": {},
-        "index_param": {{
-            "buckets_count": {},
-            "base_quantization_type": "fp32",
-            "ivf_train_type": "random",
-            "graph_build_threshold": {}
-        }}
-    }}
-    )";
-    return fmt::format(parameter_temp, metric_type, dim, buckets_count, graph_build_threshold);
+std::string
+QuantizedScanAllBuckets(int bucket_count, int rerank_factor = 0, int parallelism = 0) {
+    nlohmann::json settings{{"scan_buckets_count", bucket_count}};
+    if (rerank_factor != 0) {
+        settings["factor"] = rerank_factor;
+    }
+    if (parallelism != 0) {
+        settings["parallelism"] = parallelism;
+    }
+    return nlohmann::json{{"ivf", settings}}.dump();
 }
 
-static std::string
-GenerateIVFGraphSearchParametersString(int scan_buckets_count, int ef_search) {
-    constexpr auto search_param_template = R"(
-    {{
-        "ivf": {{
-            "scan_buckets_count": {},
-            "factor": 4.0,
-            "first_order_scan_ratio": 1.0,
-            "ef_search": {}
-        }}
-    }})";
-    return fmt::format(search_param_template, scan_buckets_count, ef_search);
-}
-
-TEST_CASE("IVF GraphBucketSearcher Basic", "[ft][ivf][graph]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 2000;
-    auto buckets_count = 10;
-    auto threshold = 50;
-
-    auto build_param = GenerateIVFGraphBuildParametersString(metric, dim, buckets_count, threshold);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(index.has_value());
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-    auto build_result = index.value()->Build(dataset->base_);
-    REQUIRE(build_result.has_value());
-
-    auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto search_param = GenerateIVFGraphSearchParametersString(buckets_count, 100);
-    auto result = index.value()->KnnSearch(query, 10, search_param);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 10);
-    auto statistics = vsag::JsonType::Parse(result.value()->GetStatistics());
-    REQUIRE(statistics["distance_evaluations_by_phase"]["approximate"].GetUint64() > 0);
-    REQUIRE(statistics["distance_evaluations_by_backend"]["fp32"].GetUint64() >=
-            statistics["distance_evaluations_by_phase"]["approximate"].GetUint64());
-}
-
-TEST_CASE("IVF GraphBucketSearcher excludes non-finite threshold results",
-          "[ft][ivf][graph][threshold][nonfinite]") {
-    auto build_param = GenerateIVFGraphBuildParametersString("ip", 1, 1, 1);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param).value();
-    std::vector<float> vectors = {std::numeric_limits<float>::max(), 0.0F};
-    std::vector<int64_t> ids = {10, 20};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(1)->Ids(ids.data())->Float32Vectors(vectors.data())->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(1)->Float32Vectors(vectors.data())->Owner(false);
-    auto result = index->KnnSearch(
-        query, 1, R"({"ivf":{"scan_buckets_count":1,"ef_search":2},"threshold":1.0})");
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 1);
-    REQUIRE(result.value()->GetIds()[0] == 20);
-    REQUIRE(result.value()->GetDistances()[0] == 1.0F);
-}
-
-TEST_CASE("IVF GraphBucketSearcher Flat Fallback", "[ft][ivf][graph]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 500;
-    auto buckets_count = 20;
-    auto threshold = 10000;  // higher than any bucket -> all flat fallback
-
-    auto build_param = GenerateIVFGraphBuildParametersString(metric, dim, buckets_count, threshold);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(index.has_value());
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-    auto build_result = index.value()->Build(dataset->base_);
-    REQUIRE(build_result.has_value());
-
-    auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto search_param = GenerateIVFGraphSearchParametersString(buckets_count, 100);
-    auto result = index.value()->KnnSearch(query, 10, search_param);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() > 0);
-}
-
-TEST_CASE("IVF GraphBucketSearcher Add After Build Falls Back To Flat", "[ft][ivf][graph]") {
-    constexpr int64_t dim = 32;
-    constexpr int64_t base_count = 100;
-    constexpr int64_t buckets_count = 1;
-    constexpr int64_t threshold = 30;
-
-    auto build_param = GenerateIVFGraphBuildParametersString("l2", dim, buckets_count, threshold);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(index.has_value());
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
-    auto initial = vsag::Dataset::Make();
-    initial->Dim(dim)
-        ->Ids(dataset->base_->GetIds())
-        ->NumElements(base_count - 1)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-    REQUIRE(index.value()->Build(initial).has_value());
-
-    auto added = vsag::Dataset::Make();
-    added->Dim(dim)
-        ->Ids(dataset->base_->GetIds() + base_count - 1)
-        ->NumElements(1)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors() + (base_count - 1) * dim)
-        ->Owner(false);
-    REQUIRE(index.value()->Add(added).has_value());
-
-    auto query = vsag::Dataset::Make();
-    query->Dim(dim)
-        ->NumElements(1)
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors() + (base_count - 1) * dim)
-        ->Owner(false);
-    auto search_param = GenerateIVFGraphSearchParametersString(buckets_count, 100);
-    auto result = index.value()->KnnSearch(query, 1, search_param);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetIds()[0] == dataset->base_->GetIds()[base_count - 1]);
-}
-
-TEST_CASE("IVF RebuildBucketGraphs Restores Graph After Add", "[ft][ivf][graph]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 1000;
-    auto buckets_count = 10;
-    auto threshold = 30;
-    auto param = GenerateIVFGraphBuildParametersString(metric, dim, buckets_count, threshold);
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-
-    auto index = vsag::Factory::CreateIndex("ivf", param);
-    REQUIRE(index.has_value());
-    REQUIRE(index.value()->Build(dataset->base_).has_value());
-
-    auto add_count = 100;
-    auto added_dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, add_count, metric);
-    REQUIRE(index.value()->Add(added_dataset->base_).has_value());
-
-    auto rebuild_result = index.value()->RebuildIVFBucketGraphs();
-    REQUIRE(rebuild_result.has_value());
-
-    auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto search_param = GenerateIVFGraphSearchParametersString(buckets_count, 100);
-    auto result = index.value()->KnnSearch(query, 10, search_param);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 10);
-
-    // Verify graph search was actually used (check statistics)
-    auto statistics = vsag::JsonType::Parse(result.value()->GetStatistics());
-    REQUIRE(statistics["distance_evaluations_by_phase"]["approximate"].GetUint64() > 0);
-}
-
-TEST_CASE("IVF RebuildBucketGraphs Disabled Threshold Rejected", "[ft][ivf][graph]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 100;
-    auto buckets_count = 10;
-    auto param = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        metric, dim, "fp32", buckets_count);
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-
-    auto index = vsag::Factory::CreateIndex("ivf", param);
-    REQUIRE(index.has_value());
-    REQUIRE(index.value()->Build(dataset->base_).has_value());
-
-    auto rebuild_result = index.value()->RebuildIVFBucketGraphs();
-    REQUIRE_FALSE(rebuild_result.has_value());
-    REQUIRE(rebuild_result.error().type == vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION);
-}
-
-TEST_CASE("IVF GraphBucketSearcher Serialization", "[ft][ivf][graph][serialize]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 1000;
-    auto buckets_count = 10;
-    auto threshold = 30;
-
-    auto build_param = GenerateIVFGraphBuildParametersString(metric, dim, buckets_count, threshold);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(index.has_value());
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-    auto build_result = index.value()->Build(dataset->base_);
-    REQUIRE(build_result.has_value());
-
-    auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto search_param = GenerateIVFGraphSearchParametersString(buckets_count, 100);
-    auto before = index.value()->KnnSearch(query, 10, search_param);
-    REQUIRE(before.has_value());
-
-    // Serialize
-    auto serial_result = index.value()->Serialize();
-    REQUIRE(serial_result.has_value());
-
-    // Deserialize
-    auto restored = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(restored.has_value());
-    auto load_result = restored.value()->Deserialize(serial_result.value());
-    REQUIRE(load_result.has_value());
-
-    auto after = restored.value()->KnnSearch(query, 10, search_param);
-    REQUIRE(after.has_value());
-    REQUIRE(after.value()->GetDim() == before.value()->GetDim());
-    for (int64_t i = 0; i < before.value()->GetDim(); ++i) {
-        REQUIRE(before.value()->GetIds()[i] == after.value()->GetIds()[i]);
-    }
-}
-
-TEST_CASE("IVF GraphBucketSearcher Streaming Serialization", "[ft][ivf][graph][streaming]") {
-    struct BlockSizeLimitRestore {
-        uint64_t origin_size;
-        ~BlockSizeLimitRestore() {
-            vsag::Options::Instance().set_block_size_limit(origin_size);
-        }
-    };
-    BlockSizeLimitRestore block_size_limit_restore{vsag::Options::Instance().block_size_limit()};
-    vsag::Options::Instance().set_block_size_limit(1024 * 1024 * 2);
-
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 1000;
-    auto buckets_count = 10;
-    auto threshold = 30;
-
-    auto build_param = GenerateIVFGraphBuildParametersString(metric, dim, buckets_count, threshold);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(index.has_value());
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-    auto build_result = index.value()->Build(dataset->base_);
-    REQUIRE(build_result.has_value());
-
-    auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto search_param = GenerateIVFGraphSearchParametersString(buckets_count, 100);
-    auto before = index.value()->KnnSearch(query, 10, search_param);
-    REQUIRE(before.has_value());
-
-    // Streaming serialize
-    std::stringstream stream;
-    REQUIRE(index.value()->SerializeStreaming(stream).has_value());
-    const auto bytes = stream.str();
-
-    // Streaming deserialize
-    auto restored = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(restored.has_value());
-    std::stringstream load_stream(bytes);
-    REQUIRE(restored.value()->DeserializeStreaming(load_stream).has_value());
-
-    auto after = restored.value()->KnnSearch(query, 10, search_param);
-    REQUIRE(after.has_value());
-    REQUIRE(after.value()->GetDim() == before.value()->GetDim());
-}
-
-TEST_CASE("IVF GraphBucketSearcher Range Search", "[ft][ivf][graph][range]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 1000;
-    auto buckets_count = 10;
-    auto threshold = 30;
-
-    auto build_param = GenerateIVFGraphBuildParametersString(metric, dim, buckets_count, threshold);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(index.has_value());
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-    auto build_result = index.value()->Build(dataset->base_);
-    REQUIRE(build_result.has_value());
-
-    auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto search_param = GenerateIVFGraphSearchParametersString(buckets_count, 100);
-    auto result = index.value()->RangeSearch(query, 100.0f, search_param);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() > 0);
-}
-
-TEST_CASE("IVF GraphBucketSearcher Memory Usage", "[ft][ivf][graph][memory]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 1000;
-    auto buckets_count = 10;
-    auto threshold = 30;
-
-    auto build_param = GenerateIVFGraphBuildParametersString(metric, dim, buckets_count, threshold);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(index.has_value());
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-    auto build_result = index.value()->Build(dataset->base_);
-    REQUIRE(build_result.has_value());
-
-    auto memory_usage = index.value()->GetMemoryUsage();
-    REQUIRE(memory_usage > 0);
-}
-
-TEST_CASE("IVF GraphBucketSearcher Without Graph", "[ft][ivf][graph]") {
-    auto dim = 32;
-    auto metric = "l2";
-    auto base_count = 500;
-    auto buckets_count = 10;
-    auto threshold = 0;  // disabled
-
-    auto build_param = GenerateIVFGraphBuildParametersString(metric, dim, buckets_count, threshold);
-    auto index = vsag::Factory::CreateIndex("ivf", build_param);
-    REQUIRE(index.has_value());
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-    auto build_result = index.value()->Build(dataset->base_);
-    REQUIRE(build_result.has_value());
-
-    auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto search_param = GenerateIVFGraphSearchParametersString(buckets_count, 100);
-    auto result = index.value()->KnnSearch(query, 10, search_param);
-    REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() > 0);
-}
-
-TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
-                             "IVF SearchWithRequest Bucket IDs Bypass",
-                             "[ft][ivf][pr]") {
-    constexpr auto dim = 32;
-    constexpr auto buckets_count = 10;
-    auto dataset = IVFTestIndex::pool.GetDatasetAndCreate(dim, 200, "l2");
-    std::vector<float> query_vector(dataset->base_->GetFloat32Vectors(),
-                                    dataset->base_->GetFloat32Vectors() + dim);
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(query_vector.data())->Owner(false);
-    std::vector<float> batch_query_vectors(query_vector.begin(), query_vector.end());
-    batch_query_vectors.insert(batch_query_vectors.end(),
-                               dataset->base_->GetFloat32Vectors() + dim,
-                               dataset->base_->GetFloat32Vectors() + 2 * dim);
-    auto batch_query = vsag::Dataset::Make();
-    batch_query->NumElements(2)->Dim(dim)->Float32Vectors(batch_query_vectors.data())->Owner(false);
-
-    auto param = IVFTestIndex::GenerateIVFBuildParametersString("l2", dim, "fp32", buckets_count);
-    auto index = TestIndex::TestFactory(IVFTestIndex::name, param, true);
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto search_param = fmt::format(R"({{"ivf":{{"scan_buckets_count":3}}}})");
-    auto search_param_all = fmt::format(R"({{"ivf":{{"scan_buckets_count":{}}}}})", buckets_count);
-
-    SECTION("bucket_ids bypass returns results from specified buckets") {
-        // Verify bypass with ALL buckets produces identical results to default
-        // routing scanning all buckets, proving the bypass path actually works
-        std::vector<int64_t> all_bucket_ids;
-        for (int64_t i = 0; i < buckets_count; ++i) {
-            all_bucket_ids.push_back(i);
-        }
-        vsag::SearchRequest request_bypass_all;
-        request_bypass_all.query_ = query;
-        request_bypass_all.topk_ = 10;
-        request_bypass_all.params_str_ = search_param_all;
-        request_bypass_all.bucket_ids_ = {all_bucket_ids};
-        auto result_bypass_all = index->SearchWithRequest(request_bypass_all);
-        REQUIRE(result_bypass_all.has_value());
-
-        vsag::SearchRequest request_default_all;
-        request_default_all.query_ = query;
-        request_default_all.topk_ = 10;
-        request_default_all.params_str_ = search_param_all;
-        auto result_default_all = index->SearchWithRequest(request_default_all);
-        REQUIRE(result_default_all.has_value());
-
-        REQUIRE(result_bypass_all.value()->GetDim() == result_default_all.value()->GetDim());
-        const auto* bypass_ids = result_bypass_all.value()->GetIds();
-        const auto* default_ids = result_default_all.value()->GetIds();
-        const auto* bypass_dists = result_bypass_all.value()->GetDistances();
-        const auto* default_dists = result_default_all.value()->GetDistances();
-        for (int64_t i = 0; i < result_bypass_all.value()->GetDim(); ++i) {
-            REQUIRE(bypass_ids[i] == default_ids[i]);
-            REQUIRE(bypass_dists[i] == default_dists[i]);
-        }
-    }
-
-    SECTION("empty bucket_ids behaves as default routing") {
-        vsag::SearchRequest request;
-        request.query_ = query;
-        request.topk_ = 10;
-        request.params_str_ = search_param;
-        auto result_default = index->SearchWithRequest(request);
-        REQUIRE(result_default.has_value());
-
-        request.bucket_ids_ = {};
-        auto result_empty = index->SearchWithRequest(request);
-        REQUIRE(result_empty.has_value());
-        REQUIRE(result_default.value()->GetDim() == result_empty.value()->GetDim());
-        const auto* default_ids = result_default.value()->GetIds();
-        const auto* empty_ids = result_empty.value()->GetIds();
-        const auto* default_dists = result_default.value()->GetDistances();
-        const auto* empty_dists = result_empty.value()->GetDistances();
-        for (int64_t i = 0; i < result_default.value()->GetDim(); ++i) {
-            REQUIRE(default_ids[i] == empty_ids[i]);
-            REQUIRE(default_dists[i] == empty_dists[i]);
-        }
-    }
-
-    SECTION("single bucket returns subset of results") {
-        vsag::SearchRequest request_all;
-        request_all.query_ = query;
-        request_all.topk_ = 10;
-        request_all.params_str_ = search_param_all;
-        auto result_all = index->SearchWithRequest(request_all);
-        REQUIRE(result_all.has_value());
-
-        vsag::SearchRequest request_one;
-        request_one.query_ = query;
-        request_one.topk_ = 10;
-        request_one.params_str_ = search_param;
-        request_one.bucket_ids_ = {{0}};
-        auto result_one = index->SearchWithRequest(request_one);
-        REQUIRE(result_one.has_value());
-        REQUIRE(result_one.value()->GetDim() <= result_all.value()->GetDim());
-    }
-
-    SECTION("reject invalid bucket id") {
-        vsag::SearchRequest request;
-        request.query_ = query;
-        request.topk_ = 10;
-        request.params_str_ = search_param;
-        request.bucket_ids_ = {{static_cast<int64_t>(buckets_count + 100)}};
-        auto result = index->SearchWithRequest(request);
-        REQUIRE_FALSE(result.has_value());
-    }
-
-    SECTION("reject negative bucket id") {
-        vsag::SearchRequest request;
-        request.query_ = query;
-        request.topk_ = 10;
-        request.params_str_ = search_param;
-        request.bucket_ids_ = {{-1}};
-        auto result = index->SearchWithRequest(request);
-        REQUIRE_FALSE(result.has_value());
-    }
-
-    SECTION("reject empty inner vector") {
-        vsag::SearchRequest request;
-        request.query_ = query;
-        request.topk_ = 10;
-        request.params_str_ = search_param;
-        request.bucket_ids_ = {{}};
-        auto result = index->SearchWithRequest(request);
-        REQUIRE_FALSE(result.has_value());
-    }
-
-    SECTION("batch queries use corresponding bucket ID lists") {
-        std::vector<int64_t> all_bucket_ids;
-        for (int64_t i = 0; i < buckets_count; ++i) {
-            all_bucket_ids.push_back(i);
-        }
-        vsag::SearchRequest request;
-        request.query_ = batch_query;
-        request.topk_ = 10;
-        request.params_str_ = search_param_all;
-        request.bucket_ids_ = {all_bucket_ids, all_bucket_ids};
-        auto batch_result = index->SearchWithRequest(request);
-        REQUIRE(batch_result.has_value());
-        REQUIRE(batch_result.value()->GetNumElements() == 2);
-        REQUIRE(batch_result.value()->GetDim() == request.topk_);
-
-        vsag::SearchRequest first_request = request;
-        first_request.query_ = query;
-        first_request.bucket_ids_ = {all_bucket_ids};
-        auto first_result = index->SearchWithRequest(first_request);
-        REQUIRE(first_result.has_value());
-
-        auto second_query = vsag::Dataset::Make();
-        second_query->NumElements(1)
-            ->Dim(dim)
-            ->Float32Vectors(batch_query_vectors.data() + dim)
-            ->Owner(false);
-        vsag::SearchRequest second_request = first_request;
-        second_request.query_ = second_query;
-        auto second_result = index->SearchWithRequest(second_request);
-        REQUIRE(second_result.has_value());
-
-        const auto* batch_ids = batch_result.value()->GetIds();
-        const auto* batch_dists = batch_result.value()->GetDistances();
-        for (int64_t i = 0; i < request.topk_; ++i) {
-            REQUIRE(batch_ids[i] == first_result.value()->GetIds()[i]);
-            REQUIRE(batch_dists[i] == first_result.value()->GetDistances()[i]);
-            REQUIRE(batch_ids[request.topk_ + i] == second_result.value()->GetIds()[i]);
-            REQUIRE(batch_dists[request.topk_ + i] == second_result.value()->GetDistances()[i]);
-        }
-    }
-
-    SECTION("batch queries with default routing (no bucket_ids)") {
-        vsag::SearchRequest request;
-        request.query_ = batch_query;
-        request.topk_ = 10;
-        request.params_str_ = search_param_all;
-        auto batch_result = index->SearchWithRequest(request);
-        REQUIRE(batch_result.has_value());
-        REQUIRE(batch_result.value()->GetNumElements() == 2);
-        REQUIRE(batch_result.value()->GetDim() == request.topk_);
-
-        vsag::SearchRequest single_req;
-        single_req.query_ = query;
-        single_req.topk_ = 10;
-        single_req.params_str_ = search_param_all;
-        auto first_result = index->SearchWithRequest(single_req);
-        REQUIRE(first_result.has_value());
-
-        auto second_query = vsag::Dataset::Make();
-        second_query->NumElements(1)
-            ->Dim(dim)
-            ->Float32Vectors(batch_query_vectors.data() + dim)
-            ->Owner(false);
-        vsag::SearchRequest second_req;
-        second_req.query_ = second_query;
-        second_req.topk_ = 10;
-        second_req.params_str_ = search_param_all;
-        auto second_result = index->SearchWithRequest(second_req);
-        REQUIRE(second_result.has_value());
-
-        const auto* batch_ids = batch_result.value()->GetIds();
-        const auto* batch_dists = batch_result.value()->GetDistances();
-        for (int64_t i = 0; i < request.topk_; ++i) {
-            REQUIRE(batch_ids[i] == first_result.value()->GetIds()[i]);
-            REQUIRE(batch_dists[i] == first_result.value()->GetDistances()[i]);
-            REQUIRE(batch_ids[request.topk_ + i] == second_result.value()->GetIds()[i]);
-            REQUIRE(batch_dists[request.topk_ + i] == second_result.value()->GetDistances()[i]);
-        }
-    }
-
-    SECTION("reject bucket ID lists that do not match query count") {
-        vsag::SearchRequest request;
-        request.query_ = batch_query;
-        request.topk_ = 10;
-        request.params_str_ = search_param;
-        request.bucket_ids_ = {{0}};
-        auto result = index->SearchWithRequest(request);
-        REQUIRE_FALSE(result.has_value());
-    }
-
-    SECTION("reject duplicate bucket ids") {
-        vsag::SearchRequest request;
-        request.query_ = query;
-        request.topk_ = 10;
-        request.params_str_ = search_param;
-        request.bucket_ids_ = {{0, 0}};
-        auto result = index->SearchWithRequest(request);
-        REQUIRE_FALSE(result.has_value());
-    }
-    SECTION("reject bucket_ids with disable_bucket_scan") {
-        vsag::SearchRequest request;
-        request.query_ = query;
-        request.topk_ = 10;
-        request.params_str_ = R"({"ivf":{"scan_buckets_count":3,"disable_bucket_scan":true}})";
-        request.bucket_ids_ = {{0}};
-        auto result = index->SearchWithRequest(request);
-        REQUIRE_FALSE(result.has_value());
-    }
-}
-
-TEST_CASE("IVF Batch Search Statistics", "[ft][ivf][search_statistics][pr]") {
-    constexpr int64_t dim = 32;
-    constexpr int64_t base_count = 200;
-    constexpr int64_t num_queries = 2;
-    constexpr int64_t topk = 10;
-    const auto parallelism = GENERATE(1, 2);
-    CAPTURE(parallelism);
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
-    auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", dim, "fp32", 10, "kmeans", false, 1, false, 2);
-    auto created = vsag::Factory::CreateIndex("ivf", params);
-    REQUIRE(created.has_value());
-    auto index = created.value();
-    REQUIRE(index->Build(dataset->base_).has_value());
-
-    vsag::SearchRequest request;
-    request.topk_ = topk;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":5,"parallelism":1}})";
-    std::vector<vsag::DatasetPtr> single_results;
-    nlohmann::json expected = {{"is_timeout", false}, {"complete", true}};
-    for (int64_t i = 0; i < num_queries; ++i) {
-        request.query_ = vsag::Dataset::Make()
-                             ->NumElements(1)
-                             ->Dim(dim)
-                             ->Float32Vectors(dataset->base_->GetFloat32Vectors() + i * dim)
-                             ->Owner(false);
-        auto result = index->SearchWithRequest(request);
-        REQUIRE(result.has_value());
-        single_results.push_back(result.value());
-        auto statistics = nlohmann::json::parse(result.value()->GetStatistics());
-        REQUIRE(statistics["distance_evaluations"].get<uint64_t>() > 0);
-        for (const auto& field : statistics.items()) {
-            if (field.key() == "is_timeout") {
-                expected[field.key()] =
-                    expected[field.key()].get<bool>() or field.value().get<bool>();
-            } else if (field.key() == "complete") {
-                expected[field.key()] =
-                    expected[field.key()].get<bool>() and field.value().get<bool>();
-            } else if (field.value().is_object()) {
-                for (const auto& counter : field.value().items()) {
-                    auto& sum = expected[field.key()][counter.key()];
-                    sum =
-                        (sum.is_null() ? 0 : sum.get<uint64_t>()) + counter.value().get<uint64_t>();
-                }
-            } else {
-                auto& sum = expected[field.key()];
-                sum = (sum.is_null() ? 0 : sum.get<uint64_t>()) + field.value().get<uint64_t>();
-            }
-        }
-    }
-
-    request.query_ = vsag::Dataset::Make()
-                         ->NumElements(num_queries)
-                         ->Dim(dim)
-                         ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-                         ->Owner(false);
-    request.params_str_ =
-        fmt::format(R"({{"ivf":{{"scan_buckets_count":5,"parallelism":{}}}}})", parallelism);
-    auto batch = index->SearchWithRequest(request);
-    REQUIRE(batch.has_value());
-    REQUIRE(batch.value()->GetNumElements() == num_queries);
-    REQUIRE(batch.value()->GetDim() == topk);
-    for (int64_t i = 0; i < num_queries; ++i) {
-        REQUIRE(single_results[i]->GetDim() == topk);
-        for (int64_t j = 0; j < topk; ++j) {
-            CHECK(batch.value()->GetIds()[i * topk + j] == single_results[i]->GetIds()[j]);
-            CHECK(batch.value()->GetDistances()[i * topk + j] ==
-                  single_results[i]->GetDistances()[j]);
-        }
-    }
-    auto actual = nlohmann::json::parse(batch.value()->GetStatistics());
-    for (const auto& field : expected.items()) {
-        CAPTURE(field.key());
-        CHECK(actual.at(field.key()) == field.value());
-    }
-}
-
-TEST_CASE("IVF Batch Search Parallel", "[ft][ivf][pr]") {
-    constexpr auto dim = 32;
-    constexpr auto buckets_count = 10;
-    constexpr auto base_count = 200;
-    constexpr auto num_queries = 4;
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
-
-    auto param = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", dim, "fp32", buckets_count, "kmeans", false, 1, false, 2);
-    auto index = vsag::Factory::CreateIndex("ivf", param);
-    REQUIRE(index.has_value());
-    auto build_result = index.value()->Build(dataset->base_);
-    REQUIRE(build_result.has_value());
-
-    // Batched queries are a public capability and must be discoverable by callers.
-    REQUIRE(index.value()->CheckFeature(vsag::IndexFeature::SUPPORT_BATCH_SEARCH));
-
-    std::vector<float> batch_query_vectors;
-    for (int64_t i = 0; i < num_queries; ++i) {
-        batch_query_vectors.insert(batch_query_vectors.end(),
-                                   dataset->base_->GetFloat32Vectors() + i * dim,
-                                   dataset->base_->GetFloat32Vectors() + (i + 1) * dim);
-    }
-    auto batch_query = vsag::Dataset::Make();
-    batch_query->NumElements(num_queries)
+vsag::DatasetPtr
+BorrowQuantizedRows(const vsag::DatasetPtr& base, int64_t first, int64_t count) {
+    const auto dim = base->GetDim();
+    return vsag::Dataset::Make()
+        ->NumElements(count)
         ->Dim(dim)
-        ->Float32Vectors(batch_query_vectors.data())
+        ->Ids(base->GetIds() + first)
+        ->Float32Vectors(base->GetFloat32Vectors() + first * dim)
         ->Owner(false);
-
-    auto search_param_serial = R"({"ivf":{"scan_buckets_count":5,"parallelism":1}})";
-    auto search_param_parallel = R"({"ivf":{"scan_buckets_count":5,"parallelism":2}})";
-
-    vsag::SearchRequest serial_request;
-    serial_request.query_ = batch_query;
-    serial_request.topk_ = 10;
-    serial_request.params_str_ = search_param_serial;
-    auto serial_result = index.value()->SearchWithRequest(serial_request);
-    REQUIRE(serial_result.has_value());
-
-    vsag::SearchRequest parallel_request;
-    parallel_request.query_ = batch_query;
-    parallel_request.topk_ = 10;
-    parallel_request.params_str_ = search_param_parallel;
-    auto parallel_result = index.value()->SearchWithRequest(parallel_request);
-    REQUIRE(parallel_result.has_value());
-
-    REQUIRE(serial_result.value()->GetNumElements() == num_queries);
-    REQUIRE(parallel_result.value()->GetNumElements() == num_queries);
-    REQUIRE(serial_result.value()->GetDim() == 10);
-    REQUIRE(parallel_result.value()->GetDim() == 10);
-
-    const auto* serial_ids = serial_result.value()->GetIds();
-    const auto* serial_dists = serial_result.value()->GetDistances();
-    const auto* parallel_ids = parallel_result.value()->GetIds();
-    const auto* parallel_dists = parallel_result.value()->GetDistances();
-
-    for (int64_t i = 0; i < num_queries * 10; ++i) {
-        REQUIRE(serial_ids[i] == parallel_ids[i]);
-        REQUIRE(serial_dists[i] == parallel_dists[i]);
-    }
 }
+
+}  // namespace
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF RaBitQ split storage build search and serialization",
                              "[ft][ivf][rabitq_split]") {
     constexpr int64_t dim = 64;
     constexpr int64_t base_count = 512;
+    constexpr int bucket_count = 16;
+    constexpr int rerank_factor = 2;
     const std::string metric = GENERATE("l2", "ip", "cosine");
     const int64_t filter_bits = GENERATE(1, 2, 3);
     const int64_t supplement_bits = 8 - filter_bits;
@@ -4112,7 +3093,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
         "metric_type": "{}",
         "dim": {},
         "index_param": {{
-            "buckets_count": 16,
+            "buckets_count": {},
             "base_quantization_type": "rabitq",
             "precise_quantization_type": "rabitq",
             "base_io_type": "block_memory_io",
@@ -4124,15 +3105,17 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
             "use_reorder": true,
             "use_residual": true,
             "ivf_train_type": "random",
-            "train_sample_count": 512,
+            "train_sample_count": {},
             "thread_count": 4
         }}
     }})",
                               metric,
                               dim,
+                              bucket_count,
                               fixtures::IVFTestIndex::dir.GenerateRandomFile(),
                               filter_bits,
-                              supplement_bits);
+                              supplement_bits,
+                              base_count);
     CAPTURE(metric, filter_bits, supplement_bits);
 
     auto index = vsag::Factory::CreateIndex("ivf", params);
@@ -4169,8 +3152,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     REQUIRE_FALSE(batch_distances.value()->GetValids()[1]);
 
     constexpr int64_t topk = 10;
-    constexpr auto search_param =
-        R"({"ivf":{"scan_buckets_count":16,"factor":2.0,"parallelism":2}})";
+    const auto search_param = QuantizedScanAllBuckets(bucket_count, rerank_factor, 2);
     auto result = index.value()->KnnSearch(query, topk, search_param);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetNumElements() == 1);
@@ -4191,7 +3173,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     const auto inner_product_count = statistics["rabitq_reorder_hint_full_count"].GetUint64();
     REQUIRE(filter_count > 0);
     REQUIRE(full_count >= reorder_count);
-    REQUIRE(reorder_count == 2 * topk);
+    REQUIRE(reorder_count == rerank_factor * topk);
     REQUIRE(statistics["reorder_candidate_count"].GetUint64() == reorder_count);
     REQUIRE(inner_product_count == reorder_count);
     REQUIRE(statistics["distance_evaluations_by_phase"]["approximate"].GetUint64() == filter_count);
@@ -4213,12 +3195,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "[ft][ivf][rabitq_split][concurrent]") {
     constexpr int64_t dim = 64;
     constexpr int64_t base_count = 512;
-    constexpr auto params = R"({
+    constexpr int bucket_count = 16;
+    constexpr int64_t topk = 10;
+    constexpr auto metric = "l2";
+    auto build_config = nlohmann::json::parse(R"({
         "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 64,
         "index_param": {
-            "buckets_count": 16,
             "base_quantization_type": "rabitq",
             "precise_quantization_type": "rabitq",
             "base_io_type": "memory_io",
@@ -4227,21 +3209,25 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
             "rabitq_bits_per_dim_precise": 5,
             "use_reorder": true,
             "use_residual": false,
-            "ivf_train_type": "random",
-            "train_sample_count": 512
+            "ivf_train_type": "random"
         }
-    })";
+    })");
+    build_config["metric_type"] = metric;
+    build_config["dim"] = dim;
+    build_config["index_param"]["buckets_count"] = bucket_count;
+    build_config["index_param"]["train_sample_count"] = base_count;
+    const auto params = build_config.dump();
 
     auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
+    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     fixtures::TestIndex::TestConcurrentAdd(index, dataset, true);
     REQUIRE(index->GetNumElements() == base_count);
 
-    constexpr auto search_param = R"({"ivf":{"scan_buckets_count":16,"factor":2.0}})";
+    const auto search_param = QuantizedScanAllBuckets(bucket_count, 2);
     auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto result = index->KnnSearch(query, 10, search_param);
+    auto result = index->KnnSearch(query, topk, search_param);
     REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 10);
+    REQUIRE(result.value()->GetDim() == topk);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
@@ -4249,13 +3235,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "[ft][ivf][rabitq_split][optimized_build]") {
     constexpr int64_t dim = 64;
     constexpr int64_t base_count = 512;
+    constexpr int bucket_count = 16;
+    constexpr int64_t topk = 10;
+    constexpr auto metric = "l2";
     constexpr int64_t initial_count = base_count / 2;
-    constexpr auto params = R"({
+    auto build_config = nlohmann::json::parse(R"({
         "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 64,
         "index_param": {
-            "buckets_count": 16,
             "base_quantization_type": "rabitq",
             "precise_quantization_type": "rabitq",
             "base_io_type": "memory_io",
@@ -4267,36 +3253,29 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
             "use_reorder": true,
             "use_residual": true,
             "ivf_train_type": "random",
-            "train_sample_count": 512,
             "thread_count": 4
         }
-    })";
+    })");
+    build_config["metric_type"] = metric;
+    build_config["dim"] = dim;
+    build_config["index_param"]["buckets_count"] = bucket_count;
+    build_config["index_param"]["train_sample_count"] = base_count;
+    const auto params = build_config.dump();
 
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
-    auto initial = vsag::Dataset::Make()
-                       ->NumElements(initial_count)
-                       ->Dim(dim)
-                       ->Ids(dataset->base_->GetIds())
-                       ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-                       ->Owner(false);
-    auto added = vsag::Dataset::Make()
-                     ->NumElements(base_count - initial_count)
-                     ->Dim(dim)
-                     ->Ids(dataset->base_->GetIds() + initial_count)
-                     ->Float32Vectors(dataset->base_->GetFloat32Vectors() + initial_count * dim)
-                     ->Owner(false);
+    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
+    auto initial = BorrowQuantizedRows(dataset->base_, 0, initial_count);
+    auto added = BorrowQuantizedRows(dataset->base_, initial_count, base_count - initial_count);
 
     auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
     REQUIRE(index->Build(initial).has_value());
     REQUIRE(index->Add(added).has_value());
     REQUIRE(index->GetNumElements() == base_count);
 
-    constexpr auto search_param =
-        R"({"ivf":{"scan_buckets_count":16,"factor":2.0,"parallelism":2}})";
+    const auto search_param = QuantizedScanAllBuckets(bucket_count, 2, 2);
     auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto result = index->KnnSearch(query, 10, search_param);
+    auto result = index->KnnSearch(query, topk, search_param);
     REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 10);
+    REQUIRE(result.value()->GetDim() == topk);
 
     auto restored = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
     fixtures::TestIndex::TestSerializeBinarySet(index, restored, dataset, search_param, true);
@@ -4306,39 +3285,30 @@ TEST_CASE("IVF SAQ build add and serialization preserve search results", "[ft][i
     constexpr int64_t dim = 64;
     constexpr int64_t base_count = 640;
     constexpr int64_t initial_count = 512;
+    constexpr int bucket_count = 4;
     constexpr int64_t k = 8;
     const std::string metric = GENERATE("l2", "ip", "cosine");
     const bool use_residual = GENERATE(false, true);
     INFO("metric=" << metric << ", use_residual=" << use_residual);
     auto params = nlohmann::json::parse(R"({
         "dtype": "float32",
-        "dim": 64,
         "index_param": {
             "base_quantization_type": "saq",
             "saq_avg_bits": 4,
             "saq_random_rotation": true,
-            "buckets_count": 4,
             "ivf_train_type": "random",
-            "train_sample_count": 512,
             "use_reorder": false,
             "thread_count": 1
         }
     })");
     params["metric_type"] = metric;
+    params["dim"] = dim;
+    params["index_param"]["buckets_count"] = bucket_count;
+    params["index_param"]["train_sample_count"] = initial_count;
     params["index_param"]["use_residual"] = use_residual;
     auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
-    auto initial = vsag::Dataset::Make()
-                       ->NumElements(initial_count)
-                       ->Dim(dim)
-                       ->Ids(dataset->base_->GetIds())
-                       ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-                       ->Owner(false);
-    auto added = vsag::Dataset::Make()
-                     ->NumElements(base_count - initial_count)
-                     ->Dim(dim)
-                     ->Ids(dataset->base_->GetIds() + initial_count)
-                     ->Float32Vectors(dataset->base_->GetFloat32Vectors() + initial_count * dim)
-                     ->Owner(false);
+    auto initial = BorrowQuantizedRows(dataset->base_, 0, initial_count);
+    auto added = BorrowQuantizedRows(dataset->base_, initial_count, base_count - initial_count);
     auto created = vsag::Factory::CreateIndex("ivf", params.dump());
     REQUIRE(created.has_value());
     auto index = created.value();
@@ -4358,7 +3328,7 @@ TEST_CASE("IVF SAQ build add and serialization preserve search results", "[ft][i
     REQUIRE(restored->Deserialize(binary.value()).has_value());
     REQUIRE(restored->GetNumElements() == base_count);
 
-    constexpr auto search_param = R"({"ivf":{"scan_buckets_count":4}})";
+    const auto search_param = QuantizedScanAllBuckets(bucket_count);
     for (int64_t query_id = 0; query_id < 3; ++query_id) {
         auto query = fixtures::get_one_query(dataset->query_, query_id);
         auto before = index->KnnSearch(query, k, search_param);
@@ -4377,208 +3347,33 @@ TEST_CASE("IVF SAQ build add and serialization preserve search results", "[ft][i
     }
 }
 
-TEST_CASE("IVF dense native distance contract", "[distance_contract]") {
-    using namespace fixtures;
-    for (const auto* quantizer : {"fp32", "sq8", "pqfs"}) {
-        auto param =
-            IVFTestIndex::GenerateIVFBuildParametersString("l2", 16, quantizer, 8, "random");
-        auto created = vsag::Factory::CreateIndex("ivf", param);
-        REQUIRE(created.has_value());
-        auto index = created.value();
-        REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_CAL_DISTANCE_BY_ID));
-        REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID));
-        std::vector<float> values(64 * 16);
-        std::vector<int64_t> labels(64);
-        std::vector<std::string> paths(64, "a/b");
-        for (int64_t i = 0; i < 64; ++i) {
-            labels[i] = 100 + i;
-            for (int64_t j = 0; j < 16; ++j) {
-                values[i * 16 + j] = static_cast<float>((i + j) % 23) / 23.0F;
-            }
-        }
-        auto base = vsag::Dataset::Make()
-                        ->NumElements(64)
-                        ->Dim(16)
-                        ->Ids(labels.data())
-                        ->Float32Vectors(values.data())
-                        ->Paths(paths.data())
-                        ->Owner(false);
-        REQUIRE(index->Build(base).has_value());
-        auto query = vsag::Dataset::Make()
-                         ->NumElements(1)
-                         ->Dim(16)
-                         ->Float32Vectors(values.data())
-                         ->Owner(false);
-        for (bool precise : {false, true}) {
-            auto raw = index->CalcDistanceById(values.data(), labels[1], precise);
-            auto native = index->CalcDistanceById(query, labels[1], precise);
-            REQUIRE(raw.has_value());
-            REQUIRE(native.has_value());
-            REQUIRE(std::abs(raw.value() - native.value()) < 1e-5F);
-            int64_t candidates[] = {labels[1], -999, labels[0], labels[1], labels[0], -999};
-            query->NumElements(2);
-            auto batch = index->CalcDistancesById(query, candidates, 3, precise);
-            REQUIRE(batch.has_value());
-            REQUIRE(batch.value()->GetNumElements() == 2);
-            REQUIRE(batch.value()->GetDim() == 3);
-            REQUIRE(std::abs(batch.value()->GetDistances()[0] - raw.value()) < 1e-5F);
-            REQUIRE(std::isnan(batch.value()->GetDistances()[1]));
-            REQUIRE(batch.value()->GetValids() != nullptr);
-            REQUIRE_FALSE(batch.value()->GetValids()[1]);
-            auto top = index->CalcDistancesById(query, candidates, 3, precise, 2);
-            REQUIRE(top.has_value());
-            REQUIRE(top.value()->GetDim() == 2);
-            for (int i = 0; i < 4; ++i) {
-                REQUIRE(top.value()->GetIds()[i] != -999);
-            }
-            query->NumElements(1);
-        }
-    }
-}
-
-TEST_CASE("IVF CalcDistancesById rejects overflowing distance buffer",
-          "[ft][ivf][distance_contract]") {
-    auto param =
-        fixtures::IVFTestIndex::GenerateIVFBuildParametersString("l2", 16, "fp32", 8, "random");
-    auto created = vsag::Factory::CreateIndex("ivf", param);
-    REQUIRE(created.has_value());
-    auto index = created.value();
-    std::vector<float> values(64 * 16);
-    std::vector<int64_t> labels(64);
-    for (int64_t i = 0; i < 64; ++i) {
-        labels[i] = 100 + i;
-        for (int64_t j = 0; j < 16; ++j) {
-            values[i * 16 + j] = static_cast<float>((i + j) % 23) / 23.0F;
-        }
-    }
-    auto base = vsag::Dataset::Make()
-                    ->NumElements(64)
-                    ->Dim(16)
-                    ->Ids(labels.data())
-                    ->Float32Vectors(values.data())
-                    ->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-    const int64_t candidate = labels[1];
-    const int64_t overflowing_count = (int64_t{1} << 62) + 1;
-    auto public_result =
-        index->CalcDistancesById(values.data(), &candidate, overflowing_count, true, -1);
-    REQUIRE_FALSE(public_result.has_value());
-    REQUIRE(public_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
-}
-
-TEST_CASE("IVF rejects unpackaged PQFS flat reorder", "[distance_contract]") {
-    auto param = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", 16, "fp32,pqfs", 8, "random");
-    auto created = vsag::Factory::CreateIndex("ivf", param);
-    REQUIRE_FALSE(created.has_value());
-    REQUIRE(created.error().type == vsag::ErrorType::INVALID_ARGUMENT);
-}
-
-TEST_CASE("IVF builds with the documented GPU configuration", "[ft][ivf][pr]") {
-    // The JSON the IVF page tells users to write, through the public API. Every
-    // other test of this feature reaches the partition or the clustering
-    // directly; this one checks that the four keys survive the whole path from
-    // an index_param string to a built, searchable index whose answers do not
-    // depend on the flag.
-    //
-    // What this catches is the plumbing: a key that fails to reach the partition
-    // fails the build or the search here, which is what it is for. Deleting the
-    // mapping for enable_gpu_build in ivf.cpp makes it fail.
-    //
-    // The id comparison is a weaker guard than it looks. scan_buckets_count
-    // equals buckets_count, so every bucket is scanned and the neighbours do not
-    // depend on where training put the centroids; that is what makes the
-    // comparison deterministic across two independently trained indexes, and it
-    // is also why a change in the clustering alone will not show up here. The
-    // clustering itself is compared against the host path in
-    // ivf_nearest_partition_test.cpp.
-    //
-    // gpu_min_work_threshold is left at its default, so the problem stays below
-    // the offload floor and the run is the host's whether or not a device is
-    // present. What is under test is the plumbing, not the kernels.
-    constexpr int64_t dim = 64;
-    constexpr int64_t base_count = 1000;
-    auto build_param = [dim](bool gpu) {
-        return fmt::format(R"({{
-            "dtype": "float32",
-            "metric_type": "l2",
-            "dim": {},
-            "index_param": {{
-                "buckets_count": 32,
-                "base_quantization_type": "fp32",
-                "partition_strategy_type": "ivf",
-                "ivf_train_type": "kmeans",
-                "enable_gpu_build": {},
-                "gpu_device_id": 0
-            }}
-        }})",
-                           dim,
-                           gpu ? "true" : "false");
-    };
-
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
-    constexpr int64_t topk = 10;
-    auto query = fixtures::get_one_query(dataset->query_, 0);
-
-    const std::string search_param = R"({"ivf":{"scan_buckets_count":32}})";
-    auto ids_of = [](const vsag::DatasetPtr& result, int64_t count) {
-        return std::vector<int64_t>(result->GetIds(), result->GetIds() + count);
-    };
-
-    std::vector<int64_t> without_backend;
-    for (const bool gpu : {false, true}) {
-        CAPTURE(gpu);
-        auto index = vsag::Factory::CreateIndex("ivf", build_param(gpu));
-        REQUIRE(index.has_value());
-        REQUIRE(index.value()->Build(dataset->base_).has_value());
-
-        auto search_result = index.value()->KnnSearch(query, topk, search_param);
-        REQUIRE(search_result.has_value());
-        REQUIRE(search_result.value()->GetDim() == topk);
-        const auto ids = ids_of(search_result.value(), topk);
-
-        if (not gpu) {
-            without_backend = ids;
-        } else {
-            REQUIRE(ids == without_backend);
-        }
-
-        // Serializing and loading it back must work with no GPU setting in the
-        // reader's parameters at all, and answer the same way.
-        std::stringstream stream;
-        REQUIRE(index.value()->Serialize(stream).has_value());
-        auto reloaded = vsag::Factory::CreateIndex("ivf", build_param(false));
-        REQUIRE(reloaded.has_value());
-        REQUIRE(reloaded.value()->Deserialize(stream).has_value());
-        auto reloaded_result = reloaded.value()->KnnSearch(query, topk, search_param);
-        REQUIRE(reloaded_result.has_value());
-        REQUIRE(ids_of(reloaded_result.value(), topk) == ids);
-    }
-}
-
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
                              "IVF Build With E-Means Training",
                              "[ft][ivf][pr]") {
-    auto dim = 64;
+    constexpr int64_t dim = 64;
+    constexpr uint64_t base_count = 2048;
+    constexpr int bucket_count = 32;
     std::string param = fmt::format(R"(
     {{
         "dtype": "float32",
         "metric_type": "l2",
         "dim": {},
         "index_param": {{
-            "buckets_count": 32,
+            "buckets_count": {},
             "base_quantization_type": "fp32",
             "partition_strategy_type": "ivf",
             "ivf_train_type": "e_means",
             "e_means_epochs": 3,
-            "train_sample_count": 2048
+            "train_sample_count": {}
         }}
     }}
     )",
-                                    dim);
+                                    dim,
+                                    bucket_count,
+                                    base_count);
 
     auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
-    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, 2048, "l2");
+    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, base_count, "l2");
     fixtures::TestIndex::TestBuildIndex(index, dataset, true);
 
     auto serialize_result = index->Serialize();
@@ -4586,149 +3381,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     auto restored = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
     REQUIRE(restored->Deserialize(serialize_result.value()).has_value());
 
-    auto search_param = fmt::format(fixtures::search_param_tmp, 32);
+    auto search_param = fmt::format(fixtures::search_param_tmp, bucket_count);
     fixtures::IVFTestIndex::TestGeneral(restored, dataset, search_param, 0.90F);
-}
-
-TEST_CASE("IVF custom distance profiling isolates concurrent requests",
-          "[ft][search][ivf][custom_parallel][profile][pr]") {
-    constexpr int64_t count = 256;
-    constexpr int64_t dim = 4;
-    std::vector<float> vectors(count * dim);
-    std::vector<int64_t> labels(count);
-    for (int64_t i = 0; i < count; ++i) {
-        labels[i] = i << 16;
-        for (int64_t d = 0; d < dim; ++d) {
-            vectors[i * dim + d] = static_cast<float>((i * (d + 1)) % 37);
-        }
-    }
-    auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
-        "l2", dim, "fp32", 8, "random", false, 1, false, 4);
-    auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
-    auto base = vsag::Dataset::Make();
-    base->NumElements(count)
-        ->Dim(dim)
-        ->Float32Vectors(vectors.data())
-        ->Ids(labels.data())
-        ->Owner(false);
-    REQUIRE(index->Build(base).has_value());
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 3;
-    request.params_str_ = R"({"ivf":{"scan_buckets_count":8,"parallelism":4}})";
-    request.distance_batch_size_ = 7;
-    request.enable_filter_ = true;
-    request.filter_ = std::make_shared<AllowEveryFourthLabelFilter>();
-    request.distance_batch_func_ = [](const int64_t* ids, uint64_t n, float* scores) {
-        for (uint64_t i = 0; i < n; ++i) {
-            scores[i] = static_cast<float>(ids[i] >> 16);
-        }
-    };
-    auto plain = index->SearchWithRequest(request);
-    REQUIRE(plain.has_value());
-    {
-        auto first = request;
-        auto second = request;
-        first.profile_ = std::make_shared<vsag::SearchProfile>();
-        second.profile_ = std::make_shared<vsag::SearchProfile>();
-        // Callers are independent of the index's own worker pool.
-        auto a = std::async(std::launch::async, [&] { return index->SearchWithRequest(first); });
-        auto b = std::async(std::launch::async, [&] { return index->SearchWithRequest(second); });
-        auto result_a = a.get();
-        auto result_b = b.get();
-        REQUIRE(result_a.has_value());
-        REQUIRE(result_b.has_value());
-        for (const auto& result : {result_a.value(), result_b.value()}) {
-            REQUIRE(result->GetDim() == 3);
-            for (int64_t k = 0; k < 3; ++k) {
-                REQUIRE(result->GetIds()[k] == plain.value()->GetIds()[k]);
-                REQUIRE(result->GetDistances()[k] == plain.value()->GetDistances()[k]);
-            }
-        }
-        for (const auto& profile : {first.profile_, second.profile_}) {
-            REQUIRE(profile->complete);
-            REQUIRE(profile->wall.total_ns > 0);
-            REQUIRE(profile->wall.scan_ns > 0);
-            REQUIRE(profile->wall.total_ns >= profile->wall.scan_ns);
-            REQUIRE(profile->workers.size() == 4);
-            uint64_t scored = 0, buckets = 0;
-            for (const auto& worker : profile->workers) {
-                scored += worker.distance_candidates;
-                buckets += worker.buckets;
-#if defined(__linux__)
-                REQUIRE(worker.cpu_available);
-#endif
-                REQUIRE(worker.end_ns >= worker.start_ns);
-                REQUIRE(worker.end_ns <= profile->wall.scan_ns);
-                REQUIRE(worker.execution_ns >= worker.distance_callback_ns);
-            }
-            REQUIRE(scored == count);
-            REQUIRE(buckets == 8);
-            const auto report = profile->ToString(42);
-            REQUIRE(report.find("[IVF_PROFILE] query=42") != std::string::npos);
-            REQUIRE(report.find("[IVF_WORKER] query=42 worker=3") != std::string::npos);
-            REQUIRE(report.find("scan_avg_cores=") != std::string::npos);
-            profile->workers[0].cpu_available = false;
-            const auto unavailable = profile->ToString(42);
-            REQUIRE(unavailable.find("worker_cpu_ms=NA") != std::string::npos);
-            REQUIRE(unavailable.find("scan_avg_cores=NA") != std::string::npos);
-        }
-        // Sequential reuse resets the output instead of accumulating a previous query.
-        REQUIRE(index->SearchWithRequest(first).has_value());
-        REQUIRE(first.profile_->complete);
-        uint64_t reused_count = 0;
-        for (const auto& worker : first.profile_->workers)
-            reused_count += worker.distance_candidates;
-        REQUIRE(reused_count == count);
-        first.distance_batch_func_ = [](const int64_t*, uint64_t, float*) {
-            throw std::runtime_error("profile callback failure");
-        };
-        REQUIRE_FALSE(index->SearchWithRequest(first).has_value());
-        REQUIRE_FALSE(first.profile_->complete);
-        REQUIRE(first.profile_->wall.total_ns > 0);
-        first.distance_batch_func_ = request.distance_batch_func_;
-        REQUIRE(index->SearchWithRequest(first).has_value());
-        REQUIRE(first.profile_->complete);
-    }
-    request.profile_ = std::make_shared<vsag::SearchProfile>();
-    auto original_callback = request.distance_batch_func_;
-    std::mutex gate;
-    std::condition_variable condition;
-    bool entered = false, release = false;
-    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
-        {
-            std::unique_lock<std::mutex> lock(gate);
-            entered = true;
-            condition.notify_all();
-            condition.wait(lock, [&] { return release; });
-        }
-        original_callback(ids, n, scores);
-    };
-    auto active = std::async(std::launch::async, [&] { return index->SearchWithRequest(request); });
-    bool started;
-    {
-        std::unique_lock<std::mutex> lock(gate);
-        started = condition.wait_for(lock, std::chrono::seconds(10), [&] { return entered; });
-    }
-    // Do not assert before releasing the waiting callback: an assertion unwinds futures.
-    bool rejected = false;
-    if (started) {
-        rejected = not index->SearchWithRequest(request).has_value();
-    }
-    {
-        std::lock_guard<std::mutex> lock(gate);
-        release = true;
-    }
-    condition.notify_all();
-    auto finished = active.get();
-    REQUIRE(started);
-    REQUIRE(rejected);
-    REQUIRE(finished.has_value());
-    REQUIRE(request.profile_->complete);
-    request.distance_batch_func_ = nullptr;
-    REQUIRE_FALSE(index->SearchWithRequest(request).has_value());
 }
 
 TEST_CASE("IVF kmedoids rejects unsupported index configurations", "[ft][ivf][kmedoids][pr]") {

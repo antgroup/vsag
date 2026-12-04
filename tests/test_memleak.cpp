@@ -17,9 +17,11 @@
 #include <unistd.h>
 
 #include <cassert>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <iostream>
+#include <mutex>
 #include <unordered_map>
 
 #include "fmt/format.h"
@@ -35,7 +37,8 @@ public:
     MyAllocator() = default;
 
     uint64_t
-    UsedMemory() const {
+    UsedMemory() {
+        std::scoped_lock lock(mutex_);
         uint64_t used = 0;
         for (const auto& [_, size] : addrs_) {
             used += size;
@@ -69,10 +72,10 @@ public:
 
     void*
     Reallocate(void* p, uint64_t size) override {
-        std::scoped_lock lock(mutex_);
         if (p == nullptr) {
             return Allocate(size);
         }
+        std::scoped_lock lock(mutex_);
         if (addrs_.find(p) == addrs_.end()) {
             return nullptr;
         }
@@ -102,7 +105,9 @@ public:
         resource_ = std::make_unique<vsag::Resource>(allocator, nullptr);
         engine_ = std::make_unique<vsag::Engine>(resource_.get());
 
-        index_ = engine_->CreateIndex(name, build_parameters).value();
+        auto created = engine_->CreateIndex(name, build_parameters);
+        REQUIRE(created.has_value());
+        index_ = created.value();
 
         auto [ids, vecs] = fixtures::generate_ids_and_vectors(num_vectors, dim);
         auto base = vsag::Dataset::Make();
@@ -112,7 +117,7 @@ public:
             ->Float32Vectors(vecs.data())
             ->Owner(false);
 
-        index_->Build(base).value();
+        REQUIRE(index_->Build(base).has_value());
     }
 
     ~ScopedIndex() {
@@ -179,27 +184,37 @@ const std::tuple<std::string, std::string, std::string, int64_t, int64_t> INDEX_
 };
 
 TEST_CASE("Test Classic Index Memory Leak", "[ft][memleak]") {
+    struct BlockLimitRestore {
+        uint64_t previous = Options::Instance().block_size_limit();
+        ~BlockLimitRestore() {
+            Options::Instance().set_block_size_limit(previous);
+        }
+    } restore;
     Options::Instance().set_block_size_limit(4ULL * 1024 * 1024);
-    auto* allocator = new MyAllocator();
-    REQUIRE(allocator->UsedMemory() == 0);
+    MyAllocator allocator;
+    REQUIRE(allocator.UsedMemory() == 0);
     for (const auto& [index_name, base_quantization_type, search_parameter, num_vectors, dim] :
          INDEX_PARAMS) {
-        auto index_parameter = generate_param(index_name, base_quantization_type, dim);
-        ScopedIndex scoped_index(index_name, index_parameter, num_vectors, dim, allocator);
+        CAPTURE(index_name, base_quantization_type);
+        {
+            auto index_parameter = generate_param(index_name, base_quantization_type, dim);
+            ScopedIndex scoped_index(index_name, index_parameter, num_vectors, dim, &allocator);
 
-        const int64_t num_queries = 1'000;
-        auto query_vector = fixtures::generate_vectors(num_queries, dim);
-        auto query = vsag::Dataset::Make();
+            const int64_t num_queries = 1'000;
+            auto query_vector = fixtures::generate_vectors(num_queries, dim);
+            auto query = vsag::Dataset::Make();
 
-        for (uint64_t i = 0; i < num_queries; ++i) {
-            query->NumElements(1)
-                ->Dim(dim)
-                ->Float32Vectors(query_vector.data() + i * dim)
-                ->Owner(false);
+            for (uint64_t i = 0; i < num_queries; ++i) {
+                query->NumElements(1)
+                    ->Dim(dim)
+                    ->Float32Vectors(query_vector.data() + i * dim)
+                    ->Owner(false);
 
-            scoped_index.GetIndex()->KnnSearch(query, 10, search_parameter).value();
+                auto result = scoped_index.GetIndex()->KnnSearch(query, 10, search_parameter);
+                REQUIRE(result.has_value());
+            }
         }
+        REQUIRE(allocator.UsedMemory() == 0);
     }
-    REQUIRE(allocator->UsedMemory() == 0);
-    delete allocator;
+    REQUIRE(allocator.UsedMemory() == 0);
 }

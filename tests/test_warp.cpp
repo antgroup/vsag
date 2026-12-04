@@ -22,6 +22,7 @@
 #include <random>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,12 @@ public:
     GetDims();
 
     constexpr static uint64_t base_count = 1000;
+    constexpr static const char* metric_type = "ip";
+
+    static auto
+    GetMultiVectorDataset(int64_t dim) {
+        return pool.GetDatasetAndCreate(dim, base_count, metric_type, false, 0.8, 0, 16, "multi");
+    }
 
     constexpr static const char* search_param_tmp = R"(
         {{
@@ -90,7 +97,7 @@ WarpTestIndex::GetDims() {
         work.num = base_count;
         work.min_num = base_count;
         work.query_num = 100;
-        work.metric = "ip";
+        work.metric = metric_type;
         work.build_runs = 1;
         work.search_runs = identity.name.find("Mark Remove") != std::string::npos ? 5 : 6;
         work.search_candidates = base_count;
@@ -134,6 +141,15 @@ WarpTestIndex::GenerateWarpSearchParametersString() {
 
 }  // namespace fixtures
 
+namespace {
+struct RestoreBlockSize {
+    const uint64_t original = vsag::Options::Instance().block_size_limit();
+    ~RestoreBlockSize() {
+        vsag::Options::Instance().set_block_size_limit(original);
+    }
+};
+}  // namespace
+
 TEST_CASE("WARP analysis preserves its public index type", "[ft][warp][analysis]") {
     WarpParam warp_param;
     auto index = Factory::CreateIndex(
@@ -146,19 +162,14 @@ TEST_CASE("WARP analysis preserves its public index type", "[ft][warp][analysis]
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::WarpTestIndex, "Warp Add Test", "[ft][warp]") {
-    const std::string metric_type = "ip";
-    const std::string base_quantization_str = "fp32";
-    WarpParam warp_param;
-    warp_param.base_quantization_type = base_quantization_str;
     const std::string name = "warp";
     auto search_param = GenerateWarpSearchParametersString();
     for (auto dim : GetDims()) {
         INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
-        auto param = GenerateWarpBuildParametersString(metric_type, dim, warp_param);
+        auto param = GenerateWarpBuildParametersString(metric_type, dim, WarpParam{});
         auto index = TestFactory(name, param, true);
         REQUIRE(index->GetIndexType() == vsag::IndexType::WARP);
-        auto dataset =
-            pool.GetDatasetAndCreate(dim, base_count, metric_type, false, 0.8, 0, 16, "multi");
+        auto dataset = GetMultiVectorDataset(dim);
         TestAddIndex(index, dataset, true);
         TestKnnSearch(index, dataset, search_param, 0.99, true);
         TestRangeSearch(index, dataset, search_param, 0.99, 10, true);
@@ -168,18 +179,14 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::WarpTestIndex, "Warp Add Test", "[ft][war
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::WarpTestIndex,
                              "Warp Serialize File",
                              "[ft][warp][serialization]") {
-    auto origin_size = vsag::Options::Instance().block_size_limit();
+    const RestoreBlockSize restore_block_size;
     constexpr auto size = 1024 * 1024 * 2;
-    const std::string metric_type = "ip";
-    const std::string base_quantization_str = "fp32";
-    WarpParam warp_param;
-    warp_param.base_quantization_type = base_quantization_str;
     const std::string name = "warp";
     auto search_param = GenerateWarpSearchParametersString();
     for (auto dim : GetDims()) {
         INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
         vsag::Options::Instance().set_block_size_limit(size);
-        auto param = GenerateWarpBuildParametersString(metric_type, dim, warp_param);
+        auto param = GenerateWarpBuildParametersString(metric_type, dim, WarpParam{});
         auto index = TestFactory(name, param, true);
         {
             INFO("serialize empty index");
@@ -189,8 +196,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::WarpTestIndex,
             auto deserialize_index = index2->Deserialize(serialize_binary.value());
             REQUIRE(deserialize_index.has_value());
         }
-        auto dataset =
-            pool.GetDatasetAndCreate(dim, base_count, metric_type, false, 0.8, 0, 16, "multi");
+        auto dataset = GetMultiVectorDataset(dim);
         TestBuildIndex(index, dataset, true);
         {
             INFO("serialize/deserialize by binary");
@@ -208,36 +214,28 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::WarpTestIndex,
             TestSerializeFile(index, index2, dataset, search_param, true);
         }
     }
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::WarpTestIndex, "Warp IP Multiple Dims", "[ft][warp]") {
-    WarpParam warp_param;
-    warp_param.base_quantization_type = "fp32";
     const std::string name = "warp";
     auto search_param = GenerateWarpSearchParametersString();
     for (auto dim : {16, 128, 256}) {
-        auto param = GenerateWarpBuildParametersString("ip", dim, warp_param);
+        auto param = GenerateWarpBuildParametersString(metric_type, dim, WarpParam{});
         auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, "ip", false, 0.8, 0, 16, "multi");
+        auto dataset = GetMultiVectorDataset(dim);
         TestBuildIndex(index, dataset, true);
         TestKnnSearch(index, dataset, search_param, 0.99, true);
     }
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::WarpTestIndex, "Warp Mark Remove", "[ft][remove][warp]") {
-    const std::string metric_type = "ip";
-    const std::string base_quantization_str = "fp32";
-    WarpParam warp_param;
-    warp_param.base_quantization_type = base_quantization_str;
     const std::string name = "warp";
     auto search_param = GenerateWarpSearchParametersString();
     for (auto dim : GetDims()) {
         INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
-        auto param = GenerateWarpBuildParametersString(metric_type, dim, warp_param);
+        auto param = GenerateWarpBuildParametersString(metric_type, dim, WarpParam{});
         auto index = TestFactory(name, param, true);
-        auto dataset =
-            pool.GetDatasetAndCreate(dim, base_count, metric_type, false, 0.8, 0, 16, "multi");
+        auto dataset = GetMultiVectorDataset(dim);
         TestBuildIndex(index, dataset, true);
 
         auto base_num = dataset->base_->GetNumElements();
@@ -271,13 +269,15 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::WarpTestIndex, "Warp Mark Remove", "[ft][
         REQUIRE(index->GetNumElements() == base_num - remove_count);
         REQUIRE(index->GetNumberRemoved() == remove_count);
 
-        // removed ids must not appear in search results
+        // A query for any deleted row must exclude the entire removed set.
+        const std::unordered_set<int64_t> removed_labels(remove_ids.begin(), remove_ids.end());
         for (int64_t i = 0; i < remove_count; ++i) {
             auto query = fixtures::get_one_query(dataset->base_, static_cast<int>(i));
             auto search_result = index->KnnSearch(query, 10, search_param);
             REQUIRE(search_result.has_value());
+            REQUIRE(search_result.value()->GetDim() == 10);
             for (int64_t j = 0; j < search_result.value()->GetDim(); ++j) {
-                REQUIRE(search_result.value()->GetIds()[j] != ids[i]);
+                REQUIRE(removed_labels.count(search_result.value()->GetIds()[j]) == 0);
             }
         }
     }
@@ -303,6 +303,8 @@ TEST_CASE("WARP native distance contract", "[warp][distance_contract]") {
     REQUIRE(index->CheckFeature(IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID));
     auto searched = index->KnnSearch(data, 1, "{}", FilterPtr{});
     REQUIRE(searched.has_value());
+    REQUIRE(searched.value()->GetDim() == 1);
+    REQUIRE(searched.value()->GetIds()[0] == label);
     auto distance = index->CalcDistanceById(data, label);
     REQUIRE(distance.has_value());
     REQUIRE(distance.value() == searched.value()->GetDistances()[0]);

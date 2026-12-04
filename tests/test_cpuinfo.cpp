@@ -16,12 +16,10 @@
 #include <cpuinfo.h>
 
 #include <catch2/catch_test_macros.hpp>
-#include <iostream>
-
-#include "functest.h"
 
 TEST_CASE("Test CPU Info", "[ft][cpu_info]") {
-    cpuinfo_initialize();
-    fixtures::logger::debug << cpuinfo_get_processors_count() << std::endl;
+    REQUIRE(cpuinfo_initialize());
+    const auto processor_count = cpuinfo_get_processors_count();
     cpuinfo_deinitialize();
+    CHECK(processor_count > 0);
 }

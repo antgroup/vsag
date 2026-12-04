@@ -34,55 +34,14 @@
 #include "framework/daily_test_plan.h"
 #include "functest.h"
 #include "impl/allocator/safe_allocator.h"
+#include "index/pyramid/pyramid_test_fixture.h"
 #include "storage/serialization_tags.h"
 #include "storage/stream_reader.h"
 #include "storage/streaming_serialization_test_utils.h"
 #include "test_index.h"
 #include "vsag/vsag.h"
 
-struct PyramidParam {
-    std::vector<int> no_build_levels = std::vector<int>{0, 1, 2};
-    std::string base_quantization_type = "fp32";
-    std::string precise_quantization_type = "fp32";
-    std::string graph_type = "nsw";
-    bool use_reorder = false;
-    bool support_duplicate = false;
-    uint64_t rabitq_bits_per_dim_base = 1;
-    bool fast_encode_rabitq = true;
-    std::optional<std::string> root_graph_type;
-    std::optional<std::string> graph_storage_type;
-};
-
 namespace fixtures {
-class PyramidTestIndex : public fixtures::TestIndex {
-public:
-    static std::string
-    GeneratePyramidBuildParametersString(const std::string& metric_type,
-                                         int64_t dim,
-                                         const PyramidParam& param);
-
-    static std::string
-    GeneratePyramidSearchParametersString(
-        int64_t ef_search,
-        double timeout_ms = static_cast<double>(std::numeric_limits<uint32_t>::max()));
-
-    static TestDatasetPool pool;
-
-    static std::vector<int> dims;
-
-    static std::vector<std::vector<int>> levels;
-
-    constexpr static uint64_t base_count = 1000;
-
-    constexpr static const char* search_param_tmp = R"(
-        {{
-            "pyramid": {{
-                "ef_search": {},
-                "timeout_ms": {}
-            }}
-        }})";
-};
-
 TestDatasetPool PyramidTestIndex::pool{};
 std::vector<int> PyramidTestIndex::dims = fixtures::get_common_used_dims(1);
 std::vector<std::vector<int>> PyramidTestIndex::levels{{0, 1}, {0, 2}, {0, 1, 2}};
@@ -243,6 +202,41 @@ private:
 
 }  // namespace
 
+namespace {
+
+struct PyramidPathBuildInput {
+    static constexpr auto name = "pyramid";
+
+    PyramidPathBuildInput(const std::string& metric,
+                          int64_t dim,
+                          uint64_t count,
+                          const PyramidParam& build)
+        : build_params(
+              fixtures::PyramidTestIndex::GeneratePyramidBuildParametersString(metric, dim, build)),
+          metric(metric),
+          dim(dim),
+          count(count) {
+    }
+
+    vsag::IndexPtr
+    Create() const {
+        return fixtures::TestIndex::TestFactory(name, build_params, true);
+    }
+
+    fixtures::TestDatasetPtr
+    MakeDataset() const {
+        return fixtures::PyramidTestIndex::pool.GetDatasetAndCreate(
+            dim, count, metric, /*with_path=*/true);
+    }
+
+    std::string build_params;
+    std::string metric;
+    int64_t dim;
+    uint64_t count;
+};
+
+}  // namespace
+
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Build & ContinueAdd Test",
                              "[ft][build][pyramid][pipnn]") {
@@ -267,7 +261,6 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
         pyramid_param.base_quantization_type = "rabitq";
         pyramid_param.precise_quantization_type = "fp32";
     }
-    const std::string name = "pyramid";
     auto search_param = GeneratePyramidSearchParametersString(100);
     for (auto& dim : dims) {
         INFO(fmt::format("metric_type={}, dim={}, graph_type={}, use_reorder={}, immutable={}",
@@ -276,10 +269,10 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                          pyramid_param.graph_type,
                          use_reorder,
                          immutable));
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
         REQUIRE(index->GetIndexType() == vsag::IndexType::PYRAMID);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        auto dataset = input.MakeDataset();
         TestContinueAdd(index, dataset, true);
         if (immutable) {
             index->SetImmutable();
@@ -300,16 +293,19 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     const auto metric_type =
         DAILY_GENERATE(std::string("l2"), std::string("ip"), std::string("cosine"));
     CAPTURE(graph_type, root_graph_type, metric_type);
+    constexpr int64_t dim = 128;
+    constexpr uint64_t count = 1000;
+    constexpr uint64_t build_threads = 4;
     PyramidParam pyramid_param;
     pyramid_param.graph_type = graph_type;
     pyramid_param.root_graph_type = root_graph_type;
     pyramid_param.no_build_levels = {1, 2};
-    auto param_json = vsag::JsonType::Parse(
-        GeneratePyramidBuildParametersString(metric_type, 128, pyramid_param));
-    param_json["index_param"]["build_thread_count"].SetUint64(4);
+    const PyramidPathBuildInput input(metric_type, dim, count, pyramid_param);
+    auto param_json = vsag::JsonType::Parse(input.build_params);
+    param_json["index_param"]["build_thread_count"].SetUint64(build_threads);
     const auto param = param_json.Dump();
     auto index = TestFactory("pyramid", param, true);
-    auto dataset = pool.GetDatasetAndCreate(128, 1000, metric_type, /*with_path=*/true);
+    auto dataset = input.MakeDataset();
     const auto search_param = GeneratePyramidSearchParametersString(200);
 
     TestContinueAdd(index, dataset, true);
@@ -382,11 +378,10 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     const auto metric_type = "l2";
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
-    const auto param =
-        GeneratePyramidBuildParametersString(metric_type, dims.front(), pyramid_param);
-    auto index = TestFactory("pyramid", param, true);
-    auto dataset =
-        pool.GetDatasetAndCreate(dims.front(), base_count, metric_type, /*with_path=*/true);
+    CAPTURE(pyramid_param.graph_type);
+    const PyramidPathBuildInput input(metric_type, dims.front(), base_count, pyramid_param);
+    auto index = input.Create();
+    const auto dataset = input.MakeDataset();
     TestBuildIndex(index, dataset, true);
 
     REQUIRE(index->SetImmutable().has_value());
@@ -412,6 +407,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid multi-bit RaBitQ fast encoding",
                              "[ft][pyramid][rabitq][pipnn]") {
     constexpr int64_t dim = 64;
+    constexpr auto metric = "l2";
     constexpr uint64_t count = 256;
     const bool fast_encode = DAILY_GENERATE(false, true);
 
@@ -424,27 +420,30 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     pyramid_param.rabitq_bits_per_dim_base = 8;
     pyramid_param.fast_encode_rabitq = fast_encode;
 
-    CAPTURE(fast_encode);
-    auto param = GeneratePyramidBuildParametersString("l2", dim, pyramid_param);
+    CAPTURE(fast_encode, pyramid_param.graph_type);
+    auto param = GeneratePyramidBuildParametersString(metric, dim, pyramid_param);
     auto index = TestFactory("pyramid", param, true);
-    auto dataset = pool.GetDatasetAndCreate(dim, count, "l2", /*with_path=*/true);
+    auto dataset = pool.GetDatasetAndCreate(dim, count, metric, /*with_path=*/true);
     TestBuildIndex(index, dataset, true);
+    constexpr int64_t topk = 5;
+    const auto search_params = GeneratePyramidSearchParametersString(100);
     auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto result = index->KnnSearch(query, 5, GeneratePyramidSearchParametersString(100));
+    auto result = index->KnnSearch(query, topk, search_params);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() > 0);
-    REQUIRE(result.value()->GetDim() <= 5);
+    REQUIRE(result.value()->GetDim() <= topk);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid split RaBitQ builds with ODescent",
                              "[ft][pyramid][rabitq]") {
     constexpr int64_t dim = 64;
+    constexpr auto metric = "l2";
     constexpr uint64_t count = 256;
     constexpr auto parameter_temp = R"(
     {{
         "dtype": "float32",
-        "metric_type": "l2",
+        "metric_type": "{}",
         "dim": {},
         "index_param": {{
             "max_degree": 32,
@@ -463,15 +462,17 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
         }}
     }})";
 
-    auto index = TestFactory("pyramid", fmt::format(parameter_temp, dim), true);
-    auto dataset = pool.GetDatasetAndCreate(dim, count, "l2", /*with_path=*/true);
+    auto index = TestFactory("pyramid", fmt::format(parameter_temp, metric, dim), true);
+    auto dataset = pool.GetDatasetAndCreate(dim, count, metric, /*with_path=*/true);
     TestBuildIndex(index, dataset, true);
 
+    constexpr int64_t topk = 5;
+    const auto search_params = GeneratePyramidSearchParametersString(100);
     auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto result = index->KnnSearch(query, 5, GeneratePyramidSearchParametersString(100));
+    auto result = index->KnnSearch(query, topk, search_params);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() > 0);
-    REQUIRE(result.value()->GetDim() <= 5);
+    REQUIRE(result.value()->GetDim() <= topk);
     REQUIRE_NOTHROW(index->GetStats());
 }
 
@@ -479,11 +480,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid split RaBitQ promotes without raw vectors",
                              "[ft][pyramid][rabitq][add][pipnn]") {
     constexpr int64_t dim = 64;
+    constexpr auto metric = "l2";
     constexpr uint64_t count = 128;
     constexpr auto parameter_temp = R"(
     {{
         "dtype": "float32",
-        "metric_type": "l2",
+        "metric_type": "{}",
         "dim": {},
         "index_param": {{
             "max_degree": 16,
@@ -502,22 +504,23 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
     const auto graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     CAPTURE(graph_type);
-    auto param_json = vsag::JsonType::Parse(fmt::format(parameter_temp, dim));
+    auto param_json = vsag::JsonType::Parse(fmt::format(parameter_temp, metric, dim));
     param_json[vsag::INDEX_PARAM]["graph_type"].SetString(graph_type);
     auto param = param_json.Dump();
     auto index = TestFactory("pyramid", param, true);
-    auto dataset = pool.GetDatasetAndCreate(dim, count, "l2", /*with_path=*/true);
+    auto dataset = pool.GetDatasetAndCreate(dim, count, metric, /*with_path=*/true);
     TestBuildIndex(index, dataset, true);
 
+    constexpr int64_t topk = 5;
+    const auto search_params = GeneratePyramidSearchParametersString(100);
     auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto result = index->KnnSearch(query, 5, GeneratePyramidSearchParametersString(100));
+    auto result = index->KnnSearch(query, topk, search_params);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() > 0);
     REQUIRE_NOTHROW(index->GetStats());
 
     auto restored = TestFactory("pyramid", param, true);
-    TestSerializeBinarySet(
-        index, restored, dataset, GeneratePyramidSearchParametersString(100), true);
+    TestSerializeBinarySet(index, restored, dataset, search_params, true);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
@@ -525,6 +528,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "[ft][pyramid][rabitq_split][MRLE][pipnn]") {
     constexpr int64_t dim = 64;
     constexpr uint64_t count = 256;
+    constexpr auto metric = "l2";
+    constexpr int64_t topk = 5;
 
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
@@ -534,55 +539,71 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     pyramid_param.use_reorder = true;
     pyramid_param.rabitq_bits_per_dim_base = 3;
 
-    auto param_json =
-        vsag::JsonType::Parse(GeneratePyramidBuildParametersString("l2", dim, pyramid_param));
+    CAPTURE(pyramid_param.graph_type);
+    const PyramidPathBuildInput input(metric, dim, count, pyramid_param);
+    auto param_json = vsag::JsonType::Parse(input.build_params);
     param_json["index_param"]["tq_chain"].SetString("mrle, rabitq");
     param_json["index_param"]["mrle_dim"].SetInt(32);
     param_json["index_param"]["rabitq_bits_per_dim_precise"].SetInt(5);
 
-    auto index = TestFactory("pyramid", param_json.Dump(), true);
-    auto dataset = pool.GetDatasetAndCreate(dim, count, "l2", /*with_path=*/true);
+    const auto build_params = param_json.Dump();
+    const auto search_params = GeneratePyramidSearchParametersString(100);
+    auto index = TestFactory("pyramid", build_params, true);
+    auto dataset = input.MakeDataset();
     TestBuildIndex(index, dataset, true);
     auto query = fixtures::get_one_query(dataset->query_, 0);
-    auto result = index->KnnSearch(query, 5, GeneratePyramidSearchParametersString(100));
+    auto result = index->KnnSearch(query, topk, search_params);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() > 0);
-    REQUIRE(result.value()->GetDim() <= 5);
+    REQUIRE(result.value()->GetDim() <= topk);
     REQUIRE_NOTHROW(index->GetStats());
 
-    auto restored = TestFactory("pyramid", param_json.Dump(), true);
-    TestSerializeBinarySet(
-        index, restored, dataset, GeneratePyramidSearchParametersString(100), true);
+    auto restored = TestFactory("pyramid", build_params, true);
+    TestSerializeBinarySet(index, restored, dataset, search_params, true);
 
     std::stringstream stream;
     REQUIRE(index->SerializeStreaming(stream).has_value());
-    auto streamed = TestFactory("pyramid", param_json.Dump(), true);
+    auto streamed = TestFactory("pyramid", build_params, true);
     REQUIRE(streamed->DeserializeStreaming(stream).has_value());
     REQUIRE_NOTHROW(streamed->GetStats());
 }
+
+namespace {
+
+constexpr int duplicate_path_search_ef = 20;
+constexpr std::array<float, 4> duplicate_path_vector{1.0F, 2.0F, 3.0F, 4.0F};
+constexpr std::array<float, 4> distinct_path_vector{4.0F, 3.0F, 2.0F, 1.0F};
+
+vsag::IndexPtr
+CreateDuplicatePathIndex(const std::string& graph_type) {
+    PyramidParam build;
+    build.no_build_levels = {0, 1, 2};
+    build.support_duplicate = true;
+    build.graph_type = graph_type;
+    const auto params = fixtures::PyramidTestIndex::GeneratePyramidBuildParametersString(
+        "l2", duplicate_path_vector.size(), build);
+    return fixtures::TestIndex::TestFactory("pyramid", params, true);
+}
+
+}  // namespace
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Duplicate Path Semantics Same Path",
                              "[ft][build][pyramid][pipnn]") {
     const auto graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     CAPTURE(graph_type);
-    PyramidParam pyramid_param;
-    pyramid_param.no_build_levels = {0, 1, 2};
-    pyramid_param.support_duplicate = true;
-    pyramid_param.graph_type = graph_type;
+    auto index = CreateDuplicatePathIndex(graph_type);
+    const auto search_params = GeneratePyramidSearchParametersString(duplicate_path_search_ef);
 
-    const auto param = GeneratePyramidBuildParametersString("l2", 4, pyramid_param);
-    auto index = TestFactory("pyramid", param, true);
-
-    const std::array<float, 4> shared_vector{1.0F, 2.0F, 3.0F, 4.0F};
-    const std::array<float, 4> other_vector{4.0F, 3.0F, 2.0F, 1.0F};
-    auto base = MakeDenseDataset(
-        {shared_vector, shared_vector, other_vector}, {101, 102, 103}, {"a/d/f", "a/d/f", "b/e/g"});
+    auto base =
+        MakeDenseDataset({duplicate_path_vector, duplicate_path_vector, distinct_path_vector},
+                         {101, 102, 103},
+                         {"a/d/f", "a/d/f", "b/e/g"});
     auto build_result = index->Build(base);
     REQUIRE(build_result.has_value());
 
-    auto query = MakeSingleQuery(shared_vector, "a/d/f");
-    auto search_result = index->KnnSearch(query, 3, GeneratePyramidSearchParametersString(20));
+    auto query = MakeSingleQuery(duplicate_path_vector, "a/d/f");
+    auto search_result = index->KnnSearch(query, 3, search_params);
     REQUIRE(search_result.has_value());
 
     auto result = search_result.value();
@@ -598,23 +619,18 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "[ft][build][pyramid][pipnn]") {
     const auto graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     CAPTURE(graph_type);
-    PyramidParam pyramid_param;
-    pyramid_param.no_build_levels = {0, 1, 2};
-    pyramid_param.support_duplicate = true;
-    pyramid_param.graph_type = graph_type;
+    auto index = CreateDuplicatePathIndex(graph_type);
+    const auto search_params = GeneratePyramidSearchParametersString(duplicate_path_search_ef);
 
-    const auto param = GeneratePyramidBuildParametersString("l2", 4, pyramid_param);
-    auto index = TestFactory("pyramid", param, true);
-
-    const std::array<float, 4> shared_vector{1.0F, 2.0F, 3.0F, 4.0F};
-    const std::array<float, 4> other_vector{4.0F, 3.0F, 2.0F, 1.0F};
-    auto base = MakeDenseDataset(
-        {shared_vector, shared_vector, other_vector}, {201, 202, 203}, {"a", "a/d/f", "b/e/g"});
+    auto base =
+        MakeDenseDataset({duplicate_path_vector, duplicate_path_vector, distinct_path_vector},
+                         {201, 202, 203},
+                         {"a", "a/d/f", "b/e/g"});
     auto build_result = index->Build(base);
     REQUIRE(build_result.has_value());
 
-    auto leaf_query = MakeSingleQuery(shared_vector, "a/d/f");
-    auto leaf_result = index->KnnSearch(leaf_query, 3, GeneratePyramidSearchParametersString(20));
+    auto leaf_query = MakeSingleQuery(duplicate_path_vector, "a/d/f");
+    auto leaf_result = index->KnnSearch(leaf_query, 3, search_params);
     REQUIRE(leaf_result.has_value());
     auto leaf_ids = CollectIds(leaf_result.value());
     REQUIRE(leaf_ids.count(202) == 1);
@@ -622,9 +638,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     REQUIRE(leaf_ids.count(203) == 0);
     RequireDistancesNearZero(leaf_result.value(), {202});
 
-    auto prefix_query = MakeSingleQuery(shared_vector, "a");
-    auto prefix_result =
-        index->KnnSearch(prefix_query, 3, GeneratePyramidSearchParametersString(20));
+    auto prefix_query = MakeSingleQuery(duplicate_path_vector, "a");
+    auto prefix_result = index->KnnSearch(prefix_query, 3, search_params);
     REQUIRE(prefix_result.has_value());
     auto prefix_ids = CollectIds(prefix_result.value());
     // Query path `a` only searches node `a`; descendants are visible only if they were folded into
@@ -640,23 +655,18 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "[ft][build][pyramid][pipnn]") {
     const auto graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     CAPTURE(graph_type);
-    PyramidParam pyramid_param;
-    pyramid_param.no_build_levels = {0, 1, 2};
-    pyramid_param.support_duplicate = true;
-    pyramid_param.graph_type = graph_type;
+    auto index = CreateDuplicatePathIndex(graph_type);
+    const auto search_params = GeneratePyramidSearchParametersString(duplicate_path_search_ef);
 
-    const auto param = GeneratePyramidBuildParametersString("l2", 4, pyramid_param);
-    auto index = TestFactory("pyramid", param, true);
-
-    const std::array<float, 4> shared_vector{1.0F, 2.0F, 3.0F, 4.0F};
-    const std::array<float, 4> other_vector{4.0F, 3.0F, 2.0F, 1.0F};
-    auto base = MakeDenseDataset(
-        {shared_vector, shared_vector, other_vector}, {301, 302, 303}, {"a/d/f", "a/d/g", "b/e/g"});
+    auto base =
+        MakeDenseDataset({duplicate_path_vector, duplicate_path_vector, distinct_path_vector},
+                         {301, 302, 303},
+                         {"a/d/f", "a/d/g", "b/e/g"});
     auto build_result = index->Build(base);
     REQUIRE(build_result.has_value());
 
-    auto query_adf = MakeSingleQuery(shared_vector, "a/d/f");
-    auto result_adf = index->KnnSearch(query_adf, 3, GeneratePyramidSearchParametersString(20));
+    auto query_adf = MakeSingleQuery(duplicate_path_vector, "a/d/f");
+    auto result_adf = index->KnnSearch(query_adf, 3, search_params);
     REQUIRE(result_adf.has_value());
     auto ids_adf = CollectIds(result_adf.value());
     REQUIRE(ids_adf.count(301) == 1);
@@ -664,8 +674,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     REQUIRE(ids_adf.count(303) == 0);
     RequireDistancesNearZero(result_adf.value(), {301});
 
-    auto query_adg = MakeSingleQuery(shared_vector, "a/d/g");
-    auto result_adg = index->KnnSearch(query_adg, 3, GeneratePyramidSearchParametersString(20));
+    auto query_adg = MakeSingleQuery(duplicate_path_vector, "a/d/g");
+    auto result_adg = index->KnnSearch(query_adg, 3, search_params);
     REQUIRE(result_adg.has_value());
     auto ids_adg = CollectIds(result_adg.value());
     REQUIRE(ids_adg.count(301) == 0);
@@ -673,8 +683,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     REQUIRE(ids_adg.count(303) == 0);
     RequireDistancesNearZero(result_adg.value(), {302});
 
-    auto query_ad = MakeSingleQuery(shared_vector, "a/d");
-    auto result_ad = index->KnnSearch(query_ad, 3, GeneratePyramidSearchParametersString(20));
+    auto query_ad = MakeSingleQuery(duplicate_path_vector, "a/d");
+    auto result_ad = index->KnnSearch(query_ad, 3, search_params);
     REQUIRE(result_ad.has_value());
     auto ids_ad = CollectIds(result_ad.value());
     REQUIRE(ids_ad.count(301) == 1);
@@ -688,28 +698,23 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "[ft][build][pyramid][pipnn]") {
     const auto graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     CAPTURE(graph_type);
-    PyramidParam pyramid_param;
-    pyramid_param.no_build_levels = {0, 1, 2};
-    pyramid_param.support_duplicate = true;
-    pyramid_param.graph_type = graph_type;
+    auto index = CreateDuplicatePathIndex(graph_type);
+    const auto search_params = GeneratePyramidSearchParametersString(duplicate_path_search_ef);
 
-    const auto param = GeneratePyramidBuildParametersString("l2", 4, pyramid_param);
-    auto index = TestFactory("pyramid", param, true);
-
-    const std::array<float, 4> shared_vector{1.0F, 2.0F, 3.0F, 4.0F};
-    auto base = MakeDenseDataset({shared_vector, shared_vector}, {401, 402}, {"a/d/f", "b/e/g"});
+    auto base = MakeDenseDataset(
+        {duplicate_path_vector, duplicate_path_vector}, {401, 402}, {"a/d/f", "b/e/g"});
     auto build_result = index->Build(base);
     REQUIRE(build_result.has_value());
 
-    auto query_adf = MakeSingleQuery(shared_vector, "a/d/f");
-    auto result_adf = index->KnnSearch(query_adf, 2, GeneratePyramidSearchParametersString(20));
+    auto query_adf = MakeSingleQuery(duplicate_path_vector, "a/d/f");
+    auto result_adf = index->KnnSearch(query_adf, 2, search_params);
     REQUIRE(result_adf.has_value());
     auto ids_adf = CollectIds(result_adf.value());
     REQUIRE(ids_adf.count(401) == 1);
     REQUIRE(ids_adf.count(402) == 0);
 
-    auto query_a = MakeSingleQuery(shared_vector, "a");
-    auto result_a = index->KnnSearch(query_a, 2, GeneratePyramidSearchParametersString(20));
+    auto query_a = MakeSingleQuery(duplicate_path_vector, "a");
+    auto result_a = index->KnnSearch(query_a, 2, search_params);
     REQUIRE(result_a.has_value());
     auto ids_a = CollectIds(result_a.value());
     REQUIRE(ids_a.count(402) == 0);
@@ -751,8 +756,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     REQUIRE(search_result.has_value());
     REQUIRE(search_result.value()->GetDim() == topk);
 
-    auto threshold_result =
-        index->KnnSearch(query, topk, R"({"threshold": 0.0, "pyramid": {"ef_search": 5}})");
+    const auto threshold_params =
+        fmt::format(R"({{"threshold": 0.0, "pyramid": {{"ef_search": {}}}}})", ef_search);
+    auto threshold_result = index->KnnSearch(query, topk, threshold_params);
     REQUIRE(threshold_result.has_value());
     REQUIRE(threshold_result.value()->GetDim() == 1);
 }
@@ -791,13 +797,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     std::string base_quantization_str = DAILY_GENERATE("fp32");
     PyramidParam pyramid_param;
     pyramid_param.no_build_levels = {0, 1, 2};
-    const std::string name = "pyramid";
     auto search_param = GeneratePyramidSearchParametersString(100);
     for (auto& dim : dims) {
         INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        auto dataset = input.MakeDataset();
         TestAddIndex(index, dataset, true);
         TestKnnSearch(index, dataset, search_param, 0.94, true);
         TestFilterSearch(index, dataset, search_param, 0.94, true);
@@ -814,7 +819,6 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "[ft][build][pyramid][pipnn]") {
     auto metric_type = DAILY_GENERATE("l2");
     std::string base_quantization_str = DAILY_GENERATE("fp32");
-    const std::string name = "pyramid";
     auto search_param = GeneratePyramidSearchParametersString(100);
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
@@ -825,10 +829,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              dim,
                              fmt::join(level, ",")));
             pyramid_param.no_build_levels = level;
-            auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-            auto index = TestFactory(name, param, true);
-            auto dataset =
-                pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+            const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+            auto index = input.Create();
+            auto dataset = input.MakeDataset();
             TestContinueAdd(index, dataset, true);
             TestKnnSearch(index, dataset, search_param, 0.94, true);
             TestFilterSearch(index, dataset, search_param, 0.94, true);
@@ -845,17 +848,20 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     auto metric_type = DAILY_GENERATE("l2");
     std::string base_quantization_str = DAILY_GENERATE("fp32");
     const std::string name = "pyramid";
-    auto search_param = GeneratePyramidSearchParametersString(100);
-    constexpr static const char* search_param_with_hops_limit =
-        R"({"pyramid":{"ef_search":100,"hops_limit":200}})";
-    constexpr static const char* search_param_invalid_hops_limit =
-        R"({"pyramid":{"ef_search":100,"hops_limit":50}})";
-    constexpr static const char* search_param_for_hops_statistics =
-        R"({"pyramid":{"ef_search":1,"hops_limit":2}})";
-    constexpr static const char* search_param_without_hops_limit_for_statistics =
-        R"({"pyramid":{"ef_search":1}})";
-    constexpr static const char* search_param_ignored_hops_limit_for_statistics =
-        R"({"pyramid":{"ef_search":1,"hops_limit":1}})";
+    constexpr int search_ef = 100;
+    constexpr int statistics_ef = 1;
+    constexpr int statistics_hops_limit = 2;
+    const auto search_param = GeneratePyramidSearchParametersString(search_ef);
+    const auto with_hops_limit = [](int ef, int limit) {
+        return fmt::format(R"({{"pyramid":{{"ef_search":{},"hops_limit":{}}}}})", ef, limit);
+    };
+    const auto search_param_with_hops_limit = with_hops_limit(search_ef, 200);
+    const auto search_param_invalid_hops_limit = with_hops_limit(search_ef, 50);
+    const auto search_param_for_hops_statistics =
+        with_hops_limit(statistics_ef, statistics_hops_limit);
+    const auto search_param_without_hops_limit_for_statistics =
+        fmt::format(R"({{"pyramid":{{"ef_search":{}}}}})", statistics_ef);
+    const auto search_param_ignored_hops_limit_for_statistics = with_hops_limit(statistics_ef, 1);
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     std::vector<std::vector<int>> tmp_levels = {{1, 2}, {0, 1, 2}};
@@ -868,9 +874,23 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
             pyramid_param.no_build_levels = level;
             auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
             auto index = TestFactory(name, param, true);
-            auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type);
-            auto tmp_paths = dataset->query_->GetPaths();
-            dataset->query_->Paths(nullptr);
+            const auto pooled =
+                pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/false);
+            // The pool shares one query descriptor across all three search modes.
+            // Borrow its data but omit paths without mutating the pooled descriptor.
+            auto dataset = std::make_shared<fixtures::TestDataset>(*pooled);
+            const auto& source = pooled->query_;
+            auto pathless_query = vsag::Dataset::Make()
+                                      ->NumElements(source->GetNumElements())
+                                      ->Dim(source->GetDim())
+                                      ->Ids(source->GetIds())
+                                      ->Float32Vectors(source->GetFloat32Vectors())
+                                      ->AttributeSets(source->GetAttributeSets())
+                                      ->Owner(false);
+            REQUIRE(pathless_query->GetPaths() == nullptr);
+            dataset->query_ = pathless_query;
+            dataset->filter_query_ = pathless_query;
+            dataset->range_query_ = pathless_query;
             TestContinueAdd(index, dataset, true);
             auto has_root = level[0] != 0;
             TestKnnSearch(index, dataset, search_param, 0.94, has_root);
@@ -886,14 +906,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                 const auto ignored_hops = SearchAndGetHops(
                     index, query, dataset->top_k, search_param_ignored_hops_limit_for_statistics);
                 REQUIRE(unlimited_hops > limited_hops);
-                REQUIRE(limited_hops <= 2);
+                REQUIRE(limited_hops <= statistics_hops_limit);
                 REQUIRE(ignored_hops == unlimited_hops);
             }
             TestFilterSearch(index, dataset, search_param, 0.94, has_root);
             TestRangeSearch(index, dataset, search_param, 0.94, 10, has_root);
             TestCalcDistanceById(index, dataset, 1e-5, true);
             TestMultiQueryBatchCalcDistanceById(index, dataset, 1e-5, true);
-            dataset->query_->Paths(tmp_paths);
         }
     }
 }
@@ -901,7 +920,6 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Serialize File",
                              "[ft][pyramid][serialization][serialize][pipnn]") {
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     auto size = DAILY_GENERATE(1024 * 1024 * 2);
     auto metric_type = DAILY_GENERATE("l2");
     auto use_reorder = DAILY_GENERATE(true, false);
@@ -913,36 +931,36 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
         pyramid_param.base_quantization_type = "rabitq";
         pyramid_param.precise_quantization_type = "fp32";
     }
-    const std::string name = "pyramid";
     auto search_param = GeneratePyramidSearchParametersString(100);
     for (auto& dim : dims) {
         INFO(fmt::format("metric_type={}, dim={}, use_reorder={}", metric_type, dim, use_reorder));
-        vsag::Options::Instance().set_block_size_limit(size);
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
+        const BlockSizeLimitGuard block_size(size);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
         SECTION("serialize empty index") {
-            auto index2 = TestFactory(name, param, true);
+            auto index2 = input.Create();
             auto serialize_binary = index->Serialize();
             REQUIRE(serialize_binary.has_value());
             auto deserialize_index = index2->Deserialize(serialize_binary.value());
             REQUIRE(deserialize_index.has_value());
         }
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        auto dataset = input.MakeDataset();
         TestBuildIndex(index, dataset, true);
         SECTION("serialize/deserialize by binary") {
-            auto index2 = TestFactory(name, param, true);
+            auto index2 = input.Create();
             TestSerializeBinarySet(index, index2, dataset, search_param, true);
         }
         SECTION("serialize/deserialize by readerset") {
-            auto index2 = TestFactory(name, param, true);
-            TestSerializeReaderSet(index, index2, dataset, search_param, name, true);
+            auto index2 = input.Create();
+            TestSerializeReaderSet(
+                index, index2, dataset, search_param, PyramidPathBuildInput::name, true);
         }
         SECTION("serialize/deserialize by file") {
-            auto index2 = TestFactory(name, param, true);
+            auto index2 = input.Create();
             TestSerializeFile(index, index2, dataset, search_param, true);
         }
         SECTION("streaming serialize/deserialize/load") {
-            auto index2 = TestFactory(name, param, true);
+            auto index2 = input.Create();
             std::stringstream stream;
             REQUIRE(index->SerializeStreaming(stream).has_value());
             const auto bytes = stream.str();
@@ -957,7 +975,6 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
             TestKnnSearch(loaded.value(), dataset, search_param, 0.94, true);
         }
     }
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
@@ -971,16 +988,16 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     pyramid_param.root_graph_type = "multi_layer";
     pyramid_param.graph_storage_type = graph_storage_type;
     pyramid_param.graph_type = graph_type;
-    const auto param = GeneratePyramidBuildParametersString("l2", 16, pyramid_param);
-    auto index = TestFactory("pyramid", param, true);
-    auto dataset = pool.GetDatasetAndCreate(16, 1000, "l2", /*with_path=*/true);
+    const PyramidPathBuildInput input("l2", 16, 1000, pyramid_param);
+    auto index = input.Create();
+    const auto dataset = input.MakeDataset();
     TestBuildIndex(index, dataset, true);
     const auto search_param = GeneratePyramidSearchParametersString(100);
 
     SECTION("binary set serialization") {
         auto binary_set = index->Serialize();
         REQUIRE(binary_set.has_value());
-        auto restored = TestFactory("pyramid", param, true);
+        auto restored = input.Create();
         REQUIRE(restored->Deserialize(binary_set.value()).has_value());
         TestKnnSearch(restored, dataset, search_param, 0.94, true);
     }
@@ -989,7 +1006,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
         std::stringstream stream;
         REQUIRE(index->SerializeStreaming(stream).has_value());
         const auto bytes = stream.str();
-        auto restored = TestFactory("pyramid", param, true);
+        auto restored = input.Create();
         std::stringstream deserialize_stream(bytes);
         REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
         TestKnnSearch(restored, dataset, search_param, 0.94, true);
@@ -1007,6 +1024,7 @@ TEST_CASE("Pyramid applies root graph type per hierarchy",
     CAPTURE(graph_type);
     constexpr int64_t dim = 16;
     constexpr int64_t count = 1000;
+    constexpr int64_t topk = 10;
     std::vector<float> vectors(count * dim);
     std::vector<int64_t> ids(count);
     std::vector<std::string> paths(count, "");
@@ -1015,7 +1033,7 @@ TEST_CASE("Pyramid applies root graph type per hierarchy",
         vectors[i * dim] = static_cast<float>(i);
     }
     const std::string params = R"({
-        "dtype":"float32","metric_type":"l2","dim":16,
+        "dtype":"float32","metric_type":"l2",
         "index_param":{
             "base_quantization_type":"fp32","use_reorder":false,
             "graph_type":"nsw","max_degree":32,"ef_construction":100,
@@ -1027,6 +1045,7 @@ TEST_CASE("Pyramid applies root graph type per hierarchy",
         }
     })";
     auto params_json = nlohmann::json::parse(params);
+    params_json["dim"] = dim;
     params_json["index_param"]["graph_type"] = graph_type;
     auto index = vsag::Factory::CreateIndex("pyramid", params_json.dump());
     REQUIRE(index.has_value());
@@ -1053,9 +1072,9 @@ TEST_CASE("Pyramid applies root graph type per hierarchy",
                      ->Float32Vectors(vectors.data() + 321 * dim)
                      ->Owner(false);
     auto result = index.value()->KnnSearch(
-        query, 10, R"({"pyramid":{"ef_search":100,"hierarchies":["multi"]}})");
+        query, topk, R"({"pyramid":{"ef_search":100,"hierarchies":["multi"]}})");
     REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 10);
+    REQUIRE(result.value()->GetDim() == topk);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
@@ -1065,9 +1084,9 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     pyramid_param.no_build_levels = {0, 1, 2};
-    const auto param = GeneratePyramidBuildParametersString("l2", 16, pyramid_param);
-    auto index = TestFactory("pyramid", param, true);
-    auto dataset = pool.GetDatasetAndCreate(16, 200, "l2", /*with_path=*/true);
+    const PyramidPathBuildInput input("l2", 16, 200, pyramid_param);
+    auto index = input.Create();
+    const auto dataset = input.MakeDataset();
     TestBuildIndex(index, dataset, true);
 
     std::stringstream stream;
@@ -1077,7 +1096,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
     SECTION("skips unknown non-critical block") {
         auto mutated = InsertUnknownStreamingBlock(bytes, false);
-        auto restored = TestFactory("pyramid", param, true);
+        auto restored = input.Create();
         std::stringstream deserialize_stream(mutated);
         REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
         REQUIRE(restored->GetNumElements() == expected_count);
@@ -1090,7 +1109,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
     SECTION("rejects unknown critical block") {
         auto mutated = InsertUnknownStreamingBlock(bytes, true);
-        auto restored = TestFactory("pyramid", param, true);
+        auto restored = input.Create();
         std::stringstream deserialize_stream(mutated);
         REQUIRE_FALSE(restored->DeserializeStreaming(deserialize_stream).has_value());
 
@@ -1100,7 +1119,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
     SECTION("rejects missing required block") {
         auto mutated = EraseStreamingBlock(bytes, vsag::StreamSerializationTag::BASE_CODES);
-        auto restored = TestFactory("pyramid", param, true);
+        auto restored = input.Create();
         std::stringstream deserialize_stream(mutated);
         REQUIRE_FALSE(restored->DeserializeStreaming(deserialize_stream).has_value());
 
@@ -1112,24 +1131,21 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Clone",
                              "[ft][clone][pyramid][pipnn]") {
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     auto size = DAILY_GENERATE(1024 * 1024 * 2);
     auto metric_type = DAILY_GENERATE("l2");
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     pyramid_param.no_build_levels = {0, 1, 2};
-    const std::string name = "pyramid";
     auto search_param = GeneratePyramidSearchParametersString(100);
     for (auto& dim : dims) {
         INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
-        vsag::Options::Instance().set_block_size_limit(size);
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        const BlockSizeLimitGuard block_size(size);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        auto dataset = input.MakeDataset();
         TestBuildIndex(index, dataset, true);
         TestClone(index, dataset, search_param);
     }
-    vsag::Options::Instance().set_block_size_limit(origin_size);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
@@ -1147,14 +1163,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
         pyramid_param.base_quantization_type = "rabitq";
         pyramid_param.precise_quantization_type = "fp32";
     }
-    const std::string name = "pyramid";
     auto search_param = GeneratePyramidSearchParametersString(100);
     for (auto& dim : dims) {
         INFO(fmt::format("metric_type={}, dim={}, use_reorder={}", metric_type, dim, use_reorder));
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto index2 = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        auto index2 = input.Create();
+        auto dataset = input.MakeDataset();
         TestBuildIndex(index, dataset, true);
         TestExportModel(index, index2, dataset, search_param);
     }
@@ -1164,7 +1179,6 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Build Test With Random Allocator",
                              "[ft][build][pyramid][pipnn]") {
     auto allocator = std::make_shared<fixtures::RandomAllocator>();
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     auto size = DAILY_GENERATE(1024 * 1024 * 2);
     const auto build_case =
         DAILY_GENERATE(std::make_pair(std::string("l2"), std::string("nsw")),
@@ -1177,18 +1191,17 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     PyramidParam pyramid_param;
     pyramid_param.graph_type = graph_type;
     pyramid_param.no_build_levels = {0, 1, 2};
-    const std::string name = "pyramid";
-    for (auto& dim : dims) {
-        INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
-        vsag::Options::Instance().set_block_size_limit(size);
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = vsag::Factory::CreateIndex(name, param, allocator.get());
+    for (const auto dim : dims) {
+        CAPTURE(metric_type, graph_type, dim, size);
+        const BlockSizeLimitGuard block_limit(size);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = vsag::Factory::CreateIndex(input.name, input.build_params, allocator.get());
+        // Injected allocation failure is allowed; the guard restores global options either way.
         if (not index.has_value()) {
             continue;
         }
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        auto dataset = input.MakeDataset();
         TestContinueAddIgnoreRequire(index.value(), dataset, 1);
-        vsag::Options::Instance().set_block_size_limit(origin_size);
     }
 }
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
@@ -1197,22 +1210,23 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     auto metric_type = DAILY_GENERATE("l2");
     PyramidParam pyramid_param;
     pyramid_param.no_build_levels = {0, 1};
-    const std::string name = "pyramid";
-    auto search_param = GeneratePyramidSearchParametersString(100);
+    const auto search_param = GeneratePyramidSearchParametersString(100);
+    constexpr double min_recall = 0.94;
+    constexpr double distance_tolerance = 1e-5;
     for (auto& dim : dims) {
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        auto dataset = input.MakeDataset();
         TestConcurrentAdd(index, dataset, true);
-        TestConcurrentKnnSearch(index, dataset, search_param, 0.94, true);
-        TestCalcDistanceById(index, dataset, 1e-5, true);
-        TestMultiQueryBatchCalcDistanceById(index, dataset, 1e-5, true);
+        TestConcurrentKnnSearch(index, dataset, search_param, min_recall, true);
+        TestCalcDistanceById(index, dataset, distance_tolerance, true);
+        TestMultiQueryBatchCalcDistanceById(index, dataset, distance_tolerance, true);
     }
     for (auto& dim : dims) {
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
-        TestConcurrentAddSearch(index, dataset, search_param, 0.94, true);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        auto dataset = input.MakeDataset();
+        TestConcurrentAddSearch(index, dataset, search_param, min_recall, true);
     }
 }
 
@@ -1223,16 +1237,17 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     pyramid_param.no_build_levels = {0, 1};
-    const std::string name = "pyramid";
-    auto search_param = GeneratePyramidSearchParametersString(100, 20);
+    constexpr int ef_search = 100;
+    constexpr float timeout_ms = 20.0F;
+    const auto search_param = GeneratePyramidSearchParametersString(ef_search, timeout_ms);
+    const auto immediate_timeout_params = GeneratePyramidSearchParametersString(ef_search, 0.0F);
     for (auto& dim : dims) {
         INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        auto dataset = input.MakeDataset();
         TestContinueAdd(index, dataset, true);
         TestSearchOvertime(index, dataset, search_param);
-        auto timeout_search_param = GeneratePyramidSearchParametersString(100, 0.0F);
 
         auto query = vsag::Dataset::Make();
         query->NumElements(1)
@@ -1240,7 +1255,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
             ->Float32Vectors(dataset->query_->GetFloat32Vectors())
             ->Paths(dataset->query_->GetPaths())
             ->Owner(false);
-        auto res = index->KnnSearch(query, 10, timeout_search_param);
+        auto res = index->KnnSearch(query, 10, immediate_timeout_params);
         REQUIRE(res.has_value());
         auto result = res.value();
         REQUIRE(result->GetStatistics() != "{}");
@@ -1255,35 +1270,31 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Duplicate Test",
                              "[ft][concurrent][pyramid][build][duplicate][pipnn]") {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
     const auto build_case =
         DAILY_GENERATE(std::make_pair(std::string("l2"), std::string("nsw")),
                        std::make_pair(std::string("cosine"), std::string("nsw")),
                        std::make_pair(std::string("l2"), std::string("pipnn")));
     const auto& [metric_type, graph_type] = build_case;
     auto size = DAILY_GENERATE(1024 * 1024 * 2);
-    auto name = "pyramid";
     auto duplicate_pos = DAILY_GENERATE("prefix", "suffix", "middle");
     CAPTURE(metric_type, graph_type, duplicate_pos);
     auto search_param = GeneratePyramidSearchParametersString(100);
-    std::unordered_map<std::string, float> ratios{
-        {"prefix", 0.9}, {"suffix", 0.9}, {"middle", 1.0}};
     auto recall = 0.98F;
     PyramidParam pyramid_param;
     pyramid_param.graph_type = graph_type;
     pyramid_param.support_duplicate = true;
     for (auto& dim : dims) {
-        vsag::Options::Instance().set_block_size_limit(size);
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        const BlockSizeLimitGuard block_limit(size);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        const auto dataset = input.MakeDataset();
         TestIndex::TestBuildDuplicateIndex(index, dataset, duplicate_pos, true);
         TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
         TestIndex::TestConcurrentKnnSearch(index, dataset, search_param, recall, true);
         TestIndex::TestRangeSearch(index, dataset, search_param, recall, 10, true);
         TestIndex::TestRangeSearch(index, dataset, search_param, recall / 2.0, 5, true);
         TestIndex::TestFilterSearch(index, dataset, search_param, recall, true, true);
-        auto index2 = TestIndex::TestFactory(name, param, true);
+        auto index2 = input.Create();
         TestIndex::TestSerializeFile(index, index2, dataset, search_param, true);
 
         // query duplicate data
@@ -1295,15 +1306,17 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                 ->Paths(dataset->base_->GetPaths())
                 ->Float32Vectors(dataset->base_->GetFloat32Vectors())
                 ->Owner(false);
-            auto result = index->KnnSearch(duplicate_data, 10, search_param).value();
-            REQUIRE(result->GetDim() == 10);
+            constexpr int64_t duplicate_topk = 10;
+            auto search = index->KnnSearch(duplicate_data, duplicate_topk, search_param);
+            REQUIRE(search.has_value());
+            auto result = search.value();
+            REQUIRE(result->GetDim() == duplicate_topk);
             for (size_t i = 0; i < result->GetDim(); ++i) {
                 auto distance = result->GetDistances()[i];
                 CAPTURE(i, result->GetIds()[i], distance);
                 REQUIRE(std::abs(distance) <= 2e-6);
             }
         }
-        vsag::Options::Instance().set_block_size_limit(origin_size);
     }
 }
 
@@ -1315,12 +1328,10 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     CAPTURE(pyramid_param.graph_type);
     pyramid_param.no_build_levels = {0, 1};
-    const std::string name = "pyramid";
-    auto search_param = GeneratePyramidSearchParametersString(100, 20);
     for (auto& dim : dims) {
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        const auto dataset = input.MakeDataset();
         TestDuplicateAdd(index, dataset);
     }
 }
@@ -1332,13 +1343,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     pyramid_param.no_build_levels = {0, 1, 2};
-    const std::string name = "pyramid";
-    auto search_param = GeneratePyramidSearchParametersString(100);
     for (auto& dim : dims) {
         INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        const auto dataset = input.MakeDataset();
         TestBuildIndex(index, dataset, true);
 
         auto stats_str = index->GetStats();
@@ -1439,19 +1448,17 @@ struct MultiHierarchyFixture {
     std::vector<std::string> cat_paths = {"tech/ai", "tech/web", "science/bio", "science/phys"};
 
     vsag::DatasetPtr
-    make_base() {
-        auto* rv = new float[NUM * DIM];
-        auto* ri = new int64_t[NUM];
-        auto* rs = new std::string[NUM];
-        auto* rc = new std::string[NUM];
-        std::copy(vectors.begin(), vectors.end(), rv);
-        std::copy(ids.begin(), ids.end(), ri);
-        for (int i = 0; i < NUM; ++i) {
-            rs[i] = site_paths[i];
-            rc[i] = cat_paths[i];
-        }
+    make_base(int64_t first_row = 0, int64_t row_count = NUM) const {
+        auto* rv = new float[row_count * DIM];
+        auto* ri = new int64_t[row_count];
+        auto* rs = new std::string[row_count];
+        auto* rc = new std::string[row_count];
+        std::copy_n(vectors.data() + first_row * DIM, row_count * DIM, rv);
+        std::copy_n(ids.data() + first_row, row_count, ri);
+        std::copy_n(site_paths.data() + first_row, row_count, rs);
+        std::copy_n(cat_paths.data() + first_row, row_count, rc);
         auto ds = vsag::Dataset::Make();
-        ds->NumElements(NUM)
+        ds->NumElements(row_count)
             ->Dim(DIM)
             ->Float32Vectors(rv)
             ->Ids(ri)
@@ -1470,15 +1477,26 @@ struct MultiHierarchyFixture {
         return ds;
     }
 
+    static std::string
+    search_param(const std::string& hierarchy) {
+        return R"({"pyramid": {"ef_search": 100, "hierarchies": [")" + hierarchy + R"("]}})";
+    }
+
+    auto
+    search(const std::shared_ptr<vsag::Index>& index,
+           const std::string& hierarchy,
+           const std::string& path,
+           int64_t k = NUM) {
+        auto query = make_query(hierarchy, path);
+        return index->KnnSearch(query, k, search_param(hierarchy));
+    }
+
     std::set<int64_t>
     search_ids(const std::shared_ptr<vsag::Index>& index,
                const std::string& hierarchy,
                const std::string& path,
-               int64_t k = 4) {
-        auto query = make_query(hierarchy, path);
-        std::string sp =
-            R"({"pyramid": {"ef_search": 100, "hierarchies": [")" + hierarchy + R"("]}})";
-        auto result = index->KnnSearch(query, k, sp);
+               int64_t k = NUM) {
+        auto result = search(index, hierarchy, path, k);
         REQUIRE(result.has_value());
         auto* rids = result.value()->GetIds();
         auto cnt = result.value()->GetDim();
@@ -1571,6 +1589,21 @@ struct MultiPathFixture {
                         {"a/x", "a/y", "a/x", "literal|pipe"}, {"a/x"}, {"other"}, {""}})
             ->Owner(true);
         return dataset;
+    }
+
+    static std::vector<int64_t>
+    search_legacy(const vsag::IndexPtr& index,
+                  const std::string& hierarchy_name,
+                  const std::string& path,
+                  int64_t parallelism = 1) {
+        CAPTURE(hierarchy_name, path, parallelism);
+        return search(index, make_legacy_query(hierarchy_name, path), hierarchy_name, parallelism);
+    }
+
+    static std::vector<int64_t>
+    search_structured_tags(const vsag::IndexPtr& index, const std::vector<std::string>& paths) {
+        CAPTURE(paths);
+        return search(index, make_structured_query(paths), "tag");
     }
 
     static vsag::DatasetPtr
@@ -1700,36 +1733,11 @@ TEST_CASE("Multi-Hierarchy: Add after Build", "[ft][pyramid][multi_hierarchy][pi
     auto index = vsag::Factory::CreateIndex("pyramid", f.build_param(graph_type));
     REQUIRE(index.has_value());
 
-    // Build with first 2 vectors
-    auto* rv = new float[8];
-    auto* ri = new int64_t[2]{100, 101};
-    auto* rs = new std::string[2]{"www/news", "www/sports"};
-    auto* rc = new std::string[2]{"tech/ai", "tech/web"};
-    std::copy(f.vectors.begin(), f.vectors.begin() + 8, rv);
-    auto base1 = vsag::Dataset::Make();
-    base1->NumElements(2)
-        ->Dim(4)
-        ->Float32Vectors(rv)
-        ->Ids(ri)
-        ->Paths("site", rs)
-        ->Paths("cat", rc)
-        ->Owner(true);
+    constexpr int64_t initial_rows = 2;
+    auto base1 = f.make_base(0, initial_rows);
     REQUIRE(index.value()->Build(base1).has_value());
 
-    // Add 2 more vectors
-    auto* rv2 = new float[8];
-    auto* ri2 = new int64_t[2]{102, 103};
-    auto* rs2 = new std::string[2]{"www/news", "www/sports"};
-    auto* rc2 = new std::string[2]{"science/bio", "science/phys"};
-    std::copy(f.vectors.begin() + 8, f.vectors.end(), rv2);
-    auto base2 = vsag::Dataset::Make();
-    base2->NumElements(2)
-        ->Dim(4)
-        ->Float32Vectors(rv2)
-        ->Ids(ri2)
-        ->Paths("site", rs2)
-        ->Paths("cat", rc2)
-        ->Owner(true);
+    auto base2 = f.make_base(initial_rows, MultiHierarchyFixture::NUM - initial_rows);
     REQUIRE(index.value()->Add(base2).has_value());
 
     // Verify all 4 vectors are searchable
@@ -1746,6 +1754,8 @@ TEST_CASE("Pyramid parallel ODescent build isolates hierarchy parameters",
           "[ft][pyramid][multi_hierarchy][odescent_parameter_isolation][concurrent][pr]") {
     constexpr int64_t dim = 64;
     constexpr int64_t count = 96;
+    constexpr auto site = "site";
+    constexpr auto category = "category";
     auto params = vsag::JsonType::Parse(MultiHierarchyFixture::build_param("odescent"));
     params["dim"].SetInt(dim);
     auto external = params["index_param"];
@@ -1760,7 +1770,8 @@ TEST_CASE("Pyramid parallel ODescent build isolates hierarchy parameters",
     external["max_degree"].SetInt(16);
     external["index_min_size"].SetInt(8);
     external["build_thread_count"].SetInt(4);
-    external["hierarchies"].SetJson(vsag::JsonType::Parse(R"(["site", "category"])"));
+    external["hierarchies"].SetJson(
+        vsag::JsonType::Parse(nlohmann::json::array({site, category}).dump()));
     std::vector<float> vectors(count * dim);
     std::vector<int64_t> ids(count);
     std::iota(ids.begin(), ids.end(), 1000);
@@ -1784,16 +1795,17 @@ TEST_CASE("Pyramid parallel ODescent build isolates hierarchy parameters",
                     ->Dim(dim)
                     ->Ids(ids.data())
                     ->Float32Vectors(vectors.data())
-                    ->Paths("site", sites.data())
-                    ->Paths("category", categories.data())
+                    ->Paths(site, sites.data())
+                    ->Paths(category, categories.data())
                     ->Owner(false);
     auto created = vsag::Factory::CreateIndex("pyramid", params.Dump());
     REQUIRE(created.has_value());
     auto index = created.value();
     REQUIRE(index->Build(data).has_value());
     REQUIRE(index->GetNumElements() == count);
-    for (const auto* hierarchy : {"site", "category"}) {
+    for (const auto* hierarchy : {site, category}) {
         for (int64_t id : {0, 37, 95}) {
+            CAPTURE(hierarchy, id);
             auto query = vsag::Dataset::Make()
                              ->NumElements(1)
                              ->Dim(dim)
@@ -1817,36 +1829,11 @@ TEST_CASE("Multi-Hierarchy: Add after Build", "[ft][pyramid][multi_hierarchy]") 
     auto index = vsag::Factory::CreateIndex("pyramid", f.build_param(graph_type));
     REQUIRE(index.has_value());
 
-    // Build with first 2 vectors
-    auto* rv = new float[8];
-    auto* ri = new int64_t[2]{100, 101};
-    auto* rs = new std::string[2]{"www/news", "www/sports"};
-    auto* rc = new std::string[2]{"tech/ai", "tech/web"};
-    std::copy(f.vectors.begin(), f.vectors.begin() + 8, rv);
-    auto base1 = vsag::Dataset::Make();
-    base1->NumElements(2)
-        ->Dim(4)
-        ->Float32Vectors(rv)
-        ->Ids(ri)
-        ->Paths("site", rs)
-        ->Paths("cat", rc)
-        ->Owner(true);
+    constexpr int64_t initial_rows = 2;
+    auto base1 = f.make_base(0, initial_rows);
     REQUIRE(index.value()->Build(base1).has_value());
 
-    // Add 2 more vectors
-    auto* rv2 = new float[8];
-    auto* ri2 = new int64_t[2]{102, 103};
-    auto* rs2 = new std::string[2]{"www/news", "www/sports"};
-    auto* rc2 = new std::string[2]{"science/bio", "science/phys"};
-    std::copy(f.vectors.begin() + 8, f.vectors.end(), rv2);
-    auto base2 = vsag::Dataset::Make();
-    base2->NumElements(2)
-        ->Dim(4)
-        ->Float32Vectors(rv2)
-        ->Ids(ri2)
-        ->Paths("site", rs2)
-        ->Paths("cat", rc2)
-        ->Owner(true);
+    auto base2 = f.make_base(initial_rows, MultiHierarchyFixture::NUM - initial_rows);
     REQUIRE(index.value()->Add(base2).has_value());
 
     // Verify all 4 vectors are searchable
@@ -1874,7 +1861,7 @@ TEST_CASE("Multi-Hierarchy: Serialize and Deserialize", "[ft][pyramid][multi_hie
     // Deserialize into new index
     auto index2 = vsag::Factory::CreateIndex("pyramid", param_str);
     REQUIRE(index2.has_value());
-    index2.value()->Deserialize(bs.value());
+    REQUIRE(index2.value()->Deserialize(bs.value()).has_value());
 
     // Search deserialized index
     auto site_news = f.search_ids(index2.value(), "site", "www/news");
@@ -1897,37 +1884,28 @@ TEST_CASE("Multi-Hierarchy: Multiple paths per vector",
     REQUIRE(index.value()->Build(MultiPathFixture::make_base()).has_value());
     REQUIRE(index.value()->GetNumElements() == MultiPathFixture::NUM);
 
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_legacy_query("tag", "a/x"),
-                                     "tag") == std::vector<int64_t>{10, 11});
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_legacy_query("tag", "a/y"),
-                                     "tag") == std::vector<int64_t>{10});
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_legacy_query("tag", "a"),
-                                     "tag") == std::vector<int64_t>{10, 11});
+    REQUIRE(MultiPathFixture::search_legacy(index.value(), "tag", "a/x") ==
+            std::vector<int64_t>{10, 11});
+    REQUIRE(MultiPathFixture::search_legacy(index.value(), "tag", "a/y") ==
+            std::vector<int64_t>{10});
+    REQUIRE(MultiPathFixture::search_legacy(index.value(), "tag", "a") ==
+            std::vector<int64_t>{10, 11});
 
     for (const auto parallelism : {1, 2}) {
         CAPTURE(parallelism);
-        REQUIRE(MultiPathFixture::search(index.value(),
-                                         MultiPathFixture::make_legacy_query("tag", "a/x|a/y"),
-                                         "tag",
-                                         parallelism) == std::vector<int64_t>{10, 11});
+        REQUIRE(MultiPathFixture::search_legacy(index.value(), "tag", "a/x|a/y", parallelism) ==
+                std::vector<int64_t>{10, 11});
     }
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_structured_query({"a/x", "a/y"}),
-                                     "tag") == std::vector<int64_t>{10, 11});
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_structured_query({"literal|pipe"}),
-                                     "tag") == std::vector<int64_t>{10});
+    REQUIRE(MultiPathFixture::search_structured_tags(index.value(), {"a/x", "a/y"}) ==
+            std::vector<int64_t>{10, 11});
+    REQUIRE(MultiPathFixture::search_structured_tags(index.value(), {"literal|pipe"}) ==
+            std::vector<int64_t>{10});
 
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_structured_query({""}),
-                                     "tag") == std::vector<int64_t>{10, 11, 12, 13});
+    REQUIRE(MultiPathFixture::search_structured_tags(index.value(), {""}) ==
+            std::vector<int64_t>{10, 11, 12, 13});
 
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_legacy_query("host", "host/three"),
-                                     "host") == std::vector<int64_t>{12});
+    REQUIRE(MultiPathFixture::search_legacy(index.value(), "host", "host/three") ==
+            std::vector<int64_t>{12});
 }
 
 TEST_CASE("Multi-Hierarchy: Multiple paths survive serialization",
@@ -1945,12 +1923,10 @@ TEST_CASE("Multi-Hierarchy: Multiple paths survive serialization",
     REQUIRE(restored.has_value());
     REQUIRE(restored.value()->Deserialize(binary_set.value()).has_value());
 
-    REQUIRE(MultiPathFixture::search(restored.value(),
-                                     MultiPathFixture::make_legacy_query("tag", "a/x"),
-                                     "tag") == std::vector<int64_t>{10, 11});
-    REQUIRE(MultiPathFixture::search(restored.value(),
-                                     MultiPathFixture::make_structured_query({"literal|pipe"}),
-                                     "tag") == std::vector<int64_t>{10});
+    REQUIRE(MultiPathFixture::search_legacy(restored.value(), "tag", "a/x") ==
+            std::vector<int64_t>{10, 11});
+    REQUIRE(MultiPathFixture::search_structured_tags(restored.value(), {"literal|pipe"}) ==
+            std::vector<int64_t>{10});
 }
 
 TEST_CASE("Multi-Hierarchy: Multiple paths below an unbuilt prefix are deduplicated",
@@ -1964,10 +1940,8 @@ TEST_CASE("Multi-Hierarchy: Multiple paths below an unbuilt prefix are deduplica
 
     for (const auto parallelism : {1, 2}) {
         CAPTURE(parallelism);
-        REQUIRE(MultiPathFixture::search(index.value(),
-                                         MultiPathFixture::make_legacy_query("tag", "a"),
-                                         "tag",
-                                         parallelism) == std::vector<int64_t>{10, 11});
+        REQUIRE(MultiPathFixture::search_legacy(index.value(), "tag", "a", parallelism) ==
+                std::vector<int64_t>{10, 11});
     }
 }
 
@@ -2003,18 +1977,13 @@ TEST_CASE("Multi-Hierarchy: Add accepts multiple paths per vector",
     REQUIRE(add_result.has_value());
     REQUIRE(add_result.value() == std::vector<int64_t>{10});
 
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_legacy_query("tag", "b/x"),
-                                     "tag") == std::vector<int64_t>{20});
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_legacy_query("tag", "b/y"),
-                                     "tag") == std::vector<int64_t>{20});
-    REQUIRE(MultiPathFixture::search(
-                index.value(), MultiPathFixture::make_legacy_query("tag", "ignored"), "tag")
-                .empty());
-    REQUIRE(MultiPathFixture::search(index.value(),
-                                     MultiPathFixture::make_structured_query({""}),
-                                     "tag") == std::vector<int64_t>{10, 20});
+    REQUIRE(MultiPathFixture::search_legacy(index.value(), "tag", "b/x") ==
+            std::vector<int64_t>{20});
+    REQUIRE(MultiPathFixture::search_legacy(index.value(), "tag", "b/y") ==
+            std::vector<int64_t>{20});
+    REQUIRE(MultiPathFixture::search_legacy(index.value(), "tag", "ignored").empty());
+    REQUIRE(MultiPathFixture::search_structured_tags(index.value(), {""}) ==
+            std::vector<int64_t>{10, 20});
 }
 
 TEST_CASE("Multi-Hierarchy: Different no_build_levels per hierarchy",
@@ -2044,20 +2013,10 @@ TEST_CASE("Multi-Hierarchy: Shared vector base distances",
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
     // id=100 has vector [1,0,0,0]. Query with same vector -> distance = 0.
-    auto* qv1 = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp1 = new std::string[1]{"www/news"};
-    auto q_site = vsag::Dataset::Make();
-    q_site->NumElements(1)->Dim(4)->Float32Vectors(qv1)->Paths("site", qp1)->Owner(true);
-    std::string sp_site = R"({"pyramid": {"ef_search": 100, "hierarchies": ["site"]}})";
-    auto r_site = index.value()->KnnSearch(q_site, 4, sp_site);
+    auto r_site = f.search(index.value(), "site", "www/news");
     REQUIRE(r_site.has_value());
 
-    auto* qv2 = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp2 = new std::string[1]{"tech"};
-    auto q_cat = vsag::Dataset::Make();
-    q_cat->NumElements(1)->Dim(4)->Float32Vectors(qv2)->Paths("cat", qp2)->Owner(true);
-    std::string sp_cat = R"({"pyramid": {"ef_search": 100, "hierarchies": ["cat"]}})";
-    auto r_cat = index.value()->KnnSearch(q_cat, 4, sp_cat);
+    auto r_cat = f.search(index.value(), "cat", "tech");
     REQUIRE(r_cat.has_value());
 
     // Find distance for id=100 in both results — should be ~0 and identical
@@ -2100,12 +2059,7 @@ TEST_CASE("Multi-Hierarchy: Partial paths - only some hierarchies provided",
     REQUIRE(site_result.count(100) == 1);
 
     // Search in "cat" hierarchy -> should NOT find id=100
-    auto* qv = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp = new std::string[1]{"tech"};
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(4)->Float32Vectors(qv)->Paths("cat", qp)->Owner(true);
-    std::string sp = R"({"pyramid": {"ef_search": 100, "hierarchies": ["cat"]}})";
-    auto cat_result = index.value()->KnnSearch(query, 4, sp);
+    auto cat_result = f.search(index.value(), "cat", "tech");
     REQUIRE(cat_result.has_value());
     REQUIRE(cat_result.value()->GetDim() == 0);
 }
@@ -2118,23 +2072,30 @@ TEST_CASE("Multi-Hierarchy: Partial paths - Add to subset of hierarchies",
     REQUIRE(index.has_value());
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
-    // Add with only "site" paths, no "cat" paths
-    auto* rv = new float[4]{0.5f, 0.5f, 0.0f, 0.0f};
-    auto* ri = new int64_t[1]{200};
-    auto* rs = new std::string[1]{"www/news"};
-    auto add_ds = vsag::Dataset::Make();
-    add_ds->NumElements(1)->Dim(4)->Float32Vectors(rv)->Ids(ri)->Paths("site", rs)->Owner(true);
+    // Add one row to site without supplying a cat path.
+    constexpr int64_t new_id = 200;
+    const std::string site_path = "www/news";
+    std::array<float, MultiHierarchyFixture::DIM> vector{0.5F, 0.5F, 0.0F, 0.0F};
+    const int64_t ids[] = {new_id};
+    const std::string paths[] = {site_path};
+    auto add_ds = vsag::Dataset::Make()
+                      ->NumElements(1)
+                      ->Dim(MultiHierarchyFixture::DIM)
+                      ->Float32Vectors(vector.data())
+                      ->Ids(ids)
+                      ->Paths("site", paths)
+                      ->Owner(false);
 
     auto result = index.value()->Add(add_ds);
     REQUIRE(result.has_value());
 
     // id=200 should be findable in "site"
-    auto site_result = f.search_ids(index.value(), "site", "www/news");
-    REQUIRE(site_result.count(200) == 1);
+    auto site_result = f.search_ids(index.value(), "site", site_path);
+    REQUIRE(site_result.count(new_id) == 1);
 
     // id=200 should NOT be findable in "cat"
     auto cat_tech = f.search_ids(index.value(), "cat", "tech");
-    REQUIRE(cat_tech.count(200) == 0);
+    REQUIRE(cat_tech.count(new_id) == 0);
 }
 
 TEST_CASE("Multi-Hierarchy: Error - unknown hierarchy in search",
@@ -2145,13 +2106,7 @@ TEST_CASE("Multi-Hierarchy: Error - unknown hierarchy in search",
     REQUIRE(index.has_value());
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
-    auto* qv = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp = new std::string[1]{"anything"};
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(4)->Float32Vectors(qv)->Paths("unknown", qp)->Owner(true);
-
-    std::string sp = R"({"pyramid": {"ef_search": 100, "hierarchies": ["unknown"]}})";
-    auto result = index.value()->KnnSearch(query, 4, sp);
+    auto result = f.search(index.value(), "unknown", "anything");
     REQUIRE_FALSE(result.has_value());
 }
 
@@ -2163,31 +2118,22 @@ TEST_CASE("Multi-Hierarchy: Duplicate label rejected on Add",
     REQUIRE(index.has_value());
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
-    // Try to add id=100 again (already exists)
-    auto* rv = new float[4]{0.9f, 0.1f, 0.0f, 0.0f};
-    auto* ri = new int64_t[1]{100};
-    auto* rs = new std::string[1]{"www/news"};
-    auto* rc = new std::string[1]{"tech/ai"};
-    auto add_ds = vsag::Dataset::Make();
-    add_ds->NumElements(1)
-        ->Dim(4)
-        ->Float32Vectors(rv)
-        ->Ids(ri)
-        ->Paths("site", rs)
-        ->Paths("cat", rc)
-        ->Owner(true);
+    const auto duplicate_id = f.ids.front();
+    std::array<float, MultiHierarchyFixture::DIM> vector{0.9F, 0.1F, 0.0F, 0.0F};
+    const int64_t ids[] = {duplicate_id};
+    auto add_ds = vsag::Dataset::Make()
+                      ->NumElements(1)
+                      ->Dim(MultiHierarchyFixture::DIM)
+                      ->Float32Vectors(vector.data())
+                      ->Ids(ids)
+                      ->Paths("site", f.site_paths.data())
+                      ->Paths("cat", f.cat_paths.data())
+                      ->Owner(false);
 
     auto result = index.value()->Add(add_ds);
     REQUIRE(result.has_value());
-    // id=100 should be in the failed list
-    auto failed = result.value();
-    bool found_in_failed = false;
-    for (auto id : failed) {
-        if (id == 100) {
-            found_in_failed = true;
-        }
-    }
-    REQUIRE(found_in_failed);
+    const auto& failed = result.value();
+    REQUIRE(std::find(failed.begin(), failed.end(), duplicate_id) != failed.end());
 }
 
 TEST_CASE("Multi-Hierarchy: Legacy single-hierarchy serialize compat",
@@ -2210,11 +2156,10 @@ TEST_CASE("Multi-Hierarchy: Legacy single-hierarchy serialize compat",
     auto index1 = vsag::Factory::CreateIndex("pyramid", single_param);
     REQUIRE(index1.has_value());
 
-    auto* rv = new float[8]{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-    auto* ri = new int64_t[2]{10, 20};
-    auto* rp = new std::string[2]{"a/b", "a/c"};
-    auto base = vsag::Dataset::Make();
-    base->NumElements(2)->Dim(4)->Float32Vectors(rv)->Ids(ri)->Paths(rp)->Owner(true);
+    const std::array<float, 4> target_vector = {1.0F, 0.0F, 0.0F, 0.0F};
+    const std::string target_path = "a/b";
+    auto base =
+        MakeDenseDataset({target_vector, {0.0F, 1.0F, 0.0F, 0.0F}}, {10, 20}, {target_path, "a/c"});
     REQUIRE(index1.value()->Build(base).has_value());
 
     auto bs = index1.value()->Serialize();
@@ -2222,12 +2167,9 @@ TEST_CASE("Multi-Hierarchy: Legacy single-hierarchy serialize compat",
 
     auto index2 = vsag::Factory::CreateIndex("pyramid", single_param);
     REQUIRE(index2.has_value());
-    index2.value()->Deserialize(bs.value());
+    REQUIRE(index2.value()->Deserialize(bs.value()).has_value());
 
-    auto* qv = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp = new std::string[1]{"a/b"};
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(4)->Float32Vectors(qv)->Paths(qp)->Owner(true);
+    auto query = MakeSingleQuery(target_vector, target_path);
     std::string sp = R"({"pyramid": {"ef_search": 100}})";
     auto result = index2.value()->KnnSearch(query, 2, sp);
     REQUIRE(result.has_value());
@@ -2253,7 +2195,7 @@ TEST_CASE("Multi-Hierarchy: Serialize roundtrip preserves isolation",
 
     auto index2 = vsag::Factory::CreateIndex("pyramid", param_str);
     REQUIRE(index2.has_value());
-    index2.value()->Deserialize(bs.value());
+    REQUIRE(index2.value()->Deserialize(bs.value()).has_value());
 
     // Verify isolation: site/www/sports should NOT contain id=100
     auto site_sports = f.search_ids(index2.value(), "site", "www/sports");
@@ -2306,54 +2248,75 @@ TEST_CASE("Multi-Hierarchy: Per-hierarchy build params take effect",
     REQUIRE(cat_tech.count(101) == 1);
 }
 
+namespace {
+
+vsag::SearchRequest
+MakeHierarchyAnalysisRequest(const vsag::DatasetPtr& query,
+                             const std::string& hierarchy,
+                             int64_t topk) {
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = topk;
+    constexpr int search_ef = 20;
+    const nlohmann::json params = {
+        {"pyramid",
+         {{"ef_search", search_ef}, {"hierarchies", nlohmann::json::array({hierarchy})}}}};
+    request.params_str_ = params.dump();
+    return request;
+}
+
+}  // namespace
+
 TEST_CASE("Multi-Hierarchy: AnalyzeIndexBySearch honors named query paths",
           "[ft][pyramid][multi_hierarchy][analyzer]") {
     MultiHierarchyFixture f;
     auto index = vsag::Factory::CreateIndex("pyramid", f.build_param("odescent"));
     REQUIRE(index.has_value());
 
-    auto* base_vectors = new float[16]{0.0F,
-                                       0.0F,
-                                       0.0F,
-                                       0.0F,
-                                       10.0F,
-                                       0.0F,
-                                       0.0F,
-                                       0.0F,
-                                       20.0F,
-                                       0.0F,
-                                       0.0F,
-                                       0.0F,
-                                       100.0F,
-                                       0.0F,
-                                       0.0F,
-                                       0.0F};
-    auto* base_ids = new int64_t[4]{100, 101, 102, 103};
-    auto* site_paths = new std::string[4]{"z", "x", "y", "z"};
+    constexpr auto dim = MultiHierarchyFixture::DIM;
+    constexpr auto base_count = MultiHierarchyFixture::NUM;
+    constexpr int64_t query_count = 2;
+    constexpr auto hierarchy = "cat";
+    auto* base_vectors = new float[base_count * dim]{0.0F,
+                                                     0.0F,
+                                                     0.0F,
+                                                     0.0F,
+                                                     10.0F,
+                                                     0.0F,
+                                                     0.0F,
+                                                     0.0F,
+                                                     20.0F,
+                                                     0.0F,
+                                                     0.0F,
+                                                     0.0F,
+                                                     100.0F,
+                                                     0.0F,
+                                                     0.0F,
+                                                     0.0F};
+    auto* base_ids = new int64_t[base_count]{100, 101, 102, 103};
+    auto* site_paths = new std::string[base_count]{"z", "x", "y", "z"};
     auto base = vsag::Dataset::Make();
-    base->NumElements(4)
-        ->Dim(4)
+    base->NumElements(base_count)
+        ->Dim(dim)
         ->Float32Vectors(base_vectors)
         ->Ids(base_ids)
         ->Paths("site", site_paths)
-        ->Paths("cat",
+        ->Paths(hierarchy,
                 std::vector<std::vector<std::string>>{
                     {"z/zero"}, {"y/leaf"}, {"x/leaf", "y/leaf"}, {"z/hundred"}})
         ->Owner(true);
     REQUIRE(index.value()->Build(base).has_value());
 
-    auto* query_vectors = new float[8]{0.0F, 0.0F, 0.0F, 0.0F, 100.0F, 0.0F, 0.0F, 0.0F};
+    auto* query_vectors =
+        new float[query_count * dim]{0.0F, 0.0F, 0.0F, 0.0F, 100.0F, 0.0F, 0.0F, 0.0F};
     auto query = vsag::Dataset::Make();
-    query->NumElements(2)
-        ->Dim(4)
+    query->NumElements(query_count)
+        ->Dim(dim)
         ->Float32Vectors(query_vectors)
-        ->Paths("cat", std::vector<std::vector<std::string>>{{"x", "y"}, {"x", "y"}})
+        ->Paths(hierarchy, std::vector<std::vector<std::string>>{{"x", "y"}, {"x", "y"}})
         ->Owner(true);
 
-    vsag::SearchRequest request;
-    request.query_ = query;
-    request.topk_ = 2;
-    request.params_str_ = R"({"pyramid":{"ef_search":20,"hierarchies":["cat"]}})";
+    const auto request = MakeHierarchyAnalysisRequest(query, hierarchy, /*topk=*/2);
 
     // Both query rows select x union y. The selected cat scope is ids 101/102 even though id 102
     // belongs to both paths, so it must be counted only once in search and ground truth. The two
@@ -2371,10 +2334,9 @@ TEST_CASE("Multi-Hierarchy: AnalyzeIndexBySearch topk one has finite quantizatio
     REQUIRE(index.has_value());
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
-    vsag::SearchRequest request;
-    request.query_ = f.make_query("cat", "tech/ai");
-    request.topk_ = 1;
-    request.params_str_ = R"({"pyramid":{"ef_search":20,"hierarchies":["cat"]}})";
+    constexpr auto hierarchy = "cat";
+    const auto request =
+        MakeHierarchyAnalysisRequest(f.make_query(hierarchy, "tech/ai"), hierarchy, /*topk=*/1);
 
     const auto stats = nlohmann::json::parse(index.value()->AnalyzeIndexBySearch(request));
     REQUIRE(std::isfinite(stats["quantization_error_query"].get<float>()));
@@ -2451,13 +2413,18 @@ TEST_CASE("Multi-Hierarchy: Search without hierarchies param in multi-mode error
     REQUIRE(index.has_value());
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
-    auto* qv = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp = new std::string[1]{"www/news"};
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(4)->Float32Vectors(qv)->Paths(qp)->Owner(true);
+    const std::array<float, MultiHierarchyFixture::DIM> vector{1.0F, 0.0F, 0.0F, 0.0F};
+    const std::string legacy_path[] = {f.site_paths.front()};
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(MultiHierarchyFixture::DIM)
+                     ->Float32Vectors(vector.data())
+                     ->Paths(legacy_path)
+                     ->Owner(false);
 
-    std::string sp = R"({"pyramid": {"ef_search": 100}})";
-    auto result = index.value()->KnnSearch(query, 4, sp);
+    const std::string params_without_hierarchies = R"({"pyramid": {"ef_search": 100}})";
+    auto result =
+        index.value()->KnnSearch(query, MultiHierarchyFixture::NUM, params_without_hierarchies);
     REQUIRE_FALSE(result.has_value());
 }
 
@@ -2469,14 +2436,11 @@ TEST_CASE("Multi-Hierarchy: Multi-hierarchy union/intersection rejected",
     REQUIRE(index.has_value());
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
-    auto* qv = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp_s = new std::string[1]{"www/news"};
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(4)->Float32Vectors(qv)->Paths("site", qp_s)->Owner(true);
+    auto query = f.make_query("site", "www/news");
 
     std::string sp =
         R"({"pyramid": {"ef_search": 100, "hierarchies": ["site", "cat"], "hierarchy_op": "intersection"}})";
-    auto result = index.value()->KnnSearch(query, 4, sp);
+    auto result = index.value()->KnnSearch(query, MultiHierarchyFixture::NUM, sp);
     REQUIRE_FALSE(result.has_value());
 }
 
@@ -2487,13 +2451,11 @@ TEST_CASE("Multi-Hierarchy: RangeSearch works", "[ft][pyramid][multi_hierarchy][
     REQUIRE(index.has_value());
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
-    auto* qv = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp = new std::string[1]{"www/news"};
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(4)->Float32Vectors(qv)->Paths("site", qp)->Owner(true);
-
-    std::string sp = R"({"pyramid": {"ef_search": 100, "hierarchies": ["site"]}})";
-    auto result = index.value()->RangeSearch(query, 2.0f, sp);
+    const std::string hierarchy = "site";
+    auto query = f.make_query(hierarchy, "www/news");
+    const auto sp = f.search_param(hierarchy);
+    constexpr float radius = 2.0F;
+    auto result = index.value()->RangeSearch(query, radius, sp);
     REQUIRE(result.has_value());
     auto* rids = result.value()->GetIds();
     auto cnt = result.value()->GetDim();
@@ -2531,12 +2493,10 @@ TEST_CASE("Multi-Hierarchy: Reorder statistics include precise IO",
     REQUIRE(index.has_value());
     REQUIRE(index.value()->Build(f.make_base()).has_value());
 
-    auto* qv = new float[4]{1.0f, 0.0f, 0.0f, 0.0f};
-    auto* qp = new std::string[1]{"www/news"};
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(4)->Float32Vectors(qv)->Paths("site", qp)->Owner(true);
-
-    std::string sp = R"({"pyramid": {"ef_search": 100, "hierarchies": ["site"]}})";
+    const std::string hierarchy = "site";
+    auto query = f.make_query(hierarchy, "www/news");
+    const auto sp = f.search_param(hierarchy);
+    constexpr float radius = 2.0F;
     auto knn_result = index.value()->KnnSearch(query, 2, sp);
     REQUIRE(knn_result.has_value());
     auto knn_stats = knn_result.value()->GetStatistics({"io_cnt", "reorder_distance_count"});
@@ -2544,7 +2504,7 @@ TEST_CASE("Multi-Hierarchy: Reorder statistics include precise IO",
     REQUIRE(std::stoul(knn_stats[0]) > 0);
     REQUIRE(std::stoul(knn_stats[1]) > 0);
 
-    auto range_result = index.value()->RangeSearch(query, 2.0f, sp);
+    auto range_result = index.value()->RangeSearch(query, radius, sp);
     REQUIRE(range_result.has_value());
     auto range_stats = range_result.value()->GetStatistics({"io_cnt", "reorder_distance_count"});
     REQUIRE(range_stats.size() == 2);
@@ -2554,40 +2514,52 @@ TEST_CASE("Multi-Hierarchy: Reorder statistics include precise IO",
 
 TEST_CASE("Multi-Hierarchy: Single hierarchy in hierarchies config",
           "[ft][pyramid][multi_hierarchy][pipnn]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t rows = 2;
+    constexpr int64_t target_id = 10;
+    const std::string hierarchy = "only";
     std::string param = R"({
         "dtype": "float32", "metric_type": "l2", "dim": 4,
         "index_param": {
             "max_degree": 32, "alpha": 1.2, "graph_type": "nsw",
             "base_quantization_type": "fp32", "use_reorder": false,
             "index_min_size": 0, "support_duplicate": false,
-            "hierarchies": [{"name": "only", "no_build_levels": [0]}]
+            "hierarchies": [{"no_build_levels": [0]}]
         }
     })";
 
     const auto graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     auto param_json = nlohmann::json::parse(param);
     param_json["index_param"]["graph_type"] = graph_type;
+    param_json["index_param"]["hierarchies"][0]["name"] = hierarchy;
     param = param_json.dump();
     auto index = vsag::Factory::CreateIndex("pyramid", param);
     REQUIRE(index.has_value());
 
-    auto* rv = new float[8]{1, 0, 0, 0, 0, 1, 0, 0};
-    auto* ri = new int64_t[2]{10, 20};
-    auto* rp = new std::string[2]{"a/b", "a/c"};
+    const std::array<float, rows * dim> vectors{1, 0, 0, 0, 0, 1, 0, 0};
+    const int64_t ids[] = {target_id, 20};
+    const std::string paths[] = {"a/b", "a/c"};
     auto ds = vsag::Dataset::Make();
-    ds->NumElements(2)->Dim(4)->Float32Vectors(rv)->Ids(ri)->Paths("only", rp)->Owner(true);
+    ds->NumElements(rows)
+        ->Dim(dim)
+        ->Float32Vectors(vectors.data())
+        ->Ids(ids)
+        ->Paths(hierarchy, paths)
+        ->Owner(false);
     REQUIRE(index.value()->Build(ds).has_value());
 
-    auto* qv = new float[4]{1, 0, 0, 0};
-    auto* qp = new std::string[1]{"a/b"};
     auto query = vsag::Dataset::Make();
-    query->NumElements(1)->Dim(4)->Float32Vectors(qv)->Paths("only", qp)->Owner(true);
-    std::string sp = R"({"pyramid": {"ef_search": 100, "hierarchies": ["only"]}})";
-    auto result = index.value()->KnnSearch(query, 2, sp);
+    query->NumElements(1)
+        ->Dim(dim)
+        ->Float32Vectors(vectors.data())
+        ->Paths(hierarchy, paths)
+        ->Owner(false);
+    auto result =
+        index.value()->KnnSearch(query, rows, MultiHierarchyFixture::search_param(hierarchy));
     REQUIRE(result.has_value());
     auto* rids = result.value()->GetIds();
     std::set<int64_t> found(rids, rids + result.value()->GetDim());
-    REQUIRE(found.count(10) == 1);
+    REQUIRE(found.count(target_id) == 1);
 }
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
@@ -2597,13 +2569,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     PyramidParam pyramid_param;
     pyramid_param.graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     pyramid_param.no_build_levels = {0, 1, 2};
-    const std::string name = "pyramid";
-    auto search_param = GeneratePyramidSearchParametersString(200);
-    for (auto& dim : dims) {
-        INFO(fmt::format("metric_type={}, dim={}", metric_type, dim));
-        auto param = GeneratePyramidBuildParametersString(metric_type, dim, pyramid_param);
-        auto index = TestFactory(name, param, true);
-        auto dataset = pool.GetDatasetAndCreate(dim, base_count, metric_type, /*with_path=*/true);
+    constexpr int64_t topk = 10;
+    const auto search_param = GeneratePyramidSearchParametersString(200);
+    for (const auto dim : dims) {
+        CAPTURE(metric_type, pyramid_param.graph_type, dim);
+        const PyramidPathBuildInput input(metric_type, dim, base_count, pyramid_param);
+        auto index = input.Create();
+        auto dataset = input.MakeDataset();
         TestBuildIndex(index, dataset, true);
 
         auto base_num = dataset->base_->GetNumElements();
@@ -2629,13 +2601,16 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
         REQUIRE(duplicate_remove.has_value());
         REQUIRE(duplicate_remove.value() == 0);
 
-        // removed ids must not appear in search results
+        // Queries originate from removed rows; none of the removed labels may be returned.
+        const std::set<int64_t> removed_labels(remove_ids.begin(), remove_ids.end());
         for (int64_t i = 0; i < remove_count; ++i) {
             auto query = fixtures::get_one_query(dataset->base_, static_cast<int>(i));
-            auto search_result = index->KnnSearch(query, 10, search_param);
+            auto search_result = index->KnnSearch(query, topk, search_param);
             REQUIRE(search_result.has_value());
             for (int64_t j = 0; j < search_result.value()->GetDim(); ++j) {
-                REQUIRE(search_result.value()->GetIds()[j] != ids[i]);
+                const auto found_label = search_result.value()->GetIds()[j];
+                INFO("query label=" << ids[i] << ", returned label=" << found_label);
+                REQUIRE(removed_labels.count(found_label) == 0);
             }
         }
     }
@@ -2719,6 +2694,10 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build acceleration smoke test",
     constexpr int64_t TEST_DIM = 32;
     constexpr int64_t TEST_COUNT = 200;
     constexpr int64_t TOPK = 10;
+    constexpr auto primary_path = "a/b/c";
+    constexpr auto alternate_path = "alternate/cache/leaf";
+    constexpr int64_t query_row = 0;  // Has both memberships.
+    constexpr int64_t primary_only_row = 1;
     const auto graph_storage_type = DAILY_GENERATE(std::string("flat"), std::string("compressed"));
     CAPTURE(graph_storage_type);
 
@@ -2729,7 +2708,7 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build acceleration smoke test",
     {{
         "dtype": "float32",
         "metric_type": "l2",
-        "dim": 32,
+        "dim": {},
         "index_param": {{
             "base_quantization_type": "fp32",
             "max_degree": 16,
@@ -2744,6 +2723,7 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build acceleration smoke test",
         }}
     }}
     )",
+                                   TEST_DIM,
                                    graph_storage_type);
 
     std::mt19937 rng(42);
@@ -2758,7 +2738,7 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build acceleration smoke test",
     }
     // All vectors share a deep path. Levels 1 and 2 remain NO_INDEX, while the root and the
     // depth-3 leaf exceed index_min_size and become GRAPH nodes that fulfill_cache() walks.
-    std::vector<std::string> paths(TEST_COUNT, "a/b/c");
+    std::vector<std::string> paths(TEST_COUNT, primary_path);
     std::vector<std::string> source_ids(TEST_COUNT);
     for (int64_t i = 0; i < TEST_COUNT; ++i) {
         source_ids[i] = fmt::format("pyr_sid_{}", i);
@@ -2771,7 +2751,7 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build acceleration smoke test",
         for (int64_t i = 0; i < TEST_COUNT; ++i) {
             structured_paths[i].push_back(paths[i]);
             if (i % 2 == 0) {
-                structured_paths[i].push_back("alternate/cache/leaf");
+                structured_paths[i].push_back(alternate_path);
             }
         }
         dataset->Paths("", std::move(structured_paths));
@@ -2818,20 +2798,21 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build acceleration smoke test",
     // Neither variant has a separate reorder store: FP32 disables reorder, while split
     // RaBitQ keeps both code parts in base even with use_reorder enabled.
     REQUIRE(warmed->GetMemoryUsageDetail().count("precise_codes") == 0);
-    auto restored_data =
-        warmed->GetDataByIdsWithFlag(ids.data() + 1, 1, DATA_FLAG_ID | DATA_FLAG_PATH);
+    auto restored_data = warmed->GetDataByIdsWithFlag(
+        ids.data() + primary_only_row, 1, DATA_FLAG_ID | DATA_FLAG_PATH);
     REQUIRE(restored_data.has_value());
     REQUIRE(restored_data.value()->GetPaths() != nullptr);
-    REQUIRE(restored_data.value()->GetPaths()[0] == "a/b/c");
+    REQUIRE(restored_data.value()->GetPaths()[0] == primary_path);
     auto warm_stats = vsag::JsonType::Parse(warmed->GetStats());
     REQUIRE(warm_stats["build_cache_hit_nodes"].GetInt() > 0);
     REQUIRE(warm_stats["build_cache_hit_memberships"].GetInt() > 0);
     REQUIRE(warm_stats["build_cache_restored_edges"].GetInt() > 0);
     REQUIRE(warm_stats["root_graphs"]["default"]["route_graph_count"].GetInt() > 0);
     std::vector<float> query_vec(TEST_DIM);
-    std::copy(vectors.begin(), vectors.begin() + TEST_DIM, query_vec.begin());
+    std::copy_n(vectors.data() + query_row * TEST_DIM, TEST_DIM, query_vec.data());
     const auto* search_param = R"({"pyramid": {"ef_search": 50}})";
     const auto require_self_at_path = [&](const std::string& path) {
+        CAPTURE(path);
         auto query = MakePyramidCacheQuery(TEST_DIM, query_vec, path);
         auto search_result = warmed->KnnSearch(query, TOPK, search_param);
         REQUIRE(search_result.has_value());
@@ -2841,7 +2822,7 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build acceleration smoke test",
         REQUIRE(knn->GetDim() <= TOPK);
         bool found_self = false;
         for (int64_t i = 0; i < knn->GetDim(); ++i) {
-            if (knn->GetIds()[i] == ids[0]) {
+            if (knn->GetIds()[i] == ids[query_row]) {
                 found_self = true;
                 REQUIRE(knn->GetDistances()[i] < 1e-4F);
                 break;
@@ -2850,42 +2831,35 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build acceleration smoke test",
         REQUIRE(found_self);
     };
     // Verify both memberships survive cache import and warm-start tree population.
-    require_self_at_path("a/b/c");
-    require_self_at_path("alternate/cache/leaf");
+    require_self_at_path(primary_path);
+    require_self_at_path(alternate_path);
 }
 
 TEST_CASE("Pyramid Build Cache clamps rows to the current maximum degree",
           "[ft][pyramid][cache][pr]") {
     constexpr int64_t test_dim = 32;
     constexpr int64_t test_count = 200;
-    const auto source_param = fmt::format(R"({{
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": {},
-        "index_param": {{
-            "base_quantization_type": "fp32",
-            "max_degree": 32,
-            "ef_construction": 64,
-            "no_build_levels": [0, 1, 2],
-            "index_min_size": 28,
-            "persist_source_id": true
-        }}
-    }})",
-                                          test_dim);
-    const auto target_param = fmt::format(R"({{
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": {},
-        "index_param": {{
-            "base_quantization_type": "fp32",
-            "max_degree": 8,
-            "ef_construction": 32,
-            "no_build_levels": [0, 1, 2],
-            "index_min_size": 28,
-            "persist_source_id": true
-        }}
-    }})",
-                                          test_dim);
+    constexpr auto leaf_path = "a/b/c";
+    const auto build_parameters = [=](int max_degree, int ef_construction) {
+        return fmt::format(R"({{
+            "dtype": "float32",
+            "metric_type": "l2",
+            "dim": {},
+            "index_param": {{
+                "base_quantization_type": "fp32",
+                "max_degree": {},
+                "ef_construction": {},
+                "no_build_levels": [0, 1, 2],
+                "index_min_size": 28,
+                "persist_source_id": true
+            }}
+        }})",
+                           test_dim,
+                           max_degree,
+                           ef_construction);
+    };
+    const auto source_param = build_parameters(/*max_degree=*/32, /*ef_construction=*/64);
+    const auto target_param = build_parameters(/*max_degree=*/8, /*ef_construction=*/32);
 
     std::mt19937 rng(99);
     std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
@@ -2894,7 +2868,7 @@ TEST_CASE("Pyramid Build Cache clamps rows to the current maximum degree",
         value = dist(rng);
     }
     std::vector<int64_t> ids(test_count);
-    std::vector<std::string> paths(test_count, "a/b/c");
+    std::vector<std::string> paths(test_count, leaf_path);
     std::vector<std::string> source_ids(test_count);
     for (int64_t i = 0; i < test_count; ++i) {
         ids[i] = i + 1;
@@ -2918,63 +2892,79 @@ TEST_CASE("Pyramid Build Cache clamps rows to the current maximum degree",
 
     std::vector<float> query_vector(test_dim);
     std::copy_n(vectors.data(), test_dim, query_vector.data());
-    auto query = MakePyramidCacheQuery(test_dim, query_vector, "a/b/c");
+    auto query = MakePyramidCacheQuery(test_dim, query_vector, leaf_path);
     auto result = warmed->KnnSearch(query, 10, R"({"pyramid":{"ef_search":50}})");
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() > 0);
 }
 
-TEST_CASE("Pyramid ExportCache + ImportCache + Build miss-only path", "[ft][pyramid][cache][pr]") {
-    // Force every node to take the *missed* branch of build_with_cache by
-    // using a disjoint source_id set on the warmed build. The expected
-    // hit-rate is 0 and missed_nodes equals the index size.
-    constexpr int64_t TEST_DIM = 32;
-    constexpr int64_t TEST_COUNT = 200;
-    constexpr int64_t TOPK = 10;
+namespace {
 
-    const auto* param = R"(
-    {
+// These scenarios differ in source-ID overlap, not index topology or vector shape.
+struct PyramidCacheStatsInput {
+    static constexpr int64_t dim = 32;
+    static constexpr int64_t count = 200;
+
+    explicit PyramidCacheStatsInput(uint32_t seed)
+        : vectors(dim * count), ids(count), paths(count, "a/b/c") {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+        for (auto& value : vectors) {
+            value = dist(rng);
+        }
+        for (int64_t i = 0; i < count; ++i) {
+            ids[i] = i + 1;
+        }
+    }
+
+    static std::string
+    BuildParameters() {
+        return fmt::format(R"(
+    {{
         "dtype": "float32",
         "metric_type": "l2",
-        "dim": 32,
-        "index_param": {
+        "dim": {},
+        "index_param": {{
             "base_quantization_type": "fp32",
             "max_degree": 16,
             "ef_construction": 50,
             "no_build_levels": [0, 1, 2],
             "index_min_size": 28,
             "persist_source_id": true
+        }}
+    }}
+    )",
+                           dim);
+    }
+
+    vsag::DatasetPtr
+    Dataset(const char* source_prefix) const {
+        std::vector<std::string> source_ids(count);
+        for (int64_t i = 0; i < count; ++i) {
+            source_ids[i] = fmt::format("{}{}", source_prefix, i);
         }
-    }
-    )";
-
-    std::mt19937 rng(7);
-    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-    std::vector<float> vectors(TEST_DIM * TEST_COUNT);
-    for (auto& v : vectors) {
-        v = dist(rng);
-    }
-    std::vector<int64_t> ids(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        ids[i] = i + 1;
-    }
-    std::vector<std::string> paths(TEST_COUNT, "a/b/c");
-    std::vector<std::string> source_ids_a(TEST_COUNT);
-    std::vector<std::string> source_ids_b(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        source_ids_a[i] = fmt::format("pyr_A_{}", i);
-        source_ids_b[i] = fmt::format("pyr_B_{}", i);
+        return MakePyramidCacheDataset(count, dim, vectors, ids, paths, source_ids);
     }
 
-    auto make_dataset = [&](const std::vector<std::string>& sids) {
-        return MakePyramidCacheDataset(TEST_COUNT, TEST_DIM, vectors, ids, paths, sids);
-    };
+private:
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    std::vector<std::string> paths;
+};
+
+}  // namespace
+
+TEST_CASE("Pyramid ExportCache + ImportCache + Build miss-only path", "[ft][pyramid][cache][pr]") {
+    // Force every node to take the *missed* branch of build_with_cache by
+    // using a disjoint source_id set on the warmed build. The cache is skipped.
+    const PyramidCacheStatsInput input(7);
+    const auto param = input.BuildParameters();
 
     // ---- (1) baseline build with source_id "pyr_A_*" ----
     auto baseline = vsag::Factory::CreateIndex("pyramid", param).value();
-    auto baseline_build = baseline->Build(make_dataset(source_ids_a));
+    auto baseline_build = baseline->Build(input.Dataset("pyr_A_"));
     REQUIRE(baseline_build.has_value());
-    REQUIRE(baseline->GetNumElements() == TEST_COUNT);
+    REQUIRE(baseline->GetNumElements() == input.count);
 
     // ---- (2) export cache (only contains "pyr_A_*" source_ids) ----
     std::stringstream cache_buf;
@@ -2987,11 +2977,11 @@ TEST_CASE("Pyramid ExportCache + ImportCache + Build miss-only path", "[ft][pyra
     auto warmed = vsag::Factory::CreateIndex("pyramid", param).value();
     auto import_result = warmed->ImportCache(cache_buf);
     REQUIRE(import_result.has_value());
-    auto warmed_build = warmed->Build(make_dataset(source_ids_b));
+    auto warmed_build = warmed->Build(input.Dataset("pyr_B_"));
     REQUIRE(warmed_build.has_value());
-    REQUIRE(warmed->GetNumElements() == TEST_COUNT);
+    REQUIRE(warmed->GetNumElements() == input.count);
 
-    // ---- (4) baseline cache hit-rate must be 100% (full overlap) ----
+    // The cold baseline has no imported cache to match.
     auto baseline_stats_str = baseline->GetStats();
     auto baseline_parsed = vsag::JsonType::Parse(baseline_stats_str);
     // baseline was built cold -> skipped_reason
@@ -3013,47 +3003,12 @@ TEST_CASE("Pyramid GetStats reports build cache hit-rate", "[ft][pyramid][cache]
     //   (2) A Build() after ImportCache() reports a numeric hit-rate plus
     //       the hit / missed node counts, and miss + hit equals the warm
     //       build's vector count for this single-hierarchy setup.
-    constexpr int64_t TEST_DIM = 32;
-    constexpr int64_t TEST_COUNT = 200;
-
-    const auto* param = R"(
-    {
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 32,
-        "index_param": {
-            "base_quantization_type": "fp32",
-            "max_degree": 16,
-            "ef_construction": 50,
-            "no_build_levels": [0, 1, 2],
-            "index_min_size": 28,
-            "persist_source_id": true
-        }
-    }
-    )";
-
-    std::mt19937 rng(42);
-    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-    std::vector<float> vectors(TEST_DIM * TEST_COUNT);
-    for (auto& v : vectors) {
-        v = dist(rng);
-    }
-    std::vector<int64_t> ids(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        ids[i] = i + 1;
-    }
-    std::vector<std::string> paths(TEST_COUNT, "a/b/c");
-    std::vector<std::string> source_ids(TEST_COUNT);
-    for (int64_t i = 0; i < TEST_COUNT; ++i) {
-        source_ids[i] = fmt::format("pyr_stat_{}", i);
-    }
-    auto make_dataset = [&]() {
-        return MakePyramidCacheDataset(TEST_COUNT, TEST_DIM, vectors, ids, paths, source_ids);
-    };
+    const PyramidCacheStatsInput input(42);
+    const auto param = input.BuildParameters();
 
     // ---- (1) no cache -> skipped_reason in stats ----
     auto no_cache = vsag::Factory::CreateIndex("pyramid", param).value();
-    auto cold_build = no_cache->Build(make_dataset());
+    auto cold_build = no_cache->Build(input.Dataset("pyr_stat_"));
     REQUIRE(cold_build.has_value());
     auto cold_stats_str = no_cache->GetStats();
     auto cold_parsed = vsag::JsonType::Parse(cold_stats_str);
@@ -3066,7 +3021,7 @@ TEST_CASE("Pyramid GetStats reports build cache hit-rate", "[ft][pyramid][cache]
     cache_buf.seekg(0);
     auto warmed = vsag::Factory::CreateIndex("pyramid", param).value();
     REQUIRE(warmed->ImportCache(cache_buf).has_value());
-    REQUIRE(warmed->Build(make_dataset()).has_value());
+    REQUIRE(warmed->Build(input.Dataset("pyr_stat_")).has_value());
 
     auto warm_stats_str = warmed->GetStats();
     INFO(warm_stats_str);
@@ -3084,7 +3039,7 @@ TEST_CASE("Pyramid GetStats reports build cache hit-rate", "[ft][pyramid][cache]
     REQUIRE(hit_rate <= 1.0F);
     const auto hit_nodes = warm_parsed["build_cache_hit_nodes"].GetInt();
     const auto missed_nodes = warm_parsed["build_cache_missed_nodes"].GetInt();
-    REQUIRE(hit_nodes + missed_nodes == TEST_COUNT);
+    REQUIRE(hit_nodes + missed_nodes == input.count);
 }
 
 TEST_CASE("Pyramid duplicate cache roundtrips and membership changes",
@@ -3101,22 +3056,28 @@ TEST_CASE("Pyramid duplicate cache roundtrips and membership changes",
     const auto serialized = DAILY_GENERATE(false, true);
     CAPTURE(root, change, use_cache, serialized);
     constexpr int64_t dim = 8;
-    constexpr int64_t count = 120;
+    constexpr int64_t class_size = 10;
+    constexpr int64_t class_count = 12;
+    constexpr int64_t count = class_size * class_count;
+    const std::string original_path = "a/b";
+    const std::string moved_path = "other/path";
+    const std::string root_path;
     const auto param = fmt::format(R"({{
-        "dtype":"float32", "metric_type":"l2", "dim":8,
+        "dtype":"float32", "metric_type":"l2", "dim":{},
         "index_param":{{"base_quantization_type":"fp32", "max_degree":16,
         "ef_construction":64, "build_thread_count":1, "root_graph_type":"{}",
         "index_min_size":8, "persist_source_id":true, "store_paths":true,
         "support_duplicate":true}} }})",
+                                   dim,
                                    root);
     std::vector<float> vectors(count * dim);
     std::vector<int64_t> ids(count);
-    std::vector<std::string> paths(count, "a/b");
+    std::vector<std::string> paths(count, original_path);
     std::vector<std::string> sources(count);
     for (int64_t i = 0; i < count; ++i) {
         ids[i] = 1000 + i;
         sources[i] = "duplicate-source-" + std::to_string(i);
-        const auto group = change == "all-identical" ? 0 : i / 10;
+        const auto group = change == "all-identical" ? 0 : i / class_size;
         for (int64_t d = 0; d < dim; ++d) {
             vectors[i * dim + d] = static_cast<float>(group * (d + 1));
         }
@@ -3135,12 +3096,12 @@ TEST_CASE("Pyramid duplicate cache roundtrips and membership changes",
         sources.erase(sources.begin() + offset);
         vectors.erase(vectors.begin() + offset * dim, vectors.begin() + (offset + 1) * dim);
     } else if (change == "move-path") {
-        paths[0] = "other/path";
+        paths.front() = moved_path;
     } else if (change == "no-edges") {
-        ids.resize(10);
-        paths.resize(10);
-        sources.resize(10);
-        vectors.resize(10 * dim);
+        ids.resize(class_size);
+        paths.resize(class_size);
+        sources.resize(class_size);
+        vectors.resize(class_size * dim);
     } else if (change == "repeated-label") {
         ids[1] = ids[0];
     }
@@ -3155,6 +3116,7 @@ TEST_CASE("Pyramid duplicate cache roundtrips and membership changes",
         }
     }
     for (int round = 0; round < 2; ++round) {
+        CAPTURE(round);
         auto warm = vsag::Factory::CreateIndex("pyramid", param).value();
         if (use_cache) {
             cache.seekg(0);
@@ -3172,8 +3134,8 @@ TEST_CASE("Pyramid duplicate cache roundtrips and membership changes",
             const auto stats = vsag::JsonType::Parse(warm->GetStats());
             // Only the affected ten-member class loses reuse; its nine survivors
             // are inserted normally. The other eleven classes keep their cache rows.
-            REQUIRE(stats["build_cache_hit_nodes"].GetInt() == 110);
-            REQUIRE(stats["build_cache_missed_nodes"].GetInt() == 9);
+            REQUIRE(stats["build_cache_hit_nodes"].GetInt() == count - class_size);
+            REQUIRE(stats["build_cache_missed_nodes"].GetInt() == class_size - 1);
             REQUIRE(stats["build_cache_restored_edges"].GetInt() > 0);
         }
         if (use_cache && change == "reorder") {
@@ -3190,7 +3152,7 @@ TEST_CASE("Pyramid duplicate cache roundtrips and membership changes",
         }
         for (uint64_t i = 0; i < ids.size(); ++i) {
             std::vector<float> vector(vectors.begin() + i * dim, vectors.begin() + (i + 1) * dim);
-            for (const auto& path : {paths[i], std::string{}}) {
+            for (const auto& path : {paths[i], root_path}) {
                 auto query = MakePyramidCacheQuery(dim, vector, path);
                 auto result =
                     restored->KnnSearch(query, ids.size(), R"({"pyramid":{"ef_search":256}})");
@@ -3227,44 +3189,63 @@ TEST_CASE("Pyramid duplicate cache roundtrips and membership changes",
     }
 }
 
-static void
+namespace {
+
+struct DuplicateCacheConstruction {
+    int max_degree;
+    int ef_construction;
+};
+
+constexpr DuplicateCacheConstruction compact_duplicate_cache{16, 32};
+constexpr DuplicateCacheConstruction production_duplicate_cache{64, 500};
+
+void
 CheckLargePyramidDuplicateCache(const std::string& root,
                                 const std::string& storage,
                                 int cold_threads,
-                                int warm_threads = 4,
-                                int copies = 2,
-                                bool production_construction = false) {
-    CAPTURE(root, storage, cold_threads);
+                                int warm_threads,
+                                DuplicateCacheConstruction construction) {
+    CAPTURE(root,
+            storage,
+            cold_threads,
+            warm_threads,
+            construction.max_degree,
+            construction.ef_construction);
+    constexpr int64_t copies = 2;
+    constexpr int64_t first_label = 10000;
+    constexpr int64_t added_alias = 900000;
+    const std::string parent_path = "a";
+    const std::string leaf_path = parent_path + "/b";
+    const std::string root_path;
     constexpr int64_t groups = 1050;
     const int64_t count = groups * copies;
     constexpr int64_t dim = 2;
-    const auto param = fmt::format(R"({{
-        "dtype":"float32", "metric_type":"l2", "dim":2,
-        "index_param":{{"base_quantization_type":"fp32", "max_degree":16,
-        "ef_construction":32, "build_thread_count":4, "root_graph_type":"{}",
-        "graph_storage_type":"{}", "index_min_size":8,
-        "persist_source_id":true, "store_paths":true, "support_duplicate":true}} }})",
-                                   root,
-                                   storage);
+    const auto build_parameters = [&](int threads) {
+        return fmt::format(R"({{
+            "dtype":"float32", "metric_type":"l2", "dim":{},
+            "index_param":{{"base_quantization_type":"fp32", "max_degree":{},
+            "ef_construction":{}, "build_thread_count":{}, "root_graph_type":"{}",
+            "graph_storage_type":"{}", "index_min_size":8,
+            "persist_source_id":true, "store_paths":true, "support_duplicate":true}} }})",
+                           dim,
+                           construction.max_degree,
+                           construction.ef_construction,
+                           threads,
+                           root,
+                           storage);
+    };
     std::vector<float> vectors(count * dim);
     std::vector<int64_t> ids(count);
-    std::vector<std::string> paths(count, "a/b");
+    std::vector<std::string> paths(count, leaf_path);
     std::vector<std::string> sources(count);
     for (int64_t i = 0; i < count; ++i) {
-        ids[i] = 10000 + i;
+        ids[i] = first_label + i;
         sources[i] = "large-duplicate-" + std::to_string(i);
         vectors[i * dim] = static_cast<float>(i / copies);
         vectors[i * dim + 1] = static_cast<float>((i / copies) % 17);
     }
     auto dataset = MakePyramidCacheDataset(count, dim, vectors, ids, paths, sources);
-    auto cold_param = vsag::JsonType::Parse(param);
-    if (production_construction) {
-        cold_param["index_param"]["max_degree"].SetInt(64);
-        cold_param["index_param"]["ef_construction"].SetInt(500);
-    }
-    cold_param["index_param"]["build_thread_count"].SetInt(cold_threads);
-    cold_param["index_param"]["support_duplicate"].SetBool(copies == 2);
-    auto cold = vsag::Factory::CreateIndex("pyramid", cold_param.Dump()).value();
+    auto cold = vsag::Factory::CreateIndex("pyramid", build_parameters(cold_threads)).value();
     REQUIRE(cold->Build(dataset).has_value());
     std::stringstream cache;
     REQUIRE(cold->ExportCache(cache).has_value());
@@ -3276,7 +3257,8 @@ CheckLargePyramidDuplicateCache(const std::string& root,
         std::stringstream snapshot(cache.str());
         vsag::IOStreamReader reader(snapshot);
         exported.Deserialize(reader);
-        for (const auto& path : {std::string{}, std::string("a"), std::string("a/b")}) {
+        for (const auto& path : {root_path, parent_path, leaf_path}) {
+            CAPTURE(path);
             auto* graph = exported.GetGraphCache("", path);
             const auto* owners = exported.GetGroupOwners("", path);
             REQUIRE(graph != nullptr);
@@ -3293,7 +3275,7 @@ CheckLargePyramidDuplicateCache(const std::string& root,
                 ++representatives;
                 const auto* row = graph->FindNeighborInnerIds(graph->source_ids_[member]);
                 REQUIRE(row != nullptr);
-                REQUIRE(row->size() <= static_cast<uint64_t>(production_construction ? 65 : 17));
+                REQUIRE(row->size() <= static_cast<uint64_t>(construction.max_degree + 1));
                 REQUIRE(row->front() == member);
                 for (uint64_t edge = 1; edge < row->size(); ++edge) {
                     REQUIRE((*row)[edge] < owners->size());
@@ -3303,14 +3285,8 @@ CheckLargePyramidDuplicateCache(const std::string& root,
             REQUIRE(representatives == static_cast<uint64_t>(groups));
         }
     }
-    auto warm_param = vsag::JsonType::Parse(param);
-    if (production_construction) {
-        warm_param["index_param"]["max_degree"].SetInt(64);
-        warm_param["index_param"]["ef_construction"].SetInt(500);
-    }
-    warm_param["index_param"]["build_thread_count"].SetInt(warm_threads);
-    warm_param["index_param"]["support_duplicate"].SetBool(copies == 2);
-    auto warm = vsag::Factory::CreateIndex("pyramid", warm_param.Dump()).value();
+    const auto warm_param = build_parameters(warm_threads);
+    auto warm = vsag::Factory::CreateIndex("pyramid", warm_param).value();
     REQUIRE(warm->ImportCache(cache).has_value());
     REQUIRE(warm->Build(dataset).has_value());
     const auto stats = vsag::JsonType::Parse(warm->GetStats());
@@ -3329,12 +3305,12 @@ CheckLargePyramidDuplicateCache(const std::string& root,
     }
     auto binary = warm->Serialize();
     REQUIRE(binary.has_value());
-    auto restored = vsag::Factory::CreateIndex("pyramid", warm_param.Dump()).value();
+    auto restored = vsag::Factory::CreateIndex("pyramid", warm_param).value();
     REQUIRE(restored->Deserialize(binary.value()).has_value());
     for (const auto& index : {cold, warm, restored}) {
         CAPTURE(index == cold ? "cold" : (index == warm ? "warm" : "restored"));
         for (const auto offset : {int64_t{0}, int64_t{1024}, count - 2}) {
-            for (const auto& path : {std::string("a/b"), std::string{}}) {
+            for (const auto& path : {leaf_path, root_path}) {
                 CAPTURE(offset, path);
                 std::vector<float> vector(vectors.begin() + offset * dim,
                                           vectors.begin() + (offset + 1) * dim);
@@ -3344,7 +3320,7 @@ CheckLargePyramidDuplicateCache(const std::string& root,
                 if (result.value()->GetDim() != count) {
                     std::vector<bool> found(count, false);
                     for (int64_t j = 0; j < result.value()->GetDim(); ++j) {
-                        found[result.value()->GetIds()[j] - 10000] = true;
+                        found[result.value()->GetIds()[j] - first_label] = true;
                     }
                     uint64_t partial_groups = 0;
                     std::string missing;
@@ -3352,7 +3328,7 @@ CheckLargePyramidDuplicateCache(const std::string& root,
                         if (!found[j]) {
                             missing += std::to_string(j) + ",";
                         }
-                        if (j % 2 == 0 && found[j] != found[j + 1]) {
+                        if (j % copies == 0 && found[j] != found[j + 1]) {
                             ++partial_groups;
                         }
                     }
@@ -3366,10 +3342,10 @@ CheckLargePyramidDuplicateCache(const std::string& root,
                 std::vector<int64_t> actual;
                 for (int64_t j = 0; j < count; ++j) {
                     const auto label = result.value()->GetIds()[j];
-                    REQUIRE(label >= 10000);
-                    REQUIRE(label < 10000 + count);
+                    REQUIRE(label >= first_label);
+                    REQUIRE(label < first_label + count);
                     actual.push_back(label);
-                    const auto id = label - 10000;
+                    const auto id = label - first_label;
                     float distance = 0.0F;
                     for (int64_t d = 0; d < dim; ++d) {
                         const auto delta = vector[d] - vectors[id * dim + d];
@@ -3384,31 +3360,32 @@ CheckLargePyramidDuplicateCache(const std::string& root,
     }
     // Rehydrate transient admission from physical representatives after deserialize.
     // Also exercise the existing cold and cache-restored registries with incremental Add.
-    if (copies == 2) {
-        std::vector<float> extra_vector(vectors.begin(), vectors.begin() + dim);
-        std::vector<int64_t> extra_ids{900000};
-        std::vector<std::string> extra_paths{"a/b"};
-        std::vector<std::string> extra_sources{"incremental-alias"};
-        auto extra =
-            MakePyramidCacheDataset(1, dim, extra_vector, extra_ids, extra_paths, extra_sources);
-        for (const auto& index : {cold, warm, restored}) {
-            REQUIRE(index->Add(extra).has_value());
-            auto query = MakePyramidCacheQuery(dim, extra_vector, "a/b");
-            auto result = index->KnnSearch(query, 3, R"({"pyramid":{"ef_search":256}})");
-            REQUIRE(result.has_value());
-            REQUIRE(result.value()->GetDim() == 3);
-            std::vector<int64_t> actual(result.value()->GetIds(), result.value()->GetIds() + 3);
-            std::sort(actual.begin(), actual.end());
-            REQUIRE(actual == std::vector<int64_t>{10000, 10001, 900000});
-        }
+    std::vector<float> extra_vector(vectors.begin(), vectors.begin() + dim);
+    std::vector<int64_t> extra_ids{added_alias};
+    std::vector<std::string> extra_paths{leaf_path};
+    std::vector<std::string> extra_sources{"incremental-alias"};
+    auto extra =
+        MakePyramidCacheDataset(1, dim, extra_vector, extra_ids, extra_paths, extra_sources);
+    for (const auto& index : {cold, warm, restored}) {
+        REQUIRE(index->Add(extra).has_value());
+        auto query = MakePyramidCacheQuery(dim, extra_vector, leaf_path);
+        auto result = index->KnnSearch(query, 3, R"({"pyramid":{"ef_search":256}})");
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 3);
+        std::vector<int64_t> actual(result.value()->GetIds(), result.value()->GetIds() + 3);
+        std::sort(actual.begin(), actual.end());
+        REQUIRE(actual == std::vector<int64_t>{first_label, first_label + 1, added_alias});
     }
 }
+
+}  // namespace
 
 TEST_CASE("Pyramid duplicate cache restores more than 1024 representatives",
           "[ft][pyramid][cache][duplicate_cache_large][pr]") {
     const auto root = DAILY_GENERATE(std::string("single_layer"), std::string("multi_layer"));
     const auto storage = DAILY_GENERATE(std::string("flat"), std::string("compressed"));
-    CheckLargePyramidDuplicateCache(root, storage, 1);
+    CheckLargePyramidDuplicateCache(
+        root, storage, /*cold_threads=*/1, /*warm_threads=*/4, compact_duplicate_cache);
 }
 
 TEST_CASE("Pyramid parallel duplicate admission preserves connectivity and cache hits",
@@ -3416,19 +3393,32 @@ TEST_CASE("Pyramid parallel duplicate admission preserves connectivity and cache
     const auto root = DAILY_GENERATE(std::string("single_layer"), std::string("multi_layer"));
     const auto storage = DAILY_GENERATE(std::string("flat"), std::string("compressed"));
     const auto threads = DAILY_GENERATE(4, 32);
-    CheckLargePyramidDuplicateCache(root, storage, threads, threads);
+    CheckLargePyramidDuplicateCache(root, storage, threads, threads, compact_duplicate_cache);
 }
 
 TEST_CASE("Pyramid production construction duplicate connectivity diagnostic",
           "[ft][pyramid][cache][duplicate_connectivity_production][pr][concurrent]") {
     const auto root = DAILY_GENERATE(std::string("single_layer"), std::string("multi_layer"));
     const auto storage = DAILY_GENERATE(std::string("flat"), std::string("compressed"));
-    CheckLargePyramidDuplicateCache(root, storage, 32, 32, 2, true);
+    CheckLargePyramidDuplicateCache(
+        root, storage, /*cold_threads=*/32, /*warm_threads=*/32, production_duplicate_cache);
 }
 
 namespace {
 
 struct DuplicateClassFixture {
+    static constexpr int64_t class_size = 10;
+    static constexpr int64_t class_count = 10;
+    static constexpr int64_t count = class_size * class_count;
+    static constexpr int max_degree = 16;
+    const std::string parent_path = "a";
+    const std::string leaf_path = parent_path + "/b";
+
+    static constexpr uint64_t
+    MemberRow(uint64_t group, uint64_t member = 0) {
+        return group * class_size + member;
+    }
+
     static constexpr int64_t dim = 2;
     std::vector<int64_t> ids;
     std::vector<float> vectors;
@@ -3438,19 +3428,26 @@ struct DuplicateClassFixture {
 
     explicit DuplicateClassFixture(const std::string& root) {
         params = fmt::format(R"({{
-            "dtype":"float32", "metric_type":"l2", "dim":2,
-            "index_param":{{"base_quantization_type":"fp32", "max_degree":16,
+            "dtype":"float32", "metric_type":"l2", "dim":{},
+            "index_param":{{"base_quantization_type":"fp32", "max_degree":{},
             "ef_construction":64, "build_thread_count":1, "root_graph_type":"{}",
             "index_min_size":8, "persist_source_id":true, "store_paths":true,
             "support_duplicate":true}} }})",
+                             dim,
+                             max_degree,
                              root);
-        for (int64_t i = 0; i < 100; ++i) {
+        for (int64_t i = 0; i < count; ++i) {
             ids.push_back(1000 + i);
             sources.push_back("focused-class-" + std::to_string(i));
-            paths.push_back("a/b");
-            vectors.push_back(static_cast<float>(i / 10));
-            vectors.push_back(static_cast<float>((i / 10) * 2));
+            paths.push_back(leaf_path);
+            vectors.push_back(static_cast<float>(i / class_size));
+            vectors.push_back(static_cast<float>((i / class_size) * 2));
         }
+    }
+
+    auto
+    CachePaths() const {
+        return std::array<std::string, 3>{"", parent_path, leaf_path};
     }
 
     void
@@ -3468,8 +3465,8 @@ struct DuplicateClassFixture {
     void
     Check(const vsag::IndexPtr& index) const {
         // Full population, not top-k tie order: enforce every unique label and exact FP32 L2.
-        for (const auto& path : {std::string{}, std::string("a/b")}) {
-            for (const auto offset : {uint64_t{0}, uint64_t{10}, uint64_t{20}}) {
+        for (const auto& path : {std::string{}, leaf_path}) {
+            for (const auto offset : {MemberRow(0), MemberRow(1), MemberRow(2)}) {
                 CAPTURE(path, offset);
                 std::vector<float> vector(vectors.begin() + offset * dim,
                                           vectors.begin() + (offset + 1) * dim);
@@ -3515,7 +3512,7 @@ TEST_CASE("Pyramid cache class demotion and membership threshold",
     // For threshold cases: classes 0/1/2 have sizes 10/11/9; all others have size 10.
     // This allows 80 and 79 surviving memberships with all 100 SourceIDs retained.
     if (change == "exactly-80-percent" || change == "79-percent") {
-        fixture.CopyVector(20, 10);
+        fixture.CopyVector(fixture.MemberRow(2), fixture.MemberRow(1));
     }
     auto cold = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
     REQUIRE(cold->Build(fixture.Dataset()).has_value());
@@ -3526,16 +3523,17 @@ TEST_CASE("Pyramid cache class demotion and membership threshold",
     int64_t expected_hits = 0;
     if (change == "three-merged-classes") {
         // A third collision must also demote: retaining it incorrectly reaches the 80% gate.
-        for (uint64_t i = 10; i < 30; ++i) {
-            fixture.CopyVector(i, 0);
+        for (uint64_t i = fixture.MemberRow(1); i < fixture.MemberRow(3); ++i) {
+            fixture.CopyVector(i, fixture.MemberRow(0));
         }
     } else if (change == "split-matches-stable") {
-        fixture.CopyVector(1, 10);
-        expected_hits = 90;
+        fixture.CopyVector(fixture.MemberRow(0, 1), fixture.MemberRow(1));
+        expected_hits = fixture.count - fixture.class_size;
     } else {
         // Split entire classes by changing one alias, not their physical representative.
-        fixture.vectors[1 * fixture.dim] = 100.0F;
-        const uint64_t second_alias = change == "exactly-80-percent" ? 31 : 11;
+        fixture.vectors[fixture.MemberRow(0, 1) * fixture.dim] = 100.0F;
+        const uint64_t second_alias =
+            change == "exactly-80-percent" ? fixture.MemberRow(3, 1) : fixture.MemberRow(1, 1);
         fixture.vectors[second_alias * fixture.dim] = 101.0F;
         expected_hits = change == "exactly-80-percent" ? 80 : 0;
     }
@@ -3546,7 +3544,7 @@ TEST_CASE("Pyramid cache class demotion and membership threshold",
     REQUIRE(warm->Build(fixture.Dataset()).has_value());
     const auto stats = vsag::JsonType::Parse(warm->GetStats());
     REQUIRE(stats["build_cache_hit_nodes"].GetInt() == expected_hits);
-    REQUIRE(stats["build_cache_missed_nodes"].GetInt() == 100 - expected_hits);
+    REQUIRE(stats["build_cache_missed_nodes"].GetInt() == fixture.count - expected_hits);
     if (expected_hits != 0) {
         REQUIRE(stats["build_cache_restored_edges"].GetInt() > 0);
     } else {
@@ -3573,7 +3571,8 @@ TEST_CASE("Pyramid cached owner survives filtered empty row and equal misses",
     vsag::PyramidBuildCache cache(allocator.get());
     vsag::IOStreamReader reader(exported);
     cache.Deserialize(reader);
-    for (const auto& path : {std::string{}, std::string("a"), std::string("a/b")}) {
+    for (const auto& path : fixture.CachePaths()) {
+        CAPTURE(path);
         auto* graph = cache.GetGraphCache("", path);
         const auto* owners = cache.GetGroupOwners("", path);
         REQUIRE(graph != nullptr);
@@ -3584,8 +3583,8 @@ TEST_CASE("Pyramid cached owner survives filtered empty row and equal misses",
             REQUIRE(found != graph->source_ids_.end());
             return (*owners)[static_cast<uint64_t>(found - graph->source_ids_.begin())];
         };
-        const auto invalid_owner = owner_of(fixture.sources[0]);
-        const auto stable_owner = owner_of(fixture.sources[10]);
+        const auto invalid_owner = owner_of(fixture.sources[fixture.MemberRow(0)]);
+        const auto stable_owner = owner_of(fixture.sources[fixture.MemberRow(1)]);
         REQUIRE(invalid_owner != stable_owner);
         // Valid wire row, but its sole edge will be filtered when class 0 is demoted.
         auto& row = graph->neighbors_.at(graph->source_ids_[stable_owner]);
@@ -3596,27 +3595,32 @@ TEST_CASE("Pyramid cached owner survives filtered empty row and equal misses",
     std::stringstream modified;
     vsag::IOStreamWriter writer(modified);
     cache.Serialize(writer);
-    fixture.CopyVector(1, 10);  // Demote class 0; its miss must join retained class 1.
+    fixture.CopyVector(
+        fixture.MemberRow(0, 1),
+        fixture.MemberRow(1));  // Demote class 0; its miss must join retained class 1.
     auto warm = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
     REQUIRE(warm->ImportCache(modified).has_value());
     REQUIRE(warm->Build(fixture.Dataset()).has_value());
     const auto stats = vsag::JsonType::Parse(warm->GetStats());
-    REQUIRE(stats["build_cache_hit_nodes"].GetInt() == 90);
-    REQUIRE(stats["build_cache_missed_nodes"].GetInt() == 10);
+    REQUIRE(stats["build_cache_hit_nodes"].GetInt() == fixture.count - fixture.class_size);
+    REQUIRE(stats["build_cache_missed_nodes"].GetInt() == fixture.class_size);
     fixture.Check(warm);
     auto binary = warm->Serialize();
     REQUIRE(binary.has_value());
     auto restored = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
     REQUIRE(restored->Deserialize(binary.value()).has_value());
     fixture.Check(restored);
-    std::vector<float> added(fixture.vectors.begin() + 10 * fixture.dim,
-                             fixture.vectors.begin() + 11 * fixture.dim);
-    auto one = MakePyramidCacheDataset(1, fixture.dim, added, {2000}, {"a/b"}, {"focused-added"});
+    constexpr int64_t added_label = 2000;
+    const std::string added_source = "focused-added";
+    const auto* stable_vector = fixture.vectors.data() + fixture.MemberRow(1) * fixture.dim;
+    const std::vector<float> added(stable_vector, stable_vector + fixture.dim);
+    auto one = MakePyramidCacheDataset(
+        1, fixture.dim, added, {added_label}, {fixture.leaf_path}, {added_source});
     REQUIRE(warm->Add(one).has_value());
     REQUIRE(restored->Add(one).has_value());
-    fixture.ids.push_back(2000);
-    fixture.sources.push_back("focused-added");
-    fixture.paths.push_back("a/b");
+    fixture.ids.push_back(added_label);
+    fixture.sources.push_back(added_source);
+    fixture.paths.push_back(fixture.leaf_path);
     fixture.vectors.insert(fixture.vectors.end(), added.begin(), added.end());
     fixture.Check(warm);
     fixture.Check(restored);
@@ -3644,7 +3648,8 @@ TEST_CASE("Pyramid cached source component remains reachable from routed entries
     vsag::PyramidBuildCache cache(allocator.get());
     vsag::IOStreamReader reader(exported);
     cache.Deserialize(reader);
-    for (const auto& path : {std::string{}, std::string("a"), std::string("a/b")}) {
+    for (const auto& path : fixture.CachePaths()) {
+        CAPTURE(path);
         auto* graph = cache.GetGraphCache("", path);
         const auto* owners = cache.GetGroupOwners("", path);
         REQUIRE(graph != nullptr);
@@ -3655,7 +3660,7 @@ TEST_CASE("Pyramid cached source component remains reachable from routed entries
                 representatives.push_back(id);
             }
         }
-        REQUIRE(representatives.size() == 10);
+        REQUIRE(representatives.size() == fixture.class_count);
         // The first cached owner can reach every other owner, but nothing can return
         // to it. This passes a forward-only repair and fails routed-entry reachability.
         for (uint64_t i = 0; i < representatives.size(); ++i) {
@@ -3663,7 +3668,8 @@ TEST_CASE("Pyramid cached source component remains reachable from routed entries
             auto& row = graph->neighbors_.at(graph->source_ids_[id]);
             row.clear();
             row.push_back(id);
-            row.push_back(representatives[i == 0 ? 1 : (i == 9 ? 1 : i + 1)]);
+            row.push_back(
+                representatives[i == 0 ? 1 : (i + 1 == representatives.size() ? 1 : i + 1)]);
         }
     }
     std::stringstream modified;
@@ -3672,14 +3678,16 @@ TEST_CASE("Pyramid cached source component remains reachable from routed entries
     auto warm = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
     REQUIRE(warm->ImportCache(modified).has_value());
     REQUIRE(warm->Build(fixture.Dataset()).has_value());
-    REQUIRE(vsag::JsonType::Parse(warm->GetStats())["build_cache_hit_nodes"].GetInt() == 100);
+    REQUIRE(vsag::JsonType::Parse(warm->GetStats())["build_cache_hit_nodes"].GetInt() ==
+            fixture.count);
     fixture.Check(warm);
     std::stringstream checked;
     REQUIRE(warm->ExportCache(checked).has_value());
     vsag::PyramidBuildCache restored(allocator.get());
     vsag::IOStreamReader checked_reader(checked);
     restored.Deserialize(checked_reader);
-    for (const auto& path : {std::string{}, std::string("a"), std::string("a/b")}) {
+    for (const auto& path : fixture.CachePaths()) {
+        CAPTURE(path);
         const auto* graph = restored.GetGraphCache("", path);
         const auto* owners = restored.GetGroupOwners("", path);
         REQUIRE(graph != nullptr);
@@ -3695,7 +3703,7 @@ TEST_CASE("Pyramid cached source component remains reachable from routed entries
                 const auto id = queue[offset];
                 const auto* row = graph->FindNeighborInnerIds(graph->source_ids_[id]);
                 REQUIRE(row != nullptr);
-                REQUIRE(row->size() <= 17);
+                REQUIRE(row->size() <= fixture.max_degree + 1);
                 for (uint64_t edge = 1; edge < row->size(); ++edge) {
                     const auto target = (*row)[edge];
                     REQUIRE(target < owners->size());
@@ -3706,10 +3714,37 @@ TEST_CASE("Pyramid cached source component remains reachable from routed entries
                     }
                 }
             }
-            REQUIRE(queue.size() == 10);
+            REQUIRE(queue.size() == fixture.class_count);
         }
     }
 }
+
+namespace {
+
+struct PyramidCacheRoundTrip {
+    vsag::IndexPtr cold;
+    vsag::IndexPtr warm;
+    vsag::IndexPtr restored;
+};
+
+PyramidCacheRoundTrip
+BuildWarmCacheAndRestore(const DuplicateClassFixture& fixture, const std::string& build_params) {
+    auto cold = vsag::Factory::CreateIndex("pyramid", build_params).value();
+    REQUIRE(cold->Build(fixture.Dataset()).has_value());
+    std::stringstream cache;
+    REQUIRE(cold->ExportCache(cache).has_value());
+    auto warm = vsag::Factory::CreateIndex("pyramid", build_params).value();
+    REQUIRE(warm->ImportCache(cache).has_value());
+    REQUIRE(warm->Build(fixture.Dataset()).has_value());
+    REQUIRE(vsag::JsonType::Parse(warm->GetStats())["build_cache_hit_nodes"].GetInt() > 0);
+    auto binary = warm->Serialize();
+    REQUIRE(binary.has_value());
+    auto restored = vsag::Factory::CreateIndex("pyramid", build_params).value();
+    REQUIRE(restored->Deserialize(binary.value()).has_value());
+    return {std::move(cold), std::move(warm), std::move(restored)};
+}
+
+}  // namespace
 
 TEST_CASE("Pyramid warm cache preserves separate precise codes without raw vectors",
           "[ft][pyramid][cache][precise_codes][pr]") {
@@ -3720,20 +3755,8 @@ TEST_CASE("Pyramid warm cache preserves separate precise codes without raw vecto
     params["index_param"]["precise_quantization_type"].SetString("fp32");
     params["index_param"]["use_reorder"].SetBool(true);
     params["index_param"]["store_raw_vector"].SetBool(false);
-    fixture.params = params.Dump();
-    auto cold = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
-    REQUIRE(cold->Build(fixture.Dataset()).has_value());
-    std::stringstream cache;
-    REQUIRE(cold->ExportCache(cache).has_value());
-    auto warm = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
-    REQUIRE(warm->ImportCache(cache).has_value());
-    REQUIRE(warm->Build(fixture.Dataset()).has_value());
-    REQUIRE(vsag::JsonType::Parse(warm->GetStats())["build_cache_hit_nodes"].GetInt() > 0);
-    auto binary = warm->Serialize();
-    REQUIRE(binary.has_value());
-    auto restored = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
-    REQUIRE(restored->Deserialize(binary.value()).has_value());
-    for (const auto& index : {warm, restored}) {
+    const auto round_trip = BuildWarmCacheAndRestore(fixture, params.Dump());
+    for (const auto& index : {round_trip.warm, round_trip.restored}) {
         const auto memory = index->GetMemoryUsageDetail();
         REQUIRE(memory.count("precise_codes") == 1);
         REQUIRE(memory.count("raw_vector") == 0);
@@ -3761,30 +3784,23 @@ TEST_CASE("Pyramid warm cache preserves raw vectors and raw-backed exact distanc
     params["index_param"]["support_duplicate"].SetBool(duplicate);
     const auto split_rabitq = DAILY_GENERATE(false, true);
     CAPTURE(duplicate, root, split_rabitq);
-    params["index_param"]["base_quantization_type"].SetString(split_rabitq ? "rabitq" : "sq8");
-    params["index_param"]["precise_quantization_type"].SetString("fp32");
+    // Split RaBitQ uses one representation for both stages; SQ8/FP32 stores separate codes.
+    const auto base_quantization = split_rabitq ? "rabitq" : "sq8";
+    const auto precise_quantization = split_rabitq ? "rabitq" : "fp32";
+    params["index_param"]["base_quantization_type"].SetString(base_quantization);
+    params["index_param"]["precise_quantization_type"].SetString(precise_quantization);
     params["index_param"]["use_reorder"].SetBool(true);
     if (split_rabitq) {
-        params["index_param"]["precise_quantization_type"].SetString("rabitq");
         params["index_param"]["rabitq_bits_per_dim_base"].SetInt(3);
         params["index_param"]["rabitq_bits_per_dim_precise"].SetInt(5);
-        params["index_param"]["use_reorder"].SetBool(true);
     }
     params["index_param"]["store_raw_vector"].SetBool(true);
-    fixture.params = params.Dump();
-    auto cold = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
-    REQUIRE(cold->Build(fixture.Dataset()).has_value());
-    std::stringstream cache;
-    REQUIRE(cold->ExportCache(cache).has_value());
-    auto warm = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
-    REQUIRE(warm->ImportCache(cache).has_value());
-    REQUIRE(warm->Build(fixture.Dataset()).has_value());
-    REQUIRE(vsag::JsonType::Parse(warm->GetStats())["build_cache_hit_nodes"].GetInt() > 0);
-    auto binary = warm->Serialize();
-    REQUIRE(binary.has_value());
-    auto restored = vsag::Factory::CreateIndex("pyramid", fixture.params).value();
-    REQUIRE(restored->Deserialize(binary.value()).has_value());
-    for (const auto& index : {cold, warm, restored}) {
+    const auto round_trip = BuildWarmCacheAndRestore(fixture, params.Dump());
+    const std::pair<const char*, vsag::IndexPtr> stages[] = {{"cold build", round_trip.cold},
+                                                             {"cache warm build", round_trip.warm},
+                                                             {"restored", round_trip.restored}};
+    for (const auto& [stage, index] : stages) {
+        CAPTURE(stage);
         const auto memory = index->GetMemoryUsageDetail();
         REQUIRE(memory.count("precise_codes") == (split_rabitq ? 0 : 1));
         REQUIRE(memory.count("raw_vector") == 1);
@@ -3809,21 +3825,27 @@ TEST_CASE("Pyramid warm cache preserves raw vectors and raw-backed exact distanc
 namespace {
 struct DuplicateMultiPathFixture {
     static constexpr int64_t DIM = 2;
+    static constexpr int64_t COUNT = 120;
+    static constexpr auto HIERARCHY = "tag";
+    static constexpr auto SHARED_PATH = "a/x";
+    static constexpr auto SIBLING_PATH = "a/y";
     std::vector<int64_t> ids;
     std::vector<float> vectors;
     std::vector<std::string> sources;
     std::vector<std::vector<std::string>> paths;
 
     DuplicateMultiPathFixture() {
-        for (int64_t i = 0; i < 120; ++i) {
+        for (int64_t i = 0; i < COUNT; ++i) {
             ids.push_back(1000 + i);
             const auto group = i / 2;
             vectors.push_back(static_cast<float>(group));
             vectors.push_back(static_cast<float>(group * 2));
             sources.push_back("multipath-source-" + std::to_string(i));
-            paths.push_back(i % 2 == 0
-                                ? std::vector<std::string>{"a/x", "a/y", "a/x", "literal|pipe"}
-                                : std::vector<std::string>{"a/x", "b/z"});
+            paths.push_back(i % 2 == 0 ? std::vector<std::string>{SHARED_PATH,
+                                                                  SIBLING_PATH,
+                                                                  SHARED_PATH,
+                                                                  "literal|pipe"}
+                                       : std::vector<std::string>{SHARED_PATH, "b/z"});
         }
     }
 
@@ -3835,7 +3857,7 @@ struct DuplicateMultiPathFixture {
             ->Ids(ids.data())
             ->Float32Vectors(vectors.data())
             ->SourceID(sources.data())
-            ->Paths("tag", paths)
+            ->Paths(HIERARCHY, paths)
             ->Owner(false);
     }
 
@@ -3855,8 +3877,14 @@ struct DuplicateMultiPathFixture {
     void
     Check(const vsag::IndexPtr& index) const {
         const std::vector<std::vector<std::string>> queries{
-            {""}, {"a"}, {"a/x"}, {"a/y"}, {"b/z"}, {"a/x", "a/y", "a/x"}, {"literal|pipe"}};
-        const float query_vector[2]{0.0F, 0.0F};
+            {""},
+            {"a"},
+            {SHARED_PATH},
+            {SIBLING_PATH},
+            {"b/z"},
+            {SHARED_PATH, SIBLING_PATH, SHARED_PATH},
+            {"literal|pipe"}};
+        const float query_vector[DIM]{0.0F, 0.0F};
         for (const auto& query_paths : queries) {
             CAPTURE(query_paths);
             std::vector<int64_t> expected;
@@ -3876,12 +3904,13 @@ struct DuplicateMultiPathFixture {
                              ->NumElements(1)
                              ->Dim(DIM)
                              ->Float32Vectors(query_vector)
-                             ->Paths("tag", std::vector<std::vector<std::string>>{query_paths})
+                             ->Paths(HIERARCHY, std::vector<std::vector<std::string>>{query_paths})
                              ->Owner(false);
-            auto result =
-                index->KnnSearch(query,
-                                 static_cast<int64_t>(ids.size()),
-                                 R"({"pyramid":{"ef_search":512,"hierarchies":["tag"]}})");
+            auto result = index->KnnSearch(
+                query,
+                static_cast<int64_t>(ids.size()),
+                fmt::format(R"({{"pyramid":{{"ef_search":512,"hierarchies":["{}"]}}}})",
+                            HIERARCHY));
             REQUIRE(result.has_value());
             REQUIRE(result.value()->GetDim() == static_cast<int64_t>(expected.size()));
             std::vector<int64_t> actual;
@@ -3909,18 +3938,21 @@ TEST_CASE("Pyramid duplicate cache preserves multipath memberships",
     const auto threads = DAILY_GENERATE(4, 32);
     const auto move_owner = DAILY_GENERATE(false, true);
     CAPTURE(root, threads, move_owner);
-    auto params = vsag::JsonType::Parse(R"({
-        "dtype":"float32", "metric_type":"l2", "dim":2,
-        "index_param":{"graph_type":"nsw", "base_quantization_type":"fp32",
+    using Fixture = DuplicateMultiPathFixture;
+    auto params = vsag::JsonType::Parse(fmt::format(R"({{
+        "dtype":"float32", "metric_type":"l2", "dim":{},
+        "index_param":{{"graph_type":"nsw", "base_quantization_type":"fp32",
             "use_reorder":false, "index_min_size":8, "max_degree":16,
             "ef_construction":64, "support_duplicate":true,
             "persist_source_id":true, "store_paths":true,
-            "hierarchies":[{"name":"tag", "no_build_levels":[]} ]}})");
+            "hierarchies":[{{"name":"{}", "no_build_levels":[]}}]}}}})",
+                                                    Fixture::DIM,
+                                                    Fixture::HIERARCHY));
     params["index_param"]["build_thread_count"].SetInt(threads);
     // Match established root_graph_type handling in existing duplicate-cache fixtures.
     params["index_param"]["root_graph_type"].SetString(root);
     const auto build_params = params.Dump();
-    DuplicateMultiPathFixture fixture;
+    Fixture fixture;
     auto day1 = vsag::Factory::CreateIndex("pyramid", build_params).value();
     REQUIRE(day1->Build(fixture.Dataset()).has_value());
     fixture.Check(day1);
@@ -3933,8 +3965,8 @@ TEST_CASE("Pyramid duplicate cache preserves multipath memberships",
         std::stringstream input(cache_bytes);
         vsag::IOStreamReader reader(input);
         metadata.Deserialize(reader);
-        const auto* graph = metadata.GetGraphCache("tag", "a/x");
-        const auto* owners = metadata.GetGroupOwners("tag", "a/x");
+        const auto* graph = metadata.GetGraphCache(Fixture::HIERARCHY, Fixture::SHARED_PATH);
+        const auto* owners = metadata.GetGroupOwners(Fixture::HIERARCHY, Fixture::SHARED_PATH);
         REQUIRE(graph != nullptr);
         REQUIRE(owners != nullptr);
         uint64_t owner = 0;
@@ -3948,7 +3980,7 @@ TEST_CASE("Pyramid duplicate cache preserves multipath memberships",
         const auto row = static_cast<uint64_t>(found - fixture.sources.begin());
         // Drop only this actual owner's a/x membership, retaining its other paths and SourceID.
         auto& paths = fixture.paths[row];
-        paths.erase(std::remove(paths.begin(), paths.end(), "a/x"), paths.end());
+        paths.erase(std::remove(paths.begin(), paths.end(), Fixture::SHARED_PATH), paths.end());
         REQUIRE(not paths.empty());
     }
     fixture.Reverse();
@@ -3964,29 +3996,30 @@ TEST_CASE("Pyramid duplicate cache preserves multipath memberships",
     REQUIRE(stats["build_cache_hit_nodes"].GetInt() > 0);
     REQUIRE(stats["build_cache_restored_edges"].GetInt() > 0);
     if (not move_owner) {
-        REQUIRE(stats["build_cache_hit_nodes"].GetInt() == 120);
+        REQUIRE(stats["build_cache_hit_nodes"].GetInt() == Fixture::COUNT);
     }
     auto serialized = warm->Serialize();
     REQUIRE(serialized.has_value());
     auto restored = vsag::Factory::CreateIndex("pyramid", build_params).value();
     REQUIRE(restored->Deserialize(serialized.value()).has_value());
     fixture.Check(restored);
-    float added_vector[2]{0.0F, 0.0F};
+    float added_vector[Fixture::DIM]{0.0F, 0.0F};
     int64_t added_id = 9999;
     std::string added_source = "multipath-added";
-    const std::vector<std::string> added_paths{"a/x", "a/y", "a/x"};
+    const std::vector<std::string> added_paths{
+        Fixture::SHARED_PATH, Fixture::SIBLING_PATH, Fixture::SHARED_PATH};
     auto added = vsag::Dataset::Make()
                      ->NumElements(1)
-                     ->Dim(2)
+                     ->Dim(Fixture::DIM)
                      ->Float32Vectors(added_vector)
                      ->Ids(&added_id)
                      ->SourceID(&added_source)
-                     ->Paths("tag", std::vector<std::vector<std::string>>{added_paths})
+                     ->Paths(Fixture::HIERARCHY, std::vector<std::vector<std::string>>{added_paths})
                      ->Owner(false);
     REQUIRE(restored->Add(added).has_value());
     fixture.ids.push_back(added_id);
     fixture.sources.push_back(added_source);
-    fixture.vectors.insert(fixture.vectors.end(), {0.0F, 0.0F});
+    fixture.vectors.insert(fixture.vectors.end(), std::begin(added_vector), std::end(added_vector));
     fixture.paths.push_back(added_paths);
     fixture.Check(restored);
     auto after_add = restored->Serialize();
@@ -3998,27 +4031,33 @@ TEST_CASE("Pyramid duplicate cache preserves multipath memberships",
 
 TEST_CASE("Pyramid dense native distance contract", "[distance_contract]") {
     using namespace fixtures;
+    constexpr int64_t dim = 16;
+    constexpr int64_t base_count = 64;
+    constexpr int64_t query_count = 2;
+    constexpr int64_t candidates_per_query = 3;
+    constexpr int64_t topk = 2;
+    constexpr int64_t missing_label = -999;
     for (const auto* quantizer : {"fp32", "sq8"}) {
         PyramidParam build_param;
         build_param.base_quantization_type = quantizer;
-        auto param = PyramidTestIndex::GeneratePyramidBuildParametersString("l2", 16, build_param);
+        auto param = PyramidTestIndex::GeneratePyramidBuildParametersString("l2", dim, build_param);
         auto created = vsag::Factory::CreateIndex("pyramid", param);
         REQUIRE(created.has_value());
         auto index = created.value();
         REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_CAL_DISTANCE_BY_ID));
         REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID));
-        std::vector<float> values(64 * 16);
-        std::vector<int64_t> labels(64);
-        std::vector<std::string> paths(64, "a/b");
-        for (int64_t i = 0; i < 64; ++i) {
+        std::vector<float> values(base_count * dim);
+        std::vector<int64_t> labels(base_count);
+        std::vector<std::string> paths(base_count, "a/b");
+        for (int64_t i = 0; i < base_count; ++i) {
             labels[i] = 100 + i;
-            for (int64_t j = 0; j < 16; ++j) {
-                values[i * 16 + j] = static_cast<float>((i + j) % 23) / 23.0F;
+            for (int64_t j = 0; j < dim; ++j) {
+                values[i * dim + j] = static_cast<float>((i + j) % 23) / 23.0F;
             }
         }
         auto base = vsag::Dataset::Make()
-                        ->NumElements(64)
-                        ->Dim(16)
+                        ->NumElements(base_count)
+                        ->Dim(dim)
                         ->Ids(labels.data())
                         ->Float32Vectors(values.data())
                         ->Paths(paths.data())
@@ -4026,33 +4065,40 @@ TEST_CASE("Pyramid dense native distance contract", "[distance_contract]") {
         REQUIRE(index->Build(base).has_value());
         auto query = vsag::Dataset::Make()
                          ->NumElements(1)
-                         ->Dim(16)
+                         ->Dim(dim)
                          ->Float32Vectors(values.data())
                          ->Owner(false);
+        const auto batch_query = vsag::Dataset::Make()
+                                     ->NumElements(query_count)
+                                     ->Dim(dim)
+                                     ->Float32Vectors(values.data())
+                                     ->Owner(false);
+        const int64_t candidates[] = {
+            labels[1], missing_label, labels[0], labels[1], labels[0], missing_label};
+        static_assert(std::size(candidates) == query_count * candidates_per_query);
         for (bool precise : {false, true}) {
             auto raw = index->CalcDistanceById(values.data(), labels[1], precise);
             auto native = index->CalcDistanceById(query, labels[1], precise);
             REQUIRE(raw.has_value());
             REQUIRE(native.has_value());
             REQUIRE(std::abs(raw.value() - native.value()) < 1e-5F);
-            int64_t candidates[] = {labels[1], -999, labels[0], labels[1], labels[0], -999};
-            query->NumElements(2);
-            auto batch = index->CalcDistancesById(query, candidates, 3, precise);
+            auto batch =
+                index->CalcDistancesById(batch_query, candidates, candidates_per_query, precise);
             REQUIRE(batch.has_value());
-            REQUIRE(batch.value()->GetNumElements() == 2);
-            REQUIRE(batch.value()->GetDim() == 3);
+            REQUIRE(batch.value()->GetNumElements() == query_count);
+            REQUIRE(batch.value()->GetDim() == candidates_per_query);
             REQUIRE(std::abs(batch.value()->GetDistances()[0] - raw.value()) < 1e-5F);
             REQUIRE(std::isnan(batch.value()->GetDistances()[1]));
             REQUIRE(batch.value()->GetValids() != nullptr);
             REQUIRE_FALSE(batch.value()->GetValids()[1]);
             REQUIRE(batch.value()->GetValids()[0]);
-            auto top = index->CalcDistancesById(query, candidates, 3, precise, 2);
+            auto top = index->CalcDistancesById(
+                batch_query, candidates, candidates_per_query, precise, topk);
             REQUIRE(top.has_value());
-            REQUIRE(top.value()->GetDim() == 2);
-            for (int i = 0; i < 4; ++i) {
-                REQUIRE(top.value()->GetIds()[i] != -999);
+            REQUIRE(top.value()->GetDim() == topk);
+            for (int64_t i = 0; i < query_count * topk; ++i) {
+                REQUIRE(top.value()->GetIds()[i] != missing_label);
             }
-            query->NumElements(1);
         }
     }
 }
@@ -4060,175 +4106,71 @@ TEST_CASE("Pyramid dense native distance contract", "[distance_contract]") {
 TEST_CASE("Pyramid root KNN returns all duplicate IDs for identical vectors",
           "[ft][pyramid][duplicate][root_knn]") {
     const auto mode = DAILY_GENERATE(std::string("build"), std::string("add"));
+    CAPTURE(mode);
+    constexpr int64_t dim = 32;
+    constexpr auto hierarchy = "host";
     // index_min_size > 3 keeps data at root level to test root KNN duplicate behavior (#3036).
-    const std::string params = R"({
-        "dtype":"float32", "metric_type":"ip", "dim":32,
+    auto params = nlohmann::json::parse(R"({
+        "dtype":"float32", "metric_type":"ip",
         "index_param":{
             "base_quantization_type":"fp32", "use_reorder":false,
             "max_degree":16, "ef_construction":100, "support_duplicate":true,
             "index_min_size":500,
-            "hierarchies":[{"name":"host", "root_graph_type":"multi_layer", "no_build_levels":[]}]
+            "hierarchies":[{"root_graph_type":"multi_layer", "no_build_levels":[]}]
         }
-    })";
-    auto created = vsag::Factory::CreateIndex("pyramid", params);
+    })");
+    params["dim"] = dim;
+    params["index_param"]["hierarchies"][0]["name"] = hierarchy;
+    auto created = vsag::Factory::CreateIndex("pyramid", params.dump());
     REQUIRE(created.has_value());
     auto index = created.value();
 
     std::vector<int64_t> ids{101, 102, 103};
-    std::vector<float> vectors(3 * 32, 0.0F);
-    std::vector<std::string> paths(3, "host_a");
-    vectors[0] = vectors[32] = vectors[64] = 1.0F;
+    const auto count = static_cast<int64_t>(ids.size());
+    std::vector<float> vectors(count * dim, 0.0F);
+    std::vector<std::string> paths(count, "host_a");
+    for (int64_t row = 0; row < count; ++row) {
+        vectors[row * dim] = 1.0F;
+    }
 
-    auto make_dataset = [&](int offset, int count) {
+    auto make_dataset = [&](int64_t offset, int64_t rows) {
         auto data = vsag::Dataset::Make()
                         ->Owner(false)
-                        ->Dim(32)
-                        ->NumElements(count)
+                        ->Dim(dim)
+                        ->NumElements(rows)
                         ->Ids(ids.data() + offset)
-                        ->Float32Vectors(vectors.data() + offset * 32);
-        data->Paths("host", paths.data() + offset);
+                        ->Float32Vectors(vectors.data() + offset * dim);
+        data->Paths(hierarchy, paths.data() + offset);
         return data;
     };
 
     if (mode == "build") {
-        auto built = index->Build(make_dataset(0, 3));
+        auto built = index->Build(make_dataset(0, count));
         REQUIRE(built.has_value());
         REQUIRE(built.value().empty());
     } else {
-        for (int i = 0; i < 3; ++i) {
+        for (int64_t i = 0; i < count; ++i) {
             auto added = index->Add(make_dataset(i, 1));
             REQUIRE(added.has_value());
             REQUIRE(added.value().empty());
         }
     }
 
-    REQUIRE(index->GetNumElements() == 3);
+    REQUIRE(index->GetNumElements() == count);
 
-    auto query = vsag::Dataset::Make()->Owner(false)->Dim(32)->NumElements(1)->Float32Vectors(
+    auto query = vsag::Dataset::Make()->Owner(false)->Dim(dim)->NumElements(1)->Float32Vectors(
         vectors.data());
-    const std::string search_params = R"({"pyramid":{"ef_search":200,"hierarchies":["host"]}})";
+    const auto search_params =
+        fmt::format(R"({{"pyramid":{{"ef_search":200,"hierarchies":["{}"]}}}})", hierarchy);
     auto result = index->KnnSearch(query, 10, search_params);
     REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetDim() == 3);
+    REQUIRE(result.value()->GetDim() == count);
 
     std::set<int64_t> returned_ids(result.value()->GetIds(),
                                    result.value()->GetIds() + result.value()->GetDim());
     REQUIRE(returned_ids == std::set<int64_t>{101, 102, 103});
 }
 
-TEST_CASE("Pyramid with extra_info: build, search, get_extra_info", "[ft][pyramid][extra_info]") {
-    using namespace fixtures;
-    const uint64_t dim = 16;
-    const uint64_t base_count = 200;
-    int64_t extra_info_size = 64;
-
-    PyramidParam build_param;
-    build_param.no_build_levels = {};
-    auto param_str = PyramidTestIndex::GeneratePyramidBuildParametersString("l2", dim, build_param);
-    auto j = nlohmann::json::parse(param_str);
-    j["extra_info_size"] = extra_info_size;
-    nlohmann::json extra_info_cfg;
-    extra_info_cfg["io_params"]["type"] = "block_memory_io";
-    j["index_param"]["extra_info"] = extra_info_cfg;
-    std::string param = j.dump();
-
-    auto created = vsag::Factory::CreateIndex("pyramid", param);
-    REQUIRE(created.has_value());
-    auto index = created.value();
-
-    REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID));
-    REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_KNN_SEARCH_WITH_EX_FILTER));
-    REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT));
-
-    auto dataset = PyramidTestIndex::pool.GetDatasetAndCreate(
-        dim, base_count, "l2", true, 0.8, extra_info_size);
-
-    TestIndex::TestBuildIndex(index, dataset, true);
-    TestIndex::TestGetExtraInfoById(index, dataset, extra_info_size);
-}
-
-TEST_CASE("Pyramid with extra_info: serialize roundtrip", "[ft][pyramid][extra_info]") {
-    using namespace fixtures;
-    const uint64_t dim = 16;
-    const uint64_t base_count = 200;
-    int64_t extra_info_size = 64;
-
-    PyramidParam build_param;
-    build_param.no_build_levels = {};
-    auto param_str = PyramidTestIndex::GeneratePyramidBuildParametersString("l2", dim, build_param);
-    auto j = nlohmann::json::parse(param_str);
-    j["extra_info_size"] = extra_info_size;
-    nlohmann::json extra_info_cfg;
-    extra_info_cfg["io_params"]["type"] = "block_memory_io";
-    j["index_param"]["extra_info"] = extra_info_cfg;
-    std::string param = j.dump();
-
-    auto created = vsag::Factory::CreateIndex("pyramid", param);
-    REQUIRE(created.has_value());
-    auto index = created.value();
-
-    auto dataset = PyramidTestIndex::pool.GetDatasetAndCreate(
-        dim, base_count, "l2", true, 0.8, extra_info_size);
-
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    // file serialize roundtrip
-    auto created2 = vsag::Factory::CreateIndex("pyramid", param);
-    REQUIRE(created2.has_value());
-    auto restored = created2.value();
-    TestIndex::TestSerializeFile(index,
-                                 restored,
-                                 dataset,
-                                 PyramidTestIndex::GeneratePyramidSearchParametersString(100),
-                                 true);
-    TestIndex::TestGetExtraInfoById(restored, dataset, extra_info_size);
-
-    // binary set serialize roundtrip
-    auto created3 = vsag::Factory::CreateIndex("pyramid", param);
-    REQUIRE(created3.has_value());
-    auto streamed = created3.value();
-    TestIndex::TestSerializeBinarySet(index,
-                                      streamed,
-                                      dataset,
-                                      PyramidTestIndex::GeneratePyramidSearchParametersString(100),
-                                      true);
-    TestIndex::TestGetExtraInfoById(streamed, dataset, extra_info_size);
-}
-
-TEST_CASE("Pyramid with extra_info: PIPNN dedup path", "[ft][pyramid][extra_info]") {
-    using namespace fixtures;
-    const uint64_t dim = 16;
-    const uint64_t base_count = 50;
-    int64_t extra_info_size = 64;
-
-    auto param_str = R"(
-    {
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": 16,
-        "extra_info_size": 64,
-        "index_param": {
-            "graph_type": "pipnn",
-            "extra_info": {
-                "io_params": {
-                    "type": "block_memory_io"
-                }
-            }
-        }
-    }
-    )";
-    std::string param = param_str;
-
-    auto created = vsag::Factory::CreateIndex("pyramid", param);
-    REQUIRE(created.has_value());
-    auto index = created.value();
-
-    auto dataset = PyramidTestIndex::pool.GetDuplicateDataset(
-        dim, base_count, "l2", true, 0.8, extra_info_size);
-
-    TestIndex::TestBuildIndex(index, dataset, true);
-    TestIndex::TestGetExtraInfoById(index, dataset, extra_info_size);
-}
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid adaptive PiPNN build search Add and restore",
                              "[ft][pyramid][pipnn][pyramid_pipnn_adaptive]") {
@@ -4240,27 +4182,31 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
     pyramid_param.graph_type = "pipnn";
     pyramid_param.root_graph_type = root_type;
     pyramid_param.no_build_levels = {};
-    auto json =
-        vsag::JsonType::Parse(GeneratePyramidBuildParametersString("l2", 32, pyramid_param));
+    constexpr int64_t dim = 32;
+    constexpr uint64_t count = 1000;
+    constexpr auto metric = "l2";
+    constexpr float min_recall = 0.94F;
+    const PyramidPathBuildInput input(metric, dim, count, pyramid_param);
+    auto json = vsag::JsonType::Parse(input.build_params);
     json["index_param"]["build_thread_count"].SetInt(threads);
     json["index_param"]["index_min_size"].SetInt(0);
     json["index_param"]["pipnn_adaptive_pruning"].SetBool(mode != 0);
     json["index_param"]["pipnn_adaptive_pruning_adjust_step"].SetFloat(mode == 1 ? 0.0F : 0.06F);
     const auto param = json.Dump();
     auto index = TestFactory("pyramid", param, true);
-    auto dataset = pool.GetDatasetAndCreate(32, 1000, "l2", /*with_path=*/true);
+    const auto dataset = input.MakeDataset();
     const auto search = GeneratePyramidSearchParametersString(200);
     TestContinueAdd(index, dataset, true);
-    TestKnnSearch(index, dataset, search, 0.94F, true);
-    TestFilterSearch(index, dataset, search, 0.94F, true);
-    TestRangeSearch(index, dataset, search, 0.94F, 10, true);
+    TestKnnSearch(index, dataset, search, min_recall, true);
+    TestFilterSearch(index, dataset, search, min_recall, true);
+    TestRangeSearch(index, dataset, search, min_recall, 10, true);
     auto restored = TestFactory("pyramid", param, true);
     TestSerializeBinarySet(index, restored, dataset, search, true);
     std::stringstream stream;
     REQUIRE(index->SerializeStreaming(stream).has_value());
     auto loaded = vsag::Index::Load(stream, "{}");
     REQUIRE(loaded.has_value());
-    TestKnnSearch(loaded.value(), dataset, search, 0.94F, true);
+    TestKnnSearch(loaded.value(), dataset, search, min_recall, true);
     if (mode != 0) {
         json["index_param"]["pipnn_adaptive_pruning"].SetBool(false);
         auto wrong = TestFactory("pyramid", json.Dump(), true);

@@ -75,6 +75,59 @@ versions for consistent formatting and diagnostics. CI will fail otherwise.
   `src/version.h` and vendored `include/vsag/expected.hpp`. Python sources and
   platform paths not compiled by the coverage job are not part of this metric.
 
+### Adding a functional index test
+
+Use a normal Catch2 `TEST_CASE` with `[ft]` and the index tag (for example,
+`[ivf]`). Add a configuration in the owning case; for a positive dense
+build + KNN check, reuse [`TestBuildAndSearch`](../../tests/fixtures/build_and_search.h).
+[`test_ivf.cpp`](../../tests/test_ivf.cpp) shows how to join that check without
+editing the helper or a registry.
+
+Put feature-specific cases in the owning file under `tests/index/<index>/`.
+For a new feature file, use `test_*.cpp`; the `functests` build picks it up
+automatically, including in nested directories. See the [IVF batch tests](../../tests/index/ivf/test_ivf_batch_search.cpp)
+for an independent parameterized example.
+
+### Find a compiled case by behavior
+
+```bash
+python3 scripts/testing/team_test_shards.py find-cases --tag hgraph user defined io
+```
+
+The JSON results come from the current binary, not the source checkout. Words
+all match against case names, tags or source basenames; if there are no matches,
+try fewer words. `daily_owner` is an ownership classification, not a planned run.
+Execute `run_argv` as-is to save a report in a new temporary directory.
+Same-name cases get separate commands
+when Catch2 tags can distinguish them (`--with-tag` / `--without-tag`). Otherwise
+no command is emitted; local filtering does not change CI shard grouping.
+
+### Verify one edited case
+
+Rebuild before checking: the runner verifies the binary, not the source tree.
+For an existing `build` directory configured with tests enabled:
+
+```bash
+cmake --build build --target functests -j 8
+python3 scripts/testing/team_test_shards.py run-case 'IVF Batch Search Statistics' \
+  --output-dir "$(mktemp -d)/case" --show-assertions
+```
+
+`run-case` prints the compiled source location and tags, fails on zero or ambiguous
+matches or an incomplete, failed, or skipped execution, and saves the XML report.
+`--show-assertions` includes `CAPTURE` values for inspecting generator combinations;
+listing the case only proves registration. Omit the option for a smaller report.
+For a named `SECTION`, add `--require-section 'exact section name'` (repeatable).
+This still runs the full case and fails unless the XML records a successful assertion
+in a non-skipped section with that exact name (top-level or nested). A skip
+still fails the replay, even if the section also recorded successful assertions.
+The check does not verify generator values.
+
+For routing, PR functional shards normally exclude `[daily]`. The functional Daily
+planner also includes ordinary non-hidden cases in its core; `[pr]` does not mean
+PR-only. When moving `DAILY_GENERATE` cases, preserve their
+[Daily adapter routing](../../scripts/testing/daily_parameters.py).
+
 ## C++ standard and compiler validation
 
 Full VSAG CPU implementation targets require C++20; installed public headers and the `vsag::vsag` target support C++17 clients. CUDA translation units, Node.js bindings, and standalone Lite stay on C++17. Linux development uses GCC 13 as the primary compiler and Clang 20 as the second compiler. Use separate build directories:

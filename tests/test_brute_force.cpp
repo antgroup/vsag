@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "build_and_search.h"
 #include "framework/test_budget_context.h"
 #include "functest.h"
 #include "storage/serialization_tags.h"
@@ -284,7 +285,7 @@ BruteForceTestIndex::GetResource(bool sample) {
         actual_metrics = {"l2"};
     }
     const bool estimate_memory = name.find("Estimate Memory") != std::string::npos;
-    const bool data_only = estimate_memory || name.find("Random Allocator") != std::string::npos;
+    const bool allocator_case = name.find("Random Allocator") != std::string::npos;
     const auto desired_dims = estimate_memory ? std::vector<int>{1536}
                               : sample
                                   ? fixtures::get_common_used_dims(1, static_cast<int>(seed % 1000))
@@ -305,7 +306,12 @@ BruteForceTestIndex::GetResource(bool sample) {
                     work.metric = metric;
                     work.quantizer = quantizer;
                     work.oracle_runs = 1;
-                    if (!data_only) {
+                    if (allocator_case) {
+                        work.train_num = base_count;
+                        work.train_runs = 1;
+                        work.build_runs = 2;  // Failure probe plus successful build.
+                        work.update_num = base_count;
+                    } else if (!estimate_memory) {
                         // Complete-helper upper bounds include both Build search-parallelism
                         // variants, TestGeneral, copied indexes and attribute-filter searches.
                         work.train_num = base_count;
@@ -316,8 +322,6 @@ BruteForceTestIndex::GetResource(bool sample) {
                         work.serialize_runs = 6;
                         work.update_num = base_count;
                     }
-                    // EstimateMemory and RandomAllocator only create the dataset and an
-                    // empty index; their helpers neither build nor search an index.
                     runs.push_back({metric + "/" + std::to_string(d) + "/" + quantizer, work});
                 }
             }
@@ -466,27 +470,56 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::BruteForceTestIndex,
     }
 }
 
-static void
-TestBruteForceBuildAndContinueAdd(const fixtures::BruteForceResourcePtr& resource) {
-    using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
+namespace {
 
-    vsag::Options::Instance().set_block_size_limit(size);
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            for (const auto& [base_quantization_str, recall] : resource->test_cases) {
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestContinueAdd(index, dataset, true);
-                BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, recall);
+constexpr uint64_t build_matrix_block_size = 2 * 1024 * 1024;
+
+struct BruteForceBuildConfig {
+    const std::string& metric;
+    int dim;
+    const std::string& quantizer;
+    float recall;
+
+    vsag::IndexPtr
+    CreateIndex(bool with_attributes = false) const {
+        using namespace fixtures;
+        auto params = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
+            metric, dim, quantizer, with_attributes);
+        return TestIndex::TestFactory(BruteForceTestIndex::name, params, true);
+    }
+
+    fixtures::TestDatasetPtr
+    MakeDataset() const {
+        using namespace fixtures;
+        return BruteForceTestIndex::pool.GetDatasetAndCreate(
+            dim, BruteForceTestIndex::base_count, metric);
+    }
+};
+
+template <typename Run>
+void
+ForEachBruteForceBuildConfig(const fixtures::BruteForceResourcePtr& resource, Run&& run) {
+    for (const auto& metric : resource->metric_types) {
+        for (const auto dim : resource->dims) {
+            for (const auto& [quantizer, recall] : resource->test_cases) {
+                run(BruteForceBuildConfig{metric, dim, quantizer, recall});
             }
         }
     }
-    vsag::Options::Instance().set_block_size_limit(origin_size);
+}
+
+}  // namespace
+
+static void
+TestBruteForceBuildAndContinueAdd(const fixtures::BruteForceResourcePtr& resource) {
+    using namespace fixtures;
+    const BlockSizeLimitGuard block_size(build_matrix_block_size);
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
+        TestIndex::TestContinueAdd(index, dataset, true);
+        BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, config.recall);
+    });
 }
 
 TEST_CASE("(PR) BruteForce Build & ContinueAdd Test", "[ft][build][bruteforce][pr]") {
@@ -502,36 +535,36 @@ TEST_CASE("(Daily) BruteForce Build & ContinueAdd Test", "[ft][build][bruteforce
 static void
 TestBruteForceBuild(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    std::vector<int32_t> search_threads_counts{1, 3};
-    constexpr static const char* search_param_tmp2 = R"(
-    {{
-        "parallelism": {}
-    }})";
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            for (const auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestBuildIndex(index, dataset, true);
-                for (auto search_thread_count : search_threads_counts) {
-                    auto search_param = fmt::format(search_param_tmp2, search_thread_count);
-                    BruteForceTestIndex::TestGeneral(index, dataset, search_param, recall);
-                }
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
+        TestIndex::TestBuildIndex(index, dataset, true);
+        for (const auto search_threads : {1, 3}) {
+            const auto search_params = fmt::format(R"({{"parallelism": {}}})", search_threads);
+            BruteForceTestIndex::TestGeneral(index, dataset, search_params, config.recall);
         }
-    }
+    });
 }
 
 TEST_CASE("(PR) BruteForce Build Test", "[ft][build][bruteforce][pr]") {
     auto resource = fixtures::BruteForceTestIndex::GetResource(true);
     TestBruteForceBuild(resource);
+}
+
+TEST_CASE("BruteForce builds and searches dense configurations",
+          "[ft][bruteforce][pr][build_search]") {
+    using namespace fixtures;
+    const auto metric = GENERATE(std::string("l2"), std::string("ip"));
+    constexpr uint64_t dim = 24;
+    TestBuildAndSearch(
+        {BruteForceTestIndex::name,
+         BruteForceTestIndex::GenerateBruteForceBuildParametersString(metric, dim, "fp32"),
+         "{}",
+         dim,
+         240,
+         metric,
+         0.99F});
 }
 
 TEST_CASE("(PR) BruteForce Parallel RangeSearch Test", "[ft][range_search][bruteforce][pr]") {
@@ -570,21 +603,28 @@ TEST_CASE("(PR) BruteForce Parallel RangeSearch Test", "[ft][range_search][brute
     auto index = fixtures::TestIndex::TestFactory(fixtures::BruteForceTestIndex::name, param, true);
     REQUIRE(index->Build(base).has_value());
 
-    auto single = index->RangeSearch(query, 16.0F, "{}", 4).value();
-    auto parallel = index->RangeSearch(query, 16.0F, R"({"parallelism": 4})", 4).value();
-    fixtures::CheckSameRangeSearchResults(single, parallel);
+    constexpr float radius = 16.0F;
+    constexpr int64_t limit = 4;
+    constexpr auto parallel = R"({"parallelism": 4})";
+    constexpr auto excessive_parallel = R"({"parallelism": 32})";
+    const auto serial_result = index->RangeSearch(query, radius, "{}", limit).value();
+    const auto parallel_result = index->RangeSearch(query, radius, parallel, limit).value();
+    fixtures::CheckSameRangeSearchResults(serial_result, parallel_result);
 
-    REQUIRE_FALSE(index->RangeSearch(query, 16.0F, R"({"parallelism": 4})", 0).has_value());
+    REQUIRE_FALSE(index->RangeSearch(query, radius, parallel, 0).has_value());
 
-    auto excessive_parallelism =
-        index->RangeSearch(query, 16.0F, R"({"parallelism": 32})", 4).value();
-    fixtures::CheckSameRangeSearchResults(single, excessive_parallelism);
+    const auto excessive_result =
+        index->RangeSearch(query, radius, excessive_parallel, limit).value();
+    fixtures::CheckSameRangeSearchResults(serial_result, excessive_result);
 
-    auto filter = std::make_shared<fixtures::EvenIdFilter>();
-    auto filtered_single = index->RangeSearch(query, 64.0F, "{}", filter, 3).value();
-    auto filtered_parallel =
-        index->RangeSearch(query, 64.0F, R"({"parallelism": 4})", filter, 3).value();
-    fixtures::CheckSameRangeSearchResults(filtered_single, filtered_parallel);
+    constexpr float filtered_radius = 64.0F;
+    constexpr int64_t filtered_limit = 3;
+    const auto filter = std::make_shared<fixtures::EvenIdFilter>();
+    const auto filtered_serial =
+        index->RangeSearch(query, filtered_radius, "{}", filter, filtered_limit).value();
+    const auto filtered_parallel =
+        index->RangeSearch(query, filtered_radius, parallel, filter, filtered_limit).value();
+    fixtures::CheckSameRangeSearchResults(filtered_serial, filtered_parallel);
 }
 
 TEST_CASE("(Daily) BruteForce Build Test", "[ft][build][bruteforce][daily]") {
@@ -595,25 +635,15 @@ TEST_CASE("(Daily) BruteForce Build Test", "[ft][build][bruteforce][daily]") {
 static void
 TestBruteForceAdd(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            for (const auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestAddIndex(index, dataset, true);
-                if (index->CheckFeature(vsag::SUPPORT_ADD_FROM_EMPTY)) {
-                    BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, recall);
-                }
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
+        TestIndex::TestAddIndex(index, dataset, true);
+        if (index->CheckFeature(vsag::SUPPORT_ADD_FROM_EMPTY)) {
+            BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, config.recall);
         }
-    }
+    });
 }
 
 TEST_CASE("(PR) BruteForce Add Test", "[ft][build][bruteforce][pr]") {
@@ -629,25 +659,15 @@ TEST_CASE("(Daily) BruteForce Add Test", "[ft][build][bruteforce][daily]") {
 static void
 TestBruteForceConcurrentAdd(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            for (const auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestConcurrentAdd(index, dataset, true);
-                if (index->CheckFeature(vsag::SUPPORT_ADD_CONCURRENT)) {
-                    BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, recall);
-                }
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
+        TestIndex::TestConcurrentAdd(index, dataset, true);
+        if (index->CheckFeature(vsag::SUPPORT_ADD_CONCURRENT)) {
+            BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, config.recall);
         }
-    }
+    });
 }
 
 TEST_CASE("(PR) BruteForce Concurrent Add Test", "[ft][build][bruteforce][concurrent][pr]") {
@@ -663,37 +683,54 @@ TEST_CASE("(Daily) BruteForce Concurrent Add Test", "[ft][build][bruteforce][con
 static void
 TestBruteForceSerializeFile(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            for (const auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestBuildIndex(index, dataset, true);
-                auto index2 = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                TestIndex::TestSerializeFile(index, index2, dataset, search_param_tmp, true);
-                index2 = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                TestIndex::TestSerializeBinarySet(index, index2, dataset, search_param_tmp, true);
-                index2 = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                TestIndex::TestSerializeReaderSet(
-                    index, index2, dataset, search_param_tmp, BruteForceTestIndex::name, true);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
-        }
-    }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
+        TestIndex::TestBuildIndex(index, dataset, true);
+        auto restored = config.CreateIndex();
+        TestIndex::TestSerializeFile(index, restored, dataset, search_param_tmp, true);
+        restored = config.CreateIndex();
+        TestIndex::TestSerializeBinarySet(index, restored, dataset, search_param_tmp, true);
+        restored = config.CreateIndex();
+        TestIndex::TestSerializeReaderSet(
+            index, restored, dataset, search_param_tmp, BruteForceTestIndex::name, true);
+    });
 }
+
+namespace {
+
+struct BruteForceStreamingInput {
+    static constexpr int64_t dim = 16;
+    static constexpr int64_t base_count = 100;
+    static constexpr auto metric = "l2";
+
+    explicit BruteForceStreamingInput(bool with_attributes)
+        : build_params(fixtures::BruteForceTestIndex::GenerateBruteForceBuildParametersString(
+              metric, dim, "fp32", with_attributes)) {
+    }
+
+    vsag::IndexPtr
+    Create() const {
+        return fixtures::TestIndex::TestFactory(
+            fixtures::BruteForceTestIndex::name, build_params, true);
+    }
+
+    fixtures::TestDatasetPtr
+    MakeDataset() const {
+        return fixtures::BruteForceTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
+    }
+
+    const std::string build_params;
+};
+
+}  // namespace
 
 static void
 TestBruteForceGetStreamingMetadataOnEmptyIndex() {
     using namespace fixtures;
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    const BruteForceStreamingInput input(/*with_attributes=*/false);
+    auto index = input.Create();
 
     std::stringstream stream;
     REQUIRE(index->SerializeStreaming(stream).has_value());
@@ -707,12 +744,12 @@ TestBruteForceGetStreamingMetadataOnEmptyIndex() {
 static void
 TestBruteForceSerializeStreaming() {
     using namespace fixtures;
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 100, "l2");
+    const BruteForceStreamingInput input(/*with_attributes=*/false);
+    auto index = input.Create();
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
 
-    auto buffer_param = vsag::JsonType::Parse(param);
+    auto buffer_param = vsag::JsonType::Parse(input.build_params);
     buffer_param["index_param"]["base_io_type"].SetString("buffer_io");
     buffer_param["index_param"]["base_file_path"].SetString(
         BruteForceTestIndex::dir.GenerateRandomFile(false));
@@ -726,7 +763,7 @@ TestBruteForceSerializeStreaming() {
     auto bytes = stream.str();
     REQUIRE(bytes.substr(0, 8) == vsag::SERIAL_STREAM_MAGIC);
 
-    auto index2 = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    auto index2 = input.Create();
     std::stringstream deserialize_stream(bytes);
     auto deserialize_result = index2->DeserializeStreaming(deserialize_stream);
     REQUIRE(deserialize_result.has_value());
@@ -749,11 +786,12 @@ TestBruteForceSerializeStreaming() {
         vsag::Index::Load(reader_load_stream, R"({"base_io_type": "reader_io"})");
     REQUIRE_FALSE(reader_load_result.has_value());
 
+    constexpr int64_t topk = 10;
     auto query = get_one_query(dataset->query_, 0);
-    auto result = index->KnnSearch(query, 10, search_param_tmp);
-    auto result2 = index2->KnnSearch(query, 10, search_param_tmp);
-    auto result3 = index3->KnnSearch(query, 10, search_param_tmp);
-    auto buffer_result = buffer_index->KnnSearch(query, 10, R"({"parallelism": 2})");
+    auto result = index->KnnSearch(query, topk, search_param_tmp);
+    auto result2 = index2->KnnSearch(query, topk, search_param_tmp);
+    auto result3 = index3->KnnSearch(query, topk, search_param_tmp);
+    auto buffer_result = buffer_index->KnnSearch(query, topk, R"({"parallelism": 2})");
     REQUIRE(result.has_value());
     REQUIRE(result2.has_value());
     REQUIRE(result3.has_value());
@@ -775,9 +813,9 @@ TestBruteForceSerializeStreaming() {
 TEST_CASE("BruteForce streaming compatibility",
           "[ft][serialize][streaming][bruteforce][compatibility]") {
     using namespace fixtures;
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 100, "l2");
+    const BruteForceStreamingInput input(/*with_attributes=*/false);
+    auto index = input.Create();
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
 
     std::stringstream stream;
@@ -786,7 +824,7 @@ TEST_CASE("BruteForce streaming compatibility",
 
     SECTION("skips unknown non-critical block") {
         auto mutated = InsertUnknownStreamingBlock(bytes, false);
-        auto restored = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+        auto restored = input.Create();
         std::stringstream deserialize_stream(mutated);
         REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
         REQUIRE(restored->GetNumElements() == index->GetNumElements());
@@ -794,7 +832,7 @@ TEST_CASE("BruteForce streaming compatibility",
 
     SECTION("skips unknown non-critical block with unsupported version") {
         auto mutated = InsertUnknownStreamingBlock(bytes, false, 99);
-        auto restored = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+        auto restored = input.Create();
         std::stringstream deserialize_stream(mutated);
         REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
         REQUIRE(restored->GetNumElements() == index->GetNumElements());
@@ -802,7 +840,7 @@ TEST_CASE("BruteForce streaming compatibility",
 
     SECTION("rejects unknown critical block") {
         auto mutated = InsertUnknownStreamingBlock(bytes, true);
-        auto restored = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+        auto restored = input.Create();
         std::stringstream deserialize_stream(mutated);
         REQUIRE_FALSE(restored->DeserializeStreaming(deserialize_stream).has_value());
     }
@@ -810,7 +848,7 @@ TEST_CASE("BruteForce streaming compatibility",
     SECTION("rejects unsupported critical block version") {
         auto mutated =
             SetStreamingBlockVersion(bytes, vsag::StreamSerializationTag::BASE_CODES, 99);
-        auto restored = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+        auto restored = input.Create();
         std::stringstream deserialize_stream(mutated);
         REQUIRE_FALSE(restored->DeserializeStreaming(deserialize_stream).has_value());
     }
@@ -846,10 +884,9 @@ TEST_CASE("BruteForce streaming compatibility",
 TEST_CASE("BruteForce streaming Load skips attribute filter state",
           "[ft][serialize][streaming][bruteforce][compatibility]") {
     using namespace fixtures;
-    auto param =
-        BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32", true);
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 100, "l2");
+    const BruteForceStreamingInput input(/*with_attributes=*/true);
+    auto index = input.Create();
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
 
     std::stringstream stream;
@@ -859,13 +896,14 @@ TEST_CASE("BruteForce streaming Load skips attribute filter state",
     REQUIRE(loaded.has_value());
     REQUIRE(loaded.value()->GetNumElements() == index->GetNumElements());
 
+    constexpr int64_t topk = 10;
     auto query = get_one_query(dataset->query_, 0);
-    auto search_result = loaded.value()->KnnSearch(query, 10, search_param_tmp);
+    auto search_result = loaded.value()->KnnSearch(query, topk, search_param_tmp);
     REQUIRE(search_result.has_value());
 
     vsag::SearchRequest request;
     request.query_ = query;
-    request.topk_ = 10;
+    request.topk_ = topk;
     request.params_str_ = search_param_tmp;
     request.enable_attribute_filter_ = true;
     request.attribute_filter_str_ = R"(multi_in(term_0, "0", "|"))";
@@ -880,16 +918,16 @@ TEST_CASE("BruteForce streaming Load skips attribute filter state",
 TEST_CASE("BruteForce pre-parsed attribute expression precedence",
           "[ft][bruteforce][attribute_expression]") {
     using namespace fixtures;
-    auto param =
-        BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32", true);
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 100, "l2");
+    const BruteForceStreamingInput input(/*with_attributes=*/true);
+    auto index = input.Create();
+    auto dataset = input.MakeDataset();
     TestIndex::TestBuildIndex(index, dataset, true);
     REQUIRE(index->GetAttrTypeSchema() != nullptr);
 
+    constexpr int64_t topk = 10;
     vsag::SearchRequest request;
     request.query_ = get_one_query(dataset->query_, 0);
-    request.topk_ = 10;
+    request.topk_ = topk;
     request.params_str_ = search_param_tmp;
     request.enable_attribute_filter_ = true;
     request.attribute_filter_str_ = R"(multi_in(term_0, "0", "|"))";
@@ -909,23 +947,21 @@ TEST_CASE("BruteForce pre-parsed attribute expression precedence",
     request.enable_attribute_filter_ = false;
     REQUIRE(index->SearchWithRequest(request).has_value());
 
-    auto plain_param =
-        BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto plain = TestIndex::TestFactory(BruteForceTestIndex::name, plain_param, true);
+    auto plain = BruteForceStreamingInput(/*with_attributes=*/false).Create();
     REQUIRE(plain->GetAttrTypeSchema() == nullptr);
 }
 
 TEST_CASE("BruteForce empty streaming index consumes section end",
           "[ft][serialize][streaming][bruteforce][compatibility]") {
     using namespace fixtures;
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    const BruteForceStreamingInput input(/*with_attributes=*/false);
+    auto index = input.Create();
     std::stringstream stream;
     REQUIRE(index->SerializeStreaming(stream).has_value());
     stream << "tail";
     auto bytes = stream.str();
 
-    auto restored = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    auto restored = input.Create();
     std::stringstream deserialize_stream(bytes);
     REQUIRE(restored->DeserializeStreaming(deserialize_stream).has_value());
     RequireStreamTail(deserialize_stream, "tail");
@@ -959,24 +995,13 @@ TEST_CASE("(Daily) BruteForce Serialize File Test", "[ft][serialize][bruteforce]
 static void
 TestBruteForceClone(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            for (const auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestBuildIndex(index, dataset, true);
-                auto index2 = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                TestIndex::TestClone(index, dataset, search_param_tmp);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
-        }
-    }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
+        TestIndex::TestBuildIndex(index, dataset, true);
+        TestIndex::TestClone(index, dataset, search_param_tmp);
+    });
 }
 
 TEST_CASE("(PR) BruteForce Clone Test", "[ft][clone][bruteforce][pr]") {
@@ -991,28 +1016,48 @@ TEST_CASE("(Daily) BruteForce Clone Test", "[ft][clone][bruteforce][daily]") {
 
 static void
 TestBruteForceRandomAllocator(const fixtures::BruteForceResourcePtr& resource) {
-    using namespace fixtures;
-    auto allocator = std::make_shared<fixtures::RandomAllocator>();
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            for (auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index =
-                    vsag::Factory::CreateIndex(BruteForceTestIndex::name, param, allocator.get());
-                if (not index.has_value()) {
-                    continue;
-                }
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                //                TestIndex::TestContinueAddIgnoreRequire(index.value(), dataset);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        CAPTURE(config.metric, config.dim, config.quantizer);
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        const auto params = fixtures::BruteForceTestIndex::GenerateBruteForceBuildParametersString(
+            config.metric, config.dim, config.quantizer);
+        const auto dataset = config.MakeDataset();
+        const auto& base = dataset->base_;
+        const auto first_count = base->GetNumElements() / 2;
+        const auto second_count = base->GetNumElements() - first_count;
+        const auto rows = [&](int64_t first, int64_t count) {
+            return vsag::Dataset::Make()
+                ->Dim(config.dim)
+                ->NumElements(count)
+                ->Ids(base->GetIds() + first)
+                ->Float32Vectors(base->GetFloat32Vectors() + first * config.dim)
+                ->Owner(false);
+        };
+
+        // Fail growth deterministically instead of depending on random allocation order.
+        TrackingAllocator limited;
+        auto probe = vsag::Factory::CreateIndex("brute_force", params, &limited);
+        REQUIRE(probe.has_value());
+        limited.SetAllocationLimit(limited.AllocatedBytes());
+        const auto rejected = probe.value()->Build(rows(0, first_count));
+        REQUIRE_FALSE(rejected.has_value());
+        REQUIRE(rejected.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
+
+        TrackingAllocator allocator;
+        {
+            auto index = vsag::Factory::CreateIndex("brute_force", params, &allocator);
+            REQUIRE(index.has_value());
+            REQUIRE(index.value()->Build(rows(0, first_count)).has_value());
+            REQUIRE(index.value()->GetNumElements() == first_count);
+            const auto added = index.value()->Add(rows(first_count, second_count));
+            REQUIRE(added.has_value());
+            REQUIRE(added.value().empty());
+            REQUIRE(index.value()->GetNumElements() == base->GetNumElements());
+            REQUIRE(index.value()->CheckIdExist(base->GetIds()[first_count]));
+            REQUIRE(allocator.AllocationCount() > 0);
         }
-    }
+        REQUIRE(allocator.AllocatedBytes() == 0);
+    });
 }
 
 TEST_CASE("(PR) BruteForce Build & ContinueAdd Test With Random Allocator",
@@ -1030,23 +1075,17 @@ TEST_CASE("(Daily) BruteForce Build & ContinueAdd Test With Random Allocator",
 static void
 TestBruteForceCalcDistanceById(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto dim : resource->dims) {
-            auto base_quantization_str = "fp32";
-            vsag::Options::Instance().set_block_size_limit(size);
-            auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                metric_type, dim, base_quantization_str);
-            auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                dim, BruteForceTestIndex::base_count, metric_type);
-            auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    const std::string quantizer = "fp32";
+    for (const auto& metric : resource->metric_types) {
+        for (const auto dim : resource->dims) {
+            const BlockSizeLimitGuard block_size(build_matrix_block_size);
+            const BruteForceBuildConfig config{metric, dim, quantizer, 0.0F};
+            auto dataset = config.MakeDataset();
+            auto index = config.CreateIndex();
             TestIndex::TestBuildIndex(index, dataset, true);
             TestIndex::TestCalcDistanceById(index, dataset);
             TestIndex::TestMultiQueryBatchCalcDistanceById(index, dataset, 1e-5, true);
             TestIndex::TestCalcDistanceByIdAfterRemove(index, dataset);
-            vsag::Options::Instance().set_block_size_limit(origin_size);
         }
     }
 }
@@ -1064,23 +1103,13 @@ TEST_CASE("(Daily) BruteForce GetDistance By ID Test", "[ft][distance][bruteforc
 static void
 TestBruteForceDuplicateBuild(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto& dim : resource->dims) {
-            for (auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestDuplicateAdd(index, dataset);
-                BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, recall);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
-        }
-    }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
+        TestIndex::TestDuplicateAdd(index, dataset);
+        BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, config.recall);
+    });
 }
 
 TEST_CASE("(PR) BruteForce Duplicate Build Test", "[ft][build][duplicate][bruteforce][pr]") {
@@ -1096,29 +1125,16 @@ TEST_CASE("(Daily) BruteForce Duplicate Build Test", "[ft][build][duplicate][bru
 static void
 TestBruteForceWithAttrFilter(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto& dim : resource->dims) {
-            for (auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str, true);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestBuildIndex(index, dataset, true);
-                TestIndex::TestWithAttr(index, dataset, search_param_tmp, false);
-                auto index2 = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-
-                REQUIRE_NOTHROW(test_serializion_file(*index, *index2, "serialize_bruteforce"));
-                TestIndex::TestWithAttr(index2, dataset, search_param_tmp, true);
-
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
-        }
-    }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex(/*with_attributes=*/true);
+        auto dataset = config.MakeDataset();
+        TestIndex::TestBuildIndex(index, dataset, true);
+        TestIndex::TestWithAttr(index, dataset, search_param_tmp, false);
+        auto restored = config.CreateIndex(/*with_attributes=*/true);
+        REQUIRE_NOTHROW(test_serializion_file(*index, *restored, "serialize_bruteforce"));
+        TestIndex::TestWithAttr(restored, dataset, search_param_tmp, true);
+    });
 }
 
 TEST_CASE("(PR) BruteForce With Attribute Filter Test", "[ft][filter_search][bruteforce][pr]") {
@@ -1135,23 +1151,13 @@ TEST_CASE("(Daily) BruteForce With Attribute Filter Test",
 static void
 TestBruteForceMarkRemove(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto& dim : resource->dims) {
-            for (auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
-                TestIndex::TestMarkRemoveIndex(index, dataset, search_param_tmp, true);
-                BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, recall);
-                vsag::Options::Instance().set_block_size_limit(origin_size);
-            }
-        }
-    }
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
+        TestIndex::TestMarkRemoveIndex(index, dataset, search_param_tmp, true);
+        BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, config.recall);
+    });
 }
 
 TEST_CASE("(PR) BruteForce Mark Remove", "[ft][remove][bruteforce][pr]") {
@@ -1172,60 +1178,49 @@ TEST_CASE("(PR) BruteForce RangeSearch After MarkRemove",
     // mirroring KnnSearch behavior (see create_search_filter usage).
     using namespace fixtures;
     auto resource = fixtures::BruteForceTestIndex::GetResource(true);
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto& dim : resource->dims) {
-            for (auto& [base_quantization_str, recall] : resource->test_cases) {
-                vsag::Options::Instance().set_block_size_limit(size);
-                auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                    metric_type, dim, base_quantization_str);
-                auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-                auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                    dim, BruteForceTestIndex::base_count, metric_type);
+    ForEachBruteForceBuildConfig(resource, [](const BruteForceBuildConfig& config) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
 
-                // Build and add
-                auto train_result = index->Train(dataset->base_);
-                REQUIRE(train_result.has_value());
-                auto add_results = index->Add(dataset->base_);
-                REQUIRE(add_results.has_value());
+        // Build and add
+        auto train_result = index->Train(dataset->base_);
+        REQUIRE(train_result.has_value());
+        auto add_results = index->Add(dataset->base_);
+        REQUIRE(add_results.has_value());
 
-                auto base_num = dataset->base_->GetNumElements();
-                auto base_dim = dataset->base_->GetDim();
-                auto ids = dataset->base_->GetIds();
+        auto base_num = dataset->base_->GetNumElements();
+        auto base_dim = dataset->base_->GetDim();
+        auto ids = dataset->base_->GetIds();
 
-                // Mark-remove half of the base data
-                int64_t remove_count = base_num / 2;
-                std::vector<int64_t> remove_ids(ids, ids + remove_count);
-                auto remove_result = index->Remove(remove_ids, vsag::RemoveMode::MARK_REMOVE);
-                REQUIRE(remove_result.has_value());
-                REQUIRE(index->GetNumberRemoved() == remove_count);
+        // Mark-remove half of the base data
+        int64_t remove_count = base_num / 2;
+        std::vector<int64_t> remove_ids(ids, ids + remove_count);
+        auto remove_result = index->Remove(remove_ids, vsag::RemoveMode::MARK_REMOVE);
+        REQUIRE(remove_result.has_value());
+        REQUIRE(index->GetNumberRemoved() == remove_count);
 
-                // RangeSearch from each query; verify no removed id appears.
-                // Build a hash set of removed ids for O(1) lookup.
-                std::unordered_set<int64_t> removed_set(remove_ids.begin(), remove_ids.end());
-                auto queries = dataset->range_query_;
-                auto query_count = queries->GetNumElements();
-                auto radius = dataset->range_radius_;
-                for (int64_t q = 0; q < query_count; ++q) {
-                    auto query = vsag::Dataset::Make();
-                    query->NumElements(1)
-                        ->Dim(base_dim)
-                        ->Float32Vectors(queries->GetFloat32Vectors() + q * base_dim)
-                        ->Owner(false);
-                    auto res = index->RangeSearch(query, radius[q], search_param_tmp);
-                    REQUIRE(res.has_value());
-                    auto result_ids = res.value()->GetIds();
-                    auto result_dim = res.value()->GetDim();
-                    for (int64_t j = 0; j < result_dim; ++j) {
-                        REQUIRE(removed_set.count(result_ids[j]) == 0);
-                    }
-                }
-
-                vsag::Options::Instance().set_block_size_limit(origin_size);
+        // RangeSearch from each query; verify no removed id appears.
+        // Build a hash set of removed ids for O(1) lookup.
+        std::unordered_set<int64_t> removed_set(remove_ids.begin(), remove_ids.end());
+        auto queries = dataset->range_query_;
+        auto query_count = queries->GetNumElements();
+        auto radius = dataset->range_radius_;
+        for (int64_t q = 0; q < query_count; ++q) {
+            auto query = vsag::Dataset::Make();
+            query->NumElements(1)
+                ->Dim(base_dim)
+                ->Float32Vectors(queries->GetFloat32Vectors() + q * base_dim)
+                ->Owner(false);
+            auto res = index->RangeSearch(query, radius[q], search_param_tmp);
+            REQUIRE(res.has_value());
+            auto result_ids = res.value()->GetIds();
+            auto result_dim = res.value()->GetDim();
+            for (int64_t j = 0; j < result_dim; ++j) {
+                REQUIRE(removed_set.count(result_ids[j]) == 0);
             }
         }
-    }
+    });
 }
 
 TEST_CASE("(PR) BruteForce Force Remove Reclaims Storage",
@@ -1337,19 +1332,14 @@ TEST_CASE("(PR) BruteForce Force Remove Reclaims Storage",
 static void
 TestBruteForceRemoveById(const fixtures::BruteForceResourcePtr& resource) {
     using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    auto metric_type = "l2";
-
-    for (auto& dim : resource->dims) {
-        auto base_quantization_str = "fp32";
-        auto recall = 0.99;
-        vsag::Options::Instance().set_block_size_limit(size);
-        auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-            metric_type, dim, base_quantization_str);
-        auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-        auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-            dim, BruteForceTestIndex::base_count, metric_type);
+    const std::string metric = "l2";
+    const std::string quantizer = "fp32";
+    constexpr float recall = 0.99F;
+    for (const auto dim : resource->dims) {
+        const BlockSizeLimitGuard block_size(build_matrix_block_size);
+        const BruteForceBuildConfig config{metric, dim, quantizer, recall};
+        auto index = config.CreateIndex();
+        auto dataset = config.MakeDataset();
         TestIndex::TestContinueAdd(index, dataset, true);
         BruteForceTestIndex::TestGeneral(index, dataset, search_param_tmp, recall);
         for (int i = 0; i < BruteForceTestIndex::base_count; ++i) {
@@ -1361,7 +1351,6 @@ TestBruteForceRemoveById(const fixtures::BruteForceResourcePtr& resource) {
             auto num = index->GetNumElements();
             REQUIRE(num == BruteForceTestIndex::base_count - i - 1);
         }
-        vsag::Options::Instance().set_block_size_limit(origin_size);
     }
 }
 
@@ -1377,21 +1366,18 @@ TEST_CASE("(Daily) BruteForce Remove By ID Test", "[ft][remove][bruteforce][dail
 
 static void
 TestBruteForceEstimateMemory(const fixtures::BruteForceResourcePtr& resource) {
-    using namespace fixtures;
-    auto origin_size = vsag::Options::Instance().block_size_limit();
-    auto size = 1024 * 1024 * 2;
-    uint64_t estimate_count = 1000;
-    int64_t dim = 1536;
-    for (const auto& metric_type : resource->metric_types) {
-        for (auto& [base_quantization_str, recall] : resource->test_cases) {
-            vsag::Options::Instance().set_block_size_limit(size);
-            auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString(
-                metric_type, dim, base_quantization_str);
-            auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-            auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(
-                dim, BruteForceTestIndex::base_count, metric_type);
-            auto val = index->EstimateMemory(1000);
-            vsag::Options::Instance().set_block_size_limit(origin_size);
+    constexpr uint64_t estimate_count = 1000;
+    constexpr int dim = 1536;
+    for (const auto& metric : resource->metric_types) {
+        for (const auto& [quantizer, recall] : resource->test_cases) {
+            CAPTURE(metric, quantizer);
+            const BlockSizeLimitGuard block_size(build_matrix_block_size);
+            const BruteForceBuildConfig config{metric, dim, quantizer, recall};
+            auto index = config.CreateIndex();
+            // Nonempty estimates must be positive and increase for a larger index.
+            const auto estimate = index->EstimateMemory(estimate_count);
+            REQUIRE(estimate > 0);
+            REQUIRE(index->EstimateMemory(estimate_count * 2) > estimate);
         }
     }
 }
@@ -1406,26 +1392,50 @@ TEST_CASE("(Daily) BruteForce BruteForce Estimate Memory Test", "[ft][memory][br
     TestBruteForceEstimateMemory(resource);
 }
 
-// BruteForce Reasoning Tests
+namespace {
+
+struct BruteForceReasoningInput {
+    static constexpr int64_t dim = 16;
+    static constexpr int64_t base_count = 256;
+    static constexpr auto metric = "l2";
+
+    BruteForceReasoningInput() {
+        using namespace fixtures;
+        const auto params =
+            BruteForceTestIndex::GenerateBruteForceBuildParametersString(metric, dim, "fp32");
+        index = TestIndex::TestFactory(BruteForceTestIndex::name, params, true);
+        dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
+        TestIndex::TestBuildIndex(index, dataset, true);
+        // The query borrows the first indexed vector from the owned dataset.
+        query = vsag::Dataset::Make()
+                    ->NumElements(1)
+                    ->Dim(dataset->base_->GetDim())
+                    ->Float32Vectors(dataset->base_->GetFloat32Vectors())
+                    ->Owner(false);
+    }
+
+    vsag::SearchRequest
+    Request(int64_t topk) const {
+        vsag::SearchRequest request;
+        request.topk_ = topk;
+        request.params_str_ = "";
+        request.query_ = query;
+        return request;
+    }
+
+    vsag::IndexPtr index;
+    fixtures::TestDatasetPtr dataset;
+    vsag::DatasetPtr query;
+};
+
+}  // namespace
 
 TEST_CASE("(PR) BruteForce SearchWithRequest Reasoning", "[ft][bruteforce][reasoning][pr]") {
-    using namespace fixtures;
+    const BruteForceReasoningInput input;
+    const auto& index = input.index;
+    const auto& dataset = input.dataset;
 
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = "";
-    req.query_ = query;
+    auto req = input.Request(5);
     req.expected_labels_ = {dataset->base_->GetIds()[0]};
 
     auto result = index->SearchWithRequest(req);
@@ -1436,7 +1446,7 @@ TEST_CASE("(PR) BruteForce SearchWithRequest Reasoning", "[ft][bruteforce][reaso
 
     // With RejectAll filter, expected label should be diagnosed as filter_rejected
     req.enable_filter_ = true;
-    req.filter_ = std::make_shared<RejectAllFilter>();
+    req.filter_ = std::make_shared<fixtures::RejectAllFilter>();
 
     auto empty_result = index->SearchWithRequest(req);
     REQUIRE(empty_result.has_value());
@@ -1449,17 +1459,31 @@ TEST_CASE("(PR) BruteForce SearchWithRequest Reasoning", "[ft][bruteforce][reaso
 TEST_CASE("(PR) BruteForce KnnSearch threshold filtering", "[ft][bruteforce][threshold][pr]") {
     using namespace fixtures;
 
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 1, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto base = vsag::Dataset::Make();
+    // Every scenario uses scalar vectors; keep the storage alive for the borrowed datasets.
+    constexpr int64_t dim = 1;
     int64_t ids[] = {10, 11, 12, 13};
+    const auto create_empty = [&](const char* metric) {
+        auto param =
+            BruteForceTestIndex::GenerateBruteForceBuildParametersString(metric, dim, "fp32");
+        return TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    };
+    const auto query_at = [&](const float* value) {
+        return vsag::Dataset::Make()->NumElements(1)->Dim(dim)->Float32Vectors(value)->Owner(false);
+    };
+    const auto base_for = [&](const auto& values) {
+        return vsag::Dataset::Make()
+            ->NumElements(std::size(values))
+            ->Dim(dim)
+            ->Ids(ids)
+            ->Float32Vectors(values)
+            ->Owner(false);
+    };
+    auto index = create_empty("l2");
     float vectors[] = {0.0F, 1.0F, 2.0F, 3.0F};
-    base->NumElements(4)->Dim(1)->Ids(ids)->Float32Vectors(vectors)->Owner(false);
+    auto base = base_for(vectors);
     REQUIRE(index->Build(base).has_value());
-
-    auto query = vsag::Dataset::Make();
-    float query_vector[] = {0.0F};
-    query->NumElements(1)->Dim(1)->Float32Vectors(query_vector)->Owner(false);
+    const float origin = 0.0F;
+    auto query = query_at(&origin);
 
     auto baseline = index->KnnSearch(query, 4, "{}").value();
     auto no_threshold = index->KnnSearch(query, 4, R"({"threshold": 100.0})").value();
@@ -1479,14 +1503,12 @@ TEST_CASE("(PR) BruteForce KnnSearch threshold filtering", "[ft][bruteforce][thr
     auto empty = index->KnnSearch(query, 3, R"({"threshold": -0.1})").value();
     REQUIRE(empty->GetDim() == 0);
 
-    auto overflow_index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    auto overflow_index = create_empty("l2");
     float overflow_vector[] = {-std::numeric_limits<float>::max()};
-    auto overflow_base = vsag::Dataset::Make();
-    overflow_base->NumElements(1)->Dim(1)->Ids(ids)->Float32Vectors(overflow_vector)->Owner(false);
+    auto overflow_base = base_for(overflow_vector);
     REQUIRE(overflow_index->Build(overflow_base).has_value());
     float overflow_query_value = std::numeric_limits<float>::max();
-    auto overflow_query = vsag::Dataset::Make();
-    overflow_query->NumElements(1)->Dim(1)->Float32Vectors(&overflow_query_value)->Owner(false);
+    auto overflow_query = query_at(&overflow_query_value);
     auto overflow_result = overflow_index->KnnSearch(overflow_query, 1, "{}").value();
     REQUIRE(overflow_result->GetDim() == 1);
     REQUIRE(std::isinf(overflow_result->GetDistances()[0]));
@@ -1515,41 +1537,31 @@ TEST_CASE("(PR) BruteForce KnnSearch threshold filtering", "[ft][bruteforce][thr
     }
     REQUIRE_FALSE(index->KnnSearch(query, 1, R"({"threshold":"bad"})").has_value());
 
-    auto nan_index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    auto nan_index = create_empty("l2");
     float nan_vectors[] = {std::numeric_limits<float>::quiet_NaN(), 0.0F};
-    auto nan_base = vsag::Dataset::Make();
-    nan_base->NumElements(2)->Dim(1)->Ids(ids)->Float32Vectors(nan_vectors)->Owner(false);
+    auto nan_base = base_for(nan_vectors);
     REQUIRE(nan_index->Build(nan_base).has_value());
     auto nan_filtered = nan_index->KnnSearch(query, 1, R"({"threshold": 0.0})").value();
     REQUIRE(nan_filtered->GetDim() == 1);
     REQUIRE(nan_filtered->GetIds()[0] == 11);
     REQUIRE(nan_filtered->GetDistances()[0] == 0.0F);
 
-    auto ip_param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("ip", 1, "fp32");
-    auto ip_index = TestIndex::TestFactory(BruteForceTestIndex::name, ip_param, true);
+    auto ip_index = create_empty("ip");
     float ip_vectors[] = {1.0F, 0.5F, 0.0F};
-    auto ip_base = vsag::Dataset::Make();
-    ip_base->NumElements(3)->Dim(1)->Ids(ids)->Float32Vectors(ip_vectors)->Owner(false);
+    auto ip_base = base_for(ip_vectors);
     REQUIRE(ip_index->Build(ip_base).has_value());
-    auto ip_query = vsag::Dataset::Make();
-    float ip_query_vector[] = {1.0F};
-    ip_query->NumElements(1)->Dim(1)->Float32Vectors(ip_query_vector)->Owner(false);
+    const float ip_query_value = 1.0F;
+    auto ip_query = query_at(&ip_query_value);
     auto ip_filtered = ip_index->KnnSearch(ip_query, 3, R"({"threshold": 0.5})").value();
     REQUIRE(ip_filtered->GetDim() == 2);
     REQUIRE(ip_filtered->GetDistances()[0] == 0.0F);
     REQUIRE(ip_filtered->GetDistances()[1] == 0.5F);
 
-    auto ip_overflow_index = TestIndex::TestFactory(BruteForceTestIndex::name, ip_param, true);
-    float ip_overflow_vector = std::numeric_limits<float>::max();
-    auto ip_overflow_base = vsag::Dataset::Make();
-    ip_overflow_base->NumElements(1)
-        ->Dim(1)
-        ->Ids(ids)
-        ->Float32Vectors(&ip_overflow_vector)
-        ->Owner(false);
+    auto ip_overflow_index = create_empty("ip");
+    float ip_overflow_vector[] = {std::numeric_limits<float>::max()};
+    auto ip_overflow_base = base_for(ip_overflow_vector);
     REQUIRE(ip_overflow_index->Build(ip_overflow_base).has_value());
-    auto ip_overflow_query = vsag::Dataset::Make();
-    ip_overflow_query->NumElements(1)->Dim(1)->Float32Vectors(&ip_overflow_vector)->Owner(false);
+    auto ip_overflow_query = query_at(ip_overflow_vector);
     vsag::SearchRequest range_request;
     range_request.mode_ = vsag::SearchMode::RANGE_SEARCH;
     range_request.query_ = ip_overflow_query;
@@ -1560,7 +1572,7 @@ TEST_CASE("(PR) BruteForce KnnSearch threshold filtering", "[ft][bruteforce][thr
     REQUIRE(std::isinf(range_result->GetDistances()[0]));
     REQUIRE(range_result->GetDistances()[0] < 0.0F);
 
-    auto empty_index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
+    auto empty_index = create_empty("l2");
     auto malformed_empty = empty_index->KnnSearch(query, 1, R"({"threshold":"bad"})");
     REQUIRE_FALSE(malformed_empty.has_value());
     auto nonfinite_empty = empty_index->KnnSearch(query, 1, R"({"threshold":1e100})");
@@ -1656,23 +1668,10 @@ TEST_CASE("(PR) Threshold filtering preserves allocator ownership", "[ft][thresh
 }
 
 TEST_CASE("(PR) BruteForce Reasoning Found Verification", "[ft][bruteforce][reasoning][pr]") {
-    using namespace fixtures;
+    const BruteForceReasoningInput input;
+    const auto& index = input.index;
 
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 10;
-    req.params_str_ = "";
-    req.query_ = query;
+    auto req = input.Request(10);
 
     auto baseline = index->SearchWithRequest(req);
     REQUIRE(baseline.has_value());
@@ -1703,23 +1702,11 @@ TEST_CASE("(PR) BruteForce Reasoning Found Verification", "[ft][bruteforce][reas
 }
 
 TEST_CASE("(PR) BruteForce Reasoning Multiple Labels Mixed", "[ft][bruteforce][reasoning][pr]") {
-    using namespace fixtures;
+    const BruteForceReasoningInput input;
+    const auto& index = input.index;
+    const auto& dataset = input.dataset;
 
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 10;
-    req.params_str_ = "";
-    req.query_ = query;
+    auto req = input.Request(10);
 
     auto baseline = index->SearchWithRequest(req);
     REQUIRE(baseline.has_value());
@@ -1772,30 +1759,18 @@ TEST_CASE("(PR) BruteForce Reasoning Multiple Labels Mixed", "[ft][bruteforce][r
 }
 
 TEST_CASE("(PR) BruteForce Reasoning With Filter Rejection", "[ft][bruteforce][reasoning][pr]") {
-    using namespace fixtures;
-
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
+    const BruteForceReasoningInput input;
+    const auto& index = input.index;
+    const auto& dataset = input.dataset;
 
     // Use RejectAllFilter to guarantee that expected labels are rejected.
     // This makes the test deterministic: all expected labels will be
     // diagnosed as filter_rejected since RejectAllFilter rejects everything.
     int64_t target_label = dataset->base_->GetIds()[0];
 
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = "";
-    req.query_ = query;
+    auto req = input.Request(5);
     req.enable_filter_ = true;
-    req.filter_ = std::make_shared<RejectAllFilter>();
+    req.filter_ = std::make_shared<fixtures::RejectAllFilter>();
     req.expected_labels_ = {target_label};
 
     auto result = index->SearchWithRequest(req);
@@ -1809,32 +1784,16 @@ TEST_CASE("(PR) BruteForce Reasoning With Filter Rejection", "[ft][bruteforce][r
 }
 
 TEST_CASE("(PR) BruteForce Reasoning Does Not Affect Results", "[ft][bruteforce][reasoning][pr]") {
-    using namespace fixtures;
+    const BruteForceReasoningInput input;
+    const auto& index = input.index;
 
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req_without;
-    req_without.topk_ = 10;
-    req_without.params_str_ = "";
-    req_without.query_ = query;
+    auto req_without = input.Request(10);
 
     auto result_without = index->SearchWithRequest(req_without);
     REQUIRE(result_without.has_value());
     REQUIRE(result_without.value()->GetDim() > 0);
 
-    vsag::SearchRequest req_with;
-    req_with.topk_ = 10;
-    req_with.params_str_ = "";
-    req_with.query_ = query;
+    auto req_with = req_without;
     req_with.expected_labels_ = {result_without.value()->GetIds()[0]};
 
     auto result_with = index->SearchWithRequest(req_with);
@@ -1850,23 +1809,10 @@ TEST_CASE("(PR) BruteForce Reasoning Does Not Affect Results", "[ft][bruteforce]
 }
 
 TEST_CASE("(PR) BruteForce Reasoning Empty Expected Labels", "[ft][bruteforce][reasoning][pr]") {
-    using namespace fixtures;
+    const BruteForceReasoningInput input;
+    const auto& index = input.index;
 
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
-
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = "";
-    req.query_ = query;
+    auto req = input.Request(5);
     req.expected_labels_ = {};
 
     auto result = index->SearchWithRequest(req);
@@ -1877,26 +1823,13 @@ TEST_CASE("(PR) BruteForce Reasoning Empty Expected Labels", "[ft][bruteforce][r
 }
 
 TEST_CASE("(PR) BruteForce Reasoning No Output When Disabled", "[ft][bruteforce][reasoning][pr]") {
-    using namespace fixtures;
-
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
-
-    auto query = vsag::Dataset::Make();
-    query->NumElements(1)
-        ->Dim(dataset->base_->GetDim())
-        ->Float32Vectors(dataset->base_->GetFloat32Vectors())
-        ->Owner(false);
+    const BruteForceReasoningInput input;
+    const auto& index = input.index;
 
     // When expected_labels is empty, reasoning is completely disabled:
     // no ReasoningContext is created, and the result should contain no
     // reasoning analysis. This is a deterministic check (no timing).
-    vsag::SearchRequest req;
-    req.topk_ = 5;
-    req.params_str_ = "";
-    req.query_ = query;
+    auto req = input.Request(5);
     req.expected_labels_ = {};
 
     auto result = index->SearchWithRequest(req);
@@ -1907,7 +1840,8 @@ TEST_CASE("(PR) BruteForce Reasoning No Output When Disabled", "[ft][bruteforce]
     // Also verify that KnnSearch (which delegates to SearchWithRequest with
     // empty expected_labels) produces identical results with and without
     // the reasoning code path active.
-    auto knn_result = index->KnnSearch(query, 5, "", vsag::BitsetPtr(nullptr));
+    auto knn_result =
+        index->KnnSearch(input.query, req.topk_, req.params_str_, vsag::BitsetPtr(nullptr));
     REQUIRE(knn_result.has_value());
     REQUIRE(knn_result.value()->GetDim() == result.value()->GetDim());
     for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
@@ -1915,19 +1849,40 @@ TEST_CASE("(PR) BruteForce Reasoning No Output When Disabled", "[ft][bruteforce]
     }
 }
 
+namespace {
+
+struct BruteForceCustomDistanceInput {
+    explicit BruteForceCustomDistanceInput(int64_t base_count) {
+        using namespace fixtures;
+        constexpr int64_t dim = 16;
+        constexpr auto metric = "l2";
+        const auto params =
+            BruteForceTestIndex::GenerateBruteForceBuildParametersString(metric, dim, "fp32");
+        index = TestIndex::TestFactory(BruteForceTestIndex::name, params, true);
+        dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
+        TestIndex::TestBuildIndex(index, dataset, true);
+    }
+
+    vsag::IndexPtr index;
+    fixtures::TestDatasetPtr dataset;
+};
+
+}  // namespace
+
 TEST_CASE("(PR) BruteForce Custom Batch Distance", "[ft][bruteforce][custom_distance][pr]") {
     using namespace fixtures;
 
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
+    const BruteForceCustomDistanceInput input(256);
+    const auto& index = input.index;
+    const auto& dataset = input.dataset;
 
+    constexpr int64_t topk = 3;
+    constexpr uint64_t callback_batch_size = 3;
     std::vector<int64_t> scored_ids;
     uint64_t max_batch_size = 0;
     vsag::SearchRequest request;
-    request.topk_ = 3;
-    request.distance_batch_size_ = 3;
+    request.topk_ = topk;
+    request.distance_batch_size_ = callback_batch_size;
     request.enable_filter_ = true;
     request.filter_ = std::make_shared<EvenIdFilter>();
     request.distance_batch_func_ = [&](const int64_t* ids, uint64_t count, float* distances) {
@@ -1940,8 +1895,8 @@ TEST_CASE("(PR) BruteForce Custom Batch Distance", "[ft][bruteforce][custom_dist
 
     auto result = index->SearchWithRequest(request);
     REQUIRE(result.has_value());
-    REQUIRE(max_batch_size == 3);
-    REQUIRE(result.value()->GetDim() == 3);
+    REQUIRE(max_batch_size == callback_batch_size);
+    REQUIRE(result.value()->GetDim() == topk);
     auto statistics = vsag::JsonType::Parse(result.value()->GetStatistics());
     REQUIRE(statistics["distance_evaluations"].GetUint64() == scored_ids.size());
     REQUIRE(statistics["distance_evaluations_by_backend"]["unknown"].GetUint64() ==
@@ -1980,35 +1935,37 @@ TEST_CASE("(PR) BruteForce Custom Batch Distance Validation",
           "[ft][bruteforce][custom_distance][pr]") {
     using namespace fixtures;
 
-    auto param = BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
-    auto index = TestIndex::TestFactory(BruteForceTestIndex::name, param, true);
-    auto dataset = BruteForceTestIndex::pool.GetDatasetAndCreate(16, 32, "l2");
-    TestIndex::TestBuildIndex(index, dataset, true);
+    const BruteForceCustomDistanceInput input(32);
+    const auto& index = input.index;
 
-    vsag::SearchRequest request;
-    request.topk_ = 1;
-    request.distance_batch_func_ = [](const int64_t*, uint64_t, float* distances) {
-        distances[0] = std::numeric_limits<float>::quiet_NaN();
+    vsag::SearchRequest valid;
+    valid.topk_ = 1;
+    valid.distance_batch_size_ = 1;
+    valid.distance_batch_func_ = [](const int64_t*, uint64_t count, float* distances) {
+        std::fill(distances, distances + count, 0.0F);
     };
 
+    auto request = valid;
     request.distance_batch_size_ = 0;
     auto invalid_batch_size = index->SearchWithRequest(request);
     REQUIRE_FALSE(invalid_batch_size.has_value());
     REQUIRE(invalid_batch_size.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.distance_batch_size_ = 1;
+    request = valid;
+    request.distance_batch_func_ = [](const int64_t*, uint64_t, float* distances) {
+        distances[0] = std::numeric_limits<float>::quiet_NaN();
+    };
     auto non_finite_score = index->SearchWithRequest(request);
     REQUIRE_FALSE(non_finite_score.has_value());
     REQUIRE(non_finite_score.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
-    request.distance_batch_func_ = [](const int64_t*, uint64_t count, float* distances) {
-        std::fill(distances, distances + count, 0.0F);
-    };
+    request = valid;
     request.topk_ = 0;
     auto invalid_topk = index->SearchWithRequest(request);
     REQUIRE_FALSE(invalid_topk.has_value());
     REQUIRE(invalid_topk.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 
+    request = valid;
     request.mode_ = vsag::SearchMode::RANGE_SEARCH;
     request.radius_ = -1.0F;
     request.limited_size_ = -1;
@@ -2025,26 +1982,32 @@ TEST_CASE("(PR) BruteForce Custom Batch Distance Validation",
 
 TEST_CASE("BruteForce dense native distance contract", "[distance_contract]") {
     using namespace fixtures;
+    constexpr int64_t dim = 16;
+    constexpr int64_t base_count = 64;
+    constexpr int64_t query_count = 2;
+    constexpr int64_t candidates_per_query = 3;
+    constexpr int64_t topk = 2;
+    constexpr int64_t missing_label = -999;
     for (const auto* quantizer : {"fp32", "sq8"}) {
         auto param =
-            BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, quantizer);
+            BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", dim, quantizer);
         auto created = vsag::Factory::CreateIndex("brute_force", param);
         REQUIRE(created.has_value());
         auto index = created.value();
         REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_CAL_DISTANCE_BY_ID));
         REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID));
-        std::vector<float> values(64 * 16);
-        std::vector<int64_t> labels(64);
-        std::vector<std::string> paths(64, "a/b");
-        for (int64_t i = 0; i < 64; ++i) {
+        std::vector<float> values(base_count * dim);
+        std::vector<int64_t> labels(base_count);
+        std::vector<std::string> paths(base_count, "a/b");
+        for (int64_t i = 0; i < base_count; ++i) {
             labels[i] = 100 + i;
-            for (int64_t j = 0; j < 16; ++j) {
-                values[i * 16 + j] = static_cast<float>((i + j) % 23) / 23.0F;
+            for (int64_t j = 0; j < dim; ++j) {
+                values[i * dim + j] = static_cast<float>((i + j) % 23) / 23.0F;
             }
         }
         auto base = vsag::Dataset::Make()
-                        ->NumElements(64)
-                        ->Dim(16)
+                        ->NumElements(base_count)
+                        ->Dim(dim)
                         ->Ids(labels.data())
                         ->Float32Vectors(values.data())
                         ->Paths(paths.data())
@@ -2052,33 +2015,40 @@ TEST_CASE("BruteForce dense native distance contract", "[distance_contract]") {
         REQUIRE(index->Build(base).has_value());
         auto query = vsag::Dataset::Make()
                          ->NumElements(1)
-                         ->Dim(16)
+                         ->Dim(dim)
                          ->Float32Vectors(values.data())
                          ->Owner(false);
+        auto batch_query = vsag::Dataset::Make()
+                               ->NumElements(query_count)
+                               ->Dim(dim)
+                               ->Float32Vectors(values.data())
+                               ->Owner(false);
+        int64_t candidates[] = {
+            labels[1], missing_label, labels[0], labels[1], labels[0], missing_label};
+        static_assert(std::size(candidates) == query_count * candidates_per_query);
         for (bool precise : {false, true}) {
             auto raw = index->CalcDistanceById(values.data(), labels[1], precise);
             auto native = index->CalcDistanceById(query, labels[1], precise);
             REQUIRE(raw.has_value());
             REQUIRE(native.has_value());
             REQUIRE(std::abs(raw.value() - native.value()) < 1e-5F);
-            int64_t candidates[] = {labels[1], -999, labels[0], labels[1], labels[0], -999};
-            query->NumElements(2);
-            auto batch = index->CalcDistancesById(query, candidates, 3, precise);
+            auto batch =
+                index->CalcDistancesById(batch_query, candidates, candidates_per_query, precise);
             REQUIRE(batch.has_value());
-            REQUIRE(batch.value()->GetNumElements() == 2);
-            REQUIRE(batch.value()->GetDim() == 3);
+            REQUIRE(batch.value()->GetNumElements() == query_count);
+            REQUIRE(batch.value()->GetDim() == candidates_per_query);
             REQUIRE(std::abs(batch.value()->GetDistances()[0] - raw.value()) < 1e-5F);
             REQUIRE(std::isnan(batch.value()->GetDistances()[1]));
             REQUIRE(batch.value()->GetValids() != nullptr);
             REQUIRE_FALSE(batch.value()->GetValids()[1]);
             REQUIRE(batch.value()->GetValids()[0]);
-            auto top = index->CalcDistancesById(query, candidates, 3, precise, 2);
+            auto top = index->CalcDistancesById(
+                batch_query, candidates, candidates_per_query, precise, topk);
             REQUIRE(top.has_value());
-            REQUIRE(top.value()->GetDim() == 2);
-            for (int i = 0; i < 4; ++i) {
-                REQUIRE(top.value()->GetIds()[i] != -999);
+            REQUIRE(top.value()->GetDim() == topk);
+            for (int64_t i = 0; i < query_count * topk; ++i) {
+                REQUIRE(top.value()->GetIds()[i] != missing_label);
             }
-            query->NumElements(1);
         }
     }
 }
@@ -2112,22 +2082,23 @@ TEST_CASE("BruteForce valid minus-one distance sorts before missing IDs", "[dist
 
 TEST_CASE("BruteForce distance stays consistent during force removal",
           "[distance_contract][concurrent][brute_force]") {
+    constexpr int64_t dim = 16;
     auto param =
-        fixtures::BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", 16, "fp32");
+        fixtures::BruteForceTestIndex::GenerateBruteForceBuildParametersString("l2", dim, "fp32");
     auto made = vsag::Factory::CreateIndex("brute_force", param);
     REQUIRE(made.has_value());
     auto index = made.value();
     constexpr int64_t count = 512;
-    std::vector<float> values(count * 16);
+    std::vector<float> values(count * dim);
     std::vector<int64_t> labels(count);
     for (int64_t i = 0; i < count; ++i) {
         labels[i] = i;
-        for (int64_t j = 0; j < 16; ++j) values[i * 16 + j] = static_cast<float>(i);
+        for (int64_t j = 0; j < dim; ++j) values[i * dim + j] = static_cast<float>(i);
     }
     auto base = vsag::Dataset::Make()
                     ->Owner(false)
                     ->NumElements(count)
-                    ->Dim(16)
+                    ->Dim(dim)
                     ->Ids(labels.data())
                     ->Float32Vectors(values.data());
     REQUIRE(index->Build(base).has_value());
@@ -2137,7 +2108,7 @@ TEST_CASE("BruteForce distance stays consistent during force removal",
         while (!start.load()) std::this_thread::yield();
         for (int64_t pass = 0; pass < 8; ++pass) {
             for (int64_t i = 0; i < count; ++i) {
-                auto distance = index->CalcDistanceById(values.data() + i * 16, labels[i]);
+                auto distance = index->CalcDistanceById(values.data() + i * dim, labels[i]);
                 // A label removed concurrently is reported as INVALID_ARGUMENT.
                 if (!distance.has_value()) {
                     if (distance.error().type != vsag::ErrorType::INVALID_ARGUMENT) {

@@ -1,6 +1,7 @@
 // Copyright 2024-present the vsag project
 // SPDX-License-Identifier: Apache-2.0
 
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdlib>
 #include <string>
@@ -52,8 +53,20 @@ TEST_CASE("Daily choices select exactly one declared value", "[ft][test_budget][
 
 TEST_CASE("Daily choices reject missing or invalid configuration",
           "[ft][test_budget][daily_plan]") {
-    for (const auto* text : {"{}", R"({"10":-1})", R"({"10":2})", R"({"10":"1"})", "null"}) {
-        DailyChoicesEnvironment environment(text);
+    struct InvalidChoice {
+        const char* reason;
+        const char* json;
+    };
+    const InvalidChoice cases[] = {
+        {"missing generator ID", "{}"},
+        {"negative choice index", R"({"10":-1})"},
+        {"choice index past the end", R"({"10":2})"},
+        {"string instead of a choice index", R"({"10":"1"})"},
+        {"top-level value is not an object", "null"},
+    };
+    for (const auto& [reason, json] : cases) {
+        INFO(reason << ": " << json);
+        DailyChoicesEnvironment environment(json);
         REQUIRE_THROWS(fixtures::daily::Choices(10, false, true));
     }
 }
