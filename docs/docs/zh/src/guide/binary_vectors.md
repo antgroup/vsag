@@ -106,7 +106,7 @@ auto result = index->KnnSearch(query, 10, R"({"hgraph": {"ef_search": 100}})").v
 // result->GetDistances()[i] 是 result->GetIds()[i] 与查询之间不同 bit 的数量
 ```
 
-完整程序见 [`examples/cpp/115_index_binary_hamming.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/115_index_binary_hamming.cpp)，它会用标量 popcount 逐一校验返回的距离。
+完整程序见 [`examples/cpp/116_index_binary_hamming.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/116_index_binary_hamming.cpp)，它会用标量 popcount 逐一校验返回的距离。
 
 ## 示例（Python）
 
@@ -129,7 +129,7 @@ query = np.packbits(bits[0])                 # 13 字节
 result_ids, distances = index.knn_search(query, 10, json.dumps({"hgraph": {"ef_search": 100}}))
 ```
 
-`"10110011..."` 这样的 bit 串可以用 `np.packbits(np.array([c == "1" for c in s]))` 转换成查询。完整示例见 [`examples/python/115_index_binary_hamming.py`](https://github.com/antgroup/vsag/blob/main/examples/python/115_index_binary_hamming.py)。
+`"10110011..."` 这样的 bit 串可以用 `np.packbits(np.array([c == "1" for c in s]))` 转换成查询。完整示例见 [`examples/python/116_index_binary_hamming.py`](https://github.com/antgroup/vsag/blob/main/examples/python/116_index_binary_hamming.py)。
 
 ## 距离计算 kernel
 
