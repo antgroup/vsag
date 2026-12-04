@@ -501,7 +501,8 @@ release files” 任务成功的运行都具备；从未完成封存的运行只
   `release` 环境。
 - 保持 `VSAG_RELEASE_PYPI=testpypi`。
 - 使用 TestPyPI 上尚未使用过的版本号。`scripts/release/release_candidate.py` 只接受
-  `antgroup/vsag`，因此测试仓库必须修改其副本中的 `REPOSITORY`。
+  `antgroup/vsag` 和 `refs/heads/main`，因此测试仓库必须修改其副本中的 `REPOSITORY` 和 `REF`。
+  如果从 `main` 以外的分支触发，`REF` 必须指向该分支，且 `release` environment 必须允许该分支。
 - 场景一，正常发布：以 `operation=release` 运行并批准 `publish`，确认 Release、资产、wheel 以及
   三个 `publish-verify` 任务全部正确。
 - 场景二，中断与恢复：在部分资产已上传后取消 `publish`，然后执行 `operation=recover`，确认只上传

@@ -540,7 +540,9 @@ a test repository (a fork) against TestPyPI:
   environment `release`, and create the `release` environment there.
 - Keep `VSAG_RELEASE_PYPI=testpypi`.
 - Use a version not yet used on TestPyPI. `scripts/release/release_candidate.py` only accepts
-  `antgroup/vsag`, so the test repository must adapt `REPOSITORY` in its copy of that script.
+  `antgroup/vsag` and `refs/heads/main`, so the test repository must adapt `REPOSITORY` and `REF`
+  in its copy of that script. If it dispatches from a branch other than `main`, `REF` must name
+  that branch, and the `release` environment must allow it.
 - Scenario 1, normal publication: run `operation=release`, approve `publish`, and confirm the
   release, assets, wheels and all three `publish-verify` jobs.
 - Scenario 2, interruption and recovery: cancel `publish` after some assets were uploaded, then
