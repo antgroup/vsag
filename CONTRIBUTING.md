@@ -162,6 +162,8 @@ Every pull request **must** have the following two labels before it can be merge
 
 The current Mergify label-presence protections apply to PRs targeting `main`: merging is blocked until both categories are present. See the [agent label guidance](docs/agents/contribution-workflow.md#pull-request-labels) for details.
 
+Do not assign a milestone to a pull request. Milestones are reserved for issues scheduled for future, unreleased versions (including bugs that should be fixed before release) and are managed during triage or by `vsag-bot`; see [`.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`](.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md#milestones).
+
 ## Linking an Issue
 
 PRs labeled **`kind/bug`** or **`kind/feature`** must reference an existing

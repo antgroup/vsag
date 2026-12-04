@@ -52,6 +52,12 @@ Node.js/TypeScript bindings provided by `vsag`.
   do not require manual labels when creating a PR. Verify them after automation
   runs and correct missing or inaccurate labels. Mergify requires both on `main`.
   See the [label guidance](docs/agents/contribution-workflow.md#pull-request-labels).
+- **Milestones:** milestones are for **issues only** (never set a milestone on a
+  PR) and track only future, unreleased versions (including bugs that should be
+  fixed before release) to distinguish release scheduling. Do not proactively
+  set a milestone when creating an issue; milestone assignment is handled during
+  triage or by `vsag-bot`. See
+  [`.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`](.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md#milestones).
 - **`kind/bug` / `kind/feature` PRs must link an issue** in the
   description using a GitHub auto-closing keyword (`Fixes: #N`,
   `Closes: #N`, `Resolves: #N`; cross-repo or full issue URL also OK).
