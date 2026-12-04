@@ -26,6 +26,9 @@ target_link_libraries (106_index_ivf vsag)
 add_executable (107_index_pyramid 107_index_pyramid.cpp)
 target_link_libraries (107_index_pyramid vsag)
 
+add_executable(115_index_pyramid_fused_split 115_index_pyramid_fused_split.cpp)
+target_link_libraries(115_index_pyramid_fused_split PRIVATE vsag nlohmann_json::nlohmann_json)
+
 add_executable (108_index_gno_imi 108_index_gno_imi.cpp)
 target_link_libraries (108_index_gno_imi vsag)
 

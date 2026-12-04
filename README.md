@@ -237,6 +237,8 @@ We suggest you start with:
 - **Python**: [103_index_hgraph.py](./examples/python/103_index_hgraph.py)
 - **TypeScript**: [103_index_hgraph.ts](./examples/typescript/103_index_hgraph.ts)
 
+The [Pyramid fused split example](./examples/cpp/115_index_pyramid_fused_split.cpp) compares root KNN results with memory-backed and disk-backed 5-bit supplements.
+
 ## Building from Source
 Please read the [DEVELOPMENT](./DEVELOPMENT.md) guide for instructions on how to build.
 
