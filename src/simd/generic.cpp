@@ -223,15 +223,24 @@ FloatToFP16(const float fp32_value) {
     FP32Struct fp32;
     fp32.float_value = fp32_value;
     uint16_t sign = (fp32.int_value >> 31) & 0x1;
-    int32_t exp = ((fp32.int_value >> 23) & 0xFF) - 127;
+    uint32_t raw_exp = (fp32.int_value >> 23) & 0xFF;
     uint32_t mantissa = fp32.int_value & 0x007FFFFF;
 
+    if (raw_exp == 0xFF) {
+        if (mantissa != 0) {
+            uint16_t payload = static_cast<uint16_t>(mantissa >> 13);
+            return static_cast<uint16_t>((sign << 15) | 0x7E00U | payload);
+        }
+        return static_cast<uint16_t>((sign << 15) | 0x7C00U);
+    }
+
+    int32_t exp = static_cast<int32_t>(raw_exp) - 127;
     if (exp > 15) {
         exp = 15;
     } else if (exp < -14) {
         exp = -14;
     }
-    return (sign << 15) | ((exp + 15) << 10) | (mantissa >> 13);
+    return static_cast<uint16_t>((sign << 15) | ((exp + 15) << 10) | (mantissa >> 13));
 }
 
 float
