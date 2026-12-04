@@ -1597,7 +1597,7 @@ jobs:
           package-dir: python
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
-          CIBW_ENVIRONMENT: ${{ matrix.arch == 'x86_64' && 'VSAG_OPENBLAS_TARGET=GENERIC' || '' }}
+          CIBW_ENVIRONMENT: ${{ matrix.arch == 'x86_64' && 'VSAG_OPENBLAS_TARGET=GENERIC' || 'VSAG_OPENBLAS_TARGET=ARMV8' }}
           CIBW_TEST_COMMAND: pip install numpy pytest && python /project/tests/python/run_test.py
       - uses: actions/upload-artifact@v6
         if: ${{ github.event_name == 'release' || inputs.arch == '' || inputs.arch == matrix.arch }}

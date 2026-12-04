@@ -397,6 +397,7 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
         self.assertIn('needs:\n      - wheels-build', publish)
         self.assertNotIn('release-wheel', publish)
         self.assertNotIn('release-wheel', job('release.yml', 'wheels-build'))
+        self.assertIn("|| 'VSAG_OPENBLAS_TARGET=ARMV8'", job('release.yml', 'wheels-build'))
         self.assertIn('#3541', text)
 
     def test_native_library_keeps_the_release_tag_marker(self):

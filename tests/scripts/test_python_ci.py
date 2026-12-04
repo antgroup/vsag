@@ -184,6 +184,8 @@ class PythonCITests(unittest.TestCase):
         self.assertIn('/ci-report/build-tests.json', build)
         self.assertIn('VSAG_USE_SYSTEM_DEPS=OFF', build)
         self.assertIn('VSAG_OPENBLAS_TARGET=GENERIC', build)
+        # aarch64 must not tune OpenBLAS for the runner CPU either (#3594).
+        self.assertIn("|| 'VSAG_OPENBLAS_TARGET=ARMV8'", build)
 
     def test_before_all_resets_mounted_cache_without_inherited_environment(self):
         build = (ROOT / '.github/actions/python-wheel-build/action.yml').read_text()
