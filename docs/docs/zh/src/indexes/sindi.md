@@ -376,3 +376,15 @@ granted=1和`sindi_resources_ready=false`。降级结果以显式P1为对照，�
 
 
 每个独立 SearchResource 在构造期间同步创建自己的 worker 组。存在多个索引组的宿主应显式设置 `max_background_workers`，并按需复用共享 SearchResource；VSAG 不跨独立资源组实施进程级线程总预算。
+
+
+### 阻塞读取资源隔离
+
+宿主可通过 `SearchResource(common, cpu_options, execution_options)` 为支持并行文件读取的检索配置独立 IO helper 池。`execution_options` 类型为 `SearchExecutionOptions`；其 `io` 为可选 `SearchIOResourceOptions`，存在且不设置 `workers` 时按 `min(32, max(4, 2 * visible_cpu_slots))` 创建；CPU 槽位结合 affinity 与 cgroup 配额识别。显式值范围为 0–512，0 表示仅由调用线程读取，不借用 CPU 池。该池只分离读取 helper，不并行化读后距离计算；内存读取和单批路径保持原读取方式。
+
+原两参数构造入口保留共享 CPU/读取池行为。每个独立 SearchResource 创建自己的池；宿主应通过共享构造器复用资源。线程在加载期创建，构造失败不发布半初始化资源；线程数及共享范围不会随请求的并行度改变。新配置入口要求匹配版本的头文件与运行库。
+
+SINDI v2 的 `profile_search` 增加 `sindi_v2_rerank_io_isolated`、`sindi_v2_rerank_io_workers`、`sindi_v2_rerank_io_denied_helpers`、`sindi_v2_rerank_io_queue_sum_us/max_us` 和 `sindi_v2_rerank_read_max_us`。queue 是后台提交至实际进入 worker 的时间，read 是读取回调墙钟时间；原 `rerank_read_wait_us` 是调用线程等待 future 的时间，三者不可互相替代。读取槽位包含 caller，IO workers 仅指后台线程。`io_busy_snapshot`、`io_running_snapshot` 及累计 `io_denied_total`、`io_failures_total` 是共享资源的诊断快照，不能跨查询求和当作进程计数；并发采样不保证各字段同一时刻。
+
+
+`SearchExecutionOptions::helper_policy` 可选 `SearchHelperPolicy::ONCE`（默认，一次准入）或 `ELASTIC`（任务归还许可、运行中回补及竞争让出）。`io` 缺省时读取共享CPU helper；`io.emplace()` 启用自动大小的独立IO池。两者正交，可在同一库中比较四种组合。构造时校验枚举及IO范围，已共享的资源不可在请求中改变策略。ELASTIC适用于使用共享稀疏执行器的SINDI/SINDI v2，不承诺OS同时执行n线程或严格管理服务全部CPU。

@@ -424,3 +424,15 @@ Serial requests need no preparation. VSAG does not read VecBase online policy JS
 
 
 Each independent SearchResource synchronously creates its own worker group during construction. Hosts with several index groups should set `max_background_workers` explicitly and reuse a shared SearchResource where appropriate; VSAG does not enforce a process-wide thread budget across independent groups.
+
+
+### Isolated blocking reads
+
+Hosts can construct `SearchResource(common, cpu_options, execution_options)` to separate eligible parallel file-read helpers from CPU workers. `SearchIOResourceOptions::workers` defaults to `min(32, max(4, 2 * visible_cpu_slots))`, using affinity and cgroup quota. Explicit values are 0–512; zero reads on the caller without borrowing CPU helpers. This does not parallelize distance computation after reading, or change memory and single-batch paths.
+
+The original two-argument constructor retains shared CPU/read execution. Independent resources own independent pools; use the sharing constructor across index groups. Pools start during construction and require matching headers and runtime libraries. Increasing read workers does not increase per-request requested parallelism.
+
+With SINDI v2 `profile_search`, `sindi_v2_rerank_io_workers` reports the background pool size, `io_denied_helpers` reports unavailable helper permits, `io_queue_sum_us/max_us` measures submission-to-worker entry, and `rerank_read_max_us` measures the longest read callback. These names have the `sindi_v2_rerank_` prefix. Existing `rerank_read_wait_us` measures caller future joins. Read slots include the caller; IO workers do not. Resource-wide busy/running snapshots and denied/failure totals are diagnostic snapshots, not additive per-query counters or coherent multi-field samples.
+
+
+`SearchExecutionOptions` selects `SearchHelperPolicy::ONCE` (default) or `ELASTIC` for the shared sparse helper executor. ELASTIC returns task permits promptly, refills active work and yields under competition; it does not guarantee requested width or govern all service CPU. Its optional `io` field accepts `SearchIOResourceOptions`: omitted shares CPU/read helpers; `io.emplace()` enables automatic isolated IO workers. The two settings are independent and immutable after resource publication. Existing two-argument construction remains ONCE/shared.
