@@ -5,11 +5,12 @@ key-facts:
   - Canonical workflow lives at .github/agent-prompts/create-issue.md
   - Writing rules live at .github/ISSUE_TEMPLATE/ISSUE_GUIDE.md
   - Issues do NOT carry Signed-off-by; only commits do
+  - Do not proactively set a milestone when creating an issue; milestones apply only to issues scheduled for upcoming unreleased versions and are managed during triage or by vsag-bot
 related:
   - ../../.github/agent-prompts/create-issue.md
   - ../../.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md
   - ../../tools/issue-helper/README.md
-last-reviewed: 2026-05-12
+last-reviewed: 2026-12-04
 -->
 
 # Filing Issues With An Agent
@@ -46,3 +47,8 @@ for users who prefer not to drive the agent's slash command directly.
   **Do not** add `Signed-off-by:` to issues — DCO applies only to commits.
 - Show a dry-run preview and only call `gh issue create` after the user
   confirms. On failure, fall back to `gh issue create --web`.
+- Do not proactively set a milestone when creating an issue. Milestones are
+  reserved for issues scheduled for upcoming unreleased versions (including
+  bugs that should be fixed before release) and are managed during triage or
+  by `vsag-bot`; never assign milestones to pull requests. See
+  [`.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`](../../.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md#milestones).
