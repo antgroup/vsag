@@ -1869,3 +1869,40 @@ TEST_CASE("Dataset FP16 multi-vector ownership and copy semantics", "[ut][datase
     REQUIRE_THROWS(owned->Append(view));
     REQUIRE(owned->GetNumElements() == 4);
 }
+
+TEST_CASE("Dataset FP16 multi-vector destructor releases owned buffers", "[ut][dataset]") {
+    uint16_t words[] = {0x0001, 0x8000, 0x3C00, 0x7E01};
+    vsag::MultiVector16 records[] = {{2, words}, {0, nullptr}};
+    auto view = vsag::Dataset::Make()
+                    ->Owner(false)
+                    ->NumElements(2)
+                    ->Dim(2)
+                    ->MultiVectorDim(2)
+                    ->Float16MultiVectors(records);
+
+    SECTION("allocator path releases all allocations on destruction") {
+        fixtures::MemoryRecordAllocator tracked_allocator;
+        {
+            auto owned = view->DeepCopy(&tracked_allocator);
+            REQUIRE(tracked_allocator.GetCurrentMemory() > 0);
+            REQUIRE(owned->GetNumElements() == 2);
+            REQUIRE(owned->GetFloat16MultiVectors() != records);
+        }
+        REQUIRE(tracked_allocator.GetCurrentMemory() == 0);
+    }
+
+    SECTION("default delete[] path releases owned buffers cleanly") {
+        auto* owned_records = new vsag::MultiVector16[2];
+        owned_records[0] = {2, new uint16_t[4]{0x0001, 0x8000, 0x3C00, 0x7E01}};
+        owned_records[1] = {0, nullptr};
+        {
+            auto owned = vsag::Dataset::Make()
+                             ->NumElements(2)
+                             ->Dim(2)
+                             ->MultiVectorDim(2)
+                             ->Float16MultiVectors(owned_records)
+                             ->Owner(true, nullptr);
+            REQUIRE(owned->GetFloat16MultiVectors() == owned_records);
+        }
+    }
+}
