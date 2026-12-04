@@ -208,6 +208,13 @@ public:
         return ret;
     }
 
+    // The SSE unit is built for SSE4.1; its Hamming kernels also execute POPCNT, which has its own
+    // CPUID bit. They need both, so a CPU or VM hiding POPCNT never executes the instruction.
+    static inline bool
+    SupportPOPCNT() {
+        return SupportSSE() && cpuinfo_has_x86_popcnt();
+    }
+
     static inline bool
     SupportNEON() {
         if (!Init()) {
