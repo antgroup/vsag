@@ -137,7 +137,7 @@ auto result = index->KnnSearch(query, 10, R"({"hgraph": {"ef_search": 100}})").v
 ```
 
 The complete program, which also checks every returned distance against a scalar popcount, is
-[`examples/cpp/115_index_binary_hamming.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/115_index_binary_hamming.cpp).
+[`examples/cpp/116_index_binary_hamming.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/116_index_binary_hamming.cpp).
 
 ## Example (Python)
 
@@ -162,7 +162,7 @@ result_ids, distances = index.knn_search(query, 10, json.dumps({"hgraph": {"ef_s
 
 A bit string such as `"10110011..."` becomes a query with
 `np.packbits(np.array([c == "1" for c in s]))`. See
-[`examples/python/115_index_binary_hamming.py`](https://github.com/antgroup/vsag/blob/main/examples/python/115_index_binary_hamming.py).
+[`examples/python/116_index_binary_hamming.py`](https://github.com/antgroup/vsag/blob/main/examples/python/116_index_binary_hamming.py).
 
 ## Distance Kernels
 
