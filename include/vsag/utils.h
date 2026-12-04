@@ -184,4 +184,40 @@ tl::expected<RPTPartitionResult, Error>
 rpt_partition(
     uint64_t d, uint64_t n, const float* x, const RPTPartitionParams& params, Allocator* allocator);
 
+/**
+ * @brief Configuration for balanced k-means partitioning.
+ */
+struct BalancedKMeansPartitionParams {
+    /// Maximum number of vectors in a bucket. Must be positive.
+    uint64_t bucket_size{1000};
+
+    /// Seed for centroid initialization. Use the same seed to reproduce a run
+    /// with the same input and build environment.
+    uint64_t seed{0};
+};
+
+/**
+ * @brief Partitions dense FP32 vectors into near-uniform buckets.
+ *
+ * Recursively trains two centroids with squared L2 distance and splits the rows
+ * by their distance difference using a fixed quota. For `n > 0`, the result has
+ * `K = ceil(n / params.bucket_size)` nonempty buckets. Each input row occurs
+ * exactly once, and each bucket contains either `floor(n / K)` or `ceil(n / K)`
+ * rows, never more than `params.bucket_size`.
+ *
+ * @param d Dimensionality of the vectors. Must be positive.
+ * @param n Number of vectors. Zero yields an empty result.
+ * @param x Caller-owned pointer to `n * d` contiguous float values in row-major
+ *          order. The input is read only during the call. May be null if `n == 0`.
+ * @param params Bucket size limit and random seed.
+ * @return Buckets of zero-based input row indices, or an error. Zero dimension,
+ *         zero bucket size, a null pointer for nonempty input, and data outside
+ *         the supported FP32 L2 training range yield INVALID_ARGUMENT.
+ */
+tl::expected<std::vector<std::vector<int64_t>>, Error>
+balanced_kmeans_partition(uint64_t d,
+                          uint64_t n,
+                          const float* x,
+                          const BalancedKMeansPartitionParams& params);
+
 }  // namespace vsag

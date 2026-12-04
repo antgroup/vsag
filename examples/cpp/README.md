@@ -124,6 +124,7 @@ together when the directory is listed:
 | File | What it shows |
 | --- | --- |
 | [`601_utils_rpt_partition.cpp`](601_utils_rpt_partition.cpp) | Random projection tree (RPT) partitioning: split vectors into near-uniform buckets with `vsag::rpt_partition`. |
+| [`602_utils_balanced_kmeans_partition.cpp`](602_utils_balanced_kmeans_partition.cpp) | Split FP32 vectors into near-uniform buckets with [`vsag::balanced_kmeans_partition`](../../docs/docs/en/src/api/types.md#balanced_kmeans_partition). |
 
 ## Where to go next
 

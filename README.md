@@ -237,6 +237,9 @@ We suggest you start with:
 - **Python**: [103_index_hgraph.py](./examples/python/103_index_hgraph.py)
 - **TypeScript**: [103_index_hgraph.ts](./examples/typescript/103_index_hgraph.ts)
 
+For balanced k-means partitioning, see the [C++ API reference](./docs/docs/en/src/api/types.md#balanced_kmeans_partition)
+and [runnable example](./examples/cpp/602_utils_balanced_kmeans_partition.cpp).
+
 ## Building from Source
 Please read the [DEVELOPMENT](./DEVELOPMENT.md) guide for instructions on how to build.
 
