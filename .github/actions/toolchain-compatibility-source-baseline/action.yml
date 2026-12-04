@@ -12,12 +12,21 @@ inputs:
   target-ref:
     description: Pinned source to validate
     required: true
+  build-tests:
+    description: Also compile unit/functional test sources (VSAG_ENABLE_TESTS=ON) using pinned offline FetchContent sources
+    required: false
+    default: 'false'
 runs:
   using: composite
   steps:
     - uses: actions/checkout@v5
       with:
         ref: ${{ inputs.target-ref }}
+    - name: Prepare pinned FetchContent sources for tests
+      if: ${{ inputs.build-tests == 'true' }}
+      uses: ./.github/actions/prepare-fetchcontent
+      with:
+        include-tests: "true"
     - name: Install retained source-baseline compilers
       shell: sh
       run: |
@@ -30,14 +39,20 @@ runs:
       env:
         COMPILER: ${{ inputs.matrix-compiler }}
         ABI: ${{ inputs.matrix-abi }}
+        BUILD_TESTS: ${{ inputs.build-tests }}
       run: |
         case "$COMPILER" in
           gcc10) cc=gcc-10; cxx=g++-10 ;;
           clang13) cc=clang-13; cxx=clang++-13 ;;
           *) echo "Unknown compiler: $COMPILER" >&2; exit 1 ;;
         esac
+        tests=OFF
+        if [ "$BUILD_TESTS" = "true" ]; then
+          tests=ON
+          export VSAG_FETCHCONTENT_BASE_DIR="$GITHUB_WORKSPACE/.ci-fetchcontent"
+        fi
         "$cxx" --version
-        make debug COMPILE_JOBS=2 EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
+        make debug COMPILE_JOBS=2 VSAG_ENABLE_TESTS=$tests EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
         cmake --install build --prefix /tmp/vsag-baseline
     - name: Validate older C++17 client
       shell: bash

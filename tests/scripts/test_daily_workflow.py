@@ -100,6 +100,7 @@ class DailyWorkflowTests(unittest.TestCase):
                      "full-platform-build-asan-macos-arm64", "full-python-build-python-wheel-x86",
                      "full-python-build-python-wheel-aarch64", "full-python-build-python-wheel-macos-arm64",
                      "full-lint-clang-tidy-check",
+                     "full-toolchain-source-baseline",
                      "full-coverage-coverage", "full-compatibility-compatibility"):
             body = job_text(WORKFLOW, name)
             needs = re.search(r"(?m)^    needs:([^\n]*(?:\n      - [^\n]+)*)", body)
@@ -162,12 +163,34 @@ class DailyWorkflowTests(unittest.TestCase):
         for name in ("daily_build_asan_x86", "daily_build_asan_aarch64", "daily_build_simd",
                      "daily_build_tsan", "full-platform-build-asan-x86", "full-platform-build-asan-macos-arm64",
                      "full-python-build-python-wheel-x86", "full-python-build-python-wheel-aarch64",
-                     "full-lint-clang-tidy-check"):
+                     "full-lint-clang-tidy-check",
+                     "full-toolchain-source-baseline"):
             body = re.search(r"(?ms)^  " + name + r":\n.*?(?=^  [a-zA-Z0-9_-]+:|^permissions:)", text).group()
             self.assertIn("id: window", body, name)
             self.assertIn("timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}", body, name)
         build = job_text(WORKFLOW, "daily_build_asan_x86")
         self.assertLess(build.index("Restore compiler cache"), build.index("Check build/lint execution window"))
+
+    def test_toolchain_source_baseline_compiles_tests_in_nightly(self):
+        # Inspect the raw job block: job_text() would inline the composite action.
+        match = re.search(
+            r"(?ms)^  full-toolchain-source-baseline:\n.*?(?=^  [a-zA-Z0-9_-]+:|^permissions:)",
+            WORKFLOW.read_text())
+        self.assertIsNotNone(match, "full-toolchain-source-baseline job is missing")
+        body = match.group()
+        self.assertIn("daily-plan", job_dependencies(body))
+        self.assertIn("container: ubuntu:22.04", body)
+        matrix = body.split("matrix:\n", 1)[1]
+        for compiler in ("gcc10", "clang13"):
+            self.assertIn(f"\n          - {compiler}\n", matrix)
+        self.assertIn("uses: ./.github/actions/toolchain-compatibility-source-baseline", body)
+        self.assertIn("build-tests: 'true'", body)
+        self.assertIn("target-ref: ${{ github.sha }}", body)
+        # The job installs python3 before any local helper step needs it.
+        self.assertLess(body.index("python3 ca-certificates"), body.index("id: window"))
+        summary = job_text(WORKFLOW, "daily-summary")
+        dependencies = re.search(r"needs: \[(.*?)\]", summary).group(1).split(", ")
+        self.assertIn("full-toolchain-source-baseline", dependencies)
 
     def test_nightly_schedule_and_display_name(self):
         text = WORKFLOW.read_text()

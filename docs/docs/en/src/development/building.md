@@ -554,7 +554,7 @@ make test DEBUG_BUILD_DIR=build_clang20 EXTRA_DEFINED="-DCMAKE_C_COMPILER=clang-
 
 The Ubuntu dependency installer requires Ubuntu 24.04+ and installs GCC 13 and LLVM 20 (using apt.llvm.org if needed). Other distributions need a matching toolchain prepared manually. Compiler requirements concern source builds, not the glibc baseline of prebuilt packages. Existing manylinux release baselines and both libstdc++ ABI choices are preserved. Installing a package does not require a C++20 client compiler.
 
-The development toolchain versions are not minimum consumer compiler requirements. The existing GCC 10.5.0 / Clang 13.0.0 source baseline remains a compatibility validation target. C++20 mode here describes the standard used to build this library, not full support for every C++20 feature in those older compilers.
+The development toolchain versions are not minimum consumer compiler requirements. The existing GCC 10.5.0 / Clang 13.0.0 source baseline remains a compatibility validation target. Nightly CI compiles both the library and its test sources with these compilers, while releases re-check the library only. C++20 mode here describes the standard used to build this library, not full support for every C++20 feature in those older compilers.
 
 When enabling CUDA, choose a host compiler supported by the installed CUDA toolkit independently of the CPU compiler. CMake defaults `CMAKE_CUDA_HOST_COMPILER` to the CPU compiler; override it with `EXTRA_DEFINED="-DENABLE_CUDA=ON -DCMAKE_CUDA_HOST_COMPILER=/path/to/toolkit-supported-g++"` when that pair is unsupported. C++17 CUDA mode does not change nvcc's host-compiler support. CUDA builds still require validation with the actual toolkit; the CPU-only checks do not verify them.
 

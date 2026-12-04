@@ -1283,6 +1283,52 @@ jobs:
           DAILY_JOB_MATRIX: ${{ toJSON(matrix) }}
 
     if: ${{ (((github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main') || (github.event_name != 'schedule' && (inputs.profile == '' || inputs.profile == 'regression')))) && (true) }}
+  full-toolchain-source-baseline:
+    timeout-minutes: 300
+    name: Toolchain baseline ${{ matrix.compiler }}
+    needs: daily-plan
+    runs-on: ubuntu-24.04
+    # GCC 10 / Clang 13 source baseline, compiling tests too; the release gate builds
+    # the library only. Docker Hub official image: docker.io/library/ubuntu:22.04.
+    container: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - gcc10
+          - clang13
+    steps:
+      - name: Install Nightly helper runtime
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y python3 ca-certificates
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Download frozen Nightly plan
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: daily-context-${{ github.run_id }}
+          path: daily-context
+      - name: Check build/lint execution window
+        id: window
+        uses: ./.github/actions/daily-execution-window
+      - uses: ./.github/actions/toolchain-compatibility-source-baseline
+        timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}
+        id: execute
+        with:
+          matrix-compiler: ${{ matrix.compiler }}
+          matrix-abi: '1'
+          target-ref: ${{ github.sha }}
+          build-tests: 'true'
+      - name: Capture Nightly job diagnostics
+        if: always()
+        uses: ./.github/actions/daily-job-report
+        env:
+          DAILY_JOB_STATUS: ${{ job.status }}
+          DAILY_JOB_MATRIX: ${{ toJSON(matrix) }}
+
+    if: ${{ (((github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main') || (github.event_name != 'schedule' && (inputs.profile == '' || inputs.profile == 'regression')))) && (true) }}
   full-coverage-changes:
     timeout-minutes: 300
     name: Detect Changes
@@ -1533,7 +1579,7 @@ jobs:
     if: ${{ always() && (((github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main') || (github.event_name != 'schedule' && (inputs.profile == '' || inputs.profile == 'regression')))) }}
     # The needs context omits indirect dependencies. Include supplemental prerequisites
     # so their failures are visible even when the dependent test jobs are skipped.
-    needs: [daily-plan, daily_build_asan_x86, daily_build_asan_aarch64, daily_build_simd, daily_build_tsan, full-platform-build-asan-x86, full-platform-build-asan-macos-arm64, full-python-build-python-wheel-x86, full-python-build-python-wheel-aarch64, full-python-build-python-wheel-macos-arm64, full-coverage-changes, daily_test_asan_x86, daily_test_asan_aarch64, daily_test_asan_simd, daily_test_tsan, full-platform-test-asan-x86, full-platform-test-asan-macos-arm64, full-platform-test-example-x86, full-platform-test-example-aarch64, full-python-test-python-x86, full-python-test-python-aarch64, full-python-test-python-macos-arm64, full-coverage-coverage, full-compatibility-compatibility, full-lint-clang-tidy-check, daily-extra-plan, daily-extra-x86]
+    needs: [daily-plan, daily_build_asan_x86, daily_build_asan_aarch64, daily_build_simd, daily_build_tsan, full-platform-build-asan-x86, full-platform-build-asan-macos-arm64, full-python-build-python-wheel-x86, full-python-build-python-wheel-aarch64, full-python-build-python-wheel-macos-arm64, full-coverage-changes, daily_test_asan_x86, daily_test_asan_aarch64, daily_test_asan_simd, daily_test_tsan, full-platform-test-asan-x86, full-platform-test-asan-macos-arm64, full-platform-test-example-x86, full-platform-test-example-aarch64, full-python-test-python-x86, full-python-test-python-aarch64, full-python-test-python-macos-arm64, full-coverage-coverage, full-compatibility-compatibility, full-lint-clang-tidy-check, full-toolchain-source-baseline, daily-extra-plan, daily-extra-x86]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

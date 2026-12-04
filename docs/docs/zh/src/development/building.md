@@ -511,7 +511,7 @@ Linux 开发以 GCC 13 为主编译器、Clang 20 为第二编译器。分别使
 
 Ubuntu 自动依赖安装脚本要求 Ubuntu 24.04+，安装 GCC 13 和 LLVM 20（必要时使用 apt.llvm.org）；其他发行版需要自行准备对应工具链。源码编译器要求不改变预编译包的 glibc 基线或 libstdc++ ABI 选择，客户端仍可使用 C++17。
 
-开发工具链版本不等于客户端或源码构建的最低编译器版本。GCC 10.5.0 / Clang 13.0.0 的既有源码基线保持为兼容性验证目标；这里的 C++20 表示本库采用的构建模式，不代表旧编译器完整实现了所有 C++20 特性。
+开发工具链版本不等于客户端或源码构建的最低编译器版本。GCC 10.5.0 / Clang 13.0.0 的既有源码基线保持为兼容性验证目标；Nightly CI 会使用这些编译器编译库与测试代码，发布流程仅重新校验库本身。这里的 C++20 表示本库采用的构建模式，不代表旧编译器完整实现了所有 C++20 特性。
 
 启用 CUDA 时，必须单独选择已安装 CUDA toolkit 支持的 host compiler。CMake 默认将 `CMAKE_CUDA_HOST_COMPILER` 设为 CPU 编译器；如果该组合不受 toolkit 支持，请通过 `EXTRA_DEFINED="-DENABLE_CUDA=ON -DCMAKE_CUDA_HOST_COMPILER=/path/to/toolkit-supported-g++"` 显式指定。CUDA 使用 C++17 并不改变 nvcc 对 host compiler 的支持范围；CPU 检查不能替代实际 CUDA toolkit 的构建验证。
 

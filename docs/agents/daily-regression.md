@@ -148,6 +148,10 @@ four-number Catch/C++ logical-case inventory; they do not inflate that inventory
 * Linux MKL and macOS repeat daily core validation. Main extended functional
   coverage uses the original OpenBLAS x86 and ARM build lanes. All repeated test
   executions are charged separately.
+* The source-compiler baseline job (`full-toolchain-source-baseline`) compiles
+  the library and its unit/functional test sources with GCC 10 and Clang 13 in
+  an `ubuntu:22.04` container without running them; the release gate builds the
+  library only. Failures are reported through Nightly Summary dependencies.
 
 Capability exclusions are determined from the matching build's `CMakeCache.txt`
 beside the `tests/` binary directory and explicit execution-host capabilities
