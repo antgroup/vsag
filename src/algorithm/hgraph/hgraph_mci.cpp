@@ -2193,7 +2193,18 @@ HGraph::force_remove_with_mci(const std::vector<int64_t>& ids) {
 void
 HGraph::StorageState::FlushPendingMCISingleAdds(const HGraph& index) {
     if (mci_pending_changes_ == MCIPendingChanges::HAS_SINGLE_ADD) {
-        index.mci_cliques_->Flush(index.total_count_.load());
+        const auto total = index.total_count_.load();
+        const auto interval = index.mci_parameters_.clique_retirement_interval;
+        if (interval != 0) {
+            const auto target =
+                index.mci_parameters_.IncrementalDegreeTarget(index.GetNumElements(), true);
+            if (interval == 1) {
+                index.mci_cliques_->RetireRedundantCliquesIncremental(total, target);
+            } else {
+                index.mci_cliques_->RetireRedundantCliques(total, target);
+            }
+        }
+        index.mci_cliques_->Flush(total);
         mci_pending_changes_ = MCIPendingChanges::NONE;
         index.mark_memory_usage_dirty();
     }
@@ -2220,15 +2231,26 @@ HGraph::StorageState::RecordMCIMutation(HGraph& index, uint64_t changed_count, b
     count += std::min(changed_count, interval - count);
     if (single_add) {
         mci_pending_changes_ = MCIPendingChanges::HAS_SINGLE_ADD;
-        return;
-    }
-    if (count < interval) {
+        const auto checkpoint = index.mci_parameters_.clique_retirement_interval;
+        if (checkpoint == 0 or index.total_count_.load() % checkpoint != 0) {
+            return;
+        }
+    } else if (count < interval) {
         return;
     }
     try {
         // The caller already serializes mutations. Storage replacement pins out query views.
-        index.mci_cliques_->Flush(index.total_count_.load());
-        mci_pending_changes_ = MCIPendingChanges::NONE;
+        if (single_add and index.mci_parameters_.clique_retirement_interval == 1) {
+            // Keep the stream pending so Serialize and SetImmutable materialize its live CSR.
+            index.mci_cliques_->RetireRedundantCliquesIncremental(
+                index.total_count_.load(),
+                index.mci_parameters_.IncrementalDegreeTarget(index.GetNumElements(), true));
+        } else if (single_add) {
+            FlushPendingMCISingleAdds(index);
+        } else {
+            index.mci_cliques_->Flush(index.total_count_.load());
+            mci_pending_changes_ = MCIPendingChanges::NONE;
+        }
     } catch (const std::bad_alloc&) {
         // Automatic compaction is optional maintenance: preserve a completed Add/Remove and
         // its valid delta if replacement allocation fails. Flush publishes only after allocation.
