@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -606,6 +607,17 @@ TEST_CASE("vsag_c_api sparse vectors", "[vsag_c_api][ut]") {
     ResultPtr guard(result);
     REQUIRE(vsag_search_result_count(result) >= 1);
     REQUIRE(vsag_search_result_ids(result)[0] == 10);
+
+    // A populated SINDI index would build an empty candidate heap for k == 0 and then pop from
+    // it, so zero k must be rejected before dispatch instead of reaching the term data cells.
+    result = nullptr;
+    auto* error = vsag_index_knn_search(
+        index.get(), query.get(), 0, R"({"sindi": {"n_candidate": 0}})", nullptr, &result);
+    REQUIRE(error != nullptr);
+    REQUIRE(vsag_error_code(error) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(std::string(vsag_error_message(error)).find("k must be positive") != std::string::npos);
+    vsag_error_destroy(error);
+    REQUIRE(result == nullptr);
 }
 
 TEST_CASE("vsag_c_api invalid arguments", "[vsag_c_api][ut]") {
@@ -658,7 +670,7 @@ TEST_CASE("vsag_c_api invalid arguments", "[vsag_c_api][ut]") {
     REQUIRE(code_of(vsag_dataset_create(nullptr)) == VSAG_INVALID_ARGUMENT);
     REQUIRE_OK(vsag_dataset_create(&raw));
     DatasetPtr empty(raw);
-    REQUIRE(code_of(vsag_index_build(index.get(), empty.get())) == VSAG_INVALID_ARGUMENT);
+    REQUIRE_OK(vsag_index_build(index.get(), empty.get()));
     REQUIRE_OK(vsag_dataset_set_num_elements(raw, 2));
     REQUIRE(code_of(vsag_index_build(index.get(), empty.get())) == VSAG_INVALID_ARGUMENT);
     REQUIRE_OK(vsag_dataset_set_float32_vectors(raw, data.datas.data()));
@@ -674,6 +686,102 @@ TEST_CASE("vsag_c_api invalid arguments", "[vsag_c_api][ut]") {
     REQUIRE(code_of(vsag_dataset_set_int8_vectors(nullptr, nullptr)) == VSAG_INVALID_ARGUMENT);
     REQUIRE(code_of(vsag_dataset_set_sparse_vectors(nullptr, nullptr, nullptr, nullptr)) ==
             VSAG_INVALID_ARGUMENT);
+}
+
+TEST_CASE("vsag_c_api rejects bad query data before backend dispatch", "[vsag_c_api][ut]") {
+    auto index = make_index("brute_force", R"({"dtype":"float32","metric_type":"l2","dim":128})");
+    std::vector<float> vector(dim, 0.0F);
+    auto query = make_dense(vector.data(), 1);
+    vsag_search_result_t* result = nullptr;
+
+    // A negative k must be rejected by the ABI itself: the Python guard cannot protect
+    // direct C callers, and sparse backends scale k before the result size is clamped.
+    for (int64_t k : {int64_t{-1}, std::numeric_limits<int64_t>::min()}) {
+        auto* error =
+            vsag_index_knn_search(index.get(), query.get(), k, search_parameters, nullptr, &result);
+        REQUIRE(error != nullptr);
+        REQUIRE(vsag_error_code(error) == VSAG_INVALID_ARGUMENT);
+        REQUIRE(std::string(vsag_error_message(error)).find("k must not be negative") !=
+                std::string::npos);
+        vsag_error_destroy(error);
+        REQUIRE(result == nullptr);
+    }
+
+    // The k check runs before dataset validation, so it also covers a query that would
+    // otherwise be rejected (or, for sparse backends, dereferenced) later.
+    vsag_dataset_t* raw = nullptr;
+    REQUIRE_OK(vsag_dataset_create(&raw));
+    DatasetPtr storage_less(raw);
+    REQUIRE_OK(vsag_dataset_set_num_elements(raw, 1));
+    auto* error = vsag_index_knn_search(index.get(), raw, -1, search_parameters, nullptr, &result);
+    REQUIRE(error != nullptr);
+    REQUIRE(std::string(vsag_error_message(error)).find("k must not be negative") !=
+            std::string::npos);
+    vsag_error_destroy(error);
+
+    // A populated dataset must carry storage: backends dereference the arrays directly, so
+    // an absent pointer is an argument error instead of a crash.
+    REQUIRE_OK(vsag_dataset_set_dim(raw, 0));
+    error = vsag_index_knn_search(index.get(), raw, 1, search_parameters, nullptr, &result);
+    REQUIRE(error != nullptr);
+    REQUIRE(vsag_error_code(error) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(std::string(vsag_error_message(error)) == "dataset has no vectors");
+    vsag_error_destroy(error);
+
+    // The empty-dataset early return still validates the dimension it carries.
+    auto empty = make_dense(nullptr, 0);
+    REQUIRE_OK(vsag_dataset_set_dim(empty.get(), -1));
+    REQUIRE(code_of(vsag_index_build(index.get(), empty.get())) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(code_of(vsag_index_knn_search(
+                index.get(), empty.get(), 1, search_parameters, nullptr, &result)) ==
+            VSAG_INVALID_ARGUMENT);
+}
+
+TEST_CASE("vsag_c_api keeps zero k and zero dimension on empty indexes only", "[vsag_c_api][ut]") {
+    // An empty index still short-circuits before the backend runs, so the tolerated degenerate
+    // arguments (k == 0, dim == 0) keep working there.
+    auto index = make_index("brute_force", R"({"dtype":"float32","metric_type":"l2","dim":128})");
+    vsag_search_result_t* result = nullptr;
+    std::vector<float> vector(dim, 0.0F);
+    // The query still carries a real buffer; only its declared dimension is zero.
+    auto empty_query = make_dense(vector.data(), 1);
+    REQUIRE_OK(vsag_dataset_set_dim(empty_query.get(), 0));
+    REQUIRE_OK(vsag_index_knn_search(
+        index.get(), empty_query.get(), 0, search_parameters, nullptr, &result));
+    REQUIRE(result != nullptr);
+    REQUIRE(vsag_search_result_count(result) == 0);
+    vsag_search_result_destroy(result);
+
+    // Populated indexes must reject both: zero k would make SINDI pop from an empty heap, and a
+    // zero-dimensional dense buffer would be read as `dim` floats during query preprocessing.
+    TestData data;
+    auto populated = data.BuildIndex();
+    auto query = make_dense(data.Row(0), 1);
+    auto* error =
+        vsag_index_knn_search(populated.get(), query.get(), 0, search_parameters, nullptr, &result);
+    REQUIRE(error != nullptr);
+    REQUIRE(vsag_error_code(error) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(std::string(vsag_error_message(error)).find("k must be positive") != std::string::npos);
+    vsag_error_destroy(error);
+    REQUIRE(result == nullptr);
+
+    REQUIRE_OK(vsag_dataset_set_dim(query.get(), 0));
+    error =
+        vsag_index_knn_search(populated.get(), query.get(), 1, search_parameters, nullptr, &result);
+    REQUIRE(error != nullptr);
+    REQUIRE(vsag_error_code(error) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(std::string(vsag_error_message(error))
+                .find("knn_search dim must be positive for a non-empty index") !=
+            std::string::npos);
+    vsag_error_destroy(error);
+    REQUIRE(result == nullptr);
+
+    error = vsag_index_range_search(
+        populated.get(), query.get(), 1.0F, -1, search_parameters, nullptr, &result);
+    REQUIRE(error != nullptr);
+    REQUIRE(vsag_error_code(error) == VSAG_INVALID_ARGUMENT);
+    vsag_error_destroy(error);
+    REQUIRE(result == nullptr);
 }
 
 TEST_CASE("vsag_c_api callback filter", "[vsag_c_api][ut]") {
@@ -1288,4 +1396,138 @@ TEST_CASE("vsag_c_api edge paths, error propagation, and callbacks", "[vsag_c_ap
         REQUIRE_OK(vsag_set_logger(nullptr, nullptr));
         vsag::Options::Instance().logger()->Critical("c_api critical fallback");
     }
+}
+
+TEST_CASE("vsag_c_api failed ID lists preserve native results", "[vsag_c_api][ut]") {
+    auto index = make_index("brute_force", R"({"dtype":"float32","metric_type":"l2","dim":128})");
+    std::vector<float> vectors(3 * dim, 0.0F);
+    std::vector<int64_t> ids{10, 20, 20};
+    auto base = make_dense(vectors.data(), 3, ids.data());
+    vsag_id_list_t* failed = nullptr;
+    REQUIRE_OK(vsag_index_build_with_failed_ids(index.get(), base.get(), &failed));
+    REQUIRE(failed != nullptr);
+    REQUIRE(vsag_id_list_count(failed) == 1);
+    REQUIRE(vsag_id_list_data(failed)[0] == 20);
+    // Ownership is independent of the caller buffers and dataset handle.
+    ids[2] = 99;
+    base.reset();
+    REQUIRE(vsag_id_list_data(failed)[0] == 20);
+    vsag_id_list_destroy(failed);
+
+    ids = {20, 30, 30};
+    base = make_dense(vectors.data(), 3, ids.data());
+    REQUIRE_OK(vsag_index_add_with_failed_ids(index.get(), base.get(), &failed));
+    REQUIRE(vsag_id_list_count(failed) == 2);
+    std::vector<int64_t> actual(vsag_id_list_data(failed), vsag_id_list_data(failed) + 2);
+    std::sort(actual.begin(), actual.end());
+    REQUIRE(actual == std::vector<int64_t>{20, 30});
+    vsag_id_list_destroy(failed);
+
+    auto empty = make_dense(nullptr, 0);
+    REQUIRE_OK(vsag_index_build_with_failed_ids(index.get(), empty.get(), &failed));
+    REQUIRE(vsag_id_list_count(failed) == 0);
+    REQUIRE(vsag_id_list_data(failed) == nullptr);
+    vsag_id_list_destroy(failed);
+    REQUIRE_OK(vsag_index_add_with_failed_ids(index.get(), empty.get(), &failed));
+    REQUIRE(vsag_id_list_count(failed) == 0);
+    vsag_id_list_destroy(failed);
+    REQUIRE_OK(vsag_index_build(index.get(), empty.get()));
+    uint64_t failed_count = 999;
+    REQUIRE_OK(vsag_index_add(index.get(), empty.get(), &failed_count));
+    REQUIRE(failed_count == 0);
+
+    failed = reinterpret_cast<vsag_id_list_t*>(1);
+    REQUIRE(code_of(vsag_index_build_with_failed_ids(nullptr, base.get(), &failed)) ==
+            VSAG_INVALID_ARGUMENT);
+    REQUIRE(failed == nullptr);
+    REQUIRE(code_of(vsag_index_add_with_failed_ids(index.get(), nullptr, &failed)) ==
+            VSAG_INVALID_ARGUMENT);
+    REQUIRE(failed == nullptr);
+    REQUIRE(code_of(vsag_index_add_with_failed_ids(index.get(), base.get(), nullptr)) ==
+            VSAG_INVALID_ARGUMENT);
+    REQUIRE(vsag_id_list_count(nullptr) == 0);
+    REQUIRE(vsag_id_list_data(nullptr) == nullptr);
+    vsag_id_list_destroy(nullptr);
+}
+
+TEST_CASE("vsag_c_api empty operations follow the native early return", "[vsag_c_api][ut]") {
+    auto index = make_index();
+    auto empty = make_dense(nullptr, 0);
+    REQUIRE_OK(vsag_index_build(index.get(), empty.get()));
+    REQUIRE_OK(vsag_index_add(index.get(), empty.get(), nullptr));
+    std::vector<float> vector(dim, 0.0F);
+    auto query = make_dense(vector.data(), 1);
+    vsag_search_result_t* result = nullptr;
+    REQUIRE_OK(
+        vsag_index_knn_search(index.get(), query.get(), 0, search_parameters, nullptr, &result));
+    ResultPtr owned(result);
+    REQUIRE(vsag_search_result_count(result) == 0);
+    REQUIRE_OK(vsag_dataset_set_dim(query.get(), 0));
+    vsag_search_result_destroy(owned.release());
+    REQUIRE_OK(
+        vsag_index_knn_search(index.get(), query.get(), 0, search_parameters, nullptr, &result));
+    owned.reset(result);
+    REQUIRE(vsag_search_result_count(result) == 0);
+    vsag_search_result_destroy(owned.release());
+    REQUIRE_OK(vsag_index_range_search(
+        index.get(), query.get(), -1.0F, -1, search_parameters, nullptr, &result));
+    owned.reset(result);
+    REQUIRE(vsag_search_result_count(result) == 0);
+}
+
+TEST_CASE("vsag_c_api file failures have distinct I/O messages", "[vsag_c_api][ut]") {
+    TestData data;
+    auto index = data.BuildIndex();
+    auto* error = vsag_index_serialize_file(index.get(), "/nonexistent_dir/index.bin");
+    REQUIRE(error != nullptr);
+    REQUIRE(std::string(vsag_error_message(error)).find("file I/O: ") == 0);
+    vsag_error_destroy(error);
+#if defined(__linux__)
+    error = vsag_index_serialize_file(index.get(), "/dev/full");
+    REQUIRE(error != nullptr);
+    REQUIRE(vsag_error_code(error) == VSAG_INTERNAL_ERROR);
+    REQUIRE(std::string(vsag_error_message(error)).find("file I/O: ") == 0);
+    vsag_error_destroy(error);
+#endif
+}
+
+TEST_CASE("vsag_c_api flat search checks pointer arithmetic before reads", "[vsag_c_api][ut]") {
+    auto index = make_index();
+    float query = 0.0F;
+    int64_t id = -99;
+    float distance = -99.0F;
+    int64_t count = -99;
+    REQUIRE(code_of(vsag_index_knn_search_float32(index.get(),
+                                                  &query,
+                                                  std::numeric_limits<uint64_t>::max(),
+                                                  dim,
+                                                  1,
+                                                  search_parameters,
+                                                  nullptr,
+                                                  &id,
+                                                  &distance,
+                                                  &count)) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(code_of(vsag_index_knn_search_float32(index.get(),
+                                                  &query,
+                                                  1,
+                                                  std::numeric_limits<uint64_t>::max(),
+                                                  1,
+                                                  search_parameters,
+                                                  nullptr,
+                                                  &id,
+                                                  &distance,
+                                                  &count)) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(code_of(vsag_index_knn_search_float32(index.get(),
+                                                  &query,
+                                                  1,
+                                                  dim,
+                                                  std::numeric_limits<int64_t>::max(),
+                                                  search_parameters,
+                                                  nullptr,
+                                                  &id,
+                                                  &distance,
+                                                  &count)) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(id == -99);
+    REQUIRE(distance == -99.0F);
+    REQUIRE(count == -99);
 }
