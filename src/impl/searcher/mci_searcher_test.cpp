@@ -390,12 +390,31 @@ TEST_CASE("MCISearcher traverses base extras delta and tombstones before and aft
     InnerSearchParam search;
     search.ef = 8;
     search.topk = 5;
-    search.is_inner_id_allowed = params.deleted_ids_filter;
-    const float query = 1.0F;
-    auto result = MCISearcher(common).Search(cliques, flatten, &query, search, params, nullptr);
+    // The same seed and node 4 recur across physical spans. The callback must see each
+    // candidate once, in traversal order, including label 3 before the deletion filter runs.
+    class RecordingFilter : public Filter {
+    public:
+        mutable std::vector<InnerIdType> checked;
+        bool
+        CheckValid(int64_t id) const override {
+            checked.push_back(static_cast<InnerIdType>(id));
+            return true;
+        }
+    };
+    auto predicate = std::make_shared<RecordingFilter>();
+    search.is_inner_id_allowed = predicate;
+    params.revalidate_predicate = true;
+    const float query = 0.25F;
+    SearchStatistics stats;
+    QueryContext ctx{.alloc = allocator.get(), .stats = &stats};
+    auto result = MCISearcher(common).Search(cliques, flatten, &query, search, params, &ctx);
     REQUIRE(used_raw == use_raw);
     REQUIRE(used_bitmap == bitmap);
     REQUIRE(result->Size() == (pending_delete ? 3 : 4));
+    REQUIRE(stats.dist_cmp.load() == result->Size());
+    REQUIRE(stats.hops.load() == 2);
+    const std::vector<InnerIdType> visited{0, 4, 2, 3};
+    REQUIRE(predicate->checked == visited);
     std::vector<InnerIdType> found;
     while (not result->Empty()) {
         const auto id = result->Top().second;
@@ -403,8 +422,7 @@ TEST_CASE("MCISearcher traverses base extras delta and tombstones before and aft
         found.push_back(id);
         result->Pop();
     }
-    std::sort(found.begin(), found.end());
     const std::vector<InnerIdType> expected =
-        pending_delete ? std::vector<InnerIdType>{0, 2, 4} : std::vector<InnerIdType>{0, 2, 3, 4};
+        pending_delete ? std::vector<InnerIdType>{4, 2, 0} : std::vector<InnerIdType>{4, 3, 2, 0};
     REQUIRE(found == expected);
 }

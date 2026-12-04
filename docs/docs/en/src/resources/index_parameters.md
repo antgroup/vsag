@@ -49,7 +49,8 @@ The optional `mci_knng_source` build parameter enables the MCI companion and sel
 MCI maintenance uses `mci_incremental_degree_min`, `mci_incremental_degree_n_divisor`,
 `mci_incremental_degree_mcs_divisor`, `mci_delete_clique_size_threshold`, and
 `mci_delete_node_mct_threshold`. Set `mci_clique_retirement_interval` to a positive number of rows
-to periodically retire redundant whole cliques during single-row Add. Physical removal of a
+to retire redundant whole cliques. A value of `1` maintains per-point coverage counts and retires
+cliques after every single-row Add. Larger intervals run periodic full passes. Physical removal of a
 vector requires `support_force_remove: true`. See the
 [maintenance guide](../advanced/hgraph_mci_companion.md) for defaults and restrictions.
 

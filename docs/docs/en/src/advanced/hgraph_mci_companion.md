@@ -425,17 +425,27 @@ neighbors. Each point that had a large clique keeps at least one. A point withou
 keeps all its existing clique memberships. A clique can retire only if every member satisfies
 its rule after removal.
 
-Retiring a whole clique updates both compressed sparse row (CSR) maps, from clique to member
-and from point to clique. Each surviving clique keeps its full membership and the local
-maximality established at construction. Queries can reach fewer different neighbors, so measure
-recall and throughput at the intended filter selectivity. Each checkpoint scans the companion.
-A longer interval trades less frequent scans for more accumulated memberships between checks.
+Set the interval to `1` to retire eligible cliques before each single-row `Add()` returns.
+MCI keeps a count of live large cliques for each point. With a fixed degree target, it updates
+the counts of affected members and checks new or affected cliques in creation order. If
+`L(v)` is this count, a small clique can retire when every member has `L(v) >= 1`. A large
+clique requires `L(v) >= 2` for every member because retiring it removes one qualifying
+membership. Only increases from 0 to 1 or 1 to 2 can make an unchanged old clique newly
+eligible. MCI finds these old cliques through the affected points' reverse memberships.
+A retired clique immediately disappears from both lookup directions. Surviving cliques keep all their
+members and the local maximality established at construction.
 
-The interval applies to single-row `Add()`. Both `Serialize()` and `SetImmutable()` run a final
-checkpoint when single-row additions are pending. To resume from a snapshot, create a fresh
-HGraph with the same parameters, call `Deserialize()`, then add the next row. The
-[C++ example](https://github.com/antgroup/vsag/blob/1.0/examples/cpp/325_feature_hgraph_mci_clique_retirement.cpp) ingests 152
-one-hot vectors, serializes between periodic checkpoints, restores the index, and finds the next
+The counts are rebuilt on the first retirement pass after loading a snapshot and when a change
+invalidates them, such as a new degree target. MCI reclaims retired clique storage in batches. If allocation fails during automatic maintenance,
+the Add stays committed and a later maintenance pass retries the remaining work.
+`Serialize()` and `SetImmutable()` compact pending single-row changes into both CSR maps.
+Intervals greater than one use a full retirement pass at each checkpoint and before finalizing
+pending single-row additions. Measure query recall and throughput with the intended filter
+selectivity, including during ingestion if queries run concurrently.
+
+To resume, create an HGraph with the same parameters, call `Deserialize()`, then add the next row.
+The [C++ example](https://github.com/antgroup/vsag/blob/1.0/examples/cpp/325_feature_hgraph_mci_clique_retirement.cpp)
+retires after each addition, saves 152 one-hot vectors, restores the index, and finds the next
 inserted vector with a filtered MCI query. Run these commands from the repository root.
 
 ```sh

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <tuple>
 #include <utility>
 
 #include "common.h"
@@ -110,7 +111,10 @@ CliqueDataCell::CliqueDataCell(Allocator* allocator)
       delta_clique_extra_(allocator),
       delta_node_to_cids_(allocator),
       inactive_nodes_(allocator),
-      retired_cliques_(allocator) {
+      retired_cliques_(allocator),
+      live_large_memberships_(allocator),
+      clique_growth_(allocator),
+      retirement_empty_cliques_(allocator) {
     p_maxc_.push_back(0);
     p_node_to_cid_.push_back(0);
     refresh_memory_usage_unlocked();
@@ -119,6 +123,9 @@ CliqueDataCell::CliqueDataCell(Allocator* allocator)
 void
 CliqueDataCell::Clear(uint64_t total) {
     CapacityMutation mutation(*this);
+    retirement_degree_.reset();
+    preserve_entrance_order_ = false;
+    clique_growth_.clear();
     needs_compaction_ = true;
     p_maxc_.clear();
     maxcs_.clear();
@@ -144,6 +151,9 @@ CliqueDataCell::Assign(Vector<InnerIdType>&& p_maxc,
                        Vector<InnerIdType>&& node_to_cids,
                        uint64_t total) {
     CapacityMutation mutation(*this);
+    retirement_degree_.reset();
+    preserve_entrance_order_ = false;
+    clique_growth_.clear();
     needs_compaction_ = true;
     p_maxc_ = std::move(p_maxc);
     maxcs_ = std::move(maxcs);
@@ -196,6 +206,142 @@ CliqueDataCell::RetireRedundantCliques(uint64_t total, uint64_t degree_target) {
         select_redundant_cliques_unlocked(total, degree_target, retained_clique_ids);
     if (retired != 0) {
         compact_unlocked(total, nullptr, &retained_clique_ids);
+    }
+    return retired;
+}
+
+void
+CliqueDataCell::retirement_candidates_unlocked(uint64_t total,
+                                               uint64_t degree_target,
+                                               bool rebuild,
+                                               Vector<InnerIdType>& candidates,
+                                               Vector<InnerIdType>& members) {
+    const auto count = total_logical_clique_count_unlocked();
+    if (rebuild) {
+        live_large_memberships_.assign(total, 0);
+        retirement_empty_cliques_.clear();
+        retirement_has_large_ = false;
+    } else {
+        live_large_memberships_.resize(total, 0);
+    }
+
+    auto gain = [&](InnerIdType id) {
+        // An old small clique can lose its blocker at 0 -> 1; an old large one at 1 -> 2.
+        // Higher counts cannot unblock a previously required clique.
+        if (live_large_memberships_[id]++ < 2 and not rebuild) {
+            collect_node_clique_ids_unlocked(id, candidates);
+        }
+    };
+    if (not rebuild) {
+        std::sort(clique_growth_.begin(), clique_growth_.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.cid, a.previous_size) < std::tie(b.cid, b.previous_size);
+        });
+        for (uint64_t i = 0; i < clique_growth_.size();) {
+            const auto first = i;
+            const auto cid = clique_growth_[i].cid;
+            while (i < clique_growth_.size() and clique_growth_[i].cid == cid) {
+                ++i;
+            }
+            candidates.push_back(cid);
+            if (clique_growth_[first].previous_size > degree_target) {
+                // The old members already contributed. Only new members gained a certificate.
+                for (auto j = first; j < i; ++j) {
+                    gain(clique_growth_[j].node);
+                }
+            } else if (clique_growth_[i - 1].previous_size >= degree_target) {
+                // This row crossed the threshold once. Count its final live row exactly once.
+                retirement_has_large_ = true;
+                for_each_live_member_unlocked(cid, [&](InnerIdType id, bool) { gain(id); });
+            }
+        }
+    }
+    for (auto cid = rebuild ? uint64_t{0} : retirement_known_cliques_; cid < count; ++cid) {
+        if (is_clique_retired_unlocked(cid)) {
+            continue;
+        }
+        members.clear();
+        get_clique_members_unlocked(cid, members);
+        if (members.empty()) {
+            // The full rule leaves empty rows alone until there is at least one large clique.
+            retirement_empty_cliques_.push_back(cid);
+            continue;
+        }
+        candidates.push_back(cid);
+        if (members.size() > degree_target) {
+            retirement_has_large_ = true;
+            for (auto id : members) {
+                gain(id);
+            }
+        }
+    }
+    if (retirement_has_large_) {
+        candidates.insert(
+            candidates.end(), retirement_empty_cliques_.begin(), retirement_empty_cliques_.end());
+        retirement_empty_cliques_.clear();
+    }
+}
+
+uint64_t
+CliqueDataCell::RetireRedundantCliquesIncremental(uint64_t total, uint64_t degree_target) {
+    CapacityMutation mutation(*this);
+    CHECK_ARGUMENT(delta_node_to_cids_.size() == total, "cannot retire from an incomplete MCI");
+    preserve_entrance_order_ = true;
+    if (degree_target >= total) {
+        retirement_degree_.reset();
+        clique_growth_.clear();
+        return 0;
+    }
+    const bool rebuild = retirement_degree_ != degree_target;
+    // Preparing the plan may allocate after updating transient counts. On failure, no logical
+    // retirement has been published. The next call reconstructs counts from the live graph.
+    retirement_degree_.reset();
+    Vector<InnerIdType> candidates(allocator_);
+    Vector<InnerIdType> members(allocator_);
+    retirement_candidates_unlocked(total, degree_target, rebuild, candidates, members);
+    uint64_t retired = 0;
+    if (retirement_has_large_) {
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+        for (auto cid : candidates) {
+            members.clear();
+            get_clique_members_unlocked(cid, members);
+            const bool large = members.size() > degree_target;
+            if (std::any_of(members.begin(), members.end(), [&](InnerIdType id) {
+                    return live_large_memberships_[id] <= (large ? 1U : 0U);
+                })) {
+                continue;
+            }
+            // Removing a certificate can only protect more old cliques. It never causes a
+            // previously blocked, unscheduled clique to become removable.
+            if (large) {
+                for (auto id : members) {
+                    --live_large_memberships_[id];
+                }
+            }
+            candidates[retired++] = cid;
+        }
+    }
+    for (uint64_t i = 0; i < retired; ++i) {
+        retired_cliques_[candidates[i]] = 1;
+    }
+    active_clique_count_ -= retired;
+    retired_clique_count_ += retired;
+    needs_compaction_ |= retired != 0;
+    retirement_degree_ = degree_target;
+    retirement_known_cliques_ = total_logical_clique_count_unlocked();
+    clique_growth_.clear();
+    // A failed optional reclamation leaves the completed logical retirement published.
+    if (retired_clique_count_ >= 4096 and retired_clique_count_ >= active_clique_count_) {
+        try {
+            compact_unlocked(total, nullptr);
+        } catch (const std::bad_alloc&) {
+            logger::warn("MCI retired clique compaction deferred: allocation failed");
+        } catch (const VsagException& e) {
+            if (e.error_.type != ErrorType::NO_ENOUGH_MEMORY) {
+                throw;
+            }
+            logger::warn("MCI retired clique compaction deferred: allocation failed");
+        }
     }
     return retired;
 }
@@ -280,6 +426,18 @@ void
 CliqueDataCell::compact_unlocked(uint64_t total,
                                  const Vector<InnerIdType>* old_to_new,
                                  const Vector<InnerIdType>* retained_clique_ids) {
+    // An ordinary flush can retain the fixed-point counts if all original mutations have
+    // already been incorporated. The only change is a dense renumbering of surviving CIDs.
+    const bool keep_counts = retirement_degree_.has_value() and old_to_new == nullptr and
+                             retained_clique_ids == nullptr and clique_growth_.empty() and
+                             retirement_known_cliques_ == total_logical_clique_count_unlocked();
+    constexpr auto removed = std::numeric_limits<InnerIdType>::max();
+    Vector<InnerIdType> clique_remap(allocator_);
+    const bool remap_entrances =
+        preserve_entrance_order_ and old_to_new == nullptr and retained_clique_ids == nullptr;
+    if (remap_entrances) {
+        clique_remap.assign(total_logical_clique_count_unlocked(), removed);
+    }
     Vector<uint8_t> new_inactive(allocator_);
     uint64_t inactive_count = 0;
     if (old_to_new != nullptr) {
@@ -325,6 +483,9 @@ CliqueDataCell::compact_unlocked(uint64_t total,
         if (row.empty()) {
             continue;
         }
+        if (remap_entrances) {
+            clique_remap[cid] = static_cast<InnerIdType>(offsets.size() - 1);
+        }
         CHECK_ARGUMENT(members.size() + row.size() <= std::numeric_limits<InnerIdType>::max(),
                        "MCI CSR memberships exceed offset capacity");
         members.insert(members.end(), row.begin(), row.end());
@@ -338,7 +499,8 @@ CliqueDataCell::compact_unlocked(uint64_t total,
     }
     Vector<InnerIdType> inverse(allocator_);
     const auto count = offsets.size() - 1;
-    if (retained_clique_ids != nullptr) {
+    if (retained_clique_ids != nullptr or remap_entrances) {
+        const auto& mapping = retained_clique_ids != nullptr ? *retained_clique_ids : clique_remap;
         // A Build may assign a per-node activation order. Filter and remap the original
         // base and delta reverse rows in that order when retiring whole cliques.
         inverse.reserve(members.size());
@@ -346,8 +508,8 @@ CliqueDataCell::compact_unlocked(uint64_t total,
             row.clear();
             collect_node_clique_ids_unlocked(static_cast<InnerIdType>(id), row);
             for (auto cid : row) {
-                const auto mapped = (*retained_clique_ids)[cid];
-                if (mapped != std::numeric_limits<InnerIdType>::max()) {
+                const auto mapped = mapping[cid];
+                if (mapped != removed) {
                     inverse.push_back(mapped);
                 }
             }
@@ -388,6 +550,12 @@ CliqueDataCell::compact_unlocked(uint64_t total,
     }
     // Plain Flush keeps the inactive mask; physical compaction remaps surviving tombstones.
     needs_compaction_ = false;
+    retirement_empty_cliques_.clear();
+    clique_growth_.clear();
+    retirement_known_cliques_ = count;
+    if (not keep_counts) {
+        retirement_degree_.reset();
+    }
 }
 
 void
@@ -536,16 +704,24 @@ CliqueDataCell::AppendNodeToClique(InnerIdType node_id,
     if (std::find(node_cliques.begin(), node_cliques.end(), clique_id) != node_cliques.end()) {
         return false;
     }
-    // Mark before the first write, including writes that may fail partway through allocation.
-    needs_compaction_ = true;
-    if (clique_id < total_clique_count_) {
-        auto& members = delta_clique_extra_[clique_id];
-        append_membership(members, node_id, delta_row_bytes_);
-    } else {
-        auto& members = delta_cliques_[clique_id - total_clique_count_];
-        append_membership(members, node_id, delta_row_bytes_);
+    auto& members = clique_id < total_clique_count_
+                        ? delta_clique_extra_[clique_id]
+                        : delta_cliques_[clique_id - total_clique_count_];
+    const auto previous_entrances = node_cliques.size();
+    append_membership(members, node_id, delta_row_bytes_);
+    try {
+        append_membership(node_cliques, clique_id, delta_row_bytes_);
+        if (retirement_degree_ and clique_id < retirement_known_cliques_) {
+            clique_growth_.push_back({clique_id, node_id, member_count});
+        }
+    } catch (...) {
+        if (node_cliques.size() != previous_entrances) {
+            node_cliques.pop_back();
+        }
+        members.pop_back();
+        throw;
     }
-    append_membership(node_cliques, clique_id, delta_row_bytes_);
+    needs_compaction_ = true;
     return true;
 }
 
@@ -571,17 +747,26 @@ CliqueDataCell::AppendNewClique(const Vector<InnerIdType>& members, uint64_t tot
                       members.size());
         return;
     }
-    // Row growth marks itself dirty; discarded input must not dirty an unchanged CSR.
-    // Mark before the first append, including writes that may fail partway through allocation.
-    needs_compaction_ = true;
     delta_cliques_.push_back(std::move(normalized));
     delta_row_bytes_ += capacity_bytes(delta_cliques_.back());
-    retired_cliques_.push_back(0);
-    ++active_clique_count_;
-    for (auto node_id : delta_cliques_.back()) {
-        // Members are unique and this freshly allocated clique ID cannot occur in old rows.
-        append_membership(delta_node_to_cids_[node_id], new_clique_id, delta_row_bytes_);
+    // Publish the complete relation, or roll back appended row sizes (capacity remains charged).
+    uint64_t inserted = 0;
+    try {
+        for (auto node_id : delta_cliques_.back()) {
+            append_membership(delta_node_to_cids_[node_id], new_clique_id, delta_row_bytes_);
+            ++inserted;
+        }
+        retired_cliques_.push_back(0);
+    } catch (...) {
+        for (uint64_t i = 0; i < inserted; ++i) {
+            delta_node_to_cids_[delta_cliques_.back()[i]].pop_back();
+        }
+        delta_row_bytes_ -= capacity_bytes(delta_cliques_.back());
+        delta_cliques_.pop_back();
+        throw;
     }
+    ++active_clique_count_;
+    needs_compaction_ = true;
 }
 
 MCIDeleteSnapshot
@@ -655,6 +840,8 @@ CliqueDataCell::CommitDelete(const Vector<InnerIdType>& node_ids,
                              const Vector<InnerIdType>& retired_clique_ids,
                              uint64_t total) {
     CapacityMutation mutation(*this);
+    retirement_degree_.reset();
+    clique_growth_.clear();
     ensure_delta_node_rows_unlocked(total);
     for (auto node_id : node_ids) {
         if (node_id < inactive_nodes_.size() and inactive_nodes_[node_id] == 0) {
@@ -696,6 +883,9 @@ CliqueDataCell::Deserialize(StreamReader& reader,
         format_version == 1 or format_version == 2,
         "unsupported clique datacell format version");
     CapacityMutation mutation(*this);
+    retirement_degree_.reset();
+    clique_growth_.clear();
+    preserve_entrance_order_ = false;
     available_total_.store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
     // Keep failed/partial loads dirty; derive clean state only after validation succeeds.
     needs_compaction_ = true;
@@ -735,6 +925,7 @@ CliqueDataCell::Deserialize(StreamReader& reader,
             ++retired_clique_count_;
         }
     }
+    preserve_entrance_order_ = retired_clique_count_ != 0;
     validate(total);
     const auto has_members = [](const auto& rows) {
         return std::any_of(
@@ -761,7 +952,9 @@ CliqueDataCell::refresh_memory_usage_unlocked() noexcept {
                           capacity_bytes(node_to_cids_) + capacity_bytes(delta_cliques_) +
                           capacity_bytes(delta_clique_extra_) +
                           capacity_bytes(delta_node_to_cids_) + capacity_bytes(inactive_nodes_) +
-                          capacity_bytes(retired_cliques_) + delta_row_bytes_;
+                          capacity_bytes(retired_cliques_) +
+                          capacity_bytes(live_large_memberships_) + capacity_bytes(clique_growth_) +
+                          capacity_bytes(retirement_empty_cliques_) + delta_row_bytes_;
 }
 
 uint64_t

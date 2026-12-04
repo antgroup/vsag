@@ -48,7 +48,8 @@ HGraph 的构建参数使用通用的 `index_param` 键（参见 `examples/cpp/1
 MCI 维护参数包括 `mci_incremental_degree_min`、`mci_incremental_degree_n_divisor`、
 `mci_incremental_degree_mcs_divisor`、`mci_delete_clique_size_threshold` 和
 `mci_delete_node_mct_threshold`。将 `mci_clique_retirement_interval` 设为正整数，可在逐条 Add 时按物理行数间隔
-淘汰冗余整团。物理删除向量要求 `support_force_remove: true`。
+淘汰冗余整团。设为 `1` 会常驻每点大团计数，每次单条 Add 后局部检查；更大的间隔按期全量检查。
+物理删除向量要求 `support_force_remove: true`。
 默认值与限制详见[维护指南](../advanced/hgraph_mci_companion.md)。
 
 可选搜索参数 `use_hybrid_traversal` 将稀疏邻居和团邻居合并遍历；

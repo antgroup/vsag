@@ -34,7 +34,7 @@ constexpr const char* kParameters = R"({
         "use_mci": true, "mci_knng_source": "hgraph", "mci_mcs": 160,
         "base_quantization_type": "fp32", "max_degree": 48, "ef_construction": 200,
         "mci_single_add_degree": 98, "mci_incremental_clique_max": 50,
-        "mci_clique_retirement_interval": 32
+        "mci_clique_retirement_interval": 1
     }
 })";
 
@@ -110,7 +110,7 @@ main() try {
         add_one(index, id);
     }
 
-    // 152 rows fall between the checkpoints at 128 and 160. Save, then resume.
+    // Each Add has retired eligible cliques. Serialize compacts the two live CSR maps.
     std::stringstream snapshot(std::ios::in | std::ios::out | std::ios::binary);
     auto saved = index->Serialize(snapshot);
     if (!saved) {

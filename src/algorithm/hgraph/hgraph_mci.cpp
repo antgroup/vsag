@@ -2194,13 +2194,17 @@ void
 HGraph::StorageState::FlushPendingMCISingleAdds(const HGraph& index) {
     if (mci_pending_changes_ == MCIPendingChanges::HAS_SINGLE_ADD) {
         const auto total = index.total_count_.load();
-        if (index.mci_parameters_.clique_retirement_interval == 0 or
-            index.mci_cliques_->RetireRedundantCliques(
-                total,
-                index.mci_parameters_.IncrementalDegreeTarget(index.GetNumElements(), true)) == 0) {
-            // Retirement compacts both CSRs when it removes a clique. Otherwise flush the delta.
-            index.mci_cliques_->Flush(total);
+        const auto interval = index.mci_parameters_.clique_retirement_interval;
+        if (interval != 0) {
+            const auto target =
+                index.mci_parameters_.IncrementalDegreeTarget(index.GetNumElements(), true);
+            if (interval == 1) {
+                index.mci_cliques_->RetireRedundantCliquesIncremental(total, target);
+            } else {
+                index.mci_cliques_->RetireRedundantCliques(total, target);
+            }
         }
+        index.mci_cliques_->Flush(total);
         mci_pending_changes_ = MCIPendingChanges::NONE;
         index.mark_memory_usage_dirty();
     }
@@ -2236,7 +2240,12 @@ HGraph::StorageState::RecordMCIMutation(HGraph& index, uint64_t changed_count, b
     }
     try {
         // The caller already serializes mutations. Storage replacement pins out query views.
-        if (single_add) {
+        if (single_add and index.mci_parameters_.clique_retirement_interval == 1) {
+            // Keep the stream pending so Serialize and SetImmutable materialize its live CSR.
+            index.mci_cliques_->RetireRedundantCliquesIncremental(
+                index.total_count_.load(),
+                index.mci_parameters_.IncrementalDegreeTarget(index.GetNumElements(), true));
+        } else if (single_add) {
             FlushPendingMCISingleAdds(index);
         } else {
             index.mci_cliques_->Flush(index.total_count_.load());
