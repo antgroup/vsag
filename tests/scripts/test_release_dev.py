@@ -160,7 +160,9 @@ class DevReleaseWorkflowTests(unittest.TestCase):
         summary = self.step('dev-publish', 'Summarize the development publication')
         self.assertEqual(summary['env']['INDEX_URL'], '${{ steps.index.outputs.simple-url }}')
         self.assertEqual(summary['env']['VERSION'], '${{ needs.candidate.outputs.version }}')
-        self.assertIn('pip install --pre pyvsag==$VERSION', summary['run'])
+        self.assertIn('pip install pyvsag==$VERSION', summary['run'])
+        self.assertIn('--index-url $INDEX_URL', summary['run'])
+        self.assertEqual(summary['env']['INDEX'], '${{ steps.index.outputs.index }}')
         self.assertIn('$GITHUB_STEP_SUMMARY', summary['run'])
 
     def test_dev_publish_verify_covers_every_platform(self):

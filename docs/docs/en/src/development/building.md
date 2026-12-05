@@ -539,6 +539,15 @@ tag reachable from the commit and `N` is the number of commits since it; for exa
 plus 240 commits becomes `1.2.0.dev240`. This is the same scheme as the nightly TestPyPI builds.
 A commit that already carries a tag is rejected, so use `operation=release` for it. Dev versions
 are prereleases, so a plain `pip install pyvsag` keeps installing the latest stable release.
+When `VSAG_RELEASE_PYPI` selects TestPyPI (or is unset), the wheels exist only there, so point
+pip at that index and keep PyPI for the dependencies:
+
+```bash
+pip install --index-url https://test.pypi.org/simple/ \
+    --extra-index-url https://pypi.org/simple/ pyvsag==<version>
+```
+
+The workflow run summary prints the exact command for the index it published to.
 
 A dev run starts with the candidate checks (role, `main` reachability and a version that is not
 already on the index), builds the three wheels (Linux x86_64, Linux aarch64, macOS arm64), checks

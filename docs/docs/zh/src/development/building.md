@@ -500,6 +500,15 @@ gh workflow run release.yml --ref main -f operation=dev -f source_sha=<sha>
 标签以来的提交数，例如 `v1.1.0` 之后有 240 个提交时版本为 `1.2.0.dev240`。这与 nightly TestPyPI
 构建使用同一套规则。已带标签的提交会被拒绝，请改用 `operation=release`。开发版属于预发布版本，
 因此直接执行 `pip install pyvsag` 仍会安装最新的稳定版。
+当 `VSAG_RELEASE_PYPI` 选择 TestPyPI（或未设置）时，wheel 只存在于 TestPyPI，需要让 pip 指向该
+索引，同时保留 PyPI 用于安装依赖：
+
+```bash
+pip install --index-url https://test.pypi.org/simple/ \
+    --extra-index-url https://pypi.org/simple/ pyvsag==<version>
+```
+
+工作流运行摘要会给出与本次发布索引对应的完整安装命令。
 
 dev 运行首先执行候选校验（角色、`main` 可达性，以及该版本尚未出现在索引上），随后构建三个
 wheel（Linux x86_64、Linux aarch64、macOS arm64），逐个校验（版本元数据，以及原生库中与提交匹配

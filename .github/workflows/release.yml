@@ -2110,17 +2110,25 @@ jobs:
 
       - name: Summarize the development publication
         env:
+          INDEX: ${{ steps.index.outputs.index }}
           INDEX_URL: ${{ steps.index.outputs.simple-url }}
           VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
 
+          install="pip install pyvsag==$VERSION"
+          if [[ "$INDEX" != 'pypi' ]]; then
+            # Dependencies such as numpy only exist on PyPI.
+            install="pip install --index-url $INDEX_URL --extra-index-url https://pypi.org/simple/ pyvsag==$VERSION"
+          fi
           {
             echo '## Development wheel published'
             echo
             echo "- Index: $INDEX_URL"
             echo
-            echo "pip install --pre pyvsag==$VERSION"
+            echo '```bash'
+            echo "$install"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Nothing but the index itself proves a development publication: every platform re-downloads its
