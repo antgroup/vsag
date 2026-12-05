@@ -12,12 +12,17 @@ import unittest
 import zipfile
 
 from scripts.release import check_release_wheels as crw
+from scripts.release import publish_index as publish_index
 from tests.scripts.test_workflow_entries import condition, job
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/release/check_release_wheels.py'
 VERSION = '1.2.3'
 TAG = 'v1.2.3'
+DEV_VERSION = '1.2.0.dev240'
+DEV_TAG = 'v1.1.0-240-gd87d101ea0'
+SOURCE_SHA = 'd87d101ea00123456789abcdef0123456789abcd'
+DEV_MARKER = crw.VERSION_MARKER_PREFIX + DEV_TAG.encode() + b'\x00'
 PLATFORMS = ('manylinux_2_28_x86_64', 'manylinux_2_28_aarch64', 'macosx_15_0_arm64')
 NATIVE_LIBRARY = {'manylinux_2_28_x86_64': 'pyvsag/libvsag_c.so',
                   'manylinux_2_28_aarch64': 'pyvsag/libvsag_c.so',
@@ -57,6 +62,12 @@ def write_wheel(directory, platform, version=VERSION, metadata_version=None, whe
 def write_wheels(directory):
     for platform in PLATFORMS:
         write_wheel(directory, platform)
+
+
+def write_dev_wheels(directory, marker=DEV_MARKER):
+    for platform in PLATFORMS:
+        write_wheel(directory, platform, version=DEV_VERSION, version_file=DEV_VERSION,
+                    marker=marker)
 
 
 def run_cli(*args, env=None):
@@ -250,6 +261,168 @@ class ReleaseWheelCheckTests(unittest.TestCase):
             self.assertEqual(done.returncode, 1)
             self.assertIn('source tree', done.stderr)
 
+    def test_dev_directory_accepts_a_git_describe_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wheels = root / 'wheelhouse'
+            wheels.mkdir()
+            write_dev_wheels(wheels)
+            report = crw.check_directory(wheels, DEV_VERSION, source_sha=SOURCE_SHA)
+            self.assertTrue(report['ok'])
+            self.assertEqual(report['version'], DEV_VERSION)
+            self.assertIsNone(report['tag'])
+            self.assertEqual(report['source_sha'], SOURCE_SHA)
+            self.assertEqual([entry['filename'] for entry in report['wheels']],
+                             [wheel_name(platform, DEV_VERSION) for platform in PLATFORMS])
+            for entry in report['wheels']:
+                self.assertEqual(entry['marker'], DEV_TAG)
+                self.assertEqual(
+                    entry['sha256'], hashlib.sha256(
+                        (wheels / entry['filename']).read_bytes()).hexdigest())
+
+            report_path = root / 'report' / 'dev-wheels-report.json'
+            summary_path = root / 'summary.md'
+            done = run_cli('--version', DEV_VERSION, '--source-sha', SOURCE_SHA,
+                           '--directory', str(wheels), '--report', str(report_path),
+                           '--summary', str(summary_path))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(report_path.read_text()), report)
+            summary = summary_path.read_text()
+            self.assertIn('| Wheel | SHA-256 | MiB |', summary)
+            self.assertIn('development wheels', summary)
+            self.assertIn(f'git-describe marker for {SOURCE_SHA}', summary)
+            self.assertIn(wheel_name(PLATFORMS[2], DEV_VERSION), summary)
+
+    def test_dev_marker_commit_must_be_a_prefix_of_the_source_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = crw.VERSION_MARKER_PREFIX + b'v1.1.0-240-g0123456789\x00'
+            wheel = write_wheel(tmp, PLATFORMS[0], version=DEV_VERSION,
+                                version_file=DEV_VERSION, marker=marker)
+            with self.assertRaisesRegex(crw.CheckError, 'not a prefix of the source SHA'):
+                crw.check_wheel(wheel, DEV_VERSION, SOURCE_SHA)
+            # A short git-describe abbreviation is enough, as long as it prefixes the source.
+            marker = crw.VERSION_MARKER_PREFIX + b'v1.1.0-240-gd87d101\x00'
+            wheel = write_wheel(tmp, PLATFORMS[0], version=DEV_VERSION,
+                                version_file=DEV_VERSION, marker=marker)
+            self.assertEqual(crw.check_wheel(wheel, DEV_VERSION, SOURCE_SHA)['marker'],
+                             'v1.1.0-240-gd87d101')
+            # A tag that differs from the one behind the Python version is still accepted.
+            marker = crw.VERSION_MARKER_PREFIX + b'v0.0.9-7-gd87d101ea0\x00'
+            wheel = write_wheel(tmp, PLATFORMS[2], version=DEV_VERSION,
+                                version_file=DEV_VERSION, marker=marker)
+            self.assertEqual(crw.check_wheel(wheel, DEV_VERSION, SOURCE_SHA)['marker'],
+                             'v0.0.9-7-gd87d101ea0')
+
+    def test_dev_marker_rejects_a_dirty_git_describe(self):
+        # `git describe --dirty` appends -dirty after the hash, so the NUL terminator no longer
+        # follows the hash and the marker must be rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = crw.VERSION_MARKER_PREFIX + b'v1.1.0-240-gd87d101ea0-dirty\x00'
+            wheel = write_wheel(tmp, PLATFORMS[0], version=DEV_VERSION,
+                                version_file=DEV_VERSION, marker=marker)
+            with self.assertRaisesRegex(crw.CheckError, 'does not embed'):
+                crw.check_wheel(wheel, DEV_VERSION, SOURCE_SHA)
+            wheel = write_wheel(tmp, PLATFORMS[1], version=DEV_VERSION,
+                                version_file=DEV_VERSION, bundle_library=False)
+            with self.assertRaisesRegex(crw.CheckError, 'does not bundle'):
+                crw.check_wheel(wheel, DEV_VERSION, SOURCE_SHA)
+
+    def test_dev_mode_rejects_a_stable_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_wheels(root)
+            with self.assertRaisesRegex(crw.CheckError, 'X.Y.Z.devN'):
+                crw.check_directory(root, VERSION, source_sha=SOURCE_SHA)
+            done = run_cli('--version', VERSION, '--source-sha', SOURCE_SHA,
+                           '--directory', str(root))
+            self.assertEqual(done.returncode, 1)
+            self.assertIn('::error::', done.stderr)
+
+    def test_dev_version_requires_a_source_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_dev_wheels(root)
+            with self.assertRaisesRegex(crw.CheckError, 'stable X.Y.Z'):
+                crw.check_directory(root, DEV_VERSION)
+            self.assertEqual(
+                run_cli('--version', DEV_VERSION, '--directory', str(root)).returncode, 1)
+
+    def test_source_sha_and_tag_are_mutually_exclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_dev_wheels(root)
+            done = run_cli('--version', DEV_VERSION, '--source-sha', SOURCE_SHA,
+                           '--tag', 'v1.2.0', '--directory', str(root))
+            self.assertEqual(done.returncode, 2)
+            self.assertIn('usage error', done.stderr)
+            with self.assertRaises(crw.UsageError):
+                crw.check_directory(root, DEV_VERSION, 'v1.2.0', SOURCE_SHA)
+        # --source-sha and --manifest are directory-mode only.
+        self.assertEqual(run_cli('--installed', '--version', VERSION,
+                                 '--source-sha', SOURCE_SHA).returncode, 2)
+        self.assertEqual(run_cli('--installed', '--version', VERSION,
+                                 '--manifest', 'manifest.json').returncode, 2)
+
+    def test_manifest_matches_the_publish_index_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wheels = root / 'wheelhouse'
+            wheels.mkdir()
+            write_dev_wheels(wheels)
+            report_path = root / 'report.json'
+            manifest_path = root / 'nested' / 'dev-wheels-manifest.json'
+            done = run_cli('--version', DEV_VERSION, '--source-sha', SOURCE_SHA,
+                           '--directory', str(wheels), '--report', str(report_path),
+                           '--manifest', str(manifest_path))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            text = manifest_path.read_text()
+            document = json.loads(text)
+            self.assertEqual(text, json.dumps(document, indent=2) + '\n')
+            self.assertEqual(document['version'], DEV_VERSION)
+            self.assertEqual(document['source_sha'], SOURCE_SHA)
+            report = json.loads(report_path.read_text())
+            self.assertEqual(
+                [(entry['kind'], entry['name'], entry['sha256'], entry['size'])
+                 for entry in document['files']],
+                [('wheel', wheel['filename'], wheel['sha256'], wheel['size'])
+                 for wheel in report['wheels']])
+            # publish_index.py consumes the manifest in manifest order.
+            self.assertEqual(publish_index.manifest_version(document), DEV_VERSION)
+            self.assertEqual([entry['name'] for entry in publish_index.wheel_entries(document)],
+                             [wheel_name(platform, DEV_VERSION) for platform in PLATFORMS])
+
+            stable = root / 'stable'
+            stable.mkdir()
+            write_wheels(stable)
+            done = run_cli('--version', VERSION, '--directory', str(stable),
+                           '--manifest', str(manifest_path))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            document = json.loads(manifest_path.read_text())
+            self.assertIsNone(document['source_sha'])
+            self.assertEqual([entry['name'] for entry in publish_index.wheel_entries(document)],
+                             [wheel_name(platform) for platform in PLATFORMS])
+
+    def test_installed_mode_accepts_a_dev_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            (site / f'pyvsag-{DEV_VERSION}.dist-info').mkdir()
+            (site / f'pyvsag-{DEV_VERSION}.dist-info' / 'METADATA').write_text(
+                f'Metadata-Version: 2.1\nName: pyvsag\nVersion: {DEV_VERSION}\n\n')
+            (site / 'pyvsag.py').write_text(f'__version__ = "{DEV_VERSION}"\n')
+            env = dict(os.environ, PYTHONPATH=str(site))
+            done = run_cli('--installed', '--version', DEV_VERSION, env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f'installed pyvsag {DEV_VERSION}', done.stdout)
+            done = run_cli('--installed', '--version', '1.2.0.dev241', env=env)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn('::error::', done.stderr)
+        for version in ('1.2', '1.2.3.4', 'v1.2.3', '1.2.3.dev', ''):
+            with self.subTest(version=version):
+                with self.assertRaises(crw.CheckError):
+                    crw.expect_installed_version(version)
+        self.assertEqual(crw.expect_version(DEV_VERSION, dev=True), DEV_VERSION)
+        self.assertEqual(crw.expect_version(VERSION), VERSION)
+
 
 class ReleaseWheelWorkflowTests(unittest.TestCase):
     JOBS = ('release-wheels-linux', 'release-wheel-macos',
@@ -294,7 +467,7 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(checkout)
         self.assertIn('ref: ${{ github.workflow_sha }}', checkout[1])
         self.assertIn('persist-credentials: false', checkout[1])
-        self.assertNotIn('needs.candidate.outputs.sha', body)
+        self.assertNotIn('ref: ${{ needs.candidate.outputs.sha }}', body)
         self.assertNotIn('tag_source.sh', body)
         self.assertNotIn('$RUNNER_TEMP/release-tooling', body)
         self.assertIn('python3 scripts/release/check_release_wheels.py', body)

@@ -18,8 +18,9 @@
 `resolve` picks the package index (recovering the original one from an intent file), `plan`
 compares the sealed manifest against the files already on the index and copies only the missing
 wheels into the upload directory, `verify` polls until every wheel is visible with the sealed
-digest, `download` proves the index serves the platform wheel and returns it, and `report` renders
-a best-effort status table that never fails the job.
+digest, `download` proves the index serves the platform wheel and returns it, `absent` proves a
+version is not yet published (dev versions are immutable), and `report` renders a best-effort
+status table that never fails the job.
 """
 import argparse
 import json
@@ -147,6 +148,13 @@ def fetch_release_files(index, version, fetch=None):
             raise PublishError(f'{name}: release metadata has no download url')
         files[name] = {'sha256': digest, 'size': size, 'url': link}
     return files
+
+
+def require_absent(index, version, fetch=None):
+    """Return nothing after confirming `version` is absent from `index`; raise when present."""
+    files = fetch_release_files(index, version, fetch=fetch)
+    if files:
+        raise PublishError(f'pyvsag {version} already exists on {index} ({len(files)} files)')
 
 
 def _positive_int(value, label):
@@ -428,6 +436,10 @@ def _build_parser():
     report_cmd.add_argument('--index', required=True)
     report_cmd.add_argument('--manifest', required=True)
     report_cmd.add_argument('--summary')
+
+    absent_cmd = commands.add_parser('absent', help='fail when the version already exists')
+    absent_cmd.add_argument('--index', required=True)
+    absent_cmd.add_argument('--version', required=True)
     return parser
 
 
@@ -443,6 +455,10 @@ def main(argv=None):
                 'repository-url': INDEXES[index]['upload'],
                 'simple-url': INDEXES[index]['simple'],
             })
+            return 0
+        if args.command == 'absent':
+            require_absent(args.index, args.version)
+            print(f'pyvsag {args.version} is not on {args.index}')
             return 0
         manifest = load_manifest(args.manifest)
         if args.command == 'plan':

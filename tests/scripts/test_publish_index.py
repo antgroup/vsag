@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.release import make_release_manifest as mrm
 from scripts.release import publish_index as pub
@@ -486,6 +487,49 @@ class PublishIndexTests(unittest.TestCase):
         self.assertIn('test.pypi.org/pypi/pyvsag/1.2.3/json', state['calls'][0])
         empty, _ = fetch_sequence((404, b''))
         self.assertEqual(pub.fetch_release_files('pypi', VERSION, fetch=empty), {})
+
+    # absent
+
+    def test_require_absent_passes_when_version_is_missing(self):
+        fetch, state = fetch_sequence((404, b''))
+        self.assertIsNone(pub.require_absent('testpypi', VERSION, fetch=fetch))
+        self.assertIn('test.pypi.org/pypi/pyvsag/1.2.3/json', state['calls'][0])
+
+    def test_require_absent_rejects_published_version(self):
+        fetch, _ = fetch_sequence(release_body(self.remote_entries([X86_64, AARCH64])))
+        with self.assertRaises(pub.PublishError) as raised:
+            pub.require_absent('pypi', VERSION, fetch=fetch)
+        self.assertEqual(str(raised.exception),
+                         f'pyvsag {VERSION} already exists on pypi (2 files)')
+
+    def test_require_absent_rejects_unknown_index(self):
+        with self.assertRaises(pub.PublishError):
+            pub.require_absent('pypi2', VERSION, fetch=lambda url: (404, b''))
+
+    def test_cli_absent_prints_when_missing(self):
+        buffer = io.StringIO()
+        with patch.object(pub, 'fetch_release_files', return_value={}):
+            with contextlib.redirect_stdout(buffer):
+                code = pub.main(['absent', '--index', 'testpypi', '--version', VERSION])
+        self.assertEqual(code, 0)
+        self.assertEqual(buffer.getvalue().strip(),
+                         f'pyvsag {VERSION} is not on testpypi')
+
+    def test_cli_absent_fails_when_published(self):
+        stderr = io.StringIO()
+        with patch.object(pub, 'fetch_release_files', return_value={X86_64: {}}):
+            with contextlib.redirect_stderr(stderr):
+                code = pub.main(['absent', '--index', 'pypi', '--version', VERSION])
+        self.assertEqual(code, 1)
+        self.assertIn('::error::', stderr.getvalue())
+        self.assertIn(f'pyvsag {VERSION} already exists on pypi (1 files)',
+                      stderr.getvalue())
+
+    def test_cli_absent_rejects_unknown_index_without_network(self):
+        result = self.invoke('absent', '--index', 'pypi2', '--version', VERSION)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('::error::', result.stderr)
+        self.assertIn('index must be one of', result.stderr)
 
 
 if __name__ == '__main__':
