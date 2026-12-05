@@ -518,6 +518,53 @@ missing. It stops on a hash conflict or on a tag that points to a different comm
 start before the recovery deadline shown in the original run's summary; the bundle, its reports and
 the intent are all kept for 30 days.
 
+### Development releases (operation=dev)
+
+To let users try unreleased `main` changes, a `Maintain` or `Admin` can manually publish the
+pyvsag wheels of one `main` commit to the package index. Users then install them with
+`pip install --pre pyvsag` for the newest dev build, or `pip install pyvsag==<version>` for a
+specific one.
+
+Start the `Release` workflow from `main` with `operation=dev` and leave `release_version` empty.
+`source_sha` is optional: empty means the current `main` head, otherwise it must be a full
+40-character SHA reachable from `main`.
+
+```bash
+gh workflow run release.yml --ref main -f operation=dev
+gh workflow run release.yml --ref main -f operation=dev -f source_sha=<sha>
+```
+
+The version is computed automatically as `X.(Y+1).0.devN`, where `vX.Y.Z` is the nearest stable
+tag reachable from the commit and `N` is the number of commits since it; for example `v1.1.0`
+plus 240 commits becomes `1.2.0.dev240`. This is the same scheme as the nightly TestPyPI builds.
+A commit that already carries a tag is rejected, so use `operation=release` for it. Dev versions
+are prereleases, so a plain `pip install pyvsag` keeps installing the latest stable release.
+When `VSAG_RELEASE_PYPI` selects TestPyPI (or is unset), the wheels exist only there, so point
+pip at that index and keep PyPI for the dependencies:
+
+```bash
+pip install --index-url https://test.pypi.org/simple/ \
+    --extra-index-url https://pypi.org/simple/ pyvsag==<version>
+```
+
+The workflow run summary prints the exact command for the index it published to.
+
+A dev run starts with the candidate checks (role, `main` reachability and a version that is not
+already on the index), builds the three wheels (Linux x86_64, Linux aarch64, macOS arm64), checks
+them (version metadata and the native `git describe` marker matching the commit) and installs and
+tests each one. The `dev-publish` job then waits for approval in the `release` environment and
+uploads through Trusted Publishing to the index selected by the repository variable
+`VSAG_RELEASE_PYPI` (`pypi` or `testpypi`; `testpypi` by default). Finally every platform
+downloads and smoke-tests the published wheel.
+
+A dev run does not create a git tag or a GitHub Release, does not build the C or C++ archives, and
+skips the compatibility and concurrency gates.
+
+A version can be published only once, so re-running the workflow for the same commit fails at the
+candidate check; publish a newer `main` commit instead. Because the nightly pyvsag TestPyPI
+workflow already uploads `main` builds with the same version scheme, a dev run targeting
+`testpypi` for a commit the nightly already published fails early by design.
+
 ### Handling a defective release
 
 Never delete the published tag or the GitHub Release record: users and mirrors may already hold
