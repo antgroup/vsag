@@ -245,7 +245,7 @@ The AI analysis is disabled unless a provider is configured explicitly:
 | `--ai-api-key-env` | | `VSAG_PROFILE_AI_API_KEY` | Name of the environment variable that holds the key |
 | `--ai-auth-header` | | `Authorization` | Header for the key; `Authorization` sends `Bearer <key>`, other names (e.g. `api-key` for Azure OpenAI) send the raw key |
 | `--ai-language` | `VSAG_PROFILE_AI_LANGUAGE` | `en` | Language of the generated text: `en` or `zh` |
-| `--ai-timeout`, `--ai-retries` | | `60`, `1` | Wall-clock limit of one attempt in seconds (connect, send and receive; at most 3600); retries for transport errors, HTTP 429 and 5xx (at most 10). All attempts and the delays between them end within (retries + 1) x timeout |
+| `--ai-timeout`, `--ai-retries` | | `60`, `1` | Wall-clock limit of one attempt in seconds (connect, send and receive; at most 3600); retries for network errors, HTTP 429 and 5xx (at most 10; an invalid endpoint or proxy setting is not retried). All attempts and the delays between them end within (retries + 1) x timeout |
 | `--ai-dry-run`, `--ai-request-out` | | | Build (and save) the exact request body without sending it; with `--from-profile`, a saved analysis is kept and the saved profile is not rewritten |
 | `--ai-output` | | | Also write the `ai_analysis` section to a separate file |
 | `--ai-required` | | off | Exit with code 3 when the analysis does not succeed (the reports are still written); needs `--ai-provider` |
@@ -253,7 +253,11 @@ The AI analysis is disabled unless a provider is configured explicitly:
 API keys are read only from the environment variable named by `--ai-api-key-env`; the tool
 has no option that takes a key, so keys do not end up in shell history or process lists. Keys
 are sent only in the request header and are redacted from every message, report and log.
-`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honored.
+`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honored. Loopback endpoints (`localhost`,
+`127.*`, `[::1]`) never go through a proxy, and a proxy variable that is not an `http://` URL
+stops the request with an error instead of being skipped. The endpoint is checked with the
+other options, before any profiling: an IPv6 address goes in brackets
+(`http://[::1]:8000/v1`) and a port must be a number from 1 to 65535.
 
 ```bash
 # OpenAI or any OpenAI-compatible service (DeepSeek, Qwen/DashScope compatible mode, vLLM, ...)

@@ -179,7 +179,10 @@ TwoNN only to about 5.0.
   the key appears only in the header and never in reports, stdout or stderr; schema violations,
   unknown evidence keys, overclaiming and malformed envelopes are rejected; unreachable providers,
   HTTP 401, retries on 429/503, dry runs and an end-to-end run against a local mock provider
-  (then with the provider stopped) all leave valid deterministic reports.
+  (then with the provider stopped) all leave valid deterministic reports. Endpoint and proxy URLs
+  are tested for IPv6 literals with ports, malformed ports and unusable proxy settings, which fail
+  at once instead of being retried or bypassed; a request to `[::1]` reaches a local server
+  without the proxy.
 - **Independent reference**: `tools/profile_dataset/validate_profile.py` re-implements the
   sampling in Python, selects the same rows and recomputes full-split metrics and the exact k-NN
   metrics with NumPy. On the dense fixture (both splits), Fashion-MNIST, SIFT1M and GloVe all

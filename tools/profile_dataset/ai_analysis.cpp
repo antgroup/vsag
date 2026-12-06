@@ -692,36 +692,21 @@ overclaims(const std::string& text, std::string& phrase) {
     return false;
 }
 
-struct ParsedUrl {
-    std::string scheme;
-    std::string host;
-    std::string path;
-};
-
-ParsedUrl
-parse_url(const std::string& url) {
-    ParsedUrl parsed;
-    const auto scheme_end = url.find("://");
-    if (scheme_end == std::string::npos) {
-        throw ProfileError("AI endpoint must start with http:// or https://");
+/// Rejects an endpoint the transport could not use. The transport's own parser decides, so the
+/// check and the connection cannot disagree on the host or the port.
+void
+check_endpoint(const std::string& url) {
+    HttpUrl parsed;
+    std::string error;
+    if (parse_http_url(url, parsed, error)) {
+        return;
     }
-    parsed.scheme = lowercase(url.substr(0, scheme_end));
-    if (parsed.scheme != "http" && parsed.scheme != "https") {
-        throw ProfileError("AI endpoint must start with http:// or https://");
-    }
-    const auto rest = url.substr(scheme_end + 3);
-    const auto slash = rest.find('/');
-    parsed.host = rest.substr(0, slash);
-    parsed.path = slash == std::string::npos ? "" : rest.substr(slash);
-    if (parsed.host.empty()) {
-        throw ProfileError("AI endpoint has no host");
-    }
-    if (parsed.host.find('@') != std::string::npos) {
+    if (error.find("user information") != std::string::npos) {
         throw ProfileError(
             "credentials in the AI endpoint URL are not allowed; use the API key environment "
             "variable");
     }
-    return parsed;
+    throw ProfileError("AI endpoint " + error);
 }
 
 std::string
@@ -731,7 +716,7 @@ request_url(const AiOptions& options) {
         endpoint = options.provider == "anthropic" ? "https://api.anthropic.com"
                                                    : "https://api.openai.com/v1";
     }
-    parse_url(endpoint);  // rejects malformed URLs and embedded credentials
+    check_endpoint(endpoint);  // rejects malformed URLs and embedded credentials
     const auto query = endpoint.find('?');
     const std::string base = query == std::string::npos ? endpoint : endpoint.substr(0, query);
     const std::string suffix = query == std::string::npos ? "" : endpoint.substr(query);
@@ -786,6 +771,9 @@ validate_ai_options(const AiOptions& options) {
     }
     if (options.api_key_env.empty()) {
         throw ProfileError("--ai-api-key-env must name an environment variable");
+    }
+    if (options.provider != "none") {
+        request_url(options);  // a malformed endpoint fails here, before any profiling work
     }
 }
 
@@ -1108,8 +1096,10 @@ run_ai_analysis(const JsonType& report,
             request.timeout_seconds = std::min(options.timeout_seconds, std::max(remaining, 0.001));
             ++attempts;
             response = transport.Post(request);
-            const bool retryable = (!response.error.empty() && !response.too_large) ||
-                                   response.status == 429 || response.status >= 500;
+            // An invalid URL or proxy setting fails the same way every time: no retry.
+            const bool retryable =
+                (!response.error.empty() && !response.too_large && !response.configuration_error) ||
+                response.status == 429 || response.status >= 500;
             if (!retryable || attempts > options.max_retries) {
                 break;
             }
@@ -1131,7 +1121,9 @@ run_ai_analysis(const JsonType& report,
                                " bytes");
         }
         if (!response.error.empty()) {
-            throw ProfileError("provider unreachable: " + truncate(response.error, MAX_ERROR_TEXT));
+            throw ProfileError((response.configuration_error ? "AI request not sent: "
+                                                             : "provider unreachable: ") +
+                               truncate(response.error, MAX_ERROR_TEXT));
         }
         if (response.status != 200) {
             throw ProfileError("provider returned HTTP " + std::to_string(response.status) + ": " +
