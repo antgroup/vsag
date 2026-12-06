@@ -208,13 +208,13 @@ HTML 报告是单个文件，包含内联 CSS、内联 SVG 图表和少量内联
 | `--ai-api-key-env` | | `VSAG_PROFILE_AI_API_KEY` | 保存密钥的环境变量名 |
 | `--ai-auth-header` | | `Authorization` | 携带密钥的请求头；`Authorization` 发送 `Bearer <key>`，其他名称（例如 Azure OpenAI 的 `api-key`）直接发送密钥 |
 | `--ai-language` | `VSAG_PROFILE_AI_LANGUAGE` | `en` | 生成文本的语言：`en` 或 `zh` |
-| `--ai-timeout`、`--ai-retries` | | `60`、`1` | 单次尝试的总时长上限（秒，含连接、发送与接收，最多 3600）；对传输错误、HTTP 429 与 5xx 的重试次数（最多 10）。所有尝试及其间隔合计不超过（重试次数 + 1）x 超时 |
+| `--ai-timeout`、`--ai-retries` | | `60`、`1` | 单次尝试的总时长上限（秒，含连接、发送与接收，最多 3600）；对网络错误、HTTP 429 与 5xx 的重试次数（最多 10；无效的端点或代理设置不会重试）。所有尝试及其间隔合计不超过（重试次数 + 1）x 超时 |
 | `--ai-dry-run`、`--ai-request-out` | | | 只构建（并保存）完整请求体，不发送；与 `--from-profile` 一起使用时保留已保存的分析，也不会改写已保存的报告 |
 | `--ai-output` | | | 另外把 `ai_analysis` 部分写入单独文件 |
 | `--ai-required` | | 关闭 | AI 分析未成功时以退出码 3 结束（报告仍会写出）；需要同时指定 `--ai-provider` |
 
 API Key 只从 `--ai-api-key-env` 指定的环境变量读取；工具没有任何接收密钥的命令行选项，因此密钥不会进入 shell 历史或进程列表。密钥只出现在请求头中，
-并会从所有消息、报告和日志中脱敏。支持 `HTTPS_PROXY`、`HTTP_PROXY` 和 `NO_PROXY`。
+并会从所有消息、报告和日志中脱敏。支持 `HTTPS_PROXY`、`HTTP_PROXY` 和 `NO_PROXY`。本机回环端点（`localhost`、`127.*`、`[::1]`）从不经过代理；代理变量如果不是 `http://` URL，请求会直接报错，而不会被跳过。端点会和其他选项一起在分析开始前检查：IPv6 地址要写在方括号里（如 `http://[::1]:8000/v1`），端口必须是 1 到 65535 之间的数字。
 
 ```bash
 # OpenAI 或任意兼容 OpenAI 的服务（DeepSeek、通义千问 DashScope 兼容模式、vLLM 等）

@@ -91,7 +91,30 @@ struct HttpResponse {
     std::string error;
     /// The body exceeded HttpRequest::max_response_bytes and the transfer was stopped.
     bool too_large{false};
+    /// The request was not sent because the URL or the proxy settings are invalid, or the build
+    /// cannot reach the scheme; retrying cannot help.
+    bool configuration_error{false};
 };
+
+/// An http:// or https:// URL, split the way the transport connects to it.
+struct HttpUrl {
+    std::string scheme;  ///< "http" or "https", lower case
+    std::string host;    ///< a host name, an IPv4 address or an IPv6 literal in brackets ([::1])
+    int port{0};         ///< the explicit port, or 80 / 443 by scheme
+    std::string target;  ///< path and query of the request line; "/" when the URL has none
+};
+
+/// Splits an http:// or https:// URL. On failure it returns false and sets `error` to a reason
+/// that never quotes the URL, since proxy URLs can carry credentials: another scheme, user
+/// information, no host, an IPv6 address without brackets or with a zone or an embedded IPv4
+/// part, or a port that is not a number from 1 to 65535.
+bool
+parse_http_url(const std::string& url, HttpUrl& parsed, std::string& error);
+
+/// Whether a request to `host` (spelled as in HttpUrl::host) skips the proxy: loopback hosts
+/// always do, other hosts when NO_PROXY lists them or a parent domain, or is "*".
+bool
+bypasses_proxy(const std::string& host);
 
 /// Network seam: production uses cpp-httplib, tests inject failures and canned replies.
 class HttpTransport {
@@ -103,7 +126,8 @@ public:
 };
 
 /// cpp-httplib transport. HTTPS requires a build with OpenSSL 3; HTTP_PROXY/HTTPS_PROXY and
-/// NO_PROXY are honored.
+/// NO_PROXY are honored, loopback hosts never use a proxy, and a proxy variable that is not an
+/// http:// URL is reported as a configuration error instead of being skipped.
 std::unique_ptr<HttpTransport>
 make_http_transport();
 
