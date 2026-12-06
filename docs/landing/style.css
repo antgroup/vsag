@@ -147,7 +147,7 @@ p  { margin: 0 0 1em; color: var(--fg-subtle); }
 }
 .nav-links .lang:hover { color: var(--fg); border-color: var(--border-strong); }
 @media (max-width: 720px) {
-  .nav-links a:not(.gh):not(.lang) { display: none; }
+  .nav-links a:not(.gh):not(.lang):not(.blog) { display: none; }
 }
 
 /* Hero */

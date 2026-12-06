@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 292">
+  <title>Windowed postings in a sparse inverted index</title>
+  <defs>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <path d="M16 0H0V16" fill="none" stroke="#8e7d55" stroke-width=".9"/>
+    </pattern>
+    <g id="grid-top">
+      <rect width="176" height="96" fill="url(#grid)" stroke="#695b3e" stroke-width="1.4"/>
+    </g>
+    <g id="edges" stroke="#695b3e" stroke-width="1" stroke-linejoin="round">
+      <path d="M76 110l160 62v4L76 114z" fill="#a88b56"/>
+      <path d="M236 172l104-46v4l-104 46z" fill="#998058"/>
+    </g>
+    <path id="cell" d="M1 1h14v14H1z"/>
+  </defs>
+
+  <!-- Each plane is a document window. Filled cells represent sparse postings. -->
+  <g transform="translate(0 78)">
+    <use href="#edges"/>
+    <g transform="matrix(.91 .35 -1.08 .475 180 65)">
+      <rect width="176" height="96" fill="#e6d9af"/>
+      <g fill="#806c46">
+        <use href="#cell" x="16" y="32"/><use href="#cell" x="64" y="64"/>
+        <use href="#cell" x="128" y="80"/><use href="#cell" x="144" y="32"/>
+      </g>
+      <use href="#grid-top"/>
+    </g>
+  </g>
+  <g transform="translate(0 39)">
+    <use href="#edges"/>
+    <g transform="matrix(.91 .35 -1.08 .475 180 65)">
+      <rect width="176" height="96" fill="#efe1b7"/>
+      <g fill="#413f30">
+        <use href="#cell" y="80"/><use href="#cell" x="64" y="48"/>
+        <use href="#cell" x="112" y="64"/>
+      </g>
+      <g fill="#ca9c40">
+        <use href="#cell" x="144" y="16"/><use href="#cell" x="112" y="32"/>
+      </g>
+      <use href="#grid-top"/>
+    </g>
+  </g>
+  <g>
+    <use href="#edges"/>
+    <g transform="matrix(.91 .35 -1.08 .475 180 65)">
+      <rect width="176" height="96" fill="#f2dc9c"/>
+      <g fill="#272d25">
+        <use href="#cell"/><use href="#cell" x="80" y="80"/>
+        <use href="#cell" x="112" y="48"/><use href="#cell" x="144" y="80"/>
+      </g>
+      <g fill="#ba8b33">
+        <use href="#cell" y="16"/><use href="#cell" x="16" y="32"/>
+        <use href="#cell" x="48" y="48"/><use href="#cell" x="64" y="16"/>
+        <use href="#cell" x="80" y="16"/><use href="#cell" x="112" y="16"/>
+        <use href="#cell" x="144" y="32"/>
+      </g>
+      <use href="#grid-top"/>
+    </g>
+  </g>
+  <g class="leaders" fill="none" stroke="#756744" stroke-width=".9">
+    <path d="M343 126l10-9h16m-26 48 10-9h16m-26 48 10-9h16"/>
+  </g>
+  <g fill="#51452e" font-family="monospace" font-size="10">
+    <text x="375" y="120">W1</text>
+    <text x="375" y="159">W2</text>
+    <text x="375" y="198">W3</text>
+  </g>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f0dfb3; }
+      .leaders { stroke: #c9b582; }
+    }
+  </style>
+</svg>
