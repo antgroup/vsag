@@ -46,14 +46,27 @@ namespace {
 constexpr const char* TEST_KEY = "sk-test-0123456789abcdef";
 constexpr const char* TEST_KEY_ENV = "VSAG_PROFILE_TEST_API_KEY";
 
-/// Sets an environment variable for the lifetime of the object.
+/// Sets (or, with nullptr, unsets) an environment variable for the lifetime of the object and
+/// then restores its previous state, so proxy settings of the host survive the tests.
 class ScopedEnv {
 public:
     ScopedEnv(const char* name, const char* value) : name_(name) {
-        setenv(name, value, 1);
+        if (const char* previous = std::getenv(name); previous != nullptr) {
+            previous_ = previous;
+            had_previous_ = true;
+        }
+        if (value != nullptr) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
     }
     ~ScopedEnv() {
-        unsetenv(name_);
+        if (had_previous_) {
+            setenv(name_, previous_.c_str(), 1);
+        } else {
+            unsetenv(name_);
+        }
     }
     ScopedEnv(const ScopedEnv&) = delete;
     ScopedEnv&
@@ -61,6 +74,8 @@ public:
 
 private:
     const char* name_;
+    std::string previous_;
+    bool had_previous_{false};
 };
 
 class MockTransport : public HttpTransport {
@@ -811,6 +826,208 @@ TEST_CASE("The HTTP transport caps the body as it arrives and bounds the exchang
     CHECK(elapsed < 2.5);
     server.stop();
     worker.join();
+}
+
+TEST_CASE("URLs are split the same way for the endpoint check and the transport", "[profile][ai]") {
+    struct Expected {
+        const char* url;
+        const char* scheme;
+        const char* host;
+        int port;
+        const char* target;
+    };
+    for (const Expected& expected : {
+             Expected{"http://[::1]:8080/v1/chat", "http", "[::1]", 8080, "/v1/chat"},
+             Expected{"http://[::1]/v1", "http", "[::1]", 80, "/v1"},
+             Expected{"HTTPS://LLM.example.com:8443", "https", "LLM.example.com", 8443, "/"},
+             Expected{"https://llm.example.com?api-version=1",
+                      "https",
+                      "llm.example.com",
+                      443,
+                      "/?api-version=1"},
+             Expected{"http://127.0.0.1:65535/v1#notes", "http", "127.0.0.1", 65535, "/v1"},
+         }) {
+        INFO(expected.url);
+        HttpUrl parsed;
+        std::string error;
+        REQUIRE(parse_http_url(expected.url, parsed, error));
+        CHECK(parsed.scheme == expected.scheme);
+        CHECK(parsed.host == expected.host);
+        CHECK(parsed.port == expected.port);
+        CHECK(parsed.target == expected.target);
+    }
+    // The reasons never quote the URL: proxy URLs can carry credentials.
+    for (const auto& [url, reason] : std::vector<std::pair<std::string, std::string>>{
+             {"api.example.com:8080/v1", "must start with http:// or https://"},
+             {"ftp://api.example.com/v1", "must start with http:// or https://"},
+             {"http://api.example.com:8080abc/v1", "malformed port"},
+             {"http://api.example.com:99999/v1", "malformed port"},
+             {"http://api.example.com:0/v1", "malformed port"},
+             {"http://api.example.com:-80/v1", "malformed port"},
+             {"http://api.example.com:/v1", "malformed port"},
+             {"https:///v1/chat", "has no host"},
+             {"http://:8080/v1", "has no host"},
+             {"http://::1:8080/v1", "IPv6 addresses must be enclosed in brackets"},
+             {"http://[::1:8080/v1", "without a closing bracket"},
+             {"http://[::1]8080/v1", "unexpected characters after the IPv6 address"},
+             {"http://[fe80::1%25eth0]:8080/v1", "unsupported IPv6 address"},
+             {"http://[::ffff:192.0.2.1]/v1", "unsupported IPv6 address"},
+             {"http://api]example.com/v1", "malformed host"},
+             {"http://user:s3cr3t@api.example.com/v1", "user information"},
+             {"http://user:s3cr3t/v1", "malformed port"},
+         }) {
+        INFO(url);
+        HttpUrl parsed;
+        std::string error;
+        CHECK_FALSE(parse_http_url(url, parsed, error));
+        CHECK_THAT(error, ContainsSubstring(reason));
+        CHECK(error.find("s3cr3t") == std::string::npos);
+        CHECK(error.find("example") == std::string::npos);
+    }
+}
+
+TEST_CASE("The AI endpoint is checked with the options, before any profiling",
+          "[profile][ai][cli]") {
+    AiOptions options = openai_options();
+    for (const auto& [endpoint, reason] : std::vector<std::pair<std::string, std::string>>{
+             {"http://:8080/v1", "AI endpoint has no host"},
+             {"http://api.example.com:8080abc/v1", "AI endpoint has a malformed port"},
+             {"http://[::1]:99999/v1", "AI endpoint has a malformed port"},
+             {"http://::1:8080/v1", "AI endpoint has more than one ':'"},
+             {"https://user:password@llm.example.com/v1", "credentials in the AI endpoint URL"},
+         }) {
+        INFO(endpoint);
+        options.endpoint = endpoint;
+        CHECK_THROWS_WITH(validate_ai_options(options), ContainsSubstring(reason));
+    }
+    options.endpoint = "http://[::1]:8080/v1";
+    CHECK_NOTHROW(validate_ai_options(options));
+    options.provider = "none";
+    options.endpoint = "http://:8080/v1";
+    CHECK_NOTHROW(validate_ai_options(options));
+
+    // The CLI stops on the endpoint before it opens the (missing) dataset.
+    TempDir dir;
+    std::string out;
+    std::string err;
+    CHECK(cli({"-d",
+               dir.File("missing.hdf5"),
+               "--ai-provider",
+               "openai",
+               "--ai-model",
+               "mock-model",
+               "--ai-endpoint",
+               "http://:8080/v1"},
+              out,
+              err) == EXIT_FAILURE_INPUT);
+    CHECK_THAT(err, ContainsSubstring("AI endpoint has no host"));
+}
+
+TEST_CASE("Loopback and NO_PROXY hosts skip the proxy; invalid proxy settings stop the request",
+          "[profile][ai]") {
+    ScopedEnv no_proxy("NO_PROXY", nullptr);
+    ScopedEnv no_proxy_lower("no_proxy", nullptr);
+    ScopedEnv http_proxy_lower("http_proxy", nullptr);
+    for (const char* host : {"localhost", "127.0.0.1", "[::1]"}) {
+        CHECK(bypasses_proxy(host));
+    }
+    CHECK_FALSE(bypasses_proxy("llm.example.com"));
+    {
+        ScopedEnv list("NO_PROXY", " .example.com, fd00::1 ,[fd00::2],, 10.1.2.3");
+        CHECK(bypasses_proxy("llm.example.com"));
+        CHECK(bypasses_proxy("example.com"));
+        CHECK_FALSE(bypasses_proxy("badexample.com"));
+        CHECK(bypasses_proxy("[fd00::1]"));
+        CHECK(bypasses_proxy("[fd00::2]"));
+        CHECK_FALSE(bypasses_proxy("[fd00::3]"));
+        CHECK(bypasses_proxy("10.1.2.3"));
+    }
+
+    // A proxy variable that cannot be used is reported instead of falling back to a direct
+    // connection, without quoting the value. The user information ends at the last '@', so the
+    // '@' inside the password below still leaves only the port to complain about.
+    const auto transport = make_http_transport();
+    HttpRequest request;
+    request.body = "{}";
+    request.timeout_seconds = 5.0;
+    request.url = "http://llm.example.invalid/v1/chat/completions";
+    for (const auto& [proxy, reason] : std::vector<std::pair<std::string, std::string>>{
+             {"http://proxy.example.invalid:80x", "has a malformed port"},
+             {"http://user:s3cr3t@proxy.example.invalid:99999", "has a malformed port"},
+             {"http://user:s3cr3t@x@proxy.example.invalid:80x", "has a malformed port"},
+             {"user:s3cr3t@:3128", "has no host"},
+             {"https://proxy.example.invalid:443", "must be an http:// proxy URL"},
+             {"socks5://proxy.example.invalid:1080", "must be an http:// proxy URL"},
+         }) {
+        INFO(proxy);
+        ScopedEnv http_proxy("HTTP_PROXY", proxy.c_str());
+        const HttpResponse response = transport->Post(request);
+        CHECK(response.configuration_error);
+        CHECK(response.status == 0);
+        CHECK_THAT(response.error, ContainsSubstring("the HTTP_PROXY environment variable"));
+        CHECK_THAT(response.error, ContainsSubstring(reason));
+        CHECK(response.error.find("s3cr3t") == std::string::npos);
+    }
+    for (const auto& [url, reason] : std::vector<std::pair<std::string, std::string>>{
+             {"http://[::1]:8080x/v1", "the request URL has a malformed port"},
+             {"http://:8080/v1", "the request URL has no host"},
+         }) {
+        INFO(url);
+        request.url = url;
+        const HttpResponse response = transport->Post(request);
+        CHECK(response.configuration_error);
+        CHECK_THAT(response.error, ContainsSubstring(reason));
+    }
+
+    // Retrying cannot fix a configuration error, so the analysis makes one attempt.
+    ScopedEnv key(TEST_KEY_ENV, TEST_KEY);
+    ScopedEnv http_proxy("HTTP_PROXY", "http://proxy.example.invalid:80x");
+    AiOptions options = openai_options();
+    options.endpoint = "http://llm.example.invalid/v1";
+    options.max_retries = 3;
+    std::ostringstream warnings;
+    const JsonType section = run_ai_analysis(dense_report(), options, *transport, warnings);
+    CHECK(section["status"] == "failed");
+    CHECK(section["attempts"] == 1);
+    CHECK_THAT(section["message"].get<std::string>(),
+               ContainsSubstring("AI request not sent: the HTTP_PROXY environment variable has a "
+                                 "malformed port"));
+}
+
+TEST_CASE("A bracketed IPv6 endpoint keeps its port and is not sent through the proxy",
+          "[profile][ai]") {
+    std::mutex mutex;
+    std::string path;
+    httplib::Server server;
+    server.Post("/v1/chat", [&](const httplib::Request& request, httplib::Response& response) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            path = request.path;
+        }
+        response.set_content(R"({"ok": true})", "application/json");
+    });
+    const int port = server.bind_to_any_port("::1");
+    if (port <= 0) {
+        SKIP("this host has no IPv6 loopback");
+    }
+    std::thread worker([&server] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    // Nothing listens on port 9, so the request only succeeds if it skips this proxy.
+    ScopedEnv no_proxy("NO_PROXY", nullptr);
+    ScopedEnv no_proxy_lower("no_proxy", nullptr);
+    ScopedEnv http_proxy("HTTP_PROXY", "http://127.0.0.1:9");
+    HttpRequest request;
+    request.body = "{}";
+    request.timeout_seconds = 5.0;
+    request.url = "http://[::1]:" + std::to_string(port) + "/v1/chat";
+    const HttpResponse response = make_http_transport()->Post(request);
+    server.stop();
+    worker.join();
+    CHECK(response.error.empty());
+    CHECK(response.status == 200);
+    CHECK(response.body == R"({"ok": true})");
+    const std::lock_guard<std::mutex> lock(mutex);
+    CHECK(path == "/v1/chat");
 }
 
 TEST_CASE("Reports are on disk before the AI request, also for saved profiles",
