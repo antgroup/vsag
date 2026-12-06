@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Release-candidate gate regressions: ref, role, version, SHA, ancestry and tag checks."""
+"""Release-candidate gate regressions: ref, role, version, SHA, ancestry, tag and dev checks."""
 import importlib.util
 import io
+import json
 import os
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -62,13 +63,24 @@ class Base(unittest.TestCase):
         git(self.clone, 'tag', 'v1.0.0', self.a)
         git(self.clone, 'push', '-q', 'origin', 'refs/tags/v1.0.0')
 
+    def commit(self, name):
+        (self.clone / name).write_text(name + '\n')
+        git(self.clone, 'add', name)
+        git(self.clone, 'commit', '-q', '-m', name)
+        return git(self.clone, 'rev-parse', 'HEAD')
+
     def invoke(self, repository='antgroup/vsag', ref='refs/heads/main', roles=('maintain',),
-               version='2.3.4', sha=None, extra=()):
+               version='2.3.4', sha=None, extra=(), dev=False, index=None):
         args = ['--repository', repository, '--ref', ref]
         for role in roles:
             args += ['--role', role]
         args += ['--version', version, '--sha', self.a if sha is None else sha,
-                 '--git-dir', str(self.clone), *extra]
+                 '--git-dir', str(self.clone)]
+        if dev:
+            args.append('--dev')
+        if index is not None:
+            args += ['--index', index]
+        args += list(extra)
         environment = dict(GIT_ENV, GITHUB_OUTPUT=str(self.output),
                            GITHUB_STEP_SUMMARY=str(self.summary))
         with patch.dict(os.environ, environment, clear=True):
@@ -168,6 +180,122 @@ class Rejections(Base):
         missing = self.root / 'missing.git'
         self.assert_rejected('cannot query tags', version='2.3.4',
                              extra=('--remote', str(missing)))
+
+
+class DevVersion(Base):
+    def test_nearest_tag_and_distance(self):
+        nearer = self.commit('b.txt')
+        git(self.clone, 'tag', 'v1.1.0', nearer)
+        self.commit('c.txt')
+        head = self.commit('d.txt')
+        # v1.0.0 is three commits back, v1.1.0 only two.
+        self.assertEqual(candidate.dev_version(self.clone, head), ('1.2.0.dev2', 'v1.1.0', 2))
+
+    def test_tie_goes_to_highest_base_version(self):
+        git(self.clone, 'tag', 'v1.2.0', self.a)
+        head = self.commit('b.txt')
+        self.assertEqual(candidate.dev_version(self.clone, head), ('1.3.0.dev1', 'v1.2.0', 1))
+
+    def test_ignores_non_strict_tags(self):
+        head = self.commit('b.txt')
+        for tag in ('v1.2.0-rc1', 'v1.2.3rc1', 'v1.2.3.4'):
+            git(self.clone, 'tag', tag, head)
+        self.assertEqual(candidate.dev_version(self.clone, head), ('1.1.0.dev1', 'v1.0.0', 1))
+
+    def test_rejects_tagged_commit(self):
+        with self.assertRaises(candidate.CandidateError) as raised:
+            candidate.dev_version(self.clone, self.a)
+        message = str(raised.exception)
+        self.assertIn('%s is tagged v1.0.0' % self.a, message)
+        self.assertIn('operation=release', message)
+
+    def test_rejects_no_strict_tag(self):
+        other = self.root / 'other'
+        git(self.root, 'init', '-q', '--initial-branch=main', str(other))
+        git(other, 'config', 'user.name', 'Release Test')
+        git(other, 'config', 'user.email', 'release@example.com')
+        (other / 'only.txt').write_text('only\n')
+        git(other, 'add', 'only.txt')
+        git(other, 'commit', '-q', '-m', 'only')
+        head = git(other, 'rev-parse', 'HEAD')
+        git(other, 'tag', 'v1.2.0-rc1', head)
+        with self.assertRaises(candidate.CandidateError) as raised:
+            candidate.dev_version(other, head)
+        self.assertIn('no vX.Y.Z tag is reachable from %s' % head, str(raised.exception))
+
+
+class DevMode(Base):
+    def advance(self, name):
+        head = self.commit(name)
+        git(self.clone, 'push', '-q', 'origin', 'main')
+        git(self.clone, 'fetch', '-q', 'origin')
+        return head
+
+    def test_empty_sha_resolves_main_head(self):
+        head = self.advance('b.txt')
+        code, out = self.invoke(dev=True, version='', sha='')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out, 'version=1.1.0.dev1\ntag=\nsha=%s\nindex=\n' % head)
+        self.assertEqual(self.output.read_text(), out)
+        summary = self.summary.read_text()
+        self.assertTrue(summary.startswith('## Dev release candidate\n'))
+        for line in ('| Version | `1.1.0.dev1` |', '| Base tag | `v1.0.0` |',
+                     '| Distance | `1` |', '| Source SHA | `%s` |' % head,
+                     '| Index | `` |'):
+            self.assertIn(line, summary)
+
+    def test_ignores_remote_tags(self):
+        self.advance('b.txt')
+        missing = self.root / 'missing.git'
+        code, out = self.invoke(dev=True, version='', sha='',
+                                extra=('--remote', str(missing)))
+        self.assertEqual(code, 0, out)
+        self.assertIn('version=1.1.0.dev1\n', out)
+
+    def test_rejects_non_empty_version(self):
+        self.assert_rejected('leave release_version empty', dev=True, version='1.2.3')
+
+    def test_rejects_tagged_commit(self):
+        self.assert_rejected('operation=release', dev=True, version='', sha=self.a)
+
+    def test_rejects_bad_sha(self):
+        self.assert_rejected('40 character hex commit id', dev=True, version='', sha='abc')
+
+    def test_index_check_passes_when_absent(self):
+        self.advance('b.txt')
+        with patch.object(candidate, 'FETCH', lambda url: (404, b'')):
+            code, out = self.invoke(dev=True, version='', sha='', index='testpypi')
+        self.assertEqual(code, 0, out)
+        self.assertIn('index=testpypi', out)
+        self.assertIn('| Index | `testpypi` |', self.summary.read_text())
+
+    def test_index_check_rejects_existing_version(self):
+        self.advance('b.txt')
+        payload = json.dumps({'urls': [{
+            'filename': 'pyvsag-1.1.0.dev1-cp311-cp311-manylinux_2_28_x86_64.whl',
+            'digests': {'sha256': 'c' * 64},
+            'url': 'https://example.invalid/wheel',
+            'size': 1,
+        }]}).encode('utf-8')
+        with patch.object(candidate, 'FETCH', lambda url: (200, payload)):
+            code, out = self.invoke(dev=True, version='', sha='', index='testpypi')
+        self.assertEqual(code, 1, out)
+        self.assertIn('::error::', out)
+        self.assertIn('pyvsag 1.1.0.dev1 already exists on testpypi; dev versions are '
+                      'immutable — publish a newer main commit', out)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.summary.exists())
+
+    def test_index_check_reports_network_errors(self):
+        self.advance('b.txt')
+
+        def broken(url):
+            raise candidate.PublishError('cannot fetch %s: boom' % url)
+
+        with patch.object(candidate, 'FETCH', broken):
+            code, out = self.invoke(dev=True, version='', sha='', index='pypi')
+        self.assertEqual(code, 1, out)
+        self.assertIn('cannot fetch', out)
 
 
 if __name__ == '__main__':

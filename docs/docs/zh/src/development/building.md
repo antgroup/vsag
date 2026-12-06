@@ -482,6 +482,47 @@ release files” 任务成功的运行都具备；从未完成封存的运行只
 和已有 wheel——只上传缺失的部分；遇到哈希冲突或标签指向其他提交时会停止。恢复必须在原始运行
 摘要中显示的恢复截止时间之前发起；bundle、其报告和 intent 三个产物都保留 30 天。
 
+### 开发版发布（operation=dev）
+
+为了让用户能尝试 `main` 上尚未发布的改动，`Maintain` 或 `Admin` 可以手动把某个 `main` 提交的
+pyvsag wheel 发布到包索引；用户随后用 `pip install --pre pyvsag` 安装最新的开发版，或用
+`pip install pyvsag==<version>` 安装指定版本。
+
+启动方式：在 `main` 上进入 Actions → Release → Run workflow，选择 `operation=dev`，`release_version`
+留空，`source_sha` 可选（留空表示当前 `main` 的最新提交，否则必须是 `main` 上可达的完整 40 位 SHA）：
+
+```bash
+gh workflow run release.yml --ref main -f operation=dev
+gh workflow run release.yml --ref main -f operation=dev -f source_sha=<sha>
+```
+
+版本号由工作流自动推导为 `X.(Y+1).0.devN`：其中 `vX.Y.Z` 是该提交可达的最近稳定标签，`N` 是自该
+标签以来的提交数，例如 `v1.1.0` 之后有 240 个提交时版本为 `1.2.0.dev240`。这与 nightly TestPyPI
+构建使用同一套规则。已带标签的提交会被拒绝，请改用 `operation=release`。开发版属于预发布版本，
+因此直接执行 `pip install pyvsag` 仍会安装最新的稳定版。
+当 `VSAG_RELEASE_PYPI` 选择 TestPyPI（或未设置）时，wheel 只存在于 TestPyPI，需要让 pip 指向该
+索引，同时保留 PyPI 用于安装依赖：
+
+```bash
+pip install --index-url https://test.pypi.org/simple/ \
+    --extra-index-url https://pypi.org/simple/ pyvsag==<version>
+```
+
+工作流运行摘要会给出与本次发布索引对应的完整安装命令。
+
+dev 运行首先执行候选校验（角色、`main` 可达性，以及该版本尚未出现在索引上），随后构建三个
+wheel（Linux x86_64、Linux aarch64、macOS arm64），逐个校验（版本元数据，以及原生库中与提交匹配
+的 `git describe` 标记）并安装测试；接着 `dev-publish` 任务在 `release` 环境中等待审批，通过
+Trusted Publishing 上传到由仓库变量 `VSAG_RELEASE_PYPI` 选择的索引（`pypi` 或 `testpypi`，默认
+`testpypi`）；最后由各平台下载已发布的 wheel 并执行冒烟测试。
+
+dev 运行不会创建 git 标签，不会创建 GitHub Release，不会构建 C / C++ 产物包，也不会执行兼容性与
+并发校验。
+
+同一个版本只能发布一次，因此对同一提交重新运行会在候选校验阶段失败，请改为发布更新的 `main`
+提交。由于 nightly 的 pyvsag TestPyPI 工作流已经用同一套版本规则上传 `main` 构建，针对 nightly
+已发布过的提交、目标索引为 `testpypi` 的 dev 运行会按设计提前失败。
+
 ### 处理有缺陷的发布
 
 不要删除已发布的标签或 GitHub Release 记录：用户和镜像可能已经获取，移动或删除标签会破坏可

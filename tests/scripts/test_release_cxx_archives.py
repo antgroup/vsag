@@ -444,7 +444,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
                       publish['env']['BUNDLE_ARTIFACT_ID'])
 
     def test_release_jobs_share_the_candidate_condition(self):
-        expected = self.jobs['candidate']['if']
+        # The candidate also runs operation=dev; these archive jobs stay release-only.
+        expected = ("${{ github.event_name == 'workflow_dispatch' "
+                    "&& inputs.operation == 'release' }}")
         for name in ('cxx-archives', 'cxx-archive-verify', 'toolchain-installed-client'):
             with self.subTest(job=name):
                 self.assertEqual(self.jobs[name]['if'], expected)

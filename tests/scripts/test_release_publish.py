@@ -75,14 +75,18 @@ class ReleasePublishTests(unittest.TestCase):
         uploaders = [name for name, job in self.jobs.items()
                      if any('pypa/gh-action-pypi-publish' in str(step.get('uses', ''))
                             for step in job.get('steps', []))]
-        self.assertEqual(uploaders, ['publish'])
+        self.assertEqual(uploaders, ['publish', 'dev-publish'])
         self.assertEqual(self.publish['environment']['name'], 'release')
         self.assertEqual(self.publish['permissions']['id-token'], 'write')
+        # A development publication is approved by the same environment and Trusted Publisher.
+        dev_publish = self.jobs['dev-publish']
+        self.assertEqual(dev_publish['environment']['name'], 'release')
+        self.assertEqual(dev_publish['permissions']['id-token'], 'write')
 
     def test_workflow_dispatch_offers_recovery(self):
         dispatch = self.workflow[True]['workflow_dispatch']['inputs']
         self.assertEqual(dispatch['operation']['options'],
-                         ['release', 'recover', 'index'])
+                         ['release', 'dev', 'recover', 'index'])
         original = dispatch['original_run_id']
         self.assertEqual(original['type'], 'string')
         self.assertIs(original['required'], False)
@@ -93,8 +97,9 @@ class ReleasePublishTests(unittest.TestCase):
         candidate = self.jobs['candidate']
         self.assertEqual(job['runs-on'], 'ubuntu-24.04')
         self.assertEqual(job['permissions'], {'contents': 'read', 'actions': 'read'})
-        self.assertEqual(job['if'], candidate['if'].replace(
-            "inputs.operation == 'release'", "inputs.operation == 'recover'"))
+        # The candidate also runs operation=dev; the recovery gate itself stays release-shaped.
+        self.assertEqual(job['if'], "${{ github.event_name == 'workflow_dispatch' "
+                                    "&& inputs.operation == 'recover' }}")
         # Recovery is approved by the same role check as a new release.
         self.assertEqual(job['steps'][0], candidate['steps'][0])
         self.assertEqual(job['steps'][0]['id'], 'role')
