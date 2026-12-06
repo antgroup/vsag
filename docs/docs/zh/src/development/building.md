@@ -510,6 +510,27 @@ pip install --index-url https://test.pypi.org/simple/ \
 
 工作流运行摘要会给出与本次发布索引对应的完整安装命令。
 
+### 每周自动开发版发布
+
+`release.yml` 还会按计划在每周一 02:00 UTC（北京时间 10:00）自动运行，把当前 `main` 的最新提交
+发布为开发版，版本号规则、wheel 校验和发布后验证都与手动 `operation=dev` 运行一致。该计划任务
+只在 `antgroup/vsag` 仓库中运行。
+
+当 `main` 的最新提交已带标签，或其版本号已存在于索引上（即自上次开发版发布以来 `main` 上没有新
+提交）时，本次运行会被跳过，并以 “Dev release skipped” 摘要报告为成功。
+
+审批方式与手动运行不同：手动 dev 运行在 `release` 环境中等待审批，而计划运行通过 `dev-release`
+环境发布——该环境没有必需审批人，且只允许 `main` 分支。只有 dev 发布任务可以使用 `dev-release`，
+并且它会拒绝上传任何版本号不是开发版（`X.Y.0.devN`）的内容，因此该环境无法发布稳定版。
+
+维护者需要做一次性初始化配置：创建 `dev-release` 环境（部署分支仅限 `main`，不设必需审批人），
+并在 PyPI 上为 `pyvsag` 项目新增第二个 Trusted Publisher，仓库填 `antgroup/vsag`、工作流填
+`release.yml`、环境填 `dev-release`。缺少这一步时，计划任务的上传会在 Trusted Publishing 阶段
+失败。
+
+计划本身无法单独暂停，除非停用整个工作流；如需临时阻止，可由 Admin 给 `dev-release` 增加必需
+审批人，此后运行会像手动运行一样等待审批。
+
 dev 运行首先执行候选校验（角色、`main` 可达性，以及该版本尚未出现在索引上），随后构建三个
 wheel（Linux x86_64、Linux aarch64、macOS arm64），逐个校验（版本元数据，以及原生库中与提交匹配
 的 `git describe` 标记）并安装测试；接着 `dev-publish` 任务在 `release` 环境中等待审批，通过

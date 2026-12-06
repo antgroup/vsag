@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Release-candidate gate regressions: ref, role, version, SHA, ancestry, tag and dev checks."""
+"""Release-candidate gate regressions: ref, role, version, SHA, ancestry, tag, dev and
+scheduled checks."""
 import importlib.util
 import io
 import json
@@ -70,7 +71,8 @@ class Base(unittest.TestCase):
         return git(self.clone, 'rev-parse', 'HEAD')
 
     def invoke(self, repository='antgroup/vsag', ref='refs/heads/main', roles=('maintain',),
-               version='2.3.4', sha=None, extra=(), dev=False, index=None):
+               version='2.3.4', sha=None, extra=(), dev=False, index=None,
+               scheduled=False):
         args = ['--repository', repository, '--ref', ref]
         for role in roles:
             args += ['--role', role]
@@ -78,6 +80,8 @@ class Base(unittest.TestCase):
                  '--git-dir', str(self.clone)]
         if dev:
             args.append('--dev')
+        if scheduled:
+            args.append('--scheduled')
         if index is not None:
             args += ['--index', index]
         args += list(extra)
@@ -103,7 +107,7 @@ class Success(Base):
     def test_outputs_and_summary(self):
         code, out = self.invoke()
         self.assertEqual(code, 0, out)
-        self.assertEqual(out, 'version=2.3.4\ntag=v2.3.4\nsha=%s\n' % self.a)
+        self.assertEqual(out, 'version=2.3.4\ntag=v2.3.4\nsha=%s\npublish=true\n' % self.a)
         self.assertEqual(self.output.read_text(), out)
         summary = self.summary.read_text()
         self.assertTrue(summary.startswith('## Release candidate\n'))
@@ -235,7 +239,7 @@ class DevMode(Base):
         head = self.advance('b.txt')
         code, out = self.invoke(dev=True, version='', sha='')
         self.assertEqual(code, 0, out)
-        self.assertEqual(out, 'version=1.1.0.dev1\ntag=\nsha=%s\nindex=\n' % head)
+        self.assertEqual(out, 'version=1.1.0.dev1\ntag=\nsha=%s\nindex=\npublish=true\n' % head)
         self.assertEqual(self.output.read_text(), out)
         summary = self.summary.read_text()
         self.assertTrue(summary.startswith('## Dev release candidate\n'))
@@ -296,6 +300,91 @@ class DevMode(Base):
             code, out = self.invoke(dev=True, version='', sha='', index='pypi')
         self.assertEqual(code, 1, out)
         self.assertIn('cannot fetch', out)
+
+
+class Scheduled(Base):
+    """The weekly run reports a skip, not an error, when a dev release has nothing to publish."""
+
+    def advance(self, name):
+        head = self.commit(name)
+        git(self.clone, 'push', '-q', 'origin', 'main')
+        git(self.clone, 'fetch', '-q', 'origin')
+        return head
+
+    def payload(self, filename):
+        return json.dumps({'urls': [{
+            'filename': filename,
+            'digests': {'sha256': 'c' * 64},
+            'url': 'https://example.invalid/wheel',
+            'size': 1,
+        }]}).encode('utf-8')
+
+    def test_tagged_head_skips(self):
+        code, out = self.invoke(dev=True, version='', sha='', roles=(), scheduled=True)
+        self.assertEqual(code, 0, out)
+        reason = '%s is tagged v1.0.0' % self.a
+        self.assertIn('::notice::Skipping the scheduled dev release: ' + reason, out)
+        expected = 'version=\ntag=\nsha=%s\nindex=\npublish=false\n' % self.a
+        self.assertEqual(self.output.read_text(), expected)
+        self.assertTrue(out.endswith(expected))
+        summary = self.summary.read_text()
+        self.assertTrue(summary.startswith('## Dev release skipped\n\n'))
+        self.assertIn(reason, summary)
+
+    def test_existing_version_skips(self):
+        head = self.advance('b.txt')
+        payload = self.payload('pyvsag-1.1.0.dev1-cp311-cp311-manylinux_2_28_x86_64.whl')
+        with patch.object(candidate, 'FETCH', lambda url: (200, payload)):
+            code, out = self.invoke(dev=True, version='', sha='', roles=(),
+                                    index='testpypi', scheduled=True)
+        self.assertEqual(code, 0, out)
+        reason = ('pyvsag 1.1.0.dev1 already exists on testpypi '
+                  '(no new main commits since the last dev release)')
+        self.assertIn('::notice::Skipping the scheduled dev release: ' + reason, out)
+        self.assertEqual(self.output.read_text(),
+                         'version=1.1.0.dev1\ntag=\nsha=%s\nindex=testpypi\npublish=false\n'
+                         % head)
+        self.assertIn(reason, self.summary.read_text())
+
+    def test_fresh_version_publishes(self):
+        head = self.advance('b.txt')
+        with patch.object(candidate, 'FETCH', lambda url: (404, b'')):
+            code, out = self.invoke(dev=True, version='', sha='', roles=(),
+                                    index='testpypi', scheduled=True)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('::notice::', out)
+        self.assertEqual(self.output.read_text(),
+                         'version=1.1.0.dev1\ntag=\nsha=%s\nindex=testpypi\npublish=true\n'
+                         % head)
+        self.assertIn('## Dev release candidate', self.summary.read_text())
+
+    def test_index_network_error_still_fails(self):
+        self.advance('b.txt')
+
+        def broken(url):
+            raise candidate.PublishError('cannot fetch %s: boom' % url)
+
+        with patch.object(candidate, 'FETCH', broken):
+            code, out = self.invoke(dev=True, version='', sha='', roles=(), index='pypi',
+                                    scheduled=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn('::error::', out)
+        self.assertIn('cannot fetch', out)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_scheduled_without_dev(self):
+        self.assert_rejected('--scheduled is only valid with --dev', roles=(), scheduled=True)
+
+    def test_rejects_scheduled_with_role(self):
+        self.assert_rejected('a scheduled run has no initiator role to check', dev=True,
+                             version='', sha='', scheduled=True)
+
+    def test_rejects_scheduled_with_sha(self):
+        self.assert_rejected('a scheduled dev release always builds the main head', dev=True,
+                             version='', sha=self.a, roles=(), scheduled=True)
+
+    def test_rejects_missing_role(self):
+        self.assert_rejected('no role was given', roles=())
 
 
 if __name__ == '__main__':

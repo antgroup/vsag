@@ -430,7 +430,12 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
     TAG = 'bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh"'
 
     def test_release_wheel_jobs_pin_and_tag_the_candidate(self):
-        release = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'release'}
+        # The candidate decides whether a run publishes; the wheel jobs only consume that decision.
+        release = {'needs.candidate.outputs.publish': 'true'}
+        dispatch = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'release'}
+        self.assertTrue(condition('release.yml', 'candidate', dispatch))
+        self.assertTrue(condition('release.yml', 'candidate',
+                                  dict(dispatch, **{'inputs.operation': 'dev'})))
         for name in self.JOBS:
             body = job('release.yml', name)
             with self.subTest(job=name):
@@ -442,9 +447,8 @@ class ReleaseWheelWorkflowTests(unittest.TestCase):
                 self.assertIn('Extract release tooling from the workflow commit', body)
                 self.assertTrue(condition('release.yml', name, release))
                 self.assertFalse(condition('release.yml', name,
-                                           dict(release, **{'inputs.operation': 'index'})))
-                self.assertFalse(condition('release.yml', name,
-                                           {'github.event_name': 'push'}))
+                                           {'needs.candidate.outputs.publish': 'false'}))
+                self.assertFalse(condition('release.yml', name, {}))
                 tag = body.index(self.TAG)
                 extraction = body.index('Extract release tooling from the workflow commit')
                 self.assertGreater(extraction, body.index('- uses: actions/checkout'))
