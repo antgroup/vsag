@@ -342,14 +342,16 @@ change is part of this migration.
 ## Consolidated checks and event isolation
 
 Code checks are grouped by `pr-ci.yml` (PR CI) and `main-ci.yml` (Branch CI).
-PR CI has exactly six top-level jobs: Select CI route, CI Routing Tests, Select
+PR CI has seven top-level jobs: Check PR CI admission, Select CI route, CI Routing Tests, Select
 checks, Community, Team and PR CI Gate. Docs, SIMD Coverage and Lite live inside
 Community, which denotes hosted resources and still runs for Team-routed PRs.
 They execute once and do not extend the internal Team concurrency lock.
-Metadata validation lives in `pr-issue-link.yml` (PR Metadata), and manual entry
+Metadata validation lives in `pr-issue-link.yml` (PR Metadata), administrator
+emergency overrides live in `pr-ci-emergency.yml` (PR CI Emergency Override), and manual entry
 points live in `manual-checks.yml` (Manual Checks). Body/title and label edits
-only trigger PR Metadata, never an empty PR CI run. PR CI listens only to
-opened, reopened and synchronize events. After changing the target branch,
+only trigger PR Metadata, never an empty PR CI run. PR CI listens to
+`pull_request` (`opened`, `reopened`, `synchronize`, `ready_for_review`, `converted_to_draft`)
+and `pull_request_review` (`submitted`, `dismissed`) events (still excluding `edited`). After changing the target branch,
 push a new commit (an empty commit is sufficient) to validate the new base;
 do not rely on a successful Gate from the previous target branch.
 Job names are short and fixed; only Lite includes its matrix mode.
@@ -777,3 +779,70 @@ and reporting path as manual regression. The intended 17:01–03:01 window may s
 when GitHub delays dispatch; the ten-hour allowance is measured from attempt start.
 
 Daily diagnostic identity (source SHA, run ID, attempt, job and job status) is required. Missing identity fails with an explicit diagnostic; optional compiler-cache measurements may be unavailable without failing collection. Full functional inventories must match every configured quarantine exactly; stale or core-targeted rules fail planning instead of silently disappearing.
+
+## Dual-bot review admission for main-target PR CI
+
+Tracked in [#3268](https://github.com/antgroup/vsag/issues/3268). When enabled, pull requests targeting canonical `antgroup/vsag:main` run only the lightweight, checkout-free `Check PR CI admission` (`admit`) job until both designated reviewers (`vsag-bot`, account ID `276218163`, and `vsag-lgtm`, account ID `39795306`) hold active, non-dismissed, non-superseded `APPROVED` reviews on the exact current PR head SHA. Version branches (`0.*`), other non-`main` target branches, and manual `workflow_dispatch` runs retain their existing behavior.
+
+### Policy configuration and rollout
+
+The policy lives in a dedicated file, `.github/ci-approval.json`, read from canonical `antgroup/vsag` `main` at a single resolved commit SHA (keeping `.github/ci-routing.json` unchanged so open PRs using older router revisions do not reject unknown keys):
+
+```json
+{
+  "enabled": false,
+  "pilot_prs": null,
+  "required_reviewers": [
+    { "id": 276218163, "login": "vsag-bot" },
+    { "id": 39795306, "login": "vsag-lgtm" }
+  ]
+}
+```
+
+- Set `"enabled": true` with `"pilot_prs": [<pr_number>, ...]` to validate on specific PRs first, then `"pilot_prs": null` for all `main`-targeted PRs.
+- To roll back globally, set `"enabled": false` on canonical `main`.
+- Rotating `required_reviewers` account IDs requires updating both `.github/ci-approval.json` and the matching reviewer-ID literals in `.github/workflows/pr-ci.yml` (`admit.concurrency` and `CONCURRENCY_REVIEWER_IDS`), enforced by `tests/scripts/ci_pr_approval.test.cjs`.
+- Any API error, missing file, or schema validation failure on an enforced `main` PR **fails closed**: no builds or tests start, `PR CI Gate` is not published, and the job reports recovery via **Re-run all jobs**.
+
+### Event concurrency, deduplication, and Gate identity
+
+- **Cancellation vs. queuing:** Workflow-level `pr-ci-<PR>` (`cancel-in-progress: true`) is reserved strictly for code-revision `pull_request` events (`opened`, `reopened`, `synchronize`) so review events and draft toggles can never evict pending `synchronize` runs or cancel newer-head CI before live state is verified. Reviews and draft toggles stay isolated at workflow level (`pr-ci-event-<run_id>`) while `admit` serializes same-head `main` PR and designated-bot events in FIFO order (`pr-ci-admit-<PR>-<head_sha>`, `queue: max`, `cancel-in-progress: false`). Execution concurrency is scoped per `(PR, head_sha)` (`pr-ci-exec-community-<PR>-<head_sha>` covering both `select-checks` and `community`, and `vsag-team-pr-<PR>-<head_sha>` for slotted `team`), and `cancel-community` / `cancel-team` fan out via dynamic matrix over exact `cancel_community_shas` / `cancel_team_shas` (including `event.before` plus any active older-head `pr-ci.yml` runs on the same PR discovered across skipped intermediate `synchronize` pushes, or the revoked/drafted head SHA), so a delayed old-head revocation can never cancel a newer head's CI while rapid multi-pushes still cancel obsolete review-triggered builds. Approval-enforced PRs require slotted Team dispatch (`slot_app_id != ''`) to run on Team so `cancel-team` always targets the exact execution group without locking or disturbing the legacy shared `vsag-team-vm` queue (otherwise Linux checks run on Community CI). Unrelated reviews (human comments/approvals, bot `COMMENTED` reviews, or non-`main` reviews) stay isolated in `pr-ci-admit-noop-<run_id>`.
+- **Gate isolation:** Non-admitted runs (waiting, draft, closed, retargeted, stale SHA, duplicate, or admission error) instantiate `PR CI Admission` via the `gate` matrix instead of `PR CI Gate`. Skipped downstream checks never produce a passing `PR CI Gate`, and unrelated reviews never overwrite an existing passing or failing `PR CI Gate`.
+- **Revocation and live re-verification:** Draft PRs remain blocked until `ready_for_review` with dual approval, and obsolete `converted_to_draft` events arriving after a PR is already marked ready (`pr.draft == false`) exit as `stale_event` without cancelling active CI. If a designated bot revokes approval (`dismissed` or `changes_requested`) after `PR CI Gate` already passed for that head SHA—even while the PR is a draft, or when a subsequent `ready_for_review` observes a stale passing Gate without current approvals—the workflow emits a failing `PR CI Gate` to prevent merging an unapproved revision. If revocation verification hits an API error, `PR CI Gate` fails closed as well. If a bot immediately re-approves while a revocation transition or a cancelled/pre-revocation run is still finishing, `admit` defers admission until the revocation transition completes, distinguishes healthy active runs from invalidated runs (dating reruns by their current attempt start rather than original `created_at`), ignores pre-revocation passing Gates and revocation-only failed Gates, and admits replacement CI cleanly. Before a replacement `PR CI Gate` publishes `success`, it settles any older invalidated or revocation run still active on the same `head_sha` (bounded poll, failing closed on timeout) so a late failing Gate can never supersede replacement success. Live PR state, frozen `head_sha`, strict `.github/ci-approval.json` schema validation, and approval/override+timeline validity are re-verified at every execution handoff: at the end of `select-checks`, at the start of `pr-ci-community.yml`'s `changes` job before hosted builds, in `pr-ci-team.yml`'s hosted `slot` job before self-hosted builds, and finally inside `PR CI Gate`.
+- **Trust boundary:** Like `route`, inline admission in `pr-ci.yml` is not an authorization boundary against PRs that edit `.github/workflows/pr-ci.yml` itself; workflow integrity is enforced externally by **Require approval for all outside collaborators** (fork PRs), `main`'s `require_code_owner_review` ruleset with `.github/CODEOWNERS`, and the Team CI Slot Dispatcher's workflow-digest review (self-hosted Team runners).
+- **Retries:** Automatic deduplication prevents duplicate runs on `run_attempt == 1`; clicking **Re-run all jobs** (`run_attempt > 1`) bypasses deduplication while still re-verifying live approval or override state.
+
+### Administrator emergency override
+
+When a review bot is unavailable, a repository administrator (`admin` permission on `antgroup/vsag`) can bypass only the dual-bot wait—never CI checks, fork workflow approvals, Team workflow digest review, or `PR CI Gate`—by posting a single-line comment on the PR:
+
+```text
+/ci emergency-run <40-char-lowercase-head-sha> <reason>
+```
+
+`.github/workflows/pr-ci-emergency.yml` runs on canonical `main` (`issue_comment: [created]`, no PR checkout), rejects workflow reruns (`run_attempt > 1`), verifies that the triggering actor matches the command author and holds live `admin` permission via `repos.getCollaboratorPermissionLevel`, verifies the PR is open, non-draft, targets `antgroup/vsag:main`, and matches the exact pinned `head_sha`, pins `grantedAt` to the immutable `comment.created_at`, then publishes a neutral `PR CI Emergency Override` Check Run on `head_sha` and posts a confirmation comment linking an override-capable `pull_request` PR CI run matched to that PR number. The administrator then selects **Re-run all jobs** on that PR CI run. `admit`, `slot`, and `PR CI Gate` independently cross-verify the Check Run against the originating `run_attempt == 1` `pr-ci-emergency.yml` `issue_comment` run on `main`, the exact PR comment, and an event-independent per-head revocation cutoff derived from both designated-bot `CHANGES_REQUESTED` timestamps and `review_dismissed` PR timeline timestamps (`issues.listEventsForTimeline`); pushing a new commit or any newer bot `CHANGES_REQUESTED` or review dismissal invalidates the override across every workflow rerun regardless of which event originated the run.
+
+### External Team CI Slot Dispatcher contract
+
+Before enabling `.github/ci-approval.json` for Team-routed `main` PRs, verify that the external Team CI Slot Dispatcher (GitHub App `5831739`):
+
+1. Accepts workflow runs triggered by **`pull_request_review`** in addition to `pull_request` (resolving the PR number, `headSha` from `pull_request.head.sha`, and `testSha` from the workflow run's `head_sha` / `refs/pull/<N>/merge` consistently with `pull_request`).
+2. Approves the updated workflow digests of `.github/workflows/pr-ci.yml` and `.github/workflows/pr-ci-team.yml`.
+
+### Validation for dual-bot admission
+
+```bash
+node --test \
+  tests/scripts/ci_runner_route.test.cjs \
+  tests/scripts/ci_team_slot.test.cjs \
+  tests/scripts/ci_pr_approval.test.cjs \
+  tests/scripts/ci_emergency_override.test.cjs \
+  tests/scripts/hosted_cache_policy.test.cjs
+python3 -m unittest \
+  tests/scripts/test_checks_policy.py \
+  tests/scripts/test_team_workflow.py \
+  tests/scripts/test_workflow_entries.py \
+  tests/scripts/test_dependency_workflows.py
+node .github/scripts/check-docs.mjs
+```
+

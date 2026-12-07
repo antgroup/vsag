@@ -14,6 +14,12 @@ on:
       slot-app-id:
         type: string
         default: ''
+      approval-enforced:
+        type: boolean
+        default: false
+      admitted-head-sha:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -115,13 +121,19 @@ jobs:
   slot:
     name: Acquire Team CI slot
     # Read the dispatcher's receipt for this exact run attempt before selecting
-    # a self-hosted runner. Callers without the App ID use the supplied runner.
+    # a self-hosted runner. When approval enforcement is enabled without a slot
+    # dispatcher (legacy vsag-team-vm queue), this hosted job still re-verifies
+    # live PR state and dual-bot approval/override before build starts.
     needs: changes
-    if: inputs.slot-app-id != '' && needs.changes.outputs.cpp == 'true'
+    if: (inputs.slot-app-id != '' || inputs.approval-enforced) && needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       checks: read
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
     outputs:
       runner: ${{ steps.wait.outputs.runner }}
     steps:
@@ -129,10 +141,12 @@ jobs:
         id: wait
         env:
           SLOT_APP_ID: ${{ inputs.slot-app-id }}
+          APPROVAL_ENFORCED: ${{ inputs.approval-enforced }}
+          ADMITTED_HEAD_SHA: ${{ inputs.admitted-head-sha }}
         with:
           script: |
             const expected = {
-              appId: process.env.SLOT_APP_ID,
+              appId: process.env.SLOT_APP_ID || "",
               repository: `${context.repo.owner}/${context.repo.repo}`,
               repositoryId: String(context.payload.repository?.id),
               pullRequest: String(context.payload.pull_request?.number),
@@ -141,12 +155,19 @@ jobs:
               headSha: process.env.TEAM_HEAD_SHA,
               testSha: process.env.TEAM_TEST_SHA,
             };
+            const approvalEnforced = process.env.APPROVAL_ENFORCED === "true";
+            const admittedHeadSha = process.env.ADMITTED_HEAD_SHA || "";
+            const hasSlotDispatcher = expected.appId !== "";
             const decimal = /^[1-9][0-9]{0,19}$/;
             const sha = /^[a-f0-9]{40}$/;
-            if (context.eventName !== "pull_request" || expected.repository !== "antgroup/vsag" ||
+            if ((context.eventName !== "pull_request" && context.eventName !== "pull_request_review") ||
+                expected.repository !== "antgroup/vsag" ||
                 context.payload.pull_request?.base?.ref !== "main" ||
-                !["appId", "repositoryId", "pullRequest", "runId", "attempt"].every(k => decimal.test(expected[k])) ||
-                !sha.test(expected.headSha) || !sha.test(expected.testSha)) {
+                (!hasSlotDispatcher && !approvalEnforced) ||
+                (hasSlotDispatcher && !decimal.test(expected.appId)) ||
+                !["repositoryId", "pullRequest", "runId", "attempt"].every(k => decimal.test(expected[k])) ||
+                !sha.test(expected.headSha) || !sha.test(expected.testSha) ||
+                (approvalEnforced && admittedHeadSha !== expected.headSha)) {
               throw new Error("Invalid Team CI slot context");
             }
 
@@ -198,6 +219,221 @@ jobs:
             }
             // END SLOT RECEIPT
 
+            const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
+            // BEGIN APPROVAL POLICY VALIDATOR
+            const validateApprovalPolicy = (raw) => {
+              const policy = JSON.parse(raw);
+              if (!policy || Array.isArray(policy) || typeof policy !== 'object') {
+                throw new Error('approval policy must be a JSON object');
+              }
+              const keys = Object.keys(policy).sort().join(',');
+              if (keys !== 'enabled,pilot_prs,required_reviewers') {
+                throw new Error('approval policy schema mismatch');
+              }
+              if (typeof policy.enabled !== 'boolean') {
+                throw new Error('approval policy enabled must be a boolean');
+              }
+              if (policy.pilot_prs !== null) {
+                if (!Array.isArray(policy.pilot_prs) || policy.pilot_prs.length > 1000 ||
+                    !policy.pilot_prs.every(n => Number.isSafeInteger(n) && n > 0)) {
+                  throw new Error('approval policy pilot_prs must be null or positive PR numbers');
+                }
+              }
+              if (!Array.isArray(policy.required_reviewers) ||
+                  policy.required_reviewers.length < 1 || policy.required_reviewers.length > 20) {
+                throw new Error('approval policy required_reviewers must be a non-empty array');
+              }
+              const seenIds = new Set();
+              const seenLogins = new Set();
+              for (const reviewer of policy.required_reviewers) {
+                if (!reviewer || Array.isArray(reviewer) || typeof reviewer !== 'object' ||
+                    Object.keys(reviewer).sort().join(',') !== 'id,login' ||
+                    !Number.isSafeInteger(reviewer.id) || reviewer.id <= 0 ||
+                    typeof reviewer.login !== 'string' || !LOGIN_RE.test(reviewer.login)) {
+                  throw new Error('invalid required_reviewers entry');
+                }
+                const lower = reviewer.login.toLowerCase();
+                if (seenIds.has(reviewer.id) || seenLogins.has(lower)) {
+                  throw new Error('duplicate required_reviewers entry');
+                }
+                seenIds.add(reviewer.id);
+                seenLogins.add(lower);
+              }
+              return policy;
+            };
+            // END APPROVAL POLICY VALIDATOR
+
+            async function verifyLiveApproval() {
+              const {data: pr} = await github.rest.pulls.get({
+                owner: "antgroup",
+                repo: "vsag",
+                pull_number: Number(expected.pullRequest),
+              });
+              if (pr.state !== "open" || pr.draft ||
+                  pr.base?.repo?.full_name !== "antgroup/vsag" ||
+                  pr.base?.ref !== "main" ||
+                  pr.head?.sha !== expected.headSha) {
+                core.setFailed(`Team CI aborted before execution: PR #${expected.pullRequest} state or head SHA changed while queued.`);
+                return false;
+              }
+              const {data: main} = await github.rest.repos.getCommit({
+                owner: "antgroup",
+                repo: "vsag",
+                ref: "main",
+              });
+              const {data: policyFile} = await github.rest.repos.getContent({
+                owner: "antgroup",
+                repo: "vsag",
+                path: ".github/ci-approval.json",
+                ref: main.sha,
+              });
+              if (policyFile.type !== "file" || policyFile.encoding !== "base64" ||
+                  !Number.isSafeInteger(policyFile.size) || policyFile.size < 0 || policyFile.size > 16384) {
+                throw new Error("Invalid approval policy file while rechecking queued Team work");
+              }
+              const policy = validateApprovalPolicy(Buffer.from(policyFile.content, "base64").toString("utf8"));
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner: "antgroup",
+                repo: "vsag",
+                pull_number: Number(expected.pullRequest),
+                per_page: 100,
+              });
+              let latestBlockingMs = 0;
+              const dismissedReviewIds = new Set();
+              const headDismissedIds = new Set();
+              const missing = [];
+              for (const reviewer of policy.required_reviewers) {
+                const relevant = (reviews || []).filter(r =>
+                  r?.user?.id === reviewer.id &&
+                  ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(String(r.state || "").toUpperCase())
+                );
+                relevant.sort((a, b) => {
+                  const ta = Date.parse(a.submitted_at || "") || 0;
+                  const tb = Date.parse(b.submitted_at || "") || 0;
+                  if (ta !== tb) return ta - tb;
+                  return (Number(a.id) || 0) - (Number(b.id) || 0);
+                });
+                for (const r of relevant) {
+                  const st = String(r.state || "").toUpperCase();
+                  if (st === "CHANGES_REQUESTED") {
+                    const ts = Date.parse(r.submitted_at || "");
+                    if (Number.isFinite(ts) && ts > latestBlockingMs) latestBlockingMs = ts;
+                  } else if (st === "DISMISSED") {
+                    const revId = Number(r.id);
+                    if (Number.isSafeInteger(revId) && revId > 0) {
+                      dismissedReviewIds.add(revId);
+                      if (r.commit_id === expected.headSha) headDismissedIds.add(revId);
+                    }
+                  }
+                }
+                const latest = relevant[relevant.length - 1];
+                if (!latest || String(latest.state || "").toUpperCase() !== "APPROVED" || latest.commit_id !== expected.headSha) {
+                  missing.push(`@${reviewer.login}`);
+                }
+              }
+              if (missing.length > 0) {
+                const overrideChecks = await github.paginate(github.rest.checks.listForRef, {
+                  owner: "antgroup",
+                  repo: "vsag",
+                  ref: expected.headSha,
+                  check_name: "PR CI Emergency Override",
+                  app_id: 15368,
+                  filter: "all",
+                  per_page: 100,
+                });
+                const prefix = `override/pr/${expected.repositoryId}/${expected.pullRequest}/${expected.headSha}/`;
+                const overrideCandidates = (overrideChecks || [])
+                  .filter(c =>
+                    c?.name === "PR CI Emergency Override" && c?.app?.id === 15368 &&
+                    c?.head_sha === expected.headSha && c?.status === "completed" &&
+                    c?.conclusion === "neutral" && typeof c?.external_id === "string" &&
+                    c.external_id.startsWith(prefix) && typeof c?.output?.text === "string" &&
+                    c.output.text.length <= 4096
+                  )
+                  .sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+                let latestRevocationMs = latestBlockingMs;
+                if (overrideCandidates.length > 0 && dismissedReviewIds.size > 0) {
+                  const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                    owner: "antgroup",
+                    repo: "vsag",
+                    issue_number: Number(expected.pullRequest),
+                    per_page: 100,
+                  });
+                  const matchedDismissedIds = new Set();
+                  for (const ev of timeline || []) {
+                    if (ev?.event !== "review_dismissed") continue;
+                    const revId = Number(ev?.dismissed_review?.review_id);
+                    if (!dismissedReviewIds.has(revId)) continue;
+                    const ts = Date.parse(ev.created_at || "");
+                    if (!Number.isFinite(ts)) {
+                      throw new Error("Dismissed review timeline event timestamp unavailable");
+                    }
+                    matchedDismissedIds.add(revId);
+                    if (ts > latestRevocationMs) latestRevocationMs = ts;
+                  }
+                  for (const headDismissedId of headDismissedIds) {
+                    if (!matchedDismissedIds.has(headDismissedId)) {
+                      throw new Error("Dismissed review timestamp unavailable in PR timeline");
+                    }
+                  }
+                }
+                let overrideValid = false;
+                const cmdRe = /^\/ci[ \t]+emergency-run[ \t]+([0-9a-f]{40})[ \t]+([^\r\n]+)$/;
+                for (const c of overrideCandidates) {
+                  let payload;
+                  try { payload = JSON.parse(c.output.text); } catch { continue; }
+                  const grantedMs = Date.parse(payload?.grantedAt || "");
+                  if (!payload || payload.schemaVersion !== 1 ||
+                      payload.repository !== "antgroup/vsag" ||
+                      payload.repositoryId !== expected.repositoryId ||
+                      payload.pullRequest !== expected.pullRequest ||
+                      payload.headSha !== expected.headSha ||
+                      !decimal.test(String(payload.commentId)) ||
+                      !decimal.test(String(payload.workflowRunId)) ||
+                      c.external_id !== `${prefix}${payload.commentId}` ||
+                      !Number.isFinite(grantedMs) ||
+                      (latestRevocationMs > 0 && latestRevocationMs >= grantedMs)) {
+                    continue;
+                  }
+                  const {data: run} = await github.rest.actions.getWorkflowRun({
+                    owner: "antgroup", repo: "vsag", run_id: Number(payload.workflowRunId),
+                  });
+                  if (run?.event !== "issue_comment" || run?.head_branch !== "main" ||
+                      run?.head_repository?.full_name !== "antgroup/vsag" ||
+                      run?.path !== ".github/workflows/pr-ci-emergency.yml" ||
+                      run?.status !== "completed" || run?.conclusion !== "success" ||
+                      (run?.run_attempt !== undefined && run.run_attempt !== 1) ||
+                      run?.actor?.login?.toLowerCase() !== String(payload.actor || "").toLowerCase()) {
+                    continue;
+                  }
+                  const {data: comment} = await github.rest.issues.getComment({
+                    owner: "antgroup", repo: "vsag", comment_id: Number(payload.commentId),
+                  });
+                  const cmdMatch = (typeof comment?.body === "string" ? comment.body.trim() : "").match(cmdRe);
+                  if (cmdMatch && cmdMatch[1] === expected.headSha &&
+                      cmdMatch[2].trim() === String(payload.reason || "").trim() &&
+                      (typeof comment?.created_at !== "string" || comment.created_at === payload.grantedAt) &&
+                      typeof comment?.issue_url === "string" &&
+                      comment.issue_url.endsWith(`/repos/antgroup/vsag/issues/${expected.pullRequest}`) &&
+                      comment?.user?.login?.toLowerCase() === String(payload.actor || "").toLowerCase()) {
+                    overrideValid = true;
+                    break;
+                  }
+                }
+                if (!overrideValid) {
+                  core.setFailed(`Team CI aborted before execution: required bot approval no longer holds for ${expected.headSha} (missing: ${missing.join(", ")}).`);
+                  return false;
+                }
+              }
+              return true;
+            }
+
+            if (!hasSlotDispatcher) {
+              core.info("Legacy Team queue (no slot dispatcher): re-verifying live approval before build.");
+              await verifyLiveApproval();
+              return;
+            }
+
             const deadline = Date.now() + 55 * 60 * 1000;
             const retryable = new Set([404, 408, 429, 500, 502, 503, 504]);
             let lastApiStatus = null;
@@ -225,6 +461,9 @@ jobs:
                 }
                 const receipt = readAllocation(checks, expected, Date.now());
                 if (receipt) {
+                  if (approvalEnforced && !(await verifyLiveApproval())) {
+                    return;
+                  }
                   core.setOutput("runner", receipt.runner);
                   core.info(`Assigned Team CI slot ${receipt.slot}`);
                   return;
@@ -244,7 +483,7 @@ jobs:
     needs: [changes, slot]
     if: >-
       !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.cpp == 'true' &&
-      ((inputs.slot-app-id == '' && needs.slot.result == 'skipped') ||
+      ((inputs.slot-app-id == '' && ((!inputs.approval-enforced && needs.slot.result == 'skipped') || (inputs.approval-enforced && needs.slot.result == 'success'))) ||
        (inputs.slot-app-id != '' && needs.slot.result == 'success' && needs.slot.outputs.runner != ''))
     runs-on: ${{ inputs.slot-app-id != '' && needs.slot.outputs.runner || inputs.runner }}
     timeout-minutes: 120

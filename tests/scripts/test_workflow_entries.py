@@ -55,17 +55,25 @@ def expression(text, values):
 class EntryTests(unittest.TestCase):
     def test_community_cancels_with_superseded_run_but_keeps_manual_checks(self):
         for cancelled in (False, True):
-            for route in ('success', 'skipped', 'failure', 'cancelled'):
-                for selected in ('success', 'skipped', 'failure', 'cancelled'):
-                    values = {'cancelled()': cancelled, 'needs.route.result': route,
-                              'needs.select-checks.result': selected}
-                    with self.subTest(cancelled=cancelled, route=route, selected=selected):
-                        self.assertEqual(condition('pr-ci.yml', 'community', values),
-                                         not cancelled and selected == 'success'
-                                         and route in ('success', 'skipped'))
-                        # Final reporting must still expose incomplete/cancelled results.
-                        self.assertTrue(condition('pr-ci.yml', 'gate', values))
-        self.assertIn('cancel-in-progress: true', (ROOT / '.github/workflows/pr-ci.yml').read_text())
+            for admit_result in ('success', 'failure'):
+                for admitted in ('true', 'false'):
+                    for route in ('success', 'skipped', 'failure', 'cancelled'):
+                        for selected in ('success', 'skipped', 'failure', 'cancelled'):
+                            values = {'cancelled()': cancelled,
+                                      'needs.admit.result': admit_result,
+                                      'needs.admit.outputs.admitted': admitted,
+                                      'needs.route.result': route,
+                                      'needs.select-checks.result': selected}
+                            with self.subTest(cancelled=cancelled, admit=admit_result, admitted=admitted,
+                                              route=route, selected=selected):
+                                self.assertEqual(condition('pr-ci.yml', 'community', values),
+                                                 not cancelled and admit_result == 'success'
+                                                 and admitted == 'true'
+                                                 and selected == 'success'
+                                                 and route in ('success', 'skipped'))
+                                # Final reporting must still expose incomplete/cancelled results.
+                                self.assertTrue(condition('pr-ci.yml', 'gate', values))
+        self.assertIn('cancel-in-progress:', (ROOT / '.github/workflows/pr-ci.yml').read_text())
 
     def test_python_pr_paths_select_build_inputs_not_unrelated_ci_helpers(self):
         changes = job('pr-ci-community.yml', 'changes')
@@ -170,7 +178,8 @@ class EntryTests(unittest.TestCase):
             self.assertIn('tests/scripts/' + module + '.py', body)
         self.assertNotIn('download-artifact', body)
         self.assertNotIn('python-wheel-build', body)
-        self.assertNotIn('needs:', body)
+        self.assertIn('needs: admit', body)
+        self.assertNotIn('needs: [', body)
         team = job('pr-ci-team.yml', 'checks')
         self.assertIn('python3 -m unittest tests/scripts/test_daily_workflow.py', team)
 
@@ -204,7 +213,7 @@ class EntryTests(unittest.TestCase):
             self.assertTrue(any(matches(path, pat) for path in paths for pat in patterns))
 
     def test_exact_workflow_files_and_local_workflow_targets_exist(self):
-        expected = {'pr-ci.yml', 'pr-ci-team.yml', 'pr-ci-community.yml', 'pr-issue-link.yml',
+        expected = {'pr-ci.yml', 'pr-ci-team.yml', 'pr-ci-community.yml', 'pr-ci-emergency.yml', 'pr-issue-link.yml',
                     'main-ci.yml', 'nightly-ci.yml', 'nightly-performance.yml', 'manual-checks.yml', 'release.yml',
                     'maintenance.yml', 'update-ci-image.yml', 'pyvsag-testpypi.yml'}
         files = list((ROOT / '.github/workflows').glob('*.y*ml'))

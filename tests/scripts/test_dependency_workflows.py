@@ -453,7 +453,11 @@ class LeanPrChecksTest(unittest.TestCase):
             build_result = "success" if name == "test-python-x86" and self.selected(
                 "build-python-x86", base=base, event=event, team=team, cpp=cpp,
                 python=python, cmake=cmake, format_result=format_result) else "skipped"
-        values = {"github.base_ref": base, "github.event_name": event,
+        # GitHub Actions leaves github.base_ref empty on pull_request_review;
+        # the target branch is supplied via github.event.pull_request.base.ref.
+        values = {"github.base_ref": "" if event == "pull_request_review" else base,
+                  "github.event.pull_request.base.ref": base if event in ("pull_request", "pull_request_review") else "",
+                  "github.event_name": event,
                   "inputs.team-linux": team, "needs.changes.outputs.cpp": str(cpp).lower(),
                   "needs.changes.outputs.python": str(python).lower(),
                   "needs.changes.outputs.wheel": str(python or cmake).lower(),
@@ -467,17 +471,18 @@ class LeanPrChecksTest(unittest.TestCase):
         return eval(expression, {"__builtins__": {}}, {"cancelled": lambda: False})
 
     def test_main_pr_selection_matrix(self):
-        for team in (False, True):
-            self.assertFalse(self.selected("build-asan-macos-arm64", cpp=True, team=team))
-            for name in ("build-python-x86", "test-python-x86"):
-                for python, cmake in ((True, False), (False, True), (True, True)):
-                    self.assertTrue(self.selected(name, python=python, cmake=cmake, team=team))
-                self.assertFalse(self.selected(name, cpp=True, team=team))
-            # Team-routed cpp changes skip Community format but must still build the wheel.
-            for flag in ("python", "cmake"):
-                self.assertTrue(self.selected("build-python-x86", cpp=True, team=team, **{flag: True}))
-            self.assertEqual(self.selected("format", cpp=True, team=team), not team)
-            self.assertTrue(self.selected("format", python=True, team=team))
+        for event in ("pull_request", "pull_request_review"):
+            for team in (False, True):
+                self.assertFalse(self.selected("build-asan-macos-arm64", event=event, cpp=True, team=team))
+                for name in ("build-python-x86", "test-python-x86"):
+                    for python, cmake in ((True, False), (False, True), (True, True)):
+                        self.assertTrue(self.selected(name, event=event, python=python, cmake=cmake, team=team))
+                    self.assertFalse(self.selected(name, event=event, cpp=True, team=team))
+                # Team-routed cpp changes skip Community format but must still build the wheel.
+                for flag in ("python", "cmake"):
+                    self.assertTrue(self.selected("build-python-x86", event=event, cpp=True, team=team, **{flag: True}))
+                self.assertEqual(self.selected("format", event=event, cpp=True, team=team), not team)
+                self.assertTrue(self.selected("format", event=event, python=True, team=team))
         body = job_text(ROOT / ".github/workflows/pr-ci-community.yml", "build-python-x86")
         self.assertIn("needs: [changes, format]", body)
         for result in ("failure", "cancelled"):
@@ -504,7 +509,11 @@ class LeanPrChecksTest(unittest.TestCase):
         self.assertEqual(json.loads(primary), {"include": [{"python": "3.12", "numpy": "2.*"}]})
         self.assertEqual([item["python"] for item in json.loads(full)["include"]],
                          ["3.10", "3.11", "3.12", "3.13", "3.14"])
-        self.assertIn("github.event_name == 'pull_request' && github.base_ref == 'main'", body)
+        self.assertIn(
+            "(github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && "
+            "(github.base_ref || github.event.pull_request.base.ref) == 'main'",
+            body,
+        )
 
     def test_version_and_dispatch_preserve_legacy_selection(self):
         for context in ({"base": "0.18"}, {"event": "workflow_dispatch", "base": ""}):
