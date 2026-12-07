@@ -15,7 +15,7 @@ on:
 permissions:
   contents: read
 
-# No branch-wide concurrency: every main commit keeps its own run.
+# Each push to main keeps its own run, including pushes with multiple commits.
 jobs:
   changes:
     if: ${{ github.event.deleted != true && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') && (inputs.profile == '' || inputs.profile == 'full-branch') }}

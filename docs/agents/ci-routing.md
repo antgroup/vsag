@@ -287,9 +287,10 @@ checks or runner deployment settings change. Regression coverage lives in
 
 ## Main integration and daily regression
 
-Tracking plan: [CI layers #3225](https://github.com/antgroup/vsag/issues/3225).
-Update that issue's original body before changing a layer and after verification;
-do not post progress comments. PR policy above remains unchanged.
+The completed [Layered CI epic #3225](https://github.com/antgroup/vsag/issues/3225)
+records the design and acceptance evidence. Track follow-up work in separate issues.
+Keep each issue's scope and acceptance criteria in its body and record implementation
+and validation updates in dated comments.
 
 `main-ci.yml` handles main pushes independently: no branch-wide cancellation and
 no migration to private runners. The classifier compares the entire immutable
@@ -470,9 +471,11 @@ job runners, dependencies, selection and permissions. No workflow generator is n
 
 - PR CI retains the required `PR CI Gate` name. PR Metadata alone handles body/label
   edits. Retargeting a PR still requires pushing a new commit before code validation.
-- Branch CI retains a separate run for each main commit. Main uses platform smoke,
-  TSan, selected lint and Python x86 wheel/install/ordinary tests; version branches retain their full standalone
-  scopes, including Coverage and compatibility. SIMD path checks are also here.
+- Branch CI creates an independent run for each push to `main`. For a multi-commit
+  push it checks the final SHA and classifies the full push diff. Main uses platform
+  smoke, TSan, selected lint and Python x86 wheel/install/ordinary tests. Version
+  branches retain their full standalone scopes, including Coverage and compatibility.
+  SIMD path checks are also here.
 - Manual Checks offers full PR/branch profiles and individual ASan, TSan, Python,
   lint, Coverage, compatibility, SIMD, toolchain and performance checks. The actual
   selected jobs appear inside that manual run, not a separately dispatched run.
