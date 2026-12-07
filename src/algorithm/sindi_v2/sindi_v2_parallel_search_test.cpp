@@ -1072,3 +1072,182 @@ TEST_CASE("SINDIV2 parallel file rerank reads preserve results",
         REQUIRE(common.search_resources_->callers == 0);
     }
 }
+
+TEST_CASE("SINDIV2 sparse scratch survives signed and empty windows across partitions",
+          "[ut][SINDIV2][SINDIV2Parallel][SindiScratchClear]") {
+    const uint32_t workers = GENERATE(0U, 3U);
+    constexpr uint32_t window_size = 64;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto quantization = std::make_shared<QuantizationParams>();
+    MutableSindiTermDataCell staging(
+        3, window_size, allocator.get(), SparseValueQuantizationType::FP32, quantization);
+    std::array<uint32_t, 4> terms{1, 1, 2, 1};
+    std::array<float, 4> weights{-100, 100, 7, 5};
+    for (uint32_t window = 0; window < 4; ++window) {
+        SparseVector value{1, terms.data() + window, weights.data() + window};
+        staging.InsertVector(value, window * window_size + 5);
+    }
+    SindiSearchTermDataCellPtr cell = std::make_shared<ImmutableSindiTermDataCell>(
+        3, window_size, false, SparseValueQuantizationType::FP32, quantization, allocator.get());
+    auto immutable = std::static_pointer_cast<ImmutableSindiTermDataCell>(cell);
+    for (uint32_t window = 0; window < 4; ++window) {
+        immutable->AppendWindow(staging.GetWindow(window));
+    }
+    uint32_t term = 1;
+    float weight = 1;
+    SparseVector query{1, &term, &weight};
+    SINDIV2SearchParameter search;
+    search.query_prune_ratio = 0;
+    auto computer = std::make_shared<SparseTermComputer>(query, search, allocator.get());
+    InnerSearchParam param;
+    param.ef = 4;
+    param.topk = 2;
+    std::vector<uint32_t> windows{0, 1, 2, 3};
+    SindiPartitionSearchRequest request{windows,
+                                        cell,
+                                        computer,
+                                        param,
+                                        {},
+                                        allocator.get(),
+                                        window_size,
+                                        4 * window_size,
+                                        true,
+                                        nullptr};
+    SindiParallelState state;
+    state.resources = std::make_shared<SearchExecutionContext>(workers);
+    state.requested = 4;
+    state.planning_topk = 2;
+    state.clear_window_scratch = true;
+    state.map_filter = [](const FilterPtr& filter) { return filter; };
+    MaxHeap heap(allocator.get());
+    SearchSindiPartitions(request, state, heap);
+    REQUIRE(heap.size() == 2);
+    REQUIRE(heap.top().second == 197);
+    REQUIRE(heap.top().first == -5.0F);
+    heap.pop();
+    REQUIRE(heap.top().second == 69);
+    REQUIRE(heap.top().first == -100.0F);
+    REQUIRE(state.resources->busy == 0);
+}
+
+// Manual, non-negative-input screening: omitting extra clearing is a valid
+// control here only. It is not a production policy and does not cover signed
+// residuals.
+TEST_CASE("SINDIV2 scratch clearing performance screening", "[.][SINDIV2ScratchBenchmark]") {
+    constexpr uint32_t window_size = 65536;
+    constexpr uint32_t window_count = 256;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto quantization = std::make_shared<QuantizationParams>();
+    const auto median = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+    const std::array<std::pair<uint32_t, uint32_t>, 8> cases{
+        {{1, 0}, {1, 1}, {1, 128}, {1, 4096}, {1, 16384}, {1, 65536}, {32, 128}, {32, 4096}}};
+    for (const auto& [term_count, postings] : cases) {
+        MutableSindiTermDataCell staging(term_count + 2,
+                                         window_size,
+                                         allocator.get(),
+                                         SparseValueQuantizationType::FP32,
+                                         quantization);
+        std::vector<uint32_t> terms(term_count);
+        std::iota(terms.begin(), terms.end(), postings == 0 ? 2U : 1U);
+        std::vector<float> weights(term_count);
+        for (uint32_t i = 0; i < std::max(postings, 1U); ++i) {
+            std::fill(weights.begin(), weights.end(), 1.0F + static_cast<float>(i % 37) * 0.001F);
+            SparseVector value{term_count, terms.data(), weights.data()};
+            staging.InsertVector(value, i);
+        }
+        SindiSearchTermDataCellPtr cell =
+            std::make_shared<ImmutableSindiTermDataCell>(term_count + 2,
+                                                         window_size,
+                                                         false,
+                                                         SparseValueQuantizationType::FP32,
+                                                         quantization,
+                                                         allocator.get());
+        auto immutable = std::static_pointer_cast<ImmutableSindiTermDataCell>(cell);
+        immutable->Reserve(window_count);
+        for (uint32_t i = 0; i < window_count; ++i) {
+            immutable->AppendWindow(staging.GetWindow(0));
+        }
+        std::vector<uint32_t> query_terms(term_count);
+        std::iota(query_terms.begin(), query_terms.end(), 1U);
+        std::vector<float> query_weights(term_count, 1.0F);
+        SparseVector query{term_count, query_terms.data(), query_weights.data()};
+        SINDIV2SearchParameter search;
+        search.query_prune_ratio = 0;
+        search.term_retain_threshold = 0;
+        auto computer = std::make_shared<SparseTermComputer>(query, search, allocator.get());
+        auto resources = std::make_shared<SearchExecutionContext>(0);
+        InnerSearchParam param;
+        param.ef = param.topk = 32;
+        std::vector<uint32_t> windows(window_count);
+        std::iota(windows.begin(), windows.end(), 0);
+        SindiPartitionSearchRequest request{windows,
+                                            cell,
+                                            computer,
+                                            param,
+                                            {},
+                                            allocator.get(),
+                                            window_size,
+                                            uint64_t{window_size} * window_count,
+                                            true,
+                                            nullptr};
+        std::vector<SindiCandidate> expected;
+        const auto run = [&](bool clear) {
+            SindiParallelStatistics diagnostics;
+            diagnostics.profile_search = true;
+            SindiParallelState state;
+            state.resources = resources;
+            state.requested = 4;
+            state.planning_topk = 32;
+            state.clear_window_scratch = clear;
+            state.diagnostics = &diagnostics;
+            state.map_filter = [](const FilterPtr& filter) { return filter; };
+            MaxHeap heap(allocator.get());
+            const auto start = std::chrono::steady_clock::now();
+            SearchSindiPartitions(request, state, heap);
+            const auto elapsed =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start)
+                    .count();
+            std::vector<SindiCandidate> output;
+            while (not heap.empty()) {
+                output.push_back(heap.top());
+                heap.pop();
+            }
+            if (expected.empty() and postings != 0) {
+                expected = output;
+            }
+            REQUIRE(output == expected);
+            REQUIRE(state.granted == 1);
+            REQUIRE(resources->busy == 0);
+            uint64_t clear_ns = 0;
+            for (const auto& slot : diagnostics.slots) {
+                clear_ns += slot.clear_ns;
+            }
+            return std::pair<double, double>{elapsed, static_cast<double>(clear_ns) / 1000};
+        };
+        run(false);
+        run(true);
+        std::vector<double> control, enabled, clearing;
+        for (uint32_t pair = 0; pair < 9; ++pair) {
+            const bool enabled_first = pair % 2 == 0;
+            const auto first = run(enabled_first);
+            const auto second = run(not enabled_first);
+            control.push_back(enabled_first ? second.first : first.first);
+            enabled.push_back(enabled_first ? first.first : second.first);
+            clearing.push_back(enabled_first ? first.second : second.second);
+        }
+        fmt::print(
+            "SCRATCH_SCREEN terms={} postings={} windows={} width={} granted=1 "
+            "control_us={:.3f} "
+            "enabled_us={:.3f} clear_us={:.3f} pairs=9\n",
+            term_count,
+            postings,
+            window_count,
+            window_size,
+            median(control),
+            median(enabled),
+            median(clearing));
+    }
+}

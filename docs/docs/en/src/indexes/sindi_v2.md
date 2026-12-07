@@ -212,6 +212,10 @@ Parallel deadline failures return `ErrorType::INTERNAL_ERROR` after draining, wi
 Dataset. The serial timeout path can still return partial results and set `is_timeout=true` in
 the search statistics; enabling window parallelism changes this timeout result contract.
 
+Per-slot distance scratch is initialized once. Sparse immutable windows then clear only the scanned
+posting IDs, including signed residuals; dense windows retain contiguous full clearing. Windows
+with no matching postings require no extra scratch writes.
+
 `profile_search` reports partition wall time, cumulative compute/consume/clear/filter time,
 join wait, merge and rerank read/compute. Cumulative times overlap wall time and must not be added.
 `profile_cpu` reports caller and background-worker CPU. `diagnose_search` hashes bounded candidates

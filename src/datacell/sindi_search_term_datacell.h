@@ -125,11 +125,48 @@ struct SindiQueryContext {
     explicit SindiQueryContext(Allocator* allocator)
         : query_term_buffers(allocator),
           mapped_query_terms(allocator),
+          scratch_ranges(allocator),
           candidate_tracker(allocator) {
+    }
+
+    // Opt-in, slot-owned ranges from this window only. Immutable posting storage
+    // stays borrowed until candidate consumption and scratch clearing complete.
+    void
+    BeginScratchWindow() {
+        record_scratch_ranges = true;
+        scratch_ranges_available = false;
+        scratch_ranges.clear();
+    }
+
+    void
+    ClearWindowScratch(float* dists, uint64_t window_size) const {
+        // Unsupported DataCells retain the previous full-clear guarantee.
+        if (not scratch_ranges_available) {
+            std::fill_n(dists, window_size, 0.0F);
+            return;
+        }
+        // Bound sparse duplicate/random stores; dense windows use sequential clearing.
+        const auto dense_threshold = std::max<uint64_t>(1, window_size / 4);
+        uint64_t postings = 0;
+        for (const auto& range : scratch_ranges) {
+            postings += range.count;
+            if (postings >= dense_threshold) {
+                std::fill_n(dists, window_size, 0.0F);
+                return;
+            }
+        }
+        for (const auto& range : scratch_ranges) {
+            for (uint32_t i = 0; i < range.count; ++i) {
+                dists[range.ids[i]] = 0.0F;
+            }
+        }
     }
 
     QueryTermBuffers query_term_buffers;
     MappedQueryTerms mapped_query_terms;
+    Vector<SindiTermPostingView> scratch_ranges;
+    bool record_scratch_ranges{false};
+    bool scratch_ranges_available{false};
     bool has_untracked_approximate_evaluations{false};
     bool profile_work{false};
     uint64_t scanned_postings{0};

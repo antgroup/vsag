@@ -191,8 +191,11 @@ C=ceil(R*N)，W为路由window数，K_plan通常为K、带distance threshold时�
 并行deadline超时在回收任务后以`ErrorType::INTERNAL_ERROR`返回错误，不返回结果Dataset。
 原串行超时路径仍可返回部分结果并在检索统计中设置`is_timeout=true`；启用window并行会改变这一超时返回契约。
 
+每个执行槽位的距离缓存只初始化一次。不可变索引的稀疏窗口随后仅清理实际扫描的posting位置，
+包括正负残值；密集窗口保留连续整块清零，无匹配posting的窗口不增加缓存写入。
+
 profile_search记录分区墙钟、累计累分/消费/清零/Filter、join等待、归并及精排读算。
-累计工作时间与墙钟重叠，不能相加。清零统计另给出稀疏/稠密窗口数及实际写入项数；停止窗口可能不再清理，因为该槽位将被丢弃。profile_cpu记录caller及后台worker CPU。
+累计工作时间与墙钟重叠，不能相加。profile_cpu记录caller及后台worker CPU。
 diagnose_search只摘要有界候选与结果，不再哈希全window距离数组。默认均关闭。
 execution_complete表示扫描完整性，原complete只描述距离计数覆盖。
 

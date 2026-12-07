@@ -535,9 +535,7 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                         slot.computer->SetTermPruneEnabled(not request.term_prune_enabled or
                                                            request.term_prune_enabled(window));
                         if (state.clear_window_scratch) {
-                            QueryProfileTimer clear_timer(profile_search ? &slot_stats->clear_ns
-                                                                         : nullptr);
-                            std::fill(slot.dists.begin(), slot.dists.end(), 0.0F);
+                            slot.context.BeginScratchWindow();
                         }
                         if (profile_search) {
                             slot.context.scanned_postings = 0;
@@ -599,6 +597,11 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                                                                         KNN_SEARCH,
                                                                         slot.filter != nullptr);
                             }
+                        }
+                        if (state.clear_window_scratch) {
+                            QueryProfileTimer clear_timer(profile_search ? &slot_stats->clear_ns
+                                                                         : nullptr);
+                            slot.context.ClearWindowScratch(slot.dists.data(), request.window_size);
                         }
                         if (part_stats != nullptr) {
                             part_stats->candidates = part.heap.size();

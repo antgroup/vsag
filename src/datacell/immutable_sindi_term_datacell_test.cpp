@@ -380,3 +380,97 @@ TEST_CASE("Immutable SINDI insertion cancels candidate loops and keeps the last 
         REQUIRE(heap.empty());
     }
 }
+
+TEST_CASE("SINDI scratch cleanup bounds writes and resets signed residuals",
+          "[ut][SINDI][SINDIV2][SindiScratchClear]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    SindiQueryContext context(allocator.get());
+    std::array<float, 64> dists;
+    dists.fill(7.0F);
+    const std::array<uint16_t, 4> ids{2, 5, 2, 9};
+    context.BeginScratchWindow();
+    context.scratch_ranges_available = true;
+    context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
+    dists[2] = -4.0F;
+    dists[5] = 3.0F;
+    dists[9] = -0.0F;
+    context.ClearWindowScratch(dists.data(), dists.size());
+    for (uint32_t i = 0; i < dists.size(); ++i) {
+        REQUIRE(dists[i] == (i == 2 or i == 5 or i == 9 ? 0.0F : 7.0F));
+    }
+    SECTION("known empty windows write no scratch positions") {
+        context.BeginScratchWindow();
+        context.scratch_ranges_available = true;
+        context.ClearWindowScratch(dists.data(), dists.size());
+        REQUIRE(dists[63] == 7.0F);
+    }
+    SECTION("untracked DataCells retain a full-clear fallback") {
+        context.BeginScratchWindow();
+        context.ClearWindowScratch(dists.data(), dists.size());
+        REQUIRE(std::all_of(dists.begin(), dists.end(), [](float v) { return v == 0.0F; }));
+    }
+    SECTION("dense or duplicate-heavy ranges use bounded contiguous clearing") {
+        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
+        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
+        context.scratch_ranges.push_back({ids.data(), nullptr, ids.size()});
+        context.ClearWindowScratch(dists.data(), dists.size());
+        REQUIRE(std::all_of(dists.begin(), dists.end(), [](float v) { return v == 0.0F; }));
+    }
+}
+
+TEST_CASE("Immutable SINDI scratch tracking follows actual pruned postings",
+          "[ut][SINDI][SINDIV2][SindiScratchClear]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto quantization = std::make_shared<QuantizationParams>();
+    MutableSindiTermDataCell staging(
+        4, 64, allocator.get(), SparseValueQuantizationType::FP32, quantization);
+    uint32_t term = 1;
+    const std::array<uint32_t, 4> ids{2, 5, 9, 11};
+    std::array<float, 4> weights{4, -3, 2, -1};
+    for (uint32_t i = 0; i < ids.size(); ++i) {
+        SparseVector value{1, &term, weights.data() + i};
+        staging.InsertVector(value, ids[i]);
+    }
+    ImmutableSindiTermDataCell cell(
+        4, 64, false, SparseValueQuantizationType::FP32, quantization, allocator.get());
+    cell.AppendWindow(staging.GetWindow(0));
+    const uint32_t retained = GENERATE(0U, 2U);
+    SINDISearchParameter search;
+    search.query_prune_ratio = 0;
+    search.term_retain_threshold = retained;
+    float weight = 1;
+    SparseVector query{1, &term, &weight};
+    auto computer = std::make_shared<SparseTermComputer>(query, search, allocator.get(), 1);
+    SindiQueryContext context(allocator.get());
+    std::array<float, 64> dists{};
+    dists[63] = 7;
+    context.BeginScratchWindow();
+    cell.QueryWindow(dists.data(), 0, computer, true, context);
+    REQUIRE(context.scratch_ranges_available);
+    REQUIRE(context.scratch_ranges.size() == 1);
+    REQUIRE(context.scratch_ranges.front().count == (retained == 0 ? 4 : retained));
+    context.ClearWindowScratch(dists.data(), dists.size());
+    for (uint32_t i = 0; i < 63; ++i) {
+        REQUIRE(dists[i] == 0);
+    }
+    REQUIRE(dists[63] == 7);
+    SECTION("a following window with no matching terms has no ranges") {
+        uint32_t absent = 3;
+        SparseVector empty{1, &absent, &weight};
+        auto empty_computer =
+            std::make_shared<SparseTermComputer>(empty, search, allocator.get(), 1);
+        context.BeginScratchWindow();
+        cell.QueryWindow(dists.data(), 0, empty_computer, true, context);
+        REQUIRE(context.scratch_ranges_available);
+        REQUIRE(context.scratch_ranges.empty());
+        context.ClearWindowScratch(dists.data(), dists.size());
+        REQUIRE(dists[63] == 7);
+    }
+    SECTION("tracking remains disabled on the existing serial path") {
+        SindiQueryContext serial_context(allocator.get());
+        cell.QueryWindow(dists.data(), 0, computer, true, serial_context);
+        REQUIRE_FALSE(serial_context.record_scratch_ranges);
+        REQUIRE_FALSE(serial_context.scratch_ranges_available);
+        REQUIRE(serial_context.scratch_ranges.empty());
+    }
+}
