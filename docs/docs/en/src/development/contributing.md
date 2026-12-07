@@ -19,6 +19,12 @@ The sections below cover what you may want to know before contributing.
    [contribution flow](#contribution-flow). Feel free to ask for clarifications by commenting on
    the issue and @-mentioning the VSAG team.
 
+When opening an Issue or PR, use the
+[VSAG Bot slash commands](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#vsag-bot-slash-commands)
+to set labels you know are correct. Use an Issue comment after filing, or put
+`/kind` and `/version` on separate lines in your own PR description. Leave an
+unknown release to triage.
+
 ## Contribution Flow
 
 > We use [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow) to

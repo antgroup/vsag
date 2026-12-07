@@ -74,6 +74,12 @@ The module and area dropdown values use complete label names. Do not add a label
 `not applicable` or `other`; choose the closest valid label during triage when the
 reported scope becomes clear.
 
+After creating the Issue, check the labels the template added. If one needs
+correction, post the appropriate
+[VSAG Bot slash command](../../CONTRIBUTING.md#vsag-bot-slash-commands) in a
+comment. Use `/kind` for a known category and leave an unknown version to
+triage. Commands in the Issue description are not executed.
+
 ## Milestones
 
 * **Issues only:** milestones apply only to issues — never assign a milestone to a pull request (PRs use `version/*` labels to indicate the target release line).
