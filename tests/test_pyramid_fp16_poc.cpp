@@ -651,9 +651,10 @@ TEST_CASE("Pyramid half input validates Build and Add before mutation",
     }
 }
 
-TEST_CASE("Pyramid analyzer preserves native half queries above the graph statistics threshold",
-          "[ft][pyramid][fp16][bf16][analyzer]") {
-    const std::string dtype = GENERATE("float32", "float16", "bfloat16");
+namespace {
+
+void
+CheckPyramidAnalyzerAboveGraphStatsThreshold(const std::string& dtype) {
     CAPTURE(dtype);
     constexpr int64_t dim = 32;
     constexpr int64_t count = 10000;
@@ -744,6 +745,18 @@ TEST_CASE("Pyramid analyzer preserves native half queries above the graph statis
     REQUIRE(batch["recall_query"].GetFloat() == Catch::Approx(mean_recall));
     REQUIRE(mean_quantization_error > 0.0F);
     REQUIRE(batch["quantization_error_query"].GetFloat() == Catch::Approx(mean_quantization_error));
+}
+
+}  // namespace
+
+TEST_CASE("Pyramid analyzer preserves native half queries above the graph statistics threshold",
+          "[ft][pyramid][fp16][bf16][analyzer][test_tier]") {
+    CheckPyramidAnalyzerAboveGraphStatsThreshold("float16");
+}
+
+TEST_CASE("Pyramid analyzer graph statistics threshold extended dtypes",
+          "[ft][pyramid][fp16][bf16][analyzer][test_tier][nightly_matrix]") {
+    CheckPyramidAnalyzerAboveGraphStatsThreshold(GENERATE("float32", "bfloat16"));
 }
 
 TEST_CASE("Pyramid half input analyzer measures recall for non-groundtruth labels",
