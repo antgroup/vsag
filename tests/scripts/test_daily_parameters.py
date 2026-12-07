@@ -74,7 +74,7 @@ class DailyParameterPreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.fixture(root, source)
-            self.assertEqual([c['configurations'] for c in parameters.preflight(root)], [2, 2, 2, 2])
+            self.assertEqual([c['configurations'] for c in parameters.preflight(root)], [2] * (2 * len(parameters.PARAMETER_SOURCES)))
         for line in (2, 3):  # GCC opening and Clang closing declaration locations.
             axes, choices = parameters.configurations(source, line)
             self.assertEqual(len(choices), 2)
@@ -88,11 +88,11 @@ class DailyParameterPreflightTests(unittest.TestCase):
                              ' auto x = DAILY_GENERATE(' + expression + ');\n}\n')
                 with self.assertRaises(dp.PlanError) as caught:
                     parameters.preflight(root)
-                self.assertIn('tests/test_pyramid.cpp:1: empty axis: Empty DAILY_GENERATE value at line 2',
+                self.assertIn(parameters.PARAMETER_SOURCES[0] + ':1: empty axis: Empty DAILY_GENERATE value at line 2',
                               str(caught.exception))
             self.fixture(root, 'TEST_CASE("nested", "[pyramid]") { auto x = '
                          'DAILY_GENERATE(std::string("a,b"), make(1, 2)); }')
-            self.assertEqual([x['configurations'] for x in parameters.preflight(root)], [2, 2])
+            self.assertEqual([x['configurations'] for x in parameters.preflight(root)], [2] * len(parameters.PARAMETER_SOURCES))
 
     def test_invalid_names_and_encoding_report_clean_cli_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -102,13 +102,13 @@ class DailyParameterPreflightTests(unittest.TestCase):
             proc = subprocess.run([sys.executable, str(ROOT / 'scripts/testing/daily_parameters.py'),
                                    '--root', str(root)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1)
-            self.assertIn('tests/test_pyramid.cpp: Invalid literal test name at line 1', proc.stderr)
+            self.assertIn(parameters.PARAMETER_SOURCES[0] + ': Invalid literal test name at line 1', proc.stderr)
             self.assertNotIn('Traceback', proc.stderr)
             (root / parameters.PARAMETER_SOURCES[0]).write_bytes(b'\xff')
             proc = subprocess.run([sys.executable, str(ROOT / 'scripts/testing/daily_parameters.py'),
                                    '--root', str(root)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1)
-            self.assertIn('tests/test_pyramid.cpp:', proc.stderr)
+            self.assertIn(parameters.PARAMETER_SOURCES[0] + ':', proc.stderr)
             self.assertNotIn('Traceback', proc.stderr)
 
     def test_missing_empty_unsupported_and_nonfinite_sources_fail_closed(self):

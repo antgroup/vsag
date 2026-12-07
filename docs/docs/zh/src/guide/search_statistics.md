@@ -151,7 +151,7 @@ HGraph 在查询的图遍历运行了[基于距离比的早停](../indexes/hgrap
 4. 空结果和提前返回路径必须遵守框架保留的 `want_statistics` 参数；
 5. 关闭统计必须表示为 `std::nullopt` 和 `"{}"`，不能伪装成已采集的全零快照；
 6. 新增基线字段、phase、backend 或扩展类型时，必须在同一改动中更新序列化、文档、单元测试和功能测试；
-7. 为新索引增加类型化支持时，必须更新支持矩阵，并执行 `tests/test_search_statistics.cpp` 的公共行为契约。
+7. 为新索引增加类型化支持时，必须更新支持矩阵，并执行 `tests/contracts/test_search_statistics.cpp` 的公共行为契约。
 
 聚焦测试命令：
 
