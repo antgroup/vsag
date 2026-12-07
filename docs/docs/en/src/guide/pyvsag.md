@@ -279,6 +279,15 @@ Use the `*_with_statistics` variants when a failed search must raise.
 
 ## Logging
 
+`import pyvsag` suppresses the native CPU and SIMD startup banner by default. To show it,
+set `VSAG_SUPPRESS_INIT_BANNER=0` before importing. The values `1`, `true`, and `on`
+suppress the banner explicitly.
+
+In release builds, set `VSAG_LOG_LEVEL` before importing to select the native logger's initial
+level. The default is `info`, which is also the banner's log level. More restrictive levels, such
+as `warn` and `off`, filter out the banner even when it is enabled. After importing, use these
+functions to change the log level for subsequent operations.
+
 ```python
 pyvsag.set_logger_off()     # silence the library
 pyvsag.set_logger_info()    # important information only

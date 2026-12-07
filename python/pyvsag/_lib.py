@@ -64,9 +64,22 @@ def _cdef_from_header(path):
     return "\n".join(lines)
 
 
+def _load_library(path):
+    banner_env = "VSAG_SUPPRESS_INIT_BANNER"
+    if banner_env in os.environ:
+        return ffi.dlopen(path)
+
+    # Native static initialization reads this setting during dlopen.
+    os.environ[banner_env] = "1"
+    try:
+        return ffi.dlopen(path)
+    finally:
+        os.environ.pop(banner_env, None)
+
+
 ffi = cffi.FFI()
 ffi.cdef(_cdef_from_header(_find_header()))
-lib = ffi.dlopen(_find_library())
+lib = _load_library(_find_library())
 
 if lib.vsag_c_api_version() != EXPECTED_C_API_VERSION:
     raise ImportError(
