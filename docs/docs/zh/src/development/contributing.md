@@ -14,6 +14,8 @@
 
 3. 【开发功能或者修复错误】要开发未实现的功能或者修复错误，请遵循 [贡献流程](#贡献流程) 。如果你需要关于这个问题的更多背景信息，可以在该问题上发表评论并 @VSAG开发组。
 
+创建 Issue 或 PR 时，建议用 [VSAG Bot 命令](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#vsag-bot-slash-commands) 设置能确认的标签。Issue 创建后在评论里发命令；PR 作者可以直接在正文中各写一行 `/kind` 和 `/version`。不确定版本时留给维护者分诊。
+
 ## 我该如何贡献
 
 ### 贡献代码
