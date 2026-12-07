@@ -18,10 +18,11 @@
 
 # Unit tests are compiled into module-owned static libraries under src/. Keep the aggregate
 # executable for CI and full validation, and expose opt-in module executables for local iteration.
+file (GLOB SEARCH_SESSION_TEST_SOURCES CONFIGURE_DEPENDS "index/search_session/test_*.cpp")
+
 set (VSAG_UNITTEST_FIXTURES
         test_main.cpp
         fixtures/core/test_budget_test.cpp
-        test_search_session.cpp
         $<TARGET_OBJECTS:fixtures_allocator>
         $<TARGET_OBJECTS:fixtures_core>
         $<TARGET_OBJECTS:fixtures_data>
@@ -126,6 +127,13 @@ vsag_add_unittest_executable (unittests
         TEST_LIBRARIES ${VSAG_UNITTEST_LIBRARIES}
 )
 
+# Internal session contracts belong to the algorithm unit target. The dedicated
+# SIMD lane retains its original independent session coverage.
+set (SESSION_GUARDS "${CMAKE_CURRENT_SOURCE_DIR}/index/search_session/test_routing_guards.cpp")
+target_sources (unittests PRIVATE ${SESSION_GUARDS})
+target_sources (unittests_algorithm PRIVATE ${SESSION_GUARDS})
+target_sources (unittests_simd PRIVATE ${SEARCH_SESSION_TEST_SOURCES})
+
 add_executable (eval_monitor_test
         ${PROJECT_SOURCE_DIR}/tools/eval/monitor/latency_monitor_test.cpp
         ${PROJECT_SOURCE_DIR}/tools/eval/monitor/latency_monitor.cpp
@@ -146,9 +154,24 @@ add_dependencies (eval_monitor_test Catch2)
 # function tests
 file (GLOB FUNCTION_TESTS "test_*.cpp")
 file (GLOB FUNCTION_TEST_INDEX_SOURCES "test_index/*.cpp")
+file (GLOB_RECURSE FUNCTION_INDEX_SCENARIO_SOURCES CONFIGURE_DEPENDS "index/test_*.cpp")
+file (GLOB_RECURSE FUNCTION_GROUPED_SOURCES CONFIGURE_DEPENDS
+        "components/test_*.cpp" "api/test_*.cpp" "infrastructure/test_*.cpp"
+        "regression/test_*.cpp" "contracts/test_*.cpp")
+list (REMOVE_ITEM FUNCTION_INDEX_SCENARIO_SOURCES ${SESSION_GUARDS})
 add_executable (functests
         ${FUNCTION_TESTS}
         ${FUNCTION_TEST_INDEX_SOURCES}
+        ${FUNCTION_INDEX_SCENARIO_SOURCES}
+        ${FUNCTION_GROUPED_SOURCES}
+        index/hgraph/hgraph_test_fixture.cpp
+        index/hgraph/hgraph_test_matrix.cpp
+        index/hgraph/rabitq_test_fixture.cpp
+        index/ivf/ivf_test_fixture.cpp
+        index/bruteforce/bruteforce_test_fixture.cpp
+        index/simq/simq_test_fixture.cpp
+        index/sindi/sindi_test_fixture.cpp
+        index/pyramid/pyramid_test_fixture.cpp
         $<TARGET_OBJECTS:fixtures_allocator>
         $<TARGET_OBJECTS:fixtures_core>
         $<TARGET_OBJECTS:fixtures_data>

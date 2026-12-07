@@ -247,12 +247,35 @@ CalDistanceFloatMetrix(const vsag::DatasetPtr query,
     auto* ids = new int64_t[query_count * base_count];
     auto dist_func = get_distance_func(metric_str);
     auto dim = base->GetDim();
+    // Normalize each dense cosine row once, rather than allocating and normalizing
+    // both rows for every distance. Keep the same SIMD distance and heap ordering.
+    std::vector<float> normalized_base;
+    std::vector<float> normalized_query;
+    const bool cosine = vector_type == "dense" && metric_str == "cosine";
+    if (cosine) {
+        normalized_base.resize(base_count * dim);
+        normalized_query.resize(query_count * dim);
+#pragma omp parallel for schedule(static)
+        for (uint64_t j = 0; j < base_count; ++j) {
+            vsag::Normalize(
+                base->GetFloat32Vectors() + j * dim, normalized_base.data() + j * dim, dim);
+        }
+#pragma omp parallel for schedule(static)
+        for (uint64_t i = 0; i < query_count; ++i) {
+            vsag::Normalize(
+                query->GetFloat32Vectors() + i * dim, normalized_query.data() + i * dim, dim);
+        }
+    }
 #pragma omp parallel for schedule(dynamic)
     for (uint64_t i = 0; i < query_count; ++i) {
         MaxHeap heap;
         for (uint64_t j = 0; j < base_count; ++j) {
             float dist;
-            if (vector_type == "dense") {
+            if (cosine) {
+                dist = 1 - vsag::FP32ComputeIP(normalized_query.data() + i * dim,
+                                               normalized_base.data() + j * dim,
+                                               dim);
+            } else if (vector_type == "dense") {
                 dist = dist_func(
                     query->GetFloat32Vectors() + dim * i, base->GetFloat32Vectors() + dim * j, dim);
             } else if (vector_type == "sparse") {
@@ -282,8 +305,11 @@ CalTopKGroundTruth(const std::pair<float*, int64_t*>& result,
     auto gt = vsag::Dataset::Make();
     auto* ids = new int64_t[query_count * top_k];
     auto* dists = new float[query_count * top_k];
+    // Generated labels are nonnegative. Initialize unused slots explicitly.
+    std::fill_n(ids, query_count * top_k, int64_t{-1});
+    std::fill_n(dists, query_count * top_k, std::numeric_limits<float>::infinity());
     for (uint64_t i = 0; i < query_count; ++i) {
-        for (int j = 0; j < top_k; ++j) {
+        for (uint64_t j = 0; j < std::min(top_k, base_count); ++j) {
             ids[i * top_k + j] = result.second[i * base_count + j];
             dists[i * top_k + j] = result.first[i * base_count + j];
         }
@@ -301,6 +327,9 @@ CalFilterGroundTruth(const std::pair<float*, int64_t*>& result,
     auto gt = vsag::Dataset::Make();
     auto* ids = new int64_t[query_count * top_k];
     auto* dists = new float[query_count * top_k];
+    // Generated labels are nonnegative. Initialize unused slots explicitly.
+    std::fill_n(ids, query_count * top_k, int64_t{-1});
+    std::fill_n(dists, query_count * top_k, std::numeric_limits<float>::infinity());
     for (uint64_t i = 0; i < query_count; ++i) {
         auto start = 0;
         for (int j = 0; j < top_k; ++j) {
@@ -333,6 +362,9 @@ CalGroundTruthWithPath(const std::pair<float*, int64_t*>& result,
     auto gt = vsag::Dataset::Make();
     auto* ids = new int64_t[query_count * top_k];
     auto* dists = new float[query_count * top_k];
+    // Generated labels are nonnegative. Initialize unused slots explicitly.
+    std::fill_n(ids, query_count * top_k, int64_t{-1});
+    std::fill_n(dists, query_count * top_k, std::numeric_limits<float>::infinity());
     for (uint64_t i = 0; i < query_count; ++i) {
         auto start = 0;
         for (int j = 0; j < top_k; ++j) {

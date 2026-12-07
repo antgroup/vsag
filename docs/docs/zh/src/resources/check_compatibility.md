@@ -87,7 +87,7 @@ python3 scripts/release/pin_compatibility_fixtures.py \
 
 ### HGraph 并发测试
 
-在 Linux x86_64 上，发布流程会以完整规模运行 `tests/test_hgraph.cpp` 中的
+在 Linux x86_64 上，发布流程会以完整规模运行 `tests/index/hgraph/test_hgraph_concurrency.cpp` 中的
 `(Daily) HGraph Concurrent Add` 与 `(Daily) HGraph Concurrent Add Search Remove` 两个用例，超时时间
 为 300 分钟。运行时显式清除所有 `VSAG_DAILY_*` 变量，避免 Daily 规划器缩减工作量。Catch2 的 JUnit
 报告必须恰好包含这两个通过的用例，不允许失败、错误或跳过。

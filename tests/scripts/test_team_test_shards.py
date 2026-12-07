@@ -22,7 +22,7 @@ SHARDS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SHARDS)
 
 MOCK = r'''
-import json, os, signal, subprocess, sys, time
+import json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 import xml.etree.ElementTree as ET
 args = sys.argv[1:]
@@ -34,7 +34,9 @@ for index, case in enumerate(cases):
     case.setdefault('source_line', index + 1)
 report = Path(args[args.index('--out') + 1])
 selected = []
-if args[0] == '~[daily]':
+if args[0] == '':
+    selected = cases.copy()
+elif args[0] == '~[daily]':
     selected = [case for case in cases if '[daily]' not in case.get('tags', '')]
 else:
     names, token, escaped, quoted = [], '', False, False
@@ -45,6 +47,8 @@ else:
         elif char == '\\':
             escaped = True
         elif char == '"':
+            if quoted:
+                token += '\x00'
             quoted = not quoted
         elif char == ',' and not quoted:
             names.append(token)
@@ -54,6 +58,11 @@ else:
     names.append(token)
     for case in cases:
         for name in names:
+            name, _, filters = name.partition('\x00')
+            tags = case.get('tags', '').lower()
+            if any((f'[{tag}]' in tags) == bool(negate)
+                   for negate, tag in re.findall(r'(~?)\[([^\]]+)\]', filters)):
+                continue
             fold = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
             pattern, actual = name.translate(fold).strip(), case['name'].translate(fold).strip()
             matches = actual == pattern
@@ -108,6 +117,9 @@ for case in selected:
                              line=str(case.get('report_line', case['source_line'])))
         ET.SubElement(node, 'OverallResult', success='false' if case.get('fail') else 'true',
                       durationInSeconds=str(case.get('duration', 0.01)), skips='1' if case.get('skip') else '0')
+        for name, successes, skipped_section in case.get('sections', []):
+            section = ET.SubElement(node, 'Section', name=name)
+            ET.SubElement(section, 'OverallResults', successes=str(successes), skipped=str(skipped_section).lower())
         if case.get('duplicate'):
             root.append(ET.fromstring(ET.tostring(node)))
     failures += bool(case.get('fail'))
@@ -399,6 +411,171 @@ class ProcessTest(unittest.TestCase):
                           "--shard", index, "--output-dir", output, *extra)
         path = output / "result.json"
         return result, json.loads(path.read_text()) if path.is_file() else None
+
+    def run_case(self, name, *extra, output=None):
+        output = output or self.root / "case"
+        return self.cli("run-case", name, "--build-root", self.build, "--binary", "tests/mock",
+                        "--output-dir", output, *extra)
+
+    def test_find_cases_matches_terms_and_emits_exact_run(self):
+        self.config["cases"] = [
+            {"name": "External IO, lifecycle", "tags": "[hgraph][user_defined_io]"},
+            {"name": "External IO", "tags": "[ivf]"},
+        ]
+        self.write_config()
+        result = self.cli("find-cases", "defined-IO", "--tag", "HGraph",
+                          "--build-root", self.build, "--binary", "tests/mock")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        match, = json.loads(result.stdout)["matches"]
+        self.assertEqual(match["name"], "External IO, lifecycle")
+        self.assertEqual(match["source_file"], "fixture.cpp")
+        self.assertIsNone(match["daily_owner"])
+        argv = match["run_argv"]
+        self.assertNotIn("--output-dir", argv)
+        env = dict(os.environ, TMPDIR=str(self.root))
+        replay = subprocess.run(argv, capture_output=True, text=True, timeout=20, env=env)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        output, = self.root.glob("vsag-run-case-*")
+        self.assertTrue((output / "result.json").is_file())
+        self.assertIn(str(output / "batch-0000" / "report.xml"), replay.stdout)
+
+    def test_find_cases_reports_empty_and_ambiguous(self):
+        self.config["cases"] = [{"name": "Duplicate", "tags": "[hgraph]"},
+                                {"name": "duplicate", "tags": "[hgraph]"}]
+        self.write_config()
+        args = ("--build-root", self.build, "--binary", "tests/mock")
+        result = self.cli("find-cases", "--tag", "hgraph", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        matches = json.loads(result.stdout)["matches"]
+        self.assertEqual(len(matches), 2)
+        for match in matches:
+            self.assertIsNone(match["run_argv"])
+            self.assertIn("ambiguous", match["run_unavailable"])
+        result = self.cli("find-cases", "missing", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"matches": []})
+
+    def test_find_cases_replays_both_distinct_same_name_identities(self):
+        self.config["cases"] = [
+            {"name": "Add, after build", "tags": "[pyramid][pipnn]"},
+            {"name": "Add, after build", "tags": "[pyramid]"},
+        ]
+        self.write_config()
+        args = ("--build-root", self.build, "--binary", "tests/mock")
+        result = self.cli("find-cases", "after", "--tag", "pyramid", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        matches = json.loads(result.stdout)["matches"]
+        self.assertEqual(len(matches), 2)
+        for match, flag in zip(matches, ("--with-tag", "--without-tag")):
+            argv = match["run_argv"]
+            self.assertEqual(argv[argv.index(flag) + 1], "pipnn")
+            out = self.root / f"replay-{match['source_line']}"
+            argv[3:3] = ["--output-dir", str(out)]
+            replay = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            observed, = json.loads((out / "result.json").read_text())["tests"]
+            self.assertEqual(observed["tags"], match["tags"])
+            self.assertEqual(observed["source_line"], match["source_line"])
+
+    def test_run_case_rejects_invalid_tag_selector(self):
+        result = self.run_case("one", "--with-tag", "a],[b")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tag selectors", result.stderr)
+
+    def test_run_case_reports_identity_and_execution(self):
+        result = self.run_case("one", "--show-assertions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Selected: one", result.stdout)
+        self.assertIn("fixture.cpp:1", result.stdout)
+        self.assertIn("exactly one case passed", result.stdout)
+        output = self.root / "case"
+        self.assertEqual(json.loads((output / "result.json").read_text())["tests"][0]["name"], "one")
+        self.assertIn('"--success"', (output / "batch-0000/output.log").read_text())
+        original = (output / "result.json").read_bytes()
+        repeated = self.run_case("one")
+        self.assertNotEqual(repeated.returncode, 0)
+        self.assertIn("Cannot create output directory", repeated.stderr)
+        self.assertNotIn("Traceback", repeated.stderr)
+        self.assertEqual((output / "result.json").read_bytes(), original)
+
+    def test_run_case_creates_nested_output_and_reports_invalid_parent(self):
+        output = self.root / "nested" / "parent" / "case"
+        result = self.run_case("one", output=output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((output / "result.json").is_file())
+        parent = self.root / "regular-file"
+        parent.write_text("preserve me")
+        result = self.run_case("one", output=parent / "case")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot create output directory", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(parent.read_text(), "preserve me")
+
+    def test_run_case_requires_assertion_bearing_sections(self):
+        self.config["cases"][0]["sections"] = [
+            ("first path", 2, False), ("second path", 1, False),
+            ("no assertions", 0, False), ("skipped path", 1, True),
+        ]
+        self.write_config()
+        result = self.run_case("one", "--require-section", "first path",
+                               "--require-section", "second path")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Verified required SECTION(s): first path, second path", result.stdout)
+        for index, section in enumerate(("First path", "no assertions", "skipped path", "missing")):
+            with self.subTest(section=section):
+                output = self.root / f"section-{index}"
+                result = self.run_case("one", "--require-section", "first path",
+                                       "--require-section", section, output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(repr(section), result.stderr)
+                reason = ("also reported skips" if section == "skipped path"
+                          else "did not record successful assertions")
+                self.assertIn(reason, result.stderr)
+                self.assertTrue((output / "batch-0000" / "report.xml").is_file())
+
+    def test_run_case_rejects_missing_casefold_and_ambiguous_selection(self):
+        self.config["cases"].append({"name": "two", "source_line": 99})
+        self.write_config()
+        for name in ("typo", "ONE", "two", "*"):
+            with self.subTest(name=name):
+                output = self.root / ("reject-" + name)
+                result = self.run_case(name, output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Catch2 wildcard" if name == "*" else "Expected one exact case",
+                              result.stderr)
+                self.assertFalse((output / "batch-0000").exists())
+
+    def test_run_case_rejects_skip_and_unreconciled_execution(self):
+        for key in ("skip", "omit", "fail", "report_line"):
+            with self.subTest(key=key):
+                self.config["cases"][0] = {"name": "one", key: 99 if key == "report_line" else True}
+                self.write_config()
+                output = self.root / ("reject-" + key)
+                result = self.run_case("one", output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Case did not pass without skips", result.stderr)
+                self.assertTrue((output / "result.json").is_file())
+
+    def test_run_case_sigterm_reaps_listing_process(self):
+        started = self.root / "listing.pid"
+        self.config.update(listing_started=str(started), listing_sleep=30)
+        self.write_config()
+        with subprocess.Popen([sys.executable, str(SCRIPT), "run-case", "one",
+                               "--build-root", str(self.build), "--binary", "tests/mock",
+                               "--output-dir", str(self.root / "case")],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 5
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                self.assertTrue(started.exists())
+                process.send_signal(signal.SIGTERM)
+                process.communicate(timeout=5)
+                self.assertEqual(process.returncode, 143)
+                self.assert_process_stopped(int(started.read_text()))
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
     def test_four_shards_inventory_exclusion_run_and_merge(self):
         self.prepare(shards=4)

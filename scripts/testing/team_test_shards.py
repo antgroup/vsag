@@ -657,7 +657,8 @@ def parse_execution_xml(path, expected):
     return result, totals_counts[1] == 0, totals_counts[3] == len(expected)
 
 
-def execute_batch(batch, index, root, output, seed, timeout, cancelled):
+def execute_batch(batch, index, root, output, seed, timeout, cancelled, *, show_assertions=False,
+                  local_filter=None):
     directory = output / f"batch-{index:04d}"
     directory.mkdir()
     cwd, temporary = directory / "cwd", directory / "tmp"
@@ -669,13 +670,16 @@ def execute_batch(batch, index, root, output, seed, timeout, cancelled):
     started = time.monotonic()
     try:
         binary = binary_path(root, batch[0]["binary"])
-        selected = listing(binary, exact_filter([test["name"] for test in batch]), seed,
+        test_filter = local_filter if local_filter is not None else exact_filter([test["name"] for test in batch])
+        selected = listing(binary, test_filter, seed,
                            directory / "selection", min(timeout, 60), cancelled)
         if Counter(case_identity(test) for test in selected) != Counter(case_identity(test) for test in batch):
             raise ShardError("Exact-name filter selected unexpected, duplicate or missing cases")
         report = directory / "report.xml"
-        command = [str(binary), exact_filter([test["name"] for test in batch]), "--reporter", "xml",
+        command = [str(binary), test_filter, "--reporter", "xml",
                    "--out", str(report), "--durations", "yes", "--order", "rand", "--rng-seed", str(seed)]
+        if show_assertions:
+            command.append("--success")
         process_result = execute(command, cwd, temporary, directory / "output.log", timeout, cancelled)
         result.update(process_result)
         if process_result["status"] not in ("timeout", "cancelled", "launch_error"):
@@ -693,6 +697,208 @@ def execute_batch(batch, index, root, output, seed, timeout, cancelled):
         result["error"] = str(error)
     result["seconds"] = round(time.monotonic() - started, 6)
     return result
+
+
+def discovery_tokens(text):
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def case_tags(case):
+    return set(re.findall(r"\[([^\]]+)\]", case["tags"].lower()))
+
+
+def local_exact_filter(name, required, excluded):
+    if "*" in name:
+        raise ShardError("Case names containing a Catch2 wildcard are not supported")
+    required, excluded = {t.lower() for t in required}, {t.lower() for t in excluded}
+    if required & excluded or any(not re.fullmatch(r"[a-z0-9_-]+", t) for t in required | excluded):
+        raise ShardError("Case tag selectors must be simple, non-conflicting tags without brackets")
+    return (exact_filter([name]) + "".join(f"[{t}]" for t in sorted(required))
+            + "".join(f"~[{t}]" for t in sorted(excluded)))
+
+
+def disambiguating_tags(case, siblings):
+    required, excluded = set(), set()
+    target = case_tags(case)
+    for sibling in siblings:
+        if case_identity(case) == case_identity(sibling):
+            continue
+        other = case_tags(sibling)
+        # Prefer inclusion; match the same spelling even if another case differs only in name case.
+        choices = [(tag not in target, tag) for tag in target ^ other
+                   if re.fullmatch(r"[a-z0-9_-]+", tag)]
+        if not choices:
+            return None
+        negate, tag = min(choices)
+        (excluded if negate else required).add(tag)
+    return required, excluded
+
+
+def find_cases(args):
+    """Search the live Catch2 inventory; never execute a selected test."""
+    from daily_plan import PlanError, owner
+
+    root = Path(args.build_root).resolve()
+    binary = binary_path(root, args.binary)
+    terms = set(discovery_tokens(" ".join(args.terms)))
+    required = {tag.lower() for tag in args.tag}
+    if not (terms or required):
+        raise ShardError("Specify behavior terms or at least one --tag")
+    cancelled = threading.Event()
+    received = []
+
+    def cancel(signum, _frame):
+        received.append(signum)
+        cancelled.set()
+
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with tempfile.TemporaryDirectory(prefix="vsag-find-cases-") as temporary:
+            # Use the compiled inventory rather than guessing from source text.
+            cases = listing(binary, "", 424242, Path(temporary), 60, cancelled)
+    except ShardError:
+        if not received:
+            raise
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if received:
+        return 128 + received[0]
+
+    groups = {}
+    for case in cases:
+        groups.setdefault(filter_name_key(case["name"]), []).append(case)
+    matches = []
+    for case in cases:
+        tags = case_tags(case)
+        tokens = set(discovery_tokens(" ".join((case["name"], case["tags"], Path(case["source_file"]).name))))
+        if not (terms <= tokens and required <= tags):
+            continue
+        match = dict(case, binary=args.binary, daily_owner=None, daily_owner_error=None,
+                     run_argv=None, run_unavailable=None)
+        if args.binary != "tests/functests":
+            match["daily_owner_error"] = "Not the functional test binary"
+        else:
+            try:
+                match["daily_owner"] = owner(case, "functional")
+            except PlanError as error:
+                match["daily_owner_error"] = str(error)
+        selectors = disambiguating_tags(case, groups[filter_name_key(case["name"])])
+        if selectors is None or "*" in case["name"]:
+            match["run_unavailable"] = "Name is ambiguous or contains a Catch2 wildcard"
+        else:
+            positive, negative = selectors
+            options = [arg for flag, tags in (("--with-tag", positive), ("--without-tag", negative))
+                       for tag in sorted(tags) for arg in (flag, tag)]
+            match["run_argv"] = ["python3", str(Path(__file__).resolve()), "run-case",
+                                 "--build-root", str(root), "--binary", args.binary,
+                                 "--show-assertions",
+                                 *options, "--", case["name"]]
+        matches.append(match)
+    matches.sort(key=lambda case: (case["name"], case["source_file"], case["source_line"]))
+    print(json.dumps({"matches": matches}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def run_case(args):
+    """Reconcile one locally selected case with its actual execution report."""
+    root = Path(args.build_root).resolve()
+    output = Path(args.output_dir).resolve() if args.output_dir is not None else None
+    output_base = output if output is not None else Path(tempfile.gettempdir()).resolve()
+    if output_base == root or root in output_base.parents:
+        raise ShardError("Output directory must be outside the build root; specify --output-dir")
+    if not 0 < args.seed < 2**32:
+        raise ShardError("Seed must be an integer from 1 to 4294967295")
+    finite_positive(args.timeout, "Timeout")
+    binary = binary_path(root, args.binary)
+    try:
+        if output is None:
+            output = Path(tempfile.mkdtemp(prefix="vsag-run-case-", dir=output_base))
+        else:
+            output.mkdir(parents=True, exist_ok=False)
+    except OSError as exc:
+        raise ShardError(f"Cannot create output directory {output_base}: {exc}") from exc
+    cancelled = threading.Event()
+    received_signal = []
+
+    def cancel(signum, _frame):
+        received_signal.append(signum)
+        cancelled.set()
+
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        status = run_selected_case(args, root, binary, output, cancelled)
+    except ShardError:
+        if not received_signal:
+            raise
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return 128 + received_signal[0] if received_signal else status
+
+
+def verify_required_sections(report, required):
+    """Require assertion-bearing SECTION names in the reconciled case's own report."""
+    root = xml_root(report, "Catch2TestRun")
+    observed = set()
+    skipped_with_assertions = set()
+    for section in root.findall("TestCase//Section"):
+        totals = section.find("OverallResults")
+        if totals is None:
+            continue
+        successes = totals.get("successes", "")
+        if not re.fullmatch(r"[0-9]+", successes):
+            raise ShardError(f"Invalid SECTION success count in {report}")
+        if successes.lstrip("0"):
+            if totals.get("skipped") == "false":
+                observed.add(section.get("name"))
+            elif totals.get("skipped") == "true":
+                skipped_with_assertions.add(section.get("name"))
+    missing = set(required) - observed
+    if missing:
+        skipped = missing & skipped_with_assertions
+        absent = missing - skipped
+        details = []
+        if absent:
+            details.append(f"did not record successful assertions: {sorted(absent)!r}")
+        if skipped:
+            details.append(f"recorded successful assertions but also reported skips: {sorted(skipped)!r}")
+        raise ShardError(f"Required SECTION(s) {'; '.join(details)}; see {report}")
+
+
+def run_selected_case(args, root, binary, output, cancelled):
+    test_filter = local_exact_filter(args.name, args.with_tag, args.without_tag)
+    matches = listing(binary, test_filter, args.seed, output / "selection",
+                      min(args.timeout, 60), cancelled)
+    if len(matches) != 1 or matches[0]["name"] != args.name:
+        raise ShardError(f"Expected one exact case named {args.name!r}; found {len(matches)} "
+                         f"filter match(es). See {output / 'selection' / 'inventory.xml'}")
+    case = matches[0]
+    tags = case_tags(case)
+    if not {tag.lower() for tag in args.with_tag} <= tags or tags & {tag.lower() for tag in args.without_tag}:
+        raise ShardError("Selected case does not satisfy the requested tags")
+    print(f"Selected: {case['name']} {case['tags']} "
+          f"({case['source_file']}:{case['source_line']})", flush=True)
+    expected = dict(case, binary=args.binary, id=stable_id(args.binary, case))
+    result = execute_batch([expected], 0, root, output, args.seed, args.timeout, cancelled,
+                           show_assertions=args.show_assertions, local_filter=test_filter)
+    write_json(output / "result.json", result)
+    tests = result["tests"]
+    report = output / result["directory"] / "report.xml"
+    if (result["status"] != "passed" or result["exit_code"] != 0 or len(tests) != 1
+            or not tests[0]["success"] or tests[0]["skips"]):
+        message = f"Case did not pass without skips; see {output / 'result.json'}"
+        if len(tests) == 1 and tests[0]["success"] and tests[0]["skips"] and args.require_section:
+            try:
+                verify_required_sections(report, args.require_section)
+            except ShardError as error:
+                raise ShardError(f"{message}. {error}") from error
+        raise ShardError(message)
+    if args.require_section:
+        verify_required_sections(report, args.require_section)
+        print(f"Verified required SECTION(s): {', '.join(args.require_section)}")
+    print(f"Verified: exactly one case passed without skips. Report: {report}")
+    return 0
 
 
 def run(args):
@@ -910,6 +1116,25 @@ def main(argv=None):
     command.add_argument("--example-timeout", type=float, default=1800, help="Per-example execution timeout in seconds")
     command.add_argument("--output-dir", required=True)
     command.set_defaults(function=run)
+    command = commands.add_parser("find-cases", help="Find compiled cases by behavior terms and exact tags (JSON)")
+    command.add_argument("terms", nargs="*", help="Match all words in name, tags or source path")
+    command.add_argument("--tag", action="append", default=[], help="Exact tag without brackets; repeatable")
+    command.add_argument("--build-root", default="build")
+    command.add_argument("--binary", default="tests/functests", help="Executable relative to build root")
+    command.set_defaults(function=find_cases)
+    command = commands.add_parser("run-case", help="Run one exact local case and verify execution")
+    command.add_argument("name", help="Full Catch2 case name, not a filter")
+    command.add_argument("--with-tag", action="append", default=[], help="Require a tag to disambiguate a name")
+    command.add_argument("--without-tag", action="append", default=[], help="Exclude a tag to disambiguate a name")
+    command.add_argument("--build-root", default="build")
+    command.add_argument("--binary", default="tests/functests", help="Executable relative to build root")
+    command.add_argument("--seed", type=int, default=424242)
+    command.add_argument("--timeout", type=float, default=900)
+    command.add_argument("--output-dir", help="New directory outside the build root (default: a new temporary directory)")
+    command.add_argument("--show-assertions", action="store_true", help="Record successful assertions and CAPTURE values")
+    command.add_argument("--require-section", action="append", default=[], metavar="NAME",
+                         help="Require this exact SECTION name to record a successful assertion; repeatable")
+    command.set_defaults(function=run_case)
     command = commands.add_parser("merge", help="Require all shards and an exact completed test inventory")
     command.add_argument("--plan", required=True)
     command.add_argument("--result", action="append", required=True)

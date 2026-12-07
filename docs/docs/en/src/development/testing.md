@@ -4,8 +4,7 @@ VSAG uses [Catch2](https://github.com/catchorg/Catch2) for testing, organized in
 
 - **Unit tests** live next to source files under `src/`.
 - **Functional tests** live under `tests/` and cover cross-module, end-to-end behavior. Typical
-  files include `test_hgraph.cpp`, `test_ivf.cpp`, `test_pyramid.cpp`, `test_sindi.cpp`,
-  `test_brute_force.cpp`, and `test_memleak.cpp`.
+  files include `tests/index/` scenario files for HGraph, IVF, Pyramid, SINDI and BruteForce, plus `tests/regression/test_memleak.cpp`.
 
 ## Run the Full Suite
 
@@ -108,7 +107,7 @@ higher, as measured by the `make cov` flow and the CI coverage job.
 
 ## Memory & Concurrency
 
-- `test_memleak.cpp`: run under AddressSanitizer / LeakSanitizer to verify construction and
+- `tests/regression/test_memleak.cpp`: run under AddressSanitizer / LeakSanitizer to verify construction and
   destruction paths.
 - `test_index/test_index_concurrent.cpp`: shared concurrent add and search correctness for
   maintained indexes that advertise the corresponding feature flags.
