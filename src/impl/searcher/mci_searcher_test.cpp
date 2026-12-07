@@ -395,10 +395,11 @@ TEST_CASE("MCISearcher traverses base extras delta and tombstones before and aft
     class RecordingFilter : public Filter {
     public:
         mutable std::vector<InnerIdType> checked;
-        bool
+        bool reject_four{false};
+        [[nodiscard]] bool
         CheckValid(int64_t id) const override {
             checked.push_back(static_cast<InnerIdType>(id));
-            return true;
+            return not reject_four or id != 4;
         }
     };
     auto predicate = std::make_shared<RecordingFilter>();
@@ -425,4 +426,21 @@ TEST_CASE("MCISearcher traverses base extras delta and tombstones before and aft
     const std::vector<InnerIdType> expected =
         pending_delete ? std::vector<InnerIdType>{4, 2, 0} : std::vector<InnerIdType>{4, 3, 2, 0};
     REQUIRE(found == expected);
+
+    // Seed both parents so the base extra and the delta row each offer ID 4, even
+    // when the predicate rejects it. Packed filtering must match the visited epoch.
+    seeds.push_back(2);
+    params.seed_count = 2;
+    predicate->checked.clear();
+    predicate->reject_four = true;
+    SearchStatistics rejected_stats;
+    ctx.stats = &rejected_stats;
+    auto rejected = MCISearcher(common).Search(cliques, flatten, &query, search, params, &ctx);
+    REQUIRE(predicate->checked == std::vector<InnerIdType>{0, 2, 4, 3});
+    REQUIRE(rejected_stats.hops.load() == 2);
+    REQUIRE(rejected_stats.dist_cmp.load() == (pending_delete ? 2 : 3));
+    while (not rejected->Empty()) {
+        REQUIRE(rejected->Top().second != 4);
+        rejected->Pop();
+    }
 }

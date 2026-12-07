@@ -435,13 +435,20 @@ eligible. MCI finds these old cliques through the affected points' reverse membe
 A retired clique immediately disappears from both lookup directions. Surviving cliques keep all their
 members and the local maximality established at construction.
 
-The counts are rebuilt on the first retirement pass after loading a snapshot and when a change
-invalidates them, such as a new degree target. MCI reclaims retired clique storage in batches. If allocation fails during automatic maintenance,
-the Add stays committed and a later maintenance pass retries the remaining work.
-`Serialize()` and `SetImmutable()` compact pending single-row changes into both CSR maps.
-Intervals greater than one use a full retirement pass at each checkpoint and before finalizing
-pending single-row additions. Measure query recall and throughput with the intended filter
-selectivity, including during ingestion if queries run concurrently.
+The first retirement pass after loading a snapshot rebuilds the counts. A change such as a
+new degree target also invalidates them. With interval `1`, once at least 4,096 clique slots
+are retired and they occupy at least half the slots, the triggering Add synchronously rebuilds
+both CSR maps. This can cause a latency spike. If allocation for this compaction fails, the
+Add and logical retirements remain visible. Each subsequent incremental pass rechecks the
+threshold. Retired slots can remain allocated while the index is idle. `Serialize()` and
+`SetImmutable()` flush pending single-row changes even below the threshold.
+
+For an interval `N > 1`, a single-row Add triggers a full retirement pass when the physical
+row count reaches a multiple of `N`. MARK_REMOVE keeps its slots, so consecutive single-row
+appends still reach the next multiple. FORCE_REMOVE can reduce the count, and a batch can
+cross a multiple. Mixed workloads therefore have no guarantee of a pass every `N` calls.
+Finalization also runs a pass if single-row changes are still pending. Measure recall and
+throughput at the intended selectivity, including during ingestion for concurrent workloads.
 
 To resume, create an HGraph with the same parameters, call `Deserialize()`, then add the next row.
 The [C++ example](https://github.com/antgroup/vsag/blob/1.0/examples/cpp/325_feature_hgraph_mci_clique_retirement.cpp)
@@ -486,7 +493,9 @@ memory accounting.
 
 Single-row Add appends each clique to delta, where it is immediately available to searches.
 During a stream of single-row additions, delta memory grows with the pending memberships. Queries
-look up the delta rows for visited nodes and cliques. Filtering this mutable view tests members individually.
+look up the delta rows for visited nodes and cliques. Packed filtering can scan both base and
+delta spans. MCI checks liveness before marking a node visited. A rejected predicate is
+evaluated at most once per node during traversal, including across overlapping cliques.
 Saving with `Serialize()` or freezing with `SetImmutable()` merges pending single-row additions
 into the two CSR arrays once.
 Queries on the resulting in-memory index and the restored snapshot can use the packed CSR path
@@ -512,9 +521,10 @@ Loading a validated compact CSR with no delta entries, empty clique rows, or del
 markers preserves the clean state, so its first Flush skips rebuilding the CSR. Other snapshots
 are conservatively compacted when flushed.
 
-MCI search pins CSR, delta, and deletion masks with one shared lock per query and traverses them
-without copying membership lists. Contiguous FP32 vectors continue to use direct distance
-calculation after Add/Remove, before or after Flush; `mci_raw_float_csr` reports this path, including
+With locking enabled, MCI and hybrid traversal pin CSR, delta, and deletion masks with one
+shared lock per query, so clique IDs stay valid across expansions. MCI uses direct distance
+calculation for contiguous FP32 vectors after Add/Remove, before or after Flush.
+`mci_raw_float_csr` reports this path, including
 queries that traverse delta. Other vector layouts use the same traversal and candidate queue with
 their normal distance computer. Deletion filtering pins the deletion set once per MCI query,
 checks the user filter first, and avoids acquiring the deletion-set lock for every visited node.
