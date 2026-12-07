@@ -219,8 +219,12 @@ and results, never full window scratch arrays. All diagnostics default off. `exe
 tracks scan termination; the original `complete` only describes distance-count coverage.
 
 Rerank read diagnostics distinguish caller wall time (`sindi_v2_rerank_read_us`) from overlapping
-read-task time (`sindi_v2_rerank_read_sum_us`), plus read slots, planned tasks, admission and join wait. Direct fallback reads schedule no executor tasks;
-the task sum and task count remain zero, while read wall time, ranges and bytes still describe the reads.
+read-task time (`sindi_v2_rerank_read_sum_us`), plus read slots, planned tasks, admission and join wait.
+With `profile_search` enabled, a non-empty direct fallback in `ReadSparseRanges` (for example, at most
+100 ranges, zero IO workers or unavailable libaio) schedules no executor work but records one logical
+read task (`sindi_v2_rerank_read_tasks=1`) and includes the synchronous read duration in
+`sindi_v2_rerank_read_sum_us`. The task count therefore does not imply background-task submission.
+Empty reads add no task or read duration; read wall time, ranges and bytes describe the actual reads.
 
 ## Choosing between SINDI and SINDI_V2
 

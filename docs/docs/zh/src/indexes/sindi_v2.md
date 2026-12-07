@@ -198,7 +198,10 @@ execution_complete表示扫描完整性，原complete只描述距离计数覆盖
 
 精排读取统计区分调用线程墙钟`sindi_v2_rerank_read_us`与重叠的任务累计读取时间`sindi_v2_rerank_read_sum_us`，
 并提供读取槽位、计划任务数、准入与等待时间；不能把这些指标相加。
-直接回退路径不调度执行器任务，任务累计时间和任务数为0，但读取墙钟、范围数与字节数仍记录实际读取。
+启用`profile_search`时，`ReadSparseRanges`的非空直接回退（例如范围数不超过100、IO线程数为0或libaio不可用）
+不向执行器提交任务，但会记录一个逻辑读取任务（`sindi_v2_rerank_read_tasks=1`），
+并将同步读取耗时计入`sindi_v2_rerank_read_sum_us`。因此不能从任务数推断是否提交了后台任务。
+空读取不增加任务或读取耗时；读取墙钟、范围数与字节数记录实际读取。
 
 ## 如何选择 SINDI 与 SINDI_V2
 
