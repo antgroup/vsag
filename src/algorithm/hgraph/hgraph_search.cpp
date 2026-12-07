@@ -97,7 +97,8 @@ static_assert(static_cast<uint8_t>(ReorderTarget::REORDER_FLATTEN) >
 static_assert(choose_reorder_target(false, false, false) == ReorderTarget::NONE, "(F,F,F) -> NONE");
 static_assert(choose_reorder_target(false, false, true) == ReorderTarget::NONE, "(F,F,T) -> NONE");
 static_assert(choose_reorder_target(false, true, false) == ReorderTarget::NONE, "(F,T,F) -> NONE");
-static_assert(choose_reorder_target(false, true, true) == ReorderTarget::BASIC_FLATTEN, "(F,T,T) -> BASIC_FLATTEN");
+static_assert(choose_reorder_target(false, true, true) == ReorderTarget::BASIC_FLATTEN,
+              "(F,T,T) -> BASIC_FLATTEN");
 static_assert(choose_reorder_target(true, false, false) == ReorderTarget::NONE, "(T,F,F) -> NONE");
 static_assert(choose_reorder_target(true, false, true) == ReorderTarget::NONE, "(T,F,T) -> NONE");
 static_assert(choose_reorder_target(true, true, false) == ReorderTarget::REORDER_FLATTEN,
