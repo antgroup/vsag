@@ -175,9 +175,10 @@ HGraphParameter::FromJson(const JsonType& json) {
     this->mci_parameters.clique_retirement_interval = 0;
     if (json.Contains(HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL)) {
         const auto interval = json[HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL];
-        CHECK_ARGUMENT(
-            interval.IsNumberInteger() and (interval.IsNumberUnsigned() or interval.GetInt() >= 0),
-            "hgraph mci_clique_retirement_interval must be a nonnegative integer");
+        const bool valid_interval =
+            interval.IsNumberInteger() and (interval.IsNumberUnsigned() or interval.GetInt() >= 0);
+        CHECK_ARGUMENT(valid_interval,
+                       "hgraph mci_clique_retirement_interval must be a nonnegative integer");
         this->mci_parameters.clique_retirement_interval = interval.GetUint64();
     }
     const bool has_mci_parameter =
