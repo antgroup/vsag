@@ -549,6 +549,31 @@ pip install --index-url https://test.pypi.org/simple/ \
 
 The workflow run summary prints the exact command for the index it published to.
 
+### Weekly development release
+
+`release.yml` also runs on a schedule every Monday at 02:00 UTC (10:00 Asia/Shanghai) and publishes
+the current `main` head as a dev release, using the same version scheme, wheel validation and
+post-publish verification as a manual `operation=dev` run. It only runs in `antgroup/vsag`.
+
+The run is skipped — and reported as successful with a "Dev release skipped" summary — when the
+`main` head already carries a tag, or when its version already exists on the index, i.e. no new
+commits landed on `main` since the last dev release.
+
+Approval differs from a manual run: a manual dev run waits for approval in the `release`
+environment, while the scheduled run publishes through the `dev-release` environment, which has no
+required reviewers and only allows the `main` branch. Only the dev publish job may use
+`dev-release`, and it refuses to upload anything whose version is not a development version
+(`X.Y.0.devN`), so the environment cannot publish a stable release.
+
+Maintainers must set this up once: create the `dev-release` environment (deployment branches:
+`main` only, no required reviewers), and on PyPI add a second Trusted Publisher for the `pyvsag`
+project with repository `antgroup/vsag`, workflow `release.yml` and environment `dev-release`.
+Without it the scheduled upload fails at the Trusted Publishing step.
+
+The schedule cannot be paused on its own without disabling the whole workflow; instead, an Admin
+can temporarily block it by adding a required reviewer to `dev-release`, after which the run waits
+for approval like a manual one.
+
 A dev run starts with the candidate checks (role, `main` reachability and a version that is not
 already on the index), builds the three wheels (Linux x86_64, Linux aarch64, macOS arm64), checks
 them (version metadata and the native `git describe` marker matching the commit) and installs and

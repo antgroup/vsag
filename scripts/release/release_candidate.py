@@ -4,6 +4,9 @@
 With `--dev` the gate computes the next dev version (`X.Y+1.0.devN`) from the main branch
 instead of validating a release version, and optionally proves that version is still absent
 from a package index: dev versions are immutable once published.
+
+With `--scheduled --dev` (the weekly run) a tagged main head or a version that already exists
+on the index is not an error but a skip: the run publishes nothing and reports `publish=false`.
 """
 import argparse
 import os
@@ -29,6 +32,10 @@ FETCH = None
 
 class CandidateError(Exception):
     """An input the candidate gate rejects; reported as a GitHub error annotation."""
+
+
+class TaggedCommitError(CandidateError):
+    """The dev source commit already carries a release tag, so it cannot be a dev release."""
 
 
 def git(args):
@@ -68,14 +75,33 @@ def dev_version(git_dir, sha):
     distance, numbers, tag = min(candidates,
                                  key=lambda item: (item[0], tuple(-part for part in item[1])))
     if distance == 0:
-        raise CandidateError('%s is tagged %s; publish it with operation=release' % (sha, tag))
+        raise TaggedCommitError('%s is tagged %s; publish it with operation=release'
+                                % (sha, tag))
     return '%d.%d.0.dev%d' % (numbers[0], numbers[1] + 1, distance), tag, distance
+
+
+def dev_skip(args, sha, version, reason):
+    """Report a scheduled dev release with nothing new to publish."""
+    print('::notice::Skipping the scheduled dev release: ' + reason)
+    outputs = ['version=' + version, 'tag=', 'sha=' + sha, 'index=' + args.index,
+               'publish=false']
+    if os.environ.get('GITHUB_OUTPUT'):
+        append(os.environ['GITHUB_OUTPUT'], ''.join(line + '\n' for line in outputs))
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        append(os.environ['GITHUB_STEP_SUMMARY'], '## Dev release skipped\n\n%s\n\n' % reason)
+    for line in outputs:
+        print(line)
+    return 0
 
 
 def dev_outputs(args, sha):
     """Compute the dev version, optionally check the index, and write the job outputs."""
     try:
         version, base_tag, distance = dev_version(args.git_dir, sha)
+    except TaggedCommitError as error:
+        if args.scheduled:
+            return dev_skip(args, sha, '', str(error))
+        return fail(str(error))
     except CandidateError as error:
         return fail(str(error))
     if args.index:
@@ -84,9 +110,13 @@ def dev_outputs(args, sha):
         except PublishError as error:
             return fail(str(error))
         if files:
+            if args.scheduled:
+                return dev_skip(args, sha, version,
+                                'pyvsag %s already exists on %s (no new main commits since the '
+                                'last dev release)' % (version, args.index))
             return fail('pyvsag %s already exists on %s; dev versions are immutable — '
                         'publish a newer main commit' % (version, args.index))
-    outputs = ['version=' + version, 'tag=', 'sha=' + sha, 'index=' + args.index]
+    outputs = ['version=' + version, 'tag=', 'sha=' + sha, 'index=' + args.index, 'publish=true']
     if os.environ.get('GITHUB_OUTPUT'):
         append(os.environ['GITHUB_OUTPUT'], ''.join(line + '\n' for line in outputs))
     if os.environ.get('GITHUB_STEP_SUMMARY'):
@@ -104,10 +134,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repository', required=True)
     parser.add_argument('--ref', required=True)
-    parser.add_argument('--role', required=True, action='append')
+    parser.add_argument('--role', action='append', default=[])
     parser.add_argument('--version', default='')
     parser.add_argument('--sha', default='')
     parser.add_argument('--dev', action='store_true')
+    parser.add_argument('--scheduled', action='store_true')
     parser.add_argument('--index', default='')
     parser.add_argument('--main-ref', default='refs/remotes/origin/main')
     parser.add_argument('--remote', default='origin')
@@ -118,6 +149,15 @@ def main(argv=None):
         return fail('releases must run in %s, got %r' % (REPOSITORY, args.repository))
     if args.ref != REF:
         return fail('releases must start from %s, got %r' % (REF, args.ref))
+    if args.scheduled:
+        if not args.dev:
+            return fail('--scheduled is only valid with --dev')
+        if args.role:
+            return fail('a scheduled run has no initiator role to check')
+        if args.sha:
+            return fail('a scheduled dev release always builds the main head')
+    elif not args.role:
+        return fail('only Maintain or Admin may start a release, no role was given')
     for role in args.role:
         if role.strip().lower() not in ALLOWED_ROLES:
             return fail('only Maintain or Admin may start a release, %r may not' % role)
@@ -161,7 +201,7 @@ def main(argv=None):
         return fail('cannot query tags on %s: %s'
                     % (args.remote, found.stderr.strip() or found.returncode))
 
-    outputs = ['version=' + args.version, 'tag=' + tag, 'sha=' + sha]
+    outputs = ['version=' + args.version, 'tag=' + tag, 'sha=' + sha, 'publish=true']
     if os.environ.get('GITHUB_OUTPUT'):
         append(os.environ['GITHUB_OUTPUT'], ''.join(line + '\n' for line in outputs))
     if os.environ.get('GITHUB_STEP_SUMMARY'):

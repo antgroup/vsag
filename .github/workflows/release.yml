@@ -32,6 +32,9 @@ on:
   push:
     tags:
       - v*.*.*
+  # Weekly development release of the main head: Mondays 02:00 UTC (10:00 Asia/Shanghai).
+  schedule:
+    - cron: '0 2 * * 1'
 permissions:
   contents: write
 
@@ -50,9 +53,12 @@ jobs:
       tag: ${{ steps.candidate.outputs.tag }}
       sha: ${{ steps.candidate.outputs.sha }}
       index: ${{ steps.candidate.outputs.index }}
+      operation: ${{ steps.candidate.outputs.operation }}
+      publish: ${{ steps.candidate.outputs.publish }}
     steps:
       - name: Check initiator role
         id: role
+        if: ${{ github.event_name != 'schedule' }}
         env:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
@@ -85,7 +91,8 @@ jobs:
       - name: Validate release candidate
         id: candidate
         env:
-          OPERATION: ${{ inputs.operation }}
+          OPERATION: ${{ github.event_name == 'schedule' && 'dev' || inputs.operation }}
+          EVENT_NAME: ${{ github.event_name }}
           RELEASE_VERSION: ${{ inputs.release_version }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           ACTOR_ROLE: ${{ steps.role.outputs.actor_role }}
@@ -97,17 +104,25 @@ jobs:
           args=(
             --repository "$GITHUB_REPOSITORY"
             --ref "$GITHUB_REF"
-            --role "$ACTOR_ROLE"
-            --role "$TRIGGERING_ACTOR_ROLE"
-            --version "$RELEASE_VERSION"
-            --sha "$SOURCE_SHA"
           )
+          if [ "$EVENT_NAME" != 'schedule' ]; then
+            # A scheduled run has no human initiator to authorize; its trust comes from running
+            # on main, in this repository only.
+            args+=(--role "$ACTOR_ROLE" --role "$TRIGGERING_ACTOR_ROLE")
+          fi
+          args+=(--version "$RELEASE_VERSION" --sha "$SOURCE_SHA")
           if [ "$OPERATION" = 'dev' ]; then
             # A dev version is immutable once published, so the candidate pins the package index
             # before computing it; a release keeps validating an explicit version instead.
             index="$(python3 scripts/release/publish_index.py resolve --index-var "$INDEX_VAR")"
             args+=(--dev --index "$index")
           fi
+          if [ "$EVENT_NAME" = 'schedule' ]; then
+            # The weekly schedule reports publish=false instead of failing when main is already
+            # tagged or its version already exists on the index.
+            args+=(--scheduled)
+          fi
+          echo "operation=$OPERATION" >> "$GITHUB_OUTPUT"
           python3 scripts/release/release_candidate.py "${args[@]}"
 
       - name: Require release entry points in the candidate
@@ -165,7 +180,7 @@ jobs:
             exit 1
           fi
 
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'release' || inputs.operation == 'dev') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.operation == 'release' || inputs.operation == 'dev')) || (github.event_name == 'schedule' && github.repository == 'antgroup/vsag') }}
   release-compatibility:
     name: Release old-index compatibility
     needs: candidate
@@ -1582,12 +1597,13 @@ jobs:
   # shared TestPyPI build configuration, verify the expected filenames and version metadata, and
   # install-test each wheel on its target platform. The install tests are required by
   # release-manifest, so a broken wheel blocks the sealed bundle, and the publish job then uploads
-  # all six sealed files to the package index and GitHub Releases. operation=dev reuses the same
-  # jobs with a computed X.Y.Z.devN version and no tag.
+  # all six sealed files to the package index and GitHub Releases. operation=dev (manual or the
+  # weekly schedule) reuses the same jobs with a computed X.Y.Z.devN version and no tag; every job
+  # below is gated on the candidate decision, so a skipped scheduled run builds nothing.
   release-wheels-linux:
     name: Build release wheel on Linux ${{ matrix.arch }}
     needs: candidate
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'release' || inputs.operation == 'dev') }}
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
     permissions:
       contents: read
     runs-on: ${{ matrix.runner }}
@@ -1618,13 +1634,13 @@ jobs:
             | tar -x -C "$RUNNER_TEMP/release-tooling"
 
       - name: Tag the pinned release commit
-        if: ${{ inputs.operation == 'release' }}
+        if: ${{ needs.candidate.outputs.operation == 'release' }}
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
         run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
       - name: Pin the development version
-        if: ${{ inputs.operation == 'dev' }}
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
         env:
           DEV_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
@@ -1647,7 +1663,7 @@ jobs:
   release-wheel-macos:
     name: Build release wheel on macOS arm64
     needs: candidate
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'release' || inputs.operation == 'dev') }}
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
     permissions:
       contents: read
     runs-on: macos-15
@@ -1673,13 +1689,13 @@ jobs:
             | tar -x -C "$RUNNER_TEMP/release-tooling"
 
       - name: Tag the pinned release commit
-        if: ${{ inputs.operation == 'release' }}
+        if: ${{ needs.candidate.outputs.operation == 'release' }}
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
         run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
       - name: Pin the development version
-        if: ${{ inputs.operation == 'dev' }}
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
         env:
           DEV_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
@@ -1701,7 +1717,7 @@ jobs:
   release-wheels-check:
     name: Verify release wheel names and metadata
     needs: [candidate, release-wheels-linux, release-wheel-macos]
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'release' || inputs.operation == 'dev') }}
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -1732,7 +1748,7 @@ jobs:
           path: wheelhouse
       - name: Check the three release wheels
         env:
-          OPERATION: ${{ inputs.operation }}
+          OPERATION: ${{ needs.candidate.outputs.operation }}
           RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
           SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
@@ -1758,7 +1774,7 @@ jobs:
           retention-days: 14
           overwrite: true
       - name: Upload the development wheel manifest
-        if: ${{ inputs.operation == 'dev' }}
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
         uses: actions/upload-artifact@v6
         with:
           name: dev-wheels-manifest
@@ -1770,7 +1786,7 @@ jobs:
   release-wheels-test-linux:
     name: Install and test the release wheel on Linux ${{ matrix.arch }}
     needs: [candidate, release-wheels-check]
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'release' || inputs.operation == 'dev') }}
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
     permissions:
       contents: read
     runs-on: ${{ matrix.runner }}
@@ -1801,13 +1817,13 @@ jobs:
             | tar -x -C "$RUNNER_TEMP/release-tooling"
 
       - name: Tag the pinned release commit
-        if: ${{ inputs.operation == 'release' }}
+        if: ${{ needs.candidate.outputs.operation == 'release' }}
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
         run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
       - name: Pin the development version
-        if: ${{ inputs.operation == 'dev' }}
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
         env:
           DEV_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
@@ -1839,7 +1855,7 @@ jobs:
   release-wheel-test-macos:
     name: Install and test the release wheel on macOS arm64
     needs: [candidate, release-wheels-check]
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'release' || inputs.operation == 'dev') }}
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
     permissions:
       contents: read
     runs-on: macos-15
@@ -1868,13 +1884,13 @@ jobs:
             | tar -x -C "$RUNNER_TEMP/release-tooling"
 
       - name: Tag the pinned release commit
-        if: ${{ inputs.operation == 'release' }}
+        if: ${{ needs.candidate.outputs.operation == 'release' }}
         env:
           TAG_NAME: ${{ needs.candidate.outputs.tag }}
           PINNED_SHA: ${{ needs.candidate.outputs.sha }}
         run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
       - name: Pin the development version
-        if: ${{ inputs.operation == 'dev' }}
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
         env:
           DEV_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
@@ -2009,16 +2025,20 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" scripts/release/smoke_pyvsag.py --version "$VERSION"
 
   # A development build has no tag, no GitHub Release and no archives: it only publishes the three
-  # wheels to the package index that the Trusted Publisher registered for release.yml, behind the
-  # same `release` environment approval as a release. The candidate pinned that index, so this job
-  # only re-derives the upload URL and can never redirect the wheels.
+  # wheels to the package index that the Trusted Publisher registered for release.yml. A manual dev
+  # run waits for the `release` environment approval; the weekly schedule has no reviewer and uses
+  # the scheduled-only `dev-release` environment, which only this job may use, and the job refuses
+  # to upload anything but development wheels. The candidate pinned that index, so this job only
+  # re-derives the upload URL and can never redirect the wheels.
   dev-publish:
     name: Publish the approved development wheels
     needs: [candidate, release-wheels-check, release-wheels-test-linux, release-wheel-test-macos]
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'dev' }}
+    if: ${{ needs.candidate.outputs.operation == 'dev' && needs.candidate.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     environment:
-      name: release
+      # A manual dev run waits for the `release` approval. The weekly schedule has no reviewer and
+      # uses `dev-release` (main only, no required reviewers), which only this job may use.
+      name: ${{ github.event_name == 'schedule' && 'dev-release' || 'release' }}
       url: https://${{ needs.candidate.outputs.index == 'pypi' && 'pypi.org' || 'test.pypi.org' }}/project/pyvsag/${{ needs.candidate.outputs.version }}/
     concurrency:
       group: release-publish-${{ github.repository }}-dev
@@ -2091,6 +2111,35 @@ jobs:
             --upload-dir "$PUBLISH_DIR/upload" \
             --output "$GITHUB_OUTPUT"
 
+      - name: Refuse anything but development wheels
+        env:
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # The scheduled run reaches this job without a reviewer, so this is the only guard
+          # between `dev-release` and an upload: only an immutable development wheel of the
+          # candidate version may leave the workspace.
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.0\.dev[1-9][0-9]*$ ]]; then
+            echo "::error::Version '$VERSION' is not a development version." >&2
+            exit 1
+          fi
+          wheels=("$PUBLISH_DIR/files"/pyvsag-"$VERSION"-*.whl)
+          if [ ${#wheels[@]} -eq 0 ]; then
+            echo "::error::No pyvsag-$VERSION wheel was downloaded." >&2
+            exit 1
+          fi
+          for path in "$PUBLISH_DIR/files"/* "$PUBLISH_DIR/upload"/*; do
+            case "${path##*/}" in
+              "pyvsag-$VERSION-"*.whl) ;;
+              *)
+                echo "::error::Unexpected file '$path' for development version $VERSION." >&2
+                exit 1
+                ;;
+            esac
+          done
+
       - name: Upload the wheels to the package index
         if: ${{ steps.plan.outputs.pending != '0' }}
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -2136,7 +2185,7 @@ jobs:
   dev-publish-verify:
     name: Verify the published development wheel on ${{ matrix.platform }}
     needs: [candidate, dev-publish]
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'dev' }}
+    if: ${{ needs.candidate.outputs.operation == 'dev' && needs.candidate.outputs.publish == 'true' }}
     permissions:
       contents: read
     runs-on: ${{ matrix.runner }}

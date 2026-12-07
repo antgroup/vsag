@@ -2,8 +2,10 @@
 
 A development run reuses the release wheel jobs with a computed X.Y.Z.devN version. It creates no
 tag, no GitHub Release and no archives: once the `release` environment approves dev-publish, only
-the three wheels reach the package index the candidate pinned.
+the three wheels reach the package index the candidate pinned. The weekly schedule runs the same
+path, but publishes through the `dev-release` environment, which no other job may use.
 """
+import re
 import unittest
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from tests.scripts.test_workflow_entries import condition, job
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
+WORKFLOWS = ROOT / '.github/workflows'
 WHEEL_JOBS = ('release-wheels-linux', 'release-wheel-macos', 'release-wheels-check',
               'release-wheels-test-linux', 'release-wheel-test-macos')
 # Only the jobs that tag the candidate also pin the development version; the check job builds
@@ -24,6 +27,18 @@ PINNED_JOBS = {'release-wheels-linux': 'uses: ./.github/actions/python-wheel-bui
 PIN = 'Pin the development version'
 TAG_STEP = 'Tag the pinned release commit'
 DEV = {'github.event_name': 'workflow_dispatch', 'inputs.operation': 'dev'}
+SCHEDULE = {'github.event_name': 'schedule', 'github.repository': 'antgroup/vsag'}
+# The candidate decides whether a run publishes at all; every downstream job reads that decision
+# instead of re-deriving it from the event, so a skipped scheduled run builds nothing.
+PUBLISHED = {'needs.candidate.outputs.publish': 'true'}
+DEV_RUN = {'needs.candidate.outputs.operation': 'dev', 'needs.candidate.outputs.publish': 'true'}
+WHEEL_GATE = "${{ needs.candidate.outputs.publish == 'true' }}"
+DEV_GATE = ("${{ needs.candidate.outputs.operation == 'dev' && "
+            "needs.candidate.outputs.publish == 'true' }}")
+
+
+def job_if(body):
+    return re.search(r'(?m)^    if: (.+)$', body)[1].strip()
 
 
 class DevReleaseWorkflowTests(unittest.TestCase):
@@ -64,23 +79,61 @@ class DevReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('--version "$RELEASE_VERSION"', validate['run'])
         self.assertIn('--sha "$SOURCE_SHA"', validate['run'])
 
+    def test_schedule_runs_weekly_and_only_in_this_repository(self):
+        self.assertEqual([entry['cron'] for entry in self.workflow[True]['schedule']],
+                         ['0 2 * * 1'])
+        self.assertIn("  schedule:\n    - cron: '0 2 * * 1'\n", WORKFLOW.read_text())
+        self.assertTrue(condition('release.yml', 'candidate', SCHEDULE))
+        # A fork cannot publish the upstream project, so its schedule is ignored.
+        self.assertFalse(condition('release.yml', 'candidate',
+                                   dict(SCHEDULE, **{'github.repository': 'someone/vsag'})))
+        # Scheduled runs have no dispatch inputs; the operation comes from the event alone.
+        self.assertTrue(condition('release.yml', 'candidate',
+                                  dict(SCHEDULE, **{'inputs.operation': 'index'})))
+
+    def test_candidate_authorizes_scheduled_runs_without_a_role(self):
+        candidate = self.jobs['candidate']
+        self.assertEqual(candidate['outputs'],
+                         {key: f'${{{{ steps.candidate.outputs.{key} }}}}' for key in
+                          ('version', 'tag', 'sha', 'index', 'operation', 'publish')})
+        # There is no initiator to authorize on a schedule, so the role lookup is skipped.
+        self.assertEqual(self.step('candidate', 'Check initiator role')['if'],
+                         "${{ github.event_name != 'schedule' }}")
+
+        validate = self.step('candidate', 'Validate release candidate')
+        self.assertEqual(validate['env']['OPERATION'],
+                         "${{ github.event_name == 'schedule' && 'dev' || inputs.operation }}")
+        self.assertEqual(validate['env']['EVENT_NAME'], '${{ github.event_name }}')
+        run = validate['run']
+        self.assertIn('--scheduled', run)
+        self.assertIn("[ \"$EVENT_NAME\" != 'schedule' ]", run)
+        self.assertLess(run.index("[ \"$EVENT_NAME\" != 'schedule' ]"),
+                        run.index('--role "$ACTOR_ROLE"'))
+        # The scheduled run still pins the index before asking for a dev version.
+        self.assertLess(run.index('--dev --index "$index"'), run.index('--scheduled'))
+        self.assertIn('echo "operation=$OPERATION" >> "$GITHUB_OUTPUT"', run)
+        self.assertLess(run.index('echo "operation=$OPERATION"'),
+                        run.index('release_candidate.py'))
+
     def test_wheel_jobs_run_for_dev_and_pin_the_computed_version(self):
         for name in WHEEL_JOBS:
             with self.subTest(job=name):
-                self.assertTrue(condition('release.yml', name, DEV))
-                self.assertTrue(condition('release.yml', name,
-                                          dict(DEV, **{'inputs.operation': 'release'})))
+                body = job('release.yml', name)
+                # The scheduled path is decided once, by the candidate, not by every wheel job.
+                self.assertEqual(job_if(body), WHEEL_GATE)
+                self.assertTrue(condition('release.yml', name, PUBLISHED))
                 self.assertFalse(condition('release.yml', name,
-                                           dict(DEV, **{'inputs.operation': 'index'})))
-                self.assertFalse(condition('release.yml', name, {'github.event_name': 'push'}))
+                                           {'needs.candidate.outputs.publish': 'false'}))
+                self.assertFalse(condition('release.yml', name, {}))
+                self.assertNotIn('inputs.operation', body)
         self.assertNotIn(PIN, job('release.yml', 'release-wheels-check'))
         for name, marker in PINNED_JOBS.items():
             with self.subTest(job=name):
                 body = job('release.yml', name)
                 tag = self.step(name, TAG_STEP)
-                self.assertEqual(tag['if'], "${{ inputs.operation == 'release' }}")
+                self.assertEqual(tag['if'], "${{ needs.candidate.outputs.operation == 'release' }}")
                 pin = self.step(name, PIN)
-                self.assertEqual(pin['if'], "${{ inputs.operation == 'dev' }}")
+                self.assertEqual(pin['if'], "${{ needs.candidate.outputs.operation == 'dev' }}")
                 self.assertEqual(pin['env']['DEV_VERSION'],
                                  '${{ needs.candidate.outputs.version }}')
                 self.assertIn('^[0-9]+\\.[0-9]+\\.[0-9]+\\.dev[0-9]+$', pin['run'])
@@ -96,12 +149,13 @@ class DevReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('--report release-wheels-report.json', verify['run'])
         self.assertIn('--tag "$TAG_NAME"', verify['run'])
         self.assertIn("[ \"$OPERATION\" = 'dev' ]", verify['run'])
+        self.assertEqual(verify['env']['OPERATION'], '${{ needs.candidate.outputs.operation }}')
         self.assertEqual(verify['env']['SOURCE_SHA'], '${{ needs.candidate.outputs.sha }}')
         # Expression interpolation in the shell body would make the branch selection implicit.
         self.assertNotIn('${{', verify['run'])
 
         upload = self.step('release-wheels-check', 'Upload the development wheel manifest')
-        self.assertEqual(upload['if'], "${{ inputs.operation == 'dev' }}")
+        self.assertEqual(upload['if'], "${{ needs.candidate.outputs.operation == 'dev' }}")
         self.assertEqual(upload['uses'], 'actions/upload-artifact@v6')
         self.assertEqual(upload['with']['name'], 'dev-wheels-manifest')
         self.assertEqual(upload['with']['path'], 'dev-wheels-manifest.json')
@@ -109,7 +163,8 @@ class DevReleaseWorkflowTests(unittest.TestCase):
 
     def test_dev_publish_is_approval_gated_and_uses_the_candidate_index(self):
         publish = self.jobs['dev-publish']
-        self.assertEqual(publish['environment']['name'], 'release')
+        self.assertEqual(publish['environment']['name'],
+                         "${{ github.event_name == 'schedule' && 'dev-release' || 'release' }}")
         self.assertIn("needs.candidate.outputs.index == 'pypi'", publish['environment']['url'])
         self.assertIn('test.pypi.org', publish['environment']['url'])
         self.assertIn('needs.candidate.outputs.version', publish['environment']['url'])
@@ -123,9 +178,11 @@ class DevReleaseWorkflowTests(unittest.TestCase):
                          {'group': 'release-publish-${{ github.repository }}-dev',
                           'cancel-in-progress': False})
         self.assertEqual(set(publish['outputs']), {'version', 'sha', 'index'})
-        self.assertTrue(condition('release.yml', 'dev-publish', DEV))
+        self.assertTrue(condition('release.yml', 'dev-publish', DEV_RUN))
         self.assertFalse(condition('release.yml', 'dev-publish',
-                                   dict(DEV, **{'inputs.operation': 'release'})))
+                                   dict(DEV_RUN, **{'needs.candidate.outputs.operation': 'release'})))
+        self.assertFalse(condition('release.yml', 'dev-publish',
+                                   dict(DEV_RUN, **{'needs.candidate.outputs.publish': 'false'})))
         self.assertFalse(condition('release.yml', 'dev-publish', {'github.event_name': 'push'}))
         self.assertNotIn('always()', publish['if'])
 
@@ -165,15 +222,51 @@ class DevReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(summary['env']['INDEX'], '${{ steps.index.outputs.index }}')
         self.assertIn('$GITHUB_STEP_SUMMARY', summary['run'])
 
+    def test_publish_refuses_anything_but_development_wheels(self):
+        names = [item.get('name') for item in self.jobs['dev-publish']['steps']]
+        refuse = self.step('dev-publish', 'Refuse anything but development wheels')
+        # No condition: the guard must run even when the plan has nothing to upload.
+        self.assertNotIn('if', refuse)
+        self.assertEqual(refuse['env'], {'VERSION': '${{ needs.candidate.outputs.version }}'})
+        self.assertIn('set -euo pipefail', refuse['run'])
+        self.assertIn('shopt -s nullglob', refuse['run'])
+        self.assertIn('^[0-9]+\\.[0-9]+\\.0\\.dev[1-9][0-9]*$', refuse['run'])
+        self.assertIn('"pyvsag-$VERSION-"*.whl', refuse['run'])
+        self.assertLess(names.index('Plan the wheel upload'), names.index(refuse['name']))
+        self.assertLess(names.index(refuse['name']),
+                        names.index('Upload the wheels to the package index'))
+
+    def test_only_the_dev_publish_job_may_use_the_dev_release_environment(self):
+        self.assertEqual(self.jobs['dev-publish']['environment']['name'],
+                         "${{ github.event_name == 'schedule' && 'dev-release' || 'release' }}")
+        # `dev-release` has no required reviewers, so no other job (in any workflow) may enter it.
+        for path in sorted(WORKFLOWS.glob('*.y*ml')):
+            for block in re.split(r'(?m)^  (?=[\w-]+:\n)', path.read_text()):
+                name = block.split(':', 1)[0]
+                references = [line for line in block.splitlines()
+                              if 'dev-release' in line and not line.lstrip().startswith('#')]
+                with self.subTest(file=path.name, job=name):
+                    self.assertEqual(bool(references),
+                                     path.name == 'release.yml' and name == 'dev-publish')
+
+    def test_dev_jobs_never_read_dispatch_inputs(self):
+        for name in ('dev-publish', 'dev-publish-verify'):
+            with self.subTest(job=name):
+                body = job('release.yml', name)
+                self.assertEqual(job_if(body), DEV_GATE)
+                self.assertNotIn('inputs.operation', body)
+
     def test_dev_publish_verify_covers_every_platform(self):
         verify = self.jobs['dev-publish-verify']
         self.assertEqual(set(verify['needs']), {'candidate', 'dev-publish'})
         self.assertEqual(verify['permissions'], {'contents': 'read'})
         self.assertIs(verify['strategy']['fail-fast'], False)
         self.assertEqual(verify['env']['RELEASE_TEST_NUMPY'], '2.*')
-        self.assertTrue(condition('release.yml', 'dev-publish-verify', DEV))
+        self.assertTrue(condition('release.yml', 'dev-publish-verify', DEV_RUN))
         self.assertFalse(condition('release.yml', 'dev-publish-verify',
-                                   dict(DEV, **{'inputs.operation': 'release'})))
+                                   dict(DEV_RUN, **{'needs.candidate.outputs.operation': 'release'})))
+        self.assertFalse(condition('release.yml', 'dev-publish-verify',
+                                   dict(DEV_RUN, **{'needs.candidate.outputs.publish': 'false'})))
         matrix = verify['strategy']['matrix']['include']
         self.assertEqual({entry['platform']: entry['wheel-tag'] for entry in matrix},
                          {'linux-x86_64': 'manylinux_2_28_x86_64',

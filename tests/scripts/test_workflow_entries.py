@@ -674,7 +674,8 @@ class EntryTests(unittest.TestCase):
         pins = workflow['jobs']['candidate']
         self.assertEqual(pins['permissions'], {'contents': 'read'})
         self.assertEqual(pins['outputs'], {key: '${{ steps.candidate.outputs.%s }}' % key
-                                           for key in ('version', 'tag', 'sha', 'index')})
+                                           for key in ('version', 'tag', 'sha', 'index',
+                                                       'operation', 'publish')})
         role = pins['steps'][0]
         validate = next(step for step in pins['steps'] if step.get('id') == 'candidate')
         self.assertIn('collaborators/', role['run'])

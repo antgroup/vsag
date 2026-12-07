@@ -78,9 +78,11 @@ class ReleasePublishTests(unittest.TestCase):
         self.assertEqual(uploaders, ['publish', 'dev-publish'])
         self.assertEqual(self.publish['environment']['name'], 'release')
         self.assertEqual(self.publish['permissions']['id-token'], 'write')
-        # A development publication is approved by the same environment and Trusted Publisher.
+        # A development publication is approved by the same environment and Trusted Publisher,
+        # except for the weekly schedule, which has no reviewer and uses the dev-only environment.
         dev_publish = self.jobs['dev-publish']
-        self.assertEqual(dev_publish['environment']['name'], 'release')
+        self.assertEqual(dev_publish['environment']['name'],
+                         "${{ github.event_name == 'schedule' && 'dev-release' || 'release' }}")
         self.assertEqual(dev_publish['permissions']['id-token'], 'write')
 
     def test_workflow_dispatch_offers_recovery(self):
@@ -100,8 +102,11 @@ class ReleasePublishTests(unittest.TestCase):
         # The candidate also runs operation=dev; the recovery gate itself stays release-shaped.
         self.assertEqual(job['if'], "${{ github.event_name == 'workflow_dispatch' "
                                     "&& inputs.operation == 'recover' }}")
-        # Recovery is approved by the same role check as a new release.
-        self.assertEqual(job['steps'][0], candidate['steps'][0])
+        # Recovery is approved by the same role check as a new release. Only the candidate skips
+        # the lookup for a scheduled run, where there is no initiator to authorize.
+        self.assertEqual(job['steps'][0], {key: value for key, value in candidate['steps'][0].items()
+                                           if key != 'if'})
+        self.assertNotIn('if', job['steps'][0])
         self.assertEqual(job['steps'][0]['id'], 'role')
 
         checkout = next(step for step in job['steps']
