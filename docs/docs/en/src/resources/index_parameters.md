@@ -265,15 +265,21 @@ See the [SINDI_V2 page](../indexes/sindi_v2.md) for build parameters and search 
 
 ## SIMQ (multi-vector retrieval)
 
-SIMQ requires top-level `dim > 0`, `dtype: "float32"`, and `metric_type: "ip"`;
-`repr: "multi_vector"` can describe the layout explicitly. Its 15 public build fields live under
+SIMQ requires top-level `dim > 0`, `dtype: "float32"` (or `"float16"` for regular mode), and `metric_type: "ip"`;
+`repr: "multi_vector"` can describe the layout explicitly. Its 20 public build fields live under
 `index_param`: `base_io_type`, `base_file_path`, `base_enable_read_cache`, `base_cache_total_size`,
-`quantization_type`, `build_thread_count`, `init_cluster_ratio`, `max_cluster_size`,
+`quantization_type`, `rerank_quantization_type`, `rabitq_bits_per_dim_base`, `rabitq_bits_per_dim_precise`,
+`rabitq_bits_per_dim_query`, `build_thread_count`, `enable_build_centroid_updates`,
+`init_cluster_ratio`, `max_cluster_size`,
 `split_start_idx`, `random_seed`, `coarse_k`, `rerank_k`, `split_delay_seconds`,
 `support_duplicate`, and `deduplicate_storage`.
 
 Both KNN and range search accept `simq.coarse_k`, `simq.rerank_k` (omitted/non-positive values
-use build defaults), and soft `simq.timeout_ms`. Root-level finite `threshold` limits KNN final
+use build defaults), and soft `simq.timeout_ms`. Split reranking (`rabitq_split`) requires
+FP32 input/coarse quantization and supports static Build only. Filter and supplement bit widths are each
+1–7, must sum to at most 8, and the query uses 32 bits (default and only supported value).
+`rabitq_split_3_5` is the legacy fixed 3+5 alias. KNN-only `simq.rabitq_pruning` defaults to
+`true` (probabilistic pruning); `false` refines all retained candidates. Root-level finite `threshold` limits KNN final
 distances only; range search uses `radius`. Shared `parallelism`, `factor`, and `enable_reorder`
 are parsed inside `simq` but ignored; MaxSim reranking cannot be disabled. See the
 [SIMQ parameter tables](../indexes/simq.md) for defaults, constraints, storage/quantization caveats,

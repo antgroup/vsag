@@ -50,6 +50,8 @@ public:
     // token data in MultiVectorDataCell; smaller formats reduce memory at the
     // cost of some MaxSim precision.
     std::string quantization_type{"fp32"};
+    std::string rerank_quantization_type{"fp32"};
+    RaBitQSplitConfig rabitq_split;
 
     // Split delay: wait this many seconds after first overflow before
     // actually splitting.  0 = immediate split (original behaviour).
@@ -73,6 +75,8 @@ class SIMQSearchParameters : public IndexSearchParameter {
 public:
     int64_t coarse_k{-1};  // -1 means use index default
     int64_t rerank_k{-1};  // -1 means use index default
+
+    bool rabitq_pruning{true};
 
     static SIMQSearchParameters
     FromJson(const std::string& json_string);

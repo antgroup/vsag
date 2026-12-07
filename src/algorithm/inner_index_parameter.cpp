@@ -105,6 +105,18 @@ ParseRaBitQSplitConfig(const JsonType& external_json) {
                        "rabitq split transform quantizer requires tq_chain=\"mrle,rabitq\"");
     }
 
+    return ParseRaBitQSplitBits(external_json);
+}
+
+RaBitQSplitConfig
+ParseRaBitQSplitBits(const JsonType& external_json) {
+    RaBitQSplitConfig config;
+    CHECK_ARGUMENT(external_json.Contains(RABITQ_BITS_PER_DIM_BASE) and
+                       external_json[RABITQ_BITS_PER_DIM_BASE].IsNumberInteger(),
+                   "rabitq_bits_per_dim_base must be an integer");
+    CHECK_ARGUMENT(external_json.Contains(RABITQ_BITS_PER_DIM_PRECISE) and
+                       external_json[RABITQ_BITS_PER_DIM_PRECISE].IsNumberInteger(),
+                   "rabitq_bits_per_dim_precise must be an integer");
     config.enabled = true;
     config.filter_bits = external_json[RABITQ_BITS_PER_DIM_BASE].GetInt();
     config.supplement_bits = external_json[RABITQ_BITS_PER_DIM_PRECISE].GetInt();
@@ -123,6 +135,8 @@ ParseRaBitQSplitConfig(const JsonType& external_json) {
                                RABITQ_BITS_PER_DIM_PRECISE,
                                config.TotalBits()));
     if (external_json.Contains(RABITQ_BITS_PER_DIM_QUERY)) {
+        CHECK_ARGUMENT(external_json[RABITQ_BITS_PER_DIM_QUERY].IsNumberInteger(),
+                       "rabitq_bits_per_dim_query must be an integer");
         const int64_t query_bits = external_json[RABITQ_BITS_PER_DIM_QUERY].GetInt();
         CHECK_ARGUMENT(query_bits == 32,
                        fmt::format("split storage requires {} to be 32, got {}",

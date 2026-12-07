@@ -62,6 +62,25 @@ SIMQParameter::FromJson(const JsonType& json) {
     if (json.Contains(SIMQ_QUANTIZATION_TYPE)) {
         quantization_type = json[SIMQ_QUANTIZATION_TYPE].GetString();
     }
+    if (json.Contains("rerank_quantization_type")) {
+        rerank_quantization_type = json["rerank_quantization_type"].GetString();
+    }
+    const bool has_split_bits = json.Contains(RABITQ_BITS_PER_DIM_BASE) or
+                                json.Contains(RABITQ_BITS_PER_DIM_PRECISE) or
+                                json.Contains(RABITQ_BITS_PER_DIM_QUERY);
+    rabitq_split = {};
+    if (rerank_quantization_type == "rabitq_split_3_5") {
+        // Old version-3 indexes store only the legacy mode name in the footer.
+        CHECK_ARGUMENT(not has_split_bits, "legacy SIMQ split mode uses fixed 3+5 bits");
+        rabitq_split = {true, 3, 5};
+    } else if (rerank_quantization_type == "rabitq_split") {
+        rabitq_split = ParseRaBitQSplitBits(json);
+    } else {
+        CHECK_ARGUMENT(rerank_quantization_type == "fp32", "invalid SIMQ rerank_quantization_type");
+        CHECK_ARGUMENT(not has_split_bits, "SIMQ split bits require rabitq_split rerank mode");
+    }
+    const bool valid_coarse_quantization = not rabitq_split.enabled or quantization_type == "fp32";
+    CHECK_ARGUMENT(valid_coarse_quantization, "SIMQ split requires fp32 coarse quantization");
     enable_build_centroid_updates = json.Contains(SIMQ_ENABLE_BUILD_CENTROID_UPDATES) and
                                     json[SIMQ_ENABLE_BUILD_CENTROID_UPDATES].GetBool();
     if (json.Contains(SIMQ_SUPPORT_DUPLICATE)) {
@@ -114,6 +133,14 @@ SIMQParameter::ToJson() const {
     json[SIMQ_ENABLE_BUILD_CENTROID_UPDATES].SetBool(enable_build_centroid_updates);
     json[SIMQ_SUPPORT_DUPLICATE].SetBool(support_duplicate);
     json[SIMQ_DEDUPLICATE_STORAGE].SetBool(deduplicate_storage);
+    if (rabitq_split.enabled) {
+        json["rerank_quantization_type"].SetString(rerank_quantization_type);
+        if (rerank_quantization_type == "rabitq_split") {
+            json[RABITQ_BITS_PER_DIM_BASE].SetInt(rabitq_split.filter_bits);
+            json[RABITQ_BITS_PER_DIM_PRECISE].SetInt(rabitq_split.supplement_bits);
+            json[RABITQ_BITS_PER_DIM_QUERY].SetInt(32);
+        }
+    }
     json[BASE_CODES_KEY].SetJson(base_codes_param->ToJson());
     return json;
 }
@@ -125,7 +152,7 @@ SIMQParameter::CheckCompatibility(const vsag::ParamPtr& other) const {
     }
     PARAM_CAST_OR_RETURN(SIMQParameter, p, other);
     CHECK_SUB_PARAM(*this, *p, base_codes_param);
-    return true;
+    return rabitq_split == p->rabitq_split;
 }
 
 SIMQSearchParameters
@@ -145,6 +172,9 @@ SIMQSearchParameters::FromJson(const std::string& json_string) {
     }
     if (simq_params.Contains(SIMQ_RERANK_K)) {
         obj.rerank_k = simq_params[SIMQ_RERANK_K].GetInt();
+    }
+    if (simq_params.Contains("rabitq_pruning")) {
+        obj.rabitq_pruning = simq_params["rabitq_pruning"].GetBool();
     }
     return obj;
 }
