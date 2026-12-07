@@ -46,7 +46,8 @@ struct HGraphMCIParameters {
     std::string knng_source{HGRAPH_MCI_KNNG_SOURCE_HGRAPH};
     std::string knng_path{};
     float incremental_join_ratio_threshold{0.6F};
-    uint64_t single_add_degree{98};  // Zero selects the adaptive degree formula.
+    uint64_t single_add_degree{98};          // Zero selects the adaptive degree formula.
+    uint64_t clique_retirement_interval{0};  // Zero disables whole-clique retirement.
     uint64_t incremental_degree_min{50};
     uint64_t incremental_degree_n_divisor{10000};
     uint64_t incremental_degree_mcs_divisor{2};

@@ -395,7 +395,7 @@ search_clique_view(const CliqueDataCellSearchView& view,
                             (mci_param.valid_inner_ids != nullptr or valid_bitmap != nullptr);
     if (use_packed) {
         packed.Build(total, valid_bitmap, mci_param.valid_inner_ids, mci_param.valid_inner_count);
-        consume_seen = resident_static;
+        consume_seen = mci_param.use_resident_base;
         if (consume_seen and mci_param.seed_inner_ids != nullptr) {
             // Seed visits predate Build. Clear only sampled seeds that reached the epoch mark;
             // keep that mark to catch duplicates within a single packed row as well.
@@ -437,20 +437,22 @@ search_clique_view(const CliqueDataCellSearchView& view,
             }
             visited_cliques.Set(cid);
             ++hops;
-            if (use_packed and view.static_csr) {
-                const auto begin = view.p_maxc[cid];
-                const auto count = view.p_maxc[cid + 1] - begin;
-                const auto& members = packed.Filter(view.maxcs + begin, count, total);
-                for (auto member : members) {
-                    try_visit(member, depth + 1, true);
+            if (use_packed) {
+                auto visit_span = [&](const InnerIdType* members, size_t count) {
+                    for (auto member : packed.Filter(members, count, total)) {
+                        // try_visit checks liveness on mutable rows before invoking any predicate.
+                        try_visit(member, depth + 1, true);
+                    }
+                };
+                if (view.static_csr) {
+                    const auto begin = view.p_maxc[cid];
+                    const auto count = view.p_maxc[cid + 1] - begin;
+                    visit_span(view.maxcs + begin, count);
+                } else {
+                    view.ForEachMemberSpan(cid, visit_span);
                 }
             } else {
-                view.ForEachMember(cid, [&](InnerIdType member) {
-                    if (not use_packed or packed.IsValid(member)) {
-                        try_visit(member, depth + 1, use_packed);
-                    }
-                    return true;
-                });
+                view.ForEachMember(cid, [&](InnerIdType member) { try_visit(member, depth + 1); });
             }
             return hops < mci_param.hops_limit;
         };

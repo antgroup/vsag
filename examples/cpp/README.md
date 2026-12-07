@@ -102,6 +102,7 @@ together when the directory is listed:
 | [`320_feature_extra_info.cpp`](320_feature_extra_info.cpp) | Attach per-vector extra info / payload. |
 | [`322_feature_hgraph_brute_force_threshold.cpp`](322_feature_hgraph_brute_force_threshold.cpp) | HGraph search-time `brute_force_threshold`: automatically switch to an exact scan under highly selective filters. |
 | [`324_feature_lazy_hgraph_extra_info.cpp`](324_feature_lazy_hgraph_extra_info.cpp) | LazyHGraph `extra_info` filtering across flat and graph phases. |
+| [`325_feature_hgraph_mci_clique_retirement.cpp`](325_feature_hgraph_mci_clique_retirement.cpp) | Add individual rows to an empty HGraph with MCI whole-clique retirement, restore a snapshot, and search the resumed index. |
 
 ### Persistence (`4xx`)
 

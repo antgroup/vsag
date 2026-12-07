@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <shared_mutex>
 
 #include "container_types.h"
@@ -97,28 +98,40 @@ struct CliqueDataCellSearchView {
 
     template <typename Visitor>
     void
-    ForEachMember(InnerIdType cid, Visitor&& visit) const {
+    ForEachMemberSpan(InnerIdType cid, Visitor&& visit) const {
         if (cid >= total_clique_count or retired_cliques[cid] != 0) {
             return;
         }
+        // The view pins these physical rows. Callers must check individual member liveness.
         if (cid < base_clique_count) {
-            for (auto offset = p_maxc[cid]; offset < p_maxc[cid + 1]; ++offset) {
-                if (IsLiveNode(maxcs[offset])) {
-                    visit(maxcs[offset]);
-                }
+            const auto begin = p_maxc[cid];
+            const auto end = p_maxc[cid + 1];
+            if (begin < end) {
+                visit(maxcs + begin, end - begin);
             }
-            for (auto id : (*delta_extra)[cid]) {
-                if (IsLiveNode(id)) {
-                    visit(id);
-                }
+            const auto& extra = (*delta_extra)[cid];
+            if (not extra.empty()) {
+                visit(extra.data(), extra.size());
             }
         } else {
-            for (auto id : (*delta_cliques)[cid - base_clique_count]) {
+            const auto& row = (*delta_cliques)[cid - base_clique_count];
+            if (not row.empty()) {
+                visit(row.data(), row.size());
+            }
+        }
+    }
+
+    template <typename Visitor>
+    void
+    ForEachMember(InnerIdType cid, Visitor&& visit) const {
+        ForEachMemberSpan(cid, [&](const InnerIdType* members, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                const auto id = members[i];
                 if (IsLiveNode(id)) {
                     visit(id);
                 }
             }
-        }
+        });
     }
 };
 
@@ -153,6 +166,17 @@ public:
     // Merge live base/delta memberships into CSR without changing vector inner IDs.
     void
     Flush(uint64_t total);
+
+    // Retire whole cliques in logical ID order. Each live node keeps an entrance to a clique
+    // with more than degree_target members, or all its entrances if it had no such clique.
+    // Returns the number newly retired; a nonzero result also compacts both CSR directions.
+    uint64_t
+    RetireRedundantCliques(uint64_t total, uint64_t degree_target);
+
+    /// Apply the same oldest-first rule to the active rows after an Add. Keep logical
+    /// clique IDs stable between compactions, including IDs held by the current writer.
+    uint64_t
+    RetireRedundantCliquesIncremental(uint64_t total, uint64_t degree_target);
 
     // Compact into CSR while remapping vector slots. The maximum InnerIdType removes a slot.
     // The caller must exclude mutations and publish only after vector moves and repair finish.
@@ -283,7 +307,21 @@ private:
     validate(uint64_t total) const;
 
     void
-    compact_unlocked(uint64_t total, const Vector<InnerIdType>* old_to_new);
+    compact_unlocked(uint64_t total,
+                     const Vector<InnerIdType>* old_to_new,
+                     const Vector<InnerIdType>* retained_clique_ids = nullptr);
+
+    uint64_t
+    select_redundant_cliques_unlocked(uint64_t total,
+                                      uint64_t degree_target,
+                                      Vector<InnerIdType>& retained_clique_ids) const;
+
+    void
+    retirement_candidates_unlocked(uint64_t total,
+                                   uint64_t degree_target,
+                                   bool rebuild,
+                                   Vector<InnerIdType>& candidates,
+                                   Vector<InnerIdType>& members);
 
 private:
     struct CapacityMutation;
@@ -306,6 +344,20 @@ private:
     uint64_t active_clique_count_{0};
     uint64_t inactive_node_count_{0};
     uint64_t retired_clique_count_{0};
+    struct CliqueGrowth {
+        InnerIdType cid;
+        InnerIdType node;
+        uint64_t previous_size;
+    };
+    // Transient state of the last completed incremental retirement. New CIDs are a suffix;
+    // only additions to older rows require a journal. A missing degree forces one full pass.
+    std::optional<uint64_t> retirement_degree_;
+    uint64_t retirement_known_cliques_{0};
+    Vector<InnerIdType> live_large_memberships_;
+    Vector<CliqueGrowth> clique_growth_;
+    Vector<InnerIdType> retirement_empty_cliques_;
+    bool retirement_has_large_{false};
+    bool preserve_entrance_order_{false};
     // Transient, not serialized. Unlike inactive_node_count_, this distinguishes already
     // compacted tombstones from new changes. Clear only after successful compaction.
     bool needs_compaction_{false};
