@@ -29,6 +29,8 @@
 
 namespace vsag {
 
+inline constexpr char PIPNN_PARAMETER_CNG_REVERSE[] = "pipnn_cng_reverse";
+
 struct PiPNNIncrementalState;
 struct PiPNNProjectionState;
 class FlattenInterface;
@@ -52,6 +54,7 @@ struct PiPNNGraphBuilderParameter {
     bool add_use_codes{false};
     // Supplied by the owning index, not by the PiPNN tuning JSON.
     float duplicate_distance_threshold{0.0F};
+    bool cng_reverse{false};
     bool adaptive_pruning{false};
     float adaptive_pruning_adjust_step{0.06F};
     std::string build_quantization_type{QUANTIZATION_TYPE_VALUE_FP32};

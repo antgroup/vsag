@@ -44,6 +44,7 @@
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "index_common_param.h"
 #include "pipnn_build_cache.h"
+#include "pipnn_cng_pruning.h"
 #include "pipnn_incremental.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp32_simd.h"
@@ -2516,5 +2517,116 @@ TEST_CASE("PiPNN sq8_local integrates with adaptive pruning and build cache",
         g_reused->GetNeighbors(id, actual);
         g_ref->GetNeighbors(id, expected);
         REQUIRE(actual == expected);
+    }
+}
+
+TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipnn_reverse]") {
+    const uint32_t degree = GENERATE(4U, 64U);
+    constexpr uint32_t count = 128, dimensions = 8;
+    auto common = MakeCommonParam(dimensions);
+    auto* allocator = common.allocator_.get();
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    for (uint32_t i = 0; i < count; ++i) {
+        ids.push_back(2 * (count - i) - 1);
+    }
+    auto vectors = MakeVectors(2 * count, dimensions);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> normal;
+    for (auto& v : vectors) {
+        v = normal(rng);
+    }
+    auto rows = MakeRows(vectors, ids, dimensions, allocator);
+    auto reversed = MakeGraph(common, 2 * count, degree);
+    vsag::PiPNNGraphBuilderParameter parameter;
+    parameter.cng_reverse = true;
+    parameter.build_quantization_type = "sq8_local";
+    parameter.leaf_neighbor_count = 16;
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    std::vector<std::string> sources;
+    for (auto id : ids) {
+        sources.push_back(std::to_string(id));
+    }
+    std::shared_ptr<vsag::PiPNNBuildCache> forward;
+    vsag::PiPNNGraphBuilder(parameter, dimensions, common.metric_, allocator, pool.get(), 4)
+        .Build(reversed, ids, rows, &sources, nullptr, &forward);
+    REQUIRE(forward != nullptr);
+    RequireGraphInvariants(reversed, ids, degree, allocator);
+
+    // A warm build must restore reservoirs and regenerate reverse edges from forward rows.
+    auto warm = MakeGraph(common, 2 * count, degree);
+    forward->reuse_final_graph = true;
+    std::shared_ptr<vsag::PiPNNBuildCache> refreshed;
+    vsag::PiPNNGraphBuilder(parameter, dimensions, common.metric_, allocator)
+        .Build(warm, ids, rows, &sources, forward.get(), &refreshed);
+    REQUIRE(refreshed != nullptr);
+    REQUIRE(refreshed->reused_rows == count);
+    REQUIRE(refreshed->graph_targets == forward->graph_targets);
+    RequireGraphInvariants(warm, ids, degree, allocator);
+
+    std::vector<std::set<uint32_t>> candidates(2 * count);
+    vsag::Vector<vsag::InnerIdType> neighbors(allocator);
+    const auto forward_edges = forward->graph_targets.size();
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto source = forward->inner_ids[i];
+        for (auto j = forward->graph_offsets[i]; j < forward->graph_offsets[i + 1]; ++j) {
+            const auto target = forward->inner_ids[forward->graph_targets[j]];
+            candidates[source].insert(target);
+            candidates[target].insert(source);
+        }
+    }
+    uint32_t overflow = 0;
+    uint64_t final_edges = 0;
+    for (auto source : ids) {
+        reversed->GetNeighbors(source, neighbors);
+        final_edges += neighbors.size();
+        const std::set<uint32_t> actual(neighbors.begin(), neighbors.end());
+        REQUIRE(actual.count(source) == 0);
+        REQUIRE(neighbors.size() <= degree);
+        const auto& offered = candidates[source];
+        REQUIRE_FALSE(actual.empty());
+        REQUIRE(std::includes(offered.begin(), offered.end(), actual.begin(), actual.end()));
+        if (degree == 64) {
+            REQUIRE(actual == offered);
+        }
+        overflow += offered.size() > degree;
+    }
+    if (degree == 4) {
+        REQUIRE(overflow > 0);
+    } else {
+        REQUIRE(overflow == 0);
+        REQUIRE(final_edges > forward_edges);
+    }
+}
+
+TEST_CASE("PiPNN Alpha-CNG rescans the pool and preserves the full row suffix",
+          "[ut][pipnn][pipnn_reverse]") {
+    auto common = MakeCommonParam(1);
+    auto* allocator = common.allocator_.get();
+    using Row = vsag::PiPNNCNGPruner::Row;
+    vsag::PiPNNCNGPruner pruner(allocator);
+    SECTION("forward retries a rejected neighbor at larger alpha and uses squared L2") {
+        Row pool({{0.1F, 3}, {1.0F, 9}, {1.1F, 4}}, allocator);
+        auto distance = [](auto a, auto b) { return (a == 3 && b == 9) ? 0.8F : 0.01F; };
+        pruner.Select(pool, 3, false, distance);
+        REQUIRE(pruner.Selected().size() == 2);
+        CHECK(pool[pruner.Selected()[0]].second == 3);
+        CHECK(pool[pruner.Selected()[1]].second == 9);
+    }
+    SECTION("overflow rewrites the selected prefix and leaves existing tail slots live") {
+        Row destination({{1.2F, 4}, {1.3F, 5}, {1.0F, 6}}, allocator);
+        Row pool(destination);
+        pool.emplace_back(1.4F, 7);
+        pruner.Select(pool, 3, true, [](auto, auto) { return 0.0F; });
+        REQUIRE(pruner.Selected().size() == 1);
+        pruner.WritePrefix(pool, destination);
+        REQUIRE(destination.size() == 3);
+        CHECK(destination[0].second == 6);
+        CHECK(destination[1].second == 5);
+        CHECK(destination[2].second == 6);
+    }
+    SECTION("reverse shortcut skips an earlier neighbor below the distance bound") {
+        Row pool({{0.001F, 0}, {0.05F, 1}}, allocator);
+        pruner.Select(pool, 2, true, [](auto, auto) { return 0.0F; });
+        REQUIRE(pruner.Selected().size() == 2);
     }
 }

@@ -1585,6 +1585,53 @@ TEST_CASE("HGraph exposes and validates PiPNN build_quantization_type",
     REQUIRE_THROWS(MakePiPNNIndex(parameter, MakePiPNNCommonParam(65536)));
 }
 
+TEST_CASE("HGraph Alpha-CNG config selects the SQ8 PiPNN pipeline", "[ut][pipnn][hgraph]") {
+    auto parameter = MakePiPNNHGraphParam();
+    const auto common = MakePiPNNCommonParam(32);
+    const auto map = [&]() {
+        return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(parameter, common));
+    };
+    const auto original = map();
+    REQUIRE_FALSE(original->pipnn_param.cng_reverse);
+    parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(true);
+    const auto mapped = map();
+    REQUIRE(mapped->pipnn_param.cng_reverse);
+    REQUIRE(mapped->pipnn_param.fanout == std::vector<uint64_t>{10, 3});
+    REQUIRE(mapped->pipnn_param.leaf_neighbor_count == 5);
+    REQUIRE(mapped->pipnn_param.hash_plane_count == 12);
+    REQUIRE(mapped->pipnn_param.build_quantization_type == "sq8_local");
+    auto restored = std::make_shared<vsag::HGraphParameter>();
+    restored->FromJson(mapped->ToJson());
+    REQUIRE(restored->pipnn_param.cng_reverse);
+    CHECK(mapped->CheckCompatibility(restored));
+    CHECK_FALSE(original->CheckCompatibility(restored));
+    REQUIRE_THROWS(
+        MakePiPNNIndex(parameter, MakePiPNNCommonParam(32, vsag::MetricType::METRIC_TYPE_IP)));
+
+    SECTION("explicit partition and scoring options override the preset") {
+        *parameter[vsag::PIPNN_PARAMETER_FANOUT].GetInnerJson() = {5, 2};
+        parameter[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("fp32");
+        const auto custom = map();
+        REQUIRE(custom->pipnn_param.fanout == std::vector<uint64_t>{5, 2});
+        REQUIRE(custom->pipnn_param.build_quantization_type == "fp32");
+    }
+    SECTION("reject competing build policies") {
+        parameter[vsag::PIPNN_PARAMETER_ADAPTIVE_PRUNING].SetBool(true);
+        REQUIRE_THROWS(map());
+        parameter[vsag::PIPNN_PARAMETER_ADAPTIVE_PRUNING].SetBool(false);
+        parameter["pipnn_incremental_add"].SetBool(true);
+        REQUIRE_THROWS(map());
+    }
+    SECTION("reject wrong flag type or graph type") {
+        parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetInt(1);
+        REQUIRE_THROWS(map());
+        parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(true);
+        parameter["graph_type"].SetString("nsw");
+        REQUIRE_THROWS(map());
+    }
+}
+
 TEST_CASE("HGraph PiPNN sq8_local builds searches and round-trips", "[ut][pipnn][hgraph]") {
     const auto metric =
         GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_COSINE);
@@ -1601,6 +1648,9 @@ TEST_CASE("HGraph PiPNN sq8_local builds searches and round-trips", "[ut][pipnn]
     *parameter[vsag::PIPNN_PARAMETER_FANOUT].GetInnerJson() = {4, 2};
     parameter[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("sq8_local");
 
+    if (metric == vsag::MetricType::METRIC_TYPE_L2SQR) {
+        parameter[vsag::PIPNN_PARAMETER_CNG_REVERSE].SetBool(GENERATE(false, true));
+    }
     auto index = MakePiPNNIndex(parameter, common);
     std::vector<float> vectors(count * dim);
     std::vector<int64_t> labels(count);
@@ -1625,5 +1675,8 @@ TEST_CASE("HGraph PiPNN sq8_local builds searches and round-trips", "[ut][pipnn]
     REQUIRE(restored->Deserialize(binary.value()).has_value());
     auto res2 = restored->KnnSearch(query, 5, R"({"hgraph":{"ef_search":64}})");
     REQUIRE(res2.has_value());
-    REQUIRE(res2.value()->GetIds()[0] == labels[0]);
+    for (int64_t i = 0; i < 5; ++i) {
+        REQUIRE(res2.value()->GetIds()[i] == res.value()->GetIds()[i]);
+        REQUIRE(res2.value()->GetDistances()[i] == res.value()->GetDistances()[i]);
+    }
 }
