@@ -48,6 +48,7 @@ HGraph places its build parameters under the generic `index_param` key (see
 |-------|---------|-------------|
 | `adaptive_pruning` | `false` | Experimental NSW bottom forward/reverse L2 pruning; see [HGraph](../indexes/hgraph.md#experimental-adaptive-pruning) |
 | `max_degree` | 16–48 | Maximum out-degree per node |
+| `mci_clique_retirement_interval` | `0` (off) | Nonnegative integer. For single-row Add, `1` checks redundant whole cliques after every insertion. Larger values trigger a full check at multiples of the physical row interval. See [MCI maintenance](../advanced/hgraph_mci_companion.md). |
 | `ef_construction` | 200–500 | Candidate set size during build; larger = higher recall, slower build |
 | `alpha` | `1.0` | Final robust-pruning factor; PiPNN requires a finite value at least `1.0` |
 | `base_quantization_type` | `fp32` / `fp16` / `bf16` / `sq8` / `sq8_local` / `sq4_local` / `sq4` / `pq` / `rabitq` / `saq` / `tq` | Quantization of the base storage; see the [Quantization chapter](../quantization/) for behavior and per-index restrictions |

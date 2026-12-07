@@ -200,10 +200,12 @@ HybridMCISearcher::Search(const GraphInterfacePtr& graph,
     thread_local EpochVisited visited_nodes;
     thread_local EpochVisited visited_cliques;
     visited_nodes.Reset(total);
-    const bool mci_available =
-        cliques != nullptr and cliques->HasCliqueIndex(static_cast<uint64_t>(total));
+    // Compaction can renumber surviving cliques. Keep the visited IDs and both lookup
+    // directions in the same generation across all parent expansions.
+    CliqueDataCellSearchView view;
+    const bool mci_available = cliques != nullptr and cliques->TryGetSearchView(total, view);
     if (mci_available) {
-        visited_cliques.Reset(cliques->TotalLogicalCliqueCount());
+        visited_cliques.Reset(view.total_clique_count);
     }
 
     auto computer_lease = AcquireQueryComputer(flatten, query, ctx);
@@ -278,8 +280,6 @@ HybridMCISearcher::Search(const GraphInterfacePtr& graph,
     // NOLINTNEXTLINE(readability-identifier-naming)
     VirtualOverheadBudget mci_budget(param.vob, param.filter_cost_ratio);
     Vector<InnerIdType> neighbors(alloc);
-    Vector<InnerIdType> clique_ids(alloc);
-    Vector<InnerIdType> members(alloc);
 
     // ---- line 9: main traversal loop ----
     // When the seed list is exactly the whole valid set, every valid point already has a
@@ -344,46 +344,46 @@ HybridMCISearcher::Search(const GraphInterfacePtr& graph,
         // predicate-first pass below decides membership and the distances are batched
         // afterwards. The decision sequence is unchanged.
         mci_budget.Reset();
-        clique_ids.clear();
-        cliques->CollectNodeCliqueIds(v_0, clique_ids);
         bool stopped = false;
         batch_ids.clear();
-        for (const auto clique_id : clique_ids) {
+        view.ForEachNodeClique(v_0, [&](InnerIdType clique_id) {
             if (visited_cliques.Get(clique_id)) {
-                continue;
+                return true;
             }
             visited_cliques.Set(clique_id);
             if (stats != nullptr) {
                 ++stats->mci_cliques_expanded;
             }
-            members.clear();
-            cliques->GetCliqueMembers(clique_id, members);
-            for (const auto v_1 : members) {
-                if (mci_budget.ShouldStop()) {  // lines 21-22
-                    stopped = true;
-                    break;
+            view.ForEachMemberSpan(clique_id, [&](const InnerIdType* members, uint64_t count) {
+                for (uint64_t i = 0; i < count; ++i) {
+                    const auto v_1 = members[i];
+                    if (not view.IsLiveNode(v_1)) {
+                        continue;
+                    }
+                    if (mci_budget.ShouldStop()) {  // lines 21-22
+                        stopped = true;
+                        break;
+                    }
+                    if (visited_nodes.Get(v_1)) {  // lines 23-24
+                        continue;
+                    }
+                    visited_nodes.Set(v_1);                       // line 25
+                    const bool satisfied = is_satisfactory(v_1);  // line 26
+                    mci_budget.Account(satisfied);
+                    if (stats != nullptr) {
+                        ++stats->mci_members_considered;
+                    }
+                    if (not satisfied) {
+                        continue;
+                    }
+                    if (stats != nullptr) {
+                        ++stats->mci_members_satisfied;
+                    }
+                    batch_ids.push_back(v_1);
                 }
-                if (v_1 >= total or visited_nodes.Get(v_1)) {  // lines 23-24
-                    continue;
-                }
-                visited_nodes.Set(v_1);                       // line 25
-                const bool satisfied = is_satisfactory(v_1);  // line 26
-                mci_budget.Account(satisfied);
-                if (stats != nullptr) {
-                    ++stats->mci_members_considered;
-                }
-                if (not satisfied) {
-                    continue;
-                }
-                if (stats != nullptr) {
-                    ++stats->mci_members_satisfied;
-                }
-                batch_ids.push_back(v_1);
-            }
-            if (stopped) {
-                break;
-            }
-        }
+            });
+            return not stopped;
+        });
         compute_batch();  // line 27, batched over every satisfactory member of v_0
         for (size_t i = 0; i < batch_ids.size(); ++i) {
             const auto v_1 = batch_ids[i];

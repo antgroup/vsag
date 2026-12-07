@@ -19,6 +19,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <cmath>
+#include <limits>
 
 #include "hgraph.h"
 #include "index_common_param.h"
@@ -507,6 +508,42 @@ TEST_CASE("HGraph MCI incremental degree targets round-trip and validate",
         json[key].SetInt(invalid);
         REQUIRE_THROWS(vsag::HGraph::CheckAndMappingExternalParam(json, common));
     }
+}
+
+TEST_CASE("HGraph configures whole-clique retirement as an optional maintenance policy",
+          "[ut][HGraphParameter][mci][clique_retirement]") {
+    auto json = vsag::JsonType::Parse(R"({"base_quantization_type":"fp32","graph_type":"nsw",
+        "max_degree":32,"ef_construction":100})");
+    vsag::IndexCommonParam common;
+    common.dim_ = 16;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    auto parse = [&]() {
+        return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(json, common));
+    };
+    constexpr auto key = "mci_clique_retirement_interval";
+    const auto defaults = parse();
+    REQUIRE(defaults->mci_parameters.clique_retirement_interval == 0);
+    REQUIRE_FALSE(defaults->mci_parameters.enabled);
+    REQUIRE_FALSE(defaults->ToJson().Contains(key));
+    json[key].SetInt(0);
+    REQUIRE(parse()->mci_parameters.clique_retirement_interval == 0);
+    REQUIRE_FALSE(parse()->mci_parameters.enabled);
+    json[key].SetInt(10000);
+    const auto enabled = parse();
+    const vsag::HGraphParameter restored(enabled->ToJson());
+    REQUIRE(restored.mci_parameters.clique_retirement_interval == 10000);
+    REQUIRE(restored.mci_parameters.enabled);
+    constexpr auto max_interval = std::numeric_limits<uint64_t>::max();
+    json[key].SetUint64(max_interval);
+    REQUIRE(parse()->ToJson()[key].GetUint64() == max_interval);
+    json[key].SetInt(0);
+    json["use_mci"].SetBool(true);
+    REQUIRE(restored.CheckCompatibility(parse()));
+    json[key].SetInt(-1);
+    REQUIRE_THROWS(parse());
+    json[key].SetFloat(1.5F);
+    REQUIRE_THROWS(parse());
 }
 
 TEST_CASE("HGraph enables MCI from any public trigger", "[ut][HGraphParameter]") {

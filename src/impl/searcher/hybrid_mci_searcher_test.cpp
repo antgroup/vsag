@@ -15,7 +15,10 @@
 #include "hybrid_mci_searcher.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <vector>
 
 #include "searcher_test.h"
@@ -169,6 +172,64 @@ TEST_CASE("HybridMCISearcher matches brute force when the budget is disabled",
     // 0 and 1 are rejected by the visited table and never accounted.
     REQUIRE(stats.mci_members_considered == 3);
     REQUIRE(stats.mci_members_satisfied == 3);
+}
+
+TEST_CASE("HybridMCISearcher pins clique IDs across retirement and later expansions",
+          "[ut][HybridMCISearcher][clique_retirement]") {
+    auto fixture = MakeFixture();
+    const auto total = fixture.ids.size();
+    // c2 duplicates c0. Retiring c0 moves c1 = {1, 5} into the already visited slot 0.
+    fixture.cliques->AppendNewClique({{0, 3, 4}, fixture.common.allocator_.get()}, total);
+    class RetirementFilter : public Filter {
+    public:
+        explicit RetirementFilter(const HybridFixture& fixture) : fixture_(fixture) {
+        }
+
+        [[nodiscard]] bool
+        CheckValid(int64_t id) const override {
+            if (id == 3 and not writer.valid()) {
+                // The reader has visited c0 but has yet to expand node 1.
+                std::promise<void> started;
+                auto ready = started.get_future();
+                writer =
+                    std::async(std::launch::async, [this, signal = std::move(started)]() mutable {
+                        signal.set_value();
+                        return fixture_.cliques->RetireRedundantCliques(fixture_.ids.size(), 1);
+                    });
+                ready.wait();
+                blocked =
+                    writer.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
+            }
+            return id == 5;
+        }
+
+        mutable std::shared_future<uint64_t> writer;
+        mutable bool blocked{false};
+
+    private:
+        const HybridFixture& fixture_;
+    };
+
+    auto filter = std::make_shared<RetirementFilter>(fixture);
+    const std::array<float, kDim> query{};
+    auto search = [&]() {
+        return HybridMCISearcher(fixture.common)
+            .Search(fixture.graph,
+                    fixture.cliques,
+                    fixture.flatten,
+                    query.data(),
+                    filter,
+                    MakeParam(1, 10, 0.0),
+                    nullptr,
+                    nullptr);
+    };
+    auto result = search();
+    REQUIRE(filter->writer.valid());
+    REQUIRE(filter->writer.get() == 1);
+    REQUIRE(filter->blocked);
+    REQUIRE(ResultIds(result) == std::vector<InnerIdType>{5});
+    REQUIRE(fixture.cliques->TotalLogicalCliqueCount() == 2);
+    REQUIRE(ResultIds(search()) == std::vector<InnerIdType>{5});
 }
 
 TEST_CASE(

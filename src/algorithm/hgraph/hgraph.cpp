@@ -912,6 +912,11 @@ HGraph::SetImmutable() {
     if (this->immutable_.load(std::memory_order_acquire)) {
         return;
     }
+    std::unique_lock<std::mutex> mutation_lock(this->mci_mutation_mutex_, std::defer_lock);
+    if (this->mci_parameters_.clique_retirement_interval != 0) {
+        mutation_lock.lock();
+        this->flush_pending_mci_single_adds();
+    }
     std::scoped_lock<std::shared_mutex> add_lock(this->add_mutex_);
     std::scoped_lock<std::shared_mutex> wlock(this->global_mutex_);
     auto empty_mutex = std::make_shared<EmptyMutex>();

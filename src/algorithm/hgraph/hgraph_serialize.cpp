@@ -403,6 +403,11 @@ HGraph::deserialize_label_info(StreamReader& reader) const {
 
 void
 HGraph::Serialize(StreamWriter& writer) const {
+    std::unique_lock<std::mutex> mutation_lock(this->mci_mutation_mutex_, std::defer_lock);
+    if (this->mci_parameters_.clique_retirement_interval != 0) {
+        mutation_lock.lock();
+        this->flush_pending_mci_single_adds();
+    }
     if (this->ignore_reorder_) {
         this->use_reorder_ = false;
     }
@@ -532,6 +537,11 @@ measure_head_size(const GraphInterfacePtr& graph) {
 
 void
 HGraph::Serialize(SerializeWriter& writer, uint64_t chunk_size) const {
+    std::unique_lock<std::mutex> mutation_lock(this->mci_mutation_mutex_, std::defer_lock);
+    if (this->mci_parameters_.clique_retirement_interval != 0) {
+        mutation_lock.lock();
+        this->flush_pending_mci_single_adds();
+    }
     if (this->ignore_reorder_) {
         this->use_reorder_ = false;
     }
@@ -1357,8 +1367,10 @@ HGraph::deserialize_mci_cliques(StreamReader& reader, const JsonType& basic_info
         this->mci_cliques_ = std::make_shared<CliqueDataCell>(this->allocator_);
     }
     // Parallel component tasks must not read or modify the label table here.
-    this->mci_cliques_->Deserialize(reader, version, total);
+    this->mci_cliques_->Deserialize(
+        reader, version, total, this->mci_parameters_.clique_retirement_interval != 0);
     this->mci_pending_mutations_ = 0;
+    this->mci_pending_single_add_ = false;
 }
 
 void

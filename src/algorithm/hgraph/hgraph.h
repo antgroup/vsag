@@ -1229,10 +1229,19 @@ private:
     void
     remove_from_mci(const Vector<InnerIdType>& removed_inner_ids);
 
-    /// Account successful vector mutations and compact at 100. Caller holds mci_mutation_mutex_.
+    /// Extend each witness over the complete candidate pool at its final radius.
+    void
+    build_single_add_cliques(InnerIdType seed, const Vector<InnerIdType>& knn_ids);
+
+    /// Materialize a pending retirement stream. Caller holds mci_mutation_mutex_.
+    void
+    flush_pending_mci_single_adds() const;
+
+    /// Retire opted-in single adds at their checkpoint. Other changes compact at 100.
+    /// Caller holds mci_mutation_mutex_.
     /// MARK_REMOVE accounts the complete batch after repair; FORCE_REMOVE compacts separately.
     void
-    maybe_compact_mci(uint64_t changed_count);
+    maybe_compact_mci(uint64_t changed_count, bool single_add = false);
 
     /// Recover an existing query vector and run the same MCI update as Add, without reinserting it.
     /// Non-FP32 repair scans O(N) stored-code distances per seed with O(mcs) heap storage;
@@ -1296,7 +1305,9 @@ private:
 
     CliqueDataCellPtr mci_cliques_{nullptr};  // companion MCI clique datacell
     HGraphMCIParameters mci_parameters_{};
-    uint64_t mci_pending_mutations_{0};  // runtime-only; guarded by mci_mutation_mutex_
+    // Runtime maintenance state, guarded by mci_mutation_mutex_ (including serialization).
+    mutable uint64_t mci_pending_mutations_{0};
+    mutable bool mci_pending_single_add_{false};
 
     uint64_t ef_construct_{400};  // expansion factor during graph construction
     AdaptivePruningParameter adaptive_pruning_;
