@@ -366,7 +366,7 @@ class EntryTests(unittest.TestCase):
                         'inputs.save-cache': allowed, 'steps.cache.outputs.cache-hit': hit,
                     }), allowed == 'true' and hit != 'true')
 
-    def test_macos_asan_restores_one_rotatable_generation_for_all_callers(self):
+    def test_macos_asan_restores_weekly_then_legacy_cache_for_all_callers(self):
         setup = './.github/actions/setup-macos-asan-cache'
         build = (ROOT / '.github/actions/asan-build-and-test-build-asan-macos-arm64/action.yml').read_text()
         pr = job('pr-ci-community.yml', 'build-asan-macos-arm64')
@@ -375,11 +375,23 @@ class EntryTests(unittest.TestCase):
             self.assertNotIn('uses: hendrikmuhs/ccache-action', reader)
         self.assertNotIn('actions/cache/save', pr)
         restore = (ROOT / setup / 'action.yml').read_text()
-        key = re.search(r'(?m)^        key: (.+)$', restore)[1]
-        self.assertTrue(key.startswith('ccache-build-macos-'))
-        for rotation_input in ('./CMakeLists.txt', './.circleci/fresh_ci_cache.commit'):
-            self.assertIn("hashFiles('" + rotation_input + "')", key)
-        self.assertIn('restore-keys: ' + key + '-\n', restore)
+        base = re.search(r'(?m)^        BASE_KEY: (.+)$', restore)[1]
+        self.assertEqual(base, "ccache-build-macos-${{ hashFiles('./CMakeLists.txt') }}-"
+                               "${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}")
+        self.assertIn('key: ${{ steps.generation.outputs.key }}', restore)
+        prefixes = re.search(r'(?m)^        restore-keys: \|\n((?:          .+\n)+)', restore)[1]
+        self.assertEqual(textwrap.dedent(prefixes).splitlines(), [
+            '${{ steps.generation.outputs.base }}-week-',
+            '${{ steps.generation.outputs.base }}',
+        ])
+        script = re.search(r'(?m)^      run: \|\n((?:        .+\n)+)', restore)[1]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'outputs'
+            subprocess.run(['bash', '-e', '-c', textwrap.dedent(script)], check=True,
+                           env={**os.environ, 'BASE_KEY': 'family', 'GITHUB_OUTPUT': str(output)})
+            lines = output.read_text().splitlines()
+            self.assertRegex(lines[0], r'^key=family-week-\d{4}-W\d{2}$')
+            self.assertEqual(lines[1], 'base=family')
         self.assertIn('uses: actions/cache/restore@v5', restore)
         self.assertIn('save: false', restore)
         self.assertNotIn('actions/cache/save', restore)

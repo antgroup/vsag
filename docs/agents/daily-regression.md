@@ -63,10 +63,12 @@ matches existing Branch CI entries and makes cache reuse independent of
 whether the build is launched through the Python resource monitor.
 
 macOS ASan restores the same compiler cache in Branch CI and Nightly. Only
-Branch CI on pushes to the upstream main branch can publish, once per cache
-key. A change to the top-level `CMakeLists.txt` or
-`.circleci/fresh_ci_cache.commit` rotates the key. Existing timestamped caches
-for the same key can seed the first fixed snapshot.
+Branch CI on pushes to the upstream main branch can publish. The first
+successful selected build that misses the current UTC ISO week's exact key
+publishes that week's snapshot. Readers prefer the current week, then the newest
+weekly snapshot for the same configuration, then a matching legacy fixed or
+timestamped snapshot. Changes to the top-level `CMakeLists.txt` or
+`.circleci/fresh_ci_cache.commit` start a separate cache family.
 
 ## Python installed-wheel matrix
 
