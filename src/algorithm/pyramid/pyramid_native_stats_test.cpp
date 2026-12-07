@@ -16,13 +16,9 @@ StatsFinite(float value) {
     std::memcpy(&bits, &value, sizeof(bits));
     return (bits & 0x7f800000U) != 0x7f800000U;
 }
-}  // namespace
 
-TEST_CASE("Pyramid native typed Stats executes large GRAPH recall after reload",
-          "[PyramidNativeStats][pyramid]") {
-    const uint64_t dim = GENERATE(7, 33);
-    const std::string dtype =
-        GENERATE(std::string("float32"), std::string("float16"), std::string("bfloat16"));
+void
+CheckPyramidNativeStatsAfterReload(uint64_t dim, const std::string& dtype) {
     CAPTURE(dim, dtype);
     auto config = vsag::JsonType::Parse(R"({
         "metric_type":"l2","index_param":{
@@ -105,4 +101,18 @@ TEST_CASE("Pyramid native typed Stats executes large GRAPH recall after reload",
     REQUIRE(search(restored) == before);
     check_stats(restored);
     REQUIRE(search(restored) == before);
+}
+
+}  // namespace
+
+TEST_CASE("Pyramid native typed Stats executes large GRAPH recall after reload",
+          "[PyramidNativeStats][pyramid][test_tier]") {
+    CheckPyramidNativeStatsAfterReload(33, "bfloat16");
+}
+
+TEST_CASE("Pyramid native typed Stats after reload extended dimensions and dtypes",
+          "[PyramidNativeStats][pyramid][test_tier][nightly_matrix]") {
+    const auto [dim, dtype] = GENERATE(table<uint64_t, std::string>(
+        {{7, "float32"}, {7, "float16"}, {7, "bfloat16"}, {33, "float32"}, {33, "float16"}}));
+    CheckPyramidNativeStatsAfterReload(dim, dtype);
 }

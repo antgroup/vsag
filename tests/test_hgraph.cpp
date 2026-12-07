@@ -1772,13 +1772,7 @@ MakeHGraphQueryComputerCountParam(const std::string& quantization,
     return param.Dump();
 }
 
-#define HGRAPH_PR_DAILY_CASE(title, tags, helper)                                            \
-    TEST_CASE("(PR) " title, tags "[pr]") {                                                  \
-        auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                     \
-        auto resource =                                                                      \
-            test_index->GetResource(true, fixtures::budget::CurrentCaseIdentity(__FILE__));  \
-        helper(test_index, resource);                                                        \
-    }                                                                                        \
+#define HGRAPH_DAILY_CASE(title, tags, helper)                                               \
     TEST_CASE("(Daily) " title, tags "[daily]") {                                            \
         auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                     \
         auto resource =                                                                      \
@@ -1786,8 +1780,7 @@ MakeHGraphQueryComputerCountParam(const std::string& quantization,
         helper(test_index, resource);                                                        \
     }
 
-#define HGRAPH_PR_DAILY_CASE_WITH_PIPNN(title, tags, helper)                               \
-    HGRAPH_PR_DAILY_CASE(title, tags, helper)                                              \
+#define HGRAPH_PIPNN_PR_CASE(title, tags, helper)                                          \
     TEST_CASE("(PR) " title " PiPNN", tags "[pipnn][pr]") {                                \
         auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                   \
         auto resource =                                                                    \
@@ -1795,7 +1788,85 @@ MakeHGraphQueryComputerCountParam(const std::string& quantization,
         helper(test_index, resource);                                                      \
     }
 
+#define HGRAPH_PR_DAILY_CASE(title, tags, helper)                                           \
+    TEST_CASE("(PR) " title, tags "[pr]") {                                                 \
+        auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                    \
+        auto resource =                                                                     \
+            test_index->GetResource(true, fixtures::budget::CurrentCaseIdentity(__FILE__)); \
+        helper(test_index, resource);                                                       \
+    }                                                                                       \
+    HGRAPH_DAILY_CASE(title, tags, helper)
+
+#define HGRAPH_PR_DAILY_CASE_WITH_PIPNN(title, tags, helper) \
+    HGRAPH_PR_DAILY_CASE(title, tags, helper)                \
+    HGRAPH_PIPNN_PR_CASE(title, tags, helper)
+
+fixtures::HGraphResourcePtr
+GetHGraphPrQuantizerTier(const fixtures::budget::CaseIdentity& identity, bool extension) {
+    auto resource = fixtures::HGraphTestIndex::GetResource(true, identity);
+    // Select the original sample and budget before partitioning its quantizers.
+    REQUIRE(resource->test_cases.size() == 2);
+    // Prefer the representative that does not require RaBitQ's larger test dimension.
+    auto& quantizers = resource->test_cases;
+    if (fixtures::HGraphTestIndex::IsRaBitQ(quantizers.front().first) &&
+        !fixtures::HGraphTestIndex::IsRaBitQ(quantizers.back().first)) {
+        std::swap(quantizers.front(), quantizers.back());
+    }
+    if (extension) {
+        resource->test_cases.erase(resource->test_cases.begin());
+    } else {
+        resource->test_cases.pop_back();
+    }
+    return resource;
+}
+
+#define HGRAPH_TIERED_PR_DAILY_CASE_WITH_PIPNN(title, tags, helper)                           \
+    TEST_CASE("(PR) " title, tags "[pr][test_tier]") {                                        \
+        auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                      \
+        auto resource =                                                                       \
+            GetHGraphPrQuantizerTier(fixtures::budget::CurrentCaseIdentity(__FILE__), false); \
+        helper(test_index, resource);                                                         \
+    }                                                                                         \
+    TEST_CASE(title " PR quantizer extension", tags "[test_tier][nightly_matrix]") {          \
+        auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                      \
+        auto identity = fixtures::budget::CurrentCaseIdentity(__FILE__);                      \
+        identity.name = "(PR) " title;                                                        \
+        auto resource = GetHGraphPrQuantizerTier(identity, true);                             \
+        helper(test_index, resource);                                                         \
+    }                                                                                         \
+    HGRAPH_DAILY_CASE(title, tags, helper)                                                    \
+    HGRAPH_PIPNN_PR_CASE(title, tags, helper)
+
 }  // namespace
+
+TEST_CASE("HGraph PR and Nightly quantizer tiers preserve the sampled workload",
+          "[ft][hgraph][test_budget][pr]") {
+    using namespace fixtures;
+    const std::string name = GENERATE("(PR) HGraph Reverse Edges",
+                                      "(PR) HGraph Export Model",
+                                      "(PR) HGraph Estimate Memory And Get Memory Usage");
+    const budget::CaseIdentity identity{name, "", __FILE__, 0};
+    const auto original = HGraphTestIndex::GetResource(true, identity, false);
+    const auto representative = GetHGraphPrQuantizerTier(identity, false);
+    const auto extension = GetHGraphPrQuantizerTier(identity, true);
+    auto combined = representative->test_cases;
+    combined.insert(combined.end(), extension->test_cases.begin(), extension->test_cases.end());
+    REQUIRE(std::is_permutation(combined.begin(),
+                                combined.end(),
+                                original->test_cases.begin(),
+                                original->test_cases.end()));
+    REQUIRE(representative->test_cases.size() == 1);
+    REQUIRE(extension->test_cases.size() == 1);
+    if (HGraphTestIndex::IsRaBitQ(representative->test_cases.front().first)) {
+        REQUIRE(HGraphTestIndex::IsRaBitQ(extension->test_cases.front().first));
+    }
+    for (const auto& tier : {representative, extension}) {
+        REQUIRE(tier->metric_types == original->metric_types);
+        REQUIRE(tier->dims == original->dims);
+        REQUIRE(tier->base_count == original->base_count);
+        REQUIRE(tier->query_count == original->query_count);
+    }
+}
 
 TEST_CASE("HGraph Daily quantizer splitting preserves the complete tuple inventory",
           "[ft][hgraph][test_budget][daily_plan][pr]") {
@@ -5035,9 +5106,9 @@ TestHGraphExportModel(const fixtures::HGraphTestIndexPtr& test_index,
     }
 }
 
-HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Export Model",
-                                "[ft][export][hgraph]",
-                                TestHGraphExportModel)
+HGRAPH_TIERED_PR_DAILY_CASE_WITH_PIPNN("HGraph Export Model",
+                                       "[ft][export][hgraph]",
+                                       TestHGraphExportModel)
 
 static void
 TestHGraphRandomAllocator(const fixtures::HGraphTestIndexPtr& test_index,
@@ -5178,9 +5249,9 @@ TestHGraphEstimateMemoryAndGetMemoryUsage(const fixtures::HGraphTestIndexPtr& te
     }
 }
 
-HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Estimate Memory And Get Memory Usage",
-                                "[ft][memory][hgraph]",
-                                TestHGraphEstimateMemoryAndGetMemoryUsage)
+HGRAPH_TIERED_PR_DAILY_CASE_WITH_PIPNN("HGraph Estimate Memory And Get Memory Usage",
+                                       "[ft][memory][hgraph]",
+                                       TestHGraphEstimateMemoryAndGetMemoryUsage)
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                              "HGraph ELP Optimizer",
@@ -5766,9 +5837,9 @@ TestHGraphReverseEdges(const fixtures::HGraphTestIndexPtr& test_index,
     }
 }
 
-HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Reverse Edges",
-                                "[ft][build][hgraph]",
-                                TestHGraphReverseEdges)
+HGRAPH_TIERED_PR_DAILY_CASE_WITH_PIPNN("HGraph Reverse Edges",
+                                       "[ft][build][hgraph]",
+                                       TestHGraphReverseEdges)
 
 namespace {
 

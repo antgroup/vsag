@@ -131,6 +131,13 @@ four-number Catch/C++ logical-case inventory; they do not inflate that inventory
   Before merging a change that affects these paths, run the full matrices from an
   ASan build with `build/tests/unittests '[pipnn][half_input][quantizer_matrix]'`
   and `build/tests/functests '[pipnn][half_input][quantizer_matrix]'`.
+* The Pyramid large-graph Analyzer and Native Stats tests retain representative
+  10,000-row fixtures in PR CI. Additional input types and dimensions run in
+  mandatory Nightly core. The HGraph Reverse Edges, Export Model, and Memory Usage
+  PR samples keep one NSW quantizer in PR CI, preferring a non-RaBitQ sample
+  when available. The other quantizer runs in mandatory Nightly core with the
+  original sampled workload. Coverage includes
+  both tiers, and the existing PiPNN and Daily variants retain their coverage.
 * Unadapted tests are indivisible exhaustive groups. Unknown ownership or unsupported
   generator syntax fails planning instead of silently dropping a test.
 * A single SIMD mode rotates across generic/SSE/AVX, with module tests and fixed
