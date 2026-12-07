@@ -1,6 +1,6 @@
 # Nightly regression budget and weekly rotation
 
-Tracking: [CI layering plan #3225](https://github.com/antgroup/vsag/issues/3225).
+Design and acceptance reference: [Layered CI epic #3225](https://github.com/antgroup/vsag/issues/3225).
 Nightly CI runs the complete regression profile on upstream `main` every day at
 **17:01 Asia/Shanghai (09:01 UTC, `1 9 * * *`)**. Only that cron in the canonical
 repository selects regression; the weekly build-performance cron remains separate.
