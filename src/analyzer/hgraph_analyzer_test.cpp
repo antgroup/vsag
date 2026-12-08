@@ -1,0 +1,414 @@
+// Copyright 2024-present the vsag project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <catch2/catch_approx.hpp>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "analyzer/analyze_io.h"
+#include "typing.h"
+#include "unittest.h"
+#include "vsag/dataset.h"
+#include "vsag/factory.h"
+#include "vsag/filter.h"
+#include "vsag/index.h"
+#include "vsag/search_request.h"
+
+namespace {
+
+constexpr int64_t DIM = 16;
+constexpr int64_t COUNT = 120;
+constexpr int64_t TOPK = 5;
+constexpr int64_t QUERY_COUNT = 3;
+constexpr const char* SEARCH_PARAMS = R"({"hgraph":{"ef_search":64}})";
+
+std::string
+make_temp_path(const std::string& name) {
+    static uint64_t counter = 0;
+    const auto dir = std::filesystem::temp_directory_path() / "vsag_hgraph_analyzer_test";
+    std::filesystem::create_directories(dir);
+    return (dir / (name + "_" + std::to_string(++counter))).string();
+}
+
+class TempFile {
+public:
+    explicit TempFile(const std::string& name) : path_(make_temp_path(name)) {
+    }
+
+    ~TempFile() {
+        std::error_code error_code;
+        std::filesystem::remove(path_, error_code);
+    }
+
+    TempFile(const TempFile&) = delete;
+    TempFile&
+    operator=(const TempFile&) = delete;
+
+    const std::string&
+    Path() const {
+        return path_;
+    }
+
+private:
+    std::string path_;
+};
+
+std::vector<float>
+make_vectors(uint64_t count) {
+    std::vector<float> vectors(count * static_cast<uint64_t>(DIM));
+    uint64_t state = 0x9E3779B97F4A7C15ULL;
+    for (auto& value : vectors) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        value = static_cast<float>((state >> 40) % 1000ULL) / 1000.0F;
+    }
+    return vectors;
+}
+
+std::vector<float>
+make_queries() {
+    return make_vectors(static_cast<uint64_t>(QUERY_COUNT) * 7ULL);
+}
+
+float
+l2_sqr(const float* lhs, const float* rhs) {
+    float distance = 0.0F;
+    for (int64_t d = 0; d < DIM; ++d) {
+        const float diff = lhs[d] - rhs[d];
+        distance += diff * diff;
+    }
+    return distance;
+}
+
+/// Exact top-k labels of `query` over `vectors`, restricted to labels accepted by `keep`.
+std::vector<int64_t>
+brute_force_groundtruth(const std::vector<float>& vectors,
+                        const float* query,
+                        int64_t topk,
+                        const std::function<bool(int64_t)>& keep = nullptr) {
+    std::vector<std::pair<float, int64_t>> scored;
+    for (int64_t id = 0; id < COUNT; ++id) {
+        if (keep != nullptr and not keep(id)) {
+            continue;
+        }
+        scored.emplace_back(l2_sqr(vectors.data() + id * DIM, query), id);
+    }
+    std::sort(scored.begin(), scored.end());
+    std::vector<int64_t> labels;
+    const auto result_size = std::min<int64_t>(topk, static_cast<int64_t>(scored.size()));
+    labels.reserve(static_cast<uint64_t>(result_size));
+    for (int64_t rank = 0; rank < result_size; ++rank) {
+        labels.push_back(scored[static_cast<uint64_t>(rank)].second);
+    }
+    return labels;
+}
+
+class EvenLabelFilter : public vsag::Filter {
+public:
+    [[nodiscard]] bool
+    CheckValid(int64_t id) const override {
+        return id % 2 == 0;
+    }
+};
+
+float
+recall_of(const vsag::DatasetPtr& result, const std::vector<int64_t>& groundtruth) {
+    if (result == nullptr or groundtruth.empty()) {
+        return 0.0F;
+    }
+    const std::unordered_set<int64_t> reference(groundtruth.begin(), groundtruth.end());
+    const auto* ids = result->GetIds();
+    int64_t hits = 0;
+    for (int64_t i = 0; i < result->GetDim(); ++i) {
+        if (ids[i] >= 0 and reference.count(ids[i]) != 0) {
+            hits++;
+        }
+    }
+    return static_cast<float>(hits) / static_cast<float>(groundtruth.size());
+}
+
+vsag::IndexPtr
+make_index(const std::string& base_quantization_type) {
+    const auto params = fmt::format(R"({{"dtype":"float32","metric_type":"l2","dim":{},)"
+                                    R"("index_param":{{"max_degree":16,"ef_construction":64,)"
+                                    R"("base_quantization_type":"{}","build_thread_count":1}}}})",
+                                    DIM,
+                                    base_quantization_type);
+    auto created = vsag::Factory::CreateIndex("hgraph", params);
+    REQUIRE(created.has_value());
+    return created.value();
+}
+
+vsag::DatasetPtr
+make_base_dataset(const std::vector<float>& vectors) {
+    static std::vector<int64_t> ids = [] {
+        std::vector<int64_t> labels(static_cast<uint64_t>(COUNT));
+        for (int64_t i = 0; i < COUNT; ++i) {
+            labels[static_cast<uint64_t>(i)] = i;
+        }
+        return labels;
+    }();
+    return vsag::Dataset::Make()
+        ->NumElements(COUNT)
+        ->Dim(DIM)
+        ->Ids(ids.data())
+        ->Float32Vectors(vectors.data())
+        ->Owner(false);
+}
+
+/// Builds (and trains when required) the index for the test data.
+void
+build_index(const vsag::IndexPtr& index, const std::vector<float>& vectors) {
+    auto base = make_base_dataset(vectors);
+    if (index->CheckFeature(vsag::IndexFeature::NEED_TRAIN)) {
+        REQUIRE(index->Train(base).has_value());
+    }
+    REQUIRE(index->Build(base).has_value());
+}
+
+vsag::DatasetPtr
+make_query_dataset(const std::vector<float>& queries) {
+    return vsag::Dataset::Make()
+        ->NumElements(QUERY_COUNT)
+        ->Dim(DIM)
+        ->Float32Vectors(queries.data())
+        ->Owner(false);
+}
+
+vsag::DatasetPtr
+knn_search(const vsag::IndexPtr& index,
+           const float* query,
+           const vsag::FilterPtr& filter = nullptr) {
+    auto query_dataset =
+        vsag::Dataset::Make()->NumElements(1)->Dim(DIM)->Float32Vectors(query)->Owner(false);
+    auto result = index->KnnSearch(query_dataset, TOPK, SEARCH_PARAMS, filter);
+    REQUIRE(result.has_value());
+    return result.value();
+}
+
+vsag::JsonType
+analyze(const vsag::IndexPtr& index,
+        const std::vector<float>& queries,
+        const std::string& params_str,
+        const vsag::FilterPtr& filter) {
+    vsag::SearchRequest request;
+    request.query_ = make_query_dataset(queries);
+    request.topk_ = TOPK;
+    request.params_str_ = params_str;
+    request.filter_ = filter;
+    request.enable_filter_ = filter != nullptr;
+    return vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+}
+
+}  // namespace
+
+TEST_CASE("HGraph analysis honours the request filter", "[ut][analyzer][hgraph]") {
+    const auto vectors = make_vectors(static_cast<uint64_t>(COUNT));
+    const auto queries = make_queries();
+    auto index = make_index("fp32");
+    build_index(index, vectors);
+
+    auto filter = std::make_shared<EvenLabelFilter>();
+    const auto keep = [](int64_t id) { return id % 2 == 0; };
+
+    float expected_recall = 0.0F;
+    for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+        const auto* query = queries.data() + q * DIM;
+        const auto groundtruth = brute_force_groundtruth(vectors, query, TOPK, keep);
+        auto result = knn_search(index, query, filter);
+        // The filter must restrict the result set to valid labels.
+        for (int64_t i = 0; i < result->GetDim(); ++i) {
+            const auto label = result->GetIds()[i];
+            REQUIRE((label < 0 or label % 2 == 0));
+        }
+        expected_recall += recall_of(result, groundtruth);
+    }
+    expected_recall /= static_cast<float>(QUERY_COUNT);
+
+    const auto stats = analyze(index, queries, SEARCH_PARAMS, filter);
+    REQUIRE(stats["_analysis"]["reference"].GetString() == "exact");
+    REQUIRE(stats["recall_query"].GetFloat() == Catch::Approx(expected_recall).epsilon(0.0001));
+}
+
+TEST_CASE("HGraph analysis consumes supplied ground truth", "[ut][analyzer][hgraph]") {
+    const auto vectors = make_vectors(static_cast<uint64_t>(COUNT));
+    const auto queries = make_queries();
+    auto index = make_index("fp32");
+    build_index(index, vectors);
+
+    std::vector<int64_t> gt_ids;
+    std::vector<float> gt_distances;
+    for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+        const auto labels = brute_force_groundtruth(vectors, queries.data() + q * DIM, TOPK);
+        for (const auto label : labels) {
+            gt_ids.push_back(label);
+            gt_distances.push_back(l2_sqr(vectors.data() + label * DIM, queries.data() + q * DIM));
+        }
+    }
+
+    SECTION("Supplied ground truth is the recall reference") {
+        TempFile groundtruth_file("groundtruth");
+        auto groundtruth = vsag::Dataset::Make()
+                               ->NumElements(QUERY_COUNT)
+                               ->Dim(TOPK)
+                               ->Ids(gt_ids.data())
+                               ->Distances(gt_distances.data())
+                               ->Owner(false);
+        REQUIRE(vsag::SaveGroundTruth(groundtruth_file.Path(), groundtruth).has_value());
+
+        float expected_recall = 0.0F;
+        for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+            auto result = knn_search(index, queries.data() + q * DIM);
+            const std::vector<int64_t> reference(gt_ids.begin() + q * TOPK,
+                                                 gt_ids.begin() + (q + 1) * TOPK);
+            expected_recall += recall_of(result, reference);
+        }
+        expected_recall /= static_cast<float>(QUERY_COUNT);
+
+        const auto params = fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
+                                        R"("groundtruth_path":"{}"}}}})",
+                                        groundtruth_file.Path());
+        const auto stats = analyze(index, queries, params, nullptr);
+        REQUIRE(stats["_analysis"]["reference"].GetString() == "exact");
+        REQUIRE(stats["recall_query"].GetFloat() == Catch::Approx(expected_recall).epsilon(0.0001));
+    }
+
+    SECTION("The filter also applies to supplied ground truth") {
+        TempFile groundtruth_file("groundtruth_filtered");
+        auto groundtruth = vsag::Dataset::Make()
+                               ->NumElements(QUERY_COUNT)
+                               ->Dim(TOPK)
+                               ->Ids(gt_ids.data())
+                               ->Distances(gt_distances.data())
+                               ->Owner(false);
+        REQUIRE(vsag::SaveGroundTruth(groundtruth_file.Path(), groundtruth).has_value());
+
+        auto filter = std::make_shared<EvenLabelFilter>();
+        float expected_recall = 0.0F;
+        int64_t counted_queries = 0;
+        for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+            std::vector<int64_t> reference;
+            for (int64_t rank = 0; rank < TOPK; ++rank) {
+                const auto label = gt_ids[static_cast<uint64_t>(q * TOPK + rank)];
+                if (label % 2 == 0) {
+                    reference.push_back(label);
+                }
+            }
+            if (reference.empty()) {
+                continue;
+            }
+            auto result = knn_search(index, queries.data() + q * DIM, filter);
+            expected_recall += recall_of(result, reference);
+            counted_queries++;
+        }
+        REQUIRE(counted_queries > 0);
+        expected_recall /= static_cast<float>(counted_queries);
+
+        const auto params = fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
+                                        R"("groundtruth_path":"{}"}}}})",
+                                        groundtruth_file.Path());
+        const auto stats = analyze(index, queries, params, filter);
+        REQUIRE(stats["_analysis"]["reference"].GetString() == "exact");
+        REQUIRE(stats["recall_query"].GetFloat() == Catch::Approx(expected_recall).epsilon(0.0001));
+    }
+}
+
+TEST_CASE("HGraph analysis consumes supplied base vectors", "[ut][analyzer][hgraph]") {
+    const auto vectors = make_vectors(static_cast<uint64_t>(COUNT));
+    const auto queries = make_queries();
+    TempFile base_file("base");
+    {
+        const auto rows = static_cast<uint32_t>(COUNT);
+        const auto dim = static_cast<uint32_t>(DIM);
+        std::ofstream out(base_file.Path(), std::ios::binary | std::ios::out | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+        out.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
+        out.write(reinterpret_cast<const char*>(vectors.data()),
+                  static_cast<std::streamsize>(sizeof(float) * vectors.size()));
+    }
+
+    std::vector<std::vector<int64_t>> groundtruth(static_cast<uint64_t>(QUERY_COUNT));
+    float expected_recall = 0.0F;
+
+    auto index = make_index("fp32");
+    build_index(index, vectors);
+    for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+        groundtruth[static_cast<uint64_t>(q)] =
+            brute_force_groundtruth(vectors, queries.data() + q * DIM, TOPK);
+        expected_recall += recall_of(knn_search(index, queries.data() + q * DIM),
+                                     groundtruth[static_cast<uint64_t>(q)]);
+    }
+    expected_recall /= static_cast<float>(QUERY_COUNT);
+
+    const auto base_params = fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
+                                         R"("base_path":"{}"}}}})",
+                                         base_file.Path());
+
+    SECTION("Original base vectors give an exact reference") {
+        const auto stats = analyze(index, queries, base_params, nullptr);
+        REQUIRE(stats["_analysis"]["reference"].GetString() == "exact");
+        REQUIRE(stats["recall_query"].GetFloat() == Catch::Approx(expected_recall).epsilon(0.0001));
+    }
+
+    SECTION("An fp32 index is exact without any supplied input") {
+        const auto stats = analyze(index, queries, SEARCH_PARAMS, nullptr);
+        REQUIRE(stats["_analysis"]["reference"].GetString() == "exact");
+    }
+
+    SECTION("A quantized index is approximate without supplied input") {
+        auto sq8_index = make_index("sq8");
+        build_index(sq8_index, vectors);
+        const auto stats = analyze(sq8_index, queries, SEARCH_PARAMS, nullptr);
+        REQUIRE(stats["_analysis"]["reference"].GetString() == "approximate");
+        REQUIRE(stats["recall_query"].GetFloat() >= 0.0F);
+        REQUIRE(stats["recall_query"].GetFloat() <= 1.0F);
+
+        const auto with_base = analyze(sq8_index, queries, base_params, nullptr);
+        REQUIRE(with_base["_analysis"]["reference"].GetString() == "exact");
+
+        const auto static_stats = vsag::JsonType::Parse(sq8_index->GetStats());
+        REQUIRE(static_stats["_analysis"]["reference"].GetString() == "approximate");
+    }
+}
+
+TEST_CASE("HGraph analysis saves generated ground truth", "[ut][analyzer][hgraph]") {
+    const auto vectors = make_vectors(static_cast<uint64_t>(COUNT));
+    const auto queries = make_queries();
+    auto index = make_index("fp32");
+    build_index(index, vectors);
+
+    TempFile groundtruth_file("saved_groundtruth");
+    const auto params = fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
+                                    R"("save_groundtruth_path":"{}"}}}})",
+                                    groundtruth_file.Path());
+    const auto stats = analyze(index, queries, params, nullptr);
+    REQUIRE(stats["recall_query"].IsNumber());
+
+    auto loaded = vsag::LoadGroundTruth(groundtruth_file.Path());
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded.value()->GetNumElements() == QUERY_COUNT);
+    REQUIRE(loaded.value()->GetDim() == TOPK);
+    const auto* ids = loaded.value()->GetIds();
+    for (int64_t i = 0; i < QUERY_COUNT * TOPK; ++i) {
+        REQUIRE(ids[i] >= 0);
+        REQUIRE(ids[i] < COUNT);
+    }
+}

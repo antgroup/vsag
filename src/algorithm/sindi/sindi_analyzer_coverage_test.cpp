@@ -891,6 +891,12 @@ TEST_CASE("CreateAnalyzer BasicIndexAnalyzer and SIMQAnalyzer", "[ut][analyzer]"
         simq_req.query_ = mv_ds;
         simq_req.topk_ = 2;
         auto simq_search_stats = simq_analyzer->AnalyzeIndexBySearch(simq_req);
-        REQUIRE(simq_search_stats.GetInnerJson()->empty());
+        // SIMQ query analysis only reports the common metadata envelope; it never computes
+        // query metrics.
+        REQUIRE(simq_search_stats["_analysis"]["schema_version"].GetInt() == 1);
+        REQUIRE(simq_search_stats["_analysis"]["index_type"].GetString() == "simq");
+        REQUIRE(simq_search_stats["_analysis"]["analysis_type"].GetString() == "search");
+        REQUIRE(simq_search_stats["_analysis"]["status"].GetString() == "not_applicable");
+        REQUIRE(simq_search_stats["_analysis"]["reference"].GetString() == "none");
     }
 }

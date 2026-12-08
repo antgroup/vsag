@@ -59,6 +59,24 @@ public:
 AnalyzerBasePtr
 CreateAnalyzer(const InnerIndexInterface* index, const AnalyzerParam& param);
 
+/// Values of `_analysis.reference`: how the recall reference was obtained.
+namespace analysis_reference {
+/// The reference was computed from original vectors or supplied by the caller.
+constexpr const char* kExact = "exact";
+/// The reference was computed from lossy (quantized) vectors stored in the index.
+constexpr const char* kApproximate = "approximate";
+/// No recall was computed, so there is no reference.
+constexpr const char* kNone = "none";
+}  // namespace analysis_reference
+
+/// Records the recall reference type under `_analysis.reference`.
+void
+SetAnalysisReference(JsonType& stats, const std::string& reference);
+
+/// True when `codes` store vectors without quantization loss (raw fp32 codes).
+bool
+CodesAreLossless(const FlattenInterfacePtr& codes);
+
 void
 AddAnalysisMetadata(JsonType& stats,
                     const std::string& index_type,

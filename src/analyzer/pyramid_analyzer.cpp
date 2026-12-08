@@ -21,6 +21,7 @@
 #include <random>
 #include <vector>
 
+#include "analyze_options.h"
 #include "dataset_impl.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/logger/logger.h"
@@ -93,6 +94,17 @@ PyramidAnalyzer::GetStats() {
         stats["hierarchies"].SetJson(hierarchies_stats);
     }
 
+    const bool recall_available =
+        sample_metrics_available and not sample_ids_.empty() and not search_params_.empty();
+    if (not recall_available) {
+        SetAnalysisReference(stats, analysis_reference::kNone);
+    } else {
+        // Recall is measured against the best decodable vectors the index retains.
+        SetAnalysisReference(stats,
+                             CodesAreLossless(pyramid_->decodable_codes())
+                                 ? analysis_reference::kExact
+                                 : analysis_reference::kApproximate);
+    }
     return stats;
 }
 
@@ -109,6 +121,17 @@ PyramidAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     if (query_num == 0) {
         return stats;
     }
+
+    // Pyramid analysis computes its own ground truth and cannot consume analyze input files;
+    // report each requested path explicitly instead of silently ignoring it.
+    AnalyzeOptionSupport analyze_support{false, false, false, ""};
+    analyze_support.base_path_reason = "pyramid analysis does not use base_path";
+    analyze_support.groundtruth_path_reason = "pyramid analysis does not use groundtruth_path";
+    analyze_support.save_groundtruth_path_reason =
+        "pyramid analysis does not use save_groundtruth_path";
+    ReportUnsupportedAnalyzeOptions(
+        stats, AnalyzeOptions::Parse(request.params_str_), analyze_support);
+
     CHECK_ARGUMENT(query_num > 0, fmt::format("query num({}) must be positive", query_num));
     CHECK_ARGUMENT(static_cast<uint64_t>(query_num) <= std::numeric_limits<uint32_t>::max(),
                    fmt::format("query num({}) exceeds the supported maximum", query_num));
@@ -211,6 +234,12 @@ PyramidAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
         stats["quantization_inversion_ratio_query"].SetFloat(q_inversion);
     }
 
+    // The `_analysis` metadata (including the skipped reasons recorded above) is finalized by
+    // Pyramid::AnalyzeIndexBySearch().
+    SetAnalysisReference(stats,
+                         CodesAreLossless(pyramid_->decodable_codes())
+                             ? analysis_reference::kExact
+                             : analysis_reference::kApproximate);
     return stats;
 }
 
