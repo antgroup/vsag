@@ -12,8 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Index diagnosis helpers."""
+"""Index diagnosis helpers: file inspection, health report, rules and renderers."""
 
 from ._inspect import inspect_file
+from .report import Finding, Report, build_report
+from .render import FORMATS, render_report
+from .rules import RULES_VERSION, Thresholds
 
-__all__ = ["inspect_file"]
+__all__ = [
+    "FORMATS",
+    "Finding",
+    "RULES_VERSION",
+    "Report",
+    "Thresholds",
+    "build_report",
+    "inspect_file",
+    "render_report",
+]
