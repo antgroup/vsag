@@ -44,6 +44,7 @@ HGraph 的构建参数使用通用的 `index_param` 键（参见 `examples/cpp/1
 |------|-------|------|
 | `adaptive_pruning` | `false` | 实验性 NSW 底层正向/反向 L2 剪枝；详见 [HGraph](../indexes/hgraph.md#实验性自适应剪枝) |
 | `max_degree` | 16~48 | 每节点最大出边数 |
+| `mci_clique_retirement_interval` | `0`（关闭） | 非负整数。设为 `1` 时，每次单条 Add 后检查并整团淘汰冗余团。设为更大的值时，单条 Add 使物理行数达到该间隔的整数倍才全量检查。详见 [MCI 维护指南](../advanced/hgraph_mci_companion.md)。 |
 | `ef_construction` | 200~500 | 构建阶段候选集大小，越大召回越高、构建越慢 |
 | `alpha` | `1.0` | 最终 robust pruning 的系数；PiPNN 要求有限且不小于 `1.0` |
 | `base_quantization_type` | `fp32` / `fp16` / `bf16` / `sq8` / `sq8_local` / `sq4_local` / `sq4` / `pq` / `rabitq` / `saq` / `tq` | 主存储的量化策略；具体行为及各索引限制见[量化章节](../quantization/) |

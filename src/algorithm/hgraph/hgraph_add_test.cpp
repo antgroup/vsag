@@ -41,6 +41,7 @@
 #include "index_common_param.h"
 #include "io/memory_io/memory_io.h"
 #include "io/memory_io/memory_io_parameter.h"
+#include "mci_add_candidates.h"
 #include "quantization/fp32_quantizer.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
@@ -350,6 +351,120 @@ const std::string kBruteForceSearchParams =
     R"({"hgraph": {"ef_search": 32, "brute_force_threshold": 1.0}})";
 
 }  // namespace
+
+TEST_CASE("HGraph single Add selects distinct live MCI candidates",
+          "[ut][hgraph][mci][mci_add_candidates]") {
+    const auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    vsag::Vector<vsag::DistanceHeap::DistanceRecord> scores(
+        {{2, 2}, {1, 3}, {7, 2}, {0, 4}, {1, 1}, {9, 0}, {0, 5}}, allocator.get());
+    vsag::Vector<vsag::InnerIdType> ids(allocator.get());
+    const auto removed = [](vsag::InnerIdType id) { return id == 4; };
+    SECTION("nearest live IDs with deterministic distance ties") {
+        REQUIRE(vsag::SelectMciAddCandidates(scores, 5, 1, removed, ids));
+        REQUIRE(ids == vsag::Vector<vsag::InnerIdType>({1}, allocator.get()));
+    }
+    SECTION("return IDs in canonical order") {
+        REQUIRE(vsag::SelectMciAddCandidates(scores, 5, 3, removed, ids));
+        REQUIRE(ids == vsag::Vector<vsag::InnerIdType>({1, 2, 3}, allocator.get()));
+    }
+    SECTION("fall back when the distinct live set is too small") {
+        REQUIRE_FALSE(vsag::SelectMciAddCandidates(scores, 5, 5, removed, ids));
+        REQUIRE(ids.empty());
+    }
+    SECTION("reuse finite candidates after dropping nonfinite records") {
+        scores.front().first = std::numeric_limits<float>::quiet_NaN();
+        scores.emplace_back(std::numeric_limits<float>::infinity(), 0);
+        REQUIRE(vsag::SelectMciAddCandidates(scores, 5, 3, removed, ids));
+        REQUIRE(ids == vsag::Vector<vsag::InnerIdType>({1, 2, 3}, allocator.get()));
+    }
+    SECTION("fall back when too few IDs have finite distances") {
+        scores[1].first = std::numeric_limits<float>::infinity();
+        REQUIRE_FALSE(vsag::SelectMciAddCandidates(scores, 5, 4, removed, ids));
+        REQUIRE(ids.empty());
+    }
+}
+
+TEST_CASE("HGraph only reuses a full pre-pruning beam for opted-in single Add",
+          "[ut][hgraph][mci][mci_add_candidates]") {
+    class CountingGraph final : public vsag::HGraph {
+    public:
+        using vsag::HGraph::HGraph;
+        using vsag::HGraph::KnnSearch;
+
+        [[nodiscard]] vsag::DatasetPtr
+        KnnSearch(const vsag::DatasetPtr& query,
+                  int64_t k,
+                  const std::string& parameters,
+                  const vsag::FilterPtr& filter) const override {
+            ++searches;
+            return HGraph::KnnSearch(query, k, parameters, filter);
+        }
+
+        mutable std::atomic<uint64_t> searches{0};
+    };
+
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 12;
+    auto params = MakeFp32HGraphJson(false);
+    params["support_duplicate"].SetBool(false);
+    params["graph_type"].SetString("nsw");
+    params["mci_knng_source"].SetString("hgraph");
+    // More than max_degree=8. Reusing the already pruned adjacency would require fallback.
+    params["mci_mcs"].SetInt(10);
+    params["mci_clique_retirement_interval"].SetInt(1);
+    int64_t rows = 1;
+    bool reuse = false;
+    bool remove_first = false;
+    SECTION("every single Add") {
+        reuse = true;
+    }
+    SECTION("periodic retirement") {
+        params["mci_clique_retirement_interval"].SetInt(100);
+        reuse = true;
+    }
+    SECTION("ordinary single Add") {
+        params["mci_clique_retirement_interval"].SetInt(0);
+    }
+    SECTION("construction beam smaller than mcs") {
+        params["mci_mcs"].SetInt(33);
+    }
+    SECTION("duplicate tracking") {
+        params["support_duplicate"].SetBool(true);
+    }
+    SECTION("precise reorder") {
+        params["use_reorder"].SetBool(true);
+        params["precise_quantization_type"].SetString("fp32");
+    }
+    SECTION("not enough live predecessors after a deletion") {
+        params["mci_mcs"].SetInt(count);
+        params["mci_delete_clique_size_threshold"].SetInt(2);
+        remove_first = true;
+    }
+    SECTION("batch with one accepted row") {
+        rows = 2;
+    }
+
+    auto common = MakeCommonParam(dim, 1);
+    CountingGraph graph(vsag::HGraph::CheckAndMappingExternalParam(params, common), common);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<float> vectors(count * dim, 0.0F);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    REQUIRE(graph.Build(MakeFloatDataset(vectors, ids, dim, count)).empty());
+    if (remove_first) {
+        REQUIRE(graph.Remove({0}, vsag::RemoveMode::MARK_REMOVE) == 1);
+    }
+    graph.searches = 0;
+    std::vector<int64_t> added_ids{count, 0};
+    std::vector<float> added_vectors(2 * dim, 0.0F);
+    added_vectors[0] = static_cast<float>(count);
+    const auto failed = graph.Add(MakeFloatDataset(added_vectors, added_ids, dim, rows));
+    REQUIRE(failed.size() == static_cast<uint64_t>(rows - 1));
+    REQUIRE(graph.GetNumElements() == count + 1 - static_cast<int64_t>(remove_first));
+    REQUIRE((graph.searches.load() == 0) == reuse);
+}
 
 TEST_CASE("HGraph scans hot fused records and batch reranks separate supplements",
           "[ut][hgraph][external_supplement]") {

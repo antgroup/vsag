@@ -244,6 +244,7 @@ HGraphParameter::FromJson(const JsonType& json) {
         this->use_conjugate_graph = json[PARAMETER_USE_CONJUGATE_GRAPH].GetBool();
     }
     // MCI opt-in: any MCI key present is enough, plus the legacy explicit use_mci flag.
+    this->mci_parameters.clique_retirement_interval = 0;
     this->mci_parameters.enabled =
         HGraphMCIFieldsPresent(json) or
         (json.Contains(HGRAPH_USE_MCI) and json[HGRAPH_USE_MCI].GetBool());

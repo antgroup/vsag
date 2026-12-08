@@ -83,8 +83,11 @@ public:
         Vector<Vector<InnerIdType>> new_cliques;
     };
 
+    /// An empty candidate list requests the ordinary MCI search for a single-row Add.
     void
-    Run(const HGraph::AddBatch& batch, const DatasetPtr& data);
+    Run(const HGraph::AddBatch& batch,
+        const DatasetPtr& data,
+        Vector<InnerIdType> single_add_candidates);
 
     /// Plan one row of an Add batch against a frozen read view. Caller owns view and plan and must
     /// not hold any CliqueDataCell write lock. plan.inner_id must already hold the row this plan

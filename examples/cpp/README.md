@@ -101,6 +101,7 @@ together when the directory is listed:
 | [`324_feature_lazy_hgraph_extra_info.cpp`](324_feature_lazy_hgraph_extra_info.cpp) | LazyHGraph `extra_info` filtering across flat and graph phases. |
 | [`329_feature_ivf_precise_bucket.cpp`](329_feature_ivf_precise_bucket.cpp) | Disk-backed IVF precise codes using the bucket-aligned layout. |
 | [`330_feature_search_statistics.cpp`](330_feature_search_statistics.cpp) | Read typed query statistics, use the compatible JSON view, and disable result statistics per request. |
+| [`333_feature_hgraph_mci_clique_retirement.cpp`](333_feature_hgraph_mci_clique_retirement.cpp) | Add individual rows to an empty HGraph with MCI whole-clique retirement, restore a snapshot, and search the resumed index. |
 
 ### Persistence (`4xx`)
 

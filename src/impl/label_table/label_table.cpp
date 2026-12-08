@@ -94,6 +94,7 @@ LabelTable::RestoreDeletedIds(const Vector<InnerIdType>& ids, uint64_t total) {
             }
         }
     }
+    InvalidateIdentityMapping();
     total_count_.store(static_cast<int64_t>(total));
 }
 
@@ -229,8 +230,8 @@ void
 LabelTable::Deserialize(StreamReader& reader) {
     std::scoped_lock wlock(delete_ids_mutex_);
     std::scoped_lock slock(storage_mutex_);
+    InvalidateIdentityMapping();
     StreamReader::ReadVector(reader, label_table_);
-    MarkLabelsMutated();
     // Locked helper: both locks are already held.
     RebuildActivePaddingLabelIdsLocked();
     if (use_reverse_map_) {
@@ -257,6 +258,7 @@ LabelTable::TrimUnusedSlots(uint64_t valid_count) {
         throw VsagException(ErrorType::READ_ERROR,
                             "label table is smaller than the stored vector count");
     }
+    InvalidateIdentityMapping();
     label_table_.resize(valid_count);
     total_count_.store(static_cast<int64_t>(valid_count));
     // Locked helper: both locks are already held.
@@ -312,6 +314,7 @@ LabelTable::MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map) 
         std::unique_lock<std::shared_mutex> delete_lock(delete_ids_mutex_);
         std::unique_lock<std::shared_mutex> write_lock(storage_mutex_);
         auto b = static_cast<uint64_t>(total_count_.load());
+        InvalidateIdentityMapping();
         label_table_.resize(b + other_size_u);
         if (use_reverse_map_) {
             label_remap_.Reserve(label_remap_.Size() + other_size_u);
@@ -338,7 +341,9 @@ LabelTable::MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map) 
             label_remap_.InsertOrAssign(new_label, new_inner_id);
         }
     }
-    MarkLabelsMutated();
+    // A mapping callback may have cached the old live range between rows.
+    std::unique_lock<std::shared_mutex> write_lock(storage_mutex_);
+    InvalidateIdentityMapping();
     total_count_ += static_cast<int64_t>(other_size_u);
 }
 }  // namespace vsag
