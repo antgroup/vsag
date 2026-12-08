@@ -263,8 +263,15 @@ SINDI 的 query/base 数据使用 CSR sparse 二进制布局：`int64 nrow, int6
 
 除静态信息外，还会额外打印由 `AnalyzeIndexBySearch` 产出的 `Search Analyze: { ... }` JSON 块。
 
-当序列化索引只内嵌 `index_param` 时，`analyze_index` 也可以在不提供 `--build_parameter` 的情况下
-加载；缺失的 metadata 字段会尽可能使用 analyzer 默认值补齐。
+部分序列化 footer 只内嵌 `index_param`，既不记录维度、度量方式，也不记录数据类型（如 Pyramid 与
+BruteForce/WARP 文件）。`analyze_index` 会把这些文件标记为 metadata 不完整，并在没有提供
+`--build_parameter` 时拒绝加载——因为猜测维度或度量方式可能静默加载出错误的数据。此时请传入创建
+索引时使用的构建参数。HGraph 与 IVF 文件记录了完整的 metadata，但其 footer 保存的是内部参数格式，
+因此目前重新加载时仍需提供 `--build_parameter`。SINDI/SINDI_V2 文件即使没有
+`--build_parameter` 也能加载，因为它们的稀疏数据类型与内积度量方式由索引类型本身决定，而非猜测。
+
+加载时还会打印写入该文件的 VSAG 版本（`index vsag version`），该值来自 footer 中的 `_version`
+记录；由更早版本写入的文件不包含该记录，此时打印 `unknown`。
 
 ## 典型使用场景
 

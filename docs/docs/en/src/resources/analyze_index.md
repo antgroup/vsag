@@ -275,8 +275,17 @@ Reports the index name, dimension, data type, metric, build parameters, and `Get
 In addition to the static section, prints a `Search Analyze: { ... }` JSON block produced by
 `AnalyzeIndexBySearch`.
 
-When a serialized index only embeds `index_param`, `analyze_index` can still reload it without
-`--build_parameter`; missing metadata fields are filled with analyzer defaults where possible.
+Some serialized footers only embed `index_param` and record neither the dimension, the metric nor
+the data type (Pyramid and BruteForce/WARP files). `analyze_index` reports those files as having
+incomplete metadata and refuses to reopen them without `--build_parameter`, because guessing the
+dimension or the metric can silently load the wrong data. Pass the same build parameters that
+created the index in that case. HGraph and IVF files record the full metadata, but their footers
+store the internal parameter form, so reopening them still requires `--build_parameter`.
+SINDI/SINDI_V2 files are reopened without `--build_parameter` because their sparse data type and inner-product metric follow from the index type rather than from a guess.
+
+While loading, the tool also logs the VSAG version that wrote the file (`index vsag version`), read
+from the footer's `_version` record; files written by older releases do not carry it and log
+`unknown`.
 
 ## Typical Use Cases
 
