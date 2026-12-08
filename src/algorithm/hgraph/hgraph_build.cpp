@@ -693,7 +693,8 @@ HGraph::add_impl(const DatasetPtr& data) {
             candidate_ids.reserve(std::min<uint64_t>(mci_start_total, this->mci_parameters_.mcs));
             context.mci_candidate_scores = &scores;
         } catch (const std::bad_alloc&) {
-            // Reuse is optional. Keep the ordinary graph descent and separate MCI search.
+            // If the second reserve failed, release the first buffer before the fallback search.
+            Vector<DistanceHeap::DistanceRecord>(this->allocator_).swap(scores);
         }
     }
     auto batch = this->prepare_add_batch(data);
