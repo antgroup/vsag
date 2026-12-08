@@ -18,6 +18,12 @@ on:
       team-linux:
         type: boolean
         default: false
+      approval-enforced:
+        type: boolean
+        default: false
+      admitted-head-sha:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -28,6 +34,12 @@ jobs:
     if: inputs.core
     name: Detect Changes
     runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
     outputs:
       cpp: ${{ steps.changes.outputs.cpp }}
       cmake: ${{ steps.changes.outputs.cmake }}
@@ -35,6 +47,204 @@ jobs:
       python: ${{ steps.changes.outputs.python }}
       wheel: ${{ steps.changes.outputs.wheel }}
     steps:
+      - name: Recheck live approval before hosted builds
+        if: inputs.approval-enforced
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          ADMITTED_HEAD_SHA: ${{ inputs.admitted-head-sha }}
+        with:
+          script: |
+            const SHA_RE = /^[a-f0-9]{40}$/;
+            const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
+            const DECIMAL_RE = /^[1-9][0-9]{0,19}$/;
+            const ACTIONS_APP_ID = 15368;
+            const OVERRIDE_CMD_RE = /^\/ci[ \t]+emergency-run[ \t]+([0-9a-f]{40})[ \t]+([^\r\n]+)$/;
+            // BEGIN APPROVAL POLICY VALIDATOR
+            const validateApprovalPolicy = (raw) => {
+              const policy = JSON.parse(raw);
+              if (!policy || Array.isArray(policy) || typeof policy !== 'object') {
+                throw new Error('approval policy must be a JSON object');
+              }
+              const keys = Object.keys(policy).sort().join(',');
+              if (keys !== 'enabled,pilot_prs,required_reviewers') {
+                throw new Error('approval policy schema mismatch');
+              }
+              if (typeof policy.enabled !== 'boolean') {
+                throw new Error('approval policy enabled must be a boolean');
+              }
+              if (policy.pilot_prs !== null) {
+                if (!Array.isArray(policy.pilot_prs) || policy.pilot_prs.length > 1000 ||
+                    !policy.pilot_prs.every(n => Number.isSafeInteger(n) && n > 0)) {
+                  throw new Error('approval policy pilot_prs must be null or positive PR numbers');
+                }
+              }
+              if (!Array.isArray(policy.required_reviewers) ||
+                  policy.required_reviewers.length < 1 || policy.required_reviewers.length > 20) {
+                throw new Error('approval policy required_reviewers must be a non-empty array');
+              }
+              const seenIds = new Set();
+              const seenLogins = new Set();
+              for (const reviewer of policy.required_reviewers) {
+                if (!reviewer || Array.isArray(reviewer) || typeof reviewer !== 'object' ||
+                    Object.keys(reviewer).sort().join(',') !== 'id,login' ||
+                    !Number.isSafeInteger(reviewer.id) || reviewer.id <= 0 ||
+                    typeof reviewer.login !== 'string' || !LOGIN_RE.test(reviewer.login)) {
+                  throw new Error('invalid required_reviewers entry');
+                }
+                const lower = reviewer.login.toLowerCase();
+                if (seenIds.has(reviewer.id) || seenLogins.has(lower)) {
+                  throw new Error('duplicate required_reviewers entry');
+                }
+                seenIds.add(reviewer.id);
+                seenLogins.add(lower);
+              }
+              return policy;
+            };
+            // END APPROVAL POLICY VALIDATOR
+            const frozenHeadSha = process.env.ADMITTED_HEAD_SHA || '';
+            const prNumber = context.payload.pull_request?.number;
+            const repositoryId = context.payload.repository?.id;
+            if (context.repo.owner !== 'antgroup' || context.repo.repo !== 'vsag' ||
+                !Number.isSafeInteger(prNumber) || prNumber < 1 ||
+                !Number.isSafeInteger(repositoryId) || repositoryId < 1 ||
+                !SHA_RE.test(frozenHeadSha)) {
+              core.setFailed('Invalid Community CI live approval recheck context.');
+              return;
+            }
+            const {data: pr} = await github.rest.pulls.get({
+              owner: 'antgroup', repo: 'vsag', pull_number: prNumber,
+            });
+            if (pr.state !== 'open' || pr.draft ||
+                pr.base?.repo?.full_name !== 'antgroup/vsag' ||
+                pr.base?.ref !== 'main' || pr.head?.sha !== frozenHeadSha) {
+              core.setFailed(`Community CI aborted: PR #${prNumber} state or head SHA changed before builds started.`);
+              return;
+            }
+            const {data: main} = await github.rest.repos.getCommit({
+              owner: 'antgroup', repo: 'vsag', ref: 'main',
+            });
+            const {data: policyFile} = await github.rest.repos.getContent({
+              owner: 'antgroup', repo: 'vsag', path: '.github/ci-approval.json', ref: main.sha,
+            });
+            if (policyFile.type !== 'file' || policyFile.encoding !== 'base64' ||
+                !Number.isSafeInteger(policyFile.size) || policyFile.size < 0 || policyFile.size > 16384) {
+              throw new Error('invalid approval policy file in Community CI');
+            }
+            const policy = validateApprovalPolicy(Buffer.from(policyFile.content, 'base64').toString('utf8'));
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner: 'antgroup', repo: 'vsag', pull_number: prNumber, per_page: 100,
+            });
+            let latestBlockingMs = 0;
+            const dismissedReviewIds = new Set();
+            const headDismissedIds = new Set();
+            const missing = [];
+            for (const reviewer of policy.required_reviewers) {
+              const relevant = (reviews || []).filter(r =>
+                r?.user?.id === reviewer.id &&
+                ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(String(r.state || '').toUpperCase())
+              );
+              relevant.sort((a, b) => {
+                const ta = Date.parse(a.submitted_at || '') || 0;
+                const tb = Date.parse(b.submitted_at || '') || 0;
+                if (ta !== tb) return ta - tb;
+                return (Number(a.id) || 0) - (Number(b.id) || 0);
+              });
+              for (const r of relevant) {
+                const st = String(r.state || '').toUpperCase();
+                if (st === 'CHANGES_REQUESTED') {
+                  const ts = Date.parse(r.submitted_at || '');
+                  if (Number.isFinite(ts) && ts > latestBlockingMs) latestBlockingMs = ts;
+                } else if (st === 'DISMISSED') {
+                  const revId = Number(r.id);
+                  if (Number.isSafeInteger(revId) && revId > 0) {
+                    dismissedReviewIds.add(revId);
+                    if (r.commit_id === frozenHeadSha) headDismissedIds.add(revId);
+                  }
+                }
+              }
+              const latest = relevant[relevant.length - 1];
+              if (!latest || String(latest.state || '').toUpperCase() !== 'APPROVED' || latest.commit_id !== frozenHeadSha) {
+                missing.push(`@${reviewer.login}`);
+              }
+            }
+            if (missing.length === 0) return;
+
+            const overrideChecks = await github.paginate(github.rest.checks.listForRef, {
+              owner: 'antgroup', repo: 'vsag', ref: frozenHeadSha,
+              check_name: 'PR CI Emergency Override', app_id: ACTIONS_APP_ID, filter: 'all', per_page: 100,
+            });
+            const prefix = `override/pr/${repositoryId}/${prNumber}/${frozenHeadSha}/`;
+            const candidates = (overrideChecks || [])
+              .filter(c =>
+                c?.name === 'PR CI Emergency Override' && c?.app?.id === ACTIONS_APP_ID &&
+                c?.head_sha === frozenHeadSha && c?.status === 'completed' &&
+                c?.conclusion === 'neutral' && typeof c?.external_id === 'string' &&
+                c.external_id.startsWith(prefix) && typeof c?.output?.text === 'string' &&
+                c.output.text.length <= 4096
+              )
+              .sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+            let latestRevocationMs = latestBlockingMs;
+            if (candidates.length > 0 && dismissedReviewIds.size > 0) {
+              const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner: 'antgroup', repo: 'vsag', issue_number: prNumber, per_page: 100,
+              });
+              const matchedDismissedIds = new Set();
+              for (const ev of timeline || []) {
+                if (ev?.event !== 'review_dismissed') continue;
+                const revId = Number(ev?.dismissed_review?.review_id);
+                if (!dismissedReviewIds.has(revId)) continue;
+                const ts = Date.parse(ev.created_at || '');
+                if (!Number.isFinite(ts)) throw new Error('dismissed review timeline event timestamp unavailable');
+                matchedDismissedIds.add(revId);
+                if (ts > latestRevocationMs) latestRevocationMs = ts;
+              }
+              for (const headDismissedId of headDismissedIds) {
+                if (!matchedDismissedIds.has(headDismissedId)) {
+                  throw new Error('dismissed review timestamp unavailable in PR timeline');
+                }
+              }
+            }
+            for (const c of candidates) {
+              let payload;
+              try { payload = JSON.parse(c.output.text); } catch { continue; }
+              const grantedMs = Date.parse(payload?.grantedAt || '');
+              if (!payload || payload.schemaVersion !== 1 ||
+                  payload.repository !== 'antgroup/vsag' ||
+                  payload.repositoryId !== String(repositoryId) ||
+                  payload.pullRequest !== String(prNumber) ||
+                  payload.headSha !== frozenHeadSha ||
+                  !DECIMAL_RE.test(String(payload.commentId)) ||
+                  !DECIMAL_RE.test(String(payload.workflowRunId)) ||
+                  c.external_id !== `${prefix}${payload.commentId}` ||
+                  !Number.isFinite(grantedMs) ||
+                  (latestRevocationMs > 0 && latestRevocationMs >= grantedMs)) {
+                continue;
+              }
+              const {data: run} = await github.rest.actions.getWorkflowRun({
+                owner: 'antgroup', repo: 'vsag', run_id: Number(payload.workflowRunId),
+              });
+              if (run?.event !== 'issue_comment' || run?.head_branch !== 'main' ||
+                  run?.head_repository?.full_name !== 'antgroup/vsag' ||
+                  run?.path !== '.github/workflows/pr-ci-emergency.yml' ||
+                  run?.status !== 'completed' || run?.conclusion !== 'success' ||
+                  (run?.run_attempt !== undefined && run.run_attempt !== 1) ||
+                  run?.actor?.login?.toLowerCase() !== String(payload.actor || '').toLowerCase()) {
+                continue;
+              }
+              const {data: comment} = await github.rest.issues.getComment({
+                owner: 'antgroup', repo: 'vsag', comment_id: Number(payload.commentId),
+              });
+              const cmdMatch = (typeof comment?.body === 'string' ? comment.body.trim() : '').match(OVERRIDE_CMD_RE);
+              if (cmdMatch && cmdMatch[1] === frozenHeadSha &&
+                  cmdMatch[2].trim() === String(payload.reason || '').trim() &&
+                  (typeof comment?.created_at !== 'string' || comment.created_at === payload.grantedAt) &&
+                  typeof comment?.issue_url === 'string' &&
+                  comment.issue_url.endsWith(`/repos/antgroup/vsag/issues/${prNumber}`) &&
+                  comment?.user?.login?.toLowerCase() === String(payload.actor || '').toLowerCase()) {
+                return;
+              }
+            }
+            core.setFailed(`Community CI aborted before hosted builds: required bot approval no longer holds for ${frozenHeadSha} (missing: ${missing.join(', ')}).`);
       - uses: actions/checkout@v5
       - uses: dorny/paths-filter@v4
         id: changes
@@ -143,7 +353,7 @@ jobs:
     needs: changes
     # Team checks run the same full-repository formatter for cpp changes.
     # Python-only changes still need Community formatting.
-    if: (needs.changes.outputs.cpp == 'true' || needs.changes.outputs.python == 'true') && !(github.event_name == 'pull_request' && github.base_ref == 'main' && inputs.team-linux && needs.changes.outputs.cpp == 'true')
+    if: (needs.changes.outputs.cpp == 'true' || needs.changes.outputs.python == 'true') && !((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && inputs.team-linux && needs.changes.outputs.cpp == 'true')
     runs-on: ubuntu-24.04
     # Docker Hub alternative: vsaglib/vsag:ci-main-base
     container: ghcr.io/antgroup/vsag:ci-main-base
@@ -294,7 +504,7 @@ jobs:
   build-asan-macos-arm64:
     name: ASan Build macOS arm64
     needs: [changes, format]
-    if: needs.changes.outputs.cpp == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
+    if: needs.changes.outputs.cpp == 'true' && !((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main')
     runs-on: macos-15
     steps:
       - name: Free Disk Space
@@ -319,7 +529,7 @@ jobs:
     needs: [changes, format]
     # Team-routed cpp changes intentionally skip the Community format job, so a skipped format
     # result must not skip the wheel build; failed or cancelled prerequisites still do.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.format.result == 'success' || needs.format.result == 'skipped') && ((github.event_name == 'pull_request' && github.base_ref == 'main' && needs.changes.outputs.wheel == 'true') || ((github.event_name != 'pull_request' || github.base_ref != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.format.result == 'success' || needs.format.result == 'skipped') && (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && needs.changes.outputs.wheel == 'true') || (((github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || (github.base_ref || github.event.pull_request.base.ref) != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
     runs-on: ubuntu-24.04
     steps:
       - name: Free Disk Space
@@ -516,11 +726,11 @@ jobs:
     needs: [changes, build-python-x86]
     # An explicit status function replaces the implicit success() check, which would otherwise
     # skip this job when the intentionally skipped Community format job is an ancestor.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build-python-x86.result == 'success' && ((github.event_name == 'pull_request' && github.base_ref == 'main' && needs.changes.outputs.wheel == 'true') || ((github.event_name != 'pull_request' || github.base_ref != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build-python-x86.result == 'success' && (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && needs.changes.outputs.wheel == 'true') || (((github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || (github.base_ref || github.event.pull_request.base.ref) != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'main' && '{"include":[{"python":"3.12","numpy":"2.*"}]}' || '{"include":[{"python":"3.10","numpy":"1.26.*"},{"python":"3.11","numpy":"2.*"},{"python":"3.12","numpy":"2.*","openmp":true},{"python":"3.13","numpy":"2.*"},{"python":"3.14","numpy":"2.*"}]}') }}
+      matrix: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && '{"include":[{"python":"3.12","numpy":"2.*"}]}' || '{"include":[{"python":"3.10","numpy":"1.26.*"},{"python":"3.11","numpy":"2.*"},{"python":"3.12","numpy":"2.*","openmp":true},{"python":"3.13","numpy":"2.*"},{"python":"3.14","numpy":"2.*"}]}') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -645,7 +855,7 @@ jobs:
     env:
       CORE: ${{ inputs.core }}
       CHANGES_RESULT: ${{ needs.changes.result }}
-      RUN_PYTHON: ${{ ((github.event_name == 'pull_request' && github.base_ref == 'main' && needs.changes.outputs.wheel == 'true') || ((github.event_name != 'pull_request' || github.base_ref != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
+      RUN_PYTHON: ${{ (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && needs.changes.outputs.wheel == 'true') || (((github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || (github.base_ref || github.event.pull_request.base.ref) != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
       BUILD_RESULT: ${{ needs.build-python-x86.result }}
       TEST_RESULT: ${{ needs.test-python-x86.result }}
     steps:

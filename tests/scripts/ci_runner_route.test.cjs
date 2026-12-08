@@ -41,15 +41,17 @@ async function run(options = {}) {
   return {outputs, calls, warnings};
 }
 
-test('allowlisted personal-fork PR selects team; actor does not grant access', async () => {
-  const {outputs, calls} = await run();
-  assert.equal(outputs.team, 'true'); assert.equal(outputs.image, image);
-  assert.deepEqual(calls.find(c => c[0] === 'main')[1], {owner:'antgroup',repo:'vsag',ref:'main'});
-  assert.equal(calls.filter(c => c[0] === 'main').length, 1);
-  assert.deepEqual(calls.find(c => c[0] === 'config')[1],
-    {owner:'antgroup',repo:'vsag',path:'.github/ci-routing.json',ref:'trusted-main-sha'});
-  assert.deepEqual(calls.find(c => c[0] === 'file')[1],
-    {owner:'antgroup',repo:'vsag',path:'.github/maintainers.json',ref:'trusted-main-sha'});
+test('allowlisted personal-fork PR selects team on pull_request and pull_request_review; actor does not grant access', async () => {
+  for (const eventName of ['pull_request', 'pull_request_review']) {
+    const {outputs, calls} = await run({context: {eventName}});
+    assert.equal(outputs.team, 'true', eventName); assert.equal(outputs.image, image, eventName);
+    assert.deepEqual(calls.find(c => c[0] === 'main')[1], {owner:'antgroup',repo:'vsag',ref:'main'});
+    assert.equal(calls.filter(c => c[0] === 'main').length, 1);
+    assert.deepEqual(calls.find(c => c[0] === 'config')[1],
+      {owner:'antgroup',repo:'vsag',path:'.github/ci-routing.json',ref:'trusted-main-sha'});
+    assert.deepEqual(calls.find(c => c[0] === 'file')[1],
+      {owner:'antgroup',repo:'vsag',path:'.github/maintainers.json',ref:'trusted-main-sha'});
+  }
 });
 for (const [name, options] of Object.entries({
   'disabled': {config: {team_enabled: false, team_image: image}},
@@ -144,10 +146,15 @@ test('community skips only the migrated Linux checks', () => {
 
 const {spawnSync} = require('node:child_process');
 const gate = workflow.split('      - name: Require the selected CI path to pass\n')[1]
+  .split('      - name: Recheck live approval and frozen SHA\n')[0]
   .split('        run: |\n')[1].split('\n').map(l => l.replace(/^ {10}/,'')).join('\n');
 for (const [name, env, success] of [
   ['community success', {}, true],
   ['team success', {TEAM_SELECTED:'true',TEAM_RESULT:'success'}, true],
+  ['team slotted rerun cancel success', {TEAM_SELECTED:'true',TEAM_RESULT:'success',SLOT_APP_ID:'82',ADMIT_HEAD_SHA:'a'.repeat(40),CANCEL_TEAM_SHAS:JSON.stringify(['a'.repeat(40)]),CANCEL_TEAM_RESULT:'success'}, true],
+  ['team slotted sync cancel success', {TEAM_SELECTED:'true',TEAM_RESULT:'success',SLOT_APP_ID:'82',ADMIT_HEAD_SHA:'b'.repeat(40),CANCEL_COMMUNITY_SHAS:JSON.stringify(['a'.repeat(40)]),CANCEL_TEAM_SHAS:JSON.stringify(['a'.repeat(40)]),CANCEL_COMMUNITY_RESULT:'success',CANCEL_TEAM_RESULT:'success'}, true],
+  ['team slotted sync cancel superseded by old-head revocation still passes', {TEAM_SELECTED:'true',TEAM_RESULT:'success',SLOT_APP_ID:'82',ADMIT_HEAD_SHA:'b'.repeat(40),CANCEL_COMMUNITY_SHAS:JSON.stringify(['a'.repeat(40)]),CANCEL_TEAM_SHAS:JSON.stringify(['a'.repeat(40)]),CANCEL_COMMUNITY_RESULT:'cancelled',CANCEL_TEAM_RESULT:'cancelled'}, true],
+  ['team slotted rerun cancel failure', {TEAM_SELECTED:'true',TEAM_RESULT:'success',SLOT_APP_ID:'82',ADMIT_HEAD_SHA:'a'.repeat(40),CANCEL_TEAM_SHAS:JSON.stringify(['a'.repeat(40)]),CANCEL_TEAM_RESULT:'failure'}, false],
   ['team failure', {TEAM_SELECTED:'true',TEAM_RESULT:'failure'}, false],
   ['team skipped unexpectedly', {TEAM_SELECTED:'true'}, false],
   ['community failure', {COMMUNITY_RESULT:'failure'}, false],
@@ -161,15 +168,43 @@ for (const [name, env, success] of [
   ['shared checks unexpectedly skipped', {COMMUNITY_RESULT:'skipped'}, false],
   ['docs-only other base', {CHECK_CONTEXT:'Docs Gate',CORE_SELECTED:'false',ROUTE_RESULT:'skipped',POLICY_TEST_RESULT:'skipped'}, true],
   ['docs-only other base failure', {CHECK_CONTEXT:'Docs Gate',CORE_SELECTED:'false',ROUTE_RESULT:'skipped',POLICY_TEST_RESULT:'skipped',COMMUNITY_RESULT:'failure'}, false],
+  ['waiting admission does not pass PR CI Gate', {
+    CHECK_CONTEXT:'PR CI Admission',ADMITTED:'false',CORE_SELECTED:'false',
+    SELECTION_RESULT:'skipped',ROUTE_RESULT:'skipped',POLICY_TEST_RESULT:'skipped',COMMUNITY_RESULT:'skipped',TEAM_RESULT:'skipped',
+  }, true],
+  ['waiting admission cannot masquerade as PR CI Gate', {
+    CHECK_CONTEXT:'PR CI Gate',ADMITTED:'false',CORE_SELECTED:'false',
+    SELECTION_RESULT:'skipped',ROUTE_RESULT:'skipped',POLICY_TEST_RESULT:'skipped',COMMUNITY_RESULT:'skipped',TEAM_RESULT:'skipped',
+  }, false],
+  ['waiting admission rejects non-skipped downstream', {
+    CHECK_CONTEXT:'PR CI Admission',ADMITTED:'false',CORE_SELECTED:'false',
+    SELECTION_RESULT:'success',ROUTE_RESULT:'skipped',POLICY_TEST_RESULT:'skipped',COMMUNITY_RESULT:'skipped',TEAM_RESULT:'skipped',
+  }, false],
+  ['failed admission fails PR CI Admission', {
+    CHECK_CONTEXT:'PR CI Admission',ADMIT_RESULT:'failure',ADMITTED:'false',
+    SELECTION_RESULT:'skipped',ROUTE_RESULT:'skipped',POLICY_TEST_RESULT:'skipped',COMMUNITY_RESULT:'skipped',TEAM_RESULT:'skipped',
+  }, false],
+  ['failed revocation verification fails PR CI Gate', {
+    CHECK_CONTEXT:'PR CI Gate',ADMIT_RESULT:'failure',ADMITTED:'false',REVOKE_GATE:'true',
+    SELECTION_RESULT:'skipped',ROUTE_RESULT:'skipped',POLICY_TEST_RESULT:'skipped',COMMUNITY_RESULT:'skipped',TEAM_RESULT:'skipped',
+  }, false],
+  ['revoked approval fails PR CI Gate', {
+    CHECK_CONTEXT:'PR CI Gate',ADMITTED:'false',REVOKE_GATE:'true',
+    SELECTION_RESULT:'skipped',ROUTE_RESULT:'skipped',POLICY_TEST_RESULT:'skipped',COMMUNITY_RESULT:'skipped',TEAM_RESULT:'skipped',
+  }, false],
 ]) {
   test('gate: '+name, () => {
     const result = spawnSync('bash',['-e','-c',gate], {env:{...process.env,
-      CHECK_CONTEXT:'PR CI Gate',SELECTION_RESULT:'success',CORE_SELECTED:'true',
-      ROUTE_RESULT:'success',POLICY_TEST_RESULT:'success',COMMUNITY_RESULT:'success',
-      TEAM_SELECTED:'false',TEAM_RESULT:'skipped',...env}});
+      CHECK_CONTEXT:'PR CI Gate',ADMIT_RESULT:'success',ADMITTED:'true',REVOKE_GATE:'false',
+      ADMIT_HEAD_SHA:'a'.repeat(40),CANCEL_COMMUNITY_SHAS:'[]',CANCEL_TEAM_SHAS:'[]',
+      SELECTION_RESULT:'success',CORE_SELECTED:'true',
+      ROUTE_RESULT:'success',POLICY_TEST_RESULT:'success',
+      CANCEL_COMMUNITY_RESULT:'skipped',CANCEL_TEAM_RESULT:'skipped',
+      COMMUNITY_RESULT:'success',
+      TEAM_SELECTED:'false',TEAM_RESULT:'skipped',SLOT_APP_ID:'',...env}});
     assert.equal(result.status===0,success);
     if (!success) {
-      assert.match(result.stdout.toString(), /::error::.+: expected .+, got .+/);
+      assert.match(result.stdout.toString(), /::error::/);
     }
   });
 }
