@@ -1,0 +1,87 @@
+{
+  "report_version": 1,
+  "index": {
+    "index_name": "hgraph",
+    "dim": 128,
+    "data_type": "float32",
+    "metric_type": "l2",
+    "num_elements": 1000,
+    "vsag_version": "0.15.0"
+  },
+  "analysis_meta": {
+    "schema_version": 1,
+    "index_type": "hgraph",
+    "analysis_type": "search",
+    "status": "partial",
+    "consistency": "weak_snapshot",
+    "sample_count": 100,
+    "topk": 10,
+    "skipped": {
+      "groundtruth": "groundtruth not provided",
+      "recall_query": "groundtruth not provided"
+    }
+  },
+  "reference": {
+    "type": "none",
+    "source": "unknown",
+    "note": "groundtruth not provided"
+  },
+  "findings": [
+    {
+      "code": "skipped-analysis:groundtruth",
+      "severity": "info",
+      "title": "Analysis step skipped: groundtruth",
+      "detail": "not evaluated: groundtruth not provided",
+      "recommendation": "Re-run the analysis with the inputs required by groundtruth to evaluate it.",
+      "evidence": {
+        "key": "groundtruth",
+        "reason": "groundtruth not provided"
+      }
+    },
+    {
+      "code": "skipped-analysis:recall_query",
+      "severity": "info",
+      "title": "Analysis step skipped: recall_query",
+      "detail": "not evaluated: groundtruth not provided",
+      "recommendation": "Re-run the analysis with the inputs required by recall_query to evaluate it.",
+      "evidence": {
+        "key": "recall_query",
+        "reason": "groundtruth not provided"
+      }
+    }
+  ],
+  "stats": {
+    "total_count": 1000,
+    "deleted_count": 0,
+    "connect_components": 1,
+    "maximal_component_size": 1000,
+    "average_degree": 20.0,
+    "duplicate_ratio": 0.0,
+    "recall_base": 0.96,
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "hgraph",
+      "analysis_type": "stats",
+      "status": "partial",
+      "consistency": "weak_snapshot",
+      "skipped": {
+        "groundtruth": "groundtruth not provided"
+      }
+    }
+  },
+  "analysis": {
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "hgraph",
+      "analysis_type": "search",
+      "status": "partial",
+      "consistency": "weak_snapshot",
+      "sample_count": 100,
+      "topk": 10,
+      "skipped": {
+        "recall_query": "groundtruth not provided",
+        "groundtruth": "groundtruth not provided"
+      }
+    }
+  }
+}
