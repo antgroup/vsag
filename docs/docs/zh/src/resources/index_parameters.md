@@ -82,11 +82,12 @@ HGraph float32 L2/IP/cosine 的 `base_quantization_type` 和 `precise_quantizati
 | `pipnn_max_leaf_size` | `1024` | 分区叶子的最大点数，范围 `[2, 2147483647]` |
 | `pipnn_min_leaf_size` | `64` | 合并过小叶子时的目标规模，必须为正数且不超过 `pipnn_max_leaf_size` |
 | `pipnn_leader_sample_rate` | `0.005` | leader 采样比率，范围 `(0, 1]`；每个分区使用 `2` 到 `1000` 个 leader，且不超过分区点数 |
-| `pipnn_fanout` | `[10, 2]` | 连续分区层级的正数最近 leader fanout；更深层使用 `1` |
+| `pipnn_cng_reverse` | `false` | 在 L2 批量构图时启用平方 L2 Alpha-CNG 剪枝和反向插边。不能与 `pipnn_adaptive_pruning` 或 `pipnn_incremental_add` 同时启用。显式指定的分区扇出和构图精度会覆盖下表中的默认值。 |
+| `pipnn_fanout` | `[10, 2]`，启用 `pipnn_cng_reverse` 时为 `[10, 3]` | 每层加入的最近 leader 分区数。每个值都必须为正数，未列出的更深层使用 `1`。 |
 | `pipnn_leaf_neighbor_count` | `5` | 每个点在每个叶子中贡献的最近候选数，必须为正数；过小叶子至少使用 `4` |
 | `pipnn_hash_plane_count` | `12` | 方向 hash 位数，范围 `[1, 15]`，且 `max_degree <= 2^pipnn_hash_plane_count` |
 | `pipnn_reservoir_size` | `64` | 最终剪枝前每个点的候选容量，必须为正数；实际容量为 `max(value, max_degree)` 且不能超过 `65535` |
-| `pipnn_build_quantization_type` | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与 SIMD 加速，要求 `dim <= 65535`，仅影响初始 `Build`） |
+| `pipnn_build_quantization_type` | `"fp32"`，启用 `pipnn_cng_reverse` 时为 `"sq8_local"` | CPU 首次 `Build` 时的构图精度。`"fp32"` 为无损精度，`"sq8_local"` 使用逐向量非对称 8 位量化和 SIMD 加速，要求 `dim <= 65535`。 |
 
 现有的 `alpha` 字段控制 PiPNN 的最终 robust pruning。`ef_construction` 只调节 NSW，
 对 PiPNN 不生效。

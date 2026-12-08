@@ -4290,3 +4290,38 @@ TEST_CASE("Pyramid adaptive PiPNN isolates named hierarchy paths",
     REQUIRE(fixture.search_ids(loaded.value(), "site", "www/news") == news);
     REQUIRE(fixture.search_ids(loaded.value(), "cat", "tech") == tech);
 }
+
+TEST_CASE("Pyramid PiPNN Alpha-CNG requires a matching policy on reload",
+          "[ft][pyramid][pipnn][pyramid_pipnn_cng_reverse]") {
+    MultiHierarchyFixture fixture;
+    auto config = vsag::JsonType::Parse(fixture.build_param("pipnn"));
+    auto params = config["index_param"];
+    // Keep both conditional defaults fixed so only the policy differs on reload.
+    params["pipnn_fanout"].SetJson(vsag::JsonType::Parse("[10, 3]"));
+    params["pipnn_build_quantization_type"].SetString("sq8_local");
+    params["pipnn_cng_reverse"].SetBool(true);
+    auto created = vsag::Factory::CreateIndex("pyramid", config.Dump());
+    REQUIRE(created.has_value());
+    auto index = created.value();
+    REQUIRE(index->Build(fixture.make_base()).has_value());
+
+    std::stringstream stream;
+    REQUIRE(index->SerializeStreaming(stream).has_value());
+    auto loaded = vsag::Index::Load(stream, "{}");
+    REQUIRE(loaded.has_value());
+    REQUIRE(fixture.search_ids(loaded.value(), "site", "www/news") == std::set<int64_t>{100, 102});
+    REQUIRE(fixture.search_ids(loaded.value(), "cat", "tech") == std::set<int64_t>{100, 101});
+
+    auto bytes = index->Serialize();
+    REQUIRE(bytes.has_value());
+    auto matching = vsag::Factory::CreateIndex("pyramid", config.Dump());
+    REQUIRE(matching.has_value());
+    REQUIRE(matching.value()->Deserialize(bytes.value()).has_value());
+
+    params["pipnn_cng_reverse"].SetBool(false);
+    auto mismatched = vsag::Factory::CreateIndex("pyramid", config.Dump());
+    REQUIRE(mismatched.has_value());
+    auto result = mismatched.value()->Deserialize(bytes.value());
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+}

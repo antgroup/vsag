@@ -88,11 +88,12 @@ When `graph_type` is `pipnn`, HGraph and Pyramid also accept the following build
 | `pipnn_max_leaf_size` | `1024` | Maximum partition leaf size, in `[2, 2147483647]`. |
 | `pipnn_min_leaf_size` | `64` | Target for merging undersized leaves; must be positive and no larger than `pipnn_max_leaf_size`. |
 | `pipnn_leader_sample_rate` | `0.005` | Fraction sampled as leaders, in `(0, 1]`; each partition uses `2` to `1000`, bounded by its point count. |
-| `pipnn_fanout` | `[10, 2]` | Positive nearest-leader fanout at successive partition levels; deeper levels use `1`. |
+| `pipnn_cng_reverse` | `false` | Enable squared-L2 Alpha-CNG pruning and reverse insertion for L2 batch builds. Incompatible with `pipnn_adaptive_pruning` and `pipnn_incremental_add`. Explicit fanout and build precision settings override the defaults below. |
+| `pipnn_fanout` | `[10, 2]` by default, `[10, 3]` when `pipnn_cng_reverse` is enabled | Number of nearest leader partitions to join at each level. Each value must be positive. Deeper levels use `1`. |
 | `pipnn_leaf_neighbor_count` | `5` | Positive nearest-candidate count per point and leaf; undersized leaves use at least `4`. |
 | `pipnn_hash_plane_count` | `12` | Direction-hash bits in `[1, 15]`; `max_degree <= 2^pipnn_hash_plane_count`. |
 | `pipnn_reservoir_size` | `64` | Positive per-point candidate capacity before final pruning; effective capacity is `max(value, max_degree)` and must not exceed `65535`. |
-| `pipnn_build_quantization_type` | `"fp32"` | Internal precision for CPU PiPNN batch graph construction: `"fp32"` (default, lossless) or `"sq8_local"` (opt-in per-vector asymmetric 8-bit quantization with SIMD kernels; requires `dim <= 65535`, initial `Build` only). |
+| `pipnn_build_quantization_type` | `"fp32"` by default, `"sq8_local"` when `pipnn_cng_reverse` is enabled | CPU precision for the initial `Build`. `"fp32"` is lossless. `"sq8_local"` uses per-vector asymmetric 8-bit quantization with SIMD kernels and requires `dim <= 65535`. |
 
 The existing `alpha` field controls PiPNN's final robust pruning. `ef_construction` only tunes NSW
 and has no effect on PiPNN.
