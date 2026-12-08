@@ -278,6 +278,125 @@ In addition to the static section, prints a `Search Analyze: { ... }` JSON block
 When a serialized index only embeds `index_param`, `analyze_index` can still reload it without
 `--build_parameter`; missing metadata fields are filled with analyzer defaults where possible.
 
+## Diagnosis Report (`pyvsag.analyze`)
+
+The analyzers above return raw JSON. `pyvsag.analyze` turns that JSON into a self-contained,
+reviewable diagnosis report: a normalised `_analysis` summary, the raw inputs, and the findings
+produced by a fixed registry of health rules. The registry is versioned by
+`RULES_VERSION` (importable from `pyvsag.analyze`) — currently `RULES_VERSION = 1` — which is
+bumped whenever a rule is added, removed, re-scoped to other index types or given a different
+default threshold.
+
+### Building and rendering a report
+
+```python
+from pyvsag.analyze import build_report, render_report
+
+stats = open("stats.json").read()             # Index::GetStats() JSON (string or dict)
+analysis = open("analysis.json").read()       # optional: Index::AnalyzeIndexBySearch() JSON
+report = build_report(
+    stats=stats,
+    analysis=analysis,                        # optional
+    index={"index_name": "hgraph", "dim": 128},  # optional descriptive metadata
+    missed_recall=None,                       # optional missed-recall block
+    thresholds=None,                          # optional rule thresholds, see below
+)
+
+print(render_report(report, "text"))          # text | markdown | html | json
+```
+
+- `stats` and `analysis` are the dictionaries (or JSON strings) returned by `Index::GetStats()` and
+  `Index::AnalyzeIndexBySearch`. The `_analysis` block embedded in the stats dictionary is used
+  first and the analysis block overlays it, so `build_report(stats=stats)` on its own still selects
+  the index-specific rules.
+- `index` adds summary rows (index name, dimension, data type, metric, element count, VSAG version)
+  and is the last-resort source of the index type when no `_analysis.index_type` exists.
+- `missed_recall` is an optional block describing missed neighbours; its `reference.type` drives
+  the `approximate-reference` rule.
+- `render_report(report, fmt)` accepts four format names:
+
+| Format | Description |
+| --- | --- |
+| `text` | Plain ASCII report for terminals and logs; lines are wrapped to at most 96 columns. |
+| `markdown` | Markdown tables, suitable for pull-request comments and wiki pages. |
+| `html` | Single self-contained HTML document with inline CSS and no external assets. |
+| `json` | The `Report.to_dict()` structure, JSON encoded. |
+
+Rendering is deterministic — it never reads the clock, never uses random ordering and never emits
+absolute paths — so two reports of the same input render byte-identically. Besides
+`render_report`, the module exposes `Report.to_dict()` / `Report.from_dict()` (a JSON round-trip),
+`report.findings`, `report.sorted_findings()` (severity first, then code) and
+`report.summary_counts()`.
+
+### Rules
+
+Every check lives in the rule registry (`pyvsag.analyze.rules.RULES`). Rules are defensive: a
+missing, non-numeric or non-finite metric simply means the rule does not fire.
+
+| Code | Applies to | What it checks | Stat keys read | Default threshold(s) | Severity | Recommendation summary |
+| --- | --- | --- | --- | --- | --- | --- |
+| `empty-index` | all | The index holds no measurable element, so no metric can be evaluated | `total_count` (the presence of any known metric key as a fallback signal) | — | info | Build the index before diagnosing it. |
+| `hgraph-components` | `hgraph` | The proximity graph is split into several components, or the largest component does not cover the reachable slots | `connect_components`, `maximal_component_size`, `total_count`, `deleted_count`, `duplicate_ratio` | `min_max_component_ratio` = 0.99 | warning | Rebuild the index, or raise `max_degree` so the graph stays connected. |
+| `isolated-nodes` | `hgraph` | Too many nodes have out-degree 0 | `out_degree_distribution`, `total_count` | `isolated_degree_ratio_warning` = 0.05 | warning | Rebuild; check the graph degree and the insertion order. |
+| `low-average-degree` | `hgraph` | The average node degree is too low | `average_degree` | `average_degree_warning` = 4.0 | warning | Raise `max_degree` (or `base_degree`) and rebuild. |
+| `low-recall-base` | all | Recall measured on the base data is low (once per hierarchy for a multi-hierarchy Pyramid) | `recall_base` | `low_recall_warning` = 0.90, `low_recall_critical` = 0.70 | critical below 0.70, warning up to 0.90 | Raise `ef_search` or the graph degree, and check the quantization parameters. |
+| `low-recall-query` | all | Recall measured on the query sample is low | `recall_query` (stats or analysis) | `low_recall_warning` = 0.90 | warning | Raise `ef_search`, or analyze more queries. |
+| `quantization-bias` | all | Quantized distances drift away from the exact distances | `quantization_bias_ratio` / `quantization_error`, `quantization_bias_ratio_query` / `quantization_error_query` | `quantization_bias_warning` = 0.10 | warning | Enable reorder, or use a finer quantizer such as `sq8`/`fp32`. |
+| `quantization-inversion` | all | Quantization inverts the ranking of neighbour pairs | `quantization_inversion_count_rate` / `quantization_inversion_ratio`, and their `_query` variants | `quantization_inversion_warning` = 0.05 | warning | Enable reorder, or use a finer quantizer. |
+| `deleted-ratio` | all | Too many deleted slots remain in the index | `deleted_count`, `total_count` | `deleted_ratio_warning` = 0.20 | warning | Rebuild the index or run a compaction. |
+| `duplicate-ratio` | `hgraph`, `pyramid` | Many duplicate vectors (once per hierarchy for a multi-hierarchy Pyramid) | `duplicate_ratio` | `duplicate_ratio_info` = 0.10 | info | Deduplicate the base data if the duplicates are not intentional. |
+| `pyramid-low-recall-nodes` | `pyramid` | Pyramid sub-index nodes contribute little recall | `low_recall_nodes` (map from node path to `recall`/`size`, or a list of ids) | `pyramid_low_recall_nodes_warning` = 1 (fires from one node on) | warning | Inspect the reported paths, raise `no_build_levels` or the build sample size, then rebuild. |
+| `sindi-doc-prune` | `sindi`, `sindi_v2` | Document pruning or quantization loses recall | `doc_prune_recall`, `quantization_recall` | `low_recall_warning` = 0.90 | warning | Raise `doc_prune_ratio` or use a finer quantization, then rebuild. |
+| `skipped-analysis:<key>` | all | One finding per entry of `_analysis.skipped` | `_analysis.skipped` | — | info | Re-run the analysis with the inputs that `<key>` requires. |
+| `approximate-reference` | all | Recall was measured against approximate instead of exact reference results | `missed_recall.reference.type` | — | info | Provide brute-force ground truth. |
+
+Notes:
+
+- `low-recall-base` is declared `critical`; it is reported as `warning` inside the band
+  `low_recall_critical <= recall_base < low_recall_warning`.
+- `all` means every index type that reports the key; rules whose keys are not emitted by an index
+  stay silent for it.
+- For a Pyramid index with several hierarchies, `low-recall-base`, `duplicate-ratio` and
+  `pyramid-low-recall-nodes` are evaluated once per hierarchy, the finding code is suffixed with
+  the hierarchy name (`low-recall-base:text`) and the name also appears in the evidence. A
+  single-hierarchy Pyramid keeps the unsuffixed codes.
+- Steps that an analyzer puts into `_analysis.skipped` are surfaced as *not evaluated*: they are
+  listed in the **Not evaluated** section of the text, Markdown and HTML renderers (all renderer
+  headings are English), and each one also produces an `info` finding
+  `skipped-analysis:<key>`. The report never guesses a metric the analyzer explicitly skipped.
+
+### Thresholds
+
+`build_report(thresholds=...)` accepts either a mapping of threshold names to values or an already
+built `Thresholds` instance; a mapping may override only some names.
+
+| Threshold | Default | Consumed by |
+| --- | --- | --- |
+| `low_recall_warning` | 0.90 | `low-recall-base`, `low-recall-query`, `sindi-doc-prune` |
+| `low_recall_critical` | 0.70 | `low-recall-base` (severity switch) |
+| `quantization_bias_warning` | 0.10 | `quantization-bias` |
+| `quantization_inversion_warning` | 0.05 | `quantization-inversion` |
+| `deleted_ratio_warning` | 0.20 | `deleted-ratio` |
+| `duplicate_ratio_info` | 0.10 | `duplicate-ratio` |
+| `average_degree_warning` | 4.0 | `low-average-degree` |
+| `isolated_degree_ratio_warning` | 0.05 | `isolated-nodes` |
+| `min_max_component_ratio` | 0.99 | `hgraph-components` |
+| `pyramid_low_recall_nodes_warning` | 1 | `pyramid-low-recall-nodes` |
+
+```python
+from pyvsag.analyze import Thresholds, build_report, render_report
+
+report = build_report(stats=stats, thresholds={"low_recall_warning": 0.95})
+# equivalent, with every other threshold left at its default:
+report = build_report(stats=stats, thresholds=Thresholds(low_recall_warning=0.95))
+
+print(render_report(report, "json"))
+```
+
+An unknown threshold name raises `ValueError` listing the valid names, and a non-numeric or
+non-finite value raises `TypeError` / `ValueError`, so a typo cannot silently fall back to a
+default.
+
 ## Typical Use Cases
 
 - **Recall regression triage**: confirm whether a drop is caused by quantization
@@ -296,4 +415,5 @@ When a serialized index only embeds `index_param`, `analyze_index` can still rel
 - API: `Index::AnalyzeIndexBySearch` in `include/vsag/index.h`
 - Implementations: `src/analyzer/{analyzer,hgraph_analyzer,pyramid_analyzer}.h`
 - Tool source: `tools/analyze_index/`
+- Python report helpers: `python/pyvsag/analyze/` (`report.py`, `rules.py`, `render.py`)
 - Local tool entry point: `tools/analyze_index/README.md`

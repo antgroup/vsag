@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VSAG index diagnosis report</title>
+<style>
+body { margin: 0; padding: 24px; background: #f6f7f9; color: #1f2328;
+       font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+       font-size: 14px; line-height: 1.5; }
+main { max-width: 960px; margin: 0 auto; background: #ffffff; padding: 24px 32px;
+       border: 1px solid #d0d7de; border-radius: 6px; }
+h1 { font-size: 22px; margin: 0 0 16px 0; }
+h2 { font-size: 17px; margin: 24px 0 8px 0; border-bottom: 1px solid #d0d7de;
+     padding-bottom: 4px; }
+table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+th, td { text-align: left; vertical-align: top; padding: 6px 8px;
+         border: 1px solid #d0d7de; }
+th { background: #f6f8fa; font-weight: 600; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+       font-size: 12px; }
+.finding { border-left: 4px solid #d0d7de; padding: 8px 12px; margin: 8px 0; }
+.finding p { margin: 4px 0; }
+.severity { font-weight: 700; margin-right: 8px; }
+.severity-critical { border-left-color: #cf222e; }
+.severity-warning { border-left-color: #bf8700; }
+.severity-info { border-left-color: #0969da; }
+.severity-critical .severity { color: #cf222e; }
+.severity-warning .severity { color: #bf8700; }
+.severity-info .severity { color: #0969da; }
+.muted { color: #57606a; }
+pre { background: #f6f8fa; border: 1px solid #d0d7de; padding: 12px;
+      overflow-x: auto; font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+<h1>VSAG index diagnosis report</h1>
+<section>
+<h2>Index and summary</h2>
+<table>
+<thead><tr><th>Field</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>index type</td><td>hgraph</td></tr>
+<tr><td>analysis type</td><td>search</td></tr>
+<tr><td>status</td><td>complete</td></tr>
+<tr><td>consistency</td><td>weak_snapshot</td></tr>
+<tr><td>reference</td><td>exact (groundtruth)</td></tr>
+<tr><td>report version</td><td>1</td></tr>
+<tr><td>index name</td><td>hgraph</td></tr>
+<tr><td>dim</td><td>128</td></tr>
+<tr><td>data type</td><td>float32</td></tr>
+<tr><td>metric type</td><td>l2</td></tr>
+<tr><td>num elements</td><td>1000</td></tr>
+<tr><td>vsag version</td><td>0.15.0</td></tr>
+<tr><td>sample count</td><td>100</td></tr>
+<tr><td>topk</td><td>10</td></tr>
+<tr><td>findings</td><td>1 critical, 5 warning, 1 info</td></tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2>Findings</h2>
+<div class="finding severity-critical">
+<h3><span class="severity">CRITICAL</span><code>low-recall-base</code> Recall on the base data is low</h3>
+<p><strong>Detail:</strong> recall_base=0.55 is below the 0.90 threshold (critical threshold 0.70).</p>
+<p><strong>Recommendation:</strong> Raise ef_search or the graph degree, and check the quantization parameters of the index.</p>
+<p class="muted"><strong>Evidence:</strong> critical_threshold=0.7, recall_base=0.55, warning_threshold=0.9</p>
+</div>
+<div class="finding severity-warning">
+<h3><span class="severity">WARNING</span><code>deleted-ratio</code> Many deleted elements remain in the index</h3>
+<p><strong>Detail:</strong> deleted_count=400 is 40.0% of total_count=1000, above the 20% threshold.</p>
+<p><strong>Recommendation:</strong> Rebuild the index or run a compaction so that deleted elements no longer degrade the search.</p>
+<p class="muted"><strong>Evidence:</strong> deleted_count=400, deleted_ratio=0.4, total_count=1000</p>
+</div>
+<div class="finding severity-warning">
+<h3><span class="severity">WARNING</span><code>hgraph-components</code> Proximity graph is fragmented</h3>
+<p><strong>Detail:</strong> the proximity graph is fragmented (connect_components=3); a healthy graph is a single connected component covering at least 99% of the index.</p>
+<p><strong>Recommendation:</strong> Rebuild the index, or raise the graph degree (max_degree) so that the graph stays connected.</p>
+<p class="muted"><strong>Evidence:</strong> connect_components=3, denominator=500, maximal_component_size=500, total_count=1000</p>
+</div>
+<div class="finding severity-warning">
+<h3><span class="severity">WARNING</span><code>low-average-degree</code> Average node degree is low</h3>
+<p><strong>Detail:</strong> average_degree=1.5 is below 4.00; a sparse graph limits recall and hurts connectivity.</p>
+<p><strong>Recommendation:</strong> Raise max_degree (or base_degree in the build parameters) and rebuild the index.</p>
+<p class="muted"><strong>Evidence:</strong> average_degree=1.5, threshold=4</p>
+</div>
+<div class="finding severity-warning">
+<h3><span class="severity">WARNING</span><code>low-recall-query</code> Recall on the query sample is low</h3>
+<p><strong>Detail:</strong> recall_query=0.55 is below the 0.90 threshold.</p>
+<p><strong>Recommendation:</strong> Raise ef_search, or increase the number of analyzed queries to confirm the result.</p>
+<p class="muted"><strong>Evidence:</strong> recall_query=0.55, threshold=0.9</p>
+</div>
+<div class="finding severity-warning">
+<h3><span class="severity">WARNING</span><code>quantization-bias</code> Quantization bias is high</h3>
+<p><strong>Detail:</strong> quantization_bias_ratio=0.3, quantization_bias_ratio_query=0.31; the threshold is 0.10.</p>
+<p><strong>Recommendation:</strong> Enable reorder (reorder=true) or switch to a finer quantizer such as sq8/fp32 to reduce the quantization bias.</p>
+<p class="muted"><strong>Evidence:</strong> measurements={&quot;quantization_bias_ratio&quot;: 0.3, &quot;quantization_bias_ratio_qu, threshold=0.1</p>
+</div>
+<div class="finding severity-info">
+<h3><span class="severity">INFO</span><code>duplicate-ratio</code> Many duplicate vectors in the index</h3>
+<p><strong>Detail:</strong> duplicate_ratio=0.2 is above the 0.10 informational threshold.</p>
+<p><strong>Recommendation:</strong> Deduplicate the base data if the duplicates are not intentional; they waste memory and build time.</p>
+<p class="muted"><strong>Evidence:</strong> duplicate_ratio=0.2, threshold=0.1</p>
+</div>
+</section>
+<section>
+<h2>Metrics</h2>
+<table>
+<thead><tr><th>Metric</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>total_count</td><td>1000</td></tr>
+<tr><td>deleted_count</td><td>400</td></tr>
+<tr><td>connect_components</td><td>3</td></tr>
+<tr><td>maximal_component_size</td><td>500</td></tr>
+<tr><td>average_degree</td><td>1.5</td></tr>
+<tr><td>duplicate_ratio</td><td>0.2</td></tr>
+<tr><td>proximity_recall_neighbor</td><td>0.4</td></tr>
+<tr><td>recall_base</td><td>0.55</td></tr>
+<tr><td>recall_query (analysis)</td><td>0.55</td></tr>
+<tr><td>time_cost_query</td><td>1.8</td></tr>
+<tr><td>avg_distance_base</td><td>2.31</td></tr>
+<tr><td>avg_distance_query (analysis)</td><td>2.44</td></tr>
+<tr><td>result_count (analysis)</td><td>10</td></tr>
+<tr><td>quantization_bias_ratio</td><td>0.3</td></tr>
+<tr><td>quantization_inversion_count_rate</td><td>0.01</td></tr>
+<tr><td>quantization_bias_ratio_query (analysis)</td><td>0.31</td></tr>
+<tr><td>quantization_inversion_count_rate_query (analysis)</td><td>0.01</td></tr>
+<tr><td>in_degree_distribution</td><td>4 entries</td></tr>
+<tr><td>out_degree_distribution</td><td>4 entries</td></tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2>Missed recall</h2>
+<table>
+<thead><tr><th>Item</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>reference type</td><td>exact (groundtruth)</td></tr>
+<tr><td>samples</td><td>1 queries</td></tr>
+<tr><td>cause graph</td><td>12</td></tr>
+<tr><td>cause quantization</td><td>5</td></tr>
+</tbody>
+</table>
+</section>
+</main>
+</body>
+</html>
