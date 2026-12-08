@@ -53,7 +53,8 @@ public:
         for (;;) {
             selected_.clear();
             for (uint32_t i = 0; i < count && selected_.size() < limit; ++i) {
-                const auto& [source_distance, candidate] = pool[i];
+                const float source_distance = pool[i].first;
+                const uint32_t candidate = pool[i].second;
                 const float skip_below =
                     (alpha - 1) * source_distance / alpha + ((alpha + 1) / alpha) * tau;
                 const bool occluded =
