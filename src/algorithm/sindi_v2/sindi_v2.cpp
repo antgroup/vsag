@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "analyzer/analyzer.h"
+#include "datacell/extra_info_datacell_parameter.h"
 #include "datacell/sparse_dmq_datacell.h"
 #include "datacell/sparse_vector_datacell_parameter.h"
 #include "impl/filter/filter_callback_limiter.h"
@@ -359,7 +360,31 @@ SINDIV2::CheckAndMappingExternalParam(const JsonType& external_param,
     }
     auto ptr = std::make_shared<SINDIV2Parameter>();
     ptr->FromJson(external_param);
+    ApplyDefaultExtraInfoParam(ptr, common_param);
     return ptr;
+}
+
+void
+SINDIV2::ApplyDefaultExtraInfoParam(const SINDIV2ParameterPtr& param,
+                                    const IndexCommonParam& common_param) {
+    // The sparse parameters carry no extra-info block; give the index the same in-memory
+    // default HGraph uses so the extra-info records have somewhere to live.
+    if (common_param.extra_info_size_ > 0 and param->extra_info_param == nullptr) {
+        param->extra_info_param = std::make_shared<ExtraInfoDataCellParameter>();
+        param->extra_info_param->io_parameter =
+            IOParameter::CreateDefault(IO_TYPE_VALUE_BLOCK_MEMORY_IO);
+    }
+}
+
+void
+SINDIV2::check_extra_infos(const DatasetPtr& base) const {
+    // Each record is copied with the index's width, so a missing or narrower buffer would be read
+    // past its end.
+    if (this->extra_infos_ != nullptr) {
+        CHECK_ARGUMENT(base->GetExtraInfos() != nullptr, "extra_infos is nullptr");
+        CHECK_ARGUMENT(base->GetExtraInfoSize() == static_cast<int64_t>(this->extra_info_size_),
+                       "extra_infos size mismatch");
+    }
 }
 
 SINDIV2::SINDIV2(const SINDIV2ParameterPtr& param, const IndexCommonParam& common_param)
@@ -583,6 +608,7 @@ SINDIV2::Add(const DatasetPtr& base) {
 
     auto data_num = base->GetNumElements();
     CHECK_ARGUMENT(data_num > 0, "data_num is zero when add vectors");
+    this->check_extra_infos(base);
     const auto current_element_count = cur_element_count_;
     auto metadata_build = metadata_filter_.PrepareBuild(base, current_element_count, window_size_);
     const auto first_inner_id = static_cast<uint32_t>(current_element_count);
@@ -659,7 +685,7 @@ SINDIV2::Add(const DatasetPtr& base) {
 
         label_table_->Insert(cur_element_count_, ids[i]);
 
-        if (extra_info_size > 0) {
+        if (extra_infos_ != nullptr) {
             extra_infos_->InsertExtraInfo(extra_info + i * extra_info_size, cur_element_count_);
         }
 
@@ -718,6 +744,7 @@ SINDIV2::build_immutable(const DatasetPtr& base) {
         "SINDIV2 reader_io is not writable and cannot be used for rerank builds");
     const auto data_num = base->GetNumElements();
     CHECK_ARGUMENT(data_num > 0, "data_num is zero when build immutable SINDIV2");
+    this->check_extra_infos(base);
     const auto* sparse_vectors = base->GetSparseVectors();
     const auto* ids = base->GetIds();
     const auto* extra_info = base->GetExtraInfos();
@@ -796,7 +823,7 @@ SINDIV2::build_immutable(const DatasetPtr& base) {
         }
 
         label_table_->Insert(cur_element_count_, ids[i]);
-        if (extra_info_size > 0) {
+        if (extra_infos_ != nullptr) {
             extra_infos_->InsertExtraInfo(extra_info + i * extra_info_size, cur_element_count_);
         }
         if (use_reorder_ && rerank_type_ == SPARSE_RERANK_TYPE_DMQ8) {
@@ -2162,6 +2189,10 @@ SINDIV2::Serialize(StreamWriter& writer) const {
     JsonType jsonify_basic_info;
     auto metadata = std::make_shared<Metadata>();
     jsonify_basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
+    jsonify_basic_info[EXTRA_INFO_SIZE].SetInt(static_cast<int64_t>(extra_info_size_));
+    // Sparse indexes also take float16/bfloat16 values, which change how inputs are read.
+    jsonify_basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
+    jsonify_basic_info[DIM].SetInt(static_cast<int64_t>(dim_));
     jsonify_basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].SetInt(SINDI_V2_TERM_LAYOUT_VERSION);
     jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].SetString(SINDI_V2_TERM_LAYOUT_KIND);
     if (metadata_filter_.HasHostMetadata()) {
@@ -2426,6 +2457,10 @@ SINDIV2::EstimateMemory(uint64_t num_elements) const {
             }
         }
     }
+    if (extra_infos_ != nullptr) {
+        // The default extra-info block keeps every record in block memory.
+        mem += block_memory_ceil(static_cast<uint64_t>(extra_info_size_) * num_elements);
+    }
     mem += sizeof(QuantizationParams);
     return mem;
 }
@@ -2618,6 +2653,9 @@ SINDIV2::InitFeatures() {
         IndexFeature::SUPPORT_METRIC_TYPE_INNER_PRODUCT,
     });
     this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID);
+    if (this->extra_infos_ != nullptr) {
+        this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID);
+    }
     if (not immutable_enabled_ && rerank_type_ != SPARSE_RERANK_TYPE_DMQ8 &&
         param_->term_io_parameter->GetTypeName() == IO_TYPE_VALUE_MEMORY_IO) {
         this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_ADD_AFTER_BUILD);

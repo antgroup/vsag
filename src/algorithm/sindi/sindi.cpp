@@ -222,6 +222,10 @@ SINDI::CheckAndMappingExternalParam(const JsonType& external_param,
         CHECK_ARGUMENT(supported_keys.find(key) != supported_keys.end(),
                        fmt::format("invalid config param: {}", key));
     }
+    // SINDI does not serialize extra-info records, so accepting them would silently drop them on
+    // the next save.
+    CHECK_ARGUMENT(common_param.extra_info_size_ == 0,
+                   "sindi does not support extra_info_size > 0; use sindi_v2 instead");
     auto ptr = std::make_shared<SINDIParameter>();
     ptr->FromJson(external_param);
     return ptr;
@@ -1520,6 +1524,10 @@ SINDI::Serialize(StreamWriter& writer) const {
 
     JsonType jsonify_basic_info;
     jsonify_basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
+    jsonify_basic_info[EXTRA_INFO_SIZE].SetInt(static_cast<int64_t>(extra_info_size_));
+    // Sparse indexes also take float16/bfloat16 values, which change how inputs are read.
+    jsonify_basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
+    jsonify_basic_info[DIM].SetInt(static_cast<int64_t>(dim_));
     jsonify_basic_info[SINDI_POSTING_LIST_FORMAT_VERSION_KEY].SetInt(
         SINDI_SORTED_POSTING_LIST_FORMAT_VERSION);
     if (use_reorder_ && rerank_type_ == SPARSE_RERANK_TYPE_DMQ8) {

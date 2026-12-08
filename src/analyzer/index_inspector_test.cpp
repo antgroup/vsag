@@ -1,0 +1,1341 @@
+// Copyright 2024-present the vsag project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "index_inspector.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "storage/serialization.h"
+#include "unittest.h"
+#include "vsag/constants.h"
+#include "vsag/dataset.h"
+#include "vsag/factory.h"
+#include "vsag/index.h"
+
+namespace {
+
+/// RAII helper owning one temporary file that is removed when the test scope ends.
+class TempIndexFile {
+public:
+    explicit TempIndexFile(const std::string& tag) {
+        static std::atomic<uint64_t> counter{0};
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("vsag_index_inspector_" + tag + "_" + std::to_string(stamp) + "_" +
+                           std::to_string(counter.fetch_add(1)));
+        path_ = path.string();
+    }
+
+    ~TempIndexFile() {
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+    }
+
+    TempIndexFile(const TempIndexFile&) = delete;
+    TempIndexFile&
+    operator=(const TempIndexFile&) = delete;
+
+    [[nodiscard]] const std::string&
+    Path() const {
+        return path_;
+    }
+
+private:
+    std::string path_;
+};
+
+struct DenseData {
+    DenseData(uint64_t count, int64_t dim) : count_(count), dim_(dim) {
+        const auto total = static_cast<uint64_t>(count * static_cast<uint64_t>(dim));
+        vectors_.resize(total);
+        for (uint64_t i = 0; i < total; ++i) {
+            vectors_[i] = static_cast<float>((i * 37) % 101) / 101.0F;
+        }
+        labels_.resize(count);
+        for (uint64_t i = 0; i < count; ++i) {
+            labels_[i] = static_cast<int64_t>(i);
+        }
+    }
+
+    [[nodiscard]] vsag::DatasetPtr
+    ToDataset() const {
+        return vsag::Dataset::Make()
+            ->NumElements(static_cast<int64_t>(count_))
+            ->Dim(dim_)
+            ->Float32Vectors(vectors_.data())
+            ->Ids(labels_.data())
+            ->Owner(false);
+    }
+
+    uint64_t count_;
+    int64_t dim_;
+    std::vector<float> vectors_;
+    std::vector<int64_t> labels_;
+};
+
+struct SparseData {
+    SparseData(uint64_t count, uint64_t terms_per_vector, uint64_t vocab) {
+        ids_.assign(count * terms_per_vector, 0);
+        vals_.assign(count * terms_per_vector, 0.0F);
+        vectors_.resize(count);
+        labels_.resize(count);
+        for (uint64_t i = 0; i < count; ++i) {
+            for (uint64_t j = 0; j < terms_per_vector; ++j) {
+                ids_[i * terms_per_vector + j] =
+                    static_cast<uint32_t>((i + j) % vocab + static_cast<uint64_t>(1));
+                vals_[i * terms_per_vector + j] = 1.0F / static_cast<float>(j + 1);
+            }
+            vectors_[i].len_ = static_cast<uint32_t>(terms_per_vector);
+            vectors_[i].ids_ = ids_.data() + i * terms_per_vector;
+            vectors_[i].vals_ = vals_.data() + i * terms_per_vector;
+            labels_[i] = static_cast<int64_t>(i);
+        }
+    }
+
+    [[nodiscard]] vsag::DatasetPtr
+    ToDataset() const {
+        return vsag::Dataset::Make()
+            ->NumElements(static_cast<int64_t>(vectors_.size()))
+            ->SparseVectors(vectors_.data())
+            ->Ids(labels_.data())
+            ->Owner(false);
+    }
+
+    std::vector<uint32_t> ids_;
+    std::vector<float> vals_;
+    std::vector<vsag::SparseVector> vectors_;
+    std::vector<int64_t> labels_;
+};
+
+void
+build_index_file(const std::string& index_name,
+                 const std::string& build_params,
+                 const vsag::DatasetPtr& base,
+                 const std::string& path) {
+    auto index = vsag::Factory::CreateIndex(index_name, build_params);
+    REQUIRE(index.has_value());
+    auto build_result = index.value()->Build(base);
+    REQUIRE(build_result.has_value());
+
+    std::ofstream out_stream(path, std::ios::binary | std::ios::out | std::ios::trunc);
+    REQUIRE(out_stream.is_open());
+    auto serialize_result = index.value()->Serialize(out_stream);
+    out_stream.close();
+    REQUIRE(serialize_result.has_value());
+}
+
+void
+corrupt_footer_magic(const std::string& path) {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE(file.is_open());
+    file.seekp(-8, std::ios::end);
+    const char zeros[8] = {};
+    file.write(zeros, static_cast<std::streamsize>(sizeof(zeros)));
+    file.close();
+}
+
+std::string
+make_override(const std::string& index_name, const std::string& metric, int64_t dim) {
+    vsag::JsonType params;
+    params["type"].SetString(index_name);
+    params["dtype"].SetString("float32");
+    params["metric_type"].SetString(metric);
+    params["dim"].SetInt64(dim);
+    params["index_param"]["max_degree"].SetInt64(16);
+    return params.Dump();
+}
+
+}  // namespace
+
+TEST_CASE("IndexInspector reads dense index footers", "[IndexInspector]") {
+    constexpr int64_t kDim = 16;
+    DenseData data(20, kDim);
+
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"hgraph",
+         R"({"dtype":"float32","metric_type":"l2","dim":16,)"
+         R"("index_param":{"max_degree":16,"ef_construction":100}})"},
+        {"ivf",
+         R"({"dtype":"float32","metric_type":"l2","dim":16,)"
+         R"("index_param":{"buckets_count":10,"base_quantization_type":"fp32",)"
+         R"("ivf_train_type":"kmeans"}})"},
+        {"brute_force", R"({"dtype":"float32","metric_type":"l2","dim":16})"},
+        {"pyramid",
+         R"({"dtype":"float32","metric_type":"l2","dim":16,)"
+         R"("index_param":{"max_degree":16,"base_quantization_type":"fp32"}})"},
+    };
+
+    for (const auto& [index_name, build_params] : cases) {
+        INFO("index: " << index_name);
+        TempIndexFile file(index_name);
+        build_index_file(index_name, build_params, data.ToDataset(), file.Path());
+
+        auto result = vsag::IndexInspector::InspectFile(file.Path());
+        REQUIRE(result.has_value());
+        const auto& info = result.value();
+        REQUIRE(info.index_name == index_name);
+        REQUIRE(info.has_footer);
+        REQUIRE_FALSE(info.from_override);
+        REQUIRE_FALSE(info.build_params.empty());
+        REQUIRE_FALSE(info.inner_params.empty());
+
+        if (index_name == "pyramid" or index_name == "brute_force") {
+            // The legacy Pyramid footer only stores max_capacity and index_param, and the
+            // BruteForce footer only stores dim: neither records the metric or the data type, so
+            // they are reported as unknown instead of silently defaulted.
+            REQUIRE_FALSE(info.metadata_complete);
+            REQUIRE_FALSE(info.has_data_type);
+            REQUIRE_FALSE(info.has_metric_type);
+            const auto synthesized = vsag::JsonType::Parse(info.build_params);
+            REQUIRE(synthesized.Contains("index_param"));
+            REQUIRE_FALSE(synthesized.Contains("dtype"));
+            REQUIRE_FALSE(synthesized.Contains("metric_type"));
+            const auto report = vsag::JsonType::Parse(info.ToJson());
+            REQUIRE(report["data_type"].Dump() == "null");
+            REQUIRE(report["metric_type"].Dump() == "null");
+            if (index_name == "pyramid") {
+                REQUIRE_FALSE(info.has_dim);
+                REQUIRE_FALSE(synthesized.Contains("dim"));
+                REQUIRE(report["dim"].Dump() == "null");
+            } else {
+                REQUIRE(info.has_dim);
+                REQUIRE(info.dim == kDim);
+                REQUIRE(synthesized["dim"].GetInt() == kDim);
+                REQUIRE(report["dim"].GetInt() == kDim);
+            }
+        } else {
+            REQUIRE(info.metadata_complete);
+            REQUIRE(info.has_dim);
+            REQUIRE(info.has_data_type);
+            REQUIRE(info.has_metric_type);
+            REQUIRE(info.dim == kDim);
+            REQUIRE(info.data_type == vsag::DataTypes::DATA_TYPE_FLOAT);
+            REQUIRE(info.metric_type == vsag::MetricType::METRIC_TYPE_L2SQR);
+            // build_params embeds the index metadata form of index_param, which is what the
+            // analyzer tool feeds to Factory::CreateIndex; assert the documented shape here.
+            const auto synthesized = vsag::JsonType::Parse(info.build_params);
+            REQUIRE(synthesized["dtype"].GetString() == "float32");
+            REQUIRE(synthesized["metric_type"].GetString() == "l2");
+            REQUIRE(synthesized.Contains("index_param"));
+
+            // HGraph and IVF footers store the internal index_param form, which the factory does
+            // not accept, so reopening them needs the original build parameters (as documented
+            // for analyze_index).
+            REQUIRE_FALSE(vsag::Factory::CreateIndex(info.index_name, info.build_params));
+        }
+        // Serialized indexes record the library version that wrote them.
+        REQUIRE_FALSE(info.vsag_version.empty());
+    }
+}
+
+TEST_CASE("IndexInspector reads sparse index footers", "[IndexInspector]") {
+    SparseData data(20, 3, 8);
+
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"sindi",
+         R"({"dtype":"sparse","metric_type":"ip","dim":16,)"
+         R"("index_param":{"use_reorder":false,"use_quantization":false,)"
+         R"("doc_prune_ratio":0.0,"window_size":10000,"term_id_limit":32}})"},
+        {"sindi_v2",
+         R"({"dtype":"sparse","metric_type":"ip","dim":16,)"
+         R"("index_param":{"use_reorder":false,"use_quantization":false,)"
+         R"("doc_prune_ratio":0.0,"window_size":10000,"term_id_limit":32,)"
+         R"("term_io":{"type":"memory_io"}}})"},
+    };
+
+    for (const auto& [index_name, build_params] : cases) {
+        INFO("index: " << index_name);
+        TempIndexFile file(index_name);
+        build_index_file(index_name, build_params, data.ToDataset(), file.Path());
+
+        auto result = vsag::IndexInspector::InspectFile(file.Path());
+        INFO("inspect error: " << (result.has_value() ? std::string{} : result.error().message));
+        REQUIRE(result.has_value());
+        const auto& info = result.value();
+        REQUIRE(info.index_name == index_name);
+        REQUIRE(info.has_footer);
+        REQUIRE(info.data_type == vsag::DataTypes::DATA_TYPE_SPARSE);
+        REQUIRE(info.metric_type == vsag::MetricType::METRIC_TYPE_IP);
+        REQUIRE_FALSE(info.build_params.empty());
+        // The sparse footers record the data type; the inner-product metric is structural for
+        // these index types, so nothing is guessed.
+        REQUIRE(info.metadata_complete);
+        REQUIRE(info.has_data_type);
+        REQUIRE(info.has_metric_type);
+        // The classic sparse footers record the extra-info width, so it is reported instead of
+        // being assumed.
+        REQUIRE(info.extra_info_size == 0);
+        REQUIRE_FALSE(info.vsag_version.empty());
+
+        const auto synthesized = vsag::JsonType::Parse(info.build_params);
+        REQUIRE(synthesized["dtype"].GetString() == "sparse");
+        REQUIRE(synthesized["metric_type"].GetString() == "ip");
+        REQUIRE(synthesized.Contains("index_param"));
+    }
+}
+
+TEST_CASE("IndexInspector prefers the build parameter override", "[IndexInspector]") {
+    DenseData data(20, 16);
+    TempIndexFile file("override");
+    build_index_file(
+        "hgraph",
+        R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{"max_degree":16}})",
+        data.ToDataset(),
+        file.Path());
+
+    const auto override_params = make_override("hgraph", "cosine", 8);
+    auto result = vsag::IndexInspector::InspectFile(file.Path(), override_params);
+    REQUIRE(result.has_value());
+    const auto& info = result.value();
+    REQUIRE(info.from_override);
+    REQUIRE(info.has_footer);
+    REQUIRE(info.index_name == "hgraph");
+    REQUIRE(info.dim == 8);
+    REQUIRE(info.metric_type == vsag::MetricType::METRIC_TYPE_COSINE);
+    REQUIRE(info.data_type == vsag::DataTypes::DATA_TYPE_FLOAT);
+    REQUIRE(info.metadata_complete);
+    REQUIRE(vsag::JsonType::Parse(info.build_params).Dump() ==
+            vsag::JsonType::Parse(override_params).Dump());
+}
+
+TEST_CASE("IndexInspector handles files without a footer", "[IndexInspector]") {
+    DenseData data(20, 16);
+    TempIndexFile file("no_footer");
+    build_index_file(
+        "hgraph",
+        R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{"max_degree":16}})",
+        data.ToDataset(),
+        file.Path());
+    corrupt_footer_magic(file.Path());
+
+    const auto override_params = make_override("hgraph", "l2", 16);
+    auto with_override = vsag::IndexInspector::InspectFile(file.Path(), override_params);
+    REQUIRE(with_override.has_value());
+    REQUIRE(with_override.value().from_override);
+    REQUIRE_FALSE(with_override.value().has_footer);
+    REQUIRE(with_override.value().vsag_version.empty());
+    REQUIRE(with_override.value().index_name == "hgraph");
+    REQUIRE(with_override.value().dim == 16);
+    REQUIRE(with_override.value().metadata_complete);
+
+    auto without_override = vsag::IndexInspector::InspectFile(file.Path());
+    REQUIRE_FALSE(without_override.has_value());
+    REQUIRE(without_override.error().type == vsag::ErrorType::INVALID_BINARY);
+}
+
+TEST_CASE("IndexInspector rejects invalid inputs", "[IndexInspector]") {
+    DenseData data(20, 16);
+    const std::string hgraph_params =
+        R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{"max_degree":16}})";
+
+    SECTION("missing file") {
+        TempIndexFile missing("missing");
+        auto result = vsag::IndexInspector::InspectFile(missing.Path());
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::MISSING_FILE);
+    }
+
+    SECTION("empty file") {
+        TempIndexFile empty_file("empty");
+        std::ofstream(empty_file.Path(), std::ios::binary).close();
+        auto result = vsag::IndexInspector::InspectFile(empty_file.Path());
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+    }
+
+    SECTION("too short input") {
+        TempIndexFile short_file("short");
+        {
+            std::ofstream out(short_file.Path(), std::ios::binary);
+            out << "abc";
+        }
+        auto result = vsag::IndexInspector::InspectFile(short_file.Path());
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+    }
+
+    SECTION("truncated footer") {
+        TempIndexFile truncated("truncated");
+        build_index_file("hgraph", hgraph_params, data.ToDataset(), truncated.Path());
+        const auto size = std::filesystem::file_size(truncated.Path());
+        std::error_code ec;
+        std::filesystem::resize_file(truncated.Path(), size / 2, ec);
+        REQUIRE_FALSE(ec);
+        auto result = vsag::IndexInspector::InspectFile(truncated.Path());
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+    }
+
+    SECTION("invalid json override") {
+        TempIndexFile valid("invalid_json");
+        build_index_file("hgraph", hgraph_params, data.ToDataset(), valid.Path());
+        auto result = vsag::IndexInspector::InspectFile(valid.Path(), "{not json");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    }
+
+    SECTION("override without index type") {
+        TempIndexFile valid2("no_type");
+        build_index_file("hgraph", hgraph_params, data.ToDataset(), valid2.Path());
+        auto result =
+            vsag::IndexInspector::InspectFile(valid2.Path(), R"({"dtype":"float32","dim":16})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    }
+}
+
+TEST_CASE("IndexFileInfo renders stable json", "[IndexInspector]") {
+    DenseData data(20, 16);
+    TempIndexFile file("to_json");
+    build_index_file(
+        "hgraph",
+        R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{"max_degree":16}})",
+        data.ToDataset(),
+        file.Path());
+
+    auto result = vsag::IndexInspector::InspectFile(file.Path());
+    REQUIRE(result.has_value());
+    const auto json = vsag::JsonType::Parse(result.value().ToJson());
+
+    REQUIRE(json["index_name"].GetString() == "hgraph");
+    REQUIRE(json["build_params"].IsString());
+    REQUIRE(json["inner_params"].IsString());
+    REQUIRE(json["dim"].GetInt() == 16);
+    REQUIRE(json["extra_info_size"].GetInt() == 0);
+    REQUIRE(json["data_type"].GetString() == "float32");
+    REQUIRE(json["metric_type"].GetString() == "l2");
+    REQUIRE(json["vsag_version"].IsString());
+    REQUIRE_FALSE(json["vsag_version"].GetString().empty());
+    REQUIRE(json["has_footer"].GetBool());
+    REQUIRE_FALSE(json["from_override"].GetBool());
+    REQUIRE(json["metadata_complete"].GetBool());
+}
+
+TEST_CASE("IndexInspector infers index names", "[IndexInspector]") {
+    REQUIRE(vsag::IndexInspector::InferIndexName(vsag::JsonType::Parse(R"({"type":"hgraph"})")) ==
+            "hgraph");
+    REQUIRE(vsag::IndexInspector::InferIndexName(vsag::JsonType::Parse(
+                R"({"dtype":"sparse","index_param":{"term_id_limit":32}})")) == "sindi");
+    REQUIRE(vsag::IndexInspector::InferIndexName(vsag::JsonType::Parse(
+                R"({"dtype":"sparse","index_param":{"term_io":{"type":"memory_io"}}})")) ==
+            "sindi_v2");
+    REQUIRE(vsag::IndexInspector::InferIndexName(vsag::JsonType::Parse(
+                R"({"index_param":{"base_quantization_type":"fp32"}})")) == "pyramid");
+    REQUIRE(vsag::IndexInspector::InferIndexName(
+                vsag::JsonType::Parse(R"({"index_param":{"index_min_size":100}})")) == "pyramid");
+    REQUIRE(vsag::IndexInspector::InferIndexName(
+                vsag::JsonType::Parse(R"({"dtype":"float32","dim":16})")) == "");
+    REQUIRE(vsag::IndexInspector::InferIndexName(vsag::JsonType::Parse("{}")) == "");
+    // A malformed object reports "unknown" instead of throwing out of the public entry point.
+    const auto broken = vsag::JsonType::Parse("{not json", false);
+    REQUIRE(broken.IsDiscarded());
+    REQUIRE_NOTHROW(vsag::IndexInspector::InferIndexName(broken));
+    REQUIRE(vsag::IndexInspector::InferIndexName(broken) == "");
+}
+
+namespace {
+
+/// Builds a footer byte-for-byte the way Footer::Write() lays it out, from a complete metadata
+/// JSON string. Tests use it to simulate footers written by other tools or other VSAG versions.
+std::string
+make_footer_bytes(const std::string& metadata_json) {
+    const uint64_t metadata_length = metadata_json.size();
+    const uint64_t footer_length = /* magic */ 8 + /* length_of_metadata */ 8 + metadata_length +
+                                   /* checksum */ 4 + /* length_of_footer */ 8 + /* cigam */ 8;
+    std::string bytes;
+    bytes.append(vsag::SERIAL_MAGIC_BEGIN, 8);
+    bytes.append(reinterpret_cast<const char*>(&metadata_length), sizeof(metadata_length));
+    bytes.append(metadata_json);
+    const uint32_t checksum = vsag::StreamHeader::CalculateChecksum(metadata_json);
+    bytes.append(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+    bytes.append(reinterpret_cast<const char*>(&footer_length), sizeof(footer_length));
+    bytes.append(vsag::SERIAL_MAGIC_END, 8);
+    return bytes;
+}
+
+}  // namespace
+
+TEST_CASE("IndexInspector rejects mistyped build parameters", "[IndexInspector]") {
+    DenseData data(20, 16);
+    TempIndexFile file("mistyped_override");
+    build_index_file(
+        "hgraph",
+        R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{"max_degree":16}})",
+        data.ToDataset(),
+        file.Path());
+
+    // A JsonWrapper getter throws on a type mismatch; Inspect() must convert that into an error
+    // value so a mistyped override never aborts the caller.
+    const auto inspect = [&file](const std::string& override_params) {
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(
+            result.emplace(vsag::IndexInspector::InspectFile(file.Path(), override_params)));
+        return result.value();
+    };
+
+    SECTION("dim given as a string") {
+        // The old tool forwarded this straight to Factory::CreateIndex and aborted.
+        auto result = inspect(R"({"type":"hgraph","dim":"16","index_param":{"max_degree":16}})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("dim") != std::string::npos);
+    }
+
+    SECTION("index type given as a number") {
+        auto result = inspect(R"({"type":1,"dim":16})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    }
+
+    SECTION("dtype given as a number") {
+        auto result = inspect(R"({"type":"hgraph","dtype":1,"dim":16})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("dtype") != std::string::npos);
+    }
+
+    SECTION("metric given as a number") {
+        auto result = inspect(R"({"type":"hgraph","dtype":"float32","metric_type":2,"dim":16})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("metric_type") != std::string::npos);
+    }
+
+    SECTION("extra_info_size given as a string") {
+        auto result = inspect(R"({"type":"hgraph","dtype":"float32","metric_type":"l2","dim":16,)"
+                              R"("extra_info_size":"8"})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("extra_info_size") != std::string::npos);
+    }
+
+    SECTION("unsupported dtype value") {
+        auto result = inspect(R"({"type":"hgraph","dtype":"float64","dim":16})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    }
+}
+
+TEST_CASE("IndexInspector reports WARP through the multi-vector footer flag", "[IndexInspector]") {
+    constexpr int64_t kSubDim = 8;
+    std::array<float, 2 * kSubDim> doc0{1.0F,
+                                        0.0F,
+                                        0.0F,
+                                        0.0F,
+                                        0.0F,
+                                        1.0F,
+                                        0.0F,
+                                        0.0F,
+                                        0.0F,
+                                        0.0F,
+                                        1.0F,
+                                        0.0F,
+                                        0.0F,
+                                        0.0F,
+                                        0.0F,
+                                        1.0F};
+    std::array<float, kSubDim> doc1{0.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F};
+    std::vector<vsag::MultiVector> multi_vectors(2);
+    multi_vectors[0].len_ = 2;
+    multi_vectors[0].vectors_ = doc0.data();
+    multi_vectors[1].len_ = 1;
+    multi_vectors[1].vectors_ = doc1.data();
+    std::vector<int64_t> ids{10, 20};
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(2)
+                    ->MultiVectorDim(kSubDim)
+                    ->Ids(ids.data())
+                    ->MultiVectors(multi_vectors.data())
+                    ->Owner(false);
+
+    TempIndexFile file("warp");
+    build_index_file("warp",
+                     R"({"dtype":"float32","metric_type":"ip","dim":8,)"
+                     R"("index_param":{"base_quantization_type":"fp32"}})",
+                     base,
+                     file.Path());
+
+    auto result = vsag::IndexInspector::InspectFile(file.Path());
+    REQUIRE(result.has_value());
+    const auto& info = result.value();
+    // WARP serializes through BruteForce, whose footer carries the multi-vector flag.
+    REQUIRE(info.index_name == "warp");
+    REQUIRE(info.has_footer);
+    REQUIRE(info.dim == 8);
+}
+
+TEST_CASE("IndexInspector accepts a sparse override without a footer", "[IndexInspector]") {
+    SparseData data(20, 3, 8);
+    TempIndexFile file("sparse_no_footer");
+    build_index_file("sindi",
+                     R"({"dtype":"sparse","metric_type":"ip","dim":16,)"
+                     R"("index_param":{"use_reorder":false,"use_quantization":false,)"
+                     R"("doc_prune_ratio":0.0,"window_size":10000,"term_id_limit":32}})",
+                     data.ToDataset(),
+                     file.Path());
+    corrupt_footer_magic(file.Path());
+
+    const std::string override_params =
+        R"({"type":"sindi","dtype":"sparse","sparse_dim":32,)"
+        R"("index_param":{"use_reorder":false,"use_quantization":false,)"
+        R"("doc_prune_ratio":0.0,"window_size":10000,"term_id_limit":32}})";
+    auto result = vsag::IndexInspector::InspectFile(file.Path(), override_params);
+    REQUIRE(result.has_value());
+    const auto& info = result.value();
+    REQUIRE(info.index_name == "sindi");
+    REQUIRE_FALSE(info.has_footer);
+    REQUIRE(info.from_override);
+    REQUIRE(info.data_type == vsag::DataTypes::DATA_TYPE_SPARSE);
+    REQUIRE(info.metric_type == vsag::MetricType::METRIC_TYPE_IP);
+    REQUIRE(info.dim == 32);
+    REQUIRE(info.inner_params.empty());
+    REQUIRE(info.vsag_version.empty());
+    REQUIRE(info.metadata_complete);
+}
+
+TEST_CASE("IndexInspector reports the vsag version recorded in the footer", "[IndexInspector]") {
+    SECTION("a freshly serialized index records its version") {
+        DenseData data(20, 16);
+        TempIndexFile file("version");
+        build_index_file(
+            "hgraph",
+            R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{"max_degree":16}})",
+            data.ToDataset(),
+            file.Path());
+
+        auto result = vsag::IndexInspector::InspectFile(file.Path());
+        REQUIRE(result.has_value());
+        REQUIRE_FALSE(result.value().vsag_version.empty());
+        const auto json = vsag::JsonType::Parse(result.value().ToJson());
+        REQUIRE(json["vsag_version"].IsString());
+        REQUIRE_FALSE(json["vsag_version"].GetString().empty());
+    }
+
+    SECTION("a footer written without a version reports null") {
+        const std::string metadata =
+            R"({"basic_info":{"dim":16,"metric":0,"data_type":0,"extra_info_size":0,)"
+            R"("index_param":"{\"type\":\"hgraph\",\"max_degree\":16}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        auto result = vsag::IndexInspector::Inspect(in);
+        INFO("error: " << (result.has_value() ? std::string{} : result.error().message));
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().index_name == "hgraph");
+        REQUIRE(result.value().has_footer);
+        REQUIRE(result.value().vsag_version.empty());
+        REQUIRE(result.value().metadata_complete);
+
+        const auto json = vsag::JsonType::Parse(result.value().ToJson());
+        REQUIRE_FALSE(json["vsag_version"].IsString());
+        REQUIRE(json["vsag_version"].Dump() == "null");
+    }
+}
+
+TEST_CASE("IndexInspector reads the dense fields a Pyramid footer may record", "[IndexInspector]") {
+    // Newer Pyramid writers record dim, metric, data_type and extra_info_size in basic_info next
+    // to the inner parameters, which makes such a file self-describing.
+    const std::string metadata =
+        R"({"_version":"v9.9.9","basic_info":{"max_capacity":100,"dim":16,"metric":0,)"
+        R"("data_type":0,"extra_info_size":0,)"
+        R"("index_param":"{\"max_degree\":16,\"base_quantization_type\":\"fp32\"}"}})";
+    std::istringstream in(make_footer_bytes(metadata));
+
+    std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+    REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+    REQUIRE(result->has_value());
+
+    const auto& info = result->value();
+    REQUIRE(info.index_name == "pyramid");
+    REQUIRE(info.has_footer);
+    REQUIRE(info.metadata_complete);
+    REQUIRE(info.has_dim);
+    REQUIRE(info.dim == 16);
+    REQUIRE(info.has_data_type);
+    REQUIRE(info.data_type == vsag::DataTypes::DATA_TYPE_FLOAT);
+    REQUIRE(info.has_metric_type);
+    REQUIRE(info.metric_type == vsag::MetricType::METRIC_TYPE_L2SQR);
+    REQUIRE(info.extra_info_size == 0);
+    REQUIRE(info.vsag_version == "v9.9.9");
+
+    const auto synthesized = vsag::JsonType::Parse(info.build_params);
+    REQUIRE(synthesized["dim"].GetInt() == 16);
+    REQUIRE(synthesized["dtype"].GetString() == "float32");
+    REQUIRE(synthesized["metric_type"].GetString() == "l2");
+    REQUIRE(synthesized.Contains("index_param"));
+}
+
+TEST_CASE("IndexInspector reports damaged footer metadata as an error", "[IndexInspector]") {
+    SECTION("dim recorded as a string") {
+        const std::string metadata =
+            R"({"basic_info":{"dim":"16","index_param":"{\"type\":\"hgraph\"}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        REQUIRE_FALSE(result->has_value());
+        REQUIRE(result->error().type == vsag::ErrorType::INVALID_BINARY);
+        REQUIRE(result->error().message.find("dim") != std::string::npos);
+    }
+
+    SECTION("metadata that is not json") {
+        // A matching checksum lets the footer through, but the metadata itself cannot be parsed.
+        // Footer::Parse throws in that case and Inspect() must report it instead of propagating.
+        std::istringstream in(make_footer_bytes("not json"));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        REQUIRE_FALSE(result->has_value());
+        REQUIRE(result->error().type == vsag::ErrorType::INVALID_BINARY);
+    }
+
+    SECTION("index_param recorded as a number") {
+        const std::string metadata = R"({"basic_info":{"dim":16,"index_param":7}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        REQUIRE_FALSE(result->has_value());
+        REQUIRE(result->error().type == vsag::ErrorType::INVALID_BINARY);
+        REQUIRE(result->error().message.find("index_param") != std::string::npos);
+    }
+
+    SECTION("index parameters missing") {
+        // The footer itself is damaged, so the error describes the file, not the caller input.
+        std::istringstream in(make_footer_bytes(R"({"basic_info":{"dim":16}})"));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        REQUIRE_FALSE(result->has_value());
+        REQUIRE(result->error().type == vsag::ErrorType::INVALID_BINARY);
+        REQUIRE(result->error().message.find("index parameters") != std::string::npos);
+    }
+
+    SECTION("index type cannot be inferred") {
+        const std::string metadata = R"({"basic_info":{"index_param":"{\"unknown_key\":1}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        REQUIRE_FALSE(result->has_value());
+        REQUIRE(result->error().type == vsag::ErrorType::INVALID_BINARY);
+        REQUIRE(result->error().message.find("cannot infer") != std::string::npos);
+    }
+}
+
+TEST_CASE("IndexInspector requires the extra-info size in sparse footers", "[IndexInspector]") {
+    // Each section builds a footer the way a released SINDI/SINDI_V2 writer laid it out before
+    // the extra-info width was recorded.
+    SECTION("sindi footer without extra_info_size is incomplete") {
+        const std::string metadata =
+            R"({"basic_info":{"index_param":"{\"type\":\"sindi\",\"term_id_limit\":32}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        INFO("error: " << (result->has_value() ? std::string{} : result->error().message));
+        REQUIRE(result->has_value());
+
+        const auto& info = result->value();
+        REQUIRE(info.index_name == "sindi");
+        REQUIRE(info.has_footer);
+        REQUIRE(info.has_data_type);
+        REQUIRE(info.data_type == vsag::DataTypes::DATA_TYPE_SPARSE);
+        REQUIRE(info.has_metric_type);
+        REQUIRE(info.metric_type == vsag::MetricType::METRIC_TYPE_IP);
+        // A missing width is unknown rather than zero, so the file must not be reopened without
+        // explicit build parameters.
+        REQUIRE_FALSE(info.metadata_complete);
+        REQUIRE_FALSE(info.has_extra_info_size);
+        REQUIRE(vsag::JsonType::Parse(info.ToJson())["extra_info_size"].Dump() == "null");
+        const auto synthesized = vsag::JsonType::Parse(info.build_params);
+        REQUIRE(synthesized.Contains("index_param"));
+        REQUIRE_FALSE(synthesized.Contains("extra_info_size"));
+    }
+
+    SECTION("sindi footer with extra_info_size is complete") {
+        const std::string metadata =
+            R"({"basic_info":{"extra_info_size":0,"data_type":4,)"
+            R"("index_param":"{\"type\":\"sindi\",\"term_id_limit\":32}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        INFO("error: " << (result->has_value() ? std::string{} : result->error().message));
+        REQUIRE(result->has_value());
+
+        const auto& info = result->value();
+        REQUIRE(info.index_name == "sindi");
+        REQUIRE(info.metadata_complete);
+        REQUIRE(info.extra_info_size == 0);
+        // A zero width needs no build parameter.
+        REQUIRE_FALSE(vsag::JsonType::Parse(info.build_params).Contains("extra_info_size"));
+    }
+
+    SECTION("sindi footer with extra info is incomplete") {
+        // SINDI (v1) does not serialize extra-info records, so the width alone cannot reopen it.
+        const std::string metadata =
+            R"({"basic_info":{"extra_info_size":4,)"
+            R"("index_param":"{\"type\":\"sindi\",\"term_id_limit\":32}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        auto result = vsag::IndexInspector::Inspect(in);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().index_name == "sindi");
+        REQUIRE(result.value().extra_info_size == 4);
+        REQUIRE_FALSE(result.value().metadata_complete);
+    }
+
+    SECTION("sindi_v2 footer with extra info is complete") {
+        const std::string metadata =
+            R"({"basic_info":{"extra_info_size":4,"data_type":4,)"
+            R"("index_param":"{\"type\":\"sindi_v2\",\"term_id_limit\":32,)"
+            R"(\"term_io\":{\"type\":\"memory_io\"}}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        INFO("error: " << (result->has_value() ? std::string{} : result->error().message));
+        REQUIRE(result->has_value());
+
+        const auto& info = result->value();
+        REQUIRE(info.index_name == "sindi_v2");
+        REQUIRE(info.metadata_complete);
+        REQUIRE(info.extra_info_size == 4);
+        REQUIRE(vsag::JsonType::Parse(info.build_params)["extra_info_size"].GetInt() == 4);
+    }
+
+    SECTION("sparse footer without data_type is incomplete") {
+        // Older footers do not record whether the sparse values are float16/bfloat16.
+        const std::string metadata =
+            R"({"basic_info":{"extra_info_size":0,)"
+            R"("index_param":"{\"type\":\"sindi_v2\",\"term_id_limit\":32,)"
+            R"(\"term_io\":{\"type\":\"memory_io\"}}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        auto result = vsag::IndexInspector::Inspect(in);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().index_name == "sindi_v2");
+        REQUIRE(result.value().data_type == vsag::DataTypes::DATA_TYPE_SPARSE);
+        REQUIRE_FALSE(result.value().metadata_complete);
+    }
+
+    SECTION("half-precision sparse footer needs a positive dim") {
+        const std::string metadata =
+            R"({"basic_info":{"extra_info_size":0,"data_type":2,"dim":0,)"
+            R"("index_param":"{\"type\":\"sindi_v2\",\"term_id_limit\":32,)"
+            R"(\"term_io\":{\"type\":\"memory_io\"}}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        auto result = vsag::IndexInspector::Inspect(in);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().data_type == vsag::DataTypes::DATA_TYPE_FP16);
+        REQUIRE_FALSE(result.value().metadata_complete);
+    }
+}
+
+TEST_CASE("IndexInspector reports half-precision sparse files", "[IndexInspector]") {
+    SparseData data(20, 3, 8);
+    // Each float slot holds two float16 values of 1.0, so the vectors read as float16 data.
+    constexpr uint32_t two_fp16_ones = 0x3C003C00U;
+    for (auto& value : data.vals_) {
+        std::memcpy(&value, &two_fp16_ones, sizeof(value));
+    }
+    const std::string build_params =
+        R"({"dtype":"float16","metric_type":"ip","dim":16,)"
+        R"("index_param":{"use_reorder":false,"use_quantization":false,)"
+        R"("doc_prune_ratio":0.0,"window_size":10000,"term_id_limit":32,)"
+        R"("term_io":{"type":"memory_io"}}})";
+    TempIndexFile file("sindi_v2_fp16");
+    build_index_file("sindi_v2", build_params, data.ToDataset(), file.Path());
+
+    auto result = vsag::IndexInspector::InspectFile(file.Path());
+    INFO("inspect error: " << (result.has_value() ? std::string{} : result.error().message));
+    REQUIRE(result.has_value());
+    const auto& info = result.value();
+    REQUIRE(info.data_type == vsag::DataTypes::DATA_TYPE_FP16);
+    REQUIRE(info.dim == 16);
+    REQUIRE(info.metadata_complete);
+    const auto synthesized = vsag::JsonType::Parse(info.build_params);
+    REQUIRE(synthesized["dtype"].GetString() == "float16");
+
+    auto index = vsag::Factory::CreateIndex(info.index_name, info.build_params);
+    INFO("create error: " << (index.has_value() ? std::string{} : index.error().message));
+    REQUIRE(index.has_value());
+    std::ifstream in(file.Path(), std::ios::binary);
+    REQUIRE(index.value()->Deserialize(in).has_value());
+    REQUIRE(index.value()->GetNumElements() == 20);
+}
+
+TEST_CASE("IndexInspector validates sparse build parameter overrides", "[IndexInspector]") {
+    SparseData data(20, 3, 8);
+    TempIndexFile file("sparse_override");
+    build_index_file("sindi",
+                     R"({"dtype":"sparse","metric_type":"ip","dim":16,)"
+                     R"("index_param":{"use_reorder":false,"use_quantization":false,)"
+                     R"("doc_prune_ratio":0.0,"window_size":10000,"term_id_limit":32}})",
+                     data.ToDataset(),
+                     file.Path());
+
+    const auto inspect = [&file](const std::string& override_params) {
+        return vsag::IndexInspector::InspectFile(file.Path(), override_params);
+    };
+
+    SECTION("dense dtype for a sparse index") {
+        auto result = inspect(R"({"type":"sindi","dtype":"int8"})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("sparse") != std::string::npos);
+    }
+
+    SECTION("non inner-product metric_type for a sparse index") {
+        auto result = inspect(R"({"type":"sindi","dtype":"sparse","metric_type":"l2"})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("ip") != std::string::npos);
+    }
+
+    SECTION("non inner-product legacy metric key for a sparse index") {
+        auto result = inspect(R"({"type":"sindi","dtype":"sparse","metric":"l2"})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    }
+
+    SECTION("explicit inner-product metric is accepted") {
+        auto result = inspect(R"({"type":"sindi","dtype":"sparse","metric_type":"ip"})");
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().metric_type == vsag::MetricType::METRIC_TYPE_IP);
+        REQUIRE(result.value().metadata_complete);
+    }
+
+    SECTION("explicit extra_info_size is honored") {
+        auto result = inspect(R"({"type":"sindi","dtype":"sparse","extra_info_size":8})");
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().extra_info_size == 8);
+    }
+
+    SECTION("mistyped metric for a sparse index") {
+        auto result = inspect(R"({"type":"sindi","dtype":"sparse","metric_type":2})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("metric_type") != std::string::npos);
+    }
+}
+
+TEST_CASE("IndexInspector reopens a sparse index that stores extra info", "[IndexInspector]") {
+    constexpr int64_t kExtraInfoSize = 4;
+    constexpr uint64_t kCount = 20;
+
+    SparseData data(kCount, 3, 8);
+    std::vector<char> extra_infos(kCount * static_cast<uint64_t>(kExtraInfoSize));
+    for (uint64_t i = 0; i < extra_infos.size(); ++i) {
+        extra_infos[i] = static_cast<char>('a' + i % 7);
+    }
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(static_cast<int64_t>(kCount))
+                    ->SparseVectors(data.vectors_.data())
+                    ->Ids(data.labels_.data())
+                    ->ExtraInfos(extra_infos.data())
+                    ->ExtraInfoSize(kExtraInfoSize)
+                    ->Owner(false);
+
+    // SINDI (v1) cannot persist extra-info records, so the factory refuses them up front instead
+    // of dropping them on the next save.
+    const std::string sindi_params =
+        R"({"dtype":"sparse","metric_type":"ip","dim":8,"extra_info_size":4,)"
+        R"("index_param":{"use_reorder":false,"use_quantization":false,)"
+        R"("doc_prune_ratio":0.0,"window_size":10000,"term_id_limit":32}})";
+    const std::string sindi_v2_params =
+        R"({"dtype":"sparse","metric_type":"ip","dim":8,"extra_info_size":4,)"
+        R"("index_param":{"use_reorder":false,"use_quantization":false,)"
+        R"("doc_prune_ratio":0.0,"window_size":10000,"term_id_limit":32,)"
+        R"("term_io":{"type":"memory_io"}}})";
+
+    auto sindi = vsag::Factory::CreateIndex("sindi", sindi_params);
+    REQUIRE_FALSE(sindi.has_value());
+    REQUIRE(sindi.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+
+    // SINDI_V2 is created through the public factory, which has to provide a default extra-info
+    // block for it.
+    for (const auto& [index_name, build_params] :
+         std::vector<std::pair<std::string, std::string>>{{"sindi_v2", sindi_v2_params}}) {
+        INFO("index: " << index_name);
+        auto index = vsag::Factory::CreateIndex(index_name, build_params);
+        INFO("create error: " << (index.has_value() ? std::string{} : index.error().message));
+        REQUIRE(index.has_value());
+        auto build_result = index.value()->Build(base);
+        REQUIRE(build_result.has_value());
+
+        // The in-memory index returns the records it was built with.
+        REQUIRE(index.value()->CheckFeature(vsag::IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID));
+        std::vector<char> in_memory(kCount * static_cast<uint64_t>(kExtraInfoSize), '\0');
+        index.value()->GetExtraInfoByIds(
+            data.labels_.data(), static_cast<int64_t>(kCount), in_memory.data());
+        REQUIRE(in_memory == extra_infos);
+
+        TempIndexFile file(index_name + "_extra_info");
+        {
+            std::ofstream out_stream(file.Path(),
+                                     std::ios::binary | std::ios::out | std::ios::trunc);
+            REQUIRE(out_stream.is_open());
+            auto serialize_result = index.value()->Serialize(out_stream);
+            REQUIRE(serialize_result.has_value());
+        }
+
+        auto result = vsag::IndexInspector::InspectFile(file.Path());
+        INFO("inspect error: " << (result.has_value() ? std::string{} : result.error().message));
+        REQUIRE(result.has_value());
+        const auto& info = result.value();
+        REQUIRE(info.index_name == index_name);
+        REQUIRE(info.has_footer);
+        REQUIRE(info.has_data_type);
+        REQUIRE(info.data_type == vsag::DataTypes::DATA_TYPE_SPARSE);
+        REQUIRE(info.extra_info_size == kExtraInfoSize);
+        REQUIRE(vsag::JsonType::Parse(info.build_params)["extra_info_size"].GetInt() ==
+                kExtraInfoSize);
+
+        REQUIRE(info.metadata_complete);
+
+        // Reopening from the synthesized parameters must restore the records byte for byte.
+        auto reopened = vsag::Factory::CreateIndex(info.index_name, info.build_params);
+        INFO("reopen error: " << (reopened.has_value() ? std::string{} : reopened.error().message));
+        REQUIRE(reopened.has_value());
+        std::ifstream in_stream(file.Path(), std::ios::binary | std::ios::in);
+        REQUIRE(in_stream.is_open());
+        auto deserialize_result = reopened.value()->Deserialize(in_stream);
+        REQUIRE(deserialize_result.has_value());
+        REQUIRE(reopened.value()->CheckFeature(vsag::IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID));
+        std::vector<char> restored(kCount * static_cast<uint64_t>(kExtraInfoSize), '\0');
+        reopened.value()->GetExtraInfoByIds(
+            data.labels_.data(), static_cast<int64_t>(kCount), restored.data());
+        REQUIRE(restored == extra_infos);
+
+        // The streaming format reloads through Index::Load, which builds the index from the
+        // inner parameters instead of the factory parameters.
+        std::stringstream streaming(std::ios::in | std::ios::out | std::ios::binary);
+        auto streaming_result = index.value()->SerializeStreaming(streaming);
+        INFO("streaming error: " << (streaming_result.has_value()
+                                         ? std::string{}
+                                         : streaming_result.error().message));
+        REQUIRE(streaming_result.has_value());
+        streaming.seekg(0, std::ios::beg);
+        auto loaded = vsag::Index::Load(streaming);
+        INFO("load error: " << (loaded.has_value() ? std::string{} : loaded.error().message));
+        REQUIRE(loaded.has_value());
+        std::vector<char> streamed(kCount * static_cast<uint64_t>(kExtraInfoSize), '\0');
+        loaded.value()->GetExtraInfoByIds(
+            data.labels_.data(), static_cast<int64_t>(kCount), streamed.data());
+        REQUIRE(streamed == extra_infos);
+    }
+}
+
+TEST_CASE("IndexInspector reads a stream positioned past the beginning", "[IndexInspector]") {
+    DenseData data(20, 16);
+
+    TempIndexFile file("embedded");
+    build_index_file(
+        "hgraph",
+        R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{"max_degree":16}})",
+        data.ToDataset(),
+        file.Path());
+
+    std::ifstream in_stream(file.Path(), std::ios::binary | std::ios::in);
+    REQUIRE(in_stream.is_open());
+    const std::string index_bytes{std::istreambuf_iterator<char>(in_stream),
+                                  std::istreambuf_iterator<char>()};
+    REQUIRE_FALSE(index_bytes.empty());
+
+    // Baseline: the footer read from the start of the stream.
+    std::istringstream plain(index_bytes);
+    auto baseline = vsag::IndexInspector::Inspect(plain);
+    REQUIRE(baseline.has_value());
+
+    const std::string prefix("PREFIX-0123456789");
+    std::stringstream embedded(prefix + index_bytes);
+    const auto initial_position = static_cast<std::streamoff>(prefix.size());
+    embedded.seekg(initial_position, std::ios::beg);
+
+    SECTION("without an override") {
+        auto result = vsag::IndexInspector::Inspect(embedded);
+        INFO("error: " << (result.has_value() ? std::string{} : result.error().message));
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().index_name == baseline.value().index_name);
+        REQUIRE(result.value().vsag_version == baseline.value().vsag_version);
+        REQUIRE(result.value().dim == baseline.value().dim);
+        REQUIRE(result.value().metadata_complete == baseline.value().metadata_complete);
+        // The caller's position is restored.
+        REQUIRE(static_cast<std::streamoff>(embedded.tellg()) == initial_position);
+    }
+
+    SECTION("with an override") {
+        auto result = vsag::IndexInspector::Inspect(embedded, make_override("hgraph", "l2", 16));
+        INFO("error: " << (result.has_value() ? std::string{} : result.error().message));
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().index_name == "hgraph");
+        REQUIRE(result.value().from_override);
+        REQUIRE(result.value().dim == 16);
+        REQUIRE(static_cast<std::streamoff>(embedded.tellg()) == initial_position);
+    }
+
+    SECTION("without a readable footer") {
+        std::stringstream junk(prefix);
+        junk.seekg(initial_position, std::ios::beg);
+        auto result = vsag::IndexInspector::Inspect(junk);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+        // A failed inspection restores the position too.
+        REQUIRE(static_cast<std::streamoff>(junk.tellg()) == initial_position);
+    }
+}
+
+TEST_CASE("IndexInspector rejects a negative extra-info size", "[IndexInspector]") {
+    SECTION("recorded in the file metadata") {
+        const std::string metadata =
+            R"({"basic_info":{"extra_info_size":-1,)"
+            R"("index_param":"{\"type\":\"sindi\",\"term_id_limit\":32}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        REQUIRE_FALSE(result->has_value());
+        REQUIRE(result->error().type == vsag::ErrorType::INVALID_BINARY);
+        REQUIRE(result->error().message.find("negative extra_info_size") != std::string::npos);
+    }
+
+    SECTION("given for a sparse index in the build parameters") {
+        std::istringstream in("");
+        auto result = vsag::IndexInspector::Inspect(
+            in, R"({"type":"sindi","dtype":"sparse","extra_info_size":-4})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("non-negative") != std::string::npos);
+    }
+
+    SECTION("given for a dense index in the build parameters") {
+        std::istringstream in("");
+        auto result = vsag::IndexInspector::Inspect(
+            in,
+            R"({"type":"hgraph","dtype":"float32","metric_type":"l2","dim":16,)"
+            R"("extra_info_size":-4})");
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.error().message.find("non-negative") != std::string::npos);
+    }
+}
+
+TEST_CASE("IndexInspector rejects a negative dim", "[IndexInspector]") {
+    SECTION("recorded in the file metadata") {
+        const std::string metadata =
+            R"({"basic_info":{"dim":-5,"extra_info_size":0,)"
+            R"("index_param":"{\"type\":\"sindi\",\"term_id_limit\":32}"}})";
+        std::istringstream in(make_footer_bytes(metadata));
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        REQUIRE_FALSE(result->has_value());
+        REQUIRE(result->error().type == vsag::ErrorType::INVALID_BINARY);
+        REQUIRE(result->error().message.find("negative dim") != std::string::npos);
+    }
+
+    SECTION("given in the build parameters") {
+        const std::string overrides[] = {
+            R"({"type":"hgraph","dtype":"float32","metric_type":"l2","dim":-5})",
+            R"({"type":"sindi","dtype":"sparse","dim":-5})",
+            R"({"type":"sindi","dtype":"sparse","sparse_dim":-5})",
+        };
+        for (const auto& override_params : overrides) {
+            INFO("override: " << override_params);
+            std::istringstream in("");
+            auto result = vsag::IndexInspector::Inspect(in, override_params);
+            REQUIRE_FALSE(result.has_value());
+            REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+            REQUIRE(result.error().message.find("non-negative") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("IndexInspector normalizes accepted overrides for the factory", "[IndexInspector]") {
+    std::istringstream empty_in("");
+
+    SECTION("sparse override with the implied metric") {
+        const std::string override_params =
+            R"({"type":"sindi","dtype":"sparse","index_param":{"use_reorder":false,)"
+            R"("use_quantization":false,"doc_prune_ratio":0.0,"window_size":10000,)"
+            R"("term_id_limit":32}})";
+        auto result = vsag::IndexInspector::Inspect(empty_in, override_params);
+        INFO("error: " << (result.has_value() ? std::string{} : result.error().message));
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().metadata_complete);
+        const auto params = vsag::JsonType::Parse(result.value().build_params);
+        REQUIRE(params["metric_type"].GetString() == "ip");
+        REQUIRE(params["dtype"].GetString() == "sparse");
+        auto index =
+            vsag::Factory::CreateIndex(result.value().index_name, result.value().build_params);
+        INFO("create error: " << (index.has_value() ? std::string{} : index.error().message));
+        REQUIRE(index.has_value());
+    }
+
+    SECTION("hgraph override over sparse vectors") {
+        // HGraph accepts sparse vectors, so a sparse dtype on a dense-capable index is valid.
+        const std::string override_params =
+            R"({"type":"hgraph","dtype":"sparse","dim":16,)"
+            R"("index_param":{"base_quantization_type":"sparse","max_degree":8}})";
+        auto result = vsag::IndexInspector::Inspect(empty_in, override_params);
+        INFO("error: " << (result.has_value() ? std::string{} : result.error().message));
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().metadata_complete);
+        REQUIRE(result.value().metric_type == vsag::MetricType::METRIC_TYPE_IP);
+        auto index =
+            vsag::Factory::CreateIndex(result.value().index_name, result.value().build_params);
+        INFO("create error: " << (index.has_value() ? std::string{} : index.error().message));
+        REQUIRE(index.has_value());
+    }
+
+    SECTION("sparse index over typed values") {
+        for (const std::string dtype : {"float32", "float16", "bfloat16"}) {
+            INFO("dtype: " << dtype);
+            const std::string override_params =
+                R"({"type":"sindi_v2","dtype":")" + dtype +
+                R"(","metric_type":"ip","dim":16,"index_param":{"term_id_limit":32,)"
+                R"("term_io":{"type":"memory_io"}}})";
+            auto result = vsag::IndexInspector::Inspect(empty_in, override_params);
+            INFO("error: " << (result.has_value() ? std::string{} : result.error().message));
+            REQUIRE(result.has_value());
+            REQUIRE(result.value().metadata_complete);
+            REQUIRE(vsag::JsonType::Parse(result.value().build_params)["dtype"].GetString() ==
+                    dtype);
+            auto index =
+                vsag::Factory::CreateIndex(result.value().index_name, result.value().build_params);
+            INFO("create error: " << (index.has_value() ? std::string{} : index.error().message));
+            REQUIRE(index.has_value());
+
+            // A dimension given only as sparse_dim is written back as dim for the factory.
+            std::istringstream sparse_dim_in("");
+            auto sparse_dim = vsag::IndexInspector::Inspect(
+                sparse_dim_in,
+                R"({"type":"sindi_v2","dtype":")" + dtype +
+                    R"(","sparse_dim":16,"index_param":{"term_id_limit":32,)"
+                    R"("term_io":{"type":"memory_io"}}})");
+            REQUIRE(sparse_dim.has_value());
+            REQUIRE(sparse_dim.value().metadata_complete);
+            REQUIRE(vsag::JsonType::Parse(sparse_dim.value().build_params)["dim"].GetInt() == 16);
+            auto sparse_dim_index = vsag::Factory::CreateIndex(sparse_dim.value().index_name,
+                                                               sparse_dim.value().build_params);
+            REQUIRE(sparse_dim_index.has_value());
+
+            // Like the factory, half-precision values need an explicit dim.
+            std::istringstream no_dim_in("");
+            auto no_dim = vsag::IndexInspector::Inspect(
+                no_dim_in, R"({"type":"sindi_v2","dtype":")" + dtype + R"("})");
+            REQUIRE(no_dim.has_value());
+            REQUIRE_FALSE(no_dim.value().metadata_complete);
+
+            std::istringstream zero_dim_in("");
+            auto zero_dim = vsag::IndexInspector::Inspect(
+                zero_dim_in, R"({"type":"sindi_v2","dtype":")" + dtype + R"(","dim":0})");
+            REQUIRE(zero_dim.has_value());
+            REQUIRE_FALSE(zero_dim.value().metadata_complete);
+        }
+    }
+
+    SECTION("dense override with aliases") {
+        const std::string override_params =
+            R"({"type":"hgraph","dtype":"fp32","metric":"l2","dim":16,)"
+            R"("index_param":{"max_degree":16,"base_quantization_type":"fp32"}})";
+        auto result = vsag::IndexInspector::Inspect(empty_in, override_params);
+        INFO("error: " << (result.has_value() ? std::string{} : result.error().message));
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().metadata_complete);
+        REQUIRE(result.value().has_extra_info_size);
+        const auto params = vsag::JsonType::Parse(result.value().build_params);
+        REQUIRE(params["dtype"].GetString() == "float32");
+        REQUIRE(params["metric_type"].GetString() == "l2");
+        auto index =
+            vsag::Factory::CreateIndex(result.value().index_name, result.value().build_params);
+        INFO("create error: " << (index.has_value() ? std::string{} : index.error().message));
+        REQUIRE(index.has_value());
+    }
+}
+
+namespace {
+// Reports positions and seeks relative to the current position or the end, but rejects seeks
+// from the beginning, like some non-file stream buffers.
+class NoAbsoluteSeekBuffer : public std::stringbuf {
+public:
+    explicit NoAbsoluteSeekBuffer(const std::string& data) : std::stringbuf(data) {
+    }
+
+protected:
+    pos_type
+    seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which) override {
+        if (dir == std::ios_base::beg) {
+            return {off_type(-1)};
+        }
+        return std::stringbuf::seekoff(off, dir, which);
+    }
+
+    pos_type
+    seekpos(pos_type /*pos*/, std::ios_base::openmode /*which*/) override {
+        return {off_type(-1)};
+    }
+};
+}  // namespace
+
+TEST_CASE("IndexInspector contains stream failures", "[IndexInspector]") {
+    DenseData data(20, 16);
+    TempIndexFile file("stream_failures");
+    build_index_file(
+        "hgraph",
+        R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{"max_degree":16}})",
+        data.ToDataset(),
+        file.Path());
+
+    SECTION("a stream positioned past its end has no index") {
+        std::ifstream in(file.Path(), std::ios::binary);
+        REQUIRE(in.is_open());
+        in.seekg(0, std::ios::end);
+        const auto size = static_cast<int64_t>(in.tellg());
+        in.seekg(size + 1, std::ios::beg);
+        if (in.good() and static_cast<int64_t>(in.tellg()) == size + 1) {
+            auto result = vsag::IndexInspector::Inspect(in);
+            REQUIRE_FALSE(result.has_value());
+            REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+        }
+    }
+
+    SECTION("a stream that throws on a failed seek does not escape Inspect") {
+        std::ifstream file_in(file.Path(), std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(file_in)),
+                                std::istreambuf_iterator<char>());
+        NoAbsoluteSeekBuffer buffer(bytes);
+        std::istream in(&buffer);
+        in.exceptions(std::ios::failbit | std::ios::badbit);
+
+        std::optional<tl::expected<vsag::IndexFileInfo, vsag::Error>> result;
+        REQUIRE_NOTHROW(result.emplace(vsag::IndexInspector::Inspect(in)));
+        REQUIRE_FALSE(result->has_value());
+    }
+}

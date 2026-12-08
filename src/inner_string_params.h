@@ -251,6 +251,9 @@ const char* const SUPPORT_AUTOTUNE = "support_autotune";
 const char* const DATACELL_OFFSETS = "datacell_offsets";
 const char* const DATACELL_SIZES = "datacell_sizes";
 const char* const BASIC_INFO = "basic_info";
+// Footer metadata key recording the VSAG version that wrote the file; Footer::Write stamps it and
+// IndexInspector reads it back.
+const char* const FOOTER_VERSION_KEY = "_version";
 
 const char* const CODES_TYPE_KEY = "codes_type";
 const char* const FLATTEN_CODES = "flatten";

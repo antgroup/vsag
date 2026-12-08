@@ -83,7 +83,7 @@ UT_SHARD = ""
 ifdef SHARD
   UT_SHARD = $(SHARD)
 endif
-UNITTEST_MODULES := gpu simd common algorithm factory attr datacell layout quantization storage io utils impl
+UNITTEST_MODULES := gpu simd common algorithm analyzer factory attr datacell layout quantization storage io utils impl
 
 
 .PHONY: help
