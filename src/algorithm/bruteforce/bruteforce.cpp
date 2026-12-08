@@ -496,6 +496,23 @@ BruteForce::SearchWithRequest(const SearchRequest& request) const {
 
 DatasetPtr
 BruteForce::SearchWithRequest(const SearchRequest& request, SearchMetrics* metrics) const {
+    return search_with_request(request, metrics, nullptr);
+}
+
+DatasetPtr
+BruteForce::SearchWithParsedParameters(const SearchRequest& request,
+                                       const BruteForceSearchParameters& parameters) const {
+    SearchMetrics metrics;
+    auto result = search_with_request(request, &metrics, &parameters);
+    CHECK_ARGUMENT(AttachSearchMetrics(result, std::move(metrics).Snapshot()),
+                   "search result does not support typed metrics");
+    return result;
+}
+
+DatasetPtr
+BruteForce::search_with_request(const SearchRequest& request,
+                                SearchMetrics* metrics,
+                                const BruteForceSearchParameters* parameters) const {
     ValidateSearchThreshold(request.threshold_);
     std::shared_lock read_lock(this->global_mutex_);
     auto* statistics = metrics == nullptr ? nullptr : &metrics->base;
@@ -544,7 +561,9 @@ BruteForce::SearchWithRequest(const SearchRequest& request, SearchMetrics* metri
     ExecutorPtr executor = nullptr;
     Filter* attr_filter = nullptr;
 
-    auto brute_force_params = BruteForceSearchParameters::FromJson(request.params_str_);
+    const auto brute_force_params = parameters != nullptr
+                                        ? *parameters
+                                        : BruteForceSearchParameters::FromJson(request.params_str_);
     FilterPtr ft =
         this->create_search_filter(request.filter_, brute_force_params.use_extra_info_filter);
 

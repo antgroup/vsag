@@ -57,6 +57,9 @@ public:
     static IVFSearchParameters
     FromJson(const std::string& json_string);
 
+    static IVFSearchParameters
+    FromParsedJson(const JsonType& params);
+
 public:
     static constexpr int64_t DEFAULT_SCAN_BUCKETS_COUNT = 30;
 

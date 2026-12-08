@@ -5,14 +5,14 @@ LazyHGraph 是一个自适应的稠密向量索引：数据量较小时先使用
 后续持续增长”的集合：早期查询保持精确并避免构图开销，规模变大后获得 HGraph 的近似检索
 延迟与量化能力。
 
-- 源码：`src/algorithm/lazy_hgraph.{h,cpp}`
+- 源码：`src/algorithm/lazy_hgraph/` 与 `src/algorithm/lazy_index/`
 - 示例：
   [`examples/cpp/111_index_lazy_hgraph.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/111_index_lazy_hgraph.cpp)
 
 ## 工作方式
 
-1. **Flat 阶段。** 达到阈值前，数据存放在内部 BruteForce 索引中，使用 FP32 向量，
-   搜索结果是精确的。
+1. **Flat 阶段。** 达到阈值前，数据存放在内部 BruteForce 索引中，采用输入浮点精度，
+   执行穷举搜索。
 2. **转换。** 当 `Build` 收到不少于 `transition_threshold` 条向量，或 `Add` 让 flat
    阶段增长到该规模时，LazyHGraph 会用 flat 数据构建内部 HGraph。
 3. **Graph 阶段。** 转换完成后，新增数据与查询都交给内部 HGraph 处理。搜索参数仍使用
@@ -59,8 +59,8 @@ LazyHGraph 的构建参数放在顶层 `lazy_hgraph` 对象中。为了兼容通
 | `transition_threshold` | uint64 | `1000` | 从 flat 阶段转换到 HGraph 的向量数量阈值，必须为正数。 |
 | `hgraph` | object | `{}` | 转换后内部 HGraph 使用的构建参数。见 [HGraph](hgraph.md#构建参数)。 |
 
-LazyHGraph 只支持顶层 `dtype: "float32"`。flat 阶段固定使用 FP32 BruteForce
-存储，不接受单独的 flat 量化参数。
+LazyHGraph 支持稠密 `float32`、`fp16`、`bf16` 输入。flat 阶段的 BruteForce
+存储根据输入 dtype 选择，不接受单独的 flat 量化参数。
 
 ## 搜索参数
 
@@ -95,11 +95,11 @@ LazyHGraph 只支持顶层 `dtype: "float32"`。flat 阶段固定使用 FP32 Bru
 
 ## 何时使用 LazyHGraph
 
-- 稠密 FP32 集合初始较小，并会持续增长。
+- 稠密浮点集合初始较小，并会持续增长。
 - 集合较小时希望获得精确结果。
 - 希望同一个索引在规模变大后自动切换到 HGraph。
 
-如果数据在构建时已经很大、需要非 FP32 输入类型，或希望从第一条插入开始就使用图索引行为，
+如果数据在构建时已经很大，或希望从第一条插入开始就使用图索引行为，
 请直接使用 [HGraph](hgraph.md)。
 
 ## 相关文档

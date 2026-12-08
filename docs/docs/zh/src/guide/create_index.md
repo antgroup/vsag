@@ -54,6 +54,43 @@ auto index = vsag::Factory::CreateIndex("sindi_v2", params).value();
 
 索引特有参数以嵌套对象形式提供，例如 HGraph 在构建期使用 `index_param` 子对象（`hgraph` 保留给 `ef_search` 等查询期参数）。
 
+## 可选的延迟构建（Lazy）
+
+在 `hgraph` 或 `ivf` 上启用顶层 `lazy` 特性，可先使用穷举检索的 BruteForce
+索引，在集合增长后同步构建目标索引。目标索引的构建参数仍放在 `index_param` 中，例如：
+
+```json
+{
+    "dim": 128,
+    "dtype": "float32",
+    "metric_type": "l2",
+    "lazy": {"enabled": true, "transition_threshold": 1000},
+    "index_param": {"base_quantization_type": "fp32", "max_degree": 32}
+}
+```
+
+将上述 JSON 传给 `Factory::CreateIndex("hgraph", params)`。阈值必须为正整数，默认
+`1000`。省略 `lazy` 或设置 `enabled: false` 时使用普通索引。不支持的目标索引及未知
+lazy 参数会被拒绝。
+
+- `Build` 时低于阈值保持 flat，达到阈值直接构建目标索引。`Add` 根据 flat 存活向量数
+  触发单向转换。若转换失败，已经成功写入 flat 的数据仍然存在，后续 `Add` 可重试。
+  转换期间会暂时同时持有两个索引及回放数据。
+- 两阶段均使用目标索引的查询参数子对象（`hgraph` 或 `ivf`）；即使集合较小，也应传入
+  合法的目标查询参数。仅支持单条查询，支持 ID 过滤。不支持 iterator/session、批量查询、
+  `UpdateId` 及流式（streaming）序列化接口。
+- HGraph 支持稠密 `float32`、`fp16`、`bf16` 输入，配置 extra info 时支持其过滤；
+  不支持属性过滤、融合 RaBitQ、增量 PIPNN 和 MCI。仅允许独立的内存 I/O。
+  范围查询和原始向量读取取决于具体配置，调用前请使用 `CheckFeature` 检查。
+- IVF 限定为 FP32 输入及 FP32 基础量化，普通 IVF CPU K-means 分区，每向量一个桶，
+  不支持残差编码、重排、属性、extra info 和桶内图。阈值和训练样本数均不得小于桶数。
+  不支持删除及向量更新，不得启用 `disable_bucket_scan`。
+- Lazy 使用独立的序列化格式，校验目标类型、阶段及配置。反序列化时使用相同的 lazy
+  目标和配置；不能与普通目标索引的文件互换。
+
+旧版 [`lazy_hgraph`](../indexes/lazy_hgraph.md) 入口保留原有嵌套参数、索引身份及序列化格式，
+不得与顶层 `lazy` 参数混用。
+
 ## 示例：创建 HGraph 索引
 
 ```cpp

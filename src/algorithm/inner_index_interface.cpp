@@ -404,6 +404,13 @@ InnerIndexInterface::Deserialize(std::istream& in_stream) {
     try {
         IOStreamReader reader(in_stream);
 
+        uint64_t magic = 0;
+        if (reader.Length() >= sizeof(magic)) {
+            const auto cursor = reader.GetCursor();
+            StreamReader::ReadObj(reader, magic);
+            reader.Seek(cursor);
+            CHECK_ARGUMENT(magic != 0x4C415A59494E4458ULL, "lazy envelope requires a lazy index");
+        }
         auto footer = Footer::Parse(reader);
         if (footer != nullptr) {
             auto metadata = footer->GetMetadata();

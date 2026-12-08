@@ -21,6 +21,7 @@
 #include <mutex>
 #include <vector>
 
+#include "algorithm/lazy_index/lazy_index_storage.h"
 #include "analyzer/analyzer.h"
 #include "dataset_impl.h"
 #include "impl/graph_build_helper.h"
@@ -33,15 +34,6 @@
 #include "vsag/constants.h"
 
 namespace vsag {
-
-namespace {
-
-const char*
-phase_to_string(LazyHGraph::Phase phase) {
-    return phase == LazyHGraph::Phase::FLAT ? "flat" : "graph";
-}
-
-}  // namespace
 
 namespace {
 
@@ -97,12 +89,6 @@ checked_lazy_hgraph_param(const LazyHGraphParameterPtr& param) {
     // Constructor callers pass an owned parameter lvalue and consume this reference immediately.
     // NOLINTNEXTLINE(bugprone-return-const-ref-from-parameter)
     return param;
-}
-
-IndexCommonParam
-make_wrapper_common_param(IndexCommonParam common_param) {
-    common_param.extra_info_size_ = 0;
-    return common_param;
 }
 
 }  // namespace
@@ -164,6 +150,14 @@ LazyHGraph::CheckAndMappingExternalParam(const JsonType& external_param,
         }
     }
 
+    return MapLazyHGraphBackends(hgraph_json, transition_threshold, common_param, true);
+}
+
+LazyHGraphParameterPtr
+MapLazyHGraphBackends(const JsonType& hgraph_json,
+                      uint64_t threshold,
+                      const IndexCommonParam& common_param,
+                      bool preserve_legacy_roundtrip) {
     JsonType flat_json;
     if ((common_param.data_type_ == DataTypes::DATA_TYPE_FP16 or
          common_param.data_type_ == DataTypes::DATA_TYPE_BF16) and
@@ -175,7 +169,17 @@ LazyHGraph::CheckAndMappingExternalParam(const JsonType& external_param,
     auto graph_param = HGraph::CheckAndMappingExternalParam(hgraph_json, common_param);
 
     auto lazy_param = std::make_shared<LazyHGraphParameter>();
-    lazy_param->FromJson(make_lazy_inner_json(transition_threshold, flat_param, graph_param));
+    if (preserve_legacy_roundtrip) {
+        // HGraphParameter::ToJson omits some fields (e.g. build_by_base and graph_type
+        // for ODescent). Do not silently change the behavior of the legacy entry point.
+        lazy_param->FromJson(make_lazy_inner_json(threshold, flat_param, graph_param));
+    } else {
+        lazy_param->transition_threshold = threshold;
+        lazy_param->flat_param = std::static_pointer_cast<BruteForceParameter>(flat_param);
+        lazy_param->graph_param = std::static_pointer_cast<HGraphParameter>(graph_param);
+        // The legacy JSON roundtrip resets this non-serialized field.
+        lazy_param->graph_param->data_type = DataTypes::DATA_TYPE_FLOAT;
+    }
     return lazy_param;
 }
 
@@ -184,295 +188,23 @@ LazyHGraph::LazyHGraph(const ParamPtr& param, const IndexCommonParam& common_par
 }
 
 LazyHGraph::LazyHGraph(const LazyHGraphParameterPtr& param, const IndexCommonParam& common_param)
-    : InnerIndexInterface(checked_lazy_hgraph_param(param),
-                          make_wrapper_common_param(common_param)),
-      transition_threshold_(param->transition_threshold),
-      flat_param_(param->flat_param),
-      graph_param_(param->graph_param),
-      common_param_(common_param) {
-    if ((common_param.data_type_ == DataTypes::DATA_TYPE_FP16 or
-         common_param.data_type_ == DataTypes::DATA_TYPE_BF16) and
-        common_param.metric_ == MetricType::METRIC_TYPE_COSINE) {
-        auto flat = std::dynamic_pointer_cast<BruteForceParameter>(flat_param_);
-        CHECK_ARGUMENT(flat != nullptr and flat->base_codes_param != nullptr,
-                       "half cosine lazy_hgraph requires fp32 flat raw storage");
-        auto quantizer = std::dynamic_pointer_cast<FP32QuantizerParameter>(
-            flat->base_codes_param->quantizer_parameter);
-        CHECK_ARGUMENT(quantizer != nullptr and quantizer->hold_molds,
-                       "half cosine lazy_hgraph requires fp32 flat raw storage");
-    }
-    this->flat_index_ = std::make_shared<BruteForce>(flat_param_, common_param);
-    this->flat_index_->InitFeatures();
-    this->has_raw_vector_ = true;
-}
-
-InnerIndexInterface*
-LazyHGraph::ActiveIndex() const {
-    if (phase_.load(std::memory_order_acquire) == Phase::FLAT) {
-        return flat_index_.get();
-    }
-    CHECK_ARGUMENT(graph_index_ != nullptr, "lazy_hgraph graph index is not initialized");
-    return graph_index_.get();
-}
-
-std::vector<int64_t>
-LazyHGraph::Build(const DatasetPtr& data) {
-    std::unique_lock lock(this->phase_mutex_);
-    CHECK_ARGUMENT(ActiveIndex()->GetNumElements() == 0, "index is not empty");
-    if (static_cast<uint64_t>(data->GetNumElements()) < transition_threshold_) {
-        phase_.store(Phase::FLAT, std::memory_order_release);
-        return flat_index_->Build(data);
-    }
-    graph_index_ = std::make_shared<HGraph>(graph_param_, this->common_param_);
-    graph_index_->InitFeatures();
-    auto failed_ids = graph_index_->Build(data);
-    phase_.store(Phase::GRAPH, std::memory_order_release);
-    flat_index_.reset();
-    return failed_ids;
-}
-
-std::vector<int64_t>
-LazyHGraph::Add(const DatasetPtr& data) {
-    std::vector<int64_t> failed_ids;
-    bool need_transition = false;
-    {
-        std::shared_lock lock(this->phase_mutex_);
-        if (phase_.load(std::memory_order_acquire) == Phase::FLAT) {
-            failed_ids = flat_index_->Add(data);
-            need_transition =
-                static_cast<uint64_t>(flat_index_->GetNumElements()) >= transition_threshold_;
-        } else {
-            failed_ids = graph_index_->Add(data);
-        }
-    }
-    if (need_transition) {
-        TransitionToGraph();
-    }
-    return failed_ids;
-}
-
-void
-LazyHGraph::TransitionToGraph() {
-    std::unique_lock lock(this->phase_mutex_);
-    if (phase_.load(std::memory_order_acquire) == Phase::GRAPH) {
-        return;
-    }
-    auto id_dataset = flat_index_->ExportIDs();
-    if (id_dataset == nullptr) {
-        return;
-    }
-    const auto total = id_dataset->GetNumElements();
-    const auto* ids = id_dataset->GetIds();
-    if (ids == nullptr) {
-        return;
-    }
-    std::vector<int64_t> valid_ids;
-    valid_ids.reserve(static_cast<uint64_t>(total));
-    for (int64_t i = 0; i < total; ++i) {
-        if (flat_index_->CheckIdExist(ids[i])) {
-            valid_ids.emplace_back(ids[i]);
-        }
-    }
-    if (valid_ids.empty()) {
-        return;
-    }
-
-    CHECK_ARGUMENT(valid_ids.size() <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
-                   "lazy_hgraph transition id count is too large");
-    const auto valid_count = static_cast<int64_t>(valid_ids.size());
-
-    auto build_data = flat_index_->GetNativeDataByIds(valid_ids.data(), valid_count);
-    if (build_data == nullptr) {
-        throw VsagException(ErrorType::NO_ENOUGH_MEMORY, "failed to get lazy_hgraph vectors");
-    }
-
-    auto new_graph = GraphBuildHelper::BuildIndexCandidate(
-        [&] { return std::make_shared<HGraph>(graph_param_, this->common_param_); },
-        build_data,
-        "lazy_hgraph transition failed to build all ids");
-    graph_index_ = new_graph;
-    flat_index_.reset();
-    phase_.store(Phase::GRAPH, std::memory_order_release);
-}
-
-DatasetPtr
-LazyHGraph::KnnSearch(const DatasetPtr& query,
-                      int64_t k,
-                      const std::string& parameters,
-                      const FilterPtr& filter) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->KnnSearch(query, k, parameters, filter);
-}
-
-DatasetPtr
-LazyHGraph::RangeSearch(const DatasetPtr& query,
-                        float radius,
-                        const std::string& parameters,
-                        const FilterPtr& filter,
-                        int64_t limited_size) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->RangeSearch(query, radius, parameters, filter, limited_size);
-}
-
-float
-LazyHGraph::CalcDistanceById(const float* query,
-                             int64_t id,
-                             bool calculate_precise_distance) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->CalcDistanceById(query, id, calculate_precise_distance);
-}
-
-DatasetPtr
-LazyHGraph::CalcDistancesById(const float* query,
-                              const int64_t* ids,
-                              int64_t count,
-                              bool calculate_precise_distance,
-                              int64_t topk) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->CalcDistancesById(query, ids, count, calculate_precise_distance, topk);
-}
-
-DatasetPtr
-LazyHGraph::CalcDistancesById(const DatasetPtr& query,
-                              const int64_t* ids,
-                              int64_t count,
-                              bool calculate_precise_distance,
-                              int64_t topk) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->CalcDistancesById(query, ids, count, calculate_precise_distance, topk);
-}
-
-bool
-LazyHGraph::CheckIdExist(int64_t id) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->CheckIdExist(id);
-}
-
-uint32_t
-LazyHGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
-    std::shared_lock lock(this->phase_mutex_);
-    if (phase_.load(std::memory_order_acquire) == Phase::FLAT) {
-        return flat_index_->Remove(ids, RemoveMode::FORCE_REMOVE);
-    }
-    return graph_index_->Remove(ids, mode);
-}
-
-int64_t
-LazyHGraph::GetNumElements() const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->GetNumElements();
-}
-
-int64_t
-LazyHGraph::GetNumberRemoved() const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->GetNumberRemoved();
-}
-
-void
-LazyHGraph::GetVectorByInnerId(InnerIdType inner_id, float* data) const {
-    std::shared_lock lock(this->phase_mutex_);
-    ActiveIndex()->GetVectorByInnerId(inner_id, data);
-}
-
-uint64_t
-LazyHGraph::EstimateMemory(uint64_t num_elements) const {
-    if (num_elements < transition_threshold_) {
-        auto flat_index = std::make_shared<BruteForce>(flat_param_, this->common_param_);
-        return flat_index->EstimateMemory(num_elements);
-    }
-    auto graph_index = std::make_shared<HGraph>(graph_param_, this->common_param_);
-    return graph_index->EstimateMemory(num_elements);
-}
-
-DatasetPtr
-LazyHGraph::ExportIDs() const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->ExportIDs();
-}
-
-DatasetPtr
-LazyHGraph::GetDataByIds(const int64_t* ids, int64_t count) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->GetDataByIds(ids, count);
-}
-
-DatasetPtr
-LazyHGraph::GetDataByIdsWithFlag(const int64_t* ids,
-                                 int64_t count,
-                                 uint64_t selected_data_flag) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->GetDataByIdsWithFlag(ids, count, selected_data_flag);
-}
-
-void
-LazyHGraph::GetExtraInfoByIds(const int64_t* ids, int64_t count, char* extra_infos) const {
-    std::shared_lock lock(this->phase_mutex_);
-    ActiveIndex()->GetExtraInfoByIds(ids, count, extra_infos);
-}
-
-uint64_t
-LazyHGraph::GetMemoryUsage() const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->GetMemoryUsage();
-}
-
-std::string
-LazyHGraph::GetStats() const {
-    std::shared_lock lock(phase_mutex_);
-    auto stats = JsonType::Parse(ActiveIndex()->GetStats());
-    const auto status = stats["_analysis"]["status"].GetString();
-    AddAnalysisMetadata(stats, GetName(), "stats", status);
-    stats["_analysis"]["phase"].SetString(phase_to_string(GetPhase()));
-    stats["_analysis"]["transition_threshold"].SetUint64(transition_threshold_);
-    return stats.Dump(4);
-}
-
-std::string
-LazyHGraph::AnalyzeIndexBySearch(const SearchRequest& request) {
-    std::shared_lock lock(phase_mutex_);
-    auto stats = JsonType::Parse(ActiveIndex()->AnalyzeIndexBySearch(request));
-    const auto status = stats["_analysis"]["status"].GetString();
-    AddAnalysisMetadata(
-        stats, GetName(), "search", status, request.query_->GetNumElements(), request.topk_);
-    stats["_analysis"]["phase"].SetString(phase_to_string(GetPhase()));
-    stats["_analysis"]["transition_threshold"].SetUint64(transition_threshold_);
-    return stats.Dump(4);
-}
-
-DatasetPtr
-LazyHGraph::GetVectorByIds(const int64_t* ids,
-                           int64_t count,
-                           Allocator* specified_allocator) const {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->GetVectorByIds(ids, count, specified_allocator);
+    : LazyIndex(checked_lazy_hgraph_param(param),
+                common_param,
+                param->transition_threshold,
+                param->flat_param,
+                param->graph_param,
+                [](const ParamPtr& target, const IndexCommonParam& common) -> InnerIndexPtr {
+                    return std::make_shared<HGraph>(target, common);
+                }) {
 }
 
 void
 LazyHGraph::Serialize(StreamWriter& writer) const {
-    std::shared_lock lock(this->phase_mutex_);
+    auto index = controller_.Read();
     StreamWriter::WriteObj(writer, LAZY_HGRAPH_MAGIC);
     StreamWriter::WriteObj(writer, LAZY_HGRAPH_VERSION);
-    auto phase = phase_.load(std::memory_order_acquire);
-    auto phase_value = static_cast<uint8_t>(phase);
-    StreamWriter::WriteObj(writer, phase_value);
-    if (phase == Phase::GRAPH) {
-        graph_index_->Serialize(writer);
-    } else {
-        flat_index_->Serialize(writer);
-    }
-}
-
-bool
-LazyHGraph::UpdateExtraInfo(const DatasetPtr& new_base) {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->UpdateExtraInfo(new_base);
-}
-
-bool
-LazyHGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
-    std::shared_lock lock(this->phase_mutex_);
-    return ActiveIndex()->UpdateVector(id, new_base, force_update);
+    StreamWriter::WriteObj(writer, static_cast<uint8_t>(GetPhase()));
+    index->Serialize(writer);
 }
 
 void
@@ -488,20 +220,8 @@ LazyHGraph::Deserialize(StreamReader& reader) {
     StreamReader::ReadObj(reader, phase_value);
     CHECK_ARGUMENT(phase_value <= static_cast<uint8_t>(Phase::GRAPH), "invalid lazy_hgraph phase");
     auto phase = static_cast<Phase>(phase_value);
-    std::unique_lock lock(this->phase_mutex_);
-    if (phase == Phase::FLAT) {
-        flat_index_ = std::make_shared<BruteForce>(flat_param_, this->common_param_);
-        flat_index_->InitFeatures();
-        flat_index_->Deserialize(reader);
-        graph_index_.reset();
-        phase_.store(Phase::FLAT, std::memory_order_release);
-        return;
-    }
-    graph_index_ = std::make_shared<HGraph>(graph_param_, this->common_param_);
-    graph_index_->InitFeatures();
-    graph_index_->Deserialize(reader);
-    flat_index_.reset();
-    phase_.store(Phase::GRAPH, std::memory_order_release);
+    controller_.Restore(
+        phase, reader, [this] { return std::make_shared<BruteForce>(flat_param_, common_param_); });
 }
 
 void
