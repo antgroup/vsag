@@ -3016,7 +3016,7 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
                    key == PIPNN_PARAMETER_LEADER_SAMPLE_RATE or key == PIPNN_PARAMETER_FANOUT or
                    key == PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT or
                    key == PIPNN_PARAMETER_HASH_PLANE_COUNT or
-                   key == PIPNN_PARAMETER_RESERVOIR_SIZE or
+                   key == PIPNN_PARAMETER_RESERVOIR_SIZE or key == PIPNN_PARAMETER_CNG_REVERSE or
                    key == PIPNN_PARAMETER_ADAPTIVE_PRUNING or
                    key == PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP or
                    key == PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE) {

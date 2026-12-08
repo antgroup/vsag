@@ -3162,7 +3162,8 @@ TEST_CASE("Pyramid maps SAQ parameters", "[ut][pyramid][SAQ]") {
 
 TEST_CASE("Pyramid fused split searches shared codes across root and path graphs",
           "[ut][pyramid][pyramid_fused_split]") {
-    const int bits = GENERATE(1, 3);
+    const auto [bits, cng_reverse] =
+        GENERATE(table<int, bool>({{1, false}, {3, false}, {3, true}}));
     const bool streaming = GENERATE(false, true);
     const bool duplicates = GENERATE(false, true);
     constexpr int64_t dim = 64;
@@ -3179,6 +3180,9 @@ TEST_CASE("Pyramid fused split searches shared codes across root and path graphs
         "rabitq_bits_per_dim_query":32,"use_reorder":true,"max_degree":64,
         "graph_type":"pipnn","root_graph_type":"multi_layer","index_min_size":8
     })");
+    if (cng_reverse) {
+        config["pipnn_cng_reverse"].SetBool(true);
+    }
     config["support_duplicate"].SetBool(duplicates);
     config["rabitq_bits_per_dim_base"].SetInt(bits);
     config["rabitq_bits_per_dim_precise"].SetInt(8 - bits);

@@ -140,6 +140,7 @@ FP16 或 BF16 的单向量存储码占 `2 * dim` 字节，FP32 则占 `4 * dim` 
 | `pipnn_reservoir_size` | int | `64` | 最终剪枝前每个点保留的候选槽数；实际容量至少为 `max_degree` |
 | `pipnn_adaptive_pruning` | bool | `false` | 在 L2 批量构图时使用与 HGraph 共享的 PiPNN 动态 alpha 选择器 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | PiPNN 选择器的 alpha 调整步长 |
+| `pipnn_cng_reverse` | bool | `false` | 对 `graph_type: "pipnn"` 的 L2 批量构图启用 Alpha-CNG 剪枝和反向插边。 |
 | `pipnn_build_quantization_type` | string | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与 SIMD 加速，要求 `dim <= 65535`） |
 | `no_build_levels` | int[] | `[]` | 跳过构图的层级（从根节点开始的 0-based 下标） |
 | `use_reorder` | bool | `false` | 是否保留高精度副本用于精排 |
@@ -220,6 +221,12 @@ PiPNN 支持 `dtype: "float32"`、`"float16"` 或 `"bfloat16"`，以及
 `alpha + 3*step` 有限。零步长保持固定 alpha 的 PiPNN 选边结果。
 加载已启用策略的索引时，策略、基础 alpha、步长和 hierarchy 配置必须匹配；
 旧索引缺少这些字段时默认关闭。改变已有索引的策略需要重建。
+
+### PiPNN 的 Alpha-CNG 剪枝和反向插边
+
+在 `index_param` 中设置 `pipnn_cng_reverse: true` 后，PiPNN 对根节点底图和路径子图执行平方 L2 Alpha-CNG 剪枝和反向插边。此时分叶参数默认取 `[10, 3]`，构图精度默认取 `sq8_local`。显式配置可覆盖这两项默认值。多层根图的上层导航图仍由 ODescent 构建。
+
+请保持 `pipnn_adaptive_pruning` 和 `pipnn_incremental_add` 关闭。使用 fused RaBitQ 3+5 时，可在下方 Pyramid fused split 示例中加入该开关，并保持 `max_degree` 为 64。重新加载索引时，开关取值应与构建时一致。
 
 ### RaBitQ split 配置
 

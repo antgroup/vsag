@@ -275,6 +275,14 @@ PyramidParameters::FromJson(const JsonType& json) {
 
     this->pipnn_param = PiPNNGraphBuilderParameter{};
     this->graph_type = graph_json[GRAPH_TYPE_KEY].GetString();
+    if (graph_json.Contains(PIPNN_PARAMETER_CNG_REVERSE)) {
+        const auto enabled = graph_json[PIPNN_PARAMETER_CNG_REVERSE];
+        CHECK_ARGUMENT(enabled.IsBool(), "pipnn_cng_reverse must be a boolean");
+        if (enabled.GetBool()) {
+            CHECK_ARGUMENT(this->graph_type == GRAPH_TYPE_VALUE_PIPNN,
+                           "pipnn_cng_reverse requires graph_type=pipnn");
+        }
+    }
     if (graph_json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING) and
         graph_json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()) {
         CHECK_ARGUMENT(this->graph_type == GRAPH_TYPE_VALUE_PIPNN,
@@ -490,6 +498,7 @@ PyramidParameters::CheckCompatibility(const ParamPtr& other) const {
     if (!pipnn_param.CanLoadIncremental(p->pipnn_param)) {
         return false;
     }
+    CHECK_FIELD_EQ(*this, *p, pipnn_param.cng_reverse);
     CHECK_FIELD_EQ(*this, *p, pipnn_param.adaptive_pruning);
     if (pipnn_param.adaptive_pruning) {
         CHECK_FIELD_EQ(*this, *p, graph_type);
