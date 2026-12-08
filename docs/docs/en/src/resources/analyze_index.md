@@ -27,6 +27,9 @@ pyvsag-analyze-index -i index.bin \
     --search_parameter '{"hgraph": {"ef_search": 128}}' \
     --topk 50 --format text
 
+# Static analysis of a SINDI index with its sparse base.
+pyvsag-analyze-index -i sindi.bin --base_path base.bin > report.json
+
 # Reuse or generate ground truth and keep the report in a file.
 pyvsag-analyze-index -i index.bin --query_path queries.bin \
     --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
@@ -45,18 +48,23 @@ the same option).
 | `--build_parameter` | `--build-parameter`, `-bp` | Build parameter JSON. Only needed for files whose footer does not record enough metadata to reopen them. |
 | `--query_path` | `--query-path`, `-qp` | Query dataset path. Without it only the static analysis runs. |
 | `--query_data_type` | `--query-data-type` | `auto` (default), `dense`, `sparse`, `npy`, `fvecs`, `bvecs` or `ivecs`. `auto` detects the layout; `dense` is the VSAG `(uint32 rows, uint32 dim, values...)` layout and `sparse` is CSR. |
-| `--base_path` | `--base-path` | Base dataset used to compute exact ground truth. |
+| `--base_path` | `--base-path` | Base dataset: used to compute exact ground truth for the query analysis, or as the base of the static analysis when no query is given (SINDI only). |
 | `--groundtruth_path` | `--groundtruth-path` | Existing ground truth file (`uint32 rows, uint32 k, int32 ids, float32 distances`). |
 | `--save_groundtruth_path` | `--save-groundtruth-path` | Writes the ground truth the analyzer generated to this path. |
-| `--search_parameter` | `--search-parameter`, `-sp` | Search parameter JSON, for example `{"hgraph": {"ef_search": 128}}`. Omitted means the binding's default for the index type. |
+| `--search_parameter` | `--search-parameter`, `-sp` | Search parameter JSON, for example `{"hgraph": {"ef_search": 128}}`. Omitted means the binding's default for the index type; it is also passed to the SINDI static analysis run with `--base_path`. |
 | `--topk` | `--top-k`, `-k` | Neighbors kept per query (default `100`, the same as the C++ tool). |
 | `--max_queries` | `--max-queries` | Analyzes only the first N queries. |
 | `--format` | | `text`, `json`, `markdown` or `html` (default `json`). |
 | `--output` | `-o` | Writes the rendered report to this file instead of stdout. |
 | `--quiet` | `-q` | Turns the native VSAG logger off. |
 
-`--base_path`, `--groundtruth_path`, `--save_groundtruth_path`, `--search_parameter` and
-`--max_queries` require `--query_path`.
+`--groundtruth_path`, `--save_groundtruth_path` and `--max_queries` require `--query_path`.
+`--base_path` also works without it: for a SINDI index the static analysis then computes the
+base-dependent metrics, and for every other index the option is ignored with a warning on
+stderr. `--search_parameter` needs `--query_path` or `--base_path`.
+
+Dense query datasets are decoded as float32 and converted to the index's native representation,
+so `-qp` works for `float16` and `bfloat16` indexes as well.
 
 ### Output
 

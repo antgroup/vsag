@@ -25,6 +25,9 @@ pyvsag-analyze-index -i index.bin \
     --search_parameter '{"hgraph": {"ef_search": 128}}' \
     --topk 50 --format text
 
+# 使用 sparse base 对 SINDI 索引做静态分析。
+pyvsag-analyze-index -i sindi.bin --base_path base.bin > report.json
+
 # 复用或生成标准答案，并把报告写入文件。
 pyvsag-analyze-index -i index.bin --query_path queries.bin \
     --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
@@ -42,18 +45,23 @@ pyvsag-analyze-index -i index.bin --query_path queries.bin \
 | `--build_parameter` | `--build-parameter`、`-bp` | 构建参数 JSON。仅当文件尾部的元信息不足以自行重开索引时才需要。 |
 | `--query_path` | `--query-path`、`-qp` | 查询数据集路径。不提供时只做静态分析。 |
 | `--query_data_type` | `--query-data-type` | `auto`（默认）、`dense`、`sparse`、`npy`、`fvecs`、`bvecs` 或 `ivecs`。`auto` 自动识别格式；`dense` 为 VSAG 的 `(uint32 rows, uint32 dim, values...)` 布局，`sparse` 为 CSR。 |
-| `--base_path` | `--base-path` | 用于计算精确标准答案的底库数据集。 |
+| `--base_path` | `--base-path` | 底库数据集：查询分析时用于计算精确标准答案；不提供查询时作为静态分析的底库（仅 SINDI）。 |
 | `--groundtruth_path` | `--groundtruth-path` | 已有的标准答案文件（`uint32 rows, uint32 k, int32 ids, float32 distances`）。 |
 | `--save_groundtruth_path` | `--save-groundtruth-path` | 将分析器生成的标准答案写出到该路径。 |
-| `--search_parameter` | `--search-parameter`、`-sp` | 搜索参数 JSON，例如 `{"hgraph": {"ef_search": 128}}`。省略时使用绑定层针对该索引类型的默认值。 |
+| `--search_parameter` | `--search-parameter`、`-sp` | 搜索参数 JSON，例如 `{"hgraph": {"ef_search": 128}}`。省略时使用绑定层针对该索引类型的默认值；配合 `--base_path` 做 SINDI 静态分析时也会使用。 |
 | `--topk` | `--top-k`、`-k` | 每个查询保留的近邻数（默认 `100`，与 C++ 工具一致）。 |
 | `--max_queries` | `--max-queries` | 只分析前 N 个查询。 |
 | `--format` | | `text`、`json`、`markdown` 或 `html`（默认 `json`）。 |
 | `--output` | `-o` | 将渲染后的报告写入文件而不是标准输出。 |
 | `--quiet` | `-q` | 关闭 VSAG 原生日志。 |
 
-`--base_path`、`--groundtruth_path`、`--save_groundtruth_path`、`--search_parameter` 与
-`--max_queries` 必须与 `--query_path` 一起使用。
+`--groundtruth_path`、`--save_groundtruth_path` 与 `--max_queries` 必须与 `--query_path`
+一起使用。`--base_path` 也可以单独使用：对 SINDI 索引，静态分析会据此计算依赖底库的指标；
+对其他索引则该选项被忽略，并在标准错误上给出警告。`--search_parameter` 需要与
+`--query_path` 或 `--base_path` 一起使用。
+
+稠密查询数据集统一按 float32 解码，再转换成索引的原生表示，因此 `-qp` 同样适用于 `float16`
+与 `bfloat16` 索引。
 
 ### 输出
 

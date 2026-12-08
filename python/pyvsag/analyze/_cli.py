@@ -104,7 +104,10 @@ def _build_parser():
         "--base_path",
         "--base-path",
         dest="base_path",
-        help="base dataset used to compute exact ground truth",
+        help=(
+            "base dataset: exact ground truth for the search analysis, or the base of the "
+            "static analysis when no query is given (SINDI only)"
+        ),
     )
     parser.add_argument(
         "--groundtruth_path",
@@ -123,7 +126,10 @@ def _build_parser():
         "--search-parameter",
         "-sp",
         dest="search_parameter",
-        help="search parameter JSON, for example '{\"hgraph\": {\"ef_search\": 128}}'",
+        help=(
+            "search parameter JSON, for example '{\"hgraph\": {\"ef_search\": 128}}'; it is "
+            "also passed to the SINDI static analysis run with --base_path"
+        ),
     )
     parser.add_argument(
         "--topk",
@@ -189,15 +195,11 @@ def _validate(parser, args):
     if args.max_queries is not None and args.max_queries < 1:
         parser.error("--max_queries must be a positive integer, got %d" % (args.max_queries,))
     if args.query_path is None:
-        for option in (
-            "--base_path",
-            "--groundtruth_path",
-            "--save_groundtruth_path",
-            "--search_parameter",
-            "--max_queries",
-        ):
+        for option in ("--groundtruth_path", "--save_groundtruth_path", "--max_queries"):
             if getattr(args, option.replace("--", "").replace("-", "_")) is not None:
                 parser.error("%s requires --query_path" % (option,))
+        if args.base_path is None and args.search_parameter is not None:
+            parser.error("--search_parameter requires --query_path or --base_path")
     return args
 
 
@@ -239,6 +241,63 @@ def _slice_sparse(matrix, limit):
     )
 
 
+def _bfloat16_bits(values):
+    """Return the raw bfloat16 bit patterns of the float32 ``values``.
+
+    The conversion rounds to nearest, ties to even, on the 16 dropped bits (the same rule as
+    :c:func:`float` to ``bfloat16_t``). NaNs keep their exponent and get the quiet bit set, so a
+    float32 NaN whose mantissa lives entirely in the dropped bits does not turn into infinity.
+    """
+    bits = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+    nan = (bits & 0x7F800000) == 0x7F800000
+    nan &= (bits & 0x007FFFFF) != 0
+    rounded = np.where(nan, (bits >> 16) | 0x0040, rounded)
+    return np.ascontiguousarray(rounded, dtype=np.uint16)
+
+
+def _native_dense_queries(index, queries):
+    """Return ``queries`` in the raw layout :meth:`pyvsag.Index.analyze` requires.
+
+    :func:`read_vectors` always decodes float16 and bfloat16 datasets to float32, but
+    ``analyze`` takes half precision vectors as ``numpy.float16`` and bfloat16 vectors as the
+    raw bit patterns in a ``numpy.uint16`` matrix.
+    """
+    dtype = getattr(index, "_dtype", None)
+    if dtype == "float16":
+        return queries if queries.dtype == np.dtype(np.float16) else queries.astype(np.float16)
+    if dtype == "bfloat16":
+        return queries if queries.dtype == np.dtype(np.uint16) else _bfloat16_bits(queries)
+    return queries
+
+
+def _query_argument(index, args):
+    """Return ``(queries, truncated)`` for the query dataset of the run."""
+    kind = None if args.query_data_type == "auto" else args.query_data_type
+    queries = read_vectors(
+        args.query_path,
+        kind=kind,
+        dtype=getattr(index, "_dtype", None),
+        dim=getattr(index, "_dim", None),
+    )
+    sparse = isinstance(queries, SparseMatrix)
+    if sparse:
+        total = queries.rows
+    else:
+        total = int(queries.shape[0])
+        queries = np.ascontiguousarray(queries)
+    limit = args.max_queries
+    truncated = limit is not None and limit < total
+    if truncated:
+        if sparse:
+            queries = _slice_sparse(queries, limit)
+        else:
+            queries = np.ascontiguousarray(queries[:limit])
+    if sparse:
+        return queries, truncated
+    return _native_dense_queries(index, queries), truncated
+
+
 def _index_info(index, path):
     """Return the index information block of the report."""
     info = {}
@@ -263,27 +322,6 @@ def _index_info(index, path):
         "metric_type": info.get("metric_type"),
         "vsag_version": info.get("vsag_version"),
     }
-
-
-def _query_argument(index, args):
-    """Return ``(queries, truncated)`` for the query dataset of the run."""
-    kind = None if args.query_data_type == "auto" else args.query_data_type
-    queries = read_vectors(
-        args.query_path,
-        kind=kind,
-        dtype=getattr(index, "_dtype", None),
-        dim=getattr(index, "_dim", None),
-    )
-    sparse = isinstance(queries, SparseMatrix)
-    total = queries.rows if sparse else int(queries.shape[0])
-    limit = args.max_queries
-    if limit is not None and limit < total:
-        if sparse:
-            return _slice_sparse(queries, limit), True
-        return np.ascontiguousarray(queries[:limit]), True
-    if sparse:
-        return queries, False
-    return np.ascontiguousarray(queries), False
 
 
 def _groundtruth_argument(path, truncated, limit):
@@ -318,12 +356,34 @@ def _analyze(index, args):
     )
 
 
+_BASE_PATH_WARNING = (
+    "pyvsag-analyze-index: warning: --base_path is only used by SINDI static analysis and for "
+    "search analysis; ignoring it for the static analysis of this %s index\n"
+)
+
+
+def _static_stats(index, args):
+    """Return the static analysis of ``index``, using ``--base_path`` for SINDI only.
+
+    ``--base_path`` without ``--query_path`` mirrors the C++ ``analyze_index`` tool: SINDI
+    computes the base-dependent static metrics, every other index ignores the option and gets a
+    note on stderr instead of a silently different report.
+    """
+    if args.base_path is None:
+        return index.get_stats()
+    name = getattr(index, "_name", "") or ""
+    if name.lower() == "sindi":
+        return index.get_stats(base=args.base_path, parameters=args.search_parameter)
+    sys.stderr.write(_BASE_PATH_WARNING % (name or "unknown",))
+    return index.get_stats()
+
+
 def _run(args, stdout_descriptor):
     """Load the index, analyze it and write the report; return the exit status."""
     if args.quiet:
         set_logger_off()
     index = Index.from_file(args.index_path, args.build_parameter)
-    stats = index.get_stats()
+    stats = _static_stats(index, args)
     analysis = _analyze(index, args)
     report = build_report(stats=stats, analysis=analysis, index=_index_info(index, args.index_path))
     text = render_report(report, args.format)
