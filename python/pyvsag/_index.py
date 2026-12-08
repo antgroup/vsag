@@ -92,7 +92,9 @@ def _positive_int(value, name):
 def _default_analyze_parameters(name, k):
     """Search parameters used by analyze when the caller passes none."""
     # HGraph and Pyramid reject a parameter string without their own object holding a positive
-    # ef_search; the other analyzers accept an empty object.
+    # ef_search; the other analyzers accept an empty object. The name is compared lowercased
+    # because the native factory lowercases index names while Index keeps the caller's spelling.
+    name = name.lower()
     if name in ("hgraph", "pyramid"):
         return {name: {"ef_search": max(100, k)}}
     return {}
@@ -726,16 +728,36 @@ class Index:
         """Load the index from a file written by save."""
         _check(lib.vsag_index_deserialize_file(self._handle, os.fsencode(filename)), "load failed")
 
-    def get_stats(self):
+    def get_stats(self, base=None, parameters=None):
         """Return the static analysis of the index, rendered as a dict.
 
         The dict carries the index-specific metrics and an ``_analysis`` object describing the
         report (``analysis_type`` is ``"stats"``). Indexes that do not support static analysis
         raise an error.
+
+        ``base`` supplies the base data that some metrics need: a path to a file in the
+        ``analyze.base_path`` layout, or an in-memory array written to a temporary file for the
+        duration of the call (a CSR triple for a sparse index). Only SINDI uses it; passing it
+        for another index raises ValueError. ``parameters`` holds the search parameters the
+        metrics use (default: none).
         """
+        if base is not None and self._name.lower() != "sindi":
+            raise ValueError("base is only used by SINDI static analysis")
         out = ffi.new("char**")
-        err = lib.vsag_index_get_stats(self._handle, out)
-        return _take_json(err, out, "get_stats failed")
+        if base is None and parameters is None:
+            err = lib.vsag_index_get_stats(self._handle, out)
+            return _take_json(err, out, "get_stats failed")
+        # Base-dependent metrics come from the analyze.base_path file, the way the analyze tool
+        # reads them: a static analysis on the query-less path of AnalyzeIndexBySearch.
+        with tempfile.TemporaryDirectory(prefix="vsag-stats-") as directory:
+            options = []
+            if base is not None:
+                options.append(("base_path", self._analyze_base_path(directory, base)))
+            params = _merge_analyze_parameters(parameters, options)
+            err = lib.vsag_index_analyze_by_search(
+                self._handle, ffi.NULL, 0, params.encode(), ffi.NULL, out
+            )
+            return _take_json(err, out, "get_stats failed")
 
     def supports(self, feature):
         """Return whether the index supports a named feature.

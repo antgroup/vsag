@@ -204,7 +204,7 @@ new_index.load("index.bin")
 
 | 接口 | 返回值 | 用途 |
 | --- | --- | --- |
-| `index.get_stats()` | `dict` | 索引的静态结构与健康度指标。 |
+| `index.get_stats(base=None, parameters=None)` | `dict` | 索引的静态结构与健康度指标；`base` 可补充 SINDI 的底库相关指标。 |
 | `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | 对 `queries` 执行搜索，每个查询保留 `k` 个近邻，并报告召回率与时延。 |
 | `index.supports(feature)` | `bool` | 索引是否支持指定特性，例如 `"get_stats"`、`"analyze_index_by_search"`、`"knn_search"` 或 `"serialize_file"`。名称未知时抛出 `ValueError`。 |
 | `Index.from_file(path, build_parameter=None)` | `Index` | 重新打开已保存的索引文件，名称、数据类型与维度取自文件。 |
@@ -228,6 +228,19 @@ new_index.load("index.bin")
 `analysis_type` 在 `get_stats` 中为 `"stats"`，在 `analyze` 中为 `"search"`。`status` 为 `complete`
 表示所有可用指标都已计算，`partial` 表示部分指标被记录在 `_analysis.skipped` 中，
 `not_applicable` 表示请求合法但没有任何指标可计算（例如对空索引做查询分析）。
+
+### 静态分析
+
+`get_stats()` 报告索引在不执行搜索时已知的信息。部分指标需要原始向量，而索引只保留有损形式：
+`base` 用于提供这些向量，既可以是 `analyze.base_path` 布局的文件路径，也可以是调用期间写入
+临时文件的内存数组（稀疏索引为 CSR 三元组）。只有 SINDI 会使用它——此时会像 `analyze_index`
+工具一样报告 `recall_base` 等底库相关指标；对其它索引传入 `base` 会抛出 `ValueError`。
+`parameters` 是这些指标使用的搜索参数。
+
+```python
+stats = index.get_stats(base=(index_pointers, indices, values))
+print(stats["recall_base"], stats["mean_doc_retained"])
+```
 
 ### 查询分析
 

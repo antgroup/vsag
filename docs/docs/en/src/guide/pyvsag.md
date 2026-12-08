@@ -236,7 +236,7 @@ the index or changes its configuration.
 
 | API | Returns | Purpose |
 | --- | --- | --- |
-| `index.get_stats()` | `dict` | Static structure and health metrics of the index. |
+| `index.get_stats(base=None, parameters=None)` | `dict` | Static structure and health metrics of the index. `base` adds the base-dependent SINDI metrics. |
 | `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | Searches `queries`, keeps `k` neighbors per query and reports recall and latency. |
 | `index.supports(feature)` | `bool` | Whether the index supports a named feature such as `"get_stats"`, `"analyze_index_by_search"`, `"knn_search"` or `"serialize_file"`. An unknown name raises `ValueError`. |
 | `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved index file; the name, dtype and dimension come from the file. |
@@ -261,6 +261,21 @@ Every statistics and analysis document carries an `_analysis` object:
 when every applicable metric was computed, `partial` when some are listed under
 `_analysis.skipped`, and `not_applicable` when the request is valid but nothing can be computed
 (for example, search analysis of an empty index).
+
+### Static analysis
+
+`get_stats()` reports what the index knows about itself without running a search. Some metrics
+need the original vectors, which the index only keeps in lossy form: `base` supplies them, as a
+path to a file in the `analyze.base_path` layout or as an in-memory array (a CSR triple for a
+sparse index) written to a temporary file for the duration of the call. Only SINDI consumes it —
+it then reports `recall_base` and the other base-dependent metrics, exactly like the
+`analyze_index` tool; passing `base` for another index raises `ValueError`. `parameters` carries
+the search parameters those metrics use.
+
+```python
+stats = index.get_stats(base=(index_pointers, indices, values))
+print(stats["recall_base"], stats["mean_doc_retained"])
+```
 
 ### Query analysis
 

@@ -133,6 +133,12 @@ dataset 是对调用方内存的视图，既可描述底库数据，也可描述
 ground truth 时的召回率、耗时，以及 `_analysis` 元数据块。`parameters` 是搜索参数，`filter`
 可为 `NULL`。
 
+传入 `k = 0` 且 `query` 为 `NULL` 时改走静态分析：索引报告它在没有查询时能计算的统计信息，
+包括根据 `analyze.base_path` 指定文件推导出的 SINDI 底库相关指标（与 `analyze_index` 工具对
+已构建索引输出的值相同）。无法在没有查询时做分析的索引返回 `VSAG_INVALID_ARGUMENT`；
+`k = 0` 但带了查询、`k > 0` 但 `query` 为 `NULL`、以及 `k` 为负数，同样返回
+`VSAG_INVALID_ARGUMENT`。
+
 `vsag_inspect_index_file(file_path, &json)` 读取序列化索引文件的 footer，返回 JSON 描述——
 `index_name`、`build_params`、`dim`、`data_type`、`metric_type`、`extra_info_size`、
 `has_footer`、`metadata_complete` 等——而无需重建索引。文件不存在返回 `VSAG_MISSING_FILE`，

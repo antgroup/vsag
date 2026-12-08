@@ -157,6 +157,18 @@ def _write_groundtruth(path, ids):
         np.zeros(ids.shape, dtype=np.float32).tofile(stream)
 
 
+def _write_sparse_base(path, ptrs, indices, values):
+    """Write the ``analyze.base_path`` sparse CSR layout."""
+    rows = int(ptrs.shape[0]) - 1
+    nnz = int(indices.shape[0])
+    cols = int(indices.max()) + 1 if nnz else 1
+    with open(path, "wb") as stream:
+        np.array([rows, cols, nnz], dtype=np.int64).tofile(stream)
+        np.ascontiguousarray(ptrs, dtype=np.int64).tofile(stream)
+        np.ascontiguousarray(indices, dtype=np.int32).tofile(stream)
+        np.asarray(values, dtype=np.float32).tofile(stream)
+
+
 @pytest.fixture(scope="module")
 def hgraph_index():
     base, ids, _ = _dense_dataset()
@@ -211,6 +223,18 @@ def test_hgraph_analyze_with_queries(hgraph_index):
     assert analysis["sample_count"] == QUERY_COUNT
     assert 0.0 <= report["recall_query"] <= 1.0
     assert report["time_cost_query"] >= 0.0
+
+
+def test_upper_case_index_name_uses_default_parameters():
+    """A caller's spelling of the index name must not disable the analyze defaults."""
+    base, ids, queries = _dense_dataset()
+    index = pyvsag.Index("HGraph", HGRAPH_PARAMS)
+    index.build(base, ids, COUNT, DIM)
+
+    report = index.analyze(queries, TOPK)
+    assert report["_analysis"]["analysis_type"] == "search"
+    assert report["_analysis"]["index_type"] == "hgraph"
+    assert 0.0 <= report["recall_query"] <= 1.0
 
 
 def test_hgraph_analyze_with_base_and_groundtruth(hgraph_index, tmp_path):
@@ -299,6 +323,37 @@ def test_sindi_analyze_sparse_queries(sindi_index):
 
     report = sindi_index.analyze((q_ptrs, q_indices, q_values), TOPK, base=(ptrs, indices, values))
     assert report["_analysis"]["reference"] == "exact"
+
+
+def test_sindi_get_stats_with_base(sindi_index, tmp_path):
+    ptrs, indices, values = _sparse_dataset()
+    # Without the original vectors the base-dependent metrics are reported as skipped.
+    plain = sindi_index.get_stats()
+    assert "skipped_reason" in plain["recall_base"]
+
+    stats = sindi_index.get_stats(base=(ptrs, indices, values))
+    assert stats["_analysis"]["analysis_type"] == "stats"
+    assert stats["_analysis"]["index_type"] == "sindi"
+    assert stats["total_count"] == COUNT
+    # These metrics need the original vectors, which only the base provides.
+    assert 0.0 <= stats["recall_base"] <= 1.0
+    assert 0.0 <= stats["mean_doc_retained"]["mean"] <= 1.0
+
+    base_path = tmp_path / "base.csr"
+    _write_sparse_base(base_path, ptrs, indices, values)
+    from_path = sindi_index.get_stats(base=base_path)
+    # The analyzer samples base queries randomly, so only the metric's presence is stable.
+    assert 0.0 <= from_path["recall_base"] <= 1.0
+
+    # Search parameters reach the statistics the same way they reach analyze.
+    tuned = sindi_index.get_stats(base=base_path, parameters={"sindi": {"n_candidate": 100}})
+    assert tuned["recall_base"] >= 0.0
+
+
+def test_get_stats_rejects_base_for_other_indexes(hgraph_index):
+    base, _, _ = _dense_dataset()
+    with pytest.raises(ValueError, match="base is only used by SINDI"):
+        hgraph_index.get_stats(base=base)
 
 
 def test_sindi_from_file(sindi_index, tmp_path):

@@ -142,6 +142,13 @@ report with the search behavior: average distance, recall when ground truth is a
 cost and the `_analysis` metadata block. `parameters` holds search parameters and `filter` may be
 `NULL`.
 
+Passing `k = 0` with a `NULL` query asks for static analysis instead: the index reports the
+statistics it computes without a query, including the base-dependent SINDI metrics derived from
+the file named by the `analyze.base_path` parameter (the same values the `analyze_index` tool
+prints for a built index). An index whose analysis cannot run without a query returns
+`VSAG_INVALID_ARGUMENT`; `k = 0` with a query, `k > 0` with a `NULL` query and a negative `k` are
+rejected with `VSAG_INVALID_ARGUMENT` as well.
+
 `vsag_inspect_index_file(file_path, &json)` reads the footer of a serialized index file and
 returns a JSON description — `index_name`, `build_params`, `dim`, `data_type`, `metric_type`,
 `extra_info_size`, `has_footer`, `metadata_complete`, ... — without rebuilding the index. A
