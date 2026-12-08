@@ -439,6 +439,73 @@ TEST_CASE("IndexInspector prefers the build parameter override", "[IndexInspecto
             vsag::JsonType::Parse(override_params).Dump());
 }
 
+TEST_CASE("IndexInspector resolves the index type of an override without one", "[IndexInspector]") {
+    constexpr int64_t kDim = 16;
+    DenseData data(20, kDim);
+    // Exactly the parameter a caller hands to Factory::CreateIndex(): it names the index only
+    // implicitly, through its inner parameter object.
+    const std::string factory_params =
+        R"({"dtype":"float32","metric_type":"l2","dim":16,)"
+        R"("index_param":{"base_quantization_type":"fp32","max_degree":16,)"
+        R"("ef_construction":100}})";
+
+    SECTION("the footer supplies the type the override omits") {
+        TempIndexFile file("override_footer_type");
+        const auto original =
+            build_and_serialize("hgraph", factory_params, data.ToDataset(), file.Path());
+
+        auto result = vsag::IndexInspector::InspectFile(file.Path(), factory_params);
+        REQUIRE(result.has_value());
+        const auto& info = result.value();
+        REQUIRE(info.index_name == "hgraph");
+        REQUIRE(info.from_override);
+        REQUIRE(info.has_footer);
+        REQUIRE(info.metadata_complete);
+
+        auto loaded = vsag::IndexInspector::LoadFile(file.Path(), factory_params);
+        INFO("load error: " << (loaded.has_value() ? std::string{} : loaded.error().message));
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded.value()->GetNumElements() == original->GetNumElements());
+    }
+
+    SECTION("an explicit type in the override wins over the footer") {
+        TempIndexFile file("override_explicit_type");
+        build_and_serialize("hgraph", factory_params, data.ToDataset(), file.Path());
+
+        // Top-level "type".
+        auto with_type = vsag::IndexInspector::InspectFile(
+            file.Path(),
+            R"({"type":"brute_force","dtype":"float32","metric_type":"l2","dim":16,)"
+            R"("index_param":{"base_quantization_type":"fp32"}})");
+        REQUIRE(with_type.has_value());
+        REQUIRE(with_type.value().index_name == "brute_force");
+
+        // index_param.type.
+        auto with_inner_type =
+            vsag::IndexInspector::InspectFile(file.Path(),
+                                              R"({"dtype":"float32","metric_type":"l2","dim":16,)"
+                                              R"("index_param":{"type":"ivf","buckets_count":4,)"
+                                              R"("base_quantization_type":"fp32"}})");
+        REQUIRE(with_inner_type.has_value());
+        REQUIRE(with_inner_type.value().index_name == "ivf");
+    }
+
+    SECTION("a file without a footer keeps the heuristic") {
+        TempIndexFile file("override_no_footer");
+        build_and_serialize("hgraph", factory_params, data.ToDataset(), file.Path());
+        corrupt_footer_magic(file.Path());
+
+        auto result = vsag::IndexInspector::InspectFile(file.Path(), factory_params);
+        REQUIRE(result.has_value());
+        const auto& info = result.value();
+        REQUIRE_FALSE(info.has_footer);
+        REQUIRE(info.from_override);
+        REQUIRE(info.index_name ==
+                vsag::IndexInspector::InferIndexName(vsag::JsonType::Parse(factory_params)));
+        REQUIRE_FALSE(info.index_name.empty());
+    }
+}
+
 TEST_CASE("IndexInspector handles files without a footer", "[IndexInspector]") {
     DenseData data(20, 16);
     TempIndexFile file("no_footer");
@@ -515,13 +582,14 @@ TEST_CASE("IndexInspector rejects invalid inputs", "[IndexInspector]") {
         REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
     }
 
-    SECTION("override without index type") {
+    SECTION("override without index type takes it from the footer") {
         TempIndexFile valid2("no_type");
         build_index_file("hgraph", hgraph_params, data.ToDataset(), valid2.Path());
         auto result =
             vsag::IndexInspector::InspectFile(valid2.Path(), R"({"dtype":"float32","dim":16})");
-        REQUIRE_FALSE(result.has_value());
-        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().index_name == "hgraph");
+        REQUIRE(result.value().from_override);
     }
 }
 

@@ -397,6 +397,76 @@ log_resolved_fields(const IndexFileInfo& info) {
         info.has_metric_type ? metric_type_to_string(info.metric_type) : std::string("unknown"));
 }
 
+/// Index name the caller spelled out in the override: the top-level "type" or index_param.type.
+/// An empty string means the override does not name the index itself. A value that is present but
+/// not a string is a caller error rather than a value to ignore, because the footer would
+/// otherwise silently decide the type.
+tl::expected<std::string, Error>
+explicit_index_name(const JsonType& params) {
+    const auto type_state = string_field_state(params, TYPE_KEY);
+    if (type_state == FieldState::INVALID_TYPE) {
+        return tl::unexpected(Error(ErrorType::INVALID_ARGUMENT,
+                                    "\"type\" in the build parameters must be a string"));
+    }
+    if (type_state == FieldState::VALID) {
+        return params[TYPE_KEY].GetString();
+    }
+    if (not params.Contains(INDEX_PARAM)) {
+        return std::string{};
+    }
+    auto index_param = params[INDEX_PARAM];
+    if (not index_param.IsObject()) {
+        return std::string{};
+    }
+    const auto inner_type_state = string_field_state(index_param, TYPE_KEY);
+    if (inner_type_state == FieldState::INVALID_TYPE) {
+        return tl::unexpected(Error(ErrorType::INVALID_ARGUMENT,
+                                    "\"index_param.type\" in the build parameters must be a "
+                                    "string"));
+    }
+    if (inner_type_state == FieldState::VALID) {
+        return index_param[TYPE_KEY].GetString();
+    }
+    return std::string{};
+}
+
+/// Index name recorded by the footer. `basic_info` stores the inner parameters as a JSON string
+/// that carries the real "type" (for example "hgraph"), so an override that omits it can still be
+/// read as the index the file was written by. An empty string means the footer does not record a
+/// usable index type.
+std::string
+footer_recorded_index_name(const JsonType& basic_info) {
+    if (not basic_info.IsObject() or
+        string_field_state(basic_info, INDEX_PARAM) != FieldState::VALID) {
+        return "";
+    }
+    auto inner_params = JsonType::Parse(basic_info[INDEX_PARAM].GetString(), false);
+    if (inner_params.IsDiscarded() or not inner_params.IsObject()) {
+        return "";
+    }
+    return IndexInspector::InferIndexName(inner_params);
+}
+
+/// The type of the index the file was written by, in decreasing order of confidence: what the
+/// override spells out, what the footer recorded, then what the override's parameters imply. A
+/// caller can therefore pass the same build parameter it used for Factory::CreateIndex(), which
+/// does not repeat the type, and still reopen a file that has a footer.
+tl::expected<std::string, Error>
+resolve_index_name(const JsonType& params, const JsonType& basic_info) {
+    auto explicit_name = explicit_index_name(params);
+    if (not explicit_name.has_value()) {
+        return tl::unexpected(explicit_name.error());
+    }
+    if (not explicit_name.value().empty()) {
+        return explicit_name.value();
+    }
+    auto footer_name = footer_recorded_index_name(basic_info);
+    if (not footer_name.empty()) {
+        return footer_name;
+    }
+    return IndexInspector::InferIndexName(params);
+}
+
 tl::expected<void, Error>
 inspect_with_override(IndexFileInfo& info,
                       const JsonType& basic_info,
@@ -407,7 +477,11 @@ inspect_with_override(IndexFileInfo& info,
             Error(ErrorType::INVALID_ARGUMENT,
                   "failed to parse the given build parameters: " + build_param_override));
     }
-    info.index_name = IndexInspector::InferIndexName(parsed);
+    auto index_name_result = resolve_index_name(parsed, basic_info);
+    if (not index_name_result.has_value()) {
+        return tl::unexpected(index_name_result.error());
+    }
+    info.index_name = std::move(index_name_result.value());
     if (info.index_name.empty()) {
         return tl::unexpected(Error(ErrorType::INVALID_ARGUMENT,
                                     "cannot infer the index type from the given build "

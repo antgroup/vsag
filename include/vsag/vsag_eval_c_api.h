@@ -29,17 +29,13 @@
  *    the `eval_performance` option names (for example `top_k`, `search_param`,
  *    `num_threads_searching`, `enable_recall`, `use_id_based_recall`); unknown keys are rejected.
  *  - A returned result string is owned by the caller and must be released with
- *    vsag_string_destroy().
+ *    vsag_string_destroy(), declared in vsag_c_api.h.
  *  - Dataset buffers are borrowed and only have to stay valid for the duration of the call.
  */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/** Releases a string returned by a vsag_eval_* function. Destroying NULL is a no-op. */
-void
-vsag_string_destroy(char* str);
 
 /**
  * Sets the process-wide number of threads used to build indexes (1..200) and optionally returns the

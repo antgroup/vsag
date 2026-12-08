@@ -80,8 +80,10 @@ public:
     /// parameters.
     ///
     /// - With a non-empty `build_param_override` the index is created through
-    ///   `Factory::CreateIndex()` from the override (the index type is inferred from it), which
-    ///   also works for files written before footers recorded the rebuild metadata.
+    ///   `Factory::CreateIndex()` from the override, which also works for files written before
+    ///   footers recorded the rebuild metadata. The index type is taken from the override when it
+    ///   names one (top-level "type" or index_param.type), otherwise from the footer's recorded
+    ///   inner parameters, and otherwise inferred from the override's parameters.
     /// - Without an override the index is rebuilt from the parameters and common fields stored in
     ///   the footer. Legacy footers of sparse indexes do not record the data type and the metric;
     ///   those follow from the index type, so such files reopen through the build parameter
