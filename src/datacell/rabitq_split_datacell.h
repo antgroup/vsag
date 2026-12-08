@@ -226,6 +226,12 @@ public:
                 float* distance,
                 QueryContext* ctx) const = 0;
 
+    virtual bool
+    CanTrainFromCentroidSum() const = 0;
+
+    virtual void
+    TrainFromCentroidSum(const float* sum, uint64_t count) = 0;
+
     virtual void
     TrainFusedCodec(const float* data,
                     uint64_t count,
@@ -1628,6 +1634,22 @@ public:
             return computer;
         }
         return this->FactoryComputer(query);
+    }
+
+    bool
+    CanTrainFromCentroidSum() const override {
+        if constexpr (std::is_same_v<QuantizerT, BottomQuantizer>) {
+            return common_param_.data_type_ == DataTypes::DATA_TYPE_FLOAT and
+                   bottom_quantizer().CanTrainFromCentroidSum();
+        }
+        return false;
+    }
+
+    void
+    TrainFromCentroidSum(const float* sum, uint64_t count) override {
+        CHECK_ARGUMENT(CanTrainFromCentroidSum(), "unsupported split centroid sum training");
+        CHECK_ARGUMENT(bottom_quantizer().TrainFromCentroidSum(sum, count),
+                       "split centroid sum training failed");
     }
 
     void
@@ -3539,11 +3561,27 @@ private:
             this->optimized_build_scalar_layout_->Write(idx, scalar_code.data);
             return;
         }
-        ByteBuffer full_code(this->code_size_, allocator_);
-        this->quantizer_->EncodeOne(vector, full_code.data);
         ByteBuffer one_bit_code(one_bit_code_size_, allocator_);
         ByteBuffer supplement_code(supplement_code_size_, allocator_);
-        this->bottom_quantizer().SplitCode(full_code.data, one_bit_code.data, supplement_code.data);
+        if (this->bottom_quantizer().SupportScalarCodeBuild()) {
+            ByteBuffer scalar_code(this->bottom_quantizer().GetScalarCodeSize(), allocator_);
+            Vector<float> transformed_input(this->allocator_);
+            const float* bottom_input =
+                Accessor::PrepareBottomInput(*this->quantizer_, vector, transformed_input);
+            uint64_t code_sum = 0;
+            if (not this->bottom_quantizer().EncodeOneToScalarCode(
+                    bottom_input, scalar_code.data, code_sum)) {
+                throw VsagException(ErrorType::INTERNAL_ERROR,
+                                    "failed to encode scalar RaBitQ code");
+            }
+            this->bottom_quantizer().PackScalarCodeToSplitCode(
+                scalar_code.data, one_bit_code.data, supplement_code.data);
+        } else {
+            ByteBuffer full_code(this->code_size_, allocator_);
+            this->quantizer_->EncodeOne(vector, full_code.data);
+            this->bottom_quantizer().SplitCode(
+                full_code.data, one_bit_code.data, supplement_code.data);
+        }
         this->x_bit_layout_->Write(idx, one_bit_code.data);
         this->supplement_layout_->Write(idx, supplement_code.data);
     }

@@ -331,16 +331,18 @@ RaBitQuantizer<metric>::TrainImpl(const float* data, uint64_t count) {
     for (int d = 0; d < this->dim_; d++) {
         centroid_[d] = 0;
     }
+    Vector<float> pca_data(this->allocator_);
+    if (pca_dim_ != this->original_dim_) {
+        pca_data.resize(this->original_dim_);
+    }
     for (uint64_t i = 0; i < count; ++i) {
-        Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
+        const float* row = data + i * original_dim_;
         if (pca_dim_ != this->original_dim_) {
-            pca_->Transform(data + i * original_dim_, pca_data.data());
-        } else {
-            pca_data.assign(data + i * original_dim_, data + (i + 1) * original_dim_);
+            pca_->Transform(row, pca_data.data());
+            row = pca_data.data();
         }
-
         for (uint64_t d = 0; d < this->dim_; d++) {
-            centroid_[d] += pca_data[d];
+            centroid_[d] += row[d];
         }
     }
     for (uint64_t d = 0; d < this->dim_; d++) {
@@ -363,6 +365,20 @@ RaBitQuantizer<metric>::finish_training(const float* rotation_input, uint64_t co
 
     this->is_trained_ = true;
     return true;
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::TrainFromCentroidSum(const float* sum, uint64_t count) {
+    if (this->is_trained_) {
+        return true;
+    }
+    CHECK_ARGUMENT(CanTrainFromCentroidSum() and sum != nullptr and count > 0,
+                   "invalid RaBitQ centroid sum training");
+    for (uint64_t d = 0; d < this->dim_; ++d) {
+        centroid_[d] = sum[d] / static_cast<float>(count);
+    }
+    return this->finish_training(sum, count);
 }
 
 template <MetricType metric>

@@ -44,6 +44,7 @@
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "index/index_impl.h"
 #include "index_common_param.h"
+#include "route_sq8_prepare.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "unittest.h"
@@ -518,6 +519,7 @@ public:
 
         void
         Train(const DatasetPtr& base) override {
+            ++train_calls;
             used_scalar_codes = optimized_build_codes_ != nullptr;
             Pyramid::Train(base);
         }
@@ -527,6 +529,7 @@ public:
             return build_cache_hit_nodes_;
         }
 
+        uint64_t train_calls{0};
         bool used_scalar_codes{false};
     };
 
@@ -2313,7 +2316,7 @@ TEST_CASE("Pyramid scalar RaBitQ split build supports search serialization and A
           "[ut][pyramid][optimized_build]") {
     constexpr int64_t dim = 64;
     constexpr int64_t count = 96;
-    const auto graph_type = GENERATE("nsw", "odescent");
+    const auto graph_type = GENERATE("nsw", "odescent", "pipnn");
     const auto metric = GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR,
                                  vsag::MetricType::METRIC_TYPE_IP,
                                  vsag::MetricType::METRIC_TYPE_COSINE);
@@ -2340,6 +2343,10 @@ TEST_CASE("Pyramid scalar RaBitQ split build supports search serialization and A
         "hierarchies": ["site", "category"]
     })");
     external["graph_type"].SetString(graph_type);
+    const bool pipnn = std::string(graph_type) == "pipnn";
+    if (pipnn) {
+        external["pipnn_build_quantization_type"].SetString("sq8_local");
+    }
     external["fast_encode_rabitq"].SetBool(fast);
     external["store_raw_vector"].SetBool(store_raw);
     if (store_raw) {
@@ -2414,7 +2421,7 @@ TEST_CASE("Pyramid scalar RaBitQ split build supports search serialization and A
         index = std::make_shared<ObservedPyramid>(param, common);
     }
     REQUIRE(index->Build(dataset(0, count)).empty());
-    REQUIRE(index->scalar_build_observed == fast);
+    REQUIRE(index->scalar_build_observed == (fast && !(pipnn && !store_raw)));
     REQUIRE(index->GetNumElements() == count);
     auto stats = vsag::JsonType::Parse(index->GetStats());
     REQUIRE(stats["hierarchies"]["site"]["subindex_quality"]["graph_subindexes"].GetInt() >= 1);
@@ -3193,6 +3200,107 @@ TEST_CASE("Pyramid PiPNN preserves ordered rows and independent storage for repe
                 .empty());
     vsag::PyramidDuplicateTestPeer::CheckPiPNNGraphs(*test.index, vectors.data(), count, true);
     vsag::PyramidDuplicateTestPeer::CheckIndependentPiPNNPaths(*test.index);
+}
+
+TEST_CASE("Pyramid PiPNN fused centroid matches explicitly trained build",
+          "[ut][pyramid][pipnn][centroid_fusion]") {
+    const bool routing = GENERATE(false, true);
+    constexpr uint64_t count = 512;
+    constexpr uint64_t dim = PYRAMID_TEST_DIM;
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type":"rabitq", "precise_quantization_type":"rabitq",
+        "rabitq_bits_per_dim_base":3, "rabitq_bits_per_dim_precise":5,
+        "rabitq_bits_per_dim_query":32, "use_reorder":true,
+        "graph_type":"pipnn", "pipnn_build_quantization_type":"sq8_local",
+        "root_graph_type":"single_layer", "max_degree":16, "index_min_size":8,
+        "build_thread_count":4, "fast_encode_rabitq":true, "rabitq_use_fht":true
+    })");
+    if (routing) {
+        config["root_graph_type"].SetString("multi_layer");
+        REQUIRE_FALSE(vsag::SQ8RoutePreparation::FitsBuildBudget(count, dim, 0));
+    }
+    const auto param = vsag::Pyramid::CheckAndMappingExternalParam(config, common);
+    vsag::PyramidDuplicateTestPeer::ObservedRouteBuild actual(param, common);
+    vsag::PyramidDuplicateTestPeer::ObservedRouteBuild expected(param, common);
+    std::vector<float> vectors(count * dim);
+    FillRootVectors(vectors, count);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> paths(count, "");
+    auto data = MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count);
+    expected.Train(data);
+    REQUIRE(expected.Build(data).empty());
+    REQUIRE(actual.Build(data).empty());
+    REQUIRE(actual.train_calls == 0);
+    auto& actual_root = vsag::PyramidDuplicateTestPeer::Root(actual);
+    auto& expected_root = vsag::PyramidDuplicateTestPeer::Root(expected);
+    REQUIRE(actual_root.graph_ != nullptr);
+    REQUIRE(expected_root.graph_ != nullptr);
+    vsag::Vector<vsag::InnerIdType> actual_neighbors(common.allocator_.get());
+    vsag::Vector<vsag::InnerIdType> expected_neighbors(common.allocator_.get());
+    for (vsag::InnerIdType id = 0; id < count; ++id) {
+        actual_root.graph_->GetNeighbors(id, actual_neighbors);
+        expected_root.graph_->GetNeighbors(id, expected_neighbors);
+        REQUIRE(actual_neighbors == expected_neighbors);
+    }
+    if (routing) {
+        // The small build uses legacy SQ8 routing after PiPNN; verify the bottom
+        // graph, nonempty routing layers, and every route edge in its own layer.
+        vsag::PyramidDuplicateTestPeer::CheckPiPNNGraphs(actual, vectors.data(), count);
+        auto stats = vsag::JsonType::Parse(actual.GetStats());
+        REQUIRE(stats["root_graphs"]["default"]["route_graph_count"].GetUint64() > 0);
+    }
+    vsag::PyramidDuplicateTestPeer::ObservedRouteBuild restored(param, common);
+    if (routing) {
+        std::stringstream stream;
+        vsag::IOStreamWriter writer(stream);
+        actual.Serialize(writer);
+        vsag::IOStreamReader reader(stream);
+        restored.Deserialize(reader);
+    }
+    for (uint64_t id = 0; id < count; id += 13) {
+        auto query = vsag::Dataset::Make()
+                         ->NumElements(1)
+                         ->Dim(dim)
+                         ->Float32Vectors(vectors.data() + id * dim)
+                         ->Owner(false);
+        const auto a = actual.KnnSearch(query, 10, R"({"pyramid":{"ef_search":64}})", nullptr);
+        const auto b = expected.KnnSearch(query, 10, R"({"pyramid":{"ef_search":64}})", nullptr);
+        REQUIRE(a->GetDim() == b->GetDim());
+        if (!routing) {
+            for (int64_t k = 0; k < a->GetDim(); ++k) {
+                REQUIRE(a->GetIds()[k] == b->GetIds()[k]);
+                REQUIRE(a->GetDistances()[k] == b->GetDistances()[k]);
+            }
+        } else {
+            // Independently sampled routes may return different candidates. Compare
+            // code distances for the same labels and the exact search after reload.
+            const auto r =
+                restored.KnnSearch(query, 10, R"({"pyramid":{"ef_search":64}})", nullptr);
+            REQUIRE(a->GetDim() == 10);
+            REQUIRE(r->GetDim() == a->GetDim());
+            for (int64_t k = 0; k < a->GetDim(); ++k) {
+                for (const auto& result : {a, b}) {
+                    const auto label = result->GetIds()[k];
+                    REQUIRE(label >= 0);
+                    REQUIRE(label < count);
+                    REQUIRE(std::isfinite(result->GetDistances()[k]));
+                    REQUIRE(actual.CalcDistanceById(query, label) ==
+                            expected.CalcDistanceById(query, label));
+                    REQUIRE(actual.CalcDistanceById(query, label, false) ==
+                            expected.CalcDistanceById(query, label, false));
+                }
+                REQUIRE(a->GetIds()[k] == r->GetIds()[k]);
+                REQUIRE(a->GetDistances()[k] == r->GetDistances()[k]);
+            }
+        }
+    }
 }
 
 TEST_CASE("Pyramid adaptive PiPNN builds root bottom and path graphs",

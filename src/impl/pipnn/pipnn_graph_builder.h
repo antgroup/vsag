@@ -14,7 +14,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -104,13 +106,24 @@ public:
     void
     SetBuildCodes(const FlattenInterface& codes);
 
+    static uint64_t
+    ObservationWindowRows(uint64_t count, uint64_t dim) {
+        // At most half of the byte-per-dimension scalar storage saved by deferral,
+        // except for tiny inputs (which still need one complete row).
+        constexpr uint64_t window_bytes = 32ULL * 1024 * 1024;
+        return std::min({count,
+                         std::max<uint64_t>(1, count / 8),
+                         std::max<uint64_t>(1, window_bytes / (dim * sizeof(float)))});
+    }
+
     void
     Build(const GraphInterfacePtr& graph,
           const Vector<InnerIdType>& ids_sequence,
           const Vector<const float*>& rows,
           const std::vector<std::string>* source_ids = nullptr,
           const PiPNNBuildCache* imported_cache = nullptr,
-          std::shared_ptr<PiPNNBuildCache>* exported_cache = nullptr) const;
+          std::shared_ptr<PiPNNBuildCache>* exported_cache = nullptr,
+          const std::function<void(uint64_t, const float*)>& observe_row = {}) const;
 
     /** Native half rows are borrowed, subset-aligned with ids_sequence, and never indexed by ID. */
     void
@@ -160,7 +173,8 @@ private:
                 DataTypes data_type,
                 const std::vector<std::string>* source_ids,
                 const PiPNNBuildCache* imported_cache,
-                std::shared_ptr<PiPNNBuildCache>* exported_cache) const;
+                std::shared_ptr<PiPNNBuildCache>* exported_cache,
+                const std::function<void(uint64_t, const float*)>& observe_row = {}) const;
 
     const RaBitQBuildRows* build_codes_{nullptr};
     PiPNNGraphBuilderParameter parameter_;

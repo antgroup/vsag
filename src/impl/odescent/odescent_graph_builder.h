@@ -101,7 +101,8 @@ public:
     void
     BuildRouteGraph(const Vector<InnerIdType>& ids,
                     GraphInterfacePtr& graph,
-                    uint64_t build_thread_count);
+                    uint64_t build_thread_count,
+                    const Vector<InnerIdType>* output_ids = nullptr);
 
     static FlattenInterfacePtr
     MakeSQ8BuildFlatten(const IndexCommonParam& common_param);
@@ -124,7 +125,7 @@ public:
     SaveGraph(std::stringstream& out);
 
     void
-    SaveGraph(GraphInterfacePtr& graph_storage);
+    SaveGraph(GraphInterfacePtr& graph_storage, const InnerIdType* output_ids = nullptr);
 
     void
     SetMaxDegree(int32_t max_degree) {
