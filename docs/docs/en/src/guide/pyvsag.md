@@ -115,11 +115,11 @@ to the Python files.
 
 ## Quick Start
 
-`pyvsag.Index(name, parameters)` accepts the index name and a JSON-encoded parameter string,
-matching the C++ `vsag::Factory::CreateIndex` signature:
+`pyvsag.Index(name, parameters)` accepts the index name and parameters as either a Python `dict`
+(or `collections.abc.Mapping`) or a JSON-encoded `str`, matching the C++
+`vsag::Factory::CreateIndex` schema:
 
 ```python
-import json
 import numpy as np
 import pyvsag
 
@@ -129,7 +129,7 @@ num_elements = 10_000
 data = np.random.random((num_elements, dim)).astype(np.float32)
 ids = np.arange(num_elements, dtype=np.int64)
 
-index_params = json.dumps({
+index_params = {
     "dtype": "float32",
     "metric_type": "l2",
     "dim": dim,
@@ -138,19 +138,22 @@ index_params = json.dumps({
         "max_degree": 32,
         "ef_construction": 300,
     },
-})
+}
 
 index = pyvsag.Index("hgraph", index_params)
 index.build(vectors=data, ids=ids, num_elements=num_elements, dim=dim)
 
 query = np.random.random(dim).astype(np.float32)
-search_params = json.dumps({"hgraph": {"ef_search": 100}})
+search_params = {"hgraph": {"ef_search": 100}}
 result_ids, result_dists = index.knn_search(
     vector=query, k=10, parameters=search_params,
 )
 for rid, rdist in zip(result_ids, result_dists):
     print(f"{rid}: {rdist}")
 ```
+
+Pre-encoded JSON strings (for example from `json.dumps(...)`) are also accepted everywhere
+`parameters` is taken, and avoid per-call JSON serialization in tight search loops.
 
 For the available index types and parameters, see [Create an Index](create_index.md) and
 [Index Parameters](../resources/index_parameters.md). Complete programs live in
@@ -186,7 +189,9 @@ match is rejected with `ValueError`:
 | `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | The arrays above plus the search statistics as a JSON string (a list of strings for sparse batches). See [Search Statistics](search_statistics.md). |
 
 Arguments can be passed by position or by keyword (`vector=`, `k=`, `parameters=`, `point=`,
-`threshold=`).
+`threshold=`). `parameters` accepts either a JSON-encoded `str` or a JSON-serializable `dict`
+(`collections.abc.Mapping`); passing a `str` stays on the cached fast path for repeated dense
+`float32` `knn_search` calls.
 
 ## Sparse Vectors
 
@@ -273,7 +278,7 @@ multi-vector or multi-query input.
 | `range_search` | No exception: empty arrays |
 | `remove` | No exception: returns `0` |
 | `get_min_max_id` | No exception: returns `(-1, -1)` |
-| Wrong dtype, shape, layout, byte order or integer range | `ValueError`; a call with the wrong arguments raises `TypeError` |
+| Wrong dtype, shape, layout, byte order or integer range | `ValueError`; wrong call arguments or unsupported / non-JSON-serializable `parameters` raise `TypeError` |
 
 Use the `*_with_statistics` variants when a failed search must raise.
 

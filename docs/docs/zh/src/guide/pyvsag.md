@@ -96,11 +96,10 @@ macOS 上将 `build/src/libvsag_c.so` 替换为 `build/src/libvsag_c.dylib`。
 
 ## 快速开始
 
-`pyvsag.Index(name, parameters)` 接受索引名称和 JSON 字符串形式的参数，与 C++ 的
-`vsag::Factory::CreateIndex` 签名对应：
+`pyvsag.Index(name, parameters)` 接受索引名称和参数，参数可以是 Python `dict`（或
+`collections.abc.Mapping`）或 JSON 字符串，字段结构与 C++ 的 `vsag::Factory::CreateIndex` 一致：
 
 ```python
-import json
 import numpy as np
 import pyvsag
 
@@ -110,7 +109,7 @@ num_elements = 10_000
 data = np.random.random((num_elements, dim)).astype(np.float32)
 ids = np.arange(num_elements, dtype=np.int64)
 
-index_params = json.dumps({
+index_params = {
     "dtype": "float32",
     "metric_type": "l2",
     "dim": dim,
@@ -119,19 +118,21 @@ index_params = json.dumps({
         "max_degree": 32,
         "ef_construction": 300,
     },
-})
+}
 
 index = pyvsag.Index("hgraph", index_params)
 index.build(vectors=data, ids=ids, num_elements=num_elements, dim=dim)
 
 query = np.random.random(dim).astype(np.float32)
-search_params = json.dumps({"hgraph": {"ef_search": 100}})
+search_params = {"hgraph": {"ef_search": 100}}
 result_ids, result_dists = index.knn_search(
     vector=query, k=10, parameters=search_params,
 )
 for rid, rdist in zip(result_ids, result_dists):
     print(f"{rid}: {rdist}")
 ```
+
+所有接受 `parameters` 的接口同样兼容预编码的 JSON 字符串（例如 `json.dumps(...)`），在高频搜索循环中传入字符串可避免每次调用重复执行 JSON 序列化。
 
 可用的索引类型和参数请参考 [创建索引](create_index.md) 和 [索引参数](../resources/index_parameters.md)。完整示例位于仓库的
 [`examples/python/`](https://github.com/antgroup/vsag/tree/main/examples/python) 目录，建议从
@@ -162,7 +163,7 @@ for rid, rdist in zip(result_ids, result_dists):
 | `range_search(point, threshold, parameters)` | `threshold` 范围内所有结果的 `(ids, distances)`；没有结果时为空数组。 |
 | `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | 上述数组，外加 JSON 字符串形式的搜索统计信息（稀疏批次为字符串列表）。见 [搜索统计](search_statistics.md)。 |
 
-参数可以按位置或按关键字传递（`vector=`、`k=`、`parameters=`、`point=`、`threshold=`）。
+参数可以按位置或按关键字传递（`vector=`、`k=`、`parameters=`、`point=`、`threshold=`）。`parameters` 支持 JSON 字符串或可序列化为 JSON 的 `dict`（`collections.abc.Mapping`）；对高频稠密 `float32` `knn_search` 调用，传入字符串可命中编码缓存的快速路径。
 
 ## 稀疏向量
 
@@ -243,7 +244,7 @@ removed = index.remove(candidate_ids)
 | `range_search` | 不抛异常：返回空数组 |
 | `remove` | 不抛异常：返回 `0` |
 | `get_min_max_id` | 不抛异常：返回 `(-1, -1)` |
-| dtype、形状、布局、字节序或整数范围不对 | `ValueError`；调用参数不对时抛出 `TypeError` |
+| dtype、形状、布局、字节序或整数范围不对 | `ValueError`；调用参数不对或 `parameters` 类型不支持 / 无法序列化为 JSON 时抛出 `TypeError` |
 
 如果搜索失败时必须抛出异常，请使用 `*_with_statistics` 变体。
 
