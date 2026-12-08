@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -28,6 +29,11 @@ inline float
 ExpandSeedRadius(float nearest_distance, float alpha, MetricType metric) {
     if (metric != MetricType::METRIC_TYPE_IP) {
         return nearest_distance * alpha;
+    }
+    // Zero similarity stays zero at every alpha. Open the strict seed bound by one
+    // float so ties fit, but the next larger representable seed distance does not.
+    if (nearest_distance == 1.0F) {
+        return std::nextafter(1.0F, 2.0F);
     }
     const auto nearest_similarity = 1.0F - nearest_distance;
     const auto similarity_limit =

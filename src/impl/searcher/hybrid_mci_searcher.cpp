@@ -203,7 +203,9 @@ HybridMCISearcher::Search(const GraphInterfacePtr& graph,
     // Compaction can renumber surviving cliques. Keep the visited IDs and both lookup
     // directions in the same generation across all parent expansions.
     CliqueDataCellSearchView view;
-    const bool mci_available = cliques != nullptr and cliques->TryGetSearchView(total, view);
+    const bool mci_available =
+        cliques != nullptr and
+        cliques->TryGetSearchView(total, view, CliqueDataCell::SearchViewMode::HYBRID);
     if (mci_available) {
         visited_cliques.Reset(view.total_clique_count);
     }

@@ -906,11 +906,27 @@ TEST_CASE("MCI exact seed search rejects a wide core without a threshold clique"
     REQUIRE(vsag::mci::FindMaximalSeedNeighbors(order, order, distances, 2, 4, distance).empty());
 }
 
+TEST_CASE("MCI zero-similarity IP seeds admit ties but exclude the next larger distance",
+          "[ut][hgraph][mci][seed_witness]") {
+    const auto radius = vsag::mci::ExpandSeedRadius(1.0F, 1.2F, vsag::MetricType::METRIC_TYPE_IP);
+    const std::vector<vsag::InnerIdType> order{0, 1, 2};
+    const std::vector<float> distances{1.0F, 1.0F, std::nextafter(1.0F, 2.0F)};
+    const auto chosen = vsag::mci::FindMaximalSeedNeighbors(
+        order, order, distances, radius, 1, [](auto, auto) { return 1.0F; });
+    REQUIRE(chosen == std::vector<vsag::InnerIdType>{0, 1});
+}
+
 TEST_CASE("MCI retirement on every public Add preserves the full maximal prefix after reload",
           "[ut][hgraph][mci][clique_retirement][incremental_retirement]") {
-    constexpr int64_t dim = 4;
     constexpr int64_t count = 12;
+    const std::string input = GENERATE("zero L2", "zero IP", "one-hot IP");
+    CAPTURE(input);
+    const bool one_hot = input == "one-hot IP";
+    const int64_t dim = one_hot ? count : 4;
     auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    if (input != "zero L2") {
+        config["metric_type"].SetString("ip");
+    }
     auto params = config["index_param"];
     params["graph_type"].SetString("nsw");
     params["max_degree"].SetInt(16);
@@ -926,6 +942,9 @@ TEST_CASE("MCI retirement on every public Add preserves the full maximal prefix 
     std::vector<vsag::InnerIdType> prefix;
     for (int64_t row = 0; row < count; ++row) {
         CAPTURE(row);
+        if (one_hot) {
+            vectors[row * dim + row] = 1.0F;
+        }
         auto added = index->Add(make_dataset(labels, vectors, row, 1, dim));
         REQUIRE(added.has_value());
         REQUIRE(added.value().empty());
@@ -935,7 +954,7 @@ TEST_CASE("MCI retirement on every public Add preserves the full maximal prefix 
             REQUIRE_FALSE(vsag::HGraphMCITestAccess::GetCliques(index)->HasCliqueIndex(1));
             continue;
         }
-        // Identical vectors form a single maximal clique in the entire insertion pool.
+        // All pairs tie, so a single maximal clique covers the entire insertion pool.
         // The pool exceeds the initial witness size of four after the first few rows.
         const auto visible =
             visible_cliques(*vsag::HGraphMCITestAccess::GetCliques(index), row + 1);
@@ -970,6 +989,9 @@ TEST_CASE("MCI retirement on every public Add preserves the full maximal prefix 
         REQUIRE(std::stoull(stats[1]) == 1);
         REQUIRE(std::stoull(stats[2]) == 1);
         const auto* ids = result.value()->GetIds();
+        if (one_hot) {
+            REQUIRE(ids[0] == labels[11]);
+        }
         std::vector<int64_t> found(ids, ids + valid.size());
         std::sort(found.begin(), found.end());
         REQUIRE(found == valid);
@@ -3729,6 +3751,41 @@ TEST_CASE("HGraph automatic MCI compaction retries allocation failure after Add 
     REQUIRE(stats["mci_delta_clique_count"].GetInt() == 0);
     REQUIRE(stats["mci_delta_extra_membership_count"].GetInt() == 0);
     REQUIRE(index->GetNumElements() == expected_live + 1);
+}
+
+TEST_CASE("MCI publication reports allocation failure and retries pending single Adds",
+          "[ut][hgraph][mci][clique_retirement][flush]") {
+    const bool freeze = GENERATE(false, true);
+    const int interval = GENERATE(1, 100);
+    CAPTURE(freeze, interval);
+    constexpr int64_t dim = 4;
+    FlushFailureAllocator allocator;
+    auto config = vsag::JsonType::Parse(generate_hgraph_mci_params(dim));
+    auto params = config["index_param"];
+    params["graph_type"].SetString("nsw");
+    params["build_thread_count"].SetInt(1);
+    params["mci_clique_retirement_interval"].SetInt(interval);
+    auto index = vsag::Factory::CreateIndex("hgraph", config.Dump(), &allocator).value();
+    std::vector<int64_t> ids{0, 1, 2, 3};
+    std::vector<float> vectors(ids.size() * dim, 0.0F);
+    for (auto id : ids) {
+        REQUIRE(index->Add(make_dataset(ids, vectors, id, 1, dim)).has_value());
+    }
+    auto cell = vsag::HGraphMCITestAccess::GetCliques(index);
+    REQUIRE(cell->CollectStats(ids.size()).delta_clique_count > 0);
+    std::stringstream stream;
+    auto publish = [&]() { return freeze ? index->SetImmutable() : index->Serialize(stream); };
+    allocator.remaining = 0;
+    auto failed = publish();
+    allocator.remaining = -1;
+    REQUIRE_FALSE(failed.has_value());
+    REQUIRE(failed.error().type == vsag::ErrorType::NO_ENOUGH_MEMORY);
+    REQUIRE(stream.str().empty());
+    REQUIRE(cell->CollectStats(ids.size()).delta_clique_count > 0);
+    REQUIRE(publish().has_value());
+    const auto stats = cell->CollectStats(ids.size());
+    REQUIRE(stats.delta_clique_count == 0);
+    REQUIRE(stats.covered_nodes == ids.size());
 }
 
 TEST_CASE("Clique flush is atomic on allocation failure", "[ut][hgraph][mci][flush]") {

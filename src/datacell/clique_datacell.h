@@ -50,7 +50,8 @@ struct CliqueDataCellStats {
     double avg_clique_size{0.0};
 };
 
-// One shared lock pins both CSR and delta storage for an entire query.
+// One shared lock pins both CSR and delta storage for an entire query. In a no-lock
+// scope the caller guarantees that the index stays unchanged throughout the query.
 struct CliqueDataCellSearchView {
     std::shared_lock<std::shared_mutex> guard;
     const InnerIdType* p_maxc{nullptr};
@@ -245,8 +246,12 @@ public:
     [[nodiscard]] uint64_t
     GetMemoryUsage() const;
 
+    enum class SearchViewMode : uint8_t { MCI, HYBRID };
+
     [[nodiscard]] bool
-    TryGetSearchView(uint64_t total, CliqueDataCellSearchView& view) const;
+    TryGetSearchView(uint64_t total,
+                     CliqueDataCellSearchView& view,
+                     SearchViewMode mode = SearchViewMode::MCI) const;
 
     [[nodiscard]] CliqueDataCellStats
     CollectStats(uint64_t total) const;

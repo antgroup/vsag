@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "searcher_test.h"
+#include "utils/search_lock.h"
 
 using namespace vsag;
 
@@ -172,6 +173,59 @@ TEST_CASE("HybridMCISearcher matches brute force when the budget is disabled",
     // 0 and 1 are rejected by the visited table and never accounted.
     REQUIRE(stats.mci_members_considered == 3);
     REQUIRE(stats.mci_members_satisfied == 3);
+}
+
+TEST_CASE("HybridMCISearcher preserves unlocked traversal of delta rows and tombstones",
+          "[ut][HybridMCISearcher][mci][search_no_lock]") {
+    auto fixture = MakeFixture();
+    const auto total = fixture.ids.size();
+    auto* allocator = fixture.common.allocator_.get();
+    std::vector<InnerIdType> expected;
+    SECTION("a new delta clique") {
+        fixture.cliques->AppendNewClique({{0, 5}, allocator}, total);
+        expected = {3, 4, 5};
+    }
+    SECTION("an extra member of a base clique") {
+        REQUIRE(fixture.cliques->AppendNodeToClique(5, 0, total, 6));
+        expected = {3, 4, 5};
+    }
+    SECTION("a marked member of a base clique") {
+        fixture.cliques->CommitDelete(
+            Vector<InnerIdType>(1, 3, allocator), Vector<InnerIdType>(allocator), total);
+        expected = {4};
+    }
+    SECTION("a retired base clique with a surviving delta clique") {
+        fixture.cliques->AppendNewClique({{0, 5}, allocator}, total);
+        fixture.cliques->CommitDelete(
+            Vector<InnerIdType>(allocator), Vector<InnerIdType>(1, 0, allocator), total);
+        expected = {5};
+    }
+
+    const std::array<float, kDim> query{};
+    auto filter = std::make_shared<SelectiveFilter>(std::vector<int64_t>{3, 4, 5}, 0.5F);
+    auto param = MakeParam(3, 10, 0.0);
+    // Only expand entry 0. Its sole sparse neighbor is 1, so every result requires MCI.
+    param.hops_limit = 1;
+    for (bool no_lock : {false, true}) {
+        const SearchLockScope scope(no_lock);
+        HybridSearchStats stats;
+        auto result = HybridMCISearcher(fixture.common)
+                          .Search(fixture.graph,
+                                  fixture.cliques,
+                                  fixture.flatten,
+                                  query.data(),
+                                  filter,
+                                  param,
+                                  nullptr,
+                                  &stats);
+        REQUIRE(ResultIds(result) == expected);
+        REQUIRE(stats.mci_members_considered == expected.size());
+        if (no_lock) {
+            CliqueDataCellSearchView view;
+            REQUIRE_THROWS_AS(static_cast<void>(fixture.cliques->TryGetSearchView(total, view)),
+                              VsagException);
+        }
+    }
 }
 
 TEST_CASE("HybridMCISearcher pins clique IDs across retirement and later expansions",

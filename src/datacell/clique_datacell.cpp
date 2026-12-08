@@ -949,7 +949,9 @@ CliqueDataCell::GetMemoryUsage() const {
 }
 
 bool
-CliqueDataCell::TryGetSearchView(uint64_t total, CliqueDataCellSearchView& view) const {
+CliqueDataCell::TryGetSearchView(uint64_t total,
+                                 CliqueDataCellSearchView& view,
+                                 SearchViewMode mode) const {
     auto lock = make_search_read_lock(mutex_);
     if (available_total_.load(std::memory_order_acquire) != total or active_clique_count_ == 0 or
         delta_node_to_cids_.size() != total or inactive_nodes_.size() != total) {
@@ -957,7 +959,9 @@ CliqueDataCell::TryGetSearchView(uint64_t total, CliqueDataCellSearchView& view)
     }
     view.static_csr =
         not needs_compaction_ and inactive_node_count_ == 0 and retired_clique_count_ == 0;
-    if (SearchLockScope::IsNoLock()) {
+    // Hybrid traversal checks liveness and follows delta rows even in a no-lock scope.
+    // The pure MCI route still requires compact CSR for unlocked searches.
+    if (SearchLockScope::IsNoLock() and mode != SearchViewMode::HYBRID) {
         CHECK_ARGUMENT(
             view.static_csr,
             "unlocked MCI search requires a compact immutable CSR; rebuild after mutation");

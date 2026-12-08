@@ -416,6 +416,8 @@ Set `index_param.mci_clique_retirement_interval` to a positive integer to enable
 For a single-row Add, MCI builds an initial clique around the new point, then extends it over
 the full local candidate pool at the same distance radius until it is locally maximal.
 `mci_incremental_clique_max` is the initial threshold in this mode. The final clique can be larger.
+For IP, if the nearest candidate has zero similarity, the strict seed radius moves one float
+above distance 1. This admits ties at zero similarity while excluding negative similarities.
 
 For in-memory FP32 squared L2, a single insertion can reuse the HGraph candidates
 before edge pruning when `ef_construction >= mci_mcs`, duplicate tracking and storage
@@ -454,8 +456,15 @@ appends still reach the next multiple. FORCE_REMOVE can reduce the count, and a 
 cross a multiple. Mixed workloads therefore have no guarantee of a pass every `N` calls.
 Compaction triggered by multi-row Add or MARK_REMOVE merges pending changes without a
 retirement pass. If single-row changes are still pending, `Serialize()` and `SetImmutable()`
-run a full retirement pass. Measure recall and
-throughput at the intended selectivity, including during ingestion for concurrent workloads.
+run a full retirement pass.
+
+For either interval, the public `Serialize()` and `SetImmutable()` calls must finish flushing
+pending single-row changes before writing the snapshot or freezing the index. If that flush
+runs out of memory, the call returns `NO_ENOUGH_MEMORY`. The index stays mutable and keeps
+the pending work. Retry the call after memory becomes available.
+
+Measure recall and throughput at the intended selectivity, including during ingestion for
+concurrent workloads.
 
 To resume, create an HGraph with the same parameters, call `Deserialize()`, then add the next row.
 The [C++ example](https://github.com/antgroup/vsag/blob/main/examples/cpp/333_feature_hgraph_mci_clique_retirement.cpp)
@@ -619,7 +628,7 @@ They do not change the sparse-graph or `use_hybrid_traversal=true` expansion alg
 | `mci_activation_cap` | `0` | Maximum number of outgoing clique incidences considered for each expanded point. Zero means all incidences. Already visited cliques still consume this prefix. This changes the explored graph and can lower recall. |
 | `mci_hops_limit` | `4294967295` | Depth limit independent of the legacy HGraph `hops_limit`. Seeds have depth 1; a child has its parent's depth plus 1. Points at the limit are scored but not expanded. |
 | `mci_expansion_idle_window` | `0` | Stop after this many expanded parents insert no new candidates. Zero disables this heuristic. It monitors the bounded candidate queue, not only the final top-k results. |
-| `search_no_lock` | `false` | Skip index reader locks for a synchronous query. The caller must exclude ALL index mutation and destruction. Query-internal `parallelism` must be 1; independent concurrent queries are allowed. Shared mutable query pools retain synchronization. An unlocked MCI query requires a compact static CSR and rejects pending delta/tombstone state. |
+| `search_no_lock` | `false` | Skip index reader locks for a synchronous query. The caller must exclude ALL index mutation and destruction. Query-internal `parallelism` must be 1; independent concurrent queries are allowed. Shared mutable query pools retain synchronization. Pure MCI requires compact static CSR in this mode. Hybrid traversal can also read pending delta rows and tombstones under the same caller guarantee. |
 
 Setting both packed filtering and batching to `false`, leaving the activation cap at zero,
 and leaving the new depth/convergence options at their defaults disables these optimizations.
