@@ -217,7 +217,7 @@ cmake --build build-release -j
 | 参数 | 缩写 | 是否必需 | 描述 |
 | --- | --- | --- | --- |
 | `--index_path` | `-i` | **是** | 待分析的 VSAG 索引文件路径。 |
-| `--build_parameter` | `-bp` | 否 | 加载索引时使用的构建参数（JSON）。默认使用索引文件内嵌的原始参数。 |
+| `--build_parameter` | `-bp` | 否 | 覆盖索引文件中内嵌信息的构建参数（JSON）。仅当文件 footer 未记录足够信息、无法重新打开时才有必要提供。 |
 | `--query_path` | `-qp` | 否 | 查询向量数据集的文件路径，不是 Pyramid hierarchy 路径元数据。如果未提供，则只进行静态分析。 |
 | `--query_data_type` | | 否 | 查询数据类型：`auto`、`dense` 或 `sparse`。`auto` 会对 SINDI 使用 sparse 加载。 |
 | `--base_path` | | 否 | SINDI 分析可选的 sparse CSR 原始 base 数据集路径。 |
@@ -263,12 +263,15 @@ SINDI 的 query/base 数据使用 CSR sparse 二进制布局：`int64 nrow, int6
 
 除静态信息外，还会额外打印由 `AnalyzeIndexBySearch` 产出的 `Search Analyze: { ... }` JSON 块。
 
-部分序列化 footer 只内嵌 `index_param`，既不记录维度、度量方式，也不记录数据类型（如 Pyramid 与
-BruteForce/WARP 文件）。`analyze_index` 会把这些文件标记为 metadata 不完整，并在没有提供
-`--build_parameter` 时拒绝加载——因为猜测维度或度量方式可能静默加载出错误的数据。此时请传入创建
-索引时使用的构建参数。HGraph 与 IVF 文件记录了完整的 metadata，但其 footer 保存的是内部参数格式，
-因此目前重新加载时仍需提供 `--build_parameter`。SINDI/SINDI_V2 文件即使没有
-`--build_parameter` 也能加载，因为它们的稀疏数据类型与内积度量方式由索引类型本身决定，而非猜测。
+本版本写出的索引文件会记录重新打开索引所需的全部 metadata——维度、度量方式、数据类型、
+extra_info 大小以及索引参数，因此 `analyze_index` 可以在**不提供** `--build_parameter` 的情况下
+重新打开 HGraph、IVF、Pyramid、SINDI、SINDI_V2 与 BruteForce/WARP 文件。工具会使用文件中保存的
+参数形式（索引内部参数）重建索引，因此不再需要额外的覆盖参数。
+
+由更早版本写出的文件，其 footer 只内嵌 `index_param`，既不记录维度、度量方式，也不记录数据类型。
+`analyze_index` 仍会把这类文件标记为 metadata 不完整，并在没有提供 `--build_parameter` 时拒绝
+加载——因为猜测维度或度量方式可能静默加载出错误的数据。此时请传入创建该索引时使用的构建参数，
+工具会像以前一样通过 `--build_parameter` 加载。
 
 加载时还会打印写入该文件的 VSAG 版本（`index vsag version`），该值来自 footer 中的 `_version`
 记录；由更早版本写入的文件不包含该记录，此时打印 `unknown`。

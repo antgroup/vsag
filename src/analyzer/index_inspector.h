@@ -22,8 +22,11 @@
 #include "metric_type.h"
 #include "typing.h"
 #include "vsag/errors.h"
+#include "vsag/index.h"
 
 namespace vsag {
+
+class Resource;
 
 /// Everything a caller needs to reopen a serialized index file.
 struct IndexFileInfo {
@@ -43,8 +46,9 @@ struct IndexFileInfo {
     bool from_override{false};
     /// Whether `dim`, `data_type` and `metric_type` were read from the file metadata (or from the
     /// caller override) instead of holding a placeholder. A false flag means the value is
-    /// unknown: ToJson() renders the field as null and the member value must not be used. Sparse
-    /// indexes have no dense dimension, so `has_dim` stays false for them.
+    /// unknown: ToJson() renders the field as null and the member value must not be used. Dense
+    /// indexes always record `dim`; sparse files written by older releases do not, and their data
+    /// type and metric follow from the index type.
     bool has_dim{false};
     bool has_data_type{false};
     bool has_metric_type{false};
@@ -71,6 +75,24 @@ public:
     /// Error(ErrorType::MISSING_FILE, ...). Never throws.
     static tl::expected<IndexFileInfo, Error>
     InspectFile(const std::string& path, const std::string& build_param_override = "");
+
+    /// Loads and deserializes the index stored in `path` without requiring the original build
+    /// parameters.
+    ///
+    /// - With a non-empty `build_param_override` the index is created through
+    ///   `Factory::CreateIndex()` from the override (the index type is inferred from it), which
+    ///   also works for files written before footers recorded the rebuild metadata.
+    /// - Without an override the index is rebuilt from the parameters and common fields stored in
+    ///   the footer; files that do not record them yield `ErrorType::INVALID_BINARY`.
+    /// - A file without a footer cannot be rebuilt without an override and yields
+    ///   `ErrorType::INVALID_ARGUMENT`.
+    ///
+    /// `resource` optionally supplies the allocator and thread pool; it must outlive the returned
+    /// index. Never throws.
+    static tl::expected<IndexPtr, Error>
+    LoadFile(const std::string& path,
+             const std::string& build_param_override = "",
+             Resource* resource = nullptr);
 
     /// Index name implied by a build parameter object ("" when it cannot be inferred). Never
     /// throws.

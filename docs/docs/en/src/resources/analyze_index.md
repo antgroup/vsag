@@ -226,7 +226,7 @@ cmake --build build-release -j
 | Argument | Alias | Required | Description |
 | --- | --- | --- | --- |
 | `--index_path` | `-i` | **Yes** | Path to the serialized VSAG index file. |
-| `--build_parameter` | `-bp` | No | Build parameters (JSON) used when reloading the index. Defaults to the parameters embedded in the index file. |
+| `--build_parameter` | `-bp` | No | Build parameters (JSON) that override what is embedded in the index file. Only needed for files whose footer does not record enough to reopen them. |
 | `--query_path` | `-qp` | No | Binary query vector dataset path. This is not Pyramid hierarchy-path metadata. If omitted, only static analysis is performed. |
 | `--query_data_type` | | No | Query dataset type: `auto`, `dense`, or `sparse`. `auto` uses sparse loading for SINDI. |
 | `--base_path` | | No | Optional sparse CSR base dataset for SINDI analysis and ground-truth generation. |
@@ -275,13 +275,17 @@ Reports the index name, dimension, data type, metric, build parameters, and `Get
 In addition to the static section, prints a `Search Analyze: { ... }` JSON block produced by
 `AnalyzeIndexBySearch`.
 
-Some serialized footers only embed `index_param` and record neither the dimension, the metric nor
-the data type (Pyramid and BruteForce/WARP files). `analyze_index` reports those files as having
-incomplete metadata and refuses to reopen them without `--build_parameter`, because guessing the
-dimension or the metric can silently load the wrong data. Pass the same build parameters that
-created the index in that case. HGraph and IVF files record the full metadata, but their footers
-store the internal parameter form, so reopening them still requires `--build_parameter`.
-SINDI/SINDI_V2 files are reopened without `--build_parameter` because their sparse data type and inner-product metric follow from the index type rather than from a guess.
+Index files written by this release record the full metadata needed to reopen them — the
+dimension, the metric, the data type, the extra-info size and the index parameters — so
+`analyze_index` reopens HGraph, IVF, Pyramid, SINDI, SINDI_V2 and BruteForce/WARP files **without**
+`--build_parameter`. The tool rebuilds the index through the same parameter form the file stores
+(the internal index parameters), which is what makes the override unnecessary.
+
+Files written by older releases whose footers only embed `index_param` and record neither the
+dimension, the metric nor the data type are still reported as having incomplete metadata and are
+refused without `--build_parameter`, because guessing the dimension or the metric can silently load
+the wrong data. Pass the build parameters that created such an index in that case; the tool then
+loads it through `--build_parameter` exactly as before.
 
 While loading, the tool also logs the VSAG version that wrote the file (`index vsag version`), read
 from the footer's `_version` record; files written by older releases do not carry it and log
