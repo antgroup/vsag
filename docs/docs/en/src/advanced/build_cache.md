@@ -186,4 +186,6 @@ candidates; PiPNN graph reuse is reported separately as `pipnn_build.reused_grap
 `pipnn_build.phase_seconds` object reports prepare, cache matching, partitioning, leaf calculation
 and merge, graph writing and cache capture. It excludes index training, routing and stream I/O.
 
+For HGraph with `pipnn_cng_reverse`, `cng_forward` measures forward pruning and `cng_reverse` measures proposal grouping, reverse insertion and full-row re-pruning. In this mode `graph` measures final publication. Only the candidate reservoirs are reused, so `reused_graph_rows` is zero.
+
 FP16/BF16 input always builds PiPNN cold: fingerprints and reservoirs cover FP32 input only, so the cache is neither imported nor exported for half-precision data.

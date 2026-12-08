@@ -100,6 +100,7 @@ records cross-index defaults and the top-level common fields.
 | `pipnn_reservoir_size` | int | `64` | Candidate slots retained per point before final pruning; effective capacity is at least `max_degree`. |
 | `pipnn_adaptive_pruning` | bool | `false` | Experimental per-point alpha adjustment in PiPNN final pruning; L2 only. |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | Alpha adjustment step; finite, non-negative, `alpha - 2*step > 0`, and `alpha + 3*step` finite when enabled. |
+| `pipnn_cng_reverse` | bool | `false` | Enable squared-L2 Alpha-CNG pruning and reverse insertion for batch PiPNN builds. Defaults to `[10, 3]` fanout and `sq8_local` build precision when enabled. |
 | `pipnn_build_quantization_type` | string | `"fp32"` | Internal precision used during CPU PiPNN batch graph construction: `"fp32"` (lossless default) or `"sq8_local"` (opt-in per-vector asymmetric 8-bit quantization accelerated by CPU SIMD; requires `dim <= 65535`, affects initial `Build` only). |
 | `use_reverse_edges` | bool | `false` | Track incoming neighbors for O(1) reverse-edge lookup. Roughly doubles edge storage and is unsupported with `graph_storage_type: "compressed"`. |
 | `label_remap_type` | string | `"pg"` | Label-to-inner-ID map implementation: `"pg"` or `"robin"`. Keep the same value when restoring or combining compatible indexes. |
@@ -228,6 +229,32 @@ In the default exact mode, HGraph and PiPNN share FP32 rows when the base, reord
 Set `pipnn_add_use_codes: true` before Build or when loading an exact incremental snapshot. Loading in code mode keeps the existing graph and drops PiPNN’s historical FP32 rows. Future Add calls use stored codes. Save and reload the converted snapshot with code mode enabled. Build uses its FP32 input and saves the leaf top-k and hash projections. Add uses stored code distances for new comparisons, including splits and RobustPrune. Split RaBitQ uses both code segments. A 3-bit RaBitQ base with independent SQ8 reorder uses the SQ8 codes when `build_by_base` is false. Set `store_raw_vector: false` to omit the separate original-vector store as well. For plain RaBitQ without reorder, set `store_raw_vector: true` and leave `build_by_base` false. PiPNN then reads distances from that FP32 store and keeps no additional historical FP32 rows. Plain RaBitQ without a symmetric distance source cannot use this mode.
 
 HGraph applies PiPNN to the bottom graph and uses its existing upper-layer insertion path. When L2 duplicate detection is enabled, incremental PiPNN requires `duplicate_distance_threshold: 0` and groups byte-identical FP32 rows across batches. Set `deduplicate_storage: true` to let each group share a physical code slot. Fused RaBitQ storage is outside the incremental mode.
+
+### PiPNN with Alpha-CNG and reverse insertion
+
+For an L2 HGraph, use these `index_param` settings to generate candidates with SQ8 Local and store FP32 vectors for search.
+
+```json
+{
+  "graph_type": "pipnn",
+  "base_quantization_type": "fp32",
+  "use_reorder": false,
+  "max_degree": 70,
+  "pipnn_cng_reverse": true,
+  "pipnn_build_quantization_type": "sq8_local",
+  "pipnn_fanout": [10, 3],
+  "pipnn_leaf_neighbor_count": 5,
+  "pipnn_hash_plane_count": 12
+}
+```
+
+Each point joins the 10 nearest partitions at the root, then up to 3 per split on the next level. Each leaf contributes bidirectional 5-NN edges to the 12-bit directional hash reservoir. Explicit fanout and build precision settings override the preset.
+
+The builder recomputes squared L2 on the input vectors for both pruning passes. It starts at α = 0.9 with τ = 0.02. The forward pass increases α by 0.05 and targets up to 35 neighbors. A full row receiving a reverse edge is re-pruned with a step of 0.1 and a target of `max_degree`. Both passes use the same squared-L2 predicate. Each full row is replaced by its selected neighbors, leaving any freed slots available for later proposals.
+
+Only forward edges contribute reverse proposals. The builder groups them by destination and processes each group in local source ID order. Each destination has one writer. For a fixed forward graph, worker scheduling does not affect the reverse pass. The build cache stores candidate reservoirs and rebuilds both passes on reuse.
+
+This mode has its own alpha schedule. Leave `pipnn_adaptive_pruning` and `pipnn_incremental_add` disabled.
 
 ### Experimental PiPNN adaptive alpha
 

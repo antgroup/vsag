@@ -144,6 +144,10 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
                            "incremental PiPNN requires FP32 input without force removal, fused "
                            "storage, conjugate graph or MCI");
         }
+        if (pipnn_param_.cng_reverse) {
+            CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                           "PiPNN Alpha-CNG reverse insertion requires L2");
+        }
         const bool valid_adaptive_metric = not this->pipnn_param_.adaptive_pruning or
                                            common_param.metric_ == MetricType::METRIC_TYPE_L2SQR;
         CHECK_ARGUMENT(valid_adaptive_metric, "PiPNN adaptive pruning only supports L2");

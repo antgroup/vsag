@@ -36,6 +36,7 @@
 #include <tuple>
 #include <vector>
 
+#include "algorithm/build_cache.h"
 #include "datacell/flatten_interface.h"
 #include "datacell/graph_interface.h"
 #include "datacell/graph_interface_parameter.h"
@@ -44,6 +45,7 @@
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "index_common_param.h"
 #include "pipnn_build_cache.h"
+#include "pipnn_cng_pruning.h"
 #include "pipnn_incremental.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp32_simd.h"
@@ -461,6 +463,9 @@ TEST_CASE("PiPNN L2 threshold groups against final representatives before buildi
     auto graph = MakeGraph(common, vectors.size() / dimensions, 4, enabled);
     vsag::PiPNNGraphBuilderParameter parameter;
     parameter.duplicate_distance_threshold = threshold;
+    if (near) {
+        parameter.cng_reverse = GENERATE(false, true);
+    }
     vsag::PiPNNGraphBuilder(parameter, dimensions, metric, allocator).Build(graph, ids, rows);
 
     // TotalCount is the high-water mark, not the number of populated rows.
@@ -2516,5 +2521,173 @@ TEST_CASE("PiPNN sq8_local integrates with adaptive pruning and build cache",
         g_reused->GetNeighbors(id, actual);
         g_ref->GetNeighbors(id, expected);
         REQUIRE(actual == expected);
+    }
+}
+
+TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipnn_reverse]") {
+    const uint32_t degree = GENERATE(4U, 64U);
+    constexpr uint32_t count = 128, dimensions = 8;
+    auto common = MakeCommonParam(dimensions);
+    auto* allocator = common.allocator_.get();
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    for (uint32_t i = 0; i < count; ++i) {
+        ids.push_back(2 * (count - i) - 1);
+    }
+    auto vectors = MakeVectors(2 * count, dimensions);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> normal;
+    for (auto& v : vectors) {
+        v = normal(rng);
+    }
+    auto rows = MakeRows(vectors, ids, dimensions, allocator);
+    auto reversed = MakeGraph(common, 2 * count, degree);
+    vsag::PiPNNGraphBuilderParameter parameter;
+    parameter.cng_reverse = true;
+    parameter.build_quantization_type = "sq8_local";
+    parameter.leaf_neighbor_count = 16;
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    std::vector<std::string> sources;
+    for (auto id : ids) {
+        sources.push_back(std::to_string(id));
+    }
+    std::shared_ptr<vsag::PiPNNBuildCache> forward;
+    vsag::PiPNNGraphBuilder(parameter, dimensions, common.metric_, allocator, pool.get(), 4)
+        .Build(reversed, ids, rows, &sources, nullptr, &forward);
+    REQUIRE(forward != nullptr);
+    RequireGraphInvariants(reversed, ids, degree, allocator);
+
+    // CNG only needs reservoirs. The empty adjacency offsets retain the v2 wire format.
+    REQUIRE(forward->graph_targets.empty());
+    REQUIRE(forward->graph_distances.empty());
+    REQUIRE(forward->graph_offsets.size() == count + 1);
+    REQUIRE(forward->graph_offsets.back() == 0);
+    const auto stats = forward->GetBuildStats();
+    const auto phases = stats["phase_seconds"];
+    REQUIRE(phases["cng_forward"].GetFloat() > 0.0F);
+    REQUIRE(phases["cng_reverse"].GetFloat() > 0.0F);
+    REQUIRE(phases["graph"].GetFloat() > 0.0F);
+    vsag::BuildCache exported(allocator);
+    exported.pipnn = forward;
+    std::stringstream wire;
+    vsag::IOStreamWriter writer(wire);
+    exported.Serialize(writer);
+    vsag::IOStreamReader reader(wire);
+    vsag::BuildCache imported(allocator);
+    imported.Deserialize(reader);
+    REQUIRE(imported.pipnn != nullptr);
+    auto warm = MakeGraph(common, 2 * count, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> refreshed;
+    vsag::PiPNNGraphBuilder(parameter, dimensions, common.metric_, allocator)
+        .Build(warm, ids, rows, &sources, imported.pipnn.get(), &refreshed);
+    REQUIRE(refreshed != nullptr);
+    REQUIRE(refreshed->reused_rows == count);
+    REQUIRE(refreshed->reused_graph_rows == 0);
+    REQUIRE(refreshed->graph_targets.empty());
+    RequireGraphInvariants(warm, ids, degree, allocator);
+
+    // Reconstruct the forward choices from the saved reservoirs. The only legal proposals
+    // are the original edges and their reversals, regardless of insertion order.
+    std::vector<std::set<uint32_t>> candidates(2 * count);
+    vsag::Vector<vsag::InnerIdType> neighbors(allocator), warm_neighbors(allocator);
+    vsag::PiPNNCNGPruner pruner(allocator);
+    vsag::PiPNNCNGPruner::Row pool_row(allocator);
+    const auto distance = [&](uint32_t a, uint32_t b) {
+        return vsag::FP32ComputeL2Sqr(rows[a], rows[b], dimensions);
+    };
+    uint64_t forward_edges = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        pool_row.clear();
+        for (auto j = forward->offsets[i]; j < forward->offsets[i + 1]; ++j) {
+            const auto target = forward->targets[j];
+            pool_row.emplace_back(distance(i, target), target);
+        }
+        pruner.Select(pool_row, degree, false, distance);
+        forward_edges += pruner.Selected().size();
+        for (const auto position : pruner.Selected()) {
+            const auto target = ids[pool_row[position].second];
+            candidates[ids[i]].insert(target);
+            candidates[target].insert(ids[i]);
+        }
+    }
+    uint32_t overflow = 0;
+    uint64_t final_edges = 0;
+    for (auto source : ids) {
+        reversed->GetNeighbors(source, neighbors);
+        warm->GetNeighbors(source, warm_neighbors);
+        REQUIRE(neighbors == warm_neighbors);
+        final_edges += neighbors.size();
+        const std::set<uint32_t> actual(neighbors.begin(), neighbors.end());
+        REQUIRE(actual.count(source) == 0);
+        REQUIRE(neighbors.size() <= degree);
+        const auto& offered = candidates[source];
+        REQUIRE_FALSE(actual.empty());
+        REQUIRE(std::includes(offered.begin(), offered.end(), actual.begin(), actual.end()));
+        if (degree == 64) {
+            REQUIRE(actual == offered);
+        }
+        overflow += offered.size() > degree;
+    }
+    if (degree == 4) {
+        REQUIRE(overflow > 0);
+    } else {
+        REQUIRE(overflow == 0);
+        REQUIRE(final_edges > forward_edges);
+    }
+}
+
+TEST_CASE("PiPNN Alpha-CNG applies exact squared L2 and replaces overflow rows",
+          "[ut][pipnn][pipnn_reverse]") {
+    auto common = MakeCommonParam(1);
+    auto* allocator = common.allocator_.get();
+    using Row = vsag::PiPNNCNGPruner::Row;
+    vsag::PiPNNCNGPruner pruner(allocator);
+    SECTION("forward retries a rejected neighbor at larger alpha and uses squared L2") {
+        Row pool({{0.1F, 3}, {1.0F, 9}, {1.1F, 4}}, allocator);
+        auto distance = [](auto a, auto b) { return (a == 3 && b == 9) ? 0.8F : 0.01F; };
+        pruner.Select(pool, 3, false, distance);
+        REQUIRE(pruner.Selected().size() == 2);
+        CHECK(pool[pruner.Selected()[0]].second == 3);
+        CHECK(pool[pruner.Selected()[1]].second == 9);
+    }
+    SECTION("overflow removes stale suffix entries and releases capacity") {
+        Row destination({{1.2F, 4}, {1.3F, 5}, {1.0F, 6}}, allocator);
+        Row pool(destination);
+        pool.emplace_back(1.4F, 7);
+        pruner.Select(pool, 3, true, [](auto, auto) { return 0.0F; });
+        pruner.WriteSelected(pool, destination);
+        REQUIRE(destination.size() == 1);
+        CHECK(destination.front().second == 6);
+    }
+    SECTION("nearer points can occlude even below the former linear bound") {
+        const auto x = GENERATE((std::array<float, 3>{0.3F, 1.0F, 2.0F}),
+                                (std::array<float, 3>{0.1F, 0.25F, -0.26F}));
+        Row pool(allocator);
+        for (const auto id : {0U, 2U, 1U}) {
+            pool.emplace_back(x[id] * x[id], id);
+        }
+        pruner.Select(pool, 2, true, [&](auto a, auto b) {
+            const auto diff = x[a] - x[b];
+            return diff * diff;
+        });
+        Row dest(allocator);
+        pruner.WriteSelected(pool, dest);
+        REQUIRE(dest.size() == 2);
+        CHECK(dest[0].second == 0);
+        CHECK(dest[1].second == 2);
+    }
+    SECTION("large overflow pools retain the last proposal and verify colliding cache keys") {
+        Row pool(allocator);
+        for (uint32_t i = 0; i < 502; ++i) {
+            pool.emplace_back(static_cast<float>(i + 1), i);
+        }
+        uint64_t calls = 0;
+        pruner.Select(pool, 501, true, [&](auto, auto b) {
+            ++calls;
+            return b == 501 ? 1000.0F : 0.0F;
+        });
+        REQUIRE(pruner.Selected().size() == 2);
+        CHECK(pruner.Selected().back() == 501);
+        // Pairs (1,0) and (501,0) share a cache slot. Other pairs survive alpha retries.
+        CHECK(calls < 530);
     }
 }

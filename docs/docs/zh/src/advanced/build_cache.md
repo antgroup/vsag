@@ -165,6 +165,8 @@ Pyramid 的 `build_cache_hit_memberships` 按子图分别计数，同一向量�
 临时诊断对象 `pipnn_build.phase_seconds` 记录准备、缓存匹配、分区、叶内计算及合并、
 图写入和缓存生成的耗时，不包含索引训练、路由层和流 I/O。
 
+HGraph 开启 `pipnn_cng_reverse` 时，`cng_forward` 记录正向剪枝，`cng_reverse` 记录反向边分组、插入和满度重剪枝，`graph` 单独记录最终写图。该模式只复用候选池，`reused_graph_rows` 为零。
+
 导入时，最终邻接中的每条边必须存在于对应的候选行，且距离键一致；自环和重复的最终邻接目标也会被拒绝，原缓存不会被无效导入替换。
 
 FP16/BF16 输入始终冷构建 PiPNN：指纹和 reservoir 仅覆盖 FP32 输入，半精度数据不会导入或导出缓存。

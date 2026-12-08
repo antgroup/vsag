@@ -87,6 +87,7 @@ auto result = index->KnnSearch(
 | `pipnn_reservoir_size` | int | `64` | 最终剪枝前每个点保留的候选槽数；实际容量至少为 `max_degree` |
 | `pipnn_adaptive_pruning` | bool | `false` | 实验性逐点动态 alpha，仅用于 PiPNN 最终剪枝，要求 L2 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | 调整步长；启用时要求有限、非负、`alpha - 2*step > 0`，且 `alpha + 3*step` 有限 |
+| `pipnn_cng_reverse` | bool | `false` | 启用 PiPNN 批量构图的平方 L2 Alpha-CNG 剪枝和反向插边。启用后，分叶参数默认取 `[10, 3]`，构图精度默认取 `sq8_local`。 |
 | `pipnn_build_quantization_type` | string | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与多指令集 SIMD 加速，要求 `dim <= 65535`，仅影响初始 `Build`） |
 | `use_reverse_edges` | bool | `false` | 跟踪入边，实现 O(1) 反向邻居查找；边存储约翻倍，且 `graph_storage_type: "compressed"` 不支持 |
 | `label_remap_type` | string | `"pg"` | label 到内部 ID 的 map 实现：`"pg"` 或 `"robin"`；恢复或组合兼容索引时应保持一致 |
@@ -208,6 +209,32 @@ PiPNN，并通过查询验证每一份生成的图。
 在 Build 前或加载已有的精确增量快照时设置 `pipnn_add_use_codes: true`。切换后保留原图，释放 PiPNN 为历史点保存的 FP32 行，后续 Add 使用量化码估距。转换后的快照需使用编码模式重载。首次 Build 使用输入 FP32，并保存叶内 top-k 和哈希投影。Add 的新距离计算（含叶分裂和 RobustPrune）使用已存储的编码，split RaBitQ 同时使用两段码。3-bit RaBitQ 加独立 SQ8 精排且 `build_by_base=false` 时，增量构图使用 SQ8 码。设置 `store_raw_vector: false` 可同时省去独立的原始向量存储。普通 RaBitQ 无精排时，开启 `store_raw_vector: true`并保持 `build_by_base=false`可让 PiPNN 复用这份 FP32 存储计算距离，无需再保存一份历史原始向量。普通 RaBitQ 缺少对称距离源时不支持此模式。
 
 HGraph 的底图使用 PiPNN，上层使用 HGraph 的路由插入逻辑。开启 L2 向量去重时，增量 PiPNN 要求 `duplicate_distance_threshold: 0`，按 FP32 行的字节内容跨批分组。设置 `deduplicate_storage: true` 后，同组向量共用一个物理码槽。增量模式暂不支持 fused RaBitQ 存储。
+
+### PiPNN 的 Alpha-CNG 剪枝和反向插边
+
+对 L2 HGraph，在 `index_param` 中使用以下配置，以 SQ8 Local 生成候选，以 FP32 存储向量并检索。
+
+```json
+{
+  "graph_type": "pipnn",
+  "base_quantization_type": "fp32",
+  "use_reorder": false,
+  "max_degree": 70,
+  "pipnn_cng_reverse": true,
+  "pipnn_build_quantization_type": "sq8_local",
+  "pipnn_fanout": [10, 3],
+  "pipnn_leaf_neighbor_count": 5,
+  "pipnn_hash_plane_count": 12
+}
+```
+
+每个点在根层加入最近的 10 个分区，下一层在每个仍需拆分的分区中最多加入 3 个子分区。每片叶内进行双向 5-NN 选边，再通过 12 位方向哈希筛选候选。可显式指定分叶参数和构图精度来覆盖预设值。
+
+两轮剪枝都从输入向量重新计算平方 L2，初始 α 为 0.9，τ 为 0.02。正向剪枝以 0.05 为步长增大 α，目标邻居数为 35 和最大度中的较小值。反向插边遇到满度行时，以 0.1 为步长重新剪枝，目标为 `max_degree`。两轮使用相同的平方 L2 判定。满度行重剪枝后只写回选中的邻居，空出的槽位可用于后续反向边。
+
+只有正向图中的边会产生反向插边请求。构图器按目标点分组，每组由一个线程按源点局部 ID 顺序处理。给定同一份正向图，线程调度不会影响反向插边的结果。构图缓存保存候选池，复用时重新执行两轮剪枝。
+
+该模式使用独立的 α 调整规则，需关闭 `pipnn_adaptive_pruning` 和 `pipnn_incremental_add`。
 
 ### 实验性 PiPNN 动态 alpha
 
