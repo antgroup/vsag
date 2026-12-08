@@ -20,6 +20,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -41,6 +42,7 @@
 #include "impl/searcher/basic_searcher.h"
 #include "io/memory_io/memory_io_parameter.h"
 #include "io/user_defined_io/user_defined_io_parameter.h"
+#include "mci_add_candidates.h"
 #include "pipnn_storage_build.h"
 #include "simd/bf16_simd.h"
 #include "storage/stream_reader.h"
@@ -676,6 +678,24 @@ HGraph::add_impl(const DatasetPtr& data) {
     auto context = this->prepare_add_context(data);
     context.fused_codes = this->prepare_fused_codes(data);
     this->prepare_graph_read_codes(data, context);
+    Vector<DistanceHeap::DistanceRecord> scores(this->allocator_);
+    Vector<InnerIdType> candidate_ids(this->allocator_);
+    if (data->GetNumElements() == 1 and had_mci_clique_index and
+        this->mci_parameters_.clique_retirement_interval != 0 and not context.use_dedup_storage and
+        not this->support_duplicate_ and not this->has_precise_reorder() and
+        this->data_type_ == DataTypes::DATA_TYPE_FLOAT and
+        this->metric_ == MetricType::METRIC_TYPE_L2SQR and context.graph_read_codes->InMemory() and
+        context.graph_read_codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32 and
+        this->ef_construct_ >= this->mci_parameters_.mcs) {
+        // Reserve before assigning an ID. The worker is joined before these buffers go away.
+        try {
+            scores.reserve(this->ef_construct_);
+            candidate_ids.reserve(std::min<uint64_t>(mci_start_total, this->mci_parameters_.mcs));
+            context.mci_candidate_scores = &scores;
+        } catch (const std::bad_alloc&) {
+            // Reuse is optional. Keep the ordinary graph descent and separate MCI search.
+        }
+    }
     auto batch = this->prepare_add_batch(data);
     this->prepare_temporary_graph_read_codes(data, context, batch);
     if (had_mci_clique_index) {
@@ -689,7 +709,18 @@ HGraph::add_impl(const DatasetPtr& data) {
             force_remove_rlock.unlock();
         }
         if (had_mci_clique_index) {
-            MciIncrementalAddExecutor(*this).Run(batch, data);
+            if (context.mci_candidate_scores != nullptr and batch.rows.size() == 1 and
+                batch.rows.front().inner_id == mci_start_total) {
+                const auto k = std::min<uint64_t>(mci_start_total, this->mci_parameters_.mcs);
+                std::shared_lock label_lock(this->label_lookup_mutex_);
+                SelectMciAddCandidates(
+                    scores,
+                    batch.rows.front().inner_id,
+                    k,
+                    [&](InnerIdType id) { return this->label_table_->IsRemoved(id); },
+                    candidate_ids);
+            }
+            MciIncrementalAddExecutor(*this).Run(batch, data, std::move(candidate_ids));
             this->mci_cliques_->MarkAvailable(this->total_count_.load());
         } else {
             const void* vectors = nullptr;
@@ -1157,7 +1188,13 @@ HGraph::insert_one_logical_point(const void* data, const AddRow& row, const AddC
     auto rlock = this->acquire_global_read_lock();
 
     auto param = make_search_param();
-    auto probe = this->probe_graph_for_add(data, level, inner_id, param, context.graph_read_codes);
+    auto probe = this->probe_graph_for_add(data, level, inner_id, param, context);
+    if (context.mci_candidate_scores != nullptr and probe.neighbors != nullptr and
+        not probe.neighbors->Empty() and
+        probe.neighbors->Size() <= context.mci_candidate_scores->capacity()) {
+        const auto* records = probe.neighbors->GetData();
+        context.mci_candidate_scores->assign(records, records + probe.neighbors->Size());
+    }
     if (this->publish_duplicate_if_found(probe, inner_id, context)) {
         // The duplicate still consumed an inner id and was fully ingested (its storage was
         // published above), so it must count as visible; otherwise the visibility mark lags
@@ -1312,11 +1349,17 @@ HGraph::probe_graph_for_add(const void* data,
                             int level,
                             InnerIdType inner_id,
                             InnerSearchParam& param,
-                            const FlattenInterfacePtr& flatten_codes) const {
+                            const AddContext& context) const {
+    const auto& flatten_codes = context.graph_read_codes;
     DistHeapPtr result = nullptr;
     const auto build_computer = this->make_build_computer(data, inner_id);
 
-    for (auto j = static_cast<int64_t>(this->route_graphs_.size()) - 1; j > level; --j) {
+    // Bottom-only rows sharing their beam with MCI start at the HGraph entry point.
+    // Upper-layer insertions still descend greedily before the construction search.
+    const auto top = context.mci_candidate_scores != nullptr and level < 0
+                         ? level
+                         : static_cast<int64_t>(this->route_graphs_.size()) - 1;
+    for (auto j = top; j > level; --j) {
         result = this->search_graph_for_build(
             data, route_graphs_[j], flatten_codes, param, build_computer);
         if (not result->Empty()) {

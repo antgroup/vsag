@@ -640,6 +640,8 @@ private:
         std::unique_ptr<FusedBatchCodes> fused_codes;
         DatasetPtr train_data{nullptr};
         FlattenInterfacePtr graph_read_codes{nullptr};
+        // Only a single insertion worker may write this borrowed pre-pruning heap copy.
+        Vector<DistanceHeap::DistanceRecord>* mci_candidate_scores{nullptr};
     };
 
     struct AddRow {
@@ -774,7 +776,7 @@ private:
                         int level,
                         InnerIdType inner_id,
                         InnerSearchParam& param,
-                        const FlattenInterfacePtr& flatten_codes) const;
+                        const AddContext& context) const;
 
     bool
     publish_duplicate_if_found(const GraphAddProbeResult& probe,

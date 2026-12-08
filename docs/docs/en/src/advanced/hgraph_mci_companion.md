@@ -417,6 +417,13 @@ For a single-row Add, MCI builds an initial clique around the new point, then ex
 the full local candidate pool at the same distance radius until it is locally maximal.
 `mci_incremental_clique_max` is the initial threshold in this mode. The final clique can be larger.
 
+For in-memory FP32 squared L2, a single insertion can reuse the HGraph candidates
+before edge pruning when `ef_construction >= mci_mcs`, duplicate tracking and storage
+deduplication are disabled, and the index uses no precise reorder. Bottom-only insertions
+start this search at the graph entry point. MCI takes the closest distinct live predecessors,
+breaking distance ties by inner ID. If fewer than `min(mci_mcs, previous_row_count)` qualify,
+MCI runs its own neighbor search. The same local maximality rule applies to both paths.
+
 A retirement pass checks live cliques from oldest to newest using their memberships, independently
 of query filters. A clique qualifies as large when its live size exceeds the current adaptive
 degree target. For example, at a target of 50, a 51-member clique gives each member 50 distinct

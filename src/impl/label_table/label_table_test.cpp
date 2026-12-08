@@ -916,3 +916,35 @@ TEST_CASE("LabelTable CopyAllLabels rejects truncated logical count", "[ut][Labe
     REQUIRE(labels[0] == -2);
     REQUIRE(labels[1] == -2);
 }
+
+TEST_CASE("LabelTable identity reads stay within verified storage", "[ut][LabelTable]") {
+    DefaultAllocator allocator;
+    LabelTable labels(&allocator);
+    labels.Insert(0, 0);
+    labels.Insert(1, 1);
+    labels.Resize(8);
+    REQUIRE(labels.IsIdentityMapping());
+    CHECK(labels.GetLabelById(7) == 0);
+    CHECK_THROWS_AS(labels.GetLabelById(8), VsagException);
+
+    SECTION("trimming removes a previously verified id") {
+        labels.TrimUnusedSlots(1);
+        CHECK_THROWS_AS(labels.GetLabelById(1), VsagException);
+        REQUIRE(labels.IsIdentityMapping());
+    }
+    SECTION("truncated storage cannot certify a larger logical count") {
+        labels.ShrinkToFit(1);
+        CHECK_FALSE(labels.IsIdentityMapping());
+        CHECK_THROWS_AS(labels.GetLabelById(1), VsagException);
+    }
+    SECTION("merge callbacks can recache the old live range") {
+        auto other = std::make_shared<LabelTable>(&allocator);
+        other->Insert(0, 99);
+        labels.MergeOther(other, [&](LabelType label) {
+            CHECK(labels.IsIdentityMapping());
+            return std::make_tuple(true, label);
+        });
+        CHECK_FALSE(labels.IsIdentityMapping());
+        CHECK(labels.GetLabelById(2) == 99);
+    }
+}

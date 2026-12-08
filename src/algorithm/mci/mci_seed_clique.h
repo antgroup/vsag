@@ -16,8 +16,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <roaring.hh>
-#include <utility>
 #include <vector>
 
 #include "basic_types.h"
@@ -25,8 +23,6 @@
 #include "utils/float_utils.h"
 
 namespace vsag::mci {
-
-using CliqueBits = roaring::Roaring;
 
 inline float
 ExpandSeedRadius(float nearest_distance, float alpha, MetricType metric) {
@@ -39,84 +35,159 @@ ExpandSeedRadius(float nearest_distance, float alpha, MetricType metric) {
     return 1.0F - similarity_limit;
 }
 
-// Find a threshold-sized witness in the seed's induced neighborhood. Positions are
-// in coverage priority order. A greedy coloring bounds the largest possible extension.
-inline bool
-FindCliqueWitness(const std::vector<CliqueBits>& adjacency,
-                  CliqueBits possible,
-                  CliqueBits excluded,
-                  size_t threshold,
-                  std::vector<size_t>& selected) {
-    if (selected.size() == threshold) {
-        return true;
+// The exact fallback works on a dense induced graph. Bit positions are witness
+// priorities, not point IDs. Only real vertices are inserted, so padding in the
+// final word stays clear even for candidate pools larger than mci_mcs.
+class SeedCliqueWitness {
+public:
+    explicit SeedCliqueWitness(size_t count)
+        : words_((count + 63) / 64), adjacency_(count * words_), degrees_(count) {
     }
-    const size_t needed = threshold - selected.size();
-    if (possible.cardinality() < needed) {
-        return false;
-    }
-    auto left = possible;
-    for (size_t colors = 0; colors < needed; ++colors) {
-        if (left.isEmpty()) {
-            return false;
-        }
-        auto available = left;
-        while (not available.isEmpty()) {
-            const auto v = available.minimum();
-            left.remove(v);
-            available.remove(v);
-            available -= adjacency[v];
-        }
-    }
-    const auto pivots = possible | excluded;
-    auto pivot = pivots.minimum();
-    size_t best = 0;
-    for (auto v : pivots) {
-        const auto common = possible.and_cardinality(adjacency[v]);
-        if (common > best) {
-            pivot = v;
-            best = common;
-        }
-    }
-    const auto branches = possible - adjacency[pivot];
-    for (auto v : branches) {
-        selected.push_back(v);
-        if (FindCliqueWitness(
-                adjacency, possible & adjacency[v], excluded & adjacency[v], threshold, selected)) {
-            return true;
-        }
-        selected.pop_back();
-        possible.remove(v);
-        excluded.add(v);
-    }
-    return false;
-}
 
-// A witness of k neighbors needs at least k-1 edges per vertex in its induced graph.
-// Peel low-degree vertices before picking a pivot; their edges cannot support a witness.
-inline CliqueBits
-CliqueCore(const std::vector<CliqueBits>& adjacency, uint64_t minimum_degree) {
-    CliqueBits active;
-    active.addRange(0, adjacency.size());
-    std::vector<uint64_t> degrees;
-    std::vector<uint64_t> removed;
-    for (uint64_t i = 0; i < adjacency.size(); ++i) {
-        degrees.push_back(adjacency[i].cardinality());
-        if (degrees[i] < minimum_degree) {
-            active.remove(i);
-            removed.push_back(i);
-        }
+    void
+    Connect(size_t a, size_t b) {
+        row(a)[b / 64] |= bit(b);
+        row(b)[a / 64] |= bit(a);
+        ++degrees_[a];
+        ++degrees_[b];
     }
-    for (uint64_t i = 0; i < removed.size(); ++i) {
-        const auto affected = active & adjacency[removed[i]];
-        for (auto v : affected) {
-            if (--degrees[v] < minimum_degree) {
-                active.remove(v);
-                removed.push_back(v);
+
+    // Peel the (threshold - 1)-core once, before choosing any pivot.
+    bool
+    Find(size_t threshold, std::vector<size_t>& selected) {
+        if (threshold == 0 or threshold > degrees_.size()) {
+            return threshold == 0;
+        }
+        std::vector<uint64_t> stack(2 * words_ * threshold);
+        auto* active = stack.data();
+        std::vector<size_t> removed;
+        for (size_t i = 0; i < degrees_.size(); ++i) {
+            if (degrees_[i] < threshold - 1) {
+                removed.push_back(i);
+            } else {
+                active[i / 64] |= bit(i);
             }
         }
+        for (size_t i = 0; i < removed.size(); ++i) {
+            const auto* neighbors = row(removed[i]);
+            for (size_t w = 0; w < words_; ++w) {
+                for (auto mask = active[w] & neighbors[w]; mask; mask &= mask - 1) {
+                    const auto v = w * 64 + __builtin_ctzll(mask);
+                    if (--degrees_[v] < threshold - 1) {
+                        active[w] &= ~bit(v);
+                        removed.push_back(v);
+                    }
+                }
+            }
+        }
+        selected.reserve(threshold);
+        return search(active, degrees_.size() - removed.size(), threshold, selected);
     }
-    return active;
-}
+
+private:
+    static uint64_t
+    bit(size_t i) {
+        return uint64_t{1} << (i % 64);
+    }
+
+    uint64_t*
+    row(size_t i) {
+        return adjacency_.data() + i * words_;
+    }
+
+    // Each pass removes a greedy independent set. While coloring we can borrow
+    // the next depth's two masks, as no child is live. The last color only needs
+    // one remaining vertex, so the bottom frame never accesses another frame.
+    bool
+    can_extend(const uint64_t* possible, size_t count, size_t needed, uint64_t* left) {
+        if (needed == 1) {
+            return true;
+        }
+        auto* available = left + words_;
+        std::copy_n(possible, words_, left);
+        while (--needed) {
+            std::copy_n(left, words_, available);
+            for (size_t w = 0; w < words_; ++w) {
+                while (available[w]) {
+                    const auto v = w * 64 + __builtin_ctzll(available[w]);
+                    left[w] &= ~bit(v);
+                    if (--count < needed) {
+                        return false;
+                    }
+                    available[w] &= available[w] - 1;
+                    const auto* neighbors = row(v);
+                    for (size_t j = w; j < words_; ++j) {
+                        available[j] &= ~neighbors[j];
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Scan P union X in increasing priority order. Strict improvement keeps
+    // the first pivot on a tie, including the case where all scores are zero.
+    size_t
+    choose_pivot(const uint64_t* possible, const uint64_t* excluded) {
+        size_t pivot = degrees_.size();
+        size_t best = 0;
+        for (size_t w = 0; w < words_; ++w) {
+            for (auto mask = possible[w] | excluded[w]; mask; mask &= mask - 1) {
+                const auto v = w * 64 + __builtin_ctzll(mask);
+                const auto* neighbors = row(v);
+                size_t common = 0;
+                for (size_t j = 0; j < words_; ++j) {
+                    common += __builtin_popcountll(possible[j] & neighbors[j]);
+                }
+                if (pivot == degrees_.size() or common > best) {
+                    pivot = v;
+                    best = common;
+                }
+            }
+        }
+        return pivot;
+    }
+
+    bool
+    search(uint64_t* possible, size_t count, size_t needed, std::vector<size_t>& selected) {
+        auto* excluded = possible + words_;
+        auto* child = excluded + words_;
+        if (count < needed or not can_extend(possible, count, needed, child)) {
+            return false;
+        }
+        const auto* pivot = row(choose_pivot(possible, excluded));
+        for (size_t w = 0; w < words_; ++w) {
+            for (auto mask = possible[w] & ~pivot[w]; mask; mask &= mask - 1) {
+                const auto v = w * 64 + __builtin_ctzll(mask);
+                selected.push_back(v);
+                if (needed == 1) {
+                    return true;
+                }
+                const auto* neighbors = row(v);
+                size_t common = 0;
+                for (size_t j = 0; j < words_; ++j) {
+                    child[j] = possible[j] & neighbors[j];
+                    child[words_ + j] = excluded[j] & neighbors[j];
+                    common += __builtin_popcountll(child[j]);
+                }
+                if (search(child, common, needed - 1, selected)) {
+                    return true;
+                }
+                selected.pop_back();
+                if (--count < needed) {
+                    return false;
+                }
+                possible[w] &= ~bit(v);
+                excluded[w] |= bit(v);
+            }
+        }
+        return false;
+    }
+
+    const size_t words_;
+    std::vector<uint64_t> adjacency_;
+    std::vector<size_t> degrees_;
+};
 
 // Seek the first witness among uncovered neighbors. Every candidate in extension_order
 // can extend it, including covered and highly subscribed vertices. A zero-size witness
@@ -157,19 +228,16 @@ FindMaximalSeedNeighbors(const std::vector<InnerIdType, IdAllocator>& extension_
     }
     if (chosen.size() < threshold) {
         // A greedy miss does not imply that no witness exists at this radius.
-        std::vector<CliqueBits> adjacency(eligible.size());
+        SeedCliqueWitness witness(eligible.size());
         for (uint64_t i = 0; i < eligible.size(); ++i) {
             for (uint64_t j = 0; j < i; ++j) {
                 if (connected(eligible[i], eligible[j])) {
-                    adjacency[i].add(j);
-                    adjacency[j].add(i);
+                    witness.Connect(i, j);
                 }
             }
         }
         std::vector<size_t> positions;
-        auto possible = CliqueCore(adjacency, threshold - 1);
-        if (not FindCliqueWitness(
-                adjacency, std::move(possible), CliqueBits{}, threshold, positions)) {
+        if (not witness.Find(threshold, positions)) {
             return {};
         }
         chosen.clear();

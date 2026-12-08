@@ -2434,7 +2434,9 @@ HGraph::build_single_add_cliques(InnerIdType seed, const Vector<InnerIdType>& kn
 }
 
 void
-MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch, const DatasetPtr& data) {
+MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch,
+                               const DatasetPtr& data,
+                               Vector<InnerIdType> single_add_candidates) {
     const auto row_count = static_cast<uint64_t>(batch.rows.size());
     const auto thread_count = std::max<uint64_t>(
         1, std::min<uint64_t>(static_cast<uint64_t>(hgraph_.build_thread_count_), row_count));
@@ -2449,10 +2451,12 @@ MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch, const DatasetPtr& 
     if (data->GetNumElements() == 1 and row_count == 1 and
         hgraph_.mci_parameters_.clique_retirement_interval != 0) {
         const auto& row = batch.rows.front();
-        const auto ids = hgraph_.search_mci_knn(row.inner_id,
-                                                hgraph_.get_data(data, row.input_idx),
-                                                static_cast<uint64_t>(row.inner_id) + 1);
-        hgraph_.build_single_add_cliques(row.inner_id, ids);
+        if (single_add_candidates.empty()) {
+            single_add_candidates = hgraph_.search_mci_knn(row.inner_id,
+                                                           hgraph_.get_data(data, row.input_idx),
+                                                           static_cast<uint64_t>(row.inner_id) + 1);
+        }
+        hgraph_.build_single_add_cliques(row.inner_id, single_add_candidates);
         hgraph_.maybe_compact_mci(1, true);
         return;
     }

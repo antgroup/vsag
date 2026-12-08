@@ -858,6 +858,54 @@ TEST_CASE("MCI seeded witness fallback extends over the full radius graph",
     REQUIRE(result == expected);
 }
 
+TEST_CASE("MCI exact seed search preserves witness priority across word boundaries",
+          "[ut][hgraph][mci][seed_witness]") {
+    using Id = vsag::InnerIdType;
+    // Position zero is isolated, forcing the greedy attempt to fail. A K3,3
+    // at positions 1..6 survives peeling and forces backtracking before either
+    // of two tied four-cliques. The first four-clique in witness order spans
+    // positions 63, 64, 128 and 512, including the only bit in the last word.
+    std::vector<Id> preferred(513);
+    std::iota(preferred.rbegin(), preferred.rend(), 0);
+    auto order = preferred;
+    order.insert(order.begin(), {514, 513});
+    const std::vector<float> distances(order.size(), 1.0F);
+    auto group = [](Id id) {
+        if (id == 449 or id == 448 or id == 384 or id == 0) {
+            return 1;
+        }
+        if (id == 447 or id == 385 or id == 383 or id == 1) {
+            return 2;
+        }
+        return 0;
+    };
+    // Covered neighbors 514 and 513 both fit the first witness, but not one
+    // another. Only the first in extension order can enter the maximal clique.
+    auto distance = [&](Id a, Id b) {
+        if (a >= 506 and a <= 511 and b >= 506 and b <= 511) {
+            return (a < 509) != (b < 509) ? 2.0F : 3.0F;
+        }
+        if (a >= 513 or b >= 513) {
+            return group(std::min(a, b)) == 1 ? 2.0F : 3.0F;
+        }
+        return group(a) != 0 and group(a) == group(b) ? 2.0F : 3.0F;
+    };
+    const auto chosen =
+        vsag::mci::FindMaximalSeedNeighbors(order, preferred, distances, 2, 4, distance);
+    REQUIRE(chosen == std::vector<Id>{449, 448, 384, 0, 514});
+}
+
+TEST_CASE("MCI exact seed search rejects a wide core without a threshold clique",
+          "[ut][hgraph][mci][seed_witness]") {
+    // Every vertex survives degree peeling. Three independent color classes
+    // still rule out a four-clique, including when the last word is partial.
+    std::vector<vsag::InnerIdType> order(129);
+    std::iota(order.begin(), order.end(), 0);
+    const std::vector<float> distances(order.size(), 1.0F);
+    auto distance = [](auto a, auto b) { return a % 3 == b % 3 ? 3.0F : 2.0F; };
+    REQUIRE(vsag::mci::FindMaximalSeedNeighbors(order, order, distances, 2, 4, distance).empty());
+}
+
 TEST_CASE("MCI retirement on every public Add preserves the full maximal prefix after reload",
           "[ut][hgraph][mci][clique_retirement][incremental_retirement]") {
     constexpr int64_t dim = 4;
