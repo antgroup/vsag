@@ -15,6 +15,7 @@
 """Pytest tests for bit-packed binary vectors with the Hamming metric."""
 
 import json
+import types
 
 import numpy as np
 import pytest
@@ -241,3 +242,30 @@ def test_binary_requires_hamming_and_supported_index():
         )
     with pytest.raises(RuntimeError):
         pyvsag.Index("ivf", _params(64))
+
+
+@pytest.mark.parametrize("index_name", ["brute_force", "hgraph"])
+def test_binary_index_takes_dict_and_mapping_parameters(index_name):
+    # Parameters may also be a dict or another Mapping. A binary index reads its dim from them as
+    # from a JSON string, because every query must hold exactly ceil(dim / 8) bytes.
+    dim = 65
+    rng = np.random.default_rng(13)
+    bits = _random_bits(rng, 200, dim)
+    ids = np.arange(200, dtype=np.int64)
+    params = json.loads(_params(dim) if index_name == "brute_force" else _hgraph_params(dim))
+    search = {"hgraph": {"ef_search": 200}}
+    query = _pack(bits[9])
+    expected = _hamming(bits, bits[9])
+    for index_params in (params, types.MappingProxyType(params)):
+        index = pyvsag.Index(index_name, index_params)
+        index.build(_pack(bits), ids, 200, dim)
+        result_ids, result_dists = index.knn_search(query, 10, search)
+        assert result_ids[0] == 9 and result_dists[0] == 0.0
+        np.testing.assert_array_equal(result_dists, expected[result_ids].astype(np.float32))
+        stats_ids, stats_dists, _ = index.knn_search_with_statistics(query, 10, search)
+        np.testing.assert_array_equal(stats_ids, result_ids)
+        np.testing.assert_array_equal(stats_dists, result_dists)
+        distances = index.calc_distances_by_id(query, ids[:5])
+        np.testing.assert_array_equal(distances, expected[:5].astype(np.float32))
+        with pytest.raises(ValueError, match=r"ceil\(dim / 8\) = 9 bytes, got 8"):
+            index.knn_search(query[:8], 10, search)
