@@ -207,7 +207,7 @@ new_index.load("index.bin")
 | 接口 | 返回值 | 用途 |
 | --- | --- | --- |
 | `index.get_stats()` | `dict` | HGraph 索引的静态结构与健康度指标；其他索引会抛出 `ValueError`。 |
-| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | 对 `queries` 执行搜索，每个查询保留 `k` 个近邻，并报告召回率与时延。仅支持 HGraph，其他索引会抛出 `ValueError`。 |
+| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None, missed_recall=None)` | `dict` | 对 `queries` 执行搜索，每个查询保留 `k` 个近邻，并报告召回率与时延；`missed_recall` 可对未召回的参照近邻做逐查询归因。仅支持 HGraph，其他索引会抛出 `ValueError`。 |
 | `index.supports(feature)` | `bool` | 索引是否支持指定特性，例如 `"get_stats"`、`"analyze_index_by_search"`、`"knn_search"` 或 `"serialize_file"`。名称未知时抛出 `ValueError`。诊断特性 `"get_stats"` 与 `"analyze_index_by_search"` 对非 HGraph 索引返回 `False`。 |
 | `Index.from_file(path, build_parameter=None)` | `Index` | 重新打开已保存的 HGraph 索引文件，名称、数据类型与维度取自文件。加载其他类型的索引会抛出 `RuntimeError`，错误信息中指明索引类型。 |
 | `pyvsag.analyze.inspect_file(path)` | `dict` | 在不重建索引的情况下读取文件元信息（`index_name`、`dim`、`data_type`、`metric_type`、`build_params` 等）。 |
@@ -271,6 +271,27 @@ report = index.analyze(
     queries, 10, {"hgraph": {"ef_search": 100}}, base=base_vectors,
 )
 print(report["_analysis"]["reference"], report["recall_query"])
+```
+
+`missed_recall` 进一步回答**为什么**这些参照近邻被漏掉，而不仅仅是漏掉了多少。归因仅由 `HGraph`
+实现，结果放在结果字典根节点的 `missed_recall` 键下；其它索引会改为把 `missed_recall` 记录在
+`_analysis.skipped` 中。
+
+- `missed_recall=True` 以默认值开启归因（最多归因 `100` 个查询、最多 `20` 条明细）；默认的
+  `None`（或 `False`）表示关闭。
+- 传入字典可限制规模，例如 `{"max_queries": 50, "max_details": 10}`。只接受 `enable`、
+  `max_queries` 与 `max_details` 三个键；出现未知键或计数越界抛出 `ValueError`，取值类型错误
+  抛出 `TypeError`。
+- 同时传入 `missed_recall` 与已经包含 `analyze.missed_recall` 的 `parameters` 会抛出
+  `ValueError`。
+
+```python
+report = index.analyze(
+    queries, 10, {"hgraph": {"ef_search": 100}},
+    groundtruth=ground_truth,
+    missed_recall={"max_queries": 50, "max_details": 10},
+)
+print(report["missed_recall"]["summary"])
 ```
 
 暂不支持过滤条件，请传 `filter=None`。参数非法（例如 `k < 1`、数据类型或维度不匹配，或在

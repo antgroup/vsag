@@ -153,6 +153,37 @@ def _build_parser():
         help="analyze only the first N queries",
     )
     parser.add_argument(
+        "--missed_recall",
+        "--missed-recall",
+        dest="missed_recall",
+        action="store_true",
+        help=(
+            "attribute every missed reference neighbor of the sampled queries to a cause "
+            "(HGraph only); independent of --max_queries, which limits the analyzed queries"
+        ),
+    )
+    parser.add_argument(
+        "--missed_recall_max_queries",
+        "--missed-recall-max-queries",
+        dest="missed_recall_max_queries",
+        type=int,
+        default=None,
+        metavar="N",
+        help="attribute at most N sampled queries (default: 100); requires --missed_recall",
+    )
+    parser.add_argument(
+        "--missed_recall_max_details",
+        "--missed-recall-max-details",
+        dest="missed_recall_max_details",
+        type=int,
+        default=None,
+        metavar="M",
+        help=(
+            "keep at most M missed-neighbor samples in the report (default: 20); "
+            "requires --missed_recall"
+        ),
+    )
+    parser.add_argument(
         "--format",
         dest="format",
         choices=FORMATS,
@@ -255,7 +286,25 @@ def _validate(parser, args):
         parser.error("--topk must be a positive integer, got %d" % (args.topk,))
     if args.max_queries is not None and args.max_queries < 1:
         parser.error("--max_queries must be a positive integer, got %d" % (args.max_queries,))
+    for option, value in (
+        ("--missed_recall_max_queries", args.missed_recall_max_queries),
+        ("--missed_recall_max_details", args.missed_recall_max_details),
+    ):
+        if value is not None and not args.missed_recall:
+            parser.error("%s requires --missed_recall" % (option,))
+    if args.missed_recall_max_queries is not None and args.missed_recall_max_queries < 1:
+        parser.error(
+            "--missed_recall_max_queries must be a positive integer, got %d"
+            % (args.missed_recall_max_queries,)
+        )
+    if args.missed_recall_max_details is not None and args.missed_recall_max_details < 0:
+        parser.error(
+            "--missed_recall_max_details must be a non-negative integer, got %d"
+            % (args.missed_recall_max_details,)
+        )
     if args.query_path is None:
+        if args.missed_recall:
+            parser.error("--missed_recall requires --query_path")
         for option in ("--groundtruth_path", "--save_groundtruth_path", "--max_queries"):
             if getattr(args, option.replace("--", "").replace("-", "_")) is not None:
                 parser.error("%s requires --query_path" % (option,))
@@ -432,6 +481,18 @@ def _groundtruth_argument(path, truncated, limit):
     )
 
 
+def _missed_recall_argument(args):
+    """Return the ``missed_recall`` value for ``analyze``, or None when it is off."""
+    if not args.missed_recall:
+        return None
+    options = {}
+    if args.missed_recall_max_queries is not None:
+        options["max_queries"] = args.missed_recall_max_queries
+    if args.missed_recall_max_details is not None:
+        options["max_details"] = args.missed_recall_max_details
+    return options or True
+
+
 def _analyze(index, args):
     """Return the analysis dict of the run, or None for a static-only report."""
     if args.query_path is None:
@@ -446,6 +507,7 @@ def _analyze(index, args):
         groundtruth=groundtruth,
         base=args.base_path,
         save_groundtruth=args.save_groundtruth_path,
+        missed_recall=_missed_recall_argument(args),
     )
 
 
@@ -499,7 +561,13 @@ def _run(args, stdout_descriptor):
     stats = _static_stats(index, args)
     analysis = _analyze(index, args)
     unsaved = _unsaved_groundtruth_reason(analysis, args)
-    report = build_report(stats=stats, analysis=analysis, index=_index_info(index, args.index_path))
+    missed_recall = analysis.get("missed_recall") if isinstance(analysis, dict) else None
+    report = build_report(
+        stats=stats,
+        analysis=analysis,
+        missed_recall=missed_recall,
+        index=_index_info(index, args.index_path),
+    )
     text = render_report(report, args.format)
     payload = (text.rstrip("\n") + "\n").encode("utf-8")
     if args.output is not None:

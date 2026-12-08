@@ -476,6 +476,50 @@ def _is_saved_groundtruth(directory_fd, name, rows):
             return False
         saved_rows, dim = struct.unpack("<II", stream.read(8))
     return saved_rows == rows and dim > 0 and size == 8 + 8 * saved_rows * dim
+_MISSED_RECALL_KEYS = ("enable", "max_queries", "max_details")
+
+
+def _missed_recall_option(value):
+    """Return the ``analyze.missed_recall`` object of ``analyze``, or None for "do not run".
+
+    ``None`` and ``False`` leave the option out, ``True`` enables attribution with the library
+    defaults, and a mapping enables it while overriding ``enable``, ``max_queries`` or
+    ``max_details``. Unknown keys, a non-boolean ``enable`` and non-integer or out-of-range counts
+    are rejected here so the error names the Python argument instead of the native parameter.
+    """
+    if value is None or value is False:
+        return None
+    if value is True:
+        return {"enable": True}
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            "missed_recall must be a bool or a mapping, got %s" % (type(value).__name__,)
+        )
+    option = {"enable": True}
+    for key, item in value.items():
+        if key not in _MISSED_RECALL_KEYS:
+            raise ValueError(
+                "missed_recall got an unknown key %r; expected one of %s"
+                % (key, ", ".join(_MISSED_RECALL_KEYS))
+            )
+        if key == "enable":
+            if not isinstance(item, bool):
+                raise TypeError(
+                    "missed_recall.enable must be a bool, got %s" % (type(item).__name__,)
+                )
+        else:
+            if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                raise TypeError(
+                    "missed_recall.%s must be an integer, got %s"
+                    % (key, type(item).__name__)
+                )
+            item = int(item)
+            if key == "max_queries" and item < 1:
+                raise ValueError("missed_recall.max_queries must be at least 1")
+            if key == "max_details" and item < 0:
+                raise ValueError("missed_recall.max_details must not be negative")
+        option[key] = item
+    return option
 
 
 def _write_dense_base(path, array):
@@ -1175,6 +1219,7 @@ class Index:
         base=None,
         save_groundtruth=None,
         filter=None,
+        missed_recall=None,
     ):
         """Analyze search quality against the index and return the report as a dict.
 
@@ -1199,11 +1244,20 @@ class Index:
         the reason under ``_analysis.skipped.save_groundtruth_path``.
 
         Filters are not supported yet: ``filter`` must be None.
+
+        ``missed_recall`` turns on the per-query missed-recall attribution of HGraph, passed to
+        the analyzer as ``analyze.missed_recall``: None or False leaves it out, True enables it
+        with the library defaults (100 queries, 20 samples), and a mapping enables it with
+        overrides for ``max_queries`` (positive int), ``max_details`` (non-negative int) and
+        ``enable`` (bool). Unknown keys raise ValueError; values of the wrong type or out of
+        range raise TypeError / ValueError. ``parameters`` that already set
+        ``analyze.missed_recall`` cannot be combined with this argument.
         """
         self._require_diagnosis_support()
         if filter is not None:
             raise NotImplementedError("analyze does not support filters yet; pass filter=None")
         k = _positive_int(k, "k")
+        missed_recall_option = _missed_recall_option(missed_recall)
         if parameters is None:
             parameters = _default_analyze_parameters(k)
         dataset, query_count = self._analyze_query_dataset(queries)
@@ -1217,6 +1271,8 @@ class Index:
                     directory, groundtruth, query_count, k
                 )
                 options.append(("groundtruth_path", groundtruth_path))
+            if missed_recall_option is not None:
+                options.append(("missed_recall", missed_recall_option))
             params = _merge_analyze_parameters(parameters, options)
             if isinstance(save_groundtruth, _SaveDestination):
                 save_target = save_groundtruth

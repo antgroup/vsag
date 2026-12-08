@@ -46,6 +46,11 @@ pyvsag-analyze-index -i index.bin --query_path queries.bin \
     --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
 pyvsag-analyze-index -i index.bin --query_path queries.bin \
     --topk 10 --save_groundtruth_path gt.bin > /dev/null
+
+# Explain why the reference neighbors were missed (HGraph only).
+pyvsag-analyze-index -i index.bin -qp query.bin \
+    --groundtruth_path gt.bin --missed_recall --missed_recall_max_details 10 \
+    --format markdown
 ```
 
 ### Options
@@ -65,6 +70,9 @@ the same option).
 | `--search_parameter` | `--search-parameter`, `-sp` | Search parameter JSON, for example `{"hgraph": {"ef_search": 128}}`; requires `--query_path`. Omitted means the binding's default for the index type. Its `analyze` object must not set `base_path`, `groundtruth_path` or `save_groundtruth_path`; use the dedicated options, which validate those files. |
 | `--topk` | `--top-k`, `-k` | Neighbors kept per query (default `100`, the same as the C++ tool). |
 | `--max_queries` | `--max-queries` | Analyzes only the first N queries. |
+| `--missed_recall` | `--missed-recall` | Attributes the reference neighbors the search missed and adds a **Missed recall** section to the report. Requires `--query_path`; see *Missed-recall attribution* below. |
+| `--missed_recall_max_queries` | `--missed-recall-max-queries` | Attributes at most N of the analyzed queries (positive integer, default `100`). Requires `--missed_recall`. |
+| `--missed_recall_max_details` | `--missed-recall-max-details` | Keeps at most M sample misses in the report (non-negative integer, default `20`). Requires `--missed_recall`. |
 | `--format` | | `text`, `json`, `markdown` or `html` (default `json`). |
 | `--output` | `-o` | Writes the rendered report to this file instead of stdout. It must not name the same file (including through a symbolic or hard link) as `--save_groundtruth_path` or any input file; the same holds for `--save_groundtruth_path`. The check is repeated on the opened file just before the report is written, so a link changed during the analysis, an input renamed onto the output name while the analysis runs (the file is compared with the inputs recorded at validation as well as the current ones), or two names of one file on a case-insensitive filesystem exit with status `1` instead of overwriting an input or the saved ground truth. The saved ground truth is likewise not published over an input renamed onto its name. |
 | `--quiet` | `-q` | Turns the native VSAG logger off. |
@@ -72,6 +80,9 @@ the same option).
 `--groundtruth_path`, `--save_groundtruth_path`, `--search_parameter` and `--max_queries`
 require `--query_path`. `--base_path` also requires it: without `--query_path` the option is
 ignored with a warning on stderr, because it only feeds the search analysis.
+`--missed_recall` needs `--query_path`, and the two `--missed_recall_max_*` flags need
+`--missed_recall`. Note that `--max_queries` limits how many queries are analyzed at all, while
+`--missed_recall_max_queries` limits how many of those analyzed queries are attributed.
 
 Dense query datasets are decoded as float32 and converted to the index's native representation,
 so `-qp` works for `float16` and `bfloat16` indexes as well.
@@ -505,6 +516,86 @@ Attribution is implemented for `HGraph` only. Requesting it on another index wri
 `"missed-recall attribution is only implemented for HGraph"` and does not affect the other metrics,
 which are still computed normally.
 
+#### From Python (`Index.analyze`)
+
+`pyvsag` exposes the same option as the `missed_recall` keyword argument of `Index.analyze`, so
+attribution does not have to be spelled out inside the search parameter JSON:
+
+```python
+report = index.analyze(
+    queries, 10, {"hgraph": {"ef_search": 100}},
+    groundtruth=ground_truth,
+    missed_recall=True,
+)
+print(report["missed_recall"]["summary"])
+```
+
+- `missed_recall=True` enables attribution with the defaults (`max_queries=100`,
+  `max_details=20`); the default `None` (or `False`) leaves it off.
+- A mapping enables it with caps, for example `missed_recall={"max_queries": 50, "max_details": 10}`.
+  Only the `enable`, `max_queries` and `max_details` keys are accepted: an unknown key raises
+  `ValueError`, a value of the wrong type raises `TypeError`, and an out-of-range count
+  (`max_queries < 1`, `max_details < 0`) raises `ValueError`.
+- Passing `missed_recall` together with `parameters` that already contain
+  `analyze.missed_recall` raises `ValueError`.
+- The result dictionary gains the `missed_recall` root key described above.
+
+The full Python diagnosis layer is described in [pyvsag](../guide/pyvsag.md#diagnosis).
+
+#### From the command line
+
+`pyvsag-analyze-index` turns the same option into flags:
+
+```bash
+pyvsag-analyze-index -i index.bin -qp query.bin \
+    --groundtruth_path gt.bin \
+    --missed_recall --missed_recall_max_details 10 --format markdown
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--missed_recall` | Runs attribution and adds the **Missed recall** section to the report. Requires `--query_path`. |
+| `--missed_recall_max_queries N` | Attributes at most `N` of the analyzed queries (positive integer, default `100`). Requires `--missed_recall`. |
+| `--missed_recall_max_details M` | Keeps at most `M` sample misses in the report (non-negative integer, default `20`). Requires `--missed_recall`. |
+
+The dash spellings (`--missed-recall`, `--missed-recall-max-queries`,
+`--missed-recall-max-details`) are equivalent. `--max_queries` still limits how many queries are
+analyzed at all; `--missed_recall_max_queries` limits how many of those analyzed queries are
+attributed, which is the relevant cost knob because attribution replays one single-query search
+per attributed query.
+
+#### In the diagnosis report
+
+When attribution ran, every rendered format (`text`, `json`, `markdown`, `html`) contains a
+**Missed recall** section:
+
+- the reference the misses were measured against — `exact` or `approximate`, with a warning when
+  the reference is approximate;
+- the totals `queries_analyzed`, `expected_total` and `missed_total`, plus the `excluded`
+  `removed` / `filtered_out` counts;
+- the five causes ranked by their share of `missed_total`;
+- the quantization result — whether it was evaluated, how many misses it could explain, and the
+  reason when it was not evaluated;
+- a samples table with up to `max_details` individual misses.
+
+The JSON report carries the same data under the `missed_recall` key. When a report is assembled by
+hand with `build_report`, pass the block through its `missed_recall` argument; the CLI fills it in
+automatically.
+
+The health checks add a `missed-recall-<cause>` finding when a single cause dominates the misses:
+its share of `missed_total` must reach `missed_recall_dominant_share`, and at least
+`missed_recall_min_misses` misses must have been observed. The *Rules* table under
+*Diagnosis Report* below lists the condition and the recommendation of each rule. When the
+reference is approximate the severity drops one step and the detail adds a caveat.
+
+The advice follows the cause semantics: because `quantization.evaluated` is only `true` when HGraph
+already keeps a lossless precise copy and reorders, the `evicted_from_candidates` recommendation
+never asks for reorder — it adds *use finer search codes* only when the analyzer flagged quantization
+contributors. `topk_cut` is the opposite case: it is attributed only when no reorder stage ran, so
+its recommendation asks for a precise reorder stage or finer search codes, except when
+`quantization.reason` is `the search codes are lossless`, where the misses are genuine near-ties at
+the cut and raising `topk` is the advice.
+
 ## The `analyze_index` Tool (deprecated)
 
 > **Deprecated:** the C++ `analyze_index` executable is deprecated and will be removed in a future
@@ -676,7 +767,8 @@ print(render_report(report, "text"))          # text | markdown | html | json
   and is the last-resort source of the index type when no `_analysis.index_type` exists.
 - `missed_recall` is an optional block describing missed neighbours. The report's reference type
   comes from its `reference.type` first, then from the `_analysis.reference` the analyzer records
-  (`exact`, `approximate` or `none`), and drives the `approximate-reference` rule.
+  (`exact`, `approximate` or `none`), drives the `approximate-reference` rule. The block is rendered as the **Missed recall** section
+  of every format (see *Missed-recall attribution* above).
 - `stats`, `analysis`, `missed_recall` and `index` may also be JSON text; text that is not a JSON
   object raises `ValueError`.
 - `render_report(report, fmt)` accepts four format names:
@@ -715,6 +807,11 @@ metric keys HGraph emits.
 | `duplicate-ratio` | `hgraph` | Many duplicate vectors | `duplicate_ratio` | `duplicate_ratio_info` = 0.10 | info | Deduplicate the base data if the duplicates are not intentional. |
 | `skipped-analysis:<key>` | all | One finding per entry of `_analysis.skipped` | `_analysis.skipped` | — | info | Re-run the analysis with the inputs that `<key>` requires. |
 | `approximate-reference` | all | Recall was measured against approximate instead of exact reference results | `missed_recall.reference.type`, else `_analysis.reference` | — | info | Provide brute-force ground truth. |
+| `missed-recall-never-reached` | `hgraph` | Most missed reference neighbors were never visited by the graph search | `missed_recall.summary.never_reached`, `missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30, `missed_recall_min_misses` = 10 | warning | Raise `ef_search`; check connectivity and the entry point, or rebuild with a higher `max_degree`. |
+| `missed-recall-evicted-from-candidates` | `hgraph` | Most missed neighbors were visited but the ef_search-sized candidate pool did not keep them | `missed_recall.summary.evicted_from_candidates`, `missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30, `missed_recall_min_misses` = 10 | warning | Raise `ef_search`; when quantization contributed, use finer search codes (`sq8`, or `fp32` as `base_quantization_type`) — never enable reorder, which that mode already uses. |
+| `missed-recall-lost-in-reorder` | `hgraph` | Most missed neighbors reached the reorder stage but were ranked out of the top-k | `missed_recall.summary.lost_in_reorder`, `missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30, `missed_recall_min_misses` = 10 | warning | Raise the reorder pool (reorder candidate count or `ef_search`), or use more precise reorder codes (`fp32` as `precise_quantization_type`). |
+| `missed-recall-topk-cut` | `hgraph` | Most missed neighbors reached the candidate pool but ranked just outside the top-k by the search distance, with no reorder step re-ranking them | `missed_recall.summary.topk_cut`, `missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30, `missed_recall_min_misses` = 10 | warning | Enable precise reorder (`use_reorder` with a finer `precise_quantization_type`) or use finer search codes; when `quantization.reason` is `the search codes are lossless`, the misses are genuine near-ties and raising `topk` is the advice. |
+| `missed-recall-unknown` | `hgraph` | Most missed neighbors have no recorded explanation | `missed_recall.summary.unknown`, `missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30, `missed_recall_min_misses` = 10 | info | Inspect the matching `missed_recall.samples`; some search routes are not fully attributable. |
 
 Notes:
 
@@ -727,6 +824,17 @@ Notes:
   listed in the **Not evaluated** section of the text, Markdown and HTML renderers (all renderer
   headings are English), and each one also produces an `info` finding
   `skipped-analysis:<key>`. The report never guesses a metric the analyzer explicitly skipped.
+- The `missed-recall-*` rules read the `missed_recall` block instead of the statistics. One fires
+  per cause whose share of `missed_total` reaches `missed_recall_dominant_share`, and only once at
+  least `missed_recall_min_misses` misses were observed, so small samples stay silent. When the
+  reference is `approximate`, the severity drops one step (`warning` → `info`) and the detail says
+  the shares are relative to an approximate reference.
+- `missed-recall-evicted-from-candidates` adds *use finer search codes* only when
+  `missed_recall.quantization.evaluated` is `true` and `contributor_count` is greater than zero; it
+  never asks for reorder, because that evaluated mode already reorders. `missed-recall-topk-cut`
+  takes no quantization-contributor branch (the two cannot co-occur): it asks for a precise reorder
+  stage, or — when `quantization.reason` is `the search codes are lossless` — for a larger `topk`,
+  because the misses are then genuine near-ties at the cut.
 
 ### Thresholds
 
@@ -744,6 +852,8 @@ built `Thresholds` instance; a mapping may override only some names.
 | `average_degree_warning` | 4.0 | `low-average-degree` |
 | `isolated_degree_ratio_warning` | 0.05 | `isolated-nodes` |
 | `min_max_component_ratio` | 0.99 | `hgraph-components` |
+| `missed_recall_dominant_share` | 0.30 | `missed-recall-*` |
+| `missed_recall_min_misses` | 10 | `missed-recall-*` |
 
 ```python
 from pyvsag.analyze import Thresholds, build_report, render_report

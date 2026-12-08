@@ -1020,3 +1020,139 @@ def test_hgraph_override_without_type_is_accepted(workdir):
     result = _cli("-i", str(workdir / "index.bin"), "--build_parameter", override)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["index"]
+RECALL_DIM = 32
+RECALL_COUNT = 2000
+RECALL_QUERY_COUNT = 40
+RECALL_TOPK = 10
+#: A coarse quantizer plus a low ef_search keeps some reference neighbors out of the results.
+RECALL_HGRAPH_PARAMS = {
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": RECALL_DIM,
+    "index_param": {
+        "base_quantization_type": "sq4_uniform",
+        "max_degree": 16,
+        "ef_construction": 64,
+    },
+}
+RECALL_SEARCH = json.dumps({"hgraph": {"ef_search": 10}})
+
+
+@pytest.fixture(scope="module")
+def recall_workdir(tmp_path_factory):
+    """A saved HGraph that misses neighbors under a low ef_search, plus queries and base."""
+    directory = tmp_path_factory.mktemp("analyze-cli-missed")
+    rng = np.random.default_rng(SEED + 7)
+    base = rng.standard_normal((RECALL_COUNT, RECALL_DIM), dtype=np.float32)
+    queries = rng.standard_normal((RECALL_QUERY_COUNT, RECALL_DIM), dtype=np.float32)
+    index = pyvsag.Index("hgraph", RECALL_HGRAPH_PARAMS)
+    index.build(base, np.arange(RECALL_COUNT, dtype=np.int64), RECALL_COUNT, RECALL_DIM)
+    index.save(str(directory / "index.bin"))
+    write_vectors(str(directory / "queries.bin"), queries)
+    write_vectors(str(directory / "base.bin"), base)
+    return directory
+
+
+def _missed_cli(workdir, *extra):
+    return _cli(
+        "-i",
+        str(workdir / "index.bin"),
+        "-qp",
+        str(workdir / "queries.bin"),
+        "-k",
+        str(RECALL_TOPK),
+        "--search_parameter",
+        RECALL_SEARCH,
+        *extra,
+    )
+
+
+def _missed_sum(block):
+    return sum(entry["count"] for entry in block["summary"].values())
+
+
+def test_missed_recall_flag(recall_workdir):
+    result = _missed_cli(recall_workdir, "--missed_recall")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    # The report carries the analysis' block at its root, next to a copy inside ``analysis``.
+    block = payload["missed_recall"]
+    assert block == payload["analysis"]["missed_recall"]
+    assert block["queries_analyzed"] == RECALL_QUERY_COUNT
+    assert block["expected_total"] == RECALL_QUERY_COUNT * RECALL_TOPK
+    assert block["missed_total"] > 0
+    assert _missed_sum(block) == block["missed_total"]
+    assert 0 < len(block["samples"]) <= 20
+    assert payload["reference"]["type"] in ("exact", "approximate")
+
+    # Without the flag the report keeps its previous shape.
+    plain = _missed_cli(recall_workdir)
+    assert plain.returncode == 0, plain.stderr
+    assert "missed_recall" not in json.loads(plain.stdout)
+
+
+def test_missed_recall_caps_and_dashed_flags(recall_workdir):
+    result = _missed_cli(
+        recall_workdir,
+        "--missed-recall",
+        "--missed-recall-max-queries",
+        "5",
+        "--missed-recall-max-details",
+        "2",
+        "--base_path",
+        str(recall_workdir / "base.bin"),
+    )
+    assert result.returncode == 0, result.stderr
+    block = json.loads(result.stdout)["missed_recall"]
+    assert block["reference"] == {"type": "exact", "source": "base"}
+    assert block["queries_analyzed"] == 5
+    assert block["expected_total"] == 5 * RECALL_TOPK
+    assert block["missed_total"] > 0
+    assert _missed_sum(block) == block["missed_total"]
+    assert len(block["samples"]) <= 2
+    for sample in block["samples"]:
+        assert sample["query_index"] < 5
+
+
+def test_missed_recall_is_independent_of_max_queries(recall_workdir):
+    result = _missed_cli(recall_workdir, "--missed_recall", "--max_queries", "3")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["analysis_meta"]["sample_count"] == 3
+    block = payload["missed_recall"]
+    assert block["queries_analyzed"] == 3
+    assert block["expected_total"] == 3 * RECALL_TOPK
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (("--missed_recall_max_queries", "5"), "--missed_recall"),
+        (("--missed_recall_max_details", "2"), "--missed_recall"),
+        (("--missed_recall", "--missed_recall_max_queries", "0"), "--missed_recall_max_queries"),
+        (
+            ("--missed_recall", "--missed_recall_max_details", "-1"),
+            "--missed_recall_max_details",
+        ),
+    ],
+)
+def test_missed_recall_flag_validation(recall_workdir, extra, message):
+    result = _missed_cli(recall_workdir, *extra)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert message in result.stderr
+
+
+def test_missed_recall_rejects_a_non_integer_cap(recall_workdir):
+    # argparse rejects the value before the tool redirects the native stdout, so the import
+    # banner may still be on stdout; only the exit status and the message are guaranteed.
+    result = _missed_cli(recall_workdir, "--missed_recall", "--missed_recall_max_queries", "many")
+    assert result.returncode == 2
+    assert "--missed_recall_max_queries" in result.stderr
+
+
+def test_missed_recall_requires_query_path(recall_workdir):
+    result = _cli("-i", str(recall_workdir / "index.bin"), "--missed_recall")
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "--query_path" in result.stderr

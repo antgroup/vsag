@@ -28,7 +28,7 @@ import pytest
 from pyvsag.analyze import FORMATS, RULES_VERSION, Finding, Report, Thresholds, build_report
 from pyvsag.analyze import render_report
 from pyvsag.analyze.render import render_html, render_json, render_markdown, render_text
-from pyvsag.analyze.report import REPORT_VERSION, SEVERITY_ORDER
+from pyvsag.analyze.report import REPORT_VERSION, SEVERITY_ORDER, normalize_missed_recall
 from pyvsag.analyze.rules import RULES, evaluate_rules, threshold_names
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "analyze"
@@ -38,6 +38,25 @@ FIXTURES = (
     "hgraph_broken.json",
     "empty.json",
     "partial.json",
+    "missed_never_reached.json",
+    "missed_evicted.json",
+    "missed_reorder.json",
+    "missed_topk_cut.json",
+    "missed_unknown.json",
+    "missed_approximate.json",
+    "missed_zero.json",
+    "missed_skipped.json",
+)
+
+#: Fixtures that carry a missed-recall block the renderers must display.
+MISSED_RECALL_FIXTURES = (
+    "hgraph_broken.json",
+    "missed_never_reached.json",
+    "missed_evicted.json",
+    "missed_reorder.json",
+    "missed_topk_cut.json",
+    "missed_unknown.json",
+    "missed_approximate.json",
 )
 
 #: Fixtures whose rendered output is pinned byte for byte in
@@ -87,6 +106,7 @@ def codes_of(report):
                 "quantization-bias",
                 "deleted-ratio",
                 "duplicate-ratio",
+                "missed-recall-never-reached",
             },
         ),
         ("empty.json", {"empty-index", "skipped-analysis:structure"}),
@@ -94,6 +114,20 @@ def codes_of(report):
             "partial.json",
             {"skipped-analysis:recall_query", "skipped-analysis:groundtruth"},
         ),
+        # Missed-recall attribution: one fixture per dominant cause.
+        ("missed_never_reached.json", {"missed-recall-never-reached"}),
+        ("missed_evicted.json", {"missed-recall-evicted-from-candidates"}),
+        ("missed_reorder.json", {"missed-recall-lost-in-reorder"}),
+        ("missed_topk_cut.json", {"missed-recall-topk-cut"}),
+        ("missed_unknown.json", {"missed-recall-unknown"}),
+        # An approximate reference lowers the cause finding to info.
+        (
+            "missed_approximate.json",
+            {"approximate-reference", "missed-recall-never-reached"},
+        ),
+        # No misses, and a non-HGraph index that skipped the attribution step.
+        ("missed_zero.json", set()),
+        ("missed_skipped.json", {"skipped-analysis:missed_recall"}),
     ],
 )
 def test_fixture_finding_codes(fixture_name, expected):
@@ -123,7 +157,7 @@ def test_broken_index_severities():
 
     counts = report.summary_counts()
     assert counts["critical"] == 1
-    assert counts["warning"] == 5
+    assert counts["warning"] == 6
     assert counts["info"] == 1
 
 
@@ -529,10 +563,9 @@ def test_partial_analysis_skipped_findings():
 
 def test_approximate_reference_fires():
     payload = load_fixture("hgraph_healthy.json")
-    payload["missed_recall"] = {
-        "summary": {"quantization": 3},
-        "samples": [],
-        "reference": {"type": "approximate", "source": "quantized-base"},
+    payload["analysis"]["missed_recall"]["reference"] = {
+        "type": "approximate",
+        "source": "base",
     }
     report = report_from(payload)
     by_code = {finding.code: finding for finding in report.findings}
@@ -545,6 +578,457 @@ def test_unknown_reference_does_not_fire():
     report = build_report(stats={"total_count": 10})
     assert report.reference["type"] == "unknown"
     assert "approximate-reference" not in codes_of(report)
+
+
+# ---------------------------------------------------------------------------
+# Missed-recall attribution
+# ---------------------------------------------------------------------------
+
+#: Cause buckets in the order the native analyzer emits them; also the
+#: tie-break order the report ranks causes by.
+MISSED_CAUSES = (
+    "never_reached",
+    "evicted_from_candidates",
+    "lost_in_reorder",
+    "topk_cut",
+    "unknown",
+)
+
+
+def missed_block(counts, *, missed_total=None, reference=("exact", "groundtruth"),
+                 quantization=None, samples=None):
+    """Build a minimal native-shaped missed-recall block for a rule test."""
+    total = missed_total if missed_total is not None else sum(counts.values())
+    return {
+        "reference": {"type": reference[0], "source": reference[1]},
+        "queries_analyzed": 20,
+        "expected_total": 100,
+        "missed_total": total,
+        "excluded": {"removed": 0, "filtered_out": 0},
+        "summary": {
+            cause: {
+                "count": counts.get(cause, 0),
+                "ratio": (counts.get(cause, 0) / total) if total else 0.0,
+            }
+            for cause in MISSED_CAUSES
+        },
+        "quantization": quantization
+        or {"evaluated": False, "contributor_count": 0, "reason": "no precise vectors"},
+        "samples": samples or [],
+    }
+
+
+def hgraph_report(block, **kwargs):
+    """Build a report for a healthy HGraph index carrying ``block``."""
+    return build_report(
+        stats={
+            "total_count": 1000,
+            "average_degree": 16.0,
+            "_analysis": {"index_type": "hgraph", "analysis_type": "search"},
+        },
+        analysis={"_analysis": {"analysis_type": "search"}, "missed_recall": block},
+        **kwargs,
+    )
+
+
+def missed_section(text):
+    """Return the rendered output from the ``Missed recall`` heading onwards."""
+    marker = text.find("Missed recall")
+    return text[marker:] if marker >= 0 else ""
+
+
+def cause_rank(text):
+    """Return the causes of ``text`` in the order they first appear."""
+    section = missed_section(text)
+    positions = [
+        (section.find(cause), cause) for cause in MISSED_CAUSES if section.find(cause) >= 0
+    ]
+    return [cause for _, cause in sorted(positions)]
+
+
+def test_missed_recall_is_read_from_the_analysis_dict():
+    payload = load_fixture("missed_never_reached.json")
+    # The native analyzer emits the block at the root of the analysis JSON.
+    assert "missed_recall" not in payload
+    report = report_from(payload)
+
+    block = report.missed_recall
+    assert list(block["summary"]) == list(MISSED_CAUSES)
+    assert block["queries_analyzed"] == 100
+    assert block["expected_total"] == 1000
+    assert block["missed_total"] == 50
+    assert block["excluded"] == {"removed": 8, "filtered_out": 3}
+    assert block["summary"]["never_reached"] == {
+        "count": 31,
+        "ratio": pytest.approx(0.62),
+    }
+    assert block["quantization"]["evaluated"] is False
+    assert "lossless" in block["quantization"]["reason"]
+    assert len(block["samples"]) == 3
+    assert report.reference == {"type": "exact", "source": "groundtruth", "note": ""}
+
+
+def test_explicit_missed_recall_argument_wins_over_the_analysis_block():
+    payload = load_fixture("missed_never_reached.json")
+    explicit = {
+        "reference": {"type": "approximate", "source": "base"},
+        "missed_total": 4,
+        "summary": {"never_reached": {"count": 4, "ratio": 1.0}},
+    }
+    report = build_report(
+        stats=payload["stats"], analysis=payload["analysis"], missed_recall=explicit
+    )
+    assert report.missed_recall["missed_total"] == 4
+    assert report.missed_recall["expected_total"] == 0
+    assert report.reference["type"] == "approximate"
+
+
+def test_missed_recall_is_normalised_when_parts_are_missing():
+    report = build_report(
+        stats={"total_count": 10},
+        missed_recall={"reference": {"type": "exact", "source": "groundtruth"}},
+    )
+    block = report.missed_recall
+    assert list(block["summary"]) == list(MISSED_CAUSES)
+    assert all(entry == {"count": 0, "ratio": 0.0} for entry in block["summary"].values())
+    assert block["excluded"] == {"removed": 0, "filtered_out": 0}
+    assert block["quantization"] == {
+        "evaluated": False,
+        "contributor_count": 0,
+        "reason": "",
+    }
+    assert block["samples"] == []
+    assert report.findings == []
+    # Normalisation is idempotent, so a rebuilt report round-trips unchanged.
+    payload = report.to_dict()
+    assert Report.from_dict(payload).to_dict() == payload
+
+
+def test_skipped_missed_recall_keeps_the_recall_reference():
+    # Regression: a skipped attribution step (non-HGraph index) must not turn an
+    # exact recall reference into "none".
+    report = report_from(load_fixture("missed_skipped.json"))
+    assert report.reference["type"] == "exact"
+    assert report.reference["note"] == ""
+    assert report.missed_recall is None
+    assert report.analysis_meta["skipped"]["missed_recall"].startswith(
+        "missed-recall attribution"
+    )
+    assert codes_of(report) == {"skipped-analysis:missed_recall"}
+
+
+@pytest.mark.parametrize(
+    "fixture_name, code, cause, severity",
+    [
+        ("missed_never_reached.json", "missed-recall-never-reached", "never_reached", "warning"),
+        (
+            "missed_evicted.json",
+            "missed-recall-evicted-from-candidates",
+            "evicted_from_candidates",
+            "warning",
+        ),
+        (
+            "missed_reorder.json",
+            "missed-recall-lost-in-reorder",
+            "lost_in_reorder",
+            "warning",
+        ),
+        ("missed_topk_cut.json", "missed-recall-topk-cut", "topk_cut", "warning"),
+        ("missed_unknown.json", "missed-recall-unknown", "unknown", "info"),
+    ],
+)
+def test_missed_recall_rules_fire_for_the_dominant_cause(fixture_name, code, cause, severity):
+    report = report_from(load_fixture(fixture_name))
+    fired = {
+        finding.code
+        for finding in report.findings
+        if finding.code.startswith("missed-recall")
+    }
+    assert fired == {code}
+
+    finding = next(item for item in report.findings if item.code == code)
+    block = report.missed_recall
+    assert finding.severity == severity
+    assert finding.evidence["cause"] == cause
+    assert finding.evidence["count"] == block["summary"][cause]["count"]
+    assert finding.evidence["missed_total"] == block["missed_total"]
+    assert finding.evidence["share"] == pytest.approx(block["summary"][cause]["ratio"])
+    assert finding.evidence["reference_type"] == block["reference"]["type"]
+    assert str(block["missed_total"]) in finding.detail
+    assert finding.recommendation
+
+
+def missed_finding(report, code):
+    return next(finding for finding in report.findings if finding.code == code)
+
+
+def test_missed_recall_eviction_advice_never_enables_reorder():
+    # ``quantization.evaluated`` is only true when HGraph already keeps a lossless
+    # precise copy and reorders, so the contributor branch must not suggest
+    # enabling reorder: it points at finer search codes instead.
+    evicted = missed_finding(
+        report_from(load_fixture("missed_evicted.json")),
+        "missed-recall-evicted-from-candidates",
+    )
+    assert evicted.evidence["quantization_evaluated"] is True
+    assert evicted.evidence["quantization_contributor_count"] == 9
+    assert "9" in evicted.detail
+    recommendation = evicted.recommendation.lower()
+    assert "enable reorder" not in recommendation
+    assert "finer search codes" in recommendation
+    assert "base_quantization_type" in recommendation
+    assert "ef_search" in recommendation
+
+    # Without quantization evidence the eviction advice stays structural.
+    without_quantization = hgraph_report(
+        missed_block({"evicted_from_candidates": 30, "never_reached": 20})
+    )
+    finding = missed_finding(without_quantization, "missed-recall-evicted-from-candidates")
+    assert "reorder" not in finding.recommendation.lower()
+    assert "ef_search" in finding.recommendation
+    assert "contributor" not in finding.detail
+
+    never = missed_finding(
+        report_from(load_fixture("missed_never_reached.json")),
+        "missed-recall-never-reached",
+    )
+    assert "ef_search" in never.recommendation
+    assert "reorder" not in never.recommendation.lower()
+
+
+def test_missed_recall_lost_in_reorder_advice_targets_the_reorder_stage():
+    finding = missed_finding(
+        report_from(load_fixture("missed_reorder.json")),
+        "missed-recall-lost-in-reorder",
+    )
+    recommendation = finding.recommendation.lower()
+    assert "reorder pool" in recommendation
+    assert "precise reorder codes" in recommendation
+    assert "precise_quantization_type" in recommendation
+    assert "enable reorder" not in recommendation
+    assert "reorder" in finding.detail.lower()
+
+
+def test_missed_recall_topk_cut_advice_depends_on_the_quantization_reason():
+    lossy = hgraph_report(
+        missed_block(
+            {"topk_cut": 40, "never_reached": 10},
+            quantization={
+                "evaluated": False,
+                "contributor_count": 0,
+                "reason": "hgraph keeps no lossless precise copy separate from its search codes",
+            },
+        )
+    )
+    finding = missed_finding(lossy, "missed-recall-topk-cut")
+    recommendation = finding.recommendation.lower()
+    assert "no reorder step re-ranked" in finding.detail
+    assert "enable precise reorder" in recommendation
+    assert "use_reorder" in recommendation
+    assert "finer search codes" in recommendation
+    assert "genuine near-ties" not in recommendation
+
+    lossless = hgraph_report(
+        missed_block(
+            {"topk_cut": 40, "never_reached": 10},
+            quantization={
+                "evaluated": False,
+                "contributor_count": 0,
+                "reason": "the search codes are lossless",
+            },
+        )
+    )
+    finding = missed_finding(lossless, "missed-recall-topk-cut")
+    recommendation = finding.recommendation.lower()
+    assert "genuine near-ties" in recommendation
+    assert "raise topk" in recommendation
+    assert "reorder" not in recommendation
+    assert finding.evidence["quantization_reason"] == "the search codes are lossless"
+
+    # A quantization contributor count never switches the top-k advice: the two
+    # causes cannot co-occur (topk_cut needs no reorder, contributors need one).
+    with_contributors = hgraph_report(
+        missed_block(
+            {"topk_cut": 40, "never_reached": 10},
+            quantization={"evaluated": True, "contributor_count": 7},
+        )
+    )
+    finding = missed_finding(with_contributors, "missed-recall-topk-cut")
+    assert "enable precise reorder" in finding.recommendation.lower()
+    assert "contributor" not in finding.detail
+
+
+def test_missed_recall_approximate_reference_lowers_severity():
+    report = report_from(load_fixture("missed_approximate.json"))
+    finding = next(
+        item for item in report.findings if item.code == "missed-recall-never-reached"
+    )
+    assert finding.severity == "info"
+    assert finding.evidence["reference_type"] == "approximate"
+    assert "approximate" in finding.detail.lower()
+
+
+def test_missed_recall_rules_respect_the_minimum_miss_count():
+    report = hgraph_report(missed_block({"never_reached": 3}))
+    assert not [code for code in codes_of(report) if code.startswith("missed-recall")]
+
+
+def test_missed_recall_rules_respect_the_dominant_share():
+    block = missed_block({"never_reached": 10, "unknown": 40})
+    report = hgraph_report(block)
+    fired = {code for code in codes_of(report) if code.startswith("missed-recall")}
+    assert fired == {"missed-recall-unknown"}
+
+    relaxed = hgraph_report(block, thresholds={"missed_recall_dominant_share": 0.1})
+    assert "missed-recall-never-reached" in codes_of(relaxed)
+
+    strict = hgraph_report(block, thresholds={"missed_recall_min_misses": 100})
+    assert not [code for code in codes_of(strict) if code.startswith("missed-recall")]
+
+
+def test_approximate_reference_samples_carry_no_true_distance():
+    report = report_from(load_fixture("missed_approximate.json"))
+    samples = report.missed_recall["samples"]
+    assert samples
+    assert all("true_distance" not in sample for sample in samples)
+    assert normalize_missed_recall(report.missed_recall) == report.missed_recall
+
+
+def test_missed_recall_zero_misses_raises_no_finding():
+    report = report_from(load_fixture("missed_zero.json"))
+    assert not [code for code in codes_of(report) if code.startswith("missed-recall")]
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("fixture_name", MISSED_RECALL_FIXTURES)
+def test_missed_recall_section_is_rendered(fixture_name, fmt):
+    report = report_from(load_fixture(fixture_name))
+    text = render_report(report, fmt)
+    block = report.missed_recall
+
+    if fmt == "json":
+        payload = json.loads(text)
+        assert payload["missed_recall"]["missed_total"] == block["missed_total"]
+        assert payload["missed_recall"]["summary"] == block["summary"]
+        assert payload["missed_recall"]["reference"] == block["reference"]
+        return
+
+    assert "Missed recall" in text
+    assert str(block["queries_analyzed"]) in text
+    assert str(block["expected_total"]) in text
+    assert str(block["missed_total"]) in text
+    assert str(block["excluded"]["removed"]) in text
+    assert block["reference"]["type"] in text
+    assert block["reference"]["source"] in text
+    for cause in MISSED_CAUSES:
+        entry = block["summary"][cause]
+        assert cause in text
+        assert str(entry["count"]) in text
+        assert "%.1f%%" % (entry["ratio"] * 100.0) in text
+    quantization = block["quantization"]
+    if quantization["evaluated"]:
+        assert "contributor count: %d" % quantization["contributor_count"] in text
+    else:
+        # The text renderer wraps long reasons, so compare with collapsed whitespace.
+        assert "not evaluated: %s" % quantization["reason"] in " ".join(text.split())
+    for sample in block["samples"]:
+        assert sample["cause"] in text
+        if "true_distance" in sample:
+            assert str(sample["true_distance"]) in text
+
+
+@pytest.mark.parametrize("fmt", ("text", "markdown", "html"))
+@pytest.mark.parametrize(
+    "fixture_name, expected",
+    [
+        # never_reached and evicted_from_candidates lead on count.
+        ("missed_never_reached.json", None),
+        (
+            "missed_evicted.json",
+            # 28 evictions, then a three-way tie at 6 broken by the canonical order.
+            [
+                "evicted_from_candidates",
+                "never_reached",
+                "lost_in_reorder",
+                "topk_cut",
+                "unknown",
+            ],
+        ),
+        (
+            "missed_reorder.json",
+            ["lost_in_reorder", "evicted_from_candidates", "never_reached", "topk_cut", "unknown"],
+        ),
+        (
+            "missed_topk_cut.json",
+            ["topk_cut", "never_reached", "evicted_from_candidates", "lost_in_reorder", "unknown"],
+        ),
+        (
+            "missed_unknown.json",
+            ["unknown", "never_reached", "evicted_from_candidates", "lost_in_reorder", "topk_cut"],
+        ),
+    ],
+)
+def test_missed_recall_causes_are_ranked(fixture_name, expected, fmt):
+    report = report_from(load_fixture(fixture_name))
+    text = render_report(report, fmt)
+    ranked = cause_rank(text)
+    if expected is None:
+        expected = [
+            "never_reached",
+            "evicted_from_candidates",
+            "lost_in_reorder",
+            "topk_cut",
+            "unknown",
+        ]
+    assert ranked == expected
+
+
+@pytest.mark.parametrize("fmt", ("text", "markdown", "html"))
+def test_missed_recall_zero_misses_is_reported(fmt):
+    report = report_from(load_fixture("missed_zero.json"))
+    section = missed_section(render_report(report, fmt))
+    assert "no misses" in section.lower()
+    assert "0" in section
+
+
+@pytest.mark.parametrize("fmt", ("text", "markdown", "html"))
+def test_missed_recall_skipped_is_reported(fmt):
+    report = report_from(load_fixture("missed_skipped.json"))
+    text = render_report(report, fmt)
+    assert "Missed recall" in text
+    assert (
+        "not evaluated: missed-recall attribution is only implemented for HGraph" in text
+    )
+
+
+def test_missed_recall_skipped_is_reported_in_json():
+    report = report_from(load_fixture("missed_skipped.json"))
+    payload = json.loads(render_report(report, "json"))
+    assert "missed_recall" not in payload
+    skipped = payload["analysis"]["_analysis"]["skipped"]
+    assert "missed_recall" in skipped
+
+
+@pytest.mark.parametrize("fmt", ("text", "markdown", "html"))
+def test_missed_recall_approximate_reference_is_flagged(fmt):
+    report = report_from(load_fixture("missed_approximate.json"))
+    section = missed_section(render_report(report, fmt))
+    assert "approximate reference" in section
+
+
+@pytest.mark.parametrize("fmt", ("text", "markdown", "html"))
+def test_missed_recall_section_is_absent_without_a_block(fmt):
+    report = build_report(
+        stats={"total_count": 10, "_analysis": {"index_type": "hgraph"}}
+    )
+    assert "Missed recall" not in render_report(report, fmt)
+
+
+def test_missed_recall_block_is_not_dumped_into_the_metrics():
+    report = report_from(load_fixture("missed_never_reached.json"))
+    text = render_text(report)
+    assert not re.search(r"^missed_recall\s+:", text, re.MULTILINE)
+    assert '"excluded"' not in text
 
 
 # ---------------------------------------------------------------------------
@@ -730,7 +1214,7 @@ def test_json_string_inputs_match_dict_inputs():
     from_text = build_report(
         stats=json.dumps(payload["stats"]),
         analysis=json.dumps(payload["analysis"]).encode("utf-8"),
-        missed_recall=json.dumps(payload["missed_recall"]),
+        missed_recall=json.dumps(payload["analysis"]["missed_recall"]),
         index=json.dumps(payload.get("index", {})),
     )
     assert from_text.to_dict() == from_dicts.to_dict()
