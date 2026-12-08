@@ -250,7 +250,9 @@ For an L2 HGraph, use these `index_param` settings to generate candidates with S
 
 Each point joins the 10 nearest partitions at the root, then up to 3 per split on the next level. Each leaf contributes bidirectional 5-NN edges to the 12-bit directional hash reservoir. Explicit fanout and build precision settings override the preset.
 
-The builder recomputes squared L2 on the input vectors for both pruning passes. It starts at α = 0.9 with τ = 0.02. The forward pass increases α by 0.05 and targets up to 35 neighbors. A full row receiving a reverse edge is re-pruned with a step of 0.1 and a target of `max_degree`. Concurrent insertion order can affect the final graph. The cache stores the forward graph and the builder regenerates reverse edges on reuse.
+The builder recomputes squared L2 on the input vectors for both pruning passes. It starts at α = 0.9 with τ = 0.02. The forward pass increases α by 0.05 and targets up to 35 neighbors. A full row receiving a reverse edge is re-pruned with a step of 0.1 and a target of `max_degree`. Both passes use the same squared-L2 predicate. Each full row is replaced by its selected neighbors, leaving any freed slots available for later proposals.
+
+Only forward edges contribute reverse proposals. The builder groups them by destination and processes each group in local source ID order. Each destination has one writer. For a fixed forward graph, worker scheduling does not affect the reverse pass. The build cache stores candidate reservoirs and rebuilds both passes on reuse.
 
 This mode has its own alpha schedule. Leave `pipnn_adaptive_pruning` and `pipnn_incremental_add` disabled.
 

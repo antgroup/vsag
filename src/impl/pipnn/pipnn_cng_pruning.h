@@ -29,25 +29,28 @@ class PiPNNCNGPruner {
 public:
     using Row = Vector<std::pair<float, uint32_t>>;
 
-    explicit PiPNNCNGPruner(Allocator* allocator) : selected_(allocator), distances_(allocator) {
+    explicit PiPNNCNGPruner(Allocator* allocator)
+        : selected_(allocator), distances_(allocator), pair_keys_(allocator) {
     }
 
     template <typename Distance>
     void
     Select(Row& pool, uint32_t limit, bool overflow, Distance distance) {
         constexpr float tau = 0.02F;
-        constexpr uint32_t candidate_limit = 500;
-        std::sort(pool.begin(), pool.end(), [](const auto& a, const auto& b) {
-            return a.first < b.first;
-        });
+        // Forward pruning considers the nearest 500. A full reverse row must offer every
+        // incumbent plus the new edge, even for larger configured degrees. Cache all pairs
+        // through 501 entries, then use the same bounded storage with tagged replacements.
+        constexpr uint64_t candidate_limit = 500;
+        constexpr uint64_t cache_capacity = candidate_limit * (candidate_limit + 1) / 2;
+        std::sort(pool.begin(), pool.end());  // Resolve equal distances by local ID.
         const uint64_t count =
             overflow ? pool.size() : std::min<uint64_t>(pool.size(), candidate_limit);
         const uint32_t target = overflow ? limit : std::min(limit, uint32_t{35});
-        // Bound per-worker memory for nonstandard large reverse degrees.
-        const bool cache = count <= candidate_limit + 1;
-        if (cache) {
-            distances_.assign(count * (count > 0 ? count - 1 : 0) / 2,
-                              std::numeric_limits<float>::quiet_NaN());
+        const uint64_t pairs = count > 0 ? count * (count - 1) / 2 : 0;
+        const bool tagged = pairs > cache_capacity;
+        distances_.assign(std::min(pairs, cache_capacity), std::numeric_limits<float>::quiet_NaN());
+        if (tagged) {
+            pair_keys_.assign(cache_capacity, std::numeric_limits<uint64_t>::max());
         }
         float alpha = 0.9F;
         for (;;) {
@@ -55,26 +58,21 @@ public:
             for (uint32_t i = 0; i < count && selected_.size() < limit; ++i) {
                 const float source_distance = pool[i].first;
                 const uint32_t candidate = pool[i].second;
-                const float skip_below =
-                    (alpha - 1) * source_distance / alpha + ((alpha + 1) / alpha) * tau;
+                // Squared L2 is not a metric. Both passes check the same exact predicate.
                 const bool occluded =
                     std::any_of(selected_.begin(), selected_.end(), [&](uint32_t j) {
-                        const auto& [earlier_distance, earlier] = pool[j];
+                        const auto earlier = pool[j].second;
                         if (candidate == earlier) {
                             return true;
                         }
-                        if (overflow && earlier_distance < skip_below) {
-                            return false;
-                        }
-                        float pair;
-                        if (cache) {
-                            auto& stored = distances_[uint64_t{i} * (i - 1) / 2 + j];
-                            if (std::isnan(stored)) {
-                                stored = distance(earlier, candidate);
-                            }
-                            pair = stored;
-                        } else {
+                        const uint64_t key = uint64_t{i} * (i - 1) / 2 + j;
+                        const auto slot = tagged ? key % cache_capacity : key;
+                        auto& pair = distances_[slot];
+                        if (std::isnan(pair) || (tagged && pair_keys_[slot] != key)) {
                             pair = distance(earlier, candidate);
+                            if (tagged) {
+                                pair_keys_[slot] = key;
+                            }
                         }
                         return source_distance > alpha * pair + (alpha + 1) * tau;
                     });
@@ -94,18 +92,20 @@ public:
         return selected_;
     }
 
-    // InterInsert overwrites only the selected prefix. Slots after it remain live, including
-    // repeated IDs if an old suffix entry moved into the prefix during repruning.
+    // A successful re-prune can free slots for subsequent incoming edges.
     void
-    WritePrefix(const Row& pool, Row& destination) const {
-        for (uint64_t i = 0; i < selected_.size(); ++i) {
-            destination[i] = pool[selected_[i]];
+    WriteSelected(const Row& pool, Row& destination) const {
+        destination.clear();
+        destination.reserve(selected_.size());
+        for (const auto position : selected_) {
+            destination.push_back(pool[position]);
         }
     }
 
 private:
     Vector<uint32_t> selected_;
     Vector<float> distances_;
+    Vector<uint64_t> pair_keys_;
 };
 
 }  // namespace vsag

@@ -842,7 +842,7 @@ private:
     prune_cng_rows(CngRows& rows, std::span<const uint32_t> representatives);
 
     void
-    insert_reverse_edges(CngRows& rows);
+    insert_reverse_edges(CngRows& rows, std::span<const uint32_t> representatives);
 
     void
     publish_cng_rows(const CngRows& rows, std::span<const uint32_t> representatives);
@@ -1023,7 +1023,7 @@ private:
 void
 PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* duplicates) {
     using Clock = std::chrono::steady_clock;
-    std::array<double, 6> phase_seconds{};
+    PiPNNBuildCache::PhaseTimes phase_seconds{};
     auto start = Clock::now();
     auto finish_phase = [&](uint64_t phase) {
         const auto now = Clock::now();
@@ -1058,24 +1058,19 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
         }
     });
     finish_phase(3);
-    CngRows rows(allocator_);
     if (parameter_.cng_reverse) {
+        CngRows rows(allocator_);
         prune_cng_rows(rows, representatives);
-        // Cache only forward edges. A reverse edge may be absent from the destination reservoir.
-        if (source_ids_ != nullptr and exported_cache_ != nullptr) {
-            publish_cng_rows(rows, representatives);
-        }
+        finish_phase(6);
+        insert_reverse_edges(rows, representatives);
+        finish_phase(7);
+        publish_cng_rows(rows, representatives);
     } else {
         write_graph(representatives);
     }
     finish_phase(4);
     capture_cache();
     finish_phase(5);
-    if (parameter_.cng_reverse) {
-        insert_reverse_edges(rows);
-        publish_cng_rows(rows, representatives);
-        phase_seconds[4] += std::chrono::duration<double>(Clock::now() - start).count();
-    }
     if (exported_cache_ != nullptr and *exported_cache_ != nullptr) {
         (*exported_cache_)->phase_seconds = phase_seconds;
     }
@@ -1186,6 +1181,10 @@ PiPNNPipeline::restore_cache() {
             continue;
         }
         seeded_rows_[source] = 0;
+        if (parameter_.cng_reverse) {
+            seed_cached_row(source);
+            continue;
+        }
         bool complete = cache.graph_offsets[old] != cache.graph_offsets[old + 1];
         for (uint64_t edge = cache.graph_offsets[old]; edge < cache.graph_offsets[old + 1];
              ++edge) {
@@ -1274,9 +1273,13 @@ PiPNNPipeline::capture_cache() {
     snapshot->offsets.push_back(0);
     snapshot->graph_offsets.push_back(0);
     UnorderedMap<InnerIdType, uint32_t> local_ids(allocator_);
-    local_ids.reserve(ids_.size());
-    for (uint64_t source = 0; source < ids_.size(); ++source) {
-        local_ids.emplace(ids_[source], static_cast<uint32_t>(source));
+    // Reverse edges can be absent from a destination reservoir. Keep the v2 offset
+    // layout, but omit adjacency payloads for CNG, which always re-prunes on reuse.
+    if (not parameter_.cng_reverse) {
+        local_ids.reserve(ids_.size());
+        for (uint64_t source = 0; source < ids_.size(); ++source) {
+            local_ids.emplace(ids_[source], static_cast<uint32_t>(source));
+        }
     }
     Vector<ReservoirEntry> entries(allocator_);
     Vector<InnerIdType> adjacency(allocator_);
@@ -1311,7 +1314,9 @@ PiPNNPipeline::capture_cache() {
             snapshot->hashes.push_back(entry.hash);
         }
         snapshot->offsets.push_back(snapshot->targets.size());
-        graph_->GetNeighbors(ids_[source], adjacency);
+        if (not parameter_.cng_reverse) {
+            graph_->GetNeighbors(ids_[source], adjacency);
+        }
         for (const auto neighbor : adjacency) {
             const auto target = local_ids.at(neighbor);
             const auto it = std::lower_bound(
@@ -4192,6 +4197,8 @@ PiPNNPipeline::Increment(PiPNNIncrementalState& state, size_t old_count) {
 
 float
 PiPNNPipeline::cng_distance(uint32_t lhs, uint32_t rhs) const {
+    // SQ8 Local scores leaf candidates only. Reusing quantized distances here would
+    // change both the order and the absolute tau margin of the squared-L2 predicate.
     if (native_half()) {
         const auto distance =
             half_format() == pipnn_half::Format::FP16 ? FP16ComputeL2Sqr : BF16ComputeL2Sqr;
@@ -4224,50 +4231,63 @@ PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> represent
             }
             pruner.Select(
                 pool, limit, false, [this](auto a, auto b) { return cng_distance(a, b); });
-            auto& row = rows[source];
-            row.reserve(pruner.Selected().size());
-            for (const auto position : pruner.Selected()) {
-                row.push_back(pool[position]);
-            }
+            pruner.WriteSelected(pool, rows[source]);
         }
     });
 }
 
 void
-PiPNNPipeline::insert_reverse_edges(CngRows& rows) {
+PiPNNPipeline::insert_reverse_edges(CngRows& rows, std::span<const uint32_t> representatives) {
+    // Transpose only the original forward edges. Each destination has one writer and
+    // receives its proposals in local source order, independent of worker scheduling.
+    const auto is_representative = [&](uint64_t id) {
+        return representatives.empty() or representatives[id] == id;
+    };
+    Vector<uint64_t> offsets(rows.size() + 1, 0, allocator_);
+    for (uint64_t source = 0; source < rows.size(); ++source) {
+        if (not is_representative(source)) {
+            continue;
+        }
+        for (const auto& edge : rows[source]) {
+            ++offsets[edge.second + 1];
+        }
+    }
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    PiPNNCNGPruner::Row incoming(offsets.back(), allocator_);
+    auto cursor = offsets;
+    for (uint64_t source = 0; source < rows.size(); ++source) {
+        if (not is_representative(source)) {
+            continue;
+        }
+        for (const auto& edge : rows[source]) {
+            incoming[cursor[edge.second]++] = {edge.first, static_cast<uint32_t>(source)};
+        }
+    }
     const auto limit = graph_->MaximumDegree();
-    parallel_for(rows.size(), 100, [&](uint64_t begin, uint64_t end) {
+    parallel_for(rows.size(), 64, [&](uint64_t begin, uint64_t end) {
         PiPNNCNGPruner pruner(allocator_);
         PiPNNCNGPruner::Row pool(allocator_);
         for (uint64_t i = begin; i < end; ++i) {
-            const auto source = static_cast<uint32_t>(i);
-            for (uint32_t slot = 0; slot < limit; ++slot) {
-                std::pair<float, uint32_t> edge;
-                {
-                    // A previous insertion may have extended or rewritten this live row.
-                    SpinLockGuard read(spinlocks_, source);
-                    if (slot >= rows[source].size()) {
-                        break;
-                    }
-                    edge = rows[source][slot];
-                }
-                // Never nest row locks. Keep the destination stable until the prefix is committed.
-                SpinLockGuard write(spinlocks_, edge.second);
-                auto& dest = rows[edge.second];
-                if (std::any_of(dest.begin(), dest.end(), [source](const auto& neighbor) {
-                        return neighbor.second == source;
+            if (not is_representative(i)) {
+                continue;
+            }
+            auto& dest = rows[i];
+            for (auto pos = offsets[i]; pos < offsets[i + 1]; ++pos) {
+                const auto& edge = incoming[pos];
+                if (std::any_of(dest.begin(), dest.end(), [&](const auto& neighbor) {
+                        return neighbor.second == edge.second;
                     })) {
                     continue;
                 }
                 if (dest.size() < limit) {
-                    dest.emplace_back(edge.first, source);
+                    dest.push_back(edge);
                     continue;
                 }
                 pool.assign(dest.begin(), dest.end());
-                pool.emplace_back(edge.first, source);
+                pool.push_back(edge);
                 pruner.Select(
                     pool, limit, true, [this](auto a, auto b) { return cng_distance(a, b); });
-                pruner.WritePrefix(pool, dest);
+                pruner.WriteSelected(pool, dest);
             }
         }
     });
@@ -4283,11 +4303,7 @@ PiPNNPipeline::publish_cng_rows(const CngRows& rows, std::span<const uint32_t> r
             }
             neighbors.clear();
             for (const auto& edge : rows[i]) {
-                const auto id = ids_[edge.second];
-                // A live suffix may repeat a neighbor moved to the prefix during re-pruning.
-                if (std::find(neighbors.begin(), neighbors.end(), id) == neighbors.end()) {
-                    neighbors.push_back(id);
-                }
+                neighbors.push_back(ids_[edge.second]);
             }
             graph_->InsertNeighborsById(ids_[i], neighbors);
         }
