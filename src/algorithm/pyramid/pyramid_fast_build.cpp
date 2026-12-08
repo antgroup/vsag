@@ -29,7 +29,8 @@ PyramidOptimizedBuildSession::PyramidOptimizedBuildSession(Pyramid& pyramid) : p
     if (optimized_build_codes == nullptr) {
         return;
     }
-    FlattenOptimizedBuildContext context{pyramid.thread_pool_, pyramid.build_thread_count_};
+    FlattenOptimizedBuildContext context{
+        pyramid.thread_pool_, pyramid.build_thread_count_, pyramid.pipnn_param_.UsesRaBitQ()};
     if (not optimized_build_codes->BeginOptimizedBuild(context)) {
         return;
     }

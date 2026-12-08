@@ -20,6 +20,7 @@
 #include <limits>
 
 #include "bf16_simd.h"
+#include "quantization/rabitq_quantization/rabitq_build_row.h"
 
 namespace vsag::pipnn_simd {
 
@@ -245,6 +246,35 @@ using AssignStripeToLeadersType = void (*)(const uint32_t*,
                                            uint32_t*,
                                            VnniScratch&);
 
+// A null assignments pointer requests symmetric leaf Top-K. Otherwise each source
+// selects k leaders, returning positions in targets.
+using RaBitQTopKType = void (*)(const RaBitQBuildRow*,
+                                const uint32_t*,
+                                const uint32_t*,
+                                uint64_t,
+                                const uint32_t*,
+                                uint64_t,
+                                uint64_t,
+                                MetricKind,
+                                uint32_t,
+                                VnniScratch&,
+                                uint32_t*);
+
+using RaBitQRobustPruneType = uint32_t (*)(const RaBitQBuildRow*,
+                                           uint64_t,
+                                           MetricKind,
+                                           const uint32_t*,
+                                           const float*,
+                                           uint32_t,
+                                           uint32_t,
+                                           float,
+                                           uint32_t*);
+
+using RaBitQPairType = float (*)(const RaBitQBuildRow&,
+                                 const RaBitQBuildRow&,
+                                 uint64_t,
+                                 MetricKind);
+
 struct Dispatch {
     QuantizeRowType quantize_row_sq8_local;
     QuantizedPairDistanceType quantized_pair_distance;
@@ -260,6 +290,9 @@ struct Dispatch {
     FusedLeafTopkType fused_leaf_topk_sq8_local;
     PackLeaderPanelsType pack_leader_panels_sq8_local;
     AssignStripeToLeadersType assign_stripe_to_leaders_sq8_local;
+    RaBitQTopKType rabitq_topk;
+    RaBitQPairType rabitq_pair;
+    RaBitQRobustPruneType rabitq_robust_prune;
 };
 
 /// Returns compiled and runtime CPU capabilities probed via SimdStatus.

@@ -116,6 +116,9 @@ public:
                            common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
                        "Pyramid PiPNN adaptive pruning only supports L2");
         base_codes_ = FlattenInterface::MakeInstance(pyramid_param->base_codes_param, common_param);
+        if (pipnn_param_.UsesRaBitQ()) {
+            PiPNNGraphBuilderParameter::ValidateBuildCodes(*base_codes_, common_param.dim_);
+        }
         if (pipnn_param_.incremental_add)
             CHECK_ARGUMENT(
                 graph_type_ == GRAPH_TYPE_VALUE_PIPNN &&

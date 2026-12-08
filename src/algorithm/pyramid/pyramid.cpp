@@ -22,6 +22,7 @@
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -692,7 +693,8 @@ Pyramid::existing_route_build_codes() const {
 
 bool
 Pyramid::needs_scalar_build_codes() const {
-    if (fused_root_ == nullptr || graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
+    if (fused_root_ == nullptr || graph_type_ != GRAPH_TYPE_VALUE_PIPNN ||
+        pipnn_param_.UsesRaBitQ()) {
         return true;
     }
     // Fused PiPNN builds the bottom graph from input rows. The remaining consumer
@@ -858,6 +860,9 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
             }
         }
         FlattenInterfacePtr route_codes;
+        if (pipnn_param_.UsesRaBitQ()) {
+            route_codes = base_codes_;
+        }
         for (const auto& [hname, hierarchy] : hierarchies_) {
             auto pipnn_parameter = pipnn_param_;
             pipnn_parameter.alpha = hierarchy->alpha;
@@ -867,6 +872,19 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                                             allocator_,
                                             this->thread_pool_.get(),
                                             this->build_thread_count_);
+            if (pipnn_parameter.UsesRaBitQ()) {
+                pipnn_builder.SetBuildCodes(*base_codes_);
+            }
+            // The policy, input rows and alpha are fixed within this hierarchy. Keep the
+            // ordered IDs in the key because PiPNN partitions by local row position.
+            using BuildKey = std::pair<uint32_t, Vector<InnerIdType>>;
+            using Entry = std::pair<const BuildKey, GraphInterfacePtr>;
+            std::map<BuildKey, GraphInterfacePtr, std::less<>, AllocatorWrapper<Entry>>
+                built_graphs(allocator_);
+            const bool reuse_graphs = !pipnn_parameter.incremental_add && !support_duplicate_ &&
+                                      !cache_attempt && source_ids == nullptr;
+            const bool compressed_root = hierarchy->root->graph_param_->graph_storage_type_ ==
+                                         GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_COMPRESSED;
             // Clang < 16 cannot capture structured bindings in lambdas, so alias `hname`.
             const auto& hierarchy_name = hname;
             GraphBuildFunc build_graph = [&](GraphInterfacePtr& graph,
@@ -884,6 +902,22 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                     graph->Resize(static_cast<InnerIdType>(data_num));
                 } else {
                     graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
+                }
+                // A compressed root sorts its neighbors. Only copy order-preserving graphs,
+                // and keep each destination independent for subsequent inserts and deletes.
+                if (reuse_graphs && (level != 0 || !compressed_root) &&
+                    !graph->GetDuplicateTracker()) {
+                    const auto [it, inserted] =
+                        built_graphs.try_emplace(BuildKey{graph->MaximumDegree(), ids}, graph);
+                    if (!inserted) {
+                        Vector<InnerIdType> neighbors(allocator_);
+                        for (const auto id : ids) {
+                            neighbors.clear();
+                            it->second->GetNeighbors(id, neighbors);
+                            graph->InsertNeighborsById(id, neighbors);
+                        }
+                        return;
+                    }
                 }
                 if (half_input) {
                     Vector<const uint16_t*> node_rows(allocator_);
@@ -2376,14 +2410,18 @@ Pyramid::encode_add_batch(const DatasetPtr& base, const AddBatch& batch) {
         Vector<float> scratch(allocator_);
         Vector<uint8_t> code(allocator_);
         RaBitQEncodeWorkspace encode_workspace(allocator_);
-        if (fused_root_ != nullptr) {
+        const bool deferred_fused =
+            fused_root_ && optimized_build_codes_ && pipnn_param_.UsesRaBitQ();
+        if (fused_root_ != nullptr && !deferred_fused) {
             code.resize(fused_codes_->OneBitCodeSize() + fused_codes_->SupplementCodeSize());
         }
         for (uint64_t offset = begin; offset < end; ++offset) {
             const auto input_index = batch.input_indices[offset];
             const auto* vector = element_ptr(data_vectors, static_cast<int64_t>(input_index));
             const auto inner_id = static_cast<InnerIdType>(batch.first_inner_id + offset);
-            if (fused_root_ != nullptr) {
+            if (deferred_fused) {
+                fused_root_->SetLabel(inner_id, labels[input_index]);
+            } else if (fused_root_ != nullptr) {
                 auto* supplement = code.data() + fused_codes_->OneBitCodeSize();
                 uint32_t cluster = 0;
                 CHECK_ARGUMENT(fused_codes_->EncodeFused(fused_float_input(vector, 1, scratch),
@@ -3146,6 +3184,10 @@ Pyramid::Build(const DatasetPtr& base) {
         populate_hierarchy_trees(base);
     }
     PyramidOptimizedBuildSession optimized_build(*this);
+    if (pipnn_param_.UsesRaBitQ()) {
+        CHECK_ARGUMENT(optimized_build.Active(),
+                       "PiPNN requires active RaBitQ scalar build storage");
+    }
     std::vector<int64_t> result;
     if (graph_type_ == GRAPH_TYPE_VALUE_NSW) {
         auto failed = fused_root_ != nullptr ? add_validated(base) : this->Add(base);

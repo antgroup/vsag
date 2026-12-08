@@ -44,6 +44,7 @@
 
 #include "common.h"
 #include "datacell/flatten_interface.h"
+#include "datacell/flatten_optimized_build_interface.h"
 #include "datacell/flatten_pairwise_distance_interface.h"
 #include "datacell/graph_interface.h"
 #include "half_vector.h"
@@ -622,6 +623,11 @@ public:
     }
 
     void
+    SetBuildRows(const RaBitQBuildRows* rows) {
+        build_codes_ = rows;
+    }
+
+    void
     SetCodeDistances(FlattenInterface* codes, const PiPNNProjectionState* shared) {
         codes_ = codes;
         shared_sketches_ = shared;
@@ -980,6 +986,8 @@ private:
     MetricType metric_;
     // Build() is synchronous, so the pipeline borrows rows only for its own lifetime.
     std::span<const float* const> rows_;
+    const RaBitQBuildRows* build_codes_{nullptr};
+    Vector<RaBitQBuildRow> rq_rows_{allocator_};
     FlattenInterface* codes_{nullptr};
     const PiPNNProjectionState* shared_sketches_{nullptr};
     const Vector<const uint16_t*>* half_rows_{nullptr};
@@ -1033,6 +1041,8 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
     ids_ = ids_sequence;
     update_ids_identity();
     validate_build_input();
+    require_argument(!parameter_.UsesRaBitQ() || build_codes_ != nullptr,
+                     "missing PiPNN RaBitQ build rows");
     prepare_build_reservoirs();
     if (ids_.empty()) {
         return;
@@ -1088,6 +1098,22 @@ PiPNNPipeline::cache_policy() const {
 uint64_t
 PiPNNPipeline::fingerprint(uint32_t source) const {
     uint64_t hash = 14695981039346656037ULL;
+    if (build_codes_ != nullptr) {
+        const auto& row = rq_rows_[source];
+        for (uint64_t d = 0; d < dimensions_; ++d) {
+            hash = (hash ^ row.code[d]) * 1099511628211ULL;
+        }
+        if (row.fused != nullptr) {
+            hash = (hash ^ row.fused->cluster) * 1099511628211ULL;
+            hash = (hash ^ BitCast<uint32_t>(row.fused->scale)) * 1099511628211ULL;
+            for (float term : row.fused->terms) {
+                hash = (hash ^ BitCast<uint32_t>(term)) * 1099511628211ULL;
+            }
+        }
+        for (float v : {row.norm, row.code_norm, row.raw_norm}) {
+            hash = (hash ^ BitCast<uint32_t>(v)) * 1099511628211ULL;
+        }
+    }
     for (uint64_t dimension = 0; dimension < dimensions_; ++dimension) {
         const auto bits = BitCast<uint32_t>(rows_[source][dimension]);
         for (uint64_t byte = 0; byte < sizeof(bits); ++byte) {
@@ -1388,7 +1414,7 @@ PiPNNPipeline::build_missing_leaf(const Leaf& leaf) {
             insert_pair(source, target, distance);
         }
     };
-    if (use_sq8_local_) {
+    if (use_sq8_local_ || build_codes_ != nullptr) {
         for (const auto source : missing) {
             select_row_topk(source, [&](uint64_t /*column*/, uint32_t target) {
                 return pair_distance(source, target);
@@ -1597,6 +1623,42 @@ PiPNNPipeline::prepare_sketches(PiPNNProjectionState* state,
         return;
     }
 
+    if (build_codes_ != nullptr) {
+        rq_rows_.resize(ids_.size());
+        sketches_u16_.Allocate(
+            checked_product(ids_.size(), SKETCH_STRIDE, "sketch"), allocator_, "RaBitQ sketches");
+        parallel_for(ids_.size(), 256, [&](uint64_t begin, uint64_t end) {
+            Vector<float> rotated(dimensions_, allocator_);
+            for (auto i = begin; i < end; ++i) {
+                const auto& row = rq_rows_[i] = build_codes_->GetRaBitQBuildRow(ids_[i]);
+                const float scale = row.fused != nullptr
+                                        ? row.fused->scale
+                                        : (row.code_norm > 0.F ? row.norm / row.code_norm : 0.F);
+                for (uint64_t d = 0; d < dimensions_; ++d) {
+                    rotated[d] =
+                        row.centroid[d] + scale * (static_cast<float>(row.code[d]) - 127.5F);
+                }
+                const float inv = metric_ == MetricType::METRIC_TYPE_COSINE
+                                      ? (row.raw_norm > 0.F ? 1.F / row.raw_norm : 0.F)
+                                      : 1.F;
+                float projection[SKETCH_STRIDE]{};
+                for (uint64_t p = 0; p < parameter_.hash_plane_count; ++p) {
+                    projection[p] = inv * FP32ComputeIP(rotated.data(),
+                                                        hyperplanes.data() + p * dimensions_,
+                                                        dimensions_);
+                }
+                pipnn_simd::convert_sketch_row_to_u16(projection,
+                                                      sketches_u16_.Data() + i * SKETCH_STRIDE);
+            }
+        });
+        if (!rq_rows_.empty()) {
+            for (uint64_t d = 0; d < dimensions_; ++d) {
+                hyperplane_signature_ ^= BitCast<uint32_t>(rq_rows_.front().centroid[d]);
+                hyperplane_signature_ *= 1099511628211ULL;
+            }
+        }
+        return;
+    }
     if (metric_ != MetricType::METRIC_TYPE_IP) {
         build_norms_.Allocate(ids_.size(), allocator_, "norms");
     }
@@ -2087,6 +2149,57 @@ PiPNNPipeline::assign_to_leaders(const Vector<uint32_t>& points,
             }
         });
     };
+
+    if (build_codes_ != nullptr) {
+        // Bound per-worker Top-K scratch even for a single large root partition.
+        constexpr uint64_t stripe = 4096;
+        auto assign = [&](uint64_t begin, uint64_t end, uint32_t* out) {
+            thread_local pipnn_simd::VnniScratch scratch;
+            pipnn_simd::get_dispatch().rabitq_topk(rq_rows_.data(),
+                                                   ids_.data(),
+                                                   points.data() + begin,
+                                                   end - begin,
+                                                   leaders.data(),
+                                                   leaders.size(),
+                                                   dimensions_,
+                                                   metric_kind(),
+                                                   static_cast<uint32_t>(fanout),
+                                                   scratch,
+                                                   out);
+        };
+        if (run_parallel) {
+            assign_parallel([&](uint64_t first,
+                                uint64_t last,
+                                const auto& start,
+                                uint32_t* out,
+                                uint64_t* counts) {
+                for (auto chunk = first; chunk < last; ++chunk) {
+                    const auto begin = start(chunk);
+                    const auto end = start(chunk + 1);
+                    for (auto i = begin; i < end; i += stripe) {
+                        assign(i, std::min(i + stripe, end), out + i * fanout);
+                    }
+                    auto* offsets = counts + chunk * leaders.size();
+                    for (auto i = begin * fanout; i < end * fanout; ++i) {
+                        ++offsets[out[i]];
+                    }
+                }
+            });
+        } else {
+            Vector<uint32_t> out(
+                checked_product(std::min(stripe, count), fanout, "route assignments"), allocator_);
+            for (uint64_t begin = 0; begin < count; begin += stripe) {
+                const auto end = std::min(begin + stripe, count);
+                assign(begin, end, out.data());
+                for (uint64_t i = begin; i < end; ++i) {
+                    for (uint64_t j = 0; j < fanout; ++j) {
+                        clusters[out[(i - begin) * fanout + j]].push_back(points[i]);
+                    }
+                }
+            }
+        }
+        return clusters;
+    }
 
     if (use_sq8_local_) {
         const auto mkind = metric_kind();
@@ -2673,19 +2786,33 @@ PiPNNPipeline::build_leaf(const Leaf& leaf, PiPNNLeafTopK* cache) {
     uint16_t* g_dkeys = edge_scratch.dist_keys.data();
     uint16_t* g_hashes = edge_scratch.hashes.data();
 
-    if (use_sq8_local_) {
-        pipnn_simd::fused_leaf_topk_sq8_local(leaf.data(),
-                                              point_count,
-                                              q_data_u8_.Data(),
-                                              q_meta_.Data(),
-                                              ids_.data(),
-                                              ids_is_identity_,
-                                              dimensions_,
-                                              q_dim_pad4_,
-                                              q_stride_,
-                                              metric_kind(),
-                                              static_cast<uint32_t>(neighbor_count),
-                                              leaf_scratch);
+    if (use_sq8_local_ || build_codes_ != nullptr) {
+        if (build_codes_ != nullptr) {
+            pipnn_simd::get_dispatch().rabitq_topk(rq_rows_.data(),
+                                                   ids_.data(),
+                                                   leaf.data(),
+                                                   point_count,
+                                                   leaf.data(),
+                                                   point_count,
+                                                   dimensions_,
+                                                   metric_kind(),
+                                                   static_cast<uint32_t>(neighbor_count),
+                                                   leaf_scratch,
+                                                   nullptr);
+        } else {
+            pipnn_simd::fused_leaf_topk_sq8_local(leaf.data(),
+                                                  point_count,
+                                                  q_data_u8_.Data(),
+                                                  q_meta_.Data(),
+                                                  ids_.data(),
+                                                  ids_is_identity_,
+                                                  dimensions_,
+                                                  q_dim_pad4_,
+                                                  q_stride_,
+                                                  metric_kind(),
+                                                  static_cast<uint32_t>(neighbor_count),
+                                                  leaf_scratch);
+        }
 
         pipnn_simd::group_and_hash_leaf_edges_u16(leaf.data(),
                                                   point_count,
@@ -3067,7 +3194,7 @@ PiPNNPipeline::build_small_leaf(const Leaf& leaf,
 
 pipnn_filter::RelativeHashes
 PiPNNPipeline::relative_hashes(uint32_t source, uint32_t target) const {
-    if (use_sq8_local_) {
+    if (use_sq8_local_ || build_codes_ != nullptr) {
         const uint16_t* sk_src =
             sketches_u16_.Data() + static_cast<uint64_t>(source) * SKETCH_STRIDE;
         const uint16_t* sk_dst =
@@ -3295,6 +3422,11 @@ PiPNNPipeline::update_farthest(uint32_t source) {
 
 float
 PiPNNPipeline::pair_distance(uint32_t lhs, uint32_t rhs) const {
+    if (build_codes_ != nullptr) {
+        const auto& a = rq_rows_[lhs];
+        const auto& b = rq_rows_[rhs];
+        return pipnn_simd::get_dispatch().rabitq_pair(a, b, dimensions_, metric_kind());
+    }
     if (codes_ != nullptr) {
         return sanitize_distance(codes_->ComputePairVectors(ids_[lhs], ids_[rhs]));
     }
@@ -3413,7 +3545,7 @@ PiPNNPipeline::robust_prune_ordered(uint32_t source, PruneScratch& scratch) cons
         return;
     }
 
-    if (use_sq8_local_) {
+    if (use_sq8_local_ || build_codes_ != nullptr) {
         ordered_ids.resize(size);
         ordered_dists.resize(size);
         for (uint16_t index = 0; index < size; ++index) {
@@ -3423,19 +3555,31 @@ PiPNNPipeline::robust_prune_ordered(uint32_t source, PruneScratch& scratch) cons
         if (selected.size() < max_degree) {
             selected.resize(max_degree);
         }
-        const uint32_t kept =
-            pipnn_simd::quantized_robust_prune_panels(q_data_u8_.Data(),
-                                                      q_meta_.Data(),
-                                                      dimensions_,
-                                                      q_dim_pad4_,
-                                                      q_stride_,
-                                                      metric_kind(),
-                                                      ordered_ids.data(),
-                                                      ordered_dists.data(),
-                                                      size,
-                                                      static_cast<uint32_t>(max_degree),
-                                                      parameter_.alpha,
-                                                      selected.data());
+        uint32_t kept;
+        if (build_codes_ != nullptr) {
+            kept = pipnn_simd::get_dispatch().rabitq_robust_prune(rq_rows_.data(),
+                                                                  dimensions_,
+                                                                  metric_kind(),
+                                                                  ordered_ids.data(),
+                                                                  ordered_dists.data(),
+                                                                  size,
+                                                                  static_cast<uint32_t>(max_degree),
+                                                                  parameter_.alpha,
+                                                                  selected.data());
+        } else {
+            kept = pipnn_simd::quantized_robust_prune_panels(q_data_u8_.Data(),
+                                                             q_meta_.Data(),
+                                                             dimensions_,
+                                                             q_dim_pad4_,
+                                                             q_stride_,
+                                                             metric_kind(),
+                                                             ordered_ids.data(),
+                                                             ordered_dists.data(),
+                                                             size,
+                                                             static_cast<uint32_t>(max_degree),
+                                                             parameter_.alpha,
+                                                             selected.data());
+        }
         result.reserve(kept);
         for (uint32_t i = 0; i < kept; ++i) {
             result.emplace_back(ids_[selected[i]]);
@@ -4197,7 +4341,7 @@ PiPNNPipeline::Increment(PiPNNIncrementalState& state, size_t old_count) {
 
 float
 PiPNNPipeline::cng_distance(uint32_t lhs, uint32_t rhs) const {
-    // SQ8 Local scores leaf candidates only. Reusing quantized distances here would
+    // Quantized scores are used for candidate generation only. Reusing quantized distances here would
     // change both the order and the absolute tau margin of the squared-L2 predicate.
     if (native_half()) {
         const auto distance =
@@ -4224,7 +4368,7 @@ PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> represent
             const auto source = static_cast<uint32_t>(i);
             const auto* candidates = res_neighbors_row(source);
             pool.clear();
-            // SQ8 and the compact reservoir keys are only used to generate candidates.
+            // Quantized scores and the compact reservoir keys are only used to generate candidates.
             for (uint16_t j = 0; j < reservoir_states_[source].size; ++j) {
                 const auto target = candidates[j];
                 pool.emplace_back(cng_distance(source, target), target);
@@ -4508,6 +4652,21 @@ PiPNNGraphBuilderParameter::CanLoadIncremental(const PiPNNGraphBuilderParameter&
 }
 
 void
+PiPNNGraphBuilderParameter::ValidateBuildCodes(const FlattenInterface& codes, uint64_t dim) {
+    const auto* rows = dynamic_cast<const RaBitQBuildRows*>(&codes);
+    require_argument(rows != nullptr && rows->SupportsRaBitQBuildRows(dim),
+                     "PiPNN rabitq requires fast_encode_rabitq, 8-bit RaBitQ split storage "
+                     "without PCA or transforms, and dim <= 65535");
+}
+
+void
+PiPNNGraphBuilder::SetBuildCodes(const FlattenInterface& codes) {
+    require_argument(parameter_.UsesRaBitQ(), "unexpected PiPNN build codes");
+    PiPNNGraphBuilderParameter::ValidateBuildCodes(codes, dimensions_);
+    build_codes_ = dynamic_cast<const RaBitQBuildRows*>(&codes);
+}
+
+void
 PiPNNGraphBuilderParameter::ValidateAddDistanceCodes(FlattenInterface& codes) const {
     if (add_use_codes) {
         require_argument(
@@ -4546,12 +4705,12 @@ PiPNNGraphBuilderParameter::Validate(uint64_t max_degree) const {
     if (adaptive_pruning) {
         validate_pipnn_adaptive_pruning(alpha, adaptive_pruning_adjust_step);
     }
-    require_argument(build_quantization_type == QUANTIZATION_TYPE_VALUE_FP32 or
-                         build_quantization_type == QUANTIZATION_TYPE_VALUE_SQ8_LOCAL,
-                     R"(PiPNN pipnn_build_quantization_type must be "fp32" or "sq8_local")");
     require_argument(
-        not incremental_add or build_quantization_type != QUANTIZATION_TYPE_VALUE_SQ8_LOCAL,
-        "PiPNN sq8_local build quantization is not supported with pipnn_incremental_add");
+        build_quantization_type == QUANTIZATION_TYPE_VALUE_FP32 or
+            build_quantization_type == QUANTIZATION_TYPE_VALUE_SQ8_LOCAL or UsesRaBitQ(),
+        R"(PiPNN pipnn_build_quantization_type must be "fp32", "sq8_local" or "rabitq")");
+    require_argument(not incremental_add or build_quantization_type == QUANTIZATION_TYPE_VALUE_FP32,
+                     "PiPNN quantized build is not supported with pipnn_incremental_add");
     require_argument(max_degree > 0, "PiPNN graph degree must be positive");
     const uint64_t hash_capacity = 1ULL << hash_plane_count;
     require_argument(max_degree <= hash_capacity,
@@ -4642,8 +4801,8 @@ PiPNNGraphBuilder::update(const GraphInterfacePtr& graph,
                           std::span<const float* const> rows_by_id,
                           FlattenInterface* codes,
                           const PiPNNProjectionState* shared) const {
-    require_argument(parameter_.build_quantization_type != QUANTIZATION_TYPE_VALUE_SQ8_LOCAL,
-                     "PiPNN sq8_local build quantization does not support incremental Update");
+    require_argument(parameter_.build_quantization_type == QUANTIZATION_TYPE_VALUE_FP32,
+                     "PiPNN quantized build does not support incremental Update");
     require_argument((shared != nullptr) ? input.empty() : ids.size() == input.size(),
                      "incremental row count mismatch");
     if (ids.empty()) {
@@ -4804,21 +4963,23 @@ PiPNNGraphBuilder::build_typed(const GraphInterfacePtr& graph,
                                    thread_count_,
                                    graph,
                                    input_rows);
+            pipeline.SetBuildRows(build_codes_);
             if (use_cache) {
                 pipeline.ConfigureCache(source_ids, imported_cache, exported_cache);
             }
             pipeline.Build(ids, near_duplicates);
         } else {
-            PiPNNPipeline(parameter_,
-                          dimensions_,
-                          metric_,
-                          allocator_,
-                          thread_pool_,
-                          thread_count_,
-                          graph,
-                          input_rows,
-                          data_type)
-                .Build(ids, near_duplicates);
+            PiPNNPipeline pipeline(parameter_,
+                                   dimensions_,
+                                   metric_,
+                                   allocator_,
+                                   thread_pool_,
+                                   thread_count_,
+                                   graph,
+                                   input_rows,
+                                   data_type);
+            pipeline.SetBuildRows(build_codes_);
+            pipeline.Build(ids, near_duplicates);
         }
     };
     if (graph->GetDuplicateTracker() == nullptr) {

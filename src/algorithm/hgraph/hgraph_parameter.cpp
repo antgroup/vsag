@@ -94,6 +94,17 @@ HGraphParameter::FromJson(const JsonType& json) {
     if (json.Contains(HGRAPH_RABITQ_FUSED_DATACELL_KEY)) {
         this->rabitq_fused_datacell = json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].GetBool();
     }
+    fused_use_e_means = false;
+    if (json.Contains(HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY)) {
+        CHECK_ARGUMENT(rabitq_fused_datacell,
+                       "rabitq_fused_train_type requires rabitq_fused_datacell");
+        const auto& option = json[HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY];
+        CHECK_ARGUMENT(option.IsString(), "rabitq_fused_train_type must be a string");
+        const auto type = option.GetString();
+        CHECK_ARGUMENT(type == "kmeans" || type == "e_means",
+                       "rabitq_fused_train_type must be kmeans or e_means");
+        fused_use_e_means = type == "e_means";
+    }
     external_fused_supplement = false;
     if (json.Contains(HGRAPH_RABITQ_FUSED_LAYOUT_KEY)) {
         const auto layout = json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].GetString();
@@ -321,6 +332,9 @@ HGraphParameter::ToJson() const {
     json[HGRAPH_USE_ELP_OPTIMIZER_KEY].SetBool(this->use_elp_optimizer);
     json[HGRAPH_IGNORE_REORDER_KEY].SetBool(this->ignore_reorder);
     json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetBool(this->rabitq_fused_datacell);
+    if (fused_use_e_means) {
+        json[HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY].SetString("e_means");
+    }
     if (external_fused_supplement) {
         json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetString("external_supplement");
     }

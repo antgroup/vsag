@@ -19,6 +19,7 @@
 #include <memory>
 
 #include "basic_types.h"
+#include "quantization/rabitq_quantization/rabitq_build_row.h"
 
 namespace vsag {
 
@@ -43,8 +44,6 @@ public:
     virtual bool
     SupplementInMemory() const = 0;
 };
-
-inline constexpr uint32_t K_FUSED_CLUSTER_COUNT = 16;
 
 struct RaBitQFusedCodeView {
     const uint8_t* one_bit_code{nullptr};

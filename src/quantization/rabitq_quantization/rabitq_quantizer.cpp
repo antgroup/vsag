@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <queue>
 #include <random>
 #include <utility>
@@ -1236,7 +1237,14 @@ RaBitQuantizer<metric>::PackScalarCodeToSplitCode(const uint8_t* scalar_code,
                                   this->dim_,
                                   num_bits_per_dim_base_,
                                   FilterBits());
+    copy_split_metadata(scalar_code, one_bit_code, supplement_code);
+}
 
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::copy_split_metadata(const uint8_t* scalar_code,
+                                            uint8_t* one_bit_code,
+                                            uint8_t* supplement_code) const {
     auto scalar_metadata = [&](uint64_t full_code_offset) {
         return scalar_code + ScalarCodeMetaOffset() + (full_code_offset - CodeMetaOffset());
     };
@@ -3627,6 +3635,13 @@ RaBitQuantizer<metric>::EncodeHnswOneBitMetadata(const float* data, uint8_t* one
     norm_type mrq_norm_sqr = 0.0F;
     TransformFusedQuery(data, transformed_data, raw_norm, mrq_norm_sqr);
 
+    write_hnsw_filter_metadata(transformed_data.data(), one_bit_code);
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::write_hnsw_filter_metadata(const float* transformed_data,
+                                                   uint8_t* one_bit_code) const {
     double residual_norm_sqr = 0.0;
     double residual_code_ip = 0.0;
     double centroid_code_ip = 0.0;
@@ -3649,7 +3664,7 @@ RaBitQuantizer<metric>::EncodeHnswOneBitMetadata(const float* data, uint8_t* one
     float f_rescale = 0.0F;
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
         const float residual_centroid_ip =
-            FP32ComputeIP(transformed_data.data(), centroid_.data(), this->dim_) -
+            FP32ComputeIP(transformed_data, centroid_.data(), this->dim_) -
             FP32ComputeIP(centroid_.data(), centroid_.data(), this->dim_);
         f_add =
             1.0F - residual_centroid_ip + l2_sqr * static_cast<float>(centroid_code_ip) / safe_ip;
@@ -3681,16 +3696,64 @@ RaBitQuantizer<metric>::EncodeHnswSupplement(const float* data, uint8_t* supplem
             return false;
         }
     }
-    constexpr uint32_t k_ex_bits = 7;
-    constexpr uint32_t k_ex_mask = (1U << k_ex_bits) - 1U;
-    constexpr float k_center = 127.5F;
-    constexpr float k_scale_960 = 1180.0F;
     Vector<float> transformed_data(this->dim_, 0.0F, this->allocator_);
-    Vector<float> residual(this->dim_, 0.0F, this->allocator_);
-    Vector<uint8_t> ex_codes(this->dim_, 0, this->allocator_);
     float raw_norm = 0.0F;
     norm_type mrq_norm_sqr = 0.0F;
     TransformFusedQuery(data, transformed_data, raw_norm, mrq_norm_sqr);
+    return encode_hnsw_supplement(transformed_data.data(), supplement_code, nullptr);
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::pack_hnsw_supplement(const uint8_t* ex_codes,
+                                             uint8_t* supplement_code) const {
+    constexpr uint32_t k_ex_bits = 7;
+    std::fill(supplement_code, supplement_code + SupplementPlanesSize(), 0);
+    if ((this->dim_ & 63U) == 0U) {
+        auto* output = supplement_code;
+        for (uint64_t block = 0; block < this->dim_; block += 64) {
+            const auto* input = ex_codes + block;
+            for (uint64_t lane = 0; lane < 16; ++lane) {
+                output[lane] = static_cast<uint8_t>((input[lane] & 0x3FU) |
+                                                    ((input[48 + lane] & 0x03U) << 6U));
+                output[16 + lane] = static_cast<uint8_t>((input[16 + lane] & 0x3FU) |
+                                                         ((input[48 + lane] & 0x0CU) << 4U));
+                output[32 + lane] = static_cast<uint8_t>((input[32 + lane] & 0x3FU) |
+                                                         ((input[48 + lane] & 0x30U) << 2U));
+            }
+            uint64_t top_bits = 0;
+            constexpr uint64_t k_top_mask = 0x0101010101010101ULL;
+            for (uint64_t lane = 0; lane < 64; lane += 8) {
+                uint64_t codes = 0;
+                std::memcpy(&codes, input + lane, sizeof(codes));
+                top_bits |= ((codes >> 6U) & k_top_mask) << (lane / 8U);
+            }
+            std::memcpy(output + 48, &top_bits, sizeof(top_bits));
+            output += 56;
+        }
+    } else {
+        const uint64_t plane_bytes = PlaneBytes();
+        for (uint64_t i = 0; i < this->dim_; ++i) {
+            for (uint32_t bit = 0; bit < k_ex_bits; ++bit) {
+                if ((ex_codes[i] & (1U << bit)) != 0U) {
+                    supplement_code[static_cast<uint64_t>(bit) * plane_bytes + i / 8] |=
+                        static_cast<uint8_t>(1U << (i & 7));
+                }
+            }
+        }
+    }
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::encode_hnsw_supplement(const float* transformed_data,
+                                               uint8_t* supplement_code,
+                                               uint8_t* scalar) const {
+    constexpr uint32_t k_ex_mask = 127;
+    constexpr float k_center = 127.5F;
+    constexpr float k_scale_960 = 1180.0F;
+    Vector<float> residual(this->dim_, 0.0F, this->allocator_);
+    Vector<uint8_t> ex_codes(this->dim_, 0, this->allocator_);
 
     double residual_norm_sqr = 0.0;
     for (uint64_t i = 0; i < this->dim_; ++i) {
@@ -3728,38 +3791,12 @@ RaBitQuantizer<metric>::EncodeHnswSupplement(const float* data, uint8_t* supplem
                   std::max<double>(residual_norm, 1e-30);
     }
 
-    std::fill(supplement_code, supplement_code + SupplementPlanesSize(), 0);
-    if ((this->dim_ & 63U) == 0U) {
-        auto* output = supplement_code;
-        for (uint64_t block = 0; block < this->dim_; block += 64) {
-            const auto* input = ex_codes.data() + block;
-            for (uint64_t lane = 0; lane < 16; ++lane) {
-                output[lane] = static_cast<uint8_t>((input[lane] & 0x3FU) |
-                                                    ((input[48 + lane] & 0x03U) << 6U));
-                output[16 + lane] = static_cast<uint8_t>((input[16 + lane] & 0x3FU) |
-                                                         ((input[48 + lane] & 0x0CU) << 4U));
-                output[32 + lane] = static_cast<uint8_t>((input[32 + lane] & 0x3FU) |
-                                                         ((input[48 + lane] & 0x30U) << 2U));
-            }
-            uint64_t top_bits = 0;
-            constexpr uint64_t k_top_mask = 0x0101010101010101ULL;
-            for (uint64_t lane = 0; lane < 64; lane += 8) {
-                uint64_t codes = 0;
-                std::memcpy(&codes, input + lane, sizeof(codes));
-                top_bits |= ((codes >> 6U) & k_top_mask) << (lane / 8U);
-            }
-            std::memcpy(output + 48, &top_bits, sizeof(top_bits));
-            output += 56;
-        }
+    if (scalar == nullptr) {
+        pack_hnsw_supplement(ex_codes.data(), supplement_code);
     } else {
-        const uint64_t plane_bytes = PlaneBytes();
-        for (uint64_t i = 0; i < this->dim_; ++i) {
-            for (uint32_t bit = 0; bit < k_ex_bits; ++bit) {
-                if ((ex_codes[i] & (1U << bit)) != 0U) {
-                    supplement_code[static_cast<uint64_t>(bit) * plane_bytes + i / 8] |=
-                        static_cast<uint8_t>(1U << (i & 7));
-                }
-            }
+        // Keep the actual sign plane, including the codec's tie handling at zero.
+        for (uint64_t d = 0; d < this->dim_; ++d) {
+            scalar[d] = (scalar[d] & 0x80U) | ex_codes[d];
         }
     }
 
@@ -3908,6 +3945,73 @@ RaBitQuantizer<metric>::EncodeFusedAffineMetadata(const float* data,
     UnpackSplitScalarCode(one_bit_code, supplement_code, quantized.data());
     return write_fused_affine_metadata(
         transformed_data.data(), quantized.data(), mrq_norm_sqr, one_bit_code, supplement_code);
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::EncodeFusedBuildRow(const float* data,
+                                            uint8_t* scalar,
+                                            uint64_t& sum,
+                                            RaBitQFusedBuildMeta& meta) const {
+    if constexpr (metric != MetricType::METRIC_TYPE_L2SQR and
+                  metric != MetricType::METRIC_TYPE_IP) {
+        return false;
+    }
+    RaBitQEncodeWorkspace workspace(this->allocator_);
+    if (!encode_one_internal(data, nullptr, scalar, &sum, workspace)) {
+        return false;
+    }
+    // Affine coefficients need the rotated input only here. Keep the planes unpacked
+    // until the graph and all routing layers have finished reading the scalar rows.
+    workspace.quantized.resize(GetOneBitCodeSize() + GetSupplementCodeSize());
+    auto* filter = workspace.quantized.data();
+    auto* supplement = filter + GetOneBitCodeSize();
+    const bool legacy = FilterBits() == 1 && ReorderBits() == 7;
+    if (legacy) {
+        write_hnsw_filter_metadata(workspace.rotated.data(), filter);
+        if (!encode_hnsw_supplement(workspace.rotated.data(), supplement, scalar)) {
+            return false;
+        }
+        sum = std::accumulate(scalar, scalar + this->dim_, uint64_t{0});
+    } else {
+        copy_split_metadata(scalar, filter, supplement);
+        if (!write_fused_affine_metadata(
+                workspace.rotated.data(), scalar, 0.F, filter, supplement)) {
+            return false;
+        }
+    }
+    std::memcpy(meta.filter.data(),
+                filter + (legacy ? PlaneBytes() : OneBitRecordNormOffset()),
+                sizeof(meta.filter));
+    std::memcpy(
+        meta.supplement.data(), supplement + SupplementMetaOffset(), sizeof(meta.supplement));
+    meta.scale = -meta.supplement[1] / (metric == MetricType::METRIC_TYPE_IP ? 1.F : 2.F);
+    return true;
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::PackFusedBuildRow(const uint8_t* scalar,
+                                          const RaBitQFusedBuildMeta& meta,
+                                          uint8_t* filter,
+                                          uint8_t* supplement) const {
+    const bool legacy = FilterBits() == 1 && ReorderBits() == 7;
+    if (legacy) {
+        std::memset(filter, 0, GetOneBitCodeSize());
+        std::memset(supplement, 0, GetSupplementCodeSize());
+        copy_split_metadata(scalar, filter, supplement);
+        for (uint64_t d = 0; d < this->dim_; ++d) {
+            filter[d / 8] |= (scalar[d] >> 7U) << (d & 7U);
+        }
+        pack_hnsw_supplement(scalar, supplement);
+    } else {
+        PackScalarCodeToSplitCode(scalar, filter, supplement);
+    }
+    std::memcpy(filter + (legacy ? PlaneBytes() : OneBitRecordNormOffset()),
+                meta.filter.data(),
+                sizeof(meta.filter));
+    std::memcpy(
+        supplement + SupplementMetaOffset(), meta.supplement.data(), sizeof(meta.supplement));
 }
 
 template <MetricType metric>

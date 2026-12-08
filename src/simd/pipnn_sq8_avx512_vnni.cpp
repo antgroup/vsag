@@ -1755,12 +1755,69 @@ assign_stripe_to_leaders_sq8_local(const uint32_t* points,
     });
 }
 
+struct RaBitQVnniBackend {
+    static constexpr bool SIGNED_B = true;
+    static constexpr uint64_t COL_TILE = 4;
+    static constexpr uint64_t PAD_ALIGN = 64;
+    using AccType = int32_t;
+    using BPtr = const int8_t*;
+
+    static int32_t
+    Dot1x1RawB(const uint8_t* a, const uint8_t* b, uint64_t /*dim*/, uint64_t pad) {
+        auto acc = _mm512_setzero_si512();
+        const auto flip = _mm512_set1_epi32(static_cast<int32_t>(FLIP_U32));
+        for (uint64_t d = 0; d < pad; d += 64) {
+            const auto rhs = _mm512_xor_si512(_mm512_loadu_si512(b + d), flip);
+            acc = _mm512_dpbusd_epi32(acc, _mm512_loadu_si512(a + d), rhs);
+        }
+        return _mm512_reduce_add_epi32(acc);
+    }
+
+    static int32_t
+    Dot1x1(const uint8_t* a, BPtr b, uint64_t /*dim*/, uint64_t pad) {
+        auto acc = _mm512_setzero_si512();
+        for (uint64_t d = 0; d < pad; d += 64) {
+            acc = _mm512_dpbusd_epi32(acc, _mm512_loadu_si512(a + d), _mm512_loadu_si512(b + d));
+        }
+        return _mm512_reduce_add_epi32(acc);
+    }
+
+    static void
+    Dot4xN(const uint8_t* const a[4],
+           const BPtr b[4],
+           uint64_t /*dim*/,
+           uint64_t pad,
+           int32_t out[4][4]) {
+        __m512i acc[4][4]{};
+        for (uint64_t d = 0; d < pad; d += 64) {
+            __m512i cols[4];
+            for (int c = 0; c < 4; ++c) {
+                cols[c] = _mm512_loadu_si512(b[c] + d);
+            }
+            for (int r = 0; r < 4; ++r) {
+                const auto row = _mm512_loadu_si512(a[r] + d);
+                for (int c = 0; c < 4; ++c) {
+                    acc[r][c] = _mm512_dpbusd_epi32(acc[r][c], row, cols[c]);
+                }
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                out[r][c] = _mm512_reduce_add_epi32(acc[r][c]);
+            }
+        }
+    }
+};
+
 PIPNN_CONSTINIT const Sq8OverlayDispatch OVERLAY = {
     &quantized_pair_distance_avx512_vnni,
     &quantized_robust_prune_panels,
     &fused_leaf_topk_sq8_local,
     &pack_leader_panels_sq8_local,
     &assign_stripe_to_leaders_sq8_local,
+    &rabitq_topk<RaBitQVnniBackend>,
+    &rabitq_pair<RaBitQVnniBackend>,
+    &rabitq_robust_prune<RaBitQVnniBackend>,
 };
 
 }  // namespace avx512_vnni

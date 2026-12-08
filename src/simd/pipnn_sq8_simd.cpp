@@ -57,6 +57,9 @@ apply_sq8_overlay(Dispatch& d, const detail::Sq8OverlayDispatch& overlay) {
     d.fused_leaf_topk_sq8_local = overlay.fused_leaf_topk_sq8_local;
     d.pack_leader_panels_sq8_local = overlay.pack_leader_panels_sq8_local;
     d.assign_stripe_to_leaders_sq8_local = overlay.assign_stripe_to_leaders_sq8_local;
+    d.rabitq_topk = overlay.rabitq_topk;
+    d.rabitq_pair = overlay.rabitq_pair;
+    d.rabitq_robust_prune = overlay.rabitq_robust_prune;
 }
 
 }  // namespace
