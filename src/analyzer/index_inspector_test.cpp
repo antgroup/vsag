@@ -736,19 +736,37 @@ TEST_CASE("IndexInspector reports WARP through the multi-vector footer flag", "[
                     ->Owner(false);
 
     TempIndexFile file("warp");
-    build_index_file("warp",
-                     R"({"dtype":"float32","metric_type":"ip","dim":8,)"
-                     R"("index_param":{"base_quantization_type":"fp32"}})",
-                     base,
-                     file.Path());
+    // The create-time parameter: it names the index only through the file, exactly as a caller
+    // passes it to Factory::CreateIndex().
+    const std::string create_params = R"({"dtype":"float32","metric_type":"ip","dim":8,)"
+                                      R"("index_param":{"base_quantization_type":"fp32"}})";
+    build_index_file("warp", create_params, base, file.Path());
 
-    auto result = vsag::IndexInspector::InspectFile(file.Path());
-    REQUIRE(result.has_value());
-    const auto& info = result.value();
-    // WARP serializes through BruteForce, whose footer carries the multi-vector flag.
-    REQUIRE(info.index_name == "warp");
-    REQUIRE(info.has_footer);
-    REQUIRE(info.dim == 8);
+    SECTION("the inspection names warp from the footer") {
+        auto result = vsag::IndexInspector::InspectFile(file.Path());
+        REQUIRE(result.has_value());
+        const auto& info = result.value();
+        // WARP serializes through BruteForce, whose footer carries the multi-vector flag.
+        REQUIRE(info.index_name == "warp");
+        REQUIRE(info.has_footer);
+        REQUIRE(info.dim == 8);
+    }
+
+    SECTION("the create-time parameter without a type still resolves to warp") {
+        // The footer's inner parameters say "brute_force"; only the multi-vector flag tells the
+        // file apart from a plain BruteForce index, so the override must not override it.
+        auto result = vsag::IndexInspector::InspectFile(file.Path(), create_params);
+        REQUIRE(result.has_value());
+        const auto& info = result.value();
+        REQUIRE(info.index_name == "warp");
+        REQUIRE(info.from_override);
+        REQUIRE(info.has_footer);
+
+        auto loaded = vsag::IndexInspector::LoadFile(file.Path(), create_params);
+        INFO("load error: " << (loaded.has_value() ? std::string{} : loaded.error().message));
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded.value()->GetNumElements() == 2);
+    }
 }
 
 TEST_CASE("IndexInspector accepts a sparse override without a footer", "[IndexInspector]") {

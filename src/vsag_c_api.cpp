@@ -558,9 +558,9 @@ find_feature(const char* name) {
     return nullptr;
 }
 
-// The analysis entry points of vsag::Index report failures as exceptions instead of error values:
-// a VsagException carries the real error type, while the default implementation throws a plain
-// runtime_error when an index does not provide the operation at all.
+// The analysis entry points of vsag::Index report failures as exceptions instead of error values.
+// A VsagException carries the real error type, including UNSUPPORTED_INDEX_OPERATION raised by the
+// feature gate of IndexImpl; every other exception is an internal failure.
 template <typename Fn>
 tl::expected<std::string, vsag_error_t*>
 call_analysis(Fn&& fn) noexcept {
@@ -570,8 +570,6 @@ call_analysis(Fn&& fn) noexcept {
         return tl::unexpected(make_error(e.error_));
     } catch (const std::bad_alloc&) {
         return tl::unexpected(out_of_memory_error());
-    } catch (const std::runtime_error& e) {
-        return tl::unexpected(make_error(VSAG_UNSUPPORTED_INDEX_OPERATION, e.what()));
     } catch (const std::exception& e) {
         return tl::unexpected(make_error(VSAG_INTERNAL_ERROR, e.what()));
     } catch (...) {
