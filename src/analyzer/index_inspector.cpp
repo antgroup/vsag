@@ -376,6 +376,15 @@ read_footer_integer(const JsonType& metadata, const std::string& key) {
     return std::optional<int64_t>{metadata[key].GetInt()};
 }
 
+/// True when the footer stores the common fields CreateIndexFromStoredParameters() rebuilds an
+/// index from. Footers written before those fields were persisted leave them out, even though the
+/// inspector can still resolve the data type and the metric from the index type.
+bool
+has_stored_common_fields(const JsonType& basic_info) {
+    return basic_info.Contains("data_type") and basic_info.Contains(METRIC_KEY) and
+           basic_info.Contains(DIM);
+}
+
 /// Logs dimension, data type and metric, spelling out the fields the file metadata (or the
 /// override) did not provide instead of printing a placeholder value as if it were real.
 void
@@ -711,11 +720,18 @@ IndexInspector::LoadFile(const std::string& path,
         }
         const auto& info = inspection.info;
 
+        // The regular creation path applies when the caller supplied a complete build parameter
+        // or when the inspection already synthesized one: a legacy footer of a sparse index does
+        // not record the data type and the metric, but those follow from its index type. Only
+        // footers that store the common fields themselves go through the stored-parameter path;
+        // when the footer records neither, that path reports the missing field and asks for the
+        // build parameter.
+        const bool use_factory =
+            not build_param_override.empty() or
+            (info.metadata_complete and not has_stored_common_fields(inspection.basic_info));
+
         tl::expected<IndexPtr, Error> created{nullptr};
-        if (not build_param_override.empty()) {
-            // The override describes the index completely, so the regular creation path applies
-            // (this is also the way to reopen files written before footers recorded the
-            // rebuild metadata).
+        if (use_factory) {
             created = Factory::CreateIndex(
                 info.index_name,
                 info.build_params,

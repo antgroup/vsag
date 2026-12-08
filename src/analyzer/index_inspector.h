@@ -83,7 +83,10 @@ public:
     ///   `Factory::CreateIndex()` from the override (the index type is inferred from it), which
     ///   also works for files written before footers recorded the rebuild metadata.
     /// - Without an override the index is rebuilt from the parameters and common fields stored in
-    ///   the footer; files that do not record them yield `ErrorType::INVALID_BINARY`.
+    ///   the footer. Legacy footers of sparse indexes do not record the data type and the metric;
+    ///   those follow from the index type, so such files reopen through the build parameter
+    ///   synthesized by the inspection. Footers that do not record enough to reopen the index
+    ///   yield `ErrorType::INVALID_BINARY`.
     /// - A file without a footer cannot be rebuilt without an override and yields
     ///   `ErrorType::INVALID_ARGUMENT`.
     ///
