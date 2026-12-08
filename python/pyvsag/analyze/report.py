@@ -212,14 +212,43 @@ def _normalize_meta(stats, analysis, index) -> dict:
     return result
 
 
-def _normalize_reference(missed_recall, skipped) -> dict:
-    """Build the reference block, accounting for skipped recall analyses."""
+def _is_named_value(value):
+    """Return whether ``value`` is a non-empty string other than ``unknown``."""
+    if not isinstance(value, str):
+        return False
+    return bool(value.strip()) and value.strip().lower() != "unknown"
+
+
+def _normalize_reference(missed_recall, skipped, analysis_meta=None) -> dict:
+    """Build the reference block, accounting for skipped recall analyses.
+
+    The recall reference reaches :func:`build_report` through two channels: the
+    optional missed-recall block carries a rich ``reference`` object, and the
+    analysis metadata of ``get_stats()`` / ``analyze()`` carries
+    ``_analysis.reference`` as a plain string (``"exact"``, ``"approximate"`` or
+    ``"none"`` — see ``analysis_reference`` in ``src/analyzer/analyzer.h``).
+    ``analysis_meta`` is the merged metadata, so the analysis copy already wins over
+    the stats copy. A reference named by the missed-recall block takes precedence; the
+    metadata string fills the type in when the block does not name one, and is then
+    attributed to ``source = "analysis"``. A skipped recall analysis forces
+    ``type = "none"`` regardless.
+    """
     reference = dict(_UNKNOWN_REFERENCE)
     source = None
     if isinstance(missed_recall, dict):
         source = missed_recall.get("reference")
     if isinstance(source, dict):
         reference.update({str(key): value for key, value in source.items()})
+
+    meta = analysis_meta if isinstance(analysis_meta, dict) else {}
+    kind = meta.get("reference")
+    if isinstance(kind, dict):
+        kind = kind.get("type")
+    if _is_named_value(kind) and not _is_named_value(reference.get("type")):
+        reference["type"] = kind.strip()
+        current = reference.get("source")
+        if not isinstance(current, str) or not _is_named_value(current):
+            reference["source"] = "analysis"
 
     for key, reason in skipped.items():
         if "recall" in key.lower():
@@ -255,6 +284,12 @@ def build_report(
     ``Index.get_stats()`` already carries the analysis metadata inside the stats
     dict, so the index-type-specific rules also fire when only ``stats`` is
     supplied (``analysis`` and ``index`` are then optional).
+
+    ``report.reference`` is filled from the missed-recall block when it carries one
+    and from ``_analysis.reference`` of the merged metadata otherwise, so a report
+    built straight from ``get_stats()`` / ``analyze()`` output names the reference
+    type the library recorded. ``analysis_meta["reference"]`` keeps the raw value
+    the library emitted (a string).
     """
     from . import rules as rules_module
 
@@ -275,7 +310,7 @@ def build_report(
         stats=stats_dict,
         analysis=analysis_dict,
         analysis_meta=analysis_meta,
-        reference=_normalize_reference(missed_recall, skipped),
+        reference=_normalize_reference(missed_recall, skipped, analysis_meta),
         missed_recall=_mapping(missed_recall) if isinstance(missed_recall, dict) else None,
         findings=[],
         ai=_mapping(ai) if isinstance(ai, dict) else None,

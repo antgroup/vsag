@@ -242,6 +242,12 @@ the index or changes its configuration.
 | `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved index file; the name, dtype and dimension come from the file. |
 | `pyvsag.analyze.inspect_file(path)` | `dict` | Reads the file metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`, ...) without rebuilding the index. |
 
+The same diagnosis pipeline is available from the command line. The wheel installs
+`pyvsag-analyze-index` (also `python -m pyvsag.analyze`), which loads a saved index file,
+optionally analyzes queries, and prints the report as JSON, text, Markdown or HTML — see
+[Command line (pip)](../resources/analyze_index.md#command-line-pip) and
+[Index Analysis](../resources/analyze_index.md).
+
 Every statistics and analysis document carries an `_analysis` object:
 
 ```json

@@ -692,6 +692,57 @@ def test_unknown_reference_does_not_fire():
     assert "approximate-reference" not in codes_of(report)
 
 
+def test_reference_string_from_stats_metadata():
+    stats = {
+        "total_count": 10,
+        "_analysis": {"index_type": "brute_force", "reference": "approximate"},
+    }
+    report = build_report(stats=stats)
+    assert report.reference == {"type": "approximate", "source": "analysis", "note": ""}
+    assert report.analysis_meta["reference"] == "approximate"
+
+
+def test_reference_string_from_analysis_wins_over_stats():
+    stats = {"total_count": 10, "_analysis": {"reference": "none"}}
+    analysis = {
+        "_analysis": {"analysis_type": "search", "reference": "exact"},
+        "recall_query": 0.99,
+    }
+    report = build_report(stats=stats, analysis=analysis)
+    assert report.reference["type"] == "exact"
+    assert report.reference["source"] == "analysis"
+
+
+def test_missed_recall_reference_wins_over_metadata_string():
+    stats = {"total_count": 10, "_analysis": {"reference": "approximate"}}
+    missed_recall = {"reference": {"type": "exact", "source": "groundtruth"}}
+    report = build_report(stats=stats, missed_recall=missed_recall)
+    assert report.reference["type"] == "exact"
+    assert report.reference["source"] == "groundtruth"
+
+
+def test_skipped_recall_overrides_metadata_reference():
+    stats = {
+        "total_count": 10,
+        "_analysis": {
+            "analysis_type": "search",
+            "reference": "exact",
+            "skipped": {"recall_query": "groundtruth was not provided"},
+        },
+    }
+    report = build_report(stats=stats)
+    assert report.reference["type"] == "none"
+    assert "groundtruth" in report.reference["note"]
+
+
+def test_string_metadata_reference_renders_in_every_format():
+    stats = {"total_count": 10, "_analysis": {"reference": "exact"}}
+    report = build_report(stats=stats)
+    for fmt in FORMATS:
+        assert "exact" in render_report(report, fmt)
+    assert Report.from_dict(report.to_dict()).reference["type"] == "exact"
+
+
 # ---------------------------------------------------------------------------
 # Serialisation
 # ---------------------------------------------------------------------------

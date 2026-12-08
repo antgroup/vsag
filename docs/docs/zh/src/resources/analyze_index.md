@@ -6,6 +6,72 @@ VSAG 提供了对**已构建或已加载索引**进行内省诊断的能力，�
 - C++ 接口 `Index::AnalyzeIndexBySearch`（声明在 `include/vsag/index.h`）；
 - 命令行诊断工具 `analyze_index`，位于 `tools/analyze_index/`。
 
+## 命令行（pip）
+
+安装 `pyvsag` wheel 后会提供 `pyvsag-analyze-index` 命令。它加载序列化索引文件，收集静态分析结果
+（`Index.get_stats()`），可选地分析查询数据集（`Index.analyze()`），套用 `pyvsag.analyze` 的诊断
+规则，并渲染出一份自包含的报告。这是把索引文件变成可评审诊断结论的最快方式，也可以用
+`python -m pyvsag.analyze` 启动。
+
+```bash
+pip install pyvsag
+
+# 静态分析：输出已构建索引的结构与健康度，JSON 写到标准输出。
+pyvsag-analyze-index -i index.bin > report.json
+
+# 查询分析：召回率、距离质量与时延。
+pyvsag-analyze-index -i index.bin \
+    --query_path queries.fvecs \
+    --search_parameter '{"hgraph": {"ef_search": 128}}' \
+    --topk 50 --format text
+
+# 复用或生成标准答案，并把报告写入文件。
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --topk 10 --save_groundtruth_path gt.bin > /dev/null
+```
+
+### 选项
+
+所有下划线写法同时接受中划线写法（`--index_path` 与 `--index-path` 等价）。
+
+| 选项 | 别名 | 说明 |
+| --- | --- | --- |
+| `--index_path` | `--index-path`、`-i` | **必填**。序列化 VSAG 索引文件路径。 |
+| `--build_parameter` | `--build-parameter`、`-bp` | 构建参数 JSON。仅当文件尾部的元信息不足以自行重开索引时才需要。 |
+| `--query_path` | `--query-path`、`-qp` | 查询数据集路径。不提供时只做静态分析。 |
+| `--query_data_type` | `--query-data-type` | `auto`（默认）、`dense`、`sparse`、`npy`、`fvecs`、`bvecs` 或 `ivecs`。`auto` 自动识别格式；`dense` 为 VSAG 的 `(uint32 rows, uint32 dim, values...)` 布局，`sparse` 为 CSR。 |
+| `--base_path` | `--base-path` | 用于计算精确标准答案的底库数据集。 |
+| `--groundtruth_path` | `--groundtruth-path` | 已有的标准答案文件（`uint32 rows, uint32 k, int32 ids, float32 distances`）。 |
+| `--save_groundtruth_path` | `--save-groundtruth-path` | 将分析器生成的标准答案写出到该路径。 |
+| `--search_parameter` | `--search-parameter`、`-sp` | 搜索参数 JSON，例如 `{"hgraph": {"ef_search": 128}}`。省略时使用绑定层针对该索引类型的默认值。 |
+| `--topk` | `--top-k`、`-k` | 每个查询保留的近邻数（默认 `100`，与 C++ 工具一致）。 |
+| `--max_queries` | `--max-queries` | 只分析前 N 个查询。 |
+| `--format` | | `text`、`json`、`markdown` 或 `html`（默认 `json`）。 |
+| `--output` | `-o` | 将渲染后的报告写入文件而不是标准输出。 |
+| `--quiet` | `-q` | 关闭 VSAG 原生日志。 |
+
+`--base_path`、`--groundtruth_path`、`--save_groundtruth_path`、`--search_parameter` 与
+`--max_queries` 必须与 `--query_path` 一起使用。
+
+### 输出
+
+报告格式有 `text`、`json`、`markdown` 与 `html`，默认 `json`，也是工具链应当消费的格式。JSON
+报告包含 `index` 信息块、归一化后的 `analysis_meta` 摘要、`reference` 块、规则产生的 `findings`、
+原始 `stats`，查询分析时还包含原始 `analysis` 块（其中有 `recall_query`、`time_cost_query` 等
+字段）。
+
+渲染后的报告是写入标准输出的**唯一**内容。VSAG 原生日志（包括启动横幅）都走标准错误，因此
+`pyvsag-analyze-index -i index.bin | jq .` 是安全的；`--output` 会把报告写入文件，标准输出保持为空。
+加载、读取或分析失败时，向标准错误输出 `pyvsag-analyze-index: <message>` 并返回 1，不打印
+traceback；参数错误返回 2。
+
+### 截断查询
+
+`--max_queries N` 只分析前 `N` 个查询。`--groundtruth_path` 提供的标准答案会自动裁剪到相同的 `N`
+行，因此在查询数据集大于抽样规模时召回率仍然有效。
+
 ## `AnalyzeIndexBySearch` 接口
 
 ```cpp

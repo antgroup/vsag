@@ -7,6 +7,77 @@ performance **without** rebuilding the index. This capability is exposed in two 
 - the C++ API `Index::AnalyzeIndexBySearch` (declared in `include/vsag/index.h`);
 - the command-line diagnostic tool `analyze_index`, located under `tools/analyze_index/`.
 
+## Command line (pip)
+
+The `pyvsag` wheel installs the `pyvsag-analyze-index` command. It loads a serialized index file,
+collects the static analysis (`Index.get_stats()`), optionally analyzes a query dataset
+(`Index.analyze()`), applies the diagnosis rules of `pyvsag.analyze`, and renders a
+self-contained report. It is the quickest way to turn an index file into a reviewable diagnosis,
+and it can also be started as `python -m pyvsag.analyze`.
+
+```bash
+pip install pyvsag
+
+# Static analysis: structure and health of a built index, JSON on stdout.
+pyvsag-analyze-index -i index.bin > report.json
+
+# Query analysis: recall, distance quality and latency.
+pyvsag-analyze-index -i index.bin \
+    --query_path queries.fvecs \
+    --search_parameter '{"hgraph": {"ef_search": 128}}' \
+    --topk 50 --format text
+
+# Reuse or generate ground truth and keep the report in a file.
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --topk 10 --save_groundtruth_path gt.bin > /dev/null
+```
+
+### Options
+
+Every underscore spelling also accepts the dash spelling (`--index_path` and `--index-path` are
+the same option).
+
+| Option | Alias | Description |
+| --- | --- | --- |
+| `--index_path` | `--index-path`, `-i` | **Required.** Path of the serialized VSAG index file. |
+| `--build_parameter` | `--build-parameter`, `-bp` | Build parameter JSON. Only needed for files whose footer does not record enough metadata to reopen them. |
+| `--query_path` | `--query-path`, `-qp` | Query dataset path. Without it only the static analysis runs. |
+| `--query_data_type` | `--query-data-type` | `auto` (default), `dense`, `sparse`, `npy`, `fvecs`, `bvecs` or `ivecs`. `auto` detects the layout; `dense` is the VSAG `(uint32 rows, uint32 dim, values...)` layout and `sparse` is CSR. |
+| `--base_path` | `--base-path` | Base dataset used to compute exact ground truth. |
+| `--groundtruth_path` | `--groundtruth-path` | Existing ground truth file (`uint32 rows, uint32 k, int32 ids, float32 distances`). |
+| `--save_groundtruth_path` | `--save-groundtruth-path` | Writes the ground truth the analyzer generated to this path. |
+| `--search_parameter` | `--search-parameter`, `-sp` | Search parameter JSON, for example `{"hgraph": {"ef_search": 128}}`. Omitted means the binding's default for the index type. |
+| `--topk` | `--top-k`, `-k` | Neighbors kept per query (default `100`, the same as the C++ tool). |
+| `--max_queries` | `--max-queries` | Analyzes only the first N queries. |
+| `--format` | | `text`, `json`, `markdown` or `html` (default `json`). |
+| `--output` | `-o` | Writes the rendered report to this file instead of stdout. |
+| `--quiet` | `-q` | Turns the native VSAG logger off. |
+
+`--base_path`, `--groundtruth_path`, `--save_groundtruth_path`, `--search_parameter` and
+`--max_queries` require `--query_path`.
+
+### Output
+
+The report formats are `text`, `json`, `markdown` and `html`; `json` is the default and is what
+tooling should consume. The JSON report contains the `index` information block, the normalized
+`analysis_meta` summary, the `reference` block, the rule `findings`, the raw `stats` and — for
+query analysis — the raw `analysis` block with fields such as `recall_query` and
+`time_cost_query`.
+
+The rendered report is the **only** content written to stdout. Native VSAG log output, including
+the start-up banner, goes to stderr, so `pyvsag-analyze-index -i index.bin | jq .` is safe;
+`--output` writes the report to a file and leaves stdout empty. Failures while loading, reading or
+analyzing print `pyvsag-analyze-index: <message>` on stderr and exit with status 1, without a
+traceback; invalid arguments exit with status 2.
+
+### Truncating queries
+
+`--max_queries N` analyzes the first `N` queries only. A `--groundtruth_path` file is sliced to
+the same `N` rows automatically, so recall stays meaningful when the query dataset is larger than
+the sample you want to evaluate.
+
 ## The `AnalyzeIndexBySearch` API
 
 ```cpp

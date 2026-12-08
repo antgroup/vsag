@@ -210,6 +210,11 @@ new_index.load("index.bin")
 | `Index.from_file(path, build_parameter=None)` | `Index` | 重新打开已保存的索引文件，名称、数据类型与维度取自文件。 |
 | `pyvsag.analyze.inspect_file(path)` | `dict` | 在不重建索引的情况下读取文件元信息（`index_name`、`dim`、`data_type`、`metric_type`、`build_params` 等）。 |
 
+同一条诊断流水线也可以从命令行使用：安装 wheel 后会提供 `pyvsag-analyze-index`
+（也可 `python -m pyvsag.analyze`），它加载已保存的索引文件、可选地做查询分析，并以 JSON、文本、
+Markdown 或 HTML 输出报告。详见[索引分析](../resources/analyze_index.md)文档中的
+「命令行（pip）」一节。
+
 每个统计或分析结果都带有 `_analysis` 对象：
 
 ```json
