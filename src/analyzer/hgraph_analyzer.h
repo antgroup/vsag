@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "algorithm/hgraph/hgraph.h"
 #include "analyze_io.h"
 #include "analyze_options.h"
@@ -79,10 +81,12 @@ public:
     float
     GetQueryQuantizationInversionRatio(const std::string& search_param);
 
-    float
+    /// Returns std::nullopt when no sampled query has a usable reference row.
+    std::optional<float>
     GetQueryAvgDistance();
 
-    float
+    /// Returns std::nullopt when no sampled query has a usable reference row.
+    std::optional<float>
     GetQuerySearchRecall(const std::string& search_param);
 
     float
@@ -158,11 +162,12 @@ private:
                             uint32_t sample_size,
                             const FilterPtr& filter);
 
-    static float
+    /// Averages the distances of every reference row; std::nullopt when all rows are empty.
+    static std::optional<float>
     get_avg_distance(const Vector<InnerIdType>& sample_ids,
                      const UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth) {
         float dist_sum = 0.0F;
-        uint32_t dist_count = 0;
+        uint64_t dist_count = 0;
         for (const auto& id : sample_ids) {
             const auto& result = ground_truth.at(id);
             const auto* data = result->GetData();
@@ -171,10 +176,15 @@ private:
                 dist_count++;
             }
         }
+        if (dist_count == 0) {
+            return std::nullopt;
+        }
         return dist_sum / static_cast<float>(dist_count);
     }
 
-    float
+    /// Averages the recall of every row that has a non-empty reference; std::nullopt when no row
+    /// has one (for example when a filter rejects every reference neighbor).
+    std::optional<float>
     get_search_recall(uint32_t sample_size,
                       const Vector<InnerIdType>& sample_ids,
                       const UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,

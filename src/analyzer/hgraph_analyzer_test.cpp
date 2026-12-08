@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -28,10 +29,12 @@
 #include "typing.h"
 #include "unittest.h"
 #include "vsag/dataset.h"
+#include "vsag/errors.h"
 #include "vsag/factory.h"
 #include "vsag/filter.h"
 #include "vsag/index.h"
 #include "vsag/search_request.h"
+#include "vsag_exception.h"
 
 namespace {
 
@@ -126,6 +129,15 @@ public:
     [[nodiscard]] bool
     CheckValid(int64_t id) const override {
         return id % 2 == 0;
+    }
+};
+
+/// Rejects every label, leaving each sampled query without any reference neighbor.
+class RejectAllFilter : public vsag::Filter {
+public:
+    [[nodiscard]] bool
+    CheckValid(int64_t /*id*/) const override {
+        return false;
     }
 };
 
@@ -407,8 +419,163 @@ TEST_CASE("HGraph analysis saves generated ground truth", "[ut][analyzer][hgraph
     REQUIRE(loaded.value()->GetNumElements() == QUERY_COUNT);
     REQUIRE(loaded.value()->GetDim() == TOPK);
     const auto* ids = loaded.value()->GetIds();
+    const auto* distances = loaded.value()->GetDistances();
     for (int64_t i = 0; i < QUERY_COUNT * TOPK; ++i) {
         REQUIRE(ids[i] >= 0);
         REQUIRE(ids[i] < COUNT);
+    }
+    // Rows are written nearest-first and carry the exact L2 distance of the saved label.
+    for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+        const auto* query = queries.data() + q * DIM;
+        for (int64_t rank = 0; rank < TOPK; ++rank) {
+            const int64_t offset = q * TOPK + rank;
+            const auto expected_distance = l2_sqr(vectors.data() + ids[offset] * DIM, query);
+            REQUIRE(distances[offset] == Catch::Approx(expected_distance).epsilon(0.005));
+            if (rank > 0) {
+                REQUIRE(distances[offset - 1] <= distances[offset]);
+            }
+        }
+    }
+}
+
+TEST_CASE("HGraph analysis limits supplied ground truth to topk", "[ut][analyzer][hgraph]") {
+    const auto vectors = make_vectors(static_cast<uint64_t>(COUNT));
+    const auto queries = make_queries();
+    auto index = make_index("fp32");
+    build_index(index, vectors);
+
+    // Per query: the exact nearest TOPK labels followed by three farther labels.
+    constexpr int64_t WIDE_DIM = TOPK + 3;
+    std::vector<int64_t> wide_ids;
+    std::vector<float> wide_distances;
+    std::vector<int64_t> exact_ids;
+    std::vector<float> exact_distances;
+    std::vector<int64_t> narrow_ids;
+    std::vector<float> narrow_distances;
+    for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+        const auto* query = queries.data() + q * DIM;
+        std::vector<std::pair<float, int64_t>> scored;
+        for (int64_t id = 0; id < COUNT; ++id) {
+            scored.emplace_back(l2_sqr(vectors.data() + id * DIM, query), id);
+        }
+        std::sort(scored.begin(), scored.end());
+        for (int64_t rank = 0; rank < WIDE_DIM; ++rank) {
+            wide_ids.push_back(scored[rank].second);
+            wide_distances.push_back(scored[rank].first);
+            if (rank < TOPK) {
+                exact_ids.push_back(scored[rank].second);
+                exact_distances.push_back(scored[rank].first);
+                if (rank < TOPK - 1) {
+                    narrow_ids.push_back(scored[rank].second);
+                    narrow_distances.push_back(scored[rank].first);
+                }
+            }
+        }
+    }
+
+    TempFile wide_file("wide_groundtruth");
+    TempFile exact_file("exact_groundtruth");
+    TempFile narrow_file("narrow_groundtruth");
+    const auto save = [](const std::string& path,
+                         int64_t dim,
+                         std::vector<int64_t>& ids,
+                         std::vector<float>& distances) {
+        auto groundtruth = vsag::Dataset::Make()
+                               ->NumElements(QUERY_COUNT)
+                               ->Dim(dim)
+                               ->Ids(ids.data())
+                               ->Distances(distances.data())
+                               ->Owner(false);
+        REQUIRE(vsag::SaveGroundTruth(path, groundtruth).has_value());
+    };
+    save(wide_file.Path(), WIDE_DIM, wide_ids, wide_distances);
+    save(exact_file.Path(), TOPK, exact_ids, exact_distances);
+    save(narrow_file.Path(), TOPK - 1, narrow_ids, narrow_distances);
+
+    const auto make_params = [](const std::string& path) {
+        return fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
+                           R"("groundtruth_path":"{}"}}}})",
+                           path);
+    };
+
+    SECTION("A wider ground truth scores like an exact-width one") {
+        float expected_recall = 0.0F;
+        for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+            const std::vector<int64_t> reference(exact_ids.begin() + q * TOPK,
+                                                 exact_ids.begin() + (q + 1) * TOPK);
+            expected_recall += recall_of(knn_search(index, queries.data() + q * DIM), reference);
+        }
+        expected_recall /= static_cast<float>(QUERY_COUNT);
+
+        const auto exact_stats = analyze(index, queries, make_params(exact_file.Path()), nullptr);
+        const auto wide_stats = analyze(index, queries, make_params(wide_file.Path()), nullptr);
+        REQUIRE(exact_stats["recall_query"].IsNumber());
+        REQUIRE(wide_stats["recall_query"].IsNumber());
+        REQUIRE(exact_stats["recall_query"].GetFloat() ==
+                Catch::Approx(expected_recall).epsilon(0.0001));
+        REQUIRE(wide_stats["recall_query"].GetFloat() ==
+                Catch::Approx(expected_recall).epsilon(0.0001));
+        REQUIRE(wide_stats["_analysis"]["reference"].GetString() == "exact");
+    }
+
+    SECTION("A narrower ground truth is rejected") {
+        REQUIRE_THROWS_AS(analyze(index, queries, make_params(narrow_file.Path()), nullptr),
+                          vsag::VsagException);
+        try {
+            analyze(index, queries, make_params(narrow_file.Path()), nullptr);
+            FAIL("expected VsagException");
+        } catch (const vsag::VsagException& exception) {
+            REQUIRE(exception.error_.type == vsag::ErrorType::INVALID_ARGUMENT);
+            const std::string message = exception.what();
+            REQUIRE(message.find("must be at least topk") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("HGraph analysis skips empty recall references", "[ut][analyzer][hgraph]") {
+    const auto vectors = make_vectors(static_cast<uint64_t>(COUNT));
+    const auto queries = make_queries();
+    auto index = make_index("fp32");
+    build_index(index, vectors);
+    auto filter = std::make_shared<RejectAllFilter>();
+
+    const auto check_skipped = [](const vsag::JsonType& stats) {
+        REQUIRE(stats["recall_query"]["skipped_reason"].GetString() ==
+                "no ground-truth neighbors pass the filter");
+        REQUIRE(stats["avg_distance_query"]["skipped_reason"].GetString() ==
+                "no ground-truth neighbors pass the filter");
+        REQUIRE(stats["_analysis"]["skipped"].Contains("recall_query"));
+        REQUIRE(stats["_analysis"]["skipped"].Contains("avg_distance_query"));
+        REQUIRE(stats["_analysis"]["status"].GetString() == "partial");
+        REQUIRE(stats["time_cost_query"].IsNumber());
+        REQUIRE(std::isfinite(stats["time_cost_query"].GetFloat()));
+    };
+
+    SECTION("Computed ground truth with a rejecting filter") {
+        check_skipped(analyze(index, queries, SEARCH_PARAMS, filter));
+    }
+
+    SECTION("Supplied ground truth with a rejecting filter") {
+        std::vector<int64_t> gt_ids;
+        std::vector<float> gt_distances;
+        for (int64_t q = 0; q < QUERY_COUNT; ++q) {
+            const auto* query = queries.data() + q * DIM;
+            for (const auto label : brute_force_groundtruth(vectors, query, TOPK)) {
+                gt_ids.push_back(label);
+                gt_distances.push_back(l2_sqr(vectors.data() + label * DIM, query));
+            }
+        }
+        TempFile groundtruth_file("rejected_groundtruth");
+        auto groundtruth = vsag::Dataset::Make()
+                               ->NumElements(QUERY_COUNT)
+                               ->Dim(TOPK)
+                               ->Ids(gt_ids.data())
+                               ->Distances(gt_distances.data())
+                               ->Owner(false);
+        REQUIRE(vsag::SaveGroundTruth(groundtruth_file.Path(), groundtruth).has_value());
+        const auto params = fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
+                                        R"("groundtruth_path":"{}"}}}})",
+                                        groundtruth_file.Path());
+        check_skipped(analyze(index, queries, params, filter));
     }
 }
