@@ -27,11 +27,13 @@ LazyTransitionController::Promote() {
 
 void
 LazyTransitionController::PromoteLocked() {
-    if (GetPhase() != Phase::FLAT)
+    if (GetPhase() != Phase::FLAT) {
         return;
+    }
     auto data = LazyIndexStorage::ExportBuildDataset(*flat_);
-    if (data == nullptr)
+    if (data == nullptr) {
         return;
+    }
     Publish(GraphBuildHelper::BuildIndexCandidate(
         factory_, data, "lazy_hgraph transition failed to build all ids"));
 }

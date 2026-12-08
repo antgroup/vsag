@@ -63,13 +63,15 @@ unique_ivf_rows(const DatasetPtr& data,
                 const InnerIndexInterface& active,
                 std::vector<int64_t>& failed,
                 int64_t dim) {
-    CHECK_ARGUMENT(data != nullptr && data->GetDim() == dim && dim > 0,
-                   "invalid lazy IVF dataset dimension");
+    CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+        data != nullptr && data->GetDim() == dim && dim > 0,
+        "invalid lazy IVF dataset dimension");
     const auto count = data->GetNumElements();
     const auto* ids = data->GetIds();
     const auto* vectors = data->GetFloat32Vectors();
-    CHECK_ARGUMENT(count >= 0 && (count == 0 || (ids != nullptr && vectors != nullptr)),
-                   "invalid lazy IVF dataset");
+    CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+        count >= 0 && (count == 0 || (ids != nullptr && vectors != nullptr)),
+        "invalid lazy IVF dataset");
     CHECK_ARGUMENT(static_cast<uint64_t>(count) <=
                        static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
                            sizeof(float) / static_cast<uint64_t>(dim),
@@ -94,7 +96,8 @@ unique_ivf_rows(const DatasetPtr& data,
         selected_ids[i] = ids[rows[i]];
         std::copy_n(vectors + rows[i] * dim, dim, selected_vectors.get() + i * dim);
     }
-    auto result = Dataset::Make()->NumElements(rows.size())->Dim(dim)->Owner(true);
+    auto result =
+        Dataset::Make()->NumElements(static_cast<int64_t>(rows.size()))->Dim(dim)->Owner(true);
     result->Ids(selected_ids.get());
     selected_ids.release();
     result->Float32Vectors(selected_vectors.get());
@@ -234,15 +237,18 @@ GenericLazyIndex::Serialize(StreamWriter& writer) const {
 
 void
 GenericLazyIndex::Deserialize(StreamReader& reader) {
-    uint64_t magic = 0, version = 0;
-    uint8_t target = 0, phase = 0;
+    uint64_t magic = 0;
+    uint64_t version = 0;
+    uint8_t target = 0;
+    uint8_t phase = 0;
     StreamReader::ReadObj(reader, magic);
     StreamReader::ReadObj(reader, version);
     StreamReader::ReadObj(reader, target);
     StreamReader::ReadObj(reader, phase);
-    CHECK_ARGUMENT(magic == GENERIC_LAZY_MAGIC && version == LAZY_ENVELOPE_VERSION &&
-                       target == static_cast<uint8_t>(GetIndexType()) && phase <= 1,
-                   "invalid lazy index envelope");
+    CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+        magic == GENERIC_LAZY_MAGIC && version == LAZY_ENVELOPE_VERSION &&
+            target == static_cast<uint8_t>(GetIndexType()) && phase <= 1,
+        "invalid lazy index envelope");
     const auto config = create_param_ptr_->ToJson().Dump();
     uint64_t length = 0;
     StreamReader::ReadObj(reader, length);
@@ -255,10 +261,11 @@ GenericLazyIndex::Deserialize(StreamReader& reader) {
     StreamReader::ReadObj(reader, common.metric_);
     StreamReader::ReadObj(reader, common.data_type_);
     StreamReader::ReadObj(reader, common.extra_info_size_);
-    CHECK_ARGUMENT(common.dim_ == common_param_.dim_ && common.metric_ == common_param_.metric_ &&
-                       common.data_type_ == common_param_.data_type_ &&
-                       common.extra_info_size_ == common_param_.extra_info_size_,
-                   "incompatible lazy common parameters");
+    CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+        common.dim_ == common_param_.dim_ && common.metric_ == common_param_.metric_ &&
+            common.data_type_ == common_param_.data_type_ &&
+            common.extra_info_size_ == common_param_.extra_info_size_,
+        "incompatible lazy common parameters");
     CHECK_ARGUMENT(reader.GetCursor() <= reader.Length(), "invalid lazy payload");
     auto payload = reader.Slice(reader.GetCursor(), reader.Length() - reader.GetCursor());
     controller_.Restore(static_cast<Phase>(phase), payload, [this] {
@@ -304,20 +311,21 @@ GenericLazyIndex::CheckAndMappingExternalParam(const JsonType& external,
         auto mapped = MapLazyHGraphBackends(
             target, result->transition_threshold, common, preserve_legacy_roundtrip);
         auto g = mapped->graph_param;
-        CHECK_ARGUMENT(!g->use_attribute_filter && !g->rabitq_fused_datacell &&
-                           !g->pipnn_param.incremental_add && !g->mci_parameters.enabled,
-                       "unsupported lazy HGraph configuration");
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+            !g->use_attribute_filter && !g->rabitq_fused_datacell &&
+                !g->pipnn_param.incremental_add && !g->mci_parameters.enabled,
+            "unsupported lazy HGraph configuration");
         result->flat_param = mapped->flat_param;
         result->target_param = g;
     } else {
-        CHECK_ARGUMENT(result->target_name == INDEX_IVF &&
-                           common.data_type_ == DataTypes::DATA_TYPE_FLOAT &&
-                           common.extra_info_size_ == 0,
-                       "lazy IVF requires float32 without extra info");
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+            result->target_name == INDEX_IVF && common.data_type_ == DataTypes::DATA_TYPE_FLOAT &&
+                common.extra_info_size_ == 0,
+            "lazy IVF requires float32 without extra info");
         auto ivf = std::dynamic_pointer_cast<IVFParameter>(
             IVF::CheckAndMappingExternalParam(target, common));
         const auto partition = ivf->ivf_partition_strategy_parameter;
-        CHECK_ARGUMENT(
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
             ivf->bucket_param->quantizer_parameter->ToJson()["type"].GetString() ==
                     QUANTIZATION_TYPE_VALUE_FP32 &&
                 !ivf->bucket_param->use_residual_ && !ivf->use_reorder &&
@@ -328,10 +336,10 @@ GenericLazyIndex::CheckAndMappingExternalParam(const JsonType& external,
                 !partition->enable_gpu_build,
             "unsupported lazy IVF configuration");
         const auto buckets = ivf->bucket_param->buckets_count;
-        CHECK_ARGUMENT(buckets > 0 &&
-                           result->transition_threshold >= static_cast<uint64_t>(buckets) &&
-                           ivf->train_sample_count >= buckets,
-                       "lazy IVF threshold and train sample count must cover every bucket");
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+            buckets > 0 && result->transition_threshold >= static_cast<uint64_t>(buckets) &&
+                ivf->train_sample_count >= buckets,
+            "lazy IVF threshold and train sample count must cover every bucket");
         result->flat_param = std::dynamic_pointer_cast<BruteForceParameter>(
             BruteForce::CheckAndMappingExternalParam(JsonType{}, common));
         result->target_param = ivf;
@@ -377,14 +385,16 @@ GenericLazyIndex::InitFeatures() {
                               quantizer == QUANTIZATION_TYPE_VALUE_BF16 ||
                               quantizer == QUANTIZATION_TYPE_VALUE_SQ8_LOCAL ||
                               quantizer == QUANTIZATION_TYPE_VALUE_SQ4_LOCAL;
-        if (no_train)
+        if (no_train) {
             this->index_feature_list_->SetFeatures(
                 {IndexFeature::SUPPORT_RANGE_SEARCH,
                  IndexFeature::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER});
+        }
         if (quantizer == QUANTIZATION_TYPE_VALUE_FP32 &&
             common_param_.metric_ != MetricType::METRIC_TYPE_COSINE &&
-            common_param_.data_type_ == DataTypes::DATA_TYPE_FLOAT)
+            common_param_.data_type_ == DataTypes::DATA_TYPE_FLOAT) {
             this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_GET_RAW_VECTOR_BY_IDS);
+        }
     } else {
         this->index_feature_list_->SetFeatures({IndexFeature::SUPPORT_RANGE_SEARCH,
                                                 IndexFeature::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER});
@@ -406,27 +416,31 @@ GenericLazyIndex::Serialize() const {
 }
 
 void
-GenericLazyIndex::SerializeStreaming(std::ostream&) const {
+GenericLazyIndex::SerializeStreaming(std::ostream& out_stream) const {
+    static_cast<void>(out_stream);
     throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                         "lazy does not support streaming serialization");
 }
 void
-GenericLazyIndex::DeserializeStreaming(std::istream&) {
+GenericLazyIndex::DeserializeStreaming(std::istream& in_stream) {
+    static_cast<void>(in_stream);
     throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                         "lazy does not support streaming deserialization");
 }
 uint32_t
 GenericLazyIndex::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
-    if (target_name_ != INDEX_HGRAPH)
+    if (target_name_ != INDEX_HGRAPH) {
         throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                             "lazy IVF does not support remove");
+    }
     return LazyIndex::Remove(ids, mode);
 }
 bool
 GenericLazyIndex::UpdateVector(int64_t id, const DatasetPtr& data, bool force) {
-    if (target_name_ != INDEX_HGRAPH)
+    if (target_name_ != INDEX_HGRAPH) {
         throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                             "lazy IVF does not support update vector");
+    }
     return LazyIndex::UpdateVector(id, data, force);
 }
 
@@ -463,8 +477,9 @@ GenericLazyIndex::Clone(const IndexCommonParam& common) {
 namespace {
 void
 validate_lazy_search(const DatasetPtr& query) {
-    CHECK_ARGUMENT(query != nullptr && query->GetNumElements() == 1,
-                   "lazy supports only single-query search");
+    CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+        query != nullptr && query->GetNumElements() == 1,
+        "lazy supports only single-query search");
 }
 
 BruteForceSearchParameters
@@ -473,7 +488,7 @@ flat_hgraph_search_params(const JsonType& parameters, bool knn, MetricType metri
     CHECK_ARGUMENT(hgraph.ef_search >= 1, "ef_search must be at least 1");
     if (hgraph.early_stop) {
         CHECK_ARGUMENT(knn, "distance early stop requires built-in KNN distance");
-        CHECK_ARGUMENT(
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
             metric == MetricType::METRIC_TYPE_L2SQR || metric == MetricType::METRIC_TYPE_COSINE,
             "distance early stop requires l2 or cosine");
     }
@@ -500,9 +515,10 @@ validate_materialized_ivf_search(const std::string& parameters) {
     auto param = JsonType::Parse(parameters);
     if (param.Contains(INDEX_IVF)) {
         auto ivf = param[INDEX_IVF];
-        CHECK_ARGUMENT(!ivf.Contains(IVF_SEARCH_PARAM_DISABLE_BUCKET_SCAN) ||
-                           !ivf[IVF_SEARCH_PARAM_DISABLE_BUCKET_SCAN].GetBool(),
-                       "lazy IVF does not support disable_bucket_scan");
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+            !ivf.Contains(IVF_SEARCH_PARAM_DISABLE_BUCKET_SCAN) ||
+                !ivf[IVF_SEARCH_PARAM_DISABLE_BUCKET_SCAN].GetBool(),
+            "lazy IVF does not support disable_bucket_scan");
     }
 }
 }  // namespace
@@ -617,7 +633,9 @@ GenericLazyIndex::RangeSearch(const DatasetPtr& query,
     return index->RangeSearch(query, radius, parameters, filter, limited_size);
 }
 bool
-GenericLazyIndex::UpdateId(int64_t, int64_t) {
+GenericLazyIndex::UpdateId(int64_t old_id, int64_t new_id) {
+    static_cast<void>(old_id);
+    static_cast<void>(new_id);
     throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION, "lazy does not support UpdateId");
 }
 std::vector<IndexDetailInfo>

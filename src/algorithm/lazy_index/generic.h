@@ -28,9 +28,9 @@ public:
 
     void
     FromJson(const JsonType& json) override;
-    JsonType
+    [[nodiscard]] JsonType
     ToJson() const override;
-    bool
+    [[nodiscard]] bool
     CheckCompatibility(const ParamPtr& other) const override;
 };
 
@@ -87,7 +87,7 @@ public:
                                   const std::string& parameters,
                                   const JsonType& json,
                                   std::optional<float> threshold,
-                                  const std::function<bool(int64_t)>& filter) const;
+                                  const std::function<bool(int64_t)>& invalid) const;
     DatasetPtr
     RangeSearch(const DatasetPtr& query,
                 float radius,
@@ -101,9 +101,9 @@ public:
     DetailDataPtr
     GetDetailDataByName(const std::string& name, IndexDetailInfo& info) const override;
     void
-    SerializeStreaming(std::ostream&) const override;
+    SerializeStreaming(std::ostream& out_stream) const override;
     void
-    DeserializeStreaming(std::istream&) override;
+    DeserializeStreaming(std::istream& in_stream) override;
     uint32_t
     Remove(const std::vector<int64_t>& ids, RemoveMode mode) override;
     bool
