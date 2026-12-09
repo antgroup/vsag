@@ -158,6 +158,8 @@ build_forward_links(InnerIdType cur_c,
  * @param alpha Diversity parameter for the heuristic.
  * @param pruning Optional policy. Full reverse lists adapt only when it is enabled and
  *        apply_to_reverse is set; lists with free slots still append directly.
+ * @param ensure_incoming If every target rejects cur_c, splice it into the last target's
+ *        list. Only for an unpublished node with its complete forward list.
  */
 void
 link_back_edges(InnerIdType cur_c,
@@ -167,7 +169,8 @@ link_back_edges(InnerIdType cur_c,
                 const MutexArrayPtr& neighbors_mutexes,
                 Allocator* allocator,
                 float alpha,
-                const AdaptivePruningParameter* pruning = nullptr);
+                const AdaptivePruningParameter* pruning = nullptr,
+                bool ensure_incoming = false);
 
 InnerIdType
 mutually_connect_new_element(InnerIdType cur_c,
@@ -177,7 +180,8 @@ mutually_connect_new_element(InnerIdType cur_c,
                              const MutexArrayPtr& neighbors_mutexes,
                              Allocator* allocator,
                              float alpha = 1.0F,
-                             const AdaptivePruningParameter* pruning = nullptr);
+                             const AdaptivePruningParameter* pruning = nullptr,
+                             bool ensure_incoming = false);
 
 InnerIdType
 mutually_connect_new_element(InnerIdType cur_c,
@@ -187,6 +191,7 @@ mutually_connect_new_element(InnerIdType cur_c,
                              const MutexArrayPtr& neighbors_mutexes,
                              Allocator* allocator,
                              float alpha = 1.0F,
-                             const AdaptivePruningParameter* pruning = nullptr);
+                             const AdaptivePruningParameter* pruning = nullptr,
+                             bool ensure_incoming = false);
 
 }  // namespace vsag

@@ -1370,7 +1370,8 @@ HGraph::publish_unique_to_bottom_graph(InnerIdType inner_id,
                                      neighbors_mutex_,
                                      allocator_,
                                      alpha_,
-                                     &adaptive_pruning_);
+                                     &adaptive_pruning_,
+                                     /*ensure_incoming=*/true);
         return;
     }
     bottom_graph_->InsertNeighborsById(inner_id, Vector<InnerIdType>(allocator_));

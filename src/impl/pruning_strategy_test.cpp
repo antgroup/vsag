@@ -633,6 +633,47 @@ TEST_CASE("Pruning strategy computer-by-id provider and error guards",
         REQUIRE(not selected.empty());
     }
 
+    SECTION("The last reverse edge preserves the path to the displaced neighbor") {
+        auto mutexes = std::make_shared<PointsMutex>(5, allocator.get());
+        // Center 0 keeps 1 and 2 ahead of 4. Center 3 either accepts 4 directly
+        // or rejects it, leaving 0 as the last opportunity to link back.
+        const bool accepted_earlier = GENERATE(false, true);
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{1, 2}, {}, {}, {1, 2}, {3, 0}});
+        Vector<InnerIdType> forward(allocator.get());
+        forward = {3, 0};
+        if (accepted_earlier) {
+            graph->InsertNeighborsById(3, Vector<InnerIdType>(allocator.get()));
+        }
+        link_back_edges(4, forward, graph, provider, mutexes, allocator.get(), 1.0F, nullptr, true);
+        Vector<InnerIdType> row(allocator.get());
+        graph->GetNeighbors(0, row);
+        REQUIRE(row.size() == 2);
+        CHECK(row[0] == (accepted_earlier ? 2 : 4));
+        CHECK(row[1] == 1);
+        graph->GetNeighbors(4, row);
+        REQUIRE(row.size() == 2);
+        CHECK(row[0] == (accepted_earlier ? 3 : 2));
+        CHECK(row[1] == 0);
+    }
+
+    SECTION("Use a slot freed by pruning before replacing an edge") {
+        auto mutexes = std::make_shared<PointsMutex>(5, allocator.get());
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{}, {}, {}, {1, 2}, {3}});
+        Vector<InnerIdType> forward(allocator.get());
+        forward = {3};
+        // From center 3, both 2 and 4 are occluded by 1.
+        link_back_edges(4, forward, graph, provider, mutexes, allocator.get(), 1.0F, nullptr, true);
+        Vector<InnerIdType> row(allocator.get());
+        graph->GetNeighbors(3, row);
+        REQUIRE(row.size() == 2);
+        CHECK(row[0] == 1);
+        CHECK(row[1] == 4);
+        graph->GetNeighbors(4, row);
+        CHECK(row == forward);
+    }
+
     SECTION("link_back_edges rejects self-connection and oversized neighbor lists") {
         auto mutexes = std::make_shared<EmptyMutex>();
         auto graph = std::make_shared<MutatingTestGraph>(
