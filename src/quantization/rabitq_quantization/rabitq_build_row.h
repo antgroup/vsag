@@ -29,7 +29,7 @@ struct RaBitQFusedBuildMeta {
     std::array<float, K_FUSED_CLUSTER_COUNT> terms{};
     uint32_t cluster{0};
     float scale{0};
-    float norm_sq{0};
+    double norm_sq{0};
     std::array<float, 3> filter{};
     std::array<float, 2> supplement{};
 };
@@ -55,8 +55,7 @@ struct RaBitQBuildRow {
             return static_cast<float>(1.0 - (residual_ip + correction));
         }
         return std::max(0.F,
-                        static_cast<float>(static_cast<double>(a.norm_sq) + b.norm_sq -
-                                           2.0 * residual_ip + correction));
+                        static_cast<float>(a.norm_sq + b.norm_sq - 2.0 * residual_ip + correction));
     }
 
     // Use int64 for the intermediate even if the raw uint8 dot fits in uint32.

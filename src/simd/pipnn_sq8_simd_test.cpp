@@ -60,7 +60,7 @@ TEST_CASE("PiPNN RaBitQ tiles preserve centered distances and sparse leader IDs"
             rows[i].fused = &m;
             m.cluster = i % 3;
             m.scale = i == 2 ? 0.F : 1.F / rows[i].code_norm;
-            m.norm_sq = static_cast<float>(norm * m.scale * m.scale);
+            m.norm_sq = norm * m.scale * m.scale;
             for (uint32_t j = 0; j < 3; ++j) {
                 const float delta = static_cast<float>(m.cluster) - j;
                 const float residual = m.scale * (q[0] - 127.5F);

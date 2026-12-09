@@ -3355,7 +3355,7 @@ private:
         const int64_t dot = RaBitQCodeCodeIP(scalar, scalar, dim);
         const int64_t norm4 =
             4 * dot - 1020LL * static_cast<int64_t>(sum) + 65025LL * static_cast<int64_t>(dim);
-        meta.norm_sq = static_cast<float>(0.25 * norm4 * meta.scale * meta.scale);
+        meta.norm_sq = 0.25 * norm4 * meta.scale * meta.scale;
         // Shared rotation: precompute the terms involving the other row's centroid once.
         // Form differences before accumulation so close, large centroids retain precision.
         for (uint32_t j = 0; j < K_FUSED_CLUSTER_COUNT; ++j) {

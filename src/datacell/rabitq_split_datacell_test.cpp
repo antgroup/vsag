@@ -257,6 +257,13 @@ TEST_CASE("PiPNN fused scalar distances and deferred split match E-means records
     common.dim_ = dim;
     common.metric_ = metric;
     auto vectors = fixtures::generate_vectors(count, dim, false, 31);
+    if (metric == MetricType::METRIC_TYPE_L2SQR) {
+        // Duplicate a large vector to expose cancellation between residual norms and dot products.
+        for (auto& value : vectors) {
+            value *= 16384.F;
+        }
+        std::copy_n(vectors.data(), dim, vectors.data() + (count - 1) * dim);
+    }
     auto flatten = FlattenInterface::MakeInstance(param, common);
     auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(flatten);
     auto build = std::dynamic_pointer_cast<FlattenOptimizedBuildInterface>(flatten);
@@ -297,6 +304,12 @@ TEST_CASE("PiPNN fused scalar distances and deferred split match E-means records
         REQUIRE(row.fused != nullptr);
         clusters[i] = row.fused->cluster;
         flatten->QueryById(distances.data() + i * count, i, ids.data(), count);
+    }
+    if (metric == MetricType::METRIC_TYPE_L2SQR) {
+        for (InnerIdType i = 0; i < count; ++i) {
+            REQUIRE(distances[i * count + i] == 0.F);
+        }
+        REQUIRE(distances[count - 1] == 0.F);
     }
     CheckFusedGraphPruning(common, graph, flatten, vectors.data(), count);
     build->FinalizeOptimizedBuild();
