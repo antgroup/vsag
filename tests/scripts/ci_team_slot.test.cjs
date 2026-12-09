@@ -268,6 +268,32 @@ test("queued Team slot rechecks live PR state and dual-bot approval before assig
   const legacyDraftRes = await runWaiter(legacyDraft.paginate, legacyDraft.options);
   assert.equal(legacyDraftRes.failures.length, 1);
   assert.deepEqual(legacyDraftRes.outputs, {});
+
+  // Slotted approval-enforced mode also blocks draft and closed PRs before assigning a runner.
+  for (const prOverride of [{draft: true}, {state: "closed"}]) {
+    const blocked = makeOpts(prOverride);
+    const blockedRes = await runWaiter(blocked.paginate, blocked.options);
+    assert.equal(blockedRes.failures.length, 1);
+    assert.deepEqual(blockedRes.outputs, {});
+  }
+
+  // Mismatched admitted head SHA or unsupported event fails context validation immediately.
+  const mismatchedHead = makeOpts();
+  mismatchedHead.options.env.ADMITTED_HEAD_SHA = "d".repeat(40);
+  await assert.rejects(
+    runWaiter(mismatchedHead.paginate, mismatchedHead.options),
+    /Invalid Team CI slot context/,
+  );
+  await assert.rejects(
+    runWaiter(async () => [check], {eventName: "workflow_dispatch"}),
+    /Invalid Team CI slot context/,
+  );
+
+  // Slotted approval-enforced mode also rejects PRs retargeted away from main.
+  const retargeted = makeOpts({base: {ref: "0.18", repo: {full_name: "antgroup/vsag"}}});
+  const retargetedRes = await runWaiter(retargeted.paginate, retargeted.options);
+  assert.equal(retargetedRes.failures.length, 1);
+  assert.deepEqual(retargetedRes.outputs, {});
 });
 
 test("the waiter runs hosted and all six internal jobs share its output", () => {
