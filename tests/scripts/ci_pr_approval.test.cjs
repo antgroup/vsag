@@ -7,6 +7,9 @@ const path = require('node:path');
 
 const root = path.resolve(__dirname, '../..');
 const workflow = fs.readFileSync(path.join(root, '.github/workflows/pr-ci.yml'), 'utf8');
+const intakeWorkflow = fs.readFileSync(path.join(root, '.github/workflows/pr-ci-review-intake.yml'), 'utf8');
+const dispatchWorkflow = fs.readFileSync(path.join(root, '.github/workflows/pr-ci-review-dispatch.yml'), 'utf8');
+
 const admitCode = workflow
   .split('// BEGIN ADMISSION POLICY\n')[1]
   .split('            // END ADMISSION POLICY')[0]
@@ -19,15 +22,20 @@ const gateRecheckCode = workflow
   .split('\n')
   .map(line => line.replace(/^ {12}/, ''))
   .join('\n');
+const dispatchCode = dispatchWorkflow
+  .split('// BEGIN REVIEW DISPATCH POLICY\n')[1]
+  .split('            // END REVIEW DISPATCH POLICY')[0]
+  .split('\n')
+  .map(line => line.replace(/^ {12}/, ''))
+  .join('\n');
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const runAdmitFn = new AsyncFunction('github', 'context', 'core', 'Buffer', 'process', admitCode);
 const runGateRecheckFn = new AsyncFunction('github', 'context', 'core', 'Buffer', 'process', gateRecheckCode);
+const runDispatchFn = new AsyncFunction('github', 'context', 'core', 'Buffer', 'process', dispatchCode);
 
 const HEAD_A = 'a'.repeat(40);
 const HEAD_B = 'b'.repeat(40);
-const HEAD_C = 'c'.repeat(40);
-const HEAD_D = 'd'.repeat(40);
 const BASE_A = '1'.repeat(40);
 const BASE_B = '2'.repeat(40);
 const BOT_1 = {id: 276218163, login: 'vsag-bot'};
@@ -102,13 +110,12 @@ async function runAdmit(options = {}) {
   };
   const context = {
     repo: {owner: 'antgroup', repo: 'vsag'},
-    eventName: 'pull_request_review',
+    eventName: 'pull_request',
     runId: 1001,
     payload: {
-      action: 'submitted',
+      action: 'synchronize',
       repository: {id: 999},
       pull_request: eventPR,
-      review: {user: {id: BOT_2.id, login: BOT_2.login}, state: 'approved', submitted_at: '2026-12-07T02:05:00Z'},
       ...options.payload,
     },
     ...options.context,
@@ -125,7 +132,6 @@ async function runAdmit(options = {}) {
   const timelineEvents = options.timelineEvents ?? [];
   const gateChecks = options.gateChecks ?? [];
   const overrideChecks = options.overrideChecks ?? [];
-  const workflowRuns = options.workflowRuns ?? [];
   const policyObj = options.policy === undefined ? DEFAULT_POLICY : options.policy;
 
   const github = {
@@ -145,22 +151,6 @@ async function runAdmit(options = {}) {
           return typeof options.gateChecks === 'function' ? options.gateChecks() : gateChecks;
         }
         return [];
-      }
-      if (fn === github.rest.pulls.list) {
-        return options.branchPrs ?? [];
-      }
-      if (fn === github.rest.pulls.listCommits) {
-        if (options.fail === 'commits') throw (options.error || Object.assign(new Error('commits boom'), {status: 503}));
-        return options.prCommits ?? [];
-      }
-      if (fn === github.rest.actions.listWorkflowRuns) {
-        if (options.fail === 'runs') throw (options.error || Object.assign(new Error('runs boom'), {status: 503}));
-        return typeof options.workflowRuns === 'function' ? options.workflowRuns(params) : workflowRuns;
-      }
-      if (fn === github.rest.actions.listJobsForWorkflowRun) {
-        if (options.fail === 'runJobs') throw (options.error || Object.assign(new Error('jobs boom'), {status: 503}));
-        const jobsMap = typeof options.runJobs === 'function' ? options.runJobs(params.run_id) : (options.runJobs || {});
-        return Array.isArray(jobsMap) ? jobsMap : (jobsMap[params.run_id] || []);
       }
       throw new Error('Unexpected paginate target');
     },
@@ -191,16 +181,16 @@ async function runAdmit(options = {}) {
           if (options.fail === 'pr') throw (options.error || Object.assign(new Error('pr boom'), {status: 500}));
           return {data: pr};
         },
-        list: async () => { throw new Error('pulls.list must use github.paginate'); },
-        listCommits: async () => ({data: options.prCommits ?? []}),
         listReviews: async () => ({data: reviews}),
       },
       checks: {
         listForRef: async () => ({data: []}),
+        create: async (args) => {
+          createdChecks.push(args);
+          return {data: {id: 9999}};
+        },
       },
       actions: {
-        listWorkflowRuns: async () => { throw new Error('actions.listWorkflowRuns must use github.paginate'); },
-        listJobsForWorkflowRun: async () => ({data: {jobs: []}}),
         getWorkflowRun: async ({run_id}) => {
           if (options.fail === 'overrideRun') throw (options.error || Object.assign(new Error('run boom'), {status: 404}));
           if (options.workflowRunsById && options.workflowRunsById[run_id]) {
@@ -241,45 +231,234 @@ async function runAdmit(options = {}) {
   return {outputs, infos, failures, summaries};
 }
 
+async function runDispatch(options = {}) {
+  const outputs = {};
+  const infos = [];
+  const failures = [];
+  const reruns = [];
+  const cancels = [];
+  const createdChecks = [];
+
+  const triggerRun = {
+    id: 5001,
+    event: 'pull_request_review',
+    head_sha: HEAD_A,
+    conclusion: 'success',
+    created_at: '2026-12-07T02:10:00Z',
+    ...options.triggerRun,
+  };
+  const context = {
+    repo: {owner: 'antgroup', repo: 'vsag'},
+    eventName: 'workflow_run',
+    payload: {
+      repository: {id: 999},
+      workflow_run: triggerRun,
+      ...options.payload,
+    },
+    ...options.context,
+  };
+  const defaultPr = {
+    number: 42,
+    state: 'open',
+    draft: false,
+    head: {sha: HEAD_A, ref: 'feat/test', repo: {full_name: 'wxyucs/vsag'}},
+    base: {ref: 'main', sha: BASE_A, repo: {full_name: 'antgroup/vsag'}},
+    ...options.pr,
+  };
+  const openPrs = options.openPrs ?? [defaultPr];
+  const policyObj = options.policy === undefined ? DEFAULT_POLICY : options.policy;
+  const intakeJobs = options.intakeJobs ?? [
+    {name: 'Record review or draft signal', status: 'completed', conclusion: 'success'},
+  ];
+  const defaultPrCiRun = {
+    id: 8001,
+    event: 'pull_request',
+    head_sha: HEAD_A,
+    head_branch: 'feat/test',
+    head_repository: {full_name: 'wxyucs/vsag'},
+    status: 'completed',
+    conclusion: 'success',
+    run_attempt: 1,
+    created_at: '2026-12-07T01:00:00Z',
+    run_started_at: '2026-12-07T01:00:05Z',
+    pull_requests: [{number: 42}],
+  };
+  const prCiRuns = options.prCiRuns === undefined ? [defaultPrCiRun] : options.prCiRuns;
+
+  const github = {
+    paginate: async (fn, params) => {
+      if (fn === github.rest.actions.listJobsForWorkflowRun) {
+        if (params.run_id === triggerRun.id) {
+          if (options.fail === 'intakeJobs' || options.failIntakeJobs) {
+            throw (options.error || Object.assign(new Error('intake jobs boom'), {status: 502}));
+          }
+          return intakeJobs;
+        }
+        const map = typeof options.runJobs === 'function' ? options.runJobs(params.run_id) : (options.runJobs || {});
+        return Array.isArray(map) ? map : (map[params.run_id] || []);
+      }
+      if (fn === github.rest.repos.listPullRequestsAssociatedWithCommit) {
+        if (options.fail === 'associatedPrs') throw (options.error || Object.assign(new Error('assoc boom'), {status: 500}));
+        return options.associatedPrs ?? openPrs;
+      }
+      if (fn === github.rest.pulls.list) {
+        if (options.fail === 'pullsList') throw (options.error || Object.assign(new Error('pulls list boom'), {status: 500}));
+        if (params.head && options.branchPrs !== undefined) {
+          return typeof options.branchPrs === 'function' ? options.branchPrs(params.head) : options.branchPrs;
+        }
+        return openPrs;
+      }
+      if (fn === github.rest.pulls.listCommits) {
+        return typeof options.prCommits === 'function' ? options.prCommits(params.pull_number) : (options.prCommits ?? []);
+      }
+      if (fn === github.rest.actions.listWorkflowRuns) {
+        if (params.workflow_id === 'pr-ci-review-intake.yml') {
+          return options.intakeRuns ?? [];
+        }
+        return typeof prCiRuns === 'function' ? prCiRuns(params) : prCiRuns;
+      }
+      if (fn === github.rest.pulls.listReviews) {
+        if (options.fail === 'reviews') throw (options.error || Object.assign(new Error('reviews boom'), {status: 502}));
+        return typeof options.reviews === 'function' ? options.reviews(params.pull_number) : (options.reviews ?? []);
+      }
+      if (fn === github.rest.issues.listEventsForTimeline) {
+        if (options.fail === 'timeline') throw (options.error || Object.assign(new Error('timeline boom'), {status: 503}));
+        return options.timelineEvents ?? [];
+      }
+      if (fn === github.rest.checks.listForRef) {
+        if (options.fail === 'checks') throw (options.error || Object.assign(new Error('checks boom'), {status: 503}));
+        if (params.check_name === 'PR CI Emergency Override') return options.overrideChecks ?? [];
+        if (params.check_name === 'PR CI Gate') {
+          return typeof options.gateChecks === 'function' ? options.gateChecks() : (options.gateChecks ?? []);
+        }
+        return [];
+      }
+      throw new Error('Unexpected paginate target');
+    },
+    rest: {
+      repos: {
+        listPullRequestsAssociatedWithCommit: async () => ({data: options.associatedPrs ?? openPrs}),
+        getCommit: async () => {
+          if (options.fail === 'main') throw (options.error || Object.assign(new Error('main boom'), {status: 500}));
+          return {data: {sha: 'trusted-main-sha'}};
+        },
+        getContent: async (args) => {
+          assert.equal(args.path, '.github/ci-approval.json');
+          assert.equal(args.ref, 'trusted-main-sha');
+          if (options.fail === 'policy') throw (options.error || Object.assign(new Error('policy boom'), {status: 404}));
+          const raw = options.policyRaw ?? JSON.stringify(policyObj);
+          return {
+            data: {
+              type: 'file',
+              encoding: 'base64',
+              size: Buffer.byteLength(raw, 'utf8'),
+              content: Buffer.from(raw, 'utf8').toString('base64'),
+            },
+          };
+        },
+      },
+      pulls: {
+        list: async () => { throw new Error('pulls.list must use github.paginate'); },
+        listCommits: async () => ({data: []}),
+        get: async ({pull_number}) => {
+          if (typeof options.livePr === 'function') return {data: options.livePr(pull_number)};
+          const matched = openPrs.find(p => p.number === pull_number) || defaultPr;
+          return {data: {...matched, ...(options.livePr || {})}};
+        },
+        listReviews: async () => ({data: []}),
+      },
+      checks: {
+        listForRef: async () => ({data: []}),
+        create: async (args) => {
+          createdChecks.push(args);
+          return {data: {id: 9999}};
+        },
+      },
+      issues: {
+        listEventsForTimeline: async () => ({data: []}),
+        getComment: async () => ({data: options.overrideComment || {}}),
+      },
+      actions: {
+        listWorkflowRuns: async () => { throw new Error('actions.listWorkflowRuns must use github.paginate'); },
+        listJobsForWorkflowRun: async () => ({data: {jobs: []}}),
+        getWorkflowRun: async ({run_id}) => {
+          if (typeof options.getWorkflowRun === 'function') return {data: options.getWorkflowRun(run_id)};
+          if (options.workflowRunsById && options.workflowRunsById[run_id]) {
+            return {data: options.workflowRunsById[run_id]};
+          }
+          if (options.overrideRun && Number(options.overrideRun.id) === Number(run_id)) {
+            return {data: options.overrideRun};
+          }
+          return {data: {...defaultPrCiRun, id: run_id, status: 'completed'}};
+        },
+        reRunWorkflow: async (args) => {
+          if (options.failRerun) {
+            throw (options.rerunError || Object.assign(new Error('rerun window expired'), {status: 403}));
+          }
+          reruns.push(args);
+          return {};
+        },
+        cancelWorkflowRun: async (args) => {
+          if (options.failCancel) {
+            throw (options.cancelError || Object.assign(new Error('cannot cancel completed run'), {status: 409}));
+          }
+          cancels.push(args);
+          return {};
+        },
+      },
+    },
+  };
+
+  const core = {
+    setOutput: (k, v) => { outputs[k] = v; },
+    info: (m) => { infos.push(m); },
+    setFailed: (m) => { failures.push(m); },
+  };
+  const env = {
+    DISPATCH_WAIT_MS: '0',
+    DISPATCH_MAX_POLLS: '3',
+    DISPATCH_RETRY_MS: '0',
+    ...options.env,
+  };
+
+  await runDispatchFn(github, context, core, Buffer, {env});
+  return {outputs, infos, failures, reruns, cancels, createdChecks};
+}
+
 function evalConcurrency(eventName, payload = {}, extras = {}) {
   const groupExpr = workflow.match(/^  group: \$\{\{ (.+) \}\}$/m)[1];
   const cancelExpr = workflow.match(/^  cancel-in-progress: \$\{\{ (.+) \}\}$/m)[1];
   const github = {
+    repository: extras.repository || 'antgroup/vsag',
     event_name: eventName,
     ref: extras.ref || 'refs/pull/42/merge',
+    sha: extras.sha || HEAD_A,
     run_id: extras.run_id || '9001',
+    run_attempt: String(extras.run_attempt ?? '1'),
     event: payload,
   };
   const format = (tpl, ...args) => tpl.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)]));
-  const fromJSON = JSON.parse;
-  const contains = (a, b) => a.includes(b);
-  const fn = (expr) => new Function('github', 'format', 'fromJSON', 'contains', `return (${expr});`)(
-    github, format, fromJSON, contains
-  );
-  return {group: fn(groupExpr), cancelInProgress: Boolean(fn(cancelExpr))};
+  const group = new Function('github', 'format', `return (${groupExpr});`)(github, format);
+  const cancelInProgress = Boolean(new Function('github', `return (${cancelExpr});`)(github));
+  return {group, cancelInProgress};
 }
 
-function evalAdmitConcurrency(eventName, payload = {}, extras = {}) {
-  const admitBlock = workflow.split('  admit:\n')[1].split('\n  route:\n')[0];
-  const groupExpr = admitBlock.match(/^      group: \$\{\{ (.+) \}\}$/m)[1];
-  const cancelLine = admitBlock.match(/^      cancel-in-progress: (.+)$/m)[1];
-  const queueLine = admitBlock.match(/^      queue: (.+)$/m)[1];
+function evalIntakeJobIf(jobKey, eventName, payload = {}, extras = {}) {
+  const jobBlock = intakeWorkflow.split(`  ${jobKey}:\n`)[1].split(/\n  [a-z_-]+:\n/)[0];
+  const ifBlock = jobBlock.match(/^    if: >-\n((?:      .*\n)+)/m)[1]
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
+    .join(' ');
   const github = {
+    repository: extras.repository || 'antgroup/vsag',
     event_name: eventName,
-    ref: extras.ref || 'refs/pull/42/merge',
-    run_id: extras.run_id || '9001',
     event: payload,
   };
-  const format = (tpl, ...args) => tpl.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)]));
-  const fromJSON = JSON.parse;
-  const contains = (a, b) => a.includes(b);
-  const fn = (expr) => new Function('github', 'format', 'fromJSON', 'contains', `return (${expr});`)(
-    github, format, fromJSON, contains
-  );
-  return {group: fn(groupExpr), queue: queueLine.trim(), cancelInProgress: cancelLine.trim() === 'true'};
+  return Boolean(new Function('github', `return (${ifBlock});`)(github));
 }
 
-test('repository .github/ci-approval.json matches schema, rollout settings, and pr-ci.yml concurrency IDs', () => {
+test('repository .github/ci-approval.json matches schema, rollout settings, and review-intake reviewer IDs', () => {
   const cfg = JSON.parse(fs.readFileSync(path.join(root, '.github/ci-approval.json'), 'utf8'));
   assert.deepEqual(Object.keys(cfg).sort(), ['enabled', 'pilot_prs', 'required_reviewers']);
   assert.equal(typeof cfg.enabled, 'boolean');
@@ -291,85 +470,176 @@ test('repository .github/ci-approval.json matches schema, rollout settings, and 
   );
   assert.ok(Array.isArray(cfg.required_reviewers) && cfg.required_reviewers.length >= 1);
   const configIds = cfg.required_reviewers.map(r => r.id).sort((a, b) => a - b);
-  const admitBlock = workflow.split('  admit:\n')[1].split('\n  route:\n')[0];
-  const admitGroupExpr = admitBlock.match(/^      group: \$\{\{ (.+) \}\}$/m)[1];
-  const extractIds = (expr) => [...expr.matchAll(/github\.event\.review\.user\.id [=!]= (\d+)/g)]
+  const intakeIds = [...intakeWorkflow.matchAll(/github\.event\.review\.user\.id == (\d+)/g)]
     .map(m => Number(m[1]))
     .sort((a, b) => a - b);
-  const admitIdsMatch = admitCode.match(/const CONCURRENCY_REVIEWER_IDS = new Set\(\[([0-9,\s]+)\]\);/);
-  assert.ok(admitIdsMatch, 'CONCURRENCY_REVIEWER_IDS must be defined in admit');
-  const admitIds = admitIdsMatch[1].split(',').map(s => Number(s.trim())).sort((a, b) => a - b);
-  assert.deepEqual(extractIds(admitGroupExpr), configIds, 'admit.concurrency.group reviewer IDs must match .github/ci-approval.json');
-  assert.deepEqual(admitIds, configIds, 'admit CONCURRENCY_REVIEWER_IDS must match .github/ci-approval.json');
+  assert.deepEqual(intakeIds, configIds, 'pr-ci-review-intake.yml reviewer IDs must match .github/ci-approval.json');
+
+  // Enforce mechanical name coupling between pr-ci-review-intake.yml / pr-ci.yml and pr-ci-review-dispatch.yml.
+  const intakeWorkflowName = intakeWorkflow.match(/^name:\s*(.+)$/m)[1].trim();
+  const prWorkflowName = workflow.match(/^name:\s*(.+)$/m)[1].trim();
+  const intakeJobName = intakeWorkflow.split('  intake:\n')[1].match(/^    name:\s*(.+)$/m)[1].trim();
+  const supersededJobName = intakeWorkflow.split('  cancel-superseded:\n')[1].match(/^    name:\s*(.+)$/m)[1].trim();
+  assert.ok(
+    dispatchWorkflow.includes(`workflows: ["${intakeWorkflowName}", "${prWorkflowName}"]`),
+    'pr-ci-review-dispatch.yml workflow_run.workflows must match pr-ci-review-intake.yml and pr-ci.yml names',
+  );
+  assert.ok(
+    dispatchCode.includes(`triggerRun.name === '${prWorkflowName}'`),
+    'pr-ci-review-dispatch.yml must match pr-ci.yml name verbatim for admission completion reconciliation',
+  );
+  assert.ok(
+    dispatchCode.includes(`j?.name === '${intakeJobName}'`),
+    'pr-ci-review-dispatch.yml must match pr-ci-review-intake.yml jobs.intake.name verbatim',
+  );
+  assert.ok(
+    dispatchCode.includes(`j?.name === '${supersededJobName}'`),
+    'pr-ci-review-dispatch.yml must match pr-ci-review-intake.yml jobs.cancel-superseded.name verbatim',
+  );
 });
 
-test('admit job never checks out PR code or uses pull_request_target', () => {
+test('admit, review intake, and review dispatch never check out PR code or use pull_request_target', () => {
   const admitJob = workflow.split('  admit:\n')[1].split('\n  route:\n')[0];
   assert.ok(!admitJob.includes('actions/checkout'));
   assert.ok(!admitCode.includes('require('));
   assert.ok(!admitCode.includes('eval('));
   assert.ok(!workflow.includes('pull_request_target'));
+
+  assert.ok(!intakeWorkflow.includes('actions/checkout'));
+  assert.ok(!intakeWorkflow.includes('pull_request_target'));
+  assert.match(intakeWorkflow, /^permissions: \{\}$/m);
+
+  assert.ok(!dispatchWorkflow.includes('actions/checkout'));
+  assert.ok(!dispatchWorkflow.includes('pull_request_target'));
+  assert.ok(!dispatchCode.includes('require('));
+  assert.ok(!dispatchCode.includes('eval('));
+  assert.match(dispatchWorkflow, /queue: max/);
+  assert.match(dispatchWorkflow, /cancel-in-progress: false/);
+  assert.match(dispatchWorkflow, /^  checks: write$/m);
+  assert.ok(!/checks\.create\([\s\S]*?conclusion:\s*['"]success['"]/.test(dispatchCode),
+    'pr-ci-review-dispatch.yml must never create a passing PR CI Gate check run');
 });
 
-test('policy disabled or non-pilot PR preserves legacy PR CI behavior without cancelling running CI on reviews/draft toggles', async () => {
+test('pr-ci.yml triggers only on code-revision pull_request events and uses native per-PR concurrency', () => {
+  const header = workflow.split('\npermissions:', 1)[0];
+  assert.ok(!header.includes('pull_request_review'), 'pr-ci.yml must not subscribe to pull_request_review');
+  assert.ok(!header.includes('ready_for_review'), 'pr-ci.yml must not subscribe to ready_for_review');
+  assert.ok(!header.includes('converted_to_draft'), 'pr-ci.yml must not subscribe to converted_to_draft');
+  assert.deepEqual(
+    evalConcurrency('pull_request', {action: 'synchronize', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_B}}}, {run_attempt: '1'}),
+    {group: 'pr-ci-42', cancelInProgress: true},
+  );
+  assert.deepEqual(
+    evalConcurrency('pull_request', {action: 'opened', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}}}, {run_attempt: '1'}),
+    {group: 'pr-ci-42', cancelInProgress: true},
+  );
+  // Reruns (attempt >= 2) on canonical antgroup/vsag:main are scoped per (PR, head_sha)
+  // so a stale-head rerun on HEAD_A can never enter pr-ci-42 and cancel a newer push on HEAD_B.
+  assert.deepEqual(
+    evalConcurrency('pull_request', {action: 'synchronize', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}}}, {run_attempt: '2'}),
+    {group: `pr-ci-42-${HEAD_A}`, cancelInProgress: true},
+  );
+  // Version branches and non-canonical repos retain legacy pr-ci-<PR> cancellation across all attempts.
+  assert.deepEqual(
+    evalConcurrency('pull_request', {action: 'synchronize', pull_request: {number: 42, base: {ref: '0.18'}, head: {sha: HEAD_A}}}, {run_attempt: '2'}),
+    {group: 'pr-ci-42', cancelInProgress: true},
+  );
+  assert.deepEqual(
+    evalConcurrency('pull_request', {action: 'synchronize', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}}}, {repository: 'wxyucs/vsag', run_attempt: '2'}),
+    {group: 'pr-ci-42', cancelInProgress: true},
+  );
+  assert.deepEqual(
+    evalConcurrency('workflow_dispatch', {}, {ref: 'refs/heads/main', run_attempt: '1'}),
+    {group: 'pr-ci-refs/heads/main-workflow_dispatch', cancelInProgress: true},
+  );
+  // Non-PR, non-workflow_dispatch workflow_call callers stay isolated without cross-cancellation.
+  assert.deepEqual(
+    evalConcurrency('workflow_call', {}, {run_id: '7788', run_attempt: '1'}),
+    {group: 'pr-ci-call-7788', cancelInProgress: false},
+  );
+
+  const communityJob = workflow.split('  community:\n')[1].split('\n  team:\n')[0];
+  const teamJob = workflow.split('  team:\n')[1].split('\n  select-checks:\n')[0];
+  const selectChecksJob = workflow.split('  select-checks:\n')[1].split('\n  gate:\n')[0];
+  const communityWorkflow = fs.readFileSync(path.join(root, '.github/workflows/pr-ci-community.yml'), 'utf8');
+  assert.match(communityJob, /pr-ci-exec-community-\{0\}-\{1\}.*head_sha/);
+  assert.match(communityJob, /team-linux: \$\{\{ needs\.route\.outputs\.team == 'true' && \(needs\.admit\.outputs\.policy_enforced != 'true' \|\| needs\.route\.outputs\.slot_app_id != ''\) \}\}/);
+  assert.match(teamJob, /vsag-team-pr-\{0\}-\{1\}.*head_sha/);
+  assert.match(teamJob, /needs\.admit\.outputs\.policy_enforced != 'true' \|\| needs\.route\.outputs\.slot_app_id != ''/);
+  assert.match(selectChecksJob, /Recheck live approval before Community CI/);
+  assert.match(communityWorkflow, /Recheck live approval before hosted builds/);
+});
+
+test('pr-ci-review-intake.yml filters out human reviews, bot comments, and non-main PRs before dispatch', () => {
+  const mainPr = {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}};
+  const vBranchPr = {number: 42, base: {ref: '0.18'}, head: {sha: HEAD_A}};
+
+  assert.equal(evalIntakeJobIf('intake', 'pull_request_review', {
+    action: 'submitted', pull_request: mainPr, review: {user: {id: BOT_1.id}, state: 'approved'},
+  }), true);
+  assert.equal(evalIntakeJobIf('intake', 'pull_request_review', {
+    action: 'submitted', pull_request: mainPr, review: {user: {id: BOT_2.id}, state: 'changes_requested'},
+  }), true);
+  assert.equal(evalIntakeJobIf('intake', 'pull_request_review', {
+    action: 'dismissed', pull_request: mainPr, review: {user: {id: BOT_1.id}, state: 'dismissed'},
+  }), true);
+  assert.equal(evalIntakeJobIf('intake', 'pull_request', {action: 'ready_for_review', pull_request: mainPr}), true);
+  assert.equal(evalIntakeJobIf('intake', 'pull_request', {action: 'converted_to_draft', pull_request: mainPr}), true);
+  assert.equal(evalIntakeJobIf('intake', 'pull_request', {action: 'synchronize', pull_request: mainPr}), false);
+
+  // synchronize pushes run ONLY cancel-superseded (never intake) on canonical main PRs.
+  assert.equal(evalIntakeJobIf('cancel-superseded', 'pull_request', {action: 'synchronize', pull_request: mainPr}), true);
+  assert.equal(evalIntakeJobIf('cancel-superseded', 'pull_request', {action: 'ready_for_review', pull_request: mainPr}), false);
+  assert.equal(evalIntakeJobIf('cancel-superseded', 'pull_request_review', {
+    action: 'submitted', pull_request: mainPr, review: {user: {id: BOT_1.id}, state: 'approved'},
+  }), false);
+  assert.equal(evalIntakeJobIf('cancel-superseded', 'pull_request', {action: 'synchronize', pull_request: vBranchPr}), false);
+
+  // Human Code Owner approval (required to merge) must NOT run either job!
+  assert.equal(evalIntakeJobIf('intake', 'pull_request_review', {
+    action: 'submitted', pull_request: mainPr, review: {user: {id: 12345}, state: 'approved'},
+  }), false);
+  assert.equal(evalIntakeJobIf('cancel-superseded', 'pull_request_review', {
+    action: 'submitted', pull_request: mainPr, review: {user: {id: 12345}, state: 'approved'},
+  }), false);
+  // Bot comment-only review must NOT run intake.
+  assert.equal(evalIntakeJobIf('intake', 'pull_request_review', {
+    action: 'submitted', pull_request: mainPr, review: {user: {id: BOT_1.id}, state: 'commented'},
+  }), false);
+  // Non-main PR or non-canonical fork must NOT run intake.
+  assert.equal(evalIntakeJobIf('intake', 'pull_request_review', {
+    action: 'submitted', pull_request: vBranchPr, review: {user: {id: BOT_1.id}, state: 'approved'},
+  }), false);
+  assert.equal(evalIntakeJobIf('intake', 'pull_request_review', {
+    action: 'submitted', pull_request: mainPr, review: {user: {id: BOT_1.id}, state: 'approved'},
+  }, {repository: 'wxyucs/vsag'}), false);
+});
+
+test('policy disabled or non-pilot PR preserves legacy PR CI behavior', async () => {
   const disabledPR = await runAdmit({
-    context: {eventName: 'pull_request'},
     payload: {action: 'synchronize', before: HEAD_B},
     policy: {...DEFAULT_POLICY, enabled: false},
   });
   assert.equal(disabledPR.outputs.admitted, 'true');
   assert.equal(disabledPR.outputs.policy_enforced, 'false');
-  assert.equal(disabledPR.outputs.cancel_community_shas, JSON.stringify([HEAD_B]));
-  assert.equal(disabledPR.outputs.cancel_team_shas, JSON.stringify([HEAD_B]));
   assert.equal(disabledPR.outputs.gate_check, 'PR CI Gate');
 
-  const disabledOpened = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'opened'},
-    policy: {...DEFAULT_POLICY, enabled: false},
-  });
-  assert.equal(disabledOpened.outputs.admitted, 'true');
-  assert.equal(disabledOpened.outputs.cancel_community_shas, '[]');
-  assert.equal(disabledOpened.outputs.cancel_team_shas, '[]');
-
-  // Reviews and draft transitions stay isolated from pr-ci-<PR> and never cancel active CI under inactive policy.
-  for (const [label, opts] of [
-    ['bot approval', {}],
-    ['ready_for_review', {context: {eventName: 'pull_request'}, payload: {action: 'ready_for_review'}}],
-    ['converted_to_draft', {context: {eventName: 'pull_request'}, payload: {action: 'converted_to_draft'}}],
-    ['bot dismissal', {payload: {action: 'dismissed', review: {user: BOT_1, state: 'dismissed'}}}],
-    ['non-pilot ready_for_review', {
-      context: {eventName: 'pull_request'}, payload: {action: 'ready_for_review'},
-      policy: {...DEFAULT_POLICY, pilot_prs: [999]},
-    }],
-  ]) {
-    const res = await runAdmit({
-      policy: {...DEFAULT_POLICY, enabled: false},
-      ...opts,
-    });
-    assert.equal(res.outputs.admitted, 'false', label);
-    assert.equal(res.outputs.cancel_community_shas, '[]', label);
-    assert.equal(res.outputs.cancel_team_shas, '[]', label);
-    assert.equal(res.outputs.gate_check, 'PR CI Admission', label);
-  }
-
   const nonPilot = await runAdmit({
-    context: {eventName: 'pull_request'},
     payload: {action: 'opened'},
     policy: {...DEFAULT_POLICY, pilot_prs: [999]},
   });
   assert.equal(nonPilot.outputs.admitted, 'true');
+  assert.equal(nonPilot.outputs.policy_enforced, 'false');
   assert.equal(nonPilot.outputs.gate_check, 'PR CI Gate');
 });
 
-test('version branches, other branches, and manual dispatches retain existing behavior', async () => {
+test('version branches, other branches, manual dispatches, and unsupported events in admit', async () => {
   const manual = await runAdmit({context: {eventName: 'workflow_dispatch'}, payload: {}});
   assert.equal(manual.outputs.admitted, 'true');
   assert.equal(manual.outputs.core, 'true');
   assert.equal(manual.outputs.gate_check, 'PR CI Gate');
 
   const vBranch = await runAdmit({
-    context: {eventName: 'pull_request'},
     payload: {action: 'synchronize'},
     eventPR: {number: 42, head: {sha: HEAD_A}, base: {ref: '0.18', sha: BASE_A}},
   });
@@ -377,20 +647,25 @@ test('version branches, other branches, and manual dispatches retain existing be
   assert.equal(vBranch.outputs.core, 'true');
   assert.equal(vBranch.outputs.gate_check, 'PR CI Gate');
 
-  const vBranchReview = await runAdmit({
-    eventPR: {number: 42, head: {sha: HEAD_A}, base: {ref: '0.18', sha: BASE_A}},
-  });
-  assert.equal(vBranchReview.outputs.admitted, 'false');
-  assert.equal(vBranchReview.outputs.gate_check, 'PR CI Admission');
-
   const otherBranch = await runAdmit({
-    context: {eventName: 'pull_request'},
     payload: {action: 'opened'},
     eventPR: {number: 42, head: {sha: HEAD_A}, base: {ref: 'feature/x', sha: BASE_A}},
   });
   assert.equal(otherBranch.outputs.admitted, 'true');
   assert.equal(otherBranch.outputs.core, 'false');
   assert.equal(otherBranch.outputs.gate_check, 'Docs Gate');
+
+  // Review and draft events are no longer handled directly by pr-ci.yml admit.
+  for (const [label, opts] of [
+    ['pull_request_review', {context: {eventName: 'pull_request_review'}, payload: {action: 'submitted'}}],
+    ['ready_for_review', {payload: {action: 'ready_for_review'}}],
+    ['converted_to_draft', {payload: {action: 'converted_to_draft'}}],
+  ]) {
+    const res = await runAdmit(opts);
+    assert.equal(res.outputs.admitted, 'false', label);
+    assert.equal(res.outputs.status, 'unsupported_event', label);
+    assert.equal(res.outputs.gate_check, 'PR CI Admission', label);
+  }
 });
 
 test('zero, single, arbitrary-user, or duplicate-bot approvals do not admit or pass PR CI Gate', async () => {
@@ -412,11 +687,7 @@ test('zero, single, arbitrary-user, or duplicate-bot approvals do not admit or p
     ]],
   ];
   for (const [label, reviews] of cases) {
-    const res = await runAdmit({
-      context: {eventName: 'pull_request'},
-      payload: {action: 'synchronize'},
-      reviews,
-    });
+    const res = await runAdmit({reviews});
     assert.equal(res.outputs.admitted, 'false', label);
     assert.equal(res.outputs.gate_check, 'PR CI Admission', label);
     assert.equal(res.outputs.revoke_gate, 'false', label);
@@ -425,23 +696,22 @@ test('zero, single, arbitrary-user, or duplicate-bot approvals do not admit or p
   }
 });
 
-test('both designated bots approving current SHA admits exactly once; commented replies do not revoke', async () => {
-  const reviews = [
-    {id: 10, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
-    {id: 11, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
-    {id: 12, user: BOT_1, state: 'COMMENTED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:02:00Z'},
-    {id: 13, user: BOT_2, state: 'PENDING', commit_id: HEAD_A, submitted_at: null},
-  ];
-  const res = await runAdmit({reviews});
-  assert.equal(res.outputs.admitted, 'true');
-  assert.equal(res.outputs.core, 'true');
-  assert.equal(res.outputs.policy_enforced, 'true');
-  assert.equal(res.outputs.head_sha, HEAD_A);
-  assert.equal(res.outputs.gate_check, 'PR CI Gate');
-  assert.equal(res.outputs.status, 'admitted');
-});
+test('both designated bots approving current SHA admits; old-SHA, dismissed, or changes_requested block until recovered', async () => {
+  const dual = await runAdmit({
+    reviews: [
+      {id: 10, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 11, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+      {id: 12, user: BOT_1, state: 'COMMENTED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:02:00Z'},
+      {id: 13, user: BOT_2, state: 'PENDING', commit_id: HEAD_A, submitted_at: null},
+    ],
+  });
+  assert.equal(dual.outputs.admitted, 'true');
+  assert.equal(dual.outputs.core, 'true');
+  assert.equal(dual.outputs.policy_enforced, 'true');
+  assert.equal(dual.outputs.head_sha, HEAD_A);
+  assert.equal(dual.outputs.gate_check, 'PR CI Gate');
+  assert.equal(dual.outputs.status, 'admitted');
 
-test('old-SHA, dismissed, and superseded approvals do not qualify; later approval recovers', async () => {
   const oldSha = await runAdmit({
     reviews: [
       {id: 1, user: BOT_1, state: 'APPROVED', commit_id: HEAD_B, submitted_at: '2026-12-07T01:00:00Z'},
@@ -477,251 +747,9 @@ test('old-SHA, dismissed, and superseded approvals do not qualify; later approva
   assert.equal(recovered.outputs.admitted, 'true');
 });
 
-test('deduplicates active, succeeded, and stale-failed runs while allowing manual Re-run all jobs and fresh re-approval', async () => {
-  const dualReviews = [
-    {id: 1, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
-    {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
-  ];
-
-  const dupSuccess = await runAdmit({
-    reviews: dualReviews,
-    gateChecks: [{id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success'}],
-  });
-  assert.equal(dupSuccess.outputs.admitted, 'false');
-  assert.equal(dupSuccess.outputs.status, 'duplicate_run');
-  assert.equal(dupSuccess.outputs.gate_check, 'PR CI Admission');
-
-  const dupActive = await runAdmit({
-    reviews: dualReviews,
-    workflowRuns: [{id: 999, head_sha: HEAD_A, status: 'in_progress'}],
-    runJobs: {
-      999: [
-        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
-        {name: 'Select CI route', status: 'in_progress', conclusion: null},
-      ],
-    },
-  });
-  assert.equal(dupActive.outputs.admitted, 'false');
-  assert.equal(dupActive.outputs.status, 'duplicate_run');
-
-  // Admission-only runs must NOT block full CI admission.
-  const concurrentNoopRun = await runAdmit({
-    reviews: dualReviews,
-    workflowRuns: [{id: 998, head_sha: HEAD_A, status: 'in_progress'}],
-    runJobs: {
-      998: [
-        {name: 'Check PR CI admission', status: 'in_progress', conclusion: null},
-        {name: 'Select CI route', status: 'completed', conclusion: 'skipped'},
-      ],
-    },
-  });
-  assert.equal(concurrentNoopRun.outputs.admitted, 'true');
-  assert.equal(concurrentNoopRun.outputs.gate_check, 'PR CI Gate');
-
-  // Re-approval arriving while a revocation run's failing PR CI Gate is still in progress must
-  // wait for the revocation transition to complete and then admit replacement CI (ignoring the
-  // revocation-only failed Gate and pre-revocation passing Gate).
-  let revocationPoll = 0;
-  const reapprovalDuringRevocation = await runAdmit({
-    payload: {
-      action: 'submitted',
-      review: {user: BOT_1, state: 'approved', submitted_at: '2026-12-07T02:01:00Z'},
-    },
-    reviews: [
-      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
-      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
-      {id: 3, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T02:01:00Z'},
-    ],
-    timelineEvents: [
-      {event: 'review_dismissed', created_at: '2026-12-07T02:00:00Z', dismissed_review: {review_id: 1, state: 'approved'}},
-    ],
-    workflowRuns: () => {
-      revocationPoll += 1;
-      return [{id: 700, head_sha: HEAD_A, status: revocationPoll === 1 ? 'in_progress' : 'completed'}];
-    },
-    runJobs: (runId) => {
-      if (runId !== 700) return [];
-      return revocationPoll === 1
-        ? [
-            {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
-            {name: 'Select checks', status: 'completed', conclusion: 'skipped'},
-            {name: 'PR CI Gate', status: 'in_progress', conclusion: null},
-          ]
-        : [
-            {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
-            {name: 'Select checks', status: 'completed', conclusion: 'skipped'},
-            {name: 'PR CI Gate', status: 'completed', conclusion: 'failure'},
-          ];
-    },
-    gateChecks: () => [
-      {
-        id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
-        completed_at: '2026-12-07T01:30:00Z',
-        details_url: 'https://github.com/antgroup/vsag/actions/runs/600/job/20',
-      },
-      {
-        id: 21, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'failure',
-        started_at: '2026-12-07T02:01:05Z',
-        details_url: 'https://github.com/antgroup/vsag/actions/runs/700/job/21',
-      },
-    ],
-    env: {ADMIT_REVOCATION_WAIT_MS: '0', ADMIT_REVOCATION_MAX_POLLS: '3'},
-  });
-  assert.equal(reapprovalDuringRevocation.outputs.admitted, 'true');
-  assert.equal(reapprovalDuringRevocation.outputs.gate_check, 'PR CI Gate');
-  assert.ok(revocationPoll >= 2, 'must wait for revocation run completion');
-
-  // If a revocation transition never completes before the bounded timeout, fail closed instead of duplicate_run.
-  const stalledRevocation = await runAdmit({
-    reviews: dualReviews,
-    workflowRuns: [{id: 701, head_sha: HEAD_A, status: 'in_progress'}],
-    runJobs: {
-      701: [
-        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
-        {name: 'Select checks', status: 'completed', conclusion: 'skipped'},
-        {name: 'PR CI Gate', status: 'in_progress', conclusion: null},
-      ],
-    },
-    env: {ADMIT_REVOCATION_WAIT_MS: '0', ADMIT_REVOCATION_MAX_POLLS: '1'},
-  });
-  assert.equal(stalledRevocation.outputs.admitted, 'false');
-  assert.equal(stalledRevocation.outputs.status, 'error');
-  assert.equal(stalledRevocation.failures.length, 1);
-
-  // Pre-revocation passing Gate (completed before dismissal) must not suppress post-revocation re-approval.
-  const reapprovalWithStalePassingGate = await runAdmit({
-    payload: {
-      action: 'submitted',
-      review: {user: BOT_1, state: 'approved', submitted_at: '2026-12-07T02:01:00Z'},
-    },
-    reviews: [
-      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
-      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
-      {id: 3, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T02:01:00Z'},
-    ],
-    timelineEvents: [
-      {event: 'review_dismissed', created_at: '2026-12-07T02:00:00Z', dismissed_review: {review_id: 1, state: 'approved'}},
-    ],
-    gateChecks: [{
-      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
-      completed_at: '2026-12-07T01:30:00Z',
-    }],
-  });
-  assert.equal(reapprovalWithStalePassingGate.outputs.admitted, 'true');
-
-  // Cancelled or pre-revocation admitted run still finishing CI Routing Tests / cleanup must NOT
-  // block a fresh post-revocation re-approval as duplicate_run, and should target current HEAD_A for cleanup.
-  const reapprovalWhileCancelledRunFinishing = await runAdmit({
-    payload: {
-      action: 'submitted',
-      review: {user: BOT_1, state: 'approved', submitted_at: '2026-12-07T02:01:00Z'},
-    },
-    reviews: [
-      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
-      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
-      {id: 3, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T02:01:00Z'},
-    ],
-    timelineEvents: [
-      {event: 'review_dismissed', created_at: '2026-12-07T02:00:00Z', dismissed_review: {review_id: 1, state: 'approved'}},
-    ],
-    workflowRuns: [{
-      id: 650, head_sha: HEAD_A, status: 'in_progress', created_at: '2026-12-07T01:05:00Z',
-    }],
-    runJobs: {
-      650: [
-        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
-        {name: 'Select checks', status: 'completed', conclusion: 'success'},
-        {name: 'CI Routing Tests', status: 'in_progress', conclusion: null},
-        {name: 'Community / Docs', status: 'completed', conclusion: 'cancelled'},
-      ],
-    },
-    gateChecks: [{
-      id: 30, name: 'PR CI Gate', head_sha: HEAD_A, status: 'in_progress', conclusion: null,
-      details_url: 'https://github.com/antgroup/vsag/actions/runs/650/job/30',
-    }],
-  });
-  assert.equal(reapprovalWhileCancelledRunFinishing.outputs.admitted, 'true');
-  assert.equal(reapprovalWhileCancelledRunFinishing.outputs.cancel_community_shas, '[]');
-  assert.equal(reapprovalWhileCancelledRunFinishing.outputs.cancel_team_shas, JSON.stringify([HEAD_A]));
-  assert.equal(reapprovalWhileCancelledRunFinishing.outputs.gate_check, 'PR CI Gate');
-
-  // An older PR run legitimately rerun AFTER a revocation preserves its original created_at,
-  // so dedup must date it by the current attempt (admit completed_at / run_started_at) and
-  // deduplicate cleanly without cancelling the healthy active execution.
-  const healthyRerunAfterRevocation = await runAdmit({
-    payload: {
-      action: 'submitted',
-      review: {user: BOT_2, state: 'approved', submitted_at: '2026-12-07T03:02:00Z'},
-    },
-    reviews: [
-      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
-      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T03:02:00Z'},
-      {id: 3, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T03:00:00Z'},
-    ],
-    timelineEvents: [
-      {event: 'review_dismissed', created_at: '2026-12-07T02:00:00Z', dismissed_review: {review_id: 1, state: 'approved'}},
-    ],
-    workflowRuns: [{
-      id: 651, head_sha: HEAD_A, status: 'in_progress',
-      created_at: '2026-12-07T01:00:00Z',
-      run_started_at: '2026-12-07T03:01:00Z',
-    }],
-    runJobs: {
-      651: [
-        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success', completed_at: '2026-12-07T03:01:05Z'},
-        {name: 'Select checks', status: 'in_progress', conclusion: null},
-      ],
-    },
-  });
-  assert.equal(healthyRerunAfterRevocation.outputs.admitted, 'false');
-  assert.equal(healthyRerunAfterRevocation.outputs.status, 'duplicate_run');
-  assert.equal(healthyRerunAfterRevocation.outputs.cancel_community_shas, '[]');
-  assert.equal(healthyRerunAfterRevocation.outputs.cancel_team_shas, '[]');
-
-  const delayedAfterFail = await runAdmit({
-    reviews: dualReviews,
-    payload: {
-      action: 'submitted',
-      review: {user: BOT_2, state: 'approved', submitted_at: '2026-12-07T01:01:00Z'},
-    },
-    gateChecks: [{
-      id: 21, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'failure',
-      started_at: '2026-12-07T01:05:00Z',
-    }],
-  });
-  assert.equal(delayedAfterFail.outputs.admitted, 'false');
-  assert.equal(delayedAfterFail.outputs.status, 'duplicate_run');
-
-  const freshApprovalAfterFail = await runAdmit({
-    reviews: dualReviews,
-    payload: {
-      action: 'submitted',
-      review: {user: BOT_2, state: 'approved', submitted_at: '2026-12-07T01:10:00Z'},
-    },
-    gateChecks: [{
-      id: 21, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'failure',
-      started_at: '2026-12-07T01:05:00Z',
-    }],
-  });
-  assert.equal(freshApprovalAfterFail.outputs.admitted, 'true');
-
-  const manualRerun = await runAdmit({
-    reviews: dualReviews,
-    runAttempt: 2,
-    gateChecks: [{
-      id: 21, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'failure',
-      started_at: '2026-12-07T01:05:00Z',
-    }],
-  });
-  assert.equal(manualRerun.outputs.admitted, 'true');
-});
-
-test('revocation after passing PR CI Gate emits failing PR CI Gate; revocation without prior pass stays Admission', async () => {
+test('admit revokes prior passing PR CI Gate when approvals no longer hold (including draft and rerun API error)', async () => {
   const revokedWithPriorPass = await runAdmit({
-    payload: {
-      action: 'dismissed',
-      review: {user: BOT_1, state: 'dismissed'},
-    },
+    runAttempt: 2,
     reviews: [
       {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
       {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
@@ -730,59 +758,13 @@ test('revocation after passing PR CI Gate emits failing PR CI Gate; revocation w
   });
   assert.equal(revokedWithPriorPass.outputs.admitted, 'false');
   assert.equal(revokedWithPriorPass.outputs.revoke_gate, 'true');
-  assert.equal(revokedWithPriorPass.outputs.cancel_community_shas, JSON.stringify([HEAD_A]));
-  assert.equal(revokedWithPriorPass.outputs.cancel_team_shas, JSON.stringify([HEAD_A]));
   assert.equal(revokedWithPriorPass.outputs.gate_check, 'PR CI Gate');
-
-  const revokedWithoutPriorPass = await runAdmit({
-    payload: {
-      action: 'submitted',
-      review: {user: BOT_1, state: 'changes_requested'},
-    },
-    reviews: [
-      {id: 1, user: BOT_1, state: 'CHANGES_REQUESTED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:02:00Z'},
-      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
-    ],
-    gateChecks: [],
-  });
-  assert.equal(revokedWithoutPriorPass.outputs.admitted, 'false');
-  assert.equal(revokedWithoutPriorPass.outputs.revoke_gate, 'false');
-  assert.equal(revokedWithoutPriorPass.outputs.cancel_community_shas, JSON.stringify([HEAD_A]));
-  assert.equal(revokedWithoutPriorPass.outputs.cancel_team_shas, JSON.stringify([HEAD_A]));
-  assert.equal(revokedWithoutPriorPass.outputs.gate_check, 'PR CI Admission');
-
-  // Stale revocation for old head A while head B is current must NOT cancel head B execution.
-  const staleRevocation = await runAdmit({
-    pr: {head: {sha: HEAD_B}},
-    payload: {
-      action: 'dismissed',
-      review: {user: BOT_1, state: 'dismissed'},
-    },
-    reviews: [],
-  });
-  assert.equal(staleRevocation.outputs.admitted, 'false');
-  assert.equal(staleRevocation.outputs.status, 'stale_event');
-  assert.equal(staleRevocation.outputs.cancel_community_shas, '[]');
-  assert.equal(staleRevocation.outputs.cancel_team_shas, '[]');
-  assert.equal(staleRevocation.outputs.revoke_gate, 'false');
-
-  // Waiting synchronize push targets event.before (old head B) and never cancels the newer head.
-  const waitingSync = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize', before: HEAD_B},
-    reviews: [],
-  });
-  assert.equal(waitingSync.outputs.admitted, 'false');
-  assert.equal(waitingSync.outputs.cancel_community_shas, JSON.stringify([HEAD_B]));
-  assert.equal(waitingSync.outputs.cancel_team_shas, JSON.stringify([HEAD_B]));
+  assert.equal(revokedWithPriorPass.outputs.status, 'revoked');
 
   // Revocation while PR is a draft must still revoke an existing passing PR CI Gate.
   const revokedWhileDraft = await runAdmit({
+    runAttempt: 2,
     pr: {draft: true},
-    payload: {
-      action: 'dismissed',
-      review: {user: BOT_1, state: 'dismissed'},
-    },
     reviews: [
       {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
       {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
@@ -791,49 +773,43 @@ test('revocation after passing PR CI Gate emits failing PR CI Gate; revocation w
   });
   assert.equal(revokedWhileDraft.outputs.admitted, 'false');
   assert.equal(revokedWhileDraft.outputs.revoke_gate, 'true');
-  assert.equal(revokedWhileDraft.outputs.cancel_community_shas, JSON.stringify([HEAD_A]));
-  assert.equal(revokedWhileDraft.outputs.cancel_team_shas, JSON.stringify([HEAD_A]));
   assert.equal(revokedWhileDraft.outputs.gate_check, 'PR CI Gate');
 
-  // ready_for_review on a head with a stale passing Gate and missing approval must also revoke PR CI Gate.
-  const readyWithStaleGate = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'ready_for_review'},
-    reviews: [
-      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
-      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
-    ],
-    gateChecks: [{id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success'}],
-  });
-  assert.equal(readyWithStaleGate.outputs.admitted, 'false');
-  assert.equal(readyWithStaleGate.outputs.revoke_gate, 'true');
-  assert.equal(readyWithStaleGate.outputs.cancel_community_shas, JSON.stringify([HEAD_A]));
-  assert.equal(readyWithStaleGate.outputs.cancel_team_shas, JSON.stringify([HEAD_A]));
-  assert.equal(readyWithStaleGate.outputs.gate_check, 'PR CI Gate');
-
-  // Revocation verification API error must fail PR CI Gate (never leave a prior green Gate intact),
-  // and only target eventPR.head.sha for cancellation when head was already verified current.
-  for (const [failStage, expectCancelJson] of [['pr', '[]'], ['reviews', JSON.stringify([HEAD_A])], ['checks', JSON.stringify([HEAD_A])]]) {
-    const revokedError = await runAdmit({
-      payload: {
-        action: 'dismissed',
-        review: {user: BOT_1, state: 'dismissed'},
-      },
-      reviews: [
-        {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
-      ],
-      fail: failStage,
+  // Re-run hitting an API or policy error at ANY stage (including early main/policy/PR reads
+  // before headVerifiedCurrent, or checks API outage) when a prior passing Gate exists must
+  // fail PR CI Gate closed rather than emitting PR CI Admission and leaving the stale green Gate.
+  for (const [label, opts] of [
+    ['early main API error', {fail: 'main'}],
+    ['early policy read error', {fail: 'policy'}],
+    ['early malformed policy JSON', {policyRaw: '{'}],
+    ['early live PR read error', {fail: 'pr'}],
+    ['reviews API error', {fail: 'reviews'}],
+    ['checks API error on rerun', {fail: 'checks'}],
+  ]) {
+    const rerunErrorWithPriorPass = await runAdmit({
+      runAttempt: 2,
+      gateChecks: [{id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success'}],
+      ...opts,
     });
-    assert.equal(revokedError.outputs.admitted, 'false', failStage);
-    assert.equal(revokedError.outputs.revoke_gate, 'true', failStage);
-    assert.equal(revokedError.outputs.cancel_community_shas, expectCancelJson, failStage);
-    assert.equal(revokedError.outputs.cancel_team_shas, expectCancelJson, failStage);
-    assert.equal(revokedError.outputs.gate_check, 'PR CI Gate', failStage);
-    assert.equal(revokedError.failures.length, 1, failStage);
+    assert.equal(rerunErrorWithPriorPass.outputs.admitted, 'false', label);
+    assert.equal(rerunErrorWithPriorPass.outputs.revoke_gate, 'true', label);
+    assert.equal(rerunErrorWithPriorPass.outputs.gate_check, 'PR CI Gate', label);
+    assert.equal(rerunErrorWithPriorPass.failures.length, 1, label);
   }
+
+  // Re-run hitting an API error when no prior passing Gate exists fails PR CI Admission (leaving Gate Expected).
+  const rerunErrorWithoutPriorPass = await runAdmit({
+    runAttempt: 2,
+    fail: 'reviews',
+    gateChecks: [],
+  });
+  assert.equal(rerunErrorWithoutPriorPass.outputs.admitted, 'false');
+  assert.equal(rerunErrorWithoutPriorPass.outputs.revoke_gate, 'false');
+  assert.equal(rerunErrorWithoutPriorPass.outputs.gate_check, 'PR CI Admission');
+  assert.equal(rerunErrorWithoutPriorPass.failures.length, 1);
 });
 
-test('draft, closed, retargeted, stale-head, and advancing-main lifecycle cases are handled explicitly', async () => {
+test('draft, closed, retargeted, stale-head, and advancing-main lifecycle cases in admit', async () => {
   const dualReviews = [
     {id: 1, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
     {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
@@ -843,39 +819,6 @@ test('draft, closed, retargeted, stale-head, and advancing-main lifecycle cases 
   assert.equal(draft.outputs.admitted, 'false');
   assert.equal(draft.outputs.status, 'draft');
   assert.equal(draft.outputs.gate_check, 'PR CI Admission');
-
-  // Delayed or rerun converted_to_draft after the PR is already marked ready (live pr.draft=false)
-  // must exit as stale_event without cancelling active CI for the current head SHA.
-  const obsoleteDraftEvent = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'converted_to_draft'},
-    pr: {draft: false},
-    reviews: dualReviews,
-  });
-  assert.equal(obsoleteDraftEvent.outputs.admitted, 'false');
-  assert.equal(obsoleteDraftEvent.outputs.status, 'stale_event');
-  assert.equal(obsoleteDraftEvent.outputs.cancel_community_shas, '[]');
-  assert.equal(obsoleteDraftEvent.outputs.cancel_team_shas, '[]');
-  assert.equal(obsoleteDraftEvent.outputs.revoke_gate, 'false');
-
-  // Live converted_to_draft (pr.draft=true) cancels only the drafted current head SHA.
-  const liveDraftEvent = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'converted_to_draft'},
-    pr: {draft: true},
-    reviews: dualReviews,
-  });
-  assert.equal(liveDraftEvent.outputs.admitted, 'false');
-  assert.equal(liveDraftEvent.outputs.status, 'draft');
-  assert.equal(liveDraftEvent.outputs.cancel_community_shas, JSON.stringify([HEAD_A]));
-  assert.equal(liveDraftEvent.outputs.cancel_team_shas, JSON.stringify([HEAD_A]));
-
-  const ready = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'ready_for_review'},
-    reviews: dualReviews,
-  });
-  assert.equal(ready.outputs.admitted, 'true');
 
   const closed = await runAdmit({reviews: dualReviews, pr: {state: 'closed'}});
   assert.equal(closed.outputs.admitted, 'false');
@@ -892,10 +835,7 @@ test('draft, closed, retargeted, stale-head, and advancing-main lifecycle cases 
   assert.equal(staleHead.outputs.admitted, 'false');
   assert.equal(staleHead.outputs.status, 'stale_event');
 
-  // Advancing main (base.sha changed) while head.sha matches must NOT block Re-run all jobs.
   const mainAdvanced = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
     reviews: dualReviews,
     runAttempt: 2,
     pr: {base: {ref: 'main', sha: BASE_B, repo: {full_name: 'antgroup/vsag'}}},
@@ -906,8 +846,6 @@ test('draft, closed, retargeted, stale-head, and advancing-main lifecycle cases 
 test('verified administrator emergency override admits; tampered or superseded overrides are rejected', async () => {
   const fixture = makeOverrideFixture();
   const admitted = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
     runAttempt: 2,
     reviews: [],
     overrideChecks: [fixture.check],
@@ -920,10 +858,7 @@ test('verified administrator emergency override admits; tampered or superseded o
   assert.equal(admitted.outputs.override_reason, 'vsag-bot outage emergency fix');
   assert.equal(admitted.outputs.gate_check, 'PR CI Gate');
 
-  // Tampered workflow path (e.g. non-admin branch workflow spoofing Check Run) is rejected.
   const spoofedRun = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
     runAttempt: 2,
     reviews: [],
     overrideChecks: [fixture.check],
@@ -932,10 +867,7 @@ test('verified administrator emergency override admits; tampered or superseded o
   });
   assert.equal(spoofedRun.outputs.admitted, 'false');
 
-  // Rerun of pr-ci-emergency.yml (run_attempt > 1) or mutated grantedAt is rejected.
   const rerunOverride = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
     runAttempt: 2,
     reviews: [],
     overrideChecks: [fixture.check],
@@ -945,8 +877,6 @@ test('verified administrator emergency override admits; tampered or superseded o
   assert.equal(rerunOverride.outputs.admitted, 'false');
 
   const shiftedGrantedAt = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
     runAttempt: 2,
     reviews: [],
     overrideChecks: [fixture.check],
@@ -955,103 +885,14 @@ test('verified administrator emergency override admits; tampered or superseded o
   });
   assert.equal(shiftedGrantedAt.outputs.admitted, 'false');
 
-  // Rerunning a revocation event admits a newer verified override, but still rejects an older one.
   const dismissalTimeline = [
     {event: 'review_dismissed', created_at: '2026-12-07T02:30:00Z', dismissed_review: {review_id: 1, state: 'approved'}},
   ];
   const newerOverride = makeOverrideFixture({
     payload: {grantedAt: '2026-12-07T03:00:00.000Z'},
   });
-  const rerunRevocationWithNewerOverride = await runAdmit({
-    payload: {
-      action: 'dismissed',
-      review: {user: BOT_1, state: 'dismissed', submitted_at: '2026-12-07T01:00:00Z'},
-    },
-    runAttempt: 2,
-    runId: 1001,
-    reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
-    timelineEvents: dismissalTimeline,
-    overrideChecks: [newerOverride.check],
-    workflowRunsById: {
-      1001: {id: 1001, created_at: '2026-12-07T02:30:00Z'},
-      888: newerOverride.run,
-    },
-    overrideComment: newerOverride.comment,
-  });
-  assert.equal(rerunRevocationWithNewerOverride.outputs.admitted, 'true');
-  assert.equal(rerunRevocationWithNewerOverride.outputs.override, 'true');
 
-  const rerunRevocationWithOlderOverride = await runAdmit({
-    payload: {
-      action: 'dismissed',
-      review: {id: 1, user: BOT_1, state: 'dismissed', submitted_at: '2026-12-07T01:00:00Z'},
-    },
-    runAttempt: 2,
-    runId: 1001,
-    reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
-    timelineEvents: dismissalTimeline,
-    overrideChecks: [fixture.check],
-    workflowRunsById: {
-      1001: {id: 1001, created_at: '2026-12-07T02:30:00Z'},
-      888: fixture.run,
-    },
-    overrideComment: fixture.comment,
-  });
-  assert.equal(rerunRevocationWithOlderOverride.outputs.admitted, 'false');
-
-  // Delayed first-attempt revocation event arriving AFTER a newer valid T3 override and active/passed T3 CI
-  // must honor the T3 override and exit as duplicate_run without cancelling CI or failing PR CI Gate.
-  const delayedRevocationAfterNewerOverride = await runAdmit({
-    payload: {
-      action: 'dismissed',
-      review: {id: 1, user: BOT_1, state: 'dismissed', submitted_at: '2026-12-07T01:00:00Z'},
-    },
-    runAttempt: 1,
-    reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
-    timelineEvents: dismissalTimeline,
-    overrideChecks: [newerOverride.check],
-    overrideRun: newerOverride.run,
-    overrideComment: newerOverride.comment,
-    gateChecks: [{
-      id: 40, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
-      completed_at: '2026-12-07T03:15:00Z',
-    }],
-  });
-  assert.equal(delayedRevocationAfterNewerOverride.outputs.admitted, 'false');
-  assert.equal(delayedRevocationAfterNewerOverride.outputs.status, 'duplicate_run');
-  assert.equal(delayedRevocationAfterNewerOverride.outputs.revoke_gate, 'false');
-  assert.equal(delayedRevocationAfterNewerOverride.outputs.cancel_community_shas, '[]');
-  assert.equal(delayedRevocationAfterNewerOverride.outputs.cancel_team_shas, '[]');
-  assert.equal(delayedRevocationAfterNewerOverride.outputs.gate_check, 'PR CI Admission');
-
-  // First-attempt revocation event with an OLDER T1 override still rejects T1, cancels CI, and revokes Gate.
-  const firstAttemptRevocationWithOlderOverride = await runAdmit({
-    payload: {
-      action: 'dismissed',
-      review: {id: 1, user: BOT_1, state: 'dismissed', submitted_at: '2026-12-07T01:00:00Z'},
-    },
-    runAttempt: 1,
-    reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
-    timelineEvents: dismissalTimeline,
-    overrideChecks: [fixture.check],
-    overrideRun: fixture.run,
-    overrideComment: fixture.comment,
-    gateChecks: [{
-      id: 41, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
-      completed_at: '2026-12-07T02:15:00Z',
-    }],
-  });
-  assert.equal(firstAttemptRevocationWithOlderOverride.outputs.admitted, 'false');
-  assert.equal(firstAttemptRevocationWithOlderOverride.outputs.revoke_gate, 'true');
-  assert.equal(firstAttemptRevocationWithOlderOverride.outputs.cancel_community_shas, JSON.stringify([HEAD_A]));
-  assert.equal(firstAttemptRevocationWithOlderOverride.outputs.cancel_team_shas, JSON.stringify([HEAD_A]));
-  assert.equal(firstAttemptRevocationWithOlderOverride.outputs.gate_check, 'PR CI Gate');
-
-  // Rerunning the ORIGINAL pull_request run (isRevocationEvent=false) must STILL enforce the
-  // T2 dismissal cutoff from PR timeline and reject the T1 override, while accepting a T3 override.
-  const rerunPullRequestAfterDismissal = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
+  const rerunAfterDismissalOldOverride = await runAdmit({
     runAttempt: 2,
     reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
     timelineEvents: dismissalTimeline,
@@ -1059,11 +900,9 @@ test('verified administrator emergency override admits; tampered or superseded o
     overrideRun: fixture.run,
     overrideComment: fixture.comment,
   });
-  assert.equal(rerunPullRequestAfterDismissal.outputs.admitted, 'false');
+  assert.equal(rerunAfterDismissalOldOverride.outputs.admitted, 'false');
 
-  const rerunPullRequestWithNewerOverride = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
+  const rerunAfterDismissalNewOverride = await runAdmit({
     runAttempt: 2,
     reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
     timelineEvents: dismissalTimeline,
@@ -1071,12 +910,9 @@ test('verified administrator emergency override admits; tampered or superseded o
     overrideRun: newerOverride.run,
     overrideComment: newerOverride.comment,
   });
-  assert.equal(rerunPullRequestWithNewerOverride.outputs.admitted, 'true');
+  assert.equal(rerunAfterDismissalNewOverride.outputs.admitted, 'true');
 
-  // Missing timeline event for a dismissed current-head bot review fails closed when an override exists.
   const missingDismissalTimeline = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
     runAttempt: 2,
     reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
     timelineEvents: [],
@@ -1088,10 +924,7 @@ test('verified administrator emergency override admits; tampered or superseded o
   assert.equal(missingDismissalTimeline.outputs.status, 'error');
   assert.equal(missingDismissalTimeline.failures.length, 1);
 
-  // Bot CHANGES_REQUESTED submitted after override invalidates it.
   const blockedAfterOverride = await runAdmit({
-    context: {eventName: 'pull_request'},
-    payload: {action: 'synchronize'},
     runAttempt: 2,
     reviews: [{id: 99, user: BOT_1, state: 'CHANGES_REQUESTED', commit_id: HEAD_A, submitted_at: '2026-12-07T02:05:00Z'}],
     overrideChecks: [fixture.check],
@@ -1119,114 +952,1059 @@ test('API and schema failures fail closed without granting admission or PR CI Ga
   }
 });
 
-test('workflow concurrency isolates reviews and draft toggles from pull_request pushes; admit serializes same-head events FIFO', () => {
-  assert.deepEqual(
-    evalConcurrency('pull_request', {action: 'synchronize', pull_request: {number: 42, base: {ref: 'main'}}}),
-    {group: 'pr-ci-42', cancelInProgress: true}
-  );
-  assert.deepEqual(
-    evalConcurrency('pull_request', {action: 'ready_for_review', pull_request: {number: 42, base: {ref: 'main'}}}, {run_id: '7770'}),
-    {group: 'pr-ci-event-7770', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalConcurrency('pull_request', {action: 'converted_to_draft', pull_request: {number: 42, base: {ref: 'main'}}}, {run_id: '7771'}),
-    {group: 'pr-ci-event-7771', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalConcurrency('pull_request_review', {
-      action: 'submitted', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}},
-      review: {user: {id: BOT_1.id}, state: 'approved'},
-    }, {run_id: '7772'}),
-    {group: 'pr-ci-event-7772', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalConcurrency('pull_request_review', {
-      action: 'submitted', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}},
-      review: {user: {id: BOT_2.id}, state: 'changes_requested'},
-    }, {run_id: '7773'}),
-    {group: 'pr-ci-event-7773', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalConcurrency('pull_request_review', {
-      action: 'dismissed', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}},
-      review: {user: {id: BOT_1.id}, state: 'dismissed'},
-    }, {run_id: '7774'}),
-    {group: 'pr-ci-event-7774', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalConcurrency('workflow_dispatch', {}, {ref: 'refs/heads/main'}),
-    {group: 'pr-ci-refs/heads/main-workflow_dispatch', cancelInProgress: true}
-  );
+test('review dispatcher leaves non-pilot, disabled, skipped-intake, and action_required PRs untouched', async () => {
+  // Skipped intake job (e.g. human Code Owner approval or bot COMMENTED) must not touch PR CI.
+  const skipped = await runDispatch({
+    intakeJobs: [{name: 'Record review or draft signal', status: 'completed', conclusion: 'skipped'}],
+  });
+  assert.equal(skipped.outputs.status, 'skipped_intake');
+  assert.equal(skipped.reruns.length, 0);
+  assert.equal(skipped.cancels.length, 0);
 
-  // admit job-level concurrency serializes same-head main events with queue: max (no eviction),
-  // separates distinct head SHAs, and isolates unrelated reviews.
-  assert.deepEqual(
-    evalAdmitConcurrency('pull_request', {
-      action: 'synchronize', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}},
-    }),
-    {group: `pr-ci-admit-42-${HEAD_A}`, queue: 'max', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalAdmitConcurrency('pull_request_review', {
-      action: 'submitted', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}},
-      review: {user: {id: BOT_1.id}, state: 'approved'},
-    }),
-    {group: `pr-ci-admit-42-${HEAD_A}`, queue: 'max', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalAdmitConcurrency('pull_request_review', {
-      action: 'dismissed', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_B}},
-      review: {user: {id: BOT_1.id}, state: 'dismissed'},
-    }),
-    {group: `pr-ci-admit-42-${HEAD_B}`, queue: 'max', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalAdmitConcurrency('pull_request_review', {
-      action: 'submitted', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}},
-      review: {user: {id: 12345}, state: 'approved'},
-    }, {run_id: '7777'}),
-    {group: 'pr-ci-admit-noop-7777', queue: 'max', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalAdmitConcurrency('pull_request_review', {
-      action: 'submitted', pull_request: {number: 42, base: {ref: 'main'}, head: {sha: HEAD_A}},
-      review: {user: {id: BOT_1.id}, state: 'commented'},
-    }, {run_id: '7778'}),
-    {group: 'pr-ci-admit-noop-7778', queue: 'max', cancelInProgress: false}
-  );
-  assert.deepEqual(
-    evalAdmitConcurrency('pull_request_review', {
-      action: 'submitted', pull_request: {number: 42, base: {ref: '0.18'}, head: {sha: HEAD_A}},
-      review: {user: {id: BOT_1.id}, state: 'approved'},
-    }, {run_id: '7779'}),
-    {group: 'pr-ci-admit-noop-7779', queue: 'max', cancelInProgress: false}
-  );
+  // Policy disabled leaves PR CI untouched.
+  const disabled = await runDispatch({
+    policy: {...DEFAULT_POLICY, enabled: false},
+  });
+  assert.equal(disabled.outputs.status, 'policy_disabled');
+  assert.equal(disabled.reruns.length, 0);
+  assert.equal(disabled.cancels.length, 0);
 
-  // Per-head execution concurrency ensures old-head cancellation can never cancel newer-head CI,
-  // and team overrides GitHub's implicit success() guard so skipped cancel-team never skips Team.
-  const cancelCommunityJob = workflow.split('  cancel-community:\n')[1].split('\n  cancel-team:\n')[0];
-  const cancelTeamJob = workflow.split('  cancel-team:\n')[1].split('\n  community:\n')[0];
-  const communityJob = workflow.split('  community:\n')[1].split('\n  team:\n')[0];
-  const teamJob = workflow.split('  team:\n')[1].split('\n  select-checks:\n')[0];
-  const selectChecksJob = workflow.split('  select-checks:\n')[1].split('\n  gate:\n')[0];
-  const communityWorkflow = fs.readFileSync(path.join(root, '.github/workflows/pr-ci-community.yml'), 'utf8');
-  assert.match(cancelCommunityJob, /cancel_community_shas/);
-  assert.match(cancelCommunityJob, /pr-ci-exec-community-\{0\}-\{1\}.*matrix\.target_sha/);
-  assert.match(communityJob, /pr-ci-exec-community-\{0\}-\{1\}.*head_sha/);
-  assert.match(selectChecksJob, /pr-ci-exec-community-\{0\}-\{1\}.*head_sha/);
-  assert.match(selectChecksJob, /Recheck live approval before Community CI/);
-  assert.match(communityWorkflow, /Recheck live approval before hosted builds/);
-  assert.match(cancelTeamJob, /cancel_team_shas/);
-  assert.match(cancelTeamJob, /vsag-team-pr-\{0\}-\{1\}.*matrix\.target_sha/);
-  assert.match(teamJob, /vsag-team-pr-\{0\}-\{1\}.*head_sha/);
-  assert.match(teamJob, /needs\.admit\.outputs\.policy_enforced != 'true' \|\| needs\.route\.outputs\.slot_app_id != ''/);
-  assert.match(communityJob, /team-linux: \$\{\{ needs\.route\.outputs\.team == 'true' && \(needs\.admit\.outputs\.policy_enforced != 'true' \|\| needs\.route\.outputs\.slot_app_id != ''\) \}\}/);
-  assert.match(cancelCommunityJob, /run: \|/);
-  assert.match(cancelTeamJob, /run: \|/);
-  assert.match(teamJob, /if: \$\{\{ !cancelled\(\) && .*needs\.route\.result == 'success'.*needs\.cancel-team\.result == 'skipped'.*!contains\(needs\.admit\.outputs\.cancel_team_shas, needs\.admit\.outputs\.head_sha\)/);
+  // Non-pilot PR (regression test for #3642 merge-box reset) leaves PR CI untouched.
+  const nonPilot = await runDispatch({
+    policy: {...DEFAULT_POLICY, pilot_prs: [999]},
+  });
+  assert.equal(nonPilot.outputs.status, 'non_pilot');
+  assert.equal(nonPilot.reruns.length, 0);
+  assert.equal(nonPilot.cancels.length, 0);
+
+  // Outside-collaborator fork PR awaiting maintainer workflow approval (action_required) is never re-run.
+  const actionRequired = await runDispatch({
+    reviews: [
+      {id: 1, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    prCiRuns: [{
+      id: 8002, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'outsider/vsag'},
+      status: 'completed', conclusion: 'action_required', run_attempt: 1, pull_requests: [],
+    }],
+    pr: {head: {sha: HEAD_A, ref: 'feat/test', repo: {full_name: 'outsider/vsag'}}},
+  });
+  assert.equal(actionRequired.outputs.status, 'action_required');
+  assert.equal(actionRequired.reruns.length, 0);
+  assert.equal(actionRequired.cancels.length, 0);
 });
 
-test('approval policy validator is strictly identical across all five workflow verifier sites', () => {
+test('review dispatcher re-runs existing pull_request PR CI run upon dual approval and deduplicates active/passed runs', async () => {
+  const dualReviews = [
+    {id: 1, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+    {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+  ];
+
+  // 1 of 2 approvals does nothing.
+  const waiting = await runDispatch({
+    reviews: [dualReviews[0]],
+  });
+  assert.equal(waiting.outputs.status, 'waiting_approval');
+  assert.equal(waiting.reruns.length, 0);
+  assert.equal(waiting.cancels.length, 0);
+
+  // 2 of 2 approvals re-runs the completed attempt-1 pull_request PR CI run.
+  const admitted = await runDispatch({
+    reviews: dualReviews,
+  });
+  assert.equal(admitted.outputs.status, 'dispatched_rerun');
+  assert.equal(admitted.outputs.action_taken, 'rerun');
+  assert.equal(admitted.reruns.length, 1);
+  assert.equal(admitted.reruns[0].run_id, 8001);
+
+  // Candidate selection prefers an explicit pull_requests match over a newer empty-pull_requests run.
+  const explicitBeatsEmpty = await runDispatch({
+    reviews: dualReviews,
+    prCiRuns: [
+      {
+        id: 8009, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [{number: 42}],
+      },
+      {
+        id: 8015, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [],
+      },
+    ],
+  });
+  assert.equal(explicitBeatsEmpty.outputs.status, 'dispatched_rerun');
+  assert.equal(explicitBeatsEmpty.reruns.length, 1);
+  assert.equal(explicitBeatsEmpty.reruns[0].run_id, 8009);
+
+  // Fork PR with pull_requests: [] matches by head_branch + head_repository and ignores mismatched forks.
+  const forkMatched = await runDispatch({
+    reviews: dualReviews,
+    prCiRuns: [
+      {
+        id: 8010, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'other-fork/vsag'},
+        status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [],
+      },
+      {
+        id: 8011, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [],
+      },
+    ],
+  });
+  assert.equal(forkMatched.outputs.status, 'dispatched_rerun');
+  assert.equal(forkMatched.reruns.length, 1);
+  assert.equal(forkMatched.reruns[0].run_id, 8011);
+
+  // Ambiguous fork-run fallback (same fork repo+branch+SHA shared by another open PR targeting
+  // e.g. 0.18, or another PR associated with the commit) MUST NOT re-run the ambiguous run:
+  // on revocation it falls back directly to publishRevokedGateCheck (conclusion: 'failure'),
+  // and on dual approval it refuses to re-run the ambiguous run.
+  const ambiguousForkRevocation = await runDispatch({
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    branchPrs: [
+      {number: 42, state: 'open', head: {sha: HEAD_A}, base: {ref: 'main'}},
+      {number: 43, state: 'open', head: {sha: HEAD_A}, base: {ref: '0.18'}},
+    ],
+    prCiRuns: [{
+      id: 8012, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [],
+    }],
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(ambiguousForkRevocation.outputs.status, 'revoked_gate_check');
+  assert.equal(ambiguousForkRevocation.reruns.length, 0);
+  assert.equal(ambiguousForkRevocation.createdChecks.length, 1);
+  assert.equal(ambiguousForkRevocation.createdChecks[0].name, 'PR CI Gate');
+  assert.equal(ambiguousForkRevocation.createdChecks[0].conclusion, 'failure');
+
+  const ambiguousForkApproval = await runDispatch({
+    reviews: dualReviews,
+    branchPrs: [
+      {number: 42, state: 'open', head: {sha: HEAD_A}, base: {ref: 'main'}},
+      {number: 43, state: 'open', head: {sha: HEAD_A}, base: {ref: '0.18'}},
+    ],
+    prCiRuns: [{
+      id: 8013, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [],
+    }],
+  });
+  assert.equal(ambiguousForkApproval.outputs.status, 'no_pr_ci_run');
+  assert.equal(ambiguousForkApproval.reruns.length, 0);
+
+  const ambiguousCommitAssocRevocation = await runDispatch({
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    associatedPrs: [
+      {number: 42, state: 'open', head: {sha: HEAD_A}, base: {ref: 'main'}},
+      {number: 44, state: 'closed', head: {sha: HEAD_A}, base: {ref: '0.18'}},
+    ],
+    prCiRuns: [{
+      id: 8014, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [],
+    }],
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(ambiguousCommitAssocRevocation.outputs.status, 'revoked_gate_check');
+  assert.equal(ambiguousCommitAssocRevocation.reruns.length, 0);
+  assert.equal(ambiguousCommitAssocRevocation.createdChecks.length, 1);
+  assert.equal(ambiguousCommitAssocRevocation.createdChecks[0].conclusion, 'failure');
+
+  // If a push advances PR head from HEAD_A to HEAD_B between evaluatePrState and reRunWorkflow,
+  // the pre-rerun freshness check aborts instead of launching a stale rerun.
+  let prReadCount = 0;
+  const staleBeforeRerun = await runDispatch({
+    reviews: dualReviews,
+    livePr: () => {
+      prReadCount += 1;
+      return {
+        number: 42, state: 'open', draft: false,
+        head: {sha: prReadCount === 1 ? HEAD_A : HEAD_B, ref: 'feat/test', repo: {full_name: 'wxyucs/vsag'}},
+        base: {ref: 'main', sha: BASE_A, repo: {full_name: 'antgroup/vsag'}},
+      };
+    },
+  });
+  assert.equal(staleBeforeRerun.outputs.status, 'stale_or_closed');
+  assert.equal(staleBeforeRerun.reruns.length, 0);
+  assert.ok(prReadCount >= 2);
+
+  // If attempt 1 admit-only run is still in_progress when 2nd bot approves, wait for it to finish then re-run.
+  let waitPoll = 0;
+  const waitedAttempt1 = await runDispatch({
+    reviews: dualReviews,
+    prCiRuns: [{
+      id: 8012, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 1, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8012: [{name: 'Check PR CI admission', status: 'in_progress', conclusion: null}],
+    },
+    getWorkflowRun: () => {
+      waitPoll += 1;
+      return {id: 8012, status: waitPoll === 1 ? 'in_progress' : 'completed', run_attempt: 1};
+    },
+  });
+  assert.equal(waitedAttempt1.outputs.status, 'dispatched_rerun');
+  assert.equal(waitedAttempt1.reruns.length, 1);
+  assert.equal(waitedAttempt1.reruns[0].run_id, 8012);
+  assert.ok(waitPoll >= 2);
+
+  // If attempt 1 starts in admission and then becomes admitted (Select checks starts) while
+  // waiting, stop waiting and return already_running without timing out or cancelling healthy CI.
+  let admitPoll = 0;
+  const attempt1BecameAdmitted = await runDispatch({
+    reviews: dualReviews,
+    prCiRuns: [{
+      id: 8014, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 1, pull_requests: [{number: 42}],
+    }],
+    runJobs: () => {
+      admitPoll += 1;
+      return admitPoll === 1
+        ? [{name: 'Check PR CI admission', status: 'in_progress', conclusion: null}]
+        : [
+            {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+            {name: 'Select checks', status: 'in_progress', conclusion: null},
+          ];
+    },
+    getWorkflowRun: () => ({id: 8014, status: 'in_progress', run_attempt: 1}),
+  });
+  assert.equal(attempt1BecameAdmitted.outputs.status, 'already_running');
+  assert.equal(attempt1BecameAdmitted.reruns.length, 0);
+  assert.equal(attempt1BecameAdmitted.cancels.length, 0);
+  assert.ok(admitPoll >= 2);
+
+  // Manual rerun (attempt >= 2) still in admission with NO admitted downstream jobs yet is NOT
+  // blindly deduplicated: if it finishes as PR CI Admission-only, dispatcher re-runs it so the
+  // approval signal is never dropped.
+  let manualRerunPoll = 0;
+  const manualRerunUnadmitted = await runDispatch({
+    reviews: dualReviews,
+    prCiRuns: [{
+      id: 8013, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8013: [{name: 'Check PR CI admission', status: 'in_progress', conclusion: null}],
+    },
+    getWorkflowRun: () => {
+      manualRerunPoll += 1;
+      return {id: 8013, status: manualRerunPoll === 1 ? 'in_progress' : 'completed', run_attempt: 2};
+    },
+  });
+  assert.equal(manualRerunUnadmitted.outputs.status, 'dispatched_rerun');
+  assert.equal(manualRerunUnadmitted.reruns.length, 1);
+  assert.equal(manualRerunUnadmitted.reruns[0].run_id, 8013);
+  assert.equal(manualRerunUnadmitted.cancels.length, 0);
+
+  // Duplicate review while an admitted attempt >= 2 already has downstream CI jobs does not cancel or re-run.
+  const alreadyRunning = await runDispatch({
+    reviews: dualReviews,
+    prCiRuns: [{
+      id: 8013, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8013: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'in_progress', conclusion: null},
+      ],
+    },
+  });
+  assert.equal(alreadyRunning.outputs.status, 'already_running');
+  assert.equal(alreadyRunning.reruns.length, 0);
+  assert.equal(alreadyRunning.cancels.length, 0);
+
+  // Duplicate review after PR CI Gate already succeeded does not touch PR CI.
+  const alreadyPassed = await runDispatch({
+    reviews: dualReviews,
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(alreadyPassed.outputs.status, 'already_passed');
+  assert.equal(alreadyPassed.reruns.length, 0);
+  assert.equal(alreadyPassed.cancels.length, 0);
+
+  // Stale review predating an existing real CI test failure does not auto-rerun.
+  const staleAfterFailure = await runDispatch({
+    reviews: dualReviews,
+    triggerRun: {created_at: '2026-12-07T01:02:00Z'},
+    gateChecks: [{
+      id: 21, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'failure',
+      started_at: '2026-12-07T01:20:00Z',
+    }],
+    runJobs: {
+      8001: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'completed', conclusion: 'success'},
+        {name: 'PR CI Gate', status: 'completed', conclusion: 'failure'},
+      ],
+    },
+  });
+  assert.equal(staleAfterFailure.outputs.status, 'stale_review_after_failure');
+  assert.equal(staleAfterFailure.reruns.length, 0);
+});
+
+test('review dispatcher cancels active CI on revocation/draft, revokes passing Gate, and recovers on re-approval', async () => {
+  // Revocation while admitted CI is running cancels the active PR CI run.
+  const cancelActive = await runDispatch({
+    reviews: [
+      {id: 1, user: BOT_1, state: 'CHANGES_REQUESTED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:10:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    prCiRuns: [{
+      id: 8020, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8020: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'in_progress', conclusion: null},
+      ],
+    },
+  });
+  assert.equal(cancelActive.outputs.status, 'cancelled_run');
+  assert.equal(cancelActive.cancels.length, 1);
+  assert.equal(cancelActive.cancels[0].run_id, 8020);
+  assert.equal(cancelActive.reruns.length, 0);
+
+  // Converted to draft while admitted CI is running cancels the active PR CI run.
+  const cancelDraft = await runDispatch({
+    triggerRun: {event: 'pull_request'},
+    livePr: {draft: true},
+    reviews: [
+      {id: 1, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    prCiRuns: [{
+      id: 8021, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8021: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Team / Acquire Team CI slot', status: 'in_progress', conclusion: null},
+      ],
+    },
+  });
+  assert.equal(cancelDraft.outputs.status, 'cancelled_run');
+  assert.equal(cancelDraft.cancels.length, 1);
+  assert.equal(cancelDraft.cancels[0].run_id, 8021);
+
+  // Revocation after PR CI Gate already passed re-runs PR CI so admit fails PR CI Gate.
+  const revokePassed = await runDispatch({
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    timelineEvents: [
+      {event: 'review_dismissed', created_at: '2026-12-07T02:00:00Z', dismissed_review: {review_id: 1, state: 'approved'}},
+    ],
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(revokePassed.outputs.status, 'revoked_gate');
+  assert.equal(revokePassed.reruns.length, 1);
+  assert.equal(revokePassed.reruns[0].run_id, 8001);
+
+  // Post-revocation re-approval recovers even after a revocation-only failed PR CI Gate.
+  const recoverAfterRevocation = await runDispatch({
+    triggerRun: {created_at: '2026-12-07T02:01:00Z'},
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+      {id: 3, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T02:01:00Z'},
+    ],
+    timelineEvents: [
+      {event: 'review_dismissed', created_at: '2026-12-07T02:00:00Z', dismissed_review: {review_id: 1, state: 'approved'}},
+    ],
+    gateChecks: [
+      {
+        id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+        completed_at: '2026-12-07T01:30:00Z',
+      },
+      {
+        id: 21, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'failure',
+        started_at: '2026-12-07T02:01:05Z',
+      },
+    ],
+    runJobs: {
+      8001: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'completed', conclusion: 'skipped'},
+        {name: 'PR CI Gate', status: 'completed', conclusion: 'failure'},
+      ],
+    },
+  });
+  assert.equal(recoverAfterRevocation.outputs.status, 'dispatched_rerun');
+  assert.equal(recoverAfterRevocation.reruns.length, 1);
+  assert.equal(recoverAfterRevocation.reruns[0].run_id, 8001);
+
+  // ready_for_review with a verified emergency override dispatches re-run cleanly.
+  const fixture = makeOverrideFixture();
+  const readyWithOverride = await runDispatch({
+    triggerRun: {event: 'pull_request'},
+    reviews: [],
+    overrideChecks: [fixture.check],
+    overrideRun: fixture.run,
+    overrideComment: fixture.comment,
+  });
+  assert.equal(readyWithOverride.outputs.status, 'dispatched_rerun');
+  assert.equal(readyWithOverride.reruns.length, 1);
+
+  // API error during dispatch fails closed without false reruns when no prior Gate passed.
+  const apiError = await runDispatch({fail: 'reviews'});
+  assert.equal(apiError.outputs.status, 'error');
+  assert.equal(apiError.failures.length, 1);
+  assert.equal(apiError.reruns.length, 0);
+
+  // Dismissal revocation when no override exists MUST still revoke a passing Gate even if the
+  // PR timeline API fails or has not yet recorded the review_dismissed event.
+  for (const [label, extra] of [
+    ['missing timeline event', {timelineEvents: []}],
+    ['timeline API error', {fail: 'timeline'}],
+  ]) {
+    const revokeNoTimeline = await runDispatch({
+      reviews: [
+        {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+        {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+      ],
+      gateChecks: [{
+        id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+        completed_at: '2026-12-07T01:30:00Z',
+      }],
+      ...extra,
+    });
+    assert.equal(revokeNoTimeline.outputs.status, 'revoked_gate', label);
+    assert.equal(revokeNoTimeline.failures.length, 0, label);
+    assert.equal(revokeNoTimeline.reruns.length, 1, label);
+    assert.equal(revokeNoTimeline.reruns[0].run_id, 8001, label);
+  }
+
+  // Dismissal revocation when an override check DOES exist and timeline fails must STILL
+  // invalidate the passing Gate (fail closed) rather than aborting revocation.
+  const revokeOverrideTimelineFail = await runDispatch({
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    fail: 'timeline',
+    overrideChecks: [fixture.check],
+    overrideRun: fixture.run,
+    overrideComment: fixture.comment,
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(revokeOverrideTimelineFail.outputs.status, 'revoked_gate');
+  assert.equal(revokeOverrideTimelineFail.reruns.length, 1);
+  assert.equal(revokeOverrideTimelineFail.reruns[0].run_id, 8001);
+
+  // Early dispatcher failures (before the per-PR loop: pulls.list, resolve main, read/parse policy)
+  // MUST still invalidate an existing passing PR CI Gate by re-running PR CI, while avoiding false
+  // reruns when no prior PR CI Gate passed.
+  for (const [label, opts] of [
+    ['early pulls.list error', {fail: 'pullsList'}],
+    ['early main API error', {fail: 'main'}],
+    ['early policy read error', {fail: 'policy'}],
+    ['early malformed policy JSON', {policyRaw: '{'}],
+  ]) {
+    const withPriorGate = await runDispatch({
+      gateChecks: [{
+        id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+        completed_at: '2026-12-07T01:30:00Z',
+      }],
+      ...opts,
+    });
+    assert.equal(withPriorGate.outputs.status, 'error', label);
+    assert.equal(withPriorGate.failures.length, 1, label);
+    assert.equal(withPriorGate.reruns.length, 1, `${label} must re-run PR CI to invalidate passing Gate`);
+    assert.equal(withPriorGate.reruns[0].run_id, 8001, label);
+
+    const withoutPriorGate = await runDispatch({
+      gateChecks: [],
+      ...opts,
+    });
+    assert.equal(withoutPriorGate.outputs.status, 'error', label);
+    assert.equal(withoutPriorGate.failures.length, 1, label);
+    assert.equal(withoutPriorGate.reruns.length, 0, `${label} must not blindly rerun without prior Gate`);
+  }
+
+  // Early pulls.list error when multiple PR CI runs exist at HEAD_A (e.g. main + 0.18 fork PRs)
+  // must fail PR CI Gate closed via checks.create rather than blindly re-running an arbitrary run.
+  const earlyPullsListAmbiguous = await runDispatch({
+    fail: 'pullsList',
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+    prCiRuns: [
+      {
+        id: 8020, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [],
+      },
+      {
+        id: 8021, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [],
+      },
+    ],
+  });
+  assert.equal(earlyPullsListAmbiguous.outputs.status, 'error');
+  assert.equal(earlyPullsListAmbiguous.reruns.length, 0);
+  assert.equal(earlyPullsListAmbiguous.createdChecks.length, 1);
+  assert.equal(earlyPullsListAmbiguous.createdChecks[0].name, 'PR CI Gate');
+  assert.equal(earlyPullsListAmbiguous.createdChecks[0].conclusion, 'failure');
+
+  // Expired (>30-day) workflow run where GitHub rejects actions.reRunWorkflow MUST still
+  // revoke a previously passing PR CI Gate by publishing a failing PR CI Gate Check Run directly.
+  const revokeExpiredRerun = await runDispatch({
+    failRerun: true,
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(revokeExpiredRerun.outputs.status, 'revoked_gate_check');
+  assert.equal(revokeExpiredRerun.outputs.action_taken, 'create_failed_gate');
+  assert.equal(revokeExpiredRerun.failures.length, 0);
+  assert.equal(revokeExpiredRerun.reruns.length, 0);
+  assert.equal(revokeExpiredRerun.createdChecks.length, 1);
+  assert.equal(revokeExpiredRerun.createdChecks[0].name, 'PR CI Gate');
+  assert.equal(revokeExpiredRerun.createdChecks[0].head_sha, HEAD_A);
+  assert.equal(revokeExpiredRerun.createdChecks[0].status, 'completed');
+  assert.equal(revokeExpiredRerun.createdChecks[0].conclusion, 'failure');
+
+  // Missing/deleted pull_request PR CI run with an existing passing PR CI Gate also falls back
+  // to publishing a failing PR CI Gate Check Run on dismissal.
+  const revokeMissingRun = await runDispatch({
+    prCiRuns: [],
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(revokeMissingRun.outputs.status, 'revoked_gate_check');
+  assert.equal(revokeMissingRun.createdChecks.length, 1);
+  assert.equal(revokeMissingRun.createdChecks[0].conclusion, 'failure');
+
+  // Early dispatcher failure on an expired (>30-day) PR where reRunWorkflow is rejected falls
+  // back to publishing a failing PR CI Gate Check Run before failing Dispatch.
+  const earlyFailExpiredRerun = await runDispatch({
+    fail: 'policy',
+    failRerun: true,
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(earlyFailExpiredRerun.outputs.status, 'error');
+  assert.equal(earlyFailExpiredRerun.failures.length, 1);
+  assert.equal(earlyFailExpiredRerun.reruns.length, 0);
+  assert.equal(earlyFailExpiredRerun.createdChecks.length, 1);
+  assert.equal(earlyFailExpiredRerun.createdChecks[0].name, 'PR CI Gate');
+  assert.equal(earlyFailExpiredRerun.createdChecks[0].conclusion, 'failure');
+
+  // Reviews API outage while a prior passing PR CI Gate exists still re-runs PR CI to fail Gate closed.
+  const reviewsFailWithPriorGate = await runDispatch({
+    fail: 'reviews',
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(reviewsFailWithPriorGate.outputs.status, 'error');
+  assert.equal(reviewsFailWithPriorGate.failures.length, 1);
+  assert.equal(reviewsFailWithPriorGate.reruns.length, 1);
+  assert.equal(reviewsFailWithPriorGate.reruns[0].run_id, 8001);
+
+  // Intake job-inspection outage (listJobsForWorkflowRun fails after retries) reconciles live
+  // PR state directly: revokes Gate when approval was dismissed, leaves Gate untouched when both
+  // bots still hold approvals (e.g. human approval during outage), and fails closed if API stays down.
+  const intakeJobsFailRevoked = await runDispatch({
+    failIntakeJobs: true,
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(intakeJobsFailRevoked.outputs.status, 'revoked_gate');
+  assert.equal(intakeJobsFailRevoked.reruns.length, 1);
+  assert.equal(intakeJobsFailRevoked.reruns[0].run_id, 8001);
+
+  const intakeJobsFailStillApproved = await runDispatch({
+    failIntakeJobs: true,
+    reviews: [
+      {id: 1, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(intakeJobsFailStillApproved.outputs.status, 'already_passed');
+  assert.equal(intakeJobsFailStillApproved.reruns.length, 0);
+  assert.equal(intakeJobsFailStillApproved.createdChecks.length, 0);
+
+  const intakeJobsAndPolicyFail = await runDispatch({
+    failIntakeJobs: true,
+    fail: 'policy',
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(intakeJobsAndPolicyFail.outputs.status, 'error');
+  assert.equal(intakeJobsAndPolicyFail.reruns.length, 1);
+
+  // If attempt 1 stays queued/unadmitted past the polling window (no prior passing Gate),
+  // review dispatch defers cleanly without throwing/cancelling; when attempt 1 later finishes
+  // with PR CI Admission, PR CI workflow_run completion automatically re-dispatches full CI.
+  const dualApproved = [
+    {id: 1, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+    {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+  ];
+  const deferredToCompletion = await runDispatch({
+    reviews: dualApproved,
+    prCiRuns: [{
+      id: 8030, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 1, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8030: [{name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+             {name: 'PR CI Admission', status: 'queued', conclusion: null}],
+    },
+    getWorkflowRun: () => ({id: 8030, status: 'in_progress', run_attempt: 1}),
+    env: {DISPATCH_WAIT_MS: '0', DISPATCH_MAX_POLLS: '1'},
+  });
+  assert.equal(deferredToCompletion.outputs.status, 'deferred_to_run_completion');
+  assert.equal(deferredToCompletion.failures.length, 0);
+  assert.equal(deferredToCompletion.cancels.length, 0);
+  assert.equal(deferredToCompletion.reruns.length, 0);
+
+  const prCiAdmissionCompleted = await runDispatch({
+    triggerRun: {id: 8030, name: 'PR CI', event: 'pull_request', head_sha: HEAD_A, conclusion: 'success'},
+    intakeJobs: [
+      {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+      {name: 'Select checks', status: 'completed', conclusion: 'skipped'},
+      {name: 'PR CI Admission', status: 'completed', conclusion: 'success'},
+    ],
+    reviews: dualApproved,
+    prCiRuns: [{
+      id: 8030, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'completed', conclusion: 'success', run_attempt: 1, pull_requests: [{number: 42}],
+    }],
+  });
+  assert.equal(prCiAdmissionCompleted.outputs.status, 'dispatched_rerun');
+  assert.equal(prCiAdmissionCompleted.reruns.length, 1);
+  assert.equal(prCiAdmissionCompleted.reruns[0].run_id, 8030);
+
+  // Completed full PR CI runs (passing OR normal test failure) are ignored by PR CI workflow_run completion.
+  for (const [label, conclusion] of [['full passing CI', 'success'], ['normal test failure', 'failure']]) {
+    const prCiFullCompleted = await runDispatch({
+      triggerRun: {id: 8031, name: 'PR CI', event: 'pull_request', head_sha: HEAD_A, conclusion},
+      intakeJobs: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'completed', conclusion: 'success'},
+        {name: 'PR CI Gate', status: 'completed', conclusion},
+      ],
+      reviews: dualApproved,
+    });
+    assert.equal(prCiFullCompleted.outputs.status, 'skipped_non_admission_pr_ci', label);
+    assert.equal(prCiFullCompleted.reruns.length, 0, label);
+    assert.equal(prCiFullCompleted.cancels.length, 0, label);
+  }
+
+  // Deferred cancelled PR CI run (e.g. cancelled by revocation, then re-approved while teardown
+  // exceeded 90s) resumes automatically upon completion with conclusion=cancelled or failure+cancelled job.
+  for (const [label, conclusion, extraJobs] of [
+    ['cancelled run conclusion', 'cancelled', [{name: 'Community / Docs', status: 'completed', conclusion: 'cancelled'}]],
+    ['failure conclusion with cancelled job', 'failure', [
+      {name: 'Community / Docs', status: 'completed', conclusion: 'cancelled'},
+      {name: 'PR CI Gate', status: 'completed', conclusion: 'failure'},
+    ]],
+  ]) {
+    const recoveredCancelled = await runDispatch({
+      triggerRun: {
+        id: 8032, name: 'PR CI', event: 'pull_request', head_sha: HEAD_A, conclusion,
+        created_at: '2026-12-07T01:05:00Z', run_started_at: '2026-12-07T01:05:05Z',
+      },
+      intakeJobs: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success', completed_at: '2026-12-07T01:05:10Z'},
+        {name: 'Select checks', status: 'completed', conclusion: 'success'},
+        ...extraJobs,
+      ],
+      reviews: [
+        {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+        {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+        {id: 3, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T02:01:00Z'},
+      ],
+      timelineEvents: [
+        {event: 'review_dismissed', created_at: '2026-12-07T02:00:00Z', dismissed_review: {review_id: 1, state: 'approved'}},
+      ],
+      prCiRuns: [{
+        id: 8032, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'completed', conclusion, run_attempt: 2, pull_requests: [{number: 42}],
+      }],
+    });
+    assert.equal(recoveredCancelled.outputs.status, 'dispatched_rerun', label);
+    assert.equal(recoveredCancelled.reruns.length, 1, label);
+    assert.equal(recoveredCancelled.reruns[0].run_id, 8032, label);
+  }
+
+  // Manual human cancel with NO PR-bound recovery signal (no revocation predating the run,
+  // no newer designated-bot approval, override, or ready_for_review on PR #42) does NOT
+  // auto-restart, even if unrelated PRs/pushes produced newer pr-ci-review-intake.yml runs at HEAD_A.
+  const manualCancelIgnored = await runDispatch({
+    triggerRun: {
+      id: 8033, name: 'PR CI', event: 'pull_request', head_sha: HEAD_A, conclusion: 'cancelled',
+      created_at: '2026-12-07T03:00:00Z', run_started_at: '2026-12-07T03:00:05Z',
+    },
+    intakeJobs: [
+      {name: 'Check PR CI admission', status: 'completed', conclusion: 'success', completed_at: '2026-12-07T03:00:10Z'},
+      {name: 'Community / Docs', status: 'completed', conclusion: 'cancelled'},
+    ],
+    reviews: dualApproved,
+    intakeRuns: [{id: 5009, conclusion: 'success', created_at: '2026-12-07T03:05:00Z'}],
+    prCiRuns: [{
+      id: 8033, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'completed', conclusion: 'cancelled', run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+  });
+  assert.equal(manualCancelIgnored.outputs.status, 'skipped_manual_cancel');
+  assert.equal(manualCancelIgnored.reruns.length, 0);
+
+  // Cancelled PR CI run DOES auto-recover when PR #42 itself has a newer ready_for_review
+  // timeline event after the cancelled run started (e.g. converted_to_draft then ready_for_review
+  // while teardown exceeded 90s).
+  const recoveredViaReadyForReview = await runDispatch({
+    triggerRun: {
+      id: 8034, name: 'PR CI', event: 'pull_request', head_sha: HEAD_A, conclusion: 'cancelled',
+      created_at: '2026-12-07T03:00:00Z', run_started_at: '2026-12-07T03:00:05Z',
+    },
+    intakeJobs: [
+      {name: 'Check PR CI admission', status: 'completed', conclusion: 'success', completed_at: '2026-12-07T03:00:10Z'},
+      {name: 'Community / Docs', status: 'completed', conclusion: 'cancelled'},
+    ],
+    reviews: dualApproved,
+    timelineEvents: [
+      {event: 'converted_to_draft', created_at: '2026-12-07T03:01:00Z'},
+      {event: 'ready_for_review', created_at: '2026-12-07T03:02:00Z'},
+    ],
+    prCiRuns: [{
+      id: 8034, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'completed', conclusion: 'cancelled', run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+  });
+  assert.equal(recoveredViaReadyForReview.outputs.status, 'dispatched_rerun');
+  assert.equal(recoveredViaReadyForReview.reruns.length, 1);
+  assert.equal(recoveredViaReadyForReview.reruns[0].run_id, 8034);
+
+  // Cancelled during admission (admitJob.conclusion === 'cancelled') must use started_at /
+  // run_started_at rather than admitJob.completed_at (the cancellation end time) so a
+  // revocation-then-reapproval sequence during cancellation/teardown still auto-recovers.
+  const cancelledDuringAdmission = await runDispatch({
+    triggerRun: {
+      id: 8037, name: 'PR CI', event: 'pull_request', head_sha: HEAD_A, conclusion: 'cancelled',
+      created_at: '2026-12-07T02:00:00Z', run_started_at: '2026-12-07T02:00:02Z',
+    },
+    intakeJobs: [{
+      name: 'Check PR CI admission', status: 'completed', conclusion: 'cancelled',
+      started_at: '2026-12-07T02:00:02Z', completed_at: '2026-12-07T02:00:20Z',
+    }],
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+      {id: 3, user: BOT_1, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T02:00:10Z'},
+    ],
+    timelineEvents: [
+      {event: 'review_dismissed', created_at: '2026-12-07T02:00:05Z', dismissed_review: {review_id: 1, state: 'approved'}},
+    ],
+    prCiRuns: [{
+      id: 8037, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'completed', conclusion: 'cancelled', run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+  });
+  assert.equal(cancelledDuringAdmission.outputs.status, 'dispatched_rerun');
+  assert.equal(cancelledDuringAdmission.reruns.length, 1);
+  assert.equal(cancelledDuringAdmission.reruns[0].run_id, 8037);
+
+  // Completed PR CI run for one PR must NOT touch a different PR's run at the same HEAD_A.
+  const otherPrRunUntouched = await runDispatch({
+    triggerRun: {
+      id: 8035, name: 'PR CI', event: 'pull_request', head_sha: HEAD_A, conclusion: 'cancelled',
+      created_at: '2026-12-07T03:00:00Z', run_started_at: '2026-12-07T03:00:05Z',
+    },
+    intakeJobs: [
+      {name: 'Check PR CI admission', status: 'completed', conclusion: 'success', completed_at: '2026-12-07T03:00:10Z'},
+      {name: 'Community / Docs', status: 'completed', conclusion: 'cancelled'},
+    ],
+    reviews: dualApproved,
+    timelineEvents: [{event: 'ready_for_review', created_at: '2026-12-07T03:02:00Z'}],
+    prCiRuns: [{
+      id: 8036, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'completed', conclusion: 'cancelled', run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+  });
+  assert.equal(otherPrRunUntouched.outputs.status, 'skipped_other_pr_ci_run');
+  assert.equal(otherPrRunUntouched.reruns.length, 0);
+
+  // HTTP 409 on cancelWorkflowRun (run completed right before cancel) MUST refresh liveRun and
+  // still revoke the passing PR CI Gate (both in normal revocation and in error-recovery fallback).
+  const cancel409RevokesGate = await runDispatch({
+    failCancel: true,
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    prCiRuns: [{
+      id: 8040, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8040: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'completed', conclusion: 'success'},
+      ],
+    },
+    getWorkflowRun: () => ({id: 8040, status: 'completed', conclusion: 'success', run_attempt: 2}),
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(cancel409RevokesGate.outputs.status, 'revoked_gate');
+  assert.equal(cancel409RevokesGate.reruns.length, 1);
+  assert.equal(cancel409RevokesGate.reruns[0].run_id, 8040);
+
+  // If getWorkflowRun throws transiently during cancel-409 refresh, revocation still proceeds
+  // in-place (wait/rerun or fallback check) rather than aborting to error.
+  let refreshCalls = 0;
+  const cancel409RefreshFlake = await runDispatch({
+    failCancel: true,
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    prCiRuns: [{
+      id: 8042, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8042: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'completed', conclusion: 'success'},
+      ],
+    },
+    getWorkflowRun: () => {
+      refreshCalls += 1;
+      if (refreshCalls === 1) throw Object.assign(new Error('transient refresh error'), {status: 502});
+      return {id: 8042, status: 'completed', conclusion: 'success', run_attempt: 2};
+    },
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(cancel409RefreshFlake.outputs.status, 'revoked_gate');
+  assert.equal(cancel409RefreshFlake.reruns.length, 1);
+  assert.equal(cancel409RefreshFlake.reruns[0].run_id, 8042);
+
+  // Reopening an enforced PR at HEAD_A while an older rerun is still building leaves two active
+  // matching runs (newer attempt-1 admission-only/queued + older attempt-2 building). On approval
+  // revocation or conversion to draft, the dispatcher MUST inspect and cancel ALL verified active
+  // admitted runs for that PR/head, not just the newest run.
+  const cancelAllOverlappingActive = await runDispatch({
+    reviews: [
+      {id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'},
+      {id: 2, user: BOT_2, state: 'APPROVED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:01:00Z'},
+    ],
+    prCiRuns: [
+      {
+        id: 8050, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'in_progress', conclusion: null, run_attempt: 2, pull_requests: [{number: 42}],
+      },
+      {
+        id: 8051, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'queued', conclusion: null, run_attempt: 1, pull_requests: [{number: 42}],
+      },
+    ],
+    runJobs: {
+      8051: [{name: 'Check PR CI admission', status: 'queued', conclusion: null}],
+      8050: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'completed', conclusion: 'success'},
+        {name: 'Community / ASan Build X86', status: 'in_progress', conclusion: null},
+      ],
+    },
+  });
+  assert.equal(cancelAllOverlappingActive.outputs.status, 'cancelled_run');
+  assert.equal(cancelAllOverlappingActive.outputs.action_taken, 'cancel');
+  assert.equal(cancelAllOverlappingActive.cancels.length, 1);
+  assert.equal(cancelAllOverlappingActive.cancels[0].run_id, 8050);
+  assert.equal(cancelAllOverlappingActive.reruns.length, 0);
+
+  const cancel409InErrorFallback = await runDispatch({
+    fail: 'reviews',
+    failCancel: true,
+    prCiRuns: [{
+      id: 8041, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', conclusion: null, run_attempt: 2, pull_requests: [{number: 42}],
+    }],
+    runJobs: {
+      8041: [
+        {name: 'Check PR CI admission', status: 'completed', conclusion: 'success'},
+        {name: 'Select checks', status: 'completed', conclusion: 'success'},
+      ],
+    },
+    getWorkflowRun: () => ({id: 8041, status: 'completed', conclusion: 'success', run_attempt: 2}),
+    gateChecks: [{
+      id: 20, name: 'PR CI Gate', head_sha: HEAD_A, status: 'completed', conclusion: 'success',
+      completed_at: '2026-12-07T01:30:00Z',
+    }],
+  });
+  assert.equal(cancel409InErrorFallback.outputs.status, 'error');
+  assert.equal(cancel409InErrorFallback.reruns.length, 1);
+  assert.equal(cancel409InErrorFallback.reruns[0].run_id, 8041);
+
+  // Superseded push signal cancels ONLY verified PR-owned older-head runs (exact fork repo+branch,
+  // excluding any other open PR across all base branches like 0.18, and never cancelling unrelated
+  // branches that merely share an ancestor commit), and aborts if live PR head already advanced.
+  const supersededStalePush = await runDispatch({
+    triggerRun: {event: 'pull_request', head_sha: HEAD_A, created_at: '2026-12-07T02:00:00Z'},
+    intakeJobs: [
+      {name: 'Record review or draft signal', status: 'completed', conclusion: 'skipped'},
+      {name: 'Record superseded push signal', status: 'completed', conclusion: 'success'},
+    ],
+    openPrs: [{
+      number: 42, state: 'open', draft: false,
+      head: {sha: HEAD_A, ref: 'feat/test', repo: {full_name: 'wxyucs/vsag', owner: {login: 'wxyucs'}}},
+      base: {ref: 'main', sha: BASE_A, repo: {full_name: 'antgroup/vsag'}},
+    }],
+    // Live PR already advanced to HEAD_B while A's dispatcher was listing active runs.
+    livePr: {
+      number: 42, state: 'open', draft: false,
+      head: {sha: HEAD_B, ref: 'feat/test', repo: {full_name: 'wxyucs/vsag', owner: {login: 'wxyucs'}}},
+      base: {ref: 'main', sha: BASE_A, repo: {full_name: 'antgroup/vsag'}},
+    },
+    prCiRuns: [{
+      id: 9010, event: 'pull_request', head_sha: HEAD_B, head_branch: 'feat/test',
+      head_repository: {full_name: 'wxyucs/vsag'},
+      status: 'in_progress', run_attempt: 1, pull_requests: [{number: 42}],
+      created_at: '2026-12-07T02:00:00Z',
+    }],
+  });
+  assert.equal(supersededStalePush.outputs.status, 'no_superseded_runs');
+  assert.equal(supersededStalePush.cancels.length, 0);
+
+  const supersededCancel = await runDispatch({
+    triggerRun: {event: 'pull_request', head_sha: HEAD_B, created_at: '2026-12-07T02:10:00Z'},
+    intakeJobs: [
+      {name: 'Record review or draft signal', status: 'completed', conclusion: 'skipped'},
+      {name: 'Record superseded push signal', status: 'completed', conclusion: 'success'},
+    ],
+    openPrs: [
+      {
+        number: 42, state: 'open', draft: false,
+        head: {sha: HEAD_B, ref: 'feat/test', repo: {full_name: 'wxyucs/vsag', owner: {login: 'wxyucs'}}},
+        base: {ref: 'main', sha: BASE_A, repo: {full_name: 'antgroup/vsag'}},
+      },
+      {
+        number: 99, state: 'open', draft: false,
+        head: {sha: 'c'.repeat(40), ref: 'feat/other', repo: {full_name: 'other/vsag', owner: {login: 'other'}}},
+        base: {ref: 'main', sha: BASE_A, repo: {full_name: 'antgroup/vsag'}},
+      },
+    ],
+    branchPrs: [
+      {number: 42, head: {sha: HEAD_B}, base: {ref: 'main'}},
+      // Another open PR targeting 0.18 on the same fork branch at HEAD_D must NOT be cancelled.
+      {number: 108, head: {sha: 'd'.repeat(40)}, base: {ref: '0.18'}},
+    ],
+    prCiRuns: [
+      {
+        id: 9001, event: 'pull_request', head_sha: HEAD_A, head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'in_progress', run_attempt: 2, pull_requests: [],
+      },
+      {
+        id: 9002, event: 'pull_request', head_sha: 'c'.repeat(40), head_branch: 'feat/other',
+        head_repository: {full_name: 'other/vsag'},
+        status: 'in_progress', run_attempt: 2, pull_requests: [{number: 99}],
+      },
+      // Unrelated 0.18 PR on another fork branch sharing ancestor commit HEAD_A must NOT be cancelled.
+      {
+        id: 9003, event: 'pull_request', head_sha: HEAD_A, head_branch: 'release/0.18-backport',
+        head_repository: {full_name: 'someone/vsag'},
+        status: 'in_progress', run_attempt: 2, pull_requests: [],
+      },
+      // Another open 0.18 PR currently at HEAD_D on the same fork branch must NOT be cancelled.
+      {
+        id: 9004, event: 'pull_request', head_sha: 'd'.repeat(40), head_branch: 'feat/test',
+        head_repository: {full_name: 'wxyucs/vsag'},
+        status: 'in_progress', run_attempt: 2, pull_requests: [],
+      },
+    ],
+  });
+  assert.equal(supersededCancel.outputs.status, 'cancelled_superseded');
+  assert.equal(supersededCancel.cancels.length, 1);
+  assert.equal(supersededCancel.cancels[0].run_id, 9001);
+  assert.equal(supersededCancel.reruns.length, 0);
+});
+
+test('approval policy validator is strictly identical across all six workflow verifier sites', () => {
   const extractValidators = (filePath) => {
     const text = fs.readFileSync(path.join(root, filePath), 'utf8');
     const matches = [...text.matchAll(/\/\/ BEGIN APPROVAL POLICY VALIDATOR\n([\s\S]*?)\/\/ END APPROVAL POLICY VALIDATOR/g)];
@@ -1241,10 +2019,12 @@ test('approval policy validator is strictly identical across all five workflow v
   const prValidators = extractValidators('.github/workflows/pr-ci.yml');
   const communityValidators = extractValidators('.github/workflows/pr-ci-community.yml');
   const teamValidators = extractValidators('.github/workflows/pr-ci-team.yml');
+  const dispatchValidators = extractValidators('.github/workflows/pr-ci-review-dispatch.yml');
   assert.equal(prValidators.length, 3, 'pr-ci.yml must have 3 validator sites (admit, select-checks, gate)');
   assert.equal(communityValidators.length, 1, 'pr-ci-community.yml must have 1 validator site (changes)');
   assert.equal(teamValidators.length, 1, 'pr-ci-team.yml must have 1 validator site (slot)');
-  const allValidators = [...prValidators, ...communityValidators, ...teamValidators];
+  assert.equal(dispatchValidators.length, 1, 'pr-ci-review-dispatch.yml must have 1 validator site (dispatch)');
+  const allValidators = [...prValidators, ...communityValidators, ...teamValidators, ...dispatchValidators];
   for (let i = 1; i < allValidators.length; i++) {
     assert.equal(allValidators[i], allValidators[0], `validator site #${i + 1} drifted from admit validator`);
   }
@@ -1264,60 +2044,6 @@ test('approval policy validator is strictly identical across all five workflow v
   ]) {
     assert.throws(() => validate(raw), label);
   }
-});
-
-test('synchronize after skipped intermediate pushes cancels all superseded active PR heads without touching other PRs', async () => {
-  // Normal pushes A -> B -> C where B was cancelled before admission finished:
-  // C sees before=HEAD_B and discovers active run on HEAD_A via pulls.listCommits even when run.pull_requests is empty.
-  const multiPushNormal = await runAdmit({
-    context: {eventName: 'pull_request'},
-    eventPR: {number: 42, head: {sha: HEAD_C}, base: {ref: 'main', sha: BASE_A}},
-    payload: {action: 'synchronize', before: HEAD_B},
-    pr: {
-      number: 42,
-      head: {sha: HEAD_C, ref: 'feat/x', repo: {full_name: 'wxyucs/vsag', owner: {login: 'wxyucs'}}},
-    },
-    reviews: [],
-    workflowRuns: [
-      {id: 501, head_sha: HEAD_A, status: 'in_progress', pull_requests: []},
-      {id: 502, head_sha: HEAD_D, status: 'in_progress', pull_requests: [{number: 99}]},
-    ],
-    prCommits: [{sha: HEAD_A}, {sha: HEAD_B}, {sha: HEAD_C}],
-  });
-  assert.equal(multiPushNormal.outputs.admitted, 'false');
-  assert.deepEqual(JSON.parse(multiPushNormal.outputs.cancel_community_shas), [HEAD_B, HEAD_A]);
-  assert.deepEqual(JSON.parse(multiPushNormal.outputs.cancel_team_shas), [HEAD_B, HEAD_A]);
-
-  // Rapid force-pushes A -> B -> C where HEAD_A is no longer in pulls.listCommits:
-  // C discovers HEAD_A via (head_repository, head_branch) while excluding another open PR's current head on the same branch.
-  const multiPushForce = await runAdmit({
-    context: {eventName: 'pull_request'},
-    eventPR: {number: 42, head: {sha: HEAD_C}, base: {ref: 'main', sha: BASE_A}},
-    payload: {action: 'synchronize', before: HEAD_B},
-    pr: {
-      number: 42,
-      head: {sha: HEAD_C, ref: 'feat/x', repo: {full_name: 'wxyucs/vsag', owner: {login: 'wxyucs'}}},
-    },
-    reviews: [],
-    workflowRuns: [
-      {
-        id: 601, head_sha: HEAD_A, status: 'in_progress', pull_requests: [],
-        head_repository: {full_name: 'wxyucs/vsag'}, head_branch: 'feat/x',
-      },
-      {
-        id: 602, head_sha: HEAD_D, status: 'in_progress', pull_requests: [],
-        head_repository: {full_name: 'wxyucs/vsag'}, head_branch: 'feat/x',
-      },
-    ],
-    prCommits: [{sha: HEAD_C}],
-    branchPrs: [
-      {number: 42, head: {sha: HEAD_C}},
-      {number: 99, head: {sha: HEAD_D}},
-    ],
-  });
-  assert.equal(multiPushForce.outputs.admitted, 'false');
-  assert.deepEqual(JSON.parse(multiPushForce.outputs.cancel_community_shas), [HEAD_B, HEAD_A]);
-  assert.deepEqual(JSON.parse(multiPushForce.outputs.cancel_team_shas), [HEAD_B, HEAD_A]);
 });
 
 test('pre-Community live recheck in select-checks aborts on revocation, head drift, or draft before Community starts', async () => {
@@ -1494,7 +2220,6 @@ test('final PR CI Gate live recheck fails on dismissal, head drift, draft, or AP
   assert.equal(overrideOk.failures.length, 0);
   assert.match(overrideOk.summaries[0], /Emergency Override Audit/);
 
-  // A bot dismissal at T2 after the T1 override must fail PR CI Gate live recheck.
   const dismissedAfterOverride = await runRecheck({
     reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
     timelineEvents: [
@@ -1513,7 +2238,6 @@ test('final PR CI Gate live recheck fails on dismissal, head drift, draft, or AP
   });
   assert.equal(dismissedAfterOverride.failures.length, 1);
 
-  // A newer T3 override after the T2 dismissal passes PR CI Gate live recheck.
   const newerFixture = makeOverrideFixture({payload: {grantedAt: '2026-12-07T03:00:00.000Z'}});
   const newerOverrideOk = await runRecheck({
     reviews: [{id: 1, user: BOT_1, state: 'DISMISSED', commit_id: HEAD_A, submitted_at: '2026-12-07T01:00:00Z'}],
@@ -1533,9 +2257,6 @@ test('final PR CI Gate live recheck fails on dismissal, head drift, draft, or AP
   });
   assert.equal(newerOverrideOk.failures.length, 0);
 
-  // Replacement PR CI Gate waits for an older invalidated run (e.g. cancelled Community with
-  // CI Routing Tests still finishing) to settle before succeeding, so the older run's failing
-  // PR CI Gate cannot supersede the replacement success.
   let settlePolls = 0;
   const settledOldRun = await runRecheck({
     workflowRuns: () => {
@@ -1563,14 +2284,12 @@ test('final PR CI Gate live recheck fails on dismissal, head drift, draft, or AP
   assert.equal(settledOldRun.failures.length, 0);
   assert.ok(settlePolls >= 2, 'replacement Gate must wait for older invalidated run to complete');
 
-  // Replacement Gate also waits for a revocation run with a matrix cancel job still in progress,
-  // and fails closed with an explicit settle-timeout diagnostic distinguishing intact approvals.
   const unsettledOldRun = await runRecheck({
     workflowRuns: [{id: 1501, head_sha: HEAD_A, status: 'in_progress'}],
     runJobs: {
       1501: [
         {name: 'Check PR CI admission', status: 'completed', completed_at: '2026-12-07T02:00:00Z'},
-        {name: `Cancel superseded Community CI (${HEAD_A})`, status: 'in_progress', conclusion: null},
+        {name: 'PR CI Gate', status: 'in_progress', conclusion: null},
       ],
     },
     env: {GATE_SETTLE_WAIT_MS: '0', GATE_SETTLE_MAX_POLLS: '1'},
@@ -1578,8 +2297,6 @@ test('final PR CI Gate live recheck fails on dismissal, head drift, draft, or AP
   assert.equal(unsettledOldRun.failures.length, 1);
   assert.match(unsettledOldRun.failures[0], /Live approvals remain valid.*run 1501 did not settle/);
 
-  // A healthy, non-invalidated, post-revocation older admitted run (e.g. queued in non-evicting
-  // Team concurrency) must NOT block or falsely fail replacement PR CI Gate.
   let healthyPolls = 0;
   const healthyOlderRun = await runRecheck({
     workflowRuns: () => {
@@ -1597,8 +2314,6 @@ test('final PR CI Gate live recheck fails on dismissal, head drift, draft, or AP
   assert.equal(healthyOlderRun.failures.length, 0);
   assert.equal(healthyPolls, 1, 'healthy older admitted run must not stall Gate publication');
 
-  // An older admitted run predating a bot dismissal IS waited on even before its jobs mark cancelled,
-  // and a revocation arriving during the settle wait still fails the post-settle live recheck.
   let preRevPolls = 0;
   const revokedDuringSettle = await runRecheck({
     reviews: () => (preRevPolls < 2

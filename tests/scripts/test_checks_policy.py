@@ -92,7 +92,7 @@ class Selection(unittest.TestCase):
             self.assertIn('persist-credentials: false', text)
             self.assertNotIn('pull_request_target', text)
         self.assertIn('\nconcurrency:\n', pr)
-        self.assertEqual(pr.count('    concurrency:'), 6)
+        self.assertEqual(pr.count('    concurrency:'), 2)
         self.assertNotIn('\nconcurrency:', community)
         self.assertNotIn('    concurrency:', community.split('  version-tsan-changes:', 1)[0])
         self.assertIn("github.event.deleted != true", branch)
@@ -125,9 +125,24 @@ class Selection(unittest.TestCase):
         branch = workflow('main-ci.yml')
         self.assertEqual(
             set(pr['true']['pull_request']['types']),
-            {'opened', 'reopened', 'synchronize', 'ready_for_review', 'converted_to_draft'},
+            {'opened', 'reopened', 'synchronize'},
         )
-        self.assertEqual(set(pr['true']['pull_request_review']['types']), {'submitted', 'dismissed'})
+        self.assertNotIn('pull_request_review', pr['true'])
+        intake = workflow('pr-ci-review-intake.yml')
+        dispatch = workflow('pr-ci-review-dispatch.yml')
+        self.assertEqual(set(intake['true']['pull_request_review']['types']), {'submitted', 'dismissed'})
+        self.assertEqual(set(intake['true']['pull_request']['types']), {'synchronize', 'ready_for_review', 'converted_to_draft'})
+        self.assertEqual(set(dispatch['true']), {'workflow_run'})
+        # Enforce mechanical coupling between pr-ci-review-intake.yml / pr-ci.yml workflow/job names
+        # and pr-ci-review-dispatch.yml's workflow_run filter and job-name predicates.
+        intake_text = (ROOT / '.github/workflows/pr-ci-review-intake.yml').read_text()
+        pr_text = (ROOT / '.github/workflows/pr-ci.yml').read_text()
+        dispatch_text = (ROOT / '.github/workflows/pr-ci-review-dispatch.yml').read_text()
+        intake_workflow_name = re.search(r'^name:\s*(.+)$', intake_text, re.M).group(1).strip()
+        pr_workflow_name = re.search(r'^name:\s*(.+)$', pr_text, re.M).group(1).strip()
+        self.assertIn(f'workflows: ["{intake_workflow_name}", "{pr_workflow_name}"]', dispatch_text)
+        self.assertIn(f"j?.name === '{intake['jobs']['intake']['name']}'", dispatch_text)
+        self.assertIn(f"j?.name === '{intake['jobs']['cancel-superseded']['name']}'", dispatch_text)
         self.assertEqual(set(metadata['true']['pull_request']['types']),
                          {'opened','edited','reopened','synchronize','labeled','unlabeled'})
         self.assertEqual(set(metadata['jobs']), {'check-issue-link'})
@@ -170,10 +185,10 @@ class Selection(unittest.TestCase):
         pr = (ROOT / '.github/workflows/pr-ci.yml').read_text()
         self.assertEqual(set(re.findall(r'^  ([\w-]+):', pr.split('jobs:\n',1)[1], re.M)),
                          {'admit','route','routing-tests','select-checks',
-                          'cancel-community','cancel-team','community','team','gate'})
+                          'community','team','gate'})
         gate = pr.split('  gate:\n',1)[1]
         self.assertIn(
-            'needs: [admit, route, routing-tests, select-checks, cancel-community, cancel-team, community, team]',
+            'needs: [admit, route, routing-tests, select-checks, community, team]',
             gate,
         )
         self.assertIn('if: always()', gate)
@@ -306,8 +321,8 @@ const cases=[
 const out=cases.map(([event_name,action,base_ref,check,deleted,admit_result,admitted,core])=>{
  const github={event_name,base_ref,ref:'refs/heads/'+base_ref,event:{action,deleted,changes:{}}};
  const inputs={check,profile:''};
- const needs={admit:{result:admit_result,outputs:{admitted,core,policy_enforced:'false',head_sha:'a'.repeat(40),cancel_team_shas:'[]'}},route:{result:'success',outputs:{team:'true',slot_app_id:''}},'cancel-team':{result:'skipped'}};
- return Object.fromEntries(Object.entries(expressions).map(([k,e])=>[k,Boolean(eval(e.replaceAll('needs.cancel-team',"needs['cancel-team']")))]));
+ const needs={admit:{result:admit_result,outputs:{admitted,core,policy_enforced:'false',head_sha:'a'.repeat(40)}},route:{result:'success',outputs:{team:'true',slot_app_id:''}}};
+ return Object.fromEntries(Object.entries(expressions).map(([k,e])=>[k,Boolean(eval(e))]));
 });
 console.log(JSON.stringify(out));
 """
@@ -383,8 +398,8 @@ for (const [base_ref,action,changes,deleted,selected,admit] of [
  ['0.18','opened',{},false,'true',{result:'success',outputs:{admitted:'true',core:'true',gate_check:'PR CI Gate'}}],
  ['main','opened',{},false,'false',{result:'success',outputs:{admitted:'true',core:'true',gate_check:'PR CI Gate'}}]
 ]) {
- const github={event_name:'pull_request',base_ref,ref:'refs/heads/'+base_ref,run_id:'999',
-               event:{action,changes,deleted,pull_request:{number:42,base:{ref:base_ref}}}};
+ const github={repository:'antgroup/vsag',event_name:'pull_request',base_ref,ref:'refs/heads/'+base_ref,run_id:'999',run_attempt:'1',
+               event:{action,changes,deleted,pull_request:{number:42,head:{sha:'a'.repeat(40)},base:{ref:base_ref}}}};
  const needs={admit,'select-checks':{result:'success',outputs:{format:selected,docs:selected}}};
  const evalExpr=e=>eval(e.replaceAll('needs.select-checks',"needs['select-checks']"));
  results.push(Object.fromEntries(Object.entries(es).map(([k,e])=>[k,k==='group'?e.replace(/\$\{\{ (.*?) \}\}/g,(_,x)=>evalExpr(x)):evalExpr(e)])));

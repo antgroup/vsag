@@ -213,7 +213,8 @@ class EntryTests(unittest.TestCase):
             self.assertTrue(any(matches(path, pat) for path in paths for pat in patterns))
 
     def test_exact_workflow_files_and_local_workflow_targets_exist(self):
-        expected = {'pr-ci.yml', 'pr-ci-team.yml', 'pr-ci-community.yml', 'pr-ci-emergency.yml', 'pr-issue-link.yml',
+        expected = {'pr-ci.yml', 'pr-ci-team.yml', 'pr-ci-community.yml', 'pr-ci-emergency.yml',
+                    'pr-ci-review-intake.yml', 'pr-ci-review-dispatch.yml', 'pr-issue-link.yml',
                     'main-ci.yml', 'nightly-ci.yml', 'nightly-performance.yml', 'manual-checks.yml', 'release.yml',
                     'maintenance.yml', 'update-ci-image.yml', 'pyvsag-testpypi.yml'}
         files = list((ROOT / '.github/workflows').glob('*.y*ml'))
