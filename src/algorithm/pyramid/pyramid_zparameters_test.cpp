@@ -1098,6 +1098,68 @@ TEST_CASE("Pyramid PiPNN adaptive policy maps validates and restores",
     }
 }
 
+TEST_CASE("Pyramid maps and restores the PiPNN Alpha-CNG policy",
+          "[ut][PyramidParameters][pipnn][pipnn_reverse]") {
+    vsag::IndexCommonParam common;
+    common.dim_ = 32;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type":"fp32", "graph_type":"pipnn", "max_degree":32
+    })");
+    const auto parse = [&] {
+        return std::dynamic_pointer_cast<vsag::PyramidParameters>(
+            vsag::Pyramid::CheckAndMappingExternalParam(config, common));
+    };
+    const auto original = parse();
+    REQUIRE_FALSE(original->pipnn_param.cng_reverse);
+    config["pipnn_cng_reverse"].SetBool(true);
+    const auto enabled = parse();
+    REQUIRE(enabled->pipnn_param.cng_reverse);
+    CHECK(enabled->pipnn_param.fanout == std::vector<uint64_t>{10, 3});
+    CHECK(enabled->pipnn_param.build_quantization_type == "sq8_local");
+
+    SECTION("restore requires the same policy and keeps legacy defaults") {
+        auto restored = std::make_shared<vsag::PyramidParameters>();
+        restored->FromJson(enabled->ToJson());
+        REQUIRE(restored->pipnn_param.cng_reverse);
+        CHECK(enabled->CheckCompatibility(restored));
+        CHECK_FALSE(original->CheckCompatibility(restored));
+        CHECK_FALSE(restored->CheckCompatibility(original));
+        restored->FromJson(original->ToJson());
+        CHECK_FALSE(restored->pipnn_param.cng_reverse);
+        config["pipnn_cng_reverse"].SetBool(false);
+        CHECK(restored->CheckCompatibility(parse()));
+    }
+    SECTION("explicit build options override the preset") {
+        *config["pipnn_fanout"].GetInnerJson() = {5, 2};
+        config["pipnn_build_quantization_type"].SetString("fp32");
+        const auto custom = parse();
+        CHECK(custom->pipnn_param.fanout == std::vector<uint64_t>{5, 2});
+        CHECK(custom->pipnn_param.build_quantization_type == "fp32");
+    }
+    SECTION("reject non-boolean and conflicting settings") {
+        config["pipnn_cng_reverse"].SetInt(1);
+        REQUIRE_THROWS(parse());
+        config["pipnn_cng_reverse"].SetBool(true);
+        config[GENERATE("pipnn_adaptive_pruning", "pipnn_incremental_add")].SetBool(true);
+        REQUIRE_THROWS(parse());
+    }
+    SECTION("other graph types only accept the disabled policy") {
+        config["graph_type"].SetString(GENERATE("nsw", "odescent"));
+        REQUIRE_THROWS(parse());
+        config["pipnn_cng_reverse"].SetBool(false);
+        REQUIRE_NOTHROW(parse());
+    }
+    SECTION("non-L2 metrics fail at index creation") {
+        common.metric_ =
+            GENERATE(vsag::MetricType::METRIC_TYPE_IP, vsag::MetricType::METRIC_TYPE_COSINE);
+        REQUIRE_THROWS(std::make_shared<vsag::Pyramid>(enabled, common));
+        REQUIRE_NOTHROW(std::make_shared<vsag::Pyramid>(original, common));
+    }
+}
+
 TEST_CASE("Pyramid exposes and validates PiPNN build_quantization_type",
           "[ut][PyramidParameters][pipnn]") {
     vsag::IndexCommonParam common;

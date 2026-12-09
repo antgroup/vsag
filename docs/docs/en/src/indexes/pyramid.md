@@ -148,6 +148,7 @@ Build-time parameters live under `index_param`.
 | `pipnn_reservoir_size` | int | `64` | Candidate slots retained per point before final pruning; effective capacity is at least `max_degree`. |
 | `pipnn_adaptive_pruning` | bool | `false` | Use HGraph's shared PiPNN dynamic-alpha selector during L2 batch builds. |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | Alpha adjustment step for the PiPNN selector. |
+| `pipnn_cng_reverse` | bool | `false` | Enable Alpha-CNG pruning and reverse insertion for L2 batch builds with `graph_type: "pipnn"`. |
 | `pipnn_build_quantization_type` | string | `"fp32"` | Internal precision used during CPU PiPNN batch graph construction: `"fp32"` (lossless default) or `"sq8_local"` (opt-in per-vector asymmetric 8-bit quantization accelerated by CPU SIMD; requires `dim <= 65535`). |
 | `no_build_levels` | int[] | `[]` | Tree levels that skip graph construction (0-indexed from the root). |
 | `use_reorder` | bool | `false` | Keep a high-precision copy for rescoring. |
@@ -233,6 +234,12 @@ Enabled policies require finite `alpha >= 1`, a finite nonnegative step,
 `alpha - 2*step > 0`, and finite `alpha + 3*step`. A zero step preserves fixed-alpha PiPNN
 selection. Loading an enabled index requires matching policy, base alpha, step, and hierarchy
 configuration. Older indexes without the fields default to disabled; rebuild to change policy.
+
+### PiPNN Alpha-CNG pruning and reverse insertion
+
+Set `pipnn_cng_reverse: true` in `index_param` to apply squared-L2 Alpha-CNG pruning and reverse insertion to the PiPNN root bottom graph and path graphs. The default fanout becomes `[10, 3]` and the default build quantization becomes `sq8_local`. Explicit settings override these defaults. Upper navigation layers of a multi-layer root still use ODescent.
+
+Keep `pipnn_adaptive_pruning` and `pipnn_incremental_add` disabled. For fused RaBitQ 3+5, add the flag to the Pyramid fused split example below and keep `max_degree` at 64. Use the same flag value when reloading the index.
 
 ### RaBitQ split configuration
 

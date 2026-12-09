@@ -112,6 +112,10 @@ public:
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 "Pyramid PiPNN only supports dense floating-point indexes");
         }
+        if (pipnn_param_.cng_reverse) {
+            CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                           "Pyramid PiPNN Alpha-CNG reverse insertion requires L2");
+        }
         CHECK_ARGUMENT(not pipnn_param_.adaptive_pruning or
                            common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
                        "Pyramid PiPNN adaptive pruning only supports L2");
