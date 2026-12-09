@@ -3176,9 +3176,12 @@ TEST_CASE("Pyramid fused split searches shared codes across root and path graphs
     auto config = vsag::JsonType::Parse(R"({
         "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
         "rabitq_fused_datacell":true,"rabitq_fused_layout":"external_supplement",
-        "rabitq_bits_per_dim_query":32,"use_reorder":true,"max_degree":64,
+        "rabitq_bits_per_dim_query":32,"use_reorder":true,
         "graph_type":"pipnn","root_graph_type":"multi_layer","index_min_size":8
     })");
+    const auto degree = GENERATE(17, 64, 95);
+    CAPTURE(degree);
+    config["max_degree"].SetInt(degree);
     config["support_duplicate"].SetBool(duplicates);
     config["rabitq_bits_per_dim_base"].SetInt(bits);
     config["rabitq_bits_per_dim_precise"].SetInt(8 - bits);

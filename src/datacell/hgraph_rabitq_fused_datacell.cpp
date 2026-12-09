@@ -83,6 +83,7 @@ HGraphRaBitQFusedDataCell::HGraphRaBitQFusedDataCell(
       supplement_code_size_(supplement_code_size),
       dim_(common_param.dim_) {
     CHECK_ARGUMENT(graph_param != nullptr, "fused graph parameter must not be null");
+    CHECK_ARGUMENT(graph_param->max_degree_ > 0, "fused graph maximum degree must be positive");
     CHECK_ARGUMENT(graph_param->max_degree_ <= std::numeric_limits<uint32_t>::max(),
                    "fused graph maximum degree exceeds uint32 range");
     CHECK_ARGUMENT(graph_param->init_max_capacity_ <= std::numeric_limits<InnerIdType>::max(),

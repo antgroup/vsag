@@ -260,7 +260,6 @@ Pyramid::init_fused_root() {
     auto& root = *owner->second->root;
     auto graph_param = std::dynamic_pointer_cast<GraphDataCellParameter>(make_root_graph_param(
         root.child_graph_param_, GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT));
-    CHECK_ARGUMENT(graph_param->max_degree_ == 64, "Pyramid fused root requires max_degree=64");
     const bool supports_fused_metric = common_param_.metric_ == MetricType::METRIC_TYPE_L2SQR ||
                                        common_param_.metric_ == MetricType::METRIC_TYPE_IP;
     CHECK_ARGUMENT(supports_fused_metric, "Pyramid fused split requires L2 or IP");

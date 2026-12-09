@@ -951,6 +951,9 @@ TEST_CASE("HGraph restores a framed external supplement without seeking",
           "[ut][hgraph][external_supplement][parallel_deserialize]") {
     auto data = MakeTestData(64, 96);
     auto json = MakeExternalSupplementHGraphJson();
+    const auto degree = GENERATE(17, 64, 79);
+    CAPTURE(degree);
+    json["max_degree"].SetInt(degree);
     auto index = MakeHGraphIndex(MakeCommonParam(data.dim), json);
     REQUIRE(index->Build(MakeDataset(data)).has_value());
     FrameSerializeWriter writer;
