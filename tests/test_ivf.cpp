@@ -2836,6 +2836,325 @@ TEST_CASE("IVF custom distance parallel attribute and post filtering",
     }
 }
 
+namespace {
+class OrderedCallbackFilter : public vsag::Filter {
+public:
+    std::function<bool(int64_t)> callback;
+
+    bool
+    CheckValid(int64_t label) const override {
+        return callback(label);
+    }
+};
+}  // namespace
+
+TEST_CASE("IVF custom distance globally orders combined filtering by score",
+          "[ft][search][ivf][attribute][custom_parallel][ordered_filter][pr]") {
+    constexpr int64_t count = 128;
+    constexpr int64_t dim = 4;
+    constexpr int64_t topk = 3;
+    const auto bucket_count = GENERATE(2, 12);
+    const auto buckets_per_data = GENERATE(1, 2);
+    CAPTURE(bucket_count, buckets_per_data);
+
+    auto base = vsag::Dataset::Make();
+    auto* vectors = new float[count * dim];
+    auto* labels = new int64_t[count];
+    auto* attrs = new vsag::AttributeSet[count];
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = (i + 1) << 16;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((i * (d + 1)) % 37);
+        }
+        auto* attr = new vsag::AttributeValue<std::string>();
+        attr->name_ = "group";
+        attr->GetValue() = {i % 2 == 0 ? "callback" : "excluded"};
+        attrs[i].attrs_.push_back(attr);
+    }
+    base->NumElements(count)
+        ->Dim(dim)
+        ->Float32Vectors(vectors)
+        ->Ids(labels)
+        ->AttributeSets(attrs)
+        ->Owner(true);
+    auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+        "l2", dim, "fp32", bucket_count, "random", false, buckets_per_data, true, 8);
+    auto pool = vsag::Engine::CreateThreadPool(8);
+    REQUIRE(pool.has_value());
+    vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(), pool.value());
+    vsag::Engine engine(&resource);
+    auto created = engine.CreateIndex("ivf", params);
+    REQUIRE(created.has_value());
+    const auto index = created.value();
+    REQUIRE(index->Build(base).has_value());
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors)->Owner(false);
+
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = topk;
+    request.enable_attribute_filter_ = true;
+    request.attribute_filter_str_ = R"(multi_in(group, "callback", "|"))";
+    request.enable_filter_ = true;
+    auto filter = std::make_shared<OrderedCallbackFilter>();
+    request.filter_ = filter;
+    request.profile_ = std::make_shared<vsag::SearchProfile>();
+    request.bucket_ids_.resize(1);
+    for (int64_t b = bucket_count - 1; b >= 0; --b) {
+        request.bucket_ids_[0].push_back(b);
+    }
+
+    // GCC 11 TSan cannot intercept pthread_cond_clockwait (used by wait_for).
+    // Use system-clock wait_until for timed waits so synchronization remains visible.
+    std::mutex mutex;
+    std::condition_variable cv;
+    const auto row = [](int64_t label) { return (label >> 16) - 1; };
+    const auto allowed = [&](int64_t label) { return row(label) % 4 == 2; };
+    for (const bool reverse : {true, false}) {
+        // An odd multiplier modulo 128 gives a reproducible, unique permutation of scores.
+        const auto score = [&](int64_t label) {
+            return static_cast<float>(reverse ? count - 1 - row(label) : (73 * row(label)) % count);
+        };
+        std::vector<int64_t> ranked;
+        for (int64_t i = 0; i < count; i += 2) {
+            ranked.push_back(labels[i]);
+        }
+        std::sort(
+            ranked.begin(), ranked.end(), [&](auto a, auto b) { return score(a) < score(b); });
+        std::vector<int64_t> accepted;
+        std::copy_if(ranked.begin(), ranked.end(), std::back_inserter(accepted), allowed);
+        REQUIRE(accepted.size() > topk);
+        // Exercise no threshold, an inclusive threshold leaving fewer than K, and no eligible score.
+        for (const auto threshold : {std::optional<float>{},
+                                     std::optional<float>{score(accepted[1])},
+                                     std::optional<float>{-1.0F}}) {
+            for (const auto parallelism : {1, 8}) {
+                CAPTURE(reverse, threshold.has_value(), parallelism);
+                request.distance_batch_size_ = parallelism == 1 ? 1 : 7;
+                request.threshold_ = threshold;
+                request.params_str_ =
+                    fmt::format(R"({{"ivf":{{"scan_buckets_count":{},"parallelism":{}}}}})",
+                                bucket_count,
+                                parallelism);
+                std::vector<int64_t> expected;
+                size_t prefix = 0, eligible = 0;
+                for (auto label : ranked) {
+                    if (threshold.has_value() && score(label) > *threshold) {
+                        break;
+                    }
+                    ++eligible;
+                    if (expected.size() < topk) {
+                        ++prefix;
+                        if (allowed(label)) {
+                            expected.push_back(label);
+                        }
+                    }
+                }
+
+                std::vector<int64_t> scored, checked, completed;
+                bool invalid_batch = false;
+                bool filtered_before_scoring_finished = false;
+                bool delayed_best_completed_after_worse = false;
+                const bool delay_best = reverse && !threshold.has_value() && parallelism == 8 &&
+                                        bucket_count > parallelism && buckets_per_data == 1;
+                request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    invalid_batch |= n == 0 || n > request.distance_batch_size_;
+                    scored.insert(scored.end(), ids, ids + n);
+                    for (uint64_t i = 0; i < n; ++i) {
+                        scores[i] = score(ids[i]);
+                    }
+                };
+                filter->callback = [&](int64_t label) {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    filtered_before_scoring_finished |=
+                        scored.size() != ranked.size() * buckets_per_data;
+                    checked.push_back(label);
+                    if (delay_best && label == ranked.front()) {
+                        // A later successful candidate must finish while the best is still in flight.
+                        // A rank-unaware implementation could otherwise return the first K passes.
+                        delayed_best_completed_after_worse = cv.wait_until(
+                            lock, std::chrono::system_clock::now() + std::chrono::seconds(5), [&] {
+                                return std::find(completed.begin(), completed.end(), accepted[3]) !=
+                                       completed.end();
+                            });
+                    }
+                    completed.push_back(label);
+                    cv.notify_all();
+                    return allowed(label);
+                };
+                const auto result = index->SearchWithRequest(request);
+                REQUIRE(result.has_value());
+                REQUIRE(result.value()->GetDim() == expected.size());
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    REQUIRE(result.value()->GetIds()[i] == expected[i]);
+                    REQUIRE(result.value()->GetDistances()[i] == score(expected[i]));
+                }
+                REQUIRE_FALSE(invalid_batch);
+                REQUIRE_FALSE(filtered_before_scoring_finished);
+                REQUIRE(scored.size() == ranked.size() * buckets_per_data);
+                REQUIRE(request.profile_->complete);
+                REQUIRE(request.profile_->workers.size() == parallelism);
+                std::sort(scored.begin(), scored.end());
+                for (int64_t i = 0; i < count; ++i) {
+                    REQUIRE(std::count(scored.begin(), scored.end(), labels[i]) ==
+                            (i % 2 == 0 ? buckets_per_data : 0));
+                }
+                // No duplicate callback for multi-bucket copies; no work above the threshold.
+                const auto max_calls = std::min(eligible, prefix + parallelism - 1);
+                REQUIRE(checked.size() >= prefix);
+                REQUIRE(checked.size() <= max_calls);
+                REQUIRE(completed.size() == checked.size());
+                if (parallelism == 1) {
+                    REQUIRE(checked ==
+                            std::vector<int64_t>(ranked.begin(), ranked.begin() + prefix));
+                } else {
+                    // Submission order need not equal callback-entry order. The set of checked
+                    // candidates, however, must be a prefix of the global rank order.
+                    std::sort(checked.begin(), checked.end(), [&](auto a, auto b) {
+                        return score(a) < score(b);
+                    });
+                    REQUIRE(checked ==
+                            std::vector<int64_t>(ranked.begin(), ranked.begin() + checked.size()));
+                }
+                if (delay_best) {
+                    REQUIRE(delayed_best_completed_after_worse);
+                }
+            }
+        }
+    }
+
+    if (bucket_count == 12 && buckets_per_data == 1) {
+        request.threshold_.reset();
+        request.distance_batch_size_ = 1;
+        request.params_str_ =
+            R"({"ivf":{"scan_buckets_count":12,"parallelism":1,"timeout_ms":10000}})";
+        uint64_t scored = 0;
+        bool filtered_during_scoring = false;
+        request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+            scored += n;
+            for (uint64_t i = 0; i < n; ++i) {
+                scores[i] = static_cast<float>(row(ids[i]));
+            }
+        };
+        filter->callback = [&](int64_t label) {
+            filtered_during_scoring |= scored < count / 2;
+            return allowed(label);
+        };
+        auto result = index->SearchWithRequest(request);
+        REQUIRE(result.has_value());
+        REQUIRE(filtered_during_scoring);
+        REQUIRE(result.value()->GetDim() == topk);
+        for (int64_t i = 0; i < topk; ++i) {
+            REQUIRE(result.value()->GetIds()[i] == labels[2 + 4 * i]);
+        }
+
+        // Explicit deadlines retain streaming partial results even when scoring a batch
+        // consumes the remaining time. Avoid requiring a callback on a heavily loaded host
+        // where the budget might expire before the scan starts.
+        scored = 0;
+        request.params_str_ =
+            R"({"ivf":{"scan_buckets_count":12,"parallelism":1,"timeout_ms":30}})";
+        request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+            scored += n;
+            for (uint64_t i = 0; i < n; ++i) {
+                scores[i] = static_cast<float>(row(ids[i]));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        };
+        filter->callback = [](int64_t) { return true; };
+        result = index->SearchWithRequest(request);
+        REQUIRE(result.has_value());
+        REQUIRE(scored <= 1);
+        REQUIRE(result.value()->GetDim() == scored);
+
+        // A non-finite score in the combined path is still invalid even if it is not
+        // needed for the top K, and the external filter must not have started.
+        request.params_str_ = R"({"ivf":{"scan_buckets_count":12,"parallelism":8}})";
+        std::atomic<uint64_t> checked{0};
+        filter->callback = [&](int64_t) {
+            ++checked;
+            return true;
+        };
+        request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+            for (uint64_t i = 0; i < n; ++i) {
+                scores[i] = ids[i] == labels[count - 2] ? std::numeric_limits<float>::infinity()
+                                                        : static_cast<float>(row(ids[i]));
+            }
+        };
+        result = index->SearchWithRequest(request);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(checked.load() == 0);
+
+        request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+            for (uint64_t i = 0; i < n; ++i) {
+                scores[i] = static_cast<float>(row(ids[i]));
+            }
+        };
+        std::atomic<uint64_t> active{0};
+        bool second_entered = false;
+        bool second_finished = false;
+        bool overlapped = false;
+        filter->callback = [&](int64_t label) {
+            active.fetch_add(1);
+            struct ActiveGuard {
+                std::atomic<uint64_t>& active;
+                ~ActiveGuard() {
+                    active.fetch_sub(1);
+                }
+            } guard{active};
+            if (label == labels[0]) {
+                std::unique_lock<std::mutex> lock(mutex);
+                overlapped = cv.wait_until(
+                    lock, std::chrono::system_clock::now() + std::chrono::seconds(5), [&] {
+                        return second_entered;
+                    });
+                throw std::runtime_error("ordered post-filter error");
+            }
+            if (label == labels[2]) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    second_entered = true;
+                }
+                cv.notify_all();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                second_finished = true;
+            }
+            return true;
+        };
+        result = index->SearchWithRequest(request);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(overlapped);
+        REQUIRE(second_finished);
+        REQUIRE(active.load() == 0);
+    }
+
+    // Deleted IDs must not occupy one of the K accepted slots, even with duplicate copies.
+    const auto removed = index->Remove(labels[count - 2]);
+    REQUIRE(removed.has_value());
+    REQUIRE(removed.value() == 1);
+    request.threshold_.reset();
+    request.params_str_ =
+        fmt::format(R"({{"ivf":{{"scan_buckets_count":{},"parallelism":8}}}})", bucket_count);
+    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+        for (uint64_t i = 0; i < n; ++i) {
+            scores[i] = static_cast<float>(count - 1 - row(ids[i]));
+        }
+    };
+    filter->callback = allowed;
+    auto result = index->SearchWithRequest(request);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == topk);
+    for (int64_t i = 0; i < topk; ++i) {
+        REQUIRE(result.value()->GetIds()[i] == labels[count - 6 - 4 * i]);
+    }
+    filter->callback = [](int64_t) { return false; };
+    result = index->SearchWithRequest(request);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == 0);
+}
+
 TEST_CASE("IVF custom distance prunes before expensive filter and records visits",
           "[ft][search][ivf][custom_parallel][pr]") {
     auto params =

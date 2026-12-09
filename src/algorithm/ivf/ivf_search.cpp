@@ -1103,8 +1103,14 @@ IVF::search_with_request(const SearchRequest& request,
     if (use_custom_distance) {
         param.search_mode = KNN_SEARCH;
         param.topk = request.topk_;
+        // A deadline-bearing request keeps the streaming path: a full scoring barrier
+        // could otherwise consume its entire budget before any result can be filtered.
+        const bool score_ordered = request.enable_filter_ and request.filter_ != nullptr and
+                                   not param.executors.empty() and param.time_cost == nullptr;
         auto search_result =
-            search_with_custom_distance(query, request, param, ctx, reasoning_ctx.get());
+            score_ordered
+                ? search_with_score_ordered_filter(query, request, param, ctx, reasoning_ctx.get())
+                : search_with_custom_distance(query, request, param, ctx, reasoning_ctx.get());
         filter_search_result_by_threshold(
             search_result, request.threshold_, select_query_allocator(ctx.alloc, this->allocator_));
         if (search_result == nullptr || search_result->Empty()) {
