@@ -1,8 +1,6 @@
 {
   "enabled": true,
-  "pilot_prs": [
-    3657
-  ],
+  "pilot_prs": null,
   "required_reviewers": [
     {
       "id": 276218163,
