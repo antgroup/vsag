@@ -19,11 +19,14 @@
 #include <array>
 #include <atomic>
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <filesystem>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <random>
@@ -34,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/temp_dir.h"
 #include "datacell/sparse_graph_datacell.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/thread_pool/safe_thread_pool.h"
@@ -263,6 +267,17 @@ FillRootVectors(std::vector<float>& vectors, int64_t count) {
     }
 }
 
+std::vector<float>
+MakeSeparatedRouteVectors(uint64_t count) {
+    std::vector<float> vectors(count * PYRAMID_TEST_DIM, 0.0F);
+    // Two disjoint intervals on a line. The five nearest route neighbors stay
+    // in each interval, while the closest pair across the gap connects them.
+    for (uint64_t i = 0; i < count; ++i) {
+        vectors[i * PYRAMID_TEST_DIM] = static_cast<float>(i) / count + (i % 2 == 0 ? 0.0F : 10.0F);
+    }
+    return vectors;
+}
+
 vsag::DatasetPtr
 MakePyramidDataset(float* vectors, int64_t* ids, std::string* paths, int64_t count) {
     return vsag::Dataset::Make()
@@ -323,15 +338,21 @@ TEST_CASE("Pyramid immutable preserves reverse label lookup", "[ut][pyramid][imm
         int64_t candidates[] = {999, 42};
         const auto result = index->CalcDistancesById(vectors.data(), candidates, 2);
         CHECK(result->GetDistances()[0] == 0.0F);
-        CHECK(result->GetDistances()[1] == -1.0F);
+        CHECK(std::isnan(result->GetDistances()[1]));
+        CHECK(result->GetValids()[0]);
+        CHECK_FALSE(result->GetValids()[1]);
+        CHECK_THROWS_AS(index->CalcDistanceById(vectors.data(), 42), vsag::VsagException);
     };
     source.index->SetImmutable();
     source.index->SetImmutable();
     check(source.index);
     CHECK_FALSE(source.index->CheckIdExist(118));
     int64_t removed_id = 118;
-    CHECK(source.index->CalcDistancesById(vectors.data(), &removed_id, 1)->GetDistances()[0] ==
-          -1.0F);
+    auto removed_result = source.index->CalcDistancesById(vectors.data(), &removed_id, 1);
+    CHECK(std::isnan(removed_result->GetDistances()[0]));
+    CHECK_FALSE(removed_result->GetValids()[0]);
+    CHECK_THROWS_AS(source.index->CalcDistanceById(vectors.data(), removed_id),
+                    vsag::VsagException);
     std::stringstream stream;
     if (streaming) {
         source.index->SerializeStreaming(stream);
@@ -432,8 +453,7 @@ public:
             for (auto id : ids) {
                 rows.emplace_back(vectors + id * PYRAMID_TEST_DIM);
             }
-            // HGraph uses this same builder. Compare every constructed graph against
-            // a serial invocation, including hierarchy overrides and sparse route IDs.
+            // Verify root bottom graphs and path graphs against the serial PiPNN builder.
             PiPNNGraphBuilder builder(
                 policy, PYRAMID_TEST_DIM, MetricType::METRIC_TYPE_L2SQR, index.allocator_);
             builder.Build(expected, ids, rows);
@@ -447,7 +467,9 @@ public:
                 REQUIRE(actual_neighbors == expected_neighbors);
             }
         };
-        for (const auto& [name, hierarchy] : index.hierarchies_) {
+        for (const auto& entry : index.hierarchies_) {
+            // Clang < 16 cannot capture structured bindings in lambdas, so name the entry.
+            const auto& hierarchy = entry.second;
             const auto walk = [&](const auto& self, IndexNode& node) -> void {
                 if (node.status_ == IndexNode::Status::GRAPH) {
                     check_graph(node.graph_, node.get_ids_unlocked(), hierarchy->alpha);
@@ -460,10 +482,71 @@ public:
             if (hierarchy->root->has_routing()) {
                 REQUIRE_FALSE(hierarchy->root->routing_->graphs.empty());
                 for (const auto& graph : hierarchy->root->routing_->graphs) {
-                    check_graph(graph, graph->GetIds(), hierarchy->alpha);
+                    Vector<InnerIdType> neighbors(index.allocator_);
+                    for (auto id : graph->GetIds()) {
+                        graph->GetNeighbors(id, neighbors);
+                        CHECK(neighbors.size() <= graph->MaximumDegree());
+                        for (auto neighbor : neighbors) {
+                            REQUIRE(graph->CheckIdExists(neighbor));
+                        }
+                    }
                 }
             }
         }
+    }
+
+    class ObservedRouteBuild : public Pyramid {
+    public:
+        using Pyramid::Pyramid;
+
+        void
+        Train(const DatasetPtr& base) override {
+            used_scalar_codes = optimized_build_codes_ != nullptr;
+            Pyramid::Train(base);
+        }
+
+        uint64_t
+        CacheHitNodes() const {
+            return build_cache_hit_nodes_;
+        }
+
+        bool used_scalar_codes{false};
+    };
+
+    static void
+    CheckPreciseRaBitQRouteStore(Pyramid& index, bool split, bool store_raw) {
+        REQUIRE(index.has_precise_reorder());
+        REQUIRE(index.precise_codes_->SupportSplitCodeStorage() == split);
+        REQUIRE((index.raw_vector_ != nullptr) == store_raw);
+        CHECK(index.existing_route_build_codes() ==
+              (split ? index.precise_codes_ : index.raw_vector_));
+    }
+
+    static void
+    CheckSeparatedRouteConnectivity(Pyramid& index) {
+        const auto& root = Root(index);
+        REQUIRE_FALSE(root.routing_->graphs.empty());
+        const auto& graph = root.routing_->graphs.front();
+        const auto route_ids = graph->GetIds();
+        const auto left = std::count_if(
+            route_ids.begin(), route_ids.end(), [](InnerIdType id) { return id % 2 == 0; });
+        REQUIRE(left > 5);
+        REQUIRE(route_ids.size() - left > 5);
+
+        std::set<InnerIdType> reached{root.entry_point_};
+        std::vector<InnerIdType> pending{root.entry_point_};
+        Vector<InnerIdType> neighbors(index.allocator_);
+        while (not pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            graph->GetNeighbors(id, neighbors);
+            for (auto neighbor : neighbors) {
+                if (reached.insert(neighbor).second) {
+                    pending.push_back(neighbor);
+                }
+            }
+        }
+        REQUIRE(reached.size() == route_ids.size());
     }
 
     static IndexNode&
@@ -2806,7 +2889,7 @@ TEST_CASE("Pyramid parallel routing preserves results and distance phases",
     vsag::SearchRequest request;
     request.query_ = query;
     request.topk_ = 10;
-    request.expected_labels_ = {37};
+    request.expected_labels_.assign(1, 37);
     request.params_str_ = R"({"pyramid":{"ef_search":512,"subindex_ef_search":512}})";
     const auto serial = fixture.index->SearchWithRequest(request);
     REQUIRE(serial->GetDim() == 10);
@@ -2908,7 +2991,109 @@ TEST_CASE("Pyramid joins accepted node tasks before reporting failures",
     pool->before_task = {};
     CHECK(pool->running == 0);
 }
-TEST_CASE("Pyramid adaptive PiPNN reuses the shared builder for every graph",
+TEST_CASE("Pyramid PiPNN root navigation connects separated neighborhoods",
+          "[ut][pyramid][pipnn][pyramid_route_odescent]") {
+    constexpr uint64_t count = 1536;
+    vsag::IndexCommonParam common;
+    common.dim_ = PYRAMID_TEST_DIM;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type":"fp32", "graph_type":"pipnn", "max_degree":64,
+        "root_graph_type":"multi_layer", "no_build_levels":[1], "build_thread_count":1
+    })");
+    SECTION("single-thread route block sizes") {
+        const auto block_size = GENERATE(7, 0, -1);
+        const auto with_pool = GENERATE(false, true);
+        CAPTURE(block_size, with_pool);
+        if (with_pool) {
+            common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+        }
+        config["build_block_size"].SetInt(block_size);
+    }
+    SECTION("transform ending in RaBitQ without reorder") {
+        config["base_quantization_type"].SetString("tq");
+        config["tq_chain"].SetString("rom, rabitq");
+        config["use_reorder"].SetBool(false);
+    }
+    SECTION("precise RaBitQ without raw storage") {
+        config["precise_quantization_type"].SetString("rabitq");
+        config["use_reorder"].SetBool(true);
+        config["store_raw_vector"].SetBool(false);
+    }
+    vsag::Pyramid index(vsag::Pyramid::CheckAndMappingExternalParam(config, common), common);
+    auto vectors = MakeSeparatedRouteVectors(count);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> paths(count, "tenant");
+    REQUIRE(
+        index.Build(MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count)).empty());
+    vsag::PyramidDuplicateTestPeer::CheckSeparatedRouteConnectivity(index);
+}
+
+TEST_CASE("Pyramid routes with native split precise codes or reuses raw vectors",
+          "[ut][pyramid][pipnn][pyramid_route_odescent]") {
+    const auto split = GENERATE(false, true);
+    const auto store_raw = GENERATE(false, true);
+    const auto threads = GENERATE(1, 4);
+    const bool fast = split && GENERATE(false, true);
+    CAPTURE(split, store_raw, threads, fast);
+    vsag::IndexCommonParam common;
+    common.dim_ = PYRAMID_TEST_DIM;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    auto config = vsag::JsonType::Parse(R"({
+        "graph_type":"pipnn", "root_graph_type":"multi_layer", "persist_source_id":true,
+        "max_degree":64, "no_build_levels":[1], "base_quantization_type":"fp32",
+        "use_reorder":true, "precise_quantization_type":"rabitq"
+    })");
+    config["build_thread_count"].SetInt(threads);
+    config["store_raw_vector"].SetBool(store_raw);
+    auto json = vsag::Pyramid::CheckAndMappingExternalParam(config, common)->ToJson();
+    if (split) {
+        auto precise = json[vsag::PRECISE_CODES_KEY];
+        precise[vsag::CODES_TYPE_KEY].SetString(vsag::RABITQ_SPLIT_CODES);
+        auto quantizer = precise[vsag::QUANTIZATION_PARAMS_KEY];
+        quantizer[vsag::FAST_ENCODE_RABITQ_KEY].SetBool(fast);
+        quantizer[vsag::RABITQ_QUANTIZATION_VERSION_KEY].SetString("split");
+        quantizer[vsag::RABITQ_QUANTIZATION_BITS_PER_DIM_BASE_KEY].SetInt(8);
+        quantizer[vsag::RABITQ_QUANTIZATION_BITS_PER_DIM_FILTER_KEY].SetInt(3);
+        quantizer[vsag::RABITQ_QUANTIZATION_BITS_PER_DIM_QUERY_KEY].SetInt(32);
+    }
+    auto params = std::make_shared<vsag::PyramidParameters>();
+    params->FromJson(json);
+    vsag::PyramidDuplicateTestPeer::ObservedRouteBuild index(params, common);
+    constexpr int64_t count = 1536;
+    auto vectors = MakeSeparatedRouteVectors(count);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> paths(count, "tenant");
+    std::vector<std::string> sources(count);
+    for (int64_t i = 0; i < count; ++i) {
+        sources[i] = std::to_string(i);
+    }
+    auto data = MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count);
+    data->SourceID(sources.data());
+    REQUIRE(index.Build(data).empty());
+    CHECK(index.used_scalar_codes == fast);
+    vsag::PyramidDuplicateTestPeer::CheckPreciseRaBitQRouteStore(index, split, store_raw);
+    vsag::PyramidDuplicateTestPeer::CheckSeparatedRouteConnectivity(index);
+    if (fast && !store_raw && threads > 1) {
+        std::stringstream cache;
+        index.ExportCache(cache);
+        vsag::PyramidDuplicateTestPeer::ObservedRouteBuild warm(params, common);
+        warm.ImportCache(cache);
+        REQUIRE(warm.Build(data).empty());
+        REQUIRE(warm.used_scalar_codes);
+        REQUIRE(warm.CacheHitNodes() > 0);
+        vsag::PyramidDuplicateTestPeer::CheckSeparatedRouteConnectivity(warm);
+    }
+}
+
+TEST_CASE("Pyramid adaptive PiPNN builds root bottom and path graphs",
           "[ut][pyramid][pipnn][pyramid_pipnn_adaptive]") {
     const auto root_type = GENERATE(std::string("single_layer"), std::string("multi_layer"));
     const auto threads = GENERATE(1, 4);
@@ -2973,4 +3158,272 @@ TEST_CASE("Pyramid maps SAQ parameters", "[ut][pyramid][SAQ]") {
     REQUIRE(quantization["saq_avg_bits"].GetFloat() == 4.5F);
     REQUIRE(quantization["saq_segment_count"].GetUint64() == 2);
     REQUIRE_FALSE(quantization["saq_random_rotation"].GetBool());
+}
+
+TEST_CASE("Pyramid fused split searches shared codes across root and path graphs",
+          "[ut][pyramid][pyramid_fused_split]") {
+    const int bits = GENERATE(1, 3);
+    const bool streaming = GENERATE(false, true);
+    const bool duplicates = GENERATE(false, true);
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 192;
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
+        "rabitq_fused_datacell":true,"rabitq_fused_layout":"external_supplement",
+        "rabitq_bits_per_dim_query":32,"use_reorder":true,"max_degree":64,
+        "graph_type":"pipnn","root_graph_type":"multi_layer","index_min_size":8
+    })");
+    config["support_duplicate"].SetBool(duplicates);
+    config["rabitq_bits_per_dim_base"].SetInt(bits);
+    config["rabitq_bits_per_dim_precise"].SetInt(8 - bits);
+    auto create = [&] {
+        return std::make_shared<vsag::Pyramid>(
+            vsag::Pyramid::CheckAndMappingExternalParam(config, common), common);
+    };
+    std::vector<float> rows((count + 1) * dim);
+    std::vector<int64_t> labels(count + 1);
+    std::vector<std::string> paths(count + 1);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> normal;
+    for (auto& v : rows) {
+        v = normal(rng);
+    }
+    for (int64_t i = 0; i <= count; ++i) {
+        labels[i] = 1000 + i;
+        paths[i] = i % 2 == 0 ? "even" : "odd";
+    }
+    auto base = [&](int64_t offset, int64_t n) {
+        return vsag::Dataset::Make()
+            ->NumElements(n)
+            ->Dim(dim)
+            ->Float32Vectors(rows.data() + offset * dim)
+            ->Ids(labels.data() + offset)
+            ->Paths(paths.data() + offset)
+            ->Owner(false);
+    };
+    auto index = create();
+    if (duplicates) {
+        std::copy_n(rows.data() + 2 * dim, dim, rows.data() + 4 * dim);
+    }
+    REQUIRE(index->Build(base(0, count)).empty());
+    REQUIRE(index->Add(base(count, 1)).empty());
+    REQUIRE(index->UpdateId(labels[count], 9000));
+    std::vector<float> decoded(dim);
+    index->GetFloat32VectorByInnerId(count, decoded.data());
+    REQUIRE(std::all_of(decoded.begin(), decoded.end(), [](float v) { return std::isfinite(v); }));
+
+    auto stats = vsag::JsonType::Parse(index->GetStats());
+    REQUIRE(stats["root_graphs"]["default"]["rabitq_fused_layout"].GetString() ==
+            "external_supplement");
+    auto search = [&](const auto& ix, bool path, int parallelism = 1) {
+        auto q = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Float32Vectors(rows.data() + count * dim)
+                     ->Owner(false);
+        if (path) {
+            q->Paths(&paths[count]);
+        }
+        const auto params =
+            fmt::format(R"({{"pyramid":{{"ef_search":120,"parallelism":{}}}}})", parallelism);
+        const auto result = ix->KnnSearch(q, 5, params, nullptr);
+        REQUIRE(result->GetDim() == 5);
+        std::vector<std::pair<int64_t, float>> found;
+        for (int i = 0; i < 5; ++i) {
+            auto id = result->GetIds()[i];
+            REQUIRE(std::isfinite(result->GetDistances()[i]));
+            if (path) {
+                REQUIRE(id % 2 == 0);
+            }
+            found.emplace_back(id, result->GetDistances()[i]);
+        }
+        REQUIRE(found.front().first == 9000);
+        return found;
+    };
+    const auto global = search(index, false);
+    const auto scoped = search(index, true);
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Float32Vectors(rows.data() + count * dim)
+                     ->Owner(false);
+    auto odd = std::make_shared<PyramidTestFilter>([](int64_t label) { return label % 2 == 1; });
+    auto filtered = index->KnnSearch(query, 5, R"({"pyramid":{"ef_search":120}})", odd);
+    REQUIRE(filtered->GetDim() == 5);
+    for (int64_t i = 0; i < 5; ++i) {
+        REQUIRE(filtered->GetIds()[i] % 2 == 1);
+    }
+    const auto original = rows[0];
+    rows[0] = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE_THROWS_AS(index->Add(base(0, 1)), vsag::VsagException);
+    REQUIRE(index->GetNumElements() == count + 1);
+    rows[0] = original;
+
+    std::stringstream stream;
+    fixtures::TempDir dir("pyramid_fused_supplement");
+    const auto supplement_path = dir.GenerateRandomFile(false);
+    config["base_supplement_io_type"].SetString("async_io");
+    config["base_supplement_file_path"].SetString(supplement_path);
+    auto restored = create();
+    if (streaming) {
+        index->SerializeStreaming(stream);
+        restored->DeserializeStreaming(stream);
+    } else {
+        vsag::IOStreamWriter writer(stream);
+        index->Serialize(writer);
+        vsag::IOStreamReader reader(stream);
+        restored->Deserialize(reader);
+    }
+    restored->SetImmutable();
+    CHECK(search(restored, false) == global);
+    CHECK(search(restored, true) == scoped);
+    CHECK(search(restored, false, 2) == global);
+    CHECK(search(restored, true, 2) == scoped);
+    CHECK(std::filesystem::file_size(supplement_path) > 0);
+    const auto radius = global.back().second + 0.01F;
+    const auto range = [&](const auto& target) {
+        auto result =
+            target->RangeSearch(query, radius, R"({"pyramid":{"ef_search":192}})", nullptr);
+        std::map<int64_t, float> labels_in_range;
+        for (int64_t i = 0; i < result->GetDim(); ++i) {
+            REQUIRE(result->GetDistances()[i] <= radius);
+            labels_in_range.emplace(result->GetIds()[i], result->GetDistances()[i]);
+        }
+        REQUIRE(labels_in_range.count(9000) == 1);
+        return labels_in_range;
+    };
+    CHECK(range(restored) == range(index));
+    REQUIRE_THROWS_WITH(index->UpdateId(99999, 100000),
+                        Catch::Matchers::ContainsSubstring("old label 99999 does not exist"));
+
+    config["rabitq_fused_datacell"].SetBool(false);
+    REQUIRE_THROWS_AS(create(), vsag::VsagException);
+}
+
+TEST_CASE("Pyramid stores fused codes once across named roots and exports an empty trained model",
+          "[ut][pyramid][pyramid_fused_split]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t n = 80;
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_IP;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
+        "rabitq_fused_datacell":true,"rabitq_bits_per_dim_base":3,"rabitq_bits_per_dim_precise":5,
+        "rabitq_bits_per_dim_query":32,"use_reorder":true,"max_degree":64,
+        "graph_type":"pipnn","index_min_size":8,"hierarchies":["site","category"]
+    })");
+    const bool use_e_means = GENERATE(false, true);
+    if (use_e_means) {
+        config[vsag::PYRAMID_RABITQ_FUSED_TRAIN_TYPE].SetString("e_means");
+    }
+    auto param = vsag::Pyramid::CheckAndMappingExternalParam(config, common);
+    auto params = std::dynamic_pointer_cast<vsag::PyramidParameters>(param);
+    REQUIRE(params->fused_use_e_means == use_e_means);
+    vsag::PyramidParameters round_trip;
+    round_trip.FromJson(params->ToJson());
+    REQUIRE(round_trip.fused_use_e_means == use_e_means);
+    auto invalid = config;
+    invalid[vsag::PYRAMID_RABITQ_FUSED_TRAIN_TYPE].SetString("unknown");
+    REQUIRE_THROWS_AS(vsag::Pyramid::CheckAndMappingExternalParam(invalid, common),
+                      vsag::VsagException);
+    invalid[vsag::PYRAMID_RABITQ_FUSED_TRAIN_TYPE].SetString("e_means");
+    invalid["rabitq_fused_datacell"].SetBool(false);
+    REQUIRE_THROWS_AS(vsag::Pyramid::CheckAndMappingExternalParam(invalid, common),
+                      vsag::VsagException);
+    auto index = std::make_shared<vsag::Pyramid>(param, common);
+    std::vector<float> rows(n * dim);
+    std::vector<int64_t> labels(n);
+    std::vector<std::string> sites(n, "tenant"), categories(n, "item");
+    std::mt19937 rng(7);
+    std::normal_distribution<float> norm;
+    for (auto& value : rows) {
+        value = norm(rng);
+    }
+    std::iota(labels.begin(), labels.end(), 100);
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(n)
+                    ->Dim(dim)
+                    ->Ids(labels.data())
+                    ->Float32Vectors(rows.data())
+                    ->Paths("site", sites.data())
+                    ->Paths("category", categories.data())
+                    ->Owner(false);
+    REQUIRE(index->Build(data).empty());
+    const auto stats = vsag::JsonType::Parse(index->GetStats());
+    REQUIRE(stats["root_graphs"]["category"].Contains("rabitq_fused_layout"));
+    REQUIRE_FALSE(stats["root_graphs"]["site"].Contains("rabitq_fused_layout"));
+    for (bool streaming : {false, true}) {
+        std::stringstream snapshot;
+        auto loaded = std::make_shared<vsag::Pyramid>(param, common);
+        if (streaming) {
+            index->SerializeStreaming(snapshot);
+            loaded->DeserializeStreaming(snapshot);
+        } else {
+            vsag::IOStreamWriter output(snapshot);
+            index->Serialize(output);
+            vsag::IOStreamReader input(snapshot);
+            loaded->Deserialize(input);
+        }
+        REQUIRE(loaded->GetNumElements() == n);
+    }
+    auto empty = index->ExportModel(common);
+    REQUIRE(empty->GetNumElements() == 0);
+    std::stringstream model;
+    vsag::IOStreamWriter writer(model);
+    empty->Serialize(writer);
+    auto restored = std::make_shared<vsag::Pyramid>(param, common);
+    vsag::IOStreamReader reader(model);
+    restored->Deserialize(reader);
+    REQUIRE(restored->Add(data).empty());
+    for (const auto& name : {"site", "category"}) {
+        auto query = vsag::Dataset::Make()
+                         ->NumElements(1)
+                         ->Dim(dim)
+                         ->Float32Vectors(rows.data())
+                         ->Owner(false);
+        auto search = vsag::JsonType::Parse(R"({"pyramid":{"ef_search":80}})");
+        search["pyramid"]["hierarchies"].SetJson(
+            vsag::JsonType::Parse(fmt::format("[\"{}\"]", name)));
+        for (const auto& target : {index, restored}) {
+            const auto result = target->KnnSearch(query, 1, search.Dump(), nullptr);
+            REQUIRE(result->GetDim() == 1);
+            REQUIRE(result->GetIds()[0] == labels[0]);
+        }
+    }
+
+    // Import the cold NSW graph so every root row goes through cached refinement.
+    auto nsw = config;
+    nsw["graph_type"].SetString("nsw");
+    nsw["fast_encode_rabitq"].SetBool(true);
+    const auto nsw_param = vsag::Pyramid::CheckAndMappingExternalParam(nsw, common);
+    std::vector<std::string> sources(n);
+    std::transform(labels.begin(), labels.end(), sources.begin(), [](int64_t id) {
+        return std::to_string(id);
+    });
+    data->SourceID(sources.data());
+    auto cold = std::make_shared<vsag::Pyramid>(nsw_param, common);
+    REQUIRE(cold->Build(data).empty());
+    std::stringstream cache;
+    cold->ExportCache(cache);
+    auto warm = std::make_shared<vsag::Pyramid>(nsw_param, common);
+    warm->ImportCache(cache);
+    REQUIRE(warm->Build(data).empty());
+    const auto warm_stats = vsag::JsonType::Parse(warm->GetStats());
+    REQUIRE(warm_stats["build_cache_hit_rate"].GetFloat() == 1.0F);
+    REQUIRE(warm_stats["build_cache_restored_edges"].GetUint64() > 0);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(dim)->Float32Vectors(rows.data())->Owner(false);
+    const auto result = warm->KnnSearch(
+        query, 1, R"({"pyramid":{"ef_search":80,"hierarchies":["category"]}})", nullptr);
+    REQUIRE(result->GetDim() == 1);
+    CHECK(result->GetIds()[0] == labels[0]);
 }

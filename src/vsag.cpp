@@ -131,6 +131,13 @@ version() {
     return VSAG_VERSION;
 }
 
+namespace {
+// Release verification reads this delimited marker from the shipped libraries. version() is not
+// reachable through the C ABI, and an optimizing build may materialize a short literal as an
+// immediate, so the plain version string is not reliably present in .rodata.
+__attribute__((used)) const char K_VERSION_MARKER[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;
+}  // namespace
+
 bool
 init() {
 #ifndef NDEBUG
@@ -151,12 +158,16 @@ init() {
         ss << "\ncpu sse >> " << simd_status.sse();
         ss << "\ncpu avx >> " << simd_status.avx();
         ss << "\ncpu avx2 >> " << simd_status.avx2();
+        ss << "\ncpu avxvnni >> " << simd_status.avxvnni();
         ss << "\ncpu avx512f >> " << simd_status.avx512f();
         ss << "\ncpu avx512dq >> " << simd_status.avx512dq();
         ss << "\ncpu avx512bw >> " << simd_status.avx512bw();
         ss << "\ncpu avx512vl >> " << simd_status.avx512vl();
+        ss << "\ncpu avx512vnni >> " << simd_status.avx512vnni();
         ss << "\ncpu avx512vpopcntdq >> " << simd_status.avx512vpopcntdq();
+        ss << "\ncpu amx >> " << simd_status.amx();
         ss << "\ncpu neon >> " << simd_status.neon();
+        ss << "\ncpu neondotprod >> " << simd_status.neondotprod();
         ss << "\ncpu sve >> " << simd_status.sve();
         ss << "\n====vsag init done====";
         logger::info(ss.str());

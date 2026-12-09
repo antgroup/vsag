@@ -44,6 +44,7 @@ HGraph 的构建参数使用通用的 `index_param` 键（参见 `examples/cpp/1
 |------|-------|------|
 | `adaptive_pruning` | `false` | 实验性 NSW 底层正向/反向 L2 剪枝；详见 [HGraph](../indexes/hgraph.md#实验性自适应剪枝) |
 | `max_degree` | 16~48 | 每节点最大出边数 |
+| `mci_clique_retirement_interval` | `0`（关闭） | 非负整数。设为 `1` 时，每次单条 Add 后检查并整团淘汰冗余团。设为更大的值时，单条 Add 使物理行数达到该间隔的整数倍才全量检查。详见 [MCI 维护指南](../advanced/hgraph_mci_companion.md)。 |
 | `ef_construction` | 200~500 | 构建阶段候选集大小，越大召回越高、构建越慢 |
 | `alpha` | `1.0` | 最终 robust pruning 的系数；PiPNN 要求有限且不小于 `1.0` |
 | `base_quantization_type` | `fp32` / `fp16` / `bf16` / `sq8` / `sq8_local` / `sq4_local` / `sq4` / `pq` / `rabitq` / `saq` / `tq` | 主存储的量化策略；具体行为及各索引限制见[量化章节](../quantization/) |
@@ -85,11 +86,12 @@ HGraph float32 L2/IP/cosine 的 `base_quantization_type` 和 `precise_quantizati
 | `pipnn_leaf_neighbor_count` | `5` | 每个点在每个叶子中贡献的最近候选数，必须为正数；过小叶子至少使用 `4` |
 | `pipnn_hash_plane_count` | `12` | 方向 hash 位数，范围 `[1, 15]`，且 `max_degree <= 2^pipnn_hash_plane_count` |
 | `pipnn_reservoir_size` | `64` | 最终剪枝前每个点的候选容量，必须为正数；实际容量为 `max(value, max_degree)` 且不能超过 `65535` |
+| `pipnn_build_quantization_type` | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与 SIMD 加速，要求 `dim <= 65535`，仅影响初始 `Build`） |
 
 现有的 `alpha` 字段控制 PiPNN 的最终 robust pruning。`ef_construction` 只调节 NSW，
 对 PiPNN 不生效。
 
-HGraph 还支持实验性的 L2 参数 `pipnn_adaptive_pruning`（默认 `false`）和 `pipnn_adaptive_pruning_adjust_step`（默认 `0.06`），在首次 `Build` 时逐点调整最终剪枝阈值。详情见 [HGraph 动态 PiPNN 剪枝](../indexes/hgraph.md)。Pyramid 未暴露这两个选项。
+HGraph 还支持实验性的 L2 参数 `pipnn_adaptive_pruning`（默认 `false`）和 `pipnn_adaptive_pruning_adjust_step`（默认 `0.06`），在首次 `Build` 时逐点调整最终剪枝阈值。详情见 [HGraph 动态 PiPNN 剪枝](../indexes/hgraph.md)。Pyramid 也公开了这两个选项，见其[构建参数表](../indexes/pyramid.md#构建参数)。
 
 搜索时：
 
@@ -148,12 +150,13 @@ LazyHGraph 只支持 `dtype: "float32"`。搜索参数使用 `hgraph` 对象，�
 ```json
 {
     "ivf": {
-        "nlist": 4096,
-        "base_quantization_type": "sq8",
-        "nprobe": 32
+        "buckets_count": 4096,
+        "base_quantization_type": "sq8"
     }
 }
 ```
+
+完整构建参数表见 [IVF 索引页](../indexes/ivf.md)。
 
 ## Brute Force
 
@@ -161,9 +164,12 @@ LazyHGraph 只支持 `dtype: "float32"`。搜索参数使用 `hgraph` 对象，�
 {"brute_force": {}}
 ```
 
-无需额外参数。
+量化、IO 和线程池参数均可在 `index_param` 下配置，
+完整参数表见 [BruteForce 索引页](../indexes/brute_force.md)。
 
 ## Pyramid
+
+启用融合 RaBitQ 时，设置 `rabitq_fused_datacell=true` 和 `rabitq_fused_layout="external_supplement"`。`rabitq_fused_train_type` 可选 `kmeans`（默认）或 `e_means`。完整的 3+5 配置和磁盘补码加载参数见 [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split)。
 
 `adaptive_pruning` 默认值为 `false`。实验性 NSW 底图正向/反向 L2 剪枝配置见 [Pyramid](../indexes/pyramid.md#实验性-nsw-自适应剪枝)。
 
@@ -191,8 +197,9 @@ Pyramid 构建参数同样放在 `index_param` 下：
 
 MRLE 与 split RaBitQ 组合使用 `base_quantization_type: "tq"`、
 `tq_chain: "mrle, rabitq"`、`mrle_dim`，以及
-`rabitq_bits_per_dim_base`/`rabitq_bits_per_dim_precise`。该配置会自动从 split base codes
-精排，并保留原始 FP32 向量供仅解码路径使用。完整配置及存储/召回权衡见
+`rabitq_bits_per_dim_base`/`rabitq_bits_per_dim_precise`。该配置会从 split base codes 精排，且 **不** 保留原始 FP32 向量：Pyramid 只在变换量化器需要 raw 向量
+**且** 不是「MRLE + RaBitQ split」这一组合时才自动打开 `store_raw_vector`（`RequiresRawVectorForTransformQuantizer`
+为真而 `RequiresRawVectorForMRLERaBitQSplit` 为假）。HGraph 在该组合下则会自动打开。完整配置及存储/召回权衡见
 [Pyramid 页面](../indexes/pyramid.md)。
 
 ## SINDI（稀疏向量）

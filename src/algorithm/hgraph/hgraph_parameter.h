@@ -47,6 +47,7 @@ struct HGraphMCIParameters {
     std::string knng_source{HGRAPH_MCI_KNNG_SOURCE_HGRAPH};
     std::string knng_path{};
     float incremental_join_ratio_threshold{0.6F};
+    uint64_t clique_retirement_interval{0};  // Zero disables whole-clique retirement.
     uint64_t incremental_degree_min{50};
     uint64_t incremental_degree_n_divisor{10000};
     uint64_t incremental_degree_mcs_divisor{2};
@@ -81,6 +82,9 @@ public:
     CheckCompatibility(const ParamPtr& other) const override;
 
 public:
+    std::string merge_strategy{"odescent"};
+    uint64_t fgim_refinement_iterations{4};
+
     FlattenInterfaceParamPtr base_codes_param{nullptr};
     GraphInterfaceParamPtr bottom_graph_param{nullptr};
     SparseGraphDatacellParamPtr hierarchical_graph_param{nullptr};
@@ -94,6 +98,7 @@ public:
     bool ignore_reorder{false};
     bool build_by_base{false};
     bool rabitq_fused_datacell{false};
+    bool external_fused_supplement{false};
 
     uint64_t ef_construction{400};
     uint64_t resize_increase_count_bit{DEFAULT_RESIZE_INCREASE_COUNT_BIT};
@@ -125,11 +130,30 @@ public:
     FromParsedJson(const JsonType& params);
 
 public:
+    // Alpha of the distance early stop for a bottom-graph search of width ef: the explicit alpha,
+    // or DefaultDistanceEarlyStopAlpha(k) when it is omitted; 0 when early_stop is off or ef is at
+    // most DISTANCE_EARLY_STOP_MIN_EF_TO_K * k.
+    [[nodiscard]] float
+    DistanceEarlyStopAlpha(uint64_t ef, int64_t k) const;
+
+    // 1.85 at k = 1, 1.5 at k = 10 and 1.15 for k >= 100, linear in log10(k) in between. A larger
+    // k puts the k-th distance farther out, so the same ratio stops later.
+    static float
+    DefaultDistanceEarlyStopAlpha(int64_t k);
+
+    // With ef this close to k the rule seldom ends a search early, while its own top-k state still
+    // costs time, so such searches run without it.
+    static constexpr double DISTANCE_EARLY_STOP_MIN_EF_TO_K = 1.25;
+
     int64_t ef_search{30};
     uint32_t hops_limit{std::numeric_limits<uint32_t>::max()};
+    bool early_stop{false};
+    float early_stop_alpha{0.0F};  // 0 when early_stop omits alpha
     bool use_reorder{false};
     bool use_extra_info_filter{false};
     bool rabitq_one_bit_search{false};
+    bool has_rabitq_one_bit_search{false};
+    uint32_t rabitq_rerank_candidates{0};
     bool use_mci{true};
     // Dynamic neighbor traversal: expand the sparse Hgraph neighbors and the MCI
     // clique members inside one traversal, with the MCI part bounded by the

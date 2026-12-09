@@ -1,3 +1,5 @@
+# The PR router calls this workflow after selecting the Team route.
+# Admission hashes the raw workflow files, so comment edits require digest review.
 name: Team CI
 
 on:
@@ -9,6 +11,15 @@ on:
       runner:
         type: string
         default: vsag-linux-x64
+      slot-app-id:
+        type: string
+        default: ''
+      approval-enforced:
+        type: boolean
+        default: false
+      admitted-head-sha:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -18,6 +29,7 @@ env:
   TEAM_ARTIFACTS: /__ci/artifacts
   TEAM_IMAGE: ${{ inputs.image }}
   TEAM_REPOSITORY_ID: ${{ github.repository_id }}
+  # The head SHA identifies the PR revision. The test SHA identifies the checkout.
   TEAM_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
   TEAM_TEST_SHA: ${{ github.sha }}
   OMP_NUM_THREADS: '2'
@@ -31,10 +43,10 @@ jobs:
     outputs:
       cpp: ${{ steps.changes.outputs.cpp }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: changes
         with:
           filters: |
@@ -56,6 +68,8 @@ jobs:
 
   checks:
     name: Team Format and Helper Checks
+    # Run formatting and helper checks on GitHub-hosted capacity so they can
+    # finish while the internal slot request is queued.
     needs: changes
     if: needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-24.04
@@ -71,7 +85,7 @@ jobs:
     steps:
       - name: Prepare writable check home
         run: mkdir -p "$HOME"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -93,6 +107,7 @@ jobs:
           python3 -m unittest tests/scripts/test_asan_artifact_workflow.py
           python3 -m unittest tests/scripts/test_toolchain_compatibility.py
           python3 -m unittest tests/scripts/test_python_license.py
+          python3 -m unittest tests/scripts/test_daily_workflow.py
           python3 -m unittest tests/scripts/test_team_test_shards.py
           python3 -m unittest tests/scripts/test_team_test_timings.py
           python3 -m unittest tests/scripts/test_team_mixed.py
@@ -103,11 +118,374 @@ jobs:
           python3 -m unittest tests/scripts/test_compatibility_inputs.py
           python3 -m unittest tests/scripts/test_compatibility_cache.py
 
+  slot:
+    name: Acquire Team CI slot
+    # Read the dispatcher's receipt for this exact run attempt before selecting
+    # a self-hosted runner. When approval enforcement is enabled without a slot
+    # dispatcher (legacy vsag-team-vm queue), this hosted job still re-verifies
+    # live PR state and dual-bot approval/override before build starts.
+    needs: changes
+    if: (inputs.slot-app-id != '' || inputs.approval-enforced) && needs.changes.outputs.cpp == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    outputs:
+      runner: ${{ steps.wait.outputs.runner }}
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        id: wait
+        env:
+          SLOT_APP_ID: ${{ inputs.slot-app-id }}
+          APPROVAL_ENFORCED: ${{ inputs.approval-enforced }}
+          ADMITTED_HEAD_SHA: ${{ inputs.admitted-head-sha }}
+        with:
+          script: |
+            const expected = {
+              appId: process.env.SLOT_APP_ID || "",
+              repository: `${context.repo.owner}/${context.repo.repo}`,
+              repositoryId: String(context.payload.repository?.id),
+              pullRequest: String(context.payload.pull_request?.number),
+              runId: process.env.GITHUB_RUN_ID,
+              attempt: process.env.GITHUB_RUN_ATTEMPT,
+              headSha: process.env.TEAM_HEAD_SHA,
+              testSha: process.env.TEAM_TEST_SHA,
+            };
+            const approvalEnforced = process.env.APPROVAL_ENFORCED === "true";
+            const admittedHeadSha = process.env.ADMITTED_HEAD_SHA || "";
+            const hasSlotDispatcher = expected.appId !== "";
+            const decimal = /^[1-9][0-9]{0,19}$/;
+            const sha = /^[a-f0-9]{40}$/;
+            if ((context.eventName !== "pull_request" && context.eventName !== "pull_request_review") ||
+                expected.repository !== "antgroup/vsag" ||
+                context.payload.pull_request?.base?.ref !== "main" ||
+                (!hasSlotDispatcher && !approvalEnforced) ||
+                (hasSlotDispatcher && !decimal.test(expected.appId)) ||
+                !["repositoryId", "pullRequest", "runId", "attempt"].every(k => decimal.test(expected[k])) ||
+                !sha.test(expected.headSha) || !sha.test(expected.testSha) ||
+                (approvalEnforced && admittedHeadSha !== expected.headSha)) {
+              throw new Error("Invalid Team CI slot context");
+            }
+
+            // BEGIN SLOT RECEIPT
+            function readReceipt(checks, expected, prefix) {
+              const name = "Team CI slot allocation";
+              const id = `${prefix}pr/${expected.repositoryId}/${expected.runId}/${expected.attempt}`;
+              const selected = checks.filter(check =>
+                check.name === name && String(check.app?.id) === expected.appId && check.external_id === id
+              );
+              if (selected.length > 1) throw new Error("Duplicate Team CI receipts");
+              if (selected.length === 0) return null;
+              const check = selected[0];
+              if (check.head_sha !== expected.testSha || check.status !== "completed" || check.conclusion !== "neutral") {
+                throw new Error("Team CI receipt has an invalid check identity");
+              }
+              const text = check.output?.text;
+              if (typeof text !== "string" || text.length > 4096) throw new Error("Invalid Team CI receipt size");
+              const value = JSON.parse(text);
+              const keys = ["repository", "repositoryId", "pullRequest", "runId", "attempt", "headSha", "testSha"];
+              if (value?.schemaVersion !== 1 || keys.some(key => value[key] !== expected[key])) {
+                throw new Error("Team CI receipt does not match this PR attempt");
+              }
+              return value;
+            }
+
+            function readReviewRejection(checks, expected) {
+              const value = readReceipt(checks, expected, "review/");
+              if (!value) return false;
+              if (value.reason !== "workflow-review-required") {
+                throw new Error("Unknown Team CI review rejection");
+              }
+              return true;
+            }
+
+            function readAllocation(checks, expected, nowMs) {
+              const value = readReceipt(checks, expected, "");
+              if (!value) return null;
+              if (!Number.isSafeInteger(value.observedAtMs) || !Number.isSafeInteger(value.expiresAtMs) ||
+                  value.observedAtMs <= 0 || value.observedAtMs > nowMs || value.expiresAtMs <= value.observedAtMs ||
+                  typeof value.runner !== "string" || value.runner.length > 63 ||
+                  !/^vsag-linux-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.runner) ||
+                  typeof value.slot !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(value.slot) ||
+                  typeof value.allocationId !== "string" || !/^[a-f0-9]{32}$/.test(value.allocationId)) {
+                throw new Error("Malformed Team CI allocation receipt");
+              }
+              if (nowMs >= value.expiresAtMs) return null;
+              return {runner: value.runner, slot: value.slot, allocationId: value.allocationId};
+            }
+            // END SLOT RECEIPT
+
+            const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
+            // BEGIN APPROVAL POLICY VALIDATOR
+            const validateApprovalPolicy = (raw) => {
+              const policy = JSON.parse(raw);
+              if (!policy || Array.isArray(policy) || typeof policy !== 'object') {
+                throw new Error('approval policy must be a JSON object');
+              }
+              const keys = Object.keys(policy).sort().join(',');
+              if (keys !== 'enabled,pilot_prs,required_reviewers') {
+                throw new Error('approval policy schema mismatch');
+              }
+              if (typeof policy.enabled !== 'boolean') {
+                throw new Error('approval policy enabled must be a boolean');
+              }
+              if (policy.pilot_prs !== null) {
+                if (!Array.isArray(policy.pilot_prs) || policy.pilot_prs.length > 1000 ||
+                    !policy.pilot_prs.every(n => Number.isSafeInteger(n) && n > 0)) {
+                  throw new Error('approval policy pilot_prs must be null or positive PR numbers');
+                }
+              }
+              if (!Array.isArray(policy.required_reviewers) ||
+                  policy.required_reviewers.length < 1 || policy.required_reviewers.length > 20) {
+                throw new Error('approval policy required_reviewers must be a non-empty array');
+              }
+              const seenIds = new Set();
+              const seenLogins = new Set();
+              for (const reviewer of policy.required_reviewers) {
+                if (!reviewer || Array.isArray(reviewer) || typeof reviewer !== 'object' ||
+                    Object.keys(reviewer).sort().join(',') !== 'id,login' ||
+                    !Number.isSafeInteger(reviewer.id) || reviewer.id <= 0 ||
+                    typeof reviewer.login !== 'string' || !LOGIN_RE.test(reviewer.login)) {
+                  throw new Error('invalid required_reviewers entry');
+                }
+                const lower = reviewer.login.toLowerCase();
+                if (seenIds.has(reviewer.id) || seenLogins.has(lower)) {
+                  throw new Error('duplicate required_reviewers entry');
+                }
+                seenIds.add(reviewer.id);
+                seenLogins.add(lower);
+              }
+              return policy;
+            };
+            // END APPROVAL POLICY VALIDATOR
+
+            async function verifyLiveApproval() {
+              const {data: pr} = await github.rest.pulls.get({
+                owner: "antgroup",
+                repo: "vsag",
+                pull_number: Number(expected.pullRequest),
+              });
+              if (pr.state !== "open" || pr.draft ||
+                  pr.base?.repo?.full_name !== "antgroup/vsag" ||
+                  pr.base?.ref !== "main" ||
+                  pr.head?.sha !== expected.headSha) {
+                core.setFailed(`Team CI aborted before execution: PR #${expected.pullRequest} state or head SHA changed while queued.`);
+                return false;
+              }
+              const {data: main} = await github.rest.repos.getCommit({
+                owner: "antgroup",
+                repo: "vsag",
+                ref: "main",
+              });
+              const {data: policyFile} = await github.rest.repos.getContent({
+                owner: "antgroup",
+                repo: "vsag",
+                path: ".github/ci-approval.json",
+                ref: main.sha,
+              });
+              if (policyFile.type !== "file" || policyFile.encoding !== "base64" ||
+                  !Number.isSafeInteger(policyFile.size) || policyFile.size < 0 || policyFile.size > 16384) {
+                throw new Error("Invalid approval policy file while rechecking queued Team work");
+              }
+              const policy = validateApprovalPolicy(Buffer.from(policyFile.content, "base64").toString("utf8"));
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner: "antgroup",
+                repo: "vsag",
+                pull_number: Number(expected.pullRequest),
+                per_page: 100,
+              });
+              let latestBlockingMs = 0;
+              const dismissedReviewIds = new Set();
+              const headDismissedIds = new Set();
+              const missing = [];
+              for (const reviewer of policy.required_reviewers) {
+                const relevant = (reviews || []).filter(r =>
+                  r?.user?.id === reviewer.id &&
+                  ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(String(r.state || "").toUpperCase())
+                );
+                relevant.sort((a, b) => {
+                  const ta = Date.parse(a.submitted_at || "") || 0;
+                  const tb = Date.parse(b.submitted_at || "") || 0;
+                  if (ta !== tb) return ta - tb;
+                  return (Number(a.id) || 0) - (Number(b.id) || 0);
+                });
+                for (const r of relevant) {
+                  const st = String(r.state || "").toUpperCase();
+                  if (st === "CHANGES_REQUESTED") {
+                    const ts = Date.parse(r.submitted_at || "");
+                    if (Number.isFinite(ts) && ts > latestBlockingMs) latestBlockingMs = ts;
+                  } else if (st === "DISMISSED") {
+                    const revId = Number(r.id);
+                    if (Number.isSafeInteger(revId) && revId > 0) {
+                      dismissedReviewIds.add(revId);
+                      if (r.commit_id === expected.headSha) headDismissedIds.add(revId);
+                    }
+                  }
+                }
+                const latest = relevant[relevant.length - 1];
+                if (!latest || String(latest.state || "").toUpperCase() !== "APPROVED" || latest.commit_id !== expected.headSha) {
+                  missing.push(`@${reviewer.login}`);
+                }
+              }
+              if (missing.length > 0) {
+                const overrideChecks = await github.paginate(github.rest.checks.listForRef, {
+                  owner: "antgroup",
+                  repo: "vsag",
+                  ref: expected.headSha,
+                  check_name: "PR CI Emergency Override",
+                  app_id: 15368,
+                  filter: "all",
+                  per_page: 100,
+                });
+                const prefix = `override/pr/${expected.repositoryId}/${expected.pullRequest}/${expected.headSha}/`;
+                const overrideCandidates = (overrideChecks || [])
+                  .filter(c =>
+                    c?.name === "PR CI Emergency Override" && c?.app?.id === 15368 &&
+                    c?.head_sha === expected.headSha && c?.status === "completed" &&
+                    c?.conclusion === "neutral" && typeof c?.external_id === "string" &&
+                    c.external_id.startsWith(prefix) && typeof c?.output?.text === "string" &&
+                    c.output.text.length <= 4096
+                  )
+                  .sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+                let latestRevocationMs = latestBlockingMs;
+                if (overrideCandidates.length > 0 && dismissedReviewIds.size > 0) {
+                  const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                    owner: "antgroup",
+                    repo: "vsag",
+                    issue_number: Number(expected.pullRequest),
+                    per_page: 100,
+                  });
+                  const matchedDismissedIds = new Set();
+                  for (const ev of timeline || []) {
+                    if (ev?.event !== "review_dismissed") continue;
+                    const revId = Number(ev?.dismissed_review?.review_id);
+                    if (!dismissedReviewIds.has(revId)) continue;
+                    const ts = Date.parse(ev.created_at || "");
+                    if (!Number.isFinite(ts)) {
+                      throw new Error("Dismissed review timeline event timestamp unavailable");
+                    }
+                    matchedDismissedIds.add(revId);
+                    if (ts > latestRevocationMs) latestRevocationMs = ts;
+                  }
+                  for (const headDismissedId of headDismissedIds) {
+                    if (!matchedDismissedIds.has(headDismissedId)) {
+                      throw new Error("Dismissed review timestamp unavailable in PR timeline");
+                    }
+                  }
+                }
+                let overrideValid = false;
+                const cmdRe = /^\/ci[ \t]+emergency-run[ \t]+([0-9a-f]{40})[ \t]+([^\r\n]+)$/;
+                for (const c of overrideCandidates) {
+                  let payload;
+                  try { payload = JSON.parse(c.output.text); } catch { continue; }
+                  const grantedMs = Date.parse(payload?.grantedAt || "");
+                  if (!payload || payload.schemaVersion !== 1 ||
+                      payload.repository !== "antgroup/vsag" ||
+                      payload.repositoryId !== expected.repositoryId ||
+                      payload.pullRequest !== expected.pullRequest ||
+                      payload.headSha !== expected.headSha ||
+                      !decimal.test(String(payload.commentId)) ||
+                      !decimal.test(String(payload.workflowRunId)) ||
+                      c.external_id !== `${prefix}${payload.commentId}` ||
+                      !Number.isFinite(grantedMs) ||
+                      (latestRevocationMs > 0 && latestRevocationMs >= grantedMs)) {
+                    continue;
+                  }
+                  const {data: run} = await github.rest.actions.getWorkflowRun({
+                    owner: "antgroup", repo: "vsag", run_id: Number(payload.workflowRunId),
+                  });
+                  if (run?.event !== "issue_comment" || run?.head_branch !== "main" ||
+                      run?.head_repository?.full_name !== "antgroup/vsag" ||
+                      run?.path !== ".github/workflows/pr-ci-emergency.yml" ||
+                      run?.status !== "completed" || run?.conclusion !== "success" ||
+                      (run?.run_attempt !== undefined && run.run_attempt !== 1) ||
+                      run?.actor?.login?.toLowerCase() !== String(payload.actor || "").toLowerCase()) {
+                    continue;
+                  }
+                  const {data: comment} = await github.rest.issues.getComment({
+                    owner: "antgroup", repo: "vsag", comment_id: Number(payload.commentId),
+                  });
+                  const cmdMatch = (typeof comment?.body === "string" ? comment.body.trim() : "").match(cmdRe);
+                  if (cmdMatch && cmdMatch[1] === expected.headSha &&
+                      cmdMatch[2].trim() === String(payload.reason || "").trim() &&
+                      (typeof comment?.created_at !== "string" || comment.created_at === payload.grantedAt) &&
+                      typeof comment?.issue_url === "string" &&
+                      comment.issue_url.endsWith(`/repos/antgroup/vsag/issues/${expected.pullRequest}`) &&
+                      comment?.user?.login?.toLowerCase() === String(payload.actor || "").toLowerCase()) {
+                    overrideValid = true;
+                    break;
+                  }
+                }
+                if (!overrideValid) {
+                  core.setFailed(`Team CI aborted before execution: required bot approval no longer holds for ${expected.headSha} (missing: ${missing.join(", ")}).`);
+                  return false;
+                }
+              }
+              return true;
+            }
+
+            if (!hasSlotDispatcher) {
+              core.info("Legacy Team queue (no slot dispatcher): re-verifying live approval before build.");
+              await verifyLiveApproval();
+              return;
+            }
+
+            const deadline = Date.now() + 55 * 60 * 1000;
+            const retryable = new Set([404, 408, 429, 500, 502, 503, 504]);
+            let lastApiStatus = null;
+            core.info("Waiting for the trusted Team CI dispatcher to allocate a slot.");
+            while (Date.now() < deadline) {
+              let checks;
+              try {
+                checks = await github.paginate(github.rest.checks.listForRef, {
+                  ...context.repo,
+                  ref: expected.testSha,
+                  check_name: "Team CI slot allocation",
+                  app_id: Number(expected.appId),
+                  filter: "all",
+                  per_page: 100,
+                });
+                lastApiStatus = null;
+              } catch (error) {
+                if (!retryable.has(error.status)) throw error;
+                lastApiStatus = error.status;
+              }
+              if (checks) {
+                if (readReviewRejection(checks, expected)) {
+                  core.setFailed("Team CI blocked because the workflow digest has not been approved. @wxyucs must review the workflow changes and append the trusted digest for this PR, then select Re-run all jobs.");
+                  return;
+                }
+                const receipt = readAllocation(checks, expected, Date.now());
+                if (receipt) {
+                  if (approvalEnforced && !(await verifyLiveApproval())) {
+                    return;
+                  }
+                  core.setOutput("runner", receipt.runner);
+                  core.info(`Assigned Team CI slot ${receipt.slot}`);
+                  return;
+                }
+              }
+              await new Promise(resolve => setTimeout(resolve, 30000));
+            }
+            if (lastApiStatus !== null) {
+              throw new Error(`Team CI slot wait expired while the GitHub Checks API was unavailable (HTTP ${lastApiStatus}). Verify GitHub API access and rerun all jobs.`);
+            }
+            throw new Error("Team CI slot wait expired. Verify the dispatcher and rerun all jobs.");
+
   build:
     name: Team ASan Build
-    needs: changes
-    if: needs.changes.outputs.cpp == 'true'
-    runs-on: ${{ inputs.runner }}
+    # The build is the sole writer of the attempt's shared artifact volume.
+    # It publishes the exact test source and plan alongside the binaries.
+    needs: [changes, slot]
+    if: >-
+      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.cpp == 'true' &&
+      ((inputs.slot-app-id == '' && ((!inputs.approval-enforced && needs.slot.result == 'skipped') || (inputs.approval-enforced && needs.slot.result == 'success'))) ||
+       (inputs.slot-app-id != '' && needs.slot.result == 'success' && needs.slot.outputs.runner != ''))
+    runs-on: ${{ inputs.slot-app-id != '' && needs.slot.outputs.runner || inputs.runner }}
     timeout-minutes: 120
     container:
       image: ${{ inputs.image }}
@@ -128,7 +506,11 @@ jobs:
     steps:
       - name: Prepare writable job home
         run: mkdir -p "$HOME"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        timeout-minutes: 5
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1024'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -237,6 +619,12 @@ jobs:
         run: |
           printf 'leak:libomp.so\nleak:libgomp.so\n' > "$RUNNER_TEMP/omp.supp"
           echo "LSAN_OPTIONS=suppressions=$RUNNER_TEMP/omp.supp" >> "$GITHUB_ENV"
+      - name: Check Nightly functional test ownership
+        env:
+          LD_LIBRARY_PATH: /__ci/artifacts/build/src:/__ci/artifacts/build/tools/autotune
+        run: |
+          python3 scripts/testing/check_daily_functional_inventory.py \
+            "$TEAM_ARTIFACTS/build/tests/functests" "$PWD/ci-logs/nightly-functional-inventory"
       - name: Publish test inventory and shard plan
         env:
           LD_LIBRARY_PATH: /__ci/artifacts/build/src:/__ci/artifacts/build/tools/autotune
@@ -255,12 +643,12 @@ jobs:
               previous[sig] = signal.signal(sig, cancel)
           try:
               # These tools previously ran without a daily filter. Verify equivalence
-              # before placing them in the shared non-daily Catch2 inventory.
+              # before placing them in the shared PR Catch2 inventory.
               for relative in ('tools/eval/eval_dataset_test', 'tools/autotune/autotune_test', 'tests/eval_monitor_test'):
                   binary = (pathlib.Path('build') / relative).resolve()
                   root = (pathlib.Path('ci-logs/tool-inventory') / relative).resolve()
                   default = module.listing(binary, '', 424242, root / 'default', 60, cancelled)
-                  filtered = module.listing(binary, '~[daily]', 424242, root / 'filtered', 60, cancelled)
+                  filtered = module.listing(binary, '~[daily]~[nightly_matrix]', 424242, root / 'filtered', 60, cancelled)
                   assert default == filtered, f'Tool filter changes test scope: {relative}'
           except module.ShardError:
               if received_signal:
@@ -277,6 +665,7 @@ jobs:
             --binary tests/unittests --binary tests/functests \
             --binary tools/eval/eval_dataset_test --binary tools/autotune/autotune_test \
             --binary tests/eval_monitor_test --seed 424242 \
+            --filter '~[daily]~[nightly_matrix]' \
             --examples-directory examples/cpp \
             --context "$TEAM_ARTIFACTS/meta/context.json" \
             --diagnostics-dir "$PWD/ci-logs/inventory" \
@@ -308,7 +697,7 @@ jobs:
           pending.rename(meta / 'complete.json')
           PY
       - name: Upload small test plan
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: team-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -321,7 +710,7 @@ jobs:
           retention-days: 3
       - name: Upload build diagnostics
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: team-build-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-logs/
@@ -331,8 +720,11 @@ jobs:
 
   tests:
     name: Team Test shard ${{ matrix.shard }}
-    needs: build
-    runs-on: ${{ inputs.runner }}
+    # Shards reuse the published build and source from the same attempt.
+    # Each job verifies its read-only mount and prepares a private workspace.
+    needs: [build, slot]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ${{ inputs.slot-app-id != '' && needs.slot.outputs.runner || inputs.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -347,16 +739,16 @@ jobs:
     env:
       HOME: /tmp/ci-home
       LD_LIBRARY_PATH: /__ci/artifacts/build/src:/__ci/artifacts/build/tools/autotune
-      # Temporary: fake-stack checks make repeated graph-fixture shuffles very slow.
-      # TODO: remove after optimizing fixture preparation and validating UAR-on timings.
-      # Keep ASan/UBSan enabled; only stack-use-after-return detection is disabled.
+      # Temporarily disable the ASan fake stack to speed up graph-fixture shuffles.
+      # Other ASan and UBSan checks stay enabled. Restore use-after-return detection
+      # after optimizing fixture setup and measuring with the fake stack enabled.
       ASAN_OPTIONS: detect_stack_use_after_return=0
     steps:
       - name: Prepare writable job home
         run: mkdir -p "$HOME"
       - name: Verify read-only artifacts and execution identity
         id: artifacts
-        # Reused below as approved workflow text, before any exported script runs.
+        # Compatibility uses the same inline checks before executing exported scripts.
         run: &team_consumer_bootstrap |
           test "$(id -u)" != 0
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
@@ -482,7 +874,7 @@ jobs:
           PY
       - name: Upload small test results
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: team-results-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -492,7 +884,7 @@ jobs:
           retention-days: 3
       - name: Upload test diagnostics
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: team-test-diagnostics-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -505,8 +897,10 @@ jobs:
 
   compatibility:
     name: Team Index Compatibility
-    needs: build
-    runs-on: ${{ inputs.runner }}
+    # Check saved indexes against the same build, using the read-only index cache.
+    needs: [build, slot]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ${{ inputs.slot-app-id != '' && needs.slot.outputs.runner || inputs.runner }}
     timeout-minutes: 120
     container:
       image: ${{ inputs.image }}
@@ -554,7 +948,7 @@ jobs:
           PY
       - name: Upload small compatibility result
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: team-compatibility-result-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-logs/compatibility-result.json
@@ -562,7 +956,7 @@ jobs:
           retention-days: 3
       - name: Upload compatibility diagnostics
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: team-compatibility-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-logs/
@@ -572,6 +966,8 @@ jobs:
 
   summary:
     name: Team Summary
+    # The hosted summary validates small results for this attempt and checks
+    # that the required jobs finished or were intentionally skipped.
     permissions:
       contents: read
       actions: read
@@ -589,26 +985,26 @@ jobs:
       - name: Report skipped Team checks
         if: needs.changes.result == 'success' && needs.changes.outputs.cpp == 'false'
         run: echo 'Team Linux checks skipped because no relevant files changed.' >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: needs.changes.outputs.cpp == 'true'
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Download small test plan
         if: needs.changes.outputs.cpp == 'true' && needs.build.result == 'success'
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v7
         with:
           name: team-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-summary/plan
       - name: Download small test results
         if: needs.changes.outputs.cpp == 'true' && needs.build.result == 'success'
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v7
         with:
           pattern: team-results-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-summary/results
       - name: Download small compatibility result
         if: needs.changes.outputs.cpp == 'true' && needs.build.result == 'success'
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v7
         with:
           name: team-compatibility-result-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-summary/compatibility
@@ -656,7 +1052,7 @@ jobs:
             --output-dir ci-summary/timings
       - name: Upload case and example timing CSVs
         if: ${{ always() && hashFiles('ci-summary/timings/test-timings.csv') != '' }}
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: team-test-timings-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-summary/timings/*.csv
@@ -664,7 +1060,7 @@ jobs:
           retention-days: 30
       - name: Upload merged test summary
         if: ${{ !cancelled() && hashFiles('ci-summary/summary.json') != '' }}
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: team-summary-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-summary/summary.json
@@ -673,7 +1069,7 @@ jobs:
       - name: Download build timing diagnostics
         if: always() && needs.changes.outputs.cpp == 'true'
         continue-on-error: true
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v7
         with:
           name: team-build-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-summary/build

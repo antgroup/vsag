@@ -14,11 +14,35 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 
 #include "basic_types.h"
 
 namespace vsag {
+
+class ByteBuffer;
+class StreamReader;
+class StreamWriter;
+
+// The split datacell owns the fixed-size supplement layout and its selected IO backend.
+class FusedSupplementStorage {
+public:
+    virtual ~FusedSupplementStorage() = default;
+    virtual void
+    ResizeSupplement(InnerIdType capacity) = 0;
+    virtual void
+    WriteSupplement(InnerIdType id, const uint8_t* code) = 0;
+    virtual void
+    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const = 0;
+    virtual void
+    SerializeSupplement(StreamWriter& writer) = 0;
+    virtual void
+    DeserializeSupplement(StreamReader& reader, uint64_t expected_size) = 0;
+    virtual bool
+    SupplementInMemory() const = 0;
+};
 
 inline constexpr uint32_t K_FUSED_CLUSTER_COUNT = 16;
 
@@ -26,6 +50,12 @@ struct RaBitQFusedCodeView {
     const uint8_t* one_bit_code{nullptr};
     const uint8_t* supplement_code{nullptr};
     uint32_t cluster_id{0};
+    std::shared_ptr<ByteBuffer> owned_supplement{};
+
+    [[nodiscard]] bool
+    HasSupplement() const {
+        return supplement_code != nullptr;
+    }
 };
 
 /**
@@ -39,6 +69,11 @@ class RabitQFusedInterface {
 public:
     virtual ~RabitQFusedInterface() = default;
 
+    virtual bool
+    HasExternalSupplement() const {
+        return false;
+    }
+
     [[nodiscard]] virtual bool
     GetFusedCodeView(InnerIdType id, RaBitQFusedCodeView& view) const = 0;
 
@@ -51,11 +86,28 @@ public:
     virtual void
     PrefetchFusedCodes(InnerIdType id, bool include_supplement) const = 0;
 
+    // Used for external storage only. Includes any retained records from failed updates.
+    virtual void
+    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const = 0;
+
+    [[nodiscard]] uint64_t
+    SupplementBatchSize(uint64_t count) const {
+        constexpr uint64_t max_batch_bytes = 256 * 1024;
+        return std::min(count, std::max<uint64_t>(1, max_batch_bytes / FusedSupplementCodeSize()));
+    }
+
     [[nodiscard]] virtual uint64_t
     FusedOneBitCodeSize() const = 0;
 
     [[nodiscard]] virtual uint64_t
     FusedSupplementCodeSize() const = 0;
+
+    // A filter view always exposes the hot code and cluster. With an external supplement
+    // it can omit the cold code. Full-distance evaluation requires a complete view.
+    [[nodiscard]] virtual bool
+    GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
+        return GetFusedCodeView(id, view);
+    }
 };
 
 }  // namespace vsag

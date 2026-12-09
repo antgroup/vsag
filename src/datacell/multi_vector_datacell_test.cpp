@@ -313,6 +313,14 @@ TEST_CASE("MultiVectorDataCell rejects invalid InsertVector inputs", "[ut][Multi
         REQUIRE_THROWS(data_cell->InsertVector(&mv, 0));
     }
 
+    SECTION("nullptr FP16 scratch") {
+        std::vector<uint16_t> tokens(dim, 0x3c00);
+        MultiVector16 document{1, tokens.data()};
+        auto& cell = dynamic_cast<TokenCodeInterface&>(*data_cell);
+        REQUIRE_THROWS(cell.InsertFloat16Document(document, 0, nullptr));
+        REQUIRE(data_cell->TotalCount() == 0);
+    }
+
     SECTION("out-of-range id") {
         bool need_release = false;
         REQUIRE_THROWS(data_cell->GetCodesById(0, need_release));

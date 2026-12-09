@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -1553,11 +1554,11 @@ TestIVFCalcDistanceByIdMissingId(const fixtures::IVFResourcePtr& resource) {
             const auto missing_id = fixtures::get_missing_id(dataset->base_);
             auto distance = index->CalcDistanceById(query->GetFloat32Vectors(), missing_id);
 
-            REQUIRE(distance.has_value());
-            REQUIRE(distance.value() == -1.0F);
+            REQUIRE_FALSE(distance.has_value());
+            REQUIRE(distance.error().type == vsag::ErrorType::INVALID_ARGUMENT);
         });
 }
-IVF_PR_DAILY_CASE("IVF CalcDistanceById missing id returns -1",
+IVF_PR_DAILY_CASE("IVF CalcDistanceById missing id fails",
                   "[ft][distance][ivf]",
                   TestIVFCalcDistanceByIdMissingId)
 
@@ -2782,6 +2783,7 @@ TEST_CASE("IVF custom distance parallel attribute and post filtering",
     vsag::SearchRequest request;
     request.query_ = query;
     request.topk_ = 3;
+    request.profile_ = std::make_shared<vsag::SearchProfile>();
     request.distance_batch_size_ = 7;
     request.enable_attribute_filter_ = true;
     request.attribute_filter_str_ = R"(multi_in(group, "callback", "|"))";
@@ -2819,6 +2821,11 @@ TEST_CASE("IVF custom distance parallel attribute and post filtering",
             REQUIRE(result.value()->GetDistances()[i] == static_cast<float>(i * 4));
         }
         REQUIRE(seen.size() == count / 2 * buckets_per_data);
+        REQUIRE(request.profile_->complete);
+        REQUIRE(request.profile_->workers.size() == parallelism);
+        uint64_t scored = 0;
+        for (const auto& worker : request.profile_->workers) scored += worker.distance_candidates;
+        REQUIRE(scored == seen.size());
         for (auto label : seen) {
             REQUIRE((label >> 16) % 2 == 0);
         }
@@ -3050,6 +3057,7 @@ TEST_CASE("IVF custom distance parallel request without pool falls back",
     vsag::SearchRequest request;
     request.query_ = query;
     request.topk_ = 10;
+    request.profile_ = std::make_shared<vsag::SearchProfile>();
     request.params_str_ = R"({"ivf":{"scan_buckets_count":1,"parallelism":4}})";
     request.distance_batch_size_ = 2;
     const auto caller = std::this_thread::get_id();
@@ -3063,6 +3071,10 @@ TEST_CASE("IVF custom distance parallel request without pool falls back",
     auto result = created.value()->SearchWithRequest(request);
     REQUIRE(result.has_value());
     REQUIRE(on_caller);
+    REQUIRE(request.profile_->complete);
+    REQUIRE(request.profile_->workers.size() == 1);
+    REQUIRE(request.profile_->workers[0].start_ns <= request.profile_->wall.scan_ns);
+    REQUIRE(request.profile_->workers[0].distance_candidates == 3);
     REQUIRE(result.value()->GetDim() == 3);
     for (int64_t i = 0; i < 3; ++i) {
         REQUIRE(result.value()->GetIds()[i] == labels[i]);
@@ -4151,7 +4163,10 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
     REQUIRE(batch_distances.has_value());
     REQUIRE(std::abs(batch_distances.value()->GetDistances()[0] - precise_distance.value()) <
             1e-6F);
-    REQUIRE(batch_distances.value()->GetDistances()[1] == -1.0F);
+    REQUIRE(std::isnan(batch_distances.value()->GetDistances()[1]));
+    REQUIRE(batch_distances.value()->GetValids() != nullptr);
+    REQUIRE(batch_distances.value()->GetValids()[0]);
+    REQUIRE_FALSE(batch_distances.value()->GetValids()[1]);
 
     constexpr int64_t topk = 10;
     constexpr auto search_param =
@@ -4407,7 +4422,9 @@ TEST_CASE("IVF dense native distance contract", "[distance_contract]") {
             REQUIRE(batch.value()->GetNumElements() == 2);
             REQUIRE(batch.value()->GetDim() == 3);
             REQUIRE(std::abs(batch.value()->GetDistances()[0] - raw.value()) < 1e-5F);
-            REQUIRE(batch.value()->GetDistances()[1] == -1.0F);
+            REQUIRE(std::isnan(batch.value()->GetDistances()[1]));
+            REQUIRE(batch.value()->GetValids() != nullptr);
+            REQUIRE_FALSE(batch.value()->GetValids()[1]);
             auto top = index->CalcDistancesById(query, candidates, 3, precise, 2);
             REQUIRE(top.has_value());
             REQUIRE(top.value()->GetDim() == 2);
@@ -4417,6 +4434,36 @@ TEST_CASE("IVF dense native distance contract", "[distance_contract]") {
             query->NumElements(1);
         }
     }
+}
+
+TEST_CASE("IVF CalcDistancesById rejects overflowing distance buffer",
+          "[ft][ivf][distance_contract]") {
+    auto param =
+        fixtures::IVFTestIndex::GenerateIVFBuildParametersString("l2", 16, "fp32", 8, "random");
+    auto created = vsag::Factory::CreateIndex("ivf", param);
+    REQUIRE(created.has_value());
+    auto index = created.value();
+    std::vector<float> values(64 * 16);
+    std::vector<int64_t> labels(64);
+    for (int64_t i = 0; i < 64; ++i) {
+        labels[i] = 100 + i;
+        for (int64_t j = 0; j < 16; ++j) {
+            values[i * 16 + j] = static_cast<float>((i + j) % 23) / 23.0F;
+        }
+    }
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(64)
+                    ->Dim(16)
+                    ->Ids(labels.data())
+                    ->Float32Vectors(values.data())
+                    ->Owner(false);
+    REQUIRE(index->Build(base).has_value());
+    const int64_t candidate = labels[1];
+    const int64_t overflowing_count = (int64_t{1} << 62) + 1;
+    auto public_result =
+        index->CalcDistancesById(values.data(), &candidate, overflowing_count, true, -1);
+    REQUIRE_FALSE(public_result.has_value());
+    REQUIRE(public_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 }
 
 TEST_CASE("IVF rejects unpackaged PQFS flat reorder", "[distance_contract]") {
@@ -4507,4 +4554,348 @@ TEST_CASE("IVF builds with the documented GPU configuration", "[ft][ivf][pr]") {
         REQUIRE(reloaded_result.has_value());
         REQUIRE(ids_of(reloaded_result.value(), topk) == ids);
     }
+}
+
+TEST_CASE_PERSISTENT_FIXTURE(fixtures::IVFTestIndex,
+                             "IVF Build With E-Means Training",
+                             "[ft][ivf][pr]") {
+    auto dim = 64;
+    std::string param = fmt::format(R"(
+    {{
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": {},
+        "index_param": {{
+            "buckets_count": 32,
+            "base_quantization_type": "fp32",
+            "partition_strategy_type": "ivf",
+            "ivf_train_type": "e_means",
+            "e_means_epochs": 3,
+            "train_sample_count": 2048
+        }}
+    }}
+    )",
+                                    dim);
+
+    auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
+    auto dataset = fixtures::IVFTestIndex::pool.GetDatasetAndCreate(dim, 2048, "l2");
+    fixtures::TestIndex::TestBuildIndex(index, dataset, true);
+
+    auto serialize_result = index->Serialize();
+    REQUIRE(serialize_result.has_value());
+    auto restored = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, param, true);
+    REQUIRE(restored->Deserialize(serialize_result.value()).has_value());
+
+    auto search_param = fmt::format(fixtures::search_param_tmp, 32);
+    fixtures::IVFTestIndex::TestGeneral(restored, dataset, search_param, 0.90F);
+}
+
+TEST_CASE("IVF custom distance profiling isolates concurrent requests",
+          "[ft][search][ivf][custom_parallel][profile][pr]") {
+    constexpr int64_t count = 256;
+    constexpr int64_t dim = 4;
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = i << 16;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((i * (d + 1)) % 37);
+        }
+    }
+    auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+        "l2", dim, "fp32", 8, "random", false, 1, false, 4);
+    auto index = fixtures::TestIndex::TestFactory(fixtures::IVFTestIndex::name, params, true);
+    auto base = vsag::Dataset::Make();
+    base->NumElements(count)
+        ->Dim(dim)
+        ->Float32Vectors(vectors.data())
+        ->Ids(labels.data())
+        ->Owner(false);
+    REQUIRE(index->Build(base).has_value());
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = 3;
+    request.params_str_ = R"({"ivf":{"scan_buckets_count":8,"parallelism":4}})";
+    request.distance_batch_size_ = 7;
+    request.enable_filter_ = true;
+    request.filter_ = std::make_shared<AllowEveryFourthLabelFilter>();
+    request.distance_batch_func_ = [](const int64_t* ids, uint64_t n, float* scores) {
+        for (uint64_t i = 0; i < n; ++i) {
+            scores[i] = static_cast<float>(ids[i] >> 16);
+        }
+    };
+    auto plain = index->SearchWithRequest(request);
+    REQUIRE(plain.has_value());
+    {
+        auto first = request;
+        auto second = request;
+        first.profile_ = std::make_shared<vsag::SearchProfile>();
+        second.profile_ = std::make_shared<vsag::SearchProfile>();
+        // Callers are independent of the index's own worker pool.
+        auto a = std::async(std::launch::async, [&] { return index->SearchWithRequest(first); });
+        auto b = std::async(std::launch::async, [&] { return index->SearchWithRequest(second); });
+        auto result_a = a.get();
+        auto result_b = b.get();
+        REQUIRE(result_a.has_value());
+        REQUIRE(result_b.has_value());
+        for (const auto& result : {result_a.value(), result_b.value()}) {
+            REQUIRE(result->GetDim() == 3);
+            for (int64_t k = 0; k < 3; ++k) {
+                REQUIRE(result->GetIds()[k] == plain.value()->GetIds()[k]);
+                REQUIRE(result->GetDistances()[k] == plain.value()->GetDistances()[k]);
+            }
+        }
+        for (const auto& profile : {first.profile_, second.profile_}) {
+            REQUIRE(profile->complete);
+            REQUIRE(profile->wall.total_ns > 0);
+            REQUIRE(profile->wall.scan_ns > 0);
+            REQUIRE(profile->wall.total_ns >= profile->wall.scan_ns);
+            REQUIRE(profile->workers.size() == 4);
+            uint64_t scored = 0, buckets = 0;
+            for (const auto& worker : profile->workers) {
+                scored += worker.distance_candidates;
+                buckets += worker.buckets;
+#if defined(__linux__)
+                REQUIRE(worker.cpu_available);
+#endif
+                REQUIRE(worker.end_ns >= worker.start_ns);
+                REQUIRE(worker.end_ns <= profile->wall.scan_ns);
+                REQUIRE(worker.execution_ns >= worker.distance_callback_ns);
+            }
+            REQUIRE(scored == count);
+            REQUIRE(buckets == 8);
+            const auto report = profile->ToString(42);
+            REQUIRE(report.find("[IVF_PROFILE] query=42") != std::string::npos);
+            REQUIRE(report.find("[IVF_WORKER] query=42 worker=3") != std::string::npos);
+            REQUIRE(report.find("scan_avg_cores=") != std::string::npos);
+            profile->workers[0].cpu_available = false;
+            const auto unavailable = profile->ToString(42);
+            REQUIRE(unavailable.find("worker_cpu_ms=NA") != std::string::npos);
+            REQUIRE(unavailable.find("scan_avg_cores=NA") != std::string::npos);
+        }
+        // Sequential reuse resets the output instead of accumulating a previous query.
+        REQUIRE(index->SearchWithRequest(first).has_value());
+        REQUIRE(first.profile_->complete);
+        uint64_t reused_count = 0;
+        for (const auto& worker : first.profile_->workers)
+            reused_count += worker.distance_candidates;
+        REQUIRE(reused_count == count);
+        first.distance_batch_func_ = [](const int64_t*, uint64_t, float*) {
+            throw std::runtime_error("profile callback failure");
+        };
+        REQUIRE_FALSE(index->SearchWithRequest(first).has_value());
+        REQUIRE_FALSE(first.profile_->complete);
+        REQUIRE(first.profile_->wall.total_ns > 0);
+        first.distance_batch_func_ = request.distance_batch_func_;
+        REQUIRE(index->SearchWithRequest(first).has_value());
+        REQUIRE(first.profile_->complete);
+    }
+    request.profile_ = std::make_shared<vsag::SearchProfile>();
+    auto original_callback = request.distance_batch_func_;
+    std::mutex gate;
+    std::condition_variable condition;
+    bool entered = false, release = false;
+    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+        {
+            std::unique_lock<std::mutex> lock(gate);
+            entered = true;
+            condition.notify_all();
+            condition.wait(lock, [&] { return release; });
+        }
+        original_callback(ids, n, scores);
+    };
+    auto active = std::async(std::launch::async, [&] { return index->SearchWithRequest(request); });
+    bool started;
+    {
+        std::unique_lock<std::mutex> lock(gate);
+        started = condition.wait_for(lock, std::chrono::seconds(10), [&] { return entered; });
+    }
+    // Do not assert before releasing the waiting callback: an assertion unwinds futures.
+    bool rejected = false;
+    if (started) {
+        rejected = not index->SearchWithRequest(request).has_value();
+    }
+    {
+        std::lock_guard<std::mutex> lock(gate);
+        release = true;
+    }
+    condition.notify_all();
+    auto finished = active.get();
+    REQUIRE(started);
+    REQUIRE(rejected);
+    REQUIRE(finished.has_value());
+    REQUIRE(request.profile_->complete);
+    request.distance_batch_func_ = nullptr;
+    REQUIRE_FALSE(index->SearchWithRequest(request).has_value());
+}
+
+TEST_CASE("IVF kmedoids rejects unsupported index configurations", "[ft][ivf][kmedoids][pr]") {
+    const bool gno_imi = GENERATE(false, true);
+    auto build = nlohmann::json::parse(
+        fixtures::IVFTestIndex::GenerateIVFBuildParametersString("l2", 4, "fp32", 4, "kmedoids"));
+    if (gno_imi) {
+        build["index_param"]["partition_strategy_type"] = "gno_imi";
+    } else {
+        build["dtype"] = "float16";
+    }
+    const auto index = vsag::Factory::CreateIndex("ivf", build.dump());
+    REQUIRE_FALSE(index.has_value());
+    REQUIRE(index.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+    REQUIRE(index.error().message.find(
+                gno_imi ? "kmedoids is only supported with partition_strategy_type ivf"
+                        : "kmedoids requires float32 data") != std::string::npos);
+}
+
+TEST_CASE("IVF medoid callback routes on real document IDs", "[ft][search][ivf][kmedoids][pr]") {
+    const bool kmedoids = GENERATE(false, true);
+    const bool route_graph = GENERATE(false, true);
+    CAPTURE(kmedoids, route_graph);
+    // Four duplicated, well-separated vectors. Sampling 512 of 516 rows must retain all groups.
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 516;
+    constexpr int64_t per_bucket = count / 4;
+    constexpr uint64_t candidate_batches = (per_bucket + 2) / 3;
+    std::array<float, count * dim> vectors{};
+    std::array<int64_t, count> labels{};
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i / per_bucket * 100);
+        labels[i] = 1103 + i * 17;
+    }
+    auto group = [&](int64_t label) { return (label - labels.front()) / (17 * per_bucket); };
+    auto base = vsag::Dataset::Make();
+    base->NumElements(count)
+        ->Dim(dim)
+        ->Float32Vectors(vectors.data())
+        ->Ids(labels.data())
+        ->Owner(false);
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    auto build = nlohmann::json::parse(fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+        "l2", dim, "fp32", 4, kmedoids ? "kmedoids" : "kmeans", false, 1, false, 1, 512));
+    build["index_param"]["use_route_graph"] = route_graph;
+    auto create = [&] { return fixtures::TestIndex::TestFactory("ivf", build.dump(), true); };
+    auto index = create();
+    REQUIRE(index->Build(base).has_value());
+
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = 4;
+    request.params_str_ = R"({"ivf":{"scan_buckets_count":1}})";
+    request.distance_batch_size_ = 3;
+    auto vector_result = index->SearchWithRequest(request);
+    REQUIRE(vector_result.has_value());
+    REQUIRE(vector_result.value()->GetDim() == 4);
+    REQUIRE(group(vector_result.value()->GetIds()[0]) == 0);
+    std::vector<std::vector<int64_t>> batches;
+    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+        batches.emplace_back(ids, ids + n);
+        for (uint64_t i = 0; i < n; ++i) {
+            scores[i] = -static_cast<float>(ids[i]);
+        }
+    };
+    auto check = [&](const vsag::IndexPtr& candidate) {
+        batches.clear();
+        const auto result = candidate->SearchWithRequest(request);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 4);
+        REQUIRE(group(result.value()->GetIds()[0]) == (kmedoids ? 3 : 0));
+        REQUIRE(result.value()->GetDistances()[0] ==
+                -static_cast<float>(result.value()->GetIds()[0]));
+        REQUIRE(batches.size() == candidate_batches + (kmedoids ? 2 : 0));
+        for (const auto& batch : batches) {
+            REQUIRE(batch.size() <= 3);
+            for (auto id : batch) {
+                REQUIRE(std::find(labels.begin(), labels.end(), id) != labels.end());
+            }
+        }
+    };
+    check(index);
+    if (kmedoids) {
+        REQUIRE(batches[0].size() == 3);
+        REQUIRE(batches[1].size() == 1);
+        auto medoids = batches[0];
+        medoids.push_back(batches[1][0]);
+        std::array<int, 4> num_per_group{};
+        for (auto id : medoids) {
+            ++num_per_group.at(group(id));
+        }
+        REQUIRE(
+            std::all_of(num_per_group.begin(), num_per_group.end(), [](int n) { return n == 1; }));
+        const auto binary = index->Serialize();
+        REQUIRE(binary.has_value());
+        auto loaded = create();
+        REQUIRE(loaded->Deserialize(binary.value()).has_value());
+        check(loaded);
+        REQUIRE(batches[0] == std::vector<int64_t>(medoids.begin(), medoids.begin() + 3));
+        REQUIRE(batches[1][0] == medoids.back());
+
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        stream.seekg(0);
+        auto streamed = create();
+        REQUIRE(streamed->DeserializeStreaming(stream).has_value());
+        check(streamed);
+
+        const auto anchor = medoids.front();
+        REQUIRE_FALSE(loaded->UpdateId(anchor, -42).has_value());
+        REQUIRE_FALSE(loaded->Remove(anchor).has_value());
+        REQUIRE(loaded->GetNumElements() == count);
+
+        batches.clear();
+        request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+            batches.emplace_back(ids, ids + n);
+            std::fill_n(scores, n, 0.0F);
+        };
+        auto tied = loaded->SearchWithRequest(request);
+        REQUIRE(tied.has_value());
+        REQUIRE(tied.value()->GetDim() == 4);
+        REQUIRE(group(tied.value()->GetIds()[0]) == group(anchor));
+        request.distance_batch_func_ = [](const int64_t*, uint64_t n, float* scores) {
+            std::fill_n(scores, n, std::numeric_limits<float>::infinity());
+        };
+        REQUIRE_FALSE(loaded->SearchWithRequest(request).has_value());
+
+        batches.clear();
+        request.params_str_ = R"({"ivf":{"scan_buckets_count":1,"timeout_ms":30}})";
+        request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+            batches.emplace_back(ids, ids + n);
+            std::fill_n(scores, n, 0.0F);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        };
+        const auto timed_out = loaded->SearchWithRequest(request);
+        REQUIRE(timed_out.has_value());
+        REQUIRE(timed_out.value()->GetDim() == 0);
+        // Either the first callback consumed the budget or it elapsed before routing started.
+        REQUIRE(batches.size() <= 1);
+        request.params_str_ = R"({"ivf":{"scan_buckets_count":1}})";
+
+        const auto non_medoid = std::find_if(labels.begin(), labels.end(), [&](int64_t id) {
+            return std::find(medoids.begin(), medoids.end(), id) == medoids.end();
+        });
+        REQUIRE(non_medoid != labels.end());
+        constexpr int64_t renamed_id = -42;
+        const auto renamed = loaded->UpdateId(*non_medoid, renamed_id);
+        REQUIRE(renamed.has_value());
+        REQUIRE(renamed.value());
+        REQUIRE_FALSE(loaded->CheckIdExist(*non_medoid));
+        REQUIRE(loaded->CheckIdExist(renamed_id));
+        const auto removed = loaded->Remove(renamed_id);
+        REQUIRE(removed.has_value());
+        REQUIRE(removed.value() == 1);
+        REQUIRE_FALSE(loaded->CheckIdExist(renamed_id));
+        REQUIRE(loaded->GetNumElements() == count - 1);
+    }
+
+    batches.clear();
+    request.bucket_ids_ = {{0}};
+    request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+        batches.emplace_back(ids, ids + n);
+        std::fill_n(scores, n, 0.0F);
+    };
+    auto explicit_result = index->SearchWithRequest(request);
+    REQUIRE(explicit_result.has_value());
+    REQUIRE(explicit_result.value()->GetDim() == 4);
+    REQUIRE(batches.size() == candidate_batches);
 }

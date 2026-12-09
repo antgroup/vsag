@@ -60,6 +60,16 @@ struct MultiVector {
     float* vectors_ = nullptr;  // flat array of len_ * MultiVectorDim floats
 };
 
+/**
+ * @brief One document's contiguous IEEE 754 binary16 token vectors.
+ * @details The array contains len_ * MultiVectorDim() FP16 bit patterns. The same independent
+ * buffer ownership rules as MultiVector apply when Owner(true) is set.
+ */
+struct MultiVector16 {
+    uint32_t len_ = 0;
+    uint16_t* vectors_ = nullptr;
+};
+
 class Dataset;
 using DatasetPtr = std::shared_ptr<Dataset>;
 
@@ -441,6 +451,34 @@ public:
     GetInt64Metadata(const std::string& name) const;
 
     /**
+     * @brief Sets the per-entry validity flags of the dataset.
+     *
+     * The array holds one flag per entry of the Distances() array, i.e. NumElements() * Dim()
+     * flags. Batch results always populate NumElements()/Dim(). In top-k mode Dim() is the
+     * truncated per-row count min(topk, count), so the array is shorter than the number of
+     * requested IDs.
+     * It follows the same ownership rules as the other pointer-backed Dataset fields. It is used
+     * by CalcDistancesById to mark which requested IDs existed at lookup time.
+     *
+     * @param valids Pointer to the validity flags.
+     * @return DatasetPtr A shared pointer to the dataset with updated valids.
+     * @note This method is non-virtual so extending the API does not change Dataset's vtable.
+     * @throws VsagException UNSUPPORTED_INDEX_OPERATION if this Dataset implementation does not
+     * support valids.
+     */
+    DatasetPtr
+    Valids(const bool* valids);
+
+    /**
+     * @brief Retrieves the per-entry validity flags of the dataset.
+     *
+     * @return const bool* Pointer to the validity flags, or nullptr when absent.
+     * @note This method is non-virtual so extending the API does not change Dataset's vtable.
+     */
+    const bool*
+    GetValids() const;
+
+    /**
      * @brief Sets a named array of string metadata values.
      *
      * The array contains one value per dataset element. It follows the same ownership rules as
@@ -589,6 +627,14 @@ public:
      */
     virtual const MultiVector*
     GetMultiVectors() const = 0;
+
+    /** @brief Set the FP16 multi-vector payload (one entry per dataset element). */
+    DatasetPtr
+    Float16MultiVectors(const MultiVector16* multi_vectors);
+
+    /** @brief Return the FP16 multi-vector payload, or nullptr if absent. */
+    const MultiVector16*
+    GetFloat16MultiVectors() const;
 
     /**
      * @brief Sets the sub-vector dimensionality for multi-vector data.

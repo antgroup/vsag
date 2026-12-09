@@ -50,6 +50,7 @@ const char* const HGRAPH_USE_ELP_OPTIMIZER_KEY = "use_elp_optimizer";
 const char* const HGRAPH_IGNORE_REORDER_KEY = "ignore_reorder";
 const char* const HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY = "build_by_base";
 const char* const HGRAPH_RABITQ_FUSED_DATACELL_KEY = "rabitq_fused_datacell";
+inline constexpr char HGRAPH_RABITQ_FUSED_LAYOUT_KEY[] = "rabitq_fused_layout";
 const char* const HGRAPH_USE_REVERSE_EDGES_KEY = "use_reverse_edges";
 const char* const HGRAPH_PERSIST_SOURCE_ID_KEY = "persist_source_id";
 const char* const HGRAPH_MCI_KEY = "mci";
@@ -57,6 +58,7 @@ const char* const HGRAPH_MCI_SEED_COUNT_KEY = "mci_seed_count";
 const char* const HGRAPH_MCI_KNNG_PATH_KEY = "mci_knng_path";
 const char* const HGRAPH_MCI_INCREMENTAL_JOIN_RATIO_THRESHOLD_KEY =
     "mci_incremental_join_ratio_threshold";
+const char* const HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL = "mci_clique_retirement_interval";
 const char* const HGRAPH_MCI_INCREMENTAL_DEGREE_MIN_KEY = "mci_incremental_degree_min";
 const char* const HGRAPH_MCI_INCREMENTAL_DEGREE_N_DIVISOR_KEY = "mci_incremental_degree_n_divisor";
 const char* const HGRAPH_MCI_INCREMENTAL_DEGREE_MCS_DIVISOR_KEY =
@@ -66,6 +68,15 @@ const char* const PYRAMID_PERSIST_SOURCE_ID_KEY = "persist_source_id";
 const char* const PYRAMID_STORE_PATHS_KEY = "store_paths";
 const char* const HGRAPH_MCI_DELETE_CLIQUE_SIZE_THRESHOLD_KEY = "mci_delete_clique_size_threshold";
 const char* const HGRAPH_MCI_DELETE_NODE_MCT_THRESHOLD_KEY = "mci_delete_node_mct_threshold";
+
+// hgraph search param keys
+const char* const SEARCH_NO_LOCK_KEY = "search_no_lock";
+const char* const MCI_PACKED_FILTER_KEY = "mci_packed_filter";
+const char* const MCI_BATCH_DISTANCE_KEY = "mci_batch_distance";
+const char* const MCI_ACTIVATION_CAP_KEY = "mci_activation_cap";
+const char* const MCI_HOPS_LIMIT_KEY = "mci_hops_limit";
+const char* const MCI_EXPANSION_IDLE_WINDOW_KEY = "mci_expansion_idle_window";
+
 const char* const LABEL_REMAP_TYPE_VALUE_ROBIN = "robin";
 const char* const LABEL_REMAP_TYPE_VALUE_PG = "pg";
 const char* const GRAPH_KEY = "graph";
@@ -194,6 +205,8 @@ const char* const BUCKET_USE_RESIDUAL_KEY = "use_residual";
 const char* const IVF_TRAIN_TYPE_KEY = "ivf_train_type";
 const char* const IVF_TRAIN_TYPE_RANDOM = "random";
 const char* const IVF_TRAIN_TYPE_KMEANS = "kmeans";
+const char* const IVF_TRAIN_TYPE_E_MEANS = "e_means";
+const char* const IVF_TRAIN_TYPE_KMEDOIDS = "kmedoids";
 
 const char* const TRAIN_SAMPLE_COUNT_KEY =
     "train_sample_count";  // used after v0.18 for both Hgraph and IVF
@@ -209,6 +222,7 @@ const char* const IVF_GPU_DEVICE_ID_KEY = "gpu_device_id";
 const char* const IVF_GPU_MEMORY_BUDGET_KEY = "gpu_memory_budget";
 const char* const IVF_GPU_MIN_WORK_THRESHOLD_KEY = "gpu_min_work_threshold";
 const char* const IVF_KMEANS_ITER_COUNT_KEY = "kmeans_iter_count";
+const char* const IVF_E_MEANS_EPOCHS_KEY = "e_means_epochs";
 
 const char* const GNO_IMI_FIRST_ORDER_BUCKETS_COUNT_KEY = "first_order_buckets_count";
 const char* const GNO_IMI_SECOND_ORDER_BUCKETS_COUNT_KEY = "second_order_buckets_count";

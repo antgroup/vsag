@@ -6,6 +6,13 @@
 - [ ] Documentation
 - [ ] CI/Build/Infra
 
+<!--
+If you know the labels, put the /kind command and, if authorized and the
+target release is known, the /version command on separate visible lines.
+Verify the resulting labels after the bot runs. See:
+https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#vsag-bot-slash-commands
+-->
+
 ## Linked Issue
 
 <!--

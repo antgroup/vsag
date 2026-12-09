@@ -46,7 +46,7 @@ RaBitQ x+y split 是 HGraph、IVF 和 Pyramid 面向低比特底库码的存储�
 | `rabitq_bits_per_dim_query` | split storage 必须使用 `32`。 |
 | `rabitq_error_rate` | lower-bound 误差项的默认正数倍率。 |
 | `use_reorder` | 建议设为 `true`，使用 `x+y` 距离排序候选。 |
-| `rabitq_fused_datacell` | 仅用于 HGraph；启用融合布局，默认值为 `false`。 |
+| `rabitq_fused_datacell` | 在 HGraph 或 Pyramid 中启用融合布局，默认值为 `false`。 |
 | `train_sample_count` | HGraph 最大训练采样数，默认值为 `65536`；显式配置时最小为 `512`。 |
 
 参数约束为：
@@ -61,12 +61,23 @@ x + y <= 8
 standard RaBitQ 路径，
 不会创建 split storage。
 
+### Pyramid 融合布局
+
+Pyramid 将过滤码和根图邻接表放在内存中，补码单独存储。3+5 构建配置、根图检索参数及从同一快照分别加载内存和磁盘补码的示例见 [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split)。
+
+### HGraph 外置 supplement 的融合布局
+
+建库时设置 `rabitq_fused_datacell=true`、`rabitq_fused_layout="external_supplement"`、`use_reorder=true` 和 `max_degree=64`。底层热记录按 64 字节对齐，依次存邻居数、64 个邻居 ID、cluster ID、外部 label、filter 和元数据。supplement 与其元数据组成独立定长记录，复用同一内部 ID。放盘时设置 `base_io_type="block_memory_io"`、`base_supplement_io_type="async_io"` 和专用 `base_supplement_file_path`。无 libaio 时使用缓冲文件 IO。
+
+向量 KNN 按 filter 估算距离遍历图，并额外保留下界优于遍历候选堆阈值的节点。候选按 ID 去重、按下界升序排列。先对前 k 个候选算完整距离，此后按批读取 supplement；当下一个下界无法改善当前第 k 名的完整距离时停止。遇到无效下界时回退为完整评分。1 位精排会重算高位内积，多位精排可复用有效的高位内积。默认不设固定精排数上限。可显式设置 `hgraph.rabitq_rerank_candidates` 限制每次查询的完整评分数，取值至少为 k，回退时同样生效。该布局要求启用精排，自动启用 filter 扫描，使用 fused 专用遍历循环。Range、iterator 和自定义距离搜索暂不支持。如果 `external_supplement` 索引已建共轭图，查询时须设置 `use_conjugate_graph_search=false`，以保证完整码读取次数在精排预算内。
+
+单次查询使用一个线程展开图，即使设置 `parallelism>1` 也是如此。磁盘后端可以在一个批次中发起多个候选读取。启用标签过滤时同样走图扫描。该布局使用 `search_no_lock=true` 前须调用 `SetImmutable()` 并设置 `parallelism=1`。可变索引会拒绝无锁搜索，以免一次查询读到来自两次更新的 filter 和 supplement。
+
 ### HGraph 融合内存布局
 
-仅对 HGraph，将 `rabitq_fused_datacell` 设为 `true` 后，底层节点的邻居、
+HGraph 默认的融合布局为 `inline`。底层节点的邻居、
 cluster id、label、x-bit code 和 y-bit supplement 会存入同一个 cache-line
-对齐的 record。Pyramid 使用普通 split storage；`rabitq_fused_datacell` 不是
-Pyramid 参数。HGraph 专用搜索循环直接读取该 record，并联合预取图邻居和
+对齐的 record。HGraph 专用搜索循环直接读取该 record，并联合预取图邻居和
 量化码。codec 使用固定随机种子可复现训练的 16 个 residual clusters。
 
 默认情况下，fused HGraph 最多使用 65,536 个向量训练基础 RaBitQ 量化器和 fused
@@ -106,7 +117,7 @@ label、filter code 和 supplement，record stride 仍向上对齐到 64-byte。
 
 - `1 <= x <= 4`、`y >= 1` 且 `x + y <= 8`。
 - metric 必须是 L2 或内积。
-- graph、filter code 和 supplement code 必须全部使用内存 IO。
+- 内联布局的 graph、filter code 和 supplement code 全部使用内存 IO。
 - 必须关闭 MCI、`deduplicate_storage`、remove metadata、reverse edges 和 force remove。
 - fused 不支持 PCA；请省略 `rabitq_pca_dim` 或将其设为 `0`。
 - 不支持旧版 v0.14 序列化格式。
@@ -423,8 +434,8 @@ sum_i q_i * u_i
       + sum_i q_i * s_i
 ```
 
-当 `x >= 2` 时，HGraph fused 专用 search/reorder 路径会把遍历阶段算出的精确
-x-bit filter inner product 直接传给 reorder，并直接从 node record 读取 code，
+当 `x >= 2` 时，HGraph fused 检索和 Pyramid fused 根图 KNN 会把遍历阶段算出的精确
+x-bit filter inner product 传给精排，并在读取补码时复用，
 因此 full rerank 只计算 y supplement planes 对应的第二项。对使用 x-bit lookup
 filter 的 L2 搜索，HGraph、IVF 和 Pyramid 会把之前计算的 filter distance
 作为 hint 传给 reorder。`ComputeDistWithSplitCodeAndFilterDist` 从 hint 恢复第一项，
@@ -435,9 +446,7 @@ full contribution = shifted filter contribution + supplement contribution
 ```
 
 因此 fused `2+y`、`3+y`、`4+y` 会复用精确的 x-bit filter inner product，每个
-重排候选只扫描 y 个 supplement planes。携带 filter-IP/full-distance 的 richer
-candidate 只存在于 HGraph fused 专用路径；通用 HGraph searcher、Pyramid 和
-`ReorderInterface` 继续使用原有 distance/id candidate 协议。
+重排候选只扫描 y 个 supplement planes。HGraph fused 和 Pyramid fused 根图共享携带过滤码内积和完整距离的候选记录。普通 split 路径使用距离和 ID 记录候选。
 fused `1+y` 的遍历使用 4-bit query bit-plane 与 popcount 近似值；精确重排会
 重新计算它的 1-bit 精确贡献，因为该近似值不能作为精确 full-distance hint。
 如果没有可用 hint，代码会直接从两个 split records 计算相同的最终距离。
@@ -454,7 +463,7 @@ fused `1+y` 的遍历使用 4-bit query bit-plane 与 popcount 近似值；精�
 }
 ```
 
-### 两个 record 都在磁盘
+### 两个 record 都在磁盘（普通 split）
 
 ```json
 {
@@ -531,9 +540,9 @@ bottom-graph slab 中序列化一次。普通和 streaming 往返都会保留该
   搜索路径，
   可以在 `pyramid` 搜索参数下传 `rabitq_one_bit_search: false`。
 - 支持 `l2`、`ip` 和 `cosine`。当 `x >= 2` 时，canonical 普通 split 路径和
-  HGraph fused 路径会为 L2 和内积直接复用精确 filter inner product；其他情况
+  HGraph fused 及 Pyramid fused 根图路径会为 L2 和内积直接复用精确 filter inner product；其他情况
   会安全地计算完整 split distance。
-- fused datacell 只支持 L2、内积以及上文所述的纯内存配置。
+- 融合布局支持 L2 和内积。HGraph inline 将两段码放在内存中。HGraph 和 Pyramid 的外置补码布局也支持将补码放在磁盘上。
 - HGraph fused 在 `Build` 和反序列化后保持可变，支持构建后 `Add`、mark remove
   以及向量/ID/属性/extra-info 更新，但不支持 force remove。需要无锁只读检索
   路径时，显式调用 `SetImmutable`。

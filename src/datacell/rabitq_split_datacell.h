@@ -28,9 +28,11 @@
 #include <type_traits>
 
 #include "common.h"
+#include "flatten_code_writer.h"
 #include "flatten_interface.h"
 #include "flatten_optimized_build_interface.h"
 #include "flatten_pairwise_distance_interface.h"
+#include "impl/cluster/e_means_cluster.h"
 #include "impl/cluster/kmeans_cluster.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "inner_string_params.h"
@@ -122,7 +124,7 @@ struct RaBitQFusedTraversalQuery {
     bool filter_inner_product_is_exact{false};
 };
 
-class RaBitQSplitDataCellInterface {
+class RaBitQSplitDataCellInterface : public FusedSupplementStorage {
 public:
     virtual ~RaBitQSplitDataCellInterface() = default;
 
@@ -194,13 +196,17 @@ public:
                 QueryContext* ctx) const = 0;
 
     virtual void
-    TrainFusedCodec(const float* data, uint64_t count, uint32_t cluster_count) = 0;
+    TrainFusedCodec(const float* data,
+                    uint64_t count,
+                    uint32_t cluster_count,
+                    bool use_e_means = false) = 0;
 
     virtual bool
     EncodeFused(const float* data,
                 uint8_t* one_bit_code,
                 uint8_t* supplement_code,
-                uint32_t* cluster_id) const = 0;
+                uint32_t* cluster_id,
+                RaBitQEncodeWorkspace* workspace = nullptr) const = 0;
 
     virtual ComputerInterfacePtr
     FactoryFusedComputer(const void* query) const = 0;
@@ -251,7 +257,8 @@ class RaBitQSplitDataCell : public FlattenInterface,
                             public FlattenOptimizedBuildInterface,
                             public FlattenPairwiseDistanceInterface,
                             public RaBitQSplitResidualOriginalQueryInterface,
-                            public RaBitQSplitDataCellInterface {
+                            public RaBitQSplitDataCellInterface,
+                            public FlattenCodeWriter {
 public:
     using Accessor = BottomQuantizerAccessor<QuantizerT>;
     using BottomQuantizer = typename Accessor::BottomQuantizerType;
@@ -270,12 +277,62 @@ public:
         uint64_t code_sum_{0};
     };
 
+private:
+    bool
+    has_local_split_codes() const {
+        return !optimized_build_active_ && !fused_code_storage_ && !external_filter_code_storage_ &&
+               !split_layouts_deferred_;
+    }
+
+    uint64_t
+    read_scalar_code(InnerIdType id, uint8_t* scalar) const {
+        const auto filter = x_bit_layout_->Acquire(id);
+        const auto supplement = supplement_layout_->Acquire(id);
+        CHECK_ARGUMENT(filter && supplement, "failed to read split RaBitQ pairwise code");
+        return bottom_quantizer().UnpackSplitScalarCode(filter.Data(), supplement.Data(), scalar);
+    }
+
+public:
+    bool
+    ComputePairwiseTile(std::span<const InnerIdType> sources,
+                        std::span<const InnerIdType> targets,
+                        float* output,
+                        std::optional<uint64_t> first_diagonal) const override {
+        if (!has_local_split_codes())
+            return false;
+        // Decode a source stripe once and stream each target once for the stripe.
+        // A singleton leaf update therefore needs only two scalar records.
+        constexpr uint64_t stripe = 128;
+        const auto& quantizer = bottom_quantizer();
+        const auto width = quantizer.GetScalarCodeSize();
+        const auto rows = std::min<uint64_t>(stripe, sources.size());
+        ByteBuffer scratch((rows + 1) * width, allocator_);
+        auto* target = scratch.data + rows * width;
+        std::array<uint64_t, stripe> sums;
+        for (uint64_t first = 0; first < sources.size(); first += rows) {
+            const uint64_t count = std::min<uint64_t>(rows, sources.size() - first);
+            for (uint64_t r = 0; r < count; ++r)
+                sums[r] = read_scalar_code(sources[first + r], scratch.data + r * width);
+            const auto end = first_diagonal ? *first_diagonal + first + count - 1 : targets.size();
+            for (uint64_t col = 0; col < end; ++col) {
+                const auto sum = read_scalar_code(targets[col], target);
+                const uint64_t begin = first_diagonal && col >= *first_diagonal + first
+                                           ? col - (*first_diagonal + first) + 1
+                                           : 0;
+                for (uint64_t r = begin; r < count; ++r) {
+                    output[(first + r) * targets.size() + col] =
+                        quantizer.ComputeScalarCodesDistance(
+                            scratch.data + r * width, sums[r], target, sum);
+                }
+            }
+        }
+        return true;
+    }
+
     class PairwiseDistanceComputer final : public FlattenPairwiseDistanceComputer {
     public:
         explicit PairwiseDistanceComputer(RaBitQSplitDataCell& source)
-            : source_(source),
-              codes_(source.allocator_),
-              packed_code_(source.code_size_, source.allocator_) {
+            : source_(source), codes_(source.allocator_) {
         }
 
         float
@@ -301,10 +358,7 @@ public:
             }
             auto code = std::make_shared<OptimizedBuildComputer>(
                 source_.bottom_quantizer().GetScalarCodeSize(), source_.allocator_);
-            CHECK_ARGUMENT(source_.GetCodesById(id, packed_code_.data),
-                           "failed to read split RaBitQ pairwise code");
-            code->code_sum_ = source_.bottom_quantizer().UnpackScalarCode(packed_code_.data,
-                                                                          code->scalar_code_.data);
+            code->code_sum_ = source_.read_scalar_code(id, code->scalar_code_.data);
             if (codes_.size() == CACHE_CAPACITY) {
                 codes_.erase(order_[next_]);
             }
@@ -319,14 +373,13 @@ public:
         static constexpr uint64_t CACHE_CAPACITY = 512;
         RaBitQSplitDataCell& source_;
         UnorderedMap<InnerIdType, std::shared_ptr<OptimizedBuildComputer>> codes_;
-        ByteBuffer packed_code_;
         std::array<InnerIdType, CACHE_CAPACITY> order_{};
         uint64_t next_{0};
     };
 
     std::unique_ptr<FlattenPairwiseDistanceComputer>
     FactoryPairwiseDistanceComputer() override {
-        if (this->optimized_build_active_ or this->fused_code_storage_ != nullptr) {
+        if (!has_local_split_codes()) {
             return nullptr;
         }
         return std::make_unique<PairwiseDistanceComputer>(*this);
@@ -1067,6 +1120,12 @@ public:
               const InnerIdType* idx,
               InnerIdType id_count,
               QueryContext* ctx = nullptr) override {
+        if (this->fused_code_storage_ != nullptr && !this->optimized_build_active_) {
+            // Fused residuals may belong to different clusters and have no global merged code.
+            FlattenInterface::QueryById(result_dists, query_id, idx, id_count, ctx);
+            this->add_distance_evaluations(ctx, id_count);
+            return;
+        }
         if (not this->optimized_build_active_) {
             // Persisted split storage has no temporary scalar codes. Merge the query once and
             // reuse its full code; optimized builds use the scalar-code path below.
@@ -1458,7 +1517,8 @@ public:
 
     ComputerInterfacePtr
     FactoryComputer(const void* query) override {
-        if (fused_code_storage_ != nullptr) {
+        // Query uses scalar build codes until the optimized build session commits.
+        if (fused_code_storage_ != nullptr and not this->optimized_build_active_) {
             return this->FactoryFusedComputer(query);
         }
         auto computer = this->quantizer_->FactoryComputer();
@@ -1533,6 +1593,27 @@ public:
     void
     Train(const void* data, uint64_t count) override {
         if (this->quantizer_) {
+            // Do not bypass TransformQuantizer chains, even dimension-preserving ones.
+            if constexpr (std::is_same_v<QuantizerT, typename Accessor::BottomQuantizerType>) {
+                if (this->dense_input_element_size() == sizeof(uint16_t) and
+                    (not this->quantizer_->UsesPcaForTraining() or data == nullptr or count == 0)) {
+                    this->quantizer_->TrainHalf(data, count, this->common_param_.data_type_);
+                    return;
+                }
+            }
+            const auto type = this->common_param_.data_type_;
+            if ((type == DataTypes::DATA_TYPE_FP16 or type == DataTypes::DATA_TYPE_BF16) and
+                this->quantizer_->CanTrainRows()) {
+                CHECK_ARGUMENT(this->common_param_.dim_ > 0, "invalid split training dimension");
+                const uint64_t stride =
+                    static_cast<uint64_t>(this->common_param_.dim_) * sizeof(uint16_t);
+                CHECK_ARGUMENT(count <= static_cast<uint64_t>(PTRDIFF_MAX) / stride,
+                               "split training extent overflows");
+                TrainingRows rows(
+                    data, count, this->common_param_.dim_, type, stride, count * stride);
+                CHECK_ARGUMENT(this->quantizer_->TrainRows(rows), "split provider training failed");
+                return;
+            }
             Vector<float> input_scratch(this->allocator_);
             this->quantizer_->Train(this->prepare_dense_input(data, count, input_scratch), count);
         }
@@ -1682,6 +1763,28 @@ public:
     [[nodiscard]] bool
     IsOptimizedBuildActive() const override {
         return this->optimized_build_active_;
+    }
+
+    bool
+    CanInsertEncodedRange() const override {
+        return !optimized_build_active_ && !fused_code_storage_ && !external_filter_code_storage_;
+    }
+
+    void
+    InsertEncodedRange(InnerIdType first, InnerIdType count, const uint8_t* codes) override {
+        ByteBuffer filters(uint64_t{count} * one_bit_code_size_, allocator_);
+        ByteBuffer supplements(uint64_t{count} * supplement_code_size_, allocator_);
+        for (uint64_t i = 0; i < count; ++i) {
+            bottom_quantizer().SplitCode(codes + i * code_size_,
+                                         filters.data + i * one_bit_code_size_,
+                                         supplements.data + i * supplement_code_size_);
+        }
+        std::lock_guard lock(mutex_);
+        restore_deferred_split_layouts();
+        x_bit_layout_->WriteRange(first, filters.data, count);
+        supplement_layout_->WriteRange(first, supplements.data, count);
+        total_count_.store(std::max(total_count_.load(std::memory_order_relaxed), first + count),
+                           std::memory_order_release);
     }
 
     void
@@ -1883,11 +1986,17 @@ public:
                 lease2.Data(),
                 (*optimized_build_code_sums_)[id2]);
         }
-        ByteBuffer codes1(this->code_size_, allocator_);
-        ByteBuffer codes2(this->code_size_, allocator_);
-        this->GetCodesById(id1, codes1.data);
-        this->GetCodesById(id2, codes2.data);
-        return this->bottom_quantizer().Compute(codes1.data, codes2.data);
+        if (!has_local_split_codes()) {
+            float distance;
+            QueryById(&distance, id1, &id2, 1);
+            return distance;
+        }
+        const auto& quantizer = bottom_quantizer();
+        const auto width = quantizer.GetScalarCodeSize();
+        ByteBuffer scalar(2 * width, allocator_);
+        const auto sum1 = read_scalar_code(id1, scalar.data);
+        const auto sum2 = read_scalar_code(id2, scalar.data + width);
+        return quantizer.ComputeScalarCodesDistance(scalar.data, sum1, scalar.data + width, sum2);
     }
 
     void
@@ -1973,39 +2082,19 @@ public:
 
     void
     InitIO(const IOParamPtr& io_param) override {
-        if (this->fused_code_storage_ != nullptr) {
-            CHECK_ARGUMENT(OneBitIOTmpl::InMemory and SupplementIOTmpl::InMemory,
-                           "fused RaBitQ code storage requires memory IO");
+        // ReaderSet supplies a snapshot reader after Deserialize has already populated the
+        // external supplement store. Its reader describes the snapshot, not the destination.
+        if (this->fused_code_storage_ != nullptr and
+            this->fused_code_storage_->HasExternalSupplement() and io_param != nullptr and
+            io_param->GetTypeName() == IO_TYPE_VALUE_READER_IO) {
             return;
         }
-        const bool shares_io_param = this->supplement_io_type_.empty();
-        this->x_bit_layout_->InitIO(SuffixIOParam(io_param, "_onebit", shares_io_param));
-        // In hybrid mode (one-bit and supplement use different IO backends)
-        // the caller-facing `io_param` is the one-bit IO parameter type and
-        // cannot be passed directly to `supplement_layout_`. Rebuild a fresh
-        // IOParameter of the recorded supplement type so the underlying IO
-        // implementation receives the correct parameter subclass.
-        this->supplement_layout_->InitIO(RebuildSupplementIOParam(io_param));
+        init_split_io(io_param, nullptr, this->supplement_io_type_.empty());
     }
 
     void
     InitIO(const IOParamPtr& one_bit_io_param, const IOParamPtr& supplement_io_param) {
-        if (this->fused_code_storage_ != nullptr) {
-            CHECK_ARGUMENT(OneBitIOTmpl::InMemory and SupplementIOTmpl::InMemory,
-                           "fused RaBitQ code storage requires memory IO");
-            return;
-        }
-        const bool shares_io_param = supplement_io_param == nullptr;
-        this->x_bit_layout_->InitIO(SuffixIOParam(one_bit_io_param, "_onebit", shares_io_param));
-        if (supplement_io_param != nullptr) {
-            // Refresh the recorded supplement type so subsequent
-            // single-parameter InitIO calls (e.g. from Deserialize) can
-            // reconstruct the same IO subtype.
-            this->supplement_io_type_ = supplement_io_param->GetTypeName();
-            this->supplement_layout_->InitIO(supplement_io_param);
-        } else {
-            this->supplement_layout_->InitIO(RebuildSupplementIOParam(one_bit_io_param));
-        }
+        init_split_io(one_bit_io_param, supplement_io_param, supplement_io_param == nullptr);
     }
 
     IndexCommonParam
@@ -2038,6 +2127,43 @@ public:
         return supplement_code_size_;
     }
 
+    void
+    ResizeSupplement(InnerIdType capacity) override {
+        supplement_layout_->Resize(capacity);
+    }
+
+    void
+    WriteSupplement(InnerIdType id, const uint8_t* code) override {
+        supplement_layout_->Write(id, code);
+    }
+
+    void
+    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const override {
+        if (not supplement_layout_->MultiRead(ids, count, codes, allocator_)) {
+            throw VsagException(ErrorType::READ_ERROR, "failed to read fused supplement records");
+        }
+    }
+
+    void
+    SerializeSupplement(StreamWriter& writer) override {
+        supplement_layout_->Serialize(writer);
+    }
+
+    void
+    DeserializeSupplement(StreamReader& reader, uint64_t expected_size) override {
+        uint64_t size = 0;
+        StreamReader::ReadObj(reader, size);
+        CHECK_ARGUMENT(size == expected_size and reader.GetCursor() <= reader.Length() and
+                           size <= reader.Length() - reader.GetCursor(),
+                       "invalid external fused supplement payload length");
+        supplement_layout_->DeserializePayload(reader, size);
+    }
+
+    bool
+    SupplementInMemory() const override {
+        return SupplementIOTmpl::InMemory;
+    }
+
     [[nodiscard]] uint32_t
     FusedFilterBits() const override {
         return bottom_quantizer().FilterBits();
@@ -2063,7 +2189,9 @@ public:
                        "fused RaBitQ code sizes do not match the split model");
         fused_code_storage_ = storage;
         x_bit_layout_->Shrink(0);
-        supplement_layout_->Shrink(0);
+        if (not storage->HasExternalSupplement()) {
+            supplement_layout_->Shrink(0);
+        }
     }
 
     [[nodiscard]] bool
@@ -2165,7 +2293,10 @@ public:
     }
 
     void
-    TrainFusedCodec(const float* data, uint64_t count, uint32_t cluster_count) override {
+    TrainFusedCodec(const float* data,
+                    uint64_t count,
+                    uint32_t cluster_count,
+                    bool use_e_means = false) override {
         CHECK_ARGUMENT(data != nullptr and count > 0,
                        "fused RaBitQ training data must not be empty");
         CHECK_ARGUMENT(cluster_count == 16, "fused RaBitQ requires exactly 16 clusters");
@@ -2174,27 +2305,36 @@ public:
         CHECK_ARGUMENT(this->AreFusedVectorsFinite(data, count),
                        "fused RaBitQ training data must contain only finite values");
 
-        KMeansCluster kmeans(
-            static_cast<int32_t>(common_param_.dim_), allocator_, common_param_.thread_pool_);
         const auto trained_cluster_count =
             static_cast<uint32_t>(std::min<uint64_t>(cluster_count, count));
-        kmeans.Run(trained_cluster_count,
-                   data,
-                   count,
-                   25,
-                   nullptr,
-                   false,
-                   1e-6F,
-                   KMeansInitMethod::KMEANS_PLUS_PLUS,
-                   0x52425131U,
-                   true);
-        fused_centroids_.resize(static_cast<uint64_t>(cluster_count) * common_param_.dim_);
-        for (uint32_t cluster_id = 0; cluster_id < cluster_count; ++cluster_id) {
-            const auto source_cluster = cluster_id % trained_cluster_count;
-            std::copy_n(
-                kmeans.k_centroids_ + static_cast<uint64_t>(source_cluster) * common_param_.dim_,
-                common_param_.dim_,
-                fused_centroids_.data() + static_cast<uint64_t>(cluster_id) * common_param_.dim_);
+        const auto dim = common_param_.dim_;
+        constexpr auto seed = 0x52425131U;
+        auto set_fused_centroids = [&](const float* centroids) {
+            fused_centroids_.resize(static_cast<uint64_t>(cluster_count) * dim);
+            for (uint32_t id = 0; id < cluster_count; ++id) {
+                const auto offset = static_cast<uint64_t>(id % trained_cluster_count) * dim;
+                std::copy_n(centroids + offset, dim, fused_centroids_.data() + id * dim);
+            }
+        };
+        if (use_e_means) {
+            EMeansCluster trainer(
+                static_cast<int32_t>(dim), allocator_, common_param_.thread_pool_);
+            trainer.Run(trained_cluster_count, data, count, 3, nullptr, seed);
+            set_fused_centroids(trainer.k_centroids_);
+        } else {
+            KMeansCluster trainer(
+                static_cast<int32_t>(dim), allocator_, common_param_.thread_pool_);
+            trainer.Run(trained_cluster_count,
+                        data,
+                        count,
+                        25,
+                        nullptr,
+                        false,
+                        1e-6F,
+                        KMeansInitMethod::KMEANS_PLUS_PLUS,
+                        seed,
+                        true);
+            set_fused_centroids(trainer.k_centroids_);
         }
 
         fused_quantizers_.clear();
@@ -2214,7 +2354,8 @@ public:
     EncodeFused(const float* data,
                 uint8_t* one_bit_code,
                 uint8_t* supplement_code,
-                uint32_t* cluster_id) const override {
+                uint32_t* cluster_id,
+                RaBitQEncodeWorkspace* workspace = nullptr) const override {
         if (data == nullptr or one_bit_code == nullptr or supplement_code == nullptr or
             cluster_id == nullptr or fused_quantizers_.empty()) {
             return false;
@@ -2223,8 +2364,12 @@ public:
             return false;
         }
         *cluster_id = NearestFusedCluster(data);
-        ByteBuffer full_code(code_size_, allocator_);
         auto& quantizer = fused_quantizers_[*cluster_id];
+        if (workspace != nullptr && !IsLegacyHnswFusedCodec()) {
+            return quantizer->EncodeFusedAffineSplit(
+                data, one_bit_code, supplement_code, *workspace);
+        }
+        ByteBuffer full_code(code_size_, allocator_);
         if (not quantizer->EncodeOne(data, full_code.data)) {
             return false;
         }
@@ -2830,6 +2975,27 @@ public:
     uint64_t optimized_build_prefetch_bytes_{0};
 
 private:
+    void
+    init_split_io(const IOParamPtr& one_bit_io_param,
+                  const IOParamPtr& supplement_io_param,
+                  bool shares_io_param) {
+        if (this->fused_code_storage_ == nullptr) {
+            this->x_bit_layout_->InitIO(
+                SuffixIOParam(one_bit_io_param, "_onebit", shares_io_param));
+        } else if (not this->fused_code_storage_->HasExternalSupplement()) {
+            CHECK_ARGUMENT(OneBitIOTmpl::InMemory and SupplementIOTmpl::InMemory,
+                           "fused RaBitQ code storage requires memory IO");
+            return;
+        }
+
+        if (supplement_io_param != nullptr) {
+            this->supplement_layout_->InitIO(supplement_io_param);
+            this->supplement_io_type_ = supplement_io_param->GetTypeName();
+        } else {
+            this->supplement_layout_->InitIO(RebuildSupplementIOParam(one_bit_io_param));
+        }
+    }
+
     // Insert/update callers hold mutex_; other callers already require exclusive access.
     void
     restore_deferred_split_layouts() {
@@ -3137,9 +3303,10 @@ private:
     }
 
     [[nodiscard]] RaBitQFusedCodeView
-    get_fused_code_view(InnerIdType id) const {
+    get_fused_code_view(InnerIdType id, bool full = true) const {
         RaBitQFusedCodeView view;
-        if (not fused_code_storage_->GetFusedCodeView(id, view)) {
+        if (!(full ? fused_code_storage_->GetFusedCodeView(id, view)
+                   : fused_code_storage_->GetFusedFilterView(id, view))) {
             throw VsagException(
                 ErrorType::INTERNAL_ERROR, "failed to read fused RaBitQ code for id ", id);
         }
@@ -3179,6 +3346,37 @@ private:
     }
 
     void
+    query_external_survivors(float* distances,
+                             const ComputerInterfacePtr& computer,
+                             const InnerIdType* ids,
+                             const Vector<InnerIdType>& positions,
+                             QueryContext* ctx) const {
+        if (positions.empty()) {
+            return;
+        }
+        const auto batch = fused_code_storage_->SupplementBatchSize(positions.size());
+        Vector<InnerIdType> batch_ids(batch, this->allocator_);
+        ByteBuffer supplements(batch * supplement_code_size_, this->allocator_);
+        for (uint64_t begin = 0; begin < positions.size(); begin += batch) {
+            const auto count = std::min<uint64_t>(batch, positions.size() - begin);
+            for (uint64_t i = 0; i < count; ++i) {
+                batch_ids[i] = ids[positions[begin + i]];
+            }
+            fused_code_storage_->ReadSupplements(batch_ids.data(), count, supplements.data);
+            for (uint64_t i = 0; i < count; ++i) {
+                const auto view = get_fused_code_view(batch_ids[i], false);
+                CHECK_ARGUMENT(ComputeFusedFull(computer,
+                                                view.cluster_id,
+                                                view.one_bit_code,
+                                                supplements.data + i * supplement_code_size_,
+                                                distances + positions[begin + i],
+                                                ctx),
+                               "failed to compute fused RaBitQ distance");
+            }
+        }
+    }
+
+    void
     query_fused_lower_bound(float* result_dists,
                             float* lower_bounds,
                             float* filter_inner_products,
@@ -3186,13 +3384,14 @@ private:
                             const InnerIdType* ids,
                             InnerIdType id_count,
                             QueryContext* ctx) const {
+        Vector<InnerIdType> pending(this->allocator_);
         const bool enable_reorder = ctx == nullptr or ctx->enable_rabitq_reorder;
         this->prefetch_fused_codes(ids, id_count, false);
         for (InnerIdType i = 0; i < id_count; ++i) {
             if (i + prefetch_stride_code_ < id_count) {
                 fused_code_storage_->PrefetchFusedCodes(ids[i + prefetch_stride_code_], false);
             }
-            const auto view = this->get_fused_code_view(ids[i]);
+            auto view = this->get_fused_code_view(ids[i], false);
             float local_lower_bound = std::numeric_limits<float>::max();
             float local_filter_ip = std::numeric_limits<float>::quiet_NaN();
             const bool computed = this->ComputeFusedOneBitWithFilterIP(computer,
@@ -3210,13 +3409,17 @@ private:
                 local_lower_bound = result_dists[i];
                 local_filter_ip = std::numeric_limits<float>::quiet_NaN();
             } else if (not computed) {
-                CHECK_ARGUMENT(this->ComputeFusedFull(computer,
-                                                      view.cluster_id,
-                                                      view.one_bit_code,
-                                                      view.supplement_code,
-                                                      result_dists + i,
-                                                      ctx),
-                               "failed to compute fused RaBitQ distance");
+                if (!view.HasSupplement()) {
+                    pending.push_back(i);
+                } else {
+                    CHECK_ARGUMENT(this->ComputeFusedFull(computer,
+                                                          view.cluster_id,
+                                                          view.one_bit_code,
+                                                          view.supplement_code,
+                                                          result_dists + i,
+                                                          ctx),
+                                   "failed to compute fused RaBitQ distance");
+                }
                 local_lower_bound = std::numeric_limits<float>::max();
                 local_filter_ip = std::numeric_limits<float>::quiet_NaN();
             }
@@ -3227,6 +3430,7 @@ private:
                 filter_inner_products[i] = local_filter_ip;
             }
         }
+        query_external_survivors(result_dists, computer, ids, pending, ctx);
     }
 
     void
@@ -3236,10 +3440,11 @@ private:
                                      InnerIdType id_count,
                                      float threshold,
                                      QueryContext* ctx) const {
+        Vector<InnerIdType> pending(this->allocator_);
         const bool enable_reorder = ctx == nullptr or ctx->enable_rabitq_reorder;
         this->prefetch_fused_codes(ids, id_count, false);
         for (InnerIdType i = 0; i < id_count; ++i) {
-            const auto view = this->get_fused_code_view(ids[i]);
+            auto view = this->get_fused_code_view(ids[i], false);
             float lower_bound = std::numeric_limits<float>::max();
             float filter_inner_product = std::numeric_limits<float>::quiet_NaN();
             const bool computed = this->ComputeFusedOneBitWithFilterIP(computer,
@@ -3263,6 +3468,10 @@ private:
                 result_dists[i] = threshold;
                 continue;
             }
+            if (!view.HasSupplement()) {
+                pending.push_back(i);
+                continue;
+            }
             CHECK_ARGUMENT(this->ComputeFusedFull(computer,
                                                   view.cluster_id,
                                                   view.one_bit_code,
@@ -3271,6 +3480,7 @@ private:
                                                   ctx),
                            "failed to compute fused RaBitQ distance");
         }
+        query_external_survivors(result_dists, computer, ids, pending, ctx);
     }
 
     void

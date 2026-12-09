@@ -20,9 +20,11 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_build_utils.h"
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
@@ -31,6 +33,7 @@
 #include "hgraph.h"
 #include "hgraph_fast_build.h"
 #include "hgraph_mci_add.h"  // IWYU pragma: keep
+#include "hgraph_pipnn_add.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/logger/logger.h"
 #include "impl/odescent/odescent_graph_builder.h"
@@ -39,8 +42,8 @@
 #include "impl/searcher/basic_searcher.h"
 #include "io/memory_io/memory_io_parameter.h"
 #include "io/user_defined_io/user_defined_io_parameter.h"
+#include "mci_add_candidates.h"
 #include "pipnn_storage_build.h"
-#include "quantization/scalar_quantization/scalar_quantizer_parameter.h"
 #include "simd/bf16_simd.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
@@ -57,10 +60,6 @@ make_temporary_sq8_flatten(MetricType metric,
                            int64_t extra_info_size,
                            const std::shared_ptr<SafeThreadPool>& thread_pool,
                            Allocator* allocator) {
-    auto sq8_param = std::make_shared<FlattenDataCellParameter>();
-    sq8_param->quantizer_parameter = std::make_shared<ScalarQuantizerParameter<8>>();
-    sq8_param->io_parameter = std::make_shared<MemoryIOParameter>();
-
     IndexCommonParam common_param;
     common_param.metric_ = metric;
     common_param.data_type_ = data_type;
@@ -68,7 +67,7 @@ make_temporary_sq8_flatten(MetricType metric,
     common_param.extra_info_size_ = extra_info_size;
     common_param.thread_pool_ = thread_pool;
     common_param.allocator_ = std::shared_ptr<Allocator>(allocator, [](Allocator*) {});
-    return FlattenInterface::MakeInstance(sq8_param, common_param);
+    return ODescent::MakeSQ8BuildFlatten(common_param);
 }
 
 static FlattenInterfacePtr
@@ -101,6 +100,49 @@ need_temporary_sq8_build_data(const FlattenInterfacePtr& basic_flatten_codes,
     return not has_precise_reorder and GetBaseQuantizerName(name) == QUANTIZATION_TYPE_VALUE_RABITQ;
 }
 
+// A non-split RaBitQ code supports a raw query against a stored target, but cannot
+// act as the source of a pairwise comparison. PiPNN already owns the exact source.
+class PiPNNRouteDistanceProvider final : public DistanceProviderForGraph {
+public:
+    PiPNNRouteDistanceProvider(const PiPNNIncrementalState& state,
+                               const FlattenInterfacePtr& codes,
+                               InnerIdType query_id,
+                               const HGraphPiPNNRows* exact_rows)
+        : state_(state), codes_(codes), query_id_(query_id), exact_rows_(exact_rows) {
+    }
+
+    float
+    QueryDistance(InnerIdType id, QueryContext* /*ctx*/ = nullptr) const override {
+        return PairwiseDistance(query_id_, id, nullptr);
+    }
+
+    [[nodiscard]] float
+    PairwiseDistance(InnerIdType source,
+                     InnerIdType target,
+                     const ComputerInterfacePtr& computer) const override {
+        float distance;
+        codes_->Query(&distance, computer ? computer : FactoryComputerById(source), &target, 1);
+        return distance;
+    }
+
+    [[nodiscard]] ComputerInterfacePtr
+    FactoryComputerById(InnerIdType id) const override {
+        return codes_->FactoryComputer(
+            (exact_rows_ != nullptr) ? exact_rows_->Get(id) : state_.GetVector(state_.LocalId(id)));
+    }
+
+    [[nodiscard]] bool
+    SupportsComputerById() const override {
+        return true;
+    }
+
+private:
+    const PiPNNIncrementalState& state_;
+    const FlattenInterfacePtr& codes_;
+    InnerIdType query_id_;
+    const HGraphPiPNNRows* exact_rows_;
+};
+
 static void
 wait_all_futures(std::vector<std::future<void>>& futures) {
     std::exception_ptr first_exception = nullptr;
@@ -119,31 +161,6 @@ wait_all_futures(std::vector<std::future<void>>& futures) {
     if (first_exception) {
         std::rethrow_exception(first_exception);
     }
-}
-
-const float*
-HGraph::fused_float_input(const void* data, uint64_t count, Vector<float>& scratch) const {
-    if (data_type_ != DataTypes::DATA_TYPE_FP16 and data_type_ != DataTypes::DATA_TYPE_BF16) {
-        return static_cast<const float*>(data);
-    }
-    CHECK_ARGUMENT(dim_ > 0, "fused HGraph input dimension must be positive");
-    if (data == nullptr and count != 0) {
-        throw VsagException(ErrorType::INVALID_ARGUMENT,
-                            "fused HGraph half input must not be null");
-    }
-    const auto dim = static_cast<uint64_t>(dim_);
-    CHECK_ARGUMENT(count <= std::numeric_limits<uint64_t>::max() / dim,
-                   "fused HGraph input element count overflows");
-    const auto size = count * dim;
-    CHECK_ARGUMENT(size <= std::numeric_limits<size_t>::max() / sizeof(float),
-                   "fused HGraph converted input size overflows");
-    scratch.resize(size);
-    const auto* half = static_cast<const uint16_t*>(data);
-    for (uint64_t i = 0; i < size; ++i) {
-        scratch[i] = data_type_ == DataTypes::DATA_TYPE_FP16 ? half_input::FP16ToFloat(half[i])
-                                                             : generic::BF16ToFloat(half[i]);
-    }
-    return scratch.data();
 }
 
 void
@@ -197,11 +214,7 @@ HGraph::Build(const DatasetPtr& data) {
     this->build_cache_missed_nodes_ = 0;
     std::vector<int64_t> ret;
     const bool using_build_cache = this->has_loaded_cache();
-    if (using_build_cache and graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
-        throw VsagException(ErrorType::INVALID_ARGUMENT,
-                            "HGraph PiPNN does not support build_with_cache");
-    }
-    if (using_build_cache) {
+    if (using_build_cache and graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
         CHECK_ARGUMENT(
             not adaptive_pruning_.enabled,
             "adaptive_pruning does not yet support building from imported cache; disable "
@@ -268,6 +281,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
     auto pipnn_parameter = this->pipnn_param_;
     if (use_pipnn) {
         pipnn_parameter.alpha = this->alpha_;
+        pipnn_parameter.duplicate_distance_threshold = this->duplicate_distance_threshold_;
         pipnn_parameter.Validate(bottom_graph_->MaximumDegree());
     }
     auto total = data->GetNumElements();
@@ -309,8 +323,12 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         }
     }
     Vector<Vector<InnerIdType>> route_graph_ids(allocator_);
+    const bool use_precise_for_build =
+        this->has_precise_reorder() &&
+        !(use_pipnn && pipnn_param_.incremental_add && build_by_base_);
     auto need_sq8_build_data =
-        need_temporary_sq8_build_data(this->basic_flatten_codes_, this->has_precise_reorder());
+        !(use_pipnn && pipnn_param_.add_use_codes) &&
+        need_temporary_sq8_build_data(this->basic_flatten_codes_, use_precise_for_build);
     FlattenInterfacePtr temporary_sq8_build_data = nullptr;
     if (need_sq8_build_data and raw_vector_ == nullptr) {
         temporary_sq8_build_data =
@@ -460,8 +478,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         fused_codes.reset();
     }
 
-    auto build_data = (has_precise_reorder() and not build_by_base_) ? this->high_precise_codes_
-                                                                     : this->basic_flatten_codes_;
+    auto build_data = PiPNNAdd::DistanceCodes(*this);
     if (need_sq8_build_data) {
         build_data = raw_vector_ != nullptr ? raw_vector_ : temporary_sq8_build_data;
     }
@@ -502,19 +519,69 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                                         this->allocator_,
                                         this->thread_pool_.get(),
                                         this->build_thread_count_);
-        if (half_input) {
+        if (pipnn_parameter.incremental_add) {
+            auto incremental = std::make_unique<PiPNNAdd>();
+            if (auto exact = PiPNNAdd::ExactStore(*this); !pipnn_param_.add_use_codes && exact) {
+                // Build consumes original inputs, including when query-code writes are deferred.
+                Vector<const float*> by_id(current_count + new_ids_count, nullptr, allocator_);
+                for (size_t i = 0; i < inner_ids.size(); ++i) {
+                    by_id[inner_ids[i]] = pipnn_f32_vectors[i];
+                }
+                pipnn_builder.UpdateFromSharedRows(
+                    bottom_graph_, inner_ids, by_id, incremental->state);
+                incremental->exact_rows = std::make_unique<HGraphPiPNNRows>(std::move(exact));
+            } else {
+                pipnn_builder.Update(
+                    bottom_graph_, inner_ids, pipnn_f32_vectors, incremental->state);
+            }
+            pipnn_add_ = std::move(incremental);
+        } else if (half_input) {
             pipnn_builder.Build(bottom_graph_, inner_ids, pipnn_half_vectors, data_type_);
         } else {
-            pipnn_builder.Build(bottom_graph_, inner_ids, pipnn_f32_vectors);
+            std::vector<std::string> pipnn_sources;
+            if (source_id != nullptr) {
+                pipnn_sources.reserve(valid_indices.size());
+                for (const auto index : valid_indices) {
+                    pipnn_sources.emplace_back(source_id[index]);
+                }
+            }
+            const auto imported_snapshot = cache_->pipnn;
+            auto refresh_cache_memory = [&]() {
+                pipnn_cache_memory_.store(
+                    cache_->pipnn == nullptr ? 0 : cache_->pipnn->GetMemoryUsage(),
+                    std::memory_order_release);
+                mark_memory_usage_dirty();
+            };
+            try {
+                pipnn_builder.Build(bottom_graph_,
+                                    inner_ids,
+                                    pipnn_f32_vectors,
+                                    source_id == nullptr ? nullptr : &pipnn_sources,
+                                    imported_snapshot.get(),
+                                    &cache_->pipnn);
+            } catch (...) {
+                refresh_cache_memory();
+                throw;
+            }
+            refresh_cache_memory();
+            if (imported_snapshot != nullptr) {
+                build_cache_hit_nodes_ = cache_->pipnn == nullptr ? 0 : cache_->pipnn->reused_rows;
+                build_cache_missed_nodes_ = inner_ids.size() - build_cache_hit_nodes_;
+                build_cache_hit_rate_ = inner_ids.empty()
+                                            ? 0.0F
+                                            : static_cast<float>(build_cache_hit_nodes_) /
+                                                  static_cast<float>(inner_ids.size());
+            }
         }
         if (this->using_dedup_storage() and not defer_persistent_codes) {
             materialize_storage();
         }
         if (this->support_duplicate_) {
-            entry_point_id_ = bottom_graph_->GetGroupId(entry_point_id_);
+            DuplicateGroupResolver resolver(bottom_graph_.get(), allocator_);
+            entry_point_id_ = resolver.Resolve(entry_point_id_);
             for (auto& route_graph_id : route_graph_ids) {
                 for (auto& id : route_graph_id) {
-                    id = bottom_graph_->GetGroupId(id);
+                    id = resolver.Resolve(id);
                 }
                 std::sort(route_graph_id.begin(), route_graph_id.end());
                 route_graph_id.erase(std::unique(route_graph_id.begin(), route_graph_id.end()),
@@ -538,18 +605,11 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
             use_pipnn ? std::make_shared<ODescentParameter>(*route_odescent_param)
                       : route_odescent_param;
         current_route_odescent_param->max_degree = bottom_graph_->MaximumDegree() / 2;
-        if (use_pipnn and this->thread_pool_ != nullptr and this->build_thread_count_ > 1 and
-            not route_graph_id.empty()) {
-            const uint64_t worker_count =
-                std::min<uint64_t>(this->build_thread_count_, route_graph_id.size());
-            current_route_odescent_param->block_size =
-                static_cast<int64_t>((route_graph_id.size() + worker_count - 1) / worker_count);
-        }
         ODescent sparse_odescent_builder(
             current_route_odescent_param, build_data, allocator_, this->thread_pool_.get());
         auto graph = this->generate_one_route_graph();
-        sparse_odescent_builder.Build(route_graph_id);
-        sparse_odescent_builder.SaveGraph(graph);
+        sparse_odescent_builder.BuildRouteGraph(
+            route_graph_id, graph, use_pipnn ? this->build_thread_count_ : 1);
         this->route_graphs_.emplace_back(graph);
     }
     // The level walk above is the only place that selects an entry point, and a fixed-seed
@@ -590,6 +650,9 @@ HGraph::Add(const DatasetPtr& data) {
         if (this->total_count_.load() == 0) {
             return this->Build(data);
         }
+        if (pipnn_add_) {
+            return pipnn_add_->Add(*this, data);
+        }
     }
     return this->add_impl(data);
 }
@@ -615,6 +678,25 @@ HGraph::add_impl(const DatasetPtr& data) {
     auto context = this->prepare_add_context(data);
     context.fused_codes = this->prepare_fused_codes(data);
     this->prepare_graph_read_codes(data, context);
+    Vector<DistanceHeap::DistanceRecord> scores(this->allocator_);
+    Vector<InnerIdType> candidate_ids(this->allocator_);
+    if (data->GetNumElements() == 1 and had_mci_clique_index and
+        this->mci_parameters_.clique_retirement_interval != 0 and not context.use_dedup_storage and
+        not this->support_duplicate_ and not this->has_precise_reorder() and
+        this->data_type_ == DataTypes::DATA_TYPE_FLOAT and
+        this->metric_ == MetricType::METRIC_TYPE_L2SQR and context.graph_read_codes->InMemory() and
+        context.graph_read_codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32 and
+        this->ef_construct_ >= this->mci_parameters_.mcs) {
+        // Reserve before assigning an ID. The worker is joined before these buffers go away.
+        try {
+            scores.reserve(this->ef_construct_);
+            candidate_ids.reserve(std::min<uint64_t>(mci_start_total, this->mci_parameters_.mcs));
+            context.mci_candidate_scores = &scores;
+        } catch (const std::bad_alloc&) {
+            // If the second reserve failed, release the first buffer before the fallback search.
+            Vector<DistanceHeap::DistanceRecord>(this->allocator_).swap(scores);
+        }
+    }
     auto batch = this->prepare_add_batch(data);
     this->prepare_temporary_graph_read_codes(data, context, batch);
     if (had_mci_clique_index) {
@@ -628,7 +710,18 @@ HGraph::add_impl(const DatasetPtr& data) {
             force_remove_rlock.unlock();
         }
         if (had_mci_clique_index) {
-            MciIncrementalAddExecutor(*this).Run(batch, data);
+            if (context.mci_candidate_scores != nullptr and batch.rows.size() == 1 and
+                batch.rows.front().inner_id == mci_start_total) {
+                const auto k = std::min<uint64_t>(mci_start_total, this->mci_parameters_.mcs);
+                std::shared_lock label_lock(this->label_lookup_mutex_);
+                SelectMciAddCandidates(
+                    scores,
+                    batch.rows.front().inner_id,
+                    k,
+                    [&](InnerIdType id) { return this->label_table_->IsRemoved(id); },
+                    candidate_ids);
+            }
+            MciIncrementalAddExecutor(*this).Run(batch, data, std::move(candidate_ids));
             this->mci_cliques_->MarkAvailable(this->total_count_.load());
         } else {
             const void* vectors = nullptr;
@@ -764,7 +857,9 @@ HGraph::prepare_add_context(const DatasetPtr& data) {
     AddContext context;
     context.use_dedup_storage = this->using_dedup_storage();
     context.need_temporary_sq8_build_data = this->need_temporary_sq8_build_data_for_add();
-    context.use_parallel_add = this->thread_pool_ != nullptr;
+    // A pool can come from the Resource even when build_thread_count is 1. Gate on the
+    // count like the other build steps, so that 1 keeps insertion order deterministic.
+    context.use_parallel_add = this->thread_pool_ != nullptr and this->build_thread_count_ > 1;
 
     if (context.need_temporary_sq8_build_data and this->total_count_ != 0 and
         raw_vector_ == nullptr) {
@@ -803,7 +898,8 @@ HGraph::assign_batch_levels(Vector<AddRow>& rows) {
 }
 
 HGraph::AddBatch
-HGraph::prepare_add_batch(const DatasetPtr& data) {
+HGraph::prepare_add_batch(const DatasetPtr& data, bool defer_labels) {
+    std::unordered_set<int64_t> batch_labels;
     AddBatch batch(this->allocator_);
 
     auto total = data->GetNumElements();
@@ -813,7 +909,7 @@ HGraph::prepare_add_batch(const DatasetPtr& data) {
         {
             std::shared_lock label_lock(this->label_lookup_mutex_);
             auto [found, _] = this->label_table_->TryGetIdByLabel(labels[j]);
-            if (found) {
+            if (found || (defer_labels && !batch_labels.insert(labels[j]).second)) {
                 batch.failed_ids.emplace_back(labels[j]);
                 continue;
             }
@@ -844,17 +940,15 @@ HGraph::prepare_add_batch(const DatasetPtr& data) {
         AddRow row;
         row.input_idx = j;
         row.inner_id = inner_id;
-        {
+        if (!defer_labels) {
             std::scoped_lock label_lock(this->label_lookup_mutex_);
             this->label_table_->Insert(inner_id, labels[j]);
             // Same array-indexing semantics as build_with_cache().
             if (source_id != nullptr && not source_id[j].empty()) {
                 this->label_table_->InsertSourceId(inner_id, source_id[j]);
             }
-            // Level is assigned in a separate, deterministic pass (see
-            // assign_batch_levels) so that it cannot depend on thread scheduling.
-            batch.rows.emplace_back(row);
         }
+        batch.rows.emplace_back(row);
     }
 
     // Assign all levels up front, in input order, so the value is a pure function of
@@ -1039,7 +1133,7 @@ HGraph::insert_fused_optimized_build_codes(const void* data, InnerIdType inner_i
 }
 
 void
-HGraph::sync_fused_node_codes(InnerIdType inner_id, const void* data) {
+HGraph::sync_fused_node_codes(InnerIdType inner_id, const void* data, bool replacing) {
     if (rabitq_fused_datacell_ == nullptr) {
         return;
     }
@@ -1054,7 +1148,7 @@ HGraph::sync_fused_node_codes(InnerIdType inner_id, const void* data) {
             fused_float_input(data, 1, scratch), one_bit.data, supplement.data, &cluster_id),
         "failed to encode fused RaBitQ node codes");
     rabitq_fused_datacell_->SetNodeCodes(
-        inner_id, label, cluster_id, one_bit.data, supplement.data);
+        inner_id, label, cluster_id, one_bit.data, supplement.data, replacing);
 }
 
 void
@@ -1095,7 +1189,13 @@ HGraph::insert_one_logical_point(const void* data, const AddRow& row, const AddC
     auto rlock = this->acquire_global_read_lock();
 
     auto param = make_search_param();
-    auto probe = this->probe_graph_for_add(data, level, inner_id, param, context.graph_read_codes);
+    auto probe = this->probe_graph_for_add(data, level, inner_id, param, context);
+    if (context.mci_candidate_scores != nullptr and probe.neighbors != nullptr and
+        not probe.neighbors->Empty() and
+        probe.neighbors->Size() <= context.mci_candidate_scores->capacity()) {
+        const auto* records = probe.neighbors->GetData();
+        context.mci_candidate_scores->assign(records, records + probe.neighbors->Size());
+    }
     if (this->publish_duplicate_if_found(probe, inner_id, context)) {
         // The duplicate still consumed an inner id and was fully ingested (its storage was
         // published above), so it must count as visible; otherwise the visibility mark lags
@@ -1250,11 +1350,17 @@ HGraph::probe_graph_for_add(const void* data,
                             int level,
                             InnerIdType inner_id,
                             InnerSearchParam& param,
-                            const FlattenInterfacePtr& flatten_codes) const {
+                            const AddContext& context) const {
+    const auto& flatten_codes = context.graph_read_codes;
     DistHeapPtr result = nullptr;
     const auto build_computer = this->make_build_computer(data, inner_id);
 
-    for (auto j = static_cast<int64_t>(this->route_graphs_.size()) - 1; j > level; --j) {
+    // Bottom-only rows sharing their beam with MCI start at the HGraph entry point.
+    // Upper-layer insertions still descend greedily before the construction search.
+    const auto top = context.mci_candidate_scores != nullptr and level < 0
+                         ? level
+                         : static_cast<int64_t>(this->route_graphs_.size()) - 1;
+    for (auto j = top; j > level; --j) {
         result = this->search_graph_for_build(
             data, route_graphs_[j], flatten_codes, param, build_computer);
         if (not result->Empty()) {
@@ -1323,6 +1429,16 @@ HGraph::publish_unique_to_route_graphs(const void* data,
     DistHeapPtr result = nullptr;
     const auto build_computer = this->make_build_computer(data, inner_id);
 
+    FlattenDistanceProvider stored_distances(flatten_codes, nullptr);
+    std::optional<PiPNNRouteDistanceProvider> raw_query_distances;
+    if (pipnn_add_ && !pipnn_param_.add_use_codes && !flatten_codes->SupportSplitCodeStorage() &&
+        GetBaseQuantizerName(flatten_codes->GetQuantizerName()) == QUANTIZATION_TYPE_VALUE_RABITQ) {
+        raw_query_distances.emplace(
+            pipnn_add_->state, flatten_codes, inner_id, pipnn_add_->exact_rows.get());
+    }
+    const DistanceProviderForGraph& distances =
+        raw_query_distances ? static_cast<const DistanceProviderForGraph&>(*raw_query_distances)
+                            : static_cast<const DistanceProviderForGraph&>(stored_distances);
     for (int64_t j = 0; j <= level; ++j) {
         if (route_graphs_[j]->TotalCount() != 0) {
             result = this->search_graph_for_build(
@@ -1339,7 +1455,7 @@ HGraph::publish_unique_to_route_graphs(const void* data,
                 mutually_connect_new_element(inner_id,
                                              filtered_result,
                                              route_graphs_[j],
-                                             flatten_codes,
+                                             distances,
                                              neighbors_mutex_,
                                              allocator_,
                                              alpha_);
@@ -1451,7 +1567,7 @@ HGraph::InitFeatures() {
         IndexFeature::SUPPORT_BUILD_WITH_MULTI_THREAD,
         IndexFeature::SUPPORT_ADD_AFTER_BUILD,
     });
-    if (not this->using_dedup_storage()) {
+    if (not this->using_dedup_storage() && !pipnn_param_.incremental_add) {
         this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_MERGE_INDEX);
     }
     // search
@@ -1463,7 +1579,7 @@ HGraph::InitFeatures() {
         IndexFeature::SUPPORT_CONTINUE_SEARCH_SESSION,
     });
     // update
-    if (data_type_ != DataTypes::DATA_TYPE_SPARSE) {
+    if (data_type_ != DataTypes::DATA_TYPE_SPARSE && !pipnn_param_.incremental_add) {
         this->index_feature_list_->SetFeatures({IndexFeature::SUPPORT_UPDATE_VECTOR_CONCURRENT});
     }
     this->index_feature_list_->SetFeatures({IndexFeature::SUPPORT_UPDATE_ID_CONCURRENT});
@@ -1583,8 +1699,15 @@ HGraph::elp_optimize() {
     param.is_inner_id_allowed = nullptr;
     searcher_->SetMockParameters(bottom_graph_, basic_flatten_codes_, pool_, param, dim_);
     // TODO(ZXY): optimize PREFETCH_DEPTH_CODE and add default value for the others
-    optimizer_->RegisterParameter(RuntimeParameter(PREFETCH_STRIDE_CODE, 1, 10, 1));
-    optimizer_->RegisterParameter(RuntimeParameter(PREFETCH_STRIDE_VISIT, 1, 10, 1));
+    const auto stride = static_cast<float>(basic_flatten_codes_->prefetch_stride_code_);
+    if (stride > 1) {
+        // Start at the current stride so an unsuccessful sweep restores it.
+        optimizer_->RegisterParameter(RuntimeParameter(PREFETCH_STRIDE_CODE, stride, 1, -1));
+    } else {
+        optimizer_->RegisterParameter(RuntimeParameter(PREFETCH_STRIDE_CODE, 1, 10, 1));
+    }
+    // PREFETCH_STRIDE_VISIT is not swept: the unfiltered search measured here prefetches all
+    // visited tags upfront, so every candidate value would run the same code.
     optimizer_->Optimize(searcher_);
 }
 
@@ -1660,6 +1783,9 @@ HGraph::ImportCache(std::istream& in_stream) {
     this->check_fused_mutation_supported("ImportCache");
     IOStreamReader reader(in_stream);
     this->cache_->Deserialize(reader);
+    pipnn_cache_memory_.store(cache_->pipnn == nullptr ? 0 : cache_->pipnn->GetMemoryUsage(),
+                              std::memory_order_release);
+    mark_memory_usage_dirty();
 }
 
 void
@@ -1847,7 +1973,7 @@ HGraph::refine_nodes_two_phase(
     const bool use_parallel =
         this->thread_pool_ != nullptr && this->build_thread_count_ > 1 && ids_to_refine.size() > 1;
 
-    constexpr size_t block_size = 128;
+    constexpr uint64_t block_size = cache_refine_block_size_;
     const size_t num_blocks =
         use_parallel ? (ids_to_refine.size() + block_size - 1) / block_size : 1;
     const size_t effective_parallelism =
@@ -2011,7 +2137,7 @@ HGraph::refine_nodes_two_phase(
             std::vector<std::future<void>> futures;
             futures.reserve((ids_to_refine.size() + block_size - 1) / block_size);
             for (size_t i = 0; i < ids_to_refine.size(); i += block_size) {
-                const auto end = std::min(i + block_size, ids_to_refine.size());
+                const auto end = std::min<uint64_t>(i + block_size, ids_to_refine.size());
                 futures.emplace_back(this->thread_pool_->GeneralEnqueue(
                     [&refine_one_node, &ids_to_refine, i, end]() {
                         for (size_t idx = i; idx < end; ++idx) {
@@ -2379,6 +2505,105 @@ HGraph::cache_warm_start_and_classify(BuildCachePlan& plan) {
         hit_rate);
 }
 
+// A miss can select an empty entry before another worker fills its adjacency. The now-full
+// entry may reject every stale reverse candidate, leaving that miss unreachable. Join such
+// misses after refinement drains, protecting a spanning tree of the entry's component so
+// installing a backlink cannot disconnect an existing reachable node or exceed its degree.
+// Requires exclusive bulk-build access (no external queries or mutations), and all warm-start
+// and refinement workers joined. Draining workers alone does not exclude external visitors.
+template <typename CandidateCollector>
+static void
+connect_cache_misses(const GraphInterfacePtr& graph,
+                     const std::vector<InnerIdType>& missed_ids,
+                     InnerIdType entry,
+                     uint64_t count,
+                     const FlattenInterfacePtr& codes,
+                     Allocator* allocator,
+                     CandidateCollector collect_candidates) {
+    if (count < 2 or missed_ids.empty() or entry >= count) {
+        return;
+    }
+    constexpr auto unseen = std::numeric_limits<InnerIdType>::max();
+    Vector<InnerIdType> parent(count, unseen, allocator);
+    Vector<InnerIdType> queue(allocator);
+    Vector<InnerIdType> neighbors(allocator);
+    auto discover = [&](InnerIdType start) {
+        queue.clear();
+        queue.push_back(start);
+        for (uint64_t cursor = 0; cursor < queue.size(); ++cursor) {
+            const auto id = queue[cursor];
+            neighbors.clear();
+            graph->GetNeighbors(id, neighbors);
+            for (auto neighbor : neighbors) {
+                if (parent[neighbor] == unseen) {
+                    parent[neighbor] = id;
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+    };
+    parent[entry] = entry;
+    discover(entry);
+    for (auto missed : missed_ids) {
+        if (parent[missed] != unseen) {
+            continue;
+        }
+        // Fresh construction candidates include the completed entry component. Cached
+        // forward neighbors may belong to an unreachable component; do not attach from it.
+        auto candidates = collect_candidates(missed);
+        Vector<InnerIdType> frontier(allocator);
+        while (not candidates->Empty()) {
+            const auto id = candidates->Top().second;
+            if (parent[id] != unseen) {
+                frontier.push_back(id);
+            }
+            candidates->Pop();
+        }
+        std::reverse(frontier.begin(), frontier.end());
+        if (frontier.empty()) {
+            frontier.push_back(entry);
+        }
+        UnorderedSet<InnerIdType> seen(allocator);
+        for (uint64_t cursor = 0; cursor < frontier.size(); ++cursor) {
+            const auto neighbor = frontier[cursor];
+            if (not seen.insert(neighbor).second) {
+                continue;
+            }
+            neighbors.clear();
+            graph->GetNeighbors(neighbor, neighbors);
+            if (neighbors.size() < graph->MaximumDegree()) {
+                neighbors.push_back(missed);
+            } else {
+                uint64_t victim = neighbors.size();
+                float farthest = -std::numeric_limits<float>::infinity();
+                for (uint64_t i = 0; i < neighbors.size(); ++i) {
+                    const auto id = neighbors[i];
+                    // Keep tree edges and backlinks to the entry. A non-tree target
+                    // retains its parent edge, including when it had only two in-edges.
+                    if (id != entry and parent[id] != neighbor) {
+                        const auto distance = codes->ComputePairVectors(neighbor, id);
+                        if (victim == neighbors.size() or distance > farthest) {
+                            victim = i;
+                            farthest = distance;
+                        }
+                    }
+                }
+                if (victim == neighbors.size()) {
+                    // All slots protect tree children or the entry: find capacity deeper
+                    // in the reachable component instead of disconnecting one of them.
+                    frontier.insert(frontier.end(), neighbors.begin(), neighbors.end());
+                    continue;
+                }
+                neighbors[victim] = missed;
+            }
+            graph->InsertNeighborsById(neighbor, neighbors);
+            parent[missed] = neighbor;
+            discover(missed);
+            break;
+        }
+    }
+}
+
 // Step 3: refine missed nodes (global entry) first, then hit nodes.
 // Rationale: running missed_refine first lets cold-start nodes install
 // both their own forward neighbours and their reverse-edge contributions
@@ -2438,6 +2663,19 @@ HGraph::cache_run_refine_two_phase(const DatasetPtr& data, BuildCachePlan& plan)
                                  /*use_self_as_entry=*/unchanged_cache_membership,
                                  flatten_codes,
                                  plan.inner_id_to_input_idx);
+    // Both refinement calls have joined all workers. As in PublishNode(), bulk Build
+    // requires no concurrent external search; the helper relies on both preconditions.
+    connect_cache_misses(
+        this->bottom_graph_,
+        plan.missed_ids,
+        this->entry_point_id_,
+        this->total_count_.load(),
+        flatten_codes,
+        allocator_,
+        [&](InnerIdType id) {
+            return this->collect_refine_candidates(
+                data, id, plan.inner_id_to_input_idx.at(id), flatten_codes, 0, false);
+        });
 }
 
 // Step 4: rebuild route graphs via ODescent.

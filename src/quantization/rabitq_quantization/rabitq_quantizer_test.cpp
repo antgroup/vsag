@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <catch2/benchmark/catch_benchmark.hpp>
+#include <catch2/catch_approx.hpp>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -30,7 +31,10 @@
 #include "impl/logger/logger.h"
 #include "quantization/quantizer_test.h"
 #include "quantization/scalar_quantization/sq4_uniform_quantizer.h"
+#include "simd/bf16_simd.h"
+#include "simd/fp16_simd.h"
 #include "unittest.h"
+#include "utils/training_rows.h"
 #include "utils/util_functions.h"
 using namespace vsag;
 
@@ -2256,5 +2260,898 @@ TEST_CASE("RaBitQ Query SQ Transform With All Same Element", "[ut][RaBitQuantize
     quantizer.DecodeSQ(sq_data.data(), decode_data.data(), upper_bound, lower_bound);
     for (int i = 0; i < dim; ++i) {
         REQUIRE(is_approx_zero(original_data[i] - decode_data[i]));
+    }
+}
+
+TEST_CASE("RaBitQ TrainHalf, ReTrainHalf, TrainRowsImpl, ValidateShape, and constructor guards",
+          "[ut][RaBitQuantizer][coverage]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr int dim = 16;
+    constexpr uint64_t count = 12;
+    auto fp32_vecs = fixtures::generate_vectors(count, dim, false, 7);
+
+    SECTION("Constructor validation errors and ShareFusedModelFrom mismatch") {
+        REQUIRE_THROWS_AS(RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR>(
+                              dim, dim, 4, 2, false, false, allocator.get()),
+                          VsagException);
+        REQUIRE_THROWS_AS(RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR>(
+                              dim,
+                              dim,
+                              32,
+                              4,
+                              false,
+                              false,
+                              allocator.get(),
+                              RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                              RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                              5),
+                          VsagException);
+        REQUIRE_THROWS_AS(RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR>(
+                              dim,
+                              dim,
+                              32,
+                              4,
+                              false,
+                              false,
+                              allocator.get(),
+                              RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                              RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                              1,
+                              true,
+                              0),
+                          VsagException);
+
+        RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q_a(
+            dim, dim, 32, 1, false, false, allocator.get());
+        RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q_b(
+            dim, dim, 32, 1, true, false, allocator.get());
+        REQUIRE(q_a.TrainImpl(fp32_vecs.data(), count));
+        REQUIRE_THROWS_AS(q_b.ShareFusedModelFrom(q_a), VsagException);
+
+        RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q_c(
+            dim, dim, 32, 1, false, false, allocator.get());
+        REQUIRE_NOTHROW(q_c.ShareFusedModelFrom(q_a));
+        REQUIRE_THROWS_AS(q_c.SetCentroid(nullptr), VsagException);
+    }
+
+    SECTION("TrainHalf and ReTrainHalf for FP16/BF16 with and without PCA") {
+        std::vector<uint16_t> fp16_vecs(count * dim);
+        std::vector<uint16_t> bf16_vecs(count * dim);
+        for (uint64_t i = 0; i < count * dim; ++i) {
+            fp16_vecs[i] = generic::FloatToFP16(fp32_vecs[i]);
+            bf16_vecs[i] = generic::FloatToBF16(fp32_vecs[i]);
+        }
+
+        for (const uint64_t pca_dim : {uint64_t{dim}, uint64_t{8}}) {
+            for (const auto dtype : {DataTypes::DATA_TYPE_FP16, DataTypes::DATA_TYPE_BF16}) {
+                const void* raw = dtype == DataTypes::DATA_TYPE_FP16
+                                      ? static_cast<const void*>(fp16_vecs.data())
+                                      : static_cast<const void*>(bf16_vecs.data());
+                RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q(
+                    dim, pca_dim, 32, 4, false, false, allocator.get());
+                REQUIRE(q.UsesPcaForTraining() == (pca_dim != dim));
+                REQUIRE_FALSE(q.TrainHalf(raw, 0, dtype));
+                REQUIRE_FALSE(q.TrainHalf(nullptr, count, dtype));
+                REQUIRE_THROWS_AS(q.TrainHalf(raw, count, DataTypes::DATA_TYPE_FLOAT),
+                                  VsagException);
+                REQUIRE(q.TrainHalf(raw, count, dtype));
+                // Already trained returns true without error
+                REQUIRE(q.TrainHalf(nullptr, 0, DataTypes::DATA_TYPE_FLOAT));
+                // ReTrainHalf resets and retrains
+                REQUIRE(q.ReTrainHalf(raw, count, dtype));
+            }
+        }
+    }
+
+    SECTION("TrainRowsImpl and ValidateTrainingRowsShapeImpl with and without PCA") {
+        const uint64_t stride = dim * sizeof(float);
+        TrainingRows valid_rows(
+            fp32_vecs.data(), count, dim, DataTypes::DATA_TYPE_FLOAT, stride, count * stride);
+        TrainingRows single_row(
+            fp32_vecs.data(), 1, dim, DataTypes::DATA_TYPE_FLOAT, stride, stride);
+        TrainingRows wrong_dim_rows(fp32_vecs.data(),
+                                    count,
+                                    dim - 2,
+                                    DataTypes::DATA_TYPE_FLOAT,
+                                    (dim - 2) * sizeof(float),
+                                    count * (dim - 2) * sizeof(float));
+
+        for (const uint64_t pca_dim : {uint64_t{dim}, uint64_t{8}}) {
+            RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q(
+                dim, pca_dim, 32, 4, false, false, allocator.get());
+            REQUIRE(q.CanTrainRowsImpl());
+            REQUIRE_NOTHROW(q.ValidateTrainingRowsShapeImpl(valid_rows));
+            REQUIRE_THROWS_AS(q.ValidateTrainingRowsShapeImpl(wrong_dim_rows),
+                              std::invalid_argument);
+            if (pca_dim != dim) {
+                REQUIRE_THROWS_AS(q.ValidateTrainingRowsShapeImpl(single_row),
+                                  std::invalid_argument);
+            }
+            REQUIRE(q.TrainRowsImpl(valid_rows));
+            q.SetCentroid(fp32_vecs.data());
+        }
+    }
+}
+
+TEMPLATE_TEST_CASE_SIG("RaBitQ filter_bits 4/5, MRQ, SQ4 query, scalar code, and zero vectors",
+                       "[ut][RaBitQuantizer][coverage]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_L2SQR,
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr int dim = 24;
+    constexpr uint64_t pca_dim = 16;
+    constexpr uint64_t count = 16;
+    auto vecs = fixtures::generate_vectors(count, dim, false, 11);
+    std::vector<float> zero_vec(dim, 0.0F);
+
+    SECTION("filter_bits=4 and 5 with MRQ across split, lower bound, batch4, scalar, and planes") {
+        for (const uint64_t filter_bits : {uint64_t{4}, uint64_t{5}}) {
+            const uint64_t base_bits = filter_bits + 2;
+            RaBitQuantizer<metric> q(dim,
+                                     pca_dim,
+                                     32,
+                                     base_bits,
+                                     false,
+                                     true,
+                                     allocator.get(),
+                                     RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                     filter_bits,
+                                     true);
+            REQUIRE(q.TrainImpl(vecs.data(), count));
+            REQUIRE(q.SupportSplitCodeStorage());
+            REQUIRE(q.SupportScalarCodeBuild());
+
+            std::vector<uint8_t> full_codes(count * q.GetCodeSize());
+            REQUIRE(q.EncodeBatchImpl(vecs.data(), full_codes.data(), count));
+            std::vector<uint8_t> zero_full(q.GetCodeSize());
+            REQUIRE(q.EncodeOneImpl(zero_vec.data(), zero_full.data()));
+
+            std::vector<uint8_t> f0(q.GetOneBitCodeSize()), s0(q.GetSupplementCodeSize());
+            std::vector<uint8_t> f1(q.GetOneBitCodeSize()), s1(q.GetSupplementCodeSize());
+            std::vector<uint8_t> f2(q.GetOneBitCodeSize()), s2(q.GetSupplementCodeSize());
+            std::vector<uint8_t> fz(q.GetOneBitCodeSize()), sz(q.GetSupplementCodeSize());
+            q.SplitCode(full_codes.data(), f0.data(), s0.data());
+            q.SplitCode(full_codes.data() + q.GetCodeSize(), f1.data(), s1.data());
+            q.SplitCode(full_codes.data() + 2 * q.GetCodeSize(), f2.data(), s2.data());
+            q.SplitCode(zero_full.data(), fz.data(), sz.data());
+
+            std::vector<uint8_t> merged(q.GetCodeSize());
+            q.MergeSplitCode(f0.data(), s0.data(), merged.data());
+            REQUIRE(std::memcmp(merged.data(), full_codes.data(), q.GetCodeSize()) == 0);
+
+            auto comp = q.FactoryComputer();
+            comp->SetQuery(vecs.data() + 3 * dim);
+            auto zero_comp = q.FactoryComputer();
+            zero_comp->SetQuery(zero_vec.data());
+
+            // ScanBatchDistImpl & RaBitQFloatSQIPByPlanes
+            std::vector<float> scan_dists(4, 0.0F);
+            q.ScanBatchDistImpl(*comp, 4, full_codes.data(), scan_dists.data());
+            for (float d : scan_dists) {
+                REQUIRE(std::isfinite(d));
+            }
+            float plane_ip = q.RaBitQFloatSQIPByPlanes(
+                reinterpret_cast<const float*>(comp->buf_), full_codes.data(), 1.0F);
+            REQUIRE(std::isfinite(plane_ip));
+
+            // OneBitLowerBound & AndFilterIP & Batch4 (normal + zero vector)
+            float dist = 0.0F;
+            float lb = 0.0F;
+            float fip = 0.0F;
+            REQUIRE(q.ComputeDistWithOneBitLowerBound(*comp, f0.data(), &dist, &lb, 1.5F, &fip));
+            REQUIRE(std::isfinite(dist));
+            REQUIRE(q.ComputeDistWithOneBitLowerBoundAndFilterIP(
+                *comp, f0.data(), &dist, &lb, &fip, 1.5F));
+            REQUIRE(std::isfinite(dist));
+            REQUIRE(q.ComputeDistWithOneBitLowerBound(*zero_comp, fz.data(), &dist, &lb));
+
+            float d1 = 0, d2 = 0, d3 = 0, d4 = 0;
+            float lb1 = 0, lb2 = 0, lb3 = 0, lb4 = 0;
+            bool c1 = false, c2 = false, c3 = false, c4 = false;
+            q.ComputeDistsWithOneBitLowerBoundBatch4(*comp,
+                                                     f0.data(),
+                                                     f1.data(),
+                                                     f2.data(),
+                                                     fz.data(),
+                                                     d1,
+                                                     d2,
+                                                     d3,
+                                                     d4,
+                                                     &lb1,
+                                                     &lb2,
+                                                     &lb3,
+                                                     &lb4,
+                                                     c1,
+                                                     c2,
+                                                     c3,
+                                                     c4,
+                                                     1.5F);
+            REQUIRE(c1);
+            REQUIRE(c2);
+
+            // SplitCode, AndFilterInnerProduct, AndFilterDist, AndFilterIP
+            float sdist = 0.0F;
+            REQUIRE(q.ComputeDistWithSplitCode(*comp, f0.data(), s0.data(), &sdist));
+            REQUIRE(std::isfinite(sdist));
+            REQUIRE(q.ComputeDistWithSplitCode(*zero_comp, fz.data(), sz.data(), &sdist));
+
+            float fip_raw = 0.0F;
+            REQUIRE(
+                q.ComputeDistWithOneBitLowerBound(*comp, f0.data(), &dist, &lb, 1.0F, &fip_raw));
+            if (filter_bits <= 3) {
+                REQUIRE(q.ComputeDistWithSplitCodeAndFilterInnerProduct(
+                    *comp, s0.data(), fip_raw, &sdist));
+            }
+            REQUIRE_FALSE(q.ComputeDistWithSplitCodeAndFilterInnerProduct(
+                *comp, s0.data(), std::numeric_limits<float>::quiet_NaN(), &sdist));
+
+            float hinted_dist = 0.0F;
+            const bool ok_fdist = q.ComputeDistWithSplitCodeAndFilterDist(
+                *comp, f0.data(), s0.data(), dist, &hinted_dist);
+            if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
+                REQUIRE_FALSE(ok_fdist);
+            } else {
+                REQUIRE(ok_fdist);
+                REQUIRE(std::isfinite(hinted_dist));
+            }
+
+            // Scalar code encode/pack/dist/code-code dist (incl. zero vector)
+            std::vector<uint8_t> sc0(q.GetScalarCodeSize()), scz(q.GetScalarCodeSize());
+            uint64_t sum0 = 0, sumz = 0;
+            REQUIRE(q.EncodeOneToScalarCode(vecs.data(), sc0.data(), sum0));
+            REQUIRE(q.EncodeOneToScalarCode(zero_vec.data(), scz.data(), sumz));
+            std::vector<uint8_t> packed_from_sc(q.GetCodeSize());
+            q.PackScalarCode(sc0.data(), packed_from_sc.data());
+            std::vector<uint8_t> sp_f(q.GetOneBitCodeSize()), sp_s(q.GetSupplementCodeSize());
+            q.PackScalarCodeToSplitCode(sc0.data(), sp_f.data(), sp_s.data());
+
+            float sc_dist = 0.0F;
+            q.ComputeDistWithScalarCode(*comp, sc0.data(), &sc_dist);
+            REQUIRE(std::isfinite(sc_dist));
+            q.ComputeDistWithScalarCode(*zero_comp, scz.data(), &sc_dist);
+            if constexpr (metric != MetricType::METRIC_TYPE_L2SQR) {
+                REQUIRE(sc_dist == Catch::Approx(1.0F));
+            }
+            float cc_dist = q.ComputeScalarCodesDistance(sc0.data(), sum0, scz.data(), sumz);
+            REQUIRE(std::isfinite(cc_dist));
+            float impl_dist = q.ComputeImpl(full_codes.data(), full_codes.data() + q.GetCodeSize());
+            REQUIRE(std::isfinite(impl_dist));
+
+            // DecodeOneImpl / DecodeBatchImpl return false with PCA
+            std::vector<float> dec(dim, 0.0F);
+            REQUIRE_FALSE(q.DecodeOneImpl(full_codes.data(), dec.data()));
+            REQUIRE_FALSE(q.DecodeBatchImpl(full_codes.data(), dec.data(), 1));
+        }
+    }
+
+    SECTION("SQ4 query (num_bits_per_dim_query=4) and non-split ComputeImpl error") {
+        RaBitQuantizer<metric> q4(dim, pca_dim, 4, 1, false, true, allocator.get());
+        REQUIRE(q4.TrainImpl(vecs.data(), count));
+        std::vector<uint8_t> c0(q4.GetCodeSize()), c1(q4.GetCodeSize());
+        REQUIRE(q4.EncodeOneImpl(vecs.data(), c0.data()));
+        REQUIRE(q4.EncodeOneImpl(zero_vec.data(), c1.data()));
+        REQUIRE_THROWS_AS(q4.ComputeImpl(c0.data(), c1.data()), VsagException);
+
+        auto comp = q4.FactoryComputer();
+        comp->SetQuery(vecs.data() + dim);
+        float d1 = 0, d2 = 0, d3 = 0, d4 = 0;
+        q4.ComputeDistsBatch4Impl(
+            *comp, c0.data(), c1.data(), c0.data(), c1.data(), d1, d2, d3, d4);
+        REQUIRE(std::isfinite(d1));
+        REQUIRE(std::isfinite(d2));
+
+        // Non-split returns false on split APIs
+        float out = 0.0F;
+        REQUIRE_FALSE(q4.ComputeDistWithOneBitLowerBound(*comp, c0.data(), &out, nullptr));
+        REQUIRE_FALSE(q4.ComputeDistWithOneBitLowerBoundAndFilterIP(
+            *comp, c0.data(), &out, nullptr, nullptr));
+        REQUIRE_FALSE(q4.ComputeDistWithSplitCode(*comp, c0.data(), c1.data(), &out));
+        bool b1 = true, b2 = true, b3 = true, b4 = true;
+        q4.ComputeDistsWithOneBitLowerBoundBatch4(*comp,
+                                                  c0.data(),
+                                                  c1.data(),
+                                                  c0.data(),
+                                                  c1.data(),
+                                                  d1,
+                                                  d2,
+                                                  d3,
+                                                  d4,
+                                                  nullptr,
+                                                  nullptr,
+                                                  nullptr,
+                                                  nullptr,
+                                                  b1,
+                                                  b2,
+                                                  b3,
+                                                  b4);
+        REQUIRE_FALSE(b1);
+    }
+}
+
+TEST_CASE("RaBitQ FastScan32 helpers across filter_bits, MRQ, zero query, and metrics",
+          "[ut][RaBitQuantizer][fastscan][coverage]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr int dim = 24;
+    constexpr uint64_t pca_dim = 16;
+    constexpr uint64_t count = 36;
+    auto vecs = fixtures::generate_vectors(count, dim, false, 23);
+
+    SECTION("L2SQR FastScan32 residual, shared residual (>32), recovery, and error paths") {
+        for (const uint64_t filter_bits : {uint64_t{1}, uint64_t{2}, uint64_t{3}}) {
+            const uint64_t base_bits = filter_bits == 1 ? 1 : filter_bits + 1;
+            RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q(
+                dim,
+                pca_dim,
+                32,
+                base_bits,
+                false,
+                true,
+                allocator.get(),
+                RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                filter_bits);
+            REQUIRE(q.TrainImpl(vecs.data(), count));
+            REQUIRE(q.SupportFastScan32());
+
+            std::vector<uint8_t> one_bits(count * q.GetOneBitCodeSize());
+            std::vector<uint8_t> sups(count * q.GetSupplementCodeSize());
+            std::vector<uint8_t> full(q.GetCodeSize());
+            for (uint64_t i = 0; i < count; ++i) {
+                REQUIRE(q.EncodeOneImpl(vecs.data() + i * dim, full.data()));
+                q.SplitCode(full.data(),
+                            one_bits.data() + i * q.GetOneBitCodeSize(),
+                            sups.data() + i * q.GetSupplementCodeSize());
+            }
+
+            // Transform centroid & query
+            std::vector<float> transformed_centroid(dim, 0.0F);
+            q.TransformResidualQuery(vecs.data(), transformed_centroid.data());
+            std::vector<float> transformed_query(dim, 0.0F);
+            q.TransformResidualQuery(vecs.data() + dim, transformed_query.data());
+            const float q_norm_sqr =
+                q.ComputeTransformedResidualQueryNormSqr(transformed_query.data());
+            REQUIRE(std::isfinite(q_norm_sqr));
+
+            // Null centroid rejected
+            const uint64_t block_size = q.GetFastScan32BlockSize();
+            std::vector<uint8_t> blocks(2 * block_size, 0);
+            REQUIRE_THROWS_AS(
+                q.PackageFastScan32Residual(one_bits.data(), nullptr, 4, blocks.data()),
+                VsagException);
+            REQUIRE_THROWS_AS(
+                q.SetFastScan32ResidualCode(one_bits.data(), nullptr, 0, blocks.data()),
+                VsagException);
+
+            q.PackageFastScan32Residual(
+                one_bits.data(), transformed_centroid.data(), 32, blocks.data());
+            q.PackageFastScan32Residual(one_bits.data() + 32 * q.GetOneBitCodeSize(),
+                                        transformed_centroid.data(),
+                                        count - 32,
+                                        blocks.data() + block_size);
+            q.SetFastScan32ResidualCode(
+                one_bits.data(), transformed_centroid.data(), 0, blocks.data());
+
+            auto comp = q.FactoryComputer();
+            q.ProcessTransformedResidualQuery(transformed_query.data(), *comp);
+
+            std::vector<uint8_t> lut(q.GetFastScan32HighAccLookupSize(), 0);
+            float deltas[RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR>::FASTSCAN_MAX_FILTER_BITS] =
+                {};
+            float sum_vls[RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR>::FASTSCAN_MAX_FILTER_BITS] =
+                {};
+            float query_sum = 0.0F;
+            uint64_t rng_state = 12345;
+            q.PrepareFastScan32HighAccQuery(
+                *comp, lut.data(), deltas, sum_vls, query_sum, &rng_state);
+
+            // total_size == 0 early return
+            std::vector<float> dists(count, 0.0F);
+            std::vector<float> fips(count, 0.0F);
+            uint32_t masks[2] = {0, 0};
+            q.ComputeDistsWithFastScan32HighAccBatch(*comp,
+                                                     blocks.data(),
+                                                     0,
+                                                     lut.data(),
+                                                     deltas,
+                                                     sum_vls,
+                                                     query_sum,
+                                                     dists.data(),
+                                                     masks,
+                                                     fips.data());
+            q.ComputeDistsWithFastScan32SharedResidualHighAccBatch(*comp,
+                                                                   blocks.data(),
+                                                                   0,
+                                                                   lut.data(),
+                                                                   deltas,
+                                                                   sum_vls,
+                                                                   query_sum,
+                                                                   q_norm_sqr,
+                                                                   dists.data(),
+                                                                   masks,
+                                                                   fips.data());
+
+            // Non-zero HighAccBatch & SharedResidualHighAccBatch
+            q.ComputeDistsWithFastScan32HighAccBatch(*comp,
+                                                     blocks.data(),
+                                                     count,
+                                                     lut.data(),
+                                                     deltas,
+                                                     sum_vls,
+                                                     query_sum,
+                                                     dists.data(),
+                                                     masks,
+                                                     fips.data());
+            REQUIRE(masks[0] != 0U);
+
+            q.ComputeDistsWithFastScan32SharedResidualHighAccBatch(*comp,
+                                                                   blocks.data(),
+                                                                   count,
+                                                                   lut.data(),
+                                                                   deltas,
+                                                                   sum_vls,
+                                                                   query_sum,
+                                                                   q_norm_sqr,
+                                                                   dists.data(),
+                                                                   masks,
+                                                                   fips.data());
+            REQUIRE(masks[0] != 0U);
+
+            // RecoverFastScan32OriginalQueryFilterInnerProduct valid & error checks
+            float orig_fip = 0.0F;
+            REQUIRE_FALSE(q.RecoverFastScan32OriginalQueryFilterInnerProduct(
+                *comp, nullptr, 0, fips[0], &orig_fip));
+            REQUIRE_FALSE(q.RecoverFastScan32OriginalQueryFilterInnerProduct(
+                *comp, blocks.data(), 32, fips[0], &orig_fip));
+            REQUIRE_FALSE(q.RecoverFastScan32OriginalQueryFilterInnerProduct(
+                *comp, blocks.data(), 0, std::numeric_limits<float>::quiet_NaN(), &orig_fip));
+            REQUIRE_FALSE(q.RecoverFastScan32OriginalQueryFilterInnerProduct(
+                *comp, blocks.data(), 0, fips[0], nullptr));
+            if (base_bits > 1) {
+                REQUIRE(q.RecoverFastScan32OriginalQueryFilterInnerProduct(
+                    *comp, blocks.data(), 0, fips[0], &orig_fip));
+                float full_add = 0.0F;
+                REQUIRE(q.ComputeResidualFullFactor(
+                    one_bits.data(), sups.data(), transformed_centroid.data(), &full_add));
+                float full_dist = 0.0F;
+                REQUIRE(q.ComputeDistWithSplitCodeAndOriginalQueryFilterInnerProduct(
+                    *comp, sups.data(), orig_fip, full_add, q_norm_sqr, &full_dist));
+                REQUIRE(std::isfinite(full_dist));
+            }
+            // Error checks on ComputeResidualFullFactor & SplitCodeAndOriginalQueryFilterIP
+            float dummy = 0.0F;
+            REQUIRE_FALSE(q.ComputeResidualFullFactor(
+                nullptr, sups.data(), transformed_centroid.data(), &dummy));
+            REQUIRE_FALSE(q.ComputeDistWithSplitCodeAndOriginalQueryFilterInnerProduct(
+                *comp, nullptr, 0.0F, 0.0F, 0.0F, &dummy));
+
+            // Zero query triggers PrepareFastScan32HighAccQuery constant-range fallback
+            auto zero_comp = q.FactoryComputer();
+            std::vector<float> zero_q(dim, 0.0F);
+            zero_comp->SetQuery(zero_q.data());
+            std::memset(zero_comp->buf_, 0, pca_dim * sizeof(float));
+            q.PrepareFastScan32HighAccQuery(
+                *zero_comp, lut.data(), deltas, sum_vls, query_sum, nullptr);
+            REQUIRE(deltas[0] == 0.0F);
+
+            if (base_bits > 1) {
+                float plane_ip = q.RaBitQFloatSQIPByPlanes(
+                    reinterpret_cast<const float*>(comp->buf_), full.data(), 1.0F);
+                REQUIRE(std::isfinite(plane_ip));
+            }
+        }
+    }
+
+    SECTION("IP and COSINE FastScan32 HighAccBatch and SharedResidual rejection") {
+        auto run_non_l2 = [&]<MetricType M>() {
+            RaBitQuantizer<M> q(dim,
+                                pca_dim,
+                                32,
+                                4,
+                                false,
+                                true,
+                                allocator.get(),
+                                RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                2);
+            REQUIRE(q.TrainImpl(vecs.data(), 12));
+            std::vector<uint8_t> one_bits(4 * q.GetOneBitCodeSize());
+            std::vector<uint8_t> full(q.GetCodeSize());
+            std::vector<uint8_t> sup(q.GetSupplementCodeSize());
+            for (uint64_t i = 0; i < 4; ++i) {
+                std::vector<float> v(vecs.data() + i * dim, vecs.data() + (i + 1) * dim);
+                if (i == 3) {
+                    std::fill(v.begin(), v.end(), 0.0F);
+                }
+                REQUIRE(q.EncodeOneImpl(v.data(), full.data()));
+                q.SplitCode(full.data(), one_bits.data() + i * q.GetOneBitCodeSize(), sup.data());
+            }
+            std::vector<uint8_t> block(q.GetFastScan32BlockSize(), 0);
+            q.PackageFastScan32(one_bits.data(), 4, block.data());
+
+            auto comp = q.FactoryComputer();
+            comp->SetQuery(vecs.data() + 5 * dim);
+            std::vector<uint8_t> lut(q.GetFastScan32HighAccLookupSize(), 0);
+            float deltas[3] = {}, sum_vls[3] = {}, qsum = 0.0F;
+            q.PrepareFastScan32HighAccQuery(*comp, lut.data(), deltas, sum_vls, qsum);
+            float dists[4] = {}, fips[4] = {};
+            uint32_t mask = 0;
+            q.ComputeDistsWithFastScan32HighAccBatch(
+                *comp, block.data(), 4, lut.data(), deltas, sum_vls, qsum, dists, &mask, fips);
+            REQUIRE(mask != 0U);
+
+            REQUIRE_THROWS_AS(q.ComputeDistsWithFastScan32SharedResidualHighAccBatch(*comp,
+                                                                                     block.data(),
+                                                                                     4,
+                                                                                     lut.data(),
+                                                                                     deltas,
+                                                                                     sum_vls,
+                                                                                     qsum,
+                                                                                     1.0F,
+                                                                                     dists,
+                                                                                     &mask,
+                                                                                     fips),
+                              VsagException);
+            float out = 0.0F;
+            REQUIRE_FALSE(q.RecoverFastScan32OriginalQueryFilterInnerProduct(
+                *comp, block.data(), 0, 0.0F, &out));
+            REQUIRE_THROWS_AS(q.ComputeTransformedResidualQueryNormSqr(vecs.data()), VsagException);
+            REQUIRE_THROWS_AS(q.ProcessTransformedResidualQuery(vecs.data(), *comp), VsagException);
+        };
+        run_non_l2.template operator()<MetricType::METRIC_TYPE_IP>();
+        run_non_l2.template operator()<MetricType::METRIC_TYPE_COSINE>();
+    }
+}
+
+TEST_CASE("Fused affine encoding preserves split records across reused workspaces",
+          "[ut][RaBitQuantizer][fused]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64, count = 128;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 41);
+    std::fill_n(vectors.data(), dim, 0.0F);
+    RaBitQEncodeWorkspace workspace(allocator.get());
+    const bool reduce = GENERATE(false, true);
+    const uint64_t filter_bits = GENERATE(1U, 2U, 3U, 4U);
+    const auto check = [&]<MetricType M>() {
+        RaBitQuantizer<M> q(dim,
+                            reduce ? dim / 2 : dim,
+                            32,
+                            8,
+                            true,
+                            reduce,
+                            allocator.get(),
+                            RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                            RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                            filter_bits,
+                            true);
+        REQUIRE(q.TrainImpl(vectors.data(), count));
+        std::vector<uint8_t> full(q.GetCodeSize());
+        std::vector<uint8_t> filter(q.GetOneBitCodeSize()), supplement(q.GetSupplementCodeSize());
+        std::vector<uint8_t> actual_filter(filter.size()), actual_supplement(supplement.size());
+        for (uint64_t i = 0; i < 8; ++i) {
+            const auto* row = vectors.data() + i * dim;
+            REQUIRE(q.EncodeOneImpl(row, full.data()));
+            q.SplitCode(full.data(), filter.data(), supplement.data());
+            REQUIRE(q.EncodeFusedAffineMetadata(row, filter.data(), supplement.data()));
+            REQUIRE(q.EncodeFusedAffineSplit(
+                row, actual_filter.data(), actual_supplement.data(), workspace));
+            REQUIRE(actual_filter == filter);
+            REQUIRE(actual_supplement == supplement);
+        }
+    };
+    check.template operator()<MetricType::METRIC_TYPE_L2SQR>();
+    check.template operator()<MetricType::METRIC_TYPE_IP>();
+}
+
+TEST_CASE("RaBitQ fused affine, pair distance, and legacy HNSW paths for dim=64 and dim=70",
+          "[ut][RaBitQuantizer][fused][coverage]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+
+    SECTION("HNSW legacy 1+7 codec and fused pair distance on dim=64 and dim=70") {
+        auto run_hnsw_and_pair = [&]<MetricType M>(int dim) {
+            constexpr uint64_t count = 8;
+            auto vecs = fixtures::generate_vectors(count, dim, false, 31);
+            RaBitQuantizer<M> q(dim,
+                                dim,
+                                32,
+                                8,
+                                false,
+                                false,
+                                allocator.get(),
+                                RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                1);
+            REQUIRE(q.TrainImpl(vecs.data(), count));
+
+            std::vector<uint8_t> full0(q.GetCodeSize()), full1(q.GetCodeSize());
+            std::vector<uint8_t> ob0(q.GetOneBitCodeSize()), sup0(q.GetSupplementCodeSize());
+            std::vector<uint8_t> ob1(q.GetOneBitCodeSize()), sup1(q.GetSupplementCodeSize());
+            REQUIRE(q.EncodeOneImpl(vecs.data(), full0.data()));
+            REQUIRE(q.EncodeOneImpl(vecs.data() + dim, full1.data()));
+            q.SplitCode(full0.data(), ob0.data(), sup0.data());
+            q.SplitCode(full1.data(), ob1.data(), sup1.data());
+
+            // Legacy HNSW encode + query + decode
+            q.EncodeHnswOneBitMetadata(vecs.data(), ob0.data());
+            REQUIRE(q.EncodeHnswSupplement(vecs.data(), sup0.data()));
+            q.EncodeHnswOneBitMetadata(vecs.data() + dim, ob1.data());
+            REQUIRE(q.EncodeHnswSupplement(vecs.data() + dim, sup1.data()));
+
+            // Error cases on EncodeHnswSupplement
+            REQUIRE_FALSE(q.EncodeHnswSupplement(nullptr, sup0.data()));
+            std::vector<float> nan_vec(dim, std::numeric_limits<float>::quiet_NaN());
+            REQUIRE_FALSE(q.EncodeHnswSupplement(nan_vec.data(), sup0.data()));
+
+            Vector<float> tq(dim, 0.0F, allocator.get());
+            float raw_norm = 0.0F, mrq_norm = 0.0F;
+            q.TransformFusedQuery(vecs.data() + 2 * dim, tq, raw_norm, mrq_norm);
+            Vector<uint8_t> qplanes(allocator.get());
+            float qdelta = 0.0F, qvl = 0.0F, qsum = 0.0F;
+            q.PrepareHnswFourBitQuery(tq.data(), qplanes, qdelta, qvl, qsum);
+            float g_add = 0.0F, g_err = 0.0F;
+            q.ComputeHnswCentroidTerms(tq.data(), g_add, g_err);
+
+            float h_dist = 0.0F, h_lb = 0.0F, h_fip = 0.0F;
+            REQUIRE(q.ComputeHnswOneBit(qplanes.data(),
+                                        qdelta,
+                                        qvl,
+                                        qsum,
+                                        g_add,
+                                        g_err,
+                                        ob0.data(),
+                                        sup0.data(),
+                                        &h_dist,
+                                        &h_lb,
+                                        &h_fip,
+                                        1.5F));
+            float h_full = 0.0F, h_full_lb = 0.0F;
+            REQUIRE(q.ComputeHnswFull(tq.data(),
+                                      qsum,
+                                      g_add,
+                                      g_err,
+                                      ob0.data(),
+                                      sup0.data(),
+                                      h_fip,
+                                      &h_full,
+                                      &h_full_lb));
+            REQUIRE_FALSE(q.ComputeHnswFull(tq.data(),
+                                            qsum,
+                                            g_add,
+                                            g_err,
+                                            ob0.data(),
+                                            sup0.data(),
+                                            std::numeric_limits<float>::quiet_NaN(),
+                                            &h_full,
+                                            &h_full_lb));
+
+            // DecodeFusedSplitCode (legacy_hnsw_codec = true, both inverse rotation true/false)
+            std::vector<float> decoded(dim, 0.0F);
+            REQUIRE(q.DecodeFusedSplitCode(ob0.data(), sup0.data(), true, decoded.data(), true));
+            REQUIRE(q.DecodeFusedSplitCode(ob0.data(), sup0.data(), true, decoded.data(), false));
+            REQUIRE_FALSE(q.DecodeFusedSplitCode(nullptr, sup0.data(), true, decoded.data(), true));
+
+            // Fused pair distance (dim=64 succeeds on matching metric, dim=70 returns false)
+            std::vector<float> c1(dim, 0.1F), c2(dim, 0.2F), cdiff(dim, -0.1F);
+            float pdist = 0.0F;
+            if constexpr (M == MetricType::METRIC_TYPE_IP) {
+                const bool ok = q.ComputeFusedPairIP(ob0.data(),
+                                                     sup0.data(),
+                                                     c1.data(),
+                                                     1.0F,
+                                                     ob1.data(),
+                                                     sup1.data(),
+                                                     c2.data(),
+                                                     2.0F,
+                                                     0.5F,
+                                                     &pdist);
+                REQUIRE(ok == (dim == 64));
+                REQUIRE_FALSE(q.ComputeFusedPairL2Difference(
+                    ob0.data(), sup0.data(), ob1.data(), sup1.data(), 0.0F, 0.0F, nullptr, &pdist));
+            } else {
+                const bool ok_same = q.ComputeFusedPairL2Difference(
+                    ob0.data(), sup0.data(), ob1.data(), sup1.data(), 0.0F, 0.0F, nullptr, &pdist);
+                const bool ok_diff = q.ComputeFusedPairL2Difference(ob0.data(),
+                                                                    sup0.data(),
+                                                                    ob1.data(),
+                                                                    sup1.data(),
+                                                                    0.64F,
+                                                                    -6.4F,
+                                                                    cdiff.data(),
+                                                                    &pdist);
+                REQUIRE(ok_same == (dim == 64));
+                REQUIRE(ok_diff == (dim == 64));
+                REQUIRE_FALSE(q.ComputeFusedPairIP(ob0.data(),
+                                                   sup0.data(),
+                                                   c1.data(),
+                                                   1.0F,
+                                                   ob1.data(),
+                                                   sup1.data(),
+                                                   c2.data(),
+                                                   2.0F,
+                                                   0.5F,
+                                                   &pdist));
+            }
+        };
+        run_hnsw_and_pair.template operator()<MetricType::METRIC_TYPE_L2SQR>(64);
+        run_hnsw_and_pair.template operator()<MetricType::METRIC_TYPE_IP>(64);
+        run_hnsw_and_pair.template operator()<MetricType::METRIC_TYPE_L2SQR>(70);
+        run_hnsw_and_pair.template operator()<MetricType::METRIC_TYPE_IP>(70);
+    }
+
+    SECTION("EncodeFusedAffineMetadata, ComputeFusedAffine*, and DecodeFusedSplitCode non-legacy") {
+        auto run_affine = [&]<MetricType M>(uint64_t filter_bits) {
+            constexpr int dim = 24;
+            constexpr uint64_t count = 8;
+            auto vecs = fixtures::generate_vectors(count, dim, false, 41);
+            RaBitQuantizer<M> q(dim,
+                                dim,
+                                32,
+                                filter_bits + 2,
+                                false,
+                                false,
+                                allocator.get(),
+                                RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                filter_bits);
+            REQUIRE(q.TrainImpl(vecs.data(), count));
+
+            std::vector<uint8_t> full(q.GetCodeSize());
+            std::vector<uint8_t> ob(q.GetOneBitCodeSize()), sup(q.GetSupplementCodeSize());
+            REQUIRE(q.EncodeOneImpl(vecs.data(), full.data()));
+            q.SplitCode(full.data(), ob.data(), sup.data());
+            REQUIRE(q.EncodeFusedAffineMetadata(vecs.data(), ob.data(), sup.data()));
+            REQUIRE_FALSE(q.EncodeFusedAffineMetadata(nullptr, ob.data(), sup.data()));
+
+            Vector<float> tq(dim, 0.0F, allocator.get());
+            float raw_norm = 0.0F, mrq_norm = 0.0F;
+            q.TransformFusedQuery(vecs.data() + dim, tq, raw_norm, mrq_norm);
+            Vector<uint8_t> qplanes(allocator.get());
+            float qdelta = 0.0F, qvl = 0.0F, qsum = 0.0F;
+            q.PrepareHnswFourBitQuery(tq.data(), qplanes, qdelta, qvl, qsum);
+            float g_add = 0.0F, g_err = 0.0F;
+            q.ComputeHnswCentroidTerms(tq.data(), g_add, g_err);
+
+            float fdist = 0.0F, flb = 0.0F, cip = 0.0F;
+            RaBitQFusedIPPrecision prec = RaBitQFusedIPPrecision::INVALID;
+            REQUIRE(q.ComputeFusedAffineFilter(tq.data(),
+                                               filter_bits == 1 ? qplanes.data() : nullptr,
+                                               qdelta,
+                                               qvl,
+                                               qsum,
+                                               g_add,
+                                               g_err,
+                                               ob.data(),
+                                               1.2F,
+                                               &fdist,
+                                               &flb,
+                                               &cip,
+                                               &prec));
+            REQUIRE(std::isfinite(fdist));
+            if (filter_bits == 1) {
+                REQUIRE(prec == RaBitQFusedIPPrecision::APPROXIMATE);
+                // Exact filter_bits=1 path when query_planes == nullptr
+                REQUIRE(q.ComputeFusedAffineFilter(tq.data(),
+                                                   nullptr,
+                                                   qdelta,
+                                                   qvl,
+                                                   qsum,
+                                                   g_add,
+                                                   g_err,
+                                                   ob.data(),
+                                                   1.2F,
+                                                   &fdist,
+                                                   &flb,
+                                                   &cip,
+                                                   &prec));
+                REQUIRE(prec == RaBitQFusedIPPrecision::EXACT);
+            }
+
+            float full_dist = 0.0F;
+            REQUIRE(q.ComputeFusedAffineFullDirect(
+                tq.data(), qsum, g_add, ob.data(), sup.data(), &full_dist));
+            REQUIRE(std::isfinite(full_dist));
+            REQUIRE(q.ComputeFusedAffineFullWithFilterIP(
+                tq.data(), qsum, g_add, ob.data(), sup.data(), cip, &full_dist));
+            REQUIRE(std::isfinite(full_dist));
+
+            // Null/NaN error paths
+            REQUIRE_FALSE(q.ComputeFusedAffineFilter(nullptr,
+                                                     nullptr,
+                                                     0,
+                                                     0,
+                                                     qsum,
+                                                     g_add,
+                                                     g_err,
+                                                     ob.data(),
+                                                     1.0F,
+                                                     &fdist,
+                                                     &flb,
+                                                     &cip,
+                                                     &prec));
+            REQUIRE_FALSE(
+                q.ComputeFusedAffineFullWithFilterIP(tq.data(),
+                                                     qsum,
+                                                     g_add,
+                                                     ob.data(),
+                                                     sup.data(),
+                                                     std::numeric_limits<float>::quiet_NaN(),
+                                                     &full_dist));
+
+            std::vector<float> decoded(dim, 0.0F);
+            REQUIRE(q.DecodeFusedSplitCode(ob.data(), sup.data(), false, decoded.data(), true));
+
+            // Degenerate zero-residual vector (vector equals centroid -> residual_norm_sqr ~ 0)
+            q.SetCentroid(vecs.data());
+            std::vector<uint8_t> ob_deg(q.GetOneBitCodeSize()), sup_deg(q.GetSupplementCodeSize());
+            REQUIRE(q.EncodeOneImpl(vecs.data(), full.data()));
+            q.SplitCode(full.data(), ob_deg.data(), sup_deg.data());
+            REQUIRE(q.EncodeFusedAffineMetadata(vecs.data(), ob_deg.data(), sup_deg.data()));
+        };
+        for (const uint64_t fb : {uint64_t{1}, uint64_t{2}, uint64_t{3}, uint64_t{4}}) {
+            run_affine.template operator()<MetricType::METRIC_TYPE_L2SQR>(fb);
+            run_affine.template operator()<MetricType::METRIC_TYPE_IP>(fb);
+        }
+
+        // COSINE rejects fused affine/decode APIs cleanly
+        RaBitQuantizer<MetricType::METRIC_TYPE_COSINE> q_cos(
+            16,
+            16,
+            32,
+            4,
+            false,
+            false,
+            allocator.get(),
+            RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+            RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+            2);
+        std::vector<uint8_t> ob(q_cos.GetOneBitCodeSize(), 0);
+        std::vector<uint8_t> sup(q_cos.GetSupplementCodeSize(), 0);
+        std::vector<float> dummy_v(16, 1.0F);
+        float out = 0.0F, lb = 0.0F, cip = 0.0F;
+        RaBitQFusedIPPrecision prec = RaBitQFusedIPPrecision::INVALID;
+        REQUIRE_FALSE(q_cos.EncodeFusedAffineMetadata(dummy_v.data(), ob.data(), sup.data()));
+        REQUIRE_FALSE(q_cos.DecodeFusedSplitCode(ob.data(), sup.data(), false, dummy_v.data()));
+        REQUIRE_FALSE(q_cos.ComputeFusedAffineFilter(
+            dummy_v.data(), nullptr, 0, 0, 0, 0, 0, ob.data(), 1.0F, &out, &lb, &cip, &prec));
+        REQUIRE_FALSE(q_cos.ComputeFusedAffineFullWithFilterIP(
+            dummy_v.data(), 0, 0, ob.data(), sup.data(), 0.0F, &out));
+    }
+
+    SECTION("EncodeExtendRaBitQ all-zero vector and DecodeOneImpl/DecodeBatchImpl paths") {
+        constexpr int dim = 16;
+        auto vecs = fixtures::generate_vectors(8, dim, false, 53);
+        RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q1(
+            dim, dim, 32, 1, false, false, allocator.get());
+        REQUIRE(q1.TrainImpl(vecs.data(), 8));
+        std::vector<uint8_t> codes(2 * q1.GetCodeSize());
+        REQUIRE(q1.EncodeBatchImpl(vecs.data(), codes.data(), 2));
+        std::vector<float> decoded(2 * dim, 0.0F);
+        REQUIRE(q1.DecodeOneImpl(codes.data(), decoded.data()));
+        REQUIRE(q1.DecodeBatchImpl(codes.data(), decoded.data(), 2));
+
+        // Multi-bit DecodeOneImpl returns false; EncodeExtendRaBitQ handles all-zero input
+        RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q4(
+            dim,
+            dim,
+            32,
+            4,
+            false,
+            false,
+            allocator.get(),
+            RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION,
+            RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+            1,
+            false);
+        REQUIRE(q4.TrainImpl(vecs.data(), 8));
+        std::vector<float> zeros(dim, 0.0F);
+        std::vector<uint8_t> sc(dim, 0);
+        float y_norm = 0.0F;
+        q4.EncodeExtendRaBitQ(zeros.data(), sc.data(), y_norm);
+        REQUIRE(y_norm == Catch::Approx(1.0F));
+        std::vector<uint8_t> c4(q4.GetCodeSize());
+        REQUIRE(q4.EncodeOneImpl(vecs.data(), c4.data()));
+        REQUIRE_FALSE(q4.DecodeOneImpl(c4.data(), decoded.data()));
     }
 }

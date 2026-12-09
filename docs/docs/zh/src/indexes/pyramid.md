@@ -118,17 +118,19 @@ FP16 或 BF16 的单向量存储码占 `2 * dim` 字节，FP32 则占 `4 * dim` 
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `base_quantization_type` | string | — | 底层量化类型（`fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_local`、`sq4_local`、`sq8_uniform`、`sq4_uniform`、`pq`、`pqfs`、`rabitq`、`saq`、`tq`）。各量化器细节见[量化章节](../quantization/)。 |
+| `base_quantization_type` | string | `"fp32"` | 底层量化类型（`fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_local`、`sq4_local`、`sq8_uniform`、`sq4_uniform`、`pq`、`pqfs`、`rabitq`、`saq`、`tq`）。各量化器细节见[量化章节](../quantization/)。 |
 | `tq_chain` | string | — | `base_quantization_type` 为 `tq` 时使用的变换链，例如 `"mrle, rabitq"`。 |
 | `mrle_dim` | int | `0` | MRLE 保留的前缀维度；`0` 表示保持输入维度。 |
 | `max_degree` | int | `64` | 子图内节点的最大出度 |
-| `graph_type` | string | `"nsw"` | `nsw`、`odescent` 或 `pipnn`。PiPNN 批量构建每棵 hierarchy 中所有实际构建的图，包括 `multi_layer` 根节点的 routing 层。 |
+| `graph_type` | string | `"nsw"` | `nsw`、`odescent` 或 `pipnn`。选择 `pipnn` 时，PiPNN 构建根节点底图和路径子图，默认由 ODescent 构建 `multi_layer` 根节点的导航层。启用 `pipnn_incremental_add` 时，由 PiPNN 构建和维护这些导航层。 |
 | `graph_storage_type` | string | `"flat"` | `multi_layer` 根节点的底图存储：`flat` 偏向构建和检索速度，`compressed` 减少图内存。压缩存储要求 `max_degree <= 255`。单层根图、路由图和子图仍使用 Sparse。 |
 | `ef_construction` | int | `400` | `nsw` 构图时的候选集大小 |
 | `alpha` | float | `1.2` | 构图剪枝系数；PiPNN 要求有限且不小于 `1.0` |
 | `adaptive_pruning` | boolean | `false` | 可选的 NSW 底图正向/反向 L2 选择器；见[配置与范围](#实验性-nsw-自适应剪枝)。 |
 | `graph_iter_turn` | int | — | ODescent 迭代轮数（`graph_type: "odescent"` 时生效） |
 | `neighbor_sample_rate` | float | — | ODescent 的邻居采样比率 |
+| `pipnn_incremental_add` | bool | `false` | 保存 PiPNN 分区及叶内状态，支持稠密 FP32 输入的增量 Add。 |
+| `pipnn_add_use_codes` | bool | `false` | 增量 PiPNN 使用已存储的编码估算路由、叶内近邻和剪枝距离。需开启 `pipnn_incremental_add`。 |
 | `pipnn_max_leaf_size` | int | `1024` | PiPNN 分区叶子的最大点数 |
 | `pipnn_min_leaf_size` | int | `64` | PiPNN 合并过小叶子时的目标规模 |
 | `pipnn_leader_sample_rate` | float | `0.005` | 分区 leader 的采样比率；每个分区使用 `2` 到 `1000` 个 leader，且不超过分区点数 |
@@ -138,11 +140,15 @@ FP16 或 BF16 的单向量存储码占 `2 * dim` 字节，FP32 则占 `4 * dim` 
 | `pipnn_reservoir_size` | int | `64` | 最终剪枝前每个点保留的候选槽数；实际容量至少为 `max_degree` |
 | `pipnn_adaptive_pruning` | bool | `false` | 在 L2 批量构图时使用与 HGraph 共享的 PiPNN 动态 alpha 选择器 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | PiPNN 选择器的 alpha 调整步长 |
+| `pipnn_build_quantization_type` | string | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与 SIMD 加速，要求 `dim <= 65535`） |
 | `no_build_levels` | int[] | `[]` | 跳过构图的层级（从根节点开始的 0-based 下标） |
 | `use_reorder` | bool | `false` | 是否保留高精度副本用于精排 |
 | `precise_quantization_type` | string | `"fp32"` | 精排使用的量化类型。与 `rabitq_bits_per_dim_precise` 配合设为 `"rabitq"` 时，可启用从 base storage 重排的 RaBitQ x+y split。 |
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ 底库存储码的每维位数。在 x+y split 模式下表示 `x`，即图遍历使用的 filter bits；范围为 `[1, 8]`。 |
 | `rabitq_bits_per_dim_precise` | int | 未设置 | RaBitQ split 的 `y` bits。和 `base_quantization_type: "rabitq"`、`precise_quantization_type: "rabitq"` 一起设置时，Pyramid 使用 split storage；`rabitq_bits_per_dim_base` 仍表示 `x`，且 `x + y <= 8`。 |
+| `rabitq_fused_datacell` | bool | `false` | 将根图的 64 个邻居槽、label、cluster ID 和 RaBitQ 短码放入同一条记录。需要 L2 或 IP、内存短码、`max_degree=64`、RaBitQ split 和精排。 |
+| `rabitq_fused_train_type` | string | `"kmeans"` | 默认以 K-means++ 初始化并训练 16 个 RaBitQ 簇中心。设为 `"e_means"` 时使用 E-means，在训练样本上运行三轮。此选项仅作用于新训练的 fused 模型。 |
+| `rabitq_fused_layout` | string | 启用时为 `"external_supplement"` | 每个内部 ID 对应一份独立的 supplement 记录，可放内存或磁盘。全库根图 KNN 复用 fused 扫描和下界精排。路径子图保留自己的邻接表并共享向量码。多命名层级按名称字典序选择第一个根图保存融合记录。 |
 | `fast_encode_rabitq` | bool | `true` | 对 RaBitQ 底层或精排存储使用多 bit 快速编码器；设为 `false` 使用精确编码器 |
 | `fast_encode_rabitq_rounds` | int | `6` | RaBitQ 快速编码的微调轮数，范围 `[1, 32]` |
 | `saq_avg_bits` | float | `4.0` | SAQ 每维平均记录位预算，范围 `[1, 8]` |
@@ -156,6 +162,20 @@ FP16 或 BF16 的单向量存储码占 `2 * dim` 字节，FP32 则占 `4 * dim` 
 | `root_graph_type` | string | `"single_layer"` | 根图结构：`single_layer` 保留原有稀疏底图；`multi_layer` 使用预分配的 Flat 或 Compressed 底图、类似 HGraph 的稀疏路由层以及联合构图流程。`multi_layer` 支持 `graph_type: "nsw"` 和 `"pipnn"`。`no_build_levels` 禁用第 0 层时不要显式指定此选项。 |
 | `support_duplicate` | bool | `false` | 根据构建编码的 `CompareVectors` 语义对编码等价、外部标签不同的向量分组；外部标签仍须唯一。 |
 | `build_thread_count` | int | `1` | 构建阶段并发线程数 |
+| `rabitq_error_rate` | float | `1.9` | RaBitQ lower-bound 误差倍率，同时作用于 base 和 precise 量化器的编码阶段。必须有限且为正。 |
+| `rabitq_bits_per_dim_query` | uint | `32` | 查询端 bit 精度，取值必须为 `4` 或 `32`。使用 split storage 时必须为 `32`。 |
+| `rabitq_pca_dim` | uint | `0` | RaBitQ 编码前可选的 PCA 降维维度；`0` 表示不降维。 |
+| `rabitq_use_fht` | bool | `false` | RaBitQ 编码中使用 FHT 替代随机旋转。 |
+| `base_pq_dim` | int | `1` | Product Quantizer（PQ）子空间维度。仅在 `base_quantization_type` 为 `pq` 或 `pqfs` 时生效。 |
+| `base_supplement_io_type` | string | — | RaBitQ split 补充 plane 的独立 IO 后端。支持的值：`block_memory_io`、`async_io`、`buffer_io`。不传该键时补充 plane 共享 `base_io_type`。后端同构（base 与 supplement 使用同一 IO 类型）始终支持。混合后端仅支持 `base_io_type` = `block_memory_io` 搭配 `base_supplement_io_type` = `async_io`（无 libaio 时回退为 `buffer_io`）。无论 base 使用何种后端，split 补充 plane 均不支持 `uring_io`。仅在 RaBitQ split 模式下生效。 |
+| `base_supplement_file_path` | string | — | RaBitQ 补充 IO 后端的文件路径；`base_supplement_io_type` 为磁盘后端时必须设置。 |
+| `build_block_size` | int | `10000` | ODescent 每个构建分块的点数。PiPNN 单线程构建根导航层时，非正值表示整层作为一个分块。多线程构建导航层时，按该层点数和线程数分块。 |
+| `min_in_degree` | int | `1` | ODescent 节点的最小入度；仅在 `graph_type: "odescent"` 时生效。 |
+| `extra_info` | object | `{"io_params": {...block_memory_io...}}` | 每个底图节点附加信息块的 IO 配置。在公共参数中设置 `extra_info_size` 时使用。 |
+| `persist_source_id` | bool | `false` | 持久化 SourceID 表，使构建缓存在跨构建时可以匹配源标识。在对缓存在后续构建中将重用的索引进行序列化前设为 `true`。 |
+| `adaptive_pruning_adjust_step` | float | `0.06` | 实验性 NSW 自适应剪枝选择器的 alpha 调整步长。需开启 `adaptive_pruning`。 |
+| `adaptive_pruning_apply_to_reverse` | bool | `false` | 在 NSW 构图时将自适应剪枝策略应用于反向边。实验性。 |
+| `adaptive_pruning_apply_to_upper` | bool | `false` | 将自适应剪枝策略应用于上层路由。实验性，目前尚未支持，设置后会导致构建失败。 |
 | `hierarchies` | array | `[]` | 命名层级定义。每个元素可以是字符串（继承全部顶层参数）或对象（含 `name` 及可选覆盖参数：`max_degree`、`ef_construction`、`alpha`、`no_build_levels`、`index_min_size`、`root_graph_type`）。设置后激活多层级模式，每个层级维护独立的路径树。 |
 
 PiPNN 支持 `dtype: "float32"`、`"float16"` 或 `"bfloat16"`，以及
@@ -170,6 +190,14 @@ PiPNN 支持 `dtype: "float32"`、`"float16"` 或 `"bfloat16"`，以及
 `pipnn_*` 参数在整个 Pyramid 索引中共享；hierarchy 对象仍可分别覆盖
 `max_degree` 和 `alpha`，PiPNN 构建该 hierarchy 时会使用这些覆盖值。
 `ef_construction` 不调节 PiPNN。
+
+### PiPNN 增量 Add
+
+在首次 Build 前设置 `graph_type: "pipnn"` 和 `pipnn_incremental_add: true`，默认仍使用普通 Add。默认距离模式接收稠密 FP32，分区路由、投影、叶内近邻、哈希筛选和图剪枝均读取原始行。Add 复用首次 Build 训练的查询量化器。SQ8 和普通 RaBitQ 使用底层码。RaBitQ split 同时指定基础位宽、补充位宽和 RaBitQ 精排。3-bit RaBitQ 配独立 SQ8 精排时，设置 `rabitq_bits_per_dim_base: 3`、`use_reorder: true`、`precise_quantization_type: "sq8"`，省略 `rabitq_bits_per_dim_precise`。
+
+在 Build 前或加载已有的精确增量快照（Pyramid v2）时设置 `pipnn_add_use_codes: true`。切换后保留原图，释放 PiPNN 为历史点保存的 FP32 行，后续 Add 使用量化码估距。转换后的快照需使用编码模式重载。首次 Build 使用输入 FP32，并保存叶内 top-k 和哈希投影。Add 的新距离计算（含叶分裂和 RobustPrune）使用已存储的编码，split RaBitQ 同时使用两段码。3-bit RaBitQ 加独立 SQ8 精排时，增量构图使用 SQ8 码。设置 `store_raw_vector: false` 可同时省去独立的原始向量存储。普通 RaBitQ 无精排时，开启 `store_raw_vector: true`可让 PiPNN 复用这份 FP32 存储计算距离，无需再保存一份历史原始向量。普通 RaBitQ 缺少对称距离源时不支持此模式。Pyramid 按全局 ID 保存投影，重载后平铺节点升级时也能取回旧点投影。
+
+默认距离模式下，Pyramid 以全局内部 ID 共享 FP32 行，平铺节点中的旧点也会保留原值。路径节点升级及根路由层可在重载后读取同一份数据。已有能精确还原原行的 FP32 存储时直接复用，否则额外保存每点 4 × 维度字节，100 万条 960 维向量合计 3.84 GB，另计查询码和图状态。文件流和 BinarySet 快照只保存一份共享行。增量模式不支持分块 streaming 写出。已有的普通快照（含分块格式）缺少增量状态时，加载后仍使用普通 Add。Pyramid 增量模式暂不支持重复向量跟踪。
 
 ### PiPNN 动态 alpha 剪枝
 
@@ -211,6 +239,64 @@ Pyramid 使用 split code 的 code-code 距离完成增量 FLAT→GRAPH 晋升�
 内部 FP32 副本。需要访问原始向量或完整 Analyzer 指标时，可在构建时将
 `store_raw_vector` 设置为 `true`。
 
+### Pyramid fused split
+
+在 3+5 布局中，根图的每条内存记录保存 64 个邻居槽、外部标签、簇 ID 和 3-bit 过滤码。独立的 5-bit 补码可放在内存或磁盘。Pyramid 的融合布局仅支持 `external_supplement`，要求 L2 或内积、flat 根图、`max_degree=64`、开启精排，以及常驻内存的 RaBitQ 过滤码。使用原生 RaBitQ，关闭 PCA 和变换链。过滤码可选 1 到 4 位，补码至少 1 位，两者合计最多 8 位。HGraph 还支持 inline 布局。
+
+将以下配置传给 `CreateIndex("pyramid", …)`。PiPNN 构建底图，保留默认的 `pipnn_incremental_add=false` 时，ODescent 构建多层根图的上层导航图。量化器默认用 K-means 训练 16 个簇中心。如需使用 E-means，在构建前设置 `rabitq_fused_train_type="e_means"`。
+
+```json
+{
+  "dtype": "float32",
+  "metric_type": "l2",
+  "dim": 64,
+  "index_param": {
+    "graph_type": "pipnn",
+    "root_graph_type": "multi_layer",
+    "graph_storage_type": "flat",
+    "max_degree": 64,
+    "no_build_levels": [
+      1
+    ],
+    "index_min_size": 8,
+    "build_thread_count": 4,
+    "base_io_type": "block_memory_io",
+    "use_reorder": true,
+    "base_quantization_type": "rabitq",
+    "precise_quantization_type": "rabitq",
+    "rabitq_bits_per_dim_base": 3,
+    "rabitq_bits_per_dim_precise": 5,
+    "rabitq_bits_per_dim_query": 32,
+    "rabitq_use_fht": true,
+    "rabitq_fused_datacell": true,
+    "rabitq_fused_layout": "external_supplement"
+  }
+}
+```
+
+在内存中构建一次并序列化。加载内存补码时，用相同配置创建目标索引，然后调用 `Deserialize`。加载磁盘补码时，先在目标索引的 `index_param` 中加入以下两个字段，再从同一份快照调用 `Deserialize`。为该索引指定独立且可写的补码文件路径。未编入 libaio 时，补码使用缓冲文件 I/O。
+
+```json
+{
+  "base_supplement_io_type": "async_io",
+  "base_supplement_file_path": "./pyramid-supplement.codes"
+}
+```
+
+检索根图时，查询数据省略路径，并将以下参数传给 `KnnSearch`。遍历先在内存中对 3-bit 过滤码打分。精排按批读取 5-bit 补码，当剩余候选的距离下界无法改善当前 top-k 时停止。
+
+```json
+{"pyramid": {"ef_search": 128, "rabitq_one_bit_search": true}}
+```
+
+[C++ 示例](https://github.com/antgroup/vsag/blob/main/examples/cpp/115_index_pyramid_fused_split.cpp) 在两份加载后的索引上分别检查 `GetStats()` 中的 `root_graphs.default.rabitq_fused_layout`，确认磁盘补码文件非空，再按排名比较 16 条查询的 top-10 ID 和距离。在仓库根目录运行以下命令。
+
+```bash
+cmake -S . -B build -DENABLE_EXAMPLES=ON
+cmake --build build --target 115_index_pyramid_fused_split
+./build/examples/cpp/115_index_pyramid_fused_split
+```
+
 ### MRLE 与 split RaBitQ
 
 对于使用 Matryoshka Representation Learning 训练的向量，Pyramid 可以先截断维度，再编码
@@ -235,13 +321,20 @@ Pyramid 使用 split code 的 code-code 距离完成增量 FLAT→GRAPH 晋升�
 
 ## 构建缓存
 
-`ExportCache` 保存每个层级、每个节点的 NSW 图种子，`ImportCache` 可在后续 `Build` 中复用。缓存使用索引缓存 payload 格式，而非 streaming 索引序列化格式。需要复用缓存的索引通过 footer 序列化前应设置 `persist_source_id: true`，两次构建中的每个向量都须提供唯一的 `Dataset::SourceID` 和外部标签。缓存预热仅适用于 `graph_type: "nsw"`；ODescent、缺少 source ID、source ID 或标签重复时回退到普通冷构建（保留普通构建拒绝重复标签的行为）。`ef_construction` 不作为准入条件。输入 source ID 至少 80% 须与缓存重合。未命中成员按正常流程构建；single-layer root 命中成员执行出边修复，multi-layer 节点重建未缓存的 routing overlay。
+`ExportCache` 保存每个层级、每个节点的 NSW 图种子，`ImportCache` 可在后续 `Build` 中复用。缓存使用索引缓存 payload 格式，而非 streaming 索引序列化格式。需要复用缓存的索引通过 footer 序列化前应设置 `persist_source_id: true`，两次构建中的每个向量都须提供唯一的 `Dataset::SourceID` 和外部标签。以下 NSW 缓存预热规则适用于 `graph_type: "nsw"`；ODescent、缺少 source ID、source ID 或标签重复时回退到普通冷构建（保留普通构建拒绝重复标签的行为）。`ef_construction` 不作为准入条件。输入 source ID 至少 80% 须与缓存重合。未命中成员按正常流程构建；single-layer root 命中成员执行出边修复，multi-layer 节点重建未缓存的 routing overlay。
 
 启用 `support_duplicate: true` 时，Pyramid 显式保存每个图的组成员及实际邻接行代表，而不是最小标签或内部 ID。预热构建重映射 SourceID，并验证当前图成员关系和构建编码等价性。代表缺失或迁移、组等价性变化、组缓存行不可用时，仅将受影响的组转为 miss，其他合法组仍可复用。仅删除别名不会使其组失效。编码新合并的组保守重建。按哈希组织的有序索引通过比较完整构建编码字节处理冲突，不将哈希相同视为向量相等。每图至少 80% 的成员关系须保持可复用；缺少组元数据（含旧缓存）或复用比例不足时，整个图回退冷构建。缺少有效缓存邻接的全相同向量图仍冷构建。先恢复代表邻接再关联别名，过滤指向失效组的边；别名只计入成员关系，不增加恢复边或路由条目。
 
 并发插入使用临时的图级精确编码代表登记表，仅在相应的准入分片锁内完成代表发布。登记表引用已有构建编码，不复制完整向量；加载索引后在需要时重建。启用 duplicate 的 NSW `Build` 在冷构建和预热修整结束后，既检查从每个底层图入口出发的正向可达性，也检查各代表返回该入口的可达性。必要时补充有界、按几何距离选择的连接，同时保护正向遍历树边并保持最大度数。这两项检查共同确保图内物理代表之间的强连通性，也适用于路由下降为不同查询选择的底层入口。返回路径检查采用 CSR 反向邻接结构，对于 R 个代表和 E 条边需要 O(R + E) 临时内存，逐图处理并释放。这是 Build 阶段的不变量，不保证任意后续 `Add` 操作后的连通性。有限搜索预算的近似查询仍可能漏召回整个向量组，不承诺通用的召回率或构建加速。 反序列化后，稀疏图的显式空邻接行仍保留物理代表身份。旧版稠密或压缩存储可能丢失孤立空重复组的历史代表身份；准入初始化优先保留可由邻接行、入边或路由观察到的代表，然后为仍不可观察的已持久化重复组规范化一个成员作为代表，而不改变组内标签。这不等于恢复历史代表身份，也不保证任意增量图的连通性。此一次性旧索引准入扫描需要 O(H + A + E) 遍历工作和 O(H) 访问标记内存，其中 H 为已存储 ID 的高水位，A 为访问的重复成员数，E 为遍历的边数；精确编码有序索引操作另计通常的比较开销。
 
-带重复组的缓存使用 Pyramid 专用版本化格式；新读取器兼容旧普通缓存，旧读取器不能读取新重复组 payload。不含组元数据的普通缓存保留旧格式。HGraph 缓存及索引序列化格式不变。`GetStats()` 区分向量、图成员关系的命中/未命中计数和恢复边数；图回退计为未命中，不计为已恢复组。
+带重复组的缓存使用 Pyramid 专用版本化格式；新读取器兼容旧普通缓存，旧读取器不能读取新重复组 payload。不含组元数据的普通缓存保留旧格式。旧版 NSW 缓存及索引序列化格式不变。`GetStats()` 区分向量、图成员关系的命中/未命中计数和恢复边数；图回退计为未命中，不计为已恢复组。
+
+### PiPNN reservoir 缓存
+
+`graph_type: "pipnn"` 可通过同一缓存 API 导出和导入带版本的 reservoir。
+通过 Source ID 和原始 FP32 内容指纹识别可复用行；不兼容、旧版快照以及重复组图走冷构建。
+Pyramid 按层级名称和节点路径隔离缓存。生命周期、兼容性、内存开销、近似质量和诊断字段见
+[PiPNN reservoir 缓存](../advanced/build_cache.md#pipnn-reservoir-缓存)。
 
 ## 检索参数
 
@@ -249,14 +342,21 @@ Pyramid 使用 split code 的 code-code 距离完成增量 FLAT→GRAPH 晋升�
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `ef_search` | int | `100` | 叶子层子图检索的候选集大小 |
+| `ef_search` | int | —（必填） | 叶子层子图检索的候选集大小。省略该键会解析失败；`KnnSearch` 还要求取值位于 `[1, max(100 * topk, 1000)]`。参数结构体中的 `100` 不是可省略的默认值 |
 | `factor` | float | 未设置 | KNN 重排候选倍率。值 `<= 1` 时不增加限制；值大于 `1` 时，Pyramid 保持各子图原有搜索行为，先合并子图结果，再将至多 `min(max(ef_search, topk), floor(topk * factor))` 个主图候选送入重排。与 HGraph 一致，RaBitQ lower-bound 安全候选可在该限制后额外并入，`reorder_candidate_count` 记录实际合并数量。参数必须为有限正数；范围检索或关闭重排时不生效。 |
 | `hops_limit` | int | 不限 | 根节点底图及每个非根 GRAPH 的逐图 KNN 跳数上限；不大于 `ef_search` 时忽略。根节点的稀疏路由层不受限制，FLAT 扫描与范围检索不受影响。 |
 | `subindex_ef_search` | int | `50` | 沿路径向下遍历中间子图时的候选集大小 |
 | `parallelism` | int | `1` | 单次请求同时检索子图的数量上限。大于 `1` 时使用索引线程池，各子图结果合并并按 inner id 去重后再重排；线程池前提见下方说明。 |
 | `hierarchies` | string[] | `[]` | 指定检索哪个层级。空数组表示使用默认（匿名）层级。 |
 | `hierarchy_op` | string | `"single"` | 多层级结果合并方式：`single`（检索单个层级）、`union`、`intersection`。**注意：** `union` 和 `intersection` 尚未实现——设置后 `KnnSearch`/`RangeSearch` 会返回错误。 |
+| `rabitq_one_bit_search` | bool | 自动 | 在图遍历时启用 RaBitQ 1-bit lower-bound 安全候选收集。未显式设置时，若同时启用了 `use_reorder` 且 base codes 以 RaBitQ split 数据单元存储，则默认为 `true`；否则为 `false`。 |
+| `timeout_ms` | int | — | 软超时毫秒数；超时后 coarse search 不再扩展，reorder 批次间检查计时器。**不传**该字段表示不超时；设为 `0` 会立即超时，并非不限时。 |
 | `rabitq_error_rate` | float | `1.9` | 本次搜索使用的正数 lower-bound 误差倍率。默认值 `1.9` 较大；值越大，精度越高，但搜索速度越慢。 |
+| `threshold` | float | — | （根级）KNN 距离上限。检索过程中距离超过该阈值的候选会被丢弃。仅对 `KnnSearch` 生效，`RangeSearch` 不受影响。 |
+
+
+> **注意：** 根级检索 JSON 中的 `enable_reorder` 虽然被解析但 **Pyramid 并不使用**；精排由构建时的 `use_reorder` 控制。
+
 
 ```cpp
 auto result = index->KnnSearch(

@@ -5,7 +5,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <numeric>
-#include <ranges>
 
 #include "datacell/clique_datacell.h"
 #include "datacell/flatten_datacell.h"
@@ -120,7 +119,8 @@ TEST_CASE("MCI complete seeds share scoring and validate locked predicates once"
     }
     std::sort(truth.begin(), truth.end());
     truth.resize(10);
-    for (const auto& expected : std::views::reverse(truth)) {
+    for (uint64_t i = truth.size(); i > 0; --i) {
+        const auto& expected = truth[i - 1];
         REQUIRE(result->Top() == expected);
         result->Pop();
     }
@@ -143,6 +143,9 @@ TEST_CASE("MCI stale complete seeds preserve fallback budget and timeout semanti
     constexpr auto count = FullSeedFixture::COUNT;
     const bool raw = GENERATE(false, true);
     const int invalid = GENERATE(0, 1, 2, 3);
+    CAPTURE(raw, invalid);
+    // The read view in params borrows the table and its mutex; destroy it first.
+    LabelTable labels(fixture.allocator.get());
     MCISearcherParam params;
     params.seed_inner_ids = &fixture.seeds;
     params.seed_count = count;
@@ -161,7 +164,6 @@ TEST_CASE("MCI stale complete seeds preserve fallback budget and timeout semanti
     search.ef = search.topk = 64;
     search.rerank_topk = 10;
     search.is_inner_id_allowed = predicate;
-    LabelTable labels(fixture.allocator.get());
     for (InnerIdType i = 0; i < count; ++i) {
         labels.Insert(i, i);
     }

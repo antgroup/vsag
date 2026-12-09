@@ -3,14 +3,16 @@ description: Shared build_asan_aarch64 execution; callers own runners and depend
 runs:
   using: composite
   steps:
-    - name: Load Cache
-      uses: hendrikmuhs/ccache-action@v1.2
+    - name: Restore compiler cache
+      id: compiler-cache
+      uses: ./.github/actions/setup-hosted-compiler-cache
       with:
-        max-size: "2G"
-        save: ${{ github.event_name != 'pull_request' }}
-        key: build-aarch-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+        lane: arm64-asan
     - name: Make Asan
       shell: sh
+      env:
+        # Match the Nightly consumer and keep ccache keys independent of Python startup.
+        LC_CTYPE: C.UTF-8
       run: |
         export CMAKE_GENERATOR="Ninja"
         python3 scripts/ci/monitor_build.py --output-dir "$RUNNER_TEMP/arm-build-diagnostics" -- \
@@ -18,7 +20,7 @@ runs:
     - name: Upload ARM build diagnostics
       if: always()
       continue-on-error: true
-      uses: actions/upload-artifact@v5
+      uses: actions/upload-artifact@v6
       with:
         path: ${{ runner.temp }}/arm-build-diagnostics/
         name: arm-build-diagnostics-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -28,7 +30,7 @@ runs:
       shell: sh
       run: find ./build -type f -name "*.o" -exec rm -f {} +
     - name: Save Test
-      uses: actions/upload-artifact@v5
+      uses: actions/upload-artifact@v6
       with:
         path: ./build/
         name: test_aarch64-${{ github.run_id }}

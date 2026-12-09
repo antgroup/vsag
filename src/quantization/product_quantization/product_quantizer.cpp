@@ -19,6 +19,7 @@
 
 #include "impl/blas/blas_function.h"
 #include "impl/cluster/kmeans_cluster.h"
+#include "pq_training_rows.h"
 #include "simd/fp32_simd.h"
 #include "simd/normalize.h"
 #include "utils/prefetch.h"
@@ -96,6 +97,32 @@ ProductQuantizer<metric>::TrainImpl(const float* data, uint64_t count) {
 
 template <MetricType metric>
 bool
+ProductQuantizer<metric>::TrainRowsImpl(const TrainingRows& rows) {
+    // Original prefix sampling, not reservoir sampling.  One packed subspace is
+    // retained at a time; pq_dim==1 is still S*D algorithm workspace.
+    const uint64_t count = std::min<uint64_t>(rows.Count(), 65536UL);
+    if (subspace_dim_ <= 0 || this->dim_ <= 0 ||
+        count > static_cast<uint64_t>(PTRDIFF_MAX) / sizeof(float) / subspace_dim_) {
+        throw std::invalid_argument("invalid PQ provider workspace shape");
+    }
+    Vector<float> slice(count * subspace_dim_, this->allocator_);
+    detail::PQTrainingRows input(rows, metric == MetricType::METRIC_TYPE_COSINE, this->allocator_);
+    for (int64_t i = 0; i < pq_dim_; ++i) {
+        input.Pack(i * subspace_dim_, subspace_dim_, slice.data());
+        // Keep the original Run overload/configuration, seeding and cluster count.
+        KMeansCluster cluster(subspace_dim_, this->allocator_);
+        cluster.Run(CENTROIDS_PER_SUBSPACE, slice.data(), count);
+        std::memcpy(this->codebooks_.data() + i * CENTROIDS_PER_SUBSPACE * subspace_dim_,
+                    cluster.k_centroids_,
+                    CENTROIDS_PER_SUBSPACE * subspace_dim_ * sizeof(float));
+    }
+    this->transpose_codebooks();
+    this->is_trained_ = true;
+    return true;
+}
+
+template <MetricType metric>
+bool
 ProductQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) {
     const float* cur = data;
     Vector<float> tmp(this->allocator_);
@@ -147,6 +174,10 @@ ProductQuantizer<metric>::ComputeImpl(const uint8_t* codes1, const uint8_t* code
                              metric == MetricType::METRIC_TYPE_COSINE) {
             dist += FP32ComputeIP(vec1, vec2, subspace_dim_);
         }
+    }
+    if constexpr (metric == MetricType::METRIC_TYPE_IP or
+                  metric == MetricType::METRIC_TYPE_COSINE) {
+        return 1.0F - dist;
     }
     return dist;
 }

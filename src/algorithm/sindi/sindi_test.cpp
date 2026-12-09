@@ -16,6 +16,7 @@
 #define VSAG_SINDI_TEST_ACCESS
 #include "sindi.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -943,7 +944,7 @@ TEST_CASE("SINDI Basic Test", "[ut][SINDI]") {
     auto mock_filter = std::make_shared<MockFilter>();
     auto mock_valid_filter = std::make_shared<MockValidIdFilter>();
     query->NumElements(1)->SparseVectors(sv_base.data())->Owner(false);
-    REQUIRE(index->CalcDistanceById(query, -1, true) == -1.0F);
+    REQUIRE_THROWS_AS(index->CalcDistanceById(query, -1, true), vsag::VsagException);
     int64_t valid_count = static_cast<int64_t>(num_base * 0.5);
     std::vector<int64_t> valid_ids(valid_count, 0);
     valid_ids.push_back(invalid_term_id);
@@ -1110,7 +1111,10 @@ TEST_CASE("SINDI FP16 rerank build search add and serialize", "[ut][SINDI][fp16]
     const float expected_distance = 1.0F - values0[0] * rounded(values0[0]) -
                                     values0[1] * rounded(values0[1]) -
                                     values0[2] * rounded(values0[2]);
-    REQUIRE(std::abs(loaded.CalcDistanceById(query, 10, true) - expected_distance) < 1e-6F);
+    // The distance is about -1e4, so compare relatively; release kernels may sum terms in a
+    // different order.
+    REQUIRE(std::abs(loaded.CalcDistanceById(query, 10, true) - expected_distance) <=
+            1e-6F * std::max(1.0F, std::abs(expected_distance)));
 
     float added_value = 0.75F;
     uint32_t added_id = 4;
@@ -1433,7 +1437,13 @@ TEST_CASE("SINDI Immutable Sparse Deserialize KNN Test", "[ut][SINDI]") {
         REQUIRE(std::abs(immutable->CalcDistanceById(query, ids[i]) -
                          distances->GetDistances()[i]) < 1e-3F);
     }
-    REQUIRE(immutable->CalcDistanceById(query, -1, false) == -1.0F);
+    REQUIRE_THROWS_AS(immutable->CalcDistanceById(query, -1, false), vsag::VsagException);
+    int64_t missing_ids[] = {ids[0], -1};
+    auto mixed = immutable->CalcDistancesById(query, missing_ids, 2);
+    REQUIRE(mixed->GetValids() != nullptr);
+    REQUIRE(mixed->GetValids()[0]);
+    REQUIRE_FALSE(mixed->GetValids()[1]);
+    REQUIRE(std::isnan(mixed->GetDistances()[1]));
 
     for (auto& item : sv_base) {
         delete[] item.vals_;

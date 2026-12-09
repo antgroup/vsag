@@ -60,9 +60,19 @@ class DependencyWorkflowTest(unittest.TestCase):
         self.assertIn("tests/scripts/test_collect_build_metrics.py", asan)
         self.assertIn("tests/scripts/test_dependency_workflows.py", asan)
 
+    def test_hosted_lint_caches_dependency_archives_without_a_compiler_cache(self) -> None:
+        action = ROOT / ".github/actions/lint-clang-tidy-check/action.yml"
+        lint = action.read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/actions/prepare-fetchcontent", lint)
+        self.assertIn("uses: actions/cache@v5", lint)
+        self.assertIn("path: .ci-downloads", lint)
+        self.assertIn("key: external-", lint)
+        self.assertNotIn("ccache-action", lint)
+        self.assertNotIn("build-lint-", lint)
+
     def test_daily_x86_build_explicitly_disables_system_openblas(self) -> None:
         daily_x86 = job_text(
-            ROOT / ".github/workflows/daily_test.yml", "daily_build_asan_x86"
+            ROOT / ".github/workflows/nightly-ci.yml", "daily_build_asan_x86"
         )
 
         self.assertIn("-DVSAG_USE_SYSTEM_OPENBLAS=OFF", daily_x86)
@@ -71,10 +81,10 @@ class DependencyWorkflowTest(unittest.TestCase):
     def test_pull_request_archive_cache_is_restore_only(self) -> None:
         pr_ci = (ROOT / ".github/workflows/pr-ci-community.yml").read_text(encoding="utf-8")
 
-        self.assertIn("uses: actions/cache/restore@v4", pr_ci)
-        self.assertNotIn("uses: actions/cache@v4", pr_ci)
-        self.assertNotIn("uses: actions/cache/save@v4", pr_ci)
-        benchmark = (ROOT / ".github/workflows/daily_test.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: actions/cache/restore@v5", pr_ci)
+        self.assertNotIn("uses: actions/cache@v5", pr_ci)
+        self.assertNotIn("uses: actions/cache/save@v5", pr_ci)
+        benchmark = (ROOT / ".github/workflows/nightly-performance.yml").read_text(encoding="utf-8")
         self.assertIn("dependency-cache-write-policy restore-only", benchmark)
 
     def test_archive_directory_is_exported_for_the_entire_metrics_job(self) -> None:
@@ -270,30 +280,26 @@ class FailurePropagationTest(unittest.TestCase):
         import os
         import subprocess
         import tempfile
-        import textwrap
         from tests.scripts.test_build_benchmark_workflow import step
-        jobs = [('pr-ci-community.yml', 'test-python-x86'),
-                ('main-ci.yml', 'python-test-python-x86'),
-                ('main-ci.yml', 'python-test-python-aarch64')]
-        for filename, name in jobs:
-            body = job_text(ROOT / '.github/workflows' / filename, name)
-            run = step(body, 'Run Python Test')
-            self.assertNotIn('continue-on-error', run)
-            self.assertIn('if: always()', step(body, 'Upload Test Logs'))
-            script = textwrap.dedent(run.split('run: |\n', 1)[1])
-            for code in (0, 1, 2, 5, 137):
-                with self.subTest(workflow=filename, job=name, code=code), tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp); (root / 'tests/python').mkdir(parents=True)
-                    fake = root / 'python3'
-                    marker = f'pytest-result-exit-{code}'
-                    fake.write_text('#!/bin/sh\necho "1 passed"\necho ' + marker + '\nexit ' + str(code) + '\n')
-                    fake.chmod(0o755)
-                    result = subprocess.run(['bash', '-c', script], cwd=root,
-                        env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']),
-                        capture_output=True, text=True)
-                    self.assertEqual(result.returncode, code)
-                    self.assertIn(marker, result.stdout)
-                    self.assertIn(marker, (root / 'tests/python/test-output.log').read_text())
+        body = (ROOT / '.github/actions/python-wheel-test/action.yml').read_text()
+        run = step(body, 'Run required Python tests')
+        self.assertNotIn('continue-on-error', body)
+        self.assertIn('if: always()', body)
+        script = run.split('run: ', 1)[1].strip()
+        # The shared action must preserve the helper exit status, not parse stdout.
+        # test_python_ci separately exercises actual pytest/JUnit reconciliation.
+        for code in (0, 1, 2, 5, 137):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fake = root / 'python3'
+                marker = f'pytest-result-exit-{code}'
+                fake.write_text('#!/bin/sh\necho "1 passed"\necho ' + marker + '\nexit ' + str(code) + '\n')
+                fake.chmod(0o755)
+                result = subprocess.run(['bash', '-c', script], cwd=root,
+                    env=dict(os.environ, TEST_MODE='ordinary', PATH=str(root) + os.pathsep + os.environ['PATH']),
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, code)
+                self.assertIn(marker, result.stdout)
 
     def test_lint_pattern_is_data_and_dispatch_has_a_base(self):
         import os
@@ -325,7 +331,7 @@ class FailurePropagationTest(unittest.TestCase):
             self.assertNotIn('||',download)
             self.assertIn('COMPATIBILITY_INDEX_DIR: ${{ github.workspace }}/.ci-compatibility-inputs',body)
             self.assertNotIn('runner.temp', body.split('    steps:', 1)[0])
-            self.assertLess(body.index('actions/checkout@v4'),body.index('download_compatibility_inputs.py'))
+            self.assertLess(body.index('actions/checkout@v5'),body.index('download_compatibility_inputs.py'))
 
 
 class CompatibilityDownloadTest(unittest.TestCase):
@@ -447,9 +453,14 @@ class LeanPrChecksTest(unittest.TestCase):
             build_result = "success" if name == "test-python-x86" and self.selected(
                 "build-python-x86", base=base, event=event, team=team, cpp=cpp,
                 python=python, cmake=cmake, format_result=format_result) else "skipped"
-        values = {"github.base_ref": base, "github.event_name": event,
+        # GitHub Actions leaves github.base_ref empty on pull_request_review;
+        # the target branch is supplied via github.event.pull_request.base.ref.
+        values = {"github.base_ref": "" if event == "pull_request_review" else base,
+                  "github.event.pull_request.base.ref": base if event in ("pull_request", "pull_request_review") else "",
+                  "github.event_name": event,
                   "inputs.team-linux": team, "needs.changes.outputs.cpp": str(cpp).lower(),
                   "needs.changes.outputs.python": str(python).lower(),
+                  "needs.changes.outputs.wheel": str(python or cmake).lower(),
                   "needs.changes.outputs.cmake": str(cmake).lower(),
                   "needs.changes.result": "success", "needs.format.result": format_result,
                   "needs.build-python-x86.result": build_result}
@@ -460,17 +471,18 @@ class LeanPrChecksTest(unittest.TestCase):
         return eval(expression, {"__builtins__": {}}, {"cancelled": lambda: False})
 
     def test_main_pr_selection_matrix(self):
-        for team in (False, True):
-            self.assertFalse(self.selected("build-asan-macos-arm64", cpp=True, team=team))
-            for name in ("build-python-x86", "test-python-x86"):
-                for python, cmake in ((True, False), (False, True), (True, True)):
-                    self.assertTrue(self.selected(name, python=python, cmake=cmake, team=team))
-                self.assertFalse(self.selected(name, cpp=True, team=team))
-            # Team-routed cpp changes skip Community format but must still build the wheel.
-            for flag in ("python", "cmake"):
-                self.assertTrue(self.selected("build-python-x86", cpp=True, team=team, **{flag: True}))
-            self.assertEqual(self.selected("format", cpp=True, team=team), not team)
-            self.assertTrue(self.selected("format", python=True, team=team))
+        for event in ("pull_request", "pull_request_review"):
+            for team in (False, True):
+                self.assertFalse(self.selected("build-asan-macos-arm64", event=event, cpp=True, team=team))
+                for name in ("build-python-x86", "test-python-x86"):
+                    for python, cmake in ((True, False), (False, True), (True, True)):
+                        self.assertTrue(self.selected(name, event=event, python=python, cmake=cmake, team=team))
+                    self.assertFalse(self.selected(name, event=event, cpp=True, team=team))
+                # Team-routed cpp changes skip Community format but must still build the wheel.
+                for flag in ("python", "cmake"):
+                    self.assertTrue(self.selected("build-python-x86", event=event, cpp=True, team=team, **{flag: True}))
+                self.assertEqual(self.selected("format", event=event, cpp=True, team=team), not team)
+                self.assertTrue(self.selected("format", event=event, python=True, team=team))
         body = job_text(ROOT / ".github/workflows/pr-ci-community.yml", "build-python-x86")
         self.assertIn("needs: [changes, format]", body)
         for result in ("failure", "cancelled"):
@@ -497,7 +509,11 @@ class LeanPrChecksTest(unittest.TestCase):
         self.assertEqual(json.loads(primary), {"include": [{"python": "3.12", "numpy": "2.*"}]})
         self.assertEqual([item["python"] for item in json.loads(full)["include"]],
                          ["3.10", "3.11", "3.12", "3.13", "3.14"])
-        self.assertIn("github.event_name == 'pull_request' && github.base_ref == 'main'", body)
+        self.assertIn(
+            "(github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && "
+            "(github.base_ref || github.event.pull_request.base.ref) == 'main'",
+            body,
+        )
 
     def test_version_and_dispatch_preserve_legacy_selection(self):
         for context in ({"base": "0.18"}, {"event": "workflow_dispatch", "base": ""}):
@@ -714,7 +730,7 @@ class DatacellCompileJobsTest(unittest.TestCase):
         )
         for name in files:
             self.assertIn("COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1", (ROOT / name).read_text())
-        daily = job_text(ROOT / ".github/workflows/daily_test.yml", "daily_build_asan_aarch64")
+        daily = job_text(ROOT / ".github/workflows/nightly-ci.yml", "daily_build_asan_aarch64")
         self.assertIn("COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1", daily)
         community = job_text(ROOT / ".github/workflows/pr-ci-community.yml", "build-asan-macos-arm64")
         self.assertIn("COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1", community)

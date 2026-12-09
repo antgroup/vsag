@@ -1,7 +1,8 @@
 # Index Parameters
 
-This page summarises the commonly used parameters for every VSAG index type. For the full
-enumeration, consult the source:
+This page summarises cross-index defaults and the top-level common fields. Each index page
+carries the complete list of public build and search keys for that index; the source remains
+the final authority:
 
 - Build parameter keys: `src/constants.cpp`
 - Public constants: `include/vsag/constants.h`
@@ -47,6 +48,7 @@ HGraph places its build parameters under the generic `index_param` key (see
 |-------|---------|-------------|
 | `adaptive_pruning` | `false` | Experimental NSW bottom forward/reverse L2 pruning; see [HGraph](../indexes/hgraph.md#experimental-adaptive-pruning) |
 | `max_degree` | 16–48 | Maximum out-degree per node |
+| `mci_clique_retirement_interval` | `0` (off) | Nonnegative integer. For single-row Add, `1` checks redundant whole cliques after every insertion. Larger values trigger a full check at multiples of the physical row interval. See [MCI maintenance](../advanced/hgraph_mci_companion.md). |
 | `ef_construction` | 200–500 | Candidate set size during build; larger = higher recall, slower build |
 | `alpha` | `1.0` | Final robust-pruning factor; PiPNN requires a finite value at least `1.0` |
 | `base_quantization_type` | `fp32` / `fp16` / `bf16` / `sq8` / `sq8_local` / `sq4_local` / `sq4` / `pq` / `rabitq` / `saq` / `tq` | Quantization of the base storage; see the [Quantization chapter](../quantization/) for behavior and per-index restrictions |
@@ -90,11 +92,12 @@ When `graph_type` is `pipnn`, HGraph and Pyramid also accept the following build
 | `pipnn_leaf_neighbor_count` | `5` | Positive nearest-candidate count per point and leaf; undersized leaves use at least `4`. |
 | `pipnn_hash_plane_count` | `12` | Direction-hash bits in `[1, 15]`; `max_degree <= 2^pipnn_hash_plane_count`. |
 | `pipnn_reservoir_size` | `64` | Positive per-point candidate capacity before final pruning; effective capacity is `max(value, max_degree)` and must not exceed `65535`. |
+| `pipnn_build_quantization_type` | `"fp32"` | Internal precision for CPU PiPNN batch graph construction: `"fp32"` (default, lossless) or `"sq8_local"` (opt-in per-vector asymmetric 8-bit quantization with SIMD kernels; requires `dim <= 65535`, initial `Build` only). |
 
 The existing `alpha` field controls PiPNN's final robust pruning. `ef_construction` only tunes NSW
 and has no effect on PiPNN.
 
-HGraph additionally supports the experimental L2-only options `pipnn_adaptive_pruning` (default `false`) and `pipnn_adaptive_pruning_adjust_step` (default `0.06`). They adapt the final per-point pruning threshold during initial `Build`; see [HGraph adaptive PiPNN pruning](../indexes/hgraph.md). These options are not exposed by Pyramid.
+HGraph additionally supports the experimental L2-only options `pipnn_adaptive_pruning` (default `false`) and `pipnn_adaptive_pruning_adjust_step` (default `0.06`). They adapt the final per-point pruning threshold during initial `Build`; see [HGraph adaptive PiPNN pruning](../indexes/hgraph.md). Pyramid exposes the same two options; see its [build parameter table](../indexes/pyramid.md#build-parameters).
 
 At search time:
 
@@ -157,12 +160,13 @@ The `hgraph` search-param object also accepts the following filter-related param
 ```json
 {
     "ivf": {
-        "nlist": 4096,
-        "base_quantization_type": "sq8",
-        "nprobe": 32
+        "buckets_count": 4096,
+        "base_quantization_type": "sq8"
     }
 }
 ```
+
+See the [IVF index page](../indexes/ivf.md) for the full build-parameter table.
 
 ## Brute Force
 
@@ -170,9 +174,13 @@ The `hgraph` search-param object also accepts the following filter-related param
 {"brute_force": {}}
 ```
 
-No extra parameters.
+Quantization, IO, and thread-pool parameters are available under
+`index_param`. See the [BruteForce index page](../indexes/brute_force.md)
+for the full parameter table.
 
 ## Pyramid
+
+For fused RaBitQ, enable `rabitq_fused_datacell` and use `rabitq_fused_layout="external_supplement"`. The optional `rabitq_fused_train_type` accepts `kmeans` (default) or `e_means`. See [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split) for the complete 3+5 configuration and disk loading parameters.
 
 `adaptive_pruning` defaults to `false`. For experimental NSW bottom forward/reverse L2 pruning, see [Pyramid](../indexes/pyramid.md#experimental-adaptive-nsw-pruning).
 
@@ -203,8 +211,11 @@ persistence semantics.
 
 MRLE with split RaBitQ uses `base_quantization_type: "tq"`,
 `tq_chain: "mrle, rabitq"`, `mrle_dim`, and the
-`rabitq_bits_per_dim_base`/`rabitq_bits_per_dim_precise` pair. It automatically reorders from the
-split base codes and retains original FP32 vectors for decode-only operations. See the
+`rabitq_bits_per_dim_base`/`rabitq_bits_per_dim_precise` pair. It reorders from the split base codes. Original FP32 vectors are **not** retained for this
+combination: Pyramid only auto-enables `store_raw_vector` when the transform quantizer needs raw
+vectors *and* the case is not MRLE with a RaBitQ split (`RequiresRawVectorForTransformQuantizer`
+and not `RequiresRawVectorForMRLERaBitQSplit`). HGraph differs and does auto-enable it for this
+exact combination. See the
 [Pyramid page](../indexes/pyramid.md#mrle-with-split-rabitq) for a complete configuration and
 storage/recall tradeoffs.
 

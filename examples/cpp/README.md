@@ -59,6 +59,7 @@ together when the directory is listed:
 | [`109_index_sindi.cpp`](109_index_sindi.cpp) | SINDI | Sparse vector index (text / inverted retrieval). |
 | [`110_index_warp.cpp`](110_index_warp.cpp) | Warp | Hybrid index. |
 | [`111_index_lazy_hgraph.cpp`](111_index_lazy_hgraph.cpp) | LazyHGraph | Starts as exact BruteForce for small data, then converts to HGraph after a threshold. |
+| [`115_index_pyramid_fused_split.cpp`](115_index_pyramid_fused_split.cpp) | Pyramid | Build fused 3+5 once with PiPNN and compare top-10 results from memory and disk supplements. |
 | [`316_index_int8_hgraph.cpp`](316_index_int8_hgraph.cpp) | HGraph + INT8 | HGraph with INT8-quantized vectors. |
 | [`321_index_fp16_hgraph.cpp`](321_index_fp16_hgraph.cpp) | HGraph + FP16 | HGraph with FP16-quantized vectors. |
 
@@ -100,6 +101,7 @@ together when the directory is listed:
 | [`324_feature_lazy_hgraph_extra_info.cpp`](324_feature_lazy_hgraph_extra_info.cpp) | LazyHGraph `extra_info` filtering across flat and graph phases. |
 | [`329_feature_ivf_precise_bucket.cpp`](329_feature_ivf_precise_bucket.cpp) | Disk-backed IVF precise codes using the bucket-aligned layout. |
 | [`330_feature_search_statistics.cpp`](330_feature_search_statistics.cpp) | Read typed query statistics, use the compatible JSON view, and disable result statistics per request. |
+| [`333_feature_hgraph_mci_clique_retirement.cpp`](333_feature_hgraph_mci_clique_retirement.cpp) | Add individual rows to an empty HGraph with MCI whole-clique retirement, restore a snapshot, and search the resumed index. |
 
 ### Persistence (`4xx`)
 

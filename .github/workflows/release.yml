@@ -3,20 +3,14 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      branch:
-        description: The branch, tag, or commit SHA to release from
-        required: true
-        default: main
-        type: string
-      tag_name:
-        description: The tag for the new release (e.g., v1.0.0)
+      release_version:
+        description: Stable release version X.Y.Z without the v prefix (operation=release only; leave empty for operation=dev)
         required: false
         type: string
-      prerelease:
-        description: Mark this release as a prerelease
+      source_sha:
+        description: Full 40-character commit SHA reachable from main (operation=release; optional for operation=dev, where an empty value means the current main head)
         required: false
-        default: false
-        type: boolean
+        type: string
 
       operation:
         description: Release operation
@@ -24,54 +18,1063 @@ on:
         default: release
         options:
           - release
-          - wheels
+          - dev
+          - recover
           - index
-      arch:
-        description: Architecture to build (x86_64 or aarch64). If empty, builds all.
+      original_run_id:
+        description: Original release run ID to resume (operation=recover only)
         required: false
         type: string
       version:
-        description: 'Enter the version tag number, eg: v0.14.2'
+        description: 'Released tag for operation=index (vX.Y.Z)'
         required: false
         type: string
-        default: v0.14.0
-  release:
-    types:
-      - published
   push:
     tags:
       - v*.*.*
+  # Weekly development release of the main head: Mondays 02:00 UTC (10:00 Asia/Shanghai).
+  schedule:
+    - cron: '0 2 * * 1'
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ inputs.operation || github.event_name }}-${{ inputs.tag_name || github.ref }}
+  group: release-${{ inputs.operation || github.event_name }}-${{ inputs.release_version || github.ref }}
   cancel-in-progress: false
 
 jobs:
-  resolve-source:
-    name: Pin release source
+  candidate:
+    name: Pin release candidate
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     outputs:
-      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.candidate.outputs.version }}
+      tag: ${{ steps.candidate.outputs.tag }}
+      sha: ${{ steps.candidate.outputs.sha }}
+      index: ${{ steps.candidate.outputs.index }}
+      operation: ${{ steps.candidate.outputs.operation }}
+      publish: ${{ steps.candidate.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check initiator role
+        id: role
+        if: ${{ github.event_name != 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+
+          if ! actor_role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq .role_name)"; then
+            echo "::error::Failed to read the repository role of '$ACTOR'."
+            exit 1
+          fi
+          if ! triggering_role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$TRIGGERING_ACTOR/permission" --jq .role_name)"; then
+            echo "::error::Failed to read the repository role of '$TRIGGERING_ACTOR'."
+            exit 1
+          fi
+
+          echo "actor_role=$actor_role" >> "$GITHUB_OUTPUT"
+          echo "triggering_actor_role=$triggering_role" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.branch }}
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Resolve immutable release commit
-        id: source
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch main ref
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+      - name: Validate release candidate
+        id: candidate
+        env:
+          OPERATION: ${{ github.event_name == 'schedule' && 'dev' || inputs.operation }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          ACTOR_ROLE: ${{ steps.role.outputs.actor_role }}
+          TRIGGERING_ACTOR_ROLE: ${{ steps.role.outputs.triggering_actor_role }}
+          INDEX_VAR: ${{ vars.VSAG_RELEASE_PYPI }}
+        run: |
+          set -euo pipefail
+
+          args=(
+            --repository "$GITHUB_REPOSITORY"
+            --ref "$GITHUB_REF"
+          )
+          if [ "$EVENT_NAME" != 'schedule' ]; then
+            # A scheduled run has no human initiator to authorize; its trust comes from running
+            # on main, in this repository only.
+            args+=(--role "$ACTOR_ROLE" --role "$TRIGGERING_ACTOR_ROLE")
+          fi
+          args+=(--version "$RELEASE_VERSION" --sha "$SOURCE_SHA")
+          if [ "$OPERATION" = 'dev' ]; then
+            # A dev version is immutable once published, so the candidate pins the package index
+            # before computing it; a release keeps validating an explicit version instead.
+            index="$(python3 scripts/release/publish_index.py resolve --index-var "$INDEX_VAR")"
+            args+=(--dev --index "$index")
+          fi
+          if [ "$EVENT_NAME" = 'schedule' ]; then
+            # The weekly schedule reports publish=false instead of failing when main is already
+            # tagged or its version already exists on the index.
+            args+=(--scheduled)
+          fi
+          echo "operation=$OPERATION" >> "$GITHUB_OUTPUT"
+          python3 scripts/release/release_candidate.py "${args[@]}"
+
+      - name: Require release entry points in the candidate
+        env:
+          SOURCE_SHA: ${{ steps.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          # Verifiers run from the workflow commit; the candidate only needs the release version
+          # marker and the build entry points that compile its own sources.
+          marker='__attribute__((used)) const char K_VERSION_MARKER[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;'
+          legacy_marker='__attribute__((used)) const char kVersionMarker[] = "VSAG_RELEASE_VERSION=" VSAG_VERSION;'
+          if ! git show "$SOURCE_SHA:src/vsag.cpp" | grep -qxF -e "$marker" -e "$legacy_marker"; then
+            echo "::error::Candidate $SOURCE_SHA src/vsag.cpp is missing the release version marker."
+            exit 1
+          fi
+
+          entry_points=(
+            .github/actions/python-wheel-build/action.yml
+            .github/actions/python-wheel-build-macos/action.yml
+            .github/actions/python-wheel-test/action.yml
+            scripts/check_compatibility.sh
+            scripts/ci/collect_python_cache.sh
+            scripts/ci/configure-git-safe-directory.sh
+            scripts/ci/macos_wheel_ci.py
+            scripts/ci/python_ci.py
+            scripts/deps/install_deps_centos.sh
+            scripts/deps/install_toolchain_ubuntu.sh
+            scripts/python/check_macos_wheel.py
+            scripts/python/check_wheel_libs.py
+            scripts/python/prepare_python_build.sh
+            scripts/release/check_compatibility.sh
+            scripts/release/dist.sh
+            scripts/release/dist_c.sh
+            scripts/release/package_c_archive.sh
+            scripts/testing/daily_measure.py
+            scripts/testing/daily_plan.py
+            scripts/testing/team_test_shards.py
+            tests/c_client/vsag_c_client.c
+            tests/compatibility/CMakeLists.txt
+            tests/compatibility/main.cpp
+            tests/python/run_test.py
+            tests/scripts/test_python_ci.py
+          )
+          missing=()
+          for path in "${entry_points[@]}"; do
+            if ! git cat-file -e "$SOURCE_SHA:$path" 2>/dev/null; then
+              missing+=("$path")
+            fi
+          done
+          if [ ${#missing[@]} -ne 0 ]; then
+            for path in "${missing[@]}"; do
+              echo "::error::Candidate $SOURCE_SHA is missing the release build entry point '$path'."
+            done
+            exit 1
+          fi
+
+    if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.operation == 'release' || inputs.operation == 'dev')) || (github.event_name == 'schedule' && github.repository == 'antgroup/vsag') }}
+  release-compatibility:
+    name: Release old-index compatibility
+    needs: candidate
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    container:
+      # Docker Hub alternative: vsaglib/vsag:ci-main-openblas
+      image: ghcr.io/antgroup/vsag:ci-main-openblas
+    timeout-minutes: 120
+    # Container steps default to `sh` (dash), where `set -euo pipefail` aborts.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout pinned release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      # A fresh container starts with an empty workspace, so the helper script only
+      # exists after the checkout; the pinned-SHA assertion below needs the safe
+      # directory to be configured before it can run `git rev-parse`.
+      - name: Configure Git safe directory
+        run: bash scripts/ci/configure-git-safe-directory.sh
+
+      - name: Assert checkout matches pinned release commit
+        env:
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [ "$checked_out_sha" != "$PINNED_SHA" ]; then
+            echo "::error::Checked out commit '$checked_out_sha' does not match the pinned release SHA '$PINNED_SHA'."
+            exit 1
+          fi
+
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Install GitHub CLI
+        env:
+          GH_VERSION: 2.75.0
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh --version
+            exit 0
+          fi
+          wget --tries=3 --timeout=30 -q "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" -O /tmp/gh.tar.gz
+          tar xzf /tmp/gh.tar.gz -C /tmp
+          install -m 0755 /tmp/gh_${GH_VERSION}_linux_amd64/bin/gh /usr/local/bin/gh
+          rm -rf /tmp/gh.tar.gz /tmp/gh_${GH_VERSION}_linux_amd64
+          gh --version
+
+      - name: Fetch pinned compatibility fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/release-compatibility-report"
+          python3 "$RUNNER_TEMP/release-tooling/scripts/release/fetch_compatibility_fixtures.py" \
+            --manifest "$RUNNER_TEMP/release-tooling/scripts/release/compatibility_fixtures.json" \
+            --directory "$RUNNER_TEMP/compatibility" \
+            --identifiers "$RUNNER_TEMP/release-compatibility-report/pinned-identifiers.txt" \
+            | tee "$RUNNER_TEMP/release-compatibility-report/summary.json"
+
+      - name: Build compatibility tool
+        env:
+          CMAKE_GENERATOR: Ninja
+          EXTRA_DEFINED: -DUSE_SYSTEM_OPENBLAS=ON
+        run: make release VSAG_ENABLE_TOOLS=ON
+
+      - name: Run pinned compatibility checks
+        run: |
+          set -euo pipefail
+
+          COMPATIBILITY_INDEX_DIR="$RUNNER_TEMP/compatibility" \
+            bash scripts/check_compatibility.sh | tee "$RUNNER_TEMP/release-compatibility-report/compatibility.log"
+
+      - name: Confirm every pinned fixture was checked
+        run: |
+          set -euo pipefail
+
+          python3 "$RUNNER_TEMP/release-tooling/scripts/release/fetch_compatibility_fixtures.py" \
+            --check-log "$RUNNER_TEMP/release-compatibility-report/compatibility.log" \
+            --identifiers "$RUNNER_TEMP/release-compatibility-report/pinned-identifiers.txt"
+
+      - name: Write step summary
+        run: |
+          set -euo pipefail
+
+          verified="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["assets"])' "$RUNNER_TEMP/release-compatibility-report/summary.json")"
+          checked="$(wc -l < "$RUNNER_TEMP/release-compatibility-report/pinned-identifiers.txt")"
+          {
+            echo "### Release old-index compatibility"
+            echo ""
+            echo "- Fixtures verified against the pinned manifest: ${verified}"
+            echo "- Pinned HGraph identifiers checked: ${checked}"
+            echo "- Nightly evidence is not reused: this gate always runs for the candidate commit."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compatibility evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-compatibility-report
+          path: ${{ runner.temp }}/release-compatibility-report
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  release-hgraph-concurrency:
+    name: Release HGraph concurrency
+    needs: candidate
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    container:
+      # Docker Hub alternative: vsaglib/vsag:ci-main-openblas
+      image: ghcr.io/antgroup/vsag:ci-main-openblas
+    timeout-minutes: 300
+    # Container steps default to `sh` (dash), where `set -euo pipefail` aborts.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout pinned release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      # A fresh container starts with an empty workspace, so the helper script only
+      # exists after the checkout; the pinned-SHA assertion below needs the safe
+      # directory to be configured before it can run `git rev-parse`.
+      - name: Configure Git safe directory
+        run: bash scripts/ci/configure-git-safe-directory.sh
+
+      - name: Assert checkout matches pinned release commit
+        env:
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [ "$checked_out_sha" != "$PINNED_SHA" ]; then
+            echo "::error::Checked out commit '$checked_out_sha' does not match the pinned release SHA '$PINNED_SHA'."
+            exit 1
+          fi
+
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Build functional tests
+        # GCC 13 at -O3 reports a pre-existing false-positive -Wnonnull error in an unrelated
+        # unit-test translation unit (src/io/user_defined_io/user_defined_io_test.cpp), so the
+        # test build keeps warnings visible but does not fail on them. The published artifact
+        # build (cxx-archives, which feeds the sealed bundle) keeps -Werror enabled.
+        env:
+          CMAKE_GENERATOR: Ninja
+          EXTRA_DEFINED: -DUSE_SYSTEM_OPENBLAS=ON -DENABLE_WERROR=OFF
+        run: make release VSAG_ENABLE_TESTS=ON
+
+      # Release gate design decision (v1): Nightly evidence is never reused. The full-size
+      # HGraph concurrency cases always run here on Linux x86_64, and every VSAG_DAILY_*
+      # variable is cleared so the Daily planner cannot shrink the workload.
+      - name: Run full HGraph concurrency cases
+        # Pin the BLAS thread count so it cannot oversubscribe the concurrent writer pool;
+        # the Nightly TSAN job sets the same variable for the same reason.
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+
+          report="$RUNNER_TEMP/release-hgraph-concurrency.xml"
+          env \
+            -u VSAG_DAILY_CONTEXT \
+            -u VSAG_DAILY_LANE \
+            -u VSAG_DAILY_ENVIRONMENT \
+            -u VSAG_DAILY_COVERAGE \
+            -u VSAG_DAILY_ENUMERATE \
+            -u VSAG_DAILY_HGRAPH \
+            -u VSAG_DAILY_SHARD_INDEX \
+            -u VSAG_DAILY_SHARD_COUNT \
+            -u VSAG_DAILY_WORKERS \
+            -u VSAG_DAILY_CORE_ONLY \
+            -u VSAG_DAILY_CHOICES \
+            -u VSAG_DAILY_EVENTS \
+            -u VSAG_DAILY_PHASE_FILE \
+            ./build-release/tests/functests \
+              '"(Daily) HGraph Concurrent Add","(Daily) HGraph Concurrent Add Search Remove"' \
+              --reporter junit --out "$report"
+
+      - name: Verify concurrency report
+        run: python3 "$RUNNER_TEMP/release-tooling/scripts/release/check_concurrency_report.py" "$RUNNER_TEMP/release-hgraph-concurrency.xml"
+
+      - name: Upload concurrency report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-hgraph-concurrency-report
+          path: ${{ runner.temp }}/release-hgraph-concurrency.xml
+          if-no-files-found: error
+
+      - name: Write step summary
+        run: |
+          set -euo pipefail
+
+          {
+            echo "### Release HGraph concurrency"
+            echo ""
+            echo "- Ran the full-size \`(Daily) HGraph Concurrent Add\` case."
+            echo "- Ran the full-size \`(Daily) HGraph Concurrent Add Search Remove\` case."
+            echo "- Linux x86_64, all \`VSAG_DAILY_*\` variables unset, 300-minute timeout."
+            echo "- Nightly evidence is not reused: this gate always runs for the candidate commit."
+          } >> "$GITHUB_STEP_SUMMARY"
 
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
-  build-and-release:
-    name: Build, Test, and Publish Release
+  # Seals the six verified release files and their evidence into artifacts that can be recovered
+  # after the GitHub Release, and records when recovery stops being possible.
+  release-manifest:
+    name: Seal the verified release files
     needs:
-      - resolve-source
+      - candidate
+      - release-compatibility
+      - release-hgraph-concurrency
+      - c-archive-verify
+      - cxx-archive-verify
       - toolchain-installed-client
       - toolchain-source-baseline
+      - release-wheels-check
+      - release-wheels-test-linux
+      - release-wheel-test-macos
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      bundle-artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+      reports-artifact-id: ${{ steps.reports.outputs.artifact-id }}
+      intent-artifact-id: ${{ steps.intent.outputs.artifact-id }}
+      recovery-deadline: ${{ steps.deadline.outputs.recovery-deadline }}
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
 
+      - name: Download release C++ archives
+        uses: actions/download-artifact@v7
+        with:
+          name: release-cxx-archives
+          path: ${{ runner.temp }}/seal/download/release-cxx-archives
+
+      - name: Download release C archive
+        uses: actions/download-artifact@v7
+        with:
+          name: release-c-archive
+          path: ${{ runner.temp }}/seal/download/release-c-archive
+
+      - name: Download Linux x86_64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-x86_64
+          path: ${{ runner.temp }}/seal/download/release-wheel-x86_64
+
+      - name: Download Linux aarch64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-aarch64
+          path: ${{ runner.temp }}/seal/download/release-wheel-aarch64
+
+      - name: Download macOS arm64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-macos-arm64
+          path: ${{ runner.temp }}/seal/download/release-wheel-macos-arm64
+
+      - name: Download verified archive digests
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-cxx-verified-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/seal/download/release-cxx-verified
+
+      - name: Assert archives match every verification digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bash scripts/release/check_verified_digests.sh \
+            "$RUNNER_TEMP/seal/download/release-cxx-verified" \
+            "$RUNNER_TEMP/seal/download/release-cxx-archives" \
+            "$TAG_NAME"
+
+      - name: Download verified C archive digest
+        uses: actions/download-artifact@v7
+        with:
+          name: release-c-verified
+          path: ${{ runner.temp }}/seal/download/release-c-verified
+
+      - name: Assert the C archive matches its verification digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          name="vsag-c-$TAG_NAME-linux-x86_64.tar.gz"
+          archive="$RUNNER_TEMP/seal/download/release-c-archive/$name"
+          digest_dir="$RUNNER_TEMP/seal/download/release-c-verified"
+          shopt -s nullglob
+          recorded=("$digest_dir"/*.sha256)
+          shopt -u nullglob
+          if [ ${#recorded[@]} -ne 1 ]; then
+            echo "::error::Expected exactly one recorded C archive digest in $digest_dir, found ${#recorded[@]}." >&2
+            exit 1
+          fi
+          lines=0
+          expected=""
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] && continue
+            lines=$((lines + 1))
+            if [[ ! "$line" =~ ^([0-9a-f]{64})\ \ ([^/[:space:]]+)$ ]]; then
+              echo "::error::Malformed C archive digest line in ${recorded[0]}: $line" >&2
+              exit 1
+            fi
+            if [ "${BASH_REMATCH[2]}" != "$name" ]; then
+              echo "::error::The recorded C archive digest covers ${BASH_REMATCH[2]}, not $name." >&2
+              exit 1
+            fi
+            expected="${BASH_REMATCH[1]}"
+          done < "${recorded[0]}"
+          if [ "$lines" -ne 1 ]; then
+            echo "::error::Expected one digest line in ${recorded[0]}, found $lines." >&2
+            exit 1
+          fi
+          actual="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::The C archive sha256 $actual does not match the verified digest $expected." >&2
+            exit 1
+          fi
+
+      - name: Seal the six verified files into a manifest
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          download="$RUNNER_TEMP/seal/download"
+          bundle="$RUNNER_TEMP/seal/bundle"
+          files="$bundle/files"
+          mkdir -p "$files"
+
+          expected=(
+            "vsag-$TAG_NAME-pre-cxx11-abi.tar.gz:$download/release-cxx-archives"
+            "vsag-$TAG_NAME-cxx11-abi.tar.gz:$download/release-cxx-archives"
+            "vsag-c-$TAG_NAME-linux-x86_64.tar.gz:$download/release-c-archive"
+            "pyvsag-$RELEASE_VERSION-py3-none-manylinux_2_28_x86_64.whl:$download/release-wheel-x86_64"
+            "pyvsag-$RELEASE_VERSION-py3-none-manylinux_2_28_aarch64.whl:$download/release-wheel-aarch64"
+            "pyvsag-$RELEASE_VERSION-py3-none-macosx_15_0_arm64.whl:$download/release-wheel-macos-arm64"
+          )
+          missing=()
+          for entry in "${expected[@]}"; do
+            name=${entry%%:*}
+            source_dir=${entry#*:}
+            if [ ! -f "$source_dir/$name" ]; then
+              missing+=("$source_dir/$name")
+              continue
+            fi
+            install -m 0644 "$source_dir/$name" "$files/$name"
+          done
+          if [ ${#missing[@]} -ne 0 ]; then
+            for path in "${missing[@]}"; do
+              echo "::error::The verified release file '$path' is missing."
+            done
+            exit 1
+          fi
+
+          python3 scripts/release/make_release_manifest.py create \
+            --repository "$GITHUB_REPOSITORY" \
+            --version "$RELEASE_VERSION" \
+            --tag "$TAG_NAME" \
+            --source-sha "$SOURCE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --files-dir "$files" \
+            --output "$bundle/release-manifest.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+          python3 scripts/release/make_release_manifest.py verify \
+            --manifest "$bundle/release-manifest.json" \
+            --files-dir "$files" \
+            --version "$RELEASE_VERSION" \
+            --tag "$TAG_NAME" \
+            --source-sha "$SOURCE_SHA"
+
+      - name: Append verification results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 - "$NEEDS_JSON" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import sys
+
+          needs = json.loads(sys.argv[1])
+          lines = ['### Verification results', '', '| Job | Result |', '| --- | --- |']
+          for name in sorted(needs):
+              lines.append(f"| `{name}` | {needs[name].get('result', 'unknown')} |")
+          print('\n'.join(lines))
+          print()
+          PY
+
+      - name: Download HGraph concurrency report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-hgraph-concurrency-report
+          path: ${{ runner.temp }}/seal/reports/release-hgraph-concurrency-report
+
+      - name: Download C archive report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-c-archive-report
+          path: ${{ runner.temp }}/seal/reports/release-c-archive-report
+
+      - name: Download compatibility report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-compatibility-report
+          path: ${{ runner.temp }}/seal/reports/release-compatibility-report
+
+      - name: Download C++ archive verification reports
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-cxx-verify-*
+          path: ${{ runner.temp }}/seal/reports
+
+      - name: Download wheel report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheels-report
+          path: ${{ runner.temp }}/seal/reports/release-wheels-report
+
+      - name: Download macOS wheel test report
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-test-report-macos-arm64-${{ github.run_id }}
+          path: ${{ runner.temp }}/seal/reports/release-wheel-test-report-macos-arm64
+
+      - name: Download macOS wheel provenance
+        uses: actions/download-artifact@v7
+        with:
+          pattern: provenance-release-wheel-*
+          path: ${{ runner.temp }}/seal/reports
+
+      - name: Download Linux wheel install-test reports
+        uses: actions/download-artifact@v7
+        with:
+          pattern: python-report-release-wheels-test-linux-*-${{ github.run_id }}
+          path: ${{ runner.temp }}/seal/reports
+
+      - name: Download installed-client toolchain reports
+        uses: actions/download-artifact@v7
+        with:
+          pattern: compatibility-*-abi*
+          path: ${{ runner.temp }}/seal/reports
+
+      - name: Copy the sealed manifest into the reports
+        run: |
+          set -euo pipefail
+          install -m 0644 "$RUNNER_TEMP/seal/bundle/release-manifest.json" \
+            "$RUNNER_TEMP/seal/reports/release-manifest.json"
+
+      - name: Upload the sealed release bundle
+        id: bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-bundle-${{ needs.candidate.outputs.tag }}
+          path: ${{ runner.temp }}/seal/bundle
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+      - name: Upload the verification reports
+        id: reports
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-reports-${{ needs.candidate.outputs.tag }}
+          path: ${{ runner.temp }}/seal/reports
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+      # The package index is chosen when the run is sealed, so the approval gate and any recovery
+      # publish to the same index even if VSAG_RELEASE_PYPI changes afterwards.
+      - name: Resolve the package index
+        id: index
+        env:
+          INDEX_VAR: ${{ vars.VSAG_RELEASE_PYPI }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_index.py resolve \
+            --index-var "$INDEX_VAR" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Record the publication intent
+        env:
+          TAG: ${{ needs.candidate.outputs.tag }}
+          INDEX: ${{ steps.index.outputs.index }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path(os.environ['RUNNER_TEMP']) / 'publish-intent'
+          directory.mkdir(parents=True, exist_ok=True)
+          intent = {
+              'tag': os.environ['TAG'],
+              'index': os.environ['INDEX'],
+              'run_id': int(os.environ['RUN_ID']),
+          }
+          (directory / 'publish-intent.json').write_text(
+              json.dumps(intent, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+          PY
+
+      - name: Upload the publication intent
+        id: intent
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-publish-intent-${{ needs.candidate.outputs.tag }}
+          path: ${{ runner.temp }}/publish-intent
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Record the recovery deadline
+        id: deadline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_ARTIFACT_ID: ${{ steps.bundle.outputs.artifact-id }}
+          REPORTS_ARTIFACT_ID: ${{ steps.reports.outputs.artifact-id }}
+          BUNDLE_ARTIFACT_NAME: release-bundle-${{ needs.candidate.outputs.tag }}
+          REPORTS_ARTIFACT_NAME: release-reports-${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          artifact_deadline() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1" --jq .expires_at
+          }
+          bundle_deadline="$(artifact_deadline "$BUNDLE_ARTIFACT_ID")"
+          reports_deadline="$(artifact_deadline "$REPORTS_ARTIFACT_ID")"
+          # Recovery must start before the first artifact disappears.
+          if [[ "$bundle_deadline" < "$reports_deadline" ]]; then
+            deadline=$bundle_deadline
+          else
+            deadline=$reports_deadline
+          fi
+
+          now="$(date -u +%s)"
+          minimum="$((now + 29 * 24 * 60 * 60))"
+          if [ "$(date -u -d "$deadline" +%s)" -lt "$minimum" ]; then
+            echo "::error::Artifacts expire at $deadline, less than 29 days from now; the repository retention policy cannot cover the recovery window."
+            exit 1
+          fi
+
+          {
+            echo "### Verified release artifacts"
+            echo ""
+            echo "- Bundle: \`$BUNDLE_ARTIFACT_NAME\` (artifact id $BUNDLE_ARTIFACT_ID)"
+            echo "- Reports: \`$REPORTS_ARTIFACT_NAME\` (artifact id $REPORTS_ARTIFACT_ID)"
+            echo "- Recovery deadline: $deadline (UTC)"
+            echo ""
+            echo "Recovery must start before the deadline; both artifacts are deleted then."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "bundle-artifact-id=$BUNDLE_ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+          echo "reports-artifact-id=$REPORTS_ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+          echo "recovery-deadline=$deadline" >> "$GITHUB_OUTPUT"
+  # Recovery reuses the sealed bundle and the publication intent that the seal job recorded for an
+  # earlier run instead of rebuilding anything, so a failed publication can be resumed without a new
+  # release candidate. The intent pins the package index, so a run without one is rejected.
+  recover-locate:
+    name: Locate the original release run
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'recover' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      bundle-artifact-id: ${{ steps.locate.outputs.bundle-artifact-id }}
+      run-id: ${{ steps.locate.outputs.run-id }}
+      tag: ${{ steps.locate.outputs.tag }}
+      intent-artifact-id: ${{ steps.locate.outputs.intent-artifact-id }}
+    steps:
+      - name: Check initiator role
+        id: role
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+
+          if ! actor_role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq .role_name)"; then
+            echo "::error::Failed to read the repository role of '$ACTOR'."
+            exit 1
+          fi
+          if ! triggering_role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$TRIGGERING_ACTOR/permission" --jq .role_name)"; then
+            echo "::error::Failed to read the repository role of '$TRIGGERING_ACTOR'."
+            exit 1
+          fi
+
+          echo "actor_role=$actor_role" >> "$GITHUB_OUTPUT"
+          echo "triggering_actor_role=$triggering_role" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Validate the original release run
+        id: locate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_RUN_ID: ${{ inputs.original_run_id }}
+          ACTOR_ROLE: ${{ steps.role.outputs.actor_role }}
+          TRIGGERING_ACTOR_ROLE: ${{ steps.role.outputs.triggering_actor_role }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_github.py locate \
+            --repository "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF" \
+            --role "$ACTOR_ROLE" \
+            --role "$TRIGGERING_ACTOR_ROLE" \
+            --run-id "$ORIGINAL_RUN_ID" \
+            --output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+  # Publication is the only job that touches the outside world: it publishes the six sealed
+  # files, uploads the wheels to the package index and only then makes the GitHub Release public.
+  # The `release` environment above it holds the required-reviewer approval, so a release only
+  # goes out once a human approves this job.
+  publish:
+    name: Publish the approved release
+    needs:
+      - candidate
+      - release-manifest
+      - recover-locate
+    # Recovery only depends on the locate gate; a release needs the complete sealed bundle.
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && ((inputs.operation == 'release' && needs.release-manifest.result == 'success') || (inputs.operation == 'recover' && needs.recover-locate.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: release
+      url: ${{ github.server_url }}/${{ github.repository }}/releases
+    concurrency:
+      group: 'release-publish-${{ github.repository }}-${{ inputs.operation == ''recover'' && needs.recover-locate.outputs.tag || needs.candidate.outputs.tag }}'
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.tag || needs.candidate.outputs.tag }}
+      BUNDLE_ARTIFACT_ID: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.bundle-artifact-id || needs.release-manifest.outputs.bundle-artifact-id }}
+      BUNDLE_RUN_ID: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.run-id || github.run_id }}
+      INTENT_ARTIFACT_ID: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.intent-artifact-id || needs.release-manifest.outputs.intent-artifact-id }}
+      PUBLISH_DIR: ${{ github.workspace }}/publish
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      tag: ${{ steps.manifest.outputs.tag }}
+      sha: ${{ steps.manifest.outputs.sha }}
+      manifest-sha256: ${{ steps.manifest.outputs.manifest-sha256 }}
+      index: ${{ steps.index.outputs.index }}
+      public: ${{ steps.release.outputs.public }}
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Download the sealed release bundle
+        uses: actions/download-artifact@v7
+        with:
+          artifact-ids: ${{ env.BUNDLE_ARTIFACT_ID }}
+          run-id: ${{ env.BUNDLE_RUN_ID }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ env.PUBLISH_DIR }}/bundle
+
+      # Both a release and a recovery download the intent recorded when the run was sealed, so the
+      # approval gate never changes the package index the run publishes to.
+      - name: Download the publication intent
+        uses: actions/download-artifact@v7
+        with:
+          artifact-ids: ${{ env.INTENT_ARTIFACT_ID }}
+          run-id: ${{ env.BUNDLE_RUN_ID }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ env.PUBLISH_DIR }}/intent
+
+      - name: Verify the sealed bundle
+        id: manifest
+        env:
+          OPERATION: ${{ inputs.operation }}
+          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          args=(
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json"
+            --files-dir "$PUBLISH_DIR/bundle/files"
+            --tag "$RELEASE_TAG"
+          )
+          if [ "$OPERATION" = 'release' ]; then
+            args+=(--version "$CANDIDATE_VERSION" --source-sha "$CANDIDATE_SHA")
+          fi
+          python3 scripts/release/make_release_manifest.py verify "${args[@]}"
+
+          # The bundle must belong to this repository and to the run it was downloaded from.
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path(os.environ['PUBLISH_DIR']) / 'bundle' / 'release-manifest.json'
+          manifest = json.loads(path.read_text())
+          repository = os.environ['GITHUB_REPOSITORY']
+          if manifest.get('repository') != repository:
+              raise SystemExit(
+                  "::error::The sealed manifest belongs to "
+                  f"{manifest.get('repository')!r}, not {repository}.")
+          run_id = os.environ['BUNDLE_RUN_ID']
+          if str(manifest.get('run_id')) != run_id:
+              raise SystemExit(
+                  f"::error::The sealed manifest was created by run {manifest.get('run_id')!r}, "
+                  f"not {run_id}.")
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"version={manifest['version']}\n")
+              output.write(f"tag={manifest['tag']}\n")
+              output.write(f"sha={manifest['source_sha']}\n")
+              output.write(
+                  f"manifest-sha256={hashlib.sha256(path.read_bytes()).hexdigest()}\n")
+          PY
+
+      - name: Resolve the package index
+        id: index
+        env:
+          INDEX_VAR: ${{ vars.VSAG_RELEASE_PYPI }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_index.py resolve \
+            --index-var "$INDEX_VAR" \
+            --intent "$PUBLISH_DIR/intent/publish-intent.json" \
+            --expect-tag "$RELEASE_TAG" \
+            --expect-run-id "$BUNDLE_RUN_ID" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Create the release tag at the pinned commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          SHA: ${{ steps.manifest.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_github.py tag \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --sha "$SHA"
+
+      - name: Stage the draft GitHub Release
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          SHA: ${{ steps.manifest.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_github.py stage \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --sha "$SHA" \
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json" \
+            --files-dir "$PUBLISH_DIR/bundle/files" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Plan the wheel upload
+        id: plan
+        run: |
+          set -euo pipefail
+
+          # The upload directory must stay inside the workspace: the publishing action below is a
+          # Docker action that can only mount the workspace.
+          python3 scripts/release/publish_index.py plan \
+            --index "${{ steps.index.outputs.index }}" \
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json" \
+            --files-dir "$PUBLISH_DIR/bundle/files" \
+            --upload-dir "$PUBLISH_DIR/upload" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Upload the wheels to the package index
+        if: ${{ steps.plan.outputs.pending != '0' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: publish/upload/
+          repository-url: ${{ steps.index.outputs.repository-url }}
+          skip-existing: true
+          verbose: true
+
+      - name: Verify the wheels on the package index
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_index.py verify \
+            --index "${{ steps.index.outputs.index }}" \
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json"
+
+      - name: Make the GitHub Release public
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.manifest.outputs.tag }}
+          SHA: ${{ steps.manifest.outputs.sha }}
+          INDEX: ${{ steps.index.outputs.index }}
+        run: |
+          set -euo pipefail
+
+          # A release backed only by TestPyPI stays a draft on antgroup/vsag; only a production
+          # release published to PyPI becomes public.
+          if [ "$INDEX" = 'pypi' ] || [ "$GITHUB_REPOSITORY" != 'antgroup/vsag' ]; then
+            allow_public='true'
+          else
+            allow_public='false'
+          fi
+          python3 scripts/release/publish_github.py publish \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --sha "$SHA" \
+            --manifest "$PUBLISH_DIR/bundle/release-manifest.json" \
+            --files-dir "$PUBLISH_DIR/bundle/files" \
+            --allow-public "$allow_public" \
+            --output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
+  # The C archive is built and verified here and sealed into the release bundle; the publish job
+  # ships it with the C++ archives, the three wheels and their manifest.
+  c-archive:
+    name: Build release C archive
+    needs:
+      - candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 120
     steps:
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
@@ -84,65 +1087,232 @@ jobs:
           docker-images: false
           swap-storage: true
 
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout pinned source
+        uses: actions/checkout@v5
         with:
-          ref: ${{ needs.resolve-source.outputs.sha }}
+          ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Validate release target
-        id: release_target
+      - name: Extract release tooling from the workflow commit
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ inputs.tag_name }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
-
-          case "$TAG_NAME" in
-            v*) ;;
-            *)
-              echo "Release tag must start with 'v' because release assets are named from v* tags."
-              exit 1
-              ;;
-          esac
-
-          if ! git check-ref-format --allow-onelevel "$TAG_NAME"; then
-            echo "Release tag '$TAG_NAME' is not a valid Git tag name."
-            exit 1
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
           fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
 
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG_NAME" >/dev/null 2>&1; then
-            echo "Tag '$TAG_NAME' already exists on origin. Refusing to overwrite an existing release tag."
-            exit 1
-          fi
-
-          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "GitHub Release '$TAG_NAME' already exists. Refusing to overwrite existing release assets."
-            exit 1
-          fi
-
-          release_sha="$(git rev-parse HEAD)"
-          git tag "$TAG_NAME" "$release_sha"
-          echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
-
-      - name: Package release assets
+      - name: Tag pinned source
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
         run: |
           set -euo pipefail
-          echo "Packaging release assets for ${{ inputs.tag_name }}..."
-          bash ./scripts/release/dist.sh
+          bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
 
-      - name: Add build metadata to release assets
+      - name: Build standalone C archive
         env:
-          RELEASE_SHA: ${{ steps.release_target.outputs.sha }}
-          SOURCE_REF: ${{ inputs.branch }}
-          TAG_NAME: ${{ inputs.tag_name }}
+          COMPILE_JOBS: 6
+        run: |
+          set -euo pipefail
+          bash scripts/release/dist_c.sh
+
+      - name: Assert archive name
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
         run: |
           set -euo pipefail
           shopt -s nullglob
 
           assets=(dist/*.tar.gz)
-          if [ ${#assets[@]} -eq 0 ]; then
-            echo "No release assets found in dist/."
+          expected="dist/vsag-c-$TAG_NAME-linux-x86_64.tar.gz"
+          if [ ${#assets[@]} -ne 1 ] || [ "${assets[0]}" != "$expected" ]; then
+            echo "::error::Expected exactly '$expected', found: ${assets[*]}"
+            exit 1
+          fi
+
+      - name: Upload C archive
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-c-archive
+          path: dist/vsag-c-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Record archive checksum
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Standalone C archive"
+            echo '```'
+            (cd dist && sha256sum "vsag-c-$TAG_NAME-linux-x86_64.tar.gz")
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  # AlmaLinux 8 keeps the process running on glibc 2.28, the oldest glibc VSAG targets, so the
+  # archive is proven on that baseline instead of on the newer glibc of ubuntu-24.04.
+  c-archive-verify:
+    name: Verify release C archive on glibc 2.28
+    needs:
+      - candidate
+      - c-archive
+    runs-on: ubuntu-24.04
+    container: almalinux:8
+    permissions:
+      contents: read
+    steps:
+      - name: Install C client toolchain
+        run: |
+          set -euo pipefail
+          dnf -y install git tar gzip gcc binutils libgomp
+
+      - name: Checkout verification sources
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # The bind-mounted workspace is owned by the runner user, not root.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Download C archive
+        uses: actions/download-artifact@v7
+        with:
+          name: release-c-archive
+          path: dist
+
+      - name: Verify archive on glibc 2.28
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          VSAG_MAX_GLIBC: '2.28'
+        run: |
+          set -euo pipefail
+          # Compile the candidate's own client; github.workspace is the host path in containers.
+          VSAG_C_CLIENT_SOURCE="$GITHUB_WORKSPACE/tests/c_client/vsag_c_client.c" \
+            bash "$RUNNER_TEMP/release-tooling/scripts/release/check_c_archive.sh" \
+              "dist/vsag-c-$TAG_NAME-linux-x86_64.tar.gz" "$TAG_NAME" dist/release-c-report
+
+      - name: Record the verified C archive digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Recorded once the archive passed on glibc 2.28, so the seal job can re-check it.
+          mkdir -p dist/release-c-verified
+          (cd dist && sha256sum "vsag-c-$TAG_NAME-linux-x86_64.tar.gz") > dist/release-c-verified/c-archive.sha256
+
+      - name: Upload verified C archive digest
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-c-verified
+          path: dist/release-c-verified
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-c-archive-report
+          path: dist/release-c-report
+          if-no-files-found: warn
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  cxx-archives:
+    name: Build release C++ archives
+    needs:
+      - candidate
+    runs-on: ubuntu-24.04
+    # The last in-job dist.sh run took about 155 minutes; keep headroom for slower runners.
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: true
+
+      - name: Checkout pinned release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Tag pinned commit with the final version
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$RELEASE_SHA"
+
+      - name: Build both libstdc++ ABI archives
+        env:
+          COMPILE_JOBS: 6
+        run: bash ./scripts/release/dist.sh
+
+      - name: Add build metadata to release archives
+        env:
+          RELEASE_SHA: ${{ needs.candidate.outputs.sha }}
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+          SOURCE_REF: main
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          expected=("vsag-$TAG_NAME-pre-cxx11-abi.tar.gz" "vsag-$TAG_NAME-cxx11-abi.tar.gz")
+          assets=()
+          unexpected=()
+          for asset in dist/*.tar.gz; do
+            asset_name="$(basename "$asset")"
+            if [[ " ${expected[*]} " == *" $asset_name "* ]]; then
+              assets+=("$asset")
+            else
+              unexpected+=("$asset_name")
+            fi
+          done
+          if [ ${#unexpected[@]} -ne 0 ] || [ ${#assets[@]} -ne 2 ]; then
+            echo "::error::dist/ must contain exactly: ${expected[*]}; unexpected: ${unexpected[*]:-none}"
             exit 1
           fi
 
@@ -151,6 +1321,7 @@ jobs:
 
           cat > "$workdir/BUILD_INFO" <<EOF
           tag=$TAG_NAME
+          version=$RELEASE_VERSION
           commit=$RELEASE_SHA
           source_ref=$SOURCE_REF
           repository=$GITHUB_REPOSITORY
@@ -168,20 +1339,202 @@ jobs:
             tar -czf "$asset" -C "$asset_dir" vsag
           done
 
-      - name: Create GitHub Release and Upload Assets
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag_name }}
-          name: ${{ inputs.tag_name }}
-          target_commitish: ${{ steps.release_target.outputs.sha }}
-          generate_release_notes: true
-          files: dist/*.tar.gz
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: ${{ inputs.prerelease }}
+      - name: Assert archive names and embedded release version
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          expected=( "vsag-$TAG_NAME-pre-cxx11-abi.tar.gz" "vsag-$TAG_NAME-cxx11-abi.tar.gz" )
+          expected_sorted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+          actual_sorted="$(find dist -maxdepth 1 -type f -name '*.tar.gz' -printf '%f\n' | LC_ALL=C sort)"
+          if [ "$actual_sorted" != "$expected_sorted" ]; then
+            echo "::error::Expected exactly '${expected[*]}' but dist/ contains '${actual_sorted:-nothing}'."
+            exit 1
+          fi
+
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+
+          for archive in "${expected[@]}"; do
+            extracted="$workdir/$archive.contents"
+            mkdir -p "$extracted"
+            tar -xzf "dist/$archive" -C "$extracted"
+
+            library=
+            while IFS= read -r candidate; do
+              library=$candidate
+              break
+            done < <(find "$extracted/vsag/lib" -maxdepth 1 -type f -name 'libvsag.so*' -print | LC_ALL=C sort)
+            if [ -z "$library" ]; then
+              echo "::error::$archive does not contain vsag/lib/libvsag.so."
+              exit 1
+            fi
+            strings -a "$library" > "$workdir/$archive.strings"
+            if ! grep -Fxq -- "VSAG_RELEASE_VERSION=$TAG_NAME" "$workdir/$archive.strings"; then
+              echo "::error::$archive/libvsag.so does not embed the release version marker 'VSAG_RELEASE_VERSION=$TAG_NAME'; the container build did not see the release tag."
+              exit 1
+            fi
+          done
+
+      - name: Record archive digests
+        run: |
+          set -euo pipefail
+
+          cd dist
+          sha256sum -- *.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          {
+            echo '### Release C++ archive digests'
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release C++ archives
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-cxx-archives
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+  cxx-archive-verify:
+    name: Verify release C++ archive (${{ matrix.compiler }}, ABI ${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - gcc13
+          - clang20
+        abi: [0, 1]
+    steps:
+      - name: Checkout pinned release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Download release C++ archives
+        uses: actions/download-artifact@v7
+        with:
+          name: release-cxx-archives
+          path: ${{ runner.temp }}/dist
+      - name: Install toolchain and archive runtime dependencies
+        run: |
+          set -euo pipefail
+          sudo bash scripts/deps/install_toolchain_ubuntu.sh
+          # libvsag.so NEEDED entries on Ubuntu 24.04: libaio, the GNU OpenMP runtime and glibc.
+          # Everything else comes from the base image and the compiler runtime packages;
+          # check_compatibility.sh still fails on any unresolved entry.
+          sudo apt-get install -y --no-install-recommends libaio1t64 libgomp1
+          # The archives are built in manylinux images against libaio.so.1, while Ubuntu 24.04
+          # only ships the time64 rebuild, whose x86_64 ABI is identical.
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then
+            sudo ln -sfn libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1
+            sudo ldconfig
+          fi
+          ldd --version | head -n 1
+          readlink -f /usr/lib/x86_64-linux-gnu/libaio.so.1
+      - name: Install matching ABI archive
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+
+          case "$ABI" in
+            0) suffix=pre-cxx11-abi; baseline=2.17 ;;
+            1) suffix=cxx11-abi; baseline=2.28 ;;
+            *)
+              echo "::error::Unsupported ABI '$ABI'."
+              exit 1
+              ;;
+          esac
+          echo "VSAG_GLIBC_BASELINE=$baseline" >> "$GITHUB_ENV"
+
+          rm -rf "$RUNNER_TEMP/vsag-install"
+          mkdir -p "$RUNNER_TEMP/vsag-install"
+          tar -xzf "$RUNNER_TEMP/dist/vsag-$TAG_NAME-$suffix.tar.gz" \
+            -C "$RUNNER_TEMP/vsag-install" --strip-components=1
+      - name: Check archive layout, metadata and exported symbols
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/check_cxx_archive.sh" "$RUNNER_TEMP/vsag-install" "$TAG_NAME"
+      - name: Compile, link and run the installed C++17 client
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          case "$COMPILER" in
+            gcc13) export CC=gcc-13 CXX=g++-13 ;;
+            clang20) export CC=clang-20 CXX=clang++-20 ;;
+            *)
+              echo "Unknown compiler: $COMPILER" >&2
+              exit 1
+              ;;
+          esac
+          VSAG_MAX_GLIBC="$VSAG_GLIBC_BASELINE" bash scripts/release/check_compatibility.sh \
+            "$RUNNER_TEMP/vsag-install" "$ABI" "$RUNNER_TEMP/report"
+      - name: Record the verified archive digest
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+
+          case "$ABI" in
+            0) suffix=pre-cxx11-abi ;;
+            1) suffix=cxx11-abi ;;
+            *)
+              echo "::error::Unsupported ABI '$ABI'."
+              exit 1
+              ;;
+          esac
+
+          mkdir -p "$RUNNER_TEMP/verified"
+          (
+            cd "$RUNNER_TEMP/dist"
+            sha256sum "vsag-$TAG_NAME-$suffix.tar.gz"
+          ) > "$RUNNER_TEMP/verified/${{ matrix.compiler }}-abi${{ matrix.abi }}.sha256"
+          cat "$RUNNER_TEMP/verified/${{ matrix.compiler }}-abi${{ matrix.abi }}.sha256" \
+            >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the verified archive digest
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-cxx-verified-${{ matrix.compiler }}-abi${{ matrix.abi }}
+          path: ${{ runner.temp }}/verified/*.sha256
+          if-no-files-found: error
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-cxx-verify-${{ matrix.compiler }}-abi${{ matrix.abi }}
+          path: ${{ runner.temp }}/report
+          if-no-files-found: warn
+    needs:
+      - candidate
+      - cxx-archives
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
+    permissions:
+      contents: read
   toolchain-installed-client:
     runs-on: ubuntu-24.04
     strategy:
@@ -192,7 +1545,7 @@ jobs:
           - clang20
         abi: [0, 1]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
@@ -201,15 +1554,15 @@ jobs:
         with:
           matrix-compiler: ${{ matrix.compiler }}
           matrix-abi: ${{ matrix.abi }}
-          target-ref: ${{ needs.resolve-source.outputs.sha || github.sha }}
+          target-ref: ${{ needs.candidate.outputs.sha }}
     needs:
-      - resolve-source
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.operation == 'release') && (true) }}
+      - candidate
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
     permissions:
       contents: read
   toolchain-source-baseline:
     runs-on: ubuntu-24.04
-    # Retain Ubuntu 22.04 for the GCC 9 / Clang 13 source and C++17 client baseline.
+    # Retain Ubuntu 22.04 for the GCC 10 / Clang 13 source and C++17 client baseline.
     # Requires old compilers, Fortran, CMake/Ninja/Make, Git, OpenBLAS/LAPACKE,
     # libaio and LLVM 13 OpenMP; installed by toolchain-compatibility-source-baseline.
     # docker/ CI images use Ubuntu 26.04 + GCC 13/LLVM 20; dist images use manylinux.
@@ -220,11 +1573,11 @@ jobs:
       fail-fast: false
       matrix:
         compiler:
-          - gcc9
+          - gcc10
           - clang13
         abi: [0, 1]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
@@ -233,15 +1586,26 @@ jobs:
         with:
           matrix-compiler: ${{ matrix.compiler }}
           matrix-abi: ${{ matrix.abi }}
-          target-ref: ${{ needs.resolve-source.outputs.sha || github.sha }}
+          target-ref: ${{ needs.candidate.outputs.sha }}
     needs:
-      - resolve-source
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.operation == 'release') && (true) }}
+      - candidate
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'release' }}
     permissions:
       contents: read
-  wheels-build:
-    name: Build py3-none wheel on ${{ matrix.arch }}
-    if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'wheels') }}
+
+  # Release wheels: build the three final pyvsag wheels from the pinned release commit with the
+  # shared TestPyPI build configuration, verify the expected filenames and version metadata, and
+  # install-test each wheel on its target platform. The install tests are required by
+  # release-manifest, so a broken wheel blocks the sealed bundle, and the publish job then uploads
+  # all six sealed files to the package index and GitHub Releases. operation=dev (manual or the
+  # weekly schedule) reuses the same jobs with a computed X.Y.Z.devN version and no tag; every job
+  # below is gated on the candidate decision, so a skipped scheduled run builds nothing.
+  release-wheels-linux:
+    name: Build release wheel on Linux ${{ matrix.arch }}
+    needs: candidate
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
+    permissions:
+      contents: read
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -250,59 +1614,687 @@ jobs:
           - {arch: x86_64, runner: ubuntu-latest}
           - {arch: aarch64, runner: ubuntu-24.04-arm}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
-      - name: Prepare build environment
-        run: bash ./scripts/python/prepare_python_build.sh
-      - name: Build wheel
-        if: ${{ github.event_name == 'release' || inputs.arch == '' || inputs.arch == matrix.arch }}
-        uses: pypa/cibuildwheel@v3.3.1
-        with:
-          package-dir: python
+          persist-credentials: false
+      - name: Extract release tooling from the workflow commit
         env:
-          CIBW_ARCHS: ${{ matrix.arch }}
-          CIBW_ENVIRONMENT: ${{ matrix.arch == 'x86_64' && 'VSAG_OPENBLAS_TARGET=GENERIC' || '' }}
-          CIBW_TEST_COMMAND: pip install numpy pytest && python /project/tests/python/run_test.py
-      - uses: actions/upload-artifact@v5
-        if: ${{ github.event_name == 'release' || inputs.arch == '' || inputs.arch == matrix.arch }}
-        with:
-          name: wheels-${{ matrix.arch }}
-          path: ./wheelhouse/*.whl
-          if-no-files-found: error
-  wheels-publish:
-    name: Publish packages
-    needs:
-      - wheels-build
-    runs-on: ubuntu-latest
-    if: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'wheels')) && (github.event_name == 'release' && github.event.action == 'published' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')) }}
-    steps:
-      - uses: actions/download-artifact@v5
-        with:
-          path: dist
-          merge-multiple: true
-      - name: List distribution files
-        id: list_files
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
-          if [ -z "$(ls -A dist)" ]; then
-            echo "No build artifacts found. Skipping publish."
-            echo "should_publish=false" >> $GITHUB_OUTPUT
-          else
-            echo "Found artifacts to publish."
-            ls -la dist/
-            echo "should_publish=true" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
           fi
-      - name: Publish to PyPI
-        if: steps.list_files.outputs.should_publish == 'true'
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Tag the pinned release commit
+        if: ${{ needs.candidate.outputs.operation == 'release' }}
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
+      - name: Pin the development version
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
+        env:
+          DEV_VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # A development build is not tagged, so the computed version reaches the build through
+          # the environment: prepare_python_build.sh (Linux) and `make pyvsag` (macOS) both read it
+          # when they write python/pyvsag/_version.py.
+          if ! [[ "$DEV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$ ]]; then
+            echo "::error::Candidate version '$DEV_VERSION' is not a development version." >&2
+            exit 1
+          fi
+          echo "SETUPTOOLS_SCM_PRETEND_VERSION=$DEV_VERSION" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/python-wheel-build
+        with:
+          arch: ${{ matrix.arch }}
+          artifact: release-wheel-${{ matrix.arch }}
+          source-sha: ${{ needs.candidate.outputs.sha }}
+
+  release-wheel-macos:
+    name: Build release wheel on macOS arm64
+    needs: candidate
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
+    permissions:
+      contents: read
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Tag the pinned release commit
+        if: ${{ needs.candidate.outputs.operation == 'release' }}
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
+      - name: Pin the development version
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
+        env:
+          DEV_VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # A development build is not tagged, so the computed version reaches the build through
+          # the environment: prepare_python_build.sh (Linux) and `make pyvsag` (macOS) both read it
+          # when they write python/pyvsag/_version.py.
+          if ! [[ "$DEV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$ ]]; then
+            echo "::error::Candidate version '$DEV_VERSION' is not a development version." >&2
+            exit 1
+          fi
+          echo "SETUPTOOLS_SCM_PRETEND_VERSION=$DEV_VERSION" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/python-wheel-build-macos
+        with:
+          artifact: release-wheel-macos-arm64
+          source-sha: ${{ needs.candidate.outputs.sha }}
+
+  release-wheels-check:
+    name: Verify release wheel names and metadata
+    needs: [candidate, release-wheels-linux, release-wheel-macos]
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      # This job only inspects the already-built wheels, so it runs the verifier from the
+      # workflow commit instead of checking out the candidate source at all.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Download Linux x86_64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-x86_64
+          path: wheelhouse
+      - name: Download Linux aarch64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-aarch64
+          path: wheelhouse
+      - name: Download macOS arm64 release wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-macos-arm64
+          path: wheelhouse
+      - name: Check the three release wheels
+        env:
+          OPERATION: ${{ needs.candidate.outputs.operation }}
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+          SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$OPERATION" = 'dev' ]; then
+            # A development wheel embeds its source commit instead of a release tag, and the
+            # manifest it writes is exactly what dev-publish uploads.
+            python3 scripts/release/check_release_wheels.py \
+              --version "$RELEASE_VERSION" --source-sha "$SOURCE_SHA" --directory wheelhouse \
+              --report release-wheels-report.json --manifest dev-wheels-manifest.json \
+              --summary "$GITHUB_STEP_SUMMARY"
+          else
+            python3 scripts/release/check_release_wheels.py \
+              --version "$RELEASE_VERSION" --tag "$TAG_NAME" --directory wheelhouse \
+              --report release-wheels-report.json --summary "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-wheels-report
+          path: release-wheels-report.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+      - name: Upload the development wheel manifest
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: dev-wheels-manifest
+          path: dev-wheels-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  release-wheels-test-linux:
+    name: Install and test the release wheel on Linux ${{ matrix.arch }}
+    needs: [candidate, release-wheels-check]
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-latest}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Tag the pinned release commit
+        if: ${{ needs.candidate.outputs.operation == 'release' }}
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
+      - name: Pin the development version
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
+        env:
+          DEV_VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # A development build is not tagged, so the computed version reaches the build through
+          # the environment: prepare_python_build.sh (Linux) and `make pyvsag` (macOS) both read it
+          # when they write python/pyvsag/_version.py.
+          if ! [[ "$DEV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$ ]]; then
+            echo "::error::Candidate version '$DEV_VERSION' is not a development version." >&2
+            exit 1
+          fi
+          echo "SETUPTOOLS_SCM_PRETEND_VERSION=$DEV_VERSION" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/python-wheel-test
+        with:
+          artifact: release-wheel-${{ matrix.arch }}
+          arch: ${{ matrix.arch }}
+          source-sha: ${{ needs.candidate.outputs.sha }}
+          numpy-version: '2.*'
+          mode: ordinary
+      - name: Assert the installed release version
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+        run: python3 "$RUNNER_TEMP/release-tooling/scripts/release/check_release_wheels.py" --installed --version "$RELEASE_VERSION"
+
+  release-wheel-test-macos:
+    name: Install and test the release wheel on macOS arm64
+    needs: [candidate, release-wheels-check]
+    if: ${{ needs.candidate.outputs.publish == 'true' }}
+    permissions:
+      contents: read
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      # Single source of truth for the NumPy line used to exercise and then re-install the wheel.
+      RELEASE_TEST_NUMPY: '2.*'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Extract release tooling from the workflow commit
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Full clones usually have the commit already; only fetch it when missing so the
+          # candidate history is never turned into a shallow graft.
+          if ! git cat-file -e "$WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/release-tooling"
+          git archive "$WORKFLOW_SHA" scripts/release scripts/ci/verify_compatibility_cache.py \
+            | tar -x -C "$RUNNER_TEMP/release-tooling"
+
+      - name: Tag the pinned release commit
+        if: ${{ needs.candidate.outputs.operation == 'release' }}
+        env:
+          TAG_NAME: ${{ needs.candidate.outputs.tag }}
+          PINNED_SHA: ${{ needs.candidate.outputs.sha }}
+        run: bash "$RUNNER_TEMP/release-tooling/scripts/release/tag_source.sh" "$TAG_NAME" "$PINNED_SHA"
+      - name: Pin the development version
+        if: ${{ needs.candidate.outputs.operation == 'dev' }}
+        env:
+          DEV_VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # A development build is not tagged, so the computed version reaches the build through
+          # the environment: prepare_python_build.sh (Linux) and `make pyvsag` (macOS) both read it
+          # when they write python/pyvsag/_version.py.
+          if ! [[ "$DEV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$ ]]; then
+            echo "::error::Candidate version '$DEV_VERSION' is not a development version." >&2
+            exit 1
+          fi
+          echo "SETUPTOOLS_SCM_PRETEND_VERSION=$DEV_VERSION" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-macos-arm64
+          path: wheelhouse
+      - uses: actions/download-artifact@v7
+        with:
+          name: provenance-release-wheel-macos-arm64
+      - name: Install and exercise the verified wheel in a clean environment
+        env:
+          SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: python3 scripts/ci/macos_wheel_ci.py test --source "$SOURCE_SHA" --numpy "$RELEASE_TEST_NUMPY" --mode ordinary
+      - name: Assert the installed release version
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -m venv release-venv
+          release-venv/bin/python -m pip install --quiet wheelhouse/*.whl "numpy==$RELEASE_TEST_NUMPY"
+          python3 "$RUNNER_TEMP/release-tooling/scripts/release/check_release_wheels.py" --installed \
+            --version "$RELEASE_VERSION" --python release-venv/bin/python
+      - name: Upload wheel test report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-wheel-test-report-macos-arm64-${{ github.run_id }}
+          path: python-test-report
+          if-no-files-found: ignore
+          retention-days: 30
+          overwrite: true
+
+  # Verification happens after publication, from the public internet: the release assets are
+  # re-downloaded and checked against the sealed manifest, and each pinned wheel is installed from
+  # the package index and smoke-tested on its target platform.
+  publish-verify:
+    name: Verify the published release on ${{ matrix.platform }}
+    needs:
+      - publish
+    # always() is required: one ancestor of publish (recover-locate, or candidate/release-manifest)
+    # is always skipped, which would otherwise make the implicit success() skip this job.
+    if: ${{ always() && needs.publish.result == 'success' && needs.publish.outputs.public == 'true' }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, runner: ubuntu-latest,
+             wheel-tag: manylinux_2_28_x86_64, full: true}
+          - {platform: linux-aarch64, runner: ubuntu-24.04-arm,
+             wheel-tag: manylinux_2_28_aarch64, full: false}
+          - {platform: macos-arm64, runner: macos-15,
+             wheel-tag: macosx_15_0_arm64, full: false}
+    env:
+      # Must match the NumPy line release-wheel-test-macos exercised the wheels with.
+      RELEASE_TEST_NUMPY: '2.*'
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Verify the public release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.publish.outputs.tag }}
+          SHA: ${{ needs.publish.outputs.sha }}
+          MANIFEST_SHA256: ${{ needs.publish.outputs.manifest-sha256 }}
+          FULL: ${{ matrix.full }}
+        run: |
+          set -euo pipefail
+
+          args=(
+            --repository "$GITHUB_REPOSITORY"
+            --tag "$TAG"
+            --sha "$SHA"
+            --manifest-sha256 "$MANIFEST_SHA256"
+            --download-dir "$RUNNER_TEMP/public"
+          )
+          # One platform downloads and checks every asset; the others only re-check the manifest
+          # digest so a release does not multiply the download traffic.
+          if [ "$FULL" != 'true' ]; then
+            args+=(--manifest-only)
+          fi
+          python3 scripts/release/publish_github.py verify-public "${args[@]}"
+
+      - name: Download the pinned wheel from the package index
+        id: wheel
+        run: |
+          set -euo pipefail
+
+          python3 -m venv "$RUNNER_TEMP/venv"
+          python3 scripts/release/publish_index.py download \
+            --index "${{ needs.publish.outputs.index }}" \
+            --manifest "$RUNNER_TEMP/public/release-manifest.json" \
+            --platform-tag "${{ matrix.wheel-tag }}" \
+            --dest "$RUNNER_TEMP/wheel" \
+            --python "$RUNNER_TEMP/venv/bin/python" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Install and smoke-test the pinned wheel
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet \
+            "${{ steps.wheel.outputs.wheel }}" "numpy==$RELEASE_TEST_NUMPY"
+          python3 scripts/release/check_release_wheels.py --installed \
+            --version "$VERSION" --python "$RUNNER_TEMP/venv/bin/python"
+          "$RUNNER_TEMP/venv/bin/python" scripts/release/smoke_pyvsag.py --version "$VERSION"
+
+  # A development build has no tag, no GitHub Release and no archives: it only publishes the three
+  # wheels to the package index that the Trusted Publisher registered for release.yml. A manual dev
+  # run waits for the `release` environment approval; the weekly schedule has no reviewer and uses
+  # the scheduled-only `dev-release` environment, which only this job may use, and the job refuses
+  # to upload anything but development wheels. The candidate pinned that index, so this job only
+  # re-derives the upload URL and can never redirect the wheels.
+  dev-publish:
+    name: Publish the approved development wheels
+    needs: [candidate, release-wheels-check, release-wheels-test-linux, release-wheel-test-macos]
+    if: ${{ needs.candidate.outputs.operation == 'dev' && needs.candidate.outputs.publish == 'true' }}
+    runs-on: ubuntu-24.04
+    environment:
+      # A manual dev run waits for the `release` approval. The weekly schedule has no reviewer and
+      # uses `dev-release` (main only, no required reviewers), which only this job may use.
+      name: ${{ github.event_name == 'schedule' && 'dev-release' || 'release' }}
+      url: https://${{ needs.candidate.outputs.index == 'pypi' && 'pypi.org' || 'test.pypi.org' }}/project/pyvsag/${{ needs.candidate.outputs.version }}/
+    concurrency:
+      group: release-publish-${{ github.repository }}-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PUBLISH_DIR: ${{ github.workspace }}/publish
+    outputs:
+      version: ${{ needs.candidate.outputs.version }}
+      sha: ${{ needs.candidate.outputs.sha }}
+      index: ${{ steps.index.outputs.index }}
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Download the Linux x86_64 development wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-x86_64
+          path: ${{ env.PUBLISH_DIR }}/files
+
+      - name: Download the Linux aarch64 development wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-aarch64
+          path: ${{ env.PUBLISH_DIR }}/files
+
+      - name: Download the macOS arm64 development wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: release-wheel-macos-arm64
+          path: ${{ env.PUBLISH_DIR }}/files
+
+      - name: Download the development wheel manifest
+        uses: actions/download-artifact@v7
+        with:
+          name: dev-wheels-manifest
+          path: ${{ env.PUBLISH_DIR }}
+
+      - name: Resolve the package index
+        id: index
+        env:
+          CANDIDATE_INDEX: ${{ needs.candidate.outputs.index }}
+        run: |
+          set -euo pipefail
+
+          # The approval gate may only re-derive the upload URL of the index the candidate pinned.
+          index="$(python3 scripts/release/publish_index.py resolve --index-var "$CANDIDATE_INDEX" --output "$GITHUB_OUTPUT")"
+          if [ "$index" != "$CANDIDATE_INDEX" ]; then
+            echo "::error::Resolved index '$index' does not match the candidate index '$CANDIDATE_INDEX'."
+            exit 1
+          fi
+
+      - name: Plan the wheel upload
+        id: plan
+        run: |
+          set -euo pipefail
+
+          # The upload directory must stay inside the workspace: the publishing action below is a
+          # Docker action that can only mount the workspace.
+          python3 scripts/release/publish_index.py plan \
+            --index "${{ steps.index.outputs.index }}" \
+            --manifest "$PUBLISH_DIR/dev-wheels-manifest.json" \
+            --files-dir "$PUBLISH_DIR/files" \
+            --upload-dir "$PUBLISH_DIR/upload" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Refuse anything but development wheels
+        env:
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # The scheduled run reaches this job without a reviewer, so this is the only guard
+          # between `dev-release` and an upload: only an immutable development wheel of the
+          # candidate version may leave the workspace.
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.0\.dev[1-9][0-9]*$ ]]; then
+            echo "::error::Version '$VERSION' is not a development version." >&2
+            exit 1
+          fi
+          wheels=("$PUBLISH_DIR/files"/pyvsag-"$VERSION"-*.whl)
+          if [ ${#wheels[@]} -eq 0 ]; then
+            echo "::error::No pyvsag-$VERSION wheel was downloaded." >&2
+            exit 1
+          fi
+          for path in "$PUBLISH_DIR/files"/* "$PUBLISH_DIR/upload"/*; do
+            case "${path##*/}" in
+              "pyvsag-$VERSION-"*.whl) ;;
+              *)
+                echo "::error::Unexpected file '$path' for development version $VERSION." >&2
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Upload the wheels to the package index
+        if: ${{ steps.plan.outputs.pending != '0' }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: publish/upload/
+          repository-url: ${{ steps.index.outputs.repository-url }}
+          skip-existing: true
           verbose: true
-      - name: Upload to GitHub Release
-        if: steps.list_files.outputs.should_publish == 'true'
-        uses: softprops/action-gh-release@v2
+
+      - name: Verify the wheels on the package index
+        run: |
+          set -euo pipefail
+
+          python3 scripts/release/publish_index.py verify \
+            --index "${{ steps.index.outputs.index }}" \
+            --manifest "$PUBLISH_DIR/dev-wheels-manifest.json"
+
+      - name: Summarize the development publication
+        env:
+          INDEX: ${{ steps.index.outputs.index }}
+          INDEX_URL: ${{ steps.index.outputs.simple-url }}
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          install="pip install pyvsag==$VERSION"
+          if [[ "$INDEX" != 'pypi' ]]; then
+            # Dependencies such as numpy only exist on PyPI.
+            install="pip install --index-url $INDEX_URL --extra-index-url https://pypi.org/simple/ pyvsag==$VERSION"
+          fi
+          {
+            echo '## Development wheel published'
+            echo
+            echo "- Index: $INDEX_URL"
+            echo
+            echo '```bash'
+            echo "$install"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Nothing but the index itself proves a development publication: every platform re-downloads its
+  # wheel from the index and smoke-tests the installed package instead.
+  dev-publish-verify:
+    name: Verify the published development wheel on ${{ matrix.platform }}
+    needs: [candidate, dev-publish]
+    if: ${{ needs.candidate.outputs.operation == 'dev' && needs.candidate.outputs.publish == 'true' }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, runner: ubuntu-latest,
+             wheel-tag: manylinux_2_28_x86_64}
+          - {platform: linux-aarch64, runner: ubuntu-24.04-arm,
+             wheel-tag: manylinux_2_28_aarch64}
+          - {platform: macos-arm64, runner: macos-15,
+             wheel-tag: macosx_15_0_arm64}
+    env:
+      RELEASE_TEST_NUMPY: '2.*'
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
         with:
-          files: dist/*.whl
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Download the development wheel manifest
+        uses: actions/download-artifact@v7
+        with:
+          name: dev-wheels-manifest
+
+      - name: Download the published wheel from the package index
+        id: wheel
+        run: |
+          set -euo pipefail
+
+          python3 -m venv "$RUNNER_TEMP/venv"
+          python3 scripts/release/publish_index.py download \
+            --index "${{ needs.dev-publish.outputs.index }}" \
+            --manifest dev-wheels-manifest.json \
+            --platform-tag "${{ matrix.wheel-tag }}" \
+            --dest "$RUNNER_TEMP/wheel" \
+            --python "$RUNNER_TEMP/venv/bin/python" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Install and smoke-test the published wheel
+        env:
+          VERSION: ${{ needs.dev-publish.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet \
+            "${{ steps.wheel.outputs.wheel }}" "numpy==$RELEASE_TEST_NUMPY"
+          python3 scripts/release/check_release_wheels.py --installed \
+            --version "$VERSION" --python "$RUNNER_TEMP/venv/bin/python"
+          "$RUNNER_TEMP/venv/bin/python" scripts/release/smoke_pyvsag.py --version "$VERSION"
+
+  # Always reports where publication stopped, including half-published states, so a failed or
+  # interrupted release leaves its state on the run summary instead of only in the logs.
+  publish-report:
+    name: Report the publication state
+    needs:
+      - candidate
+      - recover-locate
+      - release-manifest
+      - publish
+      - publish-verify
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && needs.publish.result != 'skipped' }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Download the sealed release bundle
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          artifact-ids: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.bundle-artifact-id || needs.release-manifest.outputs.bundle-artifact-id }}
+          run-id: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.run-id || github.run_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bundle
+
+      - name: Report the publication state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.operation == 'recover' && needs.recover-locate.outputs.tag || needs.candidate.outputs.tag }}
+          INDEX: ${{ needs.publish.outputs.index }}
+        run: |
+          set -euo pipefail
+
+          manifest="$RUNNER_TEMP/bundle/release-manifest.json"
+          args=(--repository "$GITHUB_REPOSITORY" --tag "$TAG")
+          if [ -f "$manifest" ]; then
+            args+=(--manifest "$manifest")
+          fi
+          python3 scripts/release/publish_github.py report "${args[@]}" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          if [ -f "$manifest" ] && [ -n "$INDEX" ]; then
+            python3 scripts/release/publish_index.py report \
+              --index "$INDEX" --manifest "$manifest" --summary "$GITHUB_STEP_SUMMARY"
+          fi
+
   index-generate:
     runs-on: ubuntu-latest
     permissions:
@@ -312,20 +2304,35 @@ jobs:
       image: ghcr.io/antgroup/vsag:ci-main-openblas
     steps:
       - name: Get Repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: '0'
       - name: Determine version to use
         id: set-version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
+
           git config --global --add safe.directory /__w/vsag/vsag
-          if [ "${{ github.event_name }}" = "push" ]; then
-            VERSION=$(git for-each-ref --sort=-committerdate refs/tags --format='%(refname:short)' | head -n 1)
+          if [ "$EVENT_NAME" = "push" ]; then
+            VERSION=$(git for-each-ref --sort=-committerdate --count=1 --format='%(refname:short)' refs/tags)
           else
-            VERSION=${{ github.event.inputs.version }}
+            # operation=index must name the tag that was just released, never a stale default.
+            VERSION="$INPUT_VERSION"
+            if ! [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::version must be a vX.Y.Z tag (operation=index), got '${VERSION}'" >&2
+              exit 1
+            fi
+            if ! git rev-parse -q --verify "refs/tags/${VERSION}^{commit}" >/dev/null; then
+              echo "::error::tag ${VERSION} does not exist in this checkout" >&2
+              exit 1
+            fi
           fi
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          cd ${GITHUB_WORKSPACE}
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          cd "${GITHUB_WORKSPACE}"
       - name: Install GitHub CLI
         env:
           GH_VERSION: 2.75.0
@@ -348,7 +2355,7 @@ jobs:
             --pattern "random_512d_10K.bin" \
             || echo "Test dataset not found in release, will be generated"
       - name: Fetch Tag Branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ steps.set-version.outputs.version }}
           path: vsag_tag

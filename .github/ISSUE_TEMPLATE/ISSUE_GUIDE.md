@@ -74,6 +74,19 @@ The module and area dropdown values use complete label names. Do not add a label
 `not applicable` or `other`; choose the closest valid label during triage when the
 reported scope becomes clear.
 
+After creating the Issue, check the labels the template added. If one needs
+correction, post the appropriate
+[VSAG Bot slash command](../../CONTRIBUTING.md#vsag-bot-slash-commands) in a
+comment. Use `/kind` for a known category and leave an unknown version to
+triage. Commands in the Issue description are not executed.
+
+## Milestones
+
+* **Issues only:** milestones apply only to issues — never assign a milestone to a pull request (PRs use `version/*` labels to indicate the target release line).
+* **Upcoming unreleased versions only:** keep milestones only for future, unreleased versions (for example, the next release and the release after it) so maintainers can quickly separate work planned for the next release from work deferred to a later release. Close a milestone once that version is released.
+* **What goes into a milestone:** include issues planned for delivery in that release, as well as `kind/bug` issues that should be fixed before that release ships. Leave unscheduled issues and `question` issues without a milestone.
+* **Do not set on creation:** contributors and AI agents do not need to proactively set a milestone when filing a new issue; milestone assignment is managed during triage or automatically by `vsag-bot`.
+
 ## Drafting with an AI agent
 
 You can let Claude Code, OpenCode or Codex draft the issue body for you and

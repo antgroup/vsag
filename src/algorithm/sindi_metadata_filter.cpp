@@ -103,7 +103,7 @@ public:
 
     [[nodiscard]] bool
     CheckValid(int64_t id) const override {
-        return Contains(id) and (filter_ == nullptr or filter_->CheckValid(id));
+        return contains(id) and (filter_ == nullptr or filter_->CheckValid(id));
     }
 
     void
@@ -125,7 +125,7 @@ public:
 
 private:
     [[nodiscard]] bool
-    Contains(int64_t id) const {
+    contains(int64_t id) const {
         if (id < 0 or id > std::numeric_limits<uint32_t>::max()) {
             return false;
         }

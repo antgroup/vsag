@@ -26,15 +26,31 @@ RUNNER_ISA_PATTERN = re.compile(
     r"cpu\s+([a-z0-9]+)\s*>>\s*dist_support:([YN])\s*\+\s*platform:([YN])\s*=\s*using:([YN])")
 ISA_IMPLEMENTATIONS = {
     "avx": {"src/simd/avx.cpp"},
-    "avx2": {"src/simd/avx2.cpp"},
-    "avx512f": {"src/simd/avx512.cpp"},
+    "avx2": {"src/simd/avx2.cpp", "src/simd/pipnn_sq8_avx2.cpp"},
+    "avxvnni": {"src/simd/pipnn_sq8_avx_vnni.cpp"},
+    "avx512f": {"src/simd/avx512.cpp", "src/simd/pipnn_sq8_avx512.cpp"},
+    "avx512vnni": {"src/simd/pipnn_sq8_avx512_vnni.cpp"},
     "avx512vpopcntdq": {"src/simd/avx512vpopcntdq.cpp"},
-    "neon": {"src/simd/neon.cpp"},
+    "amx": {"src/simd/amx.cpp"},
+    "neon": {"src/simd/neon.cpp", "src/simd/pipnn_sq8_neon.cpp"},
+    "neondotprod": {"src/simd/pipnn_sq8_neon_dotprod.cpp"},
     "sve": {"src/simd/sve.cpp"},
 }
 # Files that need more than the single set they are listed under above.
 ISA_REQUIREMENTS = {
+    "src/simd/amx.cpp": ("avx512f", "amx"),
     "src/simd/avx512vpopcntdq.cpp": ("avx512f", "avx512vpopcntdq"),
+    "src/simd/pipnn_sq8_avx2.cpp": ("avx", "avx2"),
+    "src/simd/pipnn_sq8_avx_vnni.cpp": ("avx", "avx2", "avxvnni"),
+    "src/simd/pipnn_sq8_avx512.cpp": ("avx512f", "avx512dq", "avx512bw", "avx512vl"),
+    "src/simd/pipnn_sq8_avx512_vnni.cpp": (
+        "avx512f",
+        "avx512dq",
+        "avx512bw",
+        "avx512vl",
+        "avx512vnni",
+    ),
+    "src/simd/pipnn_sq8_neon_dotprod.cpp": ("neon", "neondotprod"),
 }
 
 

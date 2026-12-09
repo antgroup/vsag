@@ -538,7 +538,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     req.topk_ = 5;
     req.params_str_ = fixtures::SINDITestIndex::search_param;
     req.query_ = query;
-    req.expected_labels_ = {99999999};
+    req.expected_labels_.assign(1, 99999999);
 
     auto result = index->SearchWithRequest(req);
     REQUIRE(result.has_value());
@@ -887,7 +887,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
         }
     })";
     req.query_ = query;
-    req.expected_labels_ = {99999999};
+    req.expected_labels_.assign(1, 99999999);
 
     auto result = index->SearchWithRequest(req);
     REQUIRE(result.has_value());

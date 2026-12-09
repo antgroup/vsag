@@ -103,6 +103,7 @@ public:
     friend class HGraphCodeWriteTestAccess;
     friend class HGraphCacheTestAccess;
     friend class HGraphFusedInputTestAccess;
+    friend struct PiPNNQuantizedAddTestAccess;
     friend struct HGraphMCITestAccess;
     friend class HGraphOptimizedBuildSession;
     friend class MciIncrementalAddExecutor;
@@ -113,7 +114,7 @@ public:
     HGraph(const ParamPtr& param, const IndexCommonParam& common_param)
         : HGraph(std::dynamic_pointer_cast<HGraphParameter>(param), common_param) {};
 
-    ~HGraph() override = default;
+    ~HGraph() override;
 
     std::vector<int64_t>
     Add(const DatasetPtr& data) override;
@@ -286,6 +287,9 @@ public:
     void
     GetVectorByInnerId(InnerIdType inner_id, float* data) const override;
 
+    void
+    GetFloat32VectorByInnerId(InnerIdType inner_id, float* data) const override;
+
     IndexType
     GetIndexType() const override {
         return IndexType::HGRAPH;
@@ -385,6 +389,13 @@ public:
     bool
     UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update = false) override;
 
+    // Internal SIMQ clustering synchronization. The owner pins graph structure.
+    void
+    SetClusterVectorNodeLocks(bool enabled);
+
+    LockGuard
+    AcquireClusterNodeWriteLock(int64_t label);
+
     bool
     UpdateId(int64_t old_id, int64_t new_id) override;
 
@@ -470,7 +481,7 @@ public:
     insert_persistent_codes_to_slot(const void* data, CodeSlotIdType code_slot_id);
 
     void
-    sync_fused_node_codes(InnerIdType inner_id, const void* data);
+    sync_fused_node_codes(InnerIdType inner_id, const void* data, bool replacing = false);
 
     void
     restore_fused_codec();
@@ -536,10 +547,26 @@ public:
                      RaBitQSearchCandidateBuffers* rabitq_candidates = nullptr) const;
 
 private:
+    static constexpr uint64_t cache_refine_block_size_ = 128;
+
     float
     calc_native_distance_by_id(const void* native_query,
                                int64_t id,
                                bool calculate_precise_distance) const;
+
+    /**
+     * @brief Decodes the stored row selected for distance evaluation into a scratch.
+     *
+     * The scratch must hold at least dim float32 words: Decode() writes through a shared
+     * float* ABI whose payload width is per-cell (packed 16-bit words for half-input
+     * adapters, full floats for FP32 writers).
+     *
+     * @param inner_id inner id of the row to decode.
+     * @param data scratch for the decoded row.
+     * @return true when the row was decoded; false when the cell cannot decode it.
+     */
+    bool
+    TryDecodeStoredRow(InnerIdType inner_id, float* data) const;
 
     void
     check_fused_mutation_supported(std::string_view operation) const;
@@ -613,6 +640,8 @@ private:
         std::unique_ptr<FusedBatchCodes> fused_codes;
         DatasetPtr train_data{nullptr};
         FlattenInterfacePtr graph_read_codes{nullptr};
+        // Only a single insertion worker may write this borrowed pre-pruning heap copy.
+        Vector<DistanceHeap::DistanceRecord>* mci_candidate_scores{nullptr};
     };
 
     struct AddRow {
@@ -666,9 +695,6 @@ private:
     void
     validate_add_data(const DatasetPtr& data) const;
 
-    const float*
-    fused_float_input(const void* data, uint64_t count, Vector<float>& scratch) const;
-
     std::unique_ptr<FusedBatchCodes>
     prepare_fused_codes(const DatasetPtr& data) const;
 
@@ -679,7 +705,7 @@ private:
     prepare_add_context(const DatasetPtr& data);
 
     AddBatch
-    prepare_add_batch(const DatasetPtr& data);
+    prepare_add_batch(const DatasetPtr& data, bool defer_labels = false);
 
     void
     prepare_graph_read_codes(const DatasetPtr& data, AddContext& context);
@@ -750,7 +776,7 @@ private:
                         int level,
                         InnerIdType inner_id,
                         InnerSearchParam& param,
-                        const FlattenInterfacePtr& flatten_codes) const;
+                        const AddContext& context) const;
 
     bool
     publish_duplicate_if_found(const GraphAddProbeResult& probe,
@@ -1205,10 +1231,19 @@ private:
     void
     remove_from_mci(const Vector<InnerIdType>& removed_inner_ids);
 
-    /// Account successful vector mutations and compact at 100. Caller holds mci_mutation_mutex_.
+    /// Extend each witness over the complete candidate pool at its final radius.
+    void
+    build_single_add_cliques(InnerIdType seed, const Vector<InnerIdType>& knn_ids);
+
+    /// Materialize a pending retirement stream. Caller holds mci_mutation_mutex_.
+    void
+    flush_pending_mci_single_adds() const;
+
+    /// Retire opted-in single adds at their checkpoint. Other changes compact at 100.
+    /// Caller holds mci_mutation_mutex_.
     /// MARK_REMOVE accounts the complete batch after repair; FORCE_REMOVE compacts separately.
     void
-    maybe_compact_mci(uint64_t changed_count);
+    maybe_compact_mci(uint64_t changed_count, bool single_add = false);
 
     /// Recover an existing query vector and run the same MCI update as Add, without reinserting it.
     /// Non-FP32 repair scans O(N) stored-code distances per seed with O(mcs) heap storage;
@@ -1265,12 +1300,16 @@ private:
     InnerIdType entry_point_id_{INVALID_ENTRY_POINT};  // top-level entry point
 
     ODescentParameterPtr odescent_param_{nullptr};  // ODescent build parameters
+    struct PiPNNAdd;
+    std::unique_ptr<PiPNNAdd> pipnn_add_;
     PiPNNGraphBuilderParameter pipnn_param_{};      // PiPNN build parameters
     std::string graph_type_{GRAPH_TYPE_VALUE_NSW};  // graph algorithm type
 
     CliqueDataCellPtr mci_cliques_{nullptr};  // companion MCI clique datacell
     HGraphMCIParameters mci_parameters_{};
-    uint64_t mci_pending_mutations_{0};  // runtime-only; guarded by mci_mutation_mutex_
+    // Runtime maintenance state, guarded by mci_mutation_mutex_ (including serialization).
+    mutable uint64_t mci_pending_mutations_{0};
+    mutable bool mci_pending_single_add_{false};
 
     uint64_t ef_construct_{400};  // expansion factor during graph construction
     AdaptivePruningParameter adaptive_pruning_;
@@ -1303,6 +1342,8 @@ private:
     mutable MutexArrayPtr neighbors_mutex_;         // per-node locks for neighbor lists
     mutable std::shared_mutex add_mutex_;           // serializes Add() operations
     mutable std::shared_mutex force_remove_mutex_;  // serializes force-remove operations
+    // Logs the early-stop skip warning once per index.
+    mutable std::once_flag early_stop_skip_warned_;
     // Single-flights physical code growth before taking the global writer lock.
     mutable std::mutex physical_code_resize_mutex_;
     std::atomic<bool> physical_code_resize_pending_{false};
@@ -1360,9 +1401,12 @@ private:
     bool persist_source_id_{false};  // whether to persist source_id in serialization
 
     std::unique_ptr<BuildCache> cache_{nullptr};  // neighbor cache for warm-start build
+    std::atomic<uint64_t> pipnn_cache_memory_{0};
 
     float build_cache_hit_rate_{-1.0F};     // cache hit rate from last cache-based build
     uint64_t build_cache_hit_nodes_{0};     // number of nodes with cache hit
     uint64_t build_cache_missed_nodes_{0};  // number of nodes without cache hit
+
+    bool cluster_vector_node_locks_{false};  // temporary clustering graph only
 };
 }  // namespace vsag

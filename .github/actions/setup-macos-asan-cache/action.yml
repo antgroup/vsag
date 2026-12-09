@@ -1,0 +1,37 @@
+name: Set up macOS ASan compiler cache
+description: Restore a shared cache generation and initialize ccache for the build.
+outputs:
+  cache-hit:
+    description: Whether the weekly generation key was restored exactly.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-primary-key:
+    description: Exact key for the current UTC ISO week.
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - name: Identify weekly cache generation
+      id: generation
+      shell: bash
+      env:
+        BASE_KEY: ccache-build-macos-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}
+      run: |
+        week=$(date -u +%G-W%V)
+        echo "key=${BASE_KEY}-week-${week}" >> "$GITHUB_OUTPUT"
+        echo "base=$BASE_KEY" >> "$GITHUB_OUTPUT"
+    - name: Restore macOS ASan compiler cache
+      id: restore
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ${{ steps.generation.outputs.key }}
+        restore-keys: |
+          ${{ steps.generation.outputs.base }}-week-
+          ${{ steps.generation.outputs.base }}
+    - name: Configure ccache
+      uses: hendrikmuhs/ccache-action@v1.2.25
+      with:
+        job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1' && 'CCache Statistics' || '' }}
+        max-size: "2G"
+        restore: false
+        save: false

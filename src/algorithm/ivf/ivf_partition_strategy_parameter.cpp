@@ -72,6 +72,10 @@ IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
         this->partition_train_type = IVFNearestPartitionTrainerType::KMeansTrainer;
     } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_RANDOM) {
         this->partition_train_type = IVFNearestPartitionTrainerType::RandomTrainer;
+    } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_E_MEANS) {
+        this->partition_train_type = IVFNearestPartitionTrainerType::EMeansTrainer;
+    } else if (json[IVF_TRAIN_TYPE_KEY].GetString() == IVF_TRAIN_TYPE_KMEDOIDS) {
+        this->partition_train_type = IVFNearestPartitionTrainerType::KMedoidsTrainer;
     }
 
     if (json[IVF_PARTITION_STRATEGY_TYPE_KEY].GetString() == IVF_PARTITION_STRATEGY_TYPE_NEAREST) {
@@ -120,6 +124,24 @@ IVFPartitionStrategyParameters::FromJson(const JsonType& json) {
         CHECK_ARGUMENT(this->kmeans_iter_count > 0, "kmeans_iter_count must be positive");
     }
 
+    if (json.Contains(IVF_E_MEANS_EPOCHS_KEY)) {
+        const auto epochs = json[IVF_E_MEANS_EPOCHS_KEY].GetInt();
+        const bool valid_epochs = epochs > 0 && epochs <= std::numeric_limits<int32_t>::max();
+        CHECK_ARGUMENT(valid_epochs, "e_means_epochs must be in [1, INT32_MAX]");
+        this->e_means_epochs = static_cast<int32_t>(epochs);
+    }
+    const bool e_means_with_gno_imi =
+        this->partition_train_type == IVFNearestPartitionTrainerType::EMeansTrainer &&
+        this->partition_strategy_type == IVFPartitionStrategyType::GNO_IMI;
+    CHECK_ARGUMENT(not e_means_with_gno_imi,
+                   "ivf_train_type e_means is only supported with partition_strategy_type ivf");
+
+    const bool kmedoids_with_gno_imi =
+        this->partition_train_type == IVFNearestPartitionTrainerType::KMedoidsTrainer &&
+        this->partition_strategy_type != IVFPartitionStrategyType::IVF;
+    CHECK_ARGUMENT(not kmedoids_with_gno_imi,
+                   "ivf_train_type kmedoids is only supported with partition_strategy_type ivf");
+
     this->gnoimi_param = std::make_shared<GNOIMIParameter>();
     if (this->partition_strategy_type == IVFPartitionStrategyType::GNO_IMI) {
         CHECK_ARGUMENT(
@@ -138,6 +160,10 @@ IVFPartitionStrategyParameters::ToJson() const {
         json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_KMEANS);
     } else if (this->partition_train_type == IVFNearestPartitionTrainerType::RandomTrainer) {
         json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_RANDOM);
+    } else if (this->partition_train_type == IVFNearestPartitionTrainerType::EMeansTrainer) {
+        json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_E_MEANS);
+    } else if (this->partition_train_type == IVFNearestPartitionTrainerType::KMedoidsTrainer) {
+        json[IVF_TRAIN_TYPE_KEY].SetString(IVF_TRAIN_TYPE_KMEDOIDS);
     }
 
     if (this->partition_strategy_type == IVFPartitionStrategyType::IVF) {
@@ -153,6 +179,7 @@ IVFPartitionStrategyParameters::ToJson() const {
     json[IVF_GPU_MEMORY_BUDGET_KEY].SetUint64(this->gpu_memory_budget);
     json[IVF_GPU_MIN_WORK_THRESHOLD_KEY].SetUint64(this->gpu_min_work_threshold);
     json[IVF_KMEANS_ITER_COUNT_KEY].SetInt(this->GetKMeansIterCount());
+    json[IVF_E_MEANS_EPOCHS_KEY].SetInt(this->e_means_epochs);
     if (this->partition_strategy_type == IVFPartitionStrategyType::GNO_IMI) {
         json[IVF_PARTITION_STRATEGY_TYPE_GNO_IMI].SetJson(this->gnoimi_param->ToJson());
     }
@@ -176,6 +203,12 @@ bool
 IVFPartitionStrategyParameters::CheckCompatibility(const ParamPtr& other) const {
     PARAM_CAST_OR_RETURN(IVFPartitionStrategyParameters, p, other);
     CHECK_FIELD_EQ(*this, *p, partition_strategy_type);
+    // The other trainers share a layout and do not change search semantics.
+    if ((partition_train_type == IVFNearestPartitionTrainerType::KMedoidsTrainer) !=
+        (p->partition_train_type == IVFNearestPartitionTrainerType::KMedoidsTrainer)) {
+        logger::error("kmedoids training mode mismatch");
+        return false;
+    }
     CHECK_FIELD_EQ(*this, *p, route_max_degree);
     CHECK_FIELD_EQ(*this, *p, route_ef_construction);
     // Compare the resolved iteration count, not the raw field: ToJson() persists the resolved
@@ -185,6 +218,7 @@ IVFPartitionStrategyParameters::CheckCompatibility(const ParamPtr& other) const 
         logger::error("kmeans_iter_count mismatch");
         return false;
     }
+    CHECK_FIELD_EQ(*this, *p, e_means_epochs);
     // use_route_graph selects the layout only when a new index is trained. Serialized partitions
     // are self-describing and must remain loadable by readers created with either setting.
     CHECK_SUB_PARAM(*this, *p, gnoimi_param);

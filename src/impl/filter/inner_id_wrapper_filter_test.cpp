@@ -121,3 +121,26 @@ TEST_CASE("InnerIdWrapperFilter forwards a bitmap only for identity labels",
         REQUIRE(size == 0);
     }
 }
+
+TEST_CASE("InnerIdWrapperFilter observes relabels from a running predicate",
+          "[ut][InnerIdWrapperFilter]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    LabelTable labels(allocator.get());
+    labels.Insert(0, 0);
+    labels.Insert(1, 1);
+    REQUIRE(labels.IsIdentityMapping());
+
+    std::vector<int64_t> visited;
+    auto filter = std::make_shared<WhiteListFilter>([&](int64_t id) {
+        visited.push_back(id);
+        if (id == 0) {
+            labels.UpdateLabel(1, 42);
+        }
+        return id == 42;
+    });
+    InnerIdWrapperFilter wrapper(filter, labels);
+    REQUIRE_FALSE(wrapper.CheckValid(0));
+    REQUIRE(wrapper.CheckValid(1));
+    REQUIRE(visited == std::vector<int64_t>{0, 42});
+    REQUIRE_FALSE(labels.IsIdentityMapping());
+}

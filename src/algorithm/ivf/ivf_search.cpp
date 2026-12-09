@@ -14,14 +14,20 @@
 
 #include <fmt/format.h>
 
+#if defined(__linux__)
+#include <ctime>
+#endif
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <set>
 #include <string>
 #include <tuple>
@@ -39,6 +45,8 @@
 #include "impl/reorder/flatten_reorder.h"
 #include "inner_string_params.h"
 #include "ivf.h"  // IWYU pragma: keep
+#include "ivf_input.h"
+#include "ivf_nearest_partition.h"
 #include "query_context.h"
 #include "simd/normalize.h"
 #include "utils/search_threshold.h"
@@ -47,6 +55,112 @@
 namespace vsag {
 
 static constexpr BucketIdType INVALID_BUCKET_ID = static_cast<BucketIdType>(-1);
+
+namespace {
+using ProfileClock = std::chrono::steady_clock;
+
+// A null destination performs no clock reads, including in the destructor.
+class ProfileTimer {
+public:
+    explicit ProfileTimer(uint64_t* destination) : destination_(destination) {
+        if (destination_ != nullptr) {
+            start_ = ProfileClock::now();
+        }
+    }
+
+    ~ProfileTimer() {
+        Stop();
+    }
+
+    [[nodiscard]] ProfileClock::time_point
+    Start() const noexcept {
+        return start_;
+    }
+
+    void
+    Stop() noexcept {
+        if (destination_ != nullptr) {
+            *destination_ += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - start_)
+                    .count());
+            destination_ = nullptr;
+        }
+    }
+
+private:
+    uint64_t* destination_;
+    ProfileClock::time_point start_;
+};
+
+uint64_t
+profile_nanoseconds(ProfileClock::duration duration) noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+}
+
+bool
+read_thread_cpu(uint64_t& value) noexcept {
+#if defined(__linux__) && defined(CLOCK_THREAD_CPUTIME_ID)
+    timespec time{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0) {
+        value = static_cast<uint64_t>(time.tv_sec) * 1000000000ULL +
+                static_cast<uint64_t>(time.tv_nsec);
+        return true;
+    }
+#endif
+    return false;
+}
+
+// Lives inside one worker, including on callback/allocator exceptions.
+class ProfileWorkerGuard {
+public:
+    ProfileWorkerGuard(SearchProfile::Worker* worker, ProfileClock::time_point scan_start)
+        : worker_(worker), scan_start_(scan_start) {
+        if (worker_ != nullptr) {
+            cpu_started_ = read_thread_cpu(cpu_start_);
+            start_ = ProfileClock::now();
+            worker_->start_ns = profile_nanoseconds(start_ - scan_start_);
+        }
+    }
+
+    ~ProfileWorkerGuard() {
+        if (worker_ != nullptr) {
+            const auto end = ProfileClock::now();
+            uint64_t cpu_end = 0;
+            const bool cpu_ended = read_thread_cpu(cpu_end);
+            worker_->end_ns = profile_nanoseconds(end - scan_start_);
+            worker_->execution_ns = profile_nanoseconds(end - start_);
+            worker_->cpu_available = cpu_started_ and cpu_ended and cpu_end >= cpu_start_;
+            if (worker_->cpu_available) {
+                worker_->cpu_ns = cpu_end - cpu_start_;
+            }
+        }
+    }
+
+private:
+    SearchProfile::Worker* worker_;
+    ProfileClock::time_point scan_start_;
+    ProfileClock::time_point start_;
+    uint64_t cpu_start_{0};
+    bool cpu_started_{false};
+};
+
+struct ProfileRequestGuard {
+    SearchProfile* profile;
+    ProfileTimer total;
+
+    explicit ProfileRequestGuard(SearchProfile* profile)
+        : profile(profile), total(profile == nullptr ? nullptr : &profile->wall.total_ns) {
+    }
+
+    ~ProfileRequestGuard() {
+        total.Stop();
+        if (profile != nullptr) {
+            profile->Finish();
+        }
+    }
+};
+}  // namespace
 
 DatasetPtr
 IVF::KnnSearch(const DatasetPtr& query,
@@ -112,12 +226,31 @@ IVF::create_search_param(const std::string& parameters, const FilterPtr& filter)
 DatasetPtr
 IVF::route_buckets_only(const DatasetPtr& query,
                         const InnerSearchParam& param,
-                        QueryContext& ctx) const {
+                        QueryContext& ctx,
+                        DataTypes query_type) const {
     const auto num_queries = query->GetNumElements();
-    const auto* query_data = query->GetFloat32Vectors();
+    const IVFInput input(query, query_type);
     const auto buckets_per_query = param.scan_bucket_size;
-    const auto candidate_buckets =
-        partition_strategy_->ClassifyDatasForSearch(query_data, num_queries, param, &ctx);
+    Vector<BucketIdType> candidate_buckets(num_queries * buckets_per_query, allocator_);
+    Vector<float> route_buffer(allocator_);
+    if (query_type == DataTypes::DATA_TYPE_FLOAT) {
+        candidate_buckets = partition_strategy_->ClassifyDatasForSearch(
+            query->GetFloat32Vectors(), num_queries, param, &ctx);
+    } else {
+        // Typed queries are decoded in a bounded block and classified in one call, the
+        // same shape IVF::add uses. The decode scratch is contiguous for the block rather
+        // than resized per query, and the classification entry point that runs a loop per
+        // row is entered once per block instead of once per query.
+        constexpr int64_t route_block_queries = 256;
+        for (int64_t first = 0; first < num_queries; first += route_block_queries) {
+            const auto count = std::min(route_block_queries, num_queries - first);
+            auto assigned = partition_strategy_->ClassifyDatasForSearch(
+                input.Rows(first, count, route_buffer), count, param, &ctx);
+            std::copy(assigned.begin(),
+                      assigned.end(),
+                      candidate_buckets.begin() + first * buckets_per_query);
+        }
+    }
 
     auto result = Dataset::Make();
     if (num_queries == 0 || buckets_per_query == 0) {
@@ -135,7 +268,7 @@ IVF::route_buckets_only(const DatasetPtr& query,
     Vector<float> norm_query(dim, allocator_);
     Vector<float> norm_centroid(dim, allocator_);
     for (int64_t q = 0; q < num_queries; ++q) {
-        const auto* query_vec = query_data + q * dim;
+        const auto* query_vec = input.Rows(q, 1, route_buffer);
         if (metric == MetricType::METRIC_TYPE_COSINE) {
             Normalize(query_vec, norm_query.data(), dim);
         }
@@ -372,12 +505,67 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
                                  const InnerSearchParam& param,
                                  QueryContext& ctx,
                                  ReasoningContext* reasoning_ctx) const {
+    auto* profile = request.profile_.get();
     const auto* query_data = query->GetFloat32Vectors();
+    auto is_timed_out = [&]() {
+        if (param.time_cost == nullptr or not param.time_cost->CheckOvertime()) {
+            return false;
+        }
+        if (ctx.stats != nullptr) {
+            ctx.stats->is_timeout.store(true, std::memory_order_relaxed);
+        }
+        return true;
+    };
     Vector<BucketIdType> candidate_buckets(allocator_);
     if (not param.bucket_ids.empty()) {
         candidate_buckets.reserve(param.bucket_ids.size());
         for (auto id : param.bucket_ids) {
             candidate_buckets.push_back(static_cast<BucketIdType>(id));
+        }
+    } else if (const auto* nearest =
+                   dynamic_cast<const IVFNearestPartition*>(partition_strategy_.get());
+               nearest != nullptr && not nearest->GetMedoidLabels().empty()) {
+        const auto& labels = nearest->GetMedoidLabels();
+        const auto limit = static_cast<uint64_t>(std::max(0, param.scan_bucket_size));
+        if (limit > 0) {
+            using RouteKey = std::pair<float, BucketIdType>;
+            auto* alloc = select_query_allocator(ctx.alloc, allocator_);
+            Vector<RouteKey> storage(alloc);
+            storage.reserve(limit);
+            std::priority_queue<RouteKey, Vector<RouteKey>, std::less<>> best(std::less<>{},
+                                                                              std::move(storage));
+            const auto capacity = std::min<uint64_t>(request.distance_batch_size_, labels.size());
+            Vector<float> scores(capacity, alloc);
+            uint64_t first = 0;
+            while (first < labels.size() && not is_timed_out()) {
+                const auto count = std::min<uint64_t>(capacity, labels.size() - first);
+                request.distance_batch_func_(labels.data() + first, count, scores.data());
+                if (ctx.stats != nullptr) {
+                    ctx.stats->AddDistance(SearchStatistics::DistancePhase::ROUTING,
+                                           DistanceEvaluationBackend::UNKNOWN,
+                                           count);
+                }
+                for (uint64_t i = 0; i < count; ++i) {
+                    CHECK_ARGUMENT(std::isfinite(scores[i]),
+                                   "custom query distance callback must return finite scores");
+                    RouteKey key{scores[i], static_cast<BucketIdType>(first + i)};
+                    if (best.size() < limit) {
+                        best.push(key);
+                    } else if (key < best.top()) {
+                        best.pop();
+                        best.push(key);
+                    }
+                }
+                first += count;
+            }
+            if (first == labels.size() && not is_timed_out()) {
+                candidate_buckets.resize(best.size());
+                for (auto& bucket : candidate_buckets) {
+                    bucket = best.top().second;
+                    best.pop();
+                }
+                std::reverse(candidate_buckets.begin(), candidate_buckets.end());
+            }
         }
     } else {
         candidate_buckets = partition_strategy_->ClassifyDatasForSearch(query_data, 1, param, &ctx);
@@ -398,20 +586,18 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
     const auto topk_u = static_cast<uint64_t>(topk);
     const uint64_t batch_capacity = std::min<uint64_t>(
         request.distance_batch_size_, std::max<uint64_t>(1, this->GetNumElements()));
-    auto is_timed_out = [&]() {
-        if (param.time_cost == nullptr or not param.time_cost->CheckOvertime()) {
-            return false;
-        }
-        if (ctx.stats != nullptr) {
-            ctx.stats->is_timeout.store(true, std::memory_order_relaxed);
-        }
-        return true;
-    };
     const auto search_thread_count =
         this->thread_pool_ == nullptr ? 1 : param.parallel_search_thread_count;
     std::vector<DistHeapPtr> heaps(search_thread_count);
     std::atomic<uint64_t> cur_bucket_num{0};
+    if (profile != nullptr) {
+        profile->workers.resize(search_thread_count);
+    }
+    ProfileTimer scan_timer(profile == nullptr ? nullptr : &profile->wall.scan_ns);
+    const auto scan_start = scan_timer.Start();
     auto search_func = [&](int64_t thread_id) {
+        auto* worker = profile == nullptr ? nullptr : &profile->workers[thread_id];
+        ProfileWorkerGuard worker_guard(worker, scan_start);
         auto& search_result = heaps[thread_id];
         search_result = DistanceHeap::MakeInstanceBySize<true, false>(this->allocator_, topk);
         auto cur_heap_top = std::numeric_limits<float>::max();
@@ -429,8 +615,15 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
             if (is_timed_out()) {
                 return false;
             }
-            request.distance_batch_func_(
-                candidate_labels.data(), candidate_labels.size(), scores.data());
+            {
+                ProfileTimer timer(worker == nullptr ? nullptr : &worker->distance_callback_ns);
+                if (worker != nullptr) {
+                    ++worker->distance_batches;
+                    worker->distance_candidates += candidate_ids.size();
+                }
+                request.distance_batch_func_(
+                    candidate_labels.data(), candidate_labels.size(), scores.data());
+            }
             if (ctx.stats != nullptr) {
                 ctx.stats->AddDistance(SearchStatistics::DistancePhase::APPROXIMATE,
                                        DistanceEvaluationBackend::UNKNOWN,
@@ -481,7 +674,11 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
             if (bucket_id == INVALID_BUCKET_ID) {
                 continue;
             }
+            if (worker != nullptr) {
+                ++worker->buckets;
+            }
             if (not param.executors.empty()) {
+                ProfileTimer timer(worker == nullptr ? nullptr : &worker->attribute_exec_ns);
                 param.executors[thread_id]->Clear();
                 attr_filter = param.executors[thread_id]->Run(bucket_id);
             }
@@ -544,6 +741,7 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
             std::rethrow_exception(error);
         }
     }
+    scan_timer.Stop();
     auto search_result = heaps[0];
     for (int64_t thread_id = 1; thread_id < search_thread_count; ++thread_id) {
         const auto& heap = heaps[thread_id];
@@ -586,15 +784,56 @@ IVF::search_with_custom_distance(const DatasetPtr& query,
 
 DatasetPtr
 IVF::SearchWithRequest(const SearchRequest& request) const {
+    auto* profile = request.profile_.get();
+    if (profile != nullptr) {
+        CHECK_ARGUMENT(profile->Begin(),
+                       "a SearchProfile cannot be shared by simultaneous requests");
+    }
+    ProfileRequestGuard profile_guard(profile);
+    auto execute = [&]() -> DatasetPtr {
+        if (common_param_.data_type_ == DataTypes::DATA_TYPE_FLOAT or request.query_ == nullptr or
+            request.query_->GetNumElements() != 1) {
+            return search_float_request(request, common_param_.data_type_);
+        }
+        CHECK_ARGUMENT(request.query_->GetDim() == dim_,
+                       "query dimension must match index dimension");
+        const IVFInput input(request.query_, common_param_.data_type_);
+        Vector<float> row(select_query_allocator(request.search_allocator_, allocator_));
+        auto float_request = request;
+        float_request.query_ = Dataset::Make()
+                                   ->NumElements(1)
+                                   ->Dim(request.query_->GetDim())
+                                   ->Float32Vectors(input.Rows(0, 1, row))
+                                   ->Owner(false);
+        return search_float_request(float_request, DataTypes::DATA_TYPE_FLOAT);
+    };
+    auto result = execute();
+    if (profile != nullptr) {
+        profile->complete = true;
+    }
+    return result;
+}
+
+DatasetPtr
+IVF::search_float_request(const SearchRequest& request, DataTypes query_type) const {
     SearchStatistics stats;
-    auto result = this->search_with_request(request, stats);
+    auto result = this->search_with_request(request, stats, query_type);
     // Only the public boundary serializes statistics, including all early-return paths.
     result->Statistics(stats.Dump());
     return result;
 }
 
 DatasetPtr
-IVF::search_with_request(const SearchRequest& request, SearchStatistics& stats) const {
+IVF::search_with_request(const SearchRequest& request,
+                         SearchStatistics& stats,
+                         DataTypes query_type) const {
+    auto* profile = request.profile_.get();
+    if (profile != nullptr) {
+        CHECK_ARGUMENT(request.distance_batch_func_ != nullptr,
+                       "IVF profiling only supports single-query custom-distance KNN search");
+        CHECK_ARGUMENT(not request.enable_iterator_search_,
+                       "IVF profiling does not support iterator search");
+    }
     ValidateSearchThreshold(request.threshold_);
     QueryContext ctx{.alloc = request.search_allocator_, .stats = &stats};
 
@@ -622,8 +861,7 @@ IVF::search_with_request(const SearchRequest& request, SearchStatistics& stats) 
                                    "got {} bucket lists for {} queries",
                                    request.bucket_ids_.size(),
                                    query_check->GetNumElements()));
-        CHECK_ARGUMENT(query_check->GetFloat32Vectors() != nullptr,
-                       "query float32 vectors cannot be null");
+        const IVFInput checked_input(query_check, query_type);
         CHECK_ARGUMENT(query_check->GetDim() == this->dim_,
                        "query dimension must match index dimension");
         CHECK_ARGUMENT(not param.disable_bucket_scan,
@@ -666,12 +904,12 @@ IVF::search_with_request(const SearchRequest& request, SearchStatistics& stats) 
         CHECK_ARGUMENT(query != nullptr, "query dataset cannot be null");
         CHECK_ARGUMENT(query->GetNumElements() >= 1,
                        "disable bucket scan requires at least one query");
-        CHECK_ARGUMENT(query->GetFloat32Vectors() != nullptr,
-                       "query float32 vectors cannot be null");
+        const IVFInput route_input(query, query_type);
         CHECK_ARGUMENT(query->GetDim() == this->dim_, "query dimension must match index dimension");
         CHECK_ARGUMENT(not request.threshold_.has_value(),
                        "threshold filtering is not supported with disable_bucket_scan");
-        auto result = this->route_buckets_only(query, param, ctx);
+        auto result = this->route_buckets_only(query, param, ctx, query_type);
+
         return result;
     }
 
@@ -682,9 +920,8 @@ IVF::search_with_request(const SearchRequest& request, SearchStatistics& stats) 
         CHECK_ARGUMENT(request.expected_labels_.empty(),
                        "IVF batch search does not support expected labels");
         CHECK_ARGUMENT(request.topk_ > 0, "topk must be greater than 0");
-        CHECK_ARGUMENT(query->GetFloat32Vectors() != nullptr,
-                       "query float32 vectors cannot be null");
         CHECK_ARGUMENT(query->GetDim() == this->dim_, "query dimension must match index dimension");
+        const IVFInput batch_input(query, query_type);
 
         const auto num_queries = query->GetNumElements();
         const auto total_slots = num_queries * request.topk_;
@@ -694,17 +931,17 @@ IVF::search_with_request(const SearchRequest& request, SearchStatistics& stats) 
         std::fill_n(ids, total_slots, -1);
         std::fill_n(distances, total_slots, std::numeric_limits<float>::infinity());
 
-        const auto* query_data = query->GetFloat32Vectors();
         auto base_request = request;
         base_request.expected_labels_.clear();
         if (not request.bucket_ids_.empty()) {
             base_request.bucket_ids_.clear();
         }
         auto search_func = [&](int64_t query_idx) -> void {
+            Vector<float> row(allocator_);
             auto one_query = Dataset::Make();
             one_query->NumElements(1)
                 ->Dim(query->GetDim())
-                ->Float32Vectors(query_data + query_idx * query->GetDim())
+                ->Float32Vectors(batch_input.Rows(query_idx, 1, row))
                 ->Owner(false);
 
             auto one_request = base_request;
@@ -719,7 +956,8 @@ IVF::search_with_request(const SearchRequest& request, SearchStatistics& stats) 
             one_request.params_str_ = json.Dump();
             // Keep each child isolated until its workers finish, then reduce without JSON.
             SearchStatistics one_stats;
-            auto one_result = this->search_with_request(one_request, one_stats);
+            auto one_result =
+                this->search_with_request(one_request, one_stats, DataTypes::DATA_TYPE_FLOAT);
             // Relaxed reads are safe after child workers finish; atomic destination updates
             // allow sibling reductions to overlap. Preserve legacy wrapping and 64-bit saturation.
             auto add_legacy_counter = [&](const std::atomic<uint32_t>& child_counter,
@@ -770,6 +1008,7 @@ IVF::search_with_request(const SearchRequest& request, SearchStatistics& stats) 
             if (not one_stats.complete.load(std::memory_order_relaxed)) {
                 stats.complete.store(false, std::memory_order_relaxed);
             }
+
             const auto count = std::min(request.topk_, one_result->GetDim());
             if (count > 0) {
                 std::copy_n(one_result->GetIds(), count, ids + query_idx * request.topk_);

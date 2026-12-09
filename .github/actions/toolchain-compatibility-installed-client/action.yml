@@ -15,7 +15,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
       with:
         ref: ${{ inputs.target-ref }}
     - name: Install toolchain and dependencies
@@ -32,7 +32,7 @@ runs:
           clang20) cc=clang-20; cxx=clang++-20 ;;
           *) echo "Unknown compiler: $COMPILER" >&2; exit 1 ;;
         esac
-        make test COMPILE_JOBS=2 EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
+        make test COMPILE_JOBS=2 UT_FILTER='"~[daily]"' EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
         python3 scripts/ci/check-cxx-standards.py build
         make release COMPILE_JOBS=2 EXTRA_DEFINED="-DCMAKE_C_COMPILER=$cc -DCMAKE_CXX_COMPILER=$cxx -DENABLE_CXX11_ABI=$ABI"
         python3 scripts/ci/check-cxx-standards.py build-release
@@ -51,7 +51,7 @@ runs:
         bash scripts/release/check_compatibility.sh "$RUNNER_TEMP/vsag-install" "$ABI" "$RUNNER_TEMP/compatibility-reports"
     - name: Retain compatibility evidence
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: compatibility-${{ inputs.matrix-compiler }}-abi${{ inputs.matrix-abi }}
         path: ${{ runner.temp }}/compatibility-reports

@@ -15,9 +15,13 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
 #include <vector>
 
 #include "data_type.h"
+#include "inner_string_params.h"
 #include "json_wrapper.h"
 #include "metric_type.h"
 #include "typing.h"
@@ -25,8 +29,14 @@
 
 namespace vsag {
 
+inline constexpr char PIPNN_PARAMETER_CNG_REVERSE[] = "pipnn_cng_reverse";
+
+struct PiPNNIncrementalState;
+struct PiPNNProjectionState;
+class FlattenInterface;
 class Allocator;
 class SafeThreadPool;
+struct PiPNNBuildCache;
 DEFINE_POINTER(GraphInterface);
 
 /** Internal PiPNN policy shared by indexes that use the batch graph builder. */
@@ -39,8 +49,15 @@ struct PiPNNGraphBuilderParameter {
     uint64_t hash_plane_count{12};
     uint64_t reservoir_size{64};
     float alpha{1.0F};
+    bool incremental_add{false};
+    // Use symmetric distances between stored codes during Add. Build borrows its FP32 input.
+    bool add_use_codes{false};
+    // Supplied by the owning index, not by the PiPNN tuning JSON.
+    float duplicate_distance_threshold{0.0F};
+    bool cng_reverse{false};
     bool adaptive_pruning{false};
     float adaptive_pruning_adjust_step{0.06F};
+    std::string build_quantization_type{QUANTIZATION_TYPE_VALUE_FP32};
 
     void
     FromJson(const JsonType& json);
@@ -48,8 +65,12 @@ struct PiPNNGraphBuilderParameter {
     JsonType
     ToJson() const;
 
+    bool
+    CanLoadIncremental(const PiPNNGraphBuilderParameter& stored) const;
     void
     Validate(uint64_t max_degree) const;
+    void
+    ValidateAddDistanceCodes(FlattenInterface& codes) const;
 };
 
 /**
@@ -74,7 +95,10 @@ public:
     void
     Build(const GraphInterfacePtr& graph,
           const Vector<InnerIdType>& ids_sequence,
-          const Vector<const float*>& rows) const;
+          const Vector<const float*>& rows,
+          const std::vector<std::string>* source_ids = nullptr,
+          const PiPNNBuildCache* imported_cache = nullptr,
+          std::shared_ptr<PiPNNBuildCache>* exported_cache = nullptr) const;
 
     /** Native half rows are borrowed, subset-aligned with ids_sequence, and never indexed by ID. */
     void
@@ -83,13 +107,48 @@ public:
           const Vector<const uint16_t*>& rows,
           DataTypes data_type) const;
 
+    void
+    Update(const GraphInterfacePtr& graph,
+           const Vector<InnerIdType>& batch_ids,
+           const Vector<const float*>& batch_vectors,
+           PiPNNIncrementalState& state) const;
+
+    void
+    UpdateFromSharedRows(const GraphInterfacePtr& graph,
+                         const Vector<InnerIdType>& ids,
+                         std::span<const float* const> rows_by_id,
+                         PiPNNIncrementalState& state) const;
+
+    void
+    AppendProjections(PiPNNProjectionState& sketches, std::span<const float* const> rows) const;
+
+    void
+    UpdateWithCodes(const GraphInterfacePtr& graph,
+                    const Vector<InnerIdType>& ids,
+                    const Vector<const float*>& input,
+                    PiPNNIncrementalState& state,
+                    FlattenInterface& codes,
+                    const PiPNNProjectionState* shared = nullptr) const;
+
 private:
+    void
+    update(const GraphInterfacePtr& graph,
+           const Vector<InnerIdType>& ids,
+           const Vector<const float*>& input,
+           PiPNNIncrementalState& state,
+           std::span<const float* const> rows_by_id,
+           FlattenInterface* codes = nullptr,
+           const PiPNNProjectionState* shared = nullptr) const;
+
     template <typename ElementType>
     void
     build_typed(const GraphInterfacePtr& graph,
                 const Vector<InnerIdType>& ids_sequence,
                 const Vector<const ElementType*>& rows,
-                DataTypes data_type) const;
+                DataTypes data_type,
+                const std::vector<std::string>* source_ids,
+                const PiPNNBuildCache* imported_cache,
+                std::shared_ptr<PiPNNBuildCache>* exported_cache) const;
 
     PiPNNGraphBuilderParameter parameter_;
     uint64_t dimensions_;

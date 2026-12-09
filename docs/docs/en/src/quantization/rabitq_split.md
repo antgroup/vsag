@@ -48,7 +48,7 @@ The relevant parameters are:
 | `rabitq_bits_per_dim_query` | Must be `32` for split storage. |
 | `rabitq_error_rate` | Default positive multiplier applied to the lower-bound error term. |
 | `use_reorder` | Should be `true` so candidates are ranked with the `x+y` distance. |
-| `rabitq_fused_datacell` | HGraph only; enables fused graph/code layout. Default: `false`. |
+| `rabitq_fused_datacell` | Enables fused storage on HGraph or Pyramid. Defaults to `false`. |
 | `train_sample_count` | Maximum HGraph training sample size. The default is `65536`; the minimum explicit value is `512`. |
 
 The constraints are:
@@ -62,12 +62,23 @@ x + y <= 8
 If `rabitq_bits_per_dim_precise` is omitted, HGraph, IVF, and Pyramid use the standard RaBitQ
 path instead of split storage.
 
+### Pyramid fused layout
+
+Pyramid keeps the filter and root adjacency in memory and stores the supplement separately. See [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split) for the 3+5 configuration, root KNN parameters and a runnable example that loads one snapshot with memory or disk supplements.
+
+### HGraph fused layout with external supplements
+
+Set `rabitq_fused_datacell=true`, `rabitq_fused_layout="external_supplement"`, `use_reorder=true` and `max_degree=64`. Each 64-byte-aligned bottom record holds the neighbor count, 64 internal IDs, cluster ID, label, and filter code with its metadata. The separate fixed-size supplement record uses the same internal ID. To place it on disk, select `base_io_type="block_memory_io"`, `base_supplement_io_type="async_io"` and a dedicated `base_supplement_file_path`. Without libaio the split factory uses buffered file IO.
+
+Vector KNN traverses the graph using filter distances and retains additional candidates whose lower bounds can improve the traversal heap. It deduplicates candidates and orders them by lower bound. After scoring the first k full codes, it reads supplements in batches while the next bound can improve the current kth full distance. If a bound is unavailable, it falls back to full scoring of the candidates. The one-bit scorer recomputes the exact high-bit contribution. The multi-bit scorer reuses a valid high-bit inner product. By default the search has no fixed cap on full evaluations. Set `hgraph.rabitq_rerank_candidates` to impose a hard cap of at least k, including during fallback. This layout requires reranking, implicitly enables filter scanning and uses the direct fused traversal loop. Range, iterator and custom-distance queries are unsupported. When an `external_supplement` index has a conjugate graph, set `use_conjugate_graph_search=false` on queries to keep full-code reads within the rerank budget.
+
+Each query expands the graph on one thread, including when `parallelism` exceeds one. The disk backend can issue multiple candidate reads per batch. The external layout always uses the graph scan, including for selective label filters. For this layout, call `SetImmutable()` before using `search_no_lock=true` and set `parallelism=1`. A mutable index rejects lock-free search so a query cannot observe a filter and supplement from different updates.
+
 ### HGraph fused in-memory layout
 
-For HGraph only, set `rabitq_fused_datacell` to `true` to store each
+HGraph’s default fused layout, `inline`, stores each
 bottom-layer node's neighbors, cluster id, label, x-bit code, and y-bit
-supplement in one cache-line-aligned record. Pyramid uses ordinary split
-storage; `rabitq_fused_datacell` is not a Pyramid parameter. The specialized
+supplement in one cache-line-aligned record. The specialized
 HGraph search loop reads the record directly and prefetches graph links and
 quantized codes together. The codec uses 16 reproducibly trained residual
 clusters.
@@ -116,7 +127,7 @@ storage:
 
 - `1 <= x <= 4`, `y >= 1`, and `x + y <= 8`.
 - The metric must be L2 or inner product.
-- The graph, filter codes, and supplement codes must all use memory IO.
+- The inline layout keeps the graph, filter codes, and supplement codes in memory.
 - MCI, `deduplicate_storage`, removal metadata, reverse edges, and force remove
   must be disabled.
 - PCA is not supported; omit `rabitq_pca_dim` or set it to `0`.
@@ -456,9 +467,9 @@ sum_i q_i * u_i
       + sum_i q_i * s_i
 ```
 
-For `x >= 2`, the dedicated fused HGraph search/reorder path carries the exact
-x-bit filter inner product from traversal to reorder. It consumes the hint
-while reading codes directly from the node record, so full rerank computes only
+For `x >= 2`, the fused HGraph and Pyramid root KNN paths carry the exact
+x-bit filter inner product from traversal to reorder. The reranker consumes the hint
+when reading the supplement, so full rerank computes only
 the second term from the y supplement planes. For L2 with an x-bit lookup
 filter, HGraph, IVF, and Pyramid pass the previously computed filter distance to
 reorder as a hint. `ComputeDistWithSplitCodeAndFilterDist` recovers the first
@@ -471,9 +482,8 @@ full contribution = shifted filter contribution + supplement contribution
 
 Thus fused `2+y`, `3+y`, and `4+y` indexes reuse the exact x-bit filter inner
 product and scan only the y supplement planes for each reranked candidate. The
-richer filter-IP/full-distance candidate record is private to HGraph's fused
-search path; generic HGraph searchers, Pyramid, and `ReorderInterface` retain
-the original distance/id candidate protocol. The fused `1+y` traversal uses a four-bit query bit-plane and
+fused HGraph and Pyramid root searches share this candidate record. Ordinary
+split search uses distance/ID candidates. The fused `1+y` traversal uses a four-bit query bit-plane and
 popcount approximation; precise reranking recomputes its exact one-bit
 contribution because the approximate value is not an exact full-distance
 hint. If a usable hint is unavailable, the code computes the same final
@@ -492,7 +502,7 @@ configured.
 }
 ```
 
-### Both records on disk
+### Both records on disk (ordinary split)
 
 ```json
 {
@@ -574,10 +584,9 @@ second count-scaled copy of the split codes.
   split indexes; pass `rabitq_one_bit_search: false` under `pyramid` to force the
   standard search path.
 - `l2`, `ip`, and `cosine` are supported. For `x >= 2`, the canonical ordinary
-  split and fused HGraph paths directly reuse the exact filter inner product
+  split path and the fused HGraph and Pyramid root paths reuse the exact filter inner product
   for L2 and inner product. Other cases safely compute the full split distance.
-- The fused datacell supports only L2 and inner product and only the in-memory
-  configuration described above.
+- Fused storage supports L2 and inner product. HGraph inline keeps both codes in memory. The external layout on HGraph and Pyramid also supports disk-backed supplements.
 - Fused HGraph remains mutable after `Build` and deserialize. It supports
   post-build `Add`, mark remove, and vector/id/attribute/extra-info updates, but
   not force remove. Call `SetImmutable` explicitly for the lock-free read-only

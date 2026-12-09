@@ -62,6 +62,41 @@ COMPATIBILITY_INDEX_DIR=/path/to/fixtures BUILD_DIR=./build bash scripts/check_c
 上述检查验证本地文件结构，不验证发布资产全集及内容摘要。CI 缓存或下载的生成方必须在发布输入前
 独立核对完整预期资产清单和摘要；仅枚举目录、检查大小无法识别整个索引文件组缺失或同长度向量文件损坏。
 
+## 发布门禁
+
+发布候选版本由 `.github/workflows/release.yml` 中的两个任务把关，两者都在固定的候选提交上运行。
+
+### 固定的索引文件清单
+
+`scripts/release/compatibility_fixtures.json` 是经过评审的兼容性索引文件清单，记录了发布必须成功
+加载的全部文件。它保存 `compatibility-indexes` 发布的 release id，以及每个文件的名称、资产 id、大小
+和 SHA-256 摘要：`random_512d_10K.bin`，以及每个已发布的 `v*_hgraph.index` 及其 `_build.json` 和
+`_search.json` 配套文件。HNSW、fresh-HNSW、DiskANN 索引以及没有对应索引的孤立配套文件不在清单内。
+
+需要更新清单时，使用已认证的 `gh` 重新生成，并把结果作为普通代码变更评审：
+
+```bash
+python3 scripts/release/pin_compatibility_fixtures.py \
+  --output scripts/release/compatibility_fixtures.json
+```
+
+`scripts/release/fetch_compatibility_fixtures.py` 按资产 id 只下载清单中固定的文件到一个全新目录，
+把清单复制到该目录，然后校验文件全集、大小和摘要。缺少任何文件或资产 id 都会直接失败，并在错误
+信息中指出该文件。随后发布任务在该目录上运行 `scripts/check_compatibility.sh`，要求每个固定标识都
+出现 `Checking compatibility for: <标识>`，并以 `All compatibility checks passed` 结尾。
+
+### HGraph 并发测试
+
+在 Linux x86_64 上，发布流程会以完整规模运行 `tests/test_hgraph.cpp` 中的
+`(Daily) HGraph Concurrent Add` 与 `(Daily) HGraph Concurrent Add Search Remove` 两个用例，超时时间
+为 300 分钟。运行时显式清除所有 `VSAG_DAILY_*` 变量，避免 Daily 规划器缩减工作量。Catch2 的 JUnit
+报告必须恰好包含这两个通过的用例，不允许失败、错误或跳过。
+
+### Nightly 证据
+
+v1 的发布门禁不复用 Nightly 证据：两个门禁始终在候选提交上执行，因此结果不依赖于 Nightly 的源码
+SHA、索引文件清单或测试配置是否一致。
+
 ## 本地入口
 
 `tools/check_compatibility/README_zh.md` 保留为浏览工具目录时的简短入口。

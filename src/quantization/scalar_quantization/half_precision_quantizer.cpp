@@ -15,9 +15,11 @@
 #include "half_precision_quantizer.h"
 
 #include <cstring>
+#include <type_traits>
 
 #include "simd/normalize.h"
 #include "typing.h"
+#include "utils/float_utils.h"
 #include "utils/half_input.h"
 #include "vsag_exception.h"
 
@@ -126,7 +128,18 @@ bool
 HalfPrecisionQuantizer<Format, metric>::DecodeOneImpl(const uint8_t* codes, float* data) {
     const auto* codes_half = reinterpret_cast<const uint16_t*>(codes);
     for (uint64_t d = 0; d < this->dim_; d++) {
-        data[d] = Format::HalfToFloat(codes_half[d]);
+        if constexpr (std::is_same_v<Format, FP16Format>) {
+            // Keep the legacy storage decoder's bit mapping, including exponent
+            // 0 and 31. Unlike native FP16 input, these codes are not decoded
+            // with IEEE half semantics. Inline the conversion for vectorization.
+            const uint32_t bits = codes_half[d];
+            const uint32_t sign = (bits & 0x8000U) << 16U;
+            const uint32_t exponent = ((bits & 0x7c00U) + (112U << 10U)) << 13U;
+            const uint32_t mantissa = (bits & 0x03ffU) << 13U;
+            data[d] = BitCast<float>(sign | exponent | mantissa);
+        } else {
+            data[d] = Format::HalfToFloat(codes_half[d]);
+        }
     }
     return true;
 }

@@ -14,7 +14,9 @@
 
 """Tests for extended Python index operations"""
 
+from collections.abc import Mapping
 import json
+from types import MappingProxyType
 
 import numpy as np
 import pyvsag
@@ -674,3 +676,294 @@ def test_knn_search_fast_path_and_fallbacks_agree(monkeypatch):
     bad_ids, bad_dists = index.knn_search(np.ones(7, dtype=np.float32), 3, "{}")
     assert bad_ids.tolist() == [-1, -1, -1]
     assert bad_dists.tolist() == [-1.0, -1.0, -1.0]
+
+
+class _CustomMapping(Mapping):
+    def __init__(self, data):
+        self._data = data
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+
+class _StrSubclass(str):
+    pass
+
+
+class TestParameterInputs:
+    """Tests for dict, Mapping, and invalid parameter inputs across Index APIs."""
+
+    @staticmethod
+    def _hgraph_params(dtype="float32", dim=8, quantization="fp32"):
+        return {
+            "dtype": dtype,
+            "metric_type": "l2",
+            "dim": dim,
+            "index_param": {
+                "base_quantization_type": quantization,
+                "max_degree": 16,
+                "ef_construction": 50,
+            },
+        }
+
+    def test_index_and_dense_float32_search_accept_dict_and_mapping(self, monkeypatch):
+        params = self._hgraph_params(dtype="float32", dim=8, quantization="fp32")
+        index = pyvsag.Index("hgraph", params)
+        assert isinstance(index._parameters, str)
+        assert json.loads(index._parameters) == params
+
+        # Mutating the input dict after creation must not alter the stored snapshot.
+        params["dim"] = 999
+        assert json.loads(index._parameters)["dim"] == 8
+
+        rng = np.random.default_rng(42)
+        vectors = rng.random((32, 8), dtype=np.float32)
+        ids = np.arange(32, dtype=np.int64)
+        index.build(vectors, ids, 32, 8)
+        query = vectors[0]
+
+        search_dict = {"hgraph": {"ef_search": 32}}
+        search_str = json.dumps(search_dict)
+        search_proxy = MappingProxyType({"hgraph": MappingProxyType({"ef_search": 32})})
+        search_custom = _CustomMapping({"hgraph": _CustomMapping({"ef_search": 32})})
+        search_sub = _StrSubclass(search_str)
+
+        expected_ids, expected_dists = index.knn_search(query, 5, search_str)
+        assert search_str in index._encoded_parameters
+
+        for variant in (search_dict, search_proxy, search_custom, search_sub):
+            got_ids, got_dists = index.knn_search(query, 5, variant)
+            np.testing.assert_array_equal(got_ids, expected_ids)
+            np.testing.assert_allclose(got_dists, expected_dists)
+
+        # Keyword arguments and Mapping inputs never pollute the str encoding cache.
+        kw_ids, kw_dists = index.knn_search(vector=query, k=5, parameters=search_dict)
+        np.testing.assert_array_equal(kw_ids, expected_ids)
+        np.testing.assert_allclose(kw_dists, expected_dists)
+        assert list(index._encoded_parameters.keys()) == [search_str]
+
+        # Ensure the str fast path still skips _bind while dict falls back cleanly.
+        binds = []
+        original_bind = pyvsag.Index._bind
+        monkeypatch.setattr(
+            pyvsag.Index,
+            "_bind",
+            staticmethod(lambda *a, **k: binds.append(1) or original_bind(*a, **k)),
+        )
+        index.knn_search(query, 5, search_str)
+        assert binds == []
+        index.knn_search(query, 5, search_dict)
+        assert binds == [1]
+
+        # knn_search_with_statistics
+        str_ids, str_dists, str_stats = index.knn_search_with_statistics(query, 5, search_str)
+        dict_ids, dict_dists, dict_stats = index.knn_search_with_statistics(query, 5, search_dict)
+        np.testing.assert_array_equal(dict_ids, str_ids)
+        np.testing.assert_allclose(dict_dists, str_dists)
+        assert isinstance(dict_stats, str)
+        assert json.loads(dict_stats) == json.loads(str_stats)
+
+        # range_search and range_search_with_statistics
+        r_str_ids, r_str_dists = index.range_search(query, 1e6, search_str)
+        r_dict_ids, r_dict_dists = index.range_search(query, 1e6, search_dict)
+        np.testing.assert_array_equal(r_dict_ids, r_str_ids)
+        np.testing.assert_allclose(r_dict_dists, r_str_dists)
+
+        rs_str_ids, rs_str_dists, rs_str_stats = index.range_search_with_statistics(
+            query, 1e6, search_str
+        )
+        rs_dict_ids, rs_dict_dists, rs_dict_stats = index.range_search_with_statistics(
+            query, 1e6, search_proxy
+        )
+        np.testing.assert_array_equal(rs_dict_ids, rs_str_ids)
+        np.testing.assert_allclose(rs_dict_dists, rs_str_dists)
+        assert isinstance(rs_dict_stats, str)
+        assert json.loads(rs_dict_stats) == json.loads(rs_str_stats)
+
+    def test_index_init_accepts_nested_mapping(self):
+        nested_mapping = MappingProxyType(
+            {
+                "dtype": "float32",
+                "metric_type": "l2",
+                "dim": 4,
+                "index_param": MappingProxyType(
+                    {
+                        "base_quantization_type": "fp32",
+                        "precise_quantization_type": "fp32",
+                    }
+                ),
+            }
+        )
+        index = pyvsag.Index("brute_force", nested_mapping)
+        assert index.get_num_elements() == 0
+
+    def test_parse_dtype_reads_mapping_directly_without_json_loads(self, monkeypatch):
+        params = self._hgraph_params(dtype="float16", dim=8, quantization="fp16")
+
+        def _forbid_loads(*args, **kwargs):
+            raise AssertionError("json.loads should not be called for Mapping parameters")
+
+        monkeypatch.setattr(json, "loads", _forbid_loads)
+        index = pyvsag.Index("hgraph", params)
+        assert index._dtype == "float16"
+
+    @pytest.mark.parametrize(
+        ("dtype", "quantization"),
+        [
+            ("float16", "fp16"),
+            ("bfloat16", "bf16"),
+        ],
+    )
+    def test_dense_non_float32_dict_parameters(self, dtype, quantization):
+        params = self._hgraph_params(dtype=dtype, dim=8, quantization=quantization)
+        index = pyvsag.Index("hgraph", params)
+
+        rng = np.random.default_rng(7)
+        base = rng.random((16, 8), dtype=np.float32)
+        if dtype == "float16":
+            vectors = base.astype(np.float16)
+        else:
+            vectors = _float32_to_bfloat16_bits(base)
+        index.build(vectors, np.arange(16, dtype=np.int64), 16, 8)
+
+        search_dict = {"hgraph": {"ef_search": 20}}
+        knn_ids, knn_dists = index.knn_search(vectors[0], 3, search_dict)
+        assert knn_ids.shape == (3,)
+        assert knn_dists.shape == (3,)
+
+        stats_ids, stats_dists, stats = index.knn_search_with_statistics(vectors[0], 3, search_dict)
+        np.testing.assert_array_equal(stats_ids, knn_ids)
+        np.testing.assert_allclose(stats_dists, knn_dists)
+        assert isinstance(json.loads(stats), dict)
+
+        r_ids, r_dists = index.range_search(vectors[0], 1e6, search_dict)
+        assert r_ids.ndim == 1 and r_ids.shape == r_dists.shape
+        rs_ids, rs_dists, r_stats = index.range_search_with_statistics(
+            vectors[0], 1e6, search_dict
+        )
+        np.testing.assert_array_equal(rs_ids, r_ids)
+        np.testing.assert_allclose(rs_dists, r_dists)
+        assert isinstance(json.loads(r_stats), dict)
+
+    def test_sparse_sindi_dict_parameters(self):
+        index = pyvsag.Index(
+            "sindi",
+            {
+                "dim": 16,
+                "dtype": "sparse",
+                "metric_type": "ip",
+                "index_param": {
+                    "use_reorder": True,
+                    "doc_prune_ratio": 0.0,
+                    "window_size": 10000,
+                    "term_id_limit": 16,
+                },
+            },
+        )
+        index.build(
+            np.array([0, 2, 4], dtype=np.uint32),
+            np.array([0, 1, 1, 3], dtype=np.uint32),
+            np.array([1.0, 0.5, 0.9, 0.6], dtype=np.float32),
+            np.array([0, 1], dtype=np.int64),
+        )
+        q_ptrs = np.array([0, 2], dtype=np.uint32)
+        q_idx = np.array([0, 1], dtype=np.uint32)
+        q_vals = np.array([1.0, 0.5], dtype=np.float32)
+        search_dict = {
+            "sindi": {
+                "n_candidate": 2,
+                "query_prune_ratio": 0.0,
+                "term_prune_ratio": 0.0,
+            }
+        }
+        str_ids, str_dists = index.knn_search(q_ptrs, q_idx, q_vals, 2, json.dumps(search_dict))
+        dict_ids, dict_dists = index.knn_search(q_ptrs, q_idx, q_vals, 2, search_dict)
+        np.testing.assert_array_equal(dict_ids, str_ids)
+        np.testing.assert_allclose(dict_dists, str_dists)
+
+        s_ids, s_dists, s_stats = index.knn_search_with_statistics(
+            q_ptrs, q_idx, q_vals, 2, search_dict
+        )
+        np.testing.assert_array_equal(s_ids, str_ids)
+        np.testing.assert_allclose(s_dists, str_dists)
+        assert len(s_stats) == 1
+        assert isinstance(json.loads(s_stats[0]), dict)
+
+    @pytest.mark.parametrize("bad_param", [None, 123, 1.5, b"{}", ["ef_search"], object()])
+    def test_invalid_parameter_types_raise_type_error(self, bad_param):
+        expected = f"parameters must be a JSON str or dict, got {type(bad_param).__name__}"
+        with pytest.raises(TypeError, match=expected):
+            pyvsag.Index("hgraph", bad_param)
+
+        # Dense float32 index (fast-path fallback, k=0 fallback, stats, range)
+        dense_index = _small_index()
+        vectors = np.arange(12, dtype=np.float32).reshape(3, 4)
+        dense_index.build(vectors, np.arange(3, dtype=np.int64), 3, 4)
+        query = vectors[0]
+
+        with pytest.raises(TypeError, match=expected):
+            dense_index.knn_search(query, 2, bad_param)
+        with pytest.raises(TypeError, match=expected):
+            dense_index.knn_search(query, 0, bad_param)
+        with pytest.raises(TypeError, match=expected):
+            dense_index.knn_search_with_statistics(query, 2, bad_param)
+        with pytest.raises(TypeError, match=expected):
+            dense_index.range_search(query, 1.0, bad_param)
+        with pytest.raises(TypeError, match=expected):
+            dense_index.range_search_with_statistics(query, 1.0, bad_param)
+
+        # Sparse index
+        sparse_index = pyvsag.Index(
+            "sindi",
+            {
+                "dim": 8,
+                "dtype": "sparse",
+                "metric_type": "ip",
+                "index_param": {
+                    "doc_prune_ratio": 0.0,
+                    "window_size": 10000,
+                    "term_id_limit": 8,
+                },
+            },
+        )
+        q_ptrs = np.array([0, 1], dtype=np.uint32)
+        q_idx = np.array([0], dtype=np.uint32)
+        q_vals = np.array([1.0], dtype=np.float32)
+        with pytest.raises(TypeError, match=expected):
+            sparse_index.knn_search(q_ptrs, q_idx, q_vals, 1, bad_param)
+        with pytest.raises(TypeError, match=expected):
+            sparse_index.knn_search_with_statistics(q_ptrs, q_idx, q_vals, 1, bad_param)
+
+    @pytest.mark.parametrize(
+        "unserializable",
+        [
+            {"bad": object()},
+            {"bad": {1, 2}},
+            {(1, 2): "bad_key"},
+            MappingProxyType({"nested": MappingProxyType({"bad": object()})}),
+        ],
+    )
+    def test_non_json_serializable_mapping_raises_type_error(self, unserializable):
+        with pytest.raises(TypeError, match="parameters must be JSON serializable"):
+            pyvsag.Index("hgraph", unserializable)
+
+        dense_index = _small_index()
+        vectors = np.arange(12, dtype=np.float32).reshape(3, 4)
+        dense_index.build(vectors, np.arange(3, dtype=np.int64), 3, 4)
+        query = vectors[0]
+
+        with pytest.raises(TypeError, match="parameters must be JSON serializable"):
+            dense_index.knn_search(query, 2, unserializable)
+        with pytest.raises(TypeError, match="parameters must be JSON serializable"):
+            dense_index.knn_search_with_statistics(query, 2, unserializable)
+        with pytest.raises(TypeError, match="parameters must be JSON serializable"):
+            dense_index.range_search(query, 1.0, unserializable)
+        with pytest.raises(TypeError, match="parameters must be JSON serializable"):
+            dense_index.range_search_with_statistics(query, 1.0, unserializable)
+

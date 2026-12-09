@@ -33,8 +33,10 @@
 #include "impl/filter/filter_headers.h"
 #include "impl/heap/distance_heap.h"
 #include "impl/odescent/odescent_graph_builder.h"
+#include "impl/pipnn/pipnn_incremental.h"
 #include "impl/reorder/flatten_reorder.h"
 #include "impl/searcher/basic_searcher.h"
+#include "impl/searcher/hgraph_rabitq_searcher.h"
 #include "index_common_param.h"
 #include "index_feature_list.h"
 #include "io/memory_io/memory_io_parameter.h"
@@ -56,6 +58,8 @@ split(const std::string& str, char delimiter);
  * path labels (e.g. "country/city"). Search traverses matching branches.
  * Introduced since v0.14.
  */
+class RaBitQSplitDataCellInterface;
+
 class Pyramid : public InnerIndexInterface {
 public:
     static ParamPtr
@@ -75,6 +79,7 @@ public:
           default_rabitq_one_bit_search_(pyramid_param->use_reorder and
                                          pyramid_param->base_codes_param->name ==
                                              RABITQ_SPLIT_DATA_CELL),
+          fused_use_e_means_(pyramid_param->fused_use_e_means),
           support_duplicate_(pyramid_param->support_duplicate),
           persist_source_id_(pyramid_param->persist_source_id),
           store_paths_(pyramid_param->store_paths),
@@ -111,6 +116,11 @@ public:
                            common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
                        "Pyramid PiPNN adaptive pruning only supports L2");
         base_codes_ = FlattenInterface::MakeInstance(pyramid_param->base_codes_param, common_param);
+        if (pipnn_param_.incremental_add)
+            CHECK_ARGUMENT(
+                graph_type_ == GRAPH_TYPE_VALUE_PIPNN &&
+                    common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT && !support_duplicate_,
+                "Pyramid incremental PiPNN requires dense FP32 input without duplicate tracking");
         if (pyramid_param->has_hierarchies) {
             for (const auto& h_param : pyramid_param->hierarchies) {
                 auto graph_param = pyramid_param->graph_param;
@@ -151,6 +161,9 @@ public:
         }
         points_mutex_ = std::make_shared<PointsMutex>(max_capacity_, allocator_);
         searcher_ = std::make_unique<BasicSearcher>(common_param, points_mutex_);
+        if (pyramid_param->fused_split) {
+            init_fused_root();
+        }
         if (has_precise_reorder()) {
             precise_codes_ =
                 FlattenInterface::MakeInstance(pyramid_param->precise_codes_param, common_param);
@@ -162,6 +175,13 @@ public:
             raw_vector_ =
                 FlattenInterface::MakeInstance(pyramid_param->raw_vector_param, common_param);
             has_raw_vector_ = true;
+        }
+        if (pipnn_param_.add_use_codes) {
+            const auto codes = construction_codes();
+            CHECK_ARGUMENT(codes != raw_vector_ ||
+                               raw_vector_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32,
+                           "plain RaBitQ PiPNN Add requires FP32 raw storage");
+            pipnn_param_.ValidateAddDistanceCodes(*codes);
         }
     }
 
@@ -238,6 +258,9 @@ public:
     [[nodiscard]] std::unordered_map<std::string, uint64_t>
     GetMemoryUsageDetail() const override;
 
+    bool
+    UpdateId(int64_t old_id, int64_t new_id) override;
+
     uint32_t
     Remove(const std::vector<int64_t>& ids, RemoveMode mode) override;
 
@@ -287,13 +310,26 @@ public:
     void
     GetVectorByInnerId(InnerIdType inner_id, float* data) const override;
 
+    void
+    GetFloat32VectorByInnerId(InnerIdType inner_id, float* data) const override;
+
     friend class PyramidAnalyzer;
     friend class PyramidDuplicateTestPeer;
+    friend struct PiPNNQuantizedAddTestAccess;
     friend class PyramidOptimizedBuildSession;
 
 private:
     void
     validate_input_vectors(const DatasetPtr& base) const;
+
+    void
+    train_validated(const DatasetPtr& base);
+
+    void
+    train_for_build(const DatasetPtr& base);
+
+    std::vector<int64_t>
+    add_validated(const DatasetPtr& base);
 
     float
     calc_native_distance_by_id(const void* query,
@@ -631,8 +667,21 @@ private:
 
     [[nodiscard]] FlattenInterfacePtr
     construction_codes() const {
-        return has_precise_reorder() ? precise_codes_ : base_codes_;
+        if (has_precise_reorder())
+            return precise_codes_;
+        // Plain RaBitQ cannot compare two stored codes when NSW prunes graph edges.
+        if (raw_vector_ && !base_codes_->SupportSplitCodeStorage() &&
+            GetBaseQuantizerName(base_codes_->GetQuantizerName()) == QUANTIZATION_TYPE_VALUE_RABITQ)
+            return raw_vector_;
+        return base_codes_;
     }
+
+    // Null requests a temporary SQ8 store for PiPNN root routing.
+    [[nodiscard]] FlattenInterfacePtr
+    existing_route_build_codes() const;
+
+    [[nodiscard]] bool
+    needs_scalar_build_codes() const;
 
     [[nodiscard]] FlattenInterfacePtr
     decodable_codes() const {
@@ -664,6 +713,23 @@ private:
     ODescentParameterPtr odescent_param_{nullptr};  // ODescent build parameters
     UnorderedMap<std::string, std::unique_ptr<Hierarchy>> hierarchies_;  // named hierarchies
     FlattenOptimizedBuildInterfacePtr optimized_build_codes_{nullptr};
+    void
+    init_fused_root();
+
+    void
+    restore_fused_model();
+
+    DistHeapPtr
+    search_fused_root(const IndexNode& root,
+                      const VisitedListPtr& vl,
+                      const DatasetPtr& query,
+                      InnerSearchParam params,
+                      int64_t final_topk,
+                      QueryContext& ctx) const;
+
+    HGraphRaBitQFusedDataCellPtr fused_root_;
+    std::unique_ptr<HGraphRaBitQSearcher> fused_searcher_;
+    std::shared_ptr<RaBitQSplitDataCellInterface> fused_codes_;
     FlattenInterfacePtr base_codes_{nullptr};     // coarse codes for online graph traversal
     FlattenInterfacePtr precise_codes_{nullptr};  // default construction/reorder codes when present
     FlattenInterfacePtr raw_vector_{nullptr};     // original vectors for decode-only paths
@@ -679,9 +745,36 @@ private:
     mutable std::mutex cur_element_count_mutex_;         // guards cur_element_count_ updates
     mutable std::once_flag parallel_without_pool_warned_;  // one-shot latch for the pool warning
     std::string graph_type_{GRAPH_TYPE_VALUE_NSW};         // graph algorithm type
-    PiPNNGraphBuilderParameter pipnn_param_{};             // PiPNN build parameters
-    AdaptivePruningParameter adaptive_pruning_;            // bottom-layer adaptive NSW policy
-    bool default_rabitq_one_bit_search_{false};            // default split lower-bound search
+    std::unordered_map<const GraphInterface*, std::shared_ptr<PiPNNIncrementalState>>
+        pipnn_graph_states_;
+    mutable std::mutex pipnn_add_mutex_;
+    struct PiPNNRowView {
+        std::vector<const float*> rows;
+        std::vector<FlattenCodesLease> owned;  // buffers for rows spanning storage blocks
+    };
+    // Derived from the exact storage; invalidate before its addresses change.
+    PiPNNRowView pipnn_row_view_;
+    PiPNNFloatRows pipnn_exact_rows_;
+    PiPNNProjectionState pipnn_projections_;
+    FlattenInterfacePtr
+    pipnn_exact_codes() const;
+    void
+    disable_pipnn_incremental_add();
+
+    void
+    restore_pipnn_projections_from_exact(StreamReader& reader);
+    void
+    add_pipnn_to_hierarchy(Hierarchy& hierarchy,
+                           const DatasetPtr& dataset,
+                           const std::string& name,
+                           const AddBatch& batch,
+                           std::span<const float* const> exact);
+    std::vector<GraphInterfacePtr>
+    pipnn_graphs_in_path_order() const;
+    PiPNNGraphBuilderParameter pipnn_param_{};   // PiPNN build parameters
+    AdaptivePruningParameter adaptive_pruning_;  // bottom-layer adaptive NSW policy
+    bool default_rabitq_one_bit_search_{false};  // default split lower-bound search
+    bool fused_use_e_means_{false};
 
     std::mutex random_generator_mutex_;
     std::default_random_engine level_generator_{
@@ -694,6 +787,7 @@ private:
     bool store_paths_{false};        // whether to retain paths for ID-based retrieval
 
     std::unique_ptr<PyramidBuildCache> cache_{nullptr};  // per-graph caches for warm-start build
+    std::atomic<uint64_t> pipnn_cache_memory_{0};
 
     float build_cache_hit_rate_{-1.0F};           // cache hit rate from last cache-based build
     uint64_t build_cache_hit_nodes_{0};           // number of nodes with cache hit

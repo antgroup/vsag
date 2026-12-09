@@ -48,6 +48,42 @@ git pull upstream main
 git checkout -b my-topic-branch
 ```
 
+### VSAG Bot slash commands
+
+When opening an Issue or PR, use these commands to set labels you can confidently
+identify. Pick the right Issue template first, then post any needed commands in
+a comment after filing. PR authors can put `/kind` and `/version` on separate
+lines in the PR description when opening or editing it. For example:
+
+```text
+/kind feature
+/version 1.2
+```
+
+Set a version only if you know the target release (or the affected release for
+a bug Issue); the example version is not a default. Verify the labels after
+the bot runs. Use an Issue comment, not the Issue description. In PR
+descriptions, put commands outside code blocks, quotes, and HTML comments.
+
+| Command | What it does | Who can use it |
+| --- | --- | --- |
+| `/kind <kind>` | Switch to an existing `kind/*` label. | Anyone, including first-time contributors. |
+| `/version <x.y>`, `/unversion <x.y>` | Set or remove a version. PRs keep one target version; bug Issues can track multiple affected versions. | Contributors and above. |
+| `/module <module>`, `/area <area>` | Add an existing module or area label. | Contributors and above. |
+| `/label <label>`, `/unlabel <label>` | Add or remove a label, subject to label-specific restrictions. | Contributors and above. |
+| `/assign [@user]`, `/unassign [@user]` | Add or remove an assignee; omit the username to act on yourself. | Contributors and above. |
+| `/handover [@user]` | Replace current assignees with one user, or yourself if omitted. | Contributors and above. |
+| `/review [#PR]` | Request an AI review of the current or specified PR. | Contributors and above. |
+| `/retest`, `/test all` | Rerun failed CI or all CI for the PR's current commit, respectively. | Contributors and above. |
+| `/investigate-versions` | Request an affected-version investigation on a `kind/bug` Issue. | Contributors and above. |
+| `/ai-fix` | Request an AI fix for an eligible Issue. | Contributors and above. |
+
+“Contributors and above” means GitHub identifies you as a contributor,
+collaborator, member, or owner. First-time contributors can use `/kind` but
+should leave other label changes to triage. Apart from the two PR description
+commands, use comments. Tasks such as AI Review and CI reruns also depend on
+the associated feature being available.
+
 ### General guidelines
 
 Before sending your pull requests for review, make sure your changes are consistent with the guidelines and follow the vsag coding style.
@@ -161,6 +197,8 @@ Every pull request **must** have the following two labels before it can be merge
 `vsag-bot` applies these labels automatically; you do not need to supply them when creating a PR. Check the result after automation runs and correct missing or inaccurate labels, or ask a maintainer if you lack permissions. Do not copy a version label from an old example. Mergify also adds path-based `area/*` and `module/*` labels.
 
 The current Mergify label-presence protections apply to PRs targeting `main`: merging is blocked until both categories are present. See the [agent label guidance](docs/agents/contribution-workflow.md#pull-request-labels) for details.
+
+Do not assign a milestone to a pull request. Milestones are reserved for issues scheduled for future, unreleased versions (including bugs that should be fixed before release) and are managed during triage or by `vsag-bot`; see [`.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`](.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md#milestones).
 
 ## Linking an Issue
 

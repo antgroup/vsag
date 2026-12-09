@@ -142,7 +142,8 @@ class TeamWorkflowTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             events = [json.loads(line) for line in (root / 'listing-events.jsonl').read_text().splitlines()]
-            self.assertEqual([event['filter'] for event in events], ['', '~[daily]'] * 3)
+            self.assertEqual([event['filter'] for event in events],
+                         ['', '~[daily]~[nightly_matrix]'] * 3)
 
     def test_tool_inventory_preflight_signal_reaps_running_listing(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -239,7 +240,7 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertIn('cancel-in-progress: false', team)
         self.assertIn('uses: ./.github/workflows/pr-ci-team.yml', team)
         self.assertNotIn('concurrency:', TEAM)
-        self.assertIn("group: pr-ci-${{ github.event.pull_request.number || github.ref }}", CALLER)
+        self.assertIn("format('pr-ci-{0}', github.event.pull_request.number || github.ref)", CALLER)
         self.assertIn('      runner:\n        type: string\n        default: vsag-linux-x64', TEAM)
 
     def test_build_publishes_fresh_identity_and_refuses_to_overwrite(self):
@@ -309,7 +310,7 @@ class TeamWorkflowTest(unittest.TestCase):
         for name in ('Upload build diagnostics', 'Upload test diagnostics', 'Upload small test results'):
             self.assertIn('if: always()', step(TEAM, name))
         self.assertNotIn('Format and helper checks', job(TEAM, 'build'))
-        self.assertIn('if: needs.changes.outputs.cpp == \'true\'', job(TEAM, 'build'))
+        self.assertIn('needs.changes.outputs.cpp == \'true\'', job(TEAM, 'build'))
 
     def test_diagnostics_keep_logs_and_results_but_exclude_example_working_files(self):
         upload = step(TEAM, 'Upload test diagnostics')
@@ -344,7 +345,7 @@ class TeamWorkflowTest(unittest.TestCase):
 
     def test_consumers_bootstrap_exact_run_source_without_checkout_or_importing_it_first(self):
         build, tests = job(TEAM, 'build'), job(TEAM, 'tests')
-        self.assertIn('actions/checkout@v4', build)
+        self.assertIn('actions/checkout@v5', build)
         self.assertIn('persist-credentials: false', build)
         self.assertIn('python3 scripts/ci/team_source.py', build)
         self.assertIn('--destination "$TEAM_ARTIFACTS/source"', build)
@@ -457,6 +458,16 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertIn('Lint changed sources', TEAM)
         self.assertIn('clang-tidy-20', step(TEAM, 'Lint changed sources'))
 
+    def test_pr_test_routes_exclude_only_daily_and_nightly_matrices(self):
+        selection = "~[daily]~[nightly_matrix]"
+        inventory = step(TEAM, "Publish test inventory and shard plan")
+        self.assertIn(f"--filter '{selection}'", inventory)
+        self.assertIn(f"module.listing(binary, '{selection}'", inventory)
+        community = (ROOT / ".github/workflows/pr-ci-community.yml").read_text()
+        for suite in ("unittests", "functests"):
+            self.assertIn(f"./scripts/testing/test_parallel_by_name.sh {suite} '{selection}'",
+                          community)
+
     def test_summary_downloads_only_small_result_artifacts(self):
         summary = job(TEAM, 'summary')
         self.assertIn('runs-on: ubuntu-24.04', summary)
@@ -496,7 +507,7 @@ class TeamWorkflowTest(unittest.TestCase):
                        'test_compatibility_cache.py'):
             self.assertIn('python3 -m unittest tests/scripts/' + script, body)
         self.assertIn("unittest discover -s scripts/linters -p 'test_*.py'", body)
-        self.assertIn('needs: changes', job(TEAM, 'build'))
+        self.assertIn('needs: [changes, slot]', job(TEAM, 'build'))
         self.assertNotIn('needs: [changes, checks]', job(TEAM, 'build'))
         self.assertIn('needs: [changes, checks, build, tests, compatibility]', job(TEAM, 'summary'))
         self.assertIn('CHECK_RESULT: ${{ needs.checks.result }}', job(TEAM, 'summary'))
@@ -529,7 +540,7 @@ class TeamWorkflowTest(unittest.TestCase):
         compatibility = job(TEAM, 'compatibility')
         tests = job(TEAM, 'tests')
         self.assertIn('name: Team Index Compatibility', compatibility)
-        self.assertIn('needs: build', compatibility)
+        self.assertIn('needs: [build, slot]', compatibility)
         self.assertNotIn('needs: tests', compatibility)
         self.assertNotIn('Check index compatibility', tests)
         self.assertNotIn('COMPATIBILITY_OUTCOME', tests)

@@ -236,7 +236,7 @@ make_top_terms_signature(const SparseVector& vector,
     bool need_convert =
         (data_type == DataTypes::DATA_TYPE_FP16 || data_type == DataTypes::DATA_TYPE_BF16);
     for (uint32_t i = 0; i < vector.len_; ++i) {
-        float val = vector.vals_[i];
+        float val = 0.0F;
         if (need_convert) {
             const auto* fp16_vals = reinterpret_cast<const uint16_t*>(vector.vals_);
             if (data_type == DataTypes::DATA_TYPE_FP16) {
@@ -244,6 +244,8 @@ make_top_terms_signature(const SparseVector& vector,
             } else {
                 val = generic::BF16ToFloat(fp16_vals[i]);
             }
+        } else {
+            val = vector.vals_[i];
         }
         weighted_terms.emplace_back(val, vector.ids_[i]);
     }
@@ -445,11 +447,13 @@ SINDIV2::sort_and_prune_sparse_vector_for_build(const SparseVector& input,
     sorted_terms.clear();
     sorted_terms.reserve(input.len_);
     for (uint32_t index = 0; index < input.len_; ++index) {
-        float val = input.vals_[index];
+        float val = 0.0F;
         if (data_type_ == DataTypes::DATA_TYPE_FP16) {
             val = generic::FP16ToFloat(reinterpret_cast<const uint16_t*>(input.vals_)[index]);
         } else if (data_type_ == DataTypes::DATA_TYPE_BF16) {
             val = generic::BF16ToFloat(reinterpret_cast<const uint16_t*>(input.vals_)[index]);
+        } else {
+            val = input.vals_[index];
         }
         sorted_terms.emplace_back(input.ids_[index], val);
     }
@@ -2232,7 +2236,7 @@ SINDIV2::CalcDistanceById(const DatasetPtr& vector,
 
     auto [success, inner_id] = this->label_table_->TryGetIdByLabel(id);
     if (not success) {
-        return -1.0F;
+        ThrowLabelNotFound(id);
     }
 
     if (use_reorder_ && calculate_precise_distance) {
@@ -2289,7 +2293,10 @@ SINDIV2::CalcDistancesById(const DatasetPtr& query,
     }
     auto* distances =
         static_cast<float*>(allocator_->Allocate(sizeof(float) * num_queries_size * count_size));
-    CHECK_ARGUMENT(distances != nullptr, "Failed to allocate SINDIV2 multi-query distance buffer");
+    if (distances == nullptr) {
+        throw VsagException(ErrorType::NO_ENOUGH_MEMORY,
+                            "Failed to allocate SINDIV2 multi-query distance buffer");
+    }
     result->Distances(distances);
 
     std::shared_lock rlock(this->global_mutex_);
@@ -2306,7 +2313,7 @@ SINDIV2::CalcDistancesById(const DatasetPtr& query,
                 const auto [success, inner_id] =
                     this->label_table_->TryGetIdByLabel(row_ids[index]);
                 if (not success) {
-                    row_distances[index] = -1.0F;
+                    row_distances[index] = std::numeric_limits<float>::quiet_NaN();
                     continue;
                 }
                 validity[validity_offset + static_cast<uint64_t>(index)] = true;
@@ -2331,7 +2338,7 @@ SINDIV2::CalcDistancesById(const DatasetPtr& query,
         for (int64_t index = 0; index < count; ++index) {
             const auto [success, inner_id] = this->label_table_->TryGetIdByLabel(row_ids[index]);
             if (not success) {
-                row_distances[index] = -1.0F;
+                row_distances[index] = std::numeric_limits<float>::quiet_NaN();
                 continue;
             }
             validity[validity_offset + static_cast<uint64_t>(index)] = true;
@@ -2341,6 +2348,7 @@ SINDIV2::CalcDistancesById(const DatasetPtr& query,
     }
 
     if (topk == -1) {
+        AttachValids(result, validity, allocator_);
         return result;
     }
     return ApplyTopkWithValidity(distances, ids, count, num_queries, topk, validity, allocator_);
@@ -2439,11 +2447,13 @@ SINDIV2::remap_sparse_vector_for_query(const SparseVector& input,
         auto compact = term_id_mapper_->TryMap(input.ids_[i]);
         if (compact.has_value()) {
             tmp_ids.push_back(compact.value());
-            float val = input.vals_[i];
+            float val = 0.0F;
             if (data_type_ == DataTypes::DATA_TYPE_FP16) {
                 val = generic::FP16ToFloat(reinterpret_cast<const uint16_t*>(input.vals_)[i]);
             } else if (data_type_ == DataTypes::DATA_TYPE_BF16) {
                 val = generic::BF16ToFloat(reinterpret_cast<const uint16_t*>(input.vals_)[i]);
+            } else {
+                val = input.vals_[i];
             }
             tmp_vals.push_back(val);
         }

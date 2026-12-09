@@ -15,9 +15,14 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <random>
+#include <stdexcept>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "algorithm/bruteforce/bruteforce.h"
@@ -32,6 +37,7 @@
 #include "index_common_param.h"
 #include "test_index.h"
 #include "typing.h"
+#include "utils/half_input.h"
 #include "vsag/constants.h"
 #include "vsag/dataset.h"
 #include "vsag/errors.h"
@@ -312,4 +318,217 @@ TEST_CASE("WARP native distance contract", "[warp][distance_contract]") {
     REQUIRE(result.value()->GetDistances()[0] == distance.value());
     REQUIRE(result.value()->GetDistances()[1] == distance.value());
     REQUIRE_FALSE(index->CalcDistanceById(values, label).has_value());
+}
+
+TEST_CASE("WARP FP16 input matches the corresponding expanded FP32 input", "[ft][warp][fp16]") {
+    const auto storage = GENERATE("fp32", "fp16", "bf16", "sq8_uniform", "int8");
+    const auto metric = GENERATE("ip", "l2");
+    CAPTURE(storage, metric);
+    constexpr uint64_t dim = 37;
+    constexpr uint64_t count = 21;
+    constexpr uint64_t train_count = count - 1;
+    const auto make_index = [&](const char* dtype) {
+        auto param = fixtures::WarpTestIndex::GenerateWarpBuildParametersString(
+            metric, dim, WarpParam{storage});
+        param.replace(param.find("float32"), 7, dtype);
+        auto index = Factory::CreateIndex(INDEX_WARP, param);
+        REQUIRE(index.has_value());
+        return index.value();
+    };
+    std::vector<int64_t> labels(count);
+    std::vector<std::vector<uint16_t>> half(count);
+    std::vector<std::vector<float>> expanded(count);
+    std::vector<MultiVector16> half_rows(count);
+    std::vector<MultiVector> float_rows(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        labels[i] = 101 + i;
+        const uint32_t tokens = 1 + i % 4;
+        half[i].resize(tokens * dim);
+        expanded[i].resize(tokens * dim);
+        for (uint64_t j = 0; j < half[i].size(); ++j) {
+            const auto bits = static_cast<uint16_t>(0x2400 + (173 * i + 521 * j + i * j) % 0x1200);
+            half[i][j] = bits | ((i + j) % 2 ? 0x8000U : 0);
+            expanded[i][j] = half_input::FP16ToFloat(half[i][j]);
+        }
+        half_rows[i] = {tokens, half[i].data()};
+        float_rows[i] = {tokens, expanded[i].data()};
+    }
+    auto rows = [&](bool use_half, uint64_t first, uint64_t len, uint64_t dimension = 37) {
+        auto data = Dataset::Make()
+                        ->NumElements(len)
+                        ->Ids(labels.data() + first)
+                        ->MultiVectorDim(dimension)
+                        ->Owner(false);
+        return use_half ? data->Float16MultiVectors(half_rows.data() + first)
+                        : data->MultiVectors(float_rows.data() + first);
+    };
+    auto fp32 = make_index("float32");
+    auto fp16 = make_index("float16");
+    const auto builds = GENERATE(true, false);
+    if (builds) {
+        REQUIRE(fp32->Build(rows(false, 0, train_count)).value().empty());
+        REQUIRE(fp16->Build(rows(true, 0, train_count)).value().empty());
+    } else {
+        REQUIRE(fp32->Add(rows(false, 0, train_count)).value().empty());
+        REQUIRE(fp16->Add(rows(true, 0, train_count)).value().empty());
+    }
+    auto old_binary = fp32->Serialize();
+    REQUIRE(old_binary.has_value());
+    auto restored = make_index("float16");
+    REQUIRE(restored->Deserialize(old_binary.value()).has_value());
+    REQUIRE(fp32->Add(rows(false, train_count, 1)).value().empty());
+    REQUIRE(fp16->Add(rows(true, train_count, 1)).value().empty());
+    REQUIRE(restored->Add(rows(true, train_count, 1)).value().empty());
+    REQUIRE(fp16->Add(rows(true, train_count, 1)).value() == std::vector<int64_t>{labels.back()});
+    auto new_binary = fp16->Serialize();
+    REQUIRE(new_binary.has_value());
+    auto roundtrip = make_index("float16");
+    REQUIRE(roundtrip->Deserialize(new_binary.value()).has_value());
+
+    const auto search = fixtures::WarpTestIndex::GenerateWarpSearchParametersString();
+    const auto compare = [](const DatasetPtr& left, const DatasetPtr& right) {
+        REQUIRE(left->GetDim() == right->GetDim());
+        for (int64_t i = 0; i < left->GetDim(); ++i) {
+            REQUIRE(left->GetIds()[i] == right->GetIds()[i]);
+            REQUIRE(left->GetDistances()[i] == right->GetDistances()[i]);
+        }
+    };
+    for (const auto& candidate : {fp16, restored, roundtrip}) {
+        auto ref = rows(false, 3, 1);
+        auto query = rows(true, 3, 1);
+        compare(fp32->KnnSearch(ref, 6, search).value(),
+                candidate->KnnSearch(query, 6, search).value());
+        compare(fp32->RangeSearch(ref, 4.0F, search, FilterPtr{}, 8).value(),
+                candidate->RangeSearch(query, 4.0F, search, FilterPtr{}, 8).value());
+        REQUIRE(fp32->CalcDistanceById(ref, labels.back()).value() ==
+                candidate->CalcDistanceById(query, labels.back()).value());
+        auto ref_batch = fp32->CalcDistancesById(rows(false, 0, 2), labels.data(), 3, false);
+        auto batch = candidate->CalcDistancesById(rows(true, 0, 2), labels.data(), 3, false);
+        REQUIRE(ref_batch.has_value());
+        REQUIRE(batch.has_value());
+        for (uint64_t i = 0; i < 6; ++i) {
+            REQUIRE(batch.value()->GetDistances()[i] == ref_batch.value()->GetDistances()[i]);
+        }
+    }
+    REQUIRE_FALSE(fp16->KnnSearch(rows(false, 3, 1), 3, search).has_value());
+    REQUIRE_FALSE(fp16->KnnSearch(rows(true, 3, 1, dim + 1), 3, search).has_value());
+    REQUIRE_FALSE(fp16->KnnSearch(rows(true, 3, 2), 3, search).has_value());
+    REQUIRE_FALSE(fp16->Add(rows(false, 0, 1)).has_value());
+    MultiVector16 bad{0, half[0].data()};
+    int64_t unused_label = 999;
+    auto bad_input = Dataset::Make()
+                         ->NumElements(1)
+                         ->Ids(&unused_label)
+                         ->MultiVectorDim(dim)
+                         ->Owner(false)
+                         ->Float16MultiVectors(&bad);
+    REQUIRE_FALSE(fp16->Add(bad_input).has_value());
+    REQUIRE(fp16->GetNumElements() == count);
+}
+
+namespace {
+
+class WarpFailureTestPool final : public ThreadPool {
+public:
+    explicit WarpFailureTestPool(bool reject_submission) : reject_submission_(reject_submission) {
+    }
+
+    std::future<void>
+    Enqueue(std::function<void()> task) override {
+        if (submissions_++ == 0) {
+            first_ = std::move(task);
+            return {};
+        }
+        if (reject_submission_) {
+            worker_ = std::async(std::launch::async, [first = std::move(first_)] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                first();
+            });
+            throw std::runtime_error("injected WARP enqueue failure");
+        }
+        first_();
+        worker_ = std::async(std::launch::async, [task = std::move(task)] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            task();
+        });
+        return {};
+    }
+
+    void
+    WaitUntilEmpty() override {
+        if (worker_.valid()) {
+            worker_.wait();
+        }
+    }
+
+    void
+    SetQueueSizeLimit(uint64_t) override {
+    }
+
+    void
+    SetPoolSize(uint64_t) override {
+    }
+
+private:
+    bool reject_submission_;
+    uint64_t submissions_{0};
+    std::function<void()> first_;
+    std::future<void> worker_;
+};
+
+}  // namespace
+
+TEST_CASE("WARP Add drains accepted tasks on failure", "[ft][warp][fp16]") {
+    const bool reject_submission = GENERATE(true, false);
+    auto pool = std::make_shared<WarpFailureTestPool>(reject_submission);
+    Resource resource(Engine::CreateDefaultAllocator(), pool);
+    Engine engine(&resource);
+    auto params = fixtures::WarpTestIndex::GenerateWarpBuildParametersString("l2", 2, WarpParam{});
+    if (reject_submission) {
+        params.replace(params.find("float32"), 7, "float16");
+    }
+    auto created = engine.CreateIndex(INDEX_WARP, params);
+    REQUIRE(created.has_value());
+    const auto& index = created.value();
+    int64_t labels[] = {11, 12};
+    auto data = Dataset::Make()->NumElements(2)->Ids(labels)->MultiVectorDim(2)->Owner(false);
+    float values[] = {0.5F, 1.0F};
+    uint16_t half[] = {0x3800, 0x3c00};
+    MultiVector fp32_rows[] = {{0, nullptr}, {1, values}};
+    MultiVector16 fp16_rows[] = {{1, half}, {1, half}};
+    if (reject_submission) {
+        data->Float16MultiVectors(fp16_rows);
+    } else {
+        data->MultiVectors(fp32_rows);
+    }
+    const auto added = index->Add(data);
+    const auto valid_row = reject_submission ? 0 : 1;
+    auto query = Dataset::Make()->NumElements(1)->MultiVectorDim(2)->Owner(false);
+    if (reject_submission) {
+        query->Float16MultiVectors(fp16_rows + valid_row);
+    } else {
+        query->MultiVectors(fp32_rows + valid_row);
+    }
+    const auto distance = index->CalcDistanceById(query, labels[valid_row]);
+    pool->WaitUntilEmpty();
+    REQUIRE_FALSE(added.has_value());
+    REQUIRE(distance.has_value());
+    REQUIRE(distance.value() == 0.0F);
+}
+
+TEST_CASE("WARP FP32 Add skips existing labels with empty documents", "[ft][warp]") {
+    auto params = fixtures::WarpTestIndex::GenerateWarpBuildParametersString("l2", 2, WarpParam{});
+    auto created = Factory::CreateIndex(INDEX_WARP, params);
+    REQUIRE(created.has_value());
+    int64_t label = 11;
+    float values[] = {0.5F, 1.0F};
+    MultiVector row{1, values};
+    auto data =
+        Dataset::Make()->NumElements(1)->Ids(&label)->MultiVectorDim(2)->Owner(false)->MultiVectors(
+            &row);
+    REQUIRE(created.value()->Build(data).has_value());
+    row = {0, nullptr};
+    const auto added = created.value()->Add(data);
+    REQUIRE(added.has_value());
+    REQUIRE(added.value() == std::vector<int64_t>{label});
 }

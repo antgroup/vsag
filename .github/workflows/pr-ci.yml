@@ -3,38 +3,1195 @@ name: PR CI
 on:
   workflow_call:
   pull_request:
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+  pull_request_review:
+    types: [submitted, dismissed]
 
+# Code-revision PR pushes (opened/reopened/synchronize) share per-PR concurrency
+# so superseding commits cancel older pull_request runs. Draft toggles and reviews
+# stay isolated at workflow level so they never evict pending synchronize runs or
+# cancel newer-head CI before live admission checks freshness; execution cancellation
+# happens via job-level concurrency after admit verifies live PR state.
 concurrency:
-  group: pr-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: ${{ (github.event_name == 'workflow_dispatch' && format('pr-ci-{0}-workflow_dispatch', github.ref)) || (github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) && format('pr-ci-{0}', github.event.pull_request.number || github.ref)) || format('pr-ci-event-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action)) }}
 
 permissions:
   contents: read
   pull-requests: read
+  issues: read
+  checks: read
+  actions: read
 
 jobs:
+  admit:
+    name: Check PR CI admission
+    runs-on: ubuntu-24.04
+    # Designated reviewer IDs (vsag-bot=276218163, vsag-lgtm=39795306) mirror
+    # .github/ci-approval.json on canonical main so unrelated reviews stay isolated
+    # while same-head bot events serialize FIFO (queue: max prevents eviction).
+    concurrency:
+      group: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && format('pr-ci-admit-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || (github.event_name == 'pull_request_review' && github.event.pull_request.base.ref == 'main' && (github.event.review.user.id == 276218163 || github.event.review.user.id == 39795306) && (github.event.action == 'dismissed' || github.event.review.state == 'approved' || github.event.review.state == 'changes_requested') && format('pr-ci-admit-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)) || format('pr-ci-admit-noop-{0}', github.run_id) }}
+      queue: max
+      cancel-in-progress: false
+    outputs:
+      admitted: ${{ steps.admit.outputs.admitted }}
+      core: ${{ steps.admit.outputs.core }}
+      policy_enforced: ${{ steps.admit.outputs.policy_enforced }}
+      head_sha: ${{ steps.admit.outputs.head_sha }}
+      base_sha: ${{ steps.admit.outputs.base_sha }}
+      override: ${{ steps.admit.outputs.override }}
+      override_actor: ${{ steps.admit.outputs.override_actor }}
+      override_reason: ${{ steps.admit.outputs.override_reason }}
+      override_comment_id: ${{ steps.admit.outputs.override_comment_id }}
+      override_run_id: ${{ steps.admit.outputs.override_run_id }}
+      gate_check: ${{ steps.admit.outputs.gate_check }}
+      revoke_gate: ${{ steps.admit.outputs.revoke_gate }}
+      cancel_community_shas: ${{ steps.admit.outputs.cancel_community_shas }}
+      cancel_team_shas: ${{ steps.admit.outputs.cancel_team_shas }}
+      status: ${{ steps.admit.outputs.status }}
+      reason: ${{ steps.admit.outputs.reason }}
+    steps:
+      # No PR checkout or PR-provided executable code in this admission job.
+      # Workflow-file integrity against PR edits is enforced externally by fork
+      # workflow approvals, CODEOWNERS branch protection, and Team digest review.
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        id: admit
+        with:
+          script: |
+            // BEGIN ADMISSION POLICY
+            const SHA_RE = /^[a-f0-9]{40}$/;
+            const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
+            const DECIMAL_RE = /^[1-9][0-9]{0,19}$/;
+            const ACTIONS_APP_ID = 15368;
+            const DEFAULT_PR_ACTIONS = new Set(['opened', 'reopened', 'synchronize']);
+            const OVERRIDE_CMD_RE = /^\/ci[ \t]+emergency-run[ \t]+([0-9a-f]{40})[ \t]+([^\r\n]+)$/;
+
+            const finish = async (result, summaryLines = []) => {
+              const fields = {
+                admitted: 'false',
+                core: 'false',
+                policy_enforced: 'false',
+                head_sha: '',
+                base_sha: '',
+                override: 'false',
+                override_actor: '',
+                override_reason: '',
+                override_comment_id: '',
+                override_run_id: '',
+                gate_check: 'PR CI Admission',
+                revoke_gate: 'false',
+                cancel_community_shas: '[]',
+                cancel_team_shas: '[]',
+                status: 'waiting_approval',
+                reason: '',
+                ...result,
+              };
+              for (const [k, v] of Object.entries(fields)) {
+                core.setOutput(k, String(v));
+              }
+              if (fields.reason) {
+                core.info(`PR CI admission [${fields.status}]: ${fields.reason}`);
+              }
+              if (core.summary && summaryLines.length > 0) {
+                await core.summary
+                  .addHeading('PR CI Admission', 2)
+                  .addRaw(summaryLines.join('\n') + '\n')
+                  .write();
+              }
+            };
+
+            const isVersionBranch = (ref) => typeof ref === 'string' && ref.startsWith('0.') && !ref.includes('/');
+
+            // BEGIN APPROVAL POLICY VALIDATOR
+            const validateApprovalPolicy = (raw) => {
+              const policy = JSON.parse(raw);
+              if (!policy || Array.isArray(policy) || typeof policy !== 'object') {
+                throw new Error('approval policy must be a JSON object');
+              }
+              const keys = Object.keys(policy).sort().join(',');
+              if (keys !== 'enabled,pilot_prs,required_reviewers') {
+                throw new Error('approval policy schema mismatch');
+              }
+              if (typeof policy.enabled !== 'boolean') {
+                throw new Error('approval policy enabled must be a boolean');
+              }
+              if (policy.pilot_prs !== null) {
+                if (!Array.isArray(policy.pilot_prs) || policy.pilot_prs.length > 1000 ||
+                    !policy.pilot_prs.every(n => Number.isSafeInteger(n) && n > 0)) {
+                  throw new Error('approval policy pilot_prs must be null or positive PR numbers');
+                }
+              }
+              if (!Array.isArray(policy.required_reviewers) ||
+                  policy.required_reviewers.length < 1 || policy.required_reviewers.length > 20) {
+                throw new Error('approval policy required_reviewers must be a non-empty array');
+              }
+              const seenIds = new Set();
+              const seenLogins = new Set();
+              for (const reviewer of policy.required_reviewers) {
+                if (!reviewer || Array.isArray(reviewer) || typeof reviewer !== 'object' ||
+                    Object.keys(reviewer).sort().join(',') !== 'id,login' ||
+                    !Number.isSafeInteger(reviewer.id) || reviewer.id <= 0 ||
+                    typeof reviewer.login !== 'string' || !LOGIN_RE.test(reviewer.login)) {
+                  throw new Error('invalid required_reviewers entry');
+                }
+                const lower = reviewer.login.toLowerCase();
+                if (seenIds.has(reviewer.id) || seenLogins.has(lower)) {
+                  throw new Error('duplicate required_reviewers entry');
+                }
+                seenIds.add(reviewer.id);
+                seenLogins.add(lower);
+              }
+              return policy;
+            };
+            // END APPROVAL POLICY VALIDATOR
+
+            const serializeShaList = (shas) => {
+              const unique = [];
+              const seen = new Set();
+              for (const sha of shas || []) {
+                if (typeof sha === 'string' && SHA_RE.test(sha) && !/^0{40}$/.test(sha) && !seen.has(sha)) {
+                  seen.add(sha);
+                  unique.push(sha);
+                  if (unique.length >= 10) break;
+                }
+              }
+              return JSON.stringify(unique);
+            };
+
+            const findSupersededActiveHeadShas = async (prObj, prevSha) => {
+              const targets = [];
+              const seen = new Set();
+              const addTarget = (sha) => {
+                if (typeof sha === 'string' && SHA_RE.test(sha) && !/^0{40}$/.test(sha) &&
+                    sha !== prObj?.head?.sha && !seen.has(sha) && targets.length < 10) {
+                  seen.add(sha);
+                  targets.push(sha);
+                }
+              };
+              addTarget(prevSha);
+              if (context.eventName !== 'pull_request' || action !== 'synchronize') {
+                return targets;
+              }
+              const seenRunIds = new Set();
+              const otherActive = [];
+              for (const runStatus of ['in_progress', 'queued']) {
+                const statusRuns = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  workflow_id: 'pr-ci.yml',
+                  status: runStatus,
+                  per_page: 100,
+                });
+                for (const r of statusRuns || []) {
+                  if (!r || seenRunIds.has(r.id)) continue;
+                  seenRunIds.add(r.id);
+                  if ((r.status === 'in_progress' || r.status === 'queued') &&
+                      SHA_RE.test(r.head_sha || '') &&
+                      r.head_sha !== prObj?.head?.sha) {
+                    otherActive.push(r);
+                  }
+                }
+              }
+              if (otherActive.length === 0) return targets;
+
+              const prNumber = prObj.number;
+              const prHeadRepo = prObj?.head?.repo?.full_name || '';
+              const prHeadRef = prObj?.head?.ref || '';
+              const prHeadOwner = prObj?.head?.repo?.owner?.login || '';
+              let prCommitShas = null;
+              let otherOpenPrHeadsOnBranch = null;
+
+              for (const run of otherActive) {
+                if (seen.has(run.head_sha)) continue;
+                if (Array.isArray(run.pull_requests) && run.pull_requests.some(p => p?.number === prNumber)) {
+                  addTarget(run.head_sha);
+                  continue;
+                }
+                if (prCommitShas === null && typeof github.rest.pulls.listCommits === 'function') {
+                  const commits = await github.paginate(github.rest.pulls.listCommits, {
+                    owner: 'antgroup',
+                    repo: 'vsag',
+                    pull_number: prNumber,
+                    per_page: 100,
+                  });
+                  prCommitShas = new Set((commits || []).map(c => c?.sha).filter(Boolean));
+                }
+                if (prCommitShas && prCommitShas.has(run.head_sha)) {
+                  addTarget(run.head_sha);
+                  continue;
+                }
+                if (prHeadRepo && prHeadRef &&
+                    run?.head_repository?.full_name === prHeadRepo &&
+                    run?.head_branch === prHeadRef) {
+                  if (otherOpenPrHeadsOnBranch === null && prHeadOwner && typeof github.rest.pulls.list === 'function') {
+                    const branchPrs = await github.paginate(github.rest.pulls.list, {
+                      owner: 'antgroup',
+                      repo: 'vsag',
+                      state: 'open',
+                      head: `${prHeadOwner}:${prHeadRef}`,
+                      per_page: 100,
+                    });
+                    otherOpenPrHeadsOnBranch = new Set(
+                      (branchPrs || [])
+                        .filter(p => p?.number !== prNumber)
+                        .map(p => p?.head?.sha)
+                        .filter(Boolean)
+                    );
+                  }
+                  if (!otherOpenPrHeadsOnBranch || !otherOpenPrHeadsOnBranch.has(run.head_sha)) {
+                    addTarget(run.head_sha);
+                  }
+                }
+              }
+              return targets;
+            };
+
+            const evaluateReviewers = (reviews, requiredReviewers, headSha) => {
+              const results = [];
+              let latestBlockingMs = 0;
+              for (const reviewer of requiredReviewers) {
+                const relevant = (reviews || []).filter(r =>
+                  r?.user?.id === reviewer.id &&
+                  ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(String(r.state || '').toUpperCase())
+                );
+                relevant.sort((a, b) => {
+                  const ta = Date.parse(a.submitted_at || '') || 0;
+                  const tb = Date.parse(b.submitted_at || '') || 0;
+                  if (ta !== tb) return ta - tb;
+                  return (Number(a.id) || 0) - (Number(b.id) || 0);
+                });
+                for (const r of relevant) {
+                  if (String(r.state || '').toUpperCase() === 'CHANGES_REQUESTED') {
+                    const ts = Date.parse(r.submitted_at || '');
+                    if (Number.isFinite(ts) && ts > latestBlockingMs) latestBlockingMs = ts;
+                  }
+                }
+                const latest = relevant[relevant.length - 1];
+                if (!latest) {
+                  results.push({...reviewer, approved: false, state: 'missing', commitId: '', reviewId: null, submittedAt: ''});
+                  continue;
+                }
+                const state = String(latest.state || '').toUpperCase();
+                const commitId = String(latest.commit_id || '');
+                if (state === 'APPROVED' && commitId === headSha) {
+                  results.push({
+                    ...reviewer, approved: true, state: 'approved',
+                    commitId, reviewId: latest.id || null, submittedAt: latest.submitted_at || '',
+                  });
+                } else if (state === 'APPROVED') {
+                  results.push({
+                    ...reviewer, approved: false, state: 'stale_approval',
+                    commitId, reviewId: latest.id || null, submittedAt: latest.submitted_at || '',
+                  });
+                } else {
+                  results.push({
+                    ...reviewer, approved: false, state: state.toLowerCase(),
+                    commitId, reviewId: latest.id || null, submittedAt: latest.submitted_at || '',
+                  });
+                }
+              }
+              return {
+                allApproved: results.every(r => r.approved),
+                reviewers: results,
+                latestBlockingMs,
+              };
+            };
+
+            const computeLatestRevocationMs = async (
+              prNumber, headSha, reviews, requiredReviewers, latestBlockingMs, extraDismissedReviewId = null
+            ) => {
+              let cutoffMs = latestBlockingMs || 0;
+              const requiredIds = new Set(requiredReviewers.map(r => r.id));
+              const dismissedReviewIds = new Set();
+              const headDismissedIds = new Set();
+              for (const r of reviews || []) {
+                if (!requiredIds.has(r?.user?.id)) continue;
+                if (String(r.state || '').toUpperCase() !== 'DISMISSED') continue;
+                const revId = Number(r.id);
+                if (!Number.isSafeInteger(revId) || revId <= 0) continue;
+                dismissedReviewIds.add(revId);
+                if (r.commit_id === headSha) headDismissedIds.add(revId);
+              }
+              const extraId = Number(extraDismissedReviewId);
+              if (Number.isSafeInteger(extraId) && extraId > 0) {
+                dismissedReviewIds.add(extraId);
+                headDismissedIds.add(extraId);
+              }
+              if (dismissedReviewIds.size === 0) return cutoffMs;
+              const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner: 'antgroup',
+                repo: 'vsag',
+                issue_number: prNumber,
+                per_page: 100,
+              });
+              const matchedDismissedIds = new Set();
+              for (const ev of timeline || []) {
+                if (ev?.event !== 'review_dismissed') continue;
+                const revId = Number(ev?.dismissed_review?.review_id);
+                if (!dismissedReviewIds.has(revId)) continue;
+                const ts = Date.parse(ev.created_at || '');
+                if (!Number.isFinite(ts)) {
+                  throw new Error('dismissed review timeline event timestamp unavailable');
+                }
+                matchedDismissedIds.add(revId);
+                if (ts > cutoffMs) cutoffMs = ts;
+              }
+              for (const headDismissedId of headDismissedIds) {
+                if (!matchedDismissedIds.has(headDismissedId)) {
+                  throw new Error('dismissed review timestamp unavailable in PR timeline');
+                }
+              }
+              return cutoffMs;
+            };
+
+            const findVerifiedOverride = async (
+              prNumber, headSha, repositoryId, reviews, requiredReviewers, minOverrideMs, extraDismissedReviewId = null
+            ) => {
+              const checks = await github.paginate(github.rest.checks.listForRef, {
+                owner: 'antgroup',
+                repo: 'vsag',
+                ref: headSha,
+                check_name: 'PR CI Emergency Override',
+                app_id: ACTIONS_APP_ID,
+                filter: 'all',
+                per_page: 100,
+              });
+              const prefix = `override/pr/${repositoryId}/${prNumber}/${headSha}/`;
+              const candidates = (checks || [])
+                .filter(c =>
+                  c?.name === 'PR CI Emergency Override' &&
+                  c?.app?.id === ACTIONS_APP_ID &&
+                  c?.head_sha === headSha &&
+                  c?.status === 'completed' &&
+                  c?.conclusion === 'neutral' &&
+                  typeof c?.external_id === 'string' &&
+                  c.external_id.startsWith(prefix) &&
+                  typeof c?.output?.text === 'string' &&
+                  c.output.text.length <= 4096
+                )
+                .sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+
+              if (candidates.length === 0) return null;
+              const latestRevocationMs = await computeLatestRevocationMs(
+                prNumber, headSha, reviews, requiredReviewers, minOverrideMs, extraDismissedReviewId
+              );
+
+              for (const check of candidates) {
+                let payload;
+                try {
+                  payload = JSON.parse(check.output.text);
+                } catch {
+                  continue;
+                }
+                if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+                    payload.schemaVersion !== 1 ||
+                    payload.repository !== 'antgroup/vsag' ||
+                    payload.repositoryId !== String(repositoryId) ||
+                    payload.pullRequest !== String(prNumber) ||
+                    payload.headSha !== headSha ||
+                    typeof payload.actor !== 'string' || !LOGIN_RE.test(payload.actor) ||
+                    !DECIMAL_RE.test(String(payload.actorId)) ||
+                    !DECIMAL_RE.test(String(payload.commentId)) ||
+                    !DECIMAL_RE.test(String(payload.workflowRunId)) ||
+                    typeof payload.reason !== 'string' ||
+                    payload.reason.trim().length < 1 || payload.reason.trim().length > 500 ||
+                    /[\x00-\x1f\x7f]/.test(payload.reason) ||
+                    check.external_id !== `${prefix}${payload.commentId}`) {
+                  continue;
+                }
+                const grantedMs = Date.parse(payload.grantedAt || '');
+                if (!Number.isFinite(grantedMs)) continue;
+                if (latestRevocationMs > 0 && latestRevocationMs >= grantedMs) continue;
+
+                const {data: run} = await github.rest.actions.getWorkflowRun({
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  run_id: Number(payload.workflowRunId),
+                });
+                if (run?.event !== 'issue_comment' ||
+                    run?.head_branch !== 'main' ||
+                    run?.head_repository?.full_name !== 'antgroup/vsag' ||
+                    run?.path !== '.github/workflows/pr-ci-emergency.yml' ||
+                    run?.status !== 'completed' ||
+                    run?.conclusion !== 'success' ||
+                    (run?.run_attempt !== undefined && run.run_attempt !== 1) ||
+                    run?.actor?.login?.toLowerCase() !== payload.actor.toLowerCase()) {
+                  continue;
+                }
+
+                const {data: comment} = await github.rest.issues.getComment({
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  comment_id: Number(payload.commentId),
+                });
+                const commentBody = typeof comment?.body === 'string' ? comment.body.trim() : '';
+                const cmdMatch = commentBody.match(OVERRIDE_CMD_RE);
+                if (!cmdMatch ||
+                    cmdMatch[1] !== headSha ||
+                    cmdMatch[2].trim() !== payload.reason.trim() ||
+                    (typeof comment?.created_at === 'string' && comment.created_at !== payload.grantedAt) ||
+                    typeof comment?.issue_url !== 'string' ||
+                    !comment.issue_url.endsWith(`/repos/antgroup/vsag/issues/${prNumber}`) ||
+                    String(comment?.user?.id) !== String(payload.actorId) ||
+                    comment?.user?.login?.toLowerCase() !== payload.actor.toLowerCase()) {
+                  continue;
+                }
+
+                return {
+                  actor: payload.actor,
+                  actorId: String(payload.actorId),
+                  reason: payload.reason.trim(),
+                  commentId: String(payload.commentId),
+                  workflowRunId: String(payload.workflowRunId),
+                  grantedAt: payload.grantedAt,
+                };
+              }
+              return null;
+            };
+
+            if (context.eventName === 'workflow_dispatch') {
+              await finish({
+                admitted: 'true',
+                core: 'true',
+                gate_check: 'PR CI Gate',
+                status: 'bypassed_manual',
+                reason: 'Manual PR CI dispatch bypasses dual-bot review admission.',
+              });
+              return;
+            }
+
+            if (context.eventName !== 'pull_request' && context.eventName !== 'pull_request_review') {
+              await finish({
+                status: 'unsupported_event',
+                reason: `Unsupported event ${context.eventName}.`,
+              });
+              return;
+            }
+
+            const eventPR = context.payload.pull_request;
+            const action = context.payload.action || '';
+            const baseRef = eventPR?.base?.ref || '';
+            const isCanonical = context.repo.owner === 'antgroup' && context.repo.repo === 'vsag';
+
+            if (!isCanonical || baseRef !== 'main') {
+              if (context.eventName === 'pull_request' && DEFAULT_PR_ACTIONS.has(action)) {
+                const coreSelected = baseRef === 'main' || isVersionBranch(baseRef);
+                await finish({
+                  admitted: 'true',
+                  core: coreSelected ? 'true' : 'false',
+                  head_sha: eventPR?.head?.sha || '',
+                  base_sha: eventPR?.base?.sha || '',
+                  gate_check: coreSelected ? 'PR CI Gate' : 'Docs Gate',
+                  status: isCanonical ? 'bypassed_non_main' : 'bypassed_non_canonical',
+                  reason: isCanonical
+                    ? `Target branch ${baseRef} retains legacy PR CI behavior.`
+                    : 'Non-canonical repository retains legacy PR CI behavior.',
+                });
+                return;
+              }
+              await finish({
+                status: 'irrelevant_review',
+                reason: `Ignoring ${context.eventName}.${action} outside canonical main-targeted PR policy.`,
+              });
+              return;
+            }
+
+            if (!eventPR || !Number.isSafeInteger(eventPR.number) || eventPR.number < 1 ||
+                !SHA_RE.test(eventPR.head?.sha || '') || !SHA_RE.test(eventPR.base?.sha || '')) {
+              await finish({
+                status: 'error',
+                reason: 'Malformed pull request event payload.',
+              });
+              core.setFailed('Malformed pull request event payload.');
+              return;
+            }
+
+            const CONCURRENCY_REVIEWER_IDS = new Set([276218163, 39795306]);
+            const eventReview = context.payload.review;
+            const eventReviewState = String(eventReview?.state || '').toUpperCase();
+            const previousHeadSha = (
+              context.eventName === 'pull_request' &&
+              action === 'synchronize' &&
+              SHA_RE.test(context.payload.before || '') &&
+              !/^0{40}$/.test(context.payload.before || '') &&
+              context.payload.before !== eventPR.head.sha
+            ) ? context.payload.before : '';
+            let isRevocationEvent = context.eventName === 'pull_request_review' &&
+              (action === 'dismissed' || (action === 'submitted' && eventReviewState === 'CHANGES_REQUESTED')) &&
+              CONCURRENCY_REVIEWER_IDS.has(eventReview?.user?.id);
+
+            let headVerifiedCurrent = false;
+            let stage = 'resolve main';
+            try {
+              const {data: main} = await github.rest.repos.getCommit({
+                owner: 'antgroup',
+                repo: 'vsag',
+                ref: 'main',
+              });
+              stage = 'read approval policy';
+              const {data: policyFile} = await github.rest.repos.getContent({
+                owner: 'antgroup',
+                repo: 'vsag',
+                path: '.github/ci-approval.json',
+                ref: main.sha,
+              });
+              if (policyFile.type !== 'file' || policyFile.encoding !== 'base64' ||
+                  !Number.isSafeInteger(policyFile.size) || policyFile.size < 0 || policyFile.size > 16384) {
+                throw new Error('invalid approval policy file');
+              }
+              stage = 'parse approval policy';
+              const policy = validateApprovalPolicy(Buffer.from(policyFile.content, 'base64').toString('utf8'));
+              const policyActive = policy.enabled && (policy.pilot_prs === null || policy.pilot_prs.includes(eventPR.number));
+              const requiredIds = new Set(policy.required_reviewers.map(r => r.id));
+
+              if (!policyActive) {
+                isRevocationEvent = false;
+                if (context.eventName === 'pull_request' && DEFAULT_PR_ACTIONS.has(action)) {
+                  const supersededShas = previousHeadSha ? [previousHeadSha] : [];
+                  const cancelJson = serializeShaList(supersededShas);
+                  await finish({
+                    admitted: 'true',
+                    core: 'true',
+                    head_sha: eventPR.head.sha,
+                    base_sha: eventPR.base.sha,
+                    gate_check: 'PR CI Gate',
+                    cancel_community_shas: cancelJson,
+                    cancel_team_shas: cancelJson,
+                    status: 'bypassed_policy_disabled',
+                    reason: `Dual-bot approval policy is not active for PR #${eventPR.number} (main at ${main.sha}).`,
+                  });
+                  return;
+                }
+                await finish({
+                  status: 'bypassed_policy_disabled',
+                  reason: `Dual-bot approval policy is not active for PR #${eventPR.number}; ignoring ${context.eventName}.${action}.`,
+                });
+                return;
+              }
+
+              isRevocationEvent = context.eventName === 'pull_request_review' &&
+                requiredIds.has(eventReview?.user?.id) &&
+                (action === 'dismissed' || (action === 'submitted' && eventReviewState === 'CHANGES_REQUESTED'));
+              const runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || '1');
+              const currentRunId = Number(process.env.GITHUB_RUN_ID || context.runId || '0');
+              if (context.eventName === 'pull_request_review') {
+                if (!eventReview || !requiredIds.has(eventReview.user?.id)) {
+                  await finish({
+                    status: 'irrelevant_review',
+                    reason: runAttempt > 1
+                      ? 'Isolated unrelated-review run (pr-ci-noop) cannot run full CI; rerun the PR pull_request PR CI run instead.'
+                      : 'Review author is not one of the designated approval bots.',
+                  });
+                  return;
+                }
+                if (action === 'submitted' && eventReviewState === 'COMMENTED') {
+                  await finish({
+                    status: 'irrelevant_review',
+                    reason: runAttempt > 1
+                      ? 'Isolated comment-only review run (pr-ci-noop) cannot run full CI; rerun the PR pull_request PR CI run instead.'
+                      : 'Ignoring comment-only review from designated bot.',
+                  });
+                  return;
+                }
+              }
+
+              const latestCompletedGate = async (headSha) => {
+                const priorGates = (await github.paginate(github.rest.checks.listForRef, {
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  ref: headSha,
+                  check_name: 'PR CI Gate',
+                  app_id: ACTIONS_APP_ID,
+                  filter: 'all',
+                  per_page: 100,
+                })).filter(c => c?.name === 'PR CI Gate' && c?.head_sha === headSha);
+                const completed = priorGates
+                  .filter(c => c.status === 'completed')
+                  .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+                return {all: priorGates, latestCompleted: completed[completed.length - 1] || null};
+              };
+
+              stage = 'read PR';
+              const {data: pr} = await github.rest.pulls.get({
+                owner: 'antgroup',
+                repo: 'vsag',
+                pull_number: eventPR.number,
+              });
+              if (pr.state !== 'open') {
+                await finish({
+                  status: 'closed',
+                  reason: `PR #${eventPR.number} is ${pr.state}; refusing admission.`,
+                });
+                return;
+              }
+              if (pr.base?.repo?.full_name !== 'antgroup/vsag' || pr.base?.ref !== 'main') {
+                await finish({
+                  status: 'retargeted',
+                  reason: `PR #${eventPR.number} no longer targets antgroup/vsag:main.`,
+                });
+                return;
+              }
+              if (pr.head?.sha !== eventPR.head.sha) {
+                await finish({
+                  status: 'stale_event',
+                  reason: `Event head SHA ${eventPR.head.sha} is superseded by current head ${pr.head?.sha}.`,
+                });
+                return;
+              }
+              headVerifiedCurrent = true;
+              stage = 'find superseded active runs';
+              const supersededShas = await findSupersededActiveHeadShas(pr, previousHeadSha);
+              if (!pr.draft && context.eventName === 'pull_request' && action === 'converted_to_draft') {
+                await finish({
+                  status: 'stale_event',
+                  reason: `PR #${eventPR.number} is no longer a draft; ignoring obsolete converted_to_draft event.`,
+                });
+                return;
+              }
+              if (pr.draft) {
+                if (isRevocationEvent) {
+                  stage = 'list PR reviews during draft revocation';
+                  const draftReviews = await github.paginate(github.rest.pulls.listReviews, {
+                    owner: 'antgroup',
+                    repo: 'vsag',
+                    pull_number: pr.number,
+                    per_page: 100,
+                  });
+                  const draftEval = evaluateReviewers(draftReviews, policy.required_reviewers, pr.head.sha);
+                  if (!draftEval.allApproved) {
+                    stage = 'check prior gate during draft revocation';
+                    const {latestCompleted} = await latestCompletedGate(pr.head.sha);
+                    if (latestCompleted?.conclusion === 'success') {
+                      const cancelJson = serializeShaList([pr.head.sha]);
+                      await finish({
+                        policy_enforced: 'true',
+                        head_sha: pr.head.sha,
+                        base_sha: eventPR.base.sha,
+                        gate_check: 'PR CI Gate',
+                        revoke_gate: 'true',
+                        cancel_community_shas: cancelJson,
+                        cancel_team_shas: cancelJson,
+                        status: 'revoked',
+                        reason: `Designated bot approval revoked for draft PR head ${pr.head.sha}; failing PR CI Gate to prevent unapproved merge.`,
+                      }, [
+                        `Required bot approval was revoked while PR #${pr.number} (\`${pr.head.sha}\`) was a draft after \`PR CI Gate\` had passed.`,
+                      ]);
+                      return;
+                    }
+                  }
+                }
+                const draftCancelShas = [
+                  ...supersededShas,
+                  ...(((context.eventName === 'pull_request' && action === 'converted_to_draft') || isRevocationEvent)
+                    ? [pr.head.sha]
+                    : []),
+                ];
+                const draftCancelJson = serializeShaList(draftCancelShas);
+                await finish({
+                  head_sha: pr.head.sha,
+                  base_sha: eventPR.base.sha,
+                  cancel_community_shas: draftCancelJson,
+                  cancel_team_shas: draftCancelJson,
+                  status: 'draft',
+                  reason: `PR #${pr.number} is a draft; CI waits until marked ready for review with dual bot approval.`,
+                }, [
+                  `PR #${pr.number} (\`${pr.head.sha}\`) is currently a **draft**.`,
+                  'Full PR CI will wait until the PR is marked ready for review and approved by both designated bots.',
+                ]);
+                return;
+              }
+
+              stage = 'list PR reviews';
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner: 'antgroup',
+                repo: 'vsag',
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const evalResult = evaluateReviewers(reviews, policy.required_reviewers, pr.head.sha);
+
+              let override = null;
+              const extraDismissedId = (isRevocationEvent && action === 'dismissed') ? eventReview?.id : null;
+              if (!evalResult.allApproved) {
+                stage = 'verify emergency override';
+                let minOverrideMs = evalResult.latestBlockingMs;
+                if (isRevocationEvent && action === 'submitted' && eventReviewState === 'CHANGES_REQUESTED') {
+                  const eventReviewMs = Date.parse(eventReview?.submitted_at || '') || 0;
+                  if (eventReviewMs > minOverrideMs) minOverrideMs = eventReviewMs;
+                }
+                const repositoryId = context.payload.repository?.id;
+                if (Number.isSafeInteger(repositoryId) && repositoryId > 0) {
+                  override = await findVerifiedOverride(
+                    pr.number, pr.head.sha, repositoryId, reviews, policy.required_reviewers, minOverrideMs, extraDismissedId
+                  );
+                }
+              }
+
+              const reviewerLines = evalResult.reviewers.map(r =>
+                `- **@${r.login}** (ID \`${r.id}\`): \`${r.state}\`${r.commitId ? ` on \`${r.commitId.slice(0, 12)}\`` : ''}`
+              );
+
+              if (!evalResult.allApproved && !override) {
+                stage = 'check prior gate for missing approvals';
+                const {latestCompleted} = await latestCompletedGate(pr.head.sha);
+                if (latestCompleted?.conclusion === 'success') {
+                  const revokeCancelJson = serializeShaList([...supersededShas, pr.head.sha]);
+                  await finish({
+                    policy_enforced: 'true',
+                    head_sha: pr.head.sha,
+                    base_sha: eventPR.base.sha,
+                    gate_check: 'PR CI Gate',
+                    revoke_gate: 'true',
+                    cancel_community_shas: revokeCancelJson,
+                    cancel_team_shas: revokeCancelJson,
+                    status: 'revoked',
+                    reason: `Required bot approvals no longer hold for ${pr.head.sha}; failing PR CI Gate to prevent unapproved merge.`,
+                  }, [
+                    `Required bot approval no longer holds for \`${pr.head.sha}\` after \`PR CI Gate\` had passed.`,
+                    '',
+                    ...reviewerLines,
+                  ]);
+                  return;
+                }
+                const waitingCancelJson = serializeShaList([
+                  ...supersededShas,
+                  ...(isRevocationEvent ? [pr.head.sha] : []),
+                ]);
+                await finish({
+                  policy_enforced: 'true',
+                  head_sha: pr.head.sha,
+                  base_sha: eventPR.base.sha,
+                  cancel_community_shas: waitingCancelJson,
+                  cancel_team_shas: waitingCancelJson,
+                  status: isRevocationEvent ? 'revoked' : 'waiting_approval',
+                  reason: `Waiting for approvals from all designated bots on ${pr.head.sha}.`,
+                }, [
+                  `Full PR CI for \`${pr.head.sha}\` is waiting for approval from both designated bots:`,
+                  '',
+                  ...reviewerLines,
+                  '',
+                  'Repository administrators can grant a pinned emergency override by commenting on this PR:',
+                  '```text',
+                  `/ci emergency-run ${pr.head.sha} <reason>`,
+                  '```',
+                ]);
+                return;
+              }
+
+              const ADMITTED_JOB_NAMES = new Set([
+                'Select checks',
+                'Select CI route',
+                'CI Routing Tests',
+                'Docs Gate',
+              ]);
+              const isAdmittedRunJobs = (runJobs) => (runJobs || []).some(j =>
+                (ADMITTED_JOB_NAMES.has(j?.name) ||
+                  (typeof j?.name === 'string' &&
+                    (j.name.startsWith('Community / ') || j.name.startsWith('Team / ')))) &&
+                !(j?.status === 'completed' && j?.conclusion === 'skipped')
+              );
+              const hasInvalidatedJob = (runJobs) => (runJobs || []).some(j =>
+                j?.status === 'completed' &&
+                (j?.conclusion === 'cancelled' || j?.conclusion === 'failure')
+              );
+              const attemptStartMs = (runObj, runJobs) => {
+                const admitJob = (runJobs || []).find(j => j?.name === 'Check PR CI admission');
+                for (const raw of [
+                  admitJob?.completed_at,
+                  admitJob?.started_at,
+                  runObj?.run_started_at,
+                  runObj?.created_at,
+                ]) {
+                  const ts = Date.parse(raw || '');
+                  if (Number.isFinite(ts)) return ts;
+                }
+                return NaN;
+              };
+              const isRunPredatingRevocation = (runObj, runJobs, cutoffMs) => {
+                if (!(cutoffMs > 0)) return false;
+                const ts = attemptStartMs(runObj, runJobs);
+                return !Number.isFinite(ts) || ts <= cutoffMs;
+              };
+              const isRevocationTransitionRunJobs = (runJobs) => {
+                const jobs = runJobs || [];
+                if (isAdmittedRunJobs(jobs)) return false;
+                const selectSkipped = jobs.some(j =>
+                  j?.name === 'Select checks' && j?.status === 'completed' && j?.conclusion === 'skipped'
+                );
+                const admitCompleted = jobs.some(j =>
+                  j?.name === 'Check PR CI admission' && j?.status === 'completed'
+                );
+                const hasPendingRevocationWork = jobs.some(j =>
+                  (j?.name === 'PR CI Gate' ||
+                    j?.name === 'Cancel superseded Community CI' ||
+                    j?.name === 'Cancel superseded Team CI' ||
+                    (typeof j?.name === 'string' &&
+                      (j.name.startsWith('Cancel superseded Community CI (') ||
+                        j.name.startsWith('Cancel superseded Team CI (')))) &&
+                  j?.status !== 'completed'
+                );
+                const hasAdmissionGate = jobs.some(j => j?.name === 'PR CI Admission');
+                const hasCompletedGate = jobs.some(j => j?.name === 'PR CI Gate' && j?.status === 'completed');
+                return (selectSkipped || admitCompleted) &&
+                  (hasPendingRevocationWork || (admitCompleted && !hasAdmissionGate && !hasCompletedGate));
+              };
+              const isRevocationGateRunJobs = (runJobs) => {
+                const jobs = runJobs || [];
+                return !isAdmittedRunJobs(jobs) &&
+                  jobs.some(j => j?.name === 'Select checks' && j?.status === 'completed' && j?.conclusion === 'skipped') &&
+                  jobs.some(j => j?.name === 'PR CI Gate');
+              };
+
+              let currentPr = pr;
+              let currentReviews = reviews;
+              let currentEval = evalResult;
+              let currentOverride = override;
+              let currentReviewerLines = reviewerLines;
+
+              let hasInvalidatedActiveAdmitted = false;
+              if (runAttempt <= 1) {
+                stage = 'wait for in-progress revocation transition';
+                const waitPollMs = Math.max(0, Number(process.env.ADMIT_REVOCATION_WAIT_MS ?? '5000'));
+                const maxRevocationPolls = Math.max(1, Number(process.env.ADMIT_REVOCATION_MAX_POLLS ?? '18'));
+                let waitedForRevocation = false;
+                for (let poll = 0; poll <= maxRevocationPolls; poll++) {
+                  const liveRuns = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                    owner: 'antgroup',
+                    repo: 'vsag',
+                    workflow_id: 'pr-ci.yml',
+                    head_sha: currentPr.head.sha,
+                    per_page: 100,
+                  });
+                  const activeCandidates = (liveRuns || []).filter(r =>
+                    r?.id !== currentRunId &&
+                    r?.head_sha === currentPr.head.sha &&
+                    (r?.status === 'in_progress' || r?.status === 'queued')
+                  );
+                  let hasActiveRevocation = false;
+                  for (const otherRun of activeCandidates) {
+                    const runJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                      owner: 'antgroup',
+                      repo: 'vsag',
+                      run_id: otherRun.id,
+                      per_page: 100,
+                    });
+                    if (isRevocationTransitionRunJobs(runJobs)) {
+                      hasActiveRevocation = true;
+                      break;
+                    }
+                  }
+                  if (!hasActiveRevocation) break;
+                  if (poll === maxRevocationPolls) {
+                    throw new Error('revocation transition did not complete before re-approval timeout');
+                  }
+                  waitedForRevocation = true;
+                  if (waitPollMs > 0) {
+                    await new Promise(resolve => setTimeout(resolve, waitPollMs));
+                  }
+                }
+
+                if (waitedForRevocation) {
+                  stage = 're-read PR after revocation transition';
+                  const {data: freshPr} = await github.rest.pulls.get({
+                    owner: 'antgroup',
+                    repo: 'vsag',
+                    pull_number: eventPR.number,
+                  });
+                  if (freshPr.state !== 'open' || freshPr.draft ||
+                      freshPr.base?.repo?.full_name !== 'antgroup/vsag' ||
+                      freshPr.base?.ref !== 'main' ||
+                      freshPr.head?.sha !== eventPR.head.sha) {
+                    await finish({
+                      status: freshPr.draft ? 'draft' : 'stale_event',
+                      reason: `PR #${eventPR.number} state or head SHA changed while waiting for revocation transition to finish.`,
+                    });
+                    return;
+                  }
+                  currentPr = freshPr;
+                  stage = 're-read reviews after revocation transition';
+                  currentReviews = await github.paginate(github.rest.pulls.listReviews, {
+                    owner: 'antgroup',
+                    repo: 'vsag',
+                    pull_number: currentPr.number,
+                    per_page: 100,
+                  });
+                  currentEval = evaluateReviewers(currentReviews, policy.required_reviewers, currentPr.head.sha);
+                  currentReviewerLines = currentEval.reviewers.map(r =>
+                    `- **@${r.login}** (ID \`${r.id}\`): \`${r.state}\`${r.commitId ? ` on \`${r.commitId.slice(0, 12)}\`` : ''}`
+                  );
+                  currentOverride = null;
+                  if (!currentEval.allApproved) {
+                    const repositoryId = context.payload.repository?.id;
+                    if (Number.isSafeInteger(repositoryId) && repositoryId > 0) {
+                      currentOverride = await findVerifiedOverride(
+                        currentPr.number, currentPr.head.sha, repositoryId,
+                        currentReviews, policy.required_reviewers, currentEval.latestBlockingMs
+                      );
+                    }
+                  }
+                  if (!currentEval.allApproved && !currentOverride) {
+                    await finish({
+                      policy_enforced: 'true',
+                      head_sha: currentPr.head.sha,
+                      base_sha: eventPR.base.sha,
+                      status: 'waiting_approval',
+                      reason: `Required bot approvals no longer hold for ${currentPr.head.sha} after revocation transition completed.`,
+                    }, [
+                      `Full PR CI for \`${currentPr.head.sha}\` is waiting for approval from both designated bots:`,
+                      '',
+                      ...currentReviewerLines,
+                    ]);
+                    return;
+                  }
+                }
+
+                stage = 'deduplicate admitted runs';
+                const latestRevocationMs = await computeLatestRevocationMs(
+                  currentPr.number, currentPr.head.sha, currentReviews,
+                  policy.required_reviewers, currentEval.latestBlockingMs
+                );
+                const {all: gateChecks, latestCompleted: latestGate} = await latestCompletedGate(currentPr.head.sha);
+
+                const headRuns = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  workflow_id: 'pr-ci.yml',
+                  head_sha: currentPr.head.sha,
+                  per_page: 100,
+                });
+                const runsById = new Map(
+                  (headRuns || []).map(r => [Number(r.id), r])
+                );
+
+                const activeGates = gateChecks.filter(c => c.status !== 'completed');
+                if (activeGates.length > 0) {
+                  let hasActiveAdmittedGate = false;
+                  for (const activeGate of activeGates) {
+                    const runMatch = typeof activeGate.details_url === 'string'
+                      ? activeGate.details_url.match(/\/actions\/runs\/(\d+)\//)
+                      : null;
+                    if (!runMatch) {
+                      hasActiveAdmittedGate = true;
+                      break;
+                    }
+                    const gateRunId = Number(runMatch[1]);
+                    const gateRun = runsById.get(gateRunId) || (await github.rest.actions.getWorkflowRun({
+                      owner: 'antgroup',
+                      repo: 'vsag',
+                      run_id: gateRunId,
+                    })).data;
+                    const gateRunJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                      owner: 'antgroup',
+                      repo: 'vsag',
+                      run_id: gateRunId,
+                      per_page: 100,
+                    });
+                    if (isRevocationGateRunJobs(gateRunJobs)) continue;
+                    if (hasInvalidatedJob(gateRunJobs) || isRunPredatingRevocation(gateRun, gateRunJobs, latestRevocationMs)) {
+                      hasInvalidatedActiveAdmitted = true;
+                      continue;
+                    }
+                    hasActiveAdmittedGate = true;
+                    break;
+                  }
+                  if (hasActiveAdmittedGate) {
+                    await finish({
+                      policy_enforced: 'true',
+                      head_sha: currentPr.head.sha,
+                      base_sha: eventPR.base.sha,
+                      status: 'duplicate_run',
+                      reason: `PR CI Gate is already active for ${currentPr.head.sha}; skipping duplicate run.`,
+                    });
+                    return;
+                  }
+                }
+
+                if (latestGate?.conclusion === 'success') {
+                  const gateSuccessMs = Date.parse(latestGate.completed_at || latestGate.started_at || '');
+                  const invalidatedByRevocation = latestRevocationMs > 0 &&
+                    (!Number.isFinite(gateSuccessMs) || gateSuccessMs <= latestRevocationMs);
+                  if (!invalidatedByRevocation) {
+                    await finish({
+                      policy_enforced: 'true',
+                      head_sha: currentPr.head.sha,
+                      base_sha: eventPR.base.sha,
+                      status: 'duplicate_run',
+                      reason: `PR CI Gate already succeeded for ${currentPr.head.sha}; skipping duplicate run.`,
+                    });
+                    return;
+                  }
+                }
+                if (latestGate?.conclusion === 'failure' && context.eventName === 'pull_request_review') {
+                  const reviewMs = Date.parse(eventReview?.submitted_at || '');
+                  const gateMs = Date.parse(latestGate.started_at || latestGate.completed_at || '');
+                  let isRevocationFailureGate = false;
+                  const runMatch = typeof latestGate.details_url === 'string'
+                    ? latestGate.details_url.match(/\/actions\/runs\/(\d+)\//)
+                    : null;
+                  if (runMatch) {
+                    const gateRunJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                      owner: 'antgroup',
+                      repo: 'vsag',
+                      run_id: Number(runMatch[1]),
+                      per_page: 100,
+                    });
+                    isRevocationFailureGate = isRevocationGateRunJobs(gateRunJobs);
+                  }
+                  const postRevocationReapproval = isRevocationFailureGate &&
+                    Number.isFinite(reviewMs) && reviewMs > latestRevocationMs;
+                  if (!postRevocationReapproval &&
+                      (!Number.isFinite(reviewMs) || (Number.isFinite(gateMs) && reviewMs <= gateMs))) {
+                    await finish({
+                      policy_enforced: 'true',
+                      head_sha: currentPr.head.sha,
+                      base_sha: eventPR.base.sha,
+                      status: 'duplicate_run',
+                      reason: `Review predates an existing failed PR CI Gate for ${currentPr.head.sha}; select Re-run all jobs to retry.`,
+                    });
+                    return;
+                  }
+                }
+
+                const candidateRuns = (headRuns || []).filter(r =>
+                  r?.id !== currentRunId &&
+                  r?.head_sha === currentPr.head.sha &&
+                  r?.status === 'in_progress'
+                );
+                let hasOtherAdmittedActive = false;
+                for (const otherRun of candidateRuns) {
+                  stage = 'inspect active run jobs for deduplication';
+                  const runJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                    owner: 'antgroup',
+                    repo: 'vsag',
+                    run_id: otherRun.id,
+                    per_page: 100,
+                  });
+                  if (!isAdmittedRunJobs(runJobs)) continue;
+                  if (hasInvalidatedJob(runJobs) || isRunPredatingRevocation(otherRun, runJobs, latestRevocationMs)) {
+                    hasInvalidatedActiveAdmitted = true;
+                    continue;
+                  }
+                  hasOtherAdmittedActive = true;
+                  break;
+                }
+                if (hasOtherAdmittedActive) {
+                  await finish({
+                    policy_enforced: 'true',
+                    head_sha: currentPr.head.sha,
+                    base_sha: eventPR.base.sha,
+                    status: 'duplicate_run',
+                    reason: `Another admitted PR CI workflow run is already in progress for ${currentPr.head.sha}; skipping duplicate run.`,
+                  });
+                  return;
+                }
+              }
+
+              const cancelCommunityJson = serializeShaList(
+                supersededShas.filter(s => s !== currentPr.head.sha)
+              );
+              const cancelTeamJson = serializeShaList([
+                ...supersededShas,
+                ...((runAttempt > 1 || hasInvalidatedActiveAdmitted) ? [currentPr.head.sha] : []),
+              ]);
+              if (currentOverride) {
+                await finish({
+                  admitted: 'true',
+                  core: 'true',
+                  policy_enforced: 'true',
+                  head_sha: currentPr.head.sha,
+                  base_sha: eventPR.base.sha,
+                  override: 'true',
+                  override_actor: currentOverride.actor,
+                  override_reason: currentOverride.reason,
+                  override_comment_id: currentOverride.commentId,
+                  override_run_id: currentOverride.workflowRunId,
+                  gate_check: 'PR CI Gate',
+                  cancel_community_shas: cancelCommunityJson,
+                  cancel_team_shas: cancelTeamJson,
+                  status: 'admitted_override',
+                  reason: `Admitted ${currentPr.head.sha} via administrator emergency override by @${currentOverride.actor}.`,
+                }, [
+                  `Admitted \`${currentPr.head.sha}\` via **administrator emergency override**.`,
+                  '',
+                  `- **Administrator:** @${currentOverride.actor} (ID \`${currentOverride.actorId}\`)`,
+                  `- **Reason:** ${currentOverride.reason}`,
+                  `- **Comment ID:** \`${currentOverride.commentId}\``,
+                  `- **Override Run ID:** \`${currentOverride.workflowRunId}\``,
+                  `- **Recorded At:** ${currentOverride.grantedAt}`,
+                  '',
+                  'Dual-bot review wait bypassed; full CI checks, fork approvals, Team digest controls, and `PR CI Gate` remain required.',
+                ]);
+                return;
+              }
+
+              await finish({
+                admitted: 'true',
+                core: 'true',
+                policy_enforced: 'true',
+                head_sha: currentPr.head.sha,
+                base_sha: eventPR.base.sha,
+                gate_check: 'PR CI Gate',
+                cancel_community_shas: cancelCommunityJson,
+                cancel_team_shas: cancelTeamJson,
+                status: 'admitted',
+                reason: `Admitted ${currentPr.head.sha}: both designated bots approved the current head SHA.`,
+              }, [
+                `Admitted \`${currentPr.head.sha}\` with qualifying approvals from all designated bots:`,
+                '',
+                ...currentReviewerLines,
+              ]);
+            } catch (error) {
+              const kind = error instanceof SyntaxError ? 'invalid JSON' : 'request or policy error';
+              const status = Number.isInteger(error?.status) ? ` (HTTP ${error.status})` : '';
+              const message = `PR CI admission failed closed at ${stage}: ${kind}${status}. Select Re-run all jobs to recover.`;
+              const errorCancelJson = (isRevocationEvent && headVerifiedCurrent)
+                ? serializeShaList([eventPR.head.sha])
+                : '[]';
+              await finish({
+                policy_enforced: 'true',
+                head_sha: eventPR.head.sha,
+                base_sha: eventPR.base.sha,
+                gate_check: isRevocationEvent ? 'PR CI Gate' : 'PR CI Admission',
+                revoke_gate: isRevocationEvent ? 'true' : 'false',
+                cancel_community_shas: errorCancelJson,
+                cancel_team_shas: errorCancelJson,
+                status: 'error',
+                reason: message,
+              }, [
+                `**Admission error:** ${message}`,
+                isRevocationEvent
+                  ? 'Revocation verification failed; failing `PR CI Gate` to prevent merging an unapproved revision.'
+                  : 'No builds or tests were started, and `PR CI Gate` was not granted.',
+              ]);
+              core.setFailed(message);
+            }
+            // END ADMISSION POLICY
+
   route:
-    if: (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) && (github.base_ref == 'main' || (startsWith(github.base_ref, '0.') && !contains(github.base_ref, '/')))))
+    needs: admit
+    if: needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' && needs.admit.outputs.core == 'true'
     name: Select CI route
     runs-on: ubuntu-24.04
     outputs:
       team: ${{ steps.route.outputs.team }}
       image: ${{ steps.route.outputs.image }}
+      slot_app_id: ${{ steps.route.outputs.slot_app_id }}
     steps:
       # No PR checkout or PR-provided executable code in this routing job.
-      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         id: route
         with:
           script: |
             // BEGIN ROUTE POLICY
             core.setOutput('team', 'false');
             core.setOutput('image', '');
+            core.setOutput('slot_app_id', '');
             const fallback = reason => core.info(`Community CI: ${reason}`);
             if (context.repo.owner !== 'antgroup' || context.repo.repo !== 'vsag') {
               return fallback('not the canonical repository');
             }
-            if (context.eventName !== 'pull_request') {
+            if (context.eventName !== 'pull_request' && context.eventName !== 'pull_request_review') {
               return fallback('this is not a PR');
             }
             let stage = 'read PR';
@@ -67,7 +1224,7 @@ jobs:
               const config = JSON.parse(Buffer.from(configFile.content, 'base64').toString('utf8'));
               if (!config || Array.isArray(config) || typeof config !== 'object' ||
                   typeof config.team_enabled !== 'boolean' || typeof config.team_image !== 'string' ||
-                  Object.keys(config).some(key => !['team_enabled', 'team_image'].includes(key))) {
+                  Object.keys(config).some(key => !['team_enabled', 'team_image', 'team_slots'].includes(key))) {
                 return fallback('invalid routing config schema');
               }
               if (!config.team_enabled) {
@@ -76,6 +1233,21 @@ jobs:
               const image = config.team_image;
               if (!/^ghcr\.io\/antgroup\/vsag@sha256:[a-f0-9]{64}$/.test(image)) {
                 return fallback('a digest-pinned team image is required');
+              }
+              let slotAppId = '';
+              if (Object.hasOwn(config, 'team_slots')) {
+                const slots = config.team_slots;
+                if (!slots || typeof slots !== 'object' || Array.isArray(slots) ||
+                    Object.keys(slots).sort().join(',') !== 'app_id,pilot_prs' ||
+                    !Number.isSafeInteger(slots.app_id) || slots.app_id <= 0 ||
+                    !(slots.pilot_prs === null ||
+                      (Array.isArray(slots.pilot_prs) && slots.pilot_prs.every(
+                        prNumber => Number.isSafeInteger(prNumber) && prNumber > 0)))) {
+                  return fallback('invalid Team slot pilot policy');
+                }
+                if (pr.base.ref === 'main' && (slots.pilot_prs === null || slots.pilot_prs.includes(eventPR.number))) {
+                  slotAppId = String(slots.app_id);
+                }
               }
               stage = 'read allowlist';
               const {data: file} = await github.rest.repos.getContent({
@@ -97,6 +1269,7 @@ jobs:
               }
               core.info(`Team Linux CI: policy from main at ${main.sha}`);
               core.setOutput('image', image);
+              core.setOutput('slot_app_id', slotAppId);
               core.setOutput('team', 'true');
             } catch (error) {
               // Avoid logging arbitrary API bodies, policy contents or credential-bearing URLs.
@@ -107,46 +1280,150 @@ jobs:
             // END ROUTE POLICY
 
   routing-tests:
-    if: (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) && (github.base_ref == 'main' || (startsWith(github.base_ref, '0.') && !contains(github.base_ref, '/')))))
+    needs: admit
+    if: needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' && needs.admit.outputs.core == 'true'
     name: CI Routing Tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: node --test tests/scripts/ci_runner_route.test.cjs
+      - name: Test SIMD check selection
+        run: |
+          python3 -m venv "$RUNNER_TEMP/check-selection-tests"
+          "$RUNNER_TEMP/check-selection-tests/bin/pip" install --disable-pip-version-check -r scripts/ci/check-selection-requirements.txt
+          "$RUNNER_TEMP/check-selection-tests/bin/python" -m unittest tests.scripts.test_simd_check_selection
+      - name: Test routing and cache retention
+        run: >-
+          node --test
+          tests/scripts/ci_runner_route.test.cjs
+          tests/scripts/ci_team_slot.test.cjs
+          tests/scripts/ci_pr_approval.test.cjs
+          tests/scripts/ci_emergency_override.test.cjs
+          tests/scripts/hosted_cache_policy.test.cjs
+      - name: Python packaging helper regressions (no native build)
+        run: >-
+          python3 -m unittest
+          tests/scripts/test_release_gates.py
+          tests/scripts/test_local_build_wheel.py
+          tests/scripts/test_macos_wheel_audit.py
+          tests/scripts/test_macos_openmp.py
+          tests/scripts/test_python_license.py
+          tests/scripts/test_python_ci.py
+          tests/scripts/test_workflow_entries.py
+          tests/scripts/test_checks_policy.py
+          tests/scripts/test_release_wheels.py
+          tests/scripts/test_daily_plan.py
+          tests/scripts/test_daily_extra.py
+          tests/scripts/test_daily_workflow.py
+          tests/scripts/test_nightly_coverage_badge.py
+          tests/scripts/test_release_c_archive.py
+          tests/scripts/test_team_test_shards.py
+
+  cancel-community:
+    name: Cancel superseded Community CI
+    needs: admit
+    if: >-
+      always() &&
+      needs.admit.outputs.cancel_community_shas != '' &&
+      needs.admit.outputs.cancel_community_shas != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target_sha: ${{ fromJSON(needs.admit.outputs.cancel_community_shas || '["none"]') }}
+    concurrency:
+      group: ${{ format('pr-ci-exec-community-{0}-{1}', github.event.pull_request.number || github.ref, matrix.target_sha) }}
+      cancel-in-progress: true
+    steps:
+      - name: Cancel superseded Community CI
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TARGET_SHA: ${{ matrix.target_sha }}
+        run: |
+          printf 'Cancelled superseded Community CI for PR #%s at %s.\n' "$PR_NUMBER" "$TARGET_SHA"
+
+  cancel-team:
+    name: Cancel superseded Team CI
+    needs: [admit, route]
+    if: >-
+      always() &&
+      needs.admit.outputs.cancel_team_shas != '' &&
+      needs.admit.outputs.cancel_team_shas != '[]' &&
+      (needs.admit.outputs.admitted != 'true' ||
+       (needs.route.result == 'success' && needs.route.outputs.team == 'true' && needs.route.outputs.slot_app_id != ''))
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target_sha: ${{ fromJSON(needs.admit.outputs.cancel_team_shas || '["none"]') }}
+    concurrency:
+      group: ${{ format('vsag-team-pr-{0}-{1}', github.event.pull_request.number || github.ref, matrix.target_sha) }}
+      cancel-in-progress: true
+    steps:
+      - name: Cancel superseded Team CI
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TARGET_SHA: ${{ matrix.target_sha }}
+        run: |
+          printf 'Cancelled superseded Team CI for PR #%s at %s.\n' "$PR_NUMBER" "$TARGET_SHA"
 
   community:
-    if: always() && needs.select-checks.result == 'success' && (needs.route.result == 'success' || needs.route.result == 'skipped')
+    # A superseding push or live revocation cancels the exact target head SHA, including wheel builds.
+    if: ${{ !cancelled() && needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' && needs.select-checks.result == 'success' && (needs.route.result == 'success' || needs.route.result == 'skipped') }}
     name: Community
-    needs: [route, select-checks]
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    needs: [admit, route, select-checks]
+    concurrency:
+      group: ${{ format('pr-ci-exec-community-{0}-{1}', github.event.pull_request.number || github.ref, needs.admit.outputs.head_sha || github.sha) }}
+      cancel-in-progress: true
     uses: ./.github/workflows/pr-ci-community.yml
     with:
-      core: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) && (github.base_ref == 'main' || (startsWith(github.base_ref, '0.') && !contains(github.base_ref, '/'))))) }}
+      core: ${{ needs.admit.outputs.core == 'true' }}
       run-docs: ${{ needs.select-checks.outputs.docs == 'true' }}
       run-simd: ${{ needs.select-checks.outputs.simd == 'true' }}
       run-lite: ${{ needs.select-checks.outputs.lite == 'true' }}
-      team-linux: ${{ needs.route.outputs.team == 'true' }}
+      team-linux: ${{ needs.route.outputs.team == 'true' && (needs.admit.outputs.policy_enforced != 'true' || needs.route.outputs.slot_app_id != '') }}
+      approval-enforced: ${{ needs.admit.outputs.policy_enforced == 'true' }}
+      admitted-head-sha: ${{ needs.admit.outputs.head_sha }}
 
   team:
     name: Team
     permissions:
+      checks: read
       contents: read
       pull-requests: read
+      issues: read
       actions: read
-    needs: route
-    if: (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) && (github.base_ref == 'main' || (startsWith(github.base_ref, '0.') && !contains(github.base_ref, '/'))))) && needs.route.outputs.team == 'true'
+    needs: [admit, route, cancel-team]
+    # Approval-enforced PRs require slotted Team dispatch (slot_app_id != '') so
+    # per-head cancel-team targets the exact execution group without touching the
+    # shared legacy vsag-team-vm lock; otherwise Linux checks fall back to Community.
+    if: ${{ !cancelled() && needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' && needs.admit.outputs.core == 'true' && needs.route.result == 'success' && needs.route.outputs.team == 'true' && (needs.admit.outputs.policy_enforced != 'true' || needs.route.outputs.slot_app_id != '') && (needs.cancel-team.result == 'success' || needs.cancel-team.result == 'skipped' || (needs.cancel-team.result == 'cancelled' && !contains(needs.admit.outputs.cancel_team_shas, needs.admit.outputs.head_sha))) }}
     concurrency:
-      group: vsag-team-vm
+      group: ${{ needs.route.outputs.slot_app_id != '' && format('vsag-team-pr-{0}-{1}', github.event.pull_request.number || github.ref, needs.admit.outputs.head_sha || github.sha) || 'vsag-team-vm' }}
       queue: max
       cancel-in-progress: false
     uses: ./.github/workflows/pr-ci-team.yml
     with:
       image: ${{ needs.route.outputs.image }}
+      slot-app-id: ${{ needs.route.outputs.slot_app_id }}
+      approval-enforced: ${{ needs.admit.outputs.policy_enforced == 'true' }}
+      admitted-head-sha: ${{ needs.admit.outputs.head_sha }}
 
   select-checks:
+    needs: admit
+    if: needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true'
     name: Select checks
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ format('pr-ci-exec-community-{0}-{1}', github.event.pull_request.number || github.ref, needs.admit.outputs.head_sha || github.sha) }}
+      cancel-in-progress: true
     outputs:
       format: ${{ steps.select.outputs.format }}
       docs: ${{ steps.select.outputs.docs }}
@@ -154,33 +1431,245 @@ jobs:
       simd: ${{ steps.select.outputs.simd }}
       lite: ${{ steps.select.outputs.lite }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Select original event and path scopes
         id: select
-        run: python3 scripts/ci/checks_policy.py
+        run: bash scripts/ci/select_checks.sh
+      - name: Recheck live approval before Community CI
+        if: success() && needs.admit.outputs.policy_enforced == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          FROZEN_HEAD_SHA: ${{ needs.admit.outputs.head_sha }}
+        with:
+          script: |
+            // BEGIN PRE-COMMUNITY APPROVAL RECHECK
+            const SHA_RE = /^[a-f0-9]{40}$/;
+            const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
+            const DECIMAL_RE = /^[1-9][0-9]{0,19}$/;
+            const ACTIONS_APP_ID = 15368;
+            const OVERRIDE_CMD_RE = /^\/ci[ \t]+emergency-run[ \t]+([0-9a-f]{40})[ \t]+([^\r\n]+)$/;
+            // BEGIN APPROVAL POLICY VALIDATOR
+            const validateApprovalPolicy = (raw) => {
+              const policy = JSON.parse(raw);
+              if (!policy || Array.isArray(policy) || typeof policy !== 'object') {
+                throw new Error('approval policy must be a JSON object');
+              }
+              const keys = Object.keys(policy).sort().join(',');
+              if (keys !== 'enabled,pilot_prs,required_reviewers') {
+                throw new Error('approval policy schema mismatch');
+              }
+              if (typeof policy.enabled !== 'boolean') {
+                throw new Error('approval policy enabled must be a boolean');
+              }
+              if (policy.pilot_prs !== null) {
+                if (!Array.isArray(policy.pilot_prs) || policy.pilot_prs.length > 1000 ||
+                    !policy.pilot_prs.every(n => Number.isSafeInteger(n) && n > 0)) {
+                  throw new Error('approval policy pilot_prs must be null or positive PR numbers');
+                }
+              }
+              if (!Array.isArray(policy.required_reviewers) ||
+                  policy.required_reviewers.length < 1 || policy.required_reviewers.length > 20) {
+                throw new Error('approval policy required_reviewers must be a non-empty array');
+              }
+              const seenIds = new Set();
+              const seenLogins = new Set();
+              for (const reviewer of policy.required_reviewers) {
+                if (!reviewer || Array.isArray(reviewer) || typeof reviewer !== 'object' ||
+                    Object.keys(reviewer).sort().join(',') !== 'id,login' ||
+                    !Number.isSafeInteger(reviewer.id) || reviewer.id <= 0 ||
+                    typeof reviewer.login !== 'string' || !LOGIN_RE.test(reviewer.login)) {
+                  throw new Error('invalid required_reviewers entry');
+                }
+                const lower = reviewer.login.toLowerCase();
+                if (seenIds.has(reviewer.id) || seenLogins.has(lower)) {
+                  throw new Error('duplicate required_reviewers entry');
+                }
+                seenIds.add(reviewer.id);
+                seenLogins.add(lower);
+              }
+              return policy;
+            };
+            // END APPROVAL POLICY VALIDATOR
+
+            const frozenHeadSha = process.env.FROZEN_HEAD_SHA || '';
+            const prNumber = context.payload.pull_request?.number;
+            const repositoryId = context.payload.repository?.id;
+            if (context.repo.owner !== 'antgroup' || context.repo.repo !== 'vsag' ||
+                !Number.isSafeInteger(prNumber) || prNumber < 1 ||
+                !Number.isSafeInteger(repositoryId) || repositoryId < 1 ||
+                !SHA_RE.test(frozenHeadSha)) {
+              core.setFailed('Invalid pre-Community approval recheck context.');
+              return;
+            }
+            const {data: pr} = await github.rest.pulls.get({
+              owner: 'antgroup', repo: 'vsag', pull_number: prNumber,
+            });
+            if (pr.state !== 'open' || pr.draft ||
+                pr.base?.repo?.full_name !== 'antgroup/vsag' ||
+                pr.base?.ref !== 'main' || pr.head?.sha !== frozenHeadSha) {
+              core.setFailed(`PR #${prNumber} state or head SHA changed before Community CI started.`);
+              return;
+            }
+            const {data: main} = await github.rest.repos.getCommit({
+              owner: 'antgroup', repo: 'vsag', ref: 'main',
+            });
+            const {data: policyFile} = await github.rest.repos.getContent({
+              owner: 'antgroup', repo: 'vsag', path: '.github/ci-approval.json', ref: main.sha,
+            });
+            if (policyFile.type !== 'file' || policyFile.encoding !== 'base64' ||
+                !Number.isSafeInteger(policyFile.size) || policyFile.size < 0 || policyFile.size > 16384) {
+              throw new Error('invalid approval policy file before Community CI');
+            }
+            const policy = validateApprovalPolicy(Buffer.from(policyFile.content, 'base64').toString('utf8'));
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner: 'antgroup', repo: 'vsag', pull_number: prNumber, per_page: 100,
+            });
+            let latestBlockingMs = 0;
+            const dismissedReviewIds = new Set();
+            const headDismissedIds = new Set();
+            const missing = [];
+            for (const reviewer of policy.required_reviewers) {
+              const relevant = (reviews || []).filter(r =>
+                r?.user?.id === reviewer.id &&
+                ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(String(r.state || '').toUpperCase())
+              );
+              relevant.sort((a, b) => {
+                const ta = Date.parse(a.submitted_at || '') || 0;
+                const tb = Date.parse(b.submitted_at || '') || 0;
+                if (ta !== tb) return ta - tb;
+                return (Number(a.id) || 0) - (Number(b.id) || 0);
+              });
+              for (const r of relevant) {
+                const st = String(r.state || '').toUpperCase();
+                if (st === 'CHANGES_REQUESTED') {
+                  const ts = Date.parse(r.submitted_at || '');
+                  if (Number.isFinite(ts) && ts > latestBlockingMs) latestBlockingMs = ts;
+                } else if (st === 'DISMISSED') {
+                  const revId = Number(r.id);
+                  if (Number.isSafeInteger(revId) && revId > 0) {
+                    dismissedReviewIds.add(revId);
+                    if (r.commit_id === frozenHeadSha) headDismissedIds.add(revId);
+                  }
+                }
+              }
+              const latest = relevant[relevant.length - 1];
+              if (!latest || String(latest.state || '').toUpperCase() !== 'APPROVED' || latest.commit_id !== frozenHeadSha) {
+                missing.push(`@${reviewer.login}`);
+              }
+            }
+            if (missing.length === 0) return;
+
+            const overrideChecks = await github.paginate(github.rest.checks.listForRef, {
+              owner: 'antgroup', repo: 'vsag', ref: frozenHeadSha,
+              check_name: 'PR CI Emergency Override', app_id: ACTIONS_APP_ID, filter: 'all', per_page: 100,
+            });
+            const prefix = `override/pr/${repositoryId}/${prNumber}/${frozenHeadSha}/`;
+            const candidates = (overrideChecks || [])
+              .filter(c =>
+                c?.name === 'PR CI Emergency Override' && c?.app?.id === ACTIONS_APP_ID &&
+                c?.head_sha === frozenHeadSha && c?.status === 'completed' &&
+                c?.conclusion === 'neutral' && typeof c?.external_id === 'string' &&
+                c.external_id.startsWith(prefix) && typeof c?.output?.text === 'string' &&
+                c.output.text.length <= 4096
+              )
+              .sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+            let latestRevocationMs = latestBlockingMs;
+            if (candidates.length > 0 && dismissedReviewIds.size > 0) {
+              const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner: 'antgroup', repo: 'vsag', issue_number: prNumber, per_page: 100,
+              });
+              const matchedDismissedIds = new Set();
+              for (const ev of timeline || []) {
+                if (ev?.event !== 'review_dismissed') continue;
+                const revId = Number(ev?.dismissed_review?.review_id);
+                if (!dismissedReviewIds.has(revId)) continue;
+                const ts = Date.parse(ev.created_at || '');
+                if (!Number.isFinite(ts)) throw new Error('dismissed review timeline event timestamp unavailable');
+                matchedDismissedIds.add(revId);
+                if (ts > latestRevocationMs) latestRevocationMs = ts;
+              }
+              for (const headDismissedId of headDismissedIds) {
+                if (!matchedDismissedIds.has(headDismissedId)) {
+                  throw new Error('dismissed review timestamp unavailable in PR timeline');
+                }
+              }
+            }
+            for (const c of candidates) {
+              let payload;
+              try { payload = JSON.parse(c.output.text); } catch { continue; }
+              const grantedMs = Date.parse(payload?.grantedAt || '');
+              if (!payload || payload.schemaVersion !== 1 ||
+                  payload.repository !== 'antgroup/vsag' ||
+                  payload.repositoryId !== String(repositoryId) ||
+                  payload.pullRequest !== String(prNumber) ||
+                  payload.headSha !== frozenHeadSha ||
+                  !DECIMAL_RE.test(String(payload.commentId)) ||
+                  !DECIMAL_RE.test(String(payload.workflowRunId)) ||
+                  c.external_id !== `${prefix}${payload.commentId}` ||
+                  !Number.isFinite(grantedMs) ||
+                  (latestRevocationMs > 0 && latestRevocationMs >= grantedMs)) {
+                continue;
+              }
+              const {data: run} = await github.rest.actions.getWorkflowRun({
+                owner: 'antgroup', repo: 'vsag', run_id: Number(payload.workflowRunId),
+              });
+              if (run?.event !== 'issue_comment' || run?.head_branch !== 'main' ||
+                  run?.head_repository?.full_name !== 'antgroup/vsag' ||
+                  run?.path !== '.github/workflows/pr-ci-emergency.yml' ||
+                  run?.status !== 'completed' || run?.conclusion !== 'success' ||
+                  (run?.run_attempt !== undefined && run.run_attempt !== 1) ||
+                  run?.actor?.login?.toLowerCase() !== String(payload.actor || '').toLowerCase()) {
+                continue;
+              }
+              const {data: comment} = await github.rest.issues.getComment({
+                owner: 'antgroup', repo: 'vsag', comment_id: Number(payload.commentId),
+              });
+              const cmdMatch = (typeof comment?.body === 'string' ? comment.body.trim() : '').match(OVERRIDE_CMD_RE);
+              if (cmdMatch && cmdMatch[1] === frozenHeadSha &&
+                  cmdMatch[2].trim() === String(payload.reason || '').trim() &&
+                  (typeof comment?.created_at !== 'string' || comment.created_at === payload.grantedAt) &&
+                  typeof comment?.issue_url === 'string' &&
+                  comment.issue_url.endsWith(`/repos/antgroup/vsag/issues/${prNumber}`) &&
+                  comment?.user?.login?.toLowerCase() === String(payload.actor || '').toLowerCase()) {
+                return;
+              }
+            }
+            core.setFailed(`Community CI aborted before execution: required bot approval no longer holds for ${frozenHeadSha} (missing: ${missing.join(', ')}).`);
+            // END PRE-COMMUNITY APPROVAL RECHECK
 
   gate:
-    # Always instantiate one named context, including out-of-scope runs.
-    # Keeping expressions in the matrix avoids raw expressions in skipped names.
+    # Always instantiate one named context. Non-admitted runs emit PR CI Admission
+    # so waiting, duplicate, or unrelated review runs never pass or overwrite PR CI Gate.
     name: ${{ matrix.check }}
     strategy:
       matrix:
-        check: ${{ fromJSON((github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) && (github.base_ref == 'main' || (startsWith(github.base_ref, '0.') && !contains(github.base_ref, '/'))))) && '["PR CI Gate"]' || '["Docs Gate"]') }}
+        check: ${{ fromJSON(needs.admit.outputs.gate_check != '' && format('["{0}"]', needs.admit.outputs.gate_check) || '["PR CI Admission"]') }}
     if: always()
-    needs: [route, routing-tests, select-checks, community, team]
+    needs: [admit, route, routing-tests, select-checks, cancel-community, cancel-team, community, team]
     runs-on: ubuntu-24.04
     env:
       CHECK_CONTEXT: ${{ matrix.check }}
+      ADMIT_RESULT: ${{ needs.admit.result }}
+      ADMITTED: ${{ needs.admit.outputs.admitted }}
+      ADMIT_STATUS: ${{ needs.admit.outputs.status }}
+      ADMIT_REASON: ${{ needs.admit.outputs.reason }}
+      REVOKE_GATE: ${{ needs.admit.outputs.revoke_gate }}
+      ADMIT_HEAD_SHA: ${{ needs.admit.outputs.head_sha }}
+      CANCEL_COMMUNITY_SHAS: ${{ needs.admit.outputs.cancel_community_shas }}
+      CANCEL_TEAM_SHAS: ${{ needs.admit.outputs.cancel_team_shas }}
       SELECTION_RESULT: ${{ needs.select-checks.result }}
-      CORE_SELECTED: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) && (github.base_ref == 'main' || (startsWith(github.base_ref, '0.') && !contains(github.base_ref, '/'))))) }}
+      CORE_SELECTED: ${{ needs.admit.outputs.core }}
       ROUTE_RESULT: ${{ needs.route.result }}
       POLICY_TEST_RESULT: ${{ needs.routing-tests.result }}
+      CANCEL_COMMUNITY_RESULT: ${{ needs.cancel-community.result }}
+      CANCEL_TEAM_RESULT: ${{ needs.cancel-team.result }}
       COMMUNITY_RESULT: ${{ needs.community.result }}
       TEAM_RESULT: ${{ needs.team.result }}
-      TEAM_SELECTED: ${{ needs.route.outputs.team }}
+      TEAM_SELECTED: ${{ needs.route.outputs.team == 'true' && (needs.admit.outputs.policy_enforced != 'true' || needs.route.outputs.slot_app_id != '') }}
+      SLOT_APP_ID: ${{ needs.route.outputs.slot_app_id }}
     steps:
       - name: Require the selected CI path to pass
         run: |
@@ -190,8 +1679,35 @@ jobs:
               exit 1
             fi
           }
-          printf 'CI results: route=%s policy=%s community=%s team=%s selected=%s\n' \
-            "$ROUTE_RESULT" "$POLICY_TEST_RESULT" "$COMMUNITY_RESULT" "$TEAM_RESULT" "$TEAM_SELECTED"
+          printf 'CI results: admit=%s(%s) admitted=%s revoke=%s cancel_c_shas=%s cancel_t_shas=%s route=%s policy=%s cancel_c=%s cancel_t=%s community=%s team=%s selected=%s\n' \
+            "$ADMIT_RESULT" "${ADMIT_STATUS:-unset}" "${ADMITTED:-unset}" "${REVOKE_GATE:-unset}" \
+            "${CANCEL_COMMUNITY_SHAS:-unset}" "${CANCEL_TEAM_SHAS:-unset}" \
+            "$ROUTE_RESULT" "$POLICY_TEST_RESULT" "${CANCEL_COMMUNITY_RESULT:-unset}" "${CANCEL_TEAM_RESULT:-unset}" \
+            "$COMMUNITY_RESULT" "$TEAM_RESULT" "$TEAM_SELECTED"
+          if [ "$ADMIT_RESULT" != success ]; then
+            if [ "$REVOKE_GATE" = true ]; then
+              require_result 'Failed revocation gate identity' "$CHECK_CONTEXT" 'PR CI Gate'
+            else
+              require_result 'Failed admission gate identity' "$CHECK_CONTEXT" 'PR CI Admission'
+            fi
+            printf '::error::PR CI admission did not succeed (%s): %s\n' "${ADMIT_RESULT:-unset}" "${ADMIT_REASON:-see admission job}"
+            exit 1
+          fi
+          if [ "$REVOKE_GATE" = true ]; then
+            require_result 'Revocation gate identity' "$CHECK_CONTEXT" 'PR CI Gate'
+            printf '::error::%s\n' "${ADMIT_REASON:-Required bot approval was revoked; PR CI Gate failed.}"
+            exit 1
+          fi
+          if [ "$ADMITTED" != true ]; then
+            require_result 'Non-admitted gate identity' "$CHECK_CONTEXT" 'PR CI Admission'
+            require_result 'Unadmitted check selection' "$SELECTION_RESULT" skipped
+            require_result 'Unadmitted route job' "$ROUTE_RESULT" skipped
+            require_result 'Unadmitted routing tests' "$POLICY_TEST_RESULT" skipped
+            require_result 'Unadmitted Community CI' "$COMMUNITY_RESULT" skipped
+            require_result 'Unadmitted Team CI' "$TEAM_RESULT" skipped
+            printf 'PR CI not admitted (%s): %s\n' "${ADMIT_STATUS:-waiting}" "${ADMIT_REASON:-waiting for approval}"
+            exit 0
+          fi
           require_result 'Check selection' "$SELECTION_RESULT" success
           core_expected=skipped
           context_expected='Docs Gate'
@@ -202,9 +1718,464 @@ jobs:
           require_result 'Gate identity' "$CHECK_CONTEXT" "$context_expected"
           require_result 'Route job' "$ROUTE_RESULT" "$core_expected"
           require_result 'Routing tests' "$POLICY_TEST_RESULT" "$core_expected"
+          if [ -n "$CANCEL_COMMUNITY_SHAS" ] && [ "$CANCEL_COMMUNITY_SHAS" != '[]' ]; then
+            if [ "$CANCEL_COMMUNITY_RESULT" != success ] && [ "$CANCEL_COMMUNITY_RESULT" != cancelled ]; then
+              require_result 'Superseded Community cancellation job' "$CANCEL_COMMUNITY_RESULT" success
+            fi
+          else
+            require_result 'Admitted Community cancellation job' "$CANCEL_COMMUNITY_RESULT" skipped
+          fi
+          if [ -n "$CANCEL_TEAM_SHAS" ] && [ "$CANCEL_TEAM_SHAS" != '[]' ] && [ "$TEAM_SELECTED" = true ] && [ -n "$SLOT_APP_ID" ]; then
+            if [ -n "$ADMIT_HEAD_SHA" ] && [[ "$CANCEL_TEAM_SHAS" == *"$ADMIT_HEAD_SHA"* ]]; then
+              require_result 'Team cancellation job' "$CANCEL_TEAM_RESULT" success
+            elif [ "$CANCEL_TEAM_RESULT" != success ] && [ "$CANCEL_TEAM_RESULT" != cancelled ]; then
+              require_result 'Superseded Team cancellation job' "$CANCEL_TEAM_RESULT" success
+            fi
+          else
+            require_result 'Unneeded Team cancellation job' "$CANCEL_TEAM_RESULT" skipped
+          fi
           require_result 'Community CI' "$COMMUNITY_RESULT" success
           if [ "$TEAM_SELECTED" = true ]; then
             require_result 'Team CI' "$TEAM_RESULT" success
           else
             require_result 'Unselected team CI' "$TEAM_RESULT" skipped
           fi
+      - name: Recheck live approval and frozen SHA
+        if: success() && needs.admit.outputs.admitted == 'true' && needs.admit.outputs.policy_enforced == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          FROZEN_HEAD_SHA: ${{ needs.admit.outputs.head_sha }}
+          ADMIT_OVERRIDE: ${{ needs.admit.outputs.override }}
+          OVERRIDE_ACTOR: ${{ needs.admit.outputs.override_actor }}
+          OVERRIDE_REASON: ${{ needs.admit.outputs.override_reason }}
+          OVERRIDE_COMMENT_ID: ${{ needs.admit.outputs.override_comment_id }}
+          OVERRIDE_RUN_ID: ${{ needs.admit.outputs.override_run_id }}
+        with:
+          script: |
+            // BEGIN GATE APPROVAL RECHECK
+            const SHA_RE = /^[a-f0-9]{40}$/;
+            const LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i;
+            const DECIMAL_RE = /^[1-9][0-9]{0,19}$/;
+            const ACTIONS_APP_ID = 15368;
+            const OVERRIDE_CMD_RE = /^\/ci[ \t]+emergency-run[ \t]+([0-9a-f]{40})[ \t]+([^\r\n]+)$/;
+            // BEGIN APPROVAL POLICY VALIDATOR
+            const validateApprovalPolicy = (raw) => {
+              const policy = JSON.parse(raw);
+              if (!policy || Array.isArray(policy) || typeof policy !== 'object') {
+                throw new Error('approval policy must be a JSON object');
+              }
+              const keys = Object.keys(policy).sort().join(',');
+              if (keys !== 'enabled,pilot_prs,required_reviewers') {
+                throw new Error('approval policy schema mismatch');
+              }
+              if (typeof policy.enabled !== 'boolean') {
+                throw new Error('approval policy enabled must be a boolean');
+              }
+              if (policy.pilot_prs !== null) {
+                if (!Array.isArray(policy.pilot_prs) || policy.pilot_prs.length > 1000 ||
+                    !policy.pilot_prs.every(n => Number.isSafeInteger(n) && n > 0)) {
+                  throw new Error('approval policy pilot_prs must be null or positive PR numbers');
+                }
+              }
+              if (!Array.isArray(policy.required_reviewers) ||
+                  policy.required_reviewers.length < 1 || policy.required_reviewers.length > 20) {
+                throw new Error('approval policy required_reviewers must be a non-empty array');
+              }
+              const seenIds = new Set();
+              const seenLogins = new Set();
+              for (const reviewer of policy.required_reviewers) {
+                if (!reviewer || Array.isArray(reviewer) || typeof reviewer !== 'object' ||
+                    Object.keys(reviewer).sort().join(',') !== 'id,login' ||
+                    !Number.isSafeInteger(reviewer.id) || reviewer.id <= 0 ||
+                    typeof reviewer.login !== 'string' || !LOGIN_RE.test(reviewer.login)) {
+                  throw new Error('invalid required_reviewers entry');
+                }
+                const lower = reviewer.login.toLowerCase();
+                if (seenIds.has(reviewer.id) || seenLogins.has(lower)) {
+                  throw new Error('duplicate required_reviewers entry');
+                }
+                seenIds.add(reviewer.id);
+                seenLogins.add(lower);
+              }
+              return policy;
+            };
+            // END APPROVAL POLICY VALIDATOR
+
+            const frozenHeadSha = process.env.FROZEN_HEAD_SHA || '';
+            const prNumber = context.payload.pull_request?.number;
+            const repositoryId = context.payload.repository?.id;
+            const currentRunId = Number(process.env.GITHUB_RUN_ID || context.runId || '0');
+            if (context.repo.owner !== 'antgroup' || context.repo.repo !== 'vsag' ||
+                !Number.isSafeInteger(prNumber) || prNumber < 1 ||
+                !Number.isSafeInteger(repositoryId) || repositoryId < 1 ||
+                !SHA_RE.test(frozenHeadSha)) {
+              core.setFailed('Invalid PR CI Gate approval recheck context.');
+              return;
+            }
+
+            const ADMITTED_JOB_NAMES = new Set([
+              'Select checks',
+              'Select CI route',
+              'CI Routing Tests',
+              'Docs Gate',
+            ]);
+            const isAdmittedRunJobs = (runJobs) => (runJobs || []).some(j =>
+              (ADMITTED_JOB_NAMES.has(j?.name) ||
+                (typeof j?.name === 'string' &&
+                  (j.name.startsWith('Community / ') || j.name.startsWith('Team / ')))) &&
+              !(j?.status === 'completed' && j?.conclusion === 'skipped')
+            );
+            const hasInvalidatedJob = (runJobs) => (runJobs || []).some(j =>
+              j?.status === 'completed' &&
+              (j?.conclusion === 'cancelled' || j?.conclusion === 'failure')
+            );
+            const hasPendingGateOrCancelJob = (runJobs) => (runJobs || []).some(j =>
+              (j?.name === 'PR CI Gate' ||
+                j?.name === 'Cancel superseded Community CI' ||
+                j?.name === 'Cancel superseded Team CI' ||
+                (typeof j?.name === 'string' &&
+                  (j.name.startsWith('Cancel superseded Community CI (') ||
+                    j.name.startsWith('Cancel superseded Team CI (')))) &&
+              j?.status !== 'completed'
+            );
+            const isRevocationTransitionRunJobs = (runJobs) => {
+              const jobs = runJobs || [];
+              if (isAdmittedRunJobs(jobs)) return false;
+              const admitCompleted = jobs.some(j =>
+                j?.name === 'Check PR CI admission' && j?.status === 'completed'
+              );
+              const hasAdmissionGate = jobs.some(j => j?.name === 'PR CI Admission');
+              const hasCompletedGate = jobs.some(j => j?.name === 'PR CI Gate' && j?.status === 'completed');
+              return admitCompleted && (hasPendingGateOrCancelJob(jobs) || (!hasAdmissionGate && !hasCompletedGate));
+            };
+            const attemptStartMs = (runObj, runJobs) => {
+              const admitJob = (runJobs || []).find(j => j?.name === 'Check PR CI admission');
+              for (const raw of [
+                admitJob?.completed_at,
+                admitJob?.started_at,
+                runObj?.run_started_at,
+                runObj?.created_at,
+              ]) {
+                const ts = Date.parse(raw || '');
+                if (Number.isFinite(ts)) return ts;
+              }
+              return NaN;
+            };
+
+            const settleOlderInvalidatedRuns = async (getLatestRevocationMs) => {
+              if (typeof github.rest.actions.listWorkflowRuns !== 'function' ||
+                  typeof github.rest.actions.listJobsForWorkflowRun !== 'function') {
+                return {waited: false, timedOutRunId: null};
+              }
+              const waitPollMs = Math.max(0, Number(process.env.GATE_SETTLE_WAIT_MS ?? '5000'));
+              const maxPolls = Math.max(1, Number(process.env.GATE_SETTLE_MAX_POLLS ?? '36'));
+              let waited = false;
+              for (let poll = 0; poll <= maxPolls; poll++) {
+                const headRuns = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  workflow_id: 'pr-ci.yml',
+                  head_sha: frozenHeadSha,
+                  per_page: 100,
+                });
+                const otherActive = (headRuns || []).filter(r =>
+                  r?.id !== currentRunId &&
+                  r?.head_sha === frozenHeadSha &&
+                  (r?.status === 'in_progress' || r?.status === 'queued')
+                );
+                let unsettledRunId = null;
+                for (const otherRun of otherActive) {
+                  const otherJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                    owner: 'antgroup', repo: 'vsag', run_id: otherRun.id, per_page: 100,
+                  });
+                  if (isRevocationTransitionRunJobs(otherJobs)) {
+                    unsettledRunId = otherRun.id;
+                    break;
+                  }
+                  if (!isAdmittedRunJobs(otherJobs)) continue;
+                  if (hasInvalidatedJob(otherJobs) || hasPendingGateOrCancelJob(otherJobs)) {
+                    unsettledRunId = otherRun.id;
+                    break;
+                  }
+                  const latestRevocationMs = await getLatestRevocationMs();
+                  const otherStartMs = attemptStartMs(otherRun, otherJobs);
+                  if (latestRevocationMs > 0 && (!Number.isFinite(otherStartMs) || otherStartMs <= latestRevocationMs)) {
+                    unsettledRunId = otherRun.id;
+                    break;
+                  }
+                }
+                if (unsettledRunId === null) return {waited, timedOutRunId: null};
+                if (poll === maxPolls) {
+                  return {waited: true, timedOutRunId: unsettledRunId};
+                }
+                waited = true;
+                if (waitPollMs > 0) {
+                  await new Promise(resolve => setTimeout(resolve, waitPollMs));
+                }
+              }
+              return {waited, timedOutRunId: null};
+            };
+
+            let stage = 'read PR';
+            const verifyLiveApprovalState = async () => {
+              stage = 'read PR';
+              const {data: pr} = await github.rest.pulls.get({
+                owner: 'antgroup',
+                repo: 'vsag',
+                pull_number: prNumber,
+              });
+              if (pr.state !== 'open' || pr.draft ||
+                  pr.base?.repo?.full_name !== 'antgroup/vsag' || pr.base?.ref !== 'main' ||
+                  pr.head?.sha !== frozenHeadSha) {
+                core.setFailed(
+                  `PR #${prNumber} state or head SHA changed during CI execution (expected open non-draft main PR at ${frozenHeadSha}).`
+                );
+                return {ok: false};
+              }
+
+              stage = 'resolve main';
+              const {data: main} = await github.rest.repos.getCommit({
+                owner: 'antgroup',
+                repo: 'vsag',
+                ref: 'main',
+              });
+              stage = 'read approval policy';
+              const {data: policyFile} = await github.rest.repos.getContent({
+                owner: 'antgroup',
+                repo: 'vsag',
+                path: '.github/ci-approval.json',
+                ref: main.sha,
+              });
+              if (policyFile.type !== 'file' || policyFile.encoding !== 'base64' ||
+                  !Number.isSafeInteger(policyFile.size) || policyFile.size < 0 || policyFile.size > 16384) {
+                throw new Error('invalid approval policy file');
+              }
+              stage = 'parse approval policy';
+              const policy = validateApprovalPolicy(Buffer.from(policyFile.content, 'base64').toString('utf8'));
+
+              stage = 'list PR reviews';
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner: 'antgroup',
+                repo: 'vsag',
+                pull_number: prNumber,
+                per_page: 100,
+              });
+              let latestBlockingMs = 0;
+              const dismissedReviewIds = new Set();
+              const headDismissedIds = new Set();
+              const missing = [];
+              for (const reviewer of policy.required_reviewers) {
+                const relevant = (reviews || []).filter(r =>
+                  r?.user?.id === reviewer.id &&
+                  ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(String(r.state || '').toUpperCase())
+                );
+                relevant.sort((a, b) => {
+                  const ta = Date.parse(a.submitted_at || '') || 0;
+                  const tb = Date.parse(b.submitted_at || '') || 0;
+                  if (ta !== tb) return ta - tb;
+                  return (Number(a.id) || 0) - (Number(b.id) || 0);
+                });
+                for (const r of relevant) {
+                  const st = String(r.state || '').toUpperCase();
+                  if (st === 'CHANGES_REQUESTED') {
+                    const ts = Date.parse(r.submitted_at || '');
+                    if (Number.isFinite(ts) && ts > latestBlockingMs) latestBlockingMs = ts;
+                  } else if (st === 'DISMISSED') {
+                    const revId = Number(r.id);
+                    if (Number.isSafeInteger(revId) && revId > 0) {
+                      dismissedReviewIds.add(revId);
+                      if (r.commit_id === frozenHeadSha) headDismissedIds.add(revId);
+                    }
+                  }
+                }
+                const latest = relevant[relevant.length - 1];
+                const ok = latest &&
+                  String(latest.state || '').toUpperCase() === 'APPROVED' &&
+                  latest.commit_id === frozenHeadSha;
+                if (!ok) {
+                  missing.push(`@${reviewer.login}`);
+                }
+              }
+
+              let cachedLatestRevocationMs = null;
+              const getLatestRevocationMs = async () => {
+                if (cachedLatestRevocationMs !== null) return cachedLatestRevocationMs;
+                let latestRevocationMs = latestBlockingMs;
+                if (dismissedReviewIds.size > 0) {
+                  const prevStage = stage;
+                  stage = 'read PR timeline for dismissal cutoff';
+                  const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                    owner: 'antgroup',
+                    repo: 'vsag',
+                    issue_number: prNumber,
+                    per_page: 100,
+                  });
+                  const matchedDismissedIds = new Set();
+                  for (const ev of timeline || []) {
+                    if (ev?.event !== 'review_dismissed') continue;
+                    const revId = Number(ev?.dismissed_review?.review_id);
+                    if (!dismissedReviewIds.has(revId)) continue;
+                    const ts = Date.parse(ev.created_at || '');
+                    if (!Number.isFinite(ts)) {
+                      throw new Error('dismissed review timeline event timestamp unavailable');
+                    }
+                    matchedDismissedIds.add(revId);
+                    if (ts > latestRevocationMs) latestRevocationMs = ts;
+                  }
+                  for (const headDismissedId of headDismissedIds) {
+                    if (!matchedDismissedIds.has(headDismissedId)) {
+                      throw new Error('dismissed review timestamp unavailable in PR timeline');
+                    }
+                  }
+                  stage = prevStage;
+                }
+                cachedLatestRevocationMs = latestRevocationMs;
+                return latestRevocationMs;
+              };
+
+              if (missing.length === 0) {
+                return {ok: true, getLatestRevocationMs, overrideAudit: null};
+              }
+
+              if (process.env.ADMIT_OVERRIDE !== 'true') {
+                core.setFailed(
+                  `Required bot approval no longer holds for ${frozenHeadSha} (missing: ${missing.join(', ')}). Refusing to pass PR CI Gate.`
+                );
+                return {ok: false};
+              }
+
+              stage = 'reverify emergency override';
+              const actor = process.env.OVERRIDE_ACTOR || '';
+              const reason = (process.env.OVERRIDE_REASON || '').trim();
+              const commentId = process.env.OVERRIDE_COMMENT_ID || '';
+              const workflowRunId = process.env.OVERRIDE_RUN_ID || '';
+              if (!LOGIN_RE.test(actor) || !reason || reason.length > 500 ||
+                  !DECIMAL_RE.test(commentId) || !DECIMAL_RE.test(workflowRunId)) {
+                core.setFailed('Emergency override audit metadata is invalid.');
+                return {ok: false};
+              }
+              const checks = await github.paginate(github.rest.checks.listForRef, {
+                owner: 'antgroup',
+                repo: 'vsag',
+                ref: frozenHeadSha,
+                check_name: 'PR CI Emergency Override',
+                app_id: ACTIONS_APP_ID,
+                filter: 'all',
+                per_page: 100,
+              });
+              const expectedExtId = `override/pr/${repositoryId}/${prNumber}/${frozenHeadSha}/${commentId}`;
+              const matchCheck = (checks || []).find(c =>
+                c?.name === 'PR CI Emergency Override' &&
+                c?.app?.id === ACTIONS_APP_ID &&
+                c?.head_sha === frozenHeadSha &&
+                c?.status === 'completed' &&
+                c?.conclusion === 'neutral' &&
+                c?.external_id === expectedExtId &&
+                typeof c?.output?.text === 'string' &&
+                c.output.text.length <= 4096
+              );
+              if (!matchCheck) {
+                core.setFailed(`Emergency override receipt for ${frozenHeadSha} could not be verified.`);
+                return {ok: false};
+              }
+              const payload = JSON.parse(matchCheck.output.text);
+              const grantedMs = Date.parse(payload.grantedAt || '');
+              if (payload.schemaVersion !== 1 ||
+                  payload.repository !== 'antgroup/vsag' ||
+                  payload.repositoryId !== String(repositoryId) ||
+                  payload.pullRequest !== String(prNumber) ||
+                  payload.headSha !== frozenHeadSha ||
+                  payload.actor?.toLowerCase() !== actor.toLowerCase() ||
+                  payload.reason?.trim() !== reason ||
+                  String(payload.commentId) !== commentId ||
+                  String(payload.workflowRunId) !== workflowRunId ||
+                  !Number.isFinite(grantedMs)) {
+                core.setFailed('Emergency override receipt does not match admitted audit metadata.');
+                return {ok: false};
+              }
+              const latestRevocationMs = await getLatestRevocationMs();
+              if (latestRevocationMs > 0 && latestRevocationMs >= grantedMs) {
+                core.setFailed(
+                  `A designated bot review was revoked after the emergency override was recorded for ${frozenHeadSha}.`
+                );
+                return {ok: false};
+              }
+              const {data: run} = await github.rest.actions.getWorkflowRun({
+                owner: 'antgroup',
+                repo: 'vsag',
+                run_id: Number(workflowRunId),
+              });
+              if (run?.event !== 'issue_comment' ||
+                  run?.head_branch !== 'main' ||
+                  run?.head_repository?.full_name !== 'antgroup/vsag' ||
+                  run?.path !== '.github/workflows/pr-ci-emergency.yml' ||
+                  run?.status !== 'completed' ||
+                  run?.conclusion !== 'success' ||
+                  (run?.run_attempt !== undefined && run.run_attempt !== 1) ||
+                  run?.actor?.login?.toLowerCase() !== actor.toLowerCase()) {
+                core.setFailed('Emergency override workflow run verification failed.');
+                return {ok: false};
+              }
+              const {data: comment} = await github.rest.issues.getComment({
+                owner: 'antgroup',
+                repo: 'vsag',
+                comment_id: Number(commentId),
+              });
+              const cmdMatch = (typeof comment?.body === 'string' ? comment.body.trim() : '').match(OVERRIDE_CMD_RE);
+              if (!cmdMatch || cmdMatch[1] !== frozenHeadSha || cmdMatch[2].trim() !== reason ||
+                  (typeof comment?.created_at === 'string' && comment.created_at !== payload.grantedAt) ||
+                  typeof comment?.issue_url !== 'string' ||
+                  !comment.issue_url.endsWith(`/repos/antgroup/vsag/issues/${prNumber}`) ||
+                  comment?.user?.login?.toLowerCase() !== actor.toLowerCase()) {
+                core.setFailed('Emergency override comment verification failed.');
+                return {ok: false};
+              }
+              return {
+                ok: true,
+                getLatestRevocationMs,
+                overrideAudit: {actor, reason, commentId, workflowRunId, grantedAt: payload.grantedAt},
+              };
+            };
+
+            try {
+              let liveState = await verifyLiveApprovalState();
+              if (!liveState.ok) return;
+
+              stage = 'settle older invalidated runs';
+              const settleResult = await settleOlderInvalidatedRuns(liveState.getLatestRevocationMs);
+              if (settleResult.timedOutRunId !== null) {
+                core.setFailed(
+                  `Live approvals remain valid for ${frozenHeadSha}, but older invalidated/revocation PR CI run ${settleResult.timedOutRunId} did not settle before replacement PR CI Gate publication. Select Re-run all jobs once run ${settleResult.timedOutRunId} finishes.`
+                );
+                return;
+              }
+              if (settleResult.waited) {
+                liveState = await verifyLiveApprovalState();
+                if (!liveState.ok) return;
+              }
+
+              if (liveState.overrideAudit) {
+                const {actor, reason, commentId, workflowRunId, grantedAt} = liveState.overrideAudit;
+                core.info(`Emergency override audit verified for ${frozenHeadSha} by @${actor}.`);
+                if (core.summary) {
+                  await core.summary
+                    .addHeading('PR CI Gate — Administrator Emergency Override Audit', 2)
+                    .addRaw([
+                      `- **Pinned Head SHA:** \`${frozenHeadSha}\``,
+                      `- **Administrator:** @${actor}`,
+                      `- **Reason:** ${reason}`,
+                      `- **Comment ID:** \`${commentId}\``,
+                      `- **Override Run ID:** \`${workflowRunId}\``,
+                      `- **Recorded At:** ${grantedAt}`,
+                    ].join('\n') + '\n')
+                    .write();
+                }
+              } else {
+                core.info(`Live approval recheck passed for ${frozenHeadSha}.`);
+              }
+            } catch (error) {
+              const kind = error instanceof SyntaxError ? 'invalid JSON' : 'request or policy error';
+              const status = Number.isInteger(error?.status) ? ` (HTTP ${error.status})` : '';
+              core.setFailed(`PR CI Gate approval recheck failed closed at ${stage}: ${kind}${status}.`);
+            }
+            // END GATE APPROVAL RECHECK

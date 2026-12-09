@@ -291,40 +291,12 @@ TEST_CASE("Pyramid half storage serializes smaller than fp32 storage",
     REQUIRE(sizes[0] < sizes[1]);
 }
 
-// The local SQ factories reject TQ, so they are ordinary configurations only.
-TEST_CASE("Pyramid PiPNN half input covers FP32 quantizers and split3+5",
-          "[ft][pyramid][pipnn][half_input][half_quantization][quantizer_matrix]") {
-    const bool bf16 = GENERATE(false, true);
-    const std::string metric = GENERATE("l2", "ip", "cosine");
-    const std::string configuration = GENERATE("fp32",
-                                               "fp16",
-                                               "bf16",
-                                               "sq8",
-                                               "sq4",
-                                               "sq8_uniform",
-                                               "sq4_uniform",
-                                               "sq8_local",
-                                               "sq4_local",
-                                               "pq",
-                                               "pqfs",
-                                               "rabitq",
-                                               "saq",
-                                               "rom, fp32",
-                                               "rom, fp16",
-                                               "rom, bf16",
-                                               "rom, sq8",
-                                               "rom, sq4",
-                                               "rom, sq8_uniform",
-                                               "rom, sq4_uniform",
-                                               "rom, pq",
-                                               "rom, pqfs",
-                                               "rom, rabitq",
-                                               "rom, saq",
-                                               "pca, rom, sq8_uniform",
-                                               "fht, sq8_uniform",
-                                               "mrle, fp32",
-                                               "split3+5",
-                                               "mrle, split3+5");
+namespace {
+
+void
+CheckPyramidHalfPiPNNQuantizer(bool bf16,
+                               const std::string& metric,
+                               const std::string& configuration) {
     CAPTURE(bf16, metric, configuration);
     constexpr int64_t count = 544;
     constexpr int64_t dim = 32;
@@ -423,6 +395,62 @@ TEST_CASE("Pyramid PiPNN half input covers FP32 quantizers and split3+5",
     }
 }
 
+void
+CheckPyramidHalfPiPNNRepresentative(const std::string& metric) {
+    const bool bf16 = GENERATE(false, true);
+    const std::string configuration = GENERATE("fp32", "sq8", "pq", "rom, sq8_uniform", "split3+5");
+    CheckPyramidHalfPiPNNQuantizer(bf16, metric, configuration);
+}
+
+}  // namespace
+
+TEST_CASE("Pyramid PiPNN half input representative quantizers l2",
+          "[ft][pyramid][pipnn][half_input][half_quantization][quantizer_matrix]") {
+    CheckPyramidHalfPiPNNRepresentative("l2");
+}
+
+TEST_CASE("Pyramid PiPNN half input representative quantizers ip",
+          "[ft][pyramid][pipnn][half_input][half_quantization][quantizer_matrix]") {
+    CheckPyramidHalfPiPNNRepresentative("ip");
+}
+
+TEST_CASE("Pyramid PiPNN half input representative quantizers cosine",
+          "[ft][pyramid][pipnn][half_input][half_quantization][quantizer_matrix]") {
+    CheckPyramidHalfPiPNNRepresentative("cosine");
+}
+
+// The local SQ factories reject TQ, so they are ordinary configurations only.
+TEST_CASE("Pyramid PiPNN half input extended quantizer matrix",
+          "[ft][pyramid][pipnn][half_input][half_quantization][quantizer_matrix][nightly_matrix]") {
+    const bool bf16 = GENERATE(false, true);
+    const std::string metric = GENERATE("l2", "ip", "cosine");
+    const std::string configuration = GENERATE("fp16",
+                                               "bf16",
+                                               "sq4",
+                                               "sq8_uniform",
+                                               "sq4_uniform",
+                                               "sq8_local",
+                                               "sq4_local",
+                                               "pqfs",
+                                               "rabitq",
+                                               "saq",
+                                               "rom, fp32",
+                                               "rom, fp16",
+                                               "rom, bf16",
+                                               "rom, sq8",
+                                               "rom, sq4",
+                                               "rom, sq4_uniform",
+                                               "rom, pq",
+                                               "rom, pqfs",
+                                               "rom, rabitq",
+                                               "rom, saq",
+                                               "pca, rom, sq8_uniform",
+                                               "fht, sq8_uniform",
+                                               "mrle, fp32",
+                                               "mrle, split3+5");
+    CheckPyramidHalfPiPNNQuantizer(bf16, metric, configuration);
+}
+
 TEST_CASE("Pyramid half input rejects missing vectors",
           "[ft][pyramid][fp16][bf16][half_input][negative]") {
     const bool bf16 = GENERATE(false, true);
@@ -494,9 +522,17 @@ TEST_CASE("Pyramid half input native distance by ID", "[ft][pyramid][half_input]
         REQUIRE(distances.value()->GetNumElements() == 2);
         REQUIRE(distances.value()->GetDim() == (topk == -1 ? 3 : 2));
         for (int64_t i = 0; i < 2 * distances.value()->GetDim(); ++i) {
-            REQUIRE(
-                distances.value()->GetDistances()[i] ==
-                Catch::Approx(expected.value()->GetDistances()[i]).epsilon(2e-5F).margin(1e-4F));
+            REQUIRE(distances.value()->GetValids() != nullptr);
+            REQUIRE(expected.value()->GetValids() != nullptr);
+            REQUIRE(distances.value()->GetValids()[i] == expected.value()->GetValids()[i]);
+            if (distances.value()->GetValids()[i]) {
+                REQUIRE(distances.value()->GetDistances()[i] ==
+                        Catch::Approx(expected.value()->GetDistances()[i])
+                            .epsilon(2e-5F)
+                            .margin(1e-4F));
+            } else {
+                REQUIRE(std::isnan(distances.value()->GetDistances()[i]));
+            }
             if (topk != -1) {
                 REQUIRE(distances.value()->GetIds()[i] == expected.value()->GetIds()[i]);
             }
@@ -615,9 +651,10 @@ TEST_CASE("Pyramid half input validates Build and Add before mutation",
     }
 }
 
-TEST_CASE("Pyramid analyzer preserves native half queries above the graph statistics threshold",
-          "[ft][pyramid][fp16][bf16][analyzer]") {
-    const std::string dtype = GENERATE("float32", "float16", "bfloat16");
+namespace {
+
+void
+CheckPyramidAnalyzerAboveGraphStatsThreshold(const std::string& dtype) {
     CAPTURE(dtype);
     constexpr int64_t dim = 32;
     constexpr int64_t count = 10000;
@@ -708,6 +745,103 @@ TEST_CASE("Pyramid analyzer preserves native half queries above the graph statis
     REQUIRE(batch["recall_query"].GetFloat() == Catch::Approx(mean_recall));
     REQUIRE(mean_quantization_error > 0.0F);
     REQUIRE(batch["quantization_error_query"].GetFloat() == Catch::Approx(mean_quantization_error));
+}
+
+}  // namespace
+
+TEST_CASE("Pyramid analyzer preserves native half queries above the graph statistics threshold",
+          "[ft][pyramid][fp16][bf16][analyzer][test_tier]") {
+    CheckPyramidAnalyzerAboveGraphStatsThreshold("float16");
+}
+
+TEST_CASE("Pyramid analyzer graph statistics threshold extended dtypes",
+          "[ft][pyramid][fp16][bf16][analyzer][test_tier][nightly_matrix]") {
+    CheckPyramidAnalyzerAboveGraphStatsThreshold(GENERATE("float32", "bfloat16"));
+}
+
+TEST_CASE("Pyramid half input analyzer measures recall for non-groundtruth labels",
+          "[ft][pyramid][fp16][bf16][analyzer][half_recall]") {
+    const bool bf16 = GENERATE(false, true);
+    CAPTURE(bf16);
+    constexpr int64_t dim = 32;
+    constexpr int64_t count = 2048;
+    constexpr int64_t topk = 5;
+    constexpr int64_t query_count = 8;
+    const std::string search_param = R"({"pyramid":{"ef_search":5}})";
+    std::vector<float> floats(count * dim);
+    std::vector<uint16_t> halves(count * dim);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 1000);
+    std::vector<std::string> paths(count, "all/half/leaf");
+    std::mt19937 random(20261124);
+    for (uint64_t i = 0; i < floats.size(); ++i) {
+        const auto sample = static_cast<int>(random() % 128) - 64;
+        const float input = (sample < 0 ? sample : sample + 1) / 65.0F;
+        halves[i] = bf16 ? generic::FloatToBF16(input) : generic::FloatToFP16(input);
+        floats[i] = bf16 ? generic::BF16ToFloat(halves[i]) : generic::FP16ToFloat(halves[i]);
+    }
+    const auto input = [&](uint64_t row, uint64_t size) {
+        auto data = Dataset::Make()
+                        ->NumElements(size)
+                        ->Dim(dim)
+                        ->Owner(false)
+                        ->Ids(ids.data() + row)
+                        ->Paths(paths.data() + row);
+        data->Float16Vectors(halves.data() + row * dim);
+        return data;
+    };
+    auto index = MakeHalfIndex(
+        HalfPyramidParam(bf16 ? "bfloat16" : "float16", bf16 ? "bf16" : "fp16", "nsw", false, dim));
+    auto built = index->Build(input(0, count));
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+
+    // Exact L2 top-k computed independently of the index. The analyzer derives its ground truth
+    // from all labels, so any approximate result outside this set exercises the per-label
+    // distance lookup inside get_search_recall.
+    const auto exact_topk = [&](int64_t row) {
+        std::vector<std::pair<float, int64_t>> distances;
+        distances.reserve(count);
+        for (int64_t i = 0; i < count; ++i) {
+            float distance = 0.0F;
+            for (int64_t j = 0; j < dim; ++j) {
+                const float delta = floats[row * dim + j] - floats[i * dim + j];
+                distance += delta * delta;
+            }
+            distances.emplace_back(distance, ids[i]);
+        }
+        std::partial_sort(distances.begin(), distances.begin() + topk, distances.end());
+        std::vector<int64_t> labels(topk);
+        for (int64_t i = 0; i < topk; ++i) {
+            labels[i] = distances[i].second;
+        }
+        return labels;
+    };
+    uint64_t escaped = 0;
+    for (int64_t row = 0; row < query_count; ++row) {
+        auto knn = index->KnnSearch(input(row, 1), topk, search_param);
+        REQUIRE(knn.has_value());
+        const auto labels = exact_topk(row);
+        for (int64_t i = 0; i < topk; ++i) {
+            if (std::find(labels.begin(), labels.end(), knn.value()->GetIds()[i]) == labels.end()) {
+                escaped++;
+            }
+        }
+    }
+    // Without a missed label the native-distance branch below would not run, and the regression
+    // would go unnoticed; fail loudly instead of passing vacuously.
+    INFO("escaped=" << escaped);
+    REQUIRE(escaped > 0);
+
+    SearchRequest request;
+    request.query_ = input(0, query_count);
+    request.topk_ = topk;
+    request.params_str_ = search_param;
+    std::string stats_json;
+    REQUIRE_NOTHROW(stats_json = index->AnalyzeIndexBySearch(request));
+    const auto stats = JsonType::Parse(stats_json);
+    REQUIRE(std::isfinite(stats["recall_query"].GetFloat()));
+    REQUIRE(stats["recall_query"].GetFloat() > 0.0F);
 }
 
 }  // namespace vsag

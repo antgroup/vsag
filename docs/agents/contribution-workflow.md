@@ -7,11 +7,12 @@ key-facts:
   - AI agents: do NOT use `git commit -s` (it appends Signed-off-by last, with a blank line before it). Write both trailers manually in the commit body, deriving the human Signed-off-by from `git config user.name`/`user.email`
   - Trailer order: Signed-off-by first, Assisted-by immediately after, no blank line between them
   - Let vsag-bot apply PR labels; verify kind/* and version/* after automation runs
+  - Never set a milestone on a PR; milestones are for issues scheduled for upcoming unreleased versions only
   - PRs labeled kind/bug or kind/feature must link an issue with Fixes:/Closes:/Resolves: #N (or owner/repo#N / issue URL)
 related:
   - ../../CONTRIBUTING.md
   - ../../.github/pull_request_template.md
-last-reviewed: 2026-11-12
+last-reviewed: 2026-12-04
 -->
 
 # Contribution Workflow
@@ -110,6 +111,9 @@ Every pull request **must** have two labels before it can be merged:
 - A `version/*` label matching the target release line; do not copy a version
   from an old PR or documentation example.
 
+`kind/epic` is reserved for maintainer-managed epic tracking issues. AI agents
+must never apply it to a pull request or issue.
+
 `vsag-bot` automatically applies these labels. Create the PR without requiring
 manual `--label` arguments, then inspect the labels after automation runs. If a
 label is missing or inaccurate, add or correct it when authorized, or ask a
@@ -121,6 +125,11 @@ The label requirement remains: `.github/mergify.yml` enforces `kind/*` and
 `version/*` on PRs targeting `main`. Its label-presence rules do not currently
 cover release branches. Mergify also adds `area/*` and `module/*` labels from
 changed paths; contributors do not need to pre-populate those labels.
+
+Do **not** assign a milestone to a pull request. Milestones are used only for
+issues scheduled for future, unreleased versions (including bugs that should be
+fixed before release) and are managed during triage or by `vsag-bot`. See
+[`.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md`](../../.github/ISSUE_TEMPLATE/ISSUE_GUIDE.md#milestones).
 
 ## Linking an issue
 

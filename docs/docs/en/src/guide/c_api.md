@@ -8,6 +8,11 @@ that want opaque handles and plain C functions. The header can be included from 
 The C API is versioned with `VSAG_C_API_VERSION`; a binding should compare it with
 `vsag_c_api_version()` when it loads the library.
 
+A standalone C archive for Linux x86_64 (`vsag-c-<version>-linux-x86_64.tar.gz`) ships the
+C headers, `libvsag_c.so` and their runtime requirements, so a pure C program can consume
+VSAG without a C++ toolchain. See
+[Standalone C archive](../development/building.md#standalone-c-archive).
+
 ## Conventions
 
 - **Opaque handles:** `vsag_index_t`, `vsag_dataset_t`, `vsag_filter_t`, `vsag_search_result_t`

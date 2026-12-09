@@ -146,6 +146,91 @@ private:
 
 }  // namespace
 
+TEST_CASE("FlattenDataCell prefetch stride follows storage type", "[ut][FlattenDataCell]") {
+    using Quantizer = FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>;
+    FlattenDataCell<Quantizer, FixedLayout<MemoryIO>> memory_cell;
+    FlattenDataCell<Quantizer, FailingBatchLayout> file_cell;
+    REQUIRE(memory_cell.prefetch_stride_code_ == 6);
+    REQUIRE(file_cell.prefetch_stride_code_ == 1);
+}
+
+TEST_CASE("SQ8 pairwise tiles preserve stored L2 distances", "[ut][FlattenDataCell][sq8_tile]") {
+    auto io = GENERATE("memory_io", "block_memory_io");
+    const uint64_t dim = GENERATE(13, 16, 65, 960);
+    auto json = JsonType::Parse(R"({"io_params":{"type":"memory_io"},
+                                  "quantization_params":{"type":"sq8"}})");
+    json["io_params"]["type"].SetString(io);
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(json);
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto cell = FlattenInterface::MakeInstance(param, common);
+    auto* tile = dynamic_cast<FlattenPairwiseDistanceInterface*>(cell.get());
+    REQUIRE(tile != nullptr);
+    constexpr InnerIdType count = 75;
+    auto data = fixtures::generate_vectors(count, dim, 42);
+    cell->Train(data.data(), count);
+    cell->BatchInsertVector(data.data(), count);
+    std::vector<InnerIdType> targets(count);
+    for (InnerIdType i = 0; i < count; ++i) targets[i] = (i * 19) % count;
+    const std::array<InnerIdType, 5> sources{70, 2, 13, 2, 49};
+    for (const auto diagonal : std::array<std::optional<uint64_t>, 3>{std::nullopt, 0, 68}) {
+        std::vector<float> expected(sources.size() * count, -1);
+        auto actual = expected;
+        for (uint64_t row = 0; row < sources.size(); ++row) {
+            const auto end = diagonal ? *diagonal + row : count;
+            for (uint64_t col = 0; col < end; ++col)
+                expected[row * count + col] = cell->ComputePairVectors(sources[row], targets[col]);
+        }
+        REQUIRE(tile->ComputePairwiseTile(sources, targets, actual.data(), diagonal));
+        REQUIRE(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0);
+    }
+    cell->SetExternalReadMutexArray(std::make_shared<PointsMutex>(count, common.allocator_.get()));
+    std::vector<float> output(sources.size() * count);
+    REQUIRE_FALSE(tile->ComputePairwiseTile(sources, targets, output.data(), 0));
+}
+
+TEST_CASE("FlattenDataCell prefetch defaults follow code size", "[ut][FlattenDataCell]") {
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(JsonType::Parse(R"({
+        "io_params": {"type": "block_memory_io"},
+        "quantization_params": {"type": "fp32"}
+    })"));
+    IndexCommonParam common_param;
+    common_param.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    // 64 floats are 256 bytes: a short code, prefetched one line at a time, 6 codes ahead.
+    common_param.dim_ = 64;
+    auto short_code = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE(short_code->code_size_ == 256);
+    REQUIRE(short_code->prefetch_stride_code_ == 6);
+    REQUIRE(short_code->prefetch_depth_code_ == 1);
+
+    // 65 floats are 260 bytes: a medium code, prefetched whole (5 lines), 4 codes ahead.
+    common_param.dim_ = 65;
+    auto medium_code = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE(medium_code->code_size_ == 260);
+    REQUIRE(medium_code->prefetch_stride_code_ == 4);
+    REQUIRE(medium_code->prefetch_depth_code_ == 5);
+
+    // 256 floats are 1024 bytes: the longest code that is still prefetched whole (16 lines).
+    common_param.dim_ = 256;
+    auto longest_whole_code = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE(longest_whole_code->code_size_ == 1024);
+    REQUIRE(longest_whole_code->prefetch_stride_code_ == 4);
+    REQUIRE(longest_whole_code->prefetch_depth_code_ == 16);
+
+    // 257 floats are 1028 bytes: a long code keeps the generic defaults.
+    common_param.dim_ = 257;
+    auto long_code = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE(long_code->code_size_ == 1028);
+    REQUIRE(long_code->prefetch_stride_code_ == 1);
+    REQUIRE(long_code->prefetch_depth_code_ == 1);
+}
+
 TEST_CASE("FlattenDataCell rejects invalid distance reads", "[ut][Flatten][invalid_reads]") {
     IndexCommonParam common;
     common.dim_ = 8;
@@ -862,6 +947,7 @@ TEST_CASE("RaBitQSplitDataCell fused residual clusters", "[ut][RaBitQSplitDataCe
 }
 
 TEST_CASE("RaBitQSplitDataCell native fused bit splits", "[ut][RaBitQSplitDataCell]") {
+    const bool external = GENERATE(false, true);
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     constexpr uint32_t cluster_count = 16;
     constexpr InnerIdType count = 64;
@@ -926,8 +1012,11 @@ TEST_CASE("RaBitQSplitDataCell native fused bit splits", "[ut][RaBitQSplitDataCe
         graph_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
         graph_param->max_degree_ = 8;
         graph_param->init_max_capacity_ = 4;
-        auto graph = std::make_shared<HGraphRaBitQFusedDataCell>(
-            graph_param, split->OneBitCodeSize(), split->SupplementCodeSize(), common_param);
+        auto graph = std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
+                                                                 split->OneBitCodeSize(),
+                                                                 split->SupplementCodeSize(),
+                                                                 common_param,
+                                                                 external ? split : nullptr);
         split->AttachFusedCodeStorage(graph.get());
         auto optimized_build = std::dynamic_pointer_cast<FlattenOptimizedBuildInterface>(flatten);
         REQUIRE(optimized_build != nullptr);
@@ -1090,6 +1179,17 @@ TEST_CASE("RaBitQSplitDataCell native fused bit splits", "[ut][RaBitQSplitDataCe
                                                                   nullptr));
             }
         }
+
+        const std::array<InnerIdType, 5> ids{2, 0, 1, 2, 0};
+        std::array<float, 5> expected{}, actual{};
+        flatten->Query(expected.data(), computer, ids.data(), ids.size(), nullptr);
+        flatten->QueryWithDistanceFilter(actual.data(),
+                                         computer,
+                                         ids.data(),
+                                         ids.size(),
+                                         std::numeric_limits<float>::max(),
+                                         nullptr);
+        REQUIRE(actual == expected);
 
         constexpr InnerIdType alias_id = 3;
         flatten->InsertVector(encoded_vectors.data(), alias_id);

@@ -1,0 +1,61 @@
+name: Set up a hosted compiler cache
+description: Restore a weekly generation of a compatible Linux compiler cache.
+inputs:
+  lane:
+    description: Stable build configuration name
+    required: true
+outputs:
+  key:
+    description: Exact key for the current generation
+    value: ${{ steps.identity.outputs.key }}
+  hit:
+    description: Whether the current generation already exists
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Identify the compiler cache generation
+      id: identity
+      shell: bash
+      env:
+        LANE: ${{ inputs.lane }}
+        CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'Makefile', 'cmake/**', 'extern/**/*.cmake', 'docker/Dockerfile.*', 'scripts/deps/install_toolchain_ubuntu.sh', '.circleci/fresh_ci_cache.commit') }}
+        LEGACY_ARM_KEY: ccache-build-aarch-${{ hashFiles('./CMakeLists.txt') }}-${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}-
+      run: |
+        set -euo pipefail
+        case "$LANE" in
+          arm64-asan|x86-asan-mkl|x86-asan-openblas-source|x86-tsan-system|x86-tsan-nightly) max_size=2G ;;
+          x86-asan-simd-avx|x86-asan-simd-sse|x86-asan-simd-generic) max_size=512M ;;
+          *) echo 'Unknown compiler cache lane' >&2; exit 1 ;;
+        esac
+        [[ "$CONFIG_HASH" =~ ^[0-9a-f]{64}$ ]]
+        fingerprint=$({
+          printf '%s\n' "$CONFIG_HASH" "$(uname -m)" "${CC:-gcc}" "${CXX:-g++}"
+          "${CC:-gcc}" --version
+          "${CXX:-g++}" --version
+          cat /etc/os-release
+        } | sha256sum | cut -d ' ' -f 1)
+        prefix="vsag-ccache-v2-$LANE-$fingerprint-"
+        {
+          echo "key=${prefix}$(date -u +%G-W%V)"
+          echo "max-size=$max_size"
+          echo 'restore-keys<<VSAG_CACHE_PREFIXES'
+          echo "$prefix"
+          if [[ "$LANE" == arm64-asan ]]; then echo "$LEGACY_ARM_KEY"; fi
+          echo 'VSAG_CACHE_PREFIXES'
+        } >> "$GITHUB_OUTPUT"
+    - name: Restore hosted compiler cache
+      id: restore
+      continue-on-error: true
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ${{ steps.identity.outputs.key }}
+        restore-keys: ${{ steps.identity.outputs.restore-keys }}
+    - name: Configure ccache
+      uses: hendrikmuhs/ccache-action@v1.2.25
+      with:
+        job-summary: ${{ env.VSAG_DAILY_AGGREGATE != '1' && 'CCache Statistics' || '' }}
+        max-size: ${{ steps.identity.outputs.max-size }}
+        restore: false
+        save: false

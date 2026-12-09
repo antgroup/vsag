@@ -79,7 +79,7 @@ PCA、ROM/FHT 或 RaBitQ 量化。scalar record 与 code-sum 数组都会在
 `Build` 返回前释放。总位数为 8 时，scalar 与 packed payload 大小相同；
 总位数更低时会以额外构建内存换取更快的构图距离计算。
 
-Pyramid 的首次普通 `Build`（NSW 和 ODescent）同样复用上述 scalar SIMD 构图路径，包含 `3+5` split 配置。构图使用完整 `x+y` 位码的对称距离，构建完成后一次性打包为 filter/supplement records 并释放临时存储。关闭 `fast_encode_rabitq` 会回退到原有构建路径；命中 Build Cache 的构建和后续 `Add` 不启用该临时构建模式。Pyramid 在存储已预分配且 IO 支持时并行编码，否则顺序编码；两种情况都使用 scalar SIMD 构图。Pyramid 不需要设置 HGraph 专用的 `rabitq_fused_datacell`。
+Pyramid 的首次普通 `Build`（NSW 和 ODescent）同样复用上述 scalar SIMD 构图路径，包含 `3+5` split 配置。构图使用完整 `x+y` 位码的对称距离，构建完成后一次性打包为 filter/supplement records 并释放临时存储。关闭 `fast_encode_rabitq` 会回退到原有构建路径；命中 Build Cache 的构建和后续 `Add` 不启用该临时构建模式。Pyramid 在存储已预分配且 IO 支持时并行编码，否则顺序编码；两种情况都使用 scalar SIMD 构图。可选的融合根图布局见 [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split)。
 
 ```json
 {

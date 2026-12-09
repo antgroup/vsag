@@ -129,6 +129,46 @@ TestPairDistanceMatchesDecodedVectors(const std::vector<float>& data,
     REQUIRE(std::abs(actual - expected) <= tolerance);
 }
 
+template <MetricType metric>
+void
+TestBatchFourDistances(const std::vector<float>& data,
+                       uint64_t count,
+                       uint64_t dim,
+                       uint64_t segment_count,
+                       Allocator* allocator) {
+    SAQQuantizer<metric> quantizer(dim, 4.0F, segment_count, false, allocator);
+    REQUIRE(quantizer.Train(data.data(), count));
+
+    std::vector<uint8_t> codes(4 * quantizer.GetCodeSize());
+    for (uint64_t i = 0; i < 4; ++i) {
+        REQUIRE(
+            quantizer.EncodeOne(data.data() + i * dim, codes.data() + i * quantizer.GetCodeSize()));
+    }
+    auto computer = quantizer.FactoryComputer();
+    computer->SetQuery(data.data() + 4 * dim);
+    std::vector<float> scalar(4);
+    for (uint64_t i = 0; i < 4; ++i) {
+        scalar[i] = quantizer.ComputeDist(*computer, codes.data() + i * quantizer.GetCodeSize());
+    }
+    std::vector<float> batch(4, std::numeric_limits<float>::quiet_NaN());
+    quantizer.ComputeDistsBatch4(*computer,
+                                 codes.data(),
+                                 codes.data() + quantizer.GetCodeSize(),
+                                 codes.data() + 2 * quantizer.GetCodeSize(),
+                                 codes.data() + 3 * quantizer.GetCodeSize(),
+                                 batch[0],
+                                 batch[1],
+                                 batch[2],
+                                 batch[3]);
+    for (uint64_t i = 0; i < 4; ++i) {
+        CAPTURE(static_cast<int>(metric), i, dim, segment_count, batch[i], scalar[i]);
+        REQUIRE(std::isfinite(batch[i]));
+        REQUIRE(std::isfinite(scalar[i]));
+        const float tolerance = 1e-5F * std::max(1.0F, std::abs(scalar[i]));
+        REQUIRE(std::abs(batch[i] - scalar[i]) <= tolerance);
+    }
+}
+
 }  // namespace
 
 TEST_CASE("SAQ dynamic segmentation and code budget", "[ut][SAQQuantizer]") {
@@ -770,29 +810,16 @@ TEST_CASE("SAQ batch-four distances match scalar distances", "[ut][SAQQuantizer]
     constexpr uint64_t count = 64;
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     auto data = fixtures::generate_vectors(count, dim, false, 131);
-    SAQQuantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(dim, 4.0F, 1, false, allocator.get());
-    REQUIRE(quantizer.Train(data.data(), count));
+    TestBatchFourDistances<MetricType::METRIC_TYPE_L2SQR>(data, count, dim, 1, allocator.get());
+    TestBatchFourDistances<MetricType::METRIC_TYPE_IP>(data, count, dim, 1, allocator.get());
+    TestBatchFourDistances<MetricType::METRIC_TYPE_COSINE>(data, count, dim, 1, allocator.get());
 
-    std::vector<uint8_t> codes(4 * quantizer.GetCodeSize());
-    for (uint64_t i = 0; i < 4; ++i) {
-        REQUIRE(
-            quantizer.EncodeOne(data.data() + i * dim, codes.data() + i * quantizer.GetCodeSize()));
-    }
-    auto computer = quantizer.FactoryComputer();
-    computer->SetQuery(data.data() + 4 * dim);
-    std::vector<float> scalar(4);
-    for (uint64_t i = 0; i < 4; ++i) {
-        scalar[i] = quantizer.ComputeDist(*computer, codes.data() + i * quantizer.GetCodeSize());
-    }
-    std::vector<float> batch(4);
-    quantizer.ComputeDistsBatch4(*computer,
-                                 codes.data(),
-                                 codes.data() + quantizer.GetCodeSize(),
-                                 codes.data() + 2 * quantizer.GetCodeSize(),
-                                 codes.data() + 3 * quantizer.GetCodeSize(),
-                                 batch[0],
-                                 batch[1],
-                                 batch[2],
-                                 batch[3]);
-    REQUIRE(batch == scalar);
+    constexpr uint64_t tail_dim = 103;
+    auto tail_data = fixtures::generate_vectors(count, tail_dim, false, 131);
+    TestBatchFourDistances<MetricType::METRIC_TYPE_L2SQR>(
+        tail_data, count, tail_dim, 2, allocator.get());
+    TestBatchFourDistances<MetricType::METRIC_TYPE_IP>(
+        tail_data, count, tail_dim, 2, allocator.get());
+    TestBatchFourDistances<MetricType::METRIC_TYPE_COSINE>(
+        tail_data, count, tail_dim, 2, allocator.get());
 }

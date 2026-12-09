@@ -1,0 +1,263 @@
+name: PR CI Emergency Override
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+  checks: write
+  actions: read
+
+jobs:
+  emergency-override:
+    # Runs only on canonical main; never checks out or executes PR code.
+    if: github.repository == 'antgroup/vsag' && github.event.issue.pull_request && contains(github.event.comment.body, '/ci emergency-run')
+    name: Record PR CI Emergency Override
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        id: override
+        with:
+          script: |
+            // BEGIN EMERGENCY OVERRIDE
+            if (context.repo.owner !== 'antgroup' || context.repo.repo !== 'vsag') {
+              core.info('Emergency override applies only to canonical antgroup/vsag.');
+              return;
+            }
+            if (context.eventName !== 'issue_comment' || context.payload.action !== 'created') {
+              core.info('Ignoring non-created issue_comment event.');
+              return;
+            }
+            const runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || '1');
+            if (!Number.isSafeInteger(runAttempt) || runAttempt > 1) {
+              core.setFailed(
+                'Emergency CI override rejected: workflow reruns cannot renew an override. An administrator must post a new /ci emergency-run command comment.'
+              );
+              return;
+            }
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
+            const repositoryId = context.payload.repository?.id;
+            if (!issue?.pull_request || !Number.isSafeInteger(issue.number) || issue.number < 1 ||
+                !comment || !Number.isSafeInteger(comment.id) || comment.id < 1 ||
+                !Number.isSafeInteger(repositoryId) || repositoryId < 1) {
+              core.setFailed('Missing pull request or comment identity for emergency override.');
+              return;
+            }
+            const trimmed = typeof comment.body === 'string' ? comment.body.trim() : '';
+            if (!/^\/ci[ \t]+emergency-run(?:\s|$)/.test(trimmed)) {
+              core.info('Comment mentions /ci emergency-run outside a command; ignoring.');
+              return;
+            }
+
+            const prNumber = issue.number;
+            const commentId = comment.id;
+            const actor = comment.user?.login;
+            const actorId = comment.user?.id;
+            const actorType = comment.user?.type;
+            const triggeringActor = process.env.GITHUB_TRIGGERING_ACTOR || context.actor || '';
+            const grantedAt = typeof comment.created_at === 'string' ? comment.created_at : '';
+            const runUrl = `${context.serverUrl || 'https://github.com'}/antgroup/vsag/actions/runs/${context.runId}`;
+
+            const replyAndFail = async (message) => {
+              try {
+                await github.rest.issues.createComment({
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  issue_number: prNumber,
+                  body: message,
+                });
+              } catch (replyError) {
+                const status = Number.isInteger(replyError?.status) ? ` (HTTP ${replyError.status})` : '';
+                core.warning(`Failed to post emergency override reply${status}.`);
+              }
+              core.setFailed(message);
+            };
+
+            if (actorType !== 'User' || typeof actor !== 'string' ||
+                !/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(actor) ||
+                !Number.isSafeInteger(actorId) || actorId < 1) {
+              await replyAndFail('Emergency CI override rejected: command must be issued by a GitHub user account.');
+              return;
+            }
+            if (!triggeringActor || triggeringActor.toLowerCase() !== actor.toLowerCase()) {
+              await replyAndFail(
+                `Emergency CI override rejected: triggering actor (@${triggeringActor || 'unknown'}) must match command author (@${actor}).`
+              );
+              return;
+            }
+            if (!grantedAt || !Number.isFinite(Date.parse(grantedAt))) {
+              await replyAndFail('Emergency CI override rejected: comment creation timestamp is unavailable.');
+              return;
+            }
+
+            let stage = 'verify administrator permission';
+            try {
+              const {data: perm} = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner: 'antgroup',
+                repo: 'vsag',
+                username: actor,
+              });
+              if (perm?.permission !== 'admin') {
+                await replyAndFail(
+                  `Emergency CI override rejected for @${actor}: repository administrator (\`admin\`) permission on \`antgroup/vsag\` is required.`
+                );
+                return;
+              }
+
+              stage = 'parse command';
+              const match = trimmed.match(/^\/ci[ \t]+emergency-run[ \t]+([0-9a-f]{40})[ \t]+([^\r\n]+)$/);
+              const reason = match ? match[2].trim() : '';
+              if (!match || reason.length < 1 || reason.length > 500 || /[\x00-\x1f\x7f]/.test(reason)) {
+                await replyAndFail(
+                  'Emergency CI override rejected: expected a single-line command `/ci emergency-run <40-char-lowercase-head-sha> <reason>` (reason 1-500 printable characters).'
+                );
+                return;
+              }
+              const requestedSha = match[1];
+
+              stage = 'read PR';
+              const {data: pr} = await github.rest.pulls.get({
+                owner: 'antgroup',
+                repo: 'vsag',
+                pull_number: prNumber,
+              });
+              if (pr.state !== 'open') {
+                await replyAndFail(`Emergency CI override rejected: PR #${prNumber} is not open (state: \`${pr.state}\`).`);
+                return;
+              }
+              if (pr.base?.repo?.full_name !== 'antgroup/vsag' || pr.base?.ref !== 'main') {
+                await replyAndFail(`Emergency CI override rejected: PR #${prNumber} does not target \`antgroup/vsag:main\`.`);
+                return;
+              }
+              if (pr.draft) {
+                await replyAndFail(`Emergency CI override rejected: PR #${prNumber} is still a draft. Mark it ready for review first.`);
+                return;
+              }
+              if (pr.head?.sha !== requestedSha) {
+                await replyAndFail(
+                  `Emergency CI override rejected: requested SHA \`${requestedSha}\` does not match current PR head \`${pr.head?.sha}\`. Re-issue the command with the exact current head SHA.`
+                );
+                return;
+              }
+
+              stage = 'create override check run';
+              const payload = {
+                schemaVersion: 1,
+                repository: 'antgroup/vsag',
+                repositoryId: String(repositoryId),
+                pullRequest: String(prNumber),
+                headSha: requestedSha,
+                actor,
+                actorId: String(actorId),
+                reason,
+                commentId: String(commentId),
+                workflowRunId: String(context.runId),
+                grantedAt,
+              };
+              const text = JSON.stringify(payload);
+              if (text.length > 4096) {
+                await replyAndFail('Emergency CI override rejected: serialized audit payload exceeds size limit.');
+                return;
+              }
+              const externalId = `override/pr/${repositoryId}/${prNumber}/${requestedSha}/${commentId}`;
+              const summaryLines = [
+                `Emergency PR CI override recorded for PR #${prNumber} at pinned head SHA \`${requestedSha}\`.`,
+                '',
+                `- **Administrator:** @${actor} (ID \`${actorId}\`)`,
+                `- **Reason:** ${reason}`,
+                `- **Comment:** ${comment.html_url || `#${commentId}`}`,
+                `- **Audit Run:** ${runUrl}`,
+                `- **Recorded At:** ${grantedAt}`,
+                '',
+                'This override bypasses only the dual-bot review wait. All applicable CI checks, fork workflow approvals, Team workflow digest verification, and `PR CI Gate` remain required.',
+              ];
+              const {data: checkRun} = await github.rest.checks.create({
+                owner: 'antgroup',
+                repo: 'vsag',
+                name: 'PR CI Emergency Override',
+                head_sha: requestedSha,
+                status: 'completed',
+                conclusion: 'neutral',
+                external_id: externalId,
+                output: {
+                  title: `Emergency CI override granted by @${actor}`,
+                  summary: summaryLines.join('\n'),
+                  text,
+                },
+              });
+
+              let prCiRunLink = '';
+              try {
+                const {data: runsData} = await github.rest.actions.listWorkflowRuns({
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  workflow_id: 'pr-ci.yml',
+                  head_sha: requestedSha,
+                  per_page: 50,
+                });
+                const sameShaRuns = (runsData.workflow_runs || [])
+                  .filter(r => r.head_sha === requestedSha)
+                  .sort((a, b) => (b.id || 0) - (a.id || 0));
+                // Prefer pull_request runs bound to prNumber so multi-PR SHAs never direct
+                // the administrator to rerun another PR.
+                const prEventRuns = sameShaRuns.filter(r => r.event === 'pull_request');
+                let eligibleRun = prEventRuns.find(r =>
+                  Array.isArray(r.pull_requests) && r.pull_requests.some(p => p?.number === prNumber)
+                );
+                if (!eligibleRun) {
+                  // Fork PR workflow runs can omit pull_requests; only fall back when this
+                  // commit is uniquely associated with prNumber.
+                  const {data: assocPrs} = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                    owner: 'antgroup',
+                    repo: 'vsag',
+                    commit_sha: requestedSha,
+                  });
+                  const matchingPrs = (assocPrs || []).filter(p => p?.head?.sha === requestedSha);
+                  if (matchingPrs.length === 1 && matchingPrs[0]?.number === prNumber) {
+                    eligibleRun = prEventRuns.find(r =>
+                      !Array.isArray(r.pull_requests) || r.pull_requests.length === 0
+                    );
+                  }
+                }
+                if (eligibleRun?.html_url) {
+                  prCiRunLink = `\n- **Override-capable PR CI Run:** ${eligibleRun.html_url}`;
+                }
+              } catch (lookupError) {
+                const status = Number.isInteger(lookupError?.status) ? ` (HTTP ${lookupError.status})` : '';
+                core.warning(`Could not look up existing PR CI run${status}.`);
+              }
+
+              stage = 'post confirmation comment';
+              const confirmation = [
+                `Emergency CI override recorded for \`${requestedSha}\`.`,
+                '',
+                `- **Administrator:** @${actor}`,
+                `- **Reason:** ${reason}`,
+                `- **Override Check Run:** ${checkRun?.html_url || 'PR CI Emergency Override'}${prCiRunLink}`,
+                '',
+                'Next step: open the `pull_request` PR CI run for this commit (not an unrelated review run) and select **Re-run all jobs** to start full CI. Pushing a new commit automatically invalidates this override.',
+              ].join('\n');
+              await github.rest.issues.createComment({
+                owner: 'antgroup',
+                repo: 'vsag',
+                issue_number: prNumber,
+                body: confirmation,
+              });
+              if (core.summary) {
+                await core.summary
+                  .addHeading('PR CI Emergency Override Recorded', 2)
+                  .addRaw(summaryLines.join('\n') + '\n')
+                  .write();
+              }
+              core.setOutput('head_sha', requestedSha);
+              core.setOutput('actor', actor);
+              core.setOutput('external_id', externalId);
+            } catch (error) {
+              const status = Number.isInteger(error?.status) ? ` (HTTP ${error.status})` : '';
+              core.setFailed(`Emergency override failed at ${stage}${status}.`);
+            }
+            // END EMERGENCY OVERRIDE

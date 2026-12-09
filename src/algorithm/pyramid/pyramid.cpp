@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -30,16 +31,19 @@
 #include "analyzer/analyzer.h"
 #include "analyzer/pyramid_analyzer.h"
 #include "datacell/compressed_graph_datacell_parameter.h"
+#include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_build_utils.h"
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/flatten_interface.h"
 #include "datacell/graph_datacell_parameter.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "dataset_impl.h"
 #include "impl/distance_provider_for_graph.h"
 #include "impl/graph_build_helper.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/odescent/odescent_graph_builder.h"
 #include "impl/pipnn/pipnn_graph_builder.h"
+#include "impl/pipnn/pipnn_incremental.h"
 #include "impl/pruning_strategy.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "io/common/io_parameter.h"
@@ -56,21 +60,6 @@
 #include "utils/slow_task_timer.h"
 #include "utils/util_functions.h"
 namespace vsag {
-
-namespace {
-
-uint64_t
-hash_construction_code(const uint8_t* data, uint64_t size) {
-    // FNV-1a over CompareVectors' exact construction-code bytes. Callers retain
-    // their acquired code lease for the entire call, including unavailable-code handling.
-    uint64_t hash = 14695981039346656037ULL;
-    for (uint64_t byte = 0; byte < size; ++byte) {
-        hash = (hash ^ data[byte]) * 1099511628211ULL;
-    }
-    return hash;
-}
-
-}  // namespace
 
 namespace {
 
@@ -257,6 +246,52 @@ Pyramid::create_root_node(const GraphInterfaceParamPtr& child_graph_param,
         root->enable_routing(make_route_graph_param(child_graph_param));
     }
     return root;
+}
+
+void
+Pyramid::init_fused_root() {
+    // A vector may belong to many paths. Store the shared codes once, alongside the
+    // lexicographically first root. This selects the same owner even when a reader
+    // lists named hierarchies in a different order.
+    const auto owner = std::min_element(
+        hierarchies_.begin(), hierarchies_.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.first < rhs.first;
+        });
+    auto& root = *owner->second->root;
+    auto graph_param = std::dynamic_pointer_cast<GraphDataCellParameter>(make_root_graph_param(
+        root.child_graph_param_, GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_FLAT));
+    CHECK_ARGUMENT(graph_param->max_degree_ == 64, "Pyramid fused root requires max_degree=64");
+    const bool supports_fused_metric = common_param_.metric_ == MetricType::METRIC_TYPE_L2SQR ||
+                                       common_param_.metric_ == MetricType::METRIC_TYPE_IP;
+    CHECK_ARGUMENT(supports_fused_metric, "Pyramid fused split requires L2 or IP");
+    fused_codes_ = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(base_codes_);
+    CHECK_ARGUMENT(fused_codes_ != nullptr, "Pyramid fused root requires RaBitQ split codes");
+    fused_root_ = std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
+                                                              fused_codes_->OneBitCodeSize(),
+                                                              fused_codes_->SupplementCodeSize(),
+                                                              common_param_,
+                                                              fused_codes_);
+    fused_codes_->AttachFusedCodeStorage(fused_root_.get());
+    root.graph_param_ = graph_param;
+    root.graph_ = fused_root_;
+    root.owns_shared_codes_ = true;
+    fused_searcher_ = std::make_unique<HGraphRaBitQSearcher>(common_param_, points_mutex_);
+}
+
+void
+Pyramid::restore_fused_model() {
+    if (fused_root_ == nullptr) {
+        return;
+    }
+    const auto code_count = base_codes_->TotalCount();
+    CHECK_ARGUMENT(fused_root_->TotalCount() <= code_count, "fused Pyramid root is missing codes");
+    CHECK_ARGUMENT(code_count <= fused_root_->Capacity(),
+                   "fused Pyramid codes exceed root capacity");
+    if (!fused_root_->CodecModel().empty()) {
+        fused_codes_->ImportFusedCodec(fused_root_->CodecModel());
+    } else {
+        CHECK_ARGUMENT(code_count == 0, "missing fused Pyramid codec");
+    }
 }
 
 int
@@ -638,6 +673,36 @@ Pyramid::run_parallel_insertions(
     drain_futures(futures, submit_exception);
 }
 
+FlattenInterfacePtr
+Pyramid::existing_route_build_codes() const {
+    const bool use_precise = has_precise_reorder();
+    auto codes = construction_codes();
+    const auto& params = static_cast<const PyramidParameters&>(*create_param_ptr_);
+    const auto& quantizer =
+        (use_precise ? params.precise_codes_param : params.base_codes_param)->quantizer_parameter;
+    const auto tq = std::dynamic_pointer_cast<TransformQuantizerParameter>(quantizer);
+    // Plain base split follows HGraph's raw/SQ8 routing policy. Precise split and
+    // transformed split stores can supply their own symmetric distances.
+    if (codes->SupportSplitCodeStorage() and (use_precise or tq != nullptr)) {
+        return codes;
+    }
+    const auto name = tq ? tq->GetBottomQuantizationName() : quantizer->GetTypeName();
+    return name == QUANTIZATION_TYPE_VALUE_RABITQ ? raw_vector_ : codes;
+}
+
+bool
+Pyramid::needs_scalar_build_codes() const {
+    if (fused_root_ == nullptr || graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
+        return true;
+    }
+    // Fused PiPNN builds the bottom graph from input rows. The remaining consumer
+    // can only be an ODescent route using this same store; incremental routes use rows.
+    return !pipnn_param_.incremental_add && existing_route_build_codes() == construction_codes() &&
+           std::any_of(hierarchies_.begin(), hierarchies_.end(), [](const auto& item) {
+               return item.second->root->has_routing();
+           });
+}
+
 std::vector<int64_t>
 Pyramid::build_by_batch_graph(const DatasetPtr& base) {
     const int64_t input_count = base->GetNumElements();
@@ -664,6 +729,23 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
     }
     const auto data_num = static_cast<int64_t>(input_indices.size());
 
+    const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
+        if (data_num == input_count) {
+            ParallelBatchInsertVector(codes,
+                                      static_cast<InnerIdType>(data_num),
+                                      nullptr,
+                                      this->thread_pool_.get(),
+                                      this->build_thread_count_,
+                                      [this, data_vectors](InnerIdType begin) {
+                                          return element_ptr(data_vectors, begin);
+                                      });
+            return;
+        }
+        for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
+            codes->InsertVector(element_ptr(data_vectors, input_indices[inner_id]), inner_id);
+        }
+    };
+
     // A datacell's initial logical capacity may not have physical backing yet. As in
     // prepare_add_batch(), parallel writes are safe only after Resize actually grows each store.
     const bool storage_preallocated =
@@ -681,28 +763,12 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         }
     }
 
-    if (optimized_build_codes_ != nullptr) {
+    if (optimized_build_codes_ != nullptr || fused_root_ != nullptr) {
         AddBatch batch(allocator_);
         batch.storage_preallocated = storage_preallocated;
         batch.input_indices = input_indices;
         encode_add_batch(base, batch);
     } else {
-        const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
-            if (data_num == input_count) {
-                ParallelBatchInsertVector(codes,
-                                          static_cast<InnerIdType>(data_num),
-                                          nullptr,
-                                          this->thread_pool_.get(),
-                                          this->build_thread_count_,
-                                          [this, data_vectors](InnerIdType begin) {
-                                              return element_ptr(data_vectors, begin);
-                                          });
-                return;
-            }
-            for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
-                codes->InsertVector(element_ptr(data_vectors, input_indices[inner_id]), inner_id);
-            }
-        };
         insert_codes(base_codes_);
         if (has_precise_reorder()) {
             insert_codes(precise_codes_);
@@ -755,6 +821,9 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         // Borrow input rows in their original dtype; no full FP32 expansion.
         const bool half_input = common_param_.data_type_ == DataTypes::DATA_TYPE_FP16 ||
                                 common_param_.data_type_ == DataTypes::DATA_TYPE_BF16;
+        // Reservoir caches are only supported for FP32 input; half input always builds cold.
+        const bool cache_attempt = has_loaded_cache() and not half_input;
+        std::vector<uint8_t> global_hits(static_cast<uint64_t>(data_num), 0);
         Vector<const float*> rows(allocator_);
         Vector<const uint16_t*> half_rows(allocator_);
         if (half_input) {
@@ -774,6 +843,21 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 rows.emplace_back(static_cast<const float*>(row));
             }
         }
+        if (pipnn_param_.add_use_codes) {
+            PiPNNGraphBuilder(pipnn_param_,
+                              dim_,
+                              common_param_.metric_,
+                              allocator_,
+                              thread_pool_.get(),
+                              build_thread_count_)
+                .AppendProjections(pipnn_projections_, rows);
+        } else if (pipnn_param_.incremental_add && !pipnn_exact_codes()) {
+            pipnn_exact_rows_.Resize(rows.size(), dim_, allocator_);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                std::copy_n(rows[i], dim_, pipnn_exact_rows_.Row(i));
+            }
+        }
+        FlattenInterfacePtr route_codes;
         for (const auto& [hname, hierarchy] : hierarchies_) {
             auto pipnn_parameter = pipnn_param_;
             pipnn_parameter.alpha = hierarchy->alpha;
@@ -783,31 +867,96 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                                             allocator_,
                                             this->thread_pool_.get(),
                                             this->build_thread_count_);
-            GraphBuildFunc build_graph =
-                [&](GraphInterfacePtr& graph, const Vector<InnerIdType>& ids, uint32_t level) {
-                    // `rows` is indexed by compacted inner id while `ids` is this node's own id
-                    // list, which is a strict subset as soon as an element is missing from the
-                    // node. Remap positionally for every level rather than assuming level 0 spans
-                    // the whole [0, data_num) range: the public path API currently requires at
-                    // least one path per element, but that caller-side invariant is not something
-                    // this builder should depend on.
+            // Clang < 16 cannot capture structured bindings in lambdas, so alias `hname`.
+            const auto& hierarchy_name = hname;
+            GraphBuildFunc build_graph = [&](GraphInterfacePtr& graph,
+                                             const Vector<InnerIdType>& ids,
+                                             uint32_t level,
+                                             const std::string& node_path) {
+                // `rows` is indexed by compacted inner id while `ids` is this node's own id
+                // list, which is a strict subset as soon as an element is missing from the
+                // node. Remap positionally for every level rather than assuming level 0 spans
+                // the whole [0, data_num) range: the public path API currently requires at
+                // least one path per element, but that caller-side invariant is not something
+                // this builder should depend on.
+                if (graph == fused_root_) {
+                    // The fused slab and its external supplement grow together.
+                    graph->Resize(static_cast<InnerIdType>(data_num));
+                } else {
                     graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
-                    if (half_input) {
-                        Vector<const uint16_t*> node_rows(allocator_);
-                        node_rows.reserve(ids.size());
-                        for (const auto id : ids) {
-                            node_rows.emplace_back(half_rows[id]);
-                        }
-                        pipnn_builder.Build(graph, ids, node_rows, common_param_.data_type_);
-                    } else {
-                        Vector<const float*> node_rows(allocator_);
-                        node_rows.reserve(ids.size());
-                        for (const auto id : ids) {
-                            node_rows.emplace_back(rows[id]);
-                        }
-                        pipnn_builder.Build(graph, ids, node_rows);
+                }
+                if (half_input) {
+                    Vector<const uint16_t*> node_rows(allocator_);
+                    node_rows.reserve(ids.size());
+                    for (const auto id : ids) {
+                        node_rows.emplace_back(half_rows[id]);
+                    }
+                    pipnn_builder.Build(graph, ids, node_rows, common_param_.data_type_);
+                    return;
+                }
+                Vector<const float*> node_rows(allocator_);
+                node_rows.reserve(ids.size());
+                for (const auto id : ids) {
+                    node_rows.emplace_back(rows[id]);
+                }
+                if (pipnn_parameter.incremental_add) {
+                    auto state = std::make_shared<PiPNNIncrementalState>();
+                    pipnn_builder.UpdateFromSharedRows(graph, ids, rows, *state);
+                    pipnn_graph_states_[graph.get()] = std::move(state);
+                    return;
+                }
+                std::vector<std::string> node_sources;
+                if (source_ids != nullptr) {
+                    node_sources.reserve(ids.size());
+                    for (const auto id : ids) {
+                        node_sources.emplace_back(source_ids[input_indices[id]]);
+                    }
+                }
+                auto& graph_cache = cache_->CreateGraphCache(hierarchy_name, node_path);
+                const auto imported_snapshot = graph_cache.pipnn;
+                const uint64_t old_memory =
+                    imported_snapshot == nullptr ? 0 : imported_snapshot->GetMemoryUsage();
+                auto charge_snapshot = [&]() {
+                    if (graph_cache.pipnn != nullptr) {
+                        pipnn_cache_memory_.fetch_add(graph_cache.pipnn->GetMemoryUsage(),
+                                                      std::memory_order_release);
                     }
                 };
+                pipnn_cache_memory_.fetch_sub(old_memory, std::memory_order_acq_rel);
+                try {
+                    pipnn_builder.Build(graph,
+                                        ids,
+                                        node_rows,
+                                        source_ids == nullptr ? nullptr : &node_sources,
+                                        imported_snapshot.get(),
+                                        &graph_cache.pipnn);
+                } catch (...) {
+                    charge_snapshot();
+                    throw;
+                }
+                charge_snapshot();
+                if (cache_attempt) {
+                    const auto hits =
+                        graph_cache.pipnn == nullptr ? 0 : graph_cache.pipnn->reused_rows;
+                    build_cache_hit_memberships_ += hits;
+                    build_cache_missed_memberships_ += ids.size() - hits;
+                    if (graph_cache.pipnn != nullptr) {
+                        const auto& mask = graph_cache.pipnn->reuse_mask;
+                        for (uint64_t row = 0; row < mask.size(); ++row) {
+                            if (mask[row] != 0 and global_hits[ids[row]] == 0) {
+                                global_hits[ids[row]] = 1;
+                                ++build_cache_hit_nodes_;
+                            }
+                        }
+                    }
+                    build_cache_missed_nodes_ =
+                        static_cast<uint64_t>(data_num) - build_cache_hit_nodes_;
+                    build_cache_hit_rate_ = data_num == 0
+                                                ? 0.0F
+                                                : static_cast<float>(build_cache_hit_nodes_) /
+                                                      static_cast<float>(data_num);
+                }
+            };
             hierarchy->root->Build(build_graph);
 
             auto& root = *hierarchy->root;
@@ -816,8 +965,9 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 if (support_duplicate_) {
                     auto sampled_levels = route_levels;
                     std::fill(route_levels.begin(), route_levels.end(), -1);
+                    DuplicateGroupResolver resolver(root.graph_.get(), allocator_);
                     for (InnerIdType id = 0; id < data_num; ++id) {
-                        const auto representative = root.graph_->GetGroupId(id);
+                        const auto representative = resolver.Resolve(id);
                         route_levels[representative] =
                             std::max(route_levels[representative], sampled_levels[id]);
                     }
@@ -825,31 +975,38 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 const auto max_route = std::max_element(route_levels.begin(), route_levels.end());
                 const int max_route_level = max_route == route_levels.end() ? -1 : *max_route;
                 if (max_route != route_levels.end() and max_route_level >= 0) {
+                    if (!pipnn_parameter.incremental_add && route_codes == nullptr) {
+                        route_codes = existing_route_build_codes();
+                        if (route_codes == nullptr) {
+                            route_codes = ODescent::MakeSQ8BuildFlatten(common_param_);
+                            route_codes->Train(data_vectors, input_count);
+                            route_codes->Resize(data_num);
+                            insert_codes(route_codes);
+                        }
+                    }
                     root.entry_point_ =
                         static_cast<InnerIdType>(std::distance(route_levels.begin(), max_route));
                     root.routing_->graphs.reserve(static_cast<uint64_t>(max_route_level) + 1);
                 }
                 for (int level = 0; level <= max_route_level; ++level) {
                     Vector<InnerIdType> route_ids(allocator_);
-                    Vector<const float*> route_rows(allocator_);
-                    Vector<const uint16_t*> half_route_rows(allocator_);
                     for (InnerIdType id = 0; id < data_num; ++id) {
                         if (route_levels[id] >= level) {
                             route_ids.emplace_back(id);
-                            if (half_input) {
-                                half_route_rows.emplace_back(half_rows[id]);
-                            } else {
-                                route_rows.emplace_back(rows[id]);
-                            }
                         }
                     }
                     auto route_graph = root.make_route_graph();
                     route_graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
-                    if (half_input) {
-                        pipnn_builder.Build(
-                            route_graph, route_ids, half_route_rows, common_param_.data_type_);
+                    if (pipnn_parameter.incremental_add) {
+                        auto state = std::make_shared<PiPNNIncrementalState>();
+                        pipnn_builder.UpdateFromSharedRows(route_graph, route_ids, rows, *state);
+                        pipnn_graph_states_[route_graph.get()] = std::move(state);
                     } else {
-                        pipnn_builder.Build(route_graph, route_ids, route_rows);
+                        auto route_param = std::make_shared<ODescentParameter>(*odescent_param_);
+                        route_param->max_degree = route_graph->MaximumDegree();
+                        route_param->alpha = hierarchy->alpha;
+                        ODescent builder(route_param, route_codes, allocator_, thread_pool_.get());
+                        builder.BuildRouteGraph(route_ids, route_graph, build_thread_count_);
                     }
                     root.routing_->graphs.emplace_back(std::move(route_graph));
                 }
@@ -1195,6 +1352,36 @@ Pyramid::SearchWithRequest(const SearchRequest& request) const {
     return result;
 }
 
+DistHeapPtr
+Pyramid::search_fused_root(const IndexNode& root,
+                           const VisitedListPtr& vl,
+                           const DatasetPtr& query,
+                           InnerSearchParam params,
+                           int64_t final_topk,
+                           QueryContext& ctx) const {
+    std::shared_lock root_lock(root.mutex_);
+    if (root.status_ != IndexNode::Status::GRAPH) {
+        return nullptr;
+    }
+    bool fused_finalized = false;
+    const auto* vector = get_data(query);
+    params.rabitq_fused_computer = fused_codes_->FactoryFusedComputer(vector);
+    params.ep = root.entry_point_;
+    if (root.has_routing()) {
+        ScopedDistancePhase route_phase(ctx, DistanceEvaluationPhase::ROUTING);
+        const auto& routing_graphs = root.routing_->graphs;
+        for (uint64_t i = routing_graphs.size(); i > 0; --i) {
+            const auto& graph = routing_graphs[i - 1];
+            params.ep = fused_searcher_->Route(
+                graph, fused_root_, base_codes_, params.rabitq_fused_computer, params.ep, true);
+        }
+    }
+    params.topk = final_topk;
+    auto result = fused_searcher_->Search(
+        fused_root_, base_codes_, vl, vector, params, &ctx, nullptr, &fused_finalized);
+    return fused_finalized ? result : nullptr;
+}
+
 DatasetPtr
 Pyramid::search_impl(const DatasetPtr& query,
                      const SearchFunc& search_func,
@@ -1231,9 +1418,11 @@ Pyramid::search_impl(const DatasetPtr& query,
     if (not has_query_paths && not hierarchy_name.empty()) {
         has_query_paths = load_query_paths("");
     }
-    // NOLINTNEXTLINE(readability-simplify-boolean-expr)
-    CHECK_ARGUMENT(has_query_paths || h.root->status_ != IndexNode::Status::NO_INDEX,
-                   "query_path is required when level0 is not built");
+    if (!has_query_paths) {
+        std::shared_lock root_lock(h.root->mutex_);
+        CHECK_ARGUMENT(h.root->status_ != IndexNode::Status::NO_INDEX,
+                       "query_path is required when level0 is not built");
+    }
     CHECK_ARGUMENT(get_data(query) != nullptr, "query vectors is required");
 
     DistHeapPtr search_result = std::make_shared<StandardHeap<true, false>>(ctx.alloc, -1);
@@ -1241,6 +1430,16 @@ Pyramid::search_impl(const DatasetPtr& query,
     std::shared_lock<std::shared_mutex> lock(resize_mutex_);
     VisitedListGuard vl_guard(pool_.get());
     const VisitedListPtr& vl = vl_guard.get();
+    bool fused_finalized = false;
+    if (!has_query_paths && h.root->owns_shared_codes_ && search_param.search_mode == KNN_SEARCH &&
+        search_param.enable_rabitq_one_bit_search && !reorder_candidate_limit.has_value() &&
+        ctx.reasoning_ctx == nullptr) {
+        auto result = search_fused_root(*h.root, vl, query, search_param, final_topk, ctx);
+        if (result != nullptr) {
+            search_result = std::move(result);
+            fused_finalized = true;
+        }
+    }
     if (has_query_paths) {
         if (search_param.parallel_search_thread_count > 1 and this->thread_pool_ == nullptr) {
             std::call_once(parallel_without_pool_warned_, []() {
@@ -1252,11 +1451,11 @@ Pyramid::search_impl(const DatasetPtr& query,
         }
         search_hierarchy(
             h, search_func, vl, search_result, parsed_query_paths, search_param, ctx.reasoning_ctx);
-    } else {
+    } else if (!fused_finalized) {
         h.root->Search(search_func, vl, search_result, search_param.ef, ctx.reasoning_ctx);
     }
 
-    if (use_reorder_) {
+    if (use_reorder_ && !fused_finalized) {
         if (reorder_candidate_limit.has_value()) {
             while (search_result->Size() > reorder_candidate_limit.value()) {
                 search_result->Pop();
@@ -1335,8 +1534,13 @@ Pyramid::GetMemoryUsage() const {
 
 std::unordered_map<std::string, uint64_t>
 Pyramid::GetMemoryUsageDetail() const {
+    std::unique_lock add_lock(pipnn_add_mutex_, std::defer_lock);
+    if (pipnn_param_.incremental_add) {
+        add_lock.lock();
+    }
     std::shared_lock resize_lock(resize_mutex_);
     std::unordered_map<std::string, uint64_t> memory_usage;
+    memory_usage["pipnn_build_cache"] = pipnn_cache_memory_.load(std::memory_order_acquire);
     memory_usage["points_mutex"] = points_mutex_ == nullptr ? 0 : points_mutex_->GetMemoryUsage();
     memory_usage["pool"] = pool_ == nullptr ? 0 : pool_->GetMemoryUsage();
     memory_usage["label_table"] = label_table_ == nullptr ? 0 : label_table_->GetMemoryUsage();
@@ -1363,7 +1567,39 @@ Pyramid::GetMemoryUsageDetail() const {
     }
     memory_usage["hierarchies"] = hierarchy_memory;
     memory_usage["root_route_graphs"] = route_memory;
+    if (pipnn_projections_.projections.Size() != 0U) {
+        memory_usage["pipnn_global_sketches"] =
+            pipnn_projections_.planes.capacity() * sizeof(float) +
+            pipnn_projections_.projections.MemoryUsage() + pipnn_projections_.norms.MemoryUsage();
+    }
+    if (!pipnn_row_view_.rows.empty()) {
+        const auto& view = pipnn_row_view_;
+        memory_usage["pipnn_exact_row_view"] = view.rows.capacity() * sizeof(const float*) +
+                                               view.owned.capacity() * sizeof(FlattenCodesLease);
+        if (!view.owned.empty()) {
+            memory_usage["pipnn_exact_row_view"] +=
+                view.owned.size() * pipnn_exact_codes()->GetQuantizerCodeSize();
+        }
+    }
+    if (pipnn_exact_rows_.Size() != 0U) {
+        memory_usage["pipnn_shared_fp32"] = pipnn_exact_rows_.MemoryUsage();
+    }
+    for (const auto& [graph, state] : pipnn_graph_states_) {
+        memory_usage["pipnn_incremental"] += state->MemoryUsage();
+    }
     return memory_usage;
+}
+
+bool
+Pyramid::UpdateId(int64_t old_id, int64_t new_id) {
+    if (fused_root_ == nullptr || old_id == new_id) {
+        return InnerIndexInterface::UpdateId(old_id, new_id);
+    }
+    std::unique_lock storage_lock(resize_mutex_);
+    std::scoped_lock label_lock(label_lookup_mutex_);
+    label_table_->UpdateLabel(
+        old_id, new_id, [&](InnerIdType id) { fused_root_->SetLabel(id, new_id); });
+    return true;
 }
 
 uint32_t
@@ -1412,6 +1648,24 @@ Pyramid::Serialize(StreamWriter& writer) const {
 
     // serialize footer (introduced since v0.15)
     JsonType basic_info;
+    if (pipnn_param_.incremental_add) {
+        basic_info["pipnn_incremental_version"].SetInt(pipnn_param_.add_use_codes ? 3 : 2);
+        if (pipnn_param_.add_use_codes) {
+            if (cur_element_count_ != 0) {
+                pipnn_projections_.WriteSketches(writer);
+            }
+        } else if (!pipnn_exact_codes()) {
+            pipnn_exact_rows_.Write(writer);
+        }
+        for (auto& graph : pipnn_graphs_in_path_order()) {
+            auto it = pipnn_graph_states_.find(graph.get());
+            bool present = it != pipnn_graph_states_.end();
+            StreamWriter::WriteObj(writer, present);
+            if (present) {
+                it->second->Serialize(writer, false);
+            }
+        }
+    }
     basic_info["max_capacity"].SetInt(max_capacity_);
     basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
     write_index_footer(writer, basic_info);
@@ -1454,6 +1708,8 @@ Pyramid::deserialize_source_id_table(StreamReader& reader) {
 
 MetadataPtr
 Pyramid::collect_streaming_header() const {
+    CHECK_ARGUMENT(!pipnn_param_.incremental_add,
+                   "incremental PiPNN requires file or binary-set serialization");
     auto metadata = std::make_shared<Metadata>();
     metadata->Set("format", "vsag_stream_v1");
     metadata->Set("index_name", this->GetName());
@@ -1621,6 +1877,7 @@ Pyramid::load_streaming_body(StreamReader& reader,
 
 void
 Pyramid::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) {
+    pipnn_row_view_ = {};
     auto basic_info = metadata->Get(BASIC_INFO);
     auto max_capacity = basic_info["max_capacity"].GetInt();
     if (basic_info.Contains(INDEX_PARAM)) {
@@ -1773,13 +2030,29 @@ Pyramid::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) 
                             "Pyramid streaming serialization extra_info block is missing");
     }
 
+    restore_fused_model();
+    disable_pipnn_incremental_add();  // Streaming snapshots contain no PiPNN state.
     label_table_->TrimUnusedSlots(base_codes_->TotalCount());
     resize(max_capacity);
     this->current_memory_usage_ = static_cast<int64_t>(this->CalSerializeSize());
 }
 
 void
+Pyramid::disable_pipnn_incremental_add() {
+    if (!pipnn_param_.incremental_add) {
+        return;
+    }
+    pipnn_param_.incremental_add = false;
+    pipnn_param_.add_use_codes = false;
+    auto parameters = std::make_shared<PyramidParameters>(
+        *std::static_pointer_cast<PyramidParameters>(create_param_ptr_));
+    parameters->pipnn_param = pipnn_param_;
+    create_param_ptr_ = std::move(parameters);
+}
+
+void
 Pyramid::Deserialize(StreamReader& reader) {
+    pipnn_row_view_ = {};
     // try to deserialize footer (only in new version)
     JsonType basic_info;
     if (not read_index_footer(reader, basic_info)) {
@@ -1844,6 +2117,99 @@ Pyramid::Deserialize(StreamReader& reader) {
         extra_infos_->Deserialize(buffer_reader);
     }
 
+    restore_fused_model();
+    if (pipnn_param_.incremental_add && basic_info.Contains("pipnn_incremental_version")) {
+        const auto version = basic_info["pipnn_incremental_version"].GetInt();
+        CHECK_ARGUMENT(pipnn_param_.add_use_codes ? (version == 2 || version == 3)
+                                                  : (version == 1 || version == 2),
+                       "PiPNN snapshot distance mode does not match index configuration");
+        std::vector<uint8_t> recovered;
+        const bool migrate_exact = version == 2 && pipnn_param_.add_use_codes;
+        std::optional<uint64_t> exact_offset;
+        if (version == 3) {
+            if (cur_element_count_ != 0) {
+                pipnn_projections_.ReadSketches(buffer_reader,
+                                                cur_element_count_,
+                                                dim_,
+                                                pipnn_param_.hash_plane_count,
+                                                allocator_);
+                CHECK_ARGUMENT(
+                    pipnn_projections_.norms.Size() ==
+                        (common_param_.metric_ == MetricType::METRIC_TYPE_IP ? 0
+                                                                             : cur_element_count_),
+                    "invalid PiPNN sketch norms");
+            }
+        } else if (migrate_exact) {
+            // In v2 the shared FP32 rows precede each graph's saved projection planes.
+            // Revisit these rows after recovering the planes used by the writer.
+            if (!pipnn_exact_codes()) {
+                uint64_t elements;
+                StreamReader::ReadObj(buffer_reader, elements);
+                const auto count = static_cast<uint64_t>(cur_element_count_);
+                exact_offset = buffer_reader.GetCursor();
+                const bool valid_vector_shape =
+                    dim_ != 0 && count <= UINT64_MAX / dim_ && elements == count * dim_ &&
+                    elements <= (UINT64_MAX - *exact_offset) / sizeof(float);
+                CHECK_ARGUMENT(valid_vector_shape, "bad PiPNN shared FP32 snapshot");
+                buffer_reader.Seek(*exact_offset + elements * sizeof(float));
+            }
+        } else if (!pipnn_exact_codes()) {
+            if (version == 2) {
+                pipnn_exact_rows_.Read(buffer_reader, cur_element_count_, dim_, false, allocator_);
+            } else {
+                pipnn_exact_rows_.Resize(cur_element_count_, dim_, allocator_);
+                recovered.resize(cur_element_count_);
+            }
+        }
+        for (auto& graph : pipnn_graphs_in_path_order()) {
+            bool present = false;
+            StreamReader::ReadObj(buffer_reader, present);
+            if (present) {
+                auto state = std::make_shared<PiPNNIncrementalState>();
+                state->Deserialize(
+                    buffer_reader,
+                    cur_element_count_,
+                    dim_,
+                    pipnn_param_.hash_plane_count,
+                    std::min<uint64_t>(graph->MaxCapacity(), cur_element_count_),
+                    allocator_,
+                    version == 1 ? PiPNNVectorPayload::Restore : PiPNNVectorPayload::Absent);
+                if (pipnn_param_.add_use_codes) {
+                    if (migrate_exact && pipnn_projections_.planes.empty()) {
+                        pipnn_projections_.planes = state->planes;
+                    }
+                    CHECK_ARGUMENT(state->planes == pipnn_projections_.planes,
+                                   "inconsistent PiPNN projection planes across Pyramid graphs");
+                }
+                if (version == 1) {
+                    for (size_t i = 0; !recovered.empty() && i < state->ids.size(); ++i) {
+                        const auto id = state->ids[i];
+                        std::copy_n(state->GetVector(i), dim_, pipnn_exact_rows_.Row(id));
+                        recovered[id] = 1;
+                    }
+                    state->DropOwnedRows();
+                }
+                pipnn_graph_states_[graph.get()] = std::move(state);
+            }
+        }
+        if (migrate_exact) {
+            if (exact_offset) {
+                buffer_reader.PushSeek(*exact_offset);
+            }
+            restore_pipnn_projections_from_exact(buffer_reader);
+            if (exact_offset) {
+                buffer_reader.PopSeek();
+            }
+        }
+        // A v1 cosine flat-only member may have only a normalized query code.
+        if (std::find(recovered.begin(), recovered.end(), 0) != recovered.end()) {
+            pipnn_graph_states_.clear();
+            pipnn_exact_rows_ = {};
+            disable_pipnn_incremental_add();
+        }
+    } else {
+        disable_pipnn_incremental_add();
+    }
     resize(max_capacity);
     this->current_memory_usage_ = this->CalSerializeSize();
 }
@@ -1856,6 +2222,10 @@ Pyramid::ExportModel(const IndexCommonParam& param) const {
                             "Export model's pyramid reorder config mismatched");
     }
     this->base_codes_->ExportModel(index->base_codes_);
+    if (fused_root_ != nullptr && !fused_root_->CodecModel().empty()) {
+        index->fused_root_->SetCodecModel(fused_root_->CodecModel());
+        index->restore_fused_model();
+    }
     if (has_precise_reorder()) {
         if (index->precise_codes_ == nullptr) {
             throw VsagException(ErrorType::INTERNAL_ERROR,
@@ -1886,13 +2256,32 @@ Pyramid::validate_input_vectors(const DatasetPtr& base) const {
                    "Pyramid input representation must match index dtype");
     // Validate the last source-row offset before training or mutating index state.
     static_cast<void>(element_ptr(get_data(base), base->GetNumElements() - 1));
+    if (fused_root_ != nullptr) {
+        Vector<float> scratch(allocator_);
+        for (int64_t i = 0; i < base->GetNumElements(); ++i) {
+            const auto* row = fused_float_input(get_data(base, i), 1, scratch);
+            for (int64_t d = 0; d < dim_; ++d) {
+                CHECK_ARGUMENT(IsFiniteRaBitQValue(row[d]),
+                               "fused Pyramid requires finite vectors");
+            }
+        }
+    }
 }
 
 std::vector<int64_t>
 Pyramid::Add(const DatasetPtr& base) {
     validate_input_vectors(base);
+    return add_validated(base);
+}
+
+std::vector<int64_t>
+Pyramid::add_validated(const DatasetPtr& base) {
     if (base->GetNumElements() == 0) {
         return {};
+    }
+    std::unique_lock lock(pipnn_add_mutex_, std::defer_lock);
+    if (pipnn_param_.incremental_add) {
+        lock.lock();
     }
     auto batch = prepare_add_batch(base);
     insert_add_batch(base, batch);
@@ -1901,7 +2290,6 @@ Pyramid::Add(const DatasetPtr& base) {
 
 Pyramid::AddBatch
 Pyramid::prepare_add_batch(const DatasetPtr& base) {
-    validate_input_vectors(base);
     const int64_t data_num = base->GetNumElements();
     const auto* data_ids = base->GetIds();
     const auto* source_ids = base->GetSourceID();
@@ -1952,7 +2340,7 @@ Pyramid::prepare_add_batch(const DatasetPtr& base) {
     }
 
     if (batch.first_inner_id == 0 and not batch.input_indices.empty()) {
-        Train(base);
+        train_for_build(base);
     }
     encode_add_batch(base, batch);
     cur_element_count_ += static_cast<int64_t>(batch.input_indices.size());
@@ -1982,12 +2370,31 @@ Pyramid::encode_add_batch(const DatasetPtr& base, const AddBatch& batch) {
     const auto* data_vectors = get_data(base);
     const auto* extra_infos = base->GetExtraInfos();
     const auto extra_info_size = extra_info_size_;
-    const auto encode_range = [this, data_vectors, extra_infos, extra_info_size, &batch](
+    const auto* labels = base->GetIds();
+    const auto encode_range = [this, data_vectors, labels, extra_infos, extra_info_size, &batch](
                                   uint64_t begin, uint64_t end) {
+        Vector<float> scratch(allocator_);
+        Vector<uint8_t> code(allocator_);
+        RaBitQEncodeWorkspace encode_workspace(allocator_);
+        if (fused_root_ != nullptr) {
+            code.resize(fused_codes_->OneBitCodeSize() + fused_codes_->SupplementCodeSize());
+        }
         for (uint64_t offset = begin; offset < end; ++offset) {
             const auto input_index = batch.input_indices[offset];
             const auto* vector = element_ptr(data_vectors, static_cast<int64_t>(input_index));
             const auto inner_id = static_cast<InnerIdType>(batch.first_inner_id + offset);
+            if (fused_root_ != nullptr) {
+                auto* supplement = code.data() + fused_codes_->OneBitCodeSize();
+                uint32_t cluster = 0;
+                CHECK_ARGUMENT(fused_codes_->EncodeFused(fused_float_input(vector, 1, scratch),
+                                                         code.data(),
+                                                         supplement,
+                                                         &cluster,
+                                                         &encode_workspace),
+                               "failed to encode fused Pyramid row");
+                fused_root_->SetNodeCodes(
+                    inner_id, labels[input_index], cluster, code.data(), supplement);
+            }
             base_codes_->InsertVector(vector, inner_id);
             if (has_precise_reorder()) {
                 precise_codes_->InsertVector(vector, inner_id);
@@ -2030,10 +2437,118 @@ Pyramid::encode_add_batch(const DatasetPtr& base, const AddBatch& batch) {
     }
 }
 
+FlattenInterfacePtr
+Pyramid::pipnn_exact_codes() const {
+    for (const auto& codes : {base_codes_, raw_vector_, precise_codes_}) {
+        if (codes && codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32 &&
+            (common_param_.metric_ != MetricType::METRIC_TYPE_COSINE ||
+             codes->GetQuantizerCodeSize() == (dim_ + 1) * sizeof(float))) {
+            return codes;
+        }
+    }
+    return nullptr;
+}
+
+void
+Pyramid::restore_pipnn_projections_from_exact(StreamReader& reader) {
+    const uint64_t count = cur_element_count_;
+    auto codes = pipnn_exact_codes();
+    if (count == 0U) {
+        return;
+    }
+    PiPNNGraphBuilder builder(pipnn_param_,
+                              dim_,
+                              common_param_.metric_,
+                              allocator_,
+                              thread_pool_.get(),
+                              build_thread_count_);
+    // Read roughly 1 MiB at a time. Keep leases only through projection of this block.
+    const uint64_t block = std::min(count, std::max<uint64_t>(1, (1U << 18) / dim_));
+    Vector<float> buffer(codes ? 0 : block * dim_, allocator_);
+    PiPNNRowView view;
+    view.rows.reserve(block);
+    for (uint64_t first = 0; first < count; first += block) {
+        const auto n = std::min(block, count - first);
+        view.rows.clear();
+        view.owned.clear();
+        if (codes) {
+            for (uint64_t i = 0; i < n; ++i) {
+                auto lease = codes->AcquireCodesById(first + i);
+                CHECK_ARGUMENT(lease, "missing exact PiPNN code");
+                view.rows.push_back(reinterpret_cast<const float*>(lease.Data()));
+                if (lease.NeedsRelease()) {
+                    view.owned.emplace_back(std::move(lease));
+                }
+            }
+        } else {
+            reader.Read(reinterpret_cast<char*>(buffer.data()), n * dim_ * sizeof(float));
+            for (uint64_t i = 0; i < n; ++i) {
+                view.rows.push_back(buffer.data() + i * dim_);
+            }
+        }
+        builder.AppendProjections(pipnn_projections_, view.rows);
+    }
+}
+
 void
 Pyramid::insert_add_batch(const DatasetPtr& base, const AddBatch& batch) {
     std::shared_lock<std::shared_mutex> storage_lock(resize_mutex_);
     const auto* data_vectors = get_data(base);
+    if (batch.input_indices.empty()) {
+        return;
+    }
+    PiPNNRowView temporary;
+    std::span<const float* const> exact;
+    if (pipnn_param_.incremental_add && pipnn_param_.add_use_codes) {
+        std::vector<const float*> fresh;
+        for (auto i : batch.input_indices) {
+            fresh.push_back(base->GetFloat32Vectors() + i * dim_);
+        }
+        CHECK_ARGUMENT(pipnn_projections_.projections.Size() == batch.first_inner_id,
+                       "PiPNN projection IDs out of sequence");
+        PiPNNGraphBuilder(pipnn_param_,
+                          dim_,
+                          common_param_.metric_,
+                          allocator_,
+                          thread_pool_.get(),
+                          build_thread_count_)
+            .AppendProjections(pipnn_projections_, fresh);
+    } else if (pipnn_param_.incremental_add) {
+        const auto first = batch.first_inner_id;
+        const auto total = first + batch.input_indices.size();
+        auto codes = pipnn_exact_codes();
+        if (!codes) {
+            pipnn_exact_rows_.Resize(total, dim_, allocator_);
+            for (size_t offset = 0; offset < batch.input_indices.size(); ++offset) {
+                const auto* row = base->GetFloat32Vectors() + batch.input_indices[offset] * dim_;
+                std::copy_n(row, dim_, pipnn_exact_rows_.Row(first + offset));
+            }
+        }
+        // Only in-memory rows survive this call. File reads keep their leases for this
+        // batch, and use the caller's FP32 input for the newly encoded IDs.
+        const bool persistent = !codes || codes->InMemory();
+        auto& view = persistent ? pipnn_row_view_ : temporary;
+        if (view.rows.empty()) {
+            view.rows.reserve(persistent ? max_capacity_ : total);
+        }
+        for (size_t id = view.rows.size(); id < total; ++id) {
+            if (!codes) {
+                view.rows.push_back(pipnn_exact_rows_.Row(id));
+            } else if (!persistent && id >= static_cast<size_t>(first)) {
+                const auto input = batch.input_indices[id - first];
+                view.rows.push_back(base->GetFloat32Vectors() + input * dim_);
+            } else {
+                auto lease = codes->AcquireCodesById(id);
+                CHECK_ARGUMENT(lease, "missing exact PiPNN code");
+                const auto* row = reinterpret_cast<const float*>(lease.Data());
+                if (lease.NeedsRelease()) {
+                    view.owned.emplace_back(std::move(lease));
+                }
+                view.rows.push_back(row);
+            }
+        }
+        exact = view.rows;
+    }
     for (const auto& [hname, h_ptr] : hierarchies_) {
         if (store_paths_ and not batch.input_indices.empty()) {
             uint64_t total_path_count = 0;
@@ -2067,9 +2582,142 @@ Pyramid::insert_add_batch(const DatasetPtr& base, const AddBatch& batch) {
                 }
             }
         }
+        if (pipnn_param_.incremental_add) {
+            add_pipnn_to_hierarchy(*h_ptr, base, hname, batch, exact);
+            continue;
+        }
         add_to_hierarchy(
             *h_ptr, data_vectors, base, hname, batch.input_indices, batch.first_inner_id);
     }
+}
+
+void
+Pyramid::add_pipnn_to_hierarchy(Hierarchy& hierarchy,
+                                const DatasetPtr& dataset,
+                                const std::string& name,
+                                const AddBatch& batch,
+                                std::span<const float* const> exact) {
+    std::unordered_map<IndexNode*, Vector<InnerIdType>> groups;
+    std::vector<IndexNode*> ordered_nodes;
+    std::vector<int> levels;
+    if (hierarchy.root->has_routing()) {
+        auto sampled = sample_route_levels(*hierarchy.root, batch.input_indices.size());
+        levels.assign(sampled.begin(), sampled.end());
+    }
+    for (uint64_t i = 0; i < batch.input_indices.size(); ++i) {
+        uint64_t count = 0;
+        const auto* paths = GetDatasetPaths(*dataset, name, batch.input_indices[i], count);
+        for (auto* node : collect_path_nodes(hierarchy, paths, count)) {
+            if (std::find(hierarchy.no_build_levels.begin(),
+                          hierarchy.no_build_levels.end(),
+                          node->level_) == hierarchy.no_build_levels.end()) {
+                auto [group, inserted] = groups.try_emplace(node, allocator_);
+                if (inserted) {
+                    ordered_nodes.push_back(node);
+                }
+                group->second.push_back(batch.first_inner_id + i);
+            }
+        }
+    }
+    auto parameters = pipnn_param_;
+    parameters.alpha = hierarchy.alpha;
+    PiPNNGraphBuilder builder(parameters,
+                              dim_,
+                              common_param_.metric_,
+                              allocator_,
+                              thread_pool_.get(),
+                              build_thread_count_);
+    auto update = [&](GraphInterfacePtr& graph, const Vector<InnerIdType>& ids) {
+        if (ids.empty()) {
+            return;
+        }
+        graph->SetMaxCapacity(max_capacity_);
+        auto& state = pipnn_graph_states_[graph.get()];
+        if (!state) {
+            state = std::make_shared<PiPNNIncrementalState>();
+        }
+        if (parameters.add_use_codes) {
+            builder.UpdateWithCodes(graph,
+                                    ids,
+                                    Vector<const float*>(allocator_),
+                                    *state,
+                                    *construction_codes(),
+                                    &pipnn_projections_);
+        } else {
+            builder.UpdateFromSharedRows(graph, ids, exact, *state);
+        }
+    };
+    for (auto* node : ordered_nodes) {
+        auto& ids = groups.at(node);
+        std::unique_lock lock(node->mutex_);
+        if (node->status_ != IndexNode::Status::GRAPH) {
+            node->ids_.insert(node->ids_.end(), ids.begin(), ids.end());
+            node->status_ = IndexNode::Status::NO_INDEX;
+            node->Init();
+            if (node->status_ != IndexNode::Status::GRAPH) {
+                continue;
+            }
+            node->entry_point_ = node->ids_.front();
+            update(node->graph_, node->ids_);
+            node->ids_.clear();
+        } else {
+            update(node->graph_, ids);
+        }
+        if (!node->has_routing() || levels.empty()) {
+            continue;
+        }
+        const auto old_top = static_cast<int>(node->routing_->graphs.size()) - 1;
+        int top = old_top;
+        for (auto id : ids) {
+            const int level = levels.at(id - batch.first_inner_id);
+            if (level > top) {
+                top = level;
+                node->entry_point_ = id;
+            }
+        }
+        for (int j = 0; j <= top; ++j) {
+            if (j > old_top) {
+                node->routing_->graphs.push_back(node->make_route_graph());
+            }
+            Vector<InnerIdType> route_ids(allocator_);
+            for (auto id : ids) {
+                if (levels.at(id - batch.first_inner_id) >= j) {
+                    route_ids.push_back(id);
+                }
+            }
+            update(node->routing_->graphs[j], route_ids);
+        }
+    }
+}
+
+std::vector<GraphInterfacePtr>
+Pyramid::pipnn_graphs_in_path_order() const {
+    std::vector<GraphInterfacePtr> graphs;
+    std::function<void(const IndexNode&)> visit = [&](const IndexNode& node) {
+        if (node.graph_) {
+            graphs.push_back(node.graph_);
+        }
+        if (node.has_routing()) {
+            for (auto& graph : node.routing_->graphs) {
+                graphs.push_back(graph);
+            }
+        }
+        std::map<std::string, const IndexNode*> children;
+        for (const auto& [name, child] : node.children_) {
+            children.emplace(name, child.get());
+        }
+        for (auto& [name, child] : children) {
+            visit(*child);
+        }
+    };
+    std::map<std::string, const IndexNode*> roots;
+    for (const auto& [name, h] : hierarchies_) {
+        roots.emplace(name, h->root.get());
+    }
+    for (auto& [name, root] : roots) {
+        visit(*root);
+    }
+    return graphs;
 }
 
 void
@@ -2078,6 +2726,7 @@ Pyramid::resize(int64_t new_max_capacity) {
     if (new_max_capacity <= max_capacity_) {
         return;
     }
+    pipnn_row_view_ = {};
     pool_ = std::make_unique<VisitedListPool>(1, allocator_, new_max_capacity, allocator_);
     label_table_->Reserve(new_max_capacity);
     base_codes_->Resize(new_max_capacity);
@@ -2257,8 +2906,11 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
         if (key == PYRAMID_ADAPTIVE_PRUNING || key == "adaptive_pruning_adjust_step" ||
             key == "adaptive_pruning_apply_to_reverse" ||
             key == "adaptive_pruning_apply_to_upper" || key == "adaptive_pruning_fill_rejected" ||
-            key == "fill_rejected") {
+            key == "fill_rejected" || key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY ||
+            key == PYRAMID_RABITQ_FUSED_TRAIN_TYPE) {
             inner_json[key].SetJson(value);
+        } else if (key == HGRAPH_RABITQ_FUSED_DATACELL) {
+            inner_json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetJson(value);
         } else if (key == PYRAMID_EF_CONSTRUCTION) {
             inner_json[EF_CONSTRUCTION_KEY].SetJson(value);
         } else if (key == PYRAMID_USE_REORDER) {
@@ -2359,13 +3011,15 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
             inner_json[GRAPH_KEY][ODESCENT_PARAMETER_GRAPH_ITER_TURN].SetJson(value);
         } else if (key == ODESCENT_PARAMETER_NEIGHBOR_SAMPLE_RATE) {
             inner_json[GRAPH_KEY][ODESCENT_PARAMETER_NEIGHBOR_SAMPLE_RATE].SetJson(value);
-        } else if (key == PIPNN_PARAMETER_MAX_LEAF_SIZE or key == PIPNN_PARAMETER_MIN_LEAF_SIZE or
+        } else if (key == "pipnn_incremental_add" or key == "pipnn_add_use_codes" or
+                   key == PIPNN_PARAMETER_MAX_LEAF_SIZE or key == PIPNN_PARAMETER_MIN_LEAF_SIZE or
                    key == PIPNN_PARAMETER_LEADER_SAMPLE_RATE or key == PIPNN_PARAMETER_FANOUT or
                    key == PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT or
                    key == PIPNN_PARAMETER_HASH_PLANE_COUNT or
                    key == PIPNN_PARAMETER_RESERVOIR_SIZE or
                    key == PIPNN_PARAMETER_ADAPTIVE_PRUNING or
-                   key == PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP) {
+                   key == PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP or
+                   key == PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE) {
             inner_json[GRAPH_KEY][key].SetJson(value);
         } else if (key == PYRAMID_INDEX_MIN_SIZE) {
             inner_json[INDEX_MIN_SIZE].SetJson(value);
@@ -2396,10 +3050,46 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
 void
 Pyramid::Train(const DatasetPtr& base) {
     validate_input_vectors(base);
+    train_validated(base);
+}
+
+void
+Pyramid::train_for_build(const DatasetPtr& base) {
+    if (fused_root_ != nullptr) {
+        // Build/Add validated all fused rows before mutating the index.
+        train_validated(base);
+    } else {
+        Train(base);
+    }
+}
+
+void
+Pyramid::train_validated(const DatasetPtr& base) {
     if (base->GetNumElements() == 0) {
         return;
     }
-    this->base_codes_->Train(get_data(base), base->GetNumElements());
+    if (fused_root_ != nullptr) {
+        CHECK_ARGUMENT(base_codes_->TotalCount() == 0, "cannot retrain a populated fused Pyramid");
+        if (!fused_root_->CodecModel().empty()) {
+            return;
+        }
+        auto sample = sample_train_data(base,
+                                        base->GetNumElements(),
+                                        dim_,
+                                        train_sample_count_,
+                                        allocator_,
+                                        0x52425131U,
+                                        data_type_);
+        const auto n = sample->GetNumElements();
+        const auto* rows = get_data(sample);
+        base_codes_->Train(rows, n);
+        Vector<float> scratch(allocator_);
+        fused_codes_->TrainFusedCodec(
+            fused_float_input(rows, n, scratch), n, K_FUSED_CLUSTER_COUNT, fused_use_e_means_);
+        fused_root_->SetCodecModel(fused_codes_->ExportFusedCodec());
+    } else {
+        this->base_codes_->Train(get_data(base), base->GetNumElements());
+    }
     if (has_precise_reorder()) {
         this->precise_codes_->Train(get_data(base), base->GetNumElements());
     }
@@ -2414,7 +3104,8 @@ Pyramid::Build(const DatasetPtr& base) {
         return {};
     }
     CHECK_ARGUMENT(GetNumElements() == 0, "index is not empty");
-    CHECK_ARGUMENT(not(adaptive_pruning_.enabled && has_loaded_cache()),
+    CHECK_ARGUMENT(not(adaptive_pruning_.enabled && has_loaded_cache() &&
+                       graph_type_ != GRAPH_TYPE_VALUE_PIPNN),
                    "adaptive_pruning does not yet support building from imported cache; disable "
                    "adaptive_pruning or build without importing a cache");
     const auto data_num = base->GetNumElements();
@@ -2442,11 +3133,13 @@ Pyramid::Build(const DatasetPtr& base) {
                 return build_with_cache(base);
             }
             logger::info(
-                "[pyramid_build_cache] source-id overlap below {}%; falling back to cold build",
+                "[pyramid_build_cache] source-id overlap below {}%; falling back to cold "
+                "build",
                 minimum_cache_hit_percent);
         } else {
             logger::warn(
-                "[pyramid_build_cache] duplicate source_id or label; falling back to cold build");
+                "[pyramid_build_cache] duplicate source_id or label; falling back to cold "
+                "build");
         }
     }
     if (graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
@@ -2455,7 +3148,7 @@ Pyramid::Build(const DatasetPtr& base) {
     PyramidOptimizedBuildSession optimized_build(*this);
     std::vector<int64_t> result;
     if (graph_type_ == GRAPH_TYPE_VALUE_NSW) {
-        auto failed = this->Add(base);
+        auto failed = fused_root_ != nullptr ? add_validated(base) : this->Add(base);
         if (support_duplicate_ and failed.empty()) {
             for (const auto& [name, hierarchy] : hierarchies_) {
                 std::vector<std::pair<std::string, IndexNode*>> nodes;
@@ -2467,7 +3160,7 @@ Pyramid::Build(const DatasetPtr& base) {
         }
         result = failed;
     } else {
-        this->Train(base);
+        train_for_build(base);
         result = this->build_by_batch_graph(base);
     }
     // All build workers must be drained before releasing their temporary scalar codes;
@@ -2503,19 +3196,19 @@ Pyramid::repair_duplicate_connectivity(IndexNode& node,
     // supplies newly published owners. Never infer ownership from dense storage holes.
     if (cached_representatives != nullptr) {
         if (node.duplicate_admission_ == nullptr) {
-            node.duplicate_admission_ =
-                std::make_unique<IndexNode::DuplicateAdmission>(codes, allocator_);
+            node.duplicate_admission_ = std::make_unique<IndexNode::DuplicateAdmission>(
+                IndexNode::DuplicateAdmission::CodeLess{codes, fused_root_}, allocator_);
         }
         for (const auto id : *cached_representatives) {
             add_member(id);
             // Cache metadata names physical owners even when filtering erased their
             // last outgoing edge. Seed them explicitly before any miss admission.
-            auto lease = codes->AcquireCodesById(id);
-            CHECK_ARGUMENT(lease, "Pyramid cached representative requires construction codes");
-            const auto hash = hash_construction_code(lease.Data(), codes->code_size_);
+            const auto hash = IndexNode::DuplicateAdmission::CodeLess{codes, fused_root_}.Hash(id);
+            CHECK_ARGUMENT(hash.has_value(),
+                           "Pyramid cached representative requires construction codes");
             auto& admission = *node.duplicate_admission_;
-            if (admission.stripes[hash % IndexNode::DuplicateAdmission::Stripe::kStripeCount]
-                    ->representatives.emplace(IndexNode::DuplicateAdmission::Key{hash, id}, id)
+            if (admission.stripes[*hash % IndexNode::DuplicateAdmission::Stripe::kStripeCount]
+                    ->representatives.emplace(IndexNode::DuplicateAdmission::Key{*hash, id}, id)
                     .second) {
                 admission.representative_count.fetch_add(1, std::memory_order_relaxed);
             }
@@ -2757,7 +3450,8 @@ Pyramid::repair_duplicate_connectivity(IndexNode& node,
     }
     if (bridges != 0) {
         logger::info(
-            "[pyramid_duplicate_connectivity] repaired {} representative connectivity bridges",
+            "[pyramid_duplicate_connectivity] repaired {} representative connectivity "
+            "bridges",
             bridges);
     }
 }
@@ -2776,12 +3470,10 @@ Pyramid::add_graph_point(const Hierarchy& hierarchy,
     if (support_duplicate_ && not use_self_as_entry) {
         const auto codes = construction_codes();
         const auto code_key = [&](InnerIdType id) {
-            auto lease = codes->AcquireCodesById(id);
-            CHECK_ARGUMENT(lease, "Pyramid duplicate admission requires construction codes");
-            // FNV-1a's 64-bit offset basis and prime hash the exact code_size_ bytes
-            // used by CompareVectors; a raw dimension/stride can describe different bytes.
-            const auto hash = hash_construction_code(lease.Data(), codes->code_size_);
-            return IndexNode::DuplicateAdmission::Key{hash, id};
+            const auto hash = IndexNode::DuplicateAdmission::CodeLess{codes, fused_root_}.Hash(id);
+            CHECK_ARGUMENT(hash.has_value(),
+                           "Pyramid duplicate admission requires construction codes");
+            return IndexNode::DuplicateAdmission::Key{*hash, id};
         };
         key = code_key(inner_id);
         {
@@ -2793,8 +3485,8 @@ Pyramid::add_graph_point(const Hierarchy& hierarchy,
                 lock.unlock();
                 std::unique_lock init_lock(node.mutex_);
                 if (node.duplicate_admission_ == nullptr) {
-                    auto admission =
-                        std::make_unique<IndexNode::DuplicateAdmission>(codes, allocator_);
+                    auto admission = std::make_unique<IndexNode::DuplicateAdmission>(
+                        IndexNode::DuplicateAdmission::CodeLess{codes, fused_root_}, allocator_);
                     // Cache restore and deserialize do not persist this transient index.
                     for (const auto id : node.get_ids_unlocked()) {
                         // Sparse GetIds enumerates explicit physical rows, including
@@ -3120,8 +3812,9 @@ Pyramid::add_one_point(const Hierarchy& hierarchy,
             // The moved maps retain their original CodeLess comparators (which use the
             // same construction_codes pointer), so the new admission's constructor
             // argument is effective only for any new stripes added later.
-            auto admission =
-                std::make_unique<IndexNode::DuplicateAdmission>(construction_codes(), allocator_);
+            auto admission = std::make_unique<IndexNode::DuplicateAdmission>(
+                IndexNode::DuplicateAdmission::CodeLess{construction_codes(), fused_root_},
+                allocator_);
             for (uint64_t stripe = 0; stripe < admission->stripes.size(); ++stripe) {
                 admission->stripes[stripe]->representatives =
                     std::move(graph_node.duplicate_admission_->stripes[stripe]->representatives);
@@ -3202,10 +3895,11 @@ Pyramid::populate_hierarchy_trees(const DatasetPtr& base, const Vector<int64_t>*
     if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
         Vector<std::future<void>> futures(allocator_);
         for (const auto& [hname, hierarchy_ptr] : hierarchies_) {
-            const std::string hierarchy_name = hname;
+            // Hierarchy keys stay alive until every future below has completed.
+            const auto* hierarchy_name = &hname;
             futures.push_back(thread_pool_->GeneralEnqueue(
                 [&hierarchy = *hierarchy_ptr, base, hierarchy_name, data_num, input_indices]() {
-                    populate_path_tree(hierarchy, base, hierarchy_name, data_num, input_indices);
+                    populate_path_tree(hierarchy, base, *hierarchy_name, data_num, input_indices);
                 }));
         }
         for (auto& future : futures) {
@@ -3441,7 +4135,8 @@ Pyramid::search_node(const IndexNode* node,
             results->Push(dists[i], ids_ptr[i]);
             if (results->Size() > search_param.ef) {
                 if (ctx.reasoning_ctx != nullptr) {
-                    ctx.reasoning_ctx->RecordEviction(results->Top().second, 0);  // [reasoning]
+                    ctx.reasoning_ctx->RecordEviction(results->Top().second,
+                                                      0);  // [reasoning]
                 }
                 results->Pop();
             }
@@ -3480,6 +4175,9 @@ Pyramid::SetImmutable() {
     this->points_mutex_.reset();
     this->points_mutex_ = std::make_shared<EmptyMutex>();
     this->searcher_->SetMutexArray(this->points_mutex_);
+    if (fused_searcher_ != nullptr) {
+        fused_searcher_->SetMutexArray(points_mutex_);
+    }
     this->immutable_.store(true, std::memory_order_release);
 }
 
@@ -3533,10 +4231,14 @@ Pyramid::calc_native_distance_by_id(const void* query,
     if (raw_vector_ != nullptr && calculate_precise_distance) {
         flat = this->raw_vector_;
     }
-    InnerIdType inner_id;
+    InnerIdType inner_id = 0;
     {
         std::shared_lock<std::shared_mutex> label_lock(label_lookup_mutex_);
-        inner_id = label_table_->GetIdByLabel(id);
+        auto [found, found_id] = label_table_->TryGetIdByLabel(id);
+        if (not found) {
+            ThrowLabelNotFound(id);
+        }
+        inner_id = found_id;
     }
     auto computer = flat->FactoryComputer(query);
     float distance = 0.0F;
@@ -3574,8 +4276,46 @@ void
 Pyramid::GetVectorByInnerId(InnerIdType inner_id, float* data) const {
     std::shared_lock<std::shared_mutex> lock(resize_mutex_);
     auto codes = decodable_codes();
+    if (fused_root_ != nullptr && codes == base_codes_) {
+        CHECK_ARGUMENT(fused_codes_->DecodeFusedById(inner_id, data),
+                       "failed to decode fused Pyramid vector");
+        return;
+    }
     auto buffer = codes->AcquireCodesById(inner_id);
     const bool decoded = buffer and codes->Decode(buffer.Data(), data);
+    if (not decoded) {
+        throw VsagException(ErrorType::INTERNAL_ERROR,
+                            "Pyramid vector source does not support decode");
+    }
+}
+
+void
+Pyramid::GetFloat32VectorByInnerId(InnerIdType inner_id, float* data) const {
+    if (data_type_ != DataTypes::DATA_TYPE_FP16 and data_type_ != DataTypes::DATA_TYPE_BF16) {
+        this->GetVectorByInnerId(inner_id, data);
+        return;
+    }
+    std::shared_lock<std::shared_mutex> lock(resize_mutex_);
+    auto codes = decodable_codes();
+    if (fused_root_ != nullptr && codes == base_codes_) {
+        CHECK_ARGUMENT(fused_codes_->DecodeFusedById(inner_id, data),
+                       "failed to decode fused Pyramid vector");
+        return;
+    }
+    auto buffer = codes->AcquireCodesById(inner_id);
+    bool decoded = false;
+    if (buffer) {
+        // Split RaBitQ uses its own Float32 quantizer rather than the native adapter.
+        if (codes->SupportSplitCodeStorage()) {
+            decoded = codes->Decode(buffer.Data(), data);
+        } else {
+            Vector<float> native_row(dim_, allocator_);
+            decoded = codes->Decode(buffer.Data(), native_row.data());
+            if (decoded) {
+                this->expand_native_half_row(native_row.data(), data);
+            }
+        }
+    }
     if (not decoded) {
         throw VsagException(ErrorType::INTERNAL_ERROR,
                             "Pyramid vector source does not support decode");
@@ -3599,6 +4339,9 @@ Pyramid::GetStats() const {
     analyzer_param.search_params = R"({"pyramid": {"ef_search": 500}})";
     auto analyzer = CreateAnalyzer(analyzer_param);
     JsonType stats = analyzer->GetStats();
+    if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+        stats["pipnn_build"].SetJson(cache_->GetPiPNNBuildStats());
+    }
     if (build_cache_hit_rate_ >= 0.0F) {
         stats["build_cache_hit_rate"].SetFloat(build_cache_hit_rate_);
         stats["build_cache_hit_nodes"].SetUint64(build_cache_hit_nodes_);
@@ -3613,6 +4356,9 @@ Pyramid::GetStats() const {
     uint64_t total_route_graph_size = 0;
     for (const auto& [name, hierarchy] : hierarchies_) {
         auto root_stats = hierarchy->root->get_graph_stats();
+        if (fused_root_ != nullptr && hierarchy->root->owns_shared_codes_) {
+            root_stats[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetString("external_supplement");
+        }
         stats["root_graphs"][name.empty() ? "default" : name].SetJson(root_stats);
         total_route_graph_size += root_stats["route_graph_size"].GetUint64();
     }
@@ -3759,6 +4505,10 @@ Pyramid::fulfill_cache(PyramidBuildCache& cache_snapshot) const {
             }
             if (not graph_cache.neighbors_.empty()) {
                 auto& target_cache = cache_snapshot.CreateGraphCache(hname, node_path);
+                const auto* retained_cache = cache_->GetGraphCache(hname, node_path);
+                if (retained_cache != nullptr) {
+                    target_cache.pipnn = retained_cache->pipnn;
+                }
                 target_cache.source_ids_ = std::move(graph_cache.source_ids_);
                 if (support_duplicate_) {
                     PyramidBuildCache::GroupOwners owners(target_cache.source_ids_.size());
@@ -3793,6 +4543,7 @@ void
 Pyramid::ImportCache(std::istream& in_stream) {
     IOStreamReader reader(in_stream);
     this->cache_->Deserialize(reader);
+    pipnn_cache_memory_.store(cache_->GetPiPNNMemoryUsage(), std::memory_order_release);
 }
 
 std::vector<int64_t>
@@ -3819,7 +4570,7 @@ Pyramid::build_with_cache(const DatasetPtr& base) {
     logger::debug("[pyramid_build_cache] optimized RaBitQ build session active: {}",
                   optimized_build.Active());
 
-    this->Train(base);
+    train_for_build(base);
     resize(data_num);
     for (int64_t i = 0; i < data_num; ++i) {
         auto inner_id = static_cast<InnerIdType>(i);
@@ -3827,24 +4578,34 @@ Pyramid::build_with_cache(const DatasetPtr& base) {
         label_table_->Insert(inner_id, data_ids[i]);
         label_table_->InsertSourceId(inner_id, source_ids[i]);
     }
-    const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
-        // resize() preallocates the full ID range, but not every store supports disjoint writes.
-        // Keep unsupported quantizers and non-memory IO on the serial path, as in cold Add.
-        ParallelBatchInsertVector(
-            codes,
-            static_cast<InnerIdType>(data_num),
-            nullptr,
-            supports_parallel_encode(codes) ? this->thread_pool_.get() : nullptr,
-            this->build_thread_count_,
-            [this, data_vectors](InnerIdType begin) { return element_ptr(data_vectors, begin); });
-    };
-    // ParallelBatchInsertVector joins all accepted tasks before propagating failures.
-    insert_codes(base_codes_);
-    if (has_precise_reorder()) {
-        insert_codes(precise_codes_);
-    }
-    if (raw_vector_ != nullptr) {
-        insert_codes(raw_vector_);
+    if (fused_root_ != nullptr) {
+        AddBatch batch(allocator_);
+        batch.input_indices.resize(data_num);
+        std::iota(batch.input_indices.begin(), batch.input_indices.end(), 0);
+        batch.storage_preallocated = true;
+        encode_add_batch(base, batch);
+    } else {
+        const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
+            // resize() preallocates the full ID range, but not every store supports disjoint writes.
+            // Keep unsupported quantizers and non-memory IO on the serial path, as in cold Add.
+            ParallelBatchInsertVector(
+                codes,
+                static_cast<InnerIdType>(data_num),
+                nullptr,
+                supports_parallel_encode(codes) ? this->thread_pool_.get() : nullptr,
+                this->build_thread_count_,
+                [this, data_vectors](InnerIdType begin) {
+                    return element_ptr(data_vectors, begin);
+                });
+        };
+        // ParallelBatchInsertVector joins all accepted tasks before propagating failures.
+        insert_codes(base_codes_);
+        if (has_precise_reorder()) {
+            insert_codes(precise_codes_);
+        }
+        if (raw_vector_ != nullptr) {
+            insert_codes(raw_vector_);
+        }
     }
     cur_element_count_ = data_num;
 
@@ -3954,22 +4715,20 @@ Pyramid::build_with_cache(const DatasetPtr& base) {
                              InnerIdType,
                              Admission::CodeLess,
                              AllocatorWrapper<Entry>>
-                        unique_codes(Admission::CodeLess{codes},
+                        unique_codes(Admission::CodeLess{codes, fused_root_},
                                      AllocatorWrapper<Entry>(allocator_));
                     for (uint64_t old = 0; valid && old < remap.size(); ++old) {
                         if ((*owners)[old] != old || remap[old] == invalid_id ||
                             reusable[old] == 0) {
                             continue;
                         }
-                        auto lease = codes->AcquireCodesById(remap[old]);
-                        if (not lease) {
+                        const auto hash = unique_codes.key_comp().Hash(remap[old]);
+                        if (!hash.has_value()) {
                             reusable[old] = 0;
                             continue;
                         }
-                        // FNV-1a offset basis/prime over CompareVectors' exact code bytes.
-                        const auto hash = hash_construction_code(lease.Data(), codes->code_size_);
                         const auto [found, inserted] = unique_codes.emplace(
-                            Admission::Key{hash, remap[old]}, static_cast<InnerIdType>(old));
+                            Admission::Key{*hash, remap[old]}, static_cast<InnerIdType>(old));
                         if (not inserted) {
                             reusable[old] = 0;
                             reusable[found->second] = 0;

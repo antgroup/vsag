@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
 import json
 import os
 
@@ -68,11 +69,37 @@ def _int_array(values, dtype, name):
     return np.ascontiguousarray(array, dtype=dtype)
 
 
+def _json_default(obj):
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    raise TypeError("Object of type %s is not JSON serializable" % type(obj).__name__)
+
+
+def _parameters_to_json(parameters):
+    if type(parameters) is str:
+        return parameters
+    if isinstance(parameters, str):
+        return str(parameters)
+    if isinstance(parameters, Mapping):
+        source = parameters if type(parameters) is dict else dict(parameters)
+        try:
+            return json.dumps(source, default=_json_default)
+        except TypeError as error:
+            raise TypeError("parameters must be JSON serializable: %s" % error) from error
+    raise TypeError(
+        "parameters must be a JSON str or dict, got %s" % type(parameters).__name__
+    )
+
+
 def _parse_dtype(parameters):
+    if isinstance(parameters, Mapping):
+        dtype = parameters.get("dtype", "float32")
+        return dtype if isinstance(dtype, str) else "float32"
     try:
-        dtype = json.loads(parameters).get("dtype", "float32")
-    except (ValueError, AttributeError):
+        parsed = json.loads(parameters)
+    except (ValueError, TypeError):
         return "float32"
+    dtype = parsed.get("dtype", "float32") if isinstance(parsed, Mapping) else "float32"
     return dtype if isinstance(dtype, str) else "float32"
 
 
@@ -192,11 +219,16 @@ class Index:
     """
 
     def __init__(self, name, parameters):
+        parameters_json = _parameters_to_json(parameters)
         out = ffi.new("vsag_index_t**")
-        code, _ = _take_error(lib.vsag_index_create(name.encode(), parameters.encode(), out))
+        code, _ = _take_error(
+            lib.vsag_index_create(name.encode(), parameters_json.encode(), out)
+        )
         if code != lib.VSAG_SUCCESS:
             raise RuntimeError(_CREATE_ERRORS.get(code, "error type: unexpectedError"))
         self._handle = ffi.gc(out[0], lib.vsag_index_destroy)
+        self._name = name
+        self._parameters = parameters_json
         self._dtype = _parse_dtype(parameters)
         self._encoded_parameters = {}
 
@@ -325,10 +357,11 @@ class Index:
         """Search one vector; return (ids, dists, result, error) with -1 filled on failure."""
         vector = self._dense_array(vector, operation, "vector")
         k = int(k)
+        params = self._encode(parameters)
         dataset = _Dataset(1, vector.shape[0]).dense(vector)
         out = ffi.new("vsag_search_result_t**")
         err = lib.vsag_index_knn_search(
-            self._handle, dataset.handle, k, parameters.encode(), ffi.NULL, out
+            self._handle, dataset.handle, k, params, ffi.NULL, out
         )
         ids = np.full(k, -1, dtype=np.int64)
         dists = np.full(k, -1.0, dtype=np.float32)
@@ -342,16 +375,19 @@ class Index:
         return ids, dists, result, err
 
     def _encode(self, parameters):
-        """UTF-8 encode a parameters string; callers pass the same few strings repeatedly."""
-        encoded = self._encoded_parameters.get(parameters)
-        if encoded is None:
-            encoded = parameters.encode()
-            if len(self._encoded_parameters) < _MAX_ENCODED_PARAMETERS:
-                self._encoded_parameters[parameters] = encoded
-        return encoded
+        """UTF-8 encode parameters (str or Mapping); cache string encodings."""
+        if type(parameters) is str:
+            encoded = self._encoded_parameters.get(parameters)
+            if encoded is None:
+                encoded = parameters.encode()
+                if len(self._encoded_parameters) < _MAX_ENCODED_PARAMETERS:
+                    self._encoded_parameters[parameters] = encoded
+            return encoded
+        return _parameters_to_json(parameters).encode()
 
     def _flat_knn(self, vector, k, parameters):
         """Single float32 query through the allocation-free C entry point."""
+        params = self._encode(parameters)
         ids = np.empty(k, dtype=np.int64)
         dists = np.empty(k, dtype=np.float32)
         found = ffi.new("int64_t[1]")
@@ -361,7 +397,7 @@ class Index:
             1,
             vector.shape[0],
             k,
-            self._encode(parameters),
+            params,
             ffi.NULL,
             ffi.from_buffer("int64_t[]", ids, require_writable=True),
             ffi.from_buffer("float[]", dists, require_writable=True),
@@ -417,11 +453,11 @@ class Index:
     def _sparse_knn(self, index_pointers, indices, values, k, parameters, statistics):
         ptrs, idx, vals = _csr(index_pointers, indices, values)
         k = int(k)
+        params = self._encode(parameters)
         count = ptrs.shape[0] - 1
         ids = np.full((count, k), -1, dtype=np.int64)
         dists = np.full((count, k), -1.0, dtype=np.float32)
         stats = []
-        params = parameters.encode()
         for i in range(count):
             start, end = int(ptrs[i]), int(ptrs[i + 1])
             row_ptrs = np.array([0, end - start], dtype=np.uint32)
@@ -446,10 +482,11 @@ class Index:
 
     def _range(self, point, threshold, parameters, operation):
         point = self._dense_array(point, operation, "point")
+        params = self._encode(parameters)
         dataset = _Dataset(1, point.shape[0]).dense(point)
         out = ffi.new("vsag_search_result_t**")
         err = lib.vsag_index_range_search(
-            self._handle, dataset.handle, float(threshold), -1, parameters.encode(), ffi.NULL, out
+            self._handle, dataset.handle, float(threshold), -1, params, ffi.NULL, out
         )
         return (_take_result(out) if out[0] != ffi.NULL else None), err
 

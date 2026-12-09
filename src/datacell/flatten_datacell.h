@@ -24,6 +24,7 @@
 #include <type_traits>
 
 #include "common.h"
+#include "flatten_code_writer.h"
 #include "flatten_interface.h"
 #include "index_common_param.h"
 #include "layout/fixed_layout.h"
@@ -33,13 +34,18 @@
 #include "utils/timer.h"
 
 namespace vsag {
+class MemoryIO;
+class MemoryBlockIO;
 /*
 * thread unsafe
 */
 template <typename QuantTmpl, typename LayoutTmpl>
-class FlattenDataCell : public FlattenInterface {
+class FlattenDataCell : public FlattenInterface, public FlattenCodeWriter {
 public:
     FlattenDataCell() : layout_(std::make_shared<LayoutTmpl>()) {
+        if constexpr (LayoutTmpl::InMemory) {
+            this->prefetch_stride_code_ = 6;
+        }
     }
 
     explicit FlattenDataCell(const QuantizerParamPtr& quantization_param,
@@ -53,7 +59,17 @@ public:
           InnerIdType id_count,
           QueryContext* ctx = nullptr) override {
         auto comp = static_cast<Computer<QuantTmpl>*>(computer.get());
+        if (external_read_mutex_ and id_count > 0) {
+            BatchNodeReadGuard guard(*external_read_mutex_, idx, id_count, this->TotalCount());
+            this->query(result_dists, comp, idx, id_count, ctx);
+            return;
+        }
         this->query(result_dists, comp, idx, id_count, ctx);
+    }
+
+    void
+    SetExternalReadMutexArray(MutexArrayPtr mutexes) override {
+        external_read_mutex_ = std::move(mutexes);
     }
 
     ComputerInterfacePtr
@@ -66,6 +82,18 @@ public:
 
     void
     Train(const void* data, uint64_t count) override;
+    bool
+    SupportsTrainingRows() const override {
+        return this->quantizer_->CanTrainRows();
+    }
+    void
+    TrainRows(const TrainingRows& rows) override {
+        if (!this->SupportsTrainingRows())
+            throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                "flatten quantizer rejects TrainingRows");
+        if (!this->quantizer_->TrainRows(rows))
+            throw std::runtime_error("flatten TrainingRows training failed");
+    }
 
     void
     InsertVector(const void* vector, InnerIdType idx) override;
@@ -76,6 +104,17 @@ public:
 
     void
     BatchInsertVector(const void* vectors, InnerIdType count, InnerIdType* idx_vec) override;
+
+    void
+    InsertEncodedRange(InnerIdType first, InnerIdType count, const uint8_t* codes) override {
+        std::lock_guard lock(mutex_);
+        layout_->WriteRange(first, codes, count);
+        const auto end = first + count;
+        auto prev = total_count_.load(std::memory_order_relaxed);
+        while (prev < end && !total_count_.compare_exchange_weak(
+                                 prev, end, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    }
 
     bool
     Decode(const uint8_t* codes, float* data) override {
@@ -147,6 +186,12 @@ public:
 
     [[nodiscard]] bool
     InMemory() const override;
+
+    bool
+    CanBorrowRowsUntilResize() const override {
+        using IO = typename LayoutTmpl::IOType;
+        return std::is_same_v<IO, MemoryIO> || std::is_same_v<IO, MemoryBlockIO>;
+    }
 
     bool
     HoldMolds() const override;
@@ -266,6 +311,19 @@ public:
     Allocator* const allocator_{nullptr};
 
 private:
+    struct NodeReadLock {
+        MutexArray* mutexes;
+        InnerIdType id;
+        void
+        lock_shared() {
+            mutexes->SharedLock(id);
+        }
+        void
+        unlock_shared() {
+            mutexes->SharedUnlock(id);
+        }
+    };
+
     inline void
     query(float* result_dists,
           Computer<QuantTmpl>* computer,
@@ -279,6 +337,9 @@ private:
         computer->SetQuery(query);
         return computer;
     }
+
+protected:
+    MutexArrayPtr external_read_mutex_;
 };
 
 template <typename QuantTmpl, typename LayoutTmpl>
@@ -301,6 +362,18 @@ FlattenDataCell<QuantTmpl, LayoutTmpl>::FlattenDataCell(const QuantizerParamPtr&
     this->common_param_ = common_param;
     this->quantizer_ = std::make_shared<QuantTmpl>(quantization_param, common_param);
     this->code_size_ = quantizer_->GetCodeSize();
+    if constexpr (LayoutTmpl::InMemory) {
+        if (this->code_size_ <= 256) {
+            // Prefetching 6 codes ahead only pays off while each code spans a few cache lines.
+            this->prefetch_stride_code_ = 6;
+        } else if (this->code_size_ <= 1024) {
+            // A code of up to 16 cache lines is read from its first byte to its last, so fetch
+            // all of it, and start early enough for the whole code to arrive. Longer codes keep
+            // the defaults: fetching them whole this early costs more than it saves.
+            this->prefetch_stride_code_ = 4;
+            this->prefetch_depth_code_ = (this->code_size_ + 63) / 64;
+        }
+    }
     this->layout_ = std::make_shared<LayoutTmpl>(this->code_size_, io_param, common_param);
     this->backend_ =
         QuantizerDistanceBackend<QuantTmpl>::Get(static_cast<const QuantTmpl&>(*quantizer_));
@@ -371,15 +444,7 @@ FlattenDataCell<QuantTmpl, LayoutTmpl>::BatchInsertVector(const void* vectors,
             ByteBuffer codes(static_cast<uint64_t>(count) * static_cast<uint64_t>(code_size_),
                              allocator_);
             quantizer_->EncodeBatch(static_cast<const float*>(vectors), codes.data, count);
-            std::lock_guard lock(mutex_);
-            {
-                auto prev = total_count_.load(std::memory_order_relaxed);
-                const auto target = idx_vec[0] + count;
-                if (target > prev) {
-                    total_count_.store(target, std::memory_order_release);
-                }
-                layout_->WriteRange(idx_vec[0], codes.data, count);
-            }
+            InsertEncodedRange(idx_vec[0], count, codes.data);
             return;
         }
         // The quantizer API type-erases input through float*, but source rows retain
@@ -526,6 +591,16 @@ FlattenDataCell<QuantTmpl, LayoutTmpl>::ComputePairVectors(InnerIdType id1, Inne
     if (id1 >= total_count or id2 >= total_count) {
         throw VsagException(ErrorType::READ_ERROR,
                             "invalid internal id for pair distance evaluation");
+    }
+    NodeReadLock first{external_read_mutex_.get(), std::min(id1, id2)};
+    NodeReadLock second{external_read_mutex_.get(), std::max(id1, id2)};
+    std::shared_lock<NodeReadLock> first_guard;
+    std::shared_lock<NodeReadLock> second_guard;
+    if (external_read_mutex_) {
+        first_guard = std::shared_lock<NodeReadLock>(first);
+        if (first.id != second.id) {
+            second_guard = std::shared_lock<NodeReadLock>(second);
+        }
     }
     auto lease1 = this->layout_->Acquire(id1);
     auto lease2 = this->layout_->Acquire(id2);

@@ -63,12 +63,12 @@ public:
         if (use_reverse_map_) {
             label_remap_.InsertOrAssign(label, id);
         }
+        InvalidateIdentityMapping();
         const bool was_padding_label = id < label_table_.size() && label_table_[id] == -1;
         if (id + 1 > label_table_.size()) {
             label_table_.resize(id + 1);
         }
         label_table_[id] = label;
-        MarkLabelsMutated();
         if (label == -1 && deleted_ids_.count(id) == 0) {
             active_padding_label_ids_.insert(id);
         } else if (was_padding_label) {
@@ -185,7 +185,9 @@ public:
     }
 
     void
-    UpdateLabel(LabelType old_label, LabelType new_label) {
+    UpdateLabel(LabelType old_label,
+                LabelType new_label,
+                const std::function<void(InnerIdType)>& on_relabel = {}) {
         // A search can pin the deleted-ID view while invoking a user filter callback. For an
         // ordinary relabel into an absent destination, no deletion state changes or reads are
         // needed: acquire storage only so callback UpdateId does not self-deadlock on the view.
@@ -195,7 +197,7 @@ public:
                 use_reverse_map_ ? get_id_by_label_with_reverse_map(new_label) != INVALID_ID
                                  : get_id_by_label_with_label_table(new_label) != INVALID_ID;
             if (not destination_present) {
-                UpdateLabelStorageLocked(old_label, new_label);
+                UpdateLabelStorageLocked(old_label, new_label, on_relabel);
                 return;
             }
         }
@@ -208,7 +210,7 @@ public:
                 throw VsagException(ErrorType::INTERNAL_ERROR,
                                     fmt::format("new label {} has been in Index", new_label));
             }
-            UpdateLabelStorageLocked(old_label, new_label);
+            UpdateLabelStorageLocked(old_label, new_label, on_relabel);
             return;
         }
         std::scoped_lock dlock(delete_ids_mutex_);
@@ -217,19 +219,26 @@ public:
             throw VsagException(ErrorType::INTERNAL_ERROR,
                                 fmt::format("new label {} has been in Index", new_label));
         }
-        UpdateLabelStorageLocked(old_label, new_label);
+        UpdateLabelStorageLocked(old_label, new_label, on_relabel);
     }
 
     // Both callers hold storage_mutex_. The caller has already checked that the new label
     // is not occupied; ordinary non-padding relabels do not mutate deletion state.
     void
-    UpdateLabelStorageLocked(LabelType old_label, LabelType new_label) {
+    UpdateLabelStorageLocked(LabelType old_label,
+                             LabelType new_label,
+                             const std::function<void(InnerIdType)>& on_relabel) {
+        InvalidateIdentityMapping();
         // 2. update label_table_
         // Important: there may be multiple occurrences of old_label, so we need to update every one
+        const auto count = static_cast<uint64_t>(total_count_.load(std::memory_order_relaxed));
         bool found = false;
         for (size_t i = 0; i < label_table_.size(); ++i) {
             if (label_table_[i] == old_label) {
                 label_table_[i] = new_label;
+                if (on_relabel && i < count) {
+                    on_relabel(static_cast<InnerIdType>(i));
+                }
                 if (old_label == -1 || new_label == -1) {
                     // Only the padding call path can enter here; it holds delete_ids_mutex_
                     // exclusively. Ordinary relabels never touch deletion bookkeeping.
@@ -244,7 +253,6 @@ public:
                 found = true;
             }
         }
-        MarkLabelsMutated();
         if (not found) {
             throw VsagException(ErrorType::INTERNAL_ERROR,
                                 fmt::format("old label {} does not exist", old_label));
@@ -264,6 +272,11 @@ public:
 
     LabelType
     GetLabelById(InnerIdType inner_id) const {
+        // MCI checks every visited label. Recheck the range on each call because a filter
+        // callback can relabel a later candidate. The fast path never reads vector storage.
+        if (static_cast<int64_t>(inner_id) < identity_count_.load(std::memory_order_acquire)) {
+            return static_cast<LabelType>(inner_id);
+        }
         auto slock = make_search_read_lock(storage_mutex_);
         if (inner_id >= label_table_.size()) {
             throw VsagException(
@@ -298,8 +311,8 @@ public:
     Deserialize(LvalueOrRvalue<StreamReader> reader) {
         std::scoped_lock wlock(delete_ids_mutex_);
         std::scoped_lock slock(storage_mutex_);
+        InvalidateIdentityMapping();
         StreamReader::ReadVector(reader, label_table_);
-        MarkLabelsMutated();
         // Locked helper: both locks are already held here.
         RebuildActivePaddingLabelIdsLocked();
         if (use_reverse_map_) {
@@ -325,8 +338,8 @@ public:
         if (new_size < total_count_) {
             return;
         }
+        InvalidateIdentityMapping();
         label_table_.resize(new_size);
-        MarkLabelsMutated();
     }
 
     // Dense append-only callers should reserve storage without creating label slots.
@@ -387,6 +400,8 @@ public:
     void
     ResetRemap(uint64_t size = 0) {
         std::scoped_lock slock(storage_mutex_);
+        // HGraph restores the raw label vector before resetting the remap.
+        InvalidateIdentityMapping();
         label_remap_.Clear();
         if (size > 0) {
             label_remap_.Reserve(size);
@@ -468,52 +483,28 @@ private:
         }
     }
 
-    // Must be called after every write to label_table_ so that cached label-space properties are
-    // never reused for the new content.
+    // Writers invalidate under the exclusive storage lock before changing labels or their
+    // bounds. A reader that misses the cache takes the same lock before touching the vector.
     void
-    MarkLabelsMutated() {
-        this->labels_version_.fetch_add(1, std::memory_order_release);
+    InvalidateIdentityMapping() {
+        identity_count_.store(kIdentityUnknown, std::memory_order_release);
     }
 
 public:
-    /**
-     * @brief Whether this table maps every live inner id to itself, i.e. the label space and the
-     * inner-id space coincide.
-     *
-     * Components that reuse an id-space-indexed structure as an inner-id-indexed one (for example
-     * the validity bitmap that the MCI searcher inlines) must check this first, because the label
-     * a filter observes is not necessarily the inner id it is probed with. Only the live ids
-     * `[0, GetTotalCount())` take part: the table pre-allocates capacity, and those spare slots are
-     * never probed. The answer is cached and recomputed after any label mutation.
-     *
-     * Concurrency: scanning the table requires concurrent label mutations to be excluded, because a
-     * mutation can reallocate the storage being read. `labels_version_` only protects the cached
-     * answer, not the scan. Search paths therefore call this while holding the label lock in shared
-     * mode, the same way they read labels anywhere else.
-     */
+    // Cache only the verified live range. Spare capacity may contain arbitrary labels.
     [[nodiscard]] bool
     IsIdentityMapping() const {
-        // Exclude reallocation while scanning. HGraph's MCI filter can call this while
-        // holding label_lookup_mutex_ in shared mode; no LabelTable method calls it
-        // while already holding storage_mutex_. Resize takes global_mutex_ before
-        // storage_mutex_ and does not subsequently acquire label_lookup_mutex_.
-        // search_no_lock callers promise exclusive access to the index for the whole query.
         auto slock = make_search_read_lock(storage_mutex_);
-        const auto version = this->labels_version_.load(std::memory_order_acquire);
-        if (version == this->identity_version_.load(std::memory_order_acquire)) {
-            return this->identity_mapping_.load(std::memory_order_relaxed);
+        const auto cached = identity_count_.load(std::memory_order_acquire);
+        if (cached != kIdentityUnknown) {
+            return cached != kNonIdentity;
         }
-        const auto live_count =
-            static_cast<uint64_t>(this->total_count_.load(std::memory_order_relaxed));
-        bool identity = true;
-        for (uint64_t id = 0; id < live_count and id < label_table_.size(); ++id) {
-            if (label_table_[id] != static_cast<LabelType>(id)) {
-                identity = false;
-                break;
-            }
+        const auto count = total_count_.load(std::memory_order_relaxed);
+        bool identity = count >= 0 and static_cast<uint64_t>(count) <= label_table_.size();
+        for (int64_t id = 0; identity and id < count; ++id) {
+            identity = label_table_[id] == id;
         }
-        this->identity_mapping_.store(identity, std::memory_order_relaxed);
-        this->identity_version_.store(version, std::memory_order_release);
+        identity_count_.store(identity ? count : kNonIdentity, std::memory_order_release);
         return identity;
     }
 
@@ -538,13 +529,12 @@ public:
     Allocator* allocator_{nullptr};
     std::atomic<int64_t> total_count_{0L};
 
-    // Cached answer of IsIdentityMapping() and the label version it was computed from. Every label
-    // mutation bumps labels_version_ *after* the write, so a cached answer can never be reused for
-    // different table content.
-    mutable std::atomic<uint64_t> labels_version_{1};
-    mutable std::atomic<uint64_t> identity_version_{0};
-    mutable std::atomic<bool> identity_mapping_{false};
+private:
+    static constexpr int64_t kIdentityUnknown = -1;
+    static constexpr int64_t kNonIdentity = -2;
+    mutable std::atomic<int64_t> identity_count_{kIdentityUnknown};
 
+public:
     bool
     InsertSourceId(InnerIdType inner_id, const std::string& source_id) {
         std::scoped_lock slock(storage_mutex_);
@@ -612,8 +602,8 @@ public:
                 label_remap_.Erase(label_table_[to]);
             }
         }
+        InvalidateIdentityMapping();
         label_table_[to] = label_table_[from];
-        MarkLabelsMutated();
         // The caller retires the old tail; ShrinkToFit removes its stale label/source-ID row.
         // An old tombstone may share its label with a later Add. Moving it must not hide
         // the active incarnation by replacing that label's current reverse mapping.
@@ -637,6 +627,7 @@ public:
         // must exclude readers and concurrent writers of that storage. Delete lock first.
         std::scoped_lock wlock(delete_ids_mutex_);
         std::scoped_lock slock(storage_mutex_);
+        InvalidateIdentityMapping();
         if (source_id_table_.size() > capacity) {
             source_id_table_.resize(capacity);
         }
@@ -667,7 +658,6 @@ public:
         if (duplicate_tracker_ != nullptr) {
             duplicate_tracker_->Resize(capacity);
         }
-        MarkLabelsMutated();
     }
 
     void
@@ -681,6 +671,7 @@ public:
             active_padding_label_ids_.erase(inner_id);
             deleted_ids_.erase(inner_id);
         }
+        InvalidateIdentityMapping();
         total_count_.fetch_sub(1);
     }
 

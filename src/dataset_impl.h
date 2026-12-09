@@ -47,6 +47,8 @@ class DatasetImpl : public Dataset, public SearchMetricsDatasetAccessor {
                              const AttributeSet*,
                              const uint32_t*,
                              const MultiVector*,
+                             const MultiVector16*,
+                             const bool*,
                              MultiPaths>;
 
 public:
@@ -291,6 +293,20 @@ public:
     }
 
     DatasetPtr
+    Valids(const bool* valids) {
+        this->data_[VALIDS_KEY] = valids;
+        return shared_from_this();
+    }
+
+    const bool*
+    GetValids() const {
+        if (auto iter = this->data_.find(VALIDS_KEY); iter != this->data_.end()) {
+            return std::get<const bool*>(iter->second);
+        }
+        return nullptr;
+    }
+
+    DatasetPtr
     StringMetadata(const std::string& name, const std::string* values) override {
         this->data_[StringMetadataKey(name)] = values;
         return shared_from_this();
@@ -413,6 +429,20 @@ public:
     }
 
     DatasetPtr
+    Float16MultiVectors(const MultiVector16* multi_vectors) {
+        this->data_[FP16_MULTI_VECTORS_KEY] = multi_vectors;
+        return shared_from_this();
+    }
+
+    const MultiVector16*
+    GetFloat16MultiVectors() const {
+        if (auto iter = this->data_.find(FP16_MULTI_VECTORS_KEY); iter != this->data_.end()) {
+            return std::get<const MultiVector16*>(iter->second);
+        }
+        return nullptr;
+    }
+
+    DatasetPtr
     MultiVectorDim(int64_t dim) override {
         this->data_[MULTI_VECTOR_DIM] = dim;
         return shared_from_this();
@@ -444,6 +474,9 @@ public:
     MakeEmptyDataset();
 
 private:
+    static constexpr const char* VALIDS_KEY = "valids";
+    static constexpr const char* FP16_MULTI_VECTORS_KEY = "fp16_multi_vectors";
+
     static const std::string&
     HierarchyPathsPrefix() {
         static const std::string prefix = std::string(DATASET_PATHS) + ":";

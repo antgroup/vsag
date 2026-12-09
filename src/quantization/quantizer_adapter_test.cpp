@@ -15,26 +15,39 @@
 
 #include "quantizer_adapter.h"
 
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "index_common_param.h"
 #include "metric_type.h"
+#include "quantization/fp32_quantizer.h"
 #include "quantization/fp32_quantizer_parameter.h"
 #include "quantization/int8_quantizer_parameter.h"
+#include "quantization/product_quantization/pq_fastscan_quantizer.h"
 #include "quantization/product_quantization/pq_fastscan_quantizer_parameter.h"
 #include "quantization/product_quantization/product_quantizer.h"
+#include "quantization/quantizer_headers.h"
 #include "quantization/quantizer_parameter.h"
+#include "quantization/rabitq_quantization/rabitq_quantizer.h"
 #include "quantization/rabitq_quantization/rabitq_quantizer_parameter.h"
 #include "quantization/scalar_quantization/half_precision_quantizer.h"
 #include "quantization/scalar_quantization/half_precision_quantizer_parameter.h"
+#include "quantization/scalar_quantization/scalar_quantizer.h"
+#include "quantization/scalar_quantization/scalar_quantizer_parameter.h"
 #include "quantization/scalar_quantization/sq4_uniform_quantizer_parameter.h"
 #include "quantization/scalar_quantization/sq8_uniform_quantizer_parameter.h"
 #include "quantization/sparse_quantization/sparse_quantizer_parameter.h"
 #include "quantization/transform_quantization/transform_quantizer_parameter.h"
 #include "quantizer_adapter_test.h"
+#include "simd/bf16_simd.h"
+#include "simd/fp16_simd.h"
 #include "typing.h"
 #include "unittest.h"
 #include "vsag/constants.h"
@@ -443,4 +456,150 @@ TEST_CASE("QuantizerAdapter FP16/BF16 Serialize AND Deserialize",
             }
         }
     }
+}
+
+TEST_CASE("Half adapter rejects missing nonempty training input", "[ut][half_adapter_null_train]") {
+    constexpr auto metric = MetricType::METRIC_TYPE_L2SQR;
+    constexpr uint64_t dim = 2;
+    vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(), nullptr);
+    for (const std::string dtype : {DATATYPE_FLOAT16, DATATYPE_BFLOAT16}) {
+        const auto param = CreateQuantizerParam(QuantizerType::QUANTIZER_TYPE_FP32, dim);
+        const auto common =
+            CreateIndexCommonParam(dim, std::make_shared<Resource>(resource), metric, dtype);
+        QuantizerAdapter<FP32Quantizer<metric>, uint16_t> adapter(param, common);
+        REQUIRE_FALSE(adapter.Train(nullptr, 1));
+        const uint16_t row[dim] = {};
+        REQUIRE(adapter.Train(reinterpret_cast<const float*>(row), 1));
+        REQUIRE_FALSE(adapter.ReTrain(nullptr, 1));
+    }
+}
+
+TEST_CASE("QuantizerAdapter bounded half batch, row scan, and threshold paths",
+          "[ut][QuantizerAdapter][coverage]") {
+    constexpr auto metric = MetricType::METRIC_TYPE_L2SQR;
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t count = 8;
+    auto resource = std::make_shared<Resource>(Engine::CreateDefaultAllocator(), nullptr);
+
+    for (const std::string& dtype :
+         {std::string(DATATYPE_FLOAT16), std::string(DATATYPE_BFLOAT16)}) {
+        auto sq8_param = std::make_shared<ScalarQuantizerParameter<8>>();
+        auto common = CreateIndexCommonParam(dim, resource, metric, dtype);
+        QuantizerAdapter<SQ8Quantizer<metric>, uint16_t> adapter(sq8_param, common);
+
+        std::vector<uint16_t> half_data(count * dim);
+        for (uint64_t i = 0; i < count * dim; ++i) {
+            const float val = static_cast<float>(i % 13) * 0.25F - 1.0F;
+            half_data[i] =
+                dtype == DATATYPE_FLOAT16 ? generic::FloatToFP16(val) : generic::FloatToBF16(val);
+        }
+
+        REQUIRE(adapter.Train(reinterpret_cast<const float*>(half_data.data()), count));
+
+        std::vector<uint8_t> codes(count * adapter.GetCodeSize(), 0);
+        REQUIRE(adapter.EncodeBatch(nullptr, codes.data(), 0));
+        const uint64_t huge_count =
+            static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(uint16_t) /
+                dim +
+            1;
+        REQUIRE_THROWS_AS(
+            adapter.EncodeBatch(
+                reinterpret_cast<const float*>(half_data.data()), codes.data(), huge_count),
+            std::invalid_argument);
+        REQUIRE(adapter.EncodeBatch(
+            reinterpret_cast<const float*>(half_data.data()), codes.data(), count));
+
+        std::vector<uint16_t> decoded(count * dim, 0);
+        REQUIRE(adapter.DecodeBatch(codes.data(), reinterpret_cast<float*>(decoded.data()), 0));
+        REQUIRE_THROWS_AS(
+            adapter.DecodeBatch(codes.data(), reinterpret_cast<float*>(decoded.data()), huge_count),
+            std::invalid_argument);
+        REQUIRE(adapter.DecodeBatch(codes.data(), reinterpret_cast<float*>(decoded.data()), count));
+
+        auto computer = adapter.FactoryComputer();
+        computer->SetQuery(reinterpret_cast<const float*>(half_data.data()));
+
+        std::vector<float> row_dists(count, -1.0F);
+        adapter.ScanRowBatchDists(*computer, count, codes.data(), row_dists.data());
+        for (uint64_t i = 0; i < count; ++i) {
+            REQUIRE(std::isfinite(row_dists[i]));
+        }
+
+        float threshold_dist = -1.0F;
+        (void)adapter.ComputeDistWithThreshold(*computer, codes.data(), 100.0F, &threshold_dist);
+        REQUIRE(std::isfinite(threshold_dist));
+    }
+}
+
+TEST_CASE("QuantizerAdapter RaBitQ PCA training overflow, decode failure, and lower bound",
+          "[ut][QuantizerAdapter][coverage]") {
+    constexpr auto metric = MetricType::METRIC_TYPE_L2SQR;
+    constexpr uint64_t dim = 64;
+    constexpr uint64_t count = 72;
+    auto resource = std::make_shared<Resource>(Engine::CreateDefaultAllocator(), nullptr);
+
+    auto rabitq_param = std::make_shared<RaBitQuantizerParameter>();
+    rabitq_param->pca_dim_ = 32;
+    auto common = CreateIndexCommonParam(dim, resource, metric, DATATYPE_FLOAT16);
+    QuantizerAdapter<RaBitQuantizer<metric>, uint16_t> adapter(rabitq_param, common);
+
+    std::vector<uint16_t> half_data(count * dim);
+    for (uint64_t i = 0; i < count * dim; ++i) {
+        const float val = static_cast<float>((i * 7 + 3) % 31) * 0.1F - 1.5F;
+        half_data[i] = generic::FloatToFP16(val);
+    }
+
+    const uint64_t overflow_count =
+        static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+            (dim * sizeof(uint16_t)) +
+        1;
+    REQUIRE_THROWS_AS(
+        adapter.Train(reinterpret_cast<const float*>(half_data.data()), overflow_count),
+        std::invalid_argument);
+
+    REQUIRE(adapter.Train(reinterpret_cast<const float*>(half_data.data()), count));
+
+    std::vector<uint8_t> codes(2 * adapter.GetCodeSize(), 0);
+    REQUIRE(adapter.EncodeBatch(reinterpret_cast<const float*>(half_data.data()), codes.data(), 2));
+
+    std::vector<uint16_t> decoded(2 * dim, 0);
+    REQUIRE_FALSE(adapter.DecodeOne(codes.data(), reinterpret_cast<float*>(decoded.data())));
+    REQUIRE_FALSE(adapter.DecodeBatch(codes.data(), reinterpret_cast<float*>(decoded.data()), 2));
+
+    auto computer = adapter.FactoryComputer();
+    computer->SetQuery(reinterpret_cast<const float*>(half_data.data()));
+    float dist = 0.0F;
+    float lower_bound = 0.0F;
+    (void)adapter.ComputeDistWithLowerBound(*computer, codes.data(), &dist, &lower_bound);
+    REQUIRE(std::isfinite(dist));
+}
+
+TEST_CASE("QuantizerAdapter PQFastScan Package32 and Unpack32",
+          "[ut][QuantizerAdapter][coverage]") {
+    constexpr auto metric = MetricType::METRIC_TYPE_L2SQR;
+    constexpr uint64_t dim = 32;
+    constexpr uint64_t count = 32;
+    auto resource = std::make_shared<Resource>(Engine::CreateDefaultAllocator(), nullptr);
+
+    auto pqfs_param = CreateQuantizerParam(QuantizerType::QUANTIZER_TYPE_PQFS, dim);
+    auto common = CreateIndexCommonParam(dim, resource, metric, DATATYPE_FLOAT16);
+    QuantizerAdapter<PQFastScanQuantizer<metric>, uint16_t> adapter(pqfs_param, common);
+
+    std::vector<uint16_t> half_data(count * dim);
+    for (uint64_t i = 0; i < count * dim; ++i) {
+        const float val = static_cast<float>((i * 5 + 1) % 23) * 0.2F - 2.0F;
+        half_data[i] = generic::FloatToFP16(val);
+    }
+    REQUIRE(adapter.Train(reinterpret_cast<const float*>(half_data.data()), count));
+
+    const uint64_t code_size = adapter.GetCodeSize();
+    std::vector<uint8_t> codes(count * code_size, 0);
+    REQUIRE(
+        adapter.EncodeBatch(reinterpret_cast<const float*>(half_data.data()), codes.data(), count));
+
+    std::vector<uint8_t> packaged(count * code_size, 0);
+    std::vector<uint8_t> unpacked(count * code_size, 0);
+    adapter.Package32(codes.data(), packaged.data(), -1);
+    adapter.Unpack32(packaged.data(), unpacked.data());
+    REQUIRE(unpacked == codes);
 }

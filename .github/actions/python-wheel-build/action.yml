@@ -1,0 +1,130 @@
+name: Build verified Linux Python wheel
+description: Shared TestPyPI build configuration; callers own source selection and publication.
+inputs:
+  arch:
+    description: Native Linux architecture
+    required: true
+  artifact:
+    description: Wheel artifact name (provenance is uploaded separately)
+    required: true
+  source-sha:
+    description: Exact caller checkout SHA
+    default: ${{ github.sha }}
+runs:
+  using: composite
+  steps:
+    - name: Verify source and native container engine
+      shell: bash
+      env:
+        SOURCE_SHA: ${{ inputs.source-sha }}
+        BUILD_ARCH: ${{ inputs.arch }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(uname -s)" = Linux
+        test "$(uname -m)" = "$BUILD_ARCH"
+        docker info >/dev/null
+        test ! -d wheelhouse || test -z "$(ls -A wheelhouse)"
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Validate Python CI contracts
+      shell: bash
+      run: python3 -m unittest tests.scripts.test_python_ci
+    - name: Prepare wheel version
+      shell: bash
+      run: bash scripts/python/prepare_python_build.sh
+    - name: Select compiler cache keys
+      id: cache-keys
+      shell: bash
+      env:
+        BUILD_ARCH: ${{ inputs.arch }}
+        CONFIG_HASH: ${{ hashFiles('python/pyproject.toml', 'python/setup.py', 'scripts/deps/install_deps_centos.sh', 'extern/**/*.cmake', '.github/actions/python-wheel-build/action.yml') }}
+        # Same x86 image as cibuildwheel v3.3.1's manylinux_2_28 default, pinned by digest.
+        X86_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:4d62ce9d1ca259171e7cde403686e538e6f8fdc517660a557a66e102577d67d3
+        # CMake's release version check uses git in the container.
+        WHEEL_BOOTSTRAP: yum install -y gcc gcc-c++ ca-certificates git epel-release && yum install -y ccache && (CCACHE_DIR=/ccache ccache -z || true)
+      run: |
+        set -euo pipefail
+        week=$(date -u +%G-W%V)
+        prefix="pyvsag-v2-Linux-$BUILD_ARCH-"
+        fallback=""
+        sloppiness="time_macros,include_file_mtime,include_file_ctime"
+        if [[ "$BUILD_ARCH" == x86_64 ]]; then
+          sloppiness="include_file_mtime,include_file_ctime"
+          environment_hash=$(
+            printf '%s\n' "$X86_IMAGE" "$WHEEL_BOOTSTRAP" "$sloppiness" |
+              python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+          )
+          prefix="pyvsag-v3-Linux-$BUILD_ARCH-$environment_hash-"
+          fallback="$prefix"
+        fi
+        {
+          echo "key=$prefix$CONFIG_HASH-$week"
+          echo 'restore-keys<<PYVSAG_CACHE_KEYS'
+          echo "$prefix$CONFIG_HASH-"
+          if [[ -n "$fallback" ]]; then echo "$fallback"; fi
+          echo 'PYVSAG_CACHE_KEYS'
+          echo "image=$X86_IMAGE"
+          echo "bootstrap=$WHEEL_BOOTSTRAP"
+          echo "sloppiness=$sloppiness"
+        } >> "$GITHUB_OUTPUT"
+    - name: Restore trusted compiler cache
+      id: cache
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/pyvsag-ccache
+        key: ${{ steps.cache-keys.outputs.key }}
+        restore-keys: ${{ steps.cache-keys.outputs.restore-keys }}
+    - name: Create cache directory
+      shell: bash
+      run: mkdir -p "${{ runner.temp }}/pyvsag-ccache" "$GITHUB_WORKSPACE/python-build-report"
+    - name: Build and repair wheel
+      uses: pypa/cibuildwheel@v3.3.1
+      with:
+        package-dir: python
+      env:
+        CIBW_ARCHS: ${{ inputs.arch }}
+        CIBW_MANYLINUX_X86_64_IMAGE: ${{ steps.cache-keys.outputs.image }}
+        CIBW_CONTAINER_ENGINE: "docker; create_args: -v ${{ runner.temp }}/pyvsag-ccache:/ccache -v ${{ github.workspace }}/python-build-report:/ci-report"
+        CIBW_BEFORE_ALL: ${{ steps.cache-keys.outputs.bootstrap }}
+        CIBW_ENVIRONMENT: ${{ format('VSAG_USE_SYSTEM_DEPS=OFF VSAG_ENABLE_CCACHE=ON CCACHE_DIR=/ccache CCACHE_MAXSIZE=3G CCACHE_COMPRESS=1 CCACHE_COMPILERCHECK=content CCACHE_BASEDIR=/project CCACHE_NOHASHDIR=1 CCACHE_SLOPPINESS={2} CCACHE_LOGFILE=/tmp/ccache.log VSAG_CI_SOURCE_SHA={1} {0}', inputs.arch == 'x86_64' && 'VSAG_OPENBLAS_TARGET=GENERIC' || 'VSAG_OPENBLAS_TARGET=ARMV8', inputs.source-sha, steps.cache-keys.outputs.sloppiness) }}
+        CIBW_BEFORE_TEST: bash /project/scripts/ci/collect_python_cache.sh /ci-report
+        CIBW_TEST_COMMAND: pip install numpy pytest && python /project/scripts/ci/python_ci.py test --output /ci-report/build-tests.json
+    - name: Check wheel libraries
+      shell: bash
+      run: python3 scripts/python/check_wheel_libs.py "wheelhouse/*.whl"
+    - name: Record wheel provenance
+      shell: bash
+      env:
+        SOURCE_SHA: ${{ inputs.source-sha }}
+        BUILD_ARCH: ${{ inputs.arch }}
+      run: python3 scripts/ci/python_ci.py manifest --source "$SOURCE_SHA" --arch "$BUILD_ARCH"
+    - uses: actions/upload-artifact@v6
+      with:
+        name: ${{ inputs.artifact }}
+        path: wheelhouse/*.whl
+        if-no-files-found: error
+        retention-days: 14
+        overwrite: true
+    - uses: actions/upload-artifact@v6
+      with:
+        name: provenance-${{ inputs.artifact }}
+        path: wheel-manifest.json
+        if-no-files-found: error
+        retention-days: 14
+        overwrite: true
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: python-build-report-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}
+        path: python-build-report
+        if-no-files-found: warn
+        retention-days: 14
+        overwrite: true
+    - name: Save trusted compiler cache
+      if: ${{ success() && steps.cache.outputs.cache-hit != 'true' && github.workflow == 'Nightly CI' && github.repository == 'antgroup/vsag' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ runner.temp }}/pyvsag-ccache
+        key: ${{ steps.cache.outputs.cache-primary-key }}

@@ -13,13 +13,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PR = (ROOT / '.github/workflows/pr-ci-community.yml').read_text(encoding='utf-8')
-BENCH = (ROOT / '.github/workflows/daily_test.yml').read_text(encoding='utf-8')
+BENCH = (ROOT / '.github/workflows/nightly-performance.yml').read_text(encoding='utf-8')
 
 
 def block(workflow, header, description):
     """Extract our block-style YAML subset, stopping at the next peer/ancestor."""
     match = re.search(r'^( *)' + header + r'[ \t]*(?:#.*)?$', workflow, re.MULTILINE)
-    workflow_name = 'pr-ci-community.yml' if workflow == PR else 'daily_test.yml' if workflow == BENCH else 'provided workflow'
+    workflow_name = 'pr-ci-community.yml' if workflow == PR else 'nightly-performance.yml' if workflow == BENCH else 'provided workflow'
     if match is None:
         raise AssertionError(f'Missing {description} in {workflow_name}; check its name and block formatting')
     lines = []
@@ -57,7 +57,7 @@ class WorkflowContractTest(unittest.TestCase):
             prefix = ' ' * indent
             workflow = '\n'.join(prefix + line for line in (
                 '-  name: Target # comment', '   run: |', '     echo selected',
-                '# between steps', '- uses: actions/checkout@v4', '  with:',
+                '# between steps', '- uses: actions/checkout@v5', '  with:',
                 '    ref: main', '- name: Later', '  run: echo later'))
             body = step(workflow, 'Target')
             self.assertIn('echo selected', body)
@@ -124,7 +124,7 @@ class WorkflowContractTest(unittest.TestCase):
     def test_single_pr_build_and_preserved_options(self):
         with self.assertRaisesRegex(AssertionError, "Missing step 'Missing step' in pr-ci-community.yml"):
             step(PR, 'Missing step')
-        self.assertIn('uses: actions/cache/restore@v4', step(PR, 'Restore ExternalProject Archives'))
+        self.assertIn('uses: actions/cache/restore@v5', step(PR, 'Restore ExternalProject Archives'))
         x86 = job(PR, 'build-asan-x86')
         self.assertEqual(x86.count('make asan COMPILE_JOBS=3'), 1)
         # Collector unit tests remain valid PR checks; only executing the benchmark is forbidden.
@@ -164,7 +164,9 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn('secrets.', benchmark)
         self.assertNotIn('pull_request:', BENCH)
         self.assertNotIn('pull_request_target', BENCH)
-        self.assertIn("cron: '23 3 * * 1'", BENCH)
+        nightly = (ROOT / '.github/workflows/nightly-ci.yml').read_text(encoding='utf-8')
+        self.assertIn("cron: '23 3 * * 1'", nightly)
+        self.assertIn('uses: ./.github/workflows/nightly-performance.yml', nightly)
         self.assertIn('runs-on: ubuntu-24.04', BENCH)
         self.assertIn('timeout-minutes: 180', BENCH)
         self.assertIn('group: build-performance-', BENCH)
@@ -173,7 +175,7 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn('uses: actions/cache@', benchmark)
         self.assertNotIn('actions/cache/save', benchmark)
         self.assertNotIn('ccache-action', benchmark)
-        self.assertIn('uses: actions/cache/restore@v4', BENCH)
+        self.assertIn('uses: actions/cache/restore@v5', BENCH)
         self.assertNotIn('install_deps', step(BENCH, 'Prepare trusted Ubuntu host'))
         self.assertNotIn('/opt/hostedtoolcache', benchmark)
         self.assertIn("REQUESTED_REF: ${{ inputs.ref || 'main' }}", BENCH)

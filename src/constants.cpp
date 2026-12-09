@@ -95,6 +95,7 @@ const char* const PIPNN_PARAMETER_RESERVOIR_SIZE = "pipnn_reservoir_size";
 const char* const PIPNN_PARAMETER_ADAPTIVE_PRUNING = "pipnn_adaptive_pruning";
 const char* const PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP =
     "pipnn_adaptive_pruning_adjust_step";
+const char* const PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE = "pipnn_build_quantization_type";
 
 const char* const INDEX_PARAM = "index_param";
 
@@ -194,6 +195,10 @@ const char* const HGRAPH_RABITQ_FUSED_DATACELL = "rabitq_fused_datacell";
 const char* const HGRAPH_PARAMETER_BRUTE_FORCE_THRESHOLD = "brute_force_threshold";
 const char* const HGRAPH_PARAMETER_SKIP_RATIO = "skip_ratio";
 const char* const HGRAPH_PARAMETER_SKIP_STRATEGY = "skip_strategy";
+const char* const HGRAPH_PARAMETER_EARLY_STOP = "early_stop";
+const char* const HGRAPH_PARAMETER_EARLY_STOP_TYPE = "type";
+const char* const HGRAPH_PARAMETER_EARLY_STOP_TYPE_DISTANCE = "distance";
+const char* const HGRAPH_PARAMETER_EARLY_STOP_ALPHA = "alpha";
 const char* const HGRAPH_USE_MCI = "use_mci";
 const char* const HGRAPH_USE_HYBRID_TRAVERSAL = "use_hybrid_traversal";
 const char* const HGRAPH_HYBRID_VOB = "hybrid_vob";
@@ -202,6 +207,7 @@ const char* const HGRAPH_MCI_SEED_COVERAGE = "mci_seed_coverage";
 const char* const HGRAPH_MCI_SEED_MAX_COUNT = "mci_seed_max_count";
 const char* const HGRAPH_MCI_MCS = "mci_mcs";
 const char* const HGRAPH_MCI_CLIQUE_MAX = "mci_clique_max";
+const char* const HGRAPH_MCI_CLIQUE_ACTIVATION_ORDER = "mci_clique_activation_order";
 const char* const HGRAPH_MCI_ALPHA = "mci_alpha";
 const char* const HGRAPH_MCI_KNNG_SOURCE = "mci_knng_source";
 const char* const HGRAPH_MCI_KNNG_SOURCE_HGRAPH = "hgraph";
@@ -239,6 +245,7 @@ const char* const IVF_GPU_DEVICE_ID = "gpu_device_id";
 const char* const IVF_GPU_MEMORY_BUDGET = "gpu_memory_budget";
 const char* const IVF_GPU_MIN_WORK_THRESHOLD = "gpu_min_work_threshold";
 const char* const IVF_KMEANS_ITER_COUNT = "kmeans_iter_count";
+const char* const IVF_E_MEANS_EPOCHS = "e_means_epochs";
 const char* const IVF_BUCKETS_COUNT = "buckets_count";
 const char* const IVF_BASE_QUANTIZATION_TYPE = "base_quantization_type";
 const char* const IVF_BASE_IO_TYPE = "base_io_type";

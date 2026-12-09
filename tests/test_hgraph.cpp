@@ -18,12 +18,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
@@ -31,6 +33,7 @@
 #include <tuple>
 #include <vector>
 
+#include "algorithm/hgraph/hgraph.h"
 #include "core/test_budget.h"
 #include "framework/daily_test_plan.h"
 #include "framework/test_budget_context.h"
@@ -62,6 +65,7 @@ public:
     bool sample{true};
     uint64_t query_count{100};
     uint64_t disk_graph_io_start{0};
+    int64_t disk_case_index{-1};
     fixtures::budget::CaseIdentity identity;
     std::vector<std::pair<std::string, std::string>> tune_cases;
     std::shared_ptr<const budget::CasePlan> budget_plan;
@@ -233,19 +237,42 @@ ForEachHGraphDiskIOCase(const HGraphResourcePtr& resource, Callback callback) {
     auto select_idx = resource->disk_graph_io_start;
     for (const auto& metric : resource->metric_types) {
         for (const auto dim : resource->dims) {
-            for (const auto& [memory_io, disk_io] : HGraphDiskIOCases(dim)) {
-                callback(metric, dim, memory_io, disk_io, hgraph_graph_io_types.at(select_idx));
+            const auto cases = HGraphDiskIOCases(dim);
+            for (uint64_t i = 0; i < cases.size(); ++i) {
+                const auto& [memory_io, disk_io] = cases[i];
+                if (resource->disk_case_index < 0 ||
+                    i == static_cast<uint64_t>(resource->disk_case_index)) {
+                    callback(metric, dim, memory_io, disk_io, hgraph_graph_io_types.at(select_idx));
+                }
+                // Advance even across unselected entries, retaining the original backend mapping.
                 select_idx = (select_idx + 1) % hgraph_graph_io_types.size();
             }
         }
     }
 }
 
+bool
+SupportsHGraphReaderQuantizer(const std::string& metric, int dim, const std::string& quantizer) {
+    return !HGraphTestIndex::IsRaBitQ(quantizer) ||
+           (metric == "l2" && dim >= fixtures::RABITQ_MIN_RACALL_DIM);
+}
+
+bool
+SupportsHGraphDuplicateQuantizer(const std::string& quantizer) {
+    // Bare uniform codes store norms that are unsuitable for duplicate detection.
+    return quantizer != "sq8_uniform" && quantizer != "sq4_uniform";
+}
+
 nlohmann::json
-HGraphDailyGroups(const HGraphResourcePtr& resource) {
+HGraphDailyGroups(const HGraphResourcePtr& resource, bool include_execution_parts = false) {
     nlohmann::json groups = nlohmann::json::array();
     uint64_t disk_graph_io_start = 0;
-    const bool disk_io = HGraphCaseTitle(resource->identity) == "HGraph Disk IO Type Index";
+    const auto title = HGraphCaseTitle(resource->identity);
+    const bool disk_io = title == "HGraph Disk IO Type Index";
+    const bool split_execution =
+        include_execution_parts &&
+        (title == "HGraph Reader IO" || title == "HGraph Duplicate" ||
+         title == "HGraph Multi-Query Knn Search" || title == "HGraph Support Get Raw Vector");
     for (const auto& metric : resource->metric_types) {
         for (const auto dim : resource->dims) {
             nlohmann::json group = {{"metric", metric},
@@ -261,9 +288,8 @@ HGraphDailyGroups(const HGraphResourcePtr& resource) {
                 disk_graph_io_start = (disk_graph_io_start + HGraphDiskIOCases(dim).size()) %
                                       hgraph_graph_io_types.size();
             }
-            // These helpers consume test_cases directly. Keep fixed-matrix and disk
-            // helpers intact so their backend sequence and special contracts remain unchanged.
-            const auto title = HGraphCaseTitle(resource->identity);
+            // These helpers consume test_cases directly. Fixed matrices retain their
+            // special contracts; disk tuples use the original backend cursor above.
             const bool split_quantizers =
                 title == "HGraph Build Test" || title == "HGraph Clone" ||
                 title == "HGraph Build & ContinueAdd Test" ||
@@ -272,8 +298,18 @@ HGraphDailyGroups(const HGraphResourcePtr& resource) {
                 title == "HGraph Export Model" || title == "HGraph Mark Remove" ||
                 title == "HGraph Search Over Time" || title == "HGraph Merge" ||
                 title == "HGraph Hops Limit" || title == "HGraph Duplicate Build" ||
-                title == "HGraph Estimate Memory And Get Memory Usage";
-            if (title == "HGraph Tune") {
+                title == "HGraph Estimate Memory And Get Memory Usage" ||
+                title == "HGraph Reverse Edges" || title == "HGraph ODescent Build" ||
+                title == "HGraph Serialize File" || title == "HGraph Multi-Query Range Search" ||
+                title == "HGraph Concurrent Add Search Remove" ||
+                title == "HGraph With Extra Info" || title == "HGraph Compressed Graph Build";
+            if (disk_io) {
+                for (uint64_t i = 0; i < HGraphDiskIOCases(dim).size(); ++i) {
+                    auto part = group;
+                    part["disk_case_index"] = i;
+                    groups.push_back(std::move(part));
+                }
+            } else if (title == "HGraph Tune") {
                 for (uint64_t i = 0; i < resource->tune_cases.size(); ++i) {
                     auto part = group;
                     part["tune_index"] = i;
@@ -288,6 +324,23 @@ HGraphDailyGroups(const HGraphResourcePtr& resource) {
                     groups.push_back(std::move(part));
                 }
             } else {
+                if (split_execution) {
+                    auto parts = nlohmann::json::array();
+                    for (uint64_t i = 0; i < resource->test_cases.size(); ++i) {
+                        const auto& quantizer = resource->test_cases[i];
+                        if ((title == "HGraph Reader IO" &&
+                             !SupportsHGraphReaderQuantizer(metric, dim, quantizer.first)) ||
+                            (title == "HGraph Duplicate" &&
+                             !SupportsHGraphDuplicateQuantizer(quantizer.first))) {
+                            continue;
+                        }
+                        auto part = group;
+                        part["quantizer_index"] = i;
+                        part["quantizers"] = nlohmann::json::array({quantizer});
+                        parts.push_back(std::move(part));
+                    }
+                    group["execution_parts"] = std::move(parts);
+                }
                 groups.push_back(std::move(group));
             }
         }
@@ -297,12 +350,20 @@ HGraphDailyGroups(const HGraphResourcePtr& resource) {
 
 void
 SelectHGraphDailyGroup(const HGraphResourcePtr& resource, const nlohmann::json& selected) {
-    const auto groups = HGraphDailyGroups(resource);
-    if (std::find(groups.begin(), groups.end(), selected) == groups.end()) {
+    const auto groups = HGraphDailyGroups(resource, selected.contains("quantizer_index"));
+    const auto matches = [&selected](const auto& group) {
+        const auto parts = group.find("execution_parts");
+        if (parts == group.end()) {
+            return group == selected;
+        }
+        return std::find(parts->begin(), parts->end(), selected) != parts->end();
+    };
+    if (std::none_of(groups.begin(), groups.end(), matches)) {
         throw std::invalid_argument("Daily HGraph configuration not in full inventory");
     }
     if (HGraphCaseTitle(resource->identity) == "HGraph Disk IO Type Index") {
         resource->disk_graph_io_start = selected.at("disk_graph_io_start").get<uint64_t>();
+        resource->disk_case_index = selected.at("disk_case_index").get<int64_t>();
     }
     if (selected.contains("quantizer_index")) {
         resource->test_cases = {
@@ -372,8 +433,59 @@ TEST_CASE("HGraph budget candidate counts preserve bounds and coverage", "[test_
     REQUIRE(HGraphBudgetCounts(largest, largest) == std::vector<uint64_t>{largest});
 }
 
+uint64_t
+HGraphMinBaseCount(const HGraphResourcePtr& resource) {
+    const auto title = HGraphCaseTitle(resource->identity);
+    const bool tune = title == "HGraph Tune";
+    const bool dirty = title == "HGraph Search with Dirty Vector";
+    const bool continue_add = title == "HGraph Build & ContinueAdd Test" ||
+                              title == "HGraph Build & ContinueAdd Test With Random Allocator";
+    const bool concurrent_partial_build =
+        title == "HGraph Concurrent Add" || title == "HGraph Concurrent Add Search Remove";
+    uint64_t minimum = dirty ? 1000 : 128;
+    for (const auto& [quantizer, recall] : resource->test_cases) {
+        if (!tune && quantizer.rfind("pq", 0) == 0) {
+            const uint64_t training_minimum = continue_add || title == "HGraph Merge"
+                                                  ? 512
+                                                  : (concurrent_partial_build ? 320 : 256);
+            minimum = std::max(minimum, training_minimum);
+        }
+    }
+    return minimum;
+}
+
+// Coverage instruments hot distance/pruning paths with atomic counters. Keep these
+// functional contracts at a small dataset size; ASan and TSan retain their workloads.
 void
-ApplyHGraphBudget(const HGraphResourcePtr& resource) {
+BoundDailyCoverage(const HGraphResourcePtr& resource, bool coverage) {
+    const auto title = HGraphCaseTitle(resource->identity);
+    if (!coverage || !resource->sample) {
+        return;
+    }
+    uint64_t cap = 0;
+    if (resource->identity.name == title && title == "HGraph Search Empty Index") {
+        cap = 128;
+    } else if (resource->identity.name == "(PR) " + title) {
+        if (title == "HGraph Build & ContinueAdd Test" || title == "HGraph Mark Remove") {
+            cap = 128;
+        } else if (title == "HGraph Duplicate Build" || title == "HGraph Export Model" ||
+                   title == "HGraph Search Over Time" || title == "HGraph Reverse Edges" ||
+                   title == "HGraph Estimate Memory And Get Memory Usage") {
+            cap = 256;
+        }
+    }
+    if (cap == 0) {
+        return;
+    }
+    // Preserve the legal training floor (e.g. PQ needs 256 rows, or 512 when ContinueAdd
+    // builds half the dataset first). Do not change dimensions, metrics, quantizers,
+    // query counts, construction threads, or any correctness assertion.
+    const uint64_t target = std::max(cap, HGraphMinBaseCount(resource));
+    resource->base_count = std::min(resource->base_count, target);
+}
+
+void
+ApplyHGraphBudget(const HGraphResourcePtr& resource, bool daily_coverage = false) {
     const auto title = HGraphCaseTitle(resource->identity);
     const bool pipnn = resource->graph_type == "pipnn";
     const bool tune = title == "HGraph Tune";
@@ -422,15 +534,11 @@ ApplyHGraphBudget(const HGraphResourcePtr& resource) {
         }
     }
 
-    uint64_t minimum = dirty ? 1000 : 128;
-    for (const auto& [quantizer, recall] : resource->test_cases) {
-        if (!tune && quantizer.rfind("pq", 0) == 0) {
-            const uint64_t training_minimum = continue_add || title == "HGraph Merge"
-                                                  ? 512
-                                                  : (concurrent_partial_build ? 320 : 256);
-            minimum = std::max(minimum, training_minimum);
-        }
-    }
+    // Apply after fixed workload normalization, before selecting the budget. Otherwise
+    // the memory contract resets the Coverage cap to 1000 and the plan becomes stale.
+    BoundDailyCoverage(resource, daily_coverage);
+
+    const uint64_t minimum = HGraphMinBaseCount(resource);
     const auto counts = HGraphBudgetCounts(minimum, resource->base_count);
 
     std::vector<std::vector<budget::RunSpec>> candidates;
@@ -528,9 +636,8 @@ ApplyHGraphBudget(const HGraphResourcePtr& resource) {
                         work.train_num = 2 * count;
                         work.update_num = count;
                     } else if (title == "HGraph Reverse Edges") {
-                        work.build_runs = 2;
-                        work.train_runs *= 2;  // Each branch builds an independent index.
-                        work.search_runs = 3;
+                        // Reuse the pre-serialization index for the round-trip check.
+                        work.search_runs = 2;
                         work.serialize_runs = 1;
                     } else if (title == "HGraph Export Model" || title == "HGraph Clone" ||
                                title == "HGraph Merge") {
@@ -596,6 +703,193 @@ ApplyHGraphBudget(const HGraphResourcePtr& resource) {
     }
 }
 
+TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
+          "[ft][hgraph][daily_plan][test_budget]") {
+    const auto title = GENERATE("HGraph Duplicate Build",
+                                "HGraph Export Model",
+                                "HGraph Search Over Time",
+                                "HGraph Estimate Memory And Get Memory Usage",
+                                "HGraph Mark Remove",
+                                "HGraph Reverse Edges",
+                                "HGraph Build & ContinueAdd Test",
+                                "HGraph Search Empty Index",
+                                "HGraph Concurrent Add",
+                                "HGraph Build Test");
+    const bool enabled = GENERATE(false, true);
+    const bool sample = GENERATE(false, true);
+    auto resource = std::make_shared<HGraphTestResource>();
+    resource->sample = sample;
+    const std::string title_str(title);
+    resource->identity.name = title_str == "HGraph Search Empty Index"
+                                  ? title_str
+                                  : std::string(sample ? "(PR) " : "(Daily) ") + title_str;
+    resource->base_count = 600;
+    resource->dims = {64, 1536};
+    resource->metric_types = {"l2", "cosine"};
+    const std::vector<std::pair<std::string, float>> expected_test_cases = {
+        {"fp32", 0.99F}, {"rabitq,fp32,block_memory_io,4,1", 0.3F}};
+    resource->test_cases = expected_test_cases;
+    resource->query_count = 100;
+    uint64_t expected_count = 600;
+    if (enabled && sample) {
+        if (title_str == "HGraph Mark Remove" || title_str == "HGraph Build & ContinueAdd Test" ||
+            title_str == "HGraph Search Empty Index") {
+            expected_count = 128;
+        } else if (title_str == "HGraph Duplicate Build" || title_str == "HGraph Export Model" ||
+                   title_str == "HGraph Search Over Time" || title_str == "HGraph Reverse Edges" ||
+                   title_str == "HGraph Estimate Memory And Get Memory Usage") {
+            expected_count = 256;
+        }
+    }
+    BoundDailyCoverage(resource, enabled);
+    REQUIRE(resource->base_count == expected_count);
+    REQUIRE(resource->dims == std::vector<int>{64, 1536});
+    REQUIRE(resource->metric_types == std::vector<std::string>{"l2", "cosine"});
+    REQUIRE(resource->test_cases == expected_test_cases);
+    REQUIRE(resource->query_count == 100);
+}
+
+TEST_CASE("Daily coverage caps respect PQ training floors and preserve non-PR scopes",
+          "[ft][hgraph][daily_plan][test_budget]") {
+    SECTION("PR and empty-index cases honor PQ floors under Coverage") {
+        const auto title = GENERATE(
+            "HGraph Build & ContinueAdd Test", "HGraph Mark Remove", "HGraph Search Empty Index");
+        const auto quantizer = GENERATE("fp32", "pq,fp32", "rabitq,fp32,block_memory_io,4,1");
+        const bool coverage = GENERATE(false, true);
+        auto resource = std::make_shared<HGraphTestResource>();
+        resource->sample = true;
+        const std::string title_str(title);
+        resource->identity.name =
+            title_str == "HGraph Search Empty Index" ? title_str : "(PR) " + title_str;
+        resource->identity.source_file = __FILE__;
+        resource->report_budget = false;
+        resource->base_count = 600;
+        resource->dims = {64};
+        resource->metric_types = {"l2"};
+        resource->test_cases = {{quantizer, 0.95F}};
+        ApplyHGraphBudget(resource, coverage);
+        const bool is_pq = std::string(quantizer).rfind("pq", 0) == 0;
+        uint64_t expected_count = 600;
+        if (coverage) {
+            if (title_str == "HGraph Search Empty Index") {
+                expected_count = 128;
+            } else if (title_str == "HGraph Build & ContinueAdd Test") {
+                expected_count = is_pq ? 512 : 128;
+            } else if (title_str == "HGraph Mark Remove") {
+                expected_count = is_pq ? 256 : 128;
+            }
+        }
+        REQUIRE(resource->base_count == expected_count);
+        for (const auto& run : resource->budget_plan->Runs()) {
+            REQUIRE(run.workload.num == expected_count);
+            REQUIRE(run.workload.train_num >= run.workload.min_train_num);
+        }
+    }
+
+    SECTION("Mixed PQ and RaBitQ pairs preserve PQ training floors") {
+        const auto title = GENERATE("HGraph Build & ContinueAdd Test", "HGraph Mark Remove");
+        auto resource = std::make_shared<HGraphTestResource>();
+        resource->sample = true;
+        const std::string title_str(title);
+        resource->identity.name = "(PR) " + title_str;
+        resource->identity.source_file = __FILE__;
+        resource->report_budget = false;
+        resource->base_count = 600;
+        resource->dims = {64};
+        resource->metric_types = {"l2"};
+        resource->test_cases = {{"pq,fp32", 0.95F}, {"rabitq,fp32,block_memory_io,4,1", 0.3F}};
+        ApplyHGraphBudget(resource, true);
+        const uint64_t expected_count = title_str == "HGraph Build & ContinueAdd Test" ? 512 : 256;
+        REQUIRE(resource->base_count == expected_count);
+        for (const auto& run : resource->budget_plan->Runs()) {
+            REQUIRE(run.workload.num == expected_count);
+            REQUIRE(run.workload.train_num >= run.workload.min_train_num);
+        }
+    }
+
+    SECTION("Daily, PiPNN, and sibling ContinueAdd scopes stay uncapped under Coverage") {
+        struct UncappedCase {
+            std::string name;
+            bool sample;
+            std::string graph_type;
+            uint64_t initial_count;
+        };
+        const std::vector<UncappedCase> cases = {
+            {"(Daily) HGraph Build & ContinueAdd Test", false, "nsw", 1800},
+            {"(Daily) HGraph Mark Remove", false, "nsw", 1800},
+            {"(PR) HGraph Build & ContinueAdd Test PiPNN", true, "pipnn", 600},
+            {"(PR) HGraph Build & ContinueAdd Test With Random Allocator", true, "nsw", 600},
+        };
+        for (const auto& item : cases) {
+            CAPTURE(item.name);
+            auto resource = std::make_shared<HGraphTestResource>();
+            resource->sample = item.sample;
+            resource->graph_type = item.graph_type;
+            resource->identity.name = item.name;
+            resource->identity.source_file = __FILE__;
+            resource->report_budget = false;
+            resource->base_count = item.initial_count;
+            resource->dims = {64};
+            resource->metric_types = {"l2"};
+            resource->test_cases = {{"fp32", 0.99F}};
+            ApplyHGraphBudget(resource, true);
+            REQUIRE(resource->base_count == item.initial_count);
+        }
+    }
+}
+
+TEST_CASE("HGraph memory Coverage cap survives budget normalization",
+          "[ft][hgraph][daily_plan][test_budget]") {
+    const bool coverage = GENERATE(false, true);
+    const auto prefix = GENERATE("(PR) ", "(Daily) ");
+    const bool pipnn = GENERATE(false, true);
+    const auto quantizer = GENERATE("sq8", "pq", "rabitq,fp32");
+    auto resource = std::make_shared<HGraphTestResource>();
+    resource->sample = std::string(prefix) == "(PR) ";
+    resource->graph_type = pipnn ? "pipnn" : "nsw";
+    resource->identity.name = std::string(prefix) + "HGraph Estimate Memory And Get Memory Usage" +
+                              (pipnn ? " PiPNN" : "");
+    resource->identity.source_file = __FILE__;
+    resource->report_budget = false;
+    resource->base_count = 3000;
+    resource->dims = {64};
+    resource->metric_types = {"ip"};
+    resource->test_cases = {{quantizer, 0.95F}};
+    ApplyHGraphBudget(resource, coverage);
+    const bool bounded = coverage && resource->sample && !pipnn;
+    REQUIRE(resource->base_count == (bounded ? 256 : 1000));
+    REQUIRE(resource->dims == std::vector<int>{64});
+    REQUIRE(resource->metric_types == std::vector<std::string>{"ip"});
+    REQUIRE(resource->test_cases.size() == 1);
+    REQUIRE(resource->test_cases.front().first == quantizer);
+    REQUIRE(resource->query_count == 100);
+    REQUIRE(resource->budget_plan->Runs().front().workload.build_runs == 2);
+    REQUIRE(resource->budget_plan->Runs().front().workload.serialize_runs == 1);
+    for (const auto& run : resource->budget_plan->Runs()) {
+        REQUIRE(run.workload.num == resource->base_count);
+        REQUIRE(run.workload.dim ==
+                (HGraphTestIndex::IsRaBitQ(quantizer) ? RABITQ_MIN_RACALL_DIM : 64));
+    }
+}
+
+// Daily concurrency protects interleavings, not a large-dimensional throughput target.
+// Full-size stress remains available without the Daily planner (including release runs).
+void
+BoundDailyConcurrency(const HGraphResourcePtr& resource, bool planned_daily) {
+    const auto title = HGraphCaseTitle(resource->identity);
+    if (!planned_daily || resource->sample || resource->identity.name.rfind("(Daily) ", 0) != 0 ||
+        (title != "HGraph Concurrent Add" && title != "HGraph Concurrent Add Search Remove")) {
+        return;
+    }
+    resource->base_count = std::min(resource->base_count, uint64_t{512});
+    for (auto& dim : resource->dims) {
+        dim = std::min(dim, 256);
+    }
+    std::sort(resource->dims.begin(), resource->dims.end());
+    resource->dims.erase(std::unique(resource->dims.begin(), resource->dims.end()),
+                         resource->dims.end());
+}
+
 }  // namespace
 
 HGraphResourcePtr
@@ -635,14 +929,18 @@ HGraphTestIndex::GetResource(bool sample,
     if (title == "HGraph Search Empty Index") {
         resource->dims = SelectHGraphValues(fixtures::get_common_used_dims(), 1, seed + 3);
     }
-    ApplyHGraphBudget(resource);
-    // Keep the original whole-case workload size and assertions. Rotation splits
-    // metric/dimension/quantizer groups; the inventory retains every legal tuple.
+    BoundDailyConcurrency(resource,
+                          std::getenv("VSAG_DAILY_ENUMERATE") != nullptr ||
+                              std::getenv("VSAG_DAILY_HGRAPH") != nullptr);
+    ApplyHGraphBudget(resource,
+                      std::getenv("VSAG_DAILY_COVERAGE") != nullptr &&
+                          std::string(std::getenv("VSAG_DAILY_COVERAGE")) == "1");
+    // Rotation retains every tuple in the effective workload. Only opt-in Daily
+    // concurrency uses bounded shapes; ordinary full/release invocation is unchanged.
     if (!sample && identity.name.rfind("(Daily) ", 0) == 0) {
-        const auto groups = HGraphDailyGroups(resource);
         if (const auto* path = std::getenv("VSAG_DAILY_ENUMERATE")) {
             std::ofstream output(path);
-            output << groups.dump(2) << std::endl;
+            output << HGraphDailyGroups(resource, true).dump(2) << std::endl;
             if (!output) {
                 throw std::runtime_error("Cannot write Daily configuration inventory");
             }
@@ -1474,13 +1772,7 @@ MakeHGraphQueryComputerCountParam(const std::string& quantization,
     return param.Dump();
 }
 
-#define HGRAPH_PR_DAILY_CASE(title, tags, helper)                                            \
-    TEST_CASE("(PR) " title, tags "[pr]") {                                                  \
-        auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                     \
-        auto resource =                                                                      \
-            test_index->GetResource(true, fixtures::budget::CurrentCaseIdentity(__FILE__));  \
-        helper(test_index, resource);                                                        \
-    }                                                                                        \
+#define HGRAPH_DAILY_CASE(title, tags, helper)                                               \
     TEST_CASE("(Daily) " title, tags "[daily]") {                                            \
         auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                     \
         auto resource =                                                                      \
@@ -1488,8 +1780,7 @@ MakeHGraphQueryComputerCountParam(const std::string& quantization,
         helper(test_index, resource);                                                        \
     }
 
-#define HGRAPH_PR_DAILY_CASE_WITH_PIPNN(title, tags, helper)                               \
-    HGRAPH_PR_DAILY_CASE(title, tags, helper)                                              \
+#define HGRAPH_PIPNN_PR_CASE(title, tags, helper)                                          \
     TEST_CASE("(PR) " title " PiPNN", tags "[pipnn][pr]") {                                \
         auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                   \
         auto resource =                                                                    \
@@ -1497,49 +1788,218 @@ MakeHGraphQueryComputerCountParam(const std::string& quantization,
         helper(test_index, resource);                                                      \
     }
 
+#define HGRAPH_PR_DAILY_CASE(title, tags, helper)                                           \
+    TEST_CASE("(PR) " title, tags "[pr]") {                                                 \
+        auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                    \
+        auto resource =                                                                     \
+            test_index->GetResource(true, fixtures::budget::CurrentCaseIdentity(__FILE__)); \
+        helper(test_index, resource);                                                       \
+    }                                                                                       \
+    HGRAPH_DAILY_CASE(title, tags, helper)
+
+#define HGRAPH_PR_DAILY_CASE_WITH_PIPNN(title, tags, helper) \
+    HGRAPH_PR_DAILY_CASE(title, tags, helper)                \
+    HGRAPH_PIPNN_PR_CASE(title, tags, helper)
+
+fixtures::HGraphResourcePtr
+GetHGraphPrQuantizerTier(const fixtures::budget::CaseIdentity& identity, bool extension) {
+    auto resource = fixtures::HGraphTestIndex::GetResource(true, identity);
+    // Select the original sample and budget before partitioning its quantizers.
+    REQUIRE(resource->test_cases.size() == 2);
+    // Prefer the representative that does not require RaBitQ's larger test dimension.
+    auto& quantizers = resource->test_cases;
+    if (fixtures::HGraphTestIndex::IsRaBitQ(quantizers.front().first) &&
+        !fixtures::HGraphTestIndex::IsRaBitQ(quantizers.back().first)) {
+        std::swap(quantizers.front(), quantizers.back());
+    }
+    if (extension) {
+        resource->test_cases.erase(resource->test_cases.begin());
+    } else {
+        resource->test_cases.pop_back();
+    }
+    return resource;
+}
+
+#define HGRAPH_TIERED_PR_DAILY_CASE_WITH_PIPNN(title, tags, helper)                           \
+    TEST_CASE("(PR) " title, tags "[pr][test_tier]") {                                        \
+        auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                      \
+        auto resource =                                                                       \
+            GetHGraphPrQuantizerTier(fixtures::budget::CurrentCaseIdentity(__FILE__), false); \
+        helper(test_index, resource);                                                         \
+    }                                                                                         \
+    TEST_CASE(title " PR quantizer extension", tags "[test_tier][nightly_matrix]") {          \
+        auto test_index = std::make_shared<fixtures::HGraphTestIndex>();                      \
+        auto identity = fixtures::budget::CurrentCaseIdentity(__FILE__);                      \
+        identity.name = "(PR) " title;                                                        \
+        auto resource = GetHGraphPrQuantizerTier(identity, true);                             \
+        helper(test_index, resource);                                                         \
+    }                                                                                         \
+    HGRAPH_DAILY_CASE(title, tags, helper)                                                    \
+    HGRAPH_PIPNN_PR_CASE(title, tags, helper)
+
 }  // namespace
+
+TEST_CASE("HGraph PR and Nightly quantizer tiers preserve the sampled workload",
+          "[ft][hgraph][test_budget][pr]") {
+    using namespace fixtures;
+    const std::string name = GENERATE("(PR) HGraph Reverse Edges",
+                                      "(PR) HGraph Export Model",
+                                      "(PR) HGraph Estimate Memory And Get Memory Usage");
+    const budget::CaseIdentity identity{name, "", __FILE__, 0};
+    const auto original = HGraphTestIndex::GetResource(true, identity, false);
+    const auto representative = GetHGraphPrQuantizerTier(identity, false);
+    const auto extension = GetHGraphPrQuantizerTier(identity, true);
+    auto combined = representative->test_cases;
+    combined.insert(combined.end(), extension->test_cases.begin(), extension->test_cases.end());
+    REQUIRE(std::is_permutation(combined.begin(),
+                                combined.end(),
+                                original->test_cases.begin(),
+                                original->test_cases.end()));
+    REQUIRE(representative->test_cases.size() == 1);
+    REQUIRE(extension->test_cases.size() == 1);
+    if (HGraphTestIndex::IsRaBitQ(representative->test_cases.front().first)) {
+        REQUIRE(HGraphTestIndex::IsRaBitQ(extension->test_cases.front().first));
+    }
+    for (const auto& tier : {representative, extension}) {
+        REQUIRE(tier->metric_types == original->metric_types);
+        REQUIRE(tier->dims == original->dims);
+        REQUIRE(tier->base_count == original->base_count);
+        REQUIRE(tier->query_count == original->query_count);
+    }
+}
 
 TEST_CASE("HGraph Daily quantizer splitting preserves the complete tuple inventory",
           "[ft][hgraph][test_budget][daily_plan][pr]") {
     using namespace fixtures;
-    auto whole = std::make_shared<HGraphTestResource>();
-    whole->identity = {"(Daily) HGraph Build Test", "", __FILE__, 0};
-    whole->base_count = 1000;
-    whole->query_count = 100;
-    whole->metric_types = {"l2", "ip"};
-    whole->dims = {32, 128};
-    whole->test_cases = {{"fp32", 0.99F}, {"sq8,fp32", 0.95F}, {"pq,fp32", 0.9F}};
-    const auto groups = HGraphDailyGroups(whole);
-    REQUIRE(groups.size() == 12);
-    uint64_t index = 0;
-    for (const auto& metric : whole->metric_types) {
-        for (const auto dim : whole->dims) {
-            for (const auto& quantizer : whole->test_cases) {
-                auto selected = std::make_shared<HGraphTestResource>(*whole);
-                SelectHGraphDailyGroup(selected, groups.at(index++));
-                REQUIRE(selected->metric_types == std::vector<std::string>{metric});
-                REQUIRE(selected->dims == std::vector<int>{dim});
-                REQUIRE(selected->test_cases.size() == 1);
-                REQUIRE(selected->test_cases.front() == quantizer);
-                REQUIRE(selected->base_count == whole->base_count);
-                REQUIRE(selected->query_count == whole->query_count);
+    SECTION("Groups already split during rotation planning") {
+        auto whole = std::make_shared<HGraphTestResource>();
+        const auto title = GENERATE("HGraph Build Test",
+                                    "HGraph Reverse Edges",
+                                    "HGraph ODescent Build",
+                                    "HGraph Serialize File",
+                                    "HGraph Multi-Query Range Search",
+                                    "HGraph Concurrent Add Search Remove",
+                                    "HGraph With Extra Info",
+                                    "HGraph Compressed Graph Build");
+        whole->identity = {std::string("(Daily) ") + title, "", __FILE__, 0};
+        whole->base_count = 1000;
+        whole->query_count = 100;
+        whole->metric_types = {"l2", "ip"};
+        whole->dims = {32, 128};
+        whole->test_cases = {{"fp32", 0.99F}, {"sq8,fp32", 0.95F}, {"pq,fp32", 0.9F}};
+        const auto groups = HGraphDailyGroups(whole);
+        REQUIRE(groups.size() == 12);
+        uint64_t index = 0;
+        for (const auto& metric : whole->metric_types) {
+            for (const auto dim : whole->dims) {
+                for (const auto& quantizer : whole->test_cases) {
+                    auto selected = std::make_shared<HGraphTestResource>(*whole);
+                    SelectHGraphDailyGroup(selected, groups.at(index++));
+                    REQUIRE(selected->metric_types == std::vector<std::string>{metric});
+                    REQUIRE(selected->dims == std::vector<int>{dim});
+                    REQUIRE(selected->test_cases.size() == 1);
+                    REQUIRE(selected->test_cases.front() == quantizer);
+                    REQUIRE(selected->base_count == whole->base_count);
+                    REQUIRE(selected->query_count == whole->query_count);
+                }
             }
         }
+        whole->identity.name = "(Daily) HGraph Tune";
+        whole->tune_cases = {{"sq8,fp32", "sq8"}, {"sq4,fp32", "sq4"}};
+        const auto tunes = HGraphDailyGroups(whole);
+        REQUIRE(tunes.size() == 8);
+        for (uint64_t i = 0; i < tunes.size(); ++i) {
+            auto selected = std::make_shared<HGraphTestResource>(*whole);
+            SelectHGraphDailyGroup(selected, tunes.at(i));
+            REQUIRE(selected->tune_cases.size() == 1);
+            REQUIRE(selected->tune_cases.front() == whole->tune_cases.at(i % 2));
+        }
+        whole->identity.name = "(Daily) HGraph Build Test";
+        auto invalid = groups.front();
+        invalid["quantizer_index"] = 99;
+        REQUIRE_THROWS_AS(SelectHGraphDailyGroup(whole, invalid), std::invalid_argument);
     }
-    whole->identity.name = "(Daily) HGraph Tune";
-    whole->tune_cases = {{"sq8,fp32", "sq8"}, {"sq4,fp32", "sq4"}};
-    const auto tunes = HGraphDailyGroups(whole);
-    REQUIRE(tunes.size() == 8);
-    for (uint64_t i = 0; i < tunes.size(); ++i) {
-        auto selected = std::make_shared<HGraphTestResource>(*whole);
-        SelectHGraphDailyGroup(selected, tunes.at(i));
-        REQUIRE(selected->tune_cases.size() == 1);
-        REQUIRE(selected->tune_cases.front() == whole->tune_cases.at(i % 2));
+    SECTION("Execution parts of a preserved rotation group") {
+        auto whole = std::make_shared<HGraphTestResource>();
+        const auto title =
+            GENERATE("HGraph Reader IO", "HGraph Duplicate", "HGraph Multi-Query Knn Search");
+        whole->identity = {std::string("(Daily) ") + title, "", __FILE__, 0};
+        whole->base_count = 1000;
+        whole->query_count = 100;
+        whole->metric_types = {"l2", "ip"};
+        whole->dims = {256, RABITQ_MIN_RACALL_DIM};
+        whole->test_cases = {{"fp32", 0.99F},
+                             {"sq8_uniform", 0.95F},
+                             {"rabitq,fp32,block_memory_io,4,1", 0.3F},
+                             {"sq8_uniform,fp32", 0.95F}};
+        const auto parents = HGraphDailyGroups(whole);
+        const auto inventory = HGraphDailyGroups(whole, true);
+        REQUIRE(inventory.size() == parents.size());
+        for (uint64_t i = 0; i < inventory.size(); ++i) {
+            auto parent = inventory.at(i);
+            auto parts = parent.at("execution_parts");
+            parent.erase("execution_parts");
+            REQUIRE(parent == parents.at(i));
+
+            std::vector<uint64_t> expected{0, 1, 2, 3};
+            if (std::string(title) == "HGraph Reader IO" && i != 1) {
+                expected = {0, 1, 3};
+            } else if (std::string(title) == "HGraph Duplicate") {
+                expected = {0, 2, 3};
+            }
+            REQUIRE(parts.size() == expected.size());
+            for (uint64_t j = 0; j < parts.size(); ++j) {
+                const auto index = expected.at(j);
+                auto selected = std::make_shared<HGraphTestResource>(*whole);
+                auto part = parts.at(j);
+                REQUIRE(part.at("quantizer_index") == index);
+                SelectHGraphDailyGroup(selected, part);
+                REQUIRE(selected->test_cases.size() == 1);
+                REQUIRE(selected->test_cases.front() == whole->test_cases.at(index));
+                REQUIRE(selected->base_count == whole->base_count);
+                REQUIRE(selected->query_count == whole->query_count);
+
+                part.erase("quantizer_index");
+                part["quantizers"] = parent.at("quantizers");
+                REQUIRE(part == parent);
+            }
+
+            auto invalid = parts.front();
+            invalid["quantizer_index"] = whole->test_cases.size();
+            REQUIRE_THROWS_AS(SelectHGraphDailyGroup(whole, invalid), std::invalid_argument);
+            auto unsplit = std::make_shared<HGraphTestResource>(*whole);
+            SelectHGraphDailyGroup(unsplit, parent);
+            REQUIRE(unsplit->test_cases == whole->test_cases);
+        }
     }
-    whole->identity.name = "(Daily) HGraph Build Test";
-    auto invalid = groups.front();
-    invalid["quantizer_index"] = 99;
-    REQUIRE_THROWS_AS(SelectHGraphDailyGroup(whole, invalid), std::invalid_argument);
+}
+
+TEST_CASE("HGraph Daily Raw Vector preserves each fixed quantizer as an execution part",
+          "[ft][hgraph][test_budget][daily_plan][pr]") {
+    using namespace fixtures;
+    const auto whole = HGraphTestIndex::GetResource(
+        false, {"(Daily) HGraph Support Get Raw Vector", "", __FILE__, 0}, false);
+    const std::vector<std::pair<std::string, float>> quantizers = {
+        {"fp32", 0.99F}, {"sq8", 0.99F}, {"sq4_uniform,fp32", 0.95F}};
+    REQUIRE(whole->test_cases == quantizers);
+    const auto parents = HGraphDailyGroups(whole);
+    const auto inventory = HGraphDailyGroups(whole, true);
+    REQUIRE(inventory.size() == parents.size());
+    for (uint64_t i = 0; i < inventory.size(); ++i) {
+        auto parent = inventory.at(i);
+        const auto parts = parent.at("execution_parts");
+        parent.erase("execution_parts");
+        REQUIRE(parent == parents.at(i));
+        REQUIRE(parts.size() == quantizers.size());
+        for (uint64_t j = 0; j < parts.size(); ++j) {
+            auto selected = std::make_shared<HGraphTestResource>(*whole);
+            SelectHGraphDailyGroup(selected, parts.at(j));
+            REQUIRE(selected->test_cases ==
+                    std::vector<std::pair<std::string, float>>{quantizers.at(j)});
+            REQUIRE(selected->base_count == whole->base_count);
+            REQUIRE(selected->query_count == whole->query_count);
+        }
+    }
 }
 
 TEST_CASE("HGraph Daily disk IO splitting preserves the original backend sequence",
@@ -1574,12 +2034,14 @@ TEST_CASE("HGraph Daily disk IO splitting preserves the original backend sequenc
     }
     ForEachHGraphDiskIOCase(whole, [&](const auto&... args) { unsplit.emplace_back(args...); });
     const auto groups = HGraphDailyGroups(whole);
-    REQUIRE(groups.size() == 8);
+    REQUIRE(groups.size() == expected.size());
     for (const auto& group : groups) {
         auto selected = std::make_shared<HGraphTestResource>(*whole);
         SelectHGraphDailyGroup(selected, group);
+        const auto before = split.size();
         ForEachHGraphDiskIOCase(selected,
                                 [&](const auto&... args) { split.emplace_back(args...); });
+        REQUIRE(split.size() == before + 1);
     }
     REQUIRE(unsplit == expected);
     REQUIRE(split == expected);
@@ -1587,7 +2049,7 @@ TEST_CASE("HGraph Daily disk IO splitting preserves the original backend sequenc
         return std::get<2>(value) == "sq8_uniform,bf16" && std::get<4>(value) == "mmap_io";
     }));
     auto invalid = groups.at(1);
-    invalid["disk_graph_io_start"] = 0;
+    invalid["disk_graph_io_start"] = 999;
     REQUIRE_THROWS_AS(SelectHGraphDailyGroup(whole, invalid), std::invalid_argument);
     invalid.erase("disk_graph_io_start");
     REQUIRE_THROWS_AS(SelectHGraphDailyGroup(whole, invalid), std::invalid_argument);
@@ -1656,6 +2118,50 @@ TEST_CASE("HGraph Tune budget keeps representative PR transitions and full daily
     }
 }
 
+TEST_CASE("HGraph planned Daily concurrency bounds preserve operations and release scope",
+          "[ft][hgraph][test_budget][daily_plan][pr]") {
+    using namespace fixtures;
+    for (const auto* title : {"HGraph Concurrent Add", "HGraph Concurrent Add Search Remove"}) {
+        auto resource = std::make_shared<HGraphTestResource>();
+        resource->identity = {std::string("(Daily) ") + title, "", __FILE__, 0};
+        resource->sample = false;
+        resource->report_budget = false;
+        resource->base_count = 3000;
+        resource->query_count = 100;
+        resource->dims = {32, 768, 1536};
+        resource->metric_types = {"l2", "ip"};
+        resource->test_cases = {{"fp32", 0.99F}, {"pq,fp32", 0.95F}};
+        BoundDailyConcurrency(resource, false);
+        REQUIRE(resource->base_count == 3000);
+        REQUIRE(resource->dims == std::vector<int>{32, 768, 1536});
+        BoundDailyConcurrency(resource, true);
+        REQUIRE(resource->base_count == 512);
+        REQUIRE(resource->dims == std::vector<int>{32, 256});
+        REQUIRE(resource->query_count == 100);
+        REQUIRE(resource->metric_types == std::vector<std::string>{"l2", "ip"});
+        REQUIRE(resource->test_cases.size() == 2);
+        ApplyHGraphBudget(resource);
+        REQUIRE(resource->base_count >= 320);  // 80% initial PQ training still has >=256 rows.
+        REQUIRE(resource->base_count <= 512);
+        REQUIRE(HGraphDailyGroups(resource).size() == 8);
+        resource->sample = true;
+        resource->identity.name = std::string("(PR) ") + title;
+        resource->base_count = 1000;
+        resource->dims = {768};
+        BoundDailyConcurrency(resource, true);
+        REQUIRE(resource->base_count == 1000);
+        REQUIRE(resource->dims == std::vector<int>{768});
+    }
+    auto other = std::make_shared<HGraphTestResource>();
+    other->sample = false;
+    other->identity = {"(Daily) HGraph With Extra Info", "", __FILE__, 0};
+    other->base_count = 1000;
+    other->dims = {1536};
+    BoundDailyConcurrency(other, true);
+    REQUIRE(other->base_count == 1000);
+    REQUIRE(other->dims == std::vector<int>{1536});
+}
+
 TEST_CASE("HGraph budget respects partial PQ training and independent memory builds",
           "[ft][hgraph][test_budget][pr]") {
     using namespace fixtures;
@@ -1701,7 +2207,8 @@ TEST_CASE("HGraph budget respects partial PQ training and independent memory bui
             const bool needs_training = std::string(quantizer).rfind("pq", 0) == 0;
             const auto& training = planned->budget_plan->Runs().front().workload;
             REQUIRE(training.train_num == (duplicate ? 2 : 1) * planned->base_count);
-            REQUIRE(training.train_runs == (needs_training ? (duplicate ? 1 : 2) : 0));
+            REQUIRE(training.build_runs == (duplicate ? 2 : 1));
+            REQUIRE(training.train_runs == (needs_training ? 1 : 0));
             REQUIRE(training.repetitions == (duplicate ? 2 : 1));
             REQUIRE(planned->budget_plan->Runs()[1].workload.train_runs == 0);
             REQUIRE(planned->budget_plan->TotalCost().Total() <= planned->budget_plan->Cap());
@@ -2891,6 +3398,71 @@ TEST_CASE("HGraph CalcDistancesById default topk returns shaped result", "[ft][h
     REQUIRE(result.value()->GetDim() == count);
 }
 
+TEST_CASE("(PR) HGraph CalcDistanceById reports removed labels", "[ft][hgraph][remove][pr]") {
+    using namespace fixtures;
+    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
+    build_param.support_remove = true;
+    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 256, "l2");
+    TestIndex::TestBuildIndex(index, dataset, true);
+
+    TestIndex::TestCalcDistanceByIdAfterRemove(index, dataset);
+}
+
+TEST_CASE("HGraph UpdateVector skips mark-removed neighbors",
+          "[ft][hgraph][remove][update_vector][pr]") {
+    // Regression: a MARK_REMOVE'd node stays linked in the graph while its label can no longer
+    // be addressed. UpdateVector's neighbor-distance loop only caught std::runtime_error, so the
+    // VsagException(INVALID_ARGUMENT) raised for such a neighbor escaped and failed the update.
+    using namespace fixtures;
+
+    HGraphTestIndex::HGraphBuildParam build_param("l2", 16, "fp32");
+    build_param.support_remove = true;
+    auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+    auto index = TestIndex::TestFactory(HGraphTestIndex::name, param, true);
+    // The generated parameters use a large max_degree, so a 32-point graph links every node to
+    // nearly every other one and the removed label is certainly some node's neighbor.
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(16, 32, "l2");
+    TestIndex::TestBuildIndex(index, dataset, true);
+
+    const int64_t dim = dataset->base_->GetDim();
+    const int64_t count = static_cast<int64_t>(dataset->base_->GetNumElements());
+    const auto* base_vectors = dataset->base_->GetFloat32Vectors();
+    const auto* base_ids = dataset->base_->GetIds();
+    REQUIRE(count > 1);
+
+    const int64_t removed_id = base_ids[0];
+    auto remove_result = index->Remove(removed_id, vsag::RemoveMode::MARK_REMOVE);
+    REQUIRE(remove_result.has_value());
+    REQUIRE(remove_result.value() == 1);
+    REQUIRE_FALSE(index->CheckIdExist(removed_id));
+    // MARK_REMOVE only drops the logical count and the label lookup; the node stays in the graph.
+    REQUIRE(index->GetNumElements() == static_cast<uint64_t>(count - 1));
+
+    // Perturb every surviving vector enough that the self-distance shortcut does not return
+    // early, so the neighbor-distance loop really runs for each update.
+    std::vector<float> updated(dim);
+    int64_t accepted_id = -1;
+    for (int64_t i = 1; i < count; ++i) {
+        for (int64_t d = 0; d < dim; ++d) {
+            updated[d] = base_vectors[i * dim + d] * 1.125F;
+        }
+        auto update = vsag::Dataset::Make();
+        update->NumElements(1)->Dim(dim)->Float32Vectors(updated.data())->Owner(false);
+        auto result = index->UpdateVector(base_ids[i], update);
+        REQUIRE(result.has_value());
+        if (result.value() and accepted_id == -1) {
+            accepted_id = base_ids[i];
+            // The stored vector must actually be replaced by the new one.
+            auto after = index->CalcDistanceById(update, accepted_id);
+            REQUIRE(after.has_value());
+            REQUIRE(after.value() < 1e-4F);
+        }
+    }
+    REQUIRE(accepted_id != -1);
+}
+
 TEST_CASE("(PR) HGraph SearchWithRequest Reasoning", "[ft][hgraph][pr]") {
     using namespace fixtures;
 
@@ -3239,12 +3811,10 @@ static void
 TestHGraphGetRawVector(const fixtures::HGraphTestIndexPtr& test_index,
                        const fixtures::HGraphResourcePtr& resource) {
     using namespace fixtures;
-    const std::vector<std::pair<std::string, float>> test_cases = {
-        {"fp32", 0.99}, {"sq8", 0.99}, {"sq4_uniform,fp32", 0.95}};
     auto search_param = fmt::format(fixtures::search_param_tmp, 200, false);
     ForEachHGraphCase(
         resource,
-        test_cases,
+        resource->test_cases,
         [&](const auto& metric_type, int64_t dim, const auto& base_quantization_str, float recall) {
             RunWithGeneratedBlockSizeLimit([&] {
                 HGraphTestIndex::HGraphBuildParam build_param(
@@ -3280,6 +3850,11 @@ TestHGraphTune(const fixtures::HGraphTestIndexPtr& test_index,
     for (auto metric_type : resource->metric_types) {
         for (auto dim : resource->dims) {
             for (auto& [base_quantization_str1, base_quantization_str2] : test_cases) {
+                fixtures::daily::Phase configuration_phase("Tune transition",
+                                                           {{"metric", metric_type},
+                                                            {"dim", dim},
+                                                            {"from", base_quantization_str1},
+                                                            {"to", base_quantization_str2}});
                 INFO(
                     fmt::format("metric_type: {}, dim: {}, base_quantization_str1: {}, "
                                 "base_quantization_str2: {}",
@@ -3328,7 +3903,18 @@ TestHGraphTune(const fixtures::HGraphTestIndexPtr& test_index,
 
                 if (not is_tested_disable_future_tuning) {
                     auto index3 = TestIndex::TestFactory(test_index->name, param1, true);
-                    TestIndex::TestBuildIndex(index3, dataset, true);
+                    if (resource->sample) {
+                        TestIndex::TestBuildIndex(index3, dataset, true);
+                    } else {
+                        // Daily already built these exact vectors. Restore an independent copy
+                        // for the tuning flag contract instead of repeating the expensive build.
+                        fixtures::daily::Phase phase("Tune snapshot restore");
+                        auto snapshot = index1->Serialize();
+                        REQUIRE(snapshot.has_value());
+                        REQUIRE(index3->Deserialize(snapshot.value()).has_value());
+                        REQUIRE(index3->GetNumElements() == index1->GetNumElements());
+                        TestIndex::TestKnnSearch(index3, dataset, search_param, 0.7, true);
+                    }
                     // set disable_future_tuning
                     auto set_result = index3->Tune(param2, true);
                     REQUIRE(set_result.has_value());
@@ -3561,6 +4147,9 @@ TestHGraphODescentBuild(const fixtures::HGraphTestIndexPtr& test_index,
         for (auto raw_dim : resource->dims) {
             for (auto& [base_quantization_str, recall] : resource->test_cases) {
                 auto dim = raw_dim;
+                fixtures::daily::Phase configuration_phase(
+                    "Quantizer",
+                    {{"metric", metric_type}, {"dim", dim}, {"quantizer", base_quantization_str}});
                 INFO(fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, recall: {}",
                                  metric_type,
                                  dim,
@@ -3776,6 +4365,59 @@ TEST_CASE("HGraph Test NonstandardID", "[ft][build][hgraph][pr]") {
     TestHGraphNonstandardID(test_index, resource);
 }
 
+// See #3504 for the Nightly failure caused by omitting added labels from the oracle.
+TEST_CASE("HGraph Duplicate filtered recall preserves slots for nearer labels",
+          "[ft][hgraph][duplicate][pr][regression]") {
+    using namespace fixtures;
+    auto dataset = TestDataset::CreateTestDataset(4, 16, "l2");
+    const int64_t ids[] = {0, 1, 2};
+    const float vectors[] = {1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0};
+    const float query[] = {0, 0, 0, 0};
+    const float top_k_distances[] = {0, 1};
+    dataset->base_ =
+        vsag::Dataset::Make()->Dim(4)->NumElements(3)->Ids(ids)->Float32Vectors(vectors)->Owner(
+            false);
+    dataset->filter_query_ =
+        vsag::Dataset::Make()->Dim(4)->NumElements(1)->Float32Vectors(query)->Owner(false);
+    dataset->filter_ground_truth_ =
+        vsag::Dataset::Make()->Dim(2)->NumElements(1)->Distances(top_k_distances)->Owner(false);
+    dataset->filter_function_ = [](int64_t) { return false; };
+    dataset->top_k = 2;
+
+    const std::vector<int64_t> aliases = {3, 4};
+    const int64_t base_and_alias[] = {1, 3};
+    const int64_t both_tied[] = {3, 4};
+    auto result = vsag::Dataset::Make()->Dim(2)->Ids(base_and_alias)->Owner(false);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 2);
+    result->Ids(both_tied);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 1);
+
+    // Adding multiple labels of the nearest row can tighten the exact top-k cutoff.
+    const float nearest_first[] = {0, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0};
+    dataset->base_->Float32Vectors(nearest_first);
+    result->Ids(base_and_alias);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 1);
+
+    dataset->query_ = dataset->filter_query_;
+    dataset->ground_truth_ = dataset->filter_ground_truth_;
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, false) == 1);
+
+    // A strict filter can leave unused slots in the base-only oracle.
+    const float partial_top_k[] = {1, -1};
+    dataset->filter_ground_truth_->Distances(partial_top_k);
+    dataset->filter_function_ = [](int64_t id) { return id != 1; };
+    result->Dim(1);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 1);
+
+    dataset->filter_function_ = [](int64_t id) { return id != 1 && id != 3; };
+    result->Dim(2);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 2);
+
+    dataset->filter_function_ = [](int64_t) { return true; };
+    result->Dim(0);
+    REQUIRE(dataset->CountDenseKnnHits(0, result, "l2", aliases, true) == 0);
+}
+
 static void
 RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                          const fixtures::HGraphResourcePtr& resource,
@@ -3791,13 +4433,7 @@ RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
             for (auto raw_dim : resource->dims) {
                 for (auto& [base_quantization_str, recall] : resource->test_cases) {
                     auto dim = raw_dim;
-                    if (base_quantization_str == "sq8_uniform" or
-                        base_quantization_str == "sq4_uniform") {
-                        // The codes for sq8_uniform and sq4_uniform store the norm values. Even when
-                        // vectors are identical, there may be precision errors in the norms, so it's
-                        // not possible to determine duplicates based solely on the codes. Since the
-                        // uniform version of quantization isn't used for building indexes, this step
-                        // can be omitted here.
+                    if (!SupportsHGraphDuplicateQuantizer(base_quantization_str)) {
                         continue;
                     }
                     INFO(fmt::format(
@@ -3822,18 +4458,36 @@ RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                     auto index = TestIndex::TestFactory(test_index->name, param, true);
                     auto dataset = HGraphTestIndex::pool.GetDuplicateDataset(
                         dim, resource->base_count, metric_type);
-                    TestIndex::TestBuildDuplicateIndex(index, dataset, duplicate_pos, true);
+                    const auto first_row_aliases =
+                        TestIndex::TestBuildDuplicateIndex(index, dataset, duplicate_pos, true);
                     if (run_full_search_checks) {
-                        TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
+                        const auto count_knn_hits = [&](uint64_t query,
+                                                        const vsag::DatasetPtr& result) {
+                            return dataset->CountDenseKnnHits(
+                                query, result, metric_type, first_row_aliases, false);
+                        };
+                        TestIndex::TestKnnSearch(
+                            index, dataset, search_param, recall, true, count_knn_hits);
                         // TODO(inabao): Fix knn search iter test
                         // TestIndex::TestKnnSearchIter(index, dataset, search_param, recall, true);
                         TestIndex::TestConcurrentKnnSearch(
-                            index, dataset, search_param, recall, true);
+                            index, dataset, search_param, recall, true, count_knn_hits);
+                        // Range checks use base-only radius ground truth. They can undercount
+                        // eligible appended aliases and need a separate radius-based oracle.
                         TestIndex::TestRangeSearch(index, dataset, search_param, recall, 10, true);
                         TestIndex::TestRangeSearch(
                             index, dataset, search_param, recall / 2.0, 5, true);
                         TestIndex::TestFilterSearch(
-                            index, dataset, search_param, recall, true, true);
+                            index,
+                            dataset,
+                            search_param,
+                            recall,
+                            true,
+                            true,
+                            [&](uint64_t query, const vsag::DatasetPtr& result) {
+                                return dataset->CountDenseKnnHits(
+                                    query, result, metric_type, first_row_aliases, true);
+                            });
                         TestIndex::TestCheckIdExist(index, dataset);
                         // Duplicate indexes can retain lossy codes without FP32 originals.
                         // Check stored-distance consistency for every configuration, while
@@ -3845,7 +4499,8 @@ RunHGraphDuplicateChecks(const fixtures::HGraphTestIndexPtr& test_index,
                         }
                         TestIndex::TestGetRawVectorByIds(index, dataset);
                         TestIndex::TestMultiQueryBatchCalcDistanceById(index, dataset);
-                        TestIndex::TestSearchAllocator(index, dataset, search_param, recall, true);
+                        TestIndex::TestSearchAllocator(
+                            index, dataset, search_param, recall, true, count_knn_hits);
                     }
                     if (run_serialize_check) {
                         auto index2 = TestIndex::TestFactory(test_index->name, param, true);
@@ -4011,6 +4666,9 @@ TestHGraphConcurrentAddSearchRemove(const fixtures::HGraphTestIndexPtr& test_ind
         for (auto raw_dim : resource->dims) {
             for (auto& [base_quantization_str, recall] : resource->test_cases) {
                 auto dim = raw_dim;
+                fixtures::daily::Phase configuration_phase(
+                    "Quantizer",
+                    {{"metric", metric_type}, {"dim", dim}, {"quantizer", base_quantization_str}});
                 INFO(fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, recall: {}",
                                  metric_type,
                                  dim,
@@ -4055,6 +4713,9 @@ TestHGraphSerialize(const fixtures::HGraphTestIndexPtr& test_index,
         for (auto raw_dim : resource->dims) {
             for (auto& [base_quantization_str, recall] : resource->test_cases) {
                 auto dim = raw_dim;
+                fixtures::daily::Phase configuration_phase(
+                    "Quantizer",
+                    {{"metric", metric_type}, {"dim", dim}, {"quantizer", base_quantization_str}});
                 INFO(fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}, recall: {}",
                                  metric_type,
                                  dim,
@@ -4322,9 +4983,8 @@ TestHGraphReaderIO(const fixtures::HGraphTestIndexPtr& test_index,
                                  dim,
                                  base_quantization_str,
                                  recall));
-                if (HGraphTestIndex::IsRaBitQ(base_quantization_str) &&
-                    (metric_type != "l2" || dim < fixtures::RABITQ_MIN_RACALL_DIM)) {
-                    continue;  // Skip invalid RaBitQ configurations
+                if (!SupportsHGraphReaderQuantizer(metric_type, dim, base_quantization_str)) {
+                    continue;
                 }
                 vsag::Options::Instance().set_block_size_limit(size);
                 HGraphTestIndex::HGraphBuildParam build_param(
@@ -4446,9 +5106,9 @@ TestHGraphExportModel(const fixtures::HGraphTestIndexPtr& test_index,
     }
 }
 
-HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Export Model",
-                                "[ft][export][hgraph]",
-                                TestHGraphExportModel)
+HGRAPH_TIERED_PR_DAILY_CASE_WITH_PIPNN("HGraph Export Model",
+                                       "[ft][export][hgraph]",
+                                       TestHGraphExportModel)
 
 static void
 TestHGraphRandomAllocator(const fixtures::HGraphTestIndexPtr& test_index,
@@ -4589,9 +5249,9 @@ TestHGraphEstimateMemoryAndGetMemoryUsage(const fixtures::HGraphTestIndexPtr& te
     }
 }
 
-HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Estimate Memory And Get Memory Usage",
-                                "[ft][memory][hgraph]",
-                                TestHGraphEstimateMemoryAndGetMemoryUsage)
+HGRAPH_TIERED_PR_DAILY_CASE_WITH_PIPNN("HGraph Estimate Memory And Get Memory Usage",
+                                       "[ft][memory][hgraph]",
+                                       TestHGraphEstimateMemoryAndGetMemoryUsage)
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::HGraphTestIndex,
                              "HGraph ELP Optimizer",
@@ -4870,6 +5530,12 @@ TestHGraphDiskIOType(const fixtures::HGraphTestIndexPtr& test_index,
             const auto& memory_io_str,
             const auto& disk_io_str,
             const auto& graph_io_type) {
+            fixtures::daily::Phase configuration_phase("Disk tuple",
+                                                       {{"metric", metric_type},
+                                                        {"dim", dim},
+                                                        {"memory", memory_io_str},
+                                                        {"disk", disk_io_str},
+                                                        {"graph_io", graph_io_type}});
             INFO(fmt::format(
                 "metric_type: {}, dim: {}, memory_io_str: {}, disk_io_str: {}, graph_io_type: {}",
                 metric_type,
@@ -5117,6 +5783,9 @@ TestHGraphReverseEdges(const fixtures::HGraphTestIndexPtr& test_index,
                 auto dim = raw_dim;
                 const auto& base_quantization_str = test_case.first;
                 const auto& recall = test_case.second;
+                fixtures::daily::Phase configuration_phase(
+                    "Quantizer",
+                    {{"metric", metric_type}, {"dim", dim}, {"quantizer", base_quantization_str}});
                 INFO(fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}",
                                  metric_type,
                                  dim,
@@ -5131,66 +5800,46 @@ TestHGraphReverseEdges(const fixtures::HGraphTestIndexPtr& test_index,
                     metric_type, dim, base_quantization_str);
                 build_param.thread_count = 1;
                 build_param.graph_type = resource->graph_type;
-                auto param = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+                auto param_json = vsag::JsonType::Parse(
+                    HGraphTestIndex::GenerateHGraphBuildParametersString(build_param));
+                auto index_param = param_json["index_param"];
+                index_param[vsag::HGRAPH_USE_REVERSE_EDGES].SetBool(true);
+                const auto mapped = vsag::HGraph::map_hgraph_param(index_param);
+                REQUIRE(mapped[vsag::GRAPH_KEY][vsag::HGRAPH_USE_REVERSE_EDGES_KEY].GetBool());
+                const auto param = param_json.Dump();
+                REQUIRE(vsag::JsonType::Parse(param)["index_param"][vsag::HGRAPH_USE_REVERSE_EDGES]
+                            .GetBool());
 
+                auto index = TestIndex::TestFactory(test_index->name, param, true);
+                auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
+                    dim, resource->base_count, metric_type);
+                // #3435: Serialize the same graph after checking its pre-round-trip recall.
+                TestIndex::TestBuildIndex(index, dataset, true);
+                TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
+
+                fixtures::TempDir dir("hgraph_reverse_edge");
+                const auto path = dir.GenerateRandomFile();
                 {
-                    INFO("Build with use_reverse_edges enabled");
-                    auto param_with_reverse = param;
-                    uint64_t pos =
-                        static_cast<uint64_t>(param_with_reverse.find("\"index_param\": {{"));
-                    if (pos != static_cast<uint64_t>(std::string::npos)) {
-                        param_with_reverse.insert(static_cast<size_t>(pos) + 17,
-                                                  "\"use_reverse_edges\": true, ");
-                    }
-
-                    auto index = TestIndex::TestFactory(test_index->name, param_with_reverse, true);
-                    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
-
-                    TestIndex::TestBuildIndex(index, dataset, true);
-                    TestIndex::TestKnnSearch(index, dataset, search_param, recall, true);
-                }
-
-                {
-                    INFO("Serialize and Deserialize with reverse edges");
-                    auto param_with_reverse = param;
-                    uint64_t pos =
-                        static_cast<uint64_t>(param_with_reverse.find("\"index_param\": {{"));
-                    if (pos != static_cast<uint64_t>(std::string::npos)) {
-                        param_with_reverse.insert(static_cast<size_t>(pos) + 17,
-                                                  "\"use_reverse_edges\": true, ");
-                    }
-
-                    auto index = TestIndex::TestFactory(test_index->name, param_with_reverse, true);
-                    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(
-                        dim, resource->base_count, metric_type);
-
-                    TestIndex::TestBuildIndex(index, dataset, true);
-
-                    fixtures::TempDir dir("hgraph_reverse_edge");
-                    std::string path = dir.GenerateRandomFile();
-
+                    fixtures::daily::Phase serialize_phase("Serialize");
                     std::ofstream out_file(path, std::ios::binary);
-                    index->Serialize(out_file);
-                    out_file.close();
-
-                    std::ifstream in_file(path, std::ios::binary);
-                    auto deserialized_index =
-                        TestIndex::TestFactory(test_index->name, param_with_reverse, true);
-                    deserialized_index->Deserialize(in_file);
-                    in_file.close();
-
-                    TestIndex::TestKnnSearch(
-                        deserialized_index, dataset, search_param, recall, true);
+                    REQUIRE(index->Serialize(out_file).has_value());
                 }
+
+                auto deserialized_index = TestIndex::TestFactory(test_index->name, param, true);
+                {
+                    fixtures::daily::Phase deserialize_phase("Deserialize");
+                    std::ifstream in_file(path, std::ios::binary);
+                    REQUIRE(deserialized_index->Deserialize(in_file).has_value());
+                }
+                TestIndex::TestKnnSearch(deserialized_index, dataset, search_param, recall, true);
             }
         }
     }
 }
 
-HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Reverse Edges",
-                                "[ft][build][hgraph]",
-                                TestHGraphReverseEdges)
+HGRAPH_TIERED_PR_DAILY_CASE_WITH_PIPNN("HGraph Reverse Edges",
+                                       "[ft][build][hgraph]",
+                                       TestHGraphReverseEdges)
 
 namespace {
 
@@ -6435,6 +7084,9 @@ test_hgraph_multi_query_range_search(const fixtures::HGraphTestIndexPtr& test_in
             for (const auto& test_case : resource->test_cases) {
                 auto dim = raw_dim;
                 const auto& base_quantization_str = test_case.first;
+                fixtures::daily::Phase configuration_phase(
+                    "Quantizer",
+                    {{"metric", metric_type}, {"dim", dim}, {"quantizer", base_quantization_str}});
                 INFO(fmt::format("metric_type: {}, dim: {}, base_quantization_str: {}",
                                  metric_type,
                                  dim,
@@ -6738,13 +7390,15 @@ TEST_CASE("HGraph empty index distance validation", "[hgraph][distance_contract]
     float query[16] = {};
     int64_t ids[] = {100, 200};
     auto single = index->CalcDistanceById(query, ids[0]);
-    REQUIRE(single.has_value());
-    REQUIRE(single.value() == -1.0F);
+    REQUIRE_FALSE(single.has_value());
+    REQUIRE(single.error().type == vsag::ErrorType::INVALID_ARGUMENT);
     auto batch = index->CalcDistancesById(query, ids, 2);
     REQUIRE(batch.has_value());
     REQUIRE(batch.value()->GetDim() == 2);
-    REQUIRE(batch.value()->GetDistances()[0] == -1.0F);
-    REQUIRE(batch.value()->GetDistances()[1] == -1.0F);
+    REQUIRE(std::isnan(batch.value()->GetDistances()[0]));
+    REQUIRE(std::isnan(batch.value()->GetDistances()[1]));
+    REQUIRE_FALSE(batch.value()->GetValids()[0]);
+    REQUIRE_FALSE(batch.value()->GetValids()[1]);
     auto empty = index->CalcDistancesById(static_cast<const float*>(nullptr), nullptr, 0);
     REQUIRE(empty.has_value());
     REQUIRE(empty.value()->GetDim() == 0);
@@ -7030,4 +7684,407 @@ TEST_CASE("HGraph filtered search keeps bridges between filter-rejected nodes",
                     static_cast<float>(result.value()->GetIds()[i]));
         }
     }
+}
+TEST_CASE("(PR) HGraph iterator search via SearchWithRequest with k>1 paging",
+          "[ft][hgraph][iterator][search_with_request][pr]") {
+    using namespace fixtures;
+    constexpr int64_t kDim = 16;
+    constexpr uint64_t kBaseCount = 200;
+    constexpr int64_t kTopK = 10;
+    constexpr int64_t kPageK = 3;
+    const std::string kSearchParam = R"({
+        "hgraph": {
+            "ef_search": 80,
+            "parallelism": 1,
+            "enable_reorder": false,
+            "brute_force_threshold": 0.0
+        }
+    })";
+
+    HGraphTestIndex::HGraphBuildParam build_param("l2", kDim, "fp32");
+    auto build_str = HGraphTestIndex::GenerateHGraphBuildParametersString(build_param);
+    auto index = TestIndex::TestFactory(HGraphTestIndex::name, build_str, true);
+    auto dataset = HGraphTestIndex::pool.GetDatasetAndCreate(kDim, kBaseCount, "l2");
+    TestIndex::TestBuildIndex(index, dataset, true);
+
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)
+        ->Dim(kDim)
+        ->Float32Vectors(dataset->query_->GetFloat32Vectors())
+        ->Owner(false);
+
+    // Baseline: standard KnnSearch via SearchWithRequest.
+    vsag::SearchRequest baseline_req;
+    baseline_req.topk_ = kTopK;
+    baseline_req.params_str_ = kSearchParam;
+    baseline_req.query_ = query;
+    auto baseline_result = index->SearchWithRequest(baseline_req);
+    REQUIRE(baseline_result.has_value());
+    REQUIRE(baseline_result.value()->GetDim() == kTopK);
+    std::vector<int64_t> baseline_ids(baseline_result.value()->GetIds(),
+                                      baseline_result.value()->GetIds() + kTopK);
+
+    // Iterator search via SearchWithRequest with kPageK > 1.
+    vsag::IteratorContext* iter_ctx = nullptr;
+    std::vector<int64_t> pages_ids;
+
+    while (pages_ids.size() < static_cast<size_t>(kTopK)) {
+        bool is_last = false;
+        if (pages_ids.size() + kPageK >= static_cast<size_t>(kTopK)) {
+            is_last = true;
+        }
+
+        vsag::SearchRequest req;
+        req.topk_ = kPageK;
+        req.params_str_ = kSearchParam;
+        req.query_ = query;
+        req.enable_iterator_search_ = true;
+        req.p_iter_ctx_ = &iter_ctx;
+        req.is_last_search_ = is_last;
+
+        auto page = index->SearchWithRequest(req);
+        REQUIRE(page.has_value());
+
+        int64_t dim = page.value()->GetDim();
+        if (is_last) {
+            REQUIRE(page.value()->GetDim() > 0);
+        }
+        REQUIRE(dim > 0);
+
+        auto* ids = page.value()->GetIds();
+        for (int64_t i = 0; i < dim; ++i) {
+            pages_ids.push_back(ids[i]);
+        }
+
+        if (pages_ids.size() >= static_cast<size_t>(kTopK)) {
+            break;
+        }
+    }
+
+    if (pages_ids.size() > static_cast<size_t>(kTopK)) {
+        pages_ids.resize(kTopK);
+    }
+
+    // Verify: no duplicate IDs across pages.
+    std::set<int64_t> unique_ids(pages_ids.begin(), pages_ids.end());
+    REQUIRE(unique_ids.size() == pages_ids.size());
+
+    // Verify: each returned ID is also in the baseline full KNN result.
+    std::set<int64_t> baseline_set(baseline_ids.begin(), baseline_ids.end());
+    for (auto id : pages_ids) {
+        REQUIRE(baseline_set.count(id) > 0);
+    }
+
+    // is_last_search=true drain test: first accumulate discard heap via regular
+    // iterator searches, then drain with is_last.
+    delete iter_ctx;
+    iter_ctx = nullptr;
+    {
+        // Do a few regular page fetches to fill the discard heap.
+        for (int i = 0; i < 3; ++i) {
+            vsag::SearchRequest fill_req;
+            fill_req.topk_ = 1;
+            fill_req.params_str_ = kSearchParam;
+            fill_req.query_ = query;
+            fill_req.enable_iterator_search_ = true;
+            fill_req.p_iter_ctx_ = &iter_ctx;
+            fill_req.is_last_search_ = false;
+
+            auto page = index->SearchWithRequest(fill_req);
+            REQUIRE(page.has_value());
+            REQUIRE(page.value()->GetDim() > 0);
+        }
+
+        // Now drain with is_last=true — should return accumulated discard heap.
+        vsag::SearchRequest drain_req;
+        drain_req.topk_ = 100;  // large enough to get all discarded
+        drain_req.params_str_ = kSearchParam;
+        drain_req.query_ = query;
+        drain_req.enable_iterator_search_ = true;
+        drain_req.p_iter_ctx_ = &iter_ctx;
+        drain_req.is_last_search_ = true;
+
+        auto drain_result = index->SearchWithRequest(drain_req);
+        REQUIRE(drain_result.has_value());
+        // After a few regular searches with ef_search=80 and kBaseCount=200,
+        // the discard heap should have accumulated many candidates.
+        REQUIRE(drain_result.value()->GetDim() > 0);
+    }
+
+    // is_last_search=true with no prior discard: should return empty.
+    {
+        vsag::IteratorContext* fresh_ctx = nullptr;
+        vsag::SearchRequest direct_drain_req;
+        direct_drain_req.topk_ = 1;
+        direct_drain_req.params_str_ = kSearchParam;
+        direct_drain_req.query_ = query;
+        direct_drain_req.enable_iterator_search_ = true;
+        direct_drain_req.p_iter_ctx_ = &fresh_ctx;
+        direct_drain_req.is_last_search_ = true;
+
+        auto result = index->SearchWithRequest(direct_drain_req);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 0);
+        delete fresh_ctx;
+    }
+
+    delete iter_ctx;
+}
+
+namespace {
+
+// Gaussian clusters: a query's nearest neighbours sit clearly closer than the rest of the base,
+// as in embedding data, so the distance early stop has something to cut.
+struct EarlyStopData {
+    static constexpr int64_t kDim = 32;
+    static constexpr int64_t kBaseCount = 2000;
+    static constexpr int64_t kQueryCount = 40;
+    std::vector<float> base;
+    std::vector<float> queries;
+    std::vector<int64_t> ids;
+};
+
+const EarlyStopData&
+GetEarlyStopData() {
+    static const EarlyStopData data = []() {
+        EarlyStopData result;
+        constexpr int64_t kClusters = 40;
+        std::mt19937 rng(20261023);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        std::vector<float> centers(kClusters * EarlyStopData::kDim);
+        for (auto& value : centers) {
+            value = normal(rng);
+        }
+        auto sample = [&](std::vector<float>& out, int64_t count) {
+            out.resize(count * EarlyStopData::kDim);
+            for (int64_t i = 0; i < count; ++i) {
+                const auto cluster = static_cast<int64_t>(rng() % kClusters);
+                for (int64_t d = 0; d < EarlyStopData::kDim; ++d) {
+                    out[i * EarlyStopData::kDim + d] =
+                        centers[cluster * EarlyStopData::kDim + d] + 0.35F * normal(rng);
+                }
+            }
+        };
+        sample(result.base, EarlyStopData::kBaseCount);
+        sample(result.queries, EarlyStopData::kQueryCount);
+        result.ids.resize(EarlyStopData::kBaseCount);
+        std::iota(result.ids.begin(), result.ids.end(), 1000);
+        return result;
+    }();
+    return data;
+}
+
+float
+EarlyStopDistance(const float* a, const float* b, const std::string& metric) {
+    double dot = 0;
+    double norm_a = 0;
+    double norm_b = 0;
+    double l2 = 0;
+    for (int64_t d = 0; d < EarlyStopData::kDim; ++d) {
+        dot += static_cast<double>(a[d]) * b[d];
+        norm_a += static_cast<double>(a[d]) * a[d];
+        norm_b += static_cast<double>(b[d]) * b[d];
+        l2 += (static_cast<double>(a[d]) - b[d]) * (static_cast<double>(a[d]) - b[d]);
+    }
+    if (metric == "cosine") {
+        return static_cast<float>(1.0 - dot / std::sqrt(norm_a * norm_b));
+    }
+    return static_cast<float>(l2);
+}
+
+std::vector<std::vector<int64_t>>
+EarlyStopTruth(const std::string& metric, int64_t k) {
+    const auto& data = GetEarlyStopData();
+    std::vector<std::vector<int64_t>> truth(EarlyStopData::kQueryCount);
+    for (int64_t q = 0; q < EarlyStopData::kQueryCount; ++q) {
+        std::vector<std::pair<float, int64_t>> scored(EarlyStopData::kBaseCount);
+        for (int64_t i = 0; i < EarlyStopData::kBaseCount; ++i) {
+            scored[i] = {EarlyStopDistance(data.queries.data() + q * EarlyStopData::kDim,
+                                           data.base.data() + i * EarlyStopData::kDim,
+                                           metric),
+                         data.ids[i]};
+        }
+        std::partial_sort(scored.begin(), scored.begin() + k, scored.end());
+        for (int64_t i = 0; i < k; ++i) {
+            truth[q].push_back(scored[i].second);
+        }
+    }
+    return truth;
+}
+
+vsag::IndexPtr
+BuildEarlyStopIndex(const std::string& metric,
+                    const std::string& index_param,
+                    int64_t base_count = EarlyStopData::kBaseCount) {
+    const auto& data = GetEarlyStopData();
+    auto params = vsag::JsonType::Parse(R"({"dtype":"float32","dim":32})");
+    params["metric_type"].SetString(metric);
+    params["index_param"].SetJson(vsag::JsonType::Parse(index_param));
+    auto created = vsag::Factory::CreateIndex("hgraph", params.Dump());
+    REQUIRE(created.has_value());
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(base_count)
+                    ->Dim(EarlyStopData::kDim)
+                    ->Ids(data.ids.data())
+                    ->Float32Vectors(data.base.data())
+                    ->Owner(false);
+    REQUIRE(created.value()->Build(base).has_value());
+    return created.value();
+}
+
+vsag::DatasetPtr
+EarlyStopQuery(int64_t q) {
+    return vsag::Dataset::Make()
+        ->NumElements(1)
+        ->Dim(EarlyStopData::kDim)
+        ->Float32Vectors(GetEarlyStopData().queries.data() + q * EarlyStopData::kDim)
+        ->Owner(false);
+}
+
+std::string
+EarlyStopParams(const std::string& extra) {
+    return R"({"hgraph":{"ef_search":100)" + extra + "}}";
+}
+
+const std::string kEarlyStopDefault = R"(,"early_stop":{"type":"distance"})";
+const std::string kEarlyStopTight = R"(,"early_stop":{"type":"distance","alpha":1.1})";
+
+// Recall over all queries, and how many searches the rule ended. Every search must report the
+// count exactly when the rule is armed.
+struct EarlyStopRun {
+    double recall{0};
+    uint64_t stops{0};
+};
+
+EarlyStopRun
+RunEarlyStopQueries(const vsag::IndexPtr& index,
+                    const std::string& params,
+                    const std::vector<std::vector<int64_t>>& truth,
+                    bool armed) {
+    constexpr int64_t k = 10;
+    EarlyStopRun run;
+    uint64_t hits = 0;
+    for (int64_t q = 0; q < EarlyStopData::kQueryCount; ++q) {
+        auto result = index->KnnSearch(EarlyStopQuery(q), k, params);
+        REQUIRE(result.has_value());
+        const auto count = result.value()->GetStatistics({"early_stop_count"})[0];
+        REQUIRE(count.empty() == not armed);
+        if (armed) {
+            run.stops += std::stoull(count);
+        }
+        for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
+            hits += std::count(truth[q].begin(), truth[q].end(), result.value()->GetIds()[i]);
+        }
+    }
+    run.recall = static_cast<double>(hits) / static_cast<double>(k * EarlyStopData::kQueryCount);
+    return run;
+}
+
+class EarlyStopValidIdsFilter : public vsag::Filter {
+public:
+    explicit EarlyStopValidIdsFilter(std::vector<int64_t> ids) : ids_(std::move(ids)) {
+    }
+
+    bool
+    CheckValid(int64_t id) const override {
+        return std::binary_search(ids_.begin(), ids_.end(), id);
+    }
+
+    float
+    ValidRatio() const override {
+        return 0.5F;
+    }
+
+    void
+    GetValidIds(const int64_t** valid_ids, int64_t& count) const override {
+        *valid_ids = ids_.data();
+        count = static_cast<int64_t>(ids_.size());
+    }
+
+private:
+    std::vector<int64_t> ids_;
+};
+
+}  // namespace
+
+TEST_CASE("(PR) HGraph distance early stop keeps recall on clustered data",
+          "[ft][hgraph][distance_early_stop][pr]") {
+    const auto metric = GENERATE(std::string("l2"), std::string("cosine"));
+    CAPTURE(metric);
+    auto index = BuildEarlyStopIndex(
+        metric, R"({"base_quantization_type":"fp32","max_degree":16,"ef_construction":100})");
+    const auto truth = EarlyStopTruth(metric, 10);
+    const auto fixed = RunEarlyStopQueries(index, EarlyStopParams(""), truth, false);
+    const auto by_default =
+        RunEarlyStopQueries(index, EarlyStopParams(kEarlyStopDefault), truth, true);
+    const auto tight = RunEarlyStopQueries(index, EarlyStopParams(kEarlyStopTight), truth, true);
+    CAPTURE(fixed.recall, by_default.recall, by_default.stops, tight.recall, tight.stops);
+    REQUIRE(fixed.recall >= 0.9);
+    REQUIRE(by_default.recall >= fixed.recall - 0.02);
+    REQUIRE(tight.recall >= fixed.recall - 0.05);
+    REQUIRE(tight.stops > 0);
+    REQUIRE(tight.stops >= by_default.stops);
+}
+
+TEST_CASE("(PR) HGraph distance early stop runs on RaBitQ codes with reordering",
+          "[ft][hgraph][distance_early_stop][pr]") {
+    auto index = BuildEarlyStopIndex("l2",
+                                     R"({"base_quantization_type":"rabitq","use_reorder":true,
+        "precise_quantization_type":"fp32","max_degree":16,"ef_construction":100})");
+    const auto quantized = RunEarlyStopQueries(
+        index, EarlyStopParams(kEarlyStopTight), EarlyStopTruth("l2", 10), true);
+    CAPTURE(quantized.recall, quantized.stops);
+    REQUIRE(quantized.recall > 0.5);
+}
+
+TEST_CASE("(PR) HGraph distance early stop is rejected on fused RaBitQ split storage",
+          "[ft][hgraph][distance_early_stop][pr]") {
+    constexpr int64_t k = 10;
+    auto index = BuildEarlyStopIndex(
+        "l2",
+        R"({"base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
+        "rabitq_bits_per_dim_base":1,"rabitq_bits_per_dim_precise":7,"rabitq_fused_datacell":true,
+        "base_io_type":"memory_io","graph_io_type":"memory_io","graph_storage_type":"flat",
+        "use_reorder":true,"reorder_source":"base","max_degree":16,"ef_construction":100})",
+        200);
+    // The index answers the same search without the option, so the error is the option's.
+    REQUIRE(index->KnnSearch(EarlyStopQuery(0), k, EarlyStopParams("")).has_value());
+    auto rejected = index->KnnSearch(EarlyStopQuery(0), k, EarlyStopParams(kEarlyStopTight));
+    REQUIRE_FALSE(rejected.has_value());
+    REQUIRE(rejected.error().message.find("fused RaBitQ split storage") != std::string::npos);
+}
+
+TEST_CASE("(PR) HGraph distance early stop reports only the traversals it ran on",
+          "[ft][hgraph][distance_early_stop][mci][pr]") {
+    constexpr int64_t k = 10;
+    constexpr int64_t kBaseCount = 400;
+    auto index = BuildEarlyStopIndex("l2",
+                                     R"({"base_quantization_type":"fp32","graph_type":"odescent",
+        "max_degree":12,"alpha":1.2,"graph_iter_turn":6,"neighbor_sample_rate":0.3,
+        "mci_mcs":8,"mci_clique_max":4,"mci_incremental_clique_max":4,"mci_alpha":1.2})",
+                                     kBaseCount);
+    std::vector<int64_t> valid_ids;
+    for (int64_t i = 0; i < kBaseCount; i += 2) {
+        valid_ids.push_back(GetEarlyStopData().ids[i]);
+    }
+    auto filter = std::make_shared<EarlyStopValidIdsFilter>(valid_ids);
+    auto search = [&](const std::string& extra) {
+        auto result = index->KnnSearch(EarlyStopQuery(0), k, EarlyStopParams(extra), filter);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() > 0);
+        return vsag::JsonType::Parse(result.value()->GetStatistics());
+    };
+    // Routes that do not traverse the graph run as before and report no count.
+    for (const auto& [extra, route] : std::vector<std::pair<std::string, std::string>>{
+             {R"(,"use_mci":true,"hgraph_valid_ratio_threshold":1.0)", "mci"},
+             {R"(,"use_mci":false,"use_hybrid_traversal":true)", "hybrid"},
+             {R"(,"brute_force_threshold":1.0)", "brute_force"}}) {
+        CAPTURE(extra);
+        auto stats = search(extra + kEarlyStopTight);
+        REQUIRE(stats["mci_hybrid_route"].GetString() == route);
+        REQUIRE_FALSE(stats.Contains("early_stop_count"));
+    }
+    auto graph = search(R"(,"use_mci":true,"hgraph_valid_ratio_threshold":0.0)" + kEarlyStopTight);
+    REQUIRE(graph["mci_hybrid_route"].GetString() == "hgraph");
+    REQUIRE(graph.Contains("early_stop_count"));
 }
