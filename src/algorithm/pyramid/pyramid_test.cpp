@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "core/temp_dir.h"
+#include "data/vector_generator.h"
 #include "datacell/sparse_graph_datacell.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/thread_pool/safe_thread_pool.h"
@@ -3158,6 +3159,57 @@ TEST_CASE("Pyramid maps SAQ parameters", "[ut][pyramid][SAQ]") {
     REQUIRE(quantization["saq_avg_bits"].GetFloat() == 4.5F);
     REQUIRE(quantization["saq_segment_count"].GetUint64() == 2);
     REQUIRE_FALSE(quantization["saq_random_rotation"].GetBool());
+}
+
+TEST_CASE("Pyramid searches a single-layer fused root with a non-64 degree",
+          "[ut][pyramid][pyramid_fused_split]") {
+    const auto graph_type = GENERATE("nsw", "odescent");
+    CAPTURE(graph_type);
+    auto config = vsag::JsonType::Parse(R"({
+        "dtype":"float32","metric_type":"l2","dim":64,
+        "index_param":{
+            "root_graph_type":"single_layer","max_degree":65,"no_build_levels":[1],
+            "index_min_size":8,"build_thread_count":1,"use_reorder":true,
+            "base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
+            "rabitq_bits_per_dim_base":3,"rabitq_bits_per_dim_precise":5,
+            "rabitq_fused_datacell":true,"rabitq_fused_layout":"external_supplement"
+        }
+    })");
+    config["index_param"]["graph_type"].SetString(graph_type);
+    auto created = vsag::Factory::CreateIndex("pyramid", config.Dump());
+    REQUIRE(created.has_value());
+    auto index = created.value();
+    constexpr int64_t count = 128;
+    constexpr int64_t dim = 64;
+    auto vectors = fixtures::GenerateVectors<float>(count, dim);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 1000);
+    std::vector<std::string> paths(count, "catalog");
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(count)
+                    ->Dim(dim)
+                    ->Float32Vectors(vectors.data())
+                    ->Ids(ids.data())
+                    ->Paths(paths.data())
+                    ->Owner(false);
+    auto built = index->Build(base);
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+    const auto stats = vsag::JsonType::Parse(index->GetStats());
+    const auto root = stats["root_graphs"]["default"];
+    CHECK(root["root_graph_type"].GetString() == "single_layer");
+    CHECK(root["route_graph_count"].GetUint64() == 0);
+    CHECK(root["bottom_graph_node_count"].GetUint64() == count);
+    CHECK(root["rabitq_fused_layout"].GetString() == "external_supplement");
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Float32Vectors(vectors.data())
+                     ->Owner(false);
+    auto result = index->KnnSearch(query, 10, R"({"pyramid":{"ef_search":128}})");
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == 10);
+    CHECK(result.value()->GetIds()[0] == ids.front());
 }
 
 TEST_CASE("Pyramid fused split searches shared codes across root and path graphs",
