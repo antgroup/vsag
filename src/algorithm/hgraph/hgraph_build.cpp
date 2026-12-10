@@ -547,8 +547,6 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                     bottom_graph_, inner_ids, pipnn_f32_vectors, incremental->state);
             }
             pipnn_add_ = std::move(incremental);
-        } else if (half_input) {
-            pipnn_builder.Build(bottom_graph_, inner_ids, pipnn_half_vectors, data_type_);
         } else {
             std::vector<std::string> pipnn_sources;
             const std::string* pipnn_source_ptr = nullptr;
@@ -574,13 +572,24 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                 mark_memory_usage_dirty();
             };
             try {
-                pipnn_builder.Build(bottom_graph_,
-                                    inner_ids,
-                                    pipnn_f32_vectors,
-                                    pipnn_source_ptr,
-                                    pipnn_source_count,
-                                    imported_snapshot.get(),
-                                    &cache_->pipnn);
+                if (half_input) {
+                    pipnn_builder.Build(bottom_graph_,
+                                        inner_ids,
+                                        pipnn_half_vectors,
+                                        data_type_,
+                                        pipnn_source_ptr,
+                                        pipnn_source_count,
+                                        imported_snapshot.get(),
+                                        &cache_->pipnn);
+                } else {
+                    pipnn_builder.Build(bottom_graph_,
+                                        inner_ids,
+                                        pipnn_f32_vectors,
+                                        pipnn_source_ptr,
+                                        pipnn_source_count,
+                                        imported_snapshot.get(),
+                                        &cache_->pipnn);
+                }
             } catch (...) {
                 refresh_cache_memory();
                 throw;

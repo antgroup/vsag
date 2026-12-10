@@ -1488,7 +1488,8 @@ TEST_CASE("PiPNN final graph reuse matches full pruning with stable graph IDs",
     REQUIRE(snapshot->targets.get_allocator().allocator_ == allocator);
     REQUIRE(snapshot->distances.get_allocator().allocator_ == allocator);
     REQUIRE(snapshot->fingerprints.get_allocator().allocator_ == allocator);
-    REQUIRE(snapshot->source_ids.get_allocator().allocator_ == allocator);
+    REQUIRE(snapshot->source_id_bytes.get_allocator().allocator_ == allocator);
+    REQUIRE(snapshot->source_id_offsets.get_allocator().allocator_ == allocator);
     vsag::Vector<vsag::InnerIdType> ids(allocator);
     std::vector<std::string> sources;
     for (uint32_t id = 0; id < 128; ++id) {
@@ -1506,6 +1507,7 @@ TEST_CASE("PiPNN final graph reuse matches full pruning with stable graph IDs",
     auto reused = MakeGraph(common, 160, 8);
     auto reference = MakeGraph(common, 160, 8);
     std::shared_ptr<vsag::PiPNNBuildCache> result;
+    snapshot->strict_tie_order = true;
     builder.Build(reused, ids, rows, &sources, snapshot.get(), &result);
     if (parameter.adaptive_pruning) {
         REQUIRE(result->reused_graph_rows == 0);
@@ -1527,6 +1529,7 @@ TEST_CASE("PiPNN final graph reuse matches full pruning with stable graph IDs",
     auto remapped_graph = MakeGraph(common, 160, 8);
     auto remapped_reference = MakeGraph(common, 160, 8);
     std::shared_ptr<vsag::PiPNNBuildCache> third;
+    result->strict_tie_order = true;
     builder.Build(remapped_graph, remapped, rows, &sources, result.get(), &third);
     result->reuse_final_graph = false;
     builder.Build(remapped_reference, remapped, rows, &sources, result.get());
@@ -2556,11 +2559,13 @@ TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipn
     REQUIRE(forward != nullptr);
     RequireGraphInvariants(reversed, ids, degree, allocator);
 
-    // CNG only needs reservoirs. The empty adjacency offsets retain the v2 wire format.
-    REQUIRE(forward->graph_targets.empty());
-    REQUIRE(forward->graph_distances.empty());
+    // CNG caches forward edges in graph_targets and post-reverse edges in cng_final_targets.
+    REQUIRE_FALSE(forward->graph_targets.empty());
+    REQUIRE(forward->graph_distances.size() == forward->graph_targets.size());
     REQUIRE(forward->graph_offsets.size() == count + 1);
-    REQUIRE(forward->graph_offsets.back() == 0);
+    REQUIRE(forward->has_cng_final);
+    REQUIRE(forward->cng_final_offsets.size() == count + 1);
+    REQUIRE_FALSE(forward->cng_final_targets.empty());
     const auto stats = forward->GetBuildStats();
     const auto phases = stats["phase_seconds"];
     REQUIRE(phases["cng_forward"].GetFloat() > 0.0F);
@@ -2575,14 +2580,15 @@ TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipn
     vsag::BuildCache imported(allocator);
     imported.Deserialize(reader);
     REQUIRE(imported.pipnn != nullptr);
+    REQUIRE(imported.pipnn->has_cng_final);
     auto warm = MakeGraph(common, 2 * count, degree);
     std::shared_ptr<vsag::PiPNNBuildCache> refreshed;
     vsag::PiPNNGraphBuilder(parameter, dimensions, common.metric_, allocator)
         .Build(warm, ids, rows, &sources, imported.pipnn.get(), &refreshed);
     REQUIRE(refreshed != nullptr);
     REQUIRE(refreshed->reused_rows == count);
-    REQUIRE(refreshed->reused_graph_rows == 0);
-    REQUIRE(refreshed->graph_targets.empty());
+    REQUIRE(refreshed->reused_graph_rows == count);
+    REQUIRE(refreshed->has_cng_final);
     RequireGraphInvariants(warm, ids, degree, allocator);
 
     // Reconstruct the forward choices from the saved reservoirs. The only legal proposals
@@ -2901,6 +2907,7 @@ TEST_CASE("PiPNN paged reservoir arena and parallel cache round trip free all me
         auto partial_warm = MakeGraph(common, total_vectors, max_degree);
         auto partial_ref = MakeGraph(common, total_vectors, max_degree);
         std::shared_ptr<vsag::PiPNNBuildCache> snap3;
+        snap2->strict_tie_order = true;
         builder.Build(
             partial_warm, partial_ids, partial_rows, &partial_sources, snap2.get(), &snap3);
         REQUIRE(snap3 != nullptr);
@@ -2916,4 +2923,421 @@ TEST_CASE("PiPNN paged reservoir arena and parallel cache round trip free all me
         }
     }
     REQUIRE(tracking->CurrentBytes() == 0);
+}
+
+TEST_CASE("PiPNN warm build reuses route tree, lazy sketches, and relaxed tie order",
+          "[ut][pipnn_cache]") {
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t total = 240;
+    constexpr uint64_t degree = 8;
+    auto common = MakeCommonParam(dim);
+    auto* allocator = common.allocator_.get();
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+
+    std::vector<float> vectors(total * dim);
+    std::mt19937 rng(314159);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    for (auto& value : vectors) {
+        value = dist(rng);
+    }
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 48;
+    param.min_leaf_size = 8;
+    param.leaf_neighbor_count = 6;
+    param.reservoir_size = 32;
+    param.leader_sample_rate = 0.05F;
+    param.fanout = {2, 2};
+    vsag::PiPNNGraphBuilder builder(param, dim, common.metric_, allocator, pool.get(), 4);
+
+    vsag::Vector<vsag::InnerIdType> ids1(allocator);
+    std::vector<std::string> sources1;
+    for (uint32_t i = 0; i < 200; ++i) {
+        ids1.push_back(i);
+        sources1.push_back("doc-" + std::to_string(i));
+    }
+    auto rows1 = MakeRows(vectors, ids1, dim, allocator);
+    auto g1 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap1;
+    builder.Build(g1, ids1, rows1, &sources1, nullptr, &snap1);
+    REQUIRE(snap1 != nullptr);
+    REQUIRE(snap1->has_route);
+    REQUIRE(snap1->leaf_offsets.size() >= 2);
+    REQUIRE(snap1->leaf_reuse_age.size() == snap1->leaf_offsets.size() - 1);
+
+    // Shuffled/reversed inner IDs with default strict_tie_order=false still reuse all clean rows.
+    vsag::Vector<vsag::InnerIdType> rev_ids(allocator);
+    for (uint32_t i = 0; i < 200; ++i) {
+        rev_ids.push_back(199 - i);
+    }
+    auto g_rev = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap_rev;
+    builder.Build(g_rev, rev_ids, rows1, &sources1, snap1.get(), &snap_rev);
+    REQUIRE(snap_rev != nullptr);
+    REQUIRE(snap_rev->reused_rows == 200);
+    REQUIRE(snap_rev->reused_graph_rows == 200);
+    REQUIRE(snap_rev->has_route);
+
+    // Partial overlap with growth triggers incremental route reuse, splits, and lazy sketches.
+    vsag::Vector<vsag::InnerIdType> ids2(allocator);
+    std::vector<std::string> sources2;
+    for (uint32_t i = 0; i < 194; ++i) {
+        ids2.push_back(i);
+        sources2.push_back("doc-" + std::to_string(i));
+    }
+    for (uint32_t i = 200; i < 224; ++i) {
+        ids2.push_back(i);
+        sources2.push_back("doc-" + std::to_string(i));
+    }
+    auto rows2 = MakeRows(vectors, ids2, dim, allocator);
+    auto g2 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap2;
+    builder.Build(g2, ids2, rows2, &sources2, snap1.get(), &snap2);
+    REQUIRE(snap2 != nullptr);
+    REQUIRE(snap2->reused_rows >= 180);
+    REQUIRE(snap2->reused_graph_rows > 0);
+    REQUIRE(snap2->has_route);
+    RequireGraphInvariants(g2, ids2, degree, allocator);
+}
+
+TEST_CASE("PiPNN CNG partial warm build reuses unaffected final rows", "[ut][pipnn_cache][cng]") {
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t total = 160;
+    constexpr uint64_t degree = 8;
+    auto common = MakeCommonParam(dim);
+    auto* allocator = common.allocator_.get();
+
+    std::vector<float> vectors(total * dim);
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    for (auto& value : vectors) {
+        value = dist(rng);
+    }
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 48;
+    param.min_leaf_size = 8;
+    param.leaf_neighbor_count = 8;
+    param.reservoir_size = 32;
+    param.cng_reverse = true;
+    vsag::PiPNNGraphBuilder builder(param, dim, common.metric_, allocator);
+
+    vsag::Vector<vsag::InnerIdType> ids1(allocator);
+    std::vector<std::string> sources1;
+    for (uint32_t i = 0; i < 140; ++i) {
+        ids1.push_back(i);
+        sources1.push_back("cng-" + std::to_string(i));
+    }
+    auto rows1 = MakeRows(vectors, ids1, dim, allocator);
+    auto g1 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap1;
+    builder.Build(g1, ids1, rows1, &sources1, nullptr, &snap1);
+    REQUIRE(snap1 != nullptr);
+    REQUIRE(snap1->has_cng_final);
+
+    vsag::Vector<vsag::InnerIdType> ids2(allocator);
+    std::vector<std::string> sources2;
+    for (uint32_t i = 0; i < 135; ++i) {
+        ids2.push_back(i);
+        sources2.push_back("cng-" + std::to_string(i));
+    }
+    for (uint32_t i = 140; i < 145; ++i) {
+        ids2.push_back(i);
+        sources2.push_back("cng-" + std::to_string(i));
+    }
+    auto rows2 = MakeRows(vectors, ids2, dim, allocator);
+    auto g2_warm = MakeGraph(common, total, degree);
+    auto g2_ref = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap2;
+    builder.Build(g2_warm, ids2, rows2, &sources2, snap1.get(), &snap2);
+    REQUIRE(snap2 != nullptr);
+    REQUIRE(snap2->reused_rows >= 120);
+    REQUIRE(snap2->reused_graph_rows > 0);
+    REQUIRE(snap2->has_cng_final);
+    RequireGraphInvariants(g2_warm, ids2, degree, allocator);
+
+    snap1->reuse_final_graph = false;
+    builder.Build(g2_ref, ids2, rows2, &sources2, snap1.get());
+    for (const auto id : ids2) {
+        vsag::Vector<vsag::InnerIdType> a(allocator), b(allocator);
+        g2_warm->GetNeighbors(id, a);
+        g2_ref->GetNeighbors(id, b);
+        REQUIRE(a == b);
+    }
+}
+
+TEST_CASE("PiPNN native FP16 and BF16 warm build reuses snapshots", "[ut][pipnn_cache]") {
+    const auto dtype = GENERATE(vsag::DataTypes::DATA_TYPE_FP16, vsag::DataTypes::DATA_TYPE_BF16);
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t total = 140;
+    constexpr uint64_t degree = 8;
+    auto common = MakeCommonParam(dim);
+    auto* allocator = common.allocator_.get();
+
+    std::vector<uint16_t> raw(total * dim);
+    std::mt19937 rng(777);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    for (auto& value : raw) {
+        const float sample = dist(rng);
+        value = dtype == vsag::DataTypes::DATA_TYPE_FP16 ? vsag::generic::FloatToFP16(sample)
+                                                         : vsag::generic::FloatToBF16(sample);
+    }
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 48;
+    param.min_leaf_size = 8;
+    param.leaf_neighbor_count = 8;
+    param.reservoir_size = 32;
+    param.leader_sample_rate = 0.05F;
+    param.fanout = {2, 2};
+    vsag::PiPNNGraphBuilder builder(param, dim, common.metric_, allocator);
+
+    vsag::Vector<vsag::InnerIdType> ids1(allocator);
+    vsag::Vector<const uint16_t*> rows1(allocator);
+    std::vector<std::string> sources1;
+    for (uint32_t i = 0; i < 120; ++i) {
+        ids1.push_back(i);
+        rows1.push_back(raw.data() + static_cast<uint64_t>(i) * dim);
+        sources1.push_back("h-" + std::to_string(i));
+    }
+    auto g1 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap1;
+    builder.Build(g1, ids1, rows1, dtype, sources1.data(), sources1.size(), nullptr, &snap1);
+    REQUIRE(snap1 != nullptr);
+    REQUIRE(snap1->SourceIdCount() == 120);
+
+    vsag::Vector<vsag::InnerIdType> ids2(allocator);
+    vsag::Vector<const uint16_t*> rows2(allocator);
+    std::vector<std::string> sources2;
+    for (uint32_t i = 0; i < 116; ++i) {
+        ids2.push_back(i);
+        rows2.push_back(raw.data() + static_cast<uint64_t>(i) * dim);
+        sources2.push_back("h-" + std::to_string(i));
+    }
+    for (uint32_t i = 120; i < 126; ++i) {
+        ids2.push_back(i);
+        rows2.push_back(raw.data() + static_cast<uint64_t>(i) * dim);
+        sources2.push_back("h-" + std::to_string(i));
+    }
+    auto g2 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap2;
+    builder.Build(g2, ids2, rows2, dtype, sources2.data(), sources2.size(), snap1.get(), &snap2);
+    REQUIRE(snap2 != nullptr);
+    REQUIRE(snap2->reused_rows >= 105);
+    REQUIRE(snap2->reused_graph_rows > 0);
+    RequireGraphInvariants(g2, ids2, degree, allocator);
+}
+
+TEST_CASE("PiPNN route cache handles deleted leaders on partial and subset warm builds",
+          "[ut][pipnn_cache]") {
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t base_count = 240;
+    constexpr uint64_t total = 260;
+    constexpr uint64_t degree = 8;
+    auto common = MakeCommonParam(dim);
+    auto* allocator = common.allocator_.get();
+
+    std::vector<float> vectors(total * dim);
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    for (auto& value : vectors) {
+        value = dist(rng);
+    }
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 48;
+    param.min_leaf_size = 8;
+    param.leaf_neighbor_count = 6;
+    param.reservoir_size = 32;
+    param.leader_sample_rate = 0.05F;
+    param.fanout = {2, 2};
+    vsag::PiPNNGraphBuilder builder(param, dim, common.metric_, allocator);
+
+    vsag::Vector<vsag::InnerIdType> ids1(allocator);
+    std::vector<std::string> sources1;
+    for (uint32_t i = 0; i < base_count; ++i) {
+        ids1.push_back(i);
+        sources1.push_back("rt-" + std::to_string(i));
+    }
+    auto rows1 = MakeRows(vectors, ids1, dim, allocator);
+    auto g1 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap1;
+    builder.Build(g1, ids1, rows1, &sources1, nullptr, &snap1);
+    REQUIRE(snap1 != nullptr);
+    REQUIRE(snap1->has_route);
+    REQUIRE(snap1->route.leaders.size() >= 6);
+    const uint64_t orig_leaders = snap1->route.leaders.size();
+
+    // Case 1: partial overlap with 1 root leader deleted (>=70% survive) prunes and reuses route.
+    const uint32_t drop_one = snap1->route.leaders.front();
+    vsag::Vector<vsag::InnerIdType> ids2(allocator);
+    std::vector<std::string> sources2;
+    for (uint32_t i = 0; i < base_count; ++i) {
+        if (i == drop_one) {
+            continue;
+        }
+        ids2.push_back(i);
+        sources2.push_back("rt-" + std::to_string(i));
+    }
+    for (uint32_t i = base_count; i < base_count + 10; ++i) {
+        ids2.push_back(i);
+        sources2.push_back("rt-" + std::to_string(i));
+    }
+    auto rows2 = MakeRows(vectors, ids2, dim, allocator);
+    auto g2 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap2;
+    builder.Build(g2, ids2, rows2, &sources2, snap1.get(), &snap2);
+    REQUIRE(snap2 != nullptr);
+    REQUIRE(snap2->has_route);
+    REQUIRE(snap2->reused_rows >= 220);
+    REQUIRE(snap2->route.leaders.size() == orig_leaders - 1);
+    RequireGraphInvariants(g2, ids2, degree, allocator);
+
+    // Case 2: partial overlap with >30% root leaders deleted falls back to full partition cleanly.
+    std::set<uint32_t> drop_many;
+    const uint64_t to_drop = (orig_leaders * 40 + 99) / 100;
+    for (uint64_t k = 0; k < to_drop; ++k) {
+        drop_many.insert(snap1->route.leaders[k]);
+    }
+    vsag::Vector<vsag::InnerIdType> ids3(allocator);
+    std::vector<std::string> sources3;
+    for (uint32_t i = 0; i < base_count; ++i) {
+        if (drop_many.count(i) > 0) {
+            continue;
+        }
+        ids3.push_back(i);
+        sources3.push_back("rt-" + std::to_string(i));
+    }
+    for (uint32_t i = base_count; i < base_count + 6; ++i) {
+        ids3.push_back(i);
+        sources3.push_back("rt-" + std::to_string(i));
+    }
+    auto rows3 = MakeRows(vectors, ids3, dim, allocator);
+    auto g3 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap3;
+    builder.Build(g3, ids3, rows3, &sources3, snap1.get(), &snap3);
+    REQUIRE(snap3 != nullptr);
+    REQUIRE(snap3->has_route);
+    REQUIRE(snap3->reused_rows >= 200);
+    RequireGraphInvariants(g3, ids3, degree, allocator);
+
+    // Case 3: 100%-hit shrinking subset with 1 root leader deleted still preserves pruned route.
+    vsag::Vector<vsag::InnerIdType> ids4(allocator);
+    std::vector<std::string> sources4;
+    for (uint32_t i = 0; i < base_count; ++i) {
+        if (i == drop_one) {
+            continue;
+        }
+        ids4.push_back(i);
+        sources4.push_back("rt-" + std::to_string(i));
+    }
+    auto rows4 = MakeRows(vectors, ids4, dim, allocator);
+    auto g4 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap4;
+    builder.Build(g4, ids4, rows4, &sources4, snap1.get(), &snap4);
+    REQUIRE(snap4 != nullptr);
+    REQUIRE(snap4->reused_rows == ids4.size());
+    REQUIRE(snap4->has_route);
+    REQUIRE(snap4->route.leaders.size() == orig_leaders - 1);
+    RequireGraphInvariants(g4, ids4, degree, allocator);
+}
+
+TEST_CASE("PiPNN relaxed tie order preserves neighbor quality under shuffled IDs",
+          "[ut][pipnn_cache]") {
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t total = 220;
+    constexpr uint64_t degree = 12;
+    auto common = MakeCommonParam(dim);
+    auto* allocator = common.allocator_.get();
+
+    // Quantized integer coordinates create genuine BF16 distance ties.
+    std::vector<float> vectors(total * dim);
+    std::mt19937 rng(98765);
+    std::uniform_int_distribution<int> coord(-2, 2);
+    for (auto& value : vectors) {
+        value = static_cast<float>(coord(rng));
+    }
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 64;
+    param.min_leaf_size = 8;
+    param.leaf_neighbor_count = 8;
+    param.reservoir_size = 32;
+    param.leader_sample_rate = 0.05F;
+    param.fanout = {2, 2};
+    vsag::PiPNNGraphBuilder builder(param, dim, common.metric_, allocator);
+
+    vsag::Vector<vsag::InnerIdType> ids1(allocator);
+    std::vector<std::string> sources1;
+    for (uint32_t i = 0; i < 200; ++i) {
+        ids1.push_back(i);
+        sources1.push_back("tie-" + std::to_string(i));
+    }
+    auto rows1 = MakeRows(vectors, ids1, dim, allocator);
+    auto g1 = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap1;
+    builder.Build(g1, ids1, rows1, &sources1, nullptr, &snap1);
+    REQUIRE(snap1 != nullptr);
+
+    // Reverse IDs with 95% overlap to stress equal-distance tie-break remapping.
+    std::vector<uint32_t> order;
+    for (uint32_t i = 0; i < 190; ++i) {
+        order.push_back(i);
+    }
+    for (uint32_t i = 200; i < 210; ++i) {
+        order.push_back(i);
+    }
+    std::reverse(order.begin(), order.end());
+    vsag::Vector<vsag::InnerIdType> ids2(allocator);
+    vsag::Vector<const float*> rows2(allocator);
+    std::vector<std::string> sources2;
+    for (uint32_t idx = 0; idx < order.size(); ++idx) {
+        ids2.push_back(idx);
+        rows2.push_back(vectors.data() + static_cast<uint64_t>(order[idx]) * dim);
+        sources2.push_back("tie-" + std::to_string(order[idx]));
+    }
+
+    auto g_relaxed = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap_relaxed;
+    snap1->strict_tie_order = false;
+    builder.Build(g_relaxed, ids2, rows2, &sources2, snap1.get(), &snap_relaxed);
+
+    auto g_strict = MakeGraph(common, total, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> snap_strict;
+    snap1->strict_tie_order = true;
+    builder.Build(g_strict, ids2, rows2, &sources2, snap1.get(), &snap_strict);
+
+    auto g_cold = MakeGraph(common, total, degree);
+    builder.Build(g_cold, ids2, rows2, &sources2, nullptr, nullptr);
+
+    REQUIRE(snap_relaxed != nullptr);
+    REQUIRE(snap_strict != nullptr);
+    REQUIRE(snap_relaxed->reused_graph_rows >= snap_strict->reused_graph_rows);
+    RequireGraphInvariants(g_relaxed, ids2, degree, allocator);
+
+    auto avg_nearest_dist = [&](const vsag::GraphInterfacePtr& graph) {
+        double sum = 0.0;
+        uint64_t count = 0;
+        vsag::Vector<vsag::InnerIdType> nb(allocator);
+        for (uint32_t u = 0; u < ids2.size(); ++u) {
+            nb.clear();
+            graph->GetNeighbors(ids2[u], nb);
+            REQUIRE_FALSE(nb.empty());
+            float best = std::numeric_limits<float>::infinity();
+            for (const auto v : nb) {
+                float d = 0.0F;
+                for (uint64_t j = 0; j < dim; ++j) {
+                    const float diff = rows2[u][j] - rows2[v][j];
+                    d += diff * diff;
+                }
+                best = std::min(best, d);
+            }
+            sum += static_cast<double>(best);
+            ++count;
+        }
+        return sum / static_cast<double>(count);
+    };
+    const double cold_dist = avg_nearest_dist(g_cold);
+    const double relaxed_dist = avg_nearest_dist(g_relaxed);
+    REQUIRE(relaxed_dist <= cold_dist * 1.15 + 1e-3);
 }

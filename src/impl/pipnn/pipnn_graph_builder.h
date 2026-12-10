@@ -126,7 +126,11 @@ public:
     Build(const GraphInterfacePtr& graph,
           const Vector<InnerIdType>& ids_sequence,
           const Vector<const uint16_t*>& rows,
-          DataTypes data_type) const;
+          DataTypes data_type,
+          const std::string* source_ids = nullptr,
+          uint64_t source_id_count = 0,
+          const PiPNNBuildCache* imported_cache = nullptr,
+          std::shared_ptr<PiPNNBuildCache>* exported_cache = nullptr) const;
 
     void
     Update(const GraphInterfacePtr& graph,

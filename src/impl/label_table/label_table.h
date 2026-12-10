@@ -535,6 +535,7 @@ private:
     mutable std::atomic<int64_t> identity_count_{kIdentityUnknown};
 
 public:
+    // Pre-size up to max inner_id + 1 because InsertSourceId writes directly by inner_id index.
     void
     ResizeSourceIdTable(InnerIdType new_size) {
         std::scoped_lock slock(storage_mutex_);

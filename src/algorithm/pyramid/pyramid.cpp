@@ -826,8 +826,7 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         // Borrow input rows in their original dtype; no full FP32 expansion.
         const bool half_input = common_param_.data_type_ == DataTypes::DATA_TYPE_FP16 ||
                                 common_param_.data_type_ == DataTypes::DATA_TYPE_BF16;
-        // Reservoir caches are only supported for FP32 input; half input always builds cold.
-        const bool cache_attempt = has_loaded_cache() and not half_input;
+        const bool cache_attempt = has_loaded_cache();
         std::vector<uint8_t> global_hits(static_cast<uint64_t>(data_num), 0);
         Vector<const float*> rows(allocator_);
         Vector<const uint16_t*> half_rows(allocator_);
@@ -922,25 +921,24 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                         return;
                     }
                 }
+                Vector<const uint16_t*> node_half_rows(allocator_);
+                Vector<const float*> node_rows(allocator_);
                 if (half_input) {
-                    Vector<const uint16_t*> node_rows(allocator_);
+                    node_half_rows.reserve(ids.size());
+                    for (const auto id : ids) {
+                        node_half_rows.emplace_back(half_rows[id]);
+                    }
+                } else {
                     node_rows.reserve(ids.size());
                     for (const auto id : ids) {
-                        node_rows.emplace_back(half_rows[id]);
+                        node_rows.emplace_back(rows[id]);
                     }
-                    pipnn_builder.Build(graph, ids, node_rows, common_param_.data_type_);
-                    return;
-                }
-                Vector<const float*> node_rows(allocator_);
-                node_rows.reserve(ids.size());
-                for (const auto id : ids) {
-                    node_rows.emplace_back(rows[id]);
-                }
-                if (pipnn_parameter.incremental_add) {
-                    auto state = std::make_shared<PiPNNIncrementalState>();
-                    pipnn_builder.UpdateFromSharedRows(graph, ids, rows, *state);
-                    pipnn_graph_states_[graph.get()] = std::move(state);
-                    return;
+                    if (pipnn_parameter.incremental_add) {
+                        auto state = std::make_shared<PiPNNIncrementalState>();
+                        pipnn_builder.UpdateFromSharedRows(graph, ids, rows, *state);
+                        pipnn_graph_states_[graph.get()] = std::move(state);
+                        return;
+                    }
                 }
                 std::vector<std::string> node_sources;
                 const std::string* node_source_ptr = nullptr;
@@ -978,13 +976,24 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                 };
                 pipnn_cache_memory_.fetch_sub(old_memory, std::memory_order_acq_rel);
                 try {
-                    pipnn_builder.Build(graph,
-                                        ids,
-                                        node_rows,
-                                        node_source_ptr,
-                                        node_source_count,
-                                        imported_snapshot.get(),
-                                        &graph_cache.pipnn);
+                    if (half_input) {
+                        pipnn_builder.Build(graph,
+                                            ids,
+                                            node_half_rows,
+                                            common_param_.data_type_,
+                                            node_source_ptr,
+                                            node_source_count,
+                                            imported_snapshot.get(),
+                                            &graph_cache.pipnn);
+                    } else {
+                        pipnn_builder.Build(graph,
+                                            ids,
+                                            node_rows,
+                                            node_source_ptr,
+                                            node_source_count,
+                                            imported_snapshot.get(),
+                                            &graph_cache.pipnn);
+                    }
                 } catch (...) {
                     charge_snapshot();
                     throw;
