@@ -180,7 +180,33 @@ TEST_CASE("SIMQ split RabitQ public lifecycle", "[simq][split35]") {
     REQUIRE_FALSE(reverse_mismatch.has_value());
     REQUIRE(reverse_mismatch.error().type == ErrorType::INVALID_ARGUMENT);
 
-    for (const auto& current : {index, restored, regular.value()}) {
+    // Preserve the existing split layout, then exercise the compact immutable layout.
+    const auto stats_before = JsonType::Parse(restored->GetStats());
+    REQUIRE(restored->SetImmutable().has_value());
+    auto compact_stats = JsonType::Parse(restored->GetStats());
+    for (const auto* key : {"empty_cluster_count", "assigned_token_count"}) {
+        REQUIRE(compact_stats[key].GetUint64() == stats_before[key].GetUint64());
+    }
+    auto compact_archive = restored->Serialize();
+    REQUIRE(compact_archive.has_value());
+    auto compact = Factory::CreateIndex("simq", split).value();
+    REQUIRE(compact->Deserialize(compact_archive.value()).has_value());
+    REQUIRE(compact->GetNumElements() == docs);
+    auto loaded_stats = JsonType::Parse(compact->GetStats());
+    for (const auto* key : {"empty_cluster_count", "assigned_token_count"}) {
+        REQUIRE(loaded_stats[key].GetUint64() == stats_before[key].GetUint64());
+    }
+    auto compact_wrong = Factory::CreateIndex("simq", plain).value();
+    REQUIRE_FALSE(compact_wrong->Deserialize(compact_archive.value()).has_value());
+    auto compact_wrong_bits =
+        Factory::CreateIndex("simq", split_parameters(filter_bits == 3 ? 2 : 3)).value();
+    REQUIRE_FALSE(compact_wrong_bits->Deserialize(compact_archive.value()).has_value());
+    auto compact_again = compact->Serialize();
+    REQUIRE(compact_again.has_value());
+    auto compact_reloaded = Factory::CreateIndex("simq", split).value();
+    REQUIRE(compact_reloaded->Deserialize(compact_again.value()).has_value());
+
+    for (const auto& current : {index, restored, compact, compact_reloaded, regular.value()}) {
         for (const auto* sp : {full, prune}) {
             auto zero = current->KnnSearch(data(0, 1), 0, sp);
             REQUIRE(zero.has_value());
@@ -252,13 +278,15 @@ TEST_CASE("SIMQ split RabitQ public lifecycle", "[simq][split35]") {
             overlap += static_cast<int64_t>(all_ids.count(id));
         }
         for (const auto* sp : {full, prune}) {
-            auto result = restored->KnnSearch(query, k, sp);
-            REQUIRE(result.has_value());
-            check(restored, result.value());
-            const auto& original = sp == full ? all.value() : pruned.value();
-            for (int64_t i = 0; i < k; ++i) {
-                REQUIRE(result.value()->GetIds()[i] == original->GetIds()[i]);
-                REQUIRE(result.value()->GetDistances()[i] == original->GetDistances()[i]);
+            for (const auto& current : {restored, compact, compact_reloaded}) {
+                auto result = current->KnnSearch(query, k, sp);
+                REQUIRE(result.has_value());
+                check(current, result.value());
+                const auto& original = sp == full ? all.value() : pruned.value();
+                for (int64_t i = 0; i < k; ++i) {
+                    REQUIRE(result.value()->GetIds()[i] == original->GetIds()[i]);
+                    REQUIRE(result.value()->GetDistances()[i] == original->GetDistances()[i]);
+                }
             }
         }
         const float radius = all.value()->GetDistances()[k - 1];
