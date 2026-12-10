@@ -1,0 +1,97 @@
+{
+  "index": {
+    "index_name": "pyramid",
+    "dim": 64,
+    "data_type": "float32",
+    "metric_type": "l2",
+    "num_elements": 5000,
+    "vsag_version": "0.15.0"
+  },
+  "stats": {
+    "total_count": 5000,
+    "sample_metrics_available": true,
+    "index_node_structure": {
+      "total_nodes": 5,
+      "max_depth": 2,
+      "nodes_by_level": {
+        "0": 1,
+        "1": 2,
+        "2": 2
+      },
+      "status_distribution": {
+        "GRAPH": 2,
+        "NO_INDEX": 3
+      }
+    },
+    "leaf_node_size_distribution": {
+      "total_leaf_nodes": 2,
+      "min_size": 180,
+      "max_size": 250,
+      "avg_size": 215.0,
+      "median_size": 215.0,
+      "std_dev": 35.0,
+      "size_histogram": {
+        "0-10000": 2
+      },
+      "percentiles": {
+        "p25": 180,
+        "p50": 215,
+        "p75": 250,
+        "p90": 250,
+        "p95": 250,
+        "p99": 250
+      }
+    },
+    "subindex_quality": {
+      "total_subindexes": 2,
+      "graph_subindexes": 2,
+      "flat_subindexes": 0,
+      "total_vectors_in_graph": 430,
+      "summary": {
+        "avg_subindex_size": 215.0,
+        "vectors_in_graph_ratio": 0.086
+      },
+      "subindexes": {
+        "/17": {
+          "path": "/17",
+          "size": 180,
+          "status": "GRAPH"
+        },
+        "/5": {
+          "path": "/5",
+          "size": 250,
+          "status": "GRAPH"
+        }
+      }
+    },
+    "recall_base": 0.85,
+    "graph_node_count": 4,
+    "total_graph_size": 5000,
+    "skipped_node_count": 0,
+    "low_recall_nodes": {
+      "/17": {
+        "size": 180,
+        "recall": 0.66,
+        "duplicate_ratio": 0.05,
+        "entry_point_duplicate": false,
+        "entry_point_group_size": 0
+      },
+      "/5": {
+        "size": 250,
+        "recall": 0.58,
+        "duplicate_ratio": 0.0,
+        "entry_point_duplicate": false,
+        "entry_point_group_size": 0
+      }
+    },
+    "duplicate_ratio": 0.0,
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "pyramid",
+      "analysis_type": "stats",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "skipped": {}
+    }
+  }
+}

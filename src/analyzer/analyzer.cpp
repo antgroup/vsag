@@ -18,7 +18,9 @@
 #include <chrono>
 #include <nlohmann/json.hpp>
 
+#include "analyze_options.h"
 #include "hgraph_analyzer.h"
+#include "inner_string_params.h"
 #include "pyramid_analyzer.h"
 #include "simq_analyzer.h"
 #include "sindi_analyzer.h"
@@ -75,12 +77,26 @@ AddAnalysisMetadata(JsonType& stats,
     metadata["analysis_type"].SetString(analysis_type);
     metadata["status"].SetString(effective_status);
     metadata["consistency"].SetString("weak_snapshot");
+    // Analyzers that compute a recall reference overwrite this with exact/approximate.
+    if (not metadata.Contains("reference")) {
+        metadata["reference"].SetString(analysis_reference::kNone);
+    }
     if (sample_count > 0) {
         metadata["sample_count"].SetUint64(sample_count);
     }
     if (topk > 0) {
         metadata["topk"].SetInt64(topk);
     }
+}
+
+void
+SetAnalysisReference(JsonType& stats, const std::string& reference) {
+    stats["_analysis"]["reference"].SetString(reference);
+}
+
+bool
+CodesAreLossless(const FlattenInterfacePtr& codes) {
+    return codes != nullptr and codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32;
 }
 
 BasicIndexAnalyzer::BasicIndexAnalyzer(const InnerIndexInterface* index, const AnalyzerParam& param)
@@ -114,6 +130,12 @@ BasicIndexAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     const auto query_count = request.query_->GetNumElements();
     CHECK_ARGUMENT(query_count > 0, "analysis query must contain at least one vector");
     JsonType stats;
+    // The generic analyzer has no access to analyze input files, so every requested
+    // analyze path is reported as skipped instead of being silently ignored.
+    const AnalyzeOptionSupport analyze_support{
+        false, false, false, "generic analyzer does not use analyze input files"};
+    ReportUnsupportedAnalyzeOptions(
+        stats, AnalyzeOptions::Parse(request.params_str_), analyze_support);
     if (index_->GetNumElements() == 0) {
         stats["_analysis"]["skipped"]["search"].SetString("index is empty");
         AddAnalysisMetadata(

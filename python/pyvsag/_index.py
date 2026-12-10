@@ -15,6 +15,7 @@
 from collections.abc import Mapping
 import json
 import os
+import tempfile
 
 import numpy as np
 
@@ -56,6 +57,150 @@ def _ok(err):
     return _take_error(err)[0] == lib.VSAG_SUCCESS
 
 
+def _check_argument(err, prefix):
+    """Like _check, but report a rejected argument as ValueError, as pyvsag.eval does."""
+    code, message = _take_error(err)
+    if code != lib.VSAG_SUCCESS:
+        error_type = ValueError if code == lib.VSAG_INVALID_ARGUMENT else RuntimeError
+        raise error_type("%s: %s" % (prefix, message))
+
+
+def _take_json(err, out, prefix):
+    """Check a C API call that returned a JSON string in out[0] and parse it.
+
+    The string is always released, including when it cannot be parsed.
+    """
+    _check_argument(err, prefix)
+    text = out[0]
+    if text == ffi.NULL:
+        raise RuntimeError("%s: the library returned no JSON document" % prefix)
+    try:
+        return json.loads(ffi.string(text).decode("utf-8"))
+    finally:
+        lib.vsag_string_destroy(text)
+
+
+def _positive_int(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError("%s must be an integer, got %s" % (name, type(value).__name__))
+    value = int(value)
+    if value < 1:
+        raise ValueError("%s must be at least 1" % name)
+    return value
+
+
+def _default_analyze_parameters(name, k):
+    """Search parameters used by analyze when the caller passes none."""
+    # HGraph and Pyramid reject a parameter string without their own object holding a positive
+    # ef_search; the other analyzers accept an empty object. The name is compared lowercased
+    # because the native factory lowercases index names while Index keeps the caller's spelling.
+    name = name.lower()
+    if name in ("hgraph", "pyramid"):
+        return {name: {"ef_search": max(100, k)}}
+    return {}
+
+
+def _is_path(value):
+    return isinstance(value, (str, bytes, os.PathLike))
+
+
+def _analyze_path(value, name):
+    """Return an analyze path as a str, rejecting values that are not paths."""
+    if not _is_path(value):
+        raise TypeError("%s must be a filesystem path, got %s" % (name, type(value).__name__))
+    return os.fsdecode(value)
+
+
+def _merge_analyze_parameters(parameters, options):
+    """Merge analyze paths into the search parameter JSON and return it as a str.
+
+    Other keys, including other entries of the ``analyze`` object, are preserved. A path that
+    ``parameters`` already sets raises ValueError instead of being silently overridden.
+    """
+    if parameters is None:
+        merged = {}
+    else:
+        try:
+            merged = json.loads(_parameters_to_json(parameters))
+        except ValueError as error:
+            raise ValueError("parameters must be a JSON object: %s" % error) from error
+    if not isinstance(merged, Mapping):
+        raise ValueError("parameters must be a JSON object")
+    merged = dict(merged)
+    analyze = merged.get("analyze")
+    if analyze is None:
+        analyze = {}
+    elif isinstance(analyze, Mapping):
+        analyze = dict(analyze)
+    else:
+        raise ValueError("parameters.analyze must be a JSON object")
+    for name, value in options:
+        if name in analyze:
+            raise ValueError("parameters already set analyze.%s" % name)
+        analyze[name] = value
+    if analyze:
+        merged["analyze"] = analyze
+    return json.dumps(merged)
+
+
+def _write_dense_base(path, array):
+    """Write a 2-D float32 matrix in the ``analyze.base_path`` dense layout."""
+    array = np.ascontiguousarray(array)
+    rows, dim = array.shape
+    with open(path, "wb") as stream:
+        np.array([rows, dim], dtype=np.uint32).tofile(stream)
+        array.tofile(stream)
+
+
+def _write_sparse_base(path, index_pointers, indices, values):
+    """Write CSR vectors in the ``analyze.base_path`` sparse layout."""
+    ptrs, idx, vals = _csr(index_pointers, indices, values)
+    rows = ptrs.shape[0] - 1
+    nnz = idx.shape[0]
+    max_index = int(idx.max()) if nnz else -1
+    if max_index > np.iinfo(np.int32).max:
+        raise ValueError("indices values must fit the int32 range")
+    cols = max_index + 1 if nnz else 1
+    with open(path, "wb") as stream:
+        np.array([rows, cols, nnz], dtype=np.int64).tofile(stream)
+        np.ascontiguousarray(ptrs, dtype=np.int64).tofile(stream)
+        np.ascontiguousarray(idx, dtype=np.int32).tofile(stream)
+        vals.tofile(stream)
+
+
+def _groundtruth_parts(groundtruth):
+    """Split an ``(ids, distances)`` pair; an ids-only input yields distances=None."""
+    if (
+        isinstance(groundtruth, (tuple, list))
+        and len(groundtruth) == 2
+        and all(np.ndim(part) == 2 for part in groundtruth)
+    ):
+        return groundtruth[0], groundtruth[1]
+    return groundtruth, None
+
+
+def _write_groundtruth(path, ids, distances):
+    """Write ids (and optional distances) in the ``analyze.groundtruth_path`` layout."""
+    ids = _int_array(ids, np.int32, "groundtruth")
+    if ids.ndim != 2:
+        raise ValueError("groundtruth must be a 2-dimensional array of ids")
+    rows, dim = ids.shape
+    if distances is None:
+        distances = np.zeros(ids.shape, dtype=np.float32)
+    else:
+        distances = np.asarray(distances)
+        if distances.shape != ids.shape:
+            raise ValueError(
+                "groundtruth distances shape (%s) must equal the ids shape (%s)"
+                % (distances.shape, ids.shape)
+            )
+        distances = np.ascontiguousarray(distances, dtype=np.float32)
+    with open(path, "wb") as stream:
+        np.array([rows, dim], dtype=np.uint32).tofile(stream)
+        np.ascontiguousarray(ids, dtype=np.int32).tofile(stream)
+        distances.tofile(stream)
+
+
 def _int_array(values, dtype, name):
     """Convert to a contiguous integer array, rejecting input that would be altered."""
     array = np.asarray(values)
@@ -91,16 +236,46 @@ def _parameters_to_json(parameters):
     )
 
 
-def _parse_dtype(parameters):
+def _parse_parameters(parameters):
+    """Return a parameter JSON as a Mapping, or None when it is not a JSON object."""
     if isinstance(parameters, Mapping):
-        dtype = parameters.get("dtype", "float32")
-        return dtype if isinstance(dtype, str) else "float32"
+        return parameters
     try:
         parsed = json.loads(parameters)
     except (ValueError, TypeError):
-        return "float32"
-    dtype = parsed.get("dtype", "float32") if isinstance(parsed, Mapping) else "float32"
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _parse_dtype(parameters):
+    parsed = _parse_parameters(parameters)
+    dtype = parsed.get("dtype", "float32") if parsed is not None else "float32"
     return dtype if isinstance(dtype, str) else "float32"
+
+
+def _parse_dim(parameters):
+    """Return the ``dim`` of a parameter JSON object, or None when it is not usable."""
+    parsed = _parse_parameters(parameters)
+    dim = parsed.get("dim") if parsed is not None else None
+    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
+        return None
+    return int(dim) if dim > 0 else None
+
+
+def _parse_name(parameters):
+    """Return the index type a build parameter JSON records, or "" when it records none.
+
+    The type is the top-level ``type`` entry, or ``index_param.type`` when the parameter nests
+    its index settings.
+    """
+    parsed = _parse_parameters(parameters)
+    if parsed is None:
+        return ""
+    name = parsed.get("type")
+    if not isinstance(name, str) or not name:
+        nested = parsed.get("index_param")
+        name = nested.get("type") if isinstance(nested, Mapping) else None
+    return name if isinstance(name, str) else ""
 
 
 def _ptr(array, ctype="void*"):
@@ -230,6 +405,7 @@ class Index:
         self._name = name
         self._parameters = parameters_json
         self._dtype = _parse_dtype(parameters)
+        self._dim = _parse_dim(parameters)
         self._encoded_parameters = {}
 
     def _dense_kind(self, operation):
@@ -551,3 +727,222 @@ class Index:
     def load(self, filename):
         """Load the index from a file written by save."""
         _check(lib.vsag_index_deserialize_file(self._handle, os.fsencode(filename)), "load failed")
+
+    def get_stats(self, base=None, parameters=None):
+        """Return the static analysis of the index, rendered as a dict.
+
+        The dict carries the index-specific metrics and an ``_analysis`` object describing the
+        report (``analysis_type`` is ``"stats"``). Indexes that do not support static analysis
+        raise an error.
+
+        ``base`` supplies the base data that some metrics need: a path to a file in the
+        ``analyze.base_path`` layout, or an in-memory array written to a temporary file for the
+        duration of the call (a CSR triple for a sparse index). Only SINDI uses it; passing it
+        for another index raises ValueError. ``parameters`` holds the search parameters the
+        metrics use (default: none).
+        """
+        if base is not None and self._name.lower() != "sindi":
+            raise ValueError("base is only used by SINDI static analysis")
+        out = ffi.new("char**")
+        if base is None and parameters is None:
+            err = lib.vsag_index_get_stats(self._handle, out)
+            return _take_json(err, out, "get_stats failed")
+        # Base-dependent metrics come from the analyze.base_path file, the way the analyze tool
+        # reads them: a static analysis on the query-less path of AnalyzeIndexBySearch.
+        with tempfile.TemporaryDirectory(prefix="vsag-stats-") as directory:
+            options = []
+            if base is not None:
+                options.append(("base_path", self._analyze_base_path(directory, base)))
+            params = _merge_analyze_parameters(parameters, options)
+            err = lib.vsag_index_analyze_by_search(
+                self._handle, ffi.NULL, 0, params.encode(), ffi.NULL, out
+            )
+            return _take_json(err, out, "get_stats failed")
+
+    def supports(self, feature):
+        """Return whether the index supports a named feature.
+
+        ``feature`` is the C++ ``IndexFeature`` name without its ``SUPPORT_`` prefix, lowercased:
+        for example ``"get_stats"``, ``"analyze_index_by_search"``, ``"knn_search"`` or
+        ``"serialize_file"``. An unknown name raises ValueError.
+        """
+        if not isinstance(feature, str):
+            raise TypeError("feature must be a str, got %s" % type(feature).__name__)
+        supported = ffi.new("int32_t*")
+        err = lib.vsag_index_check_feature(self._handle, feature.encode(), supported)
+        _check_argument(err, "feature check failed")
+        return bool(supported[0])
+
+    def _analyze_query_dataset(self, queries):
+        """Return (dataset, query count) for the queries of analyze."""
+        if self._dtype == "sparse":
+            if not isinstance(queries, (tuple, list)) or len(queries) != 3:
+                raise ValueError(
+                    "queries must be (index_pointers, indices, values) for a sparse index"
+                )
+            ptrs, idx, vals = _csr(*queries)
+            count = ptrs.shape[0] - 1
+            if count == 0:
+                raise ValueError("queries must contain at least one vector")
+            return _Dataset(count).sparse(ptrs, idx, vals), count
+        np_name, description = self._dense_kind("analyze")
+        array = np.asarray(queries)
+        if array.dtype != np.dtype(np_name):
+            raise ValueError("queries must be %s array" % description)
+        if array.ndim != 2:
+            raise ValueError("queries must be a 2-dimensional matrix")
+        if array.strides != (array.itemsize * array.shape[1], array.itemsize):
+            raise ValueError("queries must be contiguous in row-major order")
+        dim = int(array.shape[1])
+        if self._dim is not None and dim != self._dim:
+            raise ValueError(
+                "queries second dimension (%d) must equal dim (%d)" % (dim, self._dim)
+            )
+        count = int(array.shape[0])
+        if count == 0:
+            raise ValueError("queries must contain at least one vector")
+        return _Dataset(count, dim).dense(array), count
+
+    def _analyze_base_path(self, directory, base):
+        """Return the base path for analyze, writing an in-memory base to `directory`."""
+        if _is_path(base):
+            return os.fsdecode(base)
+        path = os.path.join(directory, "base.bin")
+        if self._dtype == "sparse":
+            if not isinstance(base, (tuple, list)) or len(base) != 3:
+                raise ValueError(
+                    "base must be a path or "
+                    "(index_pointers, indices, values) for a sparse index"
+                )
+            _write_sparse_base(path, *base)
+            return path
+        array = np.asarray(base)
+        if array.dtype != _FLOAT32:
+            raise ValueError("base must be numpy.float32 array")
+        if array.ndim != 2:
+            raise ValueError("base must be a 2-dimensional matrix")
+        _write_dense_base(path, array)
+        return path
+
+    def _analyze_groundtruth_path(self, directory, groundtruth, query_count, k):
+        """Return the ground truth path for analyze, writing an in-memory ground truth."""
+        if _is_path(groundtruth):
+            return os.fsdecode(groundtruth)
+        path = os.path.join(directory, "groundtruth.bin")
+        ids, distances = _groundtruth_parts(groundtruth)
+        ids = np.asarray(ids)
+        if ids.ndim != 2:
+            raise ValueError("groundtruth must be a 2-dimensional array of ids")
+        if ids.shape[0] != query_count:
+            raise ValueError(
+                "groundtruth first dimension (%d) must equal the number of queries (%d)"
+                % (ids.shape[0], query_count)
+            )
+        if ids.shape[1] < k:
+            raise ValueError(
+                "groundtruth second dimension (%d) must be at least k (%d)" % (ids.shape[1], k)
+            )
+        _write_groundtruth(path, ids, distances)
+        return path
+
+    def analyze(
+        self,
+        queries,
+        k,
+        parameters=None,
+        *,
+        groundtruth=None,
+        base=None,
+        save_groundtruth=None,
+        filter=None,
+    ):
+        """Analyze search quality against the index and return the report as a dict.
+
+        ``queries`` is a 2-D matrix of dense queries (or an
+        ``(index_pointers, indices, values)`` CSR triple for a sparse index) and ``k`` the number
+        of neighbors kept per query. ``parameters`` holds the search parameters; None uses a
+        default for the index type.
+
+        ``groundtruth``, ``base`` and ``save_groundtruth`` are filesystem paths passed to the
+        analyzer as ``analyze.groundtruth_path``, ``analyze.base_path`` and
+        ``analyze.save_groundtruth_path``. ``groundtruth`` (ids, or an ``(ids, distances)`` pair)
+        and ``base`` (dense float32 matrix or CSR triple) may instead be in-memory arrays, which
+        are written to temporary files for the duration of the call. An ids-only ``groundtruth``
+        is stored with zero distances: recall is still measured, but the reported average
+        distance is not meaningful.
+
+        Filters are not supported yet: ``filter`` must be None.
+        """
+        if filter is not None:
+            raise NotImplementedError("analyze does not support filters yet; pass filter=None")
+        k = _positive_int(k, "k")
+        if parameters is None:
+            parameters = _default_analyze_parameters(self._name, k)
+        dataset, query_count = self._analyze_query_dataset(queries)
+        options = []
+        with tempfile.TemporaryDirectory(prefix="vsag-analyze-") as directory:
+            if base is not None:
+                options.append(("base_path", self._analyze_base_path(directory, base)))
+            if groundtruth is not None:
+                groundtruth_path = self._analyze_groundtruth_path(
+                    directory, groundtruth, query_count, k
+                )
+                options.append(("groundtruth_path", groundtruth_path))
+            if save_groundtruth is not None:
+                save_path = _analyze_path(save_groundtruth, "save_groundtruth")
+                options.append(("save_groundtruth_path", save_path))
+            params = _merge_analyze_parameters(parameters, options)
+            out = ffi.new("char**")
+            err = lib.vsag_index_analyze_by_search(
+                self._handle, dataset.handle, k, params.encode(), ffi.NULL, out
+            )
+            return _take_json(err, out, "analyze failed")
+
+    @classmethod
+    def from_file(cls, path, build_parameter=None):
+        """Reopen the index saved at ``path`` and return a new Index bound to it.
+
+        The index name, dtype and dimension are read from the file metadata, so the loaded index
+        validates input and searches like one created with ``Index(...)``. ``build_parameter``
+        (str, dict or Mapping, or None) overrides the parameters recorded in the file; it is only
+        required for files that do not record enough metadata to reopen themselves.
+
+        A file without a usable footer cannot be inspected, so the name, dtype and dimension then
+        come from ``build_parameter``: the name is its top-level ``type`` entry or
+        ``index_param.type``. Without either, the name is empty and operations that pick
+        index-specific defaults (like ``analyze``) use their generic behaviour.
+        """
+        from .analyze._inspect import inspect_file
+
+        parameters = None if build_parameter is None else _parameters_to_json(build_parameter)
+        out = ffi.new("vsag_index_t**")
+        err = lib.vsag_index_load_file(
+            os.fsencode(path), ffi.NULL if parameters is None else parameters.encode(), out
+        )
+        _check_argument(err, "load failed")
+        try:
+            info = inspect_file(path)
+        except (RuntimeError, ValueError):
+            # Files written without a usable footer (or by older releases without the common
+            # fields) cannot be inspected; the build parameter has to describe the index.
+            info = {}
+        name = info.get("index_name")
+        dtype = info.get("data_type")
+        dim = info.get("dim")
+        if parameters is not None:
+            if dtype is None:
+                dtype = _parse_dtype(parameters)
+            if dim is None:
+                dim = _parse_dim(parameters)
+            if not name:
+                name = _parse_name(parameters)
+        index = cls.__new__(cls)
+        index._handle = ffi.gc(out[0], lib.vsag_index_destroy)
+        index._name = name or ""
+        index._parameters = (
+            parameters if parameters is not None else (info.get("build_params") or "")
+        )
+        index._dtype = dtype or "float32"
+        index._dim = dim
+        index._encoded_parameters = {}
+        return index

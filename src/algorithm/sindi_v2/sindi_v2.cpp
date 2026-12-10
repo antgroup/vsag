@@ -1937,6 +1937,12 @@ SINDIV2::Serialize(StreamWriter& writer) const {
     JsonType jsonify_basic_info;
     auto metadata = std::make_shared<Metadata>();
     jsonify_basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
+    // Persist the user-facing common fields so the index can be rebuilt from the footer alone
+    // (older files do not contain them and still require the original build parameters).
+    jsonify_basic_info["dim"].SetInt(dim_);
+    jsonify_basic_info["metric"].SetInt(static_cast<int64_t>(metric_));
+    jsonify_basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
+    jsonify_basic_info["extra_info_size"].SetInt(static_cast<int64_t>(extra_info_size_));
     jsonify_basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].SetInt(SINDI_V2_TERM_LAYOUT_VERSION);
     jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].SetString(SINDI_V2_TERM_LAYOUT_KIND);
     if (metadata_filter_.HasHostMetadata()) {

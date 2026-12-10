@@ -17,6 +17,7 @@
 
 #include <cstring>
 
+#include "version.h"
 #include "vsag_exception.h"
 
 namespace vsag {
@@ -25,6 +26,9 @@ namespace {
 
 constexpr uint64_t FOOTER_TRAILER_SIZE = 16;
 constexpr uint64_t FOOTER_MIN_SIZE = 36;
+
+/// Footer metadata key holding the VSAG version that wrote the file.
+constexpr const char* FOOTER_VERSION_KEY = "_version";
 
 }  // namespace
 
@@ -194,6 +198,15 @@ Footer::Parse(StreamReader& reader) {
 /* [magic (8B)] [length_of_metadata (8B)] [metadata (*B)] [checksum (4B)] [length_of_footer (8B)] [cigam (8B)] */
 void
 Footer::Write(StreamWriter& writer) {
+    // Record the library version that produced this file so a serialized index can be traced back
+    // to a release. Files written before this field existed simply do not carry it.
+    if (metadata_ != nullptr) {
+        auto version = metadata_->Get(FOOTER_VERSION_KEY);
+        if (not version.IsString() or version.GetString().empty()) {
+            metadata_->SetVersion(VSAG_VERSION);
+        }
+    }
+
     uint64_t length = 0;
 
     std::string magic = SERIAL_MAGIC_BEGIN;

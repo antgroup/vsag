@@ -1517,6 +1517,12 @@ SINDI::Serialize(StreamWriter& writer) const {
 
     JsonType jsonify_basic_info;
     jsonify_basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
+    // Persist the user-facing common fields so the index can be rebuilt from the footer alone
+    // (older files do not contain them and still require the original build parameters).
+    jsonify_basic_info["dim"].SetInt(dim_);
+    jsonify_basic_info["metric"].SetInt(static_cast<int64_t>(metric_));
+    jsonify_basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
+    jsonify_basic_info["extra_info_size"].SetInt(static_cast<int64_t>(extra_info_size_));
     jsonify_basic_info[SINDI_POSTING_LIST_FORMAT_VERSION_KEY].SetInt(
         SINDI_SORTED_POSTING_LIST_FORMAT_VERSION);
     if (use_reorder_ && rerank_type_ == SPARSE_RERANK_TYPE_DMQ8) {

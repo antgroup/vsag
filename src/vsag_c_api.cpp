@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -39,7 +40,9 @@
 #include <utility>
 #include <vector>
 
+#include "analyzer/index_inspector.h"
 #include "vsag_c_api_internal.h"
+#include "vsag_exception.h"
 
 using namespace vsag::c_api;
 
@@ -448,6 +451,132 @@ make_result(const tl::expected<vsag::DatasetPtr, vsag::Error>& searched,
     return nullptr;
 }
 
+// Strings returned through the C ABI are released by the caller with vsag_string_destroy(), so
+// they must come from malloc and never from a C++ allocator.
+char*
+copy_string(const std::string& value) {
+    auto* copy = static_cast<char*>(std::malloc(value.size() + 1));
+    if (copy == nullptr) {
+        throw std::bad_alloc();
+    }
+    std::memcpy(copy, value.data(), value.size());
+    copy[value.size()] = '\0';
+    return copy;
+}
+
+struct FeatureNameEntry {
+    const char* name;
+    vsag::IndexFeature feature;
+};
+
+// The names vsag_index_check_feature() accepts: the C++ enumerator without its SUPPORT_ prefix,
+// lowercased. The entries follow the enumerator order and the assertion below proves that every
+// vsag::IndexFeature value is reachable from the C API.
+constexpr FeatureNameEntry FEATURE_NAMES[] = {
+    {"need_train", vsag::IndexFeature::NEED_TRAIN},
+
+    {"build", vsag::IndexFeature::SUPPORT_BUILD},
+    {"add_after_build", vsag::IndexFeature::SUPPORT_ADD_AFTER_BUILD},
+    {"add_from_empty", vsag::IndexFeature::SUPPORT_ADD_FROM_EMPTY},
+    {"knn_search", vsag::IndexFeature::SUPPORT_KNN_SEARCH},
+    {"knn_search_with_id_filter", vsag::IndexFeature::SUPPORT_KNN_SEARCH_WITH_ID_FILTER},
+    {"range_search", vsag::IndexFeature::SUPPORT_RANGE_SEARCH},
+    {"range_search_with_id_filter", vsag::IndexFeature::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER},
+    {"knn_iterator_filter_search", vsag::IndexFeature::SUPPORT_KNN_ITERATOR_FILTER_SEARCH},
+    {"delete_by_id", vsag::IndexFeature::SUPPORT_DELETE_BY_ID},
+    {"batch_search", vsag::IndexFeature::SUPPORT_BATCH_SEARCH},
+    {"metric_type_l2", vsag::IndexFeature::SUPPORT_METRIC_TYPE_L2},
+    {"metric_type_inner_product", vsag::IndexFeature::SUPPORT_METRIC_TYPE_INNER_PRODUCT},
+    {"metric_type_cosine", vsag::IndexFeature::SUPPORT_METRIC_TYPE_COSINE},
+    {"serialize_file", vsag::IndexFeature::SUPPORT_SERIALIZE_FILE},
+    {"serialize_binary_set", vsag::IndexFeature::SUPPORT_SERIALIZE_BINARY_SET},
+    {"serialize_write_func", vsag::IndexFeature::SUPPORT_SERIALIZE_WRITE_FUNC},
+    {"deserialize_file", vsag::IndexFeature::SUPPORT_DESERIALIZE_FILE},
+    {"deserialize_binary_set", vsag::IndexFeature::SUPPORT_DESERIALIZE_BINARY_SET},
+    {"deserialize_reader_set", vsag::IndexFeature::SUPPORT_DESERIALIZE_READER_SET},
+    {"reset", vsag::IndexFeature::SUPPORT_RESET},
+    {"feedback", vsag::IndexFeature::SUPPORT_FEEDBACK},
+    {"cal_distance_by_id", vsag::IndexFeature::SUPPORT_CAL_DISTANCE_BY_ID},
+
+    {"train_with_multi_thread", vsag::IndexFeature::SUPPORT_TRAIN_WITH_MULTI_THREAD},
+    {"build_with_multi_thread", vsag::IndexFeature::SUPPORT_BUILD_WITH_MULTI_THREAD},
+    {"batch_add_with_multi_thread", vsag::IndexFeature::SUPPORT_BATCH_ADD_WITH_MULTI_THREAD},
+    {"search_one_with_multi_thread", vsag::IndexFeature::SUPPORT_SEARCH_ONE_WITH_MULTI_THREAD},
+    {"batch_search_with_multi_thread", vsag::IndexFeature::SUPPORT_BATCH_SEARCH_WITH_MULTI_THREAD},
+
+    {"add_concurrent", vsag::IndexFeature::SUPPORT_ADD_CONCURRENT},
+    {"update_id_concurrent", vsag::IndexFeature::SUPPORT_UPDATE_ID_CONCURRENT},
+    {"update_vector_concurrent", vsag::IndexFeature::SUPPORT_UPDATE_VECTOR_CONCURRENT},
+    {"update_extra_info_concurrent", vsag::IndexFeature::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT},
+    {"search_concurrent", vsag::IndexFeature::SUPPORT_SEARCH_CONCURRENT},
+    {"delete_concurrent", vsag::IndexFeature::SUPPORT_DELETE_CONCURRENT},
+    {"add_search_concurrent", vsag::IndexFeature::SUPPORT_ADD_SEARCH_CONCURRENT},
+    {"add_delete_concurrent", vsag::IndexFeature::SUPPORT_ADD_DELETE_CONCURRENT},
+    {"search_delete_concurrent", vsag::IndexFeature::SUPPORT_SEARCH_DELETE_CONCURRENT},
+    {"add_search_delete_concurrent", vsag::IndexFeature::SUPPORT_ADD_SEARCH_DELETE_CONCURRENT},
+
+    {"estimate_memory", vsag::IndexFeature::SUPPORT_ESTIMATE_MEMORY},
+    {"get_memory_usage", vsag::IndexFeature::SUPPORT_GET_MEMORY_USAGE},
+
+    {"check_id_exist", vsag::IndexFeature::SUPPORT_CHECK_ID_EXIST},
+
+    {"merge_index", vsag::IndexFeature::SUPPORT_MERGE_INDEX},
+
+    {"get_extra_info_by_id", vsag::IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID},
+
+    {"get_raw_vector_by_ids", vsag::IndexFeature::SUPPORT_GET_RAW_VECTOR_BY_IDS},
+    {"get_data_by_ids", vsag::IndexFeature::SUPPORT_GET_DATA_BY_IDS},
+
+    {"export_ids", vsag::IndexFeature::SUPPORT_EXPORT_IDS},
+
+    {"knn_search_with_ex_filter", vsag::IndexFeature::SUPPORT_KNN_SEARCH_WITH_EX_FILTER},
+
+    {"clone", vsag::IndexFeature::SUPPORT_CLONE},
+
+    {"export_model", vsag::IndexFeature::SUPPORT_EXPORT_MODEL},
+
+    {"tune", vsag::IndexFeature::SUPPORT_TUNE},
+
+    {"batch_calc_distance_by_id", vsag::IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID},
+
+    {"continue_search_session", vsag::IndexFeature::SUPPORT_CONTINUE_SEARCH_SESSION},
+    {"get_stats", vsag::IndexFeature::SUPPORT_GET_STATS},
+    {"analyze_index_by_search", vsag::IndexFeature::SUPPORT_ANALYZE_INDEX_BY_SEARCH},
+};
+
+static_assert(sizeof(FEATURE_NAMES) / sizeof(FEATURE_NAMES[0]) ==
+                  static_cast<uint64_t>(vsag::IndexFeature::INDEX_FEATURE_COUNT) - 1,
+              "every vsag::IndexFeature value needs a name in the C API feature table");
+
+const FeatureNameEntry*
+find_feature(const char* name) {
+    for (const auto& entry : FEATURE_NAMES) {
+        if (std::strcmp(entry.name, name) == 0) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+// The analysis entry points of vsag::Index report failures as exceptions instead of error values.
+// A VsagException carries the real error type, including UNSUPPORTED_INDEX_OPERATION raised by the
+// feature gate of IndexImpl; every other exception is an internal failure.
+template <typename Fn>
+tl::expected<std::string, vsag_error_t*>
+call_analysis(Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (const vsag::VsagException& e) {
+        return tl::unexpected(make_error(e.error_));
+    } catch (const std::bad_alloc&) {
+        return tl::unexpected(out_of_memory_error());
+    } catch (const std::exception& e) {
+        return tl::unexpected(make_error(VSAG_INTERNAL_ERROR, e.what()));
+    } catch (...) {
+        return tl::unexpected(make_error(VSAG_UNKNOWN_ERROR, "unknown error"));
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -472,6 +601,11 @@ vsag_error_destroy(vsag_error_t* error) {
     if (error != out_of_memory_error()) {
         delete error;
     }
+}
+
+void
+vsag_string_destroy(char* str) {
+    std::free(str);
 }
 
 vsag_error_t*
@@ -1146,6 +1280,118 @@ vsag_index_get_min_max_id(const vsag_index_t* index, int64_t* out_min_id, int64_
         }
         *out_min_id = range.value().first;
         *out_max_id = range.value().second;
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_get_stats(const vsag_index_t* index, char** out_json) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_json != nullptr, "out_json is NULL");
+        *out_json = nullptr;
+        VSAG_REQUIRE(index != nullptr, "index is NULL");
+        auto stats = call_analysis([&]() { return index->index->GetStats(); });
+        if (not stats.has_value()) {
+            return stats.error();
+        }
+        *out_json = copy_string(stats.value());
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_analyze_by_search(vsag_index_t* index,
+                             const vsag_dataset_t* query,
+                             int64_t k,
+                             const char* parameters,
+                             const vsag_filter_t* filter,
+                             char** out_json) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_json != nullptr, "out_json is NULL");
+        *out_json = nullptr;
+        VSAG_REQUIRE(index != nullptr, "index is NULL");
+        VSAG_REQUIRE(parameters != nullptr, "parameters is NULL");
+        VSAG_REQUIRE(k >= 0, "analyze_by_search requires k >= 0");
+        // k == 0 selects static analysis: the index reports the statistics it can compute without
+        // a query, which is how the analyze tool reads the base-dependent SINDI metrics from an
+        // analyze.base_path file. A search analysis needs both a query and at least one neighbor
+        // per query, so the two cases exclude each other.
+        const bool static_analysis = k == 0;
+        if (static_analysis) {
+            VSAG_REQUIRE(query == nullptr, "analyze_by_search requires no query when k is 0");
+        } else {
+            VSAG_REQUIRE(query != nullptr, "analyze_by_search requires a query when k is not 0");
+        }
+        // The view owns the sparse rows that the request points at, so it outlives the call even
+        // when the static path leaves the query unset.
+        DatasetView view;
+        if (not static_analysis) {
+            view = make_view(query, false);
+        }
+        vsag::SearchRequest request;
+        request.query_ = view.dataset;
+        request.mode_ = vsag::SearchMode::KNN_SEARCH;
+        request.topk_ = k;
+        request.params_str_ = parameters;
+        if (filter != nullptr) {
+            request.enable_filter_ = true;
+            request.filter_ = filter->filter;
+        }
+        auto analysis =
+            call_analysis([&]() { return index->index->AnalyzeIndexBySearch(request); });
+        if (not analysis.has_value()) {
+            return analysis.error();
+        }
+        *out_json = copy_string(analysis.value());
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_check_feature(const vsag_index_t* index,
+                         const char* feature_name,
+                         int32_t* out_supported) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_supported != nullptr, "out_supported is NULL");
+        *out_supported = 0;
+        VSAG_REQUIRE(index != nullptr, "index is NULL");
+        VSAG_REQUIRE(feature_name != nullptr, "feature_name is NULL");
+        const auto* entry = find_feature(feature_name);
+        if (entry == nullptr) {
+            return invalid_argument(std::string("unknown feature name: ") + feature_name);
+        }
+        *out_supported = index->index->CheckFeature(entry->feature) ? 1 : 0;
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_inspect_index_file(const char* file_path, char** out_json) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_json != nullptr, "out_json is NULL");
+        *out_json = nullptr;
+        VSAG_REQUIRE(file_path != nullptr, "file_path is NULL");
+        auto inspected = vsag::IndexInspector::InspectFile(file_path);
+        if (not inspected.has_value()) {
+            return make_error(inspected.error());
+        }
+        *out_json = copy_string(inspected.value().ToJson());
+        return nullptr;
+    });
+}
+
+vsag_error_t*
+vsag_index_load_file(const char* file_path, const char* build_parameter, vsag_index_t** out_index) {
+    return guarded([&]() -> vsag_error_t* {
+        VSAG_REQUIRE(out_index != nullptr, "out_index is NULL");
+        *out_index = nullptr;
+        VSAG_REQUIRE(file_path != nullptr, "file_path is NULL");
+        auto loaded = vsag::IndexInspector::LoadFile(
+            file_path, build_parameter == nullptr ? std::string() : std::string(build_parameter));
+        if (not loaded.has_value()) {
+            return make_error(loaded.error());
+        }
+        *out_index = new vsag_index{loaded.value()};
         return nullptr;
     });
 }

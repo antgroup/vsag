@@ -22,7 +22,7 @@ import cffi
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 _HEADER_NAME = "vsag_c_api.h"
-EXPECTED_C_API_VERSION = 1
+EXPECTED_C_API_VERSION = 2
 
 
 def _find_header():

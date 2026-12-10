@@ -7,6 +7,85 @@ performance **without** rebuilding the index. This capability is exposed in two 
 - the C++ API `Index::AnalyzeIndexBySearch` (declared in `include/vsag/index.h`);
 - the command-line diagnostic tool `analyze_index`, located under `tools/analyze_index/`.
 
+## Command line (pip)
+
+The `pyvsag` wheel installs the `pyvsag-analyze-index` command. It loads a serialized index file,
+collects the static analysis (`Index.get_stats()`), optionally analyzes a query dataset
+(`Index.analyze()`), applies the diagnosis rules of `pyvsag.analyze`, and renders a
+self-contained report. It is the quickest way to turn an index file into a reviewable diagnosis,
+and it can also be started as `python -m pyvsag.analyze`.
+
+```bash
+pip install pyvsag
+
+# Static analysis: structure and health of a built index, JSON on stdout.
+pyvsag-analyze-index -i index.bin > report.json
+
+# Query analysis: recall, distance quality and latency.
+pyvsag-analyze-index -i index.bin \
+    --query_path queries.fvecs \
+    --search_parameter '{"hgraph": {"ef_search": 128}}' \
+    --topk 50 --format text
+
+# Static analysis of a SINDI index with its sparse base.
+pyvsag-analyze-index -i sindi.bin --base_path base.bin > report.json
+
+# Reuse or generate ground truth and keep the report in a file.
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --topk 10 --save_groundtruth_path gt.bin > /dev/null
+```
+
+### Options
+
+Every underscore spelling also accepts the dash spelling (`--index_path` and `--index-path` are
+the same option).
+
+| Option | Alias | Description |
+| --- | --- | --- |
+| `--index_path` | `--index-path`, `-i` | **Required.** Path of the serialized VSAG index file. |
+| `--build_parameter` | `--build-parameter`, `-bp` | Build parameter JSON. Only needed for files whose footer does not record enough metadata to reopen them. |
+| `--query_path` | `--query-path`, `-qp` | Query dataset path. Without it only the static analysis runs. |
+| `--query_data_type` | `--query-data-type` | `auto` (default), `dense`, `sparse`, `npy`, `fvecs`, `bvecs` or `ivecs`. `auto` detects the layout; `dense` is the VSAG `(uint32 rows, uint32 dim, values...)` layout and `sparse` is CSR. |
+| `--base_path` | `--base-path` | Base dataset: used to compute exact ground truth for the query analysis, or as the base of the static analysis when no query is given (SINDI only). |
+| `--groundtruth_path` | `--groundtruth-path` | Existing ground truth file (`uint32 rows, uint32 k, int32 ids, float32 distances`). |
+| `--save_groundtruth_path` | `--save-groundtruth-path` | Writes the ground truth the analyzer generated to this path. |
+| `--search_parameter` | `--search-parameter`, `-sp` | Search parameter JSON, for example `{"hgraph": {"ef_search": 128}}`. Omitted means the binding's default for the index type; it is also passed to the SINDI static analysis run with `--base_path`. |
+| `--topk` | `--top-k`, `-k` | Neighbors kept per query (default `100`, the same as the C++ tool). |
+| `--max_queries` | `--max-queries` | Analyzes only the first N queries. |
+| `--format` | | `text`, `json`, `markdown` or `html` (default `json`). |
+| `--output` | `-o` | Writes the rendered report to this file instead of stdout. |
+| `--quiet` | `-q` | Turns the native VSAG logger off. |
+
+`--groundtruth_path`, `--save_groundtruth_path` and `--max_queries` require `--query_path`.
+`--base_path` also works without it: for a SINDI index the static analysis then computes the
+base-dependent metrics, and for every other index the option is ignored with a warning on
+stderr. `--search_parameter` needs `--query_path` or `--base_path`.
+
+Dense query datasets are decoded as float32 and converted to the index's native representation,
+so `-qp` works for `float16` and `bfloat16` indexes as well.
+
+### Output
+
+The report formats are `text`, `json`, `markdown` and `html`; `json` is the default and is what
+tooling should consume. The JSON report contains the `index` information block, the normalized
+`analysis_meta` summary, the `reference` block, the rule `findings`, the raw `stats` and — for
+query analysis — the raw `analysis` block with fields such as `recall_query` and
+`time_cost_query`.
+
+The rendered report is the **only** content written to stdout. Native VSAG log output, including
+the start-up banner, goes to stderr, so `pyvsag-analyze-index -i index.bin | jq .` is safe;
+`--output` writes the report to a file and leaves stdout empty. Failures while loading, reading or
+analyzing print `pyvsag-analyze-index: <message>` on stderr and exit with status 1, without a
+traceback; invalid arguments exit with status 2.
+
+### Truncating queries
+
+`--max_queries N` analyzes the first `N` queries only. A `--groundtruth_path` file is sliced to
+the same `N` rows automatically, so recall stays meaningful when the query dataset is larger than
+the sample you want to evaluate.
+
 ## The `AnalyzeIndexBySearch` API
 
 ```cpp
@@ -17,8 +96,14 @@ AnalyzeIndexBySearch(const SearchRequest& request);
 
 - **Input**: a `SearchRequest` (query dataset + `topk` + search parameter JSON).
 - **Output**: a JSON-formatted string containing dynamic, query-driven metrics.
-- **Supported indexes**: all factory-registered indexes: `HGraph`, `IVF`, `Pyramid`, `SINDI`,
-  `SINDI_V2`, `SIMQ`, `BruteForce`, `WARP`, and `LazyHGraph`.
+- **Supported indexes**: every factory-registered index (for example `HGraph`, `Pyramid`, `SINDI`,
+  `SIMQ`, `IVF`, `BruteForce`, `WARP`, `SINDI_V2`, `LazyHGraph`). All of them set
+  `IndexFeature::SUPPORT_GET_STATS` and `IndexFeature::SUPPORT_ANALYZE_INDEX_BY_SEARCH`.
+  `HGraph`, `Pyramid`, `SINDI`, and `SIMQ` provide a dedicated analyzer with index-specific
+  metrics and `IVF` implements its own query analysis (quantization metrics); the remaining
+  indexes fall back to the generic analyzer, which reports counts, `GetStats()` structure fields,
+  search latency, and `_analysis.skipped` entries for metrics and `analyze` options it cannot
+  compute.
 
 It is complementary to `Index::GetStats()`, which reports static structural properties of the
 index without needing query data. For graph-based indexes, additional graph-health details such
@@ -33,9 +118,10 @@ Every successful static or dynamic analysis returns a JSON object with an `_anal
 {
   "_analysis": {
     "schema_version": 1,
-    "index_type": "brute_force",
+    "index_type": "hgraph",
     "analysis_type": "search",
     "status": "partial",
+    "reference": "exact",
     "sample_count": 10,
     "topk": 10,
     "consistency": "weak_snapshot",
@@ -50,14 +136,34 @@ when all applicable metrics were computed, `partial` when individual metrics are
 example, search analysis on an empty index). Invalid arguments and execution failures still throw.
 Specialized analyzers may report an unavailable root-level metric as an object containing a
 string `skipped_reason`; the common metadata layer mirrors that reason into
-`_analysis.skipped.<metric>`. Baseline analyzers write the same public representation directly to
-`_analysis.skipped`. Consumers should rely on `_analysis.skipped`, while `skipped_reason` remains
-an index-specific compatibility detail.
+`_analysis.skipped.<metric>`. Indexes write skipping reasons for unsupported metrics and for
+unsupported `analyze` options directly to `_analysis.skipped`. Consumers should rely on
+`_analysis.skipped`, while `skipped_reason` remains an index-specific compatibility detail.
 
-`BruteForce` and `WARP` provide exact-search baseline counts and latency. `SINDI_V2` and `SIMQ`
-provide baseline counts and query latency while index-specific quality metrics are reported as
-skipped. `LazyHGraph` delegates to its active BruteForce or HGraph backend and adds its current
-`phase` and `transition_threshold`; its reported `index_type` remains `lazy_hgraph`.
+`_analysis.reference` states how the recall reference was obtained (see below). `HGraph` and
+`SINDI` compute recall against supplied, generated or indexed vectors, `Pyramid` computes
+path-scoped ground truth from its decodable codes, and `SIMQ` reports static cluster statistics
+without computing recall. The generic analyzer does not compute recall either, so it reports
+latency with `reference` set to `none`.
+
+### Recall reference (`_analysis.reference`)
+
+Every payload that carries `_analysis` also carries `_analysis.reference`, which states how the
+recall reference was obtained:
+
+| Value | Meaning |
+| --- | --- |
+| `exact` | Recall is measured against true nearest neighbors: supplied ground truth, supplied original base vectors, or lossless vectors stored in the index (raw fp32 / precise codes) |
+| `approximate` | Recall is measured against neighbors produced from lossy (quantized) codes stored in the index, so the reported recall can be optimistic |
+| `none` | No recall was computed, so there is no reference |
+
+| Index | `reference` |
+| --- | --- |
+| `HGraph` | `exact` with `analyze.groundtruth_path`, with `analyze.base_path`, or when the index retains raw fp32 codes; `approximate` when ground truth is derived from quantized codes; `none` for an empty index |
+| `Pyramid` | `exact` when the decodable codes are raw fp32, `approximate` otherwise; `none` when recall analysis is unavailable because sampling or search parameters are missing |
+| `SINDI` | `exact` with supplied or generated sparse ground truth; `none` when no sparse ground truth can be produced |
+| `SIMQ` | `none`, because SIMQ never computes recall |
+| `IVF` and other indexes | `none`, because their analysis does not compute recall |
 
 Analysis is synchronous and intended for offline diagnostics. It can scan substantial parts of an
 index and specialized analyzers may compute exact ground truth. Analysis never changes search or
@@ -145,7 +251,7 @@ SINDI `base_path` through the analyze parameters or the command-line option desc
 
 | Metric | Meaning |
 | --- | --- |
-| `recall_query` | Recall on the supplied query set against true nearest neighbors |
+| `recall_query` | Recall on the supplied query set against the recall reference described by `_analysis.reference` (filtered when the request carries a filter) |
 | `avg_distance_query` | Average distance between query vectors and retrieved neighbors |
 | `time_cost_query` | Average per-query latency in milliseconds |
 | `quantization_bias_ratio_query` | Quantization bias observed during query search |
@@ -193,10 +299,43 @@ Quantization-related fields differ by index type — they are not unified across
 | --- | --- | --- |
 | `HGraph` | `quantization_bias_ratio_query` | Quantization bias observed during search |
 | `HGraph` | `quantization_inversion_count_rate_query` | Quantization-induced ordering errors during search |
-| `IVF` | `quantization_bias_ratio` | Quantization bias observed during search (only when `use_reorder_` is enabled) |
-| `IVF` | `quantization_inversion_count_rate` | Quantization-induced ordering errors during search (only when `use_reorder_` is enabled) |
 | `Pyramid` | `quantization_error_query` | Quantization distance error during search (only when reorder is enabled) |
 | `Pyramid` | `quantization_inversion_ratio_query` | Quantization-induced ordering inversions during search (only when reorder is enabled) |
+
+### The `analyze` parameters
+
+`AnalyzeIndexBySearch` reads an optional `analyze` object from the request parameter string:
+
+```json
+{
+  "hgraph": { "ef_search": 128 },
+  "analyze": {
+    "base_path": "/data/base.f32",
+    "groundtruth_path": "/data/base.gt",
+    "save_groundtruth_path": "/data/out.gt"
+  }
+}
+```
+
+| Option | File layout | Effect |
+| --- | --- | --- |
+| `base_path` | dense: `uint32 rows, uint32 dim, float32 rows*dim`; sparse: CSR `int64 rows, int64 cols, int64 nnz, int64 indptr[rows+1], int32 indices[nnz], float32 values[nnz]` | Original base vectors used to compute an exact recall reference. `rows` must equal the index element count and `dim` the index dimension. |
+| `groundtruth_path` | `uint32 rows, uint32 dim, int32 ids[rows*dim], float32 distances[rows*dim]` (the `.dev.gt` layout) | Reuses a precomputed ground truth instead of computing one. `rows` must equal the number of query vectors. |
+| `save_groundtruth_path` | same as `groundtruth_path` | Persists the ground truth the analyzer generated. A supplied ground truth is never rewritten. |
+
+`HGraph` (dense files) and `SINDI` (CSR files) honour all three options. `Pyramid`, `SIMQ`, and
+`IVF` cannot consume input files: they record `_analysis.skipped.<option>` with a reason of the
+form `<index> analysis does not use <option>`. The generic analyzer used by the remaining index
+types records `"generic analyzer does not use analyze input files"` for every requested option.
+Skipped options turn the analysis `status` into `partial`, or leave it `not_applicable` when no
+metric can be computed at all. Unreadable or malformed input files make the analysis throw.
+The loaders accept trailing bytes after a complete payload but reject files that are shorter than
+their header claims, before allocating the declared size. A non-string value for one of these
+options is rejected with `INVALID_ARGUMENT` instead of being ignored.
+
+`HGraph` query analysis also honours `SearchRequest::filter_` (with `enable_filter_ = true`): both
+the searches and the auto-generated ground truth are restricted to ids accepted by the filter, so
+recall is measured against the filtered reference.
 
 For static structure and health information, including degree distributions, entry-point
 analysis, and Pyramid subindex quality, use the `GetStats()` JSON.
@@ -226,7 +365,7 @@ cmake --build build-release -j
 | Argument | Alias | Required | Description |
 | --- | --- | --- | --- |
 | `--index_path` | `-i` | **Yes** | Path to the serialized VSAG index file. |
-| `--build_parameter` | `-bp` | No | Build parameters (JSON) used when reloading the index. Defaults to the parameters embedded in the index file. |
+| `--build_parameter` | `-bp` | No | Build parameters (JSON) that override what is embedded in the index file. Only needed for files whose footer does not record enough to reopen them. |
 | `--query_path` | `-qp` | No | Binary query vector dataset path. This is not Pyramid hierarchy-path metadata. If omitted, only static analysis is performed. |
 | `--query_data_type` | | No | Query dataset type: `auto`, `dense`, or `sparse`. `auto` uses sparse loading for SINDI. |
 | `--base_path` | | No | Optional sparse CSR base dataset for SINDI analysis and ground-truth generation. |
@@ -266,17 +405,149 @@ Reports the index name, dimension, data type, metric, build parameters, and `Get
 
 ```bash
 ./build-release/tools/analyze_index/analyze_index \
-    --index_path /path/to/my_index.ivf \
+    --index_path /path/to/my_index.hgraph \
     --query_path /path/to/queries.bin \
-    --search_parameter '{"ivf":{"scan_buckets_count":16}}' \
+    --search_parameter '{"hgraph":{"ef_search":128}}' \
     --topk 50
 ```
 
 In addition to the static section, prints a `Search Analyze: { ... }` JSON block produced by
 `AnalyzeIndexBySearch`.
 
-When a serialized index only embeds `index_param`, `analyze_index` can still reload it without
-`--build_parameter`; missing metadata fields are filled with analyzer defaults where possible.
+Index files written by this release record the full metadata needed to reopen them — the
+dimension, the metric, the data type, the extra-info size and the index parameters — so
+`analyze_index` reopens HGraph, IVF, Pyramid, SINDI, SINDI_V2 and BruteForce/WARP files **without**
+`--build_parameter`. The tool rebuilds the index through the same parameter form the file stores
+(the internal index parameters), which is what makes the override unnecessary.
+
+Files written by older releases whose footers only embed `index_param` and record neither the
+dimension, the metric nor the data type are still reported as having incomplete metadata and are
+refused without `--build_parameter`, because guessing the dimension or the metric can silently load
+the wrong data. Pass the build parameters that created such an index in that case; the tool then
+loads it through `--build_parameter` exactly as before.
+
+While loading, the tool also logs the VSAG version that wrote the file (`index vsag version`), read
+from the footer's `_version` record; files written by older releases do not carry it and log
+`unknown`.
+
+## Diagnosis Report (`pyvsag.analyze`)
+
+The analyzers above return raw JSON. `pyvsag.analyze` turns that JSON into a self-contained,
+reviewable diagnosis report: a normalised `_analysis` summary, the raw inputs, and the findings
+produced by a fixed registry of health rules. The registry is versioned by
+`RULES_VERSION` (importable from `pyvsag.analyze`) — currently `RULES_VERSION = 1` — which is
+bumped whenever a rule is added, removed, re-scoped to other index types or given a different
+default threshold.
+
+### Building and rendering a report
+
+```python
+from pyvsag.analyze import build_report, render_report
+
+stats = open("stats.json").read()             # Index::GetStats() JSON (string or dict)
+analysis = open("analysis.json").read()       # optional: Index::AnalyzeIndexBySearch() JSON
+report = build_report(
+    stats=stats,
+    analysis=analysis,                        # optional
+    index={"index_name": "hgraph", "dim": 128},  # optional descriptive metadata
+    missed_recall=None,                       # optional missed-recall block
+    thresholds=None,                          # optional rule thresholds, see below
+)
+
+print(render_report(report, "text"))          # text | markdown | html | json
+```
+
+- `stats` and `analysis` are the dictionaries (or JSON strings) returned by `Index::GetStats()` and
+  `Index::AnalyzeIndexBySearch`. The `_analysis` block embedded in the stats dictionary is used
+  first and the analysis block overlays it, so `build_report(stats=stats)` on its own still selects
+  the index-specific rules.
+- `index` adds summary rows (index name, dimension, data type, metric, element count, VSAG version)
+  and is the last-resort source of the index type when no `_analysis.index_type` exists.
+- `missed_recall` is an optional block describing missed neighbours; its `reference.type` drives
+  the `approximate-reference` rule.
+- `render_report(report, fmt)` accepts four format names:
+
+| Format | Description |
+| --- | --- |
+| `text` | Plain ASCII report for terminals and logs; lines are wrapped to at most 96 columns. |
+| `markdown` | Markdown tables, suitable for pull-request comments and wiki pages. |
+| `html` | Single self-contained HTML document with inline CSS and no external assets. |
+| `json` | The `Report.to_dict()` structure, JSON encoded. |
+
+Rendering is deterministic — it never reads the clock, never uses random ordering and never emits
+absolute paths — so two reports of the same input render byte-identically. Besides
+`render_report`, the module exposes `Report.to_dict()` / `Report.from_dict()` (a JSON round-trip),
+`report.findings`, `report.sorted_findings()` (severity first, then code) and
+`report.summary_counts()`.
+
+### Rules
+
+Every check lives in the rule registry (`pyvsag.analyze.rules.RULES`). Rules are defensive: a
+missing, non-numeric or non-finite metric simply means the rule does not fire.
+
+| Code | Applies to | What it checks | Stat keys read | Default threshold(s) | Severity | Recommendation summary |
+| --- | --- | --- | --- | --- | --- | --- |
+| `empty-index` | all | The index holds no measurable element, so no metric can be evaluated | `total_count` (the presence of any known metric key as a fallback signal) | — | info | Build the index before diagnosing it. |
+| `hgraph-components` | `hgraph` | The proximity graph is split into several components, or the largest component does not cover the reachable slots | `connect_components`, `maximal_component_size`, `total_count`, `deleted_count`, `duplicate_ratio` | `min_max_component_ratio` = 0.99 | warning | Rebuild the index, or raise `max_degree` so the graph stays connected. |
+| `isolated-nodes` | `hgraph` | Too many nodes have out-degree 0 | `out_degree_distribution`, `total_count` | `isolated_degree_ratio_warning` = 0.05 | warning | Rebuild; check the graph degree and the insertion order. |
+| `low-average-degree` | `hgraph` | The average node degree is too low | `average_degree` | `average_degree_warning` = 4.0 | warning | Raise `max_degree` (or `base_degree`) and rebuild. |
+| `low-recall-base` | all | Recall measured on the base data is low (once per hierarchy for a multi-hierarchy Pyramid) | `recall_base` | `low_recall_warning` = 0.90, `low_recall_critical` = 0.70 | critical below 0.70, warning up to 0.90 | Raise `ef_search` or the graph degree, and check the quantization parameters. |
+| `low-recall-query` | all | Recall measured on the query sample is low | `recall_query` (stats or analysis) | `low_recall_warning` = 0.90 | warning | Raise `ef_search`, or analyze more queries. |
+| `quantization-bias` | all | Quantized distances drift away from the exact distances | `quantization_bias_ratio` / `quantization_error`, `quantization_bias_ratio_query` / `quantization_error_query` | `quantization_bias_warning` = 0.10 | warning | Enable reorder, or use a finer quantizer such as `sq8`/`fp32`. |
+| `quantization-inversion` | all | Quantization inverts the ranking of neighbour pairs | `quantization_inversion_count_rate` / `quantization_inversion_ratio`, and their `_query` variants | `quantization_inversion_warning` = 0.05 | warning | Enable reorder, or use a finer quantizer. |
+| `deleted-ratio` | all | Too many deleted slots remain in the index | `deleted_count`, `total_count` | `deleted_ratio_warning` = 0.20 | warning | Rebuild the index or run a compaction. |
+| `duplicate-ratio` | `hgraph`, `pyramid` | Many duplicate vectors (once per hierarchy for a multi-hierarchy Pyramid) | `duplicate_ratio` | `duplicate_ratio_info` = 0.10 | info | Deduplicate the base data if the duplicates are not intentional. |
+| `pyramid-low-recall-nodes` | `pyramid` | Pyramid sub-index nodes contribute little recall | `low_recall_nodes` (map from node path to `recall`/`size`, or a list of ids) | `pyramid_low_recall_nodes_warning` = 1 (fires from one node on) | warning | Inspect the reported paths, raise `no_build_levels` or the build sample size, then rebuild. |
+| `sindi-doc-prune` | `sindi`, `sindi_v2` | Document pruning or quantization loses recall | `doc_prune_recall`, `quantization_recall` | `low_recall_warning` = 0.90 | warning | Raise `doc_prune_ratio` or use a finer quantization, then rebuild. |
+| `skipped-analysis:<key>` | all | One finding per entry of `_analysis.skipped` | `_analysis.skipped` | — | info | Re-run the analysis with the inputs that `<key>` requires. |
+| `approximate-reference` | all | Recall was measured against approximate instead of exact reference results | `missed_recall.reference.type` | — | info | Provide brute-force ground truth. |
+
+Notes:
+
+- `low-recall-base` is declared `critical`; it is reported as `warning` inside the band
+  `low_recall_critical <= recall_base < low_recall_warning`.
+- `all` means every index type that reports the key; rules whose keys are not emitted by an index
+  stay silent for it.
+- For a Pyramid index with several hierarchies, `low-recall-base`, `duplicate-ratio` and
+  `pyramid-low-recall-nodes` are evaluated once per hierarchy, the finding code is suffixed with
+  the hierarchy name (`low-recall-base:text`) and the name also appears in the evidence. A
+  single-hierarchy Pyramid keeps the unsuffixed codes.
+- Steps that an analyzer puts into `_analysis.skipped` are surfaced as *not evaluated*: they are
+  listed in the **Not evaluated** section of the text, Markdown and HTML renderers (all renderer
+  headings are English), and each one also produces an `info` finding
+  `skipped-analysis:<key>`. The report never guesses a metric the analyzer explicitly skipped.
+
+### Thresholds
+
+`build_report(thresholds=...)` accepts either a mapping of threshold names to values or an already
+built `Thresholds` instance; a mapping may override only some names.
+
+| Threshold | Default | Consumed by |
+| --- | --- | --- |
+| `low_recall_warning` | 0.90 | `low-recall-base`, `low-recall-query`, `sindi-doc-prune` |
+| `low_recall_critical` | 0.70 | `low-recall-base` (severity switch) |
+| `quantization_bias_warning` | 0.10 | `quantization-bias` |
+| `quantization_inversion_warning` | 0.05 | `quantization-inversion` |
+| `deleted_ratio_warning` | 0.20 | `deleted-ratio` |
+| `duplicate_ratio_info` | 0.10 | `duplicate-ratio` |
+| `average_degree_warning` | 4.0 | `low-average-degree` |
+| `isolated_degree_ratio_warning` | 0.05 | `isolated-nodes` |
+| `min_max_component_ratio` | 0.99 | `hgraph-components` |
+| `pyramid_low_recall_nodes_warning` | 1 | `pyramid-low-recall-nodes` |
+
+```python
+from pyvsag.analyze import Thresholds, build_report, render_report
+
+report = build_report(stats=stats, thresholds={"low_recall_warning": 0.95})
+# equivalent, with every other threshold left at its default:
+report = build_report(stats=stats, thresholds=Thresholds(low_recall_warning=0.95))
+
+print(render_report(report, "json"))
+```
+
+An unknown threshold name raises `ValueError` listing the valid names, and a non-numeric or
+non-finite value raises `TypeError` / `ValueError`, so a typo cannot silently fall back to a
+default.
 
 ## Typical Use Cases
 
@@ -296,4 +567,5 @@ When a serialized index only embeds `index_param`, `analyze_index` can still rel
 - API: `Index::AnalyzeIndexBySearch` in `include/vsag/index.h`
 - Implementations: `src/analyzer/{analyzer,hgraph_analyzer,pyramid_analyzer}.h`
 - Tool source: `tools/analyze_index/`
+- Python report helpers: `python/pyvsag/analyze/` (`report.py`, `rules.py`, `render.py`)
 - Local tool entry point: `tools/analyze_index/README.md`

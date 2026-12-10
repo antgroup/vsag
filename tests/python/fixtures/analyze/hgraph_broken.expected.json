@@ -1,0 +1,186 @@
+{
+  "report_version": 1,
+  "index": {
+    "index_name": "hgraph",
+    "dim": 128,
+    "data_type": "float32",
+    "metric_type": "l2",
+    "num_elements": 1000,
+    "vsag_version": "0.15.0"
+  },
+  "analysis_meta": {
+    "schema_version": 1,
+    "index_type": "hgraph",
+    "analysis_type": "search",
+    "status": "complete",
+    "consistency": "weak_snapshot",
+    "sample_count": 100,
+    "topk": 10,
+    "skipped": {}
+  },
+  "reference": {
+    "type": "exact",
+    "source": "groundtruth",
+    "note": ""
+  },
+  "findings": [
+    {
+      "code": "hgraph-components",
+      "severity": "warning",
+      "title": "Proximity graph is fragmented",
+      "detail": "the proximity graph is fragmented (connect_components=3); a healthy graph is a single connected component covering at least 99% of the index.",
+      "recommendation": "Rebuild the index, or raise the graph degree (max_degree) so that the graph stays connected.",
+      "evidence": {
+        "connect_components": 3.0,
+        "maximal_component_size": 500.0,
+        "total_count": 1000.0,
+        "denominator": 500.0
+      }
+    },
+    {
+      "code": "low-average-degree",
+      "severity": "warning",
+      "title": "Average node degree is low",
+      "detail": "average_degree=1.5 is below 4.00; a sparse graph limits recall and hurts connectivity.",
+      "recommendation": "Raise max_degree (or base_degree in the build parameters) and rebuild the index.",
+      "evidence": {
+        "average_degree": 1.5,
+        "threshold": 4.0
+      }
+    },
+    {
+      "code": "low-recall-base",
+      "severity": "critical",
+      "title": "Recall on the base data is low",
+      "detail": "recall_base=0.55 is below the 0.90 threshold (critical threshold 0.70).",
+      "recommendation": "Raise ef_search or the graph degree, and check the quantization parameters of the index.",
+      "evidence": {
+        "recall_base": 0.55,
+        "warning_threshold": 0.9,
+        "critical_threshold": 0.7
+      }
+    },
+    {
+      "code": "low-recall-query",
+      "severity": "warning",
+      "title": "Recall on the query sample is low",
+      "detail": "recall_query=0.55 is below the 0.90 threshold.",
+      "recommendation": "Raise ef_search, or increase the number of analyzed queries to confirm the result.",
+      "evidence": {
+        "recall_query": 0.55,
+        "threshold": 0.9
+      }
+    },
+    {
+      "code": "quantization-bias",
+      "severity": "warning",
+      "title": "Quantization bias is high",
+      "detail": "quantization_bias_ratio=0.3, quantization_bias_ratio_query=0.31; the threshold is 0.10.",
+      "recommendation": "Enable reorder (reorder=true) or switch to a finer quantizer such as sq8/fp32 to reduce the quantization bias.",
+      "evidence": {
+        "measurements": {
+          "quantization_bias_ratio": 0.3,
+          "quantization_bias_ratio_query": 0.31
+        },
+        "threshold": 0.1
+      }
+    },
+    {
+      "code": "deleted-ratio",
+      "severity": "warning",
+      "title": "Many deleted elements remain in the index",
+      "detail": "deleted_count=400 is 40.0% of total_count=1000, above the 20% threshold.",
+      "recommendation": "Rebuild the index or run a compaction so that deleted elements no longer degrade the search.",
+      "evidence": {
+        "deleted_count": 400.0,
+        "total_count": 1000.0,
+        "deleted_ratio": 0.4
+      }
+    },
+    {
+      "code": "duplicate-ratio",
+      "severity": "info",
+      "title": "Many duplicate vectors in the index",
+      "detail": "duplicate_ratio=0.2 is above the 0.10 informational threshold.",
+      "recommendation": "Deduplicate the base data if the duplicates are not intentional; they waste memory and build time.",
+      "evidence": {
+        "duplicate_ratio": 0.2,
+        "threshold": 0.1
+      }
+    }
+  ],
+  "stats": {
+    "total_count": 1000,
+    "deleted_count": 400,
+    "connect_components": 3,
+    "maximal_component_size": 500,
+    "in_degree_distribution": [
+      20,
+      400,
+      500,
+      80
+    ],
+    "out_degree_distribution": [
+      30,
+      300,
+      400,
+      270
+    ],
+    "average_degree": 1.5,
+    "duplicate_ratio": 0.2,
+    "proximity_recall_neighbor": 0.4,
+    "quantization_bias_ratio": 0.3,
+    "quantization_inversion_count_rate": 0.01,
+    "recall_base": 0.55,
+    "time_cost_query": 1.8,
+    "avg_distance_base": 2.31,
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "hgraph",
+      "analysis_type": "stats",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "skipped": {}
+    }
+  },
+  "analysis": {
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "hgraph",
+      "analysis_type": "search",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "sample_count": 100,
+      "topk": 10,
+      "skipped": {}
+    },
+    "recall_query": 0.55,
+    "time_cost_query": 2.2,
+    "result_count": 10,
+    "avg_distance_query": 2.44,
+    "quantization_bias_ratio_query": 0.31,
+    "quantization_inversion_count_rate_query": 0.01
+  },
+  "missed_recall": {
+    "summary": {
+      "quantization": 5,
+      "graph": 12
+    },
+    "samples": [
+      {
+        "query_id": 3,
+        "missed": [
+          {
+            "id": 42,
+            "cause": "graph",
+            "distance": 1.25
+          }
+        ]
+      }
+    ],
+    "reference": {
+      "type": "exact",
+      "source": "groundtruth"
+    }
+  }
+}

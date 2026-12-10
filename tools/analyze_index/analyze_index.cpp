@@ -20,12 +20,11 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string>
+#include <vector>
 
-#include "data_type.h"
-#include "inner_string_params.h"
-#include "metric_type.h"
-#include "storage/serialization.h"
-#include "storage/stream_reader.h"
+#include "analyzer/index_inspector.h"
+#include "impl/logger/logger.h"
 
 using namespace vsag;
 
@@ -38,84 +37,6 @@ constexpr static const char* QUERY_DATA_TYPE_AUTO = "auto";
 std::streamsize
 to_stream_size(size_t bytes) {
     return static_cast<std::streamsize>(bytes);
-}
-
-bool
-is_sparse_build_param(const JsonType& params) {
-    return params.Contains("dtype") && params["dtype"].GetString() == "sparse";
-}
-
-bool
-is_sindi_inner_param(const JsonType& params) {
-    return params.Contains(SPARSE_TERM_ID_LIMIT) || params.Contains(SPARSE_DOC_PRUNE_RATIO) ||
-           params.Contains(USE_QUANTIZATION) || params.Contains(SPARSE_REMAP_TERM_IDS);
-}
-
-bool
-is_sindi_v2_inner_param(const JsonType& params) {
-    return params.Contains("term_io") || params.Contains("rerank_layout");
-}
-
-std::string
-infer_index_name_from_build_param(const JsonType& params) {
-    if (params.Contains(TYPE_KEY)) {
-        return params[TYPE_KEY].GetString();
-    }
-    if (is_sparse_build_param(params)) {
-        if (params.Contains(INDEX_PARAM) && is_sindi_v2_inner_param(params[INDEX_PARAM])) {
-            return INDEX_SINDI_V2;
-        }
-        return INDEX_SINDI;
-    }
-    if (params.Contains(INDEX_PARAM)) {
-        auto index_param = params[INDEX_PARAM];
-        if (index_param.Contains(TYPE_KEY)) {
-            return index_param[TYPE_KEY].GetString();
-        }
-        if (index_param.Contains("base_quantization_type") ||
-            index_param.Contains("index_min_size")) {
-            return INDEX_PYRAMID;
-        }
-        if (is_sindi_v2_inner_param(index_param)) {
-            return INDEX_SINDI_V2;
-        }
-        if (is_sindi_inner_param(index_param)) {
-            return INDEX_SINDI;
-        }
-    }
-    return "";
-}
-
-inline const std::string
-MetricTypeToString(MetricType type) {
-    switch (type) {
-        case MetricType::METRIC_TYPE_L2SQR:
-            return "l2";
-        case MetricType::METRIC_TYPE_IP:
-            return "ip";
-        case MetricType::METRIC_TYPE_COSINE:
-            return "cosine";
-        default:
-            return "unknown";
-    }
-}
-
-std::string
-DataTypesToString(DataTypes type) {
-    switch (type) {
-        case DataTypes::DATA_TYPE_FLOAT:
-            return "float32";
-        case DataTypes::DATA_TYPE_INT8:
-            return "int8";
-        case DataTypes::DATA_TYPE_FP16:
-            return "float16";
-        case DataTypes::DATA_TYPE_BF16:
-            return "bfloat16";
-        case DataTypes::DATA_TYPE_SPARSE:
-            return "sparse";
-        default:
-            return "unknown";
-    }
 }
 
 void
@@ -284,28 +205,39 @@ public:
     bool
     LoadIndex(const std::string& index_path) {
         index_path_ = index_path;
-        std::fstream in_stream(index_path, std::ios::binary | std::ios::in);
-        IOStreamReader reader(in_stream);
-        if (not parse_reader(reader)) {
+        const std::string override_param =
+            build_param_ == DEFAULT_BUILD_PARAM ? std::string{} : build_param_;
+        auto info_result = IndexInspector::InspectFile(index_path_, override_param);
+        if (not info_result.has_value()) {
+            logger::error("Failed to inspect index file {}, due to: {}",
+                          index_path_,
+                          info_result.error().message);
             return false;
         }
-        if (build_param_ != DEFAULT_BUILD_PARAM) {
-            std::fstream new_stream(index_path_, std::ios::binary | std::ios::in);
-            if (not new_stream.is_open()) {
-                logger::error("Failed to reopen index file: {}", index_path_);
-                return false;
+        const auto& info = info_result.value();
+        index_name_ = info.index_name;
+        data_type_ = info.data_type;
+        logger::info("index vsag version: {}",
+                     info.vsag_version.empty() ? std::string("unknown") : info.vsag_version);
+
+        // The inspector rebuilds the index from what the file records, so a footer written by
+        // this release needs no --build_parameter at all.
+        auto load_result = IndexInspector::LoadFile(index_path_, override_param);
+        if (not load_result.has_value()) {
+            logger::error("Failed to load index file {}, due to: {}",
+                          index_path_,
+                          load_result.error().message);
+            if (not info.metadata_complete) {
+                logger::error(
+                    "Index file {} does not record the dimension, the metric or the data type, so "
+                    "it cannot be reopened safely; pass --build_parameter (-bp) with the build "
+                    "parameters used to create it",
+                    index_path_);
             }
-            if (not create_index_with_param(index_name_, new_stream)) {
-                return false;
-            }
-            return true;
-        }
-        std::fstream new_stream(index_path_, std::ios::binary | std::ios::in);
-        if (not new_stream.is_open()) {
-            logger::error("Failed to reopen index file: {}", index_path_);
             return false;
         }
-        return create_index_without_param(new_stream);
+        index_ = load_result.value();
+        return true;
     }
 
     void
@@ -377,148 +309,11 @@ public:
     }
 
 private:
-    bool
-    parse_reader(StreamReader& reader) {
-        logger::info("[parse_reader] Start parsing reader");
-        auto footer = Footer::Parse(reader);
-        if (not footer) {
-            logger::error("[parse_reader] Failed to parse footer");
-            return false;
-        }
-        logger::info("[parse_reader] Footer parsed successfully");
-        auto meta_data = footer->GetMetadata();
-        logger::info("[parse_reader] Got metadata");
-        auto basic_info = meta_data->Get(BASIC_INFO);
-        logger::info("[parse_reader] Got basic_info");
-
-        if (build_param_ != DEFAULT_BUILD_PARAM) {
-            auto parsed = JsonType::Parse(build_param_);
-            index_name_ = infer_index_name_from_build_param(parsed);
-            if (is_sparse_build_param(parsed)) {
-                dim_ = parsed.Contains(DIM) ? parsed[DIM].GetInt() : 0;
-                extra_info_size_ = 0;
-                data_type_ = DataTypes::DATA_TYPE_SPARSE;
-                metric_type_ = MetricType::METRIC_TYPE_IP;
-            }
-
-            if (not index_name_.empty()) {
-                logger::info("index name (from explicit build_param): {}", index_name_);
-                return true;
-            }
-            logger::error("Failed to infer index type from explicit build_param");
-            return false;
-        }
-
-        if (not basic_info.Contains(INDEX_PARAM)) {
-            logger::error("Index parameter not found in metadata and no build_param provided");
-            return false;
-        }
-
-        logger::info("[parse_reader] INDEX_PARAM found in basic_info");
-        // parse basic info
-        std::string inner_param = basic_info[INDEX_PARAM].GetString();
-        index_param_ = JsonType::Parse(inner_param);
-        index_name_ = infer_index_name_from_build_param(index_param_);
-        if (basic_info.Contains("is_multi_vector") && basic_info["is_multi_vector"].GetBool()) {
-            index_name_ = INDEX_WARP;
-        }
-        if (index_name_.empty()) {
-            index_name_ = infer_index_name_from_build_param(basic_info);
-        }
-        if (index_name_.empty()) {
-            logger::error("Failed to infer index type from metadata");
-            return false;
-        }
-
-        dim_ = basic_info.Contains(DIM) ? basic_info[DIM].GetInt() : 0;
-        extra_info_size_ =
-            basic_info.Contains("extra_info_size") ? basic_info["extra_info_size"].GetInt() : 0;
-        if (basic_info.Contains("data_type")) {
-            data_type_ = static_cast<DataTypes>(basic_info["data_type"].GetInt());
-        } else {
-            data_type_ = index_name_ == INDEX_SINDI || index_name_ == INDEX_SINDI_V2
-                             ? DataTypes::DATA_TYPE_SPARSE
-                             : DataTypes::DATA_TYPE_FLOAT;
-        }
-        if (basic_info.Contains("metric")) {
-            metric_type_ = static_cast<MetricType>(basic_info["metric"].GetInt());
-        } else {
-            metric_type_ = index_name_ == INDEX_SINDI || index_name_ == INDEX_SINDI_V2
-                               ? MetricType::METRIC_TYPE_IP
-                               : MetricType::METRIC_TYPE_L2SQR;
-        }
-        if (not basic_info.Contains(DIM) || not basic_info.Contains("extra_info_size") ||
-            not basic_info.Contains("data_type") || not basic_info.Contains("metric")) {
-            logger::warn("Index metadata is incomplete; missing fields will use analyzer defaults");
-        }
-        logger::info("index name: {}", index_name_);
-        logger::info("index dim: {}", dim_);
-        logger::info("index data type: {}", DataTypesToString(data_type_));
-        logger::info("index metric: {}", MetricTypeToString(metric_type_));
-        logger::info("index param: {}", index_param_.Dump(4));
-        return true;
-    }
-
-    bool
-    create_index_with_param(const std::string& index_name, std::istream& in_stream) {
-        auto create_result = Factory::CreateIndex(index_name, build_param_);
-        if (not create_result.has_value()) {
-            logger::error("Failed to create index with name: {}, due to: {}",
-                          index_name,
-                          create_result.error().message);
-            return false;
-        }
-        index_ = create_result.value();
-        auto deserialize_result = index_->Deserialize(in_stream);
-        if (not deserialize_result.has_value()) {
-            logger::error("Failed to deserialize index from file, due to: {}",
-                          deserialize_result.error().message);
-            return false;
-        }
-        return true;
-    }
-
-    bool
-    create_index_without_param(std::istream& in_stream) {
-        JsonType build_param;
-        build_param["dtype"].SetString(DataTypesToString(data_type_));
-        build_param["metric_type"].SetString(MetricTypeToString(metric_type_));
-        if (data_type_ != DataTypes::DATA_TYPE_SPARSE) {
-            build_param["dim"].SetInt64(dim_);
-        }
-        if (extra_info_size_ > 0) {
-            build_param["extra_info_size"].SetInt64(extra_info_size_);
-        }
-        build_param[INDEX_PARAM].SetJson(index_param_);
-
-        auto create_result = Factory::CreateIndex(index_name_, build_param.Dump());
-        if (not create_result.has_value()) {
-            logger::error("Failed to create index {} from serialized metadata: {}",
-                          index_name_,
-                          create_result.error().message);
-            return false;
-        }
-        index_ = create_result.value();
-        auto deserialize_result = index_->Deserialize(in_stream);
-        if (not deserialize_result.has_value()) {
-            logger::error("Failed to deserialize index from file: {}",
-                          deserialize_result.error().message);
-            return false;
-        }
-        return true;
-    }
-
-private:
     IndexPtr index_{nullptr};
     std::string build_param_;
     std::string index_path_;
-    int64_t dim_{0};
-    int64_t extra_info_size_{0};
     DataTypes data_type_{DataTypes::DATA_TYPE_FLOAT};
-    MetricType metric_type_{MetricType::METRIC_TYPE_L2SQR};
     std::string index_name_;
-    std::string inner_param_;
-    JsonType index_param_;
 };
 
 int

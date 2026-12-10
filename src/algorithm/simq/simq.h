@@ -108,6 +108,9 @@ public:
     [[nodiscard]] std::string
     GetStats() const override;
 
+    AnalyzerBasePtr
+    CreateAnalyzer(const AnalyzerParam& param) const override;
+
     void
     SetImmutable() override;
     void
