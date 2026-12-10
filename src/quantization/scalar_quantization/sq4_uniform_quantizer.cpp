@@ -162,7 +162,7 @@ SQ4UniformQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) co
     for (uint64_t d = 0; d < this->dim_; d++) {
         delta = (data[d] - lower_bound_) * inv_diff;
         delta = ClampScalarQuantizationDelta(delta);
-        scaled = static_cast<uint8_t>(15.0F * delta);
+        scaled = RoundScalarQuantizationLevel(15.0F * delta);
 
         if ((d & 1) != 0U) {
             codes[offset_code_ + (d >> 1)] |= scaled << 4;

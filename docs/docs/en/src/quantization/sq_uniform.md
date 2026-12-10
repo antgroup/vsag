@@ -7,6 +7,9 @@ adaptive per dimension, but a much simpler decode path — unlocks SIMD code
 that runs significantly faster on `l2` and `ip` distance kernels and
 keeps the code layout tighter.
 
+Both base and query coordinates are encoded at the nearest level on the trained grid.
+Half steps round to the higher code.
+
 ![Uniform (global range) vs per-dimension Scalar Quantization](../figures/quantization/sq-uniform-vs-perdim.svg)
 
 > Implementation: `src/quantization/scalar_quantization/sq8_uniform_quantizer.cpp`,
