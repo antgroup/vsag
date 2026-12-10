@@ -41,6 +41,20 @@ namespace vsag::avx512 {
 namespace {
 
 #if defined(ENABLE_AVX512)
+// Expand one bit from each plane into the three low bits of each byte.
+template <typename Mask>
+inline __m256i
+DecodeThreeBitIndices(const uint8_t* code, uint64_t plane_bytes) {
+    Mask high, middle, low;
+    std::memcpy(&high, code, sizeof(Mask));
+    std::memcpy(&middle, code + plane_bytes, sizeof(Mask));
+    std::memcpy(&low, code + 2 * plane_bytes, sizeof(Mask));
+    return _mm256_ternarylogic_epi32(_mm256_maskz_set1_epi8(high, 4),
+                                     _mm256_maskz_set1_epi8(middle, 2),
+                                     _mm256_maskz_set1_epi8(low, 1),
+                                     0xFE);  // high | middle | low
+}
+
 inline void
 AccumulatePostingBlock(float* dists, __m512i ids, __m512 values, __m512 weight, __mmask16 active) {
     alignas(64) float deltas[16];
@@ -1166,30 +1180,32 @@ RaBitQFloatThreeBitCenteredIPBatch4(const float* vector,
     const uint8_t* codes[4] = {bits1, bits2, bits3, bits4};
     __m512 sums[4] = {
         _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
-    const auto center = _mm512_set1_ps(-3.5F);
-    const auto four = _mm512_set1_ps(4.0F);
-    const auto two = _mm512_set1_ps(2.0F);
-    const auto one = _mm512_set1_ps(1.0F);
+    const auto weights =
+        _mm512_broadcast_f32x8(_mm256_setr_ps(-3.5F, -2.5F, -1.5F, -0.5F, 0.5F, 1.5F, 2.5F, 3.5F));
+    const auto lookup_weights = [weights](__m128i indices) {
+        return _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(indices), weights);
+    };
 
     uint64_t d = 0;
-    for (; d + 16 <= dim; d += 16) {
-        const uint64_t byte_idx = d >> 3;
+    for (; d + 32 <= dim; d += 32) {
+        const auto query_low = _mm512_loadu_ps(vector + d);
+        const auto query_high = _mm512_loadu_ps(vector + d + 16);
+        for (uint64_t i = 0; i < 4; ++i) {
+            const auto indices = DecodeThreeBitIndices<uint32_t>(codes[i] + (d >> 3), plane_bytes);
+            const auto low = lookup_weights(_mm256_castsi256_si128(indices));
+            const auto high = lookup_weights(_mm256_extracti128_si256(indices, 1));
+            sums[i] = _mm512_fmadd_ps(low, query_low, sums[i]);
+            sums[i] = _mm512_fmadd_ps(high, query_high, sums[i]);
+        }
+    }
+    if (d + 16 <= dim) {
         const auto query = _mm512_loadu_ps(vector + d);
         for (uint64_t i = 0; i < 4; ++i) {
-            uint16_t high_bits;
-            uint16_t middle_bits;
-            uint16_t low_bits;
-            std::memcpy(&high_bits, codes[i] + byte_idx, sizeof(high_bits));
-            std::memcpy(&middle_bits, codes[i] + plane_bytes + byte_idx, sizeof(middle_bits));
-            std::memcpy(&low_bits, codes[i] + 2 * plane_bytes + byte_idx, sizeof(low_bits));
-
-            // q * (4*b2 + 2*b1 + b0 - 3.5): three masked adds replace three
-            // signed blends followed by two adds. All weights remain exact halves.
-            auto weight = _mm512_mask_add_ps(center, high_bits, center, four);
-            weight = _mm512_mask_add_ps(weight, middle_bits, weight, two);
-            weight = _mm512_mask_add_ps(weight, low_bits, weight, one);
-            sums[i] = _mm512_fmadd_ps(weight, query, sums[i]);
+            const auto indices = DecodeThreeBitIndices<uint16_t>(codes[i] + (d >> 3), plane_bytes);
+            sums[i] =
+                _mm512_fmadd_ps(lookup_weights(_mm256_castsi256_si128(indices)), query, sums[i]);
         }
+        d += 16;
     }
     for (uint64_t i = 0; i < 4; ++i) {
         results[i] = _mm512_reduce_add_ps(sums[i]);
