@@ -24,6 +24,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <queue>
 #include <random>
 #include <sstream>
 #include <unordered_map>
@@ -31,6 +32,7 @@
 #include <utility>
 
 #include "datacell/multi_vector_datacell_parameter.h"
+#include "datacell/simq_split_storage.h"
 #include "dataset_impl.h"
 #include "impl/logger/logger.h"
 #include "impl/thread_pool/safe_thread_pool.h"
@@ -69,6 +71,7 @@ struct ClusterMemberEntry {
 
 std::string
 dump_simq_statistics(const SearchStatistics& stats,
+                     bool split_rerank,
                      uint64_t coarse_dist_cmp,
                      uint64_t coarse_probe_count,
                      uint64_t coarse_candidate_count,
@@ -110,7 +113,10 @@ dump_simq_statistics(const SearchStatistics& stats,
     json["distance_evaluations"].SetUint64(total_dist_cmp);
 
     auto backend_json = JsonType::Parse("{}");
-    backend_json["fp32"].SetUint64(total_dist_cmp);
+    backend_json["fp32"].SetUint64(split_rerank ? routing_dist_cmp : total_dist_cmp);
+    if (split_rerank) {
+        backend_json["rabitq"].SetUint64(rerank_dist_cmp);
+    }
     json["distance_evaluations_by_backend"].SetJson(backend_json);
 
     json["complete"].SetBool(true);
@@ -687,7 +693,14 @@ SIMQ::SIMQ(const SIMQParameterPtr& param, const IndexCommonParam& common_param)
       token_to_offset_(allocator_),
       token_to_dist_(allocator_),
       cluster_token_counts_(allocator_) {
-    mv_codes_ = FlattenInterface::MakeInstance(param->base_codes_param, common_param);
+    if (param->rabitq_split.enabled) {
+        CHECK_ARGUMENT(common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT,
+                       "SIMQ split requires float32 input");
+        mv_codes_ = MakeSIMQSplitStorage(
+            param->base_codes_param->io_parameter, common_param, param->rabitq_split);
+    } else {
+        mv_codes_ = FlattenInterface::MakeInstance(param->base_codes_param, common_param);
+    }
     token_codes_ = std::dynamic_pointer_cast<TokenCodeInterface>(mv_codes_);
     CHECK_ARGUMENT(token_codes_ != nullptr, "simq token-code capability missing");
     quantization_type_ = param->quantization_type;
@@ -702,7 +715,7 @@ SIMQ::SIMQ(const SIMQParameterPtr& param, const IndexCommonParam& common_param)
     enable_build_centroid_updates_ = param->enable_build_centroid_updates;
     support_duplicate_ = param->support_duplicate;
     deduplicate_storage_ = param->deduplicate_storage;
-    this->has_raw_vector_ = true;
+    this->has_raw_vector_ = not param->rabitq_split.enabled;
 }
 
 SIMQ::~SIMQ() = default;
@@ -1062,6 +1075,10 @@ wait_all_futures(std::vector<std::future<void>>& futures) {
 std::vector<int64_t>
 SIMQ::Add(const DatasetPtr& data) {
     std::unique_lock lock(global_mutex_);
+    if (std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_)) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "SIMQ split currently supports static Build only");
+    }
     if (this->immutable_.load(std::memory_order_acquire)) {
         throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                             "simq: cannot add to an immutable index");
@@ -1688,11 +1705,16 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
                     const std::string& parameters,
                     const FilterPtr& filter) const {
     SearchStatistics stats;
+    const bool split_rerank = std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_) != nullptr;
 
-    if (total_count_ == 0 || rep_hgraph_ == nullptr) {
+    CHECK_ARGUMENT(k >= 0, "simq search: k must be nonnegative");
+    if (k == 0 || total_count_ == 0 || rep_hgraph_ == nullptr) {
         auto result = Dataset::Make();
-        result->Statistics(
-            dump_simq_statistics(stats, 0, 0, 0, 0, 0, 0, false, 0.0, 0.0, 0.0, 0, 0, 0));
+        if (k == 0 && total_count_ != 0 && rep_hgraph_ != nullptr) {
+            result->Dim(0)->NumElements(1);
+        }
+        result->Statistics(dump_simq_statistics(
+            stats, split_rerank, 0, 0, 0, 0, 0, 0, false, 0.0, 0.0, 0.0, 0, 0, 0));
         return result;
     }
 
@@ -1716,6 +1738,9 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
         timer->SetThreshold(sp.timeout_ms);
     }
 
+    // Reject invalid split queries before passing tokens to FP32 routing.
+    auto computer = split_rerank ? mv_codes_->FactoryComputer(&query_vector) : nullptr;
+
     uint64_t coarse_dist_cmp = 0;
     uint64_t coarse_probe_count = 0;
     auto t_coarse_start = std::chrono::steady_clock::now();
@@ -1735,7 +1760,9 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
     }
     uint64_t rerank_candidate_count = coarse_results.size();
 
-    auto computer = mv_codes_->FactoryComputer(&query_vector);
+    if (!split_rerank) {
+        computer = mv_codes_->FactoryComputer(&query_vector);
+    }
     std::vector<std::pair<float, InnerIdType>> reranked;
     reranked.reserve(coarse_results.size());
     uint64_t filtered_candidate_count = 0;
@@ -1769,21 +1796,100 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
         // With a deadline, finish at most one small batch before checking again.
         // Bound work between checks while retaining batched IO.
         constexpr size_t timeout_rerank_batch_size = 32;
-        const size_t batch_size = timer ? timeout_rerank_batch_size : batch_ids.size();
-        for (size_t offset = 0; offset < batch_ids.size(); offset += batch_size) {
+        auto split = std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_);
+        if (split and sp.rabitq_pruning) {
+            std::vector<float> bounds(batch_ids.size());
+            const size_t batch_size = timer ? timeout_rerank_batch_size : batch_ids.size();
+            for (size_t offset = 0; offset < batch_ids.size(); offset += batch_size) {
+                if (timer and timer->CheckOvertime()) {
+                    stats.is_timeout.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                const auto count = std::min(batch_size, batch_ids.size() - offset);
+                split->QueryLowerBounds(bounds.data() + offset,
+                                        computer,
+                                        batch_ids.data() + offset,
+                                        static_cast<InnerIdType>(count),
+                                        &query_context);
+            }
+            // A deadline before scoring produced no refined results previously. Do not sort
+            // or score partially evaluated bounds (or interpret uninitialized entries).
             if (timer and timer->CheckOvertime()) {
                 stats.is_timeout.store(true, std::memory_order_relaxed);
-                break;
             }
-            const auto count = std::min(batch_size, batch_ids.size() - offset);
-            mv_codes_->Query(batch_dists.data() + offset,
-                             computer,
-                             batch_ids.data() + offset,
-                             static_cast<InnerIdType>(count),
-                             &query_context);
-            stats.dist_cmp.fetch_add(static_cast<uint32_t>(count), std::memory_order_relaxed);
-            for (size_t i = offset; i < offset + count; ++i) {
-                reranked.emplace_back(batch_dists[i], batch_ids[i]);
+            if (stats.is_timeout.load(std::memory_order_relaxed)) {
+                batch_ids.clear();
+            }
+            std::vector<std::pair<float, InnerIdType>> ordered;
+            ordered.reserve(batch_ids.size());
+            for (uint64_t i = 0; i < batch_ids.size(); ++i) {
+                ordered.emplace_back(
+                    std::isfinite(bounds[i]) ? bounds[i] : -std::numeric_limits<float>::max(),
+                    batch_ids[i]);
+            }
+            std::sort(ordered.begin(), ordered.end(), simq_distance_less);
+            for (uint64_t i = 0; i < ordered.size(); ++i) {
+                batch_ids[i] = ordered[i].second;
+            }
+            std::priority_queue<float> top;
+            uint64_t offset = 0;
+            while (offset < batch_ids.size()) {
+                if (timer and timer->CheckOvertime()) {
+                    stats.is_timeout.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                // Keep equality for deterministic tie handling. Seed k, then
+                // use the updated threshold to bound each subsequent batch.
+                auto limit = top.size() < static_cast<uint64_t>(k)
+                                 ? std::max<uint64_t>(1, k - top.size())
+                                 : timeout_rerank_batch_size;
+                if (timer) {
+                    limit = std::min<uint64_t>(limit, timeout_rerank_batch_size);
+                }
+                uint64_t count = 0;
+                while (offset + count < ordered.size() and count < limit and
+                       (top.size() < static_cast<uint64_t>(k) or
+                        ordered[offset + count].first <= top.top())) {
+                    ++count;
+                }
+                if (count == 0) {
+                    break;
+                }
+                mv_codes_->Query(batch_dists.data() + offset,
+                                 computer,
+                                 batch_ids.data() + offset,
+                                 static_cast<InnerIdType>(count),
+                                 &query_context);
+                stats.dist_cmp.fetch_add(static_cast<uint32_t>(count), std::memory_order_relaxed);
+                for (uint64_t i = offset; i < offset + count; ++i) {
+                    const auto distance = batch_dists[i];
+                    reranked.emplace_back(distance, batch_ids[i]);
+                    if (std::isfinite(distance)) {
+                        top.push(distance);
+                        if (top.size() > static_cast<uint64_t>(k)) {
+                            top.pop();
+                        }
+                    }
+                }
+                offset += count;
+            }
+        } else {
+            const size_t batch_size = timer ? timeout_rerank_batch_size : batch_ids.size();
+            for (size_t offset = 0; offset < batch_ids.size(); offset += batch_size) {
+                if (timer and timer->CheckOvertime()) {
+                    stats.is_timeout.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                const auto count = std::min(batch_size, batch_ids.size() - offset);
+                mv_codes_->Query(batch_dists.data() + offset,
+                                 computer,
+                                 batch_ids.data() + offset,
+                                 static_cast<InnerIdType>(count),
+                                 &query_context);
+                stats.dist_cmp.fetch_add(static_cast<uint32_t>(count), std::memory_order_relaxed);
+                for (size_t i = offset; i < offset + count; ++i) {
+                    reranked.emplace_back(batch_dists[i], batch_ids[i]);
+                }
             }
         }
         mv_io_ms = stats.mv_io_time_ms.load(std::memory_order_relaxed);
@@ -1795,7 +1901,16 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
             .count();
 
     auto t_sort_start = std::chrono::steady_clock::now();
-    std::sort(reranked.begin(), reranked.end(), simq_distance_less);
+    if (std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_)) {
+        std::sort(reranked.begin(), reranked.end(), [](const auto& lhs, const auto& rhs) {
+            if (lhs.first == rhs.first) {
+                return lhs.second < rhs.second;
+            }
+            return simq_distance_less(lhs, rhs);
+        });
+    } else {
+        std::sort(reranked.begin(), reranked.end(), simq_distance_less);
+    }
     double sort_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sort_start)
             .count();
@@ -1827,6 +1942,7 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
         stats.is_timeout.store(true, std::memory_order_relaxed);
     }
     result_ds->Statistics(dump_simq_statistics(stats,
+                                               split_rerank,
                                                coarse_dist_cmp,
                                                coarse_probe_count,
                                                coarse_candidate_count,
@@ -1863,11 +1979,12 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
                       const FilterPtr& filter,
                       int64_t limited_size) const {
     SearchStatistics stats;
+    const bool split_rerank = std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_) != nullptr;
 
     if (total_count_ == 0 || rep_hgraph_ == nullptr) {
         auto result = Dataset::Make();
-        result->Statistics(
-            dump_simq_statistics(stats, 0, 0, 0, 0, 0, 0, false, 0.0, 0.0, 0.0, 0, 0, 0));
+        result->Statistics(dump_simq_statistics(
+            stats, split_rerank, 0, 0, 0, 0, 0, 0, false, 0.0, 0.0, 0.0, 0, 0, 0));
         return result;
     }
 
@@ -1891,6 +2008,9 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
         timer->SetThreshold(sp.timeout_ms);
     }
 
+    // Reject invalid split queries before passing tokens to FP32 routing.
+    auto computer = split_rerank ? mv_codes_->FactoryComputer(&query_vector) : nullptr;
+
     uint64_t coarse_dist_cmp = 0;
     uint64_t coarse_probe_count = 0;
     auto t_coarse_start = std::chrono::steady_clock::now();
@@ -1910,7 +2030,9 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
     }
     uint64_t rerank_candidate_count = coarse_results.size();
 
-    auto computer = mv_codes_->FactoryComputer(&query_vector);
+    if (!split_rerank) {
+        computer = mv_codes_->FactoryComputer(&query_vector);
+    }
     std::vector<std::pair<float, InnerIdType>> in_range;
     uint64_t filtered_candidate_count = 0;
     auto t_query_start = std::chrono::steady_clock::now();
@@ -1957,6 +2079,7 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
         stats.is_timeout.store(true, std::memory_order_relaxed);
     }
     result_ds->Statistics(dump_simq_statistics(stats,
+                                               split_rerank,
                                                coarse_dist_cmp,
                                                coarse_probe_count,
                                                coarse_candidate_count,
@@ -2065,7 +2188,9 @@ SIMQ::Serialize(StreamWriter& writer) const {
     StreamWriter::WriteVector(writer, representative_codes_);
 
     JsonType info;
-    info["simq_format_version"].SetInt(representative_codes_.empty() ? 2 : 1);
+    info["simq_format_version"].SetInt(std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_)
+                                           ? 3
+                                           : (representative_codes_.empty() ? 2 : 1));
     info["representative_quantization_type"].SetString(representative_quantization_type_);
     info["dim"].SetInt(dim_);
     info["total_count"].SetInt(total_count_.load());
@@ -2084,9 +2209,15 @@ SIMQ::Deserialize(StreamReader& reader) {
 
     const auto format_version =
         info.Contains("simq_format_version") ? info["simq_format_version"].GetInt() : 0;
-    if (format_version < 0 or format_version > 2) {
+    if (format_version < 0 or format_version > 3) {
         throw VsagException(ErrorType::INVALID_ARGUMENT, "unsupported SIMQ format version");
     }
+    const bool split = std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_) != nullptr;
+    CHECK_ARGUMENT((format_version == 3) == split,
+                   "SIMQ deserialize rerank quantization must match serialized index format");
+    const bool valid_split_params =
+        not split or (info.Contains(INDEX_PARAM) and info[INDEX_PARAM].IsString());
+    CHECK_ARGUMENT(valid_split_params, "SIMQ split requires serialized index parameters");
     BufferStreamReader buf_reader(&reader, std::numeric_limits<uint64_t>::max(), allocator_);
 
     CHECK_ARGUMENT(dim_ == info["dim"].GetInt(), "SIMQ deserialize dimension mismatch");
@@ -2097,6 +2228,9 @@ SIMQ::Deserialize(StreamReader& reader) {
         tmp_param.FromJson(inner);
         CHECK_ARGUMENT(quantization_type_ == tmp_param.quantization_type,
                        "SIMQ deserialize quantization must match serialized index");
+        const auto current = std::dynamic_pointer_cast<SIMQParameter>(this->create_param_ptr_);
+        CHECK_ARGUMENT(current and current->rabitq_split == tmp_param.rabitq_split,
+                       "SIMQ deserialize rerank quantization must match serialized index");
         default_coarse_k_ = tmp_param.coarse_k;
         default_rerank_k_ = tmp_param.rerank_k;
         max_cluster_size_ = tmp_param.max_cluster_size;
@@ -2158,7 +2292,8 @@ SIMQ::Deserialize(StreamReader& reader) {
     }
     if (format_version >= 1) {
         CHECK_ARGUMENT(info.Contains("representative_quantization_type"),
-                       "SIMQ version 1/2 requires representative quantization metadata");
+                       split ? "SIMQ version 3 requires representative quantization metadata"
+                             : "SIMQ version 1/2 requires representative quantization metadata");
     }
     representative_quantization_type_ = info.Contains("representative_quantization_type")
                                             ? info["representative_quantization_type"].GetString()
@@ -2179,7 +2314,9 @@ SIMQ::Deserialize(StreamReader& reader) {
         if (format_version == 2) {
             CHECK_ARGUMENT(stored_size == 0, "SIMQ v2 requires absent representative codes");
         } else {
-            CHECK_ARGUMENT(stored_size == expected_size, "SIMQ representative code count mismatch");
+            const bool valid_stored_size =
+                stored_size == expected_size or (split and stored_size == 0);
+            CHECK_ARGUMENT(valid_stored_size, "SIMQ representative code count mismatch");
         }
         if (stored_size == 0) {
             // Restore both SIMQ and nested HGraph read-only state through the
@@ -2245,6 +2382,11 @@ SIMQ::InitFeatures() {
         IndexFeature::SUPPORT_GET_MEMORY_USAGE,
         IndexFeature::SUPPORT_CHECK_ID_EXIST,
     });
+    if (std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_)) {
+        index_feature_list_->SetFeatures({IndexFeature::SUPPORT_ADD_AFTER_BUILD,
+                                          IndexFeature::SUPPORT_BATCH_ADD_WITH_MULTI_THREAD},
+                                         false);
+    }
 }
 
 // Helper functions for SIMQ::GetStats()
@@ -2365,6 +2507,8 @@ SIMQ::CheckAndMappingExternalParam(const JsonType& external_param,
         } else if (key == "init_cluster_ratio" || key == "max_cluster_size" ||
                    key == "split_start_idx" || key == "random_seed" || key == "coarse_k" ||
                    key == "rerank_k" || key == "quantization_type" ||
+                   key == "rerank_quantization_type" || key == RABITQ_BITS_PER_DIM_BASE ||
+                   key == RABITQ_BITS_PER_DIM_PRECISE || key == RABITQ_BITS_PER_DIM_QUERY ||
                    key == BUILD_THREAD_COUNT_KEY || key == "split_delay_seconds" ||
                    key == "support_duplicate" || key == "deduplicate_storage" ||
                    key == "enable_build_centroid_updates") {

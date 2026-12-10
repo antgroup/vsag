@@ -16,10 +16,13 @@
 #include "fht_kac_rotate_transformer.h"
 
 #include <iostream>
+#include <sstream>
 
 #include "impl/allocator/safe_allocator.h"
+#include "storage/serialization.h"
 #include "storage/serialization_template_test.h"
 #include "unittest.h"
+#include "vsag_exception.h"
 using namespace vsag;
 
 void
@@ -105,4 +108,16 @@ TEST_CASE("Hadamard Matrix Serialize / Deserialize Test", "[ut][FhtKacRotator]")
 
         TestSame(rom1, rom2, dim);
     }
+}
+
+TEST_CASE("FHT rejects an incompatible serialized model", "[ut][FhtKacRotator]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    FhtKacRotator source(allocator.get(), 128);
+    FhtKacRotator target(allocator.get(), 256);
+    source.Train();
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    source.Serialize(writer);
+    IOStreamReader reader(stream);
+    REQUIRE_THROWS_AS(target.Deserialize(reader), VsagException);
 }

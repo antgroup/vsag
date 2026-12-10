@@ -200,6 +200,17 @@ public:
                                  float query_raw_norm,
                                  norm_type mrq_norm_sqr,
                                  Computer<RaBitQuantizer>& computer) const;
+    // Native split IP fallback when the raw vector scales make L2 subtraction ill-conditioned.
+    bool
+    NeedsStableSplitIP(float query_raw_norm, const uint8_t* filter) const;
+
+    bool
+    ComputeStableSplitIP(const float* transformed_query,
+                         float query_raw_norm,
+                         const uint8_t* filter,
+                         const uint8_t* supplement,
+                         float* distance) const;
+
     // =============================================================================
     //  HNSW Four-Bit Search — prepare query planes and compute distances
     //  (compatibility path for HNSW-style fused codes)
@@ -389,6 +400,10 @@ public:
 
     void
     SerializeImpl(StreamWriter& writer);
+
+    // Load only when the serialized model matches the configured dimension and code layout.
+    void
+    DeserializeChecked(StreamReader& reader);
 
     void
     DeserializeImpl(StreamReader& reader);

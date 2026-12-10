@@ -1795,6 +1795,40 @@ CheckRaBitQBatch4(uint64_t base_bits) {
     }
 }
 
+TEST_CASE("RaBitQ standard IP preserves approximate-zero norm guard", "[ut][RaBitQuantizer]") {
+    constexpr uint64_t dim = 64;
+    const auto bits = GENERATE(1, 8);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_IP> quantizer(
+        dim, dim, 32, bits, false, false, allocator.get());
+    REQUIRE_FALSE(quantizer.SupportSplitCodeStorage());
+    std::vector<float> training(2 * dim, 0.0F);
+    REQUIRE(quantizer.TrainImpl(training.data(), 2));
+    std::vector<float> small(dim, 1e-7F);
+    std::vector<float> large(dim, 1e5F);
+    // The small vector has a positive norm below the legacy 1e-5 cutoff,
+    // while the exact IP is large enough that removing the guard is observable.
+    REQUIRE(FP32ComputeIP(small.data(), large.data(), dim) > 0.1F);
+    std::vector<uint8_t> small_code(quantizer.GetCodeSize());
+    std::vector<uint8_t> large_code(quantizer.GetCodeSize());
+    REQUIRE(quantizer.EncodeOneImpl(small.data(), small_code.data()));
+    REQUIRE(quantizer.EncodeOneImpl(large.data(), large_code.data()));
+    auto computer = quantizer.FactoryComputer();
+    for (const bool small_query : {false, true}) {
+        computer->SetQuery(small_query ? small.data() : large.data());
+        const auto* code = small_query ? large_code.data() : small_code.data();
+        float dist = 0.0F;
+        quantizer.ComputeDistImpl(*computer, code, &dist);
+        REQUIRE(dist == 1.0F);
+        float batch[4] = {};
+        quantizer.ComputeDistsBatch4Impl(
+            *computer, code, code, code, code, batch[0], batch[1], batch[2], batch[3]);
+        for (const auto value : batch) {
+            REQUIRE(value == 1.0F);
+        }
+    }
+}
+
 TEST_CASE("RaBitQ Batch4 matches single distances", "[ut][RaBitQuantizer][batch4]") {
     CheckRaBitQBatch4<MetricType::METRIC_TYPE_L2SQR>(1);
     CheckRaBitQBatch4<MetricType::METRIC_TYPE_COSINE>(1);

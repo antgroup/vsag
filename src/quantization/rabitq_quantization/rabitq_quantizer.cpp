@@ -84,6 +84,30 @@ fast_scan_uniform_random(uint64_t* random_state) {
     return static_cast<float>(value >> 40U) * inverse_random_range;
 }
 
+// NormalizeWithCentroid uses 1 as a divisor for very small residuals. Split IP
+// reranking needs the actual residual length in its distance formula, including zero.
+float
+normalize_split_ip_residual(const float* data,
+                            const float* centroid,
+                            float* residual,
+                            uint64_t dim) {
+    const float norm = NormalizeWithCentroid(data, centroid, residual, dim);
+    if (norm != 1.0F) {
+        return norm;
+    }
+    const float norm_sq = FP32ComputeIP(residual, residual, dim);
+    if (norm_sq >= 1e-5F) {
+        return norm;
+    }
+    const float actual_norm = std::sqrt(norm_sq);
+    if (actual_norm > 0.0F) {
+        for (uint64_t d = 0; d < dim; ++d) {
+            residual[d] /= actual_norm;
+        }
+    }
+    return actual_norm;
+}
+
 float
 effective_rabitq_error(float error) {
     if (std::abs(error) < 1e-5F) {
@@ -923,8 +947,12 @@ RaBitQuantizer<metric>::encode_one_internal(const float* data,
     }
 
     rom_->Transform(pca_data.data(), transformed_data.data());
-    const norm_type norm = NormalizeWithCentroid(
-        transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_);
+    const norm_type norm =
+        metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage()
+            ? normalize_split_ip_residual(
+                  transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_)
+            : NormalizeWithCentroid(
+                  transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_);
 
     if (num_bits_per_dim_base_ != 1) {
         uint8_t* scalar_code = build_scalar_code;
@@ -1887,7 +1915,8 @@ RaBitQuantizer<metric>::compute_dists_with_fast_scan32_lookup_sums(
         }
         if constexpr (metric == MetricType::METRIC_TYPE_IP) {
             const norm_type base_raw_norm = read_metadata(OneBitRecordRawNormOffset());
-            if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+            // FastScan uses split records only (SupportFastScan32 requires split storage).
+            if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
                 result = 1.0F;
             } else {
                 result = 1.0F - (query_raw_norm * query_raw_norm + base_raw_norm * base_raw_norm -
@@ -2367,7 +2396,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
         norm_type query_raw_norm = *((norm_type*)(query + query_offset_raw_norm_));
         norm_type base_raw_norm = *((norm_type*)(one_bit_code + OneBitRecordRawNormOffset()));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        // Split-only path: preserve non-zero raw norms even below the legacy cutoff.
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             result = 1;
         } else {
             result =
@@ -2510,7 +2540,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBoundAndFilterIP(
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
         norm_type query_raw_norm = *((norm_type*)(query + query_offset_raw_norm_));
         norm_type base_raw_norm = *((norm_type*)(one_bit_code + OneBitRecordRawNormOffset()));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        // Split-only path: preserve non-zero raw norms even below the legacy cutoff.
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             result = 1;
         } else {
             result =
@@ -2698,7 +2729,8 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
                 std::memcpy(&base_raw_norm,
                             one_bit_code + OneBitRecordRawNormOffset(),
                             sizeof(base_raw_norm));
-                if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+                // Split-only path: preserve non-zero raw norms even below the legacy cutoff.
+                if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
                     result = 1.0F;
                 } else {
                     result = 1.0F - (query_raw_norm * query_raw_norm +
@@ -2739,6 +2771,85 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
     computed2 = compute_one(one_bit_code2, filter_ip_values[1], dist2, lower_bound2);
     computed3 = compute_one(one_bit_code3, filter_ip_values[2], dist3, lower_bound3);
     computed4 = compute_one(one_bit_code4, filter_ip_values[3], dist4, lower_bound4);
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::NeedsStableSplitIP(float query_raw_norm, const uint8_t* filter) const {
+    if constexpr (metric != MetricType::METRIC_TYPE_IP) {
+        return false;
+    }
+    float base_raw_norm = 0.0F;
+    std::memcpy(&base_raw_norm, filter + OneBitRecordRawNormOffset(), sizeof(float));
+    float base_residual_norm = 0.0F;
+    std::memcpy(&base_residual_norm, filter + OneBitRecordNormOffset(), sizeof(float));
+    // Squared-distance subtraction loses roughly epsilon * max(norm)^2 of absolute IP
+    // precision. The residual norm also detects a centroid much larger than both raw
+    // vectors; by the triangle inequality the query residual cannot be much larger
+    // without a large raw query norm or a large base residual norm.
+    constexpr double max_condition = 64.0;
+    const double max_norm = std::max({query_raw_norm, base_raw_norm, base_residual_norm});
+    return max_norm * max_norm > max_condition * query_raw_norm * base_raw_norm ||
+           query_raw_norm == 0.0F || base_raw_norm == 0.0F;
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::ComputeStableSplitIP(const float* transformed_query,
+                                             float query_raw_norm,
+                                             const uint8_t* filter,
+                                             const uint8_t* supplement,
+                                             float* distance) const {
+    if constexpr (metric != MetricType::METRIC_TYPE_IP) {
+        return false;
+    }
+    float base_raw_norm = 0.0F;
+    std::memcpy(&base_raw_norm, filter + OneBitRecordRawNormOffset(), sizeof(float));
+    if (query_raw_norm == 0.0F || base_raw_norm == 0.0F) {
+        *distance = 1.0F;
+        return true;
+    }
+    const double max_ip = static_cast<double>(query_raw_norm) * base_raw_norm;
+    if (supplement == nullptr) {
+        // The alternate full estimator is clamped to the raw-vector Cauchy interval.
+        // Use its conservative lower endpoint, not the usual probabilistic residual bound.
+        const double lower_bound = 1.0 - max_ip;
+        *distance = std::nextafter(static_cast<float>(lower_bound),
+                                   -std::numeric_limits<float>::infinity());
+        return IsFiniteRaBitQValue(*distance);
+    }
+    float base_norm = 0.0F;
+    float base_norm_code = 0.0F;
+    float base_error = 0.0F;
+    std::memcpy(&base_norm, supplement + split_layout_.supplement_norm_offset, sizeof(float));
+    std::memcpy(
+        &base_norm_code, supplement + split_layout_.supplement_norm_code_offset, sizeof(float));
+    std::memcpy(&base_error, supplement + split_layout_.supplement_error_offset, sizeof(float));
+    const double scale =
+        base_norm == 0.0F ? 0.0
+                          : static_cast<double>(base_norm) / (static_cast<double>(base_norm_code) *
+                                                              effective_rabitq_error(base_error));
+    const double center = 0.5 * ((1U << num_bits_per_dim_base_) - 1U);
+    double ip = 0.0;
+    // The quantized residual estimates the rotated base as c + scale * centered_code.
+    // Form the inner product directly, avoiding subtracting unrelated squared norms.
+    // This cannot recover information already lost in residual quantization when the
+    // raw base is very small relative to the learned centroid.
+    for (uint64_t d = 0; d < this->dim_; ++d) {
+        uint32_t code = 0;
+        const uint64_t byte = d / 8;
+        const uint64_t bit = d % 8;
+        for (uint32_t b = 0; b < FilterBits(); ++b) {
+            code |= ((filter[b * PlaneBytes() + byte] >> bit) & 1U)
+                    << (num_bits_per_dim_base_ - 1U - b);
+        }
+        for (uint32_t b = 0; b < ReorderBits(); ++b) {
+            code |= ((supplement[b * PlaneBytes() + byte] >> bit) & 1U) << b;
+        }
+        ip += static_cast<double>(transformed_query[d]) * (centroid_[d] + scale * (code - center));
+    }
+    *distance = static_cast<float>(1.0 - std::clamp(ip, -max_ip, max_ip));
+    return IsFiniteRaBitQValue(*distance);
 }
 
 template <MetricType metric>
@@ -2844,7 +2955,7 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
         }
     }
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             result = 1;
         } else {
             result =
@@ -2941,7 +3052,7 @@ RaBitQuantizer<metric>::finalize_split_code_distance_with_filter_inner_product(
         }
     }
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             result = 1.0F;
         } else {
             result =
@@ -2980,7 +3091,10 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCodeAndFilterDist(Computer<RaBitQuan
     const norm_type base_norm = *((norm_type*)(one_bit_code + OneBitRecordNormOffset()));
     const error_type filter_error =
         std::fabs(*((error_type*)(one_bit_code + OneBitRecordOneBitErrorOffset())));
-    if (filter_error <= 1e-5F or is_approx_zero(query_norm) or is_approx_zero(base_norm)) {
+    if (filter_error <= 1e-5F or
+        (metric == MetricType::METRIC_TYPE_IP
+             ? (query_norm == 0.0F or base_norm == 0.0F)
+             : (is_approx_zero(query_norm) or is_approx_zero(base_norm)))) {
         return false;
     }
 
@@ -2991,7 +3105,7 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCodeAndFilterDist(Computer<RaBitQuan
         std::memcpy(&query_raw_norm, query + query_offset_raw_norm_, sizeof(query_raw_norm));
         std::memcpy(
             &base_raw_norm, one_bit_code + OneBitRecordRawNormOffset(), sizeof(base_raw_norm));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             *dists = 1.0F;
             return true;
         }
@@ -3095,7 +3209,7 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCodeAndFilterIP(Computer<RaBitQuanti
         std::memcpy(&query_raw_norm, query + query_offset_raw_norm_, sizeof(query_raw_norm));
         std::memcpy(
             &base_raw_norm, one_bit_code + OneBitRecordRawNormOffset(), sizeof(base_raw_norm));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if (query_raw_norm == 0.0F or base_raw_norm == 0.0F) {
             *dists = 1.0F;
             return true;
         }
@@ -3193,7 +3307,9 @@ RaBitQuantizer<metric>::RecoverQueryBaseDistance(const uint8_t* query_codes,
         }
     }
     if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if ((metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage())
+                ? (query_raw_norm == 0.0F or base_raw_norm == 0.0F)
+                : (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm))) {
             result = 1;
         } else {
             result =
@@ -3249,7 +3365,9 @@ RaBitQuantizer<metric>::ComputeDistWithScalarCode(Computer<RaBitQuantizer>& comp
             *reinterpret_cast<const norm_type*>(query + query_offset_raw_norm_);
         norm_type base_raw_norm = 0;
         memcpy(&base_raw_norm, metadata_field(offset_raw_norm_), sizeof(base_raw_norm));
-        if (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm)) {
+        if ((metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage())
+                ? (query_raw_norm == 0.0F or base_raw_norm == 0.0F)
+                : (is_approx_zero(query_raw_norm) or is_approx_zero(base_raw_norm))) {
             *dist = 1.0F;
             return;
         }
@@ -3317,7 +3435,9 @@ RaBitQuantizer<metric>::ComputeScalarCodesDistance(const uint8_t* scalar_code1,
         norm_type raw_norm2 = 0;
         memcpy(&raw_norm1, metadata_field(metadata1, offset_raw_norm_), sizeof(raw_norm1));
         memcpy(&raw_norm2, metadata_field(metadata2, offset_raw_norm_), sizeof(raw_norm2));
-        if (is_approx_zero(raw_norm1) or is_approx_zero(raw_norm2)) {
+        if ((metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage())
+                ? (raw_norm1 == 0.0F or raw_norm2 == 0.0F)
+                : (is_approx_zero(raw_norm1) or is_approx_zero(raw_norm2))) {
             return 1.0F;
         }
         const float inner_product = (raw_norm1 * raw_norm1 + raw_norm2 * raw_norm2 - result) * 0.5F;
@@ -4698,7 +4818,11 @@ RaBitQuantizer<metric>::ProcessTransformedFusedQuery(const float* transformed_qu
     std::fill(computer.buf_, computer.buf_ + this->query_code_size_, 0);
     Vector<float> normed_data(this->dim_, 0, this->allocator_);
     const float query_norm =
-        NormalizeWithCentroid(transformed_query, centroid_.data(), normed_data.data(), this->dim_);
+        metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage()
+            ? normalize_split_ip_residual(
+                  transformed_query, centroid_.data(), normed_data.data(), this->dim_)
+            : NormalizeWithCentroid(
+                  transformed_query, centroid_.data(), normed_data.data(), this->dim_);
 
     if (num_bits_per_dim_query_ == 4) {
         Vector<uint8_t> quantized_data(this->dim_, 0, this->allocator_);
@@ -4828,8 +4952,30 @@ RaBitQuantizer<metric>::SerializeImpl(StreamWriter& writer) {
 
 template <MetricType metric>
 void
+RaBitQuantizer<metric>::DeserializeChecked(StreamReader& reader) {
+    uint64_t model_dim;
+    uint64_t model_code_size;
+    MetricType model_metric;
+    bool is_trained;
+    StreamReader::ReadObj(reader, model_dim);
+    StreamReader::ReadObj(reader, model_metric);
+    StreamReader::ReadObj(reader, model_code_size);
+    StreamReader::ReadObj(reader, is_trained);
+    CHECK_ARGUMENT(model_dim == this->dim_ && model_metric == this->metric_ &&
+                       model_code_size == this->code_size_,
+                   "serialized RaBitQ model does not match configured dimension or layout");
+    this->DeserializeImpl(reader);
+    this->is_trained_ = is_trained;
+}
+
+template <MetricType metric>
+void
 RaBitQuantizer<metric>::DeserializeImpl(StreamReader& reader) {
-    StreamReader::ReadVector(reader, this->centroid_);
+    uint64_t centroid_size;
+    StreamReader::ReadObj(reader, centroid_size);
+    CHECK_ARGUMENT(centroid_size == this->dim_, "serialized RaBitQ centroid dimension mismatch");
+    this->centroid_.resize(centroid_size);
+    reader.Read(reinterpret_cast<char*>(this->centroid_.data()), centroid_size * sizeof(float));
     this->rom_->Deserialize(reader);
     if (pca_dim_ != this->original_dim_) {
         this->pca_->Deserialize(reader);
