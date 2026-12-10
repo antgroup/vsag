@@ -25,6 +25,7 @@
 #include "io/memory_io/memory_io_parameter.h"
 #include "storage/serialization_template_test.h"
 #include "unittest.h"
+#include "utils/byte_buffer.h"
 
 namespace vsag {
 
@@ -184,6 +185,44 @@ TEST_CASE("External fused code visits read only the requested supplement batches
         REQUIRE(visited == ids.size());
         REQUIRE(cold->reads == (full ? 2 : 0));
     }
+}
+
+TEST_CASE("Fused batched views preserve inline and owned external codes",
+          "[ut][HGraphRaBitQFusedDataCell]") {
+    const bool external = GENERATE(false, true);
+    const bool prefetch = GENERATE(false, true);
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 960;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->max_degree_ = 64;
+    param->init_max_capacity_ = 70;
+    auto cold = external ? std::make_shared<FaultingSupplement>() : nullptr;
+    HGraphRaBitQFusedDataCell graph(param, 376, FaultingSupplement::STRIDE, common, cold);
+    for (InnerIdType id = 0; id < 70; ++id) {
+        std::vector<uint8_t> filter(376, id + 1);
+        std::vector<uint8_t> supplement(FaultingSupplement::STRIDE, id + 2);
+        graph.SetNodeCodes(id, id, id % K_FUSED_CLUSTER_COUNT, filter.data(), supplement.data());
+    }
+    for (uint64_t count : {0U, 1U, 3U, 4U, 63U, 64U, 65U, 70U}) {
+        CAPTURE(external, prefetch, count);
+        std::vector<InnerIdType> ids(count);
+        std::vector<RaBitQFusedCodeView> views(count);
+        for (uint64_t i = 0; i < count; ++i) {
+            ids[i] = (i * 37) % 69;  // Include unordered and repeated IDs.
+            views[i].owned_supplement = std::make_shared<ByteBuffer>(1, common.allocator_.get());
+        }
+        REQUIRE(graph.GetFusedCodeViews(ids.data(), count, views.data(), prefetch));
+        for (uint64_t i = 0; i < count; ++i) {
+            REQUIRE(views[i].cluster_id == ids[i] % K_FUSED_CLUSTER_COUNT);
+            REQUIRE(views[i].one_bit_code[375] == ids[i] + 1);
+            REQUIRE(views[i].supplement_code[FaultingSupplement::STRIDE - 1] == ids[i] + 2);
+            REQUIRE(static_cast<bool>(views[i].owned_supplement) == external);
+        }
+    }
+    const InnerIdType invalid = graph.Capacity();
+    RaBitQFusedCodeView view;
+    REQUIRE_FALSE(graph.GetFusedCodeViews(&invalid, 1, &view, prefetch));
 }
 
 TEST_CASE("HGraph RaBitQ fused node layout and serialization", "[ut][HGraphRaBitQFusedDataCell]") {

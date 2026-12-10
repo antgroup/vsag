@@ -3554,7 +3554,6 @@ RaBitQuantizer<metric>::TransformFusedQuery(const float* query,
                                             Vector<float>& transformed_query,
                                             float& query_raw_norm,
                                             norm_type& mrq_norm_sqr) const {
-    Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
     query_raw_norm = 0.0F;
     mrq_norm_sqr = 0.0F;
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
@@ -3564,6 +3563,11 @@ RaBitQuantizer<metric>::TransformFusedQuery(const float* query,
         }
         query_raw_norm = std::sqrt(query_raw_norm);
     }
+    if (pca_dim_ == this->original_dim_ and query != transformed_query.data()) {
+        rom_->Transform(query, transformed_query.data());
+        return;
+    }
+    Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
     if (pca_dim_ != this->original_dim_) {
         pca_->Transform(query, pca_data.data());
         if (use_mrq_) {
@@ -3976,7 +3980,7 @@ RaBitQuantizer<metric>::EncodeFusedBuildRow(const float* data,
     } else {
         copy_split_metadata(scalar, filter, supplement);
         if (!write_fused_affine_metadata(
-                workspace.rotated.data(), scalar, 0.F, filter, supplement)) {
+                workspace.rotated.data(), scalar, 0.F, filter, supplement, false)) {
             return false;
         }
     }
@@ -4012,6 +4016,9 @@ RaBitQuantizer<metric>::PackFusedBuildRow(const uint8_t* scalar,
                 sizeof(meta.filter));
     std::memcpy(
         supplement + SupplementMetaOffset(), meta.supplement.data(), sizeof(meta.supplement));
+    // Cached build rows retain only the affine terms. MCI bounds also depend on
+    // the bit planes, which become available here after deferred packing.
+    PrepareFusedRefinementBounds(filter, supplement);
 }
 
 template <MetricType metric>
@@ -4050,7 +4057,8 @@ RaBitQuantizer<metric>::write_fused_affine_metadata(const float* transformed_dat
                                                     const uint8_t* quantized,
                                                     float mrq_norm_sqr,
                                                     uint8_t* one_bit_code,
-                                                    uint8_t* supplement_code) const {
+                                                    uint8_t* supplement_code,
+                                                    bool codes_packed) const {
     const auto read_float = [](const uint8_t* address) {
         float value = 0.0F;
         std::memcpy(&value, address, sizeof(value));
@@ -4172,7 +4180,66 @@ RaBitQuantizer<metric>::write_fused_affine_metadata(const float* transformed_dat
     write_float(one_bit_code + filter_meta_offset + 2U * sizeof(float), filter_error_unit);
     write_float(supplement_code + supplement_meta_offset, full_add);
     write_float(supplement_code + supplement_meta_offset + sizeof(float), full_rescale);
+    if (codes_packed) {
+        PrepareFusedRefinementBounds(one_bit_code, supplement_code);
+    }
     return true;
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::PrepareFusedRefinementBounds(uint8_t* one_bit_code,
+                                                     uint8_t* supplement_code) const {
+    if (FilterBits() != 3 or ReorderBits() != 5) {
+        return;
+    }
+    float full_add;
+    float full_scale;
+    std::memcpy(&full_add, supplement_code + SupplementMetaOffset(), sizeof(float));
+    std::memcpy(&full_scale, supplement_code + SupplementMetaOffset() + 4, sizeof(float));
+    const auto stride = PlaneBytes();
+    const auto codes = [&](uint64_t d, double& coarse, double& full) {
+        uint32_t x = 0;
+        uint32_t y = 0;
+        for (uint32_t b = 0; b < 3; ++b) {
+            x |= ((one_bit_code[b * stride + (d >> 3)] >> (d & 7)) & 1U) << (2 - b);
+        }
+        for (uint32_t b = 0; b < 5; ++b) {
+            y |= ((supplement_code[b * stride + (d >> 3)] >> (d & 7)) & 1U) << b;
+        }
+        coarse = x - 3.5;
+        full = (x * 32 + y) - 127.5;
+    };
+    double cross = 0.0;
+    double coarse_norm = 0.0;
+    for (uint64_t d = 0; d < this->dim_; ++d) {
+        double coarse;
+        double full;
+        codes(d, coarse, full);
+        cross += coarse * full;
+        coarse_norm += coarse * coarse;
+    }
+    const auto slope = static_cast<float>(static_cast<double>(full_scale) * cross / coarse_norm);
+    double norm_sqr = 0.0;
+    double dot = 0.0;
+    for (uint64_t d = 0; d < this->dim_; ++d) {
+        double coarse;
+        double full;
+        codes(d, coarse, full);
+        const double residual =
+            static_cast<double>(full_scale) * full - static_cast<double>(slope) * coarse;
+        norm_sqr += residual * residual;
+        dot += static_cast<double>(centroid_[d]) * residual;
+    }
+    const auto add = static_cast<float>(static_cast<double>(full_add) + dot);
+    const double guard = 16 * std::numeric_limits<double>::epsilon() * (this->dim_ + 1);
+    const float norm = std::nextafter(static_cast<float>(std::sqrt(norm_sqr) * (1 + guard)),
+                                      std::numeric_limits<float>::infinity());
+    // Full = add + g_add + slope*<q,C3> + <q-centroid, residual>.
+    // Keeping only these three scalars leaves the x/y payload and record sizes unchanged.
+    std::memcpy(one_bit_code + OneBitRecordNormOffset() + 12, &slope, sizeof(float));
+    std::memcpy(supplement_code + SupplementMetaOffset() + 8, &add, sizeof(float));
+    std::memcpy(supplement_code + SupplementMetaOffset() + 12, &norm, sizeof(float));
 }
 
 template <MetricType metric>

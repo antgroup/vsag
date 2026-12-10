@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1189,7 +1190,14 @@ TEST_CASE("RaBitQSplitDataCell native fused bit splits", "[ut][RaBitQSplitDataCe
                                          ids.size(),
                                          std::numeric_limits<float>::max(),
                                          nullptr);
-        REQUIRE(actual == expected);
+        if (split_case.filter_bits == 3 and split_case.supplement_bits == 5) {
+            // The AVX-512 full-code kernel and the filter-IP refinement sum in a different order.
+            for (uint64_t i = 0; i < ids.size(); ++i) {
+                REQUIRE_THAT(actual[i], Catch::Matchers::WithinULP(expected[i], 4));
+            }
+        } else {
+            REQUIRE(actual == expected);
+        }
 
         constexpr InnerIdType alias_id = 3;
         flatten->InsertVector(encoded_vectors.data(), alias_id);

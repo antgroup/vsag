@@ -35,6 +35,7 @@
 #include "framework/test_reader.h"
 #include "hgraph.h"
 #include "hgraph_fast_build.h"
+#include "impl/allocator/default_allocator.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "index/index_impl.h"
@@ -78,6 +79,44 @@ public:
     static InnerIdType
     InnerId(const HGraph& graph, int64_t label) {
         return graph.label_table_->GetIdByLabel(label);
+    }
+
+    static void
+    UseBottomLevelForAdd(HGraph& graph) {
+        graph.mult_ = 0.0;
+        graph.route_graphs_.clear();
+        graph.entry_point_id_ = 0;
+    }
+
+    static void
+    ConnectAddedId(HGraph& graph, InnerIdType id) {
+        Vector<InnerIdType> neighbors({id}, graph.allocator_);
+        graph.bottom_graph_->InsertNeighborsById(0, neighbors);
+    }
+
+    static void
+    ReserveFusedHole(HGraph& graph, InnerIdType id, int64_t label) {
+        // Model a later Add worker publishing before the preceding row's fused write.
+        graph.total_count_.store(id + 2);
+        graph.pending_code_writes_[id] = HGraph::BASE_CODE;
+        graph.label_table_->Insert(id + 1, label + 1);
+        graph.PublishNode(id + 1);
+    }
+
+    static std::vector<InnerIdType>
+    ReserveAddRows(HGraph& graph, const DatasetPtr& data) {
+        auto batch = graph.prepare_add_batch(data);
+        std::vector<InnerIdType> ids;
+        for (const auto& row : batch.rows) {
+            ids.push_back(row.inner_id);
+        }
+        return ids;
+    }
+
+    static void
+    CompleteFusedRow(HGraph& graph, InnerIdType id, const float* data) {
+        graph.insert_persistent_codes(data, id);
+        graph.PublishNode(id);
     }
 
     static void
@@ -352,6 +391,106 @@ const std::string kBruteForceSearchParams =
 
 }  // namespace
 
+TEST_CASE("HGraph explicit dense scans stream IDs with bounded request memory",
+          "[ut][hgraph][filtered_scan][dense_scan_memory]") {
+    class TrackingAllocator final : public vsag::DefaultAllocator {
+    public:
+        void*
+        Allocate(uint64_t size) override {
+            maximum = std::max(maximum, size);
+            return DefaultAllocator::Allocate(size);
+        }
+        void*
+        Reallocate(void* ptr, uint64_t size) override {
+            maximum = std::max(maximum, size);
+            return DefaultAllocator::Reallocate(ptr, size);
+        }
+        uint64_t maximum{0};
+    };
+    class EvenLabels final : public vsag::Filter {
+    public:
+        [[nodiscard]] bool
+        CheckValid(int64_t label) const override {
+            return (label - 1000) % 6 == 0;
+        }
+        [[nodiscard]] float
+        ValidRatio() const override {
+            return 0.5F;
+        }
+    };
+
+    constexpr int64_t dim = 16;
+    constexpr int64_t topk = 8;
+    const auto count = GENERATE(1024, 8192);
+    const auto* const quantizer = GENERATE("fp32", "sq8");
+    auto json = MakeFp32HGraphJson(false);
+    json["graph_type"].SetString("nsw");
+    json["base_quantization_type"].SetString(quantizer);
+    json["use_mci"].SetBool(false);
+    json["use_reorder"].SetBool(false);
+    json["store_raw_vector"].SetBool(false);
+    json["support_duplicate"].SetBool(false);
+    json["use_attribute_filter"].SetBool(true);
+    auto index = MakeHGraphIndex(json, MakeCommonParam(dim, 1));
+
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> labels(count);
+    std::vector<vsag::AttributeSet> attrs(count);
+    vsag::AttributeValue<int32_t> even;
+    vsag::AttributeValue<int32_t> odd;
+    even.name_ = odd.name_ = "parity";
+    even.GetValue().push_back(0);
+    odd.GetValue().push_back(1);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = 1000 + 3 * i;
+        attrs[i].attrs_.push_back(i % 2 == 0 ? &even : &odd);
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = std::sin(static_cast<float>((i * 7919 + d * 1103) % 4093)) +
+                                   std::cos(static_cast<float>((i * 31 + d * 97) % 1237));
+        }
+    }
+    auto data = MakeFloatDataset(vectors, labels, dim, count);
+    data->AttributeSets(attrs.data());
+    REQUIRE(index->Build(data).has_value());
+    const auto query = MakeFloatQuery(vectors, dim);
+    std::vector<std::pair<float, int64_t>> expected;
+    for (int64_t i = 0; i < count; i += 2) {
+        const auto distance = index->CalcDistanceById(vectors.data(), labels[i]);
+        REQUIRE(distance.has_value());
+        expected.emplace_back(distance.value(), labels[i]);
+    }
+    std::sort(expected.begin(), expected.end());
+
+    for (const bool attribute : {false, true}) {
+        for (const float threshold : {0.75F, 1.0F}) {
+            TrackingAllocator allocator;
+            vsag::SearchRequest request;
+            request.query_ = query;
+            request.topk_ = topk;
+            request.search_allocator_ = &allocator;
+            request.params_str_ = fmt::format(
+                R"({{"hgraph":{{"ef_search":16,"brute_force_threshold":{}}}}})", threshold);
+            if (attribute) {
+                request.enable_attribute_filter_ = true;
+                request.attribute_filter_str_ = "parity = 0";
+            } else {
+                request.filter_ = std::make_shared<EvenLabels>();
+            }
+            const auto found = index->SearchWithRequest(request);
+            CAPTURE(count, quantizer, attribute, threshold, allocator.maximum);
+            REQUIRE(found.has_value());
+            REQUIRE(found.value()->GetDim() == topk);
+            CHECK(found.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("brute_force")");
+            for (int64_t i = 0; i < topk; ++i) {
+                CHECK(found.value()->GetIds()[i] == expected[i].second);
+                CHECK(std::abs(found.value()->GetDistances()[i] - expected[i].first) < 0.0001F);
+            }
+            // The same fixed bound applies as the matching set grows eightfold.
+            CHECK(allocator.maximum <= 4096);
+        }
+    }
+}
+
 TEST_CASE("HGraph single Add selects distinct live MCI candidates",
           "[ut][hgraph][mci][mci_add_candidates]") {
     const auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
@@ -573,6 +712,46 @@ TEST_CASE("HGraph scans hot fused records and batch reranks separate supplements
     }
     REQUIRE(matched > 0);
     REQUIRE(filtered.value()->GetDim() == matched);
+
+    // An explicit scan threshold must still honor the external supplement read budget.
+    // The accepted set may contain fewer than k elements, including zero.
+    class SparseLabels : public vsag::Filter {
+    public:
+        explicit SparseLabels(std::vector<int64_t> labels) : labels_(std::move(labels)) {
+        }
+        bool
+        CheckValid(int64_t label) const override {
+            return std::find(labels_.begin(), labels_.end(), label) != labels_.end();
+        }
+
+    private:
+        std::vector<int64_t> labels_;
+    };
+    const auto sparse_search =
+        R"({"hgraph":{"ef_search":96,"brute_force_threshold":1.0,"rabitq_rerank_candidates":5}})";
+    // PiPNN can build a disconnected directed graph on these synthetic IP vectors.
+    // Pick both labels from the unfiltered traversal's reachable component.
+    REQUIRE(candidates.value()->GetDim() >= 2);
+    for (const auto& index : {memory, disk}) {
+        for (const int size : {0, 2}) {
+            const auto* ids = candidates.value()->GetIds();
+            std::vector<int64_t> expected(ids, ids + size);
+            auto sparse =
+                index->KnnSearch(query, 5, sparse_search, std::make_shared<SparseLabels>(expected));
+            REQUIRE(sparse.has_value());
+            const auto result = sparse.value();
+            REQUIRE(result->GetDim() == size);
+            if (size > 0) {
+                std::vector<int64_t> actual(result->GetIds(), result->GetIds() + size);
+                std::sort(actual.begin(), actual.end());
+                std::sort(expected.begin(), expected.end());
+                REQUIRE(actual == expected);
+                const auto stats = vsag::JsonType::Parse(result->GetStatistics());
+                REQUIRE(stats["rabitq_filter_count"].GetUint64() > 0);
+                REQUIRE(stats["rabitq_full_count"].GetUint64() == 2);
+            }
+        }
+    }
 
     std::vector<int64_t> extra_id{1000 + count};
     std::vector<float> extra(vectors.begin() + dim, vectors.begin() + 2 * dim);
@@ -3256,4 +3435,312 @@ TEST_CASE("HGraph multi-row Add runs inline on its pool worker", "[ut][hgraph][a
     REQUIRE(result.has_value());
     REQUIRE(result.value().empty());
     REQUIRE(index->GetNumElements() == 4);
+}
+
+TEST_CASE("HGraph fused filters bound identity shortcuts during concurrent Add",
+          "[ut][hgraph][fused][concurrent][fused_filter_add]") {
+    BlockSizeLimitGuard block_size_limit_guard(256UL * 1024);
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 512;
+    const bool bitmap = GENERATE(false, true);
+    const bool duplicate = GENERATE(false, true);
+    const bool iterator = GENERATE(false, true);
+    CAPTURE(bitmap, duplicate, iterator);
+    auto params = MakeFp32HGraphJson(false);
+    params["support_duplicate"].SetBool(duplicate);
+    params["base_quantization_type"].SetString("rabitq");
+    params["precise_quantization_type"].SetString("rabitq");
+    params["use_reorder"].SetBool(true);
+    params["rabitq_bits_per_dim_base"].SetInt(3);
+    params["rabitq_bits_per_dim_precise"].SetInt(5);
+    params["rabitq_bits_per_dim_query"].SetInt(32);
+    params["rabitq_use_fht"].SetBool(true);
+    params["rabitq_fused_datacell"].SetBool(true);
+    params["resize_increase_count_bit"].SetUint64(10);
+    auto index = MakeHGraphIndex(params, MakeCommonParam(dim));
+    auto vectors = fixtures::generate_vectors(count, dim, false, 73);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, count)).has_value());
+    auto graph = std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    vsag::HGraphCodeWriteTestAccess::UseBottomLevelForAdd(*graph);
+    struct PausingFilter final : vsag::Filter {
+        PausingFilter(bool expose, bool pause_bitmap)
+            : expose_(expose), pause_bitmap_(pause_bitmap), bitmap_(1024, 1) {
+        }
+        bool
+        CheckValid(int64_t id) const override {
+            if (id == 1000000) {
+                new_label_checks.fetch_add(1);
+            }
+            return id >= 0 and id < 1024;
+        }
+        float
+        ValidRatio() const override {
+            if (not pause_bitmap_) {
+                Pause();
+            }
+            return 1.0F;
+        }
+        const uint8_t*
+        GetValidBitmap(uint64_t* size) const override {
+            if (pause_bitmap_) {
+                Pause();
+            }
+            if (size != nullptr) {
+                *size = expose_ ? bitmap_.size() : 0;
+            }
+            return expose_ ? bitmap_.data() : nullptr;
+        }
+        void
+        Pause() const {
+            entered.store(true);
+            while (not released.load()) {
+                std::this_thread::yield();
+            }
+        }
+        bool expose_;
+        bool pause_bitmap_;
+        std::vector<uint8_t> bitmap_;
+        mutable std::atomic<bool> entered{false};
+        std::atomic<bool> released{false};
+        mutable std::atomic<uint64_t> new_label_checks{0};
+    };
+    auto filter = std::make_shared<PausingFilter>(bitmap, bitmap and (duplicate or iterator));
+    auto query = vsag::Dataset::Make()->NumElements(1)->Dim(dim)->Owner(true)->Float32Vectors(
+        new float[dim]{});
+    auto added = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Owner(true)
+                     ->Ids(new int64_t[1]{1000000})
+                     ->Float32Vectors(new float[dim]{});
+    std::packaged_task<vsag::DatasetPtr()> search([index, query, filter, iterator] {
+        const std::string parameters =
+            R"({"hgraph":{"ef_search":512,"brute_force_threshold":0,"skip_ratio":0}})";
+        vsag::IteratorContext* iter_ctx = nullptr;
+        auto result = iterator ? index->KnnSearch(query, 1, parameters, filter, iter_ctx, false)
+                               : index->KnnSearch(query, 1, parameters, filter);
+        std::unique_ptr<vsag::IteratorContext> iter_owner(iter_ctx);
+        if (not result.has_value()) {
+            throw std::runtime_error(result.error().message);
+        }
+        return result.value();
+    });
+    auto searched = search.get_future();
+    std::thread search_thread(std::move(search));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (not filter->entered.load() and std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    const bool entered = filter->entered.load();
+    std::packaged_task<bool()> add([index, added] { return index->Add(added).has_value(); });
+    auto added_future = add.get_future();
+    std::thread add_thread(std::move(add));
+    const bool add_ready = added_future.wait_until(deadline) == std::future_status::ready;
+    if (add_ready) {
+        // Make the new row reachable deterministically while the query is paused in its hint.
+        vsag::HGraphCodeWriteTestAccess::ConnectAddedId(*graph, count);
+    }
+    filter->released.store(true);
+    const bool search_ready =
+        searched.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    if (add_ready) {
+        add_thread.join();
+    } else {
+        add_thread.detach();
+    }
+    if (search_ready) {
+        search_thread.join();
+    } else {
+        search_thread.detach();
+    }
+    REQUIRE(entered);
+    REQUIRE(add_ready);
+    REQUIRE(search_ready);
+    REQUIRE(added_future.get());
+    auto found = searched.get();
+    REQUIRE(found->GetDim() == 1);
+    CHECK(found->GetIds()[0] < count);
+    CHECK(filter->new_label_checks.load() > 0);
+}
+
+TEST_CASE("HGraph fused preparation excludes unfinished label slots",
+          "[ut][hgraph][fused][fused_filter_add]") {
+    BlockSizeLimitGuard block_size_limit_guard(256UL * 1024);
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 64;
+    auto params = MakeFp32HGraphJson(false);
+    params["support_duplicate"].SetBool(false);
+    params["base_quantization_type"].SetString("rabitq");
+    params["precise_quantization_type"].SetString("rabitq");
+    params["use_reorder"].SetBool(true);
+    params["rabitq_bits_per_dim_base"].SetInt(3);
+    params["rabitq_bits_per_dim_precise"].SetInt(5);
+    params["rabitq_bits_per_dim_query"].SetInt(32);
+    params["rabitq_use_fht"].SetBool(true);
+    params["rabitq_fused_datacell"].SetBool(true);
+    params["resize_increase_count_bit"].SetUint64(10);
+    auto index = MakeHGraphIndex(params, MakeCommonParam(dim));
+    auto vectors = fixtures::generate_vectors(count, dim, false, 73);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 1000000);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, count)).has_value());
+    auto graph = std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    vsag::HGraphCodeWriteTestAccess::ReserveFusedHole(*graph, count, 2000000);
+    struct TrackingFilter final : vsag::Filter {
+        bool
+        CheckValid(int64_t label) const override {
+            CHECK(label >= 1000000);
+            saw_reserved_label = saw_reserved_label or label == 2000000;
+            return label >= 1000000 and label < 1000512;
+        }
+        float
+        ValidRatio() const override {
+            return 1.0F;
+        }
+        mutable bool saw_reserved_label{false};
+    };
+    auto filter = std::make_shared<TrackingFilter>();
+    auto query = MakeFloatQuery(vectors, dim);
+    auto result = index->KnnSearch(
+        query, 1, R"({"hgraph":{"ef_search":32,"brute_force_threshold":0}})", filter);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == 1);
+    CHECK(not filter->saw_reserved_label);
+    CHECK(result.value()->GetIds()[0] >= 1000000);
+    CHECK(result.value()->GetIds()[0] < 1000512);
+}
+
+TEST_CASE("HGraph fused scans exclude holes from out-of-order Add workers",
+          "[ut][hgraph][fused][fused_filter_add][fused_scan_readiness]") {
+    BlockSizeLimitGuard block_size_limit_guard(256UL * 1024);
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 512;
+    auto params = MakeFp32HGraphJson(false);
+    params["support_duplicate"].SetBool(false);
+    params["base_quantization_type"].SetString("rabitq");
+    params["precise_quantization_type"].SetString("rabitq");
+    params["use_reorder"].SetBool(true);
+    params["rabitq_bits_per_dim_base"].SetInt(3);
+    params["rabitq_bits_per_dim_precise"].SetInt(5);
+    params["rabitq_bits_per_dim_query"].SetInt(32);
+    params["rabitq_use_fht"].SetBool(true);
+    params["rabitq_fused_datacell"].SetBool(true);
+    params["resize_increase_count_bit"].SetUint64(10);
+    auto index = MakeHGraphIndex(params, MakeCommonParam(dim));
+    auto vectors = fixtures::generate_vectors(count, dim, false, 73);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, count)).has_value());
+    auto graph = std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    std::vector<int64_t> added_labels{2000000, 2000001};
+    auto added = MakeFloatDataset(vectors, added_labels, dim, 2);
+    const auto slots = vsag::HGraphCodeWriteTestAccess::ReserveAddRows(*graph, added);
+    REQUIRE(slots.size() == 2);
+    CHECK(vsag::HGraphCodeWriteTestAccess::PendingCount(*graph) == 2);
+    // Schedule the higher worker first: both watermarks cover the still-unwritten lower row.
+    vsag::HGraphCodeWriteTestAccess::CompleteFusedRow(*graph, slots[1], vectors.data() + dim);
+    CHECK(vsag::HGraphCodeWriteTestAccess::Pending(*graph, slots[0]) != 0);
+    CHECK(vsag::HGraphCodeWriteTestAccess::Pending(*graph, slots[1]) == 0);
+    REQUIRE(index->GetNumElements() == count + 2);
+    struct LabelFilter final : vsag::Filter {
+        explicit LabelFilter(int64_t value) : wanted(value) {
+        }
+        bool
+        CheckValid(int64_t label) const override {
+            return label == wanted;
+        }
+        float
+        ValidRatio() const override {
+            return 0.0F;
+        }
+        int64_t wanted;
+    };
+    auto query = MakeFloatQuery(vectors, dim);
+    auto unfinished = index->KnnSearch(
+        query, 1, R"({"hgraph":{"ef_search":30}})", std::make_shared<LabelFilter>(added_labels[0]));
+    REQUIRE(unfinished.has_value());
+    CHECK(unfinished.value()->GetDim() == 0);
+    CHECK(vsag::JsonType::Parse(unfinished.value()->GetStatistics())["distance_evaluations"]
+              .GetUint64() == 0);
+    auto completed = index->KnnSearch(
+        query, 1, R"({"hgraph":{"ef_search":30}})", std::make_shared<LabelFilter>(added_labels[1]));
+    REQUIRE(completed.has_value());
+    REQUIRE(completed.value()->GetDim() == 1);
+    CHECK(completed.value()->GetIds()[0] == added_labels[1]);
+}
+
+TEST_CASE("HGraph fused predicate preparation preserves the query deadline",
+          "[ut][hgraph][fused][fused_filter_add][fused_preparation_timeout]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 512;
+    auto params = MakeFp32HGraphJson(false);
+    params["support_duplicate"].SetBool(false);
+    params["base_quantization_type"].SetString("rabitq");
+    params["precise_quantization_type"].SetString("rabitq");
+    params["use_reorder"].SetBool(true);
+    params["rabitq_bits_per_dim_base"].SetInt(3);
+    params["rabitq_bits_per_dim_precise"].SetInt(5);
+    params["rabitq_bits_per_dim_query"].SetInt(32);
+    params["rabitq_use_fht"].SetBool(true);
+    params["rabitq_fused_datacell"].SetBool(true);
+    auto index = MakeHGraphIndex(params, MakeCommonParam(dim));
+    auto vectors = fixtures::generate_vectors(count, dim, false, 73);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, count)).has_value());
+    struct RejectFilter final : vsag::Filter {
+        explicit RejectFilter(uint64_t sleep_at = 0) : sleep_at_(sleep_at) {
+        }
+        bool
+        CheckValid(int64_t) const override {
+            const auto checked = ++calls;
+            if (checked == sleep_at_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            }
+            return false;
+        }
+        float
+        ValidRatio() const override {
+            return 0.0F;
+        }
+        uint64_t sleep_at_;
+        mutable std::atomic<uint64_t> calls{0};
+    };
+    for (const int64_t query_count : {1, 2}) {
+        auto filter = std::make_shared<RejectFilter>();
+        auto query = vsag::Dataset::Make()
+                         ->NumElements(query_count)
+                         ->Dim(dim)
+                         ->Owner(false)
+                         ->Float32Vectors(vectors.data());
+        auto result =
+            index->KnnSearch(query, 1, R"({"hgraph":{"ef_search":30,"timeout_ms":0}})", filter);
+        REQUIRE(result.has_value());
+        CHECK(filter->calls.load() == 0);
+        CHECK(result.value()->GetStatistics({"is_timeout"})[0] == "true");
+        CHECK(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("timeout")");
+        if (query_count == 1) {
+            CHECK(result.value()->GetDim() == 0);
+        } else {
+            CHECK(result.value()->GetNumElements() == query_count);
+            REQUIRE(result.value()->GetDim() == 1);
+            CHECK(result.value()->GetIds()[0] == -1);
+            CHECK(result.value()->GetIds()[1] == -1);
+            CHECK(vsag::JsonType::Parse(result.value()->GetStatistics())["batch_routes"]["timeout"]
+                      .GetUint64() == 2);
+        }
+    }
+    // Let all 256 samples finish, then expire inside enumeration rather than in its hint.
+    auto slow = std::make_shared<RejectFilter>(266);
+    auto result = index->KnnSearch(
+        MakeFloatQuery(vectors, dim), 1, R"({"hgraph":{"ef_search":30,"timeout_ms":1000}})", slow);
+    REQUIRE(result.has_value());
+    CHECK(slow->calls.load() >= 266);
+    CHECK(slow->calls.load() <= 320);
+    CHECK(result.value()->GetDim() == 0);
+    CHECK(result.value()->GetStatistics({"is_timeout"})[0] == "true");
+    CHECK(vsag::JsonType::Parse(result.value()->GetStatistics())["distance_evaluations"]
+              .GetUint64() == 0);
 }
