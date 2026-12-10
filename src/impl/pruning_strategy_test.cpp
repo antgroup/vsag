@@ -832,6 +832,36 @@ TEST_CASE("Optimistic reverse edge linking via VSAG_OPTIMISTIC_EDGE",
         REQUIRE(out.size() <= 2);
         REQUIRE(not out.empty());
     }
+
+    // A validated full row rejects 4. Commit the splice and preserve 0 -> 2 via 4.
+    {
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{1, 2}, {}, {}, {}, {0}});
+        Vector<InnerIdType> forward(allocator.get());
+        forward = {0};
+        link_back_edges(4, forward, graph, provider, mutexes, allocator.get(), 1.0F, nullptr, true);
+        Vector<InnerIdType> row(allocator.get());
+        graph->GetNeighbors(0, row);
+        REQUIRE(row == Vector<InnerIdType>({4, 1}, allocator.get()));
+        graph->GetNeighbors(4, row);
+        REQUIRE(row == Vector<InnerIdType>({0, 2}, allocator.get()));
+    }
+
+    // The snapshot at 1 accepts 3, but its replacement keeps only 0 after pruning.
+    // Counting the stale acceptance would leave 3 without an incoming edge.
+    {
+        auto graph = std::make_shared<MutatingTestGraph>(
+            2, std::vector<std::vector<InnerIdType>>{{}, {2, 4}, {}, {1}, {}});
+        graph->SetNextReadMutation(1, {0, 2});
+        Vector<InnerIdType> forward(allocator.get());
+        forward = {1};
+        link_back_edges(3, forward, graph, provider, mutexes, allocator.get(), 1.0F, nullptr, true);
+        Vector<InnerIdType> row(allocator.get());
+        graph->GetNeighbors(1, row);
+        REQUIRE(row == Vector<InnerIdType>({0, 3}, allocator.get()));
+        graph->GetNeighbors(3, row);
+        REQUIRE(row == forward);
+    }
 }
 
 }  // namespace vsag

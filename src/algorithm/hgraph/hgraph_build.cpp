@@ -2019,7 +2019,9 @@ HGraph::refine_nodes_two_phase(
             this->bottom_graph_->InsertNeighborsById(inner_id, final_neighbors);
         }
 
-        // Install reverse edges for each selected neighbor (lock each independently)
+        // Other refinement workers can already reach inner_id and update its row.
+        // Prune under each target's lock. The unpublished-node splice cannot be used here.
+        // After refinement, connect_cache_misses checks entry reachability for missed IDs.
         Vector<InnerIdType> neighbors(allocator_);
         for (auto selected_neighbor : selected_neighbors) {
             if (selected_neighbor == inner_id) {

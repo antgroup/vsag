@@ -16,6 +16,7 @@
 #include "pruning_strategy.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdlib>
 
 #include "datacell/flatten_datacell.h"
@@ -134,6 +135,7 @@ splice_incoming_edge(InnerIdType cur_c,
                      const Vector<InnerIdType>& selected_neighbors,
                      Vector<InnerIdType>& kept,
                      const GraphInterfacePtr& graph) {
+    assert(std::find(kept.begin(), kept.end(), cur_c) == kept.end());
     const auto degree = graph->MaximumDegree();
     if (kept.size() < degree) {
         kept.push_back(cur_c);
@@ -147,6 +149,7 @@ splice_incoming_edge(InnerIdType cur_c,
     if (std::find(selected_neighbors.begin(), end, displaced) == end) {
         auto forward = selected_neighbors;
         if (forward.size() == degree) {
+            // Drop cur_c's farthest proposed edge. No pre-insertion path uses it.
             forward.front() = displaced;
         } else {
             forward.push_back(displaced);

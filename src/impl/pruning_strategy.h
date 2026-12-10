@@ -158,8 +158,11 @@ build_forward_links(InnerIdType cur_c,
  * @param alpha Diversity parameter for the heuristic.
  * @param pruning Optional policy. Full reverse lists adapt only when it is enabled and
  *        apply_to_reverse is set; lists with free slots still append directly.
- * @param ensure_incoming If every target rejects cur_c, splice it into the last target's
- *        list. Only for an unpublished node with its complete forward list.
+ * @param ensure_incoming Only for an unpublished cur_c with its complete forward list.
+ *        An empty selection is a no-op. If all selected targets reject cur_c, splice it
+ *        into the last target's list. To preserve a displaced edge, the splice may also
+ *        append the displaced neighbour to cur_c's forward row or replace its farthest
+ *        forward neighbour when the row is full.
  */
 void
 link_back_edges(InnerIdType cur_c,
