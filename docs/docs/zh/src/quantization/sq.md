@@ -6,6 +6,8 @@
 `src/quantization/scalar_quantization/scalar_quantizer.cpp` 与
 `scalar_quantizer_parameter.h`。
 
+两种位宽都选择训练范围内最近的重建值。正好位于两个重建值中间时取较大的码值，例如缩放后的 7.5 编码为 8。
+
 如果想要 SIMD 更友好、使用**全局** `[min, max]` 的变种，见
 [Uniform 标量量化](sq_uniform.md)。
 

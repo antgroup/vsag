@@ -49,7 +49,7 @@ TEST_CASE("BasicSearcher finds duplicate codes beyond the nearest SQ cosine cand
     // IDs 0 and 2 are identical A vectors; only IDs 0 and 1 are graph candidates.
     // Storage dedup probes ID 2 before writing its code, while ordinary Add stores it first.
     const auto query_is_stored = GENERATE(false, true);
-    const std::vector<float> vectors = {0.599F, 0.801F, 0.6F, 0.8F, 0.599F, 0.801F};
+    const std::vector<float> vectors = {0.65F, 0.8F, 0.69F, 0.8F, 0.65F, 0.8F};
     flatten->BatchInsertVector(vectors.data(), query_is_stored ? 3 : 2, nullptr);
     if (query_is_stored) {
         REQUIRE(flatten->CompareVectors(2, 0));

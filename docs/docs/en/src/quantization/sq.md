@@ -7,6 +7,9 @@ same implementation, parameterized by bit width, in
 `src/quantization/scalar_quantization/scalar_quantizer.cpp` and
 `scalar_quantizer_parameter.h`.
 
+Both encoders select the nearest reconstruction level within the trained range.
+Half steps round to the higher code. For example, a scaled level of 7.5 encodes as 8.
+
 For SIMD-friendlier variants with a **global** `[min, max]`, see
 [Scalar Uniform](sq_uniform.md).
 
