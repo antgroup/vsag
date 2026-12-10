@@ -1,7 +1,7 @@
 // Copyright 2024-present the vsag project
 // SPDX-License-Identifier: Apache-2.0
 
-#include "sindi_parallel_search.h"
+#include "impl/searcher/sindi_parallel_search.h"
 
 #include <algorithm>
 #include <array>
@@ -30,8 +30,8 @@ extern char** environ;
 
 #include "impl/allocator/safe_allocator.h"
 #include "impl/searcher/search_execution_context.h"
+#include "impl/searcher/sindi_cpu_timer.h"
 #include "sindi.h"
-#include "sindi_cpu_timer.h"
 #include "unittest.h"
 #include "vsag/engine.h"
 #include "vsag_exception.h"
@@ -303,7 +303,9 @@ TEST_CASE("SINDI rerank preserves candidate pairing across batch boundaries",
     IndexCommonParam common;
     common.allocator_ = allocator;
     common.metric_ = MetricType::METRIC_TYPE_IP;
-    common.search_resources_ = std::make_shared<SearchExecutionContext>(3);
+    common.search_resources_ = std::make_shared<SearchExecutionContext>(
+        3, GENERATE(SearchExecutionRelease::PHASE, SearchExecutionRelease::TASK));
+    common.search_resources_->fair_backfill = GENERATE(false, true);
     auto params = std::make_shared<SINDIParameter>();
     params->immutable = true;
     params->term_id_limit = 4;
@@ -354,7 +356,9 @@ TEST_CASE("SINDI parallel search preserves filtering and deterministic ties",
     IndexCommonParam common;
     common.allocator_ = allocator;
     common.metric_ = MetricType::METRIC_TYPE_IP;
-    common.search_resources_ = std::make_shared<SearchExecutionContext>(15);
+    common.search_resources_ = std::make_shared<SearchExecutionContext>(
+        15, GENERATE(SearchExecutionRelease::PHASE, SearchExecutionRelease::TASK));
+    common.search_resources_->fair_backfill = GENERATE(false, true);
     auto params = std::make_shared<SINDIParameter>();
     params->immutable = true;
     params->term_id_limit = 4;
@@ -778,6 +782,10 @@ TEST_CASE("SINDI cold resource contract child", "[.][SindiResourceCold]") {
         }
         return true;
     };
+    // Initialize generic threading separately: TSan can retain a housekeeping
+    // thread after the first std::async. This does not warm any VSAG search or
+    // query resource, whose exact thread-count deltas remain checked below.
+    std::async(std::launch::async, [] {}).get();
     const auto before = thread_count();
     const auto require_same_result = [](const DatasetPtr& actual, const DatasetPtr& expected) {
         REQUIRE(actual->GetDim() == expected->GetDim());
@@ -871,11 +879,15 @@ TEST_CASE("SINDI cold resource contract child", "[.][SindiResourceCold]") {
     }
     for (auto& future : queries) REQUIRE(future.get()->GetDim() == 8);
     queries.clear();
-    REQUIRE(wait_for_thread_count(prepared_threads));
+    const bool queries_restored = wait_for_thread_count(prepared_threads);
+    CAPTURE(prepared_threads, thread_count());
+    REQUIRE(queries_restored);
     // An unrelated index without the capability keeps serial behavior even now.
     require_same_result(old_index->KnnSearch(query, 8, parameters, nullptr), baseline);
     index.reset();
-    REQUIRE(wait_for_thread_count(prepared_threads));
+    const bool index_restored = wait_for_thread_count(prepared_threads);
+    CAPTURE(prepared_threads, thread_count());
+    REQUIRE(index_restored);
 }
 
 TEST_CASE("SINDI resource contract is checked in fresh processes", "[ut][SINDIParallel]") {
