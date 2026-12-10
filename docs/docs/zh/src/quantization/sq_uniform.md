@@ -5,6 +5,8 @@
 份缩放参数。这一权衡——逐维自适应能力略弱，但解码路径更简单——换来了
 显著更快的 SIMD 距离计算（`l2` 与 `ip`），并保持更紧凑的码布局。
 
+库向量和查询向量的每个坐标都取训练网格上最近的码值，恰好位于中点时取较大的码值。
+
 ![Uniform（全局范围）与逐维标量量化对比](../figures/quantization/sq-uniform-vs-perdim.svg)
 
 > 实现：`src/quantization/scalar_quantization/sq8_uniform_quantizer.cpp`、
