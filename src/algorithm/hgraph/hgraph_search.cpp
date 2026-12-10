@@ -1258,7 +1258,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         // MCI companion that is published for the current total count.
         // The entry-point validity is guarded by the hybrid_available runtime
         // check below. We do not assert(ep != INVALID_ENTRY_POINT) here because
-        // force_remove() (holding shared locks) can concurrently reset
+        // force_remove() (which takes an exclusive lock in hgraph_modify.cpp)
+        // can concurrently reset
         // entry_point_id_, and the non-hybrid bottom-graph search path must not
         // abort in debug/CI builds when that race fires.
         const bool hybrid_available =
