@@ -1,0 +1,59 @@
+name: PR CI Review Intake
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request:
+    branches: [main]
+    types: [synchronize, ready_for_review, converted_to_draft]
+
+permissions: {}
+
+jobs:
+  intake:
+    name: Record review or draft signal
+    # Separate workflow identity from pr-ci.yml so irrelevant, non-pilot, waiting,
+    # human Code Owner, or duplicate reviews never create a newer check suite under
+    # PR CI or reset a passing required PR CI Gate to Expected in the PR merge box.
+    # Designated reviewer IDs (vsag-bot=276218163, vsag-lgtm=39795306) mirror
+    # .github/ci-approval.json on canonical main.
+    if: >-
+      github.repository == 'antgroup/vsag' &&
+      github.event.pull_request.base.ref == 'main' &&
+      ((github.event_name == 'pull_request' &&
+        (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft')) ||
+       (github.event_name == 'pull_request_review' &&
+        (github.event.review.user.id == 276218163 || github.event.review.user.id == 39795306) &&
+        (github.event.action == 'dismissed' ||
+         github.event.review.state == 'approved' ||
+         github.event.review.state == 'changes_requested')))
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Emit intake signal
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf 'PR CI review intake signal: event=%s action=%s pr=#%s head=%s\n' \
+            "$EVENT_NAME" "$EVENT_ACTION" "$PR_NUMBER" "$HEAD_SHA"
+
+  cancel-superseded:
+    name: Record superseded push signal
+    # Because pr-ci.yml scopes rerun attempts (>= 2) per (PR, head_sha) so a stale-head
+    # rerun can never cancel a newer push, synchronize pushes emit a lightweight signal
+    # here so pr-ci-review-dispatch.yml cancels any still-active older-head PR CI runs.
+    if: >-
+      github.repository == 'antgroup/vsag' &&
+      github.event_name == 'pull_request' &&
+      github.event.action == 'synchronize' &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Emit superseded push signal
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf 'PR CI superseded push signal: pr=#%s head=%s\n' "$PR_NUMBER" "$HEAD_SHA"
