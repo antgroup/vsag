@@ -88,7 +88,7 @@ auto result = index->KnnSearch(
 | `pipnn_adaptive_pruning` | bool | `false` | 实验性逐点动态 alpha，仅用于 PiPNN 最终剪枝，要求 L2 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | 调整步长；启用时要求有限、非负、`alpha - 2*step > 0`，且 `alpha + 3*step` 有限 |
 | `pipnn_cng_reverse` | bool | `false` | 启用 PiPNN 批量构图的平方 L2 Alpha-CNG 剪枝和反向插边。启用后，分叶参数默认取 `[10, 3]`，构图精度默认取 `sq8_local`。 |
-| `pipnn_build_quantization_type` | string | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与多指令集 SIMD 加速，要求 `dim <= 65535`，仅影响初始 `Build`） |
+| `pipnn_build_quantization_type` | string | `"fp32"` | CPU PiPNN 初始 `Build` 默认使用无损路径。`"sq8_local"` 按向量做非对称 8-bit 量化。`"rabitq"` 复用 RaBitQ 8 位标量码构图，最后拆分为过滤码和补码。开启 `rabitq_fused_datacell=true` 时使用簇内残差码，并校正跨簇 L2 和 IP 距离。可设 `rabitq_fused_train_type="e_means"` 训练质心。要求 `fast_encode_rabitq=true`，不支持 PCA 降维、TQ 或存储槽去重。两种量化构图均要求 `dim <= 65535`，且不能开启 `pipnn_incremental_add`。 与 Alpha-CNG 搭配时，RaBitQ 用于生成候选，两轮剪枝均在输入向量上计算平方 L2 距离。 |
 | `use_reverse_edges` | bool | `false` | 跟踪入边，实现 O(1) 反向邻居查找；边存储约翻倍，且 `graph_storage_type: "compressed"` 不支持 |
 | `label_remap_type` | string | `"pg"` | label 到内部 ID 的 map 实现：`"pg"` 或 `"robin"`；恢复或组合兼容索引时应保持一致 |
 | `use_reorder` | bool | `false` | 是否额外保留一份高精度副本用于精排 |
@@ -102,6 +102,7 @@ auto result = index->KnnSearch(
 | `saq_segment_count` | int | `0` | SAQ 分段数；`0` 表示动态选择边界 |
 | `saq_random_rotation` | bool | `true` | 在每个 SAQ 分段内使用独立正交旋转 |
 | `rabitq_fused_datacell` | bool | `false` | 将底层 HGraph 节点与 RaBitQ split 编码融合到一条内存记录中；要求 L2/IP、flat 内存图、x 在 `[1, 4]` 的 RaBitQ x+y split 编码，并满足 [RaBitQ x+y split](../quantization/rabitq_split.md) 中的其他约束 |
+| `rabitq_fused_train_type` | string | `"kmeans"` | 设为 `"e_means"` 时，使用三轮 E-means 训练 16 个质心。要求 `rabitq_fused_datacell=true`。 |
 | `rabitq_fused_layout` | string | `inline` | 启用 fused RaBitQ 后，选择 `external_supplement` 可将 64 槽底层图和 filter 留在内存，把 supplement 独立存储并用于 KNN 批量精排。 |
 | `train_sample_count` | int | `65536` | 量化器训练的最大采样向量数；显式配置时最小为 `512` |
 | `build_thread_count` | int | `100` | 构建阶段并发线程数。设为 `1` 时，`Add` 和 NSW 图的 `Build` 逐条插入向量，即使索引持有 `Resource` 提供的线程池 |

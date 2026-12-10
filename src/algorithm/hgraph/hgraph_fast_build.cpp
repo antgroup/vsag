@@ -60,7 +60,8 @@ HGraphOptimizedBuildSession::HGraphOptimizedBuildSession(HGraph& hgraph) : hgrap
         return;
     }
 
-    FlattenOptimizedBuildContext context{hgraph.thread_pool_, hgraph.build_thread_count_};
+    FlattenOptimizedBuildContext context{
+        hgraph.thread_pool_, hgraph.build_thread_count_, hgraph.pipnn_param_.UsesRaBitQ()};
     if (not optimized_build_codes->BeginOptimizedBuild(context)) {
         return;
     }
@@ -109,8 +110,7 @@ HGraphBuildTaskGuard::~HGraphBuildTaskGuard() {
 
 std::optional<std::vector<int64_t>>
 HGraph::try_optimized_build(const DatasetPtr& data) {
-    if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
-        // PiPNN owns a one-shot parallel graph build and uses the normal flatten build path.
+    if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN && !pipnn_param_.UsesRaBitQ()) {
         return std::nullopt;
     }
 
@@ -118,6 +118,8 @@ HGraph::try_optimized_build(const DatasetPtr& data) {
     // changing the training behavior of the normal build path.
     HGraphOptimizedBuildSession session(*this);
     if (not session.Active()) {
+        CHECK_ARGUMENT(!pipnn_param_.UsesRaBitQ(),
+                       "PiPNN requires active RaBitQ scalar build storage");
         return std::nullopt;
     }
 
@@ -126,6 +128,8 @@ HGraph::try_optimized_build(const DatasetPtr& data) {
         result = this->add_impl(data);
     } else if (graph_type_ == GRAPH_TYPE_VALUE_ODESCENT) {
         result = this->build_by_odescent(data);
+    } else if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+        result = this->build_by_pipnn(data);
     } else {
         throw VsagException(ErrorType::INTERNAL_ERROR,
                             "optimized HGraph build received an unknown graph_type");

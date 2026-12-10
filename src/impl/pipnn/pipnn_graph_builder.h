@@ -34,6 +34,7 @@ inline constexpr char PIPNN_PARAMETER_CNG_REVERSE[] = "pipnn_cng_reverse";
 struct PiPNNIncrementalState;
 struct PiPNNProjectionState;
 class FlattenInterface;
+class RaBitQBuildRows;
 class Allocator;
 class SafeThreadPool;
 struct PiPNNBuildCache;
@@ -69,6 +70,14 @@ struct PiPNNGraphBuilderParameter {
     CanLoadIncremental(const PiPNNGraphBuilderParameter& stored) const;
     void
     Validate(uint64_t max_degree) const;
+    bool
+    UsesRaBitQ() const {
+        return build_quantization_type == QUANTIZATION_TYPE_VALUE_RABITQ;
+    }
+
+    static void
+    ValidateBuildCodes(const FlattenInterface& codes, uint64_t dim);
+
     void
     ValidateAddDistanceCodes(FlattenInterface& codes) const;
 };
@@ -91,6 +100,9 @@ public:
                       Allocator* allocator,
                       SafeThreadPool* thread_pool = nullptr,
                       uint64_t thread_count = 1);
+
+    void
+    SetBuildCodes(const FlattenInterface& codes);
 
     void
     Build(const GraphInterfacePtr& graph,
@@ -150,6 +162,7 @@ private:
                 const PiPNNBuildCache* imported_cache,
                 std::shared_ptr<PiPNNBuildCache>* exported_cache) const;
 
+    const RaBitQBuildRows* build_codes_{nullptr};
     PiPNNGraphBuilderParameter parameter_;
     uint64_t dimensions_;
     MetricType metric_;

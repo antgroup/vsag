@@ -50,6 +50,7 @@
 #include "rabitq_fused_code_storage.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
+#include "simd/rabitq_simd.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "type_helpers.h"
@@ -255,6 +256,7 @@ template <MetricType metric,
           typename QuantizerT = RaBitQuantizer<metric>>
 class RaBitQSplitDataCell : public FlattenInterface,
                             public FlattenOptimizedBuildInterface,
+                            public RaBitQBuildRows,
                             public FlattenPairwiseDistanceInterface,
                             public RaBitQSplitResidualOriginalQueryInterface,
                             public RaBitQSplitDataCellInterface,
@@ -278,6 +280,9 @@ public:
     };
 
 private:
+    static constexpr bool SUPPORTS_FUSED_METRIC =
+        metric == MetricType::METRIC_TYPE_L2SQR || metric == MetricType::METRIC_TYPE_IP;
+
     bool
     has_local_split_codes() const {
         return !optimized_build_active_ && !fused_code_storage_ && !external_filter_code_storage_ &&
@@ -1120,7 +1125,8 @@ public:
               const InnerIdType* idx,
               InnerIdType id_count,
               QueryContext* ctx = nullptr) override {
-        if (this->fused_code_storage_ != nullptr && !this->optimized_build_active_) {
+        if (this->fused_code_storage_ != nullptr &&
+            (!this->optimized_build_active_ || fused_build_meta_)) {
             // Fused residuals may belong to different clusters and have no global merged code.
             FlattenInterface::QueryById(result_dists, query_id, idx, id_count, ctx);
             this->add_distance_evaluations(ctx, id_count);
@@ -1620,9 +1626,45 @@ public:
     }
 
     bool
+    SupportsRaBitQBuildRows(uint64_t dim) const override {
+        if (fused_code_storage_ != nullptr && !SUPPORTS_FUSED_METRIC) {
+            return false;
+        }
+        const auto& q = bottom_quantizer();
+        return std::is_same_v<QuantizerT, BottomQuantizer> && q.SupportScalarCodeBuild() &&
+               q.FilterBits() + q.ReorderBits() == 8 && !q.UsesPcaForTraining() &&
+               q.GetDim() == dim && dim > 0 && dim <= 65535;
+    }
+
+    RaBitQBuildRow
+    GetRaBitQBuildRow(InnerIdType id) const override {
+        CHECK_ARGUMENT(optimized_build_active_ && id < optimized_build_code_sums_->size(),
+                       "invalid RaBitQ scalar build row");
+        // HGraph and Pyramid finish resizing, training and encoding before PiPNN snapshots
+        // these rows. Its synchronous Build joins all workers before finalization or abort.
+        // Until then the MemoryIO records, centroids and fused_build_meta_ must stay fixed.
+        bool release = false;
+        const auto* record = optimized_build_scalar_layout_->Read(id, release);
+        CHECK_ARGUMENT(record != nullptr && !release,
+                       "RaBitQ build requires direct scalar storage");
+        if (fused_build_meta_) {
+            const auto& meta = (*fused_build_meta_)[id];
+            auto row = fused_quantizers_[meta.cluster]->GetBuildRow(
+                record, (*optimized_build_code_sums_)[id]);
+            row.fused = &meta;
+            return row;
+        }
+        return bottom_quantizer().GetBuildRow(record, (*optimized_build_code_sums_)[id]);
+    }
+
+    bool
     BeginOptimizedBuild(const FlattenOptimizedBuildContext& context) override {
         if (this->optimized_build_active_ or
             not this->bottom_quantizer().SupportScalarCodeBuild()) {
+            return false;
+        }
+        const bool fused = context.build_fused_residuals && fused_code_storage_ != nullptr;
+        if (fused && !SupportsRaBitQBuildRows(common_param_.dim_)) {
             return false;
         }
         auto io_param = std::make_shared<MemoryIOParameter>();
@@ -1632,6 +1674,11 @@ public:
         if (this->max_capacity_ > 0) {
             build_codes->Resize(this->max_capacity_);
             code_sums->resize(this->max_capacity_, 0);
+        }
+        if (fused) {
+            auto metadata = std::make_unique<Vector<RaBitQFusedBuildMeta>>(allocator_);
+            metadata->resize(this->max_capacity_);
+            fused_build_meta_ = std::move(metadata);
         }
         this->optimized_build_scalar_layout_ = build_codes;
         this->optimized_build_code_sums_ = std::move(code_sums);
@@ -1648,10 +1695,8 @@ public:
             return;
         }
 
-        // HGraph writes cluster-residual fused codes directly into the node slab while the
-        // temporary scalar codes are used for graph construction. There is no ordinary split
-        // storage to materialize for this mode.
-        if (this->fused_code_storage_ != nullptr) {
+        // Other fused builders have already published their codes during insertion.
+        if (this->fused_code_storage_ != nullptr && !fused_build_meta_) {
             this->AbortOptimizedBuild();
             return;
         }
@@ -1660,10 +1705,12 @@ public:
         // no worker enters a concurrent reallocation path.
         const InnerIdType final_capacity =
             std::max(this->max_capacity_, this->total_count_.load(std::memory_order_relaxed));
-        if (not this->external_filter_code_storage_) {
-            this->x_bit_layout_->Resize(final_capacity);
+        if (!fused_build_meta_) {
+            if (not this->external_filter_code_storage_) {
+                this->x_bit_layout_->Resize(final_capacity);
+            }
+            this->supplement_layout_->Resize(final_capacity);
         }
-        this->supplement_layout_->Resize(final_capacity);
         this->max_capacity_ = final_capacity;
         this->split_layouts_deferred_ = false;
 
@@ -1675,6 +1722,14 @@ public:
                 if (not scalar_lease) {
                     throw VsagException(ErrorType::INTERNAL_ERROR,
                                         "failed to read temporary scalar RaBitQ build code");
+                }
+                if (fused_build_meta_) {
+                    const auto& meta = (*fused_build_meta_)[id];
+                    fused_quantizers_[meta.cluster]->PackFusedBuildRow(
+                        scalar_lease.Data(), meta, one_bit_code.data, supplement_code.data);
+                    fused_code_storage_->SetFusedCodes(
+                        id, meta.cluster, one_bit_code.data, supplement_code.data);
+                    continue;
                 }
                 this->bottom_quantizer().PackScalarCodeToSplitCode(
                     scalar_lease.Data(), one_bit_code.data, supplement_code.data);
@@ -1741,12 +1796,7 @@ public:
             finalize_range(0, this->total_count_.load(std::memory_order_relaxed));
         }
 
-        this->optimized_build_active_ = false;
-        this->optimized_build_scalar_layout_.reset();
-        this->optimized_build_code_sums_.reset();
-        this->optimized_build_record_size_ = 0;
-        this->refresh_prefetch_bytes();
-        this->optimized_build_context_ = {};
+        this->AbortOptimizedBuild();
     }
 
     void
@@ -1755,6 +1805,7 @@ public:
         this->optimized_build_active_ = false;
         this->optimized_build_scalar_layout_.reset();
         this->optimized_build_code_sums_.reset();
+        fused_build_meta_.reset();
         this->optimized_build_record_size_ = 0;
         this->refresh_prefetch_bytes();
         this->optimized_build_context_ = {};
@@ -1865,8 +1916,7 @@ public:
     // HNSW-compatible 1 + 7 codec, in which case the reconstruction path is used.
     bool
     compute_fused_pair_distance(InnerIdType id1, InnerIdType id2, float* distance) const {
-        if constexpr (metric != MetricType::METRIC_TYPE_IP and
-                      metric != MetricType::METRIC_TYPE_L2SQR) {
+        if constexpr (!SUPPORTS_FUSED_METRIC) {
             return false;
         }
         const uint64_t dim = static_cast<uint64_t>(common_param_.dim_);
@@ -1946,6 +1996,19 @@ public:
 
     float
     ComputePairVectors(InnerIdType id1, InnerIdType id2) override {
+        if (fused_code_storage_ != nullptr && !SUPPORTS_FUSED_METRIC) {
+            throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                                "fused RaBitQ pairwise distance does not support this metric");
+        }
+        if (fused_build_meta_) {
+            const auto a = GetRaBitQBuildRow(id1);
+            const auto b = GetRaBitQBuildRow(id2);
+            const auto dim = common_param_.dim_;
+            return a.FusedDistance(b,
+                                   RaBitQCodeCodeIP(a.code, b.code, dim),
+                                   dim,
+                                   metric == MetricType::METRIC_TYPE_IP);
+        }
         if (this->fused_code_storage_ != nullptr and not this->optimized_build_active_) {
             // Cheapest path first: the HNSW-compatible 1 + 7 codec can be compared directly in
             // the code domain, without reconstructing either float vector.
@@ -1967,11 +2030,7 @@ public:
             if constexpr (metric == MetricType::METRIC_TYPE_L2SQR) {
                 return FP32ComputeL2Sqr(vector1.data(), vector2.data(), dim);
             }
-            if constexpr (metric == MetricType::METRIC_TYPE_IP) {
-                return 1.0F - FP32ComputeIP(vector1.data(), vector2.data(), dim);
-            }
-            throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
-                                "fused RaBitQ pairwise distance does not support this metric");
+            return 1.0F - FP32ComputeIP(vector1.data(), vector2.data(), dim);
         }
         if (this->optimized_build_active_) {
             auto lease1 = this->optimized_build_scalar_layout_->Acquire(id1);
@@ -2011,6 +2070,9 @@ public:
             if (this->optimized_build_active_) {
                 this->optimized_build_scalar_layout_->Resize(new_capacity);
                 this->optimized_build_code_sums_->resize(new_capacity, 0);
+                if (fused_build_meta_) {
+                    fused_build_meta_->resize(new_capacity);
+                }
             }
             this->max_capacity_ = new_capacity;
             return;
@@ -2934,6 +2996,9 @@ public:
         memory += fused_centroids_.capacity() * sizeof(float);
         memory += fused_rotated_centroids_.capacity() * sizeof(float);
         memory += fused_centroid_sums_.capacity() * sizeof(float);
+        if (fused_build_meta_) {
+            memory += fused_build_meta_->capacity() * sizeof(RaBitQFusedBuildMeta);
+        }
         memory += fused_centroid_pair_ip_.capacity() * sizeof(float);
         return memory;
     }
@@ -2951,6 +3016,7 @@ public:
     std::shared_ptr<FixedLayout<SupplementIOTmpl>> supplement_layout_{nullptr};
     std::shared_ptr<FixedLayout<MemoryIO>> optimized_build_scalar_layout_{nullptr};
     std::unique_ptr<Vector<uint64_t>> optimized_build_code_sums_{nullptr};
+    std::unique_ptr<Vector<RaBitQFusedBuildMeta>> fused_build_meta_;
     FlattenOptimizedBuildContext optimized_build_context_{};
 
     Allocator* allocator_{nullptr};
@@ -3277,6 +3343,40 @@ private:
     }
 
     void
+    encode_fused_build_row(const float* input, InnerIdType id, uint8_t* scalar, uint64_t& sum) {
+        CHECK_ARGUMENT(fused_quantizers_.size() == K_FUSED_CLUSTER_COUNT, "missing fused codec");
+        auto& meta = (*fused_build_meta_)[id];
+        meta.cluster = NearestFusedCluster(input);
+        const auto& q = *fused_quantizers_[meta.cluster];
+        CHECK_ARGUMENT(q.EncodeFusedBuildRow(input, scalar, sum, meta),
+                       "failed to encode fused scalar row");
+        const uint64_t dim = q.GetDim();
+        const auto* own = fused_rotated_centroids_.data() + meta.cluster * dim;
+        const int64_t dot = RaBitQCodeCodeIP(scalar, scalar, dim);
+        const int64_t norm4 =
+            4 * dot - 1020LL * static_cast<int64_t>(sum) + 65025LL * static_cast<int64_t>(dim);
+        meta.norm_sq = 0.25 * norm4 * meta.scale * meta.scale;
+        // Shared rotation: precompute the terms involving the other row's centroid once.
+        // Form differences before accumulation so close, large centroids retain precision.
+        for (uint32_t j = 0; j < K_FUSED_CLUSTER_COUNT; ++j) {
+            const auto* other = fused_rotated_centroids_.data() + j * dim;
+            double term = 0;
+            if constexpr (metric == MetricType::METRIC_TYPE_IP) {
+                term = 0.5 * fused_centroid_pair_ip_[meta.cluster * K_FUSED_CLUSTER_COUNT + j];
+                for (uint64_t d = 0; d < dim; ++d) {
+                    term += meta.scale * (scalar[d] - 127.5) * other[d];
+                }
+            } else if (j != meta.cluster) {
+                for (uint64_t d = 0; d < dim; ++d) {
+                    const double delta = static_cast<double>(own[d]) - other[d];
+                    term += delta * (0.5 * delta + 2.0 * meta.scale * (scalar[d] - 127.5));
+                }
+            }
+            meta.terms[j] = static_cast<float>(term);
+        }
+    }
+
+    void
     write_encoded_vector(const float* vector, InnerIdType idx) {
         if (this->optimized_build_active_) {
             ByteBuffer scalar_code(this->optimized_build_record_size_, allocator_);
@@ -3284,8 +3384,10 @@ private:
             const float* bottom_input =
                 Accessor::PrepareBottomInput(*this->quantizer_, vector, transformed_input);
             uint64_t code_sum = 0;
-            if (not this->bottom_quantizer().EncodeOneToScalarCode(
-                    bottom_input, scalar_code.data, code_sum)) {
+            if (fused_build_meta_) {
+                encode_fused_build_row(bottom_input, idx, scalar_code.data, code_sum);
+            } else if (not this->bottom_quantizer().EncodeOneToScalarCode(
+                           bottom_input, scalar_code.data, code_sum)) {
                 throw VsagException(ErrorType::INTERNAL_ERROR,
                                     "failed to encode temporary scalar RaBitQ build code");
             }

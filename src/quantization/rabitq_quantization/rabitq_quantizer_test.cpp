@@ -2805,6 +2805,33 @@ TEST_CASE("RaBitQ FastScan32 helpers across filter_bits, MRQ, zero query, and me
     }
 }
 
+TEST_CASE("PiPNN rejects fused cosine before writing RaBitQ build codes",
+          "[ut][RaBitQuantizer][pipnn_rabitq]") {
+    constexpr uint64_t dim = 64;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    const uint64_t filter_bits = GENERATE(1U, 3U);
+    RaBitQuantizer<MetricType::METRIC_TYPE_COSINE> quantizer(
+        dim,
+        dim,
+        32,
+        8,
+        true,
+        false,
+        allocator.get(),
+        RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+        RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+        filter_bits,
+        true);
+    auto vectors = fixtures::generate_vectors(32, dim, true, 41);
+    REQUIRE(quantizer.TrainImpl(vectors.data(), 32));
+    std::vector<uint8_t> scalar(quantizer.GetScalarCodeSize(), 0x5a);
+    uint64_t sum = 17;
+    RaBitQFusedBuildMeta meta{};
+    REQUIRE_FALSE(quantizer.EncodeFusedBuildRow(vectors.data(), scalar.data(), sum, meta));
+    REQUIRE(sum == 17);
+    REQUIRE(std::all_of(scalar.begin(), scalar.end(), [](uint8_t byte) { return byte == 0x5a; }));
+}
+
 TEST_CASE("Fused affine encoding preserves split records across reused workspaces",
           "[ut][RaBitQuantizer][fused]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

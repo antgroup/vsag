@@ -25,6 +25,7 @@
 #include "index_common_param.h"
 #include "inner_string_params.h"
 #include "quantization/quantizer.h"
+#include "rabitq_build_row.h"
 #include "rabitq_quantizer_parameter.h"
 
 namespace vsag {
@@ -256,6 +257,18 @@ public:
                               uint8_t* supplement_code) const;
 
     bool
+    EncodeFusedBuildRow(const float* data,
+                        uint8_t* scalar,
+                        uint64_t& sum,
+                        RaBitQFusedBuildMeta& meta) const;
+
+    void
+    PackFusedBuildRow(const uint8_t* scalar,
+                      const RaBitQFusedBuildMeta& meta,
+                      uint8_t* filter,
+                      uint8_t* supplement) const;
+
+    bool
     EncodeFusedAffineSplit(const float* data,
                            uint8_t* filter,
                            uint8_t* supplement,
@@ -460,6 +473,27 @@ public:
     [[nodiscard]] bool
     SupportScalarCodeBuild() const {
         return SupportSplitCodeStorage() and fast_encode_rabitq_ and num_bits_per_dim_base_ > 1;
+    }
+
+    RaBitQBuildRow
+    GetBuildRow(const uint8_t* record, uint64_t sum) const {
+        const auto read = [&](uint64_t offset) {
+            float value;
+            std::memcpy(&value,
+                        record + ScalarCodeMetaOffset() + (offset - CodeMetaOffset()),
+                        sizeof(value));
+            return value;
+        };
+        float raw_norm = 0;
+        if constexpr (metric != MetricType::METRIC_TYPE_L2SQR) {
+            raw_norm = read(offset_raw_norm_);
+        }
+        return {record,
+                centroid_.data(),
+                static_cast<uint32_t>(sum),
+                read(offset_norm_),
+                read(offset_norm_code_),
+                raw_norm};
     }
 
     [[nodiscard]] uint64_t
@@ -844,6 +878,22 @@ private:
                         uint8_t* scalar_code,
                         uint64_t* code_sum,
                         RaBitQEncodeWorkspace& workspace) const;
+
+    void
+    copy_split_metadata(const uint8_t* scalar_code,
+                        uint8_t* one_bit_code,
+                        uint8_t* supplement_code) const;
+
+    void
+    write_hnsw_filter_metadata(const float* transformed_data, uint8_t* one_bit_code) const;
+
+    bool
+    encode_hnsw_supplement(const float* transformed_data,
+                           uint8_t* supplement_code,
+                           uint8_t* scalar) const;
+
+    void
+    pack_hnsw_supplement(const uint8_t* ex_codes, uint8_t* supplement_code) const;
 
     bool
     write_fused_affine_metadata(const float* transformed_data,

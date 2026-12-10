@@ -175,6 +175,11 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
     neighbors_mutex_ = std::make_shared<PointsMutex>(0, common_param.allocator_.get());
     this->basic_flatten_codes_ =
         FlattenInterface::MakeInstance(hgraph_param->base_codes_param, common_param);
+    if (pipnn_param_.UsesRaBitQ()) {
+        CHECK_ARGUMENT(!using_dedup_storage(),
+                       "PiPNN RaBitQ requires split storage without slot deduplication");
+        PiPNNGraphBuilderParameter::ValidateBuildCodes(*basic_flatten_codes_, common_param.dim_);
+    }
     if (has_precise_reorder()) {
         this->high_precise_codes_ =
             FlattenInterface::MakeInstance(hgraph_param->precise_codes_param, common_param);
