@@ -1,25 +1,32 @@
 'use strict';
 
-const PREFIX = 'vsag-ccache-v2-';
 const MAIN_REF = 'refs/heads/main';
 const CACHE_KEY = /^vsag-ccache-v2-(arm64-asan|x86-tsan-system|x86-tsan-nightly|x86-asan-(?:mkl|openblas-source|simd-(?:avx|sse|generic)))-[0-9a-f]{64}-[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])(?:-([0-9a-f]{40}))?$/;
+const MACOS_COMMIT_KEY = /^ccache-build-macos-[0-9a-f]{64}-[0-9a-f]{64}-week-[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])-[0-9a-f]{40}$/;
 const SHA_LANES = new Set(['arm64-asan', 'x86-asan-openblas-source', 'x86-tsan-nightly']);
 const MAX_PER_LANE = 2;
 const MAX_BYTES = 8 * 1024 ** 3;
+
+function managedLane(key) {
+  if (MACOS_COMMIT_KEY.test(key)) return 'macos-asan';
+  const match = CACHE_KEY.exec(key);
+  if (!match || (match[2] && !SHA_LANES.has(match[1]))) return null;
+  return match[1];
+}
 
 function retentionPlan(caches, maxBytes = MAX_BYTES) {
   const managed = [];
   const ids = new Set();
   for (const entry of caches) {
-    const match = entry.ref === MAIN_REF && CACHE_KEY.exec(entry.key);
-    if (!match || (match[2] && !SHA_LANES.has(match[1]))) continue;
+    const lane = entry.ref === MAIN_REF && managedLane(entry.key);
+    if (!lane) continue;
     if (!Number.isSafeInteger(entry.id) || entry.id <= 0 || ids.has(entry.id) ||
         !Number.isSafeInteger(entry.size_in_bytes) || entry.size_in_bytes < 0 ||
         !Number.isFinite(Date.parse(entry.created_at))) {
       throw new Error('Invalid hosted compiler cache inventory');
     }
     ids.add(entry.id);
-    managed.push({ ...entry, lane: match[1], created: Date.parse(entry.created_at) });
+    managed.push({ ...entry, lane, created: Date.parse(entry.created_at) });
   }
   managed.sort((a, b) => b.created - a.created || b.id - a.id);
   const laneCounts = new Map();
@@ -27,7 +34,8 @@ function retentionPlan(caches, maxBytes = MAX_BYTES) {
   const removed = [];
   for (const cache of managed) {
     const count = laneCounts.get(cache.lane) ?? 0;
-    if (count < MAX_PER_LANE) {
+    const limit = cache.lane === 'arm64-asan' ? 1 : MAX_PER_LANE;
+    if (count < limit) {
       laneCounts.set(cache.lane, count + 1);
       kept.push(cache);
     } else {
@@ -61,7 +69,7 @@ async function prune(github, core, context) {
       context.repo.owner !== 'antgroup' || context.repo.repo !== 'vsag' || context.ref !== MAIN_REF) {
     throw new Error('Compiler cache pruning is restricted to the canonical Nightly regression schedule');
   }
-  const params = { ...context.repo, ref: MAIN_REF, key: PREFIX, per_page: 100 };
+  const params = { ...context.repo, ref: MAIN_REF, per_page: 100 };
   const entries = await github.paginate(github.rest.actions.getActionsCacheList, params);
   const { kept, removed, retainedBytes } = retentionPlan(entries);
   for (const cache of removed) {
@@ -75,4 +83,4 @@ async function prune(github, core, context) {
   core.info(`Managed compiler caches: ${kept.length} retained (${retainedBytes} bytes), ${removed.length} retired`);
 }
 
-module.exports = { retentionPlan, prune };
+module.exports = { managedLane, retentionPlan, prune };

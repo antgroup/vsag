@@ -520,13 +520,14 @@ PRs, manual runs, and forks only restore these caches. Nightly TSan and Branch
 TSan use different build environments. The three Branch SIMD flags have separate
 keys. Nightly SIMD continues to use a per-job cache.
 
-Managed keys are `vsag-ccache-v2-<lane>-<configuration>-<UTC ISO week>`. A
-configuration fingerprints the build inputs, OS and compiler. A successful
-designated build saves only on an exact-key miss. Restore may seed a new week
-from the same configuration. ARM ASan also accepts the previous compatible key
-prefix during migration. The scheduled upstream Nightly prunes the managed
-`main` snapshots to two per lane and 8 GiB total after the publisher jobs.
-Legacy snapshots age out under GitHub's existing retention policy.
+Linux cache keys include the lane, build configuration and UTC ISO week. ARM64 ASan,
+source-OpenBLAS ASan and Nightly TSan append the commit SHA. New commits can restore
+the newest compatible snapshot. ARM64 ASan can also restore its legacy cache prefix.
+
+After publication, the scheduled upstream Nightly prunes managed main-branch Linux
+snapshots and macOS ASan commit snapshots to a combined **8 GiB**. It keeps at most
+one ARM64 ASan snapshot and two per other lane, removing older generations first
+under space pressure. Legacy macOS keys remain available for migration.
 
 ### Performance profile source and concurrency
 
