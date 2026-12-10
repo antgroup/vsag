@@ -146,7 +146,7 @@ FP16 或 BF16 的单向量存储码占 `2 * dim` 字节，FP32 则占 `4 * dim` 
 | `precise_quantization_type` | string | `"fp32"` | 精排使用的量化类型。与 `rabitq_bits_per_dim_precise` 配合设为 `"rabitq"` 时，可启用从 base storage 重排的 RaBitQ x+y split。 |
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ 底库存储码的每维位数。在 x+y split 模式下表示 `x`，即图遍历使用的 filter bits；范围为 `[1, 8]`。 |
 | `rabitq_bits_per_dim_precise` | int | 未设置 | RaBitQ split 的 `y` bits。和 `base_quantization_type: "rabitq"`、`precise_quantization_type: "rabitq"` 一起设置时，Pyramid 使用 split storage；`rabitq_bits_per_dim_base` 仍表示 `x`，且 `x + y <= 8`。 |
-| `rabitq_fused_datacell` | bool | `false` | 将根图的 64 个邻居槽、label、cluster ID 和 RaBitQ 短码放入同一条记录。需要 L2 或 IP、内存短码、`max_degree=64`、RaBitQ split 和精排。 |
+| `rabitq_fused_datacell` | bool | `false` | 将根图的 `max_degree` 个邻居槽、label、cluster ID 和 RaBitQ 短码放入同一条记录。需要 L2 或 IP、内存短码、RaBitQ split 和精排。 |
 | `rabitq_fused_train_type` | string | `"kmeans"` | 默认以 K-means++ 初始化并训练 16 个 RaBitQ 簇中心。设为 `"e_means"` 时使用 E-means，在训练样本上运行三轮。此选项仅作用于新训练的 fused 模型。 |
 | `rabitq_fused_layout` | string | 启用时为 `"external_supplement"` | 每个内部 ID 对应一份独立的 supplement 记录，可放内存或磁盘。全库根图 KNN 复用 fused 扫描和下界精排。路径子图保留自己的邻接表并共享向量码。多命名层级按名称字典序选择第一个根图保存融合记录。 |
 | `fast_encode_rabitq` | bool | `true` | 对 RaBitQ 底层或精排存储使用多 bit 快速编码器；设为 `false` 使用精确编码器 |
@@ -241,7 +241,7 @@ Pyramid 使用 split code 的 code-code 距离完成增量 FLAT→GRAPH 晋升�
 
 ### Pyramid fused split
 
-在 3+5 布局中，根图的每条内存记录保存 64 个邻居槽、外部标签、簇 ID 和 3-bit 过滤码。独立的 5-bit 补码可放在内存或磁盘。Pyramid 的融合布局仅支持 `external_supplement`，要求 L2 或内积、flat 根图、`max_degree=64`、开启精排，以及常驻内存的 RaBitQ 过滤码。使用原生 RaBitQ，关闭 PCA 和变换链。过滤码可选 1 到 4 位，补码至少 1 位，两者合计最多 8 位。HGraph 还支持 inline 布局。
+在 3+5 布局中，根图的每条内存记录保存 `max_degree` 个邻居槽、外部标签、簇 ID 和 3-bit 过滤码。独立的 5-bit 补码可放在内存或磁盘。Pyramid 的融合布局仅支持 `external_supplement`，要求 L2 或内积、flat 根图、开启精排，以及常驻内存的 RaBitQ 过滤码。度数按根图及构图算法支持的范围设置，加载快照时使用构建时的度数。使用原生 RaBitQ，关闭 PCA 和变换链。过滤码可选 1 到 4 位，补码至少 1 位，两者合计最多 8 位。HGraph 还支持 inline 布局。
 
 将以下配置传给 `CreateIndex("pyramid", …)`。PiPNN 构建底图，保留默认的 `pipnn_incremental_add=false` 时，ODescent 构建多层根图的上层导航图。量化器默认用 K-means 训练 16 个簇中心。如需使用 E-means，在构建前设置 `rabitq_fused_train_type="e_means"`。
 

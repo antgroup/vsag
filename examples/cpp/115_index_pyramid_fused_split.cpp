@@ -102,7 +102,7 @@ main() try {
         "dtype": "float32", "metric_type": "l2", "dim": 64,
         "index_param": {
             "graph_type": "pipnn", "root_graph_type": "multi_layer",
-            "graph_storage_type": "flat", "max_degree": 64, "no_build_levels": [1],
+            "graph_storage_type": "flat", "max_degree": 65, "no_build_levels": [1],
             "index_min_size": 8, "build_thread_count": 4,
             "base_io_type": "block_memory_io", "use_reorder": true,
             "base_quantization_type": "rabitq", "precise_quantization_type": "rabitq",

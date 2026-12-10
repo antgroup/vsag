@@ -947,10 +947,25 @@ FeedConjugateEdges(const std::shared_ptr<vsag::IndexImpl<vsag::HGraph>>& index, 
     return inserted;
 }
 
+TEST_CASE("HGraph external supplement rejects degrees outside the HGraph range",
+          "[ut][hgraph][external_supplement]") {
+    const auto degree = GENERATE(3, 129);
+    CAPTURE(degree);
+    auto json = MakeExternalSupplementHGraphJson();
+    json["max_degree"].SetInt(degree);
+    json["ef_construction"].SetInt(200);
+    REQUIRE_THROWS_WITH(MakeHGraphIndex(MakeCommonParam(64), json),
+                        Catch::Matchers::ContainsSubstring(
+                            fmt::format("max_degree({}) must in range[4, 128]", degree)));
+}
+
 TEST_CASE("HGraph restores a framed external supplement without seeking",
           "[ut][hgraph][external_supplement][parallel_deserialize]") {
     auto data = MakeTestData(64, 96);
     auto json = MakeExternalSupplementHGraphJson();
+    const auto degree = GENERATE(17, 64, 79);
+    CAPTURE(degree);
+    json["max_degree"].SetInt(degree);
     auto index = MakeHGraphIndex(MakeCommonParam(data.dim), json);
     REQUIRE(index->Build(MakeDataset(data)).has_value());
     FrameSerializeWriter writer;

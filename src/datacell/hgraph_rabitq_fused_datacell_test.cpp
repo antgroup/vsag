@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <string>
 
@@ -108,6 +109,39 @@ TEST_CASE("External fused records keep published bytes across a partial suppleme
     auto updated = graph.GetFullCodeView(1);
     REQUIRE(updated.cluster_id == 4);
     REQUIRE(std::memcmp(updated.supplement_code, next.data(), next.size()) == 0);
+}
+
+TEST_CASE("External fused adjacency uses every configured neighbor slot",
+          "[ut][external_supplement][HGraphRaBitQFusedDataCell]") {
+    constexpr uint32_t degree = 257;
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 64;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->max_degree_ = degree;
+    param->init_max_capacity_ = degree + 1;
+    auto cold = std::make_shared<FaultingSupplement>();
+    std::vector<uint8_t> filter(32, 0x5A), supplement(cold->STRIDE, 0xA5);
+    HGraphRaBitQFusedDataCell graph(param, filter.size(), cold->STRIDE, common, cold);
+    graph.SetNodeCodes(degree, 12345, 7, filter.data(), supplement.data());
+    Vector<InnerIdType> neighbors(degree, 0, common.allocator_.get());
+    std::iota(neighbors.begin(), neighbors.end(), InnerIdType{0});
+    graph.InsertNeighborsById(degree, neighbors);
+    auto overflow = neighbors;
+    overflow.push_back(degree);
+    REQUIRE_THROWS(graph.InsertNeighborsById(degree, overflow));
+
+    auto other = std::make_shared<FaultingSupplement>();
+    HGraphRaBitQFusedDataCell restored(param, filter.size(), other->STRIDE, common, other);
+    test_serializion(graph, restored);
+    Vector<InnerIdType> actual(common.allocator_.get());
+    restored.GetNeighbors(degree, actual);
+    REQUIRE(actual == neighbors);
+    REQUIRE(restored.GetLabel(restored.GetNodeRecord(degree)) == 12345);
+    const auto view = restored.GetFullCodeView(degree);
+    REQUIRE(view.cluster_id == 7);
+    REQUIRE(std::memcmp(view.one_bit_code, filter.data(), filter.size()) == 0);
+    REQUIRE(std::memcmp(view.supplement_code, supplement.data(), supplement.size()) == 0);
 }
 
 TEST_CASE("External fused code visits read only the requested supplement batches",
@@ -328,6 +362,12 @@ TEST_CASE("HGraph RaBitQ fused deserialize validates its wire layout",
     SECTION("constructor maximum degree") {
         graph_param->max_degree_ = 31;
         require_rejected(payload);
+    }
+
+    SECTION("constructor rejects zero degree") {
+        graph_param->max_degree_ = 0;
+        REQUIRE_THROWS(std::make_shared<HGraphRaBitQFusedDataCell>(
+            graph_param, one_bit_size, supplement_size, common_param));
     }
 
     SECTION("constructor rejects removal") {
