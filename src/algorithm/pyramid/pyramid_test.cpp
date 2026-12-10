@@ -439,7 +439,21 @@ namespace vsag {
 class PyramidDuplicateTestPeer {
 public:
     static void
-    CheckPiPNNGraphs(Pyramid& index, const float* vectors, uint64_t count) {
+    CheckIndependentPiPNNPaths(Pyramid& index) {
+        auto& root = *index.hierarchies_.begin()->second->root;
+        auto& parent = *root.children_.at("all");
+        auto& child = *parent.children_.at("nested");
+        REQUIRE(parent.graph_ != child.graph_);
+        Vector<InnerIdType> before(index.allocator_), after(index.allocator_);
+        parent.graph_->GetNeighbors(0, before);
+        REQUIRE_FALSE(before.empty());
+        child.graph_->InsertNeighborsById(0, after);
+        parent.graph_->GetNeighbors(0, after);
+        REQUIRE(after == before);
+    }
+
+    static void
+    CheckPiPNNGraphs(Pyramid& index, const float* vectors, uint64_t count, bool ordered = false) {
         const auto check_graph = [&](const GraphInterfacePtr& graph,
                                      Vector<InnerIdType> ids,
                                      float alpha) {
@@ -463,8 +477,10 @@ public:
             for (auto id : ids) {
                 graph->GetNeighbors(id, actual_neighbors);
                 expected->GetNeighbors(id, expected_neighbors);
-                std::sort(actual_neighbors.begin(), actual_neighbors.end());
-                std::sort(expected_neighbors.begin(), expected_neighbors.end());
+                if (!ordered) {
+                    std::sort(actual_neighbors.begin(), actual_neighbors.end());
+                    std::sort(expected_neighbors.begin(), expected_neighbors.end());
+                }
                 REQUIRE(actual_neighbors == expected_neighbors);
             }
         };
@@ -2122,6 +2138,72 @@ TEST_CASE("Pyramid PiPNN multi-layer root supports RaBitQ with SQ8 reorder",
             result->GetIds() + result->GetDim());
 }
 
+TEST_CASE("Pyramid PiPNN uses shared RaBitQ scalar rows for paths and routing",
+          "[ut][pyramid][pipnn][pipnn_rabitq]") {
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 513;
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ =
+        GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_IP);
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto p = vsag::JsonType::Parse(R"({
+        "graph_type":"pipnn", "pipnn_build_quantization_type":"rabitq",
+        "root_graph_type":"multi_layer", "base_quantization_type":"rabitq",
+        "precise_quantization_type":"rabitq", "use_reorder":true,
+        "rabitq_bits_per_dim_base":3, "rabitq_bits_per_dim_precise":5,
+        "rabitq_bits_per_dim_query":32, "fast_encode_rabitq":true,
+        "pipnn_max_leaf_size":48, "pipnn_min_leaf_size":8, "pipnn_leader_sample_rate":0.1,
+        "index_min_size":8, "max_degree":16, "build_thread_count":4
+    })");
+    const bool fused = GENERATE(false, true);
+    if (fused) {
+        p["rabitq_fused_datacell"].SetBool(true);
+        p["rabitq_fused_train_type"].SetString("e_means");
+        p["rabitq_fused_layout"].SetString("external_supplement");
+        p["max_degree"].SetInt(64);
+    }
+    using Index = vsag::IndexImpl<vsag::Pyramid>;
+    auto index = std::make_shared<Index>(p, common);
+    std::vector<int64_t> ids(count);
+    std::vector<float> data(dim * count);
+    std::vector<std::string> paths(count);
+    std::mt19937 rng(3479);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i == 1 ? 0 : i;
+        paths[i] = i % 2 ? "a/one" : "a/two";
+        for (int64_t j = 0; j < dim; ++j) data[i * dim + j] = (rng() & 1U) ? 1.F : -1.F;
+    }
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(count)
+                    ->Dim(dim)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(data.data())
+                    ->Paths(paths.data())
+                    ->Owner(false);
+    auto built = index->Build(base);
+    REQUIRE(built.has_value());
+    REQUIRE(built.value() == std::vector<int64_t>{0});
+    std::stringstream stream;
+    REQUIRE(index->SerializeStreaming(stream).has_value());
+    auto restored = std::make_shared<Index>(p, common);
+    REQUIRE(restored->DeserializeStreaming(stream).has_value());
+    for (int row : {73, 144}) {
+        auto query = vsag::Dataset::Make()
+                         ->NumElements(1)
+                         ->Dim(dim)
+                         ->Float32Vectors(data.data() + row * dim)
+                         ->Paths(&paths[row])
+                         ->Owner(false);
+        auto result = restored->KnnSearch(
+            query, 5, R"({"pyramid":{"ef_search":128,"subindex_ef_search":128}})");
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 5);
+        REQUIRE(result.value()->GetIds()[0] == ids[row]);
+    }
+}
+
 TEST_CASE("Pyramid PiPNN preserves vectors after duplicate label filtering",
           "[ut][pyramid][pipnn][optimized_build][duplicate_label_mapping]") {
     constexpr int64_t dim = 64;
@@ -3092,6 +3174,25 @@ TEST_CASE("Pyramid routes with native split precise codes or reuses raw vectors"
         REQUIRE(warm.CacheHitNodes() > 0);
         vsag::PyramidDuplicateTestPeer::CheckSeparatedRouteConnectivity(warm);
     }
+}
+
+TEST_CASE("Pyramid PiPNN preserves ordered rows and independent storage for repeated paths",
+          "[ut][pyramid][pipnn][pipnn_reuse]") {
+    constexpr uint64_t count = 512;
+    auto test = MakeRootPyramidIndex(
+        vsag::PYRAMID_ROOT_GRAPH_TYPE_MULTI_LAYER, false, vsag::GRAPH_TYPE_VALUE_PIPNN);
+    std::vector<float> vectors(count * PYRAMID_TEST_DIM);
+    FillRootVectors(vectors, count);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> paths(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        paths[i] = i % 2 == 0 ? "all/nested/even" : "all/nested/odd";
+    }
+    REQUIRE(test.index->Build(MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count))
+                .empty());
+    vsag::PyramidDuplicateTestPeer::CheckPiPNNGraphs(*test.index, vectors.data(), count, true);
+    vsag::PyramidDuplicateTestPeer::CheckIndependentPiPNNPaths(*test.index);
 }
 
 TEST_CASE("Pyramid adaptive PiPNN builds root bottom and path graphs",

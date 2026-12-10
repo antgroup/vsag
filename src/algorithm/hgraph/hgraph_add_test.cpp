@@ -994,6 +994,50 @@ TEST_CASE("HGraph Tune requires a complete source after Add",
     }
 }
 
+TEST_CASE("HGraph Add keeps an outlier reachable from a saturated cluster",
+          "[ut][hgraph][add][hgraph_outlier]") {
+    const bool orthogonal = GENERATE(false, true);
+    const bool dedup = GENERATE(false, true);
+    CAPTURE(orthogonal, dedup);
+    const int64_t count = orthogonal ? 64 : 4000;
+    const int64_t dim = orthogonal ? count : 3;
+    auto params = MakeFp32HGraphJson(false);
+    params["max_degree"].SetInt(16);
+    params["ef_construction"].SetInt(200);
+    params["support_duplicate"].SetBool(dedup);
+    auto index = MakeHGraphIndex(params, MakeCommonParam(dim));
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<float> vectors(count * dim, orthogonal ? 0.0F : 1.0F);
+    // Distinct unit vectors also saturate the degree bound with equal-distance edges.
+    if (orthogonal) {
+        for (int64_t i = 0; i < count; ++i) {
+            vectors[i * dim + i] = 1.0F;
+        }
+    }
+    auto built = index->Build(MakeFloatDataset(vectors, ids, dim, count));
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+    std::vector<float> outlier(dim, -1.0F);
+    if (not orthogonal) {
+        outlier = {777.0F, 0.0F, 0.0F};
+    }
+    std::vector<int64_t> label{999999};
+    auto added = index->Add(MakeFloatDataset(outlier, label, dim, 1));
+    REQUIRE(added.has_value());
+    REQUIRE(added.value().empty());
+    auto query = MakeFloatQuery(outlier, dim);
+    for (auto ef : {64, 1000, 4001}) {
+        CAPTURE(ef);
+        auto search = R"({"hgraph":{"ef_search":)" + std::to_string(ef) + "}}";
+        auto result = index->KnnSearch(query, 3, search);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 3);
+        CHECK(result.value()->GetIds()[0] == label.front());
+        CHECK(result.value()->GetDistances()[0] == 0.0F);
+    }
+}
+
 TEST_CASE("HGraph build_thread_count 1 inserts serially even with an attached pool",
           "[ut][hgraph][add]") {
     constexpr int64_t dim = 4;

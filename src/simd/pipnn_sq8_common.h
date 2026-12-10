@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1137,19 +1138,285 @@ quantized_robust_prune_generic(const uint8_t* q_data_u8,
     return selected_count;
 }
 
+inline float
+rabitq_distance(const RaBitQBuildRow& a,
+                const RaBitQBuildRow& b,
+                int64_t dot,
+                uint64_t dim,
+                MetricKind metric) {
+    if (a.fused != nullptr) {
+        if (metric == MetricKind::COSINE) [[unlikely]] {
+            throw std::invalid_argument("fused RaBitQ distances require L2 or IP");
+        }
+        return sanitize_distance(a.FusedDistance(b, dot, dim, metric == MetricKind::IP));
+    }
+    const float squared = a.SquaredDistance(b, dot, dim);
+    if (metric == MetricKind::L2_SQR) {
+        return std::max(0.F, sanitize_distance(squared));
+    }
+    return sanitize_distance(a.RecoverDistance(b, squared, metric == MetricKind::COSINE));
+}
+
+template <typename Backend>
+float
+rabitq_pair(const RaBitQBuildRow& a, const RaBitQBuildRow& b, uint64_t dim, MetricKind metric) {
+    // Scalar metadata follows the last code byte, so only issue full SIMD loads.
+    const auto end = dim - dim % Backend::PAD_ALIGN;
+    int64_t dot = Backend::Dot1x1RawB(a.code, b.code, end, end);
+    if constexpr (Backend::SIGNED_B) {
+        dot += 128LL * a.sum;
+    }
+    for (auto d = end; d < dim; ++d) {
+        dot += a.code[d] * (static_cast<int>(b.code[d]) - (Backend::SIGNED_B ? 128 : 0));
+    }
+    return rabitq_distance(a, b, dot, dim, metric);
+}
+
+// Compare four candidates against the immutable prefix of accepted neighbors.
+// Finish the tail and the dependencies within this batch in the original greedy order.
+template <typename Backend>
+uint32_t
+rabitq_robust_prune(const RaBitQBuildRow* rows,
+                    uint64_t dim,
+                    MetricKind metric,
+                    const uint32_t* ids,
+                    const float* distances,
+                    uint32_t count,
+                    uint32_t max_degree,
+                    float alpha,
+                    uint32_t* selected) {
+    const uint64_t capacity = std::min(count, max_degree);
+    if (capacity == 0) {
+        return 0;
+    }
+    const auto pad = align_pad(dim, Backend::PAD_ALIGN);
+    constexpr uint32_t tile = Backend::COL_TILE;
+    thread_local VnniScratch scratch;
+    if constexpr (Backend::SIGNED_B) {
+        scratch.EnsurePanels(capacity * pad);
+    }
+    const uint64_t slots = Backend::SIGNED_B ? 0 : capacity;
+    if (slots || dim != pad) {
+        scratch.EnsureU8((slots + (dim != pad ? 4 : 0)) * pad);
+    }
+    auto neighbor = [&](uint32_t slot) -> typename Backend::BPtr {
+        if constexpr (Backend::SIGNED_B) {
+            return scratch.panel_buf + slot * pad;
+        } else {
+            return scratch.u8_buf + slot * pad;
+        }
+    };
+    uint32_t kept = 0;
+    for (uint32_t begin = 0; begin < count; begin += 4) {
+        const uint32_t batch = std::min(4U, count - begin);
+        const uint8_t* codes[4];
+        for (uint32_t b = 0; b < batch; ++b) {
+            const auto* code = rows[ids[begin + b]].code;
+            if (dim != pad) {
+                // The borrowed scalar record ends in metadata, not zero padding.
+                auto* dst = scratch.u8_buf + (slots + b) * pad;
+                std::memcpy(dst, code, dim);
+                std::memset(dst + dim, 0, pad - dim);
+                code = dst;
+            }
+            codes[b] = code;
+        }
+        auto rejects = [&](uint32_t b, uint32_t slot, int64_t dot) {
+            const auto& candidate = rows[ids[begin + b]];
+            if constexpr (Backend::SIGNED_B) {
+                dot += 128LL * candidate.sum;
+            }
+            // Keep the same argument order and strict comparison as pair_distance.
+            const float d = rabitq_distance(rows[selected[slot]], candidate, dot, dim, metric);
+            return alpha * d < distances[begin + b];
+        };
+        uint32_t alive = (1U << batch) - 1U;
+        uint32_t first = 0;
+        if (batch == 4) {
+            for (; first + tile <= kept && alive; first += tile) {
+                typename Backend::BPtr panel[tile];
+                for (uint32_t j = 0; j < tile; ++j) {
+                    panel[j] = neighbor(first + j);
+                }
+                typename Backend::AccType dots[4][tile];
+                Backend::Dot4xN(codes, panel, dim, pad, dots);
+                for (uint32_t b = 0; b < 4; ++b) {
+                    if (!(alive & (1U << b))) {
+                        continue;
+                    }
+                    for (uint32_t j = 0; j < tile; ++j) {
+                        if (rejects(b, first + j, dots[b][j])) {
+                            alive &= ~(1U << b);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (uint32_t b = 0; b < batch; ++b) {
+            if (!(alive & (1U << b))) {
+                continue;
+            }
+            uint32_t slot = first;
+            for (; slot < kept; ++slot) {
+                if (rejects(b, slot, Backend::Dot1x1(codes[b], neighbor(slot), dim, pad))) {
+                    break;
+                }
+            }
+            if (slot != kept) {
+                continue;
+            }
+            selected[kept] = ids[begin + b];
+            if (++kept == capacity) {
+                return kept;
+            }
+            if constexpr (Backend::SIGNED_B) {
+                copy_and_flip_u8_to_i8(codes[b], scratch.panel_buf + slot * pad, pad);
+            } else {
+                std::memcpy(scratch.u8_buf + slot * pad, codes[b], pad);
+            }
+        }
+    }
+    return kept;
+}
+
+// Reuse the ISA's blocked dot products and Top-K storage. The scalar records have
+// metadata immediately after the code, so never include padding from the record.
+template <typename Backend, bool leaf>
+void
+rabitq_topk_impl(const RaBitQBuildRow* rows,
+                 const uint32_t* global_ids,
+                 const uint32_t* sources,
+                 uint64_t count,
+                 const uint32_t* targets,
+                 uint64_t width,
+                 uint64_t dim,
+                 MetricKind metric,
+                 uint32_t k,
+                 VnniScratch& scratch,
+                 uint32_t* assignments) {
+    const uint64_t pad = align_pad(dim, Backend::PAD_ALIGN);
+    scratch.EnsureMeta(width);
+    scratch.EnsureTopK(count, k);
+    std::fill_n(scratch.topk_count, count, 0);
+    std::fill_n(scratch.farthest_dist, count, INF_DIST);
+    if constexpr (Backend::SIGNED_B) {
+        scratch.EnsurePanels(width * pad);
+    }
+    // Gather only the current leaf/leader set, so each tile streams contiguous
+    // code bytes without the interleaved scalar metadata. Keep four tail rows.
+    scratch.EnsureU8((width + 4) * pad);
+    auto gather = [&](uint64_t index, const uint8_t* code) {
+        auto* dst = scratch.u8_buf + index * pad;
+        std::memcpy(dst, code, dim);
+        if (pad != dim)
+            std::memset(dst + dim, 0, pad - dim);
+        return dst;
+    };
+    thread_local std::vector<RaBitQBuildRow> packed;
+    packed.resize(width);
+    for (uint64_t j = 0; j < width; ++j) {
+        scratch.global_ids[j] = global_ids[targets[j]];
+        packed[j] = rows[targets[j]];
+        packed[j].code = gather(j, packed[j].code);
+        if constexpr (Backend::SIGNED_B) {
+            copy_and_flip_u8_to_i8(packed[j].code, scratch.panel_buf + j * pad, pad);
+        }
+    }
+    auto target = [&](uint64_t j) -> typename Backend::BPtr {
+        if constexpr (Backend::SIGNED_B) {
+            return scratch.panel_buf + j * pad;
+        } else {
+            return scratch.u8_buf + j * pad;
+        }
+    };
+    auto consider = [&](uint32_t i, uint32_t j, int64_t dot) {
+        const auto& a = leaf ? packed[i] : rows[sources[i]];
+        if constexpr (Backend::SIGNED_B) {
+            dot += 128LL * a.sum;
+        }
+        const float d = rabitq_distance(a, packed[j], dot, dim, metric);
+        if (leaf) {
+            if (d <= scratch.farthest_dist[i])
+                update_leaf_topk(i, j, d, k, scratch.global_ids, scratch);
+            if (d <= scratch.farthest_dist[j])
+                update_leaf_topk(j, i, d, k, scratch.global_ids, scratch);
+        } else if (d <= scratch.farthest_dist[i]) {
+            update_leader_topk(i, j, d, k, scratch.global_ids, scratch);
+        }
+    };
+    constexpr uint64_t tile = Backend::COL_TILE;
+    for (uint64_t i = 0; i < count; i += 4) {
+        const auto nr = std::min<uint64_t>(4, count - i);
+        const uint8_t* a[4];
+        for (uint64_t r = 0; r < nr; ++r) {
+            if constexpr (leaf) {
+                a[r] = packed[i + r].code;
+            } else {
+                const auto* code = rows[sources[i + r]].code;
+                a[r] = dim == pad ? code : gather(width + r, code);
+            }
+            if (leaf) {
+                for (uint64_t j = i + r + 1; j < i + nr; ++j)
+                    consider(i + r, j, Backend::Dot1x1(a[r], target(j), dim, pad));
+            }
+        }
+        uint64_t j = leaf ? i + nr : 0;
+        if (nr == 4) {
+            for (; j + tile <= width; j += tile) {
+                typename Backend::BPtr b[tile];
+                for (uint64_t c = 0; c < tile; ++c) b[c] = target(j + c);
+                typename Backend::AccType dots[4][tile];
+                Backend::Dot4xN(a, b, dim, pad, dots);
+                for (uint64_t r = 0; r < 4; ++r)
+                    for (uint64_t c = 0; c < tile; ++c) consider(i + r, j + c, dots[r][c]);
+            }
+        }
+        for (; j < width; ++j)
+            for (uint64_t r = 0; r < nr; ++r)
+                consider(i + r, j, Backend::Dot1x1(a[r], target(j), dim, pad));
+    }
+    if (leaf) {
+        for (uint64_t i = 0; i < count; ++i) sort_leaf_topk_row(i, k, scratch.global_ids, scratch);
+    } else {
+        write_sorted_assignments(count, k, scratch, scratch, assignments);
+    }
+}
+
+template <typename Backend>
+void
+rabitq_topk(const RaBitQBuildRow* rows,
+            const uint32_t* global_ids,
+            const uint32_t* sources,
+            uint64_t count,
+            const uint32_t* targets,
+            uint64_t width,
+            uint64_t dim,
+            MetricKind metric,
+            uint32_t k,
+            VnniScratch& scratch,
+            uint32_t* assignments) {
+    auto fn = assignments == nullptr ? &rabitq_topk_impl<Backend, true>
+                                     : &rabitq_topk_impl<Backend, false>;
+    fn(rows, global_ids, sources, count, targets, width, dim, metric, k, scratch, assignments);
+}
+
 #ifdef __cpp_constinit
 #define PIPNN_CONSTINIT constinit
 #else
 #define PIPNN_CONSTINIT
 #endif
 
-/// Subset of 5 quantized distance/panel kernels overridden by dot-product ISA overlays.
+/// Quantized distance and panel kernels overridden by dot-product ISA overlays.
 struct Sq8OverlayDispatch {
     QuantizedPairDistanceType quantized_pair_distance;
     QuantizedRobustPruneType quantized_robust_prune_panels;
     FusedLeafTopkType fused_leaf_topk_sq8_local;
     PackLeaderPanelsType pack_leader_panels_sq8_local;
     AssignStripeToLeadersType assign_stripe_to_leaders_sq8_local;
+    RaBitQTopKType rabitq_topk;
+    RaBitQPairType rabitq_pair;
+    RaBitQRobustPruneType rabitq_robust_prune;
 };
 
 template <typename Backend>
@@ -1161,6 +1428,9 @@ make_generic_sq8_overlay() {
         &fused_leaf_topk_generic<Backend>,
         &pack_leader_panels_generic<Backend>,
         &assign_stripe_to_leaders_generic<Backend>,
+        &rabitq_topk<Backend>,
+        &rabitq_pair<Backend>,
+        &rabitq_robust_prune<Backend>,
     };
 }
 
@@ -1190,6 +1460,9 @@ make_full_dispatch(QuantizeRowType quantize_row,
         sq8.fused_leaf_topk_sq8_local,
         sq8.pack_leader_panels_sq8_local,
         sq8.assign_stripe_to_leaders_sq8_local,
+        sq8.rabitq_topk,
+        sq8.rabitq_pair,
+        sq8.rabitq_robust_prune,
     };
 }
 

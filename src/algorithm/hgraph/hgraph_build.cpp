@@ -191,7 +191,8 @@ HGraph::train_codes_with_dataset(const DatasetPtr& train_data) {
         rabitq_split_codes_->TrainFusedCodec(
             fused_float_input(data_ptr, train_data->GetNumElements(), train_scratch),
             train_data->GetNumElements(),
-            K_FUSED_CLUSTER_COUNT);
+            K_FUSED_CLUSTER_COUNT,
+            std::static_pointer_cast<HGraphParameter>(create_param_ptr_)->fused_use_e_means);
         rabitq_fused_datacell_->SetCodecModel(rabitq_split_codes_->ExportFusedCodec());
     }
     if (has_precise_reorder()) {
@@ -327,7 +328,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         this->has_precise_reorder() &&
         !(use_pipnn && pipnn_param_.incremental_add && build_by_base_);
     auto need_sq8_build_data =
-        !(use_pipnn && pipnn_param_.add_use_codes) &&
+        !(use_pipnn && (pipnn_param_.add_use_codes || pipnn_param_.UsesRaBitQ())) &&
         need_temporary_sq8_build_data(this->basic_flatten_codes_, use_precise_for_build);
     FlattenInterfacePtr temporary_sq8_build_data = nullptr;
     if (need_sq8_build_data and raw_vector_ == nullptr) {
@@ -402,6 +403,9 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         auto label = labels[i];
         InnerIdType inner_id = inner_ids.at(cur_size);
         this->label_table_->Insert(inner_id, label);
+        if (rabitq_fused_datacell_ && pipnn_param_.UsesRaBitQ()) {
+            rabitq_fused_datacell_->SetLabel(inner_id, label);
+        }
         // Persist source_id alongside label so day2 ExportCache produces a
         // non-empty source_id_table_. Same array-indexing semantics as Add().
         if (source_id != nullptr && not source_id[i].empty()) {
@@ -440,7 +444,8 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         }
     }
 
-    if (this->rabitq_fused_datacell_ != nullptr and all_rows_are_valid and not inner_ids.empty()) {
+    if (this->rabitq_fused_datacell_ != nullptr && !pipnn_param_.UsesRaBitQ() &&
+        all_rows_are_valid && !inner_ids.empty()) {
         const bool use_parallel = this->thread_pool_ != nullptr and
                                   this->build_thread_count_ > 1 and
                                   not this->thread_pool_->IsCurrentThread();
@@ -519,6 +524,9 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                                         this->allocator_,
                                         this->thread_pool_.get(),
                                         this->build_thread_count_);
+        if (pipnn_parameter.UsesRaBitQ()) {
+            pipnn_builder.SetBuildCodes(*basic_flatten_codes_);
+        }
         if (pipnn_parameter.incremental_add) {
             auto incremental = std::make_unique<PiPNNAdd>();
             if (auto exact = PiPNNAdd::ExactStore(*this); !pipnn_param_.add_use_codes && exact) {
@@ -788,13 +796,15 @@ HGraph::prepare_fused_codes(const DatasetPtr& data) const {
             : sizeof(float);
     auto encode_range = [&](uint64_t begin, uint64_t end) {
         Vector<float> scratch(allocator_);
+        RaBitQEncodeWorkspace workspace(allocator_);
         for (uint64_t row = begin; row < end; ++row) {
             auto* code = encoded->codes.data() + row * encoded->stride;
             CHECK_ARGUMENT(rabitq_split_codes_->EncodeFused(
                                fused_float_input(vectors + row * dim * element_bytes, 1, scratch),
                                code,
                                code + encoded->one_bit_size,
-                               &encoded->clusters[row]),
+                               &encoded->clusters[row],
+                               &workspace),
                            "failed to encode fused RaBitQ node codes");
         }
     };
@@ -1098,7 +1108,7 @@ HGraph::insert_persistent_codes_unlocked(const void* data,
                                                    preencoded->cluster_id,
                                                    preencoded->one_bit_code,
                                                    preencoded->supplement_code);
-    } else {
+    } else if (!(optimized_build_codes_ && pipnn_param_.UsesRaBitQ())) {
         this->sync_fused_node_codes(inner_id, data);
     }
     if (has_precise_reorder()) {
@@ -1414,7 +1424,8 @@ HGraph::publish_unique_to_bottom_graph(InnerIdType inner_id,
                                      neighbors_mutex_,
                                      allocator_,
                                      alpha_,
-                                     &adaptive_pruning_);
+                                     &adaptive_pruning_,
+                                     /*ensure_incoming=*/true);
         return;
     }
     bottom_graph_->InsertNeighborsById(inner_id, Vector<InnerIdType>(allocator_));
@@ -2062,7 +2073,9 @@ HGraph::refine_nodes_two_phase(
             this->bottom_graph_->InsertNeighborsById(inner_id, final_neighbors);
         }
 
-        // Install reverse edges for each selected neighbor (lock each independently)
+        // Other refinement workers can already reach inner_id and update its row.
+        // Prune under each target's lock. The unpublished-node splice cannot be used here.
+        // After refinement, connect_cache_misses checks entry reachability for missed IDs.
         Vector<InnerIdType> neighbors(allocator_);
         for (auto selected_neighbor : selected_neighbors) {
             if (selected_neighbor == inner_id) {

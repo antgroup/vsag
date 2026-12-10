@@ -15,6 +15,8 @@
 
 #include "pruning_strategy.h"
 
+#include <algorithm>
+#include <cassert>
 #include <cstdlib>
 
 #include "datacell/flatten_datacell.h"
@@ -124,6 +126,37 @@ select_reverse_edges(const DistHeapPtr& edges,
         return;
     }
     select_edges_by_heuristic(edges, max_size, distance_provider, allocator, alpha);
+}
+
+// Called under the last target's lock, before any target has made cur_c reachable.
+// The forward row is therefore still private, just as in build_forward_links().
+void
+splice_incoming_edge(InnerIdType cur_c,
+                     const Vector<InnerIdType>& selected_neighbors,
+                     Vector<InnerIdType>& kept,
+                     const GraphInterfacePtr& graph) {
+    assert(std::find(kept.begin(), kept.end(), cur_c) == kept.end());
+    const auto degree = graph->MaximumDegree();
+    if (kept.size() < degree) {
+        kept.push_back(cur_c);
+        return;
+    }
+
+    // Both heaps drain farthest first. Preserve the path to the displaced neighbor
+    // via cur_c, even if this was its only incoming edge.
+    const auto displaced = kept.front();
+    const auto end = selected_neighbors.end();
+    if (std::find(selected_neighbors.begin(), end, displaced) == end) {
+        auto forward = selected_neighbors;
+        if (forward.size() == degree) {
+            // Drop cur_c's farthest proposed edge. No pre-insertion path uses it.
+            forward.front() = displaced;
+        } else {
+            forward.push_back(displaced);
+        }
+        graph->InsertNeighborsById(cur_c, forward);
+    }
+    kept.front() = cur_c;
 }
 
 }  // namespace
@@ -250,14 +283,29 @@ link_back_edges(InnerIdType cur_c,
                 const MutexArrayPtr& neighbors_mutexes,
                 Allocator* allocator,
                 float alpha,
-                const AdaptivePruningParameter* pruning) {
+                const AdaptivePruningParameter* pruning,
+                bool ensure_incoming) {
     PairwiseDistanceComputer pairwise_distance(distance_provider, allocator);
     const uint64_t max_size = graph->MaximumDegree();
+    bool needs_incoming = ensure_incoming;
     for (auto selected_neighbor : selected_neighbors) {
         if (selected_neighbor == cur_c) {
             throw VsagException(ErrorType::INTERNAL_ERROR,
                                 "Trying to connect an element to itself");
         }
+
+        // Only committed lists count. In particular, a stale optimistic snapshot must
+        // not suppress the fallback. Both paths call this under the target's lock.
+        auto publish_pruned = [&](Vector<InnerIdType>& kept) {
+            if (needs_incoming) {
+                if (std::find(kept.begin(), kept.end(), cur_c) != kept.end()) {
+                    needs_incoming = false;
+                } else if (selected_neighbor == selected_neighbors.back()) {
+                    splice_incoming_edge(cur_c, selected_neighbors, kept, graph);
+                }
+            }
+            graph->InsertNeighborsById(selected_neighbor, kept);
+        };
 
         // Reference path: the whole read-modify-write under the neighbour lock.
         auto locked_update = [&]() {
@@ -273,6 +321,7 @@ link_back_edges(InnerIdType cur_c,
             if (sz < max_size) {
                 neighbors.emplace_back(cur_c);
                 graph->InsertNeighborsById(selected_neighbor, neighbors);
+                needs_incoming = false;
                 return;
             }
 
@@ -298,7 +347,7 @@ link_back_edges(InnerIdType cur_c,
                 cand_neighbors.emplace_back(candidates->Top().second);
                 candidates->Pop();
             }
-            graph->InsertNeighborsById(selected_neighbor, cand_neighbors);
+            publish_pruned(cand_neighbors);
         };
 
         if (not optimistic_edge_on()) {
@@ -330,6 +379,7 @@ link_back_edges(InnerIdType cur_c,
                 if (cur.size() == snap_sz) {
                     cur.emplace_back(cur_c);
                     graph->InsertNeighborsById(selected_neighbor, cur);
+                    needs_incoming = false;
                     appended = true;
                 }
             }
@@ -364,7 +414,7 @@ link_back_edges(InnerIdType cur_c,
                 (cur.size() == snap_sz and
                  std::equal(cur.begin(), cur.end(), snapshot.begin(), snapshot.end()));
             if (snapshot_still_valid) {
-                graph->InsertNeighborsById(selected_neighbor, cand_neighbors);
+                publish_pruned(cand_neighbors);
             }
         }
         if (not snapshot_still_valid) {
@@ -383,7 +433,8 @@ mutually_connect_new_element(InnerIdType cur_c,
                              const MutexArrayPtr& neighbors_mutexes,
                              Allocator* allocator,
                              float alpha,
-                             const AdaptivePruningParameter* pruning) {
+                             const AdaptivePruningParameter* pruning,
+                             bool ensure_incoming) {
     Vector<InnerIdType> selected_neighbors(allocator);
     const auto next_closest_entry_point = build_forward_links(cur_c,
                                                               top_candidates,
@@ -400,7 +451,8 @@ mutually_connect_new_element(InnerIdType cur_c,
                     neighbors_mutexes,
                     allocator,
                     alpha,
-                    pruning);
+                    pruning,
+                    ensure_incoming);
 
     return next_closest_entry_point;
 }
@@ -434,7 +486,8 @@ mutually_connect_new_element(InnerIdType cur_c,
                              const MutexArrayPtr& neighbors_mutexes,
                              Allocator* allocator,
                              float alpha,
-                             const AdaptivePruningParameter* pruning) {
+                             const AdaptivePruningParameter* pruning,
+                             bool ensure_incoming) {
     FlattenDistanceProvider distance_provider(flatten, nullptr);
     return mutually_connect_new_element(cur_c,
                                         top_candidates,
@@ -443,7 +496,8 @@ mutually_connect_new_element(InnerIdType cur_c,
                                         neighbors_mutexes,
                                         allocator,
                                         alpha,
-                                        pruning);
+                                        pruning,
+                                        ensure_incoming);
 }
 
 }  // namespace vsag

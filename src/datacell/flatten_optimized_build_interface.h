@@ -24,10 +24,24 @@
 namespace vsag {
 
 class SafeThreadPool;
+struct RaBitQBuildRow;
+
+// Only full-dimensional 8-bit split stores can expose this representation.
+class RaBitQBuildRows {
+public:
+    virtual ~RaBitQBuildRows() = default;
+
+    virtual bool
+    SupportsRaBitQBuildRows(uint64_t dim) const = 0;
+
+    virtual RaBitQBuildRow
+    GetRaBitQBuildRow(InnerIdType id) const = 0;
+};
 
 struct FlattenOptimizedBuildContext {
     std::shared_ptr<SafeThreadPool> thread_pool{nullptr};
     uint64_t thread_count{1};
+    bool build_fused_residuals{false};
 };
 
 DEFINE_POINTER(FlattenOptimizedBuildInterface);

@@ -23,6 +23,7 @@
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <tuple>
 
 #include "allocator/memory_record_allocator.h"
 #include "flatten_datacell_parameter.h"
@@ -30,6 +31,8 @@
 #include "hgraph_rabitq_fused_datacell.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/distance_provider_for_graph.h"
+#include "impl/pipnn/pipnn_build_cache.h"
+#include "impl/pipnn/pipnn_graph_builder.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "index_common_param.h"
 #include "io/buffer_io/buffer_io.h"
@@ -174,6 +177,182 @@ TEST_CASE("RaBitQ split interface queries with filter IP hints", "[ut][RaBitQSpl
     }
     REQUIRE(fallback_statistics.rabitq_full_count.load() == query_count);
     REQUIRE(fallback_statistics.rabitq_reorder_hint_full_count.load() == query_count - 1);
+}
+
+// Replay the unpruned reservoir through the original greedy rule. Use non-identity
+// IDs to check both the tie breaker and the local-to-graph ID conversion.
+static void
+CheckFusedGraphPruning(const IndexCommonParam& common,
+                       const GraphInterfacePtr& graph,
+                       const FlattenInterfacePtr& flatten,
+                       const float* vectors,
+                       uint32_t count) {
+    auto* allocator = common.allocator_.get();
+    Vector<InnerIdType> ids(allocator);
+    Vector<const float*> input(allocator);
+    std::vector<std::string> sources;
+    for (InnerIdType i = 0; i < count; ++i) {
+        const auto id = count - i - 1;
+        ids.push_back(id);
+        input.push_back(vectors + id * common.dim_);
+        sources.push_back(std::to_string(id));
+    }
+    PiPNNGraphBuilderParameter p;
+    p.build_quantization_type = "rabitq";
+    p.alpha = 1.2F;
+    p.leaf_neighbor_count = 16;
+    PiPNNGraphBuilder builder(p, common.dim_, common.metric_, allocator);
+    builder.SetBuildCodes(*flatten);
+    std::shared_ptr<PiPNNBuildCache> cache;
+    builder.Build(graph, ids, input, &sources, nullptr, &cache);
+    REQUIRE(cache != nullptr);
+    Vector<InnerIdType> expected(allocator), actual(allocator);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto source = ids[i];
+        CAPTURE(source);
+        std::vector<std::tuple<uint16_t, uint32_t, InnerIdType>> ordered;
+        for (auto j = cache->offsets[i]; j < cache->offsets[i + 1]; ++j) {
+            const auto id = ids[cache->targets[j]];
+            ordered.emplace_back(cache->distances[j], source < id ? id - source : source - id, id);
+        }
+        std::sort(ordered.begin(), ordered.end());
+        expected.clear();
+        for (const auto& [key, gap, id] : ordered) {
+            const auto distance = generic::BF16ToFloat(key & 0x8000U ? key ^ 0x8000U : ~key);
+            if (std::none_of(expected.begin(), expected.end(), [&](InnerIdType neighbor) {
+                    return p.alpha * flatten->ComputePairVectors(neighbor, id) < distance;
+                })) {
+                expected.push_back(id);
+                if (expected.size() == graph->MaximumDegree()) {
+                    break;
+                }
+            }
+        }
+        graph->GetNeighbors(source, actual);
+        REQUIRE_FALSE(expected.empty());
+        REQUIRE(actual == expected);
+    }
+}
+
+TEST_CASE("PiPNN fused scalar distances and deferred split match E-means records",
+          "[ut][RaBitQSplitDataCell][pipnn_rabitq]") {
+    const auto metric = GENERATE(
+        MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_IP, MetricType::METRIC_TYPE_COSINE);
+    const int bits = GENERATE(1, 2, 3, 4);
+    const uint64_t dim = GENERATE(64, 96);
+    CAPTURE(metric, bits, dim);
+    constexpr InnerIdType count = 64;
+    auto json = JsonType::Parse(R"({
+        "codes_type":"rabitq_split", "io_params":{"type":"memory_io"},
+        "quantization_params":{"type":"rabitq", "rabitq_version":"split",
+            "rabitq_bits_per_dim_query":32, "rabitq_bits_per_dim_base":8,
+            "rabitq_bits_per_dim_filter":3, "fast_encode_rabitq":true, "use_fht":true}
+    })");
+    json["quantization_params"]["rabitq_bits_per_dim_filter"].SetInt(bits);
+    json["quantization_params"]["use_fht"].SetBool(dim == 64);
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(json);
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = dim;
+    common.metric_ = metric;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 31);
+    if (metric == MetricType::METRIC_TYPE_L2SQR) {
+        // Duplicate a large vector to expose cancellation between residual norms and dot products.
+        for (auto& value : vectors) {
+            value *= 16384.F;
+        }
+        std::copy_n(vectors.data(), dim, vectors.data() + (count - 1) * dim);
+    }
+    auto flatten = FlattenInterface::MakeInstance(param, common);
+    auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(flatten);
+    auto build = std::dynamic_pointer_cast<FlattenOptimizedBuildInterface>(flatten);
+    auto rows = std::dynamic_pointer_cast<RaBitQBuildRows>(flatten);
+    auto gp = std::make_shared<GraphDataCellParameter>();
+    gp->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    gp->max_degree_ = 8;
+    gp->init_max_capacity_ = count;
+    auto graph = std::make_shared<HGraphRaBitQFusedDataCell>(
+        gp, split->OneBitCodeSize(), split->SupplementCodeSize(), common);
+    REQUIRE(rows->SupportsRaBitQBuildRows(dim));
+    split->AttachFusedCodeStorage(graph.get());
+    if (metric == MetricType::METRIC_TYPE_COSINE) {
+        REQUIRE_FALSE(rows->SupportsRaBitQBuildRows(dim));
+        REQUIRE_THROWS_AS(PiPNNGraphBuilderParameter::ValidateBuildCodes(*flatten, dim),
+                          VsagException);
+        REQUIRE_FALSE(build->BeginOptimizedBuild({nullptr, 1, true}));
+        REQUIRE_FALSE(build->IsOptimizedBuildActive());
+        try {
+            flatten->ComputePairVectors(0, 1);
+            FAIL("fused cosine must be rejected before accessing either row");
+        } catch (const VsagException& error) {
+            REQUIRE(error.error_.type == ErrorType::UNSUPPORTED_INDEX_OPERATION);
+        }
+        return;
+    }
+    REQUIRE(build->BeginOptimizedBuild({nullptr, 1, true}));
+    flatten->Train(vectors.data(), count);
+    split->TrainFusedCodec(vectors.data(), count, K_FUSED_CLUSTER_COUNT, true);
+    flatten->Resize(count);
+    flatten->BatchInsertVector(vectors.data(), count);
+    std::vector<float> distances(count * count);
+    std::vector<InnerIdType> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::array<uint32_t, count> clusters{};
+    for (InnerIdType i = 0; i < count; ++i) {
+        const auto row = rows->GetRaBitQBuildRow(i);
+        REQUIRE(row.fused != nullptr);
+        clusters[i] = row.fused->cluster;
+        flatten->QueryById(distances.data() + i * count, i, ids.data(), count);
+    }
+    if (metric == MetricType::METRIC_TYPE_L2SQR) {
+        for (InnerIdType i = 0; i < count; ++i) {
+            REQUIRE(distances[i * count + i] == 0.F);
+        }
+        REQUIRE(distances[count - 1] == 0.F);
+    }
+    CheckFusedGraphPruning(common, graph, flatten, vectors.data(), count);
+    build->FinalizeOptimizedBuild();
+    REQUIRE_FALSE(build->IsOptimizedBuildActive());
+    REQUIRE_THROWS(rows->GetRaBitQBuildRow(0));
+    std::vector<float> decoded(count * dim);
+    std::vector<uint8_t> filter(split->OneBitCodeSize()), supplement(split->SupplementCodeSize());
+    RaBitQEncodeWorkspace workspace(common.allocator_.get());
+    bool same = false;
+    bool cross = false;
+    for (InnerIdType i = 0; i < count; ++i) {
+        CAPTURE(i);
+        uint32_t cluster = 0;
+        REQUIRE(split->EncodeFused(
+            vectors.data() + i * dim, filter.data(), supplement.data(), &cluster, &workspace));
+        RaBitQFusedCodeView view;
+        REQUIRE(graph->GetFusedCodeView(i, view));
+        REQUIRE(view.cluster_id == cluster);
+        REQUIRE(clusters[i] == cluster);
+        REQUIRE(std::memcmp(filter.data(), view.one_bit_code, filter.size()) == 0);
+        REQUIRE(std::memcmp(supplement.data(), view.supplement_code, supplement.size()) == 0);
+        REQUIRE(split->EncodeFused(
+            vectors.data() + i * dim, filter.data(), supplement.data(), &cluster));
+        REQUIRE(cluster == view.cluster_id);
+        REQUIRE(std::memcmp(filter.data(), view.one_bit_code, filter.size()) == 0);
+        REQUIRE(std::memcmp(supplement.data(), view.supplement_code, supplement.size()) == 0);
+        REQUIRE(split->DecodeFusedById(i, decoded.data() + i * dim, false));
+        for (InnerIdType j = 0; j <= i; ++j) {
+            CAPTURE(j, cluster, clusters[j]);
+            same |= i != j && cluster == clusters[j];
+            cross |= cluster != clusters[j];
+            double expected = metric == MetricType::METRIC_TYPE_IP ? 1.0 : 0.0;
+            for (uint64_t d = 0; d < dim; ++d) {
+                const double x = decoded[i * dim + d], y = decoded[j * dim + d];
+                expected += metric == MetricType::METRIC_TYPE_IP ? -x * y : (x - y) * (x - y);
+            }
+            const double tol = 2e-4 * std::max(1.0, std::abs(expected));
+            REQUIRE(std::abs(distances[i * count + j] - expected) <= tol);
+            REQUIRE(std::abs(distances[j * count + i] - expected) <= tol);
+        }
+    }
+    REQUIRE(same);
+    REQUIRE(cross);
 }
 
 TEST_CASE("RaBitQ fused pair distances match reconstructed vectors",

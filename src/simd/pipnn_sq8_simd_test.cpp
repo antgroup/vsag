@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -28,10 +29,185 @@
 
 namespace vsag::pipnn_simd {
 
+TEST_CASE("PiPNN RaBitQ tiles preserve centered distances and sparse leader IDs",
+          "[ut][simd][pipnn_rabitq]") {
+    const uint64_t dim = GENERATE(17, 64, 960, 65535);
+    const auto metric = GENERATE(MetricKind::L2_SQR, MetricKind::IP, MetricKind::COSINE);
+    constexpr uint32_t n = 13;
+    constexpr uint32_t k = 3;
+    std::vector<uint32_t> ids(n), points(n);
+    std::vector<uint8_t> codes(n * dim);
+    std::vector<RaBitQBuildRow> rows(n);
+    const bool fused = GENERATE(false, true);
+    std::vector<RaBitQFusedBuildMeta> metadata(n);
+    std::mt19937 rng(3479);
+    for (uint32_t i = 0; i < n; ++i) {
+        ids[i] = 500 - 7 * i;
+        points[i] = (i * 5) % n;
+        auto* q = codes.data() + i * dim;
+        double norm = 0;
+        uint32_t sum = 0;
+        for (uint64_t d = 0; d < dim; ++d) {
+            q[d] = i < 2 ? 255 : rng() % 256;
+            sum += q[d];
+            norm += (q[d] - 127.5) * (q[d] - 127.5);
+        }
+        rows[i] = {q, nullptr, sum, 1.F, static_cast<float>(std::sqrt(norm)), i == 2 ? 0.F : 1.F};
+        if (fused) {
+            // Three centroids differ only in coordinate zero. The first two rows have
+            // identical scalar codes but belong to different clusters.
+            auto& m = metadata[i];
+            rows[i].fused = &m;
+            m.cluster = i % 3;
+            m.scale = i == 2 ? 0.F : 1.F / rows[i].code_norm;
+            m.norm_sq = norm * m.scale * m.scale;
+            for (uint32_t j = 0; j < 3; ++j) {
+                const float delta = static_cast<float>(m.cluster) - j;
+                const float residual = m.scale * (q[0] - 127.5F);
+                m.terms[j] = metric == MetricKind::IP ? (0.5F * m.cluster + residual) * j
+                                                      : delta * (0.5F * delta + 2.F * residual);
+            }
+        }
+    }
+    for (const auto isa : {Sq8Isa::SCALAR,
+                           Sq8Isa::NEON,
+                           Sq8Isa::NEON_DOTPROD,
+                           Sq8Isa::AVX2,
+                           Sq8Isa::AVX_VNNI,
+                           Sq8Isa::AVX512_BW,
+                           Sq8Isa::AVX512_VNNI}) {
+        if (!is_sq8_isa_supported(isa))
+            continue;
+        const auto& dispatch = resolve_dispatch(isa);
+        if (fused && metric == MetricKind::COSINE) {
+            REQUIRE_THROWS_AS(dispatch.rabitq_pair(rows[0], rows[1], dim, metric),
+                              std::invalid_argument);
+            continue;
+        }
+        // Derive exact boundary distances from the old pair kernel. Equal distances
+        // must survive, while the next representable threshold must reject.
+        for (const auto alpha : {1.F, 1.2F}) {
+            std::vector<float> thresholds(n, -std::numeric_limits<float>::max());
+            std::vector<uint32_t> prefix_sizes(n + 1);
+            std::vector<uint32_t> expected;
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto id = points[i];
+                float closest = std::numeric_limits<float>::max();
+                for (auto prev : expected) {
+                    const float d = dispatch.rabitq_pair(rows[prev], rows[id], dim, metric);
+                    closest = std::min(closest, alpha * d);
+                }
+                if (i >= 4 || i == 2) {
+                    thresholds[i] = i % 3 == 2 ? std::nextafter(closest, INFINITY) : closest;
+                }
+                if (closest >= thresholds[i]) {
+                    expected.push_back(id);
+                }
+                prefix_sizes[i + 1] = static_cast<uint32_t>(expected.size());
+            }
+            for (uint32_t count : {0U, 1U, 10U, 11U, 12U, 13U}) {
+                for (uint32_t degree : {0U, 1U, 5U, n}) {
+                    CAPTURE(isa, dim, metric, fused, alpha, count, degree);
+                    std::vector<uint32_t> actual(degree);
+                    const auto kept = dispatch.rabitq_robust_prune(rows.data(),
+                                                                   dim,
+                                                                   metric,
+                                                                   points.data(),
+                                                                   thresholds.data(),
+                                                                   count,
+                                                                   degree,
+                                                                   alpha,
+                                                                   actual.data());
+                    REQUIRE(kept == std::min(degree, prefix_sizes[count]));
+                    REQUIRE(std::equal(actual.begin(), actual.begin() + kept, expected.begin()));
+                }
+            }
+        }
+        VnniScratch scratch;
+        for (bool leaf : {true, false}) {
+            const uint32_t width = leaf ? n : 7;
+            std::vector<uint32_t> out(n * k);
+            resolve_dispatch(isa).rabitq_topk(rows.data(),
+                                              ids.data(),
+                                              points.data(),
+                                              n,
+                                              points.data(),
+                                              width,
+                                              dim,
+                                              metric,
+                                              k,
+                                              scratch,
+                                              leaf ? nullptr : out.data());
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto& a = rows[points[i]];
+                std::vector<std::pair<float, uint32_t>> expected;
+                for (uint32_t j = 0; j < width; ++j) {
+                    if (leaf && i == j)
+                        continue;
+                    const auto& b = rows[points[j]];
+                    double dot = 0;
+                    for (uint64_t d = 0; d < dim; ++d)
+                        dot += (a.code[d] - 127.5) * (b.code[d] - 127.5);
+                    float ip =
+                        std::clamp(float(dot / (double(a.code_norm) * b.code_norm)), -1.F, 1.F);
+                    float dist = 2.F - 2.F * ip;
+                    if (metric != MetricKind::L2_SQR) {
+                        dist = a.raw_norm == 0 || b.raw_norm == 0 ? 1.F : 1.F - (2.F - dist) * 0.5F;
+                    }
+                    if (fused) {
+                        double reference = metric == MetricKind::IP ? 1.0 : 0.0;
+                        for (uint64_t d = 0; d < dim; ++d) {
+                            const double x =
+                                (d ? 0 : a.fused->cluster) + a.fused->scale * (a.code[d] - 127.5);
+                            const double y =
+                                (d ? 0 : b.fused->cluster) + b.fused->scale * (b.code[d] - 127.5);
+                            reference += metric == MetricKind::IP ? -x * y : (x - y) * (x - y);
+                        }
+                        dist = static_cast<float>(reference);
+                    }
+                    const auto pair = resolve_dispatch(isa).rabitq_pair(a, b, dim, metric);
+                    REQUIRE(std::abs(pair - dist) < 1e-5F);
+                    // An IP self-match and a zero-residual leader can be tied within
+                    // one float ULP. Check ranking against the validated pair kernel.
+                    expected.emplace_back(fused ? pair : dist, j);
+                }
+                std::sort(expected.begin(), expected.end(), [&](auto l, auto r) {
+                    const auto x = ids[points[l.second]];
+                    const auto y = ids[points[r.second]];
+                    return leaf ? detail::better_leaf(l.first, ids[points[i]], x, r.first, y)
+                                : detail::better_leader(l.first, x, r.first, y);
+                });
+                REQUIRE(scratch.topk_count[i] == k);
+                for (uint32_t j = 0; j < k; ++j) {
+                    const auto pos = i * k + j;
+                    const auto actual = leaf ? scratch.topk_idx[pos] : out[pos];
+                    CAPTURE(dim,
+                            metric,
+                            fused,
+                            isa,
+                            leaf,
+                            i,
+                            j,
+                            points[i],
+                            expected[j].first,
+                            expected[j].second,
+                            actual);
+                    REQUIRE(actual == expected[j].second);
+                    if (leaf)
+                        REQUIRE(std::abs(scratch.topk_dists[pos] - expected[j].first) < 1e-5F);
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("PiPNN sq8_local dispatch capability combinations", "[ut][simd]") {
     const auto require_non_null = [](const Dispatch& d) {
         REQUIRE(d.quantize_row_sq8_local != nullptr);
         REQUIRE(d.quantized_pair_distance != nullptr);
+        REQUIRE(d.rabitq_topk != nullptr);
+        REQUIRE(d.rabitq_pair != nullptr);
+        REQUIRE(d.rabitq_robust_prune != nullptr);
         REQUIRE(d.relative_hash16 != nullptr);
         REQUIRE(d.relative_hash16_u16 != nullptr);
         REQUIRE(d.select_leaf_topk_from_dots_fp32 != nullptr);

@@ -28,6 +28,8 @@
 #include "vsag/constants.h"
 
 namespace vsag {
+
+inline constexpr char HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY[] = "rabitq_fused_train_type";
 DEFINE_POINTER2(ExtraInfoDataCellParam, ExtraInfoDataCellParameter);
 DEFINE_POINTER2(FlattenInterfaceParam, FlattenInterfaceParameter);
 DEFINE_POINTER2(GraphInterfaceParam, GraphInterfaceParameter);
@@ -98,6 +100,7 @@ public:
     bool ignore_reorder{false};
     bool build_by_base{false};
     bool rabitq_fused_datacell{false};
+    bool fused_use_e_means{false};
     bool external_fused_supplement{false};
 
     uint64_t ef_construction{400};
