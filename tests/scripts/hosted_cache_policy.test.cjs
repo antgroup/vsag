@@ -22,6 +22,20 @@ test('restricts deletion to canonical managed keys and keeps two per lane', () =
   assert.equal(retainedBytes, 20);
 });
 
+test('rotates weekly and commit snapshots together only for per-commit publishers', () => {
+  const snapshot = (id, lane) => {
+    const cache = entry(id, lane, 4);
+    return { ...cache, key: cache.key + '-' + String(id).padStart(40, '0') };
+  };
+  for (const lane of ['arm64-asan', 'x86-asan-openblas-source', 'x86-tsan-nightly']) {
+    const caches = [entry(1, lane, 4), snapshot(2, lane), snapshot(3, lane),
+      snapshot(4, 'x86-tsan-system')];
+    const plan = retentionPlan(caches);
+    assert.deepEqual(plan.kept.map(x => x.id), [3, 2]);
+    assert.deepEqual(plan.removed.map(x => x.id), [1]);
+  }
+});
+
 test('keeps two independent generations of each x86 ASan cache', () => {
   const items = [
     entry(1, 'x86-asan-mkl', 4, main, '47'),

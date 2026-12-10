@@ -142,7 +142,7 @@ jobs:
           EXTRA_DEFINED: -DVSAG_USE_SYSTEM_OPENBLAS=OFF
         run: make asan COMPILE_JOBS=3 VSAG_ENABLE_EXAMPLES=ON
       - name: Save weekly compiler cache
-        if: ${{ success() && steps.compiler-cache.outputs.hit != 'true' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
+        if: ${{ success() && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
@@ -207,7 +207,7 @@ jobs:
           CMAKE_GENERATOR: Ninja
         run: make asan COMPILE_JOBS=3 DATACELL_COMPILE_JOBS=1 VSAG_ENABLE_EXAMPLES=ON
       - name: Save weekly compiler cache
-        if: ${{ success() && steps.compiler-cache.outputs.hit != 'true' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
+        if: ${{ success() && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
@@ -584,7 +584,7 @@ jobs:
           VSAG_OPENBLAS_TARGET: GENERIC
         run: export CMAKE_GENERATOR="Ninja"; make tsan COMPILE_JOBS=3
       - name: Save weekly compiler cache
-        if: ${{ success() && steps.compiler-cache.outputs.hit != 'true' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
+        if: ${{ success() && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
         continue-on-error: true
         uses: actions/cache/save@v5
         with:

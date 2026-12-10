@@ -374,7 +374,7 @@ class EntryTests(unittest.TestCase):
                 with self.subTest(allowed=allowed, hit=hit):
                     self.assertEqual(expression(save, {
                         'inputs.save-cache': allowed, 'steps.cache.outputs.cache-hit': hit,
-                    }), allowed == 'true' and hit != 'true')
+                    }), allowed == 'true')
 
     def test_macos_asan_restores_weekly_then_legacy_cache_for_all_callers(self):
         setup = './.github/actions/setup-macos-asan-cache'
@@ -388,7 +388,7 @@ class EntryTests(unittest.TestCase):
         base = re.search(r'(?m)^        BASE_KEY: (.+)$', restore)[1]
         self.assertEqual(base, "ccache-build-macos-${{ hashFiles('./CMakeLists.txt') }}-"
                                "${{ hashFiles('./.circleci/fresh_ci_cache.commit') }}")
-        self.assertIn('key: ${{ steps.generation.outputs.key }}', restore)
+        self.assertIn('key: ${{ steps.generation.outputs.key }}-${{ github.sha }}', restore)
         prefixes = re.search(r'(?m)^        restore-keys: \|\n((?:          .+\n)+)', restore)[1]
         self.assertEqual(textwrap.dedent(prefixes).splitlines(), [
             '${{ steps.generation.outputs.base }}-week-',
@@ -506,12 +506,35 @@ class EntryTests(unittest.TestCase):
                 ('github.event_name', 'push' if nightly else 'schedule'),
                 ('github.workflow_ref', trusted['github.workflow_ref'].replace('refs/heads/main', 'refs/heads/1.1')),
                 ('github.workflow_ref', trusted['github.workflow_ref'].replace('antgroup/', 'fork/')),
-                ('steps.compiler-cache.outputs.hit', 'true'),
                 ('steps.build.outcome', 'failure'),
             ):
                 self.assertFalse(expression(save, {**trusted, key: value}), (lane, key, value))
+            per_commit = lane in ('arm64-asan', 'x86-asan-openblas-source', 'x86-tsan-nightly')
+            self.assertEqual(expression(save, {**trusted, 'steps.compiler-cache.outputs.hit': 'true'}),
+                             per_commit, lane)
             if nightly:
                 self.assertFalse(expression(save, {**trusted, 'github.event.schedule': '23 3 * * 1'}))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'hosted Linux cache identity')
+    def test_hosted_cache_key_and_size_by_lane(self):
+        action = (ROOT / '.github/actions/setup-hosted-compiler-cache/action.yml').read_text()
+        script = re.search(r'(?m)^      run: \|\n((?:        .+\n)+)', action)[1]
+        for lane, size, per_commit in (
+            ('arm64-asan', '4G', True), ('x86-asan-openblas-source', '2G', True),
+            ('x86-tsan-nightly', '2G', True), ('x86-asan-mkl', '2G', False),
+            ('x86-tsan-system', '2G', False), ('x86-asan-simd-generic', '512M', False),
+        ):
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / 'outputs'
+                sha = 'b' * 40
+                env = {**os.environ, 'CONFIG_HASH': 'a' * 64, 'LANE': lane, 'GITHUB_SHA': sha,
+                       'LEGACY_ARM_KEY': 'legacy-', 'GITHUB_OUTPUT': str(output)}
+                subprocess.run(['bash', '-e', '-c', textwrap.dedent(script)], env=env, check=True)
+                lines = output.read_text().splitlines()
+                prefix = lines[lines.index('restore-keys<<VSAG_CACHE_PREFIXES') + 1]
+                suffix = '-' + sha if per_commit else ''
+                self.assertRegex(lines[0], '^key=' + re.escape(prefix) + r'\d{4}-W\d{2}' + suffix + '$')
+                self.assertIn('max-size=' + size, lines)
 
     def test_x86_asan_weekly_caches_are_retained_after_both_publishers(self):
         nightly_mkl = job('nightly-ci.yml', 'full-platform-build-asan-x86')

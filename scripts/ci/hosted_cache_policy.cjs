@@ -2,7 +2,8 @@
 
 const PREFIX = 'vsag-ccache-v2-';
 const MAIN_REF = 'refs/heads/main';
-const CACHE_KEY = /^vsag-ccache-v2-(arm64-asan|x86-tsan-system|x86-tsan-nightly|x86-asan-(?:mkl|openblas-source|simd-(?:avx|sse|generic)))-[0-9a-f]{64}-[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])$/;
+const CACHE_KEY = /^vsag-ccache-v2-(arm64-asan|x86-tsan-system|x86-tsan-nightly|x86-asan-(?:mkl|openblas-source|simd-(?:avx|sse|generic)))-[0-9a-f]{64}-[0-9]{4}-W(?:0[1-9]|[1-4][0-9]|5[0-3])(?:-([0-9a-f]{40}))?$/;
+const SHA_LANES = new Set(['arm64-asan', 'x86-asan-openblas-source', 'x86-tsan-nightly']);
 const MAX_PER_LANE = 2;
 const MAX_BYTES = 8 * 1024 ** 3;
 
@@ -11,7 +12,7 @@ function retentionPlan(caches, maxBytes = MAX_BYTES) {
   const ids = new Set();
   for (const entry of caches) {
     const match = entry.ref === MAIN_REF && CACHE_KEY.exec(entry.key);
-    if (!match) continue;
+    if (!match || (match[2] && !SHA_LANES.has(match[1]))) continue;
     if (!Number.isSafeInteger(entry.id) || entry.id <= 0 || ids.has(entry.id) ||
         !Number.isSafeInteger(entry.size_in_bytes) || entry.size_in_bytes < 0 ||
         !Number.isFinite(Date.parse(entry.created_at))) {

@@ -62,11 +62,14 @@ set `LC_CTYPE=C.UTF-8` explicitly because ccache hashes the locale. This
 matches existing Branch CI entries and makes cache reuse independent of
 whether the build is launched through the Python resource monitor.
 
+Scheduled Nightly builds publish Linux ARM64 ASan, x86 source-OpenBLAS ASan
+and Nightly TSan snapshots keyed by UTC ISO week and commit SHA. A new commit
+can seed its cache from the most recently created compatible snapshot. ARM64
+ASan uses a 4G local ccache limit.
+
 macOS ASan restores the same compiler cache in Branch CI and Nightly. Only
-Branch CI on pushes to the upstream main branch can publish. The first
-successful selected build that misses the current UTC ISO week's exact key
-publishes that week's snapshot. Readers prefer the current week, then the newest
-weekly snapshot for the same configuration, then a matching legacy fixed or
+Branch CI on pushes to the upstream main branch can publish. Each successful selected build publishes a snapshot keyed by UTC ISO week and commit.
+Readers try the exact key, then the newest weekly or commit snapshot for the same configuration, then a matching legacy fixed or
 timestamped snapshot. Changes to the top-level `CMakeLists.txt` or
 `.circleci/fresh_ci_cache.commit` start a separate cache family.
 

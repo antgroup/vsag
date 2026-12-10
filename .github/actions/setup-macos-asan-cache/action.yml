@@ -2,10 +2,10 @@ name: Set up macOS ASan compiler cache
 description: Restore a shared cache generation and initialize ccache for the build.
 outputs:
   cache-hit:
-    description: Whether the weekly generation key was restored exactly.
+    description: Whether this commit snapshot was restored exactly.
     value: ${{ steps.restore.outputs.cache-hit }}
   cache-primary-key:
-    description: Exact key for the current UTC ISO week.
+    description: Exact key for the current UTC ISO week and commit.
     value: ${{ steps.restore.outputs.cache-primary-key }}
 runs:
   using: composite
@@ -24,7 +24,7 @@ runs:
       uses: actions/cache/restore@v5
       with:
         path: ${{ github.workspace }}/.ccache
-        key: ${{ steps.generation.outputs.key }}
+        key: ${{ steps.generation.outputs.key }}-${{ github.sha }}
         restore-keys: |
           ${{ steps.generation.outputs.base }}-week-
           ${{ steps.generation.outputs.base }}

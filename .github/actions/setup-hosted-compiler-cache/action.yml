@@ -24,7 +24,8 @@ runs:
       run: |
         set -euo pipefail
         case "$LANE" in
-          arm64-asan|x86-asan-mkl|x86-asan-openblas-source|x86-tsan-system|x86-tsan-nightly) max_size=2G ;;
+          arm64-asan) max_size=4G ;;
+          x86-asan-mkl|x86-asan-openblas-source|x86-tsan-system|x86-tsan-nightly) max_size=2G ;;
           x86-asan-simd-avx|x86-asan-simd-sse|x86-asan-simd-generic) max_size=512M ;;
           *) echo 'Unknown compiler cache lane' >&2; exit 1 ;;
         esac
@@ -36,8 +37,12 @@ runs:
           cat /etc/os-release
         } | sha256sum | cut -d ' ' -f 1)
         prefix="vsag-ccache-v2-$LANE-$fingerprint-"
+        key="${prefix}$(date -u +%G-W%V)"
+        case "$LANE" in
+          arm64-asan|x86-asan-openblas-source|x86-tsan-nightly) key="$key-$GITHUB_SHA" ;;
+        esac
         {
-          echo "key=${prefix}$(date -u +%G-W%V)"
+          echo "key=$key"
           echo "max-size=$max_size"
           echo 'restore-keys<<VSAG_CACHE_PREFIXES'
           echo "$prefix"
