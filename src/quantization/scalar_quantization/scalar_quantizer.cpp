@@ -155,7 +155,6 @@ ScalarQuantizer<metric, bit>::encode_one_with_scratch(const float* data,
                                                       uint8_t* codes,
                                                       float* normalized) const {
     float delta = 0;
-    uint8_t scaled = 0;
     const float* cur = data;
     if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
         Normalize(data, normalized, this->dim_);
@@ -169,8 +168,8 @@ ScalarQuantizer<metric, bit>::encode_one_with_scratch(const float* data,
             delta = 1.0F * (cur[d] - lower_bound_[d]) / diff_[d];
         }
         delta = ClampScalarQuantizationDelta(delta);
-        scaled = static_cast<uint8_t>(static_cast<float>(MAX_CODE_PER_DIM - 1) * delta);
-        fill_codes(codes, scaled, BIT_PER_DIM, d);
+        const float level = static_cast<float>(MAX_CODE_PER_DIM - 1) * delta;
+        fill_codes(codes, RoundScalarQuantizationLevel(level), BIT_PER_DIM, d);
     }
 
     return true;

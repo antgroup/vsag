@@ -56,7 +56,7 @@ TEST_CASE("BasicSearcher finds duplicate codes beyond the nearest SQ cosine cand
     flatten->Train(training.data(), 4);
     // IDs 0 and 2 are identical A vectors. ID 2 is stored but not yet in the graph.
     // Only IDs 0 and 1 (a different B vector) are graph candidates.
-    const std::vector<float> vectors = {0.599F, 0.801F, 0.6F, 0.8F, 0.599F, 0.801F};
+    const std::vector<float> vectors = {0.65F, 0.8F, 0.69F, 0.8F, 0.65F, 0.8F};
     flatten->BatchInsertVector(vectors.data(), 3, nullptr);
     REQUIRE(flatten->CompareVectors(2, 0));
     REQUIRE_FALSE(flatten->CompareVectors(2, 1));
