@@ -161,7 +161,15 @@ function (vsag_resolve_thirdparty_override dependency pin urls_variable)
     set (resolved_urls "${${urls_variable}}")
 
     if (DEFINED ENV{${pinned_variable}})
-        list (PREPEND resolved_urls "$ENV{${pinned_variable}}")
+        set (pinned_value "$ENV{${pinned_variable}}")
+        if (pinned_value MATCHES "^file://")
+            # A file:// pin is only ever useful by itself; cmake up to 3.31 rejects
+            # multi-element URL lists where one entry is file://, and the default
+            # URL needs a working network anyway.  Switch to the pinned file alone.
+            set (resolved_urls "${pinned_value}")
+        else ()
+            list (PREPEND resolved_urls "${pinned_value}")
+        endif ()
         if (DEFINED ENV{${legacy_variable}})
             set (legacy_behavior "legacy fallback ${legacy_variable} is ignored")
         else ()
@@ -172,7 +180,12 @@ function (vsag_resolve_thirdparty_override dependency pin urls_variable)
                  "variable=${pinned_variable}; ${legacy_behavior}; default URLs remain download "
                  "fallbacks")
     elseif (DEFINED ENV{${legacy_variable}})
-        list (PREPEND resolved_urls "$ENV{${legacy_variable}}")
+        set (legacy_value "$ENV{${legacy_variable}}")
+        if (legacy_value MATCHES "^file://")
+            set (resolved_urls "${legacy_value}")
+        else ()
+            list (PREPEND resolved_urls "${legacy_value}")
+        endif ()
         message (DEPRECATION
                  "Third-party override: dependency=${dependency}, pin=${pin}, source=legacy, "
                  "variable=${legacy_variable}; use pinned variable ${pinned_variable}; default "
