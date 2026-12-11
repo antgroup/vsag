@@ -34,7 +34,7 @@ function retentionPlan(caches, maxBytes = MAX_BYTES) {
   const removed = [];
   for (const cache of managed) {
     const count = laneCounts.get(cache.lane) ?? 0;
-    const limit = cache.lane === 'arm64-asan' ? 1 : MAX_PER_LANE;
+    const limit = ['arm64-asan', 'macos-asan'].includes(cache.lane) ? 1 : MAX_PER_LANE;
     if (count < limit) {
       laneCounts.set(cache.lane, count + 1);
       kept.push(cache);
@@ -64,10 +64,14 @@ function retentionPlan(caches, maxBytes = MAX_BYTES) {
 }
 
 async function prune(github, core, context) {
-  if (process.env.GITHUB_WORKFLOW_REF !== 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' ||
-      context.eventName !== 'schedule' || context.payload.schedule !== '1 9 * * *' ||
+  const run = context.payload.workflow_run;
+  const eligible = (context.eventName === 'push' && context.payload.deleted === false) ||
+    (context.eventName === 'workflow_run' && context.payload.action === 'completed' &&
+      run?.name === 'Branch CI' && run.event === 'push' && run.head_branch === 'main' &&
+      run.head_repository?.full_name === 'antgroup/vsag');
+  if (!eligible || process.env.GITHUB_WORKFLOW_REF !== 'antgroup/vsag/.github/workflows/maintenance.yml@refs/heads/main' ||
       context.repo.owner !== 'antgroup' || context.repo.repo !== 'vsag' || context.ref !== MAIN_REF) {
-    throw new Error('Compiler cache pruning is restricted to the canonical Nightly regression schedule');
+    throw new Error('Compiler cache pruning is restricted to the canonical main push maintenance');
   }
   const params = { ...context.repo, ref: MAIN_REF, per_page: 100 };
   const entries = await github.paginate(github.rest.actions.getActionsCacheList, params);

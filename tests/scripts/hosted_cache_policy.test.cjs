@@ -54,8 +54,8 @@ test('bounds main macOS commit snapshots by count and shared bytes', () => {
   const mac = id => ({ ...entry(id, '', 3), key: prefix + '-' + String(id).padStart(40, '0') });
   const items = [mac(1), mac(2), mac(3), { ...mac(4), ref: 'refs/heads/1.0' },
     { ...mac(5), key: prefix }, { ...mac(6), key: prefix + '-invalid' }, entry(7, 'arm64-asan', 5)];
-  assert.deepEqual(retentionPlan(items).removed.map(x => x.id), [1]);
-  assert.deepEqual(retentionPlan(items, 8).removed.map(x => x.id), [1, 2]);
+  assert.deepEqual(retentionPlan(items).removed.map(x => x.id), [2, 1]);
+  assert.deepEqual(retentionPlan(items, 8).removed.map(x => x.id), [2, 1]);
   assert.deepEqual(retentionPlan(items, 8).kept.map(x => x.id), [7, 3]);
 });
 
@@ -82,11 +82,11 @@ test('drops rollback generations before the latest snapshot of any lane', () => 
   assert.throws(() => retentionPlan([items[0], items[0]]), /Invalid/);
 });
 
-test('prune cannot list or delete caches outside the trusted schedule', async () => {
+test('prune cannot list or delete caches outside trusted main push maintenance', async () => {
   const repo = { owner: 'antgroup', repo: 'vsag' };
-  const trusted = { repo, eventName: 'schedule', payload: { schedule: '1 9 * * *' }, ref: main };
+  const trusted = { repo, eventName: 'push', payload: { deleted: false }, ref: main };
   const workflowRef = process.env.GITHUB_WORKFLOW_REF;
-  process.env.GITHUB_WORKFLOW_REF = 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main';
+  process.env.GITHUB_WORKFLOW_REF = 'antgroup/vsag/.github/workflows/maintenance.yml@refs/heads/main';
   const deleted = [];
   const github = {
     rest: { actions: {
@@ -103,7 +103,15 @@ test('prune cannot list or delete caches outside the trusted schedule', async ()
     await assert.rejects(prune(github, core, { ...trusted, eventName: 'workflow_dispatch' }), /restricted/);
     await assert.rejects(prune(github, core, { ...trusted, ref: 'refs/heads/1.1' }), /restricted/);
     await assert.rejects(prune(github, core, { ...trusted, payload: { schedule: '23 3 * * 1' } }), /restricted/);
+    const run = { name: 'Branch CI', event: 'push', head_branch: 'main', head_repository: { full_name: 'antgroup/vsag' } };
+    const completion = r => ({ ...trusted, eventName: 'workflow_run', payload: { action: 'completed', workflow_run: r } });
+    for (const invalid of [{ event: 'pull_request' }, { head_branch: 'other' }, { head_repository: {} }, { name: 'other' }]) {
+      await assert.rejects(prune(github, core, completion({ ...run, ...invalid })), /restricted/);
+    }
+    await assert.rejects(prune(github, core, { ...trusted, payload: { deleted: true } }), /restricted/);
     assert.deepEqual(deleted, []);
+    await prune(github, core, completion(run));
+    assert.deepEqual(deleted.splice(0), [{ ...repo, cache_id: 2 }, { ...repo, cache_id: 1 }]);
     await prune(github, core, trusted);
     assert.deepEqual(deleted, [{ ...repo, cache_id: 2 }, { ...repo, cache_id: 1 }]);
   } finally {
