@@ -5,8 +5,9 @@ the C++ API and is the base for language bindings (`pyvsag` is built on it) and 
 that want opaque handles and plain C functions. The header can be included from C and C++.
 
 `libvsag_c` (shared library, built with `ENABLE_PYBINDS=ON`) exports only `vsag_*` symbols.
-The C API is versioned with `VSAG_C_API_VERSION`; a binding should compare it with
-`vsag_c_api_version()` when it loads the library.
+The C API is versioned with `VSAG_C_API_VERSION`, currently `2`; a binding should compare it with
+`vsag_c_api_version()` when it loads the library. Version 2 added the inspection, analysis and
+file-loading functions described below; version 1 had none of them.
 
 A standalone C archive for Linux x86_64 (`vsag-c-<version>-linux-x86_64.tar.gz`) ships the
 C headers, `libvsag_c.so` and their runtime requirements, so a pure C program can consume
@@ -25,6 +26,8 @@ VSAG without a C++ toolchain. See
   buffer passed to a call only has to stay valid for that call; a buffer attached to a dataset or
   bitmap filter has to stay valid while that handle is in use.
 - **Returned pointers:** pointers read from a handle stay valid until that handle is destroyed.
+- **Returned strings:** a string written to a `char**` out-parameter is owned by the caller and is
+  released with `vsag_string_destroy`; it is `NULL` when the call fails.
 - **Types:** signatures use fixed-width integers only. Flags are `int32_t` (0 is false).
 - **Parameters:** index and search parameters are JSON strings, as in the C++ API.
 - **Threads:** an index can be searched concurrently. A dataset, filter or search result may be
@@ -118,10 +121,136 @@ callback and are safe while other threads log.
 - **Persistence:** `vsag_index_serialize_file`, `vsag_index_deserialize_file`, and, for hosts that
   keep index bytes in their own storage, `vsag_index_serialize_writer` and
   `vsag_index_deserialize_reader`.
+- **Inspection and analysis:** `vsag_index_get_stats`, `vsag_index_analyze_by_search`,
+  `vsag_index_check_feature`, `vsag_inspect_index_file`, `vsag_index_load_file`.
 
 Support still depends on the selected index. An unsupported operation returns
 `VSAG_UNSUPPORTED_INDEX_OPERATION`. Check the returned error code for `VSAG_READ_ERROR`,
 `VSAG_MISSING_FILE`, or another non-success value instead of assuming a file operation completed.
+
+## Inspection, analysis and loading
+
+These functions describe and reopen indexes without going through the C++ API.
+
+`vsag_index_get_stats(index, &json)` renders the same document as `Index::GetStats()`: a JSON
+object with the runtime statistics of an index that is already in memory. An index that does not
+support static analysis returns `VSAG_UNSUPPORTED_INDEX_OPERATION`.
+
+`vsag_index_analyze_by_search(index, query, k, parameters, filter, &json)` searches the index for
+a dataset of queries (one or more), keeping at most `k` neighbors per query, and returns a JSON
+report with the search behavior: average distance, recall when ground truth is available, time
+cost and the `_analysis` metadata block. `parameters` holds search parameters and `k` must be
+between 1 and 4294967295. `filter` is reserved and must be `NULL`: the analysis does not apply
+filters yet, so a non-`NULL` filter returns `VSAG_UNSUPPORTED_INDEX_OPERATION`.
+
+`vsag_inspect_index_file(file_path, &json)` reads the footer of a serialized index file and
+returns a JSON description — `index_name`, `build_params`, `dim`, `data_type`, `metric_type`,
+`extra_info_size`, `has_footer`, `metadata_complete`, ... — without rebuilding the index. A
+missing file returns `VSAG_MISSING_FILE`, a file without a usable footer returns
+`VSAG_INVALID_BINARY`. The reported `build_params` describe the file and may hold the internal
+`index_param` form, so they are not a build parameter for `vsag_index_create` or
+`vsag_index_load_file`; reopen such a file with a `NULL` build parameter instead.
+
+`vsag_index_load_file(file_path, build_parameter, &index)` loads the index stored in a file and
+returns a handle that is used exactly like one from `vsag_index_create`. `build_parameter` may be
+`NULL`: the index is then rebuilt from the parameters recorded in the file footer.
+`build_parameter` takes precedence when it is given. For a file with a footer the index type comes
+from the footer, so the same parameter that was passed to `vsag_index_create` is enough; for a
+file without a footer the parameter has to identify the index itself (for example with a `"type"`
+entry). A build parameter is required for files that do not record enough metadata to reopen the
+index (for example files written before footers carried the build parameters). Like
+`vsag_index_create`, the loaded index uses the process-default allocator and thread pool. On error
+`*out_index` is `NULL`.
+
+All three JSON results are `malloc`-allocated strings owned by the caller. Release them with
+`vsag_string_destroy`, which also accepts `NULL`, and keep them as long as needed; they do not
+depend on the index or the file.
+
+```c
+char* info = NULL;
+vsag_error_t* error = vsag_inspect_index_file("my.index", &info);
+if (error != NULL) {
+    vsag_error_destroy(error);   /* info is NULL */
+} else {
+    /* use info */
+    vsag_string_destroy(info);
+}
+```
+
+### Feature names
+
+`vsag_index_check_feature(index, name, &supported)` reports whether an index supports a feature:
+`*out_supported` is `1` or `0`. Names are stable strings — the C++ enumerator of
+`include/vsag/index_features.h` without its `SUPPORT_` prefix, lowercased — so a binding never
+depends on numeric enum values. An unknown name returns `VSAG_INVALID_ARGUMENT`.
+
+| Name | Feature |
+| --- | --- |
+| `need_train` | index must be trained before use |
+| `build` | build from a dataset |
+| `add_after_build` | add vectors after the index is built |
+| `add_from_empty` | add vectors to an empty index |
+| `knn_search` | k-nearest-neighbor search |
+| `knn_search_with_id_filter` | knn search with an id filter |
+| `range_search` | range search |
+| `range_search_with_id_filter` | range search with an id filter |
+| `knn_iterator_filter_search` | iterator-based filtered search |
+| `delete_by_id` | delete vectors by id |
+| `batch_search` | batch search |
+| `metric_type_l2` | L2 metric |
+| `metric_type_inner_product` | inner-product metric |
+| `metric_type_cosine` | cosine metric |
+| `serialize_file` | serialize to a file |
+| `serialize_binary_set` | serialize to a binary set |
+| `serialize_write_func` | serialize through a write callback |
+| `deserialize_file` | deserialize from a file |
+| `deserialize_binary_set` | deserialize from a binary set |
+| `deserialize_reader_set` | deserialize from a reader set |
+| `reset` | reset the index |
+| `feedback` | feedback |
+| `cal_distance_by_id` | calculate distances by id |
+| `train_with_multi_thread` | multi-threaded training |
+| `build_with_multi_thread` | multi-threaded build |
+| `batch_add_with_multi_thread` | multi-threaded batch add |
+| `search_one_with_multi_thread` | multi-threaded single search |
+| `batch_search_with_multi_thread` | multi-threaded batch search |
+| `add_concurrent` | concurrent add |
+| `update_id_concurrent` | concurrent id update |
+| `update_vector_concurrent` | concurrent vector update |
+| `update_extra_info_concurrent` | concurrent extra-info update |
+| `search_concurrent` | concurrent search |
+| `delete_concurrent` | concurrent delete |
+| `add_search_concurrent` | concurrent add and search |
+| `add_delete_concurrent` | concurrent add and delete |
+| `search_delete_concurrent` | concurrent search and delete |
+| `add_search_delete_concurrent` | concurrent add, search and delete |
+| `estimate_memory` | estimate memory for a data count |
+| `get_memory_usage` | report memory usage |
+| `check_id_exist` | check whether an id exists |
+| `merge_index` | merge indexes of the same type |
+| `get_extra_info_by_id` | read extra info by id |
+| `get_raw_vector_by_ids` | read raw vectors by id |
+| `get_data_by_ids` | read data by id |
+| `export_ids` | export ids |
+| `knn_search_with_ex_filter` | knn search with an extra-info filter |
+| `clone` | clone the index |
+| `export_model` | export the model |
+| `tune` | tune the index |
+| `batch_calc_distance_by_id` | batch distance calculation by id |
+| `continue_search_session` | continuation search sessions |
+| `get_stats` | static analysis through `vsag_index_get_stats` |
+| `analyze_index_by_search` | query-based analysis through `vsag_index_analyze_by_search` |
+
+```c
+int32_t supported = 0;
+if (vsag_index_check_feature(index, "get_stats", &supported) == NULL && supported == 1) {
+    char* stats = NULL;
+    if (vsag_index_get_stats(index, &stats) == NULL) {
+        /* use stats */
+        vsag_string_destroy(stats);
+    }
+}
+```
 
 ## Host storage callbacks
 

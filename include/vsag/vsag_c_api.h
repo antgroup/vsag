@@ -30,6 +30,8 @@
  *    to stay valid for the duration of the call they are passed to. Buffers attached to a
  *    dataset or a bitmap filter must stay valid for as long as that handle is used.
  *  - Pointers returned by getters stay valid until the handle they were read from is destroyed.
+ *  - Strings returned through a `char**` out-parameter are owned by the caller and are released
+ *    with vsag_string_destroy(); they are NULL when the call fails.
  *  - Signatures use fixed-width integers only; flags are int32_t (0 is false).
  *  - Index and search parameters are JSON strings, identical to the C++ API.
  *  - Thread safety follows the C++ library: an index can be searched concurrently. A dataset,
@@ -41,7 +43,7 @@
 extern "C" {
 #endif
 
-#define VSAG_C_API_VERSION 1
+#define VSAG_C_API_VERSION 2
 
 #define VSAG_SUCCESS 0
 #define VSAG_UNKNOWN_ERROR -1
@@ -96,6 +98,18 @@ vsag_error_message(const vsag_error_t* error);
 
 void
 vsag_error_destroy(vsag_error_t* error);
+
+/* ---------------------------------------------------------------------------------------------
+ * Strings
+ * ------------------------------------------------------------------------------------------ */
+
+/**
+ * Releases a NUL-terminated string this API returned through a `char**` out-parameter. Such a
+ * string is owned by the caller and must neither be modified nor freed in any other way.
+ * Passing NULL is a no-op.
+ */
+void
+vsag_string_destroy(char* str);
 
 /* ---------------------------------------------------------------------------------------------
  * Logging (host extension point)
@@ -445,6 +459,75 @@ vsag_index_check_id_exist(const vsag_index_t* index, int64_t id, int32_t* out_ex
 
 vsag_error_t*
 vsag_index_get_min_max_id(const vsag_index_t* index, int64_t* out_min_id, int64_t* out_max_id);
+
+/* ---------------------------------------------------------------------------------------------
+ * Inspection, analysis and loading
+ *
+ * These functions expose the diagnostic layer of the library: they describe a serialized index
+ * file, reopen it without the original build parameters, and explain the behavior of an index
+ * that is already in memory. String results are JSON documents; the caller releases each of them
+ * with vsag_string_destroy().
+ * ------------------------------------------------------------------------------------------ */
+
+/**
+ * Returns the runtime statistics of the index as a JSON string, rendering the same document as
+ * Index::GetStats(). An index that does not support static analysis returns
+ * VSAG_UNSUPPORTED_INDEX_OPERATION.
+ */
+vsag_error_t*
+vsag_index_get_stats(const vsag_index_t* index, char** out_json);
+
+/**
+ * Analyzes the quality of searches against the index: searches the `query` dataset, keeping at
+ * most `k` neighbors per query, and returns a JSON report. `query` may hold more than one query;
+ * `parameters` holds search parameters and `k` must be in [1, 4294967295]. `filter` is reserved
+ * and must be NULL: the analysis does not apply filters yet, so a non-NULL filter returns
+ * VSAG_UNSUPPORTED_INDEX_OPERATION. An index that does not support search analysis returns
+ * VSAG_UNSUPPORTED_INDEX_OPERATION.
+ */
+vsag_error_t*
+vsag_index_analyze_by_search(vsag_index_t* index,
+                             const vsag_dataset_t* query,
+                             int64_t k,
+                             const char* parameters,
+                             const vsag_filter_t* filter,
+                             char** out_json);
+
+/**
+ * Reports whether the index supports a named feature: 1 when it does, 0 when it does not.
+ * `feature_name` is the C++ feature enumerator without the SUPPORT_ prefix, lowercased, for
+ * example "get_stats", "knn_search" or "serialize_file"; the C API guide lists every name. An
+ * unknown name returns VSAG_INVALID_ARGUMENT.
+ */
+vsag_error_t*
+vsag_index_check_feature(const vsag_index_t* index,
+                         const char* feature_name,
+                         int32_t* out_supported);
+
+/**
+ * Describes the serialized index at `file_path` as a JSON string (index name, build parameters,
+ * dimension, data type, metric, ...) by reading its footer, without rebuilding the index. A
+ * missing file returns VSAG_MISSING_FILE and a file without a usable footer returns
+ * VSAG_INVALID_BINARY. The reported build parameters describe the file and may hold the internal
+ * index_param form, so they are not a build parameter for vsag_index_create() or
+ * vsag_index_load_file(); reopen such a file with a NULL build_parameter instead.
+ */
+vsag_error_t*
+vsag_inspect_index_file(const char* file_path, char** out_json);
+
+/**
+ * Loads the index stored in `file_path` and returns an owned handle that behaves like one created
+ * by vsag_index_create(). `build_parameter` (may be NULL) is a build parameter JSON string that
+ * takes precedence over the fields recorded in the file. For a file with a footer its index type
+ * comes from the footer, so the same parameter used with vsag_index_create() is enough; for a file
+ * without a footer the parameter has to identify the index itself (for example with a `"type"`
+ * entry). A build parameter is only required for files that do not record enough metadata to
+ * reopen the index by themselves (see vsag_inspect_index_file). Like vsag_index_create(), the index
+ * uses the process-default allocator and thread pool. On error `*out_index` is NULL. The caller
+ * destroys the index with vsag_index_destroy().
+ */
+vsag_error_t*
+vsag_index_load_file(const char* file_path, const char* build_parameter, vsag_index_t** out_index);
 
 #ifdef __cplusplus
 }
