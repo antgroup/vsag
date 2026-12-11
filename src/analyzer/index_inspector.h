@@ -31,7 +31,9 @@ class Resource;
 /// Everything a caller needs to reopen a serialized index file.
 struct IndexFileInfo {
     std::string index_name;
-    /// JSON string accepted by Factory::CreateIndex.
+    /// Build parameter JSON synthesized from the file (or the caller override). It may hold the
+    /// internal index_param form, so it is not always accepted by Factory::CreateIndex; see
+    /// metadata_complete.
     std::string build_params;
     /// Raw INDEX_PARAM JSON string from the footer ("" when it is unknown).
     std::string inner_params;
@@ -89,8 +91,10 @@ public:
     /// parameters.
     ///
     /// - With a non-empty `build_param_override` the index is created through
-    ///   `Factory::CreateIndex()` from the override (the index type is inferred from it), which
-    ///   also works for files written before footers recorded the rebuild metadata.
+    ///   `Factory::CreateIndex()` from the override, which also works for files written before
+    ///   footers recorded the rebuild metadata. The index type is taken from the override when it
+    ///   names one (top-level "type" or index_param.type), otherwise from the footer's recorded
+    ///   inner parameters, and otherwise inferred from the override's parameters.
     /// - Without an override the index is rebuilt from the parameters and common fields stored in
     ///   the footer. A file whose metadata is not complete (see `IndexFileInfo::metadata_complete`,
     ///   e.g. a legacy footer without the dimension or the data type) is not reopened with guessed

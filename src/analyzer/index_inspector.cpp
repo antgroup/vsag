@@ -34,6 +34,9 @@ namespace vsag {
 
 namespace {
 
+/// Footer metadata key marking a multi-vector (WARP) file, which is stored as BruteForce.
+constexpr const char* MULTI_VECTOR_KEY = "is_multi_vector";
+
 /// Build parameter keys read by the inspector.
 constexpr const char* DTYPE_KEY = "dtype";
 constexpr const char* METRIC_TYPE_KEY = "metric_type";
@@ -491,6 +494,123 @@ log_resolved_fields(const IndexFileInfo& info) {
         info.has_metric_type ? metric_type_to_string(info.metric_type) : std::string("unknown"));
 }
 
+/// Index name implied by the footer metadata, where `inner_params` is the parsed footer
+/// index_param (nullptr when the file records no usable inner parameters). Both the footer-only
+/// inspection and the override path use this one rule:
+///  - the inner parameters carry the real "type" (for example "hgraph");
+///  - the multi-vector flag marks a WARP file, which is stored as BruteForce and cannot be told
+///    apart from it otherwise, so it wins over the inner type;
+///  - metadata written without a nested type is recognized by the metadata itself, then by the
+///    inner parameter markers.
+/// A mistyped "is_multi_vector" means the file is damaged, so it maps to INVALID_BINARY like the
+/// other footer fields. Never throws.
+tl::expected<std::string, Error>
+footer_index_name(const JsonType& basic_info, const JsonType* inner_params) {
+    auto index_name =
+        inner_params == nullptr ? std::string{} : IndexInspector::InferIndexName(*inner_params);
+    if (basic_info.Contains(MULTI_VECTOR_KEY)) {
+        if (not basic_info[MULTI_VECTOR_KEY].IsBool()) {
+            return tl::unexpected(Error(ErrorType::INVALID_BINARY,
+                                        "\"is_multi_vector\" in the file metadata must be a "
+                                        "boolean"));
+        }
+        if (basic_info[MULTI_VECTOR_KEY].GetBool()) {
+            index_name = INDEX_WARP;
+        }
+    }
+    if (index_name.empty()) {
+        index_name = IndexInspector::InferIndexName(basic_info);
+    }
+    if (index_name.empty() and inner_params != nullptr) {
+        // Sparse and Pyramid footers only carry the raw inner parameters, so the markers that
+        // normally sit inside a nested "index_param" object live at the top level here.
+        if (inner_params->Contains("base_quantization_type") or
+            inner_params->Contains("index_min_size")) {
+            index_name = INDEX_PYRAMID;
+        } else if (is_sindi_v2_inner_param(*inner_params)) {
+            index_name = INDEX_SINDI_V2;
+        } else if (is_sindi_inner_param(*inner_params)) {
+            index_name = INDEX_SINDI;
+        }
+    }
+    return index_name;
+}
+
+/// Index name the caller spelled out in the override: the top-level "type" or index_param.type.
+/// An empty string means the override does not name the index itself. A value that is present but
+/// not a string is a caller error rather than a value to ignore, because the footer would
+/// otherwise silently decide the type.
+tl::expected<std::string, Error>
+explicit_index_name(const JsonType& params) {
+    const auto type_state = string_field_state(params, TYPE_KEY);
+    if (type_state == FieldState::INVALID_TYPE) {
+        return tl::unexpected(Error(ErrorType::INVALID_ARGUMENT,
+                                    "\"type\" in the build parameters must be a string"));
+    }
+    if (type_state == FieldState::VALID) {
+        return params[TYPE_KEY].GetString();
+    }
+    if (not params.Contains(INDEX_PARAM)) {
+        return std::string{};
+    }
+    auto index_param = params[INDEX_PARAM];
+    if (not index_param.IsObject()) {
+        return std::string{};
+    }
+    const auto inner_type_state = string_field_state(index_param, TYPE_KEY);
+    if (inner_type_state == FieldState::INVALID_TYPE) {
+        return tl::unexpected(Error(ErrorType::INVALID_ARGUMENT,
+                                    "\"index_param.type\" in the build parameters must be a "
+                                    "string"));
+    }
+    if (inner_type_state == FieldState::VALID) {
+        return index_param[TYPE_KEY].GetString();
+    }
+    return std::string{};
+}
+
+/// Index name recorded by the footer, resolved by footer_index_name() so an override that omits
+/// the type reopens the same index the footer describes (including a WARP file). An empty string
+/// means the footer does not record a usable index type.
+tl::expected<std::string, Error>
+footer_recorded_index_name(const JsonType& basic_info) {
+    if (not basic_info.IsObject()) {
+        return std::string{};
+    }
+    JsonType inner_params;
+    const JsonType* parsed_inner_params = nullptr;
+    if (string_field_state(basic_info, INDEX_PARAM) == FieldState::VALID) {
+        inner_params = JsonType::Parse(basic_info[INDEX_PARAM].GetString(), false);
+        if (not inner_params.IsDiscarded() and inner_params.IsObject()) {
+            parsed_inner_params = &inner_params;
+        }
+    }
+    return footer_index_name(basic_info, parsed_inner_params);
+}
+
+/// The type of the index the file was written by, in decreasing order of confidence: what the
+/// override spells out, what the footer recorded, then what the override's parameters imply. A
+/// caller can therefore pass the same build parameter it used for Factory::CreateIndex(), which
+/// does not repeat the type, and still reopen a file that has a footer.
+tl::expected<std::string, Error>
+resolve_index_name(const JsonType& params, const JsonType& basic_info) {
+    auto explicit_name = explicit_index_name(params);
+    if (not explicit_name.has_value()) {
+        return tl::unexpected(explicit_name.error());
+    }
+    if (not explicit_name.value().empty()) {
+        return explicit_name.value();
+    }
+    auto footer_name = footer_recorded_index_name(basic_info);
+    if (not footer_name.has_value()) {
+        return tl::unexpected(footer_name.error());
+    }
+    if (not footer_name.value().empty()) {
+        return footer_name.value();
+    }
+    return IndexInspector::InferIndexName(params);
+}
+
 tl::expected<void, Error>
 inspect_with_override(IndexFileInfo& info,
                       const JsonType& basic_info,
@@ -501,7 +621,11 @@ inspect_with_override(IndexFileInfo& info,
             Error(ErrorType::INVALID_ARGUMENT,
                   "failed to parse the given build parameters: " + build_param_override));
     }
-    info.index_name = IndexInspector::InferIndexName(parsed);
+    auto index_name_result = resolve_index_name(parsed, basic_info);
+    if (not index_name_result.has_value()) {
+        return tl::unexpected(index_name_result.error());
+    }
+    info.index_name = std::move(index_name_result.value());
     if (info.index_name.empty()) {
         return tl::unexpected(Error(ErrorType::INVALID_ARGUMENT,
                                     "cannot infer the index type from the given build "
@@ -708,32 +832,11 @@ inspect_footer_metadata(IndexFileInfo& info, const JsonType& basic_info) {
             "failed to parse the index parameters from the file metadata: " + info.inner_params));
     }
 
-    info.index_name = IndexInspector::InferIndexName(index_param);
-    if (basic_info.Contains("is_multi_vector")) {
-        if (not basic_info["is_multi_vector"].IsBool()) {
-            return tl::unexpected(Error(ErrorType::INVALID_BINARY,
-                                        "\"is_multi_vector\" in the file metadata must be a "
-                                        "boolean"));
-        }
-        if (basic_info["is_multi_vector"].GetBool()) {
-            info.index_name = INDEX_WARP;
-        }
+    auto index_name_result = footer_index_name(basic_info, &index_param);
+    if (not index_name_result.has_value()) {
+        return tl::unexpected(index_name_result.error());
     }
-    if (info.index_name.empty()) {
-        info.index_name = IndexInspector::InferIndexName(basic_info);
-    }
-    if (info.index_name.empty()) {
-        // Sparse and Pyramid footers only carry the raw inner parameters, so the markers that
-        // normally sit inside a nested "index_param" object live at the top level here.
-        if (index_param.Contains("base_quantization_type") ||
-            index_param.Contains("index_min_size")) {
-            info.index_name = INDEX_PYRAMID;
-        } else if (is_sindi_v2_inner_param(index_param)) {
-            info.index_name = INDEX_SINDI_V2;
-        } else if (is_sindi_inner_param(index_param)) {
-            info.index_name = INDEX_SINDI;
-        }
-    }
+    info.index_name = std::move(index_name_result.value());
     if (info.index_name.empty()) {
         return tl::unexpected(
             Error(ErrorType::INVALID_BINARY, "cannot infer the index type from the file metadata"));
