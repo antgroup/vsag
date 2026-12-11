@@ -817,6 +817,8 @@ TEST_CASE("Binary HGraph statistics and search analysis", "[ft][binary][hgraph]"
     // Base and precise codes hold the same bits, so their distances agree exactly.
     REQUIRE(parsed["quantization_bias_ratio"].get<double>() == 0.0);
     REQUIRE(parsed["quantization_inversion_count_rate"].get<double>() == 0.0);
+    // The codes keep the input bits, so the statistics use an exact reference.
+    REQUIRE(parsed["_analysis"]["reference"].get<std::string>() == "exact");
 
     // Search analysis with binary queries in a Dataset. The queries are base rows whose 10th and
     // 11th nearest distances differ, so each exact top 10 is unique and recall does not depend on
@@ -858,4 +860,45 @@ TEST_CASE("Binary HGraph statistics and search analysis", "[ft][binary][hgraph]"
     REQUIRE(std::abs(avg_distance - expected_avg_distance) < 1e-4);
     REQUIRE(parsed_analysis["recall_query"].get<double>() >= 0.9);
     REQUIRE(parsed_analysis["quantization_bias_ratio_query"].get<double>() == 0.0);
+    REQUIRE(parsed_analysis["_analysis"]["reference"].get<std::string>() == "exact");
+
+    // A base file holds float32 rows, which cannot stand in for the packed bits: the analysis
+    // reports base_path as skipped, never opens it and keeps its exact reference from the codes.
+    // Missed-recall attribution still runs, from that reference; the codes are lossless, so it
+    // never blames quantization.
+    request.params_str_ = R"({"hgraph": {"ef_search": 100},
+        "analyze": {"base_path": "/nonexistent/base.fbin", "missed_recall": {"enable": true}}})";
+    std::string skipped;
+    REQUIRE_NOTHROW(skipped = index->AnalyzeIndexBySearch(request));
+    const auto parsed_skipped = nlohmann::json::parse(skipped);
+    REQUIRE(parsed_skipped["_analysis"]["skipped"].contains("base_path"));
+    REQUIRE_FALSE(parsed_skipped["_analysis"]["skipped"].contains("missed_recall"));
+    REQUIRE(parsed_skipped["_analysis"]["reference"].get<std::string>() == "exact");
+    REQUIRE(std::abs(parsed_skipped["avg_distance_query"].get<double>() - expected_avg_distance) <
+            1e-4);
+    REQUIRE(parsed_skipped.contains("missed_recall"));
+    const auto& missed = parsed_skipped["missed_recall"];
+    REQUIRE(missed["reference"]["type"].get<std::string>() == "exact");
+    REQUIRE(missed["reference"]["source"].get<std::string>() == "index");
+    REQUIRE(missed["queries_analyzed"].get<uint64_t>() == queries);
+    const auto expected_total = queries * static_cast<uint64_t>(topk);
+    REQUIRE(missed["expected_total"].get<uint64_t>() == expected_total);
+    // Hits and misses follow the measured search behind recall_query.
+    const auto missed_total = missed["missed_total"].get<uint64_t>();
+    REQUIRE(std::abs(static_cast<double>(expected_total - missed_total) /
+                         static_cast<double>(expected_total) -
+                     parsed_skipped["recall_query"].get<double>()) < 1e-4);
+    uint64_t attributed = 0;
+    for (const auto& cause : missed["summary"].items()) {
+        attributed += cause.value()["count"].get<uint64_t>();
+    }
+    REQUIRE(attributed == missed_total);
+    REQUIRE_FALSE(missed["quantization"]["evaluated"].get<bool>());
+    REQUIRE(missed["quantization"]["contributor_count"].get<uint64_t>() == 0);
+    if (reorder) {
+        // The precise codes are binary as well, so they are a lossless copy, but so are the
+        // codes the search ranks with.
+        REQUIRE(missed["quantization"]["reason"].get<std::string>() ==
+                "the search codes are lossless");
+    }
 }

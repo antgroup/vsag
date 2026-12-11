@@ -723,7 +723,11 @@ HGraphAnalyzer::exact_distance(const float* query, const float* base) const {
 
 void
 HGraphAnalyzer::load_analyze_inputs() {
-    if (not analyze_options_.base_path.empty()) {
+    // A binary index takes its exact Hamming reference from its own codes, which keep the input
+    // bits; a base file holds dense float32 rows and cannot stand in for them, so base_path is
+    // reported as skipped instead.
+    if (not analyze_options_.base_path.empty() and
+        hgraph_->data_type_ != DataTypes::DATA_TYPE_BINARY) {
         auto loaded = LoadDenseFloat32Dataset(analyze_options_.base_path);
         if (not loaded.has_value()) {
             throw VsagException(loaded.error().type, loaded.error().message);
@@ -1502,6 +1506,17 @@ HGraphAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     }
     if (analyze_options_.HasMissedRecall()) {
         stats["missed_recall"].SetJson(AnalyzeMissedRecall(request));
+    }
+    if (hgraph_->data_type_ == DataTypes::DATA_TYPE_BINARY) {
+        AnalyzeOptionSupport analyze_support;
+        analyze_support.base_path = false;
+        analyze_support.base_path_reason =
+            "binary hgraph analysis takes its exact Hamming reference from the index codes; "
+            "base_path holds float32 rows";
+        // Only base_path is unsupported: missed-recall attribution, which every analyzer has
+        // to declare, works on binary codes like on any other.
+        analyze_support.missed_recall = true;
+        ReportUnsupportedAnalyzeOptions(stats, analyze_options_, analyze_support);
     }
     SetAnalysisReference(stats, reference_);
     return stats;

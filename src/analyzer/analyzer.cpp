@@ -102,11 +102,15 @@ CodesAreLossless(const FlattenInterfacePtr& codes, DataTypes data_type, MetricTy
     }
     // Native fp16/bf16 inputs reach fp32 storage through a QuantizerAdapter, which keeps them
     // exact; the adapter prefix is stripped before classifying the underlying quantizer. The int8
-    // quantizer only stores int8 input and copies its bytes unchanged.
+    // quantizer only stores int8 input and copies its bytes unchanged, and the binary quantizer
+    // only stores binary input and keeps its bits.
     const std::string quantizer_name = codes->GetQuantizerName();
     const auto name = GetBaseQuantizerName(quantizer_name);
     if (name == QUANTIZATION_TYPE_VALUE_FP32 or name == QUANTIZATION_TYPE_VALUE_INT8) {
         return true;
+    }
+    if (name == QUANTIZATION_TYPE_VALUE_BINARY) {
+        return data_type == DataTypes::DATA_TYPE_BINARY;
     }
     // Matching half-precision storage copies native fp16/bf16 input bytes unchanged, except under
     // cosine, where the input is normalized and re-rounded before it is stored.
