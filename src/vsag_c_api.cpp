@@ -1312,7 +1312,7 @@ vsag_index_analyze_by_search(vsag_index_t* index,
         *out_json = nullptr;
         VSAG_REQUIRE(index != nullptr, "index is NULL");
         VSAG_REQUIRE(parameters != nullptr, "parameters is NULL");
-        VSAG_REQUIRE(k > 0, "analyze_by_search requires k >= 1");
+        VSAG_REQUIRE(k >= 0, "analyze_by_search requires k >= 0");
         // The analyzers keep k as a 32-bit count, so a wider value would silently wrap.
         VSAG_REQUIRE(k <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
                      "analyze_by_search requires k <= 4294967295");
@@ -1323,7 +1323,22 @@ vsag_index_analyze_by_search(vsag_index_t* index,
                                           "analyze_by_search does not support filters yet; "
                                           "pass a NULL filter"));
         }
-        auto view = make_view(query, false);
+        // k == 0 selects static analysis: the index reports the statistics it can compute without
+        // a query, which is how the analyze tool reads the base-dependent SINDI metrics from an
+        // analyze.base_path file. A search analysis needs both a query and at least one neighbor
+        // per query, so the two cases exclude each other.
+        const bool static_analysis = k == 0;
+        if (static_analysis) {
+            VSAG_REQUIRE(query == nullptr, "analyze_by_search requires no query when k is 0");
+        } else {
+            VSAG_REQUIRE(query != nullptr, "analyze_by_search requires a query when k is not 0");
+        }
+        // The view owns the sparse rows that the request points at, so it outlives the call even
+        // when the static path leaves the query unset.
+        DatasetView view;
+        if (not static_analysis) {
+            view = make_view(query, false);
+        }
         vsag::SearchRequest request;
         request.query_ = view.dataset;
         request.mode_ = vsag::SearchMode::KNN_SEARCH;

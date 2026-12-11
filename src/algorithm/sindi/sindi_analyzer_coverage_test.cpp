@@ -387,6 +387,22 @@ TEST_CASE("SINDIAnalyzer File IO BasePath and GroundTruth", "[ut][analyzer][sind
         REQUIRE(stats["quantization_bias_ratio"].IsNumber());
     }
 
+    // 1b. Supplied search settings reach the base metrics: valid ones still produce them, and an
+    // out-of-range one is rejected instead of being replaced by the defaults.
+    {
+        vsag::SearchRequest req;
+        req.query_ = nullptr;
+        req.params_str_ = fmt::format(R"({{"sindi":{{"n_candidate":10,"query_prune_ratio":0.5}},)"
+                                      R"("analyze":{{"base_path":"{}"}}}})",
+                                      csr_path);
+        auto stats = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(req));
+        REQUIRE(stats["recall_base"].IsNumber());
+
+        req.params_str_ = fmt::format(
+            R"({{"sindi":{{"term_prune_ratio":1.5}},"analyze":{{"base_path":"{}"}}}})", csr_path);
+        REQUIRE_THROWS_AS(index->AnalyzeIndexBySearch(req), vsag::VsagException);
+    }
+
     // 2. AnalyzeIndexBySearch with base_path + save_groundtruth_path.
     {
         vsag::SearchRequest req;

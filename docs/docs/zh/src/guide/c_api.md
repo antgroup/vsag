@@ -131,8 +131,14 @@ dataset 是对调用方内存的视图，既可描述底库数据，也可描述
 `vsag_index_analyze_by_search(index, query, k, parameters, filter, &json)` 用一组查询（可含
 多条）搜索索引，每条查询最多保留 `k` 个近邻，并返回描述搜索行为的 JSON 报告：平均距离、有
 ground truth 时的召回率、耗时，以及 `_analysis` 元数据块。`parameters` 是搜索参数，`k` 须在
-1 到 4294967295 之间。`filter` 为保留参数，必须传 `NULL`：分析目前不应用过滤条件，传入非
+1 到 4294967295 之间（`k = 0` 表示静态分析，见下文）。`filter` 为保留参数，必须传 `NULL`：分析目前不应用过滤条件，传入非
 `NULL` 的 filter 返回 `VSAG_UNSUPPORTED_INDEX_OPERATION`。
+
+传入 `k = 0` 且 `query` 为 `NULL` 时改走静态分析：索引报告它在没有查询时能计算的统计信息，
+包括根据 `analyze.base_path` 指定文件推导出的 SINDI 底库相关指标（与 `analyze_index` 工具对
+已构建索引输出的值相同）。无法在没有查询时做分析的索引返回 `VSAG_INVALID_ARGUMENT`；
+`k = 0` 但带了查询、`k > 0` 但 `query` 为 `NULL`、以及 `k` 为负数，同样返回
+`VSAG_INVALID_ARGUMENT`。
 
 `vsag_inspect_index_file(file_path, &json)` 读取序列化索引文件的 footer，返回 JSON 描述——
 `index_name`、`build_params`、`dim`、`data_type`、`metric_type`、`extra_info_size`、
