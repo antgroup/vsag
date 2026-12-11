@@ -52,9 +52,9 @@ namespace vsag {
 namespace {
 
 constexpr int64_t MIN_DATA_TYPE_VALUE = static_cast<int64_t>(DataTypes::DATA_TYPE_FLOAT);
-constexpr int64_t MAX_DATA_TYPE_VALUE = static_cast<int64_t>(DataTypes::DATA_TYPE_SPARSE);
+constexpr int64_t MAX_DATA_TYPE_VALUE = static_cast<int64_t>(DataTypes::DATA_TYPE_BINARY);
 constexpr int64_t MIN_METRIC_TYPE_VALUE = static_cast<int64_t>(MetricType::METRIC_TYPE_L2SQR);
-constexpr int64_t MAX_METRIC_TYPE_VALUE = static_cast<int64_t>(MetricType::METRIC_TYPE_COSINE);
+constexpr int64_t MAX_METRIC_TYPE_VALUE = static_cast<int64_t>(MetricType::METRIC_TYPE_HAMMING);
 
 bool
 is_supported_index_name(const std::string& index_name) {

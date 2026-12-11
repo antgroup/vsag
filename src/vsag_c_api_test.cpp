@@ -2103,3 +2103,73 @@ TEST_CASE("vsag_c_api reports the dimension a deserialized index restores", "[vs
     REQUIRE(code_of(vsag_index_get_dim(nullptr, &index_dim)) == VSAG_INVALID_ARGUMENT);
     REQUIRE(code_of(vsag_index_get_dim(index.get(), nullptr)) == VSAG_INVALID_ARGUMENT);
 }
+
+TEST_CASE("vsag_c_api inspects and reopens binary index files", "[vsag_c_api][ut]") {
+    constexpr int64_t bits = 100;
+    constexpr int64_t row_bytes = (bits + 7) / 8;
+    constexpr int64_t count = 200;
+    std::mt19937 rng(2874);
+    std::vector<uint8_t> rows(count * row_bytes);
+    for (auto& value : rows) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i;
+    }
+    const std::string name = GENERATE("brute_force", "hgraph");
+    INFO("index=" << name);
+    auto index = make_index(name.c_str(),
+                            name == "brute_force" ? binary_brute_force_param : binary_hgraph_param);
+    auto base = make_binary(rows.data(), count, bits, ids.data());
+    REQUIRE_OK(vsag_index_build(index.get(), base.get()));
+    auto dir = fixtures::TempDir("vsag_c_api_binary_inspect");
+    auto path = dir.GenerateRandomFile();
+    REQUIRE_OK(vsag_index_serialize_file(index.get(), path.c_str()));
+
+    // The footer records the binary dtype and the Hamming metric, so the file is described
+    // completely, and an HGraph file reopens without its build parameters.
+    char* raw_json = nullptr;
+    REQUIRE_OK(vsag_inspect_index_file(path.c_str(), &raw_json));
+    auto info = take_json(raw_json);
+    REQUIRE(info["index_name"].GetString() == name);
+    REQUIRE(info["data_type"].GetString() == "binary");
+    REQUIRE(info["metric_type"].GetString() == "hamming");
+    REQUIRE(info["dim"].GetInt() == bits);
+    REQUIRE(info["metadata_complete"].GetBool());
+
+    vsag_index_t* raw_index = nullptr;
+    if (name == "brute_force") {
+        // vsag_index_load_file reopens HGraph files only.
+        REQUIRE(code_of(vsag_index_load_file(path.c_str(), nullptr, &raw_index)) ==
+                VSAG_UNSUPPORTED_INDEX_OPERATION);
+        REQUIRE(raw_index == nullptr);
+        return;
+    }
+    REQUIRE_OK(vsag_index_load_file(path.c_str(), nullptr, &raw_index));
+    REQUIRE(raw_index != nullptr);
+    IndexPtr loaded(raw_index);
+    int64_t loaded_dim = 0;
+    REQUIRE_OK(vsag_index_get_dim(loaded.get(), &loaded_dim));
+    REQUIRE(loaded_dim == bits);
+    for (const int64_t row : {int64_t{0}, int64_t{7}, int64_t{123}}) {
+        auto query = make_binary(rows.data() + row * row_bytes, 1, bits);
+        vsag_search_result_t* expected_raw = nullptr;
+        REQUIRE_OK(vsag_index_knn_search(
+            index.get(), query.get(), 5, binary_search_parameters, nullptr, &expected_raw));
+        ResultPtr expected(expected_raw);
+        vsag_search_result_t* actual_raw = nullptr;
+        REQUIRE_OK(vsag_index_knn_search(
+            loaded.get(), query.get(), 5, binary_search_parameters, nullptr, &actual_raw));
+        ResultPtr actual(actual_raw);
+        const auto found = vsag_search_result_count(actual_raw);
+        REQUIRE(found == vsag_search_result_count(expected_raw));
+        REQUIRE(vsag_search_result_ids(actual_raw)[0] == row);
+        for (int64_t i = 0; i < found; ++i) {
+            REQUIRE(vsag_search_result_ids(actual_raw)[i] ==
+                    vsag_search_result_ids(expected_raw)[i]);
+            REQUIRE(vsag_search_result_distances(actual_raw)[i] ==
+                    vsag_search_result_distances(expected_raw)[i]);
+        }
+    }
+}
