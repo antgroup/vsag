@@ -13,7 +13,7 @@ VSAG 在 `include/vsag/vsag_c_api.h` 中导出版本化的纯 C ABI，由共享�
 | --- | --- |
 | 头文件与动态库 | `#include <vsag/vsag_c_api.h>`，动态库 `libvsag_c`（需开启 `ENABLE_PYBINDS=ON`） |
 | 层级 / 状态 | Tier 2 — 面向纯 C 集成与跨语言 FFI 的专用接口 |
-| ABI 版本号 | `VSAG_C_API_VERSION`（当前为 `3`），加载动态库时应校验 `vsag_c_api_version()` |
+| ABI 版本号 | `VSAG_C_API_VERSION`（当前为 `4`），加载动态库时应校验 `vsag_c_api_version()`；版本 4 新增 `vsag_dataset_set_binary_vectors` 与 `vsag_index_get_dim` |
 | 语言标准 | C11+（仅使用 `<stdint.h>` 定宽整数；同时兼容 C++17+） |
 | 预编译归档包 | Linux `x86_64` `vsag-c-vX.Y.Z-linux-x86_64.tar.gz`（glibc 2.28+，仅依赖 `libgomp.so.1`） |
 | 相关文档 | [安装](installation.md)、[C++ API 参考](../api/)、[在线调优与索引诊断](../tuning/diagnostics.md) |

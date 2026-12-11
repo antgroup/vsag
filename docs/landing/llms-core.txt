@@ -9506,7 +9506,7 @@ VSAG exports a versioned pure C ABI in `include/vsag/vsag_c_api.h`, backed by th
 | --- | --- |
 | Header & library | `#include <vsag/vsag_c_api.h>`, shared library `libvsag_c` (`ENABLE_PYBINDS=ON`) |
 | Tier / Status | Tier 2 — Specialized C ABI and FFI foundation |
-| ABI version | `VSAG_C_API_VERSION` (`3`), verified at runtime via `vsag_c_api_version()` |
+| ABI version | `VSAG_C_API_VERSION` (`4`), verified at runtime via `vsag_c_api_version()`; version 4 added `vsag_dataset_set_binary_vectors` and `vsag_index_get_dim` |
 | Language baseline | C11+ (`<stdint.h>` fixed-width integers; also compatible with C++17+) |
 | Prebuilt archive | Linux `x86_64` `vsag-c-vX.Y.Z-linux-x86_64.tar.gz` (glibc 2.28+, requires only `libgomp.so.1`) |
 | Related | [Installation](installation.md), [C++ API Reference](../api/), [Online Optimization and Diagnostics](../tuning/diagnostics.md) |
