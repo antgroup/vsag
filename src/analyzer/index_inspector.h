@@ -22,8 +22,11 @@
 #include "metric_type.h"
 #include "typing.h"
 #include "vsag/errors.h"
+#include "vsag/index.h"
 
 namespace vsag {
+
+class Resource;
 
 /// Everything a caller needs to reopen a serialized index file.
 struct IndexFileInfo {
@@ -56,9 +59,9 @@ struct IndexFileInfo {
     /// True only when every field needed to reopen the index (a positive dim for every non-sparse
     /// dtype, metric_type, data_type and extra_info_size) is known. A false value means at least one of them is
     /// missing: callers should pass a complete build parameter instead of loading the index with
-    /// guessed values. A true value does not mean build_params can recreate the index: HGraph and
-    /// IVF footers store the internal index_param form, which Factory::CreateIndex rejects, so
-    /// those files still need the original build parameters.
+    /// guessed values. A true value does not mean build_params can be passed to
+    /// Factory::CreateIndex: HGraph and IVF footers store the internal index_param form, which the
+    /// factory rejects. LoadFile() rebuilds such files from the stored parameters instead.
     bool metadata_complete{false};
 
     /// Stable JSON rendering used by the C API and the CLI.
@@ -81,6 +84,29 @@ public:
     /// Error(ErrorType::MISSING_FILE, ...). Never throws.
     static tl::expected<IndexFileInfo, Error>
     InspectFile(const std::string& path, const std::string& build_param_override = "");
+
+    /// Loads and deserializes the index stored in `path` without requiring the original build
+    /// parameters.
+    ///
+    /// - With a non-empty `build_param_override` the index is created through
+    ///   `Factory::CreateIndex()` from the override (the index type is inferred from it), which
+    ///   also works for files written before footers recorded the rebuild metadata.
+    /// - Without an override the index is rebuilt from the parameters and common fields stored in
+    ///   the footer. A file whose metadata is not complete (see `IndexFileInfo::metadata_complete`,
+    ///   e.g. a legacy footer without the dimension or the data type) is not reopened with guessed
+    ///   values and yields `ErrorType::INVALID_ARGUMENT` asking for the build parameter.
+    ///   Storage the producer kept outside memory (for example `buffer_io` or `mmap_io` with a
+    ///   file path) is reopened in memory, so loading never opens or overwrites the producer's
+    ///   backing files.
+    /// - A file without a footer cannot be rebuilt without an override and yields
+    ///   `ErrorType::INVALID_ARGUMENT`.
+    ///
+    /// `resource` optionally supplies the allocator and thread pool; it must outlive the returned
+    /// index. Never throws.
+    static tl::expected<IndexPtr, Error>
+    LoadFile(const std::string& path,
+             const std::string& build_param_override = "",
+             Resource* resource = nullptr);
 
     /// Index name implied by a build parameter object ("" when it cannot be inferred). Never
     /// throws.

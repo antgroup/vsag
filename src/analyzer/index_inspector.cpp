@@ -20,10 +20,14 @@
 #include <string>
 #include <utility>
 
+#include "factory/stored_param_index_creator.h"
 #include "impl/logger/logger.h"
 #include "inner_string_params.h"
 #include "storage/serialization.h"
 #include "storage/stream_reader.h"
+#include "vsag/engine.h"
+#include "vsag/factory.h"
+#include "vsag/resource.h"
 #include "vsag_exception.h"
 
 namespace vsag {
@@ -220,8 +224,43 @@ tl::expected<void, Error>
 inspect_footer_metadata(IndexFileInfo& info, const JsonType& basic_info);
 
 /// Body of IndexInspector::Inspect(); the caller turns escaping exceptions into error values.
+/// `owning_basic_info` receives a deep copy of the footer basic_info while the footer is still
+/// alive, because Metadata::Get() hands out a non-owning view into the footer.
 tl::expected<IndexFileInfo, Error>
-inspect_impl(std::istream& in, const std::string& build_param_override);
+inspect_impl(std::istream& in,
+             const std::string& build_param_override,
+             JsonType& owning_basic_info);
+
+/// One inspection: the public description plus the footer metadata needed to rebuild the index.
+struct Inspection {
+    IndexFileInfo info;
+    JsonType basic_info;
+};
+
+ErrorType
+inspect_error_type(const std::string& build_param_override) {
+    return build_param_override.empty() ? ErrorType::INVALID_BINARY : ErrorType::INVALID_ARGUMENT;
+}
+
+/// Reads the footer of `in` into `inspection`. On failure `inspection.basic_info` still reports
+/// whether an owning copy of the footer metadata could be recovered. Never throws.
+tl::expected<void, Error>
+inspect_stream(std::istream& in, const std::string& build_param_override, Inspection& inspection) {
+    try {
+        auto info = inspect_impl(in, build_param_override, inspection.basic_info);
+        if (not info.has_value()) {
+            return tl::unexpected(info.error());
+        }
+        inspection.info = std::move(info.value());
+        return {};
+    } catch (const std::exception& e) {
+        return tl::unexpected(Error(inspect_error_type(build_param_override),
+                                    std::string("failed to inspect the index file: ") + e.what()));
+    } catch (...) {
+        return tl::unexpected(Error(inspect_error_type(build_param_override),
+                                    "failed to inspect the index file: unknown error"));
+    }
+}
 
 }  // namespace
 
@@ -276,16 +315,12 @@ tl::expected<IndexFileInfo, Error>
 IndexInspector::Inspect(std::istream& in, const std::string& build_param_override) {
     // The implementation reads the footer and the build parameters with explicit type checks, but
     // this is a public entry point: keep a safety net so no exception reaches the caller.
-    const auto error_type =
-        build_param_override.empty() ? ErrorType::INVALID_BINARY : ErrorType::INVALID_ARGUMENT;
-    try {
-        return inspect_impl(in, build_param_override);
-    } catch (const std::exception& e) {
-        return tl::unexpected(
-            Error(error_type, std::string("failed to inspect the index file: ") + e.what()));
-    } catch (...) {
-        return tl::unexpected(Error(error_type, "failed to inspect the index file: unknown error"));
+    Inspection inspection;
+    auto status = inspect_stream(in, build_param_override, inspection);
+    if (not status.has_value()) {
+        return tl::unexpected(status.error());
     }
+    return std::move(inspection.info);
 }
 
 namespace {
@@ -374,7 +409,9 @@ private:
 };
 
 tl::expected<IndexFileInfo, Error>
-inspect_impl(std::istream& in, const std::string& build_param_override) {
+inspect_impl(std::istream& in,
+             const std::string& build_param_override,
+             JsonType& owning_basic_info) {
     IndexFileInfo info;
     FooterPtr footer{nullptr};
     StreamPositionGuard position_guard(in);
@@ -397,6 +434,11 @@ inspect_impl(std::istream& in, const std::string& build_param_override) {
                 info.vsag_version = version.GetString();
             }
         }
+    }
+    // Copy the footer metadata out before the footer goes away: Metadata::Get() returns a
+    // non-owning view of the footer JSON, so LoadFile() could not use it after this returns.
+    if (basic_info.IsObject()) {
+        owning_basic_info = basic_info;
     }
 
     if (not build_param_override.empty()) {
@@ -426,6 +468,15 @@ read_footer_integer(const JsonType& metadata, const std::string& key) {
         return std::optional<int64_t>{};
     }
     return std::optional<int64_t>{metadata[key].GetInt()};
+}
+
+/// True when the footer stores the common fields CreateIndexFromStoredParameters() rebuilds an
+/// index from. Footers written before those fields were persisted leave them out, even though the
+/// inspector can still resolve the data type and the metric from the index type.
+bool
+has_stored_common_fields(const JsonType& basic_info) {
+    return basic_info.Contains("data_type") and basic_info.Contains(METRIC_KEY) and
+           basic_info.Contains(DIM);
 }
 
 /// Logs dimension, data type and metric, spelling out the fields the file metadata (or the
@@ -833,6 +884,93 @@ IndexInspector::InspectFile(const std::string& path, const std::string& build_pa
     } catch (...) {
         return tl::unexpected(Error(ErrorType::MISSING_FILE,
                                     "failed to open index file: " + path + ": unknown error"));
+    }
+}
+
+tl::expected<IndexPtr, Error>
+IndexInspector::LoadFile(const std::string& path,
+                         const std::string& build_param_override,
+                         Resource* resource) {
+    try {
+        std::ifstream in_stream(path, std::ios::binary | std::ios::in);
+        if (not in_stream.is_open()) {
+            return tl::unexpected(
+                Error(ErrorType::MISSING_FILE, "failed to open index file: " + path));
+        }
+        Inspection inspection;
+        auto status = inspect_stream(in_stream, build_param_override, inspection);
+        if (not status.has_value()) {
+            if (build_param_override.empty() and not inspection.basic_info.IsObject()) {
+                // No usable footer: nothing records the parameters the file was built with, so
+                // only the caller can supply them.
+                return tl::unexpected(Error(
+                    ErrorType::INVALID_ARGUMENT,
+                    "index file " + path +
+                        " has no usable footer, so its build parameters cannot be recovered; pass "
+                        "the build_parameter used to create the index"));
+            }
+            return tl::unexpected(status.error());
+        }
+        const auto& info = inspection.info;
+        if (build_param_override.empty() and not info.metadata_complete) {
+            // Reopening with guessed values could silently misread the file (for example the
+            // value type of a legacy sparse footer, or the extra-info block of SINDI), so only
+            // the caller can supply the missing parameters.
+            return tl::unexpected(Error(
+                ErrorType::INVALID_ARGUMENT,
+                "index file " + path +
+                    " does not record the dimension, the metric, the data type or the extra-info "
+                    "size, so it cannot be reopened safely; pass the build_parameter used to "
+                    "create the index"));
+        }
+
+        // The regular creation path applies when the caller supplied a complete build parameter
+        // or when the inspection synthesized a complete one from a footer that does not store
+        // the common fields itself. Footers that store them go through the stored-parameter path.
+        const bool use_factory =
+            not build_param_override.empty() or not has_stored_common_fields(inspection.basic_info);
+
+        tl::expected<IndexPtr, Error> created{nullptr};
+        if (use_factory) {
+            if (resource != nullptr) {
+                // An engine bound to the caller's resource keeps its thread pool as well as its
+                // allocator, the same resource the stored-parameter path uses.
+                Engine engine(resource);
+                created = engine.CreateIndex(info.index_name, info.build_params);
+            } else {
+                created = Factory::CreateIndex(info.index_name, info.build_params);
+            }
+        } else {
+            created =
+                CreateIndexFromStoredParameters(info.index_name, inspection.basic_info, resource);
+        }
+        if (not created.has_value()) {
+            if (build_param_override.empty()) {
+                return tl::unexpected(
+                    Error(created.error().type,
+                          "the file metadata of " + path + " cannot recreate the index (" +
+                              created.error().message +
+                              "); pass the build_parameter used to create the index"));
+            }
+            return tl::unexpected(created.error());
+        }
+        auto index = created.value();
+
+        in_stream.clear();
+        in_stream.seekg(0, std::ios::beg);
+        auto deserialize_result = index->Deserialize(in_stream);
+        if (not deserialize_result.has_value()) {
+            return tl::unexpected(Error(deserialize_result.error().type,
+                                        "failed to deserialize the index file " + path + ": " +
+                                            deserialize_result.error().message));
+        }
+        return index;
+    } catch (const std::exception& e) {
+        return tl::unexpected(Error(inspect_error_type(build_param_override),
+                                    "failed to load the index file " + path + ": " + e.what()));
+    } catch (...) {
+        return tl::unexpected(Error(inspect_error_type(build_param_override),
+                                    "failed to load the index file " + path + ": unknown error"));
     }
 }
 
