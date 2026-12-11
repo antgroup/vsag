@@ -15,17 +15,57 @@
 
 #include "hgraph_analyzer.h"
 
+#include <algorithm>
 #include <cstring>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <nlohmann/json.hpp>
 #include <vector>
 
 #include "datacell/rabitq_split_datacell.h"
 #include "impl/heap/standard_heap.h"
+#include "simd/basic_func.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
+#include "simd/normalize.h"
+#include "utils/half_input.h"
 
 namespace vsag {
 
 namespace {
+
+/// Mirrors the `hgraph.use_extra_info_filter` search parameter, so the reference applies the
+/// request filter the same way the search does.
+bool
+uses_extra_info_filter(const std::string& search_params) {
+    if (search_params.empty()) {
+        return false;
+    }
+    // Malformed or mistyped parameters are left to the search, which reports them as
+    // INVALID_ARGUMENT through the analysis error path.
+    try {
+        const auto params = JsonType::Parse(search_params);
+        const auto* json = params.GetInnerJson();
+        if (not json->is_object() or not json->contains(INDEX_HGRAPH)) {
+            return false;
+        }
+        const auto& hgraph = (*json)[INDEX_HGRAPH];
+        return hgraph.is_object() and hgraph.contains(HGRAPH_USE_EXTRA_INFO_FILTER) and
+               hgraph[HGRAPH_USE_EXTRA_INFO_FILTER].is_boolean() and
+               hgraph[HGRAPH_USE_EXTRA_INFO_FILTER].get<bool>();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+}  // namespace
+
+namespace {
+
+/// Reported when every sampled query has an empty recall reference (for example when a filter
+/// rejects every reference neighbor).
+constexpr const char* NO_GROUNDTRUTH_REASON = "no ground-truth neighbors pass the filter";
 
 void
 mark_duplicate_ids(const GraphInterfacePtr& graph,
@@ -175,14 +215,18 @@ HGraphAnalyzer::calculate_base_groundtruth() {
         }
         std::memcpy(sample, native_sample.data(), dim_ * sizeof(uint16_t));
     }
-    calculate_groundtruth(
-        base_sample_datas_, base_sample_ids_, base_ground_truth_, this->base_sample_size_);
+    calculate_groundtruth(base_sample_datas_,
+                          base_sample_ids_,
+                          base_ground_truth_,
+                          this->base_sample_size_,
+                          hgraph_->create_search_filter(nullptr, false),
+                          nullptr);
 }
 
 float
 HGraphAnalyzer::GetBaseAvgDistance() {
     calculate_base_groundtruth();
-    return get_avg_distance(base_sample_ids_, base_ground_truth_);
+    return get_avg_distance(base_sample_ids_, base_ground_truth_).value_or(0.0F);
 }
 
 float
@@ -292,7 +336,8 @@ HGraphAnalyzer::GetBaseSearchRecall(const std::string& search_param) {
     calculate_base_groundtruth();
     calculate_base_search_result(search_param);
     return get_search_recall(
-        this->base_sample_size_, base_sample_ids_, base_ground_truth_, base_search_result_);
+               this->base_sample_size_, base_sample_ids_, base_ground_truth_, base_search_result_)
+        .value_or(0.0F);
 }
 
 void
@@ -302,7 +347,8 @@ HGraphAnalyzer::calculate_base_search_result(const std::string& search_param) {
                                                        base_sample_ids_,
                                                        base_search_result_,
                                                        search_param,
-                                                       this->base_sample_size_);
+                                                       this->base_sample_size_,
+                                                       nullptr);
     }
 }
 
@@ -448,24 +494,74 @@ void
 HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
                                       const Vector<InnerIdType>& sample_ids,
                                       UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,
-                                      uint32_t sample_size) {
+                                      uint32_t sample_size,
+                                      const FilterPtr& filter,
+                                      const DatasetPtr& exact_base) {
     if (not ground_truth.empty()) {
         return;
     }
-    Vector<float> distances_array(this->total_count_, allocator_);
-    Vector<InnerIdType> ids_array(this->total_count_, allocator_);
+    const auto candidate_count = exact_base == nullptr
+                                     ? this->total_count_
+                                     : static_cast<uint64_t>(exact_base->GetNumElements());
+    if (candidate_count == 0) {
+        for (uint64_t i = 0; i < sample_size; ++i) {
+            ground_truth.insert(
+                {sample_ids[i], std::make_shared<StandardHeap<true, false>>(allocator_, -1)});
+        }
+        return;
+    }
+    const auto effective_topk = std::min<uint64_t>(static_cast<uint64_t>(topk_), candidate_count);
+
+    // Cosine distance compares unit-length vectors, so the exact reference vectors have to be
+    // normalized. Supplied base rows are normalized once up front and each query once per sample,
+    // leaving a single inner product in the inner loop. Normalize maps a zero row to zeros.
+    const bool cosine_metric = hgraph_->metric_ != MetricType::METRIC_TYPE_L2SQR and
+                               hgraph_->metric_ != MetricType::METRIC_TYPE_IP;
+    std::vector<float> query_buffer(dim_);
+    std::vector<float> normalized_query(dim_);
+    const auto* base_vectors = exact_base == nullptr ? nullptr : exact_base->GetFloat32Vectors();
+    std::vector<float> normalized_bases;
+    if (exact_base != nullptr and cosine_metric) {
+        const auto dim = static_cast<uint64_t>(dim_);
+        normalized_bases.resize(candidate_count * dim);
+        for (uint64_t j = 0; j < candidate_count; ++j) {
+            generic::Normalize(base_vectors + j * dim, normalized_bases.data() + j * dim, dim);
+        }
+        base_vectors = normalized_bases.data();
+    }
+    Vector<float> distances_array(exact_base == nullptr ? this->total_count_ : 0, allocator_);
+    Vector<InnerIdType> ids_array(exact_base == nullptr ? this->total_count_ : 0, allocator_);
     std::iota(ids_array.begin(), ids_array.end(), 0);
-    auto codes = select_precise_codes();
+    FlattenInterfacePtr codes = exact_base == nullptr ? select_precise_codes() : nullptr;
     for (uint64_t i = 0; i < sample_size; ++i) {
         if (i % 10 == 0) {
             logger::info("calculate groundtruth for sample {} of {}", i, i + 10);
         }
-        auto comp = codes->FactoryComputer(sample_datas.data() + i * dim_);
-        codes->Query(distances_array.data(), comp, ids_array.data(), this->total_count_);
+        const auto* sample = sample_datas.data() + i * dim_;
+        const float* query_for_exact = nullptr;
+        if (exact_base != nullptr) {
+            sample_to_float(sample, query_buffer.data());
+            query_for_exact = query_buffer.data();
+            if (cosine_metric) {
+                generic::Normalize(query_buffer.data(), normalized_query.data(), dim_);
+                query_for_exact = normalized_query.data();
+            }
+        } else {
+            auto comp = codes->FactoryComputer(sample);
+            codes->Query(distances_array.data(), comp, ids_array.data(), candidate_count);
+        }
         DistHeapPtr groundtruth = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
-        for (uint64_t j = 0; j < this->total_count_; ++j) {
-            float dist = distances_array[j];
-            if (groundtruth->Size() < topk_) {
+        for (uint64_t j = 0; j < candidate_count; ++j) {
+            // `filter` is the inner-id filter the search builds, so deleted vectors and
+            // extra-info filters reject the same candidates on both sides.
+            if (filter != nullptr and not filter->CheckValid(static_cast<int64_t>(j))) {
+                continue;
+            }
+            const float dist = exact_base == nullptr
+                                   ? distances_array[j]
+                                   : exact_distance(query_for_exact,
+                                                    base_vectors + j * static_cast<uint64_t>(dim_));
+            if (groundtruth->Size() < effective_topk) {
                 groundtruth->Push({dist, j});
             } else if (dist < groundtruth->Top().first) {
                 groundtruth->Push({dist, j});
@@ -477,10 +573,204 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
 }
 
 void
+HGraphAnalyzer::sample_to_float(const float* native_sample, float* out) const {
+    if (hgraph_->data_type_ == DataTypes::DATA_TYPE_FLOAT) {
+        std::memcpy(out, native_sample, static_cast<uint64_t>(dim_) * sizeof(float));
+        return;
+    }
+    if (hgraph_->data_type_ == DataTypes::DATA_TYPE_FP16) {
+        const auto* native = reinterpret_cast<const uint16_t*>(native_sample);
+        for (uint64_t d = 0; d < dim_; ++d) {
+            out[d] = half_input::FP16ToFloat(native[d]);
+        }
+        return;
+    }
+    if (hgraph_->data_type_ == DataTypes::DATA_TYPE_BF16) {
+        const auto* native = reinterpret_cast<const uint16_t*>(native_sample);
+        for (uint64_t d = 0; d < dim_; ++d) {
+            out[d] = generic::BF16ToFloat(native[d]);
+        }
+        return;
+    }
+    const auto* native = reinterpret_cast<const int8_t*>(native_sample);
+    for (uint64_t d = 0; d < dim_; ++d) {
+        out[d] = static_cast<float>(native[d]);
+    }
+}
+
+float
+HGraphAnalyzer::exact_distance(const float* query, const float* base) const {
+    const uint64_t dim = dim_;
+    if (hgraph_->metric_ == MetricType::METRIC_TYPE_L2SQR) {
+        return generic::L2Sqr(query, base, &dim);
+    }
+    // IP, and cosine on vectors the caller has already normalized.
+    return generic::InnerProductDistance(query, base, &dim);
+}
+
+void
+HGraphAnalyzer::load_analyze_inputs() {
+    if (not analyze_options_.base_path.empty()) {
+        auto loaded = LoadDenseFloat32Dataset(analyze_options_.base_path);
+        if (not loaded.has_value()) {
+            throw VsagException(loaded.error().type, loaded.error().message);
+        }
+        supplied_base_ = loaded.value();
+        CHECK_ARGUMENT(supplied_base_->GetNumElements() == static_cast<int64_t>(total_count_),
+                       fmt::format("hgraph analyze base row count({}) must match the index element "
+                                   "count({})",
+                                   supplied_base_->GetNumElements(),
+                                   total_count_));
+        CHECK_ARGUMENT(supplied_base_->GetDim() == static_cast<int64_t>(dim_),
+                       fmt::format("hgraph analyze base dim({}) must match the index dim({})",
+                                   supplied_base_->GetDim(),
+                                   dim_));
+        CHECK_ARGUMENT(supplied_base_->GetFloat32Vectors() != nullptr,
+                       "hgraph analyze base dataset must be float32");
+    }
+    if (not analyze_options_.groundtruth_path.empty()) {
+        auto loaded = LoadGroundTruth(analyze_options_.groundtruth_path);
+        if (not loaded.has_value()) {
+            throw VsagException(loaded.error().type, loaded.error().message);
+        }
+        supplied_groundtruth_ = loaded.value();
+        // A reference narrower than topk cannot score a top-k search result consistently.
+        CHECK_ARGUMENT(supplied_groundtruth_->GetDim() >= topk_,
+                       fmt::format("hgraph analyze ground truth dim({}) must be at least topk({}) "
+                                   "in file: {}",
+                                   supplied_groundtruth_->GetDim(),
+                                   topk_,
+                                   analyze_options_.groundtruth_path));
+    }
+}
+
+void
+HGraphAnalyzer::save_query_groundtruth() {
+    // Rows are padded with id -1 to at least topk so the saved file can always be loaded back
+    // as `groundtruth_path` for the same topk, even when a filter leaves rows short or empty.
+    auto groundtruth_dim = static_cast<uint64_t>(topk_);
+    for (const auto& [id, heap] : query_ground_truth_) {
+        groundtruth_dim = std::max<uint64_t>(groundtruth_dim, heap->Size());
+    }
+    const bool needs_padding = std::any_of(
+        query_ground_truth_.begin(),
+        query_ground_truth_.end(),
+        [groundtruth_dim](const auto& item) { return item.second->Size() < groundtruth_dim; });
+    // The padding id would be read back as that live vector, so the file is not written.
+    if (needs_padding and hgraph_->label_table_->TryGetIdByLabel(-1).first) {
+        logger::warn(
+            "hgraph analyze does not save the ground truth to {}: rows need padding with id -1, "
+            "which is a live label in this index",
+            analyze_options_.save_groundtruth_path);
+        return;
+    }
+    const auto total = static_cast<uint64_t>(query_sample_size_) * groundtruth_dim;
+    // The buffers stay under RAII until the dataset owns them, so a failed allocation below does
+    // not leak them.
+    std::unique_ptr<int64_t[]> ids(new int64_t[total]);
+    std::unique_ptr<float[]> distances(new float[total]);
+    std::fill(ids.get(), ids.get() + total, -1);
+    std::fill(distances.get(), distances.get() + total, std::numeric_limits<float>::max());
+    for (uint64_t i = 0; i < query_sample_size_; ++i) {
+        const auto& heap = query_ground_truth_.at(query_sample_ids_[i]);
+        // The heap stores results farthest-first; a ground truth file is nearest-first.
+        std::vector<std::pair<float, InnerIdType>> ordered(heap->GetData(),
+                                                           heap->GetData() + heap->Size());
+        std::sort(ordered.begin(), ordered.end(), [](const auto& lhs, const auto& rhs) {
+            if (lhs.first != rhs.first) {
+                return lhs.first < rhs.first;
+            }
+            return lhs.second < rhs.second;
+        });
+        for (uint64_t rank = 0; rank < ordered.size(); ++rank) {
+            const auto offset = i * groundtruth_dim + rank;
+            ids[offset] = hgraph_->label_table_->GetLabelById(ordered[rank].second);
+            distances[offset] = ordered[rank].first;
+        }
+    }
+    auto groundtruth = Dataset::Make();
+    // A new dataset owns its buffers by default; keep ownership off until every setter succeeds.
+    groundtruth->Owner(false);
+    groundtruth->NumElements(query_sample_size_)
+        ->Dim(static_cast<int64_t>(groundtruth_dim))
+        ->Ids(ids.get())
+        ->Distances(distances.get());
+    // Owner() only sets a flag, so the hand-over below cannot fail half-way.
+    groundtruth->Owner(true);
+    ids.release();
+    distances.release();
+    auto saved = SaveGroundTruth(analyze_options_.save_groundtruth_path, groundtruth);
+    if (not saved.has_value()) {
+        logger::warn("{}", saved.error().message);
+    }
+}
+
+void
 HGraphAnalyzer::calculate_query_groundtruth() {
-    if (query_ground_truth_.empty()) {
-        calculate_groundtruth(
-            query_sample_datas_, query_sample_ids_, query_ground_truth_, this->query_sample_size_);
+    if (not query_ground_truth_.empty()) {
+        return;
+    }
+    if (supplied_groundtruth_ != nullptr) {
+        import_supplied_groundtruth();
+        reference_ = analysis_reference::kExact;
+    } else {
+        calculate_groundtruth(query_sample_datas_,
+                              query_sample_ids_,
+                              query_ground_truth_,
+                              this->query_sample_size_,
+                              reference_filter_,
+                              supplied_base_);
+        // Original vectors (supplied base or lossless codes) give an exact reference; quantized
+        // codes only approximate the true nearest neighbors.
+        const bool lossless =
+            supplied_base_ != nullptr or
+            CodesAreLossless(select_precise_codes(), hgraph_->data_type_, hgraph_->metric_);
+        reference_ = lossless ? analysis_reference::kExact : analysis_reference::kApproximate;
+    }
+    // No recall can be computed from empty rows, so the reference is reported as `none`.
+    const bool all_empty = std::all_of(query_ground_truth_.begin(),
+                                       query_ground_truth_.end(),
+                                       [](const auto& item) { return item.second->Size() == 0; });
+    if (all_empty) {
+        reference_ = analysis_reference::kNone;
+    }
+}
+
+void
+HGraphAnalyzer::import_supplied_groundtruth() {
+    const auto& groundtruth = supplied_groundtruth_;
+    CHECK_ARGUMENT(groundtruth->GetNumElements() == static_cast<int64_t>(query_sample_size_),
+                   fmt::format("hgraph analyze ground truth row count({}) must match the query "
+                               "count({})",
+                               groundtruth->GetNumElements(),
+                               query_sample_size_));
+    const auto groundtruth_dim = static_cast<uint64_t>(groundtruth->GetDim());
+    const auto* ids = groundtruth->GetIds();
+    const auto* distances = groundtruth->GetDistances();
+    CHECK_ARGUMENT(ids != nullptr, "hgraph analyze ground truth must carry ids");
+    CHECK_ARGUMENT(distances != nullptr, "hgraph analyze ground truth must carry distances");
+    // Rows are sorted nearest-first, so keep only the first topk entries that survive the filter
+    // and exist in the index; a wider file then scores exactly like an exact-width one.
+    const auto max_entries = static_cast<uint64_t>(topk_);
+    for (uint64_t i = 0; i < query_sample_size_; ++i) {
+        DistHeapPtr heap = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
+        uint64_t kept = 0;
+        for (uint64_t j = 0; j < groundtruth_dim and kept < max_entries; ++j) {
+            const auto offset = i * groundtruth_dim + j;
+            const auto label = ids[offset];
+            // Padding ids (-1, see save_query_groundtruth) are not live labels and are skipped
+            // here like any other label missing from the index.
+            const auto lookup = hgraph_->label_table_->TryGetIdByLabel(label);
+            if (not lookup.first) {
+                continue;
+            }
+            if (reference_filter_ != nullptr and not reference_filter_->CheckValid(lookup.second)) {
+                continue;
+            }
+            heap->Push({distances[offset], static_cast<InnerIdType>(lookup.second)});
+            kept++;
+        }
+        query_ground_truth_.insert({query_sample_ids_[i], heap});
     }
 }
 
@@ -491,7 +781,8 @@ HGraphAnalyzer::calculate_query_search_result(const std::string& search_param) {
                                                         query_sample_ids_,
                                                         query_search_result_,
                                                         search_param,
-                                                        this->query_sample_size_);
+                                                        this->query_sample_size_,
+                                                        filter_);
     }
 }
 
@@ -500,7 +791,8 @@ HGraphAnalyzer::calculate_search_result(const Vector<float>& sample_datas,
                                         const Vector<InnerIdType>& sample_ids,
                                         UnorderedMap<InnerIdType, Vector<LabelType>>& search_result,
                                         const std::string& search_param,
-                                        uint32_t sample_size) {
+                                        uint32_t sample_size,
+                                        const FilterPtr& filter) {
     auto time_cost = 0.0F;
     for (int i = 0; i < sample_size; ++i) {
         auto query = make_query_dataset(sample_datas.data() + static_cast<uint64_t>(i) * dim_);
@@ -508,7 +800,7 @@ HGraphAnalyzer::calculate_search_result(const Vector<float>& sample_datas,
         DatasetPtr result = nullptr;
         {
             Timer t(single_query_time);
-            result = hgraph_->KnnSearch(query, topk_, search_param, nullptr);
+            result = hgraph_->KnnSearch(query, topk_, search_param, filter);
         }
         auto result_size = result->GetDim();
         const auto* ids = result->GetIds();
@@ -541,13 +833,13 @@ HGraphAnalyzer::GetQueryQuantizationInversionRatio(const std::string& search_par
         query_sample_datas_, query_sample_ids_, query_search_result_, this->query_sample_size_));
 }
 
-float
+std::optional<float>
 HGraphAnalyzer::GetQueryAvgDistance() {
     calculate_query_groundtruth();
     return get_avg_distance(query_sample_ids_, query_ground_truth_);
 }
 
-float
+std::optional<float>
 HGraphAnalyzer::GetQuerySearchRecall(const std::string& search_param) {
     calculate_query_groundtruth();
     calculate_query_search_result(search_param);
@@ -555,15 +847,20 @@ HGraphAnalyzer::GetQuerySearchRecall(const std::string& search_param) {
         this->query_sample_size_, query_sample_ids_, query_ground_truth_, query_search_result_);
 }
 
-float
+std::optional<float>
 HGraphAnalyzer::get_search_recall(
     uint32_t sample_size,
     const Vector<InnerIdType>& sample_ids,
     const UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,
     const UnorderedMap<InnerIdType, Vector<LabelType>>& search_result) {
     float total_recall = 0.0F;
+    uint64_t valid_rows = 0;
     for (int i = 0; i < sample_size; ++i) {
         const auto& real_result = ground_truth.at(sample_ids[i]);
+        // A filter may reject every reference neighbor of a query; such rows carry no recall.
+        if (real_result->Size() == 0) {
+            continue;
+        }
         std::unordered_set<InnerIdType> gt_set;
         const auto* gt_data = real_result->GetData();
         for (uint32_t j = 0; j < real_result->Size(); ++j) {
@@ -577,8 +874,12 @@ HGraphAnalyzer::get_search_recall(
             }
         }
         total_recall += static_cast<float>(hit_count) / static_cast<float>(real_result->Size());
+        valid_rows++;
     }
-    return total_recall / static_cast<float>(sample_size);
+    if (valid_rows == 0) {
+        return std::nullopt;
+    }
+    return total_recall / static_cast<float>(valid_rows);
 }
 
 float
@@ -614,6 +915,7 @@ HGraphAnalyzer::GetStats() {
                                 "time_cost_query"}) {
             stats[key].SetFloat(0.0F);
         }
+        SetAnalysisReference(stats, analysis_reference::kNone);
         return stats;
     }
     stats["avg_distance_base"].SetFloat(GetBaseAvgDistance());
@@ -634,19 +936,52 @@ HGraphAnalyzer::GetStats() {
     stats["recall_base"].SetFloat(GetBaseSearchRecall(search_params_));
     stats["time_cost_query"].SetFloat(GetBaseSearchTimeCost(search_params_));
     stats["total_count"].SetInt(total_count_);
+    const bool base_reference_empty =
+        std::all_of(base_ground_truth_.begin(), base_ground_truth_.end(), [](const auto& item) {
+            return item.second->Size() == 0;
+        });
+    if (base_reference_empty) {
+        SetAnalysisReference(stats, analysis_reference::kNone);
+    } else {
+        SetAnalysisReference(
+            stats,
+            CodesAreLossless(select_precise_codes(), hgraph_->data_type_, hgraph_->metric_)
+                ? analysis_reference::kExact
+                : analysis_reference::kApproximate);
+    }
     return stats;
 }
 JsonType
 HGraphAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     CHECK_ARGUMENT(SetQuery(request.query_),
                    "analysis query must contain native vectors matching the index dtype and dim");
+    filter_ = request.filter_;
+    reference_filter_ =
+        hgraph_->create_search_filter(request.filter_, uses_extra_info_filter(request.params_str_));
+    supplied_base_ = nullptr;
+    supplied_groundtruth_ = nullptr;
+    reference_ = analysis_reference::kNone;
+    analyze_options_ = AnalyzeOptions::Parse(request.params_str_);
+    load_analyze_inputs();
     JsonType stats;
-    stats["avg_distance_query"].SetFloat(GetQueryAvgDistance());
-    stats["recall_query"].SetFloat(GetQuerySearchRecall(request.params_str_));
+    if (const auto avg_distance = GetQueryAvgDistance(); avg_distance.has_value()) {
+        stats["avg_distance_query"].SetFloat(*avg_distance);
+    } else {
+        stats["avg_distance_query"]["skipped_reason"].SetString(NO_GROUNDTRUTH_REASON);
+    }
+    if (const auto recall = GetQuerySearchRecall(request.params_str_); recall.has_value()) {
+        stats["recall_query"].SetFloat(*recall);
+    } else {
+        stats["recall_query"]["skipped_reason"].SetString(NO_GROUNDTRUTH_REASON);
+    }
     stats["time_cost_query"].SetFloat(GetQuerySearchTimeCost(request.params_str_));
     stats["quantization_bias_ratio_query"].SetFloat(GetQueryQuantizationError(request.params_str_));
     stats["quantization_inversion_count_rate_query"].SetFloat(
         GetQueryQuantizationInversionRatio(request.params_str_));
+    if (not analyze_options_.save_groundtruth_path.empty() and supplied_groundtruth_ == nullptr) {
+        save_query_groundtruth();
+    }
+    SetAnalysisReference(stats, reference_);
     return stats;
 }
 

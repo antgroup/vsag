@@ -46,7 +46,18 @@ public:
     float
     GetDuplicateRatio(IndexNode* root);
 
+    /// Reports the analyze options Pyramid cannot use under `_analysis.skipped`. Also validates
+    /// the option types, so malformed options are rejected even for an empty index.
+    static void
+    ReportUnsupportedOptions(JsonType& stats, const std::string& params_str);
+
 private:
+    /// The code store the static (per graph node) ground truth is computed from.
+    FlattenInterfacePtr
+    node_groundtruth_codes() const {
+        return pyramid_->has_precise_reorder() ? pyramid_->precise_codes_ : pyramid_->base_codes_;
+    }
+
     using ParsedPath = std::vector<std::string>;
     using ParsedPathList = std::vector<ParsedPath>;
     using ParsedQueryPathList = std::vector<ParsedPathList>;

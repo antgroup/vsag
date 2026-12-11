@@ -17,8 +17,14 @@ AnalyzeIndexBySearch(const SearchRequest& request);
 
 - **Input**: a `SearchRequest` (query dataset + `topk` + search parameter JSON).
 - **Output**: a JSON-formatted string containing dynamic, query-driven metrics.
-- **Supported indexes**: all factory-registered indexes: `HGraph`, `IVF`, `Pyramid`, `SINDI`,
-  `SINDI_V2`, `SIMQ`, `BruteForce`, `WARP`, and `LazyHGraph`.
+- **Supported indexes**: every factory-registered index (for example `HGraph`, `Pyramid`, `SINDI`,
+  `SIMQ`, `IVF`, `BruteForce`, `WARP`, `SINDI_V2`, `LazyHGraph`). All of them set
+  `IndexFeature::SUPPORT_GET_STATS` and `IndexFeature::SUPPORT_ANALYZE_INDEX_BY_SEARCH`.
+  `HGraph`, `Pyramid`, `SINDI`, and `SIMQ` provide a dedicated analyzer with index-specific
+  metrics and `IVF` implements its own query analysis (quantization metrics); the remaining
+  indexes fall back to the generic analyzer, which reports counts, `GetStats()` structure fields,
+  search latency, and `_analysis.skipped` entries for metrics and `analyze` options it cannot
+  compute.
 
 It is complementary to `Index::GetStats()`, which reports static structural properties of the
 index without needing query data. For graph-based indexes, additional graph-health details such
@@ -33,9 +39,10 @@ Every successful static or dynamic analysis returns a JSON object with an `_anal
 {
   "_analysis": {
     "schema_version": 1,
-    "index_type": "brute_force",
+    "index_type": "hgraph",
     "analysis_type": "search",
     "status": "partial",
+    "reference": "exact",
     "sample_count": 10,
     "topk": 10,
     "consistency": "weak_snapshot",
@@ -50,14 +57,34 @@ when all applicable metrics were computed, `partial` when individual metrics are
 example, search analysis on an empty index). Invalid arguments and execution failures still throw.
 Specialized analyzers may report an unavailable root-level metric as an object containing a
 string `skipped_reason`; the common metadata layer mirrors that reason into
-`_analysis.skipped.<metric>`. Baseline analyzers write the same public representation directly to
-`_analysis.skipped`. Consumers should rely on `_analysis.skipped`, while `skipped_reason` remains
-an index-specific compatibility detail.
+`_analysis.skipped.<metric>`. Indexes write skipping reasons for unsupported metrics and for
+unsupported `analyze` options directly to `_analysis.skipped`. Consumers should rely on
+`_analysis.skipped`, while `skipped_reason` remains an index-specific compatibility detail.
 
-`BruteForce` and `WARP` provide exact-search baseline counts and latency. `SINDI_V2` and `SIMQ`
-provide baseline counts and query latency while index-specific quality metrics are reported as
-skipped. `LazyHGraph` delegates to its active BruteForce or HGraph backend and adds its current
-`phase` and `transition_threshold`; its reported `index_type` remains `lazy_hgraph`.
+`_analysis.reference` states how the recall reference was obtained (see below). `HGraph` and
+`SINDI` compute recall against supplied, generated or indexed vectors, `Pyramid` computes
+path-scoped ground truth from its decodable codes, and `SIMQ` reports static cluster statistics
+without computing recall. The generic analyzer and `SIMQ` query analysis do not compute recall
+either, so they report latency (`time_cost_query`, `result_count`) with `reference` set to `none`.
+
+### Recall reference (`_analysis.reference`)
+
+Every payload that carries `_analysis` also carries `_analysis.reference`, which states how the
+recall reference was obtained:
+
+| Value | Meaning |
+| --- | --- |
+| `exact` | Recall is measured against true nearest neighbors: supplied ground truth, supplied original base vectors, or lossless vectors stored in the index (raw fp32 / precise codes) |
+| `approximate` | Recall is measured against neighbors produced from lossy (quantized) codes stored in the index, so the reported recall can be optimistic |
+| `none` | No recall was computed, so there is no reference |
+
+| Index | `reference` |
+| --- | --- |
+| `HGraph` | `exact` with `analyze.groundtruth_path`, with `analyze.base_path`, or when the index retains raw fp32 codes; `approximate` when ground truth is derived from quantized codes; `none` for an empty index or when no reference neighbor passes the filter |
+| `Pyramid` | `exact` when the decodable codes are raw fp32, `approximate` otherwise; `none` when no recall was measured: sampling or search parameters are missing, no leaf graph is large enough to evaluate (`GetStats`), or no query has any reference neighbor in its path scope |
+| `SINDI` | `exact` with `analyze.groundtruth_path`, with `analyze.base_path`, or when ground truth is generated from fp32 rerank vectors; `approximate` when it is generated from lossy (`fp16`/`dmq8`) rerank vectors; `none` when no sparse ground truth can be produced. `GetStats()` reports the reference of `recall_base` the same way |
+| `SIMQ` | `none`, because SIMQ never computes recall; query analysis still reports latency for a single query |
+| `IVF` and other indexes | `none`, because their analysis does not compute recall |
 
 Analysis is synchronous and intended for offline diagnostics. It can scan substantial parts of an
 index and specialized analyzers may compute exact ground truth. Analysis never changes search or
@@ -145,7 +172,7 @@ SINDI `base_path` through the analyze parameters or the command-line option desc
 
 | Metric | Meaning |
 | --- | --- |
-| `recall_query` | Recall on the supplied query set against true nearest neighbors |
+| `recall_query` | Recall on the supplied query set against the recall reference described by `_analysis.reference` (filtered when the request carries a filter) |
 | `avg_distance_query` | Average distance between query vectors and retrieved neighbors |
 | `time_cost_query` | Average per-query latency in milliseconds |
 | `quantization_bias_ratio_query` | Quantization bias observed during query search |
@@ -193,10 +220,50 @@ Quantization-related fields differ by index type — they are not unified across
 | --- | --- | --- |
 | `HGraph` | `quantization_bias_ratio_query` | Quantization bias observed during search |
 | `HGraph` | `quantization_inversion_count_rate_query` | Quantization-induced ordering errors during search |
-| `IVF` | `quantization_bias_ratio` | Quantization bias observed during search (only when `use_reorder_` is enabled) |
-| `IVF` | `quantization_inversion_count_rate` | Quantization-induced ordering errors during search (only when `use_reorder_` is enabled) |
+| `IVF` | `quantization_bias_ratio` | Quantization bias observed during search (only when `use_reorder_` is enabled; otherwise, or for an empty index, the field holds a `skipped_reason`) |
+| `IVF` | `quantization_inversion_count_rate` | Quantization-induced ordering errors during search (only when `use_reorder_` is enabled; otherwise, or for an empty index, the field holds a `skipped_reason`) |
 | `Pyramid` | `quantization_error_query` | Quantization distance error during search (only when reorder is enabled) |
 | `Pyramid` | `quantization_inversion_ratio_query` | Quantization-induced ordering inversions during search (only when reorder is enabled) |
+
+### The `analyze` parameters
+
+`AnalyzeIndexBySearch` reads an optional `analyze` object from the request parameter string:
+
+```json
+{
+  "hgraph": { "ef_search": 128 },
+  "analyze": {
+    "base_path": "/data/base.f32",
+    "groundtruth_path": "/data/base.gt",
+    "save_groundtruth_path": "/data/out.gt"
+  }
+}
+```
+
+| Option | File layout | Effect |
+| --- | --- | --- |
+| `base_path` | dense: `uint32 rows, uint32 dim, float32 rows*dim`; sparse: CSR `int64 rows, int64 cols, int64 nnz, int64 indptr[rows+1], int32 indices[nnz], float32 values[nnz]` | Original base vectors used to compute an exact recall reference. `rows` must equal the index element count and `dim` the index dimension. |
+| `groundtruth_path` | `uint32 rows, uint32 dim, int32 ids[rows*dim], float32 distances[rows*dim]` (the `.dev.gt` layout) | Reuses a precomputed ground truth instead of computing one. `rows` must equal the number of query vectors. |
+| `save_groundtruth_path` | same as `groundtruth_path` | Persists the ground truth the analyzer generated. A supplied ground truth is never rewritten. `HGraph` always writes at least `topk` columns and pads short rows with id `-1`, so the file can be loaded back as `groundtruth_path` for the same `topk`; ids that are not live labels, including the `-1` padding, are ignored when loading. If rows need padding and `-1` is a live label in the index, the file is not written and a warning is logged. |
+
+`HGraph` (dense files) and `SINDI` (CSR files) honour all three options. `Pyramid`, `SIMQ`, and
+`IVF` cannot consume input files: they record `_analysis.skipped.<option>` with a reason of the
+form `<index> analysis does not use <option>`. The generic analyzer used by the remaining index
+types records `"generic analyzer does not use analyze input files"` for every requested option.
+Skipped options turn the analysis `status` into `partial`, or leave it `not_applicable` when no
+metric can be computed at all. An unreadable or malformed `base_path` makes the analysis throw for
+both `HGraph` and `SINDI`. An unreadable or malformed `groundtruth_path` also makes `HGraph` throw,
+whereas `SINDI` logs a warning and skips the recall metrics. `SINDI` only warns when
+`save_groundtruth_path` cannot be written.
+The loaders accept trailing bytes after a complete payload but reject files that are shorter than
+their header claims, before allocating the declared size. A non-string value for one of these
+options is rejected with `INVALID_ARGUMENT` instead of being ignored.
+
+`HGraph` query analysis also honours `SearchRequest::filter_` (with `enable_filter_ = true`): the
+reference applies the same filter the search builds, so it honours
+`hgraph.use_extra_info_filter` (the filter then checks each vector's extra info instead of its
+label) and excludes removed vectors. Recall is therefore measured against the filtered reference,
+for both auto-generated and supplied ground truth.
 
 For static structure and health information, including degree distributions, entry-point
 analysis, and Pyramid subindex quality, use the `GetStats()` JSON.
@@ -266,9 +333,9 @@ Reports the index name, dimension, data type, metric, build parameters, and `Get
 
 ```bash
 ./build-release/tools/analyze_index/analyze_index \
-    --index_path /path/to/my_index.ivf \
+    --index_path /path/to/my_index.hgraph \
     --query_path /path/to/queries.bin \
-    --search_parameter '{"ivf":{"scan_buckets_count":16}}' \
+    --search_parameter '{"hgraph":{"ef_search":128}}' \
     --topk 50
 ```
 

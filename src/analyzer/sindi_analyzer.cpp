@@ -18,8 +18,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
 #include <limits>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <queue>
 #include <random>
@@ -27,8 +27,11 @@
 #include <unordered_set>
 #include <vector>
 
+#include "analyze_io.h"
+#include "analyze_options.h"
 #include "simd/fp16_simd.h"
 #include "utils/sparse_vector_transform.h"
+#include "vsag_exception.h"
 
 namespace vsag {
 namespace {
@@ -42,12 +45,6 @@ bool
 is_sq8_value_quantization(SparseValueQuantizationType type) {
     return type == SparseValueQuantizationType::SQ8;
 }
-
-struct AnalyzeOptions {
-    std::string base_path;
-    std::string groundtruth_path;
-    std::string save_groundtruth_path;
-};
 
 JsonType
 make_skip_json(const std::string& reason) {
@@ -95,11 +92,6 @@ make_distribution_stats(const std::vector<float>& values) {
     auto sorted_values = values;
     std::sort(sorted_values.begin(), sorted_values.end());
     return make_distribution_stats_from_sorted(sorted_values);
-}
-
-std::streamsize
-to_stream_size(size_t bytes) {
-    return static_cast<std::streamsize>(bytes);
 }
 
 void
@@ -453,6 +445,17 @@ SINDIAnalyzer::calculate_pruned_distance_by_label(const SparseVector& query, int
     return distance;
 }
 
+std::string
+SINDIAnalyzer::generated_reference(const DatasetPtr& base_dataset) const {
+    if (base_dataset != nullptr and base_dataset->GetSparseVectors() != nullptr) {
+        return analysis_reference::kExact;
+    }
+    // Without a supplied base the reference is decoded from the rerank storage, which is only
+    // lossless for fp32; fp16 and dmq8 rerank codes give an approximate reference.
+    return sindi_->rerank_type_ == SPARSE_RERANK_TYPE_FP32 ? analysis_reference::kExact
+                                                           : analysis_reference::kApproximate;
+}
+
 DatasetPtr
 SINDIAnalyzer::calculate_ground_truth(const DatasetPtr& query_dataset,
                                       int64_t topk,
@@ -534,99 +537,6 @@ parse_sindi_search_json(const std::string& params_str) {
     return json;
 }
 
-AnalyzeOptions
-parse_analyze_options(const JsonType& json) {
-    AnalyzeOptions options;
-    if (not json.Contains("analyze")) {
-        return options;
-    }
-    auto analyze = json["analyze"];
-    if (analyze.Contains("base_path")) {
-        options.base_path = analyze["base_path"].GetString();
-    }
-    if (analyze.Contains("groundtruth_path")) {
-        options.groundtruth_path = analyze["groundtruth_path"].GetString();
-    }
-    if (analyze.Contains("save_groundtruth_path")) {
-        options.save_groundtruth_path = analyze["save_groundtruth_path"].GetString();
-    }
-    return options;
-}
-
-DatasetPtr
-load_sparse_dataset(const std::string& file_path) {
-    std::fstream in_stream(file_path, std::ios::binary | std::ios::in);
-    if (not in_stream.is_open()) {
-        logger::warn("Failed to open sparse dataset file: {}", file_path);
-        return nullptr;
-    }
-
-    int64_t rows = 0;
-    int64_t cols = 0;
-    int64_t nnz = 0;
-    in_stream.read(reinterpret_cast<char*>(&rows), sizeof(rows));
-    in_stream.read(reinterpret_cast<char*>(&cols), sizeof(cols));
-    in_stream.read(reinterpret_cast<char*>(&nnz), sizeof(nnz));
-    if (rows < 0 || cols < 0 || nnz < 0) {
-        logger::warn("Invalid sparse dataset header in file: {}", file_path);
-        return nullptr;
-    }
-
-    std::vector<int64_t> indptr(static_cast<size_t>(rows) + 1);
-    std::vector<int32_t> indices(static_cast<size_t>(nnz));
-    std::vector<float> values(static_cast<size_t>(nnz));
-
-    in_stream.read(reinterpret_cast<char*>(indptr.data()),
-                   to_stream_size(sizeof(int64_t) * (static_cast<size_t>(rows) + 1)));
-    in_stream.read(reinterpret_cast<char*>(indices.data()),
-                   to_stream_size(sizeof(int32_t) * static_cast<size_t>(nnz)));
-    in_stream.read(reinterpret_cast<char*>(values.data()),
-                   to_stream_size(sizeof(float) * static_cast<size_t>(nnz)));
-    if (not in_stream.good()) {
-        logger::warn("Failed to read sparse dataset CSR arrays from file: {}", file_path);
-        return nullptr;
-    }
-
-    if (indptr[0] != 0 || indptr[static_cast<size_t>(rows)] != nnz) {
-        logger::warn("Invalid sparse dataset indptr bounds in file: {}", file_path);
-        return nullptr;
-    }
-    for (int64_t row = 0; row < rows; ++row) {
-        if (indptr[static_cast<size_t>(row)] > indptr[static_cast<size_t>(row + 1)] ||
-            indptr[static_cast<size_t>(row)] < 0 || indptr[static_cast<size_t>(row + 1)] > nnz) {
-            logger::warn("Invalid sparse dataset indptr monotonicity in file: {}", file_path);
-            return nullptr;
-        }
-    }
-    for (int64_t offset = 0; offset < nnz; ++offset) {
-        if (indices[static_cast<size_t>(offset)] < 0 ||
-            indices[static_cast<size_t>(offset)] >= cols) {
-            logger::warn("Invalid sparse dataset column index in file: {}", file_path);
-            return nullptr;
-        }
-    }
-
-    auto* sparse_vectors = new SparseVector[static_cast<size_t>(rows)];
-
-    for (int64_t row = 0; row < rows; ++row) {
-        auto begin = indptr[static_cast<size_t>(row)];
-        auto end = indptr[static_cast<size_t>(row + 1)];
-        auto len = end - begin;
-        sparse_vectors[row].len_ = static_cast<uint32_t>(len);
-        sparse_vectors[row].ids_ = new uint32_t[static_cast<size_t>(len)];
-        sparse_vectors[row].vals_ = new float[static_cast<size_t>(len)];
-        for (int64_t offset = 0; offset < len; ++offset) {
-            auto value_offset = static_cast<size_t>(begin + offset);
-            sparse_vectors[row].ids_[offset] = static_cast<uint32_t>(indices[value_offset]);
-            sparse_vectors[row].vals_[offset] = values[value_offset];
-        }
-    }
-
-    auto dataset = Dataset::Make();
-    dataset->SparseVectors(sparse_vectors)->Owner(true)->NumElements(rows)->Dim(cols);
-    return dataset;
-}
-
 void
 check_base_dataset_for_analyze(const DatasetPtr& base_dataset, int64_t expected_count) {
     CHECK_ARGUMENT(base_dataset != nullptr, "SINDI analyze requires valid sparse base dataset");
@@ -634,90 +544,6 @@ check_base_dataset_for_analyze(const DatasetPtr& base_dataset, int64_t expected_
                    "SINDI analyze requires valid sparse base dataset");
     CHECK_ARGUMENT(base_dataset->GetNumElements() == expected_count,
                    "SINDI analyze base dataset count mismatch with index element count");
-}
-
-DatasetPtr
-load_ground_truth(const std::string& file_path) {
-    std::fstream in_stream(file_path, std::ios::binary | std::ios::in);
-    if (not in_stream.is_open()) {
-        logger::warn("Failed to open ground truth file: {}", file_path);
-        return nullptr;
-    }
-
-    uint32_t rows = 0;
-    uint32_t dim = 0;
-    in_stream.read(reinterpret_cast<char*>(&rows), sizeof(rows));
-    in_stream.read(reinterpret_cast<char*>(&dim), sizeof(dim));
-    if (not in_stream.good()) {
-        logger::warn("Failed to read ground truth header from file: {}", file_path);
-        return nullptr;
-    }
-    if (dim != 0 && rows > std::numeric_limits<size_t>::max() / dim) {
-        logger::warn("Invalid ground truth shape in file: {}", file_path);
-        return nullptr;
-    }
-    auto total = static_cast<size_t>(rows) * dim;
-    std::vector<int32_t> ids32(total);
-    std::vector<float> distance_buffer(total);
-    in_stream.read(reinterpret_cast<char*>(ids32.data()), to_stream_size(sizeof(int32_t) * total));
-    in_stream.read(reinterpret_cast<char*>(distance_buffer.data()),
-                   to_stream_size(sizeof(float) * total));
-    if (not in_stream.good()) {
-        logger::warn("Failed to read ground truth payload from file: {}", file_path);
-        return nullptr;
-    }
-
-    auto* ids64 = new int64_t[total];
-    auto* distances = new float[total];
-    for (size_t i = 0; i < total; ++i) {
-        ids64[i] = ids32[i];
-        distances[i] = distance_buffer[i];
-    }
-
-    auto dataset = Dataset::Make();
-    dataset->NumElements(rows)->Dim(dim)->Ids(ids64)->Distances(distances)->Owner(true);
-    return dataset;
-}
-
-bool
-save_ground_truth(const std::string& file_path, const DatasetPtr& ground_truth) {
-    if (file_path.empty() || ground_truth == nullptr) {
-        return false;
-    }
-    std::fstream out_stream(file_path, std::ios::binary | std::ios::out | std::ios::trunc);
-    if (not out_stream.is_open()) {
-        logger::warn("Failed to write ground truth file: {}", file_path);
-        return false;
-    }
-    if (ground_truth->GetNumElements() < 0 || ground_truth->GetDim() < 0 ||
-        ground_truth->GetNumElements() > std::numeric_limits<uint32_t>::max() ||
-        ground_truth->GetDim() > std::numeric_limits<uint32_t>::max()) {
-        logger::warn("Ground truth shape exceeds file format limits for file: {}", file_path);
-        return false;
-    }
-    auto rows = static_cast<uint32_t>(ground_truth->GetNumElements());
-    auto dim = static_cast<uint32_t>(ground_truth->GetDim());
-    auto total = static_cast<size_t>(rows) * dim;
-    if (ground_truth->GetIds() == nullptr || ground_truth->GetDistances() == nullptr) {
-        logger::warn("Invalid ground truth dataset for file: {}", file_path);
-        return false;
-    }
-    std::vector<int32_t> ids(total);
-    for (size_t i = 0; i < total; ++i) {
-        if (ground_truth->GetIds()[i] < std::numeric_limits<int32_t>::min() ||
-            ground_truth->GetIds()[i] > std::numeric_limits<int32_t>::max()) {
-            logger::warn("Ground truth id exceeds int32 range for file: {}", file_path);
-            return false;
-        }
-        ids[i] = static_cast<int32_t>(ground_truth->GetIds()[i]);
-    }
-    out_stream.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
-    out_stream.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
-    out_stream.write(reinterpret_cast<const char*>(ids.data()),
-                     to_stream_size(sizeof(int32_t) * total));
-    out_stream.write(reinterpret_cast<const char*>(ground_truth->GetDistances()),
-                     to_stream_size(sizeof(float) * total));
-    return out_stream.good();
 }
 
 float
@@ -1266,11 +1092,16 @@ SINDIAnalyzer::calculate_distance_quality_stats(const DatasetPtr& query_dataset,
 
 JsonType
 SINDIAnalyzer::GetStats() {
-    auto search_json = parse_sindi_search_json(search_params_);
-    auto analyze_options = parse_analyze_options(search_json);
+    // Parse once so malformed search params still fail fast, as before.
+    parse_sindi_search_json(search_params_);
+    auto analyze_options = AnalyzeOptions::Parse(search_params_);
     DatasetPtr base_dataset = nullptr;
     if (not analyze_options.base_path.empty()) {
-        base_dataset = load_sparse_dataset(analyze_options.base_path);
+        auto loaded = LoadSparseCsrDataset(analyze_options.base_path);
+        if (not loaded.has_value()) {
+            throw VsagException(loaded.error());
+        }
+        base_dataset = loaded.value();
         check_base_dataset_for_analyze(base_dataset, sindi_->cur_element_count_);
     }
 
@@ -1308,6 +1139,9 @@ SINDIAnalyzer::GetStats() {
             stats[key].SetJson(base_search_stats[key]);
         }
     }
+    if (stats.Contains("recall_base") and stats["recall_base"].GetInnerJson()->is_number()) {
+        SetAnalysisReference(stats, generated_reference(base_dataset));
+    }
 
     return stats;
 }
@@ -1316,7 +1150,7 @@ JsonType
 SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     JsonType stats;
     auto search_json = parse_sindi_search_json(request.params_str_);
-    auto analyze_options = parse_analyze_options(search_json);
+    auto analyze_options = AnalyzeOptions::Parse(request.params_str_);
     SINDISearchParameter search_param;
     search_param.FromJson(search_json);
 
@@ -1332,7 +1166,11 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
 
     DatasetPtr base_dataset = nullptr;
     if (not analyze_options.base_path.empty()) {
-        base_dataset = load_sparse_dataset(analyze_options.base_path);
+        auto loaded = LoadSparseCsrDataset(analyze_options.base_path);
+        if (not loaded.has_value()) {
+            throw VsagException(loaded.error());
+        }
+        base_dataset = loaded.value();
         check_base_dataset_for_analyze(base_dataset, sindi_->cur_element_count_);
     }
 
@@ -1341,7 +1179,12 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     std::string ground_truth_skip_reason =
         "ground truth unavailable; provide --groundtruth_path or --base_path";
     if (has_explicit_groundtruth) {
-        ground_truth = load_ground_truth(analyze_options.groundtruth_path);
+        auto loaded = LoadGroundTruth(analyze_options.groundtruth_path);
+        if (loaded.has_value()) {
+            ground_truth = loaded.value();
+        } else {
+            logger::warn("{}", loaded.error().message);
+        }
     }
     if (ground_truth == nullptr && not has_explicit_groundtruth) {
         ground_truth = calculate_ground_truth(query_dataset, effective_topk, base_dataset);
@@ -1352,8 +1195,11 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
                 "unavailable; provide --base_path or --groundtruth_path or rebuild with "
                 "use_reorder=true";
         }
-        if (ground_truth != nullptr) {
-            save_ground_truth(analyze_options.save_groundtruth_path, ground_truth);
+        if (ground_truth != nullptr and not analyze_options.save_groundtruth_path.empty()) {
+            auto saved = SaveGroundTruth(analyze_options.save_groundtruth_path, ground_truth);
+            if (not saved.has_value()) {
+                logger::warn("{}", saved.error().message);
+            }
         }
     }
 
@@ -1454,6 +1300,13 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
             make_skip_json("ground truth unavailable for reorder analysis"));
     }
 
+    // A supplied ground-truth file is exact; a generated one depends on the vectors it used.
+    std::string reference = analysis_reference::kNone;
+    if (has_ground_truth) {
+        reference = has_explicit_groundtruth ? analysis_reference::kExact
+                                             : generated_reference(base_dataset);
+    }
+    SetAnalysisReference(stats, reference);
     return stats;
 }
 

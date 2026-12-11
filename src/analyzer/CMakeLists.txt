@@ -15,6 +15,10 @@
 
 
 set (ANALYZER_SRC
+        analyze_io.cpp
+        analyze_io.h
+        analyze_options.cpp
+        analyze_options.h
         hgraph_analyzer.cpp
         hgraph_analyzer.h
         pyramid_analyzer.cpp

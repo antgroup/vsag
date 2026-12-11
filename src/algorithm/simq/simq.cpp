@@ -31,6 +31,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "analyzer/simq_analyzer.h"
 #include "datacell/multi_vector_datacell_parameter.h"
 #include "datacell/simq_split_storage.h"
 #include "dataset_impl.h"
@@ -2489,6 +2490,11 @@ stats_make_doc_vector_count_json(std::vector<float> values) {
     return json;
 }
 
+AnalyzerBasePtr
+SIMQ::CreateAnalyzer(const AnalyzerParam& param) const {
+    return std::make_shared<SIMQAnalyzer>(this, param);
+}
+
 std::string
 SIMQ::GetStats() const {
     std::shared_lock lock(global_mutex_);
@@ -2531,6 +2537,8 @@ SIMQ::GetStats() const {
     if (rep_hgraph_ != nullptr) {
         stats["rep_hgraph"].SetJson(JsonType::Parse(rep_hgraph_->GetStats()));
     }
+    // Every static analysis reports the same `_analysis` metadata envelope.
+    AddAnalysisMetadata(stats, GetName(), "stats", "complete");
     return stats.Dump();
 }
 
