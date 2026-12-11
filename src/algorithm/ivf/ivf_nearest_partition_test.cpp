@@ -17,6 +17,7 @@
 #include "ivf_nearest_partition.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
@@ -159,6 +160,133 @@ TEST_CASE("IVF Nearest Partition Routing Statistics Test", "[ut][IVFNearestParti
     }
 }
 
+namespace {
+
+// KMeans sees exactly bucket_count distinct points, so initialization only permutes the
+// centroids. Powers of two on separate axes keep L2 arithmetic exact, cosine centroids unit
+// length, and every query-centroid dot product a single non-zero term free of cross-dimension
+// BLAS/SIMD reassociation.
+std::vector<float>
+MakeAxisAlignedCentroidTrainingVectors(int64_t data_count, int64_t dim, BucketIdType bucket_count) {
+    std::vector<float> vectors(static_cast<uint64_t>(data_count) * static_cast<uint64_t>(dim),
+                               0.0F);
+    for (int64_t i = 0; i < data_count; ++i) {
+        const auto axis = i % bucket_count;
+        vectors[static_cast<uint64_t>(i) * static_cast<uint64_t>(dim) + axis] =
+            static_cast<float>(1 << (axis % 4));
+    }
+    return vectors;
+}
+
+// Exercise different norms, signs and query directions, including exact ties. These queries
+// are separate from the training points and retain exact bucket-ID checks.
+std::vector<float>
+MakeCentroidScanQueries(int64_t data_count,
+                        int64_t dim,
+                        BucketIdType bucket_count,
+                        BucketIdType buckets_per_data) {
+    std::vector<float> queries(static_cast<uint64_t>(data_count) * static_cast<uint64_t>(dim),
+                               0.0F);
+    for (int64_t i = 1; i < data_count; ++i) {
+        const auto scale = static_cast<float>(1 + i / bucket_count);
+        for (int64_t j = 0; j < buckets_per_data; ++j) {
+            queries[static_cast<uint64_t>(i) * static_cast<uint64_t>(dim) +
+                    (i + j) % bucket_count] =
+                scale * static_cast<float>(j + 1) * (i % 2 == 0 ? 0.25F : -0.25F);
+        }
+    }
+    return queries;
+}
+
+double
+ComputeScanRoutingKey(const float* query, const float* centroid, float centroid_norm, int64_t dim) {
+    double dot = 0.0;
+    for (int64_t d = 0; d < dim; ++d) {
+        dot += static_cast<double>(query[d]) * static_cast<double>(centroid[d]);
+    }
+    return static_cast<double>(centroid_norm) - dot;
+}
+
+// Verify dense multi-dimensional batch routing agrees with the single-batch scan up to FP32
+// BLAS reassociation (e.g. M=1 SGEMV vs M>1 SGEMM microkernels can flip centroids tied within
+// a few ULPs without indicating a batching or indexing defect).
+void
+RequireEquivalentScanBatchRouting(IVFNearestPartition& partition,
+                                  const std::vector<float>& queries,
+                                  int64_t data_count,
+                                  int64_t dim,
+                                  BucketIdType bucket_count,
+                                  BucketIdType buckets_per_data,
+                                  MetricType metric,
+                                  const Vector<BucketIdType>& actual,
+                                  const Vector<BucketIdType>& expected,
+                                  Allocator* allocator) {
+    REQUIRE(actual.size() == expected.size());
+    REQUIRE(actual.size() ==
+            static_cast<uint64_t>(data_count) * static_cast<uint64_t>(buckets_per_data));
+
+    std::vector<std::vector<float>> centroids;
+    centroids.reserve(static_cast<uint64_t>(bucket_count));
+    std::vector<float> norms(static_cast<uint64_t>(bucket_count), 1.0F);
+    Vector<float> centroid(dim, allocator);
+    for (BucketIdType b = 0; b < bucket_count; ++b) {
+        partition.GetCentroid(b, centroid);
+        if (metric == MetricType::METRIC_TYPE_L2SQR) {
+            norms[static_cast<uint64_t>(b)] =
+                FP32ComputeIP(centroid.data(), centroid.data(), dim) / 2.0F;
+        }
+        centroids.emplace_back(centroid.begin(), centroid.end());
+    }
+
+    Vector<float> normalized_query(dim, allocator);
+    for (int64_t i = 0; i < data_count; ++i) {
+        const auto* query = queries.data() + static_cast<uint64_t>(i) * static_cast<uint64_t>(dim);
+        if (metric == MetricType::METRIC_TYPE_COSINE) {
+            Normalize(query, normalized_query.data(), dim);
+            query = normalized_query.data();
+        }
+        double prev_actual_key = -std::numeric_limits<double>::infinity();
+        for (BucketIdType j = 0; j < buckets_per_data; ++j) {
+            const uint64_t idx =
+                static_cast<uint64_t>(i) * static_cast<uint64_t>(buckets_per_data) +
+                static_cast<uint64_t>(j);
+            const BucketIdType actual_bucket = actual[idx];
+            const BucketIdType expected_bucket = expected[idx];
+            CAPTURE(static_cast<int>(metric), i, j, actual_bucket, expected_bucket);
+            REQUIRE(actual_bucket >= 0);
+            REQUIRE(actual_bucket < bucket_count);
+            REQUIRE(expected_bucket >= 0);
+            REQUIRE(expected_bucket < bucket_count);
+            for (BucketIdType prev = 0; prev < j; ++prev) {
+                const uint64_t prev_idx =
+                    static_cast<uint64_t>(i) * static_cast<uint64_t>(buckets_per_data) +
+                    static_cast<uint64_t>(prev);
+                REQUIRE(actual[prev_idx] != actual_bucket);
+            }
+            const double actual_key =
+                ComputeScanRoutingKey(query,
+                                      centroids[static_cast<uint64_t>(actual_bucket)].data(),
+                                      norms[static_cast<uint64_t>(actual_bucket)],
+                                      dim);
+            const double expected_key =
+                ComputeScanRoutingKey(query,
+                                      centroids[static_cast<uint64_t>(expected_bucket)].data(),
+                                      norms[static_cast<uint64_t>(expected_bucket)],
+                                      dim);
+            const double tolerance = 1e-5 * (1.0 + std::abs(expected_key));
+            CAPTURE(actual_key, expected_key, tolerance);
+            REQUIRE(std::abs(actual_key - expected_key) <= tolerance);
+            if (j > 0) {
+                const double mono_tolerance = 1e-5 * (1.0 + std::abs(prev_actual_key));
+                REQUIRE(actual_key >= prev_actual_key - mono_tolerance);
+            }
+            prev_actual_key = actual_key;
+        }
+    }
+}
+
+}  // namespace
+
 TEST_CASE("IVF Nearest Partition Centroid Scan Test", "[ut][IVFNearestPartition]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     constexpr int64_t dim = 32;
@@ -191,30 +319,16 @@ TEST_CASE("IVF Nearest Partition Centroid Scan Test", "[ut][IVFNearestPartition]
         REQUIRE(untrained_restored->ClassifyDatas(nullptr, 1, buckets_per_data, nullptr) ==
                 untrained_result);
 
-        // KMeans sees exactly bucket_count distinct points, so initialization only permutes
-        // the centroids. Powers of two on separate axes keep L2 arithmetic exact and cosine
-        // centroids unit length. Random centroids can produce near-ties that BLAS and the
-        // independent SIMD distance oracle round differently.
-        std::vector<float> vectors(data_count * dim, 0.0F);
-        for (int64_t i = 0; i < data_count; ++i) {
-            const auto axis = i % bucket_count;
-            vectors[i * dim + axis] = static_cast<float>(1 << (axis % 4));
-        }
+        // Random centroids can produce near-ties that BLAS and the independent SIMD distance
+        // oracle round differently, so use separated power-of-two axis centroids and independent
+        // signed queries.
+        auto vectors = MakeAxisAlignedCentroidTrainingVectors(data_count, dim, bucket_count);
         auto dataset = Dataset::Make();
         dataset->Float32Vectors(vectors.data())->Dim(dim)->NumElements(data_count)->Owner(false);
         partition->Train(dataset);
         REQUIRE(partition->route_index_ptr_ == nullptr);
 
-        // Exercise different norms, signs and query directions, including exact ties. These
-        // queries are separate from the training points and retain exact bucket-ID checks.
-        std::vector<float> queries(data_count * dim, 0.0F);
-        for (int64_t i = 1; i < data_count; ++i) {
-            const auto scale = static_cast<float>(1 + i / bucket_count);
-            for (int64_t j = 0; j < buckets_per_data; ++j) {
-                queries[i * dim + (i + j) % bucket_count] =
-                    scale * static_cast<float>(j + 1) * (i % 2 == 0 ? 0.25F : -0.25F);
-            }
-        }
+        auto queries = MakeCentroidScanQueries(data_count, dim, bucket_count, buckets_per_data);
         auto actual =
             partition->ClassifyDatas(queries.data(), data_count, buckets_per_data, nullptr);
         REQUIRE(actual.size() == static_cast<uint64_t>(data_count * buckets_per_data));
@@ -267,7 +381,9 @@ TEST_CASE("IVF Nearest Partition Centroid Scan Batches Test", "[ut][IVFNearestPa
         MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_IP, MetricType::METRIC_TYPE_COSINE};
     const std::vector<SafeThreadPoolPtr> pools{thread_pool, nullptr};
     const std::vector<uint64_t> dots_buffer_sizes_bytes{
-        1, static_cast<uint64_t>(bucket_count) * sizeof(float) * 3};
+        1,
+        static_cast<uint64_t>(bucket_count) * sizeof(float) * 3,
+        static_cast<uint64_t>(bucket_count) * sizeof(float) * 5};
 
     for (const auto metric : metrics) {
         for (const auto& pool : pools) {
@@ -279,38 +395,96 @@ TEST_CASE("IVF Nearest Partition Centroid Scan Batches Test", "[ut][IVFNearestPa
 
             auto strategy_param = std::make_shared<IVFPartitionStrategyParameters>();
             strategy_param->use_route_graph = false;
-            auto partition =
-                std::make_unique<IVFNearestPartition>(bucket_count, common_param, strategy_param);
 
-            auto vectors = fixtures::generate_vectors(data_count, dim, true, 95);
-            auto dataset = Dataset::Make();
-            dataset->Float32Vectors(vectors.data())
-                ->Dim(dim)
-                ->NumElements(data_count)
-                ->Owner(false);
-            partition->Train(dataset);
-            const auto expected =
-                partition->ClassifyDatas(vectors.data(), data_count, buckets_per_data, nullptr);
+            // Exact bucket-ID ordering check: separated axis-aligned centroids avoid BLAS
+            // batch-shape reassociation (e.g. M=1 SGEMV vs M>1 SGEMM) on near-ties while still
+            // exercising exact ties, row offsets, tail batches, and parallel reduction.
+            {
+                auto partition = std::make_unique<IVFNearestPartition>(
+                    bucket_count, common_param, strategy_param);
+                auto training_vectors =
+                    MakeAxisAlignedCentroidTrainingVectors(data_count, dim, bucket_count);
+                auto dataset = Dataset::Make();
+                dataset->Float32Vectors(training_vectors.data())
+                    ->Dim(dim)
+                    ->NumElements(data_count)
+                    ->Owner(false);
+                partition->Train(dataset);
 
-            for (const auto dots_buffer_size_bytes : dots_buffer_sizes_bytes) {
-                SearchStatistics stats;
-                QueryContext ctx;
-                ctx.stats = &stats;
-                const auto actual =
-                    IVFNearestPartitionTestAccess::ClassifyDatasByScan(*partition,
-                                                                       vectors.data(),
-                                                                       data_count,
-                                                                       buckets_per_data,
-                                                                       &ctx,
-                                                                       dots_buffer_size_bytes);
-                REQUIRE(actual == expected);
+                auto queries =
+                    MakeCentroidScanQueries(data_count, dim, bucket_count, buckets_per_data);
+                const auto expected =
+                    partition->ClassifyDatas(queries.data(), data_count, buckets_per_data, nullptr);
 
-                const uint64_t distance_evaluations =
-                    static_cast<uint64_t>(data_count) * bucket_count;
-                REQUIRE(stats.dist_cmp.load() == distance_evaluations);
-                const auto dumped = JsonType::Parse(stats.Dump());
-                REQUIRE(dumped["distance_evaluations_by_phase"]["routing"].GetUint64() ==
-                        distance_evaluations);
+                for (const auto dots_buffer_size_bytes : dots_buffer_sizes_bytes) {
+                    SearchStatistics stats;
+                    QueryContext ctx;
+                    ctx.stats = &stats;
+                    const auto actual =
+                        IVFNearestPartitionTestAccess::ClassifyDatasByScan(*partition,
+                                                                           queries.data(),
+                                                                           data_count,
+                                                                           buckets_per_data,
+                                                                           &ctx,
+                                                                           dots_buffer_size_bytes);
+                    CAPTURE(static_cast<int>(metric), pool != nullptr, dots_buffer_size_bytes);
+                    REQUIRE(actual == expected);
+
+                    const uint64_t distance_evaluations =
+                        static_cast<uint64_t>(data_count) * bucket_count;
+                    REQUIRE(stats.dist_cmp.load() == distance_evaluations);
+                    const auto dumped = JsonType::Parse(stats.Dump());
+                    REQUIRE(dumped["distance_evaluations_by_phase"]["routing"].GetUint64() ==
+                            distance_evaluations);
+                }
+            }
+
+            // Dense multi-dimensional check: exercise full-dim SGEMM accumulation across batch
+            // sizes and verify rank-by-rank routing scores stay within FP32 rounding tolerance.
+            {
+                auto partition = std::make_unique<IVFNearestPartition>(
+                    bucket_count, common_param, strategy_param);
+                auto vectors = fixtures::generate_vectors(data_count, dim, true, 95);
+                auto dataset = Dataset::Make();
+                dataset->Float32Vectors(vectors.data())
+                    ->Dim(dim)
+                    ->NumElements(data_count)
+                    ->Owner(false);
+                partition->Train(dataset);
+
+                const auto expected =
+                    partition->ClassifyDatas(vectors.data(), data_count, buckets_per_data, nullptr);
+
+                for (const auto dots_buffer_size_bytes : dots_buffer_sizes_bytes) {
+                    SearchStatistics stats;
+                    QueryContext ctx;
+                    ctx.stats = &stats;
+                    const auto actual =
+                        IVFNearestPartitionTestAccess::ClassifyDatasByScan(*partition,
+                                                                           vectors.data(),
+                                                                           data_count,
+                                                                           buckets_per_data,
+                                                                           &ctx,
+                                                                           dots_buffer_size_bytes);
+                    CAPTURE(static_cast<int>(metric), pool != nullptr, dots_buffer_size_bytes);
+                    RequireEquivalentScanBatchRouting(*partition,
+                                                      vectors,
+                                                      data_count,
+                                                      dim,
+                                                      bucket_count,
+                                                      buckets_per_data,
+                                                      metric,
+                                                      actual,
+                                                      expected,
+                                                      allocator.get());
+
+                    const uint64_t distance_evaluations =
+                        static_cast<uint64_t>(data_count) * bucket_count;
+                    REQUIRE(stats.dist_cmp.load() == distance_evaluations);
+                    const auto dumped = JsonType::Parse(stats.Dump());
+                    REQUIRE(dumped["distance_evaluations_by_phase"]["routing"].GetUint64() ==
+                            distance_evaluations);
+                }
             }
         }
     }
