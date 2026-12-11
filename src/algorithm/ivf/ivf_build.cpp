@@ -24,7 +24,6 @@
 
 #include "datacell/flatten_interface.h"
 #include "datacell/graph_datacell_parameter.h"
-#include "gno_imi_partition.h"
 #include "impl/graph_build_helper.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/inner_search_param.h"
@@ -33,7 +32,6 @@
 #include "index_feature_list.h"
 #include "ivf.h"  // IWYU pragma: keep
 #include "ivf_input.h"
-#include "ivf_nearest_partition.h"
 #include "query_context.h"
 #include "utils/training_rows.h"
 #include "utils/util_functions.h"
@@ -160,12 +158,10 @@ IVF::Train(const DatasetPtr& data) {
 
     if (common_param_.data_type_ != DataTypes::DATA_TYPE_FLOAT) {
         const IVFInput original(data, common_param_.data_type_);
-        auto* nearest = dynamic_cast<IVFNearestPartition*>(partition_strategy_.get());
-        auto* gno = dynamic_cast<GNOIMIPartition*>(partition_strategy_.get());
-        const bool supported_partition = nearest != nullptr || gno != nullptr;
-        CHECK_ARGUMENT(supported_partition, "TrainingRows pilot requires nearest or GNO partition");
-        CHECK_ARGUMENT(!(nearest ? nearest->ivf_partition_strategy_param_->enable_gpu_build
-                                 : gno->ivf_partition_strategy_param_->enable_gpu_build),
+        const auto capabilities = partition_strategy_->GetTrainingCapabilities();
+        CHECK_ARGUMENT(capabilities.supports_typed_rows,
+                       "TrainingRows pilot requires nearest or GNO partition");
+        CHECK_ARGUMENT(!capabilities.gpu_enabled,
                        "TrainingRows pilot does not support GPU partition training");
         CHECK_ARGUMENT(bucket_->SupportsTrainingRows(), "base bucket rejects TrainingRows");
         CHECK_ARGUMENT(precise_bucket_ == nullptr || precise_bucket_->SupportsTrainingRows(),
@@ -182,23 +178,11 @@ IVF::Train(const DatasetPtr& data) {
                                          allocator_,
                                          std::nullopt,
                                          common_param_.data_type_);
-        const auto required_samples = gno != nullptr
-                                          ? std::max(gno->bucket_count_s_, gno->bucket_count_t_)
-                                          : bucket_->bucket_count_;
-        CHECK_ARGUMENT(sampled->GetNumElements() >= required_samples,
+        CHECK_ARGUMENT(sampled->GetNumElements() >= capabilities.minimum_samples,
                        "TrainingRows pilot requires at least one sample per centroid");
         const IVFInput sampled_input(sampled, common_param_.data_type_);
-        auto rows_of = [&](const DatasetPtr& owner, const IVFInput& input) {
-            const auto stride = static_cast<uint64_t>(owner->GetDim()) * sizeof(uint16_t);
-            return TrainingRows(input.Data(),
-                                owner->GetNumElements(),
-                                static_cast<int32_t>(owner->GetDim()),
-                                common_param_.data_type_,
-                                stride,
-                                stride * owner->GetNumElements());
-        };
-        const auto sample_rows = rows_of(sampled, sampled_input);
-        const auto all_rows = rows_of(data, original);
+        const auto sample_rows = sampled_input.AsTrainingRows();
+        const auto all_rows = original.AsTrainingRows();
         // All capabilities, shapes and descriptors are validated before model mutation.
         partition_strategy_->Train(sampled);
         bucket_->TrainRows(sample_rows);

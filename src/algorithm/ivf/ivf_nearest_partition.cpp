@@ -27,14 +27,13 @@
 
 #include "algorithm/hgraph/hgraph.h"
 #include "algorithm/inner_index_interface.h"
+#include "centroid_assignment.h"
+#include "centroid_router.h"
+#include "cluster_trainer.h"
 #include "container_types.h"
 #include "gpu/cuda_backend.h"
 #include "gpu/gpu_plan.h"
 #include "impl/allocator/safe_allocator.h"
-#include "impl/blas/blas_function.h"
-#include "impl/cluster/e_means_cluster.h"
-#include "impl/cluster/kmeans_cluster.h"
-#include "impl/cluster/kmedoids_cluster.h"
 #include "inner_string_params.h"
 #include "ivf_input.h"
 #include "query_context.h"
@@ -52,40 +51,7 @@ constexpr uint64_t K_CENTROID_SCAN_DOTS_BUFFER_SIZE_BYTES = 256ULL * 1024ULL * 1
 
 constexpr BucketIdType INVALID_BUCKET_ID = static_cast<BucketIdType>(-1);
 
-// Max-heap used to keep the k smallest routing keys: the largest retained key is at top() and
-// is discarded when a better candidate arrives. bucket_id provides a deterministic tie-break.
-using ScanRouteHeap = std::priority_queue<std::pair<float, InnerIdType>,
-                                          Vector<std::pair<float, InnerIdType>>,
-                                          std::less<>>;
-
-// C = A * B^T (same shape as GNOIMIPartition's batched centroid routing).
-void
-compute_centroid_dots(const float* A, const float* B, float* C, int64_t M, int64_t N, int64_t K) {
-    BlasFunction::Sgemm(BlasFunction::ColMajor,
-                        BlasFunction::Trans,
-                        BlasFunction::NoTrans,
-                        static_cast<int32_t>(N),
-                        static_cast<int32_t>(M),
-                        static_cast<int32_t>(K),
-                        1.0F,
-                        B,
-                        static_cast<int32_t>(K),
-                        A,
-                        static_cast<int32_t>(K),
-                        0.0F,
-                        C,
-                        static_cast<int32_t>(N));
-}
-
 }  // namespace
-
-static constexpr const char* SEARCH_PARAM_TEMPLATE_STR = R"(
-{{
-    "hgraph": {{
-        "ef_search": {}
-    }}
-}}
-)";
 
 IVFNearestPartition::IVFNearestPartition(BucketIdType bucket_count,
                                          const IndexCommonParam& common_param,
@@ -120,75 +86,15 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
         ->NumElements(this->bucket_count_)
         ->Owner(false);
 
-    if (ivf_partition_strategy_param_->partition_train_type ==
-        IVFNearestPartitionTrainerType::KMeansTrainer) {
-        KMeansGpuConfig gpu_config;
-        gpu_config.enabled = ivf_partition_strategy_param_->enable_gpu_build;
-        gpu_config.device_id = ivf_partition_strategy_param_->gpu_device_id;
-        gpu_config.memory_budget = ivf_partition_strategy_param_->gpu_memory_budget;
-        gpu_config.min_work_threshold = ivf_partition_strategy_param_->gpu_min_work_threshold;
-        KMeansCluster cls(
-            static_cast<int32_t>(dim), this->allocator_, this->thread_pool_, gpu_config);
-        if (common_param_.data_type_ == DataTypes::DATA_TYPE_FLOAT) {
-            cls.Run(this->bucket_count_,
-                    dataset->GetFloat32Vectors(),
-                    dataset->GetNumElements(),
-                    ivf_partition_strategy_param_->GetKMeansIterCount());
-        } else {
-            const IVFInput input(dataset, common_param_.data_type_);
-            const auto stride = static_cast<uint64_t>(dim) * sizeof(uint16_t);
-            cls.Run(this->bucket_count_,
-                    input.Data(),
-                    dataset->GetNumElements(),
-                    common_param_.data_type_,
-                    stride,
-                    stride * dataset->GetNumElements(),
-                    ivf_partition_strategy_param_->GetKMeansIterCount());
-        }
-        std::memcpy(data.data(), cls.k_centroids_, dim * this->bucket_count_ * sizeof(float));
-    } else if (ivf_partition_strategy_param_->partition_train_type ==
-               IVFNearestPartitionTrainerType::EMeansTrainer) {
-        EMeansCluster cls(static_cast<int32_t>(dim), this->allocator_, this->thread_pool_);
-        if (common_param_.data_type_ == DataTypes::DATA_TYPE_FLOAT) {
-            cls.Run(this->bucket_count_,
-                    dataset->GetFloat32Vectors(),
-                    dataset->GetNumElements(),
-                    ivf_partition_strategy_param_->e_means_epochs);
-        } else {
-            const IVFInput input(dataset, common_param_.data_type_);
-            const auto stride = static_cast<uint64_t>(dim) * sizeof(uint16_t);
-            const TrainingRows rows(input.Data(),
-                                    dataset->GetNumElements(),
-                                    static_cast<int32_t>(dim),
-                                    common_param_.data_type_,
-                                    stride,
-                                    stride * dataset->GetNumElements());
-            cls.Run(this->bucket_count_, rows, ivf_partition_strategy_param_->e_means_epochs);
-        }
-        std::memcpy(data.data(), cls.k_centroids_, dim * this->bucket_count_ * sizeof(float));
-    } else if (ivf_partition_strategy_param_->partition_train_type ==
-               IVFNearestPartitionTrainerType::KMedoidsTrainer) {
-        const auto* labels = dataset->GetIds();
-        CHECK_ARGUMENT(labels != nullptr, "IVF kmedoids training requires document IDs");
-        CHECK_ARGUMENT(dataset->GetNumElements() >= this->bucket_count_,
-                       "IVF kmedoids training requires at least one sample per bucket");
-        KMedoidsCluster cls(static_cast<int32_t>(dim), allocator_, thread_pool_);
-        cls.Run(this->bucket_count_, dataset->GetFloat32Vectors(), dataset->GetNumElements());
-        std::memcpy(data.data(), cls.k_centroids_, data.size() * sizeof(float));
-        medoid_labels.reserve(this->bucket_count_);
-        for (auto row : cls.medoid_ids_) {
-            medoid_labels.push_back(labels[row]);
-        }
-    } else if (ivf_partition_strategy_param_->partition_train_type ==
-               IVFNearestPartitionTrainerType::RandomTrainer) {
-        auto selected = select_k_numbers(dataset->GetNumElements(), this->bucket_count_);
-        const IVFInput input(dataset, common_param_.data_type_);
-        Vector<float> row(allocator_);
-        for (int i = 0; i < bucket_count_; ++i) {
-            std::memcpy(
-                data.data() + i * dim, input.Rows(selected[i], 1, row), dim * sizeof(float));
-        }
-    }
+    TrainFlatCentroids(dataset,
+                       common_param_.data_type_,
+                       dim,
+                       bucket_count_,
+                       allocator_,
+                       thread_pool_,
+                       ivf_partition_strategy_param_,
+                       data,
+                       medoid_labels);
     if (metric_type_ == MetricType::METRIC_TYPE_COSINE) {
         for (int i = 0; i < bucket_count_; ++i) {
             Normalize(data.data() + i * dim_, data.data() + i * dim_, dim_);
@@ -204,21 +110,22 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
     } else {
         // Persist the trained centroids (normalized for cosine) so the scan routing path can
         // assign buckets without creating a routing HGraph.
-        this->centroids_.resize(this->bucket_count_ * this->dim_);
-        std::memcpy(
-            this->centroids_.data(), data.data(), this->bucket_count_ * this->dim_ * sizeof(float));
-        this->norms_.resize(this->bucket_count_);
+        this->model_.centroids_.resize(this->bucket_count_ * this->dim_);
+        std::memcpy(this->model_.centroids_.data(),
+                    data.data(),
+                    this->bucket_count_ * this->dim_ * sizeof(float));
+        this->model_.norms_.resize(this->bucket_count_);
         if (metric_type_ == MetricType::METRIC_TYPE_L2SQR) {
             for (int i = 0; i < bucket_count_; ++i) {
-                this->norms_[i] = FP32ComputeIP(this->centroids_.data() + i * dim_,
-                                                this->centroids_.data() + i * dim_,
-                                                dim_) /
-                                  2.0F;
+                this->model_.norms_[i] = FP32ComputeIP(this->model_.centroids_.data() + i * dim_,
+                                                       this->model_.centroids_.data() + i * dim_,
+                                                       dim_) /
+                                         2.0F;
             }
         } else {
             // IP/COSINE distances are defined as `1 - dot`; with normalized cosine centroids
             // the constant term is 1.0 for every centroid.
-            std::fill(this->norms_.begin(), this->norms_.end(), 1.0F);
+            std::fill(this->model_.norms_.begin(), this->model_.norms_.end(), 1.0F);
         }
     }
     this->set_medoid_labels(std::move(medoid_labels));
@@ -242,11 +149,26 @@ Vector<BucketIdType>
 IVFNearestPartition::ClassifyDatasForSearch(const void* datas,
                                             int64_t count,
                                             const InnerSearchParam& param,
-                                            QueryContext* ctx) {
+                                            QueryContext* ctx,
+                                            Vector<RoutedBucket>* routed) {
     // Search time: one query, a handful of buckets. The graph search is the right
     // shape, and the device would prepare the whole centroid set per query. The
     // routing statistics also come only from here.
-    return classify_datas_on_host(datas, count, param.scan_bucket_size, ctx);
+    if (routed == nullptr)
+        return classify_datas_on_host(datas, count, param.scan_bucket_size, ctx);
+    const CentroidRouterContext state{
+        allocator_, thread_pool_, bucket_count_, dim_, metric_type_, is_trained_};
+    if (use_route_graph_)
+        return GraphCentroidRouter::Route(
+            state, route_index_ptr_, datas, count, param.scan_bucket_size, ctx, routed);
+    return FlatCentroidRouter::Route(state,
+                                     model_,
+                                     datas,
+                                     count,
+                                     param.scan_bucket_size,
+                                     ctx,
+                                     K_CENTROID_SCAN_DOTS_BUFFER_SIZE_BYTES,
+                                     routed);
 }
 
 /// The build-time assignment, offloaded. Nothing means use the host path: the
@@ -319,10 +241,10 @@ IVFNearestPartition::classify_datas_on_device(const void* datas,
         // Unreachable from a partition Train() finished, which sizes this exactly;
         // it bounds a trained partition whose centroids are the wrong size, which
         // the host path would read past.
-        if (this->centroids_.size() != static_cast<uint64_t>(bucket_count_) * dim_) {
+        if (this->model_.centroids_.size() != static_cast<uint64_t>(bucket_count_) * dim_) {
             return decline("the centroid set is not the size the bucket count implies");
         }
-        centroids = this->centroids_.data();
+        centroids = this->model_.centroids_.data();
     }
 
     // Cosine needs no query normalisation. In ||x||^2 - 2<x,c> + ||c||^2 the first
@@ -364,66 +286,14 @@ IVFNearestPartition::classify_datas_on_host(const void* datas,
         return this->classify_datas_by_scan(
             datas, count, buckets_per_data, ctx, K_CENTROID_SCAN_DOTS_BUFFER_SIZE_BYTES);
     }
-    std::mutex dist_cmp_reduce_mutex;
-    uint32_t dist_cmp = 0;
-    Vector<BucketIdType> result(buckets_per_data * count, INVALID_BUCKET_ID, this->allocator_);
-    auto task = [&](int64_t i) {
-        auto query = Dataset::Make();
-        query->Dim(this->dim_)
-            ->Float32Vectors(reinterpret_cast<const float*>(datas) + i * this->dim_)
-            ->NumElements(1)
-            ->Owner(false);
-        auto search_param =
-            fmt::format(SEARCH_PARAM_TEMPLATE_STR,
-                        std::max<int64_t>(10, static_cast<int64_t>(buckets_per_data * 1.2)));
-        FilterPtr filter = nullptr;
-        auto search_result =
-            this->route_index_ptr_->KnnSearch(query, buckets_per_data, search_param, filter);
-        const auto* result_ids = search_result->GetIds();
-
-        for (int64_t j = 0; j < search_result->GetDim(); ++j) {
-            result[i * buckets_per_data + j] = static_cast<BucketIdType>(result_ids[j]);
-        }
-
-        if (ctx != nullptr and ctx->stats != nullptr) {
-            // GetStatistics re-parses the routing statistics JSON and re-dumps it to strings,
-            // which is allocation-heavy; it must not run inside the reduce lock. Only the two
-            // integer accumulations below are serialized. The return value always has the same
-            // length as the input keys, and atoi("") returns a `0`.
-            auto route_stats = search_result->GetStatistics({"dist_cmp", "distance_evaluations"});
-            const uint32_t local_dist_cmp = std::atoi(route_stats[0].c_str());
-            uint64_t eval_count = 0;
-            if (route_stats.size() > 1) {
-                eval_count = std::strtoull(route_stats[1].c_str(), nullptr, 10);
-            }
-            {
-                std::scoped_lock lock(dist_cmp_reduce_mutex);
-                dist_cmp += local_dist_cmp;
-            }
-            ctx->stats->AddDistance(SearchStatistics::DistancePhase::ROUTING,
-                                    DistanceEvaluationBackend::FP32,
-                                    eval_count);
-        }
-    };
-    if (thread_pool_ == nullptr or count == 1) {
-        for (int64_t i = 0; i < count; ++i) {
-            task(i);
-        }
-    } else {
-        Vector<std::future<void>> futures(allocator_);
-        for (int64_t i = 0; i < count; ++i) {
-            futures.push_back(thread_pool_->GeneralEnqueue(task, i));
-        }
-        for (auto& item : futures) {
-            item.get();
-        }
-    }
-
-    if (ctx != nullptr and ctx->stats != nullptr) {
-        ctx->stats->dist_cmp.fetch_add(dist_cmp, std::memory_order_relaxed);
-    }
-
-    return std::move(result);
+    return GraphCentroidRouter::Route(
+        CentroidRouterContext{
+            allocator_, thread_pool_, bucket_count_, dim_, metric_type_, is_trained_},
+        route_index_ptr_,
+        datas,
+        count,
+        buckets_per_data,
+        ctx);
 }
 
 void
@@ -452,8 +322,7 @@ IVFNearestPartition::Serialize(StreamWriter& writer) {
         this->route_index_ptr_->Serialize(writer);
     } else {
         StreamWriter::WriteObj(writer, K_CENTROID_SCAN_LAYOUT_MARKER);
-        StreamWriter::WriteVector(writer, this->centroids_);
-        StreamWriter::WriteVector(writer, this->norms_);
+        this->model_.Serialize(writer);
     }
 }
 void
@@ -487,13 +356,14 @@ IVFNearestPartition::Deserialize(LvalueOrRvalue<StreamReader> reader) {
     reader->Seek(cursor);
     if (layout == K_CENTROID_SCAN_LAYOUT_MARKER) {
         StreamReader::ReadObj(reader, layout);
-        StreamReader::ReadVector(reader, this->centroids_);
-        StreamReader::ReadVector(reader, this->norms_);
+        this->model_.Deserialize(reader);
         const bool invalid_trained_layout =
-            this->is_trained_ and (this->centroids_.size() != this->bucket_count_ * this->dim_ or
-                                   this->norms_.size() != this->bucket_count_);
+            this->is_trained_ and
+            (this->model_.centroids_.size() != this->bucket_count_ * this->dim_ or
+             this->model_.norms_.size() != this->bucket_count_);
         const bool invalid_untrained_layout =
-            not this->is_trained_ and (not this->centroids_.empty() or not this->norms_.empty());
+            not this->is_trained_ and
+            (not this->model_.centroids_.empty() or not this->model_.norms_.empty());
         if (invalid_trained_layout or invalid_untrained_layout) {
             throw VsagException(ErrorType::INVALID_BINARY,
                                 "invalid IVF centroid scan routing layout");
@@ -512,8 +382,8 @@ IVFNearestPartition::Deserialize(LvalueOrRvalue<StreamReader> reader) {
         } else {
             this->route_index_ptr_->Deserialize(reader);
         }
-        this->centroids_.clear();
-        this->norms_.clear();
+        this->model_.centroids_.clear();
+        this->model_.norms_.clear();
         this->use_route_graph_ = true;
     }
     this->set_medoid_labels(std::move(medoid_labels));
@@ -542,10 +412,18 @@ IVFNearestPartition::GetCentroid(BucketIdType bucket_id, Vector<float>& centroid
     if (this->use_route_graph_) {
         this->route_index_ptr_->GetCodeByInnerId(bucket_id, (uint8_t*)centroid.data());
     } else {
-        std::memcpy(centroid.data(),
-                    this->centroids_.data() + bucket_id * this->dim_,
-                    this->dim_ * sizeof(float));
+        this->model_.GetCentroid(bucket_id, dim_, centroid.data());
     }
+}
+
+float
+IVFNearestPartition::ComputeResidualCentroidIP(BucketIdType bucket_id,
+                                               const float* query,
+                                               Allocator* scratch_allocator) {
+    if (use_route_graph_ or not is_trained_ or bucket_id < 0 or bucket_id >= bucket_count_) {
+        return IVFPartitionStrategy::ComputeResidualCentroidIP(bucket_id, query, scratch_allocator);
+    }
+    return FP32ComputeIP(query, model_.centroids_.data() + bucket_id * dim_, dim_);
 }
 
 [[nodiscard]] uint64_t
@@ -554,8 +432,7 @@ IVFNearestPartition::GetMemoryUsage() const {
     if (this->use_route_graph_) {
         memory += this->route_index_ptr_->GetMemoryUsage();
     }
-    memory += this->centroids_.size() * sizeof(float);
-    memory += this->norms_.size() * sizeof(float);
+    memory += this->model_.GetMemoryUsage();
     memory += (medoid_labels_.size() + sorted_medoid_labels_.size()) * sizeof(LabelType);
     return memory;
 }
@@ -565,94 +442,15 @@ IVFNearestPartition::classify_datas_by_scan(const void* datas,
                                             BucketIdType buckets_per_data,
                                             QueryContext* ctx,
                                             uint64_t dots_buffer_size_bytes) const {
-    Vector<BucketIdType> result(buckets_per_data * count, INVALID_BUCKET_ID, this->allocator_);
-    // Centroids only exist after Train(). An untrained index must not route: leave every slot
-    // at INVALID_BUCKET_ID (mirrors the untrained route-graph behavior).
-    if (not this->is_trained_ or this->bucket_count_ == 0 or count == 0) {
-        return result;
-    }
-
-    const auto k = std::min<BucketIdType>(buckets_per_data, bucket_count_);
-    if (k == 0) {
-        return result;
-    }
-
-    Vector<float> norm_vectors(allocator_);
-    const auto* query_data = static_cast<const float*>(datas);
-    if (metric_type_ == MetricType::METRIC_TYPE_COSINE) {
-        norm_vectors.resize(count * dim_);
-        for (int64_t i = 0; i < count; ++i) {
-            Normalize(query_data + i * dim_, norm_vectors.data() + i * dim_, dim_);
-        }
-        query_data = norm_vectors.data();
-    }
-
-    const uint64_t bytes_per_row = static_cast<uint64_t>(bucket_count_) * sizeof(float);
-    const uint64_t rows_per_batch =
-        std::min<uint64_t>(static_cast<uint64_t>(count),
-                           std::max<uint64_t>(1, dots_buffer_size_bytes / bytes_per_row));
-    Vector<float> dots(rows_per_batch * static_cast<uint64_t>(bucket_count_), allocator_);
-
-    auto task = [&](int64_t batch_row, int64_t result_row) {
-        Vector<std::pair<float, InnerIdType>> heap_storage(this->allocator_);
-        heap_storage.reserve(k);
-        ScanRouteHeap heap(std::less<>{}, std::move(heap_storage));
-        const auto* dots_i = dots.data() + batch_row * bucket_count_;
-        for (BucketIdType b = 0; b < bucket_count_; ++b) {
-            const std::pair<float, InnerIdType> candidate{this->norms_[b] - dots_i[b],
-                                                          static_cast<InnerIdType>(b)};
-            if (heap.size() < k || candidate < heap.top()) {
-                heap.push(candidate);
-            }
-            if (heap.size() > k) {
-                heap.pop();
-            }
-        }
-        for (BucketIdType j = k; j > 0; --j) {
-            result[result_row * buckets_per_data + j - 1] =
-                static_cast<BucketIdType>(heap.top().second);
-            heap.pop();
-        }
-    };
-
-    for (int64_t batch_begin = 0; batch_begin < count;
-         batch_begin += static_cast<int64_t>(rows_per_batch)) {
-        const int64_t batch_count =
-            std::min<int64_t>(count - batch_begin, static_cast<int64_t>(rows_per_batch));
-        compute_centroid_dots(query_data + batch_begin * dim_,
-                              this->centroids_.data(),
-                              dots.data(),
-                              batch_count,
-                              bucket_count_,
-                              dim_);
-        if (thread_pool_ == nullptr or batch_count == 1) {
-            for (int64_t batch_row = 0; batch_row < batch_count; ++batch_row) {
-                task(batch_row, batch_begin + batch_row);
-            }
-        } else {
-            Vector<std::future<void>> futures(allocator_);
-            futures.reserve(batch_count);
-            for (int64_t batch_row = 0; batch_row < batch_count; ++batch_row) {
-                futures.push_back(
-                    thread_pool_->GeneralEnqueue(task, batch_row, batch_begin + batch_row));
-            }
-            for (auto& item : futures) {
-                item.get();
-            }
-        }
-    }
-
-    if (ctx != nullptr and ctx->stats != nullptr) {
-        const auto distance_evaluations =
-            static_cast<uint64_t>(count) * static_cast<uint64_t>(bucket_count_);
-        const auto dist_cmp_increment = static_cast<uint32_t>(
-            std::min<uint64_t>(distance_evaluations, std::numeric_limits<uint32_t>::max()));
-        ctx->stats->dist_cmp.fetch_add(dist_cmp_increment, std::memory_order_relaxed);
-        ctx->stats->AddDistance(SearchStatistics::DistancePhase::ROUTING,
-                                DistanceEvaluationBackend::FP32,
-                                distance_evaluations);
-    }
-    return result;
+    return FlatCentroidRouter::Route(
+        CentroidRouterContext{
+            allocator_, thread_pool_, bucket_count_, dim_, metric_type_, is_trained_},
+        model_,
+        datas,
+        count,
+        buckets_per_data,
+        ctx,
+        dots_buffer_size_bytes);
 }
 
 }  // namespace vsag

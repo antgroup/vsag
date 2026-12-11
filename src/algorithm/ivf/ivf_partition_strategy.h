@@ -16,6 +16,7 @@
 #pragma once
 
 #include <iostream>
+#include <optional>
 #include <vector>
 
 #include "algorithm/inner_index_interface.h"
@@ -31,6 +32,17 @@ namespace vsag {
 
 class IVFPartitionStrategy;
 using IVFPartitionStrategyPtr = std::shared_ptr<IVFPartitionStrategy>;
+
+// Routing keys are not necessarily public distances. In particular BLAS dots
+// and additive-codebook dots must not be used as exact SIMD residual bias.
+struct RoutedBucket {
+    enum class ScoreKind { None, RankingKey, MetricDistance };
+    BucketIdType bucket_id{-1};
+    float routing_distance{0};
+    ScoreKind score_kind{ScoreKind::None};
+    MetricType metric{MetricType::METRIC_TYPE_L2SQR};
+    std::optional<float> query_centroid_ip;  // exact residual-backend dot only
+};
 
 class IVFPartitionStrategy {
 public:
@@ -55,6 +67,17 @@ public:
     virtual void
     Train(const DatasetPtr dataset) = 0;
 
+    struct TrainingCapabilities {
+        bool supports_typed_rows{false};
+        bool gpu_enabled{false};
+        BucketIdType minimum_samples{0};
+    };
+
+    virtual TrainingCapabilities
+    GetTrainingCapabilities() const {
+        return {};
+    }
+
     virtual Vector<BucketIdType>
     ClassifyDatas(const void* datas,
                   int64_t count,
@@ -65,12 +88,40 @@ public:
     ClassifyDatasForSearch(const void* datas,
                            int64_t count,
                            const InnerSearchParam& param,
-                           QueryContext* ctx) {
-        return std::move(ClassifyDatas(datas, count, param.scan_bucket_size, ctx));
+                           QueryContext* ctx,
+                           Vector<RoutedBucket>* routed = nullptr) {
+        auto ids = ClassifyDatas(datas, count, param.scan_bucket_size, ctx);
+        if (routed != nullptr) {
+            routed->clear();
+            routed->resize(ids.size());
+            for (uint64_t i = 0; i < ids.size(); ++i) {
+                (*routed)[i].bucket_id = ids[i];
+                (*routed)[i].metric = metric_type_;
+            }
+        }
+        return ids;
     }
 
     virtual void
     GetCentroid(BucketIdType bucket_id, Vector<float>& centroid) = 0;
+
+    // Exact dot using the same FP32 backend as residual correction. The query must
+    // already be normalized for cosine. Routing scores from GEMM are not interchangeable.
+    virtual float
+    ComputeResidualCentroidIP(BucketIdType bucket_id,
+                              const float* query,
+                              Allocator* scratch_allocator);
+
+    // Optional medoid routing and label protection capability.
+    virtual const Vector<LabelType>*
+    MedoidLabels() const {
+        return nullptr;
+    }
+
+    virtual bool
+    IsMedoidLabel(LabelType label) const {
+        return false;
+    }
 
     virtual void
     Serialize(StreamWriter& writer) {

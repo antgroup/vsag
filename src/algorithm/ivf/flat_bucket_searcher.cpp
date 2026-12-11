@@ -98,9 +98,10 @@ FlatBucketSearcher::Search(BucketIdType bucket_id,
                 continue;
             }
             if (ft == nullptr or ft->CheckValid(origin_id)) {
-                if (heap->Size() < topk_u or dist[j] < cur_heap_top) {
-                    heap->Push(dist[j], ids[j]);
+                if (heap->Size() >= topk_u and not(dist[j] < cur_heap_top)) {
+                    continue;
                 }
+                heap->Push(dist[j], ids[j]);
                 while (heap->Size() > topk_u) {
                     if (reasoning_ctx != nullptr) {
                         reasoning_ctx->RecordEviction(heap->Top().second / buckets_per_data,
