@@ -242,7 +242,9 @@ CheckFusedGraphPruning(const IndexCommonParam& common,
         }
         std::sort(ordered.begin(), ordered.end());
         expected.clear();
-        for (const auto& [key, gap, id] : ordered) {
+        for (const auto& entry : ordered) {
+            const auto key = std::get<0>(entry);
+            const auto id = std::get<2>(entry);
             const auto distance = generic::BF16ToFloat(key & 0x8000U ? key ^ 0x8000U : ~key);
             if (std::none_of(expected.begin(), expected.end(), [&](InnerIdType neighbor) {
                     return p.alpha * flatten->ComputePairVectors(neighbor, id) < distance;
