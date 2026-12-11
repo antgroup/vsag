@@ -1676,14 +1676,30 @@ SIMQ::SetImmutable() {
         return;
     }
     std::scoped_lock<std::shared_mutex> lock(global_mutex_);
+    set_immutable_locked();
+}
+
+void
+SIMQ::set_immutable_locked(bool restored_compact_stats) {
     if (this->immutable_.load(std::memory_order_relaxed)) {
         return;
     }
     if (this->rep_hgraph_ != nullptr) {
         this->rep_hgraph_->SetImmutable();
     }
-    // Swap with an empty vector to release capacity, not only the logical size.
+    // Snapshot the only serving-time users of cluster_token_counts_ before releasing it.
+    if (not restored_compact_stats) {
+        immutable_empty_cluster_count_ =
+            std::count(cluster_token_counts_.begin(), cluster_token_counts_.end(), 0);
+        immutable_assigned_token_count_ = std::accumulate(
+            cluster_token_counts_.begin(), cluster_token_counts_.end(), uint64_t{0});
+    }
+    // Swap with empty vectors to release capacity, not only the logical size.
     Vector<uint8_t>(allocator_).swap(representative_codes_);
+    Vector<InnerIdType>(allocator_).swap(vec_to_cluster_);
+    Vector<uint32_t>(allocator_).swap(token_to_offset_);
+    Vector<float>(allocator_).swap(token_to_dist_);
+    Vector<uint64_t>(allocator_).swap(cluster_token_counts_);
     this->immutable_.store(true, std::memory_order_release);
 }
 
@@ -2175,11 +2191,22 @@ SIMQ::Serialize(StreamWriter& writer) const {
         StreamWriter::WriteVector(writer, list);
     }
 
-    StreamWriter::WriteVector(writer, vec_to_cluster_);
+    // v4 omits the four build-only vectors for immutable indexes of either storage type.
+    // Mutable-layout archives retain v1 (regular) or v3 (split).
+    const bool compact = immutable_.load(std::memory_order_acquire);
+    const bool split = std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_) != nullptr;
+    if (not compact) {
+        StreamWriter::WriteVector(writer, vec_to_cluster_);
+    }
     StreamWriter::WriteVector(writer, token_to_doc_);
-    StreamWriter::WriteVector(writer, token_to_offset_);
-    StreamWriter::WriteVector(writer, token_to_dist_);
-    StreamWriter::WriteVector(writer, cluster_token_counts_);
+    if (compact) {
+        StreamWriter::WriteObj(writer, immutable_empty_cluster_count_);
+        StreamWriter::WriteObj(writer, immutable_assigned_token_count_);
+    } else {
+        StreamWriter::WriteVector(writer, token_to_offset_);
+        StreamWriter::WriteVector(writer, token_to_dist_);
+        StreamWriter::WriteVector(writer, cluster_token_counts_);
+    }
 
     serialize_rep_hgraph(writer);
 
@@ -2188,9 +2215,10 @@ SIMQ::Serialize(StreamWriter& writer) const {
     StreamWriter::WriteVector(writer, representative_codes_);
 
     JsonType info;
-    info["simq_format_version"].SetInt(std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_)
-                                           ? 3
-                                           : (representative_codes_.empty() ? 2 : 1));
+    info["simq_format_version"].SetInt(compact ? 4 : (split ? 3 : 1));
+    if (compact) {
+        info["split_storage"].SetBool(split);
+    }
     info["representative_quantization_type"].SetString(representative_quantization_type_);
     info["dim"].SetInt(dim_);
     info["total_count"].SetInt(total_count_.load());
@@ -2209,15 +2237,25 @@ SIMQ::Deserialize(StreamReader& reader) {
 
     const auto format_version =
         info.Contains("simq_format_version") ? info["simq_format_version"].GetInt() : 0;
-    if (format_version < 0 or format_version > 3) {
+    if (format_version < 0 or format_version > 4) {
         throw VsagException(ErrorType::INVALID_ARGUMENT, "unsupported SIMQ format version");
     }
     const bool split = std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_) != nullptr;
-    CHECK_ARGUMENT((format_version == 3) == split,
-                   "SIMQ deserialize rerank quantization must match serialized index format");
-    const bool valid_split_params =
-        not split or (info.Contains(INDEX_PARAM) and info[INDEX_PARAM].IsString());
-    CHECK_ARGUMENT(valid_split_params, "SIMQ split requires serialized index parameters");
+    const bool compact = format_version == 4;
+    if (compact) {
+        CHECK_ARGUMENT(info.Contains("split_storage") and info["split_storage"].IsBool(),
+                       "SIMQ compact format requires split storage metadata");
+        CHECK_ARGUMENT(info["split_storage"].GetBool() == split,
+                       "SIMQ deserialize split storage must match serialized format");
+    } else {
+        CHECK_ARGUMENT((format_version == 3) == split,
+                       "SIMQ deserialize rerank quantization must match serialized index format");
+    }
+    const bool has_serialized_params = info.Contains(INDEX_PARAM) and info[INDEX_PARAM].IsString();
+    if (split or compact) {
+        CHECK_ARGUMENT(has_serialized_params,
+                       "SIMQ split or compact format requires serialized index parameters");
+    }
     BufferStreamReader buf_reader(&reader, std::numeric_limits<uint64_t>::max(), allocator_);
 
     CHECK_ARGUMENT(dim_ == info["dim"].GetInt(), "SIMQ deserialize dimension mismatch");
@@ -2264,11 +2302,20 @@ SIMQ::Deserialize(StreamReader& reader) {
         StreamReader::ReadVector(buf_reader, list);
     }
 
-    StreamReader::ReadVector(buf_reader, vec_to_cluster_);
+    if (not compact) {
+        StreamReader::ReadVector(buf_reader, vec_to_cluster_);
+    }
     StreamReader::ReadVector(buf_reader, token_to_doc_);
-    StreamReader::ReadVector(buf_reader, token_to_offset_);
-    StreamReader::ReadVector(buf_reader, token_to_dist_);
-    StreamReader::ReadVector(buf_reader, cluster_token_counts_);
+    uint64_t restored_empty_cluster_count = 0;
+    uint64_t restored_assigned_token_count = 0;
+    if (compact) {
+        StreamReader::ReadObj(buf_reader, restored_empty_cluster_count);
+        StreamReader::ReadObj(buf_reader, restored_assigned_token_count);
+    } else {
+        StreamReader::ReadVector(buf_reader, token_to_offset_);
+        StreamReader::ReadVector(buf_reader, token_to_dist_);
+        StreamReader::ReadVector(buf_reader, cluster_token_counts_);
+    }
     // Reconstruct pending maintenance after load.
     pending_splits_.clear();
     pending_split_first_overflow_.clear();
@@ -2278,22 +2325,32 @@ SIMQ::Deserialize(StreamReader& reader) {
         }
     }
 
-    CHECK_ARGUMENT(n_clusters == static_cast<uint64_t>(num_clusters_),
+    // NOLINTNEXTLINE(readability-simplify-boolean-expr)
+    CHECK_ARGUMENT(not(num_clusters_ < 0 or n_clusters != static_cast<uint64_t>(num_clusters_)),
                    "SIMQ cluster count mismatch");
-    CHECK_ARGUMENT(cluster_token_counts_.size() == n_clusters, "SIMQ cluster metadata mismatch");
-    CHECK_ARGUMENT(vec_to_cluster_.size() == token_to_doc_.size(), "SIMQ doc metadata mismatch");
-    CHECK_ARGUMENT(vec_to_cluster_.size() == token_to_offset_.size(),
-                   "SIMQ offset metadata mismatch");
-    CHECK_ARGUMENT(vec_to_cluster_.size() == token_to_dist_.size(),
-                   "SIMQ distance metadata mismatch");
-    for (uint64_t tid = 0; tid < vec_to_cluster_.size(); ++tid) {
-        CHECK_ARGUMENT(vec_to_cluster_[tid] < n_clusters, "SIMQ cluster ID out of bounds");
+    // NOLINTNEXTLINE(readability-simplify-boolean-expr)
+    CHECK_ARGUMENT(not compact or (restored_empty_cluster_count <= n_clusters and
+                                   restored_assigned_token_count == token_to_doc_.size()),
+                   "SIMQ immutable statistics out of bounds");
+    if (not compact) {
+        CHECK_ARGUMENT(cluster_token_counts_.size() == n_clusters,
+                       "SIMQ cluster metadata mismatch");
+        CHECK_ARGUMENT(vec_to_cluster_.size() == token_to_doc_.size(),
+                       "SIMQ doc metadata mismatch");
+        CHECK_ARGUMENT(vec_to_cluster_.size() == token_to_offset_.size(),
+                       "SIMQ offset metadata mismatch");
+        CHECK_ARGUMENT(vec_to_cluster_.size() == token_to_dist_.size(),
+                       "SIMQ distance metadata mismatch");
+    }
+    for (uint64_t tid = 0; tid < token_to_doc_.size(); ++tid) {
+        if (not compact) {
+            CHECK_ARGUMENT(vec_to_cluster_[tid] < n_clusters, "SIMQ cluster ID out of bounds");
+        }
         CHECK_ARGUMENT(token_to_doc_[tid] < total_count_val, "SIMQ document ID out of bounds");
     }
     if (format_version >= 1) {
         CHECK_ARGUMENT(info.Contains("representative_quantization_type"),
-                       split ? "SIMQ version 3 requires representative quantization metadata"
-                             : "SIMQ version 1/2 requires representative quantization metadata");
+                       "SIMQ version 1/2/3/4 requires representative quantization metadata");
     }
     representative_quantization_type_ = info.Contains("representative_quantization_type")
                                             ? info["representative_quantization_type"].GetString()
@@ -2311,18 +2368,22 @@ SIMQ::Deserialize(StreamReader& reader) {
     if (format_version >= 1) {
         uint64_t stored_size = 0;
         StreamReader::ReadObj(buf_reader, stored_size);
-        if (format_version == 2) {
-            CHECK_ARGUMENT(stored_size == 0, "SIMQ v2 requires absent representative codes");
+        if (format_version == 2 or compact) {
+            CHECK_ARGUMENT(stored_size == 0,
+                           "SIMQ immutable format requires absent representative codes");
         } else {
             const bool valid_stored_size =
                 stored_size == expected_size or (split and stored_size == 0);
             CHECK_ARGUMENT(valid_stored_size, "SIMQ representative code count mismatch");
         }
         if (stored_size == 0) {
-            // Restore both SIMQ and nested HGraph read-only state through the
-            // same transition used after Build. SetImmutable takes this mutex.
-            lock.unlock();
-            this->SetImmutable();
+            // Publish the read-only transition while retaining the exclusive
+            // deserialize lock, so no reader sees partial statistics or state.
+            if (compact) {
+                immutable_empty_cluster_count_ = restored_empty_cluster_count;
+                immutable_assigned_token_count_ = restored_assigned_token_count;
+            }
+            set_immutable_locked(compact);
         } else {
             representative_codes_.resize(expected_size);
             buf_reader.Read(reinterpret_cast<char*>(representative_codes_.data()), expected_size);
@@ -2439,9 +2500,14 @@ SIMQ::GetStats() const {
     stats["center_update_count"].SetUint64(center_update_count_);
     stats["num_clusters"].SetInt(num_clusters_);
     stats["empty_cluster_count"].SetUint64(
-        std::count(cluster_token_counts_.begin(), cluster_token_counts_.end(), 0));
-    stats["assigned_token_count"].SetUint64(
-        std::accumulate(cluster_token_counts_.begin(), cluster_token_counts_.end(), uint64_t{0}));
+        immutable_.load(std::memory_order_acquire)
+            ? immutable_empty_cluster_count_
+            : std::count(cluster_token_counts_.begin(), cluster_token_counts_.end(), 0));
+    stats["assigned_token_count"].SetUint64(immutable_.load(std::memory_order_acquire)
+                                                ? immutable_assigned_token_count_
+                                                : std::accumulate(cluster_token_counts_.begin(),
+                                                                  cluster_token_counts_.end(),
+                                                                  uint64_t{0}));
     stats["total_count"].SetUint64(count);
     stats["total_token_count"].SetUint64(token_to_doc_.size());
 
