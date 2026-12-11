@@ -4,6 +4,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const {spawnSync} = require('node:child_process');
 
 const root = path.resolve(__dirname, '../..');
 const workflow = fs.readFileSync(path.join(root, '.github/workflows/pr-ci.yml'), 'utf8');
@@ -2345,4 +2346,54 @@ test('final PR CI Gate live recheck fails on dismissal, head drift, draft, or AP
   assert.ok(preRevPolls >= 2, 'pre-revocation admitted run must be waited on');
   assert.equal(revokedDuringSettle.failures.length, 1);
   assert.match(revokedDuringSettle.failures[0], /Required bot approval no longer holds/);
+});
+
+test('PR template starts with initialized bot-managed progress table matching required reviewers', () => {
+  const template = fs.readFileSync(path.join(root, '.github/pull_request_template.md'), 'utf8');
+  const startMarker = '<!-- vsag-pr-progress:start -->';
+  const endMarker = '<!-- vsag-pr-progress:end -->';
+
+  assert.ok(template.startsWith(`${startMarker}\n`), 'PR template must start directly with the progress table marker');
+  assert.equal(template.split(startMarker).length - 1, 1, 'PR template must contain exactly one start marker');
+  assert.equal(template.split(endMarker).length - 1, 1, 'PR template must contain exactly one end marker');
+
+  const managedRegion = template.slice(
+    template.indexOf(startMarker) + startMarker.length,
+    template.indexOf(endMarker),
+  );
+  assert.ok(managedRegion.includes('<td rowspan="5" align="center" width="32">'), 'merged ASCII-arrow column must span 5 rows');
+  assert.ok(managedRegion.includes('<pre>|\n|\n|\n|\nv</pre>'), 'ASCII downward arrow must be preserved');
+  assert.ok(managedRegion.includes('<th colspan="3" align="center">PR Progress · <code>HEAD_SHA</code></th>'));
+
+  const cfg = JSON.parse(fs.readFileSync(path.join(root, '.github/ci-approval.json'), 'utf8'));
+  const requiredLogins = cfg.required_reviewers.map(r => r.login);
+  const expectedCells = [
+    ...requiredLogins.map(login => `☑️ @${login} Review`),
+    '☑️ Maintainer Approval',
+    '☑️ CI Checks',
+    '☑️ Risk Check',
+    '☑️ Squash Merge',
+  ];
+  for (const cell of expectedCells) {
+    assert.ok(managedRegion.includes(`>${cell}</td>`), `initial stage cell must contain only gray checkbox and stage name: ${cell}`);
+  }
+  for (const forbidden of ['✅', '⏳', '⚠️', '❌', 'Model:', 'PASS:', 'SKIP:', 'TOTAL:']) {
+    assert.ok(!managedRegion.includes(forbidden), `initialized PR template must not prefill runtime value: ${forbidden}`);
+  }
+
+  // Execute the actual Python issue-link validator from .github/workflows/pr-issue-link.yml
+  // directly (no duplicated regex) to confirm the unfilled template does not satisfy the check,
+  // while adding a real issue reference below the progress table passes.
+  const issueLinkWorkflow = fs.readFileSync(path.join(root, '.github/workflows/pr-issue-link.yml'), 'utf8');
+  const pyMatch = issueLinkWorkflow.match(/python3 - <<'PY'\n([\s\S]*?)\n {10}PY/);
+  assert.ok(pyMatch, 'pr-issue-link.yml must contain inline Python issue-link validator');
+  const pyScript = pyMatch[1].split('\n').map(line => line.replace(/^ {10}/, '')).join('\n');
+  const runIssueLinkCheck = (body) => spawnSync('python3', ['-c', pyScript], {
+    env: {...process.env, PR_BODY: body, PR_LABELS: JSON.stringify(['kind/feature']), PR_NUMBER: '3672'},
+    encoding: 'utf8',
+  });
+  const unfilledRes = runIssueLinkCheck(template);
+  assert.equal(unfilledRes.status, 1, 'unfilled PR template must not satisfy pr-issue-link.yml');
+  const filledRes = runIssueLinkCheck(template.replace('- Fixes: <!-- #<number> -->', '- Fixes: #3352'));
+  assert.equal(filledRes.status, 0, 'filled PR template with progress table must pass pr-issue-link.yml');
 });
