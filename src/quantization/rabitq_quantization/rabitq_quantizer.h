@@ -285,6 +285,10 @@ public:
                            uint8_t* supplement,
                            RaBitQEncodeWorkspace& workspace) const;
 
+    // Projection coefficients and a strict residual bound reuse unused affine metadata.
+    void
+    PrepareFusedRefinementBounds(uint8_t* one_bit_code, uint8_t* supplement_code) const;
+
     // Reconstructs the stored vector. `apply_inverse_rotation == false` stops after the
     // rotated-domain reconstruction; the result is then the inverse-rotation preimage, which
     // is what pairwise distances need.
@@ -915,7 +919,8 @@ private:
                                 const uint8_t* quantized,
                                 float mrq_norm_sqr,
                                 uint8_t* one_bit_code,
-                                uint8_t* supplement_code) const;
+                                uint8_t* supplement_code,
+                                bool codes_packed = true) const;
 
     uint64_t
     unpack_scalar_planes(const std::array<const uint8_t*, 8>& planes,
