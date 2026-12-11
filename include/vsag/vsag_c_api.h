@@ -43,7 +43,7 @@
 extern "C" {
 #endif
 
-#define VSAG_C_API_VERSION 3
+#define VSAG_C_API_VERSION 4
 
 // File-I/O failures (VSAG_MISSING_FILE / VSAG_READ_ERROR / VSAG_INTERNAL_ERROR on
 // serialize/deserialize files) are reported through an error message starting with

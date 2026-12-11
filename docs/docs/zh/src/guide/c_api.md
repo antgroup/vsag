@@ -5,10 +5,11 @@ VSAG 在 `include/vsag/vsag_c_api.h` 中导出 C ABI。它封装了与 C++ API �
 和 C++ 包含。
 
 `libvsag_c`（共享库，需 `ENABLE_PYBINDS=ON` 构建）只导出 `vsag_*` 符号。C API 通过
-`VSAG_C_API_VERSION` 标识版本，当前为 `3`；绑定在加载库时应将其与 `vsag_c_api_version()`
+`VSAG_C_API_VERSION` 标识版本，当前为 `4`；绑定在加载库时应将其与 `vsag_c_api_version()`
 比较。版本 2 新增了下文描述的索引检查、分析与文件加载函数；版本 1 中没有这些函数。版本 3 新增了
 带回失败 ID 的构建/写入入口、用于上报序列化/反序列化文件 I/O 失败的 `VSAG_FILE_IO_PREFIX`
-消息前缀，并明确了 `vsag_index_knn_search` 的 k/空索引契约。
+消息前缀，并明确了 `vsag_index_knn_search` 的 k/空索引契约。版本 4 新增了用于二进制向量的
+`vsag_dataset_set_binary_vectors` 与 `vsag_index_get_dim`。
 
 面向 Linux x86_64 的独立 C 产物包（`vsag-c-<version>-linux-x86_64.tar.gz`）包含 C 头文件、
 `libvsag_c.so` 及其运行时依赖说明，纯 C 程序无需 C++ 工具链即可使用 VSAG。参见
