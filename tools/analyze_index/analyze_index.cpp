@@ -205,8 +205,9 @@ public:
     bool
     LoadIndex(const std::string& index_path) {
         index_path_ = index_path;
-        auto info_result = IndexInspector::InspectFile(
-            index_path_, build_param_ == DEFAULT_BUILD_PARAM ? std::string{} : build_param_);
+        const std::string override_param =
+            build_param_ == DEFAULT_BUILD_PARAM ? std::string{} : build_param_;
+        auto info_result = IndexInspector::InspectFile(index_path_, override_param);
         if (not info_result.has_value()) {
             logger::error("Failed to inspect index file {}, due to: {}",
                           index_path_,
@@ -214,48 +215,21 @@ public:
             return false;
         }
         const auto& info = info_result.value();
-        if (not info.metadata_complete and build_param_ == DEFAULT_BUILD_PARAM) {
-            logger::error(
-                "Index file {} does not record the dimension, the metric, the data type or the "
-                "extra-info size, so it cannot be reopened safely; pass --build_parameter (-bp) "
-                "with the build parameters used to create it",
-                index_path_);
-            return false;
-        }
         index_name_ = info.index_name;
         data_type_ = info.data_type;
         logger::info("index vsag version: {}",
                      info.vsag_version.empty() ? std::string("unknown") : info.vsag_version);
 
-        auto create_result = Factory::CreateIndex(info.index_name, info.build_params);
-        if (not create_result.has_value()) {
-            logger::error("Failed to create index {} from {}: {}",
-                          info.index_name,
-                          info.from_override ? "--build_parameter" : "the file metadata",
-                          create_result.error().message);
-            if (not info.from_override) {
-                // HGraph and IVF footers store the internal parameter form.
-                logger::error(
-                    "The file metadata cannot recreate this index; pass --build_parameter (-bp) "
-                    "with the build parameters used to create it");
-            }
+        // The inspector rebuilds the index from what the file records, so a footer written by
+        // this release needs no --build_parameter at all.
+        auto load_result = IndexInspector::LoadFile(index_path_, override_param);
+        if (not load_result.has_value()) {
+            logger::error("Failed to load index file {}, due to: {}",
+                          index_path_,
+                          load_result.error().message);
             return false;
         }
-        index_ = create_result.value();
-
-        std::fstream new_stream(index_path_, std::ios::binary | std::ios::in);
-        if (not new_stream.is_open()) {
-            logger::error("Failed to reopen index file: {}", index_path_);
-            index_ = nullptr;
-            return false;
-        }
-        auto deserialize_result = index_->Deserialize(new_stream);
-        if (not deserialize_result.has_value()) {
-            logger::error("Failed to deserialize index from file, due to: {}",
-                          deserialize_result.error().message);
-            index_ = nullptr;
-            return false;
-        }
+        index_ = load_result.value();
         return true;
     }
 
