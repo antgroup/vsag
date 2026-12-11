@@ -766,36 +766,85 @@ jobs:
         with:
           persist-credentials: false
       - name: Test SIMD check selection
+        id: simd-selection
+        shell: bash
         run: |
+          set -o pipefail
           python3 -m venv "$RUNNER_TEMP/check-selection-tests"
           "$RUNNER_TEMP/check-selection-tests/bin/pip" install --disable-pip-version-check -r scripts/ci/check-selection-requirements.txt
-          "$RUNNER_TEMP/check-selection-tests/bin/python" -m unittest tests.scripts.test_simd_check_selection
+          "$RUNNER_TEMP/check-selection-tests/bin/python" -m unittest tests.scripts.test_simd_check_selection \
+            2>&1 | tee "$RUNNER_TEMP/routing-simd-ut.log"
       - name: Test routing and cache retention
-        run: >-
-          node --test
-          tests/scripts/ci_runner_route.test.cjs
-          tests/scripts/ci_team_slot.test.cjs
-          tests/scripts/ci_pr_approval.test.cjs
-          tests/scripts/ci_emergency_override.test.cjs
-          tests/scripts/hosted_cache_policy.test.cjs
+        id: routing-node
+        shell: bash
+        run: |
+          set -o pipefail
+          node --test \
+            tests/scripts/ci_runner_route.test.cjs \
+            tests/scripts/ci_team_slot.test.cjs \
+            tests/scripts/ci_pr_approval.test.cjs \
+            tests/scripts/ci_emergency_override.test.cjs \
+            tests/scripts/hosted_cache_policy.test.cjs \
+            2>&1 | tee "$RUNNER_TEMP/routing-node.log"
       - name: Python packaging helper regressions (no native build)
-        run: >-
-          python3 -m unittest
-          tests/scripts/test_release_gates.py
-          tests/scripts/test_local_build_wheel.py
-          tests/scripts/test_macos_wheel_audit.py
-          tests/scripts/test_macos_openmp.py
-          tests/scripts/test_python_license.py
-          tests/scripts/test_python_ci.py
-          tests/scripts/test_workflow_entries.py
-          tests/scripts/test_checks_policy.py
-          tests/scripts/test_release_wheels.py
-          tests/scripts/test_daily_plan.py
-          tests/scripts/test_daily_extra.py
-          tests/scripts/test_daily_workflow.py
-          tests/scripts/test_nightly_coverage_badge.py
-          tests/scripts/test_release_c_archive.py
-          tests/scripts/test_team_test_shards.py
+        id: packaging-py
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -m unittest \
+            tests/scripts/test_release_gates.py \
+            tests/scripts/test_local_build_wheel.py \
+            tests/scripts/test_macos_wheel_audit.py \
+            tests/scripts/test_macos_openmp.py \
+            tests/scripts/test_python_license.py \
+            tests/scripts/test_python_ci.py \
+            tests/scripts/test_workflow_entries.py \
+            tests/scripts/test_checks_policy.py \
+            tests/scripts/test_release_wheels.py \
+            tests/scripts/test_daily_plan.py \
+            tests/scripts/test_daily_extra.py \
+            tests/scripts/test_daily_workflow.py \
+            tests/scripts/test_nightly_coverage_badge.py \
+            tests/scripts/test_release_c_archive.py \
+            tests/scripts/test_team_test_shards.py \
+            tests/scripts/test_pr_test_counts.py \
+            2>&1 | tee "$RUNNER_TEMP/routing-py-ut.log"
+      - name: Record routing test counts
+        if: always()
+        shell: bash
+        env:
+          CI_HEAD_SHA: ${{ needs.admit.outputs.head_sha || github.event.pull_request.head.sha || github.sha }}
+          SIMD_OUTCOME: ${{ steps.simd-selection.outcome }}
+          NODE_OUTCOME: ${{ steps.routing-node.outcome }}
+          PY_OUTCOME: ${{ steps.packaging-py.outcome }}
+        run: |
+          status="passed"
+          if [ "$SIMD_OUTCOME" != success ] || [ "$NODE_OUTCOME" != success ] || [ "$PY_OUTCOME" != success ]; then
+            status="failed"
+          fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite routing-tests \
+            --job "CI Routing Tests" \
+            --route shared \
+            --status "$status" \
+            --unittest-log "$RUNNER_TEMP/routing-simd-ut.log" \
+            --unittest-log "$RUNNER_TEMP/routing-py-ut.log" \
+            --expected-unittest-runs 2 \
+            --node-log "$RUNNER_TEMP/routing-node.log" \
+            --expected-node-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-routing-tests.json"
+      - name: Upload routing test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-routing-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-routing-tests.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   community:
     # A superseding push cancels the workflow run; job-level concurrency also guards wheel builds.
@@ -1091,6 +1140,7 @@ jobs:
       TEAM_SELECTED: ${{ needs.route.outputs.team == 'true' && (needs.admit.outputs.policy_enforced != 'true' || needs.route.outputs.slot_app_id != '') }}
     steps:
       - name: Require the selected CI path to pass
+        id: require-path
         run: |
           require_result() {
             if [ "$2" != "$3" ]; then
@@ -1142,6 +1192,7 @@ jobs:
             require_result 'Unselected team CI' "$TEAM_RESULT" skipped
           fi
       - name: Recheck live approval and frozen SHA
+        id: recheck-approval
         if: success() && needs.admit.outputs.admitted == 'true' && needs.admit.outputs.policy_enforced == 'true'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
@@ -1574,3 +1625,326 @@ jobs:
               core.setFailed(`PR CI Gate approval recheck failed closed at ${stage}: ${kind}${status}.`);
             }
             // END GATE APPROVAL RECHECK
+      - name: Download PR CI test count reports
+        id: download-counts
+        if: always() && needs.admit.outputs.admitted == 'true' && matrix.check != 'PR CI Admission'
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          pattern: pr-ci-counts-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: pr-ci-counts
+          merge-multiple: false
+      - name: Publish PR CI test count summary
+        if: always() && needs.admit.outputs.admitted == 'true' && matrix.check != 'PR CI Admission'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          COUNTS_DIR: pr-ci-counts
+          SUMMARY_OUTPUT_FILE: ${{ runner.temp }}/pr-ci-gate-test-counts.json
+          DOWNLOAD_OUTCOME: ${{ steps.download-counts.outcome }}
+          REQUIRE_PATH_OUTCOME: ${{ steps.require-path.outcome }}
+          RECHECK_OUTCOME: ${{ steps.recheck-approval.outcome }}
+          FROZEN_HEAD_SHA: ${{ needs.admit.outputs.head_sha }}
+        with:
+          script: |
+            // BEGIN GATE TEST COUNT SUMMARY
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const SHA_RE = /^[a-f0-9]{40}$/;
+            const MAX_FAILED_CASES = 20;
+
+            const escapeHtml = (s) => String(s || '')
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;');
+            const sanitizeCommentJson = (obj) => JSON.stringify(obj)
+              .replace(/-->/g, '--\\u003e')
+              .replace(/<!--/g, '\\u003c!--');
+
+            const isNonNegInt = (v) => Number.isSafeInteger(v) && v >= 0;
+
+            const collectJsonFiles = (dir) => {
+              const out = [];
+              if (!dir || !fs.existsSync(dir)) return out;
+              const stack = [dir];
+              while (stack.length > 0) {
+                const cur = stack.pop();
+                for (const entry of fs.readdirSync(cur, {withFileTypes: true})) {
+                  const full = path.join(cur, entry.name);
+                  if (entry.isDirectory()) {
+                    stack.push(full);
+                  } else if (entry.isFile() && entry.name.endsWith('.json')) {
+                    out.push(full);
+                  }
+                }
+              }
+              out.sort();
+              return out;
+            };
+
+            const runId = String(process.env.GITHUB_RUN_ID || '');
+            const runAttempt = String(process.env.GITHUB_RUN_ATTEMPT || '');
+            const expectedHeadSha = String(
+              process.env.FROZEN_HEAD_SHA ||
+              context.payload?.pull_request?.head?.sha ||
+              context.sha || ''
+            );
+            const checkContext = String(process.env.CHECK_CONTEXT || 'PR CI Gate');
+            const coreSelected = process.env.CORE_SELECTED === 'true';
+            const teamSelected = process.env.TEAM_SELECTED === 'true';
+            const route = teamSelected ? 'team' : (coreSelected ? 'community' : 'docs');
+            const requireOutcome = String(process.env.REQUIRE_PATH_OUTCOME || '');
+            const recheckOutcome = String(process.env.RECHECK_OUTCOME || '');
+            const conclusion = (
+              requireOutcome === 'success' &&
+              (recheckOutcome === 'success' || recheckOutcome === 'skipped' || recheckOutcome === '')
+            ) ? 'success' : 'failure';
+            const runUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${runId}/attempts/${runAttempt}`;
+
+            const unavailableReasons = [];
+            const manifests = new Map();
+            const suites = new Map();
+            const failedJobs = new Set();
+            const failedCases = [];
+            const seenCases = new Set();
+
+            const pushFailedCase = (name) => {
+              const clean = String(name || '').trim().slice(0, 160);
+              if (clean && !seenCases.has(clean) && failedCases.length < MAX_FAILED_CASES) {
+                seenCases.add(clean);
+                failedCases.push(clean);
+              }
+            };
+
+            const addUnavailable = (reason) => {
+              if (reason && !unavailableReasons.includes(reason)) {
+                unavailableReasons.push(reason);
+              }
+            };
+
+            for (const [label, res] of [
+              ['Select checks', process.env.SELECTION_RESULT],
+              ['Select CI route', process.env.ROUTE_RESULT],
+              ['CI Routing Tests', process.env.POLICY_TEST_RESULT],
+              ['Community', process.env.COMMUNITY_RESULT],
+              ['Team', process.env.TEAM_RESULT],
+            ]) {
+              if (res === 'failure' || res === 'cancelled') {
+                failedJobs.add(label);
+              }
+            }
+
+            if (process.env.DOWNLOAD_OUTCOME !== 'success') {
+              addUnavailable('artifact_download_failed');
+            }
+            if (!SHA_RE.test(expectedHeadSha)) {
+              addUnavailable('invalid_head_sha');
+            }
+
+            for (const filePath of collectJsonFiles(process.env.COUNTS_DIR || 'pr-ci-counts')) {
+              let data = null;
+              try {
+                data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+              } catch {
+                addUnavailable(`invalid_json:${path.basename(filePath)}`);
+                continue;
+              }
+              if (!data || typeof data !== 'object' || data.schema_version !== 1) {
+                addUnavailable(`invalid_schema:${path.basename(filePath)}`);
+                continue;
+              }
+              if (data.head_sha !== expectedHeadSha ||
+                  String(data.run_id || '') !== runId ||
+                  String(data.run_attempt || '') !== runAttempt) {
+                addUnavailable(`identity_mismatch:${path.basename(filePath)}`);
+                continue;
+              }
+              if (data.kind === 'manifest') {
+                const scope = typeof data.scope === 'string' ? data.scope.trim() : '';
+                if (!scope || !Array.isArray(data.expected_suites) || !Array.isArray(data.failed_jobs)) {
+                  addUnavailable(`invalid_manifest:${path.basename(filePath)}`);
+                  continue;
+                }
+                if (manifests.has(scope)) {
+                  addUnavailable(`duplicate_manifest:${scope}`);
+                  continue;
+                }
+                manifests.set(scope, data);
+                if (data.manifest_complete !== true) {
+                  addUnavailable(`incomplete_manifest:${scope}`);
+                }
+                if (data.expected_suites.some(s => typeof s !== 'string' || !s.trim()) ||
+                    data.failed_jobs.some(j => typeof j !== 'string' || !j.trim())) {
+                  addUnavailable(`invalid_manifest:${path.basename(filePath)}`);
+                }
+                for (const j of data.failed_jobs) {
+                  if (typeof j === 'string' && j.trim()) failedJobs.add(j.trim());
+                }
+              } else if (data.kind === 'suite') {
+                const suiteName = typeof data.suite === 'string' ? data.suite.trim() : '';
+                if (!suiteName) {
+                  addUnavailable(`invalid_suite:${path.basename(filePath)}`);
+                  continue;
+                }
+                if (suites.has(suiteName)) {
+                  addUnavailable(`duplicate_suite:${suiteName}`);
+                  continue;
+                }
+                suites.set(suiteName, data);
+                if (data.status !== 'passed' && typeof data.job === 'string' && data.job.trim()) {
+                  failedJobs.add(data.job.trim());
+                }
+                if (Array.isArray(data.failed_cases)) {
+                  for (const c of data.failed_cases) pushFailedCase(c);
+                }
+              } else {
+                addUnavailable(`unknown_kind:${path.basename(filePath)}`);
+              }
+            }
+
+            const expectedScopes = ['community'];
+            if (teamSelected) expectedScopes.push('team');
+            if (process.env.SELECTION_RESULT !== 'success') {
+              addUnavailable('upstream_failed:select-checks');
+            }
+            if (coreSelected && process.env.ROUTE_RESULT !== 'success') {
+              addUnavailable('upstream_failed:route');
+            }
+            const expectedScopeSet = new Set(expectedScopes);
+            for (const scope of expectedScopes) {
+              if (!manifests.has(scope)) {
+                addUnavailable(`missing_manifest:${scope}`);
+              }
+            }
+            for (const scope of manifests.keys()) {
+              if (!expectedScopeSet.has(scope)) {
+                addUnavailable(`unexpected_manifest:${scope}`);
+              }
+            }
+
+            const expectedSuites = new Set();
+            if (coreSelected) expectedSuites.add('routing-tests');
+            for (const manifest of manifests.values()) {
+              for (const s of manifest.expected_suites) {
+                if (typeof s === 'string' && s.trim()) expectedSuites.add(s.trim());
+              }
+            }
+
+            for (const suiteName of expectedSuites) {
+              if (!suites.has(suiteName)) {
+                addUnavailable(`missing_suite:${suiteName}`);
+              }
+            }
+
+            let passed = 0;
+            let skipped = 0;
+            let failed = 0;
+            let total = 0;
+            const suiteSummaries = [];
+
+            for (const suiteName of [...suites.keys()].sort()) {
+              if (!expectedSuites.has(suiteName)) {
+                addUnavailable(`unexpected_suite:${suiteName}`);
+              }
+              const s = suites.get(suiteName);
+              const validCounts = (
+                s.counts_available === true &&
+                isNonNegInt(s.passed) &&
+                isNonNegInt(s.skipped) &&
+                isNonNegInt(s.failed) &&
+                isNonNegInt(s.total) &&
+                (s.passed + s.skipped + s.failed === s.total)
+              );
+              if (!validCounts) {
+                addUnavailable(`unavailable_suite:${suiteName}`);
+              } else {
+                passed += s.passed;
+                skipped += s.skipped;
+                failed += s.failed;
+                total += s.total;
+              }
+              suiteSummaries.push({
+                suite: suiteName,
+                job: String(s.job || suiteName),
+                status: String(s.status || 'unknown'),
+                counts_available: validCounts,
+                passed: validCounts ? s.passed : null,
+                skipped: validCounts ? s.skipped : null,
+                failed: validCounts ? s.failed : null,
+                total: validCounts ? s.total : null,
+              });
+            }
+
+            if (expectedSuites.size === 0 && suiteSummaries.length === 0) {
+              addUnavailable('no_test_suites_selected');
+            }
+
+            const countsAvailable = unavailableReasons.length === 0 && expectedSuites.size > 0;
+            const payload = {
+              schema_version: 1,
+              head_sha: expectedHeadSha,
+              run_id: runId,
+              run_attempt: runAttempt,
+              gate: checkContext,
+              conclusion,
+              route,
+              counts_available: countsAvailable,
+              passed: countsAvailable ? passed : null,
+              skipped: countsAvailable ? skipped : null,
+              failed: countsAvailable ? failed : null,
+              total: countsAvailable ? total : null,
+              failed_jobs: [...failedJobs].sort(),
+              failed_cases: failedCases,
+              unavailable_reasons: unavailableReasons,
+              suites: suiteSummaries,
+              run_url: runUrl,
+            };
+
+            const lines = [];
+            if (countsAvailable) {
+              lines.push(`- **PASS:** ${passed} / **SKIP:** ${skipped} / **FAIL:** ${failed} / **TOTAL:** ${total}`);
+            } else {
+              lines.push(`- **Test counts:** Unavailable (${unavailableReasons.join(', ') || 'missing evidence'}; unavailable counts are never reported as 0)`);
+            }
+            lines.push(`- **Head SHA:** \`${expectedHeadSha}\` · **Route:** \`${route}\` · **Run:** ${runUrl}`);
+            if (payload.failed_jobs.length > 0) {
+              lines.push(`- **Failed jobs:** ${payload.failed_jobs.map(escapeHtml).join(', ')}`);
+            }
+            if (payload.failed_cases.length > 0) {
+              lines.push(`- **Failed cases (sample):** ${payload.failed_cases.map(c => `\`${escapeHtml(c)}\``).join(', ')}`);
+            }
+            if (suiteSummaries.length > 0) {
+              lines.push('', '| Suite | Status | PASS | SKIP | FAIL | TOTAL |', '| --- | --- | ---: | ---: | ---: | ---: |');
+              for (const s of suiteSummaries) {
+                lines.push(
+                  `| ${escapeHtml(s.suite)} | ${escapeHtml(s.status)} | ` +
+                  `${s.counts_available ? s.passed : '—'} | ` +
+                  `${s.counts_available ? s.skipped : '—'} | ` +
+                  `${s.counts_available ? s.failed : '—'} | ` +
+                  `${s.counts_available ? s.total : '—'} |`
+                );
+              }
+            }
+            lines.push('', `<!-- vsag-ci-test-counts:v1 ${sanitizeCommentJson(payload)} -->`, '');
+
+            const summaryOut = process.env.SUMMARY_OUTPUT_FILE;
+            if (summaryOut) {
+              fs.mkdirSync(path.dirname(summaryOut), {recursive: true});
+              fs.writeFileSync(summaryOut, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+            }
+
+            if (core.summary) {
+              await core.summary
+                .addHeading(`${checkContext} — Test Summary`, 2)
+                .addRaw(lines.join('\n'))
+                .write();
+            }
+            // END GATE TEST COUNT SUMMARY
+      - name: Upload PR CI Gate test counts
+        if: always() && needs.admit.outputs.admitted == 'true' && matrix.check != 'PR CI Admission'
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-gate-test-counts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-gate-test-counts.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true

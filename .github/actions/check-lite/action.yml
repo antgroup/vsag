@@ -51,18 +51,22 @@ runs:
       shell: bash
       run: python3 lite/tools/check_tidy.py --build build-lite
     - name: Build and test
+      id: build-test
       env:
         ASAN_OPTIONS: detect_leaks=1
         UBSAN_OPTIONS: halt_on_error=1
       shell: bash
       run: |
+        set -o pipefail
         cmake --build build-lite -j2
-        ctest --test-dir build-lite --output-on-failure
+        ctest --test-dir build-lite --output-on-failure 2>&1 | tee "$RUNNER_TEMP/lite-ctest.log"
     - name: Lite CI contracts, collector fixtures and 90 percent gate
+      id: lite-coverage
       if: inputs.mode == 'coverage'
       shell: bash
       run: |
-        python3 -m unittest discover -s lite/tools -p 'test_*.py'
+        set -o pipefail
+        python3 -m unittest discover -s lite/tools -p 'test_*.py' 2>&1 | tee "$RUNNER_TEMP/lite-tools-ut.log"
         python3 lite/tools/collect_coverage.py --root "$PWD" --build build-lite --output lite-coverage.json --fail-under 90
     - name: Install and check shared/static consumers
       if: inputs.mode == 'default-off' || inputs.mode == 'rabitq-on'
@@ -85,6 +89,58 @@ runs:
       run: |
         c++ -std=c++17 -Iinstall-lite/include lite/example/rabitq_example.cpp -Linstall-lite/lib -Wl,-rpath,"$PWD/install-lite/lib" -lvsag-lite -o lite-rabitq-consumer
         ./lite-rabitq-consumer
+    - name: Record Lite test counts
+      if: always()
+      shell: bash
+      env:
+        CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        BUILD_TEST_OUTCOME: ${{ steps.build-test.outcome }}
+        COVERAGE_OUTCOME: ${{ steps.lite-coverage.outcome }}
+        LITE_MODE: ${{ inputs.mode }}
+      run: |
+        expected_ctest=$(python3 - "$RUNNER_TEMP/lite-ctest.log" <<'PY'
+        import pathlib, re, sys
+        p = pathlib.Path(sys.argv[1])
+        if not p.is_file():
+            print(0)
+        else:
+            m = re.findall(r"tests failed out of (\d+)", p.read_text(errors="replace"))
+            print(int(m[-1]) if m else 0)
+        PY
+        )
+        job_status="passed"
+        if [ "$BUILD_TEST_OUTCOME" != success ] || ([ "$LITE_MODE" = coverage ] && [ "$COVERAGE_OUTCOME" != success ]); then
+          job_status="failed"
+        fi
+        args=(
+          parse-logs
+          --head-sha "$CI_HEAD_SHA"
+          --run-id "$GITHUB_RUN_ID"
+          --run-attempt "$GITHUB_RUN_ATTEMPT"
+          --suite "community-lite-${LITE_MODE}"
+          --job "Community / Lite ${LITE_MODE}"
+          --route community
+          --status "$job_status"
+          --output "$RUNNER_TEMP/pr-ci-counts-lite.json"
+        )
+        if [ "$expected_ctest" -gt 0 ] && [ -f build-lite/Testing/Temporary/LastTest.log ]; then
+          args+=(--ctest-last-test-log build-lite/Testing/Temporary/LastTest.log --ctest-expected-tests "$expected_ctest" --ctest-standalone-test lite_graph_allocation)
+        else
+          args+=(--ctest-expected-tests 1)
+        fi
+        if [ "$LITE_MODE" = coverage ]; then
+          args+=(--unittest-log "$RUNNER_TEMP/lite-tools-ut.log" --expected-unittest-runs 1)
+        fi
+        python3 scripts/ci/pr_test_counts.py "${args[@]}"
+    - name: Upload Lite test counts
+      if: always()
+      uses: actions/upload-artifact@v6
+      with:
+        name: pr-ci-counts-community-lite-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/pr-ci-counts-lite.json
+        if-no-files-found: ignore
+        retention-days: 3
+        overwrite: true
     - name: Retain diagnostics
       if: always()
       uses: actions/upload-artifact@v6

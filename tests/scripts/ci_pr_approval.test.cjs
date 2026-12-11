@@ -2397,3 +2397,286 @@ test('PR template starts with initialized bot-managed progress table matching re
   const filledRes = runIssueLinkCheck(template.replace('- Fixes: <!-- #<number> -->', '- Fixes: #3352'));
   assert.equal(filledRes.status, 0, 'filled PR template with progress table must pass pr-issue-link.yml');
 });
+
+test('PR CI Gate test-count aggregator emits honest PASS/SKIP/FAIL/TOTAL and fails closed on missing/stale reports', async () => {
+  const os = require('node:os');
+  const gateSummaryCode = workflow
+    .split('// BEGIN GATE TEST COUNT SUMMARY\n')[1]
+    .split('            // END GATE TEST COUNT SUMMARY')[0]
+    .split('\n')
+    .map(line => line.replace(/^ {12}/, ''))
+    .join('\n');
+  const runSummary = new AsyncFunction('github', 'context', 'core', 'require', 'process', gateSummaryCode);
+
+  async function execSummary(files, envOverrides = {}) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vsag-gate-counts-'));
+    try {
+      for (const [rel, obj] of Object.entries(files)) {
+        const full = path.join(tmpDir, rel);
+        fs.mkdirSync(path.dirname(full), {recursive: true});
+        fs.writeFileSync(full, typeof obj === 'string' ? obj : JSON.stringify(obj), 'utf8');
+      }
+      let written = '';
+      const core = {
+        summary: {
+          parts: [],
+          addHeading(h) { this.parts.push(`## ${h}`); return this; },
+          addRaw(r) { this.parts.push(r); return this; },
+          async write() { written = this.parts.join('\n'); },
+        },
+        info() {},
+        warning() {},
+        setFailed(m) { throw new Error(`unexpected setFailed: ${m}`); },
+      };
+      const context = {
+        repo: {owner: 'antgroup', repo: 'vsag'},
+        sha: BASE_A,
+        payload: {pull_request: {head: {sha: HEAD_A}}},
+      };
+      const summaryOutFile = path.join(tmpDir, 'out', 'pr-ci-gate-test-counts.json');
+      const env = {
+        COUNTS_DIR: tmpDir,
+        SUMMARY_OUTPUT_FILE: summaryOutFile,
+        DOWNLOAD_OUTCOME: 'success',
+        REQUIRE_PATH_OUTCOME: 'success',
+        RECHECK_OUTCOME: 'success',
+        FROZEN_HEAD_SHA: HEAD_A,
+        GITHUB_RUN_ID: '7777',
+        GITHUB_RUN_ATTEMPT: '2',
+        CHECK_CONTEXT: 'PR CI Gate',
+        CORE_SELECTED: 'true',
+        TEAM_SELECTED: 'true',
+        SELECTION_RESULT: 'success',
+        ROUTE_RESULT: 'success',
+        POLICY_TEST_RESULT: 'success',
+        COMMUNITY_RESULT: 'success',
+        TEAM_RESULT: 'success',
+        ...envOverrides,
+      };
+      await runSummary({}, context, core, require, {env});
+      const m = written.match(/<!-- vsag-ci-test-counts:v1 (\{[\s\S]*?\}) -->/);
+      assert.ok(m, `missing vsag-ci-test-counts:v1 marker in:\n${written}`);
+      const payload = JSON.parse(m[1]);
+      assert.ok(fs.existsSync(summaryOutFile), 'PR CI Gate must write machine-readable JSON artifact');
+      assert.deepEqual(JSON.parse(fs.readFileSync(summaryOutFile, 'utf8')), payload);
+      return {written, payload};
+    } finally {
+      fs.rmSync(tmpDir, {recursive: true, force: true});
+    }
+  }
+
+  const baseId = {schema_version: 1, head_sha: HEAD_A, run_id: '7777', run_attempt: '2'};
+  const teamPass = await execSummary({
+    'm-team/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'team', manifest_complete: true,
+      expected_suites: ['team-checks', 'team-shards', 'team-compatibility'], failed_jobs: [],
+    },
+    'm-comm/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'community', manifest_complete: true,
+      expected_suites: [], failed_jobs: [],
+    },
+    's-route/c.json': {
+      ...baseId, kind: 'suite', suite: 'routing-tests', job: 'CI Routing Tests',
+      route: 'shared', status: 'passed', counts_available: true,
+      passed: 120, skipped: 0, failed: 0, total: 120, failed_cases: [],
+    },
+    's-checks/c.json': {
+      ...baseId, kind: 'suite', suite: 'team-checks', job: 'Team / Team Format and Helper Checks',
+      route: 'team', status: 'passed', counts_available: true,
+      passed: 80, skipped: 2, failed: 0, total: 82, failed_cases: [],
+    },
+    's-shards/c.json': {
+      ...baseId, kind: 'suite', suite: 'team-shards', job: 'Team / Team Test shards',
+      route: 'team', status: 'passed', counts_available: true,
+      passed: 1000, skipped: 5, failed: 0, total: 1005, failed_cases: [],
+    },
+    's-compat/c.json': {
+      ...baseId, kind: 'suite', suite: 'team-compatibility', job: 'Team / Team Index Compatibility',
+      route: 'team', status: 'passed', counts_available: true,
+      passed: 10, skipped: 3, failed: 0, total: 13, failed_cases: [],
+    },
+  });
+  assert.equal(teamPass.payload.counts_available, true);
+  assert.equal(teamPass.payload.conclusion, 'success');
+  assert.equal(teamPass.payload.route, 'team');
+  assert.equal(teamPass.payload.passed, 1210);
+  assert.equal(teamPass.payload.skipped, 10);
+  assert.equal(teamPass.payload.failed, 0);
+  assert.equal(teamPass.payload.total, 1220);
+  assert.deepEqual(teamPass.payload.failed_jobs, []);
+  assert.deepEqual(teamPass.payload.failed_cases, []);
+
+  // Missing expected suite (e.g. build failed before shards ran) -> counts_available: false (never 0).
+  const missingSuite = await execSummary({
+    'm-team/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'team', manifest_complete: true,
+      expected_suites: ['team-checks', 'team-shards', 'team-compatibility'],
+      failed_jobs: ['Team / Team ASan Build'],
+    },
+    'm-comm/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'community', manifest_complete: true,
+      expected_suites: [], failed_jobs: [],
+    },
+    's-route/c.json': {
+      ...baseId, kind: 'suite', suite: 'routing-tests', job: 'CI Routing Tests',
+      route: 'shared', status: 'passed', counts_available: true,
+      passed: 120, skipped: 0, failed: 0, total: 120, failed_cases: [],
+    },
+  }, {REQUIRE_PATH_OUTCOME: 'failure', TEAM_RESULT: 'failure'});
+  assert.equal(missingSuite.payload.counts_available, false);
+  assert.equal(missingSuite.payload.conclusion, 'failure');
+  assert.equal(missingSuite.payload.passed, null);
+  assert.equal(missingSuite.payload.total, null);
+  assert.ok(missingSuite.payload.failed_jobs.includes('Team / Team ASan Build'));
+  assert.ok(missingSuite.payload.unavailable_reasons.includes('missing_suite:team-shards'));
+
+  // Stale head_sha or comment-closing characters in failed_cases are safely handled.
+  const staleAndSanitized = await execSummary({
+    'm-team/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'team', manifest_complete: true,
+      expected_suites: ['team-checks'], failed_jobs: [],
+    },
+    'm-comm/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'community', manifest_complete: true,
+      expected_suites: [], failed_jobs: [],
+    },
+    's-route/c.json': {
+      ...baseId, head_sha: HEAD_B, kind: 'suite', suite: 'routing-tests', job: 'CI Routing Tests',
+      route: 'shared', status: 'passed', counts_available: true,
+      passed: 10, skipped: 0, failed: 0, total: 10, failed_cases: [],
+    },
+    's-checks/c.json': {
+      ...baseId, kind: 'suite', suite: 'team-checks', job: 'Team / Team Format and Helper Checks',
+      route: 'team', status: 'failed', counts_available: true,
+      passed: 1, skipped: 0, failed: 1, total: 2, failed_cases: ['evil --> case'],
+    },
+  }, {REQUIRE_PATH_OUTCOME: 'failure', TEAM_RESULT: 'failure'});
+  assert.equal(staleAndSanitized.payload.counts_available, false);
+  assert.ok(staleAndSanitized.payload.unavailable_reasons.includes('identity_mismatch:c.json'));
+  assert.deepEqual(staleAndSanitized.payload.failed_cases, ['evil --> case']);
+
+  // Unexpectedly skipped Community (e.g. select-checks failed while routing-tests passed)
+  // MUST NOT drop the Community manifest requirement or claim counts_available: true.
+  const skippedCommunity = await execSummary({
+    's-route/c.json': {
+      ...baseId, kind: 'suite', suite: 'routing-tests', job: 'CI Routing Tests',
+      route: 'shared', status: 'passed', counts_available: true,
+      passed: 120, skipped: 0, failed: 0, total: 120, failed_cases: [],
+    },
+  }, {
+    REQUIRE_PATH_OUTCOME: 'failure',
+    SELECTION_RESULT: 'failure',
+    COMMUNITY_RESULT: 'skipped',
+    TEAM_SELECTED: 'false',
+    TEAM_RESULT: 'skipped',
+  });
+  assert.equal(skippedCommunity.payload.counts_available, false);
+  assert.equal(skippedCommunity.payload.passed, null);
+  assert.equal(skippedCommunity.payload.total, null);
+  assert.ok(skippedCommunity.payload.unavailable_reasons.includes('missing_manifest:community'));
+  assert.ok(skippedCommunity.payload.unavailable_reasons.includes('upstream_failed:select-checks'));
+
+  // Docs-only PR (Docs Gate) reports counts_available: false (never 0/0/0).
+  const docsOnly = await execSummary({
+    'm-comm/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'community', manifest_complete: true,
+      expected_suites: [], failed_jobs: [],
+    },
+  }, {
+    CHECK_CONTEXT: 'Docs Gate',
+    CORE_SELECTED: 'false',
+    TEAM_SELECTED: 'false',
+    ROUTE_RESULT: 'skipped',
+    POLICY_TEST_RESULT: 'skipped',
+    TEAM_RESULT: 'skipped',
+  });
+  assert.equal(docsOnly.payload.counts_available, false);
+  assert.equal(docsOnly.payload.total, null);
+  assert.equal(docsOnly.payload.route, 'docs');
+  assert.ok(docsOnly.payload.unavailable_reasons.includes('no_test_suites_selected'));
+
+  // Unexpected/mislabeled suite not declared in any manifest -> counts_available: false.
+  const unexpectedSuite = await execSummary({
+    'm-comm/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'community', manifest_complete: true,
+      expected_suites: [], failed_jobs: [],
+    },
+    's-route/c.json': {
+      ...baseId, kind: 'suite', suite: 'routing-tests', job: 'CI Routing Tests',
+      route: 'shared', status: 'passed', counts_available: true,
+      passed: 10, skipped: 0, failed: 0, total: 10, failed_cases: [],
+    },
+    's-rogue/c.json': {
+      ...baseId, kind: 'suite', suite: 'mislabeled-suite', job: 'Community / Rogue',
+      route: 'community', status: 'passed', counts_available: true,
+      passed: 5, skipped: 0, failed: 0, total: 5, failed_cases: [],
+    },
+  }, {TEAM_SELECTED: 'false', TEAM_RESULT: 'skipped'});
+  assert.equal(unexpectedSuite.payload.counts_available, false);
+  assert.equal(unexpectedSuite.payload.total, null);
+  assert.ok(unexpectedSuite.payload.unavailable_reasons.includes('unexpected_suite:mislabeled-suite'));
+
+  // Duplicate manifest for the same scope must be rejected (cannot overwrite expected_suites).
+  const dupManifest = await execSummary({
+    'm-comm-1/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'community', manifest_complete: true,
+      expected_suites: ['community-unittests'], failed_jobs: [],
+    },
+    'm-comm-2/manifest.json': {
+      ...baseId, kind: 'manifest', scope: 'community', manifest_complete: true,
+      expected_suites: [], failed_jobs: [],
+    },
+    's-route/c.json': {
+      ...baseId, kind: 'suite', suite: 'routing-tests', job: 'CI Routing Tests',
+      route: 'shared', status: 'passed', counts_available: true,
+      passed: 10, skipped: 0, failed: 0, total: 10, failed_cases: [],
+    },
+  }, {TEAM_SELECTED: 'false', TEAM_RESULT: 'skipped'});
+  assert.equal(dupManifest.payload.counts_available, false);
+  assert.equal(dupManifest.payload.total, null);
+  assert.ok(dupManifest.payload.unavailable_reasons.includes('duplicate_manifest:community'));
+
+  // Missing, null, or non-boolean manifest_complete must fail closed (requires === true).
+  for (const [label, extra] of [
+    ['omitted', {}],
+    ['null', {manifest_complete: null}],
+    ['string', {manifest_complete: 'true'}],
+  ]) {
+    const res = await execSummary({
+      'm-comm/manifest.json': {
+        ...baseId, kind: 'manifest', scope: 'community', ...extra,
+        expected_suites: [], failed_jobs: [],
+      },
+      's-route/c.json': {
+        ...baseId, kind: 'suite', suite: 'routing-tests', job: 'CI Routing Tests',
+        route: 'shared', status: 'passed', counts_available: true,
+        passed: 10, skipped: 0, failed: 0, total: 10, failed_cases: [],
+      },
+    }, {TEAM_SELECTED: 'false', TEAM_RESULT: 'skipped'});
+    assert.equal(res.payload.counts_available, false, label);
+    assert.equal(res.payload.total, null, label);
+    assert.ok(res.payload.unavailable_reasons.includes('incomplete_manifest:community'), label);
+  }
+
+  // Malformed expected_suites or failed_jobs entries (e.g. null, empty string) must fail closed.
+  for (const [label, fields] of [
+    ['null expected_suite', {expected_suites: [null], failed_jobs: []}],
+    ['blank expected_suite', {expected_suites: ['   '], failed_jobs: []}],
+    ['non-string failed_job', {expected_suites: [], failed_jobs: [123]}],
+  ]) {
+    const res = await execSummary({
+      'm-comm/manifest.json': {
+        ...baseId, kind: 'manifest', scope: 'community', manifest_complete: true,
+        ...fields,
+      },
+      's-route/c.json': {
+        ...baseId, kind: 'suite', suite: 'routing-tests', job: 'CI Routing Tests',
+        route: 'shared', status: 'passed', counts_available: true,
+        passed: 10, skipped: 0, failed: 0, total: 10, failed_cases: [],
+      },
+    }, {TEAM_SELECTED: 'false', TEAM_RESULT: 'skipped'});
+    assert.equal(res.payload.counts_available, false, label);
+    assert.equal(res.payload.total, null, label);
+    assert.ok(res.payload.unavailable_reasons.includes('invalid_manifest:manifest.json'), label);
+  }
+});
