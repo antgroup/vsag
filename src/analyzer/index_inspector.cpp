@@ -95,6 +95,8 @@ metric_type_to_string(MetricType type) {
             return METRIC_IP;
         case MetricType::METRIC_TYPE_COSINE:
             return METRIC_COSINE;
+        case MetricType::METRIC_TYPE_HAMMING:
+            return METRIC_HAMMING;
         default:
             return "unknown";
     }
@@ -112,6 +114,8 @@ data_type_from_string(const std::string& value, DataTypes& data_type) {
         data_type = DataTypes::DATA_TYPE_INT8;
     } else if (value == DATATYPE_SPARSE) {
         data_type = DataTypes::DATA_TYPE_SPARSE;
+    } else if (value == DATATYPE_BINARY) {
+        data_type = DataTypes::DATA_TYPE_BINARY;
     } else {
         return false;
     }
@@ -126,6 +130,8 @@ metric_type_from_string(const std::string& value, MetricType& metric_type) {
         metric_type = MetricType::METRIC_TYPE_IP;
     } else if (value == METRIC_COSINE) {
         metric_type = MetricType::METRIC_TYPE_COSINE;
+    } else if (value == METRIC_HAMMING) {
+        metric_type = MetricType::METRIC_TYPE_HAMMING;
     } else {
         return false;
     }
@@ -135,13 +141,13 @@ metric_type_from_string(const std::string& value, MetricType& metric_type) {
 bool
 is_data_type_valid(int64_t value) {
     return value >= static_cast<int64_t>(DataTypes::DATA_TYPE_FLOAT) and
-           value <= static_cast<int64_t>(DataTypes::DATA_TYPE_SPARSE);
+           value <= static_cast<int64_t>(DataTypes::DATA_TYPE_BINARY);
 }
 
 bool
 is_metric_type_valid(int64_t value) {
     return value >= static_cast<int64_t>(MetricType::METRIC_TYPE_L2SQR) and
-           value <= static_cast<int64_t>(MetricType::METRIC_TYPE_COSINE);
+           value <= static_cast<int64_t>(MetricType::METRIC_TYPE_HAMMING);
 }
 
 /// Sparse indexes only store sparse vectors and are always searched with the inner product, so
