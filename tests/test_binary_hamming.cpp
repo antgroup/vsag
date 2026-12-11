@@ -639,6 +639,7 @@ TEST_CASE("Binary HGraph build, add, remove, search and serialization", "[ft][bi
     for (const auto& candidate : {index, restored}) {
         double hits = 0;
         double total = 0;
+        double pathseer_hits = 0;
         for (int q = 0; q < 50; ++q) {
             // Queries perturb stored vectors so that close neighbors exist.
             const auto* row = data.row(static_cast<int64_t>(rng() % count));
@@ -673,6 +674,41 @@ TEST_CASE("Binary HGraph build, add, remove, search and serialization", "[ft][bi
                 REQUIRE(filtered.value()->GetDistances()[r] == exact.at(id));
             }
 
+            // brute_force_threshold 1.0 makes the filtered search scan the binary codes of the
+            // kept ids (the streamed scan of #3256), so the result is the exact top k of the even
+            // ids that are not removed.
+            std::set<int64_t> excluded = removed;
+            for (int64_t i = 0; i < count; ++i) {
+                if (data.ids[i] % 2 != 0) {
+                    excluded.insert(data.ids[i]);
+                }
+            }
+            auto scanned = candidate->KnnSearch(
+                query_dataset(query.data(), dim),
+                k,
+                R"({"hgraph": {"ef_search": 200, "brute_force_threshold": 1.0}})",
+                exclude_odd);
+            REQUIRE(scanned.has_value());
+            const auto kept = exact_distances(data, query.data(), excluded);
+            check_exact_knn(scanned.value(), kept, k);
+
+            // PathSeer expands the filtered graph search by two hops and scores the candidates
+            // with the binary codes, so it returns kept ids at their exact distances.
+            auto traversed =
+                candidate->KnnSearch(query_dataset(query.data(), dim),
+                                     k,
+                                     R"({"hgraph": {"ef_search": 200, "use_pathseer": true}})",
+                                     exclude_odd);
+            REQUIRE(traversed.has_value());
+            REQUIRE(traversed.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
+            const float kept_kth = kth_distance(kept, k);
+            for (int64_t r = 0; r < traversed.value()->GetDim(); ++r) {
+                const auto id = traversed.value()->GetIds()[r];
+                REQUIRE(kept.count(id) == 1);
+                REQUIRE(traversed.value()->GetDistances()[r] == kept.at(id));
+                pathseer_hits += traversed.value()->GetDistances()[r] <= kept_kth ? 1 : 0;
+            }
+
             auto range =
                 candidate->RangeSearch(query_dataset(query.data(), dim), kth, search_parameters);
             REQUIRE(range.has_value());
@@ -686,6 +722,9 @@ TEST_CASE("Binary HGraph build, add, remove, search and serialization", "[ft][bi
         const double recall = hits / total;
         INFO("recall@" << k << " = " << recall);
         REQUIRE(recall >= 0.95);
+        const double pathseer_recall = pathseer_hits / total;
+        INFO("filtered PathSeer recall@" << k << " = " << pathseer_recall);
+        REQUIRE(pathseer_recall >= 0.9);
     }
     for (const auto& candidate : {index, restored}) {
         check_removed_distance(candidate, data, query.data(), removed);
