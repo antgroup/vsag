@@ -21,11 +21,15 @@ Supported operations by index:
   BruteForce, and after transition the graph phase is served by HGraph.
 - **BruteForce**: store on Build/Add, `GetExtraInfoByIds`, `UpdateExtraInfo`,
   `use_extra_info_filter`, and search-result extra info.
-- **IVF** and **SINDI**: store extra info on Build/Add, but do not expose retrieval, update,
-  extra-info filtering, or search-result extra info.
+- **SINDI_V2**: store on Build/Add (serialized with the index) and `GetExtraInfoByIds`; no
+  update, extra-info filtering, or search-result extra info.
+- **IVF**: stores extra info on Build/Add, but does not expose retrieval, update, extra-info
+  filtering, or search-result extra info.
+- **SINDI**: does not support extra info; creating it with `extra_info_size > 0` fails with
+  `INVALID_ARGUMENT`. Use SINDI_V2 when sparse vectors need extra info.
 
 HGraph, LazyHGraph, and BruteForce advertise the related capability flags when
-`extra_info_size > 0`. You can always check at runtime with `index->CheckFeature(...)`.
+`extra_info_size > 0`; SINDI_V2 advertises `SUPPORT_GET_EXTRA_INFO_BY_ID`. You can always check at runtime with `index->CheckFeature(...)`.
 
 ## Enabling Extra Info
 

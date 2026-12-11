@@ -35,6 +35,12 @@ public:
     CheckAndMappingExternalParam(const JsonType& external_param,
                                  const IndexCommonParam& common_param);
 
+    /// Gives the parameters an in-memory extra-info block when the index stores extra info and
+    /// none is configured. Both the factory and the streaming load path call it.
+    static void
+    ApplyDefaultExtraInfoParam(const SINDIV2ParameterPtr& param,
+                               const IndexCommonParam& common_param);
+
     explicit SINDIV2(const SINDIV2ParameterPtr& param, const IndexCommonParam& common_param);
 
     SINDIV2(const ParamPtr& param, const IndexCommonParam& common_param)
@@ -237,6 +243,10 @@ private:
 
     std::vector<int64_t>
     build_immutable(const DatasetPtr& base);
+
+    /// Rejects a dataset whose extra-info records are missing or not as wide as the index's.
+    void
+    check_extra_infos(const DatasetPtr& base) const;
 
     [[nodiscard]] MutableSindiTermDataCellPtr
     get_mutable_term_datacell() const;

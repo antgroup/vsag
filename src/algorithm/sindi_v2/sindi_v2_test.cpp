@@ -2876,3 +2876,69 @@ TEST_CASE("SINDIV2 streaming and non-streaming deserialize error checks and SetI
         }
     }
 }
+
+TEST_CASE("SINDIV2 rejects mismatched extra infos before inserting", "[ut][SINDIV2]") {
+    constexpr int64_t kCount = 4;
+    std::vector<uint32_t> term_ids(kCount * 2);
+    std::vector<float> values(kCount * 2, 1.0F);
+    std::vector<SparseVector> vectors(kCount);
+    std::vector<int64_t> labels(kCount);
+    for (int64_t i = 0; i < kCount; ++i) {
+        term_ids[i * 2] = static_cast<uint32_t>(i);
+        term_ids[i * 2 + 1] = static_cast<uint32_t>(i + 8);
+        vectors[i].len_ = 2;
+        vectors[i].ids_ = term_ids.data() + i * 2;
+        vectors[i].vals_ = values.data() + i * 2;
+        labels[i] = i;
+    }
+    // Only half of the configured width is supplied per record.
+    std::vector<char> narrow_extra_infos(kCount * 4, 'x');
+
+    for (const bool immutable : {false, true}) {
+        INFO("immutable: " << immutable);
+        const std::string params =
+            fmt::format(R"({{"dtype":"sparse","metric_type":"ip","dim":16,"extra_info_size":8,)"
+                        R"("index_param":{{"term_id_limit":32,"immutable":{},)"
+                        R"("term_io":{{"type":"memory_io"}}}}}})",
+                        immutable ? "true" : "false");
+        auto index = vsag::Factory::CreateIndex("sindi_v2", params);
+        INFO("create error: " << (index.has_value() ? std::string{} : index.error().message));
+        REQUIRE(index.has_value());
+
+        auto narrow = vsag::Dataset::Make()
+                          ->NumElements(kCount)
+                          ->SparseVectors(vectors.data())
+                          ->Ids(labels.data())
+                          ->ExtraInfos(narrow_extra_infos.data())
+                          ->ExtraInfoSize(4)
+                          ->Owner(false);
+        auto narrow_result = index.value()->Build(narrow);
+        REQUIRE_FALSE(narrow_result.has_value());
+        REQUIRE(narrow_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+
+        auto missing = vsag::Dataset::Make()
+                           ->NumElements(kCount)
+                           ->SparseVectors(vectors.data())
+                           ->Ids(labels.data())
+                           ->Owner(false);
+        auto missing_result = index.value()->Build(missing);
+        REQUIRE_FALSE(missing_result.has_value());
+        REQUIRE(missing_result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(index.value()->GetNumElements() == 0);
+    }
+}
+
+TEST_CASE("SINDIV2 accounts for extra info in features and memory", "[ut][SINDIV2]") {
+    auto estimate = [&](int64_t extra_info_size) {
+        auto params = vsag::JsonType::Parse(
+            R"({"dtype":"sparse","metric_type":"ip","dim":16,"extra_info_size":)" +
+            std::to_string(extra_info_size) +
+            R"(,"index_param":{"term_id_limit":32,"term_io":{"type":"memory_io"}}})");
+        auto index = vsag::Factory::CreateIndex("sindi_v2", params.Dump());
+        REQUIRE(index.has_value());
+        REQUIRE(index.value()->CheckFeature(vsag::IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID) ==
+                (extra_info_size > 0));
+        return index.value()->EstimateMemory(1000);
+    };
+    REQUIRE(estimate(1024) >= estimate(0) + 1000 * 1024);
+}
