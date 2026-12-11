@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <unordered_set>
 
 #include "allocator/memory_record_allocator.h"
 #include "framework/daily_test_plan.h"
@@ -28,13 +29,13 @@ namespace fixtures {
 
 inline int64_t
 Intersection(const int64_t* x, int64_t x_count, const int64_t* y, int64_t y_count) {
+    if (x_count <= 0 || y_count <= 0) {
+        return 0;
+    }
     std::unordered_set<int64_t> set_x(x, x + x_count);
     int64_t result = 0;
-
-    for (int i = 0; i < y_count; ++i) {
-        if (set_x.count(y[i])) {
-            ++result;
-        }
+    for (int64_t i = 0; i < y_count; ++i) {
+        result += set_x.erase(y[i]);
     }
     return result;
 }

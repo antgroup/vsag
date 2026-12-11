@@ -26,7 +26,7 @@ class MainPolicyTest(unittest.TestCase):
             self.assertEqual(m.classify(paths)["heavy"], "false")
         for paths in (["include/vsag/index.h"], ["src/CMakeLists.txt"], ["unknown"], ["README.md", "cmake/toolchain.cmake"], ["src/impl/detail.hpp"], ["src/odd\nname.cpp"]):
             self.assertEqual(m.classify(paths)["lint"], "full")
-        self.assertEqual(m.classify(["tests/test_factory.cpp"])["lint"], "none")
+        self.assertEqual(m.classify(["tests/api/test_factory.cpp"])["lint"], "none")
         with patch.object(m.Path, "is_file", return_value=True):
             out = m.classify(["src/a.cpp", "src/b_test.cpp"])
             self.assertEqual(out["lint"], "changed")
@@ -245,7 +245,7 @@ class MainPolicyTest(unittest.TestCase):
         inventory = json.loads((ROOT / "scripts/ci/platform_smoke.json").read_text())
         self.assertNotIn("107_index_pyramid", inventory["examples"])
         self.assertIn("Pyramid half input Build Add and search roundtrip", inventory["functests"])
-        source = (ROOT / "tests/test_pyramid_fp16_poc.cpp").read_text()
+        source = (ROOT / "tests/index/pyramid/test_pyramid_fp16_poc.cpp").read_text()
         case = source.split('TEST_CASE("Pyramid half input Build Add and search roundtrip"', 1)[1].split('TEST_CASE(', 1)[0]
         self.assertIn("REQUIRE(built.has_value())", case)
         self.assertIn("CheckHalfSearch(index, data, BUILD_COUNT)", case)

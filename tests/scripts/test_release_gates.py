@@ -22,7 +22,7 @@ DAILY_VARIABLES = ("VSAG_DAILY_CONTEXT", "VSAG_DAILY_LANE", "VSAG_DAILY_ENVIRONM
                    "VSAG_DAILY_CORE_ONLY", "VSAG_DAILY_CHOICES", "VSAG_DAILY_EVENTS",
                    "VSAG_DAILY_PHASE_FILE")
 DAILY_HARNESS_SOURCES = ("tests/fixtures/framework/*.h", "tests/fixtures/framework/*.cpp",
-                         "scripts/testing/daily_run.py", "tests/test_hgraph.cpp")
+                         "scripts/testing/daily_run.py", "tests/index/hgraph/*.cpp", "tests/index/hgraph/*.h")
 DAILY_VARIABLE_PATTERN = re.compile(r"VSAG_DAILY_[A-Z_]+")
 
 
@@ -392,7 +392,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
             self.assertIn(name, DAILY_VARIABLES, name)
 
     def test_daily_concurrency_cases_are_registered_in_source(self):
-        source = (ROOT / "tests/test_hgraph.cpp").read_text()
+        source = (ROOT / "tests/index/hgraph/test_hgraph_concurrency.cpp").read_text()
         self.assertIn('HGRAPH_PR_DAILY_CASE("HGraph Concurrent Add"', source)
         self.assertIn('HGRAPH_PR_DAILY_CASE_WITH_PIPNN("HGraph Concurrent Add Search Remove"',
                       source)
