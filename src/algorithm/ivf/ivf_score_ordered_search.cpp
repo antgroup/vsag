@@ -33,7 +33,6 @@
 #include "impl/inner_search_param.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "ivf.h"  // IWYU pragma: keep
-#include "ivf_nearest_partition.h"
 #include "query_context.h"
 #include "utils/util_functions.h"
 
@@ -148,10 +147,9 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
         for (auto id : param.bucket_ids) {
             candidate_buckets.push_back(static_cast<BucketIdType>(id));
         }
-    } else if (const auto* nearest =
-                   dynamic_cast<const IVFNearestPartition*>(partition_strategy_.get());
-               nearest != nullptr && not nearest->GetMedoidLabels().empty()) {
-        const auto& labels = nearest->GetMedoidLabels();
+    } else if (const auto* medoid_labels = partition_strategy_->MedoidLabels();
+               medoid_labels != nullptr) {
+        const auto& labels = *medoid_labels;
         const auto limit = static_cast<uint64_t>(std::max(0, param.scan_bucket_size));
         if (limit > 0) {
             using RouteKey = std::pair<float, BucketIdType>;

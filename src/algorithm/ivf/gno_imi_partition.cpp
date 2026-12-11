@@ -25,11 +25,14 @@
 #include <vector>
 
 #include "algorithm/inner_index_interface.h"
+#include "centroid_assignment.h"
+#include "centroid_router.h"
 #include "gno_residual_rows.h"
 #include "impl/allocator/safe_allocator.h"
-#include "impl/blas/blas_function.h"
 #include "impl/cluster/kmeans_cluster.h"
 #include "inner_string_params.h"
+#include "ivf_input.h"
+#include "partition_trainer.h"
 #include "query_context.h"
 #include "utils/util_functions.h"
 #include "vsag_exception.h"
@@ -38,44 +41,19 @@ namespace vsag {
 
 static constexpr BucketIdType INVALID_BUCKET_ID = static_cast<BucketIdType>(-1);
 
-// C = A * B^T
-void
-matmul(const float* A, const float* B, float* C, int64_t M, int64_t N, int64_t K) {
-    BlasFunction::Sgemm(BlasFunction::ColMajor,
-                        BlasFunction::Trans,
-                        BlasFunction::NoTrans,
-                        static_cast<int32_t>(N),
-                        static_cast<int32_t>(M),
-                        static_cast<int32_t>(K),
-                        1.0F,
-                        B,
-                        static_cast<int32_t>(K),
-                        A,
-                        static_cast<int32_t>(K),
-                        0.0F,
-                        C,
-                        static_cast<int32_t>(N));
-}
-
 GNOIMIPartition::GNOIMIPartition(const IndexCommonParam& common_param,
                                  const IVFPartitionStrategyParametersPtr& param)
-    : IVFPartitionStrategy(common_param,
-                           param->gnoimi_param->first_order_buckets_count *
-                               param->gnoimi_param->second_order_buckets_count),
+    : IVFPartitionStrategy(common_param, param->gnoimi_param->GetBucketCount()),
       bucket_count_s_(param->gnoimi_param->first_order_buckets_count),
       bucket_count_t_(param->gnoimi_param->second_order_buckets_count),
-      data_centroids_s_(allocator_),
-      data_centroids_t_(allocator_),
-      norms_s_(allocator_),
-      norms_t_(allocator_),
-      precomputed_terms_st_(allocator_),
+      model_(allocator_),
       common_param_(common_param),
       ivf_partition_strategy_param_(param) {
-    data_centroids_s_.resize(bucket_count_s_ * dim_);
-    data_centroids_t_.resize(bucket_count_t_ * dim_);
-    norms_s_.resize(bucket_count_s_);
-    norms_t_.resize(bucket_count_t_);
-    precomputed_terms_st_.resize(static_cast<long>(bucket_count_s_) * bucket_count_t_);
+    model_.data_centroids_s_.resize(bucket_count_s_ * dim_);
+    model_.data_centroids_t_.resize(bucket_count_t_ * dim_);
+    model_.norms_s_.resize(bucket_count_s_);
+    model_.norms_t_.resize(bucket_count_t_);
+    model_.precomputed_terms_st_.resize(static_cast<long>(bucket_count_s_) * bucket_count_t_);
 
     param_ptr_ = std::make_shared<BruteForceParameter>();
     param_ptr_->base_codes_param = std::make_shared<FlattenDataCellParameter>();
@@ -101,12 +79,7 @@ GNOIMIPartition::Train(const DatasetPtr dataset) {
         if (dim_ <= 0 || dim_ > INT32_MAX || count > static_cast<uint64_t>(PTRDIFF_MAX) / stride) {
             throw VsagException(ErrorType::INVALID_ARGUMENT, "GNO typed extent overflow");
         }
-        TrainingRows input(dataset->GetFloat16Vectors(),
-                           count,
-                           static_cast<int32_t>(dim_),
-                           common_param_.data_type_,
-                           stride,
-                           count * stride);
+        const auto input = IVFInput(dataset, common_param_.data_type_).AsTrainingRows();
         this->TrainRows(input);
         return;
     }
@@ -161,67 +134,15 @@ GNOIMIPartition::Train(const DatasetPtr dataset) {
         this->GetResidual(num_element, vectors, residuals.data(), data_centroids, assign.data());
     };
 
-    // train loop
-    double min_err = std::numeric_limits<double>::max();
-    for (uint64_t i = 0; i < 2; ++i) {
-        double err_to_s = 0.0;
-        double err_to_t = 0.0;
-        train_and_get_residual(centroids_s, data_centroids_s_tmp.data(), &err_to_s);
-        logger::info("gnoimi train iter: {}, err of centroids_s: {}", i, err_to_s);
+    TrainAdditiveCentroids(centroids_s,
+                           centroids_t,
+                           data_centroids_s_tmp,
+                           data_centroids_t_tmp,
+                           model_.data_centroids_s_,
+                           model_.data_centroids_t_,
+                           train_and_get_residual);
 
-        train_and_get_residual(centroids_t, data_centroids_t_tmp.data(), &err_to_t);
-        logger::info("gnoimi train iter: {}, err of centroids_t: {}", i, err_to_t);
-
-        if (err_to_t < min_err) {
-            min_err = err_to_t;
-            std::copy(data_centroids_s_tmp.begin(),
-                      data_centroids_s_tmp.end(),
-                      data_centroids_s_.begin());
-            std::copy(data_centroids_t_tmp.begin(),
-                      data_centroids_t_tmp.end(),
-                      data_centroids_t_.begin());
-        }
-    }
-
-    for (BucketIdType i = 0; i < bucket_count_s_; ++i) {
-        auto norm_sqr = FP32ComputeIP(
-            data_centroids_s_.data() + i * dim_, data_centroids_s_.data() + i * dim_, dim_);
-        norms_s_[i] = norm_sqr / 2;
-    }
-
-    Vector<std::pair<float, BucketIdType>> norms_t(bucket_count_t_, this->allocator_);
-    for (BucketIdType i = 0; i < bucket_count_t_; ++i) {
-        auto norm_sqr = FP32ComputeIP(
-            data_centroids_t_.data() + i * dim_, data_centroids_t_.data() + i * dim_, dim_);
-        norms_t[i].first = norm_sqr / 2;
-        norms_t[i].second = i;
-    }
-
-    // Rearrange data_centroids_t_ based on ascending order of their norms.
-    std::sort(norms_t.begin(), norms_t.end(), std::greater<>());
-    std::vector<float> temp_data(bucket_count_t_ * dim_, 0.0);
-    for (BucketIdType i = 0; i < bucket_count_t_; ++i) {
-        BucketIdType src_idx = norms_t[i].second;
-        uint64_t src_offset = src_idx * dim_;
-        uint64_t dst_offset = i * dim_;
-        std::copy(data_centroids_t_.data() + src_offset,
-                  data_centroids_t_.data() + src_offset + dim_,
-                  temp_data.data() + dst_offset);
-        norms_t_[i] = norms_t[i].first;
-    }
-    std::copy(temp_data.begin(), temp_data.end(), data_centroids_t_.data());
-
-    Vector<float> ip_st(static_cast<long>(bucket_count_s_) * bucket_count_t_, allocator_);
-    matmul(data_centroids_s_.data(),
-           data_centroids_t_.data(),
-           ip_st.data(),
-           bucket_count_s_,
-           bucket_count_t_,
-           dim_);
-    for (BucketIdType i = 0; i < bucket_count_s_ * bucket_count_t_; ++i) {
-        BucketIdType cur_bucket_id_t = i % bucket_count_t_;
-        precomputed_terms_st_[i] = norms_t_[cur_bucket_id_t] + ip_st[i];
-    }
+    model_.Finalize(bucket_count_s_, bucket_count_t_, dim_, allocator_, ComputeCentroidDots);
 
     this->is_trained_ = true;
 }
@@ -307,67 +228,15 @@ GNOIMIPartition::TrainRows(const TrainingRows& input) {
         residual_context.Replace(data_centroids, centroids->GetNumElements(), std::move(assign));
     };
 
-    // train loop
-    double min_err = std::numeric_limits<double>::max();
-    for (uint64_t i = 0; i < 2; ++i) {
-        double err_to_s = 0.0;
-        double err_to_t = 0.0;
-        train_and_get_residual(centroids_s, data_centroids_s_tmp.data(), &err_to_s);
-        logger::info("gnoimi train iter: {}, err of centroids_s: {}", i, err_to_s);
+    TrainAdditiveCentroids(centroids_s,
+                           centroids_t,
+                           data_centroids_s_tmp,
+                           data_centroids_t_tmp,
+                           model_.data_centroids_s_,
+                           model_.data_centroids_t_,
+                           train_and_get_residual);
 
-        train_and_get_residual(centroids_t, data_centroids_t_tmp.data(), &err_to_t);
-        logger::info("gnoimi train iter: {}, err of centroids_t: {}", i, err_to_t);
-
-        if (err_to_t < min_err) {
-            min_err = err_to_t;
-            std::copy(data_centroids_s_tmp.begin(),
-                      data_centroids_s_tmp.end(),
-                      data_centroids_s_.begin());
-            std::copy(data_centroids_t_tmp.begin(),
-                      data_centroids_t_tmp.end(),
-                      data_centroids_t_.begin());
-        }
-    }
-
-    for (BucketIdType i = 0; i < bucket_count_s_; ++i) {
-        auto norm_sqr = FP32ComputeIP(
-            data_centroids_s_.data() + i * dim_, data_centroids_s_.data() + i * dim_, dim_);
-        norms_s_[i] = norm_sqr / 2;
-    }
-
-    Vector<std::pair<float, BucketIdType>> norms_t(bucket_count_t_, this->allocator_);
-    for (BucketIdType i = 0; i < bucket_count_t_; ++i) {
-        auto norm_sqr = FP32ComputeIP(
-            data_centroids_t_.data() + i * dim_, data_centroids_t_.data() + i * dim_, dim_);
-        norms_t[i].first = norm_sqr / 2;
-        norms_t[i].second = i;
-    }
-
-    // Rearrange data_centroids_t_ based on ascending order of their norms.
-    std::sort(norms_t.begin(), norms_t.end(), std::greater<>());
-    std::vector<float> temp_data(bucket_count_t_ * dim_, 0.0);
-    for (BucketIdType i = 0; i < bucket_count_t_; ++i) {
-        BucketIdType src_idx = norms_t[i].second;
-        uint64_t src_offset = src_idx * dim_;
-        uint64_t dst_offset = i * dim_;
-        std::copy(data_centroids_t_.data() + src_offset,
-                  data_centroids_t_.data() + src_offset + dim_,
-                  temp_data.data() + dst_offset);
-        norms_t_[i] = norms_t[i].first;
-    }
-    std::copy(temp_data.begin(), temp_data.end(), data_centroids_t_.data());
-
-    Vector<float> ip_st(static_cast<long>(bucket_count_s_) * bucket_count_t_, allocator_);
-    matmul(data_centroids_s_.data(),
-           data_centroids_t_.data(),
-           ip_st.data(),
-           bucket_count_s_,
-           bucket_count_t_,
-           dim_);
-    for (BucketIdType i = 0; i < bucket_count_s_ * bucket_count_t_; ++i) {
-        BucketIdType cur_bucket_id_t = i % bucket_count_t_;
-        precomputed_terms_st_[i] = norms_t_[cur_bucket_id_t] + ip_st[i];
-    }
+    model_.Finalize(bucket_count_s_, bucket_count_t_, dim_, allocator_, ComputeCentroidDots);
 
     this->is_trained_ = true;
 }
@@ -396,102 +265,19 @@ Vector<BucketIdType>
 GNOIMIPartition::ClassifyDatasForSearch(const void* datas,
                                         int64_t count,
                                         const InnerSearchParam& param,
-                                        QueryContext* ctx) {
-    Vector<float> norm_vectors(allocator_);
-    if (metric_type_ == MetricType::METRIC_TYPE_COSINE) {
-        norm_vectors.resize(count * dim_);
-        for (int64_t i = 0; i < count; ++i) {
-            Normalize(
-                static_cast<const float*>(datas) + i * dim_, norm_vectors.data() + i * dim_, dim_);
-        }
-        datas = norm_vectors.data();
-    }
-    auto buckets_per_data = param.scan_bucket_size;
-    Vector<BucketIdType> result(buckets_per_data * count, this->allocator_);
-    std::fill(result.begin(), result.end(), static_cast<BucketIdType>(-1));
-    auto candidate_count_s = bucket_count_s_;
-    Vector<BucketIdType> candidate_s_id(candidate_count_s, this->allocator_);
-    Vector<float> candidate_s_dist(candidate_count_s, this->allocator_);
-    Vector<float> dist_to_s(bucket_count_s_ * count, this->allocator_);
-    Vector<float> dist_to_t(bucket_count_t_ * count, this->allocator_);
-    auto* dist_to_s_data = dist_to_s.data();
-    auto* dist_to_t_data = dist_to_t.data();
-    auto* candidate_s_id_data = candidate_s_id.data();
-    auto* candidate_s_dist_data = candidate_s_dist.data();
-    uint64_t distance_evaluations = 0;
-
-    matmul(reinterpret_cast<const float*>(datas),
-           data_centroids_s_.data(),
-           dist_to_s_data,
-           count,
-           bucket_count_s_,
-           dim_);
-    matmul(reinterpret_cast<const float*>(datas),
-           data_centroids_t_.data(),
-           dist_to_t_data,
-           count,
-           bucket_count_t_,
-           dim_);
-
-    for (uint64_t i = 0; i < count; i++) {
-        auto qnorm = FP32ComputeIP(reinterpret_cast<const float*>(datas) + i * dim_,
-                                   reinterpret_cast<const float*>(datas) + i * dim_,
-                                   dim_) /
-                     2;
-        MaxHeap heap(this->allocator_);
-        for (uint64_t j = 0; j < bucket_count_s_; ++j) {
-            auto dist_term_s = norms_s_[j] - dist_to_s_data[i * bucket_count_s_ + j];
-            ++distance_evaluations;
-            if (heap.size() < candidate_count_s || dist_term_s < heap.top().first) {
-                heap.emplace(dist_term_s, j);
-            }
-            if (heap.size() > candidate_count_s) {
-                heap.pop();
-            }
-        }
-        for (auto j = static_cast<int64_t>(candidate_count_s - 1); j >= 0; --j) {
-            candidate_s_id_data[j] = static_cast<BucketIdType>(heap.top().second);
-            candidate_s_dist_data[j] = heap.top().first;
-            heap.pop();
-        }
-        CHECK_ARGUMENT(heap.empty(), fmt::format("Unexpected non-empty heap after pop candidates"));
-
-        auto scan_bucket_count_s = static_cast<BucketIdType>(
-            std::floor(static_cast<float>(bucket_count_s_) * param.first_order_scan_ratio));
-        scan_bucket_count_s = std::max(scan_bucket_count_s, 1);
-        for (uint64_t j = 0; j < scan_bucket_count_s; ++j) {
-            for (uint64_t k = 0; k < bucket_count_t_; ++k) {
-                auto cur_bucket_id_s = candidate_s_id_data[j];
-                auto cur_bucket_id_t = k;
-                float dist_term_st = candidate_s_dist_data[j] +
-                                     precomputed_terms_st_[static_cast<unsigned long>(
-                                                               cur_bucket_id_s * bucket_count_t_) +
-                                                           cur_bucket_id_t] -
-                                     dist_to_t_data[i * bucket_count_t_ + cur_bucket_id_t];
-
-                auto cur_bucket_id_global =
-                    static_cast<long>(cur_bucket_id_s) * bucket_count_t_ + cur_bucket_id_t;
-                ++distance_evaluations;
-                if (heap.size() < buckets_per_data || dist_term_st < heap.top().first) {
-                    heap.emplace(dist_term_st, cur_bucket_id_global);
-                }
-                if (heap.size() > buckets_per_data) {
-                    heap.pop();
-                }
-            }
-        }
-        BucketIdType size = std::min((BucketIdType)heap.size(), buckets_per_data);
-        for (auto j = static_cast<int64_t>(size - 1); j >= 0 && !heap.empty(); --j) {
-            result[i * buckets_per_data + j] = static_cast<BucketIdType>(heap.top().second);
-            heap.pop();
-        }
-    }
-    if (ctx != nullptr and ctx->stats != nullptr) {
-        ctx->stats->AddDistance(SearchStatistics::DistancePhase::ROUTING,
-                                DistanceEvaluationBackend::FP32,
-                                distance_evaluations);
-    }
-    return result;
+                                        QueryContext* ctx,
+                                        Vector<RoutedBucket>* routed) {
+    return AdditiveCentroidRouter::RouteForSearch(
+        CentroidRouterContext{
+            allocator_, thread_pool_, bucket_count_, dim_, metric_type_, is_trained_},
+        model_,
+        bucket_count_s_,
+        bucket_count_t_,
+        datas,
+        count,
+        param,
+        ctx,
+        routed);
 }
 
 void
@@ -499,22 +285,14 @@ GNOIMIPartition::Serialize(StreamWriter& writer) {
     IVFPartitionStrategy::Serialize(writer);
     StreamWriter::WriteObj(writer, this->bucket_count_s_);
     StreamWriter::WriteObj(writer, this->bucket_count_t_);
-    StreamWriter::WriteVector(writer, this->data_centroids_s_);
-    StreamWriter::WriteVector(writer, this->data_centroids_t_);
-    StreamWriter::WriteVector(writer, this->norms_s_);
-    StreamWriter::WriteVector(writer, this->norms_t_);
-    StreamWriter::WriteVector(writer, this->precomputed_terms_st_);
+    this->model_.Serialize(writer);
 }
 void
 GNOIMIPartition::Deserialize(LvalueOrRvalue<StreamReader> reader) {
     IVFPartitionStrategy::Deserialize(reader);
     StreamReader::ReadObj<BucketIdType>(reader, this->bucket_count_s_);
     StreamReader::ReadObj<BucketIdType>(reader, this->bucket_count_t_);
-    StreamReader::ReadVector(reader, this->data_centroids_s_);
-    StreamReader::ReadVector(reader, this->data_centroids_t_);
-    StreamReader::ReadVector(reader, this->norms_s_);
-    StreamReader::ReadVector(reader, this->norms_t_);
-    StreamReader::ReadVector(reader, this->precomputed_terms_st_);
+    this->model_.Deserialize(reader);
 }
 
 Vector<BucketIdType>
@@ -544,71 +322,17 @@ GNOIMIPartition::inner_joint_classify_datas(const float* datas,
                                             BucketIdType buckets_per_data,
                                             BucketIdType* result,
                                             QueryContext* ctx) const {
-    Vector<float> dist_to_s(bucket_count_s_ * count, this->allocator_);
-    Vector<float> dist_to_t(bucket_count_t_ * count, this->allocator_);
-    Vector<std::pair<float, BucketIdType>> precomputed_terms_s(bucket_count_s_, this->allocator_);
-
-    matmul(datas, data_centroids_s_.data(), dist_to_s.data(), count, bucket_count_s_, dim_);
-    matmul(datas, data_centroids_t_.data(), dist_to_t.data(), count, bucket_count_t_, dim_);
-    // |x - s - t|^2 = |x|^2 + |s|^2 + |t|^2 - 2xs - 2xt + 2st
-    // precomputed_terms_s: |x - s|^2 = |s|^2 - 2xs + |x|^2
-    // precomputed_terms_st: |t|^2 + 2st
-    float total_err = 0.0;
-    uint32_t dist_cmp = 0;
-    uint64_t distance_evaluations = 0;
-    for (uint64_t i = 0; i < count; ++i) {
-        auto data_norm = FP32ComputeIP(datas + i * dim_, datas + i * dim_, dim_);
-        for (BucketIdType j = 0; j < bucket_count_s_; ++j) {
-            precomputed_terms_s[j].first =
-                norms_s_[j] - dist_to_s[i * bucket_count_s_ + j] + data_norm / 2;
-            precomputed_terms_s[j].second = j;
-            ++distance_evaluations;
-        }
-        std::sort(precomputed_terms_s.begin(), precomputed_terms_s.end());
-
-        MaxHeap heap(this->allocator_);
-        for (uint64_t j = 0; j < bucket_count_s_; ++j) {
-            float cur_precomputed_term_s = precomputed_terms_s[j].first;
-            BucketIdType cur_bucket_id_s = precomputed_terms_s[j].second;
-
-            for (BucketIdType k = 0; k < bucket_count_t_; ++k) {
-                BucketIdType cur_bucket_id_t = k;
-                if (heap.size() >= buckets_per_data &&
-                    std::sqrt(cur_precomputed_term_s) - std::sqrt(norms_t_[cur_bucket_id_t]) >
-                        std::sqrt(heap.top().first)) {
-                    break;
-                }
-
-                int cur_bucket_id_global = cur_bucket_id_s * bucket_count_t_ + cur_bucket_id_t;
-                float dist = cur_precomputed_term_s - dist_to_t[i * bucket_count_t_ + k] +
-                             precomputed_terms_st_[cur_bucket_id_global];
-                ++dist_cmp;
-                ++distance_evaluations;
-
-                if (heap.size() < buckets_per_data || dist < heap.top().first) {
-                    heap.emplace(dist, cur_bucket_id_global);
-                }
-                if (heap.size() > buckets_per_data) {
-                    heap.pop();
-                }
-            }
-        }
-
-        for (auto j = static_cast<int64_t>(buckets_per_data - 1); j >= 0; --j) {
-            result[i * buckets_per_data + j] = static_cast<BucketIdType>(heap.top().second);
-            if (j == 0) {
-                total_err += heap.top().first;
-            }
-            heap.pop();
-        }
-    }
-
-    if (ctx != nullptr and ctx->stats != nullptr) {
-        ctx->stats->dist_cmp.fetch_add(dist_cmp, std::memory_order_relaxed);
-        ctx->stats->AddDistance(SearchStatistics::DistancePhase::ROUTING,
-                                DistanceEvaluationBackend::FP32,
-                                distance_evaluations);
-    }
+    AdditiveCentroidRouter::Assign(
+        CentroidRouterContext{
+            allocator_, thread_pool_, bucket_count_, dim_, metric_type_, is_trained_},
+        model_,
+        bucket_count_s_,
+        bucket_count_t_,
+        datas,
+        count,
+        buckets_per_data,
+        result,
+        ctx);
 }
 
 void
@@ -619,12 +343,7 @@ GNOIMIPartition::GetCentroid(BucketIdType bucket_id, Vector<float>& centroid) {
     if (bucket_id >= bucket_count_) {
         throw VsagException(ErrorType::INVALID_ARGUMENT, "Invalid bucket_id");
     }
-    auto bucket_id_s = bucket_id / bucket_count_t_;
-    auto bucket_id_t = bucket_id % bucket_count_t_;
-    FP32Add(data_centroids_s_.data() + bucket_id_s * dim_,
-            data_centroids_t_.data() + bucket_id_t * dim_,
-            centroid.data(),
-            dim_);
+    model_.GetCentroid(bucket_id, bucket_count_t_, dim_, centroid.data());
 }
 
 }  // namespace vsag

@@ -47,6 +47,40 @@ public:
     }
 };
 
+TEST_CASE("IVF rejects inconsistent partition and routing dimensions",
+          "[ut][IVFNearestPartition]") {
+    constexpr int64_t dim = 32;
+    constexpr BucketIdType buckets = 16;
+    IndexCommonParam common;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto params = std::make_shared<IVFPartitionStrategyParameters>();
+    params->use_route_graph = true;
+    IVFNearestPartition source(buckets, common, params);
+    auto vectors = fixtures::generate_vectors(512, dim, true, 95);
+    auto dataset = Dataset::Make();
+    dataset->Float32Vectors(vectors.data())->Dim(dim)->NumElements(512)->Owner(false);
+    source.Train(dataset);
+    auto load = [&](int64_t stored_dim, int64_t input_dim) {
+        // Vary only the partition header; the nested graph remains 32-dimensional.
+        source.dim_ = stored_dim;
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        source.Serialize(writer);
+        auto input = common;
+        input.dim_ = input_dim;
+        IVFNearestPartition restored(buckets, input, params);
+        IOStreamReader reader(stream);
+        restored.Deserialize(reader);
+    };
+    REQUIRE_NOTHROW(load(dim, dim));
+    for (auto other : {dim / 2, dim * 2}) {
+        REQUIRE_THROWS_AS(load(other, dim), VsagException);
+        REQUIRE_THROWS_AS(load(other, other), VsagException);
+    }
+}
+
 TEST_CASE("IVF Nearest Partition Basic Test", "[ut][IVFNearestPartition]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     auto thread_pool = SafeThreadPool::FactoryDefaultThreadPool();
@@ -89,6 +123,51 @@ TEST_CASE("IVF Nearest Partition Basic Test", "[ut][IVFNearestPartition]") {
             auto result = index->KnnSearch(query, 1, route_search_param, filter);
             auto id = result->GetIds()[0];
             REQUIRE(id == class_result[i]);
+        }
+    }
+}
+
+TEST_CASE("IVF residual centroid dot preserves the original backend", "[ut][IVFNearestPartition]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    for (auto metric : {MetricType::METRIC_TYPE_L2SQR,
+                        MetricType::METRIC_TYPE_IP,
+                        MetricType::METRIC_TYPE_COSINE}) {
+        for (bool graph : {false, true}) {
+            IndexCommonParam common;
+            common.dim_ = 128;
+            common.metric_ = metric;
+            common.allocator_ = allocator;
+            auto params = std::make_shared<IVFPartitionStrategyParameters>();
+            params->use_route_graph = graph;
+            IVFNearestPartition partition(8, common, params);
+            auto vectors = fixtures::generate_vectors(128, 128, true, 95);
+            auto data = Dataset::Make();
+            data->Float32Vectors(vectors.data())->Dim(128)->NumElements(128)->Owner(false);
+            partition.Train(data);
+            InnerSearchParam search_param;
+            search_param.scan_bucket_size = 4;
+            Vector<RoutedBucket> routed(allocator.get());
+            auto ids = partition.ClassifyDatasForSearch(vectors.data(), 2, search_param, nullptr);
+            auto with_metadata =
+                partition.ClassifyDatasForSearch(vectors.data(), 2, search_param, nullptr, &routed);
+            REQUIRE(ids == with_metadata);
+            REQUIRE(routed.size() == ids.size());
+            for (uint64_t i = 0; i < ids.size(); ++i) {
+                REQUIRE(routed[i].bucket_id == ids[i]);
+                REQUIRE(routed[i].metric == metric);
+                REQUIRE(routed[i].score_kind == (graph ? RoutedBucket::ScoreKind::MetricDistance
+                                                       : RoutedBucket::ScoreKind::RankingKey));
+                REQUIRE_FALSE(routed[i].query_centroid_ip.has_value());
+            }
+            Vector<float> centroid(128, allocator.get());
+            for (BucketIdType b = 0; b < 8; ++b) {
+                partition.GetCentroid(b, centroid);
+                for (uint64_t i = 0; i < 8; ++i) {
+                    const auto* query = vectors.data() + i * 128;
+                    REQUIRE(partition.ComputeResidualCentroidIP(b, query, allocator.get()) ==
+                            FP32ComputeIP(query, centroid.data(), 128));
+                }
+            }
         }
     }
 }

@@ -163,6 +163,15 @@ public:
     void
     GetCodeByInnerId(InnerIdType inner_id, uint8_t* data) const override;
 
+    // Check the actual source of GetCodeByInnerId as well as the graph header.
+    [[nodiscard]] bool
+    HasFP32CodeLayout(int64_t dim) const {
+        const auto& codes = raw_vector_ != nullptr ? raw_vector_ : get_precise_codes();
+        return dim_ == dim and codes != nullptr and
+               codes->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_FP32 and
+               codes->GetQuantizerCodeSize() == static_cast<uint64_t>(dim) * sizeof(float);
+    }
+
     std::unordered_map<std::string, uint64_t>
     GetMemoryUsageDetail() const override;
 
