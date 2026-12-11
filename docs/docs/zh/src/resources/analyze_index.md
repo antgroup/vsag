@@ -16,8 +16,12 @@ AnalyzeIndexBySearch(const SearchRequest& request);
 
 - **输入**：`SearchRequest`（查询数据集 + `topk` + 搜索参数 JSON）。
 - **输出**：JSON 字符串，包含基于查询的动态指标。
-- **支持的索引类型**：工厂注册的全部索引，即 `HGraph`、`IVF`、`Pyramid`、`SINDI`、
-  `SINDI_V2`、`SIMQ`、`BruteForce`、`WARP` 与 `LazyHGraph`。
+- **支持的索引类型**：工厂注册的全部索引（例如 `HGraph`、`Pyramid`、`SINDI`、`SIMQ`、`IVF`、
+  `BruteForce`、`WARP`、`SINDI_V2`、`LazyHGraph`），它们都设置了
+  `IndexFeature::SUPPORT_GET_STATS` 与 `IndexFeature::SUPPORT_ANALYZE_INDEX_BY_SEARCH`。
+  `HGraph`、`Pyramid`、`SINDI` 与 `SIMQ` 提供专用 analyzer，输出索引专属指标；`IVF` 自带查询分析
+  （量化指标）；其余索引使用通用 analyzer，只输出计数、`GetStats()` 结构字段、搜索耗时，并把无法
+  计算的指标与 `analyze` 选项记录到 `_analysis.skipped`。
 
 该接口与 `Index::GetStats()` 互为补充：后者无需查询数据，只输出索引的静态结构指标。
 对于基于图的索引，度分布、入口点质量、子索引召回率以及低召回热点节点等图健康度信息，
@@ -31,9 +35,10 @@ AnalyzeIndexBySearch(const SearchRequest& request);
 {
   "_analysis": {
     "schema_version": 1,
-    "index_type": "brute_force",
+    "index_type": "hgraph",
     "analysis_type": "search",
     "status": "partial",
+    "reference": "exact",
     "sample_count": 10,
     "topk": 10,
     "consistency": "weak_snapshot",
@@ -47,12 +52,31 @@ AnalyzeIndexBySearch(const SearchRequest& request);
 （例如对空索引执行搜索分析）时为 `not_applicable`。非法参数和执行失败仍然抛出异常。
 专用 Analyzer 可以把不可用的根级指标表示为包含字符串 `skipped_reason` 的对象；公共元数据层
 会将该原因同步到 `_analysis.skipped.<metric>`。基线 Analyzer 则直接写入相同的公共表示
-`_analysis.skipped`。使用方应以 `_analysis.skipped` 为准，而将 `skipped_reason` 视为索引专属的
-兼容性细节。
+`_analysis.skipped`。索引对不可用的指标与不可用的 `analyze` 选项都会直接写入 `_analysis.skipped`。
+使用方应以 `_analysis.skipped` 为准，而将 `skipped_reason` 视为索引专属的兼容性细节。
 
-`BruteForce` 与 `WARP` 提供精确搜索基线计数及耗时；`SINDI_V2` 与 `SIMQ` 提供基线计数和
-查询耗时，并将尚无真值的专属质量指标标记为 skipped。`LazyHGraph` 委托当前 BruteForce 或
-HGraph 后端，并追加 `phase` 与 `transition_threshold`；其 `index_type` 始终为 `lazy_hgraph`。
+`_analysis.reference` 说明召回率参照集的来源（见下文）。`HGraph` 与 `SINDI` 以用户提供、自动生成
+或索引内存储的向量为参照计算召回率，`Pyramid` 以可解码 code 计算路径范围内的真值，`SIMQ` 只输出
+静态聚类统计、不计算召回率。通用 analyzer 与 `SIMQ` 的查询分析同样不计算召回率，输出耗时
+（`time_cost_query`、`result_count`）并把 `reference` 置为 `none`。
+
+### 召回率参照集（`_analysis.reference`）
+
+每个包含 `_analysis` 的输出都带有 `_analysis.reference`，说明召回率参照集的来源：
+
+| 取值 | 含义 |
+| --- | --- |
+| `exact` | 召回率以真实最近邻为参照：用户提供的真值集、用户提供的原始 base 向量，或索引中无损存储的向量（原始 fp32 / 精排 code） |
+| `approximate` | 召回率以索引中量化 code 还原出的近邻为参照，因此结果可能偏乐观 |
+| `none` | 未计算召回率，因此没有参照集 |
+
+| 索引 | `reference` |
+| --- | --- |
+| `HGraph` | 提供 `analyze.groundtruth_path`、提供 `analyze.base_path`，或索引保留了原始 fp32 code 时为 `exact`；真值来自量化 code 时为 `approximate`；空索引或没有任何参照近邻通过 filter 时为 `none` |
+| `Pyramid` | 可解码 code 为原始 fp32 时为 `exact`，否则为 `approximate`；未实际计算召回时为 `none`：缺少采样或搜索参数、没有足够大的叶子图可评估（`GetStats`），或所有 query 在其路径范围内都没有参照近邻 |
+| `SINDI` | 提供 `analyze.groundtruth_path`、提供 `analyze.base_path`，或由 fp32 rerank 向量生成真值集时为 `exact`；由有损（`fp16`/`dmq8`）rerank 向量生成时为 `approximate`；无法生成 sparse 真值集时为 `none`。`GetStats()` 按同样规则标注 `recall_base` 的参照集 |
+| `SIMQ` | 恒为 `none`，因为 SIMQ 不计算召回率；单条查询的查询分析仍输出耗时 |
+| `IVF` 与其他索引 | 恒为 `none`，因为其分析不计算召回率 |
 
 Analysis 是同步、面向离线诊断的操作，可能扫描大量索引数据，专用 Analyzer 还可能计算精确
 真值。Analysis 不修改搜索或序列化配置，可与只读 Search 并发执行。除非索引提供更强的加锁
@@ -138,7 +162,7 @@ add 或 remove。
 
 | 指标 | 含义 |
 | --- | --- |
-| `recall_query` | 用户查询集相对真实最近邻的召回率 |
+| `recall_query` | 用户查询集相对 `_analysis.reference` 所述参照集的召回率（请求带 filter 时以过滤后的参照集为准） |
 | `avg_distance_query` | 查询向量与检索结果之间的平均距离 |
 | `time_cost_query` | 平均单次查询耗时，单位毫秒 |
 | `quantization_bias_ratio_query` | 查询阶段观察到的量化距离偏差 |
@@ -185,10 +209,46 @@ SINDI 动态召回和距离质量指标需要真值集。可通过 `groundtruth_
 | --- | --- | --- |
 | `HGraph` | `quantization_bias_ratio_query` | 搜索阶段观察到的量化偏差 |
 | `HGraph` | `quantization_inversion_count_rate_query` | 搜索阶段量化引起的距离顺序倒置率 |
-| `IVF` | `quantization_bias_ratio` | 搜索阶段观察到的量化偏差（仅在 `use_reorder_` 启用时输出） |
-| `IVF` | `quantization_inversion_count_rate` | 搜索阶段量化引起的距离顺序倒置率（仅在 `use_reorder_` 启用时输出） |
+| `IVF` | `quantization_bias_ratio` | 搜索阶段观察到的量化偏差（仅在 `use_reorder_` 启用时输出；未启用或索引为空时该字段为 `skipped_reason`） |
+| `IVF` | `quantization_inversion_count_rate` | 搜索阶段量化引起的距离顺序倒置率（仅在 `use_reorder_` 启用时输出；未启用或索引为空时该字段为 `skipped_reason`） |
 | `Pyramid` | `quantization_error_query` | 搜索阶段的量化距离误差（仅在开启 reorder 时输出） |
 | `Pyramid` | `quantization_inversion_ratio_query` | 搜索阶段量化引起的顺序倒置率（仅在开启 reorder 时输出） |
+
+### `analyze` 参数
+
+`AnalyzeIndexBySearch` 会从请求参数串中读取可选的 `analyze` 对象：
+
+```json
+{
+  "hgraph": { "ef_search": 128 },
+  "analyze": {
+    "base_path": "/data/base.f32",
+    "groundtruth_path": "/data/base.gt",
+    "save_groundtruth_path": "/data/out.gt"
+  }
+}
+```
+
+| 选项 | 文件格式 | 作用 |
+| --- | --- | --- |
+| `base_path` | 稠密：`uint32 rows, uint32 dim, float32 rows*dim`；稀疏：CSR `int64 rows, int64 cols, int64 nnz, int64 indptr[rows+1], int32 indices[nnz], float32 values[nnz]` | 原始 base 向量，用于计算精确的召回率参照集。`rows` 必须等于索引元素数，`dim` 必须等于索引维度 |
+| `groundtruth_path` | `uint32 rows, uint32 dim, int32 ids[rows*dim], float32 distances[rows*dim]`（即 `.dev.gt` 格式） | 复用已有真值集，不再自行计算。`rows` 必须等于 query 向量数 |
+| `save_groundtruth_path` | 与 `groundtruth_path` 相同 | 保存 analyzer 自动生成的真值集；用户提供的真值集不会被覆盖。`HGraph` 至少写入 `topk` 列，不足的行以 id `-1` 补齐，因此同一 `topk` 下可直接作为 `groundtruth_path` 读回；读取时忽略不在索引中的 id（包括补齐用的 `-1`）。若需要补齐而 `-1` 恰好是索引中的有效 label，则不写文件并输出警告 |
+
+`HGraph`（稠密文件）与 `SINDI`（CSR 文件）支持全部三个选项。`Pyramid`、`SIMQ` 与 `IVF` 无法读取
+输入文件，会以 `<index> analysis does not use <option>` 的形式在
+`_analysis.skipped.<option>` 中记录跳过原因；其余索引使用的通用 analyzer 会对每个被请求的选项
+记录 `"generic analyzer does not use analyze input files"`。存在 skipped 选项时 `status` 为
+`partial`，若完全无法计算任何指标则为 `not_applicable`。`base_path` 不可读或格式非法时，`HGraph`
+与 `SINDI` 的分析都会抛出异常；`groundtruth_path` 不可读或格式非法时，`HGraph` 抛出异常，`SINDI`
+则输出警告并跳过召回指标；`save_groundtruth_path` 写入失败时 `SINDI` 仅输出警告。
+加载器接受完整 payload 之后的多余字节，但在分配前会拒绝比头部声明更短的文件。若某个选项的取值
+不是字符串，会以 `INVALID_ARGUMENT` 报错，而不是被静默忽略。
+
+`HGraph` 的查询分析还会遵循 `SearchRequest::filter_`（需同时设置 `enable_filter_ = true`）：
+参照集使用与检索相同的过滤器，因此会遵循 `hgraph.use_extra_info_filter`（此时 filter 检查每个向量的
+extra info 而非 label），并排除已删除的向量。无论真值集是自动生成还是用户提供，召回率都以过滤后的
+参照集为准。
 
 静态结构和健康度信息（包括度分布、入口点分析与 Pyramid 子索引质量）请查看
 `GetStats()` 的 JSON 输出。
@@ -255,9 +315,9 @@ SINDI 的 query/base 数据使用 CSR sparse 二进制布局：`int64 nrow, int6
 
 ```bash
 ./build-release/tools/analyze_index/analyze_index \
-    --index_path /path/to/my_index.ivf \
+    --index_path /path/to/my_index.hgraph \
     --query_path /path/to/queries.bin \
-    --search_parameter '{"ivf":{"scan_buckets_count":16}}' \
+    --search_parameter '{"hgraph":{"ef_search":128}}' \
     --topk 50
 ```
 

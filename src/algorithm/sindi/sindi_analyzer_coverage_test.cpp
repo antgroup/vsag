@@ -673,6 +673,53 @@ TEST_CASE("SINDIAnalyzer Malformed CSR and GroundTruth Guards", "[ut][analyzer][
     }
 }
 
+TEST_CASE("SINDIAnalyzer reference follows the rerank storage", "[ut][analyzer][sindi]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const auto docs = MakeSparseDocs(32);
+    const auto queries = MakeSparseQueries();
+    const std::string rerank_type = GENERATE(std::string("fp32"), std::string("fp16"));
+    CAPTURE(rerank_type);
+
+    vsag::IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_IP;
+    common.dim_ = 1024;
+    auto param = std::make_shared<vsag::SINDIParameter>();
+    param->term_id_limit = 1024;
+    param->window_size = 16;
+    param->avg_doc_term_length = 5;
+    param->use_reorder = true;
+    param->rerank_type = rerank_type;
+    auto index = std::make_shared<vsag::SINDI>(param, common);
+    index->InitFeatures();
+    REQUIRE(index->Build(docs.MakeDataset()).empty());
+
+    // fp16 rerank codes are lossy, so a reference decoded from them is only approximate.
+    const std::string generated = rerank_type == "fp32" ? "exact" : "approximate";
+
+    auto stats = vsag::JsonType::Parse(index->GetStats());
+    REQUIRE(stats["recall_base"].IsNumber());
+    REQUIRE(stats["_analysis"]["reference"].GetString() == generated);
+
+    vsag::SearchRequest request;
+    request.query_ = queries.MakeDataset(false);
+    request.topk_ = 5;
+    request.params_str_ = R"({"sindi":{"n_candidate":12}})";
+    auto analysis = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+    REQUIRE(analysis["recall_query"].IsNumber());
+    REQUIRE(analysis["_analysis"]["reference"].GetString() == generated);
+
+    // Original base vectors make the generated reference exact again.
+    fixtures::TempDir dir("sindi_reference");
+    const auto base_path = dir.GenerateRandomFile(false);
+    WriteValidCsrFile(base_path, docs, 1024);
+    request.params_str_ = fmt::format(
+        R"({{"sindi":{{"n_candidate":12}},"analyze":{{"base_path":"{}"}}}})", base_path);
+    analysis = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+    REQUIRE(analysis["recall_query"].IsNumber());
+    REQUIRE(analysis["_analysis"]["reference"].GetString() == "exact");
+}
+
 TEST_CASE("CreateAnalyzer BasicIndexAnalyzer and SIMQAnalyzer", "[ut][analyzer]") {
     auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
     vsag::AnalyzerParam ap(allocator.get());
@@ -887,10 +934,25 @@ TEST_CASE("CreateAnalyzer BasicIndexAnalyzer and SIMQAnalyzer", "[ut][analyzer]"
         REQUIRE(simq_stats["num_clusters"].GetInt() > 0);
         REQUIRE(simq_stats.Contains("rep_hgraph"));
 
+        // SIMQ searches one query at a time.
+        auto single_query = vsag::Dataset::Make()
+                                ->NumElements(1)
+                                ->Dim(dim)
+                                ->MultiVectors(mvs.data())
+                                ->MultiVectorDim(dim)
+                                ->Owner(false);
         vsag::SearchRequest simq_req;
-        simq_req.query_ = mv_ds;
+        simq_req.query_ = single_query;
         simq_req.topk_ = 2;
         auto simq_search_stats = simq_analyzer->AnalyzeIndexBySearch(simq_req);
-        REQUIRE(simq_search_stats.GetInnerJson()->empty());
+        // SIMQ query analysis times the search like the generic analyzer but computes no
+        // recall reference.
+        REQUIRE(simq_search_stats["_analysis"]["schema_version"].GetInt() == 1);
+        REQUIRE(simq_search_stats["_analysis"]["index_type"].GetString() == "simq");
+        REQUIRE(simq_search_stats["_analysis"]["analysis_type"].GetString() == "search");
+        REQUIRE(simq_search_stats["_analysis"]["status"].GetString() == "partial");
+        REQUIRE(simq_search_stats["_analysis"]["reference"].GetString() == "none");
+        REQUIRE(simq_search_stats["time_cost_query"].IsNumber());
+        REQUIRE(simq_search_stats["result_count"].GetInt() > 0);
     }
 }

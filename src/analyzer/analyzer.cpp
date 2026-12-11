@@ -17,8 +17,11 @@
 
 #include <chrono>
 #include <nlohmann/json.hpp>
+#include <utility>
 
+#include "analyze_options.h"
 #include "hgraph_analyzer.h"
+#include "inner_string_params.h"
 #include "pyramid_analyzer.h"
 #include "simq_analyzer.h"
 #include "sindi_analyzer.h"
@@ -75,6 +78,10 @@ AddAnalysisMetadata(JsonType& stats,
     metadata["analysis_type"].SetString(analysis_type);
     metadata["status"].SetString(effective_status);
     metadata["consistency"].SetString("weak_snapshot");
+    // Analyzers that compute a recall reference overwrite this with exact/approximate.
+    if (not metadata.Contains("reference")) {
+        metadata["reference"].SetString(analysis_reference::kNone);
+    }
     if (sample_count > 0) {
         metadata["sample_count"].SetUint64(sample_count);
     }
@@ -83,8 +90,43 @@ AddAnalysisMetadata(JsonType& stats,
     }
 }
 
+void
+SetAnalysisReference(JsonType& stats, const std::string& reference) {
+    stats["_analysis"]["reference"].SetString(reference);
+}
+
+bool
+CodesAreLossless(const FlattenInterfacePtr& codes, DataTypes data_type, MetricType metric) {
+    if (codes == nullptr) {
+        return false;
+    }
+    // Native fp16/bf16 inputs reach fp32 storage through a QuantizerAdapter, which keeps them
+    // exact; the adapter prefix is stripped before classifying the underlying quantizer. The int8
+    // quantizer only stores int8 input and copies its bytes unchanged.
+    const std::string quantizer_name = codes->GetQuantizerName();
+    const auto name = GetBaseQuantizerName(quantizer_name);
+    if (name == QUANTIZATION_TYPE_VALUE_FP32 or name == QUANTIZATION_TYPE_VALUE_INT8) {
+        return true;
+    }
+    // Matching half-precision storage copies native fp16/bf16 input bytes unchanged, except under
+    // cosine, where the input is normalized and re-rounded before it is stored.
+    if (metric == MetricType::METRIC_TYPE_COSINE) {
+        return false;
+    }
+    return (name == QUANTIZATION_TYPE_VALUE_FP16 and data_type == DataTypes::DATA_TYPE_FP16) or
+           (name == QUANTIZATION_TYPE_VALUE_BF16 and data_type == DataTypes::DATA_TYPE_BF16);
+}
+
 BasicIndexAnalyzer::BasicIndexAnalyzer(const InnerIndexInterface* index, const AnalyzerParam& param)
     : AnalyzerBase(param.allocator, 0), index_(index) {
+}
+
+BasicIndexAnalyzer::BasicIndexAnalyzer(const InnerIndexInterface* index,
+                                       const AnalyzerParam& param,
+                                       AnalyzeOptionSupport analyze_support)
+    : AnalyzerBase(param.allocator, 0),
+      index_(index),
+      analyze_support_(std::move(analyze_support)) {
 }
 
 JsonType
@@ -114,6 +156,10 @@ BasicIndexAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     const auto query_count = request.query_->GetNumElements();
     CHECK_ARGUMENT(query_count > 0, "analysis query must contain at least one vector");
     JsonType stats;
+    // The generic analyzer has no access to analyze input files, so every requested
+    // analyze path is reported as skipped instead of being silently ignored.
+    ReportUnsupportedAnalyzeOptions(
+        stats, AnalyzeOptions::Parse(request.params_str_), analyze_support_);
     if (index_->GetNumElements() == 0) {
         stats["_analysis"]["skipped"]["search"].SetString("index is empty");
         AddAnalysisMetadata(

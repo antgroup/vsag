@@ -5193,6 +5193,7 @@ Pyramid::AnalyzeIndexBySearch(const SearchRequest& request) {
     CHECK_ARGUMENT(request.query_ != nullptr, "analysis query cannot be null");
     if (base_codes_->TotalCount() == 0) {
         JsonType stats;
+        PyramidAnalyzer::ReportUnsupportedOptions(stats, request.params_str_);
         stats["_analysis"]["skipped"]["search"].SetString("index is empty");
         AddAnalysisMetadata(stats,
                             GetName(),

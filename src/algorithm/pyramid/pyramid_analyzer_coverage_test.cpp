@@ -565,3 +565,174 @@ TEST_CASE("PyramidAnalyzer AnalyzeIndexBySearch Paths Ties Removals and Errors",
         REQUIRE_THROWS_AS(analyzer.AnalyzeIndexBySearch(err_req), vsag::VsagException);
     }
 }
+
+TEST_CASE("PyramidAnalyzer static reference follows the codes used for node ground truth",
+          "[ut][analyzer][pyramid]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    // Raw fp32 vectors are retained, but node ground truth is computed from the SQ8 base codes.
+    auto external = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "sq8",
+        "use_reorder": false,
+        "store_raw_vector": true,
+        "max_degree": 8,
+        "ef_construction": 16,
+        "no_build_levels": [0],
+        "index_min_size": 4,
+        "build_thread_count": 4
+    })");
+    auto build = [&](uint64_t count) {
+        auto index = MakePyramid(allocator, external);
+        std::vector<float> vecs(count * static_cast<uint64_t>(PYR_DIM));
+        uint64_t state = 0x9E3779B97F4A7C15ULL;
+        for (auto& value : vecs) {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            value = static_cast<float>((state >> 40) % 1000ULL) / 1000.0F;
+        }
+        std::vector<int64_t> ids(count);
+        std::vector<std::string> paths(count, "bucket_a");
+        for (uint64_t i = 0; i < count; ++i) {
+            ids[i] = static_cast<int64_t>(i + 1);
+        }
+        auto base = vsag::Dataset::Make()
+                        ->NumElements(static_cast<int64_t>(count))
+                        ->Dim(PYR_DIM)
+                        ->Ids(ids.data())
+                        ->Float32Vectors(vecs.data())
+                        ->Paths(paths.data())
+                        ->Owner(false);
+        REQUIRE(index->Build(base).empty());
+        return index;
+    };
+    vsag::AnalyzerParam ap(allocator.get());
+    ap.topk = 5;
+    ap.base_sample_size = 4;
+    ap.search_params = R"({"pyramid":{"ef_search":16}})";
+
+    SECTION("A leaf graph large enough to be evaluated gives an approximate reference") {
+        auto index = build(10000);
+        vsag::PyramidAnalyzer analyzer(index.get(), ap);
+        auto stats = analyzer.GetStats();
+        REQUIRE(stats["sample_metrics_available"].GetBool());
+        REQUIRE(stats["graph_node_count"].GetInt() > 0);
+        REQUIRE(stats["_analysis"]["reference"].GetString() == "approximate");
+    }
+
+    SECTION("No evaluated leaf graph means no reference") {
+        auto index = build(16);
+        vsag::PyramidAnalyzer analyzer(index.get(), ap);
+        auto stats = analyzer.GetStats();
+        REQUIRE(stats["sample_metrics_available"].GetBool());
+        REQUIRE(stats["_analysis"]["reference"].GetString() == "none");
+    }
+}
+
+TEST_CASE("Pyramid analysis of an empty index still reports unsupported options",
+          "[ut][analyzer][pyramid]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto external = vsag::JsonType::Parse(R"({"base_quantization_type": "fp32"})");
+    auto index = MakePyramid(allocator, external);
+    std::vector<float> query(static_cast<uint64_t>(PYR_DIM), 0.0F);
+    vsag::SearchRequest request;
+    request.query_ = vsag::Dataset::Make()
+                         ->NumElements(1)
+                         ->Dim(PYR_DIM)
+                         ->Float32Vectors(query.data())
+                         ->Owner(false);
+    request.topk_ = 5;
+    request.params_str_ =
+        R"({"pyramid":{"ef_search":16},"analyze":{"base_path":"/nonexistent/base"}})";
+    auto stats = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+    REQUIRE(stats["_analysis"]["skipped"]["search"].GetString() == "index is empty");
+    REQUIRE(stats["_analysis"]["skipped"].Contains("base_path"));
+
+    request.params_str_ = R"({"pyramid":{"ef_search":16},"analyze":{"base_path":1}})";
+    REQUIRE_THROWS_AS(index->AnalyzeIndexBySearch(request), vsag::VsagException);
+}
+
+TEST_CASE("Pyramid analysis of an empty query set still reports unsupported options",
+          "[ut][analyzer][pyramid]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto external = vsag::JsonType::Parse(R"({"base_quantization_type": "fp32"})");
+    auto index = MakePyramid(allocator, external);
+    constexpr uint64_t count = 8;
+    std::vector<float> vecs(count * static_cast<uint64_t>(PYR_DIM), 0.5F);
+    std::vector<int64_t> ids(count);
+    std::vector<std::string> paths(count, "bucket_a");
+    for (uint64_t i = 0; i < count; ++i) {
+        ids[i] = static_cast<int64_t>(i + 1);
+        vecs[i * static_cast<uint64_t>(PYR_DIM)] = static_cast<float>(i);
+    }
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(static_cast<int64_t>(count))
+                    ->Dim(PYR_DIM)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vecs.data())
+                    ->Paths(paths.data())
+                    ->Owner(false);
+    REQUIRE(index->Build(base).empty());
+
+    vsag::AnalyzerParam ap(allocator.get());
+    ap.topk = 5;
+    vsag::PyramidAnalyzer analyzer(index.get(), ap);
+    std::vector<float> no_query(static_cast<uint64_t>(PYR_DIM), 0.0F);
+    vsag::SearchRequest request;
+    request.query_ = vsag::Dataset::Make()
+                         ->NumElements(0)
+                         ->Dim(PYR_DIM)
+                         ->Float32Vectors(no_query.data())
+                         ->Owner(false);
+    request.topk_ = 5;
+    request.params_str_ =
+        R"({"pyramid":{"ef_search":16},"analyze":{"base_path":"/nonexistent/base"}})";
+    auto stats = analyzer.AnalyzeIndexBySearch(request);
+    REQUIRE(stats["_analysis"]["skipped"].Contains("base_path"));
+
+    request.params_str_ = R"({"pyramid":{"ef_search":16},"analyze":{"base_path":1}})";
+    REQUIRE_THROWS_AS(analyzer.AnalyzeIndexBySearch(request), vsag::VsagException);
+}
+
+TEST_CASE("Pyramid query analysis reports no reference when no path has candidates",
+          "[ut][analyzer][pyramid]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto external = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "fp32",
+        "max_degree": 8,
+        "ef_construction": 16,
+        "no_build_levels": [0],
+        "index_min_size": 4,
+        "build_thread_count": 1
+    })");
+    auto index = MakePyramid(allocator, external);
+    constexpr uint64_t count = 16;
+    auto vecs = MakeDenseRows(count, PYR_DIM);
+    std::vector<int64_t> ids(count);
+    std::vector<std::string> paths(count, "bucket_a");
+    for (uint64_t i = 0; i < count; ++i) {
+        ids[i] = static_cast<int64_t>(i + 1);
+    }
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(static_cast<int64_t>(count))
+                    ->Dim(PYR_DIM)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vecs.data())
+                    ->Paths(paths.data())
+                    ->Owner(false);
+    REQUIRE(index->Build(base).empty());
+
+    std::vector<std::string> query_paths{"bucket_missing"};
+    vsag::SearchRequest request;
+    request.query_ = vsag::Dataset::Make()
+                         ->NumElements(1)
+                         ->Dim(PYR_DIM)
+                         ->Float32Vectors(vecs.data())
+                         ->Paths(query_paths.data())
+                         ->Owner(false);
+    request.topk_ = 5;
+    request.params_str_ = R"({"pyramid":{"ef_search":16}})";
+    auto stats = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+    REQUIRE(stats["_analysis"]["reference"].GetString() == "none");
+
+    query_paths[0] = "bucket_a";
+    stats = vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+    REQUIRE(stats["_analysis"]["reference"].GetString() == "exact");
+}
