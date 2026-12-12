@@ -250,6 +250,13 @@ removed = index.remove(candidate_ids)
 
 ## 日志
 
+`import pyvsag` 默认隐藏原生库的 CPU 和 SIMD 启动信息。如需显示，请在导入前设置
+`VSAG_SUPPRESS_INIT_BANNER=0`。设为 `1`、`true` 或 `on` 可显式隐藏启动信息。
+
+在发布构建中，可在导入前设置 `VSAG_LOG_LEVEL` 来指定原生日志的初始级别。默认级别为
+`info`，启动信息也使用该级别。即使已开启启动信息，`warn`、`off` 等更严格的级别也会
+过滤它。导入后可使用以下函数调整后续操作的日志级别。
+
 ```python
 pyvsag.set_logger_off()     # 关闭库的日志输出
 pyvsag.set_logger_info()    # 仅输出重要信息
