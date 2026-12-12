@@ -16,20 +16,24 @@
 
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "json_wrapper.h"
+#include "pipnn_incremental.h"
 #include "typing.h"
 
 namespace vsag {
 
 // Self-contained PiPNN snapshot. Candidate and adjacency IDs are local indices.
-// Original graph IDs are retained only for validating pruning tie ordering.
-// Source fingerprints refer to the original FP32 input, independent of index quantization.
+// Original graph IDs are retained for optional strict tie-ordering validation.
+// Source fingerprints refer to the original raw input, independent of index quantization.
 struct PiPNNBuildCache {
     explicit PiPNNBuildCache(Allocator* allocator)
-        : source_ids(allocator),
+        : source_id_bytes(allocator),
+          source_id_offsets(allocator),
           fingerprints(allocator),
           offsets(allocator),
           targets(allocator),
@@ -39,11 +43,17 @@ struct PiPNNBuildCache {
           graph_offsets(allocator),
           graph_targets(allocator),
           graph_distances(allocator),
+          leaf_offsets(allocator),
+          leaf_members(allocator),
+          leaf_reuse_age(allocator),
+          cng_final_offsets(allocator),
+          cng_final_targets(allocator),
           reuse_mask(allocator) {
     }
 
     std::string policy;
-    Vector<std::string> source_ids;
+    Vector<char> source_id_bytes;
+    Vector<uint64_t> source_id_offsets;
     Vector<uint64_t> fingerprints;
     Vector<uint64_t> offsets;
     Vector<InnerIdType> targets;
@@ -53,14 +63,82 @@ struct PiPNNBuildCache {
     Vector<uint64_t> graph_offsets;
     Vector<InnerIdType> graph_targets;
     Vector<uint16_t> graph_distances;
-    // Internal comparison switch; never serialized or exposed as an index parameter.
+    bool has_route{false};
+    PiPNNRoute route;
+    Vector<uint64_t> leaf_offsets;
+    Vector<uint32_t> leaf_members;
+    Vector<uint16_t> leaf_reuse_age;
+    bool has_cng_final{false};
+    Vector<uint64_t> cng_final_offsets;
+    Vector<InnerIdType> cng_final_targets;
+    // Internal comparison switches; never serialized or exposed as index parameters.
     bool reuse_final_graph{true};
+    bool strict_tie_order{false};
     uint64_t reused_graph_rows{0};
     uint64_t certificate_rows{0};
     uint64_t reused_rows{0};  // Diagnostics for the last build, not serialized.
     Vector<uint8_t> reuse_mask;
     using PhaseTimes = std::array<double, 8>;
     PhaseTimes phase_seconds{};
+
+    [[nodiscard]] uint64_t
+    SourceIdCount() const {
+        return source_id_offsets.empty() ? 0 : source_id_offsets.size() - 1;
+    }
+
+    [[nodiscard]] std::string_view
+    SourceId(uint64_t index) const {
+        const uint64_t begin = source_id_offsets[index];
+        const uint64_t end = source_id_offsets[index + 1];
+        return {source_id_bytes.data() + begin, static_cast<size_t>(end - begin)};
+    }
+
+    void
+    ClearSourceIds() {
+        source_id_bytes.clear();
+        source_id_offsets.clear();
+    }
+
+    void
+    ReserveSourceIds(uint64_t count, uint64_t total_bytes) {
+        source_id_offsets.reserve(count + 1);
+        source_id_bytes.reserve(total_bytes);
+    }
+
+    void
+    AppendSourceId(std::string_view id) {
+        if (source_id_offsets.empty()) {
+            source_id_offsets.push_back(0);
+        }
+        source_id_bytes.insert(source_id_bytes.end(), id.begin(), id.end());
+        source_id_offsets.push_back(source_id_bytes.size());
+    }
+
+    void
+    SetSourceIds(std::initializer_list<std::string_view> ids) {
+        ClearSourceIds();
+        uint64_t total_bytes = 0;
+        for (const auto id : ids) {
+            total_bytes += id.size();
+        }
+        ReserveSourceIds(ids.size(), total_bytes);
+        source_id_offsets.push_back(0);
+        for (const auto id : ids) {
+            source_id_bytes.insert(source_id_bytes.end(), id.begin(), id.end());
+            source_id_offsets.push_back(source_id_bytes.size());
+        }
+    }
+
+    [[nodiscard]] static uint64_t
+    RouteMemoryBytes(const PiPNNRoute& node) {
+        uint64_t bytes =
+            static_cast<uint64_t>(node.leaders.capacity()) * sizeof(uint32_t) +
+            static_cast<uint64_t>(node.children.capacity()) * sizeof(PiPNNRoute);
+        for (const auto& child : node.children) {
+            bytes += RouteMemoryBytes(child);
+        }
+        return bytes;
+    }
 
     [[nodiscard]] uint64_t
     GetMemoryUsage() const {
@@ -75,13 +153,17 @@ struct PiPNNBuildCache {
             return data >= object and data - object < sizeof(value) ? 0 : value.capacity() + 1;
         };
         uint64_t bytes = sizeof(*this) + string_bytes(policy);
-        bytes += buffer_bytes(source_ids) + buffer_bytes(fingerprints) + buffer_bytes(offsets);
+        bytes += buffer_bytes(source_id_bytes) + buffer_bytes(source_id_offsets);
+        bytes += buffer_bytes(fingerprints) + buffer_bytes(offsets);
         bytes += buffer_bytes(targets) + buffer_bytes(distances) + buffer_bytes(hashes);
         bytes += buffer_bytes(inner_ids) + buffer_bytes(graph_offsets);
         bytes += buffer_bytes(graph_targets) + buffer_bytes(graph_distances);
+        bytes += buffer_bytes(leaf_offsets) + buffer_bytes(leaf_members);
+        bytes += buffer_bytes(leaf_reuse_age);
+        bytes += buffer_bytes(cng_final_offsets) + buffer_bytes(cng_final_targets);
         bytes += buffer_bytes(reuse_mask);
-        for (const auto& source : source_ids) {
-            bytes += string_bytes(source);
+        if (has_route) {
+            bytes += RouteMemoryBytes(route);
         }
         return bytes;
     }

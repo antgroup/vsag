@@ -101,14 +101,22 @@ TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache]") {
         vsag::BuildCache cache(allocator.get());
         cache.Deserialize(reader);
         REQUIRE(cache.pipnn != nullptr);
-        REQUIRE(cache.pipnn->source_ids.size() == count);
+        REQUIRE(cache.pipnn->SourceIdCount() == count);
+        REQUIRE(cache.source_ids_.empty());
+        REQUIRE(cache.neighbors_.empty());
     } else {
         vsag::PyramidBuildCache cache(allocator.get());
         cache.Deserialize(reader);
         const auto* root = cache.GetGraphCache("", "");
         REQUIRE(root != nullptr);
         REQUIRE(root->pipnn != nullptr);
-        REQUIRE(cache.GetGraphCache("", "a/leaf")->pipnn != nullptr);
+        REQUIRE(root->source_ids_.empty());
+        REQUIRE(root->neighbors_.empty());
+        const auto* leaf = cache.GetGraphCache("", "a/leaf");
+        REQUIRE(leaf != nullptr);
+        REQUIRE(leaf->pipnn != nullptr);
+        REQUIRE(leaf->source_ids_.empty());
+        REQUIRE(leaf->neighbors_.empty());
     }
     SECTION("unchanged data reuses all rows") {
         auto warmed = create();
@@ -301,6 +309,24 @@ TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache]") {
         REQUIRE(vsag::JsonType::Parse(warmed->GetStats())["build_cache_hit_rate"].GetFloat() ==
                 1.0F);
     }
+    SECTION("legacy NSW-only cache falls back cleanly in PiPNN") {
+        auto nsw_config = config;
+        nsw_config["index_param"]["graph_type"].SetString("nsw");
+        auto nsw_index = vsag::Factory::CreateIndex(index_type, nsw_config.Dump());
+        REQUIRE(nsw_index.has_value());
+        REQUIRE(nsw_index.value()->Build(dataset()).has_value());
+        std::stringstream legacy_stream;
+        REQUIRE(nsw_index.value()->ExportCache(legacy_stream).has_value());
+
+        auto warmed = create();
+        REQUIRE(warmed->ImportCache(legacy_stream).has_value());
+        REQUIRE(warmed->GetMemoryUsageDetail().at("pipnn_build_cache") == 0);
+        REQUIRE(warmed->Build(dataset()).has_value());
+        const auto stats = vsag::JsonType::Parse(warmed->GetStats());
+        REQUIRE(stats["build_cache_hit_rate"].GetFloat() == 0.0F);
+        REQUIRE(stats["build_cache_hit_nodes"].GetUint64() == 0);
+        REQUIRE(stats["build_cache_missed_nodes"].GetUint64() == count);
+    }
 }
 
 TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") {
@@ -309,7 +335,7 @@ TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") 
     original.source_ids_.emplace_back("a");
     original.pipnn = std::make_shared<vsag::PiPNNBuildCache>(allocator.get());
     original.pipnn->policy = "policy";
-    original.pipnn->source_ids = {"a", "b", "c"};
+    original.pipnn->SetSourceIds({"a", "b", "c"});
     original.pipnn->fingerprints = {123, 456, 789};
     original.pipnn->offsets = {0, 1, 2, 2};
     original.pipnn->targets = {1, 0};
@@ -319,6 +345,15 @@ TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") 
     original.pipnn->graph_offsets = {0, 1, 2, 2};
     original.pipnn->graph_targets = {1, 0};
     original.pipnn->graph_distances = {42, 42};
+    original.pipnn->has_route = true;
+    original.pipnn->route.fanout = 1;
+    original.pipnn->route.leaf = 0;
+    original.pipnn->leaf_offsets = {0, 3};
+    original.pipnn->leaf_members = {0, 1, 2};
+    original.pipnn->leaf_reuse_age = {1};
+    original.pipnn->has_cng_final = true;
+    original.pipnn->cng_final_offsets = {0, 1, 2, 2};
+    original.pipnn->cng_final_targets = {1, 0};
     std::stringstream encoded;
     vsag::IOStreamWriter writer(encoded);
     original.Serialize(writer);
@@ -328,8 +363,18 @@ TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") 
     REQUIRE(restored.pipnn->targets == original.pipnn->targets);
     REQUIRE(restored.pipnn->targets.get_allocator().allocator_ == allocator.get());
     REQUIRE(restored.pipnn->distances.get_allocator().allocator_ == allocator.get());
-    REQUIRE(restored.pipnn->source_ids.get_allocator().allocator_ == allocator.get());
+    REQUIRE(restored.pipnn->source_id_bytes.get_allocator().allocator_ == allocator.get());
+    REQUIRE(restored.pipnn->source_id_offsets.get_allocator().allocator_ == allocator.get());
+    REQUIRE(restored.pipnn->SourceIdCount() == 3);
+    REQUIRE(restored.pipnn->SourceId(0) == "a");
+    REQUIRE(restored.pipnn->SourceId(1) == "b");
+    REQUIRE(restored.pipnn->SourceId(2) == "c");
     REQUIRE(restored.pipnn->fingerprints == original.pipnn->fingerprints);
+    REQUIRE(restored.pipnn->has_route);
+    REQUIRE(restored.pipnn->leaf_members == original.pipnn->leaf_members);
+    REQUIRE(restored.pipnn->leaf_reuse_age == original.pipnn->leaf_reuse_age);
+    REQUIRE(restored.pipnn->has_cng_final);
+    REQUIRE(restored.pipnn->cng_final_targets == original.pipnn->cng_final_targets);
     SECTION("unknown version is rejected without changing state") {
         auto bytes = encoded.str();
         const uint64_t version = 99;
@@ -343,9 +388,7 @@ TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") 
         original.pipnn->offsets = {0, 3, 2, 2};
         std::stringstream input;
         vsag::IOStreamWriter output(input);
-        original.Serialize(output);
-        vsag::IOStreamReader bad(input);
-        REQUIRE_THROWS(restored.Deserialize(bad));
+        REQUIRE_THROWS(original.Serialize(output));
     }
     SECTION("out of range target is rejected") {
         original.pipnn->targets[0] = 3;
@@ -378,6 +421,21 @@ TEST_CASE("PiPNN cache version and structural validation", "[ft][pipnn_cache]") 
         REQUIRE_THROWS(restored.Deserialize(bad));
         REQUIRE(restored.pipnn == previous);
         REQUIRE(restored.pipnn->graph_targets[0] == 1);
+    }
+    SECTION("invalid route and CNG final metadata are rejected") {
+        const auto bad_case = GENERATE(0, 1, 2);
+        if (bad_case == 0) {
+            original.pipnn->leaf_members[0] = 3;  // Out of range leaf member.
+        } else if (bad_case == 1) {
+            original.pipnn->route.leaf = 5;  // Out of range leaf index.
+        } else {
+            original.pipnn->cng_final_targets[0] = 0;  // Self-edge in CNG final.
+        }
+        std::stringstream input;
+        vsag::IOStreamWriter output(input);
+        original.Serialize(output);
+        vsag::IOStreamReader bad(input);
+        REQUIRE_THROWS(restored.Deserialize(bad));
     }
     SECTION("legacy payload retains its format") {
         original.pipnn.reset();
@@ -414,7 +472,7 @@ TEST_CASE("PiPNN snapshot buffers use the supplied allocator and charge capacity
     fixtures::MemoryRecordAllocator allocator;
     {
         vsag::PiPNNBuildCache snapshot(&allocator);
-        snapshot.source_ids = {"a", "b"};
+        snapshot.SetSourceIds({"a", "b"});
         snapshot.targets.reserve(4096);
         snapshot.distances.reserve(4096);
         snapshot.hashes.reserve(4096);
@@ -424,16 +482,19 @@ TEST_CASE("PiPNN snapshot buffers use the supplied allocator and charge capacity
         snapshot.graph_offsets.reserve(128);
         snapshot.fingerprints.reserve(128);
         snapshot.inner_ids.reserve(128);
+        snapshot.leaf_offsets.reserve(32);
+        snapshot.leaf_members.reserve(128);
+        snapshot.leaf_reuse_age.reserve(32);
+        snapshot.cng_final_offsets.reserve(128);
+        snapshot.cng_final_targets.reserve(2048);
         snapshot.reuse_mask.reserve(128);
-        uint64_t snapshot_string_bytes = HeapStringBytes(snapshot.policy);
-        for (const auto& source : snapshot.source_ids) {
-            snapshot_string_bytes += HeapStringBytes(source);
-        }
+        const uint64_t snapshot_string_bytes = HeapStringBytes(snapshot.policy);
         REQUIRE(allocator.GetCurrentMemory() >= 4096 * 8 + 2048 * 6);
         REQUIRE(snapshot.GetMemoryUsage() ==
                 sizeof(snapshot) + allocator.GetCurrentMemory() + snapshot_string_bytes);
-        snapshot.source_ids[0] = std::string(256, 'x');
-        REQUIRE(snapshot.GetMemoryUsage() >= sizeof(snapshot) + allocator.GetCurrentMemory() + 257);
+        snapshot.AppendSourceId(std::string(256, 'x'));
+        REQUIRE(snapshot.GetMemoryUsage() ==
+                sizeof(snapshot) + allocator.GetCurrentMemory() + snapshot_string_bytes);
     }
     REQUIRE(allocator.GetCurrentMemory() == 0);
 }
@@ -518,4 +579,198 @@ TEST_CASE("PiPNN rejects invalid public imports before publishing index state",
         REQUIRE(vsag::JsonType::Parse(warmed->GetStats())["build_cache_hit_rate"].GetFloat() ==
                 1.0F);
     }
+}
+
+TEST_CASE("PiPNN public cache supports native FP16 and BF16 inputs", "[ft][pipnn_cache]") {
+    const std::string index_type = GENERATE("hgraph", "pyramid");
+    const std::string dtype = GENERATE("float16", "bfloat16");
+    CAPTURE(index_type, dtype);
+    constexpr uint64_t count = 128;
+    constexpr uint64_t dim = 16;
+    auto config = vsag::JsonType::Parse(R"({
+        "dtype":"float16", "metric_type":"l2", "dim":16,
+        "index_param":{"graph_type":"pipnn", "max_degree":8,
+            "ef_construction":32, "build_thread_count":2,
+            "base_quantization_type":"fp16"}
+    })");
+    config["dtype"].SetString(dtype);
+    config["index_param"]["base_quantization_type"].SetString(dtype == "float16" ? "fp16" : "bf16");
+    config["index_param"]["pipnn_max_leaf_size"].SetInt(64);
+    config["index_param"]["pipnn_min_leaf_size"].SetInt(8);
+    config["index_param"]["pipnn_leaf_neighbor_count"].SetInt(8);
+    if (index_type == "pyramid") {
+        config["index_param"]["root_graph_type"].SetString("single_layer");
+        config["index_param"]["no_build_levels"].SetJson(vsag::JsonType::Parse("[1]"));
+    }
+    std::mt19937 generator(91);
+    std::uniform_int_distribution<uint16_t> bits(0x3800, 0x4200);
+    std::vector<uint16_t> raw_half(count * dim);
+    std::vector<int64_t> labels(count);
+    std::vector<std::string> sources(count);
+    std::vector<std::vector<std::string>> paths(count, {"shared"});
+    for (uint64_t i = 0; i < count; ++i) {
+        labels[i] = static_cast<int64_t>(i);
+        sources[i] = "half-" + std::to_string(i);
+        for (uint64_t j = 0; j < dim; ++j) {
+            raw_half[i * dim + j] = bits(generator);
+        }
+    }
+    auto make_ds = [&]() {
+        auto ds = vsag::Dataset::Make();
+        ds->NumElements(count)
+            ->Dim(dim)
+            ->Ids(labels.data())
+            ->Float16Vectors(raw_half.data())
+            ->SourceID(sources.data())
+            ->Owner(false);
+        if (index_type == "pyramid") {
+            ds->Paths("", paths);
+        }
+        return ds;
+    };
+    auto create = [&]() {
+        auto created = vsag::Factory::CreateIndex(index_type, config.Dump());
+        REQUIRE(created.has_value());
+        return created.value();
+    };
+    auto first = create();
+    REQUIRE(first->Build(make_ds()).has_value());
+    std::stringstream wire;
+    REQUIRE(first->ExportCache(wire).has_value());
+    auto second = create();
+    REQUIRE(second->ImportCache(wire).has_value());
+    REQUIRE(second->Build(make_ds()).has_value());
+    const auto stats = vsag::JsonType::Parse(second->GetStats());
+    REQUIRE(stats["build_cache_hit_rate"].GetFloat() == 1.0F);
+    REQUIRE(stats["pipnn_build"]["reused_graph_rows"].GetUint64() >= count);
+}
+
+TEST_CASE("PiPNN cache serialization rejects invalid or overflowing u16 offsets",
+          "[ft][pipnn_cache]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto make_valid = [&]() {
+        vsag::BuildCache cache(allocator.get());
+        cache.pipnn = std::make_shared<vsag::PiPNNBuildCache>(allocator.get());
+        cache.pipnn->policy = "policy";
+        cache.pipnn->SetSourceIds({"a", "b"});
+        cache.pipnn->fingerprints = {1, 2};
+        cache.pipnn->offsets = {0, 1, 2};
+        cache.pipnn->targets = {1, 0};
+        cache.pipnn->distances = {10, 10};
+        cache.pipnn->hashes = {1, 2};
+        cache.pipnn->inner_ids = {0, 1};
+        cache.pipnn->graph_offsets = {0, 1, 2};
+        cache.pipnn->graph_targets = {1, 0};
+        cache.pipnn->graph_distances = {10, 10};
+        return cache;
+    };
+
+    SECTION("candidate offsets exceeding uint16_t or non-monotonic throw") {
+        auto cache = make_valid();
+        cache.pipnn->offsets = {0, 65536, 65536};
+        std::stringstream out;
+        vsag::IOStreamWriter writer(out);
+        REQUIRE_THROWS(cache.Serialize(writer));
+
+        cache.pipnn->offsets = {0, 5, 3};
+        std::stringstream out2;
+        vsag::IOStreamWriter writer2(out2);
+        REQUIRE_THROWS(cache.Serialize(writer2));
+    }
+    SECTION("graph offsets exceeding uint16_t throw") {
+        auto cache = make_valid();
+        cache.pipnn->graph_offsets = {0, 70000, 70000};
+        std::stringstream out;
+        vsag::IOStreamWriter writer(out);
+        REQUIRE_THROWS(cache.Serialize(writer));
+    }
+    SECTION("CNG final offsets exceeding uint16_t throw") {
+        auto cache = make_valid();
+        cache.pipnn->has_cng_final = true;
+        cache.pipnn->cng_final_offsets = {0, 65536, 65536};
+        std::stringstream out;
+        vsag::IOStreamWriter writer(out);
+        REQUIRE_THROWS(cache.Serialize(writer));
+    }
+}
+
+TEST_CASE("PiPNN slim export degrades to zero hits on NSW and ignores post-build mutations",
+          "[ft][pipnn_cache]") {
+    constexpr uint64_t count = 128;
+    constexpr uint64_t dim = 16;
+    auto pipnn_config = vsag::JsonType::Parse(R"({
+        "dtype":"float32", "metric_type":"l2", "dim":16,
+        "index_param":{"graph_type":"pipnn", "max_degree":8,
+            "ef_construction":32, "build_thread_count":2,
+            "base_quantization_type":"fp32", "persist_source_id":true}
+    })");
+    pipnn_config["index_param"]["pipnn_max_leaf_size"].SetInt(64);
+    pipnn_config["index_param"]["pipnn_min_leaf_size"].SetInt(8);
+    pipnn_config["index_param"]["pipnn_leaf_neighbor_count"].SetInt(8);
+
+    std::mt19937 rng(1024);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    std::vector<float> vectors((count + 1) * dim);
+    for (auto& v : vectors) {
+        v = dist(rng);
+    }
+    std::vector<int64_t> labels(count);
+    std::vector<std::string> sources(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        labels[i] = static_cast<int64_t>(i);
+        sources[i] = "slim-" + std::to_string(i);
+    }
+    auto make_ds = [&]() {
+        auto ds = vsag::Dataset::Make();
+        ds->NumElements(count)
+            ->Dim(dim)
+            ->Ids(labels.data())
+            ->Float32Vectors(vectors.data())
+            ->SourceID(sources.data())
+            ->Owner(false);
+        return ds;
+    };
+
+    auto pipnn_idx = vsag::Factory::CreateIndex("hgraph", pipnn_config.Dump());
+    REQUIRE(pipnn_idx.has_value());
+    REQUIRE(pipnn_idx.value()->Build(make_ds()).has_value());
+
+    std::stringstream slim_wire;
+    REQUIRE(pipnn_idx.value()->ExportCache(slim_wire).has_value());
+    const auto slim_bytes = slim_wire.str();
+
+    // Importing a slim PiPNN cache into an NSW index falls back cleanly to a cold build.
+    auto nsw_config = pipnn_config;
+    nsw_config["index_param"]["graph_type"].SetString("nsw");
+    auto nsw_idx = vsag::Factory::CreateIndex("hgraph", nsw_config.Dump());
+    REQUIRE(nsw_idx.has_value());
+    std::stringstream nsw_in(slim_bytes);
+    REQUIRE(nsw_idx.value()->ImportCache(nsw_in).has_value());
+    REQUIRE(nsw_idx.value()->Build(make_ds()).has_value());
+    const auto nsw_stats = vsag::JsonType::Parse(nsw_idx.value()->GetStats());
+    REQUIRE(nsw_stats["build_cache_hit_rate"].Contains("skipped_reason"));
+
+    // Post-build Add/Remove mutations do not alter the exported PiPNN batch-build snapshot.
+    int64_t extra_label = static_cast<int64_t>(count);
+    std::string extra_source = "slim-extra";
+    auto extra = vsag::Dataset::Make();
+    extra->NumElements(1)
+        ->Dim(dim)
+        ->Ids(&extra_label)
+        ->Float32Vectors(vectors.data() + count * dim)
+        ->SourceID(&extra_source)
+        ->Owner(false);
+    REQUIRE(pipnn_idx.value()->Add(extra).has_value());
+    REQUIRE(pipnn_idx.value()->Remove(labels[0]).has_value());
+
+    std::stringstream after_mut;
+    REQUIRE(pipnn_idx.value()->ExportCache(after_mut).has_value());
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    vsag::IOStreamReader reader(after_mut);
+    vsag::BuildCache parsed(allocator.get());
+    parsed.Deserialize(reader);
+    REQUIRE(parsed.pipnn != nullptr);
+    REQUIRE(parsed.pipnn->SourceIdCount() == count);
+    REQUIRE(parsed.source_ids_.empty());
+    REQUIRE(parsed.neighbors_.empty());
 }

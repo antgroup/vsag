@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
+#include <string_view>
 #include <type_traits>
 
 #include "impl/allocator/default_allocator.h"
@@ -23,6 +25,8 @@
 
 namespace vsag {
 namespace {
+
+constexpr uint64_t MAX_ROUTE_DEPTH = 64;
 
 uint64_t
 remaining_bytes(StreamReader& reader) {
@@ -63,6 +67,126 @@ read_neighbors(StreamReader& reader, Vector<InnerIdType>& neighbors) {
     reader.Read(reinterpret_cast<char*>(neighbors.data()), size * sizeof(InnerIdType));
 }
 
+void
+write_compact_offsets_u16(StreamWriter& writer,
+                          const Vector<uint64_t>& offsets,
+                          Allocator* allocator,
+                          const char* field) {
+    const uint64_t count = offsets.empty() ? 0 : offsets.size() - 1;
+    Vector<uint16_t> degrees(count, 0, allocator);
+    for (uint64_t i = 0; i < count; ++i) {
+        if (offsets[i + 1] < offsets[i]) {
+            throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                fmt::format("non-monotonic PiPNN {} offsets", field));
+        }
+        const uint64_t diff = offsets[i + 1] - offsets[i];
+        if (diff > std::numeric_limits<uint16_t>::max()) {
+            throw VsagException(
+                ErrorType::INVALID_ARGUMENT,
+                fmt::format("PiPNN {} row degree {} exceeds uint16_t limit", field, diff));
+        }
+        degrees[i] = static_cast<uint16_t>(diff);
+    }
+    StreamWriter::WriteVector(writer, degrees);
+}
+
+void
+read_compact_offsets_u16(StreamReader& reader,
+                         Vector<uint64_t>& offsets,
+                         uint64_t expected_count,
+                         Allocator* allocator,
+                         const char* field) {
+    uint64_t size = 0;
+    StreamReader::ReadObj(reader, size);
+    if (size != expected_count or size > remaining_bytes(reader) / sizeof(uint16_t)) {
+        throw VsagException(ErrorType::INVALID_BINARY,
+                            fmt::format("corrupted PiPNN {} count", field));
+    }
+    Vector<uint16_t> degrees(size, 0, allocator);
+    if (size > 0) {
+        reader.Read(reinterpret_cast<char*>(degrees.data()), size * sizeof(uint16_t));
+    }
+    offsets.resize(size + 1);
+    offsets[0] = 0;
+    for (uint64_t i = 0; i < size; ++i) {
+        offsets[i + 1] = offsets[i] + degrees[i];
+    }
+}
+
+void
+write_route(StreamWriter& writer, const PiPNNRoute& node) {
+    StreamWriter::WriteObj(writer, node.fanout);
+    StreamWriter::WriteObj(writer, node.leaf);
+    const auto leader_count = static_cast<uint32_t>(node.leaders.size());
+    StreamWriter::WriteObj(writer, leader_count);
+    if (leader_count > 0) {
+        writer.Write(reinterpret_cast<const char*>(node.leaders.data()),
+                     static_cast<uint64_t>(leader_count) * sizeof(uint32_t));
+    }
+    const auto child_count = static_cast<uint32_t>(node.children.size());
+    StreamWriter::WriteObj(writer, child_count);
+    for (const auto& child : node.children) {
+        write_route(writer, child);
+    }
+}
+
+void
+read_route(StreamReader& reader,
+           PiPNNRoute& node,
+           uint64_t point_count,
+           uint64_t leaf_count,
+           uint64_t depth) {
+    if (depth > MAX_ROUTE_DEPTH) {
+        throw VsagException(ErrorType::INVALID_BINARY, "PiPNN route exceeds maximum depth");
+    }
+    StreamReader::ReadObj(reader, node.fanout);
+    StreamReader::ReadObj(reader, node.leaf);
+    uint32_t leader_count = 0;
+    StreamReader::ReadObj(reader, leader_count);
+    if (static_cast<uint64_t>(leader_count) > remaining_bytes(reader) / sizeof(uint32_t)) {
+        throw VsagException(ErrorType::INVALID_BINARY, "corrupted PiPNN route leader count");
+    }
+    node.leaders.resize(leader_count);
+    if (leader_count > 0) {
+        reader.Read(reinterpret_cast<char*>(node.leaders.data()),
+                    static_cast<uint64_t>(leader_count) * sizeof(uint32_t));
+        for (const auto leader : node.leaders) {
+            if (leader >= point_count) {
+                throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN route leader");
+            }
+        }
+    }
+    uint32_t child_count = 0;
+    StreamReader::ReadObj(reader, child_count);
+    if (child_count == 0) {
+        if (node.leaf != UINT32_MAX and node.leaf >= leaf_count) {
+            throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN route leaf index");
+        }
+        node.children.clear();
+        return;
+    }
+    if (child_count != leader_count or node.fanout == 0 or node.fanout > leader_count) {
+        throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN route fanout");
+    }
+    node.children.resize(child_count);
+    for (uint32_t i = 0; i < child_count; ++i) {
+        read_route(reader, node.children[i], point_count, leaf_count, depth + 1);
+    }
+}
+
+void
+validate_unique_source_ids(const PiPNNBuildCache& snapshot, Allocator* allocator) {
+    const uint64_t count = snapshot.SourceIdCount();
+    UnorderedSet<std::string_view> seen(allocator);
+    seen.reserve(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto id = snapshot.SourceId(i);
+        if (id.empty() or not seen.emplace(id).second) {
+            throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN source ID");
+        }
+    }
+}
+
 }  // namespace
 
 BuildCache::BuildCache(Allocator* allocator)
@@ -73,7 +197,7 @@ void
 BuildCache::Serialize(StreamWriter& writer) const {
     if (pipnn != nullptr) {
         StreamWriter::WriteObj(writer, std::numeric_limits<uint64_t>::max());
-        StreamWriter::WriteObj(writer, uint64_t{2});
+        StreamWriter::WriteObj(writer, uint64_t{3});
     }
     uint64_t source_ids_size = source_ids_.size();
     StreamWriter::WriteObj(writer, source_ids_size);
@@ -90,19 +214,55 @@ BuildCache::Serialize(StreamWriter& writer) const {
     }
     if (pipnn != nullptr) {
         StreamWriter::WriteString(writer, pipnn->policy);
-        StreamWriter::WriteObj(writer, static_cast<uint64_t>(pipnn->source_ids.size()));
-        for (const auto& id : pipnn->source_ids) {
-            StreamWriter::WriteString(writer, id);
+        const uint64_t count = pipnn->SourceIdCount();
+        StreamWriter::WriteObj(writer, count);
+        Vector<uint32_t> source_lengths(count, 0, allocator_);
+        for (uint64_t i = 0; i < count; ++i) {
+            source_lengths[i] = static_cast<uint32_t>(pipnn->SourceId(i).size());
         }
+        StreamWriter::WriteVector(writer, source_lengths);
+        StreamWriter::WriteVector(writer, pipnn->source_id_bytes);
         StreamWriter::WriteVector(writer, pipnn->fingerprints);
-        StreamWriter::WriteVector(writer, pipnn->offsets);
+        write_compact_offsets_u16(writer, pipnn->offsets, allocator_, "candidate");
         StreamWriter::WriteVector(writer, pipnn->targets);
         StreamWriter::WriteVector(writer, pipnn->distances);
         StreamWriter::WriteVector(writer, pipnn->hashes);
         StreamWriter::WriteVector(writer, pipnn->inner_ids);
-        StreamWriter::WriteVector(writer, pipnn->graph_offsets);
+        write_compact_offsets_u16(writer, pipnn->graph_offsets, allocator_, "graph");
         StreamWriter::WriteVector(writer, pipnn->graph_targets);
         StreamWriter::WriteVector(writer, pipnn->graph_distances);
+
+        const uint8_t route_flag = pipnn->has_route ? 1 : 0;
+        StreamWriter::WriteObj(writer, route_flag);
+        if (pipnn->has_route) {
+            const uint64_t leaf_count =
+                pipnn->leaf_offsets.empty() ? 0 : pipnn->leaf_offsets.size() - 1;
+            StreamWriter::WriteObj(writer, leaf_count);
+            Vector<uint32_t> leaf_sizes(leaf_count, 0, allocator_);
+            for (uint64_t i = 0; i < leaf_count; ++i) {
+                if (pipnn->leaf_offsets[i + 1] < pipnn->leaf_offsets[i]) {
+                    throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                        "non-monotonic PiPNN leaf offsets");
+                }
+                const uint64_t leaf_size = pipnn->leaf_offsets[i + 1] - pipnn->leaf_offsets[i];
+                if (leaf_size > std::numeric_limits<uint32_t>::max()) {
+                    throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                        "PiPNN leaf size exceeds uint32_t limit");
+                }
+                leaf_sizes[i] = static_cast<uint32_t>(leaf_size);
+            }
+            StreamWriter::WriteVector(writer, leaf_sizes);
+            StreamWriter::WriteVector(writer, pipnn->leaf_members);
+            StreamWriter::WriteVector(writer, pipnn->leaf_reuse_age);
+            write_route(writer, pipnn->route);
+        }
+
+        const uint8_t cng_flag = pipnn->has_cng_final ? 1 : 0;
+        StreamWriter::WriteObj(writer, cng_flag);
+        if (pipnn->has_cng_final) {
+            write_compact_offsets_u16(writer, pipnn->cng_final_offsets, allocator_, "CNG final");
+            StreamWriter::WriteVector(writer, pipnn->cng_final_targets);
+        }
     }
 }
 
@@ -115,7 +275,7 @@ BuildCache::Deserialize(StreamReader& reader) {
     const bool versioned = source_ids_size == std::numeric_limits<uint64_t>::max();
     if (versioned) {
         StreamReader::ReadObj(reader, version);
-        if (version != 1 and version != 2) {
+        if (version != 1 and version != 2 and version != 3) {
             throw VsagException(ErrorType::INVALID_BINARY, "unsupported PiPNN cache version");
         }
         StreamReader::ReadObj(reader, source_ids_size);
@@ -138,17 +298,6 @@ BuildCache::Deserialize(StreamReader& reader) {
         snapshot->policy = read_string(reader);
         uint64_t count = 0;
         StreamReader::ReadObj(reader, count);
-        if (count > remaining_bytes(reader) / sizeof(uint64_t)) {
-            throw VsagException(ErrorType::INVALID_BINARY, "corrupted PiPNN source count");
-        }
-        UnorderedSet<std::string> seen(allocator_);
-        for (uint64_t i = 0; i < count; ++i) {
-            auto id = read_string(reader);
-            if (id.empty() or not seen.emplace(id).second) {
-                throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN source ID");
-            }
-            snapshot->source_ids.push_back(std::move(id));
-        }
         auto read_vector = [&](auto& values) {
             using Value = typename std::decay_t<decltype(values)>::value_type;
             uint64_t size = 0;
@@ -157,10 +306,52 @@ BuildCache::Deserialize(StreamReader& reader) {
                 throw VsagException(ErrorType::INVALID_BINARY, "corrupted PiPNN vector length");
             }
             values.resize(size);
-            reader.Read(reinterpret_cast<char*>(values.data()), size * sizeof(Value));
+            if (size > 0) {
+                reader.Read(reinterpret_cast<char*>(values.data()), size * sizeof(Value));
+            }
         };
+        if (version == 3) {
+            Vector<uint32_t> source_lengths(allocator_);
+            read_vector(source_lengths);
+            if (source_lengths.size() != count) {
+                throw VsagException(ErrorType::INVALID_BINARY, "corrupted PiPNN source lengths");
+            }
+            read_vector(snapshot->source_id_bytes);
+            snapshot->source_id_offsets.resize(count + 1);
+            snapshot->source_id_offsets[0] = 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                snapshot->source_id_offsets[i + 1] =
+                    snapshot->source_id_offsets[i] + source_lengths[i];
+            }
+            if (snapshot->source_id_offsets.back() != snapshot->source_id_bytes.size()) {
+                throw VsagException(ErrorType::INVALID_BINARY,
+                                    "corrupted PiPNN source byte length");
+            }
+        } else {
+            if (count > remaining_bytes(reader) / sizeof(uint64_t)) {
+                throw VsagException(ErrorType::INVALID_BINARY, "corrupted PiPNN source count");
+            }
+            snapshot->source_id_offsets.reserve(count + 1);
+            snapshot->source_id_offsets.push_back(0);
+            for (uint64_t i = 0; i < count; ++i) {
+                uint64_t len = 0;
+                StreamReader::ReadObj(reader, len);
+                require_remaining(reader, len, "string");
+                const uint64_t prev = snapshot->source_id_bytes.size();
+                snapshot->source_id_bytes.resize(prev + len);
+                if (len > 0) {
+                    reader.Read(snapshot->source_id_bytes.data() + prev, len);
+                }
+                snapshot->source_id_offsets.push_back(snapshot->source_id_bytes.size());
+            }
+        }
+        validate_unique_source_ids(*snapshot, allocator_);
         read_vector(snapshot->fingerprints);
-        read_vector(snapshot->offsets);
+        if (version == 3) {
+            read_compact_offsets_u16(reader, snapshot->offsets, count, allocator_, "offsets");
+        } else {
+            read_vector(snapshot->offsets);
+        }
         read_vector(snapshot->targets);
         read_vector(snapshot->distances);
         if (snapshot->fingerprints.size() != count or snapshot->offsets.size() != count + 1 or
@@ -175,10 +366,15 @@ BuildCache::Deserialize(StreamReader& reader) {
                 throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN cache target");
             }
         }
-        if (version == 2) {
+        if (version >= 2) {
             read_vector(snapshot->hashes);
             read_vector(snapshot->inner_ids);
-            read_vector(snapshot->graph_offsets);
+            if (version == 3) {
+                read_compact_offsets_u16(
+                    reader, snapshot->graph_offsets, count, allocator_, "graph offsets");
+            } else {
+                read_vector(snapshot->graph_offsets);
+            }
             read_vector(snapshot->graph_targets);
             read_vector(snapshot->graph_distances);
             if (snapshot->hashes.size() != snapshot->targets.size() or
@@ -225,6 +421,72 @@ BuildCache::Deserialize(StreamReader& reader) {
                                                                       snapshot->targets.begin())]) {
                         throw VsagException(ErrorType::INVALID_BINARY,
                                             "PiPNN graph edge does not match its candidate row");
+                    }
+                }
+            }
+        }
+        if (version == 3) {
+            uint8_t route_flag = 0;
+            StreamReader::ReadObj(reader, route_flag);
+            if (route_flag > 1) {
+                throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN route flag");
+            }
+            if (route_flag == 1) {
+                snapshot->has_route = true;
+                uint64_t leaf_count = 0;
+                StreamReader::ReadObj(reader, leaf_count);
+                Vector<uint32_t> leaf_sizes(allocator_);
+                read_vector(leaf_sizes);
+                if (leaf_sizes.size() != leaf_count) {
+                    throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN leaf sizes");
+                }
+                read_vector(snapshot->leaf_members);
+                read_vector(snapshot->leaf_reuse_age);
+                if (snapshot->leaf_reuse_age.size() != leaf_count) {
+                    throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN leaf ages");
+                }
+                snapshot->leaf_offsets.resize(leaf_count + 1);
+                snapshot->leaf_offsets[0] = 0;
+                for (uint64_t i = 0; i < leaf_count; ++i) {
+                    snapshot->leaf_offsets[i + 1] = snapshot->leaf_offsets[i] + leaf_sizes[i];
+                }
+                if (snapshot->leaf_offsets.back() != snapshot->leaf_members.size()) {
+                    throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN leaf offsets");
+                }
+                for (const auto member : snapshot->leaf_members) {
+                    if (member >= count) {
+                        throw VsagException(ErrorType::INVALID_BINARY,
+                                            "invalid PiPNN leaf member");
+                    }
+                }
+                read_route(reader, snapshot->route, count, leaf_count, 0);
+            }
+
+            uint8_t cng_flag = 0;
+            StreamReader::ReadObj(reader, cng_flag);
+            if (cng_flag > 1) {
+                throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN CNG flag");
+            }
+            if (cng_flag == 1) {
+                snapshot->has_cng_final = true;
+                read_compact_offsets_u16(
+                    reader, snapshot->cng_final_offsets, count, allocator_, "CNG final offsets");
+                read_vector(snapshot->cng_final_targets);
+                if (snapshot->cng_final_offsets.back() != snapshot->cng_final_targets.size()) {
+                    throw VsagException(ErrorType::INVALID_BINARY,
+                                        "invalid PiPNN CNG final offsets");
+                }
+                Vector<uint64_t> cng_seen(count, std::numeric_limits<uint64_t>::max(), allocator_);
+                for (uint64_t row = 0; row < count; ++row) {
+                    for (uint64_t edge = snapshot->cng_final_offsets[row];
+                         edge < snapshot->cng_final_offsets[row + 1];
+                         ++edge) {
+                        const auto target = snapshot->cng_final_targets[edge];
+                        if (target >= count or target == row or cng_seen[target] == row) {
+                            throw VsagException(ErrorType::INVALID_BINARY,
+                                                "invalid PiPNN CNG final target");
+                        }
+                        cng_seen[target] = row;
                     }
                 }
             }

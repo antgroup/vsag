@@ -144,17 +144,16 @@ Use the same API sequence as NSW: build with unique, nonempty `Dataset::SourceID
 export the cache, import it into a fresh index, and build the next snapshot. Pyramid matches
 caches separately by hierarchy name and node path; routing overlays are rebuilt normally.
 
-PiPNN exports a versioned reservoir snapshot containing stable source IDs, 64-bit fingerprints
-of the original FP32 input, candidate IDs and BF16 distance keys, plus the final adjacency and its source-distance keys. Input order and numeric labels
+PiPNN exports a versioned reservoir snapshot (v3 compact framing, backward-compatible with v1/v2 imports) containing flat-buffered stable source IDs, 64-bit raw-input fingerprints (supporting FP32, FP16, and BF16), candidate IDs and BF16 distance keys, final adjacency with source-distance keys, and an optional RBC routing tree (`PiPNNRoute`) with leaf memberships. Input order and numeric labels
 may change. Removed or modified candidates are discarded; new/modified sources and rows with
 too few surviving candidates compute their leaf neighbors again. Reusable rows skip leaf Top-K;
-missing rows use rectangular GEMM and update both candidate reservoirs. Untouched valid adjacency
-is reused directly. Changed rows can reuse a fixed-alpha pruning certificate; other rows are
-pruned again. Cached reservoirs are materialized lazily when an incoming candidate needs them.
-Partitioning runs on the current data. This is approximate incremental construction: it does not
+missing rows use zero-copy SIMD or rectangular GEMM, update both candidate reservoirs, and bridge tight new micro-clusters to their nearest cached neighbor in shared leaves. Untouched valid adjacency
+is reused directly (even when numeric `Dataset::Ids` are reordered). Changed rows can reuse a fixed-alpha pruning certificate; other rows are
+pruned again. Cached reservoirs are materialized lazily via paged arenas when an incoming candidate needs them.
+When all rows in a graph are eligible and non-duplicated, partitioning and leaf Top-K are skipped directly; on partial-overlap warm builds, PiPNN reuses the cached RBC routing tree when enough leaders survive (routing only missing/orphaned points and locally splitting oversized or stale leaves) and computes hyperplane sketches lazily only for points in active leaves. This is approximate incremental construction: it does not
 promise the same graph or Recall as a cold build. Measure Recall and QPS on the target workload.
 
-Dimensions, metric, maximum degree, random projection signature and all PiPNN policy parameters must match. Missing/ambiguous
+Input data type, dimensions, metric, maximum degree, random projection signature and all PiPNN policy parameters must match. Missing/ambiguous
 source IDs, incompatible policies, and legacy caches without a reservoir snapshot use cold
 PiPNN construction. Fewer than 80% eligible rows in a graph also triggers graph-level cold fallback.
 Duplicate-group graphs (`support_duplicate: true`) also use cold construction;
@@ -167,13 +166,17 @@ The snapshot remains in memory after `Build` and consumes additional space propo
 number of points times `reservoir_size`. Large snapshot buffers use the index's supplied allocator.
 `GetMemoryUsage()` includes retained snapshot capacity, and `GetMemoryUsageDetail()` exposes it as
 `pipnn_build_cache`, including snapshots loaded by `ImportCache`. The component counts snapshot
-objects, buffer capacities and string heap capacity; allocator metadata and process RSS are different
-measurement scopes. Export captures the last PiPNN batch-build snapshot;
-later mutations do not regenerate reservoirs. Normal index serialization does not retain these
+objects, flat buffer capacities, and retained routing metadata; allocator metadata and process RSS are different
+measurement scopes. Export captures a slim snapshot of the last PiPNN batch build (omitting the legacy NSW `source_ids_` /
+`neighbors_` section to avoid duplicating graph data); later `Add` / `Remove` mutations are not
+reflected in exported caches. Importing this slim PiPNN cache into a non-PiPNN index such as NSW
+falls back cleanly with zero cache hits. Equal-distance BF16 neighbors use relaxed tie-order
+validation by default when `Dataset::Ids` are reordered so graph rows remain reusable (without
+promising edge-for-edge identity with a cold build). Normal index serialization does not retain these
 reservoirs, even with `persist_source_id: true`: export the cache separately after construction.
 A restored index without a retained reservoir exports legacy graph seeds and cold-builds PiPNN.
 NSW-only caches retain their existing binary encoding. Readers predating this feature cannot read
-the versioned PiPNN payload. Unsupported versions, invalid offsets/targets and truncated payloads
+the versioned v3 PiPNN payload. Unsupported versions, invalid offsets/targets and truncated payloads
 are rejected without replacing a previously imported cache. Adjacency must reference its own candidate
 row with matching distance keys; self-edges and duplicate graph targets are rejected on import.
 
@@ -186,6 +189,6 @@ candidates; PiPNN graph reuse is reported separately as `pipnn_build.reused_grap
 `pipnn_build.phase_seconds` object reports prepare, cache matching, partitioning, leaf calculation
 and merge, graph writing and cache capture. It excludes index training, routing and stream I/O.
 
-For HGraph with `pipnn_cng_reverse`, `cng_forward` measures forward pruning and `cng_reverse` measures proposal grouping, reverse insertion and full-row re-pruning. In this mode `graph` measures final publication. Only the candidate reservoirs are reused, so `reused_graph_rows` is zero.
+For HGraph with `pipnn_cng_reverse`, `cng_forward` measures forward pruning and `cng_reverse` measures proposal grouping, reverse insertion and full-row re-pruning. In this mode `graph` measures final publication. v3 snapshots persist both forward CNG edges and post-reverse final edges, so unaffected rows reuse their cached forward and final CNG adjacency directly (reflected in `reused_graph_rows`), while missing, touched, and reverse-invalidated rows re-run CNG locally.
 
-FP16/BF16 input always builds PiPNN cold: fingerprints and reservoirs cover FP32 input only, so the cache is neither imported nor exported for half-precision data.
+Native FP16 and BF16 inputs are supported with the same `ExportCache` / `ImportCache` flow using 64-bit raw-byte fingerprints and dtype-scoped policies.

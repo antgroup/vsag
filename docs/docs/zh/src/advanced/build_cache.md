@@ -133,14 +133,14 @@ HGraph 和 Pyramid 的 `graph_type: "pipnn"` 现在也支持 `ExportCache` / `Im
 调用顺序与 NSW 相同：构建时提供非空且唯一的 `Dataset::SourceID`，导出缓存，
 在新的空索引中导入，再构建下一批快照。Pyramid 按层级名称及节点路径分别匹配缓存，路由层正常重建。
 
-PiPNN 导出带版本的 reservoir 快照，包含稳定 Source ID、原始 FP32 输入的 64 位指纹、
-候选 ID 和 BF16 距离键，以及最终邻接表和相应的源点距离键。输入顺序和数值标签可以变化。已删除或向量已变化的候选会被丢弃；
+PiPNN 导出带版本的 reservoir 快照（v3 紧凑编码，向后兼容读取 v1/v2 缓存），包含扁平化存储的稳定 Source ID、原始输入（支持 FP32、FP16 和 BF16）的 64 位指纹、
+候选 ID 和 BF16 距离键、最终邻接表及源点距离键，以及可选的 RBC 路由树（`PiPNNRoute`）与叶子归属信息。输入顺序和数值标签可以变化。已删除或向量已变化的候选会被丢弃；
 新增、内容变化或剩余候选不足的行重新计算叶内邻居。可复用行跳过叶内 Top-K，
-缺失行通过矩形 GEMM 计算距离并更新两端候选。未受影响且仍有效的邻接表直接复用；变化行在固定 alpha 的剪枝证明成立时也可复用，其余行重新剪枝。
-旧 reservoir 只在收到新候选时按需装入，当前数据重新分区。
+缺失行通过零拷贝 SIMD 或矩形 GEMM 计算距离、更新两端候选，并在共享叶子中把紧凑的新微簇桥接到最近缓存邻点。未受影响且仍有效的邻接表直接复用（数值 `Dataset::Ids` 重排后依然有效）；变化行在固定 alpha 的剪枝证明成立时也可复用，其余行重新剪枝。
+旧 reservoir 通过分页池按需装入。若图中全部节点都可复用且未启用近似去重，会直接跳过分区和叶内 Top-K；部分重叠场景下，若旧路由树 leader 存活率达标，会直接复用缓存的 RBC 路由树（仅路由缺失/孤立点，并对超长或低存活率/超龄叶子做局部重分裂与刷新），且仅对落入活跃叶子的点按需计算超平面 sketch。
 这是近似增量构建，不保证图结构或 Recall 与冷构建相同，需要用业务数据实测 Recall 和 QPS。
 
-维度、距离类型、最大度数、随机投影签名和全部 PiPNN 策略参数必须一致。Source ID 缺失或不唯一、
+输入数据类型、维度、距离类型、最大度数、随机投影签名和全部 PiPNN 策略参数必须一致。Source ID 缺失或不唯一、
 策略不兼容，以及不含 reservoir 的旧缓存，都会回退为 PiPNN 冷构建。每个图中实际可复用行不足 80% 时，该图也回退为冷构建。
 `support_duplicate: true` 的重复组图也走冷构建，本版本不导出其分组 reservoir。
 已有 fused 存储缓存接口限制继续适用。PiPNN 自适应剪枝在策略一致时可以复用 reservoir，
@@ -148,13 +148,15 @@ PiPNN 导出带版本的 reservoir 快照，包含稳定 Source ID、原始 FP32
 
 快照在 `Build` 后保留于内存，额外空间与点数乘 `reservoir_size` 成正比。大型快照缓冲区使用索引传入的 allocator。
 `GetMemoryUsage()` 计入保留快照的容量，`GetMemoryUsageDetail()` 通过 `pipnn_build_cache`
-字段给出该分项，也包括 `ImportCache` 导入的快照。该分项统计快照对象、缓冲区容量及字符串堆容量，
+字段给出该分项，也包括 `ImportCache` 导入的快照。该分项统计快照对象、扁平缓冲区容量及保留的路由元数据，
 与 allocator 元数据和进程 RSS 的统计口径不同。
 
-导出的是最近一次 PiPNN 批量构建的快照，后续增删改不会重新生成 reservoir。
+导出的是最近一次 PiPNN 批量构建的精简快照（不再重复写入 NSW 使用的 `source_ids_` / `neighbors_` 段），
+后续通过 `Add` / `Remove` 进行的增量修改不会反映到导出的缓存中。将该精简缓存导入到 NSW 等非 PiPNN 索引时，
+会优雅回退为 0 命中并执行正常构建。在 `Dataset::Ids` 重排后，同 BF16 距离邻居默认采用宽松 tie-order 校验以维持高图复用率（与冷构建不保证逐边相同）。
 普通索引序列化不会保留 reservoir，即使设置 `persist_source_id: true` 也应在构建后单独导出缓存。
 恢复后的索引如果没有 reservoir，只能导出旧图种子，PiPNN 会冷构建。
-仅包含 NSW 信息的缓存保留现有二进制编码；旧读取器不能读取新版 PiPNN payload。
+仅包含 NSW 信息的缓存保留现有二进制编码；旧读取器不能读取新版 v3 PiPNN payload。
 不支持的版本、非法偏移/候选以及截断文件会被拒绝，且不会覆盖此前已导入的有效缓存。
 
 `GetStats()` 的 `build_cache_hit_nodes` 表示实际复用的行数，`build_cache_hit_rate` 为其比例。
@@ -165,8 +167,8 @@ Pyramid 的 `build_cache_hit_memberships` 按子图分别计数，同一向量�
 临时诊断对象 `pipnn_build.phase_seconds` 记录准备、缓存匹配、分区、叶内计算及合并、
 图写入和缓存生成的耗时，不包含索引训练、路由层和流 I/O。
 
-HGraph 开启 `pipnn_cng_reverse` 时，`cng_forward` 记录正向剪枝，`cng_reverse` 记录反向边分组、插入和满度重剪枝，`graph` 单独记录最终写图。该模式只复用候选池，`reused_graph_rows` 为零。
+HGraph 开启 `pipnn_cng_reverse` 时，`cng_forward` 记录正向剪枝，`cng_reverse` 记录反向边分组、插入和满度重剪枝，`graph` 单独记录最终写图。v3 快照同时保存正向 CNG 边与反向插入后的最终边：未受影响的节点可直接复用缓存的正向与最终邻接表（计入 `reused_graph_rows`），仅对缺失、候选变更或反向入边失效的节点局部重跑 CNG。
 
 导入时，最终邻接中的每条边必须存在于对应的候选行，且距离键一致；自环和重复的最终邻接目标也会被拒绝，原缓存不会被无效导入替换。
 
-FP16/BF16 输入始终冷构建 PiPNN：指纹和 reservoir 仅覆盖 FP32 输入，半精度数据不会导入或导出缓存。
+原生 FP16 / BF16 输入现已支持完整的 `ExportCache` / `ImportCache` 流程，采用原始字节 64 位指纹与按数据类型隔离的缓存策略。
