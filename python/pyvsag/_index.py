@@ -84,7 +84,7 @@ def _parameters_to_json(parameters):
         source = parameters if type(parameters) is dict else dict(parameters)
         try:
             return json.dumps(source, default=_json_default)
-        except TypeError as error:
+        except (TypeError, ValueError) as error:
             raise TypeError("parameters must be JSON serializable: %s" % error) from error
     raise TypeError(
         "parameters must be a JSON str or dict, got %s" % type(parameters).__name__

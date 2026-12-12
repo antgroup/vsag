@@ -967,3 +967,57 @@ class TestParameterInputs:
         with pytest.raises(TypeError, match="parameters must be JSON serializable"):
             dense_index.range_search_with_statistics(query, 1.0, unserializable)
 
+    @pytest.mark.parametrize("kind", ["dict", "mapping_proxy", "custom_mapping"])
+    def test_cyclic_mapping_raises_type_error(self, kind):
+        backing = {}
+        if kind == "dict":
+            cyclic = backing
+            backing["nested"] = cyclic
+        elif kind == "mapping_proxy":
+            cyclic = MappingProxyType(backing)
+            backing["nested"] = cyclic
+        else:
+            cyclic = _CustomMapping(backing)
+            backing["nested"] = cyclic
+
+        expected = "parameters must be JSON serializable: Circular reference detected"
+        with pytest.raises(TypeError, match=expected):
+            pyvsag.Index("hgraph", cyclic)
+
+        dense_index = _small_index()
+        vectors = np.arange(12, dtype=np.float32).reshape(3, 4)
+        dense_index.build(vectors, np.arange(3, dtype=np.int64), 3, 4)
+        query = vectors[0]
+
+        with pytest.raises(TypeError, match=expected):
+            dense_index.knn_search(query, 2, cyclic)
+        with pytest.raises(TypeError, match=expected):
+            dense_index.knn_search(query, 0, cyclic)
+        with pytest.raises(TypeError, match=expected):
+            dense_index.knn_search_with_statistics(query, 2, cyclic)
+        with pytest.raises(TypeError, match=expected):
+            dense_index.range_search(query, 1.0, cyclic)
+        with pytest.raises(TypeError, match=expected):
+            dense_index.range_search_with_statistics(query, 1.0, cyclic)
+
+        sparse_index = pyvsag.Index(
+            "sindi",
+            {
+                "dim": 8,
+                "dtype": "sparse",
+                "metric_type": "ip",
+                "index_param": {
+                    "doc_prune_ratio": 0.0,
+                    "window_size": 10000,
+                    "term_id_limit": 8,
+                },
+            },
+        )
+        q_ptrs = np.array([0, 1], dtype=np.uint32)
+        q_idx = np.array([0], dtype=np.uint32)
+        q_vals = np.array([1.0], dtype=np.float32)
+        with pytest.raises(TypeError, match=expected):
+            sparse_index.knn_search(q_ptrs, q_idx, q_vals, 1, cyclic)
+        with pytest.raises(TypeError, match=expected):
+            sparse_index.knn_search_with_statistics(q_ptrs, q_idx, q_vals, 1, cyclic)
+
