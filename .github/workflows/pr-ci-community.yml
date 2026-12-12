@@ -29,6 +29,9 @@ permissions:
   contents: read
   pull-requests: read
 
+env:
+  CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
 jobs:
   changes:
     if: inputs.core
@@ -375,13 +378,59 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Test coverage configuration
+        id: coverage-config-tests
+        shell: bash
         run: |
-          python3 -m unittest tests/scripts/coverage_diagnostics_test.py
-          python3 -m unittest tests/scripts/simd_coverage_test.py
+          set -o pipefail
+          ut_dir="$RUNNER_TEMP/community-coverage-config-ut"
+          rm -rf "$ut_dir" && mkdir -p "$ut_dir"
+          ut_idx=0
+          run_ut() {
+            ut_idx=$((ut_idx + 1))
+            local log
+            log="$ut_dir/$(printf '%03d' "$ut_idx").log"
+            set +e
+            "$@" 2>"$log"
+            local rc=$?
+            set -e
+            cat "$log" >&2
+            printf '__VSAG_UNITTEST_EXIT__=%d\n' "$rc" >> "$log"
+            return "$rc"
+          }
+          run_ut python3 -m unittest tests/scripts/coverage_diagnostics_test.py
+          run_ut python3 -m unittest tests/scripts/simd_coverage_test.py
           bash -n scripts/coverage/run_simd_coverage.sh
           bash -n scripts/coverage/collect_cpp_coverage.sh
           bash -n scripts/coverage/check_cov.sh
           bash -n scripts/testing/test_parallel_bg.sh
+      - name: Record coverage configuration test counts
+        if: always()
+        shell: bash
+        env:
+          STEP_OUTCOME: ${{ steps.coverage-config-tests.outcome }}
+        run: |
+          status="passed"
+          if [ "$STEP_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-coverage-config \
+            --job "Community / Coverage Configuration" \
+            --route community \
+            --status "$status" \
+            --unittest-dir "$RUNNER_TEMP/community-coverage-config-ut" \
+            --expected-unittest-runs 2 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-coverage-config.json"
+      - name: Upload coverage configuration test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-coverage-config-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-coverage-config.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   build-asan-x86:
     name: ASan Build X86
@@ -406,16 +455,62 @@ jobs:
         run: |
           python3 scripts/linters/prepare_lint_base.py
       - name: Test CI helper scripts
+        id: helper-scripts
+        shell: bash
         run: |
-          python3 -m unittest discover -s scripts/linters -p 'test_*.py'
-          python3 -m unittest tests/scripts/configure_git_safe_directory_test.py
-          python3 -m unittest tests/scripts/test_build_benchmark_workflow.py
-          python3 -m unittest tests/scripts/test_collect_build_metrics.py
-          python3 -m unittest tests/scripts/test_dependency_workflows.py
-          python3 -m unittest tests/scripts/test_asan_artifact_workflow.py
-          python3 -m unittest tests/scripts/test_toolchain_compatibility.py
-          python3 -m unittest tests/scripts/test_python_license.py
-          python3 -m unittest tests/scripts/test_local_build_wheel.py tests/scripts/test_macos_wheel_audit.py tests/scripts/test_macos_openmp.py
+          set -o pipefail
+          ut_dir="$RUNNER_TEMP/community-build-helpers-ut"
+          rm -rf "$ut_dir" && mkdir -p "$ut_dir"
+          ut_idx=0
+          run_ut() {
+            ut_idx=$((ut_idx + 1))
+            local log
+            log="$ut_dir/$(printf '%03d' "$ut_idx").log"
+            set +e
+            "$@" 2>"$log"
+            local rc=$?
+            set -e
+            cat "$log" >&2
+            printf '__VSAG_UNITTEST_EXIT__=%d\n' "$rc" >> "$log"
+            return "$rc"
+          }
+          run_ut python3 -m unittest discover -s scripts/linters -p 'test_*.py'
+          run_ut python3 -m unittest tests/scripts/configure_git_safe_directory_test.py
+          run_ut python3 -m unittest tests/scripts/test_build_benchmark_workflow.py
+          run_ut python3 -m unittest tests/scripts/test_collect_build_metrics.py
+          run_ut python3 -m unittest tests/scripts/test_dependency_workflows.py
+          run_ut python3 -m unittest tests/scripts/test_asan_artifact_workflow.py
+          run_ut python3 -m unittest tests/scripts/test_toolchain_compatibility.py
+          run_ut python3 -m unittest tests/scripts/test_python_license.py
+          run_ut python3 -m unittest tests/scripts/test_local_build_wheel.py tests/scripts/test_macos_wheel_audit.py tests/scripts/test_macos_openmp.py
+      - name: Record CI helper test counts
+        if: always()
+        shell: bash
+        env:
+          STEP_OUTCOME: ${{ steps.helper-scripts.outcome }}
+        run: |
+          status="passed"
+          if [ "$STEP_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-build-helpers \
+            --job "Community / ASan Build X86" \
+            --route community \
+            --status "$status" \
+            --unittest-dir "$RUNNER_TEMP/community-build-helpers-ut" \
+            --expected-unittest-runs 9 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-build-helpers.json"
+      - name: Upload CI helper test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-build-helpers-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-build-helpers.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - name: Prepare Host
         run: |
           sudo env VSAG_INSTALL_INTEL_MKL=OFF bash ./scripts/deps/install_deps_ubuntu.sh
@@ -562,7 +657,10 @@ jobs:
           name: build-x86-${{ github.run_id }}
           path: ./build
       - name: Run Unittests
+        id: run-unittests
+        shell: bash
         run: |
+          set -o pipefail
           export LD_LIBRARY_PATH="$PWD/build/src:$PWD/build/tools/autotune"
           echo leak:libomp.so > omp.supp
           echo leak:libgomp.so >> omp.supp
@@ -570,10 +668,13 @@ jobs:
           chmod +x ./build/tests/unittests ./build/tools/eval/eval_dataset_test \
             ./build/tools/autotune/autotune_test
           ./scripts/testing/test_parallel_by_name.sh unittests '~[daily]~[nightly_matrix]'
-          ./build/tools/eval/eval_dataset_test -d yes
-          ./build/tools/autotune/autotune_test -d yes
+          ./build/tools/eval/eval_dataset_test -d yes 2>&1 | tee ./log/eval_dataset_test.log
+          ./build/tools/autotune/autotune_test -d yes 2>&1 | tee ./log/autotune_test.log
       - name: Test evaluation query preparation
+        id: query-split-tests
+        shell: bash
         run: |
+          set -o pipefail
           python3 -m venv "$RUNNER_TEMP/query-split-tests"
           "$RUNNER_TEMP/query-split-tests/bin/pip" install --disable-pip-version-check numpy h5py
           chmod +x ./build/tools/eval/eval_performance
@@ -581,7 +682,46 @@ jobs:
           export LSAN_OPTIONS="suppressions=$PWD/omp.supp"
           export OPENBLAS_NUM_THREADS=1
           VSAG_EVAL_BINARY="$PWD/build/tools/eval/eval_performance" \
-            "$RUNNER_TEMP/query-split-tests/bin/python" -m unittest tests/scripts/test_prepare_query_split.py -v
+            "$RUNNER_TEMP/query-split-tests/bin/python" -m unittest tests/scripts/test_prepare_query_split.py -v \
+            2>&1 | tee "$RUNNER_TEMP/query-split-ut.log"
+      - name: Record X86 unittest counts
+        if: always()
+        shell: bash
+        env:
+          UT_OUTCOME: ${{ steps.run-unittests.outcome }}
+          QS_OUTCOME: ${{ steps.query-split-tests.outcome }}
+        run: |
+          status="passed"
+          if [ "$UT_OUTCOME" != success ] || [ "$QS_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-unittests \
+            --job "Community / Test X86 Unittests" \
+            --route community \
+            --status "$status" \
+            --catch2-abort-log "./log/[hgraph].log" \
+            --catch2-abort-log "./log/[ivf].log" \
+            --catch2-abort-log "./log/[bruteforce].log" \
+            --catch2-abort-log "./log/[pyramid].log" \
+            --catch2-abort-log "./log/other.log" \
+            --expected-catch2-abort-runs 5 \
+            --catch2-log "./log/eval_dataset_test.log" \
+            --catch2-log "./log/autotune_test.log" \
+            --expected-catch2-runs 2 \
+            --unittest-log "$RUNNER_TEMP/query-split-ut.log" \
+            --expected-unittest-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-unittests.json"
+      - name: Upload X86 unittest counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-unittests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-unittests.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - name: Upload Log
         uses: actions/upload-artifact@v6
         with:
@@ -615,14 +755,51 @@ jobs:
           name: build-x86-${{ github.run_id }}
           path: ./build
       - name: Run Functests
+        id: run-functests
+        shell: bash
         run: |
+          set -o pipefail
           echo leak:libomp.so > omp.supp
           echo leak:libgomp.so >> omp.supp
           export LSAN_OPTIONS=suppressions=omp.supp
           chmod +x ./build/tests/functests
           ./scripts/testing/test_parallel_by_name.sh functests '~[daily]~[nightly_matrix]'
           chmod +x ./build/tests/eval_monitor_test
-          ./build/tests/eval_monitor_test -d yes
+          ./build/tests/eval_monitor_test -d yes 2>&1 | tee ./log/eval_monitor_test.log
+      - name: Record X86 funtest counts
+        if: always()
+        shell: bash
+        env:
+          FT_OUTCOME: ${{ steps.run-functests.outcome }}
+        run: |
+          status="passed"
+          if [ "$FT_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-functests \
+            --job "Community / Test X86 Functests" \
+            --route community \
+            --status "$status" \
+            --catch2-abort-log "./log/[hgraph].log" \
+            --catch2-abort-log "./log/[ivf].log" \
+            --catch2-abort-log "./log/[bruteforce].log" \
+            --catch2-abort-log "./log/[pyramid].log" \
+            --catch2-abort-log "./log/other.log" \
+            --expected-catch2-abort-runs 5 \
+            --catch2-log "./log/eval_monitor_test.log" \
+            --expected-catch2-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-functests.json"
+      - name: Upload X86 funtest counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-functests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-functests.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - name: Upload Log
         uses: actions/upload-artifact@v6
         with:
@@ -657,15 +834,70 @@ jobs:
         shell: bash
         run: |
           export LD_LIBRARY_PATH="$PWD/build/src:$PWD/build/tools/autotune"
-          cd ./build/examples/cpp
-          for example in ./*; do
+          passed=0
+          failed=0
+          total=0
+          failed_case=""
+          examples=()
+          for example in ./build/examples/cpp/*; do
             filename=$(basename "$example")
             if [[ $filename =~ ^[0-9]{3} ]]; then
-              chmod +x $example
-              echo "Run $example"
-              $example
+              examples+=("$example")
             fi
           done
+          total=${#examples[@]}
+          rc=0
+          for example in "${examples[@]}"; do
+            chmod +x "$example"
+            echo "Run $example"
+            if "$example"; then
+              ((passed += 1))
+            else
+              ((failed += 1))
+              failed_case=$(basename "$example")
+              rc=1
+              break
+            fi
+          done
+          if [ "$total" -gt 0 ] && [ $((passed + failed)) -eq "$total" ]; then
+            avail=true
+            note=""
+          else
+            avail=false
+            note="Stopped early on example failure or no examples discovered."
+          fi
+          status="passed"
+          if [ "$rc" -ne 0 ]; then status="failed"; fi
+          args=(
+            write-suite
+            --head-sha "$CI_HEAD_SHA"
+            --run-id "$GITHUB_RUN_ID"
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+            --suite community-examples
+            --job "Community / Test Example X86"
+            --route community
+            --status "$status"
+            --available "$avail"
+            --note "$note"
+            --output "$RUNNER_TEMP/pr-ci-counts-community-examples.json"
+          )
+          if [ "$avail" = true ]; then
+            args+=(--passed "$passed" --skipped 0 --failed "$failed" --total "$total")
+          fi
+          if [ -n "$failed_case" ]; then
+            args+=(--failed-case "$failed_case")
+          fi
+          python3 scripts/ci/pr_test_counts.py "${args[@]}"
+          exit "$rc"
+      - name: Upload example test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-examples-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-examples.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   compatibility:
     name: Check Compatibility
@@ -717,7 +949,23 @@ jobs:
       - name: Fix Permissions
         run: chmod +x ./build/tools/check_compatibility/check_compatibility
       - name: Run Check Compatibility
-        run: BUILD_DIR=./build bash ./scripts/check_compatibility.sh
+        run: |
+          BUILD_DIR=./build \
+            VSAG_COMPAT_COUNTS_JSON="$RUNNER_TEMP/pr-ci-counts-community-compatibility.json" \
+            VSAG_CI_HEAD_SHA="$CI_HEAD_SHA" \
+            VSAG_COMPAT_SUITE=community-compatibility \
+            VSAG_COMPAT_JOB="Community / Check Compatibility" \
+            VSAG_COMPAT_ROUTE=community \
+            bash ./scripts/check_compatibility.sh
+      - name: Upload compatibility test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-compatibility-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-compatibility.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   # One py3-none wheel has to work on every supported CPython and on both numpy majors. Main PRs
   # run one primary environment; version branches and manual runs keep the full matrix.
@@ -756,6 +1004,42 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
           overwrite: true
+      - name: Record Python test counts
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+          IS_OPENMP: ${{ matrix.openmp && 'true' || 'false' }}
+          PY_VER: ${{ matrix.python }}
+          NP_VER: ${{ matrix.numpy }}
+        run: |
+          status="passed"
+          if [ "$JOB_STATUS" != success ]; then status="failed"; fi
+          args=(
+            from-python-json
+            --head-sha "$CI_HEAD_SHA"
+            --run-id "$GITHUB_RUN_ID"
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+            --expected-source-sha "$GITHUB_SHA"
+            --suite "community-python-py${PY_VER}"
+            --job "Community / Test Python X86 (py${PY_VER}, numpy ${NP_VER})"
+            --status "$status"
+            --json python-test-report/results.json
+            --output "$RUNNER_TEMP/pr-ci-counts-community-python.json"
+          )
+          if [ "$IS_OPENMP" = true ]; then
+            args+=(--json python-ordinary-report/results.json)
+          fi
+          python3 scripts/ci/pr_test_counts.py "${args[@]}"
+      - name: Upload Python test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-python-py${{ matrix.python }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-python.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   validate:
     if: inputs.run-docs
@@ -780,7 +1064,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Test merge-base selection
-        run: python3 tests/scripts/pr_simd_merge_base_test.py
+        id: merge-base-test
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tests/scripts/pr_simd_merge_base_test.py 2>&1 | tee "$RUNNER_TEMP/simd-merge-base-ut.log"
       - uses: ./.github/actions/prepare-fetchcontent
         with:
           include-tests: 'true'
@@ -797,6 +1085,7 @@ jobs:
           tar -xzf /tmp/lcov.tar.gz --strip-components=1 -C /tmp/lcov
           make -C /tmp/lcov SHELL=/bin/bash install
       - name: Compare base and merge candidate
+        id: simd-compare
         env:
           HEAD_SHA: ${{ github.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -820,6 +1109,37 @@ jobs:
           else
             echo 'SIMD coverage unavailable: build, test, or collection did not finish. No passing result is claimed.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Record SIMD coverage test counts
+        if: always()
+        shell: bash
+        env:
+          MB_OUTCOME: ${{ steps.merge-base-test.outcome }}
+          CMP_OUTCOME: ${{ steps.simd-compare.outcome }}
+        run: |
+          status="passed"
+          if [ "$MB_OUTCOME" != success ] || [ "$CMP_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-simd \
+            --job "Community / SIMD Coverage" \
+            --route community \
+            --status "$status" \
+            --unittest-log "$RUNNER_TEMP/simd-merge-base-ut.log" \
+            --expected-unittest-runs 1 \
+            --catch2-log simd-coverage/head.log \
+            --expected-catch2-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-simd.json"
+      - name: Upload SIMD coverage test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-simd-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-simd.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -902,6 +1222,123 @@ jobs:
           check_result Docs "$RUN_DOCS" "$DOCS_RESULT"
           check_result SIMD "$RUN_SIMD" "$SIMD_RESULT"
           check_result Lite "$RUN_LITE" "$LITE_RESULT"
+
+  counts-manifest:
+    name: Community Counts Manifest
+    needs: [changes, format, coverage-config, build-asan-x86, test-asan-x86-unittests, test-asan-x86-functests, test-example-x86, compatibility, build-python-x86, test-python-x86, validate, simd-coverage, build-test-install, version-tsan-changes, version-tsan-build-tsan, version-tsan-test-tsan]
+    if: always()
+    runs-on: ubuntu-24.04
+    env:
+      CORE: ${{ inputs.core }}
+      TEAM_LINUX: ${{ inputs.team-linux }}
+      RUN_DOCS: ${{ inputs.run-docs }}
+      RUN_SIMD: ${{ inputs.run-simd }}
+      RUN_LITE: ${{ inputs.run-lite }}
+      CPP_CHANGED: ${{ needs.changes.outputs.cpp }}
+      COV_CHANGED: ${{ needs.changes.outputs.coverage }}
+      PYTHON_MAIN: ${{ ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main') }}
+      RUN_PYTHON: ${{ (((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && (github.base_ref || github.event.pull_request.base.ref) == 'main' && needs.changes.outputs.wheel == 'true') || (((github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || (github.base_ref || github.event.pull_request.base.ref) != 'main') && (needs.changes.outputs.python == 'true' || needs.changes.outputs.cmake == 'true'))) }}
+      RES_CHANGES: ${{ needs.changes.result }}
+      RES_FORMAT: ${{ needs.format.result }}
+      RES_COV: ${{ needs.coverage-config.result }}
+      RES_BUILD: ${{ needs.build-asan-x86.result }}
+      RES_UT: ${{ needs.test-asan-x86-unittests.result }}
+      RES_FT: ${{ needs.test-asan-x86-functests.result }}
+      RES_EX: ${{ needs.test-example-x86.result }}
+      RES_COMPAT: ${{ needs.compatibility.result }}
+      RES_PY_BUILD: ${{ needs.build-python-x86.result }}
+      RES_PY_TEST: ${{ needs.test-python-x86.result }}
+      RES_DOCS: ${{ needs.validate.result }}
+      RES_SIMD: ${{ needs.simd-coverage.result }}
+      RES_LITE: ${{ needs.build-test-install.result }}
+      RES_TSAN_CHANGES: ${{ needs.version-tsan-changes.result }}
+      TSAN_NON_MD: ${{ needs.version-tsan-changes.outputs.non_markdown }}
+      RES_TSAN_BUILD: ${{ needs.version-tsan-build-tsan.result }}
+      RES_TSAN: ${{ needs.version-tsan-test-tsan.result }}
+    steps:
+      - name: Record Community counts manifest
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          core = os.environ.get('CORE') == 'true'
+          team_linux = os.environ.get('TEAM_LINUX') == 'true'
+          cpp = os.environ.get('CPP_CHANGED') == 'true'
+          cov = os.environ.get('COV_CHANGED') == 'true'
+          run_python = core and os.environ.get('RUN_PYTHON') == 'true'
+          python_main = os.environ.get('PYTHON_MAIN') == 'true'
+          run_simd = os.environ.get('RUN_SIMD') == 'true'
+          run_lite = os.environ.get('RUN_LITE') == 'true'
+          expected = []
+          if core and cov:
+              expected.append('community-coverage-config')
+          if core and (not team_linux) and cpp:
+              expected.extend([
+                  'community-build-helpers',
+                  'community-unittests',
+                  'community-functests',
+                  'community-examples',
+                  'community-compatibility',
+              ])
+          if run_python:
+              py_versions = ('3.12',) if python_main else ('3.10', '3.11', '3.12', '3.13', '3.14')
+              for ver in py_versions:
+                  expected.append(f'community-python-py{ver}')
+          if run_simd:
+              expected.append('community-simd')
+          if run_lite:
+              for mode in ('default-off', 'rabitq-on', 'sanitizer', 'coverage'):
+                  expected.append(f'community-lite-{mode}')
+          if (
+              (os.environ.get('RES_TSAN_CHANGES') == 'success' and os.environ.get('TSAN_NON_MD') == 'true')
+              or os.environ.get('RES_TSAN') in ('success', 'failure', 'cancelled')
+              or os.environ.get('RES_TSAN_BUILD') in ('failure', 'cancelled')
+          ):
+              expected.append('community-version-tsan')
+          failed_jobs = []
+          for label, key in (
+              ('Community / Detect Changes', 'RES_CHANGES'),
+              ('Community / Format Check', 'RES_FORMAT'),
+              ('Community / Coverage Configuration', 'RES_COV'),
+              ('Community / ASan Build X86', 'RES_BUILD'),
+              ('Community / Test X86 Unittests', 'RES_UT'),
+              ('Community / Test X86 Functests', 'RES_FT'),
+              ('Community / Test Example X86', 'RES_EX'),
+              ('Community / Check Compatibility', 'RES_COMPAT'),
+              ('Community / Python Build X86', 'RES_PY_BUILD'),
+              ('Community / Test Python X86', 'RES_PY_TEST'),
+              ('Community / Docs', 'RES_DOCS'),
+              ('Community / SIMD Coverage', 'RES_SIMD'),
+              ('Community / Lite', 'RES_LITE'),
+              ('Community / Detect TSAN Changes', 'RES_TSAN_CHANGES'),
+              ('Community / Build with TSAN', 'RES_TSAN_BUILD'),
+              ('Community / Run TSAN Tests', 'RES_TSAN'),
+          ):
+              if os.environ.get(key) in ('failure', 'cancelled'):
+                  failed_jobs.append(label)
+          payload = {
+              'schema_version': 1,
+              'kind': 'manifest',
+              'head_sha': os.environ['CI_HEAD_SHA'],
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'scope': 'community',
+              'manifest_complete': ((not core) or (os.environ.get('RES_CHANGES') == 'success'))
+              and os.environ.get('RES_TSAN_CHANGES') not in ('failure', 'cancelled'),
+              'expected_suites': expected,
+              'failed_jobs': failed_jobs,
+          }
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'pr-ci-counts-manifest-community.json'
+          out.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+          PY
+      - name: Upload Community counts manifest
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-manifest-community-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-manifest-community.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
   version-tsan-changes:
     name: Detect Changes
     runs-on: ubuntu-latest
@@ -976,3 +1413,33 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/tsan-build-and-test-test-tsan
         id: execute
+        with:
+          log-file: ${{ runner.temp }}/community-version-tsan.log
+      - name: Record version TSAN test counts
+        if: always()
+        shell: bash
+        env:
+          TSAN_OUTCOME: ${{ steps.execute.outcome }}
+        run: |
+          status="passed"
+          if [ "$TSAN_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$CI_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite community-version-tsan \
+            --job "Community / Run TSAN Tests" \
+            --route community \
+            --status "$status" \
+            --catch2-log "$RUNNER_TEMP/community-version-tsan.log" \
+            --expected-catch2-runs 1 \
+            --output "$RUNNER_TEMP/pr-ci-counts-community-version-tsan.json"
+      - name: Upload version TSAN test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-community-version-tsan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-community-version-tsan.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
