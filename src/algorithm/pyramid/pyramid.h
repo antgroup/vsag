@@ -467,7 +467,10 @@ private:
 
     /// Grow internal storage to accommodate new_max_capacity vectors.
     void
-    resize(int64_t new_max_capacity);
+    resize(int64_t new_max_capacity, bool defer_codes = false);
+
+    void
+    resize_code_storage(int64_t new_max_capacity);
 
     /// Execute search across hierarchies and return results as a Dataset.
     DatasetPtr
@@ -685,6 +688,9 @@ private:
 
     [[nodiscard]] bool
     needs_scalar_build_codes() const;
+
+    [[nodiscard]] bool
+    defer_pipnn_codes() const;
 
     [[nodiscard]] FlattenInterfacePtr
     decodable_codes() const {

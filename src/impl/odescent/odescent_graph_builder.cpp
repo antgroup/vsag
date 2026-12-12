@@ -74,7 +74,11 @@ ODescent::Build(const Vector<InnerIdType>& ids_sequence, const GraphInterfacePtr
 void
 ODescent::BuildRouteGraph(const Vector<InnerIdType>& ids,
                           GraphInterfacePtr& graph,
-                          uint64_t build_thread_count) {
+                          uint64_t build_thread_count,
+                          const Vector<InnerIdType>* output_ids) {
+    if (output_ids != nullptr) {
+        CHECK_ARGUMENT(output_ids->size() == ids.size(), "route output ID count mismatch");
+    }
     if (ids.empty()) {
         return;
     }
@@ -85,7 +89,7 @@ ODescent::BuildRouteGraph(const Vector<InnerIdType>& ids,
         odescent_param_->block_size = static_cast<int64_t>(ids.size());
     }
     Build(ids);
-    SaveGraph(graph);
+    SaveGraph(graph, output_ids == nullptr ? nullptr : output_ids->data());
 }
 
 void
@@ -506,11 +510,12 @@ ODescent::parallelize_task(const std::function<void(int64_t, int64_t)>& task) {
 }
 
 void
-ODescent::SaveGraph(GraphInterfacePtr& graph_storage) {
+ODescent::SaveGraph(GraphInterfacePtr& graph_storage, const InnerIdType* output_ids) {
+    const auto* publish_ids = output_ids == nullptr ? valid_ids_ : output_ids;
     for (int i = 0; i < data_num_; ++i) {
         uint32_t id = i;
-        if (valid_ids_ != nullptr) {
-            id = valid_ids_[i];
+        if (publish_ids != nullptr) {
+            id = publish_ids[i];
         }
         Vector<uint32_t> edges(allocator_);
         uint64_t size = graph_[i].neighbors.size();
@@ -518,8 +523,8 @@ ODescent::SaveGraph(GraphInterfacePtr& graph_storage) {
             edges.resize(size);
             for (int j = 0; j < size; ++j) {
                 edges[j] = graph_[i].neighbors[j].id;
-                if (valid_ids_ != nullptr) {
-                    edges[j] = valid_ids_[graph_[i].neighbors[j].id];
+                if (publish_ids != nullptr) {
+                    edges[j] = publish_ids[graph_[i].neighbors[j].id];
                 }
             }
         }

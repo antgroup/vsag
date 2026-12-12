@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 #include "typing.h"
@@ -31,6 +32,20 @@ enum SQTrainMode {
 class ScalarQuantizationTrainer {
 public:
     explicit ScalarQuantizationTrainer(int32_t dim, int bits = 8);
+
+    static constexpr uint64_t MAX_DEFAULT_SAMPLE{100000};
+    static constexpr uint64_t ROW_TRAINING_WIDTH{32};
+
+    struct SampleSchedule {
+        uint64_t count;
+        uint64_t step;
+    };
+
+    // Both contiguous and row training, and ordered route capture, use this schedule.
+    static SampleSchedule
+    GetSampleSchedule(uint64_t count, uint64_t max_samples = MAX_DEFAULT_SAMPLE) {
+        return {std::min(count, max_samples), count <= max_samples ? 1 : 2147483647UL % count};
+    }
 
     void
     Train(const float* data,
@@ -112,8 +127,6 @@ private:
     float trunc_rate_{0.05F};
 
     uint64_t max_sample_count_{MAX_DEFAULT_SAMPLE};
-
-    static constexpr uint64_t MAX_DEFAULT_SAMPLE{100000};
 };
 
 }  // namespace vsag

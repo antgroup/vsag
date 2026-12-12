@@ -130,6 +130,16 @@ public:
         return pca_dim_ != original_dim_;
     }
 
+    // Finish direct FP32 training from an exactly ordered, unnormalized centroid sum.
+    bool
+    CanTrainFromCentroidSum() const {
+        return not this->is_trained_ and not UsesPcaForTraining() and
+               rom_->IsTrainingDataIndependent();
+    }
+
+    bool
+    TrainFromCentroidSum(const float* sum, uint64_t count);
+
     // Internal typed-input training. PCA retains the original dense conversion fallback.
     bool
     TrainHalf(const void* data, uint64_t count, DataTypes data_type);

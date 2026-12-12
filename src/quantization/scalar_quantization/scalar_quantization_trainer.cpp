@@ -80,9 +80,8 @@ ScalarQuantizationTrainer::TrainRows(
         return;
     }
     const uint64_t count = input.Count();
-    const uint64_t samples = std::min(count, max_sample_count_);
-    const uint64_t step = count <= max_sample_count_ ? 1 : 2147483647UL % count;
-    const uint64_t width = std::min<uint64_t>(32, dim_);
+    const auto [samples, step] = GetSampleSchedule(count, max_sample_count_);
+    const uint64_t width = std::min<uint64_t>(ROW_TRAINING_WIDTH, dim_);
     if (samples > static_cast<uint64_t>(PTRDIFF_MAX) / sizeof(float) / width ||
         (step != 0 && samples > UINT64_MAX / step)) {
         throw std::overflow_error("row training extent overflow");
@@ -258,12 +257,7 @@ ScalarQuantizationTrainer::sample_train_data(const float* data,
                                              uint64_t count,
                                              std::vector<float>& sample_datas,
                                              bool need_normalize) const {
-    uint64_t step = 2147483647UL % count;
-    auto sample_count = max_sample_count_;
-    if (count <= max_sample_count_) {
-        step = 1;
-        sample_count = count;
-    }
+    const auto [sample_count, step] = GetSampleSchedule(count, max_sample_count_);
 
     sample_datas.resize(sample_count * dim_);
     for (uint64_t j = 0; j < sample_count; ++j) {

@@ -1990,6 +1990,50 @@ TEST_CASE("RaBitQSplitDataCell hybrid IO (1bit in memory, supplement on disk)",
     }
 }
 
+TEST_CASE("RaBitQSplitDataCell exact ordered centroid sum training",
+          "[ut][RaBitQSplitDataCell][centroid_fusion]") {
+    constexpr uint64_t dim = 64;
+    constexpr uint64_t count = 257;
+    auto vectors = fixtures::generate_vectors(count, dim, 51);
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(JsonType::Parse(R"({
+        "codes_type":"rabitq_split",
+        "io_params":{"type":"memory_io"},
+        "quantization_params":{"type":"rabitq", "rabitq_version":"split",
+            "rabitq_bits_per_dim_query":32, "rabitq_bits_per_dim_base":8,
+            "rabitq_bits_per_dim_filter":3, "fast_encode_rabitq":true, "use_fht":true}
+    })"));
+    IndexCommonParam common;
+    common.allocator_ =
+        std::make_shared<SafeAllocator>(std::make_shared<fixtures::MemoryRecordAllocator>());
+    common.dim_ = dim;
+    common.data_type_ = DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = GENERATE(
+        MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_IP, MetricType::METRIC_TYPE_COSINE);
+    auto expected = FlattenInterface::MakeInstance(param, common);
+    auto actual = FlattenInterface::MakeInstance(param, common);
+    auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(actual);
+    REQUIRE(split != nullptr);
+    REQUIRE(split->CanTrainFromCentroidSum());
+    std::vector<float> sum(dim, 0.0F);
+    for (uint64_t row = 0; row < count; ++row) {
+        for (uint64_t d = 0; d < dim; ++d) {
+            sum[d] += vectors[row * dim + d];
+        }
+    }
+    // FHT uses a fixed seed; independently trained random orthogonal matrices do not.
+    expected->Train(vectors.data(), count);
+    split->TrainFromCentroidSum(sum.data(), count);
+    REQUIRE_FALSE(split->CanTrainFromCentroidSum());
+    std::vector<uint8_t> reference(expected->code_size_);
+    std::vector<uint8_t> observed(actual->code_size_);
+    for (uint64_t row = 0; row < count; ++row) {
+        REQUIRE(expected->Encode(vectors.data() + row * dim, reference.data()));
+        REQUIRE(actual->Encode(vectors.data() + row * dim, observed.data()));
+        REQUIRE(reference == observed);
+    }
+}
+
 TEST_CASE("RaBitQSplitDataCell optimized scalar-code build",
           "[ut][RaBitQSplitDataCell][optimized_build]") {
     auto recorded = std::make_shared<fixtures::MemoryRecordAllocator>();
@@ -2127,6 +2171,18 @@ TEST_CASE("RaBitQSplitDataCell optimized scalar-code build",
                             expected_codes.data() + id * flatten->code_size_,
                             flatten->code_size_) == 0);
         REQUIRE(std::abs(split_dists[id] - build_dists[id]) <= 1e-4F);
+    }
+
+    // Re-encode using the ordinary insertion path with the same trained quantizer.
+    // This must yield exactly the same packed bytes as optimized-build finalization.
+    for (InnerIdType id = 0; id < count; ++id) {
+        const auto source_id = id == 2 ? 1 : id;
+        flatten->InsertVector(vectors.data() + source_id * dim, id);
+        std::vector<uint8_t> merged_code(flatten->code_size_);
+        REQUIRE(flatten->GetCodesById(id, merged_code.data()));
+        REQUIRE(std::memcmp(merged_code.data(),
+                            expected_codes.data() + id * flatten->code_size_,
+                            flatten->code_size_) == 0);
     }
 
     const uint64_t memory_after_finalize = flatten->GetMemoryUsage();
