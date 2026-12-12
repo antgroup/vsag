@@ -1457,6 +1457,111 @@ TEST_CASE("vsag_c_api inspection, analysis and feature queries", "[vsag_c_api][u
     }
 }
 
+TEST_CASE("vsag_c_api static analysis without a query", "[vsag_c_api][ut]") {
+    // k == 0 with a NULL query asks for static analysis: SINDI then reports the base-dependent
+    // metrics that the analyze tool reads from an analyze.base_path file.
+    constexpr int64_t sindi_count = 32;
+    constexpr int64_t sindi_dim = 16;
+    constexpr const char* sindi_param = R"({
+        "dim": 16, "dtype": "sparse", "metric_type": "ip",
+        "index_param": {"use_reorder": false, "doc_prune_ratio": 0.0,
+                        "window_size": 10000, "term_id_limit": 16}
+    })";
+    auto index = make_index("sindi", sindi_param);
+
+    // Three sorted terms per row, so every row is a valid sparse vector for the index.
+    std::vector<int64_t> ids(sindi_count);
+    std::vector<int64_t> csr_pointers{0};
+    std::vector<uint32_t> csr_indices;
+    std::vector<float> csr_values;
+    std::vector<uint32_t> build_pointers{0};
+    for (int64_t row = 0; row < sindi_count; ++row) {
+        ids[row] = row;
+        std::vector<int64_t> terms{row % sindi_dim, (row + 5) % sindi_dim, (row + 10) % sindi_dim};
+        std::sort(terms.begin(), terms.end());
+        for (int64_t offset = 0; offset < 3; ++offset) {
+            csr_indices.push_back(static_cast<uint32_t>(terms[static_cast<uint64_t>(offset)]));
+            csr_values.push_back(1.0F + static_cast<float>(offset));
+        }
+        csr_pointers.push_back(static_cast<int64_t>(csr_indices.size()));
+        build_pointers.push_back(static_cast<uint32_t>(csr_indices.size()));
+    }
+
+    vsag_dataset_t* raw_base = nullptr;
+    REQUIRE_OK(vsag_dataset_create(&raw_base));
+    {
+        DatasetPtr base(raw_base);
+        REQUIRE_OK(vsag_dataset_set_num_elements(raw_base, sindi_count));
+        REQUIRE_OK(vsag_dataset_set_ids(raw_base, ids.data()));
+        REQUIRE_OK(vsag_dataset_set_sparse_vectors(
+            raw_base, build_pointers.data(), csr_indices.data(), csr_values.data()));
+        REQUIRE_OK(vsag_index_build(index.get(), base.get()));
+    }
+
+    // The base file uses the layout SINDI's analyze.base_path expects: a header of rows, cols and
+    // the number of non-zeros, followed by the int64 indptr, int32 indices and float values.
+    auto dir = fixtures::TempDir("vsag_c_api_static_analysis");
+    const auto base_path = dir.GenerateRandomFile(false);
+    {
+        std::ofstream out(base_path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.is_open());
+        const int64_t rows = sindi_count;
+        const int64_t cols = sindi_dim;
+        const int64_t nnz = static_cast<int64_t>(csr_indices.size());
+        const std::vector<int32_t> file_indices(csr_indices.begin(), csr_indices.end());
+        out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+        out.write(reinterpret_cast<const char*>(&cols), sizeof(cols));
+        out.write(reinterpret_cast<const char*>(&nnz), sizeof(nnz));
+        out.write(reinterpret_cast<const char*>(csr_pointers.data()),
+                  static_cast<std::streamsize>(csr_pointers.size() * sizeof(int64_t)));
+        out.write(reinterpret_cast<const char*>(file_indices.data()),
+                  static_cast<std::streamsize>(file_indices.size() * sizeof(int32_t)));
+        out.write(reinterpret_cast<const char*>(csr_values.data()),
+                  static_cast<std::streamsize>(csr_values.size() * sizeof(float)));
+        REQUIRE(out.good());
+    }
+    vsag::JsonType params;
+    params["analyze"]["base_path"].SetString(base_path);
+    const auto params_json = params.Dump();
+
+    SECTION("sindi reports the base-dependent metrics") {
+        char* raw_json = nullptr;
+        REQUIRE_OK(vsag_index_analyze_by_search(
+            index.get(), nullptr, 0, params_json.c_str(), nullptr, &raw_json));
+        auto stats = take_json(raw_json);
+        REQUIRE(stats["_analysis"]["index_type"].GetString() == "sindi");
+        REQUIRE(stats["_analysis"]["analysis_type"].GetString() == "stats");
+        REQUIRE(stats["total_count"].GetUint64() == static_cast<uint64_t>(sindi_count));
+        // These metrics need the original vectors, which only the base file provides here.
+        REQUIRE(stats["recall_base"].IsNumber());
+    }
+
+    SECTION("a base file that does not match the index is reported, not fatal") {
+        vsag::JsonType mismatched;
+        mismatched["analyze"]["base_path"].SetString(dir.GenerateRandomFile(false));
+        char* raw_json = nullptr;
+        auto* error = vsag_index_analyze_by_search(
+            index.get(), nullptr, 0, mismatched.Dump().c_str(), nullptr, &raw_json);
+        REQUIRE(error != nullptr);
+        REQUIRE(vsag_error_code(error) != VSAG_SUCCESS);
+        vsag_error_destroy(error);
+        REQUIRE(raw_json == nullptr);
+    }
+
+    SECTION("indexes that need a query reject the static path without crashing") {
+        TestData data;
+        auto hgraph = data.BuildIndex();
+        char* raw_json = nullptr;
+        auto* error = vsag_index_analyze_by_search(
+            hgraph.get(), nullptr, 0, params_json.c_str(), nullptr, &raw_json);
+        REQUIRE(error != nullptr);
+        REQUIRE(vsag_error_code(error) == VSAG_INVALID_ARGUMENT);
+        REQUIRE(std::string(vsag_error_message(error)).find("query") != std::string::npos);
+        vsag_error_destroy(error);
+        REQUIRE(raw_json == nullptr);
+    }
+}
+
 TEST_CASE("vsag_c_api inspection and analysis invalid arguments", "[vsag_c_api][ut]") {
     TestData data;
     auto index = data.BuildIndex();
@@ -1476,6 +1581,15 @@ TEST_CASE("vsag_c_api inspection and analysis invalid arguments", "[vsag_c_api][
     REQUIRE(code_of(vsag_index_analyze_by_search(
                 index.get(), query.get(), 0, search_parameters, nullptr, &raw_json)) ==
             VSAG_INVALID_ARGUMENT);
+    // A negative k is rejected, and the static path requires k == 0 together with a NULL query.
+    REQUIRE(code_of(vsag_index_analyze_by_search(
+                index.get(), query.get(), -1, search_parameters, nullptr, &raw_json)) ==
+            VSAG_INVALID_ARGUMENT);
+    REQUIRE(code_of(vsag_index_analyze_by_search(
+                index.get(), nullptr, -1, search_parameters, nullptr, &raw_json)) ==
+            VSAG_INVALID_ARGUMENT);
+    REQUIRE(code_of(vsag_index_analyze_by_search(
+                index.get(), nullptr, 0, nullptr, nullptr, &raw_json)) == VSAG_INVALID_ARGUMENT);
     REQUIRE(code_of(vsag_index_analyze_by_search(
                 index.get(), query.get(), 1, nullptr, nullptr, &raw_json)) ==
             VSAG_INVALID_ARGUMENT);

@@ -228,6 +228,112 @@ new_index.load("index.bin")
 `save` and `load` raise `RuntimeError` when the underlying serialization or deserialization fails,
 including when the file cannot be opened.
 
+## Diagnosis
+
+`pyvsag` exposes the diagnosis layer of the library: static analysis of a built index, query-driven
+analysis of its search quality, and inspection of a serialized index file. None of them rebuilds
+the index or changes its configuration.
+
+| API | Returns | Purpose |
+| --- | --- | --- |
+| `index.get_stats(base=None, parameters=None)` | `dict` | Static structure and health metrics of the index. `base` adds the base-dependent SINDI metrics; `base` and `parameters` apply to SINDI only, and other indexes raise `ValueError`. |
+| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | Searches `queries`, keeps `k` neighbors per query and reports recall and latency. |
+| `index.supports(feature)` | `bool` | Whether the index supports a named feature such as `"get_stats"`, `"analyze_index_by_search"`, `"knn_search"` or `"serialize_file"`. An unknown name raises `ValueError`. |
+| `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved index file; the name, dtype and dimension come from the file. |
+| `pyvsag.analyze.inspect_file(path)` | `dict` | Reads the file metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`, ...) without rebuilding the index. |
+
+Every statistics and analysis document carries an `_analysis` object:
+
+```json
+{
+  "_analysis": {
+    "schema_version": 1,
+    "index_type": "hgraph",
+    "analysis_type": "stats",
+    "status": "complete",
+    "consistency": "weak_snapshot",
+    "reference": "none"
+  }
+}
+```
+
+`analysis_type` is `"stats"` for `get_stats` and `"search"` for `analyze`. `status` is `complete`
+when every applicable metric was computed, `partial` when some are listed under
+`_analysis.skipped`, and `not_applicable` when the request is valid but nothing can be computed
+(for example, search analysis of an empty index).
+
+### Static analysis
+
+`get_stats()` reports what the index knows about itself without running a search. Some metrics
+need the original vectors, which the index only keeps in lossy form: `base` supplies them, as a
+path to a file in the `analyze.base_path` layout or as an in-memory array (a CSR triple for a
+sparse index) written to a temporary file for the duration of the call. Only SINDI consumes it —
+it then reports `recall_base` and the other base-dependent metrics, exactly like the
+`analyze_index` tool; passing `base` for another index raises `ValueError`. `parameters` carries
+the search parameters those metrics use.
+
+```python
+stats = index.get_stats(base=(index_pointers, indices, values))
+print(stats["recall_base"], stats["mean_doc_retained"])
+```
+
+### Query analysis
+
+`analyze` runs searches against the index and reports how close they are to the reference
+neighbors. `queries` is a two-dimensional matrix of dense queries, or an
+`(index_pointers, indices, values)` CSR triple for a sparse index; `k` is the number of neighbors
+kept per query and `parameters` takes the search parameters.
+
+Recall needs a reference, supplied with one of the keyword arguments below. Each accepts either an
+in-memory array, which is written to a temporary file for the duration of the call, or a path:
+
+- `groundtruth`: an `(num_queries, >= k)` integer matrix of ids (or an `(ids, distances)` pair), or
+  a path to a `.dev.gt` file. An ids-only matrix is stored with zero distances, so `recall_query`
+  is meaningful but `avg_distance_query` is not; pass the `(ids, distances)` pair when the
+  distances matter.
+- `base`: the original base data as a `float32` matrix (dense index) or CSR triple (sparse index),
+  or a path to such a file. The analyzer computes exact ground truth from it.
+- `save_groundtruth`: a path that receives the ground truth the analyzer generated.
+
+`_analysis.reference` states how the recall reference was obtained: `exact` for supplied ground
+truth or original base vectors, `approximate` when it is derived from quantized codes, and `none`
+when no recall was computed. Options an index cannot consume are reported under
+`_analysis.skipped`. See [Index Analysis](../resources/analyze_index.md) for the file layouts and
+the per-index metrics.
+
+```python
+report = index.analyze(
+    queries, 10, {"hgraph": {"ef_search": 100}}, base=base_vectors,
+)
+print(report["_analysis"]["reference"], report["recall_query"])
+```
+
+Filters are not supported yet; pass `filter=None`. Invalid arguments (for example `k < 1`, a wrong
+dtype or dimension, or an `analyze` key set both in `parameters` and as a keyword argument) raise
+`ValueError`, and failures reported by the library raise `RuntimeError`.
+
+Query analysis follows the rules of the index: indexes whose search path accepts one query vector
+at a time (for example `brute_force`) must be analyzed with a single query, and Pyramid analyzes
+queries only for the hierarchy paths attached to the query dataset, which `pyvsag` does not expose
+yet. In both cases the library reports the problem as a `ValueError`.
+
+### Reopening an index file
+
+`Index.from_file` loads a saved index without repeating its build parameters:
+
+```python
+info = pyvsag.analyze.inspect_file("index.bin")
+print(info["index_name"], info["dim"], info["metric_type"])
+
+loaded = pyvsag.Index.from_file("index.bin")
+assert loaded.get_num_elements() == index.get_num_elements()
+```
+
+`build_parameter` (a JSON `str`, `dict` or `Mapping`) overrides the parameters recorded in the
+file; it is only needed for files that do not record enough metadata to reopen themselves. For
+those files the index name, data type and dimension come from it, so include a `type` entry (or
+`index_param.type`) to keep index-specific defaults such as the `analyze` search parameters.
+
 ## Index Operations
 
 | Method | Result | Notes |
