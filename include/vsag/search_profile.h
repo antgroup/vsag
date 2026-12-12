@@ -28,6 +28,8 @@ namespace vsag {
  * @brief Minimal request-owned profiling for single-query IVF custom-distance KNN.
  * All stored durations are nanoseconds. Worker start/end are relative to scan start.
  * scan includes worker submission, execution and drain; total includes the public IVF call.
+ * For score-ordered filtering, scan additionally includes ordering and filtering, while
+ * worker timing and CPU fields describe the scoring phase only.
  * Worker CPU is measured on its own thread only, excluding callback-created threads.
  * Attribute and callback timings are wall durations and may include blocking.
  * Medoid routing callbacks are included in total wall time, but not in scan or worker

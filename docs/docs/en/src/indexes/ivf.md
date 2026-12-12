@@ -348,6 +348,8 @@ For latency-sensitive, high-recall workloads on dense embeddings, compare agains
 
 ### Optional worker diagnostics (C++)
 
+When single-query IVF KNN uses a custom distance callback, an enabled attribute index/filter, and an enabled non-null external filter together, a request without a configured timeout first scores attribute-matching candidates, then orders them globally by score and applies the external filter in a bounded parallel rank window. This reduces expensive filter calls at the cost of O(N) temporary candidate storage and O(N log N) sorting, where N counts attribute-matching scored entries before deduplication. The rank window bounds speculative filter calls, not candidate storage: if the filter rejects many candidates, the search may need to visit every rank to return an exact top-k. Requests with a configured timeout retain streaming execution to preserve partial-result behavior. Other search paths are unchanged.
+
 For single-query IVF KNN with an external `distance_batch_func_`, attach a
 `SearchProfile` to diagnose insufficient CPU utilization despite requested
 parallelism. Profiling is **disabled by default**; it does not change search

@@ -240,6 +240,13 @@ private:
                                 QueryContext& ctx,
                                 ReasoningContext* reasoning_ctx = nullptr) const;
 
+    DistHeapPtr
+    search_with_score_ordered_filter(const DatasetPtr& query,
+                                     const SearchRequest& request,
+                                     const InnerSearchParam& param,
+                                     QueryContext& ctx,
+                                     ReasoningContext* reasoning_ctx) const;
+
     /**
      * @brief Re-score the top candidates in @p input with high-precision
      *        codes and return the final result Dataset.
