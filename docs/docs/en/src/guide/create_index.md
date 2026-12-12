@@ -23,6 +23,53 @@ index-specific options.
 | `dtype` | `float32` / `fp16` / `bf16` / `int8` | Public API currently uses `float32` |
 | `metric_type` | `l2` / `ip` / `cosine` | Must match at query time |
 
+## Optional lazy construction
+
+Enable the top-level `lazy` feature on `hgraph` or `ivf` to start with an
+exhaustive BruteForce index and materialize the selected target synchronously
+when the collection grows. Target build parameters remain in `index_param`.
+For example:
+
+```json
+{
+    "dim": 128,
+    "dtype": "float32",
+    "metric_type": "l2",
+    "lazy": {"enabled": true, "transition_threshold": 1000},
+    "index_param": {"base_quantization_type": "fp32", "max_degree": 32}
+}
+```
+
+Pass this JSON to `Factory::CreateIndex("hgraph", params)`. The threshold is a
+positive integer (default `1000`). Omit `lazy`, or set `enabled` to `false`,
+to use the ordinary index. Other enabled targets and unknown lazy keys are rejected.
+
+- `Build` below the threshold stays flat; at or above it the target is built
+  directly. `Add` can trigger a one-way transition based on the live flat count.
+  If promotion fails, successfully inserted flat data remains present; a later
+  `Add` can retry. Promotion temporarily holds both indexes and replay data.
+- Search uses the target's search object (`hgraph` or `ivf`) in both phases;
+  use valid target search parameters even when the collection is small. Only
+  single-query search is supported, including ID filtering. Iterator/session,
+  batch search, `UpdateId` and streaming serialization are not supported.
+- HGraph supports dense `float32`, `fp16`, `bf16` inputs, with extra-info
+  filtering when configured. Attribute filtering, fused RaBitQ, incremental
+  PIPNN and MCI are excluded. Only independent in-memory I/O is supported.
+  Range search and raw-vector retrieval depend on the configuration; check
+  `CheckFeature` before use.
+- IVF is restricted to FP32 input and FP32 base quantization, ordinary IVF
+  K-means partitioning on CPU, one bucket per vector, no residual coding,
+  reorder, attributes, extra info or bucket graph. Both threshold and training
+  sample count must cover the bucket count. Remove and vector update are not
+  supported; `disable_bucket_scan` must not be enabled.
+- Lazy serialization uses a separate format with target, phase and configuration
+  checks. Restore using the same lazy target and configuration; native target
+  files are not interchangeable with lazy files.
+
+The legacy [`lazy_hgraph`](../indexes/lazy_hgraph.md) entry point keeps its
+existing nested parameters, identity and serialization format. Do not combine
+it with the top-level `lazy` option.
+
 ## Examples
 
 ### HGraph

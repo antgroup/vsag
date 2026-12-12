@@ -20,7 +20,9 @@
 #include <mutex>
 #include <string>
 
+#include "algorithm/lazy_index/generic.h"
 #include "common.h"
+#include "index/index_impl.h"
 
 namespace vsag {
 namespace {
@@ -59,6 +61,44 @@ create_registered_index(const std::string& index_name,
                         JsonType& parsed_params,
                         const IndexCommonParam& index_common_params) {
     auto normalized_name = normalize_index_name(index_name);
+    if (parsed_params.Contains("lazy")) {
+        const auto lazy = parsed_params["lazy"];
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+            lazy.IsObject() && lazy.Contains("enabled") && lazy["enabled"].IsBool(),
+            "lazy.enabled must be boolean");
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+            normalized_name != INDEX_LAZY_HGRAPH && !parsed_params.Contains(INDEX_LAZY_HGRAPH),
+            "conflicting lazy configurations");
+        uint64_t threshold = 1000;
+        for (const auto& [key, value] : lazy.GetInnerJson()->items()) {
+            CHECK_ARGUMENT(key == "enabled" || key == "transition_threshold",
+                           "unknown lazy configuration key");
+            if (key == "transition_threshold") {
+                CHECK_ARGUMENT(value.is_number_integer() &&
+                                   (value.is_number_unsigned() ? value.get<uint64_t>() > 0
+                                                               : value.get<int64_t>() > 0),
+                               "lazy transition_threshold must be a positive integer");
+                threshold = value.get<uint64_t>();
+            }
+        }
+        if (lazy["enabled"].GetBool()) {
+            CHECK_ARGUMENT(normalized_name == INDEX_HGRAPH || normalized_name == INDEX_IVF,
+                           "unsupported lazy target");
+            JsonType param;
+            param["target_name"].SetString(normalized_name);
+            param["transition_threshold"].SetUint64(threshold);
+            JsonType target = JsonType::Parse("{}");
+            if (parsed_params.Contains(INDEX_PARAM)) {
+                target = parsed_params[INDEX_PARAM];
+            }
+            param["target"].SetJson(target);
+            return std::make_shared<IndexImpl<GenericLazyIndex>>(
+                GenericLazyIndex::Make(
+                    GenericLazyIndex::CheckAndMappingExternalParam(param, index_common_params),
+                    index_common_params),
+                index_common_params);
+        }
+    }
     IndexCreator creator = nullptr;
     {
         std::lock_guard<std::mutex> lock(index_registry_mutex());

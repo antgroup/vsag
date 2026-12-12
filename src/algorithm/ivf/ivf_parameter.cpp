@@ -158,8 +158,11 @@ IVFParameter::CheckCompatibility(const ParamPtr& other) const {
 
 IVFSearchParameters
 IVFSearchParameters::FromJson(const std::string& json_string) {
-    JsonType params = JsonType::Parse(json_string);
+    return FromParsedJson(JsonType::Parse(json_string));
+}
 
+IVFSearchParameters
+IVFSearchParameters::FromParsedJson(const JsonType& params) {
     IVFSearchParameters obj;
 
     CHECK_ARGUMENT(params.Contains(INDEX_TYPE_IVF),
