@@ -15,6 +15,7 @@
 
 #pragma once
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "algorithm/ivf/ivf_partition_strategy.h"
@@ -71,6 +72,20 @@ public:
     QueryOneById(const ComputerInterfacePtr& computer,
                  const BucketIdType& bucket_id,
                  const InnerIdType& offset_id) = 0;
+
+    // Optional exact query-specific correction, scoped to this bucket and computer.
+    virtual std::optional<float>
+    PrepareQueryBias(const ComputerInterfacePtr&, BucketIdType) {
+        return std::nullopt;
+    }
+
+    virtual float
+    QueryOneWithBias(const ComputerInterfacePtr& computer,
+                     BucketIdType bucket_id,
+                     InnerIdType offset_id,
+                     std::optional<float> bias) {
+        return QueryOneById(computer, bucket_id, offset_id);
+    }
 
     [[nodiscard]] virtual bool
     SupportSplitCodeStorage() const {

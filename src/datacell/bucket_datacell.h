@@ -21,6 +21,7 @@
 #include <shared_mutex>
 #include <type_traits>
 
+#include "algorithm/ivf/residual_transform.h"
 #include "bucket_interface.h"
 #include "impl/inner_search_param.h"
 #include "io/container/io_array.h"
@@ -80,6 +81,27 @@ public:
                  const InnerIdType& offset_id) override {
         auto comp = std::static_pointer_cast<Computer<QuantTmpl>>(computer);
         return this->query_one_by_id(comp, bucket_id, offset_id);
+    }
+
+    std::optional<float>
+    PrepareQueryBias(const ComputerInterfacePtr& computer, BucketIdType bucket_id) override {
+        if (not use_residual_) {
+            return std::nullopt;
+        }
+        check_valid_bucket_id(bucket_id);
+        auto* comp = static_cast<Computer<QuantTmpl>*>(computer.get());
+        return ResidualBias::FromCentroidIP(
+            strategy_->ComputeResidualCentroidIP(bucket_id, comp->raw_query_.data(), allocator_),
+            metric_);
+    }
+
+    float
+    QueryOneWithBias(const ComputerInterfacePtr& computer,
+                     BucketIdType bucket_id,
+                     InnerIdType offset_id,
+                     std::optional<float> bias) override {
+        auto comp = std::static_pointer_cast<Computer<QuantTmpl>>(computer);
+        return this->query_one_by_id(comp, bucket_id, offset_id, bias);
     }
 
     float
@@ -158,7 +180,7 @@ public:
                     Normalize(out, out, c.source.Dim());
                 Vector<float> centroid(c.source.Dim(), c.bucket->allocator_);
                 c.bucket->strategy_->GetCentroid(c.labels[i], centroid);
-                for (int64_t d = 0; d < c.source.Dim(); ++d) out[d] -= centroid[d];
+                CentroidResidualTransform::Subtract(out, centroid.data(), out, c.source.Dim());
             },
             &context);
         if (!this->quantizer_->TrainRows(residual))
@@ -330,7 +352,8 @@ private:
     inline float
     query_one_by_id(const std::shared_ptr<Computer<QuantTmpl>>& computer,
                     const BucketIdType& bucket_id,
-                    const InnerIdType& offset_id);
+                    const InnerIdType& offset_id,
+                    std::optional<float> bias = std::nullopt);
 
     inline void
     query(float* result_dists,
@@ -416,7 +439,8 @@ float
 BucketDataCell<QuantTmpl, IOTmpl>::query_one_by_id(
     const std::shared_ptr<Computer<QuantTmpl>>& computer,
     const BucketIdType& bucket_id,
-    const InnerIdType& offset_id) {
+    const InnerIdType& offset_id,
+    std::optional<float> bias) {
     if (bucket_id >= this->bucket_count_ or bucket_id < 0) {
         throw VsagException(ErrorType::INTERNAL_ERROR, "visited invalid bucket id");
     }
@@ -449,12 +473,13 @@ BucketDataCell<QuantTmpl, IOTmpl>::query_one_by_id(
     }
 
     if (use_residual_) {
-        Vector<float> centroid(this->quantizer_->GetDim(), allocator_);
-        strategy_->GetCentroid(bucket_id, centroid);
-        auto ip_distance =
-            FP32ComputeIP(computer->raw_query_.data(), centroid.data(), this->quantizer_->GetDim());
+        const auto ip_distance = bias.has_value()
+                                     ? *bias
+                                     : ResidualBias::FromCentroidIP(
+                                           strategy_->ComputeResidualCentroidIP(
+                                               bucket_id, computer->raw_query_.data(), allocator_),
+                                           metric_);
         if (metric_ == MetricType::METRIC_TYPE_L2SQR) {
-            ip_distance *= 2;
             ret = ret - residual_bias_[bucket_id][offset_id];
         }
         ret -= ip_distance;
@@ -572,19 +597,16 @@ BucketDataCell<QuantTmpl, IOTmpl>::query(float* result_dists,
             ctx->stats->AddDistance(ctx->distance_phase, backend_, unique_offsets.size());
         }
         if (use_residual_) {
-            Vector<float> centroid(this->quantizer_->GetDim(), search_alloc);
-            strategy_->GetCentroid(bucket_id, centroid);
-            auto ip_distance = FP32ComputeIP(
-                computer->raw_query_.data(), centroid.data(), this->quantizer_->GetDim());
+            auto ip_distance = ResidualBias::FromCentroidIP(
+                strategy_->ComputeResidualCentroidIP(
+                    bucket_id, computer->raw_query_.data(), search_alloc),
+                metric_);
             if (metric_ == MetricType::METRIC_TYPE_L2SQR) {
-                ip_distance *= 2;
                 for (uint64_t i = 0; i < unique_offsets.size(); ++i) {
                     unique_dists[i] -= residual_bias_[bucket_id][unique_offsets[i]];
                 }
             }
-            for (uint64_t i = 0; i < unique_offsets.size(); ++i) {
-                unique_dists[i] -= ip_distance;
-            }
+            ResidualBias::SubtractQuery(unique_dists.data(), unique_offsets.size(), ip_distance);
         }
 
         uint64_t unique_index = 0;
@@ -639,20 +661,15 @@ BucketDataCell<QuantTmpl, IOTmpl>::scan_bucket_by_id(float* result_dists,
         offset += compute_count;
     }
 
-    auto ip_distance = 0.0F;
-    Vector<float> centroid(this->quantizer_->GetDim(), allocator_);
     if (use_residual_) {
-        strategy_->GetCentroid(bucket_id, centroid);
-        ip_distance =
-            FP32ComputeIP(computer->raw_query_.data(), centroid.data(), this->quantizer_->GetDim());
+        const auto ip_distance =
+            ResidualBias::FromCentroidIP(strategy_->ComputeResidualCentroidIP(
+                                             bucket_id, computer->raw_query_.data(), allocator_),
+                                         metric_);
         if (metric_ == MetricType::METRIC_TYPE_L2SQR) {
-            ip_distance *= 2;
             FP32Sub(result_dists, residual_bias_[bucket_id].data(), result_dists, offset);
         }
-        // TODO(inabao): optimize this loop with simd
-        for (InnerIdType i = 0; i < offset; ++i) {
-            result_dists[i] -= ip_distance;
-        }
+        ResidualBias::SubtractQuery(result_dists, offset, ip_distance);
     }
     for (InnerIdType i = 0; i < offset; ++i) {
         if (this->inner_ids_[bucket_id][i] == EMPTY_INNER_ID) {
@@ -699,9 +716,8 @@ BucketDataCell<QuantTmpl, IOTmpl>::Train(const void* data, uint64_t count) {
         auto buckets = strategy_->ClassifyDatas(data_ptr, count, 1, nullptr);
         for (int i = 0; i < count; ++i) {
             strategy_->GetCentroid(buckets[i], centroid);
-            for (int j = 0; j < dim; ++j) {
-                train_data_buffer[i * dim + j] = data_ptr[i * dim + j] - centroid[j];
-            }
+            CentroidResidualTransform::Subtract(
+                data_ptr + i * dim, centroid.data(), train_data_buffer.data() + i * dim, dim);
         }
         data = train_data_buffer.data();
     }
@@ -729,14 +745,14 @@ BucketDataCell<QuantTmpl, IOTmpl>::encode_vector(const void* vector,
         Normalize(vector_ptr, normalize_data.data(), quantizer_->GetDim());
         vector_ptr = normalize_data.data();
     }
-    FP32Sub(vector_ptr, centroid.data(), sub_data.data(), quantizer_->GetDim());
+    CentroidResidualTransform::SubtractSIMD(
+        vector_ptr, centroid.data(), sub_data.data(), quantizer_->GetDim());
     vector_ptr = sub_data.data();
     this->quantizer_->EncodeOne(vector_ptr, codes);
     if (metric_ == MetricType::METRIC_TYPE_L2SQR) {
         this->quantizer_->DecodeOne(codes, normalize_data.data());
-        res_score =
-            -2 * FP32ComputeIP(centroid.data(), normalize_data.data(), this->quantizer_->GetDim()) -
-            FP32ComputeIP(centroid.data(), centroid.data(), this->quantizer_->GetDim());
+        res_score = ResidualBias::DecodedVector(
+            centroid.data(), normalize_data.data(), this->quantizer_->GetDim());
     }
 }
 

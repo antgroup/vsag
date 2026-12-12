@@ -841,6 +841,12 @@ TEST_CASE("BucketDataCell batch query preserves residual correction", "[ut][Buck
         auto computer = bucket->FactoryComputer(queries.data());
         for (uint64_t i = 0; i < bucket_ids.size(); ++i) {
             expected[i] = bucket->QueryOneById(computer, bucket_ids[i], offset_ids[i]);
+            const auto bias = bucket->PrepareQueryBias(computer, bucket_ids[i]);
+            REQUIRE(bias.has_value());
+            REQUIRE(bucket->QueryOneWithBias(computer, bucket_ids[i], offset_ids[i], bias) ==
+                    expected[i]);
+            REQUIRE(bucket->QueryOneWithBias(
+                        computer, bucket_ids[i], offset_ids[i], std::nullopt) == expected[i]);
         }
         bucket->Query(actual.data(),
                       computer,

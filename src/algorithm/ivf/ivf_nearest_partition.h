@@ -18,6 +18,7 @@
 #include <optional>
 
 #include "algorithm/inner_index_interface.h"
+#include "centroid_model.h"
 #include "index_common_param.h"
 #include "ivf_partition_strategy.h"
 #include "ivf_partition_strategy_parameter.h"
@@ -39,6 +40,11 @@ public:
     void
     Train(const DatasetPtr dataset) override;
 
+    TrainingCapabilities
+    GetTrainingCapabilities() const override {
+        return {true, ivf_partition_strategy_param_->enable_gpu_build, bucket_count_};
+    }
+
     Vector<BucketIdType>
     ClassifyDatas(const void* datas,
                   int64_t count,
@@ -49,18 +55,24 @@ public:
     ClassifyDatasForSearch(const void* datas,
                            int64_t count,
                            const InnerSearchParam& param,
-                           QueryContext* ctx) override;
+                           QueryContext* ctx,
+                           Vector<RoutedBucket>* routed = nullptr) override;
 
-    const Vector<LabelType>&
-    GetMedoidLabels() const {
-        return medoid_labels_;
+    const Vector<LabelType>*
+    MedoidLabels() const override {
+        return medoid_labels_.empty() ? nullptr : &medoid_labels_;
     }
 
     bool
-    IsMedoidLabel(LabelType label) const;
+    IsMedoidLabel(LabelType label) const override;
 
     void
     GetCentroid(BucketIdType bucket_id, Vector<float>& centroid) override;
+
+    float
+    ComputeResidualCentroidIP(BucketIdType bucket_id,
+                              const float* query,
+                              Allocator* scratch_allocator) override;
 
     void
     Serialize(StreamWriter& writer) override;
@@ -111,8 +123,7 @@ private:
     //   - L2SQR: norms_[b] = |c_b|^2 / 2
     //   - IP/COSINE: norms_[b] = 1.0 (distance is defined as 1 - dot, and cosine centroids are
     //     normalized during training)
-    Vector<float> centroids_{allocator_};
-    Vector<float> norms_{allocator_};
+    DenseCentroidModel model_{allocator_};
     // Indexed by bucket ID; sorted copy supports label mutation checks.
     Vector<LabelType> medoid_labels_{allocator_};
     Vector<LabelType> sorted_medoid_labels_{allocator_};

@@ -17,9 +17,18 @@
 
 #include <cstring>
 
-#include "impl/blas/blas_function.h"
+#include "residual_transform.h"
 
 namespace vsag {
+
+float
+IVFPartitionStrategy::ComputeResidualCentroidIP(BucketIdType bucket_id,
+                                                const float* query,
+                                                Allocator* scratch_allocator) {
+    Vector<float> centroid(dim_, scratch_allocator);
+    GetCentroid(bucket_id, centroid);
+    return FP32ComputeIP(query, centroid.data(), dim_);
+}
 
 void
 IVFPartitionStrategy::GetResidual(
@@ -28,12 +37,8 @@ IVFPartitionStrategy::GetResidual(
     std::memcpy(residuals, x, sizeof(float) * n * dim_);
     for (uint64_t i = 0; i < n; ++i) {
         BucketIdType bucket_id = assign[i];
-        BlasFunction::Saxpy(static_cast<int32_t>(dim_),
-                            -1.0,
-                            centroids + bucket_id * dim_,
-                            1,
-                            residuals + i * dim_,
-                            1);
+        CentroidResidualTransform::SubtractBLAS(
+            residuals + i * dim_, centroids + bucket_id * dim_, static_cast<int32_t>(dim_));
     }
 }
 
