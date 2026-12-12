@@ -1,0 +1,233 @@
+{
+  "index": {
+    "index_name": "pyramid",
+    "dim": 64,
+    "data_type": "float32",
+    "metric_type": "l2",
+    "num_elements": 5000,
+    "vsag_version": "0.15.0"
+  },
+  "stats": {
+    "total_count": 5000,
+    "sample_metrics_available": true,
+    "index_node_structure": {
+      "total_nodes": 6,
+      "max_depth": 2,
+      "nodes_by_level": {
+        "0": 1,
+        "1": 2,
+        "2": 3
+      },
+      "status_distribution": {
+        "GRAPH": 3,
+        "NO_INDEX": 3
+      }
+    },
+    "leaf_node_size_distribution": {
+      "total_leaf_nodes": 3,
+      "min_size": 1500,
+      "max_size": 1800,
+      "avg_size": 1666.667,
+      "median_size": 1700.0,
+      "std_dev": 124.722,
+      "size_histogram": {
+        "0-10000": 3
+      },
+      "percentiles": {
+        "p25": 1500,
+        "p50": 1700,
+        "p75": 1800,
+        "p90": 1800,
+        "p95": 1800,
+        "p99": 1800
+      }
+    },
+    "subindex_quality": {
+      "total_subindexes": 3,
+      "graph_subindexes": 3,
+      "flat_subindexes": 0,
+      "total_vectors_in_graph": 5000,
+      "summary": {
+        "avg_subindex_size": 1666.667,
+        "vectors_in_graph_ratio": 1.0
+      },
+      "subindexes": {
+        "": {
+          "path": "",
+          "size": 1500,
+          "status": "GRAPH"
+        },
+        "/0": {
+          "path": "/0",
+          "size": 1700,
+          "status": "GRAPH"
+        },
+        "/1": {
+          "path": "/1",
+          "size": 1800,
+          "status": "GRAPH"
+        }
+      }
+    },
+    "hierarchy_count": 2,
+    "hierarchies": {
+      "text": {
+        "index_node_structure": {
+          "total_nodes": 4,
+          "max_depth": 2,
+          "nodes_by_level": {
+            "0": 1,
+            "1": 1,
+            "2": 2
+          },
+          "status_distribution": {
+            "GRAPH": 2,
+            "NO_INDEX": 2
+          }
+        },
+        "leaf_node_size_distribution": {
+          "total_leaf_nodes": 2,
+          "min_size": 1400,
+          "max_size": 1600,
+          "avg_size": 1500.0,
+          "median_size": 1500.0,
+          "std_dev": 100.0,
+          "size_histogram": {
+            "0-10000": 2
+          },
+          "percentiles": {
+            "p25": 1400,
+            "p50": 1500,
+            "p75": 1600,
+            "p90": 1600,
+            "p95": 1600,
+            "p99": 1600
+          }
+        },
+        "subindex_quality": {
+          "total_subindexes": 2,
+          "graph_subindexes": 2,
+          "flat_subindexes": 0,
+          "total_vectors_in_graph": 3000,
+          "summary": {
+            "avg_subindex_size": 1500.0,
+            "vectors_in_graph_ratio": 1.0
+          },
+          "subindexes": {
+            "": {
+              "path": "",
+              "size": 1400,
+              "status": "GRAPH"
+            },
+            "/0": {
+              "path": "/0",
+              "size": 1600,
+              "status": "GRAPH"
+            }
+          }
+        },
+        "recall_base": 0.86,
+        "graph_node_count": 3,
+        "total_graph_size": 3000,
+        "skipped_node_count": 0,
+        "low_recall_nodes": {
+          "": {
+            "size": 1200,
+            "recall": 0.74,
+            "duplicate_ratio": 0.0,
+            "entry_point_duplicate": false,
+            "entry_point_group_size": 0
+          },
+          "/0": {
+            "size": 300,
+            "recall": 0.61,
+            "duplicate_ratio": 0.12,
+            "entry_point_duplicate": true,
+            "entry_point_group_size": 4
+          }
+        },
+        "duplicate_ratio": 0.03
+      },
+      "image": {
+        "index_node_structure": {
+          "total_nodes": 2,
+          "max_depth": 1,
+          "nodes_by_level": {
+            "0": 1,
+            "1": 1
+          },
+          "status_distribution": {
+            "GRAPH": 1,
+            "NO_INDEX": 1
+          }
+        },
+        "leaf_node_size_distribution": {
+          "total_leaf_nodes": 1,
+          "min_size": 2000,
+          "max_size": 2000,
+          "avg_size": 2000.0,
+          "median_size": 2000.0,
+          "std_dev": 0.0,
+          "size_histogram": {
+            "0-10000": 1
+          },
+          "percentiles": {
+            "p25": 2000,
+            "p50": 2000,
+            "p75": 2000,
+            "p90": 2000,
+            "p95": 2000,
+            "p99": 2000
+          }
+        },
+        "subindex_quality": {
+          "total_subindexes": 1,
+          "graph_subindexes": 1,
+          "flat_subindexes": 0,
+          "total_vectors_in_graph": 2000,
+          "summary": {
+            "avg_subindex_size": 2000.0,
+            "vectors_in_graph_ratio": 1.0
+          },
+          "subindexes": {
+            "": {
+              "path": "",
+              "size": 2000,
+              "status": "GRAPH"
+            }
+          }
+        },
+        "recall_base": 0.55,
+        "graph_node_count": 3,
+        "total_graph_size": 2000,
+        "skipped_node_count": 12,
+        "duplicate_ratio": 0.25
+      }
+    },
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "pyramid",
+      "analysis_type": "stats",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "skipped": {}
+    }
+  },
+  "analysis": {
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "pyramid",
+      "analysis_type": "search",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "sample_count": 50,
+      "topk": 10,
+      "skipped": {}
+    },
+    "avg_distance_query": 1.42,
+    "recall_query": 0.72,
+    "time_cost_query": 0.85,
+    "quantization_error_query": 0.18,
+    "quantization_inversion_ratio_query": 0.07
+  }
+}

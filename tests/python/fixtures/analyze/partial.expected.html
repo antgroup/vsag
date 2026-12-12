@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VSAG index diagnosis report</title>
+<style>
+body { margin: 0; padding: 24px; background: #f6f7f9; color: #1f2328;
+       font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+       font-size: 14px; line-height: 1.5; }
+main { max-width: 960px; margin: 0 auto; background: #ffffff; padding: 24px 32px;
+       border: 1px solid #d0d7de; border-radius: 6px; }
+h1 { font-size: 22px; margin: 0 0 16px 0; }
+h2 { font-size: 17px; margin: 24px 0 8px 0; border-bottom: 1px solid #d0d7de;
+     padding-bottom: 4px; }
+table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+th, td { text-align: left; vertical-align: top; padding: 6px 8px;
+         border: 1px solid #d0d7de; }
+th { background: #f6f8fa; font-weight: 600; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+       font-size: 12px; }
+.finding { border-left: 4px solid #d0d7de; padding: 8px 12px; margin: 8px 0; }
+.finding p { margin: 4px 0; }
+.severity { font-weight: 700; margin-right: 8px; }
+.severity-critical { border-left-color: #cf222e; }
+.severity-warning { border-left-color: #bf8700; }
+.severity-info { border-left-color: #0969da; }
+.severity-critical .severity { color: #cf222e; }
+.severity-warning .severity { color: #bf8700; }
+.severity-info .severity { color: #0969da; }
+.muted { color: #57606a; }
+pre { background: #f6f8fa; border: 1px solid #d0d7de; padding: 12px;
+      overflow-x: auto; font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+<h1>VSAG index diagnosis report</h1>
+<section>
+<h2>Index and summary</h2>
+<table>
+<thead><tr><th>Field</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>index type</td><td>hgraph</td></tr>
+<tr><td>analysis type</td><td>search</td></tr>
+<tr><td>status</td><td>partial</td></tr>
+<tr><td>consistency</td><td>weak_snapshot</td></tr>
+<tr><td>reference</td><td>none (unknown) - groundtruth not provided</td></tr>
+<tr><td>report version</td><td>1</td></tr>
+<tr><td>index name</td><td>hgraph</td></tr>
+<tr><td>dim</td><td>128</td></tr>
+<tr><td>data type</td><td>float32</td></tr>
+<tr><td>metric type</td><td>l2</td></tr>
+<tr><td>num elements</td><td>1000</td></tr>
+<tr><td>vsag version</td><td>0.15.0</td></tr>
+<tr><td>sample count</td><td>100</td></tr>
+<tr><td>topk</td><td>10</td></tr>
+<tr><td>findings</td><td>0 critical, 0 warning, 2 info</td></tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2>Findings</h2>
+<div class="finding severity-info">
+<h3><span class="severity">INFO</span><code>skipped-analysis:groundtruth</code> Analysis step skipped: groundtruth</h3>
+<p><strong>Detail:</strong> not evaluated: groundtruth not provided</p>
+<p><strong>Recommendation:</strong> Re-run the analysis with the inputs required by groundtruth to evaluate it.</p>
+<p class="muted"><strong>Evidence:</strong> key=groundtruth, reason=groundtruth not provided</p>
+</div>
+<div class="finding severity-info">
+<h3><span class="severity">INFO</span><code>skipped-analysis:recall_query</code> Analysis step skipped: recall_query</h3>
+<p><strong>Detail:</strong> not evaluated: groundtruth not provided</p>
+<p><strong>Recommendation:</strong> Re-run the analysis with the inputs required by recall_query to evaluate it.</p>
+<p class="muted"><strong>Evidence:</strong> key=recall_query, reason=groundtruth not provided</p>
+</div>
+</section>
+<section>
+<h2>Metrics</h2>
+<table>
+<thead><tr><th>Metric</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>total_count</td><td>1000</td></tr>
+<tr><td>deleted_count</td><td>0</td></tr>
+<tr><td>connect_components</td><td>1</td></tr>
+<tr><td>maximal_component_size</td><td>1000</td></tr>
+<tr><td>average_degree</td><td>20</td></tr>
+<tr><td>duplicate_ratio</td><td>0</td></tr>
+<tr><td>recall_base</td><td>0.96</td></tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2>Not evaluated</h2>
+<table>
+<thead><tr><th>Item</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td>groundtruth</td><td>groundtruth not provided</td></tr>
+<tr><td>recall_query</td><td>groundtruth not provided</td></tr>
+</tbody>
+</table>
+</section>
+</main>
+</body>
+</html>
