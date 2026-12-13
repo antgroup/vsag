@@ -808,7 +808,7 @@ The policy lives in a dedicated file, `.github/ci-approval.json`, read from cano
 
 - Set `"enabled": true` with `"pilot_prs": [<pr_number>, ...]` to validate on specific PRs first, then `"pilot_prs": null` for all `main`-targeted PRs.
 - To roll back globally, set `"enabled": false` on canonical `main`.
-- Rotating `required_reviewers` account IDs requires updating both `.github/ci-approval.json` and the matching reviewer-ID filter in `.github/workflows/pr-ci-review-intake.yml`, enforced by `tests/scripts/ci_pr_approval.test.cjs`.
+- Rotating `required_reviewers` to a new account ID requires updating both `.github/ci-approval.json` and the matching reviewer-ID filter in `.github/workflows/pr-ci-review-intake.yml` (enforced by `tests/scripts/ci_pr_approval.test.cjs`, which verifies that `pr-ci-review-intake.yml` covers every ID listed in `.github/ci-approval.json` so a known bot can be temporarily removed from or restored to `.github/ci-approval.json` without editing workflows).
 - Any API error, missing file, or schema validation failure on an enforced `main` PR **fails closed**: no builds or tests start, `PR CI Gate` is not published, and the job reports recovery via **Re-run all jobs**.
 
 ### Workflow separation, concurrency, and Gate identity
