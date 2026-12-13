@@ -1305,7 +1305,15 @@ class Index:
         if array.strides != (array.itemsize * array.shape[1], array.itemsize):
             raise ValueError("queries must be contiguous in row-major order")
         dim = int(array.shape[1])
-        if self._dim is not None and dim != self._dim:
+        if self._dtype == "binary":
+            # dim counts bits: each query row holds ceil(dim / 8) packed bytes.
+            row = self._binary_bytes()
+            if dim != row:
+                raise ValueError(
+                    "queries second dimension (%d) must equal ceil(dim / 8) (%d)" % (dim, row)
+                )
+            dim = self._dim
+        elif self._dim is not None and dim != self._dim:
             raise ValueError(
                 "queries second dimension (%d) must equal dim (%d)" % (dim, self._dim)
             )

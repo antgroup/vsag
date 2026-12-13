@@ -242,7 +242,7 @@ print(stats["_analysis"]["status"], report["recall_query"])
 
 `analyze(...)` 关键规则：
 
-- **召回真值来源：** 传入 `base`（二维 `float32` 矩阵或文件路径）实时计算精确真值，或传入 `groundtruth`（`(num_queries, >= k)` 整数 ID 矩阵、`(ids, distances)` 二元组，或 `.dev.gt` 文件路径）。设置 `save_groundtruth` 可将生成的真值原子写入普通文件路径。
+- **召回真值来源：** 传入 `base`（二维 `float32` 矩阵或文件路径）实时计算精确真值，或传入 `groundtruth`（`(num_queries, >= k)` 整数 ID 矩阵、`(ids, distances)` 二元组，或 `.dev.gt` 文件路径）。设置 `save_groundtruth` 可将生成的真值原子写入普通文件路径。`binary` 索引接收按位打包的 `numpy.uint8` 查询，并用自身编码计算精确的 Hamming 参照，因此不使用 `base`；传入的底库路径会列在 `_analysis.skipped` 中。
 - **未召回归因（`missed_recall`）：** 传 `missed_recall=True` 启用默认上限（最多 `100` 条查询、`20` 条明细），或传入包含 `enable`、`max_queries`、`max_details` 的字典。切勿同时在 `parameters` 内重复设置 `analyze.missed_recall`。
 - **双语报告与 `_analysis` 元数据：** 向 `build_report(...)` 传 `lang="zh"` 或在命令行指定 `--lang zh`（或环境变量 `VSAG_REPORT_LANG=zh`）可生成中文报告。`get_stats()` 与 `analyze()` 返回的字典均包含 `_analysis` 字段，记录 `schema_version`、`analysis_type`（`"stats"` 或 `"search"`）、`status`（`"complete"`、`"partial"` 或 `"not_applicable"`）以及 `reference`（`"exact"`、`"approximate"` 或 `"none"`）。
 - **`Index.from_file` 内存保护：** 重新打开 `hgraph` 快照时，`build_parameter` 中指定的文件型存储（`buffer_io`、`mmap_io`、`async_io`、`uring_io`）会被自动转为内存加载，防止诊断操作修改生产索引的底层文件。
