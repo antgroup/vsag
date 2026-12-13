@@ -242,6 +242,12 @@ the index or changes its configuration.
 | `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved index file; the name, dtype and dimension come from the file. |
 | `pyvsag.analyze.inspect_file(path)` | `dict` | Reads the file metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`, ...) without rebuilding the index. |
 
+The same diagnosis pipeline is available from the command line. The wheel installs
+`pyvsag-analyze-index` (also `python -m pyvsag.analyze`), which loads a saved HGraph index file,
+optionally analyzes queries, and prints the report as JSON, text, Markdown or HTML — see
+[Command line (pip)](../resources/analyze_index.md#command-line-pip) and
+[Index Analysis](../resources/analyze_index.md).
+
 Every statistics and analysis document carries an `_analysis` object:
 
 ```json
@@ -290,10 +296,12 @@ in-memory array, which is written to a temporary file for the duration of the ca
 - `groundtruth`: an `(num_queries, >= k)` integer matrix of ids (or an `(ids, distances)` pair), or
   a path to a `.dev.gt` file. An ids-only matrix is stored with zero distances, so `recall_query`
   is meaningful but `avg_distance_query` is not; pass the `(ids, distances)` pair when the
-  distances matter.
+  distances matter. For HGraph, whose analyzer reads the file, its header and size
+  are checked like an array before the analysis starts: a missing or truncated file, a row count
+  other than the number of queries, or fewer than `k` columns raises `ValueError`.
 - `base`: the original base data as a `float32` matrix (dense index) or CSR triple (sparse index),
   or a path to such a file. The analyzer computes exact ground truth from it.
-- `save_groundtruth`: a path that receives the ground truth the analyzer generated.
+- `save_groundtruth`: a path that receives the ground truth the analyzer generated. The analyzer writes into a private (mode 0700) directory next to the path, and the path is replaced only by a complete ground truth file; otherwise an existing file is left unchanged and the report gives the reason under `_analysis.skipped.save_groundtruth_path`. An existing path that is not a regular file (a device node or FIFO, for example) raises `ValueError`. If the path is a symbolic link, the link itself is replaced and its target is never written. The directory of the path is opened when `analyze` starts, so renaming or replacing it with a link during the call cannot redirect the write.
 
 `_analysis.reference` states how the recall reference was obtained: `exact` for supplied ground
 truth or original base vectors, `approximate` when it is derived from quantized codes, and `none`
@@ -333,6 +341,9 @@ assert loaded.get_num_elements() == index.get_num_elements()
 file; it is only needed for files that do not record enough metadata to reopen themselves. For
 those files the index name, data type and dimension come from it, so include a `type` entry (or
 `index_param.type`) to keep index-specific defaults such as the `analyze` search parameters.
+File-backed storage named in it (`buffer_io`, `mmap_io`, `async_io` or `uring_io` with a file
+path) is ignored and the loaded copy is kept in memory, so reopening a snapshot never writes to
+the producer's backing files.
 
 ## Index Operations
 

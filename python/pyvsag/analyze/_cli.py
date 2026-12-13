@@ -1,0 +1,547 @@
+# Copyright 2024-present the vsag project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Implementation of the ``pyvsag-analyze-index`` command line tool.
+
+The tool loads a serialized HGraph index, collects the static analysis
+(:meth:`pyvsag.Index.get_stats`), optionally runs the query analysis
+(:meth:`pyvsag.Index.analyze`), assembles a diagnosis report through
+:func:`pyvsag.analyze.build_report` and renders it in one of
+:data:`pyvsag.analyze.FORMATS`.
+
+The rendered report is the only content written to stdout. The native library logs
+through ``DefaultLogger``, whose INFO/DEBUG records go to stdout, and the start-up
+banner is emitted as soon as ``pyvsag`` is imported, before any command line code can
+run. The descriptors are therefore swapped with :func:`os.dup2` right after the
+arguments are parsed (so ``--help`` still reaches the real stdout) and the swap is
+deliberately never undone: the C++ stream buffers are flushed when the interpreter
+exits, long after :func:`main` returns, so restoring stdout would let those buffered
+records land on it. All native output, including that late flush, ends up on stderr.
+"""
+
+import argparse
+import json
+import os
+import stat
+import sys
+
+import numpy as np
+
+from .. import Index, set_logger_off
+from .._index import _matching_identity, _parse_name, _SaveDestination
+from ._inspect import inspect_file
+from .readers import read_groundtruth, read_vectors
+from .render import FORMATS, render_report
+from .report import build_report
+
+QUERY_DATA_TYPES = ("auto", "dense", "npy", "fvecs", "bvecs", "ivecs")
+
+#: Index types the tool analyzes; any other index is rejected before it is loaded.
+_SUPPORTED_INDEXES = ("hgraph",)
+
+#: Errors the command reports as ``pyvsag-analyze-index: <message>`` instead of a traceback.
+REPORTED_ERRORS = (
+    OSError,
+    ValueError,
+    RuntimeError,
+    TypeError,
+    NotImplementedError,
+    ImportError,
+)
+
+_DESCRIPTION = (
+    "Analyze a serialized HGraph index and print a diagnosis report: static structure and "
+    "health, plus recall and latency when a query dataset is given. Indexes of other types "
+    "are not supported."
+)
+
+
+def _build_parser():
+    """Return the argument parser of the tool."""
+    parser = argparse.ArgumentParser(prog="pyvsag-analyze-index", description=_DESCRIPTION)
+    parser.add_argument(
+        "--index_path",
+        "--index-path",
+        "-i",
+        dest="index_path",
+        required=True,
+        help="path of the serialized HGraph index file",
+    )
+    parser.add_argument(
+        "--build_parameter",
+        "--build-parameter",
+        "-bp",
+        dest="build_parameter",
+        help=(
+            "build parameter JSON for reopening the index; only needed for files whose "
+            "footer does not record enough metadata"
+        ),
+    )
+    parser.add_argument(
+        "--query_path",
+        "--query-path",
+        "-qp",
+        dest="query_path",
+        help="query dataset path; without it only the static analysis runs",
+    )
+    parser.add_argument(
+        "--query_data_type",
+        "--query-data-type",
+        dest="query_data_type",
+        choices=QUERY_DATA_TYPES,
+        default="auto",
+        help=(
+            "query dataset layout: 'auto' detects it, 'dense' is the VSAG "
+            "(uint32 rows, uint32 dim, values...) layout; bvecs/ivecs "
+            "integers are converted to the index dtype when every value fits exactly"
+        ),
+    )
+    parser.add_argument(
+        "--base_path",
+        "--base-path",
+        dest="base_path",
+        help=(
+            "base dataset: exact ground truth for the search analysis; requires --query_path, "
+            "and is ignored by the static analysis when no query is given"
+        ),
+    )
+    parser.add_argument(
+        "--groundtruth_path",
+        "--groundtruth-path",
+        dest="groundtruth_path",
+        help="existing ground truth file (uint32 rows, uint32 k, int32 ids, float32 distances)",
+    )
+    parser.add_argument(
+        "--save_groundtruth_path",
+        "--save-groundtruth-path",
+        dest="save_groundtruth_path",
+        help="write the ground truth the analyzer generated to this path",
+    )
+    parser.add_argument(
+        "--search_parameter",
+        "--search-parameter",
+        "-sp",
+        dest="search_parameter",
+        help="search parameter JSON, for example '{\"hgraph\": {\"ef_search\": 128}}'",
+    )
+    parser.add_argument(
+        "--topk",
+        "--top-k",
+        "-k",
+        dest="topk",
+        type=int,
+        default=100,
+        help="neighbors kept per query (default: 100)",
+    )
+    parser.add_argument(
+        "--max_queries",
+        "--max-queries",
+        dest="max_queries",
+        type=int,
+        default=None,
+        help="analyze only the first N queries",
+    )
+    parser.add_argument(
+        "--format",
+        dest="format",
+        choices=FORMATS,
+        default="json",
+        help="report format (default: json)",
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        dest="output",
+        help="write the report to this file instead of stdout",
+    )
+    parser.add_argument(
+        "--quiet",
+        "-q",
+        dest="quiet",
+        action="store_true",
+        help="turn the native VSAG logger off",
+    )
+    return parser
+
+
+def _json_object(parser, option, value):
+    """Parse ``value`` as a JSON object, or fail with a message naming ``option``."""
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value)
+    except ValueError as error:
+        parser.error("%s must be a JSON object: %s" % (option, error))
+    if not isinstance(parsed, dict):
+        parser.error(
+            "%s must be a JSON object, got %s" % (option, type(parsed).__name__)
+        )
+    return parsed
+
+
+#: Analysis paths that the search parameter JSON must not carry, with the option to use instead.
+#: The CLI validates the files behind these options (for example the ground truth header), which
+#: a path nested in ``--search_parameter`` would bypass.
+_ANALYZE_PATH_OPTIONS = (
+    ("base_path", "--base_path"),
+    ("groundtruth_path", "--groundtruth_path"),
+    ("save_groundtruth_path", "--save_groundtruth_path"),
+)
+
+
+_INPUT_OPTIONS = (
+    ("index_path", "--index_path"),
+    ("query_path", "--query_path"),
+    ("base_path", "--base_path"),
+    ("groundtruth_path", "--groundtruth_path"),
+)
+_OUTPUT_OPTIONS = (("output", "--output"), ("save_groundtruth_path", "--save_groundtruth_path"))
+
+
+def _same_file(first, second):
+    """Return whether two paths name the same file, through symbolic or hard links."""
+    if os.path.realpath(first) == os.path.realpath(second):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _check_output_aliases(parser, args):
+    """Reject an output path that is another output or one of the input files."""
+    outputs = [(option, getattr(args, key)) for key, option in _OUTPUT_OPTIONS]
+    outputs = [(option, path) for option, path in outputs if path is not None]
+    inputs = [(option, getattr(args, key)) for key, option in _INPUT_OPTIONS]
+    inputs = [(option, path) for option, path in inputs if path is not None]
+    for position, (option, path) in enumerate(outputs):
+        for other_option, other in outputs[position + 1 :] + inputs:
+            if _same_file(path, other):
+                parser.error("%s and %s must not name the same file" % (option, other_option))
+
+
+def _record_input_identities(args):
+    """Remember the files the inputs name now, so later checks still see them if renamed."""
+    args.protected_inputs = []
+    for key, option in _INPUT_OPTIONS:
+        path = getattr(args, key)
+        if path is None:
+            continue
+        try:
+            info = os.stat(path)
+        except OSError:
+            info = None
+        args.protected_inputs.append((option, path, info))
+        if isinstance(args.save_groundtruth_path, _SaveDestination):
+            args.save_groundtruth_path.protect(option, path)
+
+
+def _validate(parser, args):
+    """Validate the parsed arguments and return the parsed JSON options."""
+    args.build_parameter = _json_object(parser, "--build_parameter", args.build_parameter)
+    args.search_parameter = _json_object(parser, "--search_parameter", args.search_parameter)
+    if args.topk < 1:
+        parser.error("--topk must be a positive integer, got %d" % (args.topk,))
+    if args.max_queries is not None and args.max_queries < 1:
+        parser.error("--max_queries must be a positive integer, got %d" % (args.max_queries,))
+    if args.query_path is None:
+        for option in ("--groundtruth_path", "--save_groundtruth_path", "--max_queries"):
+            if getattr(args, option.replace("--", "").replace("-", "_")) is not None:
+                parser.error("%s requires --query_path" % (option,))
+        if args.search_parameter is not None:
+            parser.error("--search_parameter requires --query_path")
+    if args.groundtruth_path is not None and args.save_groundtruth_path is not None:
+        parser.error(
+            "--save_groundtruth_path saves a generated ground truth and cannot be combined "
+            "with --groundtruth_path"
+        )
+    if args.save_groundtruth_path is not None:
+        # Pin the directory once, so the alias check, the analysis and the publication use the
+        # same directory even if it is renamed or replaced by a link while the index loads.
+        try:
+            args.save_groundtruth_path = _SaveDestination(args.save_groundtruth_path)
+        except (OSError, ValueError) as error:
+            parser.error("--save_groundtruth_path: %s" % (error,))
+    _check_output_aliases(parser, args)
+    _record_input_identities(args)
+    nested = (args.search_parameter or {}).get("analyze")
+    if isinstance(nested, dict):
+        for key, option in _ANALYZE_PATH_OPTIONS:
+            if key in nested:
+                parser.error(
+                    "--search_parameter must not set analyze.%s; use %s instead" % (key, option)
+                )
+    return args
+
+
+def _redirect_native_stdout():
+    """Point the process stdout at stderr and return the original stdout descriptor.
+
+    The library logs INFO records to stdout and prints its start-up banner when it is
+    loaded. ``pyvsag`` opens it lazily on first use, so calling this before any native
+    call also routes the banner, even with unbuffered stdio (``python -u``).
+    Keeping descriptor 1 on stderr for the rest of the process
+    (including the C++ buffer flush at interpreter exit) keeps the report the only
+    stdout content; :func:`_write_all` writes it to the descriptor returned here.
+    """
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+    saved = os.dup(1)
+    os.dup2(2, 1)
+    return saved
+
+
+def _write_all(descriptor, payload):
+    """Write every byte of ``payload`` to ``descriptor``, tolerating partial writes."""
+    view = memoryview(payload)
+    while view:
+        written = os.write(descriptor, view)
+        view = view[written:]
+
+
+def _write_report(args, payload):
+    """Write the report to ``--output`` unless the opened file is an input or the ground truth.
+
+    The paths were compared before the analysis, but a link can change since then, an input
+    can be renamed onto the output name, and a case-insensitive filesystem can map distinct
+    names to one file. The output is therefore opened without truncation and compared by
+    identity, against both the files the inputs named during validation and the files they
+    name now, before anything is written.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(args.output, flags, 0o666)
+    try:
+        opened = os.fstat(descriptor)
+        protected = getattr(args, "protected_inputs", None)
+        if protected is None:
+            protected = [(option, getattr(args, key), None) for key, option in _INPUT_OPTIONS]
+        protected = [entry for entry in protected if entry[1] is not None]
+        if args.save_groundtruth_path is not None:
+            published = getattr(args.save_groundtruth_path, "published", None)
+            protected.append(("--save_groundtruth_path", args.save_groundtruth_path, published))
+        option = _matching_identity(opened, protected)
+        if option is not None:
+            raise ValueError(
+                "--output %s names the same file as %s; the report was not written"
+                % (args.output, option)
+            )
+        if stat.S_ISREG(opened.st_mode):
+            os.ftruncate(descriptor, 0)
+        _write_all(descriptor, payload)
+    finally:
+        os.close(descriptor)
+
+
+def _bfloat16_bits(values):
+    """Return the raw bfloat16 bit patterns of the float32 ``values``.
+
+    The conversion rounds to nearest, ties to even, on the 16 dropped bits (the same rule as
+    :c:func:`float` to ``bfloat16_t``). NaNs keep their exponent and get the quiet bit set, so a
+    float32 NaN whose mantissa lives entirely in the dropped bits does not turn into infinity.
+    Finite values above the largest bfloat16 (about ``3.3895e38``), up to ``FLT_MAX``, round to
+    infinity, as the library's own float to bfloat16 conversion does.
+    """
+    bits = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+    nan = (bits & 0x7F800000) == 0x7F800000
+    nan &= (bits & 0x007FFFFF) != 0
+    rounded = np.where(nan, (bits >> 16) | 0x0040, rounded)
+    return np.ascontiguousarray(rounded, dtype=np.uint16)
+
+
+def _native_dense_queries(index, queries):
+    """Return ``queries`` in the raw layout :meth:`pyvsag.Index.analyze` requires.
+
+    :func:`read_vectors` always decodes float16 and bfloat16 datasets to float32, but
+    ``analyze`` takes half precision vectors as ``numpy.float16`` and bfloat16 vectors as the
+    raw bit patterns in a ``numpy.uint16`` matrix.
+    """
+    dtype = getattr(index, "_dtype", None)
+    if dtype == "float16":
+        return queries if queries.dtype == np.dtype(np.float16) else queries.astype(np.float16)
+    if dtype == "bfloat16":
+        return queries if queries.dtype == np.dtype(np.uint16) else _bfloat16_bits(queries)
+    return queries
+
+
+def _query_argument(index, args):
+    """Return ``(queries, truncated)`` for the query dataset of the run."""
+    kind = None if args.query_data_type == "auto" else args.query_data_type
+    queries = read_vectors(
+        args.query_path,
+        kind=kind,
+        dtype=getattr(index, "_dtype", None),
+        dim=getattr(index, "_dim", None),
+    )
+    total = int(queries.shape[0])
+    queries = np.ascontiguousarray(queries)
+    limit = args.max_queries
+    truncated = limit is not None and limit < total
+    if truncated:
+        queries = np.ascontiguousarray(queries[:limit])
+    return _native_dense_queries(index, queries), truncated
+
+
+def _index_info(index, path):
+    """Return the index information block of the report."""
+    info = {}
+    try:
+        info = inspect_file(path)
+    except (OSError, ValueError, RuntimeError):
+        info = {}
+    if not isinstance(info, dict):  # pragma: no cover - inspect_file returns a dict
+        info = {}
+
+    def pick(key, fallback):
+        value = info.get(key)
+        if value is None or (key == "index_name" and not value):
+            return fallback
+        return value
+
+    return {
+        "index_name": pick("index_name", getattr(index, "_name", "") or ""),
+        "path": path,
+        "dim": pick("dim", getattr(index, "_dim", None)),
+        "data_type": pick("data_type", getattr(index, "_dtype", None)),
+        "metric_type": info.get("metric_type"),
+        "vsag_version": info.get("vsag_version"),
+    }
+
+
+def _groundtruth_argument(path, truncated, limit):
+    """Return the ground truth to pass to ``analyze``: a path, or sliced ``(ids, distances)``."""
+    if path is None or not truncated:
+        return path
+    ids, distances = read_groundtruth(path)
+    return (
+        np.ascontiguousarray(ids[:limit]),
+        np.ascontiguousarray(distances[:limit]),
+    )
+
+
+def _analyze(index, args):
+    """Return the analysis dict of the run, or None for a static-only report."""
+    if args.query_path is None:
+        return None
+    queries, truncated = _query_argument(index, args)
+    limit = args.max_queries
+    groundtruth = _groundtruth_argument(args.groundtruth_path, truncated, limit)
+    return index.analyze(
+        queries,
+        args.topk,
+        args.search_parameter,
+        groundtruth=groundtruth,
+        base=args.base_path,
+        save_groundtruth=args.save_groundtruth_path,
+    )
+
+
+_BASE_PATH_WARNING = (
+    "pyvsag-analyze-index: warning: --base_path is only used for the search analysis (with "
+    "--query_path); ignoring it for the static analysis of this %s index\n"
+)
+
+
+def _static_stats(index, args):
+    """Return the static analysis of ``index``, warning when ``--base_path`` cannot apply.
+
+    ``--base_path`` only feeds the search analysis. Static-only runs get a note on stderr
+    instead of a silently different report.
+    """
+    if args.base_path is None:
+        return index.get_stats()
+    sys.stderr.write(_BASE_PATH_WARNING % (getattr(index, "_name", "") or "unknown",))
+    return index.get_stats()
+
+
+def _unsaved_groundtruth_reason(analysis, args):
+    """Return why ``--save_groundtruth_path`` was not written, or None when it was."""
+    if args.save_groundtruth_path is None or analysis is None:
+        return None
+    skipped = (analysis.get("_analysis") or {}).get("skipped") or {}
+    return skipped.get("save_groundtruth_path")
+
+
+def _check_supported_index(args):
+    """Reject index types other than HGraph before the index is loaded."""
+    name = ""
+    if args.build_parameter is not None:
+        name = _parse_name(json.dumps(args.build_parameter))
+    if not name:
+        # Like the native loader, an override without a type keeps the footer's index name.
+        name = inspect_file(args.index_path).get("index_name") or ""
+    if name.lower() not in _SUPPORTED_INDEXES:
+        raise ValueError(
+            "only HGraph indexes are supported; the type of %s is %s"
+            % (args.index_path, name if name else "unknown")
+        )
+
+
+def _run(args, stdout_descriptor):
+    """Load the index, analyze it and write the report; return the exit status."""
+    if args.quiet:
+        set_logger_off()
+    _check_supported_index(args)
+    index = Index.from_file(args.index_path, args.build_parameter)
+    stats = _static_stats(index, args)
+    analysis = _analyze(index, args)
+    unsaved = _unsaved_groundtruth_reason(analysis, args)
+    report = build_report(stats=stats, analysis=analysis, index=_index_info(index, args.index_path))
+    text = render_report(report, args.format)
+    payload = (text.rstrip("\n") + "\n").encode("utf-8")
+    if args.output is not None:
+        _write_report(args, payload)
+    else:
+        _write_all(stdout_descriptor, payload)
+    if unsaved is not None:
+        sys.stderr.write(
+            "pyvsag-analyze-index: ground truth was not saved to %s: %s\n"
+            % (args.save_groundtruth_path, unsaved)
+        )
+        return 1
+    return 0
+
+
+def main(argv=None):
+    """Run the command line tool and return its exit status.
+
+    ``argv`` defaults to ``sys.argv[1:]``. Unexpected failures while loading the index,
+    reading a dataset or running the analysis are reported as
+    ``pyvsag-analyze-index: <message>`` on stderr and return ``1``; argument errors exit
+    with status ``2`` through :mod:`argparse`.
+
+    This function is meant to run as a process entry point: it permanently redirects the
+    process stdout descriptor to stderr (see :func:`_redirect_native_stdout`) so that
+    native VSAG log output stays off stdout, and writes the report to the original
+    descriptor. Code that embeds the diagnosis report in a larger program should call
+    :func:`pyvsag.analyze.build_report` and :func:`pyvsag.analyze.render_report` instead,
+    because after :func:`main` returns the process stdout still points at stderr.
+    """
+    parser = _build_parser()
+    try:
+        # ``--help`` and parse failures exit through argparse before the swap, so the help
+        # text still reaches the real stdout; everything after it is routed as documented.
+        args = parser.parse_args(argv)
+        stdout_descriptor = _redirect_native_stdout()
+        args = _validate(parser, args)
+        try:
+            return _run(args, stdout_descriptor)
+        finally:
+            if isinstance(args.save_groundtruth_path, _SaveDestination):
+                args.save_groundtruth_path.close()
+    except REPORTED_ERRORS as error:
+        sys.stderr.write("pyvsag-analyze-index: %s\n" % (error,))
+        return 1

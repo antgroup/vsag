@@ -7,6 +7,88 @@ performance **without** rebuilding the index. This capability is exposed in two 
 - the C++ API `Index::AnalyzeIndexBySearch` (declared in `include/vsag/index.h`);
 - the command-line diagnostic tool `analyze_index`, located under `tools/analyze_index/`.
 
+## Command line (pip)
+
+The `pyvsag` wheel installs the `pyvsag-analyze-index` command. It loads a serialized index file,
+collects the static analysis (`Index.get_stats()`), optionally analyzes a query dataset
+(`Index.analyze()`), applies the diagnosis rules of `pyvsag.analyze`, and renders a
+self-contained report. It is the quickest way to turn an index file into a reviewable diagnosis,
+and it can also be started as `python -m pyvsag.analyze`.
+
+The command supports **HGraph indexes only**. An index of any other type is rejected before it is
+loaded: the command prints `pyvsag-analyze-index: only HGraph indexes are supported; ...` on
+stderr and exits with status `1`. The index is always loaded into memory, so an HGraph index that
+stores raw vectors in file-backed storage (`store_raw_vector` with a `raw_vector_io_type` such as
+`buffer_io` or `mmap_io`) next to FP32 base or reorder codes cannot be analyzed: in memory those raw
+vectors share the FP32 codes, which does not match the file, so loading fails with an error instead.
+
+```bash
+pip install pyvsag
+
+# Static analysis: structure and health of a built index, JSON on stdout.
+pyvsag-analyze-index -i index.bin > report.json
+
+# Query analysis: recall, distance quality and latency.
+pyvsag-analyze-index -i index.bin \
+    --query_path queries.fvecs \
+    --search_parameter '{"hgraph": {"ef_search": 128}}' \
+    --topk 50 --format text
+
+# Reuse or generate ground truth and keep the report in a file.
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --topk 10 --save_groundtruth_path gt.bin > /dev/null
+```
+
+### Options
+
+Every underscore spelling also accepts the dash spelling (`--index_path` and `--index-path` are
+the same option).
+
+| Option | Alias | Description |
+| --- | --- | --- |
+| `--index_path` | `--index-path`, `-i` | **Required.** Path of the serialized HGraph index file. |
+| `--build_parameter` | `--build-parameter`, `-bp` | Build parameter JSON. Only needed for files whose footer does not record enough metadata to reopen them. File-backed storage it names is ignored; the index is loaded in memory. |
+| `--query_path` | `--query-path`, `-qp` | Query dataset path. Without it only the static analysis runs. |
+| `--query_data_type` | `--query-data-type` | `auto` (default), `dense`, `npy`, `fvecs`, `bvecs` or `ivecs`. `auto` detects the layout and `dense` is the VSAG `(uint32 rows, uint32 dim, values...)` layout. `bvecs`/`ivecs` integers are converted to the index dtype when every value fits exactly (magnitude up to 2^24 for `float32`, 2^11 for `float16`, 2^8 for `bfloat16`, and [-128, 127] for `int8`). |
+| `--base_path` | `--base-path` | Base dataset of the query analysis: the exact reference vectors used to compute ground truth. It requires `--query_path`; without it the option is ignored with a warning on stderr. |
+| `--groundtruth_path` | `--groundtruth-path` | Existing ground truth file (`uint32 rows, uint32 k, int32 ids, float32 distances`). For HGraph it is checked before the analysis, with or without `--max_queries`: a missing or truncated file, too few rows, or fewer than `--topk` columns exits with status `1`. |
+| `--save_groundtruth_path` | `--save-groundtruth-path` | Writes the ground truth the analyzer generated to this path. The file is replaced only by a complete ground truth; if the analyzer does not write one, an existing file is left unchanged, the report still goes to stdout, and the command exits with status `1`. An existing destination must be a regular file; a symbolic link is replaced itself, never written through. Its directory is opened during argument validation, so renaming or replacing that directory with a link while the index loads cannot redirect the write; the ground truth is then not saved and the command exits with status `1`. Cannot be combined with `--groundtruth_path`. |
+| `--search_parameter` | `--search-parameter`, `-sp` | Search parameter JSON, for example `{"hgraph": {"ef_search": 128}}`; requires `--query_path`. Omitted means the binding's default for the index type. Its `analyze` object must not set `base_path`, `groundtruth_path` or `save_groundtruth_path`; use the dedicated options, which validate those files. |
+| `--topk` | `--top-k`, `-k` | Neighbors kept per query (default `100`, the same as the C++ tool). |
+| `--max_queries` | `--max-queries` | Analyzes only the first N queries. |
+| `--format` | | `text`, `json`, `markdown` or `html` (default `json`). |
+| `--output` | `-o` | Writes the rendered report to this file instead of stdout. It must not name the same file (including through a symbolic or hard link) as `--save_groundtruth_path` or any input file; the same holds for `--save_groundtruth_path`. The check is repeated on the opened file just before the report is written, so a link changed during the analysis, an input renamed onto the output name while the analysis runs (the file is compared with the inputs recorded at validation as well as the current ones), or two names of one file on a case-insensitive filesystem exit with status `1` instead of overwriting an input or the saved ground truth. The saved ground truth is likewise not published over an input renamed onto its name. |
+| `--quiet` | `-q` | Turns the native VSAG logger off. |
+
+`--groundtruth_path`, `--save_groundtruth_path`, `--search_parameter` and `--max_queries`
+require `--query_path`. `--base_path` also requires it: without `--query_path` the option is
+ignored with a warning on stderr, because it only feeds the search analysis.
+
+Dense query datasets are decoded as float32 and converted to the index's native representation,
+so `-qp` works for `float16` and `bfloat16` indexes as well.
+
+### Output
+
+The report formats are `text`, `json`, `markdown` and `html`; `json` is the default and is what
+tooling should consume. The JSON report contains the `index` information block, the normalized
+`analysis_meta` summary, the `reference` block, the rule `findings`, the raw `stats` and — for
+query analysis — the raw `analysis` block with fields such as `recall_query` and
+`time_cost_query`.
+
+The rendered report is the **only** content written to stdout. Native VSAG log output, including
+the start-up banner, goes to stderr, so `pyvsag-analyze-index -i index.bin | jq .` is safe;
+`--output` writes the report to a file and leaves stdout empty. Failures while loading, reading or
+analyzing print `pyvsag-analyze-index: <message>` on stderr and exit with status 1, without a
+traceback; invalid arguments exit with status 2.
+
+### Truncating queries
+
+`--max_queries N` analyzes the first `N` queries only. A `--groundtruth_path` file is sliced to
+the same `N` rows automatically, so recall stays meaningful when the query dataset is larger than
+the sample you want to evaluate.
+
 ## The `AnalyzeIndexBySearch` API
 
 ```cpp

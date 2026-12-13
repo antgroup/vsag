@@ -1035,13 +1035,17 @@ IndexInspector::LoadFile(const std::string& path,
 
         tl::expected<IndexPtr, Error> created{nullptr};
         if (use_factory) {
+            // The build parameter may name file-backed storage, such as a live producer's
+            // backing files, which Deserialize would overwrite; the loaded copy stays in memory.
+            const auto build_params =
+                ReopenBuildParameterInMemory(info.index_name, info.build_params);
             if (resource != nullptr) {
                 // An engine bound to the caller's resource keeps its thread pool as well as its
                 // allocator, the same resource the stored-parameter path uses.
                 Engine engine(resource);
-                created = engine.CreateIndex(info.index_name, info.build_params);
+                created = engine.CreateIndex(info.index_name, build_params);
             } else {
-                created = Factory::CreateIndex(info.index_name, info.build_params);
+                created = Factory::CreateIndex(info.index_name, build_params);
             }
         } else {
             created =

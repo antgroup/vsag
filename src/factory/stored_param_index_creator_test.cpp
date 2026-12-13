@@ -572,3 +572,79 @@ TEST_CASE("CreateIndexFromStoredParameters rejects unusable footer metadata",
         REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
     }
 }
+
+TEST_CASE("ReopenBuildParameterInMemory keeps file-backed storage in memory",
+          "[ut][factory][stored_param]") {
+    const auto rewritten = nlohmann::json::parse(vsag::ReopenBuildParameterInMemory(
+        "simq",
+        R"({"type":"simq","dtype":"float32","metric_type":"l2","dim":16,)"
+        R"("index_param":{"base_io_type":"async_io","base_file_path":"/tmp/codes",)"
+        R"("precise_io_type":"memory_io"}})"));
+    const auto& index_param = rewritten["index_param"];
+    // An erased type would fall back to SIMQ's file-backed default.
+    REQUIRE(index_param["base_io_type"] == vsag::IO_TYPE_VALUE_BLOCK_MEMORY_IO);
+    REQUIRE_FALSE(index_param.contains("base_file_path"));
+    REQUIRE(index_param["precise_io_type"] == vsag::IO_TYPE_VALUE_MEMORY_IO);
+
+    // SIMQ's omitted base IO type defaults to file-backed storage, so it is made explicit.
+    for (const auto* index_param_text : {R"({"base_file_path":"/tmp/codes"})", "{}"}) {
+        const auto implicit = nlohmann::json::parse(vsag::ReopenBuildParameterInMemory(
+            "simq",
+            std::string(R"({"dtype":"float32","metric_type":"ip","dim":16,"index_param":)") +
+                index_param_text + "}"));
+        REQUIRE(implicit["index_param"]["base_io_type"] == vsag::IO_TYPE_VALUE_BLOCK_MEMORY_IO);
+        REQUIRE_FALSE(implicit["index_param"].contains("base_file_path"));
+    }
+    // The name is matched case-insensitively and a missing index_param gets the default too.
+    for (const auto* name : {"SIMQ", "Simq"}) {
+        const auto upper = nlohmann::json::parse(vsag::ReopenBuildParameterInMemory(
+            name,
+            R"({"dtype":"float32","metric_type":"ip","dim":16,)"
+            R"("index_param":{"base_file_path":"/tmp/codes"}})"));
+        REQUIRE(upper["index_param"]["base_io_type"] == vsag::IO_TYPE_VALUE_BLOCK_MEMORY_IO);
+        REQUIRE_FALSE(upper["index_param"].contains("base_file_path"));
+    }
+    const auto missing = nlohmann::json::parse(vsag::ReopenBuildParameterInMemory(
+        "simq", R"({"dtype":"float32","metric_type":"ip","dim":16})"));
+    REQUIRE(missing["index_param"]["base_io_type"] == vsag::IO_TYPE_VALUE_BLOCK_MEMORY_IO);
+    // Every file-backed term storage, uring_io included, is restored in memory.
+    const auto term = nlohmann::json::parse(vsag::ReopenBuildParameterInMemory(
+        "sindi_v2", R"({"index_param":{"term_io":{"type":"uring_io","file_path":"/tmp/t"}}})"));
+    REQUIRE(term["index_param"]["term_io"] ==
+            nlohmann::json{{"type", vsag::IO_TYPE_VALUE_MEMORY_IO}});
+    // Other indexes keep their own in-memory default.
+    const auto hgraph = nlohmann::json::parse(vsag::ReopenBuildParameterInMemory(
+        "hgraph", R"({"dim":16,"index_param":{"base_quantization_type":"sq8"}})"));
+    REQUIRE_FALSE(hgraph["index_param"].contains("base_io_type"));
+}
+
+TEST_CASE("ReopenBuildParameterInMemory rejects raw vectors that would alias fp32 codes",
+          "[ut][factory][stored_param]") {
+    const auto reopen = [](const std::string& codes) {
+        return vsag::ReopenBuildParameterInMemory(
+            "hgraph",
+            R"({"dtype":"float32","metric_type":"l2","dim":16,"index_param":{)" + codes +
+                R"("store_raw_vector":true,"raw_vector_io_type":"buffer_io",)"
+                R"("raw_vector_file_path":"/tmp/raw"}})");
+    };
+    // In memory, HGraph aliases raw vectors to FP32 base or precise codes instead of loading the
+    // separate raw vector block the file holds.
+    REQUIRE_THROWS_AS(reopen(R"("base_quantization_type":"fp32",)"), vsag::VsagException);
+    REQUIRE_THROWS_AS(reopen(""), vsag::VsagException);
+    REQUIRE_THROWS_AS(reopen(R"("base_quantization_type":"sq8","use_reorder":true,)"),
+                      vsag::VsagException);
+    // Without FP32 codes the raw vectors stay a separate block, so memory storage is safe.
+    // Only the exact fp32 type aliases; a name that merely contains it does not.
+    for (const auto* codes : {R"("base_quantization_type":"sq8",)",
+                              R"("base_quantization_type":"sq8_fp32",)",
+                              R"("base_quantization_type":"sq8","use_reorder":true,)"
+                              R"("precise_quantization_type":"fp16",)"}) {
+        const auto reopened = nlohmann::json::parse(reopen(codes));
+        REQUIRE(reopened["index_param"]["raw_vector_io_type"] == "block_memory_io");
+        REQUIRE_FALSE(reopened["index_param"].contains("raw_vector_file_path"));
+    }
+    const auto unused = nlohmann::json::parse(vsag::ReopenBuildParameterInMemory(
+        "hgraph",
+        R"({"dim":16,"index_param":{"store_raw_vector":false,"raw_vector_io_type":"buffer_io"}})"));
+    REQUIRE(unused["index_param"]["raw_vector_io_type"] == "block_memory_io");
+}

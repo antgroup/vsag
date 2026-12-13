@@ -15,10 +15,14 @@
 #include "stored_param_index_creator.h"
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
+#include <algorithm>
+#include <cctype>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 
 #include "algorithm/bruteforce/bruteforce.h"
 #include "algorithm/bruteforce/bruteforce_parameter.h"
@@ -34,6 +38,7 @@
 #include "algorithm/sindi_v2/sindi_v2_parameter.h"
 #include "common.h"
 #include "data_type.h"
+#include "impl/logger/logger.h"
 #include "index/index_impl.h"
 #include "index_common_param.h"
 #include "inner_string_params.h"
@@ -152,14 +157,117 @@ is_in_memory_io_type(const nlohmann::json& io_params) {
 }
 
 bool
+is_file_backed_io_type_name(const std::string& type) {
+    return type == IO_TYPE_VALUE_MMAP_IO or type == IO_TYPE_VALUE_BUFFER_IO or
+           type == IO_TYPE_VALUE_ASYNC_IO or type == IO_TYPE_VALUE_URING_IO;
+}
+
+bool
 is_file_backed_io_type(const nlohmann::json& io_params) {
     if (not io_params.is_object() or not io_params.contains(TYPE_KEY) or
         not io_params[TYPE_KEY].is_string()) {
         return false;
     }
-    const auto& type = io_params[TYPE_KEY].get_ref<const std::string&>();
-    return type == IO_TYPE_VALUE_MMAP_IO or type == IO_TYPE_VALUE_BUFFER_IO or
-           type == IO_TYPE_VALUE_ASYNC_IO;
+    return is_file_backed_io_type_name(io_params[TYPE_KEY].get_ref<const std::string&>());
+}
+
+bool
+json_flag(const nlohmann::json& json, const char* key) {
+    const auto it = json.find(key);
+    return it != json.end() and it->is_boolean() and it->get<bool>();
+}
+
+std::string
+json_string(const nlohmann::json& json, const char* key, const char* fallback) {
+    const auto it = json.find(key);
+    return it != json.end() and it->is_string() ? it->get<std::string>() : fallback;
+}
+
+// The quantization types of the HGraph base codes and, when they exist, the precise codes.
+struct CodesTypes {
+    std::string base;
+    std::string precise;  // empty without precise codes
+};
+
+std::string
+inner_quantization_type(const nlohmann::json& json, const char* codes_key) {
+    const auto codes = json.find(codes_key);
+    if (codes == json.end() or not codes->is_object()) {
+        return QUANTIZATION_TYPE_VALUE_FP32;
+    }
+    const auto quantization = codes->find(QUANTIZATION_PARAMS_KEY);
+    if (quantization == codes->end() or not quantization->is_object()) {
+        return QUANTIZATION_TYPE_VALUE_FP32;
+    }
+    return json_string(*quantization, TYPE_KEY, QUANTIZATION_TYPE_VALUE_FP32);
+}
+
+bool
+uses_precise_codes(const nlohmann::json& json) {
+    return json_flag(json, USE_REORDER_KEY) and
+           json_string(json, REORDER_SOURCE_KEY, "") != HGRAPH_REORDER_SOURCE_BASE;
+}
+
+CodesTypes
+external_codes(const nlohmann::json& json) {
+    return {json_string(json, HGRAPH_BASE_QUANTIZATION_TYPE, QUANTIZATION_TYPE_VALUE_FP32),
+            uses_precise_codes(json)
+                ? json_string(json, HGRAPH_PRECISE_QUANTIZATION_TYPE, QUANTIZATION_TYPE_VALUE_FP32)
+                : std::string()};
+}
+
+CodesTypes
+inner_codes(const nlohmann::json& json) {
+    return {inner_quantization_type(json, BASE_CODES_KEY),
+            uses_precise_codes(json) ? inner_quantization_type(json, PRECISE_CODES_KEY)
+                                     : std::string()};
+}
+
+// Only file-backed types are moved into memory on this path; others keep their layout.
+std::string
+external_raw_vector_io_type(const nlohmann::json& json) {
+    auto type = json_string(json, RAW_VECTOR_IO_TYPE, "");
+    return is_file_backed_io_type_name(type) ? type : std::string();
+}
+
+std::string
+inner_raw_vector_io_type(const nlohmann::json& json) {
+    const auto raw_vector = json.find(RAW_VECTOR_KEY);
+    if (raw_vector == json.end() or not raw_vector->is_object()) {
+        return "";
+    }
+    const auto io_params = raw_vector->find(IO_PARAMS_KEY);
+    if (io_params == raw_vector->end() or not io_params->is_object()) {
+        return "";
+    }
+    return json_string(*io_params, TYPE_KEY, "");
+}
+
+// HGraph::check_and_init_raw_vector serializes raw vectors as a separate block when their
+// storage is not in memory, but aliases them to FP32 base or precise codes when it is. Moving
+// such raw vectors into memory would make the loader skip the raw vector block and misread the
+// rest of the file, so those parameters are rejected instead.
+void
+check_raw_vector_layout(const nlohmann::json& json,
+                        const std::string& raw_vector_io_type,
+                        const CodesTypes& codes) {
+    if (not json_flag(json, STORE_RAW_VECTOR_KEY) or raw_vector_io_type.empty() or
+        raw_vector_io_type == IO_TYPE_VALUE_MEMORY_IO or
+        raw_vector_io_type == IO_TYPE_VALUE_BLOCK_MEMORY_IO) {
+        return;
+    }
+    // Only plain fp32 codes alias the raw vectors; wrapped or other quantizers never do.
+    const auto may_be_fp32 = [](const std::string& type) {
+        return type == QUANTIZATION_TYPE_VALUE_FP32;
+    };
+    if (not may_be_fp32(codes.base) and (codes.precise.empty() or not may_be_fp32(codes.precise))) {
+        return;
+    }
+    throw VsagException(ErrorType::INVALID_ARGUMENT,
+                        fmt::format("raw vectors stored with {} next to fp32 codes cannot be "
+                                    "reopened in memory: the in-memory layout differs from the "
+                                    "file",
+                                    raw_vector_io_type));
 }
 
 // SINDI_V2 keeps its storages under these keys. Its term storage accepts memory_io but not
@@ -203,10 +311,46 @@ replace_external_io_params(nlohmann::json& json) {
 // storage. Reopening with them would open, and deserialization would overwrite, the producer's
 // backing files, so every storage that is not already in memory is restored in memory instead.
 std::string
-reopen_in_memory(const std::string& index_param_string) {
+reopen_in_memory(const std::string& index_name, const std::string& index_param_string) {
     auto json = nlohmann::json::parse(index_param_string);
+    if (index_name == INDEX_HGRAPH and json.is_object()) {
+        check_raw_vector_layout(json, inner_raw_vector_io_type(json), inner_codes(json));
+    }
     replace_external_io_params(json);
     return json.dump();
+}
+
+constexpr const char* EXTERNAL_IO_TYPE_SUFFIX = "_io_type";
+constexpr const char* EXTERNAL_FILE_PATH_SUFFIX = "_file_path";
+
+void
+drop_external_file_io(nlohmann::json& json, std::vector<std::string>& rewritten) {
+    if (json.is_array()) {
+        for (auto& item : json) {
+            drop_external_file_io(item, rewritten);
+        }
+        return;
+    }
+    if (not json.is_object()) {
+        return;
+    }
+    const std::string io_suffix = EXTERNAL_IO_TYPE_SUFFIX;
+    std::vector<std::string> file_backed_prefixes;
+    check_raw_vector_layout(json, external_raw_vector_io_type(json), external_codes(json));
+    for (auto it = json.begin(); it != json.end(); ++it) {
+        if (it.key().ends_with(io_suffix) and it.value().is_string() and
+            is_file_backed_io_type_name(it.value().get_ref<const std::string&>())) {
+            file_backed_prefixes.push_back(it.key().substr(0, it.key().size() - io_suffix.size()));
+        } else {
+            drop_external_file_io(it.value(), rewritten);
+        }
+    }
+    // Erasing the type would fall back to the index default, which is file-backed for SIMQ.
+    for (const auto& prefix : file_backed_prefixes) {
+        json[prefix + EXTERNAL_IO_TYPE_SUFFIX] = IO_TYPE_VALUE_BLOCK_MEMORY_IO;
+        json.erase(prefix + EXTERNAL_FILE_PATH_SUFFIX);
+        rewritten.push_back(prefix + EXTERNAL_IO_TYPE_SUFFIX);
+    }
 }
 
 template <typename IndexT, typename ParamT>
@@ -269,6 +413,40 @@ create_index_from_inner_param(const std::string& index_name,
 
 }  // namespace
 
+std::string
+ReopenBuildParameterInMemory(const std::string& index_name, const std::string& build_parameter) {
+    auto json = nlohmann::json::parse(build_parameter);
+    const auto original = json;
+    std::vector<std::string> rewritten;
+    drop_external_file_io(json, rewritten);
+    replace_external_io_params(json);
+    // SIMQ falls back to file-backed `async_io` (at `./default_file_path` without a path) when the
+    // base IO type is omitted, so the omitted type is made explicit.
+    std::string lower_name = index_name;
+    std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lower_name == INDEX_SIMQ and json.is_object()) {
+        if (not json.contains(INDEX_PARAM) or json[INDEX_PARAM].is_null()) {
+            json[INDEX_PARAM] = nlohmann::json::object();
+        }
+        auto& index_param = json[INDEX_PARAM];
+        if (index_param.is_object() and not index_param.contains(BRUTE_FORCE_BASE_IO_TYPE)) {
+            index_param[BRUTE_FORCE_BASE_IO_TYPE] = IO_TYPE_VALUE_BLOCK_MEMORY_IO;
+            index_param.erase(BRUTE_FORCE_BASE_FILE_PATH);
+            rewritten.emplace_back(BRUTE_FORCE_BASE_IO_TYPE);
+        }
+    }
+    if (json != original) {
+        logger::warn(
+            "the build parameter names file-backed storage, which is reopened in memory instead; "
+            "the backing files are neither read nor written (rewritten: {})",
+            rewritten.empty() ? std::string("nested io params")
+                              : fmt::format("{}", fmt::join(rewritten, ", ")));
+    }
+    return json.dump();
+}
+
 tl::expected<IndexPtr, Error>
 CreateIndexFromStoredParameters(const std::string& index_name,
                                 const JsonType& basic_info,
@@ -298,7 +476,7 @@ CreateIndexFromStoredParameters(const std::string& index_name,
         const std::string index_param_string = index_param_json.GetString();
         const auto common_param = make_common_param(basic_info, resource);
         return create_index_from_inner_param(
-            index_name, reopen_in_memory(index_param_string), common_param);
+            index_name, reopen_in_memory(index_name, index_param_string), common_param);
     } catch (const VsagException& e) {
         return tl::unexpected(Error(e.error_.type, e.error_.message));
     } catch (const std::bad_alloc& e) {

@@ -210,6 +210,11 @@ new_index.load("index.bin")
 | `Index.from_file(path, build_parameter=None)` | `Index` | 重新打开已保存的索引文件，名称、数据类型与维度取自文件。 |
 | `pyvsag.analyze.inspect_file(path)` | `dict` | 在不重建索引的情况下读取文件元信息（`index_name`、`dim`、`data_type`、`metric_type`、`build_params` 等）。 |
 
+同一条诊断流水线也可以从命令行使用：安装 wheel 后会提供 `pyvsag-analyze-index`
+（也可 `python -m pyvsag.analyze`），它加载已保存的 HGraph 索引文件、可选地做查询分析，并以 JSON、文本、
+Markdown 或 HTML 输出报告。详见[索引分析](../resources/analyze_index.md)文档中的
+「命令行（pip）」一节。
+
 每个统计或分析结果都带有 `_analysis` 对象：
 
 ```json
@@ -253,10 +258,12 @@ print(stats["recall_base"], stats["mean_doc_retained"])
 
 - `groundtruth`：`(num_queries, >= k)` 的整数 id 矩阵（或 `(ids, distances)` 二元组），或
   `.dev.gt` 文件的路径。只给 id 矩阵时距离会被写为 0，因此 `recall_query` 仍然有效，但
-  `avg_distance_query` 没有意义；需要距离时请传 `(ids, distances)` 二元组。
+  `avg_distance_query` 没有意义；需要距离时请传 `(ids, distances)` 二元组。HGraph 的
+  分析器会读取该文件，分析开始前按与数组相同的规则检查其文件头与大小：文件缺失或被截断、行数不等于查询数、列数少于 `k` 时抛出
+  `ValueError`。
 - `base`：原始底库数据，稠密索引为 `float32` 矩阵，稀疏索引为 CSR 三元组，也可以是这类文件的
   路径。分析器据此计算精确的标准答案。
-- `save_groundtruth`：分析器生成的标准答案的写出路径。
+- `save_groundtruth`：分析器生成的标准答案的写出路径。分析器先写入该路径旁的私有（权限 0700）目录，只有完整的标准答案文件才会替换它；否则已有文件保持不变，报告在 `_analysis.skipped.save_groundtruth_path` 中给出原因。若该路径已存在但不是普通文件（例如设备节点或 FIFO），抛出 `ValueError`。若该路径是符号链接，替换的是链接本身，不会写入其指向的文件。该路径所在目录在 `analyze` 开始时即被打开，调用期间重命名该目录或将其替换为链接都无法改变写出位置。
 
 `_analysis.reference` 说明召回率参考结果的来源：由用户提供的标准答案或原始底库向量得到时为
 `exact`，由量化编码推导得到时为 `approximate`，未计算召回率时为 `none`。索引无法使用的选项会被
@@ -293,6 +300,8 @@ assert loaded.get_num_elements() == index.get_num_elements()
 `build_parameter`（JSON `str`、`dict` 或 `Mapping`）会覆盖文件中记录的参数，仅当文件记录的元信息
 不足以自行重开索引时才需要提供。此时索引名称、数据类型与维度都取自该参数，因此请在其中写上
 `type`（或 `index_param.type`），以保留 `analyze` 搜索参数这类与索引类型相关的默认值。
+其中指定的文件存储（`buffer_io`、`mmap_io`、`async_io` 或 `uring_io` 及其文件路径）会被忽略，
+加载的副本保留在内存中，因此重开快照不会写入生产者的底层文件。
 
 ## 索引操作
 

@@ -54,4 +54,29 @@ CreateIndexFromStoredParameters(const std::string& index_name,
                                 const JsonType& basic_info,
                                 Resource* resource = nullptr);
 
+/**
+ * @brief Rewrite a user-facing build parameter so that an index created from it keeps every
+ * storage in memory.
+ *
+ * A build parameter that names file-backed storage (for example `base_io_type: buffer_io` with
+ * `base_file_path`) would make `Deserialize` write the snapshot into those files, which may be a
+ * live producer's backing files. File-backed `*_io_type` keys are set to `block_memory_io` and
+ * their `*_file_path` is dropped, so no index falls back to a file-backed default (SIMQ defaults
+ * to `async_io`). Nested IO objects (`io_params`, SINDI_V2 `term_io` and `rerank_io`) are
+ * restored in memory as for stored parameters. Other keys are kept unchanged. A warning names the
+ * rewritten keys, because an explicit file-backed type in the parameter is overridden as well.
+ * Stored raw vectors with a file-backed `raw_vector_io_type` next to FP32 base or precise codes are rejected:
+ * HGraph keeps them in a separate block, but in memory it aliases them to the FP32 codes, so the
+ * file would be misread.
+ *
+ * @throws VsagException (INVALID_ARGUMENT) for such raw vector storage
+ *
+ * @param index_name the index type the parameter builds; for SIMQ an omitted `base_io_type` is
+ * set to `block_memory_io` as well, because SIMQ's default is file-backed
+ * @param build_parameter user-facing build parameter JSON
+ * @return the rewritten build parameter JSON
+ */
+std::string
+ReopenBuildParameterInMemory(const std::string& index_name, const std::string& build_parameter);
+
 }  // namespace vsag

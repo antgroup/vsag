@@ -17,11 +17,12 @@ from ._index import Index, _check
 from ._lib import lib as _lib
 from ._version import __version__
 
-_LOG_LEVELS = {"off": _lib.VSAG_LOG_OFF, "info": _lib.VSAG_LOG_INFO, "debug": _lib.VSAG_LOG_DEBUG}
+_LOG_LEVELS = {"off": "VSAG_LOG_OFF", "info": "VSAG_LOG_INFO", "debug": "VSAG_LOG_DEBUG"}
 
 
 def _set_log_level(name):
-    _check(_lib.vsag_set_log_level(_LOG_LEVELS[name]), "set log level failed")
+    level = getattr(_lib, _LOG_LEVELS[name])
+    _check(_lib.vsag_set_log_level(level), "set log level failed")
 
 
 def set_logger_off():
