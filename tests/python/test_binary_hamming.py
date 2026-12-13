@@ -269,3 +269,91 @@ def test_binary_index_takes_dict_and_mapping_parameters(index_name):
         np.testing.assert_array_equal(distances, expected[:5].astype(np.float32))
         with pytest.raises(ValueError, match=r"ceil\(dim / 8\) = 9 bytes, got 8"):
             index.knn_search(query[:8], 10, search)
+
+
+def _build_binary(index_name, dim, count, seed):
+    rng = np.random.default_rng(seed)
+    bits = _random_bits(rng, count, dim)
+    params = _params if index_name == "brute_force" else _hgraph_params
+    index = pyvsag.Index(index_name, params(dim))
+    index.build(_pack(bits), np.arange(count, dtype=np.int64), count, dim)
+    return index, bits
+
+
+def test_binary_hgraph_diagnosis_takes_packed_queries(tmp_path):
+    # Index.analyze sizes binary queries by ceil(dim / 8) packed bytes per row. The codes keep the
+    # input bits, so the analyses use an exact Hamming reference, and a base file is skipped.
+    dim = 100
+    index, bits = _build_binary("hgraph", dim, 500, 13)
+    assert index.supports("metric_type_hamming") is True
+    stats = index.get_stats()
+    assert stats["_analysis"]["analysis_type"] == "stats"
+    assert stats["_analysis"]["reference"] == "exact"
+    assert stats["total_count"] == 500
+
+    queries = _pack(bits[:8])
+    assert queries.shape == (8, 13)
+    report = index.analyze(queries, 10, {"hgraph": {"ef_search": 200}})
+    analysis = report["_analysis"]
+    assert analysis["analysis_type"] == "search"
+    assert analysis["sample_count"] == 8
+    assert analysis["reference"] == "exact"
+    assert 0.0 <= report["recall_query"] <= 1.0
+
+    # Missed-recall attribution replays the same packed queries. The codes keep the input bits,
+    # so its reference is exact and quantization is never evaluated as a cause.
+    attributed = index.analyze(queries, 10, {"hgraph": {"ef_search": 10}}, missed_recall=True)
+    missed = attributed["missed_recall"]
+    assert missed["reference"] == {"type": "exact", "source": "index"}
+    assert missed["queries_analyzed"] == 8
+    assert missed["expected_total"] == 80
+    assert sum(cause["count"] for cause in missed["summary"].values()) == missed["missed_total"]
+    assert missed["quantization"]["evaluated"] is False
+    assert "missed_recall" not in attributed["_analysis"].get("skipped", {})
+
+    skipped = index.analyze(queries, 10, base=str(tmp_path / "base.fbin"))
+    assert "base_path" in skipped["_analysis"]["skipped"]
+    assert skipped["_analysis"]["reference"] == "exact"
+
+    with pytest.raises(ValueError, match=r"ceil\(dim / 8\) \(13\)"):
+        index.analyze(np.zeros((2, dim), dtype=np.uint8), 10)
+
+
+@pytest.mark.parametrize("index_name", ["brute_force", "hgraph"])
+def test_binary_index_files_record_dtype_and_metric(tmp_path, index_name):
+    # The footer records the binary dtype and the Hamming metric, so inspect_file describes a binary
+    # index file completely.
+    dim = 100
+    index, _ = _build_binary(index_name, dim, 300, 17)
+    assert index.supports("metric_type_hamming") is True
+    path = tmp_path / ("binary_%s.index" % index_name)
+    index.save(str(path))
+
+    info = pyvsag.analyze.inspect_file(path)
+    assert info["index_name"] == index_name
+    assert info["data_type"] == "binary"
+    assert info["metric_type"] == "hamming"
+    assert info["dim"] == dim
+    assert info["metadata_complete"] is True
+
+
+def test_binary_hgraph_from_file(tmp_path):
+    # Index.from_file reopens a binary HGraph file without build parameters and sizes queries by
+    # the restored dimension.
+    dim = 100
+    index, bits = _build_binary("hgraph", dim, 300, 17)
+    path = tmp_path / "binary_hgraph.index"
+    index.save(str(path))
+
+    loaded = pyvsag.Index.from_file(path)
+    assert loaded.get_num_elements() == 300
+    assert loaded.supports("metric_type_hamming") is True
+    for row in (0, 7, 123):
+        query = _pack(bits[row])
+        expected_ids, expected_dists = index.knn_search(query, 5, SEARCH_PARAMS)
+        found_ids, found_dists = loaded.knn_search(query, 5, SEARCH_PARAMS)
+        np.testing.assert_array_equal(found_ids, expected_ids)
+        np.testing.assert_array_equal(found_dists, expected_dists)
+        assert found_ids[0] == row and found_dists[0] == 0.0
+    with pytest.raises(ValueError, match=r"ceil\(dim / 8\) = 13 bytes"):
+        loaded.knn_search(np.zeros(12, dtype=np.uint8), 1, SEARCH_PARAMS)

@@ -352,6 +352,11 @@ Filters are not supported yet; pass `filter=None`. Invalid arguments (for exampl
 dtype or dimension, or an `analyze` key set both in `parameters` and as a keyword argument) raise
 `ValueError`, and failures reported by the library raise `RuntimeError`.
 
+A `binary` HGraph index takes `queries` as a `numpy.uint8` matrix with `ceil(dim / 8)`
+bit-packed bytes per row. `base` does not apply to it, and a base path is reported under
+`_analysis.skipped`: its codes keep the input bits, so the analyzer computes an exact Hamming
+reference from them and reports `_analysis.reference` as `exact`.
+
 ### Reopening an index file
 
 `Index.from_file` loads a saved HGraph index without repeating its build parameters. Loading a
@@ -373,6 +378,9 @@ it.
 File-backed storage named in it (`buffer_io`, `mmap_io`, `async_io` or `uring_io` with a file
 path) is ignored and the loaded copy is kept in memory, so reopening a snapshot never writes to
 the producer's backing files.
+
+A `binary` HGraph index file records its `binary` dtype and `hamming` metric, so `from_file`
+reopens it without build parameters and sizes binary queries by the restored `dim`.
 
 ## Index Operations
 

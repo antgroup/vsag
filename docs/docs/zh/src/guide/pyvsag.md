@@ -313,6 +313,10 @@ print(report["missed_recall"]["summary"])
 `parameters` 与关键字参数中同时设置了同一个 `analyze` 键）时抛出 `ValueError`，库返回的失败信息
 抛出 `RuntimeError`。
 
+`binary` HGraph 索引的 `queries` 是 `numpy.uint8` 矩阵，每行 `ceil(dim / 8)` 个位压缩字节。
+`base` 对它不适用，传入的底库路径会记录在 `_analysis.skipped` 中：它的编码保留了原始位，分析器
+直接据此计算精确的汉明参考结果，`_analysis.reference` 为 `exact`。
+
 ### 重新打开索引文件
 
 `Index.from_file` 可以在不重复构建参数的情况下加载已保存的 HGraph 索引。加载其他类型的索引会抛出
@@ -331,6 +335,9 @@ assert loaded.get_num_elements() == index.get_num_elements()
 `type`（或 `index_param.type`），使加载出的索引被识别为 HGraph，从而可通过诊断接口使用。
 其中指定的文件存储（`buffer_io`、`mmap_io`、`async_io` 或 `uring_io` 及其文件路径）会被忽略，
 加载的副本保留在内存中，因此重开快照不会写入生产者的底层文件。
+
+`binary` HGraph 索引文件记录了 `binary` 数据类型与 `hamming` 度量，因此 `from_file` 无需构建参数
+即可重开，并按恢复出的 `dim` 确定二进制查询的字节数。
 
 ## 索引操作
 
