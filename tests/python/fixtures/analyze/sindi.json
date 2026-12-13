@@ -1,0 +1,43 @@
+{
+  "index": {
+    "index_name": "sindi",
+    "dim": 1536,
+    "data_type": "sparse",
+    "metric_type": "ip",
+    "num_elements": 2000,
+    "vsag_version": "0.15.0"
+  },
+  "stats": {
+    "total_count": 2000,
+    "window_count": 4,
+    "recall_base": 0.95,
+    "doc_prune_recall": 0.6,
+    "quantization_recall": 0.94,
+    "doc_prune_bias_mean": 0.03,
+    "doc_prune_inversion_count_rate": 0.01,
+    "quantization_bias_ratio": 0.02,
+    "quantization_inversion_count_rate": 0.01,
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "sindi",
+      "analysis_type": "stats",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "skipped": {}
+    }
+  },
+  "analysis": {
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "sindi",
+      "analysis_type": "search",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "sample_count": 100,
+      "topk": 10,
+      "skipped": {}
+    },
+    "recall_query": 0.93,
+    "time_cost_query": 0.4
+  }
+}

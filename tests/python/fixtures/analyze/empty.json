@@ -1,0 +1,25 @@
+{
+  "index": {
+    "index_name": "hgraph",
+    "dim": 128,
+    "data_type": "float32",
+    "metric_type": "l2",
+    "num_elements": 0,
+    "vsag_version": "0.15.0"
+  },
+  "stats": {
+    "total_count": 0,
+    "live_count": 0,
+    "deleted_count": 0,
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "hgraph",
+      "analysis_type": "stats",
+      "status": "partial",
+      "consistency": "weak_snapshot",
+      "skipped": {
+        "structure": "index is empty"
+      }
+    }
+  }
+}
