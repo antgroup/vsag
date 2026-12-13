@@ -207,18 +207,32 @@ balanced_kmeans_partition(uint64_t d, uint64_t n, const float* x,
 ```
 
 Pass `n` contiguous FP32 vectors of dimension `d` in row-major order. The function reads the
-caller-owned buffer only during the call. It uses squared L2 distance and recursively trains
-two centroids, then splits rows by the difference in their distances to the centroids.
+caller-owned buffer only during the call.
 
 For nonempty input and a positive bucket limit `L = params.bucket_size`, the result has
-`K = ceil(n / L)` nonempty buckets. Each zero-based input row index appears exactly once,
-and each bucket holds `floor(n / K)` or `ceil(n / K)` rows. Use the same input, seed,
-and build environment to reproduce a partition.
+`K = ceil(n / L)` nonempty buckets. Each zero-based input row index appears exactly
+once, and each bucket holds `floor(n / K)` or `ceil(n / K)` rows.
+
+The function trains all K centroids together using squared L2 distance. It moves rows
+from overfilled buckets in order of increasing cost, measured as the change in squared
+distance to the assigned centroid. When a destination fills up, affected candidates
+are reprioritized using the nearest remaining bucket with spare capacity.
+
+After filling the quotas, the function recomputes the centroids and runs up to five
+rounds of pairwise refinement. It considers nearby buckets and pairs suggested by
+earlier moves. A full bucket can receive rows by exchanging them with another bucket.
+Each accepted exchange preserves both sizes, updates both centroids and reduces the
+sum of squared distances to the bucket means. The procedure is a local optimization.
+
+Training uses VSAG's K-Means implementation with the supplied initialization seed. The CPU
+trainer compares every centroid for `K < 10000` and uses HGraph for approximate nearest-centroid
+assignment for `K >= 10000`.
 
 With a positive dimension and bucket limit, `n == 0` returns an empty list and `x` may be null.
 Zero dimension, zero bucket limit, a null pointer for nonempty input, and unsupported sizes
 or values return `INVALID_ARGUMENT`. For nonempty input, `n` must fit in a signed 32-bit integer,
 `d` must be at most half of `INT32_MAX`, and the buffer size in bytes must fit in `ptrdiff_t`.
+When `1 < K < n`, the largest centroid offset `K * d - 1` must fit in an `int32_t`.
 Rows must be finite, with squared L2 norms no greater than `FLT_MAX / 8` to leave headroom
 for FP32 distance calculations.
 

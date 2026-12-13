@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
 #include <vector>
@@ -25,6 +26,31 @@
 #include "vsag_exception.h"
 
 namespace vsag {
+namespace {
+
+double
+partition_sse(const float* data, uint64_t dim, const Vector<int32_t>& labels, uint64_t k) {
+    std::vector<double> sums(k * dim, 0);
+    std::vector<uint64_t> counts(k, 0);
+    for (uint64_t row = 0; row < labels.size(); ++row) {
+        ++counts.at(labels[row]);
+        for (uint64_t j = 0; j < dim; ++j) {
+            sums[labels[row] * dim + j] += data[row * dim + j];
+        }
+    }
+    double sse = 0;
+    for (uint64_t row = 0; row < labels.size(); ++row) {
+        const auto bucket = labels[row];
+        for (uint64_t j = 0; j < dim; ++j) {
+            const double mean = sums[bucket * dim + j] / static_cast<double>(counts[bucket]);
+            const double delta = data[row * dim + j] - mean;
+            sse += delta * delta;
+        }
+    }
+    return sse;
+}
+
+}  // namespace
 
 TEST_CASE("Balanced KMeans gives odd partition counts exact quotas", "[ut][BalancedKMeans]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
@@ -59,7 +85,8 @@ TEST_CASE("Balanced KMeans handles tied distances and trivial counts", "[ut][Bal
 
     auto labels = run(3);
     REQUIRE(labels.size() == data.size());
-    CHECK(std::equal(labels.begin(), labels.end(), std::array{0, 0, 0, 1, 1, 2, 2}.begin()));
+    CHECK(std::equal(labels.begin(), labels.end(), std::array{1, 1, 2, 2, 0, 0, 0}.begin()));
+    CHECK(labels == run(3));
     labels = run(1);
     CHECK(labels == Vector<int32_t>(data.size(), 0, allocator.get()));
     labels = run(data.size());
@@ -77,6 +104,82 @@ TEST_CASE("Balanced KMeans keeps nearby rows together", "[ut][BalancedKMeans]") 
     CHECK(labels[0] == labels[4]);
     CHECK(labels[1] == labels[3]);
     CHECK(labels[1] == labels[5]);
+}
+
+TEST_CASE("Balanced KMeans uses a middle bucket to avoid a long direct move",
+          "[ut][BalancedKMeans]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    const std::array<float, 30> data = {
+        0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  100, 101, 102,
+        103, 104, 105, 106, 107, 108, 200, 201, 202, 203, 204, 205, 206, 207, 208,
+    };
+    const auto labels =
+        balanced_kmeans_partition(data.data(), data.size(), 1, 3, 42, allocator.get());
+    REQUIRE(labels.size() == data.size());
+    for (int32_t bucket = 0; bucket < 3; ++bucket) {
+        CHECK(std::count(labels.begin(), labels.end(), bucket) == 10);
+    }
+    CHECK(labels[10] == labels[12]);
+    CHECK(labels[20] == labels[21]);
+    CHECK(partition_sse(data.data(), 1, labels, 3) == Catch::Approx(22317.8));
+}
+
+TEST_CASE("Balanced KMeans reprioritizes moves when a destination fills", "[ut][BalancedKMeans]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    const std::array<float, 6> data = {-4, -3, 3, 4, 10, -12};
+    const std::array<float, 3> centroids = {0, 10, -12};
+    Vector<int32_t> labels({0, 0, 0, 0, 1, 2}, allocator.get());
+    const auto pairs =
+        balanced_kmeans::rebalance(data.data(), 1, centroids.data(), 3, allocator.get(), labels);
+
+    // After 4 moves to 10, moving 3 now costs 216. Moving -4 to -12 costs only 48.
+    CHECK(labels == Vector<int32_t>({2, 0, 0, 1, 1, 2}, allocator.get()));
+    CHECK(pairs == Vector<balanced_kmeans::BucketPair>({{0, 1}, {0, 2}, {1, 2}}, allocator.get()));
+    double cost = 0;
+    for (uint64_t row = 0; row < 4; ++row) {
+        const double delta = data[row] - centroids[labels[row]];
+        cost += delta * delta - data[row] * data[row];
+    }
+    CHECK(cost == 68);
+}
+
+TEST_CASE("Balanced KMeans refines using updated centroids each round", "[ut][BalancedKMeans]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    const std::array<float, 16> data = {10, 5, 7, 6, 0, 10, 11, 11, 6, 3, 6, 8, 8, 7, 2, 5};
+    const Vector<balanced_kmeans::BucketPair> pairs(allocator.get());
+    const std::array<double, 6> expected = {133.75, 92.25, 86.75, 86.75, 86.75, 86.75};
+    for (uint64_t rounds = 0; rounds < expected.size(); ++rounds) {
+        Vector<int32_t> labels({0, 0, 0, 0, 1, 1, 1, 1}, allocator.get());
+        balanced_kmeans::refine_partition(
+            data.data(), 2, 2, allocator.get(), pairs, labels, rounds);
+        CHECK(std::count(labels.begin(), labels.end(), 0) == 4);
+        CHECK(partition_sse(data.data(), 2, labels, 2) == Catch::Approx(expected[rounds]));
+    }
+}
+
+TEST_CASE("Balanced KMeans considers migration pairs outside the nearest eight buckets",
+          "[ut][BalancedKMeans]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    // Both mixed buckets have eight neighbors at exactly their own centroid.
+    std::array<float, 36> data = {-20, 1, -1, 20};
+    std::fill(data.begin() + 4, data.begin() + 20, -9.5F);
+    std::fill(data.begin() + 20, data.end(), 9.5F);
+    Vector<int32_t> labels(allocator.get());
+    for (int32_t bucket = 0; bucket < 18; ++bucket) {
+        labels.insert(labels.end(), 2, bucket);
+    }
+
+    Vector<balanced_kmeans::BucketPair> pairs(allocator.get());
+    auto neighbors_only = labels;
+    balanced_kmeans::refine_partition(data.data(), 1, 18, allocator.get(), pairs, neighbors_only);
+    CHECK(neighbors_only == labels);
+    pairs.emplace_back(0, 1);
+    balanced_kmeans::refine_partition(data.data(), 1, 18, allocator.get(), pairs, labels);
+    CHECK(partition_sse(data.data(), 1, labels, 18) <
+          partition_sse(data.data(), 1, neighbors_only, 18));
+    for (int32_t bucket = 0; bucket < 18; ++bucket) {
+        CHECK(std::count(labels.begin(), labels.end(), bucket) == 2);
+    }
 }
 
 TEST_CASE("Balanced KMeans rejects invalid input", "[ut][BalancedKMeans]") {
@@ -155,6 +258,16 @@ TEST_CASE("Balanced KMeans public API handles empty and invalid input", "[ut][Ba
     const auto zero_capacity = balanced_kmeans_partition(1, 0, nullptr, params);
     REQUIRE_FALSE(zero_capacity.has_value());
     CHECK(zero_capacity.error().type == ErrorType::INVALID_ARGUMENT);
+}
+
+TEST_CASE("Balanced KMeans rejects shapes that overflow centroid offsets", "[ut][BalancedKMeans]") {
+    const float row = 0.0F;
+    constexpr uint64_t dim = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) / 2;
+    BalancedKMeansPartitionParams params;
+    params.bucket_size = 2;
+    const auto result = balanced_kmeans_partition(dim, 5, &row, params);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().type == ErrorType::INVALID_ARGUMENT);
 }
 
 }  // namespace vsag

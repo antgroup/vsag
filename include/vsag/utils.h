@@ -191,19 +191,19 @@ struct BalancedKMeansPartitionParams {
     /// Maximum number of vectors in a bucket. Must be positive.
     uint64_t bucket_size{1000};
 
-    /// Seed for centroid initialization. Use the same seed to reproduce a run
-    /// with the same input and build environment.
+    /// Seed for centroid initialization.
     uint64_t seed{0};
 };
 
 /**
  * @brief Partitions dense FP32 vectors into near-uniform buckets.
  *
- * Recursively trains two centroids with squared L2 distance and splits the rows
- * by their distance difference using a fixed quota. For `n > 0`, the result has
- * `K = ceil(n / params.bucket_size)` nonempty buckets. Each input row occurs
- * exactly once, and each bucket contains either `floor(n / K)` or `ceil(n / K)`
- * rows, never more than `params.bucket_size`.
+ * For `n > 0`, computes `K = ceil(n / params.bucket_size)` and returns K nonempty buckets.
+ * It trains K centroids with squared L2 distance, fills quotas in order of current
+ * migration cost, then refines pairs of buckets to reduce within-bucket squared
+ * error while preserving their sizes. Each input row occurs exactly once, and
+ * each bucket contains either `floor(n / K)` or `ceil(n / K)` rows. When
+ * `1 < K < n`, the maximum centroid offset `K * d - 1` must fit in an `int32_t`.
  *
  * @param d Dimensionality of the vectors. Must be positive.
  * @param n Number of vectors. Zero yields an empty result.
