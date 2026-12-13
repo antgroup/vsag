@@ -480,10 +480,16 @@ vsag_index_get_stats(const vsag_index_t* index, char** out_json);
 /**
  * Analyzes the quality of searches against the index: searches the `query` dataset, keeping at
  * most `k` neighbors per query, and returns a JSON report. `query` may hold more than one query;
- * `parameters` holds search parameters and `k` must be in [1, 4294967295]. `filter` is reserved
+ * `parameters` holds search parameters and `k` must be in [0, 4294967295]. `filter` is reserved
  * and must be NULL: the analysis does not apply filters yet, so a non-NULL filter returns
  * VSAG_UNSUPPORTED_INDEX_OPERATION. An index that does not support search analysis returns
  * VSAG_UNSUPPORTED_INDEX_OPERATION.
+ *
+ * `k` = 0 with a NULL `query` selects static analysis instead of a search: the index reports the
+ * statistics it computes without a query, including the base-dependent metrics that the SINDI
+ * analyzer derives from the file named by the `analyze.base_path` parameter. An index whose
+ * analysis cannot run without a query returns VSAG_INVALID_ARGUMENT. `k` = 0 with a query,
+ * `k` > 0 with a NULL query and a negative `k` are rejected with VSAG_INVALID_ARGUMENT.
  */
 vsag_error_t*
 vsag_index_analyze_by_search(vsag_index_t* index,

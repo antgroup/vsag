@@ -1093,7 +1093,7 @@ SINDIAnalyzer::calculate_distance_quality_stats(const DatasetPtr& query_dataset,
 JsonType
 SINDIAnalyzer::GetStats() {
     // Parse once so malformed search params still fail fast, as before.
-    parse_sindi_search_json(search_params_);
+    auto supplied_search_json = parse_sindi_search_json(search_params_);
     auto analyze_options = AnalyzeOptions::Parse(search_params_);
     DatasetPtr base_dataset = nullptr;
     if (not analyze_options.base_path.empty()) {
@@ -1125,6 +1125,11 @@ SINDIAnalyzer::GetStats() {
     default_search_json[INDEX_SINDI][SPARSE_QUERY_PRUNE_RATIO].SetFloat(0.0F);
     default_search_json[INDEX_SINDI][SPARSE_TERM_PRUNE_RATIO].SetFloat(0.0F);
     default_search_json[INDEX_SINDI][SPARSE_N_CANDIDATE].SetInt(500);
+    // Search settings the caller supplies override these defaults, so the base metrics describe
+    // the requested search instead of silently ignoring it.
+    if (supplied_search_json[INDEX_SINDI].IsObject()) {
+        default_search_json[INDEX_SINDI].UpdateJson(supplied_search_json[INDEX_SINDI]);
+    }
     auto default_search_param = default_search_json.Dump();
 
     auto base_search_stats = get_base_search_stats(default_search_param, base_dataset);
