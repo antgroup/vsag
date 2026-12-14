@@ -23,31 +23,34 @@ find_program (NODE_EXECUTABLE node REQUIRED)
 
 # Get Node.js include directory.
 execute_process (
-    COMMAND ${NODE_EXECUTABLE} -p "require('node-addon-api').include_dir"
+    COMMAND ${NODE_EXECUTABLE} -p "require('path').resolve(require('node-addon-api').include_dir)"
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/typescript
     OUTPUT_VARIABLE NODE_ADDON_API_DIR
     OUTPUT_STRIP_TRAILING_WHITESPACE
     RESULT_VARIABLE _napi_result)
 if (NOT _napi_result EQUAL 0)
-    message (FATAL_ERROR "Failed to locate node-addon-api. Run 'npm install' in typescript/.")
+    message (FATAL_ERROR "Failed to locate node-addon-api. Run 'npm ci' in typescript/.")
 endif ()
 
 execute_process (
-    COMMAND ${NODE_EXECUTABLE} -e "console.log(require('path').dirname(process.execPath) + '/../include/node')"
-    OUTPUT_VARIABLE NODE_INCLUDE_DIR
+    COMMAND ${NODE_EXECUTABLE} -p "require('path').resolve(require('path').dirname(process.execPath), '../include/node')"
+    OUTPUT_VARIABLE _node_headers
     OUTPUT_STRIP_TRAILING_WHITESPACE)
+find_path (NODE_INCLUDE_DIR node_api.h HINTS "${_node_headers}" REQUIRED)
 
 message (STATUS "Node.js found:")
 message (STATUS "  Executable: ${NODE_EXECUTABLE}")
 message (STATUS "  Node include: ${NODE_INCLUDE_DIR}")
 message (STATUS "  node-addon-api: ${NODE_ADDON_API_DIR}")
 
-add_library (vsag_node SHARED
+add_library (vsag_node MODULE
     node_bindings/module.cpp
     node_bindings/index_binding.cpp
     node_bindings/logging_binding.cpp)
 
 set_target_properties (vsag_node PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Release"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/Release"
     PREFIX ""
     SUFFIX ".node"
     CXX_STANDARD 17)
@@ -61,8 +64,7 @@ target_compile_definitions (vsag_node PRIVATE
     NODE_ADDON_API_DISABLE_DEPRECATED
     BUILDING_NODE_EXTENSION)
 
-target_compile_options (vsag_node PRIVATE -fopenmp)
-target_link_libraries (vsag_node PRIVATE vsag)
+target_link_libraries (vsag_node PRIVATE vsag_static)
 
 if (NOT APPLE)
     target_link_options (vsag_node PRIVATE -static-libgcc)
