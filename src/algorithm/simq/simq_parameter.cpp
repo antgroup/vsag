@@ -176,6 +176,11 @@ SIMQSearchParameters::FromJson(const std::string& json_string) {
     if (simq_params.Contains("rabitq_pruning")) {
         obj.rabitq_pruning = simq_params["rabitq_pruning"].GetBool();
     }
+    if (simq_params.Contains("adaptive_rerank")) {
+        CHECK_ARGUMENT(simq_params["adaptive_rerank"].IsBool(),
+                       "simq: adaptive_rerank must be a boolean");
+        obj.adaptive_rerank = simq_params["adaptive_rerank"].GetBool();
+    }
     return obj;
 }
 

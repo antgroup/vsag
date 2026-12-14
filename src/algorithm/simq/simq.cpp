@@ -1725,6 +1725,11 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
     const bool split_rerank = std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_) != nullptr;
 
     CHECK_ARGUMENT(k >= 0, "simq search: k must be nonnegative");
+    auto sp = SIMQSearchParameters::FromJson(parameters);
+    if (sp.adaptive_rerank) {
+        CHECK_ARGUMENT(split_rerank && sp.rabitq_pruning,
+                       "simq: adaptive_rerank requires split KNN with rabitq_pruning enabled");
+    }
     if (k == 0 || total_count_ == 0 || rep_hgraph_ == nullptr) {
         auto result = Dataset::Make();
         if (k == 0 && total_count_ != 0 && rep_hgraph_ != nullptr) {
@@ -1743,7 +1748,6 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
         MultiVectorInput(*query, common_param_.data_type_ == DataTypes::DATA_TYPE_FP16, dim_)
             .query(query_scratch);
 
-    auto sp = SIMQSearchParameters::FromJson(parameters);
     int64_t coarse_k = sp.coarse_k > 0 ? sp.coarse_k : default_coarse_k_;
     int64_t rerank_k = sp.rerank_k > 0 ? sp.rerank_k : default_rerank_k_;
     rerank_k = std::min(rerank_k, static_cast<int64_t>(total_count_));
@@ -1772,7 +1776,7 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
     uint64_t coarse_candidate_count = coarse_results.size();
     if (stats.is_timeout.load(std::memory_order_relaxed)) {
         coarse_results.clear();
-    } else if (static_cast<int64_t>(coarse_results.size()) > rerank_k) {
+    } else if (!sp.adaptive_rerank && static_cast<int64_t>(coarse_results.size()) > rerank_k) {
         coarse_results.resize(rerank_k);
     }
     uint64_t rerank_candidate_count = coarse_results.size();
@@ -1998,6 +2002,8 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
     SearchStatistics stats;
     const bool split_rerank = std::dynamic_pointer_cast<SIMQSplitStorage>(mv_codes_) != nullptr;
 
+    auto sp = SIMQSearchParameters::FromJson(parameters);
+    CHECK_ARGUMENT(!sp.adaptive_rerank, "simq: adaptive_rerank is not supported for range search");
     if (total_count_ == 0 || rep_hgraph_ == nullptr) {
         auto result = Dataset::Make();
         result->Statistics(dump_simq_statistics(
@@ -2015,7 +2021,6 @@ SIMQ::RangeSearchImpl(const DatasetPtr& query,
         MultiVectorInput(*query, common_param_.data_type_ == DataTypes::DATA_TYPE_FP16, dim_)
             .query(query_scratch);
 
-    auto sp = SIMQSearchParameters::FromJson(parameters);
     int64_t coarse_k = sp.coarse_k > 0 ? sp.coarse_k : default_coarse_k_;
     int64_t rerank_k = sp.rerank_k > 0 ? sp.rerank_k : default_rerank_k_;
     rerank_k = std::min(rerank_k, static_cast<int64_t>(total_count_));
