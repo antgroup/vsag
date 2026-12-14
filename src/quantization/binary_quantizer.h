@@ -62,9 +62,14 @@ public:
     bool
     EncodeBatchImpl(const float* data, uint8_t* codes, uint64_t count);
 
+    // Decoding returns the packed bytes, not floats: `data` points at a byte buffer of at least
+    // code_size_ (ceil(dim / 8)) bytes, and exactly code_size_ bytes are written to it.
     bool
     DecodeOneImpl(const uint8_t* codes, float* data);
 
+    // Writes the rows back to back with a stride of code_size_ bytes, not the dim_ floats per row
+    // of Quantizer::DecodeBatchImpl and the other quantizers: `data` must hold count * code_size_
+    // bytes, and row i starts at byte i * code_size_.
     bool
     DecodeBatchImpl(const uint8_t* codes, float* data, uint64_t count);
 

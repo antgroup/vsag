@@ -108,6 +108,7 @@ BinaryQuantizer::DecodeOneImpl(const uint8_t* codes, float* data) {
 
 bool
 BinaryQuantizer::DecodeBatchImpl(const uint8_t* codes, float* data, uint64_t count) {
+    // Packed rows with a code_size_-byte stride, not dim_ floats per row (see the declaration).
     std::memcpy(data, codes, count * this->code_size_);
     return true;
 }
