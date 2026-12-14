@@ -7,11 +7,11 @@ languages: cpp, python, c, typescript
 
 # 安装
 
-可以通过预编译包直接安装 VSAG 的 Python（`pyvsag`）、Node.js（`vsag`）以及 Linux `x86_64` C++/C 运行库，也可以在 Linux 或 Apple Silicon macOS 上从源码编译。预编译 C++ 归档包及安装后的公开头文件支持 C++17 客户端工程，调用方无需升级到 C++20 编译器。
+可以通过预编译包直接安装 VSAG 的 Python（`pyvsag`）、Node.js（`vsag` 发布后）以及 Linux `x86_64` C++/C 运行库，也可以在 Linux 或 Apple Silicon macOS 上从源码编译。预编译 C++ 归档包及安装后的公开头文件支持 C++17 客户端工程，调用方无需升级到 C++20 编译器。
 
 | 安装方式 | 适用场景 | 支持平台 | 入口命令或地址 |
 | --- | --- | --- | --- |
-| 安装预编译包 | 在 Python、C++17+、C11+ 或 Node.js 应用中直接集成，免去源码编译 | Python wheel 支持 Linux（`x86_64`、`aarch64`）与 macOS 15+（`arm64`）；C++/C 归档包支持 Linux `x86_64`；npm 包支持 Node.js 16+ | `pip install pyvsag`、`npm install vsag` 或 [GitHub Releases](https://github.com/antgroup/vsag/releases) |
+| 安装预编译包 | 在 Python、C++17+、C11+ 或 Node.js 应用中直接集成，免去源码编译 | Python wheel 支持 Linux（`x86_64`、`aarch64`）与 macOS 15+（`arm64`）；C++/C 归档包支持 Linux `x86_64`；Node.js 22+ 需匹配的平台包 | `pip install pyvsag`、`npm install vsag`（发布后）或 [GitHub Releases](https://github.com/antgroup/vsag/releases) |
 | Docker 开发容器 | 参与 VSAG 开发或运行测试，直接使用预置的完整工具链 | 支持运行 Linux 容器的宿主机 | `docker pull vsaglib/vsag:ubuntu` |
 | 从源码编译 | 需要自定义 CMake 选项（`ENABLE_INTEL_MKL`、`ENABLE_LIBURING`、`ENABLE_CUDA`）、静态链接或适配特定 Linux 环境 | Linux（`x86_64`、`aarch64`）与 macOS 15+（Apple Silicon `arm64`） | `./scripts/deps/install_deps.sh` 与 `make release` |
 
@@ -32,11 +32,21 @@ TestPyPI 安装方式、本地打包流程及接口说明详见 [Python (pyvsag)
 
 ### Node.js / TypeScript（`vsag`）
 
+使用 Node.js 22+ 和 npm。预编译 CI 目标为 Linux x64/arm64（Ubuntu 24.04，glibc 2.39+）和 Apple Silicon（macOS 15+），不代表已公开发布。请在可信仓库确认 `vsag` 和同版本平台包均已发布后再运行 `npm install vsag`，不要关闭可选依赖。源码构建需准备 C++ 依赖和 Node 头文件，然后执行：
+
 ```bash
-npm install vsag
+cd typescript
+npm ci
+npm run build
+npm test
 ```
 
-npm 包 `vsag` 支持 Node.js 16.0.0 及以上版本（基于 C++17 [node-addon-api](https://github.com/nodejs/node-addon-api) 与 `cmake-js` 构建的 Node-API v8 原生扩展），内置 TypeScript 类型声明（`dist/index.d.ts`），绑定源码位于 `node_bindings/` 与 `typescript/` 目录。导出类、源码构建步骤与接口详情参见 [Node.js / TypeScript（vsag）](../api/typescript.md)。
+示例见 `examples/typescript/103_index_hgraph.ts`。稠密向量使用 `Float32Array`，同步操作会阻塞调用线程。调用 `close()` 释放索引。
+
+#### JavaScript 升级时的不兼容变更
+
+- `build` 和 `add` 以 `BigInt64Array` 返回失败的 ID。`getMinMaxId()` 的字段改为 `bigint`。`checkIdExist` 接受有符号 64 位范围内的 `bigint` 或安全整数。
+- 请捕获异常并检查 `error.code`。参数类型错误可能抛出 `TypeError`（`INVALID_ARGUMENT`），原生操作失败则抛出 `Error`。`remove` 失败时不再返回 `0`，`0` 仅表示未删除任何向量。`calcDistancesById` 在原生距离数量与 ID 数量不一致时抛出 `INTERNAL_ERROR`。
 
 ### 独立 C++ 与 C 预编译包
 

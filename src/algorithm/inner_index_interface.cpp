@@ -173,6 +173,18 @@ InnerIndexInterface::UpdateId(int64_t old_id, int64_t new_id) {
     return true;
 }
 
+void
+InnerIndexInterface::validate_deserialized_dimension(int64_t stored_dim,
+                                                     const char* index_name) const {
+    if (stored_dim != dim_) {
+        throw VsagException(ErrorType::INVALID_BINARY,
+                            fmt::format("{} snapshot dimension mismatch: expected {}, got {}",
+                                        index_name,
+                                        dim_,
+                                        stored_dim));
+    }
+}
+
 DatasetPtr
 InnerIndexInterface::KnnSearch(const DatasetPtr& query,
                                int64_t k,
