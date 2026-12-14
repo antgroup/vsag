@@ -132,7 +132,8 @@ def _build_parser(profile="legacy", prog=None):
         help=(
             "query dataset layout: 'auto' detects it, 'dense' is the VSAG "
             "(uint32 rows, uint32 dim, values...) layout; bvecs/ivecs "
-            "integers are converted to the index dtype when every value fits exactly"
+            "integers are converted to the index dtype when every value fits exactly; "
+            "a binary index reads npy or bvecs rows of ceil(dim / 8) packed bytes"
         ),
     )
     parser.add_argument(

@@ -95,7 +95,10 @@ non-conflicting conveniences: the positional `INDEX`, `--query`, `--ef`, `-b`/`-
 right after installing into an active zsh session, run `rehash`.
 
 Dense query datasets are decoded as float32 and converted to the index's native representation,
-so `-qp` works for `float16` and `bfloat16` indexes as well.
+so `-qp` works for `float16` and `bfloat16` indexes as well. A `binary` index reads bit-packed
+queries from `.npy` (`numpy.uint8`) or `.bvecs` files whose rows hold `ceil(dim / 8)` bytes; the
+value layouts (`dense`, `fvecs`, `ivecs`) cannot hold packed bits and are rejected for it. Its codes
+keep the input bits, so the analysis uses an exact reference and reports `--base_path` as skipped.
 
 ### Output
 

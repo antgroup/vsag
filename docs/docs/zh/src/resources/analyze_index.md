@@ -85,7 +85,9 @@ pyvsag analyze index.bin -q query.bin -g gt.bin --missed_recall_max_details 10 -
 若找不到命令，先执行 `rehash`。
 
 稠密查询数据集统一按 float32 解码，再转换成索引的原生表示，因此 `-qp` 同样适用于 `float16`
-与 `bfloat16` 索引。
+与 `bfloat16` 索引。`binary` 索引从 `.npy`（`numpy.uint8`）或 `.bvecs` 文件读取位压缩的查询，每行
+`ceil(dim / 8)` 个字节；`dense`、`fvecs`、`ivecs` 这些按数值存储的格式无法容纳打包的位，对它会被拒绝。
+它的编码保留了原始位，因此分析使用精确参考结果，`--base_path` 记为已跳过。
 
 ### 输出
 
