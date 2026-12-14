@@ -97,8 +97,8 @@ feature flag。
   - 为能帮助运维理解索引的静态结构数据实现 `GetStats()`。
   - 只有在需要基于 query 分析时，才实现 `AnalyzeIndexBySearch(const SearchRequest&)`。
   - 当 search-time 指标有价值时，通过 `Dataset::Statistics()` 附带结果统计。
-  - 保持工具输出兼容 `tools/analyze_index` 和
-    `docs/docs/zh/src/resources/analyze_index.md`。
+  - 保持工具输出兼容 pip 安装的 `pyvsag-analyze-index`（仅支持 HGraph 索引；在移除之前，其它
+    索引类型仍可使用已废弃的 C++ `tools/analyze_index`）和 `docs/docs/zh/src/resources/analyze_index.md`。
 
 - [ ] 范围搜索。
   - 必须重写 `InnerIndexInterface` 要求的纯虚主重载

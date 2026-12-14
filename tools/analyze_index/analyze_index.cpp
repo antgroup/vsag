@@ -319,6 +319,9 @@ private:
 
 int
 main(int argc, char** argv) {
+    std::cerr << "warning: analyze_index is deprecated and will be removed in a future release; "
+                 "use the pip-installed CLI instead: pip install pyvsag && "
+                 "pyvsag-analyze-index --help\n";
     argparse::ArgumentParser parser("analyze_index");
     parse_args(parser, argc, argv);
     std::string index_path = parser.get<std::string>("--index_path");

@@ -1,11 +1,18 @@
-# Index Analysis (`AnalyzeIndexBySearch` & `analyze_index`)
+# Index Analysis (`AnalyzeIndexBySearch` & `pyvsag-analyze-index`)
 
 VSAG ships an introspection capability for inspecting an index that has already been built or
 loaded, so you can diagnose recall regressions, quantization quality, graph health and search
-performance **without** rebuilding the index. This capability is exposed in two ways:
+performance **without** rebuilding the index. It is exposed through:
 
+- the pip-installed command line tool `pyvsag-analyze-index` (**recommended** for HGraph indexes;
+  see *Command line (pip)* below);
+- the Python API `Index.get_stats()` / `Index.analyze()` and the report builder `pyvsag.analyze`
+  (see *Diagnosis Report* below);
 - the C++ API `Index::AnalyzeIndexBySearch` (declared in `include/vsag/index.h`);
-- the command-line diagnostic tool `analyze_index`, located under `tools/analyze_index/`.
+- the C++ command line tool `analyze_index` under `tools/analyze_index/`, which is **deprecated**
+  in favour of `pyvsag-analyze-index` for HGraph indexes and will be removed in a future release;
+  until then it remains available for other index types. Its section is kept only to document the
+  old flags and how they map to the pip CLI.
 
 ## Command line (pip)
 
@@ -350,11 +357,53 @@ for both auto-generated and supplied ground truth.
 For static structure and health information, including degree distributions, entry-point
 analysis, and Pyramid subindex quality, use the `GetStats()` JSON.
 
-## The `analyze_index` Tool
+## The `analyze_index` Tool (deprecated)
+
+> **Deprecated:** the C++ `analyze_index` executable is deprecated and will be removed in a future
+> release. Use the pip-installed `pyvsag-analyze-index` command instead
+> (`pip install pyvsag && pyvsag-analyze-index --help`). `pyvsag-analyze-index` supports HGraph
+> indexes only; until it is removed, the deprecated C++ `analyze_index` tool remains available for
+> other index types. For HGraph indexes it reads the same index files, applies the same analyzers
+> and additionally produces the diagnosis report. The rest of this section documents the old flags
+> and their `pyvsag-analyze-index` equivalents for migration only.
 
 `analyze_index` is the user-facing wrapper around the analyzer APIs. It loads a serialized VSAG
 index from disk, prints its metadata and `GetStats()` output, and (optionally) runs
 `AnalyzeIndexBySearch` against a query file.
+
+### Migrating to `pyvsag-analyze-index`
+
+The pip CLI supports HGraph indexes only; for other index types the C++ tool remains available
+(deprecated) until its removal. For HGraph indexes the pip CLI accepts the same option names as the
+C++ tool, so most command lines only need the executable replaced:
+
+```bash
+# before
+./build-release/tools/analyze_index/analyze_index \
+    --index_path my_index.hgraph --query_path q.bin --topk 50
+
+# after
+pyvsag-analyze-index -i my_index.hgraph --query_path q.bin --topk 50 --format json
+```
+
+| `analyze_index` | `pyvsag-analyze-index` | Notes |
+| --- | --- | --- |
+| `--index_path` / `-i` | `--index_path` / `-i` | Same meaning; the pip CLI also accepts the `--index-path` spelling of every underscore option. |
+| `--build_parameter` / `-bp` | `--build_parameter` / `-bp` | Same meaning; only needed for files whose footer does not record enough metadata. |
+| `--query_path` / `-qp` | `--query_path` / `-qp` | Same meaning; without it only the static analysis runs. |
+| `--query_data_type` | `--query_data_type` | The pip CLI accepts `auto`, `dense`, `npy`, `fvecs`, `bvecs` and `ivecs`, and detects the layout by default (`auto`). |
+| `--base_path` | `--base_path` | Base dataset of the query analysis (ground-truth generation); requires `--query_path` and is ignored with a warning on stderr without it. |
+| `--groundtruth_path` | `--groundtruth_path` | Same meaning; the pip CLI slices it together with `--max_queries`. |
+| `--save_groundtruth_path` | `--save_groundtruth_path` | Same meaning. |
+| `--search_parameter` / `-sp` | `--search_parameter` / `-sp` | Same meaning. |
+| `--topk` / `-k` | `--topk` / `-k` | Both default to `100`. |
+| — | `--max_queries` | New in the pip CLI: analyze only the first N queries. |
+| — | `--format`, `--output`, `--quiet` | New in the pip CLI: report format (`json` by default, also `text`, `markdown` and `html`), report file and native logger switch. |
+
+The C++ tool prints log lines to stdout that carry the index metadata, the `GetStats()` JSON and —
+with `--query_path` — the `Search Analyze: { ... }` JSON. `pyvsag-analyze-index` prints a single structured report
+instead: use `--format json` (the default) and read the same data from its `stats` and `analysis`
+fields, which carry the raw JSON produced by `GetStats()` and `AnalyzeIndexBySearch`.
 
 ### Building
 

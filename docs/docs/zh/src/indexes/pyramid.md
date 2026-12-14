@@ -587,8 +587,9 @@ new_index->Deserialize(binary_set);
 query 召回率、距离、耗时，以及开启 reorder 时的量化指标。query 数据集必须包含与
 `KnnSearch` 相同的默认或命名 hierarchy 路径。对于批量数据集，外层路径集合的每一行对应
 一条 query：旧重载每行提供一个路径字符串（并用 `|` 表示并集），结构化重载则可为每行提供
-一条或多条原子路径，并允许路径中包含字面量 `|`。`analyze_index` 工具当前无法从
-dense query 文件加载 hierarchy 路径，因此按路径执行动态分析时请使用 C++ 接口。
+一条或多条原子路径，并允许路径中包含字面量 `|`。`analyze_index` 工具（已废弃；pip CLI `pyvsag-analyze-index` 仅支持 HGraph 索引，因此在移除之前
+其它索引类型仍可使用该工具）当前无法从 dense query 文件加载 hierarchy 路径，因此按路径执行
+动态分析时请使用 C++ 接口。
 
 ## 标记删除
 

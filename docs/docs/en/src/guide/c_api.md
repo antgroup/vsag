@@ -145,10 +145,11 @@ filters yet, so a non-`NULL` filter returns `VSAG_UNSUPPORTED_INDEX_OPERATION`.
 
 Passing `k = 0` with a `NULL` query asks for static analysis instead: the index reports the
 statistics it computes without a query, including the base-dependent SINDI metrics derived from
-the file named by the `analyze.base_path` parameter (the same values the `analyze_index` tool
-prints for a built index). An index whose analysis cannot run without a query returns
-`VSAG_INVALID_ARGUMENT`; `k = 0` with a query, `k > 0` with a `NULL` query and a negative `k` are
-rejected with `VSAG_INVALID_ARGUMENT` as well.
+the file named by the `analyze.base_path` parameter (the same values the C++ `analyze_index` tool
+prints for a built index; the pip CLI `pyvsag-analyze-index` supports HGraph indexes only, and the
+deprecated `analyze_index` tool remains available for other index types). An index whose analysis
+cannot run without a query returns `VSAG_INVALID_ARGUMENT`; `k = 0` with a query, `k > 0` with a
+`NULL` query and a negative `k` are rejected with `VSAG_INVALID_ARGUMENT` as well.
 
 `vsag_inspect_index_file(file_path, &json)` reads the footer of a serialized index file and
 returns a JSON description — `index_name`, `build_params`, `dim`, `data_type`, `metric_type`,

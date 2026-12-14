@@ -274,7 +274,7 @@ when every applicable metric was computed, `partial` when some are listed under
 need the original vectors, which the index only keeps in lossy form: `base` supplies them, as a
 path to a file in the `analyze.base_path` layout or as an in-memory array (a CSR triple for a
 sparse index) written to a temporary file for the duration of the call. Only SINDI consumes it —
-it then reports `recall_base` and the other base-dependent metrics, exactly like the
+it then reports `recall_base` and the other base-dependent metrics, exactly like the (deprecated)
 `analyze_index` tool; passing `base` for another index raises `ValueError`. `parameters` carries
 the search parameters those metrics use.
 
