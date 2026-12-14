@@ -266,6 +266,8 @@ SINDI_V2 按 `window_size` 个内部 ID 将文档切分为固定窗口，使单�
 
 ## 约束与常见问题
 
+使用 `async_io` 存储时，请参阅[异步写入持久化](../scenarios/disk_search.md#异步写入持久化)，了解同步时机与延迟写回错误。
+
 - **快照格式不可互换**：`"sindi_v2"`（term-first）与 `"sindi"`（window-first）的持久化格式不同，加载时必须与构建时的工厂名称严格一致。
 - **直接构建需显式指定可写 `term_io`**：`"term_io"` 默认是供外部 Reader 挂载的只读 `{"type": "reader_io"}`；内存构建请设为 `{"type": "memory_io"}`，落盘构建请设为带 `"file_path"` 的 `"buffer_io"`、`"mmap_io"` 或 `"async_io"`。
 - **不支持 `Remove` 与 `UpdateVector`**：调用 `Remove` 或 `UpdateVector` 会返回 `UNSUPPORTED_INDEX_OPERATION`。增量 `Add` 仅在 `immutable: false`、`term_io: {"type": "memory_io"}` 且 `rerank_type` 非 `"dmq8"` 时可用；如需屏蔽已删除文档，请在检索侧传入 `Filter` 或 `Bitset`。

@@ -72,7 +72,29 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
         if (this->mci_parameters_.enabled) {
             return this->force_remove_with_mci(ids);
         }
+        // Commit-before-destroy, under the exclusive mutation lock: an Add or
+        // UpdateVector holding only the shared force-remove lock can arm a
+        // deferred precise write AFTER a pre-lock flush and BEFORE removal
+        // starts - with build_by_base that deferred row is what move_id later
+        // reads through FixedLayout::Acquire. Acquire the exclusive
+        // force_remove_mutex_ FIRST so no writer can commit a new pending
+        // record behind this flush, then drain the deferred writes while
+        // every label and code row is still intact. A deferred ENOSPC/EIO
+        // latches here instead of halfway through the removal. In-memory and
+        // already-committed stores no-op.
         std::unique_lock<std::shared_mutex> wlock(this->force_remove_mutex_);
+        {
+            std::shared_lock<std::shared_mutex> codes_lock(this->persistent_codes_mutex_);
+            if (this->basic_flatten_codes_ != nullptr) {
+                this->basic_flatten_codes_->Flush();
+            }
+            if (this->high_precise_codes_ != nullptr) {
+                this->high_precise_codes_->Flush();
+            }
+            if (this->raw_vector_ != nullptr) {
+                this->raw_vector_->Flush();
+            }
+        }
         for (const auto& id : ids) {
             delete_count += this->force_remove_one(id);
         }
@@ -199,6 +221,9 @@ HGraph::graph_force_remove_one(const InnerIdType& inner_id,
 
     Vector<InnerIdType> empty_neighbor(allocator_);
     graph->InsertNeighborsById(inner_id, empty_neighbor);
+    // Drain the cleared adjacency before retiring the label. Otherwise a non-tail
+    // move can first surface this write failure while reading the destination.
+    graph->Flush();
 }
 
 void
@@ -211,6 +236,16 @@ HGraph::move_id(InnerIdType from, InnerIdType to) {
     auto move_codes = [&](const FlattenInterfacePtr& codes, uint8_t mask) {
         destination_pending |= mask;
         codes->Move(from, to);
+        // Commit the moved store BEFORE clearing its pending bit and before
+        // any graph edge or label redirect is published. With lazy fdatasync
+        // the relocation write at `to` can be deferred: keeping the bit set
+        // until the commit succeeds preserves the original eager-failure
+        // contract (the write used to fail inside Move itself while the bit
+        // was armed), so a deferred writeback error leaves the bit on and
+        // the pending-codes re-read later re-reports it, instead of
+        // stranding the surviving label at a replacement whose writeback can
+        // fail after the graph links and the label were already moved.
+        codes->Flush();
         destination_pending = (destination_pending & ~mask) | (source_pending & mask);
     };
     move_codes(basic_flatten_codes_,
@@ -279,6 +314,24 @@ HGraph::force_remove_one(int64_t label) {
         this->label_table_->ForceRemove(label, inner_id);
         if (swap_id != inner_id) {
             this->move_id(swap_id, inner_id);
+            // Commit the relocated record before its source row is retired.
+            // move_id wrote the surviving vector to its new offset; with lazy
+            // fdatasync that replacement could still be sitting in the buffer
+            // when shrink_to_fit truncates the tail rows (the original source
+            // record). A delayed writeback failure would then leave the
+            // surviving vector with no valid copy anywhere. Flushing here,
+            // inside the same codes lock that serialized the move, makes the
+            // replacement durable before any truncation can observe it.
+            // No-op for in-memory and already-committed stores.
+            if (this->basic_flatten_codes_ != nullptr) {
+                this->basic_flatten_codes_->Flush();
+            }
+            if (this->high_precise_codes_ != nullptr) {
+                this->high_precise_codes_->Flush();
+            }
+            if (this->raw_vector_ != nullptr) {
+                this->raw_vector_->Flush();
+            }
         }
         this->pending_code_writes_.erase(swap_id);
     }

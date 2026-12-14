@@ -48,6 +48,7 @@
 #include "io/reader_io/reader_io_parameter.h"
 #include "io/user_defined_io/user_defined_io_parameter.h"
 #include "typing.h"
+#include "utils/merge_rollback.h"
 #include "utils/util_functions.h"
 #include "utils/visited_list.h"
 #include "vsag/options.h"
@@ -448,6 +449,22 @@ HGraph::Tune(const std::string& parameters, bool disable_future_tuning) {
     // Acquire exclusive global lock to atomically swap flatten codes,
     // preventing concurrent searches from accessing partially updated state.
     {
+        // Commit-before-publish: make every rebuilt disk store durable BEFORE
+        // the swap discards the old stores. With lazy fdatasync, a rebuilt
+        // async_io store carries deferred buffered writes; a delayed ENOSPC/EIO
+        // must surface here, while the old codes are still complete and Tune
+        // has not reported success. Otherwise the failure would poison the
+        // only remaining codes on the first read after the swap. In-memory
+        // stores (and untuned slots that kept the old storage) no-op.
+        new_basic->Flush();
+        if (not drop_precise_codes and new_precise != nullptr) {
+            new_precise->Flush();
+        }
+        if (new_raw != nullptr) {
+            // Untuned slots keep the old storage; flushing them too is
+            // conservative and harmless (in-memory no-op).
+            new_raw->Flush();
+        }
         std::scoped_lock locks(this->global_mutex_, this->persistent_codes_mutex_);
         auto param = std::dynamic_pointer_cast<HGraphParameter>(create_param_ptr_);
         basic_flatten_codes_ = new_basic;
@@ -768,6 +785,23 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     // slot is unsafe even if another code store could serve as a complete Tune source.
     CHECK_ARGUMENT(this->pending_code_writes_.empty(),
                    "HGraph Merge requires complete code writes in the destination");
+    // Surface destination write failures before resizing or copying.
+    {
+        std::shared_lock<std::shared_mutex> codes_lock(this->persistent_codes_mutex_);
+        if (this->basic_flatten_codes_ != nullptr) {
+            this->basic_flatten_codes_->Flush();
+        }
+        if (this->high_precise_codes_ != nullptr) {
+            this->high_precise_codes_->Flush();
+        }
+        if (this->raw_vector_ != nullptr) {
+            this->raw_vector_->Flush();
+        }
+    }
+    this->bottom_graph_->Flush();
+    for (const auto& route_graph : this->route_graphs_) {
+        route_graph->Flush();
+    }
     for (const auto& unit : merge_units) {
         const auto implementation = std::dynamic_pointer_cast<IndexImpl<HGraph>>(unit.index);
         CHECK_ARGUMENT(implementation != nullptr, "HGraph Merge requires HGraph inputs");
@@ -778,8 +812,25 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
                        "cannot merge HGraph with different support_duplicate settings");
         CHECK_ARGUMENT(not other->using_dedup_storage(),
                        "HGraph deduplicate_storage does not support Merge");
+        // Reject source write failures before copying rows or publishing labels.
+        {
+            std::shared_lock<std::shared_mutex> codes_lock(other->persistent_codes_mutex_);
+            if (other->basic_flatten_codes_ != nullptr) {
+                other->basic_flatten_codes_->Flush();
+            }
+            if (other->high_precise_codes_ != nullptr) {
+                other->high_precise_codes_->Flush();
+            }
+            if (other->raw_vector_ != nullptr) {
+                other->raw_vector_->Flush();
+            }
+        }
+        other->bottom_graph_->Flush();
+        for (const auto& route_graph : other->route_graphs_) {
+            route_graph->Flush();
+        }
     }
-    int64_t total_count = this->GetNumElements();
+    int64_t total_count = this->total_count_.load();
     for (const auto& unit : merge_units) {
         total_count += unit.index->GetNumElements();
     }
@@ -790,25 +841,70 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
         const auto other_index = std::dynamic_pointer_cast<HGraph>(
             std::dynamic_pointer_cast<IndexImpl<HGraph>>(merge_unit.index)->GetInnerIndex());
         auto logical_bias = this->total_count_.load(std::memory_order_acquire);
-        if (total_count_ == 0) {
-            this->entry_point_id_ = other_index->entry_point_id_;
+        const auto old_base_count = basic_flatten_codes_->TotalCount();
+        const auto old_precise_count =
+            has_precise_reorder() ? high_precise_codes_->TotalCount() : 0;
+        std::vector<std::function<void()>> undo_graphs;
+        const auto old_route_graph_count = this->route_graphs_.size();
+        const auto rollback_unpublished_rows = [&]() {
+            // Merge requires exclusive destination ownership. Retire the failed
+            // unit from every logical view, including partially mapped labels.
+            this->basic_flatten_codes_->RestoreTotalCount(old_base_count);
+            if (has_precise_reorder()) {
+                this->high_precise_codes_->RestoreTotalCount(old_precise_count);
+            }
+            for (auto it = undo_graphs.rbegin(); it != undo_graphs.rend(); ++it) {
+                TryMergeRollback("HGraph adjacency", *it);
+            }
+            while (route_graphs_.size() > old_route_graph_count) {
+                route_graphs_.pop_back();
+            }
+        };
+        try {
+            basic_flatten_codes_->MergeOther(other_index->basic_flatten_codes_, logical_bias);
+            if (has_precise_reorder()) {
+                high_precise_codes_->MergeOther(other_index->high_precise_codes_, logical_bias);
+            }
+            undo_graphs.push_back(
+                bottom_graph_->PrepareMergeRollback(other_index->bottom_graph_, logical_bias));
+            bottom_graph_->MergeOther(other_index->bottom_graph_, logical_bias);
+            if (route_graphs_.size() < other_index->route_graphs_.size()) {
+                route_graphs_.push_back(this->generate_one_route_graph());
+            }
+            for (int j = 0; j < std::min(other_index->route_graphs_.size(), route_graphs_.size());
+                 ++j) {
+                if (static_cast<uint64_t>(j) < old_route_graph_count) {
+                    undo_graphs.push_back(route_graphs_[j]->PrepareMergeRollback(
+                        other_index->route_graphs_[j], logical_bias));
+                }
+                route_graphs_[j]->MergeOther(other_index->route_graphs_[j], logical_bias);
+            }
+            const auto commit_before_publish = [this]() {
+                this->basic_flatten_codes_->Flush();
+                if (this->has_precise_reorder()) {
+                    this->high_precise_codes_->Flush();
+                }
+                if (this->raw_vector_ != nullptr) {
+                    this->raw_vector_->Flush();
+                }
+                this->bottom_graph_->Flush();
+                for (const auto& graph : this->route_graphs_) {
+                    graph->Flush();
+                }
+            };
+            // Every incoming row, including route edges, is committed before any
+            // new label is published. id_map retains its incremental semantics.
+            label_table_->MergeOther(
+                other_index->label_table_, merge_unit.id_map_func, commit_before_publish);
+            if (total_count_ == 0) {
+                this->entry_point_id_ = other_index->entry_point_id_;
+            }
+            this->total_count_ += other_index->GetNumElements();
+            this->PublishThroughTotalCount();
+        } catch (...) {
+            rollback_unpublished_rows();
+            throw;
         }
-        basic_flatten_codes_->MergeOther(other_index->basic_flatten_codes_, logical_bias);
-        label_table_->MergeOther(other_index->label_table_, merge_unit.id_map_func);
-        if (has_precise_reorder()) {
-            high_precise_codes_->MergeOther(other_index->high_precise_codes_, logical_bias);
-        }
-        bottom_graph_->MergeOther(other_index->bottom_graph_, logical_bias);
-        if (route_graphs_.size() < other_index->route_graphs_.size()) {
-            route_graphs_.push_back(this->generate_one_route_graph());
-        }
-        for (int j = 0; j < std::min(other_index->route_graphs_.size(), route_graphs_.size());
-             ++j) {
-            route_graphs_[j]->MergeOther(other_index->route_graphs_[j], logical_bias);
-        }
-        this->total_count_ += other_index->GetNumElements();
-        // Merged ids are fully built before being handed over, so they are immediately visible.
-        this->PublishThroughTotalCount();
     }
     if (this->odescent_param_ == nullptr) {
         odescent_param_ = std::make_shared<ODescentParameter>();
@@ -837,6 +933,16 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
         sparse_odescent_builder.Build(ids, graph);
         sparse_odescent_builder.SaveGraph(graph);
         this->entry_point_id_ = ids.back();
+    }
+    // Drain the final disk-backed graph rewrites before returning: with
+    // graph_io_type=async_io the neighbor-list truncation loop and both
+    // ODescent SaveGraph passes leave deferred adjacency writes on the
+    // destination graphs. Merge must not report success while a later
+    // first-read flush can still surface an unobserved writeback failure
+    // for published, searchable rows. No-op for in-memory graph IOs.
+    this->bottom_graph_->Flush();
+    for (const auto& graph : this->route_graphs_) {
+        graph->Flush();
     }
     if (this->mci_parameters_.enabled) {
         this->build_mci_clique_index();

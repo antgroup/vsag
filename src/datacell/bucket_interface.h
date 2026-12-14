@@ -14,6 +14,8 @@
 // limitations under the License.
 
 #pragma once
+
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -252,8 +254,26 @@ public:
     virtual void
     ExportModel(const BucketInterfacePtr& other) const = 0;
 
+    // Merge appends rows under exclusive ownership. Keep an undo action until
+    // the corresponding labels have all been mapped successfully.
+    virtual std::function<void()>
+    PrepareMergeRollback() {
+        return [] {};
+    }
+
     virtual void
     MergeOther(const BucketInterfacePtr& other, InnerIdType bias) = 0;
+
+    /// Synchronous durability boundary for disk-backed bucket stores whose
+    /// writes defer their flush (async_io buckets wrapped in
+    /// NonContinuousIO). Flushes every bucket IO's pending buffered writes
+    /// now and latches hard failures, so a deferred ENOSPC/EIO surfaces
+    /// BEFORE the caller mutates any destination state (IVF merge) instead
+    /// of halfway through the first source Acquire. Defaulted to a no-op;
+    /// in-memory bucket stores have no deferred state.
+    virtual void
+    Flush() {
+    }
 
     virtual void
     SetStrategy(const IVFPartitionStrategyPtr& strategy) {

@@ -72,11 +72,13 @@ public:
 
     [[nodiscard]] bool
     ReadAt(uint64_t offset, uint64_t size, uint8_t* destination) const {
+        durability_.BeforeRead(file_.WriteFd());
         return single_read_.ReadAt(file_, offset, size, destination);
     }
 
     [[nodiscard]] bool
     ReadMany(const ReadRequest* requests, uint64_t count) const {
+        durability_.BeforeRead(file_.WriteFd());
         return batch_read_.ReadMany(file_, single_read_, requests, count);
     }
 
@@ -85,22 +87,26 @@ public:
                        const uint64_t* sizes,
                        const uint64_t* offsets,
                        uint64_t count) const {
+        durability_.BeforeRead(file_.WriteFd());
         return batch_read_.ReadManyContiguous(
             file_, single_read_, destination, sizes, offsets, count);
     }
 
     [[nodiscard]] Operation
     SubmitReads(const ReadRequest* requests, uint64_t count) const {
+        durability_.BeforeRead(file_.WriteFd());
         return batch_read_.SubmitReads(file_, single_read_, requests, count);
     }
 
     [[nodiscard]] Lease
     Acquire(uint64_t offset, uint64_t size) const {
+        durability_.BeforeRead(file_.WriteFd());
         return single_read_.Acquire(file_, allocator_, offset, size);
     }
 
     [[nodiscard]] const uint8_t*
     LegacyRead(uint64_t offset, uint64_t size, bool& need_release) const {
+        durability_.BeforeRead(file_.WriteFd());
         return single_read_.LegacyRead(file_, allocator_, offset, size, need_release);
     }
 
@@ -143,6 +149,14 @@ public:
         file_.RecordWriteEnd(offset + size);
     }
 
+    /// Synchronous commit boundary: flush (and latch failures of) all pending
+    /// buffered writes of this file now. Replacement-style updates call this
+    /// before discarding their recovery copies; see the durability policies.
+    void
+    FlushPendingWrites() {
+        durability_.CommitNow(file_.WriteFd());
+    }
+
     void
     ResizePhysical(uint64_t size) {
         file_.Truncate(size);
@@ -181,7 +195,7 @@ private:
     Allocator* allocator_{nullptr};
     SingleReadPolicy single_read_;
     BatchReadPolicy batch_read_;
-    DurabilityPolicy durability_;
+    mutable DurabilityPolicy durability_;
 };
 
 }  // namespace vsag

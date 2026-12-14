@@ -26,11 +26,17 @@
 
 #include "algorithm/hgraph/hgraph.h"
 #include "datacell/compressed_graph_datacell_parameter.h"
+#include "datacell/flatten_datacell.h"
+#include "datacell/graph_datacell.h"
 #include "datacell/graph_datacell_parameter.h"
 #include "framework/test_reader.h"
 #include "impl/allocator/safe_allocator.h"
 #include "index/index_impl.h"
+#include "io/memory_block_io/memory_block_io.h"
+#include "io/memory_block_io/memory_block_io_parameter.h"
 #include "io/reader_io/reader_io_parameter.h"
+#include "quantization/fp32_quantizer.h"
+#include "quantization/fp32_quantizer_parameter.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "unittest.h"
@@ -210,6 +216,81 @@ public:
     void
     SetPublishedCount(HGraph& destination, InnerIdType count) {
         destination.published_count_.store(count);
+    }
+
+    void
+    SetBase(HGraph& graph, const FlattenInterfacePtr& codes) {
+        graph.basic_flatten_codes_ = codes;
+    }
+
+    bool
+    HasLabel(HGraph& graph, int64_t label) {
+        return graph.label_table_->CheckLabel(label);
+    }
+
+    InnerIdType
+    BaseCount(HGraph& graph) {
+        return graph.basic_flatten_codes_->TotalCount();
+    }
+
+    uint64_t
+    LabelCount(HGraph& graph) {
+        return graph.label_table_->GetTotalCount();
+    }
+
+    InnerIdType
+    TotalCount(const HGraph& graph) {
+        return graph.total_count_.load();
+    }
+
+    GraphInterfacePtr
+    FailBottomCommit(HGraph& destination,
+                     const IndexCommonParam& common,
+                     bool reverse,
+                     bool partial) {
+        class FailingGraph : public GraphDataCell<MemoryBlockIO> {
+        public:
+            using GraphDataCell<MemoryBlockIO>::GraphDataCell;
+
+            void
+            Flush() override {
+                GraphDataCell<MemoryBlockIO>::Flush();
+                if (armed_ && !partial_ && TotalCount() > original_count_) {
+                    armed_ = false;
+                    throw VsagException(ErrorType::INTERNAL_ERROR,
+                                        "injected FGIM bottom flush failure");
+                }
+            }
+            void
+            InsertNeighborsById(InnerIdType id, const Vector<InnerIdType>& neighbors) override {
+                GraphDataCell<MemoryBlockIO>::InsertNeighborsById(id, neighbors);
+                if (armed_ && partial_ && id == original_count_) {
+                    armed_ = false;
+                    throw VsagException(ErrorType::INTERNAL_ERROR,
+                                        "injected FGIM bottom write failure");
+                }
+            }
+            bool armed_{true};
+            bool partial_{false};
+            InnerIdType original_count_{0};
+        };
+        const auto& old = destination.bottom_graph_;
+        auto parameter = std::make_shared<GraphDataCellParameter>();
+        parameter->max_degree_ = old->MaximumDegree();
+        parameter->init_max_capacity_ = 0;
+        parameter->io_parameter_ = std::make_shared<MemoryBlockIOParameter>();
+        parameter->use_reverse_edges_ = reverse;
+        auto graph = std::make_shared<FailingGraph>(parameter, common);
+        graph->partial_ = partial;
+        graph->original_count_ = old->TotalCount();
+        graph->Resize(old->MaxCapacity());
+        Vector<InnerIdType> neighbors(destination.allocator_);
+        for (InnerIdType id = 0; id < old->TotalCount(); ++id) {
+            old->GetNeighbors(id, neighbors);
+            graph->InsertNeighborsById(id, neighbors);
+        }
+        destination.bottom_graph_ = graph;
+        return graph;
     }
 
     void
@@ -1452,6 +1533,183 @@ TEST_CASE_METHOD(HGraphFGIMTest,
     REQUIRE(graph[0].size() == 2);
     REQUIRE(graph[0][0].id == 2);
     REQUIRE(graph[0][1].id == 3);
+}
+
+namespace {
+class FGIMCommitTestCell : public FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>,
+                                                  FixedLayout<MemoryBlockIO>> {
+public:
+    using Base =
+        FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryBlockIO>>;
+    FGIMCommitTestCell(const QuantizerParamPtr& quantizer,
+                       const IOParamPtr& io,
+                       const IndexCommonParam& common)
+        : Base(quantizer, io, common) {
+    }
+    void
+    InsertVector(const void* vector, InnerIdType idx) override {
+        Base::InsertVector(vector, idx);
+        if (on_copy_ && idx >= 5) {
+            on_copy_();
+        }
+    }
+
+    void
+    Flush() override {
+        Base::Flush();
+        if (fail_) {
+            throw VsagException(ErrorType::INTERNAL_ERROR, "injected FGIM flush failure");
+        }
+        if (on_commit_) {
+            on_commit_();
+        }
+    }
+    bool fail_{false};
+    std::function<void()> on_commit_;
+    std::function<void()> on_copy_;
+};
+}  // namespace
+
+TEST_CASE_METHOD(HGraphFGIMTest,
+                 "FGIM Merge does not publish new IDs when bottom graph flush fails",
+                 "[ut][hgraph][fgim][merge_flush]") {
+    auto destination = std::shared_ptr<HGraph>(MakeSource(5, 0, false, "fp32", false, false, true));
+    auto source = std::shared_ptr<HGraph>(MakeSource(5, 1));
+    const bool reverse = GENERATE(false, true);
+    const bool partial = GENERATE(false, true);
+    CAPTURE(reverse, partial);
+    const auto bottom = FailBottomCommit(*destination, common, reverse, partial);
+    const auto before = Capture(*destination);
+    auto check_edges = [&] {
+        const auto rows = Capture(*destination).neighbors;
+        std::vector<std::vector<InnerIdType>> expected(10);
+        for (InnerIdType id = 0; id < rows.size(); ++id) {
+            for (auto to : rows[id]) {
+                REQUIRE(to < rows.size());
+                if (reverse) {
+                    expected[to].push_back(id);
+                }
+            }
+        }
+        for (InnerIdType id = 0; id < expected.size(); ++id) {
+            Vector<InnerIdType> incoming(common.allocator_.get());
+            bottom->GetIncomingNeighbors(id, incoming);
+            std::sort(incoming.begin(), incoming.end());
+            REQUIRE(std::vector<InnerIdType>(incoming.begin(), incoming.end()) == expected[id]);
+        }
+    };
+    const auto routes = CaptureUpper(*destination);
+    auto wrapper = std::make_shared<IndexImpl<HGraph>>(destination, common);
+    auto result = wrapper->Merge({{std::make_shared<IndexImpl<HGraph>>(source, common), nullptr}});
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().message.find(partial ? "injected FGIM bottom write failure"
+                                                : "injected FGIM bottom flush failure") !=
+            std::string::npos);
+    REQUIRE(destination->PublishedCount() == 5);
+    REQUIRE(TotalCount(*destination) == 5);
+    REQUIRE(BaseCount(*destination) == 5);
+    REQUIRE(LabelCount(*destination) == 5);
+    REQUIRE_FALSE(HasLabel(*destination, 2004));
+    REQUIRE(CaptureUpper(*destination) == routes);
+    REQUIRE(bottom->TotalCount() == 5);
+    const auto after = Capture(*destination);
+    REQUIRE(after.neighbors == before.neighbors);
+    REQUIRE(after.labels == before.labels);
+    REQUIRE(after.vectors == before.vectors);
+    check_edges();
+    auto retry = wrapper->Merge({{std::make_shared<IndexImpl<HGraph>>(source, common), nullptr}});
+    REQUIRE(retry.has_value());
+    REQUIRE(destination->PublishedCount() == 10);
+    REQUIRE(bottom->TotalCount() == 10);
+    REQUIRE(HasLabel(*destination, 2004));
+    check_edges();
+}
+
+TEST_CASE_METHOD(HGraphFGIMTest,
+                 "FGIM Merge does not publish labels before code-store commit",
+                 "[ut][hgraph][fgim][merge_flush]") {
+    auto destination = std::shared_ptr<HGraph>(MakeSource(5, 0, false, "fp32", false, false, true));
+    auto source = std::shared_ptr<HGraph>(MakeSource(5, 1));
+    auto cell = std::make_shared<FGIMCommitTestCell>(std::make_shared<FP32QuantizerParameter>(),
+                                                     std::make_shared<MemoryBlockIOParameter>(),
+                                                     common);
+    std::vector<float> vector(common.dim_);
+    for (InnerIdType id = 0; id < destination->GetNumElements(); ++id) {
+        destination->GetVectorByInnerId(id, vector.data());
+        cell->Train(vector.data(), 1);
+        cell->InsertVector(vector.data(), id);
+    }
+    SetBase(*destination, cell);
+    bool copied = false;
+    bool committed = false;
+    cell->on_copy_ = [&] { copied = true; };
+    cell->on_commit_ = [&] {
+        if (not copied) {
+            return;
+        }
+        committed = true;
+        REQUIRE(LabelCount(*destination) == 5);
+        // Commit follows copying but precedes the new total_count_ store.
+        REQUIRE(destination->PublishedCount() == 5);
+        for (InnerIdType id = 5; id < 10; ++id) {
+            REQUIRE_FALSE(HasLabel(*destination, 2004 - (id - 5)));
+        }
+    };
+    auto wrapper = std::make_shared<IndexImpl<HGraph>>(destination, common);
+    auto result = wrapper->Merge({{std::make_shared<IndexImpl<HGraph>>(source, common), nullptr}});
+    REQUIRE(result.has_value());
+    REQUIRE(copied);
+    REQUIRE(committed);
+    REQUIRE(LabelCount(*destination) == 10);
+    REQUIRE(destination->GetNumElements() == 10);
+    for (InnerIdType id = 5; id < 10; ++id) {
+        REQUIRE(HasLabel(*destination, 2004 - (id - 5)));
+    }
+
+    auto second = std::shared_ptr<HGraph>(MakeSource(5, 2));
+    cell->on_commit_ = {};
+    const std::vector<MergeUnit> units{
+        {std::make_shared<IndexImpl<HGraph>>(second, common), nullptr}};
+    copied = false;
+    cell->fail_ = true;
+    result = wrapper->Merge(units);
+    REQUIRE(copied);
+    REQUIRE(cell->TotalCount() == 10);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().message.find("injected FGIM flush failure") != std::string::npos);
+    REQUIRE(LabelCount(*destination) == 10);
+    REQUIRE(destination->GetNumElements() == 10);
+    REQUIRE(destination->PublishedCount() == 10);
+    for (InnerIdType id = 10; id < 15; ++id) {
+        REQUIRE_FALSE(HasLabel(*destination, 3004 - (id - 10)));
+    }
+
+    cell->fail_ = false;
+    // Round-trip into a normal FP32/MemoryBlockIO cell, without the fault injector.
+    auto serialized = wrapper->Serialize();
+    REQUIRE(serialized.has_value());
+    auto restored = std::shared_ptr<HGraph>(MakeSource(0, 0, false, "fp32", false, false, true));
+    auto reader = std::make_shared<IndexImpl<HGraph>>(restored, common);
+    REQUIRE(reader->Deserialize(serialized.value()).has_value());
+    REQUIRE(BaseCount(*restored) == 10);
+    REQUIRE(LabelCount(*restored) == 10);
+    REQUIRE(restored->GetNumElements() == 10);
+    REQUIRE(restored->PublishedCount() == 10);
+    for (InnerIdType id = 0; id < 5; ++id) {
+        REQUIRE(HasLabel(*restored, 1004 - id));
+        REQUIRE(HasLabel(*restored, 2004 - id));
+        REQUIRE_FALSE(HasLabel(*restored, 3004 - id));
+    }
+
+    result = wrapper->Merge(units);
+    REQUIRE(result.has_value());
+    REQUIRE(cell->TotalCount() == 15);
+    REQUIRE(LabelCount(*destination) == 15);
+    REQUIRE(destination->GetNumElements() == 15);
+    REQUIRE(destination->PublishedCount() == 15);
+    for (InnerIdType id = 10; id < 15; ++id) {
+        REQUIRE(HasLabel(*destination, 3004 - (id - 10)));
+    }
 }
 
 }  // namespace vsag

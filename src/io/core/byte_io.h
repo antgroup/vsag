@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #include "io/common/io_parameter.h"
@@ -30,6 +31,15 @@
 namespace vsag {
 
 class PageCache;
+
+/// Compile-time probe: does the backend expose a synchronous durability
+/// boundary? Only disk backends with a flushable write path do.
+template <typename Backend, typename = void>
+struct HasFlushPendingWrites : std::false_type {};
+template <typename Backend>
+struct HasFlushPendingWrites<Backend,
+                             std::void_t<decltype(std::declval<Backend&>().FlushPendingWrites())>>
+    : std::true_type {};
 
 template <typename Backend, typename CachePolicy>
 class ByteIO {
@@ -122,6 +132,17 @@ public:
         backend_.WriteAt(offset, source, size);
         PublishSize(end);
         cache_.Invalidate(backend_, offset, size);
+    }
+
+    /// Synchronous durability boundary for replacement-style updates: flush
+    /// all pending buffered writes now (and latch hard failures). Forwarded
+    /// only when the backend supports it; in-memory backends have nothing to
+    /// commit, so the call is a no-op there.
+    void
+    Flush() {
+        if constexpr (HasFlushPendingWrites<Backend>::value) {
+            backend_.FlushPendingWrites();
+        }
     }
 
     void

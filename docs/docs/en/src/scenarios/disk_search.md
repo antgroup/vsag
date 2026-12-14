@@ -267,3 +267,7 @@ See [Multi-Vector Search](multi_vector_search.md) and [SIMQ](../indexes/simq.md)
 - [Persistence and Loading](persistence.md) — persist snapshots with `SerializeStreaming` / `Index::Load` and apply `LoadParameters` IO overrides.
 - [Index Lifecycle and Updates](index_lifecycle.md) — manage incremental `Add` / `Remove` updates and freeze read-only indexes with `SetImmutable()`.
 - [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md#evaluation-tool) and [Online Tuning (`Index::Tune`)](../tuning/diagnostics.md#online-tuning) — benchmark recall vs. disk latency and tune search parameters.
+
+## Async write durability
+
+With `async_io`, a successful write does not mean the data is on stable storage. VSAG defers `fdatasync` until a read reaches the same dirty backend or an explicit flush runs (for example, during serialization or merge). A query that skips that backend is not a durability barrier. Delayed writeback errors such as `ENOSPC` or `EIO` can surface at synchronization. Exiting before synchronization can lose recent writes; do not rely on process exit to flush them.

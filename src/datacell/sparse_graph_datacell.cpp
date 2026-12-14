@@ -250,6 +250,66 @@ SparseGraphDataCell::RecoverDeleteNeighborsById(vsag::InnerIdType id) {
     }
 }
 
+std::function<void()>
+SparseGraphDataCell::PrepareMergeRollback(const GraphInterfacePtr& source, InnerIdType bias) {
+    auto ids = source->GetIds();
+    for (auto& id : ids) {
+        id += bias;
+        CHECK_ARGUMENT(neighbors_.count(id) == 0, "merge would overwrite an existing route row");
+    }
+    return [this, ids = std::move(ids), count = TotalCount(), capacity = MaxCapacity()] {
+        for (auto id : ids) {
+            neighbors_.erase(id);
+            node_version_.erase(id);
+            if (reverse_edges_) {
+                reverse_edges_->ClearIncomingNeighbors(id);
+            }
+        }
+        total_count_ = count;
+        max_capacity_ = capacity;
+    };
+}
+
+std::function<void()>
+SparseGraphDataCell::PrepareRewriteRollback(InnerIdType end) {
+    const auto count = TotalCount();
+    const auto capacity = MaxCapacity();
+    CHECK_ARGUMENT(count <= end && end <= capacity, "invalid graph rewrite range");
+    // InsertNeighborsById can fail between updating reverse edges and storing the
+    // row. Replaying row diffs cannot repair that state. Build the entire undo
+    // state up front so even an allocation failure needs no new rows on rollback.
+    struct Snapshot {
+        decltype(neighbors_) rows;
+        decltype(node_version_) versions;
+        std::unique_ptr<ReverseEdge> incoming;
+    };
+    auto saved = std::make_shared<Snapshot>(
+        Snapshot{decltype(neighbors_)(allocator_), decltype(node_version_)(allocator_), nullptr});
+    saved->versions.insert(node_version_.begin(), node_version_.end());
+    if (reverse_edges_) {
+        saved->incoming = std::make_unique<ReverseEdge>(allocator_);
+    }
+    Vector<InnerIdType> incoming(allocator_);
+    for (const auto& [id, row] : neighbors_) {
+        CHECK_ARGUMENT(id < count, "graph rewrite requires dense IDs");
+        saved->rows.emplace(
+            id, std::make_unique<Vector<InnerIdType>>(row->begin(), row->end(), allocator_));
+        if (saved->incoming) {
+            reverse_edges_->GetIncomingNeighbors(id, incoming);
+            for (auto from : incoming) {
+                saved->incoming->AddReverseEdge(from, id);
+            }
+        }
+    }
+    return [this, count, capacity, saved] {
+        neighbors_.swap(saved->rows);
+        node_version_.swap(saved->versions);
+        reverse_edges_.swap(saved->incoming);
+        SetTotalCount(count);
+        SetMaxCapacity(capacity);
+    };
+}
+
 void
 SparseGraphDataCell::MergeOther(GraphInterfacePtr other, uint64_t bias) {
     auto other_graph = std::dynamic_pointer_cast<SparseGraphDataCell>(other);

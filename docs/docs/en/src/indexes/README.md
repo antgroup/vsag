@@ -66,3 +66,5 @@ Every index creation call takes a single JSON object containing top-level datase
 At query time, pass runtime knobs inside a JSON object keyed by the index family (such as `{"hgraph": {"ef_search": 100}}`, `{"ivf": {"scan_buckets_count": 32}}`, `{"sindi_v2": {"n_candidate": 100}}`, or `{"simq": {"coarse_k": 50, "rerank_k": 500}}`). Notice that `lazy_hgraph` accepts `"hgraph"` across both its flat and graph phases, while `brute_force` and `warp` accept root-level search keys (such as `{"parallelism": 4}`) or a `"brute_force"` sub-object. An optional root-level `"threshold"` float (sibling of the index search key) filters out `KnnSearch` hits whose final distance exceeds that upper bound.
 
 See [Core Concepts](../guide/core_concepts.md), [Quantization](../quantization/), and [Index Parameters](../resources/index_parameters.md) for cross-index parameter details.
+
+For `async_io` storage, see [Async write durability](../scenarios/disk_search.md#async-write-durability) for synchronization points and delayed write errors.

@@ -27,6 +27,7 @@
 #include "index/index_impl.h"
 #include "io/reader_io/reader_io.h"
 #include "simd/fp32_simd.h"
+#include "utils/merge_rollback.h"
 #include "vsag/constants.h"
 
 namespace vsag {
@@ -606,17 +607,16 @@ void
 HGraphFGIM::WriteBottomGraph(HGraph& destination, const FGIMKnnGraph& graph, uint64_t k) {
     ValidateStorage(destination);
     ValidateWritableGraph(destination);
-    // Merge prepares the full storage range before publishing the new nodes.
-    ValidateKnnGraph(graph, k, destination.total_count_.load());
+    // Merge prepares the codes before extending the label table and total count.
+    ValidateKnnGraph(graph, k, destination.basic_flatten_codes_->TotalCount());
     const bool valid_condition_2 = destination.bottom_graph_ != nullptr &&
                                    destination.bottom_graph_->MaximumDegree() >= k &&
                                    destination.bottom_graph_->MaxCapacity() >= graph.size();
     CHECK_ARGUMENT(valid_condition_2, "FGIM destination bottom graph capacity is insufficient");
-    const bool valid_condition_3 = destination.basic_flatten_codes_ != nullptr &&
-                                   destination.label_table_ != nullptr &&
-                                   destination.basic_flatten_codes_->TotalCount() == graph.size() &&
-                                   destination.label_table_->GetTotalCount() == graph.size() &&
-                                   destination.GetNumberRemoved() == 0;
+    const auto count = destination.total_count_.load();
+    const bool valid_condition_3 = destination.label_table_ != nullptr &&
+                                   destination.label_table_->GetTotalCount() == count &&
+                                   count <= graph.size();
     CHECK_ARGUMENT(valid_condition_3, "FGIM destination storage is not prepared");
     Vector<InnerIdType> neighbors(destination.allocator_);
     neighbors.reserve(k);
@@ -797,6 +797,60 @@ HGraphFGIM::Merge(HGraph& destination,
     destination.resize(offsets.back());
     global_lock.lock();
     Vector<float> vector(destination.dim_, destination.allocator_);
+    // InsertVector advances each store's count before labels are published. A failed
+    // append must not leave the code stores ahead of the label table.
+    const auto old_base_count = destination.basic_flatten_codes_->TotalCount();
+    const auto old_precise_count = destination.high_precise_codes_ != nullptr
+                                       ? destination.high_precise_codes_->TotalCount()
+                                       : 0;
+    const auto old_raw_count =
+        destination.raw_vector_ != nullptr ? destination.raw_vector_->TotalCount() : 0;
+    try {
+        for (uint64_t i = 0; i < sources.size(); ++i) {
+            const auto& source = *sources[i];
+            if (&source == &destination) {
+                continue;
+            }
+            for (InnerIdType local = 0; local < source.GetNumElements(); ++local) {
+                const auto merged = offsets[i] + local;
+                source.GetVectorByInnerId(local, vector.data());
+                destination.insert_persistent_codes_unlocked(vector.data(), merged);
+            }
+        }
+        // Publish no new label or total count until every copied code store commits.
+        destination.basic_flatten_codes_->Flush();
+        if (destination.high_precise_codes_ != nullptr) {
+            destination.high_precise_codes_->Flush();
+        }
+        if (destination.raw_vector_ != nullptr) {
+            destination.raw_vector_->Flush();
+        }
+        if (statistics != nullptr) {
+            statistics->storage_seconds = lap();
+        }
+        // The old graph is also a source. Restore it before releasing global_lock
+        // on both partial writes and a deferred failure of the final commit.
+        auto undo = destination.bottom_graph_->PrepareRewriteRollback(offsets.back());
+        try {
+            WriteBottomGraph(destination, graph, k);
+            destination.bottom_graph_->Flush();
+        } catch (...) {
+            TryMergeRollback("FGIM bottom graph", undo);
+            throw;
+        }
+        if (statistics != nullptr) {
+            statistics->bottom_write_seconds = lap();
+        }
+    } catch (...) {
+        destination.basic_flatten_codes_->RestoreTotalCount(old_base_count);
+        if (destination.high_precise_codes_ != nullptr) {
+            destination.high_precise_codes_->RestoreTotalCount(old_precise_count);
+        }
+        if (destination.raw_vector_ != nullptr) {
+            destination.raw_vector_->RestoreTotalCount(old_raw_count);
+        }
+        throw;
+    }
     for (uint64_t i = 0; i < sources.size(); ++i) {
         const auto& source = *sources[i];
         if (&source == &destination) {
@@ -804,24 +858,20 @@ HGraphFGIM::Merge(HGraph& destination,
         }
         for (InnerIdType local = 0; local < source.GetNumElements(); ++local) {
             const auto merged = offsets[i] + local;
-            source.GetVectorByInnerId(local, vector.data());
-            destination.insert_persistent_codes_unlocked(vector.data(), merged);
             destination.label_table_->Insert(merged, labels[merged]);
         }
     }
     destination.total_count_.store(offsets.back());
-    // Queries remain excluded by global_lock while the rebuilt links are installed.
-    if (statistics != nullptr) {
-        statistics->storage_seconds = lap();
-    }
-    WriteBottomGraph(destination, graph, k);
     destination.PublishThroughTotalCount();
     if (statistics != nullptr) {
-        statistics->bottom_write_seconds = lap();
+        statistics->storage_seconds += lap();
     }
     RebuildUpperLayers(destination);
     if (statistics != nullptr) {
         statistics->upper_seconds = lap();
+    }
+    for (const auto& route_graph : destination.route_graphs_) {
+        route_graph->Flush();
     }
 }
 
