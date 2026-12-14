@@ -79,7 +79,7 @@ The following metadata fields belong to full reports and are absent from
 | `use_reorder` | bool | Whether reorder was active |
 | `filter_active` | bool | Whether a filter was active |
 | `termination_reason` | string | none, lower_bound_reached, hops_limit_reached, timeout, distance_early_stop |
-| `total_hops` | int | Total search hops |
+| `total_hops` | int | Search hops on the bottom graph (route-layer descent is not counted) |
 | `total_distance_computations` | int | Total distance evaluations |
 | `available_diagnoses` | [string] | All diagnoses the engine can emit |
 | `available_events` | [string] | Events this index supported for this search |

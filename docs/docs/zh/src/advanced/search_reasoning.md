@@ -76,7 +76,7 @@ if (!results.has_value()) {
 | `use_reorder` | bool | 是否启用了重排序 |
 | `filter_active` | bool | 是否启用了过滤器 |
 | `termination_reason` | string | none, lower_bound_reached, hops_limit_reached, timeout, distance_early_stop |
-| `total_hops` | int | 总搜索跳数 |
+| `total_hops` | int | 底层图的搜索跳数（不含上层路由下降） |
 | `total_distance_computations` | int | 总距离计算次数 |
 | `available_diagnoses` | [string] | 引擎可产生的所有诊断类型 |
 | `available_events` | [string] | 本次搜索中索引支持的事件 |

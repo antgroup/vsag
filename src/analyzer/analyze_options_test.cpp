@@ -168,6 +168,80 @@ TEST_CASE("AnalyzeOptions Parse", "[AnalyzeOptions]") {
     }
 }
 
+TEST_CASE("AnalyzeOptions Parse missed recall", "[AnalyzeOptions]") {
+    SECTION("Absent by default") {
+        const auto options = vsag::AnalyzeOptions::Parse(R"({"hgraph":{"ef_search":64}})");
+        REQUIRE_FALSE(options.missed_recall.enable);
+        REQUIRE(options.missed_recall.max_queries == 100);
+        REQUIRE(options.missed_recall.max_details == 20);
+        REQUIRE_FALSE(options.HasMissedRecall());
+    }
+
+    SECTION("Enable only keeps the defaults") {
+        const auto options = vsag::AnalyzeOptions::Parse(R"({"analyze":{"missed_recall":{}}})");
+        REQUIRE_FALSE(options.missed_recall.enable);
+        const auto enabled =
+            vsag::AnalyzeOptions::Parse(R"({"analyze":{"missed_recall":{"enable":true}}})");
+        REQUIRE(enabled.missed_recall.enable);
+        REQUIRE(enabled.missed_recall.max_queries == 100);
+        REQUIRE(enabled.missed_recall.max_details == 20);
+        REQUIRE(enabled.HasMissedRecall());
+        REQUIRE_FALSE(enabled.HasAnyPath());
+    }
+
+    SECTION("Every field is parsed") {
+        const auto options = vsag::AnalyzeOptions::Parse(
+            R"({"analyze":{"missed_recall":{"enable":true,"max_queries":7,"max_details":0}}})");
+        REQUIRE(options.missed_recall.enable);
+        REQUIRE(options.missed_recall.max_queries == 7);
+        REQUIRE(options.missed_recall.max_details == 0);
+    }
+
+    SECTION("Unknown fields are ignored") {
+        const auto options = vsag::AnalyzeOptions::Parse(
+            R"({"analyze":{"missed_recall":{"enable":true,"future":1}}})");
+        REQUIRE(options.missed_recall.enable);
+    }
+
+    SECTION("Paths and missed recall coexist") {
+        const auto options = vsag::AnalyzeOptions::Parse(
+            R"({"analyze":{"groundtruth_path":"/gt","missed_recall":{"enable":true}}})");
+        REQUIRE(options.groundtruth_path == "/gt");
+        REQUIRE(options.HasMissedRecall());
+    }
+
+    SECTION("Non-object value is rejected") {
+        const auto check = [](const std::string& params, const std::string& field) {
+            try {
+                vsag::AnalyzeOptions::Parse(params);
+                FAIL("expected VsagException");
+            } catch (const vsag::VsagException& exception) {
+                REQUIRE(exception.error_.type == vsag::ErrorType::INVALID_ARGUMENT);
+                INFO("message: " << exception.what());
+                REQUIRE(std::string(exception.what()).find(field) != std::string::npos);
+            }
+        };
+        check(R"({"analyze":{"missed_recall":true}})", "analyze.missed_recall");
+        check(R"({"analyze":{"missed_recall":"on"}})", "analyze.missed_recall");
+        check(R"({"analyze":{"missed_recall":{"enable":1}}})", "analyze.missed_recall.enable");
+        check(R"({"analyze":{"missed_recall":{"enable":"true"}}})", "analyze.missed_recall.enable");
+        check(R"({"analyze":{"missed_recall":{"max_queries":0}}})",
+              "analyze.missed_recall.max_queries");
+        check(R"({"analyze":{"missed_recall":{"max_queries":-1}}})",
+              "analyze.missed_recall.max_queries");
+        check(R"({"analyze":{"missed_recall":{"max_queries":1.5}}})",
+              "analyze.missed_recall.max_queries");
+        check(R"({"analyze":{"missed_recall":{"max_queries":"3"}}})",
+              "analyze.missed_recall.max_queries");
+        check(R"({"analyze":{"missed_recall":{"max_details":-1}}})",
+              "analyze.missed_recall.max_details");
+        check(R"({"analyze":{"missed_recall":{"max_details":0.5}}})",
+              "analyze.missed_recall.max_details");
+        check(R"({"analyze":{"missed_recall":{"max_details":"2"}}})",
+              "analyze.missed_recall.max_details");
+    }
+}
+
 TEST_CASE("AnalyzeOptions HasAnyPath", "[AnalyzeOptions]") {
     SECTION("Empty options") {
         vsag::AnalyzeOptions options;
@@ -214,6 +288,44 @@ TEST_CASE("ReportUnsupportedAnalyzeOptions", "[AnalyzeOptions]") {
         vsag::ReportUnsupportedAnalyzeOptions(
             stats, options, vsag::AnalyzeOptionSupport{false, false, false, "unused"});
         REQUIRE(stats.GetInnerJson()->empty());
+    }
+
+    SECTION("Missed recall uses the contract reason") {
+        vsag::AnalyzeOptions options;
+        options.missed_recall.enable = true;
+        vsag::JsonType stats;
+        vsag::ReportUnsupportedAnalyzeOptions(
+            stats, options, vsag::AnalyzeOptionSupport{true, true, true, ""});
+        REQUIRE(stats["_analysis"]["skipped"]["missed_recall"].GetString() ==
+                vsag::MISSED_RECALL_UNSUPPORTED_REASON);
+        REQUIRE_FALSE(stats["_analysis"]["skipped"].Contains("base_path"));
+    }
+
+    SECTION("Missed recall support and disablement write nothing") {
+        vsag::AnalyzeOptions options;
+        options.missed_recall.enable = true;
+        vsag::JsonType supported;
+        auto support = vsag::AnalyzeOptionSupport{true, true, true, ""};
+        support.missed_recall = true;
+        vsag::ReportUnsupportedAnalyzeOptions(supported, options, support);
+        REQUIRE(supported.GetInnerJson()->empty());
+
+        options.missed_recall.enable = false;
+        vsag::JsonType disabled;
+        vsag::ReportUnsupportedAnalyzeOptions(
+            disabled, options, vsag::AnalyzeOptionSupport{true, true, true, ""});
+        REQUIRE(disabled.GetInnerJson()->empty());
+    }
+
+    SECTION("Missed recall reason can be overridden") {
+        vsag::AnalyzeOptions options;
+        options.missed_recall.enable = true;
+        auto support = vsag::AnalyzeOptionSupport{true, true, true, "generic reason"};
+        support.missed_recall_reason = "index specific reason";
+        vsag::JsonType stats;
+        vsag::ReportUnsupportedAnalyzeOptions(stats, options, support);
+        REQUIRE(stats["_analysis"]["skipped"]["missed_recall"].GetString() ==
+                "index specific reason");
     }
 
     SECTION("Mixed options with per-option reason override") {

@@ -1198,8 +1198,6 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             }
             reasoning_ctx->SetTrueDistance(inner_id, dist);  // [reasoning]
         }
-
-        ctx.reasoning_ctx = reasoning_ctx.get();
     }
 
     if (this->entry_point_id_ == INVALID_ENTRY_POINT) {
@@ -1582,6 +1580,13 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             if (search_param.time_cost != nullptr and prepared_filter == nullptr) {
                 search_param.time_cost->Reset();
             }
+        }
+
+        // The reasoning trace explains the bottom-graph search only. The route graphs above it
+        // descend greedily with ef = 1, so recording there would mark expected labels as visited
+        // or evicted although the bottom graph never treats them as candidates.
+        if (reasoning_ctx != nullptr) {
+            ctx.reasoning_ctx = reasoning_ctx.get();  // [reasoning]
         }
 
         bool fused_search_finalized = false;
