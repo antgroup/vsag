@@ -14,14 +14,15 @@
 
 #pragma once
 
-#include "algorithm/bruteforce/bruteforce_parameter.h"
 #include "algorithm/hgraph/hgraph_parameter.h"
+#include "algorithm/lazy_index/lazy_parameter.h"
+#include "index_common_param.h"
 
 namespace vsag {
 
 DEFINE_POINTER(LazyHGraphParameter);
 
-class LazyHGraphParameter : public InnerIndexParameter {
+class LazyHGraphParameter : public LazyParameter {
 public:
     LazyHGraphParameter() = default;
 
@@ -35,9 +36,15 @@ public:
     CheckCompatibility(const ParamPtr& other) const override;
 
 public:
-    uint64_t transition_threshold{1000};
-    BruteForceParameterPtr flat_param{nullptr};
     HGraphParameterPtr graph_param{nullptr};
 };
+
+// Map the fixed exact flat storage and target HGraph parameters without a wrapper JSON roundtrip.
+// Preserve legacy canonicalization for configurations whose parameter JSON may be lossy.
+LazyHGraphParameterPtr
+MapLazyHGraphBackends(const JsonType& hgraph_json,
+                      uint64_t threshold,
+                      const IndexCommonParam& common_param,
+                      bool preserve_legacy_roundtrip);
 
 }  // namespace vsag

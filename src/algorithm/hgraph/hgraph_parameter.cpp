@@ -566,6 +566,11 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
     // From here on every parameter is optional and goes through the same presence-guarded reader,
     // so the only per-key code left is the range rule that applies to that one field.
     const auto& hgraph = params[INDEX_TYPE_HGRAPH];
+    // ef_search has already been validated. If it is the only key, all optional
+    // parameters retain their defaults and no optional-key lookup is necessary.
+    if (hgraph.GetInnerJson()->size() == 1) {
+        return obj;
+    }
 
     if (hgraph.Contains(HGRAPH_PARAMETER_EARLY_STOP)) {
         const auto& early_stop = hgraph[HGRAPH_PARAMETER_EARLY_STOP];

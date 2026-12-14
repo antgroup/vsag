@@ -337,6 +337,10 @@ InnerIndexInterface::Deserialize(const ReaderSet& reader_set) {
     if (reader_set.Contains(SERIAL_META_KEY)) {
         logger::debug("parse with new version format");
         const auto& meta_reader = reader_set.Get(SERIAL_META_KEY);
+        if (!meta_reader) {
+            throw VsagException(
+                ErrorType::INVALID_BINARY, "missing or null meta_reader for ", this->GetName());
+        }
         uint64_t size = meta_reader->Size();
         Binary binary{.data = std::shared_ptr<int8_t[]>(new int8_t[size]), .size = size};
         meta_reader->Read(0, size, binary.data.get());
@@ -354,6 +358,10 @@ InnerIndexInterface::Deserialize(const ReaderSet& reader_set) {
 
     try {
         auto index_reader = reader_set.Get(this->GetName());
+        if (!index_reader) {
+            throw VsagException(
+                ErrorType::INVALID_BINARY, "missing or null index_reader for ", this->GetName());
+        }
         auto func = [&](uint64_t offset, uint64_t len, void* dest) -> void {
             index_reader->Read(offset, len, dest);
         };
@@ -406,6 +414,13 @@ InnerIndexInterface::Deserialize(std::istream& in_stream) {
     try {
         IOStreamReader reader(in_stream);
 
+        uint64_t magic = 0;
+        if (reader.Length() >= sizeof(magic)) {
+            const auto cursor = reader.GetCursor();
+            StreamReader::ReadObj(reader, magic);
+            reader.Seek(cursor);
+            CHECK_ARGUMENT(magic != 0x4C415A59494E4458ULL, "lazy envelope requires a lazy index");
+        }
         auto footer = Footer::Parse(reader);
         if (footer != nullptr) {
             auto metadata = footer->GetMetadata();

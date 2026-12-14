@@ -525,6 +525,13 @@ IVF::read_streaming_body(StreamReader& reader,
 
 void
 IVF::Deserialize(StreamReader& reader) {
+    uint64_t magic = 0;
+    if (reader.Length() >= sizeof(magic)) {
+        const auto cursor = reader.GetCursor();
+        StreamReader::ReadObj(reader, magic);
+        reader.Seek(cursor);
+        CHECK_ARGUMENT(magic != 0x4C415A59494E4458ULL, "lazy envelope requires a lazy index");
+    }
     // try to deserialize footer (only in new version)
     auto footer = Footer::Parse(reader);
 

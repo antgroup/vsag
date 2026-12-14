@@ -509,6 +509,23 @@ BruteForce::SearchWithRequest(const SearchRequest& request) const {
 
 DatasetPtr
 BruteForce::SearchWithRequest(const SearchRequest& request, SearchMetrics* metrics) const {
+    return search_with_request(request, metrics, nullptr);
+}
+
+DatasetPtr
+BruteForce::SearchWithParsedParameters(const SearchRequest& request,
+                                       const BruteForceSearchParameters& parameters) const {
+    SearchMetrics metrics;
+    auto result = search_with_request(request, &metrics, &parameters);
+    CHECK_ARGUMENT(AttachSearchMetrics(result, std::move(metrics).Snapshot()),
+                   "search result does not support typed metrics");
+    return result;
+}
+
+DatasetPtr
+BruteForce::search_with_request(const SearchRequest& request,
+                                SearchMetrics* metrics,
+                                const BruteForceSearchParameters* parameters) const {
     ValidateSearchThreshold(request.threshold_);
     std::shared_lock read_lock(this->global_mutex_);
     auto* statistics = metrics == nullptr ? nullptr : &metrics->base;
@@ -557,7 +574,9 @@ BruteForce::SearchWithRequest(const SearchRequest& request, SearchMetrics* metri
     ExecutorPtr executor = nullptr;
     Filter* attr_filter = nullptr;
 
-    auto brute_force_params = BruteForceSearchParameters::FromJson(request.params_str_);
+    const auto brute_force_params = parameters != nullptr
+                                        ? *parameters
+                                        : BruteForceSearchParameters::FromJson(request.params_str_);
     FilterPtr ft =
         this->create_search_filter(request.filter_, brute_force_params.use_extra_info_filter);
 
@@ -833,11 +852,16 @@ float
 BruteForce::CalcDistanceById(const DatasetPtr& query,
                              int64_t id,
                              bool calculate_precise_distance) const {
-    if (not is_multi_vector_) {
+    const bool half =
+        data_type_ == DataTypes::DATA_TYPE_FP16 || data_type_ == DataTypes::DATA_TYPE_BF16;
+    if (!is_multi_vector_ && !half) {
         return InnerIndexInterface::CalcDistanceById(query, id, calculate_precise_distance);
     }
     CHECK_ARGUMENT(query != nullptr, "distance query must not be null");
     CHECK_ARGUMENT(query->GetNumElements() == 1, "single-ID distance requires one query");
+    if (!is_multi_vector_) {
+        CHECK_ARGUMENT(query->GetDim() == dim_, "distance query dimension mismatch");
+    }
     auto computer = this->make_search_computer(query);
     std::shared_lock global_lock(global_mutex_, std::defer_lock);
     std::shared_lock label_lock(label_lookup_mutex_, std::defer_lock);
@@ -856,6 +880,8 @@ BruteForce::CalcDistanceById(const float* vector,
                              int64_t id,
                              bool calculate_precise_distance) const {
     CHECK_ARGUMENT(not is_multi_vector_, "multi-vector distance requires a Dataset query");
+    CHECK_ARGUMENT(data_type_ == DataTypes::DATA_TYPE_FLOAT,
+                   "non-float32 distance requires a native Dataset query");
     CHECK_ARGUMENT(vector != nullptr, "distance query must not be null");
     // ForceRemove can move the last vector into this slot. Keep label mapping and code
     // storage stable through Query, using deadlock-safe acquisition as in the native path.
