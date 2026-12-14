@@ -16,6 +16,8 @@
 
 创建 Issue 或 PR 时，建议用 [VSAG Bot 命令](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#vsag-bot-slash-commands) 设置能确认的标签。Issue 创建后在评论里发命令；PR 作者可以直接在正文中各写一行 `/kind` 和 `/version`。不确定版本时留给维护者分诊。
 
+如果本次 PR 暂不处理 Bot 提出的某条 P1 意见，白名单维护者可以用 `/dismiss` 说明原因，详见[如何告知 Bot 暂不修改](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#deferring-a-review-finding)。
+
 ## 我该如何贡献
 
 ### 贡献代码

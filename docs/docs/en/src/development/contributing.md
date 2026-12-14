@@ -25,6 +25,10 @@ to set labels you know are correct. Use an Issue comment after filing, or put
 `/kind` and `/version` on separate lines in your own PR description. Leave an
 unknown release to triage.
 
+To explain why a P1 finding should not be addressed in this PR, see
+[Deferring a review finding](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#deferring-a-review-finding)
+for the maintainer-only `/dismiss` workflow.
+
 ## Contribution Flow
 
 > We use [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow) to

@@ -74,6 +74,7 @@ descriptions, put commands outside code blocks, quotes, and HTML comments.
 | `/assign [@user]`, `/unassign [@user]` | Add or remove an assignee; omit the username to act on yourself. | Contributors and above. |
 | `/handover [@user]` | Replace current assignees with one user, or yourself if omitted. | Contributors and above. |
 | `/review [#PR]` | Request an AI review of the current or specified PR. | Contributors and above. |
+| `/dismiss <reason>` | [Defer a P1 finding](#deferring-a-review-finding) in a direct reply to the bot's inline comment. | Allowlisted maintainers only. |
 | `/retest`, `/test all` | Rerun failed CI or all CI for the PR's current commit, respectively. | Contributors and above. |
 | `/investigate-versions` | Request an affected-version investigation on a `kind/bug` Issue. | Contributors and above. |
 | `/ai-fix` | Request an AI fix for an eligible Issue. | Contributors and above. |
@@ -83,6 +84,32 @@ collaborator, member, or owner. First-time contributors can use `/kind` but
 should leave other label changes to triage. Apart from the two PR description
 commands, use comments. Tasks such as AI Review and CI reruns also depend on
 the associated feature being available.
+
+### Deferring a review finding
+
+If a P1 finding from `@vsag-bot` should not be addressed in this PR, an
+allowlisted maintainer can record that decision for the next review.
+
+1. **Reply directly** to the bot's inline finding, not in the main PR
+   conversation. Start the reply with `/dismiss` and explain why. For example:
+
+   ```text
+   /dismiss The API explicitly allows any result order. Sorting would change the performance contract.
+   ```
+
+2. Click **Resolve conversation** on that thread. Resolving alone does not
+   explain the decision to the reviewer.
+3. To request another review of the same commit, post `/review` in the PR
+   conversation. Otherwise, wait for the next automatic review.
+
+The reviewer considers the latest direct maintainer reply on a resolved,
+non-outdated thread. It can omit the same P1 if the behavior, trigger and
+impact are unchanged. New evidence, different issues on the same line and P0
+findings still warrant review. To withdraw the decision, reopen the thread
+or post a new direct reply withdrawing it.
+
+`/dismiss` does not dismiss a GitHub review, start a review, approve the PR
+or bypass CI.
 
 ### General guidelines
 
