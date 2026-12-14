@@ -1238,6 +1238,19 @@ TEST_CASE("HGraph missed-recall analysis reports the documented schema", "[ut][a
         }
     }
 
+    SECTION("Parallel search leaves every miss unknown") {
+        const auto stats = analyze_full(index,
+                                        queries,
+                                        query_count,
+                                        dim,
+                                        topk,
+                                        params(R"(1,"parallelism":4)", R"("enable":true)"));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["missed_total"].GetUint64() > 0);
+        REQUIRE(missed["summary"]["unknown"]["count"].GetUint64() ==
+                missed["missed_total"].GetUint64());
+    }
+
     SECTION("max_queries limits the analyzed queries") {
         const auto stats = analyze_full(index,
                                         queries,
