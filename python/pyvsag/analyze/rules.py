@@ -34,22 +34,12 @@ from .report import Finding, Report
 #: Bump it whenever a rule is added, removed, re-scoped to other index types or
 #: given a different default threshold, so that reports produced by different
 #: releases can be told apart.
-RULES_VERSION = 1
+RULES_VERSION = 2
 
 HGRAPH = "hgraph"
-PYRAMID = "pyramid"
-SINDI = "sindi"
-SINDI_V2 = "sindi_v2"
-BRUTEFORCE = "bruteforce"
 
 _INDEX_TYPE_ALIASES = {
     "hgraph": HGRAPH,
-    "pyramid": PYRAMID,
-    "sindi": SINDI,
-    "sindi_v2": SINDI_V2,
-    "sindiv2": SINDI_V2,
-    "bruteforce": BRUTEFORCE,
-    "brute_force": BRUTEFORCE,
 }
 
 #: Statistics keys that indicate that the index contains measurable data.
@@ -68,9 +58,6 @@ _METRIC_KEYS = (
     "recall_query",
     "time_cost_query",
     "avg_distance_base",
-    "doc_prune_recall",
-    "quantization_recall",
-    "low_recall_nodes",
 )
 
 
@@ -93,7 +80,6 @@ class Thresholds:
     average_degree_warning: float = 4.0
     isolated_degree_ratio_warning: float = 0.05
     min_max_component_ratio: float = 0.99
-    pyramid_low_recall_nodes_warning: int = 1
 
 
 def threshold_names() -> Tuple[str, ...]:
@@ -193,19 +179,13 @@ def _metric(report, *keys) -> Optional[float]:
     return None
 
 
-#: Accepted spellings of the quantization metrics.  hgraph emits the
-#: ``quantization_bias_ratio`` / ``quantization_inversion_count_rate`` family
-#: (``src/analyzer/hgraph_analyzer.cpp``), while pyramid emits
-#: ``quantization_error_query`` / ``quantization_inversion_ratio_query``
-#: (``src/analyzer/pyramid_analyzer.cpp``).  The base-side spellings follow the
-#: same naming convention.
-_BIAS_BASE_KEYS = ("quantization_bias_ratio", "quantization_error")
-_BIAS_QUERY_KEYS = ("quantization_bias_ratio_query", "quantization_error_query")
-_INVERSION_BASE_KEYS = ("quantization_inversion_count_rate", "quantization_inversion_ratio")
-_INVERSION_QUERY_KEYS = (
-    "quantization_inversion_count_rate_query",
-    "quantization_inversion_ratio_query",
-)
+#: Quantization metric keys emitted by the HGraph analyzer
+#: (``src/analyzer/hgraph_analyzer.cpp``): base-side metrics in the stats and
+#: ``*_query`` metrics in the search analysis.
+_BIAS_BASE_KEYS = ("quantization_bias_ratio",)
+_BIAS_QUERY_KEYS = ("quantization_bias_ratio_query",)
+_INVERSION_BASE_KEYS = ("quantization_inversion_count_rate",)
+_INVERSION_QUERY_KEYS = ("quantization_inversion_count_rate_query",)
 
 
 def _named_number(data, keys) -> Optional[Tuple[str, float]]:
@@ -229,13 +209,7 @@ def _named_metric(report, keys) -> Optional[Tuple[str, float]]:
 
 
 def _quantization_measurements(report, base_keys, query_keys) -> List[Tuple[str, float]]:
-    """Return the quantization measurements of every scope.
-
-    The stats carry base-side values (unsuffixed) and may carry query-side
-    values (``*_query``).  Search analysis reports query-side values, with the
-    suffix (hgraph, pyramid) or without it (ivf, sindi); unsuffixed analysis
-    values are labelled ``<name> (analysis)`` to keep them apart from the base.
-    """
+    """Return the base-side (stats) and query-side (analysis) measurements."""
     measured = []
     stats_base = _named_number(report.stats, base_keys)
     if stats_base is not None:
@@ -243,9 +217,6 @@ def _quantization_measurements(report, base_keys, query_keys) -> List[Tuple[str,
     query = _named_metric(report, query_keys)
     if query is not None:
         measured.append(query)
-    analysis_base = _named_number(report.analysis, base_keys)
-    if analysis_base is not None:
-        measured.append(("%s (analysis)" % analysis_base[0], analysis_base[1]))
     return measured
 
 
@@ -257,17 +228,6 @@ def _fmt(value) -> str:
     if number.is_integer() and abs(number) < 1e15:
         return "%d" % int(number)
     return "%.6g" % number
-
-
-def _count_items(value) -> Optional[int]:
-    """Interpret a stats value as a number of entries, if possible."""
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (list, tuple, dict, set, frozenset)):
-        return len(value)
-    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-        return int(value)
-    return None
 
 
 def normalize_index_type(name) -> str:
@@ -283,7 +243,7 @@ def _is_empty_index(report) -> bool:
     total = _number(report.stats, "total_count")
     if total is not None:
         return total <= 0
-    if _has_metrics(report.stats) or _has_ivf_entries(report.stats):
+    if _has_metrics(report.stats):
         return False
     return not _has_measurements(report.analysis)
 
@@ -294,47 +254,9 @@ def _has_metrics(stats) -> bool:
     return any(key in stats for key in _METRIC_KEYS)
 
 
-def _has_ivf_entries(stats) -> bool:
-    """True when IVF statistics show at least one non-empty bucket.
-
-    ``IVF::GetStats()`` reports no ``total_count``; it emits ``bucket_num``
-    (per-bucket sizes) and ``bucket_radius`` only for non-empty buckets.
-    """
-    if not isinstance(stats, dict):
-        return False
-    if isinstance(stats.get("bucket_radius"), dict):
-        return True
-    largest = _number(stats.get("bucket_num"), "max")
-    return largest is not None and largest > 0
-
-
 def _has_measurements(analysis) -> bool:
     """True when the search analysis holds a numeric value for a known metric."""
     return any(_number(analysis, key) is not None for key in _METRIC_KEYS)
-
-
-def _hierarchy_entries(report) -> List[Tuple[str, dict]]:
-    """Return ``(name, stats)`` pairs for pyramid multi-hierarchy statistics.
-
-    With more than one hierarchy (or one named hierarchy) the C++ analyzer
-    reports the per-hierarchy numbers under ``stats["hierarchies"]``, a mapping
-    from hierarchy name to that hierarchy's statistics
-    (``src/analyzer/pyramid_analyzer.cpp``).
-    """
-    stats = report.stats if isinstance(report.stats, dict) else {}
-    hierarchies = stats.get("hierarchies")
-    if not isinstance(hierarchies, dict):
-        return []
-    return [
-        (str(name), value) for name, value in hierarchies.items() if isinstance(value, dict)
-    ]
-
-
-def _scoped_code(code: str, hierarchy) -> str:
-    """Suffix a finding code with the hierarchy name of a per-hierarchy finding."""
-    if hierarchy is None:
-        return code
-    return "%s:%s" % (code, hierarchy)
 
 
 def _check_empty_index(report: Report, thresholds: Thresholds) -> List[Finding]:
@@ -512,7 +434,7 @@ def _check_low_average_degree(report: Report, thresholds: Thresholds) -> List[Fi
     ]
 
 
-def _recall_base_finding(recall, hierarchy, thresholds: Thresholds) -> List[Finding]:
+def _recall_base_finding(recall, thresholds: Thresholds) -> List[Finding]:
     """Build the low-recall-base finding for one recall value, if it is low."""
     if recall is None or recall >= thresholds.low_recall_warning:
         return []
@@ -526,12 +448,9 @@ def _recall_base_finding(recall, hierarchy, thresholds: Thresholds) -> List[Find
         "warning_threshold": thresholds.low_recall_warning,
         "critical_threshold": thresholds.low_recall_critical,
     }
-    if hierarchy is not None:
-        evidence["hierarchy"] = hierarchy
-        detail = "hierarchy %r: %s" % (hierarchy, detail)
     return [
         Finding(
-            code=_scoped_code("low-recall-base", hierarchy),
+            code="low-recall-base",
             severity=severity,
             title="Recall on the base data is low",
             detail=detail,
@@ -544,29 +463,10 @@ def _recall_base_finding(recall, hierarchy, thresholds: Thresholds) -> List[Find
     ]
 
 
-def _measured_recall_base(stats) -> Optional[float]:
-    """Return ``recall_base`` unless the scope reports that no graph was sampled.
-
-    Pyramid records ``recall_base=0`` with ``graph_node_count=0`` and
-    ``total_graph_size=0`` when no leaf graph is large enough to evaluate; that
-    value is a placeholder, not a measurement.
-    """
-    for key in ("graph_node_count", "total_graph_size"):
-        count = _number(stats, key)
-        if count is not None and count <= 0:
-            return None
-    return _number(stats, "recall_base")
-
-
 def _check_low_recall_base(report: Report, thresholds: Thresholds) -> List[Finding]:
     if _is_empty_index(report):
         return []
-    findings = _recall_base_finding(_measured_recall_base(report.stats), None, thresholds)
-    for name, hierarchy_stats in _hierarchy_entries(report):
-        findings.extend(
-            _recall_base_finding(_measured_recall_base(hierarchy_stats), name, thresholds)
-        )
-    return findings
+    return _recall_base_finding(_number(report.stats, "recall_base"), thresholds)
 
 
 def _check_low_recall_query(report: Report, thresholds: Thresholds) -> List[Finding]:
@@ -697,7 +597,7 @@ def _check_deleted_ratio(report: Report, thresholds: Thresholds) -> List[Finding
     ]
 
 
-def _duplicate_ratio_finding(duplicate_ratio, hierarchy, thresholds: Thresholds) -> List[Finding]:
+def _duplicate_ratio_finding(duplicate_ratio, thresholds: Thresholds) -> List[Finding]:
     """Build the informational duplicate-ratio finding for one value, if it is high."""
     if duplicate_ratio is None or duplicate_ratio <= thresholds.duplicate_ratio_info:
         return []
@@ -709,12 +609,9 @@ def _duplicate_ratio_finding(duplicate_ratio, hierarchy, thresholds: Thresholds)
         "duplicate_ratio": duplicate_ratio,
         "threshold": thresholds.duplicate_ratio_info,
     }
-    if hierarchy is not None:
-        evidence["hierarchy"] = hierarchy
-        detail = "hierarchy %r: %s" % (hierarchy, detail)
     return [
         Finding(
-            code=_scoped_code("duplicate-ratio", hierarchy),
+            code="duplicate-ratio",
             severity="info",
             title="Many duplicate vectors in the index",
             detail=detail,
@@ -730,97 +627,7 @@ def _duplicate_ratio_finding(duplicate_ratio, hierarchy, thresholds: Thresholds)
 def _check_duplicate_ratio(report: Report, thresholds: Thresholds) -> List[Finding]:
     if _is_empty_index(report):
         return []
-    findings = _duplicate_ratio_finding(
-        _number(report.stats, "duplicate_ratio"), None, thresholds
-    )
-    for name, hierarchy_stats in _hierarchy_entries(report):
-        findings.extend(
-            _duplicate_ratio_finding(_number(hierarchy_stats, "duplicate_ratio"), name, thresholds)
-        )
-    return findings
-
-
-def _low_recall_nodes_finding(nodes, hierarchy, thresholds: Thresholds) -> List[Finding]:
-    """Build the pyramid low-recall-node finding for one hierarchy's node map."""
-    count = _count_items(nodes)
-    if count is None or count <= thresholds.pyramid_low_recall_nodes_warning - 1:
-        return []
-    detail = (
-        "%d node(s) have a low recall contribution (threshold: more than %d)."
-        % (count, thresholds.pyramid_low_recall_nodes_warning - 1)
-    )
-    evidence = {"low_recall_node_count": count}
-    if isinstance(nodes, dict):
-        # The C++ analyzer keys the low-recall nodes by node path ("" is the
-        # hierarchy root, "/0" a child); sorting keeps the evidence stable.
-        evidence["low_recall_nodes"] = sorted(str(path) for path in nodes)[:10]
-    elif isinstance(nodes, (list, tuple)):
-        evidence["low_recall_nodes"] = list(nodes[:10])
-    if hierarchy is not None:
-        evidence["hierarchy"] = hierarchy
-        detail = "hierarchy %r: %s" % (hierarchy, detail)
-    return [
-        Finding(
-            code=_scoped_code("pyramid-low-recall-nodes", hierarchy),
-            severity="warning",
-            title="Pyramid nodes contribute little recall",
-            detail=detail,
-            recommendation=(
-                "Inspect the listed nodes and increase no_build_levels or the build "
-                "sample size, then rebuild the index."
-            ),
-            evidence=evidence,
-        )
-    ]
-
-
-def _check_pyramid_low_recall_nodes(report: Report, thresholds: Thresholds) -> List[Finding]:
-    if _is_empty_index(report):
-        return []
-    stats = report.stats if isinstance(report.stats, dict) else {}
-    findings = _low_recall_nodes_finding(stats.get("low_recall_nodes"), None, thresholds)
-    for name, hierarchy_stats in _hierarchy_entries(report):
-        findings.extend(
-            _low_recall_nodes_finding(
-                hierarchy_stats.get("low_recall_nodes"), name, thresholds
-            )
-        )
-    return findings
-
-
-def _check_sindi_doc_prune(report: Report, thresholds: Thresholds) -> List[Finding]:
-    if _is_empty_index(report):
-        return []
-    # The stats measure the base sample and the analysis the query sample; a loss in
-    # either is reported, labelled with its scope.
-    measured = []
-    for source, suffix in ((report.stats, ""), (report.analysis, " (analysis)")):
-        for key in ("doc_prune_recall", "quantization_recall"):
-            value = _number(source, key)
-            if value is not None and value < thresholds.low_recall_warning:
-                measured.append((key + suffix, value))
-    if not measured:
-        return []
-    detail = "%s; the threshold is %.2f." % (
-        ", ".join("%s=%s" % (name, _fmt(value)) for name, value in measured),
-        thresholds.low_recall_warning,
-    )
-    return [
-        Finding(
-            code="sindi-doc-prune",
-            severity="warning",
-            title="SINDI pruning or quantization loses recall",
-            detail=detail,
-            recommendation=(
-                "Lower doc_prune_ratio (it removes more of each document as it grows) or "
-                "use a finer quantization type, and rebuild the index."
-            ),
-            evidence={
-                "measurements": {name: value for name, value in measured},
-                "threshold": thresholds.low_recall_warning,
-            },
-        )
-    ]
+    return _duplicate_ratio_finding(_number(report.stats, "duplicate_ratio"), thresholds)
 
 
 def _check_skipped_analysis(report: Report, thresholds: Thresholds) -> List[Finding]:
@@ -941,23 +748,9 @@ RULES: Tuple[Rule, ...] = (
     Rule(
         code="duplicate-ratio",
         severity="info",
-        index_types=frozenset({HGRAPH, PYRAMID}),
+        index_types=frozenset({HGRAPH}),
         description="The duplicate vector ratio is above the informational threshold.",
         check=_check_duplicate_ratio,
-    ),
-    Rule(
-        code="pyramid-low-recall-nodes",
-        severity="warning",
-        index_types=frozenset({PYRAMID}),
-        description="Some pyramid nodes have a very low recall contribution.",
-        check=_check_pyramid_low_recall_nodes,
-    ),
-    Rule(
-        code="sindi-doc-prune",
-        severity="warning",
-        index_types=frozenset({SINDI, SINDI_V2}),
-        description="SINDI document pruning or quantization recall is too low.",
-        check=_check_sindi_doc_prune,
     ),
     Rule(
         code="skipped-analysis",

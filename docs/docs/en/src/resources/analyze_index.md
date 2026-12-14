@@ -498,7 +498,7 @@ from the footer's `_version` record; files written by older releases do not carr
 The analyzers above return raw JSON. `pyvsag.analyze` turns that JSON into a self-contained,
 reviewable diagnosis report: a normalised `_analysis` summary, the raw inputs, and the findings
 produced by a fixed registry of health rules. The registry is versioned by
-`RULES_VERSION` (importable from `pyvsag.analyze`) — currently `RULES_VERSION = 1` — which is
+`RULES_VERSION` (importable from `pyvsag.analyze`) — currently `RULES_VERSION = 2` — which is
 bumped whenever a rule is added, removed, re-scoped to other index types or given a different
 default threshold.
 
@@ -549,22 +549,22 @@ absolute paths — so two reports of the same input render byte-identically. Bes
 ### Rules
 
 Every check lives in the rule registry (`pyvsag.analyze.rules.RULES`). Rules are defensive: a
-missing, non-numeric or non-finite metric simply means the rule does not fire.
+missing, non-numeric or non-finite metric simply means the rule does not fire. The rules cover
+HGraph indexes: the index-specific rules apply only to `hgraph`, and the generic rules read the
+metric keys HGraph emits.
 
 | Code | Applies to | What it checks | Stat keys read | Default threshold(s) | Severity | Recommendation summary |
 | --- | --- | --- | --- | --- | --- | --- |
-| `empty-index` | all | The index holds no measurable element, so no metric can be evaluated | `total_count`; without it, any known metric key, a non-empty IVF bucket (`bucket_num.max > 0` or `bucket_radius`), or a numeric search-analysis metric marks the index as populated | — | info | Build the index before diagnosing it. |
+| `empty-index` | all | The index holds no measurable element, so no metric can be evaluated | `total_count`; without it, any known metric key or a numeric search-analysis metric marks the index as populated | — | info | Build the index before diagnosing it. |
 | `hgraph-components` | `hgraph` | The proximity graph is split into several components, or the largest component does not cover the reachable slots | `connect_components`, `maximal_component_size`, `total_count`, `deleted_count`, `duplicate_ratio` | `min_max_component_ratio` = 0.99 | warning | Rebuild the index, or raise `max_degree` so the graph stays connected. |
 | `isolated-nodes` | `hgraph` | Too many nodes have out-degree 0 | `out_degree_distribution`, `total_count` | `isolated_degree_ratio_warning` = 0.05 | warning | Rebuild; check the graph degree and the insertion order. |
 | `low-average-degree` | `hgraph` | The average node degree is too low | `average_degree` | `average_degree_warning` = 4.0 | warning | Raise `max_degree` (or `base_degree`) and rebuild. |
-| `low-recall-base` | all | Recall measured on the base data is low (once per hierarchy for a multi-hierarchy Pyramid) | `recall_base` (ignored when `graph_node_count` or `total_graph_size` is 0, i.e. nothing was sampled) | `low_recall_warning` = 0.90, `low_recall_critical` = 0.70 | critical below 0.70, warning up to 0.90 | Raise `ef_search` or the graph degree, and check the quantization parameters. |
+| `low-recall-base` | all | Recall measured on the base data is low | `recall_base` (stats) | `low_recall_warning` = 0.90, `low_recall_critical` = 0.70 | critical below 0.70, warning up to 0.90 | Raise `ef_search` or the graph degree, and check the quantization parameters. |
 | `low-recall-query` | all | Recall measured on the query sample is low | `recall_query` (stats or analysis) | `low_recall_warning` = 0.90 | warning | Raise `ef_search`, or analyze more queries. |
-| `quantization-bias` | all | Quantized distances drift away from the exact distances | `quantization_bias_ratio` / `quantization_error` (stats, and the search analysis of IVF/SINDI), `quantization_bias_ratio_query` / `quantization_error_query` | `quantization_bias_warning` = 0.10 | warning | Enable reorder, or use a finer quantizer such as `sq8`/`fp32`. |
-| `quantization-inversion` | all | Quantization inverts the ranking of neighbour pairs | `quantization_inversion_count_rate` / `quantization_inversion_ratio` (stats and analysis), and their `_query` variants | `quantization_inversion_warning` = 0.05 | warning | Enable reorder, or use a finer quantizer. |
+| `quantization-bias` | all | Quantized distances drift away from the exact distances | `quantization_bias_ratio` (stats), `quantization_bias_ratio_query` (analysis) | `quantization_bias_warning` = 0.10 | warning | Enable reorder, or use a finer quantizer such as `sq8`/`fp32`. |
+| `quantization-inversion` | all | Quantization inverts the ranking of neighbour pairs | `quantization_inversion_count_rate` (stats), `quantization_inversion_count_rate_query` (analysis) | `quantization_inversion_warning` = 0.05 | warning | Enable reorder, or use a finer quantizer. |
 | `deleted-ratio` | all | Too many deleted slots remain in the index | `deleted_count`, `total_count` (no finding without `total_count`) | `deleted_ratio_warning` = 0.20 | warning | Rebuild the index or run a compaction. |
-| `duplicate-ratio` | `hgraph`, `pyramid` | Many duplicate vectors (once per hierarchy for a multi-hierarchy Pyramid) | `duplicate_ratio` | `duplicate_ratio_info` = 0.10 | info | Deduplicate the base data if the duplicates are not intentional. |
-| `pyramid-low-recall-nodes` | `pyramid` | Pyramid sub-index nodes contribute little recall | `low_recall_nodes` (map from node path to `recall`/`size`, or a list of ids) | `pyramid_low_recall_nodes_warning` = 1 (fires from one node on) | warning | Inspect the reported paths, raise `no_build_levels` or the build sample size, then rebuild. |
-| `sindi-doc-prune` | `sindi`, `sindi_v2` | Document pruning or quantization loses recall | `doc_prune_recall`, `quantization_recall` (stats for the base sample, analysis for the query sample) | `low_recall_warning` = 0.90 | warning | Lower `doc_prune_ratio` (a larger ratio removes more of each document) or use a finer quantization, then rebuild. |
+| `duplicate-ratio` | `hgraph` | Many duplicate vectors | `duplicate_ratio` | `duplicate_ratio_info` = 0.10 | info | Deduplicate the base data if the duplicates are not intentional. |
 | `skipped-analysis:<key>` | all | One finding per entry of `_analysis.skipped` | `_analysis.skipped` | — | info | Re-run the analysis with the inputs that `<key>` requires. |
 | `approximate-reference` | all | Recall was measured against approximate instead of exact reference results | `missed_recall.reference.type`, else `_analysis.reference` | — | info | Provide brute-force ground truth. |
 
@@ -573,11 +573,8 @@ Notes:
 - `low-recall-base` is declared `critical`; it is reported as `warning` inside the band
   `low_recall_critical <= recall_base < low_recall_warning`.
 - `all` means every index type that reports the key; rules whose keys are not emitted by an index
-  stay silent for it.
-- For a Pyramid index with several hierarchies, `low-recall-base`, `duplicate-ratio` and
-  `pyramid-low-recall-nodes` are evaluated once per hierarchy, the finding code is suffixed with
-  the hierarchy name (`low-recall-base:text`) and the name also appears in the evidence. A
-  single-hierarchy Pyramid keeps the unsuffixed codes.
+  stay silent for it. The rules are scoped to HGraph indexes, the only index type the pyvsag
+  diagnosis tool accepts.
 - Steps that an analyzer puts into `_analysis.skipped` are surfaced as *not evaluated*: they are
   listed in the **Not evaluated** section of the text, Markdown and HTML renderers (all renderer
   headings are English), and each one also produces an `info` finding
@@ -590,7 +587,7 @@ built `Thresholds` instance; a mapping may override only some names.
 
 | Threshold | Default | Consumed by |
 | --- | --- | --- |
-| `low_recall_warning` | 0.90 | `low-recall-base`, `low-recall-query`, `sindi-doc-prune` |
+| `low_recall_warning` | 0.90 | `low-recall-base`, `low-recall-query` |
 | `low_recall_critical` | 0.70 | `low-recall-base` (severity switch) |
 | `quantization_bias_warning` | 0.10 | `quantization-bias` |
 | `quantization_inversion_warning` | 0.05 | `quantization-inversion` |
@@ -599,7 +596,6 @@ built `Thresholds` instance; a mapping may override only some names.
 | `average_degree_warning` | 4.0 | `low-average-degree` |
 | `isolated_degree_ratio_warning` | 0.05 | `isolated-nodes` |
 | `min_max_component_ratio` | 0.99 | `hgraph-components` |
-| `pyramid_low_recall_nodes_warning` | 1 | `pyramid-low-recall-nodes` |
 
 ```python
 from pyvsag.analyze import Thresholds, build_report, render_report

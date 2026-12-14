@@ -36,9 +36,6 @@ FIXTURE_DIR = Path(__file__).parent / "fixtures" / "analyze"
 FIXTURES = (
     "hgraph_healthy.json",
     "hgraph_broken.json",
-    "pyramid.json",
-    "pyramid_single.json",
-    "sindi.json",
     "empty.json",
     "partial.json",
 )
@@ -92,24 +89,6 @@ def codes_of(report):
                 "duplicate-ratio",
             },
         ),
-        # Multi-hierarchy pyramid statistics: the per-hierarchy numbers live
-        # under stats["hierarchies"], so the findings are scoped by name.
-        (
-            "pyramid.json",
-            {
-                "low-recall-base:text",
-                "pyramid-low-recall-nodes:text",
-                "low-recall-base:image",
-                "duplicate-ratio:image",
-                "low-recall-query",
-                "quantization-bias",
-                "quantization-inversion",
-            },
-        ),
-        # Single-hierarchy pyramid statistics: the hierarchy numbers are promoted
-        # to the top level, so the findings are unscoped.
-        ("pyramid_single.json", {"low-recall-base", "pyramid-low-recall-nodes"}),
-        ("sindi.json", {"sindi-doc-prune"}),
         ("empty.json", {"empty-index", "skipped-analysis:structure"}),
         (
             "partial.json",
@@ -148,63 +127,21 @@ def test_broken_index_severities():
     assert counts["info"] == 1
 
 
-def test_pyramid_low_recall_nodes():
-    report = report_from(load_fixture("pyramid_single.json"))
-    by_code = {finding.code: finding for finding in report.findings}
-    assert by_code["low-recall-base"].severity == "warning"
-    assert by_code["pyramid-low-recall-nodes"].severity == "warning"
-    # The C++ analyzer reports the low-recall nodes as a path -> detail mapping.
-    assert "2" in by_code["pyramid-low-recall-nodes"].detail
-    assert by_code["pyramid-low-recall-nodes"].evidence["low_recall_nodes"] == ["/17", "/5"]
-    assert by_code["pyramid-low-recall-nodes"].evidence["low_recall_node_count"] == 2
-
-
-def test_pyramid_multi_hierarchy_rules():
-    report = report_from(load_fixture("pyramid.json"))
-    by_code = {finding.code: finding for finding in report.findings}
-
-    # One finding per hierarchy, with the hierarchy name in the code and evidence.
-    assert by_code["low-recall-base:text"].evidence["hierarchy"] == "text"
-    assert by_code["low-recall-base:text"].severity == "warning"
-    assert by_code["low-recall-base:image"].evidence["hierarchy"] == "image"
-    assert by_code["low-recall-base:image"].severity == "critical"
-    assert by_code["pyramid-low-recall-nodes:text"].evidence["hierarchy"] == "text"
-    assert by_code["pyramid-low-recall-nodes:text"].evidence["low_recall_nodes"] == ["", "/0"]
-    assert by_code["duplicate-ratio:image"].evidence["hierarchy"] == "image"
-    # The image hierarchy has no low-recall node map and a healthy duplicate
-    # ratio is not reported.
-    assert "pyramid-low-recall-nodes:image" not in by_code
-    assert "duplicate-ratio:text" not in by_code
-    # No unscoped base finding: the top level of a multi-hierarchy index does not
-    # carry recall_base / duplicate_ratio.
-    assert "low-recall-base" not in by_code
-    assert "pyramid-low-recall-nodes" not in by_code
-
-    order = [finding.code for finding in report.findings]
-    assert order.index("low-recall-base:text") < order.index("low-recall-base:image")
-
-
-def test_pyramid_low_recall_nodes_accepts_a_list():
-    stats = {
-        "total_count": 100,
-        "low_recall_nodes": ["5", "17"],
-        "_analysis": {"index_type": "pyramid", "analysis_type": "stats"},
-    }
-    report = build_report(stats=stats)
-    by_code = {finding.code: finding for finding in report.findings}
-    assert by_code["pyramid-low-recall-nodes"].evidence["low_recall_nodes"] == ["5", "17"]
-
-
 def test_index_type_specific_rules_are_filtered():
-    # Pyramid stats without an index type must not trigger the pyramid rule.
-    pyramid_stats = load_fixture("pyramid_single.json")["stats"]
-    stats = dict(pyramid_stats)
-    stats.pop("_analysis")
-    report = build_report(stats=stats)
-    assert report.index_type == ""
-    assert "pyramid-low-recall-nodes" not in codes_of(report)
-    # Generic rules still apply.
-    assert "low-recall-base" in codes_of(report)
+    # HGraph stats for an unknown or another index type must not trigger the
+    # HGraph-only rules.
+    for index_type in ("", "other"):
+        stats = dict(load_fixture("hgraph_broken.json")["stats"])
+        if index_type:
+            stats["_analysis"] = {"index_type": index_type, "analysis_type": "stats"}
+        else:
+            stats.pop("_analysis")
+        report = build_report(stats=stats)
+        assert report.index_type == index_type
+        hgraph_only = {"hgraph-components", "low-average-degree", "duplicate-ratio"}
+        assert not (hgraph_only & codes_of(report))
+        # Generic rules still apply.
+        assert "low-recall-base" in codes_of(report)
 
 
 def test_stats_only_metadata_enables_index_rules():
@@ -254,10 +191,10 @@ def test_stats_metadata_is_used_without_analysis():
     stats = {
         "total_count": 100,
         "recall_base": 0.5,
-        "_analysis": {"index_type": "pyramid", "analysis_type": "stats", "status": "complete"},
+        "_analysis": {"index_type": "hgraph", "analysis_type": "stats", "status": "complete"},
     }
     report = build_report(stats=stats)
-    assert report.index_type == "pyramid"
+    assert report.index_type == "hgraph"
     assert "low-recall-base" in codes_of(report)
 
 
@@ -335,7 +272,6 @@ def test_rules_ignore_non_numeric_values():
         "quantization_bias_ratio": float("inf"),
         "quantization_inversion_count_rate": "high",
         "out_degree_distribution": ["a"],
-        "low_recall_nodes": 0,
     }
     report = build_report(stats=junk, index={"index_name": "hgraph"})
     assert isinstance(report, Report)
@@ -343,11 +279,11 @@ def test_rules_ignore_non_numeric_values():
 
 
 def test_evaluate_rules_accepts_custom_thresholds():
-    report = report_from(load_fixture("pyramid_single.json"))
+    report = report_from(load_fixture("hgraph_healthy.json"))
+    assert "low-recall-base" not in codes_of(report)
     strict = evaluate_rules(report, Thresholds(low_recall_warning=0.99))
     codes = {finding.code for finding in strict}
     assert "low-recall-base" in codes
-    assert "pyramid-low-recall-nodes" in codes
 
 
 # ---------------------------------------------------------------------------
@@ -407,14 +343,10 @@ def test_threshold_values_must_be_finite(value):
 
 
 def test_int_threshold_override_stays_usable():
-    stats = {
-        "total_count": 100,
-        "low_recall_nodes": {"/0": {"recall": 0.1}},
-        "_analysis": {"index_type": "pyramid", "analysis_type": "stats"},
-    }
-    assert "pyramid-low-recall-nodes" in codes_of(build_report(stats=stats))
-    report = build_report(stats=stats, thresholds={"pyramid_low_recall_nodes_warning": 2})
-    assert "pyramid-low-recall-nodes" not in codes_of(report)
+    stats = load_fixture("hgraph_broken.json")["stats"]
+    assert "low-average-degree" in codes_of(build_report(stats=stats))
+    report = build_report(stats=stats, thresholds={"average_degree_warning": 1})
+    assert "low-average-degree" not in codes_of(report)
 
 
 def test_rules_are_exported_and_documented():
@@ -429,8 +361,6 @@ def test_rules_are_exported_and_documented():
         "quantization-inversion",
         "deleted-ratio",
         "duplicate-ratio",
-        "pyramid-low-recall-nodes",
-        "sindi-doc-prune",
         "skipped-analysis",
         "approximate-reference",
         "empty-index",
@@ -580,81 +510,6 @@ def test_hgraph_component_ratio_ignores_duplicate_slots():
     assert finding.evidence["denominator"] == 500
 
 
-@pytest.mark.parametrize(
-    "key",
-    ["quantization_bias_ratio_query", "quantization_error_query"],
-)
-def test_quantization_bias_accepts_both_query_spellings(key):
-    payload = load_fixture("hgraph_healthy.json")
-    payload["analysis"] = {"_analysis": {"index_type": "hgraph"}, key: 0.4}
-    report = report_from(payload)
-    by_code = {finding.code: finding for finding in report.findings}
-    assert by_code["quantization-bias"].evidence["measurements"] == {key: pytest.approx(0.4)}
-
-
-@pytest.mark.parametrize(
-    "key",
-    ["quantization_inversion_count_rate_query", "quantization_inversion_ratio_query"],
-)
-def test_quantization_inversion_accepts_both_query_spellings(key):
-    payload = load_fixture("hgraph_healthy.json")
-    payload["analysis"] = {"_analysis": {"index_type": "hgraph"}, key: 0.4}
-    report = report_from(payload)
-    by_code = {finding.code: finding for finding in report.findings}
-    assert by_code["quantization-inversion"].evidence["measurements"] == {key: pytest.approx(0.4)}
-
-
-@pytest.mark.parametrize(
-    "key",
-    ["quantization_bias_ratio", "quantization_error"],
-)
-def test_quantization_bias_accepts_both_base_spellings(key):
-    payload = load_fixture("hgraph_healthy.json")
-    stats = dict(payload["stats"])
-    stats.pop("quantization_bias_ratio")
-    stats[key] = 0.4
-    report = build_report(stats=stats)
-    by_code = {finding.code: finding for finding in report.findings}
-    assert by_code["quantization-bias"].evidence["measurements"] == {key: pytest.approx(0.4)}
-
-
-@pytest.mark.parametrize(
-    "key",
-    ["quantization_inversion_count_rate", "quantization_inversion_ratio"],
-)
-def test_quantization_inversion_accepts_both_base_spellings(key):
-    payload = load_fixture("hgraph_healthy.json")
-    stats = dict(payload["stats"])
-    stats.pop("quantization_inversion_count_rate")
-    stats[key] = 0.4
-    report = build_report(stats=stats)
-    by_code = {finding.code: finding for finding in report.findings}
-    assert by_code["quantization-inversion"].evidence["measurements"] == {key: pytest.approx(0.4)}
-
-
-def test_pyramid_fixture_uses_the_real_cpp_keys():
-    # Guard against fixtures drifting away from src/analyzer/pyramid_analyzer.cpp.
-    multi = load_fixture("pyramid.json")["stats"]
-    assert isinstance(multi["hierarchies"], dict)
-    for hierarchy in multi["hierarchies"].values():
-        assert "recall_base" in hierarchy
-        assert "duplicate_ratio" in hierarchy
-        nodes = hierarchy.get("low_recall_nodes")
-        if nodes is not None:
-            assert isinstance(nodes, dict)
-            for node in nodes.values():
-                assert set(node) == {
-                    "size",
-                    "recall",
-                    "duplicate_ratio",
-                    "entry_point_duplicate",
-                    "entry_point_group_size",
-                }
-    query = load_fixture("pyramid.json")["analysis"]
-    assert "quantization_error_query" in query
-    assert "quantization_inversion_ratio_query" in query
-
-
 # ---------------------------------------------------------------------------
 # Reference handling
 # ---------------------------------------------------------------------------
@@ -677,7 +532,7 @@ def test_approximate_reference_fires():
     payload["missed_recall"] = {
         "summary": {"quantization": 3},
         "samples": [],
-        "reference": {"type": "approximate", "source": "ivf-quantized"},
+        "reference": {"type": "approximate", "source": "quantized-base"},
     }
     report = report_from(payload)
     by_code = {finding.code: finding for finding in report.findings}
@@ -885,53 +740,18 @@ def test_json_string_inputs_match_dict_inputs():
         build_report(stats="[1, 2]")
 
 
-@pytest.mark.parametrize(
-    "key, code",
-    (
-        ("quantization_bias_ratio", "quantization-bias"),
-        ("quantization_inversion_count_rate", "quantization-inversion"),
-    ),
-)
-def test_unsuffixed_quantization_metrics_in_analysis_fire(key, code):
-    stats = {"_analysis": _meta("ivf"), "total_count": 100, key: 0.0}
-    analysis = {"_analysis": {"analysis_type": "search"}, key: 0.4}
-    report = build_report(stats=stats, analysis=analysis)
-    finding = next(item for item in report.findings if item.code == code)
-    assert finding.evidence["measurements"] == {"%s (analysis)" % key: 0.4}
-
-
-def test_sindi_query_side_prune_recall_fires():
-    stats = {"_analysis": _meta("sindi"), "total_count": 100, "doc_prune_recall": 0.99}
-    analysis = {"_analysis": {"analysis_type": "search"}, "doc_prune_recall": 0.5}
-    report = build_report(stats=stats, analysis=analysis)
-    finding = next(item for item in report.findings if item.code == "sindi-doc-prune")
-    assert finding.evidence["measurements"] == {"doc_prune_recall (analysis)": 0.5}
-    assert "Lower doc_prune_ratio" in finding.recommendation
-
-
-def test_unmeasured_pyramid_recall_base_is_ignored():
-    unmeasured = {"recall_base": 0.0, "graph_node_count": 0, "total_graph_size": 0}
-    stats = dict(
-        {"_analysis": _meta("pyramid"), "total_count": 100},
-        hierarchies={"a": dict(unmeasured), "b": {"recall_base": 0.5, "graph_node_count": 3}},
-        **unmeasured,
-    )
-    codes = codes_of(build_report(stats=stats))
-    assert "low-recall-base" not in codes
-    assert "low-recall-base:a" not in codes
-    assert "low-recall-base:b" in codes
-
-
 def test_skipped_unrelated_recall_keeps_the_recorded_reference():
     analysis = {
         "_analysis": {
             "analysis_type": "search",
             "reference": "approximate",
-            "skipped": {"quantization_recall": "quantization disabled"},
+            "skipped": {"quantization_bias_ratio": "quantization disabled"},
         },
         "recall_query": 0.95,
     }
-    report = build_report(stats={"_analysis": _meta("sindi"), "total_count": 10}, analysis=analysis)
+    report = build_report(
+        stats={"_analysis": _meta("hgraph"), "total_count": 10}, analysis=analysis
+    )
     assert report.reference["type"] == "approximate"
     finding = next(item for item in report.findings if item.code == "approximate-reference")
     assert "upper" not in finding.detail and "no guaranteed bound" in finding.detail
@@ -979,44 +799,3 @@ def test_ratio_rules_need_a_total_count(stats, code):
     assert code not in codes_of(report)
     report = build_report(stats=dict(stats, _analysis=_meta("hgraph"), total_count=100))
     assert code in codes_of(report)
-
-
-def _ivf_stats(**extra):
-    return dict(
-        {"_analysis": _meta("ivf"), "bucket_count": 4},
-        **extra,
-    )
-
-
-@pytest.mark.parametrize(
-    "stats, analysis",
-    (
-        (
-            _ivf_stats(
-                bucket_num={"mean": 25.0, "max": 40.0, "min": 0.0},
-                bucket_radius={"mean": 1.0, "max": 2.0},
-            ),
-            None,
-        ),
-        (_ivf_stats(), {"quantization_bias_ratio": 0.4}),
-    ),
-)
-def test_populated_ivf_without_total_count_is_not_empty(stats, analysis):
-    analysis = analysis or {
-        "_analysis": {"analysis_type": "search"},
-        "quantization_bias_ratio": 0.4,
-    }
-    report = build_report(stats=stats, analysis=analysis)
-    codes = {finding.code for finding in report.findings}
-    assert "empty-index" not in codes
-    assert "quantization-bias" in codes
-
-
-def test_ivf_without_non_empty_buckets_is_empty():
-    stats = _ivf_stats(bucket_num={"mean": 0.0, "max": 0.0, "min": 0.0})
-    analysis = {
-        "_analysis": {"analysis_type": "search"},
-        "quantization_bias_ratio": {"skipped_reason": "index is empty"},
-    }
-    report = build_report(stats=stats, analysis=analysis)
-    assert "empty-index" in {finding.code for finding in report.findings}

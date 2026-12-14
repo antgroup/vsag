@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -1312,7 +1313,8 @@ vsag_index_analyze_by_search(vsag_index_t* index,
         *out_json = nullptr;
         VSAG_REQUIRE(index != nullptr, "index is NULL");
         VSAG_REQUIRE(parameters != nullptr, "parameters is NULL");
-        VSAG_REQUIRE(k >= 0, "analyze_by_search requires k >= 0");
+        VSAG_REQUIRE(query != nullptr, "query is NULL");
+        VSAG_REQUIRE(k > 0, "analyze_by_search requires k >= 1");
         // The analyzers keep k as a 32-bit count, so a wider value would silently wrap.
         VSAG_REQUIRE(k <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
                      "analyze_by_search requires k <= 4294967295");
@@ -1323,22 +1325,7 @@ vsag_index_analyze_by_search(vsag_index_t* index,
                                           "analyze_by_search does not support filters yet; "
                                           "pass a NULL filter"));
         }
-        // k == 0 selects static analysis: the index reports the statistics it can compute without
-        // a query, which is how the analyze tool reads the base-dependent SINDI metrics from an
-        // analyze.base_path file. A search analysis needs both a query and at least one neighbor
-        // per query, so the two cases exclude each other.
-        const bool static_analysis = k == 0;
-        if (static_analysis) {
-            VSAG_REQUIRE(query == nullptr, "analyze_by_search requires no query when k is 0");
-        } else {
-            VSAG_REQUIRE(query != nullptr, "analyze_by_search requires a query when k is not 0");
-        }
-        // The view owns the sparse rows that the request points at, so it outlives the call even
-        // when the static path leaves the query unset.
-        DatasetView view;
-        if (not static_analysis) {
-            view = make_view(query, false);
-        }
+        auto view = make_view(query, false);
         vsag::SearchRequest request;
         request.query_ = view.dataset;
         request.mode_ = vsag::SearchMode::KNN_SEARCH;
@@ -1393,8 +1380,23 @@ vsag_index_load_file(const char* file_path, const char* build_parameter, vsag_in
         VSAG_REQUIRE(out_index != nullptr, "out_index is NULL");
         *out_index = nullptr;
         VSAG_REQUIRE(file_path != nullptr, "file_path is NULL");
-        auto loaded = vsag::IndexInspector::LoadFile(
-            file_path, build_parameter == nullptr ? std::string() : std::string(build_parameter));
+        const std::string override_parameter =
+            build_parameter == nullptr ? std::string() : std::string(build_parameter);
+        auto inspected = vsag::IndexInspector::InspectFile(file_path, override_parameter);
+        if (inspected.has_value()) {
+            std::string index_name = inspected.value().index_name;
+            std::transform(
+                index_name.begin(), index_name.end(), index_name.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+            if (index_name != vsag::INDEX_HGRAPH) {
+                return make_error(vsag::Error(vsag::ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                                              "only hgraph index files can be loaded; " +
+                                                  std::string(file_path) + " is a " + index_name +
+                                                  " index"));
+            }
+        }
+        auto loaded = vsag::IndexInspector::LoadFile(file_path, override_parameter);
         if (not loaded.has_value()) {
             return make_error(loaded.error());
         }

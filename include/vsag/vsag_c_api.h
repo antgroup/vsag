@@ -480,16 +480,11 @@ vsag_index_get_stats(const vsag_index_t* index, char** out_json);
 /**
  * Analyzes the quality of searches against the index: searches the `query` dataset, keeping at
  * most `k` neighbors per query, and returns a JSON report. `query` may hold more than one query;
- * `parameters` holds search parameters and `k` must be in [0, 4294967295]. `filter` is reserved
+ * `parameters` holds search parameters and `k` must be in [1, 4294967295]. `filter` is reserved
  * and must be NULL: the analysis does not apply filters yet, so a non-NULL filter returns
- * VSAG_UNSUPPORTED_INDEX_OPERATION. An index that does not support search analysis returns
+ * VSAG_UNSUPPORTED_INDEX_OPERATION. A NULL `query` or a `k` outside [1, 4294967295] returns
+ * VSAG_INVALID_ARGUMENT. An index that does not support search analysis returns
  * VSAG_UNSUPPORTED_INDEX_OPERATION.
- *
- * `k` = 0 with a NULL `query` selects static analysis instead of a search: the index reports the
- * statistics it computes without a query, including the base-dependent metrics that the SINDI
- * analyzer derives from the file named by the `analyze.base_path` parameter. An index whose
- * analysis cannot run without a query returns VSAG_INVALID_ARGUMENT. `k` = 0 with a query,
- * `k` > 0 with a NULL query and a negative `k` are rejected with VSAG_INVALID_ARGUMENT.
  */
 vsag_error_t*
 vsag_index_analyze_by_search(vsag_index_t* index,
@@ -522,8 +517,10 @@ vsag_error_t*
 vsag_inspect_index_file(const char* file_path, char** out_json);
 
 /**
- * Loads the index stored in `file_path` and returns an owned handle that behaves like one created
- * by vsag_index_create(). `build_parameter` (may be NULL) is a build parameter JSON string that
+ * Loads the HGraph index stored in `file_path` and returns an owned handle that behaves like one
+ * created by vsag_index_create(). A file whose index type is not HGraph returns
+ * VSAG_UNSUPPORTED_INDEX_OPERATION with a message naming the index type found in the file.
+ * `build_parameter` (may be NULL) is a build parameter JSON string that
  * takes precedence over the fields recorded in the file. For a file with a footer its index type
  * comes from the footer, so the same parameter used with vsag_index_create() is enough; for a file
  * without a footer the parameter has to identify the index itself (for example with a `"type"`

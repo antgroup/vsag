@@ -200,14 +200,16 @@ new_index.load("index.bin")
 ## 诊断
 
 `pyvsag` 暴露了库的诊断能力：已构建索引的静态分析、针对搜索质量的查询分析，以及序列化索引
-文件的元信息读取。这些能力都不会重建索引，也不会改变索引配置。
+文件的元信息读取。这些能力都不会重建索引，也不会改变索引配置。诊断功能（`get_stats`、
+`analyze`、`Index.from_file`、`supports` 的诊断特性以及命令行）仅支持 HGraph 索引；
+`pyvsag.analyze.inspect_file` 可读取任意序列化索引文件的元信息。
 
 | 接口 | 返回值 | 用途 |
 | --- | --- | --- |
-| `index.get_stats(base=None, parameters=None)` | `dict` | 索引的静态结构与健康度指标；`base` 可补充 SINDI 的底库相关指标，`parameters`（例如 `{"sindi": {"n_candidate": 100}}`）会覆盖这些指标使用的默认搜索设置；`base` 与 `parameters` 仅适用于 SINDI，其他索引传入会抛出 `ValueError`。 |
-| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | 对 `queries` 执行搜索，每个查询保留 `k` 个近邻，并报告召回率与时延。 |
-| `index.supports(feature)` | `bool` | 索引是否支持指定特性，例如 `"get_stats"`、`"analyze_index_by_search"`、`"knn_search"` 或 `"serialize_file"`。名称未知时抛出 `ValueError`。 |
-| `Index.from_file(path, build_parameter=None)` | `Index` | 重新打开已保存的索引文件，名称、数据类型与维度取自文件。 |
+| `index.get_stats()` | `dict` | HGraph 索引的静态结构与健康度指标；其他索引会抛出 `ValueError`。 |
+| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | 对 `queries` 执行搜索，每个查询保留 `k` 个近邻，并报告召回率与时延。仅支持 HGraph，其他索引会抛出 `ValueError`。 |
+| `index.supports(feature)` | `bool` | 索引是否支持指定特性，例如 `"get_stats"`、`"analyze_index_by_search"`、`"knn_search"` 或 `"serialize_file"`。名称未知时抛出 `ValueError`。诊断特性 `"get_stats"` 与 `"analyze_index_by_search"` 对非 HGraph 索引返回 `False`。 |
+| `Index.from_file(path, build_parameter=None)` | `Index` | 重新打开已保存的 HGraph 索引文件，名称、数据类型与维度取自文件。加载其他类型的索引会抛出 `RuntimeError`，错误信息中指明索引类型。 |
 | `pyvsag.analyze.inspect_file(path)` | `dict` | 在不重建索引的情况下读取文件元信息（`index_name`、`dim`、`data_type`、`metric_type`、`build_params` 等）。 |
 
 同一条诊断流水线也可以从命令行使用：安装 wheel 后会提供 `pyvsag-analyze-index`
@@ -236,22 +238,17 @@ Markdown 或 HTML 输出报告。详见[索引分析](../resources/analyze_index
 
 ### 静态分析
 
-`get_stats()` 报告索引在不执行搜索时已知的信息。部分指标需要原始向量，而索引只保留有损形式：
-`base` 用于提供这些向量，既可以是 `analyze.base_path` 布局的文件路径，也可以是调用期间写入
-临时文件的内存数组（稀疏索引为 CSR 三元组）。只有 SINDI 会使用它——此时会像（已废弃的）
-`analyze_index` 工具一样报告 `recall_base` 等底库相关指标；对其它索引传入 `base` 会抛出
-`ValueError`。`parameters` 是这些指标使用的搜索参数。
+`get_stats()` 报告 HGraph 索引在不执行搜索时已知的信息。其他索引类型会抛出 `ValueError`。
 
 ```python
-stats = index.get_stats(base=(index_pointers, indices, values))
-print(stats["recall_base"], stats["mean_doc_retained"])
+stats = index.get_stats()
+print(stats["total_count"], stats["average_degree"])
 ```
 
 ### 查询分析
 
-`analyze` 在索引上执行搜索，并报告结果与参考近邻的接近程度。`queries` 是二维稠密查询矩阵，稀疏
-索引则传入 `(index_pointers, indices, values)` 形式的 CSR 三元组；`k` 是每个查询保留的近邻数，
-`parameters` 是搜索参数。
+`analyze` 在 HGraph 索引上执行搜索，并报告结果与参考近邻的接近程度。其他索引类型会抛出
+`ValueError`。`queries` 是二维稠密查询矩阵；`k` 是每个查询保留的近邻数，`parameters` 是搜索参数。
 
 计算召回率需要参考结果，通过下列关键字参数提供。每个参数既可以传内存中的数组（调用期间会被写入
 临时文件），也可以传路径：
@@ -261,8 +258,7 @@ print(stats["recall_base"], stats["mean_doc_retained"])
   `avg_distance_query` 没有意义；需要距离时请传 `(ids, distances)` 二元组。HGraph 的
   分析器会读取该文件，分析开始前按与数组相同的规则检查其文件头与大小：文件缺失或被截断、行数不等于查询数、列数少于 `k` 时抛出
   `ValueError`。
-- `base`：原始底库数据，稠密索引为 `float32` 矩阵，稀疏索引为 CSR 三元组，也可以是这类文件的
-  路径。分析器据此计算精确的标准答案。
+- `base`：原始底库数据，`float32` 矩阵或这类文件的路径。分析器据此计算精确的标准答案。
 - `save_groundtruth`：分析器生成的标准答案的写出路径。分析器先写入该路径旁的私有（权限 0700）目录，只有完整的标准答案文件才会替换它；否则已有文件保持不变，报告在 `_analysis.skipped.save_groundtruth_path` 中给出原因。若该路径已存在但不是普通文件（例如设备节点或 FIFO），抛出 `ValueError`。若该路径是符号链接，替换的是链接本身，不会写入其指向的文件。该路径所在目录在 `analyze` 开始时即被打开，调用期间重命名该目录或将其替换为链接都无法改变写出位置。
 
 `_analysis.reference` 说明召回率参考结果的来源：由用户提供的标准答案或原始底库向量得到时为
@@ -281,13 +277,10 @@ print(report["_analysis"]["reference"], report["recall_query"])
 `parameters` 与关键字参数中同时设置了同一个 `analyze` 键）时抛出 `ValueError`，库返回的失败信息
 抛出 `RuntimeError`。
 
-查询分析遵循各索引自身的规则：搜索路径只接受单个查询向量的索引（例如 `brute_force`）只能传入一个
-查询；Pyramid 只针对查询数据集上附加的层级路径做分析，而 `pyvsag` 暂未暴露该接口。这两种情况都由
-库以 `ValueError` 报出。
-
 ### 重新打开索引文件
 
-`Index.from_file` 可以在不重复构建参数的情况下加载已保存的索引：
+`Index.from_file` 可以在不重复构建参数的情况下加载已保存的 HGraph 索引。加载其他类型的索引会抛出
+`RuntimeError`，错误信息中指明文件中记录的索引类型：
 
 ```python
 info = pyvsag.analyze.inspect_file("index.bin")
@@ -299,7 +292,7 @@ assert loaded.get_num_elements() == index.get_num_elements()
 
 `build_parameter`（JSON `str`、`dict` 或 `Mapping`）会覆盖文件中记录的参数，仅当文件记录的元信息
 不足以自行重开索引时才需要提供。此时索引名称、数据类型与维度都取自该参数，因此请在其中写上
-`type`（或 `index_param.type`），以保留 `analyze` 搜索参数这类与索引类型相关的默认值。
+`type`（或 `index_param.type`），使加载出的索引被识别为 HGraph，从而可通过诊断接口使用。
 其中指定的文件存储（`buffer_io`、`mmap_io`、`async_io` 或 `uring_io` 及其文件路径）会被忽略，
 加载的副本保留在内存中，因此重开快照不会写入生产者的底层文件。
 

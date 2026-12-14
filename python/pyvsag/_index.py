@@ -100,19 +100,10 @@ def _positive_int(value, name):
     return value
 
 
-def _default_analyze_parameters(name, k):
+def _default_analyze_parameters(k):
     """Search parameters used by analyze when the caller passes none."""
-    # HGraph and Pyramid reject a parameter string without their own object holding a positive
-    # ef_search; the other analyzers accept an empty object. LazyHGraph delegates to an HGraph
-    # backend once it crosses its transition threshold, so it takes the HGraph object too (its
-    # flat phase ignores it). The name is compared lowercased because the native factory
-    # lowercases index names while Index keeps the caller's spelling.
-    name = name.lower()
-    if name in ("hgraph", "pyramid"):
-        return {name: {"ef_search": max(100, k)}}
-    if name == "lazy_hgraph":
-        return {"hgraph": {"ef_search": max(100, k)}}
-    return {}
+    # HGraph rejects a parameter string without its own object holding a positive ef_search.
+    return {"hgraph": {"ef_search": max(100, k)}}
 
 
 def _is_path(value):
@@ -496,22 +487,6 @@ def _write_dense_base(path, array):
         array.tofile(stream)
 
 
-def _write_sparse_base(path, index_pointers, indices, values):
-    """Write CSR vectors in the ``analyze.base_path`` sparse layout."""
-    ptrs, idx, vals = _csr(index_pointers, indices, values)
-    rows = ptrs.shape[0] - 1
-    nnz = idx.shape[0]
-    max_index = int(idx.max()) if nnz else -1
-    if max_index > np.iinfo(np.int32).max:
-        raise ValueError("indices values must fit the int32 range")
-    cols = max_index + 1 if nnz else 1
-    with open(path, "wb") as stream:
-        np.array([rows, cols, nnz], dtype=np.int64).tofile(stream)
-        np.ascontiguousarray(ptrs, dtype=np.int64).tofile(stream)
-        np.ascontiguousarray(idx, dtype=np.int32).tofile(stream)
-        vals.tofile(stream)
-
-
 def _groundtruth_parts(groundtruth):
     """Split an ``(ids, distances)`` pair; an ids-only input yields distances=None."""
     if (
@@ -591,9 +566,6 @@ def _parse_parameters(parameters):
     return parsed if isinstance(parsed, Mapping) else None
 
 
-_SPARSE_INDEX_NAMES = frozenset(("sindi", "sindi_v2"))
-
-
 def _parse_dtype(parameters):
     parsed = _parse_parameters(parameters)
     dtype = parsed.get("dtype", "float32") if parsed is not None else "float32"
@@ -604,7 +576,7 @@ def _parse_dtype(parameters):
 _DTYPE_ALIASES = {"fp32": "float32", "float": "float32", "fp16": "float16", "bf16": "bfloat16"}
 
 
-#: Index types whose analyzer reads ``analyze.groundtruth_path``; the others ignore it.
+#: Index types whose analyzer reads ``analyze.groundtruth_path``.
 _GROUNDTRUTH_READERS = frozenset(("hgraph",))
 
 
@@ -1088,78 +1060,44 @@ class Index:
         """Load the index from a file written by save."""
         _check(lib.vsag_index_deserialize_file(self._handle, os.fsencode(filename)), "load failed")
 
-    def get_stats(self, base=None, parameters=None):
+    def get_stats(self):
         """Return the static analysis of the index, rendered as a dict.
 
         The dict carries the index-specific metrics and an ``_analysis`` object describing the
-        report (``analysis_type`` is ``"stats"``). Indexes that do not support static analysis
-        raise an error.
-
-        ``base`` supplies the base data that some metrics need: a path to a file in the
-        ``analyze.base_path`` layout, or an in-memory array written to a temporary file for the
-        duration of the call (a CSR triple for a sparse index). ``parameters`` holds the search
-        parameters the metrics use (default: none). Only SINDI computes statistics from a base or
-        with search parameters; passing either for another index raises ValueError (use
-        ``analyze`` to evaluate other indexes against a base).
+        report (``analysis_type`` is ``"stats"``). Diagnosis supports HGraph indexes only; other
+        indexes raise ``ValueError``.
         """
-        if (base is not None or parameters is not None) and self._name.lower() != "sindi":
-            raise ValueError(
-                "base and parameters are only supported by SINDI static analysis; "
-                "pass them to analyze() instead"
-            )
+        self._require_diagnosis_support()
         out = ffi.new("char**")
-        if base is None and parameters is None:
-            err = lib.vsag_index_get_stats(self._handle, out)
-            return _take_json(err, out, "get_stats failed")
-        # Base-dependent metrics come from the analyze.base_path file, the way the analyze tool
-        # reads them: a static analysis on the query-less path of AnalyzeIndexBySearch.
-        with tempfile.TemporaryDirectory(prefix="vsag-stats-") as directory:
-            options = []
-            if base is not None:
-                options.append(("base_path", self._analyze_base_path(directory, base)))
-            params = _merge_analyze_parameters(parameters, options)
-            err = lib.vsag_index_analyze_by_search(
-                self._handle, ffi.NULL, 0, params.encode(), ffi.NULL, out
+        err = lib.vsag_index_get_stats(self._handle, out)
+        return _take_json(err, out, "get_stats failed")
+
+    def _require_diagnosis_support(self):
+        if self._name.lower() != "hgraph":
+            raise ValueError(
+                "pyvsag diagnosis supports HGraph indexes only; this index is %s" % self._name
             )
-            return _take_json(err, out, "get_stats failed")
 
     def supports(self, feature):
         """Return whether the index supports a named feature.
 
         ``feature`` is the C++ ``IndexFeature`` name without its ``SUPPORT_`` prefix, lowercased:
         for example ``"get_stats"``, ``"analyze_index_by_search"``, ``"knn_search"`` or
-        ``"serialize_file"``. An unknown name raises ValueError.
+        ``"serialize_file"``. An unknown name raises ValueError. Diagnosis features
+        (``"get_stats"`` and ``"analyze_index_by_search"``) are reported as unsupported for
+        indexes other than HGraph.
         """
         if not isinstance(feature, str):
             raise TypeError("feature must be a str, got %s" % type(feature).__name__)
         supported = ffi.new("int32_t*")
         err = lib.vsag_index_check_feature(self._handle, feature.encode(), supported)
         _check_argument(err, "feature check failed")
+        if feature in ("get_stats", "analyze_index_by_search"):
+            return bool(supported[0]) and self._name.lower() == "hgraph"
         return bool(supported[0])
 
-    def _is_sparse(self):
-        """Return whether the index stores sparse vectors.
-
-        SINDI and SINDI_V2 accept float32/float16/bfloat16 as the dtype of their sparse values, so
-        the vector layout follows from the index type or an explicit ``repr``, not the dtype alone.
-        """
-        if self._dtype == "sparse" or self._name.lower() in _SPARSE_INDEX_NAMES:
-            return True
-        parsed = _parse_parameters(self._parameters)
-        return parsed is not None and parsed.get("repr") == "sparse"
-
     def _analyze_query_dataset(self, queries):
-        """Return (dataset, query count) for the queries of analyze."""
-        if self._is_sparse():
-            if not isinstance(queries, (tuple, list)) or len(queries) != 3:
-                raise ValueError(
-                    "queries must be (index_pointers, indices, values) for a sparse index"
-                )
-            ptrs, idx, vals = _csr(*queries)
-            count = ptrs.shape[0] - 1
-            if count == 0:
-                raise ValueError("queries must contain at least one vector")
-            return _Dataset(count).sparse(ptrs, idx, vals), count
+        """Return (dataset, query count) for the dense queries of analyze."""
         np_name, description = self._dense_kind("analyze")
         array = np.asarray(queries)
         if array.dtype != np.dtype(np_name):
@@ -1183,14 +1121,6 @@ class Index:
         if _is_path(base):
             return os.fsdecode(base)
         path = os.path.join(directory, "base.bin")
-        if self._is_sparse():
-            if not isinstance(base, (tuple, list)) or len(base) != 3:
-                raise ValueError(
-                    "base must be a path or "
-                    "(index_pointers, indices, values) for a sparse index"
-                )
-            _write_sparse_base(path, *base)
-            return path
         array = np.asarray(base)
         if array.dtype != _FLOAT32:
             raise ValueError("base must be numpy.float32 array")
@@ -1204,7 +1134,7 @@ class Index:
 
         HGraph reads a ground truth file, so the file gets its header and size checked like an
         in-memory reference: a missing, truncated or mis-shaped file fails here instead of being
-        skipped by the analyzer. Other analyzers ignore the file.
+        skipped by the analyzer.
         """
         if _is_path(groundtruth):
             path = os.fsdecode(groundtruth)
@@ -1248,18 +1178,18 @@ class Index:
     ):
         """Analyze search quality against the index and return the report as a dict.
 
-        ``queries`` is a 2-D matrix of dense queries (or an
-        ``(index_pointers, indices, values)`` CSR triple for a sparse index) and ``k`` the number
-        of neighbors kept per query. ``parameters`` holds the search parameters; None uses a
-        default for the index type.
+        Diagnosis supports HGraph indexes only; other indexes raise ``ValueError``.
+
+        ``queries`` is a 2-D matrix of dense queries and ``k`` the number of neighbors kept per
+        query. ``parameters`` holds the search parameters; None uses the HGraph defaults.
 
         ``groundtruth``, ``base`` and ``save_groundtruth`` are filesystem paths passed to the
         analyzer as ``analyze.groundtruth_path``, ``analyze.base_path`` and
         ``analyze.save_groundtruth_path``. ``groundtruth`` (ids, or an ``(ids, distances)`` pair)
-        and ``base`` (dense float32 matrix or CSR triple) may instead be in-memory arrays, which
-        are written to temporary files for the duration of the call. An ids-only ``groundtruth``
-        is stored with zero distances: recall is still measured, but the reported average
-        distance is not meaningful.
+        and ``base`` (dense float32 matrix) may instead be in-memory arrays, which are written to
+        temporary files for the duration of the call. An ids-only ``groundtruth`` is stored with
+        zero distances: recall is still measured, but the reported average distance is not
+        meaningful.
 
         ``save_groundtruth`` is replaced only by a complete ground truth file, and must not be an
         existing non-regular file such as a device node or FIFO. If it is a symbolic link, the
@@ -1270,11 +1200,12 @@ class Index:
 
         Filters are not supported yet: ``filter`` must be None.
         """
+        self._require_diagnosis_support()
         if filter is not None:
             raise NotImplementedError("analyze does not support filters yet; pass filter=None")
         k = _positive_int(k, "k")
         if parameters is None:
-            parameters = _default_analyze_parameters(self._name, k)
+            parameters = _default_analyze_parameters(k)
         dataset, query_count = self._analyze_query_dataset(queries)
         options = []
         save_target = owned_target = staging = None
@@ -1316,7 +1247,10 @@ class Index:
 
     @classmethod
     def from_file(cls, path, build_parameter=None):
-        """Reopen the index saved at ``path`` and return a new Index bound to it.
+        """Reopen the HGraph index saved at ``path`` and return a new Index bound to it.
+
+        Only HGraph index files can be loaded; other index types raise ``RuntimeError`` with a
+        message naming the index type found in the file.
 
         The index name, dtype and dimension are read from the file metadata, so the loaded index
         validates input and searches like one created with ``Index(...)``. ``build_parameter``
@@ -1325,8 +1259,8 @@ class Index:
 
         A file without a usable footer cannot be inspected, so the name, dtype and dimension then
         come from ``build_parameter``: the name is its top-level ``type`` entry or
-        ``index_param.type``. Without either, the name is empty and operations that pick
-        index-specific defaults (like ``analyze``) use their generic behaviour.
+        ``index_param.type``. Without either, the name is empty and diagnosis operations reject
+        the loaded index.
         """
         from .analyze._inspect import inspect_file
 

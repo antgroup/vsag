@@ -48,8 +48,6 @@ _METRIC_PRIORITY = (
     "proximity_recall_neighbor",
     "recall_base",
     "recall_query",
-    "doc_prune_recall",
-    "quantization_recall",
     "time_cost_query",
     "avg_distance_base",
     "avg_distance_query",
@@ -58,9 +56,6 @@ _METRIC_PRIORITY = (
     "quantization_inversion_count_rate",
     "quantization_bias_ratio_query",
     "quantization_inversion_count_rate_query",
-    "hierarchy_count",
-    "doc_prune_bias_mean",
-    "doc_prune_inversion_count_rate",
 )
 
 
