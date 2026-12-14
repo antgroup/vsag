@@ -120,8 +120,8 @@ VSAG 原生日志全部重定向至 `stderr`，因此可直接将 `stdout` 管�
 | `INDEX` / `--index-path` | `-i`、`--index_path` | 待分析 HGraph 索引文件路径（位置参数 `INDEX` 与 `-i` 二选一）。 |
 | `--build-parameter` | `-bp`、`--build_parameter` | 为 footer 元数据不完整的旧索引补充构建 JSON（其中的磁盘 I/O 路径会被忽略）。 |
 | `--query-path` | `-q`*、`-qp`、`--query` | 稠密查询集路径；省略时仅执行静态分析。（*在旧命令 `pyvsag-analyze-index` 中 `-q` 表示 `--quiet`。） |
-| `--query-data-type` | `--query_data_type` | `auto`（默认自动识别）、`dense`（`uint32 rows, uint32 dim, values...`）、`npy`、`fvecs`、`bvecs` 或 `ivecs`。 |
-| `--base-path` | `-b`、`--base` | 用于计算精确真值的原始 `float32` 底库文件（需配合 `--query-path`）。 |
+| `--query-data-type` | `--query_data_type` | `auto`（默认自动识别）、`dense`（`uint32 rows, uint32 dim, values...`）、`npy`、`fvecs`、`bvecs` 或 `ivecs`。`binary` 索引读取 `npy` 或 `bvecs`，每行为 `ceil(dim / 8)` 个打包字节。 |
+| `--base-path` | `-b`、`--base` | 用于计算精确真值的原始 `float32` 底库文件（需配合 `--query-path`）。`binary` 索引会跳过该文件，其编码本身就能给出精确参照。 |
 | `--groundtruth-path` | `-g`、`--gt`、`--groundtruth` | 复用已有 `.dev.gt` 真值文件（`uint32 rows, uint32 k, int32 ids, float32 distances`），随 `--max-queries` 自动截断。 |
 | `--save-groundtruth-path` | `--save-gt` | 原子写出自动生成的真值文件；不可与 `--groundtruth-path` 同时指定。 |
 | `--search-parameter` / `--ef N` | `-sp` | 搜索参数 JSON，或使用 `--ef N` 简写 `'{"hgraph":{"ef_search":N}}'`（两者互斥）。 |

@@ -120,8 +120,8 @@ Native VSAG logs are routed to `stderr`, so piping `stdout` into `jq` is safe. O
 | `INDEX` / `--index-path` | `-i`, `--index_path` | Path to the serialized HGraph file (pass positional `INDEX` or `-i`, not both). |
 | `--build-parameter` | `-bp`, `--build_parameter` | Fallback build JSON for legacy files without complete footer metadata (disk I/O paths are ignored). |
 | `--query-path` | `-q`*, `-qp`, `--query` | Dense query dataset path; omitting it runs static analysis only. (*In `pyvsag-analyze-index`, `-q` means `--quiet`.) |
-| `--query-data-type` | `--query_data_type` | `auto` (default), `dense` (`uint32 rows, uint32 dim, values...`), `npy`, `fvecs`, `bvecs`, or `ivecs`. |
-| `--base-path` | `-b`, `--base` | Exact `float32` base dataset used to compute exact ground truth (requires `--query-path`). |
+| `--query-data-type` | `--query_data_type` | `auto` (default), `dense` (`uint32 rows, uint32 dim, values...`), `npy`, `fvecs`, `bvecs`, or `ivecs`. A `binary` index reads `npy` or `bvecs` rows of `ceil(dim / 8)` packed bytes. |
+| `--base-path` | `-b`, `--base` | Exact `float32` base dataset used to compute exact ground truth (requires `--query-path`). Skipped for a `binary` index, whose codes already give an exact reference. |
 | `--groundtruth-path` | `-g`, `--gt`, `--groundtruth` | Precomputed `.dev.gt` file (`uint32 rows, uint32 k, int32 ids, float32 distances`); sliced with `--max-queries`. |
 | `--save-groundtruth-path` | `--save-gt` | Atomically saves generated ground truth; mutually exclusive with `--groundtruth-path`. |
 | `--search-parameter` / `--ef N` | `-sp` | Search parameter JSON, or `--ef N` shorthand for `'{"hgraph":{"ef_search":N}}'` (mutually exclusive). |
