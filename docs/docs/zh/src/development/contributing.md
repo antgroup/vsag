@@ -16,6 +16,8 @@
 
 创建 Issue 或 PR 时，建议用 [VSAG Bot 命令](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#vsag-bot-slash-commands) 设置能确认的标签。Issue 创建后在评论里发命令；PR 作者可以直接在正文中各写一行 `/kind` 和 `/version`。不确定版本时留给维护者分诊。
 
+如需[忽略一条审查意见](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#ignoring-a-review-finding)，请直接在 Bot 的行内评论下回复 `/ignore <理由>`，不要发在 PR 主讨论区。PR 作者或白名单维护者可以忽略 P1/P2，只有白名单维护者可以忽略 P0。Bot 会自动解决该讨论，并更新同一条汇总评论，链接见 `@vsag-bot Review` 栏的 `Ignored: N (Ref)`。当前提交的审查完整且不再有阻塞项时，Bot 可提交 **APPROVED**，满足 PR CI 对它的审批要求。回复 `/unignore` 或重新打开讨论即可撤回。
+
 ## 我该如何贡献
 
 ### 贡献代码
