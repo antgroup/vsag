@@ -92,6 +92,14 @@ public:
     virtual void
     InverseTransform(const float* input_vec, float* output_vec) const;
 
+    // Transforms count row-major vectors of input_dim_ floats into count rows of output_dim_
+    // floats. Each output row depends only on its input row: a vector gives the same bits alone
+    // (count == 1) or in a batch of any size, so callers that always go through here may batch
+    // without changing results. Rows may differ from Transform() in rounding. Input and output
+    // must not overlap. The default runs Transform() row by row.
+    virtual void
+    TransformBatch(const float* input_vecs, float* output_vecs, uint64_t count) const;
+
     [[nodiscard]] int64_t
     GetInputDim() const {
         return this->input_dim_;

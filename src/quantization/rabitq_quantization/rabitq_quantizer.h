@@ -898,6 +898,30 @@ private:
                         uint64_t* code_sum,
                         RaBitQEncodeWorkspace& workspace) const;
 
+    // Every forward rotation of this quantizer goes through rom_->TransformBatch, whose rows
+    // depend only on their own vector. A vector therefore rotates to the same bits for its code,
+    // its fused metadata, an EncodeBatch block, or as a query or centroid.
+    void
+    rotate_one(const float* input, float* output) const;
+
+    uint8_t*
+    metadata_destination(uint8_t* codes,
+                         uint8_t* build_scalar_code,
+                         uint64_t full_code_offset) const;
+
+    // The part of encode_one_internal after the rotation: transformed_data is the rotated
+    // (PCA-reduced) input, and the outputs must already be cleared.
+    bool
+    encode_rotated(const float* data,
+                   const float* transformed_data,
+                   uint8_t* codes,
+                   uint8_t* build_scalar_code,
+                   uint64_t* code_sum,
+                   RaBitQEncodeWorkspace& workspace) const;
+
+    // Vectors rotated per TransformBatch call in EncodeBatchImpl, bounding its scratch buffer.
+    static constexpr uint64_t ENCODE_BATCH_ROTATE_ROWS = 256;
+
     void
     copy_split_metadata(const uint8_t* scalar_code,
                         uint8_t* one_bit_code,
