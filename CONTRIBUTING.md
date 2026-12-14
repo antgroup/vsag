@@ -74,7 +74,7 @@ descriptions, put commands outside code blocks, quotes, and HTML comments.
 | `/assign [@user]`, `/unassign [@user]` | Add or remove an assignee; omit the username to act on yourself. | Contributors and above. |
 | `/handover [@user]` | Replace current assignees with one user, or yourself if omitted. | Contributors and above. |
 | `/review [#PR]` | Request an AI review of the current or specified PR. | Contributors and above. |
-| `/dismiss <reason>` | [Defer a P1 finding](#deferring-a-review-finding) in a direct reply to the bot's inline comment. | Allowlisted maintainers only. |
+| `/ignore <reason>`, `/unignore` | [Ignore or restore an inline finding](#ignoring-a-review-finding) by replying to the bot in its thread. | PR author (P1/P2) or allowlisted maintainer (P0/P1/P2). |
 | `/retest`, `/test all` | Rerun failed CI or all CI for the PR's current commit, respectively. | Contributors and above. |
 | `/investigate-versions` | Request an affected-version investigation on a `kind/bug` Issue. | Contributors and above. |
 | `/ai-fix` | Request an AI fix for an eligible Issue. | Contributors and above. |
@@ -85,31 +85,34 @@ should leave other label changes to triage. Apart from the two PR description
 commands, use comments. Tasks such as AI Review and CI reruns also depend on
 the associated feature being available.
 
-### Deferring a review finding
+### Ignoring a review finding
 
-If a P1 finding from `@vsag-bot` should not be addressed in this PR, an
-allowlisted maintainer can record that decision for the next review.
+If a finding from `@vsag-bot` does not apply, **reply directly to that
+inline finding**, not in the main PR conversation. Start your reply with
+`/ignore` and give a specific reason (at least 10 visible characters):
 
-1. **Reply directly** to the bot's inline finding, not in the main PR
-   conversation. Start the reply with `/dismiss` and explain why. For example:
+```text
+/ignore The API allows any result order. Sorting would change the performance contract.
+```
 
-   ```text
-   /dismiss The API explicitly allows any result order. Sorting would change the performance contract.
-   ```
+- **P1 and P2:** the PR author or an allowlisted maintainer can ignore the finding.
+- **P0:** only an allowlisted maintainer can ignore the finding.
 
-2. Click **Resolve conversation** on that thread. Resolving alone does not
-   explain the decision to the reviewer.
-3. To request another review of the same commit, post `/review` in the PR
-   conversation. Otherwise, wait for the next automatic review.
+The bot resolves the thread and updates a single **Ignored findings**
+comment. The `@vsag-bot Review` cell links to it as `Ignored: N (Ref)`
+while any decisions are active. Resolving a thread manually is not an
+ignore decision.
 
-The reviewer considers the latest direct maintainer reply on a resolved,
-non-outdated thread. It can omit the same P1 if the behavior, trigger and
-impact are unchanged. New evidence, different issues on the same line and P0
-findings still warrant review. To withdraw the decision, reopen the thread
-or post a new direct reply withdrawing it.
+When a complete review of the current commit has no remaining P0/P1
+blockers, the bot can submit **APPROVED** with a link to the summary.
+This satisfies the bot review requirement for PR CI without bypassing
+other checks. You do not need to post `/review` just to apply the decision.
 
-`/dismiss` does not dismiss a GitHub review, start a review, approve the PR
-or bypass CI.
+To withdraw, reply `/unignore` directly in the thread or reopen it.
+An allowlisted maintainer can withdraw any decision. The PR author can
+withdraw P1/P2 decisions or their own. A restored blocker causes the bot
+to request changes again. Unrelated pushes can preserve an ignore, but
+changed code or a different finding at that location requires fresh review.
 
 ### General guidelines
 

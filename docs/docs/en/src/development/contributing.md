@@ -25,9 +25,13 @@ to set labels you know are correct. Use an Issue comment after filing, or put
 `/kind` and `/version` on separate lines in your own PR description. Leave an
 unknown release to triage.
 
-To explain why a P1 finding should not be addressed in this PR, see
-[Deferring a review finding](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#deferring-a-review-finding)
-for the maintainer-only `/dismiss` workflow.
+To [ignore a review finding](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#ignoring-a-review-finding),
+reply directly to the bot's inline comment with `/ignore <reason>`.
+The PR author or an allowlisted maintainer may ignore P1/P2; only an
+allowlisted maintainer may ignore P0. The bot resolves the thread and
+updates one summary linked as `Ignored: N (Ref)` in `@vsag-bot Review`.
+After a complete review with no remaining blockers, the bot can submit
+**APPROVED** for PR CI. Reply `/unignore` or reopen the thread to withdraw.
 
 ## Contribution Flow
 
