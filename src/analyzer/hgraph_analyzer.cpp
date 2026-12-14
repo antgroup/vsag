@@ -1138,6 +1138,9 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
         search_params.parallel_search_thread_count <= 1 and not request.threshold_.has_value() and
         not threshold.has_value() and search_params.topk_factor <= 1.0F and
         search_params.DistanceEarlyStopAlpha(pool_size, k) <= 0.0F and
+        // Random skipping and a timeout make each traversal differ, so a probe cannot replay one.
+        search_params.skip_strategy_type != FilterSearchSkipStrategyType::RANDOM and
+        not search_params.enable_time_record and
         // The search ignores hops_limit unless it exceeds ef_search; raising ef_search for the
         // probe must not switch the limit off.
         (search_params.hops_limit > static_cast<uint64_t>(search_params.ef_search)) ==
@@ -1199,32 +1202,35 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
         CHECK_ARGUMENT(result != nullptr,
                        "hgraph missed-recall analysis search returned no dataset");
 
+        // Hits and misses come from the measured search behind recall_query. The replay only
+        // supplies evidence, and only when it returned the same labels: random skipping or a
+        // timeout can make it diverge, and its trace then describes a different search.
         const auto* result_ids = result->GetIds();
-        const auto result_dim = result->GetDim();
-        std::unordered_set<LabelType> returned;
-        if (result_ids != nullptr) {
-            returned.reserve(static_cast<uint64_t>(result_dim));
-            for (int64_t i = 0; i < result_dim; ++i) {
-                returned.insert(result_ids[i]);
-            }
+        const auto result_dim = result_ids == nullptr ? 0 : result->GetDim();
+        std::unordered_set<LabelType> replayed(result_ids, result_ids + result_dim);
+        std::vector<LabelType> measured;
+        const auto measured_found = query_search_result_.find(query_sample_ids_[row]);
+        if (measured_found != query_search_result_.end()) {
+            measured.assign(measured_found->second.begin(), measured_found->second.end());
+        } else {
+            measured.assign(result_ids, result_ids + result_dim);
         }
+        const std::unordered_set<LabelType> returned(measured.begin(), measured.end());
+        const bool replay_matches = replayed == returned;
 
         std::vector<ProbedLabel> probed;
-        probed.reserve(eligible.size() + static_cast<uint64_t>(result_dim));
+        probed.reserve(eligible.size() + measured.size());
         std::unordered_map<LabelType, uint64_t> probed_index;
         for (const auto label : eligible) {
             probed_index.emplace(label, probed.size());
             probed.push_back({label, true, returned.count(label) != 0});
         }
-        if (result_ids != nullptr) {
-            for (int64_t i = 0; i < result_dim; ++i) {
-                const auto label = result_ids[i];
-                if (probed_index.find(label) != probed_index.end()) {
-                    continue;
-                }
-                probed_index.emplace(label, probed.size());
-                probed.push_back({label, false, true});
+        for (const auto label : measured) {
+            if (probed_index.find(label) != probed_index.end()) {
+                continue;
             }
+            probed_index.emplace(label, probed.size());
+            probed.push_back({label, false, true});
         }
 
         // The pool probe reproduces the pre-reorder candidate pool of the reasoning search: same
@@ -1236,7 +1242,7 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
         for (uint64_t i = 0; i < probed.size() and not has_miss; ++i) {
             has_miss = probed[i].eligible and not probed[i].returned;
         }
-        if (has_miss and pool_reproducible) {
+        if (has_miss and pool_reproducible and replay_matches) {
             SearchRequest probe_request;
             probe_request.query_ = query;
             probe_request.topk_ = static_cast<int64_t>(pool_size);
@@ -1296,7 +1302,7 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
             }
             missed_total++;
             const MissedTraceFlags* trace = nullptr;
-            if (evidence.trusted and visits_recorded) {
+            if (evidence.trusted and visits_recorded and replay_matches) {
                 const auto found = evidence.traces.find(probed[i].label);
                 if (found != evidence.traces.end()) {
                     trace = &found->second;

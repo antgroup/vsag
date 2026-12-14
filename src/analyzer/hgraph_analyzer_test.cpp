@@ -1238,6 +1238,17 @@ TEST_CASE("HGraph missed-recall analysis reports the documented schema", "[ut][a
         }
     }
 
+    SECTION("Misses match the measured recall") {
+        const auto stats =
+            analyze_full(index, queries, query_count, dim, topk, params("1", R"("enable":true)"));
+        const auto missed = stats["missed_recall"];
+        const auto expected = missed["expected_total"].GetUint64();
+        REQUIRE(missed["missed_total"].GetUint64() > 0);
+        REQUIRE(static_cast<float>(expected - missed["missed_total"].GetUint64()) /
+                    static_cast<float>(expected) ==
+                Catch::Approx(stats["recall_query"].GetFloat()).epsilon(0.0001));
+    }
+
     SECTION("Parallel search leaves every miss unknown") {
         const auto stats = analyze_full(index,
                                         queries,
@@ -1523,6 +1534,24 @@ TEST_CASE("HGraph missed-recall analysis attributes evicted candidates", "[ut][a
     REQUIRE(missed["summary"]["evicted_from_candidates"]["count"].GetUint64() > 0);
     REQUIRE(missed["missed_total"].GetUint64() >=
             missed["summary"]["evicted_from_candidates"]["count"].GetUint64());
+
+    // A timeout makes each traversal differ, so the pool probe is skipped and no pool-based cause
+    // is reported.
+    const auto timed_stats =
+        analyze_full(index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     fmt::format(R"({{"hgraph":{{"ef_search":3,"timeout_ms":100000}},"analyze":{{)"
+                                 R"("base_path":"{}","missed_recall":{{"enable":true}}}}}})",
+                                 base_file.Path()));
+    const auto timed = timed_stats["missed_recall"];
+    REQUIRE(timed["missed_total"].GetUint64() > 0);
+    for (const auto* name : {"evicted_from_candidates", "lost_in_reorder", "topk_cut"}) {
+        INFO("cause: " << name);
+        REQUIRE(timed["summary"][name]["count"].GetUint64() == 0);
+    }
 }
 
 TEST_CASE("HGraph missed-recall analysis attributes reorder losses", "[ut][analyzer][hgraph]") {
