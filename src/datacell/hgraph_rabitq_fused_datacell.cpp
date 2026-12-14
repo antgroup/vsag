@@ -196,12 +196,44 @@ HGraphRaBitQFusedDataCell::SetNodeCodes(InnerIdType id,
                                         const uint8_t* supplement_code,
                                         bool replacing) {
     const bool guard_update = replacing and HasExternalSupplement() and not HasMemorySupplement();
+    if (guard_update) {
+        // The guarded (replacement) path commits the external supplement record
+        // BEFORE the in-memory capacity ensure inside PublishCodes; the write
+        // side of the supplement store range-checks nothing (see
+        // WriteSupplement -> FixedLayout::Write -> ByteIO::WriteAt). Make the
+        // precondition explicit so an out-of-range id fails loudly up front
+        // instead of relying on caller discipline. Production callers update
+        // existing ids (HGraph::UpdateVector -> sync_fused_node_codes), which
+        // always sit below capacity.
+        CHECK_ARGUMENT(id < Capacity(),
+                       "guarded fused-node replacement target id is out of capacity");
+    }
     if (guard_update and failed_updates_.find(id) == failed_updates_.end()) {
         auto backup = std::make_shared<ByteBuffer>(supplement_code_size_, allocator_);
         ReadSupplements(&id, 1, backup->data);
         failed_updates_.emplace(id, std::move(backup));
     }
-    SetFusedCodes(id, cluster_id, one_bit_code, supplement_code);
+    if (guard_update) {
+        // Commit-before-publish: write the new supplement record and make it
+        // durable BEFORE any in-memory field of the node changes. If the
+        // commit boundary throws (deferred EIO/ENOSPC surfacing at the
+        // fdatasync), the node still presents the fully OLD record - the
+        // one-bit/cluster/label fields were not rewritten, and
+        // ReadSupplements keeps serving the backup supplement - so no
+        // search or serialization can observe bytes from two different
+        // vectors. (Note the eager fsync-per-write implementation failed
+        // before publishing too; this restores exactly that ordering.)
+        external_supplement_->WriteSupplement(id, supplement_code);
+        external_supplement_->FlushSupplement();
+        // The durable record is now authoritative: publish only the
+        // in-memory fields. Do NOT issue a second supplement write via
+        // SetFusedCodes - a buffered rewrite after the commit would re-arm
+        // the lazy flush and re-open the failure window after
+        // failed_updates_ is gone.
+        PublishCodes(id, cluster_id, one_bit_code);
+    } else {
+        SetFusedCodes(id, cluster_id, one_bit_code, supplement_code);
+    }
     std::memcpy(MutableNodeRecord(id) + label_offset_, &label, sizeof(label));
     if (guard_update) {
         failed_updates_.erase(id);
@@ -349,6 +381,40 @@ HGraphRaBitQFusedDataCell::RestoreFilter(const uint8_t* packed, uint8_t* out) co
     const auto bytes = dim_ / 8 * 3;
     UnpackRaBitQLane(packed, out, dim_);
     std::memcpy(out + bytes, packed + bytes, one_bit_code_size_ - bytes);
+}
+
+void
+HGraphRaBitQFusedDataCell::PublishCodes(InnerIdType id,
+                                        uint32_t cluster_id,
+                                        const uint8_t* one_bit_code) {
+    CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+        one_bit_code != nullptr,
+        "fused RaBitQ codes must not be null");
+    if (id >= max_capacity_) {
+        Resize(id + 1);
+    }
+    auto* record = MutableNodeRecord(id);
+    if (external_supplement_ == nullptr) {
+        // Nothing was committed externally, so the in-memory record is the
+        // only authority; the caller routes memory-backed updates through
+        // SetFusedCodes instead. Defensive: fail loudly rather than
+        // publishing a supplement-less record.
+        throw VsagException(ErrorType::INTERNAL_ERROR,
+                            "PublishCodes requires a committed external supplement");
+    }
+    std::memcpy(record + cluster_id_offset_, &cluster_id, sizeof(cluster_id));
+    // EncodeFused always returns canonical bit planes. Apply exactly the
+    // same storage transform as SetFusedCodes; otherwise UpdateVector on a
+    // packed AVX-512 layout writes canonical bits while scoring and Restore
+    // interpret them as packed lanes.
+    auto* dst = record + one_bit_offset_;
+    if (lane_packed_) {
+        PackRaBitQLane(one_bit_code, dst, dim_);
+        const auto bytes = dim_ / 8 * 3;
+        std::memcpy(dst + bytes, one_bit_code + bytes, one_bit_code_size_ - bytes);
+    } else {
+        std::memcpy(dst, one_bit_code, one_bit_code_size_);
+    }
 }
 
 void

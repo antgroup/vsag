@@ -35,3 +35,5 @@ WARP 是 `brute_force` 的多向量变体：同样是全量扫描，但每篇文
 （例如 `hgraph`、`ivf`、`sindi`、`sindi_v2`、`pyramid`）。LazyHGraph 转换到 graph 阶段后也使用
 `hgraph` 搜索参数。具体参数定义在各索引页面内给出，也可查阅
 [索引参数](../resources/index_parameters.md) 进行总览。
+
+对于使用 `async_io` 或 `uring_io` 的 cell，请参阅[异步写入持久化](../resources/disk_index.md#异步写入持久化)。该约定适用于所有索引，不限于磁盘 HGraph。

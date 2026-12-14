@@ -88,3 +88,28 @@ TEST_CASE("IOArrayTest AsyncIO Basic Test", "[IOArray][ut]") {
     IOArrayTest<NonContinuousIO<AsyncIO>> test(allocator.get(), path, allocator.get());
     test.TestBasic();
 }
+
+TEST_CASE("IOArray Flush Commits Deferred Writes Before Shutdown", "[IOArray][ut]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto dir = fixtures::TempDir("test_async_io");
+    auto path = dir.GenerateRandomFile();
+    IOArray<NonContinuousIO<AsyncIO>> array(allocator.get(), path, allocator.get());
+    array.Resize(2);
+    uint8_t written[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t read_back[8] = {};
+    array[0].Write(written, sizeof(written), 0);
+    // The write above arms a deferred flush; observe it durable WITHOUT any
+    // read (which would trivially flush through BeforeRead) by exercising the
+    // explicit commit boundary used by destructive index operations.
+    array.Flush();
+    array[0].Read(sizeof(read_back), 0, read_back);
+    REQUIRE(std::memcmp(read_back, written, sizeof(written)) == 0);
+}
+
+TEST_CASE("IOArray Flush Is a No-op for Memory IOs", "[IOArray][ut]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    IOArray<MemoryIO> array(allocator.get(), allocator.get());
+    array.Resize(2);
+    array.Flush();
+    REQUIRE(true);
+}

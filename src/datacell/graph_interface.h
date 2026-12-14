@@ -82,6 +82,16 @@ public:
                             "MergeOther in GraphInterface is not implemented");
     }
 
+    /// Synchronous durability boundary for disk-backed graph stores whose
+    /// writes defer their flush. Drains pending buffered writes now and
+    /// latches hard failures, so callers (HGraph merge preflight) observe a
+    /// deferred ENOSPC/EIO before any destination state changes instead of
+    /// halfway through the first source read. Defaulted to a no-op:
+    /// in-memory graph stores (sparse/compressed) have no deferred state.
+    virtual void
+    Flush() {
+    }
+
     virtual Vector<InnerIdType>
     GetIds() const {
         throw VsagException(ErrorType::INTERNAL_ERROR,

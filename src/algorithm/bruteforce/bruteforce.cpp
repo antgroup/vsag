@@ -458,7 +458,18 @@ BruteForce::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
         this->label_table_->ForceRemove(label, inner_id);
 
         if (inner_id < last_inner_id) {
+            // Commit the relocated vector BEFORE remapping the surviving
+            // label. The relocation write at inner_id can be deferred (lazy
+            // fdatasync): if its flush fails after LabelTable::Move already
+            // redirected the label and copied extra infos, both slots stay
+            // searchable under one label while total_count_ was never
+            // decremented for them - the old eager write failed inside
+            // InsertVector, before any remapping, leaving label and count
+            // consistent. Ordering the commit first keeps that consistency:
+            // on throw, the label still points at the untouched tail row and
+            // the vector to remove keeps its original slot.
             this->inner_codes_->InsertVector(data.data(), inner_id);
+            this->inner_codes_->Flush();
             this->label_table_->Move(last_inner_id, inner_id);
             if (this->extra_infos_ != nullptr) {
                 this->extra_infos_->Move(last_inner_id, inner_id);

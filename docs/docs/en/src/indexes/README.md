@@ -38,3 +38,7 @@ parameters live under a sub-object named after the index (e.g. `hgraph`, `ivf`,
 `sindi`, `sindi_v2`, `pyramid`). LazyHGraph also uses the `hgraph` search object after it
 converts to graph phase. Concrete schemas are documented on each page and enumerated in
 [Index Parameters](../resources/index_parameters.md).
+
+For cells using `async_io` or `uring_io`, see [Async write durability](../resources/disk_index.md#async-write-durability). This applies to every index, not only disk-backed HGraph.
+
+For cells using `async_io` or `uring_io`, see [Async write durability](../resources/disk_index.md#async-write-durability). This applies to every index, not only disk-backed HGraph.

@@ -101,6 +101,19 @@ private:
 
 }  // namespace noncontinuous_backend_detail
 
+namespace noncontinuous_backend_detail {
+
+/// Compile-time probe: does the physical IO expose a synchronous durability
+/// boundary? Physical IOs are full ByteIO level objects (AsyncIO, BufferIO,
+/// ...), so the probe looks for their Flush(). In-memory IOs fail the probe
+/// and the forwarding body is compiled out.
+template <typename IO, typename = void>
+struct HasFlush : std::false_type {};
+template <typename IO>
+struct HasFlush<IO, std::void_t<decltype(std::declval<IO&>().Flush())>> : std::true_type {};
+
+}  // namespace noncontinuous_backend_detail
+
 template <typename PhysicalIO>
 struct NonContinuousBackendCapabilities {
     static constexpr bool InMemory = PhysicalIO::InMemory;
@@ -280,6 +293,19 @@ public:
             physical_io_->Write(source + written, current_size, physical_offset);
             written += current_size;
             ++extent;
+        }
+    }
+
+    /// Synchronous commit boundary: flush (and latch failures of) all pending
+    /// buffered writes routed through this logical IO's physical backend now.
+    /// ByteIO's HasFlushPendingWrites probe sees this unconstrained name, so
+    /// a NonContinuousIO layered over a flushable physical IO stays
+    /// flushable - the deferred-write failure surfaces when callers invoke
+    /// Flush() instead of during a later read.
+    void
+    FlushPendingWrites() {
+        if constexpr (noncontinuous_backend_detail::HasFlush<PhysicalIO>::value) {
+            physical_io_->Flush();
         }
     }
 

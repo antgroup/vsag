@@ -2307,6 +2307,26 @@ public:
     }
 
     void
+    FlushSupplement() override {
+        // Synchronous commit for replacement updates: flushes deferred writes
+        // of the supplement layout (no-op when the layout's IO is in memory,
+        // see ByteIO::Flush / FixedLayout::Flush).
+        supplement_layout_->Flush();
+    }
+
+    void
+    Flush() override {
+        // Commit every split layout before a caller publishes this store:
+        // the x-bit layout can itself be disk-backed (its IO param derives
+        // from the same io_param family), and the supplement layout is the
+        // one callers such as IVF merge / Tune flush for. Slot remapping does
+        // not exist here, so both physical layouts are flushed directly.
+        // No-op for in-memory layouts (ByteIO::Flush / FixedLayout::Flush).
+        x_bit_layout_->Flush();
+        FlushSupplement();
+    }
+
+    void
     ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const override {
         if (not supplement_layout_->MultiRead(ids, count, codes, allocator_)) {
             throw VsagException(ErrorType::READ_ERROR, "failed to read fused supplement records");
@@ -3161,6 +3181,11 @@ public:
             this->x_bit_layout_->Write(target_id, one_bit.data);
             this->supplement_layout_->Write(target_id, supplement.data);
         }
+        // Direct physical-layout writes bypass BatchInsertEncoded. Commit
+        // both layouts before making the copied range visible, just as
+        // FlattenDataCell::MergeOther does.
+        x_bit_layout_->Flush();
+        supplement_layout_->Flush();
         auto target =
             static_cast<InnerIdType>(bias + ptr->total_count_.load(std::memory_order_relaxed));
         auto prev = this->total_count_.load(std::memory_order_relaxed);

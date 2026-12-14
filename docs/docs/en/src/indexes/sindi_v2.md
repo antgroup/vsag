@@ -98,6 +98,16 @@ File-backed `term_io` supports `mmap_io`, `buffer_io`, and `async_io`, and
 requires `file_path`. If a file-backed `rerank_io` omits `file_path`, VSAG
 derives it as `<term_io.file_path>.rerank`.
 
+With `async_io`, acknowledged writes are not yet on stable storage: the
+backend defers the flush to the first read that goes back through the same
+index object (or to an explicit commit boundary that VSAG runs before index
+mutation results are published). Delayed writeback errors are raised at that
+boundary, not on the writing call. A process that exits without any later
+read does not flush its last writes through this policy, so the on-disk
+state is final only after that boundary - rely on a search, a
+serialize/deserialize round-trip, or the mutation boundaries rather than
+process exit for durability.
+
 `rerank_type: "fp16"` requires `use_reorder: true` and supports the same rerank I/O and layout
 options as `fp32`. `rerank_layout > 0` requires `use_reorder: true`. `rerank_type: "dmq8"`
 requires `rerank_layout: 0` and the default `block_memory_io` rerank backend.

@@ -268,6 +268,11 @@ private:
     void
     merge_one_unit(const MergeUnit& unit);
 
+    /// Validate a merge source and flush its deferred bucket/precise/reorder
+    /// writes. Runs for every unit before Merge mutates the destination.
+    void
+    preflight_merge_source(const MergeUnit& unit);
+
     /// Validate that @p unit is compatible with this index's configuration.
     void
     check_merge_illegal(const MergeUnit& unit) const;

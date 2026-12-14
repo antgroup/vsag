@@ -1415,6 +1415,71 @@ TEST_CASE("RaBitQ split non-memory IO query paths across metrics", "[ut][RaBitQS
     REQUIRE_THROWS_AS(flatten->QueryById(&single_dist, 0, &invalid_id, 1), VsagException);
 }
 
+TEST_CASE("RaBitQ split non-memory Flush commits both split layouts", "[ut][RaBitQSplitDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    fixtures::TempDir temp_dir("vsag_rabitq_split_flush_commit");
+    const std::string io_type = GENERATE(std::string("buffer_io"), std::string("mmap_io"));
+    CAPTURE(io_type);
+
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 8;
+    auto vectors = fixtures::generate_vectors(count, dim, true, 419);
+    auto query = fixtures::generate_vectors(1, dim, true, 523);
+
+    const std::string file_path = temp_dir.GenerateRandomFile(false);
+    auto param_json = JsonType::Parse(R"({
+        "codes_type": "rabitq_split",
+        "io_params": {"type": "buffer_io", "file_path": ""},
+        "quantization_params": {
+            "type": "rabitq",
+            "rabitq_version": "split",
+            "rabitq_bits_per_dim_query": 32,
+            "rabitq_bits_per_dim_base": 8,
+            "rabitq_bits_per_dim_filter": 2,
+            "use_fht": true
+        }
+    })");
+    param_json["io_params"]["type"].SetString(io_type);
+    param_json["io_params"]["file_path"].SetString(file_path);
+
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(param_json);
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    auto flatten = FlattenInterface::MakeInstance(param, common_param);
+    REQUIRE(flatten != nullptr);
+    REQUIRE_FALSE(flatten->InMemory());
+
+    flatten->Train(vectors.data(), count);
+    flatten->Resize(count);
+    flatten->BatchInsertVector(vectors.data(), count);
+
+    // Whole-store commit boundary (IVF merge / Tune preflight call): must
+    // drain BOTH split layouts' deferred writes without throwing and stay
+    // idempotent. FlushSupplement alone covers only the supplement layout;
+    // Flush must also commit the x-bit layout. Hard-failure latching of the
+    // underlying drain is covered by the io durability policies; here we
+    // pin the split store's forwarding and post-commit read stability.
+    flatten->Flush();
+    flatten->Flush();  // idempotent on an already-committed store.
+
+    auto computer = flatten->FactoryComputer(query.data());
+    std::array<InnerIdType, count> ids{};
+    std::iota(ids.begin(), ids.end(), 0);
+    std::array<float, count> dists_before{};
+    flatten->Query(dists_before.data(), computer, ids.data(), count, nullptr);
+
+    // Post-flush reads must observe the committed state unchanged.
+    std::array<float, count> dists_after{};
+    flatten->Query(dists_after.data(), computer, ids.data(), count, nullptr);
+    for (InnerIdType i = 0; i < count; ++i) {
+        REQUIRE(std::abs(dists_before[i] - dists_after[i]) < 1e-6F);
+    }
+}
+
 TEST_CASE("RaBitQ split dim=70 QueryById and hybrid supplement multiread",
           "[ut][RaBitQSplitDataCell]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

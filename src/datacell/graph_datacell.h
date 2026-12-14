@@ -81,6 +81,15 @@ public:
         this->layout_.InitIO(io_param);
     }
 
+    void
+    Flush() override {
+        // Drains the layout's deferred writes (no-op for in-memory IOs,
+        // see ByteIO::Flush / FixedLayout::Flush). Used by the HGraph merge
+        // preflight to commit source graph edges before any destination
+        // mutation.
+        this->layout_.Flush();
+    }
+
     /****
      * prefetch neighbors of a base point with id
      * @param id of base point
@@ -546,6 +555,17 @@ GraphDataCell<IOTmpl>::Move(InnerIdType from, InnerIdType to) {
     Vector<InnerIdType> from_neighbors(allocator_);
     this->GetNeighbors(from, from_neighbors);
     this->InsertNeighborsById(to, from_neighbors);
+
+    // Commit the replacement adjacency before destroying its source: with
+    // graph_io_type=async_io the InsertNeighborsById(to, ...) above is a
+    // deferred write, and clearing the tail row below would truncate the
+    // only committed copy if a later flush reported an unobserved EIO -
+    // shrink_to_fit (invoked by move_id right after this) can even
+    // truncate the physical row, making the replacement unrecoverable.
+    // Draining here preserves the eager write-everything-then-clear
+    // ordering: a hard writeback failure leaves 'from' intact instead of
+    // a half-moved node. No-op for in-memory graph IOs.
+    this->Flush();
 
     from_neighbors.clear();
     this->InsertNeighborsById(from, from_neighbors);

@@ -26,11 +26,16 @@
 
 #include "algorithm/hgraph/hgraph.h"
 #include "datacell/compressed_graph_datacell_parameter.h"
+#include "datacell/flatten_datacell.h"
 #include "datacell/graph_datacell_parameter.h"
 #include "framework/test_reader.h"
 #include "impl/allocator/safe_allocator.h"
 #include "index/index_impl.h"
+#include "io/memory_io/memory_io.h"
+#include "io/memory_io/memory_io_parameter.h"
 #include "io/reader_io/reader_io_parameter.h"
+#include "quantization/fp32_quantizer.h"
+#include "quantization/fp32_quantizer_parameter.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "unittest.h"
@@ -210,6 +215,21 @@ public:
     void
     SetPublishedCount(HGraph& destination, InnerIdType count) {
         destination.published_count_.store(count);
+    }
+
+    void
+    SetBase(HGraph& graph, const FlattenInterfacePtr& codes) {
+        graph.basic_flatten_codes_ = codes;
+    }
+
+    bool
+    HasLabel(HGraph& graph, int64_t label) {
+        return graph.label_table_->CheckLabel(label);
+    }
+
+    uint64_t
+    LabelCount(HGraph& graph) {
+        return graph.label_table_->GetTotalCount();
     }
 
     void
@@ -1452,6 +1472,95 @@ TEST_CASE_METHOD(HGraphFGIMTest,
     REQUIRE(graph[0].size() == 2);
     REQUIRE(graph[0][0].id == 2);
     REQUIRE(graph[0][1].id == 3);
+}
+
+namespace {
+class FGIMCommitTestCell
+    : public FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryIO>> {
+public:
+    using Base =
+        FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryIO>>;
+    FGIMCommitTestCell(const QuantizerParamPtr& quantizer,
+                       const IOParamPtr& io,
+                       const IndexCommonParam& common)
+        : Base(quantizer, io, common) {
+    }
+    void
+    InsertVector(const void* vector, InnerIdType idx) override {
+        Base::InsertVector(vector, idx);
+        if (on_copy_ && idx >= 5) {
+            on_copy_();
+        }
+    }
+
+    void
+    Flush() override {
+        Base::Flush();
+        if (fail_) {
+            throw VsagException(ErrorType::INTERNAL_ERROR, "injected FGIM flush failure");
+        }
+        if (on_commit_) {
+            on_commit_();
+        }
+    }
+    bool fail_{false};
+    std::function<void()> on_commit_;
+    std::function<void()> on_copy_;
+};
+}  // namespace
+
+TEST_CASE_METHOD(HGraphFGIMTest,
+                 "FGIM Merge does not publish labels before code-store commit",
+                 "[ut][hgraph][fgim][merge_flush]") {
+    auto destination = std::shared_ptr<HGraph>(MakeSource(5, 0, false, "fp32", false, false, true));
+    auto source = std::shared_ptr<HGraph>(MakeSource(5, 1));
+    auto cell = std::make_shared<FGIMCommitTestCell>(
+        std::make_shared<FP32QuantizerParameter>(), std::make_shared<MemoryIOParameter>(), common);
+    std::vector<float> vector(common.dim_);
+    for (InnerIdType id = 0; id < destination->GetNumElements(); ++id) {
+        destination->GetVectorByInnerId(id, vector.data());
+        cell->Train(vector.data(), 1);
+        cell->InsertVector(vector.data(), id);
+    }
+    SetBase(*destination, cell);
+    bool copied = false;
+    bool committed = false;
+    cell->on_copy_ = [&] { copied = true; };
+    cell->on_commit_ = [&] {
+        if (not copied) {
+            return;
+        }
+        committed = true;
+        REQUIRE(LabelCount(*destination) == 5);
+        // Commit follows copying but precedes the new total_count_ store.
+        REQUIRE(destination->PublishedCount() == 5);
+        for (InnerIdType id = 5; id < 10; ++id) {
+            REQUIRE_FALSE(HasLabel(*destination, 2004 - (id - 5)));
+        }
+    };
+    auto wrapper = std::make_shared<IndexImpl<HGraph>>(destination, common);
+    auto result = wrapper->Merge({{std::make_shared<IndexImpl<HGraph>>(source, common), nullptr}});
+    REQUIRE(result.has_value());
+    REQUIRE(copied);
+    REQUIRE(committed);
+    REQUIRE(LabelCount(*destination) == 10);
+    REQUIRE(destination->GetNumElements() == 10);
+    for (InnerIdType id = 5; id < 10; ++id) {
+        REQUIRE(HasLabel(*destination, 2004 - (id - 5)));
+    }
+
+    auto second = std::shared_ptr<HGraph>(MakeSource(5, 2));
+    cell->on_commit_ = {};
+    cell->fail_ = true;
+    result = wrapper->Merge({{std::make_shared<IndexImpl<HGraph>>(second, common), nullptr}});
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().message.find("injected FGIM flush failure") != std::string::npos);
+    REQUIRE(LabelCount(*destination) == 10);
+    REQUIRE(destination->GetNumElements() == 10);
+    REQUIRE(destination->PublishedCount() == 10);
+    for (InnerIdType id = 10; id < 15; ++id) {
+        REQUIRE_FALSE(HasLabel(*destination, 3004 - (id - 10)));
+    }
 }
 
 }  // namespace vsag
