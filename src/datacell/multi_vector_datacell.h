@@ -131,6 +131,13 @@ public:
     [[nodiscard]] bool
     InMemory() const override;
 
+    void
+    Flush() override {
+        // Commit the payload before callers publish split state or merged
+        // labels; in-memory payload IOs no-op.
+        layout_.Payload().Flush();
+    }
+
     bool
     GetCodesById(InnerIdType id, uint8_t* codes) const override {
         throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,

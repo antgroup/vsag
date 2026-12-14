@@ -13,12 +13,19 @@
 // limitations under the License.
 
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <cmath>
 #include <numeric>
 #include <sstream>
 
+#include "datacell/bucket_datacell.h"
+#include "datacell/flatten_datacell.h"
 #include "impl/allocator/safe_allocator.h"
+#include "index/index_impl.h"
+#include "io/memory_io/memory_io.h"
+#include "io/memory_io/memory_io_parameter.h"
 #include "ivf.h"
+#include "quantization/fp32_quantizer.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
 #include "storage/stream_reader.h"
@@ -204,3 +211,276 @@ TEST_CASE("IVF GNO accepts sample count below product but at least each stage K"
         REQUIRE(std::memcmp(again->GetDistances(), result->GetDistances(), sizeof(float)) == 0);
     }
 }
+
+namespace vsag {
+struct IVFMergeTestAccess {
+    static void
+    SetBucket(IVF& index, const BucketInterfacePtr& bucket) {
+        index.bucket_ = bucket;
+    }
+    static void
+    SetReorder(IVF& index, const FlattenInterfacePtr& codes) {
+        index.reorder_codes_ = codes;
+    }
+    static void
+    SetPrecise(IVF& index, const BucketInterfacePtr& bucket) {
+        index.precise_bucket_ = bucket;
+    }
+};
+
+namespace {
+// Model PQFastScan's post-Unpack dirty state without depending on disk faults.
+using MergeBucket = BucketDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, MemoryIO>;
+class DeferredMergeBucket final : public MergeBucket {
+public:
+    using MergeBucket::MergeBucket;
+
+    bool fail_open{false};
+    void
+    Unpack() override {
+        if (fail_open) {
+            throw std::runtime_error("unpack failed");
+        }
+        unpacked = true;
+    }
+
+    void
+    Package() override {
+        unpacked = false;
+        ++packages;
+    }
+
+    void
+    Flush() override {
+        if (fail_repack_sync && !unpacked && packages != 0) {
+            throw std::runtime_error("deferred sync after package");
+        }
+        if (fail && unpacked) {
+            throw std::runtime_error("deferred sync after unpack");
+        }
+    }
+
+    std::function<void()>
+    PrepareMergeRollback() override {
+        return [this, restore = MergeBucket::PrepareMergeRollback()] {
+            restore();
+            if (fail_undo) {
+                ++undo_failures;
+                throw std::runtime_error("secondary rollback failure");
+            }
+        };
+    }
+
+    bool fail_undo{false};
+    int undo_failures{0};
+    bool fail_repack_sync{false};
+    bool fail{false};
+    bool unpacked{false};
+    int packages{0};
+};
+}  // namespace
+
+TEST_CASE("IVF merge commits reorder codes before each label batch", "[ut][ivf_merge]") {
+    using Cell =
+        FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryIO>>;
+    class DeferredCodes : public Cell {
+    public:
+        using Cell::Cell;
+        void
+        Flush() override {
+            Cell::Flush();
+            if (TotalCount() == fail_at) {
+                fail_at = 0;
+                throw std::runtime_error("reorder commit failed");
+            }
+        }
+        uint64_t fail_at{96};
+    };
+    auto params = std::make_shared<IVFParameter>();
+    params->FromString(R"({
+        "type":"ivf", "build_thread_count":1,
+        "buckets_params":{"io_params":{"type":"memory_io"},
+            "quantization_params":{"type":"fp32"}, "buckets_count":1, "use_residual":false},
+        "partition_strategy":{"partition_strategy_type":"ivf", "ivf_train_type":"kmeans",
+            "use_route_graph":false}, "use_reorder":true,
+        "precise_codes":{"io_params":{"type":"memory_io"},"quantization_params":{"type":"fp32"}},
+        "buckets_per_data":1,
+        "use_attribute_filter":false
+    })");
+    params->ivf_partition_strategy_parameter->use_route_graph = false;
+    IndexCommonParam common;
+    common.dim_ = 4;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.data_type_ = DataTypes::DATA_TYPE_FLOAT;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    std::vector<float> data(32 * common.dim_);
+    std::iota(data.begin(), data.end(), 0.0F);
+    std::vector<int64_t> ids(32);
+    std::iota(ids.begin(), ids.end(), 0);
+    auto rows = Dataset::Make()
+                    ->Dim(common.dim_)
+                    ->NumElements(32)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(data.data())
+                    ->Owner(false);
+    if (GENERATE(false, true)) {
+        params->precise_codes_layout = "bucket";
+        auto make_bucket = [&] {
+            return std::make_shared<DeferredMergeBucket>(params->bucket_param->quantizer_parameter,
+                                                         params->bucket_param->io_parameter,
+                                                         common,
+                                                         1);
+        };
+        auto target = std::make_shared<IVF>(params, common);
+        auto source = std::make_shared<IVF>(params, common);
+        auto basic = make_bucket();
+        auto precise = make_bucket();
+        IVFMergeTestAccess::SetBucket(*source, basic);
+        IVFMergeTestAccess::SetPrecise(*source, precise);
+        REQUIRE(target->Build(rows).empty());
+        REQUIRE(source->Build(rows).empty());
+        basic->packages = precise->packages = 0;
+        precise->fail_open = true;
+        const MergeUnit unit{std::make_shared<IndexImpl<IVF>>(source, common),
+                             [](LabelType id) { return std::make_tuple(true, id + 100); }};
+        REQUIRE_THROWS_WITH(target->Merge({unit}), "unpack failed");
+        REQUIRE(basic->packages == 1);
+        REQUIRE_FALSE(basic->unpacked);
+        REQUIRE(precise->packages == 0);
+        REQUIRE(target->GetNumElements() == 32);
+        REQUIRE_FALSE(target->CheckIdExist(100));
+        precise->fail_open = false;
+        target->Merge({unit});
+        REQUIRE(target->GetNumElements() == 64);
+        REQUIRE(basic->packages == 2);
+        REQUIRE(precise->packages == 1);
+        return;
+    }
+    auto dst = std::make_shared<IVF>(params, common);
+    auto codes = std::make_shared<DeferredCodes>(params->precise_codes_param->quantizer_parameter,
+                                                 params->precise_codes_param->io_parameter,
+                                                 common);
+    IVFMergeTestAccess::SetReorder(*dst, codes);
+    auto bucket = std::make_shared<DeferredMergeBucket>(
+        params->bucket_param->quantizer_parameter, params->bucket_param->io_parameter, common, 1);
+    IVFMergeTestAccess::SetBucket(*dst, bucket);
+    REQUIRE(dst->Build(rows).empty());
+    auto src = std::make_shared<IVF>(params, common);
+    REQUIRE(src->Build(rows).empty());
+    auto wrapper = std::make_shared<IndexImpl<IVF>>(src, common);
+    int callbacks = 0;
+    const std::vector<MergeUnit> units{
+        {wrapper, [](LabelType id) { return std::make_tuple(true, id + 100); }},
+        {wrapper, [&](LabelType id) {
+             ++callbacks;
+             return std::make_tuple(true, id + 200);
+         }}};
+    REQUIRE_THROWS_WITH(dst->Merge(units), "reorder commit failed");
+    REQUIRE(callbacks == 0);
+    REQUIRE(dst->GetNumElements() == 64);
+    REQUIRE(bucket->GetBucketSize(0) == 64);
+    REQUIRE(codes->TotalCount() == 64);
+    REQUIRE_FALSE(dst->CheckIdExist(200));
+    REQUIRE(dst->CalcDistanceById(data.data() + 4, 101) == 0.0F);
+    dst->Merge({units.back()});
+    REQUIRE(dst->CheckIdExist(200));
+    REQUIRE(codes->TotalCount() == 96);
+    REQUIRE(dst->CalcDistanceById(data.data() + 4, 201) == 0.0F);
+}
+
+TEST_CASE("IVF merge restores packed buckets after post-unpack sync failure", "[ut][ivf_merge]") {
+    auto params = std::make_shared<IVFParameter>();
+    params->FromString(R"({
+        "type":"ivf", "build_thread_count":1,
+        "buckets_params":{"io_params":{"type":"memory_io"},
+            "quantization_params":{"type":"fp32"}, "buckets_count":1, "use_residual":false},
+        "partition_strategy":{"partition_strategy_type":"ivf", "ivf_train_type":"kmeans",
+            "use_route_graph":false}, "use_reorder":false, "buckets_per_data":1,
+        "use_attribute_filter":false
+    })");
+    params->ivf_partition_strategy_parameter->use_route_graph = false;
+    IndexCommonParam common;
+    common.dim_ = 4;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.data_type_ = DataTypes::DATA_TYPE_FLOAT;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    std::vector<float> data(32 * common.dim_);
+    std::iota(data.begin(), data.end(), 0.0F);
+    std::vector<int64_t> ids(32);
+    std::iota(ids.begin(), ids.end(), 0);
+    auto rows = Dataset::Make()
+                    ->Dim(common.dim_)
+                    ->NumElements(32)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(data.data())
+                    ->Owner(false);
+    const auto make_index = [&] {
+        auto index = std::make_shared<IVF>(params, common);
+        auto bucket =
+            std::make_shared<DeferredMergeBucket>(params->bucket_param->quantizer_parameter,
+                                                  params->bucket_param->io_parameter,
+                                                  common,
+                                                  1);
+        IVFMergeTestAccess::SetBucket(*index, bucket);
+        REQUIRE(index->Build(rows).empty());
+        bucket->packages = 0;
+        return std::make_pair(index, bucket);
+    };
+    auto [dst, dst_bucket] = make_index();
+    auto [first, first_bucket] = make_index();
+    auto [last, last_bucket] = make_index();
+    dst->Merge({});
+    REQUIRE(dst_bucket->packages == 0);
+    const int failure = GENERATE(0, 1, 2);
+    if (failure == 0) {
+        dst_bucket->fail_open = true;
+        REQUIRE_THROWS_WITH(
+            dst->Merge({{std::make_shared<IndexImpl<IVF>>(first, common), nullptr}}),
+            "unpack failed");
+        REQUIRE(dst_bucket->packages == 0);
+        REQUIRE(first_bucket->packages == 0);
+        return;
+    }
+    const bool after_package = failure == 2;
+    last_bucket->fail = !after_package;
+    last_bucket->fail_repack_sync = after_package;
+    dst_bucket->fail_undo = true;
+    int callbacks = 0;
+    const std::vector<MergeUnit> units{
+        {std::make_shared<IndexImpl<IVF>>(first, common),
+         [](LabelType id) { return std::make_tuple(true, id + 100); }},
+        {std::make_shared<IndexImpl<IVF>>(last, common), [&](LabelType id) {
+             ++callbacks;
+             return std::make_tuple(true, id + 200);
+         }}};
+    const std::string expected =
+        after_package ? "deferred sync after package" : "deferred sync after unpack";
+    REQUIRE_THROWS_WITH(dst->Merge(units), expected);
+    REQUIRE(dst_bucket->undo_failures == 1);
+    dst_bucket->fail_undo = false;
+    last_bucket->fail_repack_sync = false;
+    REQUIRE(callbacks == 0);
+    REQUIRE_FALSE(dst->CheckIdExist(200));
+    REQUIRE(dst->GetNumElements() == 64);
+    REQUIRE(dst_bucket->GetBucketSize(0) == 64);
+    for (const auto& bucket : {dst_bucket, first_bucket, last_bucket}) {
+        REQUIRE_FALSE(bucket->unpacked);
+        REQUIRE(bucket->packages == 1);
+    }
+    REQUIRE(dst->CalcDistanceById(data.data() + 4, 101) == 0.0F);
+    last_bucket->fail = false;
+    auto unit = units.back();
+    unit.id_map_func = [](LabelType id) {
+        if (id == 1) {
+            throw std::runtime_error("mapping failed after bucket copy");
+        }
+        return std::make_tuple(true, id + 200);
+    };
+    REQUIRE_THROWS_WITH(dst->Merge({unit}), "mapping failed after bucket copy");
+    REQUIRE_FALSE(dst->CheckIdExist(200));
+    REQUIRE(dst_bucket->GetBucketSize(0) == 64);
+    dst->Merge({units.back()});
+    REQUIRE(dst_bucket->GetBucketSize(0) == 96);
+    REQUIRE(dst->CalcDistanceById(data.data() + 4, 201) == 0.0F);
+}
+}  // namespace vsag

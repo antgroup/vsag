@@ -198,3 +198,90 @@ TEST_CASE("SparseGraphDataCell decodes stored neighbors for reverse-edge updates
     REQUIRE(incoming.size() == 1);
     REQUIRE(incoming[0] == 1);
 }
+
+TEST_CASE("Sparse rewrite restores incoming edges after an interrupted row",
+          "[ut][SparseGraphDataCell]") {
+    class InterruptedGraph : public SparseGraphDataCell {
+    public:
+        using SparseGraphDataCell::SparseGraphDataCell;
+        void
+        FailAfterReverseUpdate(InnerIdType id, const Vector<InnerIdType>& next) {
+            Vector<InnerIdType> old(next.get_allocator());
+            GetNeighbors(id, old);
+            UpdateReverseEdges(id, old, next);
+            throw std::bad_alloc();
+        }
+    };
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto param = std::make_shared<SparseGraphDatacellParameter>();
+    param->max_degree_ = 8;
+    param->use_reverse_edges_ = true;
+    param->support_delete_ = GENERATE(false, true);
+    InterruptedGraph graph(param, common);
+    Vector<InnerIdType> row(common.allocator_.get());
+    graph.InsertNeighborsById(0, row);
+    graph.InsertNeighborsById(1, row);
+    row.push_back(1);
+    graph.InsertNeighborsById(0, row);
+    graph.SetMaxCapacity(2);
+    REQUIRE_THROWS_AS(graph.PrepareRewriteRollback(3), VsagException);
+    graph.SetMaxCapacity(3);
+    auto undo = graph.PrepareRewriteRollback(3);
+    row.front() = 2;
+    REQUIRE_THROWS_AS(graph.FailAfterReverseUpdate(0, row), std::bad_alloc);
+    graph.GetIncomingNeighbors(1, row);
+    REQUIRE(row.empty());
+    graph.GetIncomingNeighbors(2, row);
+    REQUIRE(row.size() == 1);
+    REQUIRE(row.front() == 0);
+    graph.GetNeighbors(0, row);
+    REQUIRE(row.size() == 1);
+    REQUIRE(row.front() == 1);
+    undo();
+    REQUIRE(graph.TotalCount() == 2);
+    graph.GetIncomingNeighbors(1, row);
+    REQUIRE(row.size() == 1);
+    REQUIRE(row.front() == 0);
+    graph.GetIncomingNeighbors(2, row);
+    REQUIRE(row.empty());
+    graph.InsertNeighborsById(2, row);
+    graph.GetIncomingNeighbors(2, row);
+    REQUIRE(row.empty());
+    REQUIRE(graph.TotalCount() == 3);
+}
+
+TEST_CASE("SparseGraphDataCell rolls back a dense rewrite", "[ut][SparseGraphDataCell]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto param = std::make_shared<SparseGraphDatacellParameter>();
+    param->max_degree_ = 8;
+    param->use_reverse_edges_ = true;
+    param->support_delete_ = false;
+    auto graph = GraphInterface::MakeInstance(param, common);
+    graph->SetMaxCapacity(3);
+    Vector<InnerIdType> row(common.allocator_.get());
+    graph->InsertNeighborsById(1, row);
+    row.push_back(1);
+    graph->InsertNeighborsById(0, row);
+    auto undo = graph->PrepareRewriteRollback(3);
+    row.front() = 2;
+    graph->InsertNeighborsById(0, row);
+    row.front() = 0;
+    graph->InsertNeighborsById(2, row);
+    undo();
+    REQUIRE(graph->TotalCount() == 2);
+    REQUIRE_FALSE(graph->CheckIdExists(2));
+    graph->GetNeighbors(0, row);
+    REQUIRE(row.size() == 1);
+    REQUIRE(row.front() == 1);
+    graph->GetIncomingNeighbors(1, row);
+    REQUIRE(row.size() == 1);
+    REQUIRE(row.front() == 0);
+    graph->GetIncomingNeighbors(0, row);
+    REQUIRE(row.empty());
+    graph->GetIncomingNeighbors(2, row);
+    REQUIRE(row.empty());
+    graph->InsertNeighborsById(2, row);
+    REQUIRE(graph->TotalCount() == 3);
+}

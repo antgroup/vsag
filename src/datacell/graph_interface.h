@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -80,6 +81,16 @@ public:
     MergeOther(GraphInterfacePtr other, uint64_t bias) {
         throw VsagException(ErrorType::INTERNAL_ERROR,
                             "MergeOther in GraphInterface is not implemented");
+    }
+
+    /// Synchronous durability boundary for disk-backed graph stores whose
+    /// writes defer their flush. Drains pending buffered writes now and
+    /// latches hard failures, so callers (HGraph merge preflight) observe a
+    /// deferred ENOSPC/EIO before any destination state changes instead of
+    /// halfway through the first source read. Defaulted to a no-op:
+    /// in-memory graph stores (sparse/compressed) have no deferred state.
+    virtual void
+    Flush() {
     }
 
     virtual Vector<InnerIdType>
@@ -228,6 +239,21 @@ public:
     InMemory() const {
         return true;
     }
+
+    // The exclusive merge caller keeps this undo action until the labels commit.
+    virtual std::function<void()>
+    PrepareMergeRollback(const GraphInterfacePtr&, InnerIdType) {
+        return [this, count = TotalCount()] { SetTotalCount(count); };
+    }
+
+    // Caller holds exclusive access through commit or a single undo invocation.
+    // Requires dense IDs [0, TotalCount()) and TotalCount() <= end <= MaxCapacity().
+    // Before growth, Resize dense storage; sparse Resize is a no-op, so sparse
+    // callers must declare the range with SetMaxCapacity(end) first.
+    // FGIM rewrites the entire dense range, including existing rows. Unlike
+    // append rollback, restoring just the watermark would leave cross-shard edges.
+    virtual std::function<void()>
+    PrepareRewriteRollback(InnerIdType end);
 
     virtual void
     SetMaximumDegree(uint32_t maximum_degree) {

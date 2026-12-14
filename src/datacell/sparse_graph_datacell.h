@@ -74,6 +74,12 @@ public:
     void
     MergeOther(GraphInterfacePtr other, uint64_t bias) override;
 
+    std::function<void()>
+    PrepareMergeRollback(const GraphInterfacePtr& source, InnerIdType bias) override;
+
+    std::function<void()>
+    PrepareRewriteRollback(InnerIdType end) override;
+
     Vector<InnerIdType>
     GetIds() const override;
 

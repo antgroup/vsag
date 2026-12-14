@@ -733,6 +733,9 @@ IVF::build_bucket_graphs() {
         } catch (...) {
             first_exception = std::current_exception();
         }
+        // Every submitted builder captures this scope and publishes into bucket_graphs_.
+        // Drain all of them before unwinding - an early exit would leave sibling builders
+        // writing through captured state (and into bucket_graphs_) after this frame is gone.
         for (auto& future : futures) {
             try {
                 future.get();

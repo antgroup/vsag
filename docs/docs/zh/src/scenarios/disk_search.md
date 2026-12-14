@@ -267,3 +267,7 @@ HGraph 查询时开启下界过滤路径（在拆分索引上，`"rabitq_one_bit
 - [持久化与加载](persistence.md) — 使用 `SerializeStreaming` / `Index::Load` 持久化快照并通过 `LoadParameters` 按需切换 IO 后端。
 - [索引生命周期与增量更新](index_lifecycle.md) — 管理增量 `Add` / `Remove` 更新，并通过 `SetImmutable()` 冻结只读服务实例。
 - [自动调优与性能评估](../tuning/autotune_and_eval.md#性能评估工具) 与 [在线调优（`Index::Tune`）](../tuning/diagnostics.md#在线调优) — 在真实查询分布上评测召回率与磁盘延迟并自动寻优搜索参数。
+
+## 异步写入持久化
+
+使用 `async_io` 时，写入成功不代表数据已落盘。VSAG 将 `fdatasync` 推迟到读取同一有待写回数据的后端，或执行显式刷新时（例如序列化或合并期间）。未访问该后端的查询不能保证数据落盘。延迟写回错误（如 `ENOSPC`、`EIO`）可能在同步时才上报。同步前退出可能丢失最近的写入，不要依赖进程退出刷新数据。

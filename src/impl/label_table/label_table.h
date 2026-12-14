@@ -367,6 +367,15 @@ public:
     void
     TrimUnusedSlots(uint64_t valid_count);
 
+    // Remove rows appended after `valid_count` and their reverse mappings after a
+    // failed batch publication. `labels` holds the mapped external label for each
+    // row; rows at or after `valid_count` are the ones this batch attempted to
+    // publish, including an attempt that threw before it was counted. Deletion
+    // never allocates, so rollback stays usable after a bad_alloc. Rows below
+    // `valid_count` are not inspected.
+    void
+    UndoAppend(uint64_t valid_count, const std::vector<LabelType>& labels);
+
     int64_t
     GetTotalCount() const {
         return total_count_;
@@ -378,7 +387,9 @@ public:
     }
 
     void
-    MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map = nullptr);
+    MergeOther(const LabelTablePtr& other,
+               const IdMapFunction& id_map = nullptr,
+               const std::function<void()>& before_publish = {});
 
     /**
      * Get memory usage of the label table.

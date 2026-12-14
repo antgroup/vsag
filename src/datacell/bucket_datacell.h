@@ -31,6 +31,7 @@
 #include "quantization/product_quantization/pq_fastscan_quantizer.h"
 #include "simd/fp32_simd.h"
 #include "utils/byte_buffer.h"
+#include "utils/merge_rollback.h"
 #include "utils/timer.h"
 
 namespace vsag {
@@ -219,28 +220,54 @@ public:
     void
     Prefetch(BucketIdType bucket_id, InnerIdType offset_id) override {
         this->check_valid_bucket_id(bucket_id);
+        check_layout_ready();
         this->datas_[bucket_id].Prefetch(offset_id * code_size_, code_size_);
     }
 
     void
     Package() override {
         if (GetQuantizerName() == QUANTIZATION_TYPE_VALUE_PQFS) {
+            check_layout_valid();
             this->package_fastscan();
+            fastscan_layout_ = FastScanLayout::Ready;
         }
     }
 
     void
     Unpack() override {
         if (GetQuantizerName() == QUANTIZATION_TYPE_VALUE_PQFS) {
+            check_layout_ready();
             this->unpack_fastscan();
+            fastscan_layout_ = FastScanLayout::Unpacked;
         }
     }
 
     void
     ExportModel(const BucketInterfacePtr& other) const override;
 
+    std::function<void()>
+    PrepareMergeRollback() override {
+        return [this, sizes = bucket_sizes_] {
+            for (BucketIdType i = 0; i < bucket_count_; ++i) {
+                inner_ids_[i].resize(sizes[i]);
+                bucket_sizes_[i] = sizes[i];
+            }
+        };
+    }
+
     void
     MergeOther(const BucketInterfacePtr& other, InnerIdType bias) override;
+
+    void
+    Flush() override {
+        check_layout_valid();
+        // Forward to every bucket IO: NonContinuousIO (async/buffer/mmap/uring)
+        // flushes its physical backend's pending buffered writes; in-memory
+        // IOs no-op inside ByteIO::Flush.
+        for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
+            this->datas_[bucket_id].Flush();
+        }
+    }
 
     void
     Serialize(StreamWriter& writer) override;
@@ -352,6 +379,7 @@ private:
 
     inline void
     check_valid_bucket_id(BucketIdType bucket_id) {
+        check_layout_valid();
         if (bucket_id >= this->bucket_count_ or bucket_id < 0) {
             throw VsagException(ErrorType::INTERNAL_ERROR, "visited invalid bucket id");
         }
@@ -412,6 +440,25 @@ private:
 
 private:
     std::shared_ptr<QuantTmpl> quantizer_{nullptr};
+
+    // Conversion rewrites blocks in place. Once a write starts, a failure can leave
+    // a mix of scalar and packed blocks that neither conversion can safely retry.
+    enum class FastScanLayout { Ready, Unpacked, Invalid };
+    FastScanLayout fastscan_layout_{FastScanLayout::Ready};
+
+    void
+    check_layout_valid() const {
+        if (fastscan_layout_ == FastScanLayout::Invalid) {
+            throw VsagException(ErrorType::INTERNAL_ERROR, "PQFastScan layout conversion failed");
+        }
+    }
+
+    void
+    check_layout_ready() const {
+        if (fastscan_layout_ != FastScanLayout::Ready) {
+            throw VsagException(ErrorType::INTERNAL_ERROR, "PQFastScan codes are not packed");
+        }
+    }
 
     IOArray<IOTmpl> datas_;
 
@@ -498,6 +545,7 @@ BucketDataCell<QuantTmpl, IOTmpl>::query_one_by_id(
     }
     float ret;
     if (GetQuantizerName() == QUANTIZATION_TYPE_VALUE_PQFS) {
+        check_layout_ready();
         // PQFS stores transposed 32-vector packages, including a padded final package.
         // A single code is not independently addressable; scan its package and select its lane.
         constexpr InnerIdType package_size = 32;
@@ -681,6 +729,7 @@ BucketDataCell<QuantTmpl, IOTmpl>::scan_bucket_by_id(float* result_dists,
         throw VsagException(ErrorType::INTERNAL_ERROR, "visited invalid bucket id");
     }
     std::shared_lock lock(this->bucket_mutexes_[bucket_id]);
+    check_layout_ready();
     constexpr InnerIdType scan_block_size = 32;
     InnerIdType offset = 0;
     this->check_valid_bucket_id(bucket_id);
@@ -721,6 +770,7 @@ BucketDataCell<QuantTmpl, IOTmpl>::scan_bucket_by_id(float* result_dists,
 template <typename QuantTmpl, typename IOTmpl>
 ComputerInterfacePtr
 BucketDataCell<QuantTmpl, IOTmpl>::FactoryComputer(const void* query) {
+    check_layout_ready();
     const auto* float_query = reinterpret_cast<const float*>(query);
     auto computer = this->quantizer_->FactoryComputer();
     auto comp = std::static_pointer_cast<Computer<QuantTmpl>>(computer);
@@ -1166,6 +1216,7 @@ BucketDataCell<QuantTmpl, IOTmpl>::InsertVectorWithOffset(const void* vector,
 template <typename QuantTmpl, typename IOTmpl>
 void
 BucketDataCell<QuantTmpl, IOTmpl>::Serialize(StreamWriter& writer) {
+    check_layout_ready();
     BucketInterface::Serialize(writer);
     quantizer_->Serialize(writer);
     for (BucketIdType i = 0; i < this->bucket_count_; ++i) {
@@ -1233,6 +1284,9 @@ BucketDataCell<QuantTmpl, IOTmpl>::package_fastscan() {
                 valid_size = 32;
             }
             quantizer_->Package32(codes + begin * code_size_, buffer.data, valid_size);
+            // Acquire and encoding can fail without changing any bytes. Only a
+            // started write makes retrying the whole conversion unsafe.
+            fastscan_layout_ = FastScanLayout::Invalid;
             this->datas_[i].Write(buffer.data, code_size_ * 32, begin * code_size_);
             begin += 32;
         }
@@ -1242,21 +1296,53 @@ BucketDataCell<QuantTmpl, IOTmpl>::package_fastscan() {
 template <typename QuantTmpl, typename IOTmpl>
 void
 BucketDataCell<QuantTmpl, IOTmpl>::unpack_fastscan() {
-    ByteBuffer buffer(code_size_ * 32, this->allocator_);
-    for (int64_t i = 0; i < this->bucket_count_; ++i) {
-        auto bucket_size = (this->bucket_sizes_[i] + 31) / 32 * 32;
-        if (bucket_size == 0) {
-            continue;
+    const uint64_t block_bytes = static_cast<uint64_t>(code_size_) * 32;
+    ByteBuffer buffer(block_bytes, this->allocator_);
+    // An in-flight block may be torn. Keep the original packed bytes, including
+    // padding, until all scalar writes commit. Never run Package on mixed bytes.
+    struct Backup {
+        BucketIdType id;
+        Vector<uint8_t> packed;
+    };
+    Vector<Backup> undo(allocator_);
+    try {
+        for (BucketIdType i = 0; i < bucket_count_; ++i) {
+            const uint64_t blocks = (static_cast<uint64_t>(bucket_sizes_[i]) + 31) / 32;
+            if (blocks == 0) {
+                continue;
+            }
+            const auto bytes = blocks * block_bytes;
+            Vector<uint8_t> packed(allocator_);
+            {
+                auto lease = datas_[i].Acquire(0, bytes);
+                packed.assign(lease.Data(), lease.Data() + bytes);
+            }
+            undo.push_back({i, std::move(packed)});
+            for (uint64_t offset = 0; offset < bytes; offset += block_bytes) {
+                quantizer_->Unpack32(undo.back().packed.data() + offset, buffer.data);
+                fastscan_layout_ = FastScanLayout::Invalid;
+                datas_[i].Write(buffer.data, block_bytes, offset);
+            }
+            datas_[i].Flush();
         }
-        auto lease = this->datas_[i].Acquire(0, code_size_ * bucket_size);
-        const auto* codes = lease.Data();
-        InnerIdType begin = 0;
-        while (begin < bucket_size) {
-            const uint8_t* src_block = codes + begin * code_size_;
-            quantizer_->Unpack32(src_block, buffer.data);
-            this->datas_[i].Write(buffer.data, code_size_ * 32, begin * code_size_);
-            begin += 32;
+    } catch (...) {
+        if (fastscan_layout_ == FastScanLayout::Invalid) {
+            bool restored = true;
+            for (const auto& entry : undo) {
+                TryMergeRollback("PQFastScan unpack", [&] {
+                    auto& io = datas_[entry.id];
+                    const bool previous = restored;
+                    restored = false;
+                    io.Write(entry.packed.data(), entry.packed.size(), 0);
+                    io.Flush();
+                    restored = previous;
+                });
+            }
+            if (restored) {
+                fastscan_layout_ = FastScanLayout::Ready;
+            }
         }
+        throw;
     }
 }
 
@@ -1283,6 +1369,8 @@ BucketDataCell<QuantTmpl, IOTmpl>::MergeOther(const BucketInterfacePtr& other, I
     if (ptr == nullptr) {
         throw VsagException(ErrorType::INTERNAL_ERROR, "Merge other's bucket datacell failed");
     }
+    check_layout_valid();
+    ptr->check_layout_valid();
     for (int i = 0; i < ptr->bucket_count_; ++i) {
         if (ptr->bucket_sizes_[i] == 0) {
             continue;
@@ -1314,6 +1402,7 @@ BucketDataCell<QuantTmpl, IOTmpl>::GetCodesById(BucketIdType bucket_id,
             ErrorType::INTERNAL_ERROR,
             fmt::format("Get code by inner id failed: offset id ({}) is invalid", offset_id));
     }
+    check_layout_ready();
     this->datas_[bucket_id].Read(this->code_size_, offset_id * this->code_size_, data);
 }
 
@@ -1338,6 +1427,7 @@ BucketDataCell<QuantTmpl, IOTmpl>::ComputePairVectors(BucketIdType bucket_id,
             "ComputePairVectors failed: cannot compute distance for deleted vector");
     }
     std::shared_lock lock(this->bucket_mutexes_[bucket_id]);
+    check_layout_ready();
     constexpr size_t kStackThreshold = 256;
     uint8_t stack_buf1[kStackThreshold];
     uint8_t stack_buf2[kStackThreshold];
