@@ -77,6 +77,7 @@ public:
     int64_t rerank_k{-1};  // -1 means use index default
 
     bool rabitq_pruning{true};
+    bool adaptive_rerank{false};
 
     static SIMQSearchParameters
     FromJson(const std::string& json_string);

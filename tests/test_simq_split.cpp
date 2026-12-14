@@ -172,6 +172,56 @@ TEST_CASE("SIMQ split RabitQ public lifecycle", "[simq][split35]") {
     auto regular = Factory::CreateIndex("simq", plain);
     REQUIRE(regular.has_value());
     REQUIRE(regular.value()->Build(data(0, docs)).has_value());
+    const char* adaptive = R"({"simq":{"coarse_k":10000,"rerank_k":1,"adaptive_rerank":true}})";
+    const auto query = data(0, 1);
+    auto compare = [](const auto& actual, const auto& expected) {
+        REQUIRE(actual.has_value());
+        REQUIRE(expected.has_value());
+        REQUIRE(actual.value()->GetDim() == expected.value()->GetDim());
+        for (int64_t i = 0; i < actual.value()->GetDim(); ++i) {
+            REQUIRE(actual.value()->GetIds()[i] == expected.value()->GetIds()[i]);
+            REQUIRE(actual.value()->GetDistances()[i] == expected.value()->GetDistances()[i]);
+        }
+    };
+    auto fixed = index->KnnSearch(query, k, R"({"simq":{"coarse_k":10000,"rerank_k":1}})");
+    compare(fixed,
+            index->KnnSearch(
+                query, k, R"({"simq":{"coarse_k":10000,"rerank_k":1,"adaptive_rerank":false}})"));
+    REQUIRE(fixed.value()->GetDim() == 1);
+    auto expanded = index->KnnSearch(query, k, adaptive);
+    compare(expanded, index->KnnSearch(query, k, prune));
+    REQUIRE(expanded.value()->GetDim() == k);
+    const auto stats = JsonType::Parse(expanded.value()->GetStatistics());
+    REQUIRE(stats["simq_rerank_candidate_count"].GetUint64() ==
+            stats["simq_coarse_candidate_count"].GetUint64());
+    auto exclude_even = [](int64_t id) { return id % 2 == 0; };
+    auto filtered = index->KnnSearch(query, k, adaptive, exclude_even);
+    compare(filtered, index->KnnSearch(query, k, prune, exclude_even));
+    REQUIRE(filtered.value()->GetDim() == k);
+    for (int64_t i = 0; i < k; ++i) {
+        REQUIRE_FALSE(exclude_even(filtered.value()->GetIds()[i]));
+    }
+    auto exclude_all_but_two = [&](int64_t id) { return id != labels[0] && id != labels[1]; };
+    auto few = index->KnnSearch(query, k, adaptive, exclude_all_but_two);
+    compare(few, index->KnnSearch(query, k, prune, exclude_all_but_two));
+    REQUIRE(few.value()->GetDim() == 2);
+    REQUIRE_FALSE(exclude_all_but_two(few.value()->GetIds()[0]));
+    REQUIRE_FALSE(exclude_all_but_two(few.value()->GetIds()[1]));
+    REQUIRE(few.value()->GetIds()[0] != few.value()->GetIds()[1]);
+    auto timed = index->KnnSearch(query, k, R"({"simq":{"adaptive_rerank":true,"timeout_ms":0}})");
+    REQUIRE(timed.has_value());
+    REQUIRE(timed.value()->GetDim() == 0);
+    REQUIRE(timed.value()->GetStatistics({"is_timeout"}).at(0) == "true");
+    auto invalid = [](const auto& result) {
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == ErrorType::INVALID_ARGUMENT);
+    };
+    invalid(regular.value()->KnnSearch(query, k, adaptive));
+    invalid(index->RangeSearch(query, 100.0F, adaptive, FilterPtr{}, k));
+    invalid(
+        index->KnnSearch(query, k, R"({"simq":{"adaptive_rerank":true,"rabitq_pruning":false}})"));
+    invalid(index->KnnSearch(query, k, R"({"simq":{"adaptive_rerank":1}})"));
+
     auto regular_serialized = regular.value()->Serialize();
     REQUIRE(regular_serialized.has_value());
     auto wrong_split = Factory::CreateIndex("simq", split);
