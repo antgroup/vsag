@@ -524,9 +524,10 @@ Linux cache keys include the lane, build configuration and UTC ISO week. ARM64 A
 source-OpenBLAS ASan and Nightly TSan append the commit SHA. New commits can restore
 the newest compatible snapshot. ARM64 ASan can also restore its legacy cache prefix.
 
-After publication, the scheduled upstream Nightly prunes managed main-branch Linux
-snapshots and macOS ASan commit snapshots to a combined **8 GiB**. It keeps at most
-one ARM64 ASan snapshot and two per other lane, removing older generations first
+Maintenance prunes managed main-branch Linux and macOS ASan snapshots on each
+upstream main push and again when its Branch CI finishes publishing caches. The
+combined budget is **8 GiB** for managed snapshots only. It keeps at most one
+snapshot each for ARM64 ASan and macOS ASan and two per other lane, removing older generations first
 under space pressure. Legacy macOS keys remain available for migration.
 
 ### Performance profile source and concurrency

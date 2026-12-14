@@ -1646,29 +1646,6 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  prune-compiler-caches:
-    name: Retain hosted compiler cache generations
-    needs: [daily-plan, daily_build_asan_x86, daily_build_asan_aarch64, daily_build_tsan, full-platform-build-asan-x86]
-    if: ${{ always() && !cancelled() && needs.daily-plan.result == 'success' && github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    continue-on-error: true
-    permissions:
-      contents: read
-      actions: write
-    concurrency:
-      group: prune-hosted-compiler-caches
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/github-script@v8
-        with:
-          script: |
-            const { prune } = require('./scripts/ci/hosted_cache_policy.cjs');
-            await prune(github, core, context);
-
   publish-coverage-badge:
     name: Publish Nightly C++ line coverage badge
     needs: [daily-summary, full-coverage-coverage]
