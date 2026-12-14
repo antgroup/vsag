@@ -15,6 +15,8 @@
 """Tests for the index diagnosis API: get_stats, analyze, supports and from_file."""
 
 import json
+import os
+import stat
 
 import numpy as np
 import pyvsag
@@ -431,6 +433,178 @@ def test_from_file_falls_back_to_recorded_build_params(sindi_index, tmp_path, mo
     loaded = pyvsag.Index.from_file(path)
     report = loaded.analyze((q_ptrs, q_indices, q_values), TOPK)
     assert report["_analysis"]["analysis_type"] == "search"
+
+
+def test_save_groundtruth_replaces_an_existing_file(hgraph_index, tmp_path):
+    base, _, queries = _dense_dataset()
+    saved = tmp_path / "saved.gt"
+    saved.write_bytes(b"stale")
+    saved.chmod(0o640)
+    hgraph_index.analyze(queries, TOPK, base=base, save_groundtruth=saved)
+    assert saved.stat().st_size == 2 * 4 + QUERY_COUNT * TOPK * (4 + 4)
+    assert saved.stat().st_mode & 0o777 == 0o640
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["saved.gt"]
+
+
+def test_save_groundtruth_replaces_a_link_without_writing_its_target(hgraph_index, tmp_path):
+    # The destination passed validation, then became a link to an input file.
+    base, _, queries = _dense_dataset()
+    precious = tmp_path / "index.bin"
+    precious.write_bytes(b"precious index")
+    saved = tmp_path / "saved.gt"
+    saved.symlink_to(precious)
+    hgraph_index.analyze(queries, TOPK, base=base, save_groundtruth=saved)
+    assert precious.read_bytes() == b"precious index"
+    assert not saved.is_symlink()
+    assert saved.stat().st_size == 2 * 4 + QUERY_COUNT * TOPK * (4 + 4)
+    umask = os.umask(0)
+    os.umask(umask)
+    assert saved.stat().st_mode & 0o777 == 0o666 & ~umask
+
+
+def test_save_groundtruth_follows_a_link_before_its_parent_component(hgraph_index, tmp_path):
+    # work/link/../index.bin names data/index.bin, not the input work/index.bin.
+    base, _, queries = _dense_dataset()
+    work = tmp_path / "work"
+    (tmp_path / "data" / "sub").mkdir(parents=True)
+    work.mkdir()
+    (work / "link").symlink_to(tmp_path / "data" / "sub")
+    precious = work / "index.bin"
+    precious.write_bytes(b"precious index")
+    hgraph_index.analyze(
+        queries, TOPK, base=base, save_groundtruth=str(work / "link" / ".." / "index.bin")
+    )
+    assert precious.read_bytes() == b"precious index"
+    assert (tmp_path / "data" / "index.bin").stat().st_size == 2 * 4 + QUERY_COUNT * TOPK * 8
+
+
+def test_save_groundtruth_path_through_a_missing_directory_is_rejected(tmp_path):
+    from pyvsag._index import _SaveDestination
+
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "saved.gt").write_bytes(b"precious")
+    with pytest.raises(FileNotFoundError):
+        _SaveDestination(str(run / "missing" / ".." / "saved.gt"))
+    assert (run / "saved.gt").read_bytes() == b"precious"
+
+
+def test_save_groundtruth_never_leaves_the_validated_directory(hgraph_index, tmp_path):
+    # After validation, the destination directory is renamed and replaced by a link to the
+    # directory of the index, which must not be overwritten.
+    base, _, queries = _dense_dataset()
+    inputs = tmp_path / "inputs"
+    run = tmp_path / "run"
+    inputs.mkdir()
+    run.mkdir()
+    precious = inputs / "index.bin"
+    precious.write_bytes(b"precious index")
+    destination = pyvsag._index._SaveDestination(str(run / "index.bin"))
+    try:
+        run.rename(tmp_path / "moved")
+        run.symlink_to(inputs)
+        report = hgraph_index.analyze(queries, TOPK, base=base, save_groundtruth=destination)
+    finally:
+        destination.close()
+    # The native writer misses the pinned staging file, so nothing is published anywhere.
+    assert "left unchanged" in report["_analysis"]["skipped"]["save_groundtruth_path"]
+    assert precious.read_bytes() == b"precious index"
+    assert sorted(path.name for path in inputs.iterdir()) == ["index.bin"]
+    assert list((tmp_path / "moved").iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["", ".", ".."])
+def test_save_groundtruth_must_name_a_file(hgraph_index, tmp_path, name):
+    base, _, queries = _dense_dataset()
+    with pytest.raises(ValueError, match="must name a file"):
+        hgraph_index.analyze(queries, TOPK, base=base, save_groundtruth=str(tmp_path) + "/" + name)
+
+
+def test_failed_groundtruth_save_keeps_the_existing_file(tmp_path):
+    # Labels above INT32_MAX do not fit the ground truth file, so the native save fails after
+    # it has opened its output.
+    base, ids, queries = _dense_dataset()
+    index = pyvsag.Index("hgraph", HGRAPH_PARAMS)
+    index.build(base, ids + (1 << 31), COUNT, DIM)
+    saved = tmp_path / "saved.gt"
+    saved.write_bytes(b"previous ground truth")
+
+    report = index.analyze(queries, TOPK, base=base, save_groundtruth=saved)
+    assert saved.read_bytes() == b"previous ground truth"
+    assert "left unchanged" in report["_analysis"]["skipped"]["save_groundtruth_path"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["saved.gt"]
+
+
+def test_new_groundtruth_file_follows_the_umask_without_changing_it(
+    hgraph_index, tmp_path, monkeypatch
+):
+    base, _, queries = _dense_dataset()
+    saved = tmp_path / "saved.gt"
+    previous = os.umask(0o027)
+    try:
+
+        def forbidden(_mask):
+            raise AssertionError("the process umask must not change")
+
+        monkeypatch.setattr(os, "umask", forbidden)
+        hgraph_index.analyze(queries, TOPK, base=base, save_groundtruth=saved)
+        monkeypatch.undo()
+    finally:
+        os.umask(previous)
+    assert saved.stat().st_mode & 0o777 == 0o640
+
+
+def test_replacement_groundtruth_stays_private_while_written(
+    hgraph_index, tmp_path, monkeypatch
+):
+    base, _, queries = _dense_dataset()
+    saved = tmp_path / "saved.gt"
+    saved.write_bytes(b"stale")
+    saved.chmod(0o600)
+    staged_modes = []
+    original = pyvsag._index._is_saved_groundtruth
+
+    def record(directory_fd, name, rows):
+        staged_modes.append(os.stat(name, dir_fd=directory_fd).st_mode & 0o777)
+        # The staging directory is private, so no other user can replace the staged file.
+        directory = os.fstat(directory_fd)
+        staged = [path for path in tmp_path.iterdir() if path.name.startswith(".saved.gt.")]
+        assert [os.stat(path).st_ino for path in staged] == [directory.st_ino]
+        staged_modes.append(directory.st_mode & 0o777)
+        return original(directory_fd, name, rows)
+
+    monkeypatch.setattr(pyvsag._index, "_is_saved_groundtruth", record)
+    previous = os.umask(0o022)
+    try:
+        hgraph_index.analyze(queries, TOPK, base=base, save_groundtruth=saved)
+    finally:
+        os.umask(previous)
+    assert staged_modes == [0o600, 0o700]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["saved.gt"]
+    assert saved.stat().st_mode & 0o777 == 0o600
+    assert saved.stat().st_size > len(b"stale")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+def test_save_groundtruth_rejects_special_files(hgraph_index, tmp_path):
+    base, _, queries = _dense_dataset()
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        hgraph_index.analyze(queries, TOPK, base=base, save_groundtruth=fifo)
+    assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["pipe"]
+
+
+def test_unsupported_groundtruth_save_keeps_the_existing_file(tmp_path):
+    index = _build("ivf", IVF_PARAMS)
+    _, _, queries = _dense_dataset()
+    saved = tmp_path / "gt.bin"
+    saved.write_bytes(b"previous ground truth")
+    report = index.analyze(queries[:1], TOPK, save_groundtruth=saved)
+    assert saved.read_bytes() == b"previous ground truth"
+    assert "does not use" in report["_analysis"]["skipped"]["save_groundtruth_path"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["gt.bin"]
 
 
 def test_sindi_saves_generated_groundtruth(sindi_index, tmp_path):

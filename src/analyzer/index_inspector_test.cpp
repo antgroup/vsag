@@ -1236,6 +1236,58 @@ TEST_CASE("IndexInspector loads index files with a build parameter override",
         REQUIRE(pool->Submissions() > 0);
     }
 
+    SECTION("a file-backed override leaves the producer's backing files untouched") {
+        TempIndexFile file("load_file_backed_override");
+        TempIndexFile backing("load_file_backed_codes");
+        const std::string file_backed_params =
+            R"({"type":"hgraph","dtype":"float32","metric_type":"l2","dim":16,)"
+            R"("index_param":{"max_degree":16,"ef_construction":100,)"
+            R"("base_io_type":"buffer_io","base_file_path":")" +
+            backing.Path() + R"("}})";
+        const auto original =
+            build_and_serialize("hgraph", file_backed_params, dense.ToDataset(), file.Path());
+        const auto expected_ids =
+            collect_knn_ids(original, dense_query.ToDataset(), 5, search_param);
+
+        // The producer keeps writing its backing file after the snapshot was taken.
+        const std::string producer_content = "live producer data";
+        {
+            std::ofstream out(backing.Path(), std::ios::binary | std::ios::trunc);
+            out << producer_content;
+        }
+
+        auto loaded = vsag::IndexInspector::LoadFile(file.Path(), file_backed_params);
+        INFO("load error: " << (loaded.has_value() ? std::string{} : loaded.error().message));
+        REQUIRE(loaded.has_value());
+        REQUIRE(collect_knn_ids(loaded.value(), dense_query.ToDataset(), 5, search_param) ==
+                expected_ids);
+        std::ifstream in(backing.Path(), std::ios::binary);
+        const std::string backing_content{std::istreambuf_iterator<char>(in),
+                                          std::istreambuf_iterator<char>()};
+        REQUIRE(backing_content == producer_content);
+    }
+
+    SECTION("file-backed raw vectors next to fp32 codes fail instead of being misread") {
+        TempIndexFile file("load_file_backed_raw_vectors");
+        TempIndexFile backing("load_file_backed_raw_vector_codes");
+        const std::string raw_vector_params =
+            R"({"type":"hgraph","dtype":"float32","metric_type":"l2","dim":16,)"
+            R"("index_param":{"max_degree":16,"ef_construction":100,)"
+            R"("base_quantization_type":"fp32","use_conjugate_graph":true,)"
+            R"("store_raw_vector":true,"raw_vector_io_type":"buffer_io",)"
+            R"("raw_vector_file_path":")" +
+            backing.Path() + R"("}})";
+        build_and_serialize("hgraph", raw_vector_params, dense.ToDataset(), file.Path());
+
+        for (const auto& override_param : {std::string{}, raw_vector_params}) {
+            auto loaded = vsag::IndexInspector::LoadFile(file.Path(), override_param);
+            REQUIRE_FALSE(loaded.has_value());
+            INFO("load error: " << loaded.error().message);
+            REQUIRE(loaded.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+            REQUIRE(loaded.error().message.find("fp32 codes") != std::string::npos);
+        }
+    }
+
     SECTION("an override that describes another index type fails instead of throwing") {
         TempIndexFile file("load_wrong_override");
         build_and_serialize("hgraph", build_params, dense.ToDataset(), file.Path());

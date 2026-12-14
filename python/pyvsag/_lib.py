@@ -17,6 +17,7 @@
 import os
 import re
 import sys
+import threading
 
 import cffi
 
@@ -66,10 +67,41 @@ def _cdef_from_header(path):
 
 ffi = cffi.FFI()
 ffi.cdef(_cdef_from_header(_find_header()))
-lib = ffi.dlopen(_find_library())
+_LIBRARY_PATH = _find_library()
+_handle = None
+_load_lock = threading.Lock()
 
-if lib.vsag_c_api_version() != EXPECTED_C_API_VERSION:
-    raise ImportError(
-        "pyvsag is incompatible with the loaded libvsag_c (C API version %d, expected %d)"
-        % (lib.vsag_c_api_version(), EXPECTED_C_API_VERSION)
-    )
+
+def _load():
+    """Open libvsag_c on first use and check its C API version."""
+    global _handle
+    if _handle is not None:
+        return _handle
+    with _load_lock:
+        if _handle is None:
+            handle = ffi.dlopen(_LIBRARY_PATH)
+            version = handle.vsag_c_api_version()
+            if version != EXPECTED_C_API_VERSION:
+                raise ImportError(
+                    "pyvsag is incompatible with the loaded libvsag_c "
+                    "(C API version %d, expected %d)" % (version, EXPECTED_C_API_VERSION)
+                )
+            _handle = handle
+    return _handle
+
+
+class _LazyLibrary:
+    """The cffi library object, opened on first attribute access.
+
+    libvsag_c prints its start-up banner while it is loaded. Deferring the load keeps
+    ``import pyvsag`` silent, so a caller such as ``pyvsag-analyze-index`` can route native
+    output before the library starts. Looked-up attributes are cached on the proxy.
+    """
+
+    def __getattr__(self, name):
+        value = getattr(_load(), name)
+        setattr(self, name, value)
+        return value
+
+
+lib = _LazyLibrary()

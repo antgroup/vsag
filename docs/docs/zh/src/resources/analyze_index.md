@@ -6,6 +6,79 @@ VSAG 提供了对**已构建或已加载索引**进行内省诊断的能力，�
 - C++ 接口 `Index::AnalyzeIndexBySearch`（声明在 `include/vsag/index.h`）；
 - 命令行诊断工具 `analyze_index`，位于 `tools/analyze_index/`。
 
+## 命令行（pip）
+
+安装 `pyvsag` wheel 后会提供 `pyvsag-analyze-index` 命令。它加载序列化索引文件，收集静态分析结果
+（`Index.get_stats()`），可选地分析查询数据集（`Index.analyze()`），套用 `pyvsag.analyze` 的诊断
+规则，并渲染出一份自包含的报告。这是把索引文件变成可评审诊断结论的最快方式，也可以用
+`python -m pyvsag.analyze` 启动。
+
+该命令**仅支持 HGraph 索引**。其他类型的索引会在加载前被拒绝：命令向标准错误输出
+`pyvsag-analyze-index: only HGraph indexes are supported; ...` 并以状态码 `1` 退出。索引总是加载到内存中，因此若 HGraph 索引将原始向量存放在文件存储中（`store_raw_vector` 且 `raw_vector_io_type` 为 `buffer_io`、`mmap_io` 等），同时基础编码或重排编码为 FP32，则无法分析：在内存中这些原始向量与 FP32 编码共用存储，与文件布局不一致，加载会报错而不是误读文件。
+
+```bash
+pip install pyvsag
+
+# 静态分析：输出已构建索引的结构与健康度，JSON 写到标准输出。
+pyvsag-analyze-index -i index.bin > report.json
+
+# 查询分析：召回率、距离质量与时延。
+pyvsag-analyze-index -i index.bin \
+    --query_path queries.fvecs \
+    --search_parameter '{"hgraph": {"ef_search": 128}}' \
+    --topk 50 --format text
+
+# 复用或生成标准答案，并把报告写入文件。
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
+pyvsag-analyze-index -i index.bin --query_path queries.bin \
+    --topk 10 --save_groundtruth_path gt.bin > /dev/null
+```
+
+### 选项
+
+所有下划线写法同时接受中划线写法（`--index_path` 与 `--index-path` 等价）。
+
+| 选项 | 别名 | 说明 |
+| --- | --- | --- |
+| `--index_path` | `--index-path`、`-i` | **必填**。序列化 HGraph 索引文件路径。 |
+| `--build_parameter` | `--build-parameter`、`-bp` | 构建参数 JSON。仅当文件尾部的元信息不足以自行重开索引时才需要。其中指定的文件存储会被忽略，索引加载到内存中。 |
+| `--query_path` | `--query-path`、`-qp` | 查询数据集路径。不提供时只做静态分析。 |
+| `--query_data_type` | `--query-data-type` | `auto`（默认）、`dense`、`npy`、`fvecs`、`bvecs` 或 `ivecs`。`auto` 自动识别格式，`dense` 为 VSAG 的 `(uint32 rows, uint32 dim, values...)` 布局。`bvecs`/`ivecs` 的整数在所有值都能精确表示时转换为索引 dtype（`float32` 要求绝对值不超过 2^24，`float16` 不超过 2^11，`bfloat16` 不超过 2^8，`int8` 要求在 [-128, 127] 内）。|
+| `--base_path` | `--base-path` | 查询分析的底库数据集：作为计算精确标准答案的参照向量。必须与 `--query_path` 一起使用；不提供查询时该选项被忽略，并在标准错误上给出警告。 |
+| `--groundtruth_path` | `--groundtruth-path` | 已有的标准答案文件（`uint32 rows, uint32 k, int32 ids, float32 distances`）。对 HGraph，无论是否使用 `--max_queries`，分析前都会检查该文件：文件缺失或被截断、行数不足、列数少于 `--topk` 时以状态码 `1` 退出。 |
+| `--save_groundtruth_path` | `--save-groundtruth-path` | 将分析器生成的标准答案写出到该路径。只有完整的标准答案才会替换该文件；若分析器未写出，已有文件保持不变，报告仍输出到标准输出，命令以状态码 `1` 退出。已存在的目标必须是普通文件；若为符号链接，替换的是链接本身，不会写入其指向的文件。其所在目录在校验参数时即被打开，因此加载索引期间重命名该目录或将其替换为链接都无法改变写出位置；此时不保存标准答案，命令以状态码 `1` 退出。不能与 `--groundtruth_path` 同时使用。 |
+| `--search_parameter` | `--search-parameter`、`-sp` | 搜索参数 JSON，例如 `{"hgraph": {"ef_search": 128}}`。必须与 `--query_path` 一起使用；省略时使用绑定层针对该索引类型的默认值。其中的 `analyze` 对象不能设置 `base_path`、`groundtruth_path` 或 `save_groundtruth_path`，请改用对应的专用选项，这些选项会校验相应文件。 |
+| `--topk` | `--top-k`、`-k` | 每个查询保留的近邻数（默认 `100`，与 C++ 工具一致）。 |
+| `--max_queries` | `--max-queries` | 只分析前 N 个查询。 |
+| `--format` | | `text`、`json`、`markdown` 或 `html`（默认 `json`）。 |
+| `--output` | `-o` | 将渲染后的报告写入文件而不是标准输出。不能与 `--save_groundtruth_path` 或任何输入文件指向同一文件（包括通过符号链接或硬链接）；`--save_groundtruth_path` 同样如此。写出报告前会对已打开的文件再次检查，因此分析期间被替换的链接、或大小写不敏感文件系统上同一文件的两个名字，会以状态码 `1` 退出，而不会覆盖输入文件或已保存的标准答案。分析期间被重命名到输出文件名上的输入文件同样会被识别（检查时同时比对参数校验时记录的输入文件和当前的输入文件）；保存的标准答案也不会覆盖被重命名到其文件名上的输入文件。 |
+| `--quiet` | `-q` | 关闭 VSAG 原生日志。 |
+
+`--groundtruth_path`、`--save_groundtruth_path`、`--search_parameter` 与 `--max_queries`
+必须与 `--query_path` 一起使用。`--base_path` 同样需要 `--query_path`：不提供查询时该选项
+被忽略，并在标准错误上给出警告，因为它只服务于查询分析。
+
+稠密查询数据集统一按 float32 解码，再转换成索引的原生表示，因此 `-qp` 同样适用于 `float16`
+与 `bfloat16` 索引。
+
+### 输出
+
+报告格式有 `text`、`json`、`markdown` 与 `html`，默认 `json`，也是工具链应当消费的格式。JSON
+报告包含 `index` 信息块、归一化后的 `analysis_meta` 摘要、`reference` 块、规则产生的 `findings`、
+原始 `stats`，查询分析时还包含原始 `analysis` 块（其中有 `recall_query`、`time_cost_query` 等
+字段）。
+
+渲染后的报告是写入标准输出的**唯一**内容。VSAG 原生日志（包括启动横幅）都走标准错误，因此
+`pyvsag-analyze-index -i index.bin | jq .` 是安全的；`--output` 会把报告写入文件，标准输出保持为空。
+加载、读取或分析失败时，向标准错误输出 `pyvsag-analyze-index: <message>` 并返回 1，不打印
+traceback；参数错误返回 2。
+
+### 截断查询
+
+`--max_queries N` 只分析前 `N` 个查询。`--groundtruth_path` 提供的标准答案会自动裁剪到相同的 `N`
+行，因此在查询数据集大于抽样规模时召回率仍然有效。
+
 ## `AnalyzeIndexBySearch` 接口
 
 ```cpp
