@@ -310,6 +310,8 @@ auto fast_result = index->KnnSearch(
 
 ### 可选 worker 诊断（C++）
 
+当 IVF 单 query KNN 同时使用自定义距离回调、已启用的属性索引及属性过滤、已启用的非空外部过滤器时，未配置超时的请求先对属性匹配候选打分，再按全局分数排序，以有界并行排名窗口执行外部过滤。这可以减少昂贵过滤器的调用次数，但需要 O(N) 临时候选缓存和 O(N log N) 排序开销，其中 N 是去重前通过属性过滤并完成评分的条目数。排名窗口限制的是额外的并行过滤调用，而非候选缓存；外部过滤拒绝较多时，为保证精确 TopK，可能需要访问全部排名。配置超时的请求保留流式执行，以保持部分结果语义。其他搜索路径不变。
+
 对于带外部 `distance_batch_func_` 的 IVF 单 query KNN，可附加 `SearchProfile`，
 定位请求并行度已开启但 CPU 利用不足的问题。**默认关闭**；不改变检索结果及
 attribute、距离回调、通用 Filter 的执行顺序。
@@ -330,6 +332,8 @@ request.profile_ = nullptr;  // 关闭采集，而不只是停止打印。
 | 字段 | 含义 |
 | --- | --- |
 | `total_wall_ms`、`scan_wall_ms` | IVF 请求及并行扫描 elapsed 时间，扫描包含提交任务和等待；不含格式化和打印。 |
+| `score_wall_ms`、`filter_wall_ms` | 仅全局排序路径：并行属性扫描与评分、并行过滤（含排名窗口等待及按序提交）各自的墙钟耗时，均包含任务提交和等待结束，不累加各线程耗时。 |
+| `merge_wall_ms`、`sort_wall_ms`、`dedup_wall_ms`、`sort_candidates` | 仅全局排序路径：串行合并、排序和去重各自耗时，以及阈值过滤后、去重前的实际排序条数。五段耗时均包含在 `scan_wall_ms` 中，后者还包含准备和清理开销。 |
 | `worker_cpu_ms`、`scan_avg_cores` | worker 线程 CPU 增量总和及其除以扫描 wall 时间的平均核数；不含回调派生线程的 CPU。 |
 | `start_ms`、`end_ms`、`wall_ms`、`cpu_ms` | 相对扫描起点的执行区间、区间长度和线程 CPU。wall/CPU 差距本身不能区分阻塞、抢占或配额。 |
 | `buckets`、`candidates`、`batches` | 处理的有效桶数、提交距离回调的条目数、回调批次数；副本可能重复标签，抛异常的批次也计已提交条目。 |

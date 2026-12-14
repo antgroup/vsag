@@ -19,6 +19,7 @@ set (IVF_SRCS
         ivf_build.cpp
         ivf_modify.cpp
         ivf_search.cpp
+        ivf_score_ordered_search.cpp
         ivf_serialize.cpp
         ivf_parameter.cpp
         ivf_partition_strategy.cpp
