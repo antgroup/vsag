@@ -326,10 +326,12 @@ constexpr const char* EXTERNAL_IO_TYPE_SUFFIX = "_io_type";
 constexpr const char* EXTERNAL_FILE_PATH_SUFFIX = "_file_path";
 
 void
-drop_external_file_io(nlohmann::json& json, std::vector<std::string>& rewritten) {
+drop_external_file_io(nlohmann::json& json,
+                      std::vector<std::string>& rewritten,
+                      bool check_raw_vectors) {
     if (json.is_array()) {
         for (auto& item : json) {
-            drop_external_file_io(item, rewritten);
+            drop_external_file_io(item, rewritten, check_raw_vectors);
         }
         return;
     }
@@ -338,13 +340,15 @@ drop_external_file_io(nlohmann::json& json, std::vector<std::string>& rewritten)
     }
     const std::string io_suffix = EXTERNAL_IO_TYPE_SUFFIX;
     std::vector<std::string> file_backed_prefixes;
-    check_raw_vector_layout(json, external_raw_vector_io_type(json), external_codes(json));
+    if (check_raw_vectors) {
+        check_raw_vector_layout(json, external_raw_vector_io_type(json), external_codes(json));
+    }
     for (auto it = json.begin(); it != json.end(); ++it) {
         if (it.key().ends_with(io_suffix) and it.value().is_string() and
             is_file_backed_io_type_name(it.value().get_ref<const std::string&>())) {
             file_backed_prefixes.push_back(it.key().substr(0, it.key().size() - io_suffix.size()));
         } else {
-            drop_external_file_io(it.value(), rewritten);
+            drop_external_file_io(it.value(), rewritten, check_raw_vectors);
         }
     }
     // Erasing the type would fall back to the index default, which is file-backed for SIMQ.
@@ -420,7 +424,12 @@ ReopenBuildParameterInMemory(const std::string& index_name, const std::string& b
     auto json = nlohmann::json::parse(build_parameter);
     const auto original = json;
     std::vector<std::string> rewritten;
-    drop_external_file_io(json, rewritten);
+    // HGraph aliases raw vectors only to FP32 codes. A binary index codes every vector with the
+    // binary quantizer, whatever quantization type its parameters name (usually none, which the
+    // layout check reads as fp32), so its raw vectors always stay a separate block.
+    const bool binary =
+        json.is_object() and json_string(json, PARAMETER_DTYPE, "") == DATATYPE_BINARY;
+    drop_external_file_io(json, rewritten, not binary);
     replace_external_io_params(json);
     // SIMQ falls back to file-backed `async_io` (at `./default_file_path` without a path) when the
     // base IO type is omitted, so the omitted type is made explicit.

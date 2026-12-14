@@ -2173,3 +2173,71 @@ TEST_CASE("vsag_c_api inspects and reopens binary index files", "[vsag_c_api][ut
         }
     }
 }
+
+TEST_CASE("vsag_c_api reopens binary hgraph files with file-backed raw vectors",
+          "[vsag_c_api][ut]") {
+    constexpr int64_t bits = 100;
+    constexpr int64_t row_bytes = (bits + 7) / 8;
+    constexpr int64_t count = 200;
+    std::mt19937 rng(2875);
+    std::vector<uint8_t> rows(count * row_bytes);
+    for (auto& value : rows) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i;
+    }
+    auto dir = fixtures::TempDir("vsag_c_api_binary_raw");
+    // The raw vectors live in a memory-mapped file, and the parameters name no base quantization
+    // type, as binary parameters usually do not.
+    const std::string param =
+        std::string(R"({"dtype": "binary", "metric_type": "hamming", "dim": 100, "index_param": {)"
+                    R"("max_degree": 16, "ef_construction": 100, "build_thread_count": 1,)"
+                    R"("store_raw_vector": true, "raw_vector_io_type": "mmap_io",)"
+                    R"("raw_vector_file_path": ")") +
+        dir.GenerateRandomFile() + R"("}})";
+    auto index = make_index("hgraph", param.c_str());
+    auto base = make_binary(rows.data(), count, bits, ids.data());
+    REQUIRE_OK(vsag_index_build(index.get(), base.get()));
+    auto path = dir.GenerateRandomFile();
+    REQUIRE_OK(vsag_index_serialize_file(index.get(), path.c_str()));
+
+    // Reopened with its build parameter (file-backed storage moves to memory) and without one,
+    // the index searches and computes distances like the original.
+    const std::vector<int64_t> probe = {0, 42, count - 1};
+    for (const bool with_parameter : {true, false}) {
+        INFO("with_parameter=" << with_parameter);
+        vsag_index_t* raw_index = nullptr;
+        REQUIRE_OK(vsag_index_load_file(
+            path.c_str(), with_parameter ? param.c_str() : nullptr, &raw_index));
+        IndexPtr loaded(raw_index);
+        for (const int64_t row : probe) {
+            auto query = make_binary(rows.data() + row * row_bytes, 1, bits);
+            vsag_search_result_t* expected_raw = nullptr;
+            REQUIRE_OK(vsag_index_knn_search(
+                index.get(), query.get(), 5, binary_search_parameters, nullptr, &expected_raw));
+            ResultPtr expected(expected_raw);
+            vsag_search_result_t* actual_raw = nullptr;
+            REQUIRE_OK(vsag_index_knn_search(
+                loaded.get(), query.get(), 5, binary_search_parameters, nullptr, &actual_raw));
+            ResultPtr actual(actual_raw);
+            const auto found = static_cast<int64_t>(vsag_search_result_count(actual_raw));
+            REQUIRE(found == static_cast<int64_t>(vsag_search_result_count(expected_raw)));
+            REQUIRE(vsag_search_result_ids(actual_raw)[0] == row);
+            for (int64_t i = 0; i < found; ++i) {
+                REQUIRE(vsag_search_result_ids(actual_raw)[i] ==
+                        vsag_search_result_ids(expected_raw)[i]);
+                REQUIRE(vsag_search_result_distances(actual_raw)[i] ==
+                        vsag_search_result_distances(expected_raw)[i]);
+            }
+            std::vector<float> expected_distances(probe.size());
+            std::vector<float> actual_distances(probe.size());
+            REQUIRE_OK(vsag_index_calc_distances_by_ids(
+                index.get(), query.get(), probe.data(), probe.size(), expected_distances.data()));
+            REQUIRE_OK(vsag_index_calc_distances_by_ids(
+                loaded.get(), query.get(), probe.data(), probe.size(), actual_distances.data()));
+            REQUIRE(actual_distances == expected_distances);
+        }
+    }
+}
