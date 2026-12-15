@@ -136,13 +136,22 @@ build_impl(const float* vectors,
     const uint64_t avail = ws.available() > reserved ? ws.available() - reserved : 0;
     const bool single_pass = total_edges <= kEdgeCountLimit and total_edges * 24 <= avail;
 
+    // A pick costs four bytes for two directed edges. Leave at least a
+    // third of the workspace for sorting. Otherwise retain tiled rescoring.
+    DeviceArray<uint32_t> cached;
+    const uint64_t cache_bytes = (total_edges / 2) * sizeof(uint32_t);
+    const bool reuse =
+        not single_pass and total_edges <= kEdgeCountLimit and cache_bytes <= avail / 3 * 2 and
+        (avail - cache_bytes) / 24 >= 2ULL * k * kTileRows and ws.alloc(cached, total_edges / 2);
+
     uint64_t slab_cap = 0;
     uint64_t chunk_cap = 0;
     uint32_t slab_vertices = n;
     if (not single_pass) {
-        slab_cap = std::min<uint64_t>(avail / 43, kEdgeCountLimit / 2);
-        chunk_cap = slab_cap / 2;
-        if (chunk_cap < 2ULL * k * kTileRows) {
+        slab_cap = reuse ? (avail - cache_bytes) / 24
+                         : std::min<uint64_t>(avail / 43, kEdgeCountLimit / 2);
+        chunk_cap = reuse ? 0 : slab_cap / 2;
+        if (not reuse and chunk_cap < 2ULL * k * kTileRows) {
             return false;
         }
         const double fraction =
@@ -170,7 +179,17 @@ build_impl(const float* vectors,
     DeviceArray<uint32_t> d_layout_vals;
     DeviceArray<uint8_t> d_flags;
     DeviceArray<int> d_selected;
-    if (not single_pass) {
+    if (reuse) {
+        if (not ws.alloc(d_selected, 1)) {
+            return false;
+        }
+        pick.cached_picks = cached.Get();
+        pick.tile_seg = d_tile_leaf.Get();
+        pick.tile_row0 = d_tile_row0.Get();
+        if (not launch_score<true>(pick, tile_count)) {
+            return false;
+        }
+    } else if (not single_pass) {
         if (not ws.alloc(d_layout_keys, chunk_cap) or not ws.alloc(d_layout_vals, chunk_cap) or
             not ws.alloc(d_flags, chunk_cap) or not ws.alloc(d_selected, 2)) {
             return false;
@@ -192,6 +211,19 @@ build_impl(const float* vectors,
                 return -1;
             }
             edges = total_edges;
+        } else if (reuse) {
+            pick.out_keys = edge_keys.Current();
+            pick.out_vals = edge_vals.Current();
+            const int status = GatherPicks(ws,
+                                           pick,
+                                           static_cast<uint32_t>(total_edges),
+                                           static_cast<uint32_t>(slab_cap),
+                                           d_selected.Get(),
+                                           edge_vals.Alternate(),
+                                           edges);
+            if (status != 0) {
+                return status;
+            }
         } else {
             uint32_t t0 = 0;
             while (t0 < tile_count) {

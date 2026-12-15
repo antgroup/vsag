@@ -297,6 +297,36 @@ TEST_CASE("PiPNN build: a small budget sorts in slabs and still agrees", "[ut][g
     REQUIRE(slabs.degrees == whole.degrees);
 }
 
+TEST_CASE("PiPNN build: cached picks preserve ordered adjacency across slab budgets",
+          "[ut][gpu_pipnn]") {
+    if (NoDevice()) {
+        SKIP("no CUDA device on this machine");
+    }
+    constexpr int32_t dim = 37;  // non-aligned input exercises padding
+    constexpr uint64_t count = 12000;
+    auto rows = ClusteredRows(count, dim, 40, 17);
+    // Introduce ties; compare valid slots only (padding is unspecified).
+    std::copy_n(rows.begin(), dim, rows.begin() + dim);
+    auto config = SmallConfig();
+    config.alpha = 1.2F;
+    for (auto metric : {DistanceType::L2Sqr, DistanceType::Cosine, DistanceType::InnerProduct}) {
+        config.distance_type = metric;
+        auto whole = BuildGraph(rows, dim, config, kBudget);
+        REQUIRE(whole.built);
+        for (auto budget : {80ULL << 20, 69ULL << 20}) {
+            auto slabs = BuildGraph(rows, dim, config, budget);
+            REQUIRE(slabs.built);
+            REQUIRE(slabs.degrees == whole.degrees);
+            for (uint64_t u = 0; u < count; ++u) {
+                const auto off = u * config.max_degree;
+                REQUIRE(std::equal(whole.neighbors.begin() + off,
+                                   whole.neighbors.begin() + off + whole.degrees[u],
+                                   slabs.neighbors.begin() + off));
+            }
+        }
+    }
+}
+
 TEST_CASE("PiPNN build: the occlusion rule thins the candidate list", "[ut][gpu_pipnn]") {
     if (NoDevice()) {
         SKIP("no CUDA device on this machine");

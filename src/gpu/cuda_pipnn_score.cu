@@ -152,7 +152,7 @@ make_key(uint32_t u, uint32_t bucket, int dist) {
 // leaders and the nearest `out_k` candidate indices are stored.
 // kPick = true: a leaf is scored against itself and the nearest `out_k` other members
 // of every row become two edges, one in each direction.
-template <int KC, bool kPick>
+template <int KC, bool kPick, bool kCache>
 __global__ void
 __launch_bounds__(kBlockThreads) score_topk_kernel(const ScoreArgs args) {
     __shared__ __align__(16) int s_q[kTileRows][kStripeStride];
@@ -286,6 +286,13 @@ __launch_bounds__(kBlockThreads) score_topk_kernel(const ScoreArgs args) {
             if (static_cast<uint32_t>(s) < args.out_k and (static_cast<uint32_t>(s) & 3U) == lane) {
                 const uint64_t slot =
                     (static_cast<uint64_t>(pos) - args.pos_base) * 2U * args.out_k + 2U * s;
+                if constexpr (kCache) {
+                    args.cached_picks[slot / 2] =
+                        best_i[s] == INT_MAX
+                            ? kNoValue
+                            : args.c_ids[c_begin + static_cast<uint32_t>(best_i[s])];
+                    continue;
+                }
                 uint64_t fwd_key = sentinel;
                 uint64_t rev_key = sentinel;
                 uint32_t v = 0;
@@ -313,6 +320,47 @@ __launch_bounds__(kBlockThreads) score_topk_kernel(const ScoreArgs args) {
     }
 }
 
+// Even and odd slots encode forward and reverse edges. CUB preserves their
+// order, including ties in the subsequent stable radix sort.
+struct InSlab {
+    const uint32_t* picks;
+    const uint32_t* members;
+    uint32_t k;
+    uint32_t begin;
+    uint32_t end;
+
+    __device__ bool
+    operator()(uint32_t slot) const {
+        const uint32_t v = picks[slot / 2];
+        const uint32_t source = (slot & 1U) ? v : members[slot / 2 / k];
+        return v != kNoValue and source >= begin and source < end;
+    }
+};
+
+// Recompute only the selected pair, not the entire leaf. Preserve the original
+// direction of the fold, including its handling of zero projections.
+__global__ void
+materialize_picks(ScoreArgs args, const uint32_t* slots, uint32_t size) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < size;
+         i += blockDim.x * gridDim.x) {
+        const uint32_t slot = slots[i];
+        const uint32_t u = args.q_ids[slot / 2 / args.out_k];
+        const uint32_t v = args.cached_picks[slot / 2];
+        const auto* data = reinterpret_cast<const int*>(args.q);
+        const int* a = data + static_cast<uint64_t>(u) * args.dim_words;
+        const int* b = data + static_cast<uint64_t>(v) * args.dim_words;
+        int dot = 0;
+        for (uint32_t w = 0; w < args.dim_words; ++w) {
+            dot = __dp4a(a[w], b[w], dot);
+        }
+        const int d = args.norms[u] + args.norms[v] - 2 * dot;
+        uint32_t reverse = 0;
+        const uint32_t bucket = fold_hash(a, b, args.dim_words, args.hash_bits, reverse);
+        args.out_keys[i] = (slot & 1U) ? make_key(v, reverse, d) : make_key(u, bucket, d);
+        args.out_vals[i] = (slot & 1U) ? u : v;
+    }
+}
+
 __global__ void
 edge_flag_kernel(const uint64_t* keys, uint64_t n, uint32_t count, uint8_t* flags) {
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
@@ -323,27 +371,81 @@ edge_flag_kernel(const uint64_t* keys, uint64_t n, uint32_t count, uint8_t* flag
 
 }  // namespace
 
-template <bool kPick>
-bool
-launch_score(const ScoreArgs& args, uint32_t tiles) {
+int
+GatherPicks(Workspace& ws,
+            const ScoreArgs& args,
+            uint32_t total_edges,
+            uint32_t capacity,
+            int* selected,
+            uint32_t* slots,
+            uint64_t& edges) {
+    InSlab keep{args.cached_picks, args.q_ids, args.out_k, args.slab_begin, args.slab_end};
+    // The unused value buffer is scratch until sorting. Bound each selection
+    // by the remaining space even for very skewed reverse degrees.
+    for (uint32_t first = 0; first < total_edges;) {
+        const uint32_t room = capacity - static_cast<uint32_t>(edges);
+        if (room < capacity / 8) {
+            return 1;
+        }
+        const int count = static_cast<int>(std::min(room, total_edges - first));
+        cub::CountingInputIterator<uint32_t> input(first);
+        size_t bytes = 0;
+        if (cub::DeviceSelect::If(nullptr, bytes, input, slots + edges, selected, count, keep) !=
+                cudaSuccess or
+            not ws.ensure_temp(bytes) or
+            cub::DeviceSelect::If(ws.temp(), bytes, input, slots + edges, selected, count, keep) !=
+                cudaSuccess) {
+            return -1;
+        }
+        int added = 0;
+        if (cudaMemcpy(&added, selected, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return -1;
+        }
+        edges += added;
+        first += count;
+    }
+    if (edges != 0) {
+        materialize_picks<<<grid_for(edges), kBlockThreads>>>(args, slots, edges);
+        if (cudaGetLastError() != cudaSuccess) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+template <bool kPick, bool kCache>
+static bool
+launch_score_impl(const ScoreArgs& args, uint32_t tiles) {
     if (tiles == 0) {
         return true;
     }
     const uint32_t k = args.out_k;
     if (k <= 2) {
-        score_topk_kernel<2, kPick><<<tiles, kBlockThreads>>>(args);
+        score_topk_kernel<2, kPick, kCache><<<tiles, kBlockThreads>>>(args);
     } else if (k <= 4) {
-        score_topk_kernel<4, kPick><<<tiles, kBlockThreads>>>(args);
+        score_topk_kernel<4, kPick, kCache><<<tiles, kBlockThreads>>>(args);
     } else if (k <= 6) {
-        score_topk_kernel<6, kPick><<<tiles, kBlockThreads>>>(args);
+        score_topk_kernel<6, kPick, kCache><<<tiles, kBlockThreads>>>(args);
     } else if (k <= 8) {
-        score_topk_kernel<8, kPick><<<tiles, kBlockThreads>>>(args);
+        score_topk_kernel<8, kPick, kCache><<<tiles, kBlockThreads>>>(args);
     } else if (k <= 12) {
-        score_topk_kernel<12, kPick><<<tiles, kBlockThreads>>>(args);
+        score_topk_kernel<12, kPick, kCache><<<tiles, kBlockThreads>>>(args);
     } else {
-        score_topk_kernel<16, kPick><<<tiles, kBlockThreads>>>(args);
+        score_topk_kernel<16, kPick, kCache><<<tiles, kBlockThreads>>>(args);
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+// Specialize on the host so single-pass builds do not pay for the cache branch.
+template <bool kPick>
+bool
+launch_score(const ScoreArgs& args, uint32_t tiles) {
+    if constexpr (kPick) {
+        if (args.cached_picks != nullptr) {
+            return launch_score_impl<true, true>(args, tiles);
+        }
+    }
+    return launch_score_impl<kPick, false>(args, tiles);
 }
 
 template bool

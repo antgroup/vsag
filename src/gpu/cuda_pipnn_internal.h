@@ -235,6 +235,8 @@ struct ScoreArgs {
     const uint32_t* tile_row0;
     uint32_t out_k;
     uint32_t* out_assign;
+    // Optional one global neighbour id per leaf pick, in original slot order.
+    uint32_t* cached_picks = nullptr;
     uint64_t* out_keys;
     uint32_t* out_vals;
     uint32_t pos_base;
@@ -250,6 +252,16 @@ struct ScoreArgs {
 template <bool kPick>
 bool
 launch_score(const ScoreArgs& args, uint32_t tiles);
+
+// Returns 1 to retry with a smaller slab, -1 on a CUDA failure.
+int
+GatherPicks(Workspace& ws,
+            const ScoreArgs& args,
+            uint32_t total_edges,
+            uint32_t capacity,
+            int* selected,
+            uint32_t* slots,
+            uint64_t& edges);
 
 /// Marks the edges of `keys` whose source vertex is a real one (< count).
 bool
