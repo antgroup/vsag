@@ -70,6 +70,8 @@ def _as_mapping(value) -> dict:
 
 def _number_text(value) -> str:
     """Format a scalar value for display."""
+    if isinstance(value, int):
+        return "%d" % value
     number = float(value)
     if number.is_integer() and abs(number) < 1e15:
         return "%d" % int(number)

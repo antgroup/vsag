@@ -88,6 +88,8 @@ def _int_value(value, default=0) -> int:
     """Interpret ``value`` as a non-negative integer, or return ``default``."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
+    if isinstance(value, int):
+        return max(value, 0)
     number = float(value)
     if not math.isfinite(number):
         return default
@@ -118,6 +120,9 @@ def _optional_float(value, default=None):
 def _optional_int(value, default=None):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
+    if isinstance(value, int):
+        # Keep 64-bit labels exact; a float only has 53 bits of mantissa.
+        return value
     number = float(value)
     if not math.isfinite(number):
         return default

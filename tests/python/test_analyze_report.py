@@ -899,6 +899,17 @@ def test_approximate_reference_samples_carry_no_true_distance():
         assert "None" not in rendered
 
 
+def test_missed_recall_keeps_64_bit_labels_exact():
+    payload = load_fixture("missed_never_reached.json")
+    label = 2**53 + 1
+    payload["analysis"]["missed_recall"]["samples"][0]["label"] = label
+    report = report_from(payload)
+    assert report.missed_recall["samples"][0]["label"] == label
+    assert json.loads(render_report(report, "json"))["missed_recall"]["samples"][0]["label"] == label
+    for fmt in ("text", "markdown", "html"):
+        assert str(label) in render_report(report, fmt)
+
+
 def test_missed_recall_zero_misses_raises_no_finding():
     report = report_from(load_fixture("missed_zero.json"))
     assert not [code for code in codes_of(report) if code.startswith("missed-recall")]
