@@ -43,6 +43,7 @@
 #include "half_vector.h"
 #include "hash_types.h"
 #include "impl/blas/blas_function.h"
+#include "impl/logger/logger.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "pipnn_adaptive_pruning.h"
 #include "pipnn_build_cache.h"
@@ -531,10 +532,14 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
     // empty like the CPU path does when no source IDs are present.
     if (duplicates == nullptr and source_ids_ == nullptr and imported_cache_ == nullptr and
         build_graph_on_device(ids_sequence)) {
+        logger::debug("PiPNN built the graph on CUDA");
         if (exported_cache_ != nullptr) {
             exported_cache_->reset();
         }
         return;
+    }
+    if (parameter_.enable_gpu_build) {
+        logger::debug("PiPNN requested CUDA but is using the CPU build");
     }
     auto start = Clock::now();
     auto finish_phase = [&](uint64_t phase) {
@@ -578,11 +583,17 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
 
 std::string
 PiPNNPipeline::cache_policy() const {
+    // Device selection and admission limits do not change the CPU reservoir.
+    auto policy = parameter_.ToJson();
+    policy.Erase(PIPNN_PARAMETER_ENABLE_GPU_BUILD);
+    policy.Erase(PIPNN_PARAMETER_GPU_DEVICE_ID);
+    policy.Erase(PIPNN_PARAMETER_GPU_MEMORY_BUDGET);
+    policy.Erase(PIPNN_PARAMETER_GPU_MIN_WORK_THRESHOLD);
     return "pipnn-reservoir-v3/" + std::to_string(dimensions_) + "/" +
            std::to_string(static_cast<int>(metric_)) + "/" +
            std::to_string(graph_->MaximumDegree()) + "/" +
            std::to_string(std::bit_cast<uint32_t>(parameter_.alpha)) + "/" +
-           std::to_string(hyperplane_signature_) + "/" + parameter_.ToJson().Dump();
+           std::to_string(hyperplane_signature_) + "/" + policy.Dump();
 }
 
 uint64_t

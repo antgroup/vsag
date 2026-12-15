@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <numeric>
 #include <random>
 #include <unordered_set>
 #include <vector>
@@ -59,8 +60,8 @@ level1_pairs_kernel(
 
 __global__ void
 gather_kernel(const uint32_t* src, const uint32_t* index, uint64_t n, uint32_t* dst) {
-    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
         dst[i] = src[index[i]];
     }
 }
@@ -97,7 +98,21 @@ level2_pairs_kernel(const uint32_t* bucket_of_pos,
     }
 }
 
+__global__ void
+pack_leaves_kernel(const uint32_t* src,
+                   const uint32_t* starts,
+                   const uint32_t* offsets,
+                   uint32_t leaves,
+                   uint32_t* dst) {
+    for (uint32_t i = blockIdx.x; i < leaves; i += gridDim.x) {
+        for (uint32_t j = threadIdx.x; j < offsets[i + 1] - offsets[i]; j += blockDim.x) {
+            dst[offsets[i] + j] = src[starts[i] + j];
+        }
+    }
+}
+
 struct Leaves {
+    std::vector<uint32_t> starts;
     std::vector<uint32_t> offsets;
 };
 
@@ -119,14 +134,23 @@ regularize_leaves(const std::vector<uint32_t>& group_sizes,
         if (size == 0) {
             return;
         }
-        if (size <= max_leaf) {
-            leaves.offsets.push_back(begin + size);
-            return;
+        if (size < min_leaf and not leaves.starts.empty()) {
+            const auto prev = leaves.starts.back();
+            if (begin + size - prev <= max_leaf) {
+                leaves.offsets.back() += size;
+                return;
+            }
+            // Borrow preceding rows if the tail will not fit in the previous leaf.
+            begin -= min_leaf - size;
+            size = min_leaf;
         }
-        const uint32_t pieces = (size + target_leaf - 1) / target_leaf;
-        const uint32_t piece = (size + pieces - 1) / pieces;
-        for (uint32_t done = 0; done < size; done += piece) {
-            leaves.offsets.push_back(begin + std::min(done + piece, size));
+        // Partition the gaps between members so successive pieces share one row.
+        const uint32_t pieces = size <= max_leaf ? 1 : 1 + (size - 2) / (target_leaf - 1);
+        for (uint32_t i = 0; i < pieces; ++i) {
+            const uint32_t lo = static_cast<uint64_t>(size - 1) * i / pieces;
+            const uint32_t hi = static_cast<uint64_t>(size - 1) * (i + 1) / pieces;
+            leaves.starts.push_back(begin + lo);
+            leaves.offsets.push_back(leaves.offsets.back() + hi - lo + 1);
         }
     };
     auto flush = [&]() {
@@ -140,14 +164,12 @@ regularize_leaves(const std::vector<uint32_t>& group_sizes,
         }
         const uint32_t begin = position;
         position += size;
-        if (size >= min_leaf) {
+        if (size >= min_leaf and pending_size == 0) {
             flush();
             emit(begin, size);
             continue;
         }
-        if (pending_size > 0 and pending_size + size > max_leaf) {
-            flush();
-        }
+
         if (pending_size == 0) {
             pending_begin = begin;
         }
@@ -186,6 +208,12 @@ PartitionLeaves(Workspace& ws,
                 DeviceArray<uint32_t>& d_members,
                 std::vector<uint32_t>& leaf_offsets) {
     const uint32_t n = static_cast<uint32_t>(count);
+    if (n <= plan.max_leaf) {
+        std::vector<uint32_t> ids(n);
+        std::iota(ids.begin(), ids.end(), 0U);
+        leaf_offsets = {0, n};
+        return upload(ws, d_members, ids);
+    }
     const uint32_t m1 = plan.level1_leaders;
     const uint32_t f1 = plan.fanout1;
     const uint32_t f2 = plan.fanout2;
@@ -275,6 +303,10 @@ PartitionLeaves(Workspace& ws,
             }
             sub_off[b + 1] = sub_off[b] + subs;
         }
+        // An invalid assignment was skipped by count_kernel. Never index cand_off with it.
+        if (bucket_off.back() != pos_count) {
+            return false;
+        }
         const uint32_t total_sub = sub_off[m1];
         const uint32_t group_count = total_sub + m1;
 
@@ -349,14 +381,30 @@ PartitionLeaves(Workspace& ws,
                                  d_group_counts.Get(),
                                  group_count * sizeof(uint32_t),
                                  cudaMemcpyDeviceToHost));
-        leaf_offsets =
-            regularize_leaves(group_sizes, plan.min_leaf, plan.max_leaf, plan.target_leaf).offsets;
+        auto leaves =
+            regularize_leaves(group_sizes, plan.min_leaf, plan.max_leaf, plan.target_leaf);
+        leaf_offsets.swap(leaves.offsets);
         const uint64_t rows = leaf_offsets.back();
-        if (not ws.alloc(d_members, rows)) {
+        if (rows >= (1ULL << 31) or not ws.alloc(d_members, rows)) {
             return false;
         }
-        VSAG_CUDA_TRY(cudaMemcpy(
-            d_members.Get(), vals2.Current(), rows * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
+        DeviceArray<uint32_t> d_starts;
+        DeviceArray<uint32_t> d_offsets;
+        if (rows == std::accumulate(group_sizes.begin(), group_sizes.end(), 0ULL)) {
+            VSAG_CUDA_TRY(cudaMemcpy(d_members.Get(),
+                                     vals2.Current(),
+                                     rows * sizeof(uint32_t),
+                                     cudaMemcpyDeviceToDevice));
+        } else {
+            if (not upload(ws, d_starts, leaves.starts) or
+                not upload(ws, d_offsets, leaf_offsets)) {
+                return false;
+            }
+            const uint32_t num_leaves = static_cast<uint32_t>(leaves.starts.size());
+            pack_leaves_kernel<<<std::min(num_leaves, 65535U), kBlockThreads>>>(
+                vals2.Current(), d_starts.Get(), d_offsets.Get(), num_leaves, d_members.Get());
+            VSAG_CUDA_TRY(cudaGetLastError());
+        }
         VSAG_CUDA_TRY(cudaDeviceSynchronize());
     }
     ws.release_to(partition_mark + leaf_offsets.back() * sizeof(uint32_t));

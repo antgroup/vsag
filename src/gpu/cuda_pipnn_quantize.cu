@@ -124,29 +124,31 @@ quantize_kernel(const float* x,
 
 __global__ void
 norm_kernel(const int8_t* q, uint64_t count, uint32_t dim_words, int32_t* norms) {
-    uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (r >= count) {
-        return;
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < count;
+         r += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+        const int* row = reinterpret_cast<const int*>(q) + r * dim_words;
+        int sum = 0;
+        for (uint32_t w = 0; w < dim_words; ++w) {
+            sum = __dp4a(row[w], row[w], sum);
+        }
+        norms[r] = sum;
     }
-    const int* row = reinterpret_cast<const int*>(q) + r * dim_words;
-    int sum = 0;
-    for (uint32_t w = 0; w < dim_words; ++w) {
-        sum = __dp4a(row[w], row[w], sum);
-    }
-    norms[r] = sum;
 }
 
 __global__ void
-inv_norm_kernel(const float* x, uint64_t rows, uint32_t dim, float* inv_norm) {
-    uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (r >= rows) {
-        return;
+inv_norm_kernel(const float* x, uint64_t rows, uint32_t dim, float* inv_norm, uint32_t* invalid) {
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < rows;
+         r += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+        double sum = 0.0;
+        for (uint32_t d = 0; d < dim; ++d) {
+            sum += static_cast<double>(x[r * dim + d]) * static_cast<double>(x[r * dim + d]);
+        }
+        if (sum == 0.0) {
+            atomicExch(invalid, 1U);
+            continue;
+        }
+        inv_norm[r] = static_cast<float>(1.0 / sqrt(sum));
     }
-    double sum = 0.0;
-    for (uint32_t d = 0; d < dim; ++d) {
-        sum += static_cast<double>(x[r * dim + d]) * static_cast<double>(x[r * dim + d]);
-    }
-    inv_norm[r] = sum > 0.0 ? static_cast<float>(1.0 / sqrt(sum)) : 0.0F;
 }
 
 __global__ void
@@ -166,8 +168,8 @@ max_norm_kernel(const int32_t* norms, uint64_t count, int32_t* max_norm) {
 
 __global__ void
 fill_norm_kernel(int32_t* norms, uint64_t count, const int32_t* value) {
-    uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (r < count) {
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < count;
+         r += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
         norms[r] = *value;
     }
 }
@@ -255,15 +257,24 @@ QuantizeRows(const float* vectors,
             return false;
         }
         VSAG_CUDA_TRY(cudaMemset(d_mean.Get(), 0, plan.dim * sizeof(float)));
+        VSAG_CUDA_TRY(cudaMemset(d_max.Get(), 0, sizeof(uint32_t)));
         if (cosine and not feeder.for_each([&](const float* x, uint64_t start, uint64_t rows) {
                 inv_norm_kernel<<<grid_for(rows), kBlockThreads>>>(
-                    x, rows, plan.dim, d_inv_norm.Get() + start);
+                    x, rows, plan.dim, d_inv_norm.Get() + start, d_max.Get());
                 return cudaGetLastError() == cudaSuccess;
             })) {
             return false;
         }
+        if (cosine) {
+            // L2 preserves cosine order only for unit rows. Fall back before scoring.
+            uint32_t invalid = 0;
+            VSAG_CUDA_TRY(
+                cudaMemcpy(&invalid, d_max.Get(), sizeof(invalid), cudaMemcpyDeviceToHost));
+            if (invalid != 0) {
+                return false;
+            }
+        }
         VSAG_CUDA_TRY(cudaMemset(d_partial.Get(), 0, kSumSlices * plan.dim * sizeof(double)));
-        VSAG_CUDA_TRY(cudaMemset(d_max.Get(), 0, sizeof(uint32_t)));
         const uint32_t sum_threads = std::min<uint32_t>(plan.dim, 256);
         const auto row_scales = [&](uint64_t start) {
             return cosine ? d_inv_norm.Get() + start : nullptr;

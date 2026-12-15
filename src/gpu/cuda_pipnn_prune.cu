@@ -130,7 +130,7 @@ hash_prune_reduce_kernel(const PruneArgs args) {
                 const uint32_t bucket = static_cast<uint32_t>(key >> 20) & 0xFFFU;
                 dist = static_cast<uint32_t>(key) & 0xFFFFFU;
                 leader = true;
-                for (uint32_t j = i; j > first; --j) {
+                for (uint32_t j = i; dist != 0 and j > first; --j) {
                     const uint64_t prev = args.keys[j - 1];
                     if ((static_cast<uint32_t>(prev >> 20) & 0xFFFU) != bucket) {
                         break;
@@ -150,6 +150,16 @@ hash_prune_reduce_kernel(const PruneArgs args) {
             const uint32_t x = __shfl_sync(kFullMask, neighbor, src);
             if (count == reservoir and d >= cd[reservoir - 1]) {
                 continue;
+            }
+            // Coincident codes have no direction. Keep distinct IDs even in one bucket.
+            if (d == 0) {
+                bool duplicate = false;
+                for (uint32_t j = lane; j < count; j += 32) {
+                    duplicate = duplicate or cv[j] == x;
+                }
+                if (__any_sync(kFullMask, duplicate)) {
+                    continue;
+                }
             }
             uint32_t pos = 0;
             for (uint32_t c = 0; c < count; c += 32) {
@@ -265,7 +275,8 @@ PruneSlab(const PruneJob& job) {
     const uint32_t row_stride = job.dim_words + kRowPad;
     const uint64_t head = (3ULL * job.reservoir + job.max_degree) * sizeof(int);
     const uint64_t staged = head + static_cast<uint64_t>(job.reservoir) * row_stride * sizeof(int);
-    uint32_t warps = static_cast<uint32_t>(std::min<uint64_t>(8, kPruneSmem / staged));
+    uint32_t warps =
+        static_cast<uint32_t>(std::min<uint64_t>(8, kPruneSmem / ((staged + 15) / 16 * 16)));
     prune.stage_rows = warps > 0;
     uint64_t per_warp = staged;
     if (warps == 0) {

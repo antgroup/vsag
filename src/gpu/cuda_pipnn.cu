@@ -345,6 +345,10 @@ CudaBuildPiPNNGraph(const float* vectors,
                     uint32_t* out_neighbors,
                     uint32_t* out_degrees,
                     uint64_t budget_bytes) {
+    // A signed INT8 code spans [-127, 127]. Even opposite rows must fit int32.
+    if (dim > std::numeric_limits<int32_t>::max() / (254 * 254)) {
+        return false;
+    }
     if (vectors == nullptr or out_neighbors == nullptr or out_degrees == nullptr or dim <= 0 or
         count < 2 or count >= (1ULL << 31) or budget_bytes == 0) {
         return false;

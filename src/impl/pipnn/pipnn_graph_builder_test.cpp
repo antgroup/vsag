@@ -1693,7 +1693,12 @@ TEST_CASE("PiPNN final graph reuse matches full pruning with stable graph IDs",
     auto reused = MakeGraph(common, 160, 8);
     auto reference = MakeGraph(common, 160, 8);
     std::shared_ptr<vsag::PiPNNBuildCache> result;
-    builder.Build(reused, ids, rows, &sources, snapshot.get(), &result);
+    parameter.enable_gpu_build = true;
+    parameter.gpu_device_id = 1;
+    parameter.gpu_memory_budget = 64ULL << 20;
+    parameter.gpu_min_work_threshold = 1;
+    vsag::PiPNNGraphBuilder switched(parameter, 8, metric, allocator);
+    switched.Build(reused, ids, rows, &sources, snapshot.get(), &result);
     if (parameter.adaptive_pruning) {
         REQUIRE(result->reused_graph_rows == 0);
     } else {

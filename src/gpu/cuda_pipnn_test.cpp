@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <random>
 #include <unordered_set>
 #include <utility>
@@ -266,12 +267,12 @@ TEST_CASE("PiPNN build: inner product and cosine find their own nearest neighbou
         REQUIRE(NeighborRecall(rows, dim, graph, config, 10) >= 0.5F);
     }
 
-    SECTION("zero rows do not break cosine") {
+    SECTION("zero cosine rows require the CPU metric") {
         std::fill(rows.begin(), rows.begin() + 10 * dim, 0.0F);
         config.distance_type = DistanceType::Cosine;
         const auto graph = BuildGraph(rows, dim, config, kBudget);
-        REQUIRE(graph.built);
-        CheckWellFormed(graph, count, config);
+        REQUIRE_FALSE(graph.built);
+        REQUIRE(graph.degrees.front() == 0xFFFFFFFFU);
     }
 }
 
@@ -387,6 +388,64 @@ TEST_CASE("PiPNN build: tiny inputs and duplicate rows stay valid", "[ut][gpu_pi
     }
     const int32_t dim = 8;
     auto config = SmallConfig();
+
+    SECTION("a signed squared distance may overflow") {
+        constexpr int32_t wide = 33287;
+        const auto graph = BuildGraph(std::vector<float>(2 * wide, 1.0F), wide, config, kBudget);
+        REQUIRE_FALSE(graph.built);
+        REQUIRE(graph.degrees.front() == 0xFFFFFFFFU);
+    }
+
+    SECTION("two singleton leaders still share a leaf") {
+        config.fanout_l1 = config.fanout_l2 = 1;
+        config.leader_sample_rate = 1.0F;
+        config.min_leaf_size = 1;
+        const auto graph = BuildGraph({0.0F, 1.0F}, 1, config, kBudget);
+        REQUIRE(graph.built);
+        CheckWellFormed(graph, 2, config);
+        REQUIRE(graph.degrees[0] == 1);
+        REQUIRE(graph.degrees[1] == 1);
+    }
+
+    SECTION("the last singleton joins its preceding leaf") {
+        config.fanout_l1 = config.fanout_l2 = 1;
+        config.leader_sample_rate = 1.0F;
+        config.min_leaf_size = 32;
+        config.max_leaf_size = 64;
+        std::vector<float> rows(65);
+        std::iota(rows.begin(), rows.end(), 0.0F);
+        const auto graph = BuildGraph(rows, 1, config, kBudget);
+        REQUIRE(graph.built);
+        CheckWellFormed(graph, rows.size(), config);
+        REQUIRE(*std::min_element(graph.degrees.begin(), graph.degrees.end()) > 0);
+    }
+
+    SECTION("coincident rows remain reachable across a split") {
+        config.fanout_l1 = 2;
+        config.fanout_l2 = 1;
+        config.min_leaf_size = 2;
+        config.leaf_neighbor_count = 8;
+        for (uint32_t n : {9U, 10U}) {
+            config.max_leaf_size = n == 9 ? 8 : 16;
+            const auto graph = BuildGraph(std::vector<float>(n * dim, 1.5F), dim, config, kBudget);
+            REQUIRE(graph.built);
+            CheckWellFormed(graph, n, config);
+            for (uint32_t start = 0; start < n; ++start) {
+                std::vector<uint32_t> queue{start};
+                std::unordered_set<uint32_t> seen{start};
+                for (size_t i = 0; i < queue.size(); ++i) {
+                    const auto u = queue[i];
+                    for (uint32_t j = 0; j < graph.degrees[u]; ++j) {
+                        const auto v = graph.neighbors[u * config.max_degree + j];
+                        if (seen.insert(v).second) {
+                            queue.push_back(v);
+                        }
+                    }
+                }
+                REQUIRE(seen.size() == n);
+            }
+        }
+    }
 
     SECTION("fewer rows than a leaf") {
         const auto rows = ClusteredRows(10, dim, 2, 11);
