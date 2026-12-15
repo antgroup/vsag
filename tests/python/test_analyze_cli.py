@@ -135,8 +135,7 @@ def half_workdir(tmp_path_factory):
     return directory
 
 
-#: Runs the CLI in-process with ``Index.get_stats`` instrumented. ``get_stats(base=...)`` only
-#: exists once the parallel binding change lands, so the base plumbing is covered with a mock.
+#: Runs the CLI in-process with ``Index.get_stats`` instrumented to record each call.
 _RECORD_STATS_SCRIPT = """
 import json
 import sys
@@ -149,8 +148,8 @@ calls = []
 original = Index.get_stats
 
 
-def get_stats(self, base=None, parameters=None):
-    calls.append({"base": base, "parameters": parameters})
+def get_stats(self):
+    calls.append({})
     return original(self)
 
 
@@ -599,7 +598,7 @@ def test_base_path_ignored_by_static_analysis(workdir, tmp_path):
         str(tmp_path / "report.json"),
     )
     assert result.returncode == 0, result.stderr
-    assert _stats_calls(record) == [{"base": None, "parameters": None}]
+    assert _stats_calls(record) == [{}]
     assert "warning:" in result.stderr
     assert "--base_path is only used for the search analysis" in result.stderr
 

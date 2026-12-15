@@ -40,19 +40,6 @@ HGRAPH_PARAMS = {
     },
 }
 
-PYRAMID_PARAMS = {
-    "dtype": "float32",
-    "metric_type": "l2",
-    "dim": DIM,
-    "index_param": {
-        "base_quantization_type": "fp32",
-        "max_degree": 8,
-        "ef_construction": 16,
-        "no_build_levels": [],
-        "index_min_size": 4,
-    },
-}
-
 IVF_PARAMS = {
     "dtype": "float32",
     "metric_type": "l2",
@@ -60,43 +47,8 @@ IVF_PARAMS = {
     "index_param": {"buckets_count": 8, "base_quantization_type": "fp32"},
 }
 
-BRUTE_FORCE_PARAMS = {
-    "dtype": "float32",
-    "metric_type": "l2",
-    "dim": DIM,
-    "index_param": {"base_quantization_type": "fp32"},
-}
-
-SINDI_PARAMS = {
-    "dim": DIM,
-    "dtype": "sparse",
-    "metric_type": "ip",
-    "index_param": {
-        "use_reorder": False,
-        "doc_prune_ratio": 0.0,
-        "window_size": 10000,
-        "term_id_limit": DIM,
-    },
-}
-
 SEARCH_PARAMS = {
     "hgraph": json.dumps({"hgraph": {"ef_search": 64}}),
-    "ivf": json.dumps({"ivf": {"scan_buckets_count": 8}}),
-}
-
-SIMQ_PARAMS = {
-    "dtype": "float32",
-    "metric_type": "ip",
-    "dim": DIM,
-    "index_param": {
-        "base_io_type": "memory_io",
-        "init_cluster_ratio": 0.5,
-        "max_cluster_size": 8,
-        "split_start_idx": 4,
-        "coarse_k": 2,
-        "rerank_k": 4,
-        "build_thread_count": 1,
-    },
 }
 
 
@@ -114,36 +66,6 @@ def _exact_ids(base, queries, k):
     return np.argsort(distances, axis=1)[:, :k].astype(np.int64)
 
 
-def _exact_sparse_ids(base, queries, k):
-    """Exact inner-product neighbors of dense copies of sparse vectors."""
-    scores = queries @ base.T
-    return np.argsort(-scores, axis=1)[:, :k].astype(np.int64)
-
-
-def _csr(rows, nnz, seed):
-    rng = np.random.default_rng(seed)
-    indices = np.sort(np.argsort(rng.random((rows, DIM)), axis=1)[:, :nnz], axis=1)
-    ptrs = np.arange(0, rows * nnz + 1, nnz, dtype=np.uint32)
-    values = rng.random(rows * nnz, dtype=np.float32) + 0.5
-    return ptrs, indices.reshape(-1).astype(np.uint32), values
-
-
-def _sparse_dataset(seed=SEED):
-    return _csr(COUNT, 4, seed)
-
-
-def _sparse_queries(seed=SEED + 1):
-    return _csr(QUERY_COUNT, 3, seed)
-
-
-def _csr_to_dense(ptrs, indices, values, rows):
-    dense = np.zeros((rows, DIM), dtype=np.float32)
-    for row in range(rows):
-        start, end = int(ptrs[row]), int(ptrs[row + 1])
-        dense[row, indices[start:end]] = values[start:end]
-    return dense
-
-
 def _write_dense_base(path, array):
     """Write the ``analyze.base_path`` dense layout."""
     with open(path, "wb") as stream:
@@ -159,40 +81,11 @@ def _write_groundtruth(path, ids):
         np.zeros(ids.shape, dtype=np.float32).tofile(stream)
 
 
-def _write_sparse_base(path, ptrs, indices, values):
-    """Write the ``analyze.base_path`` sparse CSR layout."""
-    rows = int(ptrs.shape[0]) - 1
-    nnz = int(indices.shape[0])
-    cols = int(indices.max()) + 1 if nnz else 1
-    with open(path, "wb") as stream:
-        np.array([rows, cols, nnz], dtype=np.int64).tofile(stream)
-        np.ascontiguousarray(ptrs, dtype=np.int64).tofile(stream)
-        np.ascontiguousarray(indices, dtype=np.int32).tofile(stream)
-        np.asarray(values, dtype=np.float32).tofile(stream)
-
-
 @pytest.fixture(scope="module")
 def hgraph_index():
     base, ids, _ = _dense_dataset()
     index = pyvsag.Index("hgraph", HGRAPH_PARAMS)
     index.build(base, ids, COUNT, DIM)
-    return index
-
-
-@pytest.fixture(scope="module")
-def pyramid_index():
-    base, ids, _ = _dense_dataset()
-    index = pyvsag.Index("pyramid", PYRAMID_PARAMS)
-    index.build(base, ids, COUNT, DIM)
-    return index
-
-
-@pytest.fixture(scope="module")
-def sindi_index():
-    ptrs, indices, values = _sparse_dataset()
-    ids = np.arange(COUNT, dtype=np.int64)
-    index = pyvsag.Index("sindi", SINDI_PARAMS)
-    index.build(ptrs, indices, values, ids)
     return index
 
 
@@ -281,158 +174,24 @@ def test_hgraph_analyze_rejects_filter(hgraph_index):
         hgraph_index.analyze(queries, TOPK, filter=object())
 
 
-def test_pyramid_stats(pyramid_index):
+def test_non_hgraph_diagnosis_is_rejected(tmp_path):
+    index = _build("ivf", IVF_PARAMS)
     _, _, queries = _dense_dataset()
 
-    stats = pyramid_index.get_stats()
-    analysis = stats["_analysis"]
-    assert analysis["analysis_type"] == "stats"
-    assert analysis["index_type"] == "pyramid"
-    assert stats["total_count"] == COUNT
-    assert pyramid_index.supports("get_stats") is True
-    assert "index_node_structure" in stats
+    with pytest.raises(ValueError, match="supports HGraph indexes only"):
+        index.get_stats()
+    with pytest.raises(ValueError, match="supports HGraph indexes only"):
+        index.analyze(queries[:1], TOPK)
+    assert index.supports("get_stats") is False
+    assert index.supports("analyze_index_by_search") is False
+    assert index.supports("knn_search") is True
 
-    # Query analysis is path-scoped: an index built without hierarchy paths keeps its root
-    # unbuilt, and pyvsag cannot attach paths to a query dataset yet.
-    try:
-        report = pyramid_index.analyze(queries[:1], TOPK)
-    except ValueError as error:
-        assert "query_path" in str(error)
-    else:
-        assert report["_analysis"]["analysis_type"] == "search"
-
-
-def test_sindi_analyze_sparse_queries(sindi_index):
-    ptrs, indices, values = _sparse_dataset()
-    q_ptrs, q_indices, q_values = _sparse_queries()
-
-    stats = sindi_index.get_stats()
-    assert stats["_analysis"]["analysis_type"] == "stats"
-
-    report = sindi_index.analyze(
-        (q_ptrs, q_indices, q_values), TOPK, {"sindi": {"n_candidate": 100}}
-    )
-    assert report["_analysis"]["analysis_type"] == "search"
-    assert report["_analysis"]["reference"] == "none"
-    assert "postings_scanned" in report
-
-    base = _csr_to_dense(ptrs, indices, values, COUNT)
-    queries = _csr_to_dense(q_ptrs, q_indices, q_values, QUERY_COUNT)
-    groundtruth = _exact_sparse_ids(base, queries, TOPK)
-    report = sindi_index.analyze((q_ptrs, q_indices, q_values), TOPK, groundtruth=groundtruth)
-    assert report["_analysis"]["reference"] == "exact"
-    assert report["recall_query"] >= 0.0
-
-    report = sindi_index.analyze((q_ptrs, q_indices, q_values), TOPK, base=(ptrs, indices, values))
-    assert report["_analysis"]["reference"] == "exact"
-
-
-def test_sindi_get_stats_with_base(sindi_index, tmp_path):
-    ptrs, indices, values = _sparse_dataset()
-    # Without the original vectors the base-dependent metrics are reported as skipped.
-    plain = sindi_index.get_stats()
-    assert "skipped_reason" in plain["recall_base"]
-
-    stats = sindi_index.get_stats(base=(ptrs, indices, values))
-    assert stats["_analysis"]["analysis_type"] == "stats"
-    assert stats["_analysis"]["index_type"] == "sindi"
-    assert stats["total_count"] == COUNT
-    # These metrics need the original vectors, which only the base provides.
-    assert 0.0 <= stats["recall_base"] <= 1.0
-    assert 0.0 <= stats["mean_doc_retained"]["mean"] <= 1.0
-
-    base_path = tmp_path / "base.csr"
-    _write_sparse_base(base_path, ptrs, indices, values)
-    from_path = sindi_index.get_stats(base=base_path)
-    # The analyzer samples base queries randomly, so only the metric's presence is stable.
-    assert 0.0 <= from_path["recall_base"] <= 1.0
-
-    # Search parameters reach the statistics the same way they reach analyze.
-    tuned = sindi_index.get_stats(base=base_path, parameters={"sindi": {"n_candidate": 100}})
-    assert tuned["recall_base"] >= 0.0
-    # The supplied settings are applied, not replaced by defaults: an invalid one is rejected.
-    with pytest.raises(ValueError, match="term_prune_ratio"):
-        sindi_index.get_stats(base=base_path, parameters={"sindi": {"term_prune_ratio": 1.5}})
-
-
-def test_sindi_with_float_values_takes_csr(tmp_path):
-    """SINDI may declare the dtype of its sparse values; analysis still uses the CSR layout."""
-    ptrs, indices, values = _sparse_dataset()
-    q_ptrs, q_indices, q_values = _sparse_queries()
-    index = pyvsag.Index("sindi", dict(SINDI_PARAMS, dtype="float32"))
-    index.build(ptrs, indices, values, np.arange(COUNT, dtype=np.int64))
-
-    report = index.analyze((q_ptrs, q_indices, q_values), TOPK, base=(ptrs, indices, values))
-    assert report["_analysis"]["reference"] == "exact"
-    stats = index.get_stats(base=(ptrs, indices, values))
-    assert 0.0 <= stats["recall_base"] <= 1.0
-
-    path = tmp_path / "sindi.bin"
-    index.save(path)
-    loaded = pyvsag.Index.from_file(path)
-    report = loaded.analyze((q_ptrs, q_indices, q_values), TOPK)
-    assert report["_analysis"]["analysis_type"] == "search"
-
-
-def test_lazy_hgraph_analyze_defaults_reach_the_graph_phase():
-    base, ids, queries = _dense_dataset()
-    params = {
-        "dtype": "float32",
-        "metric_type": "l2",
-        "dim": DIM,
-        "lazy_hgraph": {
-            "transition_threshold": 4,
-            "hgraph": {"base_quantization_type": "fp32", "max_degree": 16, "ef_construction": 64},
-        },
-    }
-    index = pyvsag.Index("lazy_hgraph", params)
-    index.build(base, ids, COUNT, DIM)
-    # Past its threshold the index searches through HGraph, which needs hgraph.ef_search.
-    report = index.analyze(queries, TOPK)
-    assert report["_analysis"]["phase"] == "graph"
-
-
-def test_get_stats_rejects_base_for_other_indexes(hgraph_index):
-    base, _, _ = _dense_dataset()
-    with pytest.raises(ValueError, match="only supported by SINDI"):
-        hgraph_index.get_stats(base=base)
-    # Parameters alone would also leave the supported static path, so they are rejected too.
-    with pytest.raises(ValueError, match="only supported by SINDI"):
-        hgraph_index.get_stats(parameters={})
-    assert hgraph_index.get_stats()["_analysis"]["analysis_type"] == "stats"
-
-
-def test_sindi_from_file(sindi_index, tmp_path):
-    ptrs, indices, values = _sparse_dataset()
-    q_ptrs, q_indices, q_values = _sparse_queries()
-    path = tmp_path / "sindi.bin"
-    sindi_index.save(path)
-
-    loaded = pyvsag.Index.from_file(path)
-    assert loaded.get_num_elements() == COUNT
-    parameters = json.dumps({"sindi": {"n_candidate": 100}})
-    np.testing.assert_array_equal(
-        loaded.knn_search(q_ptrs, q_indices, q_values, TOPK, parameters)[0],
-        sindi_index.knn_search(q_ptrs, q_indices, q_values, TOPK, parameters)[0],
-    )
-    # A sparse index loaded from a file still takes CSR queries and analyzes as sparse vectors.
-    report = loaded.analyze((q_ptrs, q_indices, q_values), TOPK)
-    assert report["_analysis"]["analysis_type"] == "search"
-
-
-def test_from_file_falls_back_to_recorded_build_params(sindi_index, tmp_path, monkeypatch):
-    """Footer fields that are missing come from the build parameters recorded in the file."""
-    q_ptrs, q_indices, q_values = _sparse_queries()
-    path = tmp_path / "sindi.bin"
-    sindi_index.save(path)
-    info = pyvsag.analyze._inspect.inspect_file(path)
-    assert info["build_params"]
-    legacy = {key: value for key, value in info.items() if key not in ("data_type", "dim")}
-    monkeypatch.setattr(pyvsag.analyze._inspect, "inspect_file", lambda _path: legacy)
-
-    loaded = pyvsag.Index.from_file(path)
-    report = loaded.analyze((q_ptrs, q_indices, q_values), TOPK)
-    assert report["_analysis"]["analysis_type"] == "search"
+    path = tmp_path / "ivf.bin"
+    index.save(str(path))
+    with pytest.raises(RuntimeError) as excinfo:
+        pyvsag.Index.from_file(path)
+    assert "only hgraph index files can be loaded" in str(excinfo.value)
+    assert "ivf" in str(excinfo.value)
 
 
 def test_save_groundtruth_replaces_an_existing_file(hgraph_index, tmp_path):
@@ -596,98 +355,53 @@ def test_save_groundtruth_rejects_special_files(hgraph_index, tmp_path):
     assert sorted(path.name for path in tmp_path.iterdir()) == ["pipe"]
 
 
-def test_unsupported_groundtruth_save_keeps_the_existing_file(tmp_path):
-    index = _build("ivf", IVF_PARAMS)
-    _, _, queries = _dense_dataset()
-    saved = tmp_path / "gt.bin"
-    saved.write_bytes(b"previous ground truth")
-    report = index.analyze(queries[:1], TOPK, save_groundtruth=saved)
-    assert saved.read_bytes() == b"previous ground truth"
-    assert "does not use" in report["_analysis"]["skipped"]["save_groundtruth_path"]
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["gt.bin"]
-
-
-def test_sindi_saves_generated_groundtruth(sindi_index, tmp_path):
-    ptrs, indices, values = _sparse_dataset()
-    q_ptrs, q_indices, q_values = _sparse_queries()
-    saved = tmp_path / "sindi.gt"
-    sindi_index.analyze(
-        (q_ptrs, q_indices, q_values),
-        TOPK,
-        base=(ptrs, indices, values),
-        save_groundtruth=saved,
-    )
-    assert saved.exists()
-    assert saved.stat().st_size > 8
-
-    report = sindi_index.analyze((q_ptrs, q_indices, q_values), TOPK, groundtruth=saved)
-    assert report["_analysis"]["reference"] == "exact"
-
-
-def test_simq_analysis():
+def test_from_file_round_trip(tmp_path):
     base, ids, queries = _dense_dataset()
-    try:
-        index = pyvsag.Index("simq", SIMQ_PARAMS)
-        index.build(base, ids, COUNT, DIM)
-    except RuntimeError as error:  # pragma: no cover - depends on the library build
-        pytest.skip("SIMQ cannot be built through pyvsag: %s" % error)
-
-    stats = index.get_stats()
-    assert stats["_analysis"]["analysis_type"] == "stats"
-    assert index.supports("get_stats") is True
-
-    report = index.analyze(queries, TOPK)
-    assert report["_analysis"]["analysis_type"] == "search"
-    assert report["_analysis"]["reference"] == "none"
-
-
-@pytest.mark.parametrize(
-    "name,params", [("ivf", IVF_PARAMS), ("brute_force", BRUTE_FORCE_PARAMS)]
-)
-def test_generic_indexes_report_skipped_options(name, params, tmp_path):
-    index = _build(name, params)
-    _, _, queries = _dense_dataset()
-
-    assert index.supports("get_stats") is True
-    assert index.supports("analyze_index_by_search") is True
-    stats = index.get_stats()
-    assert stats["_analysis"]["analysis_type"] == "stats"
-
-    # The generic analyzer searches through the index search path, which only accepts a single
-    # query vector for some index types.
-    report = index.analyze(queries[:1], TOPK, save_groundtruth=str(tmp_path / "gt.bin"))
-    analysis = report["_analysis"]
-    assert analysis["analysis_type"] == "search"
-    assert "save_groundtruth_path" in analysis["skipped"]
-    assert "does not use" in analysis["skipped"]["save_groundtruth_path"]
-    assert analysis["status"] in ("partial", "not_applicable")
-
-
-@pytest.mark.parametrize(
-    "name,params", [("hgraph", HGRAPH_PARAMS), ("ivf", IVF_PARAMS)]
-)
-def test_from_file_round_trip(name, params, tmp_path):
-    base, ids, queries = _dense_dataset()
-    index = pyvsag.Index(name, params)
+    index = pyvsag.Index("hgraph", HGRAPH_PARAMS)
     index.build(base, ids, COUNT, DIM)
     path = tmp_path / "index.bin"
     index.save(str(path))
 
     loaded = pyvsag.Index.from_file(path)
     assert loaded.get_num_elements() == index.get_num_elements()
-    parameters = SEARCH_PARAMS[name]
+    parameters = SEARCH_PARAMS["hgraph"]
     for query in queries:
         expected_ids, expected_dists = index.knn_search(query, TOPK, parameters)
         found_ids, found_dists = loaded.knn_search(query, TOPK, parameters)
         np.testing.assert_array_equal(found_ids, expected_ids)
         np.testing.assert_allclose(found_dists, expected_dists)
 
-    with_parameters = pyvsag.Index.from_file(path, build_parameter=params)
+    with_parameters = pyvsag.Index.from_file(path, build_parameter=HGRAPH_PARAMS)
     assert with_parameters.get_num_elements() == COUNT
     np.testing.assert_array_equal(
         with_parameters.knn_search(queries[0], TOPK, parameters)[0],
         loaded.knn_search(queries[0], TOPK, parameters)[0],
     )
+
+
+def test_from_file_falls_back_to_recorded_build_params(hgraph_index, tmp_path, monkeypatch):
+    """Footer fields that are missing come from the build parameters recorded in the file."""
+    _, _, queries = _dense_dataset()
+    path = tmp_path / "hgraph.bin"
+    hgraph_index.save(path)
+    info = pyvsag.analyze._inspect.inspect_file(path)
+    assert info["build_params"]
+    legacy = {key: value for key, value in info.items() if key not in ("data_type", "dim")}
+    monkeypatch.setattr(pyvsag.analyze._inspect, "inspect_file", lambda _path: legacy)
+
+    loaded = pyvsag.Index.from_file(path)
+    assert loaded.get_num_elements() == COUNT
+    parameters = SEARCH_PARAMS["hgraph"]
+    np.testing.assert_array_equal(
+        loaded.knn_search(queries[0], TOPK, parameters)[0],
+        hgraph_index.knn_search(queries[0], TOPK, parameters)[0],
+    )
+    # The index name, dtype and dimension derived from the recorded parameters drive diagnosis
+    # and input validation.
+    report = loaded.analyze(queries, TOPK)
+    assert report["_analysis"]["analysis_type"] == "search"
+    with pytest.raises(ValueError):
+        loaded.analyze(queries[:, : DIM - 1], TOPK)
 
 
 def test_from_file_without_metadata_uses_parameters(hgraph_index, tmp_path, monkeypatch):
@@ -718,13 +432,13 @@ def test_from_file_without_metadata_uses_parameters(hgraph_index, tmp_path, monk
     with pytest.raises(ValueError):
         loaded.analyze(queries[:, : DIM - 1], TOPK)
 
-    # Without a `type` entry the name stays empty, so analysis has no index-specific default and
-    # the caller has to pass the search parameters.
+    # Without a `type` entry the name stays empty, which is not HGraph, so diagnosis rejects it.
     loaded = pyvsag.Index.from_file(path, build_parameter=HGRAPH_PARAMS)
-    with pytest.raises(ValueError):
+    assert loaded.get_num_elements() == COUNT
+    with pytest.raises(ValueError, match="supports HGraph indexes only"):
         loaded.analyze(queries, TOPK)
-    report = loaded.analyze(queries, TOPK, parameters)
-    assert report["_analysis"]["analysis_type"] == "search"
+    with pytest.raises(ValueError, match="supports HGraph indexes only"):
+        loaded.get_stats()
 
 
 def test_from_file_rejects_bad_inputs(tmp_path):

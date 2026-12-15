@@ -140,16 +140,9 @@ support static analysis returns `VSAG_UNSUPPORTED_INDEX_OPERATION`.
 a dataset of queries (one or more), keeping at most `k` neighbors per query, and returns a JSON
 report with the search behavior: average distance, recall when ground truth is available, time
 cost and the `_analysis` metadata block. `parameters` holds search parameters and `k` must be
-between 1 and 4294967295 for a search (0 selects static analysis, below). `filter` is reserved and must be `NULL`: the analysis does not apply
-filters yet, so a non-`NULL` filter returns `VSAG_UNSUPPORTED_INDEX_OPERATION`.
-
-Passing `k = 0` with a `NULL` query asks for static analysis instead: the index reports the
-statistics it computes without a query, including the base-dependent SINDI metrics derived from
-the file named by the `analyze.base_path` parameter (the same values the C++ `analyze_index` tool
-prints for a built index; the pip CLI `pyvsag-analyze-index` supports HGraph indexes only, and the
-deprecated `analyze_index` tool remains available for other index types). An index whose analysis
-cannot run without a query returns `VSAG_INVALID_ARGUMENT`; `k = 0` with a query, `k > 0` with a
-`NULL` query and a negative `k` are rejected with `VSAG_INVALID_ARGUMENT` as well.
+between 1 and 4294967295. `filter` is reserved and must be `NULL`: the analysis does not apply
+filters yet, so a non-`NULL` filter returns `VSAG_UNSUPPORTED_INDEX_OPERATION`. A `NULL` query or a
+`k` outside [1, 4294967295] returns `VSAG_INVALID_ARGUMENT`.
 
 `vsag_inspect_index_file(file_path, &json)` reads the footer of a serialized index file and
 returns a JSON description — `index_name`, `build_params`, `dim`, `data_type`, `metric_type`,
@@ -159,9 +152,11 @@ missing file returns `VSAG_MISSING_FILE`, a file without a usable footer returns
 `index_param` form, so they are not a build parameter for `vsag_index_create` or
 `vsag_index_load_file`; reopen such a file with a `NULL` build parameter instead.
 
-`vsag_index_load_file(file_path, build_parameter, &index)` loads the index stored in a file and
-returns a handle that is used exactly like one from `vsag_index_create`. `build_parameter` may be
-`NULL`: the index is then rebuilt from the parameters recorded in the file footer.
+`vsag_index_load_file(file_path, build_parameter, &index)` loads the HGraph index stored in a file
+and returns a handle that is used exactly like one from `vsag_index_create`. Files whose index type
+is not HGraph return `VSAG_UNSUPPORTED_INDEX_OPERATION` with a message naming the index type found
+in the file. `build_parameter` may be `NULL`: the index is then rebuilt from the parameters
+recorded in the file footer.
 `build_parameter` takes precedence when it is given. For a file with a footer the index type comes
 from the footer, so the same parameter that was passed to `vsag_index_create` is enough; for a
 file without a footer the parameter has to identify the index itself (for example with a `"type"`

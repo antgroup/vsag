@@ -232,14 +232,16 @@ including when the file cannot be opened.
 
 `pyvsag` exposes the diagnosis layer of the library: static analysis of a built index, query-driven
 analysis of its search quality, and inspection of a serialized index file. None of them rebuilds
-the index or changes its configuration.
+the index or changes its configuration. Diagnosis (`get_stats`, `analyze`, `Index.from_file`, the
+diagnosis features of `supports` and the command line) supports HGraph indexes only;
+`pyvsag.analyze.inspect_file` reads the metadata of any serialized index file.
 
 | API | Returns | Purpose |
 | --- | --- | --- |
-| `index.get_stats(base=None, parameters=None)` | `dict` | Static structure and health metrics of the index. `base` adds the base-dependent SINDI metrics, and `parameters` (for example `{"sindi": {"n_candidate": 100}}`) override the default search settings those metrics use; `base` and `parameters` apply to SINDI only, and other indexes raise `ValueError`. |
-| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | Searches `queries`, keeps `k` neighbors per query and reports recall and latency. |
-| `index.supports(feature)` | `bool` | Whether the index supports a named feature such as `"get_stats"`, `"analyze_index_by_search"`, `"knn_search"` or `"serialize_file"`. An unknown name raises `ValueError`. |
-| `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved index file; the name, dtype and dimension come from the file. |
+| `index.get_stats()` | `dict` | Static structure and health metrics of the HGraph index. Other indexes raise `ValueError`. |
+| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | Searches `queries`, keeps `k` neighbors per query and reports recall and latency. HGraph only; other indexes raise `ValueError`. |
+| `index.supports(feature)` | `bool` | Whether the index supports a named feature such as `"get_stats"`, `"analyze_index_by_search"`, `"knn_search"` or `"serialize_file"`. An unknown name raises `ValueError`. The diagnosis features `"get_stats"` and `"analyze_index_by_search"` return `False` for non-HGraph indexes. |
+| `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved HGraph index file; the name, dtype and dimension come from the file. Loading another index type raises `RuntimeError` with a message naming the type. |
 | `pyvsag.analyze.inspect_file(path)` | `dict` | Reads the file metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`, ...) without rebuilding the index. |
 
 The same diagnosis pipeline is available from the command line. The wheel installs
@@ -270,25 +272,20 @@ when every applicable metric was computed, `partial` when some are listed under
 
 ### Static analysis
 
-`get_stats()` reports what the index knows about itself without running a search. Some metrics
-need the original vectors, which the index only keeps in lossy form: `base` supplies them, as a
-path to a file in the `analyze.base_path` layout or as an in-memory array (a CSR triple for a
-sparse index) written to a temporary file for the duration of the call. Only SINDI consumes it —
-it then reports `recall_base` and the other base-dependent metrics, exactly like the (deprecated)
-`analyze_index` tool; passing `base` for another index raises `ValueError`. `parameters` carries
-the search parameters those metrics use.
+`get_stats()` reports what the HGraph index knows about itself without running a search. Other
+index types raise `ValueError`.
 
 ```python
-stats = index.get_stats(base=(index_pointers, indices, values))
-print(stats["recall_base"], stats["mean_doc_retained"])
+stats = index.get_stats()
+print(stats["total_count"], stats["average_degree"])
 ```
 
 ### Query analysis
 
-`analyze` runs searches against the index and reports how close they are to the reference
-neighbors. `queries` is a two-dimensional matrix of dense queries, or an
-`(index_pointers, indices, values)` CSR triple for a sparse index; `k` is the number of neighbors
-kept per query and `parameters` takes the search parameters.
+`analyze` runs searches against the HGraph index and reports how close they are to the reference
+neighbors. Other index types raise `ValueError`. `queries` is a two-dimensional matrix of dense
+queries; `k` is the number of neighbors kept per query and `parameters` takes the search
+parameters.
 
 Recall needs a reference, supplied with one of the keyword arguments below. Each accepts either an
 in-memory array, which is written to a temporary file for the duration of the call, or a path:
@@ -299,8 +296,8 @@ in-memory array, which is written to a temporary file for the duration of the ca
   distances matter. For HGraph, whose analyzer reads the file, its header and size
   are checked like an array before the analysis starts: a missing or truncated file, a row count
   other than the number of queries, or fewer than `k` columns raises `ValueError`.
-- `base`: the original base data as a `float32` matrix (dense index) or CSR triple (sparse index),
-  or a path to such a file. The analyzer computes exact ground truth from it.
+- `base`: the original base data as a `float32` matrix, or a path to such a file. The analyzer
+  computes exact ground truth from it.
 - `save_groundtruth`: a path that receives the ground truth the analyzer generated. The analyzer writes into a private (mode 0700) directory next to the path, and the path is replaced only by a complete ground truth file; otherwise an existing file is left unchanged and the report gives the reason under `_analysis.skipped.save_groundtruth_path`. An existing path that is not a regular file (a device node or FIFO, for example) raises `ValueError`. If the path is a symbolic link, the link itself is replaced and its target is never written. The directory of the path is opened when `analyze` starts, so renaming or replacing it with a link during the call cannot redirect the write.
 
 `_analysis.reference` states how the recall reference was obtained: `exact` for supplied ground
@@ -320,14 +317,10 @@ Filters are not supported yet; pass `filter=None`. Invalid arguments (for exampl
 dtype or dimension, or an `analyze` key set both in `parameters` and as a keyword argument) raise
 `ValueError`, and failures reported by the library raise `RuntimeError`.
 
-Query analysis follows the rules of the index: indexes whose search path accepts one query vector
-at a time (for example `brute_force`) must be analyzed with a single query, and Pyramid analyzes
-queries only for the hierarchy paths attached to the query dataset, which `pyvsag` does not expose
-yet. In both cases the library reports the problem as a `ValueError`.
-
 ### Reopening an index file
 
-`Index.from_file` loads a saved index without repeating its build parameters:
+`Index.from_file` loads a saved HGraph index without repeating its build parameters. Loading a
+file of another index type raises `RuntimeError` with a message naming the type found in the file:
 
 ```python
 info = pyvsag.analyze.inspect_file("index.bin")
@@ -340,7 +333,8 @@ assert loaded.get_num_elements() == index.get_num_elements()
 `build_parameter` (a JSON `str`, `dict` or `Mapping`) overrides the parameters recorded in the
 file; it is only needed for files that do not record enough metadata to reopen themselves. For
 those files the index name, data type and dimension come from it, so include a `type` entry (or
-`index_param.type`) to keep index-specific defaults such as the `analyze` search parameters.
+`index_param.type`) so the loaded index is recognized as HGraph and diagnosis operations accept
+it.
 File-backed storage named in it (`buffer_io`, `mmap_io`, `async_io` or `uring_io` with a file
 path) is ignored and the loaded copy is kept in memory, so reopening a snapshot never writes to
 the producer's backing files.

@@ -461,7 +461,7 @@ float16/bfloat16）；以及带 extra info 的 SINDI 文件（SINDI 不序列化
 上述分析接口返回的是原始 JSON。`pyvsag.analyze` 把这份 JSON 整理成一份自包含、可直接评审的
 诊断报告：归一化后的 `_analysis` 摘要、原始输入，以及由固定规则集产生的诊断结论（finding）。
 规则集通过 `RULES_VERSION`（可从 `pyvsag.analyze` 导入）进行版本管理，目前为
-`RULES_VERSION = 1`；每当新增、删除规则，调整规则适用的索引类型，或修改某个默认阈值时，
+`RULES_VERSION = 2`；每当新增、删除规则，调整规则适用的索引类型，或修改某个默认阈值时，
 都需要递增该版本号。
 
 ### 构建与渲染报告
@@ -509,22 +509,21 @@ print(render_report(report, "text"))          # text | markdown | html | json
 ### 规则
 
 所有检查都注册在规则集 `pyvsag.analyze.rules.RULES` 中。规则是防御式的：指标缺失、非数值或
-非有限值时，规则只是不触发，绝不会抛出异常。
+非有限值时，规则只是不触发，绝不会抛出异常。规则面向 HGraph 索引：索引专属规则只适用于
+`hgraph`，通用规则读取 HGraph 输出的指标字段。
 
 | Code | 适用索引 | 检查内容 | 读取的统计字段 | 默认阈值 | 严重度 | 建议摘要 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `empty-index` | 全部 | 索引中没有任何可度量的元素，无法评估任何指标 | `total_count`；缺失时，存在任一已知指标字段、IVF 非空桶（`bucket_num.max > 0` 或 `bucket_radius`）或搜索分析中的数值指标，即视为非空 | — | info | 先构建索引，再进行诊断。 |
+| `empty-index` | 全部 | 索引中没有任何可度量的元素，无法评估任何指标 | `total_count`；缺失时，存在任一已知指标字段或搜索分析中的数值指标，即视为非空 | — | info | 先构建索引，再进行诊断。 |
 | `hgraph-components` | `hgraph` | 近邻图被拆分为多个连通分量，或最大分量未覆盖全部可达槽位 | `connect_components`、`maximal_component_size`、`total_count`、`deleted_count`、`duplicate_ratio` | `min_max_component_ratio` = 0.99 | warning | 重建索引，或提高 `max_degree` 以保持图连通。 |
 | `isolated-nodes` | `hgraph` | 出度为 0 的节点过多 | `out_degree_distribution`、`total_count` | `isolated_degree_ratio_warning` = 0.05 | warning | 重建索引，并检查图度数与数据插入顺序。 |
 | `low-average-degree` | `hgraph` | 节点平均度过低 | `average_degree` | `average_degree_warning` = 4.0 | warning | 提高 `max_degree`（或 `base_degree`）后重建。 |
-| `low-recall-base` | 全部 | 基于 base 数据测得的召回率过低（多 hierarchy 的 Pyramid 会按 hierarchy 分别评估） | `recall_base`（`graph_node_count` 或 `total_graph_size` 为 0，即未采样时忽略） | `low_recall_warning` = 0.90，`low_recall_critical` = 0.70 | 低于 0.70 为 critical，否则至多 0.90 为 warning | 提高 `ef_search` 或图度数，并检查索引的量化参数。 |
+| `low-recall-base` | 全部 | 基于 base 数据测得的召回率过低 | `recall_base`（stats） | `low_recall_warning` = 0.90，`low_recall_critical` = 0.70 | 低于 0.70 为 critical，否则至多 0.90 为 warning | 提高 `ef_search` 或图度数，并检查索引的量化参数。 |
 | `low-recall-query` | 全部 | 基于查询样本测得的召回率过低 | `recall_query`（stats 或 analysis） | `low_recall_warning` = 0.90 | warning | 提高 `ef_search`，或增加参与分析的查询数量。 |
-| `quantization-bias` | 全部 | 量化距离相对精确距离的偏移过大 | `quantization_bias_ratio` / `quantization_error`（stats，以及 IVF/SINDI 的搜索分析结果），`quantization_bias_ratio_query` / `quantization_error_query` | `quantization_bias_warning` = 0.10 | warning | 开启 reorder，或改用更精细的量化（如 `sq8`/`fp32`）。 |
-| `quantization-inversion` | 全部 | 量化导致邻居对的排序反转 | `quantization_inversion_count_rate` / `quantization_inversion_ratio`（stats 与分析结果），以及对应的 `_query` 变体 | `quantization_inversion_warning` = 0.05 | warning | 开启 reorder，或改用更精细的量化。 |
+| `quantization-bias` | 全部 | 量化距离相对精确距离的偏移过大 | `quantization_bias_ratio`（stats）、`quantization_bias_ratio_query`（analysis） | `quantization_bias_warning` = 0.10 | warning | 开启 reorder，或改用更精细的量化（如 `sq8`/`fp32`）。 |
+| `quantization-inversion` | 全部 | 量化导致邻居对的排序反转 | `quantization_inversion_count_rate`（stats）、`quantization_inversion_count_rate_query`（analysis） | `quantization_inversion_warning` = 0.05 | warning | 开启 reorder，或改用更精细的量化。 |
 | `deleted-ratio` | 全部 | 索引中残留的已删除槽位过多 | `deleted_count`、`total_count`（缺少 `total_count` 时不触发） | `deleted_ratio_warning` = 0.20 | warning | 重建索引或执行压缩（compaction）。 |
-| `duplicate-ratio` | `hgraph`、`pyramid` | 重复向量过多（多 hierarchy 的 Pyramid 会按 hierarchy 分别评估） | `duplicate_ratio` | `duplicate_ratio_info` = 0.10 | info | 若重复并非有意为之，请对 base 数据去重。 |
-| `pyramid-low-recall-nodes` | `pyramid` | Pyramid 子索引节点对召回率的贡献过低 | `low_recall_nodes`（节点路径到 `recall`/`size` 的映射，或 id 列表） | `pyramid_low_recall_nodes_warning` = 1（只要有一个节点即触发） | warning | 检查报告中的节点路径，提高 `no_build_levels` 或构建采样规模后重建。 |
-| `sindi-doc-prune` | `sindi`、`sindi_v2` | 文档裁剪或量化造成召回损失 | `doc_prune_recall`、`quantization_recall`（stats 对应底库采样，分析结果对应查询采样） | `low_recall_warning` = 0.90 | warning | 降低 `doc_prune_ratio`（比例越大，每个文档被裁掉的越多）或改用更精细的量化后重建。 |
+| `duplicate-ratio` | `hgraph` | 重复向量过多 | `duplicate_ratio` | `duplicate_ratio_info` = 0.10 | info | 若重复并非有意为之，请对 base 数据去重。 |
 | `skipped-analysis:<key>` | 全部 | `_analysis.skipped` 中每一项对应一条结论 | `_analysis.skipped` | — | info | 补全 `<key>` 所需的输入后重新运行分析。 |
 | `approximate-reference` | 全部 | 召回率是对近似参考结果而非精确真值测得的 | `missed_recall.reference.type`，否则取 `_analysis.reference` | — | info | 提供基于暴力检索的真值集。 |
 
@@ -533,10 +532,7 @@ print(render_report(report, "text"))          # text | markdown | html | json
 - `low-recall-base` 在规则集中声明为 `critical`；当
   `low_recall_critical <= recall_base < low_recall_warning` 时实际以 `warning` 上报。
 - `全部` 表示所有会输出对应字段的索引类型；若某个索引不输出规则所读取的字段，该规则对它保持静默。
-- 对于包含多个 hierarchy 的 Pyramid 索引，`low-recall-base`、`duplicate-ratio` 与
-  `pyramid-low-recall-nodes` 会按 hierarchy 分别评估，结论的 code 会带上 hierarchy 名
-  （如 `low-recall-base:text`），hierarchy 名同时出现在 evidence 中。单 hierarchy 的 Pyramid
-  仍然使用不带后缀的 code。
+  规则面向 HGraph 索引，即 pyvsag 诊断工具唯一支持的索引类型。
 - 分析器放入 `_analysis.skipped` 的步骤会以“未评估”（not evaluated）的形式呈现：text、Markdown
   与 HTML 渲染器都会把它们列在标题为 **Not evaluated** 的区块中（渲染器输出的标题统一为英文），
   同时每条都会产生一条 `skipped-analysis:<key>` 的 `info` 结论。报告不会臆测分析器已明确跳过的
@@ -549,7 +545,7 @@ print(render_report(report, "text"))          # text | markdown | html | json
 
 | 阈值 | 默认值 | 使用该阈值的规则 |
 | --- | --- | --- |
-| `low_recall_warning` | 0.90 | `low-recall-base`、`low-recall-query`、`sindi-doc-prune` |
+| `low_recall_warning` | 0.90 | `low-recall-base`、`low-recall-query` |
 | `low_recall_critical` | 0.70 | `low-recall-base`（切换严重度） |
 | `quantization_bias_warning` | 0.10 | `quantization-bias` |
 | `quantization_inversion_warning` | 0.05 | `quantization-inversion` |
@@ -558,7 +554,6 @@ print(render_report(report, "text"))          # text | markdown | html | json
 | `average_degree_warning` | 4.0 | `low-average-degree` |
 | `isolated_degree_ratio_warning` | 0.05 | `isolated-nodes` |
 | `min_max_component_ratio` | 0.99 | `hgraph-components` |
-| `pyramid_low_recall_nodes_warning` | 1 | `pyramid-low-recall-nodes` |
 
 ```python
 from pyvsag.analyze import Thresholds, build_report, render_report

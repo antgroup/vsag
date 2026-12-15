@@ -131,15 +131,9 @@ dataset 是对调用方内存的视图，既可描述底库数据，也可描述
 `vsag_index_analyze_by_search(index, query, k, parameters, filter, &json)` 用一组查询（可含
 多条）搜索索引，每条查询最多保留 `k` 个近邻，并返回描述搜索行为的 JSON 报告：平均距离、有
 ground truth 时的召回率、耗时，以及 `_analysis` 元数据块。`parameters` 是搜索参数，`k` 须在
-1 到 4294967295 之间（`k = 0` 表示静态分析，见下文）。`filter` 为保留参数，必须传 `NULL`：分析目前不应用过滤条件，传入非
-`NULL` 的 filter 返回 `VSAG_UNSUPPORTED_INDEX_OPERATION`。
-
-传入 `k = 0` 且 `query` 为 `NULL` 时改走静态分析：索引报告它在没有查询时能计算的统计信息，
-包括根据 `analyze.base_path` 指定文件推导出的 SINDI 底库相关指标（与 C++ `analyze_index` 工具对
-已构建索引输出的值相同；pip CLI `pyvsag-analyze-index` 仅支持 HGraph 索引，在移除之前其它索引
-类型仍可使用已废弃的 `analyze_index` 工具）。无法在没有查询时做分析的索引返回
-`VSAG_INVALID_ARGUMENT`；`k = 0` 但带了查询、`k > 0` 但 `query` 为 `NULL`、以及 `k` 为负数，
-同样返回 `VSAG_INVALID_ARGUMENT`。
+1 到 4294967295 之间。`filter` 为保留参数，必须传 `NULL`：分析目前不应用过滤条件，传入非
+`NULL` 的 filter 返回 `VSAG_UNSUPPORTED_INDEX_OPERATION`。`query` 为 `NULL` 或 `k` 不在
+[1, 4294967295] 范围内时返回 `VSAG_INVALID_ARGUMENT`。
 
 `vsag_inspect_index_file(file_path, &json)` 读取序列化索引文件的 footer，返回 JSON 描述——
 `index_name`、`build_params`、`dim`、`data_type`、`metric_type`、`extra_info_size`、
@@ -148,9 +142,10 @@ ground truth 时的召回率、耗时，以及 `_analysis` 元数据块。`param
 内部的 `index_param` 形式，因此不能作为 `vsag_index_create` 或 `vsag_index_load_file` 的构建参数；
 重新打开这类文件时传 `NULL` 构建参数即可。
 
-`vsag_index_load_file(file_path, build_parameter, &index)` 加载文件中存储的索引，返回的句柄与
-`vsag_index_create` 创建的句柄用法完全相同。`build_parameter` 可为 `NULL`：此时索引按文件
-footer 中记录的参数重建。传入 `build_parameter` 时优先生效。对于带 footer 的文件，索引类型来自
+`vsag_index_load_file(file_path, build_parameter, &index)` 加载文件中存储的 HGraph 索引，返回的
+句柄与 `vsag_index_create` 创建的句柄用法完全相同。索引类型不是 HGraph 的文件返回
+`VSAG_UNSUPPORTED_INDEX_OPERATION`，错误信息中会指明文件中记录的索引类型。`build_parameter`
+可为 `NULL`：此时索引按文件 footer 中记录的参数重建。传入 `build_parameter` 时优先生效。对于带 footer 的文件，索引类型来自
 footer，因此传入与 `vsag_index_create` 相同的参数即可；对于没有 footer 的文件，参数必须自行
 指明索引类型（例如带 `"type"` 字段）。对于未记录足够元数据、无法自行重建的文件（例如 footer
 尚未保存构建参数时写出的旧文件），必须传入构建参数。与 `vsag_index_create` 一样，加载出的索引使用进程默认的分配器和线程池。出错时
