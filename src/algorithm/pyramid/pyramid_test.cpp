@@ -3638,9 +3638,14 @@ TEST_CASE("Pyramid stores fused codes once across named roots and exports an emp
             loaded->Deserialize(input);
         }
         REQUIRE(loaded->GetNumElements() == n);
+        // Pyramid accounts for its components without serializing into the base size cache.
+        REQUIRE(loaded->GetMemoryUsage() > 0);
+        REQUIRE(loaded->InnerIndexInterface::GetMemoryUsage() == 0);
     }
     auto empty = index->ExportModel(common);
     REQUIRE(empty->GetNumElements() == 0);
+    REQUIRE(empty->GetMemoryUsage() > 0);
+    REQUIRE(empty->InnerIndexInterface::GetMemoryUsage() == 0);
     std::stringstream model;
     vsag::IOStreamWriter writer(model);
     empty->Serialize(writer);
