@@ -521,6 +521,29 @@ class GitRanges(unittest.TestCase):
         selected = {k for k, v in policy.select('pull_request', event, paths).items() if v}
         self.assertEqual(selected, {'docs', 'issue'})
 
+    def test_pr_older_synthetic_merge_parent_keeps_event_base(self):
+        older_merge_parent = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '-qb', 'pr', older_merge_parent)
+        self.commit('docs/guide.md')
+        self.git('checkout', '--detach', older_merge_parent)
+        main_tip = self.commit('include/vsag/vsag_c_api.h')
+        self.git('checkout', 'pr')
+        self.git('merge', '--no-ff', '-qm', 'Merge main into pr', main_tip)
+        head = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '--detach', older_merge_parent)
+        self.git('merge', '--no-ff', '-qm', 'Merge PR into stale base', head)
+        event = {
+            'action': 'synchronize',
+            'pull_request': {
+                'base': {'ref': 'main', 'sha': main_tip},
+                'head': {'sha': head},
+            },
+        }
+        paths = policy.changed_paths('pull_request', event)
+        self.assertEqual(paths, ['docs/guide.md'])
+        selected = {k for k, v in policy.select('pull_request', event, paths).items() if v}
+        self.assertEqual(selected, {'docs', 'issue'})
+
     def test_pr_stale_event_base_advances_to_origin_base_ref(self):
         stale_base = self.git('rev-parse', 'HEAD')
         rebased_base = self.commit('include/vsag/vsag_c_api.h')
