@@ -135,10 +135,11 @@ ground truth 时的召回率、耗时，以及 `_analysis` 元数据块。`param
 `NULL` 的 filter 返回 `VSAG_UNSUPPORTED_INDEX_OPERATION`。
 
 传入 `k = 0` 且 `query` 为 `NULL` 时改走静态分析：索引报告它在没有查询时能计算的统计信息，
-包括根据 `analyze.base_path` 指定文件推导出的 SINDI 底库相关指标（与 `analyze_index` 工具对
-已构建索引输出的值相同）。无法在没有查询时做分析的索引返回 `VSAG_INVALID_ARGUMENT`；
-`k = 0` 但带了查询、`k > 0` 但 `query` 为 `NULL`、以及 `k` 为负数，同样返回
-`VSAG_INVALID_ARGUMENT`。
+包括根据 `analyze.base_path` 指定文件推导出的 SINDI 底库相关指标（与 C++ `analyze_index` 工具对
+已构建索引输出的值相同；pip CLI `pyvsag-analyze-index` 仅支持 HGraph 索引，在移除之前其它索引
+类型仍可使用已废弃的 `analyze_index` 工具）。无法在没有查询时做分析的索引返回
+`VSAG_INVALID_ARGUMENT`；`k = 0` 但带了查询、`k > 0` 但 `query` 为 `NULL`、以及 `k` 为负数，
+同样返回 `VSAG_INVALID_ARGUMENT`。
 
 `vsag_inspect_index_file(file_path, &json)` 读取序列化索引文件的 footer，返回 JSON 描述——
 `index_name`、`build_params`、`dim`、`data_type`、`metric_type`、`extra_info_size`、

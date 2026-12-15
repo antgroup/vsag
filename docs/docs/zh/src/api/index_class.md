@@ -313,7 +313,8 @@ HGraph 通过 `Dataset::SourceID` 匹配缓存条目。应在 `Build()` 前导�
 | `CheckIdExist` | `bool CheckIdExist(int64_t id) const` | 不支持时**抛出**。`id` 是否存在。 |
 
 见 `examples/cpp/308_feature_estimate_memory.cpp`、`319_feature_get_memory_usage.cpp`，以及
-[索引分析工具](../resources/analyze_index.md)。
+[索引分析](../resources/analyze_index.md)页面。pip CLI `pyvsag-analyze-index` 仅支持 HGraph 索引；C++ 的
+`analyze_index` 可执行文件已废弃，在移除之前其它索引类型仍可使用。
 
 ## 参见
 

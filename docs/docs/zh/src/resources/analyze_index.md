@@ -1,10 +1,15 @@
-# 索引分析（`AnalyzeIndexBySearch` 与 `analyze_index`）
+# 索引分析（`AnalyzeIndexBySearch` 与 `pyvsag-analyze-index`）
 
 VSAG 提供了对**已构建或已加载索引**进行内省诊断的能力，可以在不重建索引的情况下排查召回率回归、
-量化质量、图结构健康度以及查询性能问题。该能力通过两种方式对外暴露：
+量化质量、图结构健康度以及查询性能问题。该能力通过以下方式对外暴露：
 
+- pip 安装的命令行工具 `pyvsag-analyze-index`（**推荐**，仅支持 HGraph 索引，见下文「命令行（pip）」）；
+- Python 接口 `Index.get_stats()` / `Index.analyze()` 以及报告构建器 `pyvsag.analyze`
+  （见下文「诊断报告」）；
 - C++ 接口 `Index::AnalyzeIndexBySearch`（声明在 `include/vsag/index.h`）；
-- 命令行诊断工具 `analyze_index`，位于 `tools/analyze_index/`。
+- `tools/analyze_index/` 下的 C++ 命令行工具 `analyze_index`，**已废弃**：对 HGraph 索引请改用
+  `pyvsag-analyze-index`，该工具将在后续版本中移除；在移除之前，其它索引类型仍可使用它。保留
+  该节只是为了说明旧参数以及它们与 pip CLI 的对应关系。
 
 ## 命令行（pip）
 
@@ -326,10 +331,49 @@ extra info 而非 label），并排除已删除的向量。无论真值集是自
 静态结构和健康度信息（包括度分布、入口点分析与 Pyramid 子索引质量）请查看
 `GetStats()` 的 JSON 输出。
 
-## `analyze_index` 工具
+## `analyze_index` 工具（已废弃）
+
+> **已废弃：** C++ 可执行文件 `analyze_index` 已废弃，将在后续版本中移除。请改用 pip 安装的
+> `pyvsag-analyze-index` 命令（`pip install pyvsag && pyvsag-analyze-index --help`）。
+> `pyvsag-analyze-index` 仅支持 HGraph 索引；在移除之前，其它索引类型仍可使用（已废弃的）C++
+> `analyze_index` 工具。对 HGraph 索引，它读取同样的索引文件、套用同样的分析器，并能额外生成
+> 诊断报告。本节后续内容仅用于说明旧参数及其迁移方式。
 
 `analyze_index` 是上述分析接口的命令行封装。它从磁盘加载一个已序列化的 VSAG 索引，
 打印元数据与 `GetStats()` 结果，并可选地针对查询文件运行 `AnalyzeIndexBySearch`。
+
+### 迁移到 `pyvsag-analyze-index`
+
+pip CLI 仅支持 HGraph 索引；在移除之前，其它索引类型仍可使用（已废弃的）C++ 工具。对 HGraph
+索引，pip CLI 接受与 C++ 工具相同的选项名，因此绝大多数命令只需替换可执行文件：
+
+```bash
+# 旧写法
+./build-release/tools/analyze_index/analyze_index \
+    --index_path my_index.hgraph --query_path q.bin --topk 50
+
+# 新写法
+pyvsag-analyze-index -i my_index.hgraph --query_path q.bin --topk 50 --format json
+```
+
+| `analyze_index` | `pyvsag-analyze-index` | 说明 |
+| --- | --- | --- |
+| `--index_path` / `-i` | `--index_path` / `-i` | 含义相同；pip CLI 还接受所有下划线选项的中划线写法。 |
+| `--build_parameter` / `-bp` | `--build_parameter` / `-bp` | 含义相同；仅当文件 footer 未记录足够元信息时才需要提供。 |
+| `--query_path` / `-qp` | `--query_path` / `-qp` | 含义相同；不提供时只做静态分析。 |
+| `--query_data_type` | `--query_data_type` | pip CLI 支持 `auto`、`dense`、`npy`、`fvecs`、`bvecs`、`ivecs`，并默认自动识别布局（`auto`）。C++ 的 `sparse` 取值没有对应项：pip CLI 只读取稠密查询数据集。 |
+| `--base_path` | `--base_path` | 查询分析的底库数据集（用于生成真值）；需要 `--query_path`，否则会被忽略并在 stderr 给出警告。 |
+| `--groundtruth_path` | `--groundtruth_path` | 含义相同；pip CLI 会随 `--max_queries` 一起截断。 |
+| `--save_groundtruth_path` | `--save_groundtruth_path` | 含义相同。 |
+| `--search_parameter` / `-sp` | `--search_parameter` / `-sp` | 含义相同。 |
+| `--topk` / `-k` | `--topk` / `-k` | 两者默认值均为 `100`。 |
+| — | `--max_queries` | pip CLI 新增：仅分析前 N 个查询。 |
+| — | `--format`、`--output`、`--quiet` | pip CLI 新增：报告格式（默认 `json`，另有 `text`、`markdown`、`html`）、报告写入文件、关闭原生日志。 |
+
+C++ 工具会向标准输出打印日志行，其中包含索引元数据、`GetStats()` JSON，以及在提供 `--query_path` 时的
+`Search Analyze: { ... }` JSON。`pyvsag-analyze-index` 改为输出一份结构化报告：使用 `--format json`
+（默认值），即可从其 `stats` 与 `analysis` 字段读取 `GetStats()` 与 `AnalyzeIndexBySearch`
+产生的原始 JSON。
 
 ### 构建
 

@@ -617,8 +617,10 @@ is enabled, quantization metrics. Its query dataset must carry the same default 
 paths required by `KnnSearch`. For a batched dataset, the outer path collection has one row per
 query: the legacy overload supplies one path string per row (and uses `|` for a union), while the
 structured overload supplies one or many atomic paths per row and permits literal `|`
-characters. The `analyze_index` tool cannot currently load hierarchy paths from its dense query
-file, so use the C++ API for path-scoped dynamic analysis.
+characters. The C++ `analyze_index` tool (deprecated; the pip CLI `pyvsag-analyze-index` supports HGraph
+indexes only, so this tool remains available for other index types until its removal) cannot
+currently load hierarchy paths from its dense query file, so use the C++ API for path-scoped dynamic
+analysis.
 
 ## Mark remove
 

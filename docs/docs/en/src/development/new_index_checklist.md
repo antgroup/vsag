@@ -105,8 +105,10 @@ matching `IndexFeature` values in `InitFeatures()` and add focused tests.
   - Implement `GetStats()` for static structure data that helps operators understand an index.
   - Implement `AnalyzeIndexBySearch(const SearchRequest&)` only for query-driven analysis.
   - Include result statistics with `Dataset::Statistics()` when search-time metrics are useful.
-  - Keep tool output compatible with `tools/analyze_index` and
-    `docs/docs/en/src/resources/analyze_index.md`.
+  - Keep the `GetStats()` / `AnalyzeIndexBySearch()` JSON compatible with
+    `docs/docs/en/src/resources/analyze_index.md`. The pip-installed `pyvsag-analyze-index`
+    supports HGraph indexes only, so support for a new index type has to be added there (and in
+    `pyvsag.analyze`) before that tool can be relied upon.
 
 - [ ] Range search.
   - Override the pure-virtual primary `RangeSearch(..., const FilterPtr&, ...)` required by

@@ -68,7 +68,9 @@ and the published `https://vsag.io/docs/...` page rather than duplicating the fu
 - [`tools/eval/README.md`](../../tools/eval/README.md) /
   [`tools/eval/README_zh.md`](../../tools/eval/README_zh.md)
 - [`tools/analyze_index/README.md`](../../tools/analyze_index/README.md) /
-  [`tools/analyze_index/README_zh.md`](../../tools/analyze_index/README_zh.md)
+  [`tools/analyze_index/README_zh.md`](../../tools/analyze_index/README_zh.md) — deprecation
+  pointers (`analyze_index` is superseded by the HGraph-only `pyvsag-analyze-index` pip CLI and
+  remains available, deprecated, for other index types)
 - [`tools/check_compatibility/README.md`](../../tools/check_compatibility/README.md) /
   [`tools/check_compatibility/README_zh.md`](../../tools/check_compatibility/README_zh.md)
 - [`tools/issue-helper/README.md`](../../tools/issue-helper/README.md)

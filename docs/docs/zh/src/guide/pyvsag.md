@@ -238,9 +238,9 @@ Markdown 或 HTML 输出报告。详见[索引分析](../resources/analyze_index
 
 `get_stats()` 报告索引在不执行搜索时已知的信息。部分指标需要原始向量，而索引只保留有损形式：
 `base` 用于提供这些向量，既可以是 `analyze.base_path` 布局的文件路径，也可以是调用期间写入
-临时文件的内存数组（稀疏索引为 CSR 三元组）。只有 SINDI 会使用它——此时会像 `analyze_index`
-工具一样报告 `recall_base` 等底库相关指标；对其它索引传入 `base` 会抛出 `ValueError`。
-`parameters` 是这些指标使用的搜索参数。
+临时文件的内存数组（稀疏索引为 CSR 三元组）。只有 SINDI 会使用它——此时会像（已废弃的）
+`analyze_index` 工具一样报告 `recall_base` 等底库相关指标；对其它索引传入 `base` 会抛出
+`ValueError`。`parameters` 是这些指标使用的搜索参数。
 
 ```python
 stats = index.get_stats(base=(index_pointers, indices, values))
