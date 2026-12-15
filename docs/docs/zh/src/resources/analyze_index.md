@@ -38,6 +38,11 @@ pyvsag-analyze-index -i index.bin --query_path queries.bin \
     --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
 pyvsag-analyze-index -i index.bin --query_path queries.bin \
     --topk 10 --save_groundtruth_path gt.bin > /dev/null
+
+# 解释参照近邻为什么没被召回（仅 HGraph）。
+pyvsag-analyze-index -i index.bin -qp query.bin \
+    --groundtruth_path gt.bin --missed_recall --missed_recall_max_details 10 \
+    --format markdown
 ```
 
 ### 选项
@@ -56,6 +61,9 @@ pyvsag-analyze-index -i index.bin --query_path queries.bin \
 | `--search_parameter` | `--search-parameter`、`-sp` | 搜索参数 JSON，例如 `{"hgraph": {"ef_search": 128}}`。必须与 `--query_path` 一起使用；省略时使用绑定层针对该索引类型的默认值。其中的 `analyze` 对象不能设置 `base_path`、`groundtruth_path` 或 `save_groundtruth_path`，请改用对应的专用选项，这些选项会校验相应文件。 |
 | `--topk` | `--top-k`、`-k` | 每个查询保留的近邻数（默认 `100`，与 C++ 工具一致）。 |
 | `--max_queries` | `--max-queries` | 只分析前 N 个查询。 |
+| `--missed_recall` | `--missed-recall` | 对未被召回的参照近邻做归因，并在报告中增加**未召回**（Missed recall）一节。需要与 `--query_path` 一起使用，详见下文「未召回归因」。 |
+| `--missed_recall_max_queries` | `--missed-recall-max-queries` | 在被分析的查询中最多归因 N 个（正整数，默认 `100`）。需要 `--missed_recall`。 |
+| `--missed_recall_max_details` | `--missed-recall-max-details` | 报告中最多保留 M 条未召回明细（非负整数，默认 `20`）。需要 `--missed_recall`。 |
 | `--format` | | `text`、`json`、`markdown` 或 `html`（默认 `json`）。 |
 | `--output` | `-o` | 将渲染后的报告写入文件而不是标准输出。不能与 `--save_groundtruth_path` 或任何输入文件指向同一文件（包括通过符号链接或硬链接）；`--save_groundtruth_path` 同样如此。写出报告前会对已打开的文件再次检查，因此分析期间被替换的链接、或大小写不敏感文件系统上同一文件的两个名字，会以状态码 `1` 退出，而不会覆盖输入文件或已保存的标准答案。分析期间被重命名到输出文件名上的输入文件同样会被识别（检查时同时比对参数校验时记录的输入文件和当前的输入文件）；保存的标准答案也不会覆盖被重命名到其文件名上的输入文件。 |
 | `--quiet` | `-q` | 关闭 VSAG 原生日志。 |
@@ -63,6 +71,9 @@ pyvsag-analyze-index -i index.bin --query_path queries.bin \
 `--groundtruth_path`、`--save_groundtruth_path`、`--search_parameter` 与 `--max_queries`
 必须与 `--query_path` 一起使用。`--base_path` 同样需要 `--query_path`：不提供查询时该选项
 被忽略，并在标准错误上给出警告，因为它只服务于查询分析。
+`--missed_recall` 需要与 `--query_path` 一起使用，两个 `--missed_recall_max_*` 选项则需要与
+`--missed_recall` 一起使用。注意 `--max_queries` 限制的是总共分析多少个查询，而
+`--missed_recall_max_queries` 限制的是这些被分析的查询中有多少个会做归因。
 
 稠密查询数据集统一按 float32 解码，再转换成索引的原生表示，因此 `-qp` 同样适用于 `float16`
 与 `bfloat16` 索引。
@@ -464,6 +475,77 @@ MCI、hybrid 与暴力检索路径。
 中写入原因 `"missed-recall attribution is only implemented for HGraph"`，其余指标仍照常计算，不受
 影响。
 
+#### 从 Python 使用（`Index.analyze`）
+
+`pyvsag` 把同一选项暴露为 `Index.analyze` 的 `missed_recall` 关键字参数，因此不必再把归因写在
+搜索参数的 JSON 里：
+
+```python
+report = index.analyze(
+    queries, 10, {"hgraph": {"ef_search": 100}},
+    groundtruth=ground_truth,
+    missed_recall=True,
+)
+print(report["missed_recall"]["summary"])
+```
+
+- `missed_recall=True` 以默认值开启归因（`max_queries=100`、`max_details=20`）；默认的 `None`
+  （或 `False`）表示关闭。
+- 传入字典可限制规模，例如 `missed_recall={"max_queries": 50, "max_details": 10}`。只接受
+  `enable`、`max_queries` 与 `max_details` 三个键：出现未知键抛出 `ValueError`，取值类型错误抛出
+  `TypeError`，计数越界（`max_queries < 1`、`max_details < 0`）抛出 `ValueError`。
+- 同时传入 `missed_recall` 与已经包含 `analyze.missed_recall` 的 `parameters` 会抛出
+  `ValueError`。
+- 结果字典在根节点增加上文所述的 `missed_recall` 键。
+
+完整的 Python 诊断能力见 [pyvsag](../guide/pyvsag.md#诊断)。
+
+#### 从命令行使用
+
+`pyvsag-analyze-index` 把同一选项拆成若干命令行参数：
+
+```bash
+pyvsag-analyze-index -i index.bin -qp query.bin \
+    --groundtruth_path gt.bin \
+    --missed_recall --missed_recall_max_details 10 --format markdown
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `--missed_recall` | 执行归因，并在报告中增加**未召回**一节。需要 `--query_path`。 |
+| `--missed_recall_max_queries N` | 在被分析的查询中最多归因 `N` 个（正整数，默认 `100`）。需要 `--missed_recall`。 |
+| `--missed_recall_max_details M` | 报告中最多保留 `M` 条未召回明细（非负整数，默认 `20`）。需要 `--missed_recall`。 |
+
+中划线写法（`--missed-recall`、`--missed-recall-max-queries`、`--missed-recall-max-details`）
+等价。`--max_queries` 仍然限制总共分析多少个查询，而 `--missed_recall_max_queries` 限制这些查询中
+有多少个会做归因——后者才是真正的开销旋钮，因为每个被归因的查询都会额外重放一次单查询检索。
+
+#### 在诊断报告中
+
+只要执行了归因，每种渲染格式（`text`、`json`、`markdown`、`html`）都会包含**未召回**
+（Missed recall）一节：
+
+- 参照集信息——`exact` 或 `approximate`，参照集为近似结果时给出警告；
+- 总量 `queries_analyzed`、`expected_total`、`missed_total`，以及 `excluded` 中的
+  `removed` / `filtered_out` 计数；
+- 按占 `missed_total` 比例排序的五种未召回原因；
+- 量化评估结果——是否评估、能解释多少条未召回，未评估时给出原因；
+- 最多 `max_details` 条未召回明细表。
+
+JSON 报告在 `missed_recall` 键下给出同样的数据。若使用 `build_report` 手工组装报告，请通过它的
+`missed_recall` 参数传入该数据块；命令行工具会自动填入。
+
+健康检查会在某一种原因占主导时追加一条 `missed-recall-<cause>` finding：该原因占 `missed_total`
+的比例需达到 `missed_recall_dominant_share`，且观测到的未召回总数不少于
+`missed_recall_min_misses`。每条规则的条件与建议见下文「诊断报告」中的规则表。参照集为近似结果
+时严重度下调一档，并在详情中补充说明。
+
+建议与各原因的含义一致：`quantization.evaluated` 只有在 HGraph 已保留无损精确副本并开启重排时才
+为 `true`，因此 `evicted_from_candidates` 的建议不会要求开启 reorder——只有在分析器标记了量化贡献
+时，才会补充「改用更精细的检索编码」。`topk_cut` 恰好相反：只有在没有重排阶段时才会被归因，所以
+其建议是加一个精确重排阶段或改用更精细的检索编码；但当 `quantization.reason` 为
+`the search codes are lossless` 时，这些未召回是截断线附近的真实近似平局，建议改为提高 `topk`。
+
 ## `analyze_index` 工具（已废弃）
 
 > **已废弃：** C++ 可执行文件 `analyze_index` 已废弃，将在后续版本中移除。请改用 pip 安装的
@@ -622,7 +704,8 @@ print(render_report(report, "text"))          # text | markdown | html | json
   没有任何 `_analysis.index_type` 时作为索引类型的最后兜底来源。
 - `missed_recall` 是描述漏召邻居的可选数据块。报告的参考类型优先取其 `reference.type`，其次取
   分析器记录的 `_analysis.reference`（`exact`、`approximate` 或 `none`），并决定
-  `approximate-reference` 规则是否触发。
+  `approximate-reference` 规则是否触发；该数据块会被渲染为每种格式中的**未召回**
+  （Missed recall）一节，详见上文「未召回归因」。
 - `stats`、`analysis`、`missed_recall` 与 `index` 也可以是 JSON 文本；不是 JSON 对象的文本会抛出
   `ValueError`。
 - `render_report(report, fmt)` 支持四种格式名：
@@ -659,6 +742,11 @@ print(render_report(report, "text"))          # text | markdown | html | json
 | `duplicate-ratio` | `hgraph` | 重复向量过多 | `duplicate_ratio` | `duplicate_ratio_info` = 0.10 | info | 若重复并非有意为之，请对 base 数据去重。 |
 | `skipped-analysis:<key>` | 全部 | `_analysis.skipped` 中每一项对应一条结论 | `_analysis.skipped` | — | info | 补全 `<key>` 所需的输入后重新运行分析。 |
 | `approximate-reference` | 全部 | 召回率是对近似参考结果而非精确真值测得的 | `missed_recall.reference.type`，否则取 `_analysis.reference` | — | info | 提供基于暴力检索的真值集。 |
+| `missed-recall-never-reached` | `hgraph` | 绝大多数未召回的参照近邻在图检索中从未被访问到 | `missed_recall.summary.never_reached`、`missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30，`missed_recall_min_misses` = 10 | warning | 提高 `ef_search`；检查图连通性与入口点，或用更大的 `max_degree` 重建索引。 |
+| `missed-recall-evicted-from-candidates` | `hgraph` | 绝大多数未召回近邻被访问过，但未被 `ef_search` 规模的候选池保留 | `missed_recall.summary.evicted_from_candidates`、`missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30，`missed_recall_min_misses` = 10 | warning | 提高 `ef_search`；量化确有贡献时改用更精细的检索编码（`sq8`，或以 `fp32` 作为 `base_quantization_type`）——不要建议开启 reorder，该模式本就已开启重排。 |
+| `missed-recall-lost-in-reorder` | `hgraph` | 绝大多数未召回近邻进入了重排阶段，但被排出了 top-k | `missed_recall.summary.lost_in_reorder`、`missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30，`missed_recall_min_misses` = 10 | warning | 扩大重排候选池（提高重排候选数或 `ef_search`），或使用更精确的重排编码（以 `fp32` 作为 `precise_quantization_type`）。 |
+| `missed-recall-topk-cut` | `hgraph` | 绝大多数未召回近邻进入了候选池，但按检索距离只排在 top-k 之外，且没有重排阶段重新排序 | `missed_recall.summary.topk_cut`、`missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30，`missed_recall_min_misses` = 10 | warning | 开启精确重排（`use_reorder` 配更精细的 `precise_quantization_type`）或改用更精细的检索编码；当 `quantization.reason` 为 `the search codes are lossless` 时，这些未召回是真实的近似平局，建议提高 `topk`。 |
+| `missed-recall-unknown` | `hgraph` | 绝大多数未召回近邻没有记录到可解释的证据 | `missed_recall.summary.unknown`、`missed_recall.missed_total` | `missed_recall_dominant_share` = 0.30，`missed_recall_min_misses` = 10 | info | 查看对应的 `missed_recall.samples`；部分检索路径无法完整归因。 |
 
 说明：
 
@@ -670,6 +758,16 @@ print(render_report(report, "text"))          # text | markdown | html | json
   与 HTML 渲染器都会把它们列在标题为 **Not evaluated** 的区块中（渲染器输出的标题统一为英文），
   同时每条都会产生一条 `skipped-analysis:<key>` 的 `info` 结论。报告不会臆测分析器已明确跳过的
   指标。
+- `missed-recall-*` 规则读取的是 `missed_recall` 数据块而不是统计字段。某种原因占 `missed_total`
+  的比例达到 `missed_recall_dominant_share`，且观测到的未召回总数不少于
+  `missed_recall_min_misses` 时，才会为该原因产生一条结论，因此样本过小时保持静默。参照集为
+  `approximate` 时严重度下调一档（`warning` → `info`），并在详情中说明这些比例是相对近似参考
+  结果计算的。
+- `missed-recall-evicted-from-candidates` 只有在 `missed_recall.quantization.evaluated` 为
+  `true` 且 `contributor_count` 大于 0 时才补充「改用更精细的检索编码」；它不会建议开启 reorder，
+  因为该已评估模式本就已开启重排。`missed-recall-topk-cut` 没有量化贡献分支（两者不可能同时
+  出现）：其建议是加一个精确重排阶段；当 `quantization.reason` 为
+  `the search codes are lossless` 时，则建议提高 `topk`，因为这些未召回是截断线附近的真实近似平局。
 
 ### 阈值
 
@@ -687,6 +785,8 @@ print(render_report(report, "text"))          # text | markdown | html | json
 | `average_degree_warning` | 4.0 | `low-average-degree` |
 | `isolated_degree_ratio_warning` | 0.05 | `isolated-nodes` |
 | `min_max_component_ratio` | 0.99 | `hgraph-components` |
+| `missed_recall_dominant_share` | 0.30 | `missed-recall-*` |
+| `missed_recall_min_misses` | 10 | `missed-recall-*` |
 
 ```python
 from pyvsag.analyze import Thresholds, build_report, render_report

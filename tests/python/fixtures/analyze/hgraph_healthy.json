@@ -12,8 +12,20 @@
     "deleted_count": 0,
     "connect_components": 1,
     "maximal_component_size": 1000,
-    "in_degree_distribution": [0, 5, 120, 700, 175],
-    "out_degree_distribution": [0, 4, 110, 700, 186],
+    "in_degree_distribution": [
+      0,
+      5,
+      120,
+      700,
+      175
+    ],
+    "out_degree_distribution": [
+      0,
+      4,
+      110,
+      700,
+      186
+    ],
     "average_degree": 21.5,
     "duplicate_ratio": 0.0,
     "proximity_recall_neighbor": 0.97,
@@ -47,14 +59,47 @@
     "result_count": 10,
     "avg_distance_query": 1.241,
     "quantization_bias_ratio_query": 0.02,
-    "quantization_inversion_count_rate_query": 0.01
-  },
-  "missed_recall": {
-    "summary": {},
-    "samples": [],
-    "reference": {
-      "type": "exact",
-      "source": "groundtruth"
+    "quantization_inversion_count_rate_query": 0.01,
+    "missed_recall": {
+      "reference": {
+        "type": "exact",
+        "source": "groundtruth"
+      },
+      "queries_analyzed": 100,
+      "expected_total": 1000,
+      "missed_total": 0,
+      "excluded": {
+        "removed": 0,
+        "filtered_out": 0
+      },
+      "summary": {
+        "never_reached": {
+          "count": 0,
+          "ratio": 0.0
+        },
+        "evicted_from_candidates": {
+          "count": 0,
+          "ratio": 0.0
+        },
+        "lost_in_reorder": {
+          "count": 0,
+          "ratio": 0.0
+        },
+        "topk_cut": {
+          "count": 0,
+          "ratio": 0.0
+        },
+        "unknown": {
+          "count": 0,
+          "ratio": 0.0
+        }
+      },
+      "quantization": {
+        "evaluated": false,
+        "contributor_count": 0,
+        "reason": "the index does not keep lossless precise vectors"
+      },
+      "samples": []
     }
   }
 }

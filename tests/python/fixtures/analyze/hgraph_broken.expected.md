@@ -18,7 +18,7 @@
 | vsag version | 0.15.0 |
 | sample count | 100 |
 | topk | 10 |
-| findings | 1 critical, 5 warning, 1 info |
+| findings | 1 critical, 6 warning, 1 info |
 
 ## Findings
 
@@ -29,6 +29,7 @@
 | **WARNING** | `hgraph-components` | Proximity graph is fragmented - the proximity graph is fragmented (connect_components=3); a healthy graph is a single connected component covering at least 99% of the index. | Rebuild the index, or raise the graph degree (max_degree) so that the graph stays connected. |
 | **WARNING** | `low-average-degree` | Average node degree is low - average_degree=1.5 is below 4.00; a sparse graph limits recall and hurts connectivity. | Raise max_degree (or base_degree in the build parameters) and rebuild the index. |
 | **WARNING** | `low-recall-query` | Recall on the query sample is low - recall_query=0.55 is below the 0.90 threshold. | Raise ef_search, or increase the number of analyzed queries to confirm the result. |
+| **WARNING** | `missed-recall-never-reached` | Missed neighbors were never visited - 72 of the 120 missed neighbors (60.0%) are attributed to never_reached: the graph search never visited them, so ef_search and graph connectivity decide. | Raise ef_search; if the misses persist, check graph connectivity (connect_components, maximal_component_size, proximity_recall_neighbor) and the entry point, or rebuild the index with a higher max_degree. |
 | **WARNING** | `quantization-bias` | Quantization bias is high - quantization_bias_ratio=0.3, quantization_bias_ratio_query=0.31; the threshold is 0.10. | Enable reorder (reorder=true) or switch to a finer quantizer such as sq8/fp32 to reduce the quantization bias. |
 | **INFO** | `duplicate-ratio` | Many duplicate vectors in the index - duplicate_ratio=0.2 is above the 0.10 informational threshold. | Deduplicate the base data if the duplicates are not intentional; they waste memory and build time. |
 
@@ -59,9 +60,30 @@
 
 ## Missed recall
 
-| Item | Value |
+| Field | Value |
 | --- | --- |
 | reference type | exact (groundtruth) |
-| samples | 1 queries |
-| cause graph | 12 |
-| cause quantization | 5 |
+| queries analyzed | 100 |
+| expected total | 1000 |
+| missed total | 120 |
+| excluded (removed) | 40 |
+| excluded (filtered out) | 0 |
+| quantization | not evaluated: the index does not keep lossless precise vectors |
+
+### Causes
+
+| Cause | Count | Share |
+| --- | --- | --- |
+| never_reached | 72 | 60.0% |
+| evicted_from_candidates | 24 | 20.0% |
+| lost_in_reorder | 12 | 10.0% |
+| topk_cut | 8 | 6.7% |
+| unknown | 4 | 3.3% |
+
+### Samples
+
+| Query index | Label | Cause | True distance | Quantized distance | Visited at hop |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 42 | never_reached | 1.25 | 1.27 | -1 |
+| 3 | 51 | evicted_from_candidates | 1.31 | 1.33 | 2 |
+| 8 | 907 | lost_in_reorder | 1.44 | 1.52 | 4 |

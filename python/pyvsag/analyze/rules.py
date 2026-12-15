@@ -28,7 +28,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from typing import Callable, FrozenSet, List, Optional, Tuple
 
-from .report import Finding, Report
+from .report import Finding, Report, missed_cause_rows
 
 #: Version of the rule registry (:data:`RULES`) and of the threshold set.
 #: Bump it whenever a rule is added, removed, re-scoped to other index types or
@@ -69,6 +69,11 @@ class Thresholds:
     or below which a warning / critical finding is raised.  The quantization
     thresholds are ratios (0-1).  ``min_max_component_ratio`` is the minimum
     share of nodes the largest connected component must hold.
+
+    ``missed_recall_dominant_share`` is the share of ``missed_total`` a single
+    missed-recall cause must reach before its rule fires, and
+    ``missed_recall_min_misses`` is the minimum number of misses (over the
+    analyzed queries) below which the shares are considered too noisy to act on.
     """
 
     low_recall_warning: float = 0.90
@@ -80,6 +85,8 @@ class Thresholds:
     average_degree_warning: float = 4.0
     isolated_degree_ratio_warning: float = 0.05
     min_max_component_ratio: float = 0.99
+    missed_recall_dominant_share: float = 0.30
+    missed_recall_min_misses: int = 10
 
 
 def threshold_names() -> Tuple[str, ...]:
@@ -681,6 +688,252 @@ def _check_approximate_reference(report: Report, thresholds: Thresholds) -> List
     ]
 
 
+# ---------------------------------------------------------------------------
+# Missed-recall attribution
+# ---------------------------------------------------------------------------
+#
+# The native HGraph analyzer classifies every reference neighbor the search did
+# not return into one of five causes (``summary`` of the ``missed_recall`` block):
+# ``never_reached`` (not visited), ``evicted_from_candidates`` (visited but not
+# kept by the ef_search-sized candidate pool), ``lost_in_reorder`` (kept, but the
+# precise reorder stage ranked it out of the top-k), ``topk_cut`` (kept, no
+# reorder stage, ranked just outside the top-k by the search distance) and
+# ``unknown``.
+#
+# ``quantization.evaluated`` is only true when the index keeps a lossless precise
+# copy *and* reorders, so "enable reorder" is never the right advice for a cause
+# observed in that mode; the quantization branch only points at finer search
+# codes.  ``topk_cut`` is the mirror case: it is attributed only when no reorder
+# stage ran, so its advice is to add one, unless the search codes themselves are
+# lossless (genuine near-ties at the cut).
+#
+# The spec tuple is ``(cause, code, severity, title, meaning)``; the
+# recommendation is selected per cause from
+# :data:`_MISSED_RECALL_RECOMMENDATIONS`.
+
+#: ``missed_recall.quantization.reason`` emitted by ``hgraph_analyzer.cpp`` when
+#: the search codes carry no quantization error.
+_LOSSLESS_SEARCH_CODES_REASON = "the search codes are lossless"
+
+_MISSED_RECALL_CAUSE_SPECS = (
+    (
+        "never_reached",
+        "missed-recall-never-reached",
+        "warning",
+        "Missed neighbors were never visited",
+        "the graph search never visited them, so ef_search and graph connectivity decide",
+    ),
+    (
+        "evicted_from_candidates",
+        "missed-recall-evicted-from-candidates",
+        "warning",
+        "Missed neighbors were pushed out of the candidate pool",
+        "they were visited, but the ef_search-sized candidate pool did not keep them",
+    ),
+    (
+        "lost_in_reorder",
+        "missed-recall-lost-in-reorder",
+        "warning",
+        "Missed neighbors were ranked out during reordering",
+        "they reached the candidate pool with reorder enabled, but the precise reorder stage "
+        "ranked them out of the top-k",
+    ),
+    (
+        "topk_cut",
+        "missed-recall-topk-cut",
+        "warning",
+        "Missed neighbors ranked just below the top-k cut",
+        "they reached the candidate pool but ranked just outside the top-k by the search "
+        "distance, and no reorder step re-ranked them",
+    ),
+    (
+        "unknown",
+        "missed-recall-unknown",
+        "info",
+        "Missed neighbors have no recorded explanation",
+        "the reasoning trace records no evidence for them, or the search route does not record "
+        "every way a candidate can leave the pool",
+    ),
+)
+
+#: Recommendation variants per cause.  ``default`` always applies; the
+#: ``quantization`` variant is used for ``evicted_from_candidates`` once the
+#: analyzer flags quantization contributors, and the ``lossless`` variant for
+#: ``topk_cut`` when ``quantization.reason`` says the search codes are lossless.
+_MISSED_RECALL_RECOMMENDATIONS = {
+    "never_reached": {
+        "default": (
+            "Raise ef_search; if the misses persist, check graph connectivity "
+            "(connect_components, maximal_component_size, proximity_recall_neighbor) and the "
+            "entry point, or rebuild the index with a higher max_degree."
+        ),
+    },
+    "evicted_from_candidates": {
+        "default": (
+            "Raise ef_search so that the candidate pool is larger and keeps more of the "
+            "visited neighbors."
+        ),
+        "quantization": (
+            "Quantization error pushed these neighbors out of the candidate pool: use finer "
+            "search codes (for example sq8, or fp32 as base_quantization_type) or raise "
+            "ef_search so that the precise reorder stage sees them."
+        ),
+    },
+    "lost_in_reorder": {
+        "default": (
+            "Raise the reorder pool (a larger reorder candidate count or ef_search) or use more "
+            "precise reorder codes (for example fp32 as precise_quantization_type); the precise "
+            "reorder stage ranked these neighbors out of the result."
+        ),
+    },
+    "topk_cut": {
+        "default": (
+            "Enable precise reorder (use_reorder with a finer precise_quantization_type) or use "
+            "finer search codes such as sq8/fp32: no reorder stage re-ranked these neighbors, "
+            "so the search distance decided the cut."
+        ),
+        "lossless": (
+            "The search codes are lossless, so these are genuine near-ties at the top-k cut; "
+            "raise topk if they matter."
+        ),
+    },
+    "unknown": {
+        "default": (
+            "Inspect the matching entries in missed_recall.samples and re-run with a search "
+            "route whose reasoning is recorded; conjugate-graph, fused RaBitQ, parallel search, "
+            "duplicate-capable and distance-threshold searches are not fully attributable."
+        ),
+    },
+}
+
+_SEVERITY_LADDER = ("critical", "warning", "info")
+
+
+def _downgrade_severity(severity: str) -> str:
+    """Return the next lower severity (``critical`` -> ``warning`` -> ``info``)."""
+    position = _SEVERITY_LADDER.index(severity)
+    return _SEVERITY_LADDER[min(position + 1, len(_SEVERITY_LADDER) - 1)]
+
+
+def _quantization_contributors(quantization) -> int:
+    """Return the number of misses the analyzer flagged as quantization contributors."""
+    if not isinstance(quantization, dict) or quantization.get("evaluated") is not True:
+        return 0
+    return int(_number(quantization, "contributor_count") or 0.0)
+
+
+def _quantization_reason(quantization) -> str:
+    """Return ``quantization.reason`` (``""`` when the analyzer evaluated quantization)."""
+    if not isinstance(quantization, dict):
+        return ""
+    reason = quantization.get("reason")
+    return reason.strip() if isinstance(reason, str) else ""
+
+
+def _missed_recall_recommendation(cause: str, quantization) -> str:
+    """Return the recommendation for ``cause`` given the quantization block.
+
+    ``quantization.evaluated`` is only true when HGraph already keeps a lossless
+    precise copy and reorders, so the eviction advice never says "enable reorder";
+    it points at finer search codes instead.  ``topk_cut`` cannot co-occur with
+    reorder, so it stays silent about quantization contributors and instead
+    points at adding a precise reorder stage, unless the search codes are
+    lossless and the misses are genuine near-ties at the cut.
+    """
+    variants = _MISSED_RECALL_RECOMMENDATIONS.get(cause) or {}
+    if cause == "evicted_from_candidates" and _quantization_contributors(quantization) > 0:
+        return variants.get("quantization", variants["default"])
+    if cause == "topk_cut" and _quantization_reason(quantization) == _LOSSLESS_SEARCH_CODES_REASON:
+        return variants.get("lossless", variants["default"])
+    return variants["default"]
+
+
+def _missed_recall_cause_findings(report: Report, thresholds: Thresholds, spec) -> List[Finding]:
+    """Build the finding for one missed-recall cause, if its share is dominant."""
+    cause, code, severity, title, meaning = spec
+    block = report.missed_recall if isinstance(report.missed_recall, dict) else None
+    if block is None:
+        return []
+
+    missed_total = _number(block, "missed_total")
+    if missed_total is None or missed_total < thresholds.missed_recall_min_misses:
+        return []
+
+    counts = {name: (count, ratio) for name, count, ratio in missed_cause_rows(block)}
+    count, share = counts.get(cause, (0, 0.0))
+    if count <= 0 or share < thresholds.missed_recall_dominant_share:
+        return []
+
+    reference = block.get("reference") if isinstance(block.get("reference"), dict) else {}
+    reference_type = str(reference.get("type") or "unknown")
+    reference_source = str(reference.get("source") or "unknown")
+    approximate = reference_type.strip().lower() == "approximate"
+
+    quantization = block.get("quantization") if isinstance(block.get("quantization"), dict) else {}
+    evaluated = quantization.get("evaluated") is True
+    contributors = _quantization_contributors(quantization)
+
+    detail = "%s of the %s missed neighbors (%.1f%%) are attributed to %s: %s." % (
+        _fmt(count),
+        _fmt(missed_total),
+        share * 100.0,
+        cause,
+        meaning,
+    )
+    if cause == "evicted_from_candidates" and contributors > 0:
+        detail += " %s of the misses carry a quantization contributor flag." % _fmt(contributors)
+    if approximate:
+        detail += (
+            " The reference results are approximate (source=%s), so these shares are relative to "
+            "an approximate reference rather than to exact ground truth." % reference_source
+        )
+
+    evidence = {
+        "cause": cause,
+        "count": count,
+        "share": share,
+        "missed_total": missed_total,
+        "expected_total": _number(block, "expected_total"),
+        "queries_analyzed": _number(block, "queries_analyzed"),
+        "min_share": thresholds.missed_recall_dominant_share,
+        "min_misses": thresholds.missed_recall_min_misses,
+        "reference_type": reference_type,
+        "reference_source": reference_source,
+        "quantization_evaluated": evaluated,
+        "quantization_contributor_count": contributors,
+        "quantization_reason": _quantization_reason(quantization),
+    }
+    return [
+        Finding(
+            code=code,
+            severity=_downgrade_severity(severity) if approximate else severity,
+            title=title,
+            detail=detail,
+            recommendation=_missed_recall_recommendation(cause, quantization),
+            evidence=evidence,
+        )
+    ]
+
+
+def _missed_recall_cause_rule(spec) -> Rule:
+    """Return the :class:`Rule` for one missed-recall cause spec."""
+    cause = spec[0]
+
+    def check(report: Report, thresholds: Thresholds, _spec=spec) -> List[Finding]:
+        return _missed_recall_cause_findings(report, thresholds, _spec)
+
+    return Rule(
+        code=spec[1],
+        severity=spec[2],
+        index_types=frozenset({HGRAPH}),
+        description=(
+            "Most missed reference neighbors are attributed to %s in the missed-recall "
+            "attribution." % cause
+        ),
+        check=check,
+    )
+
+
 RULES: Tuple[Rule, ...] = (
     Rule(
         code="empty-index",
@@ -766,7 +1019,7 @@ RULES: Tuple[Rule, ...] = (
         description="Recall was measured against approximate reference results.",
         check=_check_approximate_reference,
     ),
-)
+) + tuple(_missed_recall_cause_rule(spec) for spec in _MISSED_RECALL_CAUSE_SPECS)
 
 
 def evaluate_rules(report: Report, thresholds: Optional[Thresholds] = None) -> List[Finding]:

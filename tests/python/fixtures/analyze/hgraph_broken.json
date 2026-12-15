@@ -12,8 +12,18 @@
     "deleted_count": 400,
     "connect_components": 3,
     "maximal_component_size": 500,
-    "in_degree_distribution": [20, 400, 500, 80],
-    "out_degree_distribution": [30, 300, 400, 270],
+    "in_degree_distribution": [
+      20,
+      400,
+      500,
+      80
+    ],
+    "out_degree_distribution": [
+      30,
+      300,
+      400,
+      270
+    ],
     "average_degree": 1.5,
     "duplicate_ratio": 0.2,
     "proximity_recall_neighbor": 0.4,
@@ -47,28 +57,75 @@
     "result_count": 10,
     "avg_distance_query": 2.44,
     "quantization_bias_ratio_query": 0.31,
-    "quantization_inversion_count_rate_query": 0.01
-  },
-  "missed_recall": {
-    "summary": {
-      "quantization": 5,
-      "graph": 12
-    },
-    "samples": [
-      {
-        "query_id": 3,
-        "missed": [
-          {
-            "id": 42,
-            "cause": "graph",
-            "distance": 1.25
-          }
-        ]
-      }
-    ],
-    "reference": {
-      "type": "exact",
-      "source": "groundtruth"
+    "quantization_inversion_count_rate_query": 0.01,
+    "missed_recall": {
+      "reference": {
+        "type": "exact",
+        "source": "groundtruth"
+      },
+      "queries_analyzed": 100,
+      "expected_total": 1000,
+      "missed_total": 120,
+      "excluded": {
+        "removed": 40,
+        "filtered_out": 0
+      },
+      "summary": {
+        "never_reached": {
+          "count": 72,
+          "ratio": 0.6
+        },
+        "evicted_from_candidates": {
+          "count": 24,
+          "ratio": 0.2
+        },
+        "lost_in_reorder": {
+          "count": 12,
+          "ratio": 0.1
+        },
+        "topk_cut": {
+          "count": 8,
+          "ratio": 0.0667
+        },
+        "unknown": {
+          "count": 4,
+          "ratio": 0.0333
+        }
+      },
+      "quantization": {
+        "evaluated": false,
+        "contributor_count": 0,
+        "reason": "the index does not keep lossless precise vectors"
+      },
+      "samples": [
+        {
+          "query_index": 3,
+          "label": 42,
+          "cause": "never_reached",
+          "true_distance": 1.25,
+          "quantized_distance": 1.27,
+          "visited": false,
+          "visited_at_hop": -1
+        },
+        {
+          "query_index": 3,
+          "label": 51,
+          "cause": "evicted_from_candidates",
+          "true_distance": 1.31,
+          "quantized_distance": 1.33,
+          "visited": true,
+          "visited_at_hop": 2
+        },
+        {
+          "query_index": 8,
+          "label": 907,
+          "cause": "lost_in_reorder",
+          "true_distance": 1.44,
+          "quantized_distance": 1.52,
+          "visited": true,
+          "visited_at_hop": 4
+        }
+      ]
     }
   }
 }

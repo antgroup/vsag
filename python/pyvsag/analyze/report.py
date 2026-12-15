@@ -16,16 +16,22 @@
 
 The report is a plain, JSON-serialisable structure.  It is assembled from the
 dictionaries produced by ``Index.get_stats()`` and ``Index.analyze(...)``,
-from the optional missed-recall block, and from the findings produced by
+from the missed-recall attribution block carried by the analysis JSON (or
+passed explicitly), and from the findings produced by
 :mod:`pyvsag.analyze.rules`.
+
+The missed-recall block is normalised once, here, so that the renderers and the
+rules can rely on a stable shape: all five causes always present, integer
+counters, ``quantization_contributor`` only when quantization was evaluated.
 
 This module is deliberately free of ``cffi`` and native imports so that it can
 be imported without loading ``libvsag_c``.
 """
 
 import json
+import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 REPORT_VERSION = 1
 
@@ -34,6 +40,16 @@ SEVERITY_ORDER = {"info": 0, "warning": 1, "critical": 2}
 
 _UNKNOWN_REFERENCE = {"type": "unknown", "source": "unknown", "note": ""}
 
+#: The missed-recall cause buckets, in the order the native analyzer emits them
+#: (``cause_order`` in ``src/analyzer/hgraph_analyzer.cpp``).  The order is also
+#: the tie-break used when causes are ranked by count.
+MISSED_RECALL_CAUSES = (
+    "never_reached",
+    "evicted_from_candidates",
+    "lost_in_reorder",
+    "topk_cut",
+    "unknown",
+)
 
 def _plain(value):
     """Return a JSON-friendly copy of ``value`` (mappings and lists are copied)."""
@@ -66,6 +82,162 @@ def _decode(value, name):
 def _mapping(value) -> dict:
     """Return ``value`` as a plain dict, or an empty dict when it is not a mapping."""
     return _plain(value) if isinstance(value, dict) else {}
+
+
+def _int_value(value, default=0) -> int:
+    """Interpret ``value`` as a non-negative integer, or return ``default``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if isinstance(value, int):
+        return max(value, 0)
+    number = float(value)
+    if not math.isfinite(number):
+        return default
+    return max(int(number), 0)
+
+
+def _float_value(value) -> Optional[float]:
+    """Interpret ``value`` as a finite float, or return ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _text_value(value, default="unknown") -> str:
+    """Return ``value`` as a non-empty string, or ``default``."""
+    if not isinstance(value, str):
+        return default
+    stripped = value.strip()
+    return stripped if stripped else default
+
+
+def _optional_float(value, default=None):
+    number = _float_value(value)
+    return default if number is None else number
+
+
+def _optional_int(value, default=None):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if isinstance(value, int):
+        # Keep 64-bit labels exact; a float only has 53 bits of mantissa.
+        return value
+    number = float(value)
+    if not math.isfinite(number):
+        return default
+    return int(number)
+
+
+def _normalize_sample(sample, evaluated) -> Optional[dict]:
+    """Return a normalised copy of one ``missed_recall.samples`` entry."""
+    if not isinstance(sample, dict):
+        return None
+    result = _plain(sample)
+    result["query_index"] = _optional_int(sample.get("query_index"))
+    result["label"] = _optional_int(sample.get("label"))
+    result["cause"] = _text_value(sample.get("cause"), "")
+    if "true_distance" in sample:
+        # Absent when the reference is approximate: there is no exact distance to report.
+        result["true_distance"] = _optional_float(sample.get("true_distance"))
+    result["quantized_distance"] = _optional_float(sample.get("quantized_distance"))
+    visited = sample.get("visited")
+    result["visited"] = visited if isinstance(visited, bool) else None
+    result["visited_at_hop"] = _optional_int(sample.get("visited_at_hop"))
+    if evaluated:
+        result["quantization_contributor"] = sample.get("quantization_contributor") is True
+    else:
+        result.pop("quantization_contributor", None)
+    return result
+
+
+def normalize_missed_recall(block) -> Optional[dict]:
+    """Return a normalised copy of a native missed-recall block, or ``None``.
+
+    The native analyzer emits the block under ``missed_recall`` at the root of
+    the analysis JSON (see ``HGraphAnalyzer::AnalyzeMissedRecall`` in
+    ``src/analyzer/hgraph_analyzer.cpp``).  Normalisation makes every consumer
+    independent of the optional keys: all five causes are always present in
+    :data:`MISSED_RECALL_CAUSES` order, the counters are non-negative integers,
+    ``ratio`` is ``count / missed_total`` when the analyzer does not report one,
+    a missing ``quantization.reason`` becomes ``""`` and
+    ``quantization_contributor`` is kept only when quantization was evaluated.
+
+    The function is idempotent and never raises: non-mapping input yields
+    ``None`` and unusable values fall back to a neutral default.
+    """
+    if not isinstance(block, dict):
+        return None
+
+    reference = _mapping(block.get("reference"))
+    missed_total = _int_value(block.get("missed_total"))
+    excluded = _mapping(block.get("excluded"))
+
+    summary = _mapping(block.get("summary"))
+    causes = {}
+    for cause in MISSED_RECALL_CAUSES:
+        entry = summary.get(cause)
+        if isinstance(entry, dict):
+            count = _int_value(entry.get("count"))
+            ratio = _float_value(entry.get("ratio"))
+        else:
+            count = _int_value(entry)
+            ratio = None
+        if ratio is None or not 0.0 <= ratio <= 1.0:
+            ratio = count / missed_total if missed_total > 0 else 0.0
+        causes[cause] = {"count": count, "ratio": float(ratio)}
+
+    quantization = _mapping(block.get("quantization"))
+    evaluated = quantization.get("evaluated") is True
+
+    samples = block.get("samples")
+    normalized_samples = []
+    if isinstance(samples, (list, tuple)):
+        for sample in samples:
+            normalized = _normalize_sample(sample, evaluated)
+            if normalized is not None:
+                normalized_samples.append(normalized)
+
+    return {
+        "reference": {
+            "type": _text_value(reference.get("type")),
+            "source": _text_value(reference.get("source")),
+        },
+        "queries_analyzed": _int_value(block.get("queries_analyzed")),
+        "expected_total": _int_value(block.get("expected_total")),
+        "missed_total": missed_total,
+        "excluded": {
+            "removed": _int_value(excluded.get("removed")),
+            "filtered_out": _int_value(excluded.get("filtered_out")),
+        },
+        "summary": causes,
+        "quantization": {
+            "evaluated": evaluated,
+            "contributor_count": _int_value(quantization.get("contributor_count")),
+            "reason": _text_value(quantization.get("reason"), ""),
+        },
+        "samples": normalized_samples,
+    }
+
+
+def missed_cause_rows(block) -> List[Tuple[str, int, float]]:
+    """Return ``(cause, count, ratio)`` for every cause, ranked by count.
+
+    Causes are ordered by descending count and ties are broken by the fixed
+    :data:`MISSED_RECALL_CAUSES` order, so the ranking is deterministic.  A
+    missing block yields an empty list; a raw (not yet normalised) block is
+    accepted as well.
+    """
+    normalized = normalize_missed_recall(block)
+    if normalized is None:
+        return []
+    summary = normalized["summary"]
+    rows = [
+        (cause, summary[cause]["count"], summary[cause]["ratio"])
+        for cause in MISSED_RECALL_CAUSES
+    ]
+    order = {cause: position for position, cause in enumerate(MISSED_RECALL_CAUSES)}
+    return sorted(rows, key=lambda row: (-row[1], order[row[0]]))
 
 
 @dataclass(frozen=True)
@@ -118,6 +290,7 @@ class Report:
     analysis: Optional[dict] = None
     analysis_meta: dict = field(default_factory=dict)
     reference: dict = field(default_factory=lambda: dict(_UNKNOWN_REFERENCE))
+    #: Normalised missed-recall block; see :func:`normalize_missed_recall`.
     missed_recall: Optional[dict] = None
     findings: List[Finding] = field(default_factory=list)
     ai: Optional[dict] = None
@@ -165,7 +338,9 @@ class Report:
             analysis=_mapping(analysis) if isinstance(analysis, dict) else None,
             analysis_meta=_mapping(data.get("analysis_meta")),
             reference=_mapping(data.get("reference")) or dict(_UNKNOWN_REFERENCE),
-            missed_recall=_mapping(missed_recall) if isinstance(missed_recall, dict) else None,
+            missed_recall=normalize_missed_recall(missed_recall)
+            if isinstance(missed_recall, dict)
+            else None,
             findings=[Finding.from_dict(item) for item in data.get("findings") or []],
             ai=_mapping(ai) if isinstance(ai, dict) else None,
         )
@@ -297,6 +472,17 @@ def build_report(
     ``Index.get_stats()`` already carries the analysis metadata inside the stats
     dict, so the index-type-specific rules also fire when only ``stats`` is
     supplied (``analysis`` and ``index`` are then optional).
+
+    ``report.reference`` is filled from the missed-recall block when it carries one
+    and from ``_analysis.reference`` of the merged metadata otherwise, so a report
+    built straight from ``get_stats()`` / ``analyze()`` output names the reference
+    type the library recorded. ``analysis_meta["reference"]`` keeps the raw value
+    the library emitted (a string).
+
+    The missed-recall block is taken from the ``missed_recall`` argument when it is
+    given and from ``analysis["missed_recall"]`` (where the native analyzer emits
+    it) otherwise; ``report.missed_recall`` always holds the normalised block built
+    by :func:`normalize_missed_recall`.
     """
     from . import rules as rules_module
 
@@ -308,6 +494,11 @@ def build_report(
     stats_dict = _mapping(stats)
     analysis_dict = _mapping(analysis) if isinstance(analysis, dict) else None
     index_dict = _mapping(index)
+
+    if missed_recall is None and isinstance(analysis_dict, dict):
+        missed_recall = analysis_dict.get("missed_recall")
+    if not isinstance(missed_recall, dict):
+        missed_recall = None
 
     analysis_meta = _normalize_meta(stats_dict, analysis_dict, index_dict)
     # Both dictionaries may report skipped steps; the analysis copy wins because
@@ -323,7 +514,7 @@ def build_report(
         analysis=analysis_dict,
         analysis_meta=analysis_meta,
         reference=_normalize_reference(missed_recall, analysis_meta, skipped),
-        missed_recall=_mapping(missed_recall) if isinstance(missed_recall, dict) else None,
+        missed_recall=normalize_missed_recall(missed_recall),
         findings=[],
         ai=_mapping(ai) if isinstance(ai, dict) else None,
     )

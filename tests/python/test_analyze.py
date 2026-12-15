@@ -501,3 +501,164 @@ def test_invalid_arguments(hgraph_index, tmp_path):
         hgraph_index.analyze(
             queries, TOPK, groundtruth=_exact_ids(base, queries, TOPK)[:, : TOPK - 1]
         )
+
+
+# --- missed-recall attribution --------------------------------------------------------------
+
+RECALL_DIM = 32
+RECALL_COUNT = 2000
+RECALL_QUERY_COUNT = 40
+RECALL_TOPK = 10
+RECALL_CAUSES = {
+    "never_reached",
+    "evicted_from_candidates",
+    "lost_in_reorder",
+    "topk_cut",
+    "unknown",
+}
+#: A coarse quantizer plus a low ef_search keeps some reference neighbors out of the results.
+RECALL_HGRAPH_PARAMS = {
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": RECALL_DIM,
+    "index_param": {
+        "base_quantization_type": "sq4_uniform",
+        "max_degree": 16,
+        "ef_construction": 64,
+    },
+}
+RECALL_SEARCH_PARAMS = {"hgraph": {"ef_search": 10}}
+
+
+@pytest.fixture(scope="module")
+def recall_hgraph():
+    """A small HGraph whose coarse codes and low ef_search make searches miss neighbors."""
+    rng = np.random.default_rng(SEED + 7)
+    base = rng.standard_normal((RECALL_COUNT, RECALL_DIM), dtype=np.float32)
+    queries = rng.standard_normal((RECALL_QUERY_COUNT, RECALL_DIM), dtype=np.float32)
+    index = pyvsag.Index("hgraph", RECALL_HGRAPH_PARAMS)
+    index.build(base, np.arange(RECALL_COUNT, dtype=np.int64), RECALL_COUNT, RECALL_DIM)
+    return index, base, queries
+
+
+def _summary_total(block):
+    """Return the summed cause counts of a missed-recall block."""
+    summary = block["summary"]
+    assert set(summary) == RECALL_CAUSES
+    total = 0
+    for cause, entry in summary.items():
+        assert set(entry) == {"count", "ratio"}
+        assert entry["count"] >= 0
+        assert 0.0 <= entry["ratio"] <= 1.0
+        total += entry["count"]
+    return total
+
+
+def test_missed_recall_attribution(recall_hgraph):
+    index, base, queries = recall_hgraph
+
+    report = index.analyze(
+        queries, RECALL_TOPK, RECALL_SEARCH_PARAMS, base=base, missed_recall=True
+    )
+    assert report["_analysis"]["analysis_type"] == "search"
+    block = report["missed_recall"]
+    assert block["reference"] == {"type": "exact", "source": "base"}
+    assert 0 < block["queries_analyzed"] <= RECALL_QUERY_COUNT
+    assert block["queries_analyzed"] <= 100  # the library default of max_queries
+    assert block["expected_total"] == block["queries_analyzed"] * RECALL_TOPK
+    assert 0 < block["missed_total"] <= block["expected_total"]
+    assert _summary_total(block) == block["missed_total"]
+    assert set(block["excluded"]) == {"removed", "filtered_out"}
+    assert block["excluded"] == {"removed": 0, "filtered_out": 0}
+    assert set(block["quantization"]) == {"evaluated", "contributor_count", "reason"}
+    assert isinstance(block["quantization"]["evaluated"], bool)
+
+    assert 0 < len(block["samples"]) <= 20  # the library default of max_details
+    for sample in block["samples"]:
+        assert sample["cause"] in RECALL_CAUSES
+        assert 0 <= sample["query_index"] < block["queries_analyzed"]
+        assert isinstance(sample["label"], int)
+        assert isinstance(sample["true_distance"], float)
+        assert isinstance(sample["quantized_distance"], float)
+        assert isinstance(sample["visited"], bool)
+        assert isinstance(sample["visited_at_hop"], int)
+
+    # None and False leave the analysis untouched.
+    for disabled in (None, False):
+        plain = index.analyze(
+            queries, RECALL_TOPK, RECALL_SEARCH_PARAMS, base=base, missed_recall=disabled
+        )
+        assert "missed_recall" not in plain
+
+
+def test_missed_recall_caps(recall_hgraph):
+    index, base, queries = recall_hgraph
+
+    report = index.analyze(
+        queries,
+        RECALL_TOPK,
+        RECALL_SEARCH_PARAMS,
+        base=base,
+        missed_recall={"max_queries": 5, "max_details": 2},
+    )
+    block = report["missed_recall"]
+    assert block["queries_analyzed"] == 5
+    assert block["expected_total"] == 5 * RECALL_TOPK
+    assert _summary_total(block) == block["missed_total"]
+    assert len(block["samples"]) <= 2
+    for sample in block["samples"]:
+        assert sample["query_index"] < 5
+
+    # ``enable`` is accepted explicitly and a zero sample cap is valid.
+    report = index.analyze(
+        queries,
+        RECALL_TOPK,
+        RECALL_SEARCH_PARAMS,
+        base=base,
+        missed_recall={"enable": True, "max_queries": 2, "max_details": 0},
+    )
+    block = report["missed_recall"]
+    assert block["queries_analyzed"] == 2
+    assert block["samples"] == []
+
+    # Counts beyond the native uint32 range are capped instead of overflowing its parser.
+    report = index.analyze(
+        queries[:3],
+        RECALL_TOPK,
+        RECALL_SEARCH_PARAMS,
+        base=base,
+        missed_recall={"max_queries": 10**30, "max_details": 2**40},
+    )
+    assert report["missed_recall"]["queries_analyzed"] == 3
+
+
+def test_missed_recall_rejects_bad_arguments(recall_hgraph):
+    index, base, queries = recall_hgraph
+
+    def analyze(value, parameters=RECALL_SEARCH_PARAMS):
+        return index.analyze(queries, RECALL_TOPK, parameters, base=base, missed_recall=value)
+
+    with pytest.raises(ValueError, match="missed_recall.*future"):
+        analyze({"future": 1})
+    with pytest.raises(ValueError, match="max_queries"):
+        analyze({"max_queries": 0})
+    with pytest.raises(ValueError, match="max_details"):
+        analyze({"max_details": -1})
+    with pytest.raises(TypeError, match="max_queries"):
+        analyze({"max_queries": 2.0})
+    with pytest.raises(TypeError, match="max_queries"):
+        analyze({"max_queries": "2"})
+    with pytest.raises(TypeError, match="max_details"):
+        analyze({"max_details": True})
+    with pytest.raises(TypeError, match="enable"):
+        analyze({"enable": 1})
+    with pytest.raises(TypeError, match="missed_recall"):
+        analyze("yes")
+    with pytest.raises(TypeError, match="missed_recall"):
+        analyze(1)
+
+    # The search parameters and the argument cannot both set the option.
+    with pytest.raises(ValueError, match="analyze.missed_recall"):
+        analyze(True, parameters={"hgraph": {"ef_search": 10}, "analyze": {"missed_recall": {}}})
+    # Nothing was analysed by the rejected calls.
+    assert "missed_recall" in analyze(True)

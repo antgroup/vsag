@@ -239,7 +239,7 @@ diagnosis features of `supports` and the command line) supports HGraph indexes o
 | API | Returns | Purpose |
 | --- | --- | --- |
 | `index.get_stats()` | `dict` | Static structure and health metrics of the HGraph index. Other indexes raise `ValueError`. |
-| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None)` | `dict` | Searches `queries`, keeps `k` neighbors per query and reports recall and latency. HGraph only; other indexes raise `ValueError`. |
+| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None, missed_recall=None)` | `dict` | Searches `queries`, keeps `k` neighbors per query and reports recall and latency. `missed_recall` adds per-query attribution of the missed reference neighbors. HGraph only; other indexes raise `ValueError`. |
 | `index.supports(feature)` | `bool` | Whether the index supports a named feature such as `"get_stats"`, `"analyze_index_by_search"`, `"knn_search"` or `"serialize_file"`. An unknown name raises `ValueError`. The diagnosis features `"get_stats"` and `"analyze_index_by_search"` return `False` for non-HGraph indexes. |
 | `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved HGraph index file; the name, dtype and dimension come from the file. Loading another index type raises `RuntimeError` with a message naming the type. |
 | `pyvsag.analyze.inspect_file(path)` | `dict` | Reads the file metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`, ...) without rebuilding the index. |
@@ -311,6 +311,27 @@ report = index.analyze(
     queries, 10, {"hgraph": {"ef_search": 100}}, base=base_vectors,
 )
 print(report["_analysis"]["reference"], report["recall_query"])
+```
+
+`missed_recall` explains *why* the reference neighbors were missed, not just how many. Attribution
+is implemented for `HGraph` only, and its result is stored under the `missed_recall` root key of
+the dictionary; other indexes list `missed_recall` under `_analysis.skipped` instead.
+
+- `missed_recall=True` enables attribution with the defaults (up to `100` attributed queries and
+  `20` sample details); the default `None` (or `False`) leaves it off.
+- A mapping enables it with caps, for example `{"max_queries": 50, "max_details": 10}`. Only the
+  `enable`, `max_queries` and `max_details` keys are accepted; an unknown key or an out-of-range
+  count raises `ValueError`, and a value of the wrong type raises `TypeError`.
+- Combining `missed_recall` with `parameters` that already contain `analyze.missed_recall` raises
+  `ValueError`.
+
+```python
+report = index.analyze(
+    queries, 10, {"hgraph": {"ef_search": 100}},
+    groundtruth=ground_truth,
+    missed_recall={"max_queries": 50, "max_details": 10},
+)
+print(report["missed_recall"]["summary"])
 ```
 
 Filters are not supported yet; pass `filter=None`. Invalid arguments (for example `k < 1`, a wrong

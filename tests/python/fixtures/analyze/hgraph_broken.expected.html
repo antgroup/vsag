@@ -54,7 +54,7 @@ pre { background: #f6f8fa; border: 1px solid #d0d7de; padding: 12px;
 <tr><td>vsag version</td><td>0.15.0</td></tr>
 <tr><td>sample count</td><td>100</td></tr>
 <tr><td>topk</td><td>10</td></tr>
-<tr><td>findings</td><td>1 critical, 5 warning, 1 info</td></tr>
+<tr><td>findings</td><td>1 critical, 6 warning, 1 info</td></tr>
 </tbody>
 </table>
 </section>
@@ -89,6 +89,12 @@ pre { background: #f6f8fa; border: 1px solid #d0d7de; padding: 12px;
 <p><strong>Detail:</strong> recall_query=0.55 is below the 0.90 threshold.</p>
 <p><strong>Recommendation:</strong> Raise ef_search, or increase the number of analyzed queries to confirm the result.</p>
 <p class="muted"><strong>Evidence:</strong> recall_query=0.55, threshold=0.9</p>
+</div>
+<div class="finding severity-warning">
+<h3><span class="severity">WARNING</span><code>missed-recall-never-reached</code> Missed neighbors were never visited</h3>
+<p><strong>Detail:</strong> 72 of the 120 missed neighbors (60.0%) are attributed to never_reached: the graph search never visited them, so ef_search and graph connectivity decide.</p>
+<p><strong>Recommendation:</strong> Raise ef_search; if the misses persist, check graph connectivity (connect_components, maximal_component_size, proximity_recall_neighbor) and the entry point, or rebuild the index with a higher max_degree.</p>
+<p class="muted"><strong>Evidence:</strong> cause=never_reached, count=72, expected_total=1000, min_misses=10, min_share=0.3, missed_total=120, quantization_contributor_count=0, quantization_evaluated=false, quantization_reason=the index does not keep lossless precise vectors, queries_analyzed=100, reference_source=groundtruth, reference_type=exact, share=0.6</p>
 </div>
 <div class="finding severity-warning">
 <h3><span class="severity">WARNING</span><code>quantization-bias</code> Quantization bias is high</h3>
@@ -134,12 +140,35 @@ pre { background: #f6f8fa; border: 1px solid #d0d7de; padding: 12px;
 <section>
 <h2>Missed recall</h2>
 <table>
-<thead><tr><th>Item</th><th>Value</th></tr></thead>
+<thead><tr><th>Field</th><th>Value</th></tr></thead>
 <tbody>
 <tr><td>reference type</td><td>exact (groundtruth)</td></tr>
-<tr><td>samples</td><td>1 queries</td></tr>
-<tr><td>cause graph</td><td>12</td></tr>
-<tr><td>cause quantization</td><td>5</td></tr>
+<tr><td>queries analyzed</td><td>100</td></tr>
+<tr><td>expected total</td><td>1000</td></tr>
+<tr><td>missed total</td><td>120</td></tr>
+<tr><td>excluded (removed)</td><td>40</td></tr>
+<tr><td>excluded (filtered out)</td><td>0</td></tr>
+<tr><td>quantization</td><td>not evaluated: the index does not keep lossless precise vectors</td></tr>
+</tbody>
+</table>
+<h3>Causes</h3>
+<table>
+<thead><tr><th>Cause</th><th>Count</th><th>Share</th></tr></thead>
+<tbody>
+<tr><td>never_reached</td><td>72</td><td>60.0%</td></tr>
+<tr><td>evicted_from_candidates</td><td>24</td><td>20.0%</td></tr>
+<tr><td>lost_in_reorder</td><td>12</td><td>10.0%</td></tr>
+<tr><td>topk_cut</td><td>8</td><td>6.7%</td></tr>
+<tr><td>unknown</td><td>4</td><td>3.3%</td></tr>
+</tbody>
+</table>
+<h3>Samples</h3>
+<table>
+<thead><tr><th>Query index</th><th>Label</th><th>Cause</th><th>True distance</th><th>Quantized distance</th><th>Visited at hop</th></tr></thead>
+<tbody>
+<tr><td>3</td><td>42</td><td>never_reached</td><td>1.25</td><td>1.27</td><td>-1</td></tr>
+<tr><td>3</td><td>51</td><td>evicted_from_candidates</td><td>1.31</td><td>1.33</td><td>2</td></tr>
+<tr><td>8</td><td>907</td><td>lost_in_reorder</td><td>1.44</td><td>1.52</td><td>4</td></tr>
 </tbody>
 </table>
 </section>

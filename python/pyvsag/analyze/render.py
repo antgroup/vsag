@@ -26,7 +26,7 @@ import html
 import json
 import math
 
-from .report import REPORT_VERSION, Report
+from .report import REPORT_VERSION, Report, missed_cause_rows
 
 FORMATS = ("text", "json", "markdown", "html")
 
@@ -70,6 +70,8 @@ def _as_mapping(value) -> dict:
 
 def _number_text(value) -> str:
     """Format a scalar value for display."""
+    if isinstance(value, int):
+        return "%d" % value
     number = float(value)
     if number.is_integer() and abs(number) < 1e15:
         return "%d" % int(number)
@@ -199,6 +201,9 @@ def _metric_rows(report: Report):
         for key, value in data.items():
             if not isinstance(key, str) or key.startswith("_"):
                 continue
+            if key == "missed_recall":
+                # Rendered by the dedicated "Missed recall" section instead.
+                continue
             collected[(key, scope)] = (key + suffix, _value_text(value))
     order = {key: position for position, key in enumerate(_METRIC_PRIORITY)}
     keys = sorted(collected, key=lambda item: (order.get(item[0], len(order)), item))
@@ -213,32 +218,259 @@ def _skipped_rows(report: Report):
     return [(key, _value_text(skipped[key])) for key in sorted(skipped)]
 
 
-def _missed_recall_rows(report: Report):
-    """Return (label, value) rows describing the missed-recall block."""
+def _missed_recall_view(report: Report) -> dict:
+    """Return the data every renderer needs for the missed-recall section.
+
+    ``state`` is ``"absent"`` when the report carries neither a block nor a
+    skipped attribution step, ``"skipped"`` when the native analyzer reported
+    ``_analysis.skipped.missed_recall`` (the attribution did not run), and ``"ok"``
+    otherwise.  The remaining keys are only filled for ``"ok"``.
+    """
     block = getattr(report, "missed_recall", None)
     if not isinstance(block, dict):
-        return []
-    rows = []
+        meta = _as_mapping(getattr(report, "analysis_meta", None))
+        skipped = meta.get("skipped")
+        reason = skipped.get("missed_recall") if isinstance(skipped, dict) else None
+        if reason is not None:
+            return {"state": "skipped", "reason": _value_text(reason)}
+        return {"state": "absent"}
+
     reference = _as_mapping(block.get("reference"))
-    if reference:
-        rows.append(
-            (
-                "reference type",
-                "%s (%s)"
-                % (
-                    _value_text(reference.get("type", "unknown")),
-                    _value_text(reference.get("source", "unknown")),
-                ),
-            )
+    reference_type = reference.get("type") or "unknown"
+    reference_source = reference.get("source") or "unknown"
+    excluded = _as_mapping(block.get("excluded"))
+    missed_total = _count_value(block.get("missed_total"))
+    expected_total = _count_value(block.get("expected_total"))
+    queries_analyzed = _count_value(block.get("queries_analyzed"))
+
+    quantization = _as_mapping(block.get("quantization"))
+    evaluated = quantization.get("evaluated") is True
+    if evaluated:
+        quantization_text = "evaluated, contributor count: %s" % _value_text(
+            quantization.get("contributor_count", 0)
         )
-    samples = block.get("samples")
-    if isinstance(samples, (list, tuple)):
-        rows.append(("samples", "%d queries" % len(samples)))
-    summary = block.get("summary")
-    if isinstance(summary, dict):
-        for cause in sorted(summary):
-            rows.append(("cause %s" % cause, _value_text(summary[cause])))
-    return rows
+    else:
+        reason = quantization.get("reason") or "the analyzer did not record a reason"
+        quantization_text = "not evaluated: %s" % _value_text(reason)
+
+    rows = [
+        (
+            "reference type",
+            "%s (%s)" % (_value_text(reference_type), _value_text(reference_source)),
+        ),
+        ("queries analyzed", "%d" % queries_analyzed),
+        ("expected total", "%d" % expected_total),
+        ("missed total", "%d" % missed_total),
+        ("excluded (removed)", "%d" % _count_value(excluded.get("removed"))),
+        ("excluded (filtered out)", "%d" % _count_value(excluded.get("filtered_out"))),
+        ("quantization", quantization_text),
+    ]
+
+    caveat = ""
+    if str(reference_type).strip().lower() == "approximate":
+        caveat = (
+            "the reference is approximate (source=%s); the causes below are relative to an "
+            "approximate reference, not to exact ground truth." % _value_text(reference_source)
+        )
+
+    causes = []
+    if missed_total > 0:
+        causes = [
+            (cause, count, "%.1f%%" % (ratio * 100.0))
+            for cause, count, ratio in missed_cause_rows(block)
+        ]
+
+    samples = _as_mapping_list(block.get("samples"))
+    # An approximate reference has no exact distances, so its samples carry no true_distance.
+    show_true_distance = any("true_distance" in sample for sample in samples)
+    header = ["Query index", "Label", "Cause"]
+    if show_true_distance:
+        header.append("True distance")
+    header += ["Quantized distance", "Visited at hop"]
+    if evaluated:
+        header.append("Quantization contributor")
+    sample_rows = []
+    for sample in samples:
+        row = [
+            _value_text(sample.get("query_index")),
+            _value_text(sample.get("label")),
+            _value_text(sample.get("cause")),
+        ]
+        if show_true_distance:
+            row.append(_value_text(sample.get("true_distance")))
+        row += [
+            _value_text(sample.get("quantized_distance")),
+            _value_text(sample.get("visited_at_hop")),
+        ]
+        if evaluated:
+            row.append("yes" if sample.get("quantization_contributor") is True else "no")
+        sample_rows.append(row)
+
+    return {
+        "state": "ok",
+        "reason": "",
+        "rows": rows,
+        "caveat": caveat,
+        "causes": causes,
+        "missed_total": missed_total,
+        "expected_total": expected_total,
+        "quantization_evaluated": evaluated,
+        "samples": {
+            "header": header,
+            "rows": sample_rows,
+            "true_distance": show_true_distance,
+        },
+    }
+
+
+def _count_value(value) -> int:
+    """Return ``value`` as a non-negative count, or ``0`` when it is not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    number = float(value)
+    if not math.isfinite(number):
+        return 0
+    return max(int(number), 0)
+
+
+def _as_mapping_list(value):
+    """Return the mapping entries of ``value`` (an empty list for anything else)."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+#: Compact column widths of the plain-text sample table; the names are spelled
+#: out in the Markdown/HTML tables instead so that the text stays 96 columns wide.
+_TEXT_SAMPLE_WIDTHS = (5, 5, 23, 13, 14, 4, 8)
+#: The widths without the true_distance column, for samples of an approximate reference.
+_TEXT_SAMPLE_WIDTHS_NO_TRUE = _TEXT_SAMPLE_WIDTHS[:3] + _TEXT_SAMPLE_WIDTHS[4:]
+
+
+def _text_sample_line(cells, widths=_TEXT_SAMPLE_WIDTHS):
+    """Format one row of the plain-text sample table."""
+    padded = "  ".join("%-*s" % (width, cell) for width, cell in zip(widths, cells))
+    return "  " + padded.rstrip()
+
+
+def _text_missed_recall_lines(report: Report):
+    """Return the plain-text ``Missed recall`` section, or ``[]`` when absent."""
+    view = _missed_recall_view(report)
+    if view["state"] == "absent":
+        return []
+    title = "Missed recall"
+    lines = [title, "-" * len(title)]
+    if view["state"] == "skipped":
+        lines.extend(_wrap("not evaluated: %s" % view["reason"]))
+        return lines
+
+    lines.extend(_text_kv_rows(view["rows"]))
+    if view["caveat"]:
+        lines.append("")
+        lines.extend(_wrap("warning: %s" % view["caveat"]))
+    if view["missed_total"] == 0:
+        lines.append("")
+        lines.extend(
+            _wrap("no misses: the search returned every expected reference neighbor.")
+        )
+        return lines
+
+    lines.append("")
+    lines.append("causes (share of %d misses)" % view["missed_total"])
+    for cause, count, share in view["causes"]:
+        lines.append("  %-23s %6d  %s" % (cause, count, share))
+
+    sample_rows = view["samples"]["rows"]
+    if sample_rows:
+        lines.append("")
+        header = ["query", "label", "cause"]
+        if view["samples"]["true_distance"]:
+            header.append("true_distance")
+        header += ["quant_dist", "hop"]
+        if view["quantization_evaluated"]:
+            header.append("qcontrib")
+            lines.append("samples (qcontrib: quantization_contributor)")
+        else:
+            lines.append("samples")
+        widths = (
+            _TEXT_SAMPLE_WIDTHS if view["samples"]["true_distance"] else _TEXT_SAMPLE_WIDTHS_NO_TRUE
+        )
+        lines.append(_text_sample_line(header, widths))
+        for row in sample_rows:
+            lines.append(_text_sample_line(row, widths))
+    return lines
+
+
+def _markdown_missed_recall_lines(report: Report):
+    """Return the Markdown ``Missed recall`` section, or ``[]`` when absent."""
+    view = _missed_recall_view(report)
+    if view["state"] == "absent":
+        return []
+    lines = ["## Missed recall", ""]
+    if view["state"] == "skipped":
+        lines.append("not evaluated: %s" % _cell(view["reason"]))
+        lines.append("")
+        return lines
+
+    lines.extend(_markdown_table(("Field", "Value"), view["rows"]))
+    lines.append("")
+    if view["caveat"]:
+        lines.append("**Warning:** %s" % view["caveat"])
+        lines.append("")
+    if view["missed_total"] == 0:
+        lines.append("No misses: the search returned every expected reference neighbor.")
+        lines.append("")
+        return lines
+
+    lines.extend(["### Causes", ""])
+    lines.extend(
+        _markdown_table(
+            ("Cause", "Count", "Share"),
+            [(cause, str(count), share) for cause, count, share in view["causes"]],
+        )
+    )
+    lines.append("")
+    if view["samples"]["rows"]:
+        lines.extend(["### Samples", ""])
+        lines.extend(_markdown_table(view["samples"]["header"], view["samples"]["rows"]))
+        lines.append("")
+    return lines
+
+
+def _html_missed_recall_lines(report: Report):
+    """Return the HTML ``Missed recall`` section, or ``[]`` when absent."""
+    view = _missed_recall_view(report)
+    if view["state"] == "absent":
+        return []
+    lines = ["<section>", "<h2>Missed recall</h2>"]
+    if view["state"] == "skipped":
+        lines.append('<p class="muted">not evaluated: %s</p>' % _esc(view["reason"]))
+        lines.append("</section>")
+        return lines
+
+    lines.extend(_html_table(("Field", "Value"), view["rows"]))
+    if view["caveat"]:
+        lines.append("<p><strong>Warning:</strong> %s</p>" % _esc(view["caveat"]))
+    if view["missed_total"] == 0:
+        lines.append(
+            '<p class="muted">No misses: the search returned every expected reference '
+            "neighbor.</p>"
+        )
+        lines.append("</section>")
+        return lines
+
+    lines.append("<h3>Causes</h3>")
+    lines.extend(
+        _html_table(
+            ("Cause", "Count", "Share"),
+            [(cause, str(count), share) for cause, count, share in view["causes"]],
+        )
+    )
+    if view["samples"]["rows"]:
+        lines.append("<h3>Samples</h3>")
+        lines.extend(_html_table(view["samples"]["header"], view["samples"]["rows"]))
+    lines.append("</section>")
+    return lines
 
 
 def _ai_text(report: Report):
@@ -284,8 +516,9 @@ def render_json(report: Report) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _text_kv_section(title, rows):
-    lines = [title, "-" * len(title)]
+def _text_kv_rows(rows):
+    """Return the ``label : value`` lines of a key-value block."""
+    lines = []
     for label, value in rows:
         text = "%-*s : %s" % (_LABEL_WIDTH, label, value)
         if len(text) <= _TEXT_WIDTH:
@@ -293,6 +526,12 @@ def _text_kv_section(title, rows):
         else:
             lines.append("%-*s :" % (_LABEL_WIDTH, label))
             lines.extend(_wrap(value, indent=" " * (_LABEL_WIDTH + 3)))
+    return lines
+
+
+def _text_kv_section(title, rows):
+    lines = [title, "-" * len(title)]
+    lines.extend(_text_kv_rows(rows))
     return lines
 
 
@@ -335,9 +574,9 @@ def render_text(report: Report) -> str:
         lines.extend(_text_kv_section("Not evaluated", skipped_rows))
         lines.append("")
 
-    missed_rows = _missed_recall_rows(report)
-    if missed_rows:
-        lines.extend(_text_kv_section("Missed recall", missed_rows))
+    missed_lines = _text_missed_recall_lines(report)
+    if missed_lines:
+        lines.extend(missed_lines)
         lines.append("")
 
     if getattr(report, "ai", None) is not None:
@@ -408,11 +647,7 @@ def render_markdown(report: Report) -> str:
             lines.append("- `%s`: %s" % (_cell(key), _cell(value)))
         lines.append("")
 
-    missed_rows = _missed_recall_rows(report)
-    if missed_rows:
-        lines.extend(["## Missed recall", ""])
-        lines.extend(_markdown_table(("Item", "Value"), missed_rows))
-        lines.append("")
+    lines.extend(_markdown_missed_recall_lines(report))
 
     if getattr(report, "ai", None) is not None:
         lines.extend(["## AI analysis", ""])
@@ -540,12 +775,7 @@ def render_html(report: Report) -> str:
         lines.extend(_html_table(("Item", "Status"), skipped_rows))
         lines.append("</section>")
 
-    missed_rows = _missed_recall_rows(report)
-    if missed_rows:
-        lines.append("<section>")
-        lines.append("<h2>Missed recall</h2>")
-        lines.extend(_html_table(("Item", "Value"), missed_rows))
-        lines.append("</section>")
+    lines.extend(_html_missed_recall_lines(report))
 
     if getattr(report, "ai", None) is not None:
         lines.append("<section>")
