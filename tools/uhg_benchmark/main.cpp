@@ -32,9 +32,11 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "algorithm/uhg/uhg.h"
+#include "algorithm/uhg/uhg_legal_alpha.h"
 #include "datacell/flatten_datacell_parameter.h"
 #include "datacell/sparse_vector_datacell_parameter.h"
 #include "impl/allocator/safe_allocator.h"
@@ -352,7 +354,32 @@ Guide(const std::string& type,
     return index;
 }
 
-// Parallel offline candidate generation, with the same alpha-frequency rule as UHG::Build.
+void
+WriteForwardVectors(const Data& data, StreamWriter& writer, Json& metadata) {
+    auto start = Clock::now();
+    IndexCommonParam common;
+    common.dim_ = data.dim;
+    common.metric_ = MetricType::METRIC_TYPE_IP;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto dp = FlattenDataCellParameter::CreateDefault("fp32", "memory_io");
+    auto sp = std::make_shared<SparseVectorDataCellParameter>();
+    sp->FromJson(JsonType::Parse(
+        R"({"io_params":{"type":"memory_io"},"quantization_params":{"type":"sparse"}})"));
+    auto dense = FlattenInterface::MakeInstance(dp, common);
+    auto sparse = FlattenInterface::MakeInstance(sp, common);
+    dense->Train(data.train.data(), data.n);
+    sparse->Train(data.base_sparse.data(), data.n);
+    dense->BatchInsertVector(data.train.data(), data.n);
+    sparse->BatchInsertVector(data.base_sparse.data(), data.n);
+    StreamWriter::WriteObj(writer, true);
+    dense->Serialize(writer);
+    sparse->Serialize(writer);
+    metadata["forward_vector_prepare_seconds"] = Seconds(start);
+    metadata["forward_vector_bytes"] = dense->GetMemoryUsage() + sparse->GetMemoryUsage();
+    metadata["query_implementation"] = "batched forward-vector distances and pooled visited list";
+}
+
+// Parallel offline candidate generation with the neighbor selector used by UHG::Build.
 // The resulting graph is loaded by the production UHG deserializer/search implementation.
 void
 AssembleUHG(const Data& data,
@@ -368,7 +395,54 @@ AssembleUHG(const Data& data,
     auto start = Clock::now();
     uint64_t m = build["construction_candidates"], degree = build["max_degree"];
     uint64_t kg = build["neighbors_per_alpha"], intervals = build["alpha_intervals"];
-    std::vector<std::vector<uint32_t>> graph(data.n);
+    UHGParameter param;
+    param.FromJson(JsonType::Parse(build.dump()));
+    const bool exact = param.alpha_sampling == uhg_detail::AlphaSampling::EXACT_RNG;
+    const bool grid = uhg_detail::UsesGridEdges(param.alpha_sampling);
+    const bool raw_distances = exact || grid || uhg_detail::UsesLegalVotes(param.alpha_sampling);
+    auto pair_distance = [&](uint32_t x, uint32_t y) {
+        return uhg_detail::RawBuildDistance(data.train.data() + uint64_t(x) * data.dim,
+                                            data.train.data() + uint64_t(y) * data.dim,
+                                            data.dim,
+                                            data.base_sparse[x],
+                                            data.base_sparse[y]);
+    };
+    std::vector<std::vector<uint32_t>> graph((exact || grid) ? 0 : data.n);
+    std::vector<uhg_detail::RngRow> rng_rows(exact ? data.n : 0);
+    const auto* cng = param.grid_cng ? &*param.grid_cng : nullptr;
+    const size_t slots = cng ? cng->alpha_slots : uhg_detail::kGridRngSteps + 1;
+    const bool compact = cng && slots == uhg_detail::kGridCng8Slots;
+    std::vector<uhg_detail::GridRngRow> grid_rows(grid && !compact ? data.n : 0);
+    std::vector<uhg_detail::GridCng8Row> grid8_rows(compact ? data.n : 0);
+    std::vector<std::vector<uint32_t>> proposals(param.reverse_candidate_search ? data.n : 0);
+    const size_t levels = cng ? cng->alpha_r_ppm.size() : 0;
+    // Each worker owns its histogram. Neither the query path nor the archive
+    // needs per-row pruning coefficients.
+    std::vector<std::vector<uint64_t>> histograms(cng ? threads : 0,
+                                                  std::vector<uint64_t>(slots * levels));
+    auto build_grid = [&](size_t i, const std::vector<uhg_detail::BuildCandidate>& candidates) {
+        uhg_detail::GridCngChoices chosen{};
+        auto row = uhg_detail::BuildGridRngRow(candidates,
+                                               pair_distance,
+                                               param.grid_rng_candidates_per_alpha,
+                                               cng,
+                                               cng ? &chosen : nullptr);
+        if (compact) {
+            grid8_rows[i] = uhg_detail::PackGridCng8Row(row);
+        } else {
+            grid_rows[i] = std::move(row);
+        }
+        if (cng) {
+            auto& counts = histograms[omp_get_thread_num()];
+            const auto& values = cng->alpha_r_ppm;
+            for (size_t k = 0; k < slots; ++k) {
+                auto it = std::lower_bound(values.begin(), values.end(), chosen[k]);
+                if (it == values.end() || *it != chosen[k])
+                    throw std::logic_error("unexpected grid_cng coefficient");
+                ++counts[k * levels + (it - values.begin())];
+            }
+        }
+    };
     std::string dense_search = DenseParams(std::max(uint64_t{200}, m + 1)).dump();
     std::string sparse_search = SparseParams(m + 1, 0.9F).dump();
     std::atomic<uint64_t> completed{0};
@@ -399,43 +473,34 @@ AssembleUHG(const Data& data,
             collect(Take(sparse->KnnSearch(query, std::min(data.n, m + 1), sparse_search)));
             std::sort(pool.begin(), pool.end());
             pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
-            struct Candidate {
-                uint32_t id;
-                float dd, ds;
-                uint64_t frequency{0};
-            };
-            std::vector<Candidate> candidates;
+            if (param.reverse_candidate_search) {
+                proposals[i].assign(pool.begin(), pool.end());
+                continue;
+            }
+            std::vector<uhg_detail::BuildCandidate> candidates;
+            candidates.reserve(pool.size());
             for (auto id : pool) {
-                float dd = 1 - cblas_sdot(data.dim,
-                                          data.train.data() + i * data.dim,
-                                          1,
-                                          data.train.data() + id * data.dim,
-                                          1);
-                float ds = 1 - SparseDot(data.base_sparse[i], data.base_sparse[id]);
-                candidates.push_back({uint32_t(id), dd, ds});
+                const auto node = static_cast<uint32_t>(id);
+                if (raw_distances) {
+                    auto [dd, ds] = pair_distance(static_cast<uint32_t>(i), node);
+                    candidates.push_back({node, id, dd, ds});
+                } else {
+                    float dd = 1 - cblas_sdot(data.dim,
+                                              data.train.data() + i * data.dim,
+                                              1,
+                                              data.train.data() + id * data.dim,
+                                              1);
+                    float ds = 1 - SparseDot(data.base_sparse[i], data.base_sparse[id]);
+                    candidates.push_back({node, id, dd, ds});
+                }
             }
-            std::vector<uint64_t> order(candidates.size());
-            std::iota(order.begin(), order.end(), 0);
-            uint64_t keep = std::min(kg, uint64_t(order.size()));
-            for (uint64_t a = 0; a <= intervals; ++a) {
-                double alpha = double(a) / intervals;
-                auto distance = [&](uint64_t j) {
-                    return alpha * candidates[j].dd + (1 - alpha) * candidates[j].ds;
-                };
-                std::partial_sort(
-                    order.begin(), order.begin() + keep, order.end(), [&](auto x, auto y) {
-                        auto dx = distance(x), dy = distance(y);
-                        return dx == dy ? candidates[x].id < candidates[y].id : dx < dy;
-                    });
-                for (uint64_t j = 0; j < keep; ++j) ++candidates[order[j]].frequency;
-            }
-            std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-                return a.frequency == b.frequency ? a.id < b.id : a.frequency > b.frequency;
-            });
-            for (const auto& c : candidates) {
-                if (!c.frequency || graph[i].size() == degree)
-                    break;
-                graph[i].push_back(c.id);
+            if (exact) {
+                rng_rows[i] = uhg_detail::BuildExactRngRow(candidates, pair_distance);
+            } else if (grid) {
+                build_grid(i, candidates);
+            } else {
+                graph[i] = uhg_detail::SelectBuildNeighbors(
+                    candidates, param.alpha_sampling, intervals, kg, degree, pair_distance);
             }
             auto done = ++completed;
             if (done % 10000 == 0 || done == data.n)
@@ -449,17 +514,88 @@ AssembleUHG(const Data& data,
     }
     if (error)
         std::rethrow_exception(error);
+    if (param.reverse_candidate_search) {
+        metadata["uhg_guide_candidate_seconds"] = Seconds(start);
+        const auto reverse_start = Clock::now();
+        uhg_detail::ExpandGridCandidates(proposals, m);
+        metadata["uhg_reverse_proposal_seconds"] = Seconds(reverse_start);
+        Log("Pruning expanded grid candidate pools");
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64)
+        for (int64_t i = 0; i < int64_t(data.n); ++i) {
+            try {
+                std::vector<uhg_detail::BuildCandidate> candidates;
+                candidates.reserve(proposals[i].size());
+                for (auto node : proposals[i]) {
+                    auto [dd, ds] = pair_distance(static_cast<uint32_t>(i), node);
+                    candidates.push_back({node, data.ids[node], dd, ds});
+                }
+                build_grid(i, candidates);
+                std::vector<uint32_t>().swap(proposals[i]);
+                auto done = ++completed;
+                if (done % 10000 == 0 || done == data.n)
+                    Log("Grid " + std::to_string(done) + "/" + std::to_string(data.n));
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                if (!error)
+                    error = std::current_exception();
+            }
+        }
+        if (error)
+            std::rethrow_exception(error);
+    }
+    if (param.pareto_candidate_search) {
+        metadata["uhg_routing_graph_seconds"] = Seconds(start);
+        const auto refine_start = Clock::now();
+        const uint64_t budget = std::min(data.n - 1, 2 * m);
+        std::vector<std::vector<uint32_t>> refined(data.n);
+        completed = 0;
+        Log("Searching multi-layer Pareto candidates on the routing graph");
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64)
+        for (int64_t i = 0; i < int64_t(data.n); ++i) {
+            try {
+                auto candidates = uhg_detail::SearchParetoCandidates(
+                    static_cast<uint32_t>(i), graph, data.ids, budget, pair_distance);
+                refined[i] = uhg_detail::SelectBuildNeighbors(
+                    candidates, param.alpha_sampling, intervals, kg, degree, pair_distance);
+                auto done = ++completed;
+                if (done % 10000 == 0 || done == data.n)
+                    Log("Pareto refinement " + std::to_string(done) + "/" + std::to_string(data.n) +
+                        " elapsed=" + std::to_string(Seconds(refine_start)));
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                if (!error)
+                    error = std::current_exception();
+            }
+        }
+        if (error)
+            std::rethrow_exception(error);
+        graph.swap(refined);
+        metadata["uhg_pareto_refine_seconds"] = Seconds(refine_start);
+    }
     metadata["uhg_graph_build_seconds"] = Seconds(start);
+    if (cng) {
+        std::vector<std::vector<uint64_t>> counts(slots, std::vector<uint64_t>(levels));
+        for (const auto& local : histograms)
+            for (size_t k = 0; k < slots; ++k)
+                for (size_t j = 0; j < levels; ++j) counts[k][j] += local[k * levels + j];
+        metadata["grid_cng_histogram"] = {{"alpha_r_ppm", cng->alpha_r_ppm}, {"counts", counts}};
+    }
     std::ofstream out(archive.string() + ".partial", std::ios::binary);
     IOStreamWriter writer(out);
-    StreamWriter::WriteObj(writer, uint32_t{0x55484701});
-    UHGParameter param;
-    param.FromJson(JsonType::Parse(build.dump()));
+    uint32_t magic = 0x55484701;
+    if (exact)
+        magic = uhg_detail::kExactRngMagic;
+    if (grid)
+        magic = compact ? uhg_detail::kGridCng8Magic : uhg_detail::kGridRngMagic;
+    StreamWriter::WriteObj(writer, magic);
     StreamWriter::WriteString(writer, param.ToString());
     StreamWriter::WriteObj(writer, int64_t(data.dim));
     StreamWriter::WriteVector(writer, data.ids);
     StreamWriter::WriteVector(writer, data.norms);
     for (const auto& edges : graph) StreamWriter::WriteVector(writer, edges);
+    for (const auto& row : rng_rows) uhg_detail::WriteExactRngRow(writer, row);
+    for (const auto& row : grid_rows) uhg_detail::WriteGridRngRow(writer, row);
+    for (const auto& row : grid8_rows) uhg_detail::WriteGridCng8Row(writer, row);
     for (const char* name : {"hgraph", "sindi"}) {
         fs::path source = directory / (std::string(name) + ".index");
         StreamWriter::WriteObj(writer, uint64_t(fs::file_size(source)));
@@ -470,6 +606,8 @@ AssembleUHG(const Data& data,
             out.write(buffer.data(), in.gcount());
         }
     }
+    if (exact || grid)
+        WriteForwardVectors(data, writer, metadata);
     out.close();
     Require(bool(out), "failed to save UHG archive");
     fs::rename(archive.string() + ".partial", archive);
@@ -482,25 +620,11 @@ UpgradeForwardVectors(const Data& data, const fs::path& archive, Json& metadata)
     std::ifstream source(archive, std::ios::binary);
     uint32_t magic = 0;
     source.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-    if (magic == 0x55484702)
+    if (magic == 0x55484702 || magic == uhg_detail::kExactRngMagic ||
+        magic == uhg_detail::kGridRngMagic || magic == uhg_detail::kGridCng8Magic)
         return;
     Require(magic == 0x55484701, "invalid graph archive to upgrade");
     Log("Preparing UHG forward vectors; retaining the original graph and guides");
-    auto start = Clock::now();
-    IndexCommonParam common;
-    common.dim_ = data.dim;
-    common.metric_ = MetricType::METRIC_TYPE_IP;
-    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
-    auto dp = FlattenDataCellParameter::CreateDefault("fp32", "memory_io");
-    auto sp = std::make_shared<SparseVectorDataCellParameter>();
-    sp->FromJson(JsonType::Parse(
-        R"({"io_params":{"type":"memory_io"},"quantization_params":{"type":"sparse"}})"));
-    auto dense = FlattenInterface::MakeInstance(dp, common);
-    auto sparse = FlattenInterface::MakeInstance(sp, common);
-    dense->Train(data.train.data(), data.n);
-    sparse->Train(data.base_sparse.data(), data.n);
-    dense->BatchInsertVector(data.train.data(), data.n);
-    sparse->BatchInsertVector(data.base_sparse.data(), data.n);
     std::ofstream out(archive.string() + ".upgrade", std::ios::binary);
     magic = 0x55484702;
     out.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
@@ -511,15 +635,10 @@ UpgradeForwardVectors(const Data& data, const fs::path& archive, Json& metadata)
     }
     Require(source.eof(), "failed to copy original graph archive");
     IOStreamWriter writer(out);
-    StreamWriter::WriteObj(writer, true);
-    dense->Serialize(writer);
-    sparse->Serialize(writer);
+    WriteForwardVectors(data, writer, metadata);
     out.close();
     Require(bool(out), "failed to save upgraded graph archive");
     fs::rename(archive.string() + ".upgrade", archive);
-    metadata["forward_vector_prepare_seconds"] = Seconds(start);
-    metadata["forward_vector_bytes"] = dense->GetMemoryUsage() + sparse->GetMemoryUsage();
-    metadata["query_implementation"] = "batched forward-vector distances and pooled visited list";
 }
 
 struct Retrieved {
@@ -626,17 +745,105 @@ Measure(const std::string& method,
     return row;
 }
 
+// The archive is the authority even when a previous run stopped before saving metadata.
+void
+CheckConstructionModes(const fs::path& archive,
+                       const std::string& sampling_mode,
+                       const std::string& candidate_search,
+                       const UHGParameter& requested) {
+    if (!fs::exists(archive))
+        return;
+    std::ifstream in(archive, std::ios::binary);
+    uint32_t magic = 0;
+    uint64_t length = 0;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    in.read(reinterpret_cast<char*>(&length), sizeof(length));
+    Require(
+        in &&
+            (magic == 0x55484701 || magic == 0x55484702 || magic == uhg_detail::kExactRngMagic ||
+             magic == uhg_detail::kGridRngMagic || magic == uhg_detail::kGridCng8Magic) &&
+            length <= 1024 * 1024,
+        "invalid cached UHG parameter header");
+    std::string bytes(length, '\0');
+    in.read(bytes.data(), static_cast<std::streamsize>(length));
+    Require(bool(in), "truncated cached UHG parameters");
+    auto saved = Json::parse(bytes);
+    Require(saved.at("sindi").value("window_size", 0) == 50000,
+            "cached UHG requires a different SINDI window; choose a new output directory");
+    Require(saved.value("grid_rng_candidates_per_alpha", uint64_t{0}) ==
+                requested.grid_rng_candidates_per_alpha,
+            "cached UHG uses a different grid_rng_candidates_per_alpha");
+    Require(saved.at("construction_candidates") == requested.construction_candidates,
+            "cached UHG uses a different construction_candidates value");
+    Require(saved.value("alpha_sampling", std::string("uniform")) == sampling_mode,
+            "cached UHG uses a different alpha_sampling mode; choose a different output directory");
+    Require(
+        saved.value("candidate_search", std::string("dual_guide")) == candidate_search,
+        "cached UHG uses a different candidate_search mode; choose a different output directory");
+    if (requested.grid_cng) {
+        const bool compact = requested.grid_cng->alpha_slots == uhg_detail::kGridCng8Slots;
+        const auto expected = compact ? uhg_detail::kGridCng8Magic : uhg_detail::kGridRngMagic;
+        Require(
+            magic == expected,
+            "cached UHG uses a different cng_alpha_slots format; choose a new output directory");
+        UHGParameter stored;
+        stored.FromJson(JsonType::Parse(bytes));
+        Require(stored.grid_cng == requested.grid_cng,
+                "cached UHG uses different grid_cng parameters; choose a new output directory");
+    } else {
+        Require(magic != uhg_detail::kGridCng8Magic, "compact UHG archive requires grid_cng");
+    }
+}
+
 int
 Run(int argc, char** argv) {
-    Require(argc >= 3,
+    Require(argc >= 3 && argc <= 12,
             "usage: uhg_benchmark DATASET OUTPUT_DIR [MAX_BASE=0] [MAX_QUERIES=0] "
-            "[BUILD_THREADS=64] [REPEATS=3]");
+            "[BUILD_THREADS=64] [REPEATS=3] [ALPHA_SAMPLING=uniform] [CANDIDATE_SEARCH=dual_guide] "
+            "[CONSTRUCTION_CANDIDATES=100] [GRID_RNG_CANDIDATES_PER_ALPHA=0] [GRID_CNG_JSON]");
     uint64_t max_base = argc > 3 ? std::stoull(argv[3]) : 0;
     uint64_t max_queries = argc > 4 ? std::stoull(argv[4]) : 0;
     int threads = argc > 5 ? std::stoi(argv[5]) : 64;
     int repeats = argc > 6 ? std::stoi(argv[6]) : 3;
     Require(threads > 0 && repeats > 0, "positive threads/repeats required");
+    const std::string alpha_sampling = argc > 7 ? argv[7] : "uniform";
+    const std::string candidate_search = argc > 8 ? argv[8] : "dual_guide";
     fs::path directory(argv[2]);
+    uint64_t construction_candidates = argc > 9 ? std::stoull(argv[9]) : 100;
+    const uint64_t grid_limit = argc > 10 ? std::stoull(argv[10]) : 0;
+    Json build = {{"max_degree", 64},
+                  {"neighbors_per_alpha", 32},
+                  {"construction_candidates", construction_candidates},
+                  {"alpha_intervals", 10},
+                  {"alpha_sampling", alpha_sampling}};
+    if (grid_limit)
+        build["grid_rng_candidates_per_alpha"] = grid_limit;
+    if (candidate_search != "dual_guide")
+        build["candidate_search"] = candidate_search;
+    const std::unordered_set<std::string> cng_keys{
+        "cng_alpha_slots", "cng_alpha_r", "cng_target_degree", "cng_tau", "cng_alpha_r_by_slot"};
+    if (argc > 11) {
+        Require(alpha_sampling == "grid_cng", "GRID_CNG_JSON requires alpha_sampling=grid_cng");
+        const auto options = Json::parse(argv[11]);
+        Require(options.is_object(), "GRID_CNG_JSON must be a JSON object");
+        for (const auto& item : options.items()) {
+            Require(cng_keys.count(item.key()) != 0, "unknown grid_cng option: " + item.key());
+            build[item.key()] = item.value();
+        }
+    }
+    // Apply the production defaults and validate before touching the cache or the dataset.
+    UHGParameter requested;
+    requested.FromJson(JsonType::Parse(build.dump()));
+    if (requested.grid_cng) {
+        const auto normalized = Json::parse(requested.ToString());
+        for (const auto& key : cng_keys) {
+            if (normalized.contains(key))
+                build[key] = normalized.at(key);
+            else
+                build.erase(key);
+        }
+    }
+    CheckConstructionModes(directory / "uhg.index", alpha_sampling, candidate_search, requested);
     fs::create_directories(directory);
     auto data = Load(argv[1], max_base, max_queries);
     Json metadata = {
@@ -651,29 +858,12 @@ Run(int argc, char** argv) {
         {"weights", {0.3, 0.5, 0.7}},
         {"sparse_query_prune_ratio", 0.0},
         {"offline_sparse_query_prune_ratio", 0.9},
-        {"offline_dense_ef_search", 200},
+        {"offline_dense_ef_search", std::max(uint64_t{200}, construction_candidates + 1)},
         {"uhg_entry_points", "equal to ef_search"},
         {"uhg_pruning_scale", 0.3},
         {"graph_build",
-         "parallel alpha-frequency construction; production UHG deserialization/search"},
+         "parallel " + alpha_sampling + " construction; production UHG deserialization/search"},
         {"subset", max_base != 0}};
-    fs::path manifest = directory / "metadata.json";
-    if (fs::exists(manifest)) {
-        Json old;
-        std::ifstream(manifest) >> old;
-        Require(old["base_count"] == data.n && old["query_count"] == data.nq,
-                "cache dataset size mismatch");
-        for (auto it = old.begin(); it != old.end(); ++it)
-            if (it.key().find("seconds") != std::string::npos)
-                metadata[it.key()] = it.value();
-    }
-    auto save_metadata = [&]() { std::ofstream(manifest) << metadata.dump(2) << '\n'; };
-    save_metadata();
-    std::vector<float> alphas{0.3F, 0.5F, 0.7F};
-    auto gold_start = Clock::now();
-    auto truth = GroundTruth(data, alphas, directory, threads);
-    metadata["ground_truth_build_or_load_seconds"] = Seconds(gold_start);
-    save_metadata();
     Json common = {{"dtype", "float32"}, {"metric_type", "ip"}, {"dim", data.dim}};
     Json hgraph = {{"max_degree", 64},
                    {"ef_construction", 200},
@@ -681,7 +871,7 @@ Run(int argc, char** argv) {
                    {"base_quantization_type", "fp32"},
                    {"use_reorder", false}};
     Json sindi = {{"term_id_limit", data.vocabulary},
-                  {"window_size", 10000},
+                  {"window_size", 50000},
                   {"use_quantization", false},
                   {"use_reorder", false},
                   {"doc_prune_ratio", 0.0}};
@@ -692,17 +882,43 @@ Run(int argc, char** argv) {
     sparse_params["index_param"] = sindi;
     metadata["hgraph_build_parameters"] = dense_params;
     metadata["sindi_build_parameters"] = sparse_params;
+    build["hgraph"] = hgraph;
+    build["sindi"] = sindi;
+    metadata["uhg_build_parameters"] = build;
+    fs::path manifest = directory / "metadata.json";
+    if (fs::exists(directory / "hgraph.index") || fs::exists(directory / "sindi.index")) {
+        Require(fs::exists(manifest), "cached guides need metadata.json or a new output directory");
+    }
+    if (fs::exists(manifest)) {
+        Json old;
+        std::ifstream(manifest) >> old;
+        Require(old["base_count"] == data.n && old["query_count"] == data.nq,
+                "cache dataset size mismatch");
+        for (const std::string guide : {"hgraph", "sindi"}) {
+            if (fs::exists(directory / (guide + ".index"))) {
+                const auto key = guide + "_build_parameters";
+                Require(old["dataset"] == metadata["dataset"] && old[key] == metadata[key],
+                        "cached " + guide + " parameters differ; choose a new output directory");
+            }
+        }
+        for (auto it = old.begin(); it != old.end(); ++it)
+            if (it.key().find("seconds") != std::string::npos)
+                metadata[it.key()] = it.value();
+        if (requested.grid_cng && fs::exists(directory / "uhg.index") &&
+            old["uhg_build_parameters"] == build && old.contains("grid_cng_histogram"))
+            metadata["grid_cng_histogram"] = old.at("grid_cng_histogram");
+    }
+    auto save_metadata = [&]() { std::ofstream(manifest) << metadata.dump(2) << '\n'; };
+    save_metadata();
+    std::vector<float> alphas{0.3F, 0.5F, 0.7F};
+    auto gold_start = Clock::now();
+    auto truth = GroundTruth(data, alphas, directory, threads);
+    metadata["ground_truth_build_or_load_seconds"] = Seconds(gold_start);
+    save_metadata();
     auto dense = Guide("hgraph", dense_params, data, directory / "hgraph.index", metadata);
     save_metadata();
     auto sparse = Guide("sindi", sparse_params, data, directory / "sindi.index", metadata);
     save_metadata();
-    Json build = {{"max_degree", 64},
-                  {"neighbors_per_alpha", 32},
-                  {"construction_candidates", 100},
-                  {"alpha_intervals", 10},
-                  {"hgraph", hgraph},
-                  {"sindi", sindi}};
-    metadata["uhg_build_parameters"] = build;
     AssembleUHG(data, dense, sparse, build, directory, threads, metadata);
     UpgradeForwardVectors(data, directory / "uhg.index", metadata);
     save_metadata();

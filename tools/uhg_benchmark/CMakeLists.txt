@@ -1,12 +1,13 @@
 cmake_minimum_required(VERSION 3.18)
 project(uhg_benchmark LANGUAGES C CXX)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(HDF5 REQUIRED COMPONENTS C)
 find_package(OpenMP REQUIRED)
 find_package(BLAS REQUIRED)
 get_filename_component(VSAG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(VSAG_BUILD "${VSAG_ROOT}/build-release" CACHE PATH "Optimized VSAG build")
-set(VSAG_DEPS "/tmp/vsag-deps" CACHE PATH "VSAG dependency source directory")
+set(VSAG_DEPS "${VSAG_BUILD}/_deps" CACHE PATH "VSAG dependency source directory")
 add_executable(uhg_benchmark main.cpp)
 target_include_directories(uhg_benchmark PRIVATE
     ${VSAG_ROOT}/include ${VSAG_ROOT}/src

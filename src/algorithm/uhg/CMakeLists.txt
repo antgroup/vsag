@@ -13,5 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library (uhg OBJECT uhg.cpp)
+add_library (uhg OBJECT uhg.cpp uhg_build_neighbors.cpp uhg_witness.cpp uhg_alpha_selection.cpp
+             uhg_exact_rng.cpp)
 target_link_libraries (uhg PRIVATE coverage_config vsag_src_common)
