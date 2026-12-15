@@ -63,17 +63,72 @@ def git(*args):
     return subprocess.check_output(['git', *args])
 
 
+def _commit_parents(rev):
+    try:
+        tokens = git('rev-list', '--parents', '-n', '1', rev).decode().split()
+    except subprocess.CalledProcessError:
+        return []
+    return tokens[1:]
+
+
+def _resolve_remote_branch(base_ref):
+    if not isinstance(base_ref, str) or not base_ref or base_ref.startswith('/'):
+        return None
+    remote_ref = f'refs/remotes/origin/{base_ref}'
+    try:
+        git('check-ref-format', remote_ref)
+        sha = git('rev-parse', '--verify', '--quiet', f'{remote_ref}^{{commit}}').decode().strip()
+    except subprocess.CalledProcessError:
+        return None
+    return sha.lower() if re.fullmatch('[0-9a-fA-F]{40}', sha) else None
+
+
+def _is_ancestor(ancestor, descendant):
+    try:
+        git('merge-base', '--is-ancestor', ancestor, descendant)
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def pr_merge_base(event):
+    pr = event['pull_request']
+    event_base, head = pr['base']['sha'], pr['head']['sha']
+    for sha in (event_base, head):
+        if not re.fullmatch('[0-9a-fA-F]{40}', sha):
+            raise ValueError('Invalid PR SHA')
+    base, head = event_base.lower(), head.lower()
+
+    # GitHub pull_request/pull_request_review payloads can retain a stale base.sha
+    # after a rebase/force-push or workflow rerun. Prefer the actual merge parent
+    # when HEAD is the synthetic merge of head (unless strictly older than event_base),
+    # and advance to origin/<base.ref> when it descends from base without already
+    # absorbing head.
+    head_parents = _commit_parents('HEAD')
+    if len(head_parents) == 2 and head_parents[1] == head:
+        merge_parent = head_parents[0]
+        if merge_parent != base and not _is_ancestor(merge_parent, base):
+            base = merge_parent
+
+    remote_base = _resolve_remote_branch(pr['base'].get('ref'))
+    if (
+        remote_base
+        and remote_base != base
+        and _is_ancestor(base, remote_base)
+        and not _is_ancestor(head, remote_base)
+    ):
+        base = remote_base
+
+    return git('merge-base', base, head).decode().strip(), head
+
+
 def changed_paths(event_name, event):
     if event_name == 'push' and event.get('deleted') is True:
         return []
     if event_name == 'workflow_dispatch' or (event_name in ('pull_request', 'pull_request_review') and not code_event(event, event_name)):
         return []
     if event_name in ('pull_request', 'pull_request_review'):
-        base, head = event['pull_request']['base']['sha'], event['pull_request']['head']['sha']
-        for sha in (base, head):
-            if not re.fullmatch('[0-9a-fA-F]{40}', sha):
-                raise ValueError('Invalid PR SHA')
-        base = git('merge-base', base, head).decode().strip()
+        base, head = pr_merge_base(event)
     else:
         base, head = event['before'], event['after']
         for sha in (base, head):
@@ -108,10 +163,7 @@ def action_revision_paths(event_name, event, paths):
         from scripts.ci.action_revision_diff import action_revision_only
     except ModuleNotFoundError:
         from action_revision_diff import action_revision_only
-    base, head = event['pull_request']['base']['sha'], event['pull_request']['head']['sha']
-    if not all(re.fullmatch('[0-9a-fA-F]{40}', sha) for sha in (base, head)):
-        raise ValueError('Invalid PR SHA')
-    base = git('merge-base', base, head).decode().strip()
+    base, head = pr_merge_base(event)
     ignored = set()
     for path in candidates:
         try:
