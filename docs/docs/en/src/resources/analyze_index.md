@@ -449,7 +449,7 @@ Attribution results are reported under the `missed_recall` root key of the analy
 | `excluded.filtered_out` | Reference labels that the request filter rejected. Not counted as misses. |
 | `summary.<cause>.count` / `.ratio` | Misses per cause, and the share of `missed_total`. All five causes are always present; `ratio` is `0` when `missed_total` is `0`. |
 | `quantization` | Quantization contribution. See below. |
-| `samples[]` | Up to `max_details` individual misses with `query_index`, `label`, `cause`, `true_distance`, `quantized_distance`, `visited`, and `visited_at_hop`. `quantization_contributor` is added per sample only when `quantization.evaluated` is `true`. |
+| `samples[]` | Up to `max_details` individual misses with `query_index`, `label`, `cause`, `true_distance`, `quantized_distance`, `visited`, and `visited_at_hop`. `true_distance` is the reference distance and is omitted when `reference.type` is `approximate`, because only the quantized distance is known. `quantization_contributor` is added per sample only when `quantization.evaluated` is `true`. |
 
 #### Causes
 

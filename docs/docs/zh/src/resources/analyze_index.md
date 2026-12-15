@@ -419,7 +419,7 @@ extra info 而非 label），并排除已删除的向量。无论真值集是自
 | `excluded.filtered_out` | 参照 id 被请求的 filter 过滤。不计入未召回 |
 | `summary.<cause>.count` / `.ratio` | 各原因的未召回数量，以及占 `missed_total` 的比例。五个原因键始终存在；`missed_total` 为 `0` 时 `ratio` 为 `0` |
 | `quantization` | 量化贡献评估结果，见下文 |
-| `samples[]` | 最多 `max_details` 条未召回明细，包含 `query_index`、`label`、`cause`、`true_distance`、`quantized_distance`、`visited` 与 `visited_at_hop`。仅当 `quantization.evaluated` 为 `true` 时，每条明细才额外带有 `quantization_contributor` |
+| `samples[]` | 最多 `max_details` 条未召回明细，包含 `query_index`、`label`、`cause`、`true_distance`、`quantized_distance`、`visited` 与 `visited_at_hop`。`true_distance` 取自参考结果；当 `reference.type` 为 `approximate` 时只知道量化距离，该字段省略。仅当 `quantization.evaluated` 为 `true` 时，每条明细才额外带有 `quantization_contributor` |
 
 #### 未召回原因
 

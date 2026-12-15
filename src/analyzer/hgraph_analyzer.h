@@ -202,9 +202,9 @@ private:
                       const UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,
                       const UnorderedMap<InnerIdType, Vector<LabelType>>& search_result);
 
-    /// Labels of the reference neighbors of one query row that can still be returned: present in
-    /// the index and accepted by the request filter, ordered nearest-first.
-    std::vector<LabelType>
+    /// Labels and reference distances of the neighbors of one query row that can still be
+    /// returned: present in the index and accepted by the request filter, ordered nearest-first.
+    std::vector<std::pair<LabelType, float>>
     collect_reference_labels(InnerIdType sample_id) const;
 
     /// Distances of `labels` under the search codes (`precise` false) or the exact codes.

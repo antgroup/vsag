@@ -1499,6 +1499,33 @@ TEST_CASE("HGraph missed-recall analysis attributes never-reached targets",
             REQUIRE(sample["visited_at_hop"].get<int64_t>() < 0);
         }
     }
+
+    // SQ8 keeps no precise copy, so the true distance must come from the exact reference rather
+    // than from the search codes.
+    bool distances_differ = false;
+    for (const auto& sample : *missed["samples"].GetInnerJson()) {
+        const auto label = sample["label"].get<int64_t>();
+        const auto row = sample["query_index"].get<uint64_t>();
+        REQUIRE(label >= 0);
+        REQUIRE(row < static_cast<uint64_t>(query_count));
+        distances_differ = distances_differ or sample["true_distance"].get<float>() !=
+                                                   sample["quantized_distance"].get<float>();
+    }
+    REQUIRE(distances_differ);
+
+    const auto approximate_stats =
+        analyze_full(index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     R"({"hgraph":{"ef_search":1},"analyze":{"missed_recall":{"enable":true}}})");
+    const auto approximate = approximate_stats["missed_recall"];
+    REQUIRE(approximate["reference"]["type"].GetString() == "approximate");
+    REQUIRE(approximate["missed_total"].GetUint64() > 0);
+    for (const auto& sample : *approximate["samples"].GetInnerJson()) {
+        REQUIRE_FALSE(sample.contains("true_distance"));
+    }
 }
 
 TEST_CASE("HGraph missed-recall analysis attributes evicted candidates", "[ut][analyzer][hgraph]") {

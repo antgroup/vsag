@@ -1015,9 +1015,9 @@ HGraphAnalyzer::GetBaseSearchTimeCost(const std::string& search_param) {
     return base_search_time_ms_;
 }
 
-std::vector<LabelType>
+std::vector<std::pair<LabelType, float>>
 HGraphAnalyzer::collect_reference_labels(InnerIdType sample_id) const {
-    std::vector<LabelType> labels;
+    std::vector<std::pair<LabelType, float>> labels;
     const auto& heap = query_ground_truth_.at(sample_id);
     if (heap == nullptr or heap->Size() == 0) {
         return labels;
@@ -1034,7 +1034,7 @@ HGraphAnalyzer::collect_reference_labels(InnerIdType sample_id) const {
         if (reference_filter_ != nullptr and not reference_filter_->CheckValid(inner_id)) {
             continue;
         }
-        labels.push_back(hgraph_->label_table_->GetLabelById(inner_id));
+        labels.emplace_back(hgraph_->label_table_->GetLabelById(inner_id), entry.first);
     }
     return labels;
 }
@@ -1182,7 +1182,12 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
 
     uint64_t attributed = 0;
     for (uint64_t row = 0; row < analyzed; ++row) {
-        const auto eligible = collect_reference_labels(query_sample_ids_[row]);
+        const auto references = collect_reference_labels(query_sample_ids_[row]);
+        std::vector<LabelType> eligible;
+        eligible.reserve(references.size());
+        for (const auto& reference : references) {
+            eligible.push_back(reference.first);
+        }
         expected_total += eligible.size();
         if (eligible.empty()) {
             // Without reference neighbors nothing can be missed and the reasoning search is moot.
@@ -1280,7 +1285,11 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
             labels.push_back(item.label);
         }
         const auto quantized_distances = distances_by_label(query, labels, false);
-        const auto exact_distances = distances_by_label(query, labels, true);
+        // Precise codes are only exact when quantization is evaluated; the reported true distance
+        // of a miss comes from the reference itself.
+        const auto exact_distances = evaluate_quantization
+                                         ? distances_by_label(query, labels, true)
+                                         : std::vector<float>(labels.size(), 0.0F);
 
         // The returned results define the cut the missed targets lost against.
         float max_returned_quantized = -std::numeric_limits<float>::infinity();
@@ -1333,12 +1342,11 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
             }
             cause_counts[static_cast<uint64_t>(cause)]++;
 
-            const float true_distance = exact_distances[i];
             const float quantized_distance = quantized_distances[i];
             bool contributor = false;
             if (evaluate_quantization) {
                 contributor = quantized_distance > max_returned_quantized and
-                              true_distance <= max_returned_exact;
+                              exact_distances[i] <= max_returned_exact;
                 if (contributor) {
                     quantization_contributors++;
                 }
@@ -1349,7 +1357,11 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
                 sample["query_index"].SetUint64(row);
                 sample["label"].SetInt64(probed[i].label);
                 sample["cause"].SetString(missed_recall_cause_name(cause));
-                sample["true_distance"].SetFloat(true_distance);
+                // An approximate reference only knows the quantized distance, so the exact one
+                // is reported as unavailable by omitting it.
+                if (reference_ == analysis_reference::kExact) {
+                    sample["true_distance"].SetFloat(references[i].second);
+                }
                 sample["quantized_distance"].SetFloat(quantized_distance);
                 sample["visited"].SetBool(visited);
                 sample["visited_at_hop"].SetInt(visited_at_hop);
