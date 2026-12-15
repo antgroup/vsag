@@ -505,6 +505,51 @@ TEST_CASE("Fast RaBitQ handles zero vectors and invalid rounds", "[ut][RaBitQuan
         0));
 }
 
+template <MetricType metric>
+void
+TestEncodeBatchAcrossRotationBlocks(uint64_t base_bits, bool use_fht, bool fast_encode) {
+    // More vectors than one rotation block, and a dimension that is not a multiple of the SIMD
+    // width, so both the block loop and the vector tails run.
+    constexpr uint64_t dim = 37;
+    constexpr uint64_t count = 600;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto data = fixtures::generate_vectors(count, dim, false, 23);
+    RaBitQuantizer<metric> quantizer(dim,
+                                     dim,
+                                     32,
+                                     base_bits,
+                                     use_fht,
+                                     false,
+                                     allocator.get(),
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_BITS_PER_DIM_FILTER,
+                                     fast_encode,
+                                     RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ_ROUNDS);
+    REQUIRE(quantizer.TrainImpl(data.data(), count));
+    const auto code_size = quantizer.GetCodeSize();
+    std::vector<uint8_t> batch(code_size * count, 0xFF);
+    REQUIRE(quantizer.EncodeBatch(data.data(), batch.data(), count));
+    std::vector<uint8_t> single(code_size);
+    for (uint64_t i = 0; i < count; ++i) {
+        REQUIRE(quantizer.EncodeOne(data.data() + i * dim, single.data()));
+        REQUIRE(std::memcmp(single.data(), batch.data() + i * code_size, code_size) == 0);
+    }
+}
+
+TEST_CASE("RaBitQ EncodeBatch matches EncodeOne across rotation blocks", "[ut][RaBitQuantizer]") {
+    const uint64_t base_bits = GENERATE(1, 4);
+    const bool use_fht = GENERATE(false, true);
+    const bool fast_encode = GENERATE(false, true);
+    CAPTURE(base_bits, use_fht, fast_encode);
+    TestEncodeBatchAcrossRotationBlocks<MetricType::METRIC_TYPE_L2SQR>(
+        base_bits, use_fht, fast_encode);
+    TestEncodeBatchAcrossRotationBlocks<MetricType::METRIC_TYPE_IP>(
+        base_bits, use_fht, fast_encode);
+    TestEncodeBatchAcrossRotationBlocks<MetricType::METRIC_TYPE_COSINE>(
+        base_bits, use_fht, fast_encode);
+}
+
 TEST_CASE("Fast RaBitQ switch preserves batch behavior", "[ut][RaBitQuantizer]") {
     constexpr uint64_t dim = 64;
     constexpr uint64_t count = 3;

@@ -15,6 +15,9 @@
 
 #include "random_orthogonal_transformer.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <vector>
@@ -202,4 +205,47 @@ TEST_CASE("Random Orthogonal Matrix rejects malformed serialized matrices",
     std::vector<float> after_failure(dim * dim);
     matrix.CopyOrthogonalMatrix(after_failure.data());
     REQUIRE(after_failure == original);
+}
+
+TEST_CASE("Random Orthogonal Matrix TransformBatch rows do not depend on the batch",
+          "[ut][RandomOrthogonalMatrix]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    for (uint64_t dim : {3UL, 17UL, 128UL, 768UL}) {
+        RandomOrthogonalMatrix rom(allocator.get(), static_cast<int64_t>(dim));
+        REQUIRE(rom.GenerateRandomOrthogonalMatrix());
+        std::vector<float> matrix(dim * dim);
+        rom.CopyOrthogonalMatrix(matrix.data());
+        for (uint64_t count : {1UL, 7UL, 8UL, 9UL, 33UL}) {
+            CAPTURE(dim, count);
+            auto vectors = fixtures::generate_vectors(count, dim, false, 7);
+            // Outputs start non-zero: every call must overwrite them, not add to them.
+            std::vector<float> batch(count * dim, 1.0F);
+            rom.TransformBatch(vectors.data(), batch.data(), count);
+            std::vector<float> alone(dim);
+            std::vector<float> blas(dim);
+            for (uint64_t i = 0; i < count; ++i) {
+                std::fill(alone.begin(), alone.end(), 1.0F);
+                rom.TransformBatch(vectors.data() + i * dim, alone.data(), 1);
+                // Bit-identical, so an encoder that always rotates through TransformBatch gets
+                // the same code for a vector alone or in a batch.
+                REQUIRE(std::memcmp(alone.data(), batch.data() + i * dim, dim * sizeof(float)) ==
+                        0);
+                rom.Transform(vectors.data() + i * dim, blas.data());
+                double max_error = 0.0;
+                double max_gap_to_blas = 0.0;
+                for (uint64_t row = 0; row < dim; ++row) {
+                    double expected = 0.0;
+                    for (uint64_t col = 0; col < dim; ++col) {
+                        expected += static_cast<double>(matrix[row * dim + col]) *
+                                    static_cast<double>(vectors[i * dim + col]);
+                    }
+                    max_error = std::max(max_error, std::fabs(alone[row] - expected));
+                    max_gap_to_blas = std::max(
+                        max_gap_to_blas, static_cast<double>(std::fabs(alone[row] - blas[row])));
+                }
+                REQUIRE(max_error < 1e-4);
+                REQUIRE(max_gap_to_blas < 1e-4);
+            }
+        }
+    }
 }

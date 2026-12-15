@@ -360,7 +360,7 @@ RaBitQuantizer<metric>::finish_training(const float* rotation_input, uint64_t co
 
     // transform centroid
     Vector<float> rp_centroids(this->dim_, 0, this->allocator_);
-    rom_->Transform(centroid_.data(), rp_centroids.data());
+    rotate_one(centroid_.data(), rp_centroids.data());
     centroid_.assign(rp_centroids.begin(), rp_centroids.end());
 
     this->is_trained_ = true;
@@ -484,7 +484,7 @@ RaBitQuantizer<metric>::SetCentroid(const float* centroid) {
     } else {
         std::copy(centroid, centroid + original_dim_, pca_centroid.begin());
     }
-    rom_->Transform(pca_centroid.data(), rotated_centroid.data());
+    rotate_one(pca_centroid.data(), rotated_centroid.data());
     centroid_.assign(rotated_centroid.begin(), rotated_centroid.end());
 }
 
@@ -920,10 +920,8 @@ RaBitQuantizer<metric>::encode_one_internal(const float* data,
     }
     auto& pca_data = workspace.pca;
     auto& transformed_data = workspace.rotated;
-    auto& normed_data = workspace.normalized;
     pca_data.resize(this->original_dim_);
     transformed_data.resize(this->dim_);
-    normed_data.resize(this->dim_);
     if (codes != nullptr) {
         memset(codes, 0, this->code_size_);
     }
@@ -934,11 +932,54 @@ RaBitQuantizer<metric>::encode_one_internal(const float* data,
         *code_sum = 0;
     }
 
-    auto metadata_field = [&](uint64_t full_code_offset) {
-        if (build_scalar_code == nullptr) {
-            return codes + full_code_offset;
+    if (pca_dim_ != this->original_dim_) {
+        pca_->Transform(data, pca_data.data());
+        if (use_mrq_) {
+            const norm_type mrq_norm_sqr = FP32ComputeIP(pca_data.data() + this->dim_,
+                                                         pca_data.data() + this->dim_,
+                                                         this->original_dim_ - this->dim_);
+            memcpy(metadata_destination(codes, build_scalar_code, offset_mrq_norm_),
+                   &mrq_norm_sqr,
+                   sizeof(mrq_norm_sqr));
         }
-        return build_scalar_code + ScalarCodeMetaOffset() + (full_code_offset - CodeMetaOffset());
+    } else {
+        pca_data.assign(data, data + original_dim_);
+    }
+
+    rotate_one(pca_data.data(), transformed_data.data());
+    return encode_rotated(
+        data, transformed_data.data(), codes, build_scalar_code, code_sum, workspace);
+}
+
+template <MetricType metric>
+void
+RaBitQuantizer<metric>::rotate_one(const float* input, float* output) const {
+    rom_->TransformBatch(input, output, 1);
+}
+
+template <MetricType metric>
+uint8_t*
+RaBitQuantizer<metric>::metadata_destination(uint8_t* codes,
+                                             uint8_t* build_scalar_code,
+                                             uint64_t full_code_offset) const {
+    if (build_scalar_code == nullptr) {
+        return codes + full_code_offset;
+    }
+    return build_scalar_code + ScalarCodeMetaOffset() + (full_code_offset - CodeMetaOffset());
+}
+
+template <MetricType metric>
+bool
+RaBitQuantizer<metric>::encode_rotated(const float* data,
+                                       const float* transformed_data,
+                                       uint8_t* codes,
+                                       uint8_t* build_scalar_code,
+                                       uint64_t* code_sum,
+                                       RaBitQEncodeWorkspace& workspace) const {
+    auto& normed_data = workspace.normalized;
+    normed_data.resize(this->dim_);
+    auto metadata_field = [&](uint64_t full_code_offset) {
+        return metadata_destination(codes, build_scalar_code, full_code_offset);
     };
 
     float raw_norm = 0;
@@ -950,25 +991,12 @@ RaBitQuantizer<metric>::encode_one_internal(const float* data,
     }
     raw_norm = std::sqrt(raw_norm);
 
-    if (pca_dim_ != this->original_dim_) {
-        pca_->Transform(data, pca_data.data());
-        if (use_mrq_) {
-            const norm_type mrq_norm_sqr = FP32ComputeIP(pca_data.data() + this->dim_,
-                                                         pca_data.data() + this->dim_,
-                                                         this->original_dim_ - this->dim_);
-            memcpy(metadata_field(offset_mrq_norm_), &mrq_norm_sqr, sizeof(mrq_norm_sqr));
-        }
-    } else {
-        pca_data.assign(data, data + original_dim_);
-    }
-
-    rom_->Transform(pca_data.data(), transformed_data.data());
     const norm_type norm =
         metric == MetricType::METRIC_TYPE_IP and SupportSplitCodeStorage()
             ? normalize_split_ip_residual(
-                  transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_)
+                  transformed_data, centroid_.data(), normed_data.data(), this->dim_)
             : NormalizeWithCentroid(
-                  transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_);
+                  transformed_data, centroid_.data(), normed_data.data(), this->dim_);
 
     if (num_bits_per_dim_base_ != 1) {
         uint8_t* scalar_code = build_scalar_code;
@@ -1060,10 +1088,36 @@ RaBitQuantizer<metric>::EncodeBatchImpl(const float* data, uint8_t* codes, uint6
     if (count != 0 and (data == nullptr or codes == nullptr)) {
         return false;
     }
-    for (uint64_t i = 0; i < count; ++i) {
-        // TODO(ZXY): use batch optimize
-        if (not this->EncodeOneImpl(data + i * this->original_dim_, codes + i * this->code_size_)) {
-            return false;
+    if (pca_dim_ != this->original_dim_) {
+        for (uint64_t i = 0; i < count; ++i) {
+            if (not this->EncodeOneImpl(data + i * this->original_dim_,
+                                        codes + i * this->code_size_)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Rotate a block of vectors at once, then finish each one as encode_one_internal does. Each
+    // rotated row depends only on its own vector, and EncodeOneImpl rotates through
+    // TransformBatch as well, so the codes are the same as encoding the vectors one at a time.
+    const auto block_rows = std::min(count, ENCODE_BATCH_ROTATE_ROWS);
+    Vector<float> rotated(block_rows * this->dim_, 0.0F, this->allocator_);
+    RaBitQEncodeWorkspace workspace(this->allocator_);
+    for (uint64_t begin = 0; begin < count; begin += block_rows) {
+        const auto rows = std::min(block_rows, count - begin);
+        rom_->TransformBatch(data + begin * this->original_dim_, rotated.data(), rows);
+        for (uint64_t i = 0; i < rows; ++i) {
+            auto* code = codes + (begin + i) * this->code_size_;
+            memset(code, 0, this->code_size_);
+            if (not this->encode_rotated(data + (begin + i) * this->original_dim_,
+                                         rotated.data() + i * this->dim_,
+                                         code,
+                                         nullptr,
+                                         nullptr,
+                                         workspace)) {
+                return false;
+            }
         }
     }
     return true;
@@ -3620,7 +3674,7 @@ RaBitQuantizer<metric>::TransformResidualQuery(const float* query, float* transf
     }
 
     std::fill(transformed_query, transformed_query + this->original_dim_, 0.0F);
-    this->rom_->Transform(pca_data.data(), transformed_query);
+    this->rotate_one(pca_data.data(), transformed_query);
     if (this->dim_ < this->original_dim_) {
         std::copy(pca_data.data() + this->dim_,
                   pca_data.data() + this->original_dim_,
@@ -3700,7 +3754,7 @@ RaBitQuantizer<metric>::TransformFusedQuery(const float* query,
         query_raw_norm = std::sqrt(query_raw_norm);
     }
     if (pca_dim_ == this->original_dim_ and query != transformed_query.data()) {
-        rom_->Transform(query, transformed_query.data());
+        rotate_one(query, transformed_query.data());
         return;
     }
     Vector<float> pca_data(this->original_dim_, 0, this->allocator_);
@@ -3714,7 +3768,7 @@ RaBitQuantizer<metric>::TransformFusedQuery(const float* query,
     } else {
         pca_data.assign(query, query + original_dim_);
     }
-    rom_->Transform(pca_data.data(), transformed_query.data());
+    rotate_one(pca_data.data(), transformed_query.data());
 }
 
 template <MetricType metric>
