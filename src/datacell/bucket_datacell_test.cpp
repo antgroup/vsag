@@ -841,6 +841,12 @@ TEST_CASE("BucketDataCell batch query preserves residual correction", "[ut][Buck
         auto computer = bucket->FactoryComputer(queries.data());
         for (uint64_t i = 0; i < bucket_ids.size(); ++i) {
             expected[i] = bucket->QueryOneById(computer, bucket_ids[i], offset_ids[i]);
+            const auto bias = bucket->PrepareQueryBias(computer, bucket_ids[i]);
+            REQUIRE(bias.has_value());
+            REQUIRE(bucket->QueryOneWithBias(computer, bucket_ids[i], offset_ids[i], bias) ==
+                    expected[i]);
+            REQUIRE(bucket->QueryOneWithBias(
+                        computer, bucket_ids[i], offset_ids[i], std::nullopt) == expected[i]);
         }
         bucket->Query(actual.data(),
                       computer,
@@ -1458,6 +1464,30 @@ TEST_CASE("BucketInterface default append inserts one vector at a time",
         appended->GetCodesById(1, offset, actual_code.data());
         REQUIRE(expected_code == actual_code);
     }
+}
+
+TEST_CASE("BucketDataCell rejects reduced RaBitQ dimensions only for residuals",
+          "[ut][BucketDataCell][residual][pca]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 128;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto make_bucket = [&](bool residual, int pca_dim) {
+        auto json = JsonType::Parse(R"({
+            "io_params": {"type": "memory_io"},
+            "quantization_params": {"type": "rabitq", "rabitq_bits_per_dim_query": 32,
+                                    "rabitq_bits_per_dim_base": 1},
+            "buckets_count": 2, "use_residual": true
+        })");
+        json["use_residual"].SetBool(residual);
+        json["quantization_params"]["pca_dim"].SetInt(pca_dim);
+        auto param = std::make_shared<BucketDataCellParameter>();
+        param->FromJson(json);
+        return BucketInterface::MakeInstance(param, common);
+    };
+    REQUIRE_THROWS_AS(make_bucket(true, 32), VsagException);
+    REQUIRE(make_bucket(false, 32) != nullptr);
+    REQUIRE(make_bucket(true, 128) != nullptr);
 }
 
 TEST_CASE("BucketDataCell supports RabitQ", "[ut][BucketDataCell]") {

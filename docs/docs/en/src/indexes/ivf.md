@@ -97,7 +97,7 @@ Build-time parameters live under `index_param`. See
 | `rabitq_use_fht` | bool | `false` | Enable FHT rotation before `rabitq` binarization |
 | `fast_encode_rabitq` | bool | `true` | Use CAQ fast construction for multi-bit `rabitq`; set to `false` for exact encoding |
 | `fast_encode_rabitq_rounds` | int | `6` | CAQ adjustment rounds; allowed range is `[1, 32]` |
-| `use_residual` | bool | `false` | Encode vectors relative to their IVF bucket centroid (`x-c`). |
+| `use_residual` | bool | `false` | Encode vectors relative to their IVF bucket centroid (`x-c`). Standard RaBitQ with residuals requires the original dimension; omit `rabitq_pca_dim` or disable dimensionality reduction. |
 | `saq_avg_bits` | float | `4.0` | SAQ average record bits per dimension, in `[1, 8]` |
 | `saq_segment_count` | int | `0` | SAQ segment count; `0` selects boundaries dynamically |
 | `saq_random_rotation` | bool | `true` | Apply an independent orthogonal rotation inside each SAQ segment |

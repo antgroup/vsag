@@ -38,6 +38,11 @@ public:
 public:
     BucketIdType first_order_buckets_count{100};
     BucketIdType second_order_buckets_count{100};
+
+    BucketIdType
+    GetBucketCount() const {
+        return first_order_buckets_count * second_order_buckets_count;
+    }
 };
 
 using GNOIMIParameterPtr = std::shared_ptr<GNOIMIParameter>;
