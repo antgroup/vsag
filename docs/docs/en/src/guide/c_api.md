@@ -5,9 +5,12 @@ the C++ API and is the base for language bindings (`pyvsag` is built on it) and 
 that want opaque handles and plain C functions. The header can be included from C and C++.
 
 `libvsag_c` (shared library, built with `ENABLE_PYBINDS=ON`) exports only `vsag_*` symbols.
-The C API is versioned with `VSAG_C_API_VERSION`, currently `2`; a binding should compare it with
+The C API is versioned with `VSAG_C_API_VERSION`, currently `3`; a binding should compare it with
 `vsag_c_api_version()` when it loads the library. Version 2 added the inspection, analysis and
-file-loading functions described below; version 1 had none of them.
+file-loading functions described below; version 1 had none of them. Version 3 added the
+build/add entry points that return failed IDs, the `VSAG_FILE_IO_PREFIX` message prefix used to
+report serialize/deserialize file-I/O failures, and clarified the `k`/empty-index contract of
+`vsag_index_knn_search`.
 
 A standalone C archive for Linux x86_64 (`vsag-c-<version>-linux-x86_64.tar.gz`) ships the
 C headers, `libvsag_c.so` and their runtime requirements, so a pure C program can consume
