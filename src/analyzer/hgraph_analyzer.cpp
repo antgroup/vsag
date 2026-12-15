@@ -16,20 +16,26 @@
 #include "hgraph_analyzer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "datacell/rabitq_split_datacell.h"
 #include "impl/heap/standard_heap.h"
+#include "inner_string_params.h"
 #include "simd/basic_func.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
 #include "simd/normalize.h"
 #include "utils/half_input.h"
+#include "utils/search_threshold.h"
+#include "vsag/constants.h"
 
 namespace vsag {
 
@@ -91,6 +97,106 @@ mark_duplicate_ids(const GraphInterfacePtr& graph,
             }
         }
     }
+}
+
+/// Causes of one missed reference neighbor, derived from the recorded reasoning trace only.
+enum class MissedRecallCause : uint8_t {
+    NEVER_REACHED = 0,
+    EVICTED_FROM_CANDIDATES,
+    LOST_IN_REORDER,
+    TOPK_CUT,
+    UNKNOWN,
+};
+
+const char*
+missed_recall_cause_name(MissedRecallCause cause) {
+    switch (cause) {
+        case MissedRecallCause::NEVER_REACHED:
+            return "never_reached";
+        case MissedRecallCause::EVICTED_FROM_CANDIDATES:
+            return "evicted_from_candidates";
+        case MissedRecallCause::LOST_IN_REORDER:
+            return "lost_in_reorder";
+        case MissedRecallCause::TOPK_CUT:
+            return "topk_cut";
+        case MissedRecallCause::UNKNOWN:
+            break;
+    }
+    return "unknown";
+}
+
+/// Flags the reasoning report records for one expected label the search did not return. The
+/// eviction flags the report carries are informational: the cause is read from the candidate pool
+/// probe, because the search also drops candidates without recording an eviction.
+struct MissedTraceFlags {
+    bool visited{false};
+    int32_t visited_at_hop{-1};
+    bool filter_rejected{false};
+};
+
+/// The evidence a reasoning report gives about the expected labels it missed.
+struct ReasoningEvidence {
+    bool trusted{false};
+    std::unordered_map<int64_t, MissedTraceFlags> traces;
+};
+
+/// The report is trusted only when the search succeeded and the route records its events. Only
+/// the plain bottom-graph traversal tags visits, so the MCI, hybrid traversal and brute-force
+/// routes cannot explain a miss and their evidence is discarded. Every label the report lists was
+/// missed by definition, so the flags read here describe missed targets.
+ReasoningEvidence
+read_reasoning_evidence(const std::string& reasoning_report, const std::string& statistics) {
+    ReasoningEvidence evidence;
+    const auto report = nlohmann::json::parse(reasoning_report, nullptr, false);
+    if (report.is_discarded() or not report.is_object()) {
+        return evidence;
+    }
+    const auto meta = report.find("meta");
+    if (meta == report.end() or not meta->is_object()) {
+        return evidence;
+    }
+    const auto status = meta->find("status");
+    if (status == meta->end() or not status->is_string() or status->get<std::string>() != "ok") {
+        return evidence;
+    }
+    const auto route_stats = nlohmann::json::parse(statistics, nullptr, false);
+    if (not route_stats.is_discarded() and route_stats.is_object()) {
+        const auto route = route_stats.find("mci_hybrid_route");
+        if (route != route_stats.end() and route->is_string()) {
+            const auto name = route->get<std::string>();
+            if (name != "hgraph" and name != "disabled") {
+                return evidence;
+            }
+        }
+    }
+    const auto analysis = report.find("expected_analysis");
+    if (analysis == report.end() or not analysis->is_object()) {
+        return evidence;
+    }
+    const auto missed = analysis->find("missed_targets");
+    if (missed == analysis->end() or not missed->is_array()) {
+        return evidence;
+    }
+    try {
+        for (const auto& item : *missed) {
+            if (not item.is_object()) {
+                continue;
+            }
+            const auto label = item.find("label");
+            if (label == item.end() or not label->is_number_integer()) {
+                continue;
+            }
+            MissedTraceFlags flags;
+            flags.visited = item.value("was_visited", false);
+            flags.visited_at_hop = item.value("visited_at_hop", -1);
+            flags.filter_rejected = item.value("filter_rejected", false);
+            evidence.traces[label->get<int64_t>()] = flags;
+        }
+    } catch (const std::exception&) {
+        return ReasoningEvidence{};
+    }
+    evidence.trusted = true;
+    return evidence;
 }
 
 }  // namespace
@@ -476,6 +582,7 @@ HGraphAnalyzer::SetQuery(const DatasetPtr& query) {
         query_ground_truth_.clear();
         query_search_result_.clear();
     }
+    groundtruth_exclusions_.clear();
     query_sample_size_ = query->GetNumElements();
     query_sample_ids_.resize(query_sample_size_);
     query_sample_datas_.resize(static_cast<std::vector<float>::size_type>(query_sample_size_) *
@@ -750,26 +857,40 @@ HGraphAnalyzer::import_supplied_groundtruth() {
     CHECK_ARGUMENT(ids != nullptr, "hgraph analyze ground truth must carry ids");
     CHECK_ARGUMENT(distances != nullptr, "hgraph analyze ground truth must carry distances");
     // Rows are sorted nearest-first, so keep only the first topk entries that survive the filter
-    // and exist in the index; a wider file then scores exactly like an exact-width one.
+    // and exist in the index; a wider file then scores exactly like an exact-width one. Entries
+    // scanned before the cut are counted so missed-recall attribution can report them as
+    // excluded instead of missed.
     const auto max_entries = static_cast<uint64_t>(topk_);
+    groundtruth_exclusions_.clear();
+    groundtruth_exclusions_.reserve(static_cast<uint64_t>(query_sample_size_));
     for (uint64_t i = 0; i < query_sample_size_; ++i) {
         DistHeapPtr heap = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
         uint64_t kept = 0;
+        SuppliedGroundtruthExclusions exclusions;
         for (uint64_t j = 0; j < groundtruth_dim and kept < max_entries; ++j) {
             const auto offset = i * groundtruth_dim + j;
             const auto label = ids[offset];
-            // Padding ids (-1, see save_query_groundtruth) are not live labels and are skipped
-            // here like any other label missing from the index.
             const auto lookup = hgraph_->label_table_->TryGetIdByLabel(label);
             if (not lookup.first) {
+                // Padding ids (-1, see save_query_groundtruth) are placeholders, not removed
+                // labels; a live label -1 is found above and scored normally.
+                if (label != -1) {
+                    exclusions.removed++;
+                }
                 continue;
             }
             if (reference_filter_ != nullptr and not reference_filter_->CheckValid(lookup.second)) {
+                if (hgraph_->label_table_->IsRemoved(lookup.second)) {
+                    exclusions.removed++;
+                } else {
+                    exclusions.filtered_out++;
+                }
                 continue;
             }
             heap->Push({distances[offset], static_cast<InnerIdType>(lookup.second)});
             kept++;
         }
+        groundtruth_exclusions_.push_back(exclusions);
         query_ground_truth_.insert({query_sample_ids_[i], heap});
     }
 }
@@ -894,6 +1015,398 @@ HGraphAnalyzer::GetBaseSearchTimeCost(const std::string& search_param) {
     return base_search_time_ms_;
 }
 
+std::vector<std::pair<LabelType, float>>
+HGraphAnalyzer::collect_reference_labels(InnerIdType sample_id) const {
+    std::vector<std::pair<LabelType, float>> labels;
+    const auto& heap = query_ground_truth_.at(sample_id);
+    if (heap == nullptr or heap->Size() == 0) {
+        return labels;
+    }
+    std::vector<std::pair<float, InnerIdType>> ordered(heap->GetData(),
+                                                       heap->GetData() + heap->Size());
+    std::sort(ordered.begin(), ordered.end());
+    labels.reserve(ordered.size());
+    for (const auto& entry : ordered) {
+        const auto inner_id = entry.second;
+        if (hgraph_->label_table_->IsRemoved(inner_id)) {
+            continue;
+        }
+        if (reference_filter_ != nullptr and not reference_filter_->CheckValid(inner_id)) {
+            continue;
+        }
+        labels.emplace_back(hgraph_->label_table_->GetLabelById(inner_id), entry.first);
+    }
+    return labels;
+}
+
+std::vector<float>
+HGraphAnalyzer::distances_by_label(const DatasetPtr& query,
+                                   const std::vector<LabelType>& labels,
+                                   bool precise) const {
+    std::vector<float> distances(labels.size(), std::numeric_limits<float>::quiet_NaN());
+    if (labels.empty()) {
+        return distances;
+    }
+    const auto& index = static_cast<const InnerIndexInterface&>(*hgraph_);
+    const auto result = index.CalcDistancesById(
+        query, labels.data(), static_cast<int64_t>(labels.size()), precise, -1);
+    if (result == nullptr) {
+        return distances;
+    }
+    const auto* values = result->GetDistances();
+    if (values == nullptr) {
+        return distances;
+    }
+    const auto* valids = result->GetValids();
+    for (uint64_t i = 0; i < labels.size(); ++i) {
+        if (valids != nullptr and not valids[i]) {
+            continue;
+        }
+        distances[i] = values[i];
+    }
+    return distances;
+}
+
+JsonType
+HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
+    calculate_query_groundtruth();
+    const auto& limits = analyze_options_.missed_recall;
+    const uint64_t analyzed = std::min<uint64_t>(limits.max_queries, query_sample_size_);
+    const uint64_t max_details = limits.max_details;
+
+    const char* source = supplied_groundtruth_ != nullptr ? "groundtruth"
+                         : supplied_base_ != nullptr      ? "base"
+                                                          : "index";
+
+    // Quantization can only be blamed when the reference is exact and the index keeps a lossless
+    // precise copy (reorder codes or a stored raw vector) separate from the quantized codes its
+    // search ranks with.
+    const auto precise_codes = hgraph_->get_precise_codes();
+    const bool lossless_precise_copy =
+        precise_codes != nullptr and precise_codes != hgraph_->basic_flatten_codes_ and
+        CodesAreLossless(precise_codes, hgraph_->data_type_, hgraph_->metric_);
+    const bool lossy_search_codes =
+        hgraph_->basic_flatten_codes_ != nullptr and
+        not CodesAreLossless(hgraph_->basic_flatten_codes_, hgraph_->data_type_, hgraph_->metric_);
+    std::string quantization_reason;
+    bool evaluate_quantization = false;
+    if (reference_ != analysis_reference::kExact) {
+        quantization_reason = "the recall reference is not exact";
+    } else if (not lossless_precise_copy) {
+        quantization_reason =
+            "hgraph keeps no lossless precise copy separate from its search codes";
+    } else if (not lossy_search_codes) {
+        quantization_reason = "the search codes are lossless";
+    } else {
+        evaluate_quantization = true;
+    }
+
+    // Causes are read from the candidate pool the bottom-graph search hands to reorder, not from
+    // the recorded eviction flags: the searcher never admits a neighbor whose distance does not
+    // beat a full pool (it records the visit but no eviction), and the reorder stage drops the
+    // candidates it cannot push into its bounded heap without recording that either.
+    //
+    // The pool is reproduced with one more single-query search of the same width and with reorder
+    // disabled, so that search returns the pre-reorder pool itself instead of the reranked result.
+    // Routes that keep their own pool, or trim it after the traversal, cannot be reproduced this
+    // way and stay `unknown`:
+    //   * duplicate-capable indexes truncate the entry point duplicates without recording it,
+    //   * the conjugate enhancement rebuilds the result heap from labels,
+    //   * the fused RaBitQ searcher and the parallel searcher keep their own pools,
+    //   * a distance threshold drops results after the traversal without recording them,
+    //   * the distance early stop makes the traversal depend on k, which the probe raises to the
+    //     pool width; the same applies to the minimum result count that drives the rescue of
+    //     filter-rejected bridges, which can only diverge while the pool is under-filled, i.e. when
+    //     it never filled up and therefore never rejected or evicted a candidate.
+    // Every other route (MCI, hybrid, brute force) is rejected per query from the search
+    // statistics. A query whose returned labels are not all inside the probed pool is `unknown`.
+    const auto search_params = HGraphSearchParameters::FromJson(request.params_str_);
+    const auto threshold = ParseSearchThreshold(request.params_str_);
+    // The parallel searcher scores candidates without recording visits, and a duplicate-capable
+    // index pushes duplicate labels into the result heap without visiting them, so an unvisited
+    // flag from either is no evidence that a target was never reached.
+    const bool visits_recorded =
+        search_params.parallel_search_thread_count <= 1 and not hgraph_->support_duplicate_;
+    // The bottom-graph searcher clamps k to the element count and keeps `max(ef_search, k)`
+    // candidates. It shrinks that pool only when `topk_factor > 1`, which the reproducibility gate
+    // below excludes, so this is the pool handed to reorder (hgraph_search.cpp:
+    // base_search_param.ef / base_search_param.topk).
+    const auto k = std::min<int64_t>(std::max<int64_t>(topk_, 1), hgraph_->GetNumElements());
+    const uint64_t pool_size = std::max<uint64_t>(static_cast<uint64_t>(search_params.ef_search),
+                                                  static_cast<uint64_t>(k));
+    const bool pool_reproducible =
+        not hgraph_->support_duplicate_ and not hgraph_->use_conjugate_graph_ and
+        hgraph_->rabitq_fused_datacell_ == nullptr and
+        search_params.parallel_search_thread_count <= 1 and not request.threshold_.has_value() and
+        not threshold.has_value() and search_params.topk_factor <= 1.0F and
+        search_params.DistanceEarlyStopAlpha(pool_size, k) <= 0.0F and
+        // Random skipping and a timeout make each traversal differ, so a probe cannot replay one.
+        search_params.skip_strategy_type != FilterSearchSkipStrategyType::RANDOM and
+        not search_params.enable_time_record and
+        // The search ignores hops_limit unless it exceeds ef_search; raising ef_search for the
+        // probe must not switch the limit off.
+        (search_params.hops_limit > static_cast<uint64_t>(search_params.ef_search)) ==
+            (search_params.hops_limit > pool_size);
+    // Reorder reranks the pool and trims it to k, either with the precise codes or, for the
+    // one-bit RaBitQ search, with the base codes.
+    const bool reorder_ran = search_params.enable_reorder and
+                             (hgraph_->use_reorder_ or search_params.rabitq_one_bit_search);
+    std::string pool_probe_params;
+    if (pool_reproducible) {
+        // Pinning ef_search to the pool width keeps the traversal width of the probe equal to the
+        // reasoning search's, so the probe differs only in the top-k cut and in reorder.
+        auto probe_json = JsonType::Parse(request.params_str_);
+        probe_json[INDEX_TYPE_HGRAPH][HGRAPH_PARAMETER_EF_RUNTIME].SetInt(
+            static_cast<int64_t>(pool_size));
+        probe_json[INDEX_TYPE_HGRAPH][SEARCH_PARAM_ENABLE_REORDER].SetBool(false);
+        pool_probe_params = probe_json.Dump();
+    }
+
+    uint64_t excluded_removed = 0;
+    uint64_t excluded_filtered_out = 0;
+    for (uint64_t row = 0; row < analyzed and row < groundtruth_exclusions_.size(); ++row) {
+        excluded_removed += groundtruth_exclusions_[row].removed;
+        excluded_filtered_out += groundtruth_exclusions_[row].filtered_out;
+    }
+
+    struct ProbedLabel {
+        LabelType label{0};
+        bool eligible{false};
+        bool returned{false};
+    };
+
+    uint64_t expected_total = 0;
+    uint64_t missed_total = 0;
+    uint64_t quantization_contributors = 0;
+    std::array<uint64_t, 5> cause_counts{};
+    JsonType samples = JsonType::Parse("[]");
+    uint64_t sample_count = 0;
+
+    uint64_t attributed = 0;
+    for (uint64_t row = 0; row < analyzed; ++row) {
+        const auto references = collect_reference_labels(query_sample_ids_[row]);
+        std::vector<LabelType> eligible;
+        eligible.reserve(references.size());
+        for (const auto& reference : references) {
+            eligible.push_back(reference.first);
+        }
+        expected_total += eligible.size();
+        if (eligible.empty()) {
+            // Without reference neighbors nothing can be missed and the reasoning search is moot.
+            continue;
+        }
+        attributed++;
+        auto query = make_query_dataset(query_sample_datas_.data() + row * dim_);
+
+        SearchRequest reasoning_request;
+        reasoning_request.query_ = query;
+        reasoning_request.topk_ = topk_;
+        reasoning_request.params_str_ = request.params_str_;
+        reasoning_request.filter_ = filter_;
+        reasoning_request.threshold_ = threshold;
+        reasoning_request.expected_labels_.assign(eligible.begin(), eligible.end());
+        const DatasetPtr result = hgraph_->SearchWithRequest(reasoning_request);
+        CHECK_ARGUMENT(result != nullptr,
+                       "hgraph missed-recall analysis search returned no dataset");
+
+        // Hits and misses come from the measured search behind recall_query. The replay only
+        // supplies evidence, and only when it returned the same labels: random skipping or a
+        // timeout can make it diverge, and its trace then describes a different search.
+        const auto* result_ids = result->GetIds();
+        const auto result_dim = result_ids == nullptr ? 0 : result->GetDim();
+        std::unordered_set<LabelType> replayed(result_ids, result_ids + result_dim);
+        std::vector<LabelType> measured;
+        const auto measured_found = query_search_result_.find(query_sample_ids_[row]);
+        if (measured_found != query_search_result_.end()) {
+            measured.assign(measured_found->second.begin(), measured_found->second.end());
+        } else {
+            measured.assign(result_ids, result_ids + result_dim);
+        }
+        const std::unordered_set<LabelType> returned(measured.begin(), measured.end());
+        const bool replay_matches = replayed == returned;
+
+        std::vector<ProbedLabel> probed;
+        probed.reserve(eligible.size() + measured.size());
+        std::unordered_map<LabelType, uint64_t> probed_index;
+        for (const auto label : eligible) {
+            probed_index.emplace(label, probed.size());
+            probed.push_back({label, true, returned.count(label) != 0});
+        }
+        for (const auto label : measured) {
+            if (probed_index.find(label) != probed_index.end()) {
+                continue;
+            }
+            probed_index.emplace(label, probed.size());
+            probed.push_back({label, false, true});
+        }
+
+        // The pool probe reproduces the pre-reorder candidate pool of the reasoning search: same
+        // query, filter, threshold and traversal width, but the result size is raised to the pool
+        // width and reorder is off, so the pool is returned as-is instead of being reranked.
+        bool pool_valid = false;
+        std::unordered_set<LabelType> pool;
+        bool has_miss = false;
+        for (uint64_t i = 0; i < probed.size() and not has_miss; ++i) {
+            has_miss = probed[i].eligible and not probed[i].returned;
+        }
+        if (has_miss and pool_reproducible and replay_matches) {
+            SearchRequest probe_request;
+            probe_request.query_ = query;
+            probe_request.topk_ = static_cast<int64_t>(pool_size);
+            probe_request.params_str_ = pool_probe_params;
+            probe_request.filter_ = filter_;
+            probe_request.threshold_ = threshold;
+            const DatasetPtr pool_result = hgraph_->SearchWithRequest(probe_request);
+            CHECK_ARGUMENT(pool_result != nullptr,
+                           "hgraph missed-recall pool probe returned no dataset");
+            const auto* pool_ids = pool_result->GetIds();
+            const auto pool_dim = pool_result->GetDim();
+            if (pool_ids != nullptr and pool_dim > 0) {
+                pool.reserve(static_cast<uint64_t>(pool_dim));
+                for (int64_t i = 0; i < pool_dim; ++i) {
+                    if (pool_ids[i] >= 0) {
+                        pool.insert(pool_ids[i]);
+                    }
+                }
+            }
+            // Reorder only reranks the pool, so every label the reasoning search returned must be
+            // in it. Otherwise the probe did not reproduce this query's pool and its misses cannot
+            // be classified from it.
+            pool_valid = true;
+            for (const auto label : returned) {
+                if (pool.find(label) == pool.end()) {
+                    pool_valid = false;
+                    break;
+                }
+            }
+        }
+
+        std::vector<LabelType> labels;
+        labels.reserve(probed.size());
+        for (const auto& item : probed) {
+            labels.push_back(item.label);
+        }
+        const auto quantized_distances = distances_by_label(query, labels, false);
+        // Precise codes are only exact when quantization is evaluated; the reported true distance
+        // of a miss comes from the reference itself.
+        const auto exact_distances = evaluate_quantization
+                                         ? distances_by_label(query, labels, true)
+                                         : std::vector<float>(labels.size(), 0.0F);
+
+        // The returned results define the cut the missed targets lost against.
+        float max_returned_quantized = -std::numeric_limits<float>::infinity();
+        float max_returned_exact = -std::numeric_limits<float>::infinity();
+        for (uint64_t i = 0; i < probed.size(); ++i) {
+            if (not probed[i].returned) {
+                continue;
+            }
+            max_returned_quantized = std::max(max_returned_quantized, quantized_distances[i]);
+            max_returned_exact = std::max(max_returned_exact, exact_distances[i]);
+        }
+
+        const auto evidence =
+            read_reasoning_evidence(result->GetReasoning(), result->GetStatistics());
+
+        for (uint64_t i = 0; i < probed.size(); ++i) {
+            if (not probed[i].eligible or probed[i].returned) {
+                continue;
+            }
+            missed_total++;
+            const MissedTraceFlags* trace = nullptr;
+            if (evidence.trusted and visits_recorded and replay_matches) {
+                const auto found = evidence.traces.find(probed[i].label);
+                if (found != evidence.traces.end()) {
+                    trace = &found->second;
+                }
+            }
+            MissedRecallCause cause = MissedRecallCause::UNKNOWN;
+            bool visited = false;
+            int32_t visited_at_hop = -1;
+            if (trace != nullptr) {
+                visited = trace->visited;
+                visited_at_hop = trace->visited_at_hop;
+                if (not trace->visited) {
+                    cause = MissedRecallCause::NEVER_REACHED;
+                } else if (trace->filter_rejected) {
+                    cause = MissedRecallCause::UNKNOWN;
+                } else if (pool_valid) {
+                    // Only the pool membership decides which stage dropped the neighbor: the
+                    // eviction flags miss the neighbors a full pool never admits and the
+                    // candidates the reorder stage does not push into its own heap.
+                    if (pool.find(probed[i].label) == pool.end()) {
+                        cause = MissedRecallCause::EVICTED_FROM_CANDIDATES;
+                    } else if (reorder_ran) {
+                        cause = MissedRecallCause::LOST_IN_REORDER;
+                    } else {
+                        cause = MissedRecallCause::TOPK_CUT;
+                    }
+                }
+            }
+            cause_counts[static_cast<uint64_t>(cause)]++;
+
+            const float quantized_distance = quantized_distances[i];
+            bool contributor = false;
+            if (evaluate_quantization) {
+                contributor = quantized_distance > max_returned_quantized and
+                              exact_distances[i] <= max_returned_exact;
+                if (contributor) {
+                    quantization_contributors++;
+                }
+            }
+
+            if (sample_count < max_details) {
+                JsonType sample;
+                sample["query_index"].SetUint64(row);
+                sample["label"].SetInt64(probed[i].label);
+                sample["cause"].SetString(missed_recall_cause_name(cause));
+                // An approximate reference only knows the quantized distance, so the exact one
+                // is reported as unavailable by omitting it.
+                if (reference_ == analysis_reference::kExact) {
+                    sample["true_distance"].SetFloat(references[i].second);
+                }
+                sample["quantized_distance"].SetFloat(quantized_distance);
+                sample["visited"].SetBool(visited);
+                sample["visited_at_hop"].SetInt(visited_at_hop);
+                if (evaluate_quantization) {
+                    sample["quantization_contributor"].SetBool(contributor);
+                }
+                samples.AppendJson(sample);
+                sample_count++;
+            }
+        }
+    }
+
+    JsonType missed_recall;
+    missed_recall["reference"]["type"].SetString(reference_);
+    missed_recall["reference"]["source"].SetString(source);
+    missed_recall["queries_analyzed"].SetUint64(attributed);
+    missed_recall["expected_total"].SetUint64(expected_total);
+    missed_recall["missed_total"].SetUint64(missed_total);
+    missed_recall["excluded"]["removed"].SetUint64(excluded_removed);
+    missed_recall["excluded"]["filtered_out"].SetUint64(excluded_filtered_out);
+    constexpr std::array<MissedRecallCause, 5> cause_order{
+        MissedRecallCause::NEVER_REACHED,
+        MissedRecallCause::EVICTED_FROM_CANDIDATES,
+        MissedRecallCause::LOST_IN_REORDER,
+        MissedRecallCause::TOPK_CUT,
+        MissedRecallCause::UNKNOWN,
+    };
+    for (const auto cause : cause_order) {
+        const auto count = cause_counts[static_cast<uint64_t>(cause)];
+        const auto ratio =
+            missed_total == 0 ? 0.0F : static_cast<float>(count) / static_cast<float>(missed_total);
+        missed_recall["summary"][missed_recall_cause_name(cause)]["count"].SetUint64(count);
+        missed_recall["summary"][missed_recall_cause_name(cause)]["ratio"].SetFloat(ratio);
+    }
+    missed_recall["quantization"]["evaluated"].SetBool(evaluate_quantization);
+    missed_recall["quantization"]["contributor_count"].SetUint64(quantization_contributors);
+    if (not evaluate_quantization) {
+        missed_recall["quantization"]["reason"].SetString(quantization_reason);
+    }
+    missed_recall["samples"].SetJson(samples);
+    return missed_recall;
+}
+
 JsonType
 HGraphAnalyzer::GetStats() {
     JsonType stats;
@@ -980,6 +1493,9 @@ HGraphAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
         GetQueryQuantizationInversionRatio(request.params_str_));
     if (not analyze_options_.save_groundtruth_path.empty() and supplied_groundtruth_ == nullptr) {
         save_query_groundtruth();
+    }
+    if (analyze_options_.HasMissedRecall()) {
+        stats["missed_recall"].SetJson(AnalyzeMissedRecall(request));
     }
     SetAnalysisReference(stats, reference_);
     return stats;

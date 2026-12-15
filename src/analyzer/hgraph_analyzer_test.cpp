@@ -22,7 +22,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -244,6 +246,149 @@ analyze(const vsag::IndexPtr& index,
     request.filter_ = filter;
     request.enable_filter_ = filter != nullptr;
     return vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+}
+
+std::vector<float>
+make_uniform_vectors(uint64_t count, int64_t dim, uint64_t seed) {
+    std::vector<float> vectors(count * static_cast<uint64_t>(dim));
+    uint64_t state = seed * 0x9E3779B97F4A7C15ULL + 1;
+    for (auto& value : vectors) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        value = static_cast<float>((state >> 40) % 1000ULL) / 1000.0F;
+    }
+    return vectors;
+}
+
+vsag::IndexPtr
+make_param_index(int64_t dim, const std::string& index_param) {
+    const auto params =
+        fmt::format(R"({{"dtype":"float32","metric_type":"l2","dim":{},"index_param":{{{}}}}})",
+                    dim,
+                    index_param);
+    auto created = vsag::Factory::CreateIndex("hgraph", params);
+    REQUIRE(created.has_value());
+    return created.value();
+}
+
+vsag::DatasetPtr
+make_dataset(const std::vector<float>& data,
+             int64_t count,
+             int64_t dim,
+             std::vector<int64_t>& ids) {
+    ids.resize(static_cast<uint64_t>(count));
+    for (int64_t i = 0; i < count; ++i) {
+        ids[static_cast<uint64_t>(i)] = i;
+    }
+    return vsag::Dataset::Make()
+        ->NumElements(count)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->Float32Vectors(data.data())
+        ->Owner(false);
+}
+
+void
+write_base_file(const std::string& path,
+                const std::vector<float>& data,
+                int64_t count,
+                int64_t dim) {
+    const auto rows = static_cast<uint32_t>(count);
+    const auto d = static_cast<uint32_t>(dim);
+    std::ofstream out(path, std::ios::binary | std::ios::out | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+    out.write(reinterpret_cast<const char*>(&d), sizeof(d));
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(sizeof(float) * data.size()));
+}
+
+float
+distance_to_label(const std::vector<float>& data, int64_t dim, int64_t label, const float* query) {
+    float distance = 0.0F;
+    for (int64_t d = 0; d < dim; ++d) {
+        const float diff = data[static_cast<uint64_t>(label * dim + d)] - query[d];
+        distance += diff * diff;
+    }
+    return distance;
+}
+
+std::vector<std::pair<float, int64_t>>
+brute_force_all(const std::vector<float>& data, int64_t count, int64_t dim, const float* query) {
+    std::vector<std::pair<float, int64_t>> scored;
+    scored.reserve(static_cast<uint64_t>(count));
+    for (int64_t id = 0; id < count; ++id) {
+        scored.emplace_back(distance_to_label(data, dim, id, query), id);
+    }
+    std::sort(scored.begin(), scored.end());
+    return scored;
+}
+
+void
+save_groundtruth(const std::string& path,
+                 int64_t rows,
+                 int64_t dim,
+                 const std::vector<int64_t>& ids,
+                 const std::vector<float>& distances) {
+    auto groundtruth = vsag::Dataset::Make()
+                           ->NumElements(rows)
+                           ->Dim(dim)
+                           ->Ids(const_cast<int64_t*>(ids.data()))
+                           ->Distances(const_cast<float*>(distances.data()))
+                           ->Owner(false);
+    REQUIRE(vsag::SaveGroundTruth(path, groundtruth).has_value());
+}
+
+vsag::JsonType
+analyze_full(const vsag::IndexPtr& index,
+             const std::vector<float>& queries,
+             int64_t query_count,
+             int64_t dim,
+             int64_t topk,
+             const std::string& params,
+             const vsag::FilterPtr& filter = nullptr) {
+    vsag::SearchRequest request;
+    request.query_ = vsag::Dataset::Make()
+                         ->NumElements(query_count)
+                         ->Dim(dim)
+                         ->Float32Vectors(const_cast<float*>(queries.data()))
+                         ->Owner(false);
+    request.topk_ = topk;
+    request.params_str_ = params;
+    request.filter_ = filter;
+    request.enable_filter_ = filter != nullptr;
+    return vsag::JsonType::Parse(index->AnalyzeIndexBySearch(request));
+}
+
+/// Labels returned by one single-query search. Called with the candidate-pool width and reorder
+/// disabled this is the pre-reorder pool an analyzed search works from.
+std::unordered_set<int64_t>
+search_labels(const vsag::IndexPtr& index,
+              const float* query,
+              int64_t topk,
+              const std::string& params_str,
+              int64_t dim) {
+    auto query_dataset =
+        vsag::Dataset::Make()->NumElements(1)->Dim(dim)->Float32Vectors(query)->Owner(false);
+    auto result = index->KnnSearch(query_dataset, topk, params_str, vsag::FilterPtr{});
+    REQUIRE(result.has_value());
+    std::unordered_set<int64_t> labels;
+    const auto* ids = result.value()->GetIds();
+    for (int64_t i = 0; i < result.value()->GetDim(); ++i) {
+        if (ids[i] >= 0) {
+            labels.insert(ids[i]);
+        }
+    }
+    return labels;
+}
+
+/// Sum of the five cause buckets of one `missed_recall` object.
+uint64_t
+missed_cause_total(const vsag::JsonType& missed) {
+    uint64_t total = 0;
+    for (const auto* name :
+         {"never_reached", "evicted_from_candidates", "lost_in_reorder", "topk_cut", "unknown"}) {
+        total += missed["summary"][name]["count"].GetUint64();
+    }
+    return total;
 }
 
 }  // namespace
@@ -1013,4 +1158,878 @@ TEST_CASE("HGraph analysis uses an exact cosine reference for supplied base vect
                 nullptr);
     REQUIRE(stats["_analysis"]["reference"].GetString() == "exact");
     REQUIRE(stats["recall_query"].GetFloat() == Catch::Approx(expected_recall).epsilon(0.0001));
+}
+
+TEST_CASE("HGraph missed-recall analysis reports the documented schema", "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 300;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 10;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 3);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    TempFile base_file("missed_recall_base");
+    write_base_file(base_file.Path(), vectors, count, dim);
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq8",)"
+                         R"("build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Train(base).has_value());
+    REQUIRE(index->Build(base).has_value());
+
+    const auto params = [&base_file](const std::string& search, const std::string& missed) {
+        return fmt::format(R"({{"hgraph":{{"ef_search":{}}},"analyze":{{"base_path":"{}",)"
+                           R"("missed_recall":{{{}}}}}}})",
+                           search,
+                           base_file.Path(),
+                           missed);
+    };
+
+    SECTION("Disabled by default") {
+        const auto stats =
+            analyze_full(index, queries, query_count, dim, topk, params("8", R"("enable":false)"));
+        REQUIRE_FALSE(stats.Contains("missed_recall"));
+        REQUIRE_FALSE(stats["_analysis"]["skipped"].Contains("missed_recall"));
+    }
+
+    SECTION("Enabled with the defaults") {
+        const auto stats =
+            analyze_full(index, queries, query_count, dim, topk, params("1", R"("enable":true)"));
+        REQUIRE(stats.Contains("missed_recall"));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["reference"]["type"].GetString() == "exact");
+        REQUIRE(missed["reference"]["source"].GetString() == "base");
+        REQUIRE(missed["queries_analyzed"].GetUint64() == static_cast<uint64_t>(query_count));
+        REQUIRE(missed["expected_total"].GetUint64() == static_cast<uint64_t>(query_count * topk));
+        REQUIRE(missed["missed_total"].GetUint64() > 0);
+        REQUIRE(missed["excluded"]["removed"].GetUint64() == 0);
+        REQUIRE(missed["excluded"]["filtered_out"].GetUint64() == 0);
+
+        float ratio_sum = 0.0F;
+        uint64_t count_sum = 0;
+        for (const auto* name : {"never_reached",
+                                 "evicted_from_candidates",
+                                 "lost_in_reorder",
+                                 "topk_cut",
+                                 "unknown"}) {
+            INFO("cause: " << name);
+            REQUIRE(missed["summary"].Contains(name));
+            count_sum += missed["summary"][name]["count"].GetUint64();
+            ratio_sum += missed["summary"][name]["ratio"].GetFloat();
+        }
+        REQUIRE(count_sum == missed["missed_total"].GetUint64());
+        REQUIRE(ratio_sum == Catch::Approx(1.0F).epsilon(0.0001));
+        REQUIRE(missed["samples"].IsArray());
+        REQUIRE(missed["samples"].GetInnerJson()->size() <= 20);
+        REQUIRE_FALSE(missed["samples"].GetInnerJson()->empty());
+        REQUIRE_FALSE(missed["quantization"]["evaluated"].GetBool());
+        REQUIRE(missed["quantization"]["reason"].GetString() ==
+                "hgraph keeps no lossless precise copy separate from its search codes");
+        for (const auto& sample : *missed["samples"].GetInnerJson()) {
+            REQUIRE(sample.contains("query_index"));
+            REQUIRE(sample.contains("label"));
+            REQUIRE(sample.contains("cause"));
+            REQUIRE(sample.contains("true_distance"));
+            REQUIRE(sample.contains("quantized_distance"));
+            REQUIRE(sample.contains("visited"));
+            REQUIRE(sample.contains("visited_at_hop"));
+            REQUIRE_FALSE(sample.contains("quantization_contributor"));
+        }
+    }
+
+    SECTION("Misses match the measured recall") {
+        const auto stats =
+            analyze_full(index, queries, query_count, dim, topk, params("1", R"("enable":true)"));
+        const auto missed = stats["missed_recall"];
+        const auto expected = missed["expected_total"].GetUint64();
+        REQUIRE(missed["missed_total"].GetUint64() > 0);
+        REQUIRE(static_cast<float>(expected - missed["missed_total"].GetUint64()) /
+                    static_cast<float>(expected) ==
+                Catch::Approx(stats["recall_query"].GetFloat()).epsilon(0.0001));
+    }
+
+    SECTION("Parallel search leaves every miss unknown") {
+        const auto stats = analyze_full(index,
+                                        queries,
+                                        query_count,
+                                        dim,
+                                        topk,
+                                        params(R"(1,"parallelism":4)", R"("enable":true)"));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["missed_total"].GetUint64() > 0);
+        REQUIRE(missed["summary"]["unknown"]["count"].GetUint64() ==
+                missed["missed_total"].GetUint64());
+    }
+
+    SECTION("max_queries limits the analyzed queries") {
+        const auto stats = analyze_full(index,
+                                        queries,
+                                        query_count,
+                                        dim,
+                                        topk,
+                                        params("1", R"("enable":true,"max_queries":1)"));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["queries_analyzed"].GetUint64() == 1);
+        REQUIRE(missed["expected_total"].GetUint64() <= static_cast<uint64_t>(topk));
+        REQUIRE(missed["samples"].GetInnerJson()->size() <= missed["missed_total"].GetUint64());
+    }
+
+    SECTION("max_details caps the samples") {
+        const auto no_samples = analyze_full(index,
+                                             queries,
+                                             query_count,
+                                             dim,
+                                             topk,
+                                             params("1", R"("enable":true,"max_details":0)"));
+        REQUIRE(no_samples["missed_recall"]["missed_total"].GetUint64() > 0);
+        REQUIRE(no_samples["missed_recall"]["samples"].GetInnerJson()->empty());
+
+        const auto two_samples = analyze_full(index,
+                                              queries,
+                                              query_count,
+                                              dim,
+                                              topk,
+                                              params("1", R"("enable":true,"max_details":2)"));
+        REQUIRE(two_samples["missed_recall"]["samples"].GetInnerJson()->size() <= 2);
+    }
+}
+
+TEST_CASE("HGraph missed-recall analysis excludes removed reference labels",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 120;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 5;
+    constexpr int64_t removed_label = 0;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"fp32",)"
+                         R"("build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Build(base).has_value());
+
+    // Every ground truth row starts with the label that is about to be removed.
+    std::vector<int64_t> gt_ids;
+    std::vector<float> gt_distances;
+    for (int64_t q = 0; q < query_count; ++q) {
+        const auto* query = queries.data() + q * dim;
+        gt_ids.push_back(removed_label);
+        gt_distances.push_back(distance_to_label(vectors, dim, removed_label, query));
+        int64_t kept = 0;
+        for (const auto& entry : brute_force_all(vectors, count, dim, query)) {
+            if (entry.second == removed_label) {
+                continue;
+            }
+            gt_ids.push_back(entry.second);
+            gt_distances.push_back(entry.first);
+            if (++kept == topk - 1) {
+                break;
+            }
+        }
+    }
+    TempFile groundtruth_file("missed_recall_removed");
+    save_groundtruth(groundtruth_file.Path(), query_count, topk, gt_ids, gt_distances);
+    REQUIRE(index->Remove(removed_label).has_value());
+
+    const auto stats = analyze_full(
+        index,
+        queries,
+        query_count,
+        dim,
+        topk,
+        fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{"groundtruth_path":"{}",)"
+                    R"("missed_recall":{{"enable":true}}}}}})",
+                    groundtruth_file.Path()));
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["reference"]["source"].GetString() == "groundtruth");
+    REQUIRE(missed["excluded"]["removed"].GetUint64() == static_cast<uint64_t>(query_count));
+    REQUIRE(missed["excluded"]["filtered_out"].GetUint64() == 0);
+    REQUIRE(missed["expected_total"].GetUint64() ==
+            static_cast<uint64_t>(query_count * (topk - 1)));
+}
+
+TEST_CASE("HGraph missed-recall analysis does not count ground truth padding as removed",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 120;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 5;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"fp32",)"
+                         R"("build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Build(base).has_value());
+
+    // Every row is short by one entry and padded with -1, as save_query_groundtruth writes it.
+    std::vector<int64_t> gt_ids;
+    std::vector<float> gt_distances;
+    for (int64_t q = 0; q < query_count; ++q) {
+        const auto* query = queries.data() + q * dim;
+        int64_t kept = 0;
+        for (const auto& entry : brute_force_all(vectors, count, dim, query)) {
+            gt_ids.push_back(entry.second);
+            gt_distances.push_back(entry.first);
+            if (++kept == topk - 1) {
+                break;
+            }
+        }
+        gt_ids.push_back(-1);
+        gt_distances.push_back(0.0F);
+    }
+    TempFile groundtruth_file("missed_recall_padding");
+    save_groundtruth(groundtruth_file.Path(), query_count, topk, gt_ids, gt_distances);
+
+    const auto stats = analyze_full(
+        index,
+        queries,
+        query_count,
+        dim,
+        topk,
+        fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{"groundtruth_path":"{}",)"
+                    R"("missed_recall":{{"enable":true}}}}}})",
+                    groundtruth_file.Path()));
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["excluded"]["removed"].GetUint64() == 0);
+    REQUIRE(missed["expected_total"].GetUint64() ==
+            static_cast<uint64_t>(query_count * (topk - 1)));
+}
+
+TEST_CASE("HGraph missed-recall analysis excludes filtered reference labels",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 120;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 5;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"fp32",)"
+                         R"("build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Build(base).has_value());
+
+    // Every row starts with an odd label (rejected by the filter) followed by even neighbors.
+    std::vector<int64_t> gt_ids;
+    std::vector<float> gt_distances;
+    for (int64_t q = 0; q < query_count; ++q) {
+        const auto* query = queries.data() + q * dim;
+        const auto odd_label = 2 * q + 1;
+        gt_ids.push_back(odd_label);
+        gt_distances.push_back(distance_to_label(vectors, dim, odd_label, query));
+        int64_t kept = 0;
+        for (const auto& entry : brute_force_all(vectors, count, dim, query)) {
+            if (entry.second % 2 != 0) {
+                continue;
+            }
+            gt_ids.push_back(entry.second);
+            gt_distances.push_back(entry.first);
+            if (++kept == topk - 1) {
+                break;
+            }
+        }
+    }
+    TempFile groundtruth_file("missed_recall_filtered");
+    save_groundtruth(groundtruth_file.Path(), query_count, topk, gt_ids, gt_distances);
+
+    auto filter = std::make_shared<EvenLabelFilter>();
+    const auto stats = analyze_full(
+        index,
+        queries,
+        query_count,
+        dim,
+        topk,
+        fmt::format(R"({{"hgraph":{{"ef_search":64}},"analyze":{{"groundtruth_path":"{}",)"
+                    R"("missed_recall":{{"enable":true}}}}}})",
+                    groundtruth_file.Path()),
+        filter);
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["reference"]["source"].GetString() == "groundtruth");
+    REQUIRE(missed["excluded"]["filtered_out"].GetUint64() == static_cast<uint64_t>(query_count));
+    REQUIRE(missed["excluded"]["removed"].GetUint64() == 0);
+    REQUIRE(missed["expected_total"].GetUint64() ==
+            static_cast<uint64_t>(query_count * (topk - 1)));
+}
+
+TEST_CASE("HGraph missed-recall analysis attributes never-reached targets",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 300;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 10;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 3);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    TempFile base_file("missed_recall_never_reached");
+    write_base_file(base_file.Path(), vectors, count, dim);
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq8",)"
+                         R"("build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Train(base).has_value());
+    REQUIRE(index->Build(base).has_value());
+
+    // A search width of one expands a single node, so far reference neighbors stay unvisited.
+    const auto stats =
+        analyze_full(index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     fmt::format(R"({{"hgraph":{{"ef_search":1}},"analyze":{{"base_path":"{}",)"
+                                 R"("missed_recall":{{"enable":true}}}}}})",
+                                 base_file.Path()));
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["reference"]["type"].GetString() == "exact");
+    REQUIRE(missed["summary"]["never_reached"]["count"].GetUint64() > 0);
+    REQUIRE(missed["summary"]["never_reached"]["ratio"].GetFloat() > 0.0F);
+    for (const auto& sample : *missed["samples"].GetInnerJson()) {
+        if (sample["cause"] == "never_reached") {
+            REQUIRE_FALSE(sample["visited"].get<bool>());
+            REQUIRE(sample["visited_at_hop"].get<int64_t>() < 0);
+        }
+    }
+
+    // SQ8 keeps no precise copy, so the true distance must come from the exact reference rather
+    // than from the search codes.
+    bool distances_differ = false;
+    for (const auto& sample : *missed["samples"].GetInnerJson()) {
+        const auto label = sample["label"].get<int64_t>();
+        const auto row = sample["query_index"].get<uint64_t>();
+        REQUIRE(label >= 0);
+        REQUIRE(row < static_cast<uint64_t>(query_count));
+        distances_differ = distances_differ or sample["true_distance"].get<float>() !=
+                                                   sample["quantized_distance"].get<float>();
+    }
+    REQUIRE(distances_differ);
+
+    const auto approximate_stats =
+        analyze_full(index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     R"({"hgraph":{"ef_search":1},"analyze":{"missed_recall":{"enable":true}}})");
+    const auto approximate = approximate_stats["missed_recall"];
+    REQUIRE(approximate["reference"]["type"].GetString() == "approximate");
+    REQUIRE(approximate["missed_total"].GetUint64() > 0);
+    for (const auto& sample : *approximate["samples"].GetInnerJson()) {
+        REQUIRE_FALSE(sample.contains("true_distance"));
+    }
+
+    // A duplicate-capable index pushes duplicate labels without recording a visit, so an unvisited
+    // target is no evidence that it was never reached.
+    auto duplicate_index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq8",)"
+                         R"("support_duplicate":true,"build_thread_count":1)");
+    REQUIRE(duplicate_index->Train(base).has_value());
+    REQUIRE(duplicate_index->Build(base).has_value());
+    const auto duplicate_stats =
+        analyze_full(duplicate_index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     fmt::format(R"({{"hgraph":{{"ef_search":1}},"analyze":{{"base_path":"{}",)"
+                                 R"("missed_recall":{{"enable":true}}}}}})",
+                                 base_file.Path()));
+    const auto duplicate_missed = duplicate_stats["missed_recall"];
+    REQUIRE(duplicate_missed["missed_total"].GetUint64() > 0);
+    REQUIRE(duplicate_missed["summary"]["unknown"]["count"].GetUint64() ==
+            duplicate_missed["missed_total"].GetUint64());
+}
+
+TEST_CASE("HGraph missed-recall analysis attributes evicted candidates", "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 300;
+    constexpr int64_t query_count = 30;
+    constexpr int64_t topk = 5;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    TempFile base_file("missed_recall_evicted");
+    write_base_file(base_file.Path(), vectors, count, dim);
+    // Coarse search codes push reference neighbors out of a narrow candidate pool.
+    auto index = make_param_index(
+        dim,
+        R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq4",)"
+        R"("use_reorder":true,"precise_quantization_type":"fp32","build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Train(base).has_value());
+    REQUIRE(index->Build(base).has_value());
+
+    const auto stats =
+        analyze_full(index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     fmt::format(R"({{"hgraph":{{"ef_search":3}},"analyze":{{"base_path":"{}",)"
+                                 R"("missed_recall":{{"enable":true}}}}}})",
+                                 base_file.Path()));
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["reference"]["type"].GetString() == "exact");
+    REQUIRE(missed["summary"]["evicted_from_candidates"]["count"].GetUint64() > 0);
+    REQUIRE(missed["missed_total"].GetUint64() >=
+            missed["summary"]["evicted_from_candidates"]["count"].GetUint64());
+
+    // A timeout makes each traversal differ, so the pool probe is skipped and no pool-based cause
+    // is reported.
+    const auto timed_stats =
+        analyze_full(index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     fmt::format(R"({{"hgraph":{{"ef_search":3,"timeout_ms":100000}},"analyze":{{)"
+                                 R"("base_path":"{}","missed_recall":{{"enable":true}}}}}})",
+                                 base_file.Path()));
+    const auto timed = timed_stats["missed_recall"];
+    REQUIRE(timed["missed_total"].GetUint64() > 0);
+    for (const auto* name : {"evicted_from_candidates", "lost_in_reorder", "topk_cut"}) {
+        INFO("cause: " << name);
+        REQUIRE(timed["summary"][name]["count"].GetUint64() == 0);
+    }
+}
+
+TEST_CASE("HGraph missed-recall analysis attributes reorder losses", "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 120;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 5;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    TempFile base_file("missed_recall_reorder");
+    write_base_file(base_file.Path(), vectors, count, dim);
+    // The reorder stage ranks the candidate pool with the coarse codes, so the exact reference
+    // neighbors it drops are recorded as reorder evictions.
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq4",)"
+                         R"("use_reorder":true,"reorder_source":"base","build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Train(base).has_value());
+    REQUIRE(index->Build(base).has_value());
+
+    const auto stats =
+        analyze_full(index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     fmt::format(R"({{"hgraph":{{"ef_search":100}},"analyze":{{"base_path":"{}",)"
+                                 R"("missed_recall":{{"enable":true}}}}}})",
+                                 base_file.Path()));
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["reference"]["type"].GetString() == "exact");
+    REQUIRE(missed["summary"]["lost_in_reorder"]["count"].GetUint64() > 0);
+    REQUIRE(missed["summary"]["lost_in_reorder"]["ratio"].GetFloat() > 0.0F);
+    for (const auto& sample : *missed["samples"].GetInnerJson()) {
+        if (sample["cause"] == "lost_in_reorder") {
+            REQUIRE(sample["visited"].get<bool>());
+        }
+    }
+}
+
+TEST_CASE("HGraph missed-recall analysis attributes the top-k cut", "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 120;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 5;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    TempFile base_file("missed_recall_topk_cut");
+    write_base_file(base_file.Path(), vectors, count, dim);
+    // A wide search pool keeps every reference neighbor, but the result is cut to topk.
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq4",)"
+                         R"("build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Train(base).has_value());
+    REQUIRE(index->Build(base).has_value());
+
+    const auto stats =
+        analyze_full(index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     fmt::format(R"({{"hgraph":{{"ef_search":100}},"analyze":{{"base_path":"{}",)"
+                                 R"("missed_recall":{{"enable":true}}}}}})",
+                                 base_file.Path()));
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["reference"]["type"].GetString() == "exact");
+    REQUIRE(missed["summary"]["topk_cut"]["count"].GetUint64() > 0);
+    REQUIRE(missed["summary"]["topk_cut"]["ratio"].GetFloat() > 0.0F);
+    for (const auto& sample : *missed["samples"].GetInnerJson()) {
+        if (sample["cause"] == "topk_cut") {
+            REQUIRE(sample["visited"].get<bool>());
+        }
+    }
+
+    SECTION("A distance threshold keeps the cut unattributed") {
+        // Threshold pruning happens after the traversal without recording why a candidate left,
+        // so the eviction record no longer explains every miss.
+        const auto stats = analyze_full(
+            index,
+            queries,
+            query_count,
+            dim,
+            topk,
+            fmt::format(R"({{"hgraph":{{"ef_search":100}},"threshold":1000.0,"analyze":{{)"
+                        R"("base_path":"{}","missed_recall":{{"enable":true}}}}}})",
+                        base_file.Path()));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["missed_total"].GetUint64() > 0);
+        REQUIRE(missed["summary"]["topk_cut"]["count"].GetUint64() == 0);
+        REQUIRE(missed["summary"]["unknown"]["count"].GetUint64() > 0);
+    }
+}
+
+TEST_CASE("HGraph missed-recall analysis evaluates quantization", "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 300;
+    constexpr int64_t query_count = 30;
+    constexpr int64_t topk = 5;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    TempFile base_file("missed_recall_quantization");
+    write_base_file(base_file.Path(), vectors, count, dim);
+    std::vector<int64_t> ids;
+
+    const auto params_with_base = [&base_file](int64_t ef_search) {
+        return fmt::format(
+            R"({{"hgraph":{{"ef_search":{}}},"analyze":{{)"
+            R"("base_path":"{}","missed_recall":{{"enable":true,"max_details":10000}}}}}})",
+            ef_search,
+            base_file.Path());
+    };
+
+    SECTION("Evaluated for an exact reference and a lossless precise copy") {
+        auto index = make_param_index(
+            dim,
+            R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq4",)"
+            R"("use_reorder":true,"precise_quantization_type":"fp32","build_thread_count":1)");
+        auto base = make_dataset(vectors, count, dim, ids);
+        REQUIRE(index->Train(base).has_value());
+        REQUIRE(index->Build(base).has_value());
+        const auto stats =
+            analyze_full(index, queries, query_count, dim, topk, params_with_base(3));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["reference"]["type"].GetString() == "exact");
+        REQUIRE(missed["quantization"]["evaluated"].GetBool());
+        REQUIRE_FALSE(missed["quantization"].Contains("reason"));
+        REQUIRE(missed["quantization"]["contributor_count"].GetUint64() > 0);
+        REQUIRE_FALSE(missed["samples"].GetInnerJson()->empty());
+        uint64_t contributors = 0;
+        for (const auto& sample : *missed["samples"].GetInnerJson()) {
+            REQUIRE(sample.contains("quantization_contributor"));
+            if (sample["quantization_contributor"].get<bool>()) {
+                contributors++;
+            }
+        }
+        REQUIRE(contributors > 0);
+        REQUIRE(contributors <= missed["quantization"]["contributor_count"].GetUint64());
+    }
+
+    SECTION("Evaluated for an exact reference and a stored raw vector") {
+        auto index = make_param_index(
+            dim,
+            R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq4",)"
+            R"("store_raw_vector":true,"build_thread_count":1)");
+        auto base = make_dataset(vectors, count, dim, ids);
+        REQUIRE(index->Train(base).has_value());
+        REQUIRE(index->Build(base).has_value());
+        const auto stats =
+            analyze_full(index, queries, query_count, dim, topk, params_with_base(3));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["reference"]["type"].GetString() == "exact");
+        REQUIRE(missed["quantization"]["evaluated"].GetBool());
+        REQUIRE_FALSE(missed["quantization"].Contains("reason"));
+    }
+
+    SECTION("Skipped without a separate precise copy") {
+        auto index = make_param_index(
+            dim,
+            R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq4",)"
+            R"("build_thread_count":1)");
+        auto base = make_dataset(vectors, count, dim, ids);
+        REQUIRE(index->Train(base).has_value());
+        REQUIRE(index->Build(base).has_value());
+        const auto stats =
+            analyze_full(index, queries, query_count, dim, topk, params_with_base(100));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["reference"]["type"].GetString() == "exact");
+        REQUIRE_FALSE(missed["quantization"]["evaluated"].GetBool());
+        REQUIRE(missed["quantization"]["reason"].GetString() ==
+                "hgraph keeps no lossless precise copy separate from its search codes");
+        for (const auto& sample : *missed["samples"].GetInnerJson()) {
+            REQUIRE_FALSE(sample.contains("quantization_contributor"));
+        }
+    }
+
+    SECTION("Skipped when the search codes are lossless") {
+        auto index = make_param_index(
+            dim,
+            R"("max_degree":16,"ef_construction":64,"base_quantization_type":"fp32",)"
+            R"("use_reorder":true,"precise_quantization_type":"fp32","build_thread_count":1)");
+        auto base = make_dataset(vectors, count, dim, ids);
+        REQUIRE(index->Build(base).has_value());
+        const auto stats =
+            analyze_full(index, queries, query_count, dim, topk, params_with_base(1));
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["reference"]["type"].GetString() == "exact");
+        REQUIRE_FALSE(missed["quantization"]["evaluated"].GetBool());
+        REQUIRE(missed["quantization"]["reason"].GetString() == "the search codes are lossless");
+    }
+
+    SECTION("Skipped for an approximate reference") {
+        auto index = make_param_index(
+            dim,
+            R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq8",)"
+            R"("build_thread_count":1)");
+        auto base = make_dataset(vectors, count, dim, ids);
+        REQUIRE(index->Train(base).has_value());
+        REQUIRE(index->Build(base).has_value());
+        const auto stats = analyze_full(
+            index,
+            queries,
+            query_count,
+            dim,
+            topk,
+            R"({"hgraph":{"ef_search":1},"analyze":{"missed_recall":{"enable":true}}})");
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["reference"]["type"].GetString() == "approximate");
+        REQUIRE(missed["reference"]["source"].GetString() == "index");
+        REQUIRE_FALSE(missed["quantization"]["evaluated"].GetBool());
+        REQUIRE(missed["quantization"]["reason"].GetString() ==
+                "the recall reference is not exact");
+    }
+}
+
+TEST_CASE("HGraph missed-recall analysis attributes pool rejections to evicted candidates",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 120;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 5;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"fp32",)"
+                         R"("build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Build(base).has_value());
+
+    // The reference neighbors are the nearest one plus labels just outside the candidate pool: the
+    // traversal scores them, but a pool that is already full of closer candidates never admits
+    // them, so they are evicted from the candidates without ever being recorded as evicted.
+    std::vector<int64_t> gt_ids;
+    std::vector<float> gt_distances;
+    for (int64_t q = 0; q < query_count; ++q) {
+        const auto* query = queries.data() + q * dim;
+        const auto ranked = brute_force_all(vectors, count, dim, query);
+        for (const int64_t rank : {0, 5, 6, 7, 8}) {
+            gt_ids.push_back(ranked[static_cast<uint64_t>(rank)].second);
+            gt_distances.push_back(ranked[static_cast<uint64_t>(rank)].first);
+        }
+    }
+    TempFile groundtruth_file("missed_recall_pool_rejection");
+    save_groundtruth(groundtruth_file.Path(), query_count, topk, gt_ids, gt_distances);
+
+    // The pool is exactly as wide as the result and reorder is off, so a neighbor inside the pool
+    // is always returned: the only way to miss one is to be rejected by a full pool.
+    const auto stats = analyze_full(
+        index,
+        queries,
+        query_count,
+        dim,
+        topk,
+        fmt::format(R"({{"hgraph":{{"ef_search":{}}},"analyze":{{"groundtruth_path":"{}",)"
+                    R"("missed_recall":{{"enable":true}}}}}})",
+                    topk,
+                    groundtruth_file.Path()));
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["missed_total"].GetUint64() > 0);
+    REQUIRE(missed_cause_total(missed) == missed["missed_total"].GetUint64());
+    REQUIRE(missed["summary"]["topk_cut"]["count"].GetUint64() == 0);
+    REQUIRE(missed["summary"]["unknown"]["count"].GetUint64() == 0);
+    REQUIRE(missed["summary"]["evicted_from_candidates"]["count"].GetUint64() > 0);
+    for (const auto& sample : *missed["samples"].GetInnerJson()) {
+        const auto cause = sample["cause"].get<std::string>();
+        if (cause == "evicted_from_candidates") {
+            REQUIRE(sample["visited"].get<bool>());
+        } else if (cause == "never_reached") {
+            REQUIRE_FALSE(sample["visited"].get<bool>());
+        }
+    }
+}
+
+TEST_CASE("HGraph missed-recall analysis never reports a top-k cut when reorder runs",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 120;
+    constexpr int64_t query_count = 3;
+    constexpr int64_t topk = 5;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 7);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 11);
+    std::vector<int64_t> ids;
+
+    // Reorder ranks the candidate pool with the precise codes and keeps topk, so a pool member it
+    // drops is ranked out by reorder, never cut by the search codes.
+    auto index = make_param_index(
+        dim,
+        R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq4",)"
+        R"("use_reorder":true,"precise_quantization_type":"fp32","build_thread_count":1)");
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Train(base).has_value());
+    REQUIRE(index->Build(base).has_value());
+
+    // The reference neighbors are the labels just below the exact top-k: a wide pool keeps them,
+    // and the precise reorder stage ranks them out of the result.
+    std::vector<int64_t> gt_ids;
+    std::vector<float> gt_distances;
+    for (int64_t q = 0; q < query_count; ++q) {
+        const auto ranked = brute_force_all(vectors, count, dim, queries.data() + q * dim);
+        for (int64_t rank = topk; rank < 2 * topk; ++rank) {
+            gt_ids.push_back(ranked[static_cast<uint64_t>(rank)].second);
+            gt_distances.push_back(ranked[static_cast<uint64_t>(rank)].first);
+        }
+    }
+    TempFile groundtruth_file("missed_recall_reorder_pool");
+    save_groundtruth(groundtruth_file.Path(), query_count, topk, gt_ids, gt_distances);
+
+    const auto analyze_with_ef = [&](int64_t ef_search) {
+        return analyze_full(index,
+                            queries,
+                            query_count,
+                            dim,
+                            topk,
+                            fmt::format(R"({{"hgraph":{{"ef_search":{}}},"analyze":{{)"
+                                        R"("groundtruth_path":"{}",)"
+                                        R"("missed_recall":{{"enable":true}}}}}})",
+                                        ef_search,
+                                        groundtruth_file.Path()));
+    };
+
+    SECTION("A wide pool loses candidates in reorder only") {
+        const auto stats = analyze_with_ef(100);
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["missed_total"].GetUint64() > 0);
+        REQUIRE(missed["summary"]["lost_in_reorder"]["count"].GetUint64() > 0);
+        REQUIRE(missed["summary"]["topk_cut"]["count"].GetUint64() == 0);
+        REQUIRE(missed_cause_total(missed) == missed["missed_total"].GetUint64());
+        for (const auto& sample : *missed["samples"].GetInnerJson()) {
+            const auto cause = sample["cause"].get<std::string>();
+            if (cause == "lost_in_reorder") {
+                REQUIRE(sample["visited"].get<bool>());
+            }
+            REQUIRE(cause != "topk_cut");
+        }
+    }
+
+    SECTION("A narrow pool still never reports a top-k cut") {
+        const auto stats = analyze_with_ef(3);
+        const auto missed = stats["missed_recall"];
+        REQUIRE(missed["missed_total"].GetUint64() > 0);
+        REQUIRE(missed["summary"]["topk_cut"]["count"].GetUint64() == 0);
+        REQUIRE(missed_cause_total(missed) == missed["missed_total"].GetUint64());
+    }
+}
+
+TEST_CASE("HGraph missed-recall analysis reads causes from the bottom-layer pool",
+          "[ut][analyzer][hgraph]") {
+    // The default level sampler puts roughly six percent of the nodes on a route level, so an
+    // index of this size carries route graphs above the bottom graph. Those layers descend
+    // greedily with ef = 1 and record visits and evictions of labels the bottom graph never treats
+    // as candidates, which used to leak into the attribution as a top-k cut.
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 2000;
+    constexpr int64_t query_count = 20;
+    constexpr int64_t topk = 10;
+    const auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 23);
+    const auto queries = make_uniform_vectors(static_cast<uint64_t>(query_count), dim, 29);
+    auto index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq8",)"
+                         R"("build_thread_count":1)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Train(base).has_value());
+    REQUIRE(index->Build(base).has_value());
+
+    // The reference neighbors sit just outside the candidate pool, so the traversal scores them
+    // and the full pool rejects most of them.
+    std::vector<int64_t> gt_ids;
+    std::vector<float> gt_distances;
+    for (int64_t q = 0; q < query_count; ++q) {
+        const auto ranked = brute_force_all(vectors, count, dim, queries.data() + q * dim);
+        for (int64_t rank = 8; rank < 8 + topk; ++rank) {
+            gt_ids.push_back(ranked[static_cast<uint64_t>(rank)].second);
+            gt_distances.push_back(ranked[static_cast<uint64_t>(rank)].first);
+        }
+    }
+    TempFile groundtruth_file("missed_recall_bottom_pool");
+    save_groundtruth(groundtruth_file.Path(), query_count, topk, gt_ids, gt_distances);
+
+    const auto stats = analyze_full(
+        index,
+        queries,
+        query_count,
+        dim,
+        topk,
+        fmt::format(R"({{"hgraph":{{"ef_search":{}}},"analyze":{{"groundtruth_path":"{}",)"
+                    R"("missed_recall":{{"enable":true,"max_queries":{},"max_details":1000}}}}}})",
+                    topk,
+                    groundtruth_file.Path(),
+                    query_count));
+    const auto missed = stats["missed_recall"];
+    REQUIRE(missed["reference"]["source"].GetString() == "groundtruth");
+    REQUIRE(missed["queries_analyzed"].GetUint64() == static_cast<uint64_t>(query_count));
+    REQUIRE(missed["missed_total"].GetUint64() > 0);
+    REQUIRE(missed_cause_total(missed) == missed["missed_total"].GetUint64());
+    // The pool is exactly as wide as the result and reorder is off, so a pool member is always
+    // returned and nothing can be cut by the search codes.
+    REQUIRE(missed["summary"]["topk_cut"]["count"].GetUint64() == 0);
+    REQUIRE(missed["summary"]["unknown"]["count"].GetUint64() == 0);
+    REQUIRE(missed["summary"]["evicted_from_candidates"]["count"].GetUint64() > 0);
+
+    // Reproduce the pool the analyzer probes through the public search API and check that every
+    // attributed miss is classified by its membership, not by an upper-layer visit or eviction.
+    const auto pool_params =
+        fmt::format(R"({{"hgraph":{{"ef_search":{},"enable_reorder":false}}}})", topk);
+    std::unordered_map<int64_t, std::unordered_set<int64_t>> pools;
+    for (const auto& sample : *missed["samples"].GetInnerJson()) {
+        const auto row = sample["query_index"].get<int64_t>();
+        auto found = pools.find(row);
+        if (found == pools.end()) {
+            auto pool = search_labels(index, queries.data() + row * dim, topk, pool_params, dim);
+            found = pools.emplace(row, std::move(pool)).first;
+        }
+        const auto label = sample["label"].get<int64_t>();
+        const auto cause = sample["cause"].get<std::string>();
+        const auto in_pool = found->second.count(label) != 0;
+        INFO("cause: " << cause << " label: " << label);
+        if (cause == "evicted_from_candidates" or cause == "never_reached") {
+            REQUIRE_FALSE(in_pool);
+        } else {
+            REQUIRE(in_pool);
+        }
+    }
 }

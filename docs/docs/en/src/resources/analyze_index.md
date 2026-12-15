@@ -357,6 +357,154 @@ for both auto-generated and supplied ground truth.
 For static structure and health information, including degree distributions, entry-point
 analysis, and Pyramid subindex quality, use the `GetStats()` JSON.
 
+### Missed-recall attribution (`analyze.missed_recall`)
+
+Missed-recall attribution answers a single question for each reference neighbor that a search did
+**not** return: *why was this neighbor missed?* For every sampled query the analyzer replays the
+same search with search reasoning enabled and classifies each missing reference neighbor from the
+recorded reasoning evidence (visited or not, when it was visited, and how it left the candidate
+pool).
+
+The feature is opt-in and analysis-only:
+
+- It is disabled by default. While disabled, nothing is recorded and no `missed_recall` key is
+  emitted, so existing analysis output is unchanged.
+- It only runs inside `AnalyzeIndexBySearch`. Normal `KnnSearch` behavior, latency, and result
+  quality are unaffected.
+- It is implemented for `HGraph` only.
+- It runs two **single-query** HGraph searches per analyzed query: the reasoning replay, and one
+  pool probe that reproduces the candidate pool of that replay with reorder disabled and the result
+  size raised to the pool width. The cost grows roughly linearly with `max_queries` and is about
+  twice that of a plain replay. Attribution is a sampling-based diagnosis; analyze a representative
+  subset of queries rather than an entire workload.
+
+#### Enabling attribution
+
+`missed_recall` is a nested object inside the `analyze` object of the search parameters:
+
+```json
+{
+  "hgraph": { "ef_search": 100 },
+  "analyze": {
+    "missed_recall": { "enable": true, "max_queries": 100, "max_details": 20 }
+  }
+}
+```
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enable` | boolean | `false` | Turns attribution on. While `false`, no attribution runs and no `missed_recall` key is emitted. |
+| `max_queries` | positive integer | `100` | Number of sampled queries, in query sample order, whose misses are attributed. |
+| `max_details` | non-negative integer | `20` | Total cap on the number of `samples` entries in the output. |
+
+A wrong value type, a non-positive `max_queries`, or a negative `max_details` is rejected with
+`INVALID_ARGUMENT` naming the offending field.
+
+#### Output schema
+
+Attribution results are reported under the `missed_recall` root key of the analysis JSON:
+
+```json
+{
+  "missed_recall": {
+    "reference": { "type": "exact", "source": "groundtruth" },
+    "queries_analyzed": 100,
+    "expected_total": 1000,
+    "missed_total": 87,
+    "excluded": { "removed": 12, "filtered_out": 0 },
+    "summary": {
+      "never_reached":           { "count": 51, "ratio": 0.586 },
+      "evicted_from_candidates": { "count": 22, "ratio": 0.253 },
+      "lost_in_reorder":         { "count": 9,  "ratio": 0.103 },
+      "topk_cut":                { "count": 4,  "ratio": 0.046 },
+      "unknown":                 { "count": 1,  "ratio": 0.011 }
+    },
+    "quantization": {
+      "evaluated": false,
+      "contributor_count": 0,
+      "reason": "the index does not keep lossless precise vectors"
+    },
+    "samples": [
+      {
+        "query_index": 3,
+        "label": 42,
+        "cause": "lost_in_reorder",
+        "true_distance": 0.8125,
+        "quantized_distance": 0.814,
+        "visited": true,
+        "visited_at_hop": 2
+      }
+    ]
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `reference.type` / `reference.source` | How the reference neighbors were obtained: `exact` or `approximate`, from `groundtruth`, `base`, or the vectors stored in the `index`. It matches `_analysis.reference`. |
+| `queries_analyzed` | Number of queries actually attributed. |
+| `expected_total` | Eligible reference neighbors over the analyzed queries, i.e. the denominator of recall for those queries. |
+| `missed_total` | Eligible reference neighbors that the search did not return. |
+| `excluded.removed` | Reference labels that are absent from the index or deleted. Not counted as misses. |
+| `excluded.filtered_out` | Reference labels that the request filter rejected. Not counted as misses. |
+| `summary.<cause>.count` / `.ratio` | Misses per cause, and the share of `missed_total`. All five causes are always present; `ratio` is `0` when `missed_total` is `0`. |
+| `quantization` | Quantization contribution. See below. |
+| `samples[]` | Up to `max_details` individual misses with `query_index`, `label`, `cause`, `true_distance`, `quantized_distance`, `visited`, and `visited_at_hop`. `true_distance` is the reference distance and is omitted when `reference.type` is `approximate`, because only the quantized distance is known. `quantization_contributor` is added per sample only when `quantization.evaluated` is `true`. |
+
+#### Causes
+
+| Cause | Meaning | Typical action |
+| --- | --- | --- |
+| `never_reached` | The neighbor was never visited by the bottom-layer graph traversal. | Increase `ef_search`; check graph connectivity (`connect_components`, `maximal_component_size`, `proximity_recall_neighbor`) and the entry point quality. |
+| `evicted_from_candidates` | The neighbor was visited, but it is not in the final candidate pool: it was pushed out of the pool, or it was rejected because the pool was already full. | Increase `ef_search` so the candidate pool is larger. |
+| `lost_in_reorder` | The neighbor is in the final candidate pool, and reorder ranked it out of the result. | Enlarge the reorder candidate pool, or use more precise codes for the precise stage. |
+| `topk_cut` | The neighbor is in the final candidate pool, no reorder ran, and the search codes ranked it below the result cut. | Enable reorder, or use a finer quantizer for the search codes. |
+| `unknown` | No evidence explains the miss: the reasoning report is unavailable, the route does not record its events, or the pool probe did not reproduce the candidate pool of the reasoning search. | Inspect the corresponding `samples` entries and the raw reasoning trace. |
+
+Causes are read from the **final candidate pool** of the bottom-layer search rather than from
+eviction flags, because the search can also drop a candidate without recording an eviction: it never
+admits a neighbor whose distance does not beat a full pool, and the reorder stage drops candidates it
+does not push into its own bounded heap. The analyzer therefore runs one additional single-query
+search per attributed query with the same parameters, filter and distance threshold, but with reorder
+disabled and the requested result size raised to the bottom-layer candidate-pool width
+(`max(ef_search, topk)` of the analyzed search). With reorder disabled that search returns exactly
+the pre-reorder candidate pool the analyzed search worked from, so a missed neighbor is classified as
+`evicted_from_candidates` when it is absent from the pool, and as `lost_in_reorder` or `topk_cut`
+when it is present. When the labels the reasoning search returned are not all inside that pool, the
+query's misses are reported as `unknown`. Attribution is also reported as `unknown` for routes whose
+pool the probe cannot reproduce: fused RaBitQ layouts, parallel search, duplicate-capable indexes,
+the conjugate graph, a distance threshold, distance early stop, and the MCI, hybrid or brute-force
+routes.
+
+Only reference neighbors that exist, are not removed, and are accepted by the request filter can be
+misses. Removed and filtered-out targets are reported in `excluded` and are not counted in
+`expected_total`, `missed_total`, or any cause bucket. Excluded targets are counted from the
+reference rows before they are cut to `topk`, so the buckets describe reference neighbors the search
+was actually expected to return.
+
+#### Quantization contribution
+
+`quantization` reports whether quantization ordering could explain any of the misses:
+
+- It is evaluated only when the recall reference is `exact` *and* the index keeps lossless precise
+  vectors separately from its search codes (for example, with reorder enabled). In that case
+  `evaluated` is `true` and each sample carries a `quantization_contributor` flag.
+- Otherwise `evaluated` is `false`, `contributor_count` is `0`, and `reason` states why, for example
+  because the reference is approximate or because no lossless precise vectors are available.
+  `quantization_contributor` is then omitted from `samples`.
+- Quantization is **never** reported as a primary cause. The five cause buckets always name the
+  structural reason the neighbor was lost; the quantizer flag only marks misses whose ordering could
+  additionally be explained by quantization.
+- Unreachability is never inferred. A neighbor that was not visited is reported as
+  `never_reached`; the analyzer does not claim it cannot be reached.
+
+#### Behavior for other indexes
+
+Attribution is implemented for `HGraph` only. Requesting it on another index writes
+`_analysis.skipped.missed_recall` with the reason
+`"missed-recall attribution is only implemented for HGraph"` and does not affect the other metrics,
+which are still computed normally.
+
 ## The `analyze_index` Tool (deprecated)
 
 > **Deprecated:** the C++ `analyze_index` executable is deprecated and will be removed in a future

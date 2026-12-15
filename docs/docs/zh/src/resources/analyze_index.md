@@ -331,6 +331,139 @@ extra info 而非 label），并排除已删除的向量。无论真值集是自
 静态结构和健康度信息（包括度分布、入口点分析与 Pyramid 子索引质量）请查看
 `GetStats()` 的 JSON 输出。
 
+### 未召回归因（`analyze.missed_recall`）
+
+未召回归因（missed-recall attribution）只回答一个问题：对于某次检索**没有**返回的每一个参照近邻，
+**它为什么被漏掉**。对每个采样查询，analyzer 会开启 search reasoning 重放一次同样的检索，并根据
+记录下来的推理证据（是否访问到、在第几跳访问到、以及候选池是如何把它淘汰的）对每条缺失的参照近邻
+进行分类。
+
+该能力为可选开启，且仅用于分析：
+
+- 默认关闭。关闭时不会记录任何推理信息，也不会输出 `missed_recall` 键，已有分析结果保持不变。
+- 只在 `AnalyzeIndexBySearch` 中运行：普通 `KnnSearch` 的行为、耗时和检索质量都不受影响。
+- 仅 `HGraph` 支持。
+- 每个被分析的查询都会额外执行两次**单查询**的 HGraph 检索：一次开启 search reasoning 的重放，
+  一次用于复现该重放候选池的探测检索（关闭 reorder，并把返回数量提升到候选池宽度）。因此开销大致随
+  `max_queries` 线性增长，约为单纯重放的两倍。归因属于抽样诊断，请分析有代表性的查询子集，而不是整个
+  业务查询集。
+
+#### 开启归因
+
+`missed_recall` 是搜索参数中 `analyze` 对象内的一个子对象：
+
+```json
+{
+  "hgraph": { "ef_search": 100 },
+  "analyze": {
+    "missed_recall": { "enable": true, "max_queries": 100, "max_details": 20 }
+  }
+}
+```
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `enable` | 布尔 | `false` | 是否开启归因。为 `false` 时不执行归因，也不输出 `missed_recall` 键 |
+| `max_queries` | 正整数 | `100` | 按查询采样顺序被归因的查询数 |
+| `max_details` | 非负整数 | `20` | 输出中 `samples` 条目的总数上限 |
+
+取值类型错误、`max_queries` 非正、`max_details` 为负都会以 `INVALID_ARGUMENT` 报错，并指明
+出错的字段。
+
+#### 输出结构
+
+归因结果位于分析 JSON 根节点的 `missed_recall` 键下：
+
+```json
+{
+  "missed_recall": {
+    "reference": { "type": "exact", "source": "groundtruth" },
+    "queries_analyzed": 100,
+    "expected_total": 1000,
+    "missed_total": 87,
+    "excluded": { "removed": 12, "filtered_out": 0 },
+    "summary": {
+      "never_reached":           { "count": 51, "ratio": 0.586 },
+      "evicted_from_candidates": { "count": 22, "ratio": 0.253 },
+      "lost_in_reorder":         { "count": 9,  "ratio": 0.103 },
+      "topk_cut":                { "count": 4,  "ratio": 0.046 },
+      "unknown":                 { "count": 1,  "ratio": 0.011 }
+    },
+    "quantization": {
+      "evaluated": false,
+      "contributor_count": 0,
+      "reason": "the index does not keep lossless precise vectors"
+    },
+    "samples": [
+      {
+        "query_index": 3,
+        "label": 42,
+        "cause": "lost_in_reorder",
+        "true_distance": 0.8125,
+        "quantized_distance": 0.814,
+        "visited": true,
+        "visited_at_hop": 2
+      }
+    ]
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `reference.type` / `reference.source` | 参照近邻的来源：`exact` 或 `approximate`，分别来自 `groundtruth`、`base` 或索引内部存储的向量。与 `_analysis.reference` 一致 |
+| `queries_analyzed` | 实际完成归因的查询数 |
+| `expected_total` | 被分析的查询所对应的有效参照近邻总数，即这些查询的召回率分母 |
+| `missed_total` | 有效参照近邻中未被返回的数量 |
+| `excluded.removed` | 参照 id 在索引中不存在或已被删除。不计入未召回 |
+| `excluded.filtered_out` | 参照 id 被请求的 filter 过滤。不计入未召回 |
+| `summary.<cause>.count` / `.ratio` | 各原因的未召回数量，以及占 `missed_total` 的比例。五个原因键始终存在；`missed_total` 为 `0` 时 `ratio` 为 `0` |
+| `quantization` | 量化贡献评估结果，见下文 |
+| `samples[]` | 最多 `max_details` 条未召回明细，包含 `query_index`、`label`、`cause`、`true_distance`、`quantized_distance`、`visited` 与 `visited_at_hop`。`true_distance` 取自参考结果；当 `reference.type` 为 `approximate` 时只知道量化距离，该字段省略。仅当 `quantization.evaluated` 为 `true` 时，每条明细才额外带有 `quantization_contributor` |
+
+#### 未召回原因
+
+| 原因 | 含义 | 常见调优动作 |
+| --- | --- | --- |
+| `never_reached` | 底层图检索始终没有访问到该近邻 | 调大 `ef_search`；检查图连通性（`connect_components`、`maximal_component_size`、`proximity_recall_neighbor`）与入口点质量 |
+| `evicted_from_candidates` | 该近邻被访问到过，但不在最终候选池中：它被挤出候选池，或因为候选池已满而未被接收 | 调大 `ef_search`，扩大候选池 |
+| `lost_in_reorder` | 该近邻在最终候选池中，但重排把它排出了最终结果 | 扩大重排候选池（reorder 的候选数量），或在精确阶段使用更精确的编码 |
+| `topk_cut` | 该近邻在最终候选池中，且没有执行重排，但检索编码把它排在结果截断线之外 | 开启 reorder，或为检索编码使用更精细的量化器 |
+| `unknown` | 缺少可解释该次遗漏的证据：reasoning 报告不可用、该检索路径不记录事件，或探测检索没有复现出重放时的候选池 | 查看对应的 `samples` 明细与原始 reasoning 日志 |
+
+归因依据的是底层检索的**最终候选池**，而不是淘汰标记：检索也可能在未记录淘汰的情况下丢弃候选——
+距离打不过已满候选池的近邻根本不会被接收，重排阶段也会丢弃未能进入其有界堆的候选。因此 analyzer
+会为每个被归因的查询额外执行一次单查询检索：参数、filter 与距离阈值都与重放一致，但关闭 reorder，
+并把返回数量提升到该重放的底层候选池宽度（被分析检索的 `max(ef_search, topk)`）。关闭 reorder 后，
+这次检索返回的正是被分析检索所使用的重排前候选池：缺失的近邻不在池中即归因为
+`evicted_from_candidates`，在池中则归因为 `lost_in_reorder` 或 `topk_cut`。若重放返回的标签并非
+全部落在该候选池内，该查询的遗漏一律归因为 `unknown`。对于探测检索无法复现候选池的路径，同样归因为
+`unknown`：融合 RaBitQ 布局、并行检索、支持重复标签的索引、共轭图、距离阈值、距离提前终止，以及
+MCI、hybrid 与暴力检索路径。
+
+只有真实存在、未被删除且被请求 filter 接受的参照近邻才可能计入未召回。被删除（`removed`）与被
+过滤（`filtered_out`）的目标记录在 `excluded` 中，不计入 `expected_total`、`missed_total`，也不
+计入任何原因桶。`excluded` 在参照结果被截断到 `topk` 之前统计，因此各原因桶描述的是检索本来
+应当返回、但实际漏掉的参照近邻。
+
+#### 量化贡献
+
+`quantization` 说明量化导致的排序误差能否解释这些未召回：
+
+- 仅当召回参照集为 `exact`，**且**索引把无损的精确向量与检索编码分开保存（例如开启 reorder）时
+  才会评估。此时 `evaluated` 为 `true`，每条 `samples` 明细都带有 `quantization_contributor` 标记。
+- 否则 `evaluated` 为 `false`，`contributor_count` 为 `0`，并在 `reason` 中说明原因，例如参照集为
+  approximate，或索引没有保存无损的精确向量。此时 `samples` 中不出现 `quantization_contributor`。
+- 量化**永远不会**作为首要原因上报。五个原因桶始终给出近邻丢失的结构性原因；量化标记只用于标注
+  那些排序误差可能同时解释的遗漏。
+- 不会推断"不可达"。未被访问到的近邻只会被上报为 `never_reached`，analyzer 不会断言它无法被检索到。
+
+#### 其他索引的行为
+
+未召回归因仅由 `HGraph` 实现。在其它索引上请求该选项时，会在 `_analysis.skipped.missed_recall`
+中写入原因 `"missed-recall attribution is only implemented for HGraph"`，其余指标仍照常计算，不受
+影响。
+
 ## `analyze_index` 工具（已废弃）
 
 > **已废弃：** C++ 可执行文件 `analyze_index` 已废弃，将在后续版本中移除。请改用 pip 安装的

@@ -1151,6 +1151,9 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     JsonType stats;
     auto search_json = parse_sindi_search_json(request.params_str_);
     auto analyze_options = AnalyzeOptions::Parse(request.params_str_);
+    // SINDI consumes every analyze input file but cannot attribute missed recall.
+    ReportUnsupportedAnalyzeOptions(
+        stats, analyze_options, AnalyzeOptionSupport{true, true, true, ""});
     SINDISearchParameter search_param;
     search_param.FromJson(search_json);
 

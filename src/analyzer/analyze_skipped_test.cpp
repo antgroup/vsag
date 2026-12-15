@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "analyzer/analyze_io.h"
+#include "analyzer/analyze_options.h"
 #include "typing.h"
 #include "unittest.h"
 #include "vsag/dataset.h"
@@ -350,7 +351,8 @@ TEST_CASE("Analyze options are reported as skipped per index type",
     REQUIRE(vsag::SaveGroundTruth(groundtruth_file.Path(), groundtruth).has_value());
 
     const auto analyze_json = fmt::format(
-        R"("analyze":{{"base_path":"{}","groundtruth_path":"{}","save_groundtruth_path":"{}"}})",
+        R"("analyze":{{"base_path":"{}","groundtruth_path":"{}","save_groundtruth_path":"{}",)"
+        R"("missed_recall":{{"enable":true}}}})",
         base_file.Path(),
         groundtruth_file.Path(),
         save_file.Path());
@@ -390,6 +392,18 @@ TEST_CASE("Analyze options are reported as skipped per index type",
         } else {
             REQUIRE(reported);
             REQUIRE(stats["_analysis"]["skipped"][option].GetString() == expected_reason(option));
+        }
+    }
+
+    // Missed-recall attribution is implemented for HGraph only.
+    {
+        const bool reported = stats["_analysis"]["skipped"].Contains("missed_recall");
+        if (index_type == "hgraph") {
+            REQUIRE_FALSE(reported);
+        } else {
+            REQUIRE(reported);
+            REQUIRE(stats["_analysis"]["skipped"]["missed_recall"].GetString() ==
+                    vsag::MISSED_RECALL_UNSUPPORTED_REASON);
         }
     }
 

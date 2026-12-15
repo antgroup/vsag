@@ -48,6 +48,12 @@ public:
     JsonType
     AnalyzeIndexBySearch(const vsag::SearchRequest& request) override;
 
+    /// Attributes, per analyzed query, why each reference neighbor was not returned. Reuses the
+    /// search-reasoning traces recorded by the ordinary search (expected_labels_); returns the
+    /// `missed_recall` object documented in the analysis contract.
+    JsonType
+    AnalyzeMissedRecall(const vsag::SearchRequest& request);
+
     Vector<int64_t>
     GetComponentCount();
 
@@ -101,6 +107,12 @@ public:
     GetStats() override;
 
 private:
+    /// Reference rows dropped while importing a supplied ground truth, for one query row.
+    struct SuppliedGroundtruthExclusions {
+        uint64_t removed{0};
+        uint64_t filtered_out{0};
+    };
+
     DatasetPtr
     make_query_dataset(const float* native_query) const;
 
@@ -190,6 +202,17 @@ private:
                       const UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,
                       const UnorderedMap<InnerIdType, Vector<LabelType>>& search_result);
 
+    /// Labels and reference distances of the neighbors of one query row that can still be
+    /// returned: present in the index and accepted by the request filter, ordered nearest-first.
+    std::vector<std::pair<LabelType, float>>
+    collect_reference_labels(InnerIdType sample_id) const;
+
+    /// Distances of `labels` under the search codes (`precise` false) or the exact codes.
+    std::vector<float>
+    distances_by_label(const DatasetPtr& query,
+                       const std::vector<LabelType>& labels,
+                       bool precise) const;
+
 private:
     const HGraph* hgraph_;
 
@@ -218,6 +241,8 @@ private:
     FilterPtr filter_{nullptr};
     /// Inner-id filter the search builds from `filter_`: it also rejects deleted vectors.
     FilterPtr reference_filter_{nullptr};
+    /// Reference rows dropped while importing a supplied ground truth, indexed by query row.
+    std::vector<SuppliedGroundtruthExclusions> groundtruth_exclusions_;
     /// How the recall reference was obtained: analysis_reference::kExact / kApproximate / kNone.
     std::string reference_{analysis_reference::kNone};
 };
