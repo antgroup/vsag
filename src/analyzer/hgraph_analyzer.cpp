@@ -1128,8 +1128,8 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
     const bool visits_recorded =
         search_params.parallel_search_thread_count <= 1 and not hgraph_->support_duplicate_;
     // The bottom-graph searcher clamps k to the element count and keeps `max(ef_search, k)`
-    // candidates, which it finally cuts to `min(ef, k * topk_factor)`; with the latter factor left
-    // at its default of 1 this is the pool handed to reorder (hgraph_search.cpp:
+    // candidates. It shrinks that pool only when `topk_factor > 1`, which the reproducibility gate
+    // below excludes, so this is the pool handed to reorder (hgraph_search.cpp:
     // base_search_param.ef / base_search_param.topk).
     const auto k = std::min<int64_t>(std::max<int64_t>(topk_, 1), hgraph_->GetNumElements());
     const uint64_t pool_size = std::max<uint64_t>(static_cast<uint64_t>(search_params.ef_search),
