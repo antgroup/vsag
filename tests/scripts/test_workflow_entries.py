@@ -344,25 +344,28 @@ class EntryTests(unittest.TestCase):
         action = './.github/actions/asan-build-and-test-build-asan-macos-arm64'
         branch = job('main-ci.yml', 'platforms-build-asan-macos-arm64')
         self.assertIn('uses: ' + action, branch)
-        writer = re.search(r'(?m)^          save-cache: (.+)$', branch)[1]
-        workflow_ref = 'antgroup/vsag/.github/workflows/main-ci.yml@refs/heads/main'
-        for event, ref, allowed in (
-            ('push', workflow_ref, True),
-            ('push', workflow_ref.replace('@refs/heads/main', '@refs/heads/0.18'), False),
-            ('push', workflow_ref.replace('antgroup/', 'fork/'), False),
-            ('push', workflow_ref.replace('main-ci.yml', 'another-ci.yml'), False),
-            ('schedule', workflow_ref, False),
-            ('workflow_dispatch', workflow_ref, False),
-            ('pull_request', workflow_ref, False),
-        ):
-            with self.subTest(event=event, ref=ref):
-                self.assertEqual(expression(writer, {
-                    'github.event_name': event, 'github.workflow_ref': ref,
-                }), allowed)
-
+        self.assertNotIn('save-cache:', branch)
         nightly = job('nightly-ci.yml', 'full-platform-build-asan-macos-arm64')
         self.assertIn('uses: ' + action, nightly)
-        self.assertNotIn('save-cache:', nightly)
+        writer = re.search(r'(?m)^          save-cache: (.+)$', nightly)[1]
+        workflow_ref = 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main'
+        daily = '1 9 * * *'
+        for event, schedule, ref, allowed in (
+            ('schedule', daily, workflow_ref, True),
+            ('schedule', '23 3 * * 1', workflow_ref, False),
+            ('schedule', daily, workflow_ref.replace('@refs/heads/main', '@refs/heads/0.18'), False),
+            ('schedule', daily, workflow_ref.replace('antgroup/', 'fork/'), False),
+            ('schedule', daily, workflow_ref.replace('nightly-ci.yml', 'another-ci.yml'), False),
+            ('push', daily, workflow_ref, False),
+            ('workflow_dispatch', daily, workflow_ref, False),
+            ('pull_request', daily, workflow_ref, False),
+        ):
+            with self.subTest(event=event, schedule=schedule, ref=ref):
+                self.assertEqual(expression(writer, {
+                    'github.event_name': event, 'github.event.schedule': schedule,
+                    'github.workflow_ref': ref,
+                }), allowed)
+
         build = (ROOT / action / 'action.yml').read_text()
         self.assertIn("  save-cache:\n", build)
         self.assertIn("    default: 'false'\n", build)

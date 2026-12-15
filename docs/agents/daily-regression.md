@@ -67,11 +67,17 @@ and Nightly TSan snapshots keyed by UTC ISO week and commit SHA. A new commit
 can seed its cache from the most recently created compatible snapshot. ARM64
 ASan uses a 4G local ccache limit.
 
-macOS ASan restores the same compiler cache in Branch CI and Nightly. Only
-Branch CI on pushes to the upstream main branch can publish. Each successful selected build publishes a snapshot keyed by UTC ISO week and commit.
-Readers try the exact key, then the newest weekly or commit snapshot for the same configuration, then a matching legacy fixed or
-timestamped snapshot. Changes to the top-level `CMakeLists.txt` or
-`.circleci/fresh_ci_cache.commit` start a separate cache family.
+Branch CI and Nightly share the macOS ASan compiler cache. Branch CI only
+restores snapshots. Only the scheduled Nightly regression on upstream `main`
+publishes a snapshot keyed by UTC ISO week and commit SHA. If the macOS build
+fails or times out before saving, subsequent builds can reuse the last
+compatible snapshot while it remains available. The next successful scheduled
+build refreshes the cache.
+
+Readers try the exact key, then the newest weekly or commit snapshot for the
+same configuration, then a matching legacy fixed or timestamped snapshot.
+Changes to the top-level `CMakeLists.txt` or `.circleci/fresh_ci_cache.commit`
+start a separate cache family.
 
 ## Python installed-wheel matrix
 

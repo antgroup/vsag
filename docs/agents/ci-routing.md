@@ -509,7 +509,7 @@ uses it would suppress that branch's checks. Keep historical run records unless
 separate deletion is explicitly requested. A smaller workflow directory does not
 by itself remove historical entries from the Actions sidebar.
 
-### Linux hosted compiler cache generations
+### Hosted compiler cache generations
 
 Branch CI and Nightly share the AArch64 ASan and x86 ASan MKL compiler caches.
 The scheduled upstream Nightly regression publishes ARM ASan, Nightly TSan,
@@ -523,6 +523,10 @@ keys. Nightly SIMD continues to use a per-job cache.
 Linux cache keys include the lane, build configuration and UTC ISO week. ARM64 ASan,
 source-OpenBLAS ASan and Nightly TSan append the commit SHA. New commits can restore
 the newest compatible snapshot. ARM64 ASan can also restore its legacy cache prefix.
+
+Only the scheduled upstream Nightly regression publishes macOS ASan snapshots.
+Branch builds restore the newest compatible snapshot without uploading a copy
+for each push. Manual runs and forks also restore only.
 
 Maintenance prunes managed main-branch Linux and macOS ASan snapshots on each
 upstream main push and again when its Branch CI finishes publishing caches. The
