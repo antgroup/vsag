@@ -479,13 +479,18 @@ def _is_saved_groundtruth(directory_fd, name, rows):
 _MISSED_RECALL_KEYS = ("enable", "max_queries", "max_details")
 
 
+#: The native analyzer caps both missed-recall counts at the uint32 range.
+_MISSED_RECALL_MAX_COUNT = 2**32 - 1
+
+
 def _missed_recall_option(value):
     """Return the ``analyze.missed_recall`` object of ``analyze``, or None for "do not run".
 
     ``None`` and ``False`` leave the option out, ``True`` enables attribution with the library
     defaults, and a mapping enables it while overriding ``enable``, ``max_queries`` or
-    ``max_details``. Unknown keys, a non-boolean ``enable`` and non-integer or out-of-range counts
-    are rejected here so the error names the Python argument instead of the native parameter.
+    ``max_details``. Unknown keys, a non-boolean ``enable`` and non-integer or negative counts are
+    rejected here so the error names the Python argument instead of the native parameter. Counts
+    above ``2**32 - 1`` are capped there, as the native layer does.
     """
     if value is None or value is False:
         return None
@@ -518,6 +523,7 @@ def _missed_recall_option(value):
                 raise ValueError("missed_recall.max_queries must be at least 1")
             if key == "max_details" and item < 0:
                 raise ValueError("missed_recall.max_details must not be negative")
+            item = min(item, _MISSED_RECALL_MAX_COUNT)
         option[key] = item
     return option
 

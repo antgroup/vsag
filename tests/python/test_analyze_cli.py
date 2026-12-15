@@ -36,6 +36,7 @@ import pytest
 
 from pyvsag.analyze import _cli as _cli_module
 from pyvsag.analyze.readers import write_groundtruth, write_vectors
+from pyvsag.analyze.report import normalize_missed_recall
 
 DIM = 16
 COUNT = 500
@@ -1077,7 +1078,7 @@ def test_missed_recall_flag(recall_workdir):
     payload = json.loads(result.stdout)
     # The report carries the analysis' block at its root, next to a copy inside ``analysis``.
     block = payload["missed_recall"]
-    assert block == payload["analysis"]["missed_recall"]
+    assert block == normalize_missed_recall(payload["analysis"]["missed_recall"])
     assert block["queries_analyzed"] == RECALL_QUERY_COUNT
     assert block["expected_total"] == RECALL_QUERY_COUNT * RECALL_TOPK
     assert block["missed_total"] > 0

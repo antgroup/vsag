@@ -279,14 +279,12 @@ def _missed_recall_view(report: Report) -> dict:
         ]
 
     samples = _as_mapping_list(block.get("samples"))
-    header = [
-        "Query index",
-        "Label",
-        "Cause",
-        "True distance",
-        "Quantized distance",
-        "Visited at hop",
-    ]
+    # An approximate reference has no exact distances, so its samples carry no true_distance.
+    show_true_distance = any("true_distance" in sample for sample in samples)
+    header = ["Query index", "Label", "Cause"]
+    if show_true_distance:
+        header.append("True distance")
+    header += ["Quantized distance", "Visited at hop"]
     if evaluated:
         header.append("Quantization contributor")
     sample_rows = []
@@ -295,7 +293,10 @@ def _missed_recall_view(report: Report) -> dict:
             _value_text(sample.get("query_index")),
             _value_text(sample.get("label")),
             _value_text(sample.get("cause")),
-            _value_text(sample.get("true_distance")),
+        ]
+        if show_true_distance:
+            row.append(_value_text(sample.get("true_distance")))
+        row += [
             _value_text(sample.get("quantized_distance")),
             _value_text(sample.get("visited_at_hop")),
         ]
@@ -312,7 +313,11 @@ def _missed_recall_view(report: Report) -> dict:
         "missed_total": missed_total,
         "expected_total": expected_total,
         "quantization_evaluated": evaluated,
-        "samples": {"header": header, "rows": sample_rows},
+        "samples": {
+            "header": header,
+            "rows": sample_rows,
+            "true_distance": show_true_distance,
+        },
     }
 
 
@@ -336,14 +341,13 @@ def _as_mapping_list(value):
 #: Compact column widths of the plain-text sample table; the names are spelled
 #: out in the Markdown/HTML tables instead so that the text stays 96 columns wide.
 _TEXT_SAMPLE_WIDTHS = (5, 5, 23, 13, 14, 4, 8)
+#: The widths without the true_distance column, for samples of an approximate reference.
+_TEXT_SAMPLE_WIDTHS_NO_TRUE = _TEXT_SAMPLE_WIDTHS[:3] + _TEXT_SAMPLE_WIDTHS[4:]
 
 
-def _text_sample_line(cells):
+def _text_sample_line(cells, widths=_TEXT_SAMPLE_WIDTHS):
     """Format one row of the plain-text sample table."""
-    padded = "  ".join(
-        "%-*s" % (width, cell)
-        for width, cell in zip(_TEXT_SAMPLE_WIDTHS, cells)
-    )
+    padded = "  ".join("%-*s" % (width, cell) for width, cell in zip(widths, cells))
     return "  " + padded.rstrip()
 
 
@@ -377,15 +381,21 @@ def _text_missed_recall_lines(report: Report):
     sample_rows = view["samples"]["rows"]
     if sample_rows:
         lines.append("")
-        header = ["query", "label", "cause", "true_distance", "quant_dist", "hop"]
+        header = ["query", "label", "cause"]
+        if view["samples"]["true_distance"]:
+            header.append("true_distance")
+        header += ["quant_dist", "hop"]
         if view["quantization_evaluated"]:
             header.append("qcontrib")
             lines.append("samples (qcontrib: quantization_contributor)")
         else:
             lines.append("samples")
-        lines.append(_text_sample_line(header))
+        widths = (
+            _TEXT_SAMPLE_WIDTHS if view["samples"]["true_distance"] else _TEXT_SAMPLE_WIDTHS_NO_TRUE
+        )
+        lines.append(_text_sample_line(header, widths))
         for row in sample_rows:
-            lines.append(_text_sample_line(row))
+            lines.append(_text_sample_line(row, widths))
     return lines
 
 

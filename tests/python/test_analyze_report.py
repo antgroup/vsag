@@ -892,6 +892,11 @@ def test_approximate_reference_samples_carry_no_true_distance():
     assert samples
     assert all("true_distance" not in sample for sample in samples)
     assert normalize_missed_recall(report.missed_recall) == report.missed_recall
+    for fmt in ("text", "markdown", "html"):
+        rendered = render_report(report, fmt)
+        assert "Missed recall" in rendered
+        assert "rue distance" not in rendered and "true_distance" not in rendered
+        assert "None" not in rendered
 
 
 def test_missed_recall_zero_misses_raises_no_finding():

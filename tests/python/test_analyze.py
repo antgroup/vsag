@@ -621,6 +621,16 @@ def test_missed_recall_caps(recall_hgraph):
     assert block["queries_analyzed"] == 2
     assert block["samples"] == []
 
+    # Counts beyond the native uint32 range are capped instead of overflowing its parser.
+    report = index.analyze(
+        queries[:3],
+        RECALL_TOPK,
+        RECALL_SEARCH_PARAMS,
+        base=base,
+        missed_recall={"max_queries": 10**30, "max_details": 2**40},
+    )
+    assert report["missed_recall"]["queries_analyzed"] == 3
+
 
 def test_missed_recall_rejects_bad_arguments(recall_hgraph):
     index, base, queries = recall_hgraph
