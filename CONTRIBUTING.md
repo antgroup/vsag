@@ -75,6 +75,7 @@ descriptions, put commands outside code blocks, quotes, and HTML comments.
 | `/handover [@user]` | Replace current assignees with one user, or yourself if omitted. | Contributors and above. |
 | `/review [#PR]` | Request an AI review of the current or specified PR. | Contributors and above. |
 | `/ignore <reason>`, `/unignore` | [Ignore or restore an inline finding](#ignoring-a-review-finding) by replying to the bot in its thread. | PR author (P1/P2) or allowlisted maintainer (P0/P1/P2). |
+| `/approve`, `/approve cancel` | [Grant or revoke early maintainer merge authorization](#maintainer-approval-and-automatic-squash-merge) for a `main`-target PR. | Allowlisted maintainers. |
 | `/retest`, `/test all` | Rerun failed CI or all CI for the PR's current commit, respectively. | Contributors and above. |
 | `/investigate-versions` | Request an affected-version investigation on a `kind/bug` Issue. | Contributors and above. |
 | `/ai-fix` | Request an AI fix for an eligible Issue. | Contributors and above. |
@@ -113,6 +114,39 @@ An allowlisted maintainer can withdraw any decision. The PR author can
 withdraw P1/P2 decisions or their own. A restored blocker causes the bot
 to request changes again. Unrelated pushes can preserve an ignore, but
 changed code or a different finding at that location requires fresh review.
+
+### Maintainer approval and automatic squash merge
+
+For PRs targeting `main`, early maintainer authorization is tracked separately
+from the automated reviews (`@vsag-bot` and `@vsag-lgtm`, configured in
+`.github/ci-approval.json`) that release PR CI (tracked in
+[Epic #3352](https://github.com/antgroup/vsag/issues/3352); behavior depends on
+bot rollout):
+
+- **Grant or revoke authorization:** an allowlisted maintainer can comment
+  `/approve` on a PR to authorize merging once both designated review bots,
+  required branch checks (`DCO`, `Mergify Merge Protections`—including
+  `kind/*`, `version/*`, and a linked issue for `kind/bug` / `kind/feature`—and
+  `PR CI Gate`), and the external `@vsag-bot` **Risk Check** stage (displayed
+  in the PR Progress table to verify readiness and change risk before landing)
+  all pass on the current commit. Valid authorization persists across
+  subsequent pushes until revoked with `/approve cancel`.
+- **Maintainer-authored PRs:** a non-draft PR targeting `main` opened by an
+  allowlisted maintainer is implicitly authorized and will be squash-merged
+  directly by `@vsag-bot` (separate from the opt-in Mergify merge queue) once
+  all automated reviews, required checks, and Risk Check pass.
+- **How to hold a PR:** if a PR should **not** be automatically merged, keep it
+  as a **Draft** or apply the `kind/hold` label (for example via
+  `/label kind/hold`). `kind/hold` is enforced by the external `@vsag-bot`
+  auto-merge workflow rather than `.github/mergify.yml`; removing `kind/hold`
+  or marking the PR ready for review resumes `@vsag-bot` merge evaluation.
+- **Active ignored findings pause auto-merge:** if a PR has any active `/ignore`
+  decision (`Ignored: N (Ref)` with `N > 0`), `@vsag-bot` will not auto-merge
+  it; a human maintainer must review the ignored-findings summary and merge
+  manually.
+
+The PR progress table at the top of the description is display-only; editing
+table text or emojis never grants authorization or bypasses checks.
 
 ### General guidelines
 
