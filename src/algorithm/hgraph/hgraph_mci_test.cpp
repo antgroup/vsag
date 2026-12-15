@@ -483,6 +483,56 @@ TEST_CASE("HGraph companion MCI selects the KNNG build source", "[ut][hgraph][mc
     }
 }
 
+TEST_CASE("PathSeer routing respects label mapping and existing strategies",
+          "[ut][hgraph][mci][pathseer]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 32;
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 8000);
+    std::vector<float> vectors(dim * count, 0);
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    auto made = vsag::Factory::CreateIndex("hgraph", generate_hgraph_mci_params(dim));
+    REQUIRE(made.has_value());
+    auto index = made.value();
+    REQUIRE(index->Build(make_dataset(ids, vectors, 0, count, dim)).has_value());
+    const std::string path = R"({"hgraph":{"ef_search":32,"use_mci":false,"use_pathseer":true}})";
+    auto query = make_dataset(ids, vectors, 0, 1, dim);
+    auto filter =
+        std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{8000, 8001, 8003, 8007});
+    auto check_route = [&](const vsag::DatasetPtr& q,
+                           const std::string& settings,
+                           const vsag::FilterPtr& ft,
+                           const std::string& route) {
+        auto result = index->KnnSearch(q, 2, settings, ft);
+        REQUIRE(result.has_value());
+        const auto stats = vsag::JsonType::Parse(result.value()->GetStatistics());
+        REQUIRE(stats["mci_hybrid_route"].GetString() == route);
+        return result.value();
+    };
+    auto result = check_route(query, path, filter, "pathseer");
+    REQUIRE(result->GetDim() == 2);
+    CHECK(result->GetIds()[0] == 8000);
+    CHECK(result->GetIds()[1] == 8001);
+    auto batch = check_route(make_dataset(ids, vectors, 0, 2, dim), path, filter, "pathseer");
+    REQUIRE(batch->GetNumElements() == 2);
+    CHECK(vsag::JsonType::Parse(batch->GetStatistics())["batch_routes"]["pathseer"].GetInt() == 2);
+    auto empty = std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{});
+    CHECK(check_route(query, path, empty, "pathseer")->GetDim() == 0);
+    check_route(query, path, nullptr, "disabled");
+    check_route(query,
+                R"({"hgraph":{"ef_search":32,"use_pathseer":true,"use_mci":true,)"
+                R"("hgraph_valid_ratio_threshold":1.0}})",
+                filter,
+                "mci");
+    check_route(query,
+                R"({"hgraph":{"ef_search":32,"use_pathseer":true,)"
+                R"("brute_force_threshold":1.0}})",
+                filter,
+                "brute_force");
+}
+
 TEST_CASE("HGraph companion MCI selectively repairs under-covered members", "[ut][hgraph][mci]") {
     constexpr int64_t dim = 4;
     constexpr int64_t total = 32;

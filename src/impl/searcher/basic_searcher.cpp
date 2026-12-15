@@ -42,6 +42,77 @@ BasicSearcher::BasicSearcher(Allocator* allocator, MutexArrayPtr mutex_array)
     : allocator_(allocator), mutex_array_(std::move(mutex_array)) {
 }
 
+namespace {
+
+inline void
+read_neighbors(const GraphInterfacePtr& graph,
+               const MutexArrayPtr& mutex_array,
+               InnerIdType id,
+               Vector<InnerIdType>& neighbors) {
+    // The shared lock protects the storage behind GetNeighbors, not GetNeighbors itself: the
+    // graph storages rewrite (and free) their own buffers on every update and the flat layout may
+    // reallocate while growing, so a read without the lock can observe a freed or half rewritten
+    // list. The neighbour list is also written payload-before-count with a release fence, which a
+    // lock-free reader would need to pair with an acquire fence, but that path is not taken.
+    if (mutex_array != nullptr) {
+        SharedLock lock(mutex_array, id);
+        graph->GetNeighbors(id, neighbors);
+    } else {
+        graph->GetNeighbors(id, neighbors);
+    }
+}
+
+// Weaviate PathSeer uses the existing bottom graph. Copy each list under its own
+// read lock, never retaining a node lock across another read or a user predicate.
+template <typename Predicate>
+uint32_t
+visit_pathseer(const GraphInterfacePtr& graph,
+               const MutexArrayPtr& mutex_array,
+               const VisitedListPtr& visited,
+               InnerIdType current,
+               const Predicate& allowed,
+               bool prefilter,
+               bool expand,
+               Vector<InnerIdType>& first,
+               Vector<InnerIdType>& second,
+               Vector<InnerIdType>& output) {
+    read_neighbors(graph, mutex_array, current, first);
+    const bool skip_nonmembers = prefilter and not allowed(current);
+    uint32_t count = 0;
+    for (const auto id : first) {
+        // An unscored neighbor must remain reachable from a matching parent.
+        if (visited->Get(id) or (skip_nonmembers and not allowed(id))) {
+            continue;
+        }
+        visited->Set(id);
+        output[count++] = id;
+    }
+    if (not expand) {
+        return count;
+    }
+
+    // The budget counts raw two-hop positions, including repeats and rejects.
+    uint64_t remaining = graph->MaximumDegree();
+    for (const auto parent : first) {
+        if (remaining == 0) {
+            break;
+        }
+        read_neighbors(graph, mutex_array, parent, second);
+        const auto limit = std::min<uint64_t>(remaining, second.size());
+        remaining -= limit;
+        for (uint64_t i = 0; i < limit; ++i) {
+            const auto id = second[i];
+            if (not visited->Get(id) and allowed(id)) {
+                visited->Set(id);
+                output[count++] = id;
+            }
+        }
+    }
+    return count;
+}
+
+}  // namespace
+
 inline __attribute__((always_inline)) uint32_t
 BasicSearcher::visit(const GraphInterfacePtr& graph,
                      const VisitedListPtr& vl,
@@ -53,17 +124,7 @@ BasicSearcher::visit(const GraphInterfacePtr& graph,
                      Vector<InnerIdType>* deferred_ids) const {
     uint32_t count_no_visited = 0;
 
-    // The shared lock protects the storage behind GetNeighbors, not GetNeighbors itself: the
-    // graph storages rewrite (and free) their own buffers on every update and the flat layout may
-    // reallocate while growing, so a read without the lock can observe a freed or half rewritten
-    // list. The neighbour list is also written payload-before-count with a release fence, which a
-    // lock-free reader would need to pair with an acquire fence, but that path is not taken.
-    if (this->mutex_array_ != nullptr) {
-        SharedLock lock(this->mutex_array_, current_node_pair.second);
-        graph->GetNeighbors(current_node_pair.second, neighbors);
-    } else {
-        graph->GetNeighbors(current_node_pair.second, neighbors);
-    }
+    read_neighbors(graph, mutex_array_, current_node_pair.second, neighbors);
 
     if (not filter) {
         // Every neighbour is prefetched before the first test, so prefetch_stride_visit_ does not
@@ -627,6 +688,11 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
     StandardHeap<true, false> candidate_set_storage(alloc, -1);
     auto* candidate_set = &candidate_set_storage;
 
+    if (mode == KNN_SEARCH and inner_search_param.use_pathseer and
+        inner_search_param.pathseer_valid_count == 0) {
+        return top_candidates;
+    }
+
     // Without an alpha from the caller the traversal is the plain fixed-ef search.
     std::optional<DistanceEarlyStop> early_stopper;
     if (ctx != nullptr and ctx->distance_early_stop_alpha > 0.0F) {
@@ -659,10 +725,17 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
     uint32_t hops = 0;
     uint32_t dist_cmp = 0;
     uint32_t count_no_visited = 0;
-    Vector<InnerIdType> to_be_visited_id(graph->MaximumDegree(), alloc);
-    Vector<InnerIdType> neighbors(graph->MaximumDegree(), alloc);
-    Vector<float> line_dists(graph->MaximumDegree(), alloc);
-    Vector<float> lower_bound_dists(graph->MaximumDegree(), alloc);
+    const bool pathseer = mode == KNN_SEARCH and inner_search_param.use_pathseer;
+    // Only prefiltering and distance termination use the cardinality cap. The
+    // two-hop burst, heap capacity and candidate admission still use the original ef.
+    const auto full_at = pathseer ? std::min(ef, inner_search_param.pathseer_valid_count) : ef;
+    const uint64_t degree = graph->MaximumDegree();
+    const auto capacity = pathseer ? 2 * degree : degree;
+    Vector<InnerIdType> to_be_visited_id(capacity, alloc);
+    Vector<InnerIdType> neighbors(degree, alloc);
+    Vector<InnerIdType> second_neighbors(pathseer ? degree : 0, alloc);
+    Vector<float> line_dists(capacity, alloc);
+    Vector<float> lower_bound_dists(capacity, alloc);
     const uint64_t custom_batch_capacity =
         use_custom_distance
             ? std::max<uint64_t>(1,
@@ -670,12 +743,13 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
                                                     graph->MaximumDegree()))
             : 0;
     Vector<int64_t> custom_labels(custom_batch_capacity, alloc);
-    auto skip_strategy = create_filter_search_skip_strategy(
-        inner_search_param.skip_strategy_type,
-        inner_search_param.is_inner_id_allowed != nullptr
-            ? inner_search_param.is_inner_id_allowed->ValidRatio()
-            : 1.0F,
-        inner_search_param.skip_ratio);
+    auto skip_strategy = pathseer ? nullptr
+                                  : create_filter_search_skip_strategy(
+                                        inner_search_param.skip_strategy_type,
+                                        inner_search_param.is_inner_id_allowed != nullptr
+                                            ? inner_search_param.is_inner_id_allowed->ValidRatio()
+                                            : 1.0F,
+                                        inner_search_param.skip_ratio);
     if (rabitq_lower_bound_candidates != nullptr) {
         rabitq_lower_bound_candidates->clear();
     }
@@ -689,6 +763,16 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
     auto check_func = [&is_id_allowed, &attr_ft](InnerIdType id) {
         return (is_id_allowed == nullptr or is_id_allowed->CheckValid(id)) and
                (attr_ft == nullptr or attr_ft->CheckValid(id));
+    };
+    uint64_t bitmap_size = 0;
+    const auto* bitmap = pathseer and is_id_allowed != nullptr
+                             ? is_id_allowed->GetValidBitmap(&bitmap_size)
+                             : nullptr;
+    auto pathseer_allowed = [&](InnerIdType id) {
+        if (bitmap != nullptr and id < bitmap_size) {
+            return bitmap[id] != 0 and (attr_ft == nullptr or attr_ft->CheckValid(id));
+        }
+        return check_func(id);
     };
     auto* reasoning = ctx == nullptr ? nullptr : ctx->reasoning_ctx;
 
@@ -869,7 +953,7 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
         }
 
         if constexpr (mode == InnerSearchMode::KNN_SEARCH) {
-            if ((-current_node_pair.first) > lower_bound && top_candidates->Size() >= ef) {
+            if ((-current_node_pair.first) > lower_bound && top_candidates->Size() >= full_at) {
                 if (reasoning != nullptr) {
                     reasoning->SetTermination(
                         ReasoningTermination::kLowerBoundReached);  // [reasoning]
@@ -892,15 +976,29 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
             graph->Prefetch(candidate_set->Top().second, 0);
         }
 
-        count_no_visited = visit(
-            graph,
-            vl,
-            current_node_pair,
-            inner_search_param.is_inner_id_allowed,
-            skip_strategy.get(),
-            to_be_visited_id,
-            neighbors,
-            mode == KNN_SEARCH and inner_search_param.min_results > 0 ? &deferred_ids : nullptr);
+        if (pathseer) {
+            count_no_visited = visit_pathseer(graph,
+                                              mutex_array_,
+                                              vl,
+                                              current_node_pair.second,
+                                              pathseer_allowed,
+                                              top_candidates->Size() >= full_at,
+                                              top_candidates->Size() < ef,
+                                              neighbors,
+                                              second_neighbors,
+                                              to_be_visited_id);
+        } else {
+            count_no_visited =
+                visit(graph,
+                      vl,
+                      current_node_pair,
+                      inner_search_param.is_inner_id_allowed,
+                      skip_strategy.get(),
+                      to_be_visited_id,
+                      neighbors,
+                      mode == KNN_SEARCH and inner_search_param.min_results > 0 ? &deferred_ids
+                                                                                : nullptr);
+        }
 
         bool collect_rabitq_lower_bound = false;
         if (use_custom_distance) {

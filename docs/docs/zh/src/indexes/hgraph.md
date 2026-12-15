@@ -407,6 +407,7 @@ FP16/BF16 输入支持原来对 FP32 合法的同一组存储量化器配置，�
 | `use_extra_info_filter` | bool | `false` | 从 extra-info 构造查询 filter，而非基于普通 label 成员关系。需在构建时配置对应 extra-info 列。 |
 | `use_conjugate_graph_search` | bool | `true` | 搜索增强阶段。当构建时 `use_conjugate_graph: true` 时，通过共轭图扩展结果以提升召回；设为 `false` 跳过。仅在已构建共轭图时生效。如果 `external_supplement` 索引已建共轭图，查询时须设置 `use_conjugate_graph_search=false`，以保证完整码读取次数在精排预算内。 |
 | `use_mci` | bool | `true` | 遍历时使用已构建的 MCI 路由阶段。索引需启用 MCI，否则该开关无副作用 |
+| `use_pathseer` | bool | `false` | 为普通 HGraph 底层图的带过滤 KNN 搜索启用 [PathSeer](#pathseer)。 |
 | `use_hybrid_traversal` | bool | `false` | 将 MCI 路由与图遍历混合执行，而不是二选一 |
 | `search_no_lock` | bool | `false` | 跳过检索侧加锁。要求 `parallelism` 为 `1`，并由调用方保证查询期间不会并发修改或销毁索引。使用 `external_supplement` 时还须先调用 `SetImmutable()`。 |
 | `mci_packed_filter` | bool | `true` | 以打包的候选块为单位评估 MCI 过滤 |
@@ -559,6 +560,29 @@ fused 对普通回调先抽样估计通过率，再对可能适合扫描的谓�
 
 可运行示例：
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)。
+
+### PathSeer
+
+设置 `use_pathseer` 为 `true` 即可在已有 HGraph 索引上使用 [Weaviate 版 PathSeer 遍历策略](https://weaviate.io/blog/pathseer-filtered-vector-search)。暴搜和 MCI 路由优先。要单独测试 PathSeer，可为带过滤的 KNN 查询设置以下搜索参数。
+
+```json
+{
+  "hgraph": {
+    "ef_search": 200,
+    "parallelism": 1,
+    "use_pathseer": true,
+    "use_mci": false,
+    "brute_force_threshold": 0.0
+  }
+}
+```
+
+普通单线程遍历启用 PathSeer 后，`skip_ratio` 和 `skip_strategy` 不再生效。无过滤查询、范围搜索、自定义距离、多线程遍历、fused 搜索、混合遍历以及启用了 `support_duplicate` 的索引保持原有行为。
+
+- 合格候选数小于搜索宽度 `ef` 时，每轮额外检查二跳邻居，检查条目数上限为底层图的最大度数。只有通过过滤的二跳邻居才参与距离计算。
+- 结果堆达到剪枝门槛后，若当前节点和一跳邻居均未通过过滤，则跳过这条边。后续仍可从合格节点访问该邻居。若已知合格节点的精确数量，门槛为 `min(ef, 合格节点数)`，否则为 `ef`。常规距离收敛判断使用同一门槛。
+
+过滤通过率极低时，搜索仍可能遍历大量节点。建议在实际负载上与 MCI 或暴搜对比召回率和延迟。
 
 ### 过滤跳过策略（skip_ratio 与 skip_strategy）
 

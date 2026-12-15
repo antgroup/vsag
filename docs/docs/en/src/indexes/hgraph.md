@@ -507,6 +507,7 @@ Search-time parameters live under the `hgraph` sub-object:
 | `use_extra_info_filter` | bool | `false` | Create the query filter from extra-info rather than plain label membership. Requires matching extra-info columns at build time. |
 | `use_conjugate_graph_search` | bool | `true` | Search enhancement pass. When `use_conjugate_graph: true` was set at build time, the search expands results through the conjugate graph for potentially higher recall; set to `false` to skip it. Only takes effect when a conjugate graph was built. When an `external_supplement` index has a conjugate graph, set `use_conjugate_graph_search=false` on queries to keep full-code reads within the rerank budget. |
 | `use_mci` | bool | `true` | Use the built MCI routing phase during traversal. Requires an index built with MCI enabled; otherwise the flag is harmless. |
+| `use_pathseer` | bool | `false` | Enable [PathSeer](#pathseer) for filtered KNN searches on the ordinary HGraph bottom layer. |
 | `use_hybrid_traversal` | bool | `false` | Blend MCI routing with graph traversal instead of choosing one path. |
 | `search_no_lock` | bool | `false` | Skip the search-side lock. Requires `parallelism` to be `1`; the caller must guarantee no concurrent modification or destruction of the index while the query runs. With `external_supplement`, first call `SetImmutable()`. |
 | `mci_packed_filter` | bool | `true` | Evaluate MCI filters against packed candidate blocks. |
@@ -757,6 +758,29 @@ Picking a value:
 See
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)
 for a runnable brute-force fallback example.
+
+### PathSeer
+
+Set `use_pathseer` to `true` to use [Weaviate's PathSeer traversal](https://weaviate.io/blog/pathseer-filtered-vector-search) on an existing HGraph index. Scan and MCI routing take priority. To isolate PathSeer for a filtered KNN query, use these search parameters.
+
+```json
+{
+  "hgraph": {
+    "ef_search": 200,
+    "parallelism": 1,
+    "use_pathseer": true,
+    "use_mci": false,
+    "brute_force_threshold": 0.0
+  }
+}
+```
+
+PathSeer replaces `skip_ratio` and `skip_strategy` during ordinary single-worker traversal. Unfiltered, range, custom-distance, multi-worker, fused and hybrid searches keep their existing behavior, as do indexes with `support_duplicate` enabled.
+
+- While the eligible candidate count is below the search width `ef`, each expansion also checks two-hop neighbors. The bottom layer’s maximum degree limits how many two-hop entries the search inspects per expansion. Only matching two-hop neighbors qualify for distance computation.
+- Once the result heap reaches the pruning threshold, the search skips a one-hop edge if both endpoints fail the filter. The skipped neighbor remains reachable from a matching node. The threshold is `min(ef, eligible_count)` when the exact count is available and `ef` otherwise. The same threshold applies to the distance-based convergence check.
+
+A very selective filter can still require extensive traversal. Compare recall and latency against MCI or a scan on your workload.
 
 ### Filter Skip Strategy (skip_ratio and skip_strategy)
 

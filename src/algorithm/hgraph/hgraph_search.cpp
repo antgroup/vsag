@@ -1422,6 +1422,29 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     const bool prepared_scan =
         prepared_filter != nullptr and prepared_filter->ShouldScan(scan_threshold);
 
+    // This strategy changes only ordinary bottom-layer KNN expansion.
+    // Explicit scans, MCI and the fused/parallel searchers keep their own routing.
+    // Duplicate groups need the ordinary traversal to check all labels of each representative.
+    if (params.use_pathseer and not support_duplicate_ and not use_custom_distance and
+        not params.use_hybrid_traversal and rabitq_fused_datacell_ == nullptr and
+        params.parallel_search_thread_count == 1 and
+        (request.filter_ != nullptr or request.enable_bitset_filter_ or
+         request.enable_attribute_filter_)) {
+        base_search_param.use_pathseer = true;
+        // ValidRatio() can be a hint. Only a supplied ID list gives a safe cardinality
+        // bound, and composed predicates can invalidate the source count.
+        if (ft != nullptr and base_search_param.executors.empty()) {
+            const int64_t* ids = nullptr;
+            int64_t count = -1;
+            ft->GetValidIds(&ids, count);
+            // The default GetValidIds leaves -1 untouched. An explicitly empty
+            // list can have a null data pointer.
+            if (count == 0 or (ids != nullptr and count > 0)) {
+                base_search_param.pathseer_valid_count = static_cast<uint64_t>(count);
+            }
+        }
+    }
+
     // Single-query preserves the original "dim = actual result count" contract; multi-query
     // uses a fixed query_count x k rectangular layout. Guard the multiplication against overflow.
     int64_t total_result_count = 0;
@@ -1501,6 +1524,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     ep_search_param.distance_batch_size = request.distance_batch_size_;
 
     uint64_t batch_hgraph_queries = 0;
+    uint64_t batch_pathseer_queries = 0;
     uint64_t batch_timeout_queries = 0;
     uint64_t batch_mci_queries = 0;
     uint64_t batch_brute_force_queries = 0;
@@ -1720,6 +1744,9 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                                 k));
                         });
                     }
+                    if (search_param.use_pathseer) {
+                        mci_result.route = "pathseer";
+                    }
                     // Only the bottom-graph traversal runs the distance early stop.
                     ctx.distance_early_stop_alpha = early_stop_alpha;
                     search_result = this->search_one_graph(raw_query,
@@ -1873,6 +1900,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                 batch_seed_count += mci_result.hybrid_stats.seeded_entries;
             } else if (mci_result.route == "brute_force") {
                 ++batch_brute_force_queries;
+            } else if (mci_result.route == "pathseer") {
+                ++batch_pathseer_queries;
             } else {
                 ++batch_hgraph_queries;
             }
@@ -1953,11 +1982,15 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             : batch_mci_queries == static_cast<uint64_t>(query_count)         ? "mci"
             : batch_brute_force_queries == static_cast<uint64_t>(query_count) ? "brute_force"
             : batch_hybrid_queries == static_cast<uint64_t>(query_count)      ? "hybrid"
+            : batch_pathseer_queries == static_cast<uint64_t>(query_count)    ? "pathseer"
             : batch_hgraph_queries == static_cast<uint64_t>(query_count)      ? "hgraph"
                                                                               : "mixed");
         batch_stats["mci_seed_count"].SetUint64(batch_seed_count);
         batch_stats["mci_raw_float_csr"].SetBool(batch_precise_float_csr);
         batch_stats["batch_routes"]["hgraph"].SetUint64(batch_hgraph_queries);
+        if (batch_pathseer_queries > 0) {
+            batch_stats["batch_routes"]["pathseer"].SetUint64(batch_pathseer_queries);
+        }
         batch_stats["batch_routes"]["mci"].SetUint64(batch_mci_queries);
         batch_stats["batch_routes"]["brute_force"].SetUint64(batch_brute_force_queries);
         batch_stats["batch_routes"]["hybrid"].SetUint64(batch_hybrid_queries);
