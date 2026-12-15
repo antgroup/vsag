@@ -19,10 +19,15 @@ VSAG 把该负载视为原始字节流，其内存布局、序列化与解释完
   转换后 graph 阶段由 HGraph 提供能力。
 - **BruteForce**：支持 Build/Add 时存入、`GetExtraInfoByIds`、`UpdateExtraInfo`、
   `use_extra_info_filter`，以及在搜索结果中返回 extra info。
-- **IVF** 和 **SINDI**：支持 Build/Add 时存入 extra info，但不提供获取、更新、
+- **SINDI_V2**：支持 Build/Add 时存入（随索引序列化）和 `GetExtraInfoByIds`；不支持更新、
   extra-info 过滤或在搜索结果中返回 extra info。
+- **IVF**：支持 Build/Add 时存入 extra info，但不提供获取、更新、extra-info 过滤或在搜索结果中
+  返回 extra info。
+- **SINDI**：不支持 extra info；以 `extra_info_size > 0` 创建时返回 `INVALID_ARGUMENT`。
+  稀疏向量需要 extra info 时请使用 SINDI_V2。
 
-当 `extra_info_size > 0` 时，HGraph、LazyHGraph 和 BruteForce 会注册相关能力标志位。
+当 `extra_info_size > 0` 时，HGraph、LazyHGraph 和 BruteForce 会注册相关能力标志位；
+SINDI_V2 会注册 `SUPPORT_GET_EXTRA_INFO_BY_ID`。
 运行时可通过 `index->CheckFeature(...)` 进行检查。
 
 ## 启用 Extra Info

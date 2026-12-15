@@ -63,6 +63,14 @@ public:
         if (use_reverse_map_) {
             label_remap_.InsertOrAssign(label, id);
         }
+        // Preserve a verified identity prefix when appending its next identity label.
+        // Inspect the cache before invalidating it, and publish the extended range only
+        // after both the label and its live count have been written under the storage lock.
+        const auto live_count = total_count_.load(std::memory_order_relaxed);
+        const bool extends_identity = live_count >= 0 and
+                                      id == static_cast<uint64_t>(live_count) and
+                                      label == static_cast<LabelType>(id) and
+                                      identity_count_.load(std::memory_order_relaxed) == live_count;
         InvalidateIdentityMapping();
         const bool was_padding_label = id < label_table_.size() && label_table_[id] == -1;
         if (id + 1 > label_table_.size()) {
@@ -75,6 +83,9 @@ public:
             active_padding_label_ids_.erase(id);
         }
         total_count_++;
+        if (extends_identity) {
+            identity_count_.store(live_count + 1, std::memory_order_release);
+        }
     }
 
     void
@@ -357,7 +368,7 @@ public:
     TrimUnusedSlots(uint64_t valid_count);
 
     int64_t
-    GetTotalCount() {
+    GetTotalCount() const {
         return total_count_;
     }
 

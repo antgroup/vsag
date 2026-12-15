@@ -172,6 +172,56 @@ TEST_CASE("SIMQ split RabitQ public lifecycle", "[simq][split35]") {
     auto regular = Factory::CreateIndex("simq", plain);
     REQUIRE(regular.has_value());
     REQUIRE(regular.value()->Build(data(0, docs)).has_value());
+    const char* adaptive = R"({"simq":{"coarse_k":10000,"rerank_k":1,"adaptive_rerank":true}})";
+    const auto query = data(0, 1);
+    auto compare = [](const auto& actual, const auto& expected) {
+        REQUIRE(actual.has_value());
+        REQUIRE(expected.has_value());
+        REQUIRE(actual.value()->GetDim() == expected.value()->GetDim());
+        for (int64_t i = 0; i < actual.value()->GetDim(); ++i) {
+            REQUIRE(actual.value()->GetIds()[i] == expected.value()->GetIds()[i]);
+            REQUIRE(actual.value()->GetDistances()[i] == expected.value()->GetDistances()[i]);
+        }
+    };
+    auto fixed = index->KnnSearch(query, k, R"({"simq":{"coarse_k":10000,"rerank_k":1}})");
+    compare(fixed,
+            index->KnnSearch(
+                query, k, R"({"simq":{"coarse_k":10000,"rerank_k":1,"adaptive_rerank":false}})"));
+    REQUIRE(fixed.value()->GetDim() == 1);
+    auto expanded = index->KnnSearch(query, k, adaptive);
+    compare(expanded, index->KnnSearch(query, k, prune));
+    REQUIRE(expanded.value()->GetDim() == k);
+    const auto stats = JsonType::Parse(expanded.value()->GetStatistics());
+    REQUIRE(stats["simq_rerank_candidate_count"].GetUint64() ==
+            stats["simq_coarse_candidate_count"].GetUint64());
+    auto exclude_even = [](int64_t id) { return id % 2 == 0; };
+    auto filtered = index->KnnSearch(query, k, adaptive, exclude_even);
+    compare(filtered, index->KnnSearch(query, k, prune, exclude_even));
+    REQUIRE(filtered.value()->GetDim() == k);
+    for (int64_t i = 0; i < k; ++i) {
+        REQUIRE_FALSE(exclude_even(filtered.value()->GetIds()[i]));
+    }
+    auto exclude_all_but_two = [&](int64_t id) { return id != labels[0] && id != labels[1]; };
+    auto few = index->KnnSearch(query, k, adaptive, exclude_all_but_two);
+    compare(few, index->KnnSearch(query, k, prune, exclude_all_but_two));
+    REQUIRE(few.value()->GetDim() == 2);
+    REQUIRE_FALSE(exclude_all_but_two(few.value()->GetIds()[0]));
+    REQUIRE_FALSE(exclude_all_but_two(few.value()->GetIds()[1]));
+    REQUIRE(few.value()->GetIds()[0] != few.value()->GetIds()[1]);
+    auto timed = index->KnnSearch(query, k, R"({"simq":{"adaptive_rerank":true,"timeout_ms":0}})");
+    REQUIRE(timed.has_value());
+    REQUIRE(timed.value()->GetDim() == 0);
+    REQUIRE(timed.value()->GetStatistics({"is_timeout"}).at(0) == "true");
+    auto invalid = [](const auto& result) {
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == ErrorType::INVALID_ARGUMENT);
+    };
+    invalid(regular.value()->KnnSearch(query, k, adaptive));
+    invalid(index->RangeSearch(query, 100.0F, adaptive, FilterPtr{}, k));
+    invalid(
+        index->KnnSearch(query, k, R"({"simq":{"adaptive_rerank":true,"rabitq_pruning":false}})"));
+    invalid(index->KnnSearch(query, k, R"({"simq":{"adaptive_rerank":1}})"));
+
     auto regular_serialized = regular.value()->Serialize();
     REQUIRE(regular_serialized.has_value());
     auto wrong_split = Factory::CreateIndex("simq", split);
@@ -180,7 +230,33 @@ TEST_CASE("SIMQ split RabitQ public lifecycle", "[simq][split35]") {
     REQUIRE_FALSE(reverse_mismatch.has_value());
     REQUIRE(reverse_mismatch.error().type == ErrorType::INVALID_ARGUMENT);
 
-    for (const auto& current : {index, restored, regular.value()}) {
+    // Preserve the existing split layout, then exercise the compact immutable layout.
+    const auto stats_before = JsonType::Parse(restored->GetStats());
+    REQUIRE(restored->SetImmutable().has_value());
+    auto compact_stats = JsonType::Parse(restored->GetStats());
+    for (const auto* key : {"empty_cluster_count", "assigned_token_count"}) {
+        REQUIRE(compact_stats[key].GetUint64() == stats_before[key].GetUint64());
+    }
+    auto compact_archive = restored->Serialize();
+    REQUIRE(compact_archive.has_value());
+    auto compact = Factory::CreateIndex("simq", split).value();
+    REQUIRE(compact->Deserialize(compact_archive.value()).has_value());
+    REQUIRE(compact->GetNumElements() == docs);
+    auto loaded_stats = JsonType::Parse(compact->GetStats());
+    for (const auto* key : {"empty_cluster_count", "assigned_token_count"}) {
+        REQUIRE(loaded_stats[key].GetUint64() == stats_before[key].GetUint64());
+    }
+    auto compact_wrong = Factory::CreateIndex("simq", plain).value();
+    REQUIRE_FALSE(compact_wrong->Deserialize(compact_archive.value()).has_value());
+    auto compact_wrong_bits =
+        Factory::CreateIndex("simq", split_parameters(filter_bits == 3 ? 2 : 3)).value();
+    REQUIRE_FALSE(compact_wrong_bits->Deserialize(compact_archive.value()).has_value());
+    auto compact_again = compact->Serialize();
+    REQUIRE(compact_again.has_value());
+    auto compact_reloaded = Factory::CreateIndex("simq", split).value();
+    REQUIRE(compact_reloaded->Deserialize(compact_again.value()).has_value());
+
+    for (const auto& current : {index, restored, compact, compact_reloaded, regular.value()}) {
         for (const auto* sp : {full, prune}) {
             auto zero = current->KnnSearch(data(0, 1), 0, sp);
             REQUIRE(zero.has_value());
@@ -252,13 +328,15 @@ TEST_CASE("SIMQ split RabitQ public lifecycle", "[simq][split35]") {
             overlap += static_cast<int64_t>(all_ids.count(id));
         }
         for (const auto* sp : {full, prune}) {
-            auto result = restored->KnnSearch(query, k, sp);
-            REQUIRE(result.has_value());
-            check(restored, result.value());
-            const auto& original = sp == full ? all.value() : pruned.value();
-            for (int64_t i = 0; i < k; ++i) {
-                REQUIRE(result.value()->GetIds()[i] == original->GetIds()[i]);
-                REQUIRE(result.value()->GetDistances()[i] == original->GetDistances()[i]);
+            for (const auto& current : {restored, compact, compact_reloaded}) {
+                auto result = current->KnnSearch(query, k, sp);
+                REQUIRE(result.has_value());
+                check(current, result.value());
+                const auto& original = sp == full ? all.value() : pruned.value();
+                for (int64_t i = 0; i < k; ++i) {
+                    REQUIRE(result.value()->GetIds()[i] == original->GetIds()[i]);
+                    REQUIRE(result.value()->GetDistances()[i] == original->GetDistances()[i]);
+                }
             }
         }
         const float radius = all.value()->GetDistances()[k - 1];

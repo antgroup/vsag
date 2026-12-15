@@ -321,6 +321,8 @@ SINDI **不支持** 稠密向量，只支持内积相似度。范围检索与基
     召回通常优于任意两路组合。
 - 在索引层面，SINDI 也可以承载 BM25 风格打分：查询侧用逆文档频率作为词项权重，
     文档侧用词频等特征计算出的词项权重作为向量值即可。
+- SINDI 不存储 [extra info](../advanced/extra_info.md)：以 `extra_info_size > 0`
+    创建时返回 `INVALID_ARGUMENT`。稀疏向量需要附带 extra info 时请使用 SINDI_V2。
 
 ## 常用配置
 

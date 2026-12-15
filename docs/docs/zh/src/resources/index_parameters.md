@@ -261,7 +261,8 @@ KNN 和范围搜索均接受 `simq.coarse_k`、`simq.rerank_k`（省略或非正
 以及软预算 `simq.timeout_ms`。拆分精排（`rabitq_split`）要求 FP32 输入及粗排量化，仅支持静态 Build；
 过滤与补充位宽均为 1–7，且总和不超过 8，查询位宽仅支持 32（默认值）。
 `rabitq_split_3_5` 为固定 3+5 的旧版别名。`simq.rabitq_pruning` 仅影响 KNN，默认 `true`（概率性剪枝），
-设为 `false` 时完整精排所有保留候选。根级有限 `threshold` 仅限制 KNN 最终距离；范围搜索使用
+设为 `false` 时完整精排所有保留候选。启用剪枝的分离编码 KNN 可设置 `simq.adaptive_rerank: true`（默认 `false`）跳过 `rerank_k` 截断。
+根级有限 `threshold` 仅限制 KNN 最终距离；范围搜索使用
 `radius`。共享的 `parallelism`、`factor`、`enable_reorder` 可在 `simq` 内解析但不生效，
 不能关闭 MaxSim 精排。默认值、约束、存储/量化限制及输入 dtype 与存储格式的区别，
 详见 [SIMQ 参数表](../indexes/simq.md)。

@@ -48,6 +48,15 @@ Node.js/TypeScript bindings provided by `vsag`.
   branch to the contributor's fork rather than directly to the main
   `antgroup/vsag` repository. Push to the main repository only when explicitly
   required or authorized.
+- **PR progress table:** pull requests targeting `main` start with a
+  bot-managed HTML progress table delimited by
+  `<!-- vsag-pr-progress:start -->` and `<!-- vsag-pr-progress:end -->`
+  (defined in `.github/pull_request_template.md` and maintained exclusively by
+  `@vsag-bot`). Keep the initialized block verbatim when opening a PR (do not
+  prefill runtime results); when updating an existing PR description (e.g., via
+  `gh pr edit`), fetch the live PR body first and preserve the managed block
+  intact, editing only content outside the markers. See
+  [PR description progress table](docs/agents/contribution-workflow.md#pr-description-progress-table).
 - **PR labels:** let `vsag-bot` apply `kind/*` and `version/*` automatically;
   do not require manual labels when creating a PR. Verify them after automation
   runs and correct missing or inaccurate labels. Mergify requires both on `main`.

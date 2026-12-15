@@ -15,6 +15,10 @@
 
 
 set (ANALYZER_SRC
+        analyze_io.cpp
+        analyze_io.h
+        analyze_options.cpp
+        analyze_options.h
         hgraph_analyzer.cpp
         hgraph_analyzer.h
         pyramid_analyzer.cpp
@@ -25,7 +29,17 @@ set (ANALYZER_SRC
         sindi_analyzer.h
         analyzer.cpp
         analyzer.h
+        index_inspector.cpp
+        index_inspector.h
 )
 
 add_library (analyzer OBJECT ${ANALYZER_SRC})
 target_link_libraries (analyzer PRIVATE coverage_config vsag_src_common)
+
+if (ENABLE_TESTS)
+    file (GLOB_RECURSE ANALYZER_TESTS "*_test.cpp")
+    add_library (analyzer_test STATIC ${ANALYZER_TESTS})
+    target_link_libraries (analyzer_test PRIVATE Catch2::Catch2 vsag_static unittest_deps)
+    vsag_link_openmp_private (analyzer_test)
+    add_dependencies (analyzer_test Catch2 antlr4)
+endif ()

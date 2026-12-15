@@ -5,7 +5,7 @@ nearby entry points for local development and AI coding agents.
 
 | Tool | Local README | Local docs source | Website |
 | --- | --- | --- | --- |
-| `analyze_index` | [analyze_index/README.md](analyze_index/README.md) | [docs/docs/en/src/resources/analyze_index.md](../docs/docs/en/src/resources/analyze_index.md) | <https://vsag.io/docs/resources/analyze_index.html> |
+| `analyze_index` (deprecated — use `pyvsag-analyze-index` for HGraph; still available for other index types) | [analyze_index/README.md](analyze_index/README.md) | [docs/docs/en/src/resources/analyze_index.md](../docs/docs/en/src/resources/analyze_index.md) | <https://vsag.io/docs/resources/analyze_index.html> |
 | `check_compatibility` | [check_compatibility/README.md](check_compatibility/README.md) | [docs/docs/en/src/resources/check_compatibility.md](../docs/docs/en/src/resources/check_compatibility.md) | <https://vsag.io/docs/resources/check_compatibility.html> |
 | `eval_performance` | [eval/README.md](eval/README.md) | [docs/docs/en/src/resources/eval.md](../docs/docs/en/src/resources/eval.md) | <https://vsag.io/docs/resources/eval.html> |
 | `autotune` | [autotune/README.md](autotune/README.md) | [docs/docs/en/src/resources/autotune.md](../docs/docs/en/src/resources/autotune.md) | <https://vsag.io/docs/resources/autotune.html> |

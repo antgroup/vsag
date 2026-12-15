@@ -322,7 +322,9 @@ Unless noted, these return values directly. **The methods marked "throws" raise
 | `CheckIdExist` | `bool CheckIdExist(int64_t id) const` | **Throws** if unsupported. Whether `id` is present. |
 
 See `examples/cpp/308_feature_estimate_memory.cpp`, `319_feature_get_memory_usage.cpp`, and the
-[Index Analysis Tool](../resources/analyze_index.md).
+[Index Analysis](../resources/analyze_index.md) page. The pip CLI `pyvsag-analyze-index` supports HGraph indexes only;
+the C++ `analyze_index` executable is deprecated and remains available for other index types until
+its removal.
 
 ## See also
 

@@ -23,6 +23,7 @@
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_build_utils.h"
@@ -52,6 +53,25 @@
 #include "vsag/options.h"
 
 namespace vsag {
+
+namespace {
+
+// Build entry/completion lines describe one user-visible index build. Indexes created through
+// InnerIndexInterface::FastCreateIndex (e.g. the throw-away centroid graph rebuilt by KMeans on
+// every clustering run) would otherwise log at INFO once per iteration, so they log at DEBUG.
+template <typename... Args>
+void
+log_hgraph_build(const InnerIndexInterface& index,
+                 fmt::format_string<Args...> fmt,
+                 Args&&... args) {
+    if (index.IsInternalCreate()) {
+        logger::debug(fmt, std::forward<Args>(args)...);
+    } else {
+        logger::info(fmt, std::forward<Args>(args)...);
+    }
+}
+
+}  // namespace
 
 static FlattenInterfacePtr
 make_temporary_sq8_flatten(MetricType metric,
@@ -214,7 +234,14 @@ HGraph::Build(const DatasetPtr& data) {
     this->build_cache_hit_nodes_ = 0;
     this->build_cache_missed_nodes_ = 0;
     std::vector<int64_t> ret;
+    auto build_begin = std::chrono::steady_clock::now();
+    const auto nodes = data->GetNumElements();
     const bool using_build_cache = this->has_loaded_cache();
+    log_hgraph_build(*this,
+                     "[hgraph_build] build starting nodes={} cache={} graph_type={}",
+                     nodes,
+                     using_build_cache,
+                     graph_type_);
     if (using_build_cache and graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
         CHECK_ARGUMENT(
             not adaptive_pruning_.enabled,
@@ -250,6 +277,14 @@ HGraph::Build(const DatasetPtr& data) {
         (using_build_cache or graph_type_ != GRAPH_TYPE_VALUE_NSW)) {
         this->build_mci_clique_index(ret.empty() ? this->get_data(data) : nullptr);
     }
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - build_begin)
+                              .count();
+    log_hgraph_build(*this,
+                     "[hgraph_build] build completed nodes={} failed={} duration={}ms",
+                     nodes,
+                     ret.size(),
+                     total_ms);
     return ret;
 }
 
@@ -955,8 +990,10 @@ HGraph::prepare_add_batch(const DatasetPtr& data, bool defer_labels) {
             if (inner_id >= total_count_) {
                 this->resize(total_count_.load() + 1);
             }
-            // Fused storage rejects Tune and its optimized writer bypasses normal insertion.
-            if (not this->using_dedup_storage() and this->rabitq_fused_datacell_ == nullptr) {
+            // Normal Add may finish out of order. Track every unfinished code slot, including
+            // fused records. The exclusive optimized bulk build uses a separate writer.
+            if (not this->using_dedup_storage() and (this->rabitq_fused_datacell_ == nullptr or
+                                                     this->optimized_build_codes_ == nullptr)) {
                 std::unique_lock codes_lock(this->persistent_codes_mutex_);
                 this->pending_code_writes_[inner_id] = BASE_CODE |
                                                        (has_precise_reorder() ? PRECISE_CODE : 0) |
@@ -1122,8 +1159,6 @@ HGraph::insert_persistent_codes_unlocked(const void* data,
                                          InnerIdType inner_id,
                                          const RaBitQFusedCodeView* preencoded) {
     this->basic_flatten_codes_->InsertVector(data, inner_id);
-    this->finish_code_write(inner_id,
-                            BASE_CODE | (raw_vector_ == basic_flatten_codes_ ? RAW_CODE : 0));
     if (preencoded != nullptr) {
         // InsertVector above advances the flatten count; fused storage owns the actual bytes.
         this->rabitq_fused_datacell_->SetNodeCodes(inner_id,
@@ -1134,6 +1169,8 @@ HGraph::insert_persistent_codes_unlocked(const void* data,
     } else if (!(optimized_build_codes_ && pipnn_param_.UsesRaBitQ())) {
         this->sync_fused_node_codes(inner_id, data);
     }
+    this->finish_code_write(inner_id,
+                            BASE_CODE | (raw_vector_ == basic_flatten_codes_ ? RAW_CODE : 0));
     if (has_precise_reorder()) {
         this->high_precise_codes_->InsertVector(data, inner_id);
         this->finish_code_write(inner_id,

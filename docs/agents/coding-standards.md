@@ -47,6 +47,22 @@ Follow the Google C++ Style Guide with the project-specific rules below.
 - Prefer `uint64_t` over `size_t` in code changes to avoid potential macOS
   compile issues.
 
+## Lambda captures and Clang 13 compatibility
+
+C++ lambdas must not capture structured bindings. This applies to explicit
+captures such as `[id]` and `[&id]` and to implicit captures through `[=]`
+or `[&]`. The rule applies to production code and tests because the Clang 13
+baseline does not support these captures.
+
+Use an ordinary local variable for any value or reference the lambda needs to
+capture. Structured bindings may still be used outside lambda captures.
+
+```cpp
+const auto& [id, count] = item;
+const auto captured_id = id;
+auto get_id = [captured_id] { return captured_id; };
+```
+
 ## Public C API opaque tags
 
 C++ struct definitions use CamelCase. The existing opaque C API tags

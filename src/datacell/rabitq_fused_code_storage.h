@@ -107,6 +107,20 @@ public:
     GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
         return GetFusedCodeView(id, view);
     }
+
+    // The caller retains the storage read lock for the lifetime of these views.
+    [[nodiscard]] virtual bool
+    GetFusedCodeViews(const InnerIdType* ids,
+                      uint64_t count,
+                      RaBitQFusedCodeView* views,
+                      bool /*prefetch*/) const {
+        for (uint64_t i = 0; i < count; ++i) {
+            if (not GetFusedCodeView(ids[i], views[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
 };
 
 }  // namespace vsag

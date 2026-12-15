@@ -27,4 +27,15 @@ VectorTransformer::InverseTransform(const float* input_vec, float* output_vec) c
     throw VsagException(ErrorType::INTERNAL_ERROR, "InverseTransform not implement");
 }
 
+void
+VectorTransformer::TransformBatch(const float* input_vecs,
+                                  float* output_vecs,
+                                  uint64_t count) const {
+    const auto input_dim = static_cast<uint64_t>(this->input_dim_);
+    const auto output_dim = static_cast<uint64_t>(this->output_dim_);
+    for (uint64_t i = 0; i < count; ++i) {
+        this->Transform(input_vecs + i * input_dim, output_vecs + i * output_dim);
+    }
+}
+
 }  // namespace vsag

@@ -3,6 +3,11 @@ on:
   push:
     branches:
       - main
+  # Catch snapshots published after the push-time cleanup.
+  workflow_run:
+    workflows: ['Branch CI']
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       task:
@@ -189,3 +194,30 @@ jobs:
     concurrency:
       group: update-contributors
       cancel-in-progress: true
+
+  prune-compiler-caches:
+    name: Retain hosted compiler cache generations
+    if: >-
+      ${{ !cancelled() && github.workflow_ref == 'antgroup/vsag/.github/workflows/maintenance.yml@refs/heads/main' &&
+          ((github.event_name == 'push' && !github.event.deleted) ||
+           (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' &&
+            github.event.workflow_run.head_repository.full_name == 'antgroup/vsag' &&
+            github.event.workflow_run.head_branch == 'main')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    concurrency:
+      group: prune-hosted-compiler-caches
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const { prune } = require('./scripts/ci/hosted_cache_policy.cjs');
+            await prune(github, core, context);

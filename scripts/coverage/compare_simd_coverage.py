@@ -26,9 +26,17 @@ RUNNER_ISA_PATTERN = re.compile(
     r"cpu\s+([a-z0-9]+)\s*>>\s*dist_support:([YN])\s*\+\s*platform:([YN])\s*=\s*using:([YN])")
 ISA_IMPLEMENTATIONS = {
     "avx": {"src/simd/avx.cpp"},
-    "avx2": {"src/simd/avx2.cpp", "src/simd/pipnn_sq8_avx2.cpp"},
+    "avx2": {
+        "src/simd/avx2.cpp",
+        "src/simd/avx2_mci_packed_filter.cpp",
+        "src/simd/pipnn_sq8_avx2.cpp",
+    },
     "avxvnni": {"src/simd/pipnn_sq8_avx_vnni.cpp"},
-    "avx512f": {"src/simd/avx512.cpp", "src/simd/pipnn_sq8_avx512.cpp"},
+    "avx512f": {
+        "src/simd/avx512.cpp",
+        "src/simd/avx512_mci_packed_filter.cpp",
+        "src/simd/pipnn_sq8_avx512.cpp",
+    },
     "avx512vnni": {"src/simd/pipnn_sq8_avx512_vnni.cpp"},
     "avx512vpopcntdq": {"src/simd/avx512vpopcntdq.cpp"},
     "amx": {"src/simd/amx.cpp"},
@@ -40,6 +48,8 @@ ISA_IMPLEMENTATIONS = {
 ISA_REQUIREMENTS = {
     "src/simd/amx.cpp": ("avx512f", "amx"),
     "src/simd/avx512vpopcntdq.cpp": ("avx512f", "avx512vpopcntdq"),
+    "src/simd/avx2_mci_packed_filter.cpp": ("avx", "avx2"),
+    "src/simd/avx512_mci_packed_filter.cpp": ("avx512f", "avx512dq", "avx512bw", "avx512vl"),
     "src/simd/pipnn_sq8_avx2.cpp": ("avx", "avx2"),
     "src/simd/pipnn_sq8_avx_vnni.cpp": ("avx", "avx2", "avxvnni"),
     "src/simd/pipnn_sq8_avx512.cpp": ("avx512f", "avx512dq", "avx512bw", "avx512vl"),

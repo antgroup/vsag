@@ -1,3 +1,32 @@
+<!-- vsag-pr-progress:start -->
+<table>
+  <tr>
+    <td rowspan="5" align="center" width="32">
+      <pre>|
+|
+|
+|
+v</pre>
+    </td>
+    <th colspan="3" align="center">PR Progress · <code>HEAD_SHA</code></th>
+  </tr>
+  <tr>
+    <td align="center">☑️ @vsag-bot Review</td>
+    <td align="center">☑️ @vsag-lgtm Review</td>
+    <td rowspan="2" align="center">☑️ Maintainer Approval</td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">☑️ CI Checks</td>
+  </tr>
+  <tr>
+    <td colspan="3" align="center">☑️ Risk Check</td>
+  </tr>
+  <tr>
+    <td colspan="3" align="center">☑️ Squash Merge</td>
+  </tr>
+</table>
+<!-- vsag-pr-progress:end -->
+
 ## Change Type
 
 - [ ] Bug fix

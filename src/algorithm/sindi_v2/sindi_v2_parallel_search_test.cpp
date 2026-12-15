@@ -1144,7 +1144,9 @@ TEST_CASE("SINDIV2 scratch clearing performance screening", "[.][SINDIV2ScratchB
     };
     const std::array<std::pair<uint32_t, uint32_t>, 8> cases{
         {{1, 0}, {1, 1}, {1, 128}, {1, 4096}, {1, 16384}, {1, 65536}, {32, 128}, {32, 4096}}};
-    for (const auto& [term_count, postings] : cases) {
+    for (const auto& test_case : cases) {
+        const auto term_count = test_case.first;
+        const auto postings = test_case.second;
         MutableSindiTermDataCell staging(term_count + 2,
                                          window_size,
                                          allocator.get(),

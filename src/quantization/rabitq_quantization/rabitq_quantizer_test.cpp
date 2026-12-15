@@ -505,6 +505,51 @@ TEST_CASE("Fast RaBitQ handles zero vectors and invalid rounds", "[ut][RaBitQuan
         0));
 }
 
+template <MetricType metric>
+void
+TestEncodeBatchAcrossRotationBlocks(uint64_t base_bits, bool use_fht, bool fast_encode) {
+    // More vectors than one rotation block, and a dimension that is not a multiple of the SIMD
+    // width, so both the block loop and the vector tails run.
+    constexpr uint64_t dim = 37;
+    constexpr uint64_t count = 600;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto data = fixtures::generate_vectors(count, dim, false, 23);
+    RaBitQuantizer<metric> quantizer(dim,
+                                     dim,
+                                     32,
+                                     base_bits,
+                                     use_fht,
+                                     false,
+                                     allocator.get(),
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_BITS_PER_DIM_FILTER,
+                                     fast_encode,
+                                     RaBitQuantizerParameter::DEFAULT_FAST_ENCODE_RABITQ_ROUNDS);
+    REQUIRE(quantizer.TrainImpl(data.data(), count));
+    const auto code_size = quantizer.GetCodeSize();
+    std::vector<uint8_t> batch(code_size * count, 0xFF);
+    REQUIRE(quantizer.EncodeBatch(data.data(), batch.data(), count));
+    std::vector<uint8_t> single(code_size);
+    for (uint64_t i = 0; i < count; ++i) {
+        REQUIRE(quantizer.EncodeOne(data.data() + i * dim, single.data()));
+        REQUIRE(std::memcmp(single.data(), batch.data() + i * code_size, code_size) == 0);
+    }
+}
+
+TEST_CASE("RaBitQ EncodeBatch matches EncodeOne across rotation blocks", "[ut][RaBitQuantizer]") {
+    const uint64_t base_bits = GENERATE(1, 4);
+    const bool use_fht = GENERATE(false, true);
+    const bool fast_encode = GENERATE(false, true);
+    CAPTURE(base_bits, use_fht, fast_encode);
+    TestEncodeBatchAcrossRotationBlocks<MetricType::METRIC_TYPE_L2SQR>(
+        base_bits, use_fht, fast_encode);
+    TestEncodeBatchAcrossRotationBlocks<MetricType::METRIC_TYPE_IP>(
+        base_bits, use_fht, fast_encode);
+    TestEncodeBatchAcrossRotationBlocks<MetricType::METRIC_TYPE_COSINE>(
+        base_bits, use_fht, fast_encode);
+}
+
 TEST_CASE("Fast RaBitQ switch preserves batch behavior", "[ut][RaBitQuantizer]") {
     constexpr uint64_t dim = 64;
     constexpr uint64_t count = 3;
@@ -2295,6 +2340,44 @@ TEST_CASE("RaBitQ Query SQ Transform With All Same Element", "[ut][RaBitQuantize
     for (int i = 0; i < dim; ++i) {
         REQUIRE(is_approx_zero(original_data[i] - decode_data[i]));
     }
+}
+
+TEST_CASE("Fused query transform preserves in-place and PCA inputs",
+          "[ut][RaBitQuantizer][fused_query_transform]") {
+    constexpr uint64_t original_dim = 64;
+    const uint64_t pca_dim = GENERATE(32, 64);
+    const auto check = [&]<MetricType metric>() {
+        auto allocator = SafeAllocator::FactoryDefaultAllocator();
+        auto vectors = fixtures::generate_vectors(128, original_dim, false, 73);
+        RaBitQuantizer<metric> quantizer(original_dim,
+                                         pca_dim,
+                                         32,
+                                         8,
+                                         true,
+                                         pca_dim != original_dim,
+                                         allocator.get(),
+                                         RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                         RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                         3);
+        REQUIRE(quantizer.TrainImpl(vectors.data(), 128));
+        Vector<float> expected(pca_dim, 0.0F, allocator.get());
+        Vector<float> aliased(original_dim, 0.0F, allocator.get());
+        std::copy_n(vectors.data(), original_dim, aliased.data());
+        float expected_norm = 0.0F;
+        float actual_norm = 0.0F;
+        typename RaBitQuantizer<metric>::norm_type expected_mrq = 0.0F;
+        typename RaBitQuantizer<metric>::norm_type actual_mrq = 0.0F;
+        quantizer.TransformFusedQuery(vectors.data(), expected, expected_norm, expected_mrq);
+        quantizer.TransformFusedQuery(aliased.data(), aliased, actual_norm, actual_mrq);
+        CHECK(expected_norm == actual_norm);
+        CHECK(expected_mrq == actual_mrq);
+        for (uint64_t d = 0; d < pca_dim; ++d) {
+            CHECK(aliased[d] == expected[d]);
+        }
+    };
+    check.template operator()<MetricType::METRIC_TYPE_L2SQR>();
+    check.template operator()<MetricType::METRIC_TYPE_IP>();
+    check.template operator()<MetricType::METRIC_TYPE_COSINE>();
 }
 
 TEST_CASE("RaBitQ TrainHalf, ReTrainHalf, TrainRowsImpl, ValidateShape, and constructor guards",

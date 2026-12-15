@@ -581,6 +581,13 @@ VSAG draws on the following works for graph construction, vector quantization, f
                 </a>
             </td>
             <td align="center">
+                <a href="https://github.com/binggozju">
+                    <img src="https://avatars.githubusercontent.com/u/6122552?v=4" width="100" alt="binggozju"/>
+                    <br />
+                    <sub><b>binggozju</b></sub>
+                </a>
+            </td>
+            <td align="center">
                 <a href="https://github.com/Danbaiwq">
                     <img src="https://avatars.githubusercontent.com/u/212493818?v=4" width="100" alt="Danbaiwq"/>
                     <br />
@@ -608,6 +615,8 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Jiacai Liu</b></sub>
                 </a>
             </td>
+        </tr>
+        <tr>
             <td align="center">
                 <a href="https://github.com/lyxiong0">
                     <img src="https://avatars.githubusercontent.com/u/29161506?v=4" width="100" alt="lyxiong0"/>
@@ -615,8 +624,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Liyao Xiong</b></sub>
                 </a>
             </td>
-        </tr>
-        <tr>
             <td align="center">
                 <a href="https://github.com/mly5269">
                     <img src="https://avatars.githubusercontent.com/u/130448862?v=4" width="100" alt="mly5269"/>
@@ -643,13 +650,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <img src="https://avatars.githubusercontent.com/u/110705158?v=4" width="100" alt="seuclkzsd"/>
                     <br />
                     <sub><b>seuclkzsd</b></sub>
-                </a>
-            </td>
-            <td align="center">
-                <a href="https://github.com/binggozju">
-                    <img src="https://avatars.githubusercontent.com/u/6122552?v=4" width="100" alt="binggozju"/>
-                    <br />
-                    <sub><b>binggozju</b></sub>
                 </a>
             </td>
             <td align="center">

@@ -228,6 +228,138 @@ new_index.load("index.bin")
 `save` and `load` raise `RuntimeError` when the underlying serialization or deserialization fails,
 including when the file cannot be opened.
 
+## Diagnosis
+
+`pyvsag` exposes the diagnosis layer of the library: static analysis of a built index, query-driven
+analysis of its search quality, and inspection of a serialized index file. None of them rebuilds
+the index or changes its configuration. Diagnosis (`get_stats`, `analyze`, `Index.from_file`, the
+diagnosis features of `supports` and the command line) supports HGraph indexes only;
+`pyvsag.analyze.inspect_file` reads the metadata of any serialized index file.
+
+| API | Returns | Purpose |
+| --- | --- | --- |
+| `index.get_stats()` | `dict` | Static structure and health metrics of the HGraph index. Other indexes raise `ValueError`. |
+| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None, missed_recall=None)` | `dict` | Searches `queries`, keeps `k` neighbors per query and reports recall and latency. `missed_recall` adds per-query attribution of the missed reference neighbors. HGraph only; other indexes raise `ValueError`. |
+| `index.supports(feature)` | `bool` | Whether the index supports a named feature such as `"get_stats"`, `"analyze_index_by_search"`, `"knn_search"` or `"serialize_file"`. An unknown name raises `ValueError`. The diagnosis features `"get_stats"` and `"analyze_index_by_search"` return `False` for non-HGraph indexes. |
+| `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved HGraph index file; the name, dtype and dimension come from the file. Loading another index type raises `RuntimeError` with a message naming the type. |
+| `pyvsag.analyze.inspect_file(path)` | `dict` | Reads the file metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`, ...) without rebuilding the index. |
+
+The same diagnosis pipeline is available from the command line. The wheel installs
+`pyvsag-analyze-index` (also `python -m pyvsag.analyze`), which loads a saved HGraph index file,
+optionally analyzes queries, and prints the report as JSON, text, Markdown or HTML — see
+[Command line (pip)](../resources/analyze_index.md#command-line-pip) and
+[Index Analysis](../resources/analyze_index.md).
+
+Every statistics and analysis document carries an `_analysis` object:
+
+```json
+{
+  "_analysis": {
+    "schema_version": 1,
+    "index_type": "hgraph",
+    "analysis_type": "stats",
+    "status": "complete",
+    "consistency": "weak_snapshot",
+    "reference": "none"
+  }
+}
+```
+
+`analysis_type` is `"stats"` for `get_stats` and `"search"` for `analyze`. `status` is `complete`
+when every applicable metric was computed, `partial` when some are listed under
+`_analysis.skipped`, and `not_applicable` when the request is valid but nothing can be computed
+(for example, search analysis of an empty index).
+
+### Static analysis
+
+`get_stats()` reports what the HGraph index knows about itself without running a search. Other
+index types raise `ValueError`.
+
+```python
+stats = index.get_stats()
+print(stats["total_count"], stats["average_degree"])
+```
+
+### Query analysis
+
+`analyze` runs searches against the HGraph index and reports how close they are to the reference
+neighbors. Other index types raise `ValueError`. `queries` is a two-dimensional matrix of dense
+queries; `k` is the number of neighbors kept per query and `parameters` takes the search
+parameters.
+
+Recall needs a reference, supplied with one of the keyword arguments below. Each accepts either an
+in-memory array, which is written to a temporary file for the duration of the call, or a path:
+
+- `groundtruth`: an `(num_queries, >= k)` integer matrix of ids (or an `(ids, distances)` pair), or
+  a path to a `.dev.gt` file. An ids-only matrix is stored with zero distances, so `recall_query`
+  is meaningful but `avg_distance_query` is not; pass the `(ids, distances)` pair when the
+  distances matter. For HGraph, whose analyzer reads the file, its header and size
+  are checked like an array before the analysis starts: a missing or truncated file, a row count
+  other than the number of queries, or fewer than `k` columns raises `ValueError`.
+- `base`: the original base data as a `float32` matrix, or a path to such a file. The analyzer
+  computes exact ground truth from it.
+- `save_groundtruth`: a path that receives the ground truth the analyzer generated. The analyzer writes into a private (mode 0700) directory next to the path, and the path is replaced only by a complete ground truth file; otherwise an existing file is left unchanged and the report gives the reason under `_analysis.skipped.save_groundtruth_path`. An existing path that is not a regular file (a device node or FIFO, for example) raises `ValueError`. If the path is a symbolic link, the link itself is replaced and its target is never written. The directory of the path is opened when `analyze` starts, so renaming or replacing it with a link during the call cannot redirect the write.
+
+`_analysis.reference` states how the recall reference was obtained: `exact` for supplied ground
+truth or original base vectors, `approximate` when it is derived from quantized codes, and `none`
+when no recall was computed. Options an index cannot consume are reported under
+`_analysis.skipped`. See [Index Analysis](../resources/analyze_index.md) for the file layouts and
+the per-index metrics.
+
+```python
+report = index.analyze(
+    queries, 10, {"hgraph": {"ef_search": 100}}, base=base_vectors,
+)
+print(report["_analysis"]["reference"], report["recall_query"])
+```
+
+`missed_recall` explains *why* the reference neighbors were missed, not just how many. Attribution
+is implemented for `HGraph` only, and its result is stored under the `missed_recall` root key of
+the dictionary; other indexes list `missed_recall` under `_analysis.skipped` instead.
+
+- `missed_recall=True` enables attribution with the defaults (up to `100` attributed queries and
+  `20` sample details); the default `None` (or `False`) leaves it off.
+- A mapping enables it with caps, for example `{"max_queries": 50, "max_details": 10}`. Only the
+  `enable`, `max_queries` and `max_details` keys are accepted; an unknown key or an out-of-range
+  count raises `ValueError`, and a value of the wrong type raises `TypeError`.
+- Combining `missed_recall` with `parameters` that already contain `analyze.missed_recall` raises
+  `ValueError`.
+
+```python
+report = index.analyze(
+    queries, 10, {"hgraph": {"ef_search": 100}},
+    groundtruth=ground_truth,
+    missed_recall={"max_queries": 50, "max_details": 10},
+)
+print(report["missed_recall"]["summary"])
+```
+
+Filters are not supported yet; pass `filter=None`. Invalid arguments (for example `k < 1`, a wrong
+dtype or dimension, or an `analyze` key set both in `parameters` and as a keyword argument) raise
+`ValueError`, and failures reported by the library raise `RuntimeError`.
+
+### Reopening an index file
+
+`Index.from_file` loads a saved HGraph index without repeating its build parameters. Loading a
+file of another index type raises `RuntimeError` with a message naming the type found in the file:
+
+```python
+info = pyvsag.analyze.inspect_file("index.bin")
+print(info["index_name"], info["dim"], info["metric_type"])
+
+loaded = pyvsag.Index.from_file("index.bin")
+assert loaded.get_num_elements() == index.get_num_elements()
+```
+
+`build_parameter` (a JSON `str`, `dict` or `Mapping`) overrides the parameters recorded in the
+file; it is only needed for files that do not record enough metadata to reopen themselves. For
+those files the index name, data type and dimension come from it, so include a `type` entry (or
+`index_param.type`) so the loaded index is recognized as HGraph and diagnosis operations accept
+it.
+File-backed storage named in it (`buffer_io`, `mmap_io`, `async_io` or `uring_io` with a file
+path) is ignored and the loaded copy is kept in memory, so reopening a snapshot never writes to
+the producer's backing files.
+
 ## Index Operations
 
 | Method | Result | Notes |

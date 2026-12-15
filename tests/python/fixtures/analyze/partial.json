@@ -1,0 +1,44 @@
+{
+  "index": {
+    "index_name": "hgraph",
+    "dim": 128,
+    "data_type": "float32",
+    "metric_type": "l2",
+    "num_elements": 1000,
+    "vsag_version": "0.15.0"
+  },
+  "stats": {
+    "total_count": 1000,
+    "deleted_count": 0,
+    "connect_components": 1,
+    "maximal_component_size": 1000,
+    "average_degree": 20.0,
+    "duplicate_ratio": 0.0,
+    "recall_base": 0.96,
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "hgraph",
+      "analysis_type": "stats",
+      "status": "partial",
+      "consistency": "weak_snapshot",
+      "skipped": {
+        "groundtruth": "groundtruth not provided"
+      }
+    }
+  },
+  "analysis": {
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "hgraph",
+      "analysis_type": "search",
+      "status": "partial",
+      "consistency": "weak_snapshot",
+      "sample_count": 100,
+      "topk": 10,
+      "skipped": {
+        "recall_query": "groundtruth not provided",
+        "groundtruth": "groundtruth not provided"
+      }
+    }
+  }
+}

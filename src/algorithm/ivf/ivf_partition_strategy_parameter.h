@@ -42,7 +42,32 @@ constexpr int32_t DEFAULT_GNO_IMI_KMEANS_ITER_COUNT = 30;
 // Passes over the training data used by e-means (ivf_train_type == "e_means").
 constexpr int32_t DEFAULT_IVF_E_MEANS_EPOCHS = 3;
 
-class IVFPartitionStrategyParameters : public Parameter {
+struct IVFClusterTrainingParameters {
+    IVFNearestPartitionTrainerType partition_train_type{
+        IVFNearestPartitionTrainerType::KMeansTrainer};
+    // -1 selects the historical per-strategy default.
+    int32_t kmeans_iter_count{-1};
+    int32_t e_means_epochs{DEFAULT_IVF_E_MEANS_EPOCHS};
+};
+
+struct IVFCentroidRoutingParameters {
+    int32_t route_max_degree{64};
+    int32_t route_ef_construction{300};
+    bool use_route_graph{true};
+};
+
+// Shared by centroid training and build-time assignment, not persisted model compatibility.
+struct IVFBuildBackendParameters {
+    bool enable_gpu_build{false};
+    int32_t gpu_device_id{0};
+    uint64_t gpu_memory_budget{0};       // 0: derive from free device memory
+    uint64_t gpu_min_work_threshold{0};  // 0: use the calibrated default
+};
+
+class IVFPartitionStrategyParameters : public Parameter,
+                                       public IVFClusterTrainingParameters,
+                                       public IVFCentroidRoutingParameters,
+                                       public IVFBuildBackendParameters {
 public:
     explicit IVFPartitionStrategyParameters();
 
@@ -61,27 +86,8 @@ public:
     GetKMeansIterCount() const;
 
 public:
-    IVFNearestPartitionTrainerType partition_train_type{
-        IVFNearestPartitionTrainerType::KMeansTrainer};
     IVFPartitionStrategyType partition_strategy_type{IVFPartitionStrategyType::IVF};
-    int32_t route_max_degree{64};
-    int32_t route_ef_construction{300};
-    bool use_route_graph{true};
     GNOIMIParameterPtr gnoimi_param{nullptr};
-
-    // Opt-in CUDA build backend, off by default. These decide how the centroids
-    // are computed, not what the index looks like afterwards, which is why
-    // CheckCompatibility ignores them.
-    bool enable_gpu_build{false};
-    // Iterations used by the kmeans centroid training (ivf_train_type == "kmeans").
-    // Unset (-1) means "use the per-strategy default", which keeps the historical values:
-    // 25 for the single-level IVF strategy and 30 for GNO-IMI.
-    int32_t kmeans_iter_count{-1};
-    // Epochs used by the e-means centroid training (ivf_train_type == "e_means").
-    int32_t e_means_epochs{DEFAULT_IVF_E_MEANS_EPOCHS};
-    int32_t gpu_device_id{0};
-    uint64_t gpu_memory_budget{0};       // 0: derive from free device memory
-    uint64_t gpu_min_work_threshold{0};  // 0: use the calibrated default
 };
 
 using IVFPartitionStrategyParametersPtr = std::shared_ptr<IVFPartitionStrategyParameters>;

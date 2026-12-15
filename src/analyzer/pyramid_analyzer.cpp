@@ -21,6 +21,7 @@
 #include <random>
 #include <vector>
 
+#include "analyze_options.h"
 #include "dataset_impl.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/logger/logger.h"
@@ -47,6 +48,9 @@ PyramidAnalyzer::GetStats() {
             "the index does not retain decodable vectors");
     }
 
+    // Only leaf graphs large enough to be evaluated contribute static recall; without any, the
+    // recall_base value is a placeholder and there is no reference.
+    uint64_t measured_graph_size = 0;
     auto analyze_one_hierarchy = [&](IndexNode* root) -> JsonType {
         JsonType h_stats;
         h_stats["index_node_structure"].SetJson(get_index_node_structure(root));
@@ -57,6 +61,7 @@ PyramidAnalyzer::GetStats() {
             auto recall_stats = get_graph_node_recall_stats(root, search_params_);
             h_stats["recall_base"].SetFloat(recall_stats["weighted_recall"].GetFloat());
             h_stats["graph_node_count"].SetInt(recall_stats["node_count"].GetInt());
+            measured_graph_size += recall_stats["total_size"].GetUint64();
             h_stats["total_graph_size"].SetInt(recall_stats["total_size"].GetInt());
             h_stats["skipped_node_count"].SetInt(recall_stats["skipped_node_count"].GetInt());
             if (recall_stats.Contains("low_recall_nodes")) {
@@ -93,12 +98,37 @@ PyramidAnalyzer::GetStats() {
         stats["hierarchies"].SetJson(hierarchies_stats);
     }
 
+    const bool recall_available = sample_metrics_available and measured_graph_size > 0;
+    if (not recall_available) {
+        SetAnalysisReference(stats, analysis_reference::kNone);
+    } else {
+        // Static recall is measured against the codes calculate_node_groundtruth() uses.
+        SetAnalysisReference(
+            stats,
+            CodesAreLossless(node_groundtruth_codes(), pyramid_->data_type_, pyramid_->metric_)
+                ? analysis_reference::kExact
+                : analysis_reference::kApproximate);
+    }
     return stats;
+}
+
+void
+PyramidAnalyzer::ReportUnsupportedOptions(JsonType& stats, const std::string& params_str) {
+    // Pyramid analysis computes its own ground truth and cannot consume analyze input files;
+    // report each requested path explicitly instead of silently ignoring it.
+    AnalyzeOptionSupport analyze_support{false, false, false, ""};
+    analyze_support.base_path_reason = "pyramid analysis does not use base_path";
+    analyze_support.groundtruth_path_reason = "pyramid analysis does not use groundtruth_path";
+    analyze_support.save_groundtruth_path_reason =
+        "pyramid analysis does not use save_groundtruth_path";
+    ReportUnsupportedAnalyzeOptions(stats, AnalyzeOptions::Parse(params_str), analyze_support);
 }
 
 JsonType
 PyramidAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     JsonType stats;
+    // Report and validate the options before any early return, as the other indexes do.
+    ReportUnsupportedOptions(stats, request.params_str_);
     if (request.query_ == nullptr) {
         return stats;
     }
@@ -109,6 +139,7 @@ PyramidAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     if (query_num == 0) {
         return stats;
     }
+
     CHECK_ARGUMENT(query_num > 0, fmt::format("query num({}) must be positive", query_num));
     CHECK_ARGUMENT(static_cast<uint64_t>(query_num) <= std::numeric_limits<uint32_t>::max(),
                    fmt::format("query num({}) exceeds the supported maximum", query_num));
@@ -211,6 +242,22 @@ PyramidAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
         stats["quantization_inversion_ratio_query"].SetFloat(q_inversion);
     }
 
+    // The `_analysis` metadata (including the skipped reasons recorded above) is finalized by
+    // Pyramid::AnalyzeIndexBySearch(). Without any reference neighbor (for example, every query
+    // path matches nothing) no recall was measured, so there is no reference.
+    const bool has_reference =
+        std::any_of(query_ground_truth.begin(), query_ground_truth.end(), [](const auto& entry) {
+            return entry.second != nullptr and not entry.second->Empty();
+        });
+    if (not has_reference) {
+        SetAnalysisReference(stats, analysis_reference::kNone);
+    } else {
+        SetAnalysisReference(
+            stats,
+            CodesAreLossless(pyramid_->decodable_codes(), pyramid_->data_type_, pyramid_->metric_)
+                ? analysis_reference::kExact
+                : analysis_reference::kApproximate);
+    }
     return stats;
 }
 
@@ -1062,7 +1109,7 @@ PyramidAnalyzer::calculate_node_groundtruth(const IndexNode* node,
         return gt;
     }
 
-    auto codes = pyramid_->has_precise_reorder() ? pyramid_->precise_codes_ : pyramid_->base_codes_;
+    auto codes = node_groundtruth_codes();
     if (codes == nullptr) {
         return gt;
     }

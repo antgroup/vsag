@@ -311,7 +311,14 @@ create_streaming_index_from_metadata(const MetadataPtr& metadata,
         return create_streaming_index<SINDI, SINDIParameter>(index_param, common_param);
     }
     if (index_name == INDEX_SINDI_V2) {
-        return create_streaming_index<SINDIV2, SINDIV2Parameter>(index_param, common_param);
+        // The streaming path parses the inner parameters directly, so it needs the same
+        // extra-info default the factory gives a new SINDI_V2 index.
+        auto param = std::make_shared<SINDIV2Parameter>();
+        param->FromJson(index_param);
+        SINDIV2::ApplyDefaultExtraInfoParam(param, common_param);
+        auto inner_index = std::make_shared<SINDIV2>(param, common_param);
+        return StreamingIndexLoadTarget{
+            std::make_shared<IndexImpl<SINDIV2>>(inner_index, common_param), inner_index};
     }
 
     LOG_ERROR_AND_RETURNS(ErrorType::UNSUPPORTED_INDEX_OPERATION,

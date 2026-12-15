@@ -107,6 +107,8 @@ InnerIndexInterface::InnerIndexInterface(const InnerIndexParameterPtr& index_par
         std::make_shared<LabelTable>(allocator_, true, false, index_param->label_remap_type);
     this->index_feature_list_ = std::make_unique<IndexFeatureList>();
     this->index_feature_list_->SetFeature(SUPPORT_EXPORT_IDS);
+    // Every index is analyzable: indexes without a dedicated analyzer fall back to
+    // BasicIndexAnalyzer (counts, latency and skipped analyze file options).
     this->index_feature_list_->SetFeature(SUPPORT_GET_STATS);
     this->index_feature_list_->SetFeature(SUPPORT_ANALYZE_INDEX_BY_SEARCH);
     this->extra_info_size_ = common_param.extra_info_size_;
@@ -830,7 +832,9 @@ InnerIndexInterface::FastCreateIndex(const std::string& index_fast_str,
                                                     use_reorder,
                                                     precise_quantization_type));
         auto param_ptr = HGraph::CheckAndMappingExternalParam(json, common_param);
-        return std::make_shared<HGraph>(param_ptr, common_param);
+        auto index = std::make_shared<HGraph>(param_ptr, common_param);
+        index->SetInternalCreate(true);
+        return index;
     }
     if (strs[0] == INDEX_BRUTE_FORCE) {
         constexpr const char* build_string_temp = R"(
@@ -840,7 +844,9 @@ InnerIndexInterface::FastCreateIndex(const std::string& index_fast_str,
         )";
         JsonType json = JsonType::Parse(fmt::format(build_string_temp, strs[1]));
         auto param_ptr = BruteForce::CheckAndMappingExternalParam(json, common_param);
-        return std::make_shared<BruteForce>(param_ptr, common_param);
+        auto index = std::make_shared<BruteForce>(param_ptr, common_param);
+        index->SetInternalCreate(true);
+        return index;
     }
     throw VsagException(ErrorType::INVALID_ARGUMENT,
                         fmt::format("not support fast string create type: {},"

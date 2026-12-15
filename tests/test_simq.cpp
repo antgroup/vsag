@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
@@ -1261,11 +1262,12 @@ TEST_CASE("SIMQ serialized version and representative bounds", "[simq][serializa
         }
         if (std::string(mode) == "metadata_v2") {
             REQUIRE(loaded.error().message.find(
-                        "SIMQ version 1/2 requires representative quantization metadata") !=
+                        "SIMQ version 1/2/3/4 requires representative quantization metadata") !=
                     std::string::npos);
         }
         if (std::string(mode) == "populated_v2") {
-            REQUIRE(loaded.error().message.find("SIMQ v2 requires absent representative codes") !=
+            REQUIRE(loaded.error().message.find(
+                        "SIMQ immutable format requires absent representative codes") !=
                     std::string::npos);
         }
     } else {
@@ -1278,6 +1280,151 @@ TEST_CASE("SIMQ serialized version and representative bounds", "[simq][serializa
         REQUIRE(restored->GetNumElements() == 2);
     }
 }
+TEST_CASE("SIMQ rejects malformed v4 immutable archives", "[simq][serialization]") {
+    const auto mode = GENERATE("version",
+                               "quantization",
+                               "representatives",
+                               "missing_storage",
+                               "wrong_storage_type",
+                               "wrong_storage",
+                               "empty_count",
+                               "assigned_count",
+                               "truncated");
+    const std::string parameters =
+        R"({"dtype":"float32","metric_type":"ip","dim":4,"index_param":{"base_io_type":"memory_io","build_thread_count":2,"init_cluster_ratio":1.0}})";
+    auto index = Factory::CreateIndex("simq", parameters).value();
+    float values[] = {1, 0, 0, 0, 0, 1, 0, 0};
+    MultiVector mv{2, values};
+    int64_t id = 10;
+    auto data = Dataset::Make()
+                    ->NumElements(1)
+                    ->Dim(4)
+                    ->MultiVectorDim(4)
+                    ->MultiVectors(&mv)
+                    ->Ids(&id)
+                    ->Owner(false);
+    REQUIRE(index->Build(data).has_value());
+    REQUIRE(index->SetImmutable().has_value());
+    std::stringstream stream;
+    REQUIRE(index->Serialize(stream).has_value());
+    auto bytes = stream.str();
+    IOStreamReader reader(stream);
+    auto footer = Footer::Parse(reader);
+    REQUIRE(footer != nullptr);
+    auto metadata = footer->GetMetadata();
+    auto info = metadata->Get("basic_info");
+    REQUIRE(info["simq_format_version"].GetInt() == 4);
+    REQUIRE(info["split_storage"].IsBool());
+    REQUIRE_FALSE(info["split_storage"].GetBool());
+    stream.seekg(0);
+    auto clean = Factory::CreateIndex("simq", parameters).value();
+    REQUIRE(clean->Deserialize(stream).has_value());
+    const uint64_t payload_end = bytes.size() - footer->Length();
+    if (std::string(mode) == "version") {
+        info["simq_format_version"].SetInt(5);
+    } else if (std::string(mode) == "quantization") {
+        info.Erase("representative_quantization_type");
+    } else if (std::string(mode) == "missing_storage") {
+        info.Erase("split_storage");
+    } else if (std::string(mode) == "wrong_storage_type") {
+        info["split_storage"].SetString("false");
+    } else if (std::string(mode) == "wrong_storage") {
+        info["split_storage"].SetBool(true);
+    } else if (std::string(mode) == "representatives") {
+        // v4 ends with a zero-sized representative cache, even after metadata release.
+        uint64_t nonzero = 1;
+        std::memcpy(bytes.data() + payload_end - sizeof(nonzero), &nonzero, sizeof(nonzero));
+    } else if (std::string(mode) == "truncated") {
+        // Drop one byte of the serialized graph while retaining a valid footer.
+        bytes.erase(payload_end - sizeof(uint64_t) - 1, 1);
+    } else {
+        // Decode the per-cluster lists and token-to-doc vector to locate stats.
+        uint64_t offset = 2 * sizeof(uint64_t);
+        uint64_t clusters = 0;
+        std::memcpy(&clusters, bytes.data() + offset, sizeof(clusters));
+        offset += sizeof(uint64_t);
+        for (uint64_t c = 0; c < clusters; ++c) {
+            uint64_t list_size = 0;
+            std::memcpy(&list_size, bytes.data() + offset, sizeof(list_size));
+            offset += sizeof(uint64_t) + list_size * sizeof(InnerIdType);
+        }
+        uint64_t doc_size = 0;
+        std::memcpy(&doc_size, bytes.data() + offset, sizeof(doc_size));
+        offset += sizeof(uint64_t) + doc_size * sizeof(InnerIdType);
+        REQUIRE(offset + 2 * sizeof(uint64_t) <= payload_end);
+        uint64_t invalid = 1000;
+        if (std::string(mode) == "assigned_count")
+            offset += sizeof(uint64_t);
+        std::memcpy(bytes.data() + offset, &invalid, sizeof(invalid));
+    }
+    if (std::string(mode) != "truncated")
+        bytes.resize(payload_end);
+    metadata->Set("basic_info", info);
+    std::stringstream corrupt;
+    corrupt.write(bytes.data(), bytes.size());
+    IOStreamWriter writer(corrupt);
+    Footer(metadata).Write(writer);
+    corrupt.seekg(0);
+    auto restored = Factory::CreateIndex("simq", parameters).value();
+    auto loaded = restored->Deserialize(corrupt);
+    REQUIRE_FALSE(loaded.has_value());
+    if (std::string(mode) == "missing_storage" or std::string(mode) == "wrong_storage_type") {
+        REQUIRE(loaded.error().message.find(
+                    "SIMQ compact format requires split storage metadata") != std::string::npos);
+    } else if (std::string(mode) == "wrong_storage") {
+        REQUIRE(loaded.error().message.find(
+                    "SIMQ deserialize split storage must match serialized format") !=
+                std::string::npos);
+    }
+}
+
+TEST_CASE("SIMQ v2 immutable archive remains readable", "[simq][serialization]") {
+    const std::string parameters =
+        R"({"dtype":"float32","metric_type":"ip","dim":4,"index_param":{"base_io_type":"memory_io","build_thread_count":2,"init_cluster_ratio":1.0}})";
+    auto index = Factory::CreateIndex("simq", parameters).value();
+    float values[] = {1, 0, 0, 0, 0, 1, 0, 0};
+    MultiVector mv{2, values};
+    int64_t id = 10;
+    auto data = Dataset::Make()
+                    ->NumElements(1)
+                    ->Dim(4)
+                    ->MultiVectorDim(4)
+                    ->MultiVectors(&mv)
+                    ->Ids(&id)
+                    ->Owner(false);
+    REQUIRE(index->Build(data).has_value());
+    std::stringstream stream;
+    REQUIRE(index->Serialize(stream).has_value());
+    auto bytes = stream.str();
+    IOStreamReader reader(stream);
+    auto footer = Footer::Parse(reader);
+    REQUIRE(footer != nullptr);
+    auto metadata = footer->GetMetadata();
+    auto info = metadata->Get("basic_info");
+    const uint64_t cache_bytes = 2 * 4 * sizeof(float);
+    const uint64_t payload_end = bytes.size() - footer->Length();
+    bytes.resize(payload_end - cache_bytes);
+    uint64_t empty = 0;
+    std::memcpy(bytes.data() + bytes.size() - sizeof(empty), &empty, sizeof(empty));
+    info["simq_format_version"].SetInt(2);
+    metadata->Set("basic_info", info);
+    std::stringstream legacy;
+    legacy.write(bytes.data(), bytes.size());
+    IOStreamWriter writer(legacy);
+    Footer(metadata).Write(writer);
+    legacy.seekg(0);
+    auto restored = Factory::CreateIndex("simq", parameters).value();
+    REQUIRE(restored->Deserialize(legacy).has_value());
+    REQUIRE(restored->KnnSearch(data, 1, "{}").value()->GetIds()[0] == id);
+    REQUIRE_FALSE(restored->Add(data).has_value());
+    auto upgraded = restored->Serialize();
+    REQUIRE(upgraded.has_value());
+    auto loaded = Factory::CreateIndex("simq", parameters).value();
+    REQUIRE(loaded->Deserialize(upgraded.value()).has_value());
+    REQUIRE(loaded->KnnSearch(data, 1, "{}").value()->GetIds()[0] == id);
+    REQUIRE_FALSE(loaded->Add(data).has_value());
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // support_duplicate / deduplicate_storage parameter tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1584,14 +1731,54 @@ TEST_CASE("SIMQ immutable representative release and serving roundtrip", "[simq]
         REQUIRE(added.error().type == ErrorType::UNSUPPORTED_INDEX_OPERATION);
     };
     const auto memory_before = allocator.GetCurrentMemory();
+    const auto stats_before = JsonType::Parse(index->GetStats());
     REQUIRE(index->SetImmutable().has_value());
-    // The representative cache has 32 clusters; verify allocated bytes, not GetMemoryUsage.
+    // 128 tokens: cluster IDs (4B), offsets (4B), distances (4B),
+    // cluster counts (32*8B), plus the previously released representative cache.
     const uint64_t representative_bytes = 32 * dim * (std::string(quantization) == "fp32" ? 4 : 1);
-    REQUIRE(allocator.GetCurrentMemory() + representative_bytes <= memory_before);
+    const uint64_t metadata_bytes =
+        docs * tokens * (sizeof(InnerIdType) + sizeof(uint32_t) + sizeof(float)) +
+        32 * sizeof(uint64_t);
+    std::cout << "SIMQ_IMMUTABLE_MEMORY quantization=" << quantization
+              << " reloaded=" << load_before_transition << " before=" << memory_before
+              << " after=" << allocator.GetCurrentMemory() << "\n";
+    REQUIRE(allocator.GetCurrentMemory() + representative_bytes + metadata_bytes <= memory_before);
+    const auto stats_after = JsonType::Parse(index->GetStats());
+    REQUIRE(stats_after["empty_cluster_count"].GetUint64() ==
+            stats_before["empty_cluster_count"].GetUint64());
+    REQUIRE(stats_after["assigned_token_count"].GetUint64() ==
+            stats_before["assigned_token_count"].GetUint64());
     const auto memory_after = allocator.GetCurrentMemory();
     REQUIRE(index->SetImmutable().has_value());
     REQUIRE(allocator.GetCurrentMemory() == memory_after);
     check_result(index);
+    // Published immutable state must allow concurrent serving without the build lock.
+    std::atomic<bool> concurrent_ok{true};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            for (int i = 0; i < 8; ++i) {
+                auto result = index->KnnSearch(query, 10, search);
+                auto range = index->RangeSearch(query, 10.0F, search);
+                auto distance = index->CalcDistanceById(query, ids[0]);
+                if (not result.has_value() or not range.has_value() or not distance.has_value() or
+                    result.value()->GetDim() != before.value()->GetDim()) {
+                    concurrent_ok.store(false);
+                    return;
+                }
+                for (int64_t rank = 0; rank < before.value()->GetDim(); ++rank) {
+                    if (result.value()->GetIds()[rank] != before.value()->GetIds()[rank] or
+                        result.value()->GetDistances()[rank] !=
+                            before.value()->GetDistances()[rank]) {
+                        concurrent_ok.store(false);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& reader_thread : readers) reader_thread.join();
+    REQUIRE(concurrent_ok.load());
     // Model an Add that passed the outer immutable check before SetImmutable:
     // resume directly at the backend entry point after the transition.
     // This deterministically exercises the mutex-protected recheck rather than
@@ -1614,11 +1801,21 @@ TEST_CASE("SIMQ immutable representative release and serving roundtrip", "[simq]
     IOStreamReader reader(serialized);
     auto footer = Footer::Parse(reader);
     REQUIRE(footer != nullptr);
-    REQUIRE(footer->GetMetadata()->Get("basic_info")["simq_format_version"].GetInt() == 2);
+    REQUIRE(footer->GetMetadata()->Get("basic_info")["simq_format_version"].GetInt() == 4);
     serialized.seekg(0);
     auto restored = Factory::CreateIndex("simq", parameters).value();
     REQUIRE(restored->Deserialize(serialized).has_value());
     check_result(restored);
+    auto restored_stats = JsonType::Parse(restored->GetStats());
+    REQUIRE(restored_stats["empty_cluster_count"].GetUint64() ==
+            stats_before["empty_cluster_count"].GetUint64());
+    REQUIRE(restored_stats["assigned_token_count"].GetUint64() ==
+            stats_before["assigned_token_count"].GetUint64());
+    auto reserialized = restored->Serialize();
+    REQUIRE(reserialized.has_value());
+    auto second = Factory::CreateIndex("simq", parameters).value();
+    REQUIRE(second->Deserialize(reserialized.value()).has_value());
+    check_result(second);
     REQUIRE(restored->SetImmutable().has_value());
     check_result(restored);
 }

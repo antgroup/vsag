@@ -33,6 +33,7 @@ set (VSAG_UNITTEST_MODULES
         simd
         common
         algorithm
+        analyzer
         factory
         attr
         datacell
@@ -49,6 +50,7 @@ set (VSAG_UNITTEST_LIBRARIES
         simd_test
         vsag_test
         algorithm_test
+        analyzer_test
         factory_test
         attr_test
         datacell_test

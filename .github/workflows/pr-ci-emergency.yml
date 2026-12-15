@@ -6,7 +6,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
   issues: write
   checks: write
   actions: read
@@ -231,7 +231,6 @@ jobs:
                 core.warning(`Could not look up existing PR CI run${status}.`);
               }
 
-              stage = 'post confirmation comment';
               const confirmation = [
                 `Emergency CI override recorded for \`${requestedSha}\`.`,
                 '',
@@ -241,12 +240,18 @@ jobs:
                 '',
                 'Next step: open the `pull_request` PR CI run for this commit (not an unrelated review run) and select **Re-run all jobs** to start full CI. Pushing a new commit automatically invalidates this override.',
               ].join('\n');
-              await github.rest.issues.createComment({
-                owner: 'antgroup',
-                repo: 'vsag',
-                issue_number: prNumber,
-                body: confirmation,
-              });
+              try {
+                await github.rest.issues.createComment({
+                  owner: 'antgroup',
+                  repo: 'vsag',
+                  issue_number: prNumber,
+                  body: confirmation,
+                });
+              } catch (commentError) {
+                const status = Number.isInteger(commentError?.status) ? ` (HTTP ${commentError.status})` : '';
+                core.warning(`Failed to post emergency override confirmation comment${status}.`);
+              }
+              stage = 'write job summary';
               if (core.summary) {
                 await core.summary
                   .addHeading('PR CI Emergency Override Recorded', 2)

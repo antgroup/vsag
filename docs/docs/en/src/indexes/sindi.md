@@ -359,6 +359,9 @@ When `rerank_type` is `dmq8`, codebooks are fixed by the initial build, so incre
 - At the index level, SINDI can also serve BM25-style scoring: use inverse
     document frequency as the query-side term weight, and use term-frequency-based
     weights as the document-side term value.
+- SINDI does not store [extra info](../advanced/extra_info.md): creating it with
+    `extra_info_size > 0` fails with `INVALID_ARGUMENT`. Use SINDI_V2 when each
+    sparse vector needs an extra-info payload.
 
 ## Common configurations
 

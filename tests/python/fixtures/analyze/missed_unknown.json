@@ -1,0 +1,105 @@
+{
+  "index": {
+    "index_name": "hgraph",
+    "dim": 128,
+    "data_type": "float32",
+    "metric_type": "l2",
+    "num_elements": 1000,
+    "vsag_version": "0.15.0"
+  },
+  "stats": {
+    "total_count": 1000,
+    "deleted_count": 0,
+    "connect_components": 1,
+    "maximal_component_size": 1000,
+    "average_degree": 16.0,
+    "duplicate_ratio": 0.0,
+    "proximity_recall_neighbor": 0.99,
+    "recall_base": 0.94,
+    "time_cost_query": 1.1,
+    "avg_distance_base": 2.4,
+    "result_count": 10,
+    "quantization_bias_ratio": 0.02,
+    "quantization_inversion_count_rate": 0.004,
+    "_analysis": {
+      "schema_version": 1,
+      "index_type": "hgraph",
+      "analysis_type": "search",
+      "status": "complete",
+      "consistency": "weak_snapshot",
+      "sample_count": 100,
+      "topk": 10,
+      "reference": "exact",
+      "skipped": {}
+    }
+  },
+  "analysis": {
+    "_analysis": {
+      "analysis_type": "search",
+      "reference": "exact"
+    },
+    "recall_query": 0.92,
+    "result_count": 10,
+    "avg_distance_query": 2.41,
+    "missed_recall": {
+      "reference": {
+        "type": "exact",
+        "source": "groundtruth"
+      },
+      "queries_analyzed": 100,
+      "expected_total": 1000,
+      "missed_total": 50,
+      "excluded": {
+        "removed": 0,
+        "filtered_out": 0
+      },
+      "summary": {
+        "never_reached": {
+          "count": 10,
+          "ratio": 0.2
+        },
+        "evicted_from_candidates": {
+          "count": 8,
+          "ratio": 0.16
+        },
+        "lost_in_reorder": {
+          "count": 4,
+          "ratio": 0.08
+        },
+        "topk_cut": {
+          "count": 3,
+          "ratio": 0.06
+        },
+        "unknown": {
+          "count": 25,
+          "ratio": 0.5
+        }
+      },
+      "quantization": {
+        "evaluated": false,
+        "contributor_count": 0,
+        "reason": "the index does not keep lossless precise vectors"
+      },
+      "samples": [
+        {
+          "query_index": 6,
+          "label": 12,
+          "cause": "unknown",
+          "true_distance": 0.9,
+          "quantized_distance": 0.91,
+          "visited": false,
+          "visited_at_hop": -1
+        },
+        {
+          "query_index": 13,
+          "label": 555,
+          "cause": "unknown",
+          "true_distance": 1.1,
+          "quantized_distance": 1.12,
+          "visited": true,
+          "visited_at_hop": 5
+        }
+      ]
+    }
+  }
+}

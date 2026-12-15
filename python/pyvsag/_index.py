@@ -15,6 +15,10 @@
 from collections.abc import Mapping
 import json
 import os
+import secrets
+import stat
+import struct
+import tempfile
 
 import numpy as np
 
@@ -30,10 +34,18 @@ _DENSE_DTYPES = {
 _FLOAT32 = np.dtype(np.float32)
 _MAX_ENCODED_PARAMETERS = 64
 
+# Keyed by constant name: ``lib`` opens libvsag_c lazily, so nothing reads it at import time.
 _CREATE_ERRORS = {
-    lib.VSAG_UNSUPPORTED_INDEX: "error type: UNSUPPORTED_INDEX",
-    lib.VSAG_INVALID_ARGUMENT: "error type: invalid_parameter",
+    "VSAG_UNSUPPORTED_INDEX": "error type: UNSUPPORTED_INDEX",
+    "VSAG_INVALID_ARGUMENT": "error type: invalid_parameter",
 }
+
+
+def _create_error_message(code):
+    for name, message in _CREATE_ERRORS.items():
+        if code == getattr(lib, name):
+            return message
+    return "error type: unexpectedError"
 
 
 def _take_error(err):
@@ -54,6 +66,508 @@ def _check(err, prefix):
 
 def _ok(err):
     return _take_error(err)[0] == lib.VSAG_SUCCESS
+
+
+def _check_argument(err, prefix):
+    """Like _check, but report a rejected argument as ValueError, as pyvsag.eval does."""
+    code, message = _take_error(err)
+    if code != lib.VSAG_SUCCESS:
+        error_type = ValueError if code == lib.VSAG_INVALID_ARGUMENT else RuntimeError
+        raise error_type("%s: %s" % (prefix, message))
+
+
+def _take_json(err, out, prefix):
+    """Check a C API call that returned a JSON string in out[0] and parse it.
+
+    The string is always released, including when it cannot be parsed.
+    """
+    _check_argument(err, prefix)
+    text = out[0]
+    if text == ffi.NULL:
+        raise RuntimeError("%s: the library returned no JSON document" % prefix)
+    try:
+        return json.loads(ffi.string(text).decode("utf-8"))
+    finally:
+        lib.vsag_string_destroy(text)
+
+
+def _positive_int(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError("%s must be an integer, got %s" % (name, type(value).__name__))
+    value = int(value)
+    if value < 1:
+        raise ValueError("%s must be at least 1" % name)
+    return value
+
+
+def _default_analyze_parameters(k):
+    """Search parameters used by analyze when the caller passes none."""
+    # HGraph rejects a parameter string without its own object holding a positive ef_search.
+    return {"hgraph": {"ef_search": max(100, k)}}
+
+
+def _is_path(value):
+    return isinstance(value, (str, bytes, os.PathLike))
+
+
+def _analyze_path(value, name):
+    """Return an analyze path as a str, rejecting values that are not paths."""
+    if not _is_path(value):
+        raise TypeError("%s must be a filesystem path, got %s" % (name, type(value).__name__))
+    return os.fsdecode(value)
+
+
+def _merge_analyze_parameters(parameters, options):
+    """Merge analyze paths into the search parameter JSON and return it as a str.
+
+    Other keys, including other entries of the ``analyze`` object, are preserved. A path that
+    ``parameters`` already sets raises ValueError instead of being silently overridden.
+    """
+    if parameters is None:
+        merged = {}
+    else:
+        try:
+            merged = json.loads(_parameters_to_json(parameters))
+        except ValueError as error:
+            raise ValueError("parameters must be a JSON object: %s" % error) from error
+    if not isinstance(merged, Mapping):
+        raise ValueError("parameters must be a JSON object")
+    merged = dict(merged)
+    analyze = merged.get("analyze")
+    if analyze is None:
+        analyze = {}
+    elif isinstance(analyze, Mapping):
+        analyze = dict(analyze)
+    else:
+        raise ValueError("parameters.analyze must be a JSON object")
+    for name, value in options:
+        if name in analyze:
+            raise ValueError("parameters already set analyze.%s" % name)
+        analyze[name] = value
+    if analyze:
+        merged["analyze"] = analyze
+    return json.dumps(merged)
+
+
+_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _exists(directory_fd, name):
+    """Return whether ``name`` exists in ``directory_fd`` without following a symbolic link."""
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _supports_hard_links(directory_fd, name):
+    """Return whether ``name`` in ``directory_fd`` can be hard linked."""
+    probe = name + ".link"
+    try:
+        os.link(name, probe, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    except OSError:
+        return False
+    os.unlink(probe, dir_fd=directory_fd)
+    return True
+
+
+def _skip_save(report, reason):
+    """Record why the ground truth was not saved."""
+    skipped = report.setdefault("_analysis", {}).setdefault("skipped", {})
+    skipped.setdefault("save_groundtruth_path", reason)
+
+
+def _matching_identity(opened, protected):
+    """Return the option whose recorded or current file is ``opened``, or ``None``.
+
+    ``protected`` holds ``(option, path, stat_result_or_None)`` entries recorded when the
+    arguments were validated. Both the recorded identity and the file the path names now are
+    compared, so an input renamed onto an output name while the analysis runs is still found.
+    """
+    identity = (opened.st_dev, opened.st_ino)
+    for option, path, recorded in protected:
+        if recorded is not None and (recorded.st_dev, recorded.st_ino) == identity:
+            return option
+        try:
+            current = os.stat(path)
+        except OSError:
+            continue
+        if (current.st_dev, current.st_ino) == identity:
+            return option
+    return None
+
+
+class _SaveDestination:
+    """A ``save_groundtruth`` destination whose directory is pinned by an open descriptor.
+
+    The directories of the path are resolved once, but not its last component, and the
+    directory is opened at once. Staging, checks and publication all go through that
+    descriptor, so a directory renamed or replaced by a link (for example to the directory of
+    the index) after validation cannot redirect the write. ``os.replace`` on the last
+    component replaces a symbolic or hard link itself and never writes through it. The
+    parent is resolved with ``realpath`` before ``..`` is collapsed, so ``link/../name``
+    follows the link like the command line alias check does.
+    """
+
+    def __init__(self, path):
+        parent, name = os.path.split(os.fsdecode(path))
+        if name in ("", os.curdir, os.pardir):
+            raise ValueError("save_groundtruth must name a file: %s" % (path,))
+        self.name = name
+        self._protected = []
+        # The identity of the ground truth once it is published, protected from later writes.
+        self.published = None
+        self._fd = None
+        # Open the parent as given first: a missing component such as ``missing/..`` must fail
+        # here, as opening the path would, instead of collapsing into another directory.
+        self._fd = os.open(parent or os.curdir, _DIRECTORY_FLAGS)
+        self.directory = os.path.realpath(parent or os.curdir)
+        self.path = os.path.join(self.directory, name)
+        opened = os.fstat(self._fd)
+        try:
+            resolved = os.stat(self.directory)
+        except OSError:
+            resolved = None
+        if resolved is None or (opened.st_dev, opened.st_ino) != (
+            resolved.st_dev,
+            resolved.st_ino,
+        ):
+            self.close()
+            raise ValueError("save_groundtruth directory changed while it was opened: %s" % (path,))
+
+    def __fspath__(self):
+        return self.path
+
+    def __str__(self):
+        return self.path
+
+    def __del__(self):
+        self.close()
+
+    def close(self):
+        fd, self._fd = getattr(self, "_fd", None), None
+        if fd is not None:
+            os.close(fd)
+
+    def protect(self, option, path):
+        """Never replace the file ``path`` names now, nor whatever it names at publication."""
+        try:
+            info = os.stat(path)
+        except OSError:
+            info = None
+        self._protected.append((option, path, info))
+
+    def check_regular(self):
+        """Reject an existing destination that is not a regular file, such as a device node."""
+        try:
+            mode = os.stat(self.name, dir_fd=self._fd).st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(mode):
+            raise ValueError("save_groundtruth must be a regular file: %s" % (self.path,))
+
+    def reserve_staging(self):
+        """Create the file the native writer fills before it replaces the destination.
+
+        The file lives in a new private (mode 0700) directory next to the destination, so no
+        other user can replace it while the analysis runs, and the final rename stays on one
+        file system. The umask is never changed. Replacing an existing file starts from mode
+        0600 and takes the destination's mode on publication; a new file is created with mode
+        0666 under the process umask, which is the mode the destination would get anyway.
+        """
+        return _Staging(self)
+
+    def publish(self, staging, rows, report):
+        """Move the ground truth the analyzer wrote to ``staging`` onto the destination.
+
+        The native writer truncates its output before it can fail, so it writes to the staging
+        file instead of the destination. A missing or partial file leaves the destination
+        unchanged and records the reason under ``_analysis.skipped.save_groundtruth_path``.
+        """
+        if not _is_saved_groundtruth(staging.fd, self.name, rows):
+            skipped = report.setdefault("_analysis", {}).setdefault("skipped", {})
+            skipped.setdefault(
+                "save_groundtruth_path",
+                "the analyzer did not write the ground truth (see the VSAG log); %s was left "
+                "unchanged" % (self.path,),
+            )
+            return
+        self.check_regular()
+        # A free name is published with one atomic link that never replaces anything, so a
+        # crash cannot strand a previous file; only an occupied name is moved aside below.
+        try:
+            os.link(self.name, self.name, src_dir_fd=staging.fd, dst_dir_fd=self._fd)
+        except FileExistsError:
+            pass
+        except OSError as error:
+            _skip_save(
+                report,
+                "%s could not be linked into place (%s), so it was left unchanged%s"
+                % (self.path, error, self._keep_aside(staging, self.name, "groundtruth")),
+            )
+            return
+        else:
+            self.published = os.stat(self.name, dir_fd=staging.fd, follow_symlinks=False)
+            return
+        if not _supports_hard_links(staging.fd, self.name):
+            # Without a no-replace primitive another file could be overwritten, so the
+            # destination is left alone and the ground truth is kept beside it.
+            _skip_save(
+                report,
+                "the file system of %s does not support hard links, so it was left unchanged%s"
+                % (self.path, self._keep_aside(staging, self.name, "groundtruth")),
+            )
+            return
+        # A protected file can be renamed onto the destination at any moment, so the current
+        # entry is first moved into the private staging directory, where it can be checked
+        # without racing, and the ground truth is then linked in without replacing anything.
+        # The files the inputs name now are captured first: moving the destination aside can
+        # leave a symbolic link to it dangling, which would hide that identity afterwards.
+        current = []
+        for option, path, _ in self._protected:
+            try:
+                current.append((option, path, os.stat(path)))
+            except OSError:
+                pass
+        displaced = staging.displaced_name
+        try:
+            os.rename(self.name, displaced, src_dir_fd=self._fd, dst_dir_fd=staging.fd)
+        except FileNotFoundError:
+            displaced = None
+        try:
+            self._publish_moved(staging, displaced, report, self._protected + current)
+        except BaseException:
+            # A failure before the ground truth is linked must not lose the moved-aside file,
+            # which staging cleanup would otherwise delete.
+            if displaced is not None and _exists(staging.fd, displaced):
+                self._restore(staging, displaced)
+            raise
+
+    def _publish_moved(self, staging, displaced, report, protected):
+        """Check the moved-aside ``displaced`` file and link the ground truth in its place."""
+        if displaced is not None:
+            info = os.stat(displaced, dir_fd=staging.fd, follow_symlinks=False)
+            option = _matching_identity(info, protected)
+            reason = None
+            if option is not None:
+                reason = "%s now names the same file as %s" % (self.path, option)
+            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                reason = "save_groundtruth must be a regular file: %s" % (self.path,)
+            if reason is not None:
+                _skip_save(report, reason + self._restore(staging, displaced))
+                return
+            if stat.S_ISREG(info.st_mode):
+                os.chmod(self.name, stat.S_IMODE(info.st_mode), dir_fd=staging.fd)
+        try:
+            os.link(self.name, self.name, src_dir_fd=staging.fd, dst_dir_fd=self._fd)
+        except FileExistsError:
+            # Another file took the name after it was moved aside; it is left in place.
+            kept = "" if displaced is None else self._keep_aside(staging, displaced)
+            _skip_save(
+                report,
+                "another file was created at %s; it was left unchanged%s" % (self.path, kept),
+            )
+            return
+        except OSError:
+            # A rename would replace whatever took the name, so both files are kept aside.
+            kept = "" if displaced is None else self._keep_aside(staging, displaced)
+            _skip_save(
+                report,
+                "%s could not be linked into place%s%s"
+                % (self.path, self._keep_aside(staging, self.name, "groundtruth"), kept),
+            )
+            return
+        self.published = os.stat(self.name, dir_fd=staging.fd, follow_symlinks=False)
+        if displaced is not None:
+            os.unlink(displaced, dir_fd=staging.fd)
+
+    def _restore(self, staging, displaced):
+        """Put the moved-aside file back; return a note when it had to be kept elsewhere."""
+        try:
+            os.link(
+                displaced,
+                self.name,
+                src_dir_fd=staging.fd,
+                dst_dir_fd=self._fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError:
+            return "; it was left unchanged" + self._keep_aside(staging, displaced)
+        except OSError:
+            return "; it was left unchanged" + self._keep_aside(staging, displaced)
+        os.unlink(displaced, dir_fd=staging.fd)
+        return "; it was left unchanged"
+
+    def _keep_aside(self, staging, staged, kind="displaced"):
+        """Move a staged file next to the destination under a fresh name; describe where."""
+        name = ".%s.%s.%s" % (self.name, secrets.token_hex(8), kind)
+        os.rename(staged, name, src_dir_fd=staging.fd, dst_dir_fd=self._fd)
+        what = "the ground truth" if kind == "groundtruth" else "the file previously at that name"
+        return "; %s was kept as %s" % (what, os.path.join(self.directory, name))
+
+
+class _Staging:
+    """The private staging directory and file of a :class:`_SaveDestination`."""
+
+    def __init__(self, destination):
+        self._parent_fd = destination._fd
+        self._name = destination.name
+        for _ in range(100):
+            directory = ".%s.%s.tmp" % (destination.name, secrets.token_hex(8))
+            try:
+                os.mkdir(directory, 0o700, dir_fd=self._parent_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError(
+                "cannot create a staging directory in %s" % (destination.directory,)
+            )
+        self._directory = directory
+        self.displaced_name = destination.name + ".displaced"
+        self.fd = None
+        try:
+            self.fd = os.open(
+                directory, _DIRECTORY_FLAGS | getattr(os, "O_NOFOLLOW", 0), dir_fd=self._parent_fd
+            )
+            # The unpublished file stays private only when it is to replace a regular file.
+            try:
+                existing = os.stat(destination.name, dir_fd=self._parent_fd, follow_symlinks=False)
+                mode = 0o600 if stat.S_ISREG(existing.st_mode) else 0o666
+            except FileNotFoundError:
+                mode = 0o666
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+            os.close(os.open(destination.name, flags, mode, dir_fd=self.fd))
+        except BaseException:
+            self.remove()
+            raise
+        # The native writer needs a path; if the directory is swapped while it runs, the write
+        # misses the pinned staging file and publication finds nothing to publish.
+        self.path = os.path.join(destination.directory, directory, destination.name)
+
+    def remove(self):
+        """Remove the staging file, if it is still there, and its private directory."""
+        if self.fd is not None:
+            try:
+                os.unlink(self._name, dir_fd=self.fd)
+            except FileNotFoundError:
+                pass
+            # A file moved aside by a publication that failed is never deleted.
+            if _exists(self.fd, self.displaced_name):
+                kept = ".%s.%s.displaced" % (self._name, secrets.token_hex(8))
+                os.rename(
+                    self.displaced_name, kept, src_dir_fd=self.fd, dst_dir_fd=self._parent_fd
+                )
+            os.close(self.fd)
+            self.fd = None
+        os.rmdir(self._directory, dir_fd=self._parent_fd)
+
+
+def _is_saved_groundtruth(directory_fd, name, rows):
+    """Return whether ``name`` in ``directory_fd`` holds a complete ``rows``-row ground truth."""
+    try:
+        fd = os.open(name, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0), dir_fd=directory_fd)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size < 8:
+            return False
+        saved_rows, dim = struct.unpack("<II", stream.read(8))
+    return saved_rows == rows and dim > 0 and size == 8 + 8 * saved_rows * dim
+_MISSED_RECALL_KEYS = ("enable", "max_queries", "max_details")
+
+
+#: The native analyzer caps both missed-recall counts at the uint32 range.
+_MISSED_RECALL_MAX_COUNT = 2**32 - 1
+
+
+def _missed_recall_option(value):
+    """Return the ``analyze.missed_recall`` object of ``analyze``, or None for "do not run".
+
+    ``None`` and ``False`` leave the option out, ``True`` enables attribution with the library
+    defaults, and a mapping enables it while overriding ``enable``, ``max_queries`` or
+    ``max_details``. Unknown keys, a non-boolean ``enable`` and non-integer or negative counts are
+    rejected here so the error names the Python argument instead of the native parameter. Counts
+    above ``2**32 - 1`` are capped there, as the native layer does.
+    """
+    if value is None or value is False:
+        return None
+    if value is True:
+        return {"enable": True}
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            "missed_recall must be a bool or a mapping, got %s" % (type(value).__name__,)
+        )
+    option = {"enable": True}
+    for key, item in value.items():
+        if key not in _MISSED_RECALL_KEYS:
+            raise ValueError(
+                "missed_recall got an unknown key %r; expected one of %s"
+                % (key, ", ".join(_MISSED_RECALL_KEYS))
+            )
+        if key == "enable":
+            if not isinstance(item, bool):
+                raise TypeError(
+                    "missed_recall.enable must be a bool, got %s" % (type(item).__name__,)
+                )
+        else:
+            if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                raise TypeError(
+                    "missed_recall.%s must be an integer, got %s"
+                    % (key, type(item).__name__)
+                )
+            item = int(item)
+            if key == "max_queries" and item < 1:
+                raise ValueError("missed_recall.max_queries must be at least 1")
+            if key == "max_details" and item < 0:
+                raise ValueError("missed_recall.max_details must not be negative")
+            item = min(item, _MISSED_RECALL_MAX_COUNT)
+        option[key] = item
+    return option
+
+
+def _write_dense_base(path, array):
+    """Write a 2-D float32 matrix in the ``analyze.base_path`` dense layout."""
+    array = np.ascontiguousarray(array)
+    rows, dim = array.shape
+    with open(path, "wb") as stream:
+        np.array([rows, dim], dtype=np.uint32).tofile(stream)
+        array.tofile(stream)
+
+
+def _groundtruth_parts(groundtruth):
+    """Split an ``(ids, distances)`` pair; an ids-only input yields distances=None."""
+    if (
+        isinstance(groundtruth, (tuple, list))
+        and len(groundtruth) == 2
+        and all(np.ndim(part) == 2 for part in groundtruth)
+    ):
+        return groundtruth[0], groundtruth[1]
+    return groundtruth, None
+
+
+def _write_groundtruth(path, ids, distances):
+    """Write ids (and optional distances) in the ``analyze.groundtruth_path`` layout."""
+    ids = _int_array(ids, np.int32, "groundtruth")
+    if ids.ndim != 2:
+        raise ValueError("groundtruth must be a 2-dimensional array of ids")
+    rows, dim = ids.shape
+    if distances is None:
+        distances = np.zeros(ids.shape, dtype=np.float32)
+    else:
+        distances = np.asarray(distances)
+        if distances.shape != ids.shape:
+            raise ValueError(
+                "groundtruth distances shape (%s) must equal the ids shape (%s)"
+                % (distances.shape, ids.shape)
+            )
+        distances = np.ascontiguousarray(distances, dtype=np.float32)
+    with open(path, "wb") as stream:
+        np.array([rows, dim], dtype=np.uint32).tofile(stream)
+        np.ascontiguousarray(ids, dtype=np.int32).tofile(stream)
+        distances.tofile(stream)
 
 
 def _int_array(values, dtype, name):
@@ -91,16 +605,59 @@ def _parameters_to_json(parameters):
     )
 
 
-def _parse_dtype(parameters):
+def _parse_parameters(parameters):
+    """Return a parameter JSON as a Mapping, or None when it is not a JSON object."""
     if isinstance(parameters, Mapping):
-        dtype = parameters.get("dtype", "float32")
-        return dtype if isinstance(dtype, str) else "float32"
+        return parameters
     try:
         parsed = json.loads(parameters)
     except (ValueError, TypeError):
-        return "float32"
-    dtype = parsed.get("dtype", "float32") if isinstance(parsed, Mapping) else "float32"
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _parse_dtype(parameters):
+    parsed = _parse_parameters(parameters)
+    dtype = parsed.get("dtype", "float32") if parsed is not None else "float32"
     return dtype if isinstance(dtype, str) else "float32"
+
+
+#: Data type aliases the native index inspector accepts in a build parameter override.
+_DTYPE_ALIASES = {"fp32": "float32", "float": "float32", "fp16": "float16", "bf16": "bfloat16"}
+
+
+#: Index types whose analyzer reads ``analyze.groundtruth_path``.
+_GROUNDTRUTH_READERS = frozenset(("hgraph",))
+
+
+def _canonical_dtype(dtype):
+    """Return the data type name the native index inspector resolves ``dtype`` to."""
+    return _DTYPE_ALIASES.get(dtype, dtype)
+
+
+def _parse_dim(parameters):
+    """Return the ``dim`` of a parameter JSON object, or None when it is not usable."""
+    parsed = _parse_parameters(parameters)
+    dim = parsed.get("dim") if parsed is not None else None
+    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
+        return None
+    return int(dim) if dim > 0 else None
+
+
+def _parse_name(parameters):
+    """Return the index type a build parameter JSON records, or "" when it records none.
+
+    The type is the top-level ``type`` entry, or ``index_param.type`` when the parameter nests
+    its index settings.
+    """
+    parsed = _parse_parameters(parameters)
+    if parsed is None:
+        return ""
+    name = parsed.get("type")
+    if not isinstance(name, str) or not name:
+        nested = parsed.get("index_param")
+        name = nested.get("type") if isinstance(nested, Mapping) else None
+    return name if isinstance(name, str) else ""
 
 
 def _ptr(array, ctype="void*"):
@@ -225,11 +782,12 @@ class Index:
             lib.vsag_index_create(name.encode(), parameters_json.encode(), out)
         )
         if code != lib.VSAG_SUCCESS:
-            raise RuntimeError(_CREATE_ERRORS.get(code, "error type: unexpectedError"))
+            raise RuntimeError(_create_error_message(code))
         self._handle = ffi.gc(out[0], lib.vsag_index_destroy)
         self._name = name
         self._parameters = parameters_json
         self._dtype = _parse_dtype(parameters)
+        self._dim = _parse_dim(parameters)
         self._encoded_parameters = {}
 
     def _dense_kind(self, operation):
@@ -551,3 +1109,255 @@ class Index:
     def load(self, filename):
         """Load the index from a file written by save."""
         _check(lib.vsag_index_deserialize_file(self._handle, os.fsencode(filename)), "load failed")
+
+    def get_stats(self):
+        """Return the static analysis of the index, rendered as a dict.
+
+        The dict carries the index-specific metrics and an ``_analysis`` object describing the
+        report (``analysis_type`` is ``"stats"``). Diagnosis supports HGraph indexes only; other
+        indexes raise ``ValueError``.
+        """
+        self._require_diagnosis_support()
+        out = ffi.new("char**")
+        err = lib.vsag_index_get_stats(self._handle, out)
+        return _take_json(err, out, "get_stats failed")
+
+    def _require_diagnosis_support(self):
+        if self._name.lower() != "hgraph":
+            raise ValueError(
+                "pyvsag diagnosis supports HGraph indexes only; this index is %s" % self._name
+            )
+
+    def supports(self, feature):
+        """Return whether the index supports a named feature.
+
+        ``feature`` is the C++ ``IndexFeature`` name without its ``SUPPORT_`` prefix, lowercased:
+        for example ``"get_stats"``, ``"analyze_index_by_search"``, ``"knn_search"`` or
+        ``"serialize_file"``. An unknown name raises ValueError. Diagnosis features
+        (``"get_stats"`` and ``"analyze_index_by_search"``) are reported as unsupported for
+        indexes other than HGraph.
+        """
+        if not isinstance(feature, str):
+            raise TypeError("feature must be a str, got %s" % type(feature).__name__)
+        supported = ffi.new("int32_t*")
+        err = lib.vsag_index_check_feature(self._handle, feature.encode(), supported)
+        _check_argument(err, "feature check failed")
+        if feature in ("get_stats", "analyze_index_by_search"):
+            return bool(supported[0]) and self._name.lower() == "hgraph"
+        return bool(supported[0])
+
+    def _analyze_query_dataset(self, queries):
+        """Return (dataset, query count) for the dense queries of analyze."""
+        np_name, description = self._dense_kind("analyze")
+        array = np.asarray(queries)
+        if array.dtype != np.dtype(np_name):
+            raise ValueError("queries must be %s array" % description)
+        if array.ndim != 2:
+            raise ValueError("queries must be a 2-dimensional matrix")
+        if array.strides != (array.itemsize * array.shape[1], array.itemsize):
+            raise ValueError("queries must be contiguous in row-major order")
+        dim = int(array.shape[1])
+        if self._dim is not None and dim != self._dim:
+            raise ValueError(
+                "queries second dimension (%d) must equal dim (%d)" % (dim, self._dim)
+            )
+        count = int(array.shape[0])
+        if count == 0:
+            raise ValueError("queries must contain at least one vector")
+        return _Dataset(count, dim).dense(array), count
+
+    def _analyze_base_path(self, directory, base):
+        """Return the base path for analyze, writing an in-memory base to `directory`."""
+        if _is_path(base):
+            return os.fsdecode(base)
+        path = os.path.join(directory, "base.bin")
+        array = np.asarray(base)
+        if array.dtype != _FLOAT32:
+            raise ValueError("base must be numpy.float32 array")
+        if array.ndim != 2:
+            raise ValueError("base must be a 2-dimensional matrix")
+        _write_dense_base(path, array)
+        return path
+
+    def _analyze_groundtruth_path(self, directory, groundtruth, query_count, k):
+        """Return the ground truth path for analyze, writing an in-memory ground truth.
+
+        HGraph reads a ground truth file, so the file gets its header and size checked like an
+        in-memory reference: a missing, truncated or mis-shaped file fails here instead of being
+        skipped by the analyzer.
+        """
+        if _is_path(groundtruth):
+            path = os.fsdecode(groundtruth)
+            if self._name.lower() in _GROUNDTRUTH_READERS:
+                from .analyze.readers import read_groundtruth_shape
+
+                self._check_groundtruth_shape(read_groundtruth_shape(path), query_count, k)
+            return path
+        path = os.path.join(directory, "groundtruth.bin")
+        ids, distances = _groundtruth_parts(groundtruth)
+        ids = np.asarray(ids)
+        if ids.ndim != 2:
+            raise ValueError("groundtruth must be a 2-dimensional array of ids")
+        self._check_groundtruth_shape(ids.shape, query_count, k)
+        _write_groundtruth(path, ids, distances)
+        return path
+
+    def _check_groundtruth_shape(self, shape, query_count, k):
+        """Check one ground truth row per query, wide enough for the analyzer to score ``k``."""
+        rows, columns = shape
+        if rows != query_count:
+            raise ValueError(
+                "groundtruth first dimension (%d) must equal the number of queries (%d)"
+                % (rows, query_count)
+            )
+        if columns < k:
+            raise ValueError(
+                "groundtruth second dimension (%d) must be at least k (%d)" % (columns, k)
+            )
+
+    def analyze(
+        self,
+        queries,
+        k,
+        parameters=None,
+        *,
+        groundtruth=None,
+        base=None,
+        save_groundtruth=None,
+        filter=None,
+        missed_recall=None,
+    ):
+        """Analyze search quality against the index and return the report as a dict.
+
+        Diagnosis supports HGraph indexes only; other indexes raise ``ValueError``.
+
+        ``queries`` is a 2-D matrix of dense queries and ``k`` the number of neighbors kept per
+        query. ``parameters`` holds the search parameters; None uses the HGraph defaults.
+
+        ``groundtruth``, ``base`` and ``save_groundtruth`` are filesystem paths passed to the
+        analyzer as ``analyze.groundtruth_path``, ``analyze.base_path`` and
+        ``analyze.save_groundtruth_path``. ``groundtruth`` (ids, or an ``(ids, distances)`` pair)
+        and ``base`` (dense float32 matrix) may instead be in-memory arrays, which are written to
+        temporary files for the duration of the call. An ids-only ``groundtruth`` is stored with
+        zero distances: recall is still measured, but the reported average distance is not
+        meaningful.
+
+        ``save_groundtruth`` is replaced only by a complete ground truth file, and must not be an
+        existing non-regular file such as a device node or FIFO. If it is a symbolic link, the
+        link itself is replaced and its target is never written. Its directory is opened when the
+        call starts, so renaming it or replacing it with a link cannot redirect the write. When
+        the analyzer does not write one, an existing file is left unchanged and the report names
+        the reason under ``_analysis.skipped.save_groundtruth_path``.
+
+        Filters are not supported yet: ``filter`` must be None.
+
+        ``missed_recall`` turns on the per-query missed-recall attribution of HGraph, passed to
+        the analyzer as ``analyze.missed_recall``: None or False leaves it out, True enables it
+        with the library defaults (100 queries, 20 samples), and a mapping enables it with
+        overrides for ``max_queries`` (positive int), ``max_details`` (non-negative int) and
+        ``enable`` (bool). Unknown keys raise ValueError; values of the wrong type or out of
+        range raise TypeError / ValueError. ``parameters`` that already set
+        ``analyze.missed_recall`` cannot be combined with this argument.
+        """
+        self._require_diagnosis_support()
+        if filter is not None:
+            raise NotImplementedError("analyze does not support filters yet; pass filter=None")
+        k = _positive_int(k, "k")
+        missed_recall_option = _missed_recall_option(missed_recall)
+        if parameters is None:
+            parameters = _default_analyze_parameters(k)
+        dataset, query_count = self._analyze_query_dataset(queries)
+        options = []
+        save_target = owned_target = staging = None
+        with tempfile.TemporaryDirectory(prefix="vsag-analyze-") as directory:
+            if base is not None:
+                options.append(("base_path", self._analyze_base_path(directory, base)))
+            if groundtruth is not None:
+                groundtruth_path = self._analyze_groundtruth_path(
+                    directory, groundtruth, query_count, k
+                )
+                options.append(("groundtruth_path", groundtruth_path))
+            if missed_recall_option is not None:
+                options.append(("missed_recall", missed_recall_option))
+            params = _merge_analyze_parameters(parameters, options)
+            if isinstance(save_groundtruth, _SaveDestination):
+                save_target = save_groundtruth
+            elif save_groundtruth is not None:
+                save_target = owned_target = _SaveDestination(
+                    _analyze_path(save_groundtruth, "save_groundtruth")
+                )
+            out = ffi.new("char**")
+            try:
+                if save_target is not None:
+                    save_target.check_regular()
+                    staging = save_target.reserve_staging()
+                    params = _merge_analyze_parameters(
+                        params, [("save_groundtruth_path", staging.path)]
+                    )
+                err = lib.vsag_index_analyze_by_search(
+                    self._handle, dataset.handle, k, params.encode(), ffi.NULL, out
+                )
+                report = _take_json(err, out, "analyze failed")
+                if staging is not None:
+                    save_target.publish(staging, query_count, report)
+            finally:
+                if staging is not None:
+                    staging.remove()
+                if owned_target is not None:
+                    owned_target.close()
+        return report
+
+    @classmethod
+    def from_file(cls, path, build_parameter=None):
+        """Reopen the HGraph index saved at ``path`` and return a new Index bound to it.
+
+        Only HGraph index files can be loaded; other index types raise ``RuntimeError`` with a
+        message naming the index type found in the file.
+
+        The index name, dtype and dimension are read from the file metadata, so the loaded index
+        validates input and searches like one created with ``Index(...)``. ``build_parameter``
+        (str, dict or Mapping, or None) overrides the parameters recorded in the file; it is only
+        required for files that do not record enough metadata to reopen themselves.
+
+        A file without a usable footer cannot be inspected, so the name, dtype and dimension then
+        come from ``build_parameter``: the name is its top-level ``type`` entry or
+        ``index_param.type``. Without either, the name is empty and diagnosis operations reject
+        the loaded index.
+        """
+        from .analyze._inspect import inspect_file
+
+        parameters = None if build_parameter is None else _parameters_to_json(build_parameter)
+        out = ffi.new("vsag_index_t**")
+        err = lib.vsag_index_load_file(
+            os.fsencode(path), ffi.NULL if parameters is None else parameters.encode(), out
+        )
+        _check_argument(err, "load failed")
+        try:
+            info = inspect_file(path)
+        except (RuntimeError, ValueError):
+            # Files written without a usable footer (or by older releases without the common
+            # fields) cannot be inspected; the build parameter has to describe the index.
+            info = {}
+        name = info.get("index_name")
+        dtype = info.get("data_type")
+        dim = info.get("dim")
+        # Fields the footer does not record come from the override, or else from the build
+        # parameters the file itself carries (older files may record those but not the fields).
+        source = parameters if parameters is not None else info.get("build_params")
+        if source:
+            if dtype is None:
+                dtype = _parse_dtype(source)
+            if dim is None:
+                dim = _parse_dim(source)
+            if not name:
+                name = _parse_name(source)
+        index = cls.__new__(cls)
+        index._handle = ffi.gc(out[0], lib.vsag_index_destroy)
+        index._name = name or ""
+        index._parameters = (
+            parameters if parameters is not None else (info.get("build_params") or "")
+        )
+        index._dtype = _canonical_dtype(dtype or "float32")
+        index._dim = dim
+        index._encoded_parameters = {}
+        return index

@@ -38,6 +38,11 @@ public:
               uint8_t* meta = nullptr) const override;
 
     void
+    TransformBatch(const float* original_vecs,
+                   float* transformed_vecs,
+                   uint64_t count) const override;
+
+    void
     InverseTransform(const float* transformed_vec, float* original_vec) const override;
 
     void
@@ -69,6 +74,11 @@ public:
 
 public:
     static constexpr uint64_t MAX_RETRIES = 3;
+
+    // Vectors rotated together in TransformBatch. Each group of four matrix rows is loaded once
+    // per group of vectors and reused for every vector in it, so the matrix is streamed
+    // count / group times instead of count times.
+    static constexpr uint64_t TRANSFORM_GROUP_SIZE = 8;
 
 private:
     bool

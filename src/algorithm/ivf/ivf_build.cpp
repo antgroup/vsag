@@ -13,27 +13,28 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "datacell/flatten_interface.h"
 #include "datacell/graph_datacell_parameter.h"
-#include "gno_imi_partition.h"
 #include "impl/graph_build_helper.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/inner_search_param.h"
+#include "impl/logger/logger.h"
 #include "impl/pruning_strategy.h"
 #include "impl/searcher/basic_searcher.h"
 #include "index_feature_list.h"
 #include "ivf.h"  // IWYU pragma: keep
 #include "ivf_input.h"
-#include "ivf_nearest_partition.h"
 #include "query_context.h"
 #include "utils/training_rows.h"
 #include "utils/util_functions.h"
@@ -43,6 +44,11 @@
 namespace vsag {
 
 namespace {
+
+// Longest run of one bucket's postings that add() appends as a single task. A run is encoded
+// with one batch call and stored with one write; big buckets split into several runs so that
+// every build thread stays busy.
+constexpr uint64_t BUILD_INSERT_RUN_SIZE = 512;
 
 class IVFBucketOptimizedBuildSession {
 public:
@@ -142,13 +148,26 @@ IVF::Build(const DatasetPtr& base) {
         CHECK_ARGUMENT(this->total_elements_ == 0,
                        "graph bucket searcher requires a fresh Build with no prior data");
     }
+    const auto nodes = base->GetNumElements();
+    const auto build_begin = std::chrono::steady_clock::now();
+    logger::info("[ivf_build] build starting nodes={}", nodes);
     this->Train(base);
     // TODO(LHT): duplicate
     auto result = this->add(base, true);
     if (graph_build_threshold_ > 0) {
+        const auto graph_build_begin = std::chrono::steady_clock::now();
         this->build_bucket_graphs();
+        const auto graph_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - graph_build_begin)
+                                  .count();
+        logger::info("[ivf_build] phase=bucket_graph_build duration={}ms", graph_ms);
     }
     this->cal_memory_usage();
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - build_begin)
+                              .count();
+    // IVF::add() reports failures by throwing, so there is no failed-id list to log here.
+    logger::info("[ivf_build] build completed nodes={} duration={}ms", nodes, total_ms);
     return result;
 }
 
@@ -160,12 +179,10 @@ IVF::Train(const DatasetPtr& data) {
 
     if (common_param_.data_type_ != DataTypes::DATA_TYPE_FLOAT) {
         const IVFInput original(data, common_param_.data_type_);
-        auto* nearest = dynamic_cast<IVFNearestPartition*>(partition_strategy_.get());
-        auto* gno = dynamic_cast<GNOIMIPartition*>(partition_strategy_.get());
-        const bool supported_partition = nearest != nullptr || gno != nullptr;
-        CHECK_ARGUMENT(supported_partition, "TrainingRows pilot requires nearest or GNO partition");
-        CHECK_ARGUMENT(!(nearest ? nearest->ivf_partition_strategy_param_->enable_gpu_build
-                                 : gno->ivf_partition_strategy_param_->enable_gpu_build),
+        const auto capabilities = partition_strategy_->GetTrainingCapabilities();
+        CHECK_ARGUMENT(capabilities.supports_typed_rows,
+                       "TrainingRows pilot requires nearest or GNO partition");
+        CHECK_ARGUMENT(!capabilities.gpu_enabled,
                        "TrainingRows pilot does not support GPU partition training");
         CHECK_ARGUMENT(bucket_->SupportsTrainingRows(), "base bucket rejects TrainingRows");
         CHECK_ARGUMENT(precise_bucket_ == nullptr || precise_bucket_->SupportsTrainingRows(),
@@ -182,23 +199,11 @@ IVF::Train(const DatasetPtr& data) {
                                          allocator_,
                                          std::nullopt,
                                          common_param_.data_type_);
-        const auto required_samples = gno != nullptr
-                                          ? std::max(gno->bucket_count_s_, gno->bucket_count_t_)
-                                          : bucket_->bucket_count_;
-        CHECK_ARGUMENT(sampled->GetNumElements() >= required_samples,
+        CHECK_ARGUMENT(sampled->GetNumElements() >= capabilities.minimum_samples,
                        "TrainingRows pilot requires at least one sample per centroid");
         const IVFInput sampled_input(sampled, common_param_.data_type_);
-        auto rows_of = [&](const DatasetPtr& owner, const IVFInput& input) {
-            const auto stride = static_cast<uint64_t>(owner->GetDim()) * sizeof(uint16_t);
-            return TrainingRows(input.Data(),
-                                owner->GetNumElements(),
-                                static_cast<int32_t>(owner->GetDim()),
-                                common_param_.data_type_,
-                                stride,
-                                stride * owner->GetNumElements());
-        };
-        const auto sample_rows = rows_of(sampled, sampled_input);
-        const auto all_rows = rows_of(data, original);
+        const auto sample_rows = sampled_input.AsTrainingRows();
+        const auto all_rows = original.AsTrainingRows();
         // All capabilities, shapes and descriptors are validated before model mutation.
         partition_strategy_->Train(sampled);
         bucket_->TrainRows(sample_rows);
@@ -296,6 +301,23 @@ IVF::add(const DatasetPtr& base, bool try_optimized_build) {
                 throw VsagException(ErrorType::INVALID_ARGUMENT,
                                     "IVF precise bucket batch exceeds inner id capacity");
             }
+        } else {
+            // Vector i takes posting ids [i * buckets_per_data_, (i + 1) * buckets_per_data_).
+            // Runs of different buckets append a vector's postings independently, so every id
+            // of this batch must stay below EMPTY_INNER_ID before anything is appended.
+            if (num_element < 0 or current_num < 0) {
+                throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid IVF element count");
+            }
+            const auto vector_count =
+                static_cast<uint64_t>(current_num) + static_cast<uint64_t>(num_element);
+            const auto max_inner_id =
+                static_cast<uint64_t>(std::numeric_limits<InnerIdType>::max());
+            const auto ids_per_vector =
+                std::max<uint64_t>(static_cast<uint64_t>(buckets_per_data_), 1);
+            if (vector_count > max_inner_id / ids_per_vector) {
+                throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                    "IVF batch exceeds posting id capacity");
+            }
         }
         if (reorder_codes_ != nullptr) {
             Vector<float> reorder_buffer(allocator_);
@@ -356,45 +378,155 @@ IVF::add(const DatasetPtr& base, bool try_optimized_build) {
         }
     }
 
+    auto record_posting = [&](int64_t idx, InnerIdType offset_id) -> void {
+        const auto i = idx / buckets_per_data_;
+        if (use_attribute_filter_ and this->attr_filter_index_ != nullptr and
+            attr_sets != nullptr) {
+            const auto& attr_set = attr_sets[i];
+            this->attr_filter_index_->Insert(attr_set, offset_id, buckets[idx]);
+        }
+        // Every posting of a vector carries the same extra info; write it once per vector so
+        // runs of different buckets never write the same slot concurrently.
+        if (extra_info_size > 0 and idx % buckets_per_data_ == 0) {
+            this->extra_infos_->InsertExtraInfo(extra_info + i * extra_info_size, i + current_num);
+        }
+    };
     auto add_func = [&](int64_t i) -> void {
         Vector<float> row_buffer(allocator_);
         const auto* data_ptr = input.Rows(i, 1, row_buffer);
         for (int64_t j = 0; j < buckets_per_data_; ++j) {
             auto idx = i * buckets_per_data_ + j;
             auto posting_id = static_cast<InnerIdType>(idx + current_num * buckets_per_data_);
-            InnerIdType offset_id;
-            if (precise_bucket_ != nullptr) {
-                // Publish the basic posting only after its precise mirror is ready.
-                offset_id = precise_offsets[idx];
-                bucket_->InsertVectorWithOffset(data_ptr, buckets[idx], posting_id, offset_id);
-            } else {
-                offset_id = bucket_->InsertVector(data_ptr, buckets[idx], posting_id);
-            }
+            // Publish the basic posting only after its precise mirror is ready. Precise buckets
+            // exist only with precise_codes_layout=bucket, which IVFParameter accepts only with
+            // buckets_per_data=1, so idx == i and precise_offsets (one per vector) covers it.
+            InnerIdType offset_id = precise_offsets[idx];
+            bucket_->InsertVectorWithOffset(data_ptr, buckets[idx], posting_id, offset_id);
             if (j == 0) {
                 std::lock_guard lock(label_lookup_mutex_);
                 location_map_[i + current_num] =
                     (static_cast<uint64_t>(buckets[idx]) << LOCATION_SPLIT_BIT) |
                     static_cast<uint64_t>(offset_id);
             }
-            if (use_attribute_filter_ and this->attr_filter_index_ != nullptr and
-                attr_sets != nullptr) {
-                const auto& attr_set = attr_sets[i];
-                this->attr_filter_index_->Insert(attr_set, offset_id, buckets[idx]);
-            }
-            if (extra_info_size > 0) {
-                this->extra_infos_->InsertExtraInfo(extra_info + i * extra_info_size,
-                                                    i + current_num);
-            }
+            record_posting(idx, offset_id);
         }
     };
+
+    // Without precise codes, the postings are grouped by bucket and appended in runs, so a
+    // bucket grows once per run instead of once per vector, and each run is encoded in one batch.
+    const auto posting_count =
+        static_cast<uint64_t>(num_element) * static_cast<uint64_t>(buckets_per_data_);
+    Vector<uint64_t> run_postings(this->allocator_);  // posting indexes, grouped by bucket
+    Vector<uint64_t> run_begins(this->allocator_);    // run r: [run_begins[r], run_begins[r + 1])
+    Vector<BucketIdType> run_buckets(this->allocator_);
+    if (precise_bucket_ == nullptr and posting_count > 0) {
+        const auto bucket_count = static_cast<uint64_t>(this->bucket_->GetBucketCount());
+        for (uint64_t idx = 0; idx < posting_count; ++idx) {
+            if (buckets[idx] < 0 or static_cast<uint64_t>(buckets[idx]) >= bucket_count) {
+                throw VsagException(ErrorType::INTERNAL_ERROR, "IVF classified an invalid bucket");
+            }
+        }
+        // Both orders are stable, so without a thread pool every bucket receives its postings
+        // in input order, as when they were inserted one at a time.
+        run_postings.resize(posting_count);
+        if (posting_count < bucket_count) {
+            // A small Add should not pay for every bucket of a large index.
+            std::iota(run_postings.begin(), run_postings.end(), uint64_t{0});
+            std::stable_sort(run_postings.begin(), run_postings.end(), [&](uint64_t a, uint64_t b) {
+                return buckets[a] < buckets[b];
+            });
+        } else {
+            Vector<uint64_t> next_positions(bucket_count + 1, 0, this->allocator_);
+            for (uint64_t idx = 0; idx < posting_count; ++idx) {
+                ++next_positions[static_cast<uint64_t>(buckets[idx]) + 1];
+            }
+            for (uint64_t bucket_id = 0; bucket_id < bucket_count; ++bucket_id) {
+                next_positions[bucket_id + 1] += next_positions[bucket_id];
+            }
+            for (uint64_t idx = 0; idx < posting_count; ++idx) {
+                run_postings[next_positions[static_cast<uint64_t>(buckets[idx])]++] = idx;
+            }
+        }
+        // Shorter runs for small builds, so they still spread over every build thread.
+        auto run_size = BUILD_INSERT_RUN_SIZE;
+        if (this->thread_pool_ != nullptr and this->build_thread_count_ > 1) {
+            run_size = std::clamp<uint64_t>(
+                posting_count / (4 * this->build_thread_count_), 1, BUILD_INSERT_RUN_SIZE);
+        }
+        for (uint64_t position = 0; position < posting_count; ++position) {
+            const auto bucket_id = buckets[run_postings[position]];
+            if (position == 0 or bucket_id != run_buckets.back() or
+                position - run_begins.back() == run_size) {
+                run_begins.push_back(position);
+                run_buckets.push_back(bucket_id);
+            }
+        }
+        run_begins.push_back(posting_count);
+    }
+    auto append_run = [&](uint64_t run) -> void {
+        const auto begin = run_begins[run];
+        const auto count = run_begins[run + 1] - begin;
+        const auto bucket_id = run_buckets[run];
+        Vector<const void*> run_vectors(count, nullptr, this->allocator_);
+        Vector<InnerIdType> run_ids(count, this->allocator_);
+        Vector<InnerIdType> run_offsets(count, this->allocator_);
+        // Float input is used in place. FP16/BF16 rows are decoded into one float buffer for
+        // the run, so it holds at most BUILD_INSERT_RUN_SIZE rows.
+        const bool decode_rows = common_param_.data_type_ != DataTypes::DATA_TYPE_FLOAT;
+        const auto row_dim = static_cast<uint64_t>(dim_);
+        Vector<float> run_rows(decode_rows ? count * row_dim : 0, this->allocator_);
+        Vector<float> row_scratch(this->allocator_);
+        for (uint64_t k = 0; k < count; ++k) {
+            const auto idx = static_cast<int64_t>(run_postings[begin + k]);
+            const auto* row =
+                input.Rows(static_cast<uint64_t>(idx / buckets_per_data_), 1, row_scratch);
+            if (decode_rows) {
+                std::copy_n(row, row_dim, run_rows.data() + k * row_dim);
+                row = run_rows.data() + k * row_dim;
+            }
+            run_vectors[k] = row;
+            run_ids[k] = static_cast<InnerIdType>(idx + current_num * buckets_per_data_);
+        }
+        bucket_->AppendVectorsToBucket(bucket_id,
+                                       run_vectors.data(),
+                                       run_ids.data(),
+                                       static_cast<InnerIdType>(count),
+                                       run_offsets.data());
+        {
+            std::lock_guard lock(label_lookup_mutex_);
+            for (uint64_t k = 0; k < count; ++k) {
+                const auto idx = static_cast<int64_t>(run_postings[begin + k]);
+                if (idx % buckets_per_data_ == 0) {
+                    location_map_[idx / buckets_per_data_ + current_num] =
+                        (static_cast<uint64_t>(bucket_id) << LOCATION_SPLIT_BIT) |
+                        static_cast<uint64_t>(run_offsets[k]);
+                }
+            }
+        }
+        for (uint64_t k = 0; k < count; ++k) {
+            record_posting(static_cast<int64_t>(run_postings[begin + k]), run_offsets[k]);
+        }
+    };
+
     std::vector<std::future<void>> futures;
     std::exception_ptr first_exception = nullptr;
     try {
-        for (int64_t i = 0; i < num_element; ++i) {
-            if (this->thread_pool_ != nullptr) {
-                futures.emplace_back(thread_pool_->GeneralEnqueue(add_func, i));
-            } else {
-                add_func(i);
+        if (precise_bucket_ != nullptr) {
+            for (int64_t i = 0; i < num_element; ++i) {
+                if (this->thread_pool_ != nullptr) {
+                    futures.emplace_back(thread_pool_->GeneralEnqueue(add_func, i));
+                } else {
+                    add_func(i);
+                }
+            }
+        } else {
+            const auto run_count = run_buckets.size();
+            for (uint64_t run = 0; run < run_count; ++run) {
+                if (this->thread_pool_ != nullptr) {
+                    futures.emplace_back(thread_pool_->GeneralEnqueue(append_run, run));
+                } else {
+                    append_run(run);
+                }
             }
         }
     } catch (...) {

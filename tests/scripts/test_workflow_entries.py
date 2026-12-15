@@ -541,10 +541,13 @@ class EntryTests(unittest.TestCase):
         branch_mkl = job('main-ci.yml', 'platforms-build-asan-x86')
         for caller in (nightly_mkl, branch_mkl):
             self.assertIn('uses: ./.github/actions/asan-build-and-test-build-asan-x86', caller)
-        pruner = job('nightly-ci.yml', 'prune-compiler-caches')
-        needs = re.search(r'(?m)^    needs: \[(.+)\]$', pruner)[1].split(', ')
-        self.assertIn('daily_build_asan_x86', needs)
-        self.assertIn('full-platform-build-asan-x86', needs)
+        maintenance = (ROOT / '.github/workflows/maintenance.yml').read_text()
+        self.assertIn("workflows: ['Branch CI']", maintenance)
+        self.assertIn("types: [completed]", maintenance)
+        pruner = job('maintenance.yml', 'prune-compiler-caches')
+        for event in ('push', 'workflow_run'):
+            self.assertIn(f"github.event_name == '{event}'", pruner)
+        self.assertIn('continue-on-error: true', pruner)
 
     def test_nightly_manual_and_reusable_profiles_keep_their_scope(self):
         text = (ROOT / '.github/workflows/nightly-ci.yml').read_text()
@@ -553,7 +556,7 @@ class EntryTests(unittest.TestCase):
         for event in ('workflow_dispatch', 'push'):
             for profile in ('', 'regression', 'performance', 'build-performance'):
                 with self.subTest(event=event, profile=profile):
-                    selected = (set(names) - benchmarks - {'publish-coverage-badge', 'prune-compiler-caches'}
+                    selected = (set(names) - benchmarks - {'publish-coverage-badge'}
                                 if profile in ('', 'regression') else benchmarks)
                     values = {'github.event_name': event, 'inputs.profile': profile,
                               'github.repository': 'antgroup/vsag', 'github.ref': 'refs/heads/main',
@@ -565,7 +568,7 @@ class EntryTests(unittest.TestCase):
         values.update({'github.event_name': 'workflow_dispatch', 'inputs.profile': 'regression',
                        'github.ref': 'refs/heads/validation'})
         for name in names:
-            self.assertEqual(condition('nightly-ci.yml', name, values), name not in benchmarks | {'publish-coverage-badge', 'prune-compiler-caches'}, name)
+            self.assertEqual(condition('nightly-ci.yml', name, values), name not in benchmarks | {'publish-coverage-badge'}, name)
 
     def test_weekly_nightly_passes_the_build_benchmark_profile(self):
         body = job('nightly-ci.yml', 'performance-benchmarks')

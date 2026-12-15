@@ -258,6 +258,40 @@ HGraphRaBitQFusedDataCell::GetFusedCodeView(InnerIdType id, RaBitQFusedCodeView&
 }
 
 bool
+HGraphRaBitQFusedDataCell::GetFusedCodeViews(const InnerIdType* ids,
+                                             uint64_t count,
+                                             RaBitQFusedCodeView* views,
+                                             bool prefetch) const {
+    if (HasExternalSupplement()) {
+        return RabitQFusedInterface::GetFusedCodeViews(ids, count, views, prefetch);
+    }
+    constexpr uint64_t batch_size = 64;
+    const uint8_t* records[batch_size];
+    for (uint64_t begin = 0; begin < count;) {
+        const auto size = std::min(batch_size, count - begin);
+        // Resolve each slab address once and overlap independent cluster-header loads.
+        for (uint64_t i = 0; i < size; ++i) {
+            if (ids[begin + i] >= max_capacity_) {
+                return false;
+            }
+            records[i] = GetNodeRecord(ids[begin + i]);
+            if (prefetch) {
+                __builtin_prefetch(records[i] + cluster_id_offset_, 0, 3);
+            }
+        }
+        for (uint64_t i = 0; i < size; ++i) {
+            auto& view = views[begin + i];
+            view = {};
+            view.one_bit_code = records[i] + one_bit_offset_;
+            view.supplement_code = records[i] + supplement_offset_;
+            std::memcpy(&view.cluster_id, records[i] + cluster_id_offset_, sizeof(view.cluster_id));
+        }
+        begin += size;
+    }
+    return true;
+}
+
+bool
 HGraphRaBitQFusedDataCell::GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
     // Logical aliases own codes even when they have no adjacency row.
     view = {};

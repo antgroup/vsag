@@ -74,6 +74,8 @@ descriptions, put commands outside code blocks, quotes, and HTML comments.
 | `/assign [@user]`, `/unassign [@user]` | Add or remove an assignee; omit the username to act on yourself. | Contributors and above. |
 | `/handover [@user]` | Replace current assignees with one user, or yourself if omitted. | Contributors and above. |
 | `/review [#PR]` | Request an AI review of the current or specified PR. | Contributors and above. |
+| `/ignore <reason>`, `/unignore` | [Ignore or restore an inline finding](#ignoring-a-review-finding) by replying to the bot in its thread. | PR author (P1/P2) or allowlisted maintainer (P0/P1/P2). |
+| `/approve`, `/approve cancel` | [Grant or revoke early maintainer merge authorization](#maintainer-approval-and-automatic-squash-merge) for a `main`-target PR. | Allowlisted maintainers. |
 | `/retest`, `/test all` | Rerun failed CI or all CI for the PR's current commit, respectively. | Contributors and above. |
 | `/investigate-versions` | Request an affected-version investigation on a `kind/bug` Issue. | Contributors and above. |
 | `/ai-fix` | Request an AI fix for an eligible Issue. | Contributors and above. |
@@ -83,6 +85,68 @@ collaborator, member, or owner. First-time contributors can use `/kind` but
 should leave other label changes to triage. Apart from the two PR description
 commands, use comments. Tasks such as AI Review and CI reruns also depend on
 the associated feature being available.
+
+### Ignoring a review finding
+
+If a finding from `@vsag-bot` does not apply, **reply directly to that
+inline finding**, not in the main PR conversation. Start your reply with
+`/ignore` and give a specific reason (at least 10 visible characters):
+
+```text
+/ignore The API allows any result order. Sorting would change the performance contract.
+```
+
+- **P1 and P2:** the PR author or an allowlisted maintainer can ignore the finding.
+- **P0:** only an allowlisted maintainer can ignore the finding.
+
+The bot resolves the thread and updates a single **Ignored findings**
+comment. The `@vsag-bot Review` cell links to it as `Ignored: N (Ref)`
+while any decisions are active. Resolving a thread manually is not an
+ignore decision.
+
+When a complete review of the current commit has no remaining P0/P1
+blockers, the bot can submit **APPROVED** with a link to the summary.
+This satisfies the bot review requirement for PR CI without bypassing
+other checks. You do not need to post `/review` just to apply the decision.
+
+To withdraw, reply `/unignore` directly in the thread or reopen it.
+An allowlisted maintainer can withdraw any decision. The PR author can
+withdraw P1/P2 decisions or their own. A restored blocker causes the bot
+to request changes again. Unrelated pushes can preserve an ignore, but
+changed code or a different finding at that location requires fresh review.
+
+### Maintainer approval and automatic squash merge
+
+For PRs targeting `main`, early maintainer authorization is tracked separately
+from the automated reviews (`@vsag-bot` and `@vsag-lgtm`, configured in
+`.github/ci-approval.json`) that release PR CI (tracked in
+[Epic #3352](https://github.com/antgroup/vsag/issues/3352); behavior depends on
+bot rollout):
+
+- **Grant or revoke authorization:** an allowlisted maintainer can comment
+  `/approve` on a PR to authorize merging once both designated review bots,
+  required branch checks (`DCO`, `Mergify Merge Protections`—including
+  `kind/*`, `version/*`, and a linked issue for `kind/bug` / `kind/feature`—and
+  `PR CI Gate`), and the external `@vsag-bot` **Risk Check** stage (displayed
+  in the PR Progress table to verify readiness and change risk before landing)
+  all pass on the current commit. Valid authorization persists across
+  subsequent pushes until revoked with `/approve cancel`.
+- **Maintainer-authored PRs:** a non-draft PR targeting `main` opened by an
+  allowlisted maintainer is implicitly authorized and will be squash-merged
+  directly by `@vsag-bot` (separate from the opt-in Mergify merge queue) once
+  all automated reviews, required checks, and Risk Check pass.
+- **How to hold a PR:** if a PR should **not** be automatically merged, keep it
+  as a **Draft** or apply the `kind/hold` label (for example via
+  `/label kind/hold`). `kind/hold` is enforced by the external `@vsag-bot`
+  auto-merge workflow rather than `.github/mergify.yml`; removing `kind/hold`
+  or marking the PR ready for review resumes `@vsag-bot` merge evaluation.
+- **Active ignored findings pause auto-merge:** if a PR has any active `/ignore`
+  decision (`Ignored: N (Ref)` with `N > 0`), `@vsag-bot` will not auto-merge
+  it; a human maintainer must review the ignored-findings summary and merge
+  manually.
+
+The PR progress table at the top of the description is display-only; editing
+table text or emojis never grants authorization or bypasses checks.
 
 ### General guidelines
 

@@ -524,9 +524,10 @@ Linux cache keys include the lane, build configuration and UTC ISO week. ARM64 A
 source-OpenBLAS ASan and Nightly TSan append the commit SHA. New commits can restore
 the newest compatible snapshot. ARM64 ASan can also restore its legacy cache prefix.
 
-After publication, the scheduled upstream Nightly prunes managed main-branch Linux
-snapshots and macOS ASan commit snapshots to a combined **8 GiB**. It keeps at most
-one ARM64 ASan snapshot and two per other lane, removing older generations first
+Maintenance prunes managed main-branch Linux and macOS ASan snapshots on each
+upstream main push and again when its Branch CI finishes publishing caches. The
+combined budget is **8 GiB** for managed snapshots only. It keeps at most one
+snapshot each for ARM64 ASan and macOS ASan and two per other lane, removing older generations first
 under space pressure. Legacy macOS keys remain available for migration.
 
 ### Performance profile source and concurrency
@@ -808,7 +809,7 @@ The policy lives in a dedicated file, `.github/ci-approval.json`, read from cano
 
 - Set `"enabled": true` with `"pilot_prs": [<pr_number>, ...]` to validate on specific PRs first, then `"pilot_prs": null` for all `main`-targeted PRs.
 - To roll back globally, set `"enabled": false` on canonical `main`.
-- Rotating `required_reviewers` account IDs requires updating both `.github/ci-approval.json` and the matching reviewer-ID filter in `.github/workflows/pr-ci-review-intake.yml`, enforced by `tests/scripts/ci_pr_approval.test.cjs`.
+- Rotating `required_reviewers` to a new account ID requires updating both `.github/ci-approval.json` and the matching reviewer-ID filter in `.github/workflows/pr-ci-review-intake.yml` (enforced by `tests/scripts/ci_pr_approval.test.cjs`, which verifies that `pr-ci-review-intake.yml` covers every ID listed in `.github/ci-approval.json` so a known bot can be temporarily removed from or restored to `.github/ci-approval.json` without editing workflows).
 - Any API error, missing file, or schema validation failure on an enforced `main` PR **fails closed**: no builds or tests start, `PR CI Gate` is not published, and the job reports recovery via **Re-run all jobs**.
 
 ### Workflow separation, concurrency, and Gate identity
@@ -839,6 +840,23 @@ Before enabling `.github/ci-approval.json` for Team-routed `main` PRs, verify th
 1. Approves the updated workflow digests of `.github/workflows/pr-ci.yml` and `.github/workflows/pr-ci-team.yml`.
 2. Handles re-runs (`run_attempt >= 2`) of `pull_request` runs cleanly (resolving the PR number, `headSha` from `pull_request.head.sha`, and `testSha` from the workflow run's `head_sha` / `refs/pull/<N>/merge`).
 
+### PR CI Gate machine-readable test summary (`vsag-ci-test-counts:v1`)
+
+When an admitted PR CI run finishes (`PR CI Gate` or `Docs Gate`, excluding `PR CI Admission` waiting runs), `.github/workflows/pr-ci.yml` downloads per-suite JSON count artifacts (`pr-ci-counts-*-<run_id>-<run_attempt>`) produced by `scripts/ci/pr_test_counts.py` and `scripts/check_compatibility.sh` across `routing-tests`, `pr-ci-team.yml`, `pr-ci-community.yml`, `.github/actions/check-lite/action.yml`, and `.github/actions/tsan-build-and-test-test-tsan/action.yml`, validates `(schema_version, head_sha, run_id, run_attempt)` without checking out PR code, and publishes the aggregated `vsag-ci-test-counts:v1` payload via two surfaces:
+
+1. **Machine-readable workflow artifact (primary transport for external `vsag-bot`):** `pr-ci-gate-test-counts-<run_id>-<run_attempt>` containing `pr-ci-gate-test-counts.json`. Because `actions/upload-artifact` works on both same-repo and fork PRs under read-only token permissions (without requiring `checks: write`), external consumers read this JSON artifact directly via the GitHub Actions Artifacts API (`GET /repos/{owner}/{repo}/actions/runs/{run_id}/artifacts`).
+2. **Human-readable Actions Job Summary (`$GITHUB_STEP_SUMMARY`):** renders a Markdown breakdown table alongside the hidden `<!-- vsag-ci-test-counts:v1 {...} -->` marker in the workflow run UI (note: GitHub does not mirror `$GITHUB_STEP_SUMMARY` into the Check Run REST API `output.summary` field).
+
+Payload schema (`pr-ci-gate-test-counts.json`):
+
+```json
+{"schema_version":1,"head_sha":"...","run_id":"...","run_attempt":"...","gate":"PR CI Gate","conclusion":"success","route":"team","counts_available":true,"passed":1210,"skipped":10,"failed":0,"total":1220,"failed_jobs":[],"failed_cases":[],"unavailable_reasons":[],"suites":[],"run_url":"..."}
+```
+
+Honesty rules enforced for external `vsag-bot` consumption (#3352 / #3674):
+- `counts_available: true` is emitted **only** when every expected manifest (`community`, plus `team` when Team route is selected) and every expected test suite in those manifests (plus `routing-tests` for core runs) produced valid, identity-matched, complete counts where `passed + skipped + failed == total`.
+- Build failures, skipped required upstream workflows (`select-checks`, `route`, `Community`), pytest collection/interruption errors (`pytest_exit_code` not in `{0, 1}` or JUnit collection `<error>`), early aborts (Community Catch2 `-a` or fail-fast compatibility/example exits), missing/corrupted reports, stale SHAs, or docs-only runs with no test-case suites set `counts_available: false` and `passed = skipped = failed = total = null` (never fabricated or coerced to `0`), while still reporting `failed_jobs`, `failed_cases`, `unavailable_reasons`, and `run_url`.
+
 ### Validation for dual-bot admission
 
 ```bash
@@ -852,7 +870,8 @@ python3 -m unittest \
   tests/scripts/test_checks_policy.py \
   tests/scripts/test_team_workflow.py \
   tests/scripts/test_workflow_entries.py \
-  tests/scripts/test_dependency_workflows.py
+  tests/scripts/test_dependency_workflows.py \
+  tests/scripts/test_pr_test_counts.py
 node .github/scripts/check-docs.mjs
 ```
 

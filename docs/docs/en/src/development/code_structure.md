@@ -13,7 +13,7 @@ This page gives a quick tour of the VSAG repository layout.
 | `examples/python/` | Python examples |
 | `python/` | `pyvsag`: the pure-Python cffi layer and wheel packaging |
 | `typescript/` | Node.js / TypeScript bindings (npm package `vsag`) |
-| `tools/` | Utilities such as `eval_performance`, `analyze_index`, `check_compatibility` |
+| `tools/` | Utilities such as `eval_performance`, `analyze_index` (deprecated; use the HGraph-only pip CLI `pyvsag-analyze-index` for HGraph indexes, and the C++ tool for other index types until removal), `check_compatibility` |
 | `extern/` | Third-party dependencies (do not modify unless necessary) |
 | `docs/` | Documentation (this site) and blog posts |
 | `cmake/` | CMake modules |

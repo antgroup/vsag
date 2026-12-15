@@ -13,7 +13,7 @@ is computed via **MaxSim** (sum of maximum per-query-token similarities).
 
 1. **Graph-driven token partitioning.** Tokens are encoded in a temporary pool. Sampled real tokens initialize an HGraph (batch-built with PiPNN by default); remaining tokens route through the graph, and oversized partitions split dynamically. This is not iterative k-means.
 2. **Representative graph routing.** Each partition selects a real member token as its representative. A quantized HGraph routes each query token to candidate partitions, whose document lists form a coarse-ranked candidate set.
-3. **MaxSim reranking.** The top `rerank_k` candidate documents are read from memory or disk and decoded. MaxSim is evaluated over these stored representations. With lossy quantization this is not exact scoring against the original FP32 input.
+3. **MaxSim reranking.** By default, the top `rerank_k` candidate documents are read from memory or disk and decoded. MaxSim is evaluated over these stored representations. With lossy quantization this is not exact scoring against the original FP32 input.
 
 The nested HGraph uses `graph_type="pipnn"` for one-shot batch construction. This offers faster build times than the default NSW but requires dense floating-point inputs.
 
@@ -165,14 +165,23 @@ FP32 workflow, and validate storage accuracy on your data.
 
 ## Search parameters
 
-The following fields under the `simq` sub-object apply to both `KnnSearch` and `RangeSearch`:
+Set search parameters under `simq`:
 
 | Parameter | Type | Default | Constraints and effect |
 |-----------|------|---------|------------------------|
 | `coarse_k` | int | `-1` → build value | Positive values override the build value; omitted or `<= 0` falls back to it. More clusters per query token widen the candidate pool, usually at higher latency. |
 | `rerank_k` | int | `-1` → build value | Positive values override the build value; omitted or `<= 0` falls back to it. More candidates increase MaxSim IO/compute; this is independent of requested `topk`/range output size. |
+| `adaptive_rerank` | bool | `false` | When enabled, skip both build-time and query-time `rerank_k` limits and consider all documents found by coarse search. This can improve recall at higher CPU and memory cost. Requires split KNN with `rabitq_pruning: true`; other combinations are rejected. |
 | `rabitq_pruning` | bool | `true` | Only affects KNN in split mode. Uses probabilistic lower bounds to avoid supplement reads; may change returned top-k. `false` fully refines all retained candidates using stored 8-bit codes. Range search ignores this switch. |
 | `timeout_ms` | int | omitted (no deadline) | Soft elapsed-time budget in milliseconds. Presence enables timing; the parser has no positivity check, so `<= 0` is an immediately expired budget, not “disabled”. Can return partial or empty results. |
+
+SIMQ parses and validates search parameters before returning early for an empty index
+(KNN or range) or `k = 0` (KNN). Invalid parameters such as a non-boolean
+`adaptive_rerank` can therefore produce `INVALID_ARGUMENT` instead of an empty result.
+
+With split KNN pruning, a timeout during the lower-bound scan returns **no results**
+(`is_timeout = true`): bounds alone are not refined scores. With `adaptive_rerank: true`,
+the scan covers all coarse candidates, so the same `timeout_ms` budget may expire more often.
 
 The timeout starts before coarse search but does not interrupt representative-graph searches or
 in-flight IO/MaxSim work. It is checked after coarse search and between rerank work units
@@ -225,7 +234,7 @@ auto values = result->GetStatistics(
 | `simq_coarse_dist_cmp` | Distance comparisons performed by representative-graph searches |
 | `simq_coarse_probe_count` | Representative clusters probed across all query tokens |
 | `simq_coarse_candidate_count` | Unique document candidates produced by coarse search before applying `rerank_k` |
-| `simq_rerank_candidate_count` | Candidates retained after applying `rerank_k` |
+| `simq_rerank_candidate_count` | Candidates retained before pruning (no `rerank_k` cap in adaptive mode) |
 | `simq_filtered_candidate_count` | Rerank candidates rejected by the supplied filter |
 | `simq_result_count` | Results returned after reranking and range/top-k limits |
 | `simq_limited_size_applied` | Whether `RangeSearch` truncated matches to `limited_size` |
@@ -288,4 +297,4 @@ Set `rerank_quantization_type: "rabitq_split"`, `rabitq_bits_per_dim_base: 3`, a
 
 ### Serialization compatibility
 
-New readers support legacy, unversioned SIMQ indexes when constructed with matching dimension and document quantization. Legacy representative graphs remain FP32 to preserve existing search behavior. Load reconstructs document-model representative codes and refreshes token distances, requiring an O(tokens) migration pass with bounded vector scratch; subsequent incremental partitions are not promised to match older implementations. Resaving preserves the actual graph quantization and upgraded representative metadata. Regular writes use SIMQ format version 1 (or 2 for immutable indexes); split writes use version 3 and require matching rerank quantization on load; unknown versions and mismatched dimensions/quantizers are rejected. Reading new files with older binaries is not guaranteed.
+New readers support legacy, unversioned SIMQ indexes when constructed with matching dimension and document quantization. Legacy representative graphs remain FP32 to preserve existing search behavior. Load reconstructs document-model representative codes and refreshes token distances, requiring an O(tokens) migration pass with bounded vector scratch; subsequent incremental partitions are not promised to match older implementations. Resaving preserves the actual graph quantization and upgraded representative metadata. Mutable-layout regular writes use SIMQ format version 1; split writes before SetImmutable use version 3. After SetImmutable, both storage types use compact version 4, recording the storage layout explicitly, retaining serving statistics, and omitting build-only maintenance vectors. Versions 0–3 remain readable with matching parameters; split archives require matching rerank quantization on load; unknown versions and mismatched dimensions/quantizers are rejected. Reading new files with older binaries is not guaranteed.

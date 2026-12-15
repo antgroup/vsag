@@ -43,6 +43,7 @@
 #include "impl/distance_provider_for_graph.h"
 #include "impl/graph_build_helper.h"
 #include "impl/heap/standard_heap.h"
+#include "impl/logger/logger.h"
 #include "impl/odescent/odescent_graph_builder.h"
 #include "impl/pipnn/pipnn_graph_builder.h"
 #include "impl/pipnn/pipnn_incremental.h"
@@ -53,6 +54,7 @@
 #include "pyramid_fast_build.h"
 #include "quantization/transform_quantization/transform_quantizer_parameter.h"
 #include "query_context.h"
+#include "route_sq8_prepare.h"
 #include "simd/bf16_simd.h"
 #include "storage/empty_index_binary_set.h"
 #include "storage/serialization.h"
@@ -692,7 +694,22 @@ Pyramid::existing_route_build_codes() const {
 }
 
 bool
+Pyramid::defer_pipnn_codes() const {
+    // Plain split RaBitQ routes use a separate SQ8 store when raw vectors are absent.
+    // Neither the bottom graphs nor those routes need the final codes.
+    return graph_type_ == GRAPH_TYPE_VALUE_PIPNN &&
+           pipnn_param_.build_quantization_type == QUANTIZATION_TYPE_VALUE_SQ8_LOCAL &&
+           !pipnn_param_.incremental_add && fused_root_ == nullptr && raw_vector_ == nullptr &&
+           base_codes_->SupportSplitCodeStorage() &&
+           base_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_RABITQ &&
+           !has_precise_reorder();
+}
+
+bool
 Pyramid::needs_scalar_build_codes() const {
+    if (defer_pipnn_codes()) {
+        return false;
+    }
     if (fused_root_ == nullptr || graph_type_ != GRAPH_TYPE_VALUE_PIPNN ||
         pipnn_param_.UsesRaBitQ()) {
         return true;
@@ -730,6 +747,12 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         }
     }
     const auto data_num = static_cast<int64_t>(input_indices.size());
+    {
+        logger::info("[pyramid_build] phase=preprocess nodes={} deduped={} pipnn={}",
+                     input_count,
+                     data_num,
+                     (graph_type_ == GRAPH_TYPE_VALUE_PIPNN));
+    }
 
     const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
         if (data_num == input_count) {
@@ -756,7 +779,24 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
          data_num > static_cast<int64_t>(precise_codes_->max_capacity_)) and
         (raw_vector_ == nullptr or data_num > static_cast<int64_t>(raw_vector_->max_capacity_)) and
         (extra_infos_ == nullptr or data_num > static_cast<int64_t>(extra_infos_->max_capacity_));
-    resize(data_num);
+    const bool deferred_codes = defer_pipnn_codes();
+    auto* centroid_codec = dynamic_cast<RaBitQSplitDataCellInterface*>(base_codes_.get());
+    bool pending_centroid =
+        deferred_codes and centroid_codec != nullptr and centroid_codec->CanTrainFromCentroidSum();
+    const auto* scalar_rows = dynamic_cast<const RaBitQBuildRows*>(base_codes_.get());
+    // Only budget the observation buffers against scalar storage the original build
+    // actually allocated: direct fast-encode eight-bit split RaBitQ, no PCA.
+    const bool observe_centroid = pending_centroid and data_num >= 16 and scalar_rows != nullptr and
+                                  scalar_rows->SupportsRaBitQBuildRows(dim_) and
+                                  data_num == input_count and hierarchies_.size() == 1 and
+                                  not support_duplicate_ and not has_loaded_cache() and
+                                  source_ids == nullptr and not pipnn_param_.add_use_codes and
+                                  hierarchies_.begin()->second->root->children_.empty();
+    if (pending_centroid and not observe_centroid) {
+        train_for_build(base);
+        pending_centroid = false;
+    }
+    resize(data_num, deferred_codes);
     if (source_ids != nullptr) {
         label_table_->ResizeSourceIdTable(static_cast<InnerIdType>(data_num));
     }
@@ -768,28 +808,33 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         }
     }
 
-    if (optimized_build_codes_ != nullptr || fused_root_ != nullptr) {
-        AddBatch batch(allocator_);
-        batch.storage_preallocated = storage_preallocated;
-        batch.input_indices = input_indices;
-        encode_add_batch(base, batch);
-    } else {
-        insert_codes(base_codes_);
-        if (has_precise_reorder()) {
-            insert_codes(precise_codes_);
-        }
-        if (raw_vector_ != nullptr) {
-            insert_codes(raw_vector_);
-        }
-        const auto* extra_infos = base->GetExtraInfos();
-        if (extra_infos_ != nullptr && extra_infos != nullptr) {
-            CHECK_ARGUMENT(extra_infos_->max_capacity_ >= static_cast<uint64_t>(data_num),
-                           "extra infos capacity is smaller than the data count");
-            for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
-                extra_infos_->InsertExtraInfo(
-                    extra_infos + input_indices[inner_id] * extra_info_size_, inner_id);
+    const auto encode_codes = [&] {
+        if (optimized_build_codes_ != nullptr || fused_root_ != nullptr || deferred_codes) {
+            AddBatch batch(allocator_);
+            batch.storage_preallocated = storage_preallocated;
+            batch.input_indices = input_indices;
+            encode_add_batch(base, batch);
+        } else {
+            insert_codes(base_codes_);
+            if (has_precise_reorder()) {
+                insert_codes(precise_codes_);
+            }
+            if (raw_vector_ != nullptr) {
+                insert_codes(raw_vector_);
+            }
+            const auto* extra_infos = base->GetExtraInfos();
+            if (extra_infos_ != nullptr && extra_infos != nullptr) {
+                CHECK_ARGUMENT(extra_infos_->max_capacity_ >= static_cast<uint64_t>(data_num),
+                               "extra infos capacity is smaller than the data count");
+                for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
+                    extra_infos_->InsertExtraInfo(
+                        extra_infos + input_indices[inner_id] * extra_info_size_, inner_id);
+                }
             }
         }
+    };
+    if (!deferred_codes) {
+        encode_codes();
     }
     if (store_paths_) {
         for (const auto& [hierarchy_name, hierarchy] : hierarchies_) {
@@ -818,9 +863,25 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
             }
         }
     }
+    if (not deferred_codes) {
+        logger::info("[pyramid_build] phase=storage_encode nodes={}", data_num);
+    }
     auto codes = construction_codes();
     // Scalar RaBitQ codes already provide symmetric SIMD distances; do not create SQ8 copies.
     const auto* build_vectors = optimized_build_codes_ == nullptr ? data_vectors : nullptr;
+
+    // The parallel branch below requires a thread pool and more than one hierarchy; a
+    // single-hierarchy or PiPNN build runs serially even when a thread pool is configured.
+    const bool parallel_hierarchies = graph_type_ != GRAPH_TYPE_VALUE_PIPNN and
+                                      thread_pool_ != nullptr and hierarchies_.size() > 1;
+    {
+        logger::info(
+            "[pyramid_build] phase=graph_build builder={} nodes={} hierarchies={} parallel={}",
+            (graph_type_ == GRAPH_TYPE_VALUE_PIPNN ? "pipnn" : "odescent"),
+            data_num,
+            hierarchies_.size(),
+            parallel_hierarchies);
+    }
 
     if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
         // Borrow input rows in their original dtype; no full FP32 expansion.
@@ -865,7 +926,9 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         if (pipnn_param_.UsesRaBitQ()) {
             route_codes = base_codes_;
         }
+        uint64_t hierarchy_index = 0;
         for (const auto& [hname, hierarchy] : hierarchies_) {
+            auto pipnn_phase_start = std::chrono::steady_clock::now();
             auto pipnn_parameter = pipnn_param_;
             pipnn_parameter.alpha = hierarchy->alpha;
             PiPNNGraphBuilder pipnn_builder(pipnn_parameter,
@@ -889,6 +952,25 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                                          GraphStorageTypes::GRAPH_STORAGE_TYPE_VALUE_COMPRESSED;
             // Clang < 16 cannot capture structured bindings in lambdas, so alias `hname`.
             const auto& hierarchy_name = hname;
+            Vector<int> prepared_route_levels(allocator_);
+            std::unique_ptr<SQ8RoutePreparation> route_preparation;
+            if (observe_centroid && hierarchy->root->has_routing() &&
+                common_param_.metric_ == MetricType::METRIC_TYPE_L2SQR && !support_duplicate_ &&
+                existing_route_build_codes() == nullptr &&
+                SQ8RoutePreparation::FitsBuildBudget(data_num, dim_, 0)) {
+                prepared_route_levels = sample_route_levels(*hierarchy->root, data_num);
+                const auto selected = std::count_if(prepared_route_levels.begin(),
+                                                    prepared_route_levels.end(),
+                                                    [](int level) { return level >= 0; });
+                if (selected > 0 &&
+                    SQ8RoutePreparation::FitsBuildBudget(data_num, dim_, selected)) {
+                    route_preparation = std::make_unique<SQ8RoutePreparation>(
+                        data_num,
+                        dim_,
+                        std::span<const int>(prepared_route_levels),
+                        ODescent::MakeSQ8BuildFlatten(common_param_));
+                }
+            }
             GraphBuildFunc build_graph = [&](GraphInterfacePtr& graph,
                                              const Vector<InnerIdType>& ids,
                                              uint32_t level,
@@ -975,6 +1057,28 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                     }
                 };
                 pipnn_cache_memory_.fetch_sub(old_memory, std::memory_order_acq_rel);
+                std::function<void(uint64_t, const float*)> observe_row;
+                Vector<float> centroid_sum(allocator_);
+                if (observe_centroid and pending_centroid and level == 0 and
+                    ids.size() == static_cast<uint64_t>(data_num) and
+                    std::is_sorted(ids.begin(), ids.end())) {
+                    // Full root membership: IDs cover every original row in order.
+                    centroid_sum.resize(dim_, 0.0F);
+                    observe_row = [&](uint64_t local_id, const float* row) {
+                        CHECK_ARGUMENT(ids[local_id] == local_id,
+                                       "unexpected PiPNN centroid row order");
+                        for (uint64_t d = 0; d < static_cast<uint64_t>(dim_); ++d) {
+                            centroid_sum[d] += row[d];
+                        }
+                        if (route_preparation != nullptr) {
+                            route_preparation->ObserveRow(local_id, row);
+                        }
+                        if (local_id + 1 == ids.size()) {
+                            centroid_codec->TrainFromCentroidSum(centroid_sum.data(), ids.size());
+                            pending_centroid = false;
+                        }
+                    };
+                }
                 try {
                     if (half_input) {
                         pipnn_builder.Build(graph,
@@ -992,7 +1096,8 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                                             node_source_ptr,
                                             node_source_count,
                                             imported_snapshot.get(),
-                                            &graph_cache.pipnn);
+                                            &graph_cache.pipnn,
+                                            observe_row);
                     }
                 } catch (...) {
                     charge_snapshot();
@@ -1025,7 +1130,14 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
 
             auto& root = *hierarchy->root;
             if (root.has_routing()) {
-                auto route_levels = sample_route_levels(root, static_cast<uint64_t>(data_num));
+                auto route_levels = prepared_route_levels.empty()
+                                        ? sample_route_levels(root, static_cast<uint64_t>(data_num))
+                                        : std::move(prepared_route_levels);
+                if (route_preparation != nullptr && route_preparation->Ready()) {
+                    route_codes = route_preparation->Codes();
+                } else {
+                    route_preparation.reset();
+                }
                 if (support_duplicate_) {
                     auto sampled_levels = route_levels;
                     std::fill(route_levels.begin(), route_levels.end(), -1);
@@ -1070,13 +1182,31 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                         route_param->max_degree = route_graph->MaximumDegree();
                         route_param->alpha = hierarchy->alpha;
                         ODescent builder(route_param, route_codes, allocator_, thread_pool_.get());
-                        builder.BuildRouteGraph(route_ids, route_graph, build_thread_count_);
+                        if (route_preparation != nullptr) {
+                            Vector<InnerIdType> compact_ids(allocator_);
+                            compact_ids.reserve(route_ids.size());
+                            for (auto id : route_ids) {
+                                compact_ids.emplace_back(route_preparation->CompactId(id));
+                            }
+                            builder.BuildRouteGraph(
+                                compact_ids, route_graph, build_thread_count_, &route_ids);
+                        } else {
+                            builder.BuildRouteGraph(route_ids, route_graph, build_thread_count_);
+                        }
                     }
                     root.routing_->graphs.emplace_back(std::move(route_graph));
                 }
             }
+            const auto hierarchy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - pipnn_phase_start)
+                                          .count();
+            logger::info("[pyramid_build] phase=graph_build hierarchy={}/{} duration={}ms",
+                         ++hierarchy_index,
+                         hierarchies_.size(),
+                         hierarchy_ms);
         }
     } else if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
+        const auto parallel_start = std::chrono::steady_clock::now();
         auto build_flatten = ODescent::CreateBuildFlatten(codes, build_vectors, data_num);
         Vector<std::future<void>> futures(allocator_);
         futures.reserve(hierarchies_.size());
@@ -1103,6 +1233,14 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
             submit_exception = std::current_exception();
         }
         drain_futures(futures, submit_exception);
+        const auto parallel_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - parallel_start)
+                                     .count();
+        logger::info(
+            "[pyramid_build] phase=graph_build builder=odescent "
+            "parallel_hierarchies_completed={} duration={}ms",
+            hierarchies_.size(),
+            parallel_ms);
     } else {
         ODescent graph_builder(std::make_shared<ODescentParameter>(*odescent_param_),
                                codes,
@@ -1111,9 +1249,43 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                                true,
                                build_vectors,
                                data_num);
+        uint64_t hi = 0;
         for (const auto& [hname, h_ptr] : hierarchies_) {
+            auto od_phase_start = std::chrono::steady_clock::now();
             h_ptr->root->Build(graph_builder);
+            logger::info("[pyramid_build] phase=graph_build hierarchy={}/{} duration={}ms",
+                         hi + 1,
+                         hierarchies_.size(),
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - od_phase_start)
+                             .count());
+            ++hi;
         }
+    }
+    {
+        // The graph phase is over; with deferred split RaBitQ the code encoding below
+        // runs after the PiPNN pipelines are released, so it is reported separately.
+        logger::info("[pyramid_build] phase=graph_build_complete");
+    }
+    if (deferred_codes) {
+        // All PiPNN pipelines and the optional SQ8 routing store have been destroyed.
+        if (pending_centroid) {
+            // A flat or incomplete root never ran the first-scan observer.
+            train_for_build(base);
+        }
+        resize_code_storage(data_num);
+        // Keep concurrent source accesses within one bounded, monotonically advancing window.
+        const uint64_t rows_per_window = std::max<uint64_t>(
+            1, (128ULL * 1024 * 1024) / (static_cast<uint64_t>(dim_) * sizeof(float)));
+        for (uint64_t begin = 0; begin < input_indices.size(); begin += rows_per_window) {
+            const auto end = std::min<uint64_t>(begin + rows_per_window, input_indices.size());
+            AddBatch batch(allocator_);
+            batch.first_inner_id = static_cast<InnerIdType>(begin);
+            batch.storage_preallocated = storage_preallocated;
+            batch.input_indices.assign(input_indices.data() + begin, input_indices.data() + end);
+            encode_add_batch(base, batch);
+        }
+        logger::info("[pyramid_build] phase=storage_encode nodes={} deferred=true", data_num);
     }
     cur_element_count_ = data_num;
     return failed_ids;
@@ -1731,6 +1903,12 @@ Pyramid::Serialize(StreamWriter& writer) const {
         }
     }
     basic_info["max_capacity"].SetInt(max_capacity_);
+    // Persist the user-facing common fields so the index can be rebuilt from the footer alone
+    // (older files do not contain them and still require the original build parameters).
+    basic_info["dim"].SetInt(dim_);
+    basic_info["metric"].SetInt(static_cast<int64_t>(metric_));
+    basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
+    basic_info["extra_info_size"].SetInt(static_cast<int64_t>(extra_info_size_));
     basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
     write_index_footer(writer, basic_info);
 }
@@ -2789,7 +2967,7 @@ Pyramid::pipnn_graphs_in_path_order() const {
 }
 
 void
-Pyramid::resize(int64_t new_max_capacity) {
+Pyramid::resize(int64_t new_max_capacity, bool defer_codes) {
     std::unique_lock<std::shared_mutex> lock(resize_mutex_);
     if (new_max_capacity <= max_capacity_) {
         return;
@@ -2797,6 +2975,18 @@ Pyramid::resize(int64_t new_max_capacity) {
     pipnn_row_view_ = {};
     pool_ = std::make_unique<VisitedListPool>(1, allocator_, new_max_capacity, allocator_);
     label_table_->Reserve(new_max_capacity);
+    if (!defer_codes) {
+        resize_code_storage(new_max_capacity);
+    }
+    points_mutex_->Resize(new_max_capacity);
+    for (const auto& [name, hierarchy] : hierarchies_) {
+        hierarchy->root->resize_graph(static_cast<InnerIdType>(new_max_capacity));
+    }
+    max_capacity_ = new_max_capacity;
+}
+
+void
+Pyramid::resize_code_storage(int64_t new_max_capacity) {
     base_codes_->Resize(new_max_capacity);
     if (has_precise_reorder()) {
         precise_codes_->Resize(new_max_capacity);
@@ -2807,11 +2997,6 @@ Pyramid::resize(int64_t new_max_capacity) {
     if (extra_infos_ != nullptr) {
         extra_infos_->Resize(new_max_capacity);
     }
-    points_mutex_->Resize(new_max_capacity);
-    for (const auto& [name, hierarchy] : hierarchies_) {
-        hierarchy->root->resize_graph(static_cast<InnerIdType>(new_max_capacity));
-    }
-    max_capacity_ = new_max_capacity;
 }
 
 void
@@ -3177,6 +3362,8 @@ Pyramid::Build(const DatasetPtr& base) {
                    "adaptive_pruning does not yet support building from imported cache; disable "
                    "adaptive_pruning or build without importing a cache");
     const auto data_num = base->GetNumElements();
+    const auto build_begin = std::chrono::steady_clock::now();
+    logger::info("[pyramid_build] build starting nodes={}", data_num);
     if (graph_type_ == GRAPH_TYPE_VALUE_NSW && has_loaded_cache() &&
         base->GetSourceID() != nullptr) {
         UnorderedSet<std::string> source_ids(allocator_);
@@ -3198,7 +3385,16 @@ Pyramid::Build(const DatasetPtr& base) {
             const uint64_t matched =
                 cache_->CountMatchedSourceIds(source_id_data, static_cast<uint64_t>(data_num));
             if (matched * 100 >= static_cast<uint64_t>(data_num) * minimum_cache_hit_percent) {
-                return build_with_cache(base);
+                auto cache_result = build_with_cache(base);
+                const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - build_begin)
+                                          .count();
+                // The cache path rejects repeated labels during eligibility, so it has no
+                // failed-id list to report; the cold path below logs one when it does.
+                logger::info("[pyramid_build] build completed nodes={} duration={}ms (cached)",
+                             data_num,
+                             total_ms);
+                return cache_result;
             }
             logger::info(
                 "[pyramid_build_cache] source-id overlap below {}%; falling back to cold "
@@ -3232,12 +3428,23 @@ Pyramid::Build(const DatasetPtr& base) {
         }
         result = failed;
     } else {
-        train_for_build(base);
+        auto* centroid_codec = dynamic_cast<RaBitQSplitDataCellInterface*>(base_codes_.get());
+        if (not defer_pipnn_codes() or centroid_codec == nullptr or
+            not centroid_codec->CanTrainFromCentroidSum()) {
+            train_for_build(base);
+        }
         result = this->build_by_batch_graph(base);
     }
     // All build workers must be drained before releasing their temporary scalar codes;
     // the session destructor aborts the build if this commit is not reached.
     optimized_build.Commit();
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - build_begin)
+                              .count();
+    logger::info("[pyramid_build] build completed nodes={} failed={} duration={}ms",
+                 data_num,
+                 result.size(),
+                 total_ms);
     return result;
 }
 
@@ -5234,6 +5441,7 @@ Pyramid::AnalyzeIndexBySearch(const SearchRequest& request) {
     CHECK_ARGUMENT(request.query_ != nullptr, "analysis query cannot be null");
     if (base_codes_->TotalCount() == 0) {
         JsonType stats;
+        PyramidAnalyzer::ReportUnsupportedOptions(stats, request.params_str_);
         stats["_analysis"]["skipped"]["search"].SetString("index is empty");
         AddAnalysisMetadata(stats,
                             GetName(),

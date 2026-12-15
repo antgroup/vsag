@@ -130,6 +130,16 @@ public:
         return pca_dim_ != original_dim_;
     }
 
+    // Finish direct FP32 training from an exactly ordered, unnormalized centroid sum.
+    bool
+    CanTrainFromCentroidSum() const {
+        return not this->is_trained_ and not UsesPcaForTraining() and
+               rom_->IsTrainingDataIndependent();
+    }
+
+    bool
+    TrainFromCentroidSum(const float* sum, uint64_t count);
+
     // Internal typed-input training. PCA retains the original dense conversion fallback.
     bool
     TrainHalf(const void* data, uint64_t count, DataTypes data_type);
@@ -284,6 +294,10 @@ public:
                            uint8_t* filter,
                            uint8_t* supplement,
                            RaBitQEncodeWorkspace& workspace) const;
+
+    // Projection coefficients and a strict residual bound reuse unused affine metadata.
+    void
+    PrepareFusedRefinementBounds(uint8_t* one_bit_code, uint8_t* supplement_code) const;
 
     // Reconstructs the stored vector. `apply_inverse_rotation == false` stops after the
     // rotated-domain reconstruction; the result is then the inverse-rotation preimage, which
@@ -894,6 +908,30 @@ private:
                         uint64_t* code_sum,
                         RaBitQEncodeWorkspace& workspace) const;
 
+    // Every forward rotation of this quantizer goes through rom_->TransformBatch, whose rows
+    // depend only on their own vector. A vector therefore rotates to the same bits for its code,
+    // its fused metadata, an EncodeBatch block, or as a query or centroid.
+    void
+    rotate_one(const float* input, float* output) const;
+
+    uint8_t*
+    metadata_destination(uint8_t* codes,
+                         uint8_t* build_scalar_code,
+                         uint64_t full_code_offset) const;
+
+    // The part of encode_one_internal after the rotation: transformed_data is the rotated
+    // (PCA-reduced) input, and the outputs must already be cleared.
+    bool
+    encode_rotated(const float* data,
+                   const float* transformed_data,
+                   uint8_t* codes,
+                   uint8_t* build_scalar_code,
+                   uint64_t* code_sum,
+                   RaBitQEncodeWorkspace& workspace) const;
+
+    // Vectors rotated per TransformBatch call in EncodeBatchImpl, bounding its scratch buffer.
+    static constexpr uint64_t ENCODE_BATCH_ROTATE_ROWS = 256;
+
     void
     copy_split_metadata(const uint8_t* scalar_code,
                         uint8_t* one_bit_code,
@@ -915,7 +953,8 @@ private:
                                 const uint8_t* quantized,
                                 float mrq_norm_sqr,
                                 uint8_t* one_bit_code,
-                                uint8_t* supplement_code) const;
+                                uint8_t* supplement_code,
+                                bool codes_packed = true) const;
 
     uint64_t
     unpack_scalar_planes(const std::array<const uint8_t*, 8>& planes,

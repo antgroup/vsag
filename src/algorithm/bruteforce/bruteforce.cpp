@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -40,6 +41,7 @@
 #include "datacell/token_code_interface.h"
 #include "fmt/chrono.h"
 #include "impl/heap/standard_heap.h"
+#include "impl/logger/logger.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "index_common_param.h"
 #include "index_feature_list.h"
@@ -104,8 +106,19 @@ BruteForce::EstimateMemory(uint64_t num_elements) const {
 
 std::vector<int64_t>
 BruteForce::Build(const vsag::DatasetPtr& data) {
+    const auto nodes = data->GetNumElements();
+    const auto build_begin = std::chrono::steady_clock::now();
+    logger::info("[bruteforce_build] build starting nodes={}", nodes);
     this->Train(data);
-    return this->Add(data);
+    auto result = this->Add(data);
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - build_begin)
+                              .count();
+    logger::info("[bruteforce_build] build completed nodes={} failed={} duration={}ms",
+                 nodes,
+                 result.size(),
+                 total_ms);
+    return result;
 }
 
 void
@@ -873,6 +886,10 @@ BruteForce::Serialize(StreamWriter& writer) const {
     // serialize footer (introduced since v0.15)
     JsonType basic_info;
     basic_info["dim"].SetInt(dim_);
+    // Persist the user-facing common fields so the index can be rebuilt from the footer alone
+    // (older files do not contain them and still require the original build parameters).
+    basic_info["metric"].SetInt(static_cast<int64_t>(metric_));
+    basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
     basic_info["total_count"].SetUint64(total_count_.load());
     basic_info["is_multi_vector"].SetBool(is_multi_vector_);
     basic_info["extra_info_size"].SetUint64(this->extra_info_size_);

@@ -26,6 +26,8 @@ set (STORAGE_SRC
 
 add_library (storage OBJECT ${STORAGE_SRC})
 target_link_libraries (storage PRIVATE coverage_config vsag_src_common)
+# serialization.cpp includes the generated version.h, so the header must exist before it compiles.
+add_dependencies (storage version)
 
 if (ENABLE_TESTS)
     file (GLOB_RECURSE STORAGE_TESTS "*_test.cpp")

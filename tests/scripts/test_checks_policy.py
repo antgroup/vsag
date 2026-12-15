@@ -502,6 +502,134 @@ class GitRanges(unittest.TestCase):
         event.update(action='edited', changes={'base': {'ref': {'from': 'feature'}}})
         self.assertEqual(policy.changed_paths('pull_request',event),['docs/a.md'])
 
+    def test_pr_stale_event_base_uses_synthetic_merge_parent(self):
+        stale_base = self.git('rev-parse', 'HEAD')
+        updated_main = self.commit('include/vsag/vsag_c_api.h')
+        self.git('checkout', '-qb', 'pr', updated_main)
+        head = self.commit('docs/guide.md')
+        self.git('checkout', '--detach', updated_main)
+        self.git('merge', '--no-ff', '-qm', 'Merge PR into main', head)
+        event = {
+            'action': 'synchronize',
+            'pull_request': {
+                'base': {'ref': 'main', 'sha': stale_base},
+                'head': {'sha': head},
+            },
+        }
+        paths = policy.changed_paths('pull_request', event)
+        self.assertEqual(paths, ['docs/guide.md'])
+        selected = {k for k, v in policy.select('pull_request', event, paths).items() if v}
+        self.assertEqual(selected, {'docs', 'issue'})
+
+    def test_pr_older_synthetic_merge_parent_keeps_event_base(self):
+        older_merge_parent = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '-qb', 'pr', older_merge_parent)
+        self.commit('docs/guide.md')
+        self.git('checkout', '--detach', older_merge_parent)
+        main_tip = self.commit('include/vsag/vsag_c_api.h')
+        self.git('checkout', 'pr')
+        self.git('merge', '--no-ff', '-qm', 'Merge main into pr', main_tip)
+        head = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '--detach', older_merge_parent)
+        self.git('merge', '--no-ff', '-qm', 'Merge PR into stale base', head)
+        event = {
+            'action': 'synchronize',
+            'pull_request': {
+                'base': {'ref': 'main', 'sha': main_tip},
+                'head': {'sha': head},
+            },
+        }
+        paths = policy.changed_paths('pull_request', event)
+        self.assertEqual(paths, ['docs/guide.md'])
+        selected = {k for k, v in policy.select('pull_request', event, paths).items() if v}
+        self.assertEqual(selected, {'docs', 'issue'})
+
+    def test_pr_stale_event_base_advances_to_origin_base_ref(self):
+        stale_base = self.git('rev-parse', 'HEAD')
+        rebased_base = self.commit('include/vsag/vsag_c_api.h')
+        latest_main = self.commit('src/simd/main_only.cpp')
+        self.git('update-ref', 'refs/remotes/origin/main', latest_main)
+        self.git('checkout', '-qb', 'pr', rebased_base)
+        head = self.commit('docs/guide.md')
+        # Even if HEAD is not a synthetic merge (or is a merge with stale parent),
+        # origin/main resolves the true fork point without leaking upstream edits.
+        event = {
+            'action': 'synchronize',
+            'pull_request': {
+                'base': {'ref': 'main', 'sha': stale_base},
+                'head': {'sha': head},
+            },
+        }
+        self.assertEqual(policy.changed_paths('pull_request', event), ['docs/guide.md'])
+
+    def test_pr_already_merged_into_origin_base_does_not_drop_diff(self):
+        base = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '-qb', 'pr', base)
+        head = self.commit('src/simd/pr_change.cpp')
+        self.git('checkout', '--detach', base)
+        self.git('merge', '--no-ff', '-qm', 'Merge PR into main', head)
+        merged = self.git('rev-parse', 'HEAD')
+        self.git('update-ref', 'refs/remotes/origin/main', merged)
+        event = {
+            'action': 'synchronize',
+            'pull_request': {
+                'base': {'ref': 'main', 'sha': base},
+                'head': {'sha': head},
+            },
+        }
+        self.assertEqual(policy.changed_paths('pull_request', event), ['src/simd/pr_change.cpp'])
+
+    def test_pr_head_merge_commit_is_not_mistaken_for_synthetic_merge(self):
+        base = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '-qb', 'pr', base)
+        self.commit('src/simd/pr_change.cpp')
+        self.git('checkout', '--detach', base)
+        advanced_main = self.commit('include/vsag/upstream.h')
+        self.git('checkout', 'pr')
+        self.git('merge', '--no-ff', '-qm', 'Merge main into pr', advanced_main)
+        head = self.git('rev-parse', 'HEAD')
+        event = {
+            'action': 'synchronize',
+            'pull_request': {
+                'base': {'ref': 'main', 'sha': advanced_main},
+                'head': {'sha': head},
+            },
+        }
+        self.assertEqual(policy.changed_paths('pull_request', event), ['src/simd/pr_change.cpp'])
+
+    def test_pr_retarget_with_stale_event_base_uses_new_merge_parent(self):
+        root = self.git('rev-parse', 'HEAD')
+        old_base = self.commit('src/simd/old_base_only.cpp')
+        self.git('checkout', '--detach', root)
+        new_base = self.commit('include/vsag/new_base.h')
+        self.git('checkout', '-qb', 'pr', new_base)
+        head = self.commit('docs/retargeted.md')
+        self.git('checkout', '--detach', new_base)
+        self.git('merge', '--no-ff', '-qm', 'Merge PR into new base', head)
+        event = {
+            'action': 'synchronize',
+            'pull_request': {
+                'base': {'ref': 'main', 'sha': old_base},
+                'head': {'sha': head},
+            },
+        }
+        self.assertEqual(policy.changed_paths('pull_request', event), ['docs/retargeted.md'])
+
+    def test_pr_invalid_base_ref_is_safely_ignored(self):
+        base = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '-qb', 'pr', base)
+        head = self.commit('docs/a.md')
+        for bad_ref in ('../HEAD', '--help', 'main..other', '/main', ''):
+            with self.subTest(bad_ref=bad_ref):
+                event = {
+                    'action': 'synchronize',
+                    'pull_request': {
+                        'base': {'ref': bad_ref, 'sha': base},
+                        'head': {'sha': head},
+                    },
+                }
+                self.assertEqual(policy.changed_paths('pull_request', event), ['docs/a.md'])
+
     def test_new_branch_uses_all_pushed_commits(self):
         first=self.commit('src/a.cpp');head=self.commit('docs/a.md')
         event={'before':'0'*40,'after':head,'commits':[{'id':first},{'id':head}]}

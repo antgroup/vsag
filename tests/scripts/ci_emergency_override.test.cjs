@@ -23,6 +23,7 @@ const HEAD_B = 'b'.repeat(40);
 async function runOverride(options = {}) {
   const outputs = {};
   const failures = [];
+  const warnings = [];
   const comments = [];
   const checkRuns = [];
   const summaries = [];
@@ -104,6 +105,7 @@ async function runOverride(options = {}) {
       },
       issues: {
         createComment: async (args) => {
+          if (options.fail === 'comment') throw Object.assign(new Error('comment forbidden'), {status: 403});
           comments.push(args.body);
           return {data: {id: 900}};
         },
@@ -113,7 +115,7 @@ async function runOverride(options = {}) {
 
   const core = {
     info() {},
-    warning() {},
+    warning: (m) => { warnings.push(m); },
     setOutput: (k, v) => { outputs[k] = v; },
     setFailed: (m) => { failures.push(m); },
     summary: {
@@ -130,13 +132,15 @@ async function runOverride(options = {}) {
   };
 
   await runOverrideFn(github, context, core, {env});
-  return {outputs, failures, comments, checkRuns, summaries};
+  return {outputs, failures, warnings, comments, checkRuns, summaries};
 }
 
 test('emergency workflow never checks out PR code and runs only on issue_comment created', () => {
   assert.ok(!workflow.includes('actions/checkout'));
   assert.ok(!workflow.includes('pull_request_target'));
   assert.match(workflow, /issue_comment:\n\s+types: \[created\]/);
+  assert.match(workflow, /permissions:\n(?:  [a-z-]+: (?:read|write)\n)*  pull-requests: write\n/);
+  assert.match(workflow, /permissions:\n(?:  [a-z-]+: (?:read|write)\n)*  checks: write\n/);
 });
 
 test('mentioning /ci emergency-run mid-sentence is ignored silently', async () => {
@@ -280,4 +284,17 @@ test('emergency confirmation matches rerun link to prNumber and omits ambiguous 
   });
   assert.ok(!ambiguousFork.comments[0].includes('actions/runs/2005'));
   assert.ok(!ambiguousFork.comments[0].includes('Override-capable PR CI Run'));
+});
+
+test('confirmation comment failure warns without invalidating an already-recorded override Check Run', async () => {
+  const res = await runOverride({fail: 'comment'});
+  assert.equal(res.failures.length, 0);
+  assert.equal(res.checkRuns.length, 1);
+  assert.equal(res.comments.length, 0);
+  assert.equal(res.warnings.length, 1);
+  assert.match(res.warnings[0], /confirmation comment \(HTTP 403\)/);
+  assert.equal(res.summaries.length, 1);
+  assert.equal(res.outputs.head_sha, HEAD_A);
+  assert.equal(res.outputs.actor, 'wxyucs');
+  assert.equal(res.outputs.external_id, `override/pr/999/42/${HEAD_A}/777`);
 });

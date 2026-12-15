@@ -72,11 +72,67 @@ fi
 
 all_success=true
 checked_count=0
+passed_count=0
+skipped_count=0
+failed_count=0
+aborted_early=false
+failed_version=""
+total_discovered=${#old_version_indexes[@]}
+
+write_compat_counts() {
+    local status_str="$1"
+    local note_str="$2"
+    if [[ -z "${VSAG_COMPAT_COUNTS_JSON:-}" ]]; then
+        return 0
+    fi
+    python3 - "${VSAG_COMPAT_COUNTS_JSON}" \
+        "${VSAG_CI_HEAD_SHA:-}" "${GITHUB_RUN_ID:-1}" "${GITHUB_RUN_ATTEMPT:-1}" \
+        "${VSAG_COMPAT_SUITE:-compatibility}" "${VSAG_COMPAT_JOB:-Index Compatibility}" \
+        "${VSAG_COMPAT_ROUTE:-community}" "$status_str" \
+        "$passed_count" "$skipped_count" "$failed_count" "$total_discovered" \
+        "$aborted_early" "$failed_version" "$note_str" <<'PY_COUNTS'
+import json
+import pathlib
+import sys
+
+(
+    out_path, head_sha, run_id, run_attempt, suite, job, route, status_str,
+    passed_s, skipped_s, failed_s, total_s, aborted_s, failed_ver, note,
+) = sys.argv[1:16]
+passed = int(passed_s)
+skipped = int(skipped_s)
+failed = int(failed_s)
+total = int(total_s)
+available = (aborted_s != "true") and (passed + skipped + failed == total) and total > 0
+payload = {
+    "schema_version": 1,
+    "kind": "suite",
+    "head_sha": head_sha,
+    "run_id": str(run_id),
+    "run_attempt": str(run_attempt),
+    "suite": suite,
+    "job": job,
+    "route": route,
+    "status": status_str,
+    "counts_available": available,
+    "passed": passed if available else None,
+    "skipped": skipped if available else None,
+    "failed": failed if available else None,
+    "total": total if available else None,
+    "failed_cases": [failed_ver] if failed_ver else [],
+    "note": note,
+}
+target = pathlib.Path(out_path)
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY_COUNTS
+}
 
 for version in "${old_version_indexes[@]}"; do
     case "$(printf '%s' "$version" | tr '[:upper:]' '[:lower:]')" in
         *_hnsw|*_fresh_hnsw|*_diskann)
             echo "Skipping intentionally removed index: $version"
+            ((skipped_count += 1))
             continue
             ;;
     esac
@@ -85,17 +141,30 @@ for version in "${old_version_indexes[@]}"; do
     echo "Checking compatibility for: $version"
     if ! "${compatibility_tool}" "$version" "$compatibility_index_dir"; then
         echo "Error: Compatibility check failed for $version"
+        ((failed_count += 1))
+        failed_version="$version"
         all_success=false
+        if (( passed_count + skipped_count + failed_count < total_discovered )); then
+            aborted_early=true
+        fi
         break
     fi
+    ((passed_count += 1))
 done
 
 if [[ $checked_count -eq 0 ]]; then
     echo "Error: No maintained-index compatibility artifacts were found" >&2
+    write_compat_counts "failed" "No maintained-index compatibility artifacts were found."
     exit 1
 elif [ "$all_success" = true ]; then
     echo "All compatibility checks passed"
+    write_compat_counts "passed" ""
     exit 0
 else
+    if [ "$aborted_early" = true ]; then
+        write_compat_counts "failed" "Stopped early on first compatibility failure; remaining indexes were not executed."
+    else
+        write_compat_counts "failed" ""
+    fi
     exit 1
 fi

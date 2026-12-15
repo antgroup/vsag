@@ -119,6 +119,12 @@ public:
     [[nodiscard]] RaBitQFusedCodeView
     GetFullCodeView(InnerIdType id) const;
 
+    [[nodiscard]] bool
+    GetFusedCodeViews(const InnerIdType* ids,
+                      uint64_t count,
+                      RaBitQFusedCodeView* views,
+                      bool prefetch) const override;
+
     void
     SetFusedCodes(InnerIdType id,
                   uint32_t cluster_id,

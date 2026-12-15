@@ -97,26 +97,72 @@ jobs:
           test "$(g++ -dumpversion | cut -d. -f1)" = 13
           test "$(clang-format-20 --version | sed -n 's/.*version \([0-9]*\).*/\1/p' | head -1)" = 20
       - name: Format and helper checks
+        id: helper-checks
+        shell: bash
         run: |
+          set -o pipefail
           ./scripts/format/check_format.sh
-          python3 -m unittest discover -s scripts/linters -p 'test_*.py'
-          python3 -m unittest tests/scripts/configure_git_safe_directory_test.py
-          python3 -m unittest tests/scripts/test_build_benchmark_workflow.py
-          python3 -m unittest tests/scripts/test_collect_build_metrics.py
-          python3 -m unittest tests/scripts/test_dependency_workflows.py
-          python3 -m unittest tests/scripts/test_asan_artifact_workflow.py
-          python3 -m unittest tests/scripts/test_toolchain_compatibility.py
-          python3 -m unittest tests/scripts/test_python_license.py
-          python3 -m unittest tests/scripts/test_daily_workflow.py
-          python3 -m unittest tests/scripts/test_team_test_shards.py
-          python3 -m unittest tests/scripts/test_team_test_timings.py
-          python3 -m unittest tests/scripts/test_team_mixed.py
-          python3 -m unittest tests/scripts/test_team_workflow.py
-          python3 -m unittest tests/scripts/test_team_timing.py
-          python3 -m unittest tests/scripts/test_team_cache.py
-          python3 -m unittest tests/scripts/test_team_source.py
-          python3 -m unittest tests/scripts/test_compatibility_inputs.py
-          python3 -m unittest tests/scripts/test_compatibility_cache.py
+          ut_dir="$RUNNER_TEMP/team-checks-ut"
+          rm -rf "$ut_dir" && mkdir -p "$ut_dir"
+          ut_idx=0
+          run_ut() {
+            ut_idx=$((ut_idx + 1))
+            local log
+            log="$ut_dir/$(printf '%03d' "$ut_idx").log"
+            set +e
+            "$@" 2>"$log"
+            local rc=$?
+            set -e
+            cat "$log" >&2
+            printf '__VSAG_UNITTEST_EXIT__=%d\n' "$rc" >> "$log"
+            return "$rc"
+          }
+          run_ut python3 -m unittest discover -s scripts/linters -p 'test_*.py'
+          run_ut python3 -m unittest tests/scripts/configure_git_safe_directory_test.py
+          run_ut python3 -m unittest tests/scripts/test_build_benchmark_workflow.py
+          run_ut python3 -m unittest tests/scripts/test_collect_build_metrics.py
+          run_ut python3 -m unittest tests/scripts/test_dependency_workflows.py
+          run_ut python3 -m unittest tests/scripts/test_asan_artifact_workflow.py
+          run_ut python3 -m unittest tests/scripts/test_toolchain_compatibility.py
+          run_ut python3 -m unittest tests/scripts/test_python_license.py
+          run_ut python3 -m unittest tests/scripts/test_daily_workflow.py
+          run_ut python3 -m unittest tests/scripts/test_team_test_shards.py
+          run_ut python3 -m unittest tests/scripts/test_team_test_timings.py
+          run_ut python3 -m unittest tests/scripts/test_team_mixed.py
+          run_ut python3 -m unittest tests/scripts/test_team_workflow.py
+          run_ut python3 -m unittest tests/scripts/test_team_timing.py
+          run_ut python3 -m unittest tests/scripts/test_team_cache.py
+          run_ut python3 -m unittest tests/scripts/test_team_source.py
+          run_ut python3 -m unittest tests/scripts/test_compatibility_inputs.py
+          run_ut python3 -m unittest tests/scripts/test_compatibility_cache.py
+      - name: Record Team helper test counts
+        if: always()
+        shell: bash
+        env:
+          HELPER_OUTCOME: ${{ steps.helper-checks.outcome }}
+        run: |
+          status="passed"
+          if [ "$HELPER_OUTCOME" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py parse-logs \
+            --head-sha "$TEAM_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --suite team-checks \
+            --job "Team / Team Format and Helper Checks" \
+            --route team \
+            --status "$status" \
+            --unittest-dir "$RUNNER_TEMP/team-checks-ut" \
+            --expected-unittest-runs 18 \
+            --output "$RUNNER_TEMP/pr-ci-counts-team-checks.json"
+      - name: Upload Team helper test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-team-checks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-ci-counts-team-checks.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
 
   slot:
     name: Acquire Team CI slot
@@ -927,6 +973,11 @@ jobs:
           python3 scripts/ci/verify_compatibility_cache.py \
             --directory /__ci/compatibility --manifest /__ci/compatibility/manifest.json
           COMPATIBILITY_INDEX_DIR=/__ci/compatibility BUILD_DIR="$TEAM_ARTIFACTS/build" \
+            VSAG_COMPAT_COUNTS_JSON=ci-logs/pr-ci-counts-team-compatibility.json \
+            VSAG_CI_HEAD_SHA="$TEAM_HEAD_SHA" \
+            VSAG_COMPAT_SUITE=team-compatibility \
+            VSAG_COMPAT_JOB="Team / Team Index Compatibility" \
+            VSAG_COMPAT_ROUTE=team \
             bash ./scripts/check_compatibility.sh 2>&1 | tee ci-logs/compatibility.log
       - name: Record compatibility outcome
         if: always()
@@ -954,6 +1005,15 @@ jobs:
           path: ci-logs/compatibility-result.json
           if-no-files-found: error
           retention-days: 3
+      - name: Upload Team compatibility test counts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-team-compatibility-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-logs/pr-ci-counts-team-compatibility.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - name: Upload compatibility diagnostics
         if: always()
         uses: actions/upload-artifact@v6
@@ -1008,6 +1068,74 @@ jobs:
         with:
           name: team-compatibility-result-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-summary/compatibility
+      - name: Record Team test shard counts
+        if: always() && needs.changes.outputs.cpp == 'true' && needs.build.result == 'success'
+        run: |
+          status="passed"
+          if [ "$TEST_RESULT" != success ]; then status="failed"; fi
+          python3 scripts/ci/pr_test_counts.py from-team-shards \
+            --head-sha "$TEAM_HEAD_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --repository-id "$TEAM_REPOSITORY_ID" \
+            --test-sha "$TEAM_TEST_SHA" \
+            --image "$TEAM_IMAGE" \
+            --plan ci-summary/plan/plan.json \
+            --results-dir ci-summary/results \
+            --status "$status" \
+            --output ci-summary/pr-ci-counts-team-shards.json
+      - name: Upload Team test shard counts
+        if: always() && hashFiles('ci-summary/pr-ci-counts-team-shards.json') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-team-shards-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-summary/pr-ci-counts-team-shards.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
+      - name: Record Team counts manifest
+        if: always()
+        run: |
+          mkdir -p ci-summary
+          python3 - <<'PY'
+          import json, os, pathlib
+          cpp = os.environ.get('CPP_CHANGED') == 'true'
+          expected_suites = ['team-checks', 'team-shards', 'team-compatibility'] if cpp else []
+          failed_jobs = []
+          for label, env_key in (
+              ('Team / Detect Team Linux Changes', 'CHANGE_RESULT'),
+              ('Team / Team Format and Helper Checks', 'CHECK_RESULT'),
+              ('Team / Team ASan Build', 'BUILD_RESULT'),
+              ('Team / Team Test shards', 'TEST_RESULT'),
+              ('Team / Team Index Compatibility', 'COMPATIBILITY_RESULT'),
+          ):
+              res = os.environ.get(env_key, '')
+              if res in ('failure', 'cancelled') or (label == 'Team / Detect Team Linux Changes' and res != 'success'):
+                  failed_jobs.append(label)
+          payload = {
+              'schema_version': 1,
+              'kind': 'manifest',
+              'head_sha': os.environ['TEAM_HEAD_SHA'],
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'scope': 'team',
+              'manifest_complete': os.environ.get('CHANGE_RESULT') == 'success',
+              'expected_suites': expected_suites,
+              'failed_jobs': failed_jobs,
+          }
+          pathlib.Path('ci-summary/pr-ci-counts-manifest-team.json').write_text(
+              json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8'
+          )
+          PY
+      - name: Upload Team counts manifest
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-ci-counts-manifest-team-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-summary/pr-ci-counts-manifest-team.json
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - name: Verify complete test results
         if: ${{ !cancelled() && needs.changes.outputs.cpp == 'true' && needs.build.result == 'success' }}
         run: |

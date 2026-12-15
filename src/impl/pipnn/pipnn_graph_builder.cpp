@@ -957,6 +957,11 @@ public:
         prepare_sketches(&state, state.projections.Size(), rows_);
     }
     void
+    ObserveRows(const std::function<void(uint64_t, const float*)>& observe_row) {
+        observe_row_ = observe_row;
+    }
+
+    void
     ConfigureCache(const std::string* source_ids,
                    uint64_t source_id_count,
                    const PiPNNBuildCache* imported,
@@ -1408,6 +1413,7 @@ private:
     PagedReservoirArena paged_reservoirs_;
     Vector<ReservoirState> reservoir_states_;
     SpinlockArray spinlocks_;
+    std::function<void(uint64_t, const float*)> observe_row_;
     bool use_sq8_local_{false};
     uint64_t q_dim_pad4_{0};
     uint64_t q_stride_{0};
@@ -2803,14 +2809,21 @@ PiPNNPipeline::prepare_sketches(PiPNNProjectionState* state,
 
     const auto mkind = metric_kind();
     const auto& simd = pipnn_simd::get_dispatch();
-    parallel_for(ids_.size(), 256, [&](uint64_t begin, uint64_t end) {
+    const auto prepare_rows = [&](uint64_t begin,
+                                  uint64_t end,
+                                  const float* window,
+                                  uint64_t window_begin) {
         Vector<float> decoded_half(allocator_);
         if (native_half() and use_sq8_local_) {
             decoded_half.resize(dimensions_);
         }
         for (uint64_t local_id = begin; local_id < end; ++local_id) {
             const auto lid = static_cast<uint32_t>(local_id);
-            const float* vector = native_half() ? nullptr : vector_by_local_id(lid);
+            const float* vector =
+                native_half()
+                    ? nullptr
+                    : (window == nullptr ? vector_by_local_id(lid)
+                                         : window + (local_id - window_begin) * dimensions_);
             if (compute_fingerprints) {
                 fingerprints_[local_id] = fingerprint(lid);
             }
@@ -2908,7 +2921,30 @@ PiPNNPipeline::prepare_sketches(PiPNNProjectionState* state,
                                             q_meta_.Data()[local_id]);
             }
         }
-    });
+    };
+    if (not observe_row_) {
+        parallel_for(ids_.size(), 256, [&](uint64_t begin, uint64_t end) {
+            prepare_rows(begin, end, nullptr, 0);
+        });
+        return;
+    }
+    require_argument(use_sq8_local_ and not native_half(),
+                     "ordered PiPNN row observation requires FP32 sq8_local");
+    // Read source rows once in physical order. Parallel preparation borrows only
+    // this bounded window; the observer sees exact FP32 values in row order.
+    const uint64_t window_rows = PiPNNGraphBuilder::ObservationWindowRows(ids_.size(), dimensions_);
+    Vector<float> window(window_rows * dimensions_, allocator_);
+    for (uint64_t first = 0; first < ids_.size(); first += window_rows) {
+        const auto count = std::min<uint64_t>(window_rows, ids_.size() - first);
+        for (uint64_t row = 0; row < count; ++row) {
+            auto* dst = window.data() + row * dimensions_;
+            std::copy_n(rows_[first + row], dimensions_, dst);
+            observe_row_(first + row, dst);
+        }
+        parallel_for(count, 256, [&](uint64_t begin, uint64_t end) {
+            prepare_rows(first + begin, first + end, window.data(), first);
+        });
+    }
 }
 
 void
@@ -6743,14 +6779,16 @@ PiPNNGraphBuilder::Build(const GraphInterfacePtr& graph,
                          const Vector<const float*>& rows,
                          const std::vector<std::string>* source_ids,
                          const PiPNNBuildCache* imported_cache,
-                         std::shared_ptr<PiPNNBuildCache>* exported_cache) const {
+                         std::shared_ptr<PiPNNBuildCache>* exported_cache,
+                         const std::function<void(uint64_t, const float*)>& observe_row) const {
     Build(graph,
           ids_sequence,
           rows,
           source_ids == nullptr ? nullptr : source_ids->data(),
           source_ids == nullptr ? 0 : source_ids->size(),
           imported_cache,
-          exported_cache);
+          exported_cache,
+          observe_row);
 }
 
 void
@@ -6760,7 +6798,8 @@ PiPNNGraphBuilder::Build(const GraphInterfacePtr& graph,
                          const std::string* source_ids,
                          uint64_t source_id_count,
                          const PiPNNBuildCache* imported_cache,
-                         std::shared_ptr<PiPNNBuildCache>* exported_cache) const {
+                         std::shared_ptr<PiPNNBuildCache>* exported_cache,
+                         const std::function<void(uint64_t, const float*)>& observe_row) const {
     // Keep the imported snapshot alive in the caller when input and output share storage.
     build_typed(graph,
                 ids_sequence,
@@ -6769,7 +6808,8 @@ PiPNNGraphBuilder::Build(const GraphInterfacePtr& graph,
                 source_ids,
                 source_id_count,
                 imported_cache,
-                exported_cache);
+                exported_cache,
+                observe_row);
 }
 
 void
@@ -6796,16 +6836,21 @@ PiPNNGraphBuilder::Build(const GraphInterfacePtr& graph,
 
 template <typename ElementType>
 void
-PiPNNGraphBuilder::build_typed(const GraphInterfacePtr& graph,
-                               const Vector<InnerIdType>& ids_sequence,
-                               const Vector<const ElementType*>& rows,
-                               DataTypes data_type,
-                               const std::string* source_ids,
-                               uint64_t source_id_count,
-                               const PiPNNBuildCache* imported_cache,
-                               std::shared_ptr<PiPNNBuildCache>* exported_cache) const {
+PiPNNGraphBuilder::build_typed(
+    const GraphInterfacePtr& graph,
+    const Vector<InnerIdType>& ids_sequence,
+    const Vector<const ElementType*>& rows,
+    DataTypes data_type,
+    const std::string* source_ids,
+    uint64_t source_id_count,
+    const PiPNNBuildCache* imported_cache,
+    std::shared_ptr<PiPNNBuildCache>* exported_cache,
+    const std::function<void(uint64_t, const float*)>& observe_row) const {
     require_argument(graph != nullptr, "PiPNN graph must not be null");
     parameter_.Validate(graph->MaximumDegree());
+    require_argument(not observe_row or (graph->GetDuplicateTracker() == nullptr and
+                                         source_ids == nullptr and imported_cache == nullptr),
+                     "ordered PiPNN row observation requires a cold non-deduplicated build");
     const auto build_pipeline = [&](const Vector<InnerIdType>& ids,
                                     const Vector<const ElementType*>& input_rows,
                                     bool use_cache,
@@ -6824,6 +6869,7 @@ PiPNNGraphBuilder::build_typed(const GraphInterfacePtr& graph,
                 pipeline.ConfigureCache(
                     source_ids, source_id_count, imported_cache, exported_cache);
             }
+            pipeline.ObserveRows(observe_row);
             pipeline.Build(ids, near_duplicates);
         } else {
             PiPNNPipeline pipeline(parameter_,

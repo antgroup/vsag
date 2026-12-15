@@ -279,7 +279,8 @@ use build defaults), and soft `simq.timeout_ms`. Split reranking (`rabitq_split`
 FP32 input/coarse quantization and supports static Build only. Filter and supplement bit widths are each
 1–7, must sum to at most 8, and the query uses 32 bits (default and only supported value).
 `rabitq_split_3_5` is the legacy fixed 3+5 alias. KNN-only `simq.rabitq_pruning` defaults to
-`true` (probabilistic pruning); `false` refines all retained candidates. Root-level finite `threshold` limits KNN final
+`true` (probabilistic pruning); `false` refines all retained candidates. For split KNN with pruning enabled, set `simq.adaptive_rerank` (default `false`) to `true` to bypass the `rerank_k` cap.
+Root-level finite `threshold` limits KNN final
 distances only; range search uses `radius`. Shared `parallelism`, `factor`, and `enable_reorder`
 are parsed inside `simq` but ignored; MaxSim reranking cannot be disabled. See the
 [SIMQ parameter tables](../indexes/simq.md) for defaults, constraints, storage/quantization caveats,

@@ -72,6 +72,11 @@ private:
     float
     calculate_pruned_distance_by_label(const SparseVector& query, int64_t label) const;
 
+    /// Reference quality of a generated ground truth: exact for a supplied base or fp32 rerank
+    /// storage, approximate for lossy (fp16/dmq8) rerank storage.
+    std::string
+    generated_reference(const DatasetPtr& base_dataset) const;
+
     DatasetPtr
     calculate_ground_truth(const DatasetPtr& query_dataset,
                            int64_t topk,
