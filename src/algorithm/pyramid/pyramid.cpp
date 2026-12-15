@@ -42,6 +42,7 @@
 #include "impl/distance_provider_for_graph.h"
 #include "impl/graph_build_helper.h"
 #include "impl/heap/standard_heap.h"
+#include "impl/logger/logger.h"
 #include "impl/odescent/odescent_graph_builder.h"
 #include "impl/pipnn/pipnn_graph_builder.h"
 #include "impl/pipnn/pipnn_incremental.h"
@@ -745,6 +746,12 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         }
     }
     const auto data_num = static_cast<int64_t>(input_indices.size());
+    {
+        logger::info("[pyramid_build] phase=preprocess nodes={} deduped={} pipnn={}",
+                     input_count,
+                     data_num,
+                     (graph_type_ == GRAPH_TYPE_VALUE_PIPNN));
+    }
 
     const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
         if (data_num == input_count) {
@@ -852,9 +859,25 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
             }
         }
     }
+    if (not deferred_codes) {
+        logger::info("[pyramid_build] phase=storage_encode nodes={}", data_num);
+    }
     auto codes = construction_codes();
     // Scalar RaBitQ codes already provide symmetric SIMD distances; do not create SQ8 copies.
     const auto* build_vectors = optimized_build_codes_ == nullptr ? data_vectors : nullptr;
+
+    // The parallel branch below requires a thread pool and more than one hierarchy; a
+    // single-hierarchy or PiPNN build runs serially even when a thread pool is configured.
+    const bool parallel_hierarchies = graph_type_ != GRAPH_TYPE_VALUE_PIPNN and
+                                      thread_pool_ != nullptr and hierarchies_.size() > 1;
+    {
+        logger::info(
+            "[pyramid_build] phase=graph_build builder={} nodes={} hierarchies={} parallel={}",
+            (graph_type_ == GRAPH_TYPE_VALUE_PIPNN ? "pipnn" : "odescent"),
+            data_num,
+            hierarchies_.size(),
+            parallel_hierarchies);
+    }
 
     if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
         // Borrow input rows in their original dtype; no full FP32 expansion.
@@ -900,7 +923,9 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
         if (pipnn_param_.UsesRaBitQ()) {
             route_codes = base_codes_;
         }
+        uint64_t hierarchy_index = 0;
         for (const auto& [hname, hierarchy] : hierarchies_) {
+            auto pipnn_phase_start = std::chrono::steady_clock::now();
             auto pipnn_parameter = pipnn_param_;
             pipnn_parameter.alpha = hierarchy->alpha;
             PiPNNGraphBuilder pipnn_builder(pipnn_parameter,
@@ -1141,8 +1166,16 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                     root.routing_->graphs.emplace_back(std::move(route_graph));
                 }
             }
+            const auto hierarchy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - pipnn_phase_start)
+                                          .count();
+            logger::info("[pyramid_build] phase=graph_build hierarchy={}/{} duration={}ms",
+                         ++hierarchy_index,
+                         hierarchies_.size(),
+                         hierarchy_ms);
         }
     } else if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
+        const auto parallel_start = std::chrono::steady_clock::now();
         auto build_flatten = ODescent::CreateBuildFlatten(codes, build_vectors, data_num);
         Vector<std::future<void>> futures(allocator_);
         futures.reserve(hierarchies_.size());
@@ -1169,6 +1202,14 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
             submit_exception = std::current_exception();
         }
         drain_futures(futures, submit_exception);
+        const auto parallel_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - parallel_start)
+                                     .count();
+        logger::info(
+            "[pyramid_build] phase=graph_build builder=odescent "
+            "parallel_hierarchies_completed={} duration={}ms",
+            hierarchies_.size(),
+            parallel_ms);
     } else {
         ODescent graph_builder(std::make_shared<ODescentParameter>(*odescent_param_),
                                codes,
@@ -1177,9 +1218,23 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                                true,
                                build_vectors,
                                data_num);
+        uint64_t hi = 0;
         for (const auto& [hname, h_ptr] : hierarchies_) {
+            auto od_phase_start = std::chrono::steady_clock::now();
             h_ptr->root->Build(graph_builder);
+            logger::info("[pyramid_build] phase=graph_build hierarchy={}/{} duration={}ms",
+                         hi + 1,
+                         hierarchies_.size(),
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - od_phase_start)
+                             .count());
+            ++hi;
         }
+    }
+    {
+        // The graph phase is over; with deferred split RaBitQ the code encoding below
+        // runs after the PiPNN pipelines are released, so it is reported separately.
+        logger::info("[pyramid_build] phase=graph_build_complete");
     }
     if (deferred_codes) {
         // All PiPNN pipelines and the optional SQ8 routing store have been destroyed.
@@ -1199,6 +1254,7 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
             batch.input_indices.assign(input_indices.data() + begin, input_indices.data() + end);
             encode_add_batch(base, batch);
         }
+        logger::info("[pyramid_build] phase=storage_encode nodes={} deferred=true", data_num);
     }
     cur_element_count_ = data_num;
     return failed_ids;
@@ -3275,6 +3331,8 @@ Pyramid::Build(const DatasetPtr& base) {
                    "adaptive_pruning does not yet support building from imported cache; disable "
                    "adaptive_pruning or build without importing a cache");
     const auto data_num = base->GetNumElements();
+    const auto build_begin = std::chrono::steady_clock::now();
+    logger::info("[pyramid_build] build starting nodes={}", data_num);
     if (graph_type_ == GRAPH_TYPE_VALUE_NSW && has_loaded_cache() &&
         base->GetSourceID() != nullptr) {
         UnorderedSet<std::string> source_ids(allocator_);
@@ -3296,7 +3354,16 @@ Pyramid::Build(const DatasetPtr& base) {
             const uint64_t matched =
                 cache_->CountMatchedSourceIds(source_id_data, static_cast<uint64_t>(data_num));
             if (matched * 100 >= static_cast<uint64_t>(data_num) * minimum_cache_hit_percent) {
-                return build_with_cache(base);
+                auto cache_result = build_with_cache(base);
+                const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - build_begin)
+                                          .count();
+                // The cache path rejects repeated labels during eligibility, so it has no
+                // failed-id list to report; the cold path below logs one when it does.
+                logger::info("[pyramid_build] build completed nodes={} duration={}ms (cached)",
+                             data_num,
+                             total_ms);
+                return cache_result;
             }
             logger::info(
                 "[pyramid_build_cache] source-id overlap below {}%; falling back to cold "
@@ -3340,6 +3407,13 @@ Pyramid::Build(const DatasetPtr& base) {
     // All build workers must be drained before releasing their temporary scalar codes;
     // the session destructor aborts the build if this commit is not reached.
     optimized_build.Commit();
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - build_begin)
+                              .count();
+    logger::info("[pyramid_build] build completed nodes={} failed={} duration={}ms",
+                 data_num,
+                 result.size(),
+                 total_ms);
     return result;
 }
 

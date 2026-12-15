@@ -45,6 +45,15 @@ TEST_CASE("Fast Create Index", "[ut][InnerIndexInterface]") {
         REQUIRE(dynamic_cast<HGraph*>(index.get()) != nullptr);
     }
 
+    SECTION("Fast-created indexes are marked internal") {
+        // KMeans builds a throw-away centroid graph per iteration through this factory; those
+        // builds log at DEBUG so that INFO stays a per-user-build signal.
+        auto hgraph = InnerIndexInterface::FastCreateIndex("hgraph|100|fp16", common_param);
+        REQUIRE(hgraph->IsInternalCreate());
+        auto bruteforce = InnerIndexInterface::FastCreateIndex("brute_force|fp32", common_param);
+        REQUIRE(bruteforce->IsInternalCreate());
+    }
+
     SECTION("HGraph created with optional parameters") {
         std::string index_fast_str = "hgraph|100|sq8|fp32";
         auto index = InnerIndexInterface::FastCreateIndex(index_fast_str, common_param);
