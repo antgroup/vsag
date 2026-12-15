@@ -14,6 +14,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <random>
@@ -48,6 +49,53 @@ RequireAsyncContent(const AsyncIO& io, const std::vector<uint8_t>& expected) {
 }
 
 }  // namespace
+
+#if HAVE_LIBAIO
+TEST_CASE("Direct reads honor the file alignment after creation and reopen",
+          "[ut][AsyncIO][direct_alignment]") {
+    fixtures::TempDir dir("direct_file_alignment");
+    const FileOpenOptions options{dir.GenerateRandomFile(false), true, true, true};
+    PosixFile file(options);
+    const auto data = MakeAsyncData(8192 + 17);
+    file.Truncate(data.size());
+    REQUIRE(IOSyscall::PWrite(file.WriteFd(), data.data(), data.size(), 0) ==
+            static_cast<ssize_t>(data.size()));
+    file.RecordWriteEnd(data.size());
+
+    PosixFile reopened(options);
+    const auto alignment = std::max(DirectReadBuffer::Alignment(), file.DirectReadAlignment());
+    REQUIRE(reopened.DirectReadAlignment() == file.DirectReadAlignment());
+    const auto tail = DirectSingleRead().AcquireBuffer(reopened, 8192, 17);
+    REQUIRE(tail.SubmitSize() == alignment);
+    REQUIRE(std::memcmp(tail.Data(), data.data() + 8192, 17) == 0);
+}
+
+TEST_CASE("libaio checks signed completion before copying", "[ut][AsyncIO][libaio_completion]") {
+    DirectReadBuffer buffer(4, 513, 4096);
+    std::memset(buffer.Data(), 0xAB, buffer.RequestedSize());
+    std::array<uint8_t, 4> output{};
+    const auto untouched = output;
+    io_event event{};
+    for (const auto result : {-EINVAL, -EIO, 0, 516, 4097}) {
+        event.res = static_cast<decltype(event.res)>(result);
+        REQUIRE_THROWS_AS(LibAioBatchRead::CompleteRead(event, buffer, output.data()),
+                          VsagException);
+        REQUIRE(output == untouched);
+    }
+    event.res = buffer.SubmitSize();
+    event.res2 = 1;
+    REQUIRE_THROWS_AS(LibAioBatchRead::CompleteRead(event, buffer, output.data()), VsagException);
+    REQUIRE(output == untouched);
+
+    event.res2 = 0;
+    for (auto size : {buffer.MinimumResultSize(), buffer.SubmitSize()}) {
+        output.fill(0);
+        event.res = size;
+        LibAioBatchRead::CompleteRead(event, buffer, output.data());
+        REQUIRE(std::memcmp(output.data(), buffer.Data(), output.size()) == 0);
+    }
+}
+#endif
 
 TEST_CASE("AsyncIO direct single and sliced scatter batch", "[ut][AsyncIO]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

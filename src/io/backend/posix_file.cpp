@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <filesystem>
 #include <system_error>
@@ -51,6 +53,22 @@ throw_filesystem_error(const char* operation,
         ErrorType::INTERNAL_ERROR,
         fmt::format(
             "{} file {} failed (error={}): {}", operation, path, error.value(), error.message()));
+}
+
+// Query the open file, since two indexes in one process can live on different mounts.
+uint32_t
+query_direct_read_alignment(int fd) {
+#if defined(__linux__) && defined(STATX_DIOALIGN) && defined(AT_EMPTY_PATH)
+    struct statx info{};
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &info) == 0 and
+        (info.stx_mask & STATX_DIOALIGN) != 0 and std::has_single_bit(info.stx_dio_mem_align) and
+        std::has_single_bit(info.stx_dio_offset_align)) {
+        return std::max(info.stx_dio_mem_align, info.stx_dio_offset_align);
+    }
+#else
+    (void)fd;
+#endif
+    return 0;
 }
 
 }  // namespace
@@ -108,10 +126,35 @@ PosixFile::PosixFile(FileOpenOptions options) : options_(std::move(options)) {
             throw_file_error("fstat", options_.path);
         }
         size_ = static_cast<uint64_t>(file_stat.st_size);
+        if (options_.direct_read) {
+            const auto alignment = query_direct_read_alignment(read_fd_);
+            direct_read_alignment_.store(alignment, std::memory_order_relaxed);
+            if (alignment == 0 and size_ != 0) {
+                probe_direct_read_alignment();
+            }
+        }
     } catch (...) {
         CleanupFailedConstruction();
         throw;
     }
+}
+
+void
+PosixFile::probe_direct_read_alignment() {
+    // Older kernels do not report STATX_DIOALIGN. Exercise both a 512-byte
+    // transfer and an address aligned to exactly 512, never an empty file.
+    // st_blksize describes preferred I/O size, not the direct I/O constraint.
+    alignas(4096) uint8_t probe[1024];
+    const int saved_errno = errno;
+    ssize_t result;
+    do {
+        result = IOSyscall::PRead(read_fd_, probe + 512, 512, size_ > 512 ? 512 : 0);
+    } while (result < 0 and errno == EINTR);
+    if (result < 0 and errno != EINVAL) {
+        throw_file_error("probe direct read alignment for", options_.path);
+    }
+    errno = saved_errno;
+    direct_read_alignment_.store(result > 0 ? 512 : 4096, std::memory_order_relaxed);
 }
 
 PosixFile::~PosixFile() {

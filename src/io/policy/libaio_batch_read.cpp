@@ -23,10 +23,30 @@
 #include <string>
 #include <vector>
 
+#include "fmt/format.h"
 #include "io/policy/direct_single_read.h"
 #include "vsag_exception.h"
 
 namespace vsag {
+
+void
+LibAioBatchRead::CompleteRead(const io_event& event,
+                              const DirectReadBuffer& buffer,
+                              uint8_t* destination) {
+    // libaio stores negative errno values in an unsigned long.
+    const auto result = static_cast<long>(event.res);
+    if (result < 0 or event.res2 != 0 or event.res < buffer.MinimumResultSize() or
+        event.res > buffer.SubmitSize()) {
+        throw VsagException(
+            ErrorType::INTERNAL_ERROR,
+            fmt::format("libaio read failed: result={}, res2={}, offset={}, size={}",
+                        result,
+                        event.res2,
+                        buffer.SubmitOffset(),
+                        buffer.SubmitSize()));
+    }
+    std::memcpy(destination, buffer.Data(), buffer.RequestedSize());
+}
 
 namespace {
 
@@ -94,6 +114,7 @@ bool
 execute(IOContextPool* pool, const PosixFile& file, uint64_t count, Destination&& destination) {
     AioContextLease context_lease(pool);
     const auto& context = context_lease.Get();
+    const auto alignment = DirectReadBuffer::Alignment(file);
     uint64_t completed_requests = 0;
     while (completed_requests < count) {
         uint64_t slice_size =
@@ -101,10 +122,6 @@ execute(IOContextPool* pool, const PosixFile& file, uint64_t count, Destination&
         struct PendingRead {
             DirectReadBuffer buffer;
             uint8_t* destination{nullptr};
-
-            PendingRead(uint64_t size, uint64_t offset, uint8_t* destination_value)
-                : buffer(size, offset), destination(destination_value) {
-            }
         };
         std::vector<PendingRead> pending_reads;
         pending_reads.reserve(slice_size);
@@ -115,8 +132,9 @@ execute(IOContextPool* pool, const PosixFile& file, uint64_t count, Destination&
             if (request_size == 0) {
                 continue;
             }
-            pending_reads.emplace_back(
-                request_size, destination.Offset(request_index), request_destination);
+            pending_reads.push_back(
+                {DirectReadBuffer(request_size, destination.Offset(request_index), alignment),
+                 request_destination});
             uint64_t pending_index = pending_reads.size() - 1;
             io_prep_pread(context->cb_[pending_index],
                           file.ReadFd(),
@@ -146,13 +164,7 @@ execute(IOContextPool* pool, const PosixFile& file, uint64_t count, Destination&
             for (int64_t i = 0; i < submitted; ++i) {
                 const struct io_event& event = context->events_[i];
                 auto* pending = static_cast<PendingRead*>(event.data);
-                if (event.res < 0 or event.res2 != 0 or
-                    static_cast<uint64_t>(event.res) < pending->buffer.MinimumResultSize()) {
-                    throw VsagException(ErrorType::INTERNAL_ERROR,
-                                        "libaio read completed with short or failed result");
-                }
-                std::memcpy(
-                    pending->destination, pending->buffer.Data(), pending->buffer.RequestedSize());
+                LibAioBatchRead::CompleteRead(event, pending->buffer, pending->destination);
             }
             submitted_total += submitted;
         }

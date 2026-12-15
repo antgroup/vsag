@@ -216,7 +216,7 @@ execute(UringIOContextPool* pool,
     }
     UringContextLease context_lease(pool, std::move(context));
     io_uring* ring = context_lease.Get()->ring();
-    uint64_t direct_alignment = direct_read ? DirectReadBuffer::Alignment() : 1;
+    uint64_t direct_alignment = direct_read ? DirectReadBuffer::Alignment(file) : 1;
 
     uint64_t completed_requests = 0;
     while (completed_requests < count) {
