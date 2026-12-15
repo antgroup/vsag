@@ -361,7 +361,7 @@ pyvsag-analyze-index -i my_index.hgraph --query_path q.bin --topk 50 --format js
 | `--index_path` / `-i` | `--index_path` / `-i` | 含义相同；pip CLI 还接受所有下划线选项的中划线写法。 |
 | `--build_parameter` / `-bp` | `--build_parameter` / `-bp` | 含义相同；仅当文件 footer 未记录足够元信息时才需要提供。 |
 | `--query_path` / `-qp` | `--query_path` / `-qp` | 含义相同；不提供时只做静态分析。 |
-| `--query_data_type` | `--query_data_type` | pip CLI 支持 `auto`、`dense`、`npy`、`fvecs`、`bvecs`、`ivecs`，并默认自动识别布局（`auto`）。 |
+| `--query_data_type` | `--query_data_type` | pip CLI 支持 `auto`、`dense`、`npy`、`fvecs`、`bvecs`、`ivecs`，并默认自动识别布局（`auto`）。C++ 的 `sparse` 取值没有对应项：pip CLI 只读取稠密查询数据集。 |
 | `--base_path` | `--base_path` | 查询分析的底库数据集（用于生成真值）；需要 `--query_path`，否则会被忽略并在 stderr 给出警告。 |
 | `--groundtruth_path` | `--groundtruth_path` | 含义相同；pip CLI 会随 `--max_queries` 一起截断。 |
 | `--save_groundtruth_path` | `--save_groundtruth_path` | 含义相同。 |

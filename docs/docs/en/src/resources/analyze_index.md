@@ -391,7 +391,7 @@ pyvsag-analyze-index -i my_index.hgraph --query_path q.bin --topk 50 --format js
 | `--index_path` / `-i` | `--index_path` / `-i` | Same meaning; the pip CLI also accepts the `--index-path` spelling of every underscore option. |
 | `--build_parameter` / `-bp` | `--build_parameter` / `-bp` | Same meaning; only needed for files whose footer does not record enough metadata. |
 | `--query_path` / `-qp` | `--query_path` / `-qp` | Same meaning; without it only the static analysis runs. |
-| `--query_data_type` | `--query_data_type` | The pip CLI accepts `auto`, `dense`, `npy`, `fvecs`, `bvecs` and `ivecs`, and detects the layout by default (`auto`). |
+| `--query_data_type` | `--query_data_type` | The pip CLI accepts `auto`, `dense`, `npy`, `fvecs`, `bvecs` and `ivecs`, and detects the layout by default (`auto`). The C++ `sparse` value has no equivalent: the pip CLI reads dense query datasets only. |
 | `--base_path` | `--base_path` | Base dataset of the query analysis (ground-truth generation); requires `--query_path` and is ignored with a warning on stderr without it. |
 | `--groundtruth_path` | `--groundtruth_path` | Same meaning; the pip CLI slices it together with `--max_queries`. |
 | `--save_groundtruth_path` | `--save_groundtruth_path` | Same meaning. |
