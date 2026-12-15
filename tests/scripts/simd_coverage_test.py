@@ -122,6 +122,7 @@ class ComparisonTest(unittest.TestCase):
                            "cpu sve >> dist_support:N + platform:N = using:N\n")
             self.assertEqual(coverage.unavailable_isa_files(log),
                              {"src/simd/amx.cpp", "src/simd/avx512.cpp",
+                              "src/simd/avx512_mci_packed_filter.cpp",
                               "src/simd/avx512vpopcntdq.cpp",
                               "src/simd/pipnn_sq8_avx_vnni.cpp",
                               "src/simd/pipnn_sq8_avx512.cpp",
@@ -129,6 +130,61 @@ class ComparisonTest(unittest.TestCase):
                               "src/simd/neon.cpp", "src/simd/pipnn_sq8_neon.cpp",
                               "src/simd/pipnn_sq8_neon_dotprod.cpp",
                               "src/simd/sve.cpp"})
+
+    def test_packed_filter_steps_follow_their_own_instruction_set(self):
+        # Each ISA-specific packed filter step is only measurable where the
+        # runner enables the set it is compiled for; a runner without AVX2 must
+        # not be asked to cover the AVX2 step either.
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "head.log"
+            log.write_text("cpu sse >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx2 >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512f >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512dq >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512bw >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512vl >> dist_support:Y + platform:Y = using:Y\n")
+            self.assertNotIn("src/simd/avx2_mci_packed_filter.cpp",
+                             coverage.unavailable_isa_files(log))
+            self.assertNotIn("src/simd/avx512_mci_packed_filter.cpp",
+                             coverage.unavailable_isa_files(log))
+
+            # Dropping AVX2 also hides the AVX2 step, but keeps the AVX512 one.
+            log.write_text("cpu avx >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx2 >> dist_support:Y + platform:N = using:N\n"
+                           "cpu avx512f >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512dq >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512bw >> dist_support:Y + platform:Y = using:Y\n"
+                           "cpu avx512vl >> dist_support:Y + platform:Y = using:Y\n")
+            self.assertIn("src/simd/avx2_mci_packed_filter.cpp",
+                          coverage.unavailable_isa_files(log))
+            self.assertNotIn("src/simd/avx512_mci_packed_filter.cpp",
+                             coverage.unavailable_isa_files(log))
+
+            # The AVX512 step is built with dq/bw/vl as well, so any of them
+            # missing makes it unmeasurable.
+            for missing in ("avx512dq", "avx512bw", "avx512vl"):
+                flags = {key: "Y" for key in ("avx512f", "avx512dq", "avx512bw", "avx512vl")}
+                flags[missing] = "N"
+                log.write_text("".join(
+                    f"cpu {key} >> dist_support:Y + platform:{value} = using:{value}\n"
+                    for key, value in flags.items()))
+                with self.subTest(missing=missing):
+                    self.assertIn("src/simd/avx512_mci_packed_filter.cpp",
+                                  coverage.unavailable_isa_files(log))
+
+    def test_registered_isa_steps_exist(self):
+        # A stale entry would silently exempt a file that no longer exists.
+        for paths in coverage.ISA_IMPLEMENTATIONS.values():
+            for path in paths:
+                self.assertTrue((ROOT / path).is_file(), path)
+        for path in coverage.ISA_REQUIREMENTS:
+            self.assertTrue((ROOT / path).is_file(), path)
+        for path in ("src/simd/avx2_mci_packed_filter.cpp",
+                     "src/simd/avx512_mci_packed_filter.cpp"):
+            self.assertIn(path, coverage.ISA_REQUIREMENTS)
+            self.assertTrue(any(path in paths
+                                for paths in coverage.ISA_IMPLEMENTATIONS.values()))
 
     def test_runner_with_avx512_without_vnni_gates_only_vnni_steps(self):
         with tempfile.TemporaryDirectory() as temp:
