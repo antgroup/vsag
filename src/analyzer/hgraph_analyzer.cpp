@@ -1122,9 +1122,11 @@ HGraphAnalyzer::AnalyzeMissedRecall(const SearchRequest& request) {
     // statistics. A query whose returned labels are not all inside the probed pool is `unknown`.
     const auto search_params = HGraphSearchParameters::FromJson(request.params_str_);
     const auto threshold = ParseSearchThreshold(request.params_str_);
-    // The parallel searcher scores candidates without recording visits, so an unvisited flag from
-    // it is no evidence that a target was never reached.
-    const bool visits_recorded = search_params.parallel_search_thread_count <= 1;
+    // The parallel searcher scores candidates without recording visits, and a duplicate-capable
+    // index pushes duplicate labels into the result heap without visiting them, so an unvisited
+    // flag from either is no evidence that a target was never reached.
+    const bool visits_recorded =
+        search_params.parallel_search_thread_count <= 1 and not hgraph_->support_duplicate_;
     // The bottom-graph searcher clamps k to the element count and keeps `max(ef_search, k)`
     // candidates, which it finally cuts to `min(ef, k * topk_factor)`; with the latter factor left
     // at its default of 1 this is the pool handed to reorder (hgraph_search.cpp:

@@ -1526,6 +1526,28 @@ TEST_CASE("HGraph missed-recall analysis attributes never-reached targets",
     for (const auto& sample : *approximate["samples"].GetInnerJson()) {
         REQUIRE_FALSE(sample.contains("true_distance"));
     }
+
+    // A duplicate-capable index pushes duplicate labels without recording a visit, so an unvisited
+    // target is no evidence that it was never reached.
+    auto duplicate_index =
+        make_param_index(dim,
+                         R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq8",)"
+                         R"("support_duplicate":true,"build_thread_count":1)");
+    REQUIRE(duplicate_index->Train(base).has_value());
+    REQUIRE(duplicate_index->Build(base).has_value());
+    const auto duplicate_stats =
+        analyze_full(duplicate_index,
+                     queries,
+                     query_count,
+                     dim,
+                     topk,
+                     fmt::format(R"({{"hgraph":{{"ef_search":1}},"analyze":{{"base_path":"{}",)"
+                                 R"("missed_recall":{{"enable":true}}}}}})",
+                                 base_file.Path()));
+    const auto duplicate_missed = duplicate_stats["missed_recall"];
+    REQUIRE(duplicate_missed["missed_total"].GetUint64() > 0);
+    REQUIRE(duplicate_missed["summary"]["unknown"]["count"].GetUint64() ==
+            duplicate_missed["missed_total"].GetUint64());
 }
 
 TEST_CASE("HGraph missed-recall analysis attributes evicted candidates", "[ut][analyzer][hgraph]") {
