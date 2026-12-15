@@ -116,6 +116,12 @@ public:
 
     ~HGraph() override;
 
+    /// A dense guide can share exact scores only when logical and storage IDs agree.
+    [[nodiscard]] FlattenInterfacePtr
+    GetDirectBaseForDenseGuide() const {
+        return using_dedup_storage() ? nullptr : basic_flatten_codes_;
+    }
+
     std::vector<int64_t>
     Add(const DatasetPtr& data) override;
 

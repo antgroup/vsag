@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 
 #include "container_types.h"
@@ -26,6 +27,7 @@
 
 namespace vsag {
 template <typename QuantTmpl, typename IOTmpl>
+template <bool PrefetchPayload>
 void
 SparseVectorDataCell<QuantTmpl, IOTmpl>::query(float* result_dists,
                                                const std::shared_ptr<Computer<QuantTmpl>>& computer,
@@ -69,6 +71,31 @@ SparseVectorDataCell<QuantTmpl, IOTmpl>::query(float* result_dists,
 
     if (profile)
         profile->io_strategy = "direct_read";
+    if constexpr (PrefetchPayload and IOTmpl::InMemory) {
+        // Resolve each variable-length record once. Keep only locations in the ring:
+        // acquiring a lease can copy records that straddle memory blocks.
+        constexpr InnerIdType kLookahead = 4;
+        std::array<DocLocation, kLookahead> locations{};
+        const auto prepare = [&](InnerIdType i) {
+            auto& location = locations[i % kLookahead];
+            location = load_location(idx[i]);
+            if (location.length != 0) {
+                layout_.Payload().Prefetch(location.offset, 64);
+            }
+        };
+        for (InnerIdType i = 0; i < std::min(id_count, kLookahead); ++i) {
+            prepare(i);
+        }
+        for (InnerIdType i = 0; i < id_count; ++i) {
+            const auto current = locations[i % kLookahead];
+            if (id_count - i > kLookahead) {
+                prepare(i + kLookahead);
+            }
+            compute_direct(current, i);
+        }
+        return;
+    }
+
     if (query_io_strategy_ == QueryIOStrategy::DIRECT_READ) {
         for (InnerIdType i = 0; i < id_count; ++i) {
             const auto location = load_location(idx[i]);
