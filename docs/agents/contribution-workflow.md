@@ -125,6 +125,31 @@ top of the PR description, delimited by `<!-- vsag-pr-progress:start -->` and
   region verbatim, and modify only the author-owned Markdown outside those
   markers. Do not remove, truncate, or hand-edit the table cells.
 
+## Maintainer approval, hold controls, and automatic squash merge
+
+For pull requests targeting `main`, `@vsag-bot` tracks maintainer merge
+authorization separately from the dual-bot reviews (`@vsag-bot` and
+`@vsag-lgtm`, configured in `.github/ci-approval.json`) that admit PR CI (see
+[`CONTRIBUTING.md`](../../CONTRIBUTING.md#maintainer-approval-and-automatic-squash-merge)
+and [Epic #3352](https://github.com/antgroup/vsag/issues/3352)):
+
+- **Maintainer commands:** allowlisted maintainers authorize merging with
+  `/approve` (persisting across subsequent commits) and revoke with
+  `/approve cancel`.
+- **Implicit authorization for maintainer-authored PRs:** non-draft PRs opened
+  under an allowlisted maintainer's GitHub account are implicitly authorized
+  and are squash-merged directly by `@vsag-bot` once both designated review
+  bots, required branch checks (`DCO`, `Mergify Merge Protections`, and
+  `PR CI Gate`), and the `@vsag-bot` Risk Check stage pass.
+- **Mandatory hold rule for agents:** because a non-draft PR opened under an
+  allowlisted maintainer's account can auto-merge as soon as automated checks
+  pass, coding agents **must** open the PR as a **Draft** or apply the
+  `kind/hold` label whenever the user has not explicitly instructed the agent
+  to land the PR automatically (for example, work in progress or PRs requiring
+  human inspection before merge).
+- **Active `/ignore` findings pause auto-merge:** PRs with any active inline
+  `/ignore` finding do not auto-merge and require manual maintainer merge.
+
 ## Pull request labels
 
 Every pull request **must** have two labels before it can be merged:
