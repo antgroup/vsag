@@ -295,6 +295,28 @@ TEST_CASE("SINDI pruned proxy ties remain stable and expose candidate tuning lim
     }
 }
 
+TEST_CASE("SINDI window and posting stop checks retain the same pruned candidates",
+          "[ut][SINDIParallel]") {
+    CandidateDiagnosisData data(2);
+    for (uint64_t i = 0; i < data.values.size(); ++i) {
+        // Each four-document window fills its two-entry heap, then sees a better
+        // score and a tie. The pruned term distinguishes tied IDs at rerank.
+        data.values[i] = {static_cast<float>(1 + std::min<uint64_t>(i % 4, 2)),
+                          static_cast<float>(i + 1)};
+    }
+    auto index = data.Build(1, GENERATE(false, true));
+    auto query = Dataset::Make()->NumElements(1)->SparseVectors(&data.query_vector)->Owner(false);
+    const auto result = index->KnnSearch(
+        query,
+        2,
+        R"({"sindi":{"window_parallelism":2,"n_candidate":4,"query_prune_ratio":0.5}})",
+        nullptr);
+    require_partition_diagnosis(result, 8, 1);
+    const auto with_deadline = data.Search(*index, 2, 4, 2, 0.5F, 2);
+    REQUIRE(result->GetDim() == 2);
+    REQUIRE(candidate_results(result) == candidate_results(with_deadline));
+}
+
 TEST_CASE("SINDI rerank preserves candidate pairing across batch boundaries",
           "[ut][SINDIParallel]") {
     const auto rerank_type = GENERATE(SPARSE_RERANK_TYPE_FP32, SPARSE_RERANK_TYPE_FP16);
