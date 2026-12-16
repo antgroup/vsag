@@ -2925,6 +2925,154 @@ TEST_CASE("PiPNN paged reservoir arena and parallel cache round trip free all me
     REQUIRE(tracking->CurrentBytes() == 0);
 }
 
+TEST_CASE("PiPNN warm splits preserve depth and stagger leaf refresh", "[ut][pipnn_cache]") {
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t count = 200;
+    constexpr uint64_t degree = 8;
+    auto common = MakeCommonParam(dim);
+    auto* allocator = common.allocator_.get();
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 40;
+    param.min_leaf_size = 4;
+    param.leader_sample_rate = 0.12F;
+    param.fanout = {2};
+    vsag::PiPNNGraphBuilder builder(param, dim, common.metric_, allocator);
+    std::vector<float> vectors((count + 20) * dim);
+    std::mt19937 rng(3493);
+    std::normal_distribution<float> dist;
+    for (auto& value : vectors) {
+        value = dist(rng);
+    }
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    std::vector<std::string> sources;
+    for (uint32_t i = 0; i < count; ++i) {
+        ids.push_back(i);
+        sources.push_back(std::to_string(i));
+    }
+    auto graph = MakeGraph(common, count + 20, degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> cache;
+    builder.Build(graph, ids, MakeRows(vectors, ids, dim, allocator), &sources, nullptr, &cache);
+    REQUIRE(cache->has_route);
+    REQUIRE(cache->leaf_reuse_age.size() >= 8);
+    std::set<uint16_t> ages(cache->leaf_reuse_age.begin(), cache->leaf_reuse_age.end());
+    REQUIRE(ages.size() == 8);
+
+    // Force full, disjoint children. New points visit two root children, then use fanout one.
+    cache->route = {};
+    cache->route.fanout = 2;
+    cache->route.leaders = {0, 40, 80, 120, 160};
+    cache->route.children.resize(5);
+    cache->leaf_offsets.clear();
+    for (uint32_t i = 0; i < 5; ++i) {
+        cache->route.children[i].leaf = i;
+        cache->leaf_offsets.push_back(i * 40);
+    }
+    cache->leaf_offsets.push_back(count);
+    cache->leaf_members.assign(ids.begin(), ids.end());
+    cache->leaf_reuse_age.assign(5, 0);
+    for (uint32_t i = count; i < count + 20; ++i) {
+        ids.push_back(i);
+        sources.push_back(std::to_string(i));
+    }
+    std::shared_ptr<vsag::PiPNNBuildCache> next;
+    builder.Build(graph, ids, MakeRows(vectors, ids, dim, allocator), &sources, cache.get(), &next);
+    REQUIRE(next->has_route);
+    REQUIRE(next->reused_rows == count);
+    REQUIRE(next->leaf_members.size() == count + 2 * 20);
+    bool split = false;
+    for (const auto& child : next->route.children) {
+        if (not child.children.empty()) {
+            split = true;
+            CHECK(child.fanout == 1);
+        }
+    }
+    REQUIRE(split);
+    RequireGraphInvariants(graph, ids, degree, allocator);
+}
+
+TEST_CASE("PiPNN repairs a disconnected warm subset with a surviving reservoir edge",
+          "[ut][pipnn_cache]") {
+    constexpr uint64_t dim = 8;
+    constexpr uint32_t count = 64;
+    constexpr uint32_t degree = 12;
+    auto common = MakeCommonParam(dim);
+    auto* allocator = common.allocator_.get();
+    auto vectors = MakeVectors(count + 1, dim);
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    std::vector<std::string> sources;
+    for (uint32_t i = 0; i <= count; ++i) {
+        ids.push_back(count - i);
+        sources.push_back(std::to_string(i));
+    }
+    vsag::PiPNNGraphBuilderParameter param;
+    vsag::PiPNNGraphBuilder builder(param, dim, common.metric_, allocator);
+    auto graph = MakeGraph(common, ids.size(), degree);
+    std::shared_ptr<vsag::PiPNNBuildCache> cache;
+    builder.Build(graph, ids, MakeRows(vectors, ids, dim, allocator), &sources, nullptr, &cache);
+    // Two cycles with three incoming links per row. Only row zero can reach the
+    // second cycle through a spare candidate. Losing one shared candidate on 16 rows
+    // leaves only 75% eligible until the guarded rows are counted.
+    cache->offsets.assign(1, 0);
+    cache->graph_offsets.assign(1, 0);
+    cache->targets.clear();
+    cache->graph_targets.clear();
+    for (uint32_t i = 0; i <= count; ++i) {
+        std::set<uint32_t> candidates;
+        const uint32_t base = i < 32 ? 0 : 32;
+        for (uint32_t j = 1; j <= degree; ++j) {
+            const auto target = base + (i + j) % 32;
+            candidates.insert(target);
+            if (j <= 3) {
+                cache->graph_targets.push_back(target);
+            }
+        }
+        if (i < 16) {
+            candidates.erase(i + degree);
+            candidates.insert(count);
+        }
+        if (i == 0) {
+            candidates.erase(11);
+            candidates.insert(32);
+        }
+        cache->targets.insert(cache->targets.end(), candidates.begin(), candidates.end());
+        cache->offsets.push_back(cache->targets.size());
+        cache->graph_offsets.push_back(cache->graph_targets.size());
+    }
+    cache->distances.assign(cache->targets.size(), 1);
+    cache->hashes.assign(cache->targets.size(), 0);
+    cache->graph_distances.assign(cache->graph_targets.size(), 1);
+    ids.pop_back();
+    sources.pop_back();
+    auto rows = MakeRows(vectors, ids, dim, allocator);
+    vsag::BuildCache output(allocator);
+    builder.Build(graph, ids, rows, &sources, cache.get(), &output.pipnn);
+    REQUIRE(output.pipnn->reused_rows == count);
+    REQUIRE(output.pipnn->reused_graph_rows == count - 1);
+    vsag::Vector<vsag::InnerIdType> neighbors(allocator);
+    graph->GetNeighbors(ids[0], neighbors);
+    REQUIRE(neighbors.size() == 4);
+    CHECK(neighbors.back() == ids[32]);
+    RequireGraphInvariants(graph, ids, degree, allocator);
+
+    std::stringstream wire;
+    vsag::IOStreamWriter writer(wire);
+    output.Serialize(writer);
+    vsag::IOStreamReader reader(wire);
+    vsag::BuildCache restored(allocator);
+    restored.Deserialize(reader);
+    REQUIRE(restored.pipnn->graph_offsets[1] == 4);
+    CHECK(restored.pipnn->graph_targets[3] == 32);
+    builder.Build(graph, ids, rows, &sources, cache.get());
+    vsag::Vector<vsag::InnerIdType> actual(allocator);
+    graph->GetNeighbors(ids[0], actual);
+    CHECK(actual == neighbors);
+
+    // Without the guarded relaxation, the same snapshot must fall back to a cold build.
+    cache->strict_tie_order = true;
+    builder.Build(graph, ids, rows, &sources, cache.get(), &output.pipnn);
+    REQUIRE(output.pipnn->reused_rows == 0);
+}
+
 TEST_CASE("PiPNN warm build reuses route tree, lazy sketches, and relaxed tie order",
           "[ut][pipnn_cache]") {
     constexpr uint64_t dim = 16;

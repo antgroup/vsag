@@ -150,8 +150,20 @@ too few surviving candidates compute their leaf neighbors again. Reusable rows s
 missing rows use zero-copy SIMD or rectangular GEMM, update both candidate reservoirs, and bridge tight new micro-clusters to their nearest cached neighbor in shared leaves. Untouched valid adjacency
 is reused directly (even when numeric `Dataset::Ids` are reordered). Changed rows can reuse a fixed-alpha pruning certificate; other rows are
 pruned again. Cached reservoirs are materialized lazily via paged arenas when an incoming candidate needs them.
-When all rows in a graph are eligible and non-duplicated, partitioning and leaf Top-K are skipped directly; on partial-overlap warm builds, PiPNN reuses the cached RBC routing tree when enough leaders survive (routing only missing/orphaned points and locally splitting oversized or stale leaves) and computes hyperplane sketches lazily only for points in active leaves. This is approximate incremental construction: it does not
-promise the same graph or Recall as a cold build. Measure Recall and QPS on the target workload.
+When all rows are eligible and there are no duplicate groups, PiPNN skips partitioning and leaf Top-K.
+On a partial match, it reuses the routing tree if enough leaders survive. Rows that need fresh neighbors
+are routed once, without keeping stale leaf memberships. Oversized leaves split at their current tree
+depth. The first periodic refresh is staggered across eight partial updates. A leaf can refresh sooner
+if fewer than 70% of its members survive. Only active leaves need new sketches.
+
+Fixed-alpha builds with relaxed tie ordering can
+reuse a row up to two candidates short of its usual threshold if at least eight candidates and three
+incoming links from surviving rows remain. These rows count toward the 80% eligibility threshold.
+On partial updates and shrinking subsets, this mode also
+tries to reconnect regions unreachable from the first input row using spare reservoir edges, without
+exceeding the degree limit. These two optimizations exclude adaptive pruning and reverse CNG.
+Connectivity depends on the available candidates. Measure Recall and QPS on your workload, including
+repeated updates, because warm construction is approximate.
 
 Input data type, dimensions, metric, maximum degree, random projection signature and all PiPNN policy parameters must match. Missing/ambiguous
 source IDs, incompatible policies, and legacy caches without a reservoir snapshot use cold

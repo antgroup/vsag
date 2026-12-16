@@ -930,8 +930,8 @@ public:
           thread_count_(thread_count),
           dimensions_(dimensions),
           metric_(metric),
-          half_rows_(&rows),
           data_type_(data_type),
+          half_rows_(&rows),
           fingerprints_(allocator),
           cached_rows_(allocator),
           cng_forward_offsets_(allocator),
@@ -1048,8 +1048,8 @@ private:
                            const Leaf& points,
                            std::vector<Leaf>& leaf_additions) const;
 
-    void
-    assign_leaf_terminals(Leaves& leaves, uint32_t offset) const;
+    static void
+    assign_leaf_terminals(Leaves& leaves, uint32_t offset);
 
     void
     publish_cached_cng_final(std::span<const uint32_t> representatives);
@@ -1064,7 +1064,14 @@ private:
     restore_cache();
 
     void
-    capture_cache();
+    read_reservoir(uint32_t source, Vector<ReservoirEntry>& entries) const;
+
+    template <typename Lookup>
+    void
+    bridge_unreachable_rows(const Lookup& local_id);
+
+    void
+    finalize_cached_graph();
 
     void
     build_missing_leaf(const Leaf& leaf);
@@ -1360,6 +1367,7 @@ private:
 
     uint64_t dimensions_;
     MetricType metric_;
+    DataTypes data_type_{DataTypes::DATA_TYPE_FLOAT};
     // Build() is synchronous, so the pipeline borrows rows only for its own lifetime.
     std::span<const float* const> rows_;
     const RaBitQBuildRows* build_codes_{nullptr};
@@ -1367,7 +1375,6 @@ private:
     FlattenInterface* codes_{nullptr};
     const PiPNNProjectionState* shared_sketches_{nullptr};
     const Vector<const uint16_t*>* half_rows_{nullptr};
-    DataTypes data_type_{DataTypes::DATA_TYPE_FLOAT};
     const std::string* source_ids_{nullptr};
     uint64_t source_id_count_{0};
     const PiPNNBuildCache* imported_cache_{nullptr};
@@ -1377,6 +1384,9 @@ private:
     bool warm_build_{false};
     bool reuse_graph_{false};
     bool ids_are_strictly_increasing_{false};
+    bool ids_is_identity_{false};
+    bool has_build_route_{false};
+    bool use_sq8_local_{false};
     uint64_t reusable_count_{0};
     uint64_t clean_graph_count_{0};
     uint64_t clean_cng_final_count_{0};
@@ -1391,7 +1401,6 @@ private:
     std::vector<uint8_t> certificate_rows_;
     Vector<uint64_t> cng_forward_offsets_;
     Vector<uint32_t> cng_forward_targets_;
-    bool has_build_route_{false};
     PiPNNRoute build_route_;
     Leaves build_leaves_;
     Vector<uint16_t> build_leaf_ages_;
@@ -1401,7 +1410,6 @@ private:
     uint64_t res_stride_{0};
     uint64_t res_block_bytes_{0};
     std::span<const InnerIdType> ids_;
-    bool ids_is_identity_{false};
     PiPNNFloatRows owned_norms_, owned_sketches_;
     PiPNNFloatRows* norms_rows_{&owned_norms_};
     PiPNNFloatRows* sketches_rows_{&owned_sketches_};
@@ -1414,7 +1422,6 @@ private:
     Vector<ReservoirState> reservoir_states_;
     SpinlockArray spinlocks_;
     std::function<void(uint64_t, const float*)> observe_row_;
-    bool use_sq8_local_{false};
     uint64_t q_dim_pad4_{0};
     uint64_t q_stride_{0};
     AlignedBuffer<uint8_t> q_data_u8_;
@@ -1572,7 +1579,11 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
                     copy.assign(leaf.begin(), leaf.end());
                     build_leaves_.emplace_back(std::move(copy));
                 }
-                build_leaf_ages_.assign(leaves.size(), 0);
+                // Stagger the first refresh so equally old leaves do not all expire together.
+                build_leaf_ages_.resize(leaves.size());
+                for (uint64_t i = 0; i < leaves.size(); ++i) {
+                    build_leaf_ages_[i] = static_cast<uint16_t>(i % MAX_LEAF_REUSE_AGE);
+                }
                 has_build_route_ = true;
             }
         }
@@ -1636,7 +1647,7 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
     std::vector<uint8_t>().swap(clean_graph_rows_);
     std::vector<uint8_t>().swap(clean_cng_final_rows_);
     std::vector<uint8_t>().swap(cng_forward_reused_);
-    capture_cache();
+    finalize_cached_graph();
     finish_phase(5);
     if (exported_cache_ != nullptr and *exported_cache_ != nullptr) {
         (*exported_cache_)->phase_seconds = phase_seconds;
@@ -1808,8 +1819,45 @@ PiPNNPipeline::restore_cache() {
     });
     reusable_count_ = reusable_total.load(std::memory_order_relaxed);
     constexpr uint64_t minimum_cache_percent = 80;
-    warm_build_ =
-        reusable_count_ > 0 and reusable_count_ * 100 >= ids_.size() * minimum_cache_percent;
+    // Count guarded rows before applying the graph-wide eligibility threshold.
+    // If too few identities survived, even recovering every row cannot reach it.
+    const uint64_t required_rows = (ids_.size() * minimum_cache_percent + 99) / 100;
+    const auto enough_matches = [&]() {
+        return reusable_count_ >= required_rows or
+               remap.size() - std::count(remap.begin(), remap.end(), missing) >= required_rows;
+    };
+    if (reusable_count_ < ids_.size() and cache.reuse_final_graph and not cache.strict_tie_order and
+        not parameter_.adaptive_pruning and not parameter_.cng_reverse and enough_matches()) {
+        constexpr uint8_t min_incoming = 3;
+        constexpr uint64_t max_shortfall = 2;
+        constexpr uint64_t min_survivors = 8;
+        Vector<uint8_t> incoming(ids_.size(), 0, allocator_);
+        for (uint64_t old = 0; old < old_count; ++old) {
+            if (remap[old] == missing) {
+                continue;
+            }
+            for (auto e = cache.graph_offsets[old]; e < cache.graph_offsets[old + 1]; ++e) {
+                const auto target = remap[cache.graph_targets[e]];
+                if (target != missing and incoming[target] < min_incoming) {
+                    ++incoming[target];
+                }
+            }
+        }
+        for (uint64_t old = 0; old < old_count; ++old) {
+            const auto source = remap[old];
+            if (source == missing or cached_rows_[source] != 0 or incoming[source] < min_incoming) {
+                continue;
+            }
+            const auto live = surviving_counts_[source];
+            const auto required =
+                std::min<uint64_t>(max_degree, cache.offsets[old + 1] - cache.offsets[old]);
+            if (live >= min_survivors and live + max_shortfall >= required) {
+                cached_rows_[source] = 1;
+                ++reusable_count_;
+            }
+        }
+    }
+    warm_build_ = reusable_count_ >= required_rows;
     if (not warm_build_) {
         std::fill(cached_rows_.begin(), cached_rows_.end(), 0);
         reusable_count_ = 0;
@@ -1956,30 +2004,92 @@ PiPNNPipeline::seed_cached_row(uint32_t source) {
 }
 
 void
-PiPNNPipeline::capture_cache() {
-    if (source_ids_ == nullptr or exported_cache_ == nullptr) {
+PiPNNPipeline::read_reservoir(uint32_t source, Vector<ReservoirEntry>& entries) const {
+    entries.clear();
+    if (warm_build_ and reuse_graph_ and seeded_rows_[source] == 0) {
+        const auto old = new_to_old_[source];
+        const auto& cache = *imported_cache_;
+        for (auto edge = cache.offsets[old]; edge < cache.offsets[old + 1]; ++edge) {
+            const auto target = old_to_new_[cache.targets[edge]];
+            if (target != std::numeric_limits<uint32_t>::max()) {
+                entries.emplace_back(target, cache.hashes[edge], cache.distances[edge]);
+            }
+        }
+    } else if (not reservoir_states_.empty() and reservoir_states_[source].size != 0) {
+        const auto* hashes = res_hashes_row(source);
+        const auto* distances = res_dists_row(source);
+        const auto* targets = res_neighbors_row(source);
+        for (uint16_t i = 0; i < reservoir_states_[source].size; ++i) {
+            entries.emplace_back(targets[i], hashes[i], distances[i]);
+        }
+    }
+}
+
+// A deleted point may have supplied the only incoming edge to a surviving cluster.
+// Only add edges already represented by the source reservoir, never evict a selected
+// neighbor. Expanding the frontier also covers clusters with no zero-indegree vertex.
+template <typename Lookup>
+void
+PiPNNPipeline::bridge_unreachable_rows(const Lookup& local_id) {
+    Vector<uint8_t> seen(ids_.size(), 0, allocator_);
+    Vector<uint32_t> frontier(allocator_);
+    frontier.reserve(ids_.size());
+    Vector<InnerIdType> neighbors(allocator_);
+    uint64_t cursor = 0;
+    auto visit = [&](uint32_t root) {
+        seen[root] = 1;
+        frontier.push_back(root);
+        while (cursor < frontier.size()) {
+            neighbors.clear();
+            graph_->GetNeighbors(ids_[frontier[cursor++]], neighbors);
+            for (const auto neighbor : neighbors) {
+                const auto target = local_id(neighbor);
+                if (not seen[target]) {
+                    seen[target] = 1;
+                    frontier.push_back(target);
+                }
+            }
+        }
+    };
+    visit(0);
+    Vector<ReservoirEntry> entries(allocator_);
+    for (uint64_t i = 0; i < frontier.size() and frontier.size() < ids_.size(); ++i) {
+        const auto source = frontier[i];
+        if (graph_->GetNeighborSize(ids_[source]) >= graph_->MaximumDegree()) {
+            continue;
+        }
+        read_reservoir(source, entries);
+        const ReservoirEntry* best = nullptr;
+        for (const auto& entry : entries) {
+            if (not seen[entry.neighbor] and (best == nullptr or entry.distance < best->distance)) {
+                best = &entry;
+            }
+        }
+        if (best == nullptr) {
+            continue;
+        }
+        neighbors.clear();
+        graph_->GetNeighbors(ids_[source], neighbors);
+        neighbors.push_back(ids_[best->neighbor]);
+        graph_->InsertNeighborsById(ids_[source], neighbors);
+        reused_graph_rows_[source] = 0;
+        certificate_rows_[source] = 0;
+        visit(best->neighbor);
+    }
+}
+
+void
+PiPNNPipeline::finalize_cached_graph() {
+    const uint64_t count = ids_.size();
+    // Strict tie order promises the same adjacency as full pruning. An extra
+    // bridge would survive later cache hits and invalidate that guarantee.
+    const bool check_reachability =
+        warm_build_ and not imported_cache_->strict_tie_order and not parameter_.cng_reverse and
+        not parameter_.adaptive_pruning and
+        (reusable_count_ != count or imported_cache_->SourceIdCount() != count);
+    if (source_ids_ == nullptr or (not check_reachability and exported_cache_ == nullptr)) {
         return;
     }
-    const uint64_t count = ids_.size();
-    auto snapshot = std::make_shared<PiPNNBuildCache>(allocator_);
-    snapshot->policy = cache_policy();
-    snapshot->fingerprints = std::move(fingerprints_);
-    snapshot->source_id_offsets.resize(count + 1, 0);
-    snapshot->inner_ids.resize(count);
-    snapshot->offsets.resize(count + 1, 0);
-    snapshot->graph_offsets.resize(count + 1, 0);
-    const bool capture_cng_final = parameter_.cng_reverse;
-    const bool has_cng_forward =
-        parameter_.cng_reverse and cng_forward_offsets_.size() == count + 1;
-    const bool reuse_cached_cng_forward =
-        parameter_.cng_reverse and not has_cng_forward and warm_build_ and reuse_graph_ and
-        imported_cache_ != nullptr and
-        imported_cache_->graph_offsets.size() == old_to_new_.size() + 1;
-    if (capture_cng_final) {
-        snapshot->has_cng_final = true;
-        snapshot->cng_final_offsets.resize(count + 1, 0);
-    }
-
     constexpr uint32_t missing = std::numeric_limits<uint32_t>::max();
     const uint64_t graph_cap = graph_->MaxCapacity();
     const bool use_identity = ids_is_identity_;
@@ -2030,6 +2140,31 @@ PiPNNPipeline::capture_cache() {
                          "PiPNN neighbor is missing from local IDs");
         return it->second;
     };
+
+    if (check_reachability) {
+        bridge_unreachable_rows(lookup_local_id);
+    }
+    if (exported_cache_ == nullptr) {
+        return;
+    }
+    auto snapshot = std::make_shared<PiPNNBuildCache>(allocator_);
+    snapshot->policy = cache_policy();
+    snapshot->fingerprints = std::move(fingerprints_);
+    snapshot->source_id_offsets.resize(count + 1, 0);
+    snapshot->inner_ids.resize(count);
+    snapshot->offsets.resize(count + 1, 0);
+    snapshot->graph_offsets.resize(count + 1, 0);
+    const bool capture_cng_final = parameter_.cng_reverse;
+    const bool has_cng_forward =
+        parameter_.cng_reverse and cng_forward_offsets_.size() == count + 1;
+    const bool reuse_cached_cng_forward =
+        parameter_.cng_reverse and not has_cng_forward and warm_build_ and reuse_graph_ and
+        imported_cache_ != nullptr and
+        imported_cache_->graph_offsets.size() == old_to_new_.size() + 1;
+    if (capture_cng_final) {
+        snapshot->has_cng_final = true;
+        snapshot->cng_final_offsets.resize(count + 1, 0);
+    }
 
     parallel_for(count, 256, [&](uint64_t begin, uint64_t end) {
         for (uint64_t source = begin; source < end; ++source) {
@@ -2096,31 +2231,7 @@ PiPNNPipeline::capture_cache() {
                             src_id.data(),
                             src_id.size());
             }
-            entries.clear();
-            if (warm_build_ and reuse_graph_ and seeded_rows_[source] == 0) {
-                const auto old = new_to_old_[source];
-                const auto& cache = *imported_cache_;
-                for (uint64_t edge = cache.offsets[old]; edge < cache.offsets[old + 1]; ++edge) {
-                    const auto target = old_to_new_[cache.targets[edge]];
-                    if (target != missing) {
-                        entries.emplace_back(target, cache.hashes[edge], cache.distances[edge]);
-                    }
-                }
-            } else if (not reservoir_states_.empty()) {
-                const auto src = static_cast<uint32_t>(source);
-                const uint16_t size = reservoir_states_[source].size;
-                const uint8_t* row_base = size > 0 ? res_row_base_or_null(src) : nullptr;
-                if (row_base != nullptr) {
-                    const auto* hashes_row = reinterpret_cast<const uint16_t*>(row_base);
-                    const auto* dists_row = reinterpret_cast<const uint16_t*>(
-                        row_base + res_stride_ * sizeof(uint16_t));
-                    const auto* neighbors_row = reinterpret_cast<const uint32_t*>(
-                        row_base + res_stride_ * (2ULL * sizeof(uint16_t)));
-                    for (uint16_t i = 0; i < size; ++i) {
-                        entries.emplace_back(neighbors_row[i], hashes_row[i], dists_row[i]);
-                    }
-                }
-            }
+            read_reservoir(static_cast<uint32_t>(source), entries);
             std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
                 return lhs.neighbor < rhs.neighbor;
             });
@@ -2260,7 +2371,13 @@ PiPNNPipeline::capture_cache() {
                     continue;
                 }
                 PiPNNRoute child_dst;
+                const auto checkpoint = new_leaf_to_old.size();
                 if (not self(self, src.children[i], child_dst)) {
+                    // A rejected subtree must not leave unreachable leaf memberships.
+                    while (new_leaf_to_old.size() > checkpoint) {
+                        old_leaf_to_new[new_leaf_to_old.back()] = missing;
+                        new_leaf_to_old.pop_back();
+                    }
                     continue;
                 }
                 dst.leaders.push_back(mapped);
@@ -2303,7 +2420,8 @@ PiPNNPipeline::capture_cache() {
                 snapshot->leaf_offsets[nl + 1] = snapshot->leaf_members.size();
                 const uint16_t old_age = imported_cache_->leaf_reuse_age[ol];
                 snapshot->leaf_reuse_age[nl] =
-                    new_size < old_size ? static_cast<uint16_t>(old_age + 1) : old_age;
+                    new_size < old_size ? std::min<uint32_t>(old_age + 1, MAX_LEAF_REUSE_AGE)
+                                        : old_age;
             }
         }
     }
@@ -3078,7 +3196,7 @@ PiPNNPipeline::prepare_active_sketches(const Vector<uint8_t>& active_mask) {
 }
 
 void
-PiPNNPipeline::assign_leaf_terminals(Leaves& leaves, uint32_t offset) const {
+PiPNNPipeline::assign_leaf_terminals(Leaves& leaves, uint32_t offset) {
     for (uint64_t i = 0; i < leaves.size(); ++i) {
         for (auto* terminal : leaves[i].terminals) {
             terminal->leaf = offset + static_cast<uint32_t>(i);
@@ -3185,7 +3303,13 @@ PiPNNPipeline::try_warm_partition(Leaves& out_leaves, Vector<uint8_t>& force_reb
                 continue;
             }
             PiPNNRoute child_dst;
+            const auto checkpoint = new_leaf_to_old.size();
             if (not self(self, src.children[i], child_dst)) {
+                // A rejected subtree must not leave unreachable leaf memberships.
+                while (new_leaf_to_old.size() > checkpoint) {
+                    old_leaf_to_new[new_leaf_to_old.back()] = missing;
+                    new_leaf_to_old.pop_back();
+                }
                 continue;
             }
             dst.leaders.push_back(mapped_leader);
@@ -3226,18 +3350,22 @@ PiPNNPipeline::try_warm_partition(Leaves& out_leaves, Vector<uint8_t>& force_reb
         leaf.reserve(end - begin);
         for (uint64_t pos = begin; pos < end; ++pos) {
             const uint32_t mapped = old_to_new_[cache.leaf_members[pos]];
-            if (mapped != missing) {
+            if (mapped == missing) {
+                continue;
+            }
+            ++survived_counts[nl];
+            // A row being routed again must not retain its old memberships as well.
+            if (cached_rows_[mapped] != 0) {
                 leaf.push_back(mapped);
                 covered_cached[mapped] = 1;
             }
         }
-        survived_counts[nl] = leaf.size();
         base_leaves.emplace_back(std::move(leaf));
     }
 
     Leaf to_route(allocator_);
     for (uint64_t i = 0; i < ids_.size(); ++i) {
-        if (cached_rows_[i] == 0 or covered_cached[i] == 0) {
+        if (covered_cached[i] == 0) {
             to_route.push_back(static_cast<uint32_t>(i));
         }
     }
@@ -3262,18 +3390,20 @@ PiPNNPipeline::try_warm_partition(Leaves& out_leaves, Vector<uint8_t>& force_reb
 
     // Collect terminal pointers per leaf so local splits can replace them cleanly.
     std::vector<std::vector<PiPNNRoute*>> terminals_by_leaf(surviving_leaf_count);
-    auto collect_terminals = [&](auto&& self, PiPNNRoute& node) -> void {
+    Vector<uint64_t> depths(surviving_leaf_count, UINT64_MAX, allocator_);
+    auto collect_terminals = [&](auto&& self, PiPNNRoute& node, uint64_t depth) -> void {
         if (node.children.empty()) {
             if (node.leaf < surviving_leaf_count) {
                 terminals_by_leaf[node.leaf].push_back(&node);
+                depths[node.leaf] = std::min(depths[node.leaf], depth);
             }
             return;
         }
         for (auto& child : node.children) {
-            self(self, child);
+            self(self, child, depth + 1);
         }
     };
-    collect_terminals(collect_terminals, remapped);
+    collect_terminals(collect_terminals, remapped, 0);
 
     out_leaves.clear();
     force_rebuild_leaf.clear();
@@ -3281,7 +3411,9 @@ PiPNNPipeline::try_warm_partition(Leaves& out_leaves, Vector<uint8_t>& force_reb
     for (uint64_t nl = 0; nl < surviving_leaf_count; ++nl) {
         if (base_leaves[nl].size() > parameter_.max_leaf_size) {
             PiPNNRoute replacement;
-            auto split_children = partition(&replacement, &base_leaves[nl], 0, false);
+            // Merged leaves can have several terminals. Match incremental Add by
+            // continuing at the shallowest terminal instead of replaying root fanout.
+            auto split_children = partition(&replacement, &base_leaves[nl], depths[nl], false);
             const auto base_offset = static_cast<uint32_t>(out_leaves.size());
             assign_leaf_terminals(split_children, base_offset);
             for (auto* term : terminals_by_leaf[nl]) {
@@ -3297,14 +3429,14 @@ PiPNNPipeline::try_warm_partition(Leaves& out_leaves, Vector<uint8_t>& force_reb
             for (auto* term : terminals_by_leaf[nl]) {
                 term->leaf = new_idx;
             }
-            const uint16_t next_age = static_cast<uint16_t>(old_ages[nl] + 1);
+            const uint32_t next_age = old_ages[nl] + 1;
             const bool low_survival =
                 old_sizes[nl] > 0 and survived_counts[nl] * 100 <
                                           old_sizes[nl] * MIN_LEAF_SURVIVAL_PERCENT;
             const bool drift_refresh = low_survival or next_age >= MAX_LEAF_REUSE_AGE;
             out_leaves.emplace_back(std::move(base_leaves[nl]));
             force_rebuild_leaf.push_back(drift_refresh ? 1 : 0);
-            build_leaf_ages_.push_back(drift_refresh ? 0 : next_age);
+            build_leaf_ages_.push_back(drift_refresh ? 0 : static_cast<uint16_t>(next_age));
         }
     }
 
@@ -5466,7 +5598,7 @@ PiPNNPipeline::cache_split_rows(const Leaves& leaves, std::vector<PiPNNCachedLea
         auto& child = children[s.child];
         const uint64_t n = leaves[s.child].size();
         auto* out = child.distances->Data() + s.begin * n;
-        if (codes_) {
+        if (codes_ != nullptr) {
             const auto ids = std::span<const InnerIdType>(child.targets);
             code_distances(*codes_, ids.subspan(s.begin, s.end - s.begin), ids, out, s.begin);
         } else {
