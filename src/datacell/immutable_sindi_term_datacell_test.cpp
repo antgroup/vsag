@@ -309,6 +309,58 @@ public:
 };
 }  // namespace
 
+TEST_CASE("Immutable SINDI full heap matches cancellable insertion across overlapping terms",
+          "[ut][SINDI][ImmutableSindiTermDataCell]") {
+    const bool prefilled = GENERATE(false, true);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto quantization = std::make_shared<QuantizationParams>();
+    MutableSindiTermDataCell staging(
+        4, 4, allocator.get(), SparseValueQuantizationType::FP32, quantization);
+    uint32_t terms[] = {1, 2};
+    float values[][2] = {{4, 1}, {3, 2}, {2, 6}, {1, 1}};
+    for (uint32_t id = 0; id < 4; ++id) {
+        SparseVector doc{2, terms, values[id]};
+        staging.InsertVector(doc, id);
+    }
+    ImmutableSindiTermDataCell cell(
+        4, 4, false, SparseValueQuantizationType::FP32, quantization, allocator.get());
+    cell.AppendWindow(staging.GetWindow(0));
+    float weights[] = {1, 1};
+    SparseVector query{2, terms, weights};
+    SINDISearchParameter search;
+    search.query_prune_ratio = 0;
+    auto computer = std::make_shared<SparseTermComputer>(query, search, allocator.get());
+    SindiQueryContext context(allocator.get());
+    std::array<float, 4> scores{};
+    cell.QueryWindow(scores.data(), 0, computer, true, context);
+    auto insert = [&](bool cancellable) {
+        auto dists = scores;
+        MaxHeap heap(allocator.get());
+        if (prefilled) {
+            heap.push({-1.0F, 0});
+            heap.push({-2.0F, 1});
+        }
+        InnerSearchParam param;
+        param.ef = param.topk = 2;
+        if (cancellable) {
+            param.scan_cancelled = [] { return false; };
+        }
+        REQUIRE_FALSE(cell.InsertHeapByWindow(
+            dists.data(), 0, computer, heap, param, 4, KNN_SEARCH, false, context));
+        for (float dist : dists) {
+            REQUIRE(dist == 0.0F);
+        }
+        REQUIRE(heap.size() == 2);
+        auto second = heap.top();
+        heap.pop();
+        REQUIRE(heap.top().second == 6);
+        REQUIRE(heap.top().first == -8.0F);
+        REQUIRE(second.first == -5.0F);
+        return second.second;
+    };
+    REQUIRE(insert(false) == insert(true));
+}
+
 TEST_CASE("Immutable SINDI insertion cancels candidate loops and keeps the last accepted result",
           "[ut][SINDI][ImmutableSindiTermDataCell][SINDIScanCancellation]") {
     const bool terms = GENERATE(false, true);
