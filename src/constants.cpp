@@ -120,6 +120,7 @@ const char* const PIPNN_PARAMETER_RESERVOIR_SIZE = "pipnn_reservoir_size";
 const char* const PIPNN_PARAMETER_ADAPTIVE_PRUNING = "pipnn_adaptive_pruning";
 const char* const PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP =
     "pipnn_adaptive_pruning_adjust_step";
+const char* const PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE = "pipnn_build_quantization_type";
 
 const char* const HNSW_PARAMETER_EF_RUNTIME = "ef_search";
 const char* const HNSW_PARAMETER_M = "max_degree";

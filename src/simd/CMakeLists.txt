@@ -14,6 +14,7 @@
 # limitations under the License.
 
 include (CheckCXXCompilerFlag)
+include (CheckCXXSourceCompiles)
 
 set (SIMD_SRCS
         generic.cpp
@@ -27,6 +28,8 @@ set (SIMD_SRCS
         sve.cpp
         simd.cpp
         simd_status.cpp
+        pipnn_sq8_scalar.cpp
+        pipnn_sq8_simd.cpp
         basic_func.cpp
         bit_simd.cpp
         fp32_simd.cpp
@@ -51,7 +54,23 @@ if (DIST_CONTAINS_AVX)
     set_source_files_properties (avx.cpp PROPERTIES COMPILE_FLAGS "-mavx -mf16c")
 endif ()
 if (DIST_CONTAINS_AVX2)
+    list (APPEND SIMD_SRCS pipnn_sq8_avx2.cpp)
+    set (_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+    set (CMAKE_REQUIRED_FLAGS "${_saved_req_flags} -mavx2 -mavxvnni")
+    check_cxx_source_compiles ("
+        #include <immintrin.h>
+        int main() {
+            __m256i a = _mm256_setzero_si256();
+            a = _mm256_dpbusd_epi32(a, a, a);
+            return _mm256_extract_epi32(a, 0);
+        }" PIPNN_COMPILER_AVX_VNNI_SUPPORTED)
+    set (CMAKE_REQUIRED_FLAGS "${_saved_req_flags}")
+    if (PIPNN_COMPILER_AVX_VNNI_SUPPORTED)
+        list (APPEND SIMD_SRCS pipnn_sq8_avx_vnni.cpp)
+        set_source_files_properties (pipnn_sq8_avx_vnni.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mavxvnni")
+    endif ()
     set_source_files_properties (avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -mf16c")
+    set_source_files_properties (pipnn_sq8_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2")
 endif ()
 
 set(AVX512_FLAGS "-mavx512f -mavx512cd -mavx512vl -mavx512bw -mavx512dq -mavx512ifma -mavx512vbmi")
@@ -64,13 +83,41 @@ if (COMPILER_SUPPORTS_AVX512ER)
     set(AVX512_FLAGS "${AVX512_FLAGS} -mavx512er")
 endif ()
 
+set (PIPNN_AVX512_FLAGS "-mavx512f -mavx512vl -mavx512bw -mavx512dq")
+
 if (DIST_CONTAINS_AVX512)
+    list (APPEND SIMD_SRCS pipnn_sq8_avx512.cpp)
     set_source_files_properties (
             avx512.cpp
             PROPERTIES
             COMPILE_FLAGS
             "${AVX512_FLAGS}"
     )
+    set_source_files_properties (
+            pipnn_sq8_avx512.cpp
+            PROPERTIES
+            COMPILE_FLAGS
+            "${PIPNN_AVX512_FLAGS}"
+    )
+    set (_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+    set (CMAKE_REQUIRED_FLAGS "${_saved_req_flags} ${PIPNN_AVX512_FLAGS} -mavx512vnni")
+    check_cxx_source_compiles ("
+        #include <immintrin.h>
+        int main() {
+            __m512i a = _mm512_setzero_si512();
+            a = _mm512_dpbusd_epi32(a, a, a);
+            return _mm_cvtsi128_si32(_mm512_castsi512_si128(a));
+        }" PIPNN_COMPILER_AVX512_VNNI_SUPPORTED)
+    set (CMAKE_REQUIRED_FLAGS "${_saved_req_flags}")
+    if (PIPNN_COMPILER_AVX512_VNNI_SUPPORTED)
+        list (APPEND SIMD_SRCS pipnn_sq8_avx512_vnni.cpp)
+        set_source_files_properties (
+                pipnn_sq8_avx512_vnni.cpp
+                PROPERTIES
+                COMPILE_FLAGS
+                "${PIPNN_AVX512_FLAGS} -mavx512vnni"
+        )
+    endif ()
 endif ()
 if (DIST_CONTAINS_AVX512VPOPCNTDQ)
     set(AVX512VPOPCNTDQ_FLAGS "${AVX512_FLAGS} -mavx512vpopcntdq")
@@ -90,7 +137,23 @@ if (DIST_CONTAINS_AMX)
     )
 endif ()
 if (DIST_CONTAINS_NEON)
-    set_source_files_properties (neon.cpp PROPERTIES COMPILE_FLAGS "-march=armv8-a")
+    list (APPEND SIMD_SRCS pipnn_sq8_neon.cpp)
+    set_source_files_properties (neon.cpp pipnn_sq8_neon.cpp PROPERTIES COMPILE_FLAGS "-march=armv8-a")
+    set (_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+    set (CMAKE_REQUIRED_FLAGS "${_saved_req_flags} -march=armv8.2-a+dotprod")
+    check_cxx_source_compiles ("
+        #include <arm_neon.h>
+        int main() {
+            uint32x4_t acc = vdupq_n_u32(0);
+            uint8x16_t v = vdupq_n_u8(1);
+            acc = vdotq_u32(acc, v, v);
+            return static_cast<int>(vgetq_lane_u32(acc, 0));
+        }" PIPNN_COMPILER_NEON_DOTPROD_SUPPORTED)
+    set (CMAKE_REQUIRED_FLAGS "${_saved_req_flags}")
+    if (PIPNN_COMPILER_NEON_DOTPROD_SUPPORTED)
+        list (APPEND SIMD_SRCS pipnn_sq8_neon_dotprod.cpp)
+        set_source_files_properties (pipnn_sq8_neon_dotprod.cpp PROPERTIES COMPILE_FLAGS "-march=armv8.2-a+dotprod")
+    endif ()
 endif ()
 if (DIST_CONTAINS_SVE)
     set_source_files_properties (sve.cpp PROPERTIES COMPILE_FLAGS "-march=armv8-a+sve")
@@ -117,10 +180,19 @@ endfunction ()
 simd_add_definitions (DIST_CONTAINS_SSE -DENABLE_SSE=1)
 simd_add_definitions (DIST_CONTAINS_AVX -DENABLE_AVX=1)
 simd_add_definitions (DIST_CONTAINS_AVX2 -DENABLE_AVX2=1)
+if (DIST_CONTAINS_AVX2 AND PIPNN_COMPILER_AVX_VNNI_SUPPORTED)
+    target_compile_definitions (simd PUBLIC ENABLE_PIPNN_AVX_VNNI=1)
+endif ()
 simd_add_definitions (DIST_CONTAINS_AVX512 -DENABLE_AVX512=1)
+if (DIST_CONTAINS_AVX512 AND PIPNN_COMPILER_AVX512_VNNI_SUPPORTED)
+    target_compile_definitions (simd PUBLIC ENABLE_PIPNN_AVX512_VNNI=1)
+endif ()
 simd_add_definitions (DIST_CONTAINS_AVX512VPOPCNTDQ -DENABLE_AVX512VPOPCNTDQ=1)
 simd_add_definitions (DIST_CONTAINS_AMX -DENABLE_AMX=1)
 simd_add_definitions (DIST_CONTAINS_NEON -DENABLE_NEON=1)
+if (DIST_CONTAINS_NEON AND PIPNN_COMPILER_NEON_DOTPROD_SUPPORTED)
+    target_compile_definitions (simd PUBLIC ENABLE_PIPNN_NEON_DOTPROD=1)
+endif ()
 simd_add_definitions (DIST_CONTAINS_SVE -DENABLE_SVE=1)
 
 target_link_libraries (simd
@@ -145,8 +217,14 @@ if (ENABLE_TESTS)
     if (DIST_CONTAINS_AVX2)
         target_compile_definitions (simd_test PRIVATE ENABLE_AVX2=1)
     endif ()
+    if (DIST_CONTAINS_AVX2 AND PIPNN_COMPILER_AVX_VNNI_SUPPORTED)
+        target_compile_definitions (simd_test PRIVATE ENABLE_PIPNN_AVX_VNNI=1)
+    endif ()
     if (DIST_CONTAINS_AVX512)
         target_compile_definitions (simd_test PRIVATE ENABLE_AVX512=1)
+    endif ()
+    if (DIST_CONTAINS_AVX512 AND PIPNN_COMPILER_AVX512_VNNI_SUPPORTED)
+        target_compile_definitions (simd_test PRIVATE ENABLE_PIPNN_AVX512_VNNI=1)
     endif ()
     if (DIST_CONTAINS_AVX512VPOPCNTDQ)
         target_compile_definitions (simd_test PRIVATE ENABLE_AVX512VPOPCNTDQ=1)
@@ -156,6 +234,9 @@ if (ENABLE_TESTS)
     endif ()
     if (DIST_CONTAINS_NEON)
         target_compile_definitions (simd_test PRIVATE ENABLE_NEON=1)
+    endif ()
+    if (DIST_CONTAINS_NEON AND PIPNN_COMPILER_NEON_DOTPROD_SUPPORTED)
+        target_compile_definitions (simd_test PRIVATE ENABLE_PIPNN_NEON_DOTPROD=1)
     endif ()
     target_link_libraries (simd_test PRIVATE Catch2::Catch2 unittest_deps)
     add_dependencies (simd_test Catch2)

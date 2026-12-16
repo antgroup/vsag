@@ -71,9 +71,17 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
       use_old_serial_format_(common_param.use_old_serial_format_) {
     this->support_duplicate_ = hgraph_param->support_duplicate;
     if (this->graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+        if (this->pipnn_param_.cng_reverse) {
+            CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                           "PiPNN Alpha-CNG reverse insertion requires L2");
+        }
         const bool valid_adaptive_metric = not this->pipnn_param_.adaptive_pruning or
                                            common_param.metric_ == MetricType::METRIC_TYPE_L2SQR;
         CHECK_ARGUMENT(valid_adaptive_metric, "PiPNN adaptive pruning only supports L2");
+        if (this->pipnn_param_.build_quantization_type == QUANTIZATION_TYPE_VALUE_SQ8_LOCAL) {
+            CHECK_ARGUMENT(common_param.dim_ <= 65535,
+                           "PiPNN sq8_local build quantization requires dimensions <= 65535");
+        }
         if (common_param.repr_ != RecordRepr::DENSE or
             common_param.data_type_ != DataTypes::DATA_TYPE_FLOAT) {
             throw VsagException(ErrorType::INVALID_ARGUMENT,

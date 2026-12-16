@@ -78,7 +78,7 @@ When `graph_type` is `pipnn` on HGraph, the following build parameters are also 
 The existing `alpha` field controls PiPNN's final robust pruning. `ef_construction` only tunes NSW
 and has no effect on PiPNN.
 
-HGraph additionally supports the experimental L2-only options `pipnn_adaptive_pruning` (default `false`) and `pipnn_adaptive_pruning_adjust_step` (default `0.06`). They adapt the final per-point pruning threshold during initial `Build`; see [HGraph adaptive PiPNN pruning](../indexes/hgraph.md). These options are not exposed by Pyramid.
+HGraph additionally supports `pipnn_build_quantization_type` (`"fp32"` default or `"sq8_local"` opt-in CPU SIMD 8-bit build quantization, requiring `dim <= 65535`), `pipnn_cng_reverse` (default `false`, L2 Alpha-CNG pruning and reverse edge insertion), and the experimental L2-only options `pipnn_adaptive_pruning` (default `false`) and `pipnn_adaptive_pruning_adjust_step` (default `0.06`); see [HGraph PiPNN options](../indexes/hgraph.md).
 
 At search time:
 

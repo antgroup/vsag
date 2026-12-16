@@ -72,6 +72,8 @@ auto result = index->KnnSearch(
 | `pipnn_reservoir_size` | int | `64` | 最终剪枝前每个点保留的候选槽数；实际容量至少为 `max_degree` |
 | `pipnn_adaptive_pruning` | bool | `false` | 实验性逐点动态 alpha，仅用于 PiPNN 最终剪枝，要求 L2 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | 调整步长；启用时要求有限、非负、`alpha - 2*step > 0`，且 `alpha + 3*step` 有限 |
+| `pipnn_cng_reverse` | bool | `false` | 启用 PiPNN 批量构图的平方 L2 Alpha-CNG 剪枝和反向插边。启用后，分叶参数默认取 `[10, 3]`，构图精度默认取 `sq8_local`。 |
+| `pipnn_build_quantization_type` | string | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与多指令集 SIMD 加速，要求 `dim <= 65535`，仅影响初始 `Build`） |
 | `use_reorder` | bool | `false` | 是否额外保留一份高精度副本用于精排 |
 | `precise_quantization_type` | string | `"fp32"` | 精排使用的量化类型（仅在 `use_reorder: true` 时生效） |
 | `base_pq_dim` | int | `1` | PQ 子空间数（`pq` / `pqfs` 时必填） |
@@ -107,6 +109,28 @@ HGraph 现有的路由层、向量存储、搜索、过滤、精排、增量 `Ad
 PiPNN，并通过查询验证每一份生成的图。
 
 PiPNN 仅适用于 HGraph；Pyramid 索引不支持 `graph_type: "pipnn"`。
+
+### PiPNN 的 Alpha-CNG 剪枝和反向插边
+
+对 L2 HGraph，在 `index_param` 中使用以下配置，以 SQ8 Local 生成候选，以 FP32 存储向量并检索。
+
+```json
+{
+  "graph_type": "pipnn",
+  "base_quantization_type": "fp32",
+  "use_reorder": false,
+  "max_degree": 70,
+  "pipnn_cng_reverse": true,
+  "pipnn_build_quantization_type": "sq8_local",
+  "pipnn_fanout": [10, 3],
+  "pipnn_leaf_neighbor_count": 5,
+  "pipnn_hash_plane_count": 12
+}
+```
+
+每个点在根层加入最近的 10 个分区，下一层在每个仍需拆分的分区中最多加入 3 个子分区。每片叶内进行双向 5-NN 选边，再通过 12 位方向哈希筛选候选。可显式指定分叶参数和构图精度来覆盖预设值。
+
+两轮剪枝都从输入向量重新计算平方 L2，初始 α 为 0.9，τ 为 0.02。正向剪枝以 0.05 为步长增大 α，目标邻居数为 35 和最大度中的较小值。反向插边遇到满度行时，以 0.1 为步长重新剪枝，目标为 `max_degree`。两轮使用相同的平方 L2 判定。满度行重剪枝后只写回选中的邻居，空出的槽位可用于后续反向边。只有正向图中的边会产生反向插边请求，构图器按目标点分组并按源点局部 ID 顺序处理，保证线程调度不影响最终结果。该模式使用独立的 α 调整规则，需关闭 `pipnn_adaptive_pruning`。
 
 ### 实验性 PiPNN 动态 alpha
 

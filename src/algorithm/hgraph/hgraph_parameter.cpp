@@ -138,10 +138,27 @@ HGraphParameter::FromJson(const JsonType& json) {
         }
     }
 
+    if (graph_json.Contains(PIPNN_PARAMETER_CNG_REVERSE)) {
+        const auto enabled = graph_json[PIPNN_PARAMETER_CNG_REVERSE];
+        CHECK_ARGUMENT(enabled.IsBool(), "pipnn_cng_reverse must be a boolean");
+        if (enabled.GetBool()) {
+            CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
+                           "pipnn_cng_reverse requires graph_type=pipnn");
+        }
+    }
     if (graph_json.Contains(PIPNN_PARAMETER_ADAPTIVE_PRUNING) and
         graph_json[PIPNN_PARAMETER_ADAPTIVE_PRUNING].GetBool()) {
         CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
                        "pipnn_adaptive_pruning requires graph_type=pipnn");
+    }
+    if (graph_json.Contains(PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE)) {
+        CHECK_ARGUMENT(graph_json[PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].IsString(),
+                       "PiPNN pipnn_build_quantization_type must be a string");
+        if (graph_json[PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].GetString() !=
+            QUANTIZATION_TYPE_VALUE_FP32) {
+            CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN,
+                           "pipnn_build_quantization_type requires graph_type=pipnn");
+        }
     }
 
     if (json.Contains(SUPPORT_DUPLICATE)) {
@@ -400,6 +417,7 @@ HGraphParameter::CheckCompatibility(const ParamPtr& other) const {
     CHECK_FIELD_EQ(*this, *p, deduplicate_storage);
     CHECK_FIELD_EQ(*this, *p, duplicate_distance_threshold);
     CHECK_FIELD_EQ(*this, *p, support_force_remove);
+    CHECK_FIELD_EQ(*this, *p, pipnn_param.cng_reverse);
     CHECK_FIELD_EQ(*this, *p, pipnn_param.adaptive_pruning);
     if (this->pipnn_param.adaptive_pruning) {
         CHECK_FIELD_EQ(*this, *p, graph_type);

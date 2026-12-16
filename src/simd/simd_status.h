@@ -27,11 +27,14 @@ public:
     bool dist_support_sse = false;
     bool dist_support_avx = false;
     bool dist_support_avx2 = false;
+    bool dist_support_avxvnni = false;
     bool dist_support_avx512f = false;
     bool dist_support_avx512dq = false;
     bool dist_support_avx512bw = false;
     bool dist_support_avx512vl = false;
+    bool dist_support_avx512vnni = false;
     bool dist_support_neon = false;
+    bool dist_support_neondotprod = false;
     bool dist_support_sve = false;
     bool dist_support_avx512vpopcntdq = false;
     bool dist_support_amx = false;
@@ -39,11 +42,14 @@ public:
     bool runtime_has_sse = false;
     bool runtime_has_avx = false;
     bool runtime_has_avx2 = false;
+    bool runtime_has_avxvnni = false;
     bool runtime_has_avx512f = false;
     bool runtime_has_avx512dq = false;
     bool runtime_has_avx512bw = false;
     bool runtime_has_avx512vl = false;
+    bool runtime_has_avx512vnni = false;
     bool runtime_has_neon = false;
+    bool runtime_has_neondotprod = false;
     bool runtime_has_sve = false;
     bool runtime_has_avx512vpopcntdq = false;
     bool runtime_has_amx = false;
@@ -51,24 +57,58 @@ public:
 
     static bool is_inited;
 
-    static inline void
+    static inline bool
     Init() {
-        if (is_inited) {
-            return;
-        }
-        is_inited = cpuinfo_initialize();
+        static const bool initialized = []() {
+            is_inited = cpuinfo_initialize();
+            return is_inited;
+        }();
+        return initialized;
+    }
+
+    static inline bool
+    RuntimeSupportsSSE() {
+        return Init() && cpuinfo_has_x86_sse4_1();
+    }
+
+    static inline bool
+    RuntimeSupportsAVX() {
+        return RuntimeSupportsSSE() && cpuinfo_has_x86_avx();
+    }
+
+    static inline bool
+    RuntimeSupportsAVX2() {
+        return RuntimeSupportsAVX() && cpuinfo_has_x86_avx2() && cpuinfo_has_x86_fma3() &&
+               cpuinfo_has_x86_popcnt();
+    }
+
+    static inline bool
+    RuntimeSupportsAVX512() {
+        return RuntimeSupportsAVX2() && cpuinfo_has_x86_avx512f() && cpuinfo_has_x86_avx512dq() &&
+               cpuinfo_has_x86_avx512bw() && cpuinfo_has_x86_avx512vl() &&
+               cpuinfo_has_x86_avx512cd();
     }
 
     static inline bool
     SupportAVX512() {
-        Init();
+        if (!Init()) {
+            return false;
+        }
         bool ret = false;
 #if defined(ENABLE_AVX512)
         ret = true;
 #endif
-        ret &= cpuinfo_has_x86_avx512f() & cpuinfo_has_x86_avx512dq() & cpuinfo_has_x86_avx512bw() &
-               cpuinfo_has_x86_avx512vl();
+        ret &= RuntimeSupportsAVX512();
         return ret;
+    }
+
+    static inline bool
+    SupportAVX512VNNI() {
+#if defined(ENABLE_PIPNN_AVX512_VNNI)
+        return SupportAVX512() && cpuinfo_has_x86_avx512vnni();
+#else
+        return false;
+#endif
     }
 
     static inline bool
@@ -103,13 +143,29 @@ public:
 
     static inline bool
     SupportAVX2() {
-        Init();
+        if (!Init()) {
+            return false;
+        }
         bool ret = false;
 #if defined(ENABLE_AVX2)
         ret = true;
 #endif
-        ret &= cpuinfo_has_x86_avx2();
+        ret &= RuntimeSupportsAVX2();
         return ret;
+    }
+
+    static inline bool
+    SupportAVXAndAVX2() {
+        return SupportAVX2();
+    }
+
+    static inline bool
+    SupportAVXVNNI() {
+#if defined(ENABLE_PIPNN_AVX_VNNI)
+        return SupportAVX2() && cpuinfo_has_x86_avxvnni();
+#else
+        return false;
+#endif
     }
 
     static inline bool
@@ -136,12 +192,24 @@ public:
 
     static inline bool
     SupportNEON() {
+        if (!Init()) {
+            return false;
+        }
         bool ret = false;
 #if defined(ENABLE_NEON)
         ret = true;
 #endif
         ret &= cpuinfo_has_arm_neon();
         return ret;
+    }
+
+    static inline bool
+    SupportNEONDotProd() {
+#if defined(ENABLE_PIPNN_NEON_DOTPROD)
+        return SupportNEON() && cpuinfo_has_arm_neon_dot();
+#else
+        return false;
+#endif
     }
 
     static inline bool
@@ -171,6 +239,11 @@ public:
     }
 
     [[nodiscard]] std::string
+    avxvnni() const {
+        return status_to_string(dist_support_avxvnni, runtime_has_avxvnni);
+    }
+
+    [[nodiscard]] std::string
     avx512f() const {
         return status_to_string(dist_support_avx512f, runtime_has_avx512f);
     }
@@ -191,8 +264,18 @@ public:
     }
 
     [[nodiscard]] std::string
+    avx512vnni() const {
+        return status_to_string(dist_support_avx512vnni, runtime_has_avx512vnni);
+    }
+
+    [[nodiscard]] std::string
     neon() const {
         return status_to_string(dist_support_neon, runtime_has_neon);
+    }
+
+    [[nodiscard]] std::string
+    neondotprod() const {
+        return status_to_string(dist_support_neondotprod, runtime_has_neondotprod);
     }
 
     [[nodiscard]] std::string
