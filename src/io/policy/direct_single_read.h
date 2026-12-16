@@ -35,10 +35,6 @@ class DirectReadBuffer {
 public:
     DirectReadBuffer() = default;
 
-    DirectReadBuffer(uint64_t requested_size, uint64_t requested_offset) {
-        Initialize(requested_size, requested_offset, Alignment());
-    }
-
     DirectReadBuffer(uint64_t requested_size, uint64_t requested_offset, uint64_t alignment) {
         Initialize(requested_size, requested_offset, alignment);
     }
@@ -74,11 +70,6 @@ public:
             other.Clear();
         }
         return *this;
-    }
-
-    void
-    Reset(uint64_t requested_size, uint64_t requested_offset) {
-        Reset(requested_size, requested_offset, Alignment());
     }
 
     void
