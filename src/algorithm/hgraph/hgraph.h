@@ -25,13 +25,13 @@
 #include <unordered_map>
 
 #include "../inner_index_interface.h"
+#include "algorithm/build_cache.h"
 #include "common.h"
 #include "datacell/attribute_inverted_interface.h"
 #include "datacell/clique_datacell.h"
 #include "datacell/flatten_interface.h"
 #include "datacell/graph_interface.h"
 #include "datacell/sparse_graph_datacell_parameter.h"
-#include "hgraph_cache.h"
 #include "hgraph_parameter.h"
 #include "impl/basic_optimizer.h"
 #include "impl/heap/distance_heap.h"
@@ -525,7 +525,13 @@ private:
     //   (3) build route graphs via ODescent over the sampled level ids.
     bool
     has_loaded_cache() const {
-        return this->cache_ != nullptr && not this->cache_->neighbors_.empty();
+        if (this->cache_ == nullptr) {
+            return false;
+        }
+        if (this->graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+            return not this->cache_->neighbors_.empty() || this->cache_->pipnn != nullptr;
+        }
+        return not this->cache_->neighbors_.empty();
     }
 
     /// Build from imported cache: warm-start, refine, and rebuild route graphs.
@@ -795,7 +801,8 @@ private:
 
     bool persist_source_id_{false};  // whether to persist source_id in serialization
 
-    std::unique_ptr<HGraphCache> cache_{nullptr};  // neighbor cache for warm-start build
+    std::unique_ptr<BuildCache> cache_{nullptr};  // neighbor cache for warm-start build
+    std::atomic<uint64_t> pipnn_cache_memory_{0};
 
     float build_cache_hit_rate_{-1.0F};     // cache hit rate from last cache-based build
     uint64_t build_cache_hit_nodes_{0};     // number of nodes with cache hit

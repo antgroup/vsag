@@ -325,7 +325,7 @@ HGraph::Build(const DatasetPtr& data) {
     this->build_cache_hit_rate_ = -1.0F;
     this->build_cache_hit_nodes_ = 0;
     this->build_cache_missed_nodes_ = 0;
-    if (this->has_loaded_cache()) {
+    if (this->has_loaded_cache() and graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
         if (this->storage_state_->deduplicate_storage_) {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
                                 "HGraph deduplicate_storage does not support build_with_cache");
@@ -333,13 +333,6 @@ HGraph::Build(const DatasetPtr& data) {
         // A previously exported cache has been imported via ImportCache().
         // Take the accelerated build path that warm-starts neighbours from
         // the cache and refines them, instead of building from scratch.
-        // PiPNN owns a one-shot parallel graph build, so it cannot be
-        // warm-started from an imported neighbour cache (same restriction as
-        // main, expressed inside the 1.0 control flow).
-        if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
-            throw VsagException(ErrorType::INVALID_ARGUMENT,
-                                "HGraph PiPNN does not support build_with_cache");
-        }
         auto ret = this->build_with_cache(data);
         if (use_elp_optimizer_) {
             elp_optimize();
@@ -587,7 +580,42 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                                         this->allocator_,
                                         this->thread_pool_.get(),
                                         this->build_thread_count_);
-        pipnn_builder.Build(bottom_graph_, inner_ids, pipnn_vectors);
+        std::vector<std::string> pipnn_sources;
+        if (source_id != nullptr) {
+            pipnn_sources.reserve(valid_indices.size());
+            for (const auto index : valid_indices) {
+                pipnn_sources.emplace_back(source_id[index]);
+            }
+        }
+        const bool cache_attempt = this->has_loaded_cache();
+        const auto imported_snapshot = cache_->pipnn;
+        auto refresh_cache_memory = [&]() {
+            pipnn_cache_memory_.store(
+                cache_->pipnn == nullptr ? 0 : cache_->pipnn->GetMemoryUsage(),
+                std::memory_order_release);
+            mark_memory_usage_dirty();
+        };
+        try {
+            pipnn_builder.Build(bottom_graph_,
+                                inner_ids,
+                                pipnn_vectors,
+                                source_id == nullptr ? nullptr : &pipnn_sources,
+                                imported_snapshot.get(),
+                                &cache_->pipnn);
+        } catch (...) {
+            refresh_cache_memory();
+            throw;
+        }
+        cache_->source_ids_.clear();
+        cache_->neighbors_.clear();
+        refresh_cache_memory();
+        if (cache_attempt) {
+            build_cache_hit_nodes_ = cache_->pipnn == nullptr ? 0 : cache_->pipnn->reused_rows;
+            build_cache_missed_nodes_ = inner_ids.size() - build_cache_hit_nodes_;
+            build_cache_hit_rate_ = inner_ids.empty() ? 0.0F
+                                                      : static_cast<float>(build_cache_hit_nodes_) /
+                                                            static_cast<float>(inner_ids.size());
+        }
         if (this->storage_state_->deduplicate_storage_ and not defer_persistent_codes) {
             materialize_storage();
         }
@@ -1726,6 +1754,12 @@ void
 HGraph::ImportCache(std::istream& in_stream) {
     IOStreamReader reader(in_stream);
     this->cache_->Deserialize(reader);
+    if (graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
+        this->cache_->pipnn.reset();
+    }
+    pipnn_cache_memory_.store(cache_->pipnn == nullptr ? 0 : cache_->pipnn->GetMemoryUsage(),
+                              std::memory_order_release);
+    mark_memory_usage_dirty();
 }
 
 void

@@ -211,6 +211,11 @@ PyramidParameters::FromJson(const JsonType& json) {
         this->support_duplicate = json[SUPPORT_DUPLICATE].GetBool();
     }
 
+    this->persist_source_id = false;
+    if (json.Contains(PYRAMID_PERSIST_SOURCE_ID_KEY)) {
+        this->persist_source_id = json[PYRAMID_PERSIST_SOURCE_ID_KEY].GetBool();
+    }
+
     this->has_hierarchies = false;
     this->hierarchies.clear();
     if (json.Contains(PYRAMID_HIERARCHIES)) {
@@ -268,6 +273,7 @@ PyramidParameters::ToJson() const {
     json[USE_REORDER_KEY].SetBool(this->use_reorder);
     json[INDEX_MIN_SIZE].SetInt(index_min_size);
     json[SUPPORT_DUPLICATE].SetBool(support_duplicate);
+    json[PYRAMID_PERSIST_SOURCE_ID_KEY].SetBool(persist_source_id);
     if (this->use_reorder) {
         json[PRECISE_CODES_KEY].SetJson(precise_codes_param->ToJson());
     }
@@ -343,6 +349,7 @@ PyramidParameters::CheckCompatibility(const ParamPtr& other) const {
     }
     CHECK_FIELD_EQ(*this, *p, index_min_size);
     CHECK_FIELD_EQ(*this, *p, support_duplicate);
+    CHECK_FIELD_EQ(*this, *p, persist_source_id);
     return true;
 }
 

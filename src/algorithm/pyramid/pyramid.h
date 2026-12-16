@@ -29,6 +29,7 @@
 #include "impl/searcher/basic_searcher.h"
 #include "index_feature_list.h"
 #include "io/memory_io/memory_io_parameter.h"
+#include "pyramid_build_cache.h"
 #include "pyramid_zparameters.h"
 #include "quantization/fp32_quantizer_parameter.h"
 #include "query_context.h"
@@ -38,8 +39,10 @@ namespace vsag {
 
 class IndexNode;
 using SearchFunc = std::function<DistHeapPtr(const IndexNode* node, const VisitedListPtr& vl)>;
-using GraphBuildFunc =
-    std::function<void(GraphInterfacePtr& graph, const Vector<InnerIdType>& ids, uint32_t level)>;
+using GraphBuildFunc = std::function<void(GraphInterfacePtr& graph,
+                                          const Vector<InnerIdType>& ids,
+                                          uint32_t level,
+                                          const std::string& node_path)>;
 
 std::vector<std::string>
 split(const std::string& str, char delimiter);
@@ -65,7 +68,11 @@ public:
 
     /// Build the internal graph using a batch builder selected by the caller.
     void
-    Build(const GraphBuildFunc& build_graph);
+    Build(const GraphBuildFunc& build_graph, const std::string& node_path = {});
+
+    void
+    CollectGraphNodes(const std::string& current_path,
+                      std::vector<std::pair<std::string, IndexNode*>>& out);
 
     /// Allocate the graph storage if not yet done.
     void
@@ -136,9 +143,11 @@ public:
           odescent_param_(pyramid_param->odescent_param),
           hierarchies_(common_param.allocator_.get()),
           support_duplicate_(pyramid_param->support_duplicate),
+          persist_source_id_(pyramid_param->persist_source_id),
           graph_type_(pyramid_param->graph_type),
           pipnn_param_(pyramid_param->pipnn_param),
-          index_min_size_(pyramid_param->index_min_size) {
+          index_min_size_(pyramid_param->index_min_size),
+          cache_(std::make_unique<PyramidBuildCache>(common_param.allocator_.get())) {
         if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
             if (common_param.repr_ != RecordRepr::DENSE or
                 common_param.data_type_ != DataTypes::DATA_TYPE_FLOAT) {
@@ -267,6 +276,18 @@ public:
     Serialize(StreamWriter& writer) const override;
 
     void
+    ExportCache(std::ostream& out_stream) const override;
+
+    void
+    ImportCache(std::istream& in_stream) override;
+
+    [[nodiscard]] uint64_t
+    GetMemoryUsage() const override;
+
+    [[nodiscard]] std::unordered_map<std::string, uint64_t>
+    GetMemoryUsageDetail() const override;
+
+    void
     SetImmutable() override;
 
     void
@@ -305,6 +326,20 @@ private:
 
     void
     deserialize_hierarchies(StreamReader& reader, const JsonType& basic_info);
+
+    void
+    serialize_source_id_table(StreamWriter& writer) const;
+
+    void
+    deserialize_source_id_table(StreamReader& reader);
+
+    bool
+    has_loaded_cache() const {
+        return cache_ != nullptr && not cache_->Empty();
+    }
+
+    void
+    fulfill_cache(PyramidBuildCache& cache_snapshot) const;
 
     /// One named hierarchy with its own root IndexNode and build parameters.
     struct Hierarchy {
@@ -403,6 +438,7 @@ private:
     int64_t cur_element_count_{0};                       // number of vectors currently stored
     std::atomic<int64_t> delete_count_{0};               // number of deleted vectors
     bool support_duplicate_{false};                      // whether to allow duplicate ids
+    bool persist_source_id_{false};                      // whether to persist source_id table
 
     mutable std::shared_mutex resize_mutex_;        // guards resize operations
     std::mutex cur_element_count_mutex_;            // guards cur_element_count_ updates
@@ -416,6 +452,14 @@ private:
 
     uint32_t index_min_size_{0};  // min node size before graph is built
     bool immutable_{false};       // true after SetImmutable()
+
+    std::unique_ptr<PyramidBuildCache> cache_{nullptr};
+    std::atomic<uint64_t> pipnn_cache_memory_{0};
+    float build_cache_hit_rate_{-1.0F};
+    uint64_t build_cache_hit_nodes_{0};
+    uint64_t build_cache_missed_nodes_{0};
+    uint64_t build_cache_hit_memberships_{0};
+    uint64_t build_cache_missed_memberships_{0};
 };
 
 }  // namespace vsag

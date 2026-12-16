@@ -107,6 +107,7 @@ Build-time parameters live under `index_param`.
 | `precise_quantization_type` | string | `"fp32"` | Quantizer for reordering. |
 | `index_min_size` | int | `0` | Minimum sub-index size; smaller groups fall back to scan. |
 | `support_duplicate` | bool | `false` | Allow duplicate ids. |
+| `persist_source_id` | bool | `false` | Persist `SourceID` values in serialized Pyramid indexes for build-cache workflows. |
 | `build_thread_count` | int | `1` | Threads used for parallel build. |
 | `hierarchies` | array | `[]` | Named hierarchy definitions. Each element is either a string (inherits all top-level params) or an object with `name` and optional overrides (`max_degree`, `ef_construction`, `alpha`, `no_build_levels`, `index_min_size`). When present, multi-hierarchy mode is activated and each hierarchy maintains its own independent path tree. |
 
@@ -139,6 +140,16 @@ Enabled policies require finite `alpha >= 1`, a finite nonnegative step, `alpha 
 finite `alpha + 3*step`. A zero step preserves fixed-alpha PiPNN selection. Loading an enabled
 index requires matching policy, base alpha, step, and hierarchy configuration. Older indexes
 without the fields default to disabled; rebuild to change policy.
+
+### PiPNN build cache
+
+For `graph_type: "pipnn"` with FP32 inputs and unique non-empty `SourceID` values, `ExportCache()`
+and `ImportCache()` persist and reuse per-node PiPNN reservoir candidates and final graph rows
+across rebuilds with high Source-ID overlap. Set `persist_source_id: true` to retain `SourceID`
+mappings across index serialization. `GetStats()` reports `pipnn_build` and build-cache hit
+counters, and `GetMemoryUsageDetail()` includes `"pipnn_build_cache"`. On the `1.0` branch,
+Pyramid `ExportCache()` and `ImportCache()` are scoped to `graph_type: "pipnn"` (`nsw` and
+`odescent` return `UNSUPPORTED_INDEX_OPERATION`).
 
 ## Search parameters
 

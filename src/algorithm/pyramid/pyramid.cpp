@@ -36,6 +36,7 @@
 namespace vsag {
 
 const static float RADIUS_EPSILON = 1.1F;
+static constexpr uint64_t SOURCE_ID_TABLE_MAGIC = 0x534F555243454944ULL;  // "SOURCEID"
 
 std::vector<std::string>
 split(const std::string& str, char delimiter) {
@@ -125,19 +126,56 @@ IndexNode::Build(ODescent& odescent) {
 }
 
 void
-IndexNode::Build(const GraphBuildFunc& build_graph) {
+IndexNode::Build(const GraphBuildFunc& build_graph, const std::string& node_path) {
     std::unique_lock lock(mutex_);
     if (not ids_.empty()) {
         Init();
     }
     if (status_ == Status::GRAPH && not ids_.empty()) {
-        build_graph(graph_, ids_, level_);
+        build_graph(graph_, ids_, level_, node_path);
         entry_point_ =
             graph_->GetDuplicateTracker() != nullptr ? graph_->GetGroupId(ids_[0]) : ids_[0];
         Vector<InnerIdType>(allocator_).swap(ids_);
     }
     for (const auto& item : children_) {
-        item.second->Build(build_graph);
+        std::string child_path;
+        if (node_path.empty()) {
+            child_path = item.first;
+        } else {
+            child_path.reserve(node_path.size() + 1 + item.first.size());
+            child_path.append(node_path);
+            child_path.push_back('/');
+            child_path.append(item.first);
+        }
+        item.second->Build(build_graph, child_path);
+    }
+}
+
+void
+IndexNode::CollectGraphNodes(const std::string& current_path,
+                             std::vector<std::pair<std::string, IndexNode*>>& out) {
+    std::vector<std::pair<std::string, IndexNode*>> children_snapshot;
+    {
+        std::shared_lock lock(mutex_);
+        if (status_ == Status::GRAPH and graph_ != nullptr) {
+            out.emplace_back(current_path, this);
+        }
+        children_snapshot.reserve(children_.size());
+        for (const auto& [segment, child] : children_) {
+            std::string child_path;
+            if (current_path.empty()) {
+                child_path = segment;
+            } else {
+                child_path.reserve(current_path.size() + 1 + segment.size());
+                child_path.append(current_path);
+                child_path.push_back('/');
+                child_path.append(segment);
+            }
+            children_snapshot.emplace_back(std::move(child_path), child.get());
+        }
+    }
+    for (const auto& [child_path, child_ptr] : children_snapshot) {
+        child_ptr->CollectGraphNodes(child_path, out);
     }
 }
 
@@ -336,12 +374,17 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
     }
 
     if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+        const bool cache_attempt = has_loaded_cache();
+        auto next_cache = std::make_unique<PyramidBuildCache>(allocator_);
+        Vector<uint8_t> global_hits(static_cast<uint64_t>(data_num), 0, allocator_);
         Vector<const float*> rows(allocator_);
         rows.reserve(static_cast<uint64_t>(data_num));
         for (const auto input_index : input_indices) {
             rows.emplace_back(data_vectors + static_cast<uint64_t>(input_index) * dim_);
         }
-        for (const auto& [hname, hierarchy] : hierarchies_) {
+        for (const auto& entry : hierarchies_) {
+            const auto& hname = entry.first;
+            const auto& hierarchy = entry.second;
             auto pipnn_parameter = pipnn_param_;
             pipnn_parameter.alpha = hierarchy->alpha;
             PiPNNGraphBuilder pipnn_builder(pipnn_parameter,
@@ -350,17 +393,64 @@ Pyramid::build_by_batch_graph(const DatasetPtr& base) {
                                             allocator_,
                                             this->thread_pool_.get(),
                                             this->build_thread_count_);
-            GraphBuildFunc build_graph =
-                [&](GraphInterfacePtr& graph, const Vector<InnerIdType>& ids, uint32_t /*level*/) {
-                    Vector<const float*> node_rows(allocator_);
-                    node_rows.reserve(ids.size());
+            GraphBuildFunc build_graph = [&](GraphInterfacePtr& graph,
+                                             const Vector<InnerIdType>& ids,
+                                             uint32_t /*level*/,
+                                             const std::string& node_path) {
+                Vector<const float*> node_rows(allocator_);
+                node_rows.reserve(ids.size());
+                for (const auto id : ids) {
+                    node_rows.emplace_back(rows[id]);
+                }
+                graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
+                std::vector<std::string> node_sources;
+                if (source_ids != nullptr) {
+                    node_sources.reserve(ids.size());
                     for (const auto id : ids) {
-                        node_rows.emplace_back(rows[id]);
+                        node_sources.emplace_back(source_ids[input_indices[id]]);
                     }
-                    graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
-                    pipnn_builder.Build(graph, ids, node_rows);
-                };
+                }
+                const auto* imported_graph =
+                    cache_ == nullptr ? nullptr : cache_->GetGraphCache(hname, node_path);
+                const PiPNNBuildCache* imported_snapshot =
+                    imported_graph == nullptr ? nullptr : imported_graph->pipnn.get();
+                auto& target_graph_cache = next_cache->CreateGraphCache(hname, node_path);
+                pipnn_builder.Build(graph,
+                                    ids,
+                                    node_rows,
+                                    source_ids == nullptr ? nullptr : &node_sources,
+                                    imported_snapshot,
+                                    &target_graph_cache.pipnn);
+                if (cache_attempt) {
+                    const auto hits = target_graph_cache.pipnn == nullptr
+                                          ? 0
+                                          : target_graph_cache.pipnn->reused_rows;
+                    build_cache_hit_memberships_ += hits;
+                    build_cache_missed_memberships_ += ids.size() - hits;
+                    if (target_graph_cache.pipnn != nullptr) {
+                        const auto& mask = target_graph_cache.pipnn->reuse_mask;
+                        for (uint64_t row = 0; row < mask.size(); ++row) {
+                            if (mask[row] != 0 and global_hits[ids[row]] == 0) {
+                                global_hits[ids[row]] = 1;
+                                ++build_cache_hit_nodes_;
+                            }
+                        }
+                    }
+                    build_cache_missed_nodes_ =
+                        static_cast<uint64_t>(data_num) - build_cache_hit_nodes_;
+                    build_cache_hit_rate_ = data_num == 0
+                                                ? 0.0F
+                                                : static_cast<float>(build_cache_hit_nodes_) /
+                                                      static_cast<float>(data_num);
+                }
+            };
             hierarchy->root->Build(build_graph);
+        }
+        cache_ = std::move(next_cache);
+        pipnn_cache_memory_.store(cache_->GetPiPNNMemoryUsage(), std::memory_order_release);
+        if (cache_attempt and build_cache_hit_rate_ < 0.0F) {
+            build_cache_missed_nodes_ = static_cast<uint64_t>(data_num);
+            build_cache_hit_rate_ = 0.0F;
         }
     } else {
         auto codes = use_reorder_ ? precise_codes_ : base_codes_;
@@ -591,6 +681,7 @@ Pyramid::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
 void
 Pyramid::Serialize(StreamWriter& writer) const {
     label_table_->Serialize(writer);
+    serialize_source_id_table(writer);
     base_codes_->Serialize(writer);
     if (use_reorder_) {
         precise_codes_->Serialize(writer);
@@ -684,6 +775,41 @@ Pyramid::serialize_hierarchies(StreamWriter& writer) const {
 }
 
 void
+Pyramid::serialize_source_id_table(StreamWriter& writer) const {
+    if (not persist_source_id_) {
+        return;
+    }
+    const auto& source_ids = label_table_->GetSourceIdTableRef();
+    StreamWriter::WriteObj(writer, SOURCE_ID_TABLE_MAGIC);
+    StreamWriter::WriteObj(writer, static_cast<uint64_t>(source_ids.size()));
+    for (const auto& source_id : source_ids) {
+        StreamWriter::WriteString(writer, source_id);
+    }
+}
+
+void
+Pyramid::deserialize_source_id_table(StreamReader& reader) {
+    if (not persist_source_id_) {
+        return;
+    }
+    uint64_t magic = 0;
+    StreamReader::ReadObj(reader, magic);
+    if (magic != SOURCE_ID_TABLE_MAGIC) {
+        throw VsagException(ErrorType::READ_ERROR, "missing Pyramid source_id_table marker");
+    }
+    uint64_t count = 0;
+    StreamReader::ReadObj(reader, count);
+    if (count > label_table_->label_table_.size()) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT, "corrupted Pyramid source_id_table count");
+    }
+    Vector<std::string> source_ids(count, std::string{}, allocator_);
+    for (uint64_t i = 0; i < count; ++i) {
+        source_ids[i] = StreamReader::ReadString(reader);
+    }
+    label_table_->ReplaceSourceIdTable(std::move(source_ids));
+}
+
+void
 Pyramid::serialize_streaming_body(StreamWriter& writer) const {
     auto label_tag = static_cast<uint32_t>(StreamSerializationTag::LABEL_TABLE);
     auto base_tag = static_cast<uint32_t>(StreamSerializationTag::BASE_CODES);
@@ -692,6 +818,7 @@ Pyramid::serialize_streaming_body(StreamWriter& writer) const {
     WriteStreamingBlock(
         writer, label_tag, StreamSerializationTagCritical(label_tag), [this](StreamWriter& w) {
             this->label_table_->Serialize(w);
+            this->serialize_source_id_table(w);
         });
     WriteStreamingBlock(
         writer, base_tag, StreamSerializationTagCritical(base_tag), [this](StreamWriter& w) {
@@ -799,6 +926,7 @@ Pyramid::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) 
             case StreamSerializationTag::LABEL_TABLE:
                 ReadSeekableBlockPayload(block_reader, block_header, [this](StreamReader& block) {
                     this->label_table_->Deserialize(block);
+                    this->deserialize_source_id_table(block);
                 });
                 this->delete_count_.store(
                     static_cast<int64_t>(this->label_table_->GetAllDeletedIds().size()),
@@ -890,6 +1018,7 @@ Pyramid::Deserialize(StreamReader& reader) {
         &reader, std::numeric_limits<uint64_t>::max(), this->allocator_);
 
     label_table_->Deserialize(buffer_reader);
+    deserialize_source_id_table(buffer_reader);
     delete_count_.store(static_cast<int64_t>(label_table_->GetAllDeletedIds().size()),
                         std::memory_order_relaxed);
     base_codes_->Deserialize(buffer_reader);
@@ -1145,7 +1274,8 @@ static const std::string HGRAPH_PARAMS_TEMPLATE =
         "{EF_CONSTRUCTION_KEY}": 400,
         "{NO_BUILD_LEVELS}":[],
         "{INDEX_MIN_SIZE}": 0,
-        "{SUPPORT_DUPLICATE}": false
+        "{SUPPORT_DUPLICATE}": false,
+        "{PYRAMID_PERSIST_SOURCE_ID_KEY}": false
     })";
 
 ParamPtr
@@ -1197,7 +1327,8 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
          {GRAPH_KEY, PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE}},
         {PYRAMID_INDEX_MIN_SIZE, {INDEX_MIN_SIZE}},
         {PYRAMID_SUPPORT_DUPLICATE, {SUPPORT_DUPLICATE}},
-        {PYRAMID_SUPPORT_DUPLICATE, {GRAPH_KEY, SUPPORT_DUPLICATE}}};
+        {PYRAMID_SUPPORT_DUPLICATE, {GRAPH_KEY, SUPPORT_DUPLICATE}},
+        {PYRAMID_PERSIST_SOURCE_ID, {PYRAMID_PERSIST_SOURCE_ID_KEY}}};
 
     std::string str = format_map(HGRAPH_PARAMS_TEMPLATE, DEFAULT_MAP);
     auto inner_json = JsonType::Parse(str);
@@ -1224,6 +1355,11 @@ Pyramid::Build(const DatasetPtr& base) {
     CHECK_ARGUMENT(input_count >= 0, "Pyramid input count must be non-negative");
     CHECK_ARGUMENT(GetNumElements() == 0, "index is not empty");
     CHECK_ARGUMENT(cur_element_count_ == 0, "index is not empty");
+    build_cache_hit_rate_ = -1.0F;
+    build_cache_hit_nodes_ = 0;
+    build_cache_missed_nodes_ = 0;
+    build_cache_hit_memberships_ = 0;
+    build_cache_missed_memberships_ = 0;
     if (input_count == 0) {
         return {};
     }
@@ -1629,6 +1765,131 @@ Pyramid::check_and_init_raw_vector(const FlattenInterfaceParamPtr& raw_vector_pa
     has_raw_vector_ = true;
 }
 
+uint64_t
+Pyramid::GetMemoryUsage() const {
+    return InnerIndexInterface::GetMemoryUsage() +
+           pipnn_cache_memory_.load(std::memory_order_acquire);
+}
+
+std::unordered_map<std::string, uint64_t>
+Pyramid::GetMemoryUsageDetail() const {
+    std::shared_lock resize_lock(resize_mutex_);
+    std::unordered_map<std::string, uint64_t> memory_usage;
+    memory_usage["pipnn_build_cache"] = pipnn_cache_memory_.load(std::memory_order_acquire);
+    memory_usage["points_mutex"] = points_mutex_ == nullptr ? 0 : points_mutex_->GetMemoryUsage();
+    memory_usage["pool"] = pool_ == nullptr ? 0 : pool_->GetMemoryUsage();
+    memory_usage["label_table"] = label_table_ == nullptr ? 0 : label_table_->GetMemoryUsage();
+    memory_usage["base_codes"] = base_codes_ == nullptr ? 0 : base_codes_->GetMemoryUsage();
+    if (use_reorder_ and precise_codes_ != nullptr) {
+        memory_usage["precise_codes"] = precise_codes_->GetMemoryUsage();
+    }
+    if (create_new_raw_vector_ and raw_vector_ != nullptr) {
+        memory_usage["raw_vector"] = raw_vector_->GetMemoryUsage();
+    }
+    return memory_usage;
+}
+
+void
+Pyramid::fulfill_cache(PyramidBuildCache& cache_snapshot) const {
+    std::shared_lock resize_lock(resize_mutex_);
+    const auto& source_id_table = label_table_->GetSourceIdTableRef();
+    if (source_id_table.empty()) {
+        return;
+    }
+
+    UnorderedSet<std::string> seen_source_ids(allocator_);
+    seen_source_ids.reserve(source_id_table.size());
+    for (const auto& source_id : source_id_table) {
+        if (source_id.empty()) {
+            continue;
+        }
+        if (not seen_source_ids.emplace(source_id).second) {
+            logger::warn("[pyramid_build_cache] skip export because source_id is duplicated");
+            return;
+        }
+    }
+
+    for (const auto& [hname, h_ptr] : hierarchies_) {
+        std::vector<std::pair<std::string, IndexNode*>> graph_nodes;
+        h_ptr->root->CollectGraphNodes(std::string{}, graph_nodes);
+        for (const auto& [node_path, gnode] : graph_nodes) {
+            std::shared_lock lock(gnode->mutex_);
+            auto graph_ids = gnode->graph_->GetIds();
+            if (graph_ids.empty()) {
+                continue;
+            }
+            BuildCache graph_cache(allocator_);
+            UnorderedMap<InnerIdType, InnerIdType> global_to_local(allocator_);
+            global_to_local.reserve(graph_ids.size());
+            for (auto inner_id : graph_ids) {
+                if (static_cast<uint64_t>(inner_id) >= source_id_table.size()) {
+                    continue;
+                }
+                const auto& sid = source_id_table[inner_id];
+                if (sid.empty()) {
+                    continue;
+                }
+                const auto local_id = static_cast<InnerIdType>(graph_cache.source_ids_.size());
+                graph_cache.source_ids_.push_back(sid);
+                global_to_local.emplace(inner_id, local_id);
+            }
+            Vector<InnerIdType> neighbors(allocator_);
+            for (auto inner_id : graph_ids) {
+                const auto self_it = global_to_local.find(inner_id);
+                if (self_it == global_to_local.end()) {
+                    continue;
+                }
+                const auto& sid = graph_cache.source_ids_[self_it->second];
+                auto [it, _] =
+                    graph_cache.neighbors_.try_emplace(sid, Vector<InnerIdType>(allocator_));
+                auto& cached = it.value();
+                cached.push_back(self_it->second);
+                neighbors.clear();
+                gnode->graph_->GetNeighbors(inner_id, neighbors);
+                for (auto neighbor : neighbors) {
+                    const auto nb_it = global_to_local.find(neighbor);
+                    if (nb_it != global_to_local.end()) {
+                        cached.push_back(nb_it->second);
+                    }
+                }
+            }
+            const auto* retained_cache = cache_->GetGraphCache(hname, node_path);
+            if (not graph_cache.neighbors_.empty() or
+                (retained_cache != nullptr and retained_cache->pipnn != nullptr)) {
+                auto& target_cache = cache_snapshot.CreateGraphCache(hname, node_path);
+                if (retained_cache != nullptr) {
+                    target_cache.pipnn = retained_cache->pipnn;
+                }
+                target_cache.source_ids_ = std::move(graph_cache.source_ids_);
+                target_cache.neighbors_ = std::move(graph_cache.neighbors_);
+            }
+        }
+    }
+}
+
+void
+Pyramid::ExportCache(std::ostream& out_stream) const {
+    if (graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "Pyramid ExportCache on 1.0 only supports graph_type=pipnn");
+    }
+    IOStreamWriter writer(out_stream);
+    PyramidBuildCache cache_snapshot(allocator_);
+    this->fulfill_cache(cache_snapshot);
+    cache_snapshot.Serialize(writer);
+}
+
+void
+Pyramid::ImportCache(std::istream& in_stream) {
+    if (graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "Pyramid ImportCache on 1.0 only supports graph_type=pipnn");
+    }
+    IOStreamReader reader(in_stream);
+    this->cache_->Deserialize(reader);
+    pipnn_cache_memory_.store(cache_->GetPiPNNMemoryUsage(), std::memory_order_release);
+}
+
 std::string
 Pyramid::GetStats() const {
     AnalyzerParam analyzer_param(allocator_);
@@ -1637,6 +1898,16 @@ Pyramid::GetStats() const {
     analyzer_param.search_params = R"({"pyramid": {"ef_search": 500}})";
     auto analyzer = CreateAnalyzer(this, analyzer_param);
     JsonType stats = analyzer->GetStats();
+    if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+        stats["pipnn_build"].SetJson(cache_->GetPiPNNBuildStats());
+    }
+    if (build_cache_hit_rate_ >= 0.0F) {
+        stats["build_cache_hit_rate"].SetFloat(build_cache_hit_rate_);
+        stats["build_cache_hit_nodes"].SetUint64(build_cache_hit_nodes_);
+        stats["build_cache_missed_nodes"].SetUint64(build_cache_missed_nodes_);
+        stats["build_cache_hit_memberships"].SetUint64(build_cache_hit_memberships_);
+        stats["build_cache_missed_memberships"].SetUint64(build_cache_missed_memberships_);
+    }
     return stats.Dump(4);
 }
 

@@ -279,7 +279,9 @@ SparseGraphDataCell::MergeOther(GraphInterfacePtr other, uint64_t bias) {
 
 Vector<InnerIdType>
 SparseGraphDataCell::GetIds() const {
+    std::shared_lock rlock(neighbors_map_mutex_);
     Vector<InnerIdType> ids(allocator_);
+    ids.reserve(neighbors_.size());
     for (const auto& item : neighbors_) {
         ids.push_back(item.first);
     }

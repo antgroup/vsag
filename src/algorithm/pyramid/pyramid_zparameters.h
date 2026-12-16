@@ -82,6 +82,7 @@ public:
     uint32_t index_min_size{0};
 
     bool support_duplicate{false};
+    bool persist_source_id{false};
     bool has_hierarchies{false};
 };
 
