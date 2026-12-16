@@ -521,12 +521,20 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                     QueryProfileTimer part_timer(profile_search ? &part_stats->wall_ns : nullptr);
                     auto param = request.search;
                     param.ef = part.capacity;
-                    param.scan_cancelled = [&state, checks = uint32_t{0}]() mutable {
-                        // Callback stop is exact; amortize deadline clock reads.
-                        return (++checks % 32 == 0) ? state.Stopped()
-                                                    : state.stop.load(std::memory_order_relaxed) !=
-                                                          SindiParallelState::Stop::NONE;
-                    };
+                    // Unfiltered term-list KNN can poll at window boundaries when there
+                    // is no deadline. An empty callback selects the full-heap fast path.
+                    if (state.user_filter || slot.filter ||
+                        state.deadline != SindiParallelState::Clock::time_point::max() ||
+                        param.distance_threshold || param.reasoning_ctx ||
+                        state.clear_window_scratch || !request.use_term_lists) {
+                        param.scan_cancelled = [&state, checks = uint32_t{0}]() mutable {
+                            // Keep callback stops exact and amortize deadline checks.
+                            return (++checks % 32 == 0)
+                                       ? state.Stopped()
+                                       : state.stop.load(std::memory_order_relaxed) !=
+                                             SindiParallelState::Stop::NONE;
+                        };
+                    }
                     param.is_inner_id_allowed = slot.filter;
                     const auto end = std::min(part.end, part.cursor + 4);
                     while (part.cursor < end and not state.Stopped()) {
