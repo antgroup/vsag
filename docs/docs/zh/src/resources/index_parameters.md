@@ -58,8 +58,7 @@ MCI 维护参数包括 `mci_incremental_degree_min`、`mci_incremental_degree_n_
 
 ### PiPNN 构建参数
 
-当 HGraph 的 `graph_type` 为 `pipnn` 时，还会从 `index_param` 接受以下构建参数。
-PiPNN 仅适用于 HGraph；Pyramid 索引不支持 `graph_type: "pipnn"`。
+当 HGraph 或 Pyramid 的 `graph_type` 为 `pipnn` 时，还会从 `index_param` 接受以下构建参数。
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
@@ -74,7 +73,7 @@ PiPNN 仅适用于 HGraph；Pyramid 索引不支持 `graph_type: "pipnn"`。
 现有的 `alpha` 字段控制 PiPNN 的最终 robust pruning。`ef_construction` 只调节 NSW，
 对 PiPNN 不生效。
 
-HGraph 还支持 `pipnn_build_quantization_type`（默认 `"fp32"`，可选 `"sq8_local"` 逐向量 8-bit SIMD 构图加速，要求 `dim <= 65535`）、`pipnn_cng_reverse`（默认 `false`，L2 Alpha-CNG 剪枝与反向插边）以及实验性的 L2 参数 `pipnn_adaptive_pruning`（默认 `false`）和 `pipnn_adaptive_pruning_adjust_step`（默认 `0.06`）；详情见 [HGraph PiPNN 参数说明](../indexes/hgraph.md)。
+HGraph 与 Pyramid 还支持 `pipnn_build_quantization_type`（默认 `"fp32"`，可选 `"sq8_local"` 逐向量 8-bit SIMD 构图加速，要求 `dim <= 65535`）以及实验性的 L2 参数 `pipnn_adaptive_pruning`（默认 `false`）和 `pipnn_adaptive_pruning_adjust_step`（默认 `0.06`）；HGraph 还额外支持 `pipnn_cng_reverse`（默认 `false`，L2 Alpha-CNG 剪枝与反向插边）。详情见 [HGraph PiPNN 参数说明](../indexes/hgraph.md) 与 [Pyramid PiPNN 参数说明](../indexes/pyramid.md)。
 
 搜索时：
 
@@ -157,7 +156,7 @@ Pyramid 支持按 tag 组织多棵子图：
 }
 ```
 
-Pyramid 不支持 `graph_type: "pipnn"`；上文 PiPNN 构建参数仅适用于 HGraph。
+Pyramid 也支持 `graph_type: "pipnn"` 以及上文列出的 PiPNN 构建参数（`pipnn_cng_reverse` 除外，该选项仅适用于 HGraph）；详情见 [Pyramid](../indexes/pyramid.md)。
 
 ## SINDI（稀疏向量）
 

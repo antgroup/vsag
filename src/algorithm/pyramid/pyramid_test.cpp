@@ -15,12 +15,17 @@
 
 #include "pyramid.h"
 
+#include <algorithm>
 #include <array>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <future>
+#include <numeric>
+#include <sstream>
 
+#include "datacell/sparse_graph_datacell.h"
 #include "impl/allocator/safe_allocator.h"
+#include "impl/thread_pool/safe_thread_pool.h"
 #include "index/index_impl.h"
 #include "unittest.h"
 
@@ -153,8 +158,9 @@ TEST_CASE("Split function tests", "[ut][pyramid]") {
 }
 
 TEST_CASE("Pyramid raw-vector capability does not imply stored raw data",
-          "[ut][pyramid][raw_vector]") {
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("odescent"));
+          "[ut][pyramid][raw_vector][pipnn]") {
+    const auto graph_type =
+        GENERATE(std::string("nsw"), std::string("odescent"), std::string("pipnn"));
     const auto use_reorder = GENERATE(false, true);
     const auto metric =
         GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_IP);
@@ -209,8 +215,9 @@ TEST_CASE("Pyramid raw-vector capability does not imply stored raw data",
     REQUIRE(restored_data.value()->GetFloat32Vectors() == nullptr);
 }
 
-TEST_CASE("Pyramid stores exact raw vectors when requested", "[ut][pyramid][raw_vector]") {
-    const auto graph_type = GENERATE(std::string("nsw"), std::string("odescent"));
+TEST_CASE("Pyramid stores exact raw vectors when requested", "[ut][pyramid][raw_vector][pipnn]") {
+    const auto graph_type =
+        GENERATE(std::string("nsw"), std::string("odescent"), std::string("pipnn"));
     const auto use_reorder = GENERATE(false, true);
     const auto metric =
         GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_COSINE);
@@ -334,4 +341,377 @@ TEST_CASE("Pyramid IndexNode preserves child creation semantics", "[ut][pyramid]
     }
     REQUIRE(node.GetChild("shared", false) == expected);
     REQUIRE(node.GetChild("missing", false) == nullptr);
+}
+
+namespace vsag {
+
+class PyramidPiPNNTestPeer {
+public:
+    static void
+    CheckPiPNNGraphs(Pyramid& index,
+                     const float* vectors,
+                     uint64_t count,
+                     uint64_t dim,
+                     const std::unordered_map<std::string, uint64_t>& expected_root_degrees) {
+        uint64_t checked_graphs = 0;
+        const auto check_graph = [&](const GraphInterfacePtr& graph, float alpha) {
+            Vector<InnerIdType> ids(index.allocator_);
+            for (InnerIdType id = 0; id < static_cast<InnerIdType>(count); ++id) {
+                if (graph->CheckIdExists(id)) {
+                    ids.emplace_back(id);
+                }
+            }
+            REQUIRE_FALSE(ids.empty());
+            REQUIRE(ids.size() == graph->TotalCount());
+            auto policy = index.pipnn_param_;
+            policy.alpha = alpha;
+            auto graph_param = std::make_shared<SparseGraphDatacellParameter>();
+            graph_param->max_degree_ = graph->MaximumDegree();
+            auto expected = std::make_shared<SparseGraphDataCell>(graph_param, index.allocator_);
+            expected->SetMaxCapacity(static_cast<InnerIdType>(count));
+            Vector<const float*> rows(index.allocator_);
+            for (auto id : ids) {
+                rows.emplace_back(vectors + static_cast<uint64_t>(id) * dim);
+            }
+            PiPNNGraphBuilder builder(policy, dim, MetricType::METRIC_TYPE_L2SQR, index.allocator_);
+            builder.Build(expected, ids, rows);
+            Vector<InnerIdType> actual_neighbors(index.allocator_);
+            Vector<InnerIdType> expected_neighbors(index.allocator_);
+            for (auto id : ids) {
+                graph->GetNeighbors(id, actual_neighbors);
+                expected->GetNeighbors(id, expected_neighbors);
+                std::sort(actual_neighbors.begin(), actual_neighbors.end());
+                std::sort(expected_neighbors.begin(), expected_neighbors.end());
+                REQUIRE(actual_neighbors == expected_neighbors);
+            }
+            ++checked_graphs;
+        };
+        for (const auto& entry : index.hierarchies_) {
+            const auto& name = entry.first;
+            const auto& hierarchy = entry.second;
+            const auto deg_it = expected_root_degrees.find(name);
+            REQUIRE(deg_it != expected_root_degrees.end());
+            REQUIRE(hierarchy->root->status_ == IndexNode::Status::GRAPH);
+            REQUIRE(hierarchy->root->graph_->MaximumDegree() == deg_it->second);
+            const auto walk = [&](const auto& self, IndexNode& node) -> void {
+                if (node.status_ == IndexNode::Status::GRAPH) {
+                    check_graph(node.graph_, hierarchy->alpha);
+                }
+                for (const auto& [key, child] : node.children_) {
+                    self(self, *child);
+                }
+            };
+            walk(walk, *hierarchy->root);
+        }
+        REQUIRE(checked_graphs > 0);
+    }
+};
+
+}  // namespace vsag
+
+TEST_CASE("Pyramid PiPNN preserves vectors after duplicate label filtering",
+          "[ut][pyramid][pipnn][duplicate_label_mapping]") {
+    constexpr int64_t dim = 32;
+    constexpr int64_t count = 96;
+    const uint64_t threads = GENERATE(1, 4);
+    CAPTURE(threads);
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    auto external = vsag::JsonType::Parse(R"({
+        "graph_type": "pipnn",
+        "base_quantization_type": "sq8",
+        "precise_quantization_type": "fp32",
+        "use_reorder": true,
+        "store_raw_vector": true,
+        "max_degree": 16,
+        "index_min_size": 8,
+        "hierarchies": ["site"]
+    })");
+    external["build_thread_count"].SetUint64(threads);
+    auto index = std::make_shared<vsag::IndexImpl<vsag::Pyramid>>(external, common);
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> site_paths(count);
+    for (int64_t row = 0; row < count; ++row) {
+        site_paths[row] = row % 2 == 0 ? "tenant/a" : "tenant/b";
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[row * dim + d] = static_cast<float>(row) + 0.01F * static_cast<float>(d);
+        }
+    }
+    ids[1] = ids[0];
+    ids[48] = ids[47];
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(count)
+                    ->Dim(dim)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Paths("site", site_paths.data())
+                    ->Owner(false);
+    auto built = index->Build(data);
+    REQUIRE(built.has_value());
+    REQUIRE(built.value() == std::vector<int64_t>{0, 47});
+    REQUIRE(index->GetNumElements() == count - 2);
+
+    const auto check_vectors = [&](const auto& target) {
+        for (int64_t row = 0; row < count; ++row) {
+            if (row == 1 or row == 48) {
+                continue;
+            }
+            CAPTURE(row);
+            auto result = target->GetRawVectorByIds(&ids[row], 1, nullptr);
+            REQUIRE(result.has_value());
+            const auto* actual = result.value()->GetFloat32Vectors();
+            REQUIRE(
+                std::equal(vectors.data() + row * dim, vectors.data() + (row + 1) * dim, actual));
+        }
+    };
+    check_vectors(index);
+    std::stringstream stream;
+    REQUIRE(index->SerializeStreaming(stream).has_value());
+    auto restored = std::make_shared<vsag::IndexImpl<vsag::Pyramid>>(external, common);
+    REQUIRE(restored->DeserializeStreaming(stream).has_value());
+    check_vectors(restored);
+}
+
+TEST_CASE("Pyramid adaptive PiPNN reuses the shared builder for every graph",
+          "[ut][pyramid][pipnn][pyramid_pipnn_adaptive]") {
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t count = 256;
+    const auto threads = GENERATE(1, 4);
+    const auto step = GENERATE(0.0F, 0.06F);
+    const auto quant = GENERATE(std::string("fp32"), std::string("sq8_local"));
+    CAPTURE(threads, step, quant);
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type":"fp32", "graph_type":"pipnn", "max_degree":8,
+        "alpha":1.2, "pipnn_adaptive_pruning":true,
+        "hierarchies":[{"name":"site", "alpha":1.3},
+                       {"name":"category", "alpha":1.1, "max_degree":12}]
+    })");
+    config["build_thread_count"].SetInt(threads);
+    config["pipnn_adaptive_pruning_adjust_step"].SetFloat(step);
+    config["pipnn_build_quantization_type"].SetString(quant);
+    auto index = std::make_shared<vsag::Pyramid>(
+        vsag::Pyramid::CheckAndMappingExternalParam(config, common), common);
+    std::vector<float> vectors(count * dim);
+    for (uint64_t i = 0; i < count; ++i) {
+        for (uint64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>(((i + 1) * (d + 3) + d * 17) % 997) / 997.0F;
+        }
+    }
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> site(count), category(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        site[i] = i % 2 == 0 ? "a/x" : "b/y";
+        category[i] = i % 3 == 0 ? "tech" : "news";
+    }
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(count)
+                    ->Dim(dim)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Paths("site", site.data())
+                    ->Paths("category", category.data())
+                    ->Owner(false);
+    REQUIRE(index->Build(data).empty());
+    vsag::PyramidPiPNNTestPeer::CheckPiPNNGraphs(
+        *index, vectors.data(), count, dim, {{"site", 8}, {"category", 12}});
+}
+
+TEST_CASE("Pyramid PiPNN supports duplicate vectors in graph nodes",
+          "[ut][pyramid][pipnn][duplicate]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 64;
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    auto external = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "fp32",
+        "graph_type": "pipnn",
+        "max_degree": 16,
+        "index_min_size": 0,
+        "support_duplicate": true,
+        "build_thread_count": 4
+    })");
+    auto index = std::make_shared<vsag::IndexImpl<vsag::Pyramid>>(external, common);
+    std::vector<float> vectors(count * dim);
+    std::vector<int64_t> ids(count);
+    std::vector<std::string> paths(count, "tenant/leaf");
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = 1000 + i;
+        const int64_t rep = i / 2;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((rep * (d + 3) + d * 17) % 997) / 997.0F;
+        }
+    }
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(count)
+                    ->Dim(dim)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Paths(paths.data())
+                    ->Owner(false);
+    auto built = index->Build(data);
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+
+    std::string qpath = "tenant/leaf";
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Float32Vectors(vectors.data() + 10 * dim)
+                     ->Paths(&qpath)
+                     ->Owner(false);
+    auto result =
+        index->KnnSearch(query, 4, R"({"pyramid":{"ef_search":64,"subindex_ef_search":64}})");
+    REQUIRE(result.has_value());
+    const auto* rids = result.value()->GetIds();
+    const auto rdim = result.value()->GetDim();
+    REQUIRE(std::find(rids, rids + rdim, ids[10]) != rids + rdim);
+    REQUIRE(std::find(rids, rids + rdim, ids[11]) != rids + rdim);
+}
+
+TEST_CASE("Pyramid Build validates input dataset and rejects rebuild after mark remove",
+          "[ut][pyramid][pipnn]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 16;
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+
+    auto external = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "fp32",
+        "graph_type": "pipnn",
+        "max_degree": 8,
+        "index_min_size": 0,
+        "build_thread_count": 2
+    })");
+
+    std::vector<float> vectors(count * dim, 0.25F);
+    std::vector<int64_t> ids(count);
+    std::vector<std::string> paths(count, "tenant/a");
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i + 1;
+        vectors[i * dim] = static_cast<float>(i);
+    }
+
+    auto index = std::make_shared<vsag::IndexImpl<vsag::Pyramid>>(external, common);
+
+    // Missing IDs
+    auto no_ids = vsag::Dataset::Make()
+                      ->NumElements(count)
+                      ->Dim(dim)
+                      ->Float32Vectors(vectors.data())
+                      ->Paths(paths.data())
+                      ->Owner(false);
+    REQUIRE_FALSE(index->Build(no_ids).has_value());
+
+    // Dimension mismatch
+    auto wrong_dim = vsag::Dataset::Make()
+                         ->NumElements(count)
+                         ->Dim(dim / 2)
+                         ->Ids(ids.data())
+                         ->Float32Vectors(vectors.data())
+                         ->Paths(paths.data())
+                         ->Owner(false);
+    REQUIRE_FALSE(index->Build(wrong_dim).has_value());
+
+    // Valid build succeeds, then marking all rows removed still rejects a second Build.
+    auto valid = vsag::Dataset::Make()
+                     ->NumElements(count)
+                     ->Dim(dim)
+                     ->Ids(ids.data())
+                     ->Float32Vectors(vectors.data())
+                     ->Paths(paths.data())
+                     ->Owner(false);
+    auto built = index->Build(valid);
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+
+    auto removed = index->Remove(ids, vsag::RemoveMode::MARK_REMOVE);
+    REQUIRE(removed.has_value());
+    REQUIRE(index->GetNumElements() == 0);
+    REQUIRE_FALSE(index->Build(valid).has_value());
+}
+
+TEST_CASE("Pyramid Deserialize accepts legacy ODescent max_degree footer drift",
+          "[ut][pyramid][serialization]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t count = 32;
+    vsag::IndexCommonParam common;
+    common.dim_ = dim;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    common.thread_pool_ = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+
+    std::vector<float> vectors(count * dim, 0.0F);
+    std::vector<int64_t> ids(count);
+    std::vector<std::string> paths(count, "tenant/a");
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i + 1;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((i * 7 + d * 3) % 97) / 97.0F;
+        }
+    }
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(count)
+                    ->Dim(dim)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Paths(paths.data())
+                    ->Owner(false);
+
+    // Simulate a legacy 1.0 ODescent binary whose footer recorded max_degree=24 while the
+    // caller re-opens with max_degree=64.
+    auto legacy_src_cfg = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "fp32",
+        "graph_type": "odescent",
+        "max_degree": 24,
+        "index_min_size": 8
+    })");
+    auto target_cfg = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "fp32",
+        "graph_type": "odescent",
+        "max_degree": 64,
+        "index_min_size": 8
+    })");
+    auto bad_codes_cfg = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "sq8",
+        "graph_type": "odescent",
+        "max_degree": 64,
+        "index_min_size": 8
+    })");
+
+    auto src_index = std::make_shared<vsag::IndexImpl<vsag::Pyramid>>(legacy_src_cfg, common);
+    REQUIRE(src_index->Build(data).has_value());
+    std::stringstream ss;
+    REQUIRE(src_index->Serialize(ss).has_value());
+    const auto payload = ss.str();
+
+    std::stringstream ok_stream(payload);
+    auto ok_restored = std::make_shared<vsag::IndexImpl<vsag::Pyramid>>(target_cfg, common);
+    REQUIRE(ok_restored->Deserialize(ok_stream).has_value());
+    REQUIRE(ok_restored->GetNumElements() == count);
+
+    std::stringstream bad_stream(payload);
+    auto bad_restored = std::make_shared<vsag::IndexImpl<vsag::Pyramid>>(bad_codes_cfg, common);
+    REQUIRE_FALSE(bad_restored->Deserialize(bad_stream).has_value());
 }

@@ -38,6 +38,8 @@ namespace vsag {
 
 class IndexNode;
 using SearchFunc = std::function<DistHeapPtr(const IndexNode* node, const VisitedListPtr& vl)>;
+using GraphBuildFunc =
+    std::function<void(GraphInterfacePtr& graph, const Vector<InnerIdType>& ids, uint32_t level)>;
 
 std::vector<std::string>
 split(const std::string& str, char delimiter);
@@ -60,6 +62,10 @@ public:
     /// Build the internal graph using ODescent over the stored ids.
     void
     Build(ODescent& odescent);
+
+    /// Build the internal graph using a batch builder selected by the caller.
+    void
+    Build(const GraphBuildFunc& build_graph);
 
     /// Allocate the graph storage if not yet done.
     void
@@ -93,6 +99,7 @@ public:
     Deserialize(StreamReader& reader);
 
     friend class PyramidAnalyzer;
+    friend class PyramidPiPNNTestPeer;
 
 public:
     GraphInterfacePtr graph_{nullptr};  // graph over the ids in this node
@@ -126,11 +133,26 @@ public:
 public:
     Pyramid(const PyramidParamPtr& pyramid_param, const IndexCommonParam& common_param)
         : InnerIndexInterface(pyramid_param, common_param),
-          hierarchies_(common_param.allocator_.get()),
           odescent_param_(pyramid_param->odescent_param),
-          index_min_size_(pyramid_param->index_min_size),
+          hierarchies_(common_param.allocator_.get()),
+          support_duplicate_(pyramid_param->support_duplicate),
           graph_type_(pyramid_param->graph_type),
-          support_duplicate_(pyramid_param->support_duplicate) {
+          pipnn_param_(pyramid_param->pipnn_param),
+          index_min_size_(pyramid_param->index_min_size) {
+        if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+            if (common_param.repr_ != RecordRepr::DENSE or
+                common_param.data_type_ != DataTypes::DATA_TYPE_FLOAT) {
+                throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                    "Pyramid PiPNN only supports dense float32 indexes");
+            }
+            CHECK_ARGUMENT(not pipnn_param_.adaptive_pruning or
+                               common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                           "Pyramid PiPNN adaptive pruning only supports L2");
+            if (pipnn_param_.build_quantization_type == QUANTIZATION_TYPE_VALUE_SQ8_LOCAL) {
+                CHECK_ARGUMENT(common_param.dim_ <= 65535,
+                               "PiPNN sq8_local build quantization requires dimensions <= 65535");
+            }
+        }
         base_codes_ = FlattenInterface::MakeInstance(pyramid_param->base_codes_param, common_param);
         if (pyramid_param->has_hierarchies) {
             for (const auto& h_param : pyramid_param->hierarchies) {
@@ -254,6 +276,7 @@ public:
     GetVectorByInnerId(InnerIdType inner_id, float* data) const override;
 
     friend class PyramidAnalyzer;
+    friend class PyramidPiPNNTestPeer;
 
 private:
     void
@@ -298,7 +321,14 @@ private:
 
     /// Pre-create the IndexNode tree structure from the path labels.
     static void
-    populate_path_tree(Hierarchy& h, const std::string* paths, int64_t count);
+    populate_path_tree(Hierarchy& h,
+                       const std::string* paths,
+                       int64_t count,
+                       const Vector<int64_t>* input_indices = nullptr);
+
+    void
+    populate_hierarchy_trees(const DatasetPtr& base,
+                             const Vector<int64_t>* input_indices = nullptr);
 
     /// Insert vectors and their path labels into the hierarchy tree.
     void
@@ -336,9 +366,9 @@ private:
         return static_cast<double>(total_count) * rand_value < 1.0;
     }
 
-    /// Build all hierarchy graphs via ODescent in batch mode.
+    /// Build all hierarchy graphs in batch mode (ODescent or PiPNN).
     std::vector<int64_t>
-    build_by_odescent(const DatasetPtr& base);
+    build_by_batch_graph(const DatasetPtr& base);
 
     /// Recursively insert a single vector into the hierarchy tree.
     void
@@ -377,6 +407,7 @@ private:
     mutable std::shared_mutex resize_mutex_;        // guards resize operations
     std::mutex cur_element_count_mutex_;            // guards cur_element_count_ updates
     std::string graph_type_{GRAPH_TYPE_VALUE_NSW};  // graph algorithm type
+    PiPNNGraphBuilderParameter pipnn_param_{};      // PiPNN build parameters
 
     std::mutex entry_point_mutex_;  // guards entry-point selection
     std::default_random_engine level_generator_{

@@ -27,6 +27,7 @@
 #include "datacell/graph_datacell_parameter.h"
 #include "datacell/graph_interface.h"
 #include "impl/odescent/odescent_graph_parameter.h"
+#include "impl/pipnn/pipnn_graph_builder.h"
 #include "index_common_param.h"
 #include "typing.h"
 #include "utils/pointer_define.h"
@@ -70,6 +71,7 @@ public:
     GraphInterfaceParamPtr graph_param{nullptr};
     FlattenInterfaceParamPtr base_codes_param{nullptr};
     ODescentParameterPtr odescent_param{nullptr};
+    PiPNNGraphBuilderParameter pipnn_param{};
 
     std::vector<int32_t> no_build_levels;
     std::vector<PyramidHierarchyParameters> hierarchies;

@@ -19,9 +19,11 @@
 
 #include "algorithm/inner_index_interface.h"
 #include "analyzer/analyzer.h"
+#include "datacell/flatten_build_utils.h"
 #include "datacell/flatten_interface.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/odescent/odescent_graph_builder.h"
+#include "impl/pipnn/pipnn_graph_builder.h"
 #include "impl/pruning_strategy.h"
 #include "io/memory_io/memory_io_parameter.h"
 #include "query_context.h"
@@ -70,6 +72,29 @@ get_suitable_ef_search(int64_t topk, int64_t data_num, uint64_t subindex_ef_sear
     return std::max(static_cast<uint64_t>(4.0F * topk_float), subindex_ef_search * 8);
 }
 
+static void
+check_deserialized_param_compatibility(const InnerIndexParameterPtr& current_param,
+                                       const PyramidParamPtr& deserialized_param) {
+    auto current_pyramid = std::dynamic_pointer_cast<PyramidParameters>(current_param);
+    if (current_pyramid != nullptr && deserialized_param != nullptr &&
+        current_pyramid->graph_type == GRAPH_TYPE_VALUE_ODESCENT &&
+        deserialized_param->graph_type == GRAPH_TYPE_VALUE_ODESCENT &&
+        current_pyramid->graph_param != nullptr && deserialized_param->graph_param != nullptr) {
+        // Legacy 1.0 ODescent serialization mutated the shared odescent_param->max_degree
+        // during IndexNode::Build(), overwriting footer["graph"]["max_degree"] with the
+        // last visited node's degree (e.g. 24/32/64). Ignore max_degree drift on legacy
+        // ODescent footers while preserving all other compatibility checks.
+        deserialized_param->graph_param->max_degree_ = current_pyramid->graph_param->max_degree_;
+    }
+    if (not current_param->CheckCompatibility(deserialized_param)) {
+        auto message = fmt::format("Pyramid index parameter not match, current: {}, new: {}",
+                                   current_param->ToString(),
+                                   deserialized_param->ToString());
+        logger::error(message);
+        throw VsagException(ErrorType::INVALID_ARGUMENT, message);
+    }
+}
+
 IndexNode::IndexNode(Allocator* allocator,
                      GraphInterfaceParamPtr graph_param,
                      uint32_t index_min_size)
@@ -96,6 +121,23 @@ IndexNode::Build(ODescent& odescent) {
     }
     for (const auto& item : children_) {
         item.second->Build(odescent);
+    }
+}
+
+void
+IndexNode::Build(const GraphBuildFunc& build_graph) {
+    std::unique_lock lock(mutex_);
+    if (not ids_.empty()) {
+        Init();
+    }
+    if (status_ == Status::GRAPH && not ids_.empty()) {
+        build_graph(graph_, ids_, level_);
+        entry_point_ =
+            graph_->GetDuplicateTracker() != nullptr ? graph_->GetGroupId(ids_[0]) : ids_[0];
+        Vector<InnerIdType>(allocator_).swap(ids_);
+    }
+    for (const auto& item : children_) {
+        item.second->Build(build_graph);
     }
 }
 
@@ -219,45 +261,150 @@ IndexNode::Search(const SearchFunc& search_func,
 }
 
 std::vector<int64_t>
-Pyramid::build_by_odescent(const DatasetPtr& base) {
-    int64_t data_num = base->GetNumElements();
+Pyramid::build_by_batch_graph(const DatasetPtr& base) {
+    const int64_t input_count = base->GetNumElements();
+    if (input_count <= 0) {
+        return {};
+    }
     const auto* data_vectors = base->GetFloat32Vectors();
     const auto* data_ids = base->GetIds();
-
-    resize(data_num);
-    for (InnerIdType inner_id = 0; inner_id < data_num; ++inner_id) {
-        label_table_->Insert(inner_id, data_ids[inner_id]);
+    const auto* source_ids = base->GetSourceID();
+    Vector<int64_t> input_indices(allocator_);
+    input_indices.reserve(static_cast<uint64_t>(input_count));
+    std::vector<int64_t> failed_ids;
+    if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+        UnorderedSet<LabelType> seen_labels(allocator_);
+        for (int64_t input_index = 0; input_index < input_count; ++input_index) {
+            if (seen_labels.emplace(data_ids[input_index]).second) {
+                input_indices.emplace_back(input_index);
+            } else {
+                failed_ids.emplace_back(data_ids[input_index]);
+            }
+        }
+        populate_hierarchy_trees(base, &input_indices);
+    } else {
+        for (int64_t input_index = 0; input_index < input_count; ++input_index) {
+            input_indices.emplace_back(input_index);
+        }
+    }
+    const auto data_num = static_cast<int64_t>(input_indices.size());
+    if (data_num == 0) {
+        return failed_ids;
     }
 
-    base_codes_->BatchInsertVector(data_vectors, data_num);
+    const bool storage_preallocated =
+        data_num > max_capacity_ and data_num > static_cast<int64_t>(base_codes_->max_capacity_) and
+        (not use_reorder_ or data_num > static_cast<int64_t>(precise_codes_->max_capacity_)) and
+        (not create_new_raw_vector_ or data_num > static_cast<int64_t>(raw_vector_->max_capacity_));
+    resize(data_num);
+    for (InnerIdType inner_id = 0; inner_id < static_cast<InnerIdType>(data_num); ++inner_id) {
+        const auto input_index = input_indices[inner_id];
+        label_table_->Insert(inner_id, data_ids[input_index]);
+        if (source_ids != nullptr) {
+            label_table_->InsertSourceId(inner_id, source_ids[input_index]);
+        }
+    }
+
+    const auto insert_codes = [&](const FlattenInterfacePtr& codes) {
+        if (data_num == input_count) {
+            if (storage_preallocated) {
+                parallel_batch_insert_vector(codes,
+                                             static_cast<InnerIdType>(data_num),
+                                             nullptr,
+                                             this->thread_pool_.get(),
+                                             this->build_thread_count_,
+                                             [=](InnerIdType begin) {
+                                                 return data_vectors +
+                                                        static_cast<uint64_t>(begin) * dim_;
+                                             });
+            } else {
+                codes->BatchInsertVector(data_vectors, data_num);
+            }
+            return;
+        }
+        for (InnerIdType inner_id = 0; inner_id < static_cast<InnerIdType>(data_num); ++inner_id) {
+            codes->InsertVector(
+                data_vectors + static_cast<uint64_t>(input_indices[inner_id]) * dim_, inner_id);
+        }
+    };
+    insert_codes(base_codes_);
     if (use_reorder_) {
-        precise_codes_->BatchInsertVector(data_vectors, data_num);
+        insert_codes(precise_codes_);
     }
     if (create_new_raw_vector_) {
-        raw_vector_->BatchInsertVector(data_vectors, data_num);
+        insert_codes(raw_vector_);
     }
-    auto codes = use_reorder_ ? precise_codes_ : base_codes_;
 
-    if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
-        Vector<std::future<void>> futures(allocator_);
-        for (const auto& [hname, h_ptr] : hierarchies_) {
-            auto* root_ptr = h_ptr->root.get();
-            futures.push_back(thread_pool_->GeneralEnqueue([&, codes, root_ptr]() {
-                ODescent builder(odescent_param_, codes, allocator_, nullptr);
-                root_ptr->Build(builder);
-            }));
+    if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+        Vector<const float*> rows(allocator_);
+        rows.reserve(static_cast<uint64_t>(data_num));
+        for (const auto input_index : input_indices) {
+            rows.emplace_back(data_vectors + static_cast<uint64_t>(input_index) * dim_);
         }
-        for (auto& f : futures) {
-            f.get();
+        for (const auto& [hname, hierarchy] : hierarchies_) {
+            auto pipnn_parameter = pipnn_param_;
+            pipnn_parameter.alpha = hierarchy->alpha;
+            PiPNNGraphBuilder pipnn_builder(pipnn_parameter,
+                                            static_cast<uint64_t>(dim_),
+                                            metric_,
+                                            allocator_,
+                                            this->thread_pool_.get(),
+                                            this->build_thread_count_);
+            GraphBuildFunc build_graph =
+                [&](GraphInterfacePtr& graph, const Vector<InnerIdType>& ids, uint32_t /*level*/) {
+                    Vector<const float*> node_rows(allocator_);
+                    node_rows.reserve(ids.size());
+                    for (const auto id : ids) {
+                        node_rows.emplace_back(rows[id]);
+                    }
+                    graph->SetMaxCapacity(static_cast<InnerIdType>(data_num));
+                    pipnn_builder.Build(graph, ids, node_rows);
+                };
+            hierarchy->root->Build(build_graph);
         }
     } else {
-        ODescent graph_builder(odescent_param_, codes, allocator_, this->thread_pool_.get());
-        for (const auto& [hname, h_ptr] : hierarchies_) {
-            h_ptr->root->Build(graph_builder);
+        auto codes = use_reorder_ ? precise_codes_ : base_codes_;
+        if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
+            Vector<std::future<void>> futures(allocator_);
+            futures.reserve(hierarchies_.size());
+            std::exception_ptr first_error = nullptr;
+            try {
+                for (const auto& [hname, h_ptr] : hierarchies_) {
+                    auto* root_ptr = h_ptr->root.get();
+                    futures.push_back(thread_pool_->GeneralEnqueue([&, codes, root_ptr]() {
+                        // Each builder mutates max_degree while traversing hierarchy nodes.
+                        auto builder_param = std::make_shared<ODescentParameter>(*odescent_param_);
+                        ODescent builder(builder_param, codes, allocator_, nullptr);
+                        root_ptr->Build(builder);
+                    }));
+                }
+            } catch (...) {
+                first_error = std::current_exception();
+            }
+            for (auto& f : futures) {
+                try {
+                    f.get();
+                } catch (...) {
+                    if (first_error == nullptr) {
+                        first_error = std::current_exception();
+                    }
+                }
+            }
+            if (first_error != nullptr) {
+                std::rethrow_exception(first_error);
+            }
+        } else {
+            ODescent graph_builder(std::make_shared<ODescentParameter>(*odescent_param_),
+                                   codes,
+                                   allocator_,
+                                   this->thread_pool_.get());
+            for (const auto& [hname, h_ptr] : hierarchies_) {
+                h_ptr->root->Build(graph_builder);
+            }
         }
     }
     cur_element_count_ = data_num;
-    return {};
+    return failed_ids;
 }
 
 DatasetPtr
@@ -616,13 +763,7 @@ Pyramid::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) 
     if (basic_info.Contains(INDEX_PARAM)) {
         auto index_param = std::make_shared<PyramidParameters>();
         index_param->FromString(basic_info[INDEX_PARAM].GetString());
-        if (not this->create_param_ptr_->CheckCompatibility(index_param)) {
-            auto message = fmt::format("Pyramid index parameter not match, current: {}, new: {}",
-                                       this->create_param_ptr_->ToString(),
-                                       index_param->ToString());
-            logger::error(message);
-            throw VsagException(ErrorType::INVALID_ARGUMENT, message);
-        }
+        check_deserialized_param_compatibility(this->create_param_ptr_, index_param);
     }
 
     bool loaded_label_table = false;
@@ -739,6 +880,11 @@ Pyramid::Deserialize(StreamReader& reader) {
         throw VsagException(ErrorType::READ_ERROR, "failed to read index footer");
     }
     auto max_capacity = basic_info["max_capacity"].GetInt();
+    if (basic_info.Contains(INDEX_PARAM)) {
+        auto index_param = std::make_shared<PyramidParameters>();
+        index_param->FromString(basic_info[INDEX_PARAM].GetString());
+        check_deserialized_param_compatibility(this->create_param_ptr_, index_param);
+    }
 
     BufferStreamReader buffer_reader(
         &reader, std::numeric_limits<uint64_t>::max(), this->allocator_);
@@ -1037,6 +1183,18 @@ Pyramid::CheckAndMappingExternalParam(const JsonType& external_param,
         {ODESCENT_PARAMETER_GRAPH_ITER_TURN, {GRAPH_KEY, ODESCENT_PARAMETER_GRAPH_ITER_TURN}},
         {ODESCENT_PARAMETER_NEIGHBOR_SAMPLE_RATE,
          {GRAPH_KEY, ODESCENT_PARAMETER_NEIGHBOR_SAMPLE_RATE}},
+        {PIPNN_PARAMETER_MAX_LEAF_SIZE, {GRAPH_KEY, PIPNN_PARAMETER_MAX_LEAF_SIZE}},
+        {PIPNN_PARAMETER_MIN_LEAF_SIZE, {GRAPH_KEY, PIPNN_PARAMETER_MIN_LEAF_SIZE}},
+        {PIPNN_PARAMETER_LEADER_SAMPLE_RATE, {GRAPH_KEY, PIPNN_PARAMETER_LEADER_SAMPLE_RATE}},
+        {PIPNN_PARAMETER_FANOUT, {GRAPH_KEY, PIPNN_PARAMETER_FANOUT}},
+        {PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT, {GRAPH_KEY, PIPNN_PARAMETER_LEAF_NEIGHBOR_COUNT}},
+        {PIPNN_PARAMETER_HASH_PLANE_COUNT, {GRAPH_KEY, PIPNN_PARAMETER_HASH_PLANE_COUNT}},
+        {PIPNN_PARAMETER_RESERVOIR_SIZE, {GRAPH_KEY, PIPNN_PARAMETER_RESERVOIR_SIZE}},
+        {PIPNN_PARAMETER_ADAPTIVE_PRUNING, {GRAPH_KEY, PIPNN_PARAMETER_ADAPTIVE_PRUNING}},
+        {PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP,
+         {GRAPH_KEY, PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP}},
+        {PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE,
+         {GRAPH_KEY, PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE}},
         {PYRAMID_INDEX_MIN_SIZE, {INDEX_MIN_SIZE}},
         {PYRAMID_SUPPORT_DUPLICATE, {SUPPORT_DUPLICATE}},
         {PYRAMID_SUPPORT_DUPLICATE, {GRAPH_KEY, SUPPORT_DUPLICATE}}};
@@ -1061,39 +1219,31 @@ Pyramid::Train(const DatasetPtr& base) {
 }
 std::vector<int64_t>
 Pyramid::Build(const DatasetPtr& base) {
+    CHECK_ARGUMENT(base != nullptr, "Pyramid input dataset must not be null");
+    const auto input_count = base->GetNumElements();
+    CHECK_ARGUMENT(input_count >= 0, "Pyramid input count must be non-negative");
     CHECK_ARGUMENT(GetNumElements() == 0, "index is not empty");
-    int64_t data_num = base->GetNumElements();
+    CHECK_ARGUMENT(cur_element_count_ == 0, "index is not empty");
+    if (input_count == 0) {
+        return {};
+    }
+    CHECK_ARGUMENT(base->GetIds() != nullptr, "Pyramid input ids must not be null");
+    CHECK_ARGUMENT(base->GetFloat32Vectors() != nullptr,
+                   "Pyramid input float32 vectors must not be null");
+    CHECK_ARGUMENT(base->GetDim() == dim_,
+                   fmt::format("Pyramid input dim ({}) != index dim ({})", base->GetDim(), dim_));
 
     this->Train(base);
     std::vector<int64_t> ret;
 
-    if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
-        Vector<std::future<void>> futures(allocator_);
-        for (const auto& [hname, h_ptr] : hierarchies_) {
-            const auto* hpath = base->GetPaths(hname);
-            if (hpath != nullptr) {
-                futures.push_back(
-                    thread_pool_->GeneralEnqueue([&h = *h_ptr, hpath, data_num, this]() {
-                        populate_path_tree(h, hpath, data_num);
-                    }));
-            }
-        }
-        for (auto& f : futures) {
-            f.get();
-        }
-    } else {
-        for (const auto& [hname, h_ptr] : hierarchies_) {
-            const auto* hpath = base->GetPaths(hname);
-            if (hpath != nullptr) {
-                populate_path_tree(*h_ptr, hpath, data_num);
-            }
-        }
+    if (graph_type_ != GRAPH_TYPE_VALUE_PIPNN) {
+        populate_hierarchy_trees(base);
     }
 
     if (graph_type_ == GRAPH_TYPE_VALUE_NSW) {
         ret = this->Add(base);
     } else {
-        ret = this->build_by_odescent(base);
+        ret = this->build_by_batch_graph(base);
     }
     return ret;
 }
@@ -1158,20 +1308,69 @@ Pyramid::add_one_point(const Hierarchy& h,
 }
 
 void
-Pyramid::populate_path_tree(Hierarchy& h, const std::string* paths, int64_t count) {
-    for (int64_t i = 0; i < count; ++i) {
-        std::string current_path = paths[i];
+Pyramid::populate_path_tree(Hierarchy& h,
+                            const std::string* paths,
+                            int64_t count,
+                            const Vector<int64_t>* input_indices) {
+    const auto valid_count =
+        input_indices == nullptr ? count : static_cast<int64_t>(input_indices->size());
+    for (int64_t i = 0; i < valid_count; ++i) {
+        const auto inner_id = static_cast<InnerIdType>(i);
+        const auto input_index = input_indices == nullptr ? i : input_indices->at(i);
+        std::string current_path = paths[input_index];
         auto path_slices = split(current_path, PART_SLASH);
         IndexNode* node = h.root.get();
         if (std::find(h.no_build_levels.begin(), h.no_build_levels.end(), node->level_) ==
             h.no_build_levels.end()) {
-            node->ids_.push_back(i);
+            node->ids_.push_back(inner_id);
         }
         for (auto& path_slice : path_slices) {
             node = node->GetChild(path_slice, true);
             if (std::find(h.no_build_levels.begin(), h.no_build_levels.end(), node->level_) ==
                 h.no_build_levels.end()) {
-                node->ids_.push_back(i);
+                node->ids_.push_back(inner_id);
+            }
+        }
+    }
+}
+
+void
+Pyramid::populate_hierarchy_trees(const DatasetPtr& base, const Vector<int64_t>* input_indices) {
+    const int64_t data_num = base->GetNumElements();
+    if (thread_pool_ != nullptr && hierarchies_.size() > 1) {
+        Vector<std::future<void>> futures(allocator_);
+        futures.reserve(hierarchies_.size());
+        std::exception_ptr first_exception = nullptr;
+        try {
+            for (const auto& [hname, h_ptr] : hierarchies_) {
+                const auto* hpath = base->GetPaths(hname);
+                if (hpath != nullptr) {
+                    futures.push_back(thread_pool_->GeneralEnqueue(
+                        [&h = *h_ptr, hpath, data_num, input_indices]() {
+                            populate_path_tree(h, hpath, data_num, input_indices);
+                        }));
+                }
+            }
+        } catch (...) {
+            first_exception = std::current_exception();
+        }
+        for (auto& f : futures) {
+            try {
+                f.get();
+            } catch (...) {
+                if (first_exception == nullptr) {
+                    first_exception = std::current_exception();
+                }
+            }
+        }
+        if (first_exception != nullptr) {
+            std::rethrow_exception(first_exception);
+        }
+    } else {
+        for (const auto& [hname, h_ptr] : hierarchies_) {
+            const auto* hpath = base->GetPaths(hname);
+            if (hpath != nullptr) {
+                populate_path_tree(*h_ptr, hpath, data_num, input_indices);
             }
         }
     }

@@ -61,9 +61,8 @@ controlling per-expansion work and seeds. See the
 
 ### PiPNN build parameters
 
-When `graph_type` is `pipnn` on HGraph, the following build parameters are also accepted under
-`index_param`. PiPNN is available for HGraph only; the Pyramid index does not support
-`graph_type: "pipnn"`.
+When `graph_type` is `pipnn` on HGraph or Pyramid, the following build parameters are also accepted
+under `index_param`.
 
 | Field | Default | Description |
 |-------|---------|-------------|
@@ -78,7 +77,7 @@ When `graph_type` is `pipnn` on HGraph, the following build parameters are also 
 The existing `alpha` field controls PiPNN's final robust pruning. `ef_construction` only tunes NSW
 and has no effect on PiPNN.
 
-HGraph additionally supports `pipnn_build_quantization_type` (`"fp32"` default or `"sq8_local"` opt-in CPU SIMD 8-bit build quantization, requiring `dim <= 65535`), `pipnn_cng_reverse` (default `false`, L2 Alpha-CNG pruning and reverse edge insertion), and the experimental L2-only options `pipnn_adaptive_pruning` (default `false`) and `pipnn_adaptive_pruning_adjust_step` (default `0.06`); see [HGraph PiPNN options](../indexes/hgraph.md).
+HGraph and Pyramid additionally support `pipnn_build_quantization_type` (`"fp32"` default or `"sq8_local"` opt-in CPU SIMD 8-bit build quantization, requiring `dim <= 65535`) and the experimental L2-only options `pipnn_adaptive_pruning` (default `false`) and `pipnn_adaptive_pruning_adjust_step` (default `0.06`). HGraph also supports `pipnn_cng_reverse` (default `false`, L2 Alpha-CNG pruning and reverse edge insertion); see [HGraph PiPNN options](../indexes/hgraph.md) and [Pyramid PiPNN options](../indexes/pyramid.md).
 
 At search time:
 
@@ -165,8 +164,8 @@ Pyramid supports organising multiple subgraphs by tag:
 }
 ```
 
-`graph_type: "pipnn"` is not supported by Pyramid; the PiPNN build parameters above apply to
-HGraph only.
+Pyramid also supports `graph_type: "pipnn"` with the PiPNN build parameters listed above (except
+`pipnn_cng_reverse`, which is HGraph-only); see [Pyramid](../indexes/pyramid.md).
 
 ## SINDI (sparse vectors)
 
