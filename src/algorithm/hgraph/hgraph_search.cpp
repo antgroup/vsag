@@ -1282,7 +1282,9 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             not has_unfinished_codes and this->label_table_->IsIdentityMapping() ? identity_count
                                                                                  : 0);
     }
-    if (request.enable_bitset_filter_ and request.bitset_filter_ != nullptr) {
+    const bool has_bitset_filter =
+        request.enable_bitset_filter_ and request.bitset_filter_ != nullptr;
+    if (has_bitset_filter) {
         auto combined = std::make_shared<CombinedFilter>();
         combined->AppendFilter(ft);
         combined->AppendFilter(std::make_shared<InnerIdWrapperFilter>(
@@ -1428,8 +1430,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     if (params.use_pathseer and not support_duplicate_ and not use_custom_distance and
         not params.use_hybrid_traversal and rabitq_fused_datacell_ == nullptr and
         params.parallel_search_thread_count == 1 and
-        (request.filter_ != nullptr or request.enable_bitset_filter_ or
-         request.enable_attribute_filter_)) {
+        (request.filter_ != nullptr or has_bitset_filter or request.enable_attribute_filter_)) {
         base_search_param.use_pathseer = true;
         // ValidRatio() can be a hint. Only a supplied ID list gives a safe cardinality
         // bound, and composed predicates can invalidate the source count.

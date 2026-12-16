@@ -1337,6 +1337,21 @@ TEST_CASE("BasicSearcher PathSeer filters layer-zero neighbors", "[ut][BasicSear
         REQUIRE(stats.dist_cmp.load() == 5);
     }
 
+    SECTION("one-hop traversal crosses rejected bridges when fewer than k nodes match") {
+        param.ef = 8;
+        param.min_results = 4;
+        param.topk = 4;
+        const bool known_count = GENERATE(false, true);
+        CAPTURE(known_count);
+        if (known_count) {
+            param.pathseer_valid_count = 2;
+        }
+        // At 0 and 3, the list of node 1 spends the entire two-hop budget on visited
+        // nodes. Finding the other match requires following the rejected chain 2 -> 3 -> 4.
+        const auto ids = search({0, 1, 2, 3, 4, 5}, {{1, 2}, {0, 2}, {3}, {1, 4}, {5}, {}}, {0, 5});
+        REQUIRE(ids == std::set<InnerIdType>{0, 5});
+    }
+
     SECTION("a known eligible count below ef allows distance termination") {
         param.ef = 8;
         param.topk = 2;

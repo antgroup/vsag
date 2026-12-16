@@ -531,6 +531,32 @@ TEST_CASE("PathSeer routing respects label mapping and existing strategies",
                 R"("brute_force_threshold":1.0}})",
                 filter,
                 "brute_force");
+
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = 2;
+    request.params_str_ = path;
+    auto check_bitset = [&](const std::string& route, int64_t nearest) {
+        auto found = index->SearchWithRequest(request);
+        REQUIRE(found.has_value());
+        const auto stats = vsag::JsonType::Parse(found.value()->GetStatistics());
+        CHECK(stats["mci_hybrid_route"].GetString() == route);
+        REQUIRE(found.value()->GetDim() == 2);
+        CHECK(found.value()->GetIds()[0] == nearest);
+    };
+    request.enable_bitset_filter_ = true;
+    check_bitset("disabled", 8000);
+    request.bitset_filter_ = vsag::Bitset::Make();
+    request.bitset_filter_->Set(8000);
+    check_bitset("pathseer", 8001);
+    request.enable_bitset_filter_ = false;
+    check_bitset("disabled", 8000);
+
+    request.enable_attribute_filter_ = true;
+    request.attribute_filter_str_ = "allowed = 1";
+    auto unsupported = index->SearchWithRequest(request);
+    REQUIRE_FALSE(unsupported.has_value());
+    CHECK(unsupported.error().type == vsag::ErrorType::INVALID_ARGUMENT);
 }
 
 TEST_CASE("HGraph companion MCI selectively repairs under-covered members", "[ut][hgraph][mci]") {

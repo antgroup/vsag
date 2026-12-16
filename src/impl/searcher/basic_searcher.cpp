@@ -728,6 +728,8 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
     const bool pathseer = mode == KNN_SEARCH and inner_search_param.use_pathseer;
     // Only prefiltering and distance termination use the cardinality cap. The
     // two-hop burst, heap capacity and candidate admission still use the original ef.
+    // HGraph sets ef >= k. Until min(k, eligible_count) matches are in the heap, PathSeer
+    // queues every unvisited one-hop neighbor, including bridges rejected by the filter.
     const auto full_at = pathseer ? std::min(ef, inner_search_param.pathseer_valid_count) : ef;
     const uint64_t degree = graph->MaximumDegree();
     const auto capacity = pathseer ? 2 * degree : degree;

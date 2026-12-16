@@ -778,7 +778,7 @@ Set `use_pathseer` to `true` to use [Weaviate's PathSeer traversal](https://weav
 PathSeer replaces `skip_ratio` and `skip_strategy` during ordinary single-worker traversal. Unfiltered, range, custom-distance, multi-worker, fused and hybrid searches keep their existing behavior, as do indexes with `support_duplicate` enabled.
 
 - While the eligible candidate count is below the search width `ef`, each expansion also checks two-hop neighbors. The bottom layer’s maximum degree limits how many two-hop entries the search inspects per expansion. Only matching two-hop neighbors qualify for distance computation.
-- Once the result heap reaches the pruning threshold, the search skips a one-hop edge if both endpoints fail the filter. The skipped neighbor remains reachable from a matching node. The threshold is `min(ef, eligible_count)` when the exact count is available and `ef` otherwise. The same threshold applies to the distance-based convergence check.
+- Once the result heap reaches the pruning threshold, the search skips a one-hop edge if both endpoints fail the filter. Skipping an edge leaves the neighbor unvisited, so the search can still score it if it encounters it later from a matching node. The threshold is `min(ef, eligible_count)` when the exact count is available and `ef` otherwise. The same threshold applies to the distance-based convergence check.
 
 A very selective filter can still require extensive traversal. Compare recall and latency against MCI or a scan on your workload.
 
