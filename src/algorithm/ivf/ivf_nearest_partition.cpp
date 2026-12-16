@@ -87,37 +87,15 @@ IVFNearestPartition::Train(const DatasetPtr dataset) {
         ->NumElements(this->bucket_count_)
         ->Owner(false);
 
-    if (ivf_partition_strategy_param_->partition_train_type ==
-        IVFNearestPartitionTrainerType::BalancedKMeansTrainer) {
-        // The same squared-L2 objective, sample, iteration count and (below) cosine
-        // normalization as the kmeans trainer; only the cluster sizes are constrained.
-        BalancedKMeansCluster cls(static_cast<int32_t>(dim), this->allocator_, this->thread_pool_);
-        BalancedKMeansOptions options;
-        options.iterations = ivf_partition_strategy_param_->GetKMeansIterCount();
-        // FP32 samples are read in place. FP16/BF16 samples are decoded to FP32 once,
-        // because the auction reads every vector in every iteration: the copy is as large
-        // as an FP32 sample of the same size, twice the half-precision one.
-        const IVFInput input(dataset, common_param_.data_type_);
-        Vector<float> decoded(allocator_);
-        const auto sample_count = static_cast<uint64_t>(dataset->GetNumElements());
-        // Only the centroids are kept. The trainer's last assignment produced them but
-        // is not one to them: a Build assigns afresh, as the residual codes do.
-        cls.Run(static_cast<uint32_t>(this->bucket_count_),
-                input.Rows(0, sample_count, decoded),
-                sample_count,
-                options);
-        std::memcpy(data.data(), cls.k_centroids_, dim * this->bucket_count_ * sizeof(float));
-    } else {
-        TrainFlatCentroids(dataset,
-                           common_param_.data_type_,
-                           dim,
-                           bucket_count_,
-                           allocator_,
-                           thread_pool_,
-                           ivf_partition_strategy_param_,
-                           data,
-                           medoid_labels);
-    }
+    TrainFlatCentroids(dataset,
+                       common_param_.data_type_,
+                       dim,
+                       bucket_count_,
+                       allocator_,
+                       thread_pool_,
+                       ivf_partition_strategy_param_,
+                       data,
+                       medoid_labels);
     if (metric_type_ == MetricType::METRIC_TYPE_COSINE) {
         for (int i = 0; i < bucket_count_; ++i) {
             Normalize(data.data() + i * dim_, data.data() + i * dim_, dim_);
@@ -194,12 +172,6 @@ IVFNearestPartition::ClassifyDatasForSearch(const void* datas,
                                      ctx,
                                      K_CENTROID_SCAN_DOTS_BUFFER_SIZE_BYTES,
                                      routed);
-}
-
-bool
-IVFNearestPartition::ClassifiesBuildJointly() const {
-    return ivf_partition_strategy_param_->partition_train_type ==
-           IVFNearestPartitionTrainerType::BalancedKMeansTrainer;
 }
 
 Vector<BucketIdType>

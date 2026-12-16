@@ -266,7 +266,7 @@ vsag::IndexPtr LoadIvfWithExternalPreciseReader(
 - `dtype` 为 `float16` 或 `bfloat16` 时，对空索引执行 `Build` 会先把全部向量解码为 `float32` 再分配，需要 `4 * n * dim` 字节。
 - 开启 `enable_gpu_build` 时，训练和首次 `Build` 的分桶仍在主机上执行；设备只负责查找最近桶，用于后续 `Add` 和残差编码的训练。
 - `"gno_imi"` 会拒绝 `"balanced_kmeans"`，与拒绝 `"e_means"`、`"kmedoids"` 一致。
-- 训练方式不参与兼容性检查，因此索引可以由配置了其他训练方式的读取端加载。
+- 索引可以由配置了其他训练方式的读取端加载；唯一的例外是 `"kmedoids"`，它的索引与读取端只能相互匹配。
 
 ### CUDA 加速构建与 `kmedoids` 自定义距离选桶
 
