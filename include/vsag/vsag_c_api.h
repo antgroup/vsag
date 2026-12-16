@@ -43,7 +43,15 @@
 extern "C" {
 #endif
 
-#define VSAG_C_API_VERSION 2
+#define VSAG_C_API_VERSION 3
+
+// File-I/O failures (VSAG_MISSING_FILE / VSAG_READ_ERROR / VSAG_INTERNAL_ERROR on
+// serialize/deserialize files) are reported through an error message starting with
+// this exact prefix instead of a dedicated error code, so callers such as pyvsag
+// can route them to the file-I/O exception family. The value is part of the C ABI
+// contract: keep it in sync with FILE_IO_PREFIX in python/pyvsag/_lib.py and with
+// the "file I/O: " expectations in tests/python/test_binding_contract.py.
+#define VSAG_FILE_IO_PREFIX "file I/O: "
 
 #define VSAG_SUCCESS 0
 #define VSAG_UNKNOWN_ERROR -1
@@ -79,6 +87,7 @@ typedef struct vsag_engine_options vsag_engine_options_t;
 typedef struct vsag_filter vsag_filter_t;
 typedef struct vsag_index vsag_index_t;
 typedef struct vsag_search_result vsag_search_result_t;
+typedef struct VsagIdList vsag_id_list_t;
 
 /** The value of VSAG_C_API_VERSION the library was built with. */
 uint32_t
@@ -316,12 +325,39 @@ vsag_index_destroy(vsag_index_t* index);
 vsag_error_t*
 vsag_index_build(vsag_index_t* index, const vsag_dataset_t* base);
 
+/**
+ * Builds the index and returns the exact IDs rejected by the native operation.
+ * On success `*out_failed_ids` is an owning list (possibly empty); destroy it with
+ * vsag_id_list_destroy(). On error `*out_failed_ids` is NULL. Backend duplicate-ID
+ * behavior is preserved; an empty list is not a universal deduplication guarantee.
+ */
+vsag_error_t*
+vsag_index_build_with_failed_ids(vsag_index_t* index,
+                                 const vsag_dataset_t* base,
+                                 vsag_id_list_t** out_failed_ids);
+
+uint64_t
+vsag_id_list_count(const vsag_id_list_t* ids);
+
+/** Borrowed until the list is destroyed; NULL for a NULL or empty list. */
+const int64_t*
+vsag_id_list_data(const vsag_id_list_t* ids);
+
+void
+vsag_id_list_destroy(vsag_id_list_t* ids);
+
 vsag_error_t*
 vsag_index_train(vsag_index_t* index, const vsag_dataset_t* data);
 
 /** `out_failed_count` (may be NULL) receives how many vectors were not inserted. */
 vsag_error_t*
 vsag_index_add(vsag_index_t* index, const vsag_dataset_t* base, uint64_t* out_failed_count);
+
+/** Same owning-list and error contract as vsag_index_build_with_failed_ids(). */
+vsag_error_t*
+vsag_index_add_with_failed_ids(vsag_index_t* index,
+                               const vsag_dataset_t* base,
+                               vsag_id_list_t** out_failed_ids);
 
 vsag_error_t*
 vsag_index_remove(vsag_index_t* index,
@@ -345,7 +381,8 @@ vsag_index_update_vector(vsag_index_t* index,
 
 /**
  * Searches the k nearest neighbors of the single query in `query`. `filter` may be NULL.
- * The caller destroys `*out_result`.
+ * `k` must be positive except on an empty index, where k==0 returns an empty result
+ * without dispatching to the index backend. The caller destroys `*out_result`.
  */
 vsag_error_t*
 vsag_index_knn_search(const vsag_index_t* index,
@@ -372,8 +409,12 @@ vsag_index_range_search(const vsag_index_t* index,
  * Hot path for dense float32 queries: one call, no handles and no allocation by the caller.
  * Runs `num_queries` searches one after another on the calling thread. `queries` holds
  * num_queries * dim values. `out_ids` and `out_distances` hold num_queries * k entries; row i
- * receives the results of query i, and slots beyond `out_counts[i]` are left untouched.
- * `filter` and `out_counts` may be NULL.
+ * receives the results of query i, and slots beyond `min(out_counts[i], k)` are left untouched.
+ * `out_counts[i]` is the native result count: at most k normally, but with IVF bucket
+ * routing (`ivf.disable_bucket_scan` + `ivf.scan_buckets_count`) it is the number of
+ * routed buckets, which can exceed k while only the first k rows are copied out.
+ * `filter` and `out_counts` may be NULL; callers routing with `scan_buckets_count` > k
+ * should size k accordingly or re-query through `vsag_index_knn_search`.
  */
 vsag_error_t*
 vsag_index_knn_search_float32(const vsag_index_t* index,

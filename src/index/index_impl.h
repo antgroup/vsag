@@ -27,6 +27,7 @@
 #include "index_common_param.h"
 #include "query_context.h"
 #include "search_metrics_internal.h"
+#include "utils/ivf_routing_parameters.h"
 #include "utils/search_lock.h"
 #include "utils/search_threshold.h"
 #include "vsag/index.h"
@@ -538,6 +539,10 @@ public:
                 const std::string& parameters,
                 int64_t limited_size = -1) const override {
         const SearchLockScope public_search_scope(false);
+        auto threshold_validation = ValidateThresholdParameters(parameters);
+        if (not threshold_validation.has_value()) {
+            return tl::unexpected(threshold_validation.error());
+        }
         CHECK_QUERY_RETURN_EMPTY_DATASET(query);
         CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
         SAFE_CALL(return this->inner_index_->RangeSearch(query, radius, parameters, limited_size));
@@ -550,6 +555,10 @@ public:
                 BitsetPtr invalid,
                 int64_t limited_size = -1) const override {
         const SearchLockScope public_search_scope(false);
+        auto threshold_validation = ValidateThresholdParameters(parameters);
+        if (not threshold_validation.has_value()) {
+            return tl::unexpected(threshold_validation.error());
+        }
         CHECK_QUERY_RETURN_EMPTY_DATASET(query);
         CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
         SAFE_CALL(return this->inner_index_->RangeSearch(
@@ -563,6 +572,10 @@ public:
                 const std::function<bool(int64_t)>& filter,
                 int64_t limited_size = -1) const override {
         const SearchLockScope public_search_scope(false);
+        auto threshold_validation = ValidateThresholdParameters(parameters);
+        if (not threshold_validation.has_value()) {
+            return tl::unexpected(threshold_validation.error());
+        }
         CHECK_QUERY_RETURN_EMPTY_DATASET(query);
         CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
         SAFE_CALL(return this->inner_index_->RangeSearch(
@@ -576,6 +589,10 @@ public:
                 const FilterPtr& filter,
                 int64_t limited_size = -1) const override {
         const SearchLockScope public_search_scope(false);
+        auto threshold_validation = ValidateThresholdParameters(parameters);
+        if (not threshold_validation.has_value()) {
+            return tl::unexpected(threshold_validation.error());
+        }
         CHECK_QUERY_RETURN_EMPTY_DATASET(query);
         CHECK_EMPTY_INDEX_RETURN_EMPTY_DATASET_IF_SINGLE_QUERY(query, parameters);
         SAFE_CALL(return this->inner_index_->RangeSearch(
@@ -932,14 +949,7 @@ private:
         if (GetNumElements() != 0 || params_str.empty()) {
             return false;
         }
-        try {
-            auto params_json = nlohmann::json::parse(params_str);
-            return params_json.contains("ivf") &&
-                   params_json["ivf"].contains("disable_bucket_scan") &&
-                   params_json["ivf"]["disable_bucket_scan"].get<bool>();
-        } catch (const nlohmann::json::exception&) {
-            return false;
-        }
+        return IvfDisableBucketScan(params_str);
     }
 
     InnerIndexPtr inner_index_{nullptr};

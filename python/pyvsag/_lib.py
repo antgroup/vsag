@@ -23,7 +23,11 @@ import cffi
 
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 _HEADER_NAME = "vsag_c_api.h"
-EXPECTED_C_API_VERSION = 2
+EXPECTED_C_API_VERSION = 3
+# Mirrors VSAG_FILE_IO_PREFIX in the C header: the C ABI reports file-I/O failures
+# through a message prefix (not a dedicated error code), so the Python side routes
+# them to OSError by matching this exact prefix ("file I/O: ").
+FILE_IO_PREFIX = "file I/O: "
 
 
 def _find_header():
