@@ -455,8 +455,7 @@ BuildCache::Deserialize(StreamReader& reader) {
                 }
                 for (const auto member : snapshot->leaf_members) {
                     if (member >= count) {
-                        throw VsagException(ErrorType::INVALID_BINARY,
-                                            "invalid PiPNN leaf member");
+                        throw VsagException(ErrorType::INVALID_BINARY, "invalid PiPNN leaf member");
                     }
                 }
                 read_route(reader, snapshot->route, count, leaf_count, 0);

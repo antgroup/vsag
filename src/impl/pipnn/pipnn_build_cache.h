@@ -131,9 +131,8 @@ struct PiPNNBuildCache {
 
     [[nodiscard]] static uint64_t
     RouteMemoryBytes(const PiPNNRoute& node) {
-        uint64_t bytes =
-            static_cast<uint64_t>(node.leaders.capacity()) * sizeof(uint32_t) +
-            static_cast<uint64_t>(node.children.capacity()) * sizeof(PiPNNRoute);
+        uint64_t bytes = static_cast<uint64_t>(node.leaders.capacity()) * sizeof(uint32_t) +
+                         static_cast<uint64_t>(node.children.capacity()) * sizeof(PiPNNRoute);
         for (const auto& child : node.children) {
             bytes += RouteMemoryBytes(child);
         }
