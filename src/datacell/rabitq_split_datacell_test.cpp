@@ -976,6 +976,72 @@ TEST_CASE("MCI fused refinement preserves full-code results and rebuilds legacy 
         VsagException);
 }
 
+TEST_CASE("Split filter lanes preserve plane exports and snapshot scores",
+          "[ut][RaBitQSplitDataCell][lane]") {
+    const uint64_t dim = GENERATE(64, 96, 192, 960);
+    const auto metric = GENERATE(MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_IP);
+    constexpr InnerIdType count = 13;
+    auto json = JsonType::Parse(R"({
+        "codes_type":"rabitq_split", "io_params":{"type":"memory_io"},
+        "quantization_params":{"type":"rabitq", "rabitq_version":"split",
+            "rabitq_bits_per_dim_query":32, "rabitq_bits_per_dim_base":8,
+            "rabitq_bits_per_dim_filter":3, "fast_encode_rabitq":true}
+    })");
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    param->FromJson(json);
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = dim;
+    common.metric_ = metric;
+    auto vectors = fixtures::generate_vectors(count, dim, true, 42);
+    auto flatten = FlattenInterface::MakeInstance(param, common);
+    flatten->Train(vectors.data(), count);
+    flatten->Resize(count);
+    flatten->BatchInsertVector(vectors.data(), count);
+
+    auto query = fixtures::generate_vectors(1, dim, true, 123);
+    std::vector<InnerIdType> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::stringstream ss;
+    IOStreamWriter writer(ss);
+    flatten->Serialize(writer);
+    REQUIRE(flatten->CalcSerializeSize() == ss.str().size());
+    auto restored = FlattenInterface::MakeInstance(param, common);
+    IOStreamReader reader(ss);
+    restored->Deserialize(reader);
+    std::stringstream second;
+    IOStreamWriter out(second);
+    restored->Serialize(out);
+    REQUIRE(second.str() == ss.str());
+    auto split = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(flatten);
+    std::vector<uint8_t> filter(split->OneBitCodeSize()), supp(split->SupplementCodeSize());
+    auto comp = restored->FactoryComputer(query.data());
+    auto ref = flatten->FactoryComputer(query.data());
+    std::vector<float> coarse(count), bounds(count), full(count);
+    QueryContext ctx;
+    restored->QueryWithDistanceLowerBound(
+        coarse.data(), bounds.data(), comp, ids.data(), count, &ctx);
+    restored->Query(full.data(), comp, ids.data(), count, &ctx);
+    // Invalid hints must fall back to full split scoring on physical filter bytes.
+    std::vector<float> invalid(count, std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> by_distance(count), by_ip(count);
+    flatten->QueryWithDistanceHint(
+        by_distance.data(), invalid.data(), ref, ids.data(), count, &ctx);
+    split->QueryWithFilterIPHint(by_ip.data(), invalid.data(), ref, ids.data(), count, &ctx);
+    for (InnerIdType id = 0; id < count; ++id) {
+        CAPTURE(dim, id, metric);
+        REQUIRE(split->CopySplitCodes(id, filter.data(), supp.data()));
+        float expected, lb, ip;
+        REQUIRE(split->ComputeFull(ref, filter.data(), supp.data(), &expected, &ctx));
+        REQUIRE(full[id] == expected);
+        REQUIRE(by_distance[id] == expected);
+        REQUIRE(by_ip[id] == expected);
+        REQUIRE(split->ComputeOneBitWithFilterIP(ref, filter.data(), &expected, &lb, &ip, &ctx));
+        REQUIRE(coarse[id] == expected);
+        REQUIRE(bounds[id] == lb);
+    }
+}
+
 TEST_CASE("RaBitQ split cached pair distances preserve persisted distances",
           "[ut][RaBitQSplitDataCell][pairwise_cache]") {
     auto metric = GENERATE(

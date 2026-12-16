@@ -23,6 +23,7 @@
 
 #include "impl/allocator/safe_allocator.h"
 #include "io/memory_io/memory_io_parameter.h"
+#include "simd/rabitq_lane.h"
 #include "storage/serialization_template_test.h"
 #include "unittest.h"
 #include "utils/byte_buffer.h"
@@ -86,7 +87,9 @@ TEST_CASE("External fused records keep published bytes across a partial suppleme
     param->max_degree_ = 64;
     param->init_max_capacity_ = 4;
     auto cold = std::make_shared<FaultingSupplement>();
-    HGraphRaBitQFusedDataCell graph(param, 376, cold->STRIDE, common, cold);
+    const bool packed = GENERATE(false, true);
+    HGraphRaBitQFusedDataCell graph(param, 376, cold->STRIDE, common, cold, packed);
+    REQUIRE(graph.UsesLanePacking() == (packed and CanUseRaBitQLane(common.dim_)));
     std::vector<uint8_t> filter(376, 5), old(cold->STRIDE, 1), next(cold->STRIDE, 2);
     graph.SetNodeCodes(1, 42, 3, filter.data(), old.data());
     REQUIRE(graph.RecordSize() == 704);
@@ -99,11 +102,13 @@ TEST_CASE("External fused records keep published bytes across a partial suppleme
     REQUIRE(graph.GetLabel(graph.GetNodeRecord(1)) == 42);
     auto saved = graph.GetFullCodeView(1);
     REQUIRE(saved.cluster_id == 3);
+    REQUIRE(std::memcmp(saved.one_bit_code, filter.data(), filter.size()) == 0);
     REQUIRE(std::memcmp(saved.supplement_code, old.data(), old.size()) == 0);
     auto other = std::make_shared<FaultingSupplement>();
     HGraphRaBitQFusedDataCell restored(param, 376, other->STRIDE, common, other);
     test_serializion(graph, restored);
     auto recovered = restored.GetFullCodeView(1);
+    REQUIRE(std::memcmp(recovered.one_bit_code, filter.data(), filter.size()) == 0);
     REQUIRE(std::memcmp(recovered.supplement_code, old.data(), old.size()) == 0);
     cold->fail_write = false;
     graph.SetNodeCodes(1, 43, 4, filter.data(), next.data(), true);
@@ -154,7 +159,9 @@ TEST_CASE("External fused code visits read only the requested supplement batches
     param->max_degree_ = 64;
     param->init_max_capacity_ = 3;
     auto cold = std::make_shared<FaultingSupplement>();
-    HGraphRaBitQFusedDataCell graph(param, 376, cold->STRIDE, common, cold);
+    const bool packed = GENERATE(false, true);
+    HGraphRaBitQFusedDataCell graph(param, 376, cold->STRIDE, common, cold, packed);
+    REQUIRE(graph.UsesLanePacking() == (packed and CanUseRaBitQLane(common.dim_)));
     for (InnerIdType id = 0; id < 3; ++id) {
         std::vector<uint8_t> filter(376, id + 1), supplement(cold->STRIDE, id + 4);
         graph.SetNodeCodes(id, id, id, filter.data(), supplement.data());
@@ -198,7 +205,8 @@ TEST_CASE("Fused batched views preserve inline and owned external codes",
     param->max_degree_ = 64;
     param->init_max_capacity_ = 70;
     auto cold = external ? std::make_shared<FaultingSupplement>() : nullptr;
-    HGraphRaBitQFusedDataCell graph(param, 376, FaultingSupplement::STRIDE, common, cold);
+    const bool packed = GENERATE(false, true);
+    HGraphRaBitQFusedDataCell graph(param, 376, FaultingSupplement::STRIDE, common, cold, packed);
     for (InnerIdType id = 0; id < 70; ++id) {
         std::vector<uint8_t> filter(376, id + 1);
         std::vector<uint8_t> supplement(FaultingSupplement::STRIDE, id + 2);
@@ -215,9 +223,17 @@ TEST_CASE("Fused batched views preserve inline and owned external codes",
         REQUIRE(graph.GetFusedCodeViews(ids.data(), count, views.data(), prefetch));
         for (uint64_t i = 0; i < count; ++i) {
             REQUIRE(views[i].cluster_id == ids[i] % K_FUSED_CLUSTER_COUNT);
+            REQUIRE(views[i].one_bit_code[0] == ids[i] + 1);
             REQUIRE(views[i].one_bit_code[375] == ids[i] + 1);
             REQUIRE(views[i].supplement_code[FaultingSupplement::STRIDE - 1] == ids[i] + 2);
             REQUIRE(static_cast<bool>(views[i].owned_supplement) == external);
+        }
+        if (graph.UsesLanePacking() and count > 1) {
+            REQUIRE(views[0].owned_filter == views[1].owned_filter);
+            auto retained = views[1];
+            views.clear();
+            REQUIRE(retained.one_bit_code[0] == ids[1] + 1);
+            REQUIRE(retained.supplement_code[0] == ids[1] + 2);
         }
     }
     const InnerIdType invalid = graph.Capacity();
@@ -481,5 +497,75 @@ TEST_CASE("HGraph fused blocks preserve node views and packed serialization duri
     restored.Resize(2 * count);
     REQUIRE(restored.GetNodeRecord(count - 1) == old);
     REQUIRE(restored.GetLabel(old) == count + 99);
+}
+}  // namespace vsag
+
+namespace vsag {
+TEST_CASE("Lane packing preserves canonical fused snapshots and codec views",
+          "[ut][HGraphRaBitQFusedDataCell][lane]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 960;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->max_degree_ = 32;
+    param->init_max_capacity_ = 0;
+    constexpr uint64_t hot = 376, cold = 616;
+    HGraphRaBitQFusedDataCell planes(param, hot, cold, common);
+    HGraphRaBitQFusedDataCell lanes(param, hot, cold, common, nullptr, true);
+    REQUIRE_FALSE(planes.UsesLanePacking());
+    REQUIRE(lanes.UsesLanePacking() == CanUseRaBitQLane(common.dim_));
+    REQUIRE(lanes.RecordSize() == planes.RecordSize());
+    Vector<uint8_t> one(hot, 0, common.allocator_.get());
+    Vector<uint8_t> supplement(cold, 0x75, common.allocator_.get());
+    for (InnerIdType i = 0; i < 130; ++i) {
+        for (uint64_t j = 0; j < hot; ++j) {
+            one[j] = static_cast<uint8_t>(13 * i + 29 * j);
+        }
+        planes.SetNodeCodes(i, 100 + i, i % 16, one.data(), supplement.data());
+    }
+    auto snapshot = [](auto& graph) {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        graph.Serialize(writer);
+        return stream.str();
+    };
+    auto load = [](auto& graph, const std::string& bytes) {
+        std::stringstream stream(bytes);
+        IOStreamReader reader(stream);
+        graph.Deserialize(reader);
+    };
+    const auto original = snapshot(planes);
+    load(lanes, original);
+    REQUIRE(snapshot(lanes) == original);
+    REQUIRE(lanes.GetMemoryUsage() == planes.GetMemoryUsage());
+    const InnerIdType ids[] = {129, 0, 73};
+    RaBitQFusedCodeView views[3];
+    REQUIRE(lanes.GetFusedCodeViews(ids, 3, views, true));
+    lanes.VisitCodeViews(ids, 3, true, common.allocator_.get(), [&](uint64_t i, const auto& view) {
+        const auto expected = planes.GetCodeView(ids[i]);
+        REQUIRE(std::memcmp(expected.one_bit_code, views[i].one_bit_code, hot) == 0);
+        if (i == 0) {
+            lanes.VisitCodeViews(
+                ids + 1, 1, false, common.allocator_.get(), [&](uint64_t, const auto& nested) {
+                    REQUIRE(std::memcmp(planes.GetCodeView(ids[1]).one_bit_code,
+                                        nested.one_bit_code,
+                                        hot) == 0);
+                });
+        }
+        REQUIRE(std::memcmp(expected.one_bit_code, view.one_bit_code, hot) == 0);
+        REQUIRE(std::memcmp(expected.supplement_code, view.supplement_code, cold) == 0);
+    });
+    for (auto* g : {&lanes, &planes}) {
+        g->SetNodeCodes(0, 49, 5, one.data(), supplement.data());
+        g->SetNodeCodes(130, 50, 6, one.data(), supplement.data());
+    }
+    const auto updated = snapshot(lanes);
+    REQUIRE(updated == snapshot(planes));
+    REQUIRE(lanes.CalcSerializeSize() == updated.size());
+    REQUIRE(planes.CalcSerializeSize() == updated.size());
+    load(planes, updated);
+    REQUIRE(std::memcmp(planes.GetCodeView(0).one_bit_code, one.data(), hot) == 0);
+    REQUIRE(snapshot(lanes) == updated);
 }
 }  // namespace vsag

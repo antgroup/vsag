@@ -489,10 +489,9 @@ InnerIndexInterface::load_streaming_body(StreamReader& reader,
 
 uint64_t
 InnerIndexInterface::CalSerializeSize() const {
-    auto cal_size_func = [](uint64_t cursor, uint64_t size, void* buf) { return; };
-    WriteFuncStreamWriter writer(cal_size_func, 0);
+    CountingStreamWriter writer;
     this->Serialize(writer);
-    return writer.cursor_;
+    return writer.GetCursor();
 }
 
 DatasetPtr

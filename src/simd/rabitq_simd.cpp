@@ -14,6 +14,9 @@
 
 #include "rabitq_simd.h"
 
+#include <cstring>
+
+#include "simd/rabitq_lane.h"
 #include "simd/rabitq_refine_simd.h"
 #include "simd_dispatch.h"
 
@@ -485,6 +488,89 @@ GetRaBitQFloatThreeBitCenteredIPBatch4() {
 }
 RaBitQFloatThreeBitCenteredBatch4Type RaBitQFloatThreeBitCenteredIPBatch4 =
     GetRaBitQFloatThreeBitCenteredIPBatch4();
+
+#if defined(ENABLE_AVX512)
+RaBitQLaneIPType RaBitQLaneIP = SimdStatus::SupportAVX512() ? avx512::RaBitQLaneIP : nullptr;
+RaBitQLaneIPBatch4Type RaBitQLaneIPBatch4 =
+    SimdStatus::SupportAVX512() ? avx512::RaBitQLaneIPBatch4 : nullptr;
+#else
+RaBitQLaneIPType RaBitQLaneIP = nullptr;
+RaBitQLaneIPBatch4Type RaBitQLaneIPBatch4 = nullptr;
+#endif
+
+bool
+CanUseRaBitQLane(uint64_t dim) {
+    return dim != 0 && dim % 64 == 0 && RaBitQLaneIP != nullptr && RaBitQLaneIPBatch4 != nullptr;
+}
+
+// Transpose three MSB-first bit planes into blocks of 16 lane words.
+// For 128 dimensions the words occupy three little-endian rows of 16 bytes.
+// A final 64 dimensions needs just one full row and eight paired nibbles.
+void
+PackRaBitQLane(const uint8_t* src, uint8_t* dst, uint64_t dim) {
+#if defined(ENABLE_AVX512)
+    if (CanUseRaBitQLane(dim)) {
+        avx512::PackRaBitQLane(src, dst, dim);
+        return;
+    }
+#endif
+    const uint64_t plane = dim / 8;
+    for (uint64_t base = 0; base < dim; base += 128) {
+        auto* block = dst + (base / 8) * 3;
+        const bool full = dim - base >= 128;
+        for (uint32_t lane = 0; lane < 16; ++lane) {
+            uint32_t word = 0;
+            for (uint32_t group = 0; group < (full ? 8U : 4U); ++group) {
+                const auto* p = src + base / 8 + 2 * group + lane / 8;
+                const auto shift = lane % 8;
+                const uint32_t value = (((p[0] >> shift) & 1U) << 2) |
+                                       (((p[plane] >> shift) & 1U) << 1) |
+                                       ((p[2 * plane] >> shift) & 1U);
+                word |= value << (3 * group);
+            }
+            block[lane] = static_cast<uint8_t>(word);
+            if (full) {
+                block[16 + lane] = static_cast<uint8_t>(word >> 8);
+                block[32 + lane] = static_cast<uint8_t>(word >> 16);
+            } else if (lane < 8) {
+                block[16 + lane] = static_cast<uint8_t>(word >> 8);
+            } else {
+                block[8 + lane] |= static_cast<uint8_t>((word >> 8) << 4);
+            }
+        }
+    }
+}
+
+void
+UnpackRaBitQLane(const uint8_t* src, uint8_t* dst, uint64_t dim) {
+#if defined(ENABLE_AVX512)
+    if (CanUseRaBitQLane(dim)) {
+        avx512::UnpackRaBitQLane(src, dst, dim);
+        return;
+    }
+#endif
+    const uint64_t plane = dim / 8;
+    std::memset(dst, 0, 3 * plane);
+    for (uint64_t base = 0; base < dim; base += 128) {
+        const auto* block = src + (base / 8) * 3;
+        const bool full = dim - base >= 128;
+        for (uint32_t lane = 0; lane < 16; ++lane) {
+            uint32_t word = block[lane];
+            if (full) {
+                word |= (block[16 + lane] << 8) | (block[32 + lane] << 16);
+            } else {
+                word |= (block[16 + lane % 8] >> (4 * (lane / 8))) << 8;
+            }
+            for (uint32_t group = 0; group < (full ? 8U : 4U); ++group) {
+                auto* p = dst + base / 8 + 2 * group + lane / 8;
+                for (uint32_t bit = 0; bit < 3; ++bit) {
+                    p[bit * plane] |=
+                        static_cast<uint8_t>(((word >> (3 * group + 2 - bit)) & 1U) << (lane % 8));
+                }
+            }
+        }
+    }
+}
 
 static RaBitQFloatFourBitCenteredType
 GetRaBitQFloatFourBitCenteredIP() {

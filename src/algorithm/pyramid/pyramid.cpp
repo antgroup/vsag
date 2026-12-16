@@ -268,11 +268,13 @@ Pyramid::init_fused_root() {
     CHECK_ARGUMENT(supports_fused_metric, "Pyramid fused split requires L2 or IP");
     fused_codes_ = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(base_codes_);
     CHECK_ARGUMENT(fused_codes_ != nullptr, "Pyramid fused root requires RaBitQ split codes");
-    fused_root_ = std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
-                                                              fused_codes_->OneBitCodeSize(),
-                                                              fused_codes_->SupplementCodeSize(),
-                                                              common_param_,
-                                                              fused_codes_);
+    fused_root_ = std::make_shared<HGraphRaBitQFusedDataCell>(
+        graph_param,
+        fused_codes_->OneBitCodeSize(),
+        fused_codes_->SupplementCodeSize(),
+        common_param_,
+        fused_codes_,
+        fused_codes_->FusedFilterBits() == 3 and fused_codes_->FusedSupplementBits() == 5);
     fused_codes_->AttachFusedCodeStorage(fused_root_.get());
     root.graph_param_ = graph_param;
     root.graph_ = fused_root_;
