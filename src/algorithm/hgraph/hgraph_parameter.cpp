@@ -488,6 +488,7 @@ HGraphSearchParameters::FromJson(const std::string& json_string) {
             }
         }
     };
+    parse_bool("use_pathseer", obj.use_pathseer);
     parse_bool("search_no_lock", obj.search_no_lock);
     parse_bool("mci_packed_filter", obj.mci_packed_filter);
     parse_bool("mci_batch_distance", obj.mci_batch_distance);

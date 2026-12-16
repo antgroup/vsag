@@ -93,6 +93,10 @@ traversal and runs an exact scan over the surviving ids. See the
 [HGraph index page](../indexes/hgraph.md#brute-force-fallback-under-highly-selective-filters-brute_force_threshold)
 for details.
 
+Set `hgraph.use_pathseer` (boolean, default `false`) to `true` to enable
+[PathSeer](../indexes/hgraph.md#pathseer) for single-worker filtered KNN queries.
+Brute-force scans and MCI take priority.
+
 ## LazyHGraph
 
 LazyHGraph can take its build parameters in a top-level `lazy_hgraph` object
