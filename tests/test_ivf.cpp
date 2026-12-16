@@ -2998,8 +2998,8 @@ TEST_CASE("IVF custom distance globally orders combined filtering by score",
                 const auto* stages = request.profile_->GetRankedStages();
                 REQUIRE(stages != nullptr);
                 REQUIRE(stages->sort_candidates == eligible * buckets_per_data);
-                REQUIRE(stages->score_ns + stages->merge_ns + stages->sort_ns + stages->dedup_ns +
-                            stages->filter_ns <=
+                REQUIRE(stages->dedup_ns == 0);
+                REQUIRE(stages->score_ns + stages->merge_ns + stages->sort_ns + stages->filter_ns <=
                         request.profile_->wall.scan_ns);
                 if (eligible == 0) {
                     REQUIRE(stages->filter_ns == 0);
@@ -3008,7 +3008,7 @@ TEST_CASE("IVF custom distance globally orders combined filtering by score",
                 for (const auto* key : {"score_wall_ms=",
                                         "merge_wall_ms=",
                                         "sort_wall_ms=",
-                                        "dedup_wall_ms=",
+                                        "dedup_wall_ms=0",
                                         "filter_wall_ms=",
                                         "sort_candidates="}) {
                     REQUIRE(report.find(key) != std::string::npos);
@@ -3173,6 +3173,105 @@ TEST_CASE("IVF custom distance globally orders combined filtering by score",
     result = index->SearchWithRequest(request);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 0);
+}
+
+TEST_CASE("IVF custom distance refills ranked windows with tied replicas on a shared small pool",
+          "[ft][search][ivf][attribute][custom_parallel][ordered_filter][concurrent][pr]") {
+    // Force refills after the first 4096 and the next 8192 unique candidates. Both
+    // copies have the same score, so the last replica in a run may straddle a refill.
+    constexpr int64_t count = 12288 + 33;
+    constexpr int64_t replicas = 2;
+    auto base = vsag::Dataset::Make();
+    auto* vectors = new float[count];
+    auto* labels = new int64_t[count];
+    auto* attrs = new vsag::AttributeSet[count];
+    for (int64_t i = 0; i < count; ++i) {
+        vectors[i] = static_cast<float>(i);
+        labels[i] = (count - i) << 16;  // Reverse label order to test the inner-ID tie break.
+        auto* attr = new vsag::AttributeValue<std::string>();
+        attr->name_ = "group";
+        attr->GetValue() = {"callback"};
+        attrs[i].attrs_.push_back(attr);
+    }
+    base->NumElements(count)
+        ->Dim(1)
+        ->Float32Vectors(vectors)
+        ->Ids(labels)
+        ->AttributeSets(attrs)
+        ->Owner(true);
+    auto pool = vsag::Engine::CreateThreadPool(2);
+    REQUIRE(pool.has_value());
+    vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(), pool.value());
+    vsag::Engine engine(&resource);
+    auto params = fixtures::IVFTestIndex::GenerateIVFBuildParametersString(
+        "l2", 1, "fp32", 4, "random", false, replicas, true, 2);
+    auto created = engine.CreateIndex("ivf", params);
+    REQUIRE(created.has_value());
+    const auto index = created.value();
+    REQUIRE(index->Build(base).has_value());
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(1)->Float32Vectors(vectors)->Owner(false);
+    vsag::SearchRequest request;
+    request.query_ = query;
+    request.topk_ = 3;
+    request.bucket_ids_ = {{3, 2, 1, 0}};
+    request.params_str_ = R"({"ivf":{"scan_buckets_count":4,"parallelism":8}})";
+    request.enable_attribute_filter_ = true;
+    request.attribute_filter_str_ = R"(multi_in(group, "callback", "|"))";
+    request.enable_filter_ = true;
+    request.distance_batch_size_ = 600;
+    request.distance_batch_func_ = [](const int64_t*, uint64_t n, float* scores) {
+        std::fill_n(scores, n, 1.0F);
+    };
+
+    // A throw at the first rank of a refill must not poison the next search.
+    auto throwing = std::make_shared<OrderedCallbackFilter>();
+    throwing->callback = [&](int64_t label) {
+        if (label == labels[4096]) {
+            throw std::runtime_error("ranked refill filter error");
+        }
+        return false;
+    };
+    request.filter_ = throwing;
+    const auto failed = index->SearchWithRequest(request);
+    REQUIRE_FALSE(failed.has_value());
+    REQUIRE(failed.error().message.find("ranked refill filter error") != std::string::npos);
+
+    // Each query gets its own oracle and trace. No worker waits for another query's
+    // callback: the shared pool has fewer threads than one request's parallelism.
+    std::array<std::vector<int64_t>, 2> checked;
+    auto search = [&](int offset) {
+        auto req = request;
+        std::mutex mutex;
+        auto filter = std::make_shared<OrderedCallbackFilter>();
+        filter->callback = [&](int64_t label) {
+            std::lock_guard<std::mutex> guard(mutex);
+            checked[offset].push_back(label);
+            return label == labels[4095 + offset] || label == labels[12287 + offset] ||
+                   label == labels[12288 + offset] || label == labels[12289 + offset];
+        };
+        req.filter_ = filter;
+        return index->SearchWithRequest(req);
+    };
+    auto first = std::async(std::launch::async, search, 0);
+    auto second = std::async(std::launch::async, search, 1);
+    for (int offset : {0, 1}) {
+        const auto result = offset == 0 ? first.get() : second.get();
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 3);
+        const auto* ids = result.value()->GetIds();
+        std::vector<int64_t> actual(ids, ids + 3);
+        std::sort(actual.begin(), actual.end());
+        const std::vector<int64_t> expected{
+            labels[12288 + offset], labels[12287 + offset], labels[4095 + offset]};
+        REQUIRE(actual == expected);
+        auto& calls = checked[offset];
+        const uint64_t prefix = 12289 + offset;
+        REQUIRE(calls.size() >= prefix);
+        REQUIRE(calls.size() <= prefix + 7);
+        std::sort(calls.begin(), calls.end(), std::greater<int64_t>());
+        REQUIRE(std::equal(calls.begin(), calls.end(), labels));
+    }
 }
 
 TEST_CASE("IVF custom distance prunes before expensive filter and records visits",

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,6 +21,7 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <utility>
 #include <vector>
@@ -127,6 +129,76 @@ private:
     ProfileClock::time_point start_;
     uint64_t cpu_start_{0};
     bool cpu_started_{false};
+};
+
+// A claim is at most width - 1 ranks ahead of the first uncommitted rank.
+// Cancellation competes with admission on the same counter, so a stale claim
+// cannot reopen a stopped window. Already admitted callbacks still run.
+class RankWindow {
+public:
+    RankWindow(uint64_t count, uint64_t width) : count_(count), width_(width) {
+    }
+
+    uint64_t
+    Claim() {
+        // Short callbacks normally finish before parking would pay off.
+        constexpr uint64_t spin_limit = 256;
+        uint64_t spins = 0;
+        auto rank = next_.load();
+        while (rank < count_) {
+            if (rank < committed_.load() + width_) {
+                if (next_.compare_exchange_weak(rank, rank + 1)) {
+                    return rank;
+                }
+            } else {
+                if (++spins == spin_limit) {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    ++waiters_;
+                    ready_.wait(lock, [&]() {
+                        return next_.load() == count_ or rank < committed_.load() + width_;
+                    });
+                    --waiters_;
+                    spins = 0;
+                }
+                rank = next_.load();
+            }
+        }
+        return count_;
+    }
+
+    void
+    Advance(uint64_t rank) {
+        committed_.store(rank);
+        wake_waiters();
+    }
+
+    void
+    Stop() {
+        next_.store(count_);
+        wake_waiters();
+    }
+
+private:
+    void
+    wake_waiters() {
+        // Sequential consistency pairs publication + waiter check with waiter
+        // registration + predicate check. Take the mutex only on the slow path
+        // so notification cannot race between a false predicate and parking.
+        if (waiters_.load() != 0) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ready_.notify_all();
+        }
+    }
+
+    const uint64_t count_;
+    const uint64_t width_;
+    // Keep immutable bounds off the frequently written claim and commit lines.
+    std::array<char, 64 - 2 * sizeof(uint64_t)> padding_{};
+    alignas(64) std::atomic<uint64_t> next_{0};
+    alignas(64) std::atomic<uint64_t> committed_{0};
+    std::atomic<uint64_t> waiters_{0};
+    std::mutex mutex_;
+    std::condition_variable ready_;
 };
 
 }  // namespace
@@ -341,122 +413,115 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
             }
         }
         submit_batch();
+        // Build in parallel before the scoring barrier. No filter can run
+        // until every worker's best remaining score is known.
+        std::make_heap(run.begin(), run.end(), std::greater<>());
     };
     {
         ProfileTimer timer(stages == nullptr ? nullptr : &stages->score_ns);
         run_workers(score_worker, []() {});
     }
 
-    // Global lower-is-better order, with origin ID as the tie-break. Stable scores
-    // guarantee that replicated entries of the same origin ID sort adjacently.
-    // Deduplicate before admission, including rejected origins.
     ProfileTimer merge_timer(stages == nullptr ? nullptr : &stages->merge_ns);
-    uint64_t count = 0;
-    for (const auto& run : runs) {
-        count += run.size();
-    }
-    Vector<Candidate> candidates(alloc);
-    if (runs.size() == 1) {
-        candidates.swap(runs.front());
-    } else {
-        candidates.reserve(count);
-        for (auto& run : runs) {
-            candidates.insert(candidates.end(), run.begin(), run.end());
-            Vector<Candidate>(alloc).swap(run);
+    using Head = std::pair<Candidate, uint64_t>;
+    std::priority_queue<Head, Vector<Head>, std::greater<>> heads(std::greater<>{},
+                                                                  Vector<Head>(alloc));
+    for (uint64_t i = 0; i < runs.size(); ++i) {
+        if (not runs[i].empty()) {
+            heads.emplace(runs[i].front(), i);
+            if (stages != nullptr) {
+                stages->sort_candidates += runs[i].size();
+            }
         }
     }
     merge_timer.Stop();
-    if (stages != nullptr) {
-        stages->sort_candidates = candidates.size();
-    }
-    {
-        ProfileTimer timer(stages == nullptr ? nullptr : &stages->sort_ns);
-        std::sort(candidates.begin(), candidates.end());
-    }
-    {
-        ProfileTimer timer(stages == nullptr ? nullptr : &stages->dedup_ns);
-        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-    }
 
     auto result = DistanceHeap::MakeInstanceBySize<true, false>(allocator_, requested_topk);
-    if (candidates.empty()) {
-        return result;
-    }
-
     const auto& filter = param.is_inner_id_allowed;
-    // One reusable task per worker, one rank window of width P. Completion alone
-    // cannot open the window: its head must be committed first. Thus at most P-1
-    // ranks past the Kth accepted candidate can have been admitted.
-    constexpr uint8_t pending = 0;
-    constexpr uint8_t rejected = 1;
-    constexpr uint8_t accepted = 2;
-    const auto window = static_cast<uint64_t>(worker_count);
-    std::vector<uint8_t> slots(window, pending);
-    uint64_t next_claim = 0;
-    uint64_t next_commit = 0;
-    bool stopped = false;
-    std::mutex mutex;
-    std::condition_variable ready;
-    auto cancel = [&]() {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            stopped = true;
-        }
-        ready.notify_all();
-    };
-    auto filter_worker = [&](int64_t) {
-        try {
-            for (;;) {
-                uint64_t rank;
-                {
-                    std::unique_lock<std::mutex> lock(mutex);
-                    if (not stopped and next_claim < candidates.size() and
-                        next_claim - next_commit == window) {
-                        ready.wait(lock, [&]() {
-                            return stopped or next_claim == candidates.size() or
-                                   next_claim - next_commit < window;
-                        });
-                    }
-                    if (stopped or next_claim == candidates.size()) {
-                        return;
-                    }
-                    rank = next_claim++;
-                }
-                const auto& [score, id] = candidates[rank];
-                const bool valid = filter == nullptr or filter->CheckValid(id);
-                if (not valid and reasoning_ctx != nullptr) {
-                    reasoning_ctx->RecordFilterReject(id);
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    if (stopped) {
-                        return;
-                    }
-                    slots[rank % window] = valid ? accepted : rejected;
-                    while (next_commit < next_claim and slots[next_commit % window] != pending) {
-                        auto& slot = slots[next_commit % window];
-                        const auto& candidate = candidates[next_commit++];
-                        if (slot == accepted) {
-                            result->Push(candidate);
-                        }
-                        slot = pending;
-                        if (result->Size() == topk) {
-                            stopped = true;
-                            break;
-                        }
-                    }
-                }
-                ready.notify_all();
+    Vector<Candidate> candidates(alloc);
+    std::optional<Candidate> last;
+    // Amortize task submission on long rejection runs without truncating the tail.
+    uint64_t chunk = 4096;
+    while (not heads.empty() and result->Size() < topk) {
+        ProfileTimer sort_timer(stages == nullptr ? nullptr : &stages->sort_ns);
+        candidates.clear();
+        while (not heads.empty() and candidates.size() < chunk) {
+            const auto [item, i] = heads.top();
+            heads.pop();
+            // Stable (score, origin ID) keys keep replicas adjacent, including
+            // rejected origins and replicas on opposite sides of a refill.
+            if (not last.has_value() or item != *last) {
+                candidates.push_back(item);
+                last = item;
             }
-        } catch (...) {
-            cancel();
-            throw;
+            auto& run = runs[i];
+            std::pop_heap(run.begin(), run.end(), std::greater<>());
+            run.pop_back();
+            if (not run.empty()) {
+                heads.emplace(run.front(), i);
+            }
         }
-    };
-    // Ranked admission never evicts a heap entry. Unadmitted candidates are
-    // visited, but are not reported as evicted or filter-rejected.
-    ProfileTimer filter_timer(stages == nullptr ? nullptr : &stages->filter_ns);
-    run_workers(filter_worker, cancel);
+        sort_timer.Stop();
+        if (candidates.empty()) {
+            break;
+        }
+        chunk *= 2;
+
+        ProfileTimer filter_timer(stages == nullptr ? nullptr : &stages->filter_ns);
+        RankWindow window(candidates.size(), worker_count);
+        // Each rank receives exactly two signals: its callback verdict and the
+        // preceding commit. The second sender owns the commit. Acquire/release
+        // hands off exclusive access to the result heap along this chain.
+        constexpr uint8_t rejected = 1;
+        constexpr uint8_t accepted = 2;
+        constexpr uint8_t turn = 4;
+        // Stripe consecutive ranks across cache lines without padding each rank.
+        // Each column stores up to 64 distinct ranks, never reusing a slot.
+        constexpr uint64_t stripe = 64;
+        const auto columns = (candidates.size() + stripe - 1) / stripe;
+        std::vector<std::atomic<uint8_t>> slots(columns * stripe);
+        auto state = [&](uint64_t rank) -> std::atomic<uint8_t>& {
+            return slots[(rank % columns) * stripe + rank / columns];
+        };
+        state(0).store(turn);
+        auto filter_worker = [&](int64_t) {
+            try {
+                for (;;) {
+                    auto rank = window.Claim();
+                    if (rank == candidates.size()) {
+                        return;
+                    }
+                    const auto id = candidates[rank].second;
+                    const bool valid = filter == nullptr or filter->CheckValid(id);
+                    if (not valid and reasoning_ctx != nullptr) {
+                        reasoning_ctx->RecordFilterReject(id);
+                    }
+                    uint8_t verdict = valid ? accepted : rejected;
+                    if (state(rank).fetch_or(verdict, std::memory_order_acq_rel) != turn) {
+                        continue;
+                    }
+                    do {
+                        if (verdict == accepted) {
+                            result->Push(candidates[rank]);
+                            if (result->Size() == topk) {
+                                window.Stop();
+                                return;
+                            }
+                        }
+                        window.Advance(++rank);
+                        if (rank == candidates.size()) {
+                            return;
+                        }
+                        verdict = state(rank).fetch_or(turn, std::memory_order_acq_rel);
+                    } while (verdict != 0);
+                }
+            } catch (...) {
+                window.Stop();
+                throw;
+            }
+        };
+        run_workers(filter_worker, [&]() { window.Stop(); });
+    }
     return result;
 }
 
