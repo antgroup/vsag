@@ -457,6 +457,26 @@ ImmutableSindiTermDataCell::insert_heap_by_terms(float* dists,
                 }
             }
         }
+        if constexpr (mode == InnerSearchMode::KNN_SEARCH && type == InnerSearchType::PURE &&
+                      !cancellable) {
+            // Once full, each accepted candidate replaces exactly one entry. Clear even
+            // rejected scores since the same document can occur in subsequent terms.
+            if (!param.distance_threshold && param.reasoning_ctx == nullptr &&
+                heap.size() == n_candidate && !heap.empty()) {
+                for (; pos < count; ++pos) {
+                    const auto id = ids[pos];
+                    const float dist = dists[id];
+                    dists[id] = 0.0F;
+                    if (__builtin_expect(dist > heap_top, 1)) {
+                        continue;
+                    }
+                    heap.emplace(dist, id + offset_id);
+                    heap.pop();
+                    heap_top = heap.top().first;
+                }
+                continue;
+            }
+        }
         for (; pos < count; ++pos) {
             const auto id = ids[pos];
             if constexpr (mode == InnerSearchMode::RANGE_SEARCH) {
