@@ -15,14 +15,18 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
+#include "inner_string_params.h"
 #include "json_wrapper.h"
 #include "metric_type.h"
 #include "typing.h"
 #include "utils/pointer_define.h"
 
 namespace vsag {
+
+inline constexpr char PIPNN_PARAMETER_CNG_REVERSE[] = "pipnn_cng_reverse";
 
 class Allocator;
 class SafeThreadPool;
@@ -40,8 +44,10 @@ struct PiPNNGraphBuilderParameter {
     float alpha{1.0F};
     // Supplied by the owning index, not by the PiPNN tuning JSON.
     float duplicate_distance_threshold{0.0F};
+    bool cng_reverse{false};
     bool adaptive_pruning{false};
     float adaptive_pruning_adjust_step{0.06F};
+    std::string build_quantization_type{QUANTIZATION_TYPE_VALUE_FP32};
 
     void
     FromJson(const JsonType& json);

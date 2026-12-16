@@ -603,6 +603,20 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
                 GRAPH_KEY,
                 PIPNN_PARAMETER_ADAPTIVE_PRUNING_ADJUST_STEP,
             },
+        },
+        {
+            PIPNN_PARAMETER_CNG_REVERSE,
+            {
+                GRAPH_KEY,
+                PIPNN_PARAMETER_CNG_REVERSE,
+            },
+        },
+        {
+            PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE,
+            {
+                GRAPH_KEY,
+                PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE,
+            },
         }};
     const std::string hgraph_params_template =
         R"(

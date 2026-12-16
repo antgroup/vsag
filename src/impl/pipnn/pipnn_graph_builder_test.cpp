@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <random>
 #include <set>
@@ -32,7 +33,9 @@
 #include "impl/allocator/safe_allocator.h"
 #include "impl/thread_pool/safe_thread_pool.h"
 #include "index_common_param.h"
+#include "pipnn_cng_pruning.h"
 #include "simd/bf16_simd.h"
+#include "simd/fp32_simd.h"
 #include "unittest.h"
 
 namespace {
@@ -444,6 +447,9 @@ TEST_CASE("PiPNN L2 threshold groups against final representatives before buildi
     auto graph = MakeGraph(common, vectors.size() / dimensions, 4, enabled);
     vsag::PiPNNGraphBuilderParameter parameter;
     parameter.duplicate_distance_threshold = threshold;
+    if (near) {
+        parameter.cng_reverse = GENERATE(false, true);
+    }
     vsag::PiPNNGraphBuilder(parameter, dimensions, metric, allocator).Build(graph, ids, rows);
 
     // TotalCount is the high-water mark, not the number of populated rows.
@@ -783,5 +789,234 @@ TEST_CASE("PiPNN partition TopK preserves serial and parallel graphs", "[ut][pip
         serial->GetNeighbors(id, expected);
         parallel->GetNeighbors(id, actual);
         REQUIRE(actual == expected);
+    }
+}
+
+TEST_CASE("PiPNN validates build_quantization_type parameter", "[ut][pipnn]") {
+    vsag::PiPNNGraphBuilderParameter param;
+    REQUIRE(param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_FP32);
+    REQUIRE_NOTHROW(param.Validate(16));
+
+    // Legacy JSON without pipnn_build_quantization_type defaults to fp32.
+    auto legacy = param.ToJson();
+    legacy.GetInnerJson()->erase(vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE);
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+    param.FromJson(legacy);
+    REQUIRE(param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_FP32);
+
+    // Explicit sq8_local round-trips cleanly.
+    vsag::JsonType json;
+    json[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("sq8_local");
+    param.FromJson(json);
+    REQUIRE(param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL);
+    REQUIRE(param.ToJson()[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].GetString() ==
+            "sq8_local");
+    REQUIRE_NOTHROW(param.Validate(16));
+
+    // Unsupported string values fail validation.
+    json[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetString("sq8");
+    param.FromJson(json);
+    REQUIRE_THROWS(param.Validate(16));
+
+    // Non-string values fail parsing.
+    json[vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE].SetInt(8);
+    REQUIRE_THROWS(param.FromJson(json));
+
+    // Dimensions > 65535 are rejected for sq8_local to prevent integer dot overflow.
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+    auto common = MakeCommonParam(8);
+    REQUIRE_THROWS(vsag::PiPNNGraphBuilder(param, 65536, common.metric_, common.allocator_.get()));
+
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_FP32;
+    REQUIRE_NOTHROW(vsag::PiPNNGraphBuilder(param, 65536, common.metric_, common.allocator_.get()));
+}
+
+TEST_CASE("PiPNN sq8_local preserves invariants and serial-parallel determinism across metrics",
+          "[ut][pipnn]") {
+    const auto metric = GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR,
+                                 vsag::MetricType::METRIC_TYPE_IP,
+                                 vsag::MetricType::METRIC_TYPE_COSINE);
+    constexpr uint64_t count = 320;
+    constexpr uint64_t dimensions = 64;
+    auto common = MakeCommonParam(dimensions, metric);
+    auto* allocator = common.allocator_.get();
+    auto vectors = MakeVectors(count, dimensions);
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    for (uint64_t i = 0; i < count; ++i) {
+        ids.emplace_back(static_cast<vsag::InnerIdType>(i));
+    }
+    auto rows = MakeRows(vectors, ids, dimensions, allocator);
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.max_leaf_size = 64;
+    param.min_leaf_size = 16;
+    param.leader_sample_rate = 0.05F;
+    param.fanout = {4, 2};
+    param.leaf_neighbor_count = 5;
+    param.reservoir_size = 32;
+    param.alpha = 1.2F;
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+
+    auto serial = MakeGraph(common, count, 16);
+    auto parallel = MakeGraph(common, count, 16);
+    vsag::PiPNNGraphBuilder(param, dimensions, metric, allocator).Build(serial, ids, rows);
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    pool->SetPoolSize(4);
+    vsag::PiPNNGraphBuilder(param, dimensions, metric, allocator, pool.get(), 4)
+        .Build(parallel, ids, rows);
+
+    RequireGraphInvariants(serial, ids, 16, allocator);
+    RequireGraphInvariants(parallel, ids, 16, allocator);
+    for (const auto id : ids) {
+        vsag::Vector<vsag::InnerIdType> expected(allocator), actual(allocator);
+        serial->GetNeighbors(id, expected);
+        parallel->GetNeighbors(id, actual);
+        REQUIRE(actual == expected);
+    }
+}
+
+TEST_CASE("PiPNN sq8_local integrates with adaptive pruning", "[ut][pipnn]") {
+    constexpr uint64_t count = 128;
+    constexpr uint64_t dimensions = 16;
+    auto common = MakeCommonParam(dimensions, vsag::MetricType::METRIC_TYPE_L2SQR);
+    auto* allocator = common.allocator_.get();
+    auto vectors = MakeVectors(count, dimensions);
+    std::mt19937 generator(42);
+    std::normal_distribution<float> distribution;
+    for (auto& value : vectors) {
+        value = distribution(generator);
+    }
+    vsag::Vector<vsag::InnerIdType> original_ids(allocator);
+    for (uint32_t id = 0; id < count; ++id) {
+        original_ids.push_back(id);
+    }
+    auto original_rows = MakeRows(vectors, original_ids, dimensions, allocator);
+
+    vsag::PiPNNGraphBuilderParameter param;
+    param.reservoir_size = 32;
+    param.leaf_neighbor_count = 16;
+    param.min_leaf_size = 1;
+    param.alpha = 1.2F;
+    param.build_quantization_type = vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL;
+
+    auto g_base = MakeGraph(common, count, 8);
+    vsag::PiPNNGraphBuilder(param, dimensions, common.metric_, allocator)
+        .Build(g_base, original_ids, original_rows);
+    auto adaptive_param = param;
+    adaptive_param.adaptive_pruning = true;
+    adaptive_param.adaptive_pruning_adjust_step = 0.0F;
+    auto g_zero = MakeGraph(common, count, 8);
+    vsag::PiPNNGraphBuilder(adaptive_param, dimensions, common.metric_, allocator)
+        .Build(g_zero, original_ids, original_rows);
+    for (const auto id : original_ids) {
+        vsag::Vector<vsag::InnerIdType> a(allocator), b(allocator);
+        g_base->GetNeighbors(id, a);
+        g_zero->GetNeighbors(id, b);
+        REQUIRE(a == b);
+    }
+    adaptive_param.adaptive_pruning_adjust_step = 0.06F;
+    auto g_step = MakeGraph(common, count, 8);
+    vsag::PiPNNGraphBuilder(adaptive_param, dimensions, common.metric_, allocator)
+        .Build(g_step, original_ids, original_rows);
+    RequireGraphInvariants(g_step, original_ids, 8, allocator);
+}
+
+TEST_CASE("PiPNN inserts reverse edges deterministically after forward pruning",
+          "[ut][pipnn][pipnn_reverse]") {
+    const uint32_t degree = GENERATE(4U, 64U);
+    constexpr uint32_t count = 128;
+    constexpr uint32_t dimensions = 8;
+    auto common = MakeCommonParam(dimensions);
+    auto* allocator = common.allocator_.get();
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    for (uint32_t i = 0; i < count; ++i) {
+        ids.push_back(2 * (count - i) - 1);
+    }
+    auto vectors = MakeVectors(2 * count, dimensions);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> normal;
+    for (auto& v : vectors) {
+        v = normal(rng);
+    }
+    auto rows = MakeRows(vectors, ids, dimensions, allocator);
+    auto serial = MakeGraph(common, 2 * count, degree);
+    auto parallel = MakeGraph(common, 2 * count, degree);
+    vsag::PiPNNGraphBuilderParameter parameter;
+    parameter.cng_reverse = true;
+    parameter.build_quantization_type = "sq8_local";
+    parameter.leaf_neighbor_count = 16;
+    vsag::PiPNNGraphBuilder(parameter, dimensions, common.metric_, allocator)
+        .Build(serial, ids, rows);
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    pool->SetPoolSize(4);
+    vsag::PiPNNGraphBuilder(parameter, dimensions, common.metric_, allocator, pool.get(), 4)
+        .Build(parallel, ids, rows);
+    RequireGraphInvariants(serial, ids, degree, allocator);
+    RequireGraphInvariants(parallel, ids, degree, allocator);
+    uint64_t total_edges = 0;
+    for (auto source : ids) {
+        vsag::Vector<vsag::InnerIdType> a(allocator), b(allocator);
+        serial->GetNeighbors(source, a);
+        parallel->GetNeighbors(source, b);
+        REQUIRE(a == b);
+        total_edges += a.size();
+    }
+    REQUIRE(total_edges > 0);
+}
+
+TEST_CASE("PiPNN Alpha-CNG applies exact squared L2 and replaces overflow rows",
+          "[ut][pipnn][pipnn_reverse]") {
+    auto common = MakeCommonParam(1);
+    auto* allocator = common.allocator_.get();
+    using Row = vsag::PiPNNCNGPruner::Row;
+    vsag::PiPNNCNGPruner pruner(allocator);
+    SECTION("forward retries a rejected neighbor at larger alpha and uses squared L2") {
+        Row pool({{0.1F, 3}, {1.0F, 9}, {1.1F, 4}}, allocator);
+        auto distance = [](auto a, auto b) { return (a == 3 && b == 9) ? 0.8F : 0.01F; };
+        pruner.Select(pool, 3, false, distance);
+        REQUIRE(pruner.Selected().size() == 2);
+        CHECK(pool[pruner.Selected()[0]].second == 3);
+        CHECK(pool[pruner.Selected()[1]].second == 9);
+    }
+    SECTION("overflow removes stale suffix entries and releases capacity") {
+        Row destination({{1.2F, 4}, {1.3F, 5}, {1.0F, 6}}, allocator);
+        Row pool(destination);
+        pool.emplace_back(1.4F, 7);
+        pruner.Select(pool, 3, true, [](auto, auto) { return 0.0F; });
+        pruner.WriteSelected(pool, destination);
+        REQUIRE(destination.size() == 1);
+        CHECK(destination.front().second == 6);
+    }
+    SECTION("nearer points can occlude even below the former linear bound") {
+        const auto x = GENERATE((std::array<float, 3>{0.3F, 1.0F, 2.0F}),
+                                (std::array<float, 3>{0.1F, 0.25F, -0.26F}));
+        Row pool(allocator);
+        for (const auto id : {0U, 2U, 1U}) {
+            pool.emplace_back(x[id] * x[id], id);
+        }
+        pruner.Select(pool, 2, true, [&](auto a, auto b) {
+            const auto diff = x[a] - x[b];
+            return diff * diff;
+        });
+        Row dest(allocator);
+        pruner.WriteSelected(pool, dest);
+        REQUIRE(dest.size() == 2);
+        CHECK(dest[0].second == 0);
+        CHECK(dest[1].second == 2);
+    }
+    SECTION("large overflow pools retain the last proposal and verify colliding cache keys") {
+        Row pool(allocator);
+        for (uint32_t i = 0; i < 502; ++i) {
+            pool.emplace_back(static_cast<float>(i + 1), i);
+        }
+        uint64_t calls = 0;
+        pruner.Select(pool, 501, true, [&](auto, auto b) {
+            ++calls;
+            return b == 501 ? 1000.0F : 0.0F;
+        });
+        REQUIRE(pruner.Selected().size() == 2);
+        CHECK(pruner.Selected().back() == 501);
+        // Pairs (1,0) and (501,0) share a cache slot. Other pairs survive alpha retries.
+        CHECK(calls < 530);
     }
 }

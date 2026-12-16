@@ -78,6 +78,8 @@ most users need; the exhaustive list is in [Index Parameters](../resources/index
 | `pipnn_reservoir_size` | int | `64` | Candidate slots retained per point before final pruning; effective capacity is at least `max_degree`. |
 | `pipnn_adaptive_pruning` | bool | `false` | Experimental per-point alpha adjustment in PiPNN final pruning; L2 only. |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | Alpha adjustment step; finite, non-negative, `alpha - 2*step > 0`, and `alpha + 3*step` finite when enabled. |
+| `pipnn_cng_reverse` | bool | `false` | Enable squared-L2 Alpha-CNG pruning and reverse edge insertion for batch PiPNN builds. Defaults `pipnn_fanout` to `[10, 3]` and `pipnn_build_quantization_type` to `"sq8_local"`. |
+| `pipnn_build_quantization_type` | string | `"fp32"` | Internal precision used during CPU PiPNN batch graph construction: `"fp32"` (lossless default) or `"sq8_local"` (opt-in per-vector asymmetric 8-bit quantization accelerated by CPU SIMD; requires `dim <= 65535`, affects initial `Build` only). |
 | `use_reorder` | bool | `false` | Keep a high-precision copy and re-rank after the coarse search |
 | `precise_quantization_type` | string | `"fp32"` | Quantizer used for reordering (takes effect only with `use_reorder: true`) |
 | `base_pq_dim` | int | `1` | Number of PQ subspaces. When using `pq` / `pqfs`, set this explicitly instead of relying on the default. |
@@ -114,6 +116,28 @@ builder scaling. The reproducible `tools/eval/pipnn_parallel.yaml` workload comp
 ODescent, and PiPNN at a matched Recall@10 target on SIFT1M and query-validates every graph.
 
 PiPNN is available for HGraph only; the Pyramid index does not support `graph_type: "pipnn"`.
+
+### PiPNN Alpha-CNG pruning and reverse edges
+
+For L2 HGraph, use the following `index_param` preset to score candidates with SQ8 Local and store/search vectors in FP32:
+
+```json
+{
+  "graph_type": "pipnn",
+  "base_quantization_type": "fp32",
+  "use_reorder": false,
+  "max_degree": 70,
+  "pipnn_cng_reverse": true,
+  "pipnn_build_quantization_type": "sq8_local",
+  "pipnn_fanout": [10, 3],
+  "pipnn_leaf_neighbor_count": 5,
+  "pipnn_hash_plane_count": 12
+}
+```
+
+Each point joins its 10 nearest partitions at the root and up to 3 sub-partitions at the next split level. Leaves collect bidirectional 5-NN edges filtered by 12-bit relative hashes. Explicit `pipnn_fanout` and `pipnn_build_quantization_type` values override the preset defaults.
+
+Both pruning passes recompute squared L2 from input vectors starting at `alpha = 0.9` and `tau = 0.02`. Forward pruning steps `alpha` by `0.05` toward `min(35, max_degree)`. Reverse edge insertion re-prunes full rows by stepping `alpha` by `0.1` toward `max_degree`. Both passes use the same squared-L2 predicate, and each full row is replaced by its selected neighbors, freeing slots for later proposals. Only forward edges generate reverse proposals, grouped by destination and processed in local source ID order for deterministic results. Leave `pipnn_adaptive_pruning` disabled when `pipnn_cng_reverse: true`.
 
 ### Experimental PiPNN adaptive alpha
 
