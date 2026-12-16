@@ -7,14 +7,14 @@ starts small but is expected to grow: early searches stay exact and avoid graph
 build overhead, while larger collections get HGraph's approximate-search
 latency and quantization options.
 
-- Source: `src/algorithm/lazy_hgraph.{h,cpp}`
+- Source: `src/algorithm/lazy_hgraph/` and `src/algorithm/lazy_index/`
 - Example:
   [`examples/cpp/111_index_lazy_hgraph.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/111_index_lazy_hgraph.cpp)
 
 ## How it works
 
 1. **Flat phase.** Before the threshold is reached, data is stored in an
-   internal BruteForce index using FP32 vectors. Search is exact.
+   internal BruteForce index using the input floating-point precision. Search is exhaustive.
 2. **Transition.** When `Build` receives at least `transition_threshold`
    vectors, or `Add` grows the flat phase to that size, LazyHGraph builds an
    internal HGraph from the flat data.
@@ -64,9 +64,9 @@ provided as `index_param`.
 | `transition_threshold` | uint64 | `1000` | Number of vectors at which LazyHGraph converts from the flat phase to HGraph. Must be positive. |
 | `hgraph` | object | `{}` | HGraph build parameters used after transition. See [HGraph](hgraph.md#build-parameters). |
 
-LazyHGraph only supports top-level `dtype: "float32"`. The flat phase is fixed
-to FP32 BruteForce storage and does not accept separate flat quantization
-parameters.
+LazyHGraph supports dense `float32`, `fp16` and `bf16` inputs. The flat phase
+uses BruteForce storage selected from the input dtype and does not accept
+separate flat quantization parameters.
 
 ## Search parameters
 
@@ -105,13 +105,13 @@ BruteForce parameter parser, which only understands `parallelism`, `factor`, `en
 
 ## When to use LazyHGraph
 
-- A dense FP32 collection starts small and grows over time.
+- A dense floating-point collection starts small and grows over time.
 - Exact results are preferred while the collection is small.
 - The same index should automatically switch to HGraph once approximate graph
   search becomes worthwhile.
 
 Use [HGraph](hgraph.md) directly when the dataset is already large at build
-time, when you need non-FP32 input types, or when you want graph behavior from
+time, or when you want graph behavior from
 the first insertion.
 
 ## See also
