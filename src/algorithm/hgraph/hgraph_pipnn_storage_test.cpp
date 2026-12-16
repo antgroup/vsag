@@ -493,7 +493,7 @@ TEST_CASE("PiPNN materialization enumerates a large duplicate ring once",
             ++encoded;
         });
     REQUIRE(encoded == 1);
-    REQUIRE(tracker->group_calls == 1);
+    REQUIRE(tracker->group_calls == 0);
     REQUIRE(tracker->member_calls == 1);
     REQUIRE(slots.PhysicalCount() == 1);
     REQUIRE(slots.PublishedLogicalCount() == count);
