@@ -47,11 +47,16 @@ public:
 
     // Non-overlapping elapsed times within scan_ns, including worker dispatch and drain.
     struct RankedStages {
+        // Includes worker-local heap construction.
         uint64_t score_ns{0};
+        // Initializes the merge queue with worker heads.
         uint64_t merge_ns{0};
+        // Accumulates selection and deduplication across refills.
         uint64_t sort_ns{0};
+        // Compatibility field; always zero since deduplication is part of sort_ns.
         uint64_t dedup_ns{0};
         uint64_t filter_ns{0};
+        // All post-threshold entries before deduplication, not just the consumed prefix.
         uint64_t sort_candidates{0};
     };
 
