@@ -299,10 +299,11 @@ other copies go to the nearest other buckets.
 **What stays the same.** Training uses the same sample, objective and iterations
 as `kmeans` (squared L2, centroids are means, `kmeans_iter_count` iterations), and
 the same post-processing: for `cosine` the centroids are normalized afterwards.
-`kmeans` stays the default and its results do not change. The trainer is not part
-of the compatibility check, so an index built with one trainer loads with a reader
-configured with another. `partition_strategy_type: "gno_imi"` always trains with
-plain k-means and rejects `balanced_kmeans`.
+`kmeans` stays the default and its results do not change. Apart from `kmedoids`, the
+trainer is not part of the compatibility check, so an index built with one of the
+other trainers loads with a reader configured with another of them.
+`partition_strategy_type: "gno_imi"` always trains with plain k-means and rejects
+`balanced_kmeans`.
 
 **FP16 and BF16 input.** With `dtype` `float16` or `bfloat16`, the trainer and the
 balanced `Build` work on FP32 rows, as they do for FP32 input. The training sample is

@@ -258,8 +258,8 @@ CPU 与 GPU 的相对性能，`gpu_min_work_threshold` 也正是为此而设。
 
 **哪些保持不变。** 训练使用与 `kmeans` 相同的样本、目标和迭代次数（平方 L2，中心取
 均值，迭代 `kmeans_iter_count` 次），以及相同的后处理：`cosine` 的中心在训练后归一化。
-`kmeans` 仍是默认值，其结果不变。训练方式不参与兼容性检查，因此用一种训练方式构建的
-索引，可以被配置为另一种训练方式的读取端加载。`partition_strategy_type: "gno_imi"`
+`kmeans` 仍是默认值，其结果不变。除 `kmedoids` 外，训练方式不参与兼容性检查，因此用其中
+一种训练方式构建的索引，可以被配置为另一种的读取端加载。`partition_strategy_type: "gno_imi"`
 始终使用普通 k-means 训练，会拒绝 `balanced_kmeans`。
 
 **FP16 与 BF16 输入。** `dtype` 为 `float16` 或 `bfloat16` 时，训练和均衡的 `Build` 与

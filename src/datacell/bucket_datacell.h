@@ -149,7 +149,7 @@ public:
         const auto width = static_cast<uint64_t>(rows.Dim());
         if (rows.Count() > static_cast<uint64_t>(PTRDIFF_MAX) / sizeof(float) / width)
             throw std::invalid_argument("residual TrainingRows assignment extent overflow");
-        if (strategy_->ClassifiesBuildJointly()) {
+        if (strategy_->GetTrainingCapabilities().assigns_build_jointly) {
             // A Build places these vectors jointly (balanced) and Add at their nearest
             // bucket, so the rows are those Train computes from FP32 input: the residuals
             // of ResidualsForTrain, written over the decoded rows (plus a row per further
@@ -761,7 +761,7 @@ BucketDataCell<QuantTmpl, IOTmpl>::Train(const void* data, uint64_t count) {
     Vector<float> train_data_buffer(allocator_);
     if (use_residual_) {
         auto data_ptr = static_cast<const float*>(data);
-        auto dim = this->strategy_->dim_;
+        auto dim = this->quantizer_->GetDim();
         train_data_buffer.resize(count * dim);
         if (metric_ == MetricType::METRIC_TYPE_COSINE) {
             for (int i = 0; i < count; ++i) {
@@ -769,10 +769,21 @@ BucketDataCell<QuantTmpl, IOTmpl>::Train(const void* data, uint64_t count) {
             }
             data_ptr = train_data_buffer.data();
         }
-        // Residuals to the buckets a Build and Add give this batch. For a sample that is
-        // the same procedure, not the same placement of each vector.
-        count =
-            strategy_->ResidualsForTrain(data_ptr, static_cast<int64_t>(count), train_data_buffer);
+        if (strategy_->GetTrainingCapabilities().assigns_build_jointly) {
+            // Residuals to the buckets a balanced Build and an Add give these vectors, one
+            // row per different bucket.
+            const auto rows = strategy_->ResidualsForTrain(
+                data_ptr, static_cast<int64_t>(count), train_data_buffer);
+            this->quantizer_->Train(train_data_buffer.data(), rows);
+            return;
+        }
+        Vector<float> centroid(this->quantizer_->GetDim(), allocator_);
+        auto buckets = strategy_->ClassifyDatas(data_ptr, count, 1, nullptr);
+        for (int i = 0; i < count; ++i) {
+            strategy_->GetCentroid(buckets[i], centroid);
+            CentroidResidualTransform::Subtract(
+                data_ptr + i * dim, centroid.data(), train_data_buffer.data() + i * dim, dim);
+        }
         data = train_data_buffer.data();
     }
     this->quantizer_->Train(reinterpret_cast<const float*>(data), count);

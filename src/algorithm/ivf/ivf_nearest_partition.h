@@ -42,7 +42,11 @@ public:
 
     TrainingCapabilities
     GetTrainingCapabilities() const override {
-        return {true, ivf_partition_strategy_param_->enable_gpu_build, bucket_count_};
+        return {true,
+                ivf_partition_strategy_param_->enable_gpu_build,
+                bucket_count_,
+                ivf_partition_strategy_param_->partition_train_type ==
+                    IVFNearestPartitionTrainerType::BalancedKMeansTrainer};
     }
 
     Vector<BucketIdType>
@@ -70,10 +74,6 @@ public:
     /// ceil(count / k) of the vectors; otherwise the same as ClassifyDatas.
     Vector<BucketIdType>
     ClassifyDatasForBuild(const void* datas, int64_t count, BucketIdType buckets_per_data) override;
-
-    /// True with ivf_train_type "balanced_kmeans" only.
-    bool
-    ClassifiesBuildJointly() const override;
 
     /// With ivf_train_type "balanced_kmeans", two buckets per training vector: the first
     /// from the balanced assignment to the trained centroids, as in a Build, the second

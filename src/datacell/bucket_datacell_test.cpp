@@ -132,6 +132,35 @@ public:
     }
 };
 
+// Reports whether its Build places vectors jointly, and counts the training assignments asked
+// of it.
+class JointBuildPartitionStrategy : public TwoTrainBucketsPartitionStrategy {
+public:
+    JointBuildPartitionStrategy(const IndexCommonParam& common_param,
+                                BucketIdType bucket_count,
+                                bool joint)
+        : TwoTrainBucketsPartitionStrategy(common_param, bucket_count), joint_(joint) {
+    }
+
+    TrainingCapabilities
+    GetTrainingCapabilities() const override {
+        TrainingCapabilities capabilities;
+        capabilities.assigns_build_jointly = joint_;
+        return capabilities;
+    }
+
+    Vector<BucketIdType>
+    ClassifyDatasForTrain(const void* datas, int64_t count) override {
+        ++train_assignments_;
+        return TwoTrainBucketsPartitionStrategy::ClassifyDatasForTrain(datas, count);
+    }
+
+    uint64_t train_assignments_{0};
+
+private:
+    bool joint_{false};
+};
+
 class TrackingReader : public Reader {
 public:
     explicit TrackingReader(std::shared_ptr<std::string> data) : data_(std::move(data)) {
@@ -986,6 +1015,84 @@ TEST_CASE("Residual training rows cover every bucket of a vector", "[ut][BucketD
         REQUIRE(strategy.ResidualsForTrain(vectors.data(), 0, residuals) == 0);
         REQUIRE(residuals.empty());
     }
+}
+
+TEST_CASE("Residual codes train on a joint Build's rows only when the strategy reports one",
+          "[ut][BucketDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 256;
+    constexpr BucketIdType bucket_count = 2;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 211);
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = GENERATE(MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_COSINE);
+    const bool split = GENERATE(false, true);
+    const bool joint = GENERATE(false, true);
+    CAPTURE(split, joint);
+    constexpr const char* sq8 = R"({
+        "io_params": {"type": "memory_io"},
+        "quantization_params": {"type": "sq8"},
+        "buckets_count": 2,
+        "use_residual": true
+    })";
+    constexpr const char* rabitq_split = R"({
+        "io_params": {"type": "memory_io"},
+        "quantization_params": {
+            "type": "rabitq",
+            "rabitq_version": "split",
+            "rabitq_bits_per_dim_query": 32,
+            "rabitq_bits_per_dim_base": 8,
+            "rabitq_bits_per_dim_filter": 2,
+            "fast_encode_rabitq": true
+        },
+        "buckets_count": 2,
+        "use_residual": true
+    })";
+    auto param = std::make_shared<BucketDataCellParameter>();
+    param->FromJson(JsonType::Parse(split ? rabitq_split : sq8));
+    auto make_bucket = [&](const std::shared_ptr<IVFPartitionStrategy>& strategy) {
+        auto bucket = BucketInterface::MakeInstance(param, common_param);
+        bucket->SetStrategy(strategy);
+        return bucket;
+    };
+    auto model_of = [](const BucketInterfacePtr& bucket) {
+        std::ostringstream stream;
+        IOStreamWriter writer(stream);
+        bucket->Serialize(writer);
+        return stream.str();
+    };
+    auto make_strategy = [&]() {
+        return std::make_shared<JointBuildPartitionStrategy>(common_param, bucket_count, joint);
+    };
+
+    auto strategy = make_strategy();
+    auto bucket = make_bucket(strategy);
+    bucket->Train(vectors.data(), count);
+    REQUIRE(strategy->train_assignments_ == static_cast<uint64_t>(joint));
+    if (split) {
+        return;
+    }
+    if (not joint) {
+        // Any other strategy keeps training on its nearest-bucket residuals.
+        auto nearest = make_bucket(
+            std::make_shared<FixedCentroidPartitionStrategy>(common_param, bucket_count));
+        nearest->Train(vectors.data(), count);
+        REQUIRE(model_of(bucket) == model_of(nearest));
+    }
+    // Typed rows train the same codes as FP32 vectors do.
+    auto typed_strategy = make_strategy();
+    auto typed = make_bucket(typed_strategy);
+    const TrainingRows rows(vectors.data(),
+                            count,
+                            dim,
+                            DataTypes::DATA_TYPE_FLOAT,
+                            dim * sizeof(float),
+                            vectors.size() * sizeof(float));
+    typed->TrainRows(rows);
+    REQUIRE(typed_strategy->train_assignments_ == static_cast<uint64_t>(joint));
+    REQUIRE(model_of(typed) == model_of(bucket));
 }
 
 TEST_CASE("BucketDataCell batch query handles all bucket quantizers", "[ut][BucketDataCell]") {
