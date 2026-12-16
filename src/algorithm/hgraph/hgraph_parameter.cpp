@@ -604,6 +604,7 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
                        "rabitq_rerank_candidates must be positive");
     }
     read_optional_bool(hgraph, HGRAPH_USE_MCI, obj.use_mci);
+    read_optional_bool(hgraph, "use_pathseer", obj.use_pathseer);
     read_optional_bool(hgraph, HGRAPH_USE_HYBRID_TRAVERSAL, obj.use_hybrid_traversal);
 
     read_optional_bool(hgraph, SEARCH_NO_LOCK_KEY, obj.search_no_lock);

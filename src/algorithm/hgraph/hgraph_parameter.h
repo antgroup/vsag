@@ -158,6 +158,7 @@ public:
     bool has_rabitq_one_bit_search{false};
     uint32_t rabitq_rerank_candidates{0};
     bool use_mci{true};
+    bool use_pathseer{false};
     // Dynamic neighbor traversal: expand the sparse Hgraph neighbors and the MCI
     // clique members inside one traversal, with the MCI part bounded by the
     // virtual-overhead boundary hybrid_vob.
