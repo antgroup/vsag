@@ -2248,4 +2248,42 @@ TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") 
     ResultPtr guard(res);
     REQUIRE(vsag_search_result_count(res) == 2);
     REQUIRE(vsag_search_result_ids(res)[0] == 1);
+
+    // Passing a multi-vector dataset to incompatible backends (e.g. SINDI or HGraph) must return
+    // VSAG_INVALID_ARGUMENT before reaching the backend rather than dereferencing null storage.
+    auto sindi_index = make_index(
+        "sindi",
+        R"({"dtype": "sparse", "metric_type": "ip", "index_param": {"use_reorder": false}})");
+    auto hgraph_index = make_index(
+        "hgraph",
+        R"({"dtype": "float32", "metric_type": "l2", "dim": 8,
+            "index_param": {"max_degree": 16, "ef_construction": 32}})");
+    std::vector<float> bad_tokens(2 * mv_dim, 1.0F);
+    std::vector<uint64_t> bad_offsets{0, 2};
+    std::vector<int64_t> bad_ids{7};
+    auto bad_mv_ds = make_raw();
+    REQUIRE_OK(vsag_dataset_set_num_elements(bad_mv_ds.get(), 1));
+    REQUIRE_OK(vsag_dataset_set_dim(bad_mv_ds.get(), mv_dim));
+    REQUIRE_OK(vsag_dataset_set_ids(bad_mv_ds.get(), bad_ids.data()));
+    REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(
+        bad_mv_ds.get(), bad_offsets.data(), bad_tokens.data()));
+
+    vsag_error_t* err = vsag_index_build(sindi_index.get(), bad_mv_ds.get());
+    REQUIRE(err != nullptr);
+    REQUIRE(vsag_error_code(err) == VSAG_INVALID_ARGUMENT);
+    vsag_error_destroy(err);
+
+    err = vsag_index_build(hgraph_index.get(), bad_mv_ds.get());
+    REQUIRE(err != nullptr);
+    REQUIRE(vsag_error_code(err) == VSAG_INVALID_ARGUMENT);
+    vsag_error_destroy(err);
+
+    vsag_search_result_t* bad_res = nullptr;
+    err = vsag_index_knn_search(
+        sindi_index.get(), bad_mv_ds.get(), 1, R"({"sindi": {"query_prune_ratio": 0}})",
+        nullptr, &bad_res);
+    REQUIRE(err != nullptr);
+    REQUIRE(vsag_error_code(err) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(bad_res == nullptr);
+    vsag_error_destroy(err);
 }

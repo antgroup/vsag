@@ -462,6 +462,19 @@ is_ivf_index(const vsag::Index* index) noexcept {
     }
 }
 
+bool
+is_multi_vector_index(const vsag::Index* index) noexcept {
+    if (index == nullptr) {
+        return false;
+    }
+    try {
+        const auto type = index->GetIndexType();
+        return type == vsag::IndexType::SIMQ or type == vsag::IndexType::WARP;
+    } catch (...) {
+        return false;
+    }
+}
+
 // IVF bucket routing returns scan_buckets_count bucket IDs instead of k neighbors, so the
 // result-size bound has to come from the parameters. Only IVF honours those keys; applying them
 // to another backend would reject a legitimate result because an unrelated key happened to be
@@ -1039,7 +1052,8 @@ vsag_error_t*
 vsag_index_build(vsag_index_t* index, const vsag_dataset_t* base) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view = make_view(base, false, false, true);
+        auto view =
+            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
         return to_error(index->index->Build(view.dataset));
     });
 }
@@ -1067,7 +1081,8 @@ vsag_index_build_with_failed_ids(vsag_index_t* index,
         VSAG_REQUIRE(out_failed_ids != nullptr, "out_failed_ids is NULL");
         *out_failed_ids = nullptr;
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view = make_view(base, false, false, true);
+        auto view =
+            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
         auto result = index->index->Build(view.dataset);
         if (not result.has_value()) {
             return make_error(result.error());
@@ -1085,7 +1100,8 @@ vsag_index_add_with_failed_ids(vsag_index_t* index,
         VSAG_REQUIRE(out_failed_ids != nullptr, "out_failed_ids is NULL");
         *out_failed_ids = nullptr;
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view = make_view(base, false, false, true);
+        auto view =
+            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
         auto result = index->index->Add(view.dataset);
         if (not result.has_value()) {
             return make_error(result.error());
@@ -1099,7 +1115,8 @@ vsag_error_t*
 vsag_index_train(vsag_index_t* index, const vsag_dataset_t* data) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view = make_view(data, false);
+        auto view =
+            make_view(data, false, false, false, is_multi_vector_index(index->index.get()));
         return to_error(index->index->Train(view.dataset));
     });
 }
@@ -1108,7 +1125,8 @@ vsag_error_t*
 vsag_index_add(vsag_index_t* index, const vsag_dataset_t* base, uint64_t* out_failed_count) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view = make_view(base, false, false, true);
+        auto view =
+            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
         auto added = index->index->Add(view.dataset);
         if (not added.has_value()) {
             return make_error(added.error());
@@ -1167,7 +1185,8 @@ vsag_index_update_vector(vsag_index_t* index,
                          int32_t force_update) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view = make_view(vector, true);
+        auto view =
+            make_view(vector, true, false, false, is_multi_vector_index(index->index.get()));
         auto updated = index->index->UpdateVector(id, view.dataset, force_update != 0);
         if (not updated.has_value()) {
             return make_error(updated.error());
@@ -1237,7 +1256,8 @@ vsag_index_knn_search(const vsag_index_t* index,
         }
         const bool ivf_routing =
             is_ivf_index(index->index.get()) and routing_maximum(search_parameters) >= 0;
-        auto view = make_view(query, true, index_is_empty);
+        auto view = make_view(
+            query, true, index_is_empty, false, is_multi_vector_index(index->index.get()));
         const auto& searched =
             filter == nullptr
                 ? index->index->KnnSearch(view.dataset, k, search_parameters)
@@ -1282,7 +1302,8 @@ vsag_index_range_search(const vsag_index_t* index,
             }
             return make_empty_result(out_result);
         }
-        auto view = make_view(query, true, index_is_empty);
+        auto view = make_view(
+            query, true, index_is_empty, false, is_multi_vector_index(index->index.get()));
         const auto& searched =
             filter == nullptr ? index->index->RangeSearch(view.dataset, radius, parameters, limit)
                               : index->index->RangeSearch(
@@ -1369,7 +1390,8 @@ vsag_index_calc_distances_by_ids(const vsag_index_t* index,
         VSAG_REQUIRE(index != nullptr, "index is NULL");
         VSAG_REQUIRE((ids != nullptr and out_distances != nullptr) or count == 0,
                      "ids or out_distances is NULL");
-        auto view = make_view(query, true);
+        auto view =
+            make_view(query, true, false, false, is_multi_vector_index(index->index.get()));
         auto calculated =
             index->index->CalcDistancesById(view.dataset, ids, static_cast<int64_t>(count));
         if (not calculated.has_value()) {
@@ -1612,7 +1634,8 @@ vsag_index_analyze_by_search(vsag_index_t* index,
                                           "analyze_by_search does not support filters yet; "
                                           "pass a NULL filter"));
         }
-        auto view = make_view(query, false);
+        auto view =
+            make_view(query, false, false, false, is_multi_vector_index(index->index.get()));
         vsag::SearchRequest request;
         request.query_ = view.dataset;
         request.mode_ = vsag::SearchMode::KNN_SEARCH;

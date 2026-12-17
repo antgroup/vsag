@@ -818,7 +818,9 @@ class MultiVectors:
         if arr.shape[1] <= 0:
             raise ValueError("vectors second dimension (dim) must be positive")
         self._vectors = arr
-        self._offsets = _multi_vector_offsets(offsets, int(arr.shape[0]))
+        validated_offsets = _multi_vector_offsets(offsets, int(arr.shape[0])).copy()
+        validated_offsets.setflags(write=False)
+        self._offsets = validated_offsets
 
     @classmethod
     def from_list(cls, documents, *, dtype=None, dim=None):
@@ -1137,7 +1139,7 @@ class Index:
     _MV_RAW_WRITE = ("vectors", "offsets", "ids")
 
     def _is_multi_vector_index(self):
-        return self._name.lower() == "simq"
+        return self._name.lower() in ("simq", "warp")
 
     def _multi_vector_kind(self, operation):
         kind = _MULTI_VECTOR_DTYPES.get(self._dtype)
@@ -1149,24 +1151,39 @@ class Index:
         return kind
 
     def _validate_multi_vectors(self, mv, operation):
-        expected_dtype, description = self._multi_vector_kind(operation)
-        if mv.dtype != expected_dtype:
-            raise ValueError("vectors must be %s array" % description)
-        if self._dim is not None and mv.dim != self._dim:
+        if not self._is_multi_vector_index():
             raise ValueError(
-                "vectors second dimension (%d) must equal dim (%d)" % (mv.dim, self._dim)
+                "%s multi-vector input is only supported by multi-vector indexes (simq, warp), "
+                "got %r" % (operation, self._name)
             )
-        return mv
+        expected_dtype, description = self._multi_vector_kind(operation)
+        vectors = np.asarray(mv.vectors)
+        if vectors.dtype != expected_dtype:
+            raise ValueError("vectors must be %s array" % description)
+        if vectors.ndim != 2:
+            raise ValueError("vectors must be a 2-dimensional (num_tokens, dim) array")
+        if not vectors.flags.c_contiguous:
+            raise ValueError("vectors must be contiguous in row-major order")
+        dim = int(vectors.shape[1])
+        if dim <= 0:
+            raise ValueError("vectors second dimension (dim) must be positive")
+        if self._dim is not None and dim != self._dim:
+            raise ValueError(
+                "vectors second dimension (%d) must equal dim (%d)" % (dim, self._dim)
+            )
+        offsets = _multi_vector_offsets(mv.offsets, int(vectors.shape[0])).copy()
+        offsets.setflags(write=False)
+        return vectors, offsets, int(offsets.shape[0] - 1), dim
 
     def _multi_vector_dataset(self, operation, mv, ids=None, *, single_query=False):
-        mv = self._validate_multi_vectors(mv, operation)
-        if single_query and mv.num_documents != 1:
+        vectors, offsets, num_documents, dim = self._validate_multi_vectors(mv, operation)
+        if single_query and num_documents != 1:
             raise ValueError(
-                "multi-vector query must contain exactly one document, got %d" % mv.num_documents
+                "multi-vector query must contain exactly one document, got %d" % num_documents
             )
-        ids_arr = None if ids is None else _int64_ids(ids, mv.num_documents)
-        return _Dataset(mv.num_documents, mv.dim, ids_arr, operation).multi_vector(
-            mv.offsets, mv.vectors
+        ids_arr = None if ids is None else _int64_ids(ids, num_documents)
+        return _Dataset(num_documents, dim, ids_arr, operation).multi_vector(
+            offsets, vectors
         )
 
     @staticmethod

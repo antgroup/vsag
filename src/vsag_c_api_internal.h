@@ -131,10 +131,15 @@ inline DatasetView
 make_view(const vsag_dataset_t* handle,
           bool single_query,
           bool allow_zero_dim = false,
-          bool require_ids = false);
+          bool require_ids = false,
+          bool allow_multi_vector = false);
 
 inline DatasetView
-make_view(const vsag_dataset_t* handle, bool single_query, bool allow_zero_dim, bool require_ids) {
+make_view(const vsag_dataset_t* handle,
+          bool single_query,
+          bool allow_zero_dim,
+          bool require_ids,
+          bool allow_multi_vector) {
     if (handle == nullptr) {
         throw std::invalid_argument("dataset is NULL");
     }
@@ -145,6 +150,10 @@ make_view(const vsag_dataset_t* handle, bool single_query, bool allow_zero_dim, 
         throw std::invalid_argument("dataset must hold exactly one vector");
     }
     const bool is_multi_vector = handle->multi_vector_kind != 0;
+    if (is_multi_vector and not allow_multi_vector) {
+        throw std::invalid_argument(
+            "multi-vector dataset is only supported by multi-vector indexes (simq, warp)");
+    }
     if (handle->num_elements == 0) {
         if (handle->dim < 0) {
             throw std::invalid_argument("dataset dim must not be negative");

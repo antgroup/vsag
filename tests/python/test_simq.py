@@ -314,3 +314,63 @@ def test_multi_vectors_from_list_edge_cases():
         )
     with pytest.raises(IndexError):
         _ = empty[0]
+
+
+def test_multi_vectors_offsets_immutable_and_revalidated():
+    """Offsets exposed by MultiVectors are read-only and revalidated before C dispatch."""
+    dim = 16
+    index = pyvsag.Index("simq", _simq_params(dim=dim))
+    tokens = np.ones((2, dim), dtype=np.float32)
+    mv = pyvsag.MultiVectors(tokens, [0, 2])
+    assert not mv.offsets.flags.writeable
+    with pytest.raises(ValueError):
+        mv.offsets[-1] = 3
+
+    # Even if an internal attribute is overwritten with an out-of-bounds offset array,
+    # dispatch revalidates against vectors.shape[0] before calling into C.
+    mv._offsets = np.array([0, 3], dtype=np.uint64)
+    with pytest.raises(ValueError, match="offsets"):
+        index.build(mv, [0])
+    with pytest.raises(ValueError, match="offsets"):
+        index.add(mv, [0])
+    with pytest.raises(ValueError, match="offsets"):
+        index.knn_search(mv, 1, json.dumps({"simq": {"coarse_k": 8, "rerank_k": 16}}))
+
+
+def test_multi_vectors_rejected_on_incompatible_indexes():
+    """Passing MultiVectors or offsets= to non-multi-vector indexes raises ValueError."""
+    dim = 16
+    mv = pyvsag.MultiVectors(np.ones((2, dim), dtype=np.float32), [0, 2])
+
+    hgraph = pyvsag.Index(
+        "hgraph",
+        json.dumps(
+            {
+                "dtype": "float32",
+                "metric_type": "l2",
+                "dim": dim,
+                "index_param": {"max_degree": 16, "ef_construction": 32},
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="multi-vector"):
+        hgraph.build(mv, [0])
+    with pytest.raises(ValueError, match="multi-vector"):
+        hgraph.build(vectors=mv.vectors, offsets=[0, 2], ids=[0])
+    with pytest.raises(ValueError, match="multi-vector"):
+        hgraph.knn_search(mv, 1, json.dumps({"hgraph": {"ef_search": 16}}))
+
+    sindi = pyvsag.Index(
+        "sindi",
+        json.dumps(
+            {
+                "dtype": "sparse",
+                "metric_type": "ip",
+                "index_param": {"use_reorder": False},
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="multi-vector"):
+        sindi.build(mv, [0])
+    with pytest.raises(ValueError, match="multi-vector"):
+        sindi.knn_search(mv, 1, json.dumps({"sindi": {"query_prune_ratio": 0}}))
