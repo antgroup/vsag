@@ -29,6 +29,7 @@ import subprocess
 import struct
 import sys
 import sysconfig
+import tempfile
 
 import numpy as np
 import pyvsag
@@ -1157,3 +1158,313 @@ def test_missed_recall_requires_query_path(recall_workdir):
     assert result.returncode == 2
     assert result.stdout == ""
     assert "--query_path" in result.stderr
+
+
+# -- ``pyvsag analyze`` (modern profile) and the ``pyvsag`` command -------------------------
+
+
+def _pyvsag(*args):
+    return subprocess.run(
+        [sys.executable, "-m", "pyvsag", *args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def _pyvsag_pty(*args):
+    """Run ``python -m pyvsag`` with a pseudo-terminal as stdout; return status, out, err."""
+    import pty
+
+    master, slave = pty.openpty()
+    stderr_file = tempfile.TemporaryFile()
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "pyvsag", *args],
+            stdout=slave,
+            stderr=stderr_file,
+        )
+        os.close(slave)
+        slave = None
+        chunks = []
+        while True:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+        status = process.wait(timeout=120)
+        stderr_file.seek(0)
+        stderr = stderr_file.read().decode("utf-8", "replace")
+        return status, b"".join(chunks).decode("utf-8", "replace"), stderr
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
+        stderr_file.close()
+
+
+def test_pyvsag_analyze_positional_query_and_default_k(workdir):
+    result = _pyvsag(
+        "analyze", str(workdir / "index.bin"), "-q", str(workdir / "queries.bin")
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["analysis_meta"]["analysis_type"] == "search"
+    assert payload["analysis_meta"]["topk"] == 10
+    _recall(payload)
+    # Missed-recall attribution is on by default once a query dataset is given.
+    assert "missed_recall" in payload
+
+
+def test_pyvsag_analyze_missed_recall_switches(recall_workdir):
+    common = (
+        str(recall_workdir / "index.bin"),
+        "-q",
+        str(recall_workdir / "queries.bin"),
+        "-k",
+        str(RECALL_TOPK),
+        "-sp",
+        RECALL_SEARCH,
+    )
+    on = _pyvsag("analyze", *common)
+    assert on.returncode == 0, on.stderr
+    block = json.loads(on.stdout)["missed_recall"]
+    assert block["missed_total"] > 0
+    off = _pyvsag("analyze", *common, "--no-missed")
+    assert off.returncode == 0, off.stderr
+    assert "missed_recall" not in json.loads(off.stdout)
+    caps = _pyvsag("analyze", *common, "--missed_recall_max_queries", "5")
+    assert caps.returncode == 0, caps.stderr
+    assert json.loads(caps.stdout)["missed_recall"]["queries_analyzed"] == 5
+    explicit_off_caps = _pyvsag(
+        "analyze", *common, "--no-missed", "--missed_recall_max_queries", "5"
+    )
+    assert explicit_off_caps.returncode == 2
+    assert "--missed_recall" in explicit_off_caps.stderr
+
+
+def test_legacy_missed_alias(recall_workdir):
+    result = _cli(
+        "-i",
+        str(recall_workdir / "index.bin"),
+        "-qp",
+        str(recall_workdir / "queries.bin"),
+        "-k",
+        str(RECALL_TOPK),
+        "-sp",
+        RECALL_SEARCH,
+        "--missed",
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["missed_recall"]["missed_total"] > 0
+
+
+def test_pyvsag_analyze_ef_shorthand(workdir):
+    common = (
+        str(workdir / "index.bin"),
+        "-q",
+        str(workdir / "queries.bin"),
+        "-k",
+        str(TOPK),
+        "--no-missed",
+    )
+    with_ef = _pyvsag("analyze", *common, "--ef", "64")
+    with_json = _pyvsag("analyze", *common, "-sp", '{"hgraph": {"ef_search": 64}}')
+    assert with_ef.returncode == 0, with_ef.stderr
+    assert with_json.returncode == 0, with_json.stderr
+    ef_payload = json.loads(with_ef.stdout)
+    json_payload = json.loads(with_json.stdout)
+    assert set(ef_payload["analysis"]) == set(json_payload["analysis"])
+    assert ef_payload["analysis"]["recall_query"] == json_payload["analysis"]["recall_query"]
+    assert ef_payload["analysis_meta"]["topk"] == json_payload["analysis_meta"]["topk"]
+
+
+def test_pyvsag_analyze_argument_errors(workdir):
+    index = str(workdir / "index.bin")
+    query = str(workdir / "queries.bin")
+    conflict = _pyvsag(
+        "analyze", index, "-q", query, "--ef", "64", "-sp", '{"hgraph": {"ef_search": 8}}'
+    )
+    assert conflict.returncode == 2
+    assert "--ef" in conflict.stderr and "--search_parameter" in conflict.stderr
+    assert "pyvsag analyze: error:" in conflict.stderr
+    zero = _pyvsag("analyze", index, "-q", query, "--ef", "0")
+    assert zero.returncode == 2
+    assert "--ef" in zero.stderr
+    assert "pyvsag analyze: error:" in zero.stderr
+    neither = _pyvsag("analyze")
+    assert neither.returncode == 2
+    assert "INDEX or --index_path" in neither.stderr
+    both = _pyvsag("analyze", index, "-i", index)
+    assert both.returncode == 2
+    assert "not both" in both.stderr
+    ef_no_query = _pyvsag("analyze", index, "--ef", "64")
+    assert ef_no_query.returncode == 2
+    assert "--ef requires --query_path" in ef_no_query.stderr
+    missing = _pyvsag("analyze", str(workdir / "missing.bin"))
+    assert missing.returncode == 1
+    assert "pyvsag analyze:" in missing.stderr
+
+
+def test_pyvsag_analyze_format_inference(workdir, tmp_path):
+    index = str(workdir / "index.bin")
+    markdown = tmp_path / "out.md"
+    result = _pyvsag("analyze", index, "--quiet", "-o", str(markdown))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert markdown.read_text(encoding="utf-8").startswith("# VSAG index diagnosis report")
+    unknown = tmp_path / "out.unknown"
+    result = _pyvsag("analyze", index, "--quiet", "-o", str(unknown))
+    assert result.returncode == 0, result.stderr
+    json.loads(unknown.read_text(encoding="utf-8"))
+    piped = _pyvsag("analyze", index, "--quiet")
+    assert piped.returncode == 0, piped.stderr
+    json.loads(piped.stdout)
+    explicit = _pyvsag("analyze", index, "--quiet", "-o", str(markdown), "-f", "json")
+    assert explicit.returncode == 0, explicit.stderr
+    json.loads(markdown.read_text(encoding="utf-8"))
+
+
+def test_pyvsag_analyze_format_follows_terminal(workdir):
+    pytest.importorskip("pty")
+    index = str(workdir / "index.bin")
+    status, stdout, stderr = _pyvsag_pty("analyze", index, "--quiet")
+    assert status == 0, stderr
+    assert stdout.lstrip().startswith("VSAG index diagnosis report")
+    status, stdout, stderr = _pyvsag_pty("analyze", index, "--quiet", "-f", "json")
+    assert status == 0, stderr
+    json.loads(stdout)
+
+
+def test_pyvsag_analyze_embedded_missed_recall(recall_workdir):
+    index = str(recall_workdir / "index.bin")
+    query = str(recall_workdir / "queries.bin")
+    common = ("-q", query, "-k", str(RECALL_TOPK))
+    embedded_on = json.dumps(
+        {
+            "hgraph": {"ef_search": 10},
+            "analyze": {"missed_recall": {"enable": True, "max_details": 2}},
+        }
+    )
+    result = _pyvsag("analyze", index, *common, "-sp", embedded_on)
+    assert result.returncode == 0, result.stderr
+    block = json.loads(result.stdout)["missed_recall"]
+    assert block["missed_total"] > 0
+    assert len(block["samples"]) <= 2
+    conflict_on = _pyvsag("analyze", index, *common, "-sp", embedded_on, "-m")
+    assert conflict_on.returncode == 2
+    assert "analyze.missed_recall" in conflict_on.stderr
+    assert "--missed_recall" in conflict_on.stderr
+    conflict_off = _pyvsag("analyze", index, *common, "-sp", embedded_on, "--no-missed")
+    assert conflict_off.returncode == 2
+    assert "analyze.missed_recall" in conflict_off.stderr
+    assert "--no-missed" in conflict_off.stderr
+    conflict_caps = _pyvsag(
+        "analyze", index, *common, "-sp", embedded_on, "--missed_recall_max_queries", "5"
+    )
+    assert conflict_caps.returncode == 2
+    assert "--missed_recall_max_queries" in conflict_caps.stderr
+    embedded_off = json.dumps(
+        {"hgraph": {"ef_search": 10}, "analyze": {"missed_recall": {"enable": False}}}
+    )
+    off = _pyvsag("analyze", index, *common, "-sp", embedded_off)
+    assert off.returncode == 0, off.stderr
+    assert "missed_recall" not in json.loads(off.stdout)
+
+
+def test_legacy_profile_defaults_unchanged(workdir, tmp_path):
+    # ``-q`` is still ``--quiet`` in the legacy profile and takes no value.
+    result = _cli("-q", "-i", str(workdir / "index.bin"))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["analysis_meta"]["analysis_type"] == "stats"
+    result = _cli("-i", str(workdir / "index.bin"), "-qp", str(workdir / "queries.bin"), "--quiet")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["analysis_meta"]["topk"] == 100
+    assert "missed_recall" not in payload
+    target = tmp_path / "report.md"
+    result = _cli("-i", str(workdir / "index.bin"), "-o", str(target))
+    assert result.returncode == 0, result.stderr
+    json.loads(target.read_text(encoding="utf-8"))
+    missing = _cli("-i", str(workdir / "missing.bin"))
+    assert missing.returncode == 1
+    assert "pyvsag-analyze-index:" in missing.stderr
+
+
+def test_legacy_profile_accepts_new_spellings(workdir, recall_workdir):
+    result = _cli(
+        str(workdir / "index.bin"),
+        "--query",
+        str(workdir / "queries.bin"),
+        "-b",
+        str(workdir / "base.bin"),
+        "-k",
+        str(TOPK),
+        "-f",
+        "text",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("VSAG index diagnosis report")
+    common = (
+        str(recall_workdir / "index.bin"),
+        "--query",
+        str(recall_workdir / "queries.bin"),
+        "-k",
+        str(RECALL_TOPK),
+        "-sp",
+        RECALL_SEARCH,
+    )
+    plain = _cli(*common)
+    assert plain.returncode == 0, plain.stderr
+    assert "missed_recall" not in json.loads(plain.stdout)
+    flagged = _cli(*common, "-m")
+    assert flagged.returncode == 0, flagged.stderr
+    assert "missed_recall" in json.loads(flagged.stdout)
+
+
+def test_base_path_warning_only_without_query(workdir):
+    index = str(workdir / "index.bin")
+    base = str(workdir / "base.bin")
+    static = _cli("-i", index, "--base_path", base)
+    assert static.returncode == 0, static.stderr
+    assert "warning:" in static.stderr
+    assert "--base_path is only used for the search analysis" in static.stderr
+    search = _cli(
+        "-i", index, "-qp", str(workdir / "queries.bin"), "--base_path", base, "-k", str(TOPK)
+    )
+    assert search.returncode == 0, search.stderr
+    assert "warning:" not in search.stderr
+    modern = _pyvsag(
+        "analyze", index, "-q", str(workdir / "queries.bin"), "-b", base, "-k", str(TOPK)
+    )
+    assert modern.returncode == 0, modern.stderr
+    assert "warning:" not in modern.stderr
+
+
+def test_pyvsag_command_dispatch():
+    help_result = _pyvsag("--help")
+    assert help_result.returncode == 0
+    assert "usage: pyvsag" in help_result.stdout
+    assert "analyze" in help_result.stdout and "eval" in help_result.stdout
+    empty = _pyvsag()
+    assert empty.returncode == 2
+    assert empty.stdout == ""
+    assert "usage: pyvsag" in empty.stderr
+    unknown = _pyvsag("nope")
+    assert unknown.returncode == 2
+    assert "pyvsag: unknown command 'nope'" in unknown.stderr
+    version = _pyvsag("--version")
+    assert version.returncode == 0
+    assert version.stdout.strip() == "pyvsag %s" % (pyvsag.__version__,)
+    analyze_help = _pyvsag("analyze", "--help")
+    assert analyze_help.returncode == 0
+    assert "usage: pyvsag analyze" in analyze_help.stdout
+    eval_help = _pyvsag("eval", "--help")
+    assert eval_help.returncode == 0
+    assert "usage: pyvsag eval" in eval_help.stdout
+    eval_missing = _pyvsag("eval", "missing-job.yaml")
+    assert eval_missing.returncode == 1
+    assert "pyvsag eval:" in eval_missing.stderr

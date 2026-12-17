@@ -245,10 +245,11 @@ the dataset has none.
 
 ### Command line and YAML jobs
 
-`pyvsag-eval` (or `python -m pyvsag.eval`) runs the YAML job format of `eval_performance`:
+`pyvsag eval` (or `python -m pyvsag eval`, `python -m pyvsag.eval`; the legacy `pyvsag-eval`
+entry point still works) runs the YAML job format of `eval_performance`:
 
 ```bash
-pyvsag-eval job.yaml
+pyvsag eval job.yaml
 ```
 
 Supported are the global options and named cases, `build`, `search` and `build,search` actions,

@@ -20,9 +20,11 @@ import sys
 from .job import run_job
 
 
-def main(argv=None):
+def main(argv=None, *, prog=None):
+    if prog is None:
+        prog = "pyvsag-eval"
     parser = argparse.ArgumentParser(
-        prog="pyvsag-eval",
+        prog=prog,
         description="Run an eval_performance YAML job with the native VSAG measurement core.",
     )
     parser.add_argument("job", help="path of the YAML job file (see tools/eval/eval_template.yaml)")
@@ -30,7 +32,7 @@ def main(argv=None):
     try:
         run_job(args.job, export=True)
     except (OSError, ValueError, RuntimeError, ImportError) as error:
-        sys.stderr.write("pyvsag-eval: %s\n" % error)
+        sys.stderr.write("%s: %s\n" % (prog, error))
         return 1
     return 0
 
