@@ -248,6 +248,9 @@ JSON, or inferred from `-o`):
 pyvsag analyze hgraph.index -q query.bin -b base.bin --ef 300
 ```
 
+The shortest full diagnosis samples its queries from the base: `pyvsag analyze hgraph.index -b
+base.npy`.
+
 The legacy `pyvsag-analyze-index` command (also `python -m pyvsag.analyze`) keeps the original
 defaults. See [Command line (pip)](../tuning/diagnostics.md#command-line-pip) and
 [Index Diagnosis](../tuning/diagnostics.md#index-diagnosis).

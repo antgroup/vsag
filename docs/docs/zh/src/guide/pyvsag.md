@@ -220,6 +220,8 @@ new_index.load("index.bin")
 pyvsag analyze hgraph.index -q query.bin -b base.bin --ef 300
 ```
 
+最简的完整诊断可以直接从底库抽样查询：`pyvsag analyze hgraph.index -b base.npy`。
+
 旧命令 `pyvsag-analyze-index`（也可 `python -m pyvsag.analyze`）仍保持原有默认值。详见
 [索引诊断](../tuning/diagnostics.md#command-line-pip)文档中的命令行（pip）说明。
 
