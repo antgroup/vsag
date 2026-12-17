@@ -186,7 +186,7 @@ ComputeCentroidSquaredNorms(const float* centroids,
         throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid centroid norm input");
     }
     std::vector<std::future<void>> futures;
-    if (not thread_pool->IsCurrentThread()) {
+    if (not thread_pool->RequiresInlineExecution()) {
         futures.reserve((centroid_count + ASSIGN_BS - 1) / ASSIGN_BS);
     }
     struct JoinGuard {
@@ -230,7 +230,7 @@ ComputeCentroidSquaredNorms(const float* centroids,
         }
     };
     for (uint64_t i = 0; i < centroid_count; i += ASSIGN_BS) {
-        if (thread_pool->IsCurrentThread()) {
+        if (thread_pool->RequiresInlineExecution()) {
             compute_ip_func(i, std::min(i + ASSIGN_BS, centroid_count));
         } else {
             futures.emplace_back(thread_pool->GeneralEnqueue(
@@ -296,7 +296,7 @@ NearestCentroidAssignChunk(const float* centroids,
     double error = 0.0;
     std::mutex error_mutex;
     std::vector<std::future<void>> futures;
-    if (not thread_pool->IsCurrentThread()) {
+    if (not thread_pool->RequiresInlineExecution()) {
         futures.reserve((query_count + ASSIGN_BS - 1) / ASSIGN_BS);
     }
     struct JoinGuard {
@@ -359,7 +359,7 @@ NearestCentroidAssignChunk(const float* centroids,
         }
     };
     for (uint64_t j = 0; j < query_count; j += ASSIGN_BS) {
-        if (thread_pool->IsCurrentThread()) {
+        if (thread_pool->RequiresInlineExecution()) {
             assign_labels_func(j, std::min(j + ASSIGN_BS, query_count));
         } else {
             futures.emplace_back(thread_pool->GeneralEnqueue(

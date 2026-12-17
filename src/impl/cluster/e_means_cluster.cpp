@@ -227,7 +227,7 @@ decode_fp16_indexed_chunk(const uint16_t* datas,
                           const SafeThreadPoolPtr& thread_pool,
                           float* dst) {
     const auto decode_fn = pipnn_half::GetDispatch().decode_fp16;
-    if (thread_pool == nullptr || thread_pool->IsCurrentThread() ||
+    if (thread_pool == nullptr || thread_pool->RequiresInlineExecution() ||
         sub_len * dim < PARALLEL_DECODE_ELEM_THRESHOLD || sub_len < 4) {
         for (uint64_t i = 0; i < sub_len; ++i) {
             const uint16_t* row = datas + ids[i] * dim;
@@ -275,7 +275,7 @@ decode_fp16_contiguous_chunk(const uint16_t* datas,
                              const SafeThreadPoolPtr& thread_pool,
                              float* dst) {
     const auto decode_fn = pipnn_half::GetDispatch().decode_fp16;
-    if (thread_pool == nullptr || thread_pool->IsCurrentThread() ||
+    if (thread_pool == nullptr || thread_pool->RequiresInlineExecution() ||
         sub_len * dim < PARALLEL_DECODE_ELEM_THRESHOLD || sub_len < 4) {
         const uint16_t* src = datas + first * dim;
         if (has_non_finite_fp16(src, sub_len * dim)) {
