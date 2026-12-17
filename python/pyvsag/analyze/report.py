@@ -33,6 +33,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from .i18n import normalize_lang
+
 REPORT_VERSION = 1
 
 #: Ordering of finding severities; higher numbers are more severe.
@@ -294,6 +296,8 @@ class Report:
     missed_recall: Optional[dict] = None
     findings: List[Finding] = field(default_factory=list)
     ai: Optional[dict] = None
+    #: Language the finding texts were produced in; see :func:`normalize_lang`.
+    lang: str = "en"
 
     @property
     def index_type(self) -> str:
@@ -323,6 +327,8 @@ class Report:
             payload["missed_recall"] = _mapping(self.missed_recall)
         if self.ai is not None:
             payload["ai"] = _mapping(self.ai)
+        if self.lang != "en":
+            payload["lang"] = self.lang
         return payload
 
     @classmethod
@@ -343,6 +349,7 @@ class Report:
             else None,
             findings=[Finding.from_dict(item) for item in data.get("findings") or []],
             ai=_mapping(ai) if isinstance(ai, dict) else None,
+            lang=normalize_lang(data.get("lang", "en")),
         )
 
     def sorted_findings(self) -> List[Finding]:
@@ -455,6 +462,7 @@ def build_report(
     index=None,
     ai=None,
     thresholds=None,
+    lang="en",
 ) -> Report:
     """Assemble a :class:`Report` from raw VSAG dictionaries.
 
@@ -483,9 +491,17 @@ def build_report(
     given and from ``analysis["missed_recall"]`` (where the native analyzer emits
     it) otherwise; ``report.missed_recall`` always holds the normalised block built
     by :func:`normalize_missed_recall`.
+
+    ``lang`` selects the language of the rendered labels and finding texts:
+    ``"en"`` (the default) or ``"zh"``.  The language is fixed at build time
+    because the finding texts are produced here; the metric names, statistics
+    keys, finding codes, cause names, parameter names and severity tokens stay
+    in English in every language.  Rendering a report in another language
+    raises ``ValueError``; rebuild it with the desired ``lang`` instead.
     """
     from . import rules as rules_module
 
+    lang = normalize_lang(lang)
     stats = _decode(stats, "stats")
     analysis = _decode(analysis, "analysis")
     missed_recall = _decode(missed_recall, "missed_recall")
@@ -517,6 +533,7 @@ def build_report(
         missed_recall=normalize_missed_recall(missed_recall),
         findings=[],
         ai=_mapping(ai) if isinstance(ai, dict) else None,
+        lang=lang,
     )
-    report.findings = rules_module.evaluate_rules(report, thresholds)
+    report.findings = rules_module.evaluate_rules(report, thresholds, lang)
     return report

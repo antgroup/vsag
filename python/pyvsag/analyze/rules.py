@@ -28,7 +28,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from typing import Callable, FrozenSet, List, Optional, Tuple
 
+from .i18n import normalize_lang
 from .report import Finding, Report, missed_cause_rows
+
+
+def _tr(lang, en: str, zh: str) -> str:
+    """Return the Chinese text ``zh`` for ``lang == "zh"``, otherwise ``en``."""
+    return zh if lang == "zh" else en
 
 #: Version of the rule registry (:data:`RULES`) and of the threshold set.
 #: Bump it whenever a rule is added, removed, re-scoped to other index types or
@@ -152,7 +158,7 @@ class Rule:
     severity: str
     index_types: Optional[FrozenSet[str]]
     description: str
-    check: Callable[[Report, Thresholds], List[Finding]]
+    check: Callable[[Report, Thresholds, str], List[Finding]]
 
     def applies_to(self, index_type: str) -> bool:
         return self.index_types is None or index_type in self.index_types
@@ -266,33 +272,42 @@ def _has_measurements(analysis) -> bool:
     return any(_number(analysis, key) is not None for key in _METRIC_KEYS)
 
 
-def _check_empty_index(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_empty_index(report: Report, thresholds: Thresholds, lang: str = "en") -> List[Finding]:
     if not _is_empty_index(report):
         return []
     total = _number(report.stats, "total_count")
     if total is None:
-        detail = (
+        detail = _tr(
+            lang,
             "the index statistics contain no measurable metric, so no health metric "
-            "can be evaluated."
+            "can be evaluated.",
+            "索引统计中没有任何可度量的指标，因此无法评估健康指标。",
         )
     else:
-        detail = (
-            "the index reports total_count=%s, so no health metric can be evaluated."
-            % _fmt(total)
-        )
+        detail = _tr(
+            lang,
+            "the index reports total_count=%s, so no health metric can be evaluated.",
+            "索引报告 total_count=%s，因此无法评估健康指标。",
+        ) % _fmt(total)
     return [
         Finding(
             code="empty-index",
             severity="info",
-            title="Index is empty",
+            title=_tr(lang, "Index is empty", "索引为空"),
             detail=detail,
-            recommendation="Build the index before diagnosing it; metric findings are suppressed.",
+            recommendation=_tr(
+                lang,
+                "Build the index before diagnosing it; metric findings are suppressed.",
+                "请先构建索引再进行诊断；指标类发现会被抑制。",
+            ),
             evidence={"total_count": total},
         )
     ]
 
 
-def _check_hgraph_components(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_hgraph_components(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
     stats = report.stats
@@ -331,26 +346,36 @@ def _check_hgraph_components(report: Report, thresholds: Thresholds) -> List[Fin
     if (components is None or components > 1) and ratio is not None:
         if ratio < thresholds.min_max_component_ratio:
             reasons.append(
-                "maximal_component_size=%s is %.1f%% of the %s reachable slots"
+                _tr(
+                    lang,
+                    "maximal_component_size=%s is %.1f%% of the %s reachable slots",
+                    "maximal_component_size=%s 为可达槽位的 %.1f%%（可达槽位 %s 个）",
+                )
                 % (_fmt(maximal), ratio * 100.0, _fmt(denominator))
             )
     if not reasons:
         return []
 
     detail = (
-        "the proximity graph is fragmented (%s); a healthy graph is a single "
-        "connected component covering at least %.0f%% of the index."
+        _tr(
+            lang,
+            "the proximity graph is fragmented (%s); a healthy graph is a single "
+            "connected component covering at least %.0f%% of the index.",
+            "邻近图出现分裂（%s）；健康的图应是单个连通分量，并覆盖索引中至少 %.0f%% 的元素。",
+        )
         % ("; ".join(reasons), thresholds.min_max_component_ratio * 100.0)
     )
     return [
         Finding(
             code="hgraph-components",
             severity="warning",
-            title="Proximity graph is fragmented",
+            title=_tr(lang, "Proximity graph is fragmented", "邻近图出现分裂"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Rebuild the index, or raise the graph degree (max_degree) so that the "
-                "graph stays connected."
+                "graph stays connected.",
+                "重建索引，或提高图的度数（max_degree）以保持图连通。",
             ),
             evidence={
                 "connect_components": components,
@@ -362,7 +387,9 @@ def _check_hgraph_components(report: Report, thresholds: Thresholds) -> List[Fin
     ]
 
 
-def _check_isolated_nodes(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_isolated_nodes(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
     stats = report.stats
@@ -384,8 +411,13 @@ def _check_isolated_nodes(report: Report, thresholds: Thresholds) -> List[Findin
         return []
 
     detail = (
-        "%s nodes have out-degree 0, i.e. %.1f%% of total_count=%s, above the %.0f%% "
-        "threshold; isolated nodes cannot be reached by the search."
+        _tr(
+            lang,
+            "%s nodes have out-degree 0, i.e. %.1f%% of total_count=%s, above the %.0f%% "
+            "threshold; isolated nodes cannot be reached by the search.",
+            "%s 个节点的出度为 0，占 %.1f%%（total_count=%s），超过 %.0f%% 阈值；"
+            "孤立节点无法被搜索到达。",
+        )
         % (
             _fmt(isolated),
             ratio * 100.0,
@@ -397,11 +429,13 @@ def _check_isolated_nodes(report: Report, thresholds: Thresholds) -> List[Findin
         Finding(
             code="isolated-nodes",
             severity="warning",
-            title="Many isolated nodes in the proximity graph",
+            title=_tr(lang, "Many isolated nodes in the proximity graph", "邻近图中存在大量孤立节点"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Rebuild the index, and check the graph degree and the insertion order "
-                "of the data."
+                "of the data.",
+                "重建索引，并检查图的度数以及数据的插入顺序。",
             ),
             evidence={
                 "isolated_count": isolated,
@@ -412,26 +446,34 @@ def _check_isolated_nodes(report: Report, thresholds: Thresholds) -> List[Findin
     ]
 
 
-def _check_low_average_degree(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_low_average_degree(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
     average_degree = _number(report.stats, "average_degree")
     if average_degree is None or average_degree >= thresholds.average_degree_warning:
         return []
     detail = (
-        "average_degree=%s is below %.2f; a sparse graph limits recall and hurts "
-        "connectivity."
+        _tr(
+            lang,
+            "average_degree=%s is below %.2f; a sparse graph limits recall and hurts "
+            "connectivity.",
+            "average_degree=%s 低于 %.2f；稀疏的图会限制召回并损害连通性。",
+        )
         % (_fmt(average_degree), thresholds.average_degree_warning)
     )
     return [
         Finding(
             code="low-average-degree",
             severity="warning",
-            title="Average node degree is low",
+            title=_tr(lang, "Average node degree is low", "平均节点度数偏低"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Raise max_degree (or base_degree in the build parameters) and rebuild "
-                "the index."
+                "the index.",
+                "提高 max_degree（或构建参数中的 base_degree）并重建索引。",
             ),
             evidence={
                 "average_degree": average_degree,
@@ -441,13 +483,17 @@ def _check_low_average_degree(report: Report, thresholds: Thresholds) -> List[Fi
     ]
 
 
-def _recall_base_finding(recall, thresholds: Thresholds) -> List[Finding]:
+def _recall_base_finding(recall, thresholds: Thresholds, lang: str = "en") -> List[Finding]:
     """Build the low-recall-base finding for one recall value, if it is low."""
     if recall is None or recall >= thresholds.low_recall_warning:
         return []
     severity = "critical" if recall < thresholds.low_recall_critical else "warning"
     detail = (
-        "recall_base=%s is below the %.2f threshold (critical threshold %.2f)."
+        _tr(
+            lang,
+            "recall_base=%s is below the %.2f threshold (critical threshold %.2f).",
+            "recall_base=%s 低于 %.2f 阈值（critical 阈值 %.2f）。",
+        )
         % (_fmt(recall), thresholds.low_recall_warning, thresholds.low_recall_critical)
     )
     evidence = {
@@ -459,30 +505,40 @@ def _recall_base_finding(recall, thresholds: Thresholds) -> List[Finding]:
         Finding(
             code="low-recall-base",
             severity=severity,
-            title="Recall on the base data is low",
+            title=_tr(lang, "Recall on the base data is low", "底库数据的召回率偏低"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Raise ef_search or the graph degree, and check the quantization "
-                "parameters of the index."
+                "parameters of the index.",
+                "提高 ef_search 或图的度数，并检查索引的量化参数。",
             ),
             evidence=evidence,
         )
     ]
 
 
-def _check_low_recall_base(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_low_recall_base(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
-    return _recall_base_finding(_number(report.stats, "recall_base"), thresholds)
+    return _recall_base_finding(_number(report.stats, "recall_base"), thresholds, lang)
 
 
-def _check_low_recall_query(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_low_recall_query(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
     recall = _metric(report, "recall_query")
     if recall is None or recall >= thresholds.low_recall_warning:
         return []
-    detail = "recall_query=%s is below the %.2f threshold." % (
+    detail = _tr(
+        lang,
+        "recall_query=%s is below the %.2f threshold.",
+        "recall_query=%s 低于 %.2f 阈值。",
+    ) % (
         _fmt(recall),
         thresholds.low_recall_warning,
     )
@@ -490,18 +546,22 @@ def _check_low_recall_query(report: Report, thresholds: Thresholds) -> List[Find
         Finding(
             code="low-recall-query",
             severity="warning",
-            title="Recall on the query sample is low",
+            title=_tr(lang, "Recall on the query sample is low", "查询样本的召回率偏低"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Raise ef_search, or increase the number of analyzed queries to confirm "
-                "the result."
+                "the result.",
+                "提高 ef_search，或增加分析的查询数量以确认结果。",
             ),
             evidence={"recall_query": recall, "threshold": thresholds.low_recall_warning},
         )
     ]
 
 
-def _check_quantization_bias(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_quantization_bias(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
     measured = []
@@ -510,7 +570,7 @@ def _check_quantization_bias(report: Report, thresholds: Thresholds) -> List[Fin
             measured.append((name, value))
     if not measured:
         return []
-    detail = "%s; the threshold is %.2f." % (
+    detail = _tr(lang, "%s; the threshold is %.2f.", "%s；阈值为 %.2f。") % (
         ", ".join("%s=%s" % (name, _fmt(value)) for name, value in measured),
         thresholds.quantization_bias_warning,
     )
@@ -518,11 +578,13 @@ def _check_quantization_bias(report: Report, thresholds: Thresholds) -> List[Fin
         Finding(
             code="quantization-bias",
             severity="warning",
-            title="Quantization bias is high",
+            title=_tr(lang, "Quantization bias is high", "量化偏差偏高"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Enable reorder (reorder=true) or switch to a finer quantizer such as "
-                "sq8/fp32 to reduce the quantization bias."
+                "sq8/fp32 to reduce the quantization bias.",
+                "启用重排（reorder=true）或改用更精细的量化器（如 sq8/fp32）以降低量化偏差。",
             ),
             evidence={
                 "measurements": {name: value for name, value in measured},
@@ -532,7 +594,9 @@ def _check_quantization_bias(report: Report, thresholds: Thresholds) -> List[Fin
     ]
 
 
-def _check_quantization_inversion(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_quantization_inversion(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
     measured = []
@@ -543,7 +607,7 @@ def _check_quantization_inversion(report: Report, thresholds: Thresholds) -> Lis
             measured.append((name, value))
     if not measured:
         return []
-    detail = "%s; the threshold is %.2f." % (
+    detail = _tr(lang, "%s; the threshold is %.2f.", "%s；阈值为 %.2f。") % (
         ", ".join("%s=%s" % (name, _fmt(value)) for name, value in measured),
         thresholds.quantization_inversion_warning,
     )
@@ -551,11 +615,13 @@ def _check_quantization_inversion(report: Report, thresholds: Thresholds) -> Lis
         Finding(
             code="quantization-inversion",
             severity="warning",
-            title="Quantized distances invert the ranking",
+            title=_tr(lang, "Quantized distances invert the ranking", "量化距离颠倒了排序"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Enable reorder (reorder=true) or use a finer quantizer; inverted pairs "
-                "directly hurt recall."
+                "directly hurt recall.",
+                "启用重排（reorder=true）或使用更精细的量化器；顺序颠倒的近邻对会直接损害召回率。",
             ),
             evidence={
                 "measurements": {name: value for name, value in measured},
@@ -565,7 +631,9 @@ def _check_quantization_inversion(report: Report, thresholds: Thresholds) -> Lis
     ]
 
 
-def _check_deleted_ratio(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_deleted_ratio(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
     stats = report.stats
@@ -577,7 +645,11 @@ def _check_deleted_ratio(report: Report, thresholds: Thresholds) -> List[Finding
     if ratio <= thresholds.deleted_ratio_warning:
         return []
     detail = (
-        "deleted_count=%s is %.1f%% of total_count=%s, above the %.0f%% threshold."
+        _tr(
+            lang,
+            "deleted_count=%s is %.1f%% of total_count=%s, above the %.0f%% threshold.",
+            "deleted_count=%s 占 %.1f%% 的比例（total_count=%s），超过 %.0f%% 阈值。",
+        )
         % (
             _fmt(deleted),
             ratio * 100.0,
@@ -589,11 +661,15 @@ def _check_deleted_ratio(report: Report, thresholds: Thresholds) -> List[Finding
         Finding(
             code="deleted-ratio",
             severity="warning",
-            title="Many deleted elements remain in the index",
+            title=_tr(
+                lang, "Many deleted elements remain in the index", "索引中残留大量已删除元素"
+            ),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Rebuild the index or run a compaction so that deleted elements no longer "
-                "degrade the search."
+                "degrade the search.",
+                "重建索引或执行压缩整理，使已删除元素不再拖累搜索。",
             ),
             evidence={
                 "deleted_count": deleted,
@@ -604,11 +680,17 @@ def _check_deleted_ratio(report: Report, thresholds: Thresholds) -> List[Finding
     ]
 
 
-def _duplicate_ratio_finding(duplicate_ratio, thresholds: Thresholds) -> List[Finding]:
+def _duplicate_ratio_finding(
+    duplicate_ratio, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     """Build the informational duplicate-ratio finding for one value, if it is high."""
     if duplicate_ratio is None or duplicate_ratio <= thresholds.duplicate_ratio_info:
         return []
-    detail = "duplicate_ratio=%s is above the %.2f informational threshold." % (
+    detail = _tr(
+        lang,
+        "duplicate_ratio=%s is above the %.2f informational threshold.",
+        "duplicate_ratio=%s 高于 %.2f 的提示阈值。",
+    ) % (
         _fmt(duplicate_ratio),
         thresholds.duplicate_ratio_info,
     )
@@ -620,24 +702,30 @@ def _duplicate_ratio_finding(duplicate_ratio, thresholds: Thresholds) -> List[Fi
         Finding(
             code="duplicate-ratio",
             severity="info",
-            title="Many duplicate vectors in the index",
+            title=_tr(lang, "Many duplicate vectors in the index", "索引中存在大量重复向量"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Deduplicate the base data if the duplicates are not intentional; they "
-                "waste memory and build time."
+                "waste memory and build time.",
+                "如果重复并非有意为之，请对底库数据去重；重复向量会浪费内存和构建时间。",
             ),
             evidence=evidence,
         )
     ]
 
 
-def _check_duplicate_ratio(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_duplicate_ratio(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     if _is_empty_index(report):
         return []
-    return _duplicate_ratio_finding(_number(report.stats, "duplicate_ratio"), thresholds)
+    return _duplicate_ratio_finding(_number(report.stats, "duplicate_ratio"), thresholds, lang)
 
 
-def _check_skipped_analysis(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_skipped_analysis(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     meta = report.analysis_meta if isinstance(report.analysis_meta, dict) else {}
     skipped = meta.get("skipped")
     if not isinstance(skipped, dict):
@@ -649,39 +737,52 @@ def _check_skipped_analysis(report: Report, thresholds: Thresholds) -> List[Find
             Finding(
                 code="skipped-analysis:%s" % key,
                 severity="info",
-                title="Analysis step skipped: %s" % key,
-                detail="not evaluated: %s" % reason,
-                recommendation=(
-                    "Re-run the analysis with the inputs required by %s to evaluate it."
-                    % key
-                ),
+                title=_tr(lang, "Analysis step skipped: %s", "分析步骤被跳过：%s") % key,
+                detail=_tr(lang, "not evaluated: %s", "未评估：%s") % reason,
+                recommendation=_tr(
+                    lang,
+                    "Re-run the analysis with the inputs required by %s to evaluate it.",
+                    "使用 %s 所需的输入重新运行分析以对其进行评估。",
+                )
+                % key,
                 evidence={"key": key, "reason": reason},
             )
         )
     return findings
 
 
-def _check_approximate_reference(report: Report, thresholds: Thresholds) -> List[Finding]:
+def _check_approximate_reference(
+    report: Report, thresholds: Thresholds, lang: str = "en"
+) -> List[Finding]:
     reference = report.reference if isinstance(report.reference, dict) else {}
     kind = reference.get("type")
     if not isinstance(kind, str) or kind.strip().lower() != "approximate":
         return []
     source = reference.get("source")
-    source_text = source if isinstance(source, str) and source else "an approximate source"
-    detail = (
+    source_text = (
+        source
+        if isinstance(source, str) and source
+        else _tr(lang, "an approximate source", "近似来源")
+    )
+    detail = _tr(
+        lang,
         "recall was measured against approximate (quantized) reference results from %s "
         "rather than exact ground truth; treat the recall values as an estimate with "
-        "no guaranteed bound on the true recall." % source_text
-    )
+        "no guaranteed bound on the true recall.",
+        "召回率是针对来自 %s 的近似（量化）参考结果而非精确标准答案测得的；"
+        "请将召回率视为估计值，真实召回率没有保证的界限。",
+    ) % source_text
     return [
         Finding(
             code="approximate-reference",
             severity="info",
-            title="Reference results are approximate",
+            title=_tr(lang, "Reference results are approximate", "参考结果为近似结果"),
             detail=detail,
-            recommendation=(
+            recommendation=_tr(
+                lang,
                 "Provide a brute-force ground truth to measure recall against exact "
-                "neighbours."
+                "neighbours.",
+                "请提供暴力计算的标准答案，以便针对精确近邻衡量召回率。",
             ),
             evidence={"type": kind, "source": reference.get("source")},
         )
@@ -806,6 +907,72 @@ _MISSED_RECALL_RECOMMENDATIONS = {
     },
 }
 
+#: Chinese variant of each cause spec: ``cause -> (title, meaning)``.
+_MISSED_RECALL_CAUSE_SPECS_ZH = {
+    "never_reached": (
+        "遗漏的近邻从未被访问",
+        "图搜索从未访问到它们，因此由 ef_search 和图连通性决定",
+    ),
+    "evicted_from_candidates": (
+        "遗漏的近邻被挤出候选池",
+        "它们被访问过，但大小为 ef_search 的候选池没有保留它们",
+    ),
+    "lost_in_reorder": (
+        "遗漏的近邻在重排阶段被排在后",
+        "它们已进入候选池且启用了重排，但精确重排阶段把它们排在了 top-k 之外",
+    ),
+    "topk_cut": (
+        "遗漏的近邻排在 top-k 截断线之后",
+        "它们进入了候选池，但按搜索距离排在 top-k 之外，且没有重排步骤对它们重新排序",
+    ),
+    "unknown": (
+        "遗漏的近邻没有记录原因",
+        "推理记录中没有它们的证据，或该搜索路径没有记录候选离开候选池的所有方式",
+    ),
+}
+
+#: Chinese variant of :data:`_MISSED_RECALL_RECOMMENDATIONS`, keyed by cause and
+#: variant name (``default``, ``quantization``, ``lossless``).
+_MISSED_RECALL_RECOMMENDATIONS_ZH = {
+    "never_reached": {
+        "default": (
+            "提高 ef_search；若遗漏仍然存在，请检查图的连通性（connect_components、"
+            "maximal_component_size、proximity_recall_neighbor）和入口点，"
+            "或使用更高的 max_degree 重建索引。"
+        ),
+    },
+    "evicted_from_candidates": {
+        "default": "提高 ef_search，使候选池更大，从而保留更多已访问的近邻。",
+        "quantization": (
+            "量化误差将这些近邻挤出了候选池：请使用更精细的搜索编码（例如 sq8，"
+            "或使用 fp32 作为 base_quantization_type），或提高 ef_search "
+            "让精确重排阶段能看到它们。"
+        ),
+    },
+    "lost_in_reorder": {
+        "default": (
+            "扩大重排候选池（更大的重排候选数量或 ef_search），或使用更精确的重排编码"
+            "（例如使用 fp32 作为 precise_quantization_type）；"
+            "精确重排阶段把这些近邻排出了结果之外。"
+        ),
+    },
+    "topk_cut": {
+        "default": (
+            "启用精确重排（开启 use_reorder 并使用更精细的 precise_quantization_type），"
+            "或使用 sq8/fp32 等更精细的搜索编码：没有重排阶段重新排序这些近邻，"
+            "因此由搜索距离决定了截断。"
+        ),
+        "lossless": "搜索编码是无损的，因此这些是 top-k 截断处的真正近似并列；若它们重要，请增大 topk。",
+    },
+    "unknown": {
+        "default": (
+            "请检查 missed_recall.samples 中对应的条目，并使用会记录推理过程的搜索路径重新运行；"
+            "共轭图（conjugate-graph）、融合 RaBitQ、并行搜索、支持重复数据的搜索以及"
+            "距离阈值搜索无法完全归因。"
+        ),
+    },
+}
+
 _SEVERITY_LADDER = ("critical", "warning", "info")
 
 
@@ -830,7 +997,7 @@ def _quantization_reason(quantization) -> str:
     return reason.strip() if isinstance(reason, str) else ""
 
 
-def _missed_recall_recommendation(cause: str, quantization) -> str:
+def _missed_recall_recommendation(cause: str, quantization, lang: str = "en") -> str:
     """Return the recommendation for ``cause`` given the quantization block.
 
     ``quantization.evaluated`` is only true when HGraph already keeps a lossless
@@ -840,7 +1007,12 @@ def _missed_recall_recommendation(cause: str, quantization) -> str:
     points at adding a precise reorder stage, unless the search codes are
     lossless and the misses are genuine near-ties at the cut.
     """
-    variants = _MISSED_RECALL_RECOMMENDATIONS.get(cause) or {}
+    table = (
+        _MISSED_RECALL_RECOMMENDATIONS_ZH
+        if lang == "zh"
+        else _MISSED_RECALL_RECOMMENDATIONS
+    )
+    variants = table.get(cause) or {}
     if cause == "evicted_from_candidates" and _quantization_contributors(quantization) > 0:
         return variants.get("quantization", variants["default"])
     if cause == "topk_cut" and _quantization_reason(quantization) == _LOSSLESS_SEARCH_CODES_REASON:
@@ -848,7 +1020,9 @@ def _missed_recall_recommendation(cause: str, quantization) -> str:
     return variants["default"]
 
 
-def _missed_recall_cause_findings(report: Report, thresholds: Thresholds, spec) -> List[Finding]:
+def _missed_recall_cause_findings(
+    report: Report, thresholds: Thresholds, spec, lang: str = "en"
+) -> List[Finding]:
     """Build the finding for one missed-recall cause, if its share is dominant."""
     cause, code, severity, title, meaning = spec
     block = report.missed_recall if isinstance(report.missed_recall, dict) else None
@@ -873,7 +1047,14 @@ def _missed_recall_cause_findings(report: Report, thresholds: Thresholds, spec) 
     evaluated = quantization.get("evaluated") is True
     contributors = _quantization_contributors(quantization)
 
-    detail = "%s of the %s missed neighbors (%.1f%%) are attributed to %s: %s." % (
+    if lang == "zh":
+        zh_title, zh_meaning = _MISSED_RECALL_CAUSE_SPECS_ZH.get(cause, (title, meaning))
+        title, meaning = zh_title, zh_meaning
+    detail = _tr(
+        lang,
+        "%s of the %s missed neighbors (%.1f%%) are attributed to %s: %s.",
+        "%s / %s 个遗漏近邻（%.1f%%）归因于 %s：%s。",
+    ) % (
         _fmt(count),
         _fmt(missed_total),
         share * 100.0,
@@ -881,12 +1062,18 @@ def _missed_recall_cause_findings(report: Report, thresholds: Thresholds, spec) 
         meaning,
     )
     if cause == "evicted_from_candidates" and contributors > 0:
-        detail += " %s of the misses carry a quantization contributor flag." % _fmt(contributors)
+        detail += _tr(
+            lang,
+            " %s of the misses carry a quantization contributor flag.",
+            "%s 条遗漏带有量化贡献标记。",
+        ) % _fmt(contributors)
     if approximate:
-        detail += (
+        detail += _tr(
+            lang,
             " The reference results are approximate (source=%s), so these shares are relative to "
-            "an approximate reference rather than to exact ground truth." % reference_source
-        )
+            "an approximate reference rather than to exact ground truth.",
+            "参考结果为近似结果（source=%s），因此这些占比是相对于近似参考而非精确标准答案计算的。",
+        ) % reference_source
 
     evidence = {
         "cause": cause,
@@ -909,7 +1096,7 @@ def _missed_recall_cause_findings(report: Report, thresholds: Thresholds, spec) 
             severity=_downgrade_severity(severity) if approximate else severity,
             title=title,
             detail=detail,
-            recommendation=_missed_recall_recommendation(cause, quantization),
+            recommendation=_missed_recall_recommendation(cause, quantization, lang),
             evidence=evidence,
         )
     ]
@@ -919,8 +1106,10 @@ def _missed_recall_cause_rule(spec) -> Rule:
     """Return the :class:`Rule` for one missed-recall cause spec."""
     cause = spec[0]
 
-    def check(report: Report, thresholds: Thresholds, _spec=spec) -> List[Finding]:
-        return _missed_recall_cause_findings(report, thresholds, _spec)
+    def check(
+        report: Report, thresholds: Thresholds, lang: str, _spec=spec
+    ) -> List[Finding]:
+        return _missed_recall_cause_findings(report, thresholds, _spec, lang)
 
     return Rule(
         code=spec[1],
@@ -1022,15 +1211,18 @@ RULES: Tuple[Rule, ...] = (
 ) + tuple(_missed_recall_cause_rule(spec) for spec in _MISSED_RECALL_CAUSE_SPECS)
 
 
-def evaluate_rules(report: Report, thresholds: Optional[Thresholds] = None) -> List[Finding]:
+def evaluate_rules(
+    report: Report, thresholds: Optional[Thresholds] = None, lang: str = "en"
+) -> List[Finding]:
     """Run every applicable rule against ``report`` and collect its findings."""
+    lang = normalize_lang(lang)
     thresholds = resolve_thresholds(thresholds)
     index_type = normalize_index_type(report.index_type)
     findings: List[Finding] = []
     for rule in RULES:
         if not rule.applies_to(index_type):
             continue
-        produced = rule.check(report, thresholds)
+        produced = rule.check(report, thresholds, lang)
         if produced:
             findings.extend(produced)
     return findings

@@ -73,6 +73,7 @@ the same option).
 | `--missed_recall_max_queries` | `--missed-recall-max-queries` | Attributes at most N of the analyzed queries (positive integer, default `100`). Requires missed-recall attribution. |
 | `--missed_recall_max_details` | `--missed-recall-max-details` | Keeps at most M sample misses in the report (non-negative integer, default `20`). Requires missed-recall attribution. |
 | `--format` | `-f` | `text`, `json`, `markdown` or `html`. In `pyvsag analyze` the default is inferred from the `--output` extension (`.json`, `.md`/`.markdown`, `.html`/`.htm`, `.txt`; anything else is `json`), or `text` when stdout is a terminal and `json` otherwise. The legacy command defaults to `json`. |
+| `--lang` | | Language of the report labels and finding texts: `en` or `zh` (default: the `VSAG_REPORT_LANG` environment variable when set, else `en`). An explicit `--lang` overrides the environment variable without an error; an unsupported `VSAG_REPORT_LANG` value is an argument error (exit status `2`) when `--lang` is not given. Finding codes, metric names, statistics keys, cause names, parameter names and severity tokens stay in English in every language. |
 | `--output` | `-o` | Writes the rendered report to this file instead of stdout. It must not name the same file (including through a symbolic or hard link) as `--save_groundtruth_path` or any input file; the same holds for `--save_groundtruth_path`. The check is repeated on the opened file just before the report is written, so a link changed during the analysis, an input renamed onto the output name while the analysis runs (the file is compared with the inputs recorded at validation as well as the current ones), or two names of one file on a case-insensitive filesystem exit with status `1` instead of overwriting an input or the saved ground truth. The saved ground truth is likewise not published over an input renamed onto its name. |
 | `--quiet` | `-q` (legacy only) | Turns the native VSAG logger off. |
 
@@ -110,6 +111,31 @@ the start-up banner, goes to stderr, so `pyvsag analyze index.bin | jq .` is saf
 analyzing print `<prog>: <message>` on stderr (`pyvsag analyze:` or, in the legacy command,
 `pyvsag-analyze-index:`) and exit with status 1, without a traceback; invalid arguments exit with
 status 2.
+
+### Report language
+
+Reports are written in English by default. `--lang zh`, or `VSAG_REPORT_LANG=zh` when `--lang` is
+omitted, switches the report labels and the finding texts to Chinese: the report title, section
+titles, summary rows, table headers, finding titles/details/recommendations, missed-recall labels
+and the HTML `lang` attribute. A Chinese JSON report carries `"lang": "zh"` at the top level; an
+English report omits the key, and a report payload without `"lang"` is English.
+
+The data stays in English in every language: metric names and statistics keys (`recall_base`,
+`total_count`, ...), finding codes (`low-recall-base`, ...), missed-recall cause names
+(`never_reached`, `evicted_from_candidates`, ...), parameter names (`ef_search`, `max_degree`,
+...), severity tokens (`CRITICAL` / `WARNING` / `INFO`), numbers, and the reason strings the
+native analyzer emits (for example the `_analysis.skipped` reasons). Scripts that match on those
+tokens therefore do not depend on the report language.
+
+`--lang` takes precedence over `VSAG_REPORT_LANG`; the environment variable is only consulted when
+the flag is omitted. Values are matched case-insensitively (`EN`, `Zh`). An unsupported
+`VSAG_REPORT_LANG` value (anything other than `en` or `zh`) is an argument error when `--lang` is
+not given: the command prints a message naming `VSAG_REPORT_LANG` on stderr and exits with status
+`2`. A valid `--lang` flag overrides an invalid environment value without an error.
+
+The plain-text renderer keeps English output ASCII; for Chinese it emits UTF-8 and wraps by
+display width (CJK wide characters count as two columns), so every line stays within 96 columns.
+The JSON renderer emits real UTF-8 Chinese text instead of `\u` escapes.
 
 ### Truncating queries
 
@@ -765,6 +791,7 @@ report = build_report(
     index={"index_name": "hgraph", "dim": 128},  # optional descriptive metadata
     missed_recall=None,                       # optional missed-recall block
     thresholds=None,                          # optional rule thresholds, see below
+    lang="en",                                # optional: "en" (default) or "zh"
 )
 
 print(render_report(report, "text"))          # text | markdown | html | json
@@ -782,14 +809,27 @@ print(render_report(report, "text"))          # text | markdown | html | json
   of every format (see *Missed-recall attribution* above).
 - `stats`, `analysis`, `missed_recall` and `index` may also be JSON text; text that is not a JSON
   object raises `ValueError`.
+- `lang` selects the report language, `"en"` (the default) or `"zh"` (matched case-insensitively
+  after stripping whitespace); any other value raises `ValueError`. It controls the renderer
+  labels (titles, summary rows, table headers) and the finding titles, details and
+  recommendations. The language is fixed when the report is built, because the finding texts are
+  produced at build time: `report.lang` records it, and `render_report(report, fmt, lang=...)`
+  accepts an optional `lang` that must match `report.lang` — asking for another language raises
+  `ValueError` and the report has to be rebuilt with `build_report(..., lang=...)`. Metric names,
+  statistics keys, finding codes, missed-recall cause names, parameter names, severity tokens
+  (`CRITICAL` / `WARNING` / `INFO`), numbers and native reason strings stay in English in every
+  language, so scripts that match on them do not depend on the report language.
+  `Report.to_dict()` carries `"lang"` only for non-English reports; a payload without `"lang"`
+  is read back as English. The command line exposes the same choice as `--lang` /
+  `VSAG_REPORT_LANG`.
 - `render_report(report, fmt)` accepts four format names:
 
 | Format | Description |
 | --- | --- |
-| `text` | Plain ASCII report for terminals and logs; lines are wrapped to at most 96 columns. |
+| `text` | Plain-text report for terminals and logs. English output is ASCII; Chinese output is UTF-8. Lines wrap to at most 96 display columns (CJK wide characters count as two). |
 | `markdown` | Markdown tables, suitable for pull-request comments and wiki pages. |
-| `html` | Single self-contained HTML document with inline CSS and no external assets. |
-| `json` | The `Report.to_dict()` structure, JSON encoded. |
+| `html` | Single self-contained HTML document with inline CSS and no external assets; its `<html lang>` attribute names the report language. |
+| `json` | The `Report.to_dict()` structure, JSON encoded (real UTF-8 text for Chinese, ASCII escapes for English). |
 
 Rendering is deterministic — it never reads the clock, never uses random ordering and never emits
 absolute paths — so two reports of the same input render byte-identically. Besides
@@ -832,9 +872,11 @@ Notes:
   stay silent for it. The rules are scoped to HGraph indexes, the only index type the pyvsag
   diagnosis tool accepts.
 - Steps that an analyzer puts into `_analysis.skipped` are surfaced as *not evaluated*: they are
-  listed in the **Not evaluated** section of the text, Markdown and HTML renderers (all renderer
-  headings are English), and each one also produces an `info` finding
-  `skipped-analysis:<key>`. The report never guesses a metric the analyzer explicitly skipped.
+listed in the **Not evaluated** section of the text, Markdown and HTML renderers (the label is
+translated together with the other fixed labels when the report is built with `lang="zh"`),
+and each one also produces an `info` finding `skipped-analysis:<key>`. The report never guesses
+a metric the analyzer explicitly skipped. Finding titles, details and recommendations are
+translated for `lang="zh"`; their codes, severities and `evidence` values stay unchanged.
 - The `missed-recall-*` rules read the `missed_recall` block instead of the statistics. One fires
   per cause whose share of `missed_total` reaches `missed_recall_dominant_share`, and only once at
   least `missed_recall_min_misses` misses were observed, so small samples stay silent. When the

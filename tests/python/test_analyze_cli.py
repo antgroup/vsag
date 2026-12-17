@@ -24,6 +24,7 @@ import errno
 import importlib.metadata
 import json
 import os
+import re
 import shutil
 import subprocess
 import struct
@@ -114,12 +115,17 @@ def workdir(tmp_path_factory):
     return directory
 
 
-def _cli(*args):
+def _cli(*args, env=None):
+    environment = None
+    if env is not None:
+        environment = dict(os.environ)
+        environment.update(env)
     return subprocess.run(
         [sys.executable, "-m", "pyvsag.analyze", *args],
         capture_output=True,
         text=True,
         timeout=120,
+        env=environment,
     )
 
 
@@ -1468,3 +1474,91 @@ def test_pyvsag_command_dispatch():
     eval_missing = _pyvsag("eval", "missing-job.yaml")
     assert eval_missing.returncode == 1
     assert "pyvsag eval:" in eval_missing.stderr
+
+
+# ---------------------------------------------------------------------------
+# Report language (--lang / VSAG_REPORT_LANG)
+# ---------------------------------------------------------------------------
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def test_lang_flag_renders_chinese_text(workdir):
+    result = _cli("-i", str(workdir / "index.bin"), "--format", "text", "--lang", "zh")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("VSAG 索引诊断报告")
+    assert CJK_RE.search(result.stdout)
+    assert "索引与概要" in result.stdout
+    assert "Findings" not in result.stdout
+
+
+def test_lang_json_report_carries_the_language(workdir):
+    result = _cli("-i", str(workdir / "index.bin"), "--lang", "zh")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["lang"] == "zh"
+    assert CJK_RE.search(result.stdout)
+    assert "\\u" not in result.stdout
+    english = _cli("-i", str(workdir / "index.bin"))
+    assert english.returncode == 0, english.stderr
+    assert "lang" not in json.loads(english.stdout)
+
+
+def test_lang_env_var_renders_chinese(workdir):
+    result = _cli(
+        "-i",
+        str(workdir / "index.bin"),
+        "--format",
+        "text",
+        env={"VSAG_REPORT_LANG": "zh"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("VSAG 索引诊断报告")
+
+
+def test_lang_flag_overrides_the_env_var(workdir):
+    result = _cli(
+        "-i",
+        str(workdir / "index.bin"),
+        "--format",
+        "text",
+        "--lang",
+        "en",
+        env={"VSAG_REPORT_LANG": "zh"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("VSAG index diagnosis report")
+    assert result.stdout.isascii()
+
+
+def test_invalid_lang_env_exits_with_status_two(workdir):
+    result = _cli(
+        "-i",
+        str(workdir / "index.bin"),
+        "--format",
+        "text",
+        env={"VSAG_REPORT_LANG": "fr"},
+    )
+    assert result.returncode == 2
+    assert "VSAG_REPORT_LANG" in result.stderr
+    assert result.stdout == ""
+
+
+def test_lang_flag_overrides_an_invalid_env_var(workdir):
+    result = _cli(
+        "-i",
+        str(workdir / "index.bin"),
+        "--format",
+        "text",
+        "--lang",
+        "ZH",
+        env={"VSAG_REPORT_LANG": "fr"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("VSAG 索引诊断报告")
+
+
+def test_unknown_lang_flag_is_rejected(workdir):
+    result = _cli("-i", str(workdir / "index.bin"), "--lang", "fr")
+    assert result.returncode == 2
+    assert "invalid choice" in result.stderr
