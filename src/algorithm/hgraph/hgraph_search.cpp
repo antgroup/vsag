@@ -19,6 +19,8 @@
 #include <cstring>
 
 #include "attr/argparse.h"
+#include "d2_graph.h"
+#include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "dataset_impl.h"
 #include "hgraph.h"  // IWYU pragma: keep
@@ -1039,20 +1041,100 @@ HGraph::search_iterator_with_request(const SearchRequest& request) const {
                            request.is_last_search_);
 }
 
-[[nodiscard]] DatasetPtr
-HGraph::SearchWithRequest(const SearchRequest& request) const {
-    ValidateSearchThreshold(request.threshold_);
-
-    if (request.enable_iterator_search_) {
-        return this->search_iterator_with_request(request);
+DatasetPtr
+HGraph::search_d2(const D2Graph& d2,
+                  const float* raw,
+                  const HGraphSearchParameters& params,
+                  int64_t k,
+                  QueryContext& ctx) const {
+    const auto& stats = *ctx.stats;
+    auto candidates = d2.Candidates(raw,
+                                    static_cast<int>(params.ef_search),
+                                    params.d2_rerank,
+                                    static_cast<int>(k),
+                                    *bottom_graph_,
+                                    ctx.alloc);
+    Vector<float> scores(candidates.size(), 0.0F, ctx.alloc);
+    if (rabitq_fused_datacell_ && get_reorder_codes() == basic_flatten_codes_) {
+        auto* split = rabitq_split_codes_.get();
+        CHECK_ARGUMENT(split != nullptr, "D2 requires split codes for fused scoring");
+        constexpr uint64_t stride = 8;
+        for (uint64_t j = 0; j < stride && j < candidates.size(); ++j) {
+            rabitq_fused_datacell_->PrefetchFusedCodes(candidates[j], true);
+        }
+        auto computer = split->FactoryFusedComputer(raw);
+        // Navigation scores are PCA dot products, not valid RaBitQ filter-IP hints.
+        rabitq_fused_datacell_->VisitScoringViews(
+            candidates.data(),
+            candidates.size(),
+            true,
+            ctx.alloc,
+            [&](uint64_t i, const auto& code) {
+                if (i + stride < candidates.size()) {
+                    rabitq_fused_datacell_->PrefetchFusedCodes(candidates[i + stride], true);
+                }
+                if (!split->ComputeFusedFull(computer,
+                                             code.cluster_id,
+                                             code.one_bit_code,
+                                             code.supplement_code,
+                                             &scores[i],
+                                             nullptr,
+                                             rabitq_fused_datacell_->UsesLanePacking())) {
+                    throw VsagException(ErrorType::INTERNAL_ERROR, "D2 fused scoring failed");
+                }
+            });
+    } else {
+        const auto& codes = use_reorder_ ? get_reorder_codes() : basic_flatten_codes_;
+        auto computer = codes->FactoryComputer(raw);
+        codes->Query(scores.data(), computer, candidates.data(), candidates.size(), &ctx);
     }
-
-    SearchStatistics stats;
-    QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
-    if (request.search_allocator_ != nullptr) {
-        ctx.alloc = request.search_allocator_;
+    Vector<std::pair<float, InnerIdType>> hits(ctx.alloc);
+    hits.reserve(candidates.size());
+    for (uint64_t i = 0; i < candidates.size(); ++i) {
+        hits.emplace_back(scores[i], candidates[i]);
     }
+    std::partial_sort(hits.begin(), hits.begin() + k, hits.end());
+    hits.resize(k);
+    auto [result, distances, ids] = create_fast_dataset(k, ctx.alloc);
+    char* extra = nullptr;
+    if (extra_info_size_ > 0 && extra_infos_ != nullptr) {
+        extra = static_cast<char*>(ctx.alloc->Allocate(extra_info_size_ * hits.size()));
+        result->ExtraInfos(extra)->ExtraInfoSize(static_cast<int64_t>(extra_info_size_));
+    }
+    for (uint64_t i = 0; i < hits.size(); ++i) {
+        if (extra != nullptr) {
+            extra_infos_->GetExtraInfoById(hits[i].second, extra + i * extra_info_size_);
+        }
+        distances[i] = hits[i].first;
+        ids[i] = label_table_->GetLabelById(hits[i].second);
+    }
+    result->NumElements(1);
+    result->Dim(k);
+    const auto empty_stats = [&]() {
+        if (!stats.complete || stats.early_stop_armed || stats.is_timeout || stats.dist_cmp ||
+            stats.hops || stats.io_cnt || stats.io_time_ms || stats.reorder_distance_count ||
+            stats.reorder_candidate_count || stats.reorder_lower_bound_probe_count ||
+            stats.rabitq_filter_count || stats.rabitq_full_count ||
+            stats.rabitq_filter_fallback_full_count || stats.rabitq_reorder_hint_full_count ||
+            stats.rabitq_reorder_fallback_full_count || stats.query_computer_count ||
+            stats.parallel_search_fallback_count || stats.distance_evaluations) {
+            return false;
+        }
+        const auto zero = [](const auto& n) { return n == 0; };
+        return std::ranges::all_of(stats.distance_evaluations_by_phase, zero) &&
+               std::ranges::all_of(stats.distance_evaluations_by_backend, zero);
+    };
+    if (empty_stats()) {
+        static const auto empty = SearchStatistics{}.Dump();
+        result->Statistics(empty);
+    } else {
+        result->Statistics(stats.Dump());
+    }
+    return result;
+}
 
+void
+HGraph::validate_search_request(const SearchRequest& request) const {
     const auto& query = request.query_;
     bool is_range = (request.mode_ == SearchMode::RANGE_SEARCH);
     auto k = request.topk_;
@@ -1089,7 +1171,28 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         }
         CHECK_ARGUMENT(k > 0, fmt::format("k({}) must be greater than 0", k));
     }
+}
 
+[[nodiscard]] DatasetPtr
+HGraph::SearchWithRequest(const SearchRequest& request) const {
+    ValidateSearchThreshold(request.threshold_);
+
+    if (request.enable_iterator_search_) {
+        return this->search_iterator_with_request(request);
+    }
+
+    SearchStatistics stats;
+    QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
+    if (request.search_allocator_ != nullptr) {
+        ctx.alloc = request.search_allocator_;
+    }
+
+    const auto& query = request.query_;
+    bool is_range = (request.mode_ == SearchMode::RANGE_SEARCH);
+    auto k = request.topk_;
+    const bool use_custom_distance = request.distance_batch_func_ != nullptr;
+
+    validate_search_request(request);
     auto params = HGraphSearchParameters::FromJson(request.params_str_);
     if (request.enable_attribute_filter_) {
         CHECK_ARGUMENT(this->attr_filter_index_ != nullptr,
@@ -1098,6 +1201,12 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     const bool external =
         rabitq_fused_datacell_ != nullptr and rabitq_fused_datacell_->HasExternalSupplement();
     const bool conjugate_enhancement = use_conjugate_graph_ and params.use_conjugate_graph_search;
+    if (params.d2_rerank != 0) {
+        CHECK_ARGUMENT(!external, "d2_rerank does not support external_supplement");
+        CHECK_ARGUMENT(!conjugate_enhancement,
+                       "d2_rerank requires use_conjugate_graph_search=false when a conjugate graph "
+                       "is enabled");
+    }
     if (external) {
         const bool vector_knn = not is_range and not use_custom_distance;
         const bool protected_read =
@@ -1185,6 +1294,17 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
     k = std::min(k, element_count);
 
+    if (params.d2_rerank != 0) {
+        const auto d2 = d2_snapshot();
+        const bool supported_request =
+            !use_custom_distance && query && query->GetFloat32Vectors() != nullptr && k > 0 && d2 &&
+            d2->count == element_count && !is_range && query_count == 1 && !request.filter_ &&
+            !request.enable_attribute_filter_ && !request.enable_bitset_filter_ &&
+            !request.threshold_ && request.expected_labels_.empty() && params.d2_rerank >= k &&
+            params.ef_search > 0 && params.ef_search <= 10000000;
+        CHECK_ARGUMENT(supported_request, "unsupported D2 request");
+        return search_d2(*d2, query->GetFloat32Vectors(), params, k, ctx);
+    }
     if (!is_range && query_count > 1 && k == 0) {
         auto result = create_fast_dataset(0, ctx.alloc);
         std::get<0>(result)->NumElements(query_count);

@@ -1321,6 +1321,33 @@ private:
     ODescentParameterPtr odescent_param_{nullptr};  // ODescent build parameters
     struct PiPNNAdd;
     std::unique_ptr<PiPNNAdd> pipnn_add_;
+    bool use_d2graph_{false};
+    int d2_dim_{0};
+    // Serialize initialization with mutations, not with searches. Never acquire the
+    // lifecycle lock while holding the snapshot lock.
+    mutable std::mutex d2_lifecycle_mutex_;
+    mutable std::mutex d2_snapshot_mutex_;
+    bool d2_building_{false};
+    std::shared_ptr<class D2Graph> d2_;
+
+    std::unique_lock<std::mutex>
+    lock_d2_mutation() const;
+
+    std::shared_ptr<class D2Graph>
+    d2_snapshot() const;
+
+    void
+    validate_search_request(const SearchRequest& request) const;
+
+    DatasetPtr
+    search_d2(const D2Graph& d2,
+              const float* raw,
+              const HGraphSearchParameters& params,
+              int64_t k,
+              QueryContext& ctx) const;
+
+    std::vector<int64_t>
+    build_impl(const DatasetPtr& data);
     PiPNNGraphBuilderParameter pipnn_param_{};      // PiPNN build parameters
     std::string graph_type_{GRAPH_TYPE_VALUE_NSW};  // graph algorithm type
 
