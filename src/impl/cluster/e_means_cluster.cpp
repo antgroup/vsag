@@ -176,6 +176,49 @@ decode_fp16_row_checked(const uint16_t* src, float* dst, uint64_t dim) {
     pipnn_half::GetDispatch().decode_fp16(src, dst, dim);
 }
 
+class FutureJoinGuard {
+public:
+    explicit FutureJoinGuard(std::vector<std::future<void>>& futures) : futures_(futures) {
+    }
+
+    ~FutureJoinGuard() {
+        if (not joined_) {
+            for (auto& fut : futures_) {
+                if (fut.valid()) {
+                    try {
+                        fut.get();
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    }
+
+    void
+    JoinAll() {
+        joined_ = true;
+        std::exception_ptr first_error;
+        for (auto& fut : futures_) {
+            if (fut.valid()) {
+                try {
+                    fut.get();
+                } catch (...) {
+                    if (first_error == nullptr) {
+                        first_error = std::current_exception();
+                    }
+                }
+            }
+        }
+        if (first_error != nullptr) {
+            std::rethrow_exception(first_error);
+        }
+    }
+
+private:
+    std::vector<std::future<void>>& futures_;
+    bool joined_{false};
+};
+
 void
 decode_fp16_indexed_chunk(const uint16_t* datas,
                           const uint64_t* ids,
@@ -199,6 +242,8 @@ decode_fp16_indexed_chunk(const uint16_t* datas,
     constexpr uint64_t task_rows = 256ULL;
     std::atomic<bool> found_non_finite{false};
     std::vector<std::future<void>> futures;
+    futures.reserve((sub_len + task_rows - 1) / task_rows);
+    FutureJoinGuard guard(futures);
     for (uint64_t start = 0; start < sub_len; start += task_rows) {
         const uint64_t end = std::min(start + task_rows, sub_len);
         futures.emplace_back(thread_pool->GeneralEnqueue([&, start, end]() {
@@ -215,9 +260,7 @@ decode_fp16_indexed_chunk(const uint16_t* datas,
             }
         }));
     }
-    for (auto& f : futures) {
-        f.wait();
-    }
+    guard.JoinAll();
     if (found_non_finite.load(std::memory_order_relaxed)) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "non-finite value (NaN or Inf) in FP16 e-means input");
@@ -245,6 +288,8 @@ decode_fp16_contiguous_chunk(const uint16_t* datas,
     constexpr uint64_t task_rows = 256ULL;
     std::atomic<bool> found_non_finite{false};
     std::vector<std::future<void>> futures;
+    futures.reserve((sub_len + task_rows - 1) / task_rows);
+    FutureJoinGuard guard(futures);
     for (uint64_t start = 0; start < sub_len; start += task_rows) {
         const uint64_t end = std::min(start + task_rows, sub_len);
         futures.emplace_back(thread_pool->GeneralEnqueue([&, start, end]() {
@@ -260,9 +305,7 @@ decode_fp16_contiguous_chunk(const uint16_t* datas,
             decode_fn(src, dst + start * dim, n_elems);
         }));
     }
-    for (auto& f : futures) {
-        f.wait();
-    }
+    guard.JoinAll();
     if (found_non_finite.load(std::memory_order_relaxed)) {
         throw VsagException(ErrorType::INVALID_ARGUMENT,
                             "non-finite value (NaN or Inf) in FP16 e-means input");
@@ -575,9 +618,6 @@ EMeansCluster::Run(uint32_t k,
                    uint64_t workspace_budget_bytes) {
     if (dim_ <= 0 || rows.Dim() != static_cast<uint64_t>(dim_) || rows.Count() == 0) {
         throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid e-means TrainingRows shape");
-    }
-    if (const float* contiguous = rows.ContiguousFP32(); contiguous != nullptr) {
-        return Run(k, contiguous, rows.Count(), epochs, err, random_seed, batch_size, peak_step);
     }
     const auto dim = static_cast<uint64_t>(dim_);
     return run_bounded_mixed_precision(

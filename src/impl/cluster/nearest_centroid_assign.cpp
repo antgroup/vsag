@@ -186,6 +186,44 @@ ComputeCentroidSquaredNorms(const float* centroids,
         throw VsagException(ErrorType::INVALID_ARGUMENT, "invalid centroid norm input");
     }
     std::vector<std::future<void>> futures;
+    if (not thread_pool->IsCurrentThread()) {
+        futures.reserve((centroid_count + ASSIGN_BS - 1) / ASSIGN_BS);
+    }
+    struct JoinGuard {
+        std::vector<std::future<void>>& futs;
+        bool joined{false};
+        ~JoinGuard() {
+            if (not joined) {
+                for (auto& f : futs) {
+                    if (f.valid()) {
+                        try {
+                            f.get();
+                        } catch (...) {
+                        }
+                    }
+                }
+            }
+        }
+        void
+        JoinAll() {
+            joined = true;
+            std::exception_ptr first_err;
+            for (auto& f : futs) {
+                if (f.valid()) {
+                    try {
+                        f.get();
+                    } catch (...) {
+                        if (first_err == nullptr) {
+                            first_err = std::current_exception();
+                        }
+                    }
+                }
+            }
+            if (first_err != nullptr) {
+                std::rethrow_exception(first_err);
+            }
+        }
+    } guard{futures};
     auto compute_ip_func = [&](uint64_t start, uint64_t end) -> void {
         for (uint64_t i = start; i < end; ++i) {
             y_sqr[i] = FP32ComputeIP(centroids + i * dim, centroids + i * dim, dim);
@@ -199,9 +237,7 @@ ComputeCentroidSquaredNorms(const float* centroids,
                 compute_ip_func, i, std::min(i + ASSIGN_BS, centroid_count)));
         }
     }
-    for (auto& future : futures) {
-        future.wait();
-    }
+    guard.JoinAll();
 }
 
 double
@@ -258,6 +294,44 @@ NearestCentroidAssignChunk(const float* centroids,
     double error = 0.0;
     std::mutex error_mutex;
     std::vector<std::future<void>> futures;
+    if (not thread_pool->IsCurrentThread()) {
+        futures.reserve((query_count + ASSIGN_BS - 1) / ASSIGN_BS);
+    }
+    struct JoinGuard {
+        std::vector<std::future<void>>& futs;
+        bool joined{false};
+        ~JoinGuard() {
+            if (not joined) {
+                for (auto& f : futs) {
+                    if (f.valid()) {
+                        try {
+                            f.get();
+                        } catch (...) {
+                        }
+                    }
+                }
+            }
+        }
+        void
+        JoinAll() {
+            joined = true;
+            std::exception_ptr first_err;
+            for (auto& f : futs) {
+                if (f.valid()) {
+                    try {
+                        f.get();
+                    } catch (...) {
+                        if (first_err == nullptr) {
+                            first_err = std::current_exception();
+                        }
+                    }
+                }
+            }
+            if (first_err != nullptr) {
+                std::rethrow_exception(first_err);
+            }
+        }
+    } guard{futures};
     auto assign_labels_func = [&](uint64_t start, uint64_t end) -> void {
         omp_set_num_threads(1);
         double thread_local_error = 0.0;
@@ -290,9 +364,7 @@ NearestCentroidAssignChunk(const float* centroids,
                 assign_labels_func, j, std::min(j + ASSIGN_BS, query_count)));
         }
     }
-    for (auto& future : futures) {
-        future.wait();
-    }
+    guard.JoinAll();
     return error;
 }
 

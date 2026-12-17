@@ -297,14 +297,14 @@ public:
     }
 
     void*
-    Allocate(size_t size) override {
+    Allocate(uint64_t size) override {
         void* ptr = inner_->Allocate(size);
         if (ptr != nullptr) {
             std::lock_guard<std::mutex> lock(mu_);
             sizes_[ptr] = size;
             current_ += size;
-            peak_ = std::max(peak_, current_);
-            max_single_alloc_ = std::max(max_single_alloc_, size);
+            peak_ = std::max<uint64_t>(peak_, current_);
+            max_single_alloc_ = std::max<uint64_t>(max_single_alloc_, size);
         }
         return ptr;
     }
@@ -326,7 +326,7 @@ public:
     }
 
     void*
-    Reallocate(void* p, size_t size) override {
+    Reallocate(void* p, uint64_t size) override {
         void* next = inner_->Reallocate(p, size);
         if (next != nullptr) {
             std::lock_guard<std::mutex> lock(mu_);
@@ -339,8 +339,8 @@ public:
             }
             sizes_[next] = size;
             current_ += size;
-            peak_ = std::max(peak_, current_);
-            max_single_alloc_ = std::max(max_single_alloc_, size);
+            peak_ = std::max<uint64_t>(peak_, current_);
+            max_single_alloc_ = std::max<uint64_t>(max_single_alloc_, size);
         }
         return next;
     }
@@ -502,4 +502,44 @@ TEST_CASE("EMeans RunFP16 scratch memory stays bounded as N grows", "[ut][EMeans
     }
     // Scratch overhead (beyond O(N) order/labels) must not grow linearly with N (16x growth).
     REQUIRE(non_on_overhead[2] <= non_on_overhead[0] + (128ULL << 10));
+}
+
+
+TEST_CASE("EMeansCluster Contiguous FP32 TrainingRows Honors Budget And Retrains Safely",
+          "[ut][EMeansCluster][TypedEMeans]") {
+    constexpr int32_t dim = 32;
+    constexpr uint32_t k1 = 64;
+    constexpr uint32_t k2 = 16;
+    constexpr uint64_t count = 2048;
+
+    auto base_alloc = vsag::SafeAllocator::FactoryDefaultAllocator();
+    PeakTrackingAllocator tracker(base_alloc.get());
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+    std::vector<float> data(count * dim);
+    for (auto& v : data) {
+        v = dist(rng);
+    }
+
+    vsag::EMeansCluster cluster(dim, &tracker, pool);
+    const vsag::TrainingRows rows(data.data(), count, dim, vsag::DataTypes::DATA_TYPE_FLOAT,
+                                  static_cast<uint64_t>(dim) * sizeof(float), count * static_cast<uint64_t>(dim) * sizeof(float));
+    constexpr uint64_t budget = 64ULL * 1024ULL;
+    auto labels = cluster.Run(k1, rows, 5, nullptr, 42U, 1024, 0.25, budget);
+    REQUIRE(labels.size() == count);
+    REQUIRE(cluster.k_centroids_ != nullptr);
+    // Bounded engine must not allocate the legacy full batch*k distance matrix (1024*64*4 = 256 KiB).
+    REQUIRE(tracker.MaxSingleAllocBytes() <= budget + 32ULL * 1024ULL);
+
+    // Retraining over borrowed k_centroids_ must keep previous centroids alive until commit.
+    const vsag::TrainingRows borrowed(cluster.k_centroids_, k1, dim,
+                                      vsag::DataTypes::DATA_TYPE_FLOAT,
+                                      static_cast<uint64_t>(dim) * sizeof(float), static_cast<uint64_t>(k1) * dim * sizeof(float));
+    auto retrained = cluster.Run(k2, borrowed, 4, nullptr, 7U, k1, 0.25, budget);
+    REQUIRE(retrained.size() == k1);
+    for (uint64_t i = 0; i < static_cast<uint64_t>(k2) * dim; ++i) {
+        REQUIRE(std::isfinite(cluster.k_centroids_[i]));
+    }
 }

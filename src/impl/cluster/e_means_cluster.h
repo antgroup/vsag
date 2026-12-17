@@ -94,7 +94,7 @@ public:
     ///
     /// Centers and vector accumulation stay in FP32, counts stay in `double`, and
     /// both per-batch conversion and distance scratch (during training, last-epoch
-    /// finalization and final reassignment) are bounded by `workspace_budget_bytes`.
+    /// finalization and final reassignment) are bounded by `workspace_budget_bytes` (floored to at least one row when a smaller explicit budget is passed).
     /// Rejects invalid parameters and non-finite (NaN / Inf) FP16 inputs without
     /// modifying existing `k_centroids_`.
     Vector<int>
