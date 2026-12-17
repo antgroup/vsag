@@ -2249,6 +2249,44 @@ TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") 
     REQUIRE(vsag_search_result_count(res) == 2);
     REQUIRE(vsag_search_result_ids(res)[0] == 1);
 
+    // Repeated non-empty build on an already populated SIMQ index must be rejected in both
+    // build entry points without corrupting existing documents.
+    vsag_error_t* rebuild_err = vsag_index_build(fp16_index.get(), fp16_ds.get());
+    REQUIRE(rebuild_err != nullptr);
+    REQUIRE(vsag_error_code(rebuild_err) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(std::string(vsag_error_message(rebuild_err)).find("already populated SIMQ index") !=
+            std::string::npos);
+    vsag_error_destroy(rebuild_err);
+
+    vsag_id_list_t* rebuild_failed = nullptr;
+    rebuild_err =
+        vsag_index_build_with_failed_ids(fp16_index.get(), fp16_ds.get(), &rebuild_failed);
+    REQUIRE(rebuild_err != nullptr);
+    REQUIRE(vsag_error_code(rebuild_err) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(rebuild_failed == nullptr);
+    vsag_error_destroy(rebuild_err);
+
+    // Unsupported multi-vector operations (update_vector, train) are rejected at argument
+    // validation rather than dispatched into dense-only backend paths.
+    vsag_error_t* upd_err = vsag_index_update_vector(fp16_index.get(), 1, fp16_query.get(), 0);
+    REQUIRE(upd_err != nullptr);
+    REQUIRE(vsag_error_code(upd_err) == VSAG_INVALID_ARGUMENT);
+    vsag_error_destroy(upd_err);
+
+    vsag_error_t* train_err = vsag_index_train(fp16_index.get(), fp16_ds.get());
+    REQUIRE(train_err != nullptr);
+    REQUIRE(vsag_error_code(train_err) == VSAG_INVALID_ARGUMENT);
+    vsag_error_destroy(train_err);
+
+    // Original SIMQ index remains intact and searchable after rejected calls.
+    vsag_search_result_t* post_res = nullptr;
+    REQUIRE_OK(vsag_index_knn_search(
+        fp16_index.get(), fp16_query.get(), 2, R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
+        nullptr, &post_res));
+    ResultPtr post_guard(post_res);
+    REQUIRE(vsag_search_result_count(post_res) == 2);
+    REQUIRE(vsag_search_result_ids(post_res)[0] == 1);
+
     // Passing a multi-vector dataset to incompatible backends (e.g. SINDI or HGraph) must return
     // VSAG_INVALID_ARGUMENT before reaching the backend rather than dereferencing null storage.
     auto sindi_index = make_index(

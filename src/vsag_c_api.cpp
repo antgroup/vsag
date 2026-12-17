@@ -1124,8 +1124,7 @@ vsag_error_t*
 vsag_index_train(vsag_index_t* index, const vsag_dataset_t* data) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view =
-            make_view(data, false, false, false, is_multi_vector_index(index->index.get()));
+        auto view = make_view(data, false, false, false, false);
         return to_error(index->index->Train(view.dataset));
     });
 }
@@ -1194,8 +1193,7 @@ vsag_index_update_vector(vsag_index_t* index,
                          int32_t force_update) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view =
-            make_view(vector, true, false, false, is_multi_vector_index(index->index.get()));
+        auto view = make_view(vector, true, false, false, false);
         auto updated = index->index->UpdateVector(id, view.dataset, force_update != 0);
         if (not updated.has_value()) {
             return make_error(updated.error());
@@ -1399,8 +1397,7 @@ vsag_index_calc_distances_by_ids(const vsag_index_t* index,
         VSAG_REQUIRE(index != nullptr, "index is NULL");
         VSAG_REQUIRE((ids != nullptr and out_distances != nullptr) or count == 0,
                      "ids or out_distances is NULL");
-        auto view =
-            make_view(query, true, false, false, is_multi_vector_index(index->index.get()));
+        auto view = make_view(query, true, false, false, false);
         auto calculated =
             index->index->CalcDistancesById(view.dataset, ids, static_cast<int64_t>(count));
         if (not calculated.has_value()) {
@@ -1643,8 +1640,7 @@ vsag_index_analyze_by_search(vsag_index_t* index,
                                           "analyze_by_search does not support filters yet; "
                                           "pass a NULL filter"));
         }
-        auto view =
-            make_view(query, false, false, false, is_multi_vector_index(index->index.get()));
+        auto view = make_view(query, false, false, false, false);
         vsag::SearchRequest request;
         request.query_ = view.dataset;
         request.mode_ = vsag::SearchMode::KNN_SEARCH;

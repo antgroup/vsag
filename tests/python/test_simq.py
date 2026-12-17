@@ -374,3 +374,28 @@ def test_multi_vectors_rejected_on_incompatible_indexes():
         sindi.build(mv, [0])
     with pytest.raises(ValueError, match="multi-vector"):
         sindi.knn_search(mv, 1, json.dumps({"sindi": {"query_prune_ratio": 0}}))
+
+
+def test_simq_repeated_build_rejected():
+    """Calling build() a second time on a populated SIMQ index raises VsagError."""
+    dim = 16
+    index = pyvsag.Index("simq", _simq_params(dim=dim))
+    tokens = np.vstack(
+        [
+            np.full((2, dim), 1.0, dtype=np.float32),
+            np.full((3, dim), 0.25, dtype=np.float32),
+        ]
+    )
+    mv = pyvsag.MultiVectors(tokens, [0, 2, 5])
+    index.build(mv, [10, 20])
+    assert index.get_num_elements() == 2
+
+    second = pyvsag.MultiVectors(np.ones((2, dim), dtype=np.float32), [0, 2])
+    with pytest.raises(pyvsag.VsagError, match="already populated SIMQ index"):
+        index.build(second, [30])
+
+    # Original index state remains intact and searchable after the rejected rebuild.
+    assert index.get_num_elements() == 2
+    q = pyvsag.MultiVectors(np.ones((2, dim), dtype=np.float32), [0, 2])
+    ids, _ = index.knn_search(q, 2, json.dumps({"simq": {"coarse_k": 8, "rerank_k": 16}}))
+    assert ids[0] == 10
