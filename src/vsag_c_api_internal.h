@@ -152,7 +152,7 @@ make_view(const vsag_dataset_t* handle,
     const bool is_multi_vector = handle->multi_vector_kind != 0;
     if (is_multi_vector and not allow_multi_vector) {
         throw std::invalid_argument(
-            "multi-vector dataset is only supported by multi-vector indexes (simq, warp)");
+            "multi-vector dataset is only supported by SIMQ indexes");
     }
     if (handle->num_elements == 0) {
         if (handle->dim < 0) {

@@ -468,8 +468,7 @@ is_multi_vector_index(const vsag::Index* index) noexcept {
         return false;
     }
     try {
-        const auto type = index->GetIndexType();
-        return type == vsag::IndexType::SIMQ or type == vsag::IndexType::WARP;
+        return index->GetIndexType() == vsag::IndexType::SIMQ;
     } catch (...) {
         return false;
     }
@@ -1052,8 +1051,13 @@ vsag_error_t*
 vsag_index_build(vsag_index_t* index, const vsag_dataset_t* base) {
     return guarded([&]() -> vsag_error_t* {
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view =
-            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
+        const bool is_simq = is_multi_vector_index(index->index.get());
+        auto view = make_view(base, false, false, true, is_simq);
+        if (is_simq and base->num_elements > 0 and index->index->GetNumElements() > 0) {
+            return invalid_argument(
+                "cannot call build on an already populated SIMQ index; use add or create a new "
+                "index");
+        }
         return to_error(index->index->Build(view.dataset));
     });
 }
@@ -1081,8 +1085,13 @@ vsag_index_build_with_failed_ids(vsag_index_t* index,
         VSAG_REQUIRE(out_failed_ids != nullptr, "out_failed_ids is NULL");
         *out_failed_ids = nullptr;
         VSAG_REQUIRE(index != nullptr, "index is NULL");
-        auto view =
-            make_view(base, false, false, true, is_multi_vector_index(index->index.get()));
+        const bool is_simq = is_multi_vector_index(index->index.get());
+        auto view = make_view(base, false, false, true, is_simq);
+        if (is_simq and base->num_elements > 0 and index->index->GetNumElements() > 0) {
+            return invalid_argument(
+                "cannot call build on an already populated SIMQ index; use add or create a new "
+                "index");
+        }
         auto result = index->index->Build(view.dataset);
         if (not result.has_value()) {
             return make_error(result.error());

@@ -1139,7 +1139,7 @@ class Index:
     _MV_RAW_WRITE = ("vectors", "offsets", "ids")
 
     def _is_multi_vector_index(self):
-        return self._name.lower() in ("simq", "warp")
+        return self._name.lower() == "simq"
 
     def _multi_vector_kind(self, operation):
         kind = _MULTI_VECTOR_DTYPES.get(self._dtype)
@@ -1153,7 +1153,7 @@ class Index:
     def _validate_multi_vectors(self, mv, operation):
         if not self._is_multi_vector_index():
             raise ValueError(
-                "%s multi-vector input is only supported by multi-vector indexes (simq, warp), "
+                "%s multi-vector input is only supported by SIMQ indexes, "
                 "got %r" % (operation, self._name)
             )
         expected_dtype, description = self._multi_vector_kind(operation)
