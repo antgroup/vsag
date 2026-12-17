@@ -405,8 +405,8 @@ streamed samples. Exit 137 alone is not proof of an OOM kill.
 ### Coverage-specific workload bound
 
 `VSAG_DAILY_COVERAGE=1` caps the original PR variants of HGraph Duplicate Build,
-Export Model, Search Over Time, Reverse Edges, and Estimate Memory And Get Memory Usage at
-**256 rows**, and caps `(PR) HGraph Build & ContinueAdd Test`,
+Export Model, Search Over Time, Reverse Edges, Estimate Memory And Get Memory Usage,
+and Multi-Query Knn Search at **256 rows**, and caps `(PR) HGraph Build & ContinueAdd Test`,
 `(PR) HGraph Mark Remove`, and `HGraph Search Empty Index` at **128 rows**
 (always preserving `HGraphMinBaseCount`, such as PQ's 256-row training floor or
 512 rows when ContinueAdd builds half the dataset first), **after fixed-workload
@@ -415,6 +415,8 @@ Coverage's `-O0` and atomic counters amplify the repeated distance/pruning work;
 these functional contracts do not require large-data stress. The bound preserves
 the selected metrics, quantizers, raw dimensions, RaBitQ's 960-dimensional floor,
 query count, construction thread count, assertions and the coverage threshold.
+Multi-Query Knn Search still compares all ten result IDs for each of five batched
+queries against the corresponding single-query search for both sampled quantizers.
 The memory case still independently builds the estimate and serialization/load
 paths and retains both memory-accounting assertions. Its fixed 1,000-row default
 must not overwrite the Coverage cap or disagree with the recorded budget.

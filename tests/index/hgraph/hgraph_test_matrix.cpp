@@ -269,7 +269,8 @@ BoundDailyCoverage(const HGraphResourcePtr& resource, bool coverage) {
             cap = 128;
         } else if (title == "HGraph Duplicate Build" || title == "HGraph Export Model" ||
                    title == "HGraph Search Over Time" || title == "HGraph Reverse Edges" ||
-                   title == "HGraph Estimate Memory And Get Memory Usage") {
+                   title == "HGraph Estimate Memory And Get Memory Usage" ||
+                   title == "HGraph Multi-Query Knn Search") {
             cap = 256;
         }
     }
