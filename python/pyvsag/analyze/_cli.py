@@ -723,7 +723,7 @@ _INT8_QUERY_ERROR = (
 )
 
 
-#: ``.npy`` base dtypes that convert to float32 without loss and are cast on read.
+#: ``.npy`` base dtypes cast to float32 on read (float64 is rounded to float32 precision).
 _CASTABLE_NPY_BASE_DTYPES = tuple(
     np.dtype(name) for name in ("float16", "float64", "int8", "uint8")
 )
@@ -733,8 +733,9 @@ def _read_float32_base(path, dim):
     """Return ``(array, native)`` for the base file at ``path``.
 
     ``array`` is the base as a float32 matrix, the native analyzer's base format.
-    ``.npy`` files storing float16, float64, int8 or uint8 are cast to float32;
-    ``.bvecs``/``.ivecs`` integers are converted only when every value is exact in
+    ``.npy`` files storing float16, int8 or uint8 are cast to float32 exactly and
+    float64 files are rounded to float32 precision (finite values beyond the float32
+    range are rejected instead of becoming infinity); ``.bvecs``/``.ivecs`` integers are converted only when every value is exact in
     float32. Any other stored dtype (for example a ``uint16`` bfloat16 bit pattern)
     is rejected rather than reinterpreted. ``native`` tells whether the native
     analyzer reads ``path`` directly (the VSAG dense layout).
@@ -752,6 +753,13 @@ def _read_float32_base(path, dim):
             "float32 (float16, float64, int8 and uint8 .npy files are converted)"
             % (path, array.dtype.name)
         )
+    if stored == np.dtype(np.float64):
+        finite = np.isfinite(array)
+        if np.any(np.abs(array[finite]) > np.finfo(np.float32).max):
+            raise ValueError(
+                "%s: the float64 base has finite values outside the float32 range, which "
+                "the analyzer base cannot represent" % (path,)
+            )
     return np.ascontiguousarray(array, dtype=np.float32), False
 
 

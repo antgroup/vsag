@@ -1975,6 +1975,12 @@ def test_read_float32_base_rejects_lossy_or_reinterpreted_npy(tmp_path):
         np.save(str(path), np.ones((4, DIM), dtype=dtype))
         with pytest.raises(ValueError, match="dtype mismatch: the base stores %s" % dtype):
             _cli._read_float32_base(str(path), DIM)
+    overflow = tmp_path / "base_overflow.npy"
+    big = base.astype(np.float64)
+    big[0, 0] = 1e39
+    np.save(str(overflow), big)
+    with pytest.raises(ValueError, match="outside the float32 range"):
+        _cli._read_float32_base(str(overflow), DIM)
     swapped = tmp_path / "base_be.npy"
     np.save(str(swapped), base.astype(">f4"))
     array, native = _cli._read_float32_base(str(swapped), DIM)
