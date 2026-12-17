@@ -31,6 +31,7 @@ records land on it. All native output, including that late flush, ends up on std
 """
 
 import argparse
+import contextlib
 import json
 import os
 import stat
@@ -44,7 +45,13 @@ from .._index import _matching_identity, _parse_name, _SaveDestination
 from . import _gt_cache
 from ._inspect import inspect_file
 from .i18n import LANGS, normalize_lang
-from .readers import detect_format, read_groundtruth, read_vectors, write_groundtruth
+from .readers import (
+    detect_format,
+    read_groundtruth,
+    read_vectors,
+    write_groundtruth,
+    write_vectors,
+)
 from .render import FORMATS, render_report
 from .report import build_report
 
@@ -710,48 +717,58 @@ def _query_argument(index, args):
     return _native_dense_queries(index, queries), truncated
 
 
-def _convert_sampled_queries(index, queries, parser):
-    """Convert sampled float32 base rows to the representation ``analyze`` expects.
+_INT8_QUERY_ERROR = (
+    "query-based analysis is not supported for int8 indexes (the Python binding has no "
+    "int8 query path); run without the query and base options for the static report"
+)
 
-    The base file is always read as float32 (the native analyzer requires a
-    float32 base). float16 and bfloat16 indexes get the usual native dense
-    conversion. int8 indexes are rejected: the Python binding has no int8 query path.
+
+def _read_float32_base(path, dim):
+    """Return ``(array, native)`` for the base file at ``path``.
+
+    ``array`` is the base as a float32 matrix, the native analyzer's base format:
+    other numeric dtypes (``.npy`` int8 or float64, ``.bvecs``/``.ivecs`` integers)
+    are cast to float32. ``native`` tells whether the native analyzer reads ``path``
+    directly (the VSAG dense layout).
     """
-    if getattr(index, "_dtype", None) == "int8":
-        parser.error(
-            "--sample is not supported for int8 indexes (the Python binding has no int8 "
-            "query path); pass --query_path"
-        )
-    return _native_dense_queries(index, queries)
+    native = detect_format(path) == "vsag_dense"
+    if native:
+        return read_vectors(path, kind="dense", dtype="float32", dim=dim), True
+    array = read_vectors(path, kind=detect_format(path), dim=dim)
+    return np.ascontiguousarray(array, dtype=np.float32), False
 
 
-def _decoded_base(path, dim):
-    """Return ``path`` decoded as float32 unless the native analyzer can read it directly.
+def _analyzer_base(path, dim, decoded, stack):
+    """Return a base path the native analyzer can read.
 
-    The native analyzer only reads the VSAG dense layout; other layouts (``.npy``,
-    ``.fvecs``, ...) are decoded here and passed to ``analyze`` as an array.
+    The native analyzer only reads the VSAG dense layout. ``path`` is returned
+    unchanged when it already uses it; otherwise the float32 base (``decoded`` when
+    the caller already read it) is written once to a temporary VSAG dense file that
+    lives as long as ``stack``.
     """
-    if detect_format(path) == "vsag_dense":
-        return None
-    return read_vectors(path, kind=None, dtype="float32", dim=dim)
+    if decoded is None:
+        decoded, native = _read_float32_base(path, dim)
+        if native:
+            return path
+    directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="vsag-analyze-base-"))
+    target = os.path.join(directory, "base.bin")
+    write_vectors(target, decoded)
+    return target
 
 
 def _sample_queries(index, args):
-    """Return ``(queries, truncated, sample)`` for queries sampled from ``--base_path``.
+    """Return ``(queries, truncated, sample, decoded)`` for queries sampled from ``--base_path``.
 
     The whole base file is loaded into memory as float32 (the native analyzer's
     base format), then ``min(--sample, base rows)`` rows are drawn without
     replacement, sorted and converted to the index dtype. ``sample`` records
     the sampling in the report metadata: the number of rows drawn, the seed and
     the base row count. The picked rows are sorted, so the same seed always
-    yields the same queries in the same order.
+    yields the same queries in the same order. ``decoded`` is the float32 base
+    when the native analyzer cannot read ``--base_path`` directly (hand it to
+    :func:`_analyzer_base`), or None when it can.
     """
-    base = read_vectors(
-        args.base_path,
-        kind=None,
-        dtype="float32",
-        dim=getattr(index, "_dim", None),
-    )
+    base, native = _read_float32_base(args.base_path, getattr(index, "_dim", None))
     total = int(base.shape[0])
     count = min(args.sample, total)
     picked = np.sort(
@@ -763,8 +780,8 @@ def _sample_queries(index, args):
     if truncated:
         queries = np.ascontiguousarray(queries[:limit])
     sample = {"count": count, "seed": args.seed, "base_rows": total}
-    decoded = None if detect_format(args.base_path) == "vsag_dense" else base
-    return _convert_sampled_queries(index, queries, args._parser), truncated, sample, decoded
+    decoded = None if native else base
+    return _native_dense_queries(index, queries), truncated, sample, decoded
 
 
 def _index_info(index, path):
@@ -866,14 +883,14 @@ def _analyze(index, args):
     sampled = getattr(args, "_sampled_queries", False)
     if args.query_path is None and not sampled:
         return None
+    if getattr(index, "_dtype", None) == "int8":
+        args._parser.error(_INT8_QUERY_ERROR)
     if sampled:
         queries, truncated, sample, decoded_base = _sample_queries(index, args)
     else:
         queries, truncated = _query_argument(index, args)
         sample = None
         decoded_base = None
-        if args.base_path is not None:
-            decoded_base = _decoded_base(args.base_path, getattr(index, "_dim", None))
     query_count = int(queries.shape[0])
     limit = args.max_queries
     groundtruth = _groundtruth_argument(args.groundtruth_path, truncated, limit)
@@ -881,7 +898,7 @@ def _analyze(index, args):
     if sample is not None:
         extra["query_source"] = "base_sample"
         extra["query_sample"] = dict(sample)
-    base = args.base_path if decoded_base is None else decoded_base
+    base = args.base_path
     save_target = args.save_groundtruth_path
     cache_key = None
     cache_hit = False
@@ -900,34 +917,39 @@ def _analyze(index, args):
             cache_hit = True
             extra["groundtruth_cache"] = "hit"
     missed_recall = _missed_recall_argument(args)
-    if cache_key is not None and not cache_hit and save_target is None:
-        with tempfile.TemporaryDirectory(prefix="vsag-gt-cache-") as directory:
-            temp_path = os.path.join(directory, "groundtruth.gt")
+    with contextlib.ExitStack() as stack:
+        if base is not None:
+            # Decoded only on a cache miss, so a cache hit never reads the base.
+            base = _analyzer_base(base, getattr(index, "_dim", None), decoded_base, stack)
+            decoded_base = None
+        if cache_key is not None and not cache_hit and save_target is None:
+            with tempfile.TemporaryDirectory(prefix="vsag-gt-cache-") as directory:
+                temp_path = os.path.join(directory, "groundtruth.gt")
+                analysis = index.analyze(
+                    queries,
+                    args.topk,
+                    args.search_parameter,
+                    groundtruth=groundtruth,
+                    base=base,
+                    save_groundtruth=temp_path,
+                    missed_recall=missed_recall,
+                )
+                if os.path.isfile(temp_path) and os.path.getsize(temp_path) > 0:
+                    _gt_cache.store(cache_key, temp_path, _prog_name(args))
+                _drop_skipped_save(analysis)
+        else:
             analysis = index.analyze(
                 queries,
                 args.topk,
                 args.search_parameter,
                 groundtruth=groundtruth,
                 base=base,
-                save_groundtruth=temp_path,
+                save_groundtruth=None if cache_hit else save_target,
                 missed_recall=missed_recall,
             )
-            if os.path.isfile(temp_path) and os.path.getsize(temp_path) > 0:
-                _gt_cache.store(cache_key, temp_path, _prog_name(args))
-            _drop_skipped_save(analysis)
-    else:
-        analysis = index.analyze(
-            queries,
-            args.topk,
-            args.search_parameter,
-            groundtruth=groundtruth,
-            base=base,
-            save_groundtruth=None if cache_hit else save_target,
-            missed_recall=missed_recall,
-        )
-        if cache_key is not None and not cache_hit and save_target is not None:
-            if getattr(save_target, "published", None) is not None:
-                _gt_cache.store(cache_key, os.fspath(save_target), _prog_name(args))
+            if cache_key is not None and not cache_hit and save_target is not None:
+                if getattr(save_target, "published", None) is not None:
+                    _gt_cache.store(cache_key, os.fspath(save_target), _prog_name(args))
     if cache_hit and save_target is not None and isinstance(analysis, dict):
         _publish_cached_groundtruth(
             save_target, groundtruth[0], groundtruth[1], query_count, analysis

@@ -1917,28 +1917,72 @@ class _RaisingParser:
         raise SystemExit(2)
 
 
-def test_sample_queries_reject_int8_and_convert_half():
+def test_pyvsag_analyze_rejects_int8_query_analysis(tmp_path):
+    params = {
+        "dtype": "int8",
+        "metric_type": "ip",
+        "dim": DIM,
+        "index_param": {"base_quantization_type": "int8", "max_degree": 16, "ef_construction": 64},
+    }
+    index_path = tmp_path / "int8.index"
+    pyvsag.Index("hgraph", json.dumps(params)).save(str(index_path))
+    vectors = tmp_path / "vectors.npy"
+    np.save(str(vectors), np.ones((4, DIM), dtype=np.int8))
+    message = (
+        "query-based analysis is not supported for int8 indexes (the Python binding has no "
+        "int8 query path); run without the query and base options for the static report"
+    )
+    for extra in (("-b", str(vectors)), ("-q", str(vectors))):
+        result = _pyvsag("analyze", str(index_path), *extra, "-f", "json")
+        assert result.returncode == 2, result.stderr
+        assert message in result.stderr
+    static = _pyvsag("analyze", str(index_path), "-f", "json")
+    assert static.returncode == 0, static.stderr
+
+
+def test_pyvsag_analyze_fvecs_and_float64_base(workdir, tmp_path):
+    base = _dataset()[0]
+    fvecs = tmp_path / "base.fvecs"
+    rows = np.hstack([np.full((base.shape[0], 1), DIM, dtype=np.int32).view(np.float32), base])
+    rows.astype(np.float32).tofile(str(fvecs))
+    float64_npy = tmp_path / "base64.npy"
+    np.save(str(float64_npy), base.astype(np.float64))
+    reference = _sample_cli(workdir, "--sample", "5", "--no-cache", "-f", "json")
+    assert reference.returncode == 0, reference.stderr
+    expected = _stable_analysis(json.loads(reference.stdout))
+    for path in (fvecs, float64_npy):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-b",
+            str(path),
+            "--sample",
+            "5",
+            "--no-cache",
+            "-f",
+            "json",
+        )
+        assert result.returncode == 0, result.stderr
+        assert _stable_analysis(json.loads(result.stdout)) == expected
+
+
+def test_analyzer_base_decodes_only_non_dense_files(workdir, tmp_path):
+    import contextlib
+
     from pyvsag.analyze import _cli
 
-    class Int8Index:
-        _dtype = "int8"
-        _dim = 2
-
-    good = np.array([[1.0, -128.0], [127.0, 0.0]], dtype=np.float32)
-    parser = _RaisingParser()
-    with pytest.raises(SystemExit):
-        _cli._convert_sampled_queries(Int8Index(), good, parser)
-    assert parser.messages == [
-        "--sample is not supported for int8 indexes (the Python binding has no int8 "
-        "query path); pass --query_path"
-    ]
-
-    class HalfIndex:
-        _dtype = "float16"
-        _dim = 2
-
-    half = _cli._convert_sampled_queries(HalfIndex(), good, _RaisingParser())
-    assert half.dtype == np.float16
+    dense = str(workdir / "base.bin")
+    with contextlib.ExitStack() as stack:
+        assert _cli._analyzer_base(dense, DIM, None, stack) == dense
+    base_npy = tmp_path / "base.npy"
+    np.save(str(base_npy), _dataset()[0].astype(np.float64))
+    with contextlib.ExitStack() as stack:
+        copy = _cli._analyzer_base(str(base_npy), DIM, None, stack)
+        assert copy != str(base_npy)
+        np.testing.assert_array_equal(
+            read_vectors(copy, dtype="float32"), _dataset()[0].astype(np.float32)
+        )
+    assert not os.path.exists(copy)
 
 
 def test_pyvsag_analyze_groundtruth_cache_with_save_groundtruth(workdir, tmp_path):
