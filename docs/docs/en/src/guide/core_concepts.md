@@ -101,7 +101,7 @@ VSAG enforces a universal **"smaller distance = closer match"** convention acros
 Keep three rules in mind when choosing and evaluating metrics:
 
 - **`metric_type` is immutable**: an index fixes its metric at creation time; `l2`, `ip`, and `cosine` cannot be switched at query time or when reloading snapshots.
-- **Modality constraints**: dense indexes (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) support `l2`, `ip`, and `cosine`. Sparse indexes ([SINDI_V2](../indexes/sindi_v2.md), `sindi`) and multi-vector indexes ([SIMQ](../indexes/simq.md), `warp`) require `metric_type: "ip"`.
+- **Modality constraints**: dense indexes (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) support `l2`, `ip`, and `cosine`. Sparse indexes ([SINDI_V2](../indexes/sindi_v2.md), `sindi`) and [SIMQ](../indexes/simq.md) require `metric_type: "ip"`; [WARP](../indexes/warp.md) supports `ip` and `l2`.
 - **Ground-truth alignment**: when computing recall or comparing against external libraries that output raw inner products, cosine similarities, or unsquared L2 norms, convert thresholds and reference scores to `L2Sqr`, `1 - dot`, or `1 - cos` first.
 
 ## Quantization and reorder pipeline

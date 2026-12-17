@@ -101,7 +101,7 @@ VSAG 在 `KnnSearch`、[范围搜索](../advanced/range_search.md)的 `radius` �
 选型与评测时需注意以下三条规则：
 
 - **`metric_type` 创建后不可变**：距离度量在创建索引时固定，查询阶段或加载快照后均无法在 `l2`、`ip` 与 `cosine` 之间切换。
-- **索引模态约束**：稠密索引（`hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`brute_force`）支持 `l2`、`ip` 与 `cosine`；稀疏索引（[SINDI_V2](../indexes/sindi_v2.md)、`sindi`）与多向量索引（[SIMQ](../indexes/simq.md)、`warp`）仅支持 `metric_type: "ip"`。
+- **索引模态约束**：稠密索引（`hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`brute_force`）支持 `l2`、`ip` 与 `cosine`；稀疏索引（[SINDI_V2](../indexes/sindi_v2.md)、`sindi`）与 [SIMQ](../indexes/simq.md) 仅支持 `metric_type: "ip"`，而 [WARP](../indexes/warp.md) 支持 `ip` 与 `l2`。
 - **评测真值对齐**：与其他直接输出原始内积、余弦相似度或开方欧氏距离的工具对比召回率时，需先将参考分数和过滤阈值换算为 `L2Sqr`、`1 - dot` 或 `1 - cos`。
 
 ## 量化与重排流水线
