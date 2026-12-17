@@ -227,6 +227,14 @@ against a stable index without concurrent add or remove operations.
 | `build_cache_hit_rate` | Fraction of nodes warm-started from an imported cache during the last `Build()`; emits a `skipped_reason` when the index was not built from a cache imported via `ImportCache()` |
 | `build_cache_hit_nodes` / `build_cache_missed_nodes` | Node counts behind `build_cache_hit_rate` (only present when the index was built from an imported cache) |
 
+`HGraph::GetStats()` runs a fused directed BFS and degree pass over the bottom graph, computes
+base ground truth in L2-sized candidate blocks, reuses the first sample's exact distances inside
+the duplicate-ratio sieve with a flat CSR layout, and memoizes quantization error and inversion
+rate per call. When the index is configured with `build_thread_count > 1` on a default thread
+pool, large scans parallelize on the index's existing thread pool without modifying search or
+build hot paths or retaining stale state across calls. To reproduce `HGraph::GetStats()` stage
+profiling and latency benchmarks locally, build and run `examples/cpp/hgraph_getstats_benchmark.cpp`.
+
 #### Pyramid metrics
 
 | Metric | Meaning |
