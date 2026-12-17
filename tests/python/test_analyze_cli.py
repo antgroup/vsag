@@ -1966,6 +1966,44 @@ def test_pyvsag_analyze_fvecs_and_float64_base(workdir, tmp_path):
         assert _stable_analysis(json.loads(result.stdout)) == expected
 
 
+def test_read_float32_base_rejects_lossy_or_reinterpreted_npy(tmp_path):
+    from pyvsag.analyze import _cli
+
+    base = _dataset()[0]
+    for dtype in ("uint16", "int64"):
+        path = tmp_path / ("base_%s.npy" % dtype)
+        np.save(str(path), np.ones((4, DIM), dtype=dtype))
+        with pytest.raises(ValueError, match="dtype mismatch: the base stores %s" % dtype):
+            _cli._read_float32_base(str(path), DIM)
+    swapped = tmp_path / "base_be.npy"
+    np.save(str(swapped), base.astype(">f4"))
+    array, native = _cli._read_float32_base(str(swapped), DIM)
+    assert not native and array.dtype == np.dtype(np.float32)
+    np.testing.assert_array_equal(array, base)
+
+
+@pytest.mark.parametrize("dtype", [dtype for dtype, _ in HALF_DTYPES])
+def test_pyvsag_analyze_samples_half_precision_index(half_workdir, tmp_path, dtype):
+    base_path = tmp_path / "base.bin"
+    write_vectors(str(base_path), _dataset()[0])
+    result = _pyvsag(
+        "analyze",
+        str(half_workdir / (dtype + ".bin")),
+        "-b",
+        str(base_path),
+        "--sample",
+        "5",
+        "--no-cache",
+        "-f",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["index"]["data_type"] == dtype
+    assert payload["analysis_meta"]["query_source"] == "base_sample"
+    assert _recall(payload) > 0
+
+
 def test_analyzer_base_decodes_only_non_dense_files(workdir, tmp_path):
     import contextlib
 

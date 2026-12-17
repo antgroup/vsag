@@ -723,18 +723,35 @@ _INT8_QUERY_ERROR = (
 )
 
 
+#: ``.npy`` base dtypes that convert to float32 without loss and are cast on read.
+_CASTABLE_NPY_BASE_DTYPES = tuple(
+    np.dtype(name) for name in ("float16", "float64", "int8", "uint8")
+)
+
+
 def _read_float32_base(path, dim):
     """Return ``(array, native)`` for the base file at ``path``.
 
-    ``array`` is the base as a float32 matrix, the native analyzer's base format:
-    other numeric dtypes (``.npy`` int8 or float64, ``.bvecs``/``.ivecs`` integers)
-    are cast to float32. ``native`` tells whether the native analyzer reads ``path``
-    directly (the VSAG dense layout).
+    ``array`` is the base as a float32 matrix, the native analyzer's base format.
+    ``.npy`` files storing float16, float64, int8 or uint8 are cast to float32;
+    ``.bvecs``/``.ivecs`` integers are converted only when every value is exact in
+    float32. Any other stored dtype (for example a ``uint16`` bfloat16 bit pattern)
+    is rejected rather than reinterpreted. ``native`` tells whether the native
+    analyzer reads ``path`` directly (the VSAG dense layout).
     """
-    native = detect_format(path) == "vsag_dense"
-    if native:
-        return read_vectors(path, kind="dense", dtype="float32", dim=dim), True
-    array = read_vectors(path, kind=detect_format(path), dim=dim)
+    format_name = detect_format(path)
+    if format_name != "npy":
+        kind = "dense" if format_name == "vsag_dense" else format_name
+        array = read_vectors(path, kind=kind, dtype="float32", dim=dim)
+        return array, format_name == "vsag_dense"
+    array = read_vectors(path, kind="npy", dim=dim)
+    stored = array.dtype.newbyteorder("=")
+    if stored != np.dtype(np.float32) and stored not in _CASTABLE_NPY_BASE_DTYPES:
+        raise ValueError(
+            "%s: dtype mismatch: the base stores %s, but the analyzer base must be "
+            "float32 (float16, float64, int8 and uint8 .npy files are converted)"
+            % (path, array.dtype.name)
+        )
     return np.ascontiguousarray(array, dtype=np.float32), False
 
 
