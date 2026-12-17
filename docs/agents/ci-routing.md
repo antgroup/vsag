@@ -11,7 +11,9 @@ The multi-job team workflow is under validation. Its storage and runner prerequi
 
 The router runs without checking out PR code. It resolves the canonical repository's `main` commit and reads `.github/ci-routing.json` and `.github/maintainers.json` at that exact commit. Personal forks are supported; eligibility depends on the PR author, not the actor who starts or reruns CI. The maintainer policy was supplied in [PR #3146](https://github.com/antgroup/vsag/pull/3146); the routing configuration is supplied separately in [PR #3150](https://github.com/antgroup/vsag/pull/3150).
 
-The live PR must be open and its head/base commits must match the event. Missing or malformed policy, API errors, stale events, an invalid image, or a disabled switch select community CI. Labels do not affect routing. Manual workflow dispatches also select community CI.
+The live PR must be open and match the event's target repository, target branch and head commit. If only the base SHA changes while a PR waits for approval on `main`, the router logs both base SHAs and continues checking the current Team policy. The run keeps its original test merge and Team still verifies the workflow digests for that merge. Other branches require an exact base SHA match.
+
+The **Select CI route** job logs the reason for falling back to community CI. Missing or malformed policy, API errors, stale events, an invalid image, or a disabled switch select community CI. Labels do not affect routing. Manual workflow dispatches also select community CI.
 
 Routing is not an authorization boundary against modified workflow files. Keep **Require approval for all outside collaborators** enabled and review workflow changes before approving execution. Approval automation is outside this change. Do not use `pull_request_target` to build PR code.
 
