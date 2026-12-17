@@ -91,11 +91,15 @@ tsan:                    ## Build with ThreadSanitizer option.
 	cmake ${VSAG_CMAKE_ARGS} -B${DEBUG_BUILD_DIR} -DCMAKE_BUILD_TYPE=Sanitize -DENABLE_ASAN=OFF -DENABLE_TSAN=ON -DENABLE_CCACHE=ON -DENABLE_TESTS=ON -DENABLE_MOCKIMPL=ON
 	cmake --build ${DEBUG_BUILD_DIR} --parallel ${COMPILE_JOBS}
 
+# Default OpenBLAS to single-threaded execution under TSan to avoid false-positive
+# data races from uninstrumented libopenblas worker threads.
+TSAN_OPENBLAS_ENV := OPENBLAS_NUM_THREADS=$${OPENBLAS_NUM_THREADS:-1}
+
 .PHONY: test_tsan
 test_tsan: tsan          ## Run unit tests with ThreadSanitizer option.
-	./build/tests/unittests -d yes ${UT_FILTER} --allow-running-no-tests ${UT_SHARD}
-	./build/tests/functests -d yes ${UT_FILTER} --allow-running-no-tests ${UT_SHARD}
-	./build/mockimpl/tests_mockimpl -d yes ${UT_FILTER} --allow-running-no-tests ${UT_SHARD}
+	$(TSAN_OPENBLAS_ENV) ./build/tests/unittests -d yes ${UT_FILTER} --allow-running-no-tests ${UT_SHARD}
+	$(TSAN_OPENBLAS_ENV) ./build/tests/functests -d yes ${UT_FILTER} --allow-running-no-tests ${UT_SHARD}
+	$(TSAN_OPENBLAS_ENV) ./build/mockimpl/tests_mockimpl -d yes ${UT_FILTER} --allow-running-no-tests ${UT_SHARD}
 
 .PHONY: clean
 clean:                   ## Clear build/ directory.
@@ -134,8 +138,8 @@ test_asan_parallel: asan ## Run unit tests parallel with AddressSanitizer option
 
 .PHONY: test_tsan_parallel
 test_tsan_parallel: tsan ## Run unit tests parallel with ThreadSanitizer option.
-	@./scripts/testing/test_parallel_bg.sh
-	./build/mockimpl/tests_mockimpl -d yes ${UT_FILTER} --allow-running-no-tests ${UT_SHARD}
+	@$(TSAN_OPENBLAS_ENV) ./scripts/testing/test_parallel_bg.sh
+	$(TSAN_OPENBLAS_ENV) ./build/mockimpl/tests_mockimpl -d yes ${UT_FILTER} --allow-running-no-tests ${UT_SHARD}
 
 ##
 ## ================ distribution ================
