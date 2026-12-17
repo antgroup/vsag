@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <random>
+#include <unordered_map>
 #include <vector>
 
 #include "impl/allocator/safe_allocator.h"
@@ -26,6 +28,7 @@
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
 #include "unittest.h"
+#include "utils/half_input.h"
 #include "vsag_exception.h"
 
 namespace {
@@ -279,4 +282,224 @@ TEST_CASE("EMeans TrainingRows FP16 BF16 and dim-mismatch validation", "[ut][EMe
     // Non-positive cluster dim throw
     vsag::EMeansCluster bad_dim_cluster(0, allocator.get());
     REQUIRE_THROWS_AS(bad_dim_cluster.Run(k, fp16_rows, 3, nullptr, 1U), vsag::VsagException);
+}
+
+namespace {
+
+class PeakTrackingAllocator : public vsag::Allocator {
+public:
+    explicit PeakTrackingAllocator(vsag::Allocator* inner) : inner_(inner) {
+    }
+
+    std::string
+    Name() override {
+        return "PeakTrackingAllocator";
+    }
+
+    void*
+    Allocate(size_t size) override {
+        void* ptr = inner_->Allocate(size);
+        if (ptr != nullptr) {
+            std::lock_guard<std::mutex> lock(mu_);
+            sizes_[ptr] = size;
+            current_ += size;
+            peak_ = std::max(peak_, current_);
+            max_single_alloc_ = std::max(max_single_alloc_, size);
+        }
+        return ptr;
+    }
+
+    void
+    Deallocate(void* p) override {
+        if (p == nullptr) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            auto it = sizes_.find(p);
+            if (it != sizes_.end()) {
+                current_ -= it->second;
+                sizes_.erase(it);
+            }
+        }
+        inner_->Deallocate(p);
+    }
+
+    void*
+    Reallocate(void* p, size_t size) override {
+        void* next = inner_->Reallocate(p, size);
+        if (next != nullptr) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (p != nullptr) {
+                auto it = sizes_.find(p);
+                if (it != sizes_.end()) {
+                    current_ -= it->second;
+                    sizes_.erase(it);
+                }
+            }
+            sizes_[next] = size;
+            current_ += size;
+            peak_ = std::max(peak_, current_);
+            max_single_alloc_ = std::max(max_single_alloc_, size);
+        }
+        return next;
+    }
+
+    uint64_t
+    PeakBytes() const {
+        return peak_;
+    }
+
+    uint64_t
+    MaxSingleAllocBytes() const {
+        return max_single_alloc_;
+    }
+
+private:
+    vsag::Allocator* inner_;
+    std::mutex mu_;
+    std::unordered_map<void*, uint64_t> sizes_;
+    uint64_t current_{0};
+    uint64_t peak_{0};
+    uint64_t max_single_alloc_{0};
+};
+
+}  // namespace
+
+TEST_CASE("EMeans RunFP16 matches decoded FP32 across budgets and non-aligned dims",
+          "[ut][EMeansCluster]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const int32_t dim = GENERATE(7, 33, 131);
+    const uint64_t count = 517;  // non-multiple of batch_size (tail batch)
+    const uint32_t k = 17;
+    const uint64_t batch_size = 64;
+    const uint32_t seed = 2026;
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    std::vector<uint16_t> fp16(count * static_cast<uint64_t>(dim));
+    std::vector<float> decoded(fp16.size());
+    for (uint64_t i = 0; i < fp16.size(); ++i) {
+        fp16[i] = vsag::generic::FloatToFP16(dist(rng));
+        decoded[i] = vsag::half_input::FP16ToFloat(fp16[i]);
+    }
+
+    vsag::EMeansCluster ref(dim, allocator.get());
+    double ref_err = 0.0;
+    auto ref_labels = ref.Run(k, decoded.data(), count, 3, &ref_err, seed, batch_size);
+
+    // 1. Default workspace budget (chunk_rows >= batch_size): exact parity.
+    vsag::EMeansCluster fp16_default(dim, allocator.get());
+    double def_err = 0.0;
+    auto def_labels = fp16_default.RunFP16(k, fp16.data(), count, 3, &def_err, seed, batch_size);
+    REQUIRE(def_labels == ref_labels);
+    REQUIRE(std::abs(def_err - ref_err) <= 1e-6 * std::max(1.0, std::abs(ref_err)));
+    for (uint64_t i = 0; i < static_cast<uint64_t>(k) * static_cast<uint64_t>(dim); ++i) {
+        REQUIRE(std::abs(fp16_default.k_centroids_[i] - ref.k_centroids_[i]) <= 1e-5F);
+    }
+
+    // 2. Tight workspace budget forcing sub-chunking within every mini-batch (chunk_rows < batch)
+    // while keeping chunk_rows >= 16 so AMX/SGEMM backend matches batch_size=64.
+    const uint64_t tight_budget = 16ULL * (static_cast<uint64_t>(dim) + k) * sizeof(float);
+    const auto ws = vsag::EMeansCluster::PlanMixedPrecisionWorkspace(count, k, dim, tight_budget);
+    REQUIRE(ws.chunk_rows == 16);
+    REQUIRE(ws.total_scratch_bytes <= tight_budget);
+
+    vsag::EMeansCluster fp16_tight(dim, allocator.get());
+    double tight_err = 0.0;
+    auto tight_labels = fp16_tight.RunFP16(
+        k, fp16.data(), count, 3, &tight_err, seed, batch_size, 0.0, tight_budget);
+    REQUIRE(tight_labels.size() == count);
+    REQUIRE(std::abs(tight_err - ref_err) <= 1e-3 * std::max(1.0, std::abs(ref_err)));
+    for (uint64_t i = 0; i < static_cast<uint64_t>(k) * static_cast<uint64_t>(dim); ++i) {
+        REQUIRE(std::abs(fp16_tight.k_centroids_[i] - ref.k_centroids_[i]) <= 1e-2F);
+    }
+}
+
+TEST_CASE("EMeans RunFP16 covers edge cases, invalid params, and non-finite inputs",
+          "[ut][EMeansCluster]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const int32_t dim = 19;
+
+    // Duplicate vectors, zero vectors, k=1, and k=N.
+    {
+        std::vector<uint16_t> zeros(32ULL * dim, 0);
+        vsag::EMeansCluster cluster(dim, allocator.get());
+        double err = -1.0;
+        auto labels = cluster.RunFP16(1, zeros.data(), 32, 3, &err, 7U, 10);
+        REQUIRE(labels.size() == 32);
+        REQUIRE(err == 0.0);
+        for (int l : labels) {
+            REQUIRE(l == 0);
+        }
+
+        // k = N on duplicate/distinct rows.
+        std::vector<uint16_t> dup(12ULL * dim, vsag::generic::FloatToFP16(1.5F));
+        auto labels_kn = cluster.RunFP16(12, dup.data(), 12, 2, &err, 7U, 5);
+        REQUIRE(labels_kn.size() == 12);
+        REQUIRE(std::isfinite(err));
+        for (uint64_t i = 0; i < 12ULL * dim; ++i) {
+            REQUIRE(std::isfinite(cluster.k_centroids_[i]));
+        }
+    }
+
+    // Invalid parameters & non-finite inputs preserve previous k_centroids_.
+    {
+        std::vector<uint16_t> valid(16ULL * dim, vsag::generic::FloatToFP16(0.5F));
+        vsag::EMeansCluster cluster(dim, allocator.get());
+        cluster.RunFP16(4, valid.data(), 16, 2, nullptr, 11U, 8);
+        std::vector<float> saved(cluster.k_centroids_, cluster.k_centroids_ + 4ULL * dim);
+
+        REQUIRE_THROWS_AS(cluster.RunFP16(0, valid.data(), 16), vsag::VsagException);
+        REQUIRE_THROWS_AS(cluster.RunFP16(4, nullptr, 16), vsag::VsagException);
+        REQUIRE_THROWS_AS(cluster.RunFP16(4, valid.data(), 0), vsag::VsagException);
+        REQUIRE_THROWS_AS(cluster.RunFP16(32, valid.data(), 16), vsag::VsagException);
+        REQUIRE_THROWS_AS(cluster.RunFP16(4, valid.data(), 16, 0), vsag::VsagException);
+        REQUIRE_THROWS_AS(cluster.RunFP16(4, valid.data(), 16, 2, nullptr, 1U, 0, 1.5),
+                          vsag::VsagException);
+
+        // NaN, +Inf, -Inf in tail row must all be rejected cleanly without mutating centroids.
+        for (uint16_t bad_bits : {uint16_t{0x7E00}, uint16_t{0x7C00}, uint16_t{0xFC00}}) {
+            auto bad = valid;
+            bad.back() = bad_bits;
+            REQUIRE_THROWS_AS(cluster.RunFP16(4, bad.data(), 16, 2, nullptr, 11U, 8),
+                              vsag::VsagException);
+            REQUIRE(std::equal(saved.begin(), saved.end(), cluster.k_centroids_));
+        }
+    }
+}
+
+TEST_CASE("EMeans RunFP16 scratch memory stays bounded as N grows", "[ut][EMeansCluster]") {
+    auto base_alloc = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const int32_t dim = 128;
+    const uint32_t k = 64;
+    const uint64_t fixed_budget = 512ULL << 10;  // 512 KiB
+
+    std::vector<uint64_t> non_on_overhead;
+    for (uint64_t count : {uint64_t{4096}, uint64_t{16384}, uint64_t{65536}}) {
+        std::vector<uint16_t> fp16(count * static_cast<uint64_t>(dim),
+                                   vsag::generic::FloatToFP16(0.25F));
+        PeakTrackingAllocator tracker(base_alloc.get());
+        {
+            vsag::EMeansCluster cluster(dim, &tracker);
+            auto labels =
+                cluster.RunFP16(k, fp16.data(), count, 2, nullptr, 42U, 2048, 0.0, fixed_budget);
+            REQUIRE(labels.size() == count);
+        }
+        // Full FP32 expansion alone would be count * dim * 4 bytes (33.5 MiB at N=65536).
+        const uint64_t full_fp32_bytes = count * static_cast<uint64_t>(dim) * sizeof(float);
+        // Existing O(N) buffers are order (8*N) + last_labels (4*N) + labels (4*N) = 16*N.
+        const uint64_t known_on_bytes = count * (sizeof(uint64_t) + 2 * sizeof(int32_t));
+        REQUIRE(tracker.PeakBytes() < known_on_bytes + fixed_budget + (2ULL << 20));
+        if (count >= 16384) {
+            REQUIRE(tracker.PeakBytes() < full_fp32_bytes);
+            REQUIRE(tracker.MaxSingleAllocBytes() <=
+                    std::max(count * sizeof(uint64_t), fixed_budget));
+        }
+        non_on_overhead.push_back(tracker.PeakBytes() > known_on_bytes
+                                      ? tracker.PeakBytes() - known_on_bytes
+                                      : 0ULL);
+    }
+    // Scratch overhead (beyond O(N) order/labels) must not grow linearly with N (16x growth).
+    REQUIRE(non_on_overhead[2] <= non_on_overhead[0] + (128ULL << 10));
 }

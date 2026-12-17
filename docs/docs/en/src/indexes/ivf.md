@@ -388,3 +388,23 @@ normal timeout with partial results, not necessarily a complete scan. Counts and
 elapsed time are sampled only at worker, bucket and batch boundaries, not per
 candidate. Diagnostics still perturb execution; use selectively. No claim of
 zero overhead or zero regression when disabled is implied.
+
+## Bounded-Memory FP16 Mixed-Precision E-Means Training
+
+`vsag::EMeansCluster::RunFP16` trains FP32 cluster centroids directly from raw IEEE 754 FP16
+(`uint16_t` bit-pattern) row-major vectors without materializing an `N x D` FP32 copy of the
+training matrix:
+
+- **Mixed precision**: source vectors stay in FP16; centroids, vector accumulation, and returned
+  centroids remain in FP32, while EMA cluster counts stay in `double`.
+- **Bounded scratch memory**: FP16-to-FP32 conversion (`chunk_rows * dim * 4` bytes) and the
+  nearest-centroid distance matrix (`chunk_rows * k * 4` bytes) share a single reusable workspace
+  capped by `workspace_budget_bytes` (default `128 MiB`, inspectable via
+  `EMeansCluster::PlanMixedPrecisionWorkspace`). Even when `batch_size > chunk_rows`, mini-batch
+  boundaries and EMA updates are preserved by accumulating across sub-chunks. Both last-epoch-mean
+  finalization and final full reassignment stream through the same bounded workspace.
+- **Separate `O(N)` metadata**: existing `O(N)` shuffle indices (`8 * N` bytes) and label buffers
+  (`8 * N` bytes total for last-epoch and output labels) remain and scale linearly with `N`.
+- **Validation**: invalid parameters and non-finite (`NaN` / `Inf`) FP16 inputs throw
+  `VsagException(ErrorType::INVALID_ARGUMENT)` without modifying previously trained centroids.
+- **Reproducible benchmark**: see `examples/cpp/emeans_fp16_benchmark.cpp`.
