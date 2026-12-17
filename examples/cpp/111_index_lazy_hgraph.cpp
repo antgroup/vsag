@@ -75,7 +75,10 @@ main() {
     std::vector<int64_t> small_ids;
     std::vector<float> small_vectors;
     auto small_batch = MakeDataset(0, 100, dim, small_ids, small_vectors);
-    index->Add(small_batch);
+    if (auto add_result = index->Add(small_batch); not add_result.has_value()) {
+        std::cerr << "Add small batch failed: " << add_result.error().message << std::endl;
+        return 1;
+    }
     std::cout << "After small Add(), LazyHGraph contains: " << index->GetNumElements()
               << " vectors; it remains in its low-overhead FLAT phase." << std::endl;
 
@@ -83,7 +86,10 @@ main() {
     std::vector<float> grow_vectors;
     auto grow_batch = MakeDataset(
         100, transition_threshold - small_batch->GetNumElements(), dim, grow_ids, grow_vectors);
-    index->Add(grow_batch);
+    if (auto add_result = index->Add(grow_batch); not add_result.has_value()) {
+        std::cerr << "Add grow batch failed: " << add_result.error().message << std::endl;
+        return 1;
+    }
     std::cout << "After reaching transition_threshold, LazyHGraph contains: "
               << index->GetNumElements() << " vectors and has converted to HGraph internally."
               << std::endl;
