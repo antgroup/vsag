@@ -515,6 +515,11 @@ jobs:
           name: test_x86-${{ github.run_id }}-tsan
           path: ./build/
       - name: Run TSAN tests
+        env:
+          # Uninstrumented system libopenblas.so.0 internal worker threads trigger TSan
+          # false positives in sgemm_beta_* / blas_thread_init during PiPNN and
+          # IVF/KMeans concurrent tests (matches main's tsan-build-and-test-test-tsan).
+          OPENBLAS_NUM_THREADS: "1"
         run: |
           echo race:libomp.so > omp.supp
           echo race:libomp.so.5 >> omp.supp

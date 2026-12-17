@@ -204,5 +204,62 @@ class SimdTestCleanupTest(TsanCleanupTest):
     job_name = "test_asan_simd"
 
 
+class TsanOpenblasWorkflowTest(unittest.TestCase):
+    def test_openblas_tsan_workflows_pin_openblas_num_threads(self) -> None:
+        checked = set()
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            text = workflow.read_text(encoding="utf-8")
+            for job_name in re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):$", text):
+                body = job_text(workflow, job_name)
+                step = re.search(
+                    r"(?ms)^      - name: Run TSAN tests\n(?P<body>.*?)(?=^      - |\Z)",
+                    body,
+                )
+                if step is None:
+                    continue
+                image_match = re.search(
+                    r"(?m)^\s+image:\s+(vsaglib/vsag:[^\s]+)", body
+                )
+                if image_match is None or "openblas" not in image_match.group(1):
+                    continue
+                checked.add((workflow.name, job_name))
+                with self.subTest(workflow=workflow.name, job=job_name):
+                    env_block = re.search(
+                        r"(?ms)^        env:\n(?P<env>(?:          [^\n]*\n|\s*\n)*)",
+                        step.group("body"),
+                    )
+                    self.assertIsNotNone(
+                        env_block,
+                        f"{workflow.name}:{job_name} Run TSAN tests step must define env:",
+                    )
+                    self.assertRegex(
+                        env_block.group("env"),
+                        r'(?m)^          OPENBLAS_NUM_THREADS:\s*"1"\s*$',
+                    )
+
+        self.assertEqual(
+            checked,
+            {("pr-ci.yml", "test_tsan"), ("main-ci.yml", "test_tsan")},
+        )
+        daily_tsan = job_text(ROOT / ".github/workflows/daily_test.yml", "daily_test_tsan")
+        self.assertIn("image: vsaglib/vsag:ci-v1.0-mkl", daily_tsan)
+
+    def test_makefile_tsan_targets_default_openblas_num_threads(self) -> None:
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn(
+            "TSAN_OPENBLAS_ENV := OPENBLAS_NUM_THREADS=$${OPENBLAS_NUM_THREADS:-1}",
+            makefile,
+        )
+        for target in ("test_tsan", "test_tsan_parallel"):
+            with self.subTest(target=target):
+                match = re.search(
+                    rf"(?ms)^{re.escape(target)}:[^\n]*\n(?P<recipe>(?:\t[^\n]*\n)+)",
+                    makefile,
+                )
+                self.assertIsNotNone(match)
+                for line in match.group("recipe").splitlines():
+                    self.assertIn("$(TSAN_OPENBLAS_ENV)", line)
+
+
 if __name__ == "__main__":
     unittest.main()
