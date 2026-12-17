@@ -580,7 +580,7 @@ HGraphAnalyzer::ensure_graph_structure() {
             next.clear();
 
             const uint64_t workers =
-                frontier_size >= kParallelBfsThreshold
+                (hgraph_->bottom_graph_->InMemory() and frontier_size >= kParallelBfsThreshold)
                     ? get_parallel_worker_count(frontier_size, kParallelBfsMinPerWorker)
                     : 1;
             if (workers <= 1) {
@@ -674,7 +674,9 @@ HGraphAnalyzer::ensure_graph_structure() {
     if (not remaining.empty()) {
         const uint64_t rem_count = remaining.size();
         const uint64_t workers =
-            rem_count >= 4096 ? get_parallel_worker_count(rem_count, 1024) : 1;
+            (hgraph_->bottom_graph_->InMemory() and rem_count >= 4096)
+                ? get_parallel_worker_count(rem_count, 1024)
+                : 1;
         if (workers <= 1) {
             for (const auto node : remaining) {
                 neighbors.clear();
@@ -991,7 +993,8 @@ HGraphAnalyzer::GetDuplicateRatio() {
         const auto* query_ptr = base_sample_datas_.data() + q * dim_;
 
         Vector<float> dists(total_candidates, allocator_);
-        const uint64_t dist_workers = get_parallel_worker_count(total_candidates, 8192);
+        const uint64_t dist_workers =
+            codes->InMemory() ? get_parallel_worker_count(total_candidates, 8192) : 1;
         if (dist_workers <= 1) {
             auto comp = codes->FactoryComputer(query_ptr);
             codes->Query(dists.data(), comp, group_ids.data(), total_candidates);
@@ -1387,7 +1390,11 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
 
     FlattenInterfacePtr codes = exact_base == nullptr ? select_precise_codes() : nullptr;
     constexpr uint64_t kBlockSize = 4096;
-    const bool allow_parallel = (filter == nullptr);
+    constexpr uint64_t kQueryTileSize = 16;
+    // Reader-backed FlattenDataCell::Query may dispatch AsyncRead callbacks onto the same index
+    // pool; keep non-in-memory scans inline on the caller thread so pool workers cannot deadlock.
+    const bool codes_parallel_safe = exact_base != nullptr or codes->InMemory();
+    const bool allow_parallel = (filter == nullptr) and codes_parallel_safe;
     const uint64_t workers =
         allow_parallel ? get_parallel_worker_count(candidate_count, kBlockSize * 2) : 1;
 
@@ -1404,159 +1411,174 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
         removed_mask != nullptr and removed_mask->size() == candidate_count;
     const bool capture_q0 = exact_base == nullptr and capture_q0_distances != nullptr and
                             capture_q0_distances->size() == candidate_count;
-
-    if (workers <= 1) {
-        std::vector<DistHeapPtr> heaps(sample_size);
-        std::vector<ComputerInterfacePtr> comps;
-        if (exact_base == nullptr) {
-            comps.reserve(sample_size);
-        }
-        for (uint64_t q = 0; q < sample_size; ++q) {
-            heaps[q] = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
-            if (exact_base == nullptr) {
-                comps.push_back(codes->FactoryComputer(sample_datas.data() + q * dim_));
-            }
-        }
-
-        Vector<InnerIdType> ids_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
-        Vector<float> dists_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
-        const auto dim = static_cast<uint64_t>(dim_);
-
-        for (uint64_t block_begin = 0; block_begin < candidate_count; block_begin += kBlockSize) {
-            const uint64_t block_end =
-                std::min<uint64_t>(block_begin + kBlockSize, candidate_count);
-            const uint64_t block_len = block_end - block_begin;
-            if (exact_base == nullptr) {
-                for (uint64_t k = 0; k < block_len; ++k) {
-                    ids_block[k] = static_cast<InnerIdType>(block_begin + k);
-                }
-            }
-            for (uint64_t q = 0; q < sample_size; ++q) {
-                if (exact_base == nullptr) {
-                    codes->Query(dists_block.data(), comps[q], ids_block.data(), block_len);
-                    if (q == 0 and capture_q0) {
-                        std::memcpy(capture_q0_distances->data() + block_begin,
-                                    dists_block.data(),
-                                    block_len * sizeof(float));
-                    }
-                    for (uint64_t k = 0; k < block_len; ++k) {
-                        const uint64_t j = block_begin + k;
-                        if (has_removed_mask and (*removed_mask)[j] != 0U) {
-                            continue;
-                        }
-                        if (filter != nullptr and not filter->CheckValid(static_cast<int64_t>(j))) {
-                            continue;
-                        }
-                        push_candidate(heaps[q], dists_block[k], static_cast<InnerIdType>(j));
-                    }
-                } else {
-                    const float* query_vec = exact_queries.data() + q * dim;
-                    for (uint64_t j = block_begin; j < block_end; ++j) {
-                        if (has_removed_mask and (*removed_mask)[j] != 0U) {
-                            continue;
-                        }
-                        if (filter != nullptr and not filter->CheckValid(static_cast<int64_t>(j))) {
-                            continue;
-                        }
-                        const float dist = exact_distance(query_vec, base_vectors + j * dim);
-                        push_candidate(heaps[q], dist, static_cast<InnerIdType>(j));
-                    }
-                }
-            }
-        }
-        for (uint64_t q = 0; q < sample_size; ++q) {
-            ground_truth.insert({sample_ids[q], heaps[q]});
-        }
-        return;
-    }
-
-    // Parallel candidate-blocked ground-truth scan: queries share each L2-sized candidate block.
-    std::vector<std::vector<DistHeapPtr>> worker_heaps(workers);
-    for (uint64_t w = 0; w < workers; ++w) {
-        worker_heaps[w].resize(sample_size);
-        for (uint64_t q = 0; q < sample_size; ++q) {
-            worker_heaps[w][q] = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
-        }
-    }
-
-    std::atomic<uint64_t> next_block{0};
     const auto dim = static_cast<uint64_t>(dim_);
-    {
-        std::vector<std::future<void>> futures;
-        futures.reserve(workers);
-        FutureJoinGuard guard(futures);
-        for (uint64_t w = 0; w < workers; ++w) {
-            futures.emplace_back(hgraph_->thread_pool_->GeneralEnqueue([&, w]() {
-                std::vector<ComputerInterfacePtr> comps;
+
+    // Tile queries so both serial and parallel paths hold at most kQueryTileSize query computers
+    // and worker heaps at once, bounding memory even for large AnalyzeIndexBySearch query batches.
+    for (uint64_t q_begin = 0; q_begin < sample_size; q_begin += kQueryTileSize) {
+        const uint64_t tile_len = std::min<uint64_t>(kQueryTileSize, sample_size - q_begin);
+
+        if (workers <= 1) {
+            std::vector<DistHeapPtr> heaps(tile_len);
+            std::vector<ComputerInterfacePtr> comps;
+            if (exact_base == nullptr) {
+                comps.reserve(tile_len);
+            }
+            for (uint64_t t = 0; t < tile_len; ++t) {
+                const uint64_t q = q_begin + t;
+                heaps[t] = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
                 if (exact_base == nullptr) {
-                    comps.reserve(sample_size);
-                    for (uint64_t q = 0; q < sample_size; ++q) {
-                        comps.push_back(codes->FactoryComputer(sample_datas.data() + q * dim));
+                    comps.push_back(codes->FactoryComputer(sample_datas.data() + q * dim));
+                }
+            }
+
+            Vector<InnerIdType> ids_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
+            Vector<float> dists_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
+
+            for (uint64_t block_begin = 0; block_begin < candidate_count;
+                 block_begin += kBlockSize) {
+                const uint64_t block_end =
+                    std::min<uint64_t>(block_begin + kBlockSize, candidate_count);
+                const uint64_t block_len = block_end - block_begin;
+                if (exact_base == nullptr) {
+                    for (uint64_t k = 0; k < block_len; ++k) {
+                        ids_block[k] = static_cast<InnerIdType>(block_begin + k);
                     }
                 }
-                Vector<InnerIdType> ids_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
-                Vector<float> dists_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
-                auto& local_heaps = worker_heaps[w];
-
-                while (true) {
-                    const uint64_t block_begin =
-                        next_block.fetch_add(kBlockSize, std::memory_order_relaxed);
-                    if (block_begin >= candidate_count) {
-                        break;
-                    }
-                    const uint64_t block_end =
-                        std::min<uint64_t>(block_begin + kBlockSize, candidate_count);
-                    const uint64_t block_len = block_end - block_begin;
+                for (uint64_t t = 0; t < tile_len; ++t) {
+                    const uint64_t q = q_begin + t;
                     if (exact_base == nullptr) {
-                        for (uint64_t k = 0; k < block_len; ++k) {
-                            ids_block[k] = static_cast<InnerIdType>(block_begin + k);
+                        codes->Query(dists_block.data(), comps[t], ids_block.data(), block_len);
+                        if (q == 0 and capture_q0) {
+                            std::memcpy(capture_q0_distances->data() + block_begin,
+                                        dists_block.data(),
+                                        block_len * sizeof(float));
                         }
-                    }
-                    for (uint64_t q = 0; q < sample_size; ++q) {
-                        if (exact_base == nullptr) {
-                            codes->Query(
-                                dists_block.data(), comps[q], ids_block.data(), block_len);
-                            if (q == 0 and capture_q0) {
-                                std::memcpy(capture_q0_distances->data() + block_begin,
-                                            dists_block.data(),
-                                            block_len * sizeof(float));
+                        for (uint64_t k = 0; k < block_len; ++k) {
+                            const uint64_t j = block_begin + k;
+                            if (has_removed_mask and (*removed_mask)[j] != 0U) {
+                                continue;
                             }
-                            for (uint64_t k = 0; k < block_len; ++k) {
-                                const uint64_t j = block_begin + k;
-                                if (has_removed_mask and (*removed_mask)[j] != 0U) {
-                                    continue;
-                                }
-                                push_candidate(
-                                    local_heaps[q], dists_block[k], static_cast<InnerIdType>(j));
+                            if (filter != nullptr and
+                                not filter->CheckValid(static_cast<int64_t>(j))) {
+                                continue;
                             }
-                        } else {
-                            const float* query_vec = exact_queries.data() + q * dim;
-                            for (uint64_t j = block_begin; j < block_end; ++j) {
-                                if (has_removed_mask and (*removed_mask)[j] != 0U) {
-                                    continue;
-                                }
-                                const float dist =
-                                    exact_distance(query_vec, base_vectors + j * dim);
-                                push_candidate(local_heaps[q], dist, static_cast<InnerIdType>(j));
+                            push_candidate(heaps[t], dists_block[k], static_cast<InnerIdType>(j));
+                        }
+                    } else {
+                        const float* query_vec = exact_queries.data() + q * dim;
+                        for (uint64_t j = block_begin; j < block_end; ++j) {
+                            if (has_removed_mask and (*removed_mask)[j] != 0U) {
+                                continue;
                             }
+                            if (filter != nullptr and
+                                not filter->CheckValid(static_cast<int64_t>(j))) {
+                                continue;
+                            }
+                            const float dist = exact_distance(query_vec, base_vectors + j * dim);
+                            push_candidate(heaps[t], dist, static_cast<InnerIdType>(j));
                         }
                     }
                 }
-            }));
+            }
+            for (uint64_t t = 0; t < tile_len; ++t) {
+                ground_truth.insert({sample_ids[q_begin + t], heaps[t]});
+            }
+            continue;
         }
-        guard.JoinAll();
-    }
 
-    for (uint64_t q = 0; q < sample_size; ++q) {
-        DistHeapPtr merged = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
+        // Parallel candidate-blocked scan for the current query tile.
+        std::vector<std::vector<DistHeapPtr>> worker_heaps(workers);
         for (uint64_t w = 0; w < workers; ++w) {
-            const auto& local = worker_heaps[w][q];
-            const auto* data = local->GetData();
-            for (uint64_t idx = 0; idx < local->Size(); ++idx) {
-                push_candidate(merged, data[idx].first, data[idx].second);
+            worker_heaps[w].resize(tile_len);
+            for (uint64_t t = 0; t < tile_len; ++t) {
+                worker_heaps[w][t] = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
             }
         }
-        ground_truth.insert({sample_ids[q], merged});
+
+        std::atomic<uint64_t> next_block{0};
+        {
+            std::vector<std::future<void>> futures;
+            futures.reserve(workers);
+            FutureJoinGuard guard(futures);
+            for (uint64_t w = 0; w < workers; ++w) {
+                futures.emplace_back(hgraph_->thread_pool_->GeneralEnqueue([&, w]() {
+                    std::vector<ComputerInterfacePtr> comps;
+                    if (exact_base == nullptr) {
+                        comps.reserve(tile_len);
+                        for (uint64_t t = 0; t < tile_len; ++t) {
+                            const uint64_t q = q_begin + t;
+                            comps.push_back(codes->FactoryComputer(sample_datas.data() + q * dim));
+                        }
+                    }
+                    Vector<InnerIdType> ids_block(exact_base == nullptr ? kBlockSize : 0,
+                                                  allocator_);
+                    Vector<float> dists_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
+                    auto& local_heaps = worker_heaps[w];
+
+                    while (true) {
+                        const uint64_t block_begin =
+                            next_block.fetch_add(kBlockSize, std::memory_order_relaxed);
+                        if (block_begin >= candidate_count) {
+                            break;
+                        }
+                        const uint64_t block_end =
+                            std::min<uint64_t>(block_begin + kBlockSize, candidate_count);
+                        const uint64_t block_len = block_end - block_begin;
+                        if (exact_base == nullptr) {
+                            for (uint64_t k = 0; k < block_len; ++k) {
+                                ids_block[k] = static_cast<InnerIdType>(block_begin + k);
+                            }
+                        }
+                        for (uint64_t t = 0; t < tile_len; ++t) {
+                            const uint64_t q = q_begin + t;
+                            if (exact_base == nullptr) {
+                                codes->Query(
+                                    dists_block.data(), comps[t], ids_block.data(), block_len);
+                                if (q == 0 and capture_q0) {
+                                    std::memcpy(capture_q0_distances->data() + block_begin,
+                                                dists_block.data(),
+                                                block_len * sizeof(float));
+                                }
+                                for (uint64_t k = 0; k < block_len; ++k) {
+                                    const uint64_t j = block_begin + k;
+                                    if (has_removed_mask and (*removed_mask)[j] != 0U) {
+                                        continue;
+                                    }
+                                    push_candidate(local_heaps[t],
+                                                   dists_block[k],
+                                                   static_cast<InnerIdType>(j));
+                                }
+                            } else {
+                                const float* query_vec = exact_queries.data() + q * dim;
+                                for (uint64_t j = block_begin; j < block_end; ++j) {
+                                    if (has_removed_mask and (*removed_mask)[j] != 0U) {
+                                        continue;
+                                    }
+                                    const float dist =
+                                        exact_distance(query_vec, base_vectors + j * dim);
+                                    push_candidate(
+                                        local_heaps[t], dist, static_cast<InnerIdType>(j));
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            guard.JoinAll();
+        }
+
+        for (uint64_t t = 0; t < tile_len; ++t) {
+            DistHeapPtr merged = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
+            for (uint64_t w = 0; w < workers; ++w) {
+                const auto& local = worker_heaps[w][t];
+                const auto* data = local->GetData();
+                for (uint64_t idx = 0; idx < local->Size(); ++idx) {
+                    push_candidate(merged, data[idx].first, data[idx].second);
+                }
+            }
+            ground_truth.insert({sample_ids[q_begin + t], merged});
+        }
     }
 }
 
