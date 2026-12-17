@@ -208,7 +208,7 @@ At query time, nest index-specific search settings under the index name, such as
 - `ip` returns `1 - dot(q, x)` (values can be negative when `dot(q, x) > 1`).
 - `cosine` returns `1 - cosine_similarity(q, x)`.
 
-See [Metric Semantics](../resources/metric_semantics.md) for metric details. For a single query (`NumElements(1)`), `result->GetNumElements()` is `1` and `result->GetDim()` reports the actual neighbor count (`<= k` when the index, filter, or `threshold` matches fewer items). Indexes that report `SUPPORT_BATCH_SEARCH` via `Index::CheckFeature` (`hgraph` and `ivf`) also accept batched queries (`NumElements(num_queries)`), returning a row-major `GetNumElements() x GetDim()` matrix where `hgraph` pads unfilled slots with `id = -1` and `+infinity`.
+See [Metric Semantics](core_concepts.md#metric-semantics) for metric details. For a single query (`NumElements(1)`), `result->GetNumElements()` is `1` and `result->GetDim()` reports the actual neighbor count (`<= k` when the index, filter, or `threshold` matches fewer items). Indexes that report `SUPPORT_BATCH_SEARCH` via `Index::CheckFeature` (`hgraph` and `ivf`) also accept batched queries (`NumElements(num_queries)`), returning a row-major `GetNumElements() x GetDim()` matrix where `hgraph` pads unfilled slots with `id = -1` and `+infinity`.
 
 ### Error handling
 

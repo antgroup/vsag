@@ -208,7 +208,7 @@ main() {
 - `ip` 返回 `1 - dot(q, x)`（当内积大于 `1` 时距离为负数）。
 - `cosine` 返回 `1 - cosine_similarity(q, x)`。
 
-具体计算细节见[度量语义](../resources/metric_semantics.md)。单条查询（`NumElements(1)`）返回结果的 `result->GetNumElements()` 为 `1`，`result->GetDim()` 表示实际命中数（当索引元素不足、过滤条件严格或设置了 `threshold` 时可能小于 `k`），遍历结果时应始终以 `result->GetDim()` 为上限。若索引通过 `Index::CheckFeature` 声明支持 `SUPPORT_BATCH_SEARCH`（如 `hgraph` 与 `ivf`），也可传入多条查询（`NumElements(num_queries)`），返回行优先的 `GetNumElements() x GetDim()` 矩阵，其中 `hgraph` 会用 `id = -1` 与 `+infinity` 填充未命中的槽位。
+具体计算细节见[度量语义](core_concepts.md#度量语义)。单条查询（`NumElements(1)`）返回结果的 `result->GetNumElements()` 为 `1`，`result->GetDim()` 表示实际命中数（当索引元素不足、过滤条件严格或设置了 `threshold` 时可能小于 `k`），遍历结果时应始终以 `result->GetDim()` 为上限。若索引通过 `Index::CheckFeature` 声明支持 `SUPPORT_BATCH_SEARCH`（如 `hgraph` 与 `ivf`），也可传入多条查询（`NumElements(num_queries)`），返回行优先的 `GetNumElements() x GetDim()` 矩阵，其中 `hgraph` 会用 `id = -1` 与 `+infinity` 填充未命中的槽位。
 
 ### 错误处理
 

@@ -110,7 +110,7 @@ PQFS 可用于 IVF 基础桶编码，但不能用于 flat 重排编码，因为�
   批量结果总是填充 `NumElements()`/`Dim()`。`topk > 0` 时每行的标记数是截断后的
   `min(topk, count)`，而不是请求的 ID 数量。
 - 距离的语义由建索引时设置的 `metric_type`（IP / L2 / cosine）决定，参见
-  [度量语义](../resources/metric_semantics.md)。
+  [度量语义](../guide/core_concepts.md#度量语义)。
 
 ## 缺失 ID 的处理
 

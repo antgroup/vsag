@@ -118,7 +118,7 @@ PQFS is supported as IVF base bucket encoding, not as flat reorder encoding: fla
   `NumElements() * Dim()` entries; batch results always populate `NumElements()`/`Dim()`. In top-k
   mode the per-row flag count is the truncated `min(topk, count)`, not the number of requested IDs.
 - The distance metric (IP / L2 / cosine) follows the `metric_type` chosen at index
-  construction; see [Metric Semantics](../resources/metric_semantics.md).
+  construction; see [Metric Semantics](../guide/core_concepts.md#metric-semantics).
 
 ## Missing IDs
 
