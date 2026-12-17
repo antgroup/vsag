@@ -108,7 +108,7 @@ HGraph 现有的路由层、向量存储、搜索、过滤、精排、增量 `Ad
 `tools/eval/pipnn_parallel.yaml` 会在 SIFT1M 上以相同 Recall@10 目标比较 NSW、ODescent 和
 PiPNN，并通过查询验证每一份生成的图。
 
-PiPNN 仅适用于 HGraph；Pyramid 索引不支持 `graph_type: "pipnn"`。
+Pyramid 索引同样支持通过 `graph_type: "pipnn"` 使用 PiPNN 构建。
 
 ### PiPNN 的 Alpha-CNG 剪枝和反向插边
 

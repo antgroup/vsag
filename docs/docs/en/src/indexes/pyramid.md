@@ -25,8 +25,9 @@ results.
    benefit from graph indexing — those levels still exist as passthrough
    containers, but search degrades to a scan.
 3. **Graph construction.** Each sub-graph is built with the same machinery as
-   HGraph: `nsw` insertion or `odescent` with `graph_iter_turn`,
-   `neighbor_sample_rate`, and `alpha` for pruning. Base vectors are stored in
+   HGraph: `nsw` insertion, `odescent` with `graph_iter_turn` and
+   `neighbor_sample_rate`, or parallel `pipnn` batch graph construction, with
+   `alpha` for pruning. Base vectors are stored in
    `base_quantization_type`; optional reordering keeps a high-precision copy.
 4. **Search.** Query vectors also carry a path. The search walks down the tree
    to the most specific sub-graph matching the query path and runs a graph search
@@ -86,11 +87,21 @@ Build-time parameters live under `index_param`.
 |-----------|------|---------|-------------|
 | `base_quantization_type` | string | — | Coarse storage quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `pq`, `pqfs`, `rabitq`). See the [Quantization chapter](../quantization/README.md) for per-quantizer details. |
 | `max_degree` | int | `64` | Maximum out-degree per node within a sub-graph. |
-| `graph_type` | string | `"nsw"` | `nsw` or `odescent`. |
+| `graph_type` | string | `"nsw"` | `nsw`, `odescent`, or `pipnn`. PiPNN batch-builds every constructed graph in each hierarchy. |
 | `ef_construction` | int | `400` | Candidate list size for `nsw` builds. |
-| `alpha` | float | `1.2` | Pruning factor during graph construction. |
+| `alpha` | float | `1.2` | Pruning factor during graph construction; PiPNN requires a finite value at least `1.0`. |
 | `graph_iter_turn` | int | — | ODescent iterations (effective with `graph_type: "odescent"`). |
 | `neighbor_sample_rate` | float | — | ODescent neighbor sampling rate. |
+| `pipnn_max_leaf_size` | int | `1024` | Maximum PiPNN partition leaf size. |
+| `pipnn_min_leaf_size` | int | `64` | Target used when PiPNN merges undersized leaves. |
+| `pipnn_leader_sample_rate` | float | `0.005` | Fraction sampled as leaders; each partition uses `2` to `1000`, bounded by its point count. |
+| `pipnn_fanout` | int[] | `[10, 2]` | Nearest leader partitions joined at successive PiPNN partition levels. |
+| `pipnn_leaf_neighbor_count` | int | `5` | Nearest candidates contributed per point and leaf; the primary PiPNN quality/build-work knob. Undersized leaves use at least `4`. |
+| `pipnn_hash_plane_count` | int | `12` | Direction-hash bits, in `[1, 15]`; `max_degree <= 2^pipnn_hash_plane_count`. |
+| `pipnn_reservoir_size` | int | `64` | Candidate slots retained per point before final pruning; effective capacity is at least `max_degree`. |
+| `pipnn_adaptive_pruning` | bool | `false` | Use HGraph's shared PiPNN dynamic-alpha selector during L2 batch builds. |
+| `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | Alpha adjustment step for the PiPNN selector. |
+| `pipnn_build_quantization_type` | string | `"fp32"` | Internal precision used during CPU PiPNN batch graph construction: `"fp32"` (lossless default) or `"sq8_local"` (opt-in per-vector asymmetric 8-bit quantization accelerated by CPU SIMD; requires `dim <= 65535`). |
 | `no_build_levels` | int[] | `[]` | Tree levels that skip graph construction (0-indexed from the root). |
 | `use_reorder` | bool | `false` | Keep a high-precision copy for rescoring. |
 | `precise_quantization_type` | string | `"fp32"` | Quantizer for reordering. |
@@ -98,6 +109,36 @@ Build-time parameters live under `index_param`.
 | `support_duplicate` | bool | `false` | Allow duplicate ids. |
 | `build_thread_count` | int | `1` | Threads used for parallel build. |
 | `hierarchies` | array | `[]` | Named hierarchy definitions. Each element is either a string (inherits all top-level params) or an object with `name` and optional overrides (`max_degree`, `ef_construction`, `alpha`, `no_build_levels`, `index_min_size`). When present, multi-hierarchy mode is activated and each hierarchy maintains its own independent path tree. |
+
+PiPNN supports Pyramid builds with `dtype: "float32"` and `metric_type` set to `"l2"`, `"ip"`, or
+`"cosine"`. It batch-builds every constructed graph in each hierarchy. Search, incremental `Add`,
+removal, duplicate handling, reorder, and serialization retain the standard Pyramid behavior.
+Levels in `no_build_levels` are still skipped. The `pipnn_*` values are global to the Pyramid
+index; hierarchy objects may continue to override `max_degree` and `alpha`, and those overrides
+are applied when PiPNN builds that hierarchy. `ef_construction` does not tune PiPNN.
+
+### Adaptive PiPNN pruning
+
+Set the following fields under `index_param` to enable the same final-reservoir pruning policy
+used by HGraph PiPNN:
+
+```json
+{
+    "graph_type": "pipnn",
+    "alpha": 1.2,
+    "pipnn_adaptive_pruning": true,
+    "pipnn_adaptive_pruning_adjust_step": 0.06
+}
+```
+
+This policy requires `metric_type: "l2"` and applies to every batch-built path graph. Each
+hierarchy supplies its own effective `alpha` and degree limit; the policy and step are shared.
+Incremental `Add` retains the existing NSW insertion policy.
+
+Enabled policies require finite `alpha >= 1`, a finite nonnegative step, `alpha - 2*step > 0`, and
+finite `alpha + 3*step`. A zero step preserves fixed-alpha PiPNN selection. Loading an enabled
+index requires matching policy, base alpha, step, and hierarchy configuration. Older indexes
+without the fields default to disabled; rebuild to change policy.
 
 ## Search parameters
 

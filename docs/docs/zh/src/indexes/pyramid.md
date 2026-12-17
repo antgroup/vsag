@@ -21,9 +21,9 @@ Pyramid 是 VSAG 的 **层级路径分区** 图索引。每条向量都附带一
 2. **按层构建子图。** 默认情况下每一层都会独立构建一张近邻图。可以用 `no_build_levels`
    跳过那些太小或太粗、不适合构图的层级——这些层级仍作为透传容器存在，但检索会退化为
    线性扫描。
-3. **图的构建。** 每个子图与 HGraph 采用同一套机制：`nsw` 插入或 `odescent`，并通过
-   `graph_iter_turn`、`neighbor_sample_rate`、`alpha` 控制构图剪枝。底层向量按
-   `base_quantization_type` 存储；启用精排时另外保留一份高精度副本。
+3. **图的构建。** 每个子图与 HGraph 采用同一套机制：`nsw` 插入、`odescent`（配合
+   `graph_iter_turn`、`neighbor_sample_rate`）或并行批量构图 `pipnn`，并通过 `alpha`
+   控制构图剪枝。底层向量按 `base_quantization_type` 存储；启用精排时另外保留一份高精度副本。
 4. **检索。** 查询向量同样要附带路径。搜索会顺路径树向下走到最具体匹配查询路径的子图，
    然后在该子图内执行图检索（`ef_search`；中间层由 `subindex_ef_search` 控制）。
 
@@ -81,11 +81,21 @@ auto result = index->KnnSearch(
 |------|------|--------|------|
 | `base_quantization_type` | string | — | 底层量化类型（`fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`pq`、`pqfs`、`rabitq`）。各量化器细节见[量化章节](../quantization/README.md)。 |
 | `max_degree` | int | `64` | 子图内节点的最大出度 |
-| `graph_type` | string | `"nsw"` | `nsw` 或 `odescent` |
+| `graph_type` | string | `"nsw"` | `nsw`、`odescent` 或 `pipnn`。PiPNN 批量构建每棵 hierarchy 中所有实际构建的图。 |
 | `ef_construction` | int | `400` | `nsw` 构图时的候选集大小 |
-| `alpha` | float | `1.2` | 构图剪枝系数 |
+| `alpha` | float | `1.2` | 构图剪枝系数；PiPNN 要求有限且不小于 `1.0` |
 | `graph_iter_turn` | int | — | ODescent 迭代轮数（`graph_type: "odescent"` 时生效） |
 | `neighbor_sample_rate` | float | — | ODescent 的邻居采样比率 |
+| `pipnn_max_leaf_size` | int | `1024` | PiPNN 分区叶子的最大点数 |
+| `pipnn_min_leaf_size` | int | `64` | PiPNN 合并过小叶子时的目标规模 |
+| `pipnn_leader_sample_rate` | float | `0.005` | 分区 leader 的采样比率；每个分区使用 `2` 到 `1000` 个 leader，且不超过分区点数 |
+| `pipnn_fanout` | int[] | `[10, 2]` | PiPNN 连续分区层级中一个点加入的最近 leader 分区数 |
+| `pipnn_leaf_neighbor_count` | int | `5` | 每个点在每个叶子中贡献的最近候选数，是 PiPNN 主要的质量/构建工作量旋钮；过小叶子至少使用 `4` |
+| `pipnn_hash_plane_count` | int | `12` | 方向 hash 位数，范围 `[1, 15]`；`max_degree` 不能超过 `2` 的该次幂 |
+| `pipnn_reservoir_size` | int | `64` | 最终剪枝前每个点保留的候选槽数；实际容量至少为 `max_degree` |
+| `pipnn_adaptive_pruning` | bool | `false` | 在 L2 批量构图时使用与 HGraph 共享的 PiPNN 动态 alpha 选择器 |
+| `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | PiPNN 选择器的 alpha 调整步长 |
+| `pipnn_build_quantization_type` | string | `"fp32"` | CPU PiPNN 批量构图阶段使用的内部精度：`"fp32"`（默认无损）或 `"sq8_local"`（显式开启逐向量非对称 8-bit 量化与 SIMD 加速，要求 `dim <= 65535`） |
 | `no_build_levels` | int[] | `[]` | 跳过构图的层级（从根节点开始的 0-based 下标） |
 | `use_reorder` | bool | `false` | 是否保留高精度副本用于精排 |
 | `precise_quantization_type` | string | `"fp32"` | 精排使用的量化类型 |
@@ -93,6 +103,33 @@ auto result = index->KnnSearch(
 | `support_duplicate` | bool | `false` | 是否允许重复 ID |
 | `build_thread_count` | int | `1` | 构建阶段并发线程数 |
 | `hierarchies` | array | `[]` | 命名层级定义。每个元素可以是字符串（继承全部顶层参数）或对象（含 `name` 及可选覆盖参数：`max_degree`、`ef_construction`、`alpha`、`no_build_levels`、`index_min_size`）。设置后激活多层级模式，每个层级维护独立的路径树。 |
+
+PiPNN 支持 `dtype: "float32"`，并支持 `metric_type: "l2"`、`"ip"` 或 `"cosine"` 的 Pyramid
+构建。它批量构建每棵 hierarchy 中所有实际构建的图；搜索、增量 `Add`、删除、重复处理、精排
+和序列化保持标准 Pyramid 行为；`no_build_levels` 中列出的层级仍会跳过构图。
+`pipnn_*` 参数在整个 Pyramid 索引中共享；hierarchy 对象仍可分别覆盖 `max_degree` 和
+`alpha`，PiPNN 构建该 hierarchy 时会使用这些覆盖值。`ef_construction` 不调节 PiPNN。
+
+### PiPNN 动态 alpha 剪枝
+
+在 `index_param` 下设置以下字段，即可启用与 HGraph PiPNN 共享的最终候选池剪枝策略：
+
+```json
+{
+    "graph_type": "pipnn",
+    "alpha": 1.2,
+    "pipnn_adaptive_pruning": true,
+    "pipnn_adaptive_pruning_adjust_step": 0.06
+}
+```
+
+该策略要求 `metric_type: "l2"`，作用于所有批量构建的路径图。各 hierarchy 使用自己的有效
+`alpha` 和度数上限，动态策略和步长全局共享。增量 `Add` 沿用现有 NSW 插入策略。
+
+启用时要求 `alpha` 有限且不小于 1，步长有限且非负，`alpha - 2*step > 0`，且
+`alpha + 3*step` 有限。零步长保持固定 alpha 的 PiPNN 选边结果。
+加载已启用策略的索引时，策略、基础 alpha、步长和 hierarchy 配置必须匹配；
+旧索引缺少这些字段时默认关闭。改变已有索引的策略需要重建。
 
 ## 检索参数
 

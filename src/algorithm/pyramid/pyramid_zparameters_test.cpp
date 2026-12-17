@@ -17,8 +17,11 @@
 
 #include <fmt/ranges.h>
 
+#include <catch2/generators/catch_generators.hpp>
+#include <limits>
 #include <nlohmann/json.hpp>
 
+#include "impl/allocator/safe_allocator.h"
 #include "index_common_param.h"
 #include "parameter_test.h"
 #include "pyramid.h"
@@ -451,4 +454,196 @@ TEST_CASE("Pyramid maps support_duplicate to graph parameter", "[ut][PyramidPara
     REQUIRE(typed_param->hierarchies[0].name == "site");
     REQUIRE(typed_param->hierarchies[1].name == "taxonomy");
     REQUIRE(typed_param->hierarchies[1].no_build_levels == std::vector<int32_t>{0, 2});
+}
+
+TEST_CASE("Pyramid accepts PiPNN as a batch graph builder", "[ut][PyramidParameters][pipnn]") {
+    PyramidDefaultParam index_param;
+    index_param.graph_type = vsag::GRAPH_TYPE_VALUE_PIPNN;
+    auto param = std::make_shared<vsag::PyramidParameters>();
+    REQUIRE_NOTHROW(param->FromJson(vsag::JsonType::Parse(generate_pyramid(index_param))));
+    REQUIRE(param->graph_type == vsag::GRAPH_TYPE_VALUE_PIPNN);
+    REQUIRE(param->odescent_param != nullptr);
+
+    index_param.graph_type = "unknown";
+    REQUIRE_THROWS(param->FromJson(vsag::JsonType::Parse(generate_pyramid(index_param))));
+}
+
+TEST_CASE("Pyramid exposes PiPNN build parameters", "[ut][PyramidParameters][pipnn]") {
+    vsag::IndexCommonParam common_param;
+    common_param.dim_ = 128;
+    common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common_param.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const auto external = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "fp32",
+        "graph_type": "pipnn",
+        "max_degree": 32,
+        "pipnn_max_leaf_size": 256,
+        "pipnn_min_leaf_size": 32,
+        "pipnn_leader_sample_rate": 0.02,
+        "pipnn_fanout": [5, 3, 1],
+        "pipnn_leaf_neighbor_count": 6,
+        "pipnn_hash_plane_count": 6,
+        "pipnn_reservoir_size": 80
+    })");
+    auto mapped = vsag::Pyramid::CheckAndMappingExternalParam(external, common_param);
+    auto param = std::dynamic_pointer_cast<vsag::PyramidParameters>(mapped);
+    REQUIRE(param != nullptr);
+    REQUIRE(param->pipnn_param.max_leaf_size == 256);
+    REQUIRE(param->pipnn_param.min_leaf_size == 32);
+    REQUIRE(param->pipnn_param.leader_sample_rate == 0.02F);
+    REQUIRE(param->pipnn_param.fanout == std::vector<uint64_t>{5, 3, 1});
+    REQUIRE(param->pipnn_param.leaf_neighbor_count == 6);
+    REQUIRE(param->pipnn_param.hash_plane_count == 6);
+    REQUIRE(param->pipnn_param.reservoir_size == 80);
+
+    const auto serialized = param->ToJson();
+    const auto restored_graph_json = serialized[vsag::GRAPH_KEY];
+    REQUIRE(restored_graph_json[vsag::PIPNN_PARAMETER_MAX_LEAF_SIZE].GetUint64() == 256);
+    REQUIRE(restored_graph_json[vsag::PIPNN_PARAMETER_RESERVOIR_SIZE].GetUint64() == 80);
+}
+
+TEST_CASE("Pyramid PiPNN rejects non-dense or non-fp32 inputs", "[ut][PyramidParameters][pipnn]") {
+    vsag::IndexCommonParam common_param;
+    common_param.dim_ = 128;
+    common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common_param.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const auto external = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "fp32",
+        "graph_type": "pipnn",
+        "max_degree": 32,
+        "ef_construction": 64
+    })");
+    const auto mapped = vsag::Pyramid::CheckAndMappingExternalParam(external, common_param);
+
+    SECTION("non-dense representation") {
+        common_param.repr_ = vsag::RecordRepr::MULTI_VECTOR;
+        REQUIRE_THROWS(std::make_shared<vsag::Pyramid>(mapped, common_param));
+    }
+    SECTION("non-fp32 dtype") {
+        common_param.data_type_ = vsag::DataTypes::DATA_TYPE_INT8;
+        REQUIRE_THROWS(std::make_shared<vsag::Pyramid>(mapped, common_param));
+    }
+}
+
+TEST_CASE("Pyramid PiPNN adaptive policy maps validates and restores",
+          "[ut][PyramidParameters][pipnn][pyramid_pipnn_adaptive]") {
+    vsag::IndexCommonParam common;
+    common.dim_ = 32;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type":"fp32", "graph_type":"pipnn", "max_degree":32,
+        "alpha":1.2, "pipnn_adaptive_pruning":true,
+        "pipnn_adaptive_pruning_adjust_step":0.06
+    })");
+    const auto parse = [&](const vsag::JsonType& external) {
+        return std::dynamic_pointer_cast<vsag::PyramidParameters>(
+            vsag::Pyramid::CheckAndMappingExternalParam(external, common));
+    };
+    const auto source = parse(config);
+    REQUIRE(source->pipnn_param.adaptive_pruning);
+    REQUIRE(source->pipnn_param.adaptive_pruning_adjust_step == 0.06F);
+    auto restored = std::make_shared<vsag::PyramidParameters>();
+    restored->FromJson(source->ToJson());
+    REQUIRE(source->CheckCompatibility(restored));
+    REQUIRE(restored->CheckCompatibility(source));
+
+    SECTION("enabled policy must match on restore") {
+        const auto* field =
+            GENERATE("pipnn_adaptive_pruning", "pipnn_adaptive_pruning_adjust_step", "alpha");
+        if (std::string(field) == "pipnn_adaptive_pruning") {
+            config[field].SetBool(false);
+        } else {
+            config[field].SetFloat(std::string(field) == "alpha" ? 1.3F : 0.05F);
+        }
+        auto other = parse(config);
+        REQUIRE_FALSE(source->CheckCompatibility(other));
+        REQUIRE_FALSE(other->CheckCompatibility(source));
+    }
+    SECTION("legacy fields and reused parameter objects reset to disabled") {
+        auto legacy = source->ToJson();
+        legacy[vsag::GRAPH_KEY].GetInnerJson()->erase("pipnn_adaptive_pruning");
+        legacy[vsag::GRAPH_KEY].GetInnerJson()->erase("pipnn_adaptive_pruning_adjust_step");
+        restored->FromJson(legacy);
+        REQUIRE_FALSE(restored->pipnn_param.adaptive_pruning);
+        REQUIRE(restored->pipnn_param.adaptive_pruning_adjust_step == 0.06F);
+        auto nsw = source->ToJson();
+        nsw[vsag::GRAPH_KEY][vsag::GRAPH_TYPE_KEY].SetString("nsw");
+        nsw[vsag::GRAPH_KEY].GetInnerJson()->erase("pipnn_adaptive_pruning");
+        restored->FromJson(nsw);
+        REQUIRE_FALSE(restored->pipnn_param.adaptive_pruning);
+    }
+    SECTION("disabled policy ignores unused step on restore") {
+        config["pipnn_adaptive_pruning"].SetBool(false);
+        auto disabled = parse(config);
+        config["pipnn_adaptive_pruning_adjust_step"].SetFloat(0.03F);
+        REQUIRE(disabled->CheckCompatibility(parse(config)));
+    }
+    SECTION("invalid steps use the shared PiPNN validation") {
+        const float step = GENERATE(-0.01F,
+                                    0.6F,
+                                    std::numeric_limits<float>::infinity(),
+                                    std::numeric_limits<float>::quiet_NaN());
+        config["pipnn_adaptive_pruning_adjust_step"].SetFloat(step);
+        REQUIRE_THROWS(parse(config));
+    }
+    SECTION("non-PiPNN graphs reject an enabled PiPNN policy") {
+        config["graph_type"].SetString(GENERATE("nsw", "odescent"));
+        REQUIRE_THROWS(parse(config));
+    }
+    SECTION("non-L2 metrics fail at index creation") {
+        common.metric_ =
+            GENERATE(vsag::MetricType::METRIC_TYPE_IP, vsag::MetricType::METRIC_TYPE_COSINE);
+        REQUIRE_THROWS(std::make_shared<vsag::Pyramid>(source, common));
+        config["pipnn_adaptive_pruning"].SetBool(false);
+        REQUIRE_NOTHROW(std::make_shared<vsag::Pyramid>(parse(config), common));
+    }
+    SECTION("each hierarchy validates its own alpha") {
+        *config["hierarchies"].GetInnerJson() =
+            nlohmann::json::array({{{"name", "site"}, {"alpha", 1.0}}});
+        config["pipnn_adaptive_pruning_adjust_step"].SetFloat(0.51F);
+        REQUIRE_THROWS(parse(config));
+    }
+}
+
+TEST_CASE("Pyramid exposes and validates PiPNN build_quantization_type",
+          "[ut][PyramidParameters][pipnn]") {
+    vsag::IndexCommonParam common;
+    common.dim_ = 16;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto parse = [&](const vsag::JsonType& external) {
+        return std::dynamic_pointer_cast<vsag::PyramidParameters>(
+            vsag::Pyramid::CheckAndMappingExternalParam(external, common));
+    };
+    auto config = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "fp32",
+        "graph_type": "pipnn",
+        "max_degree": 32,
+        "alpha": 1.2,
+        "pipnn_build_quantization_type": "sq8_local"
+    })");
+    auto mapped = parse(config);
+    REQUIRE(mapped != nullptr);
+    REQUIRE(mapped->pipnn_param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_SQ8_LOCAL);
+    REQUIRE(mapped->ToJson()[vsag::GRAPH_KEY][vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE]
+                .GetString() == "sq8_local");
+
+    auto legacy = mapped->ToJson();
+    legacy[vsag::GRAPH_KEY].GetInnerJson()->erase(vsag::PIPNN_PARAMETER_BUILD_QUANTIZATION_TYPE);
+    auto restored = std::make_shared<vsag::PyramidParameters>();
+    restored->FromJson(legacy);
+    REQUIRE(restored->pipnn_param.build_quantization_type == vsag::QUANTIZATION_TYPE_VALUE_FP32);
+
+    common.dim_ = 65536;
+    REQUIRE_THROWS(std::make_shared<vsag::Pyramid>(mapped, common));
+    common.dim_ = 16;
+
+    config["pipnn_build_quantization_type"].SetString("sq8");
+    REQUIRE_THROWS(parse(config));
+
+    config["pipnn_build_quantization_type"].SetString("sq8_local");
+    config["graph_type"].SetString(GENERATE("nsw", "odescent"));
+    REQUIRE_THROWS(parse(config));
 }

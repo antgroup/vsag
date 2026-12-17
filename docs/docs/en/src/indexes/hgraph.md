@@ -115,7 +115,7 @@ final pruning. Keep `OPENBLAS_NUM_THREADS=1` when benchmarking so BLAS threads d
 builder scaling. The reproducible `tools/eval/pipnn_parallel.yaml` workload compares NSW,
 ODescent, and PiPNN at a matched Recall@10 target on SIFT1M and query-validates every graph.
 
-PiPNN is available for HGraph only; the Pyramid index does not support `graph_type: "pipnn"`.
+PiPNN is also supported by the Pyramid index via `graph_type: "pipnn"`.
 
 ### PiPNN Alpha-CNG pruning and reverse edges
 

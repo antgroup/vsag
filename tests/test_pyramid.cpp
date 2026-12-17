@@ -208,12 +208,12 @@ private:
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Build & ContinueAdd Test",
-                             "[ft][build][pyramid]") {
+                             "[ft][build][pyramid][pipnn]") {
     auto metric_type = GENERATE("l2", "ip", "cosine");
     auto use_reorder = GENERATE(true, false);
     auto immutable = GENERATE(true, false);
     PyramidParam pyramid_param;
-    pyramid_param.graph_type = GENERATE("nsw", "odescent");
+    pyramid_param.graph_type = GENERATE("nsw", "odescent", "pipnn");
     pyramid_param.no_build_levels = {0, 1, 2};
     pyramid_param.use_reorder = use_reorder;
     if (use_reorder) {
@@ -294,10 +294,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Duplicate Path Semantics Same Path",
-                             "[ft][build][pyramid]") {
+                             "[ft][build][pyramid][pipnn]") {
     PyramidParam pyramid_param;
     pyramid_param.no_build_levels = {0, 1, 2};
     pyramid_param.support_duplicate = true;
+    pyramid_param.graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
 
     const auto param = GeneratePyramidBuildParametersString("l2", 4, pyramid_param);
     auto index = TestFactory("pyramid", param, true);
@@ -323,10 +324,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Duplicate Path Semantics Prefix Descendant",
-                             "[ft][build][pyramid]") {
+                             "[ft][build][pyramid][pipnn]") {
     PyramidParam pyramid_param;
     pyramid_param.no_build_levels = {0, 1, 2};
     pyramid_param.support_duplicate = true;
+    pyramid_param.graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
 
     const auto param = GeneratePyramidBuildParametersString("l2", 4, pyramid_param);
     auto index = TestFactory("pyramid", param, true);
@@ -362,10 +364,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Duplicate Path Semantics Shared Prefix Visibility",
-                             "[ft][build][pyramid]") {
+                             "[ft][build][pyramid][pipnn]") {
     PyramidParam pyramid_param;
     pyramid_param.no_build_levels = {0, 1, 2};
     pyramid_param.support_duplicate = true;
+    pyramid_param.graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
 
     const auto param = GeneratePyramidBuildParametersString("l2", 4, pyramid_param);
     auto index = TestFactory("pyramid", param, true);
@@ -407,10 +410,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid Duplicate Path Semantics Negative Control",
-                             "[ft][build][pyramid]") {
+                             "[ft][build][pyramid][pipnn]") {
     PyramidParam pyramid_param;
     pyramid_param.no_build_levels = {0, 1, 2};
     pyramid_param.support_duplicate = true;
+    pyramid_param.graph_type = GENERATE(std::string("nsw"), std::string("pipnn"));
 
     const auto param = GeneratePyramidBuildParametersString("l2", 4, pyramid_param);
     auto index = TestFactory("pyramid", param, true);
@@ -1601,5 +1605,48 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                 REQUIRE(search_result.value()->GetIds()[j] != ids[i]);
             }
         }
+    }
+}
+
+TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
+                             "Pyramid adaptive and sq8_local PiPNN build search Add and restore",
+                             "[ft][pyramid][pipnn][pyramid_pipnn_adaptive]") {
+    const auto threads = GENERATE(1, 4);
+    const auto mode = GENERATE(0, 1, 2, 3);
+    CAPTURE(threads, mode);
+    PyramidParam pyramid_param;
+    pyramid_param.graph_type = "pipnn";
+    pyramid_param.no_build_levels = {};
+    auto json =
+        nlohmann::json::parse(GeneratePyramidBuildParametersString("l2", 32, pyramid_param));
+    json["index_param"]["build_thread_count"] = threads;
+    json["index_param"]["index_min_size"] = 0;
+    if (mode == 3) {
+        json["index_param"]["pipnn_build_quantization_type"] = "sq8_local";
+    } else {
+        json["index_param"]["pipnn_adaptive_pruning"] = (mode != 0);
+        json["index_param"]["pipnn_adaptive_pruning_adjust_step"] = (mode == 1 ? 0.0F : 0.06F);
+    }
+    const auto param = json.dump();
+    auto index = TestFactory("pyramid", param, true);
+    auto dataset = pool.GetDatasetAndCreate(32, 1000, "l2", /*with_path=*/true);
+    const auto search = GeneratePyramidSearchParametersString(200);
+    TestContinueAdd(index, dataset, true);
+    TestKnnSearch(index, dataset, search, 0.94F, true);
+    TestFilterSearch(index, dataset, search, 0.94F, true);
+    TestRangeSearch(index, dataset, search, 0.94F, 10, true);
+    auto restored = TestFactory("pyramid", param, true);
+    TestSerializeBinarySet(index, restored, dataset, search, true);
+    std::stringstream stream;
+    REQUIRE(index->SerializeStreaming(stream).has_value());
+    auto loaded = vsag::Index::Load(stream, "{}");
+    REQUIRE(loaded.has_value());
+    TestKnnSearch(loaded.value(), dataset, search, 0.94F, true);
+    if (mode == 1 or mode == 2) {
+        json["index_param"]["pipnn_adaptive_pruning"] = false;
+        auto wrong = TestFactory("pyramid", json.dump(), true);
+        auto bytes = index->Serialize();
+        REQUIRE(bytes.has_value());
+        REQUIRE_FALSE(wrong->Deserialize(bytes.value()).has_value());
     }
 }
