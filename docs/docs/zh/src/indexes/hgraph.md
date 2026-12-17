@@ -13,9 +13,9 @@ HGraph 是 VSAG 面向稠密向量相似性检索的默认分层近邻图索引�
 | --- | --- |
 | 工厂名称 | `"hgraph"` |
 | 层级 / 状态 | Tier 1 — 推荐默认索引 |
-| 支持的 `dtype` | `float32`、`float16`、`bfloat16`、`int8` |
-| 支持的 `metric_type` | `l2`、`ip`、`cosine` |
-| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`、`tq` |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16`、`int8`、`binary` |
+| 支持的 `metric_type` | `l2`、`ip`、`cosine`；`binary` 向量使用 `hamming` |
+| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`、`tq`；`binary` 向量固定使用 `binary` |
 | 支持的操作 | `Build`、`Train`、`Add`、`UpdateId`、`UpdateVector`、`UpdateExtraInfo`、`UpdateAttribute`、`Remove`、`Merge`、`KnnSearch`、`RangeSearch`、`Tune` |
 | 持久化接口 | `SerializeStreaming` / `Index::Load`（开启 `use_mci: true` 或 `pipnn_incremental_add: true` 时除外）与 `Serialize` / `Deserialize` |
 
@@ -124,6 +124,7 @@ print(hit_ids, hit_dists)
 - 基础 `float32` 构建与检索：`examples/cpp/103_index_hgraph.cpp` 与 `examples/python/103_index_hgraph.py`。
 - 磁盘精排编码与块读缓存：`examples/cpp/406_feature_read_cache.cpp` 将 `sq8` 基础编码留在内存，通过 `async_io` 与 `precise_enable_read_cache: true` 在磁盘上存放 `fp32` 精排编码，并设置 `build_by_base: true` 让构图直接读取内存基础编码，避免建图阶段反复触发磁盘换页。
 - 非 FP32 输入类型：`examples/cpp/316_index_int8_hgraph.cpp`（通过 `Int8Vectors` 传入 `int8`）、`examples/cpp/321_index_fp16_hgraph.cpp`（`float16` 与 `bfloat16` 在 C++ 中均通过 `Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区）以及 `examples/python/104_index_hgraph_fp16_bf16.py`。
+- 使用 Hamming 距离的二进制向量（`dtype: "binary"`，通过 `BinaryVectors` 传入）：`examples/cpp/116_index_binary_hamming.cpp` 与 `examples/python/116_index_binary_hamming.py`。
 
 ## 构建参数
 
@@ -243,7 +244,7 @@ print(hit_ids, hit_dists)
 ```
 
 - 省略 `alpha` 时自动按 `k` 选取偏保守的默认值（`k = 1` 为 `1.85`，`k = 10` 为 `1.5`，`k >= 100` 为 `1.15`，中间按 `log10(k)` 线性插值）；也可在独立验证集上校准更接近 `1.0` 的阈值换取更高吞吐。
-- 支持 `l2` 与 `cosine` 度量下的 `KnnSearch`（含过滤与 `use_reorder`）；在 `ip`、`RangeSearch`、迭代器检索、搜索会话、自定义距离回调及 fused RaBitQ 上会直接报错拒绝。
+- 支持 `l2` 与 `cosine` 度量下的 `KnnSearch`（含过滤与 `use_reorder`）；在 `ip`、`hamming`、`RangeSearch`、迭代器检索、搜索会话、自定义距离回调及 fused RaBitQ 上会直接报错拒绝。
 - 当 `ef_search <= 1.25 * k` 或查询由 MCI / 暴搜路径接管时自动跳过；实际运行该规则的查询会在统计信息中输出 `early_stop_count`。
 
 ### 高选择性过滤下的暴搜回退（`brute_force_threshold`）
@@ -272,6 +273,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 - **只读服务建议调用 `SetImmutable()`**：调用后永久关闭写入与 `Tune` 接口，同时移除逐节点检索互斥锁开销；`external_supplement` 布局启用 `search_no_lock: true` 前必须先调用 `SetImmutable()`。
 - **标记删除不会跨快照保留**：普通（非 MCI）HGraph 的 `Remove(..., RemoveMode::MARK_REMOVE)` 仅在内存中记录删除标记（即使开启了 `support_remove: true`），保存并重新加载后已标记删除的 ID 可能再次被检索命中（晋升后的通用 `lazy` HGraph 若仍存在标记删除，调用 `Serialize` 或 `Clone` 会返回 `UNSUPPORTED_INDEX_OPERATION`）。请在保存前用存活数据重建索引、加载后重新执行删除，或改用 `RemoveMode::FORCE_REMOVE`（需开启 `support_force_remove: true`）。
 - **`SerializeStreaming` / `Index::Load` 限制**：开启 `use_mci: true` 或 `pipnn_incremental_add: true` 的索引不支持流式序列化，请改用 `Serialize` / `Deserialize`（`pyvsag` 中为 `save` / `load`）。
+- **二进制向量按原样存储**：`dtype: "binary"` 必须搭配 `metric_type: "hamming"`，各类编码一律使用 `binary` 量化器；依赖数值元素的选项（例如其他量化器）会被拒绝，详见[二进制向量与 Hamming 距离](../guide/binary_vectors.md)。
 - **磁盘后端路径隔离**：磁盘 IO 后端默认共用 `"./default_file_path"`；多组件或多索引落盘时务必显式配置互不冲突的 `*_file_path`。
 
 ## 实验性与高阶参数（Tier 3）
@@ -281,7 +283,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 
 ### PiPNN 批量构图
 
-**[Experimental]** 在 `index_param` 中设置 `graph_type: "pipnn"` 可改用基于分区的批量候选生成算法构建底层图。PiPNN 仅接收稠密 `float32`、`float16` 或 `bfloat16` 输入（不支持 `int8`、稀疏向量以及开启存储去重时的缓存导入构建）；`ef_construction` 在该模式下不生效，最终剪枝由 `alpha >= 1.0` 控制。
+**[Experimental]** 在 `index_param` 中设置 `graph_type: "pipnn"` 可改用基于分区的批量候选生成算法构建底层图。PiPNN 仅接收稠密 `float32`、`float16` 或 `bfloat16` 输入（不支持 `int8`、`binary`、稀疏向量以及开启存储去重时的缓存导入构建）；`ef_construction` 在该模式下不生效，最终剪枝由 `alpha >= 1.0` 控制。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |

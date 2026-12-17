@@ -5,12 +5,13 @@ the C++ API and is the base for language bindings (`pyvsag` is built on it) and 
 that want opaque handles and plain C functions. The header can be included from C and C++.
 
 `libvsag_c` (shared library, built with `ENABLE_PYBINDS=ON`) exports only `vsag_*` symbols.
-The C API is versioned with `VSAG_C_API_VERSION`, currently `3`; a binding should compare it with
+The C API is versioned with `VSAG_C_API_VERSION`, currently `4`; a binding should compare it with
 `vsag_c_api_version()` when it loads the library. Version 2 added the inspection, analysis and
 file-loading functions described below; version 1 had none of them. Version 3 added the
 build/add entry points that return failed IDs, the `VSAG_FILE_IO_PREFIX` message prefix used to
 report serialize/deserialize file-I/O failures, and clarified the `k`/empty-index contract of
-`vsag_index_knn_search`.
+`vsag_index_knn_search`. Version 4 added `vsag_dataset_set_binary_vectors` and
+`vsag_index_get_dim` for binary vectors.
 
 A standalone C archive for Linux x86_64 (`vsag-c-<version>-linux-x86_64.tar.gz`) ships the
 C headers, `libvsag_c.so` and their runtime requirements, so a pure C program can consume
@@ -73,6 +74,9 @@ element count, then the vectors in one of these forms:
 
 - `vsag_dataset_set_float32_vectors`, `vsag_dataset_set_float16_vectors` (also used for bfloat16
   as raw `uint16` bits) and `vsag_dataset_set_int8_vectors`, with `vsag_dataset_set_dim`.
+- `vsag_dataset_set_binary_vectors`: bit-packed vectors for `dtype: "binary"` indexes, where
+  `vsag_dataset_set_dim` gives the number of bits and each vector takes `ceil(dim / 8)` bytes
+  (see [Binary Vectors](binary_vectors.md)).
 - `vsag_dataset_set_sparse_vectors`: CSR rows, where row `i` owns
   `indices[index_pointers[i] .. index_pointers[i + 1])` and the matching values.
 
@@ -118,8 +122,10 @@ callback and are safe while other threads log.
 - **Modify:** `vsag_index_remove`, `vsag_index_update_ids`, `vsag_index_update_vector`.
 - **Search:** `vsag_index_knn_search`, `vsag_index_range_search`, `vsag_index_knn_search_float32`.
 - **Read:** `vsag_index_calc_distances_by_ids`, `vsag_index_get_vectors_by_ids`,
-  `vsag_index_get_num_elements`, `vsag_index_get_memory_usage`, `vsag_index_check_id_exist` and
-  `vsag_index_get_min_max_id`.
+  `vsag_index_get_num_elements`, `vsag_index_get_dim`, `vsag_index_get_memory_usage`,
+  `vsag_index_check_id_exist` and `vsag_index_get_min_max_id`. `vsag_index_get_dim` reports the
+  dimension of the stored vectors (bits for binary indexes); deserialization restores the saved
+  dimension, which may differ from the one the index was created with.
 - **Copy and reuse:** `vsag_index_clone`, `vsag_index_export_model`.
 - **Persistence:** `vsag_index_serialize_file`, `vsag_index_deserialize_file`, and, for hosts that
   keep index bytes in their own storage, `vsag_index_serialize_writer` and
@@ -246,6 +252,7 @@ depends on numeric enum values. An unknown name returns `VSAG_INVALID_ARGUMENT`.
 | `continue_search_session` | continuation search sessions |
 | `get_stats` | static analysis through `vsag_index_get_stats` |
 | `analyze_index_by_search` | query-based analysis through `vsag_index_analyze_by_search` |
+| `metric_type_hamming` | Hamming metric over bit-packed binary vectors |
 
 ```c
 int32_t supported = 0;

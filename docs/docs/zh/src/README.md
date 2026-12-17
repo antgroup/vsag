@@ -12,7 +12,7 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
 | 速览项 | 说明 |
 | --- | --- |
 | 新手起步 | [安装](guide/installation.md) -> [5 分钟快速上手](guide/quickstart.md) -> [核心概念](guide/core_concepts.md) |
-| 距离度量 | `l2`（欧氏距离平方）、`ip`（`1 - dot(q, x)`）、`cosine`（`1 - cos(q, x)`） |
+| 距离度量 | `l2`（欧氏距离平方）、`ip`（`1 - dot(q, x)`）、`cosine`（`1 - cos(q, x)`）、`hamming`（二进制向量中取值不同的 bit 数） |
 | 运行平台 | Linux（`x86_64`、`aarch64`，glibc 2.28+）与 macOS Apple Silicon（`arm64`） |
 | 可运行示例 | C++（`examples/cpp/103_index_hgraph.cpp`、`examples/cpp/403_persistent_streaming_load.cpp`）与 Python（`examples/python/103_index_hgraph.py`） |
 | 开源协议 | Apache License 2.0 |

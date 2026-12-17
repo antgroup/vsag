@@ -648,3 +648,22 @@ TEST_CASE("ReopenBuildParameterInMemory rejects raw vectors that would alias fp3
         R"({"dim":16,"index_param":{"store_raw_vector":false,"raw_vector_io_type":"buffer_io"}})"));
     REQUIRE(unused["index_param"]["raw_vector_io_type"] == "block_memory_io");
 }
+
+TEST_CASE("ReopenBuildParameterInMemory keeps binary raw vectors in their own block",
+          "[ut][factory][stored_param]") {
+    // A binary index codes every vector with the binary quantizer, whatever quantization type its
+    // parameters name (usually none), so HGraph never aliases its raw vectors to the codes and
+    // file-backed raw vectors reopen in memory.
+    for (const auto* codes :
+         {"", R"("base_quantization_type":"binary",)", R"("use_reorder":true,)"}) {
+        INFO("codes: " << codes);
+        const auto reopened = nlohmann::json::parse(vsag::ReopenBuildParameterInMemory(
+            "hgraph",
+            std::string(R"({"dtype":"binary","metric_type":"hamming","dim":64,"index_param":{)") +
+                codes +
+                R"("store_raw_vector":true,"raw_vector_io_type":"mmap_io",)"
+                R"("raw_vector_file_path":"/tmp/raw"}})"));
+        REQUIRE(reopened["index_param"]["raw_vector_io_type"] == "block_memory_io");
+        REQUIRE_FALSE(reopened["index_param"].contains("raw_vector_file_path"));
+    }
+}

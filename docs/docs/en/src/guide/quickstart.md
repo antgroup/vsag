@@ -186,8 +186,8 @@ Compile client programs with C++17 or newer (`-std=c++17`) and link against `lib
 | Field | Accepted values | Purpose |
 | --- | --- | --- |
 | `dim` | Positive integer | Vector dimension; fixed at creation (optional only for `sparse` indexes). |
-| `dtype` | `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"` | Input vector representation passed to build and search calls. |
-| `metric_type` | `"l2"`, `"ip"`, `"cosine"` | Distance metric; fixed for the lifetime of the index. |
+| `dtype` | `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, `"binary"` | Input vector representation passed to build and search calls. `"binary"` takes bit-packed rows and counts `dim` in bits; see [Binary Vectors](binary_vectors.md). |
+| `metric_type` | `"l2"`, `"ip"`, `"cosine"`, `"hamming"` | Distance metric; fixed for the lifetime of the index. `"hamming"` and `dtype: "binary"` require each other. |
 | `index_param` | JSON object | Index-specific build settings such as `base_quantization_type` and `max_degree`. |
 
 At query time, nest index-specific search settings under the index name, such as `{"hgraph": {"ef_search": 100}}`. You can also include an optional top-level `"threshold"` number (for example, `{"threshold": 4.0, "hgraph": {"ef_search": 100}}`) to discard neighbors with `distance > threshold`. For other index types (`ivf`, `sindi_v2`, `simq`, `pyramid`, `brute_force`), see [Indexes](../indexes/) and [Index Parameters](../resources/index_parameters.md).
@@ -207,6 +207,7 @@ At query time, nest index-specific search settings under the index name, such as
 - `l2` returns squared Euclidean distance (`L2Sqr`, in `[0, +inf)`).
 - `ip` returns `1 - dot(q, x)` (values can be negative when `dot(q, x) > 1`).
 - `cosine` returns `1 - cosine_similarity(q, x)`.
+- `hamming` returns the number of differing bits between two [binary vectors](binary_vectors.md).
 
 See [Metric Semantics](core_concepts.md#metric-semantics) for metric details. For a single query (`NumElements(1)`), `result->GetNumElements()` is `1` and `result->GetDim()` reports the actual neighbor count (`<= k` when the index, filter, or `threshold` matches fewer items). Indexes that report `SUPPORT_BATCH_SEARCH` via `Index::CheckFeature` (`hgraph` and `ivf`) also accept batched queries (`NumElements(num_queries)`), returning a row-major `GetNumElements() x GetDim()` matrix where `hgraph` pads unfilled slots with `id = -1` and `+infinity`.
 

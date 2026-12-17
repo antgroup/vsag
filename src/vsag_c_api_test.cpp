@@ -221,6 +221,9 @@ TEST_CASE("vsag_c_api build, search and serialize", "[vsag_c_api][ut]") {
     int64_t count = 0;
     REQUIRE_OK(vsag_index_get_num_elements(index.get(), &count));
     REQUIRE(count == num_vectors);
+    int64_t index_dim = 0;
+    REQUIRE_OK(vsag_index_get_dim(index.get(), &index_dim));
+    REQUIRE(index_dim == dim);
     int64_t memory = 0;
     REQUIRE_OK(vsag_index_get_memory_usage(index.get(), &memory));
     REQUIRE(memory > 0);
@@ -1909,4 +1912,332 @@ TEST_CASE("vsag_c_api load_file accepts hgraph indexes only", "[vsag_c_api][ut]"
     REQUIRE(message.find("brute_force") != std::string::npos);
     vsag_error_destroy(error);
     REQUIRE(raw_index == nullptr);
+}
+
+namespace {
+
+// Bit-packed rows: dim counts bits and a row takes ceil(dim / 8) bytes.
+DatasetPtr
+make_binary(const uint8_t* vectors, int64_t count, int64_t bits, const int64_t* ids = nullptr) {
+    vsag_dataset_t* raw = nullptr;
+    REQUIRE_OK(vsag_dataset_create(&raw));
+    DatasetPtr dataset(raw);
+    REQUIRE_OK(vsag_dataset_set_num_elements(raw, count));
+    REQUIRE_OK(vsag_dataset_set_dim(raw, bits));
+    REQUIRE_OK(vsag_dataset_set_binary_vectors(raw, vectors));
+    if (ids != nullptr) {
+        REQUIRE_OK(vsag_dataset_set_ids(raw, ids));
+    }
+    return dataset;
+}
+
+// Logical bit i is (row[i / 8] >> (7 - i % 8)) & 1, the layout of numpy.packbits.
+float
+reference_hamming(const uint8_t* a, const uint8_t* b, int64_t bits) {
+    int64_t distance = 0;
+    for (int64_t i = 0; i < bits; ++i) {
+        const auto shift = 7 - i % 8;
+        distance += ((a[i / 8] >> shift) & 1U) != ((b[i / 8] >> shift) & 1U) ? 1 : 0;
+    }
+    return static_cast<float>(distance);
+}
+
+// 100 bits: the last byte carries four padding bits.
+constexpr const char* binary_brute_force_param = R"(
+    {"dtype": "binary", "metric_type": "hamming", "dim": 100, "index_param": {}}
+)";
+constexpr const char* binary_hgraph_param = R"(
+    {
+        "dtype": "binary",
+        "metric_type": "hamming",
+        "dim": 100,
+        "index_param": {"max_degree": 16, "ef_construction": 100, "build_thread_count": 1}
+    }
+)";
+constexpr const char* binary_search_parameters = R"({"hgraph": {"ef_search": 100}})";
+
+}  // namespace
+
+TEST_CASE("vsag_c_api binary vectors with the Hamming metric", "[vsag_c_api][ut]") {
+    constexpr int64_t bits = 100;
+    constexpr int64_t row_bytes = (bits + 7) / 8;
+    constexpr int64_t count = 300;
+    std::mt19937 rng(2872);
+    std::vector<uint8_t> rows(count * row_bytes);
+    for (auto& value : rows) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i;
+    }
+    const std::string name = GENERATE("brute_force", "hgraph");
+    INFO("index=" << name);
+    auto index = make_index(name.c_str(),
+                            name == "brute_force" ? binary_brute_force_param : binary_hgraph_param);
+    auto base = make_binary(rows.data(), count, bits, ids.data());
+    REQUIRE_OK(vsag_index_build(index.get(), base.get()));
+
+    // The Hamming metric has a stable feature name, like the other metrics.
+    int32_t hamming_supported = -1;
+    REQUIRE_OK(vsag_index_check_feature(index.get(), "metric_type_hamming", &hamming_supported));
+    REQUIRE(hamming_supported == 1);
+
+    // Row 7 with its padding bits flipped: padding never changes a distance.
+    std::vector<uint8_t> query(rows.begin() + 7 * row_bytes, rows.begin() + 8 * row_bytes);
+    query[row_bytes - 1] ^= 0x0F;
+    auto query_set = make_binary(query.data(), 1, bits);
+
+    vsag_search_result_t* raw = nullptr;
+    REQUIRE_OK(vsag_index_knn_search(
+        index.get(), query_set.get(), 5, binary_search_parameters, nullptr, &raw));
+    ResultPtr result(raw);
+    REQUIRE(vsag_search_result_count(raw) == 5);
+    REQUIRE(vsag_search_result_ids(raw)[0] == 7);
+    REQUIRE(vsag_search_result_distances(raw)[0] == 0.0F);
+    for (int64_t i = 0; i < 5; ++i) {
+        const auto id = vsag_search_result_ids(raw)[i];
+        REQUIRE(vsag_search_result_distances(raw)[i] ==
+                reference_hamming(query.data(), rows.data() + id * row_bytes, bits));
+    }
+
+    std::vector<int64_t> probe = {0, 7, 42, count - 1};
+    std::vector<float> distances(probe.size(), -1.0F);
+    REQUIRE_OK(vsag_index_calc_distances_by_ids(
+        index.get(), query_set.get(), probe.data(), probe.size(), distances.data()));
+    for (size_t i = 0; i < probe.size(); ++i) {
+        REQUIRE(distances[i] ==
+                reference_hamming(query.data(), rows.data() + probe[i] * row_bytes, bits));
+    }
+
+    // Range search keeps every returned vector within the radius; brute force returns all of them.
+    constexpr float radius = 40.0F;
+    vsag_search_result_t* range_raw = nullptr;
+    REQUIRE_OK(vsag_index_range_search(
+        index.get(), query_set.get(), radius, -1, binary_search_parameters, nullptr, &range_raw));
+    ResultPtr range(range_raw);
+    const auto found = static_cast<int64_t>(vsag_search_result_count(range_raw));
+    REQUIRE(found >= 1);
+    for (int64_t i = 0; i < found; ++i) {
+        const auto id = vsag_search_result_ids(range_raw)[i];
+        REQUIRE(vsag_search_result_distances(range_raw)[i] <= radius);
+        REQUIRE(vsag_search_result_distances(range_raw)[i] ==
+                reference_hamming(query.data(), rows.data() + id * row_bytes, bits));
+    }
+    if (name == "brute_force") {
+        int64_t expected = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            expected += reference_hamming(query.data(), rows.data() + i * row_bytes, bits) <= radius
+                            ? 1
+                            : 0;
+        }
+        REQUIRE(found == expected);
+    }
+
+    // A float32 query of the right dimension carries no packed bits and is rejected.
+    std::vector<float> floats(bits, 0.0F);
+    vsag_dataset_t* float_raw = nullptr;
+    REQUIRE_OK(vsag_dataset_create(&float_raw));
+    DatasetPtr float_query(float_raw);
+    REQUIRE_OK(vsag_dataset_set_num_elements(float_raw, 1));
+    REQUIRE_OK(vsag_dataset_set_dim(float_raw, bits));
+    REQUIRE_OK(vsag_dataset_set_float32_vectors(float_raw, floats.data()));
+    vsag_search_result_t* rejected = nullptr;
+    REQUIRE(code_of(vsag_index_knn_search(
+                index.get(), float_query.get(), 5, binary_search_parameters, nullptr, &rejected)) ==
+            VSAG_INVALID_ARGUMENT);
+    REQUIRE(rejected == nullptr);
+
+    REQUIRE(code_of(vsag_dataset_set_binary_vectors(nullptr, query.data())) ==
+            VSAG_INVALID_ARGUMENT);
+}
+
+TEST_CASE("vsag_c_api reports the dimension a deserialized index restores", "[vsag_c_api][ut]") {
+    constexpr int64_t bits = 100;
+    constexpr int64_t row_bytes = (bits + 7) / 8;
+    constexpr int64_t count = 50;
+    std::mt19937 rng(2873);
+    std::vector<uint8_t> rows(count * row_bytes);
+    for (auto& value : rows) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i;
+    }
+    const std::string name = GENERATE("brute_force", "hgraph");
+    INFO("index=" << name);
+    const std::string param =
+        name == "brute_force" ? binary_brute_force_param : binary_hgraph_param;
+    auto index = make_index(name.c_str(), param.c_str());
+    auto base = make_binary(rows.data(), count, bits, ids.data());
+    REQUIRE_OK(vsag_index_build(index.get(), base.get()));
+    int64_t index_dim = 0;
+    REQUIRE_OK(vsag_index_get_dim(index.get(), &index_dim));
+    REQUIRE(index_dim == bits);
+
+    // Loading restores the saved dimension, also into an index created with another one, so a
+    // binding that sizes queries by the dimension has to read it again after loading.
+    MemoryStorage storage;
+    REQUIRE_OK(vsag_index_serialize_writer(index.get(), write_to_memory, &storage));
+    std::string other_param = param;
+    const auto dim_at = other_param.find("\"dim\": 100");
+    REQUIRE(dim_at != std::string::npos);
+    other_param.replace(dim_at, std::string("\"dim\": 100").size(), "\"dim\": 8");
+    auto loaded = make_index(name.c_str(), other_param.c_str());
+    REQUIRE_OK(vsag_index_get_dim(loaded.get(), &index_dim));
+    REQUIRE(index_dim == 8);
+    REQUIRE_OK(
+        vsag_index_deserialize_reader(loaded.get(), read_from_memory, size_of_memory, &storage));
+    REQUIRE_OK(vsag_index_get_dim(loaded.get(), &index_dim));
+    REQUIRE(index_dim == bits);
+    auto query = make_binary(rows.data() + 3 * row_bytes, 1, bits);
+    vsag_search_result_t* raw = nullptr;
+    REQUIRE_OK(vsag_index_knn_search(
+        loaded.get(), query.get(), 1, binary_search_parameters, nullptr, &raw));
+    ResultPtr result(raw);
+    REQUIRE(vsag_search_result_count(raw) == 1);
+    REQUIRE(vsag_search_result_ids(raw)[0] == 3);
+    REQUIRE(vsag_search_result_distances(raw)[0] == 0.0F);
+
+    REQUIRE(code_of(vsag_index_get_dim(nullptr, &index_dim)) == VSAG_INVALID_ARGUMENT);
+    REQUIRE(code_of(vsag_index_get_dim(index.get(), nullptr)) == VSAG_INVALID_ARGUMENT);
+}
+
+TEST_CASE("vsag_c_api inspects and reopens binary index files", "[vsag_c_api][ut]") {
+    constexpr int64_t bits = 100;
+    constexpr int64_t row_bytes = (bits + 7) / 8;
+    constexpr int64_t count = 200;
+    std::mt19937 rng(2874);
+    std::vector<uint8_t> rows(count * row_bytes);
+    for (auto& value : rows) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i;
+    }
+    const std::string name = GENERATE("brute_force", "hgraph");
+    INFO("index=" << name);
+    auto index = make_index(name.c_str(),
+                            name == "brute_force" ? binary_brute_force_param : binary_hgraph_param);
+    auto base = make_binary(rows.data(), count, bits, ids.data());
+    REQUIRE_OK(vsag_index_build(index.get(), base.get()));
+    auto dir = fixtures::TempDir("vsag_c_api_binary_inspect");
+    auto path = dir.GenerateRandomFile();
+    REQUIRE_OK(vsag_index_serialize_file(index.get(), path.c_str()));
+
+    // The footer records the binary dtype and the Hamming metric, so the file is described
+    // completely, and an HGraph file reopens without its build parameters.
+    char* raw_json = nullptr;
+    REQUIRE_OK(vsag_inspect_index_file(path.c_str(), &raw_json));
+    auto info = take_json(raw_json);
+    REQUIRE(info["index_name"].GetString() == name);
+    REQUIRE(info["data_type"].GetString() == "binary");
+    REQUIRE(info["metric_type"].GetString() == "hamming");
+    REQUIRE(info["dim"].GetInt() == bits);
+    REQUIRE(info["metadata_complete"].GetBool());
+
+    vsag_index_t* raw_index = nullptr;
+    if (name == "brute_force") {
+        // vsag_index_load_file reopens HGraph files only.
+        REQUIRE(code_of(vsag_index_load_file(path.c_str(), nullptr, &raw_index)) ==
+                VSAG_UNSUPPORTED_INDEX_OPERATION);
+        REQUIRE(raw_index == nullptr);
+        return;
+    }
+    REQUIRE_OK(vsag_index_load_file(path.c_str(), nullptr, &raw_index));
+    REQUIRE(raw_index != nullptr);
+    IndexPtr loaded(raw_index);
+    int64_t loaded_dim = 0;
+    REQUIRE_OK(vsag_index_get_dim(loaded.get(), &loaded_dim));
+    REQUIRE(loaded_dim == bits);
+    for (const int64_t row : {int64_t{0}, int64_t{7}, int64_t{123}}) {
+        auto query = make_binary(rows.data() + row * row_bytes, 1, bits);
+        vsag_search_result_t* expected_raw = nullptr;
+        REQUIRE_OK(vsag_index_knn_search(
+            index.get(), query.get(), 5, binary_search_parameters, nullptr, &expected_raw));
+        ResultPtr expected(expected_raw);
+        vsag_search_result_t* actual_raw = nullptr;
+        REQUIRE_OK(vsag_index_knn_search(
+            loaded.get(), query.get(), 5, binary_search_parameters, nullptr, &actual_raw));
+        ResultPtr actual(actual_raw);
+        const auto found = vsag_search_result_count(actual_raw);
+        REQUIRE(found == vsag_search_result_count(expected_raw));
+        REQUIRE(vsag_search_result_ids(actual_raw)[0] == row);
+        for (int64_t i = 0; i < found; ++i) {
+            REQUIRE(vsag_search_result_ids(actual_raw)[i] ==
+                    vsag_search_result_ids(expected_raw)[i]);
+            REQUIRE(vsag_search_result_distances(actual_raw)[i] ==
+                    vsag_search_result_distances(expected_raw)[i]);
+        }
+    }
+}
+
+TEST_CASE("vsag_c_api reopens binary hgraph files with file-backed raw vectors",
+          "[vsag_c_api][ut]") {
+    constexpr int64_t bits = 100;
+    constexpr int64_t row_bytes = (bits + 7) / 8;
+    constexpr int64_t count = 200;
+    std::mt19937 rng(2875);
+    std::vector<uint8_t> rows(count * row_bytes);
+    for (auto& value : rows) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i;
+    }
+    auto dir = fixtures::TempDir("vsag_c_api_binary_raw");
+    // The raw vectors live in a memory-mapped file, and the parameters name no base quantization
+    // type, as binary parameters usually do not.
+    const std::string param =
+        std::string(R"({"dtype": "binary", "metric_type": "hamming", "dim": 100, "index_param": {)"
+                    R"("max_degree": 16, "ef_construction": 100, "build_thread_count": 1,)"
+                    R"("store_raw_vector": true, "raw_vector_io_type": "mmap_io",)"
+                    R"("raw_vector_file_path": ")") +
+        dir.GenerateRandomFile() + R"("}})";
+    auto index = make_index("hgraph", param.c_str());
+    auto base = make_binary(rows.data(), count, bits, ids.data());
+    REQUIRE_OK(vsag_index_build(index.get(), base.get()));
+    auto path = dir.GenerateRandomFile();
+    REQUIRE_OK(vsag_index_serialize_file(index.get(), path.c_str()));
+
+    // Reopened with its build parameter (file-backed storage moves to memory) and without one,
+    // the index searches and computes distances like the original.
+    const std::vector<int64_t> probe = {0, 42, count - 1};
+    for (const bool with_parameter : {true, false}) {
+        INFO("with_parameter=" << with_parameter);
+        vsag_index_t* raw_index = nullptr;
+        REQUIRE_OK(vsag_index_load_file(
+            path.c_str(), with_parameter ? param.c_str() : nullptr, &raw_index));
+        IndexPtr loaded(raw_index);
+        for (const int64_t row : probe) {
+            auto query = make_binary(rows.data() + row * row_bytes, 1, bits);
+            vsag_search_result_t* expected_raw = nullptr;
+            REQUIRE_OK(vsag_index_knn_search(
+                index.get(), query.get(), 5, binary_search_parameters, nullptr, &expected_raw));
+            ResultPtr expected(expected_raw);
+            vsag_search_result_t* actual_raw = nullptr;
+            REQUIRE_OK(vsag_index_knn_search(
+                loaded.get(), query.get(), 5, binary_search_parameters, nullptr, &actual_raw));
+            ResultPtr actual(actual_raw);
+            const auto found = static_cast<int64_t>(vsag_search_result_count(actual_raw));
+            REQUIRE(found == static_cast<int64_t>(vsag_search_result_count(expected_raw)));
+            REQUIRE(vsag_search_result_ids(actual_raw)[0] == row);
+            for (int64_t i = 0; i < found; ++i) {
+                REQUIRE(vsag_search_result_ids(actual_raw)[i] ==
+                        vsag_search_result_ids(expected_raw)[i]);
+                REQUIRE(vsag_search_result_distances(actual_raw)[i] ==
+                        vsag_search_result_distances(expected_raw)[i]);
+            }
+            std::vector<float> expected_distances(probe.size());
+            std::vector<float> actual_distances(probe.size());
+            REQUIRE_OK(vsag_index_calc_distances_by_ids(
+                index.get(), query.get(), probe.data(), probe.size(), expected_distances.data()));
+            REQUIRE_OK(vsag_index_calc_distances_by_ids(
+                loaded.get(), query.get(), probe.data(), probe.size(), actual_distances.data()));
+            REQUIRE(actual_distances == expected_distances);
+        }
+    }
 }

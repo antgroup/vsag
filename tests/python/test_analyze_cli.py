@@ -26,8 +26,8 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import struct
+import subprocess
 import sys
 import sysconfig
 import tempfile
@@ -1562,3 +1562,67 @@ def test_unknown_lang_flag_is_rejected(workdir):
     result = _cli("-i", str(workdir / "index.bin"), "--lang", "fr")
     assert result.returncode == 2
     assert "invalid choice" in result.stderr
+
+
+def test_binary_hgraph_queries_from_npy_and_bvecs(tmp_path):
+    # A binary HGraph file is analyzed with bit-packed queries, .npy or .bvecs rows of
+    # ceil(dim / 8) bytes. The codes keep the input bits, so the reference is exact.
+    dim = 100
+    rng = np.random.default_rng(SEED)
+    packed = np.packbits(rng.integers(0, 2, size=(COUNT, dim), dtype=np.uint8), axis=1)
+    params = {
+        "dtype": "binary",
+        "metric_type": "hamming",
+        "dim": dim,
+        "index_param": {"max_degree": 16, "ef_construction": 64},
+    }
+    index = pyvsag.Index("hgraph", params)
+    index.build(packed, np.arange(COUNT, dtype=np.int64), COUNT, dim)
+    index.save(str(tmp_path / "binary.bin"))
+    queries = packed[:QUERY_COUNT]
+    np.save(str(tmp_path / "queries.npy"), queries)
+    (tmp_path / "queries.bvecs").write_bytes(
+        b"".join(struct.pack("<i", row.size) + row.tobytes() for row in queries)
+    )
+    for name in ("queries.npy", "queries.bvecs"):
+        result = _cli(
+            "-i", str(tmp_path / "binary.bin"), "-qp", str(tmp_path / name), "-k", str(TOPK)
+        )
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        assert payload["index"]["data_type"] == "binary"
+        assert payload["index"]["dim"] == dim
+        assert payload["reference"]["type"] == "exact"
+        _recall(payload)
+
+    # Missed-recall attribution replays the packed queries as well; the codes are lossless, so
+    # quantization is never evaluated as a cause.
+    result = _cli(
+        "-i", str(tmp_path / "binary.bin"), "-qp", str(tmp_path / "queries.npy"), "-k", str(TOPK),
+        "--search_parameter", json.dumps({"hgraph": {"ef_search": TOPK}}), "--missed_recall",
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    block = payload["missed_recall"]
+    assert block["reference"] == {"type": "exact", "source": "index"}
+    assert block["queries_analyzed"] == QUERY_COUNT
+    assert block["expected_total"] == QUERY_COUNT * TOPK
+    assert _missed_sum(block) == block["missed_total"]
+    assert block["quantization"]["evaluated"] is False
+    assert "missed_recall" not in payload["analysis"]["_analysis"].get("skipped", {})
+
+    # ``pyvsag analyze`` reads the same files, with its own defaults.
+    result = _pyvsag("analyze", str(tmp_path / "binary.bin"), "-q", str(tmp_path / "queries.npy"))
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["index"]["data_type"] == "binary"
+    assert payload["analysis_meta"]["topk"] == 10
+    assert payload["missed_recall"]["reference"] == {"type": "exact", "source": "index"}
+
+    # Float rows cannot hold packed bits.
+    write_vectors(str(tmp_path / "queries.bin"), queries.astype(np.float32))
+    result = _cli(
+        "-i", str(tmp_path / "binary.bin"), "-qp", str(tmp_path / "queries.bin"), "-k", str(TOPK)
+    )
+    assert result.returncode != 0
+    assert ".npy or .bvecs" in result.stderr

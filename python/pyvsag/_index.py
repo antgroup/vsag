@@ -31,6 +31,7 @@ _DENSE_DTYPES = {
     "float32": ("float32", "numpy.float32"),
     "float16": ("float16", "numpy.float16"),
     "bfloat16": ("uint16", "numpy.uint16 (raw bfloat16 bits)"),
+    "binary": ("uint8", "numpy.uint8 (bit-packed, ceil(dim / 8) bytes per vector)"),
 }
 
 _FLOAT32 = np.dtype(np.float32)
@@ -706,6 +707,11 @@ def _parse_name(parameters):
     return name if isinstance(name, str) else ""
 
 
+def _binary_row_bytes(dim):
+    """Bytes of one bit-packed vector: dim counts bits."""
+    return (int(dim) + 7) // 8
+
+
 def _ptr(array, ctype="void*"):
     return ffi.cast(ctype, array.ctypes.data)
 
@@ -788,6 +794,8 @@ class _Dataset:
         self._keep.append(array)
         if array.dtype == np.float32:
             err = lib.vsag_dataset_set_float32_vectors(self.handle, _ptr(array, "float*"))
+        elif array.dtype == np.uint8:
+            err = lib.vsag_dataset_set_binary_vectors(self.handle, _ptr(array, "uint8_t*"))
         else:
             err = lib.vsag_dataset_set_float16_vectors(self.handle, _ptr(array, "uint16_t*"))
         _check(err, self.operation)
@@ -838,6 +846,8 @@ class Index:
       - float32 indexes accept numpy.float32 vectors
       - float16 indexes accept numpy.float16 vectors
       - bfloat16 indexes accept numpy.uint16 arrays containing raw bfloat16 bits
+      - binary indexes accept numpy.uint8 arrays of bit-packed vectors: dim counts bits, a vector
+        takes ceil(dim / 8) bytes, packed MSB-first like numpy.packbits
 
     The methods are thread-safe in the same way as the underlying C++ index; the GIL is
     released while the C++ library runs.
@@ -865,11 +875,19 @@ class Index:
         kind = _DENSE_DTYPES.get(self._dtype)
         if kind is None:
             raise ValueError(
-                "%s only supports indexes with dtype in [float32, float16, bfloat16]" % operation
+                "%s only supports indexes with dtype in [float32, float16, bfloat16, binary]"
+                % operation
             )
         return kind
 
-    def _dense_array(self, array, operation, arg_name, expected_size=None, expected_dim=None):
+    def _binary_bytes(self):
+        if self._dim is None:
+            raise ValueError("binary index parameters must contain an integer dim")
+        return _binary_row_bytes(self._dim)
+
+    def _dense_array(
+        self, array, operation, arg_name, expected_size=None, expected_dim=None, width_name="dim"
+    ):
         np_name, description = self._dense_kind(operation)
         array = np.asarray(array)
         # Comparing dtype objects also rejects non-native byte order, which dtype.name hides.
@@ -890,8 +908,8 @@ class Index:
                 raise ValueError("%s must be contiguous in row-major order" % arg_name)
             if expected_dim is not None and array.shape[1] != expected_dim:
                 raise ValueError(
-                    "%s second dimension (%d) must equal dim (%d)"
-                    % (arg_name, array.shape[1], expected_dim)
+                    "%s second dimension (%d) must equal %s (%d)"
+                    % (arg_name, array.shape[1], width_name, expected_dim)
                 )
             size = array.shape[0] * array.shape[1]
         else:
@@ -906,11 +924,28 @@ class Index:
     def _dense_dataset(self, operation, vectors, ids, num_elements, dim):
         num_elements = _integer(num_elements, "num_elements")
         dim = _integer(dim, "dim")
-        size = _product(num_elements, dim)
+        width, width_name = dim, "dim"
+        if self._dtype == "binary":
+            # dim counts bits; each row holds ceil(dim / 8) packed bytes.
+            width, width_name = _binary_row_bytes(dim), "ceil(dim / 8)"
+        size = _product(num_elements, width)
         _product(size, np.dtype(self._dense_kind(operation)[0]).itemsize)
-        array = self._dense_array(vectors, operation, "vectors", size, dim)
+        array = self._dense_array(vectors, operation, "vectors", size, width, width_name)
         ids = _int64_ids(ids, num_elements)
         return _Dataset(num_elements, dim, ids, operation).dense(array)
+
+    def _query_dataset(self, vector, operation, arg_name):
+        """One dense query as a dataset. A binary query must hold exactly ceil(dim / 8) bytes,
+        because the library reads that many from it."""
+        vector = self._dense_array(vector, operation, arg_name)
+        if self._dtype != "binary":
+            return _Dataset(1, vector.shape[0], operation=operation).dense(vector)
+        row = self._binary_bytes()
+        if vector.shape[0] != row:
+            raise ValueError(
+                "%s must hold ceil(dim / 8) = %d bytes, got %d" % (arg_name, row, vector.shape[0])
+            )
+        return _Dataset(1, self._dim, operation=operation).dense(vector)
 
     @staticmethod
     def _sparse_dataset(index_pointers, indices, values, ids, operation):
@@ -1004,9 +1039,8 @@ class Index:
 
     def _dense_knn(self, vector, k, parameters, operation):
         """Search one vector, preserving the native result count and failures."""
-        vector = self._dense_array(vector, operation, "vector")
+        dataset = self._query_dataset(vector, operation, "vector")
         k = _integer(k, "k", _INT64_MIN)
-        dataset = _Dataset(1, vector.shape[0], operation=operation).dense(vector)
         out = ffi.new("vsag_search_result_t**")
         err = lib.vsag_index_knn_search(
             self._handle, dataset.handle, k, self._encode(parameters), ffi.NULL, out
@@ -1145,8 +1179,7 @@ class Index:
         return ids, dists
 
     def _range(self, point, threshold, parameters, operation):
-        point = self._dense_array(point, operation, "point")
-        dataset = _Dataset(1, point.shape[0], operation=operation).dense(point)
+        dataset = self._query_dataset(point, operation, "point")
         out = ffi.new("vsag_search_result_t**")
         err = lib.vsag_index_range_search(
             self._handle, dataset.handle, float(threshold), -1, self._encode(parameters), ffi.NULL, out
@@ -1168,14 +1201,20 @@ class Index:
 
     def calc_distances_by_id(self, query, ids):
         """Return the distances between the query and the vectors with the given ids."""
-        query = np.ascontiguousarray(query, dtype=np.float32)
         ids = _int_array(ids, np.int64, "ids")
-        if query.ndim != 1 or ids.ndim != 1:
-            raise ValueError("query and ids must be 1-dimensional")
-        if query.shape[0] == 0:
-            raise VsagError("query must not be empty", 3, "calc_distances_by_id")
+        if self._dtype == "binary":
+            # Packed bits are never converted: the query must already be numpy.uint8.
+            if ids.ndim != 1:
+                raise ValueError("query and ids must be 1-dimensional")
+            dataset = self._query_dataset(query, "calc_distances_by_id", "query")
+        else:
+            query = np.ascontiguousarray(query, dtype=np.float32)
+            if query.ndim != 1 or ids.ndim != 1:
+                raise ValueError("query and ids must be 1-dimensional")
+            if query.shape[0] == 0:
+                raise VsagError("query must not be empty", 3, "calc_distances_by_id")
+            dataset = _Dataset(1, query.shape[0], operation="calc_distances_by_id").dense(query)
         dists = np.empty(ids.shape[0], dtype=np.float32)
-        dataset = _Dataset(1, query.shape[0], operation="calc_distances_by_id").dense(query)
         err = lib.vsag_index_calc_distances_by_ids(
             self._handle, dataset.handle, _ptr(ids, "int64_t*"), ids.shape[0], _ptr(dists, "float*")
         )
@@ -1213,6 +1252,11 @@ class Index:
     def load(self, filename):
         """Load the index from a file written by save."""
         _check(lib.vsag_index_deserialize_file(self._handle, os.fsencode(filename)), "load", file_io=True)
+        if self._dtype == "binary":
+            # Loading restores the saved dimension, which sizes every binary query.
+            dim = ffi.new("int64_t*")
+            _check(lib.vsag_index_get_dim(self._handle, dim), "load")
+            self._dim = int(dim[0])
 
     def get_stats(self):
         """Return the static analysis of the index, rendered as a dict.
@@ -1261,7 +1305,15 @@ class Index:
         if array.strides != (array.itemsize * array.shape[1], array.itemsize):
             raise ValueError("queries must be contiguous in row-major order")
         dim = int(array.shape[1])
-        if self._dim is not None and dim != self._dim:
+        if self._dtype == "binary":
+            # dim counts bits: each query row holds ceil(dim / 8) packed bytes.
+            row = self._binary_bytes()
+            if dim != row:
+                raise ValueError(
+                    "queries second dimension (%d) must equal ceil(dim / 8) (%d)" % (dim, row)
+                )
+            dim = self._dim
+        elif self._dim is not None and dim != self._dim:
             raise ValueError(
                 "queries second dimension (%d) must equal dim (%d)" % (dim, self._dim)
             )

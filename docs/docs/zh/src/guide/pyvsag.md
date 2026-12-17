@@ -145,11 +145,13 @@ for rid, rdist in zip(result_ids, result_dists):
 | `float32` | `numpy.float32` |
 | `float16` | `numpy.float16` |
 | `bfloat16` | 包含 bfloat16 原始位模式的 `numpy.uint16` 数组 |
+| `binary` | 按位打包的 `numpy.uint8` 数组：`dim` 表示 bit 数，每个向量占 `ceil(dim / 8)` 字节，与 `numpy.packbits` 一样按 MSB-first 打包（见[二进制向量](binary_vectors.md)） |
 | `sparse` | CSR 数组：`index_pointers`（`uint32`）、`indices`（`uint32`）、`values`（`float32`） |
 
 `pyvsag` 不会转换或复制稠密向量，以保持零拷贝；不匹配的输入会以 `ValueError` 拒绝：
 
-- 稠密数组的 dtype 必须与上表完全一致，使用本机字节序，并且是 C 连续的（二维矩阵必须是行优先，且每行长度等于 `dim`）；
+- 稠密数组的 dtype 必须与上表完全一致，使用本机字节序，并且是 C 连续的（二维矩阵必须是行优先，且每行长度等于 `dim`，`binary` 为 `ceil(dim / 8)` 字节）；
+- 单个 `binary` 查询是恰好 `ceil(dim / 8)` 字节的一维数组；
 - ID 数组以及稀疏的 `index_pointers`、`indices` 必须是整数数组，数值要落在目标类型（`int64`、`uint32`）范围内；
   浮点 ID 和越界数值会被拒绝，而不是被截断；
 - `build` 和 `add` 的 `ids` 必须是一维数组，每个向量对应一个元素。
@@ -195,7 +197,7 @@ new_index = pyvsag.Index("hgraph", index_params)
 new_index.load("index.bin")
 ```
 
-文件打开或最终 stream I/O 失败时，`save` 与 `load` 抛出 `OSError`；核心序列化/反序列化失败抛出 `VsagError`。保存失败不保证事务性回滚，可能留下部分文件。这里沿用 native stream 格式，不引入 Python 专属持久化格式。
+文件打开或最终 stream I/O 失败时，`save` 与 `load` 抛出 `OSError`；核心序列化/反序列化失败抛出 `VsagError`。保存失败不保证事务性回滚，可能留下部分文件。这里沿用 native stream 格式，不引入 Python 专属持久化格式。`load` 会恢复保存时的维度；即使加载用的索引创建时给了另一个 `dim`，`binary` 索引此后也按恢复的维度检查查询长度。
 
 ## 诊断
 
@@ -311,6 +313,10 @@ print(report["missed_recall"]["summary"])
 `parameters` 与关键字参数中同时设置了同一个 `analyze` 键）时抛出 `ValueError`，库返回的失败信息
 抛出 `RuntimeError`。
 
+`binary` HGraph 索引的 `queries` 是 `numpy.uint8` 矩阵，每行是 `ceil(dim / 8)` 个打包后的字节。
+`base` 对它不适用，传入的底库路径会记录在 `_analysis.skipped` 中：它的编码保留了原始位，分析器
+直接据此计算精确的 Hamming 参考结果，`_analysis.reference` 为 `exact`。
+
 ### 重新打开索引文件
 
 `Index.from_file` 可以在不重复构建参数的情况下加载已保存的 HGraph 索引。加载其他类型的索引会抛出
@@ -329,6 +335,9 @@ assert loaded.get_num_elements() == index.get_num_elements()
 `type`（或 `index_param.type`），使加载出的索引被识别为 HGraph，从而可通过诊断接口使用。
 其中指定的文件存储（`buffer_io`、`mmap_io`、`async_io` 或 `uring_io` 及其文件路径）会被忽略，
 加载的副本保留在内存中，因此重开快照不会写入生产者的底层文件。
+
+`binary` HGraph 索引文件记录了 `binary` 数据类型与 `hamming` 度量，因此 `from_file` 无需构建参数
+即可重开，并按恢复出的 `dim` 确定二进制查询的字节数。
 
 ## 索引操作
 
@@ -365,7 +374,8 @@ removed = index.remove(candidate_ids)
 
 `calc_distances_by_id` 接受一个一维 float32 query（长度等于索引维度）和一个一维 ID 数组。长度不对的 query
 和空 query 会以 `RuntimeError` 拒绝，不会被当作缺失 ID。其他 NumPy 输入会按需转为连续的 float32 / int64
-数组，正负步长的视图都保持逻辑顺序。它不支持稀疏、多向量或多 query 输入。
+数组，正负步长的视图都保持逻辑顺序。`binary` 索引则要求 query 是恰好 `ceil(dim / 8)` 字节的连续
+`numpy.uint8` 数组，不做任何转换，其他输入以 `ValueError` 拒绝。它不支持稀疏、多向量或多 query 输入。
 
 ## 错误处理与迁移
 

@@ -13,9 +13,9 @@ HGraph is VSAG's default hierarchical proximity-graph index for dense vector sim
 | --- | --- |
 | Factory name | `"hgraph"` |
 | Tier / Status | Tier 1 — Recommended default |
-| Supported `dtype` | `float32`, `float16`, `bfloat16`, `int8` |
-| Supported `metric_type` | `l2`, `ip`, `cosine` |
-| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq` |
+| Supported `dtype` | `float32`, `float16`, `bfloat16`, `int8`, `binary` |
+| Supported `metric_type` | `l2`, `ip`, `cosine`; `hamming` for `binary` vectors |
+| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`; always `binary` for `binary` vectors |
 | Operations | `Build`, `Train`, `Add`, `UpdateId`, `UpdateVector`, `UpdateExtraInfo`, `UpdateAttribute`, `Remove`, `Merge`, `KnnSearch`, `RangeSearch`, `Tune` |
 | Persistence | `SerializeStreaming` / `Index::Load` (except with `use_mci: true` or `pipnn_incremental_add: true`) and `Serialize` / `Deserialize` |
 
@@ -124,6 +124,7 @@ print(hit_ids, hit_dists)
 - Basic `float32` build and search: `examples/cpp/103_index_hgraph.cpp` and `examples/python/103_index_hgraph.py`.
 - Disk-backed precise reranking with a block read cache: `examples/cpp/406_feature_read_cache.cpp` keeps `sq8` base codes in memory, stores `fp32` precise codes via `async_io` with `precise_enable_read_cache: true`, and sets `build_by_base: true` so graph construction reads in-memory base codes instead of paging disk storage.
 - Non-FP32 inputs: `examples/cpp/316_index_int8_hgraph.cpp` (`int8` via `Int8Vectors`), `examples/cpp/321_index_fp16_hgraph.cpp` (`float16` and `bfloat16` both pass packed `uint16_t` buffers via `Float16Vectors`), and `examples/python/104_index_hgraph_fp16_bf16.py`.
+- Bit-packed binary vectors with the Hamming distance (`dtype: "binary"`, passed via `BinaryVectors`): `examples/cpp/116_index_binary_hamming.cpp` and `examples/python/116_index_binary_hamming.py`.
 
 ## Build parameters
 
@@ -243,7 +244,7 @@ When `ef_search` is sized for hard queries, easy queries waste hops after findin
 ```
 
 - Omit `alpha` to use the conservative `k`-based default (`1.85` at `k = 1`, `1.5` at `k = 10`, `1.15` for `k >= 100`, log-linear in between), or calibrate a smaller `alpha >= 1.0` on held-out queries for higher QPS.
-- Supported for `l2` and `cosine` `KnnSearch` (including filters and `use_reorder`). Rejected on `ip`, `RangeSearch`, iterators, search sessions, custom distance callbacks, and fused RaBitQ.
+- Supported for `l2` and `cosine` `KnnSearch` (including filters and `use_reorder`). Rejected on `ip`, `hamming`, `RangeSearch`, iterators, search sessions, custom distance callbacks, and fused RaBitQ.
 - Automatically skipped when `ef_search <= 1.25 * k` or when MCI / brute-force routing handles the query. Queries that run the rule report `early_stop_count` in search statistics.
 
 ### Brute-force fallback under highly selective filters (`brute_force_threshold`)
@@ -272,6 +273,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 - **Freeze read-only indexes with `SetImmutable()`**: calling `SetImmutable()` permanently disables mutations (`Add`, `Remove`, `Update*`, `Tune`) and drops per-node search locks; it is required before using `search_no_lock: true` with `external_supplement`.
 - **Marked deletions do not survive snapshots**: in ordinary (non-MCI) HGraph, `Remove(..., RemoveMode::MARK_REMOVE)` keeps deletion markers in memory only, even with `support_remove: true`, so saving and reloading can make marked IDs searchable again (and promoted generic `lazy` HGraph rejects `Serialize` and `Clone` with `UNSUPPORTED_INDEX_OPERATION` when marked deletions exist). Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` (`support_force_remove: true`).
 - **`SerializeStreaming` / `Index::Load` exclusions**: streaming serialization is unsupported when `use_mci: true` or `pipnn_incremental_add: true`; use `Serialize` / `Deserialize` (or `save` / `load` in `pyvsag`).
+- **Binary vectors are stored exactly**: `dtype: "binary"` requires `metric_type: "hamming"`, and every code store uses the `binary` quantizer. Options that need numeric elements, such as other quantizers, are rejected; see [Binary Vectors and Hamming Distance](../guide/binary_vectors.md).
 - **Distinct disk paths**: disk IO backends default to `"./default_file_path"`; always set unique `*_file_path` paths per index and component to avoid overwriting files.
 
 ## Experimental and advanced parameters (Tier 3)
@@ -281,7 +283,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 
 ### PiPNN batch graph construction
 
-**[Experimental]** Set `graph_type: "pipnn"` in `index_param` to build the bottom graph with partition-based batch candidate generation. PiPNN accepts dense `float32`, `float16`, or `bfloat16` input (`int8`, sparse vectors, and `ImportCache` with storage deduplication are unsupported); `ef_construction` is unused, and `alpha >= 1.0` controls final pruning.
+**[Experimental]** Set `graph_type: "pipnn"` in `index_param` to build the bottom graph with partition-based batch candidate generation. PiPNN accepts dense `float32`, `float16`, or `bfloat16` input (`int8`, `binary`, sparse vectors, and `ImportCache` with storage deduplication are unsupported); `ef_construction` is unused, and `alpha >= 1.0` controls final pruning.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |

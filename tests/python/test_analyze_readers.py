@@ -318,6 +318,7 @@ def test_read_vectors_kind_forces_format(tmp_path):
         ("bfloat16", "bfloat16"),
         ("bf16", "bfloat16"),
         ("int8", "int8"),
+        ("binary", "binary"),
     ],
 )
 def test_dtype_to_codec_accepts_aliases(alias, codec):
@@ -380,3 +381,45 @@ def test_integer_row_formats_reject_values_that_do_not_fit(
     path.write_bytes(_row_bytes(values, code))
     with pytest.raises(ValueError, match="outside"):
         read_vectors(str(path), dtype=dtype)
+
+
+# --------------------------------------------------------------------------- binary vectors
+
+# Three bit-packed vectors of 9 to 16 bits: two bytes each.
+BINARY_ROWS = np.array([[0x00, 0xFF], [0xA5, 0x80], [0x12, 0x34]], dtype=np.uint8)
+
+
+@pytest.mark.parametrize("extension", [".npy", ".bvecs"])
+def test_binary_vectors_read_packed_rows(tmp_path, extension):
+    path = tmp_path / ("binary" + extension)
+    if extension == ".npy":
+        np.save(str(path), BINARY_ROWS)
+    else:
+        path.write_bytes(_row_bytes(BINARY_ROWS, "u1"))
+    for dim in (9, 16):
+        array = read_vectors(str(path), dtype="binary", dim=dim)
+        assert array.dtype == np.uint8
+        np.testing.assert_array_equal(array, BINARY_ROWS)
+    # dim counts bits: 17-bit vectors take three bytes.
+    with pytest.raises(ValueError, match=r"ceil\(dim / 8\) = 3 bytes"):
+        read_vectors(str(path), dtype="binary", dim=17)
+
+
+def test_binary_vectors_need_uint8(tmp_path):
+    path = tmp_path / "binary.npy"
+    np.save(str(path), BINARY_ROWS.astype(np.int16))
+    with pytest.raises(ValueError, match="needs uint8"):
+        read_vectors(str(path), dtype="binary", dim=16)
+
+
+@pytest.mark.parametrize("extension", [".fvecs", ".ivecs", ".bin"])
+def test_binary_vectors_reject_value_layouts(tmp_path, extension):
+    path = tmp_path / ("binary" + extension)
+    if extension == ".fvecs":
+        path.write_bytes(_row_bytes(BINARY_ROWS.astype(np.float32), "<f4"))
+    elif extension == ".ivecs":
+        path.write_bytes(_row_bytes(BINARY_ROWS.astype(np.int32), "<i4"))
+    else:
+        write_vectors(str(path), BINARY_ROWS.astype(np.float32))
+    with pytest.raises(ValueError, match=r"from \.npy or \.bvecs files"):
+        read_vectors(str(path), dtype="binary", dim=16)

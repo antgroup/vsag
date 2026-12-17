@@ -18,10 +18,12 @@
 #include <fmt/format.h>
 
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <limits>
 
 #include "hgraph.h"
+#include "hgraph_mci_parameter_table.h"
 #include "index_common_param.h"
 #include "inner_string_params.h"
 #include "parameter_test.h"
@@ -632,6 +634,59 @@ TEST_CASE("HGraph enables MCI from any public trigger", "[ut][HGraphParameter]")
         param["mci_knng_path"].SetString("/build-host/graph.bin");
         REQUIRE_THROWS(is_mci_enabled(param));
     }
+}
+
+TEST_CASE("HGraph rejects every MCI trigger for binary vectors", "[ut][HGraphParameter]") {
+    auto make_param = []() {
+        return vsag::JsonType::Parse(R"({"max_degree": 32, "ef_construction": 100})");
+    };
+    vsag::IndexCommonParam common_param;
+    common_param.dim_ = 128;
+    common_param.data_type_ = vsag::DataTypes::DATA_TYPE_BINARY;
+    common_param.metric_ = vsag::MetricType::METRIC_TYPE_HAMMING;
+    const auto require_rejected = [&](const vsag::JsonType& param, const std::string& key) {
+        REQUIRE_THROWS_WITH(
+            vsag::HGraph::CheckAndMappingExternalParam(param, common_param),
+            Catch::Matchers::ContainsSubstring(fmt::format(
+                "parameters[{}] enables MCI, which does not support dtype binary", key)));
+    };
+
+    // Iterate the parameter table, so that a key added to it later is covered as well.
+    for (const auto& field : vsag::kHGraphMCIFields) {
+        if (not field.user_facing) {
+            continue;
+        }
+        auto param = make_param();
+        switch (field.type) {
+            case vsag::HGraphMCIFieldType::BOOLEAN:
+                param[field.key].SetBool(true);
+                break;
+            case vsag::HGraphMCIFieldType::UINT64:
+                param[field.key].SetInt(8);
+                break;
+            case vsag::HGraphMCIFieldType::FLOAT:
+                param[field.key].SetFloat(1.0F);
+                break;
+            case vsag::HGraphMCIFieldType::STRING:
+                param[field.key].SetString(vsag::HGRAPH_MCI_KNNG_SOURCE_ODESCENT);
+                break;
+        }
+        require_rejected(param, field.key);
+    }
+
+    auto param = make_param();
+    param[vsag::HGRAPH_USE_MCI].SetBool(true);
+    require_rejected(param, vsag::HGRAPH_USE_MCI);
+    // As for every dtype, use_mci false does not undo an mci_* parameter.
+    param[vsag::HGRAPH_USE_MCI].SetBool(false);
+    param[vsag::HGRAPH_MCI_MCS].SetInt(8);
+    require_rejected(param, vsag::HGRAPH_MCI_MCS);
+
+    // Neither use_mci false nor a zero maintenance interval enables MCI.
+    param = make_param();
+    param[vsag::HGRAPH_USE_MCI].SetBool(false);
+    param[vsag::HGRAPH_MCI_CLIQUE_RETIREMENT_INTERVAL].SetInt(0);
+    REQUIRE_NOTHROW(vsag::HGraph::CheckAndMappingExternalParam(param, common_param));
 }
 
 TEST_CASE("HGraph accepts MCI with force remove", "[ut][HGraphParameter]") {

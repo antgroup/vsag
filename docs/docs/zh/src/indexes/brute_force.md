@@ -52,7 +52,7 @@ auto result = index->KnnSearch(query, /*topk=*/10, "{}").value();
 
 ## 支持的输入数据类型
 
-当前公开的 `Build`、`Add`、`KnnSearch`、`RangeSearch` 与 `UpdateVector` 路径仅接受 FP32 向量。运行时通过 `Dataset::Float32Vectors` 传入向量；创建索引时 `dtype` 应设为 `"float32"`，不支持 `dtype: "int8"`。
+当前公开的 `Build`、`Add`、`KnnSearch`、`RangeSearch` 与 `UpdateVector` 路径接受 FP32 向量（`dtype: "float32"`，通过 `Dataset::Float32Vectors` 传入），或按位打包的二进制向量（`dtype: "binary"` 且 `metric_type: "hamming"`，通过 `Dataset::BinaryVectors` 传入）。二进制 BruteForce 索引原样保存 bit，返回精确的 Hamming k-NN 与范围搜索结果，详见[二进制向量与 Hamming 距离](../guide/binary_vectors.md)。不支持 `dtype: "int8"`。
 
 `base_quantization_type` 描述的是索引内部编码和存储，而非输入类型。选择内部 `fp16`、`bf16` 等量化器不会使 API 接受 FP16/BF16 输入。
 
@@ -158,9 +158,9 @@ BruteForce 声明的能力标志如下（参见 `BruteForce::InitFeatures`，
 | 能力                                | 说明 |
 |-------------------------------------|------|
 | `SUPPORT_BUILD` / `SUPPORT_ADD_AFTER_BUILD` / `SUPPORT_ADD_CONCURRENT` | 支持一次构建、增量追加，以及并发插入。 |
-| `SUPPORT_ADD_FROM_EMPTY` | 仅在非训练型量化器（`fp32`、`fp16`、`bf16`）下可用。 |
+| `SUPPORT_ADD_FROM_EMPTY` | 仅在非训练型量化器（`fp32`、`fp16`、`bf16`、`binary`）下可用。 |
 | `SUPPORT_KNN_SEARCH` / `SUPPORT_KNN_SEARCH_WITH_ID_FILTER` / `SUPPORT_SEARCH_CONCURRENT` | 标准 top-k 查询、id 列表过滤，以及并发搜索。 |
-| `SUPPORT_RANGE_SEARCH` / `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER` | 仅在非训练型量化器（`fp32`、`fp16`、`bf16`）下可用。 |
+| `SUPPORT_RANGE_SEARCH` / `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER` | 仅在非训练型量化器（`fp32`、`fp16`、`bf16`、`binary`）下可用。 |
 | `SUPPORT_DELETE_BY_ID` / `SUPPORT_DELETE_CONCURRENT` | 支持按 id 删除。查询和删除操作会同步；`FORCE_REMOVE` 会获取独占锁。 |
 | `SUPPORT_CAL_DISTANCE_BY_ID` | 与已存储向量计算距离（仅非训练型量化器）。 |
 | `SUPPORT_UPDATE_VECTOR_CONCURRENT` | 支持 `UpdateVector`：以维度相同的 FP32 向量替换已有向量。BruteForce 没有图连通性检查，因此 `force_update` 不改变更新行为。 |

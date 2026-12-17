@@ -165,13 +165,16 @@ For the available index types and parameters, see [5-Minute Quickstart](quicksta
 | `float32` | `numpy.float32` |
 | `float16` | `numpy.float16` |
 | `bfloat16` | `numpy.uint16` array holding the raw bfloat16 bit patterns |
+| `binary` | `numpy.uint8` array of bit-packed vectors: `dim` counts bits, each vector takes `ceil(dim / 8)` bytes, packed MSB-first like `numpy.packbits` (see [Binary Vectors](binary_vectors.md)) |
 | `sparse` | CSR arrays: `index_pointers` (`uint32`), `indices` (`uint32`), `values` (`float32`) |
 
 `pyvsag` never converts or copies dense vectors, which keeps the call zero-copy; input that does not
 match is rejected with `ValueError`:
 
 - dense arrays must have exactly the dtype above, in native byte order, and be C-contiguous (a 2D
-  matrix must be row-major, and its row length must equal `dim`);
+  matrix must be row-major, and its row length must equal `dim`, or `ceil(dim / 8)` bytes for
+  `binary`);
+- a single `binary` query is a 1D array of exactly `ceil(dim / 8)` bytes;
 - ID arrays and sparse `index_pointers` / `indices` must be integer arrays whose values fit the
   target type (`int64` and `uint32`); floating-point IDs and out-of-range values are rejected instead
   of being truncated;
@@ -221,7 +224,7 @@ new_index = pyvsag.Index("hgraph", index_params)
 new_index.load("index.bin")
 ```
 
-`save` and `load` raise `OSError` for file open/final stream I/O failures, and `VsagError` for native serialization/deserialization failures. A failed save is not transactional: it may leave a partial file. These methods use the native stream format; they do not add a new Python-only persistence format.
+`save` and `load` raise `OSError` for file open/final stream I/O failures, and `VsagError` for native serialization/deserialization failures. A failed save is not transactional: it may leave a partial file. These methods use the native stream format; they do not add a new Python-only persistence format. `load` restores the saved dimension; a `binary` index then sizes its queries by that dimension, even when the loading index was created with another `dim`.
 
 ## Diagnosis
 
@@ -349,6 +352,11 @@ Filters are not supported yet; pass `filter=None`. Invalid arguments (for exampl
 dtype or dimension, or an `analyze` key set both in `parameters` and as a keyword argument) raise
 `ValueError`, and failures reported by the library raise `RuntimeError`.
 
+A `binary` HGraph index takes `queries` as a `numpy.uint8` matrix with `ceil(dim / 8)`
+bit-packed bytes per row. `base` does not apply to it, and a base path is reported under
+`_analysis.skipped`: its codes keep the input bits, so the analyzer computes an exact Hamming
+reference from them and reports `_analysis.reference` as `exact`.
+
 ### Reopening an index file
 
 `Index.from_file` loads a saved HGraph index without repeating its build parameters. Loading a
@@ -370,6 +378,9 @@ it.
 File-backed storage named in it (`buffer_io`, `mmap_io`, `async_io` or `uring_io` with a file
 path) is ignored and the loaded copy is kept in memory, so reopening a snapshot never writes to
 the producer's backing files.
+
+A `binary` HGraph index file records its `binary` dtype and `hamming` metric, so `from_file`
+reopens it without build parameters and sizes binary queries by the restored `dim`.
 
 ## Index Operations
 
@@ -408,8 +419,10 @@ remains index-dependent.
 `calc_distances_by_id` takes one 1D float32 query whose length equals the index dimension and a 1D
 ID array. Queries of the wrong length and empty queries are rejected with `RuntimeError`, not
 treated as missing IDs. Other NumPy inputs are converted to contiguous float32 / int64 arrays, so
-views with positive or negative strides keep their logical order. It does not support sparse,
-multi-vector or multi-query input.
+views with positive or negative strides keep their logical order. A `binary` index instead takes
+a contiguous `numpy.uint8` query of exactly `ceil(dim / 8)` bytes, which is never converted, and
+rejects anything else with `ValueError`. It does not support sparse, multi-vector or multi-query
+input.
 
 ## Error Handling
 
