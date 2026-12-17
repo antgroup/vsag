@@ -14,6 +14,7 @@
 
 #ifdef __linux__
 #include <spawn.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -773,19 +774,29 @@ TEST_CASE("SINDI cold resource contract child", "[.][SindiResourceCold]") {
         }
         return count;
     };
-    const auto wait_for_thread_count = [&](uint64_t expected) {
+    const auto wait_until = [](const auto& ready) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (thread_count() != expected) {
+        while (!ready()) {
             if (std::chrono::steady_clock::now() >= deadline)
                 return false;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         return true;
     };
+    const auto wait_for_thread_count = [&](uint64_t expected) {
+        return wait_until([&] { return thread_count() == expected; });
+    };
     // Initialize generic threading separately: TSan can retain a housekeeping
     // thread after the first std::async. This does not warm any VSAG search or
     // query resource, whose exact thread-count deltas remain checked below.
-    std::async(std::launch::async, [] {}).get();
+    const auto warmup_tid =
+        std::async(std::launch::async, [] { return syscall(SYS_gettid); }).get();
+    REQUIRE(warmup_tid > 0);
+    // Linux can still list a joined thread in /proc. Exclude only the warm-up
+    // task before sampling, keeping any persistent runtime threads in the baseline.
+    const auto warmup_task = "/proc/self/task/" + std::to_string(warmup_tid);
+    CAPTURE(warmup_tid);
+    REQUIRE(wait_until([&] { return !std::filesystem::exists(warmup_task); }));
     const auto before = thread_count();
     const auto require_same_result = [](const DatasetPtr& actual, const DatasetPtr& expected) {
         REQUIRE(actual->GetDim() == expected->GetDim());
