@@ -75,9 +75,14 @@ element count, then the vectors in one of these forms:
   as raw `uint16` bits) and `vsag_dataset_set_int8_vectors`, with `vsag_dataset_set_dim`.
 - `vsag_dataset_set_sparse_vectors`: CSR rows, where row `i` owns
   `indices[index_pointers[i] .. index_pointers[i + 1])` and the matching values.
+- `vsag_dataset_set_float32_multi_vectors` and `vsag_dataset_set_float16_multi_vectors`:
+  variable-length multi-vector documents (e.g. SIMQ), where document `i` owns token rows
+  `[offsets[i] .. offsets[i + 1])` inside a contiguous row-major `(total_tokens, dim)` buffer;
+  `offsets` has `num_elements + 1` non-decreasing `uint64_t` entries starting at `0`, and `dim`
+  must be set with `vsag_dataset_set_dim`.
 
-`vsag_dataset_set_ids` is required for build and add. Dense and sparse data go through the same
-`vsag_index_build`, `vsag_index_add` and `vsag_index_knn_search` functions.
+`vsag_dataset_set_ids` is required for build and add. Dense, sparse and multi-vector data go
+through the same `vsag_index_build`, `vsag_index_add` and `vsag_index_knn_search` functions.
 
 ## Search
 
