@@ -23,6 +23,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "binary_vectors.h"
@@ -168,6 +169,126 @@ TEST_CASE("Binary HGraph build, add, remove, search and serialization", "[ft][bi
     REQUIRE(raw.has_value());
     REQUIRE(reference_hamming(raw.value()->GetBinaryVectors(), data.row(2), dim) == 0.0F);
     check_float32_export(restored, dim, wanted, {}, false);  // no store_raw_vector
+}
+
+TEST_CASE("Binary HGraph answers batched queries", "[ft][binary][hgraph]") {
+    // The rows of a batched query are ceil(dim / 8) bytes apart; dim is no multiple of eight.
+    const int64_t dim = 65;
+    const int64_t queries = 7;
+    const int64_t k = 10;
+    auto data = make_data(dim, 1000, 1685);
+    auto index = create_index(
+        "hgraph", create_parameters(dim, {{"max_degree", 32}, {"ef_construction", 200}}));
+    REQUIRE(index->Build(base_dataset(data)).has_value());
+    REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_BATCH_SEARCH));
+
+    vsag::SearchRequest request;
+    request.mode_ = vsag::SearchMode::KNN_SEARCH;
+    request.topk_ = k;
+    request.params_str_ = R"({"hgraph": {"ef_search": 100}})";
+    request.query_ = vsag::Dataset::Make();
+    request.query_->NumElements(queries)->Dim(dim)->BinaryVectors(data.row(0))->Owner(false);
+    auto batch = index->SearchWithRequest(request);
+    REQUIRE(batch.has_value());
+    REQUIRE(batch.value()->GetNumElements() == queries);
+    REQUIRE(batch.value()->GetDim() == k);
+    for (int64_t q = 0; q < queries; ++q) {
+        const auto exact = exact_distances(data, data.row(q), {});
+        request.query_ = query_dataset(data.row(q), dim);
+        auto single = index->SearchWithRequest(request);
+        REQUIRE(single.has_value());
+        REQUIRE(single.value()->GetDim() == k);
+        REQUIRE(single.value()->GetDistances()[0] == 0.0F);
+        for (int64_t r = 0; r < k; ++r) {
+            const auto id = batch.value()->GetIds()[q * k + r];
+            REQUIRE(id == single.value()->GetIds()[r]);
+            REQUIRE(batch.value()->GetDistances()[q * k + r] == exact.at(id));
+            REQUIRE(single.value()->GetDistances()[r] == exact.at(id));
+        }
+    }
+}
+
+TEST_CASE("Binary HGraph merges indexes", "[ft][binary][hgraph]") {
+    const int64_t dim = 100;
+    const int64_t count = 2000;
+    const int64_t k = 10;
+    // Uniform bits: Merge rebuilds the graph by neighbor refinement, which does not link separated
+    // clusters, whatever the dtype.
+    auto data = make_data(dim, count, 755, 1, 0.5);
+    const auto parameters = create_parameters(dim, {{"max_degree", 32}, {"ef_construction", 200}});
+    std::vector<vsag::MergeUnit> units;
+    for (const int64_t begin : {int64_t{0}, count / 2}) {
+        auto part = create_index("hgraph", parameters);
+        REQUIRE(part->Build(base_dataset(data, begin, begin + count / 2)).has_value());
+        units.push_back({part, [](int64_t id) { return std::make_tuple(true, id); }});
+    }
+    auto merged = create_index("hgraph", parameters);
+    REQUIRE(merged->Merge(units).has_value());
+    REQUIRE(merged->GetNumElements() == count);
+
+    double hits = 0;
+    const int64_t queries = 50;
+    for (int64_t q = 0; q < queries; ++q) {
+        const auto* query = data.row(q * (count / queries));  // rows of both parts
+        const auto exact = exact_distances(data, query, {});
+        const float kth = kth_distance(exact, k);
+        auto result =
+            merged->KnnSearch(query_dataset(query, dim), k, R"({"hgraph": {"ef_search": 200}})");
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == k);
+        for (int64_t r = 0; r < k; ++r) {
+            const auto id = result.value()->GetIds()[r];
+            REQUIRE(result.value()->GetDistances()[r] == exact.at(id));
+            hits += result.value()->GetDistances()[r] <= kth ? 1 : 0;
+        }
+    }
+    const double recall = hits / static_cast<double>(queries * k);
+    INFO("recall@" << k << " = " << recall);
+    REQUIRE(recall >= 0.95);
+}
+
+TEST_CASE("Binary HGraph learns from feedback", "[ft][binary][hgraph]") {
+    // A sparse graph misses some nearest neighbors. Feedback finds the missed one by an exact scan
+    // of the binary codes and links it to the result of the plain search in the conjugate graph,
+    // through which the enhanced search then reaches it.
+    const int64_t dim = 100;
+    const int64_t count = 3000;
+    auto data = make_data(dim, count, 304, 64, 0.2);
+    auto index = create_index("hgraph",
+                              create_parameters(dim,
+                                                {{"max_degree", 4},
+                                                 {"ef_construction", 8},
+                                                 {"build_thread_count", 1},
+                                                 {"use_conjugate_graph", true}}));
+    REQUIRE(index->Build(base_dataset(data)).has_value());
+    const auto* plain = R"({"hgraph": {"ef_search": 20, "use_conjugate_graph_search": false}})";
+    const auto* enhanced = R"({"hgraph": {"ef_search": 20, "use_conjugate_graph_search": true}})";
+    std::mt19937_64 rng(304);
+    std::vector<uint8_t> query(row_bytes(dim));
+    const auto nearest_found = [&](const char* parameters) {
+        auto result = index->KnnSearch(query_dataset(query.data(), dim), 1, parameters);
+        REQUIRE(result.has_value());
+        const auto distance = result.value()->GetDistances()[0];
+        const auto row = (result.value()->GetIds()[0] - data.ids[0]) / (data.ids[1] - data.ids[0]);
+        REQUIRE(distance == reference_hamming(query.data(), data.row(row), dim));
+        return distance;
+    };
+    int64_t missed = 0;
+    for (int q = 0; q < 100; ++q) {
+        for (auto& value : query) {
+            value = static_cast<uint8_t>(rng());
+        }
+        const float nearest = kth_distance(exact_distances(data, query.data(), {}), 1);
+        const float before = nearest_found(plain);
+        if (before == nearest) {
+            continue;
+        }
+        ++missed;
+        REQUIRE(index->Feedback(query_dataset(query.data(), dim), 1, plain).has_value());
+        REQUIRE(nearest_found(enhanced) == nearest);
+        REQUIRE(nearest_found(plain) == before);
+    }
+    REQUIRE(missed > 0);
 }
 
 TEST_CASE("Binary HGraph statistics and search analysis", "[ft][binary][hgraph]") {
