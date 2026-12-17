@@ -1,4 +1,3 @@
-
 // Copyright 2024-present the vsag project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,19 +14,21 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 
+#include "impl/pipnn/pipnn_build_cache.h"
 #include "storage/serialization.h"
 #include "typing.h"
 #include "vsag/allocator.h"
 
 namespace vsag {
 
-class HGraphCache {
+class BuildCache {
 public:
-    explicit HGraphCache(Allocator* allocator);
+    explicit BuildCache(Allocator* allocator);
 
-    ~HGraphCache() = default;
+    ~BuildCache() = default;
 
     void
     Serialize(StreamWriter& writer) const;
@@ -38,8 +39,13 @@ public:
     std::vector<std::string>
     GetNeighbors(const std::string& source_id) const;
 
+    const Vector<InnerIdType>*
+    FindNeighborInnerIds(const std::string& source_id) const;
+
 public:
     Allocator* const allocator_;
+
+    std::shared_ptr<PiPNNBuildCache> pipnn;
 
     // mapping from inner_id to source_id string
     Vector<std::string> source_ids_;
@@ -49,4 +55,5 @@ public:
     // neighbors_[source_id][1...] are neighbor inner_ids
     UnorderedMap<std::string, Vector<InnerIdType>> neighbors_;
 };
+
 }  // namespace vsag

@@ -106,7 +106,7 @@ full `Build`. The PiPNN builder accepts dense `float32` input with `metric_type`
 `"ip"`, or `"cosine"`. It builds the bottom graph from the original build vectors, then reuses
 HGraph's route layers, storage, search, filtering, reordering, incremental `Add`, removal, and
 serialization paths. The persistent base storage may use a supported quantizer such as `sq8`,
-including RaBitQ with SQ8 reorder. Cache-assisted build is not supported with PiPNN.
+including RaBitQ with SQ8 reorder. Build cache (`ExportCache`/`ImportCache` with `source_id`) is supported for PiPNN builds except when duplicate grouping (`support_duplicate` / `duplicate_distance_threshold`) is active.
 The `pipnn_*` parameters in the table above tune this builder;
 `ef_construction` does not. The existing `alpha` parameter controls PiPNN's final robust pruning.
 
@@ -197,6 +197,15 @@ allow a valid retry. If construction fails after IDs are reserved, recreate the 
 storage stays hidden and subsequent `Add` or `UpdateVector` reports an error.
 
 Current serialization and streaming serialization are supported.
+
+### PiPNN build cache
+
+When `graph_type: "pipnn"` is used with FP32 inputs and unique non-empty `SourceID` values,
+`ExportCache()` and `ImportCache()` retain PiPNN reservoir candidates and final graph rows across
+rebuilds with high Source-ID overlap (at least 80% eligible rows), falling back to an ordinary cold
+build otherwise. `GetStats()` reports `pipnn_build` phase timings and reuse counts, and
+`GetMemoryUsageDetail()` reports `"pipnn_build_cache"`. When `pipnn_cng_reverse: true`, candidate
+reservoirs are cached and Alpha-CNG forward + reverse passes are replayed live on warm rebuilds.
 
 ## Supported input data types
 

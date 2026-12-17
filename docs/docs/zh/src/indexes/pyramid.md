@@ -101,6 +101,7 @@ auto result = index->KnnSearch(
 | `precise_quantization_type` | string | `"fp32"` | 精排使用的量化类型 |
 | `index_min_size` | int | `0` | 子索引的最小规模；小于该值的分区会退化为线性扫描 |
 | `support_duplicate` | bool | `false` | 是否允许重复 ID |
+| `persist_source_id` | bool | `false` | 序列化 Pyramid 索引时持久化 `SourceID` 映射表，供构建缓存流程使用 |
 | `build_thread_count` | int | `1` | 构建阶段并发线程数 |
 | `hierarchies` | array | `[]` | 命名层级定义。每个元素可以是字符串（继承全部顶层参数）或对象（含 `name` 及可选覆盖参数：`max_degree`、`ef_construction`、`alpha`、`no_build_levels`、`index_min_size`）。设置后激活多层级模式，每个层级维护独立的路径树。 |
 
@@ -130,6 +131,15 @@ PiPNN 支持 `dtype: "float32"`，并支持 `metric_type: "l2"`、`"ip"` 或 `"c
 `alpha + 3*step` 有限。零步长保持固定 alpha 的 PiPNN 选边结果。
 加载已启用策略的索引时，策略、基础 alpha、步长和 hierarchy 配置必须匹配；
 旧索引缺少这些字段时默认关闭。改变已有索引的策略需要重建。
+
+### PiPNN 构建缓存（Build Cache）
+
+使用 `graph_type: "pipnn"`、FP32 输入和唯一非空 `SourceID` 时，Pyramid 支持通过 `ExportCache()`
+与 `ImportCache()` 跨重建复用各路径子图的 PiPNN 候选池与终图边。设置 `persist_source_id: true`
+可在索引序列化时保留 `SourceID` 映射表。`GetStats()` 会输出 `pipnn_build` 与缓存命中统计，
+`GetMemoryUsageDetail()` 会报告 `"pipnn_build_cache"`。在 `1.0` 分支上，Pyramid 的
+`ExportCache()` 与 `ImportCache()` 仅支持 `graph_type: "pipnn"`（`nsw` 与 `odescent` 返回
+`UNSUPPORTED_INDEX_OPERATION`）。
 
 ## 检索参数
 

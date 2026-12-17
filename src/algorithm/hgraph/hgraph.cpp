@@ -54,7 +54,7 @@ HGraph::~HGraph() = default;
 HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonParam& common_param)
     : InnerIndexInterface(hgraph_param, common_param),
       route_graphs_(common_param.allocator_.get()),
-      cache_(std::make_unique<HGraphCache>(common_param.allocator_.get())),
+      cache_(std::make_unique<BuildCache>(common_param.allocator_.get())),
       use_elp_optimizer_(hgraph_param->use_elp_optimizer),
       ignore_reorder_(hgraph_param->ignore_reorder),
       build_by_base_(hgraph_param->build_by_base),
@@ -652,6 +652,9 @@ HGraph::GetStats() const {
         stats["build_cache_hit_rate"]["skipped_reason"].SetString(
             "index was not built from an imported cache");
     }
+    if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN and cache_ != nullptr and cache_->pipnn != nullptr) {
+        stats["pipnn_build"].SetJson(cache_->pipnn->GetBuildStats());
+    }
     if (this->mci_cliques_ != nullptr) {
         const auto mci_stats = this->mci_cliques_->CollectStats(this->total_count_.load());
         stats["mci_has_index"].SetBool(mci_stats.has_index);
@@ -925,7 +928,8 @@ HGraph::GetMemoryUsage() const {
     const bool stale = this->memory_usage_accounted_version_.load(std::memory_order_acquire) !=
                        this->memory_usage_version_.load(std::memory_order_acquire);
     if (not stale) {
-        return InnerIndexInterface::GetMemoryUsage();
+        return InnerIndexInterface::GetMemoryUsage() +
+               pipnn_cache_memory_.load(std::memory_order_acquire);
     }
     // The breakdown dereferences component containers that mutating paths replace or grow, and
     // those paths nest the locks in mutually incompatible orders: force_remove_one() takes
@@ -951,7 +955,8 @@ HGraph::GetMemoryUsage() const {
             this->cal_memory_usage();
         }
     }
-    return InnerIndexInterface::GetMemoryUsage();
+    return InnerIndexInterface::GetMemoryUsage() +
+           pipnn_cache_memory_.load(std::memory_order_acquire);
 }
 
 }  // namespace vsag

@@ -99,7 +99,7 @@ auto result = index->KnnSearch(
 [PiPNN](https://arxiv.org/abs/2602.21247)。PiPNN 构建器接收 `dtype: "float32"`、
 `metric_type: "l2"`、`"ip"` 或 `"cosine"` 的稠密向量输入，从原始构建向量生成底层图，并复用
 HGraph 现有的路由层、向量存储、搜索、过滤、精排、增量 `Add`、删除和序列化路径。持久化底层
-存储可以使用 `sq8` 等受支持的量化器，包括 RaBitQ 配合 SQ8 精排。缓存辅助构建暂不支持 PiPNN。
+存储可以使用 `sq8` 等受支持的量化器，包括 RaBitQ 配合 SQ8 精排。PiPNN 支持通过 `ExportCache`/`ImportCache`（配合 `source_id`）进行构建缓存复用；启用重复向量分组（`support_duplicate` / `duplicate_distance_threshold`）时不启用该缓存。
 上表的 `pipnn_*` 参数用于调节该构建器，`ef_construction` 不生效；
 现有的 `alpha` 参数控制 PiPNN 的最终 robust pruning。
 
@@ -177,6 +177,14 @@ MCI 构建阶段的内部候选查询可以读取已完成的图和编码。保�
 若失败时已保留 ID，则需要重新创建索引，未完成的存储保持隐藏，后续 `Add` 或 `UpdateVector` 会返回错误。
 
 当前序列化格式和 streaming serialization 均受支持。
+
+### PiPNN 构建缓存（Build Cache）
+
+使用 `graph_type: "pipnn"`、FP32 输入以及唯一非空 `SourceID` 时，可通过 `ExportCache()` 与
+`ImportCache()` 在高重合度重建（至少 80% 行可复用）场景下复用 PiPNN 候选池与终图边，重合度不足
+或策略变化时自动回退到冷构建。`GetStats()` 会输出 `pipnn_build` 各阶段耗时与复用统计，
+`GetMemoryUsageDetail()` 会报告 `"pipnn_build_cache"`。启用 `pipnn_cng_reverse: true` 时，
+缓存仅保存候选池并在热重建时重新执行 Alpha-CNG 正向剪枝与反向插边。
 
 ## 支持的输入数据类型
 
