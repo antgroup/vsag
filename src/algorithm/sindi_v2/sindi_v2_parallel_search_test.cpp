@@ -166,14 +166,14 @@ private:
 };
 
 void
-FourSlotBudget(SearchExecutionContext& context) {
-    auto pool = Engine::CreateThreadPool(3);
+SetSlotBudget(SearchExecutionContext& context, uint32_t slots) {
+    auto pool = Engine::CreateThreadPool(slots - 1);
     if (!pool.has_value()) {
         throw std::runtime_error("test worker startup failed");
     }
     context.pool = std::make_shared<SafeThreadPool>(pool.value());
-    context.slots = 4;
-    context.limit = 3;
+    context.slots = slots;
+    context.limit = slots - 1;
 }
 
 void
@@ -278,15 +278,27 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
             REQUIRE(std::stoull(admission[2]) ==
                     (release == SearchExecutionRelease::TASK ? std::stoull(admission[3]) - 1 : 0));
         }
-        REQUIRE(admission[4] == (workers == 0 ? "true" : "false"));
-        REQUIRE(admission[5] == "false");
+        // Without a pool the executor requests only the caller, even on a one-slot host.
+        const auto helpers = std::min(workers, common.search_resources_->slots - 1);
+        REQUIRE(admission[4] == (helpers == 0 ? "true" : "false"));
+        const bool cpu_limited = helpers != 0 && p - 1 > helpers;
+        REQUIRE(admission[5] == (cpu_limited ? "true" : "false"));
         REQUIRE(filter->counters->leases.load() == 0);
         REQUIRE(common.search_resources_->busy == 0);
         REQUIRE(common.search_resources_->callers == 0);
     }
+    SECTION("three CPU slots limit a four-way request without changing scores") {
+        if (workers != 0) {
+            SetSlotBudget(*common.search_resources_, 3);
+            auto filter = std::make_shared<IndependentFilter>();
+            const auto result = index.KnnSearch(query, 5, request(4, 0), filter);
+            SameResults(result, serial);
+            REQUIRE(result->GetStatistics({"sindi_v2_cpu_limited"})[0] == "true");
+        }
+    }
     SECTION("initially single-slot query acquires helpers after resources return") {
         if (fair && workers != 0) {
-            FourSlotBudget(*common.search_resources_);
+            SetSlotBudget(*common.search_resources_, 4);
             auto blocker = std::make_unique<SearchExecutionReservation>(*common.search_resources_);
             blocker->extra = common.search_resources_->TryReserve(3);
             REQUIRE(blocker->extra == 3);
@@ -322,7 +334,7 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
     }
     SECTION("bounded filters remain available to another CPU-starved caller") {
         if (fair && workers != 0) {
-            FourSlotBudget(*common.search_resources_);
+            SetSlotBudget(*common.search_resources_, 4);
             auto blocker = std::make_unique<SearchExecutionReservation>(*common.search_resources_);
             blocker->extra = common.search_resources_->TryReserve(3);
             REQUIRE(blocker->extra == 3);
@@ -369,7 +381,7 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
     SECTION("filter lease return refills a caller without another CPU event") {
         if (fair && workers != 0) {
             const bool nested = GENERATE(false, true);
-            FourSlotBudget(*common.search_resources_);
+            SetSlotBudget(*common.search_resources_, 4);
             auto blocker = std::make_unique<SearchExecutionReservation>(*common.search_resources_);
             blocker->extra = common.search_resources_->TryReserve(3);
             REQUIRE(blocker->extra == 3);
