@@ -3,7 +3,7 @@
 VSAG 提供了对**已构建或已加载索引**进行内省诊断的能力，可以在不重建索引的情况下排查召回率回归、
 量化质量、图结构健康度以及查询性能问题。该能力通过以下方式对外暴露：
 
-- pip 安装的命令行工具 `pyvsag-analyze-index`（**推荐**，仅支持 HGraph 索引，见下文「命令行（pip）」）；
+- pip 安装的命令行工具 `pyvsag analyze`（也保留旧命令 `pyvsag-analyze-index`；**推荐**，仅支持 HGraph 索引，见下文「命令行（pip）」）；
 - Python 接口 `Index.get_stats()` / `Index.analyze()` 以及报告构建器 `pyvsag.analyze`
   （见下文「诊断报告」）；
 - C++ 接口 `Index::AnalyzeIndexBySearch`（声明在 `include/vsag/index.h`）；
@@ -13,36 +13,32 @@ VSAG 提供了对**已构建或已加载索引**进行内省诊断的能力，�
 
 ## 命令行（pip）
 
-安装 `pyvsag` wheel 后会提供 `pyvsag-analyze-index` 命令。它加载序列化索引文件，收集静态分析结果
-（`Index.get_stats()`），可选地分析查询数据集（`Index.analyze()`），套用 `pyvsag.analyze` 的诊断
-规则，并渲染出一份自包含的报告。这是把索引文件变成可评审诊断结论的最快方式，也可以用
-`python -m pyvsag.analyze` 启动。
+安装 `pyvsag` wheel 后会提供 `pyvsag` 命令；`pyvsag analyze`（也可 `python -m pyvsag analyze`）
+加载序列化索引文件，收集静态分析结果（`Index.get_stats()`），可选地分析查询数据集
+（`Index.analyze()`），套用 `pyvsag.analyze` 的诊断规则，并渲染出一份自包含的报告。这是把索引
+文件变成可评审诊断结论的最快方式。历史命令 `pyvsag-analyze-index`（也可 `python -m pyvsag.analyze`）
+仍按原有默认值工作，见下文「旧命令」。
 
 该命令**仅支持 HGraph 索引**。其他类型的索引会在加载前被拒绝：命令向标准错误输出
-`pyvsag-analyze-index: only HGraph indexes are supported; ...` 并以状态码 `1` 退出。索引总是加载到内存中，因此若 HGraph 索引将原始向量存放在文件存储中（`store_raw_vector` 且 `raw_vector_io_type` 为 `buffer_io`、`mmap_io` 等），同时基础编码或重排编码为 FP32，则无法分析：在内存中这些原始向量与 FP32 编码共用存储，与文件布局不一致，加载会报错而不是误读文件。
+`pyvsag analyze: only HGraph indexes are supported; ...` 并以状态码 `1` 退出。索引总是加载到内存中，因此若 HGraph 索引将原始向量存放在文件存储中（`store_raw_vector` 且 `raw_vector_io_type` 为 `buffer_io`、`mmap_io` 等），同时基础编码或重排编码为 FP32，则无法分析：在内存中这些原始向量与 FP32 编码共用存储，与文件布局不一致，加载会报错而不是误读文件。
 
 ```bash
 pip install pyvsag
+# 在已打开的 zsh 会话中安装后若找不到命令，先执行 `rehash`。
 
-# 静态分析：输出已构建索引的结构与健康度，JSON 写到标准输出。
-pyvsag-analyze-index -i index.bin > report.json
+# 静态分析：输出已构建索引的结构与健康度，管道输出的标准输出为 JSON。
+pyvsag analyze index.bin > report.json
 
 # 查询分析：召回率、距离质量与时延。
-pyvsag-analyze-index -i index.bin \
-    --query_path queries.fvecs \
-    --search_parameter '{"hgraph": {"ef_search": 128}}' \
-    --topk 50 --format text
+pyvsag analyze hgraph.index -q queries.fvecs -b base.bin \
+    --ef 300 -k 50 -f text
 
-# 复用或生成标准答案，并把报告写入文件。
-pyvsag-analyze-index -i index.bin --query_path queries.bin \
-    --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
-pyvsag-analyze-index -i index.bin --query_path queries.bin \
-    --topk 10 --save_groundtruth_path gt.bin > /dev/null
+# 复用或生成标准答案，并把报告写入文件（格式由扩展名推断）。
+pyvsag analyze index.bin -q queries.bin -g gt.bin -k 10 -o report.md
+pyvsag analyze index.bin -q queries.bin -k 10 --save-gt gt.bin > /dev/null
 
-# 解释参照近邻为什么没被召回（仅 HGraph）。
-pyvsag-analyze-index -i index.bin -qp query.bin \
-    --groundtruth_path gt.bin --missed_recall --missed_recall_max_details 10 \
-    --format markdown
+# 未召回归因（仅 HGraph）在给出查询时默认开启，可调整其上限。
+pyvsag analyze index.bin -q query.bin -g gt.bin --missed_recall_max_details 10 -o report.md
 ```
 
 ### 选项
@@ -51,29 +47,41 @@ pyvsag-analyze-index -i index.bin -qp query.bin \
 
 | 选项 | 别名 | 说明 |
 | --- | --- | --- |
-| `--index_path` | `--index-path`、`-i` | **必填**。序列化 HGraph 索引文件路径。 |
+| `INDEX` | | 位置参数：序列化 HGraph 索引文件路径。与 `--index_path` 二选一，不能同时提供。 |
+| `--index_path` | `--index-path`、`-i` | 序列化 HGraph 索引文件路径。 |
 | `--build_parameter` | `--build-parameter`、`-bp` | 构建参数 JSON。仅当文件尾部的元信息不足以自行重开索引时才需要。其中指定的文件存储会被忽略，索引加载到内存中。 |
-| `--query_path` | `--query-path`、`-qp` | 查询数据集路径。不提供时只做静态分析。 |
+| `--query_path` | `--query-path`、`--query`、`-qp`、`-q`* | 查询数据集路径。不提供时只做静态分析。*在 `pyvsag analyze` 中 `-q` 是查询路径；在旧命令中 `-q` 是 `--quiet`。 |
 | `--query_data_type` | `--query-data-type` | `auto`（默认）、`dense`、`npy`、`fvecs`、`bvecs` 或 `ivecs`。`auto` 自动识别格式，`dense` 为 VSAG 的 `(uint32 rows, uint32 dim, values...)` 布局。`bvecs`/`ivecs` 的整数在所有值都能精确表示时转换为索引 dtype（`float32` 要求绝对值不超过 2^24，`float16` 不超过 2^11，`bfloat16` 不超过 2^8，`int8` 要求在 [-128, 127] 内）。|
-| `--base_path` | `--base-path` | 查询分析的底库数据集：作为计算精确标准答案的参照向量。必须与 `--query_path` 一起使用；不提供查询时该选项被忽略，并在标准错误上给出警告。 |
-| `--groundtruth_path` | `--groundtruth-path` | 已有的标准答案文件（`uint32 rows, uint32 k, int32 ids, float32 distances`）。对 HGraph，无论是否使用 `--max_queries`，分析前都会检查该文件：文件缺失或被截断、行数不足、列数少于 `--topk` 时以状态码 `1` 退出。 |
-| `--save_groundtruth_path` | `--save-groundtruth-path` | 将分析器生成的标准答案写出到该路径。只有完整的标准答案才会替换该文件；若分析器未写出，已有文件保持不变，报告仍输出到标准输出，命令以状态码 `1` 退出。已存在的目标必须是普通文件；若为符号链接，替换的是链接本身，不会写入其指向的文件。其所在目录在校验参数时即被打开，因此加载索引期间重命名该目录或将其替换为链接都无法改变写出位置；此时不保存标准答案，命令以状态码 `1` 退出。不能与 `--groundtruth_path` 同时使用。 |
+| `--base_path` | `--base-path`、`--base`、`-b` | 查询分析的底库数据集：作为计算精确标准答案的参照向量。必须与 `--query_path` 一起使用；不提供查询时该选项被忽略，并在标准错误上给出警告。 |
+| `--groundtruth_path` | `--groundtruth-path`、`--groundtruth`、`--gt`、`-g` | 已有的标准答案文件（`uint32 rows, uint32 k, int32 ids, float32 distances`）。对 HGraph，无论是否使用 `--max_queries`，分析前都会检查该文件：文件缺失或被截断、行数不足、列数少于 `--topk` 时以状态码 `1` 退出。 |
+| `--save_groundtruth_path` | `--save-groundtruth-path`、`--save-gt` | 将分析器生成的标准答案写出到该路径。只有完整的标准答案才会替换该文件；若分析器未写出，已有文件保持不变，报告仍输出到标准输出，命令以状态码 `1` 退出。已存在的目标必须是普通文件；若为符号链接，替换的是链接本身，不会写入其指向的文件。其所在目录在校验参数时即被打开，因此加载索引期间重命名该目录或将其替换为链接都无法改变写出位置；此时不保存标准答案，命令以状态码 `1` 退出。不能与 `--groundtruth_path` 同时使用。 |
 | `--search_parameter` | `--search-parameter`、`-sp` | 搜索参数 JSON，例如 `{"hgraph": {"ef_search": 128}}`。必须与 `--query_path` 一起使用；省略时使用绑定层针对该索引类型的默认值。其中的 `analyze` 对象不能设置 `base_path`、`groundtruth_path` 或 `save_groundtruth_path`，请改用对应的专用选项，这些选项会校验相应文件。 |
-| `--topk` | `--top-k`、`-k` | 每个查询保留的近邻数（默认 `100`，与 C++ 工具一致）。 |
+| `--ef` | | `--search_parameter '{"hgraph": {"ef_search": N}}'` 的简写（N >= 1）。需要与 `--query_path` 一起使用，不能与 `--search_parameter` 同时使用。 |
+| `--topk` | `--top-k`、`-k` | 每个查询保留的近邻数（`pyvsag analyze` 默认 `10`，旧命令默认 `100`，与 C++ 工具一致）。 |
 | `--max_queries` | `--max-queries` | 只分析前 N 个查询。 |
-| `--missed_recall` | `--missed-recall` | 对未被召回的参照近邻做归因，并在报告中增加**未召回**（Missed recall）一节。需要与 `--query_path` 一起使用，详见下文「未召回归因」。 |
-| `--missed_recall_max_queries` | `--missed-recall-max-queries` | 在被分析的查询中最多归因 N 个（正整数，默认 `100`）。需要 `--missed_recall`。 |
-| `--missed_recall_max_details` | `--missed-recall-max-details` | 报告中最多保留 M 条未召回明细（非负整数，默认 `20`）。需要 `--missed_recall`。 |
-| `--format` | | `text`、`json`、`markdown` 或 `html`（默认 `json`）。 |
+| `--missed_recall` | `--missed-recall`、`-m` | 对未被召回的参照近邻做归因，并在报告中增加**未召回**（Missed recall）一节。在 `pyvsag analyze` 中给出 `--query_path` 时默认开启；旧命令中默认关闭。需要与 `--query_path` 一起使用，详见下文「未召回归因」。 |
+| `--no-missed` | | 在 `pyvsag analyze` 中关闭未召回归因。 |
+| `--missed_recall_max_queries` | `--missed-recall-max-queries` | 在被分析的查询中最多归因 N 个（正整数，默认 `100`）。需要开启未召回归因。 |
+| `--missed_recall_max_details` | `--missed-recall-max-details` | 报告中最多保留 M 条未召回明细（非负整数，默认 `20`）。需要开启未召回归因。 |
+| `--format` | `-f` | `text`、`json`、`markdown` 或 `html`。`pyvsag analyze` 默认按 `--output` 扩展名推断（`.json`、`.md`/`.markdown`、`.html`/`.htm`、`.txt`，其它为 `json`）；没有 `--output` 时，标准输出是终端则用 `text`，否则为 `json`。旧命令始终默认 `json`。 |
 | `--output` | `-o` | 将渲染后的报告写入文件而不是标准输出。不能与 `--save_groundtruth_path` 或任何输入文件指向同一文件（包括通过符号链接或硬链接）；`--save_groundtruth_path` 同样如此。写出报告前会对已打开的文件再次检查，因此分析期间被替换的链接、或大小写不敏感文件系统上同一文件的两个名字，会以状态码 `1` 退出，而不会覆盖输入文件或已保存的标准答案。分析期间被重命名到输出文件名上的输入文件同样会被识别（检查时同时比对参数校验时记录的输入文件和当前的输入文件）；保存的标准答案也不会覆盖被重命名到其文件名上的输入文件。 |
-| `--quiet` | `-q` | 关闭 VSAG 原生日志。 |
+| `--quiet` | `-q`（仅旧命令） | 关闭 VSAG 原生日志。 |
 
-`--groundtruth_path`、`--save_groundtruth_path`、`--search_parameter` 与 `--max_queries`
+`--groundtruth_path`、`--save_groundtruth_path`、`--search_parameter`、`--ef` 与 `--max_queries`
 必须与 `--query_path` 一起使用。`--base_path` 同样需要 `--query_path`：不提供查询时该选项
 被忽略，并在标准错误上给出警告，因为它只服务于查询分析。
-`--missed_recall` 需要与 `--query_path` 一起使用，两个 `--missed_recall_max_*` 选项则需要与
-`--missed_recall` 一起使用。注意 `--max_queries` 限制的是总共分析多少个查询，而
-`--missed_recall_max_queries` 限制的是这些被分析的查询中有多少个会做归因。
+`--missed_recall` 需要与 `--query_path` 一起使用，两个 `--missed_recall_max_*` 选项需要开启
+未召回归因（`--missed_recall`，或在 `pyvsag analyze` 中给出查询数据集）。注意 `--max_queries`
+限制的是总共分析多少个查询，而 `--missed_recall_max_queries` 限制的是这些被分析的查询中有多少个
+会做归因。
+
+### 旧命令
+
+`pyvsag-analyze-index`（也可 `python -m pyvsag.analyze`）保持原有默认值：`-q` 是 `--quiet`，
+`-k` 默认 `100`，格式默认 `json`（与 `--output` 无关），未召回归因默认关闭（需 `--missed_recall`
+/ `-m`）。它也接受不冲突的新写法：位置参数 `INDEX`、`--query`、`--ef`、`-b`/`--base`、
+`-g`/`--gt`、`--save-gt`、`-m`/`--missed`、`--no-missed` 与 `-f`。在已打开的 zsh 会话中安装后
+若找不到命令，先执行 `rehash`。
 
 稠密查询数据集统一按 float32 解码，再转换成索引的原生表示，因此 `-qp` 同样适用于 `float16`
 与 `bfloat16` 索引。
@@ -86,9 +94,9 @@ pyvsag-analyze-index -i index.bin -qp query.bin \
 字段）。
 
 渲染后的报告是写入标准输出的**唯一**内容。VSAG 原生日志（包括启动横幅）都走标准错误，因此
-`pyvsag-analyze-index -i index.bin | jq .` 是安全的；`--output` 会把报告写入文件，标准输出保持为空。
-加载、读取或分析失败时，向标准错误输出 `pyvsag-analyze-index: <message>` 并返回 1，不打印
-traceback；参数错误返回 2。
+`pyvsag analyze index.bin | jq .` 是安全的；`--output` 会把报告写入文件，标准输出保持为空。
+加载、读取或分析失败时，向标准错误输出 `<prog>: <message>`（`pyvsag analyze:`，旧命令为
+`pyvsag-analyze-index:`）并返回 1，不打印 traceback；参数错误返回 2。
 
 ### 截断查询
 
@@ -502,19 +510,20 @@ print(report["missed_recall"]["summary"])
 
 #### 从命令行使用
 
-`pyvsag-analyze-index` 把同一选项拆成若干命令行参数：
+`pyvsag analyze` 把同一选项拆成若干命令行参数；给出查询数据集时默认就会归因，旧命令中才需要用 `-m`
+显式开启：
 
 ```bash
-pyvsag-analyze-index -i index.bin -qp query.bin \
-    --groundtruth_path gt.bin \
-    --missed_recall --missed_recall_max_details 10 --format markdown
+pyvsag analyze index.bin -q query.bin -g gt.bin \
+    --missed_recall_max_details 10 -o report.md
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `--missed_recall` | 执行归因，并在报告中增加**未召回**一节。需要 `--query_path`。 |
-| `--missed_recall_max_queries N` | 在被分析的查询中最多归因 `N` 个（正整数，默认 `100`）。需要 `--missed_recall`。 |
-| `--missed_recall_max_details M` | 报告中最多保留 `M` 条未召回明细（非负整数，默认 `20`）。需要 `--missed_recall`。 |
+| `--missed_recall` / `-m` | 执行归因，并在报告中增加**未召回**一节。需要 `--query_path`。在 `pyvsag analyze` 中给出查询数据集时默认开启；旧命令中默认关闭。 |
+| `--no-missed` | 关闭归因（`pyvsag analyze`）。不能与 `--missed_recall_max_*` 同时使用。 |
+| `--missed_recall_max_queries N` | 在被分析的查询中最多归因 `N` 个（正整数，默认 `100`）。需要开启未召回归因（`--missed_recall`，或带查询的 `pyvsag analyze`）。 |
+| `--missed_recall_max_details M` | 报告中最多保留 `M` 条未召回明细（非负整数，默认 `20`）。需要开启未召回归因（`--missed_recall`，或带查询的 `pyvsag analyze`）。 |
 
 中划线写法（`--missed-recall`、`--missed-recall-max-queries`、`--missed-recall-max-details`）
 等价。`--max_queries` 仍然限制总共分析多少个查询，而 `--missed_recall_max_queries` 限制这些查询中

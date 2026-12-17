@@ -225,10 +225,11 @@ ground truth 时，可用 `EvalDataset.with_ground_truth(k)` 通过 numpy 计算
 
 ### 命令行与 YAML 任务
 
-`pyvsag-eval`（或 `python -m pyvsag.eval`）支持与 `eval_performance` 相同的 YAML 任务格式：
+`pyvsag eval`（或 `python -m pyvsag eval`、`python -m pyvsag.eval`；旧的 `pyvsag-eval` 入口仍可用）
+支持与 `eval_performance` 相同的 YAML 任务格式：
 
 ```bash
-pyvsag-eval job.yaml
+pyvsag eval job.yaml
 ```
 
 支持全局选项与具名 case、`build`/`search`/`build,search` 动作，以及 `json`、`table`、`text`、

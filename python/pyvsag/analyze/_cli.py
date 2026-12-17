@@ -67,15 +67,38 @@ _DESCRIPTION = (
 )
 
 
-def _build_parser():
-    """Return the argument parser of the tool."""
-    parser = argparse.ArgumentParser(prog="pyvsag-analyze-index", description=_DESCRIPTION)
+_LEGACY_PROG = "pyvsag-analyze-index"
+_MODERN_PROG = "pyvsag analyze"
+
+#: Report format inferred from the ``--output`` extension in the modern profile.
+_FORMAT_EXTENSIONS = (
+    (".json", "json"),
+    (".md", "markdown"),
+    (".markdown", "markdown"),
+    (".html", "html"),
+    (".htm", "html"),
+    (".txt", "text"),
+)
+
+
+def _build_parser(profile="legacy", prog=None):
+    """Return the argument parser of the tool for ``profile`` ("legacy" or "modern")."""
+    modern = profile == "modern"
+    if prog is None:
+        prog = _MODERN_PROG if modern else _LEGACY_PROG
+    parser = argparse.ArgumentParser(prog=prog, description=_DESCRIPTION)
+    parser.profile = profile
+    parser.add_argument(
+        "index_positional",
+        nargs="?",
+        metavar="INDEX",
+        help="path of the serialized HGraph index file (alternative to --index_path)",
+    )
     parser.add_argument(
         "--index_path",
         "--index-path",
         "-i",
         dest="index_path",
-        required=True,
         help="path of the serialized HGraph index file",
     )
     parser.add_argument(
@@ -88,10 +111,11 @@ def _build_parser():
             "footer does not record enough metadata"
         ),
     )
+    query_options = ["--query_path", "--query-path", "--query", "-qp"]
+    if modern:
+        query_options.append("-q")
     parser.add_argument(
-        "--query_path",
-        "--query-path",
-        "-qp",
+        *query_options,
         dest="query_path",
         help="query dataset path; without it only the static analysis runs",
     )
@@ -110,6 +134,8 @@ def _build_parser():
     parser.add_argument(
         "--base_path",
         "--base-path",
+        "--base",
+        "-b",
         dest="base_path",
         help=(
             "base dataset: exact ground truth for the search analysis; requires --query_path, "
@@ -119,12 +145,16 @@ def _build_parser():
     parser.add_argument(
         "--groundtruth_path",
         "--groundtruth-path",
+        "--groundtruth",
+        "--gt",
+        "-g",
         dest="groundtruth_path",
         help="existing ground truth file (uint32 rows, uint32 k, int32 ids, float32 distances)",
     )
     parser.add_argument(
         "--save_groundtruth_path",
         "--save-groundtruth-path",
+        "--save-gt",
         dest="save_groundtruth_path",
         help="write the ground truth the analyzer generated to this path",
     )
@@ -136,13 +166,25 @@ def _build_parser():
         help="search parameter JSON, for example '{\"hgraph\": {\"ef_search\": 128}}'",
     )
     parser.add_argument(
+        "--ef",
+        dest="ef",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "shorthand for --search_parameter '{\"hgraph\": {\"ef_search\": N}}'; "
+            "requires --query_path and cannot be combined with --search_parameter"
+        ),
+    )
+    default_topk = 10 if modern else 100
+    parser.add_argument(
         "--topk",
         "--top-k",
         "-k",
         dest="topk",
         type=int,
-        default=100,
-        help="neighbors kept per query (default: 100)",
+        default=default_topk,
+        help="neighbors kept per query (default: %d)" % (default_topk,),
     )
     parser.add_argument(
         "--max_queries",
@@ -152,15 +194,29 @@ def _build_parser():
         default=None,
         help="analyze only the first N queries",
     )
+    missed_help = (
+        "attribute every missed reference neighbor of the sampled queries to a cause "
+        "(HGraph only); independent of --max_queries, which limits the analyzed queries"
+    )
+    if modern:
+        missed_help += " (on by default when a query dataset is given)"
     parser.add_argument(
         "--missed_recall",
         "--missed-recall",
+        "--missed",
+        "-m",
         dest="missed_recall",
-        action="store_true",
-        help=(
-            "attribute every missed reference neighbor of the sampled queries to a cause "
-            "(HGraph only); independent of --max_queries, which limits the analyzed queries"
-        ),
+        action="store_const",
+        const=True,
+        default=None,
+        help=missed_help,
+    )
+    parser.add_argument(
+        "--no-missed",
+        dest="missed_recall",
+        action="store_const",
+        const=False,
+        help="turn missed-recall attribution off",
     )
     parser.add_argument(
         "--missed_recall_max_queries",
@@ -169,7 +225,10 @@ def _build_parser():
         type=int,
         default=None,
         metavar="N",
-        help="attribute at most N sampled queries (default: 100); requires --missed_recall",
+        help=(
+            "attribute at most N sampled queries (default: 100); "
+            "requires missed-recall attribution"
+        ),
     )
     parser.add_argument(
         "--missed_recall_max_details",
@@ -180,15 +239,21 @@ def _build_parser():
         metavar="M",
         help=(
             "keep at most M missed-neighbor samples in the report (default: 20); "
-            "requires --missed_recall"
+            "requires missed-recall attribution"
         ),
+    )
+    format_help = (
+        "report format; default: inferred from --output, 'text' on a terminal, otherwise 'json'"
+        if modern
+        else "report format (default: json)"
     )
     parser.add_argument(
         "--format",
+        "-f",
         dest="format",
         choices=FORMATS,
-        default="json",
-        help="report format (default: json)",
+        default=None,
+        help=format_help,
     )
     parser.add_argument(
         "--output",
@@ -196,9 +261,11 @@ def _build_parser():
         dest="output",
         help="write the report to this file instead of stdout",
     )
+    quiet_options = ["--quiet"]
+    if not modern:
+        quiet_options.append("-q")
     parser.add_argument(
-        "--quiet",
-        "-q",
+        *quiet_options,
         dest="quiet",
         action="store_true",
         help="turn the native VSAG logger off",
@@ -278,20 +345,113 @@ def _record_input_identities(args):
             args.save_groundtruth_path.protect(option, path)
 
 
+def _resolve_index(parser, args):
+    """Resolve the index path from the positional argument or ``--index_path``."""
+    positional = args.index_positional
+    option = args.index_path
+    if positional is None and option is None:
+        parser.error("the index path is required (INDEX or --index_path)")
+    if positional is not None and option is not None:
+        parser.error("give the index path either as INDEX or with --index_path, not both")
+    args.index_path = option if option is not None else positional
+
+
+def _stdout_is_terminal():
+    """Return whether the process stdout is an interactive terminal."""
+    stream = getattr(sys, "stdout", None)
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _infer_format(path):
+    """Return the report format named by the extension of ``path`` (json if unknown)."""
+    lowered = path.lower()
+    for suffix, fmt in _FORMAT_EXTENSIONS:
+        if lowered.endswith(suffix):
+            return fmt
+    return "json"
+
+
+def _resolve_format(parser, args):
+    """Resolve ``args.format`` from the explicit flag, the output extension or the terminal."""
+    if args.format is not None:
+        return
+    if getattr(parser, "profile", "legacy") != "modern":
+        args.format = "json"
+        return
+    if args.output is not None:
+        args.format = _infer_format(args.output)
+        return
+    terminal = getattr(args, "_stdout_is_terminal", None)
+    if terminal is None:
+        terminal = _stdout_is_terminal()
+    args.format = "text" if terminal else "json"
+
+
+def _resolve_missed_recall(parser, args, profile, nested):
+    """Resolve the missed-recall switch and validate the caps against it."""
+    embedded = isinstance(nested, dict) and "missed_recall" in nested
+    explicit = args.missed_recall
+    caps = (
+        ("--missed_recall_max_queries", args.missed_recall_max_queries),
+        ("--missed_recall_max_details", args.missed_recall_max_details),
+    )
+    if embedded:
+        if explicit is not None:
+            flag = "--missed_recall" if explicit else "--no-missed"
+            parser.error(
+                "--search_parameter already sets analyze.missed_recall; "
+                "do not also pass %s" % (flag,)
+            )
+        named = [option for option, value in caps if value is not None]
+        if named:
+            parser.error(
+                "--search_parameter already sets analyze.missed_recall; set the caps inside "
+                "analyze.missed_recall instead of %s" % (", ".join(named),)
+            )
+        # Leave the embedded setting alone; the CLI keyword must stay out of the way.
+        args.missed_recall = False
+        return
+    if explicit is not None:
+        args.missed_recall = explicit
+    elif profile == "modern":
+        args.missed_recall = args.query_path is not None
+    else:
+        args.missed_recall = False
+    for option, value in caps:
+        if value is not None and not args.missed_recall:
+            parser.error("%s requires missed-recall attribution (--missed_recall)" % (option,))
+
+
 def _validate(parser, args):
     """Validate the parsed arguments and return the parsed JSON options."""
+    profile = getattr(parser, "profile", "legacy")
+    args._prog = parser.prog
+    _resolve_index(parser, args)
     args.build_parameter = _json_object(parser, "--build_parameter", args.build_parameter)
     args.search_parameter = _json_object(parser, "--search_parameter", args.search_parameter)
     if args.topk < 1:
         parser.error("--topk must be a positive integer, got %d" % (args.topk,))
     if args.max_queries is not None and args.max_queries < 1:
         parser.error("--max_queries must be a positive integer, got %d" % (args.max_queries,))
-    for option, value in (
-        ("--missed_recall_max_queries", args.missed_recall_max_queries),
-        ("--missed_recall_max_details", args.missed_recall_max_details),
-    ):
-        if value is not None and not args.missed_recall:
-            parser.error("%s requires --missed_recall" % (option,))
+    if args.ef is not None:
+        if args.ef < 1:
+            parser.error("--ef must be a positive integer, got %d" % (args.ef,))
+        if args.search_parameter is not None:
+            parser.error(
+                "--ef and --search_parameter cannot be combined; set ef_search inside "
+                "--search_parameter"
+            )
+    nested = (args.search_parameter or {}).get("analyze")
+    if isinstance(nested, dict):
+        for key, option in _ANALYZE_PATH_OPTIONS:
+            if key in nested:
+                parser.error(
+                    "--search_parameter must not set analyze.%s; use %s instead" % (key, option)
+                )
+    _resolve_missed_recall(parser, args, profile, nested)
     if args.missed_recall_max_queries is not None and args.missed_recall_max_queries < 1:
         parser.error(
             "--missed_recall_max_queries must be a positive integer, got %d"
@@ -308,8 +468,12 @@ def _validate(parser, args):
         for option in ("--groundtruth_path", "--save_groundtruth_path", "--max_queries"):
             if getattr(args, option.replace("--", "").replace("-", "_")) is not None:
                 parser.error("%s requires --query_path" % (option,))
+        if args.ef is not None:
+            parser.error("--ef requires --query_path")
         if args.search_parameter is not None:
             parser.error("--search_parameter requires --query_path")
+    if args.ef is not None:
+        args.search_parameter = {"hgraph": {"ef_search": args.ef}}
     if args.groundtruth_path is not None and args.save_groundtruth_path is not None:
         parser.error(
             "--save_groundtruth_path saves a generated ground truth and cannot be combined "
@@ -322,15 +486,9 @@ def _validate(parser, args):
             args.save_groundtruth_path = _SaveDestination(args.save_groundtruth_path)
         except (OSError, ValueError) as error:
             parser.error("--save_groundtruth_path: %s" % (error,))
+    _resolve_format(parser, args)
     _check_output_aliases(parser, args)
     _record_input_identities(args)
-    nested = (args.search_parameter or {}).get("analyze")
-    if isinstance(nested, dict):
-        for key, option in _ANALYZE_PATH_OPTIONS:
-            if key in nested:
-                parser.error(
-                    "--search_parameter must not set analyze.%s; use %s instead" % (key, option)
-                )
     return args
 
 
@@ -512,7 +670,7 @@ def _analyze(index, args):
 
 
 _BASE_PATH_WARNING = (
-    "pyvsag-analyze-index: warning: --base_path is only used for the search analysis (with "
+    "%s: warning: --base_path is only used for the search analysis (with "
     "--query_path); ignoring it for the static analysis of this %s index\n"
 )
 
@@ -523,9 +681,12 @@ def _static_stats(index, args):
     ``--base_path`` only feeds the search analysis. Static-only runs get a note on stderr
     instead of a silently different report.
     """
-    if args.base_path is None:
+    if args.base_path is None or args.query_path is not None:
         return index.get_stats()
-    sys.stderr.write(_BASE_PATH_WARNING % (getattr(index, "_name", "") or "unknown",))
+    prog = getattr(args, "_prog", _LEGACY_PROG)
+    sys.stderr.write(
+        _BASE_PATH_WARNING % (prog, getattr(index, "_name", "") or "unknown")
+    )
     return index.get_stats()
 
 
@@ -576,20 +737,25 @@ def _run(args, stdout_descriptor):
         _write_all(stdout_descriptor, payload)
     if unsaved is not None:
         sys.stderr.write(
-            "pyvsag-analyze-index: ground truth was not saved to %s: %s\n"
-            % (args.save_groundtruth_path, unsaved)
+            "%s: ground truth was not saved to %s: %s\n"
+            % (getattr(args, "_prog", _LEGACY_PROG), args.save_groundtruth_path, unsaved)
         )
         return 1
     return 0
 
 
-def main(argv=None):
+def main(argv=None, *, prog=None, profile="legacy"):
     """Run the command line tool and return its exit status.
 
     ``argv`` defaults to ``sys.argv[1:]``. Unexpected failures while loading the index,
     reading a dataset or running the analysis are reported as
-    ``pyvsag-analyze-index: <message>`` on stderr and return ``1``; argument errors exit
+    ``<prog>: <message>`` on stderr and return ``1``; argument errors exit
     with status ``2`` through :mod:`argparse`.
+
+    ``profile`` selects the argument conventions: ``"legacy"`` matches the historical
+    ``pyvsag-analyze-index`` flags (``-q`` quiet, ``k=100``, json output, missed recall opt-in),
+    while ``"modern"`` (``pyvsag analyze``) gives ``-q`` to the query path, defaults ``k=10``,
+    infers the format and enables missed recall when a query dataset is given.
 
     This function is meant to run as a process entry point: it permanently redirects the
     process stdout descriptor to stderr (see :func:`_redirect_native_stdout`) so that
@@ -598,11 +764,13 @@ def main(argv=None):
     :func:`pyvsag.analyze.build_report` and :func:`pyvsag.analyze.render_report` instead,
     because after :func:`main` returns the process stdout still points at stderr.
     """
-    parser = _build_parser()
+    parser = _build_parser(profile=profile, prog=prog)
     try:
         # ``--help`` and parse failures exit through argparse before the swap, so the help
         # text still reaches the real stdout; everything after it is routed as documented.
         args = parser.parse_args(argv)
+        # Recorded before the swap: after it, descriptor 1 points at stderr.
+        args._stdout_is_terminal = _stdout_is_terminal()
         stdout_descriptor = _redirect_native_stdout()
         args = _validate(parser, args)
         try:
@@ -611,5 +779,5 @@ def main(argv=None):
             if isinstance(args.save_groundtruth_path, _SaveDestination):
                 args.save_groundtruth_path.close()
     except REPORTED_ERRORS as error:
-        sys.stderr.write("pyvsag-analyze-index: %s\n" % (error,))
+        sys.stderr.write("%s: %s\n" % (parser.prog, error))
         return 1

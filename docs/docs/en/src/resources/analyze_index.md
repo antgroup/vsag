@@ -4,8 +4,8 @@ VSAG ships an introspection capability for inspecting an index that has already 
 loaded, so you can diagnose recall regressions, quantization quality, graph health and search
 performance **without** rebuilding the index. It is exposed through:
 
-- the pip-installed command line tool `pyvsag-analyze-index` (**recommended** for HGraph indexes;
-  see *Command line (pip)* below);
+- the pip-installed command line tool `pyvsag analyze` (also the legacy `pyvsag-analyze-index`;
+  **recommended** for HGraph indexes; see *Command line (pip)* below);
 - the Python API `Index.get_stats()` / `Index.analyze()` and the report builder `pyvsag.analyze`
   (see *Diagnosis Report* below);
 - the C++ API `Index::AnalyzeIndexBySearch` (declared in `include/vsag/index.h`);
@@ -16,14 +16,15 @@ performance **without** rebuilding the index. It is exposed through:
 
 ## Command line (pip)
 
-The `pyvsag` wheel installs the `pyvsag-analyze-index` command. It loads a serialized index file,
-collects the static analysis (`Index.get_stats()`), optionally analyzes a query dataset
-(`Index.analyze()`), applies the diagnosis rules of `pyvsag.analyze`, and renders a
-self-contained report. It is the quickest way to turn an index file into a reviewable diagnosis,
-and it can also be started as `python -m pyvsag.analyze`.
+The `pyvsag` wheel installs the `pyvsag` command; `pyvsag analyze` (also `python -m pyvsag
+analyze`) loads a serialized index file, collects the static analysis (`Index.get_stats()`),
+optionally analyzes a query dataset (`Index.analyze()`), applies the diagnosis rules of
+`pyvsag.analyze`, and renders a self-contained report. It is the quickest way to turn an index
+file into a reviewable diagnosis. The historical `pyvsag-analyze-index` command (also `python -m
+pyvsag.analyze`) still works with its original defaults — see *Legacy command* below.
 
 The command supports **HGraph indexes only**. An index of any other type is rejected before it is
-loaded: the command prints `pyvsag-analyze-index: only HGraph indexes are supported; ...` on
+loaded: the command prints `pyvsag analyze: only HGraph indexes are supported; ...` on
 stderr and exits with status `1`. The index is always loaded into memory, so an HGraph index that
 stores raw vectors in file-backed storage (`store_raw_vector` with a `raw_vector_io_type` such as
 `buffer_io` or `mmap_io`) next to FP32 base or reorder codes cannot be analyzed: in memory those raw
@@ -31,26 +32,21 @@ vectors share the FP32 codes, which does not match the file, so loading fails wi
 
 ```bash
 pip install pyvsag
+# If the command is not found right after installing into an active zsh session, run `rehash`.
 
-# Static analysis: structure and health of a built index, JSON on stdout.
-pyvsag-analyze-index -i index.bin > report.json
+# Static analysis: structure and health of a built index, JSON on piped stdout.
+pyvsag analyze index.bin > report.json
 
 # Query analysis: recall, distance quality and latency.
-pyvsag-analyze-index -i index.bin \
-    --query_path queries.fvecs \
-    --search_parameter '{"hgraph": {"ef_search": 128}}' \
-    --topk 50 --format text
+pyvsag analyze hgraph.index -q queries.fvecs -b base.bin \
+    --ef 300 -k 50 -f text
 
-# Reuse or generate ground truth and keep the report in a file.
-pyvsag-analyze-index -i index.bin --query_path queries.bin \
-    --groundtruth_path gt.bin --topk 10 --format markdown --output report.md
-pyvsag-analyze-index -i index.bin --query_path queries.bin \
-    --topk 10 --save_groundtruth_path gt.bin > /dev/null
+# Reuse or generate ground truth and keep the report in a file (format from the extension).
+pyvsag analyze index.bin -q queries.bin -g gt.bin -k 10 -o report.md
+pyvsag analyze index.bin -q queries.bin -k 10 --save-gt gt.bin > /dev/null
 
-# Explain why the reference neighbors were missed (HGraph only).
-pyvsag-analyze-index -i index.bin -qp query.bin \
-    --groundtruth_path gt.bin --missed_recall --missed_recall_max_details 10 \
-    --format markdown
+# Missed-recall attribution (HGraph only) is on by default with a query; tune its caps.
+pyvsag analyze index.bin -q query.bin -g gt.bin --missed_recall_max_details 10 -o report.md
 ```
 
 ### Options
@@ -60,29 +56,42 @@ the same option).
 
 | Option | Alias | Description |
 | --- | --- | --- |
-| `--index_path` | `--index-path`, `-i` | **Required.** Path of the serialized HGraph index file. |
+| `INDEX` | | Positional path of the serialized HGraph index file. Give it either as `INDEX` or as `--index_path`, not both. |
+| `--index_path` | `--index-path`, `-i` | Path of the serialized HGraph index file. |
 | `--build_parameter` | `--build-parameter`, `-bp` | Build parameter JSON. Only needed for files whose footer does not record enough metadata to reopen them. File-backed storage it names is ignored; the index is loaded in memory. |
-| `--query_path` | `--query-path`, `-qp` | Query dataset path. Without it only the static analysis runs. |
+| `--query_path` | `--query-path`, `--query`, `-qp`, `-q`* | Query dataset path. Without it only the static analysis runs. *`-q` is the query path in `pyvsag analyze`; in the legacy command `-q` is `--quiet`. |
 | `--query_data_type` | `--query-data-type` | `auto` (default), `dense`, `npy`, `fvecs`, `bvecs` or `ivecs`. `auto` detects the layout and `dense` is the VSAG `(uint32 rows, uint32 dim, values...)` layout. `bvecs`/`ivecs` integers are converted to the index dtype when every value fits exactly (magnitude up to 2^24 for `float32`, 2^11 for `float16`, 2^8 for `bfloat16`, and [-128, 127] for `int8`). |
-| `--base_path` | `--base-path` | Base dataset of the query analysis: the exact reference vectors used to compute ground truth. It requires `--query_path`; without it the option is ignored with a warning on stderr. |
-| `--groundtruth_path` | `--groundtruth-path` | Existing ground truth file (`uint32 rows, uint32 k, int32 ids, float32 distances`). For HGraph it is checked before the analysis, with or without `--max_queries`: a missing or truncated file, too few rows, or fewer than `--topk` columns exits with status `1`. |
-| `--save_groundtruth_path` | `--save-groundtruth-path` | Writes the ground truth the analyzer generated to this path. The file is replaced only by a complete ground truth; if the analyzer does not write one, an existing file is left unchanged, the report still goes to stdout, and the command exits with status `1`. An existing destination must be a regular file; a symbolic link is replaced itself, never written through. Its directory is opened during argument validation, so renaming or replacing that directory with a link while the index loads cannot redirect the write; the ground truth is then not saved and the command exits with status `1`. Cannot be combined with `--groundtruth_path`. |
+| `--base_path` | `--base-path`, `--base`, `-b` | Base dataset of the query analysis: the exact reference vectors used to compute ground truth. It requires `--query_path`; without it the option is ignored with a warning on stderr. |
+| `--groundtruth_path` | `--groundtruth-path`, `--groundtruth`, `--gt`, `-g` | Existing ground truth file (`uint32 rows, uint32 k, int32 ids, float32 distances`). For HGraph it is checked before the analysis, with or without `--max_queries`: a missing or truncated file, too few rows, or fewer than `--topk` columns exits with status `1`. |
+| `--save_groundtruth_path` | `--save-groundtruth-path`, `--save-gt` | Writes the ground truth the analyzer generated to this path. The file is replaced only by a complete ground truth; if the analyzer does not write one, an existing file is left unchanged, the report still goes to stdout, and the command exits with status `1`. An existing destination must be a regular file; a symbolic link is replaced itself, never written through. Its directory is opened during argument validation, so renaming or replacing that directory with a link while the index loads cannot redirect the write; the ground truth is then not saved and the command exits with status `1`. Cannot be combined with `--groundtruth_path`. |
 | `--search_parameter` | `--search-parameter`, `-sp` | Search parameter JSON, for example `{"hgraph": {"ef_search": 128}}`; requires `--query_path`. Omitted means the binding's default for the index type. Its `analyze` object must not set `base_path`, `groundtruth_path` or `save_groundtruth_path`; use the dedicated options, which validate those files. |
-| `--topk` | `--top-k`, `-k` | Neighbors kept per query (default `100`, the same as the C++ tool). |
+| `--ef` | | Shorthand for `--search_parameter '{"hgraph": {"ef_search": N}}'` (N >= 1). Requires `--query_path` and cannot be combined with `--search_parameter`. |
+| `--topk` | `--top-k`, `-k` | Neighbors kept per query (default `10` in `pyvsag analyze`, `100` in the legacy command, the same as the C++ tool). |
 | `--max_queries` | `--max-queries` | Analyzes only the first N queries. |
-| `--missed_recall` | `--missed-recall` | Attributes the reference neighbors the search missed and adds a **Missed recall** section to the report. Requires `--query_path`; see *Missed-recall attribution* below. |
-| `--missed_recall_max_queries` | `--missed-recall-max-queries` | Attributes at most N of the analyzed queries (positive integer, default `100`). Requires `--missed_recall`. |
-| `--missed_recall_max_details` | `--missed-recall-max-details` | Keeps at most M sample misses in the report (non-negative integer, default `20`). Requires `--missed_recall`. |
-| `--format` | | `text`, `json`, `markdown` or `html` (default `json`). |
+| `--missed_recall` | `--missed-recall`, `-m` | Attributes the reference neighbors the search missed and adds a **Missed recall** section to the report. On by default in `pyvsag analyze` when `--query_path` is given; opt-in in the legacy command. Requires `--query_path`; see *Missed-recall attribution* below. |
+| `--no-missed` | | Turns missed-recall attribution off in `pyvsag analyze`. |
+| `--missed_recall_max_queries` | `--missed-recall-max-queries` | Attributes at most N of the analyzed queries (positive integer, default `100`). Requires missed-recall attribution. |
+| `--missed_recall_max_details` | `--missed-recall-max-details` | Keeps at most M sample misses in the report (non-negative integer, default `20`). Requires missed-recall attribution. |
+| `--format` | `-f` | `text`, `json`, `markdown` or `html`. In `pyvsag analyze` the default is inferred from the `--output` extension (`.json`, `.md`/`.markdown`, `.html`/`.htm`, `.txt`; anything else is `json`), or `text` when stdout is a terminal and `json` otherwise. The legacy command defaults to `json`. |
 | `--output` | `-o` | Writes the rendered report to this file instead of stdout. It must not name the same file (including through a symbolic or hard link) as `--save_groundtruth_path` or any input file; the same holds for `--save_groundtruth_path`. The check is repeated on the opened file just before the report is written, so a link changed during the analysis, an input renamed onto the output name while the analysis runs (the file is compared with the inputs recorded at validation as well as the current ones), or two names of one file on a case-insensitive filesystem exit with status `1` instead of overwriting an input or the saved ground truth. The saved ground truth is likewise not published over an input renamed onto its name. |
-| `--quiet` | `-q` | Turns the native VSAG logger off. |
+| `--quiet` | `-q` (legacy only) | Turns the native VSAG logger off. |
 
-`--groundtruth_path`, `--save_groundtruth_path`, `--search_parameter` and `--max_queries`
+`--groundtruth_path`, `--save_groundtruth_path`, `--search_parameter`, `--ef` and `--max_queries`
 require `--query_path`. `--base_path` also requires it: without `--query_path` the option is
 ignored with a warning on stderr, because it only feeds the search analysis.
 `--missed_recall` needs `--query_path`, and the two `--missed_recall_max_*` flags need
-`--missed_recall`. Note that `--max_queries` limits how many queries are analyzed at all, while
+missed-recall attribution (`--missed_recall`, or a query dataset in `pyvsag analyze`). Note that
+`--max_queries` limits how many queries are analyzed at all, while
 `--missed_recall_max_queries` limits how many of those analyzed queries are attributed.
+
+### Legacy command
+
+`pyvsag-analyze-index` (also `python -m pyvsag.analyze`) keeps the original defaults: `-q` is
+`--quiet`, `-k` defaults to `100`, the format defaults to `json` regardless of `--output`, and
+missed-recall attribution is opt-in (`--missed_recall` / `-m`). It also accepts the new
+non-conflicting conveniences: the positional `INDEX`, `--query`, `--ef`, `-b`/`--base`,
+`-g`/`--gt`, `--save-gt`, `-m`/`--missed`, `--no-missed` and `-f`. If the command is not found
+right after installing into an active zsh session, run `rehash`.
 
 Dense query datasets are decoded as float32 and converted to the index's native representation,
 so `-qp` works for `float16` and `bfloat16` indexes as well.
@@ -96,10 +105,11 @@ query analysis — the raw `analysis` block with fields such as `recall_query` a
 `time_cost_query`.
 
 The rendered report is the **only** content written to stdout. Native VSAG log output, including
-the start-up banner, goes to stderr, so `pyvsag-analyze-index -i index.bin | jq .` is safe;
+the start-up banner, goes to stderr, so `pyvsag analyze index.bin | jq .` is safe;
 `--output` writes the report to a file and leaves stdout empty. Failures while loading, reading or
-analyzing print `pyvsag-analyze-index: <message>` on stderr and exit with status 1, without a
-traceback; invalid arguments exit with status 2.
+analyzing print `<prog>: <message>` on stderr (`pyvsag analyze:` or, in the legacy command,
+`pyvsag-analyze-index:`) and exit with status 1, without a traceback; invalid arguments exit with
+status 2.
 
 ### Truncating queries
 
@@ -544,19 +554,20 @@ The full Python diagnosis layer is described in [pyvsag](../guide/pyvsag.md#diag
 
 #### From the command line
 
-`pyvsag-analyze-index` turns the same option into flags:
+`pyvsag analyze` turns the same option into flags; attribution runs by default whenever a query
+dataset is given, so `-m` is only needed to force it on in the legacy command:
 
 ```bash
-pyvsag-analyze-index -i index.bin -qp query.bin \
-    --groundtruth_path gt.bin \
-    --missed_recall --missed_recall_max_details 10 --format markdown
+pyvsag analyze index.bin -q query.bin -g gt.bin \
+    --missed_recall_max_details 10 -o report.md
 ```
 
 | Flag | Meaning |
 | --- | --- |
-| `--missed_recall` | Runs attribution and adds the **Missed recall** section to the report. Requires `--query_path`. |
-| `--missed_recall_max_queries N` | Attributes at most `N` of the analyzed queries (positive integer, default `100`). Requires `--missed_recall`. |
-| `--missed_recall_max_details M` | Keeps at most `M` sample misses in the report (non-negative integer, default `20`). Requires `--missed_recall`. |
+| `--missed_recall` / `-m` | Runs attribution and adds the **Missed recall** section to the report. Requires `--query_path`. Default on in `pyvsag analyze` when a query dataset is given; opt-in in the legacy command. |
+| `--no-missed` | Turns attribution off (`pyvsag analyze`). Cannot be combined with the `--missed_recall_max_*` flags. |
+| `--missed_recall_max_queries N` | Attributes at most `N` of the analyzed queries (positive integer, default `100`). Requires missed-recall attribution (`--missed_recall`, or `pyvsag analyze` with a query). |
+| `--missed_recall_max_details M` | Keeps at most `M` sample misses in the report (non-negative integer, default `20`). Requires missed-recall attribution (`--missed_recall`, or `pyvsag analyze` with a query). |
 
 The dash spellings (`--missed-recall`, `--missed-recall-max-queries`,
 `--missed-recall-max-details`) are equivalent. `--max_queries` still limits how many queries are
