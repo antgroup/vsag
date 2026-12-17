@@ -109,16 +109,11 @@ logger 指针的所有权 **不** 归 VSAG —— 必须在所有 VSAG 调用期
 |---|---|---|
 | `set_num_threads_building(n)` | `4` | 构建磁盘索引使用的线程数。 |
 | `set_block_size_limit(bytes)` | `128 MiB` | 单次分配 block 的最大值，必须 ≥ 256 KiB（见 `src/options.cpp:53-57`）。 |
-| `set_direct_IO_object_align_bit(bits)` | `9` | 直接 I/O 的最小对齐位数，最大为 21。仅首次有效设置生效。 |
+| `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO 对齐位数，必须 ≤ 21（见 `src/options.cpp:40-46`）。 |
 | `set_logger(Logger*)` | 内置 | 见上文 [Logger](#logger)。 |
 
 这些 option 对进程内所有索引生效，建议启动时设置一次。它们 **不会** 覆盖
 HGraph 的 `build_thread_count` 等具体索引参数。
-
-直接读取文件时，VSAG 取进程配置的最小对齐值和文件实际对齐要求中的较大值。
-Linux 支持时优先通过 `STATX_DIOALIGN` 获取对齐要求。否则，VSAG 在文件有数据后尝试一次
-512 B 直接读，遇到 `EINVAL` 时采用 4 KiB。同一进程中的不同卷可以使用不同的对齐值。
-默认配置为 9，支持 512 B 的卷可以继续使用 512 B 对齐。
 
 ## 哪些 *不* 提供公开扩展接口
 

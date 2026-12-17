@@ -113,7 +113,7 @@ vsag::Options::Instance().set_logger(&my_logger);
 |--------|--------|--------|------|
 | 构建线程 | `num_threads_building()` / `set_num_threads_building(n)` | `4` | 构建索引的线程数。 |
 | 块大小上限 | `block_size_limit()` / `set_block_size_limit(bytes)` | `128 MB` | 每个分配块的最大字节数（必须 > 2 MB）。 |
-| Direct-IO 对齐 | `direct_IO_object_align_bit()` / `set_direct_IO_object_align_bit(bits)` | `9` | 进程级最小对齐位数（≤ 21）。直接读取时还会考虑各文件的对齐要求。 |
+| Direct-IO 对齐 | `direct_IO_object_align_bit()` / `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO 对象对齐，以位为单位（< 21）。 |
 | Logger | `logger()` / `set_logger(Logger*)` | `nullptr` | 当前 [`Logger`](#logger)；设置成功返回 `true`。 |
 
 ## `Logger`

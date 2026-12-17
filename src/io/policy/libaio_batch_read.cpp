@@ -114,7 +114,6 @@ bool
 execute(IOContextPool* pool, const PosixFile& file, uint64_t count, Destination&& destination) {
     AioContextLease context_lease(pool);
     const auto& context = context_lease.Get();
-    const auto alignment = DirectReadBuffer::Alignment(file);
     uint64_t completed_requests = 0;
     while (completed_requests < count) {
         uint64_t slice_size =
@@ -122,6 +121,10 @@ execute(IOContextPool* pool, const PosixFile& file, uint64_t count, Destination&
         struct PendingRead {
             DirectReadBuffer buffer;
             uint8_t* destination{nullptr};
+
+            PendingRead(uint64_t size, uint64_t offset, uint8_t* destination_value)
+                : buffer(size, offset), destination(destination_value) {
+            }
         };
         std::vector<PendingRead> pending_reads;
         pending_reads.reserve(slice_size);
@@ -132,9 +135,8 @@ execute(IOContextPool* pool, const PosixFile& file, uint64_t count, Destination&
             if (request_size == 0) {
                 continue;
             }
-            pending_reads.push_back(
-                {DirectReadBuffer(request_size, destination.Offset(request_index), alignment),
-                 request_destination});
+            pending_reads.emplace_back(
+                request_size, destination.Offset(request_index), request_destination);
             uint64_t pending_index = pending_reads.size() - 1;
             io_prep_pread(context->cb_[pending_index],
                           file.ReadFd(),

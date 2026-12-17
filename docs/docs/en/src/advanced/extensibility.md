@@ -114,18 +114,11 @@ settings that do not belong to a specific index:
 |---|---|---|
 | `set_num_threads_building(n)` | `4` | Threads used while building disk indexes. |
 | `set_block_size_limit(bytes)` | `128 MiB` | Maximum size of a single allocation block. Must be `≥ 256 KiB` (`src/options.cpp:53-57`). |
-| `set_direct_IO_object_align_bit(bits)` | `9` | Minimum direct I/O alignment in bits, up to 21. Only the first valid setting takes effect. |
+| `set_direct_IO_object_align_bit(bits)` | `9` | Direct-IO alignment, in bits. Must be `≤ 21` (alignment size up to 2 MiB; `src/options.cpp:40-46`). |
 | `set_logger(Logger*)` | built-in | See [Logger](#logger). |
 
 These options affect every index in the process; set them once at startup. They
 do **not** override per-index parameters such as HGraph's `build_thread_count`.
-
-For direct reads, VSAG uses the larger of the configured minimum and the
-alignment detected for the file. Linux reports this through `STATX_DIOALIGN`
-when supported. Otherwise, VSAG probes 512-byte reads once the file contains
-data and uses 4 KiB on `EINVAL`. Files on different volumes can use
-different alignments in the same process. The default of 9 keeps 512-byte
-requests available on compatible volumes.
 
 ## What is *not* publicly extensible
 

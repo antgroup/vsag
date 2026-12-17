@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -60,14 +59,6 @@ public:
         return options_.direct_read;
     }
 
-    // A newly created, still empty file cannot be probed yet. Truncate alone may
-    // have created a sparse range, so keep its reads conservative until a write.
-    [[nodiscard]] uint64_t
-    DirectReadAlignment() const {
-        const auto alignment = direct_read_alignment_.load(std::memory_order_relaxed);
-        return alignment == 0 ? 4096 : alignment;
-    }
-
     [[nodiscard]] uint64_t
     Size() const {
         return size_;
@@ -86,15 +77,9 @@ public:
         if (end > size_) {
             size_ = end;
         }
-        if (end != 0 and direct_read_alignment_.load(std::memory_order_relaxed) == 0) {
-            probe_direct_read_alignment();
-        }
     }
 
 private:
-    void
-    probe_direct_read_alignment();
-
     void
     CleanupFailedConstruction() noexcept;
 
@@ -102,8 +87,6 @@ private:
     int read_fd_{-1};
     int write_fd_{-1};
     uint64_t size_{0};
-    // 1 for buffered files, 0 for a direct file awaiting its first data.
-    std::atomic<uint32_t> direct_read_alignment_{1};
 };
 
 }  // namespace vsag

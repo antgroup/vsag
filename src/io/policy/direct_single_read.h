@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +33,10 @@ namespace vsag {
 class DirectReadBuffer {
 public:
     DirectReadBuffer() = default;
+
+    DirectReadBuffer(uint64_t requested_size, uint64_t requested_offset) {
+        Initialize(requested_size, requested_offset, Alignment());
+    }
 
     DirectReadBuffer(uint64_t requested_size, uint64_t requested_offset, uint64_t alignment) {
         Initialize(requested_size, requested_offset, alignment);
@@ -73,6 +76,11 @@ public:
     }
 
     void
+    Reset(uint64_t requested_size, uint64_t requested_offset) {
+        Reset(requested_size, requested_offset, Alignment());
+    }
+
+    void
     Reset(uint64_t requested_size, uint64_t requested_offset, uint64_t alignment) {
         Release();
         Initialize(requested_size, requested_offset, alignment);
@@ -89,11 +97,6 @@ public:
     [[nodiscard]] static uint64_t
     Alignment() {
         return 1ULL << Options::Instance().direct_IO_object_align_bit();
-    }
-
-    [[nodiscard]] static uint64_t
-    Alignment(const PosixFile& file) {
-        return std::max(Alignment(), file.DirectReadAlignment());
     }
 
     [[nodiscard]] uint8_t*
@@ -185,7 +188,8 @@ public:
         if (size == 0) {
             return true;
         }
-        auto buffer = AcquireBuffer(file, offset, size);
+        DirectReadBuffer buffer(size, offset);
+        ReadBuffer(file, buffer);
         std::memcpy(destination, buffer.Data(), size);
         return true;
     }
@@ -211,7 +215,8 @@ public:
         if (size == 0) {
             return nullptr;
         }
-        auto buffer = AcquireBuffer(file, offset, size);
+        DirectReadBuffer buffer(size, offset);
+        ReadBuffer(file, buffer);
         uint8_t* base = buffer.Base();
         // The legacy API must return the allocation base, while the requested bytes begin at an
         // aligned prefix within that same allocation; the source and destination can overlap.
@@ -230,7 +235,7 @@ public:
 
     [[nodiscard]] DirectReadBuffer
     AcquireBuffer(const PosixFile& file, uint64_t offset, uint64_t size) const {
-        DirectReadBuffer buffer(size, offset, DirectReadBuffer::Alignment(file));
+        DirectReadBuffer buffer(size, offset);
         ReadBuffer(file, buffer);
         return buffer;
     }
