@@ -22,6 +22,7 @@
 #include "flatten_interface.h"
 #include "inner_string_params.h"
 #include "io/memory_block_io/memory_block_io.h"
+#include "io/memory_io/memory_io.h"
 #include "io/mmap_io/mmap_io.h"
 #include "layout/variable_record_layout.h"
 #include "quantization/sparse_quantization/sparse_quantizer.h"
@@ -113,6 +114,37 @@ public:
     void
     Prefetch(InnerIdType id) override {};
 
+    // Hint the location table before dense scoring. One nonblocking lock protects the
+    // entire batch against growth of the underlying block table during insertion.
+    void
+    PrefetchLocations(const InnerIdType* ids, InnerIdType count) {
+        if constexpr (IOTmpl::InMemory) {
+            if (ids == nullptr or count == 0) {
+                return;
+            }
+            std::shared_lock lock(mutex_, std::try_to_lock);
+            if (not lock.owns_lock()) {
+                return;
+            }
+            // PrefetchLines rounds down to whole cache lines. ByteIO clips hints
+            // at the published end of the table and ignores out-of-range IDs.
+            for (InnerIdType i = 0; i < count; ++i) {
+                layout_.Locations().Prefetch(ids[i], 64);
+            }
+        }
+    }
+
+    // Opt-in path for the surviving candidates after dense scoring. Other users
+    // of this data cell retain their original Query policy.
+    void
+    QueryPrefetched(float* result_dists,
+                    const ComputerInterfacePtr& computer,
+                    const InnerIdType* idx,
+                    InnerIdType id_count) {
+        auto comp = std::static_pointer_cast<Computer<QuantTmpl>>(computer);
+        this->query<true>(result_dists, comp, idx, id_count, nullptr);
+    }
+
     void
     ExportModel(const FlattenInterfacePtr& other) const override {
         std::stringstream ss;
@@ -183,6 +215,7 @@ private:
         MULTI_READ,
     };
 
+    template <bool PrefetchPayload = false>
     inline void
     query(float* result_dists,
           const std::shared_ptr<Computer<QuantTmpl>>& computer,
@@ -243,6 +276,9 @@ private:
     VariableRecordLayout<OffsetAndLengthLocationPolicy, MemoryBlockIO, IOTmpl> layout_{};
     uint64_t max_code_size_{0};
 };
+
+using MemorySparseVectorDataCell =
+    SparseVectorDataCell<SparseQuantizer<MetricType::METRIC_TYPE_IP>, MemoryIO>;
 
 }  // namespace vsag
 

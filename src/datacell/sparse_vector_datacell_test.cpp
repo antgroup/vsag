@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "datacell/sparse_vector_datacell.h"
+
 #include <atomic>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -133,6 +135,46 @@ TEST_CASE("SparseDataCell Basic Test", "[ut][SparseDataCell] ") {
         delete[] item.vals_;
         delete[] item.ids_;
     }
+}
+
+TEST_CASE("SparseDataCell batched prefetch preserves query order", "[ut][SparseDataCell]") {
+    std::string value_type = GENERATE("fp32", "fp16");
+    auto param = std::make_shared<SparseVectorDataCellParameter>();
+    param->FromJson(JsonType::Parse(fmt::format(R"({{
+        "io_params": {{"type": "memory_io"}},
+        "quantization_params": {{"type": "sparse", "value_type": "{}"}}
+    }})",
+                                                value_type)));
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.metric_ = MetricType::METRIC_TYPE_IP;
+    common.dim_ = 100;
+    auto cell = FlattenInterface::MakeInstance(param, common);
+    auto* sparse = dynamic_cast<MemorySparseVectorDataCell*>(cell.get());
+    REQUIRE(sparse != nullptr);
+
+    uint32_t dims[] = {0, 2, 4, 7, 8, 11, 13, 17, 21};
+    float vals[] = {1.0F, -0.4F, 0.33F, 0.9F, 0.8F, 0.5F, 0.7F, 0.2F, 0.1F};
+    SparseVector docs[] = {{9, dims, vals}, {3, dims, vals}, {1, dims, vals}};
+    sparse->Train(docs, 3);
+    for (InnerIdType i = 0; i < 12; ++i) {
+        sparse->InsertVector(&docs[i % 3], i);
+    }
+    auto computer = sparse->FactoryComputer(docs);
+    REQUIRE_NOTHROW(sparse->PrefetchLocations(nullptr, 0));
+    REQUIRE_NOTHROW(sparse->QueryPrefetched(nullptr, computer, nullptr, 0));
+    const InnerIdType ids[] = {11, 2, 3, 0, 4, 5, 2, 1, 11, 7, 6};
+    for (InnerIdType count = 1; count <= 11; ++count) {
+        std::vector<float> expected(count), actual(count);
+        sparse->Query(expected.data(), computer, ids, count);
+        sparse->PrefetchLocations(ids, count);
+        sparse->QueryPrefetched(actual.data(), computer, ids, count);
+        REQUIRE(actual == expected);
+    }
+    const InnerIdType invalid[] = {0, 1, 2, 3, std::numeric_limits<InnerIdType>::max()};
+    float output[5]{};
+    REQUIRE_NOTHROW(sparse->PrefetchLocations(invalid, 5));
+    REQUIRE_THROWS_AS(sparse->QueryPrefetched(output, computer, invalid, 5), VsagException);
 }
 
 TEST_CASE("SparseDataCell FP16 values", "[ut][SparseDataCell][fp16]") {
@@ -304,6 +346,13 @@ TEST_CASE("SparseDataCell Concurrent Test", "[ut][SparseDataCell][concurrent] ")
     data_cell->Resize(base_count);
     fixtures::ThreadPool thread_pool(4);
     std::vector<std::future<void>> futures;
+    if (auto* sparse = dynamic_cast<MemorySparseVectorDataCell*>(data_cell.get())) {
+        futures.push_back(thread_pool.enqueue([&, sparse]() {
+            for (int i = 0; i < 16; ++i) {
+                sparse->PrefetchLocations(idx.data(), base_count);
+            }
+        }));
+    }
     futures.push_back(thread_pool.enqueue([&]() {
         data_cell->BatchInsertVector(sparse_vectors.data(), base_count / 2, idx.data());
     }));
@@ -642,6 +691,12 @@ TEST_CASE("SparseDataCell Backward Compat Deserialize", "[ut][SparseDataCell]") 
     std::vector<float> dist_loaded(base_count);
     src->Query(dist_src.data(), computer_src, all_ids.data(), base_count);
     loaded->Query(dist_loaded.data(), computer_loaded, all_ids.data(), base_count);
+    auto* sparse = dynamic_cast<MemorySparseVectorDataCell*>(loaded.get());
+    REQUIRE(sparse != nullptr);
+    std::vector<float> prefetched(base_count);
+    sparse->PrefetchLocations(all_ids.data(), base_count);
+    sparse->QueryPrefetched(prefetched.data(), computer_loaded, all_ids.data(), base_count);
+    REQUIRE(prefetched == dist_loaded);
     for (uint32_t i = 0; i < base_count; ++i) {
         REQUIRE(dist_src[i] == dist_loaded[i]);
     }

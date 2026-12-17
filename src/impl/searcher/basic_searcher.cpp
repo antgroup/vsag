@@ -28,6 +28,7 @@
 #include "impl/query_computer_pool.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "impl/searcher/distance_early_stop.h"
+#include "impl/searcher/guide_distance_cache.h"
 #include "impl/searcher/searcher_utils.h"
 #include "utils/filter_search_skip_strategy.h"
 #include "vsag/allocator.h"
@@ -708,10 +709,17 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
         return top_candidates;
     }
 
+    // UHG validates that its forward vectors match this guide before enabling capture.
+    auto* guide_distances =
+        (use_custom_distance || preset_computer || inner_search_param.enable_rabitq_one_bit_search)
+            ? nullptr
+            : GuideDistanceCache::Capture::For(flatten.get(), query);
+    const auto& scoring_cell =
+        guide_distances && guide_distances->Forward() ? *guide_distances->Forward() : flatten;
     ComputerLease computer_lease;
     ComputerInterfacePtr computer = preset_computer;
     if (not use_custom_distance and computer == nullptr) {
-        computer_lease = AcquireQueryComputer(flatten, query, ctx);
+        computer_lease = AcquireQueryComputer(scoring_cell, query, ctx);
         computer = computer_lease.computer;
     }
 
@@ -780,7 +788,7 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
 
     auto score_ids = [&](const InnerIdType* ids, uint64_t count, float* scores) {
         if (not use_custom_distance) {
-            flatten->Query(scores, computer, ids, count, ctx);
+            scoring_cell->Query(scores, computer, ids, count, ctx);
             return;
         }
         CHECK_ARGUMENT(label_table != nullptr, "custom distance requires a label table");
@@ -857,7 +865,7 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
     } else if (inner_search_param.enable_rabitq_one_bit_search) {
         flatten->QueryWithDistanceLowerBound(&dist, nullptr, computer, &ep, 1, ctx);
     } else {
-        flatten->Query(&dist, computer, &ep, 1, ctx);
+        scoring_cell->Query(&dist, computer, &ep, 1, ctx);
     }
     ++dist_cmp;
     if (check_func(ep) and is_result_distance_eligible<mode>(dist, inner_search_param)) {
@@ -1022,8 +1030,12 @@ BasicSearcher::search_impl(const GraphInterfacePtr& graph,
                                                  count_no_visited,
                                                  ctx);
         } else {
-            flatten->Query(
+            scoring_cell->Query(
                 line_dists.data(), computer, to_be_visited_id.data(), count_no_visited, ctx);
+            if (guide_distances != nullptr) {
+                guide_distances->Record(
+                    to_be_visited_id.data(), count_no_visited, line_dists.data());
+            }
         }
         dist_cmp += count_no_visited;
 
