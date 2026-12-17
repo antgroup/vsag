@@ -1998,6 +1998,13 @@ def test_pyvsag_analyze_rejects_int8_query_analysis(tmp_path):
         assert message in result.stderr
     static = _pyvsag("analyze", str(index_path), "-f", "json")
     assert static.returncode == 0, static.stderr
+    h5py = pytest.importorskip("h5py")
+    dataset = tmp_path / "int8.hdf5"
+    rows = np.ones((4, DIM), dtype=np.float32)
+    _write_hdf5(h5py, dataset, rows, rows, distance="ip")
+    result = _pyvsag("analyze", str(index_path), "-d", str(dataset), "-f", "json")
+    assert result.returncode == 2, result.stderr
+    assert message in result.stderr
 
 
 def test_pyvsag_analyze_fvecs_and_float64_base(workdir, tmp_path):
@@ -2152,7 +2159,9 @@ def test_groundtruth_cache_skipped_when_inputs_change(
             return result
 
         monkeypatch.setattr(index, "analyze", changing_analyze)
-    analysis = _cli_module._analyze(index, args)
+    analysis = _cli_module._analyze(
+        index, args, index.get_stats(), _cli_module._index_info(index, args.index_path)
+    )
     assert analysis["recall_query"] > 0
     assert list(cache_dir.glob("*.gt")) == []
     action = "reading" if change_before_lookup else "writing"
@@ -2197,7 +2206,9 @@ def test_groundtruth_cache_needs_pinned_inputs(workdir, tmp_path, monkeypatch, c
     )
     args = _cli_module._validate(parser, args)
     index = pyvsag.Index.from_file(str(workdir / "index.bin"))
-    analysis = _cli_module._analyze(index, args)
+    analysis = _cli_module._analyze(
+        index, args, index.get_stats(), _cli_module._index_info(index, args.index_path)
+    )
     assert analysis["recall_query"] > 0
     assert "groundtruth_cache" not in analysis["_analysis"]
     assert list(cache_dir.glob("*.gt")) == []
@@ -2236,3 +2247,329 @@ def test_sampled_queries_keep_the_seeded_random_order(tmp_path):
     assert sample == {"count": rows, "seed": 11, "base_rows": rows}
     np.testing.assert_array_equal(queries[:, 0].astype(np.int64), expected)
     assert queries[:, 0].max() >= rows // 2
+
+
+# -- ``-d/--dataset`` (ann-benchmarks HDF5) ------------------------------------------------
+
+
+def _write_hdf5(h5py, path, base, queries, neighbors=None, distances=None, distance=None):
+    with h5py.File(path, "w") as file:
+        file.attrs["type"] = "dense"
+        if distance is not None:
+            file.attrs["distance"] = distance
+        file.create_dataset("train", data=base)
+        if queries is not None:
+            file.create_dataset("test", data=queries)
+        if neighbors is not None:
+            file.create_dataset("neighbors", data=neighbors)
+        if distances is not None:
+            file.create_dataset("distances", data=distances)
+
+
+@pytest.fixture(scope="module")
+def dataset_workdir(tmp_path_factory):
+    """Ann-benchmarks style HDF5 datasets built from the same small dataset."""
+    h5py = pytest.importorskip("h5py")
+    directory = tmp_path_factory.mktemp("analyze-cli-hdf5")
+    base, _, queries = _dataset()
+    distances = ((queries[:, None, :] - base[None, :, :]) ** 2).sum(axis=2)
+    order = np.argsort(distances, axis=1)[:, :GT_DEPTH]
+    gt_ids = order.astype(np.int64)
+    gt_dist = np.take_along_axis(distances, order, axis=1).astype(np.float32)
+    _write_hdf5(
+        h5py,
+        str(directory / "data.hdf5"),
+        base,
+        queries,
+        neighbors=gt_ids,
+        distances=gt_dist,
+        distance="euclidean",
+    )
+    _write_hdf5(
+        h5py,
+        str(directory / "short.hdf5"),
+        base,
+        queries,
+        neighbors=gt_ids[:, :3],
+        distance="euclidean",
+    )
+    _write_hdf5(h5py, str(directory / "mismatch.hdf5"), base[:400], queries)
+    _write_hdf5(h5py, str(directory / "wrongdim.hdf5"), base[:, :8], queries[:, :8])
+    _write_hdf5(
+        h5py,
+        str(directory / "othermetric.hdf5"),
+        base,
+        queries,
+        neighbors=gt_ids,
+        distance="angular",
+    )
+    _write_hdf5(
+        h5py,
+        str(directory / "notest.hdf5"),
+        base,
+        None,
+        neighbors=gt_ids,
+        distance="euclidean",
+    )
+    _write_hdf5(
+        h5py,
+        str(directory / "train_only.hdf5"),
+        base,
+        queries,
+        distance="euclidean",
+    )
+    # train has a mismatched dim and count: it must not be read when neighbors are used.
+    _write_hdf5(
+        h5py,
+        str(directory / "bad_train.hdf5"),
+        base[:10, :8],
+        queries,
+        neighbors=gt_ids,
+        distance="euclidean",
+    )
+    write_vectors(str(directory / "other.bin"), queries[4:])
+    write_vectors(str(directory / "reversed.bin"), queries[::-1])
+    write_vectors(str(directory / "otherbase.bin"), base[::-1])
+    return directory
+
+
+def test_dataset_default_mapping(workdir, dataset_workdir):
+    result = _pyvsag(
+        "analyze", str(workdir / "index.bin"), "-d", str(dataset_workdir / "data.hdf5")
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning:" not in result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["analysis_meta"]["analysis_type"] == "search"
+    assert payload["analysis_meta"]["dataset"] == "data.hdf5"
+    assert payload["analysis_meta"]["sample_count"] == QUERY_COUNT
+    _recall(payload)
+    assert "missed_recall" in payload
+
+
+def test_dataset_overrides(workdir, dataset_workdir):
+    index = str(workdir / "index.bin")
+    data = str(dataset_workdir / "data.hdf5")
+    other = str(dataset_workdir / "other.bin")
+    train_only = str(dataset_workdir / "train_only.hdf5")
+    reference = _pyvsag("analyze", index, "-d", train_only, "-q", other, "-k", "10")
+    assert reference.returncode == 0, reference.stderr
+    result = _pyvsag("analyze", index, "-d", data, "-q", other, "-k", "10")
+    assert result.returncode == 0, result.stderr
+    assert "ignoring stored neighbors" in result.stderr
+    payload = json.loads(result.stdout)
+    assert _recall(payload) == pytest.approx(_recall(json.loads(reference.stdout)))
+    assert payload["analysis_meta"]["sample_count"] == 4
+    assert payload["analysis_meta"]["dataset"] == "data.hdf5"
+
+    result = _pyvsag("analyze", index, "-d", data, "--max_queries", "3", "-k", "10")
+    assert result.returncode == 0, result.stderr
+    assert "warning:" not in result.stderr
+    payload = json.loads(result.stdout)
+    _recall(payload)
+    assert payload["analysis_meta"]["sample_count"] == 3
+
+    result = _pyvsag(
+        "analyze",
+        index,
+        "-d",
+        str(dataset_workdir / "short.hdf5"),
+        "-g",
+        str(workdir / "gt.bin"),
+        "-k",
+        "10",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning:" not in result.stderr
+    _recall(json.loads(result.stdout))
+
+
+def test_dataset_query_override_ignores_neighbors(workdir, dataset_workdir):
+    index = str(workdir / "index.bin")
+    queries = str(dataset_workdir / "reversed.bin")
+    train_only = str(dataset_workdir / "train_only.hdf5")
+    reference = _pyvsag("analyze", index, "-d", train_only, "-q", queries, "-k", "10")
+    assert reference.returncode == 0, reference.stderr
+    result = _pyvsag(
+        "analyze", index, "-d", str(dataset_workdir / "data.hdf5"), "-q", queries, "-k", "10"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning:" in result.stderr
+    assert "ignoring stored neighbors" in result.stderr
+    assert "computing ground truth from base" in result.stderr
+    expected = _recall(json.loads(reference.stdout))
+    assert _recall(json.loads(result.stdout)) == pytest.approx(expected)
+
+
+def test_dataset_base_override_ignores_neighbors(workdir, dataset_workdir):
+    index = str(workdir / "index.bin")
+    base = str(dataset_workdir / "otherbase.bin")
+    train_only = str(dataset_workdir / "train_only.hdf5")
+    reference = _pyvsag("analyze", index, "-d", train_only, "-b", base, "-k", "10")
+    assert reference.returncode == 0, reference.stderr
+    result = _pyvsag(
+        "analyze", index, "-d", str(dataset_workdir / "data.hdf5"), "-b", base, "-k", "10"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning:" in result.stderr
+    assert "ignoring stored neighbors" in result.stderr
+    assert "computing ground truth from base" in result.stderr
+    expected = _recall(json.loads(reference.stdout))
+    payload = json.loads(result.stdout)
+    assert _recall(payload) == pytest.approx(expected)
+    # The dataset supplies the queries, so -b neither samples queries nor uses the GT cache.
+    assert "query_source" not in payload["analysis_meta"]
+    assert "groundtruth_cache" not in payload["analysis_meta"]
+
+
+def test_dataset_rejects_sample_and_seed(workdir, dataset_workdir):
+    for option in ("--sample", "--seed"):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-d",
+            str(dataset_workdir / "data.hdf5"),
+            "-b",
+            str(dataset_workdir / "otherbase.bin"),
+            option,
+            "5",
+        )
+        assert result.returncode == 2
+        assert "%s cannot be combined with --dataset" % option in result.stderr
+
+
+def test_dataset_neighbors_do_not_read_train(workdir, dataset_workdir):
+    index = str(workdir / "index.bin")
+    result = _pyvsag(
+        "analyze", index, "-d", str(dataset_workdir / "bad_train.hdf5"), "-k", "10"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning:" not in result.stderr
+    reference = _pyvsag("analyze", index, "-d", str(dataset_workdir / "data.hdf5"), "-k", "10")
+    assert reference.returncode == 0, reference.stderr
+    expected = _recall(json.loads(reference.stdout))
+    assert _recall(json.loads(result.stdout)) == pytest.approx(expected)
+
+
+def test_dataset_fewer_neighbors_than_k(workdir, dataset_workdir):
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "-d",
+        str(dataset_workdir / "short.hdf5"),
+        "-k",
+        "10",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning:" in result.stderr
+    assert "fewer than k=10" in result.stderr
+    payload = json.loads(result.stdout)
+    _recall(payload)
+    assert payload["analysis_meta"]["sample_count"] == QUERY_COUNT
+
+
+def test_dataset_train_size_mismatch(workdir, dataset_workdir):
+    result = _pyvsag(
+        "analyze", str(workdir / "index.bin"), "-d", str(dataset_workdir / "mismatch.hdf5")
+    )
+    assert result.returncode == 1
+    assert "the dataset has 400 train vectors but the index holds 500" in result.stderr
+    assert "-d only applies to indexes built from train with ids 0..N-1" in result.stderr
+
+
+def test_dataset_dim_mismatch(workdir, dataset_workdir):
+    result = _pyvsag(
+        "analyze", str(workdir / "index.bin"), "-d", str(dataset_workdir / "wrongdim.hdf5")
+    )
+    assert result.returncode == 1
+    assert "the dataset has test dim 8 but the index dim is 16" in result.stderr
+
+
+def test_dataset_missing_test(workdir, dataset_workdir):
+    index = str(workdir / "index.bin")
+    result = _pyvsag("analyze", index, "-d", str(dataset_workdir / "notest.hdf5"))
+    assert result.returncode == 1
+    assert "missing required HDF5 dataset 'test'" in result.stderr
+    result = _pyvsag(
+        "analyze",
+        index,
+        "-d",
+        str(dataset_workdir / "notest.hdf5"),
+        "-q",
+        str(workdir / "queries.bin"),
+        "-k",
+        "10",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ignoring stored neighbors" in result.stderr
+    _recall(json.loads(result.stdout))
+
+
+def test_dataset_metric_mismatch_warns(workdir, dataset_workdir):
+    result = _pyvsag(
+        "analyze", str(workdir / "index.bin"), "-d", str(dataset_workdir / "othermetric.hdf5")
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning:" in result.stderr
+    assert "'cosine'" in result.stderr and "'l2'" in result.stderr
+    _recall(json.loads(result.stdout))
+
+
+def test_dataset_missing_h5py(workdir, dataset_workdir):
+    index = str(workdir / "index.bin")
+    data = str(dataset_workdir / "data.hdf5")
+    script = (
+        "import sys\n"
+        "sys.modules['h5py'] = None\n"
+        "from pyvsag.analyze._cli import main\n"
+        "raise SystemExit(main([%r, '-d', %r], prog='pyvsag analyze', profile='modern'))\n"
+        % (index, data)
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode == 2
+    assert "pyvsag analyze: error:" in result.stderr
+    assert "pip install pyvsag[hdf5]" in result.stderr
+
+
+def test_legacy_dataset_option(workdir, dataset_workdir):
+    result = _cli(
+        "-i", str(workdir / "index.bin"), "-d", str(dataset_workdir / "data.hdf5"), "-k", "10"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--base_path is only used" not in result.stderr
+    assert "warning:" not in result.stderr
+    payload = json.loads(result.stdout)
+    _recall(payload)
+    assert payload["analysis_meta"]["dataset"] == "data.hdf5"
+    assert "missed_recall" not in payload
+
+
+def test_dataset_save_groundtruth_conflicts_with_neighbors(workdir, dataset_workdir, tmp_path):
+    index = str(workdir / "index.bin")
+    result = _pyvsag(
+        "analyze",
+        index,
+        "-d",
+        str(dataset_workdir / "data.hdf5"),
+        "--save-gt",
+        str(tmp_path / "gt1.bin"),
+    )
+    assert result.returncode == 2
+    assert "--save_groundtruth_path" in result.stderr
+
+    saved = tmp_path / "gt2.bin"
+    result = _pyvsag(
+        "analyze",
+        index,
+        "-d",
+        str(dataset_workdir / "short.hdf5"),
+        "-k",
+        "10",
+        "--save-gt",
+        str(saved),
+    )
+    assert result.returncode == 0, result.stderr
+    assert saved.is_file() and saved.stat().st_size > 0
+    _recall(json.loads(result.stdout))

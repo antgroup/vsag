@@ -161,6 +161,15 @@ def _build_parser(profile="legacy", prog=None):
             "without --query_path N queries are sampled from it (--sample, --seed)"
         )
     parser.add_argument(
+        "--dataset",
+        "-d",
+        dest="dataset",
+        help=(
+            "ann-benchmarks HDF5 file: queries come from 'test', base from 'train' and "
+            "ground truth from 'neighbors' (+ 'distances') unless overridden"
+        ),
+    )
+    parser.add_argument(
         "--base_path",
         "--base-path",
         "--base",
@@ -368,6 +377,7 @@ _INPUT_OPTIONS = (
     ("query_path", "--query_path"),
     ("base_path", "--base_path"),
     ("groundtruth_path", "--groundtruth_path"),
+    ("dataset", "--dataset"),
 )
 _OUTPUT_OPTIONS = (("output", "--output"), ("save_groundtruth_path", "--save_groundtruth_path"))
 
@@ -386,7 +396,7 @@ def _check_output_aliases(parser, args):
     """Reject an output path that is another output or one of the input files."""
     outputs = [(option, getattr(args, key)) for key, option in _OUTPUT_OPTIONS]
     outputs = [(option, path) for option, path in outputs if path is not None]
-    inputs = [(option, getattr(args, key)) for key, option in _INPUT_OPTIONS]
+    inputs = [(option, getattr(args, key, None)) for key, option in _INPUT_OPTIONS]
     inputs = [(option, path) for option, path in inputs if path is not None]
     for position, (option, path) in enumerate(outputs):
         for other_option, other in outputs[position + 1 :] + inputs:
@@ -398,7 +408,7 @@ def _record_input_identities(args):
     """Remember the files the inputs name now, so later checks still see them if renamed."""
     args.protected_inputs = []
     for key, option in _INPUT_OPTIONS:
-        path = getattr(args, key)
+        path = getattr(args, key, None)
         if path is None:
             continue
         try:
@@ -457,7 +467,12 @@ def _resolve_format(parser, args):
 
 def _samples_queries(profile, args):
     """Return whether the run samples its queries from ``--base_path``."""
-    return profile == "modern" and args.query_path is None and args.base_path is not None
+    return (
+        profile == "modern"
+        and args.query_path is None
+        and args.base_path is not None
+        and getattr(args, "dataset", None) is None
+    )
 
 
 def _resolve_missed_recall(parser, args, profile, nested):
@@ -487,7 +502,11 @@ def _resolve_missed_recall(parser, args, profile, nested):
     if explicit is not None:
         args.missed_recall = explicit
     elif profile == "modern":
-        args.missed_recall = args.query_path is not None or _samples_queries(profile, args)
+        args.missed_recall = (
+            args.query_path is not None
+            or args.dataset is not None
+            or _samples_queries(profile, args)
+        )
     else:
         args.missed_recall = False
     for option, value in caps:
@@ -514,12 +533,25 @@ def _report_lang(parser, option_value):
     return "en"  # pragma: no cover - parser.error exits
 
 
+def _require_h5py(parser):
+    """Import and return ``h5py``, or fail as an argument error when it is missing."""
+    try:
+        import h5py
+    except ImportError:
+        parser.error(
+            "reading HDF5 datasets requires h5py; install it with "
+            "'pip install pyvsag[hdf5]' or 'pip install h5py'"
+        )
+    return h5py
+
+
 def _validate(parser, args):
     """Validate the parsed arguments and return the parsed JSON options."""
     profile = getattr(parser, "profile", "legacy")
     args._prog = parser.prog
     args._parser = parser
     _resolve_index(parser, args)
+    h5py_module = _require_h5py(parser) if args.dataset is not None else None
     args.build_parameter = _json_object(parser, "--build_parameter", args.build_parameter)
     args.search_parameter = _json_object(parser, "--search_parameter", args.search_parameter)
     args.lang = _report_lang(parser, args.lang)
@@ -534,6 +566,8 @@ def _validate(parser, args):
         if args.seed is not None and args.seed < 0:
             parser.error("--seed must be a non-negative integer, got %d" % (args.seed,))
         for option, value in (("--sample", args.sample), ("--seed", args.seed)):
+            if value is not None and args.dataset is not None:
+                parser.error("%s cannot be combined with --dataset" % (option,))
             if value is not None and (args.query_path is not None or args.base_path is None):
                 parser.error("%s requires --base_path without --query_path" % (option,))
         if args.sample is None:
@@ -568,7 +602,7 @@ def _validate(parser, args):
             "--missed_recall_max_details must be a non-negative integer, got %d"
             % (args.missed_recall_max_details,)
         )
-    if args.query_path is None:
+    if args.query_path is None and args.dataset is None:
         if sampled:
             if args.groundtruth_path is not None:
                 parser.error("--groundtruth_path requires --query_path")
@@ -589,6 +623,24 @@ def _validate(parser, args):
             "--save_groundtruth_path saves a generated ground truth and cannot be combined "
             "with --groundtruth_path"
         )
+    if (
+        args.dataset is not None
+        and args.save_groundtruth_path is not None
+        and args.groundtruth_path is None
+        and args.query_path is None
+        and args.base_path is None
+    ):
+        with h5py_module.File(args.dataset, "r") as file:
+            neighbors = file["neighbors"] if "neighbors" in file else None
+            if (
+                neighbors is not None
+                and len(neighbors.shape) == 2
+                and neighbors.shape[1] >= args.topk
+            ):
+                parser.error(
+                    "--save_groundtruth_path saves a generated ground truth and cannot be "
+                    "combined with the ground truth stored in the dataset ('neighbors')"
+                )
     if args.save_groundtruth_path is not None:
         # Pin the directory once, so the alias check, the analysis and the publication use the
         # same directory even if it is renamed or replaced by a link while the index loads.
@@ -601,6 +653,7 @@ def _validate(parser, args):
     _record_input_identities(args)
     args._gt_cache = (
         profile == "modern"
+        and args.dataset is None
         and args.base_path is not None
         and args.groundtruth_path is None
         and not getattr(args, "no_cache", False)
@@ -650,7 +703,9 @@ def _write_report(args, payload):
         opened = os.fstat(descriptor)
         protected = getattr(args, "protected_inputs", None)
         if protected is None:
-            protected = [(option, getattr(args, key), None) for key, option in _INPUT_OPTIONS]
+            protected = [
+                (option, getattr(args, key, None), None) for key, option in _INPUT_OPTIONS
+            ]
         protected = [entry for entry in protected if entry[1] is not None]
         if args.save_groundtruth_path is not None:
             published = getattr(args.save_groundtruth_path, "published", None)
@@ -700,6 +755,17 @@ def _native_dense_queries(index, queries):
     return queries
 
 
+def _prepare_queries(index, queries, max_queries):
+    """Return ``(queries, truncated)`` after ``--max_queries`` and the index conversion."""
+    total = int(queries.shape[0])
+    queries = np.ascontiguousarray(queries)
+    limit = max_queries
+    truncated = limit is not None and limit < total
+    if truncated:
+        queries = np.ascontiguousarray(queries[:limit])
+    return _native_dense_queries(index, queries), truncated
+
+
 def _query_argument(index, args):
     """Return ``(queries, truncated)`` for the query dataset of the run."""
     kind = None if args.query_data_type == "auto" else args.query_data_type
@@ -709,13 +775,7 @@ def _query_argument(index, args):
         dtype=getattr(index, "_dtype", None),
         dim=getattr(index, "_dim", None),
     )
-    total = int(queries.shape[0])
-    queries = np.ascontiguousarray(queries)
-    limit = args.max_queries
-    truncated = limit is not None and limit < total
-    if truncated:
-        queries = np.ascontiguousarray(queries[:limit])
-    return _native_dense_queries(index, queries), truncated
+    return _prepare_queries(index, queries, args.max_queries)
 
 
 _INT8_QUERY_ERROR = (
@@ -1020,13 +1080,132 @@ def _drop_skipped_save(analysis):
         skipped.pop("save_groundtruth_path", None)
 
 
-def _analyze(index, args):
+def _hdf5_metrics():
+    """Return the HDF5 ``distance`` attribute to metric map, reusing the eval one if importable."""
+    try:
+        from ..eval.dataset import _HDF5_METRICS
+    except (ImportError, OSError):
+        return {"euclidean": "l2", "angular": "cosine", "ip": "ip", "l2": "l2", "cosine": "cosine"}
+    return _HDF5_METRICS
+
+
+def _analyze_dataset(index, args, stats, info):
+    """Return the analysis dict of a search run whose data comes from ``--dataset``."""
+    import h5py
+
+    prog = getattr(args, "_prog", _LEGACY_PROG)
+    dim = info.get("dim")
+    if dim is None:
+        dim = getattr(index, "_dim", None)
+    metrics = _hdf5_metrics()
+    with h5py.File(args.dataset, "r") as file:
+        kind = file.attrs.get("type", "dense")
+        kind = kind.decode("utf-8") if isinstance(kind, bytes) else str(kind)
+        if kind != "dense":
+            raise ValueError("unsupported HDF5 dataset type %r: only dense is supported" % kind)
+        attribute = file.attrs.get("distance")
+        if attribute is not None:
+            attribute = (
+                attribute.decode("utf-8") if isinstance(attribute, bytes) else str(attribute)
+            )
+            metric = metrics.get(attribute)
+            index_metric = info.get("metric_type")
+            if metric is not None and index_metric is not None and metric != index_metric:
+                sys.stderr.write(
+                    "%s: warning: the dataset distance %r maps to metric %r, but the index "
+                    "metric is %r\n" % (prog, attribute, metric, index_metric)
+                )
+        if "train" not in file:
+            raise ValueError("missing required HDF5 dataset 'train' in %s" % (args.dataset,))
+        queries = None
+        if args.query_path is None:
+            if "test" not in file:
+                raise ValueError("missing required HDF5 dataset 'test' in %s" % (args.dataset,))
+            test = file["test"][...]
+            if test.ndim != 2:
+                raise ValueError("HDF5 dataset 'test' must be 2-dimensional")
+            if dim is not None and test.shape[1] != int(dim):
+                raise ValueError(
+                    "the dataset has test dim %d but the index dim is %d"
+                    % (test.shape[1], int(dim))
+                )
+            queries = test
+        neighbors = None
+        distances = None
+        use_neighbors = False
+        if args.groundtruth_path is None and "neighbors" in file:
+            if args.query_path is not None or args.base_path is not None:
+                sys.stderr.write(
+                    "%s: warning: --dataset: ignoring stored neighbors because "
+                    "--query_path/--base_path overrides the file; computing ground truth "
+                    "from base\n" % (prog,)
+                )
+            else:
+                neighbors = file["neighbors"][...]
+                if neighbors.ndim != 2:
+                    raise ValueError("HDF5 dataset 'neighbors' must be 2-dimensional")
+                if "distances" in file:
+                    candidate = file["distances"][...]
+                    if candidate.shape == neighbors.shape:
+                        distances = candidate
+                use_neighbors = neighbors.shape[1] >= args.topk
+        base = args.base_path
+        if base is None and args.groundtruth_path is None and not use_neighbors:
+            train_shape = file["train"].shape
+            if len(train_shape) != 2:
+                raise ValueError("HDF5 dataset 'train' must be 2-dimensional")
+            if dim is not None and train_shape[1] != int(dim):
+                raise ValueError(
+                    "the dataset has train dim %d but the index dim is %d"
+                    % (train_shape[1], int(dim))
+                )
+            count = stats.get("total_count") if isinstance(stats, dict) else None
+            if count is not None and int(train_shape[0]) != int(count):
+                raise ValueError(
+                    "the dataset has %d train vectors but the index holds %d; "
+                    "-d only applies to indexes built from train with ids 0..N-1"
+                    % (train_shape[0], count)
+                )
+            base = np.ascontiguousarray(file["train"][...], dtype=np.float32)
+    if queries is None:
+        queries, truncated = _query_argument(index, args)
+    else:
+        queries, truncated = _prepare_queries(index, queries, args.max_queries)
+    kept = int(queries.shape[0])
+    groundtruth = _groundtruth_argument(args.groundtruth_path, truncated, args.max_queries)
+    if neighbors is not None:
+        if use_neighbors:
+            ids = np.ascontiguousarray(neighbors[:kept])
+            if distances is not None:
+                groundtruth = (ids, np.ascontiguousarray(distances[:kept]))
+            else:
+                groundtruth = ids
+        else:
+            sys.stderr.write(
+                "%s: warning: the dataset stores %d neighbors per query, fewer than k=%d; "
+                "computing the ground truth from train instead\n"
+                % (prog, neighbors.shape[1], args.topk)
+            )
+    return index.analyze(
+        queries,
+        args.topk,
+        args.search_parameter,
+        groundtruth=groundtruth,
+        base=base,
+        save_groundtruth=args.save_groundtruth_path,
+        missed_recall=_missed_recall_argument(args),
+    )
+
+
+def _analyze(index, args, stats, info):
     """Return the analysis dict of the run, or None for a static-only report."""
     sampled = getattr(args, "_sampled_queries", False)
-    if args.query_path is None and not sampled:
+    if args.dataset is None and args.query_path is None and not sampled:
         return None
     if getattr(index, "_dtype", None) == "int8":
         args._parser.error(_INT8_QUERY_ERROR)
+    if args.dataset is not None:
+        return _analyze_dataset(index, args, stats, info)
     if sampled:
         queries, truncated, sample, decoded_base = _sample_queries(index, args)
     else:
@@ -1145,6 +1324,7 @@ def _static_stats(index, args):
     if (
         args.base_path is None
         or args.query_path is not None
+        or args.dataset is not None
         or getattr(args, "_sampled_queries", False)
     ):
         return index.get_stats()
@@ -1186,14 +1366,21 @@ def _run(args, stdout_descriptor):
     _pin_cache_inputs(args)
     index = Index.from_file(args.index_path, args.build_parameter)
     stats = _static_stats(index, args)
-    analysis = _analyze(index, args)
+    info = _index_info(index, args.index_path)
+    analysis = _analyze(index, args, stats, info)
+    if args.dataset is not None and isinstance(analysis, dict):
+        meta = analysis.get("_analysis")
+        if not isinstance(meta, dict):
+            meta = {}
+            analysis["_analysis"] = meta
+        meta["dataset"] = os.path.basename(args.dataset)
     unsaved = _unsaved_groundtruth_reason(analysis, args)
     missed_recall = analysis.get("missed_recall") if isinstance(analysis, dict) else None
     report = build_report(
         stats=stats,
         analysis=analysis,
         missed_recall=missed_recall,
-        index=_index_info(index, args.index_path),
+        index=info,
         lang=args.lang,
     )
     text = render_report(report, args.format)
