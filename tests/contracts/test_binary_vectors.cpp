@@ -179,6 +179,72 @@ TEST_CASE("Binary vectors reject invalid configurations and inputs", "[ft][binar
         REQUIRE(explicit_binary.has_value());
     }
 
+    SECTION("hgraph options that need numeric vectors are rejected at creation") {
+        const auto require_rejected = [&](const nlohmann::json& index_param,
+                                          const std::string& message) {
+            CAPTURE(index_param.dump());
+            auto index = vsag::Factory::CreateIndex("hgraph", create_parameters(dim, index_param));
+            REQUIRE_FALSE(index.has_value());
+            REQUIRE(index.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+            REQUIRE_THAT(index.error().message, Catch::Matchers::ContainsSubstring(message));
+        };
+        // Transform quantization, RaBitQ with its fused layout, and the PiPNN builder.
+        require_rejected({{"base_quantization_type", "tq"}, {"tq_chain", "mrle, rabitq"}},
+                         "must be binary when dtype is binary");
+        require_rejected({{"tq_chain", "mrle, rabitq"}}, "tq_chain requires");
+        require_rejected({{"mrle_dim", 32}}, "mrle_dim requires");
+        require_rejected({{"base_quantization_type", "rabitq"}},
+                         "must be binary when dtype is binary");
+        require_rejected({{"rabitq_fused_datacell", true}}, "rabitq_fused_datacell");
+        require_rejected({{"graph_type", "pipnn"}}, "PiPNN only supports dense floating-point");
+        // MCI: use_mci, and any mci_* parameter, which enables MCI without use_mci.
+        require_rejected({{"use_mci", true}}, "parameters[use_mci] enables MCI");
+        require_rejected({{"mci_mcs", 100}}, "parameters[mci_mcs] enables MCI");
+        require_rejected({{"mci_knng_source", "odescent"}},
+                         "parameters[mci_knng_source] enables MCI");
+        auto without_mci = create_index("hgraph", create_parameters(dim, {{"use_mci", false}}));
+        REQUIRE(without_mci->Build(base_dataset(data)).has_value());
+        auto found = without_mci->KnnSearch(
+            query_dataset(data.row(0), dim), 1, R"({"hgraph": {"ef_search": 50}})");
+        REQUIRE(found.has_value());
+        REQUIRE(found.value()->GetDistances()[0] == 0.0F);
+    }
+
+    SECTION("operations that need numeric vectors are rejected on a binary index") {
+        std::vector<float> floats(static_cast<uint64_t>(dim), 0.0F);
+        for (const auto* name : {"brute_force", "hgraph"}) {
+            auto index = create_index(name, create_parameters(dim));
+            REQUIRE(index->Build(base_dataset(data)).has_value());
+            auto single = index->CalcDistanceById(floats.data(), data.ids[0]);
+            REQUIRE_FALSE(single.has_value());
+            REQUIRE(single.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+            auto batch = index->CalcDistancesById(floats.data(), data.ids.data(), 2);
+            REQUIRE_FALSE(batch.has_value());
+            REQUIRE(batch.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        }
+
+        auto hgraph =
+            create_index("hgraph", create_parameters(dim, {{"use_conjugate_graph", true}}));
+        REQUIRE(hgraph->Build(base_dataset(data)).has_value());
+        // Binary codes cannot be swapped for another quantizer.
+        REQUIRE_FALSE(hgraph->CheckFeature(vsag::IndexFeature::SUPPORT_TUNE));
+        auto tuned = hgraph->Tune(R"({"index_param": {"base_quantization_type": "sq8"}})");
+        REQUIRE(tuned.has_value());
+        REQUIRE_FALSE(tuned.value());
+        // Pretrain interpolates float32 base vectors; Feedback takes binary queries.
+        auto pretrain = hgraph->Pretrain({data.ids[0]}, 1, R"({"hgraph": {"ef_search": 20}})");
+        REQUIRE_FALSE(pretrain.has_value());
+        REQUIRE(pretrain.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        auto early_stop = hgraph->KnnSearch(
+            query_dataset(data.row(0), dim),
+            3,
+            R"({"hgraph": {"ef_search": 20, "early_stop": {"type": "distance"}}})");
+        REQUIRE_FALSE(early_stop.has_value());
+        REQUIRE(early_stop.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE_THAT(early_stop.error().message,
+                     Catch::Matchers::ContainsSubstring("early stop requires l2 or cosine"));
+    }
+
     SECTION("user-defined IO without its storage is an error, not a null datacell") {
         auto hgraph = vsag::Factory::CreateIndex(
             "hgraph", create_parameters(dim, {{"base_io_type", "user_defined_io"}}));

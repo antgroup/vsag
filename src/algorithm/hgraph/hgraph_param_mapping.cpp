@@ -433,6 +433,17 @@ HGraph::CheckAndMappingExternalParam(const JsonType& external_param,
     auto hgraph_parameter = std::make_shared<HGraphParameter>();
     hgraph_parameter->data_type = common_param.data_type_;
     hgraph_parameter->FromJson(inner_json);
+    if (common_param.data_type_ == DataTypes::DATA_TYPE_BINARY and
+        hgraph_parameter->mci_parameters.enabled) {
+        // MCI is not available for binary vectors: its default k-NN graph source searches with
+        // numeric rows. Any mci_* parameter enables MCI without use_mci, so name the one that did.
+        const auto* mci_key = FirstHGraphMCIOptInKey(external_param);
+        throw VsagException(
+            ErrorType::INVALID_ARGUMENT,
+            fmt::format("parameters[{}] enables MCI, which does not support dtype {}",
+                        mci_key != nullptr ? mci_key : HGRAPH_USE_MCI,
+                        DATATYPE_BINARY));
+    }
     if (hgraph_parameter->rabitq_fused_datacell) {
         CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
             common_param.metric_ == MetricType::METRIC_TYPE_L2SQR or
