@@ -1,148 +1,207 @@
+<!-- vsag-doc
+tier: 2
+category: guide
+status: specialized
+languages: cpp, python, c
+-->
+
 # 二进制向量与 Hamming 距离
 
-VSAG 支持对按位压缩（bit-packed）的二进制向量建立索引，例如二进制描述符、二进制 embedding，或浮点 embedding 的符号位，并使用 Hamming 距离进行比较：
+VSAG 可以对按位打包的二进制向量建立索引，例如二进制描述子、二进制 embedding 或浮点 embedding 的符号位，并按 Hamming 距离（取值不同的 bit 数）排序。需要精确结果时使用 `brute_force`，在大规模数据上做近似搜索时使用 `hgraph`。
 
-```text
-hamming(a, b) = popcount(a XOR b)
-```
-
-距离等于两个向量对应位置上取值不同的 bit 数量。[`brute_force`](../indexes/brute_force.md)（精确）和 [`hgraph`](../indexes/hgraph.md)（图索引）支持二进制向量，C++ 与 `pyvsag` 均可使用。
-
-## 数据表示
-
-- `dim` 表示向量的 **bit 数**，而不是字节数，不要求是 8 的整数倍。
-- 每个向量占用 `ceil(dim / 8)` 个连续字节，数据集中的向量首尾相接：`n` 个向量的数据集是一个 `n * ceil(dim / 8)` 字节的缓冲区。
-- bit 按 **MSB-first（高位在前）** 打包：逻辑上的第 `i` 个 bit 为 `(bytes[i / 8] >> (7 - i % 8)) & 1`。第 0 个 bit 对应第 0 个字节的掩码 `0x80`，第 7 个 bit 对应 `0x01`。这与 `numpy.packbits(bits, axis=-1)` 默认的 `bitorder="big"` 布局一致，也与从左到右读取 `"10110..."` 这类 bit 串的顺序一致。
-- 当 `dim % 8 != 0` 时，每个向量最后一个字节的低 `8 - dim % 8` 个 bit 是填充位。填充位的取值不会影响任何距离：计算 kernel 会屏蔽它们，存储的编码中它们也会被清零。
-
-例如 `dim = 13` 时每个向量占 2 个字节：第 0～7 个 bit 位于第 0 个字节（第 0 个 bit 为 `0x80`，第 7 个 bit 为 `0x01`），第 8～12 个 bit 对应第 1 个字节的 `0x80`、`0x40`、`0x20`、`0x10`、`0x08`，第 1 个字节的 `0x04`、`0x02`、`0x01` 是填充位。
-
-## 配置
-
-通过 `"dtype": "binary"` 选择二进制向量，它必须与 `"metric_type": "hamming"` 搭配使用：
-
-```json
-{
-    "dtype": "binary",
-    "metric_type": "hamming",
-    "dim": 256,
-    "index_param": {
-        "max_degree": 32,
-        "ef_construction": 200
-    }
-}
-```
-
-- `index_param` 中不需要指定量化类型：二进制索引总是使用 `binary` 量化器原样保存打包后的 bit。也可以显式写出 `"base_quantization_type": "binary"`（HGraph 还可以写 `"precise_quantization_type": "binary"`）；其它量化类型会被拒绝，因为它们读取的是数值元素。
-- `dim` 的取值范围为 1～16,777,216（2^24）bit，保证每个距离在 `float` 结果类型中都是精确整数。
-
-以下组合会返回 `INVALID_ARGUMENT` 错误：
-
-| 配置 | 错误信息 |
+| 项目 | 说明 |
 | --- | --- |
-| `"metric_type": "hamming"` 搭配 `float32`、`float16`、`bfloat16`、`int8` 或 `sparse` | `parameters[metric_type]=hamming requires parameters[dtype]=binary` |
-| `"dtype": "binary"` 搭配 `l2`、`ip` 或 `cosine` | `parameters[dtype]=binary requires parameters[metric_type]=hamming` |
-| `"dtype": "binary"` 用于 `brute_force` 和 `hgraph` 以外的索引 | `dtype binary is supported only by brute_force and hgraph` |
-| 使用 `binary` 以外的量化类型 | `parameters[...] must be binary when dtype is binary` |
-| `"dtype": "binary"` 搭配非 `dense` 的 `"repr"`，或 `dim` 超过 2^24 | 指明对应字段的参数错误 |
+| 索引参数 | `"dtype": "binary"` 搭配 `"metric_type": "hamming"`；`dim` 按 bit 计 |
+| 适用索引 | [`brute_force`](../indexes/brute_force.md)、[`hgraph`](../indexes/hgraph.md) |
+| 支持语言 | C++（`Dataset::BinaryVectors`）、Python（`numpy.uint8` 数组）、C（`vsag_dataset_set_binary_vectors`） |
+| 相关文档 | [度量语义](core_concepts.md#度量语义)、[pyvsag](pyvsag.md)、[C API](c_api.md) |
 
-## 支持的索引与操作
+## 如何选择索引
 
-| 操作 | `brute_force` | `hgraph` |
+| 索引 | 结果 | 适用场景 |
 | --- | --- | --- |
-| Build、Add | 支持 | 支持 |
-| k-NN 搜索 | 精确 | 近似（图搜索），返回的距离精确 |
-| 范围搜索（`distance <= radius`） | 精确 | 近似候选，返回的距离精确 |
-| 删除（`MARK_REMOVE`、`FORCE_REMOVE`） | 支持 | 支持（`FORCE_REMOVE` 需要 `"support_force_remove": true` 与 `"use_reverse_edges": true`） |
-| 以 Dataset 作为查询的 `CalcDistanceById` / `CalcDistancesById` | 支持 | 支持 |
-| `GetRawVectorByIds` | 返回打包后的 bit | 返回打包后的 bit |
-| `GetDataByIds`（float32 向量） | 每个 bit 一个 `0.0` / `1.0`，不含填充位 | 设置 `"store_raw_vector": true` 时同左；不保存原始向量时不返回向量，与其它 dtype 一致 |
-| `UpdateVector` | 支持 | 支持（不带 `force_update` 时，若新向量离某个邻居比离原位置更近则拒绝更新） |
-| `GetStats` / `AnalyzeIndexBySearch` | BruteForce 不提供 | 支持（分析用的查询使用二进制向量） |
-| 序列化 / 反序列化 | 支持 | 支持 |
-| 带 ID `Filter` 的搜索 | 支持 | 支持 |
+| `brute_force` | 精确的 k 近邻与范围搜索结果 | 数据量小到可以全量扫描，或需要生成真值。 |
+| `hgraph` | 近邻为近似结果，距离精确 | 数据量大，且低延迟比召回完整更重要。 |
 
-HGraph 中依赖浮点输入的功能不支持二进制向量，会在创建索引或调用时给出明确错误：变换量化（`tq_chain`、`mrle_dim`）、RaBitQ 编码与 `rabitq_fused_datacell`、PiPNN 构图、MCI clique、图增强以及延迟构建（`lazy`）。由于二进制编码无法换成其它量化器，`Tune` 会返回 `false`。接收 `const float*` 查询的重载（`CalcDistanceById(const float*, ...)`）只用于 float32，二进制查询请放在 `Dataset` 中传入。
+## 最小可运行示例
 
-## 距离语义
+两个程序都对 1,000 个随机的 100 bit 向量建索引，再搜索与第一个向量最近的 5 个近邻。排在首位的结果是 ID `0`，距离为 `0`。
 
-- 距离是前 `dim` 个 bit 中取值不同的 bit 数。返回类型为 `float`，其值总是 `0` 到 `dim` 之间的精确整数。
-- k-NN 搜索按距离从小到大返回结果。多个向量可能距离相同，相同距离之间的先后顺序不做保证。
-- 范围搜索返回距离小于或等于半径的所有向量，因此 `radius = 0` 会返回与查询完全相同的向量。
-
-## 输入校验
-
-C++ 数据集通过 `Dataset::BinaryVectors(const uint8_t*)` 与 `Dataset::GetBinaryVectors()` 携带二进制向量。`Dim()` 为 bit 数，缓冲区必须包含 `NumElements() * ceil(Dim() / 8)` 个字节。二进制索引会拒绝不含二进制向量的数据集，也会拒绝 `Dim()` 与索引维度不一致的查询。该缓冲区遵循其它向量字段的所有权规则：设置 `Owner(true)` 后，由数据集的 allocator 释放，没有 allocator 时使用 `delete[]` 释放；`DeepCopy` / `Append` 按每行 `ceil(dim / 8)` 字节复制。
-
-`pyvsag` 接受 C 连续（C-contiguous）的 `numpy.uint8` 数组作为二进制向量，并通过
-`vsag_dataset_set_binary_vectors` 零拷贝地传给 `libvsag_c`：
-
-| 输入 | 接受的形状 | 抛出 `ValueError` 的情况 |
-| --- | --- | --- |
-| `build` / `add` 的向量 | `(num_elements, ceil(dim / 8))` 或 `(num_elements * ceil(dim / 8),)` | dtype 不符、形状或长度不符、数组不连续 |
-| `knn_search` / `range_search` / `calc_distances_by_id` 的查询 | `(ceil(dim / 8),)` | dtype 不符、形状不符或字节数不符 |
-
-数组不会被隐式转换。不连续的视图（例如 `packed[:, ::2]`）会被拒绝，可以用 `numpy.ascontiguousarray(packed)` 先复制成连续数组。
-
-## 示例（C++）
-
-```cpp
-const int64_t dim = 100;                   // bit 数
-const int64_t bytes = (dim + 7) / 8;       // 每个向量 13 字节
-std::vector<uint8_t> vectors(num_vectors * bytes);  // MSB-first 打包
-std::vector<int64_t> ids(num_vectors);
-
-auto base = vsag::Dataset::Make();
-base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())->BinaryVectors(vectors.data())->Owner(false);
-
-auto index = vsag::Factory::CreateIndex(
-    "hgraph", R"({"dtype": "binary", "metric_type": "hamming", "dim": 100,
-                 "index_param": {"max_degree": 32, "ef_construction": 200}})").value();
-index->Build(base);
-
-auto query = vsag::Dataset::Make();
-query->NumElements(1)->Dim(dim)->BinaryVectors(query_bytes)->Owner(false);
-auto result = index->KnnSearch(query, 10, R"({"hgraph": {"ef_search": 100}})").value();
-// result->GetDistances()[i] 是 result->GetIds()[i] 与查询之间不同 bit 的数量
-```
-
-完整程序见 [`examples/cpp/116_index_binary_hamming.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/116_index_binary_hamming.cpp)，它会用标量 popcount 逐一校验返回的距离。
-
-## 示例（Python）
+### Python（`pyvsag`）
 
 ```python
-import json
 import numpy as np
 import pyvsag
 
-dim = 100
-bits = np.random.default_rng(0).integers(0, 2, size=(5000, dim)).astype(bool)
-base = np.packbits(bits, axis=-1)            # 形状 (5000, 13)，dtype uint8
-ids = np.arange(len(base), dtype=np.int64)
+dim = 100  # bit 数
+num_elements = 1000
 
-index = pyvsag.Index("hgraph", json.dumps(
-    {"dtype": "binary", "metric_type": "hamming", "dim": dim,
-     "index_param": {"max_degree": 32, "ef_construction": 200}}))
-index.build(base, ids, len(base), dim)
+rng = np.random.default_rng(47)
+bits = rng.integers(0, 2, size=(num_elements, dim), dtype=np.uint8)
+vectors = np.packbits(bits, axis=-1)  # 形状 (1000, 13)：每个向量 ceil(100 / 8) 字节
+ids = np.arange(num_elements, dtype=np.int64)
 
-query = np.packbits(bits[0])                 # 13 字节
-result_ids, distances = index.knn_search(query, 10, json.dumps({"hgraph": {"ef_search": 100}}))
+build_params = {
+    "dtype": "binary",
+    "metric_type": "hamming",
+    "dim": dim,
+    "index_param": {"max_degree": 32, "ef_construction": 200},
+}
+index = pyvsag.Index("hgraph", build_params)
+index.build(vectors=vectors, ids=ids, num_elements=num_elements, dim=dim)
+
+neighbor_ids, distances = index.knn_search(
+    vector=vectors[0], k=5, parameters={"hgraph": {"ef_search": 100}}
+)
+for neighbor_id, distance in zip(neighbor_ids, distances):
+    print(f"id={neighbor_id} distance={distance:.0f}")
 ```
 
-`"10110011..."` 这样的 bit 串可以用 `np.packbits(np.array([c == "1" for c in s]))` 转换成查询。完整示例见 [`examples/python/116_index_binary_hamming.py`](https://github.com/antgroup/vsag/blob/main/examples/python/116_index_binary_hamming.py)。
+### C++
 
-## 距离计算 kernel
+```cpp
+#include <vsag/vsag.h>
 
-Hamming kernel 位于 `src/simd/hamming_simd.{h,cpp}`。通用标量实现（64 位字加 `__builtin_popcountll`）是正确性基准和回退实现，优化实现根据 CPU 支持的指令在运行时选择：
+#include <cstdint>
+#include <iostream>
+#include <random>
+#include <vector>
 
-| 实现 | 指令 | 选择条件 |
+int
+main() {
+    vsag::init();
+
+    constexpr int64_t num_vectors = 1000;
+    constexpr int64_t dim = 100;                  // bit 数
+    constexpr int64_t row_bytes = (dim + 7) / 8;  // 每个向量 13 字节
+
+    std::mt19937 rng(47);
+    std::vector<uint8_t> vectors(num_vectors * row_bytes);  // 按位打包，逐行相接
+    for (auto& value : vectors) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(num_vectors);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+    }
+
+    auto created = vsag::Factory::CreateIndex("hgraph", R"({
+        "dtype": "binary",
+        "metric_type": "hamming",
+        "dim": 100,
+        "index_param": {"max_degree": 32, "ef_construction": 200}
+    })");
+    if (!created.has_value()) {
+        std::cerr << "CreateIndex failed: " << created.error().message << "\n";
+        return 1;
+    }
+    auto index = created.value();
+
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->BinaryVectors(vectors.data())
+        ->Owner(false);
+    if (auto built = index->Build(base); !built.has_value()) {
+        std::cerr << "Build failed: " << built.error().message << "\n";
+        return 1;
+    }
+
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->BinaryVectors(vectors.data())->Owner(false);
+    auto searched = index->KnnSearch(query, 5, R"({"hgraph": {"ef_search": 100}})");
+    if (!searched.has_value()) {
+        std::cerr << "KnnSearch failed: " << searched.error().message << "\n";
+        return 1;
+    }
+    auto result = searched.value();
+    for (int64_t i = 0; i < result->GetDim(); ++i) {
+        std::cout << "id=" << result->GetIds()[i]
+                  << " distance=" << result->GetDistances()[i] << "\n";
+    }
+    return 0;
+}
+```
+
+`examples/cpp/116_index_binary_hamming.cpp` 与 `examples/python/116_index_binary_hamming.py` 还会用逐 bit 计数的标量实现校验每个返回的距离。
+
+## 核心概念
+
+### bit 布局
+
+- `dim` 是 bit 数，取值范围为 1 到 16,777,216（2^24），不要求是 8 的倍数。
+- 每个向量占 `ceil(dim / 8)` 字节，数据集中各行首尾相接，中间没有空隙。
+- bit 按高位在前（MSB-first）打包：第 `i` 个 bit 是 `(bytes[i / 8] >> (7 - i % 8)) & 1`。`numpy.packbits` 默认就是这种布局；bit 串可以用 `numpy.packbits(numpy.array([c == "1" for c in "10110011"]))` 打包。
+- `dim` 不是 8 的倍数时，每行最后一个字节的低位是填充位，不影响任何距离。例如 `dim = 13` 时每行占 2 字节，第二个字节的低 3 位是填充位。
+
+### 距离
+
+- 距离是取值不同的 bit 数，以 `float` 返回，其值是 `0` 到 `dim` 之间的精确整数。
+- k 近邻搜索按距离从小到大返回；距离相同的结果之间不保证先后顺序。
+- 范围搜索返回距离不超过半径的向量，因此 `radius = 0` 会找出与查询完全相同的向量。
+
+### 参数与错误
+
+二进制索引使用 `binary` 量化器原样保存 bit，因此 `index_param` 中不需要指定量化类型。以下组合会在 `CreateIndex` 时返回 `INVALID_ARGUMENT`：
+
+| 配置 | 错误信息 |
+| --- | --- |
+| `hamming` 搭配其他 `dtype` | `parameters[metric_type]=hamming requires parameters[dtype]=binary` |
+| `binary` 搭配 `l2`、`ip` 或 `cosine` | `parameters[dtype]=binary requires parameters[metric_type]=hamming` |
+| `binary` 用于 `brute_force` 和 `hgraph` 以外的索引 | `dtype binary is supported only by brute_force and hgraph` |
+| 指定 `binary` 以外的量化类型 | `parameters[...] must be binary when dtype is binary` |
+| `repr` 不是 `dense`，或 `dim` 超过 2^24 | 写明出错的参数 |
+
+### 支持的操作
+
+| 操作 | `brute_force` | `hgraph` |
 | --- | --- | --- |
-| `avx512vpopcntdq` | 512 位块上的 `_mm512_popcnt_epi64`，尾部使用掩码加载 | AVX-512 VPOPCNTDQ |
-| `avx512` | 512 位块上的 4 bit 查表（`vpshufb`）与 `vpsadbw` | AVX-512 F/BW/DQ/VL |
-| `avx2` | 256 位块上的 4 bit 查表（`vpshufb`）与 `vpsadbw` | AVX2 |
-| `sse` | 64 位字上的标量 `POPCNT` | CPU 报告支持 SSE4.1 与 POPCNT |
-| `sve` | `svcnt_u64` 与 `svwhilelt_b8` 谓词加载 | SVE |
-| `neon` | `vcntq_u8` 与成对加宽累加 | NEON |
-| `generic` | 可移植的标量实现 | 总是可用 |
+| `Build`、`Add` | 支持 | 支持 |
+| k 近邻与范围搜索（可带 ID 过滤） | 精确 | 近似，返回的距离精确 |
+| 一次请求传入多条 k 近邻查询 | 不支持 | 支持 |
+| `UpdateVector` | 支持 | 支持；不带 `force_update` 时，如果新向量离某个邻居比离原位置更近，则拒绝更新 |
+| `Remove`（`MARK_REMOVE`） | 支持 | 支持 |
+| `Remove`（`FORCE_REMOVE`） | 支持 | 需要 `"support_force_remove": true`；同时设置 `"use_reverse_edges": true` 才会修复入边 |
+| `Merge` | 不支持 | 支持 |
+| `CalcDistanceById`、`CalcDistancesById` | 查询放在 `Dataset` 中传入 | 查询放在 `Dataset` 中传入 |
+| `GetRawVectorByIds` | 返回打包的 bit | 返回打包的 bit |
+| `GetDataByIds`（float32 向量） | 每个 bit 对应一个 `0.0` 或 `1.0`，不含填充位 | 设置 `"store_raw_vector": true` 时同左；否则不返回向量，与其他 `dtype` 一致 |
+| `GetStats`、`AnalyzeIndexBySearch` | 不支持 | 支持，查询使用二进制向量 |
+| `Feedback` | 不支持 | 需要 `"use_conjugate_graph": true` |
+| 序列化 | 支持 | 支持 |
 
-所有实现都与通用实现返回完全相同的结果。除了每次计算一个编码，每种实现还提供两种批量形式：`HammingDistanceBatch4` 一次比较一个查询与四个任意地址上的编码，供图搜索使用；`HammingDistanceScan` 计算查询到一段连续存放的编码的距离，供 `brute_force` 扫描使用。在 AVX-512 VPOPCNTDQ 上，扫描每步处理八个编码且只做一次水平归约；当编码为 8、16 或 32 字节时，一个寄存器同时装入二到八个编码。[Hamming kernel 基准测试](../resources/hamming_benchmark.md)给出了各实现的性能，以及二进制索引的召回率与吞吐量。
+HGraph 中依赖数值向量的功能不适用于二进制向量：
+
+- **创建时拒绝：** 其他量化器及其选项（`tq_chain`、`mrle_dim`、`rabitq_fused_datacell`）、`graph_type: "pipnn"`、MCI（`use_mci: true` 或任一 `mci_*` 参数），以及 `lazy` 延迟构建。
+- **调用时拒绝：** `Pretrain`、带 `early_stop` 的搜索，以及 `CalcDistanceById` 和 `CalcDistancesById` 中接收 `const float*` 查询的重载。
+- **不生效：** `Tune` 返回 `false`，因为二进制编码无法转换为其他量化器。
+
+### 输入缓冲区
+
+在 C++ 中，`Dataset::Dim()` 是 bit 数，传给 `BinaryVectors` 的缓冲区必须包含 `NumElements() * ceil(Dim() / 8)` 字节。与其他向量字段一样，`Owner(false)` 表示借用缓冲区，`Owner(true)` 表示交给数据集释放。数据集中没有二进制向量，或查询维度不一致时，索引会拒绝。
+
+在 Python 中，`pyvsag` 把 C 连续的 `numpy.uint8` 数组直接传给底层库，不做复制，也不转换其他输入。`dtype` 或形状不符、数组不连续时抛出 `ValueError`。
+
+| 输入 | 接受的形状 |
+| --- | --- |
+| `build` 与 `add` 的向量 | `(num_elements, ceil(dim / 8))` 或 `(num_elements * ceil(dim / 8),)` |
+| `knn_search`、`range_search` 与 `calc_distances_by_id` 的查询 | `(ceil(dim / 8),)` |
+
+### CPU 支持
+
+VSAG 在运行时选择当前 CPU 支持的最快 Hamming 计算实现：AVX-512 VPOPCNTDQ、AVX-512BW、AVX2、POPCNT、SVE、NEON 或可移植的标量代码，各实现返回的距离完全相同。[Hamming kernel 基准测试](../resources/hamming_benchmark.md)给出了各实现的速度，以及两种索引的召回率与吞吐量。
+
+## 常见注意事项
+
+- **`dim` 按 bit 计**：32 字节的向量应设置 `dim = 256`，而不是 `32`。
+- **保持高位在前的顺序**：`dim` 不是 8 的倍数时，`numpy.packbits(bits, bitorder="little")` 会把填充位放到错误的位置。
+- **先复制不连续的数组**：`packed[:, ::2]` 这样的视图会被拒绝，请传入 `numpy.ascontiguousarray(packed[:, ::2])`。
+- **查询也要按位打包**：float32 查询会被拒绝，即使长度等于 `dim`。
+
+## 下一步
+
+- [HGraph](../indexes/hgraph.md) — 调整图度数、构建队列与搜索队列宽度。
+- [BruteForce](../indexes/brute_force.md) — 精确扫描与生成真值。
+- [pyvsag](pyvsag.md) — 诊断二进制 HGraph 索引，或重新打开索引文件。
+- [Hamming kernel 基准测试](../resources/hamming_benchmark.md) — 在自己的硬件上测量计算实现与索引。

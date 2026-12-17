@@ -1,15 +1,19 @@
+<!-- vsag-doc
+tier: 2
+category: project
+status: specialized
+-->
+
 # Hamming kernel 基准测试工具（`hamming_benchmark`）
 
 `tools/hamming_benchmark` 包含两个面向[二进制向量](../guide/binary_vectors.md)的基准测试：
 
 - `hamming_benchmark`（C++）：校验并测量当前 CPU 能运行的每一个 Hamming 距离 kernel。
-- `bench_index.py`（Python）：在 ann-benchmarks 的 Hamming 数据集上测量二进制 `hgraph` 与
-  `brute_force` 索引的召回率和单线程吞吐量；安装了 `faiss` 包时，同时给出 FAISS 二进制索引作为参照。
+- `bench_index.py`（Python）：在 ann-benchmarks 的 Hamming 数据集上测量二进制 `hgraph` 与 `brute_force` 索引的召回率和单线程吞吐量；安装了 `faiss` 包时，同时测量 FAISS 的二进制索引。
 
 ## 构建
 
-使用项目 Makefile 时，通过 `VSAG_ENABLE_TOOLS=ON` 打开工具构建；`bench_index.py` 还需要 Python
-绑定（`VSAG_ENABLE_PYBINDS=ON`，或已安装的 `pyvsag`）：
+使用项目 Makefile 时，设置 `VSAG_ENABLE_TOOLS=ON` 即可构建工具。`bench_index.py` 还需要 `pyvsag`：可以直接安装，也可以用 `VSAG_ENABLE_PYBINDS=ON` 一并构建。
 
 ```bash
 VSAG_ENABLE_TOOLS=ON make release
@@ -32,18 +36,17 @@ VSAG_ENABLE_TOOLS=ON make release
 | `--min-time` | `0.3` | 每项测量的最短时间（秒） |
 | `--json` | 无 | 同时把结果写入该 JSON 文件 |
 
-对每个维度，工具先校验每个 kernel 在逐个计算和扫描两种方式下都能复现通用实现对每个编码的距离；
-出现不一致时打印出来，并以退出码 1 结束。随后对每个 kernel 报告三个入口每个距离的纳秒数：
+对每个维度，工具先校验每个 kernel 在逐个计算和扫描两种方式下返回的距离都与可移植的标量 kernel 一致，发现不一致时打印出来，并以退出码 1 结束；随后给出三种模式下每个距离的纳秒数：
 
-| 列 | 入口 | 使用者 |
+| 列 | 模式 | 使用场景 |
 | --- | --- | --- |
-| `single` | `HammingDistance`，每次调用计算一个编码 | 单个距离 |
-| `batch4` | `HammingDistanceBatch4`，每次调用计算四个任意地址上的编码 | 图搜索 |
-| `scan` | `HammingDistanceScan`，一次调用扫描所有连续存放的编码 | `brute_force` 扫描 |
+| `single` | 每次调用计算一个编码 | 单个距离 |
+| `batch4` | 每次调用计算四个任意地址上的编码 | 图搜索 |
+| `scan` | 一次调用扫描所有连续存放的编码 | `brute_force` 扫描 |
 
-`scan GB/s` 是扫描每秒读取的编码字节数；加速比是该 kernel 最快的入口相对通用单编码 kernel 的倍数。
-每轮最多读取 1 MiB 编码，因此这些数字反映的是计算能力而不是内存带宽。请在空闲核上运行，例如
-`taskset -c 3 ./hamming_benchmark`，并保持该物理核的另一个超线程空闲。
+`scan GB/s` 是扫描每秒读取的编码字节数。加速比是某个 kernel 最快的模式相对标量 kernel `single` 模式的倍数。每轮最多读取 1 MiB 编码，因此这些数字反映的是计算能力，而不是内存带宽。
+
+请在空闲核上运行，例如 `taskset -c 3 ./hamming_benchmark`，并保持该物理核的另一个超线程空闲。
 
 ## 索引基准测试
 
@@ -69,24 +72,22 @@ taskset -c 0-15 python3 tools/hamming_benchmark/bench_index.py \
 | `--repeat` | `3` | 每个设置把全部查询运行几遍，报告最好的一遍 |
 | `--json` | 无 | 同时把结果写入该 JSON 文件 |
 
-脚本用 `numpy.packbits` 按 MSB-first 打包数据集中的 0/1 元素。Recall@k 对并列距离友好：只要返回的
-近邻距离不大于真实的第 k 个距离就算命中。第 k 个距离取自 `distances` 数据集（ann-benchmarks 存储的
-是除以 bit 数之后的值，脚本会换算回来）；文件中没有该数据集时用暴力计算得到。缺失的近邻（失败或结果
-不足 k 个的搜索留下的 id -1）算作未命中；VSAG 搜索失败时（例如索引不接受所给的 `--ef`），脚本会输出
-库返回的错误并退出。FAISS `IndexBinaryHNSW(M)` 在底层保留 `2 * M` 个邻居，对应 `hgraph` 的
-`max_degree`。
+脚本用 `numpy.packbits` 按高位在前的顺序打包数据集中的 0/1 元素，并遵循以下规则：
 
-请把进程绑定到同一 NUMA 节点上的空闲物理核，使构建线程及其分配的内存都留在该节点上。
+- Recall@k 接受并列距离：返回的近邻只要距离不大于真实的第 k 个距离，就算命中。
+- 真实距离取自 `distances` 数据集；文件中没有时，通过精确扫描计算。ann-benchmarks 存储的是除以 bit 数之后的值，脚本会换算回来。
+- 缺失的近邻（ID 为 `-1`）算作未命中。VSAG 搜索失败时（例如索引不接受给定的 `--ef`），脚本输出库返回的错误并退出。
+- FAISS `IndexBinaryHNSW(M)` 在底层保留 `2 * M` 个邻居，与 `hgraph` 的 `max_degree` 对应。
+
+请把进程绑定到同一 NUMA 节点的空闲物理核上，使构建线程及其内存都留在该节点。
 
 ## 参考结果
 
-以下数据于 2026-11-01 测得：AMD EPYC 9A75 服务器（Zen 5，支持 AVX-512 VPOPCNTDQ，两个 NUMA 节点，
-1.5 TB 内存），Linux 5.4，GCC 13.4 编译的 `make release` 构建，Python 3.12、NumPy 2.5 与
-`faiss-cpu` 1.15.1。搜索在一个空闲核上运行，构建线程运行在同一 NUMA 节点的 16 个空闲核上。
+2026-11-01 在一台 AMD EPYC 9A75 服务器上测得（Zen 5，支持 AVX-512 VPOPCNTDQ，两个 NUMA 节点，1.5 TB 内存，Linux 5.4），使用 GCC 13.4 编译的 `make release` 构建、Python 3.12、NumPy 2.5 与 `faiss-cpu` 1.15.1。搜索使用一个空闲核，构建使用同一 NUMA 节点的 16 个空闲核。
 
 ### Kernel
 
-每个距离的纳秒数；标量各列取该 kernel 三个入口中最快的一个。
+每个距离的纳秒数。未注明模式的列取三种模式中最快的一种。
 
 | bit 数 | generic | popcnt | avx2 | avx512bw | vpopcntdq single | vpopcntdq batch4 | vpopcntdq scan | scan GB/s | 加速比 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -101,9 +102,7 @@ taskset -c 0-15 python3 tools/hamming_benchmark/bench_index.py \
 | 2048 | 33.95 | 7.09 | 4.20 | 2.45 | 2.55 | 2.06 | 1.64 | 156 | 20.7x |
 | 4096 | 72.99 | 14.21 | 8.16 | 5.21 | 5.28 | 4.60 | 3.53 | 145 | 20.7x |
 
-在 AVX-512 VPOPCNTDQ 上，扫描每步处理八个编码且只做一次水平归约；当编码为 8、16 或 32 字节时，
-一个 64 字节寄存器同时装入二到八个编码，所以 64、128 和 256 bit 的编码扫描最快。NEON 与 SVE kernel
-在 QEMU 下做了逐 bit 校验（仅 NEON，以及 128 到 2048 bit 向量长度的 SVE），没有给出 ARM 上的耗时。
+VPOPCNTDQ 的扫描每步处理八个编码；8、16 或 32 字节的编码还会多个共用一个 64 字节寄存器，所以 64、128 和 256 bit 的编码扫描最快。NEON 与 SVE kernel 在 QEMU 下做了逐 bit 校验（仅 NEON，以及 128 到 2048 bit 向量长度的 SVE），没有 ARM 上的耗时数据。
 
 ### 精确搜索
 
@@ -120,7 +119,7 @@ taskset -c 0-15 python3 tools/hamming_benchmark/bench_index.py \
 | 400,000 | 1024 | 2.49 | 1,003 | 2.78 | 898 |
 | 988,000 | 1024 | 2.63 | 385 | 2.78 | 364 |
 
-数据量小时主要是单次查询的固定开销，数据量最大时主要受内存带宽限制。
+数据量小时，耗时主要是单次查询的固定开销；数据量最大时，主要受内存带宽限制。
 
 ### sift-256-hamming
 
@@ -164,6 +163,4 @@ taskset -c 0-15 python3 tools/hamming_benchmark/bench_index.py \
 | faiss IndexBinaryHNSW | 320 | 0.9893 | 2,965 | 5.4 |
 | faiss IndexBinaryFlat | - | 1.0000 | 979 | 0.0 |
 
-在相同的 `ef_search` 下，`hgraph` 找回的真实近邻在 word2bits-800-hamming 的所有设置上、以及
-sift-256-hamming 的 `ef_search` 不超过 80 时都多于 FAISS HNSW；而 FAISS 在相同 `ef_search` 下回答一个
-查询更快。请在相同召回率下比较两种图，并在目标硬件上实测后再下结论。
+`ef_search` 相同时，`hgraph` 在 word2bits-800-hamming 的所有设置上，以及在 sift-256-hamming 上 `ef_search` 不超过 80 时，找回的真实近邻都多于 FAISS HNSW，而 FAISS 的查询更快。请在召回率相同的条件下比较两种图，并在目标硬件上实测后再下结论。

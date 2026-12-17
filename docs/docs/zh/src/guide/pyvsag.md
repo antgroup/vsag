@@ -145,7 +145,7 @@ for rid, rdist in zip(result_ids, result_dists):
 | `float32` | `numpy.float32` |
 | `float16` | `numpy.float16` |
 | `bfloat16` | 包含 bfloat16 原始位模式的 `numpy.uint16` 数组 |
-| `binary` | 按位压缩的 `numpy.uint8` 数组：`dim` 表示 bit 数，每个向量占 `ceil(dim / 8)` 字节，与 `numpy.packbits` 一样按 MSB-first 打包（见[二进制向量](binary_vectors.md)） |
+| `binary` | 按位打包的 `numpy.uint8` 数组：`dim` 表示 bit 数，每个向量占 `ceil(dim / 8)` 字节，与 `numpy.packbits` 一样按 MSB-first 打包（见[二进制向量](binary_vectors.md)） |
 | `sparse` | CSR 数组：`index_pointers`（`uint32`）、`indices`（`uint32`）、`values`（`float32`） |
 
 `pyvsag` 不会转换或复制稠密向量，以保持零拷贝；不匹配的输入会以 `ValueError` 拒绝：
@@ -313,9 +313,9 @@ print(report["missed_recall"]["summary"])
 `parameters` 与关键字参数中同时设置了同一个 `analyze` 键）时抛出 `ValueError`，库返回的失败信息
 抛出 `RuntimeError`。
 
-`binary` HGraph 索引的 `queries` 是 `numpy.uint8` 矩阵，每行 `ceil(dim / 8)` 个位压缩字节。
+`binary` HGraph 索引的 `queries` 是 `numpy.uint8` 矩阵，每行是 `ceil(dim / 8)` 个打包后的字节。
 `base` 对它不适用，传入的底库路径会记录在 `_analysis.skipped` 中：它的编码保留了原始位，分析器
-直接据此计算精确的汉明参考结果，`_analysis.reference` 为 `exact`。
+直接据此计算精确的 Hamming 参考结果，`_analysis.reference` 为 `exact`。
 
 ### 重新打开索引文件
 
