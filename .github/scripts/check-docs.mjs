@@ -10,7 +10,10 @@ export const BLOG_ROOTS = ['docs/blog/en/src', 'docs/blog/zh/src'];
 export const BOOK_ROOTS = [...DOCS_ROOTS, ...BLOG_ROOTS];
 
 export const STRICT_MIGRATED_PAGES = [
+    'README.md',
+    'guide/installation.md',
     'guide/quickstart.md',
+    'guide/core_concepts.md',
     'indexes/hgraph.md',
     'advanced/filtered_search.md'
 ];

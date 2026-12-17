@@ -198,7 +198,7 @@ Notes:
 - Before comparing with another library or ground truth, confirm the scoring semantics.
 - After an index is created, `metric_type` cannot be changed at search time.
 
-Related pages: [Metric Semantics](metric_semantics.md),
+Related pages: [Metric Semantics](../guide/core_concepts.md#metric-semantics),
 [Range Search](../advanced/range_search.md).
 
 ## What is the difference between `base_quantization_type` and `precise_quantization_type`?
