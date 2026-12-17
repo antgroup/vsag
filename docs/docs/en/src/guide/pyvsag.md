@@ -252,6 +252,15 @@ The legacy `pyvsag-analyze-index` command (also `python -m pyvsag.analyze`) keep
 defaults. See [Command line (pip)](../resources/analyze_index.md#command-line-pip) and
 [Index Analysis](../resources/analyze_index.md).
 
+Diagnosis reports are written in English by default and can be rendered in Chinese: pass
+`lang="zh"` to `pyvsag.analyze.build_report` (the default is `lang="en"`), or `--lang zh` to the
+command line, with `VSAG_REPORT_LANG=zh` as the fallback when the flag is omitted. The renderer
+labels and the finding titles, details and recommendations are translated; finding codes, metric
+names, statistics keys, missed-recall cause names, parameter names and severity tokens stay in
+English in every language. The language is fixed when the report is built:
+`pyvsag.analyze.render_report(report, fmt, lang=...)` raises `ValueError` when `lang` differs
+from `report.lang` — rebuild the report with `build_report(..., lang=...)` instead.
+
 Every statistics and analysis document carries an `_analysis` object:
 
 ```json

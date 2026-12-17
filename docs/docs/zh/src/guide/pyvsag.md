@@ -223,6 +223,13 @@ pyvsag analyze hgraph.index -q query.bin -b base.bin --ef 300
 旧命令 `pyvsag-analyze-index`（也可 `python -m pyvsag.analyze`）仍保持原有默认值。详见
 [索引分析](../resources/analyze_index.md)文档中的「命令行（pip）」一节。
 
+诊断报告默认以英文输出，也可以渲染为中文：调用 `pyvsag.analyze.build_report` 时传入
+`lang="zh"`（默认 `lang="en"`），或在命令行使用 `--lang zh`，未指定该选项时回退到环境变量
+`VSAG_REPORT_LANG=zh`。渲染器的固定标签以及结论的标题、详情与建议会被翻译；结论 code、指标名、
+统计字段名、未召回原因名、参数名与严重度标记在任何语言下都保持英文。语言在构建报告时即已确定：
+`pyvsag.analyze.render_report(report, fmt, lang=...)` 中的 `lang` 与 `report.lang` 不一致时会抛出
+`ValueError`，应改用 `build_report(..., lang=...)` 重新构建报告。
+
 每个统计或分析结果都带有 `_analysis` 对象：
 
 ```json

@@ -64,6 +64,7 @@ pyvsag analyze index.bin -q query.bin -g gt.bin --missed_recall_max_details 10 -
 | `--missed_recall_max_queries` | `--missed-recall-max-queries` | 在被分析的查询中最多归因 N 个（正整数，默认 `100`）。需要开启未召回归因。 |
 | `--missed_recall_max_details` | `--missed-recall-max-details` | 报告中最多保留 M 条未召回明细（非负整数，默认 `20`）。需要开启未召回归因。 |
 | `--format` | `-f` | `text`、`json`、`markdown` 或 `html`。`pyvsag analyze` 默认按 `--output` 扩展名推断（`.json`、`.md`/`.markdown`、`.html`/`.htm`、`.txt`，其它为 `json`）；没有 `--output` 时，标准输出是终端则用 `text`，否则为 `json`。旧命令始终默认 `json`。 |
+| `--lang` | | 报告标签与结论文本的语言：`en` 或 `zh`（默认取环境变量 `VSAG_REPORT_LANG`，未设置时为 `en`）。显式指定 `--lang` 会覆盖环境变量且不报错；未指定 `--lang` 时，不受支持的 `VSAG_REPORT_LANG` 取值属于参数错误（退出码 `2`）。无论使用哪种语言，结论 code、指标名、统计字段名、原因名、参数名与严重度标记均保持英文。 |
 | `--output` | `-o` | 将渲染后的报告写入文件而不是标准输出。不能与 `--save_groundtruth_path` 或任何输入文件指向同一文件（包括通过符号链接或硬链接）；`--save_groundtruth_path` 同样如此。写出报告前会对已打开的文件再次检查，因此分析期间被替换的链接、或大小写不敏感文件系统上同一文件的两个名字，会以状态码 `1` 退出，而不会覆盖输入文件或已保存的标准答案。分析期间被重命名到输出文件名上的输入文件同样会被识别（检查时同时比对参数校验时记录的输入文件和当前的输入文件）；保存的标准答案也不会覆盖被重命名到其文件名上的输入文件。 |
 | `--quiet` | `-q`（仅旧命令） | 关闭 VSAG 原生日志。 |
 
@@ -97,6 +98,27 @@ pyvsag analyze index.bin -q query.bin -g gt.bin --missed_recall_max_details 10 -
 `pyvsag analyze index.bin | jq .` 是安全的；`--output` 会把报告写入文件，标准输出保持为空。
 加载、读取或分析失败时，向标准错误输出 `<prog>: <message>`（`pyvsag analyze:`，旧命令为
 `pyvsag-analyze-index:`）并返回 1，不打印 traceback；参数错误返回 2。
+
+### 报告语言
+
+报告默认以英文输出。指定 `--lang zh`，或在未指定 `--lang` 时设置 `VSAG_REPORT_LANG=zh`，会把
+报告标签与结论文本切换为中文：报告标题、各节标题、摘要行、表头、结论的标题/详情/建议、
+未召回一节的标签，以及 HTML 的 `lang` 属性。中文 JSON 报告的顶层带有 `"lang": "zh"`；英文
+报告不带该键，不含 `"lang"` 的数据按英文处理。
+
+以下内容在任何语言下都保持英文：指标名与统计字段名（`recall_base`、`total_count` 等）、结论
+code（`low-recall-base` 等）、未召回原因名（`never_reached`、`evicted_from_candidates` 等）、
+参数名（`ef_search`、`max_degree` 等）、严重度标记（`CRITICAL` / `WARNING` / `INFO`）、数字，
+以及原生分析器输出的原因字符串（例如 `_analysis.skipped` 中的原因）。因此依赖这些 token 的
+脚本不会受报告语言影响。
+
+`--lang` 优先于 `VSAG_REPORT_LANG`；只有未指定该选项时才会读取环境变量。取值不区分大小写
+（`EN`、`Zh` 均可）。未指定 `--lang` 时，不受支持的 `VSAG_REPORT_LANG` 取值（`en`、`zh`
+以外的任何值）属于参数错误：命令会在标准错误上输出包含 `VSAG_REPORT_LANG` 的提示，并以
+状态码 `2` 退出。显式给出合法的 `--lang` 时，无效的环境变量会被忽略且不报错。
+
+`text` 渲染器的英文输出保持纯 ASCII；中文输出直接输出 UTF-8，并按显示宽度换行（CJK 宽字符按
+两列计算），因此每行不超过 96 列。JSON 渲染器对中文直接输出 UTF-8 文本，不再使用 `\u` 转义。
 
 ### 截断查询
 
@@ -701,6 +723,7 @@ report = build_report(
     index={"index_name": "hgraph", "dim": 128},  # 可选的索引描述信息
     missed_recall=None,                       # 可选的 missed-recall 数据块
     thresholds=None,                          # 可选的规则阈值，见下文
+    lang="en",                                # 可选："en"（默认）或 "zh"
 )
 
 print(render_report(report, "text"))          # text | markdown | html | json
@@ -717,14 +740,23 @@ print(render_report(report, "text"))          # text | markdown | html | json
   （Missed recall）一节，详见上文「未召回归因」。
 - `stats`、`analysis`、`missed_recall` 与 `index` 也可以是 JSON 文本；不是 JSON 对象的文本会抛出
   `ValueError`。
+- `lang` 选择报告语言：`"en"`（默认）或 `"zh"`（去除首尾空白后不区分大小写），其他取值抛出
+  `ValueError`。它决定渲染器的固定标签（标题、摘要行、表头）以及结论的标题、详情与建议。
+  语言在构建报告时就已确定，因为结论文本在构建时生成：`report.lang` 会记录它，
+  `render_report(report, fmt, lang=...)` 接受一个可选的 `lang`，但必须与 `report.lang` 一致——
+  要求其他语言会抛出 `ValueError`，此时应使用 `build_report(..., lang=...)` 重新构建报告。
+  无论使用哪种语言，指标名、统计字段名、结论 code、未召回原因名、参数名、严重度标记
+  （`CRITICAL` / `WARNING` / `INFO`）、数字以及原生原因字符串都保持英文，因此依赖这些 token
+  的脚本不受报告语言影响。`Report.to_dict()` 仅在非英文报告中包含 `"lang"`；不含 `"lang"` 的
+  数据按英文读回。命令行以 `--lang` / `VSAG_REPORT_LANG` 提供同样的选择。
 - `render_report(report, fmt)` 支持四种格式名：
 
 | 格式 | 说明 |
 | --- | --- |
-| `text` | 面向终端与日志的纯 ASCII 报告，换行宽度不超过 96 个字符。 |
+| `text` | 面向终端与日志的纯文本报告。英文输出为 ASCII，中文输出为 UTF-8；按显示宽度换行，每行不超过 96 列（CJK 宽字符按两列计）。 |
 | `markdown` | Markdown 表格，适合 PR 评论与 wiki 页面。 |
-| `html` | 内联 CSS 的单文件 HTML 文档，不依赖任何外部资源。 |
-| `json` | `Report.to_dict()` 的结构化 JSON 表示。 |
+| `html` | 内联 CSS 的单文件 HTML 文档，不依赖任何外部资源；`<html lang>` 属性标明报告语言。 |
+| `json` | `Report.to_dict()` 的结构化 JSON 表示（中文输出真实 UTF-8 文本，英文保持 ASCII 转义）。 |
 
 渲染结果是确定性的：不读取系统时间、不使用随机顺序、不输出绝对路径，因此同一输入两次渲染
 的结果逐字节一致。除 `render_report` 外，模块还提供 `Report.to_dict()` / `Report.from_dict()`
@@ -764,9 +796,9 @@ print(render_report(report, "text"))          # text | markdown | html | json
 - `全部` 表示所有会输出对应字段的索引类型；若某个索引不输出规则所读取的字段，该规则对它保持静默。
   规则面向 HGraph 索引，即 pyvsag 诊断工具唯一支持的索引类型。
 - 分析器放入 `_analysis.skipped` 的步骤会以“未评估”（not evaluated）的形式呈现：text、Markdown
-  与 HTML 渲染器都会把它们列在标题为 **Not evaluated** 的区块中（渲染器输出的标题统一为英文），
+  与 HTML 渲染器都会把它们列在标题为 **Not evaluated**（`lang="zh"` 时为 **未评估**）的区块中，
   同时每条都会产生一条 `skipped-analysis:<key>` 的 `info` 结论。报告不会臆测分析器已明确跳过的
-  指标。
+  指标。`lang="zh"` 时结论的标题、详情与建议会被翻译，而 code、严重度与 `evidence` 取值保持不变。
 - `missed-recall-*` 规则读取的是 `missed_recall` 数据块而不是统计字段。某种原因占 `missed_total`
   的比例达到 `missed_recall_dominant_share`，且观测到的未召回总数不少于
   `missed_recall_min_misses` 时，才会为该原因产生一条结论，因此样本过小时保持静默。参照集为

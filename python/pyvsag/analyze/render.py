@@ -25,7 +25,9 @@ without loading ``libvsag_c``.
 import html
 import json
 import math
+import unicodedata
 
+from .i18n import label, normalize_lang
 from .report import REPORT_VERSION, Report, missed_cause_rows
 
 FORMATS = ("text", "json", "markdown", "html")
@@ -68,6 +70,74 @@ def _as_mapping(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _report_lang(report) -> str:
+    """Return the normalised language the report was built with."""
+    return normalize_lang(getattr(report, "lang", "en"))
+
+
+def _char_width(ch) -> int:
+    """Return the display width of one character (CJK wide characters count as 2)."""
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _display_width(text) -> int:
+    """Return the terminal display width of ``text``.
+
+    For pure-ASCII text the display width equals ``len(text)``.
+    """
+    return sum(_char_width(ch) for ch in str(text))
+
+
+def _pad(text, width) -> str:
+    """Left-align ``text`` in a column of ``width`` display cells."""
+    gap = width - _display_width(text)
+    return text if gap <= 0 else text + " " * gap
+
+
+def _split_display(text, limit):
+    """Split ``text`` into ``(head, tail)``; ``head`` fits in ``limit`` display cells."""
+    if limit < 1:
+        limit = 1
+    width = 0
+    for position, ch in enumerate(text):
+        step = _char_width(ch)
+        if width + step > limit and position > 0:
+            return text[:position], text[position:]
+        width += step
+    return text, ""
+
+
+def _split_to_width(text, limit):
+    """Split ``text`` into chunks of at most ``limit`` display cells each."""
+    chunks = []
+    remaining = text
+    while remaining:
+        head, remaining = _split_display(remaining, limit)
+        chunks.append(head)
+    return chunks
+
+
+def _cjk_segments(word):
+    """Split ``word`` into wide characters and runs of narrow characters.
+
+    Lines may break between any two segments, so identifiers such as
+    ``ef_search`` inside Chinese prose are never cut.
+    """
+    segments = []
+    run = ""
+    for ch in word:
+        if _char_width(ch) == 2:
+            if run:
+                segments.append(run)
+                run = ""
+            segments.append(ch)
+        else:
+            run += ch
+    if run:
+        segments.append(run)
+    return segments
+
+
 def _number_text(value) -> str:
     """Format a scalar value for display."""
     if isinstance(value, int):
@@ -78,7 +148,7 @@ def _number_text(value) -> str:
     return "%.6g" % number
 
 
-def _value_text(value) -> str:
+def _value_text(value, lang="en") -> str:
     """Format any stats/analysis value compactly for display."""
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -91,10 +161,10 @@ def _value_text(value) -> str:
             return value
         return value[:117] + "..."
     if isinstance(value, (list, tuple)):
-        return "%d entries" % len(value)
+        return label("%d entries", lang) % len(value)
     if isinstance(value, dict):
         try:
-            return _truncate(json.dumps(value, sort_keys=True), 60)
+            return _truncate(json.dumps(value, sort_keys=True, ensure_ascii=(lang == "en")), 60)
         except (TypeError, ValueError):
             return _truncate(str(value), 60)
     return _truncate(str(value), 60)
@@ -107,43 +177,77 @@ def _truncate(text, limit) -> str:
     return text[: limit - 3] + "..."
 
 
-def _evidence_text(evidence) -> str:
+def _evidence_text(evidence, lang="en") -> str:
     if not isinstance(evidence, dict) or not evidence:
         return ""
-    return ", ".join("%s=%s" % (key, _value_text(evidence[key])) for key in sorted(evidence))
+    return ", ".join(
+        "%s=%s" % (key, _value_text(evidence[key], lang)) for key in sorted(evidence)
+    )
 
 
 def _wrap(text, width=_TEXT_WIDTH, indent="  "):
-    """Wrap ``text`` on whitespace so that every line stays within ``width``."""
+    """Wrap ``text`` on whitespace so that every line stays within ``width``.
+
+    Widths are display widths: CJK wide characters count as two columns.  A
+    non-ASCII word that is wider than a line on its own is broken by display
+    width; pure-ASCII input wraps exactly as whitespace-separated words.
+    """
     words = str(text).split()
     if not words:
         return []
-    lines = []
-    current = indent + words[0]
-    for word in words[1:]:
-        if len(current) + 1 + len(word) > width:
-            lines.append(current)
-            current = indent + word
+    avail = max(width - _display_width(indent), 1)
+    pieces = []
+    for word in words:
+        if word.isascii() or not any(_char_width(ch) == 2 for ch in word):
+            if word.isascii() or _display_width(word) <= avail:
+                pieces.append((word, False))
+                continue
+            chunks = _split_to_width(word, avail)
         else:
-            current += " " + word
+            chunks = []
+            for segment in _cjk_segments(word):
+                chunks.extend(_split_to_width(segment, avail))
+        pieces.append((chunks[0], False))
+        pieces.extend((chunk, True) for chunk in chunks[1:])
+    lines = []
+    current = indent + pieces[0][0]
+    current_width = _display_width(current)
+    for piece, glue in pieces[1:]:
+        piece_width = _display_width(piece)
+        if glue:
+            if current_width + piece_width <= width:
+                current += piece
+                current_width += piece_width
+            else:
+                lines.append(current)
+                current = indent + piece
+                current_width = _display_width(current)
+        elif current_width + 1 + piece_width <= width:
+            current += " " + piece
+            current_width += 1 + piece_width
+        else:
+            lines.append(current)
+            current = indent + piece
+            current_width = _display_width(current)
     lines.append(current)
     return lines
 
 
 def _hard_lines(text, width=_TEXT_WIDTH, indent="  "):
-    """Split ``text`` verbatim into lines of at most ``width`` characters."""
+    """Split ``text`` verbatim into lines of at most ``width`` display cells."""
     lines = []
     raw_lines = str(text).splitlines() or [""]
     for raw in raw_lines:
         remaining = indent + raw
-        while len(remaining) > width:
-            lines.append(remaining[:width])
-            remaining = indent + remaining[width:]
+        while _display_width(remaining) > width:
+            head, tail = _split_display(remaining, width)
+            lines.append(head)
+            remaining = indent + tail
         lines.append(remaining)
     return lines
 
 
-def _summary_rows(report: Report):
+def _summary_rows(report: Report, lang="en"):
     """Return the index/summary key-value rows shared by the renderers."""
     meta = _as_mapping(getattr(report, "analysis_meta", None))
     index = _as_mapping(getattr(report, "index", None))
@@ -151,20 +255,23 @@ def _summary_rows(report: Report):
 
     reference_type = reference.get("type") or "unknown"
     reference_source = reference.get("source") or "unknown"
-    reference_text = "%s (%s)" % (_value_text(reference_type), _value_text(reference_source))
+    reference_text = "%s (%s)" % (
+        _value_text(reference_type, lang),
+        _value_text(reference_source, lang),
+    )
     if reference.get("note"):
-        reference_text += " - " + _value_text(reference["note"])
+        reference_text += " - " + _value_text(reference["note"], lang)
 
     counts = report.summary_counts()
     rows = [
-        ("index type", report.index_type or "unknown"),
-        ("analysis type", _value_text(meta.get("analysis_type", "unknown"))),
-        ("status", _value_text(meta.get("status", "unknown"))),
-        ("consistency", _value_text(meta.get("consistency", "unknown"))),
-        ("reference", reference_text),
-        ("report version", str(REPORT_VERSION)),
+        (label("index type", lang), report.index_type or "unknown"),
+        (label("analysis type", lang), _value_text(meta.get("analysis_type", "unknown"), lang)),
+        (label("status", lang), _value_text(meta.get("status", "unknown"), lang)),
+        (label("consistency", lang), _value_text(meta.get("consistency", "unknown"), lang)),
+        (label("reference", lang), reference_text),
+        (label("report version", lang), str(REPORT_VERSION)),
     ]
-    for key, label in (
+    for key, row_label in (
         ("index_name", "index name"),
         ("dim", "dim"),
         ("data_type", "data type"),
@@ -173,29 +280,29 @@ def _summary_rows(report: Report):
         ("vsag_version", "vsag version"),
     ):
         if key in index and index[key] is not None:
-            rows.append((label, _value_text(index[key])))
+            rows.append((label(row_label, lang), _value_text(index[key], lang)))
     if meta.get("sample_count") is not None:
-        rows.append(("sample count", _value_text(meta["sample_count"])))
+        rows.append((label("sample count", lang), _value_text(meta["sample_count"], lang)))
     if meta.get("topk") is not None:
-        rows.append(("topk", _value_text(meta["topk"])))
+        rows.append(("topk", _value_text(meta["topk"], lang)))
     rows.append(
         (
-            "findings",
-            "%d critical, %d warning, %d info"
+            label("findings", lang),
+            label("%d critical, %d warning, %d info", lang)
             % (counts.get("critical", 0), counts.get("warning", 0), counts.get("info", 0)),
         )
     )
     return rows
 
 
-def _metric_rows(report: Report):
+def _metric_rows(report: Report, lang="en"):
     """Return the numeric metric rows present in the stats and analysis dicts."""
     # A key may appear in both scopes with different meanings (hgraph reports the
     # base-sample and the query latency as time_cost_query), so both rows are kept.
     collected = {}
     sources = (
         (_as_mapping(getattr(report, "stats", None)), ""),
-        (_as_mapping(getattr(report, "analysis", None)), " (analysis)"),
+        (_as_mapping(getattr(report, "analysis", None)), label(" (analysis)", lang)),
     )
     for scope, (data, suffix) in enumerate(sources):
         for key, value in data.items():
@@ -204,21 +311,21 @@ def _metric_rows(report: Report):
             if key == "missed_recall":
                 # Rendered by the dedicated "Missed recall" section instead.
                 continue
-            collected[(key, scope)] = (key + suffix, _value_text(value))
+            collected[(key, scope)] = (key + suffix, _value_text(value, lang))
     order = {key: position for position, key in enumerate(_METRIC_PRIORITY)}
     keys = sorted(collected, key=lambda item: (order.get(item[0], len(order)), item))
     return [collected[key] for key in keys]
 
 
-def _skipped_rows(report: Report):
+def _skipped_rows(report: Report, lang="en"):
     meta = _as_mapping(getattr(report, "analysis_meta", None))
     skipped = meta.get("skipped")
     if not isinstance(skipped, dict):
         return []
-    return [(key, _value_text(skipped[key])) for key in sorted(skipped)]
+    return [(key, _value_text(skipped[key], lang)) for key in sorted(skipped)]
 
 
-def _missed_recall_view(report: Report) -> dict:
+def _missed_recall_view(report: Report, lang="en") -> dict:
     """Return the data every renderer needs for the missed-recall section.
 
     ``state`` is ``"absent"`` when the report carries neither a block nor a
@@ -232,7 +339,7 @@ def _missed_recall_view(report: Report) -> dict:
         skipped = meta.get("skipped")
         reason = skipped.get("missed_recall") if isinstance(skipped, dict) else None
         if reason is not None:
-            return {"state": "skipped", "reason": _value_text(reason)}
+            return {"state": "skipped", "reason": _value_text(reason, lang)}
         return {"state": "absent"}
 
     reference = _as_mapping(block.get("reference"))
@@ -246,32 +353,37 @@ def _missed_recall_view(report: Report) -> dict:
     quantization = _as_mapping(block.get("quantization"))
     evaluated = quantization.get("evaluated") is True
     if evaluated:
-        quantization_text = "evaluated, contributor count: %s" % _value_text(
-            quantization.get("contributor_count", 0)
+        quantization_text = label("evaluated, contributor count: %s", lang) % _value_text(
+            quantization.get("contributor_count", 0), lang
         )
     else:
-        reason = quantization.get("reason") or "the analyzer did not record a reason"
-        quantization_text = "not evaluated: %s" % _value_text(reason)
+        reason = quantization.get("reason") or label("the analyzer did not record a reason", lang)
+        quantization_text = label("not evaluated: %s", lang) % _value_text(reason, lang)
 
     rows = [
         (
-            "reference type",
-            "%s (%s)" % (_value_text(reference_type), _value_text(reference_source)),
+            label("reference type", lang),
+            "%s (%s)"
+            % (_value_text(reference_type, lang), _value_text(reference_source, lang)),
         ),
-        ("queries analyzed", "%d" % queries_analyzed),
-        ("expected total", "%d" % expected_total),
-        ("missed total", "%d" % missed_total),
-        ("excluded (removed)", "%d" % _count_value(excluded.get("removed"))),
-        ("excluded (filtered out)", "%d" % _count_value(excluded.get("filtered_out"))),
-        ("quantization", quantization_text),
+        (label("queries analyzed", lang), "%d" % queries_analyzed),
+        (label("expected total", lang), "%d" % expected_total),
+        (label("missed total", lang), "%d" % missed_total),
+        (label("excluded (removed)", lang), "%d" % _count_value(excluded.get("removed"))),
+        (
+            label("excluded (filtered out)", lang),
+            "%d" % _count_value(excluded.get("filtered_out")),
+        ),
+        (label("quantization", lang), quantization_text),
     ]
 
     caveat = ""
     if str(reference_type).strip().lower() == "approximate":
-        caveat = (
+        caveat = label(
             "the reference is approximate (source=%s); the causes below are relative to an "
-            "approximate reference, not to exact ground truth." % _value_text(reference_source)
-        )
+            "approximate reference, not to exact ground truth.",
+            lang,
+        ) % _value_text(reference_source, lang)
 
     causes = []
     if missed_total > 0:
@@ -283,27 +395,28 @@ def _missed_recall_view(report: Report) -> dict:
     samples = _as_mapping_list(block.get("samples"))
     # An approximate reference has no exact distances, so its samples carry no true_distance.
     show_true_distance = any("true_distance" in sample for sample in samples)
-    header = ["Query index", "Label", "Cause"]
+    header = [label("Query index", lang), label("Label", lang), label("Cause", lang)]
     if show_true_distance:
-        header.append("True distance")
-    header += ["Quantized distance", "Visited at hop"]
+        header.append(label("True distance", lang))
+    header += [label("Quantized distance", lang), label("Visited at hop", lang)]
     if evaluated:
-        header.append("Quantization contributor")
+        header.append(label("Quantization contributor", lang))
     sample_rows = []
     for sample in samples:
         row = [
-            _value_text(sample.get("query_index")),
-            _value_text(sample.get("label")),
-            _value_text(sample.get("cause")),
+            _value_text(sample.get("query_index"), lang),
+            _value_text(sample.get("label"), lang),
+            _value_text(sample.get("cause"), lang),
         ]
         if show_true_distance:
-            row.append(_value_text(sample.get("true_distance")))
+            row.append(_value_text(sample.get("true_distance"), lang))
         row += [
-            _value_text(sample.get("quantized_distance")),
-            _value_text(sample.get("visited_at_hop")),
+            _value_text(sample.get("quantized_distance"), lang),
+            _value_text(sample.get("visited_at_hop"), lang),
         ]
         if evaluated:
-            row.append("yes" if sample.get("quantization_contributor") is True else "no")
+            contributor = sample.get("quantization_contributor") is True
+            row.append(label("yes", lang) if contributor else label("no", lang))
         sample_rows.append(row)
 
     return {
@@ -349,49 +462,53 @@ _TEXT_SAMPLE_WIDTHS_NO_TRUE = _TEXT_SAMPLE_WIDTHS[:3] + _TEXT_SAMPLE_WIDTHS[4:]
 
 def _text_sample_line(cells, widths=_TEXT_SAMPLE_WIDTHS):
     """Format one row of the plain-text sample table."""
-    padded = "  ".join("%-*s" % (width, cell) for width, cell in zip(widths, cells))
+    padded = "  ".join(_pad(cell, width) for width, cell in zip(widths, cells))
     return "  " + padded.rstrip()
 
 
-def _text_missed_recall_lines(report: Report):
+def _text_missed_recall_lines(report: Report, lang="en"):
     """Return the plain-text ``Missed recall`` section, or ``[]`` when absent."""
-    view = _missed_recall_view(report)
+    view = _missed_recall_view(report, lang)
     if view["state"] == "absent":
         return []
-    title = "Missed recall"
-    lines = [title, "-" * len(title)]
+    title = label("Missed recall", lang)
+    lines = [title, "-" * _display_width(title)]
     if view["state"] == "skipped":
-        lines.extend(_wrap("not evaluated: %s" % view["reason"]))
+        lines.extend(_wrap(label("not evaluated: %s", lang) % view["reason"]))
         return lines
 
     lines.extend(_text_kv_rows(view["rows"]))
     if view["caveat"]:
         lines.append("")
-        lines.extend(_wrap("warning: %s" % view["caveat"]))
+        lines.extend(_wrap(label("warning: %s", lang) % view["caveat"]))
     if view["missed_total"] == 0:
         lines.append("")
         lines.extend(
-            _wrap("no misses: the search returned every expected reference neighbor.")
+            _wrap(
+                label(
+                    "no misses: the search returned every expected reference neighbor.", lang
+                )
+            )
         )
         return lines
 
     lines.append("")
-    lines.append("causes (share of %d misses)" % view["missed_total"])
+    lines.append(label("causes (share of %d misses)", lang) % view["missed_total"])
     for cause, count, share in view["causes"]:
-        lines.append("  %-23s %6d  %s" % (cause, count, share))
+        lines.append("  %s %6d  %s" % (_pad(cause, 23), count, share))
 
     sample_rows = view["samples"]["rows"]
     if sample_rows:
         lines.append("")
-        header = ["query", "label", "cause"]
+        header = [label("query", lang), label("label", lang), label("cause", lang)]
         if view["samples"]["true_distance"]:
-            header.append("true_distance")
-        header += ["quant_dist", "hop"]
+            header.append(label("true_distance", lang))
+        header += [label("quant_dist", lang), label("hop", lang)]
         if view["quantization_evaluated"]:
-            header.append("qcontrib")
-            lines.append("samples (qcontrib: quantization_contributor)")
+            header.append(label("qcontrib", lang))
+            lines.append(label("samples (qcontrib: quantization_contributor)", lang))
         else:
-            lines.append("samples")
+            lines.append(label("samples", lang))
         widths = (
             _TEXT_SAMPLE_WIDTHS if view["samples"]["true_distance"] else _TEXT_SAMPLE_WIDTHS_NO_TRUE
         )
@@ -401,81 +518,92 @@ def _text_missed_recall_lines(report: Report):
     return lines
 
 
-def _markdown_missed_recall_lines(report: Report):
+def _markdown_missed_recall_lines(report: Report, lang="en"):
     """Return the Markdown ``Missed recall`` section, or ``[]`` when absent."""
-    view = _missed_recall_view(report)
+    view = _missed_recall_view(report, lang)
     if view["state"] == "absent":
         return []
-    lines = ["## Missed recall", ""]
+    lines = ["## " + label("Missed recall", lang), ""]
     if view["state"] == "skipped":
-        lines.append("not evaluated: %s" % _cell(view["reason"]))
+        lines.append(label("not evaluated: %s", lang) % _cell(view["reason"]))
         lines.append("")
         return lines
 
-    lines.extend(_markdown_table(("Field", "Value"), view["rows"]))
+    lines.extend(_markdown_table((label("Field", lang), label("Value", lang)), view["rows"]))
     lines.append("")
     if view["caveat"]:
-        lines.append("**Warning:** %s" % view["caveat"])
+        lines.append("**%s** %s" % (label("Warning:", lang), view["caveat"]))
         lines.append("")
     if view["missed_total"] == 0:
-        lines.append("No misses: the search returned every expected reference neighbor.")
+        lines.append(
+            label("No misses: the search returned every expected reference neighbor.", lang)
+        )
         lines.append("")
         return lines
 
-    lines.extend(["### Causes", ""])
+    lines.extend(["### " + label("Causes", lang), ""])
     lines.extend(
         _markdown_table(
-            ("Cause", "Count", "Share"),
+            (label("Cause", lang), label("Count", lang), label("Share", lang)),
             [(cause, str(count), share) for cause, count, share in view["causes"]],
         )
     )
     lines.append("")
     if view["samples"]["rows"]:
-        lines.extend(["### Samples", ""])
+        lines.extend(["### " + label("Samples", lang), ""])
         lines.extend(_markdown_table(view["samples"]["header"], view["samples"]["rows"]))
         lines.append("")
     return lines
 
 
-def _html_missed_recall_lines(report: Report):
+def _html_missed_recall_lines(report: Report, lang="en"):
     """Return the HTML ``Missed recall`` section, or ``[]`` when absent."""
-    view = _missed_recall_view(report)
+    view = _missed_recall_view(report, lang)
     if view["state"] == "absent":
         return []
-    lines = ["<section>", "<h2>Missed recall</h2>"]
+    lines = ["<section>", "<h2>%s</h2>" % _esc(label("Missed recall", lang))]
     if view["state"] == "skipped":
-        lines.append('<p class="muted">not evaluated: %s</p>' % _esc(view["reason"]))
-        lines.append("</section>")
-        return lines
-
-    lines.extend(_html_table(("Field", "Value"), view["rows"]))
-    if view["caveat"]:
-        lines.append("<p><strong>Warning:</strong> %s</p>" % _esc(view["caveat"]))
-    if view["missed_total"] == 0:
         lines.append(
-            '<p class="muted">No misses: the search returned every expected reference '
-            "neighbor.</p>"
+            '<p class="muted">%s</p>' % _esc(label("not evaluated: %s", lang) % view["reason"])
         )
         lines.append("</section>")
         return lines
 
-    lines.append("<h3>Causes</h3>")
+    lines.extend(
+        _html_table((label("Field", lang), label("Value", lang)), view["rows"])
+    )
+    if view["caveat"]:
+        lines.append(
+            "<p><strong>%s</strong> %s</p>"
+            % (_esc(label("Warning:", lang)), _esc(view["caveat"]))
+        )
+    if view["missed_total"] == 0:
+        lines.append(
+            '<p class="muted">%s</p>'
+            % _esc(label("No misses: the search returned every expected reference neighbor.", lang))
+        )
+        lines.append("</section>")
+        return lines
+
+    lines.append("<h3>%s</h3>" % _esc(label("Causes", lang)))
     lines.extend(
         _html_table(
-            ("Cause", "Count", "Share"),
+            (label("Cause", lang), label("Count", lang), label("Share", lang)),
             [(cause, str(count), share) for cause, count, share in view["causes"]],
         )
     )
     if view["samples"]["rows"]:
-        lines.append("<h3>Samples</h3>")
+        lines.append("<h3>%s</h3>" % _esc(label("Samples", lang)))
         lines.extend(_html_table(view["samples"]["header"], view["samples"]["rows"]))
     lines.append("</section>")
     return lines
 
 
-def _ai_text(report: Report):
+def _ai_text(report: Report, lang="en"):
     try:
-        return json.dumps(report.ai, indent=2, sort_keys=True, default=str)
+        return json.dumps(
+            report.ai, indent=2, sort_keys=True, default=str, ensure_ascii=(lang == "en")
+        )
     except (TypeError, ValueError):
         return str(report.ai)
 
@@ -485,8 +613,15 @@ def _ai_text(report: Report):
 # ---------------------------------------------------------------------------
 
 
-def render_report(report: Report, fmt: str = "text") -> str:
-    """Render ``report`` in ``fmt``, one of :data:`FORMATS`."""
+def render_report(report: Report, fmt: str = "text", lang=None) -> str:
+    """Render ``report`` in ``fmt``, one of :data:`FORMATS`.
+
+    The report language is fixed when the report is built (see
+    ``build_report(..., lang=...)``).  ``lang`` optionally restates it for
+    callers that want to be sure; asking for a language other than the one the
+    report was built with raises :class:`ValueError`, because the finding texts
+    are produced at build time.
+    """
     normalized = fmt.strip().lower() if isinstance(fmt, str) else ""
     renderers = {
         "text": render_text,
@@ -499,6 +634,14 @@ def render_report(report: Report, fmt: str = "text") -> str:
         raise ValueError(
             "unsupported format: %s (supported: %s)" % (fmt, ", ".join(FORMATS))
         )
+    report_lang = _report_lang(report)
+    if lang is not None:
+        requested = normalize_lang(lang)
+        if requested != report_lang:
+            raise ValueError(
+                "report was built with lang=%r; rebuild it with build_report(..., lang=%r) "
+                "to render it in that language" % (report_lang, requested)
+            )
     return renderer(report)
 
 
@@ -508,7 +651,11 @@ def render_report(report: Report, fmt: str = "text") -> str:
 
 
 def render_json(report: Report) -> str:
-    return json.dumps(report.to_dict(), indent=2, sort_keys=False) + "\n"
+    lang = _report_lang(report)
+    return (
+        json.dumps(report.to_dict(), indent=2, sort_keys=False, ensure_ascii=(lang == "en"))
+        + "\n"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -519,32 +666,34 @@ def render_json(report: Report) -> str:
 def _text_kv_rows(rows):
     """Return the ``label : value`` lines of a key-value block."""
     lines = []
-    for label, value in rows:
-        text = "%-*s : %s" % (_LABEL_WIDTH, label, value)
-        if len(text) <= _TEXT_WIDTH:
+    for row_label, value in rows:
+        text = "%s : %s" % (_pad(row_label, _LABEL_WIDTH), value)
+        if _display_width(text) <= _TEXT_WIDTH:
             lines.append(text)
         else:
-            lines.append("%-*s :" % (_LABEL_WIDTH, label))
+            lines.append("%s :" % _pad(row_label, _LABEL_WIDTH))
             lines.extend(_wrap(value, indent=" " * (_LABEL_WIDTH + 3)))
     return lines
 
 
 def _text_kv_section(title, rows):
-    lines = [title, "-" * len(title)]
+    lines = [title, "-" * _display_width(title)]
     lines.extend(_text_kv_rows(rows))
     return lines
 
 
 def render_text(report: Report) -> str:
-    title = "VSAG index diagnosis report"
-    lines = [title, "=" * len(title), ""]
-    lines.extend(_text_kv_section("Index and summary", _summary_rows(report)))
+    lang = _report_lang(report)
+    title = label("VSAG index diagnosis report", lang)
+    lines = [title, "=" * _display_width(title), ""]
+    lines.extend(_text_kv_section(label("Index and summary", lang), _summary_rows(report, lang)))
     lines.append("")
 
-    lines.extend(["Findings", "--------"])
+    findings_heading = label("Findings", lang)
+    lines.extend([findings_heading, "-" * _display_width(findings_heading)])
     findings = report.sorted_findings()
     if not findings:
-        lines.append("No findings. The index looks healthy.")
+        lines.append(label("No findings. The index looks healthy.", lang))
     for severity in _ORDERED_SEVERITIES:
         group = [finding for finding in findings if finding.severity == severity]
         if not group:
@@ -557,37 +706,51 @@ def render_text(report: Report) -> str:
                     "[%s] %s: %s" % (_SEVERITY_LABELS[severity], finding.code, finding.title)
                 )
             )
-            lines.extend(_wrap("detail: %s" % finding.detail, indent="      "))
+            lines.extend(
+                _wrap(label("detail: %s", lang) % finding.detail, indent="      ")
+            )
             if finding.recommendation:
-                lines.extend(_wrap("recommendation: %s" % finding.recommendation, indent="      "))
-            evidence = _evidence_text(finding.evidence)
+                lines.extend(
+                    _wrap(
+                        label("recommendation: %s", lang) % finding.recommendation,
+                        indent="      ",
+                    )
+                )
+            evidence = _evidence_text(finding.evidence, lang)
             if evidence:
-                lines.extend(_wrap("evidence: %s" % evidence, indent="      "))
+                lines.extend(_wrap(label("evidence: %s", lang) % evidence, indent="      "))
     lines.append("")
 
-    metric_rows = _metric_rows(report)
-    lines.extend(_text_kv_section("Metrics", metric_rows or [("(none)", "no metrics available")]))
+    metric_rows = _metric_rows(report, lang)
+    lines.extend(
+        _text_kv_section(
+            label("Metrics", lang),
+            metric_rows or [(label("(none)", lang), label("no metrics available", lang))],
+        )
+    )
     lines.append("")
 
-    skipped_rows = _skipped_rows(report)
+    skipped_rows = _skipped_rows(report, lang)
     if skipped_rows:
-        lines.extend(_text_kv_section("Not evaluated", skipped_rows))
+        lines.extend(_text_kv_section(label("Not evaluated", lang), skipped_rows))
         lines.append("")
 
-    missed_lines = _text_missed_recall_lines(report)
+    missed_lines = _text_missed_recall_lines(report, lang)
     if missed_lines:
         lines.extend(missed_lines)
         lines.append("")
 
     if getattr(report, "ai", None) is not None:
-        heading = "AI analysis (generated by a model; verify independently)"
-        lines.extend([heading, "-" * len(heading), ""])
-        lines.extend(_hard_lines(_ai_text(report)))
+        heading = label("AI analysis (generated by a model; verify independently)", lang)
+        lines.extend([heading, "-" * _display_width(heading), ""])
+        lines.extend(_hard_lines(_ai_text(report, lang)))
         lines.append("")
 
     text = "\n".join(lines).rstrip() + "\n"
-    # Guarantee the plain-text renderer only ever emits ASCII.
-    return text.encode("ascii", "backslashreplace").decode("ascii")
+    if lang == "en":
+        # Guarantee the English plain-text renderer only ever emits ASCII.
+        return text.encode("ascii", "backslashreplace").decode("ascii")
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -609,15 +772,18 @@ def _markdown_table(header, rows):
 
 
 def render_markdown(report: Report) -> str:
-    lines = ["# VSAG index diagnosis report", ""]
-    lines.extend(["## Summary", ""])
-    lines.extend(_markdown_table(("Field", "Value"), _summary_rows(report)))
+    lang = _report_lang(report)
+    lines = ["# " + label("VSAG index diagnosis report", lang), ""]
+    lines.extend(["## " + label("Summary", lang), ""])
+    lines.extend(
+        _markdown_table((label("Field", lang), label("Value", lang)), _summary_rows(report, lang))
+    )
     lines.append("")
 
-    lines.extend(["## Findings", ""])
+    lines.extend(["## " + label("Findings", lang), ""])
     findings = report.sorted_findings()
     if not findings:
-        lines.append("No findings. The index looks healthy.")
+        lines.append(label("No findings. The index looks healthy.", lang))
     else:
         rows = []
         for finding in findings:
@@ -629,34 +795,49 @@ def render_markdown(report: Report) -> str:
                     finding.recommendation or "",
                 )
             )
-        lines.extend(_markdown_table(("Severity", "Code", "Finding", "Recommendation"), rows))
+        lines.extend(
+            _markdown_table(
+                (
+                    label("Severity", lang),
+                    label("Code", lang),
+                    label("Finding", lang),
+                    label("Recommendation", lang),
+                ),
+                rows,
+            )
+        )
     lines.append("")
 
-    lines.extend(["## Metrics", ""])
-    metric_rows = _metric_rows(report)
+    lines.extend(["## " + label("Metrics", lang), ""])
+    metric_rows = _metric_rows(report, lang)
     if metric_rows:
-        lines.extend(_markdown_table(("Metric", "Value"), metric_rows))
+        lines.extend(
+            _markdown_table((label("Metric", lang), label("Value", lang)), metric_rows)
+        )
     else:
-        lines.append("No metrics available.")
+        lines.append(label("No metrics available.", lang))
     lines.append("")
 
-    skipped_rows = _skipped_rows(report)
+    skipped_rows = _skipped_rows(report, lang)
     if skipped_rows:
-        lines.extend(["## Not evaluated", ""])
+        lines.extend(["## " + label("Not evaluated", lang), ""])
         for key, value in skipped_rows:
             lines.append("- `%s`: %s" % (_cell(key), _cell(value)))
         lines.append("")
 
-    lines.extend(_markdown_missed_recall_lines(report))
+    lines.extend(_markdown_missed_recall_lines(report, lang))
 
     if getattr(report, "ai", None) is not None:
-        lines.extend(["## AI analysis", ""])
+        lines.extend(["## " + label("AI analysis", lang), ""])
         lines.append(
-            "_The following section was generated by a model; verify it independently._"
+            label(
+                "_The following section was generated by a model; verify it independently._",
+                lang,
+            )
         )
         lines.append("")
         lines.append("```json")
-        lines.append(_ai_text(report))
+        lines.append(_ai_text(report, lang))
         lines.append("```")
         lines.append("")
 
@@ -713,30 +894,37 @@ def _html_table(header, rows):
 
 
 def render_html(report: Report) -> str:
+    lang = _report_lang(report)
+    title = label("VSAG index diagnosis report", lang)
     lines = [
         "<!DOCTYPE html>",
-        '<html lang="en">',
+        '<html lang="%s">' % lang,
         "<head>",
         '<meta charset="utf-8">',
-        "<title>VSAG index diagnosis report</title>",
+        "<title>%s</title>" % _esc(title),
         "<style>",
         _HTML_STYLE,
         "</style>",
         "</head>",
         "<body>",
         "<main>",
-        "<h1>VSAG index diagnosis report</h1>",
+        "<h1>%s</h1>" % _esc(title),
         "<section>",
-        "<h2>Index and summary</h2>",
+        "<h2>%s</h2>" % _esc(label("Index and summary", lang)),
     ]
-    lines.extend(_html_table(("Field", "Value"), _summary_rows(report)))
+    lines.extend(
+        _html_table((label("Field", lang), label("Value", lang)), _summary_rows(report, lang))
+    )
     lines.append("</section>")
 
     lines.append("<section>")
-    lines.append("<h2>Findings</h2>")
+    lines.append("<h2>%s</h2>" % _esc(label("Findings", lang)))
     findings = report.sorted_findings()
     if not findings:
-        lines.append('<p class="muted">No findings. The index looks healthy.</p>')
+        lines.append(
+            '<p class="muted">%s</p>'
+            % _esc(label("No findings. The index looks healthy.", lang))
+        )
     for finding in findings:
         severity = finding.severity
         lines.append('<div class="finding severity-%s">' % html.escape(severity, quote=True))
@@ -748,42 +936,56 @@ def render_html(report: Report) -> str:
                 _esc(finding.title),
             )
         )
-        lines.append("<p><strong>Detail:</strong> %s</p>" % _esc(finding.detail))
+        lines.append(
+            "<p><strong>%s</strong> %s</p>"
+            % (_esc(label("Detail:", lang)), _esc(finding.detail))
+        )
         if finding.recommendation:
             lines.append(
-                "<p><strong>Recommendation:</strong> %s</p>" % _esc(finding.recommendation)
+                "<p><strong>%s</strong> %s</p>"
+                % (_esc(label("Recommendation:", lang)), _esc(finding.recommendation))
             )
-        evidence = _evidence_text(finding.evidence)
+        evidence = _evidence_text(finding.evidence, lang)
         if evidence:
-            lines.append('<p class="muted"><strong>Evidence:</strong> %s</p>' % _esc(evidence))
+            lines.append(
+                '<p class="muted"><strong>%s</strong> %s</p>'
+                % (_esc(label("Evidence:", lang)), _esc(evidence))
+            )
         lines.append("</div>")
     lines.append("</section>")
 
     lines.append("<section>")
-    lines.append("<h2>Metrics</h2>")
-    metric_rows = _metric_rows(report)
+    lines.append("<h2>%s</h2>" % _esc(label("Metrics", lang)))
+    metric_rows = _metric_rows(report, lang)
     if metric_rows:
-        lines.extend(_html_table(("Metric", "Value"), metric_rows))
+        lines.extend(
+            _html_table((label("Metric", lang), label("Value", lang)), metric_rows)
+        )
     else:
-        lines.append('<p class="muted">No metrics available.</p>')
+        lines.append(
+            '<p class="muted">%s</p>' % _esc(label("No metrics available.", lang))
+        )
     lines.append("</section>")
 
-    skipped_rows = _skipped_rows(report)
+    skipped_rows = _skipped_rows(report, lang)
     if skipped_rows:
         lines.append("<section>")
-        lines.append("<h2>Not evaluated</h2>")
-        lines.extend(_html_table(("Item", "Status"), skipped_rows))
+        lines.append("<h2>%s</h2>" % _esc(label("Not evaluated", lang)))
+        lines.extend(_html_table((label("Item", lang), label("Status", lang)), skipped_rows))
         lines.append("</section>")
 
-    lines.extend(_html_missed_recall_lines(report))
+    lines.extend(_html_missed_recall_lines(report, lang))
 
     if getattr(report, "ai", None) is not None:
         lines.append("<section>")
-        lines.append("<h2>AI analysis</h2>")
+        lines.append("<h2>%s</h2>" % _esc(label("AI analysis", lang)))
         lines.append(
-            '<p class="muted">Generated by a model; verify these statements independently.</p>'
+            '<p class="muted">%s</p>'
+            % _esc(label("Generated by a model; verify these statements independently.", lang))
         )
-        lines.append("<pre>%s</pre>" % html.escape(_ai_text(report), quote=True))
+        lines.append(
+            "<pre>%s</pre>" % html.escape(_ai_text(report, lang), quote=True)
+        )
         lines.append("</section>")
 
     lines.extend(["</main>", "</body>", "</html>"])

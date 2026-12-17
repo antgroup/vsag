@@ -41,11 +41,15 @@ import numpy as np
 from .. import Index, set_logger_off
 from .._index import _matching_identity, _parse_name, _SaveDestination
 from ._inspect import inspect_file
+from .i18n import LANGS, normalize_lang
 from .readers import read_groundtruth, read_vectors
 from .render import FORMATS, render_report
 from .report import build_report
 
 QUERY_DATA_TYPES = ("auto", "dense", "npy", "fvecs", "bvecs", "ivecs")
+
+#: Environment variable that names the report language when ``--lang`` is not given.
+REPORT_LANG_ENV = "VSAG_REPORT_LANG"
 
 #: Index types the tool analyzes; any other index is rejected before it is loaded.
 _SUPPORTED_INDEXES = ("hgraph",)
@@ -256,6 +260,18 @@ def _build_parser(profile="legacy", prog=None):
         help=format_help,
     )
     parser.add_argument(
+        "--lang",
+        dest="lang",
+        type=lambda value: value.strip().lower(),
+        choices=LANGS,
+        default=None,
+        help=(
+            "language of the report labels and finding texts: 'en' or 'zh' (default: the "
+            "%s environment variable when set, else 'en'); finding codes, metric names, "
+            "cause names and parameter names stay in English" % REPORT_LANG_ENV
+        ),
+    )
+    parser.add_argument(
         "--output",
         "-o",
         dest="output",
@@ -425,6 +441,25 @@ def _resolve_missed_recall(parser, args, profile, nested):
             parser.error("%s requires missed-recall attribution (--missed_recall)" % (option,))
 
 
+def _report_lang(parser, option_value):
+    """Return the effective report language: ``--lang`` > ``VSAG_REPORT_LANG`` > ``"en"``.
+
+    The environment variable is only consulted when ``--lang`` was not given, so an explicit
+    flag overrides an invalid environment value without an error.  An invalid environment
+    value is an argument error (exit status 2) naming the variable.
+    """
+    if option_value is not None:
+        return normalize_lang(option_value)
+    env_value = os.environ.get(REPORT_LANG_ENV)
+    if env_value is None:
+        return "en"
+    try:
+        return normalize_lang(env_value)
+    except ValueError as error:
+        parser.error("%s: %s" % (REPORT_LANG_ENV, error))
+    return "en"  # pragma: no cover - parser.error exits
+
+
 def _validate(parser, args):
     """Validate the parsed arguments and return the parsed JSON options."""
     profile = getattr(parser, "profile", "legacy")
@@ -432,6 +467,7 @@ def _validate(parser, args):
     _resolve_index(parser, args)
     args.build_parameter = _json_object(parser, "--build_parameter", args.build_parameter)
     args.search_parameter = _json_object(parser, "--search_parameter", args.search_parameter)
+    args.lang = _report_lang(parser, args.lang)
     if args.topk < 1:
         parser.error("--topk must be a positive integer, got %d" % (args.topk,))
     if args.max_queries is not None and args.max_queries < 1:
@@ -728,6 +764,7 @@ def _run(args, stdout_descriptor):
         analysis=analysis,
         missed_recall=missed_recall,
         index=_index_info(index, args.index_path),
+        lang=args.lang,
     )
     text = render_report(report, args.format)
     payload = (text.rstrip("\n") + "\n").encode("utf-8")
