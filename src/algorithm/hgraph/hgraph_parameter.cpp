@@ -200,6 +200,12 @@ HGraphParameter::FromJson(const JsonType& json) {
         }
     }
 
+    if (graph_json.Contains("d2_dim")) {
+        const auto value = graph_json["d2_dim"];
+        CHECK_ARGUMENT(value.IsNumberUnsigned() && value.GetUint64() <= 2048, "invalid d2_dim");
+        d2_dim = static_cast<int>(value.GetUint64());
+        CHECK_ARGUMENT(d2_dim > 0 && d2_dim % 64 == 0, "invalid d2_dim");
+    }
     if (graph_json.Contains(PIPNN_PARAMETER_CNG_REVERSE)) {
         const auto enabled = graph_json[PIPNN_PARAMETER_CNG_REVERSE];
         CHECK_ARGUMENT(enabled.IsBool(), "pipnn_cng_reverse must be a boolean");
@@ -562,6 +568,13 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
                        "ef_search exceeds int64_t range");
     }
     obj.ef_search = ef_search_json.GetInt();
+    if (params[INDEX_TYPE_HGRAPH].Contains("d2_rerank")) {
+        const auto value = params[INDEX_TYPE_HGRAPH]["d2_rerank"];
+        CHECK_ARGUMENT(value.IsNumberUnsigned() && value.GetUint64() <= 10000000,
+                       "invalid d2_rerank");
+        obj.d2_rerank = static_cast<int>(value.GetUint64());
+        CHECK_ARGUMENT(obj.d2_rerank > 0, "invalid d2_rerank");
+    }
 
     // From here on every parameter is optional and goes through the same presence-guarded reader,
     // so the only per-key code left is the range rule that applies to that one field.

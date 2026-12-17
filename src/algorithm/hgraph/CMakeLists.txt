@@ -1,4 +1,5 @@
 set(HGRAPH_SRCS
+    d2_graph.cpp
     hgraph.cpp
     hgraph_build.cpp
     hgraph_pipnn_add.cpp

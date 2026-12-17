@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "d2_graph.h"
 #include "datacell/duplicate_group_resolver.h"
 #include "datacell/flatten_build_utils.h"
 #include "datacell/flatten_datacell_parameter.h"
@@ -276,6 +277,37 @@ HGraph::Build(const DatasetPtr& data) {
     if (this->mci_parameters_.enabled and
         (using_build_cache or graph_type_ != GRAPH_TYPE_VALUE_NSW)) {
         this->build_mci_clique_index(ret.empty() ? this->get_data(data) : nullptr);
+    }
+    if (d2_dim_) {
+        CHECK_ARGUMENT(metric_ == MetricType::METRIC_TYPE_L2SQR &&
+                           data_type_ == DataTypes::DATA_TYPE_FLOAT && dim_ % 64 == 0 &&
+                           dim_ <= 2048 && dim_ >= d2_dim_ &&
+                           graph_type_ == GRAPH_TYPE_VALUE_PIPNN && nodes > 0 && nodes <= 10000000,
+                       "unsupported D2 build");
+        CHECK_ARGUMENT(!using_build_cache && data && data->GetIds() && data->GetFloat32Vectors() &&
+                           ret.empty() && GetNumElements() == nodes,
+                       "D2 requires unique labels");
+        std::vector<int> rows(nodes, -1);
+        for (int i = 0; i < nodes; ++i) {
+            auto id = label_table_->GetIdByLabel(data->GetIds()[i]);
+            CHECK_ARGUMENT(id < nodes && rows[id] == -1, "invalid D2 label mapping");
+            rows[id] = i;
+        }
+        auto d2 = std::make_shared<D2Graph>();
+        Vector<InnerIdType> adj(allocator_);
+        d2->offset.push_back(0);
+        for (int i = 0; i < nodes; ++i) {
+            adj.clear();
+            bottom_graph_->GetNeighbors(i, adj);
+            CHECK_ARGUMENT(adj.size() <= 64, "unexpected D2 degree");
+            for (auto id : adj) {
+                CHECK_ARGUMENT(id < nodes, "invalid D2 edge");
+                d2->edges.push_back(id);
+            }
+            d2->offset.push_back(d2->edges.size());
+        }
+        d2->Train(data->GetFloat32Vectors(), rows, dim_, d2_dim_);
+        d2_ = std::move(d2);
     }
     const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - build_begin)
