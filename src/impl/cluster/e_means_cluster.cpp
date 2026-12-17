@@ -20,6 +20,8 @@
 #include <numeric>
 #include <random>
 
+#include "gpu/cuda_backend.h"
+#include "gpu/gpu_plan.h"
 #include "impl/blas/blas_function.h"
 #include "nearest_centroid_assign.h"
 #include "vsag_exception.h"
@@ -112,8 +114,14 @@ revive_dead_clusters(Vector<double>& counts,
 
 }  // namespace
 
-EMeansCluster::EMeansCluster(int32_t dim, Allocator* allocator, SafeThreadPoolPtr thread_pool)
-    : allocator_(allocator), thread_pool_(std::move(thread_pool)), dim_(dim) {
+EMeansCluster::EMeansCluster(int32_t dim,
+                             Allocator* allocator,
+                             SafeThreadPoolPtr thread_pool,
+                             KMeansGpuConfig gpu_config)
+    : allocator_(allocator),
+      thread_pool_(std::move(thread_pool)),
+      dim_(dim),
+      gpu_config_(gpu_config) {
     if (thread_pool_ == nullptr) {
         thread_pool_ = SafeThreadPool::FactoryDefaultThreadPool();
     }
@@ -207,7 +215,61 @@ EMeansCluster::Run(uint32_t k,
     const auto total_updates = static_cast<uint64_t>(epochs) * batches_per_epoch;
 
     std::random_device rd;
-    std::mt19937 gen(random_seed.has_value() ? *random_seed : rd());
+    const uint32_t effective_seed = random_seed.has_value() ? *random_seed : rd();
+
+    last_run_used_gpu_ = false;
+    last_gpu_stats_ = {};
+    if (gpu_config_.enabled && dim_ > 0 &&
+        gpu::WorthOffloading(count, k, dim_, gpu_config_.min_work_threshold)) {
+        const gpu::CudaDeviceScope device(gpu_config_.device_id);
+        if (device.Bound()) {
+            const uint64_t budget =
+                gpu::CudaSuggestedBudget(gpu::EffectiveChunkedCap(gpu_config_.memory_budget));
+            gpu::CudaEMeansParams gpu_params;
+            gpu_params.datas = datas;
+            gpu_params.count = count;
+            gpu_params.dim = dim_;
+            gpu_params.k = k;
+            gpu_params.epochs = epochs;
+            gpu_params.batch_size = batch_size;
+            gpu_params.peak_step = peak_step;
+            gpu_params.random_seed = effective_seed;
+            gpu_params.budget_bytes = budget;
+            gpu_params.min_work = gpu_config_.min_work_threshold;
+            gpu_params.inject_fail_at_step = inject_gpu_fail_at_step_;
+
+            Vector<float> gpu_centroids(kk * dim, 0.0F, allocator_);
+            Vector<int32_t> gpu_labels(count, 0, allocator_);
+            double gpu_err = 0.0;
+            gpu::CudaEMeansStats gpu_stats{};
+            if (gpu::CudaRunEMeans(gpu_params,
+                                   gpu_centroids.data(),
+                                   gpu_labels.data(),
+                                   &gpu_err,
+                                   &gpu_stats)) {
+                auto* committed =
+                    static_cast<float*>(allocator_->Allocate(kk * dim * sizeof(float)));
+                std::copy(gpu_centroids.begin(), gpu_centroids.end(), committed);
+                if (k_centroids_ != nullptr) {
+                    allocator_->Deallocate(k_centroids_);
+                }
+                k_centroids_ = committed;
+                last_run_used_gpu_ = true;
+                last_gpu_stats_ = gpu_stats;
+                Vector<int> labels(count, 0, allocator_);
+                for (uint64_t i = 0; i < count; ++i) {
+                    labels[i] = gpu_labels[i];
+                }
+                if (err != nullptr) {
+                    *err = gpu_err;
+                }
+                return labels;
+            }
+        }
+    }
+
+    // CPU path (default or clean restart from original input after GPU refusal/failure).
+    std::mt19937 gen(effective_seed);
 
     if (k_centroids_ != nullptr) {
         allocator_->Deallocate(k_centroids_);

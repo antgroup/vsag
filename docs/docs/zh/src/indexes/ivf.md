@@ -344,3 +344,21 @@ request.profile_ = nullptr;  // 关闭采集，而不只是停止打印。
 `complete=true` 表示正常返回，包含超时部分返回，不保证完整扫描。
 只在 worker 首尾、桶和批次边界采集，不逐候选埋点。诊断仍可能扰动性能，应按需开启；
 不表示开启零开销，也不保证关闭后与原版绝对无退化。
+
+## E-Means 可选 CUDA 训练后端
+
+使用 `-DENABLE_CUDA=ON` 编译时，`vsag::EMeansCluster`（以及配置 `ivf_train_type: "e_means"` 且
+`enable_gpu_build: true` 的 IVF 索引）支持在 CUDA 上执行 FP32 E-Means 训练，同时默认保持 CPU 执行
+（`KMeansGpuConfig::enabled = false`）：
+
+- **编译开关**：CMake 传入 `-DENABLE_CUDA=ON`（可配合 `-DVSAG_CUDA_ARCHITECTURES=<arch>`）；
+  关闭 `-DENABLE_CUDA=OFF` 时由 stub 后端无条件链接，所有训练均留在 CPU。
+- **运行时配置**：向 `EMeansCluster` 传入 `KMeansGpuConfig`（`enabled`、`device_id`、
+  `memory_budget`、`min_work_threshold`），或在 IVF `index_param` 中设置 `enable_gpu_build`、
+  `gpu_device_id`、`gpu_memory_budget` 与 `gpu_min_work_threshold`。
+- **跨批常驻状态与严格语义一致**：中心、范数平方、EMA 累加和（`float`）与计数（`double`）及
+  batch/final 累加器跨 mini-batch 常驻显存，batch 数据与最终全量重分配按 `vsag::gpu::PlanEMeans`
+  规划的有界分块流式处理；严格保持 batch 顺序、逐批 EMA 更新、周期性弱簇复活、末轮均值化与最终全量分配语义。
+- **安全回退与一致性保障**：低于 `min_work_threshold` 的小规模负载、无可用设备或无效设备序号、
+  非 CUDA 构建、显存预算不足或运行中途任意 GPU 错误，均保证不污染输出缓冲，并从原始输入与同一种子干净重跑 CPU 训练，绝不在半更新状态上重复施加 EMA。
+- **可复现基准**：详见 `examples/cpp/emeans_cuda_benchmark.cpp`。
