@@ -83,6 +83,7 @@ TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
                                 "HGraph Estimate Memory And Get Memory Usage",
                                 "HGraph Mark Remove",
                                 "HGraph Reverse Edges",
+                                "HGraph Multi-Query Knn Search",
                                 "HGraph Build & ContinueAdd Test",
                                 "HGraph Search Empty Index",
                                 "HGraph Concurrent Add",
@@ -110,7 +111,8 @@ TEST_CASE("Daily coverage bounds only expensive HGraph functional workloads",
             expected_count = 128;
         } else if (title_str == "HGraph Duplicate Build" || title_str == "HGraph Export Model" ||
                    title_str == "HGraph Search Over Time" || title_str == "HGraph Reverse Edges" ||
-                   title_str == "HGraph Estimate Memory And Get Memory Usage") {
+                   title_str == "HGraph Estimate Memory And Get Memory Usage" ||
+                   title_str == "HGraph Multi-Query Knn Search") {
             expected_count = 256;
         }
     }
@@ -160,7 +162,9 @@ TEST_CASE("Daily coverage caps respect PQ training floors and preserve non-PR sc
     }
 
     SECTION("Mixed PQ and RaBitQ pairs preserve PQ training floors") {
-        const auto title = GENERATE("HGraph Build & ContinueAdd Test", "HGraph Mark Remove");
+        const auto title = GENERATE("HGraph Build & ContinueAdd Test",
+                                    "HGraph Mark Remove",
+                                    "HGraph Multi-Query Knn Search");
         auto resource = std::make_shared<HGraphTestResource>();
         resource->sample = true;
         const std::string title_str(title);
