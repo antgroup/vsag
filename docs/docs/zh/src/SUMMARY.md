@@ -5,8 +5,7 @@
 # 用户指南
 
 - [安装](guide/installation.md)
-- [创建索引](guide/create_index.md)
-- [k-近邻搜索](guide/knn_search.md)
+- [5 分钟快速上手](guide/quickstart.md)
 - [查询统计信息](guide/search_statistics.md)
 - [C API](guide/c_api.md)
 - [pyvsag](guide/pyvsag.md)
@@ -59,9 +58,8 @@
 - [HGraph 构建缓存](advanced/build_cache.md)
 - [范围搜索](advanced/range_search.md)
 - [按 ID 计算距离](advanced/calc_distance_by_id.md)
-- [带过滤的搜索](advanced/filtered_search.md)
+- [过滤与混合搜索](advanced/filtered_search.md)
 - [迭代式搜索](advanced/iterator_search.md)
-- [属性过滤（混合搜索）](advanced/attribute_filter.md)
 - [序列化格式](advanced/serialization.md)
 - [新序列化格式](advanced/new_serialization.md)
 - [分块序列化格式](advanced/chunked_serialization.md)

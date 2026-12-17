@@ -207,7 +207,7 @@ number. It is an inclusive upper bound on the **final returned distance**, not a
 cutoff or minimum similarity. Only finite distances `<= threshold` pass; negative thresholds are
 allowed and fewer than `topk` results may be returned. SIMQ's distance sums the per-query-token
 minimum `1 - inner_product` over stored document tokens, rather than using a single-vector IP
-distance. See [KNN threshold filtering](../guide/knn_search.md).
+distance. See [5-Minute Quickstart](../guide/quickstart.md#json-parameter-envelope).
 `RangeSearch` uses its `radius` argument instead and does not consume root-level `threshold`;
 `limited_size` limits range output, not the candidate pool controlled by `rerank_k`.
 
@@ -279,9 +279,8 @@ for those).
 
 ## See also
 
-- [Creating an Index](../guide/create_index.md)
+- [5-Minute Quickstart](../guide/quickstart.md)
 - [Index Parameters](../resources/index_parameters.md)
-- [k-Nearest Neighbor Search](../guide/knn_search.md)
 
 ## Quantized construction and incremental ingestion
 

@@ -102,7 +102,7 @@ The structured container is copied or moved into `Dataset`, so its lifetime is i
 `Owner()`. The structured `GetPaths` overload copies either representation into the output container
 and returns `false` after clearing the output when the hierarchy is absent.
 
-See [Attribute Filter (Hybrid Search)](../advanced/attribute_filter.md),
+See [Filtering and Hybrid Search](../advanced/filtered_search.md),
 [Extra Info](../advanced/extra_info.md), and
 [HGraph Build Cache](../advanced/build_cache.md).
 
@@ -132,7 +132,7 @@ For single-query KNN, `GetNumElements()` is `1` and `GetDim()` is the actual res
 and IVF batched KNN results are row-major `GetNumElements() x GetDim()` matrices. HGraph pads short
 rows with `id == -1` and infinite distance. For range search, the number of matches is reported
 through the result's dimension. See
-[k-Nearest Neighbor Search](../guide/knn_search.md).
+[5-Minute Quickstart](../guide/quickstart.md).
 
 
 For HGraph batched KNN, an empty index (including one with all elements removed) returns

@@ -9,7 +9,7 @@ in `utils.h`, and the string [constants](#constants) in `constants.h`.
 
 Declared in `vsag/attribute.h`. Attributes are typed, named metadata attached to each vector, enabling
 SQL-style filtering during search (see
-[Attribute Filter (Hybrid Search)](../advanced/attribute_filter.md)).
+[Filtering and Hybrid Search](../advanced/filtered_search.md)).
 
 ### `AttrValueType`
 

@@ -134,7 +134,7 @@ for rid, rdist in zip(result_ids, result_dists):
     print(f"{rid}: {rdist}")
 ```
 
-可用的索引类型和参数请参考 [创建索引](create_index.md) 和 [索引参数](../resources/index_parameters.md)。完整示例位于仓库的
+可用的索引类型和参数请参考 [5 分钟快速上手](quickstart.md) 和 [索引参数](../resources/index_parameters.md)。完整示例位于仓库的
 [`examples/python/`](https://github.com/antgroup/vsag/tree/main/examples/python) 目录，建议从
 `103_index_hgraph.py` 开始。
 

@@ -354,9 +354,8 @@ SINDI 支持 `RemoveMode::MARK_REMOVE`。调用 `Remove(ids)`（默认模式）�
 
 ## 相关文档
 
-- [创建索引](../guide/create_index.md)
+- [5 分钟快速上手](../guide/quickstart.md)
 - [索引参数](../resources/index_parameters.md)
-- [k-近邻搜索](../guide/knn_search.md)
 
 ### 构建时 term 裁剪
 

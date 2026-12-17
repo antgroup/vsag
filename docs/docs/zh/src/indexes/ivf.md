@@ -101,7 +101,7 @@ auto result = index->KnnSearch(
 | `precise_cache_total_size` | int | `268435456` | 精排 IO 后端的读缓存大小（字节） |
 | `use_route_graph` | bool | `true` | 为 `ivf` 质心扫描启用路由图；`gno_imi` 忽略 |
 | `buckets_per_data` | int | `1` | 每个向量分配到的桶数。当 `precise_codes_layout` 为 `bucket` 或使用 RaBitQ split 存储时必须为 `1`。 |
-| `use_attribute_filter` | bool | `false` | 启用基于属性的过滤（参见 [属性过滤](../advanced/attribute_filter.md)） |
+| `use_attribute_filter` | bool | `false` | 启用基于属性的过滤（参见 [过滤与混合搜索](../advanced/filtered_search.md)） |
 | `thread_count` | int | `1` | 构建时的内部线程池大小 |
 | `train_sample_count` | int | `max(65536, 64*buckets_count)` | 训练采样数量。必须 ≥ 512。 |
 | `graph_build_threshold` | int | `0` | 每个桶中向量数超过此值时构建桶内图（度固定为 64）。RaBitQ split 存储要求此值为 `0`。 |
@@ -304,7 +304,7 @@ auto fast_result = index->KnnSearch(
 
 ## 相关文档
 
-- [创建索引](../guide/create_index.md)
+- [5 分钟快速上手](../guide/quickstart.md)
 - [索引参数](../resources/index_parameters.md)
 - [序列化格式](../advanced/serialization.md)
 

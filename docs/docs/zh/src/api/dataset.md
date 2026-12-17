@@ -101,7 +101,7 @@ DatasetPtr DeepCopy(Allocator* allocator = nullptr) const;  // 独立副本
 `GetPaths` 重载会将旧表示或新表示复制到输出容器；hierarchy 不存在时会清空输出并返回
 `false`。
 
-见 [属性过滤（混合搜索）](../advanced/attribute_filter.md)、
+见 [过滤与混合搜索](../advanced/filtered_search.md)、
 [Extra Info（附加信息）](../advanced/extra_info.md)与
 [HGraph 构建缓存](../advanced/build_cache.md)。
 
@@ -129,7 +129,7 @@ if (result.has_value()) {
 
 单查询 KNN 的 `GetNumElements()` 为 `1`，`GetDim()` 表示实际结果数。HGraph 和 IVF 的批量 KNN
 结果为按行主序排列的 `GetNumElements() x GetDim()` 矩阵；HGraph 的不足项以 `id == -1` 和无穷距离
-填充。对范围搜索，命中数通过结果的维度报告。见 [k-近邻搜索](../guide/knn_search.md)。
+填充。对范围搜索，命中数通过结果的维度报告。见 [5 分钟快速上手](../guide/quickstart.md)。
 
 
 HGraph 批量 KNN 在空索引（包括所有元素均已删除）上返回 `NumElements = 查询数`、

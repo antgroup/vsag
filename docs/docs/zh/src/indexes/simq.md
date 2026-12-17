@@ -196,7 +196,7 @@ SIMQ 在空索引（KNN 或范围搜索）或 `k = 0`（KNN）提前返回前解
 它是**最终返回距离**的包含边界的上限，不是粗排截断阈值或相似度下限；仅有限且
 `<= threshold` 的距离通过。允许负阈值，返回数量可能少于 `topk`。
 SIMQ 距离是对每个查询 token 在存储文档 token 上求最小 `1 - inner_product` 后求和，
-并非单向量 IP 距离。参见 [KNN 阈值过滤](../guide/knn_search.md)。
+并非单向量 IP 距离。参见 [5 分钟快速上手](../guide/quickstart.md#json-参数结构)。
 `RangeSearch` 使用 `radius` 参数，不消费根级 `threshold`；`limited_size` 限制范围输出数量，
 不控制由 `rerank_k` 限定的候选池。
 
@@ -260,9 +260,8 @@ SIMQ 接受 `float32` 和 `float16` 多向量数据，仅支持内积相似度�
 
 ## 相关文档
 
-- [创建索引](../guide/create_index.md)
+- [5 分钟快速上手](../guide/quickstart.md)
 - [索引参数](../resources/index_parameters.md)
-- [k-近邻搜索](../guide/knn_search.md)
 
 ## 量化构建与增量导入
 

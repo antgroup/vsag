@@ -163,7 +163,7 @@ parameters (`ef_search`, `pq_rerank`, …) carry over unchanged.
 
 ## See also
 
-- [Creating an Index](../guide/create_index.md)
+- [5-Minute Quickstart](../guide/quickstart.md)
 - [HGraph index parameters](../indexes/hgraph.md)
 - [Pyramid index parameters](../indexes/pyramid.md)
 - [Index Parameters reference](../resources/index_parameters.md)

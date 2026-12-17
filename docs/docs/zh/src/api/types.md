@@ -7,7 +7,7 @@
 ## Attributes
 
 声明于 `vsag/attribute.h`。属性是附加到每个向量上的、带类型且具名的元数据，可在搜索时进行 SQL 风格的
-过滤（见 [属性过滤（混合搜索）](../advanced/attribute_filter.md)）。
+过滤（见 [过滤与混合搜索](../advanced/filtered_search.md)）。
 
 ### `AttrValueType`
 

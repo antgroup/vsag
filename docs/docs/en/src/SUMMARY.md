@@ -5,8 +5,7 @@
 # User Guide
 
 - [Installation](guide/installation.md)
-- [Creating an Index](guide/create_index.md)
-- [k-Nearest Neighbor Search](guide/knn_search.md)
+- [5-Minute Quickstart](guide/quickstart.md)
 - [Search Statistics](guide/search_statistics.md)
 - [C API](guide/c_api.md)
 - [pyvsag](guide/pyvsag.md)
@@ -59,9 +58,8 @@
 - [HGraph Build Cache](advanced/build_cache.md)
 - [Range Search](advanced/range_search.md)
 - [Calculate Distance by ID](advanced/calc_distance_by_id.md)
-- [Filtered Search](advanced/filtered_search.md)
+- [Filtering and Hybrid Search](advanced/filtered_search.md)
 - [Iterator Search](advanced/iterator_search.md)
-- [Attribute Filter (Hybrid Search)](advanced/attribute_filter.md)
 - [Serialization](advanced/serialization.md)
 - [New Serialization](advanced/new_serialization.md)
 - [Chunked Serialization](advanced/chunked_serialization.md)

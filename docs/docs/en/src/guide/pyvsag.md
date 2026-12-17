@@ -153,7 +153,7 @@ for rid, rdist in zip(result_ids, result_dists):
     print(f"{rid}: {rdist}")
 ```
 
-For the available index types and parameters, see [Create an Index](create_index.md) and
+For the available index types and parameters, see [5-Minute Quickstart](quickstart.md) and
 [Index Parameters](../resources/index_parameters.md). Complete programs live in
 [`examples/python/`](https://github.com/antgroup/vsag/tree/main/examples/python); start with
 `103_index_hgraph.py`.

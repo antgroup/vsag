@@ -333,8 +333,8 @@ to expand more candidates to collect enough valid results. For HGraph, consider
 `brute_force_threshold` so highly selective filters can automatically fall back
 to brute-force scanning.
 
-Related pages: [Filtered Search](../advanced/filtered_search.md),
-[Attribute Filter](../advanced/attribute_filter.md), [Extra Info](../advanced/extra_info.md).
+Related pages: [Filtering and Hybrid Search](../advanced/filtered_search.md),
+[Extra Info](../advanced/extra_info.md).
 
 ## Why do C ABI structs use `lower_case` while internal C++ and test structs use `CamelCase`?
 

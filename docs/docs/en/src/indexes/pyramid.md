@@ -647,7 +647,7 @@ the corrected lookup behavior; upgrade the reader as well.
 
 ## See also
 
-- [Creating an Index](../guide/create_index.md)
+- [5-Minute Quickstart](../guide/quickstart.md)
 - [Index Parameters](../resources/index_parameters.md)
 - [Graph Enhancement](../advanced/enhance_graph.md)
 - [HGraph](hgraph.md)

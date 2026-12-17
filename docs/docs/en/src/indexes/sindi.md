@@ -399,9 +399,8 @@ is not physically reclaimed.
 
 ## See also
 
-- [Creating an Index](../guide/create_index.md)
+- [5-Minute Quickstart](../guide/quickstart.md)
 - [Index Parameters](../resources/index_parameters.md)
-- [k-Nearest Neighbor Search](../guide/knn_search.md)
 
 ### Build-time term pruning
 

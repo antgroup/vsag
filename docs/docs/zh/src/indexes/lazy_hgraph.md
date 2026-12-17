@@ -106,4 +106,4 @@ LazyHGraph 支持稠密 `float32`、`fp16`、`bf16` 输入。flat 阶段的 Brut
 
 - [HGraph](hgraph.md)
 - [Extra Info](../advanced/extra_info.md)
-- [创建索引](../guide/create_index.md)
+- [5 分钟快速上手](../guide/quickstart.md)

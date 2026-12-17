@@ -53,6 +53,6 @@ slightly outside the ideal mathematical range.
 
 ## Related Pages
 
-- [Creating an Index](../guide/create_index.md)
+- [5-Minute Quickstart](../guide/quickstart.md)
 - [Index Parameters](index_parameters.md)
 - [HDF5 Dataset Format](dataset_format.md)

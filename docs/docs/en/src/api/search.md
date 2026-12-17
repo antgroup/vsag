@@ -155,8 +155,7 @@ category = 'electronics' AND price != 1000
 multi_in(category, ['electronics', 'clothing']) AND multi_notin(color, ['red', 'blue'])
 ```
 
-See [Attribute Filter (Hybrid Search)](../advanced/attribute_filter.md) and
-[Filtered Search](../advanced/filtered_search.md).
+See [Filtering and Hybrid Search](../advanced/filtered_search.md).
 
 ### Resource & iterator fields
 

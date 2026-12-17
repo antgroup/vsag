@@ -46,6 +46,6 @@ cosine 搜索通常假定内部计算路径使用归一化向量。由于实现�
 
 ## 相关页面
 
-- [创建索引](../guide/create_index.md)
+- [5 分钟快速上手](../guide/quickstart.md)
 - [索引参数](index_parameters.md)
 - [HDF5 数据集格式](dataset_format.md)
