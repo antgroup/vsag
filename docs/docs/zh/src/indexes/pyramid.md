@@ -612,7 +612,7 @@ Pyramid 仅写入已填充的标签槽位，继续使用现有的带长度前缀
 
 ## 相关文档
 
-- [创建索引](../guide/create_index.md)
+- [5 分钟快速上手](../guide/quickstart.md)
 - [索引参数](../resources/index_parameters.md)
 - [图索引增强](../advanced/enhance_graph.md)
 - [HGraph](hgraph.md)

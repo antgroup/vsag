@@ -118,4 +118,4 @@ the first insertion.
 
 - [HGraph](hgraph.md)
 - [Extra Info](../advanced/extra_info.md)
-- [Creating an Index](../guide/create_index.md)
+- [5-Minute Quickstart](../guide/quickstart.md)

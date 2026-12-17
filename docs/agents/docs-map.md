@@ -33,6 +33,7 @@ locate the right document below first.
 
 - [`AGENTS.md`](../../AGENTS.md) — index + hard constraints (entry point).
 - [`docs/agents/`](.) — detailed agent operating docs (this directory).
+- [`docs/agents/docs-style-guide.md`](docs-style-guide.md) — plain technical writing style, 3+1 feature tiering, `<!-- vsag-doc -->` metadata contract, and page templates for `docs/docs/{en,zh}/src/`.
 - [`.github/agent-prompts/`](../../.github/agent-prompts/) — shared agent
   workflows (e.g. `/create-issue`).
 

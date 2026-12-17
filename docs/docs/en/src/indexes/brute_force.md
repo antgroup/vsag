@@ -78,7 +78,7 @@ Advanced users can pass an `index_param` object to enable quantization or storag
 | `precise_file_path` | string | `"./default_file_path"` | File path when the precise IO type is disk-backed. |
 | `store_raw_vector` | bool | `false` | When `true`, sets `hold_molds` on the `fp32` and `int8` base and precise quantizers (other quantizer types ignore the flag). For FP32 cosine, this enables `GetRawVectorByIds`. Does **not** create a separate raw-vector store. |
 | `thread_count` | int | `1` | Sets the internal thread pool size for build operations. |
-| `use_attribute_filter` | bool | `false` | Enable attribute-based filtering (see [Attribute Filter](../advanced/attribute_filter.md)) |
+| `use_attribute_filter` | bool | `false` | Enable attribute-based filtering (see [Filtering and Hybrid Search](../advanced/filtered_search.md)) |
 | `use_residual` | bool | `false` | Enables precise-code construction (maps to `use_reorder` internally). Note: BruteForce's linear scan does **not** perform a reorder step; precise codes have no search-time effect. |
 | `resize_increase_count_bit` | int | `10` | `log2` of the slot-growth batch. Valid range is `1` to `31`; `1` grows in 2-slot batches and `10` in 1,024-slot batches. Smaller values reduce preallocation but can increase reallocations. |
 
@@ -203,8 +203,7 @@ For anything larger, prefer [HGraph](hgraph.md) (latency-sensitive, high recall)
 
 ## See also
 
-- [Creating an Index](../guide/create_index.md)
-- [k-Nearest Neighbor Search](../guide/knn_search.md)
+- [5-Minute Quickstart](../guide/quickstart.md)
 - [Range Search](../advanced/range_search.md)
-- [Attribute Filter (Hybrid Search)](../advanced/attribute_filter.md)
+- [Filtering and Hybrid Search](../advanced/filtered_search.md)
 - [Evaluation Tool](../resources/eval.md)

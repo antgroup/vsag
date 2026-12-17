@@ -327,8 +327,7 @@ HGraph 可以在图遍历过程中基于这段字节做过滤。
 对 HGraph 可以考虑设置 `brute_force_threshold`，
 让高选择性过滤自动走暴搜回退。
 
-相关页面：[带过滤的搜索](../advanced/filtered_search.md)、
-[属性过滤](../advanced/attribute_filter.md)、
+相关页面：[过滤与混合搜索](../advanced/filtered_search.md)、
 [Extra Info（附加信息）](../advanced/extra_info.md)。
 
 ## 为什么公开 C ABI 结构体使用小写，而内部 C++ 和测试代码中的结构体要求 `CamelCase`？

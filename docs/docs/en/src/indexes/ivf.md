@@ -107,7 +107,7 @@ Build-time parameters live under `index_param`. See
 | `precise_cache_total_size` | int | `268435456` | Read-cache size in bytes for the precise IO backend |
 | `use_route_graph` | bool | `true` | Enable route graph for `ivf` centroid scan; ignored for `gno_imi` |
 | `buckets_per_data` | int | `1` | Number of buckets each vector is assigned to. Must be `1` when `precise_codes_layout` is `bucket` or when RaBitQ split storage is used. |
-| `use_attribute_filter` | bool | `false` | Enable attribute-based filtering (see [Attribute Filter](../advanced/attribute_filter.md)) |
+| `use_attribute_filter` | bool | `false` | Enable attribute-based filtering (see [Filtering and Hybrid Search](../advanced/filtered_search.md)) |
 | `thread_count` | int | `1` | Sets the internal thread pool size for build operations |
 | `train_sample_count` | int | `max(65536, 64*buckets_count)` | Vectors sampled for training. Must be ≥ 512. |
 | `graph_build_threshold` | int | `0` | Number of vectors per bucket above which an internal bucket graph is built (degree fixed at 64). RaBitQ split storage requires this to be `0`. |
@@ -342,7 +342,7 @@ For latency-sensitive, high-recall workloads on dense embeddings, compare agains
 
 ## See also
 
-- [Creating an Index](../guide/create_index.md)
+- [5-Minute Quickstart](../guide/quickstart.md)
 - [Index Parameters](../resources/index_parameters.md)
 - [Serialization](../advanced/serialization.md)
 

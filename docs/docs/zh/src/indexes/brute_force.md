@@ -74,7 +74,7 @@ auto result = index->KnnSearch(query, /*topk=*/10, "{}").value();
 | `precise_file_path` | string | `"./default_file_path"` | 精排 IO 为磁盘后端时的文件路径。 |
 | `store_raw_vector` | bool | `false` | 为 `true` 时对 `fp32` 和 `int8` 的 base/precise quantizer 设置 `hold_molds`（其他量化类型忽略此标志）。FP32 cosine 场景下可启用 `GetRawVectorByIds`。**不会**创建独立的原始向量存储。 |
 | `thread_count` | int | `1` | 构建时的内部线程池大小。 |
-| `use_attribute_filter` | bool | `false` | 启用属性过滤（参见 [属性过滤](../advanced/attribute_filter.md)） |
+| `use_attribute_filter` | bool | `false` | 启用属性过滤（参见 [过滤与混合搜索](../advanced/filtered_search.md)） |
 | `use_residual` | bool | `false` | 启用精确编码构建（内部映射为 `use_reorder`）。注意：BruteForce 的线性扫描**不执行**重排序步骤，precise codes 在搜索时无实际效果。 |
 | `resize_increase_count_bit` | int | `10` | 扩容批次 slot 数的 `log2`，取值范围为 `1` 到 `31`。`1` 表示每次按 2 个 slot 对齐，`10` 表示按 1024 个 slot 对齐。较小取值减少预分配，但可能增加重分配次数。 |
 
@@ -185,8 +185,7 @@ BruteForce **不支持** 的能力包括：`SUPPORT_UPDATE_ID_CONCURRENT`、`SUP
 
 ## 参考
 
-- [创建索引](../guide/create_index.md)
-- [k-近邻搜索](../guide/knn_search.md)
+- [5 分钟快速上手](../guide/quickstart.md)
 - [范围搜索](../advanced/range_search.md)
-- [属性过滤（混合搜索）](../advanced/attribute_filter.md)
+- [过滤与混合搜索](../advanced/filtered_search.md)
 - [性能评估工具](../resources/eval.md)

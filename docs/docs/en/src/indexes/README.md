@@ -19,7 +19,7 @@ The pages in this section cover the actively developed indexes:
 | `warp` | [WARP](warp.md) | Multi-vector (ColBERT-style) documents scored with MaxSim, exact search |
 
 `brute_force` is also available as an exact-search baseline (see
-[Creating an Index](../guide/create_index.md) and `examples/cpp/105_index_brute_force.cpp`).
+[5-Minute Quickstart](../guide/quickstart.md) and `examples/cpp/105_index_brute_force.cpp`).
 WARP is the multi-vector variant of `brute_force`: same exhaustive scan, but each document is a
 set of token vectors.
 

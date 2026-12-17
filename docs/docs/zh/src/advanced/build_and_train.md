@@ -157,7 +157,7 @@ ODescent 的实现位于 `src/impl/odescent/odescent_graph_builder.{h,cpp}`，�
 
 ## 参考
 
-- [创建索引](../guide/create_index.md)
+- [5 分钟快速上手](../guide/quickstart.md)
 - [HGraph 索引参数](../indexes/hgraph.md)
 - [Pyramid 索引参数](../indexes/pyramid.md)
 - [索引参数参考](../resources/index_parameters.md)

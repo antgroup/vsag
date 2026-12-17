@@ -18,7 +18,7 @@ VSAG 提供了一系列索引实现，它们共享同一套构建式 API、同�
 | `warp` | [WARP](warp.md) | 多向量（ColBERT 类）文档，基于 MaxSim 的精确检索 |
 
 `brute_force` 作为精确检索基线也可使用（见
-[创建索引](../guide/create_index.md) 与 `examples/cpp/105_index_brute_force.cpp`）。
+[5 分钟快速上手](../guide/quickstart.md) 与 `examples/cpp/105_index_brute_force.cpp`）。
 WARP 是 `brute_force` 的多向量变体：同样是全量扫描，但每篇文档是一组 token 向量。
 
 ## 参数约定

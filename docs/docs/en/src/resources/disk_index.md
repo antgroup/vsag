@@ -17,7 +17,7 @@ configurations, a capacity model, and a tuning checklist.
 
 > "Disk index" here means **tiering the index data across memory and disk**. It is
 > unrelated to filtering by scalar attributes alongside the vector — for that, see
-> [Attribute Filter (Hybrid Search)](../advanced/attribute_filter.md).
+> [Filtering and Hybrid Search](../advanced/filtered_search.md).
 
 ## When to move to disk
 

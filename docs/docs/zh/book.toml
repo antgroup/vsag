@@ -3,3 +3,8 @@ authors = []
 language = "zh"
 src = "src"
 title = "VSAG文档"
+
+[output.html.redirect]
+"/guide/create_index.html" = "quickstart.html"
+"/guide/knn_search.html" = "quickstart.html"
+"/advanced/attribute_filter.html" = "filtered_search.html"

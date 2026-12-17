@@ -142,8 +142,7 @@ category = 'electronics' AND price != 1000
 multi_in(category, ['electronics', 'clothing']) AND multi_notin(color, ['red', 'blue'])
 ```
 
-见 [属性过滤（混合搜索）](../advanced/attribute_filter.md) 与
-[带过滤的搜索](../advanced/filtered_search.md)。
+见 [过滤与混合搜索](../advanced/filtered_search.md)。
 
 ### 资源与迭代器字段
 
