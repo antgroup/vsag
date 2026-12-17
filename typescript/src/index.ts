@@ -1,6 +1,28 @@
-import * as path from "path";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 
-const addon = require(path.resolve(__dirname, "../build/Release/vsag_node.node"));
+function loadAddon() {
+    const local = join(__dirname, "../build/Release/vsag_node.node");
+    if (existsSync(local)) return require(local);
+
+    const { platform, arch } = process;
+    const glibc = platform === "linux" &&
+        (process.report.getReport() as { header?: { glibcVersionRuntime?: string } })
+            .header?.glibcVersionRuntime;
+    const name = `@vsag/${platform}-${arch}${glibc ? "-gnu" : ""}`;
+    const { optionalDependencies, version } = require("../package.json");
+    if (!optionalDependencies?.[name]) {
+        throw new Error(`No VSAG prebuild for ${name}. Build from source with npm ci && npm run build in typescript/.`);
+    }
+    try {
+        if (require(`${name}/package.json`).version !== version) throw new Error("version mismatch");
+        return require(name);
+    } catch (cause) {
+        throw new Error(`Cannot load ${name}@${version}. Reinstall vsag with --include=optional. ${cause}`);
+    }
+}
+
+const addon = loadAddon();
 
 /**
  * Search result containing matched IDs and their distances.
@@ -14,15 +36,16 @@ export interface SearchResult {
  * Minimum and maximum ID in the index.
  */
 export interface MinMaxId {
-    minId: number;
-    maxId: number;
+    minId: bigint;
+    maxId: bigint;
 }
 
 /**
  * Vector search index class for efficient similarity search.
  *
- * Supports dense vector indexing and searching. Provides methods for building
- * indexes, performing k-NN and range searches, and saving/loading indexes to/from disk.
+ * Synchronous dense float32 operations block the calling thread. Native errors
+ * expose a string `code`; validation errors use `INVALID_ARGUMENT`.
+ * Call `close()` when finished to release native memory promptly.
  */
 export class Index {
     private _native: any;
@@ -37,6 +60,11 @@ export class Index {
         this._native = new addon.Index(name, parameters);
     }
 
+    /** Release native resources. Repeated calls are safe; other calls then throw WRONG_STATUS. */
+    close(): void {
+        this._native.close();
+    }
+
     /**
      * Build index from dense float32 vectors.
      *
@@ -44,14 +72,15 @@ export class Index {
      * @param ids - BigInt64Array with shape (numElements,)
      * @param numElements - Number of vectors in the dataset
      * @param dim - Dimensionality of each vector
+     * @returns IDs that failed insertion; empty on complete success.
      */
     build(
         vectors: Float32Array,
         ids: BigInt64Array,
         numElements: number,
         dim: number
-    ): void {
-        this._native.build(vectors, ids, numElements, dim);
+    ): BigInt64Array {
+        return this._native.build(vectors, ids, numElements, dim);
     }
 
     /**
@@ -61,14 +90,15 @@ export class Index {
      * @param ids - BigInt64Array with shape (numElements,)
      * @param numElements - Number of vectors to add
      * @param dim - Dimensionality of each vector
+     * @returns IDs that failed insertion; empty on complete success.
      */
     add(
         vectors: Float32Array,
         ids: BigInt64Array,
         numElements: number,
         dim: number
-    ): void {
-        this._native.add(vectors, ids, numElements, dim);
+    ): BigInt64Array {
+        return this._native.add(vectors, ids, numElements, dim);
     }
 
     /**
@@ -147,17 +177,17 @@ export class Index {
     /**
      * Check if a specific ID exists in the index.
      *
-     * @param id - The ID to check
+     * @param id - A signed int64 bigint or a safe integer number
      * @returns True if the ID exists, false otherwise
      */
-    checkIdExist(id: number): boolean {
+    checkIdExist(id: bigint | number): boolean {
         return this._native.checkIdExist(id);
     }
 
     /**
      * Get the minimum and maximum IDs in the index.
      *
-     * @returns Object with minId and maxId, or {minId: -1, maxId: -1} on failure
+     * @returns Signed int64 bounds. Throws if the index does not support this operation.
      */
     getMinMaxId(): MinMaxId {
         return this._native.getMinMaxId();

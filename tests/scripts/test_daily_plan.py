@@ -1189,6 +1189,38 @@ class DailyNamedCountTests(unittest.TestCase):
                     self.assertEqual("Skipped after a required job" in (root / "summary.md").read_text(),
                                      not has_extra)
 
+    def test_node_matrix_requires_each_build_and_install_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dp.write(root / "result.json", self.named_result())
+            jobs = ("full-node-build", "full-node-install")
+            env = dict(os.environ, GITHUB_RUN_ID="123",
+                       NEEDS_JSON=json.dumps({name: {"result": "success"} for name in jobs}))
+            for platform in ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"):
+                for node in (None, 22, 24, 26):
+                    path = root / f"{platform}-{node}" / "job-report.json"
+                    matrix = {"os": platform}
+                    if node:
+                        matrix["node"] = node
+                    dp.write(path, {"schema_version": 1, "source_sha": "a" * 40, "run_id": "123",
+                                    "job": jobs[1] if node else jobs[0], "matrix": matrix,
+                                    "status_before_upload": "success", "cache": {}, "coverage": {}})
+            for state in ("success", "failure", "missing"):
+                with self.subTest(state=state):
+                    if state == "missing":
+                        path.unlink()
+                    else:
+                        dp.write(path, {**dp.load(path), "status_before_upload": state})
+                    proc = subprocess.run([sys.executable, str(ROOT / "scripts/testing/daily_report.py"),
+                                           str(root / "result.json"), "--job-reports", str(root),
+                                           "--summary", str(root / "summary.md"), "--json", str(root / "summary.json")],
+                                          env=env, capture_output=True)
+                    self.assertEqual(proc.returncode, int(state != "success"), proc.stderr)
+                    summary = dp.load(root / "summary.json")
+                    self.assertEqual(len(summary["node_matrix"]), 12)
+                    self.assertEqual(summary["incomplete"], state == "missing")
+                    self.assertIn(f"| macos-15 / Node 26 | {state} |", (root / "summary.md").read_text())
+
     def test_missing_lane_preserves_counts_and_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

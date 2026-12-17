@@ -11,11 +11,23 @@ VSAG 是一个向量检索库，支持在 C++、Python 和 Node.js / TypeScript 
 pip install pyvsag
 ```
 
-如果使用的是 Node.js，可以从 npm 直接安装 [`vsag`](https://www.npmjs.com/package/vsag) 包：
+## Node.js / TypeScript
+
+使用 Node.js 22+ 和 npm。预编译 CI 目标为 Linux x64/arm64（Ubuntu 24.04，glibc 2.39+）和 Apple Silicon（macOS 15+），不代表已公开发布。请在可信仓库确认 `vsag` 和同版本平台包均已发布后再运行 `npm install vsag`，不要关闭可选依赖。源码构建需准备 C++ 依赖和 Node 头文件，然后执行：
 
 ```bash
-npm install vsag
+cd typescript
+npm ci
+npm run build
+npm test
 ```
+
+示例见 `examples/typescript/103_index_hgraph.ts`。稠密向量使用 `Float32Array`，同步操作会阻塞调用线程。调用 `close()` 释放索引。
+
+### JavaScript 升级时的不兼容变更
+
+- `build` 和 `add` 以 `BigInt64Array` 返回失败的 ID。`getMinMaxId()` 的字段改为 `bigint`。`checkIdExist` 接受有符号 64 位范围内的 `bigint` 或安全整数。
+- 请捕获异常并检查 `error.code`。参数类型错误可能抛出 `TypeError`（`INVALID_ARGUMENT`），原生操作失败则抛出 `Error`。`remove` 失败时不再返回 `0`，`0` 仅表示未删除任何向量。`calcDistancesById` 在原生距离数量与 ID 数量不一致时抛出 `INTERNAL_ERROR`。
 
 ## 下载预编译二进制包
 

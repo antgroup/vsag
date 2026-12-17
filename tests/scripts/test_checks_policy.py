@@ -33,6 +33,16 @@ class Selection(unittest.TestCase):
             with self.subTest(branch=branch, paths=paths):
                 self.assertEqual({k for k,v in self.pr(paths, branch).items() if v}, expected)
 
+    def test_node_sdk_scope(self):
+        for path in ('node_bindings/index_binding.cpp', 'typescript/package-lock.json',
+                     'examples/typescript/example.ts', 'tests/node/install.py',
+                     'cmake/VSAGNodeBindings.cmake', '.github/actions/node-sdk-build/action.yml',
+                     '.github/actions/node-sdk-install/action.yml'):
+            with self.subTest(path=path):
+                self.assertTrue(self.pr([path])['node'])
+                self.assertFalse(self.pr([path], '0.18')['node'])
+                self.assertFalse(self.pr([path], action='labeled')['node'])
+
     def test_metadata_events_only_check_issue(self):
         for action in ('edited', 'labeled', 'unlabeled'):
             self.assertEqual({k for k,v in self.pr(['src/simd/a.cpp'], action=action).items() if v}, {'issue'})
@@ -82,7 +92,7 @@ class Selection(unittest.TestCase):
         self.assertIn('  workflow_call:', branch)
         self.assertNotIn('  workflow_dispatch:', branch)
         community = (ROOT / '.github/workflows/pr-ci-community.yml').read_text()
-        for key in ('docs','simd','lite'):
+        for key in ('docs','simd','lite','node'):
             self.assertIn(f'if: inputs.run-{key}', community)
             self.assertIn(f"run-{key}: ${{{{ needs.select-checks.outputs.{key} == 'true' }}}}", pr)
         for text, keys in ((pr, ()), (branch, ('docs',))):
@@ -194,24 +204,24 @@ class Selection(unittest.TestCase):
         self.assertIn('if: always()', gate)
         community = (ROOT / '.github/workflows/pr-ci-community.yml').read_text()
         result = re.search(r'(?ms)^  shared-checks-result:\n(.*?)(?=^  [\w-]+:\n|\Z)', community)[1]
-        self.assertIn('needs: [validate, simd-coverage, build-test-install]', result)
+        self.assertIn('needs: [validate, simd-coverage, build-test-install, node-sdk]', result)
         self.assertIn('if: always()', result)
         script = textwrap.dedent(result.split('        run: |\n',1)[1])
         # All selections and each failing/cancelled/unexpectedly-skipped check
         # exercise the exact summary shell that determines reusable success.
-        for flags in itertools.product((False, True), repeat=3):
+        for flags in itertools.product((False, True), repeat=4):
             env = dict(os.environ)
-            for key, enabled in zip(('DOCS','SIMD','LITE'), flags):
+            for key, enabled in zip(('DOCS','SIMD','LITE','NODE'), flags):
                 env['RUN_'+key] = str(enabled).lower()
                 env[key+'_RESULT'] = 'success' if enabled else 'skipped'
             self.assertEqual(subprocess.run(['bash','-e','-c',script],env=env,capture_output=True).returncode,0)
-            for key in ('DOCS','SIMD','LITE'):
+            for key in ('DOCS','SIMD','LITE','NODE'):
                 for bad in ('failure','cancelled', 'skipped' if env['RUN_'+key]=='true' else 'success'):
                     broken = {**env,key+'_RESULT':bad}
                     self.assertNotEqual(subprocess.run(['bash','-e','-c',script],env=broken,capture_output=True).returncode,0)
         # Auxiliary jobs run regardless of team-linux/core. They belong to the
         # hosted Community group without extending the Team concurrency lock.
-        for key in ('validate','simd-coverage','build-test-install'):
+        for key in ('validate','simd-coverage','build-test-install','node-sdk'):
             job = re.search(r'^  '+key+r':\n.*?(?=^  [\w-]+:\n|\Z)',community,re.M|re.S).group()
             self.assertNotIn('team-linux',job)
             self.assertNotIn('inputs.core',job)

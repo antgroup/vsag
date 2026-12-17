@@ -1,0 +1,61 @@
+name: Build Node SDK
+description: Test native bindings and C++ interoperability, then stage npm packages in consumer/.
+inputs:
+  valgrind:
+    description: Check invalid memory accesses on Linux x64.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v5
+      with:
+        node-version: 22
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build libopenblas-dev liblapacke-dev patchelf
+    - if: inputs.valgrind == 'true'
+      shell: bash
+      run: sudo apt-get install -y valgrind
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install ninja libomp openblas
+        echo "CMAKE_PREFIX_PATH=$(brew --prefix libomp):$(brew --prefix openblas)" >> "$GITHUB_ENV"
+        echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+    - name: Build from source and exchange snapshots with C++
+      working-directory: typescript
+      shell: bash
+      env:
+        CMAKE_BUILD_PARALLEL_LEVEL: 3
+        CMAKE_GENERATOR: Ninja
+        OPENBLAS_NUM_THREADS: 1
+      run: |
+        npm ci
+        if [[ $RUNNER_OS == macOS ]]; then
+          cmake -S .. -B build -DENABLE_LIBCXX=ON -DENABLE_WERROR=OFF -DENABLE_LIBAIO=OFF \
+            -DLIBOMP_PREFIX="$(brew --prefix libomp)" -DCMAKE_BUILD_TYPE=Release
+        fi
+        npm run build
+        cmake --build build --target vsag
+        c++ -std=c++17 -I../include ../tests/node/persistence.cpp -Lbuild/src -lvsag \
+          -Wl,-rpath,"$PWD/build/src" -o build/persistence
+        VSAG_NODE_INTEROP="$PWD/build/persistence" npm test
+    - name: Check invalid reads and writes
+      if: inputs.valgrind == 'true'
+      working-directory: typescript
+      shell: bash
+      run: |
+        export VSAG_NODE_INTEROP="$PWD/build/persistence"
+        VSAG_NODE_PACKAGE="$PWD" valgrind --error-exitcode=99 --trace-children=yes \
+          --undef-value-errors=no --leak-check=no node --jitless ../tests/node/test_package.js
+    - name: Stage packages and consumer fixtures
+      shell: bash
+      run: |
+        mkdir consumer
+        cp tests/node/{install.py,test_package.js} examples/typescript/103_index_hgraph.ts consumer/
+        cp -R typescript/node_modules/typescript consumer/
+        cd typescript
+        npm run pack:platform | tee ../consumer/dependencies.txt
+        cp build/*.tgz ../consumer/

@@ -59,11 +59,21 @@ CPython 3.10 or later. See [pyvsag](pyvsag.md) for requirements, building from s
 
 ## Node.js / TypeScript
 
+Use Node.js 22+ with npm. The prebuild CI targets Linux x64/arm64 (Ubuntu 24.04, glibc 2.39+) and Apple Silicon (macOS 15+). These are test targets, not a public release announcement. Only after the matching platform packages and `vsag` are published to your trusted registry, run `npm install vsag` with optional dependencies enabled. For source builds, install the C++ prerequisites and Node headers, then run:
+
 ```bash
-npm install vsag
+cd typescript
+npm ci
+npm run build
+npm test
 ```
 
-The bindings source lives under `typescript/` and the npm package name is `vsag`.
+See `examples/typescript/103_index_hgraph.ts`. Dense operations take `Float32Array` and block the calling thread. Call `close()` to release the index.
+
+### Breaking changes for JavaScript users
+
+- `build` and `add` return failed IDs as a `BigInt64Array`. `getMinMaxId()` returns `bigint` fields. Pass a signed 64-bit `bigint` or a safe integer to `checkIdExist`.
+- Catch exceptions and inspect `error.code`. Wrong argument types can raise `TypeError` (`INVALID_ARGUMENT`); native failures raise `Error`. `remove` now throws on failure, so `0` means no vectors were removed. `calcDistancesById` throws `INTERNAL_ERROR` if the native distance count differs from the number of IDs.
 
 ## Optional Features
 

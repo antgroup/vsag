@@ -24,6 +24,7 @@ jobs:
     outputs:
       heavy: ${{ steps.policy.outputs.heavy }}
       python: ${{ steps.policy.outputs.python }}
+      node: ${{ steps.policy.outputs.node }}
       lint: ${{ steps.policy.outputs.lint }}
       pattern: ${{ steps.policy.outputs.pattern }}
     steps:
@@ -38,10 +39,28 @@ jobs:
           AFTER_SHA: ${{ github.sha }}
         run: python3 scripts/ci/main_ci_policy.py
 
+  node:
+    name: Node SDK smoke (${{ matrix.os }})
+    needs: changes
+    if: ${{ needs.changes.outputs.node == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/node-sdk-build
+      - uses: ./.github/actions/node-sdk-install
+        with:
+          node-version: '22'
+
   summary:
     name: Branch Summary
     if: ${{ always() && github.event.deleted != true && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') && (inputs.profile == '' || inputs.profile == 'full-branch') }}
-    needs: [changes, platforms, python, tsan, lint]
+    needs: [changes, platforms, python, node, tsan, lint]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
