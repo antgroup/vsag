@@ -193,7 +193,7 @@ For `fast_encode_rabitq`, `fast_encode_rabitq_rounds`, and `rabitq_fused_*`, see
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `use_attribute_filter` | bool | `false` | Build attribute inverted lists for structured filter pushdown; see [Filtering and Hybrid Search](../advanced/filtered_search.md). |
-| `support_remove` | bool | `false` | Track soft-delete flags in graph records for mark-remove persistence and recovery. |
+| `support_remove` | bool | `false` | Enable per-node version bits in graph edge records for delete tracking (does not persist `MARK_REMOVE` tombstones across snapshots). |
 | `remove_flag_bit` | uint32 | `8` | Bit offset of the delete marker inside graph records; keep unchanged when reloading snapshots. |
 | `support_force_remove` | bool | `false` | Enable `RemoveMode::FORCE_REMOVE` physical deletion and graph repair. |
 | `support_duplicate` | bool | `false` | Group identical or near-duplicate vectors under one graph node while preserving distinct IDs. |
@@ -270,6 +270,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 - **Degree and build-beam bounds**: `max_degree` must lie in `[4, max(dim, 128)]`, and `ef_construction` must lie in `[max_degree, max(1000, 100 * max_degree)]`.
 - **Duplicate IDs are skipped, not overwritten**: `Build` and `Add` ignore any ID already in the index (or repeated in the same call) and return it in the failed-IDs list. Use `UpdateVector` or `Remove` then `Add` to replace a vector.
 - **Freeze read-only indexes with `SetImmutable()`**: calling `SetImmutable()` permanently disables mutations (`Add`, `Remove`, `Update*`, `Tune`) and drops per-node search locks; it is required before using `search_no_lock: true` with `external_supplement`.
+- **Marked deletions do not survive snapshots**: in ordinary (non-MCI) HGraph, `Remove(..., RemoveMode::MARK_REMOVE)` keeps deletion markers in memory only, even with `support_remove: true`, so saving and reloading can make marked IDs searchable again (and promoted generic `lazy` HGraph rejects `Serialize` and `Clone` with `UNSUPPORTED_INDEX_OPERATION` when marked deletions exist). Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` (`support_force_remove: true`).
 - **`SerializeStreaming` / `Index::Load` exclusions**: streaming serialization is unsupported when `use_mci: true` or `pipnn_incremental_add: true`; use `Serialize` / `Deserialize` (or `save` / `load` in `pyvsag`).
 - **Distinct disk paths**: disk IO backends default to `"./default_file_path"`; always set unique `*_file_path` paths per index and component to avoid overwriting files.
 

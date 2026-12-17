@@ -193,7 +193,7 @@ print(hit_ids, hit_dists)
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `use_attribute_filter` | bool | `false` | 构建结构化属性倒排索引以支持谓词下推；详见[过滤与混合搜索](../advanced/filtered_search.md)。 |
-| `support_remove` | bool | `false` | 在图记录中启用软删除标记元数据，用于标记删除持久化与恢复。 |
+| `support_remove` | bool | `false` | 在图边记录中启用节点版本标记位用于删除跟踪（不会跨序列化快照持久化 `MARK_REMOVE` 标记删除）。 |
 | `remove_flag_bit` | uint32 | `8` | 图记录内删除标记的 bit 偏移；恢复已有快照时不可更改。 |
 | `support_force_remove` | bool | `false` | 启用 `RemoveMode::FORCE_REMOVE` 物理删除与图连接修复。 |
 | `support_duplicate` | bool | `false` | 将相同或近似重复向量合并到同一图节点，同时保留各自独立的 ID。 |
@@ -270,6 +270,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 - **度数与构图队列范围限制**：`max_degree` 必须位于 `[4, max(dim, 128)]`，`ef_construction` 必须位于 `[max_degree, max(1000, 100 * max_degree)]`。
 - **重复 ID 会被跳过而非覆盖**：`Build` 与 `Add` 遇到索引中已存在（或同批次重复出现）的 ID 时会跳过该向量，并将其放入失败 ID 列表返回；如需更新向量，请调用 `UpdateVector` 或先 `Remove` 再 `Add`。
 - **只读服务建议调用 `SetImmutable()`**：调用后永久关闭写入与 `Tune` 接口，同时移除逐节点检索互斥锁开销；`external_supplement` 布局启用 `search_no_lock: true` 前必须先调用 `SetImmutable()`。
+- **标记删除不会跨快照保留**：普通（非 MCI）HGraph 的 `Remove(..., RemoveMode::MARK_REMOVE)` 仅在内存中记录删除标记（即使开启了 `support_remove: true`），保存并重新加载后已标记删除的 ID 可能再次被检索命中（晋升后的通用 `lazy` HGraph 若仍存在标记删除，调用 `Serialize` 或 `Clone` 会返回 `UNSUPPORTED_INDEX_OPERATION`）。请在保存前用存活数据重建索引、加载后重新执行删除，或改用 `RemoveMode::FORCE_REMOVE`（需开启 `support_force_remove: true`）。
 - **`SerializeStreaming` / `Index::Load` 限制**：开启 `use_mci: true` 或 `pipnn_incremental_add: true` 的索引不支持流式序列化，请改用 `Serialize` / `Deserialize`（`pyvsag` 中为 `save` / `load`）。
 - **磁盘后端路径隔离**：磁盘 IO 后端默认共用 `"./default_file_path"`；多组件或多索引落盘时务必显式配置互不冲突的 `*_file_path`。
 
