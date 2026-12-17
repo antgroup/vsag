@@ -530,6 +530,13 @@ VSAG draws on the following works for graph construction, vector quantization, f
         </tr>
         <tr>
             <td align="center">
+                <a href="https://github.com/seuclkzsd">
+                    <img src="https://avatars.githubusercontent.com/u/110705158?v=4" width="100" alt="seuclkzsd"/>
+                    <br />
+                    <sub><b>seuclkzsd</b></sub>
+                </a>
+            </td>
+            <td align="center">
                 <a href="https://github.com/Sia-Sheerland">
                     <img src="https://avatars.githubusercontent.com/u/204556736?v=4" width="100" alt="Sia-Sheerland"/>
                     <br />
@@ -564,6 +571,8 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Ant OSS</b></sub>
                 </a>
             </td>
+        </tr>
+        <tr>
             <td align="center">
                 <a href="https://github.com/pkusunjy">
                     <img src="https://avatars.githubusercontent.com/u/11880269?v=4" width="100" alt="pkusunjy"/>
@@ -571,8 +580,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Sun Jiayu</b></sub>
                 </a>
             </td>
-        </tr>
-        <tr>
             <td align="center">
                 <a href="https://github.com/thlurte">
                     <img src="https://avatars.githubusercontent.com/u/86393801?v=4" width="100" alt="thlurte"/>
@@ -608,6 +615,8 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>HuMing He</b></sub>
                 </a>
             </td>
+        </tr>
+        <tr>
             <td align="center">
                 <a href="https://github.com/jiacai2050">
                     <img src="https://avatars.githubusercontent.com/u/3848910?v=4" width="100" alt="jiacai2050"/>
@@ -615,8 +624,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <sub><b>Jiacai Liu</b></sub>
                 </a>
             </td>
-        </tr>
-        <tr>
             <td align="center">
                 <a href="https://github.com/lyxiong0">
                     <img src="https://avatars.githubusercontent.com/u/29161506?v=4" width="100" alt="lyxiong0"/>
@@ -643,13 +650,6 @@ VSAG draws on the following works for graph construction, vector quantization, f
                     <img src="https://avatars.githubusercontent.com/u/238131765?v=4" width="100" alt="nw9663644-eng"/>
                     <br />
                     <sub><b>Nannan Wang</b></sub>
-                </a>
-            </td>
-            <td align="center">
-                <a href="https://github.com/seuclkzsd">
-                    <img src="https://avatars.githubusercontent.com/u/110705158?v=4" width="100" alt="seuclkzsd"/>
-                    <br />
-                    <sub><b>seuclkzsd</b></sub>
                 </a>
             </td>
             <td align="center">
