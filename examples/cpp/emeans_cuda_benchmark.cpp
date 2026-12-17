@@ -47,7 +47,7 @@ public:
     }
 
     void*
-    Allocate(size_t size) override {
+    Allocate(uint64_t size) override {
         void* ptr = inner_->Allocate(size);
         if (ptr != nullptr) {
             std::lock_guard<std::mutex> lock(mu_);
@@ -75,7 +75,7 @@ public:
     }
 
     void*
-    Reallocate(void* p, size_t size) override {
+    Reallocate(void* p, uint64_t size) override {
         void* next = inner_->Reallocate(p, size);
         if (next != nullptr) {
             std::lock_guard<std::mutex> lock(mu_);
