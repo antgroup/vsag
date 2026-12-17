@@ -70,8 +70,12 @@ dataset 是对调用方内存的视图，既可描述底库数据，也可描述
   传入原始 `uint16` 位）和 `vsag_dataset_set_int8_vectors`，并配合 `vsag_dataset_set_dim`。
 - `vsag_dataset_set_sparse_vectors`：CSR 行，第 `i` 行拥有
   `indices[index_pointers[i] .. index_pointers[i + 1])` 及对应的值。
+- `vsag_dataset_set_float32_multi_vectors` 与 `vsag_dataset_set_float16_multi_vectors`：
+  变长多向量文档（例如 SIMQ），第 `i` 篇文档拥有连续行优先 `(total_tokens, dim)` 缓冲中的第
+  `[offsets[i] .. offsets[i + 1])` 行 token 向量；`offsets` 为长度 `num_elements + 1`、
+  从 `0` 开始且单调非递减的 `uint64_t` 数组，同时需调用 `vsag_dataset_set_dim` 设置维度。
 
-构建和添加需要 `vsag_dataset_set_ids`。稠密与稀疏数据使用相同的 `vsag_index_build`、
+构建和添加需要 `vsag_dataset_set_ids`。稠密、稀疏与多向量数据均使用相同的 `vsag_index_build`、
 `vsag_index_add` 和 `vsag_index_knn_search`。
 
 ## 搜索

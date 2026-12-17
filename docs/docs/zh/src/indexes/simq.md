@@ -263,6 +263,7 @@ SIMQ 接受 `float32` 和 `float16` 多向量数据，仅支持内积相似度�
 - [创建索引](../guide/create_index.md)
 - [索引参数](../resources/index_parameters.md)
 - [k-近邻搜索](../guide/knn_search.md)
+- [pyvsag Python 指南（多向量索引）](../guide/pyvsag.md#多向量索引simq)
 
 ## 量化构建与增量导入
 

@@ -761,6 +761,10 @@ TEST_CASE("vsag_c_api invalid arguments", "[vsag_c_api][ut]") {
     REQUIRE(code_of(vsag_dataset_set_int8_vectors(nullptr, nullptr)) == VSAG_INVALID_ARGUMENT);
     REQUIRE(code_of(vsag_dataset_set_sparse_vectors(nullptr, nullptr, nullptr, nullptr)) ==
             VSAG_INVALID_ARGUMENT);
+    REQUIRE(code_of(vsag_dataset_set_float32_multi_vectors(nullptr, nullptr, nullptr)) ==
+            VSAG_INVALID_ARGUMENT);
+    REQUIRE(code_of(vsag_dataset_set_float16_multi_vectors(nullptr, nullptr, nullptr)) ==
+            VSAG_INVALID_ARGUMENT);
 }
 
 TEST_CASE("vsag_c_api rejects bad query data before backend dispatch", "[vsag_c_api][ut]") {
@@ -1909,4 +1913,339 @@ TEST_CASE("vsag_c_api load_file accepts hgraph indexes only", "[vsag_c_api][ut]"
     REQUIRE(message.find("brute_force") != std::string::npos);
     vsag_error_destroy(error);
     REQUIRE(raw_index == nullptr);
+}
+
+TEST_CASE("vsag_c_api simq multi-vector parity and lifecycle", "[vsag_c_api][ut]") {
+    constexpr int64_t mv_dim = 16;
+    const std::string build_param = R"({
+        "dtype": "float32",
+        "dim": 16,
+        "metric_type": "ip",
+        "index_param": {
+            "base_io_type": "memory_io",
+            "init_cluster_ratio": 0.25,
+            "max_cluster_size": 32,
+            "split_start_idx": 16,
+            "random_seed": 42,
+            "coarse_k": 16,
+            "rerank_k": 64,
+            "build_thread_count": 1,
+            "split_delay_seconds": 0.0,
+            "quantization_type": "fp32"
+        }
+    })";
+    const char* search_param = R"({"simq": {"coarse_k": 16, "rerank_k": 64}})";
+
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+
+    const std::vector<uint32_t> base_lengths{3, 1, 5, 2, 4, 6, 2, 3, 5, 1, 4, 2};
+    const int64_t num_base = static_cast<int64_t>(base_lengths.size());
+    std::vector<uint64_t> base_offsets(num_base + 1, 0);
+    std::vector<int64_t> base_ids(num_base);
+    for (int64_t i = 0; i < num_base; ++i) {
+        base_ids[i] = 100 + i;
+        base_offsets[i + 1] = base_offsets[i] + base_lengths[i];
+    }
+    std::vector<float> base_tokens(base_offsets.back() * mv_dim);
+    for (auto& v : base_tokens) {
+        v = dist(rng);
+    }
+
+    const std::vector<uint32_t> add_lengths{2, 4, 1, 3};
+    const int64_t num_add = static_cast<int64_t>(add_lengths.size());
+    std::vector<uint64_t> add_offsets(num_add + 1, 0);
+    std::vector<int64_t> add_ids(num_add);
+    for (int64_t i = 0; i < num_add; ++i) {
+        add_ids[i] = 200 + i;
+        add_offsets[i + 1] = add_offsets[i] + add_lengths[i];
+    }
+    std::vector<float> add_tokens(add_offsets.back() * mv_dim);
+    for (auto& v : add_tokens) {
+        v = dist(rng);
+    }
+
+    const std::vector<uint64_t> query_offsets{0, 4};
+    std::vector<float> query_tokens(4 * mv_dim);
+    for (auto& v : query_tokens) {
+        v = dist(rng);
+    }
+
+    // Native C++ SIMQ reference.
+    auto cpp_created = vsag::Factory::CreateIndex("simq", build_param);
+    REQUIRE(cpp_created.has_value());
+    auto cpp_index = cpp_created.value();
+
+    std::vector<vsag::MultiVector> cpp_base_mvs(num_base);
+    for (int64_t i = 0; i < num_base; ++i) {
+        cpp_base_mvs[i].len_ = base_lengths[i];
+        cpp_base_mvs[i].vectors_ = base_tokens.data() + base_offsets[i] * mv_dim;
+    }
+    auto cpp_base = vsag::Dataset::Make()
+                        ->NumElements(num_base)
+                        ->Dim(mv_dim)
+                        ->Ids(base_ids.data())
+                        ->MultiVectors(cpp_base_mvs.data())
+                        ->MultiVectorDim(mv_dim)
+                        ->Owner(false);
+    REQUIRE(cpp_index->Build(cpp_base).has_value());
+
+    std::vector<vsag::MultiVector> cpp_add_mvs(num_add);
+    for (int64_t i = 0; i < num_add; ++i) {
+        cpp_add_mvs[i].len_ = add_lengths[i];
+        cpp_add_mvs[i].vectors_ = add_tokens.data() + add_offsets[i] * mv_dim;
+    }
+    auto cpp_add = vsag::Dataset::Make()
+                       ->NumElements(num_add)
+                       ->Dim(mv_dim)
+                       ->Ids(add_ids.data())
+                       ->MultiVectors(cpp_add_mvs.data())
+                       ->MultiVectorDim(mv_dim)
+                       ->Owner(false);
+    REQUIRE(cpp_index->Add(cpp_add).has_value());
+
+    vsag::MultiVector cpp_query_mv{4, query_tokens.data()};
+    auto cpp_query = vsag::Dataset::Make()
+                         ->NumElements(1)
+                         ->Dim(mv_dim)
+                         ->MultiVectors(&cpp_query_mv)
+                         ->MultiVectorDim(mv_dim)
+                         ->Owner(false);
+    auto cpp_res = cpp_index->KnnSearch(cpp_query, 5, search_param);
+    REQUIRE(cpp_res.has_value());
+
+    // C API SIMQ index with identical data and parameters.
+    auto c_index = make_index("simq", build_param.c_str());
+    auto make_mv = [&](int64_t n,
+                       const int64_t* ids,
+                       const uint64_t* offsets,
+                       const float* vecs) {
+        vsag_dataset_t* raw = nullptr;
+        REQUIRE_OK(vsag_dataset_create(&raw));
+        DatasetPtr ds(raw);
+        REQUIRE_OK(vsag_dataset_set_num_elements(raw, n));
+        REQUIRE_OK(vsag_dataset_set_dim(raw, mv_dim));
+        if (ids != nullptr) {
+            REQUIRE_OK(vsag_dataset_set_ids(raw, ids));
+        }
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(raw, offsets, vecs));
+        return ds;
+    };
+
+    auto c_base = make_mv(num_base, base_ids.data(), base_offsets.data(), base_tokens.data());
+    vsag_id_list_t* failed = nullptr;
+    REQUIRE_OK(vsag_index_build_with_failed_ids(c_index.get(), c_base.get(), &failed));
+    REQUIRE(vsag_id_list_count(failed) == 0);
+    vsag_id_list_destroy(failed);
+
+    auto c_add = make_mv(num_add, add_ids.data(), add_offsets.data(), add_tokens.data());
+    failed = nullptr;
+    REQUIRE_OK(vsag_index_add_with_failed_ids(c_index.get(), c_add.get(), &failed));
+    REQUIRE(vsag_id_list_count(failed) == 0);
+    vsag_id_list_destroy(failed);
+
+    int64_t num_elements = 0;
+    REQUIRE_OK(vsag_index_get_num_elements(c_index.get(), &num_elements));
+    REQUIRE(num_elements == num_base + num_add);
+
+    auto c_query = make_mv(1, nullptr, query_offsets.data(), query_tokens.data());
+    vsag_search_result_t* c_res = nullptr;
+    REQUIRE_OK(vsag_index_knn_search(
+        c_index.get(), c_query.get(), 5, search_param, nullptr, &c_res));
+    ResultPtr c_res_guard(c_res);
+
+    REQUIRE(vsag_search_result_count(c_res) == cpp_res.value()->GetDim());
+    for (int64_t i = 0; i < vsag_search_result_count(c_res); ++i) {
+        REQUIRE(vsag_search_result_ids(c_res)[i] == cpp_res.value()->GetIds()[i]);
+        REQUIRE(vsag_search_result_distances(c_res)[i] == cpp_res.value()->GetDistances()[i]);
+    }
+
+    // Serialize and deserialize round-trip preserves exact IDs and distances.
+    auto dir = fixtures::TempDir("vsag_c_api_simq");
+    const std::string path = dir.GenerateRandomFile();
+    REQUIRE_OK(vsag_index_serialize_file(c_index.get(), path.c_str()));
+
+    auto loaded = make_index("simq", build_param.c_str());
+    REQUIRE_OK(vsag_index_deserialize_file(loaded.get(), path.c_str()));
+    vsag_search_result_t* loaded_res = nullptr;
+    REQUIRE_OK(vsag_index_knn_search(
+        loaded.get(), c_query.get(), 5, search_param, nullptr, &loaded_res));
+    ResultPtr loaded_guard(loaded_res);
+    REQUIRE(vsag_search_result_count(loaded_res) == vsag_search_result_count(c_res));
+    for (int64_t i = 0; i < vsag_search_result_count(loaded_res); ++i) {
+        REQUIRE(vsag_search_result_ids(loaded_res)[i] == vsag_search_result_ids(c_res)[i]);
+        REQUIRE(vsag_search_result_distances(loaded_res)[i] ==
+                vsag_search_result_distances(c_res)[i]);
+    }
+}
+
+TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") {
+    constexpr int64_t mv_dim = 8;
+    const char* fp32_param = R"({
+        "dtype": "float32",
+        "dim": 8,
+        "metric_type": "ip",
+        "index_param": {
+            "base_io_type": "memory_io",
+            "init_cluster_ratio": 0.5,
+            "max_cluster_size": 16,
+            "split_start_idx": 8,
+            "random_seed": 7,
+            "coarse_k": 8,
+            "rerank_k": 16,
+            "build_thread_count": 1,
+            "quantization_type": "fp32"
+        }
+    })";
+    auto index = make_index("simq", fp32_param);
+
+    std::vector<int64_t> ids{1, 2};
+    std::vector<float> tokens(4 * mv_dim, 0.5F);
+    auto make_raw = [&]() {
+        vsag_dataset_t* raw = nullptr;
+        REQUIRE_OK(vsag_dataset_create(&raw));
+        return DatasetPtr(raw);
+    };
+
+    // NULL offsets with non-NULL vectors.
+    {
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 2));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), mv_dim));
+        REQUIRE_OK(vsag_dataset_set_ids(ds.get(), ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), nullptr, tokens.data()));
+        REQUIRE(code_of(vsag_index_build(index.get(), ds.get())) == VSAG_INVALID_ARGUMENT);
+    }
+    // Non-zero offsets[0].
+    {
+        std::vector<uint64_t> bad{1, 2, 4};
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 2));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), mv_dim));
+        REQUIRE_OK(vsag_dataset_set_ids(ds.get(), ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), bad.data(), tokens.data()));
+        REQUIRE(code_of(vsag_index_build(index.get(), ds.get())) == VSAG_INVALID_ARGUMENT);
+    }
+    // Decreasing offsets.
+    {
+        std::vector<uint64_t> bad{0, 3, 2};
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 2));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), mv_dim));
+        REQUIRE_OK(vsag_dataset_set_ids(ds.get(), ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), bad.data(), tokens.data()));
+        REQUIRE(code_of(vsag_index_build(index.get(), ds.get())) == VSAG_INVALID_ARGUMENT);
+    }
+    // NULL vectors with positive token count.
+    {
+        std::vector<uint64_t> offs{0, 2, 4};
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 2));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), mv_dim));
+        REQUIRE_OK(vsag_dataset_set_ids(ds.get(), ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), offs.data(), nullptr));
+        REQUIRE(code_of(vsag_index_build(index.get(), ds.get())) == VSAG_INVALID_ARGUMENT);
+    }
+    // Non-positive dim.
+    {
+        std::vector<uint64_t> offs{0, 2, 4};
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 2));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), 0));
+        REQUIRE_OK(vsag_dataset_set_ids(ds.get(), ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), offs.data(), tokens.data()));
+        REQUIRE(code_of(vsag_index_build(index.get(), ds.get())) == VSAG_INVALID_ARGUMENT);
+    }
+    // Mixing dense and multi-vector on one dataset.
+    {
+        std::vector<uint64_t> offs{0, 2, 4};
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 2));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), mv_dim));
+        REQUIRE_OK(vsag_dataset_set_ids(ds.get(), ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_vectors(ds.get(), tokens.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), offs.data(), tokens.data()));
+        REQUIRE(code_of(vsag_index_build(index.get(), ds.get())) == VSAG_INVALID_ARGUMENT);
+    }
+    // Empty document (0 tokens) rejected by SIMQ.
+    {
+        std::vector<uint64_t> offs{0, 2, 2};
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 2));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), mv_dim));
+        REQUIRE_OK(vsag_dataset_set_ids(ds.get(), ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), offs.data(), tokens.data()));
+        REQUIRE(code_of(vsag_index_build(index.get(), ds.get())) == VSAG_INVALID_ARGUMENT);
+    }
+    // Overflowing per-document token count (> UINT32_MAX).
+    {
+        const uint64_t too_many =
+            static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1ULL;
+        std::vector<uint64_t> bad{0, too_many};
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 1));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), mv_dim));
+        REQUIRE_OK(vsag_dataset_set_ids(ds.get(), ids.data()));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), bad.data(), tokens.data()));
+        REQUIRE(code_of(vsag_index_build(index.get(), ds.get())) == VSAG_INVALID_ARGUMENT);
+    }
+    // Empty build (0 docs) follows the native IndexImpl empty-batch early return.
+    {
+        std::vector<uint64_t> offs{0};
+        auto ds = make_raw();
+        REQUIRE_OK(vsag_dataset_set_num_elements(ds.get(), 0));
+        REQUIRE_OK(vsag_dataset_set_dim(ds.get(), mv_dim));
+        REQUIRE_OK(vsag_dataset_set_float32_multi_vectors(ds.get(), offs.data(), nullptr));
+        REQUIRE_OK(vsag_index_build(index.get(), ds.get()));
+        int64_t count = -1;
+        REQUIRE_OK(vsag_index_get_num_elements(index.get(), &count));
+        REQUIRE(count == 0);
+    }
+
+    // Float16 SIMQ end-to-end.
+    const char* fp16_param = R"({
+        "dtype": "float16",
+        "dim": 8,
+        "metric_type": "ip",
+        "index_param": {
+            "base_io_type": "memory_io",
+            "init_cluster_ratio": 0.5,
+            "max_cluster_size": 16,
+            "split_start_idx": 8,
+            "random_seed": 7,
+            "coarse_k": 8,
+            "rerank_k": 16,
+            "build_thread_count": 1,
+            "quantization_type": "fp32"
+        }
+    })";
+    auto fp16_index = make_index("simq", fp16_param);
+    // 0x3C00 = 1.0 in IEEE 754 binary16, 0x3800 = 0.5
+    std::vector<uint16_t> fp16_tokens(5 * mv_dim, 0x3800);
+    for (int64_t d = 0; d < mv_dim; ++d) {
+        fp16_tokens[d] = 0x3C00;
+    }
+    std::vector<uint64_t> fp16_offsets{0, 2, 5};
+    auto fp16_ds = make_raw();
+    REQUIRE_OK(vsag_dataset_set_num_elements(fp16_ds.get(), 2));
+    REQUIRE_OK(vsag_dataset_set_dim(fp16_ds.get(), mv_dim));
+    REQUIRE_OK(vsag_dataset_set_ids(fp16_ds.get(), ids.data()));
+    REQUIRE_OK(vsag_dataset_set_float16_multi_vectors(
+        fp16_ds.get(), fp16_offsets.data(), fp16_tokens.data()));
+    REQUIRE_OK(vsag_index_build(fp16_index.get(), fp16_ds.get()));
+
+    std::vector<uint16_t> fp16_query_tokens(2 * mv_dim, 0x3C00);
+    std::vector<uint64_t> fp16_query_offsets{0, 2};
+    auto fp16_query = make_raw();
+    REQUIRE_OK(vsag_dataset_set_num_elements(fp16_query.get(), 1));
+    REQUIRE_OK(vsag_dataset_set_dim(fp16_query.get(), mv_dim));
+    REQUIRE_OK(vsag_dataset_set_float16_multi_vectors(
+        fp16_query.get(), fp16_query_offsets.data(), fp16_query_tokens.data()));
+    vsag_search_result_t* res = nullptr;
+    REQUIRE_OK(vsag_index_knn_search(
+        fp16_index.get(), fp16_query.get(), 2, R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
+        nullptr, &res));
+    ResultPtr guard(res);
+    REQUIRE(vsag_search_result_count(res) == 2);
+    REQUIRE(vsag_search_result_ids(res)[0] == 1);
 }

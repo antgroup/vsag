@@ -183,6 +183,7 @@ match is rejected with `ValueError`:
 | --- | --- |
 | `knn_search(vector, k, parameters)` | `(ids, distances)`: arrays of shape `(actual_count,)` (`int64`, `float32`), without padding. |
 | `knn_search(index_pointers, indices, values, k, parameters)` | Rectangular arrays of shape `(num_queries, k)`, padded with ID `-1` and distance `+inf`. |
+| `knn_search(query_tokens, k, parameters)` / `knn_search(multi_vectors, k, parameters)` | Single multi-vector query (SIMQ), returning `(ids, distances)` of shape `(actual_count,)`. |
 | `range_search(point, threshold, parameters)` | `(ids, distances)` of all results within `threshold`; empty arrays if none. |
 | `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | The arrays above plus the search statistics as a JSON string (a list of strings for sparse batches). See [Search Statistics](search_statistics.md). |
 
@@ -456,3 +457,46 @@ The Node.js `calcDistancesById(query, ids)` and legacy `calDistanceById(query, i
 kinds throw `TypeError`), validate the actual query length through the C++ Dataset API, and throw
 `Error` with the C++ message on operation failure. Missing or removed IDs produce a `NaN`
 distance (test with `Number.isNaN`); they are not operation failures.
+
+## Multi-Vector Indexes (SIMQ)
+
+For multi-vector indexes such as `simq`, each document holds a variable number of token vectors
+of fixed dimension `dim`. Represent a batch as a contiguous 2-D token matrix `(total_tokens, dim)`
+plus 1-D `offsets` of length `num_documents + 1` (starting at `0`, non-decreasing, ending at
+`total_tokens`), wrapped in `pyvsag.MultiVectors` (or packed from a list of 2-D arrays via
+`pyvsag.MultiVectors.from_list`):
+
+```python
+import numpy as np
+import pyvsag
+
+dim = 32
+docs = [
+    np.random.rand(4, dim).astype(np.float32),
+    np.random.rand(7, dim).astype(np.float32),
+    np.random.rand(3, dim).astype(np.float32),
+]
+mv = pyvsag.MultiVectors.from_list(docs)
+ids = np.array([10, 20, 30], dtype=np.int64)
+
+index = pyvsag.Index("simq", {
+    "dtype": "float32",
+    "dim": dim,
+    "metric_type": "ip",
+    "index_param": {"base_io_type": "memory_io", "coarse_k": 16, "rerank_k": 64},
+})
+index.build(mv, ids)
+# Equivalent raw form: index.add(vectors, offsets, add_ids)
+
+# Single multi-vector query: 2-D (num_query_tokens, dim) array or 1-document MultiVectors
+res_ids, res_dists = index.knn_search(docs[0], 2, {"simq": {"coarse_k": 16, "rerank_k": 64}})
+```
+
+Validation rules:
+- `vectors` must be a C-contiguous 2-D `numpy.float32` or `numpy.float16` array in native byte
+  order matching the index `dtype` and `dim` (non-contiguous views are rejected with `ValueError`).
+- `offsets` must be 1-D integers starting at `0`, non-decreasing, ending at `vectors.shape[0]`,
+  with per-document token counts fitting in `uint32`.
+- Empty batches (0 documents) follow VSAG's native early return (`[]`), whereas empty
+  documents or queries (0 tokens) are rejected by SIMQ with `VsagError`, matching C++ behavior.
+- See [`examples/python/114_index_simq.py`](https://github.com/antgroup/vsag/blob/main/examples/python/114_index_simq.py) for a complete offline example including `add`, `save`, and `load`.

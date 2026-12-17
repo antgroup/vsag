@@ -282,6 +282,7 @@ for those).
 - [Creating an Index](../guide/create_index.md)
 - [Index Parameters](../resources/index_parameters.md)
 - [k-Nearest Neighbor Search](../guide/knn_search.md)
+- [pyvsag Python Guide (Multi-Vector Indexes)](../guide/pyvsag.md#multi-vector-indexes-simq)
 
 ## Quantized construction and incremental ingestion
 

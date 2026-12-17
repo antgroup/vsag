@@ -160,6 +160,7 @@ for rid, rdist in zip(result_ids, result_dists):
 | --- | --- |
 | `knn_search(vector, k, parameters)` | `(ids, distances)`：形状为 `(actual_count,)` 的数组（`int64`、`float32`）。只返回实际命中，不补齐到 k。 |
 | `knn_search(index_pointers, indices, values, k, parameters)` | 稀疏查询批次的矩形结果，形状为 `(num_queries, k)`，以 ID `-1` / 距离 `+inf` 补齐。 |
+| `knn_search(query_tokens, k, parameters)` / `knn_search(multi_vectors, k, parameters)` | 单条多向量查询（SIMQ），返回形状为 `(actual_count,)` 的 `(ids, distances)`。 |
 | `range_search(point, threshold, parameters)` | `threshold` 范围内所有结果的 `(ids, distances)`；没有结果时为空数组。 |
 | `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | 上述数组，外加 JSON 字符串形式的搜索统计信息（稀疏批次为字符串列表）。见 [搜索统计](search_statistics.md)。 |
 
@@ -406,3 +407,44 @@ Node.js 的 `calcDistancesById(query, ids)` 和旧别名 `calDistanceById(query,
 `Float32Array`。query 必须为 `Float32Array`，ID 必须为 `BigInt64Array`，其他数组类型抛出 `TypeError`；
 实际 query 长度通过 C++ Dataset API 校验，底层操作失败时抛出包含 C++ 信息的 `Error`。缺失或已删除的
 ID 返回 `NaN` 距离（可用 `Number.isNaN` 判断），不属于操作失败。
+
+## 多向量索引（SIMQ）
+
+对于 `simq` 等多向量索引，每篇文档包含变长个维度为 `dim` 的 token 向量。使用行优先连续二维矩阵
+`vectors`（形状 `(total_tokens, dim)`）与长度为 `num_documents + 1` 的一维 `offsets`（从 `0`
+开始、单调非递减、终点等于 `total_tokens`）表示一批文档，可通过 `pyvsag.MultiVectors` 封装，
+或使用 `pyvsag.MultiVectors.from_list` 从二维数组列表打包：
+
+```python
+import numpy as np
+import pyvsag
+
+dim = 32
+docs = [
+    np.random.rand(4, dim).astype(np.float32),
+    np.random.rand(7, dim).astype(np.float32),
+    np.random.rand(3, dim).astype(np.float32),
+]
+mv = pyvsag.MultiVectors.from_list(docs)
+ids = np.array([10, 20, 30], dtype=np.int64)
+
+index = pyvsag.Index("simq", {
+    "dtype": "float32",
+    "dim": dim,
+    "metric_type": "ip",
+    "index_param": {"base_io_type": "memory_io", "coarse_k": 16, "rerank_k": 64},
+})
+index.build(mv, ids)
+# 等价原始形式：index.add(vectors, offsets, add_ids)
+
+# 单条多向量查询：支持二维 (num_query_tokens, dim) 数组或单文档 MultiVectors
+res_ids, res_dists = index.knn_search(docs[0], 2, {"simq": {"coarse_k": 16, "rerank_k": 64}})
+```
+
+输入校验规则：
+- `vectors` 必须是本机字节序、行优先 C 连续的二维 `numpy.float32` 或 `numpy.float16` 数组，
+  且与索引的 `dtype`、`dim` 一致（非连续视图会抛出 `ValueError`）。
+- `offsets` 必须是一维整数数组，满足 `offsets[0] == 0`、单调非递减、`offsets[-1] == vectors.shape[0]`，
+  且单篇文档 token 数在 `uint32` 范围内。
+- 空批次（0 篇文档）遵循 VSAG 原生早返回语义（返回 `[]`），而包含 0 个 token 的空文档或空查询会按底层 SIMQ 约束抛出 `VsagError`。
+- 完整离线示例（含 `build` / `add` / `knn_search` / `save` / `load`）见 [`examples/python/114_index_simq.py`](https://github.com/antgroup/vsag/blob/main/examples/python/114_index_simq.py)。

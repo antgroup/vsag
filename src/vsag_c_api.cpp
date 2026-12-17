@@ -803,6 +803,30 @@ vsag_dataset_set_sparse_vectors(vsag_dataset_t* dataset,
 }
 
 vsag_error_t*
+vsag_dataset_set_float32_multi_vectors(vsag_dataset_t* dataset,
+                                       const uint64_t* offsets,
+                                       const float* vectors) {
+    VSAG_REQUIRE(dataset != nullptr, "dataset is NULL");
+    dataset->multi_vector_offsets = offsets;
+    dataset->float32_multi_vectors = vectors;
+    dataset->float16_multi_vectors = nullptr;
+    dataset->multi_vector_kind = (offsets == nullptr and vectors == nullptr) ? 0 : 1;
+    return nullptr;
+}
+
+vsag_error_t*
+vsag_dataset_set_float16_multi_vectors(vsag_dataset_t* dataset,
+                                       const uint64_t* offsets,
+                                       const uint16_t* vectors) {
+    VSAG_REQUIRE(dataset != nullptr, "dataset is NULL");
+    dataset->multi_vector_offsets = offsets;
+    dataset->float16_multi_vectors = vectors;
+    dataset->float32_multi_vectors = nullptr;
+    dataset->multi_vector_kind = (offsets == nullptr and vectors == nullptr) ? 0 : 2;
+    return nullptr;
+}
+
+vsag_error_t*
 vsag_filter_create_id_list(const int64_t* ids,
                            uint64_t count,
                            int32_t mode,
