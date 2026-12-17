@@ -1568,14 +1568,30 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
             guard.JoinAll();
         }
 
+        std::vector<std::pair<float, InnerIdType>> combined;
         for (uint64_t t = 0; t < tile_len; ++t) {
-            DistHeapPtr merged = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
+            combined.clear();
+            uint64_t total_entries = 0;
+            for (uint64_t w = 0; w < workers; ++w) {
+                total_entries += worker_heaps[w][t]->Size();
+            }
+            combined.reserve(total_entries);
             for (uint64_t w = 0; w < workers; ++w) {
                 const auto& local = worker_heaps[w][t];
                 const auto* data = local->GetData();
                 for (uint64_t idx = 0; idx < local->Size(); ++idx) {
-                    push_candidate(merged, data[idx].first, data[idx].second);
+                    combined.emplace_back(data[idx].first, data[idx].second);
                 }
+            }
+            std::sort(combined.begin(), combined.end(), [](const auto& lhs, const auto& rhs) {
+                if (lhs.first != rhs.first) {
+                    return lhs.first < rhs.first;
+                }
+                return lhs.second < rhs.second;
+            });
+            DistHeapPtr merged = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
+            for (const auto& entry : combined) {
+                push_candidate(merged, entry.first, entry.second);
             }
             ground_truth.insert({sample_ids[q_begin + t], merged});
         }
