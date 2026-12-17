@@ -1632,6 +1632,44 @@ def _stable_analysis(payload):
     return stable, payload["analysis_meta"]["query_sample"]
 
 
+def test_pyvsag_analyze_npy_base(workdir, tmp_path):
+    base_npy = tmp_path / "base.npy"
+    np.save(str(base_npy), _dataset()[0])
+    reference = _sample_cli(workdir, "--sample", "5", "--no-cache", "-f", "json")
+    assert reference.returncode == 0, reference.stderr
+    expected = _stable_analysis(json.loads(reference.stdout))
+    # Sampled queries from a .npy base, on a cache miss and with --no-cache.
+    for extra in (("--no-cache",), ()):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-b",
+            str(base_npy),
+            "--sample",
+            "5",
+            "-f",
+            "json",
+            *extra,
+            env={"PYVSAG_CACHE_DIR": str(tmp_path / "cache")},
+        )
+        assert result.returncode == 0, result.stderr
+        assert _stable_analysis(json.loads(result.stdout)) == expected
+    # An explicit query file with a .npy base.
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "-q",
+        str(workdir / "queries.bin"),
+        "-b",
+        str(base_npy),
+        "--no-cache",
+        "-f",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    assert _recall(json.loads(result.stdout)) > 0
+
+
 def test_pyvsag_analyze_sample_is_deterministic(workdir):
     first = _sample_cli(workdir, "--sample", "5", "--seed", "7")
     assert first.returncode == 0, first.stderr
@@ -1879,7 +1917,7 @@ class _RaisingParser:
         raise SystemExit(2)
 
 
-def test_sample_queries_convert_int8_and_reject_invalid_values():
+def test_sample_queries_reject_int8_and_convert_half():
     from pyvsag.analyze import _cli
 
     class Int8Index:
@@ -1887,23 +1925,13 @@ def test_sample_queries_convert_int8_and_reject_invalid_values():
         _dim = 2
 
     good = np.array([[1.0, -128.0], [127.0, 0.0]], dtype=np.float32)
-    converted = _cli._convert_sampled_queries(Int8Index(), good, _RaisingParser())
-    assert converted.dtype == np.int8
-    np.testing.assert_array_equal(converted, good.astype(np.int8))
-
-    for bad in (
-        np.array([[1.5, 0.0]], dtype=np.float32),
-        np.array([[128.0, 0.0]], dtype=np.float32),
-        np.array([[-129.0, 0.0]], dtype=np.float32),
-        np.array([[float("nan"), 0.0]], dtype=np.float32),
-    ):
-        parser = _RaisingParser()
-        with pytest.raises(SystemExit):
-            _cli._convert_sampled_queries(Int8Index(), bad, parser)
-        assert parser.messages == [
-            "--sample needs integral base values in int8 range for int8 indexes; "
-            "pass --query_path"
-        ]
+    parser = _RaisingParser()
+    with pytest.raises(SystemExit):
+        _cli._convert_sampled_queries(Int8Index(), good, parser)
+    assert parser.messages == [
+        "--sample is not supported for int8 indexes (the Python binding has no int8 "
+        "query path); pass --query_path"
+    ]
 
     class HalfIndex:
         _dtype = "float16"

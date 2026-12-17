@@ -44,7 +44,7 @@ from .._index import _matching_identity, _parse_name, _SaveDestination
 from . import _gt_cache
 from ._inspect import inspect_file
 from .i18n import LANGS, normalize_lang
-from .readers import read_groundtruth, read_vectors, write_groundtruth
+from .readers import detect_format, read_groundtruth, read_vectors, write_groundtruth
 from .render import FORMATS, render_report
 from .report import build_report
 
@@ -715,21 +715,25 @@ def _convert_sampled_queries(index, queries, parser):
 
     The base file is always read as float32 (the native analyzer requires a
     float32 base). float16 and bfloat16 indexes get the usual native dense
-    conversion; an int8 index only accepts integral values in [-128, 127].
+    conversion. int8 indexes are rejected: the Python binding has no int8 query path.
     """
-    dtype = getattr(index, "_dtype", None)
-    if dtype == "int8":
-        if queries.size and (
-            np.any(queries != np.rint(queries))
-            or float(queries.min()) < -128
-            or float(queries.max()) > 127
-        ):
-            parser.error(
-                "--sample needs integral base values in int8 range for int8 indexes; "
-                "pass --query_path"
-            )
-        return np.ascontiguousarray(queries, dtype=np.int8)
+    if getattr(index, "_dtype", None) == "int8":
+        parser.error(
+            "--sample is not supported for int8 indexes (the Python binding has no int8 "
+            "query path); pass --query_path"
+        )
     return _native_dense_queries(index, queries)
+
+
+def _decoded_base(path, dim):
+    """Return ``path`` decoded as float32 unless the native analyzer can read it directly.
+
+    The native analyzer only reads the VSAG dense layout; other layouts (``.npy``,
+    ``.fvecs``, ...) are decoded here and passed to ``analyze`` as an array.
+    """
+    if detect_format(path) == "vsag_dense":
+        return None
+    return read_vectors(path, kind=None, dtype="float32", dim=dim)
 
 
 def _sample_queries(index, args):
@@ -759,7 +763,8 @@ def _sample_queries(index, args):
     if truncated:
         queries = np.ascontiguousarray(queries[:limit])
     sample = {"count": count, "seed": args.seed, "base_rows": total}
-    return _convert_sampled_queries(index, queries, args._parser), truncated, sample
+    decoded = None if detect_format(args.base_path) == "vsag_dense" else base
+    return _convert_sampled_queries(index, queries, args._parser), truncated, sample, decoded
 
 
 def _index_info(index, path):
@@ -862,10 +867,13 @@ def _analyze(index, args):
     if args.query_path is None and not sampled:
         return None
     if sampled:
-        queries, truncated, sample = _sample_queries(index, args)
+        queries, truncated, sample, decoded_base = _sample_queries(index, args)
     else:
         queries, truncated = _query_argument(index, args)
         sample = None
+        decoded_base = None
+        if args.base_path is not None:
+            decoded_base = _decoded_base(args.base_path, getattr(index, "_dim", None))
     query_count = int(queries.shape[0])
     limit = args.max_queries
     groundtruth = _groundtruth_argument(args.groundtruth_path, truncated, limit)
@@ -873,7 +881,7 @@ def _analyze(index, args):
     if sample is not None:
         extra["query_source"] = "base_sample"
         extra["query_sample"] = dict(sample)
-    base = args.base_path
+    base = args.base_path if decoded_base is None else decoded_base
     save_target = args.save_groundtruth_path
     cache_key = None
     cache_hit = False
