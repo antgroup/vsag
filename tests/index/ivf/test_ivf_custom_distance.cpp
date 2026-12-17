@@ -23,6 +23,7 @@
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -566,8 +567,9 @@ TEST_CASE("IVF custom distance globally orders combined filtering by score",
     REQUIRE(result.value()->GetDim() == 0);
 }
 
-TEST_CASE("IVF custom distance refills ranked windows with tied replicas on a shared small pool",
-          "[ft][search][ivf][attribute][custom_parallel][ordered_filter][concurrent][pr]") {
+TEST_CASE(
+    "IVF custom distance bounds filter threads across ranked refills with tied replicas",
+    "[ft][search][ivf][attribute][custom_parallel][ordered_filter][concurrent][thread_bound][pr]") {
     // Force refills after the first 4096 and the next 8192 unique candidates. Both
     // copies have the same score, so the last replica in a run may straddle a refill.
     constexpr int64_t count = 12288 + 33;
@@ -590,7 +592,8 @@ TEST_CASE("IVF custom distance refills ranked windows with tied replicas on a sh
         ->Ids(labels)
         ->AttributeSets(attrs)
         ->Owner(true);
-    auto pool = vsag::Engine::CreateThreadPool(2);
+    const bool wide_pool = GENERATE(false, true);
+    auto pool = vsag::Engine::CreateThreadPool(wide_pool ? 32 : 2);
     REQUIRE(pool.has_value());
     vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(), pool.value());
     vsag::Engine engine(&resource);
@@ -614,6 +617,39 @@ TEST_CASE("IVF custom distance refills ranked windows with tied replicas on a sh
     request.distance_batch_func_ = [](const int64_t*, uint64_t n, float* scores) {
         std::fill_n(scores, n, 1.0F);
     };
+
+    if (wide_pool) {
+        // The filter binds one resource per thread until the entire query ends.
+        for (int width : {1, 3, 8}) {
+            CAPTURE(width);
+            request.params_str_ = ScanAllCustomDistanceBuckets(4, width);
+            std::mutex mutex;
+            std::set<std::thread::id> owners;
+            int calls = 0;
+            int active = 0;
+            int peak = 0;
+            auto filter = std::make_shared<OrderedCallbackFilter>();
+            filter->callback = [&](int64_t) {
+                std::unique_lock<std::mutex> lock(mutex);
+                owners.insert(std::this_thread::get_id());
+                peak = std::max(peak, ++active);
+                if (++calls % 128 == 1) {
+                    lock.unlock();
+                    std::this_thread::yield();
+                    lock.lock();
+                }
+                --active;
+                return false;
+            };
+            request.filter_ = filter;
+            auto result = created.value()->SearchWithRequest(request);
+            REQUIRE(result.has_value());
+            CHECK(calls == count);
+            CHECK(peak <= width);
+            CHECK(owners.size() <= static_cast<uint64_t>(width));
+        }
+        return;
+    }
 
     // A throw at the first rank of a refill must not poison the next search.
     auto throwing = std::make_shared<OrderedCallbackFilter>();
