@@ -23,6 +23,7 @@
 
 #include "fp32_simd.h"
 #include "kernels/rabitq_compute.h"
+#include "simd/rabitq_lane.h"
 #include "simd/rabitq_refine_simd.h"
 #include "simd_status.h"
 #include "unittest.h"
@@ -89,6 +90,82 @@ using namespace vsag;
         }                                               \
         return;                                         \
     }
+
+TEST_CASE("RaBitQ Lane packing preserves three-bit codes and centered inner products",
+          "[ut][rabitq][simd][lane]") {
+    for (uint64_t dim : {0, 1, 63, 65, 127, 129, 959}) {
+        REQUIRE_FALSE(CanUseRaBitQLane(dim));
+    }
+    std::mt19937 rng(7163);
+    std::uniform_real_distribution<float> sample(-1.0F, 1.0F);
+    for (uint64_t dim : {64, 128, 192, 256, 384, 768, 960, 1024, 1536}) {
+        CAPTURE(dim);
+        REQUIRE(CanUseRaBitQLane(dim) == SimdStatus::SupportAVX512());
+        std::vector<float> query(dim);
+        for (auto& value : query) {
+            value = sample(rng);
+        }
+        const uint64_t bytes = 3 * dim / 8;
+        std::array<std::vector<uint8_t>, 4> original, packed;
+        const uint8_t* lanes[4];
+        for (uint32_t i = 0; i < 4; ++i) {
+            original[i].resize(bytes);
+            for (auto& byte : original[i]) {
+                byte = i == 0 ? 0 : i == 1 ? 0xff : static_cast<uint8_t>(rng());
+            }
+            packed[i].resize(bytes + 2, 0x5a);
+            PackRaBitQLane(original[i].data(), packed[i].data() + 1, dim);
+            lanes[i] = packed[i].data() + 1;
+            REQUIRE(packed[i].front() == 0x5a);
+            REQUIRE(packed[i].back() == 0x5a);
+            std::vector<uint8_t> restored(bytes + 2, 0xa5);
+            UnpackRaBitQLane(lanes[i], restored.data() + 1, dim);
+            REQUIRE(restored.front() == 0xa5);
+            REQUIRE(restored.back() == 0xa5);
+            REQUIRE(std::memcmp(original[i].data(), restored.data() + 1, bytes) == 0);
+
+            // Compare both directions independently: a round trip alone can mask matching bugs.
+            auto scalar_packed = std::vector<uint8_t>(bytes + 2, 0x5a);
+            auto scalar_restored = std::vector<uint8_t>(bytes + 2, 0xa5);
+            {
+                // Catch2 runs these cases serially. Disable only the dispatch gate, and
+                // restore it before any assertions or calls to the packed IP kernels.
+                struct ScopedFallback {
+                    RaBitQLaneIPType saved = RaBitQLaneIP;
+                    ScopedFallback() {
+                        RaBitQLaneIP = nullptr;
+                    }
+                    ~ScopedFallback() {
+                        RaBitQLaneIP = saved;
+                    }
+                } fallback;
+                PackRaBitQLane(original[i].data(), scalar_packed.data() + 1, dim);
+                UnpackRaBitQLane(lanes[i], scalar_restored.data() + 1, dim);
+            }
+            REQUIRE(scalar_packed == packed[i]);
+            REQUIRE(scalar_restored == restored);
+        }
+        if (!CanUseRaBitQLane(dim)) {
+            continue;
+        }
+        float actual[4], expected[4];
+        RaBitQFloatThreeBitCenteredIPBatch4(query.data(),
+                                            original[0].data(),
+                                            original[1].data(),
+                                            original[2].data(),
+                                            original[3].data(),
+                                            dim,
+                                            expected);
+        RaBitQLaneIPBatch4(query.data(), lanes[0], lanes[1], lanes[2], lanes[3], dim, actual);
+        REQUIRE(std::memcmp(actual, expected, sizeof(actual)) == 0);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const float single = RaBitQLaneIP(query.data(), lanes[i], dim);
+            const float reference =
+                RaBitQFloatThreeBitCenteredIP(query.data(), original[i].data(), dim);
+            REQUIRE(std::memcmp(&single, &reference, sizeof(float)) == 0);
+        }
+    }
+}
 
 TEST_CASE("RaBitQ SQ4U-BQ Compute Benchmark", "[ut][simd][!benchmark]") {
     std::vector<uint8_t> codes = {0xFF,

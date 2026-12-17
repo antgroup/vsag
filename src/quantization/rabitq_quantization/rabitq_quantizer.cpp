@@ -32,6 +32,7 @@
 #include "simd/fp32_simd.h"
 #include "simd/normalize.h"
 #include "simd/pqfs_simd.h"
+#include "simd/rabitq_lane.h"
 #include "simd/rabitq_simd.h"
 #include "typing.h"
 #include "utils/float_utils.h"
@@ -2385,7 +2386,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
                                                         float* dists,
                                                         float* lower_bound,
                                                         float runtime_rabitq_error_rate,
-                                                        float* filter_inner_product) const {
+                                                        float* filter_inner_product,
+                                                        bool lane_packed) const {
     if (lower_bound != nullptr) {
         *lower_bound = std::numeric_limits<float>::max();
     }
@@ -2418,7 +2420,7 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBound(Computer<RaBitQuantizer>
                 reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
             filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
         } else if (FilterBits() == 3) {
-            filter_ip_yu_q = RaBitQFloatThreeBitCenteredIP(
+            filter_ip_yu_q = (lane_packed ? RaBitQLaneIP : RaBitQFloatThreeBitCenteredIP)(
                 reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
             filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
         } else if (FilterBits() == 4) {
@@ -2529,7 +2531,8 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBoundAndFilterIP(
     float* dists,
     float* lower_bound,
     float* filter_inner_product,
-    float runtime_rabitq_error_rate) const {
+    float runtime_rabitq_error_rate,
+    bool lane_packed) const {
     if (lower_bound != nullptr) {
         *lower_bound = std::numeric_limits<float>::max();
     }
@@ -2562,7 +2565,7 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBoundAndFilterIP(
                 reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
             filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
         } else if (FilterBits() == 3) {
-            filter_ip_yu_q = RaBitQFloatThreeBitCenteredIP(
+            filter_ip_yu_q = (lane_packed ? RaBitQLaneIP : RaBitQFloatThreeBitCenteredIP)(
                 reinterpret_cast<const float*>(query), one_bit_code, this->dim_);
             filter_ip_estimate = base_norm_code <= 0.0F ? 0.0F : filter_ip_yu_q / base_norm_code;
         } else if (FilterBits() == 4) {
@@ -2656,47 +2659,87 @@ RaBitQuantizer<metric>::ComputeDistWithOneBitLowerBoundAndFilterIP(
 
 template <MetricType metric>
 void
-RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
-    Computer<RaBitQuantizer>& computer,
-    const uint8_t* one_bit_code1,
-    const uint8_t* one_bit_code2,
-    const uint8_t* one_bit_code3,
-    const uint8_t* one_bit_code4,
-    float& dist1,
-    float& dist2,
-    float& dist3,
-    float& dist4,
-    float* lower_bound1,
-    float* lower_bound2,
-    float* lower_bound3,
-    float* lower_bound4,
-    bool& computed1,
-    bool& computed2,
-    bool& computed3,
-    bool& computed4,
-    float runtime_rabitq_error_rate) const {
+RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(Computer<RaBitQuantizer>& computer,
+                                                               const uint8_t* one_bit_code1,
+                                                               const uint8_t* one_bit_code2,
+                                                               const uint8_t* one_bit_code3,
+                                                               const uint8_t* one_bit_code4,
+                                                               float& dist1,
+                                                               float& dist2,
+                                                               float& dist3,
+                                                               float& dist4,
+                                                               float* lower_bound1,
+                                                               float* lower_bound2,
+                                                               float* lower_bound3,
+                                                               float* lower_bound4,
+                                                               bool& computed1,
+                                                               bool& computed2,
+                                                               bool& computed3,
+                                                               bool& computed4,
+                                                               float runtime_rabitq_error_rate,
+                                                               bool lane_packed) const {
     if constexpr (metric != MetricType::METRIC_TYPE_L2SQR and
                   metric != MetricType::METRIC_TYPE_IP) {
-        computed1 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code1, &dist1, lower_bound1, runtime_rabitq_error_rate);
-        computed2 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code2, &dist2, lower_bound2, runtime_rabitq_error_rate);
-        computed3 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code3, &dist3, lower_bound3, runtime_rabitq_error_rate);
-        computed4 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code4, &dist4, lower_bound4, runtime_rabitq_error_rate);
+        computed1 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code1,
+                                                          &dist1,
+                                                          lower_bound1,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed2 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code2,
+                                                          &dist2,
+                                                          lower_bound2,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed3 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code3,
+                                                          &dist3,
+                                                          lower_bound3,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed4 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code4,
+                                                          &dist4,
+                                                          lower_bound4,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
         return;
     }
 
     if (FilterBits() < 1 or FilterBits() > 4) {
-        computed1 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code1, &dist1, lower_bound1, runtime_rabitq_error_rate);
-        computed2 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code2, &dist2, lower_bound2, runtime_rabitq_error_rate);
-        computed3 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code3, &dist3, lower_bound3, runtime_rabitq_error_rate);
-        computed4 = this->ComputeDistWithOneBitLowerBound(
-            computer, one_bit_code4, &dist4, lower_bound4, runtime_rabitq_error_rate);
+        computed1 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code1,
+                                                          &dist1,
+                                                          lower_bound1,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed2 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code2,
+                                                          &dist2,
+                                                          lower_bound2,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed3 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code3,
+                                                          &dist3,
+                                                          lower_bound3,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
+        computed4 = this->ComputeDistWithOneBitLowerBound(computer,
+                                                          one_bit_code4,
+                                                          &dist4,
+                                                          lower_bound4,
+                                                          runtime_rabitq_error_rate,
+                                                          nullptr,
+                                                          lane_packed);
         return;
     }
     const auto* query = computer.buf_;
@@ -2739,13 +2782,13 @@ RaBitQuantizer<metric>::ComputeDistsWithOneBitLowerBoundBatch4(
                                           filter_ip_values);
         filter_ip_values_are_centered = true;
     } else if (FilterBits() == 3) {
-        RaBitQFloatThreeBitCenteredIPBatch4(query_data,
-                                            one_bit_code1,
-                                            one_bit_code2,
-                                            one_bit_code3,
-                                            one_bit_code4,
-                                            this->dim_,
-                                            filter_ip_values);
+        (lane_packed ? RaBitQLaneIPBatch4 : RaBitQFloatThreeBitCenteredIPBatch4)(query_data,
+                                                                                 one_bit_code1,
+                                                                                 one_bit_code2,
+                                                                                 one_bit_code3,
+                                                                                 one_bit_code4,
+                                                                                 this->dim_,
+                                                                                 filter_ip_values);
         filter_ip_values_are_centered = true;
     } else if (FilterBits() == 4) {
         RaBitQFloatFourBitCenteredIPBatch4(query_data,
@@ -2927,7 +2970,8 @@ bool
 RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& computer,
                                                  const uint8_t* one_bit_code,
                                                  const uint8_t* supplement_code,
-                                                 float* dists) const {
+                                                 float* dists,
+                                                 bool lane_packed) const {
     if (not SupportSplitCodeStorage()) {
         return false;
     }
@@ -2958,8 +3002,8 @@ RaBitQuantizer<metric>::ComputeDistWithSplitCode(Computer<RaBitQuantizer>& compu
                 filter_centered_ip =
                     RaBitQFloatTwoBitCenteredIP(query_data, one_bit_code, this->dim_);
             } else if (FilterBits() == 3) {
-                filter_centered_ip =
-                    RaBitQFloatThreeBitCenteredIP(query_data, one_bit_code, this->dim_);
+                filter_centered_ip = (lane_packed ? RaBitQLaneIP : RaBitQFloatThreeBitCenteredIP)(
+                    query_data, one_bit_code, this->dim_);
             } else {
                 filter_centered_ip =
                     RaBitQFloatFourBitCenteredIP(query_data, one_bit_code, this->dim_);
@@ -4750,10 +4794,10 @@ RaBitQuantizer<metric>::ComputeFusedPairL2Difference(const uint8_t* one_bit_code
 
 template <MetricType metric>
 bool
-RaBitQuantizer<metric>::compute_fused_exact_centered_filter_ip(
-    const float* transformed_query,
-    const uint8_t* one_bit_code,
-    float* centered_filter_inner_product) const {
+RaBitQuantizer<metric>::compute_fused_exact_centered_filter_ip(const float* transformed_query,
+                                                               const uint8_t* one_bit_code,
+                                                               float* centered_filter_inner_product,
+                                                               bool packed_filter) const {
     if (transformed_query == nullptr or one_bit_code == nullptr or
         centered_filter_inner_product == nullptr or FilterBits() < 1 or FilterBits() > 4) {
         return false;
@@ -4771,7 +4815,9 @@ RaBitQuantizer<metric>::compute_fused_exact_centered_filter_ip(
             RaBitQFloatTwoBitCenteredIP(transformed_query, one_bit_code, this->dim_);
     } else if (FilterBits() == 3) {
         *centered_filter_inner_product =
-            RaBitQFloatThreeBitCenteredIP(transformed_query, one_bit_code, this->dim_);
+            packed_filter
+                ? RaBitQLaneIP(transformed_query, one_bit_code, this->dim_)
+                : RaBitQFloatThreeBitCenteredIP(transformed_query, one_bit_code, this->dim_);
     } else {
         *centered_filter_inner_product =
             RaBitQFloatFourBitCenteredIP(transformed_query, one_bit_code, this->dim_);
@@ -4793,7 +4839,8 @@ RaBitQuantizer<metric>::ComputeFusedAffineFilter(const float* transformed_query,
                                                  float* distance,
                                                  float* lower_bound,
                                                  float* centered_filter_inner_product,
-                                                 RaBitQFusedIPPrecision* precision) const {
+                                                 RaBitQFusedIPPrecision* precision,
+                                                 bool packed_filter) const {
     if (distance != nullptr) {
         *distance = std::numeric_limits<float>::max();
     }
@@ -4833,7 +4880,7 @@ RaBitQuantizer<metric>::ComputeFusedAffineFilter(const float* transformed_query,
         filter_ip = uncentered_filter_ip - 0.5F * query_sum;
         filter_precision = RaBitQFusedIPPrecision::APPROXIMATE;
     } else if (not compute_fused_exact_centered_filter_ip(
-                   transformed_query, one_bit_code, &filter_ip)) {
+                   transformed_query, one_bit_code, &filter_ip, packed_filter)) {
         return false;
     }
 
@@ -4927,10 +4974,11 @@ RaBitQuantizer<metric>::ComputeFusedAffineFullDirect(const float* transformed_qu
                                                      float g_add,
                                                      const uint8_t* one_bit_code,
                                                      const uint8_t* supplement_code,
-                                                     float* distance) const {
+                                                     float* distance,
+                                                     bool packed_filter) const {
     float exact_filter_ip = 0.0F;
     if (not compute_fused_exact_centered_filter_ip(
-            transformed_query, one_bit_code, &exact_filter_ip)) {
+            transformed_query, one_bit_code, &exact_filter_ip, packed_filter)) {
         return false;
     }
     return ComputeFusedAffineFullWithFilterIP(transformed_query,
