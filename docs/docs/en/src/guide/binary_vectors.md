@@ -1,191 +1,207 @@
+<!-- vsag-doc
+tier: 2
+category: guide
+status: specialized
+languages: cpp, python, c
+-->
+
 # Binary Vectors and Hamming Distance
 
-VSAG can index bit-packed binary vectors, such as binary descriptors, binary embeddings or the sign
-bits of float embeddings, and compare them with the Hamming distance:
+VSAG indexes bit-packed binary vectors, such as binary descriptors, binary embeddings, or the sign bits of float embeddings, and ranks them by Hamming distance, the number of bits that differ. Use `brute_force` for exact results and `hgraph` for approximate search over large collections.
 
-```text
-hamming(a, b) = popcount(a XOR b)
-```
-
-The distance is the number of bit positions where two vectors differ. Binary vectors are supported
-by the [`brute_force`](../indexes/brute_force.md) (exact) and [`hgraph`](../indexes/hgraph.md)
-(graph) indexes, from C++ and from `pyvsag`.
-
-## Representation
-
-- `dim` is the **number of bits** of a vector, not the number of bytes. It does not have to be a
-  multiple of eight.
-- A vector is stored in `ceil(dim / 8)` contiguous bytes, and the vectors of a dataset are packed
-  back to back: a dataset of `n` vectors is a buffer of `n * ceil(dim / 8)` bytes.
-- Bits are packed **MSB-first**: logical bit `i` is `(bytes[i / 8] >> (7 - i % 8)) & 1`. Bit 0 is
-  the mask `0x80` of byte 0 and bit 7 is the mask `0x01` of byte 0. This is the layout produced by
-  `numpy.packbits(bits, axis=-1)` with its default `bitorder="big"`, and the order in which a bit
-  string such as `"10110..."` is read from left to right.
-- When `dim % 8 != 0`, the low `8 - dim % 8` bits of the last byte of every vector are padding.
-  Their values never change a distance: the kernels mask them, and stored codes keep them zero.
-
-For example, with `dim = 13` every vector takes two bytes. Bits 0 to 7 are byte 0 (bit 0 is
-`0x80`, bit 7 is `0x01`), bits 8 to 12 are the masks `0x80`, `0x40`, `0x20`, `0x10` and `0x08` of
-byte 1, and the masks `0x04`, `0x02` and `0x01` of byte 1 are padding.
-
-## Configuration
-
-Binary vectors are selected with `"dtype": "binary"`, which requires `"metric_type": "hamming"`:
-
-```json
-{
-    "dtype": "binary",
-    "metric_type": "hamming",
-    "dim": 256,
-    "index_param": {
-        "max_degree": 32,
-        "ef_construction": 200
-    }
-}
-```
-
-- `index_param` does not need a quantization type: binary indexes always store the packed bits
-  exactly with the `binary` quantizer. `"base_quantization_type": "binary"` (and, for HGraph,
-  `"precise_quantization_type": "binary"`) may be written explicitly; any other quantization type
-  is rejected because the other quantizers read numeric elements.
-- `dim` must be between 1 and 16,777,216 (2^24) bits, so that every distance is an exact integer
-  in the `float` result type.
-
-These combinations are rejected with an `INVALID_ARGUMENT` error:
-
-| Configuration | Error |
+| Item | Details |
 | --- | --- |
-| `"metric_type": "hamming"` with `float32`, `float16`, `bfloat16`, `int8` or `sparse` | `parameters[metric_type]=hamming requires parameters[dtype]=binary` |
-| `"dtype": "binary"` with `l2`, `ip` or `cosine` | `parameters[dtype]=binary requires parameters[metric_type]=hamming` |
-| `"dtype": "binary"` with an index other than `brute_force` and `hgraph` | `dtype binary is supported only by brute_force and hgraph` |
-| A quantization type other than `binary` | `parameters[...] must be binary when dtype is binary` |
-| `"dtype": "binary"` with `"repr"` other than `dense`, or `dim` above 2^24 | parameter error naming the field |
+| Index parameters | `"dtype": "binary"` with `"metric_type": "hamming"`; `dim` counts bits |
+| Indexes | [`brute_force`](../indexes/brute_force.md), [`hgraph`](../indexes/hgraph.md) |
+| Languages | C++ (`Dataset::BinaryVectors`), Python (`numpy.uint8` arrays), C (`vsag_dataset_set_binary_vectors`) |
+| Related | [Metric Semantics](core_concepts.md#metric-semantics), [pyvsag](pyvsag.md), [C API](c_api.md) |
 
-## Supported Indexes and Operations
+## When to use which index
 
-| Operation | `brute_force` | `hgraph` |
+| Index | Results | Best when |
 | --- | --- | --- |
-| Build, Add | yes | yes |
-| k-NN search | exact | approximate (graph search), exact distances |
-| Range search (`distance <= radius`) | exact | approximate candidates, exact distances |
-| Remove (`MARK_REMOVE`, `FORCE_REMOVE`) | yes | yes (`FORCE_REMOVE` needs `"support_force_remove": true` and `"use_reverse_edges": true`) |
-| `CalcDistanceById` / `CalcDistancesById` with a Dataset query | yes | yes |
-| `GetRawVectorByIds` | returns the packed bits | returns the packed bits |
-| `GetDataByIds` (float32 vectors) | one `0.0` / `1.0` value per bit, padding left out | the same with `"store_raw_vector": true`; without raw vectors no vectors are returned, as for every dtype |
-| `UpdateVector` | yes | yes (without `force_update`, rejects a vector that moves closer to a neighbor than to its old position) |
-| `GetStats` / `AnalyzeIndexBySearch` | not provided by BruteForce | yes (analysis queries carry binary vectors) |
-| Serialize / Deserialize | yes | yes |
-| Search with an ID `Filter` | yes | yes |
+| `brute_force` | Exact k-NN and range results | The collection is small enough to scan, or you need ground truth. |
+| `hgraph` | Approximate neighbors with exact distances | The collection is large, and low latency matters more than complete recall. |
 
-HGraph options that need floating-point input are not available for binary vectors and fail at
-index creation or use with an explicit error: transform quantization (`tq_chain`, `mrle_dim`),
-RaBitQ codes and `rabitq_fused_datacell`, the PiPNN builder, MCI cliques, graph enhancement and
-lazy construction (`lazy`).
-`Tune` returns `false` because binary codes cannot be swapped for another quantizer. The overloads that take a
-`const float*` query (`CalcDistanceById(const float*, ...)`) are float32-only; pass the binary
-query in a `Dataset` instead.
+## Minimal working example
 
-## Distance Semantics
+Both programs index 1,000 random vectors of 100 bits and search for the five nearest neighbors of the first one. The first result is ID `0` at distance `0`.
 
-- The distance is the number of differing bits among the first `dim` bits. It is returned as a
-  `float` whose value is always an exact integer between `0` and `dim`.
-- k-NN search returns the vectors with the smallest distances first. Many vectors can share a
-  distance; the order among equal distances is not specified.
-- Range search returns every vector whose distance is less than or equal to the radius, so
-  `radius = 0` returns exact duplicates of the query.
-
-## Input Validation
-
-C++ datasets carry binary vectors through `Dataset::BinaryVectors(const uint8_t*)` and
-`Dataset::GetBinaryVectors()`. `Dim()` is the number of bits; the buffer must hold
-`NumElements() * ceil(Dim() / 8)` bytes. A dataset without binary vectors is rejected by a binary
-index, and a query whose `Dim()` differs from the index dimension is rejected. The buffer follows
-the ownership rules of the other vector fields: with `Owner(true)` it is released by the dataset
-allocator, or with `delete[]` when no allocator is set, and `DeepCopy` / `Append` copy
-`ceil(dim / 8)` bytes per row.
-
-`pyvsag` accepts binary vectors as C-contiguous `numpy.uint8` arrays, which it passes to
-`libvsag_c` through `vsag_dataset_set_binary_vectors` without a copy:
-
-| Input | Accepted shapes | Rejected with `ValueError` |
-| --- | --- | --- |
-| `build` / `add` vectors | `(num_elements, ceil(dim / 8))` or `(num_elements * ceil(dim / 8),)` | another dtype, another shape or length, a non-contiguous array |
-| `knn_search` / `range_search` / `calc_distances_by_id` query | `(ceil(dim / 8),)` | another dtype, another shape or a wrong number of bytes |
-
-Arrays are never converted implicitly. A non-contiguous view, for example `packed[:, ::2]`, is
-rejected; pass `numpy.ascontiguousarray(packed)` to copy it.
-
-## Example (C++)
-
-```cpp
-const int64_t dim = 100;                   // bits
-const int64_t bytes = (dim + 7) / 8;       // 13 bytes per vector
-std::vector<uint8_t> vectors(num_vectors * bytes);  // packed MSB-first
-std::vector<int64_t> ids(num_vectors);
-
-auto base = vsag::Dataset::Make();
-base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())->BinaryVectors(vectors.data())->Owner(false);
-
-auto index = vsag::Factory::CreateIndex(
-    "hgraph", R"({"dtype": "binary", "metric_type": "hamming", "dim": 100,
-                 "index_param": {"max_degree": 32, "ef_construction": 200}})").value();
-index->Build(base);
-
-auto query = vsag::Dataset::Make();
-query->NumElements(1)->Dim(dim)->BinaryVectors(query_bytes)->Owner(false);
-auto result = index->KnnSearch(query, 10, R"({"hgraph": {"ef_search": 100}})").value();
-// result->GetDistances()[i] is the number of differing bits of result->GetIds()[i]
-```
-
-The complete program, which also checks every returned distance against a scalar popcount, is
-[`examples/cpp/116_index_binary_hamming.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/116_index_binary_hamming.cpp).
-
-## Example (Python)
+### Python (`pyvsag`)
 
 ```python
-import json
 import numpy as np
 import pyvsag
 
-dim = 100
-bits = np.random.default_rng(0).integers(0, 2, size=(5000, dim)).astype(bool)
-base = np.packbits(bits, axis=-1)            # shape (5000, 13), dtype uint8
-ids = np.arange(len(base), dtype=np.int64)
+dim = 100  # bits
+num_elements = 1000
 
-index = pyvsag.Index("hgraph", json.dumps(
-    {"dtype": "binary", "metric_type": "hamming", "dim": dim,
-     "index_param": {"max_degree": 32, "ef_construction": 200}}))
-index.build(base, ids, len(base), dim)
+rng = np.random.default_rng(47)
+bits = rng.integers(0, 2, size=(num_elements, dim), dtype=np.uint8)
+vectors = np.packbits(bits, axis=-1)  # shape (1000, 13): ceil(100 / 8) bytes per vector
+ids = np.arange(num_elements, dtype=np.int64)
 
-query = np.packbits(bits[0])                 # 13 bytes
-result_ids, distances = index.knn_search(query, 10, json.dumps({"hgraph": {"ef_search": 100}}))
+build_params = {
+    "dtype": "binary",
+    "metric_type": "hamming",
+    "dim": dim,
+    "index_param": {"max_degree": 32, "ef_construction": 200},
+}
+index = pyvsag.Index("hgraph", build_params)
+index.build(vectors=vectors, ids=ids, num_elements=num_elements, dim=dim)
+
+neighbor_ids, distances = index.knn_search(
+    vector=vectors[0], k=5, parameters={"hgraph": {"ef_search": 100}}
+)
+for neighbor_id, distance in zip(neighbor_ids, distances):
+    print(f"id={neighbor_id} distance={distance:.0f}")
 ```
 
-A bit string such as `"10110011..."` becomes a query with
-`np.packbits(np.array([c == "1" for c in s]))`. See
-[`examples/python/116_index_binary_hamming.py`](https://github.com/antgroup/vsag/blob/main/examples/python/116_index_binary_hamming.py).
+### C++
 
-## Distance Kernels
+```cpp
+#include <vsag/vsag.h>
 
-The Hamming kernels live in `src/simd/hamming_simd.{h,cpp}`. A generic scalar implementation
-(64-bit words and `__builtin_popcountll`) is the reference and the fallback. Optimized versions
-are selected at run time from the instructions the CPU reports:
+#include <cstdint>
+#include <iostream>
+#include <random>
+#include <vector>
 
-| Implementation | Instructions | Selected when |
+int
+main() {
+    vsag::init();
+
+    constexpr int64_t num_vectors = 1000;
+    constexpr int64_t dim = 100;                  // bits
+    constexpr int64_t row_bytes = (dim + 7) / 8;  // 13 bytes per vector
+
+    std::mt19937 rng(47);
+    std::vector<uint8_t> vectors(num_vectors * row_bytes);  // packed bits, row after row
+    for (auto& value : vectors) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(num_vectors);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+    }
+
+    auto created = vsag::Factory::CreateIndex("hgraph", R"({
+        "dtype": "binary",
+        "metric_type": "hamming",
+        "dim": 100,
+        "index_param": {"max_degree": 32, "ef_construction": 200}
+    })");
+    if (!created.has_value()) {
+        std::cerr << "CreateIndex failed: " << created.error().message << "\n";
+        return 1;
+    }
+    auto index = created.value();
+
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->BinaryVectors(vectors.data())
+        ->Owner(false);
+    if (auto built = index->Build(base); !built.has_value()) {
+        std::cerr << "Build failed: " << built.error().message << "\n";
+        return 1;
+    }
+
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->BinaryVectors(vectors.data())->Owner(false);
+    auto searched = index->KnnSearch(query, 5, R"({"hgraph": {"ef_search": 100}})");
+    if (!searched.has_value()) {
+        std::cerr << "KnnSearch failed: " << searched.error().message << "\n";
+        return 1;
+    }
+    auto result = searched.value();
+    for (int64_t i = 0; i < result->GetDim(); ++i) {
+        std::cout << "id=" << result->GetIds()[i]
+                  << " distance=" << result->GetDistances()[i] << "\n";
+    }
+    return 0;
+}
+```
+
+`examples/cpp/116_index_binary_hamming.cpp` and `examples/python/116_index_binary_hamming.py` also check every returned distance against a scalar bit count.
+
+## Key concepts
+
+### Bit layout
+
+- `dim` is the number of bits, from 1 to 16,777,216 (2^24). It does not have to be a multiple of eight.
+- Each vector takes `ceil(dim / 8)` bytes, and the rows of a dataset follow each other without gaps.
+- Bits are packed MSB-first: bit `i` is `(bytes[i / 8] >> (7 - i % 8)) & 1`. `numpy.packbits` produces this layout by default, and `numpy.packbits(numpy.array([c == "1" for c in "10110011"]))` packs a bit string.
+- When `dim` is not a multiple of eight, the low bits of the last byte of each row are padding and never change a distance. With `dim = 13`, a row takes two bytes, and the low three bits of the second byte are padding.
+
+### Distances
+
+- A distance is the number of differing bits, returned as a `float` that holds an exact integer from `0` to `dim`.
+- k-NN search returns the smallest distances first. The order of equal distances is not specified.
+- Range search returns vectors whose distance is at most the radius, so `radius = 0` finds exact duplicates of the query.
+
+### Parameters and errors
+
+Binary indexes store the bits unchanged with the `binary` quantizer, so `index_param` needs no quantization type. `CreateIndex` rejects these combinations with `INVALID_ARGUMENT`:
+
+| Configuration | Error message |
+| --- | --- |
+| `hamming` with another `dtype` | `parameters[metric_type]=hamming requires parameters[dtype]=binary` |
+| `binary` with `l2`, `ip`, or `cosine` | `parameters[dtype]=binary requires parameters[metric_type]=hamming` |
+| `binary` with an index other than `brute_force` or `hgraph` | `dtype binary is supported only by brute_force and hgraph` |
+| A quantization type other than `binary` | `parameters[...] must be binary when dtype is binary` |
+| `repr` other than `dense`, or `dim` above 2^24 | Names the parameter |
+
+### Supported operations
+
+| Operation | `brute_force` | `hgraph` |
 | --- | --- | --- |
-| `avx512vpopcntdq` | `_mm512_popcnt_epi64` on 512-bit blocks, masked tail loads | AVX-512 VPOPCNTDQ |
-| `avx512` | 4-bit lookup (`vpshufb`) and `vpsadbw` on 512-bit blocks | AVX-512 F/BW/DQ/VL |
-| `avx2` | 4-bit lookup (`vpshufb`) and `vpsadbw` on 256-bit blocks | AVX2 |
-| `sse` | scalar `POPCNT` on 64-bit words | SSE4.1 and POPCNT reported |
-| `sve` | `svcnt_u64` with `svwhilelt_b8` predicated loads | SVE |
-| `neon` | `vcntq_u8` with pairwise widening accumulation | NEON |
-| `generic` | portable scalar code | always |
+| `Build`, `Add` | Yes | Yes |
+| k-NN and range search, with or without an ID filter | Exact | Approximate, with exact distances |
+| Several k-NN queries in one request | No | Yes |
+| `UpdateVector` | Yes | Yes; without `force_update`, it rejects a vector that moves closer to a neighbor than to its old position |
+| `Remove` with `MARK_REMOVE` | Yes | Yes |
+| `Remove` with `FORCE_REMOVE` | Yes | With `"support_force_remove": true`; add `"use_reverse_edges": true` to repair incoming edges |
+| `Merge` | No | Yes |
+| `CalcDistanceById`, `CalcDistancesById` | With a `Dataset` query | With a `Dataset` query |
+| `GetRawVectorByIds` | Packed bits | Packed bits |
+| `GetDataByIds` (float32 vectors) | One `0.0` or `1.0` per bit, without padding | The same with `"store_raw_vector": true`; otherwise no vectors, as for every `dtype` |
+| `GetStats`, `AnalyzeIndexBySearch` | No | Yes, with binary queries |
+| `Feedback` | No | With `"use_conjugate_graph": true` |
+| Serialization | Yes | Yes |
 
-Every implementation returns exactly the same value as the generic one. Besides one code per
-call, each implementation has two batch forms: `HammingDistanceBatch4` compares a query with four
-codes at arbitrary addresses, as graph search needs, and `HammingDistanceScan` computes the
-distances to codes stored back to back, as `brute_force` scans need. With AVX-512 VPOPCNTDQ the
-scan handles eight codes per step with a single horizontal reduction, and packs two to eight codes
-into each register when a code takes 8, 16 or 32 bytes. The
-[Hamming kernel benchmark](../resources/hamming_benchmark.md) measures them and reports the
-recall and throughput of the binary indexes.
+HGraph features that need numeric vectors are not available for binary vectors:
+
+- **Rejected by `CreateIndex`:** other quantizers and their options (`tq_chain`, `mrle_dim`, `rabitq_fused_datacell`), `graph_type: "pipnn"`, MCI (`use_mci: true` or an `mci_*` parameter), and `lazy` construction.
+- **Rejected when called:** `Pretrain`, searches with `early_stop`, and the `CalcDistanceById` and `CalcDistancesById` overloads that take a `const float*` query.
+- **No effect:** `Tune` returns `false`, because binary codes cannot be converted to another quantizer.
+
+### Input buffers
+
+In C++, `Dataset::Dim()` is the number of bits, and the buffer passed to `BinaryVectors` must hold `NumElements() * ceil(Dim() / 8)` bytes. `Owner(false)` borrows the buffer and `Owner(true)` hands it to the dataset, as for the other vector fields. An index rejects a dataset without binary vectors and a query of another dimension.
+
+In Python, `pyvsag` passes C-contiguous `numpy.uint8` arrays to the library without a copy and never converts other input. Another `dtype`, another shape, or a non-contiguous array raises `ValueError`.
+
+| Input | Accepted shapes |
+| --- | --- |
+| Vectors for `build` and `add` | `(num_elements, ceil(dim / 8))` or `(num_elements * ceil(dim / 8),)` |
+| Query for `knn_search`, `range_search`, and `calc_distances_by_id` | `(ceil(dim / 8),)` |
+
+### CPU support
+
+VSAG selects the fastest Hamming kernel the CPU supports at run time: AVX-512 VPOPCNTDQ, AVX-512BW, AVX2, POPCNT, SVE, NEON, or portable scalar code. Every kernel returns the same distances. [Hamming Kernel Benchmark](../resources/hamming_benchmark.md) reports kernel speed and the recall and throughput of both indexes.
+
+## Common pitfalls
+
+- **Count `dim` in bits**: a 32-byte vector has `dim = 256`, not `32`.
+- **Keep the MSB-first order**: `numpy.packbits(bits, bitorder="little")` puts the padding in the wrong bits when `dim` is not a multiple of eight.
+- **Copy non-contiguous arrays**: a view such as `packed[:, ::2]` is rejected; pass `numpy.ascontiguousarray(packed[:, ::2])`.
+- **Query with packed bits**: a float32 query is rejected, even when its length equals `dim`.
+
+## Next steps
+
+- [HGraph](../indexes/hgraph.md) — tune graph degree, build beam, and search beam.
+- [BruteForce](../indexes/brute_force.md) — exact scans and ground truth.
+- [pyvsag](pyvsag.md) — diagnose a binary HGraph index and reopen its file.
+- [Hamming Kernel Benchmark](../resources/hamming_benchmark.md) — measure kernels and indexes on your own hardware.

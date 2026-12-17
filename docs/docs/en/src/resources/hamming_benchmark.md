@@ -1,16 +1,19 @@
+<!-- vsag-doc
+tier: 2
+category: project
+status: specialized
+-->
+
 # Hamming Kernel Benchmark (`hamming_benchmark`)
 
 `tools/hamming_benchmark` holds two benchmarks for [binary vectors](../guide/binary_vectors.md):
 
 - `hamming_benchmark` (C++) verifies and times every Hamming distance kernel the CPU can run.
-- `bench_index.py` (Python) measures the recall and single-thread throughput of binary `hgraph`
-  and `brute_force` indexes on the ann-benchmarks Hamming datasets, with the FAISS binary indexes
-  as a reference when the `faiss` package is installed.
+- `bench_index.py` (Python) measures recall and single-thread throughput of binary `hgraph` and `brute_force` indexes on the ann-benchmarks Hamming datasets. With the `faiss` package installed, it also measures the FAISS binary indexes.
 
 ## Build
 
-Using the project Makefile, enable tools with `VSAG_ENABLE_TOOLS=ON`; `bench_index.py` also needs
-the Python bindings (`VSAG_ENABLE_PYBINDS=ON`, or an installed `pyvsag`):
+Set `VSAG_ENABLE_TOOLS=ON` to build the tools with the project Makefile. `bench_index.py` also needs `pyvsag`, either installed or built with `VSAG_ENABLE_PYBINDS=ON`.
 
 ```bash
 VSAG_ENABLE_TOOLS=ON make release
@@ -33,20 +36,17 @@ When invoking CMake directly, pass `-DENABLE_TOOLS=ON`.
 | `--min-time` | `0.3` | Minimum seconds per measurement |
 | `--json` | none | Also write the results to this JSON file |
 
-For every dimension the tool first checks that each kernel reproduces the generic distance of
-every code, one code at a time and in a scan; a mismatch is printed and the exit status is 1. It
-then reports, per kernel, the nanoseconds per distance of three entry points:
+For every dimension, the tool first checks that each kernel returns the distances of the portable scalar kernel, one code at a time and in a scan. A mismatch is printed, and the exit status is 1. The tool then reports nanoseconds per distance in three modes:
 
-| Column | Entry point | Used by |
+| Column | Mode | Used by |
 | --- | --- | --- |
-| `single` | `HammingDistance`, one code per call | single distances |
-| `batch4` | `HammingDistanceBatch4`, four codes at arbitrary addresses per call | graph search |
-| `scan` | `HammingDistanceScan`, one call over all codes stored back to back | `brute_force` scans |
+| `single` | One code per call | Single distances |
+| `batch4` | Four codes at arbitrary addresses per call | Graph search |
+| `scan` | One call over all codes stored back to back | `brute_force` scans |
 
-`scan GB/s` is the code bytes read per second by the scan, and the speedup compares the fastest
-entry point of a kernel with the generic single-code kernel. A pass reads at most 1 MiB of codes,
-so the figures measure computation rather than memory bandwidth. Run the tool on an idle core,
-for example `taskset -c 3 ./hamming_benchmark`, and keep the other hyper-thread of that core idle.
+`scan GB/s` is the code bytes the scan reads per second. The speedup compares the fastest mode of a kernel with the scalar kernel in `single` mode. A pass reads at most 1 MiB of codes, so the figures measure computation, not memory bandwidth.
+
+Run the tool on an idle core, for example `taskset -c 3 ./hamming_benchmark`, and keep the other hyper-thread of that core idle.
 
 ## Index Benchmark
 
@@ -72,28 +72,22 @@ taskset -c 0-15 python3 tools/hamming_benchmark/bench_index.py \
 | `--repeat` | `3` | Passes over the queries per setting; the best pass is reported |
 | `--json` | none | Also write the rows to this JSON file |
 
-The script packs the 0/1 elements of the dataset MSB-first with `numpy.packbits`. Recall@k is
-tie-aware: a returned neighbor counts when its distance is not larger than the true k-th
-distance, taken from the `distances` dataset (ann-benchmarks stores it divided by the number of
-bits; the script scales it back) or computed by brute force when the file has none. Missing
-neighbors (id -1, left by a failed or short search) count as misses, and a VSAG search that
-fails, for example with an `--ef` value the index rejects, stops the script with the error of
-the library. FAISS `IndexBinaryHNSW(M)` keeps `2 * M` neighbors on its base layer, the
-counterpart of `max_degree`.
+The script packs the 0/1 elements of the dataset MSB-first with `numpy.packbits` and follows these rules:
 
-Pin the process to idle physical cores of one NUMA node so that the build threads and the
-memory they allocate stay on that node.
+- Recall@k accepts ties: a returned neighbor counts when its distance is at most the true k-th distance.
+- The true distances come from the `distances` dataset, or from an exact scan when the file has none. ann-benchmarks stores them divided by the number of bits, and the script scales them back.
+- Missing neighbors (ID `-1`) count as misses. A VSAG search that fails, for example with an `--ef` value the index rejects, stops the script with the library's error.
+- FAISS `IndexBinaryHNSW(M)` keeps `2 * M` neighbors on its base layer, the counterpart of `max_degree`.
+
+Pin the process to idle physical cores of one NUMA node, so that the build threads and their memory stay on that node.
 
 ## Reference Results
 
-The figures below were measured on 2026-11-01 on an AMD EPYC 9A75 server (Zen 5 with AVX-512
-VPOPCNTDQ, two NUMA nodes, 1.5 TB of memory) running Linux 5.4, with a `make release` build by
-GCC 13.4, Python 3.12, NumPy 2.5 and `faiss-cpu` 1.15.1. Searches ran on one idle core; build
-threads ran on 16 idle cores of the same NUMA node.
+Measured on 2026-11-01 on an AMD EPYC 9A75 server (Zen 5 with AVX-512 VPOPCNTDQ, two NUMA nodes, 1.5 TB of memory) running Linux 5.4, with a `make release` build by GCC 13.4, Python 3.12, NumPy 2.5, and `faiss-cpu` 1.15.1. Searches ran on one idle core, and builds on 16 idle cores of the same NUMA node.
 
 ### Kernels
 
-Nanoseconds per distance; the scalar columns give the fastest of the three entry points.
+Nanoseconds per distance. Columns without a mode give the fastest of the three modes.
 
 | bits | generic | popcnt | avx2 | avx512bw | vpopcntdq single | vpopcntdq batch4 | vpopcntdq scan | scan GB/s | speedup |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -108,10 +102,7 @@ Nanoseconds per distance; the scalar columns give the fastest of the three entry
 | 2048 | 33.95 | 7.09 | 4.20 | 2.45 | 2.55 | 2.06 | 1.64 | 156 | 20.7x |
 | 4096 | 72.99 | 14.21 | 8.16 | 5.21 | 5.28 | 4.60 | 3.53 | 145 | 20.7x |
 
-With AVX-512 VPOPCNTDQ the scan handles eight codes per step with a single horizontal reduction,
-and packs two to eight codes into each 64-byte register when a code takes 8, 16 or 32 bytes,
-which is why 64-, 128- and 256-bit codes scan fastest. The NEON and SVE kernels were verified bit
-for bit under QEMU (NEON only, and SVE with 128- to 2048-bit vectors); no ARM timings are given.
+The VPOPCNTDQ scan handles eight codes per step. Codes of 8, 16, or 32 bytes also share a 64-byte register, so 64-, 128-, and 256-bit codes scan fastest. The NEON and SVE kernels were verified bit for bit under QEMU (NEON only, and SVE with 128- to 2048-bit vectors); there are no ARM timings.
 
 ### Exact Search
 
@@ -129,7 +120,7 @@ queries per second.
 | 400,000 | 1024 | 2.49 | 1,003 | 2.78 | 898 |
 | 988,000 | 1024 | 2.63 | 385 | 2.78 | 364 |
 
-Small sets are dominated by the fixed cost of a query, and the largest ones by memory bandwidth.
+The fixed cost of a query dominates small sets, and memory bandwidth dominates the largest ones.
 
 ### sift-256-hamming
 
@@ -173,7 +164,4 @@ Small sets are dominated by the fixed cost of a query, and the largest ones by m
 | faiss IndexBinaryHNSW | 320 | 0.9893 | 2,965 | 5.4 |
 | faiss IndexBinaryFlat | - | 1.0000 | 979 | 0.0 |
 
-At the same `ef_search`, `hgraph` returns more of the true neighbors than FAISS HNSW at every
-setting on word2bits-800-hamming and up to `ef_search` 80 on sift-256-hamming, while FAISS
-answers a query with the same `ef_search` faster. Compare the two graphs at equal recall, and
-measure on the target hardware before drawing conclusions.
+At the same `ef_search`, `hgraph` finds more of the true neighbors than FAISS HNSW at every setting on word2bits-800-hamming and up to `ef_search` 80 on sift-256-hamming, while FAISS answers faster. Compare the two graphs at equal recall, and measure on the target hardware before drawing conclusions.
