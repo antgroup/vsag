@@ -4,8 +4,7 @@ VSAG 采用 [Catch2](https://github.com/catchorg/Catch2) 作为测试框架，�
 
 - **单元测试**：与源码同目录，位于 `src/` 下，聚焦单个类/函数的行为。
 - **功能测试**：位于 `tests/` 目录，覆盖跨模块、端到端的索引行为。典型用例包括
-  `test_hgraph.cpp`、`test_ivf.cpp`、`test_pyramid.cpp`、`test_sindi.cpp`、
-  `test_brute_force.cpp`、`test_memleak.cpp` 等。
+  `tests/index/` 下的 HGraph、IVF、Pyramid、SINDI、BruteForce 场景文件，以及 `tests/regression/test_memleak.cpp` 等。
 
 ## 构建并运行全部测试
 
@@ -104,7 +103,7 @@ python3 scripts/coverage/compare_simd_coverage.py --root . \
 
 ## 内存泄漏与多线程
 
-- `test_memleak.cpp`：基于 AddressSanitizer / LeakSanitizer，对索引的构造/销毁路径进行验证。
+- `tests/regression/test_memleak.cpp`：基于 AddressSanitizer / LeakSanitizer，对索引的构造/销毁路径进行验证。
 - `test_index/test_index_concurrent.cpp`：对声明了相应 feature flag 的在维护索引，
   验证共享的并发添加与搜索行为。
 

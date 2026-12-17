@@ -101,7 +101,7 @@ final `All compatibility checks passed` line.
 ### HGraph concurrency
 
 On Linux x86_64 the release runs the full-size `(Daily) HGraph Concurrent Add` and
-`(Daily) HGraph Concurrent Add Search Remove` cases from `tests/test_hgraph.cpp` with a
+`(Daily) HGraph Concurrent Add Search Remove` cases from `tests/index/hgraph/test_hgraph_concurrency.cpp` with a
 300-minute timeout. Every `VSAG_DAILY_*` variable is explicitly unset so the Daily planner
 cannot reduce the workload. The Catch2 JUnit report must contain exactly those two passed
 cases, with no failures, errors or skipped cases.

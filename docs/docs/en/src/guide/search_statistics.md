@@ -174,7 +174,7 @@ Changes to a search implementation must preserve these rules:
 6. Adding a baseline field, phase, backend, or extension type requires serializer, documentation,
    unit-test, and functional-test updates in the same change.
 7. Adding typed support to an index requires updating the support matrix and running the public
-   behavior contract in `tests/test_search_statistics.cpp`.
+   behavior contract in `tests/contracts/test_search_statistics.cpp`.
 
 Run the focused tests with:
 
