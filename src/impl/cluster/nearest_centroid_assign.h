@@ -69,6 +69,7 @@ NearestCentroidAssignChunk(const float* centroids,
                            uint64_t dim,
                            const SafeThreadPoolPtr& thread_pool,
                            float* distances,
-                           int32_t* labels);
+                           int32_t* labels,
+                           uint64_t logical_query_count = 0);
 
 }  // namespace vsag

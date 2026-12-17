@@ -442,7 +442,8 @@ run_bounded_mixed_precision(uint32_t k,
                                            dim,
                                            thread_pool,
                                            distances_buf.data(),
-                                           chunk_labels.data());
+                                           chunk_labels.data(),
+                                           cur_size);
                 for (uint64_t i = 0; i < sub_len; ++i) {
                     const auto label = static_cast<uint64_t>(chunk_labels[i]);
                     batch_counts[label] += 1.0;
@@ -513,13 +514,17 @@ run_bounded_mixed_precision(uint32_t k,
                                                 dim,
                                                 thread_pool,
                                                 distances_buf.data(),
-                                                chunk_labels.data());
+                                                chunk_labels.data(),
+                                                count);
         for (uint64_t i = 0; i < sub_len; ++i) {
             labels[off + i] = chunk_labels[i];
         }
     }
 
     auto* new_centroids = static_cast<float*>(allocator->Allocate(kk * dim * sizeof(float)));
+    if (new_centroids == nullptr) {
+        throw std::bad_alloc();
+    }
     std::copy(working_centroids.begin(), working_centroids.end(), new_centroids);
     if (k_centroids_out != nullptr) {
         allocator->Deallocate(k_centroids_out);

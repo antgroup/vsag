@@ -25,6 +25,7 @@
 
 #include "impl/allocator/safe_allocator.h"
 #include "kmeans_cluster.h"
+#include "nearest_centroid_assign.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
 #include "unittest.h"
@@ -541,5 +542,152 @@ TEST_CASE("EMeansCluster Contiguous FP32 TrainingRows Honors Budget And Retrains
     REQUIRE(retrained.size() == k1);
     for (uint64_t i = 0; i < static_cast<uint64_t>(k2) * dim; ++i) {
         REQUIRE(std::isfinite(cluster.k_centroids_[i]));
+    }
+}
+
+
+TEST_CASE("NearestCentroidAssignChunk preserves logical precision across 16/17-row boundary",
+          "[ut][EMeansCluster][TypedEMeans]") {
+    constexpr uint64_t k = 16;
+    constexpr uint64_t dim = 32;
+    constexpr uint64_t total_q = 17;
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+
+    // Centroids 0 and 1 differ by 2^-10 in coordinate 0 (which rounds identically in BF16 while
+    // norms stay FP32), and remaining centroids are far away.
+    std::vector<float> centroids(k * dim, 0.0F);
+    centroids[0 * dim + 0] = 1.0F;
+    centroids[1 * dim + 0] = 1.0F + std::ldexp(1.0F, -10);
+    for (uint64_t c = 2; c < k; ++c) {
+        centroids[c * dim + 0] = 100.0F + static_cast<float>(c);
+    }
+    std::vector<float> y_sqr(k, 0.0F);
+    vsag::ComputeCentroidSquaredNorms(centroids.data(), k, dim, pool, y_sqr.data());
+
+    // All 17 queries are identical copies of centroid 1.
+    std::vector<float> queries(total_q * dim, 0.0F);
+    for (uint64_t q = 0; q < total_q; ++q) {
+        queries[q * dim + 0] = centroids[1 * dim + 0];
+    }
+
+    // Reference: single logical 17-row assignment.
+    std::vector<float> ref_dists(total_q * k, 0.0F);
+    std::vector<int32_t> ref_labels(total_q, -1);
+    vsag::NearestCentroidAssignChunk(
+        centroids.data(), y_sqr.data(), k, queries.data(), total_q, dim, pool,
+        ref_dists.data(), ref_labels.data(), total_q);
+
+    // Chunked: 16 rows + 1-row tail, passing logical_query_count = total_q.
+    std::vector<float> chunk_dists(16 * k, 0.0F);
+    std::vector<int32_t> chunk_labels(total_q, -1);
+    vsag::NearestCentroidAssignChunk(
+        centroids.data(), y_sqr.data(), k, queries.data(), 16, dim, pool,
+        chunk_dists.data(), chunk_labels.data(), total_q);
+    vsag::NearestCentroidAssignChunk(
+        centroids.data(), y_sqr.data(), k, queries.data() + 16 * dim, 1, dim, pool,
+        chunk_dists.data(), chunk_labels.data() + 16, total_q);
+
+    // Every identical query (including the 1-row tail) must receive the same label as row 0
+    // and match the unchunked logical assignment.
+    for (uint64_t q = 0; q < total_q; ++q) {
+        REQUIRE(chunk_labels[q] == ref_labels[q]);
+        REQUIRE(chunk_labels[q] == chunk_labels[0]);
+    }
+}
+
+TEST_CASE("EMeansCluster preserves previous centroids when final centroid allocation returns null",
+          "[ut][EMeansCluster][TypedEMeans]") {
+    class FailOnFinalCentroidAllocator : public vsag::Allocator {
+    public:
+        explicit FailOnFinalCentroidAllocator(vsag::Allocator* inner) : inner_(inner) {
+        }
+
+        std::string
+        Name() override {
+            return "FailOnFinalCentroidAllocator";
+        }
+
+        void*
+        Allocate(uint64_t size) override {
+            if (fail_size_ != 0 && size == fail_size_) {
+                ++match_count_;
+                if (skip_matches_ > 0) {
+                    --skip_matches_;
+                } else {
+                    failed_ = true;
+                    return nullptr;
+                }
+            }
+            return inner_->Allocate(size);
+        }
+
+        void
+        Deallocate(void* p) override {
+            inner_->Deallocate(p);
+        }
+
+        void*
+        Reallocate(void* p, uint64_t size) override {
+            return inner_->Reallocate(p, size);
+        }
+
+        void
+        ArmFailure(uint64_t size, uint64_t skip_matches) {
+            fail_size_ = size;
+            skip_matches_ = skip_matches;
+            match_count_ = 0;
+            failed_ = false;
+        }
+
+        [[nodiscard]] uint64_t
+        MatchCount() const {
+            return match_count_;
+        }
+
+        [[nodiscard]] bool
+        Failed() const {
+            return failed_;
+        }
+
+    private:
+        vsag::Allocator* inner_;
+        uint64_t fail_size_{0};
+        uint64_t skip_matches_{0};
+        uint64_t match_count_{0};
+        bool failed_{false};
+    };
+
+    constexpr int32_t dim = 16;
+    constexpr uint32_t k1 = 4;
+    constexpr uint32_t k2 = 8;
+    constexpr uint64_t count = 64;
+    auto base_alloc = vsag::SafeAllocator::FactoryDefaultAllocator();
+    FailOnFinalCentroidAllocator alloc(base_alloc.get());
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+
+    std::vector<float> data(count * dim);
+    for (uint64_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<float>((i % 19) + 1) * 0.1F;
+    }
+
+    vsag::EMeansCluster cluster(dim, &alloc, pool);
+    const vsag::TrainingRows rows(
+        data.data(), count, dim, vsag::DataTypes::DATA_TYPE_FLOAT,
+        static_cast<uint64_t>(dim) * sizeof(float), count * dim * sizeof(float));
+    cluster.Run(k1, rows, 3, nullptr, 11U);
+    REQUIRE(cluster.k_centroids_ != nullptr);
+    const float* prev_ptr = cluster.k_centroids_;
+    std::vector<float> prev_snapshot(prev_ptr, prev_ptr + static_cast<uint64_t>(k1) * dim);
+
+    // Arm OOM on the exact final centroid allocation size (k2 * dim * sizeof(float)) after the
+    // 4 workspace vectors (working_centroids, sums, batch_sums, final_sums).
+    const uint64_t centroid_bytes = static_cast<uint64_t>(k2) * dim * sizeof(float);
+    alloc.ArmFailure(centroid_bytes, 4);
+    REQUIRE_THROWS_AS(cluster.Run(k2, rows, 3, nullptr, 13U), std::bad_alloc);
+    REQUIRE(alloc.Failed());
+    REQUIRE(alloc.MatchCount() == 5);
+    REQUIRE(cluster.k_centroids_ == prev_ptr);
+    for (uint64_t i = 0; i < prev_snapshot.size(); ++i) {
+        REQUIRE(cluster.k_centroids_[i] == prev_snapshot[i]);
     }
 }
