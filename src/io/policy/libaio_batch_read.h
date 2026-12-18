@@ -19,6 +19,8 @@
 
 #if HAVE_LIBAIO
 
+#include <libaio.h>
+
 #include <cstdint>
 
 #include "io/backend/posix_file.h"
@@ -27,10 +29,15 @@
 
 namespace vsag {
 
+class DirectReadBuffer;
+
 class LibAioBatchRead {
 public:
     using Operation = ImmediateOperation;
     static constexpr bool AsyncReadable = true;
+
+    static void
+    CompleteRead(const io_event& event, const DirectReadBuffer& buffer, uint8_t* destination);
 
     explicit LibAioBatchRead(const IOEnvironment& environment)
         : context_pool_(environment.aio_context_pool) {
