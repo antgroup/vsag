@@ -43,7 +43,7 @@ languages: cpp
 
 ## 启用 Extra Info
 
-在构建参数顶层添加整型字段 `extra_info_size`。不设置或设为 `0` 即禁用该特性。索引创建后该值不可更改，并随索引一起序列化。
+在构建参数顶层添加整型字段 `extra_info_size`。不设置或设为 `0` 即禁用该特性。索引创建后该值不可更改；各索引与序列化格式的持久化规则见[持久化与内存](#持久化与内存)。
 
 ```json
 {
@@ -257,12 +257,14 @@ main() {
 
 ### 持久化与内存
 
-- 序列化会随索引保存 `extra_info_size` 和全部负载，恢复后的索引返回相同的负载。
+- **基于 footer 的 `Serialize` / `Deserialize`：** HGraph、LazyHGraph、BruteForce、Pyramid 和 SINDI_V2 会持久化 `extra_info_size` 与全部负载；调用 `Deserialize` 前需以相同的 `extra_info_size` 创建目标索引。IVF 仅在内存中保留负载，序列化时会将 `extra_info_size` 写为 `0`。
+- **流式 `SerializeStreaming` / `Index::Load`（及 `DeserializeStreaming`）：** HGraph、Pyramid 和 SINDI_V2 会在流式快照中保存 `extra_info_size` 与负载数据块。**BruteForce 的 `SerializeStreaming` 不会写入 `extra_info_size` 或负载数据块**：通过 `Index::Load` 或 `DeserializeStreaming` 恢复流式 BruteForce 快照会得到 `extra_info_size == 0` 的索引并丢失全部负载，同时导致开启 `use_extra_info_filter` 的搜索回退为 ID 过滤（`CheckValid(int64_t)`）。BruteForce 携带 `extra_info`（尤其是权限或访问控制标签）时，请务必使用基于 footer 的 `Serialize` / `Deserialize`。LazyHGraph 不支持流式序列化（返回 `UNSUPPORTED_INDEX_OPERATION`）。
 - 负载存储开销为 `extra_info_size * num_elements` 字节；支持内存估算的索引会将其计入 `EstimateMemory`。
 
 ## 常见问题
 
 - VSAG 只从构建参数顶层读取 `extra_info_size`，不会从 `index_param`、`lazy_hgraph` 或 `hgraph` 中读取。
+- 对 `extra_info_size > 0` 的 BruteForce 索引使用 `SerializeStreaming` 会在恢复后丢失负载，并使负载过滤回退为 ID 过滤；请改用基于 footer 的 `Serialize` / `Deserialize`。
 - 数据集的 `ExtraInfoSize` 与索引的 `extra_info_size` 不一致时，HGraph、SINDI_V2 和 `UpdateExtraInfo` 会拒绝调用。无论使用哪种索引，都应保持两者一致。
 - 开启 `use_extra_info_filter` 但未重写 `CheckValid(const char*)` 时，所有候选都会被保留，因为默认实现返回 `true`。
 - `UpdateExtraInfo` 一次只能更新一条记录，传入多条会失败。

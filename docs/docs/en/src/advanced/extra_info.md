@@ -43,7 +43,7 @@ Indexes that support an operation set the matching capability flag when `extra_i
 
 ## Enable extra info
 
-Add the top-level integer key `extra_info_size` to the build parameters. Omitting it or setting it to `0` disables the feature. The size cannot change after the index is created, and it is stored in the serialized index.
+Add the top-level integer key `extra_info_size` to the build parameters. Omitting it or setting it to `0` disables the feature. The size cannot change after the index is created; see [Persistence and memory](#persistence-and-memory) for index and format persistence rules.
 
 ```json
 {
@@ -257,12 +257,14 @@ main() {
 
 ### Persistence and memory
 
-- Serialization stores `extra_info_size` and all payloads with the index. A restored index returns the same payloads.
+- **Footer-based `Serialize` / `Deserialize`:** HGraph, LazyHGraph, BruteForce, Pyramid, and SINDI_V2 persist `extra_info_size` and all stored payloads; recreate the target index with a matching `extra_info_size` before calling `Deserialize`. IVF holds payloads only in memory and writes `extra_info_size` as `0`.
+- **Streaming `SerializeStreaming` / `Index::Load` (and `DeserializeStreaming`):** HGraph, Pyramid, and SINDI_V2 persist `extra_info_size` and the payload block in streaming snapshots. **BruteForce does not persist `extra_info_size` or payloads in `SerializeStreaming`**: restoring a streaming BruteForce snapshot via `Index::Load` or `DeserializeStreaming` yields `extra_info_size == 0`, loses all payloads, and causes `use_extra_info_filter` searches to fall back to ID filtering (`CheckValid(int64_t)`). Always use footer-based `Serialize` / `Deserialize` when BruteForce carries `extra_info` (especially for permission or access-control tags). LazyHGraph does not support streaming serialization (`UNSUPPORTED_INDEX_OPERATION`).
 - Payload storage costs `extra_info_size * num_elements` bytes. Indexes that support memory estimation include it in `EstimateMemory`.
 
 ## Common pitfalls
 
 - VSAG reads `extra_info_size` only from the top level of the build parameters, not from `index_param`, `lazy_hgraph`, or `hgraph`.
+- Saving a BruteForce index with `extra_info_size > 0` via `SerializeStreaming` drops its payloads on restore and falls back from payload filtering to ID filtering; use footer-based `Serialize` / `Deserialize` instead.
 - A dataset whose `ExtraInfoSize` differs from the index's `extra_info_size` is rejected by HGraph, SINDI_V2, and `UpdateExtraInfo`. Keep both values identical for every index.
 - Enabling `use_extra_info_filter` without overriding `CheckValid(const char*)` keeps every candidate, because the default implementation returns `true`.
 - Calling `UpdateExtraInfo` with more than one element fails. Update payloads one id at a time.
