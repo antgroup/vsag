@@ -129,7 +129,7 @@ auto r2 = index->KnnSearch(query, topk, R"({"parallelism": 8})").value();
 auto r3 = index->RangeSearch(query, radius, R"({"parallelism": 8})").value();
 ```
 
-For range search semantics, see [Range Search](../advanced/range_search.md).
+For range search semantics, see [Range Search](../scenarios/query_modes.md#range-search).
 
 ## Removing vectors
 
@@ -204,6 +204,6 @@ For anything larger, prefer [HGraph](hgraph.md) (latency-sensitive, high recall)
 ## See also
 
 - [5-Minute Quickstart](../guide/quickstart.md)
-- [Range Search](../advanced/range_search.md)
+- [Range Search](../scenarios/query_modes.md#range-search)
 - [Filtering and Hybrid Search](../advanced/filtered_search.md)
 - [Evaluation Tool](../resources/eval.md)

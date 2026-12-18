@@ -90,7 +90,7 @@ Every `DatasetPtr` returned by `KnnSearch` or `RangeSearch` is created with `Own
 
 ## Metric semantics
 
-VSAG enforces a universal **"smaller distance = closer match"** convention across `KnnSearch`, [Range Search](../advanced/range_search.md) `radius` cutoffs, root-level `"threshold"` filters, and [Calculate Distance by ID](../advanced/calc_distance_by_id.md) (`CalcDistanceById` / `CalcDistancesById`). Results are always sorted in ascending distance order.
+VSAG enforces a universal **"smaller distance = closer match"** convention across `KnnSearch`, [Range Search](../scenarios/query_modes.md#range-search) `radius` cutoffs, root-level `"threshold"` filters, and [Calculate Distance by ID](../scenarios/query_modes.md#calculate-distance-by-id) (`CalcDistanceById` / `CalcDistancesById`). Results are always sorted in ascending distance order.
 
 | `metric_type` | Returned distance formula | Value range | Practical notes |
 | --- | --- | --- | --- |

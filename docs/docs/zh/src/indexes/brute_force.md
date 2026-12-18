@@ -122,7 +122,7 @@ auto r2 = index->KnnSearch(query, topk, R"({"parallelism": 8})").value();
 auto r3 = index->RangeSearch(query, radius, R"({"parallelism": 8})").value();
 ```
 
-范围查询语义参见 [范围搜索](../advanced/range_search.md)。
+范围查询语义参见 [范围搜索](../scenarios/query_modes.md#范围搜索)。
 
 ## 删除向量
 
@@ -186,6 +186,6 @@ BruteForce **不支持** 的能力包括：`SUPPORT_UPDATE_ID_CONCURRENT`、`SUP
 ## 参考
 
 - [5 分钟快速上手](../guide/quickstart.md)
-- [范围搜索](../advanced/range_search.md)
+- [范围搜索](../scenarios/query_modes.md#范围搜索)
 - [过滤与混合搜索](../advanced/filtered_search.md)
 - [性能评估工具](../resources/eval.md)

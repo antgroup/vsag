@@ -151,7 +151,7 @@ evidence, not a capacity guarantee.
 The immutable runtime supports KNN and range search plus legacy `Serialize`/`Deserialize`.
 It rejects incremental `Add` and `GetSparseVectorByInnerId`. Single-ID
 `CalcDistanceById` and batch `CalcDistancesById` (including the legacy `CalDistanceById` alias)
-are supported; see [distance-by-ID](../advanced/calc_distance_by_id.md). Mutable and immutable runtimes both support `SerializeStreaming`,
+are supported; see [distance-by-ID](../scenarios/query_modes.md#calculate-distance-by-id). Mutable and immutable runtimes both support `SerializeStreaming`,
 `DeserializeStreaming`, and `Index::Load`.
 The serialized index must be loaded into a SINDI created with the same `immutable` setting.
 New indexes record the sorted posting-list format version and skip normalization when loaded.

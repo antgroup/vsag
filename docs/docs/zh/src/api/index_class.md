@@ -181,7 +181,7 @@ KnnSearch(const DatasetPtr& query, int64_t k, SearchParam& search_param) const;
 - 重载 (3)/(4) 接收 [`Filter`](search.md#filter) 对象，其 `CheckValid(id)` 采用相反约定
   （`true` 表示*保留*）。完整语义见 [带过滤的搜索](../advanced/filtered_search.md) 与
   `examples/cpp/301_feature_filter.cpp`。
-- 重载 (4) 支撑[迭代式搜索](../advanced/iterator_search.md)；跨调用传入同一个 `iter_ctx`，并在最后一次
+- 重载 (4) 支撑[迭代式搜索](../scenarios/query_modes.md#迭代式搜索)；跨调用传入同一个 `iter_ctx`，并在最后一次
   调用时设置 `is_last_search`。
 
 ### `RangeSearch` 重载
@@ -209,7 +209,7 @@ RangeSearch(const DatasetPtr& query, float radius, const std::string& parameters
 ```
 
 `radius` 限定距离上界；`limited_size` 限制结果数量（`< 0` 表示不限，`0` 为错误）。见
-[范围搜索](../advanced/range_search.md) 与 `examples/cpp/302_feature_range_search.cpp`。
+[范围搜索](../scenarios/query_modes.md#范围搜索) 与 `examples/cpp/302_feature_range_search.cpp`。
 
 ## 按 id 计算距离
 
@@ -219,10 +219,10 @@ RangeSearch(const DatasetPtr& query, float radius, const std::string& parameters
 | `CalcDistanceById` | `tl::expected<float, Error> CalcDistanceById(const DatasetPtr& vector, int64_t id, bool calculate_precise_distance = true) const` | 同上，接收 `DatasetPtr`（适用于 SINDI 等稀疏索引）。`id` 不存在或已删除时同样返回 `INVALID_ARGUMENT`。 |
 | `CalcDistancesById` | `tl::expected<DatasetPtr, Error> CalcDistancesById(const float* query, const int64_t* ids, int64_t count, bool calculate_precise_distance = true, int64_t topk = -1) const` | 规范的批量版本；`topk > 0` 时返回按距离升序排列的最小距离及对应 ID，缺失 ID 排在最后。缺失 ID 的距离为 `NaN`，且 `GetValids()[i] == false`。 |
 | `CalcDistancesById` | `tl::expected<DatasetPtr, Error> CalcDistancesById(const DatasetPtr& query, const int64_t* ids, int64_t count, bool calculate_precise_distance = true, int64_t topk = -1) const` | 规范的 `DatasetPtr` 查询批量版本。`query->GetNumElements() > 1` 时索引需声明 `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`；`ids` 包含 `NumElements * count` 个 row-major 条目。`topk > 0` 时每个 query 返回 `min(topk, count)` 个排序距离及对应 ID。缺失 ID 的距离为 `NaN`，且 `GetValids()[i] == false`。 |
-| `CalDistanceById` | 与 `CalcDistancesById` 相同的签名 | 已弃用的公共转发别名，调用正式虚函数 `CalcDistancesById`；新实现应覆盖正式名称。参见[实现迁移说明](../advanced/calc_distance_by_id.md)。 |
+| `CalDistanceById` | 与 `CalcDistancesById` 相同的签名 | 已弃用的公共转发别名，调用正式虚函数 `CalcDistancesById`；新实现应覆盖正式名称。参见[实现迁移说明](../scenarios/query_modes.md#c-implementation-migration)。 |
 
 `calculate_precise_distance = true` 时可能会加载全精度向量（可能来自磁盘）而非量化编码。见
-[按 ID 计算距离](../advanced/calc_distance_by_id.md) 与
+[按 ID 计算距离](../scenarios/query_modes.md#按-id-计算距离) 与
 `examples/cpp/306_feature_calculate_distance_by_id.cpp`。
 
 批量结果在返回的 `Dataset` 上带有逐项有效性标记：通过 `Dataset::Valids(const bool*)` 写入，

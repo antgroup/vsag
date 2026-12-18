@@ -23,16 +23,16 @@ Start with the recommended Tier 1 defaults below unless your workload requires a
 
 | Workload or area | Recommended defaults (Tier 1) | Reference |
 | --- | --- | --- |
-| Dense vector search | [HGraph](indexes/hgraph.md) (`"hgraph"`) for low-latency graph search and incremental updates; [IVF](indexes/ivf.md) (`"ivf"`) for bucket-partitioned batch or SSD-backed scans. | [Indexes](indexes/) |
-| Sparse vector search | [SINDI_V2](indexes/sindi_v2.md) (`"sindi_v2"`) for BM25 and learned sparse vectors on `ip`, supporting in-memory and disk-backed inverted lists. | [SINDI_V2](indexes/sindi_v2.md) |
-| Multi-vector (MaxSim) search | [SIMQ](indexes/simq.md) (`"simq"`) for ColBERT-style token sets scored with MaxSim aggregation and quantized candidate pruning. | [SIMQ](indexes/simq.md) |
+| Dense vector search | [HGraph](indexes/hgraph.md) (`"hgraph"`) for low-latency graph search and incremental updates; [IVF](indexes/ivf.md) (`"ivf"`) for bucket-partitioned batch or SSD-backed scans. | [Dense Vector Search](scenarios/dense_search.md), [Indexes](indexes/) |
+| Sparse vector search | [SINDI_V2](indexes/sindi_v2.md) (`"sindi_v2"`) for BM25 and learned sparse vectors on `ip`, supporting in-memory and disk-backed inverted lists. | [Sparse Vector Search](scenarios/sparse_search.md), [SINDI_V2](indexes/sindi_v2.md) |
+| Multi-vector (MaxSim) search | [SIMQ](indexes/simq.md) (`"simq"`) for ColBERT-style token sets scored with MaxSim aggregation and quantized candidate pruning. | [Multi-Vector Search](scenarios/multi_vector_search.md), [SIMQ](indexes/simq.md) |
 | Quantization & reorder | `fp32` and `fp16` without training; `sq8` / `sq8_uniform` and `rabitq` ([`x+y` split](quantization/rabitq_split.md)) with optional `use_reorder: true` precise reranking. | [Quantization](quantization/) |
 | Filtering & persistence | In-traversal ID and attribute predicates (`Bitset`, callback, `Filter`, `AttributeSet`); persistence via `SerializeStreaming` / `Index::Load` or `BinarySet` / `ReaderSet`. | [Filtering and Hybrid Search](advanced/filtered_search.md), [Serialization](advanced/serialization.md) |
 | Language bindings | C++17+ public headers (`include/vsag/vsag.h`), Python 3.10+ ([`pyvsag`](guide/pyvsag.md)), versioned [C API](guide/c_api.md) (`include/vsag/vsag_c_api.h`), and Node.js `vsag`. | [C++ API](api/), [Python (`pyvsag`)](guide/pyvsag.md), [C API](guide/c_api.md) |
 
 Specialized options cover workloads outside those defaults:
 
-- **Specialized indexes**: [LazyHGraph](indexes/lazy_hgraph.md) starts small `float32` collections as exact scans before converting to a graph; [Pyramid](indexes/pyramid.md) scopes queries by `/` hierarchical path prefixes; [BruteForce](indexes/brute_force.md) and [WARP](indexes/warp.md) provide exact single-vector and multi-vector baselines.
+- **Specialized indexes**: [LazyHGraph](indexes/lazy_hgraph.md) starts small `float32` collections as exact scans before converting to a graph; [Pyramid](indexes/pyramid.md) scopes queries by `/` hierarchical path prefixes (see [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)); [BruteForce](indexes/brute_force.md) and [WARP](indexes/warp.md) provide exact single-vector and multi-vector baselines.
 - **Specialized compression**: [Product Quantization (`pq`)](quantization/pq.md), [PQ FastScan (`pqfs`)](quantization/pqfs.md), [SAQ](quantization/saq.md), and [Transform Quantizer (`tq`)](advanced/quantization_transform.md) address tighter memory budgets or skewed vector distributions.
 - **Evaluation and auto-tuning**: [AutoTune](resources/autotune.md) and the [Evaluation Tool](resources/eval.md) search build and query parameter combinations against target recall thresholds.
 - **Lightweight runtime**: [VSAG Lite](development/lite_first.md) (`[Experimental]`) builds a reduced-dependency standalone C++17 subset for resource-constrained deployments.
@@ -46,7 +46,8 @@ This documentation is organized into five parts matching the sidebar navigation:
   - [5-Minute Quickstart](guide/quickstart.md): build, query, save, and reload an `hgraph` index in Python and C++.
   - [Core Concepts](guide/core_concepts.md): review `Dataset` memory ownership, distance metric formulas, base-plus-reorder quantization, and Build/Search JSON parameter schemas.
 - **Scenario Guides** — Implement specific retrieval, persistence, and index-lifecycle workflows:
-  - Search and filtering modes: [Filtering and Hybrid Search](advanced/filtered_search.md), [Range Search](advanced/range_search.md), [Iterator Search](advanced/iterator_search.md), and [Extra Info](advanced/extra_info.md).
+  - Vector modalities and isolation: [Dense Vector Search](scenarios/dense_search.md), [Sparse Vector Search](scenarios/sparse_search.md), [Multi-Vector Search](scenarios/multi_vector_search.md), and [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md).
+  - Search and filtering modes: [Filtering and Hybrid Search](advanced/filtered_search.md), [Extra Info](advanced/extra_info.md), and [Query Modes: Range, Iterator, and ID Distance](scenarios/query_modes.md).
   - Persistence and disk layouts: [Serialization](advanced/serialization.md), [Chunked Serialization](advanced/chunked_serialization.md), and [Disk-Based Indexes](resources/disk_index.md).
   - Construction and updates: [Build and Train](advanced/build_and_train.md) and [Index Lifecycle Management](advanced/index_lifecycle.md).
 - **Selection, Tuning, and Production** — Select configurations, measure recall versus throughput, and integrate with host runtime resources:

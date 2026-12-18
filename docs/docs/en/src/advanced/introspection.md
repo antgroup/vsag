@@ -57,7 +57,7 @@ IDs and distances then form `NumElements() * count` row-major matrices. A missin
 yields a `NaN` distance, and the Dataset's `Valids()` entry for that slot is `false` (the
 `DatasetPtr` overloads attach it for you). A positive `topk` returns the nearest candidates per row,
 sorted by distance, together with their IDs. See
-[Calculate Distance by ID](calc_distance_by_id.md) for the layout and support matrix.
+[Calculate Distance by ID](../scenarios/query_modes.md#calculate-distance-by-id) for the layout and support matrix.
 
 ### `calculate_precise_distance`
 

@@ -52,7 +52,7 @@ auto r = index->CalcDistancesById(query_ds, ids, count, /*calculate_precise_dist
 `NumElements() * count` 的 row-major 矩阵。缺失或已删除的 ID 对应 `NaN` 距离，同时 Dataset 的
 `Valids()` 中对应项为 `false`（`DatasetPtr` 重载会自动附带）。传入正数 `topk`
 时，每行会返回按距离排序的最近候选及其 ID。完整布局和支持矩阵见
-[按 ID 计算距离](calc_distance_by_id.md)。
+[按 ID 计算距离](../scenarios/query_modes.md#按-id-计算距离)。
 
 ### `calculate_precise_distance`
 

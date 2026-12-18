@@ -14,7 +14,7 @@ languages: cpp, python
 | 过滤方式 | 基于 ID 的过滤（`Bitset`、函数回调、`vsag::Filter`）与结构化属性过滤（`use_attribute_filter`） |
 | 语言支持 | C++（完整支持 ID 与属性过滤）；C API（支持 ID 过滤）；Python `pyvsag`（仅 `supports()` 能力查询） |
 | 公开头文件 | `include/vsag/bitset.h`、`include/vsag/filter.h`、`include/vsag/attribute.h`、`include/vsag/search_request.h` |
-| 相关文档 | [Extra Info（附加信息）](extra_info.md)、[HGraph MCI 挂件](hgraph_mci_companion.md)、[迭代搜索](iterator_search.md)、[C API](../guide/c_api.md) |
+| 相关文档 | [Extra Info（附加信息）](extra_info.md)、[HGraph MCI 挂件](hgraph_mci_companion.md)、[迭代式搜索](../scenarios/query_modes.md#迭代式搜索)、[C API](../guide/c_api.md) |
 
 ## 过滤方案选型
 
@@ -139,7 +139,7 @@ int main() {
 - `CheckValid(const char* data)`（默认返回 `true`）：开启 `"use_extra_info_filter": true` 时按每条向量的定长字节负载过滤；详见 [Extra Info（附加信息）](extra_info.md) 与 `examples/cpp/320_feature_extra_info.cpp`。
 - `GetValidIds(...)` / `GetValidBitmap(...)`：可选的稠密合法 ID 列表或单字节位图钩子，便于底层索引内联判定、省去逐候选虚函数调用。
 
-如需在 HGraph 上按距离顺序分页拉取过滤结果，可传入 `IteratorContext*` 或使用 `SearchSession`，详见[迭代搜索](iterator_search.md)。
+如需在 HGraph 上按距离顺序分页拉取过滤结果，可传入 `IteratorContext*` 或使用 `SearchSession`，详见[迭代式搜索](../scenarios/query_modes.md#迭代式搜索)。
 
 ### Python（`pyvsag`）支持现状与 C API 方案
 

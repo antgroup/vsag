@@ -15,7 +15,12 @@ export const STRICT_MIGRATED_PAGES = [
     'guide/quickstart.md',
     'guide/core_concepts.md',
     'indexes/hgraph.md',
-    'advanced/filtered_search.md'
+    'advanced/filtered_search.md',
+    'scenarios/dense_search.md',
+    'scenarios/sparse_search.md',
+    'scenarios/multi_vector_search.md',
+    'scenarios/multi_tenant_search.md',
+    'scenarios/query_modes.md'
 ];
 
 export const VALID_DOC_TIERS = new Set(['1', '2', '3']);
