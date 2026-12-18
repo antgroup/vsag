@@ -400,6 +400,10 @@ auto result = index->KnnSearch(
 storage 时，底图和路由图的边统一使用 precise codes 构建，否则使用 base codes；查询遍历
 继续使用 base codes，最终精排使用配置的 reorder source。
 
+对于多层 PiPNN 根图，如果无过滤 KNN 从首个入口找到的候选少于 `k` 个，常规图搜索会在精排前
+尝试该入口在最低路由层中尚未访问的邻居。设置距离阈值、超时或有效跳数上限，或开启重复向量
+展开时，会跳过这一步。如果这些入口都只能到达同一个小连通分量，结果仍可能少于 `k` 个。
+
 ```json
 {
     "dtype": "float32",

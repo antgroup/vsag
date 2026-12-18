@@ -420,6 +420,12 @@ and routing edges use the precise codes when an independent precise store
 exists, otherwise they use the base codes. Query traversal continues to use the base codes, and
 final reordering uses the configured reorder source.
 
+For a multi-layer PiPNN root, an unfiltered KNN search can reach fewer than `k` candidates
+from its first bottom entry. The standard graph search then tries unvisited neighbors of that
+entry in the lowest routing layer before reordering. This bounded retry skips searches with
+a distance threshold, a timeout, an active hop limit or duplicate expansion. It cannot guarantee
+`k` results if all those entries reach the same small component.
+
 ```json
 {
     "dtype": "float32",
