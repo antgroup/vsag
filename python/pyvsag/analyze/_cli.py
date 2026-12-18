@@ -1089,6 +1089,26 @@ def _hdf5_metrics():
     return _HDF5_METRICS
 
 
+def _protect_hdf5_backing_file(args, dataset, name):
+    """Protect the file that backs HDF5 dataset ``name`` from ``--output`` and ``--save-gt``.
+
+    A dataset reached through an HDF5 external link lives in another file (for example
+    the original corpus a query split links its ``train`` to), so that file is protected
+    like the ``--dataset`` file itself.
+    """
+    path = dataset.file.filename
+    option = "--dataset (%s in %s)" % (name, path)
+    try:
+        info = os.stat(path)
+    except OSError:
+        info = None
+    protected = getattr(args, "protected_inputs", None)
+    if protected is not None:
+        protected.append((option, path, info))
+    if isinstance(args.save_groundtruth_path, _SaveDestination):
+        args.save_groundtruth_path.protect(option, path)
+
+
 def _analyze_dataset(index, args, stats, info):
     """Return the analysis dict of a search run whose data comes from ``--dataset``."""
     import h5py
@@ -1121,6 +1141,7 @@ def _analyze_dataset(index, args, stats, info):
         if args.query_path is None:
             if "test" not in file:
                 raise ValueError("missing required HDF5 dataset 'test' in %s" % (args.dataset,))
+            _protect_hdf5_backing_file(args, file["test"], "test")
             test = file["test"][...]
             if test.ndim != 2:
                 raise ValueError("HDF5 dataset 'test' must be 2-dimensional")
@@ -1141,10 +1162,12 @@ def _analyze_dataset(index, args, stats, info):
                     "from base\n" % (prog,)
                 )
             else:
+                _protect_hdf5_backing_file(args, file["neighbors"], "neighbors")
                 neighbors = file["neighbors"][...]
                 if neighbors.ndim != 2:
                     raise ValueError("HDF5 dataset 'neighbors' must be 2-dimensional")
                 if "distances" in file:
+                    _protect_hdf5_backing_file(args, file["distances"], "distances")
                     candidate = file["distances"][...]
                     if candidate.shape == neighbors.shape:
                         distances = candidate
@@ -1166,6 +1189,7 @@ def _analyze_dataset(index, args, stats, info):
                     "-d only applies to indexes built from train with ids 0..N-1"
                     % (train_shape[0], count)
                 )
+            _protect_hdf5_backing_file(args, file["train"], "train")
             base = np.ascontiguousarray(file["train"][...], dtype=np.float32)
     if queries is None:
         queries, truncated = _query_argument(index, args)

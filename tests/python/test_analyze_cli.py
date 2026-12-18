@@ -2573,3 +2573,27 @@ def test_dataset_save_groundtruth_conflicts_with_neighbors(workdir, dataset_work
     assert result.returncode == 0, result.stderr
     assert saved.is_file() and saved.stat().st_size > 0
     _recall(json.loads(result.stdout))
+
+
+@pytest.mark.parametrize("option", ["-o", "--save-gt"])
+def test_dataset_protects_external_link_backing_file(workdir, tmp_path, option):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    original = tmp_path / "original.hdf5"
+    _write_hdf5(h5py, str(original), base, queries, distance="euclidean")
+    split = tmp_path / "split.hdf5"
+    with h5py.File(str(split), "w") as file:
+        file.attrs["type"] = "dense"
+        file.attrs["distance"] = "euclidean"
+        file["train"] = h5py.ExternalLink("original.hdf5", "/train")
+        file.create_dataset("test", data=queries)
+    before = original.read_bytes()
+
+    args = ["analyze", str(workdir / "index.bin"), "-d", str(split), option, str(original)]
+    if option == "-o":
+        args += ["-f", "json"]
+    result = _pyvsag(*args)
+
+    assert result.returncode == 1
+    assert "names the same file as --dataset (train in" in result.stderr
+    assert original.read_bytes() == before
