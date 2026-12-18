@@ -86,6 +86,10 @@ HGraph 与 Pyramid 还支持 `pipnn_build_quantization_type`（默认 `"fp32"`�
 阈值时，HGraph 会跳过图遍历，直接在通过过滤的 id 上做精确暴扫。详见
 [HGraph 索引文档](../indexes/hgraph.md#高选择性过滤下的暴搜回退brute_force_threshold)。
 
+将 `hgraph.use_pathseer`（布尔值，默认 `false`）设为 `true`，
+可为带过滤的单线程 KNN 查询启用 [PathSeer](../indexes/hgraph.md#pathseer)。
+暴搜和 MCI 路由优先。
+
 ## LazyHGraph
 
 LazyHGraph 的构建参数可以放在顶层 `lazy_hgraph` 对象中（推荐，语义更清晰），也可以放在

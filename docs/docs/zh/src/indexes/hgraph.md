@@ -304,6 +304,7 @@ base->NumElements(num_vectors)->Dim(dim)->Ids(ids)
 | `skip_strategy` | string | `"deterministic_accumulative"` | 过滤跳过的策略。可选值：`"random"`（随机跳过）或 `"deterministic_accumulative"`（确定性累积跳过）。详见下文[过滤跳过策略](#过滤跳过策略skip_ratio-与-skip_strategy)。 |
 | `max_duplicates_per_group` | int | `-1` | 在 `support_duplicate=true` 时，限制普通、并行和迭代式 KNN 图搜索中每组额外展开的成员数。`-1` 表示不限制；`0` 表示不展开；正数只计入通过过滤的成员，不含代表节点。不影响 RangeSearch 或暴搜回退。 |
 | `brute_force_threshold` | float | `0.0` | 选择率感知的暴搜回退开关。当取值 `> 0` 且当前 filter 的 `ValidRatio()` 小于等于 `brute_force_threshold` 时，搜索会**完全跳过图遍历**，直接在通过过滤的 id 上用最佳精度的 flatten 编码做一次暴力扫描（细节见下一节）。取值范围 `[0.0, 1.0]`；默认 `0.0` 表示关闭，保持原有行为。 |
+| `use_pathseer` | bool | `false` | 为带过滤的 KNN 查询启用 [PathSeer](#pathseer)。 |
 | `rabitq_one_bit_search` | bool | `false` | 启用 RaBitQ filter/lower-bound 路径；对 x+y split 索引会使用全部 x 个 filter bits，详见 [RaBitQ x+y Split](../quantization/rabitq_split.md)。 |
 | `rabitq_error_rate` | float | 索引默认值 | 本次搜索使用的正数 lower-bound 误差倍率；调整它不需要重建 split 索引。 |
 
@@ -355,6 +356,38 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 
 可运行示例：
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)。
+
+### PathSeer
+
+将 `use_pathseer` 设为 `true` 即可在已有 HGraph 索引上使用 [Weaviate 版 PathSeer][pathseer]。
+它适用于带有效过滤条件的单线程 KNN 查询，只改变底层图的遍历方式。暴搜和 MCI 路由优先。
+如需单独测试 PathSeer，可在查询时传入过滤器并使用以下检索参数。
+
+```json
+{
+  "hgraph": {
+    "ef_search": 200,
+    "parallelism": 1,
+    "use_pathseer": true,
+    "use_mci": false,
+    "brute_force_threshold": 0.0
+  }
+}
+```
+
+实际使用 PathSeer 时，`GetStatistics()` 返回的 `mci_hybrid_route` 为 `"pathseer"`，
+本次遍历中的 `skip_ratio` 和 `skip_strategy` 不再生效。无过滤查询、范围搜索、迭代式 KNN、
+并行遍历、混合遍历以及启用 `support_duplicate=true` 的索引均保持原有行为。
+
+- 结果堆中合格节点数小于 `ef = max(ef_search, k)` 时，每轮额外检查二跳邻居，
+  检查的条目数上限为底层图的最大度数。只有尚未访问且通过过滤的二跳邻居才参与距离计算。
+- 结果堆达到 `ef` 或更小的精确合格 ID 数量后，若当前节点和一跳邻居均未通过过滤，
+  搜索会跳过这条边。被跳过的邻居仍保持未访问状态，后续还可以从合格节点访问它。
+  距离收敛判断使用同一门槛。仅有通过率估计值时，门槛仍为 `ef`。
+
+过滤通过率极低时，搜索仍可能遍历大部分节点。建议在实际负载上与 MCI 和暴搜对比召回率和延迟。
+
+[pathseer]: https://weaviate.io/blog/pathseer-filtered-vector-search
 
 ### 过滤跳过策略（skip_ratio 与 skip_strategy）
 

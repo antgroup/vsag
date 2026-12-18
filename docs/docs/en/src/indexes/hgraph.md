@@ -332,6 +332,7 @@ Search-time parameters live under the `hgraph` sub-object:
 | `skip_strategy` | string | `"deterministic_accumulative"` | Strategy for filter skipping. Options: `"random"` (random skipping) or `"deterministic_accumulative"` (deterministic cumulative skipping). See [Filter Skip Strategy](#filter-skip-strategy-skip_ratio-and-skip_strategy) below. |
 | `max_duplicates_per_group` | int | `-1` | With `support_duplicate=true`, limits additional members per group during standard, parallel, and iterator KNN graph search. `-1` means unlimited; `0` disables expansion; positive values count members accepted by the filter, excluding the representative. Does not affect RangeSearch or brute-force fallback. |
 | `brute_force_threshold` | float | `0.0` | Selectivity-aware brute-force fallback. When `> 0` and the supplied filter's `ValidRatio()` is `≤ brute_force_threshold`, the search **bypasses the graph traversal entirely** and runs an exact scan over the valid ids using the best available flatten codes (see the section below). Must lie in `[0.0, 1.0]`; the default `0.0` disables the feature and preserves legacy behavior. |
+| `use_pathseer` | bool | `false` | Enable [PathSeer](#pathseer) for filtered KNN. |
 | `rabitq_one_bit_search` | bool | `false` | Enables the RaBitQ filter/lower-bound path. On an x+y split index it uses all x filter bits; see [RaBitQ x+y Split](../quantization/rabitq_split.md). |
 | `rabitq_error_rate` | float | index default | Positive lower-bound error multiplier for this search. It can be tuned without rebuilding the split index. |
 
@@ -393,6 +394,44 @@ Picking a value:
 See
 [`322_feature_hgraph_brute_force_threshold.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/322_feature_hgraph_brute_force_threshold.cpp)
 for a runnable brute-force fallback example.
+
+### PathSeer
+
+Set `use_pathseer` to `true` to try [Weaviate's PathSeer traversal][pathseer] on an existing
+HGraph index. It runs on the bottom layer for single-worker KNN queries with an active filter.
+Brute-force scans and MCI take priority. To test PathSeer on its own, pass a filter with
+these search parameters.
+
+```json
+{
+  "hgraph": {
+    "ef_search": 200,
+    "parallelism": 1,
+    "use_pathseer": true,
+    "use_mci": false,
+    "brute_force_threshold": 0.0
+  }
+}
+```
+
+When PathSeer runs, `GetStatistics()` reports `"pathseer"` in `mci_hybrid_route`.
+PathSeer replaces `skip_ratio` and `skip_strategy` for that traversal. Unfiltered queries,
+range searches, iterator KNN, parallel traversal, hybrid traversal and indexes built with
+`support_duplicate=true` keep their usual behavior.
+
+- While the result heap has fewer than `ef = max(ef_search, k)` matches, each expansion
+  also checks two-hop neighbors. If the bottom layer has maximum degree `M`, each expansion
+  inspects at most `M` two-hop entries. Only unvisited two-hop neighbors that pass the filter
+  qualify for distance computation.
+- Once the heap reaches `ef` or a smaller exact count of eligible IDs, the search skips
+  one-hop edges whose endpoints both fail the filter. A skipped neighbor stays unvisited
+  and can still be reached from a matching node. The distance-based stopping rule uses
+  the same threshold. An estimated pass rate alone cannot lower it.
+
+A highly selective filter can still require visiting most of the graph. Compare recall and
+latency with MCI and brute-force scans on your workload.
+
+[pathseer]: https://weaviate.io/blog/pathseer-filtered-vector-search
 
 ### Filter Skip Strategy (skip_ratio and skip_strategy)
 

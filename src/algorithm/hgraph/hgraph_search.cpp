@@ -708,6 +708,32 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         if (mci_result.route == "mci") {
             search_result = std::move(mci_result.result);
         } else {
+            // Only change ordinary bottom-layer KNN after scan, hybrid and MCI routing.
+            // A deletion-only filter or an attribute flag without an executor is insufficient.
+            if (params.use_pathseer and not is_range and not support_duplicate_ and
+                not params.use_hybrid_traversal and params.parallel_search_thread_count == 1 and
+                (request.filter_ != nullptr or not search_param.executors.empty())) {
+                search_param.use_pathseer = true;
+                mci_result.route = "pathseer";
+                if (ft != nullptr and search_param.executors.empty()) {
+                    // Only an enumerated list can cap convergence. ValidRatio() may be an estimate.
+                    const int64_t* ids = nullptr;
+                    int64_t count = -1;
+                    ft->GetValidIds(&ids, count);
+                    if (count == 0 or (ids != nullptr and count > 0)) {
+                        search_param.pathseer_valid_count = static_cast<uint64_t>(count);
+                    }
+                }
+                if (ft != nullptr) {
+                    // The wrapper checks label identity under the label lock. A concurrent Add
+                    // may publish more IDs after this snapshot, so bound the bitmap to live IDs.
+                    auto label_lock = make_search_read_lock(this->label_lookup_mutex_);
+                    uint64_t bitmap_size = 0;
+                    search_param.pathseer_bitmap = ft->GetValidBitmap(&bitmap_size);
+                    search_param.pathseer_bitmap_size = std::min(
+                        bitmap_size, static_cast<uint64_t>(this->label_table_->GetTotalCount()));
+                }
+            }
             search_result = this->search_one_graph(raw_query,
                                                    this->bottom_graph_,
                                                    this->basic_flatten_codes_,
