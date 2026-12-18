@@ -2603,3 +2603,43 @@ def test_dataset_protects_external_link_backing_file(workdir, tmp_path, option, 
     assert result.returncode == 1
     assert "names the same file as --dataset (train in" in result.stderr
     assert original.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("layout", "option"), [("external", "-o"), ("external", "--save-gt"), ("virtual", "-o")]
+)
+def test_dataset_protects_hdf5_storage_files(workdir, tmp_path, layout, option):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    base = np.ascontiguousarray(base, dtype=np.float32)
+    wrapper = tmp_path / "wrapper.hdf5"
+    if layout == "external":
+        storage = tmp_path / "raw.bin"
+        base.tofile(str(storage))
+    else:
+        storage = tmp_path / "source.hdf5"
+        with h5py.File(str(storage), "w") as file:
+            file.create_dataset("x", data=base)
+    with h5py.File(str(wrapper), "w") as file:
+        file.attrs["type"] = "dense"
+        file.attrs["distance"] = "euclidean"
+        if layout == "external":
+            file.create_dataset(
+                "train", shape=base.shape, dtype="f4", external=[(str(storage), 0, base.nbytes)]
+            )
+        else:
+            source = h5py.VirtualSource("source.hdf5", "x", shape=base.shape)
+            virtual = h5py.VirtualLayout(shape=base.shape, dtype="f4")
+            virtual[:] = source
+            file.create_virtual_dataset("train", virtual)
+        file.create_dataset("test", data=queries)
+    before = storage.read_bytes()
+
+    args = ["analyze", str(workdir / "index.bin"), "-d", str(wrapper), option, str(storage)]
+    if option == "-o":
+        args += ["-f", "json"]
+    result = _pyvsag(*args)
+
+    assert result.returncode == 1
+    assert "names the same file as --dataset (train in" in result.stderr
+    assert storage.read_bytes() == before

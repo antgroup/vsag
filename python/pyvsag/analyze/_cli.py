@@ -1089,24 +1089,48 @@ def _hdf5_metrics():
     return _HDF5_METRICS
 
 
-def _protect_hdf5_backing_file(args, dataset, name):
-    """Protect the file that backs HDF5 dataset ``name`` from ``--output`` and ``--save-gt``.
+def _hdf5_storage_files(dataset):
+    """Return the paths of every file that stores the data of HDF5 ``dataset``.
 
-    A dataset reached through an HDF5 external link lives in another file (for example
-    the original corpus a query split links its ``train`` to), so that file is protected
-    like the ``--dataset`` file itself.
+    That is the file holding the dataset (for a dataset reached through an external
+    link, the linked file), the raw files of external storage and the source files of
+    a virtual dataset. A relative storage path may be resolved against the working
+    directory or the directory of the holding file, so both candidates are returned.
     """
-    path = dataset.file.filename
-    option = "--dataset (%s in %s)" % (name, path)
-    try:
-        info = os.stat(path)
-    except OSError:
-        info = None
+    holder = dataset.file.filename
+    paths = [holder]
+    names = [entry[0] for entry in (dataset.external or ())]
+    if dataset.is_virtual:
+        names += [source.file_name for source in dataset.virtual_sources()]
+    for name in names:
+        name = os.fsdecode(name)
+        if name == ".":
+            continue
+        paths.append(name)
+        if not os.path.isabs(name):
+            paths.append(os.path.join(os.path.dirname(holder), name))
+    return paths
+
+
+def _protect_hdf5_backing_file(args, dataset, name):
+    """Protect the files that store HDF5 dataset ``name`` from ``--output`` and ``--save-gt``.
+
+    A dataset can live outside the ``--dataset`` file: behind an external link (for
+    example the original corpus a query split links its ``train`` to), in external raw
+    storage or in the sources of a virtual dataset. Those files are protected like the
+    ``--dataset`` file itself.
+    """
     protected = getattr(args, "protected_inputs", None)
-    if protected is not None:
-        protected.append((option, path, info))
-    if isinstance(args.save_groundtruth_path, _SaveDestination):
-        args.save_groundtruth_path.protect(option, path)
+    for path in _hdf5_storage_files(dataset):
+        option = "--dataset (%s in %s)" % (name, path)
+        try:
+            info = os.stat(path)
+        except OSError:
+            info = None
+        if protected is not None:
+            protected.append((option, path, info))
+        if isinstance(args.save_groundtruth_path, _SaveDestination):
+            args.save_groundtruth_path.protect(option, path)
 
 
 def _analyze_dataset(index, args, stats, info):
