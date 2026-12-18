@@ -245,7 +245,7 @@ describe('check-doc-snippets error and fallback handling', () => {
                 ].join('\n')
             );
             const slowCompiler = path.join(root, 'slow-cxx.sh');
-            writeFileSync(slowCompiler, '#!/bin/sh\nsleep 5\n', 'utf8');
+            writeFileSync(slowCompiler, '#!/bin/sh\ntrap "" TERM\nsleep 5\n', 'utf8');
             chmodSync(slowCompiler, 0o755);
 
             const asyncResult = await checkDocSnippets({

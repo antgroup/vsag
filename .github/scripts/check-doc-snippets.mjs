@@ -250,7 +250,8 @@ export function checkPythonSnippets(
         input: JSON.stringify(payload),
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
-        timeout: timeoutMs
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL'
     });
     if (result.error?.code === 'ETIMEDOUT') {
         return [`python syntax check timed out after ${timeoutMs}ms with ${python}`];
@@ -279,7 +280,7 @@ function compileArgs(includeDir, file) {
     return [...CPP_FLAGS, '-isystem', includeDir, file];
 }
 
-function runAsync(command, args, { timeoutMs = SUBPROCESS_TIMEOUT_MS } = {}) {
+function runAsync(command, args, { timeoutMs = SUBPROCESS_TIMEOUT_MS, killGraceMs = 250 } = {}) {
     return new Promise(resolve => {
         const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         let output = '';
@@ -292,7 +293,7 @@ function runAsync(command, args, { timeoutMs = SUBPROCESS_TIMEOUT_MS } = {}) {
                       child.kill('SIGTERM');
                       killTimer = setTimeout(() => {
                           child.kill('SIGKILL');
-                      }, 1000);
+                      }, killGraceMs);
                       killTimer.unref?.();
                   }, timeoutMs)
                 : null;
@@ -400,7 +401,8 @@ export function compileCppSnippetsSync(
             const res = spawnSync(compiler, compileArgs(resolvedIncludeDir, file), {
                 encoding: 'utf8',
                 maxBuffer: 16 * 1024 * 1024,
-                timeout: timeoutMs
+                timeout: timeoutMs,
+                killSignal: 'SIGKILL'
             });
             if (res.error?.code === 'ETIMEDOUT') {
                 errors.push(
