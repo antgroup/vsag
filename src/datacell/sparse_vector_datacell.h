@@ -114,6 +114,18 @@ public:
     Prefetch(InnerIdType id) override {};
 
     void
+    Flush() override {
+        // Commit boundary for the variable-record payload: SparseVectorDataCell
+        // supports deferred-write IOs (async_io), so a Flush that resolved to
+        // the inherited no-op would let callers such as the MCI force-removal
+        // preflight (hgraph_mci.cpp) pass with a dirty payload and expose a
+        // deferred writeback error only after clique mutation started. Drain
+        // the payload IO now and latch hard failures; no-op for in-memory
+        // payload IOs (ByteIO::Flush / HasFlushPendingWrites).
+        layout_.Payload().Flush();
+    }
+
+    void
     ExportModel(const FlattenInterfacePtr& other) const override {
         std::stringstream ss;
         IOStreamWriter writer(ss);

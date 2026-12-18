@@ -95,6 +95,12 @@ auto result = index->KnnSearch(
 `file_path`。文件型 `rerank_io` 未设置 `file_path` 时，VSAG 使用
 `<term_io.file_path>.rerank`。
 
+使用 `async_io` 时，被确认的写入尚未落盘：后端把 flush 推迟到第一次经同一索引
+对象进行的读取（或 VSAG 在发布索引变更结果前执行的显式提交边界）。延迟写回错误
+在该边界上报，而不是在写入调用本身。进程在没有任何后续读取的情况下退出时，该
+策略不会 flush 最后的写入，磁盘状态只有经过上述边界后才算最终——需要落盘保证时，
+请依赖搜索、序列化/反序列化往返或变更提交边界，而不是进程退出。
+
 `rerank_type: "fp16"` 要求 `use_reorder: true`，并支持与 `fp32` 相同的重排 I/O 和布局
 选项。`rerank_layout > 0` 要求 `use_reorder: true`。`rerank_type: "dmq8"` 要求
 `rerank_layout: 0`，并使用默认的 `block_memory_io` 重排后端。

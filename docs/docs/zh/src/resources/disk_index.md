@@ -64,6 +64,13 @@ HGraph 把一个索引拆成若干个相互独立的 **cell（数据单元）**�
 | `uring_io` | 磁盘（Linux io_uring） | 是 | 可选 io_uring 后端；需以 `ENABLE_LIBURING=ON` 构建，否则回退 `buffer_io` |
 | `reader_io` | 自定义 `Reader` | 否 | 加载期通过用户 `ReaderSet` 读取（如远程 / 对象存储） |
 
+### 异步写入持久化
+
+使用 `async_io`（或 `uring_io`）的 cell 不会在每次确认写入时立即落盘。通过同一索引对象读取、
+序列化（`Save`）、索引合并或其他显式提交边界会同步缓冲写入。因此，进程在缺少后续读取或提交边界
+的情况下退出或崩溃可能丢失最后的写入；延迟的回写错误（如 `ENOSPC`）也会在这些边界而非插入时
+暴露。若需要每次确认写入立即落盘，请对这些 cell 使用 `buffer_io` 或 `mmap_io`。
+
 每个 cell 通过一组扁平参数配置：`graph_io_type` / `graph_file_path`、`base_io_type` /
 `base_file_path`、`precise_io_type` / `precise_file_path`，以及 `raw_vector_io_type` /
 `raw_vector_file_path`。当对应的 `*_io_type` 为磁盘型（`buffer_io`、`mmap_io`、`async_io`）时，
@@ -165,6 +172,11 @@ direct IO，并针对实际负载对比两种模式。
   上实测 `uring_io` 与 `async_io`，不要假定其中一个始终更快。
 - **预热页缓存。** 对 `mmap_io` 的 cell，加载后先做一次预热（如顺序读一遍文件、或跑一轮预热
   查询），避免最初的查询承担冷未命中延迟。
+- **`async_io` 延迟写入持久化。** 使用 `async_io`（或 `uring_io`）的 cell 不会把每次确认写入立即
+  落盘：缓冲写入在下一次通过同一索引对象读取时以读驱动的 `fdatasync` 提交，或在显式提交边界
+  （如序列化 `Save`、索引合并、以及库内其他提交路径）处提交。因此，进程在缺少后续读取或提交边界
+  的情况下退出或崩溃可能丢失最后的写入；延迟的回写错误（如 `ENOSPC`）也会在这些边界处而非插入后
+  立即暴露。若需要每次确认写入立即落盘，请对这些 cell 使用 `buffer_io`（或 `mmap_io`）。
 - **规划文件路径与生命周期。** 磁盘型 cell 会写入你提供的 `*_file_path`；请放在快速、专用、
   容量足够的卷上，并在重建时清理陈旧文件。索引的序列化与加载走常规
   [序列化格式](../advanced/serialization.md) API，后端文件随之管理。

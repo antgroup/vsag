@@ -273,7 +273,9 @@ LabelTable::TrimUnusedSlots(uint64_t valid_count) {
 }
 
 void
-LabelTable::MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map) {
+LabelTable::MergeOther(const LabelTablePtr& other,
+                       const IdMapFunction& id_map,
+                       const std::function<void()>& before_publish) {
     //            -- Lock order --
     //  1) Snapshot `other` under its lock (delete-then-storage).
     //  2) Reserve space once under our lock, then for each source row:
@@ -323,6 +325,12 @@ LabelTable::MergeOther(const LabelTablePtr& other, const IdMapFunction& id_map) 
     }();
 
     // -- 3. Per-element: callback outside lock, write inside lock --
+    // before_publish runs outside any lock; re-entrant reads are safe.
+    // A caller may finish committing copied records here, after the label snapshot and
+    // capacity preparation but before any incoming label becomes externally visible.
+    if (before_publish) {
+        before_publish();
+    }
     for (uint64_t i = 0; i < other_size_u; ++i) {
         // Callback runs outside any lock; re-entrant reads are safe.
         LabelType new_label = std::get<1>(id_map(other_labels[i]));

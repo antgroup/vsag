@@ -1525,12 +1525,30 @@ HGraph::build_mci_clique_index(const void* vectors) {
             std::atomic<uint64_t> seed_cursor{0};
             std::vector<std::future<void>> futures;
             futures.reserve(active_thread_count);
-            for (uint64_t thread_id = 0; thread_id < active_thread_count; ++thread_id) {
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(
-                    worker, thread_id, std::cref(batch_seeds), std::ref(seed_cursor)));
+            std::exception_ptr first_exception = nullptr;
+            try {
+                for (uint64_t thread_id = 0; thread_id < active_thread_count; ++thread_id) {
+                    futures.emplace_back(this->thread_pool_->GeneralEnqueue(
+                        worker, thread_id, std::cref(batch_seeds), std::ref(seed_cursor)));
+                }
+            } catch (...) {
+                first_exception = std::current_exception();
             }
+            // Every submitted worker captures seed_cursor, batch_seeds and thread_cliques.
+            // Drain all of them before unwinding - a deferred flush failure surfacing from
+            // solve_seed must not leave siblings running against this scope - then rethrow
+            // the first failure (submission error or worker error).
             for (auto& future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (...) {
+                    if (first_exception == nullptr) {
+                        first_exception = std::current_exception();
+                    }
+                }
+            }
+            if (first_exception != nullptr) {
+                std::rethrow_exception(first_exception);
             }
             for (const auto& one_thread_cliques : thread_cliques) {
                 for (const auto& clique : one_thread_cliques) {
@@ -2543,15 +2561,34 @@ MciIncrementalAddExecutor::Run(const HGraph::AddBatch& batch,
                     plan_incremental_mci_clique(view, knn_ids, visible_total, degree_target, plan);
                 }
             };
+            std::exception_ptr first_worker_error = nullptr;
             for (uint64_t worker_id = 0; worker_id < workers_here; ++worker_id) {
-                if (hgraph_.thread_pool_ != nullptr) {
-                    workers.emplace_back(hgraph_.thread_pool_->GeneralEnqueue(plan_one_row));
-                } else {
-                    workers.emplace_back(std::async(std::launch::async, plan_one_row));
+                try {
+                    if (hgraph_.thread_pool_ != nullptr) {
+                        workers.emplace_back(hgraph_.thread_pool_->GeneralEnqueue(plan_one_row));
+                    } else {
+                        workers.emplace_back(std::async(std::launch::async, plan_one_row));
+                    }
+                } catch (...) {
+                    first_worker_error = std::current_exception();
+                    break;
                 }
             }
+            // Every submitted task captures this scope: next_row, plans, and the frozen read
+            // view die with the block below. Drain all workers even when one already failed -
+            // an early exit would let sibling tasks access the destroyed scope - and only
+            // then rethrow the first failure (submission error or deferred flush error).
             for (auto& worker : workers) {
-                worker.get();
+                try {
+                    worker.get();
+                } catch (...) {
+                    if (first_worker_error == nullptr) {
+                        first_worker_error = std::current_exception();
+                    }
+                }
+            }
+            if (first_worker_error != nullptr) {
+                std::rethrow_exception(first_worker_error);
             }
         }
         const auto phase_t1 = std::chrono::steady_clock::now();
@@ -2708,6 +2745,34 @@ HGraph::force_remove_with_mci(const std::vector<int64_t>& ids) {
     // Same lock order as Add: mutation serialization, then vector-ID lifetime protection.
     std::unique_lock<std::mutex> mutation_lock(this->mci_mutation_mutex_);
     std::unique_lock<std::shared_mutex> force_lock(this->force_remove_mutex_);
+    // Commit-before-destroy, matching the non-MCI FORCE_REMOVE path: with the
+    // exclusive force-remove lock held, no Add/UpdateVector can arm a new
+    // deferred write behind this flush before clique deletion starts moving
+    // rows. A deferred ENOSPC/EIO must latch while every label, code row and
+    // clique is still intact, not after CommitDelete has already retired
+    // cliques. The disk-backed graphs are flushed under the same mutation
+    // locks: with support_force_remove and graph_io_type=async_io a previous
+    // graph insertion can leave deferred EDGE writes even when every code
+    // store is clean - force_remove_one reads the graph after CommitDelete
+    // has already retired cliques, so a pending graph sync error must latch
+    // here, before clique state changes and original labels go stale.
+    // In-memory and already-committed stores no-op (GraphInterface::Flush).
+    {
+        std::shared_lock<std::shared_mutex> codes_lock(this->persistent_codes_mutex_);
+        if (this->basic_flatten_codes_ != nullptr) {
+            this->basic_flatten_codes_->Flush();
+        }
+        if (this->high_precise_codes_ != nullptr) {
+            this->high_precise_codes_->Flush();
+        }
+        if (this->raw_vector_ != nullptr) {
+            this->raw_vector_->Flush();
+        }
+    }
+    this->bottom_graph_->Flush();
+    for (const auto& route_graph : this->route_graphs_) {
+        route_graph->Flush();
+    }
     const auto old_total = this->total_count_.load();
     Vector<std::pair<InnerIdType, int64_t>> targets(this->allocator_);
     {

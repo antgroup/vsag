@@ -1032,13 +1032,31 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
         if (this->thread_pool_ != nullptr and thread_count > 1) {
             std::vector<std::future<void>> futures;
             futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(get_vec_func, begin, end));
+            std::exception_ptr error;
+            try {
+                for (int64_t i = 0; i < thread_count; ++i) {
+                    const auto begin = i * item_per_thread;
+                    const auto end = std::min(begin + item_per_thread, count);
+                    futures.emplace_back(
+                        this->thread_pool_->GeneralEnqueue(get_vec_func, begin, end));
+                }
+            } catch (...) {
+                error = std::current_exception();
             }
+            // Every submitted task captures this scope. Drain all of them before
+            // unwinding, including when submission or a worker's queued flush has
+            // already failed.
             for (auto& future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (...) {
+                    if (error == nullptr) {
+                        error = std::current_exception();
+                    }
+                }
+            }
+            if (error != nullptr) {
+                std::rethrow_exception(error);
             }
         } else {
             get_vec_func(0, count);
@@ -1056,13 +1074,31 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
         if (this->thread_pool_ != nullptr and thread_count > 1) {
             std::vector<std::future<void>> futures;
             futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(this->thread_pool_->GeneralEnqueue(get_attr_func, begin, end));
+            std::exception_ptr error;
+            try {
+                for (int64_t i = 0; i < thread_count; ++i) {
+                    const auto begin = i * item_per_thread;
+                    const auto end = std::min(begin + item_per_thread, count);
+                    futures.emplace_back(
+                        this->thread_pool_->GeneralEnqueue(get_attr_func, begin, end));
+                }
+            } catch (...) {
+                error = std::current_exception();
             }
+            // Every submitted task captures this scope. Drain all of them before
+            // unwinding, including when submission or a worker's queued flush has
+            // already failed.
             for (auto& future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (...) {
+                    if (error == nullptr) {
+                        error = std::current_exception();
+                    }
+                }
+            }
+            if (error != nullptr) {
+                std::rethrow_exception(error);
             }
         } else {
             get_attr_func(0, count);
@@ -1082,14 +1118,31 @@ InnerIndexInterface::get_data_by_ids_with_flag(const int64_t* ids,
         if (this->thread_pool_ != nullptr and thread_count > 1) {
             std::vector<std::future<void>> futures;
             futures.reserve(thread_count);
-            for (int64_t i = 0; i < thread_count; ++i) {
-                const auto begin = i * item_per_thread;
-                const auto end = std::min(begin + item_per_thread, count);
-                futures.emplace_back(
-                    this->thread_pool_->GeneralEnqueue(get_extra_info_func, begin, end));
+            std::exception_ptr error;
+            try {
+                for (int64_t i = 0; i < thread_count; ++i) {
+                    const auto begin = i * item_per_thread;
+                    const auto end = std::min(begin + item_per_thread, count);
+                    futures.emplace_back(
+                        this->thread_pool_->GeneralEnqueue(get_extra_info_func, begin, end));
+                }
+            } catch (...) {
+                error = std::current_exception();
             }
+            // Every submitted task captures this scope. Drain all of them before
+            // unwinding, including when submission or a worker's queued flush has
+            // already failed.
             for (auto& future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (...) {
+                    if (error == nullptr) {
+                        error = std::current_exception();
+                    }
+                }
+            }
+            if (error != nullptr) {
+                std::rethrow_exception(error);
             }
         } else {
             get_extra_info_func(0, count);

@@ -528,6 +528,30 @@ IVF::GetNumElements() const {
 
 void
 IVF::Merge(const std::vector<MergeUnit>& merge_units) {
+    // Commit-before-publish, whole-operation preflight: flush EVERY source's
+    // deferred bucket/precise/reorder writes before the destination mutates
+    // anything, including its own Unpack. With lazy fdatasync an async_io
+    // source can finish Add with dirty stores; if source A merged cleanly and
+    // source B then reported a deferred ENOSPC mid-merge, A's labels and
+    // total_elements_ would already have advanced while fill_location_map()
+    // never ran - CalcDistanceById would then index location_map_ beyond its
+    // old size for A's labels, and a PQFastScan destination would stay
+    // unpacked. A throw here leaves both the destination and every source
+    // untouched. In-memory and already-committed stores no-op. The
+    // destination's own stores are flushed the same way: a previously
+    // latched async-bucket error in the destination must surface before
+    // Unpack or any label publication, not midway through unpacking a
+    // dirty PQFastScan destination or after incoming labels went live.
+    this->bucket_->Flush();
+    if (precise_bucket_ != nullptr) {
+        this->precise_bucket_->Flush();
+    }
+    if (reorder_codes_ != nullptr) {
+        this->reorder_codes_->Flush();
+    }
+    for (const auto& unit : merge_units) {
+        this->preflight_merge_source(unit);
+    }
     this->bucket_->Unpack();
     if (precise_bucket_ != nullptr) {
         this->precise_bucket_->Unpack();
@@ -539,6 +563,36 @@ IVF::Merge(const std::vector<MergeUnit>& merge_units) {
     this->bucket_->Package();
     if (precise_bucket_ != nullptr) {
         this->precise_bucket_->Package();
+    }
+    // Commit-before-return: the preflight above only covers writes that
+    // existed before the merge loop. BucketDataCell::MergeOther then writes
+    // NEW destination rows (async_io defers their flush), fill_location_map
+    // publishes in-memory IDs and Package performs no compensating read, so
+    // an unobserved writeback failure could otherwise outlive a Merge that
+    // already reported success - a subsequent first read would surface the
+    // deferred EIO with no way to map it back to this operation. Draining
+    // the destination's own stores here keeps every published label on top
+    // of committed rows. No-op for in-memory and clean stores.
+    this->bucket_->Flush();
+    if (this->precise_bucket_ != nullptr) {
+        this->precise_bucket_->Flush();
+    }
+    if (this->reorder_codes_ != nullptr) {
+        this->reorder_codes_->Flush();
+    }
+}
+
+void
+IVF::preflight_merge_source(const MergeUnit& unit) {
+    check_merge_illegal(unit);
+    const auto other_index = std::dynamic_pointer_cast<IVF>(
+        std::dynamic_pointer_cast<IndexImpl<IVF>>(unit.index)->GetInnerIndex());
+    other_index->bucket_->Flush();
+    if (other_index->precise_bucket_ != nullptr) {
+        other_index->precise_bucket_->Flush();
+    }
+    if (other_index->reorder_codes_ != nullptr) {
+        other_index->reorder_codes_->Flush();
     }
 }
 
@@ -567,10 +621,23 @@ IVF::ExportModel(const IndexCommonParam& param) const {
 
 void
 IVF::merge_one_unit(const MergeUnit& unit) {
-    check_merge_illegal(unit);
     const auto other_index = std::dynamic_pointer_cast<IVF>(
         std::dynamic_pointer_cast<IndexImpl<IVF>>(unit.index)->GetInnerIndex());
     auto bucket_bias = static_cast<InnerIdType>(this->total_elements_ * this->buckets_per_data_);
+    // Commit-before-publish: sources were flushed wholesale by
+    // preflight_merge_source before the destination Unpack/merge loop ran, so
+    // a deferred writeback error can no longer surface halfway through this
+    // unit's label publication and bucket copy. This per-unit flush stays as
+    // a second barrier for callers invoking merge_one_unit semantics
+    // directly through Merge only (no external callers) - kept to make the
+    // boundary local and explicit rather than relies on the preflight above.
+    other_index->bucket_->Flush();
+    if (other_index->precise_bucket_ != nullptr) {
+        other_index->precise_bucket_->Flush();
+    }
+    if (other_index->reorder_codes_ != nullptr) {
+        other_index->reorder_codes_->Flush();
+    }
     this->label_table_->MergeOther(other_index->label_table_, unit.id_map_func);
     other_index->bucket_->Unpack();
     this->bucket_->MergeOther(other_index->bucket_, bucket_bias);

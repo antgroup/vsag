@@ -26,6 +26,7 @@
 
 #include "datacell/flatten_interface.h"
 #include "impl/heap/standard_heap.h"
+#include "impl/logger/logger.h"
 #include "impl/query_computer_pool.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "impl/searcher/distance_early_stop.h"
@@ -246,6 +247,7 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
     std::vector<SPSCQueue<SearchTask, 1024>> queues(num_threads);
 
     std::atomic<uint32_t> num_points{0};
+    std::atomic<bool> worker_failed{false};
 
     auto task = [&](uint64_t thread_id) {
         auto worker_computer = flatten->FactoryComputer(query);
@@ -257,11 +259,20 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
                 if (distances == nullptr) {
                     break;
                 }
-                if (inner_search_param.enable_rabitq_one_bit_search) {
-                    flatten->QueryWithDistanceLowerBound(
-                        distances, lower_bounds, worker_computer, ids, count, ctx);
-                } else {
-                    flatten->Query(distances, worker_computer, ids, count, ctx);
+                try {
+                    if (inner_search_param.enable_rabitq_one_bit_search) {
+                        flatten->QueryWithDistanceLowerBound(
+                            distances, lower_bounds, worker_computer, ids, count, ctx);
+                    } else {
+                        flatten->Query(distances, worker_computer, ids, count, ctx);
+                    }
+                } catch (...) {
+                    // Mark the failure before exiting so the counting loop below stops
+                    // waiting for this chunk's num_points update and drains the workers
+                    // instead of spinning forever. The exception stays stored in the
+                    // packaged task, shutdown_workers() propagates it after joining.
+                    worker_failed.store(true, std::memory_order_release);
+                    throw;
                 }
                 num_points.fetch_add(count, std::memory_order_release);
             } else {
@@ -272,8 +283,91 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
 
     std::vector<std::future<void>> futures;
     futures.reserve(num_threads);
-    for (uint64_t i = 0; i < num_threads; i++) {
-        futures.emplace_back(pool->GeneralEnqueue(task, i));
+
+    // The queued fdatasync inside GetNeighbors/Query can throw after the workers are
+    // already polling this stack frame's queues. Drain every worker by sending the poison
+    // pills and joining all futures before unwinding, otherwise the futures destruct without
+    // joining while the workers still reference the queues allocated above. A worker whose
+    // flatten->Query threw stores the exception in its packaged task, so future.get()
+    // rethrows; catch each join individually so a failing worker never skips the joins of its
+    // siblings, and rethrow the first worker-side error only after all joins finished. When
+    // the drain runs from WorkerJoinGuard during exception unwinding, the captured error is
+    // dropped in favor of the exception already in flight.
+    auto shutdown_workers = [&queues, &futures, num_threads]() {
+        for (uint64_t i = 0; i < num_threads; i++) {
+            queues[i].Push({nullptr, nullptr, nullptr, 0});
+        }
+        std::exception_ptr first_worker_error;
+        std::string first_worker_message;
+        for (auto& future : futures) {
+            try {
+                future.get();
+            } catch (const std::exception& e) {
+                // The e.what() copy and the logger call can both throw (bad_alloc, a
+                // throwing sink); deferring the message to after the loop keeps any such
+                // failure from skipping the joins of the remaining workers.
+                if (first_worker_error == nullptr) {
+                    first_worker_error = std::current_exception();
+                    try {
+                        first_worker_message = e.what();
+                    } catch (...) {
+                        first_worker_message.clear();
+                    }
+                }
+            } catch (...) {
+                if (first_worker_error == nullptr) {
+                    first_worker_error = std::current_exception();
+                }
+            }
+        }
+        if (first_worker_error != nullptr) {
+            // Logging happens only after every worker has joined; a throwing logger here can
+            // no longer strand live workers on destroyed queues and buffers. The logger sink
+            // is user-extensible (Options::set_logger) and the concatenation allocates, so
+            // guard the call itself too: a logging failure must never preempt the real
+            // worker error that propagates right below. The message may be empty when the
+            // copy failed - the exception still propagates.
+            try {
+                if (not first_worker_message.empty()) {
+                    logger::error("parallel search worker failed: " + first_worker_message);
+                }
+            } catch (...) {
+            }
+            std::rethrow_exception(first_worker_error);
+        }
+    };
+    struct WorkerJoinGuard {
+        decltype(shutdown_workers)& drain;
+        bool released = false;
+        ~WorkerJoinGuard() noexcept {
+            // Runs only when an exception is already unwinding this frame: the worker error
+            // would be lost to std::terminate if rethrown here, so join and swallow instead.
+            if (not released) {
+                try {
+                    drain();
+                } catch (...) {
+                }
+            }
+        }
+    } worker_join_guard{shutdown_workers};
+
+    // Latched poll of the worker-failure flag: once a worker failed, no later hop should
+    // hand it new work; the coordinator exits through the normal shutdown path instead.
+    bool worker_poll_failed = false;
+
+    // A worker-side dump of the queues must also unwind from this frame. If a GeneralEnqueue
+    // fails mid-submission, already-launched workers keep polling the stack queues: hand the
+    // still-armed guard to the unwinding path (it joins everyone and swallows worker errors),
+    // so this catch never drains the futures itself - draining here and then letting the
+    // guard drain again would call get() on already-consumed futures.
+    try {
+        for (uint64_t i = 0; i < num_threads; i++) {
+            futures.emplace_back(pool->GeneralEnqueue(task, i));
+        }
+    } catch (...) {
+        // The rethrown submission error unwinds through ~WorkerJoinGuard, which sends the
+        // poison pills and joins the partial worker set exactly once.
+        throw;
     }
 
     // Neighbors rejected by the filter are deferred rather than dropped: when the queue runs dry
@@ -380,7 +474,19 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
 
         // Pair with every worker completion release before consuming its distance writes.
         // A relaxed observation of the count does not publish those buffers on ARM.
+        // A worker that failed before its num_points update keeps the loop from ever
+        // reaching the target, so a false sample escapes the wait and the frame unwinds
+        // through the normal shutdown path, which propagates the worker's stored error
+        // without ever consuming the incomplete distance buffer.
+        bool failed_worker = false;
         while (num_points.load(std::memory_order_acquire) < count_no_visited) {
+            if (not worker_poll_failed) {
+                worker_poll_failed = worker_failed.load(std::memory_order_acquire);
+            }
+            if (worker_poll_failed) {
+                failed_worker = true;
+                break;
+            }
             if (offset >= count_no_visited) {
                 CpuRelax();
                 continue;
@@ -405,6 +511,9 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
             num_points.fetch_add(remaining_work, std::memory_order_release);
             offset += remaining_work;
         };
+        if (failed_worker) {
+            break;
+        }
 
         for (uint64_t i = 0; i < count_no_visited; i++) {
             dist = line_dists[i];
@@ -495,12 +604,11 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
         }
     }
 
-    for (uint64_t i = 0; i < num_threads; i++) {
-        queues[i].Push({nullptr, nullptr, nullptr, 0});
-    }
-    for (auto& future : futures) {
-        future.get();
-    }
+    // Release the guard first: shutdown_workers() rethrows the first worker error on the
+    // normal path, and the destructor must not drain a second time (future.get() on an
+    // already-retrieved future is undefined behavior).
+    worker_join_guard.released = true;
+    shutdown_workers();
 
     if (ctx != nullptr and ctx->stats != nullptr) {
         ctx->stats->dist_cmp.fetch_add(dist_cmp, std::memory_order_relaxed);

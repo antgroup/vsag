@@ -243,6 +243,16 @@ public:
     MergeOther(const BucketInterfacePtr& other, InnerIdType bias) override;
 
     void
+    Flush() override {
+        // Forward to every bucket IO: NonContinuousIO (async/buffer/mmap/uring)
+        // flushes its physical backend's pending buffered writes; in-memory
+        // IOs no-op inside ByteIO::Flush.
+        for (BucketIdType bucket_id = 0; bucket_id < this->bucket_count_; ++bucket_id) {
+            this->datas_[bucket_id].Flush();
+        }
+    }
+
+    void
     Serialize(StreamWriter& writer) override;
 
     void

@@ -72,6 +72,24 @@ public:
         return external_supplement_ != nullptr and external_supplement_->SupplementInMemory();
     }
 
+    // GraphInterface::Flush would be a silent no-op here, yet this cell is
+    // the component that drives the external supplement commit
+    // (WriteSupplement + FlushSupplement). HGraph assigns bottom_graph_ =
+    // rabitq_fused_datacell_ in the fused configuration, so the merge
+    // preflight, force removal and MCI preflight added for deferred graph
+    // stores would all resolve to that no-op. Today the supplement happens
+    // to be drained through the undocumented aliasing with
+    // basic_flatten_codes_ (the same RaBitQSplitDataCell instance); forward
+    // the boundary explicitly so any future configuration in which the
+    // fused cell is the sole path to a disk-backed supplement store still
+    // commits it before the caller mutates destination state.
+    void
+    Flush() override {
+        if (external_supplement_ != nullptr) {
+            external_supplement_->FlushSupplement();
+        }
+    }
+
     void
     ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const override;
 
@@ -330,6 +348,15 @@ public:
     OneBitCodeSize() const {
         return one_bit_code_size_;
     }
+
+    // Publish only the in-memory fields of a node whose supplement record
+    // was already committed through WriteSupplement/FlushSupplement. Used by
+    // SetNodeCodes after the durable commit succeeded: it must not touch the
+    // external supplement again, otherwise the second buffered pwrite would
+    // re-arm the lazy flush and re-introduce a post-commit failure window
+    // with no recovery copy left.
+    void
+    PublishCodes(InnerIdType id, uint32_t cluster_id, const uint8_t* one_bit_code);
 
 private:
     static void

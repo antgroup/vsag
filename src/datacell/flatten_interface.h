@@ -435,6 +435,18 @@ public:
         this->Prefetch(id);
     }
 
+    /// Synchronous durability boundary for disk-backed code stores whose
+    /// writes defer their flush (async_io). Flushes the pending buffered
+    /// writes now and latches hard failures, so callers can observe the
+    /// writeback error BEFORE publishing a rebuilt store (Tune), before
+    /// destructive removal steps (force removal), or before merging source
+    /// state into a destination (IVF merge). Defaulted to a no-op: in-memory
+    /// stores have no deferred state. Implementations that own multiple IO
+    /// objects must forward to all of them.
+    virtual void
+    Flush() {
+    }
+
     virtual void
     DiscardFilterCodes() {
     }

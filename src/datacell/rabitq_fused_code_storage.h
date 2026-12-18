@@ -43,6 +43,15 @@ public:
     DeserializeSupplement(StreamReader& reader, uint64_t expected_size) = 0;
     virtual bool
     SupplementInMemory() const = 0;
+    /// Synchronous commit boundary for replacement-style supplement updates
+    /// (SetNodeCodes with replacing=true): flush pending buffered writes of
+    /// the supplement store now and latch hard failures, BEFORE the caller
+    /// discards its recovery copy. Defaulted to a no-op: in-memory stores have
+    /// no deferred state, and overriding is only required for disk-backed
+    /// stores whose writes defer their flush.
+    virtual void
+    FlushSupplement() {
+    }
 };
 
 struct RaBitQFusedCodeView {

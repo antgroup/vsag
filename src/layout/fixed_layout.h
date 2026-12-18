@@ -84,6 +84,14 @@ public:
         io_->Write(codes, GetByteSize(count), GetOffset(begin_id));
     }
 
+    /// Synchronous durability boundary for replacement-style updates that
+    /// must not discard their recovery copy until the new record is durable.
+    /// No-op for in-memory IOs; see ByteIO::Flush.
+    void
+    Flush() {
+        io_->Flush();
+    }
+
     bool
     Read(InnerIdType id, uint8_t* code) const {
         return io_->Read(code_size_, GetOffset(id), code);

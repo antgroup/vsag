@@ -72,6 +72,26 @@ The IO backends you can assign to a cell:
 | `uring_io` | Disk (Linux io_uring) | Yes | Optional io_uring backend; requires a build with `ENABLE_LIBURING=ON`, otherwise falls back to `buffer_io` |
 | `reader_io` | Custom `Reader` | No | Read through a user `ReaderSet` at load time (e.g. remote / object storage) |
 
+### Async write durability
+
+Cells on `async_io` (or `uring_io`) do not flush every acknowledged write to disk immediately.
+A read through the same index object, serialization (`Save`), merging, or another explicit
+commit boundary synchronizes the buffered writes. A process that exits or crashes without
+a later read or commit boundary can lose its last writes, and delayed writeback errors
+such as `ENOSPC` surface at those boundaries rather than during insertion. If every
+acknowledged write must reach stable storage immediately, use `buffer_io` or `mmap_io`
+for those cells.
+
+### Async write durability
+
+Cells on `async_io` (or `uring_io`) do not flush every acknowledged write to disk immediately.
+A read through the same index object, serialization (`Save`), merging, or another explicit
+commit boundary synchronizes the buffered writes. A process that exits or crashes without
+a later read or commit boundary can lose its last writes, and delayed writeback errors
+such as `ENOSPC` surface at those boundaries rather than during insertion. If every
+acknowledged write must reach stable storage immediately, use `buffer_io` or `mmap_io`
+for those cells.
+
 Each cell is wired with a flat pair of build parameters: `graph_io_type` / `graph_file_path`,
 `base_io_type` / `base_file_path`, `precise_io_type` / `precise_file_path`, and
 `raw_vector_io_type` / `raw_vector_file_path`. A `*_file_path` is **required** whenever the
@@ -181,6 +201,14 @@ only a bounded number of reads per query rather than one read per hop.
   `async_io` with the target kernel, queue depth, and SSD rather than assuming one always wins.
 - **Warm the page cache** for `mmap_io` cells after load (e.g. a sequential read of the file,
   or a warm-up query pass) so early queries do not pay cold-miss latency.
+- **`async_io` defers write durability.** A cell on `async_io` (or `uring_io`) does not flush every
+  acknowledged write to disk immediately: buffered writes are committed by a read-driven
+  `fdatasync` on the next read through the same index object, or at an explicit commit boundary
+  such as serialization (`Save`), merging, or the library's other commit paths. A process that
+  exits or crashes without a later read or commit boundary can therefore lose its last writes,
+  and delayed writeback errors (e.g. `ENOSPC`) surface at those boundaries instead of right after
+  insertion. If every acknowledged write must reach stable storage immediately, use `buffer_io`
+  (or `mmap_io`) for those cells.
 - **Plan file paths and lifecycle.** Disk-backed cells write to the `*_file_path` you supply;
   place them on a fast, dedicated volume with enough space for the precise copy, and clean up
   stale files when rebuilding. Serialize and load the index through the normal

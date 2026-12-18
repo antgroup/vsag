@@ -806,6 +806,24 @@ HGraphFGIM::Merge(HGraph& destination,
             const auto merged = offsets[i] + local;
             source.GetVectorByInnerId(local, vector.data());
             destination.insert_persistent_codes_unlocked(vector.data(), merged);
+        }
+    }
+    // Publish no new label or total count until every copied code store commits.
+    // A failed flush therefore leaves the incoming rows unpublished.
+    destination.basic_flatten_codes_->Flush();
+    if (destination.high_precise_codes_ != nullptr) {
+        destination.high_precise_codes_->Flush();
+    }
+    if (destination.raw_vector_ != nullptr) {
+        destination.raw_vector_->Flush();
+    }
+    for (uint64_t i = 0; i < sources.size(); ++i) {
+        const auto& source = *sources[i];
+        if (&source == &destination) {
+            continue;
+        }
+        for (InnerIdType local = 0; local < source.GetNumElements(); ++local) {
+            const auto merged = offsets[i] + local;
             destination.label_table_->Insert(merged, labels[merged]);
         }
     }
@@ -822,6 +840,16 @@ HGraphFGIM::Merge(HGraph& destination,
     RebuildUpperLayers(destination);
     if (statistics != nullptr) {
         statistics->upper_seconds = lap();
+    }
+    // Drain the final disk-backed graph rewrites before returning: with
+    // graph_io_type=async_io both WriteBottomGraph and RebuildUpperLayers
+    // leave deferred adjacency writes. Merge must not report success while
+    // a later first-read flush can still surface an unobserved writeback
+    // failure for rows that are already published and searchable, with no
+    // operation left to attribute it to. No-op for in-memory graph IOs.
+    destination.bottom_graph_->Flush();
+    for (const auto& route_graph : destination.route_graphs_) {
+        route_graph->Flush();
     }
 }
 
