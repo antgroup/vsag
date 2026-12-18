@@ -138,13 +138,14 @@ def load(key, rows, k, prog):
     return ids, distances
 
 
-def store(key, src_path, prog):
+def store(key, src_path, prog, expected=None):
     """Copy the ground truth file ``src_path`` into the cache atomically.
 
     The file is written under a temporary name in the cache directory and
     moved into place with :func:`os.replace`, so a reader never sees a partial
     entry. An unwritable cache directory is reported as a warning and otherwise
-    ignored.
+    ignored. With ``expected`` (an ``os.stat_result``), the opened file must be
+    that file, so a path another writer replaced meanwhile is never cached.
     """
     directory = cache_dir()
     target = os.path.join(directory, key + ".gt")
@@ -156,6 +157,16 @@ def store(key, src_path, prog):
         )
         with os.fdopen(descriptor, "wb") as out:
             with open(src_path, "rb") as source:
+                opened = os.fstat(source.fileno())
+                if expected is not None and (opened.st_dev, opened.st_ino) != (
+                    expected.st_dev,
+                    expected.st_ino,
+                ):
+                    sys.stderr.write(
+                        "%s: warning: %s was replaced after it was written; not writing the "
+                        "ground truth cache\n" % (prog, src_path)
+                    )
+                    return
                 shutil.copyfileobj(source, out)
             out.flush()
             os.fsync(out.fileno())

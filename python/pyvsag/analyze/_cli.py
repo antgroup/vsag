@@ -1097,7 +1097,12 @@ def _analyze(index, args):
                 if getattr(save_target, "published", None) is not None and (
                     _cache_inputs_storable(args)
                 ):
-                    _gt_cache.store(cache_key, os.fspath(save_target), _prog_name(args))
+                    _gt_cache.store(
+                        cache_key,
+                        os.fspath(save_target),
+                        _prog_name(args),
+                        expected=save_target.published,
+                    )
     if cache_hit and save_target is not None and isinstance(analysis, dict):
         _publish_cached_groundtruth(
             save_target, groundtruth[0], groundtruth[1], query_count, analysis

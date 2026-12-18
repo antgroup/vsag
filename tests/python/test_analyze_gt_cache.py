@@ -85,3 +85,23 @@ def test_store_load_round_trip_and_shape_check(tmp_path, monkeypatch, capsys):
     assert "ignoring corrupt ground truth cache" in capsys.readouterr().err
     assert not (tmp_path / "cache" / "key.gt").exists()
     assert _gt_cache.load("key", 2, 3, "pyvsag analyze") is None
+
+
+def test_store_skips_a_replaced_source(tmp_path, monkeypatch, capsys):
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("PYVSAG_CACHE_DIR", str(cache))
+    ids = np.array([[1, 2, 3]], dtype=np.int64)
+    distances = np.zeros((1, 3), dtype=np.float32)
+    source = tmp_path / "saved.gt"
+    write_groundtruth(str(source), ids, distances)
+    published = os.stat(str(source))
+    # Another writer replaces the published name with an equal-shaped result.
+    replacement = tmp_path / "other.gt"
+    write_groundtruth(str(replacement), ids + 10, distances)
+    os.replace(str(replacement), str(source))
+    _gt_cache.store("key", str(source), "pyvsag analyze", expected=published)
+    assert "was replaced after it was written" in capsys.readouterr().err
+    assert not (cache / "key.gt").exists()
+    assert [path.name for path in cache.iterdir()] == []
+    _gt_cache.store("key", str(source), "pyvsag analyze", expected=os.stat(str(source)))
+    np.testing.assert_array_equal(_gt_cache.load("key", 1, 3, "pyvsag analyze")[0], ids + 10)
