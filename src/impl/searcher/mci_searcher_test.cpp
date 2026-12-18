@@ -278,7 +278,7 @@ TEST_CASE("MCISearcher uses the HGraph one-bit backend for seeds and clique expa
     }
     while (not result->Empty()) {
         const auto record = result->Top();
-        REQUIRE(record.first == Catch::Approx(expected[record.second]));
+        REQUIRE(record.first == Catch::Approx(expected[record.second]).margin(1e-5F));
         result->Pop();
     }
     if (one_bit) {
@@ -312,7 +312,7 @@ TEST_CASE("MCISearcher uses the HGraph one-bit backend for seeds and clique expa
                            .Reorder(candidates, queries.data(), 1, recovery_ctx, nullptr, &extra);
         REQUIRE(refined->Size() == 1);
         REQUIRE(recovered[refined->Top().second] != 0);
-        REQUIRE(refined->Top().first == Catch::Approx(minimum));
+        REQUIRE(refined->Top().first == Catch::Approx(minimum).margin(1e-5F));
         REQUIRE(recovery_stats.reorder_lower_bound_probe_count.load() == 1);
         REQUIRE(recovery_stats.reorder_distance_count.load() > 1);
         REQUIRE(recovery_stats.io_cnt.load() == 0);

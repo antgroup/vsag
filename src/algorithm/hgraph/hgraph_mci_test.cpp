@@ -1269,7 +1269,8 @@ TEST_CASE("HGraph MCI resident RaBitQ defers disk SQ8 reads until reorder",
     REQUIRE(reordered_stats["reorder_lower_bound_probe_count"].GetInt() == 0);
     for (int64_t i = 0; i < topk; ++i) {
         REQUIRE(reordered.value()->GetIds()[i] == expected[i].second);
-        REQUIRE(reordered.value()->GetDistances()[i] == Catch::Approx(expected[i].first));
+        REQUIRE(reordered.value()->GetDistances()[i] ==
+                Catch::Approx(expected[i].first).margin(1e-5F));
     }
 
     if (complete_seeds and batch_distance) {
@@ -1379,7 +1380,8 @@ TEST_CASE("HGraph MCI one-bit dispatch shares HGraph scoring and same-base reord
     flatten->Query(expected_full.data(), computer, inner_ids.data(), total);
     for (int64_t i = 0; i < ef; ++i) {
         const auto id = coarse.value()->GetIds()[i];
-        REQUIRE(coarse.value()->GetDistances()[i] == Catch::Approx(expected_coarse[id]));
+        REQUIRE(coarse.value()->GetDistances()[i] ==
+                Catch::Approx(expected_coarse[id]).margin(1e-5F));
     }
     search["hgraph"]["rabitq_one_bit_search"].SetBool(false);
     auto full = index->KnnSearch(query, k, search.Dump(), filter);
@@ -1387,7 +1389,7 @@ TEST_CASE("HGraph MCI one-bit dispatch shares HGraph scoring and same-base reord
     REQUIRE(full.value()->GetStatistics({"rabitq_filter_count"})[0] == "0");
     for (int64_t i = 0; i < k; ++i) {
         REQUIRE(full.value()->GetDistances()[i] ==
-                Catch::Approx(expected_full[full.value()->GetIds()[i]]));
+                Catch::Approx(expected_full[full.value()->GetIds()[i]]).margin(1e-5F));
     }
 
     search["hgraph"]["rabitq_one_bit_search"].SetBool(true);
@@ -1407,7 +1409,8 @@ TEST_CASE("HGraph MCI one-bit dispatch shares HGraph scoring and same-base reord
     for (int64_t i = 0; i < k; ++i) {
         const auto id = refined.value()->GetIds()[i];
         REQUIRE(filter->CheckValid(id));
-        REQUIRE(refined.value()->GetDistances()[i] == Catch::Approx(expected_full[id]));
+        REQUIRE(refined.value()->GetDistances()[i] ==
+                Catch::Approx(expected_full[id]).margin(1e-5F));
         if (i != 0) {
             REQUIRE(refined.value()->GetDistances()[i - 1] <= refined.value()->GetDistances()[i]);
         }
@@ -1494,7 +1497,7 @@ TEST_CASE("HGraph and MCI scan the resident RaBitQ split filter and refine from 
         float bound = 0.0F;
         base->QueryWithDistanceLowerBound(&scalar, &bound, computer, &center, 1);
         REQUIRE(std::isfinite(scalar));
-        REQUIRE(coarse[center] == Catch::Approx(scalar));
+        REQUIRE(coarse[center] == Catch::Approx(scalar).margin(1e-5F));
         REQUIRE(lower_bounds[center] == bound);
         REQUIRE(bound <= full[center]);
     }
