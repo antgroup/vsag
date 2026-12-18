@@ -2778,7 +2778,8 @@ def test_dataset_dangling_external_link_is_reported(workdir, tmp_path):
     assert "Traceback" not in result.stderr
 
 
-def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path):
+@pytest.mark.parametrize("source_name", ["x", "x[%b]"])
+def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path, source_name):
     h5py = pytest.importorskip("h5py")
     base, _, queries = _dataset()
     base = np.ascontiguousarray(base, dtype=np.float32)
@@ -2790,7 +2791,10 @@ def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path):
         base[block * rows : (block + 1) * rows].tofile(str(raw))
         with h5py.File(str(tmp_path / ("shard-%d.h5" % block)), "w") as file:
             file.create_dataset(
-                "x", shape=(rows, dim), dtype="f4", external=[(str(raw), 0, rows * dim * 4)]
+                source_name.replace("%b", str(block)),
+                shape=(rows, dim),
+                dtype="f4",
+                external=[(str(raw), 0, rows * dim * 4)],
             )
     wrapper = tmp_path / "wrapper.hdf5"
     unlimited = h5py.h5s.UNLIMITED
@@ -2801,7 +2805,7 @@ def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path):
         source = h5py.h5s.create_simple((rows, dim), (unlimited, dim))
         source.select_hyperslab((0, 0), (1, 1), block=(rows, dim))
         plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
-        plist.set_virtual(virtual, b"shard-%b.h5", b"x", source)
+        plist.set_virtual(virtual, b"shard-%b.h5", source_name.encode(), source)
         h5py.h5d.create(file.id, b"train", h5py.h5t.NATIVE_FLOAT, virtual, dcpl=plist)
         file.create_dataset("test", data=queries)
     target = tmp_path / "raw1.bin"

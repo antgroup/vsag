@@ -32,10 +32,10 @@ records land on it. All native output, including that late flush, ends up on std
 
 import argparse
 import contextlib
-import fnmatch
 import glob
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -1116,11 +1116,13 @@ def _hdf5_matching_datasets(file, name):
 
     if "%b" not in name:
         return [file[name]]
-    pattern = "/" + name.lstrip("/").replace("%b", "*")
+    literals = name.lstrip("/").split("%b")
+    escaped = (re.escape(part.replace("%%", "%")) for part in literals)
+    pattern = re.compile("/" + "[0-9]+".join(escaped))
     found = []
 
     def visit(path, item):
-        if isinstance(item, h5py.Dataset) and fnmatch.fnmatchcase("/" + path, pattern):
+        if isinstance(item, h5py.Dataset) and pattern.fullmatch("/" + path):
             found.append(item)
 
     file.visititems(visit)
