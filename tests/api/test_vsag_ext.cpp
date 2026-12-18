@@ -110,8 +110,9 @@ TEST_CASE("Test IndexHandler", "[ft][ext]") {
     REQUIRE(make_indexhandler.has_value());
     std::unique_ptr<vsag::ext::IndexHandler> index_handler(make_indexhandler.value());
 
-    auto [ids, vectors] = fixtures::generate_ids_and_vectors(kRows, kDim);
-    const auto make_base_slice = [&](int64_t offset, int64_t count) {
+    auto base = fixtures::generate_ids_and_vectors(kRows, kDim);
+    const auto make_base_slice = [&base](int64_t offset, int64_t count) {
+        auto& [ids, vectors] = base;
         std::unique_ptr<vsag::ext::DatasetHandler> slice(vsag::ext::DatasetHandler::Make());
         slice->NumElements(count)
             ->Dim(kDim)
