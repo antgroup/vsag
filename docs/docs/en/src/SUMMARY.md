@@ -43,6 +43,7 @@
 - [User-Defined IO](advanced/user_defined_io.md)
 - [Extensibility](advanced/extensibility.md)
 - [Compatibility Check Tool](resources/check_compatibility.md)
+- [Clustering Benchmark Tool](resources/cluster_benchmark.md)
 
 # Reference Manual
 

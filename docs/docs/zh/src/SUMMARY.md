@@ -43,6 +43,7 @@
 - [用户自定义 IO](advanced/user_defined_io.md)
 - [可扩展性](advanced/extensibility.md)
 - [兼容性检查工具](resources/check_compatibility.md)
+- [聚类基准工具](resources/cluster_benchmark.md)
 
 # 参考手册
 
