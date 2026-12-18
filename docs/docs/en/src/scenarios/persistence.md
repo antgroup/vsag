@@ -111,7 +111,9 @@ int main() {
     uint64_t precise_offset = 0, precise_size = 0;
     {
         std::ifstream meta_in(kPath, std::ios::binary);
-        for (const auto& block : vsag::Index::GetStreamingMetadata(meta_in).value().blocks) {
+        auto metadata_result = vsag::Index::GetStreamingMetadata(meta_in);
+        if (!metadata_result) return 1;
+        for (const auto& block : metadata_result.value().blocks) {
             if (block.name == "high_precision_codes") {
                 precise_offset = block.payload_offset;
                 precise_size = block.payload_size;
