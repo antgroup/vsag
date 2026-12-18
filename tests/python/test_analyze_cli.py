@@ -2219,3 +2219,20 @@ def test_pyvsag_analyze_groundtruth_cache_with_save_groundtruth(workdir, tmp_pat
     ids, distances = read_groundtruth(str(second_saved))
     assert ids.shape == (QUERY_COUNT, GT_DEPTH)
     assert distances.shape == ids.shape
+
+
+def test_sampled_queries_keep_the_seeded_random_order(tmp_path):
+    rows, dim = 200, 4
+    base = np.repeat(np.arange(rows, dtype=np.float32)[:, None], dim, axis=1)
+    path = str(tmp_path / "base.bin")
+    write_vectors(path, base)
+    index = argparse.Namespace(_dim=dim, _dtype="float32")
+    args = argparse.Namespace(base_path=path, sample=rows, seed=11, max_queries=100)
+
+    queries, truncated, sample, _ = _cli_module._sample_queries(index, args)
+
+    expected = np.random.default_rng(11).choice(rows, size=rows, replace=False)[:100]
+    assert truncated
+    assert sample == {"count": rows, "seed": 11, "base_rows": rows}
+    np.testing.assert_array_equal(queries[:, 0].astype(np.int64), expected)
+    assert queries[:, 0].max() >= rows // 2

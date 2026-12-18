@@ -799,19 +799,19 @@ def _sample_queries(index, args):
 
     The whole base file is loaded into memory as float32 (the native analyzer's
     base format), then ``min(--sample, base rows)`` rows are drawn without
-    replacement, sorted and converted to the index dtype. ``sample`` records
-    the sampling in the report metadata: the number of rows drawn, the seed and
-    the base row count. The picked rows are sorted, so the same seed always
-    yields the same queries in the same order. ``decoded`` is the float32 base
+    replacement in seeded random order and converted to the index dtype.
+    ``sample`` records the sampling in the report metadata: the number of rows
+    drawn, the seed and the base row count. The same seed always yields the same
+    queries in the same order. The order stays random so that ``--max_queries``
+    and the missed-recall query cap take a random subset rather than the lowest
+    base rows. ``decoded`` is the float32 base
     when the native analyzer cannot read ``--base_path`` directly (hand it to
     :func:`_analyzer_base`), or None when it can.
     """
     base, native = _read_float32_base(args.base_path, getattr(index, "_dim", None))
     total = int(base.shape[0])
     count = min(args.sample, total)
-    picked = np.sort(
-        np.random.default_rng(args.seed).choice(total, size=count, replace=False)
-    )
+    picked = np.random.default_rng(args.seed).choice(total, size=count, replace=False)
     queries = np.ascontiguousarray(base[picked])
     limit = args.max_queries
     truncated = limit is not None and limit < count
