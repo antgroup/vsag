@@ -729,6 +729,17 @@ _CASTABLE_NPY_BASE_DTYPES = tuple(
 )
 
 
+_FINITE_CHECK_ROWS = 4096
+
+
+def _all_finite(array):
+    """Return whether ``array`` has no NaN or infinite values, checked in row blocks."""
+    for start in range(0, array.shape[0], _FINITE_CHECK_ROWS):
+        if not np.isfinite(array[start : start + _FINITE_CHECK_ROWS]).all():
+            return False
+    return True
+
+
 def _read_float32_base(path, dim):
     """Return ``(array, native)`` for the base file at ``path``.
 
@@ -756,7 +767,7 @@ def _read_float32_base(path, dim):
             )
         with np.errstate(over="ignore"):
             array = np.ascontiguousarray(array, dtype=np.float32)
-    if not np.isfinite(array).all():
+    if not _all_finite(array):
         raise ValueError(
             "%s: the base has NaN, infinite or out-of-float32-range values, which the "
             "analyzer base cannot represent" % (path,)
@@ -934,6 +945,28 @@ def _cache_inputs_unchanged(args, action):
     return unchanged
 
 
+def _cache_inputs_storable(args):
+    """Return whether the cached inputs may be stored under their pinned key.
+
+    Besides the cheap identity check, the content fingerprints are taken again: a store
+    runs at most once per run, and it is the one step that makes a wrong entry durable
+    (for example after an in-place rewrite that restores the size and mtime).
+    """
+    if not _cache_inputs_unchanged(args, "writing"):
+        return False
+    try:
+        unchanged = all(
+            _gt_cache.fingerprint(path) == args._gt_inputs[role]
+            for role, path in _cache_input_paths(args).items()
+            if path is not None
+        )
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        sys.stderr.write(_CACHE_INPUTS_CHANGED % (_prog_name(args), "writing"))
+    return unchanged
+
+
 def _groundtruth_cache_key(index, args, sample):
     """Return the cache key of the exact ground truth this run needs."""
     pinned = args._gt_inputs
@@ -1034,7 +1067,7 @@ def _analyze(index, args):
                 if (
                     os.path.isfile(temp_path)
                     and os.path.getsize(temp_path) > 0
-                    and _cache_inputs_unchanged(args, "writing")
+                    and _cache_inputs_storable(args)
                 ):
                     _gt_cache.store(cache_key, temp_path, _prog_name(args))
                 _drop_skipped_save(analysis)
@@ -1050,7 +1083,7 @@ def _analyze(index, args):
             )
             if cache_key is not None and not cache_hit and save_target is not None:
                 if getattr(save_target, "published", None) is not None and (
-                    _cache_inputs_unchanged(args, "writing")
+                    _cache_inputs_storable(args)
                 ):
                     _gt_cache.store(cache_key, os.fspath(save_target), _prog_name(args))
     if cache_hit and save_target is not None and isinstance(analysis, dict):

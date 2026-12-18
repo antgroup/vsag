@@ -2045,9 +2045,11 @@ def test_analyzer_base_decodes_only_non_dense_files(workdir, tmp_path):
     assert not os.path.exists(copy)
 
 
-@pytest.mark.parametrize("change_before_lookup", [False, True])
+@pytest.mark.parametrize(
+    "change_before_lookup, preserve_stat", [(False, False), (True, False), (False, True)]
+)
 def test_groundtruth_cache_skipped_when_inputs_change(
-    workdir, tmp_path, monkeypatch, capsys, change_before_lookup
+    workdir, tmp_path, monkeypatch, capsys, change_before_lookup, preserve_stat
 ):
     cache_dir = tmp_path / "cache"
     monkeypatch.setenv("PYVSAG_CACHE_DIR", str(cache_dir))
@@ -2070,7 +2072,14 @@ def test_groundtruth_cache_skipped_when_inputs_change(
 
     def touch_base():
         info = os.stat(str(base_path))
-        os.utime(str(base_path), ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+        if preserve_stat:
+            # An in-place rewrite that keeps the inode, size and mtime.
+            with open(str(base_path), "r+b") as handle:
+                handle.seek(info.st_size - 4)
+                handle.write(b"\x00\x00\x80\x3f")
+            os.utime(str(base_path), ns=(info.st_atime_ns, info.st_mtime_ns))
+        else:
+            os.utime(str(base_path), ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
 
     if change_before_lookup:
         touch_base()
