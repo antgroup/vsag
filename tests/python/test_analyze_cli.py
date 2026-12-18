@@ -1977,10 +1977,11 @@ def test_read_float32_base_rejects_lossy_or_reinterpreted_npy(tmp_path):
             _cli._read_float32_base(str(path), DIM)
     overflow = tmp_path / "base_overflow.npy"
     big = base.astype(np.float64)
-    big[0, 0] = 1e39
-    np.save(str(overflow), big)
-    with pytest.raises(ValueError, match="outside the float32 range"):
-        _cli._read_float32_base(str(overflow), DIM)
+    for value in (1e39, np.nan, np.inf):
+        big[0, 0] = value
+        np.save(str(overflow), big)
+        with pytest.raises(ValueError, match="NaN, infinite or out-of-float32-range"):
+            _cli._read_float32_base(str(overflow), DIM)
     swapped = tmp_path / "base_be.npy"
     np.save(str(swapped), base.astype(">f4"))
     array, native = _cli._read_float32_base(str(swapped), DIM)
@@ -2027,6 +2028,51 @@ def test_analyzer_base_decodes_only_non_dense_files(workdir, tmp_path):
             read_vectors(copy, dtype="float32"), _dataset()[0].astype(np.float32)
         )
     assert not os.path.exists(copy)
+
+
+@pytest.mark.parametrize("change_before_lookup", [False, True])
+def test_groundtruth_cache_skipped_when_inputs_change(
+    workdir, tmp_path, monkeypatch, capsys, change_before_lookup
+):
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("PYVSAG_CACHE_DIR", str(cache_dir))
+    base_path = tmp_path / "base.bin"
+    shutil.copyfile(str(workdir / "base.bin"), str(base_path))
+    parser = _cli_module._build_parser(profile="modern", prog="pyvsag analyze")
+    args = parser.parse_args(
+        [
+            str(workdir / "index.bin"),
+            "-q",
+            str(workdir / "queries.bin"),
+            "-b",
+            str(base_path),
+            "--no-missed",
+        ]
+    )
+    args = _cli_module._validate(parser, args)
+    _cli_module._pin_cache_inputs(args)
+    index = pyvsag.Index.from_file(str(workdir / "index.bin"))
+
+    def touch_base():
+        info = os.stat(str(base_path))
+        os.utime(str(base_path), ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+
+    if change_before_lookup:
+        touch_base()
+    else:
+        analyze = index.analyze
+
+        def changing_analyze(*args, **kwargs):
+            result = analyze(*args, **kwargs)
+            touch_base()
+            return result
+
+        monkeypatch.setattr(index, "analyze", changing_analyze)
+    analysis = _cli_module._analyze(index, args)
+    assert analysis["recall_query"] > 0
+    assert list(cache_dir.glob("*.gt")) == []
+    action = "reading" if change_before_lookup else "writing"
+    assert "an input file changed during the analysis; not %s" % action in capsys.readouterr().err
 
 
 def test_pyvsag_analyze_groundtruth_cache_with_save_groundtruth(workdir, tmp_path):

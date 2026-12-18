@@ -734,8 +734,8 @@ def _read_float32_base(path, dim):
 
     ``array`` is the base as a float32 matrix, the native analyzer's base format.
     ``.npy`` files storing float16, int8 or uint8 are cast to float32 exactly and
-    float64 files are rounded to float32 precision (finite values beyond the float32
-    range are rejected instead of becoming infinity); ``.bvecs``/``.ivecs`` integers are converted only when every value is exact in
+    float64 files are rounded to float32 precision (NaN, infinite and out-of-range
+    values are rejected instead of reaching the analyzer); ``.bvecs``/``.ivecs`` integers are converted only when every value is exact in
     float32. Any other stored dtype (for example a ``uint16`` bfloat16 bit pattern)
     is rejected rather than reinterpreted. ``native`` tells whether the native
     analyzer reads ``path`` directly (the VSAG dense layout).
@@ -754,11 +754,12 @@ def _read_float32_base(path, dim):
             % (path, array.dtype.name)
         )
     if stored == np.dtype(np.float64):
-        finite = np.isfinite(array)
-        if np.any(np.abs(array[finite]) > np.finfo(np.float32).max):
+        limit = np.finfo(np.float32).max
+        # Comparisons only: NaN fails both, so it is rejected along with +-inf.
+        if not np.all((array >= -limit) & (array <= limit)):
             raise ValueError(
-                "%s: the float64 base has finite values outside the float32 range, which "
-                "the analyzer base cannot represent" % (path,)
+                "%s: the float64 base has NaN, infinite or out-of-float32-range values, "
+                "which the analyzer base cannot represent" % (path,)
             )
     return np.ascontiguousarray(array, dtype=np.float32), False
 
@@ -863,15 +864,55 @@ def _prog_name(args):
     return getattr(args, "_prog", _MODERN_PROG)
 
 
+def _cache_input_fingerprints(args):
+    """Return the fingerprints of the index, base and query files the cache key covers."""
+    return {
+        "index": _gt_cache.fingerprint(args.index_path),
+        "base": _gt_cache.fingerprint(args.base_path),
+        "queries": (
+            _gt_cache.fingerprint(args.query_path) if args.query_path is not None else None
+        ),
+    }
+
+
+def _pin_cache_inputs(args):
+    """Fingerprint the cached inputs before the index is loaded.
+
+    The cache key uses these fingerprints, and the cache is only read or written while
+    the files still match them, so a file replaced during the run never files one
+    index's ground truth under another index's key.
+    """
+    if getattr(args, "_gt_cache", False):
+        args._gt_inputs = _cache_input_fingerprints(args)
+
+
+_CACHE_INPUTS_CHANGED = (
+    "%s: warning: an input file changed during the analysis; not %s the ground truth "
+    "cache\n"
+)
+
+
+def _cache_inputs_unchanged(args, action):
+    """Return whether the cached inputs still match their pinned fingerprints."""
+    try:
+        unchanged = _cache_input_fingerprints(args) == args._gt_inputs
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        sys.stderr.write(_CACHE_INPUTS_CHANGED % (_prog_name(args), action))
+    return unchanged
+
+
 def _groundtruth_cache_key(index, args, sample):
     """Return the cache key of the exact ground truth this run needs."""
+    pinned = args._gt_inputs
     if sample is not None:
         queries = {"sample": sample["count"], "seed": sample["seed"]}
     else:
-        queries = _gt_cache.fingerprint(args.query_path)
+        queries = pinned["queries"]
     return _gt_cache.cache_key(
-        index=_gt_cache.fingerprint(args.index_path),
-        base=_gt_cache.fingerprint(args.base_path),
+        index=pinned["index"],
+        base=pinned["base"],
         queries=queries,
         k=args.topk,
         metric=_index_info(index, args.index_path).get("metric_type"),
@@ -927,7 +968,7 @@ def _analyze(index, args):
     save_target = args.save_groundtruth_path
     cache_key = None
     cache_hit = False
-    if getattr(args, "_gt_cache", False):
+    if getattr(args, "_gt_cache", False) and _cache_inputs_unchanged(args, "reading"):
         cache_key = _groundtruth_cache_key(index, args, sample)
         cached = _gt_cache.load(cache_key, query_count, args.topk, _prog_name(args))
         if cached is None:
@@ -959,7 +1000,11 @@ def _analyze(index, args):
                     save_groundtruth=temp_path,
                     missed_recall=missed_recall,
                 )
-                if os.path.isfile(temp_path) and os.path.getsize(temp_path) > 0:
+                if (
+                    os.path.isfile(temp_path)
+                    and os.path.getsize(temp_path) > 0
+                    and _cache_inputs_unchanged(args, "writing")
+                ):
                     _gt_cache.store(cache_key, temp_path, _prog_name(args))
                 _drop_skipped_save(analysis)
         else:
@@ -973,7 +1018,9 @@ def _analyze(index, args):
                 missed_recall=missed_recall,
             )
             if cache_key is not None and not cache_hit and save_target is not None:
-                if getattr(save_target, "published", None) is not None:
+                if getattr(save_target, "published", None) is not None and (
+                    _cache_inputs_unchanged(args, "writing")
+                ):
                     _gt_cache.store(cache_key, os.fspath(save_target), _prog_name(args))
     if cache_hit and save_target is not None and isinstance(analysis, dict):
         _publish_cached_groundtruth(
@@ -1041,6 +1088,7 @@ def _run(args, stdout_descriptor):
     if args.quiet:
         set_logger_off()
     _check_supported_index(args)
+    _pin_cache_inputs(args)
     index = Index.from_file(args.index_path, args.build_parameter)
     stats = _static_stats(index, args)
     analysis = _analyze(index, args)
