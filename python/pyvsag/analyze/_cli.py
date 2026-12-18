@@ -31,22 +31,38 @@ records land on it. All native output, including that late flush, ends up on std
 """
 
 import argparse
+import contextlib
 import json
 import os
 import stat
 import sys
+import tempfile
 
 import numpy as np
 
 from .. import Index, set_logger_off
 from .._index import _matching_identity, _parse_name, _SaveDestination
+from . import _gt_cache
 from ._inspect import inspect_file
 from .i18n import LANGS, normalize_lang
-from .readers import read_groundtruth, read_vectors
+from .readers import _normalize_kind as _canonical_kind
+from .readers import (
+    detect_format,
+    read_groundtruth,
+    read_vectors,
+    write_groundtruth,
+    write_vectors,
+)
 from .render import FORMATS, render_report
 from .report import build_report
 
 QUERY_DATA_TYPES = ("auto", "dense", "npy", "fvecs", "bvecs", "ivecs")
+
+#: Default number of queries ``pyvsag analyze`` samples from ``--base_path``.
+DEFAULT_SAMPLE = 200
+
+#: Default seed of the base-query sampling.
+DEFAULT_SEED = 0
 
 #: Environment variable that names the report language when ``--lang`` is not given.
 REPORT_LANG_ENV = "VSAG_REPORT_LANG"
@@ -135,16 +151,22 @@ def _build_parser(profile="legacy", prog=None):
             "integers are converted to the index dtype when every value fits exactly"
         ),
     )
+    base_help = (
+        "base dataset: exact ground truth for the search analysis; requires --query_path, "
+        "and is ignored by the static analysis when no query is given"
+    )
+    if modern:
+        base_help = (
+            "base dataset: exact ground truth for the search analysis; in pyvsag analyze, "
+            "without --query_path N queries are sampled from it (--sample, --seed)"
+        )
     parser.add_argument(
         "--base_path",
         "--base-path",
         "--base",
         "-b",
         dest="base_path",
-        help=(
-            "base dataset: exact ground truth for the search analysis; requires --query_path, "
-            "and is ignored by the static analysis when no query is given"
-        ),
+        help=base_help,
     )
     parser.add_argument(
         "--groundtruth_path",
@@ -162,6 +184,13 @@ def _build_parser(profile="legacy", prog=None):
         dest="save_groundtruth_path",
         help="write the ground truth the analyzer generated to this path",
     )
+    if modern:
+        parser.add_argument(
+            "--no-cache",
+            dest="no_cache",
+            action="store_true",
+            help="do not read or write the exact ground truth cache",
+        )
     parser.add_argument(
         "--search_parameter",
         "--search-parameter",
@@ -198,6 +227,26 @@ def _build_parser(profile="legacy", prog=None):
         default=None,
         help="analyze only the first N queries",
     )
+    if modern:
+        parser.add_argument(
+            "--sample",
+            dest="sample",
+            type=int,
+            default=None,
+            metavar="N",
+            help=(
+                "without --query_path, analyze N queries sampled from --base_path "
+                "(default: %d)" % (DEFAULT_SAMPLE,)
+            ),
+        )
+        parser.add_argument(
+            "--seed",
+            dest="seed",
+            type=int,
+            default=None,
+            metavar="S",
+            help="random seed of --sample (default: %d)" % (DEFAULT_SEED,),
+        )
     missed_help = (
         "attribute every missed reference neighbor of the sampled queries to a cause "
         "(HGraph only); independent of --max_queries, which limits the analyzed queries"
@@ -406,6 +455,11 @@ def _resolve_format(parser, args):
     args.format = "text" if terminal else "json"
 
 
+def _samples_queries(profile, args):
+    """Return whether the run samples its queries from ``--base_path``."""
+    return profile == "modern" and args.query_path is None and args.base_path is not None
+
+
 def _resolve_missed_recall(parser, args, profile, nested):
     """Resolve the missed-recall switch and validate the caps against it."""
     embedded = isinstance(nested, dict) and "missed_recall" in nested
@@ -433,7 +487,7 @@ def _resolve_missed_recall(parser, args, profile, nested):
     if explicit is not None:
         args.missed_recall = explicit
     elif profile == "modern":
-        args.missed_recall = args.query_path is not None
+        args.missed_recall = args.query_path is not None or _samples_queries(profile, args)
     else:
         args.missed_recall = False
     for option, value in caps:
@@ -464,6 +518,7 @@ def _validate(parser, args):
     """Validate the parsed arguments and return the parsed JSON options."""
     profile = getattr(parser, "profile", "legacy")
     args._prog = parser.prog
+    args._parser = parser
     _resolve_index(parser, args)
     args.build_parameter = _json_object(parser, "--build_parameter", args.build_parameter)
     args.search_parameter = _json_object(parser, "--search_parameter", args.search_parameter)
@@ -472,6 +527,21 @@ def _validate(parser, args):
         parser.error("--topk must be a positive integer, got %d" % (args.topk,))
     if args.max_queries is not None and args.max_queries < 1:
         parser.error("--max_queries must be a positive integer, got %d" % (args.max_queries,))
+    sampled = False
+    if profile == "modern":
+        if args.sample is not None and args.sample < 1:
+            parser.error("--sample must be a positive integer, got %d" % (args.sample,))
+        if args.seed is not None and args.seed < 0:
+            parser.error("--seed must be a non-negative integer, got %d" % (args.seed,))
+        for option, value in (("--sample", args.sample), ("--seed", args.seed)):
+            if value is not None and (args.query_path is not None or args.base_path is None):
+                parser.error("%s requires --base_path without --query_path" % (option,))
+        if args.sample is None:
+            args.sample = DEFAULT_SAMPLE
+        if args.seed is None:
+            args.seed = DEFAULT_SEED
+        sampled = _samples_queries(profile, args)
+    args._sampled_queries = sampled
     if args.ef is not None:
         if args.ef < 1:
             parser.error("--ef must be a positive integer, got %d" % (args.ef,))
@@ -499,15 +569,19 @@ def _validate(parser, args):
             % (args.missed_recall_max_details,)
         )
     if args.query_path is None:
-        if args.missed_recall:
-            parser.error("--missed_recall requires --query_path")
-        for option in ("--groundtruth_path", "--save_groundtruth_path", "--max_queries"):
-            if getattr(args, option.replace("--", "").replace("-", "_")) is not None:
-                parser.error("%s requires --query_path" % (option,))
-        if args.ef is not None:
-            parser.error("--ef requires --query_path")
-        if args.search_parameter is not None:
-            parser.error("--search_parameter requires --query_path")
+        if sampled:
+            if args.groundtruth_path is not None:
+                parser.error("--groundtruth_path requires --query_path")
+        else:
+            if args.missed_recall:
+                parser.error("--missed_recall requires --query_path")
+            for option in ("--groundtruth_path", "--save_groundtruth_path", "--max_queries"):
+                if getattr(args, option.replace("--", "").replace("-", "_")) is not None:
+                    parser.error("%s requires --query_path" % (option,))
+            if args.ef is not None:
+                parser.error("--ef requires --query_path")
+            if args.search_parameter is not None:
+                parser.error("--search_parameter requires --query_path")
     if args.ef is not None:
         args.search_parameter = {"hgraph": {"ef_search": args.ef}}
     if args.groundtruth_path is not None and args.save_groundtruth_path is not None:
@@ -525,6 +599,12 @@ def _validate(parser, args):
     _resolve_format(parser, args)
     _check_output_aliases(parser, args)
     _record_input_identities(args)
+    args._gt_cache = (
+        profile == "modern"
+        and args.base_path is not None
+        and args.groundtruth_path is None
+        and not getattr(args, "no_cache", False)
+    )
     return args
 
 
@@ -638,6 +718,110 @@ def _query_argument(index, args):
     return _native_dense_queries(index, queries), truncated
 
 
+_INT8_QUERY_ERROR = (
+    "query-based analysis is not supported for int8 indexes (the Python binding has no "
+    "int8 query path); run without the query and base options for the static report"
+)
+
+
+#: ``.npy`` base dtypes cast to float32 on read (float64 is rounded to float32 precision).
+_CASTABLE_NPY_BASE_DTYPES = tuple(
+    np.dtype(name) for name in ("float16", "float64", "int8", "uint8")
+)
+
+
+_FINITE_CHECK_ROWS = 4096
+
+
+def _all_finite(array):
+    """Return whether ``array`` has no NaN or infinite values, checked in row blocks."""
+    for start in range(0, array.shape[0], _FINITE_CHECK_ROWS):
+        if not np.isfinite(array[start : start + _FINITE_CHECK_ROWS]).all():
+            return False
+    return True
+
+
+def _read_float32_base(path, dim):
+    """Return ``(array, native)`` for the base file at ``path``.
+
+    ``array`` is the base as a float32 matrix, the native analyzer's base format.
+    ``.npy`` files storing float16, int8 or uint8 are cast to float32 exactly and
+    float64 files are rounded to float32 precision; ``.bvecs``/``.ivecs`` integers
+    are converted only when every value is exact in float32. Any other stored dtype
+    (for example a ``uint16`` bfloat16 bit pattern) is rejected rather than
+    reinterpreted, and so is a base with NaN or infinite values after the
+    conversion (including float64 values beyond the float32 range). ``native`` tells
+    whether the native analyzer reads ``path`` directly (the VSAG dense layout).
+    """
+    format_name = detect_format(path)
+    if format_name != "npy":
+        kind = "dense" if format_name == "vsag_dense" else format_name
+        array = read_vectors(path, kind=kind, dtype="float32", dim=dim)
+    else:
+        array = read_vectors(path, kind="npy", dim=dim)
+        stored = array.dtype.newbyteorder("=")
+        if stored != np.dtype(np.float32) and stored not in _CASTABLE_NPY_BASE_DTYPES:
+            raise ValueError(
+                "%s: dtype mismatch: the base stores %s, but the analyzer base must be "
+                "float32 (float16, float64, int8 and uint8 .npy files are converted)"
+                % (path, array.dtype.name)
+            )
+        with np.errstate(over="ignore"):
+            array = np.ascontiguousarray(array, dtype=np.float32)
+    if not _all_finite(array):
+        raise ValueError(
+            "%s: the base has NaN, infinite or out-of-float32-range values, which the "
+            "analyzer base cannot represent" % (path,)
+        )
+    return array, format_name == "vsag_dense"
+
+
+def _analyzer_base(path, dim, decoded, stack):
+    """Return a base path the native analyzer can read.
+
+    The native analyzer only reads the VSAG dense layout. ``path`` is returned
+    unchanged when it already uses it; otherwise the float32 base (``decoded`` when
+    the caller already read it) is written once to a temporary VSAG dense file that
+    lives as long as ``stack``.
+    """
+    if decoded is None:
+        decoded, native = _read_float32_base(path, dim)
+        if native:
+            return path
+    directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="vsag-analyze-base-"))
+    target = os.path.join(directory, "base.bin")
+    write_vectors(target, decoded)
+    return target
+
+
+def _sample_queries(index, args):
+    """Return ``(queries, truncated, sample, decoded)`` for queries sampled from ``--base_path``.
+
+    The whole base file is loaded into memory as float32 (the native analyzer's
+    base format), then ``min(--sample, base rows)`` rows are drawn without
+    replacement in seeded random order and converted to the index dtype.
+    ``sample`` records the sampling in the report metadata: the number of rows
+    drawn, the seed and the base row count. The same seed always yields the same
+    queries in the same order. The order stays random so that ``--max_queries``
+    and the missed-recall query cap take a random subset rather than the lowest
+    base rows. ``decoded`` is the float32 base
+    when the native analyzer cannot read ``--base_path`` directly (hand it to
+    :func:`_analyzer_base`), or None when it can.
+    """
+    base, native = _read_float32_base(args.base_path, getattr(index, "_dim", None))
+    total = int(base.shape[0])
+    count = min(args.sample, total)
+    picked = np.random.default_rng(args.seed).choice(total, size=count, replace=False)
+    queries = np.ascontiguousarray(base[picked])
+    limit = args.max_queries
+    truncated = limit is not None and limit < count
+    if truncated:
+        queries = np.ascontiguousarray(queries[:limit])
+    sample = {"count": count, "seed": args.seed, "base_rows": total}
+    decoded = None if native else base
+    return _native_dense_queries(index, queries), truncated, sample, decoded
+
+
 def _index_info(index, path):
     """Return the index information block of the report."""
     info = {}
@@ -687,22 +871,263 @@ def _missed_recall_argument(args):
     return options or True
 
 
+def _prog_name(args):
+    """Return the program name used in stderr prefixes."""
+    return getattr(args, "_prog", _MODERN_PROG)
+
+
+def _cache_input_paths(args):
+    """Return the files the cache key covers, by role."""
+    return {"index": args.index_path, "base": args.base_path, "queries": args.query_path}
+
+
+def _stat_identity(path):
+    """Return the cheap identity of ``path`` the cache checkpoints compare."""
+    info = os.stat(path)
+    return (
+        os.path.realpath(path),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+    )
+
+
+def _cache_input_identities(args):
+    return {
+        role: _stat_identity(path)
+        for role, path in _cache_input_paths(args).items()
+        if path is not None
+    }
+
+
+def _pin_cache_inputs(args):
+    """Fingerprint the cached inputs before the index is loaded.
+
+    The cache key uses these fingerprints, and the cache is only read or written while
+    the files keep the same path, inode, size and mtime, so a file replaced during the
+    run never files one index's ground truth under another index's key.
+    """
+    if not getattr(args, "_gt_cache", False):
+        return
+    identities = _cache_input_identities(args)
+    args._gt_inputs = {
+        role: _gt_cache.fingerprint(path) if path is not None else None
+        for role, path in _cache_input_paths(args).items()
+    }
+    # A file rewritten while it was hashed would pair old bytes with a new identity.
+    if _cache_input_identities(args) != identities:
+        args._gt_inputs = None
+    args._gt_identities = identities
+
+
+_CACHE_INPUTS_CHANGED = (
+    "%s: warning: an input file changed during the analysis; not %s the ground truth "
+    "cache\n"
+)
+
+
+def _cache_inputs_unchanged(args, action):
+    """Return whether the cached inputs are pinned and still match their pinned identity.
+
+    Inputs are pinned by :func:`_pin_cache_inputs`; a caller that never pinned them
+    (or pinned them while a file was changing) gets no caching.
+    """
+    if getattr(args, "_gt_inputs", None) is None:
+        if hasattr(args, "_gt_inputs"):
+            sys.stderr.write(_CACHE_INPUTS_CHANGED % (_prog_name(args), action))
+        return False
+    try:
+        unchanged = _cache_input_identities(args) == args._gt_identities
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        sys.stderr.write(_CACHE_INPUTS_CHANGED % (_prog_name(args), action))
+    return unchanged
+
+
+def _cache_inputs_storable(args):
+    """Return whether the cached inputs may be stored under their pinned key.
+
+    Besides the cheap identity check, the content fingerprints are taken again: a store
+    runs at most once per run, and it is the one step that makes a wrong entry durable
+    (for example after an in-place rewrite that restores the size and mtime).
+    """
+    if not _cache_inputs_unchanged(args, "writing"):
+        return False
+    try:
+        unchanged = all(
+            _gt_cache.fingerprint(path) == args._gt_inputs[role]
+            for role, path in _cache_input_paths(args).items()
+            if path is not None
+        )
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        sys.stderr.write(_CACHE_INPUTS_CHANGED % (_prog_name(args), "writing"))
+    return unchanged
+
+
+def _groundtruth_cache_key(index, args, sample):
+    """Return the cache key of the exact ground truth this run needs."""
+    pinned = args._gt_inputs
+    layouts = {"base": detect_format(args.base_path)}
+    if sample is not None:
+        queries = {"sample": sample["count"], "seed": sample["seed"]}
+    else:
+        queries = pinned["queries"]
+        layouts["queries"] = _query_layout(args)
+    return _gt_cache.cache_key(
+        index=pinned["index"],
+        base=pinned["base"],
+        queries=queries,
+        k=args.topk,
+        metric=_index_info(index, args.index_path).get("metric_type"),
+        dtype=getattr(index, "_dtype", None),
+        max_queries=args.max_queries,
+        layouts=layouts,
+    )
+
+
+def _query_layout(args):
+    """Return the layout the query file is decoded with (``--query_data_type`` or detected)."""
+    if args.query_data_type == "auto":
+        return detect_format(args.query_path)
+    # The same canonicalization read_vectors applies, so aliases hash as the decoded layout.
+    return _canonical_kind(args.query_path, args.query_data_type)
+
+
+def _publish_cached_groundtruth(destination, ids, distances, rows, analysis):
+    """Write cached ground truth to the destination of ``--save_groundtruth_path``."""
+    destination.check_regular()
+    staging = destination.reserve_staging()
+    try:
+        write_groundtruth(staging.path, ids, distances)
+        destination.publish(staging, rows, analysis)
+    finally:
+        staging.remove()
+
+
+def _drop_skipped_save(analysis):
+    """Forget a skipped save of the internal ground truth cache target."""
+    if not isinstance(analysis, dict):
+        return
+    meta = analysis.get("_analysis")
+    if not isinstance(meta, dict):
+        return
+    skipped = meta.get("skipped")
+    if isinstance(skipped, dict):
+        skipped.pop("save_groundtruth_path", None)
+
+
 def _analyze(index, args):
     """Return the analysis dict of the run, or None for a static-only report."""
-    if args.query_path is None:
+    sampled = getattr(args, "_sampled_queries", False)
+    if args.query_path is None and not sampled:
         return None
-    queries, truncated = _query_argument(index, args)
+    if getattr(index, "_dtype", None) == "int8":
+        args._parser.error(_INT8_QUERY_ERROR)
+    if sampled:
+        queries, truncated, sample, decoded_base = _sample_queries(index, args)
+    else:
+        queries, truncated = _query_argument(index, args)
+        sample = None
+        decoded_base = None
+    query_count = int(queries.shape[0])
     limit = args.max_queries
     groundtruth = _groundtruth_argument(args.groundtruth_path, truncated, limit)
-    return index.analyze(
-        queries,
-        args.topk,
-        args.search_parameter,
-        groundtruth=groundtruth,
-        base=args.base_path,
-        save_groundtruth=args.save_groundtruth_path,
-        missed_recall=_missed_recall_argument(args),
-    )
+    extra = {}
+    if sample is not None:
+        extra["query_source"] = "base_sample"
+        extra["query_sample"] = dict(sample)
+    base = args.base_path
+    save_target = args.save_groundtruth_path
+    cache_key = None
+    cache_hit = False
+    if getattr(args, "_gt_cache", False) and _cache_inputs_unchanged(args, "reading"):
+        cache_key = _groundtruth_cache_key(index, args, sample)
+        cached = _gt_cache.load(cache_key, query_count, args.topk, _prog_name(args))
+        if cached is None:
+            extra["groundtruth_cache"] = "miss"
+        else:
+            ids, distances = cached
+            groundtruth = (
+                np.ascontiguousarray(ids[:query_count]),
+                np.ascontiguousarray(distances[:query_count]),
+            )
+            base = None
+            cache_hit = True
+            extra["groundtruth_cache"] = "hit"
+    missed_recall = _missed_recall_argument(args)
+    with contextlib.ExitStack() as stack:
+        if base is not None:
+            # Decoded only on a cache miss, so a cache hit never reads the base.
+            base = _analyzer_base(base, getattr(index, "_dim", None), decoded_base, stack)
+            decoded_base = None
+        if cache_key is not None and not cache_hit and save_target is None:
+            with tempfile.TemporaryDirectory(prefix="vsag-gt-cache-") as directory:
+                temp_path = os.path.join(directory, "groundtruth.gt")
+                analysis = index.analyze(
+                    queries,
+                    args.topk,
+                    args.search_parameter,
+                    groundtruth=groundtruth,
+                    base=base,
+                    save_groundtruth=temp_path,
+                    missed_recall=missed_recall,
+                )
+                if (
+                    os.path.isfile(temp_path)
+                    and os.path.getsize(temp_path) > 0
+                    and _cache_inputs_storable(args)
+                ):
+                    _gt_cache.store(cache_key, temp_path, _prog_name(args))
+                _drop_skipped_save(analysis)
+        else:
+            analysis = index.analyze(
+                queries,
+                args.topk,
+                args.search_parameter,
+                groundtruth=groundtruth,
+                base=base,
+                save_groundtruth=None if cache_hit else save_target,
+                missed_recall=missed_recall,
+            )
+            if cache_key is not None and not cache_hit and save_target is not None:
+                if getattr(save_target, "published", None) is not None and (
+                    _cache_inputs_storable(args)
+                ):
+                    _gt_cache.store(
+                        cache_key,
+                        os.fspath(save_target),
+                        _prog_name(args),
+                        expected=save_target.published,
+                    )
+    if cache_hit and save_target is not None and isinstance(analysis, dict):
+        _publish_cached_groundtruth(
+            save_target, groundtruth[0], groundtruth[1], query_count, analysis
+        )
+    if isinstance(analysis, dict):
+        meta = analysis.get("_analysis")
+        if not isinstance(meta, dict):
+            meta = {}
+            analysis["_analysis"] = meta
+        meta.update(extra)
+        if cache_hit:
+            _relabel_cached_reference(analysis)
+    return analysis
+
+
+def _relabel_cached_reference(analysis):
+    """Report a cached ground truth as derived from ``--base_path``.
+
+    The cache only holds ground truth computed exactly from the base, so a warm run has
+    the same exact reference as a cold one; only the native source label differs.
+    """
+    missed = analysis.get("missed_recall")
+    reference = missed.get("reference") if isinstance(missed, dict) else None
+    if isinstance(reference, dict) and reference.get("source") == "groundtruth":
+        reference["source"] = "base"
 
 
 _BASE_PATH_WARNING = (
@@ -717,7 +1142,11 @@ def _static_stats(index, args):
     ``--base_path`` only feeds the search analysis. Static-only runs get a note on stderr
     instead of a silently different report.
     """
-    if args.base_path is None or args.query_path is not None:
+    if (
+        args.base_path is None
+        or args.query_path is not None
+        or getattr(args, "_sampled_queries", False)
+    ):
         return index.get_stats()
     prog = getattr(args, "_prog", _LEGACY_PROG)
     sys.stderr.write(
@@ -754,6 +1183,7 @@ def _run(args, stdout_descriptor):
     if args.quiet:
         set_logger_off()
     _check_supported_index(args)
+    _pin_cache_inputs(args)
     index = Index.from_file(args.index_path, args.build_parameter)
     stats = _static_stats(index, args)
     analysis = _analyze(index, args)

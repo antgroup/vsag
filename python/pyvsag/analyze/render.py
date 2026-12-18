@@ -285,6 +285,17 @@ def _summary_rows(report: Report, lang="en"):
         rows.append((label("sample count", lang), _value_text(meta["sample_count"], lang)))
     if meta.get("topk") is not None:
         rows.append(("topk", _value_text(meta["topk"], lang)))
+    if meta.get("query_source") == "base_sample":
+        sample = _as_mapping(meta.get("query_sample"))
+        rows.append(
+            (
+                label("queries", lang),
+                label("%d sampled from the base (seed %d)", lang)
+                % (sample.get("count", 0), sample.get("seed", 0)),
+            )
+        )
+    if meta.get("groundtruth_cache") in ("hit", "miss"):
+        rows.append((label("ground truth cache", lang), str(meta["groundtruth_cache"])))
     rows.append(
         (
             label("findings", lang),

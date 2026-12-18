@@ -37,7 +37,7 @@ import pyvsag
 import pytest
 
 from pyvsag.analyze import _cli as _cli_module
-from pyvsag.analyze.readers import write_groundtruth, write_vectors
+from pyvsag.analyze.readers import read_groundtruth, read_vectors, write_groundtruth, write_vectors
 from pyvsag.analyze.report import normalize_missed_recall
 
 DIM = 16
@@ -1169,12 +1169,25 @@ def test_missed_recall_requires_query_path(recall_workdir):
 # -- ``pyvsag analyze`` (modern profile) and the ``pyvsag`` command -------------------------
 
 
-def _pyvsag(*args):
+#: Per-test-session ground truth cache, so tests never write to the real ``~/.cache``.
+_SESSION_CACHE_DIR = tempfile.mkdtemp(prefix="pyvsag-analyze-cache-")
+
+
+def _pyvsag_env(env=None):
+    environment = dict(os.environ)
+    environment["PYVSAG_CACHE_DIR"] = _SESSION_CACHE_DIR
+    if env is not None:
+        environment.update(env)
+    return environment
+
+
+def _pyvsag(*args, env=None):
     return subprocess.run(
         [sys.executable, "-m", "pyvsag", *args],
         capture_output=True,
         text=True,
         timeout=120,
+        env=_pyvsag_env(env),
     )
 
 
@@ -1189,6 +1202,7 @@ def _pyvsag_pty(*args):
             [sys.executable, "-m", "pyvsag", *args],
             stdout=slave,
             stderr=stderr_file,
+            env=_pyvsag_env(),
         )
         os.close(slave)
         slave = None
@@ -1562,3 +1576,663 @@ def test_unknown_lang_flag_is_rejected(workdir):
     result = _cli("-i", str(workdir / "index.bin"), "--lang", "fr")
     assert result.returncode == 2
     assert "invalid choice" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Query sampling from the base and the ground truth cache
+# ---------------------------------------------------------------------------
+
+
+def _sample_cli(workdir, *extra, env=None):
+    return _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "-b",
+        str(workdir / "base.bin"),
+        *extra,
+        env=env,
+    )
+
+
+def _cache_cli(workdir, cache_dir, *extra):
+    return _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "-q",
+        str(workdir / "queries.bin"),
+        "-b",
+        str(workdir / "base.bin"),
+        "--no-missed",
+        *extra,
+        env={"PYVSAG_CACHE_DIR": str(cache_dir)},
+    )
+
+
+def _stable_analysis(payload):
+    """Return the seed-dependent parts of a diagnosis report (no timing fields).
+
+    The reference source of the missed-recall block is left out: a cached run
+    supplies the exact ground truth file ("groundtruth") while a computed run
+    uses the base ("base").
+    """
+    stable = {}
+    for key in (
+        "recall_query",
+        "avg_distance_query",
+        "quantization_bias_ratio_query",
+        "quantization_inversion_count_rate_query",
+    ):
+        if key in payload["analysis"]:
+            stable[key] = payload["analysis"][key]
+    missed = payload.get("missed_recall")
+    if isinstance(missed, dict):
+        stable["missed_recall"] = {
+            key: value for key, value in missed.items() if key != "reference"
+        }
+    return stable, payload["analysis_meta"]["query_sample"]
+
+
+def test_pyvsag_analyze_npy_base(workdir, tmp_path):
+    base_npy = tmp_path / "base.npy"
+    np.save(str(base_npy), _dataset()[0])
+    reference = _sample_cli(workdir, "--sample", "5", "--no-cache", "-f", "json")
+    assert reference.returncode == 0, reference.stderr
+    expected = _stable_analysis(json.loads(reference.stdout))
+    # Sampled queries from a .npy base, on a cache miss and with --no-cache.
+    for extra in (("--no-cache",), ()):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-b",
+            str(base_npy),
+            "--sample",
+            "5",
+            "-f",
+            "json",
+            *extra,
+            env={"PYVSAG_CACHE_DIR": str(tmp_path / "cache")},
+        )
+        assert result.returncode == 0, result.stderr
+        assert _stable_analysis(json.loads(result.stdout)) == expected
+    # An explicit query file with a .npy base.
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "-q",
+        str(workdir / "queries.bin"),
+        "-b",
+        str(base_npy),
+        "--no-cache",
+        "-f",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    assert _recall(json.loads(result.stdout)) > 0
+
+
+def test_pyvsag_analyze_sample_is_deterministic(workdir):
+    first = _sample_cli(workdir, "--sample", "5", "--seed", "7")
+    assert first.returncode == 0, first.stderr
+    second = _sample_cli(workdir, "--sample", "5", "--seed", "7")
+    assert second.returncode == 0, second.stderr
+    first_payload = json.loads(first.stdout)
+    second_payload = json.loads(second.stdout)
+    assert first_payload["analysis_meta"]["query_source"] == "base_sample"
+    assert first_payload["analysis_meta"]["query_sample"] == {
+        "count": 5,
+        "seed": 7,
+        "base_rows": COUNT,
+    }
+    assert first_payload["analysis_meta"]["sample_count"] == 5
+    assert _stable_analysis(first_payload) == _stable_analysis(second_payload)
+    # Missed-recall attribution is on by default for sampled queries.
+    assert "missed_recall" in first_payload
+    assert "warning:" not in first.stderr
+
+    other = _sample_cli(workdir, "--sample", "5", "--seed", "8")
+    assert other.returncode == 0, other.stderr
+    other_payload = json.loads(other.stdout)
+    assert other_payload["analysis_meta"]["query_sample"]["seed"] == 8
+
+    tuned = _sample_cli(
+        workdir, "--sample", "6", "--max_queries", "3", "--ef", "20", "--no-missed"
+    )
+    assert tuned.returncode == 0, tuned.stderr
+    tuned_payload = json.loads(tuned.stdout)
+    assert tuned_payload["analysis_meta"]["sample_count"] == 3
+    assert tuned_payload["analysis_meta"]["query_sample"]["count"] == 6
+    assert "missed_recall" not in tuned_payload
+
+
+def test_pyvsag_analyze_sample_clamps_to_base_rows(workdir):
+    result = _sample_cli(workdir, "--sample", str(COUNT + 50), "--seed", "3", "--no-missed")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["analysis_meta"]["query_sample"] == {
+        "count": COUNT,
+        "seed": 3,
+        "base_rows": COUNT,
+    }
+    assert payload["analysis_meta"]["sample_count"] == COUNT
+
+
+def test_pyvsag_analyze_sample_validation(workdir):
+    index = str(workdir / "index.bin")
+    base = str(workdir / "base.bin")
+    query = str(workdir / "queries.bin")
+    with_query = _pyvsag("analyze", index, "-q", query, "-b", base, "--sample", "5")
+    assert with_query.returncode == 2
+    assert "--sample requires --base_path without --query_path" in with_query.stderr
+    seed_with_query = _pyvsag("analyze", index, "-q", query, "-b", base, "--seed", "1")
+    assert seed_with_query.returncode == 2
+    assert "--seed requires --base_path without --query_path" in seed_with_query.stderr
+    without_base = _pyvsag("analyze", index, "--sample", "5")
+    assert without_base.returncode == 2
+    assert "--sample requires --base_path without --query_path" in without_base.stderr
+    zero = _pyvsag("analyze", index, "-b", base, "--sample", "0")
+    assert zero.returncode == 2
+    assert "--sample must be a positive integer" in zero.stderr
+    negative_seed = _pyvsag("analyze", index, "-b", base, "--seed", "-1")
+    assert negative_seed.returncode == 2
+    assert "--seed must be a non-negative integer" in negative_seed.stderr
+    groundtruth = _pyvsag("analyze", index, "-b", base, "-g", str(workdir / "gt.bin"))
+    assert groundtruth.returncode == 2
+    assert "--groundtruth_path requires --query_path" in groundtruth.stderr
+    # The legacy profile does not accept the sampling options.
+    legacy_sample = _cli("-i", index, "-qp", query, "--sample", "5")
+    assert legacy_sample.returncode == 2
+    legacy_base = _cli("-i", index, "-b", base, "--sample", "5")
+    assert legacy_base.returncode == 2
+
+
+def test_pyvsag_analyze_sample_summary_rows(workdir):
+    for fmt in ("text", "markdown", "html"):
+        english = _sample_cli(
+            workdir, "--sample", "3", "--seed", "2", "-f", fmt, "--no-missed", "--no-cache"
+        )
+        assert english.returncode == 0, english.stderr
+        assert "3 sampled from the base (seed 2)" in english.stdout
+        assert "queries" in english.stdout
+    chinese = _sample_cli(
+        workdir,
+        "--sample",
+        "3",
+        "--seed",
+        "2",
+        "-f",
+        "text",
+        "--lang",
+        "zh",
+        "--no-missed",
+        "--no-cache",
+    )
+    assert chinese.returncode == 0, chinese.stderr
+    assert "查询" in chinese.stdout
+    assert "从底库抽样 3 条（seed 2）" in chinese.stdout
+
+
+def test_pyvsag_analyze_groundtruth_cache_hit_and_miss(workdir, tmp_path):
+    cache_dir = tmp_path / "cache"
+    first = _cache_cli(workdir, cache_dir)
+    assert first.returncode == 0, first.stderr
+    first_payload = json.loads(first.stdout)
+    assert first_payload["analysis_meta"]["groundtruth_cache"] == "miss"
+    assert "warning:" not in first.stderr
+    entries = list(cache_dir.glob("*.gt"))
+    assert len(entries) == 1
+    groundtruth = read_groundtruth(str(entries[0]))
+    assert groundtruth[0].shape == (QUERY_COUNT, GT_DEPTH)
+
+    second = _cache_cli(workdir, cache_dir)
+    assert second.returncode == 0, second.stderr
+    second_payload = json.loads(second.stdout)
+    assert second_payload["analysis_meta"]["groundtruth_cache"] == "hit"
+    assert second_payload["analysis"]["recall_query"] == first_payload["analysis"]["recall_query"]
+    assert len(list(cache_dir.glob("*.gt"))) == 1
+
+    text = _cache_cli(workdir, cache_dir, "-f", "text")
+    assert text.returncode == 0, text.stderr
+    assert "ground truth cache" in text.stdout
+    assert "hit" in text.stdout
+
+    no_cache_dir = tmp_path / "no-cache"
+    skipped = _cache_cli(workdir, no_cache_dir, "--no-cache")
+    assert skipped.returncode == 0, skipped.stderr
+    assert "groundtruth_cache" not in json.loads(skipped.stdout)["analysis_meta"]
+    assert not no_cache_dir.exists()
+
+
+def test_pyvsag_analyze_groundtruth_cache_misses_when_base_changes(workdir, tmp_path):
+    # Work on copies so the shared module fixture keeps its original base file.
+    for name in ("index.bin", "base.bin", "queries.bin"):
+        shutil.copy(workdir / name, tmp_path / name)
+    cache_dir = tmp_path / "cache"
+    first = _cache_cli(tmp_path, cache_dir)
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["analysis_meta"]["groundtruth_cache"] == "miss"
+    second = _cache_cli(tmp_path, cache_dir)
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["analysis_meta"]["groundtruth_cache"] == "hit"
+
+    vectors = read_vectors(str(tmp_path / "base.bin")) + 1.0
+    write_vectors(str(tmp_path / "base.bin"), vectors)
+    changed = _cache_cli(tmp_path, cache_dir)
+    assert changed.returncode == 0, changed.stderr
+    assert json.loads(changed.stdout)["analysis_meta"]["groundtruth_cache"] == "miss"
+    assert len(list(cache_dir.glob("*.gt"))) == 2
+
+
+def test_pyvsag_analyze_groundtruth_cache_ignores_corrupt_entry(workdir, tmp_path):
+    cache_dir = tmp_path / "cache"
+    first = _cache_cli(workdir, cache_dir)
+    assert first.returncode == 0, first.stderr
+    entry = next(cache_dir.glob("*.gt"))
+    good_size = entry.stat().st_size
+    entry.write_bytes(b"garbage bytes")
+    corrupt = _cache_cli(workdir, cache_dir)
+    assert corrupt.returncode == 0, corrupt.stderr
+    assert "warning: ignoring corrupt ground truth cache" in corrupt.stderr
+    payload = json.loads(corrupt.stdout)
+    assert payload["analysis_meta"]["groundtruth_cache"] == "miss"
+    assert entry.stat().st_size == good_size
+    assert entry.read_bytes() != b"garbage bytes"
+    again = _cache_cli(workdir, cache_dir)
+    assert again.returncode == 0, again.stderr
+    assert json.loads(again.stdout)["analysis_meta"]["groundtruth_cache"] == "hit"
+
+
+def test_pyvsag_analyze_groundtruth_cache_unwritable_dir_warns(workdir, tmp_path):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    result = _cache_cli(workdir, blocker / "sub")
+    assert result.returncode == 0, result.stderr
+    assert "warning: cannot write the ground truth cache" in result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["analysis_meta"]["groundtruth_cache"] == "miss"
+
+
+def test_pyvsag_analyze_groundtruth_cache_with_sampled_queries(workdir, tmp_path):
+    cache_dir = tmp_path / "cache"
+    env = {"PYVSAG_CACHE_DIR": str(cache_dir)}
+    first = _sample_cli(workdir, "--sample", "4", "--seed", "5", "--no-missed", env=env)
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["analysis_meta"]["groundtruth_cache"] == "miss"
+    second = _sample_cli(workdir, "--sample", "4", "--seed", "5", "--no-missed", env=env)
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["analysis_meta"]["groundtruth_cache"] == "hit"
+    other = _sample_cli(workdir, "--sample", "4", "--seed", "6", "--no-missed", env=env)
+    assert other.returncode == 0, other.stderr
+    assert json.loads(other.stdout)["analysis_meta"]["groundtruth_cache"] == "miss"
+    assert len(list(cache_dir.glob("*.gt"))) == 2
+
+
+def test_pyvsag_analyze_groundtruth_cache_keys_on_query_layout(workdir, tmp_path):
+    queries = np.random.default_rng(3).integers(-8, 8, size=(QUERY_COUNT, DIM), dtype=np.int32)
+    ivecs = tmp_path / "queries.ivecs"
+    np.hstack([np.full((QUERY_COUNT, 1), DIM, dtype=np.int32), queries]).tofile(str(ivecs))
+    fvecs_link = tmp_path / "queries.fvecs"
+    os.symlink(str(ivecs), str(fvecs_link))
+    cache_dir = tmp_path / "cache"
+
+    def run(query_path, *extra):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-q",
+            str(query_path),
+            "-b",
+            str(workdir / "base.bin"),
+            "--no-missed",
+            *extra,
+            env={"PYVSAG_CACHE_DIR": str(cache_dir)},
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["analysis_meta"]["groundtruth_cache"]
+
+    assert run(ivecs) == "miss"
+    assert run(ivecs) == "hit"
+    # The same bytes decode to other queries as fvecs, so neither run may reuse the entry.
+    assert run(ivecs, "--query-data-type", "fvecs") == "miss"
+    assert run(fvecs_link) == "hit"
+    assert run(ivecs, "--query-data-type", "ivecs") == "hit"
+    assert len(list(cache_dir.glob("*.gt"))) == 2
+
+
+def test_pyvsag_analyze_groundtruth_cache_keys_on_base_layout(workdir, tmp_path):
+    values = np.random.default_rng(4).integers(0, 16, size=(COUNT, DIM), dtype=np.int32)
+    ivecs = tmp_path / "base.ivecs"
+    np.hstack([np.full((COUNT, 1), DIM, dtype=np.int32), values]).tofile(str(ivecs))
+    fvecs_link = tmp_path / "base.fvecs"
+    os.symlink(str(ivecs), str(fvecs_link))
+    cache_dir = tmp_path / "cache"
+
+    def run(base_path):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-q",
+            str(workdir / "queries.bin"),
+            "-b",
+            str(base_path),
+            "--no-missed",
+            env={"PYVSAG_CACHE_DIR": str(cache_dir)},
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["analysis_meta"]["groundtruth_cache"]
+
+    assert run(ivecs) == "miss"
+    # Same bytes and fingerprint, but decoded as fvecs: another ground truth.
+    assert run(fvecs_link) == "miss"
+    assert run(ivecs) == "hit"
+
+
+def test_pyvsag_analyze_groundtruth_cache_misses_for_another_index(workdir, tmp_path):
+    shutil.copy(workdir / "base.bin", tmp_path / "base.bin")
+    shutil.copy(workdir / "queries.bin", tmp_path / "queries.bin")
+    shutil.copy(workdir / "index.bin", tmp_path / "index.bin")
+    base, ids, _ = _dataset()
+    params = json.loads(json.dumps(HGRAPH_PARAMS))
+    params["index_param"]["max_degree"] = 32
+    second = pyvsag.Index("hgraph", params)
+    second.build(base, ids, COUNT, DIM)
+    second.save(str(tmp_path / "index2.bin"))
+
+    cache_dir = tmp_path / "cache"
+    first = _cache_cli(tmp_path, cache_dir)
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["analysis_meta"]["groundtruth_cache"] == "miss"
+    again = _cache_cli(tmp_path, cache_dir)
+    assert again.returncode == 0, again.stderr
+    assert json.loads(again.stdout)["analysis_meta"]["groundtruth_cache"] == "hit"
+
+    # A different index file with the same base and queries: labels differ, so the cache misses.
+    other = _pyvsag(
+        "analyze",
+        str(tmp_path / "index2.bin"),
+        "-q",
+        str(tmp_path / "queries.bin"),
+        "-b",
+        str(tmp_path / "base.bin"),
+        "--no-missed",
+        env={"PYVSAG_CACHE_DIR": str(cache_dir)},
+    )
+    assert other.returncode == 0, other.stderr
+    assert json.loads(other.stdout)["analysis_meta"]["groundtruth_cache"] == "miss"
+
+    # Rewriting the index file at the same path misses too.
+    shutil.copy(tmp_path / "index2.bin", tmp_path / "index.bin")
+    rewritten = _cache_cli(tmp_path, cache_dir)
+    assert rewritten.returncode == 0, rewritten.stderr
+    assert json.loads(rewritten.stdout)["analysis_meta"]["groundtruth_cache"] == "miss"
+
+
+class _RaisingParser:
+    """Parser stub that records ``error`` messages and exits like argparse."""
+
+    def __init__(self):
+        self.messages = []
+
+    def error(self, message):
+        self.messages.append(message)
+        raise SystemExit(2)
+
+
+def test_pyvsag_analyze_rejects_int8_query_analysis(tmp_path):
+    params = {
+        "dtype": "int8",
+        "metric_type": "ip",
+        "dim": DIM,
+        "index_param": {"base_quantization_type": "int8", "max_degree": 16, "ef_construction": 64},
+    }
+    index_path = tmp_path / "int8.index"
+    pyvsag.Index("hgraph", json.dumps(params)).save(str(index_path))
+    vectors = tmp_path / "vectors.npy"
+    np.save(str(vectors), np.ones((4, DIM), dtype=np.int8))
+    message = (
+        "query-based analysis is not supported for int8 indexes (the Python binding has no "
+        "int8 query path); run without the query and base options for the static report"
+    )
+    for extra in (("-b", str(vectors)), ("-q", str(vectors))):
+        result = _pyvsag("analyze", str(index_path), *extra, "-f", "json")
+        assert result.returncode == 2, result.stderr
+        assert message in result.stderr
+    static = _pyvsag("analyze", str(index_path), "-f", "json")
+    assert static.returncode == 0, static.stderr
+
+
+def test_pyvsag_analyze_fvecs_and_float64_base(workdir, tmp_path):
+    base = _dataset()[0]
+    fvecs = tmp_path / "base.fvecs"
+    rows = np.hstack([np.full((base.shape[0], 1), DIM, dtype=np.int32).view(np.float32), base])
+    rows.astype(np.float32).tofile(str(fvecs))
+    float64_npy = tmp_path / "base64.npy"
+    np.save(str(float64_npy), base.astype(np.float64))
+    reference = _sample_cli(workdir, "--sample", "5", "--no-cache", "-f", "json")
+    assert reference.returncode == 0, reference.stderr
+    expected = _stable_analysis(json.loads(reference.stdout))
+    for path in (fvecs, float64_npy):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-b",
+            str(path),
+            "--sample",
+            "5",
+            "--no-cache",
+            "-f",
+            "json",
+        )
+        assert result.returncode == 0, result.stderr
+        assert _stable_analysis(json.loads(result.stdout)) == expected
+
+
+def test_read_float32_base_rejects_lossy_or_reinterpreted_npy(tmp_path):
+    from pyvsag.analyze import _cli
+
+    base = _dataset()[0]
+    for dtype in ("uint16", "int64"):
+        path = tmp_path / ("base_%s.npy" % dtype)
+        np.save(str(path), np.ones((4, DIM), dtype=dtype))
+        with pytest.raises(ValueError, match="dtype mismatch: the base stores %s" % dtype):
+            _cli._read_float32_base(str(path), DIM)
+    overflow = tmp_path / "base_overflow.npy"
+    big = base.astype(np.float64)
+    for value in (1e39, np.nan, np.inf):
+        big[0, 0] = value
+        np.save(str(overflow), big)
+        with pytest.raises(ValueError, match="NaN, infinite or out-of-float32-range"):
+            _cli._read_float32_base(str(overflow), DIM)
+    bad = base.astype(np.float32)
+    bad[1, 2] = np.nan
+    for name, kind in (("bad.npy", "npy"), ("bad.fvecs", "fvecs"), ("bad.bin", "dense")):
+        path = tmp_path / name
+        if kind == "npy":
+            np.save(str(path), bad)
+        elif kind == "fvecs":
+            rows = np.empty((bad.shape[0], DIM + 1), dtype=np.float32)
+            rows[:, 0] = np.array([DIM], dtype=np.int32).view(np.float32)[0]
+            rows[:, 1:] = bad
+            rows.tofile(str(path))
+        else:
+            write_vectors(str(path), bad)
+        with pytest.raises(ValueError, match="NaN, infinite or out-of-float32-range"):
+            _cli._read_float32_base(str(path), DIM)
+    swapped = tmp_path / "base_be.npy"
+    np.save(str(swapped), base.astype(">f4"))
+    array, native = _cli._read_float32_base(str(swapped), DIM)
+    assert not native and array.dtype == np.dtype(np.float32)
+    np.testing.assert_array_equal(array, base)
+
+
+@pytest.mark.parametrize("dtype", [dtype for dtype, _ in HALF_DTYPES])
+def test_pyvsag_analyze_samples_half_precision_index(half_workdir, tmp_path, dtype):
+    base_path = tmp_path / "base.bin"
+    write_vectors(str(base_path), _dataset()[0])
+    result = _pyvsag(
+        "analyze",
+        str(half_workdir / (dtype + ".bin")),
+        "-b",
+        str(base_path),
+        "--sample",
+        "5",
+        "--no-cache",
+        "-f",
+        "json",
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["index"]["data_type"] == dtype
+    assert payload["analysis_meta"]["query_source"] == "base_sample"
+    assert _recall(payload) > 0
+
+
+def test_analyzer_base_decodes_only_non_dense_files(workdir, tmp_path):
+    import contextlib
+
+    from pyvsag.analyze import _cli
+
+    dense = str(workdir / "base.bin")
+    with contextlib.ExitStack() as stack:
+        assert _cli._analyzer_base(dense, DIM, None, stack) == dense
+    base_npy = tmp_path / "base.npy"
+    np.save(str(base_npy), _dataset()[0].astype(np.float64))
+    with contextlib.ExitStack() as stack:
+        copy = _cli._analyzer_base(str(base_npy), DIM, None, stack)
+        assert copy != str(base_npy)
+        np.testing.assert_array_equal(
+            read_vectors(copy, dtype="float32"), _dataset()[0].astype(np.float32)
+        )
+    assert not os.path.exists(copy)
+
+
+@pytest.mark.parametrize(
+    "change_before_lookup, preserve_stat", [(False, False), (True, False), (False, True)]
+)
+def test_groundtruth_cache_skipped_when_inputs_change(
+    workdir, tmp_path, monkeypatch, capsys, change_before_lookup, preserve_stat
+):
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("PYVSAG_CACHE_DIR", str(cache_dir))
+    base_path = tmp_path / "base.bin"
+    shutil.copyfile(str(workdir / "base.bin"), str(base_path))
+    parser = _cli_module._build_parser(profile="modern", prog="pyvsag analyze")
+    args = parser.parse_args(
+        [
+            str(workdir / "index.bin"),
+            "-q",
+            str(workdir / "queries.bin"),
+            "-b",
+            str(base_path),
+            "--no-missed",
+        ]
+    )
+    args = _cli_module._validate(parser, args)
+    _cli_module._pin_cache_inputs(args)
+    index = pyvsag.Index.from_file(str(workdir / "index.bin"))
+
+    def touch_base():
+        info = os.stat(str(base_path))
+        if preserve_stat:
+            # An in-place rewrite that keeps the inode, size and mtime.
+            with open(str(base_path), "r+b") as handle:
+                handle.seek(info.st_size - 4)
+                handle.write(b"\x00\x00\x80\x3f")
+            os.utime(str(base_path), ns=(info.st_atime_ns, info.st_mtime_ns))
+        else:
+            os.utime(str(base_path), ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+
+    if change_before_lookup:
+        touch_base()
+    else:
+        analyze = index.analyze
+
+        def changing_analyze(*args, **kwargs):
+            result = analyze(*args, **kwargs)
+            touch_base()
+            return result
+
+        monkeypatch.setattr(index, "analyze", changing_analyze)
+    analysis = _cli_module._analyze(index, args)
+    assert analysis["recall_query"] > 0
+    assert list(cache_dir.glob("*.gt")) == []
+    action = "reading" if change_before_lookup else "writing"
+    assert "an input file changed during the analysis; not %s" % action in capsys.readouterr().err
+
+
+def test_pyvsag_analyze_groundtruth_cache_hit_keeps_missed_recall(workdir, tmp_path):
+    cache_dir = tmp_path / "cache"
+    runs = []
+    for _ in range(2):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-q",
+            str(workdir / "queries.bin"),
+            "-b",
+            str(workdir / "base.bin"),
+            env={"PYVSAG_CACHE_DIR": str(cache_dir)},
+        )
+        assert result.returncode == 0, result.stderr
+        runs.append(json.loads(result.stdout))
+    cold, warm = runs
+    assert cold["analysis_meta"]["groundtruth_cache"] == "miss"
+    assert warm["analysis_meta"]["groundtruth_cache"] == "hit"
+    assert cold["missed_recall"]["reference"]["source"] == "base"
+    assert warm["missed_recall"] == cold["missed_recall"]
+
+
+def test_groundtruth_cache_needs_pinned_inputs(workdir, tmp_path, monkeypatch, capsys):
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("PYVSAG_CACHE_DIR", str(cache_dir))
+    parser = _cli_module._build_parser(profile="modern", prog="pyvsag analyze")
+    args = parser.parse_args(
+        [
+            str(workdir / "index.bin"),
+            "-q",
+            str(workdir / "queries.bin"),
+            "-b",
+            str(workdir / "base.bin"),
+            "--no-missed",
+        ]
+    )
+    args = _cli_module._validate(parser, args)
+    index = pyvsag.Index.from_file(str(workdir / "index.bin"))
+    analysis = _cli_module._analyze(index, args)
+    assert analysis["recall_query"] > 0
+    assert "groundtruth_cache" not in analysis["_analysis"]
+    assert list(cache_dir.glob("*.gt")) == []
+    assert "changed during the analysis" not in capsys.readouterr().err
+
+
+def test_pyvsag_analyze_groundtruth_cache_with_save_groundtruth(workdir, tmp_path):
+    cache_dir = tmp_path / "cache"
+    saved = tmp_path / "saved.gt"
+    first = _cache_cli(workdir, cache_dir, "--save-gt", str(saved))
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["analysis_meta"]["groundtruth_cache"] == "miss"
+    assert saved.stat().st_size > 0
+    second_saved = tmp_path / "saved2.gt"
+    second = _cache_cli(workdir, cache_dir, "--save-gt", str(second_saved))
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["analysis_meta"]["groundtruth_cache"] == "hit"
+    assert second_saved.stat().st_size == saved.stat().st_size
+    ids, distances = read_groundtruth(str(second_saved))
+    assert ids.shape == (QUERY_COUNT, GT_DEPTH)
+    assert distances.shape == ids.shape
+
+
+def test_sampled_queries_keep_the_seeded_random_order(tmp_path):
+    rows, dim = 200, 4
+    base = np.repeat(np.arange(rows, dtype=np.float32)[:, None], dim, axis=1)
+    path = str(tmp_path / "base.bin")
+    write_vectors(path, base)
+    index = argparse.Namespace(_dim=dim, _dtype="float32")
+    args = argparse.Namespace(base_path=path, sample=rows, seed=11, max_queries=100)
+
+    queries, truncated, sample, _ = _cli_module._sample_queries(index, args)
+
+    expected = np.random.default_rng(11).choice(rows, size=rows, replace=False)[:100]
+    assert truncated
+    assert sample == {"count": rows, "seed": 11, "base_rows": rows}
+    np.testing.assert_array_equal(queries[:, 0].astype(np.int64), expected)
+    assert queries[:, 0].max() >= rows // 2
