@@ -36,7 +36,7 @@ TestPyPI 安装方式、本地打包流程及接口说明详见 [Python (pyvsag)
 npm install vsag
 ```
 
-npm 包 `vsag` 支持 Node.js 16.0.0 及以上版本（基于 Node-API v8），内置 TypeScript 类型声明（`dist/index.d.ts`），绑定源码位于 `typescript/` 目录。
+npm 包 `vsag` 支持 Node.js 16.0.0 及以上版本（基于 Node-API v8），内置 TypeScript 类型声明（`dist/index.d.ts`），绑定源码位于 `typescript/` 目录。导出类、源码构建步骤与接口详情参见 [Node.js / TypeScript（vsag）](../api/typescript.md)。
 
 ### 独立 C++ 与 C 预编译包
 
@@ -133,5 +133,5 @@ cmake --build build-release --parallel 6
 
 - [5 分钟快速上手](quickstart.md) — 使用 Python 或 C++ 完成第一个 `hgraph` 索引的构建、检索、落盘与加载。
 - [核心概念](core_concepts.md) — 了解 `Dataset` 内存所有权、距离度量公式、量化重排流水线与 JSON 参数结构。
-- [Python (pyvsag)](pyvsag.md) 与 [C API](c_api.md) — 查看各语言绑定的安装细节与运行时行为。
+- [Python (pyvsag)](pyvsag.md)、[C API](c_api.md) 与 [Node.js / TypeScript（vsag）](../api/typescript.md) — 查看各语言绑定的安装细节与运行时行为。
 - [编译构建](../development/building.md) — 配置离线依赖镜像、自定义构建目录及开发者测试目标。

@@ -28,12 +28,12 @@ Start with the recommended Tier 1 defaults below unless your workload requires a
 | Multi-vector (MaxSim) search | [SIMQ](indexes/simq.md) (`"simq"`) for ColBERT-style token sets scored with MaxSim aggregation and quantized candidate pruning. | [Multi-Vector Search](scenarios/multi_vector_search.md), [SIMQ](indexes/simq.md) |
 | Quantization & reorder | `fp32` and `fp16` without training; `sq8` / `sq8_uniform` and `rabitq` ([`x+y` split](quantization/rabitq_split.md)) with optional `use_reorder: true` precise reranking. | [Quantization](quantization/) |
 | Filtering & persistence | In-traversal ID and attribute predicates (`Bitset`, callback, `Filter`, `AttributeSet`); persistence via `SerializeStreaming` / `Index::Load` or `BinarySet` / `ReaderSet`. | [Filtering and Hybrid Search](advanced/filtered_search.md), [Persistence and Loading](scenarios/persistence.md) |
-| Language bindings | C++17+ public headers (`include/vsag/vsag.h`), Python 3.10+ ([`pyvsag`](guide/pyvsag.md)), versioned [C API](guide/c_api.md) (`include/vsag/vsag_c_api.h`), and Node.js `vsag`. | [C++ API](api/), [Python (`pyvsag`)](guide/pyvsag.md), [C API](guide/c_api.md) |
+| Language bindings | C++17+ public headers (`include/vsag/vsag.h`), Python 3.10+ ([`pyvsag`](guide/pyvsag.md)), versioned [C API](guide/c_api.md) (`include/vsag/vsag_c_api.h`), and [Node.js / TypeScript (`vsag`)](api/typescript.md). | [C++ API](api/), [Python (`pyvsag`)](guide/pyvsag.md), [C API](guide/c_api.md), [Node.js / TypeScript (`vsag`)](api/typescript.md) |
 
 Specialized options cover workloads outside those defaults:
 
 - **Specialized indexes**: [LazyHGraph](indexes/lazy_hgraph.md) starts small `float32` collections as exact scans before converting to a graph; [Pyramid](indexes/pyramid.md) scopes queries by `/` hierarchical path prefixes (see [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)); [BruteForce](indexes/brute_force.md) and [WARP](indexes/warp.md) provide exact single-vector and multi-vector baselines.
-- **Specialized compression**: [Product Quantization (`pq`)](quantization/pq.md), [PQ FastScan (`pqfs`)](quantization/pqfs.md), [SAQ](quantization/saq.md), and [Transform Quantizer (`tq`)](advanced/quantization_transform.md) address tighter memory budgets or skewed vector distributions.
+- **Specialized compression**: [Product Quantization (`pq`)](quantization/pq.md), [PQ FastScan (`pqfs`)](quantization/pqfs.md), [SAQ](quantization/saq.md), and [Transform Quantizer (`tq`)](quantization/quantization_transform.md) address tighter memory budgets or skewed vector distributions.
 - **Evaluation and auto-tuning**: [AutoTune](tuning/autotune_and_eval.md#autotune) and the [Evaluation Tool](tuning/autotune_and_eval.md#evaluation-tool) search build and query parameter combinations against target recall thresholds.
 - **Lightweight runtime**: [VSAG Lite](development/lite_first.md) (`[Experimental]`) builds a reduced-dependency standalone C++17 subset for resource-constrained deployments.
 
@@ -56,7 +56,7 @@ This documentation is organized into five parts matching the sidebar navigation:
   - Host runtime integration: [Production Runtime Integration](tuning/runtime_integration.md) (custom `Allocator`, `ThreadPool`, per-search allocator, custom `Reader` IO, `Logger`, and binary compatibility checks).
 - **Reference Manual** — Look up exact JSON keys, data types, and public API contracts:
   - Algorithms and compression: [Indexes](indexes/), [Quantization](quantization/), and [Index Parameters](resources/index_parameters.md).
-  - Language APIs: [C++ API Reference](api/), [Python (`pyvsag`)](guide/pyvsag.md), and [C API](guide/c_api.md).
+  - Language APIs: [C++ API Reference](api/), [Python (`pyvsag`)](guide/pyvsag.md), [C API](guide/c_api.md), and [Node.js / TypeScript (vsag)](api/typescript.md).
   - Lightweight subset: [VSAG Lite](development/lite_first.md) (`[Experimental]`).
 - **Contributing and Project** — Build and test VSAG from source, contribute changes, or consult project records:
   - Source builds and layout: [Building](development/building.md), [Offline / Air-gapped Builds](development/offline_build.md), [Code Structure](development/code_structure.md), and [Running Tests](development/testing.md).

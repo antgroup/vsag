@@ -1,38 +1,34 @@
-# PQ FastScan
+<!-- vsag-doc
+tier: 2
+category: quantizer
+status: specialized
+languages: cpp, python
+-->
 
-`pqfs` 是 [乘积量化](pq.md) 的一个 SIMD 加速变种：将 `pq_bits` 固定为 4，
-并采用专为 AVX-2 / AVX-512 "FastScan" 查表内核设计的内存布局。代价是仅
-支持 4 位，但能带来显著更高的距离计算吞吐。
+# PQ FastScan（`pqfs`）
 
-![PQ FastScan：16 向量 4 位交错块与 SIMD LUT 查表](../figures/quantization/pqfs-block.svg)
+PQ FastScan（`"pqfs"`）是[乘积量化](pq.md)的 4 位 SIMD 加速变体，将每个子空间的码本固定为 `16` 个聚类中心，并把查询查找表量化为紧凑字节以利用寄存器级 SIMD shuffle 内核批量评估距离。它属于 Tier 2 专用量化器，适合追求高批处理扫描吞吐并配合精确重排的检索工作负载。
 
-> 实现：`src/quantization/product_quantization/pq_fastscan_quantizer.cpp`，
-> 参数文件 `pq_fastscan_quantizer_parameter.cpp`。
+| 能力项 | 取值 |
+| --- | --- |
+| `base_quantization_type` | `"pqfs"`（或作为 `"tq"` `tq_chain` 的末端量化器） |
+| 层级 / 状态 | Tier 2 —— 专用场景 |
+| 每维比特数 | `4 * base_pq_dim / dim`（每向量 `(base_pq_dim + 1) / 2` 字节 + 共享码本 `16 * dim * 4` 字节） |
+| 是否需要训练 | 是（最多采样 `65536` 条向量，逐子空间聚类 `16` 个中心） |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16` |
+| 支持的距离度量 | `l2`、`ip`、`cosine` |
+| 支持的索引 | [IVF](../indexes/ivf.md)（仅 `Build`）、[HGraph](../indexes/hgraph.md)、[LazyHGraph](../indexes/lazy_hgraph.md)、[Pyramid](../indexes/pyramid.md)、[BruteForce](../indexes/brute_force.md) |
+| 推荐重排搭配 | `use_reorder: true` 搭配 `precise_quantization_type: "fp16"` 或 `"fp32"` |
 
-## 何时使用
+## 何时选择
 
-- 平台有 AVX-2（最好还有 AVX-512）；FastScan 内核正是选用 `pqfs` 而非
-  `pq` 的主要理由。
-- 关注的不只是内存，还有搜索吞吐。
-- 4 位子空间码本（每子向量 16 个中心）能满足召回目标——通常配合重排即
-  可。
+- **在 [IVF](../indexes/ivf.md) 静态构建中选择 `"pqfs"`**：IVF 倒排桶按 32 条向量交错打包 4 位编码，利用 SIMD shuffle 指令（`AVX-512`、`AVX2`、`ARM SVE` / `NEON`）并行扫描桶内候选，显著提升计算受限场景的 QPS。
+- **在图索引或扁平索引中选择 `"pqfs"`**：相比相同 `base_pq_dim` 的 8 位 [`"pq"`](pq.md)，基础码体积减半、码本缩小 `16x`（或在相同字节预算下划分双倍子空间），配合 `fp16` / `fp32` 重排即可恢复精度。
+- **改选 [`"pq"`](pq.md) 或 Tier 1 [RaBitQ](rabitq.md)**：需要在 IVF 构建后继续增量 `Add`、在 HGraph 上处理 `int8` 输入，或不开启重排仍要求较高粗排精度时。
 
-如果平台不具备所需的 SIMD 宽度，请回退到普通 [`pq`](pq.md)。
+## 标准配置示例
 
-## 内存代价（仅码）
-
-每向量 `ceil(pq_dim / 2) = (pq_dim + 1) / 2` 字节——奇数和偶数 `pq_dim`
-都支持（`src/quantization/product_quantization/pq_fastscan_quantizer.cpp:41`）。
-码本：`pq_dim × 16 × subspace_dim × 4` 字节——因为每子空间只有 16 个中心，
-比 8 位 `pq` 的码本小很多。
-
-## 参数
-
-| Key | 类型 | 默认 | 含义 |
-| --- | --- | --- | --- |
-| `pq_dim` | int | `1` | 子向量数量。必须整除 `dim`。`pq_bits` 在内部**固定为 4** 且不可配（`pq_fastscan_quantizer_parameter.cpp:28-33`）。 |
-
-在 HGraph 上以 `base_pq_dim` 暴露（`src/algorithm/hgraph.cpp:465-472`）。
+在 [IVF](../indexes/ivf.md) 中，推荐将 `"pqfs"` 桶存储与残差编码及 `fp16` 精确重排搭配：
 
 ```json
 {
@@ -40,38 +36,42 @@
     "metric_type": "l2",
     "dim": 128,
     "index_param": {
+        "buckets_count": 256,
         "base_quantization_type": "pqfs",
-        "base_pq_dim": 32,
-        "max_degree": 32,
-        "ef_construction": 300,
+        "base_pq_dim": 64,
+        "use_residual": true,
         "use_reorder": true,
         "precise_quantization_type": "fp16"
     }
 }
 ```
 
-## 训练
+在 [HGraph](../indexes/hgraph.md) 中，同样在 `index_param` 内配置 `"base_quantization_type": "pqfs"` 与 `"base_pq_dim"`，并开启 `"use_reorder": true`。
 
-设置了 `NEED_TRAIN`。在每子空间训练 16 中心码本；比 `pq` 的 256 中心训练
-更便宜。
+## 参数说明
 
-## 度量兼容性
+| 参数 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `base_pq_dim` | `int` | `1` | 等宽 4 位子空间数量（每字节打包 `2` 个子空间）。必须整除 `dim`；取 `32` 的倍数最利于对齐 SIMD 批宽。 |
 
-`l2`、`ip`、`cosine`——覆盖与 `pq` 一致。LUT 布局因度量而异，但由量化器
-透明处理。
+子空间位宽固定为 `4` 位（每子空间 `16` 个中心），不可修改。奇数与偶数的 `base_pq_dim` 因子均受支持（单向量码长为 `(base_pq_dim + 1) / 2` 字节）。
 
-## 实践要点
+## 工作原理
 
-- `pq_dim` 最好是内核预期 SIMD 批宽的倍数（实现在 AVX-512 上内部使用
-  32）。拿不准时，选 `pq_dim ∈ {32, 64, 96, 128}`。
-- 相对 `pq` 的优势是**相同召回下的吞吐**，而非内存（4 位码本身就小，但
-  `pq` 设 `pq_bits = 4` 同样能匹配大小）。
-- 想最大化召回恢复，配合 `use_reorder: true` 与 `fp16` 或 `fp32` 精确
-  存储。
+![PQ FastScan：16 向量 4 位交错块与 SIMD LUT 查表](../figures/quantization/pqfs-block.svg)
+
+训练阶段将 `dim` 均分为 `base_pq_dim` 个子空间，最多采样 `65536` 条向量（`cosine` 先归一化）在各子空间训练 16 中心 k-means，训练开销与码本大小均显著低于 8 位 `pq`。查询阶段，VSAG 先计算各子空间到 `16` 个中心的浮点距离，再将查找表线性量化为带缩放与偏移系数的 `uint8` 表项，使其可常驻 SIMD 寄存器。在 [IVF](../indexes/ivf.md) 倒排桶中，编码按 32 条向量一组做 4 位转置交错打包，单轮寄存器查表即可同时累加 32 个候选的距离；在基于扁平存储的索引（[HGraph](../indexes/hgraph.md)、[Pyramid](../indexes/pyramid.md)、[BruteForce](../indexes/brute_force.md)）中，每字节按行紧凑存放相邻两个子空间的半字节编码。由于 16 中心码本与 8 位查表属于粗粒度近似，生产部署通常配合 `use_reorder: true` 对粗筛候选做精确重排。
+
+## 约束与常见陷阱
+
+- **显式配置 `base_pq_dim`**：默认值 `base_pq_dim: 1` 会把整条向量压成 4 比特（仅 `16` 个离散值）；由于每子空间仅占 4 位，常取 `dim / 2` 或 `dim / 4`（优先选择 `32`、`64`、`128` 等 `32` 的倍数），并确保 `dim % base_pq_dim == 0`。
+- **IVF 使用限制**：在 [IVF](../indexes/ivf.md) 中，`"pqfs"` 仅可用作批量 `Build` 的 `base_quantization_type`，构建后不支持增量 `Add`，且不能将 `precise_quantization_type` 设为 `"pqfs"`（否则抛出 `INVALID_ARGUMENT`）。
+- **高召回场景必须搭配重排**：不开启 `use_reorder: true` 时，4 位子空间量化的召回上限明显低于 `sq8`、`rabitq` 或 `saq`。
 
 ## 相关页面
 
-- [乘积量化（PQ）](pq.md)
-- [HGraph 索引](../indexes/hgraph.md)
-- [量化变换](../advanced/quantization_transform.md)
+- [乘积量化（`pq`）](pq.md)
+- [量化变换（`tq`）](quantization_transform.md)
+- [IVF](../indexes/ivf.md)
+- [HGraph](../indexes/hgraph.md)
 - [量化总览](./)

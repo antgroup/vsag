@@ -54,7 +54,7 @@
   - [乘积量化（PQ）](quantization/pq.md)
   - [PQ FastScan](quantization/pqfs.md)
   - [SAQ（分段码字调整量化）](quantization/saq.md)
-  - [量化变换（TQ）](advanced/quantization_transform.md)
+  - [量化变换（TQ）](quantization/quantization_transform.md)
 - [索引参数](resources/index_parameters.md)
 - [C++ API 参考](api/README.md)
   - [Factory 与 Engine](api/factory_engine.md)
@@ -66,6 +66,7 @@
   - [辅助类型](api/types.md)
 - [Python (pyvsag)](guide/pyvsag.md)
 - [C API](guide/c_api.md)
+- [Node.js / TypeScript（vsag）](api/typescript.md)
 - [VSAG Lite（实验性）](development/lite_first.md)
   - [Lite RaBitQ 设计](development/lite_rabitq_design.md)
 
