@@ -900,7 +900,7 @@ jobs:
         run: |
           python3 scripts/testing/team_test_shards.py run \
             --plan "$TEAM_ARTIFACTS/meta/plan.json" --build-root "$TEAM_ARTIFACTS/build" \
-            --shard "$SHARD_INDEX" --workers 4 --batch-size 32 --batch-target-seconds 25 --timeout 3600 --example-timeout 1800 \
+            --shard "$SHARD_INDEX" --workers 5 --batch-size 32 --batch-target-seconds 25 --timeout 3600 --example-timeout 1800 \
             --output-dir "$PWD/ci-logs/shard-$SHARD_INDEX"
       - name: Record additional check outcomes
         if: always()

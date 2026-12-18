@@ -186,21 +186,36 @@ SameResults(const DatasetPtr& actual, const DatasetPtr& expected) {
 }
 }  // namespace
 
-TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
-          "[ut][SINDIV2][SINDIV2Parallel]") {
+namespace {
+void
+CheckPartitionScores(bool extension) {
     const auto quantization = GENERATE(SparseValueQuantizationType::FP32,
                                        SparseValueQuantizationType::FP16,
                                        SparseValueQuantizationType::SQ8);
     const bool reorder = GENERATE(false, true);
     const uint32_t workers = GENERATE(0U, 3U);
+    const auto release = GENERATE(SearchExecutionRelease::PHASE, SearchExecutionRelease::TASK);
+    const bool fair = GENERATE(false, true);
+    const bool remap = GENERATE(false, true);
+
+    // Keep both release policies under contention, plus the FP16 fallback and SQ8 worker paths.
+    const bool representative =
+        (quantization == SparseValueQuantizationType::FP32 && !reorder && workers == 3 && fair &&
+         !remap) ||
+        (quantization == SparseValueQuantizationType::FP16 && reorder && workers == 0 &&
+         release == SearchExecutionRelease::PHASE && !fair && remap) ||
+        (quantization == SparseValueQuantizationType::SQ8 && reorder && workers == 3 &&
+         release == SearchExecutionRelease::TASK && !fair && remap);
+    if (representative == extension) {
+        return;
+    }
+    CAPTURE(quantization, reorder, workers, release, fair, remap);
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     IndexCommonParam common;
     common.allocator_ = allocator;
     common.metric_ = MetricType::METRIC_TYPE_IP;
     common.dim_ = 3;
-    const auto release = GENERATE(SearchExecutionRelease::PHASE, SearchExecutionRelease::TASK);
     common.search_resources_ = std::make_shared<SearchExecutionContext>(workers, release);
-    const bool fair = GENERATE(false, true);
     common.search_resources_->fair_backfill = fair;
     auto parameters = std::make_shared<SINDIV2Parameter>();
     parameters->term_id_limit = 8;
@@ -208,7 +223,7 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
     parameters->immutable = true;
     parameters->doc_prune_ratio = 0.0F;
     parameters->use_reorder = reorder;
-    parameters->remap_term_ids = GENERATE(false, true);
+    parameters->remap_term_ids = remap;
     parameters->rerank_type = "fp16";
     parameters->use_quantization = quantization != SparseValueQuantizationType::FP32;
     parameters->sparse_value_quant_type = quantization;
@@ -617,6 +632,18 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
             REQUIRE(actual->GetStatistics({"sindi_v2_granted_slots"})[0] == "1");
         }
     }
+}
+
+}  // namespace
+
+TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
+          "[ut][SINDIV2][SINDIV2Parallel][test_tier]") {
+    CheckPartitionScores(false);
+}
+
+TEST_CASE("SINDIV2 partition score configuration extension",
+          "[ut][SINDIV2][SINDIV2Parallel][test_tier][nightly_matrix]") {
+    CheckPartitionScores(true);
 }
 
 TEST_CASE("SINDIV2 partition options validate ratio and width",

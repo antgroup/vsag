@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -132,6 +133,11 @@ class MainPolicyTest(unittest.TestCase):
         for kind, folder in (("unittests", "src"), ("functests", "tests")):
             source = "\n".join(p.read_text() for p in (ROOT / folder).rglob("*test*.cpp"))
             for name in data[kind]: self.assertIn('"' + name + '"', source)
+            for name in data["branch_regressions"][kind]:
+                self.assertRegex(source, r'"' + re.escape(name) + r'",\s*"[^"]*\[nightly_matrix\]')
+            self.assertFalse(set(data[kind]) & set(data["branch_regressions"][kind]))
+        aarch64 = (ROOT / ".github/actions/asan-build-and-test-test-asan-aarch64/action.yml").read_text()
+        self.assertIn("--include-branch-regressions", aarch64)
         for name in data["examples"]: self.assertTrue((ROOT / "examples/cpp" / (name + ".cpp")).is_file())
 
     def test_nightly_full_regression_is_scheduled_and_manual(self):

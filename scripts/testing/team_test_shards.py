@@ -12,6 +12,7 @@ import argparse
 import concurrent.futures
 from collections import Counter
 from contextlib import ExitStack
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -30,6 +31,8 @@ import xml.etree.ElementTree as ET
 
 SCHEMA = 3
 EXAMPLE_FALLBACK_SECONDS = 300.0
+CASE_FALLBACK_SECONDS = 1.0
+
 
 
 class ShardError(ValueError):
@@ -180,8 +183,14 @@ def example_duration_id(relative):
     return digest(["example-duration", relative])
 
 
+@lru_cache(maxsize=1)
+def initial_duration_weights():
+    return load_json(Path(__file__).resolve().with_name("team_test_initial_durations.json"))
+
+
 def example_seconds(relative, durations):
-    return durations.get(example_duration_id(relative), EXAMPLE_FALLBACK_SECONDS)
+    initial = initial_duration_weights()["examples"].get(relative, EXAMPLE_FALLBACK_SECONDS)
+    return durations.get(example_duration_id(relative), initial)
 
 
 def example_id(relative, metadata):
@@ -259,13 +268,16 @@ def execute_example(relative, metadata, root, output, timeout, cancelled):
     return result
 
 
-def mixed_tasks(batches, examples, durations, target_seconds):
+def case_seconds(test, durations):
+    initial = initial_duration_weights()["cases"].get(test["binary"], {}).get(test["name"], CASE_FALLBACK_SECONDS)
+    return durations.get(test["id"], initial)
+
+
+def mixed_tasks(batches, examples, durations):
     """Keep batches intact and schedule measured long tasks before short tasks."""
     tasks = []
     for index, batch in enumerate(batches):
-        seconds = (sum(durations[t["id"]] for t in batch)
-                   if all(t["id"] in durations for t in batch)
-                   else (target_seconds or EXAMPLE_FALLBACK_SECONDS))
+        seconds = sum(case_seconds(test, durations) for test in batch)
         tasks.append((seconds, f"catch2:{index:06d}", "catch2", index, batch))
     for relative, metadata in sorted(examples.items()):
         tasks.append((example_seconds(relative, durations), "example:" + relative,
@@ -478,22 +490,18 @@ def make_batches(selected, batch_size, durations=None, target_seconds=None):
     finite_positive(target_seconds, "Batch target seconds")
     durations = {} if durations is None else durations
     validate_durations(durations)
-    weighted = [(sum(durations[test["id"]] for test in group)
-                 if all(test["id"] in durations for test in group) else None, group)
-                for group in groups]
-    # Unknown groups run alone: a missing estimate must not turn a new slow
-    # case into a long serial batch. Stable IDs break all scheduling ties.
+    weighted = [(sum(case_seconds(test, durations) for test in group), group) for group in groups]
+
     def sort_key(pair):
         seconds, group = pair
-        return (-(seconds if seconds is not None else target_seconds),
-                tuple(sorted(test["id"] for test in group)))
+        return (-seconds, tuple(sorted(test["id"] for test in group)))
 
     packed = []
     for seconds, group in sorted(weighted, key=sort_key):
         candidates = []
-        if seconds is not None and seconds < target_seconds and len(group) <= batch_size:
+        if seconds < target_seconds and len(group) <= batch_size:
             candidates = [index for index, (weight, batch) in enumerate(packed)
-                          if weight is not None and weight < target_seconds
+                          if weight < target_seconds
                           and batch[0]["binary"] == group[0]["binary"]
                           and weight + seconds <= target_seconds
                           and len(batch) + len(group) <= batch_size]
@@ -548,11 +556,8 @@ def make_plan(inventory_value, shard_count, durations=None):
     example_ids = {example_duration_id(relative) for relative in inventory_value.get("examples", {})}
     durations = {key: seconds for key, seconds in durations.items()
                  if key in current_ids or key in example_ids}
-    # Example runtimes must not change the fallback for unknown Catch2 cases.
-    known = sorted(seconds for key, seconds in durations.items() if key in current_ids)
-    fallback = known[len(known) // 2] if known else 1.0
     shards = [{"index": index, "test_ids": [], "estimated_seconds": 0.0} for index in range(shard_count)]
-    weighted = [(sum(durations.get(test["id"], fallback) for test in group),
+    weighted = [(sum(case_seconds(test, durations) for test in group),
                  sorted(test["id"] for test in group)) for group in groups]
     for seconds, test_ids in sorted(weighted, key=lambda pair: (-pair[0], pair[1])):
         target = min(shards, key=lambda shard: (shard["estimated_seconds"], shard["index"]))
@@ -984,8 +989,7 @@ def run(args):
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
             if examples:
-                tasks = mixed_tasks(batches, examples, value["duration_history"],
-                                    args.batch_target_seconds)
+                tasks = mixed_tasks(batches, examples, value["duration_history"])
             else:
                 # A shard with no examples retains its existing Catch2 queue order.
                 tasks = [(0, "", "catch2", index, batch) for index, batch in enumerate(batches)]
@@ -1154,7 +1158,7 @@ def main(argv=None):
     command.add_argument("--workers", type=int, default=1)
     command.add_argument("--batch-size", type=int, default=1, help="Maximum cases per batch, except an indivisible filter group")
     command.add_argument("--batch-target-seconds", type=float,
-                         help="Pack known short groups up to this estimated duration; unknown or slow groups run alone")
+                         help="Pack short groups up to this estimated duration; slow groups run alone")
     command.add_argument("--timeout", type=float, default=900, help="Per-batch execution timeout in seconds")
     command.add_argument("--example-timeout", type=float, default=1800, help="Per-example execution timeout in seconds")
     command.add_argument("--output-dir", required=True)

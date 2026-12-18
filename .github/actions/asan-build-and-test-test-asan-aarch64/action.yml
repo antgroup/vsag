@@ -33,7 +33,7 @@ runs:
         export LSAN_OPTIONS="suppressions=$(pwd)/omp.supp"
         chmod +x ./build/tests/${{ inputs.matrix-test-type }}
         if [ "$SMOKE" = "true" ]; then
-          python3 scripts/ci/platform_smoke.py "${{ inputs.matrix-test-type }}"
+          python3 scripts/ci/platform_smoke.py "${{ inputs.matrix-test-type }}" --include-branch-regressions
         else
           ./scripts/testing/test_parallel_by_name.sh ${{ inputs.matrix-test-type }}
         fi

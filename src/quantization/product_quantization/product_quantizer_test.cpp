@@ -70,7 +70,7 @@ TestComputeMetricPQ(uint64_t dim, int64_t pq_dim, int count, float error = 1e-5)
     TestComputeCodes<ProductQuantizer<metric>, metric>(quantizer, dim, count, error * dim);
 }
 
-TEST_CASE("ProductQuantizer Compute", "[ut][ProductQuantizer]") {
+TEST_CASE("ProductQuantizer Compute", "[ut][ProductQuantizer][nightly_matrix]") {
     constexpr MetricType metrics[3] = {
         MetricType::METRIC_TYPE_L2SQR,
         MetricType::METRIC_TYPE_IP,

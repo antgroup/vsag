@@ -305,9 +305,19 @@ TestHGraphNonstandardID(const fixtures::HGraphTestIndexPtr& test_index,
     }
 }
 
-TEST_CASE("HGraph Test NonstandardID", "[ft][build][hgraph][pr]") {
+TEST_CASE("HGraph Test NonstandardID", "[ft][build][hgraph][pr][test_tier]") {
     auto test_index = std::make_shared<fixtures::HGraphTestIndex>();
     auto resource = test_index->GetResource(true, fixtures::budget::CurrentCaseIdentity(__FILE__));
+    // A small graph still exercises labels that exceed 32 bits.
+    resource->base_count = std::min<uint64_t>(resource->base_count, 600);
+    TestHGraphNonstandardID(test_index, resource);
+}
+
+TEST_CASE("HGraph NonstandardID large graph", "[ft][build][hgraph][test_tier][nightly_matrix]") {
+    auto test_index = std::make_shared<fixtures::HGraphTestIndex>();
+    auto identity = fixtures::budget::CurrentCaseIdentity(__FILE__);
+    identity.name = "HGraph Test NonstandardID";
+    auto resource = test_index->GetResource(true, identity);
     TestHGraphNonstandardID(test_index, resource);
 }
 

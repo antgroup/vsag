@@ -644,7 +644,8 @@ TEST_CASE("PiPNN pruning scratch does not retain neighbors from another source",
     }
 }
 
-TEST_CASE("PiPNN small leaf candidates match exhaustive directed selection", "[ut][pipnn]") {
+TEST_CASE("PiPNN small leaf candidates match exhaustive directed selection",
+          "[ut][pipnn][nightly_matrix]") {
     const auto metric =
         GENERATE(vsag::MetricType::METRIC_TYPE_L2SQR, vsag::MetricType::METRIC_TYPE_IP);
     // Exercise partial/full 32-candidate prefilter blocks, including the K=5 seed offset.

@@ -49,16 +49,15 @@ GraphInterfaceTest::BasicTest(uint64_t max_id,
     std::mt19937 rng(rd());
 
     for (auto& pair : maps) {
-        auto& vec_ptr = pair.second;
-        int max_possible_length = keys.size();
-        int length = random() % (max_degree - 1) + 2;
-        length = std::min(length, max_possible_length);
-        std::vector<InnerIdType> temp_keys = keys;
-        std::shuffle(temp_keys.begin(), temp_keys.end(), rng);
-
-        vec_ptr->resize(length);
-        for (int i = 0; i < length; ++i) {
-            (*vec_ptr)[i] = temp_keys[i];
+        auto& neighbors = *pair.second;
+        const auto length = std::min<uint64_t>(random() % (max_degree - 1) + 2, keys.size());
+        neighbors.reserve(length);
+        // A Fisher-Yates prefix selects distinct neighbors in random order.
+        // The next sample can start from the resulting permutation.
+        for (uint64_t i = 0; i < length; ++i) {
+            const auto position = std::uniform_int_distribution<uint64_t>(i, keys.size() - 1)(rng);
+            std::swap(keys[i], keys[position]);
+            neighbors.push_back(keys[i]);
         }
     }
 

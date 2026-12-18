@@ -30,7 +30,7 @@
 #include "json_wrapper.h"
 #include "vsag/vsag.h"
 
-TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache]") {
+TEST_CASE("PiPNN public cache round trip", "[ft][pipnn_cache][nightly_matrix]") {
     const std::string index_type = GENERATE("hgraph", "pyramid");
     const std::string metric = GENERATE("l2", "ip", "cosine");
     const auto threads = GENERATE(1, 4);
