@@ -594,13 +594,19 @@ describe('synced theme/head.hbs Copy Markdown toolbar button', () => {
         const pageEn = await runToolbarScenario({ pathname: '/docs/en/indexes/hgraph.html' });
         assert.equal(pageEn.fetchedCalls[0].url, '/docs/en/indexes/hgraph.md');
 
-        // 4. Local mdBook preview (/guide/quickstart.html) hides #lang-toggle while keeping #copy-md
+        // 4. Local mdBook preview (/guide/quickstart.html) hides both #lang-toggle and #copy-md
+        // because mdbook serve does not stage raw .md sources into its HTML output directory.
         const localBook = await runToolbarScenario({ pathname: '/guide/quickstart.html' });
         assert.equal(localBook.langBtn, null);
-        assert.ok(localBook.copyBtn);
-        assert.equal(localBook.fetchedCalls[0].url, '/guide/quickstart.md');
+        assert.equal(localBook.copyBtn, null);
 
-        // 5. Synthetic mdBook print.html omits #copy-md
+        // 5. Deployed blog path (/blogs/en/release.html) enables both #lang-toggle and #copy-md
+        const blogEn = await runToolbarScenario({ pathname: '/blogs/en/release.html' });
+        assert.ok(blogEn.langBtn);
+        assert.ok(blogEn.copyBtn);
+        assert.equal(blogEn.fetchedCalls[0].url, '/blogs/en/release.md');
+
+        // 6. Synthetic mdBook print.html omits #copy-md
         const printPage = await runToolbarScenario({ pathname: '/docs/en/print.html' });
         assert.equal(printPage.copyBtn, null);
     });

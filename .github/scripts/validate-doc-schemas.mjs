@@ -63,19 +63,15 @@ const ALLOWED_SCHEMA_KEYWORDS = new Set([
     'minLength',
     'maxLength',
     'pattern',
-    'format',
     'items',
-    'prefixItems',
     'minItems',
     'maxItems',
     'uniqueItems',
-    'contains',
     'properties',
     'patternProperties',
     'additionalProperties',
     'required',
     'dependentRequired',
-    'dependentSchemas',
     'propertyNames',
     'minProperties',
     'maxProperties',
@@ -745,7 +741,7 @@ function inspectSchemaNode(
 
     for (const key of Object.keys(node)) {
         if (!ALLOWED_SCHEMA_KEYWORDS.has(key)) {
-            errors.push(`${nodeLabel}: unknown JSON Schema Draft 2020-12 keyword "${key}"`);
+            errors.push(`${nodeLabel}: unsupported or unknown JSON Schema Draft 2020-12 keyword "${key}"`);
         }
     }
 
@@ -923,7 +919,7 @@ function inspectSchemaNode(
         }
     }
 
-    for (const singleKey of ['not', 'if', 'then', 'else', 'contains', 'propertyNames']) {
+    for (const singleKey of ['not', 'if', 'then', 'else', 'propertyNames']) {
         if (node[singleKey] !== undefined) {
             const childInCondition =
                 inCondition ||

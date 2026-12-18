@@ -333,7 +333,7 @@
         bar.insertBefore(langBtn, bar.firstChild);
       }
 
-      if (!document.getElementById('copy-md') && resolveMarkdownUrl(window.location.pathname)) {
+      if (!document.getElementById('copy-md') && info && resolveMarkdownUrl(window.location.pathname)) {
         var copyBtn = createCopyButton(info);
         bar.insertBefore(copyBtn, langBtn || bar.firstChild);
       }

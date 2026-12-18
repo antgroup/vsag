@@ -36,14 +36,14 @@
           "type": "integer",
           "minimum": 4,
           "default": 64,
-          "description": "Maximum bottom-layer out-degree per node in [4, max(dim, 128)]; upper layers use max_degree / 2.",
+          "description": "Maximum bottom-layer out-degree per node, enforced in [4, max(dim, 128)] by HGraph::CheckAndMappingExternalParam; upper layers use max_degree / 2.",
           "x-vsag-tier": 1
         },
         "ef_construction": {
           "type": "integer",
           "minimum": 4,
           "default": 400,
-          "description": "Build candidate beam width in [max_degree, max(1000, 100 * max_degree)].",
+          "description": "Build candidate beam width, enforced in [max_degree, max(1000, 100 * max_degree)] (minimum 4) by HGraph::CheckAndMappingExternalParam.",
           "x-vsag-tier": 1
         },
         "alpha": {
@@ -77,7 +77,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 100,
-          "description": "Worker threads used for parallel graph construction.",
+          "description": "Worker threads used for parallel graph construction (defaults to 100 in HGraph external parameter mapping; set 1 for sequential insertion).",
           "x-vsag-tier": 1
         },
         "hgraph_init_capacity": {

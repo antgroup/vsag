@@ -71,6 +71,13 @@ describe('docs/schemas/*.schema.json meta-validation', () => {
                             },
                             broken_ref: {
                                 $ref: '#/$defs/does_not_exist'
+                            },
+                            unimplemented_keywords: {
+                                type: 'array',
+                                description: 'Uses unimplemented Draft 2020-12 array keywords.',
+                                'x-vsag-tier': 2,
+                                prefixItems: [{ type: 'string' }],
+                                contains: { type: 'string' }
                             }
                         }
                     },
@@ -88,6 +95,8 @@ describe('docs/schemas/*.schema.json meta-validation', () => {
             assert.ok(errors.some(err => err.includes('missing a valid "x-vsag-tier"')));
             assert.ok(errors.some(err => err.includes('"x-vsag-tier" must be 1, 2, or 3')));
             assert.ok(errors.some(err => err.includes('unresolved "$ref" target')));
+            assert.ok(errors.some(err => err.includes('keyword "prefixItems"')));
+            assert.ok(errors.some(err => err.includes('keyword "contains"')));
         });
     });
 });
