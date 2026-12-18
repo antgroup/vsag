@@ -240,7 +240,7 @@ RangeSearch(const DatasetPtr& query, float radius, const std::string& parameters
 | `Pretrain` | `tl::expected<uint32_t, Error> Pretrain(const std::vector<int64_t>& base_tag_ids, uint32_t k, const std::string& parameters)` | 通过检索生成的查询来增强选定的基础向量。返回成功插入数。 |
 | `Feedback` | `tl::expected<uint32_t, Error> Feedback(const DatasetPtr& query, int64_t k, const std::string& parameters, int64_t global_optimum_tag_id = INT64_MAX)` | 把已知最优解反馈到共轭图中。 |
 
-见 [图索引增强](../advanced/enhance_graph.md)。
+见 [图索引增强](../indexes/enhance_graph.md)。
 
 ## 数据获取
 

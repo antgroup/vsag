@@ -14,7 +14,7 @@ languages: cpp, python
 | 过滤方式 | 基于 ID 的过滤（`Bitset`、函数回调、`vsag::Filter`）与结构化属性过滤（`use_attribute_filter`） |
 | 语言支持 | C++（完整支持 ID 与属性过滤）；C API（支持 ID 过滤）；Python `pyvsag`（仅 `supports()` 能力查询） |
 | 公开头文件 | `include/vsag/bitset.h`、`include/vsag/filter.h`、`include/vsag/attribute.h`、`include/vsag/search_request.h` |
-| 相关文档 | [Extra Info（附加信息）](extra_info.md)、[HGraph MCI 挂件](hgraph_mci_companion.md)、[迭代式搜索](../scenarios/query_modes.md#迭代式搜索)、[C API](../guide/c_api.md) |
+| 相关文档 | [Extra Info（附加信息）](extra_info.md)、[HGraph MCI 伴随索引](../indexes/hgraph_mci_companion.md)、[迭代式搜索](../scenarios/query_modes.md#迭代式搜索)、[C API](../guide/c_api.md) |
 
 ## 过滤方案选型
 
@@ -314,7 +314,7 @@ auto res = index->SearchWithRequest(req).value();
 
 - **适度调大 `ef_search`**：通过率在 2%–5% 左右时，按比例提高 `ef_search` 即可恢复收敛。
 - **启用 HGraph `brute_force_threshold` 自动回退**：在 `"hgraph"` 搜索参数中设置 `"brute_force_threshold"`（如 `0.01`–`0.05`）。当 `Filter::ValidRatio() <= brute_force_threshold` 时，HGraph 会直接跳过图遍历，对合法向量做精确暴扫。详见 [HGraph 索引文档](../indexes/hgraph.md#高选择性过滤下的暴搜回退brute_force_threshold) 与 `examples/cpp/322_feature_hgraph_brute_force_threshold.cpp`。
-- **按需评估 [HGraph MCI 挂件](hgraph_mci_companion.md)（实验性，Tier 3）**：仅当 HGraph 长期承担极低通过率的 ID 过滤主负载时，才考虑开启极大团挂件（`"use_mci": true`，低于 `"hgraph_valid_ratio_threshold"` 时路由至 MCI）。上线前请结合 `examples/cpp/324_feature_hgraph_mci_companion.cpp` 实测额外的内存与增删维护成本。
+- **按需评估 [HGraph MCI 伴随索引](../indexes/hgraph_mci_companion.md)（实验性，Tier 3）**：仅当 HGraph 长期承担极低通过率的 ID 过滤主负载时，才考虑开启极大团挂件（`"use_mci": true`，低于 `"hgraph_valid_ratio_threshold"` 时路由至 MCI）。上线前请结合 `examples/cpp/324_feature_hgraph_mci_companion.cpp` 实测额外的内存与增删维护成本。
 
 ### 硬性约束与常见踩坑
 

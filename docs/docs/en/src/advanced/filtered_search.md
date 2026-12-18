@@ -14,7 +14,7 @@ Filtered search restricts `KnnSearch` and `RangeSearch` results to vectors that 
 | Approaches | ID filters (`Bitset`, callback, `vsag::Filter`) and structured `Attribute Filter` (`use_attribute_filter`) |
 | Languages | C++ (ID and attribute filters); C API (ID filters); Python `pyvsag` (`supports()` checks only) |
 | Public headers | `include/vsag/bitset.h`, `include/vsag/filter.h`, `include/vsag/attribute.h`, `include/vsag/search_request.h` |
-| Related | [Extra Info](extra_info.md), [HGraph MCI Companion](hgraph_mci_companion.md), [Iterator Search](../scenarios/query_modes.md#iterator-search), [C API](../guide/c_api.md) |
+| Related | [Extra Info](extra_info.md), [HGraph MCI Companion](../indexes/hgraph_mci_companion.md), [Iterator Search](../scenarios/query_modes.md#iterator-search), [C API](../guide/c_api.md) |
 
 ## When to use which filter
 
@@ -314,7 +314,7 @@ When a filter keeps less than ~5% of the index, standard graph beam search expan
 
 - **Raise `ef_search` moderately** when pass rates stay above ~2–5%.
 - **Enable HGraph `brute_force_threshold`** for selective `vsag::Filter` queries: set `"brute_force_threshold"` (for example `0.01` to `0.05`) inside `"hgraph"` search parameters. Whenever `Filter::ValidRatio() <= brute_force_threshold`, HGraph skips graph traversal and runs an exact scan over valid vectors. See [HGraph](../indexes/hgraph.md#brute-force-fallback-under-highly-selective-filters-brute_force_threshold) and `examples/cpp/322_feature_hgraph_brute_force_threshold.cpp`.
-- **Evaluate [HGraph MCI Companion](hgraph_mci_companion.md) (Experimental, Tier 3)** only for heavy, sustained low-selectivity ID-filter workloads on HGraph (`"use_mci": true`, routed below `"hgraph_valid_ratio_threshold"`). Benchmark build memory and mutation overhead before adopting MCI in production (`examples/cpp/324_feature_hgraph_mci_companion.cpp`).
+- **Evaluate [HGraph MCI Companion](../indexes/hgraph_mci_companion.md) (Experimental, Tier 3)** only for heavy, sustained low-selectivity ID-filter workloads on HGraph (`"use_mci": true`, routed below `"hgraph_valid_ratio_threshold"`). Benchmark build memory and mutation overhead before adopting MCI in production (`examples/cpp/324_feature_hgraph_mci_companion.cpp`).
 
 ### Hard constraints and pitfalls
 

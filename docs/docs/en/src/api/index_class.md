@@ -247,7 +247,7 @@ distance value to detect missing IDs.
 | `Pretrain` | `tl::expected<uint32_t, Error> Pretrain(const std::vector<int64_t>& base_tag_ids, uint32_t k, const std::string& parameters)` | Enhances chosen base vectors by searching generated queries. Returns successful insertions. |
 | `Feedback` | `tl::expected<uint32_t, Error> Feedback(const DatasetPtr& query, int64_t k, const std::string& parameters, int64_t global_optimum_tag_id = INT64_MAX)` | Feeds a known optimum back into the conjugate graph. |
 
-See [Graph Enhancement](../advanced/enhance_graph.md).
+See [Graph Enhancement](../indexes/enhance_graph.md).
 
 ## Data retrieval
 

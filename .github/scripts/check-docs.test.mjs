@@ -44,13 +44,26 @@ const VALID_GUIDE_HEADER = [
 ].join('\n');
 
 describe('STRICT_MIGRATED_PAGES contract', () => {
-    it('lists the Phase 0, Part 1, Part 2, and Part 3 strict migrated page paths', () => {
+    it('lists the Phase 0, Part 1, Part 2, Part 3, and Part 4 index strict migrated page paths', () => {
         assert.deepEqual(STRICT_MIGRATED_PAGES, [
             'README.md',
             'guide/installation.md',
             'guide/quickstart.md',
             'guide/core_concepts.md',
+            'indexes/README.md',
             'indexes/hgraph.md',
+            'indexes/ivf.md',
+            'indexes/sindi_v2.md',
+            'indexes/simq.md',
+            'indexes/lazy_hgraph.md',
+            'indexes/pyramid.md',
+            'indexes/brute_force.md',
+            'indexes/warp.md',
+            'indexes/sindi.md',
+            'indexes/adaptive_pruning.md',
+            'indexes/hgraph_mci_companion.md',
+            'indexes/enhance_graph.md',
+            'indexes/rpt_partition.md',
             'advanced/filtered_search.md',
             'scenarios/dense_search.md',
             'scenarios/sparse_search.md',

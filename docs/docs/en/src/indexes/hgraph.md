@@ -200,7 +200,7 @@ For `fast_encode_rabitq`, `fast_encode_rabitq_rounds`, and `rabitq_fused_*`, see
 | `deduplicate_storage` | bool | `false` | Share one physical vector slot per duplicate group (`nsw` or `pipnn` only; requires `support_duplicate: true`). |
 | `duplicate_distance_threshold` | float | `0.0` | Distance cutoff for duplicate grouping (`0.0` matches identical encoded vectors). |
 | `use_elp_optimizer` | bool | `false` | Run runtime prefetch auto-tuning after build; see [Online tuning](../tuning/diagnostics.md#online-tuning). |
-| `use_conjugate_graph` | bool | `false` | Enable `Feedback` and `Pretrain` conjugate-graph enhancement; see [Graph Enhancement](../advanced/enhance_graph.md). |
+| `use_conjugate_graph` | bool | `false` | Enable `Feedback` and `Pretrain` conjugate-graph enhancement; see [Graph Enhancement](enhance_graph.md). |
 | `persist_source_id` | bool | `false` | Persist `Dataset::SourceID` metadata across serialization for [Build Cache](../scenarios/index_lifecycle.md#build-cache) export. |
 | `label_remap_type` | string | `"pg"` | Internal ID-map structure: `"pg"` or `"robin"`; must match when restoring snapshots. |
 | `merge_strategy` | string | `"odescent"` | `Index::Merge` algorithm: `"odescent"` or `"fgim"` (homogeneous `float32`/`l2`/`fp32` graphs without deletions or attributes). |
@@ -232,7 +232,7 @@ Pass search options in a JSON string under `"hgraph"`. An optional root-level `"
 | `rabitq_rerank_candidates` | uint32 | unset | Hard cap (`>= topk`) on full-code evaluations for `external_supplement` fused RaBitQ. |
 | `rabitq_error_rate` | float | build value | Per-query override for the positive RaBitQ lower-bound error multiplier. |
 
-For experimental filtered-traversal and MCI routing keys (`use_pathseer`, `use_mci`, `hgraph_valid_ratio_threshold`, `use_hybrid_traversal`, `hybrid_*`, and `mci_*`), see [Fused RaBitQ with MCI selectivity routing](#fused-rabitq-with-mci-selectivity-routing) and [HGraph MCI Companion](../advanced/hgraph_mci_companion.md).
+For experimental filtered-traversal and MCI routing keys (`use_pathseer`, `use_mci`, `hgraph_valid_ratio_threshold`, `use_hybrid_traversal`, `hybrid_*`, and `mci_*`), see [Fused RaBitQ with MCI selectivity routing](#fused-rabitq-with-mci-selectivity-routing) and [HGraph MCI Companion](hgraph_mci_companion.md).
 
 ### Distance-based early termination
 
@@ -312,7 +312,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 
 ### Fused RaBitQ with MCI selectivity routing
 
-**[Experimental]** `rabitq_fused_datacell: true` packs the flat in-memory bottom graph and RaBitQ `x+y` split codes (`x` in `[1, 4]`, `x + y <= 8`, `rabitq_pca_dim: 0`, `l2` or `ip` only) into cache-aligned records for read-only indexes (post-build mutations and `Tune` are unsupported). Pairing inline fused HGraph (or standard HGraph) with `use_mci: true` builds a Maximal Clique Index companion: ID-filtered KNN queries with `ValidRatio() < hgraph_valid_ratio_threshold` route to MCI, whereas wider predicates stay on HGraph or the `0.02` fused scan fallback. See [RaBitQ x+y Split](../quantization/rabitq_split.md) and [HGraph MCI Companion](../advanced/hgraph_mci_companion.md).
+**[Experimental]** `rabitq_fused_datacell: true` packs the flat in-memory bottom graph and RaBitQ `x+y` split codes (`x` in `[1, 4]`, `x + y <= 8`, `rabitq_pca_dim: 0`, `l2` or `ip` only) into cache-aligned records for read-only indexes (post-build mutations and `Tune` are unsupported). Pairing inline fused HGraph (or standard HGraph) with `use_mci: true` builds a Maximal Clique Index companion: ID-filtered KNN queries with `ValidRatio() < hgraph_valid_ratio_threshold` route to MCI, whereas wider predicates stay on HGraph or the `0.02` fused scan fallback. See [RaBitQ x+y Split](../quantization/rabitq_split.md) and [HGraph MCI Companion](hgraph_mci_companion.md).
 
 #### Fused RaBitQ and MCI build parameters (`index_param`)
 
