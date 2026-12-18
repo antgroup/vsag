@@ -734,34 +734,34 @@ def _read_float32_base(path, dim):
 
     ``array`` is the base as a float32 matrix, the native analyzer's base format.
     ``.npy`` files storing float16, int8 or uint8 are cast to float32 exactly and
-    float64 files are rounded to float32 precision (NaN, infinite and out-of-range
-    values are rejected instead of reaching the analyzer); ``.bvecs``/``.ivecs`` integers are converted only when every value is exact in
-    float32. Any other stored dtype (for example a ``uint16`` bfloat16 bit pattern)
-    is rejected rather than reinterpreted. ``native`` tells whether the native
-    analyzer reads ``path`` directly (the VSAG dense layout).
+    float64 files are rounded to float32 precision; ``.bvecs``/``.ivecs`` integers
+    are converted only when every value is exact in float32. Any other stored dtype
+    (for example a ``uint16`` bfloat16 bit pattern) is rejected rather than
+    reinterpreted, and so is a base with NaN or infinite values after the
+    conversion (including float64 values beyond the float32 range). ``native`` tells
+    whether the native analyzer reads ``path`` directly (the VSAG dense layout).
     """
     format_name = detect_format(path)
     if format_name != "npy":
         kind = "dense" if format_name == "vsag_dense" else format_name
         array = read_vectors(path, kind=kind, dtype="float32", dim=dim)
-        return array, format_name == "vsag_dense"
-    array = read_vectors(path, kind="npy", dim=dim)
-    stored = array.dtype.newbyteorder("=")
-    if stored != np.dtype(np.float32) and stored not in _CASTABLE_NPY_BASE_DTYPES:
-        raise ValueError(
-            "%s: dtype mismatch: the base stores %s, but the analyzer base must be "
-            "float32 (float16, float64, int8 and uint8 .npy files are converted)"
-            % (path, array.dtype.name)
-        )
-    if stored == np.dtype(np.float64):
-        limit = np.finfo(np.float32).max
-        # Comparisons only: NaN fails both, so it is rejected along with +-inf.
-        if not np.all((array >= -limit) & (array <= limit)):
+    else:
+        array = read_vectors(path, kind="npy", dim=dim)
+        stored = array.dtype.newbyteorder("=")
+        if stored != np.dtype(np.float32) and stored not in _CASTABLE_NPY_BASE_DTYPES:
             raise ValueError(
-                "%s: the float64 base has NaN, infinite or out-of-float32-range values, "
-                "which the analyzer base cannot represent" % (path,)
+                "%s: dtype mismatch: the base stores %s, but the analyzer base must be "
+                "float32 (float16, float64, int8 and uint8 .npy files are converted)"
+                % (path, array.dtype.name)
             )
-    return np.ascontiguousarray(array, dtype=np.float32), False
+        with np.errstate(over="ignore"):
+            array = np.ascontiguousarray(array, dtype=np.float32)
+    if not np.isfinite(array).all():
+        raise ValueError(
+            "%s: the base has NaN, infinite or out-of-float32-range values, which the "
+            "analyzer base cannot represent" % (path,)
+        )
+    return array, format_name == "vsag_dense"
 
 
 def _analyzer_base(path, dim, decoded, stack):
@@ -864,14 +864,28 @@ def _prog_name(args):
     return getattr(args, "_prog", _MODERN_PROG)
 
 
-def _cache_input_fingerprints(args):
-    """Return the fingerprints of the index, base and query files the cache key covers."""
+def _cache_input_paths(args):
+    """Return the files the cache key covers, by role."""
+    return {"index": args.index_path, "base": args.base_path, "queries": args.query_path}
+
+
+def _stat_identity(path):
+    """Return the cheap identity of ``path`` the cache checkpoints compare."""
+    info = os.stat(path)
+    return (
+        os.path.realpath(path),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+    )
+
+
+def _cache_input_identities(args):
     return {
-        "index": _gt_cache.fingerprint(args.index_path),
-        "base": _gt_cache.fingerprint(args.base_path),
-        "queries": (
-            _gt_cache.fingerprint(args.query_path) if args.query_path is not None else None
-        ),
+        role: _stat_identity(path)
+        for role, path in _cache_input_paths(args).items()
+        if path is not None
     }
 
 
@@ -879,11 +893,20 @@ def _pin_cache_inputs(args):
     """Fingerprint the cached inputs before the index is loaded.
 
     The cache key uses these fingerprints, and the cache is only read or written while
-    the files still match them, so a file replaced during the run never files one
-    index's ground truth under another index's key.
+    the files keep the same path, inode, size and mtime, so a file replaced during the
+    run never files one index's ground truth under another index's key.
     """
-    if getattr(args, "_gt_cache", False):
-        args._gt_inputs = _cache_input_fingerprints(args)
+    if not getattr(args, "_gt_cache", False):
+        return
+    identities = _cache_input_identities(args)
+    args._gt_inputs = {
+        role: _gt_cache.fingerprint(path) if path is not None else None
+        for role, path in _cache_input_paths(args).items()
+    }
+    # A file rewritten while it was hashed would pair old bytes with a new identity.
+    if _cache_input_identities(args) != identities:
+        args._gt_inputs = None
+    args._gt_identities = identities
 
 
 _CACHE_INPUTS_CHANGED = (
@@ -893,9 +916,17 @@ _CACHE_INPUTS_CHANGED = (
 
 
 def _cache_inputs_unchanged(args, action):
-    """Return whether the cached inputs still match their pinned fingerprints."""
+    """Return whether the cached inputs are pinned and still match their pinned identity.
+
+    Inputs are pinned by :func:`_pin_cache_inputs`; a caller that never pinned them
+    (or pinned them while a file was changing) gets no caching.
+    """
+    if getattr(args, "_gt_inputs", None) is None:
+        if hasattr(args, "_gt_inputs"):
+            sys.stderr.write(_CACHE_INPUTS_CHANGED % (_prog_name(args), action))
+        return False
     try:
-        unchanged = _cache_input_fingerprints(args) == args._gt_inputs
+        unchanged = _cache_input_identities(args) == args._gt_identities
     except OSError:
         unchanged = False
     if not unchanged:
@@ -1032,7 +1063,21 @@ def _analyze(index, args):
             meta = {}
             analysis["_analysis"] = meta
         meta.update(extra)
+        if cache_hit:
+            _relabel_cached_reference(analysis)
     return analysis
+
+
+def _relabel_cached_reference(analysis):
+    """Report a cached ground truth as derived from ``--base_path``.
+
+    The cache only holds ground truth computed exactly from the base, so a warm run has
+    the same exact reference as a cold one; only the native source label differs.
+    """
+    missed = analysis.get("missed_recall")
+    reference = missed.get("reference") if isinstance(missed, dict) else None
+    if isinstance(reference, dict) and reference.get("source") == "groundtruth":
+        reference["source"] = "base"
 
 
 _BASE_PATH_WARNING = (

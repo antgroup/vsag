@@ -1982,6 +1982,21 @@ def test_read_float32_base_rejects_lossy_or_reinterpreted_npy(tmp_path):
         np.save(str(overflow), big)
         with pytest.raises(ValueError, match="NaN, infinite or out-of-float32-range"):
             _cli._read_float32_base(str(overflow), DIM)
+    bad = base.astype(np.float32)
+    bad[1, 2] = np.nan
+    for name, kind in (("bad.npy", "npy"), ("bad.fvecs", "fvecs"), ("bad.bin", "dense")):
+        path = tmp_path / name
+        if kind == "npy":
+            np.save(str(path), bad)
+        elif kind == "fvecs":
+            rows = np.empty((bad.shape[0], DIM + 1), dtype=np.float32)
+            rows[:, 0] = np.array([DIM], dtype=np.int32).view(np.float32)[0]
+            rows[:, 1:] = bad
+            rows.tofile(str(path))
+        else:
+            write_vectors(str(path), bad)
+        with pytest.raises(ValueError, match="NaN, infinite or out-of-float32-range"):
+            _cli._read_float32_base(str(path), DIM)
     swapped = tmp_path / "base_be.npy"
     np.save(str(swapped), base.astype(">f4"))
     array, native = _cli._read_float32_base(str(swapped), DIM)
@@ -2073,6 +2088,51 @@ def test_groundtruth_cache_skipped_when_inputs_change(
     assert list(cache_dir.glob("*.gt")) == []
     action = "reading" if change_before_lookup else "writing"
     assert "an input file changed during the analysis; not %s" % action in capsys.readouterr().err
+
+
+def test_pyvsag_analyze_groundtruth_cache_hit_keeps_missed_recall(workdir, tmp_path):
+    cache_dir = tmp_path / "cache"
+    runs = []
+    for _ in range(2):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-q",
+            str(workdir / "queries.bin"),
+            "-b",
+            str(workdir / "base.bin"),
+            env={"PYVSAG_CACHE_DIR": str(cache_dir)},
+        )
+        assert result.returncode == 0, result.stderr
+        runs.append(json.loads(result.stdout))
+    cold, warm = runs
+    assert cold["analysis_meta"]["groundtruth_cache"] == "miss"
+    assert warm["analysis_meta"]["groundtruth_cache"] == "hit"
+    assert cold["missed_recall"]["reference"]["source"] == "base"
+    assert warm["missed_recall"] == cold["missed_recall"]
+
+
+def test_groundtruth_cache_needs_pinned_inputs(workdir, tmp_path, monkeypatch, capsys):
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("PYVSAG_CACHE_DIR", str(cache_dir))
+    parser = _cli_module._build_parser(profile="modern", prog="pyvsag analyze")
+    args = parser.parse_args(
+        [
+            str(workdir / "index.bin"),
+            "-q",
+            str(workdir / "queries.bin"),
+            "-b",
+            str(workdir / "base.bin"),
+            "--no-missed",
+        ]
+    )
+    args = _cli_module._validate(parser, args)
+    index = pyvsag.Index.from_file(str(workdir / "index.bin"))
+    analysis = _cli_module._analyze(index, args)
+    assert analysis["recall_query"] > 0
+    assert "groundtruth_cache" not in analysis["_analysis"]
+    assert list(cache_dir.glob("*.gt")) == []
+    assert "changed during the analysis" not in capsys.readouterr().err
 
 
 def test_pyvsag_analyze_groundtruth_cache_with_save_groundtruth(workdir, tmp_path):
