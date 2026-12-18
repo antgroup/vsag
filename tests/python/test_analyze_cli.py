@@ -2575,8 +2575,11 @@ def test_dataset_save_groundtruth_conflicts_with_neighbors(workdir, dataset_work
     _recall(json.loads(result.stdout))
 
 
-@pytest.mark.parametrize("option", ["-o", "--save-gt"])
-def test_dataset_protects_external_link_backing_file(workdir, tmp_path, option):
+# --save-gt is rejected when the stored neighbors are used, so it has no stored-neighbor case.
+@pytest.mark.parametrize(
+    ("option", "stored_neighbors"), [("-o", False), ("-o", True), ("--save-gt", False)]
+)
+def test_dataset_protects_external_link_backing_file(workdir, tmp_path, option, stored_neighbors):
     h5py = pytest.importorskip("h5py")
     base, _, queries = _dataset()
     original = tmp_path / "original.hdf5"
@@ -2587,6 +2590,9 @@ def test_dataset_protects_external_link_backing_file(workdir, tmp_path, option):
         file.attrs["distance"] = "euclidean"
         file["train"] = h5py.ExternalLink("original.hdf5", "/train")
         file.create_dataset("test", data=queries)
+        if stored_neighbors:
+            distances = ((queries[:, None, :] - base[None, :, :]) ** 2).sum(axis=2)
+            file.create_dataset("neighbors", data=np.argsort(distances, axis=1)[:, :GT_DEPTH])
     before = original.read_bytes()
 
     args = ["analyze", str(workdir / "index.bin"), "-d", str(split), option, str(original)]

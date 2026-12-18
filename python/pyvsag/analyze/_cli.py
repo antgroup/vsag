@@ -1137,11 +1137,13 @@ def _analyze_dataset(index, args, stats, info):
                 )
         if "train" not in file:
             raise ValueError("missing required HDF5 dataset 'train' in %s" % (args.dataset,))
+        for name in ("train", "test", "neighbors", "distances"):
+            if name in file:
+                _protect_hdf5_backing_file(args, file[name], name)
         queries = None
         if args.query_path is None:
             if "test" not in file:
                 raise ValueError("missing required HDF5 dataset 'test' in %s" % (args.dataset,))
-            _protect_hdf5_backing_file(args, file["test"], "test")
             test = file["test"][...]
             if test.ndim != 2:
                 raise ValueError("HDF5 dataset 'test' must be 2-dimensional")
@@ -1162,12 +1164,10 @@ def _analyze_dataset(index, args, stats, info):
                     "from base\n" % (prog,)
                 )
             else:
-                _protect_hdf5_backing_file(args, file["neighbors"], "neighbors")
                 neighbors = file["neighbors"][...]
                 if neighbors.ndim != 2:
                     raise ValueError("HDF5 dataset 'neighbors' must be 2-dimensional")
                 if "distances" in file:
-                    _protect_hdf5_backing_file(args, file["distances"], "distances")
                     candidate = file["distances"][...]
                     if candidate.shape == neighbors.shape:
                         distances = candidate
@@ -1189,7 +1189,6 @@ def _analyze_dataset(index, args, stats, info):
                     "-d only applies to indexes built from train with ids 0..N-1"
                     % (train_shape[0], count)
                 )
-            _protect_hdf5_backing_file(args, file["train"], "train")
             base = np.ascontiguousarray(file["train"][...], dtype=np.float32)
     if queries is None:
         queries, truncated = _query_argument(index, args)
