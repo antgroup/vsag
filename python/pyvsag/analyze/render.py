@@ -271,6 +271,8 @@ def _summary_rows(report: Report, lang="en"):
         (label("reference", lang), reference_text),
         (label("report version", lang), str(REPORT_VERSION)),
     ]
+    if meta.get("dataset") is not None:
+        rows.append((label("dataset", lang), _value_text(meta["dataset"], lang)))
     for key, row_label in (
         ("index_name", "index name"),
         ("dim", "dim"),

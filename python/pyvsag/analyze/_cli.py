@@ -32,8 +32,10 @@ records land on it. All native output, including that late flush, ends up on std
 
 import argparse
 import contextlib
+import glob
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -41,6 +43,7 @@ import tempfile
 import numpy as np
 
 from .. import Index, set_logger_off
+from .._hdf5 import HDF5_METRICS
 from .._index import _matching_identity, _parse_name, _SaveDestination
 from . import _gt_cache
 from ._inspect import inspect_file
@@ -160,6 +163,15 @@ def _build_parser(profile="legacy", prog=None):
             "base dataset: exact ground truth for the search analysis; in pyvsag analyze, "
             "without --query_path N queries are sampled from it (--sample, --seed)"
         )
+    parser.add_argument(
+        "--dataset",
+        "-d",
+        dest="dataset",
+        help=(
+            "ann-benchmarks HDF5 file: queries come from 'test', base from 'train' and "
+            "ground truth from 'neighbors' (+ 'distances') unless overridden"
+        ),
+    )
     parser.add_argument(
         "--base_path",
         "--base-path",
@@ -368,6 +380,7 @@ _INPUT_OPTIONS = (
     ("query_path", "--query_path"),
     ("base_path", "--base_path"),
     ("groundtruth_path", "--groundtruth_path"),
+    ("dataset", "--dataset"),
 )
 _OUTPUT_OPTIONS = (("output", "--output"), ("save_groundtruth_path", "--save_groundtruth_path"))
 
@@ -386,7 +399,7 @@ def _check_output_aliases(parser, args):
     """Reject an output path that is another output or one of the input files."""
     outputs = [(option, getattr(args, key)) for key, option in _OUTPUT_OPTIONS]
     outputs = [(option, path) for option, path in outputs if path is not None]
-    inputs = [(option, getattr(args, key)) for key, option in _INPUT_OPTIONS]
+    inputs = [(option, getattr(args, key, None)) for key, option in _INPUT_OPTIONS]
     inputs = [(option, path) for option, path in inputs if path is not None]
     for position, (option, path) in enumerate(outputs):
         for other_option, other in outputs[position + 1 :] + inputs:
@@ -398,7 +411,7 @@ def _record_input_identities(args):
     """Remember the files the inputs name now, so later checks still see them if renamed."""
     args.protected_inputs = []
     for key, option in _INPUT_OPTIONS:
-        path = getattr(args, key)
+        path = getattr(args, key, None)
         if path is None:
             continue
         try:
@@ -457,7 +470,12 @@ def _resolve_format(parser, args):
 
 def _samples_queries(profile, args):
     """Return whether the run samples its queries from ``--base_path``."""
-    return profile == "modern" and args.query_path is None and args.base_path is not None
+    return (
+        profile == "modern"
+        and args.query_path is None
+        and args.base_path is not None
+        and getattr(args, "dataset", None) is None
+    )
 
 
 def _resolve_missed_recall(parser, args, profile, nested):
@@ -487,7 +505,11 @@ def _resolve_missed_recall(parser, args, profile, nested):
     if explicit is not None:
         args.missed_recall = explicit
     elif profile == "modern":
-        args.missed_recall = args.query_path is not None or _samples_queries(profile, args)
+        args.missed_recall = (
+            args.query_path is not None
+            or args.dataset is not None
+            or _samples_queries(profile, args)
+        )
     else:
         args.missed_recall = False
     for option, value in caps:
@@ -514,12 +536,25 @@ def _report_lang(parser, option_value):
     return "en"  # pragma: no cover - parser.error exits
 
 
+def _require_h5py(parser):
+    """Import and return ``h5py``, or fail as an argument error when it is missing."""
+    try:
+        import h5py
+    except ImportError:
+        parser.error(
+            "reading HDF5 datasets requires h5py; install it with "
+            "'pip install pyvsag[hdf5]' or 'pip install h5py'"
+        )
+    return h5py
+
+
 def _validate(parser, args):
     """Validate the parsed arguments and return the parsed JSON options."""
     profile = getattr(parser, "profile", "legacy")
     args._prog = parser.prog
     args._parser = parser
     _resolve_index(parser, args)
+    h5py_module = _require_h5py(parser) if args.dataset is not None else None
     args.build_parameter = _json_object(parser, "--build_parameter", args.build_parameter)
     args.search_parameter = _json_object(parser, "--search_parameter", args.search_parameter)
     args.lang = _report_lang(parser, args.lang)
@@ -534,6 +569,8 @@ def _validate(parser, args):
         if args.seed is not None and args.seed < 0:
             parser.error("--seed must be a non-negative integer, got %d" % (args.seed,))
         for option, value in (("--sample", args.sample), ("--seed", args.seed)):
+            if value is not None and args.dataset is not None:
+                parser.error("%s cannot be combined with --dataset" % (option,))
             if value is not None and (args.query_path is not None or args.base_path is None):
                 parser.error("%s requires --base_path without --query_path" % (option,))
         if args.sample is None:
@@ -568,7 +605,7 @@ def _validate(parser, args):
             "--missed_recall_max_details must be a non-negative integer, got %d"
             % (args.missed_recall_max_details,)
         )
-    if args.query_path is None:
+    if args.query_path is None and args.dataset is None:
         if sampled:
             if args.groundtruth_path is not None:
                 parser.error("--groundtruth_path requires --query_path")
@@ -589,6 +626,24 @@ def _validate(parser, args):
             "--save_groundtruth_path saves a generated ground truth and cannot be combined "
             "with --groundtruth_path"
         )
+    if (
+        args.dataset is not None
+        and args.save_groundtruth_path is not None
+        and args.groundtruth_path is None
+        and args.query_path is None
+        and args.base_path is None
+    ):
+        with h5py_module.File(args.dataset, "r") as file:
+            neighbors = file["neighbors"] if "neighbors" in file else None
+            if (
+                neighbors is not None
+                and len(neighbors.shape) == 2
+                and neighbors.shape[1] >= args.topk
+            ):
+                parser.error(
+                    "--save_groundtruth_path saves a generated ground truth and cannot be "
+                    "combined with the ground truth stored in the dataset ('neighbors')"
+                )
     if args.save_groundtruth_path is not None:
         # Pin the directory once, so the alias check, the analysis and the publication use the
         # same directory even if it is renamed or replaced by a link while the index loads.
@@ -601,6 +656,7 @@ def _validate(parser, args):
     _record_input_identities(args)
     args._gt_cache = (
         profile == "modern"
+        and args.dataset is None
         and args.base_path is not None
         and args.groundtruth_path is None
         and not getattr(args, "no_cache", False)
@@ -650,7 +706,9 @@ def _write_report(args, payload):
         opened = os.fstat(descriptor)
         protected = getattr(args, "protected_inputs", None)
         if protected is None:
-            protected = [(option, getattr(args, key), None) for key, option in _INPUT_OPTIONS]
+            protected = [
+                (option, getattr(args, key, None), None) for key, option in _INPUT_OPTIONS
+            ]
         protected = [entry for entry in protected if entry[1] is not None]
         if args.save_groundtruth_path is not None:
             published = getattr(args.save_groundtruth_path, "published", None)
@@ -700,6 +758,17 @@ def _native_dense_queries(index, queries):
     return queries
 
 
+def _prepare_queries(index, queries, max_queries):
+    """Return ``(queries, truncated)`` after ``--max_queries`` and the index conversion."""
+    total = int(queries.shape[0])
+    queries = np.ascontiguousarray(queries)
+    limit = max_queries
+    truncated = limit is not None and limit < total
+    if truncated:
+        queries = np.ascontiguousarray(queries[:limit])
+    return _native_dense_queries(index, queries), truncated
+
+
 def _query_argument(index, args):
     """Return ``(queries, truncated)`` for the query dataset of the run."""
     kind = None if args.query_data_type == "auto" else args.query_data_type
@@ -709,13 +778,7 @@ def _query_argument(index, args):
         dtype=getattr(index, "_dtype", None),
         dim=getattr(index, "_dim", None),
     )
-    total = int(queries.shape[0])
-    queries = np.ascontiguousarray(queries)
-    limit = args.max_queries
-    truncated = limit is not None and limit < total
-    if truncated:
-        queries = np.ascontiguousarray(queries[:limit])
-    return _native_dense_queries(index, queries), truncated
+    return _prepare_queries(index, queries, args.max_queries)
 
 
 _INT8_QUERY_ERROR = (
@@ -1020,13 +1083,406 @@ def _drop_skipped_save(analysis):
         skipped.pop("save_groundtruth_path", None)
 
 
-def _analyze(index, args):
+def _hdf5_candidates(name, holder, prefix_variable):
+    """Return the paths HDF5 may resolve storage file ``name`` of file ``holder`` to.
+
+    Besides the name itself, a relative name may be resolved against the directory of
+    the holding file and the prefixes of environment variable ``prefix_variable``
+    (``${ORIGIN}`` standing for that directory), and HDF5 may also look up the base
+    name of an absolute one there. Returning a superset is safe: these paths are only
+    protected from being written.
+    """
+    name = os.fsdecode(name)
+    origin = os.path.dirname(holder)
+    prefixes = [origin]
+    for prefix in os.environ.get(prefix_variable, "").split(os.pathsep):
+        if prefix:
+            prefixes.append(prefix.replace("${ORIGIN}", origin))
+    tail = os.path.basename(name) if os.path.isabs(name) else name
+    paths = [name]
+    if tail != name:
+        paths.append(tail)
+    paths += [os.path.join(prefix, tail) for prefix in prefixes]
+    return paths
+
+
+def _hdf5_printf_parts(name):
+    """Split virtual source ``name`` on its ``%b`` block specifiers, as HDF5 does.
+
+    ``%%`` stands for a literal ``%`` and is never part of a specifier. Returns the
+    literal parts between specifiers; a single part means ``name`` has no pattern.
+    """
+    parts = [""]
+    index = 0
+    while index < len(name):
+        pair = name[index : index + 2]
+        if pair == "%%":
+            parts[-1] += "%"
+            index += 2
+        elif pair == "%b":
+            parts.append("")
+            index += 2
+        else:
+            parts[-1] += name[index]
+            index += 1
+    return parts
+
+
+def _hdf5_matching_datasets(file, name):
+    """Return the datasets of HDF5 ``file`` that virtual source dataset ``name`` maps.
+
+    ``name`` may hold a ``%b`` block pattern, which matches every dataset path it can
+    expand to.
+    """
+    import h5py
+
+    literals = _hdf5_printf_parts(name)
+    if len(literals) == 1:
+        return [file[literals[0]]]
+    literals[0] = literals[0].lstrip("/")
+    pattern = re.compile("/" + "[0-9]+".join(re.escape(part) for part in literals))
+    found = []
+
+    def visit(path, item):
+        if isinstance(item, h5py.Dataset) and pattern.fullmatch("/" + path):
+            found.append(item)
+
+    file.visititems(visit)
+    return found
+
+
+# Recorded in the traversal state when a virtual source uses a "%b" block pattern.
+_HDF5_PATTERNED = "patterned virtual source"
+
+
+def _hdf5_storage_files(dataset, _seen=None):
+    """Return the paths of every file that stores the data of HDF5 ``dataset``.
+
+    That is the file holding the dataset (for a dataset reached through an external
+    link, the linked file), the raw files of external storage and the source files of
+    a virtual dataset. The source datasets of a virtual dataset are inspected
+    recursively, so their own storage files are returned too. Relative storage paths
+    are expanded to every candidate :func:`_hdf5_candidates` returns.
+    """
+    import h5py
+
+    holder = dataset.file.filename
+    seen = set() if _seen is None else _seen
+    key = (os.path.realpath(holder), dataset.name)
+    if key in seen:
+        return []
+    seen.add(key)
+    paths = [holder]
+    for entry in dataset.external or ():
+        paths += _hdf5_candidates(entry[0], holder, "HDF5_EXTFILE_PREFIX")
+    if not dataset.is_virtual:
+        return paths
+    for source in dataset.virtual_sources():
+        file_parts = _hdf5_printf_parts(os.fsdecode(source.file_name))
+        if len(file_parts) > 1 or len(_hdf5_printf_parts(source.dset_name)) > 1:
+            seen.add(_HDF5_PATTERNED)
+        if file_parts == ["."]:
+            names = [None]
+        elif len(file_parts) == 1:
+            names = _hdf5_candidates(file_parts[0], holder, "HDF5_VDS_PREFIX")
+            paths += names
+        else:
+            # A "%b" pattern maps one source file per block; protect every match.
+            patterns = _hdf5_candidates(source.file_name, holder, "HDF5_VDS_PREFIX")
+            names = [
+                match
+                for name in patterns
+                for match in glob.glob("*".join(map(glob.escape, _hdf5_printf_parts(name))))
+            ]
+            paths += patterns + names
+        for name in names:
+            try:
+                if name is None:
+                    for source_dataset in _hdf5_matching_datasets(dataset.file, source.dset_name):
+                        paths += _hdf5_storage_files(source_dataset, seen)
+                    continue
+                if not os.path.isfile(name):
+                    continue
+                with h5py.File(name, "r") as file:
+                    for source_dataset in _hdf5_matching_datasets(file, source.dset_name):
+                        paths += _hdf5_storage_files(source_dataset, seen)
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
+    return paths
+
+
+def _hdf5_link_files(file, path, _seen=None):
+    """Return the files the external links on ``path`` in HDF5 ``file`` pass through.
+
+    Indexing a file resolves a whole chain of external links at once (for example
+    ``A/train -> B/train -> C/train``) and only exposes the final holder, so every link
+    on the path is inspected before it is followed, intermediate files included.
+    """
+    import h5py
+
+    seen = set() if _seen is None else _seen
+    key = (os.path.realpath(file.filename), path)
+    if key in seen:
+        return []
+    seen.add(key)
+    paths = []
+    parts = [part for part in path.split("/") if part]
+    group = file["/"]
+    for position, part in enumerate(parts):
+        rest = "/".join(parts[position + 1 :])
+        try:
+            link = group.get(part, getlink=True)
+        except (OSError, KeyError, TypeError, ValueError):
+            return paths
+        if isinstance(link, h5py.ExternalLink):
+            target = link.path.rstrip("/") + ("/" + rest if rest else "")
+            names = _hdf5_candidates(link.filename, file.filename, "HDF5_EXT_PREFIX")
+            paths += names
+            for name in names:
+                if not os.path.exists(name):
+                    continue
+                try:
+                    with h5py.File(name, "r") as linked:
+                        paths += _hdf5_link_files(linked, target, seen)
+                except (OSError, KeyError, TypeError, ValueError):
+                    continue
+            return paths
+        if isinstance(link, h5py.SoftLink):
+            target = link.path.rstrip("/") + ("/" + rest if rest else "")
+            if not target.startswith("/"):
+                target = group.name.rstrip("/") + "/" + target
+            return paths + _hdf5_link_files(file, target, seen)
+        if link is None or not rest:
+            return paths
+        try:
+            group = group[part]
+        except (OSError, KeyError, TypeError, ValueError):
+            return paths
+        if not isinstance(group, h5py.Group):
+            return paths
+    return paths
+
+
+def _protect_hdf5_backing_file(args, file, name):
+    """Protect the files that store HDF5 dataset ``name`` from ``--output`` and ``--save-gt``.
+
+    A dataset can live outside the ``--dataset`` file: behind a chain of external links
+    (for example the original corpus a query split links its ``train`` to), in external
+    raw storage or in the sources of a virtual dataset. All those files are protected
+    like the ``--dataset`` file itself.
+    """
+    try:
+        dataset = file[name]
+    except (KeyError, OSError) as error:
+        # For example an external link whose target file no longer exists.
+        raise ValueError(
+            "cannot open HDF5 dataset '%s' in %s: %s" % (name, file.filename, error)
+        ) from None
+    protected = getattr(args, "protected_inputs", None)
+    seen = set()
+    paths = _hdf5_link_files(file, name) + _hdf5_storage_files(dataset, seen)
+    if _HDF5_PATTERNED in seen:
+        args.hdf5_patterned_source = name
+    for path in paths:
+        option = "--dataset (%s in %s)" % (name, path)
+        try:
+            info = os.stat(path)
+        except OSError:
+            info = None
+        if protected is not None:
+            protected.append((option, path, info))
+        if isinstance(args.save_groundtruth_path, _SaveDestination):
+            args.save_groundtruth_path.protect(option, path)
+
+
+def _is_hdf5_file(path):
+    """Return whether ``path`` is an existing HDF5 file, as HDF5's own detection reports.
+
+    HDF5 locates the superblock itself, so a user block of any valid size is handled.
+    """
+    import h5py
+
+    if not os.path.isfile(path):
+        return False
+    try:
+        return bool(h5py.is_hdf5(path))
+    except (OSError, ValueError):
+        return False
+
+
+def _reject_hdf5_destinations(args):
+    """Refuse ``--output`` and ``--save-gt`` destinations that may store the dataset.
+
+    The backing files of a ``--dataset`` input are protected by name, but HDF5 can
+    reach further HDF5 files in ways that cannot all be enumerated (links nested in
+    virtual sources, ...). Neither destination is ever meant to be an HDF5 file, so
+    overwriting one is refused outright. When a dataset uses a ``%b`` patterned
+    virtual source, even its non-HDF5 storage cannot be identified reliably, so any
+    existing destination is refused.
+    """
+    patterned = getattr(args, "hdf5_patterned_source", None)
+    destinations = []
+    if args.output is not None:
+        destinations.append(("--output", args.output))
+    save = args.save_groundtruth_path
+    if save is not None:
+        destinations.append(("--save-gt", getattr(save, "path", save)))
+    protected = set()
+    for entry in getattr(args, "protected_inputs", None) or ():
+        if entry[2] is not None:
+            protected.add((entry[2].st_dev, entry[2].st_ino))
+    for option, path in destinations:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        if (info.st_dev, info.st_ino) in protected:
+            # A named input; the publication check reports it with a precise message.
+            continue
+        if patterned is not None:
+            raise ValueError(
+                "%s names an existing file (%s); HDF5 dataset '%s' of --dataset uses a "
+                "patterned (%%b) virtual source whose storage files cannot all be "
+                "identified, so existing files are never overwritten" % (option, path, patterned)
+            )
+        if _is_hdf5_file(path):
+            raise ValueError(
+                "%s names an existing HDF5 file (%s); with --dataset, HDF5 files are never "
+                "overwritten because they may store the dataset" % (option, path)
+            )
+
+
+def _analyze_dataset(index, args, stats, info):
+    """Return the analysis dict of a search run whose data comes from ``--dataset``."""
+    import h5py
+
+    prog = getattr(args, "_prog", _LEGACY_PROG)
+    dim = info.get("dim")
+    if dim is None:
+        dim = getattr(index, "_dim", None)
+    with h5py.File(args.dataset, "r") as file:
+        kind = file.attrs.get("type", "dense")
+        kind = kind.decode("utf-8") if isinstance(kind, bytes) else str(kind)
+        if kind != "dense":
+            raise ValueError("unsupported HDF5 dataset type %r: only dense is supported" % kind)
+        attribute = file.attrs.get("distance")
+        if attribute is not None:
+            attribute = (
+                attribute.decode("utf-8") if isinstance(attribute, bytes) else str(attribute)
+            )
+            metric = HDF5_METRICS.get(attribute)
+            index_metric = info.get("metric_type")
+            if metric is None:
+                known = ", ".join(sorted(HDF5_METRICS))
+                sys.stderr.write(
+                    "%s: warning: unknown dataset distance %r (known: %s); the index metric "
+                    "is not checked against it\n" % (prog, attribute, known)
+                )
+            elif index_metric is not None and metric != index_metric:
+                sys.stderr.write(
+                    "%s: warning: the dataset distance %r maps to metric %r, but the index "
+                    "metric is %r\n" % (prog, attribute, metric, index_metric)
+                )
+        if "train" not in file:
+            raise ValueError("missing required HDF5 dataset 'train' in %s" % (args.dataset,))
+        for name in ("train", "test", "neighbors", "distances"):
+            if name in file:
+                _protect_hdf5_backing_file(args, file, name)
+        _reject_hdf5_destinations(args)
+        queries = None
+        if args.query_path is None:
+            if "test" not in file:
+                raise ValueError("missing required HDF5 dataset 'test' in %s" % (args.dataset,))
+            test = file["test"][...]
+            if test.ndim != 2:
+                raise ValueError("HDF5 dataset 'test' must be 2-dimensional")
+            if dim is not None and test.shape[1] != int(dim):
+                raise ValueError(
+                    "the dataset has test dim %d but the index dim is %d"
+                    % (test.shape[1], int(dim))
+                )
+            queries = test
+        neighbors = None
+        distances = None
+        use_neighbors = False
+        if args.groundtruth_path is None and "neighbors" in file:
+            if args.query_path is not None or args.base_path is not None:
+                sys.stderr.write(
+                    "%s: warning: --dataset: ignoring stored neighbors because "
+                    "--query_path/--base_path overrides the file; computing ground truth "
+                    "from base\n" % (prog,)
+                )
+            else:
+                neighbors = file["neighbors"][...]
+                if neighbors.ndim != 2:
+                    raise ValueError("HDF5 dataset 'neighbors' must be 2-dimensional")
+                if "distances" in file:
+                    candidate = file["distances"][...]
+                    if candidate.shape == neighbors.shape:
+                        distances = candidate
+                use_neighbors = neighbors.shape[1] >= args.topk
+        base = args.base_path
+        if base is None and args.groundtruth_path is None and not use_neighbors:
+            train_shape = file["train"].shape
+            if len(train_shape) != 2:
+                raise ValueError("HDF5 dataset 'train' must be 2-dimensional")
+            if dim is not None and train_shape[1] != int(dim):
+                raise ValueError(
+                    "the dataset has train dim %d but the index dim is %d"
+                    % (train_shape[1], int(dim))
+                )
+            count = stats.get("total_count") if isinstance(stats, dict) else None
+            if count is not None and int(train_shape[0]) != int(count):
+                raise ValueError(
+                    "the dataset has %d train vectors but the index holds %d; "
+                    "-d only applies to indexes built from train with ids 0..N-1"
+                    % (train_shape[0], count)
+                )
+            base = np.ascontiguousarray(file["train"][...], dtype=np.float32)
+    if queries is None:
+        queries, truncated = _query_argument(index, args)
+    else:
+        queries, truncated = _prepare_queries(index, queries, args.max_queries)
+    kept = int(queries.shape[0])
+    groundtruth = _groundtruth_argument(args.groundtruth_path, truncated, args.max_queries)
+    if neighbors is not None:
+        if use_neighbors:
+            if neighbors.shape[0] < kept:
+                raise ValueError(
+                    "HDF5 dataset 'neighbors' in %s has %d rows, fewer than the %d queries"
+                    % (args.dataset, neighbors.shape[0], kept)
+                )
+            ids = np.ascontiguousarray(neighbors[:kept])
+            if distances is not None:
+                groundtruth = (ids, np.ascontiguousarray(distances[:kept]))
+            else:
+                groundtruth = ids
+        else:
+            sys.stderr.write(
+                "%s: warning: the dataset stores %d neighbors per query, fewer than k=%d; "
+                "computing the ground truth from train instead\n"
+                % (prog, neighbors.shape[1], args.topk)
+            )
+    return index.analyze(
+        queries,
+        args.topk,
+        args.search_parameter,
+        groundtruth=groundtruth,
+        base=base,
+        save_groundtruth=args.save_groundtruth_path,
+        missed_recall=_missed_recall_argument(args),
+    )
+
+
+def _analyze(index, args, stats, info):
     """Return the analysis dict of the run, or None for a static-only report."""
     sampled = getattr(args, "_sampled_queries", False)
-    if args.query_path is None and not sampled:
+    if args.dataset is None and args.query_path is None and not sampled:
         return None
     if getattr(index, "_dtype", None) == "int8":
         args._parser.error(_INT8_QUERY_ERROR)
+    if args.dataset is not None:
+        return _analyze_dataset(index, args, stats, info)
     if sampled:
         queries, truncated, sample, decoded_base = _sample_queries(index, args)
     else:
@@ -1145,6 +1601,7 @@ def _static_stats(index, args):
     if (
         args.base_path is None
         or args.query_path is not None
+        or args.dataset is not None
         or getattr(args, "_sampled_queries", False)
     ):
         return index.get_stats()
@@ -1186,14 +1643,21 @@ def _run(args, stdout_descriptor):
     _pin_cache_inputs(args)
     index = Index.from_file(args.index_path, args.build_parameter)
     stats = _static_stats(index, args)
-    analysis = _analyze(index, args)
+    info = _index_info(index, args.index_path)
+    analysis = _analyze(index, args, stats, info)
+    if args.dataset is not None and isinstance(analysis, dict):
+        meta = analysis.get("_analysis")
+        if not isinstance(meta, dict):
+            meta = {}
+            analysis["_analysis"] = meta
+        meta["dataset"] = os.path.basename(args.dataset)
     unsaved = _unsaved_groundtruth_reason(analysis, args)
     missed_recall = analysis.get("missed_recall") if isinstance(analysis, dict) else None
     report = build_report(
         stats=stats,
         analysis=analysis,
         missed_recall=missed_recall,
-        index=_index_info(index, args.index_path),
+        index=info,
         lang=args.lang,
     )
     text = render_report(report, args.format)

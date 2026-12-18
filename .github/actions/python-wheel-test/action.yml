@@ -37,7 +37,7 @@ runs:
         set -euo pipefail
         wheel=$(python3 scripts/ci/python_ci.py verify --source "$SOURCE_SHA" --arch "$WHEEL_ARCH")
         mkdir -p python-test-report
-        python3 -m pip install --force-reinstall --report python-test-report/install.json "$wheel" "numpy==$NUMPY_REQUIREMENT" pytest
+        python3 -m pip install --force-reinstall --report python-test-report/install.json "$wheel" "numpy==$NUMPY_REQUIREMENT" pytest h5py
         python3 -m pip check
     - name: Install OpenMP integration dependencies
       if: ${{ inputs.mode == 'openmp' }}
