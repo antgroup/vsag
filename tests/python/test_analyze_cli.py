@@ -2761,3 +2761,17 @@ def test_dataset_refuses_hdf5_destinations(workdir, tmp_path):
         assert result.returncode == 1, result.stderr
         assert "names an existing HDF5 file" in result.stderr
         assert target.read_bytes() == before
+
+
+def test_dataset_dangling_external_link_is_reported(workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    _, _, queries = _dataset()
+    split = tmp_path / "split.hdf5"
+    with h5py.File(str(split), "w") as file:
+        file.attrs["distance"] = "euclidean"
+        file["train"] = h5py.ExternalLink("missing.hdf5", "/train")
+        file.create_dataset("test", data=queries)
+    result = _pyvsag("analyze", str(workdir / "index.bin"), "-d", str(split))
+    assert result.returncode == 1
+    assert "cannot open HDF5 dataset 'train'" in result.stderr
+    assert "Traceback" not in result.stderr

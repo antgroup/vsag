@@ -1206,8 +1206,15 @@ def _protect_hdf5_backing_file(args, file, name):
     raw storage or in the sources of a virtual dataset. All those files are protected
     like the ``--dataset`` file itself.
     """
+    try:
+        dataset = file[name]
+    except (KeyError, OSError) as error:
+        # For example an external link whose target file no longer exists.
+        raise ValueError(
+            "cannot open HDF5 dataset '%s' in %s: %s" % (name, file.filename, error)
+        ) from None
     protected = getattr(args, "protected_inputs", None)
-    for path in _hdf5_link_files(file, name) + _hdf5_storage_files(file[name]):
+    for path in _hdf5_link_files(file, name) + _hdf5_storage_files(dataset):
         option = "--dataset (%s in %s)" % (name, path)
         try:
             info = os.stat(path)
