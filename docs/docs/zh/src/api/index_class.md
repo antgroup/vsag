@@ -110,7 +110,7 @@ using WriteFuncType = std::function<void(OffsetType, SizeType, const void*)>;
 | <a id="continuebuild"></a>`ContinueBuild` | `tl::expected<Checkpoint, Error> ContinueBuild(const DatasetPtr& base, const BinarySet& binary_set)` | 为无法增量插入的索引提供动态性；用返回的 [`Checkpoint`](#checkpoint) 驱动。 |
 | `Add` | `tl::expected<std::vector<int64_t>, Error> Add(const DatasetPtr& base)` | 向已构建的索引插入新向量。返回插入失败的 id。 |
 
-见 [索引构建与训练](../advanced/build_and_train.md) 与 `examples/cpp/311_feature_train.cpp`。
+见 [一次性构建与先训练后写入](../scenarios/index_lifecycle.md#构建与训练) 与 `examples/cpp/311_feature_train.cpp`。
 
 ## 更新与删除
 
@@ -268,7 +268,7 @@ RangeSearch(const DatasetPtr& query, float radius, const std::string& parameters
 | `SetImmutable` | `tl::expected<void, Error> SetImmutable()` | 冻结索引；后续的增/删将被拒绝。 |
 
 见 `examples/cpp/309_feature_clone.cpp`、`310_feature_export_model.cpp`、
-`315_feature_hgraph_merge.cpp`，以及 [索引生命周期管理](../advanced/index_lifecycle.md)。
+`315_feature_hgraph_merge.cpp`，以及 [索引生命周期与增量更新](../scenarios/index_lifecycle.md)。
 
 ## 序列化
 
@@ -281,7 +281,7 @@ RangeSearch(const DatasetPtr& query, float radius, const std::string& parameters
 | `Deserialize` | `tl::expected<void, Error> Deserialize(const ReaderSet& reader_set)` | *（纯虚函数）* 从 [`ReaderSet`](serialization.md#readerset)（如磁盘 reader）恢复。 |
 | `Deserialize` | `tl::expected<void, Error> Deserialize(std::istream& in_stream)` | 从一个已打开的输入流恢复。 |
 
-在非空索引上反序列化会得到 `INDEX_NOT_EMPTY`。见 [序列化格式](../advanced/serialization.md) 与
+在非空索引上反序列化会得到 `INDEX_NOT_EMPTY`。见 [持久化与加载](../scenarios/persistence.md#分段与流序列化) 与
 `examples/cpp/401_persistent_kv.cpp` / `402_persistent_streaming.cpp`。
 
 ## 缓存（构建加速）
@@ -292,7 +292,7 @@ RangeSearch(const DatasetPtr& query, float radius, const std::string& parameters
 | `ImportCache` | `tl::expected<void, Error> ImportCache(std::istream& in_stream)` | 加载之前导出的缓存；下一次 `Build` 会复用它。 |
 
 HGraph 通过 `Dataset::SourceID` 匹配缓存条目。应在 `Build()` 前导入空的兼容索引；完整流程、
-`persist_source_id` 与命中率诊断见 [HGraph 构建缓存](../advanced/build_cache.md)。
+`persist_source_id` 与命中率诊断见 [图构建缓存](../scenarios/index_lifecycle.md#构建缓存)。
 
 ## 统计与自省
 

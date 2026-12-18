@@ -16,14 +16,9 @@
 - [Extra Info](advanced/extra_info.md)
 - [Query Modes: Range, Iterator, and ID Distance](scenarios/query_modes.md)
 - [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)
-- [Disk-Based Index Best Practices](resources/disk_index.md)
-- [Serialization](advanced/serialization.md)
-- [New Serialization](advanced/new_serialization.md)
-- [Chunked Serialization](advanced/chunked_serialization.md)
-- [Parallel Deserialization](advanced/parallel_deserialization.md)
-- [Build and Train](advanced/build_and_train.md)
-- [Index Lifecycle Management](advanced/index_lifecycle.md)
-- [HGraph Build Cache](advanced/build_cache.md)
+- [Disk-Backed and Low-Memory Search](scenarios/disk_search.md)
+- [Persistence and Loading](scenarios/persistence.md)
+- [Index Lifecycle and Updates](scenarios/index_lifecycle.md)
 
 # Selection, Tuning, and Production
 

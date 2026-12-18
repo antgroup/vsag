@@ -348,7 +348,7 @@ Duplicate-aware cache payloads use a versioned Pyramid-only format. This reader 
 `graph_type: "pipnn"` supports versioned reservoir export/import through the same cache APIs.
 Source IDs and FP32 content fingerprints identify reusable rows; incompatible/legacy snapshots
 and duplicate-group graphs cold-build. Pyramid isolates caches by hierarchy and node path.
-See [PiPNN reservoir cache](../advanced/build_cache.md#pipnn-reservoir-cache) for the lifecycle,
+See [PiPNN reservoir cache](../scenarios/index_lifecycle.md#pipnn-reservoir-cache) for the lifecycle,
 compatibility, memory cost, approximate quality and diagnostics.
 
 ## Search parameters

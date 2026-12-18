@@ -115,7 +115,7 @@ See [Building](../development/building.md) for parallel job tuning and sanitizer
 | --- | --- | --- | --- |
 | `VSAG_ENABLE_INTEL_MKL` | `ENABLE_INTEL_MKL` | `OFF` | Uses Intel MKL for BLAS operations (`x86_64` only). |
 | `VSAG_ENABLE_LIBAIO` | `ENABLE_LIBAIO` | `ON` (Linux) / `OFF` (macOS) | Enables Linux `libaio` for the `async_io` disk backend. |
-| *(via `EXTRA_DEFINED`)* | `ENABLE_LIBURING` | `OFF` | Enables the Linux `io_uring` (`uring_io`) backend; requires `liburing`, otherwise falls back to `buffer_io`. See [Disk Index](../resources/disk_index.md). |
+| *(via `EXTRA_DEFINED`)* | `ENABLE_LIBURING` | `OFF` | Enables the Linux `io_uring` (`uring_io`) backend; requires `liburing`, otherwise falls back to `buffer_io`. See [Disk-Backed Search](../scenarios/disk_search.md). |
 | `VSAG_ENABLE_TOOLS` | `ENABLE_TOOLS` | `OFF` | Builds CLI utilities under `tools/` (including `eval_performance`; requires `ENABLE_CXX11_ABI=ON`). |
 | `VSAG_ENABLE_EXAMPLES` | `ENABLE_EXAMPLES` | `OFF` | Builds C++ sample programs under `examples/cpp/`. |
 | *(via `EXTRA_DEFINED`)* | `ENABLE_CUDA` | `OFF` | Builds the optional CUDA backend (C++17; requires CUDA Toolkit 11.8+). |

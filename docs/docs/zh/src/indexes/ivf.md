@@ -306,7 +306,7 @@ auto fast_result = index->KnnSearch(
 
 - [5 分钟快速上手](../guide/quickstart.md)
 - [索引参数](../resources/index_parameters.md)
-- [序列化格式](../advanced/serialization.md)
+- [持久化与加载](../scenarios/persistence.md)
 
 ### 可选 worker 诊断（C++）
 

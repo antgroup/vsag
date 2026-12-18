@@ -115,7 +115,7 @@ sudo make install   # 可选：安装至 CMAKE_INSTALL_PREFIX（默认为 /usr/l
 | --- | --- | --- | --- |
 | `VSAG_ENABLE_INTEL_MKL` | `ENABLE_INTEL_MKL` | `OFF` | 使用 Intel MKL 加速 BLAS 运算（仅支持 `x86_64`）。 |
 | `VSAG_ENABLE_LIBAIO` | `ENABLE_LIBAIO` | Linux 为 `ON` / macOS 为 `OFF` | 启用基于 Linux `libaio` 的 `async_io` 磁盘后端。 |
-| *（通过 `EXTRA_DEFINED` 传入）* | `ENABLE_LIBURING` | `OFF` | 启用 Linux `io_uring`（`uring_io`）后端；需安装 `liburing`，未启用时自动回退至 `buffer_io`，见[磁盘索引](../resources/disk_index.md)。 |
+| *（通过 `EXTRA_DEFINED` 传入）* | `ENABLE_LIBURING` | `OFF` | 启用 Linux `io_uring`（`uring_io`）后端；需安装 `liburing`，未启用时自动回退至 `buffer_io`，见[磁盘与低内存检索](../scenarios/disk_search.md)。 |
 | `VSAG_ENABLE_TOOLS` | `ENABLE_TOOLS` | `OFF` | 编译 `tools/` 下的命令行工具（含 `eval_performance`，要求 `ENABLE_CXX11_ABI=ON`）。 |
 | `VSAG_ENABLE_EXAMPLES` | `ENABLE_EXAMPLES` | `OFF` | 编译 `examples/cpp/` 下的 C++ 示例程序。 |
 | *（通过 `EXTRA_DEFINED` 传入）* | `ENABLE_CUDA` | `OFF` | 编译可选的 CUDA 后端（C++17，要求 CUDA Toolkit 11.8+）。 |

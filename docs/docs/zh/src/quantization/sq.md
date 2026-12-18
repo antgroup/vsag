@@ -59,7 +59,7 @@
 设置了 `NEED_TRAIN`。训练从输入向量样本中收集逐维 `min` / `max`。
 `Build(base)` 会内部完成训练；对需要显式 `Train` 的索引（如部分 IVF 流程），
 请在 `Add` 之前调用。详见
-[索引构建与训练](../advanced/build_and_train.md)。
+[一次性构建与先训练后写入](../scenarios/index_lifecycle.md#构建与训练)。
 
 ## 度量兼容性
 

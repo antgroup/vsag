@@ -82,7 +82,7 @@ true`）。本章介绍每一种受支持的量化器：它做什么、接受哪
 
 上表中标记为**是**的量化器实现了 `NEED_TRAIN` 标志，必须先调用 `Build`
 （在输入向量上内部完成训练）或显式 `Train` 之后再 `Add`。完整生命周期见
-[索引构建与训练](../advanced/build_and_train.md)。
+[一次性构建与先训练后写入](../scenarios/index_lifecycle.md#构建与训练)。
 
 对 HGraph 而言，训练数据就是传给 `Build` 的基础向量；对 IVF 而言，先训练
 聚类中心，再把残差喂给所配置的基础量化器。

@@ -20,7 +20,10 @@ export const STRICT_MIGRATED_PAGES = [
     'scenarios/sparse_search.md',
     'scenarios/multi_vector_search.md',
     'scenarios/multi_tenant_search.md',
-    'scenarios/query_modes.md'
+    'scenarios/query_modes.md',
+    'scenarios/disk_search.md',
+    'scenarios/persistence.md',
+    'scenarios/index_lifecycle.md'
 ];
 
 export const VALID_DOC_TIERS = new Set(['1', '2', '3']);

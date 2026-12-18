@@ -122,7 +122,7 @@ VSAG 在 `KnnSearch`、[范围搜索](../scenarios/query_modes.md#范围搜索)�
 无损及直接浮点编码（`fp32`、`fp16`、`bf16`）无需训练，创建空 `hgraph` 索引后即可直接调用 `Add`。依赖数据分布的有损量化器（`sq8*`、`sq4*`、`pq`、`pqfs`、`rabitq`、`saq`）以及基于聚类的分区索引（`ivf`）则必须先学习统计边界、码本或聚类中心：
 
 - 调用 `Build(base)` 会利用输入数据集自动完成训练并一次性写入全部向量。
-- 若需在空索引上通过 `Add` 增量写入，必须在首次 `Add` 前使用代表性样本（建议不少于 `512` 条向量）显式调用一次 `Train(sample)`，详见[索引构建与训练](../advanced/build_and_train.md)。
+- 若需在空索引上通过 `Add` 增量写入，必须在首次 `Add` 前使用代表性样本（建议不少于 `512` 条向量）显式调用一次 `Train(sample)`，详见[一次性构建与先训练后写入](../scenarios/index_lifecycle.md#构建与训练)。
 
 ## JSON 参数结构约定
 

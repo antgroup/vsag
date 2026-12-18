@@ -16,14 +16,9 @@
 - [Extra Info（附加信息）](advanced/extra_info.md)
 - [查询模式：范围、迭代与按 ID 算距离](scenarios/query_modes.md)
 - [多租户与分区检索](scenarios/multi_tenant_search.md)
-- [磁盘索引最佳实践](resources/disk_index.md)
-- [序列化格式](advanced/serialization.md)
-- [新序列化格式](advanced/new_serialization.md)
-- [分块序列化格式](advanced/chunked_serialization.md)
-- [并行反序列化](advanced/parallel_deserialization.md)
-- [索引构建与训练](advanced/build_and_train.md)
-- [索引生命周期管理](advanced/index_lifecycle.md)
-- [HGraph 构建缓存](advanced/build_cache.md)
+- [磁盘与低内存检索](scenarios/disk_search.md)
+- [持久化与加载](scenarios/persistence.md)
+- [索引生命周期与增量更新](scenarios/index_lifecycle.md)
 
 # 选型、调优与生产集成
 

@@ -160,7 +160,7 @@ print(hit_ids, hit_dists)
 | `store_raw_vector` | bool | `false` | 在量化编码之外额外保留未量化的原始输入向量。 |
 | `train_sample_count` | int | `65536` | 量化器训练的最大采样条数（显式设置时须 `>= 512`）。 |
 | `base_io_type`, `precise_io_type`, `graph_io_type`, `raw_vector_io_type` | string | `"block_memory_io"` | 各组件 IO 后端：`block_memory_io`、`memory_io`、`buffer_io`、`async_io`、`uring_io` 或 `mmap_io`（`precise_io_type` 还支持 `user_defined_io`）。 |
-| `base_file_path`, `precise_file_path`, `graph_file_path`, `raw_vector_file_path` | string | `"./default_file_path"` | 对应 `*_io_type` 使用磁盘后端时的落盘路径；详见[磁盘索引指南](../resources/disk_index.md)。 |
+| `base_file_path`, `precise_file_path`, `graph_file_path`, `raw_vector_file_path` | string | `"./default_file_path"` | 对应 `*_io_type` 使用磁盘后端时的落盘路径；详见[磁盘与低内存检索](../scenarios/disk_search.md)。 |
 | `base_direct_read`, `precise_direct_read` | bool | `false` | 使用 `uring_io` 时开启 Direct I/O，绕过操作系统页缓存。 |
 | `base_enable_read_cache`, `precise_enable_read_cache`, `graph_enable_read_cache`, `raw_vector_enable_read_cache` | bool | `false` | 为对应组件的块式磁盘 IO 后端启用内存块读缓存。 |
 | `base_cache_total_size`, `precise_cache_total_size`, `graph_cache_total_size`, `raw_vector_cache_total_size` | uint64 | `268435456` | 对应组件的块读缓存字节上限（默认 256 MiB）。 |
@@ -201,7 +201,7 @@ print(hit_ids, hit_dists)
 | `duplicate_distance_threshold` | float | `0.0` | 重复向量合并的距离阈值（`0.0` 表示按编码完全一致判重）。 |
 | `use_elp_optimizer` | bool | `false` | 构建完成后自动搜索预取等运行时参数；详见[优化器](../advanced/optimizer.md)。 |
 | `use_conjugate_graph` | bool | `false` | 启用 `Feedback` 与 `Pretrain` 共轭图召回增强；详见[图索引增强](../advanced/enhance_graph.md)。 |
-| `persist_source_id` | bool | `false` | 序列化时持久化 `Dataset::SourceID` 元数据，供[构建缓存](../advanced/build_cache.md)导出复用。 |
+| `persist_source_id` | bool | `false` | 序列化时持久化 `Dataset::SourceID` 元数据，供[构建缓存](../scenarios/index_lifecycle.md#构建缓存)导出复用。 |
 | `label_remap_type` | string | `"pg"` | 外部 ID 到内部槽位的哈希表实现：`"pg"` 或 `"robin"`；恢复快照时须一致。 |
 | `merge_strategy` | string | `"odescent"` | `Index::Merge` 合并策略：`"odescent"` 或 `"fgim"`（要求同构 `float32`/`l2`/`fp32` 且无删除与属性）。 |
 | `fgim_refinement_iterations` | uint64 | `4` | `merge_strategy: "fgim"` 时的图细化迭代轮数预算（`0` 表示跳过细化）。 |

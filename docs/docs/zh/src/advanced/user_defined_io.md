@@ -122,4 +122,4 @@ auto result = index->KnnSearch(query, 10, R"({"hgraph": {"ef_search": 50}})");
 - [Extensibility](extensibility.md) — 其他 VSAG 扩展点。
 - [示例 `200_user_defined_io`](https://github.com/antgroup/vsag/blob/main/examples/cpp/200_user_defined_io.cpp)（可运行）。
 - [`include/vsag/readerset.h`](https://github.com/antgroup/vsag/blob/main/include/vsag/readerset.h) — `UserDefinedIOSet` API。
-- [磁盘索引最佳实践](../resources/disk_index.md) — 使用 `user_defined_io` 作为磁盘分层后端。
+- [磁盘与低内存检索](../scenarios/disk_search.md) — 使用 `user_defined_io` 作为磁盘分层后端。

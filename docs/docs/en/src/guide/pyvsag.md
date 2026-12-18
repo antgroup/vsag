@@ -463,7 +463,7 @@ The released wheel is built with `ENABLE_LIBAIO=OFF`, so it has no libaio depend
 `async_io` I/O type can still be selected, but it falls back to a buffered compatibility backend
 (single `buffer_io`-style reads and no fsync after writes) and logs a one-time warning. To get the
 real libaio path, build locally with `VSAG_ENABLE_LIBAIO=ON pip install python/`. See
-[Disk Index](../resources/disk_index.md).
+[Disk-Backed and Low-Memory Search](../scenarios/disk_search.md).
 
 ## Node.js Equivalents
 

@@ -411,7 +411,7 @@ JSON 字段传递；C++ 新增的索引类型、量化方式和距离度量会�
 
 发布的 wheel 使用 `ENABLE_LIBAIO=OFF` 构建，因此不依赖 libaio。`async_io` 仍可选用，但会退化为带缓冲的
 兼容后端（单次 `buffer_io` 读取，且写入后不做 fsync），并只打印一次警告；需要真正的 libaio 路径时，请在本地用
-`VSAG_ENABLE_LIBAIO=ON pip install python/` 自行构建。详见[磁盘索引](../resources/disk_index.md)。
+`VSAG_ENABLE_LIBAIO=ON pip install python/` 自行构建。详见[磁盘与低内存检索](../scenarios/disk_search.md)。
 
 ## Node.js 对应接口
 
