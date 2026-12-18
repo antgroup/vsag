@@ -725,6 +725,10 @@ std::vector<int64_t>
 SIMQ::Build(const DatasetPtr& data) {
     std::unique_lock lock(global_mutex_);
 
+    CHECK_ARGUMENT(
+        total_count_ == 0,
+        "cannot call build on an already populated SIMQ index; use add or create a new index");
+
     final_graph_build_count_ = 0;
     const MultiVectorInput input(
         *data, common_param_.data_type_ == DataTypes::DATA_TYPE_FP16, dim_);

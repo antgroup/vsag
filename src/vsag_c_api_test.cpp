@@ -2249,6 +2249,60 @@ TEST_CASE("vsag_c_api multi-vector validation and float16", "[vsag_c_api][ut]") 
     REQUIRE(vsag_search_result_count(res) == 2);
     REQUIRE(vsag_search_result_ids(res)[0] == 1);
 
+    // SIMQ supports CalcDistancesById and AnalyzeIndexBySearch with multi-vector queries.
+    std::vector<float> calc_dists(2, 0.0F);
+    REQUIRE_OK(vsag_index_calc_distances_by_ids(
+        fp16_index.get(), fp16_query.get(), ids.data(), ids.size(), calc_dists.data()));
+    REQUIRE(std::isfinite(calc_dists[0]));
+    REQUIRE(std::isfinite(calc_dists[1]));
+    REQUIRE(calc_dists[0] < calc_dists[1]);
+
+    char* simq_analysis_raw = nullptr;
+    REQUIRE_OK(vsag_index_analyze_by_search(
+        fp16_index.get(), fp16_query.get(), 2, R"({"simq": {"coarse_k": 8, "rerank_k": 16}})",
+        nullptr, &simq_analysis_raw));
+    auto simq_analysis = take_json(simq_analysis_raw);
+    REQUIRE(simq_analysis["_analysis"]["index_type"].GetString() == "simq");
+    REQUIRE(simq_analysis["result_count"].GetInt() == 2);
+
+    // Concurrent builds on an empty SIMQ index must serialize under SIMQ::Build write lock so
+    // exactly one succeeds and the other fails with VSAG_INVALID_ARGUMENT.
+    {
+        auto race_index = make_index("simq", fp16_param);
+        std::atomic<bool> go{false};
+        std::atomic<int> ok_count{0};
+        std::atomic<int> invalid_count{0};
+        auto run_build = [&](bool with_failed_ids) {
+            while (not go.load(std::memory_order_acquire)) {
+            }
+            vsag_error_t* e = nullptr;
+            if (with_failed_ids) {
+                vsag_id_list_t* failed = nullptr;
+                e = vsag_index_build_with_failed_ids(race_index.get(), fp16_ds.get(), &failed);
+                if (failed != nullptr) {
+                    vsag_id_list_destroy(failed);
+                }
+            } else {
+                e = vsag_index_build(race_index.get(), fp16_ds.get());
+            }
+            if (e == nullptr) {
+                ok_count.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                if (vsag_error_code(e) == VSAG_INVALID_ARGUMENT) {
+                    invalid_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                vsag_error_destroy(e);
+            }
+        };
+        std::thread t1(run_build, false);
+        std::thread t2(run_build, true);
+        go.store(true, std::memory_order_release);
+        t1.join();
+        t2.join();
+        REQUIRE(ok_count.load() == 1);
+        REQUIRE(invalid_count.load() == 1);
+    }
+
     // Repeated non-empty build on an already populated SIMQ index must be rejected in both
     // build entry points without corrupting existing documents.
     vsag_error_t* rebuild_err = vsag_index_build(fp16_index.get(), fp16_ds.get());
