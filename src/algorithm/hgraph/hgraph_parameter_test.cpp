@@ -1524,3 +1524,14 @@ TEST_CASE("HGraph maps SAQ parameters", "[ut][HGraphParameter][SAQ]") {
     REQUIRE(quantization["saq_segment_count"].GetUint64() == 2);
     REQUIRE_FALSE(quantization["saq_random_rotation"].GetBool());
 }
+
+TEST_CASE("D2Graph search requires explicit reranking", "[hgraph][d2graph]") {
+    auto parse = [](const std::string& extra) {
+        return vsag::HGraphSearchParameters::FromJson(R"({"hgraph":{"ef_search":128)" + extra +
+                                                      "}}");
+    };
+    REQUIRE(parse("").d2_rerank == 0);
+    REQUIRE(parse(R"(,"d2_rerank":48)").d2_rerank == 48);
+    REQUIRE_THROWS(parse(R"(,"d2_rerank":0)"));
+    REQUIRE_THROWS(parse(R"(,"d2_rerank":4294967344)"));
+}

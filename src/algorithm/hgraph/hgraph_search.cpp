@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include "attr/argparse.h"
+#include "d2_graph.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "dataset_impl.h"
 #include "hgraph.h"  // IWYU pragma: keep
@@ -1185,6 +1186,25 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
     k = std::min(k, element_count);
 
+    if (params.d2_rerank) {
+        CHECK_ARGUMENT(k > 0 && query->GetFloat32Vectors() && d2_ && d2_->count == element_count &&
+                           !is_range && query_count == 1 && !use_custom_distance &&
+                           !request.filter_ && !request.enable_attribute_filter_ &&
+                           !request.enable_bitset_filter_ && !request.threshold_ &&
+                           request.expected_labels_.empty() && params.d2_rerank >= k &&
+                           params.ef_search > 0 && params.ef_search <= 10000000,
+                       "unsupported D2 request");
+        auto hits = d2_->Search(query->GetFloat32Vectors(), params.ef_search, params.d2_rerank, k);
+        auto [result, distances, ids] = create_fast_dataset(hits.size(), ctx.alloc);
+        for (uint64_t i = 0; i < hits.size(); ++i) {
+            distances[i] = hits[i].first;
+            ids[i] = label_table_->GetLabelById(hits[i].second);
+        }
+        result->NumElements(1);
+        result->Dim(hits.size());
+        result->Statistics(stats.Dump());
+        return result;
+    }
     if (!is_range && query_count > 1 && k == 0) {
         auto result = create_fast_dataset(0, ctx.alloc);
         std::get<0>(result)->NumElements(query_count);

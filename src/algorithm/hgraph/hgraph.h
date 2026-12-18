@@ -1321,6 +1321,8 @@ private:
     ODescentParameterPtr odescent_param_{nullptr};  // ODescent build parameters
     struct PiPNNAdd;
     std::unique_ptr<PiPNNAdd> pipnn_add_;
+    int d2_dim_{0};
+    std::shared_ptr<class D2Graph> d2_;
     PiPNNGraphBuilderParameter pipnn_param_{};      // PiPNN build parameters
     std::string graph_type_{GRAPH_TYPE_VALUE_NSW};  // graph algorithm type
 
