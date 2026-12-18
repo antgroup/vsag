@@ -249,10 +249,10 @@ describe('check-doc-snippets error and fallback handling', () => {
                     ''
                 ].join('\n')
             );
-            const slowScript = path.join(root, 'slow-ignore-term.js');
+            const slowScript = path.join(root, 'slow-ignore-term.sh');
             writeFileSync(
                 slowScript,
-                `#!${process.execPath}\nprocess.on('SIGTERM', () => {});\nsetTimeout(() => {}, 10000);\n`,
+                `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} -e "process.on('SIGTERM', () => {}); setTimeout(() => {}, 10000);"\n`,
                 'utf8'
             );
             chmodSync(slowScript, 0o755);
@@ -262,10 +262,10 @@ describe('check-doc-snippets error and fallback handling', () => {
                 repositoryRoot: root,
                 compiler: slowScript,
                 python: null,
-                timeoutMs: 80
+                timeoutMs: 120
             });
             assert.equal(asyncResult.errors.length, 1);
-            assert.match(asyncResult.errors[0], /C\+\+ snippet timed out after 80ms/);
+            assert.match(asyncResult.errors[0], /C\+\+ snippet timed out after 120ms/);
             assert.ok(Date.now() - asyncStart < 2000);
 
             const syncStart = Date.now();
@@ -273,10 +273,10 @@ describe('check-doc-snippets error and fallback handling', () => {
                 repositoryRoot: root,
                 compiler: slowScript,
                 python: null,
-                timeoutMs: 80
+                timeoutMs: 120
             });
             assert.equal(syncResult.errors.length, 1);
-            assert.match(syncResult.errors[0], /C\+\+ snippet timed out after 80ms/);
+            assert.match(syncResult.errors[0], /C\+\+ snippet timed out after 120ms/);
             assert.ok(Date.now() - syncStart < 2000);
 
             const pyStart = Date.now();
@@ -284,10 +284,10 @@ describe('check-doc-snippets error and fallback handling', () => {
                 repositoryRoot: root,
                 compile: false,
                 python: slowScript,
-                timeoutMs: 80
+                timeoutMs: 120
             });
             assert.equal(pyTimeoutResult.errors.length, 1);
-            assert.match(pyTimeoutResult.errors[0], /python syntax check timed out after 80ms/);
+            assert.match(pyTimeoutResult.errors[0], /python syntax check timed out after 120ms/);
             assert.ok(Date.now() - pyStart < 2000);
         });
     });

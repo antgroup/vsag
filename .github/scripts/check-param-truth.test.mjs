@@ -5,17 +5,9 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
-    INDEX_SPECS,
-    REJECTED_PASSTHROUGH_KEYS,
-    collectCppParamTruth,
-    extractFunctionBody,
-    extractSpecTokens,
-    isKeyDocumented,
-    main,
-    parseConstantAliases,
-    parseStringConstants,
-    stripCppComments,
-    validateParamTruth
+    INDEX_SPECS, REJECTED_PASSTHROUGH_KEYS, collectCppParamTruth, extractFunctionBody,
+    extractSpecTokens, isKeyDocumented, main, parseConstantAliases, parseStringConstants,
+    stripCppComments, validateParamTruth
 } from './check-param-truth.mjs';
 
 function withTempDir(fn) {
@@ -37,28 +29,13 @@ function readFile(rootDir, relPath) {
     return readFileSync(path.join(rootDir, relPath), 'utf8');
 }
 
-const TOY_SPECS = [
-    {
-        name: 'toy',
-        schema: 'toy.schema.json',
-        docs: ['indexes/toy.md'],
-        build: [
-            {
-                file: 'src/algorithm/toy/toy.cpp',
-                fn: 'Toy::CheckAndMappingExternalParam',
-                mode: 'dispatch'
-            }
-        ],
-        search: [
-            {
-                file: 'src/algorithm/toy/toy_parameter.cpp',
-                fn: 'ToySearchParameters::FromJson',
-                mode: 'reader',
-                vars: ['toy']
-            }
-        ]
-    }
-];
+const TOY_SPECS = [{
+    name: 'toy',
+    schema: 'toy.schema.json',
+    docs: ['indexes/toy.md'],
+    build: [{ file: 'src/algorithm/toy/toy.cpp', fn: 'Toy::CheckAndMappingExternalParam', mode: 'dispatch' }],
+    search: [{ file: 'src/algorithm/toy/toy_parameter.cpp', fn: 'ToySearchParameters::FromJson', mode: 'reader', vars: ['toy'] }]
+}];
 
 const TOY_MAPPER = `#include "vsag/constants.h"
 
@@ -121,19 +98,15 @@ public:
 
 function toySchema({ indexParam, searchParams, extraDefs = {} }) {
     const props = keys => Object.fromEntries(keys.map(key => [key, { type: 'integer' }]));
-    return `${JSON.stringify(
-        {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            $id: 'https://vsag.io/docs/schemas/toy.schema.json',
-            $defs: {
-                index_param: { type: 'object', properties: props(indexParam) },
-                search_params: { type: 'object', properties: props(searchParams) },
-                ...extraDefs
-            }
-        },
-        null,
-        2
-    )}\n`;
+    return `${JSON.stringify({
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        $id: 'https://vsag.io/docs/schemas/toy.schema.json',
+        $defs: {
+            index_param: { type: 'object', properties: props(indexParam) },
+            search_params: { type: 'object', properties: props(searchParams) },
+            ...extraDefs
+        }
+    }, null, 2)}\n`;
 }
 
 const TOY_DOC = `# Toy
@@ -148,52 +121,29 @@ const TOY_DOC = `# Toy
 `;
 
 function writeToyRepo(root) {
-    writeFile(
-        root,
-        'include/vsag/constants.h',
-        'namespace vsag {\nextern const char* const TOY_MAX_DEGREE;\n}\n'
-    );
-    writeFile(
-        root,
-        'src/constants.cpp',
-        [
-            '#include "vsag/constants.h"',
-            'namespace vsag {',
-            'const char* const TOY_MAX_DEGREE = "max_degree";',
-            'const char* const TOY_EF_CONSTRUCTION = EF_CONSTRUCTION_KEY;',
-            'const char* const TOY_EF_SEARCH =',
-            '    "ef_"',
-            '    "search";',
-            'const char* const SEARCH_PARALLELISM = "parallelism";',
-            '}  // namespace vsag',
-            ''
-        ].join('\n')
-    );
-    writeFile(
-        root,
-        'src/inner_string_params.h',
-        'namespace vsag {\nconst char* const EF_CONSTRUCTION_KEY = "ef_construction";\nconst char* const GRAPH_KEY = "graph";\n}\n'
-    );
+    writeFile(root, 'include/vsag/constants.h', 'namespace vsag {\nextern const char* const TOY_MAX_DEGREE;\n}\n');
+    writeFile(root, 'src/constants.cpp', [
+        '#include "vsag/constants.h"',
+        'namespace vsag {',
+        'const char* const TOY_MAX_DEGREE = "max_degree";',
+        'const char* const TOY_EF_CONSTRUCTION = EF_CONSTRUCTION_KEY;',
+        'const char* const TOY_EF_SEARCH =\n    "ef_"\n    "search";',
+        'const char* const SEARCH_PARALLELISM = "parallelism";',
+        '}  // namespace vsag\n'
+    ].join('\n'));
+    writeFile(root, 'src/inner_string_params.h', 'namespace vsag {\nconst char* const EF_CONSTRUCTION_KEY = "ef_construction";\nconst char* const GRAPH_KEY = "graph";\n}\n');
     writeFile(root, 'src/algorithm/toy/toy.cpp', TOY_MAPPER);
     writeFile(root, 'src/algorithm/toy/toy_parameter.cpp', TOY_SEARCH);
     writeFile(root, 'src/algorithm/index_search_parameter.h', TOY_COMMON_SEARCH);
-    writeFile(
-        root,
-        'docs/schemas/toy.schema.json',
-        toySchema({
-            indexParam: ['max_degree', 'ef_construction', 'use_reorder'],
-            searchParams: ['ef_search', 'parallelism']
-        })
-    );
+    writeFile(root, 'docs/schemas/toy.schema.json', toySchema({
+        indexParam: ['max_degree', 'ef_construction', 'use_reorder'],
+        searchParams: ['ef_search', 'parallelism']
+    }));
     writeFile(root, 'docs/docs/en/src/indexes/toy.md', TOY_DOC);
 }
 
 function runToy(root) {
-    return validateParamTruth({
-        repositoryRoot: root,
-        specs: TOY_SPECS,
-        rejectedPassthroughKeys: new Map()
-    });
+    return validateParamTruth({ repositoryRoot: root, specs: TOY_SPECS, rejectedPassthroughKeys: new Map() });
 }
 
 describe('check-param-truth live repository parity', () => {
@@ -431,14 +381,7 @@ describe('check-param-truth C++ parsing helpers', () => {
             'const char* const D = A;',
             '// const char* const E = "commented";'
         ].join('\n');
-        assert.deepEqual(
-            [...parseStringConstants(source)],
-            [
-                ['A', 'alpha'],
-                ['B', 'beta'],
-                ['C', 'gamma']
-            ]
-        );
+        assert.deepEqual([...parseStringConstants(source)], [['A', 'alpha'], ['B', 'beta'], ['C', 'gamma']]);
         assert.deepEqual([...parseConstantAliases(source)], [['D', 'A']]);
     });
 
