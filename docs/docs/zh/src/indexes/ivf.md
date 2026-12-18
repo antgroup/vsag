@@ -344,3 +344,19 @@ request.profile_ = nullptr;  // 关闭采集，而不只是停止打印。
 `complete=true` 表示正常返回，包含超时部分返回，不保证完整扫描。
 只在 worker 首尾、桶和批次边界采集，不逐候选埋点。诊断仍可能扰动性能，应按需开启；
 不表示开启零开销，也不保证关闭后与原版绝对无退化。
+
+## E-Means 的 FP16 输入与有界内存混合精度训练
+
+`vsag::EMeansCluster::RunFP16` 支持直接以行优先原始 IEEE 754 FP16（`uint16_t` 位模式）向量训练
+FP32 聚类中心，无需先将整份 `N x D` 训练矩阵展开为 FP32：
+
+- **混合精度策略**：源数据保持 FP16 存储；中心、向量累加与输出中心保持 FP32，EMA 簇计数保持 `double`。
+- **有界临时工作区**：FP16→FP32 转换缓冲（`chunk_rows * dim * 4` 字节）与最近中心距离矩阵
+  （`chunk_rows * k * 4` 字节）复用同一份预分配工作区，受 `workspace_budget_bytes`（默认 `128 MiB`，
+  可通过 `EMeansCluster::PlanMixedPrecisionWorkspace` 查询）显式约束；即使 `batch_size > chunk_rows`，
+  仍通过子块累加严格保持原有 mini-batch 边界与 EMA 更新节奏。末轮均值化与最终全量重分配均复用同一有界工作区。
+- **独立核算的 `O(N)` 元数据**：现有的 `O(N)` shuffle 索引（`8 * N` 字节）与标签数组（末轮标签与输出标签合计
+  `8 * N` 字节）仍按 `N` 线性增长，与有界转换/距离工作区分别统计。
+- **输入校验与强异常安全**：非法参数及非有限值（`NaN` / `Inf`）会抛出
+  `VsagException(ErrorType::INVALID_ARGUMENT)`，且不会破坏已有 `k_centroids_`。
+- **可复现基准**：详见 `examples/cpp/emeans_fp16_benchmark.cpp`。
