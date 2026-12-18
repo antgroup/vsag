@@ -27,11 +27,7 @@ export const PRIMARY_PART_TITLES = [
 ];
 export const CONTRIBUTING_PART_TITLE = 'Contributing and Project';
 
-const UNMIGRATED_METADATA_FALLBACKS = new Map([
-    ['resources/index_parameters.md', { tier: '1', category: 'api', status: 'recommended' }],
-    ['advanced/extra_info.md', { tier: '2', category: 'guide', status: 'specialized' }],
-    ['development/lite_rabitq_design.md', { tier: '3', category: 'api', status: 'experimental' }]
-]);
+const UNMIGRATED_METADATA_FALLBACKS = new Map();
 
 const TIER2_CORE_H2_PATTERN =
     /^(?:when to (?:choose|use)\b|diagnostic tool selection\b|index support\b|quick\s*start\b|minimal working example\b|canonical json\b|enabling\b)/i;

@@ -68,7 +68,6 @@
 - [C API](guide/c_api.md)
 - [Node.js / TypeScript (vsag)](api/typescript.md)
 - [VSAG Lite (Experimental)](development/lite_first.md)
-  - [Lite RaBitQ Design](development/lite_rabitq_design.md)
 
 # Contributing and Project
 
@@ -82,8 +81,8 @@
 - [Filing Issues with an AI Agent](resources/filing_issues_with_agent.md)
 - [FAQ](resources/faq.md)
 - [Release Notes](resources/release_notes.md)
+  - [VSAG 1.1](resources/release_notes/v1.1.md)
   - [VSAG 1.0](resources/release_notes/v1.0.md)
-- [VSAG 1.0 Historical Roadmap](resources/roadmap_2025.md)
 - [Research Papers](resources/research_papers.md)
 - [Related Projects](resources/related_projects.md)
 - [Community](resources/community.md)

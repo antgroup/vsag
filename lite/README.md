@@ -29,7 +29,7 @@ records write volume, recovery time and memory.
 
 - [Current English function/source/test/requirement mapping](../docs/docs/en/src/development/lite_first.md)
 - [当前中文功能、源码、测试及产出要求对照](../docs/docs/zh/src/development/lite_first.md)
-- [RaBitQ implementation and limits](../docs/docs/en/src/development/lite_rabitq_design.md)
+- [RaBitQ implementation and limits](../docs/docs/en/src/development/lite_first.md#operational-constraints)
 
 `tools/check_tidy.py` checks configured Lite translation units and private/public
 headers using clang-tidy20. `tools/collect_coverage.py` unions production Lite

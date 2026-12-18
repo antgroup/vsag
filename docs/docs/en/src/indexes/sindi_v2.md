@@ -218,7 +218,7 @@ void AttachSparseMetadata(const vsag::DatasetPtr& base, const vsag::DatasetPtr& 
 
 ## Search parameters
 
-Pass search options under `"sindi_v2"`. An optional root-level `"threshold"` float (sibling of `"sindi_v2"`) discards `KnnSearch` candidates whose final distance exceeds that cutoff. Inherited keys `parallelism`, `factor`, and `enable_reorder` are accepted by the shared parser and ignored (`use_reorder` at build time controls reranking).
+Pass search options under `"sindi_v2"`. An optional root-level `"threshold"` float (sibling of `"sindi_v2"`) discards `KnnSearch` candidates whose final distance exceeds that cutoff. Inherited keys `parallelism`, `factor`, and `enable_reorder`, along with legacy `use_term_lists_heap_insert`, are accepted and ignored (`use_reorder` at build time controls reranking, and heap insertion adapts automatically).
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
