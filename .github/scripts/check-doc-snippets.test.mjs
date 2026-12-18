@@ -252,11 +252,12 @@ describe('check-doc-snippets error and fallback handling', () => {
             const slowScript = path.join(root, 'slow-ignore-term.js');
             writeFileSync(
                 slowScript,
-                `#!${process.execPath}\nprocess.on('SIGTERM', () => {});\nsetTimeout(() => {}, 5000);\n`,
+                `#!${process.execPath}\nprocess.on('SIGTERM', () => {});\nsetTimeout(() => {}, 10000);\n`,
                 'utf8'
             );
             chmodSync(slowScript, 0o755);
 
+            const asyncStart = Date.now();
             const asyncResult = await checkDocSnippets({
                 repositoryRoot: root,
                 compiler: slowScript,
@@ -265,7 +266,9 @@ describe('check-doc-snippets error and fallback handling', () => {
             });
             assert.equal(asyncResult.errors.length, 1);
             assert.match(asyncResult.errors[0], /C\+\+ snippet timed out after 80ms/);
+            assert.ok(Date.now() - asyncStart < 2000);
 
+            const syncStart = Date.now();
             const syncResult = checkDocSnippetsSync({
                 repositoryRoot: root,
                 compiler: slowScript,
@@ -274,7 +277,9 @@ describe('check-doc-snippets error and fallback handling', () => {
             });
             assert.equal(syncResult.errors.length, 1);
             assert.match(syncResult.errors[0], /C\+\+ snippet timed out after 80ms/);
+            assert.ok(Date.now() - syncStart < 2000);
 
+            const pyStart = Date.now();
             const pyTimeoutResult = checkDocSnippetsSync({
                 repositoryRoot: root,
                 compile: false,
@@ -283,6 +288,7 @@ describe('check-doc-snippets error and fallback handling', () => {
             });
             assert.equal(pyTimeoutResult.errors.length, 1);
             assert.match(pyTimeoutResult.errors[0], /python syntax check timed out after 80ms/);
+            assert.ok(Date.now() - pyStart < 2000);
         });
     });
 });
