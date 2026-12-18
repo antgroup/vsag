@@ -867,18 +867,40 @@ float
 HGraphAnalyzer::GetNeighborRecall() {
     calculate_base_groundtruth();
     float neighbor_recall = 0.0F;
+    uint64_t valid_rows = 0;
     Vector<InnerIdType> neighbors(allocator_);
+    std::vector<std::pair<float, InnerIdType>> ordered;
+    auto nearest_cmp = [](const auto& lhs, const auto& rhs) {
+        if (lhs.first < rhs.first) {
+            return true;
+        }
+        if (rhs.first < lhs.first) {
+            return false;
+        }
+        return lhs.second < rhs.second;
+    };
     for (const auto& id : base_sample_ids_) {
         // get neighbors from graph
         neighbors.clear();
         hgraph_->bottom_graph_->GetNeighbors(id, neighbors);
 
         DistHeapPtr groundtruth = base_ground_truth_[id];
-        std::unordered_set<InnerIdType> gt_set;
-        const auto* gt_data = groundtruth->GetData();
         auto neighbor_count = std::min<uint64_t>(neighbors.size(), groundtruth->Size());
-        for (uint32_t i = 0; i < neighbor_count; ++i) {
-            gt_set.insert(gt_data[i].second);
+        if (neighbor_count == 0) {
+            continue;
+        }
+        ordered.assign(groundtruth->GetData(), groundtruth->GetData() + groundtruth->Size());
+        if (neighbor_count < ordered.size()) {
+            std::nth_element(
+                ordered.begin(),
+                ordered.begin() + static_cast<std::ptrdiff_t>(neighbor_count),
+                ordered.end(),
+                nearest_cmp);
+        }
+        std::unordered_set<InnerIdType> gt_set;
+        gt_set.reserve(neighbor_count);
+        for (uint64_t i = 0; i < neighbor_count; ++i) {
+            gt_set.insert(ordered[i].second);
         }
 
         uint32_t hit_count = 0;
@@ -888,8 +910,12 @@ HGraphAnalyzer::GetNeighborRecall() {
             }
         }
         neighbor_recall += static_cast<float>(hit_count) / static_cast<float>(neighbor_count);
+        valid_rows++;
     }
-    return neighbor_recall / static_cast<float>(this->base_sample_size_);
+    if (valid_rows == 0) {
+        return 0.0F;
+    }
+    return neighbor_recall / static_cast<float>(valid_rows);
 }
 
 float

@@ -2185,3 +2185,183 @@ TEST_CASE("HGraph GetStats handles support_duplicate with overlapping deletions 
             Catch::Approx(stats_st["duplicate_ratio"].get<float>()).epsilon(1e-6F));
     REQUIRE(stats_mt["duplicate_ratio"].get<float>() > 0.0F);
 }
+
+
+TEST_CASE(
+    "HGraph parallel groundtruth selects nearest neighbors and breaks ties deterministically",
+    "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 16500;
+    constexpr int64_t topk = 16;
+
+    // Construct 16,500 points so the parallel groundtruth path (>= 16,384) activates, with
+    // deliberate distance ties across worker blocks and clear neighborhoods for neighbor recall.
+    auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 909);
+    for (int64_t i = 0; i < count; ++i) {
+        if (i % 100 == 0) {
+            for (int64_t d = 0; d < dim; ++d) {
+                vectors[static_cast<uint64_t>(i * dim + d)] = static_cast<float>(d) * 0.25F;
+            }
+        }
+    }
+
+    const std::string cfg =
+        R"("max_degree":16,"ef_construction":64,"base_quantization_type":"fp32")";
+    auto index_build = make_param_index(dim, cfg + R"(,"build_thread_count":4)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index_build->Build(base).has_value());
+
+    auto serialized = index_build->Serialize();
+    REQUIRE(serialized.has_value());
+    auto index_st = make_param_index(dim, cfg + R"(,"build_thread_count":1)");
+    REQUIRE(index_st->Deserialize(serialized.value()).has_value());
+    auto index_mt = make_param_index(dim, cfg + R"(,"build_thread_count":4)");
+    REQUIRE(index_mt->Deserialize(serialized.value()).has_value());
+
+    // Nearest-neighbor selection in GetNeighborRecall must reflect actual proximity rather than
+    // the farthest prefix of the max-heap backing storage.
+    const auto stats_st = nlohmann::json::parse(index_st->GetStats());
+    const auto stats_mt = nlohmann::json::parse(index_mt->GetStats());
+    const float recall_st = stats_st["proximity_recall_neighbor"].get<float>();
+    const float recall_mt = stats_mt["proximity_recall_neighbor"].get<float>();
+    REQUIRE(std::isfinite(recall_st));
+    REQUIRE(std::isfinite(recall_mt));
+    // On a 16,500-point graph with topk=100, selecting the nearest degree neighbors yields
+    // ~0.5 recall, whereas reading the farthest max-heap prefix would drop near 0.
+    REQUIRE(recall_st > 0.35F);
+    REQUIRE(recall_mt > 0.35F);
+    REQUIRE(std::abs(recall_mt - recall_st) < 0.15F);
+
+    // Tied queries must produce identical ground truth IDs and distances across 1 and 4 workers.
+    std::vector<float> queries(static_cast<uint64_t>(2 * dim), 0.0F);
+    for (int64_t d = 0; d < dim; ++d) {
+        queries[static_cast<uint64_t>(d)] = static_cast<float>(d) * 0.25F;
+        queries[static_cast<uint64_t>(dim + d)] = 0.5F;
+    }
+    auto query_ds = vsag::Dataset::Make()
+                        ->NumElements(2)
+                        ->Dim(dim)
+                        ->Float32Vectors(queries.data())
+                        ->Owner(false);
+
+    TempFile gt_st_file("parallel_ties_gt_st");
+    TempFile gt_mt_file("parallel_ties_gt_mt");
+    vsag::SearchRequest req_st;
+    req_st.query_ = query_ds;
+    req_st.mode_ = vsag::SearchMode::KNN_SEARCH;
+    req_st.topk_ = topk;
+    req_st.params_str_ = fmt::format(
+        R"({{"hgraph":{{"ef_search":64}},"analyze":{{"save_groundtruth_path":"{}"}}}})",
+        gt_st_file.Path());
+
+    vsag::SearchRequest req_mt = req_st;
+    req_mt.params_str_ = fmt::format(
+        R"({{"hgraph":{{"ef_search":64}},"analyze":{{"save_groundtruth_path":"{}"}}}})",
+        gt_mt_file.Path());
+
+    REQUIRE_FALSE(index_st->AnalyzeIndexBySearch(req_st).empty());
+    REQUIRE_FALSE(index_mt->AnalyzeIndexBySearch(req_mt).empty());
+
+    auto loaded_st = vsag::LoadGroundTruth(gt_st_file.Path());
+    auto loaded_mt = vsag::LoadGroundTruth(gt_mt_file.Path());
+    REQUIRE(loaded_st.has_value());
+    REQUIRE(loaded_mt.has_value());
+    REQUIRE(loaded_st.value()->GetNumElements() == 2);
+    REQUIRE(loaded_mt.value()->GetNumElements() == 2);
+    REQUIRE(loaded_st.value()->GetDim() == topk);
+    REQUIRE(loaded_mt.value()->GetDim() == topk);
+    const auto* st_ids = loaded_st.value()->GetIds();
+    const auto* mt_ids = loaded_mt.value()->GetIds();
+    const auto* st_dists = loaded_st.value()->GetDistances();
+    const auto* mt_dists = loaded_mt.value()->GetDistances();
+    for (int64_t i = 0; i < 2 * topk; ++i) {
+        REQUIRE(mt_ids[i] == st_ids[i]);
+        REQUIRE(mt_dists[i] == Catch::Approx(st_dists[i]).margin(1e-6F));
+    }
+    // First query ties with all multiples of 100 at distance 0; deterministic tie-break keeps
+    // lowest IDs (0, 100, 200, ...).
+    for (int64_t i = 0; i < topk; ++i) {
+        REQUIRE(mt_ids[i] == i * 100);
+    }
+}
+
+TEST_CASE("HGraph parallel groundtruth excludes NaN candidates and empty NaN rows safely",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 16500;
+    const float nan_val = std::numeric_limits<float>::quiet_NaN();
+
+    // Build a finite index and supply an exact base file containing leading-block NaNs at 4096
+    // and 8192 plus an exact match at 4097 right after the leading NaN.
+    auto vectors = make_uniform_vectors(static_cast<uint64_t>(count), dim, 707);
+    for (int64_t d = 0; d < dim; ++d) {
+        vectors[static_cast<uint64_t>(4097 * dim + d)] = 10.0F;
+    }
+    const std::string cfg =
+        R"("max_degree":16,"ef_construction":64,"base_quantization_type":"fp32",)"
+        R"("build_thread_count":4)";
+    auto index = make_param_index(dim, cfg);
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, count, dim, ids);
+    REQUIRE(index->Build(base).has_value());
+
+    auto exact_base = vectors;
+    exact_base[static_cast<uint64_t>(4096 * dim)] = nan_val;
+    exact_base[static_cast<uint64_t>(8192 * dim)] = nan_val;
+    TempFile base_file("parallel_nan_base");
+    write_base_file(base_file.Path(), exact_base, count, dim);
+
+    // Query 0 matches row 4097 (distance 0) right after the leading NaN at block start 4096.
+    // Query 1 contains NaN so every candidate distance is NaN and its groundtruth row is empty.
+    std::vector<float> queries = {
+        10.0F, 10.0F, 10.0F, 10.0F,
+        nan_val, 0.0F, 0.0F, 0.0F,
+    };
+    auto query_ds = vsag::Dataset::Make()
+                        ->NumElements(2)
+                        ->Dim(dim)
+                        ->Float32Vectors(queries.data())
+                        ->Owner(false);
+
+    TempFile gt_file("parallel_nan_gt");
+    vsag::SearchRequest req;
+    req.query_ = query_ds;
+    req.mode_ = vsag::SearchMode::KNN_SEARCH;
+    req.topk_ = 1;
+    req.params_str_ = fmt::format(
+        R"({{"hgraph":{{"ef_search":64}},"analyze":{{)"
+        R"("base_path":"{}","save_groundtruth_path":"{}"}}}})",
+        base_file.Path(),
+        gt_file.Path());
+
+    const auto analysis = index->AnalyzeIndexBySearch(req);
+    const auto stats = nlohmann::json::parse(analysis);
+    REQUIRE(stats["recall_query"].is_number());
+    const float query_recall = stats["recall_query"].get<float>();
+    REQUIRE(std::isfinite(query_recall));
+
+    auto loaded = vsag::LoadGroundTruth(gt_file.Path());
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded.value()->GetNumElements() == 2);
+    REQUIRE(loaded.value()->GetDim() == 1);
+    const auto* gt_ids = loaded.value()->GetIds();
+    const auto* gt_dists = loaded.value()->GetDistances();
+    REQUIRE(gt_ids[0] == 4097);
+    REQUIRE(gt_dists[0] == Catch::Approx(0.0F).margin(1e-6F));
+    REQUIRE(gt_ids[1] == -1);
+
+    // An index whose base vectors are all NaN produces empty base groundtruth rows;
+    // GetNeighborRecall() must skip those rows rather than dividing 0/0 into NaN.
+    constexpr int64_t nan_count = 32;
+    std::vector<float> all_nan(static_cast<uint64_t>(nan_count * dim), nan_val);
+    std::vector<int64_t> nan_ids;
+    auto nan_ds = make_dataset(all_nan, nan_count, dim, nan_ids);
+    auto nan_index = make_param_index(dim, cfg);
+    if (nan_index->Build(nan_ds).has_value()) {
+        const auto nan_stats = nlohmann::json::parse(nan_index->GetStats());
+        const float nan_recall = nan_stats["proximity_recall_neighbor"].get<float>();
+        REQUIRE(std::isfinite(nan_recall));
+        REQUIRE(nan_recall == Catch::Approx(0.0F).margin(1e-6F));
+    }
+}
