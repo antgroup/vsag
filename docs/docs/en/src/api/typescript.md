@@ -78,7 +78,7 @@ node examples/typescript/103_index_hgraph.js
 
 ## Minimal working example
 
-The following self-contained program mirrors [`examples/typescript/103_index_hgraph.ts`](https://github.com/antgroup/vsag/blob/main/examples/typescript/103_index_hgraph.ts): it builds an `hgraph` index over 1,000 dense `float32` vectors, runs `knnSearch` and `calcDistancesById`, saves a snapshot to disk, and reloads it into a fresh `Index` instance.
+The following self-contained program extends [`examples/typescript/103_index_hgraph.ts`](https://github.com/antgroup/vsag/blob/main/examples/typescript/103_index_hgraph.ts) (which runs `build`, `knnSearch`, `save`, `load`, and `getNumElements`) by also enabling `setLoggerInfo` and computing candidate distances with `calcDistancesById`:
 
 ```typescript
 import { Index, SearchResult, setLoggerInfo } from "vsag";

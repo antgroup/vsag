@@ -78,7 +78,7 @@ node examples/typescript/103_index_hgraph.js
 
 ## 最小可运行示例
 
-下面是一份与 [`examples/typescript/103_index_hgraph.ts`](https://github.com/antgroup/vsag/blob/main/examples/typescript/103_index_hgraph.ts) 对齐的完整独立程序：对 1,000 条稠密 `float32` 向量构建 `hgraph` 索引，执行 `knnSearch` 与 `calcDistancesById`，将索引落盘保存，并重新加载到新的 `Index` 实例中。
+下面的完整独立程序在 [`examples/typescript/103_index_hgraph.ts`](https://github.com/antgroup/vsag/blob/main/examples/typescript/103_index_hgraph.ts)（包含 `build`、`knnSearch`、`save`、`load` 与 `getNumElements`）的基础上扩展，额外演示了 `setLoggerInfo` 日志控制与 `calcDistancesById` 按 ID 计算距离：
 
 ```typescript
 import { Index, SearchResult, setLoggerInfo } from "vsag";
