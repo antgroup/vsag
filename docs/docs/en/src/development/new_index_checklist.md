@@ -117,7 +117,7 @@ matching `IndexFeature` values in `InitFeatures()` and add focused tests.
   - Implement the other `RangeSearch()` overloads only when the algorithm can honor radius
     semantics and `limited_size`.
   - Test no-limit, limited, filtered, and empty-result cases.
-  - See `docs/docs/en/src/advanced/range_search.md`.
+  - See `docs/docs/en/src/scenarios/query_modes.md`.
 
 - [ ] Filters and attributes.
   - Support `BitsetPtr`, `std::function<bool(int64_t)>`, or `FilterPtr` only when each path is

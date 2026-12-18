@@ -9,11 +9,13 @@
 
 # 场景实战指南
 
+- [稠密向量检索](scenarios/dense_search.md)
+- [稀疏向量检索](scenarios/sparse_search.md)
+- [多向量检索（ColBERT / MaxSim）](scenarios/multi_vector_search.md)
 - [过滤与混合搜索](advanced/filtered_search.md)
 - [Extra Info（附加信息）](advanced/extra_info.md)
-- [范围搜索](advanced/range_search.md)
-- [迭代式搜索](advanced/iterator_search.md)
-- [按 ID 计算距离](advanced/calc_distance_by_id.md)
+- [查询模式：范围、迭代与按 ID 算距离](scenarios/query_modes.md)
+- [多租户与分区检索](scenarios/multi_tenant_search.md)
 - [磁盘索引最佳实践](resources/disk_index.md)
 - [序列化格式](advanced/serialization.md)
 - [新序列化格式](advanced/new_serialization.md)

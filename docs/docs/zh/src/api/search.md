@@ -155,7 +155,7 @@ multi_in(category, ['electronics', 'clothing']) AND multi_notin(color, ['red', '
 | `expected_labels_` | `std::vector<int64_t>` | `{}` | 期望出现在结果中的 id；启用对漏召回的推理分析。 |
 
 见 [搜索路径 Allocator](../advanced/search_allocator.md) 与
-[迭代式搜索](../advanced/iterator_search.md)，allocator 示例见 `examples/cpp/313`/`314`。
+[迭代式搜索](../scenarios/query_modes.md#迭代式搜索)，allocator 示例见 `examples/cpp/313`/`314`。
 
 ## `Filter`
 
@@ -222,7 +222,7 @@ public:
 
 你无需直接构造或检查它。VSAG 在首次迭代式搜索时分配它；在之后每次调用中把同一个句柄传回
 （通过 `SearchRequest::p_iter_ctx_`，或 `KnnSearch` 的迭代重载），并在最后一次调用时设置
-last-search 标志，以便引擎释放它。见 [迭代式搜索](../advanced/iterator_search.md)。
+last-search 标志，以便引擎释放它。见 [迭代式搜索](../scenarios/query_modes.md#迭代式搜索)。
 
 ## `SearchParam`（已废弃）
 

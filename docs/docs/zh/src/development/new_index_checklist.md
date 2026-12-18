@@ -107,7 +107,7 @@ feature flag。
     `UNSUPPORTED_INDEX_OPERATION`，且不要开启对应的 feature flag。
   - 只有当算法能遵守 radius 语义和 `limited_size` 时，才实现其他 `RangeSearch()` 重载。
   - 测试不限量、限量、带过滤和空结果场景。
-  - 参考 `docs/docs/zh/src/advanced/range_search.md`。
+  - 参考 `docs/docs/zh/src/scenarios/query_modes.md`。
 
 - [ ] 过滤器与属性。
   - 只有当各路径已接入搜索时，才支持 `BitsetPtr`、`std::function<bool(int64_t)>` 或

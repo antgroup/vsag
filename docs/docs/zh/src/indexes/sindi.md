@@ -137,7 +137,7 @@ FP16。由于 term ID 仍为 32-bit，在不计记录与块开销时，每个正
 
 不可变运行态支持 KNN、范围搜索以及旧版 `Serialize`/`Deserialize`。它不支持增量
 `Add` 与 `GetSparseVectorByInnerId`。支持单 ID `CalcDistanceById` 和批量
-`CalcDistancesById`（包括旧名 `CalDistanceById`），详见[按 ID 计算距离](../advanced/calc_distance_by_id.md)。
+`CalcDistancesById`（包括旧名 `CalDistanceById`），详见[按 ID 计算距离](../scenarios/query_modes.md#按-id-计算距离)。
 mutable 和 immutable 运行态均支持 `SerializeStreaming`、`DeserializeStreaming` 与
 `Index::Load`。
 反序列化时，新建 SINDI 的 `immutable` 设置必须与存储格式一致。

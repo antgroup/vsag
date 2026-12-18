@@ -9,11 +9,13 @@
 
 # Scenario Guides
 
+- [Dense Vector Search](scenarios/dense_search.md)
+- [Sparse Vector Search](scenarios/sparse_search.md)
+- [Multi-Vector Search](scenarios/multi_vector_search.md)
 - [Filtering and Hybrid Search](advanced/filtered_search.md)
 - [Extra Info](advanced/extra_info.md)
-- [Range Search](advanced/range_search.md)
-- [Iterator Search](advanced/iterator_search.md)
-- [Calculate Distance by ID](advanced/calc_distance_by_id.md)
+- [Query Modes: Range, Iterator, and ID Distance](scenarios/query_modes.md)
+- [Multi-Tenant and Partitioned Search](scenarios/multi_tenant_search.md)
 - [Disk-Based Index Best Practices](resources/disk_index.md)
 - [Serialization](advanced/serialization.md)
 - [New Serialization](advanced/new_serialization.md)

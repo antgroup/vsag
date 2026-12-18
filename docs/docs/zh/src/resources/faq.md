@@ -193,7 +193,7 @@ radius = 1 - 0.8 = 0.2
 - 和其他库或 ground truth 对比时，要先确认距离语义是否一致。
 - 索引创建后，`metric_type` 不能在搜索时切换。
 
-相关页面：[度量语义](../guide/core_concepts.md#度量语义)、[范围搜索](../advanced/range_search.md)。
+相关页面：[度量语义](../guide/core_concepts.md#度量语义)、[范围搜索](../scenarios/query_modes.md#范围搜索)。
 
 ## `base_quantization_type` 和 `precise_quantization_type` 有什么区别？应该怎么设置？
 

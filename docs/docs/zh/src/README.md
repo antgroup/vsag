@@ -23,16 +23,16 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
 
 | 场景与能力域 | 推荐默认方案（Tier 1） | 参考入口 |
 | --- | --- | --- |
-| 稠密向量检索 | [HGraph](indexes/hgraph.md)（`"hgraph"`）适用于低延迟图检索与增量更新；[IVF](indexes/ivf.md)（`"ivf"`）适用于分桶批量查询或 SSD 驻留扫描。 | [索引总览](indexes/) |
-| 稀疏向量检索 | [SINDI_V2](indexes/sindi_v2.md)（`"sindi_v2"`）面向 BM25 与学习型稀疏向量的内积（`ip`）检索，支持内存与磁盘倒排链。 | [SINDI_V2](indexes/sindi_v2.md) |
-| 多向量（MaxSim）检索 | [SIMQ](indexes/simq.md)（`"simq"`）面向 ColBERT 风格的多 token 向量集合，结合量化剪枝执行 MaxSim 聚合打分。 | [SIMQ](indexes/simq.md) |
+| 稠密向量检索 | [HGraph](indexes/hgraph.md)（`"hgraph"`）适用于低延迟图检索与增量更新；[IVF](indexes/ivf.md)（`"ivf"`）适用于分桶批量查询或 SSD 驻留扫描。 | [稠密向量检索](scenarios/dense_search.md)、[索引总览](indexes/) |
+| 稀疏向量检索 | [SINDI_V2](indexes/sindi_v2.md)（`"sindi_v2"`）面向 BM25 与学习型稀疏向量的内积（`ip`）检索，支持内存与磁盘倒排链。 | [稀疏向量检索](scenarios/sparse_search.md)、[SINDI_V2](indexes/sindi_v2.md) |
+| 多向量（MaxSim）检索 | [SIMQ](indexes/simq.md)（`"simq"`）面向 ColBERT 风格的多 token 向量集合，结合量化剪枝执行 MaxSim 聚合打分。 | [多向量检索](scenarios/multi_vector_search.md)、[SIMQ](indexes/simq.md) |
 | 量化与高精度重排 | `fp32` 与 `fp16` 免训练直接使用；`sq8` / `sq8_uniform` 与 `rabitq`（[`x+y` 拆分](quantization/rabitq_split.md)）可配合 `use_reorder: true` 高精度重排。 | [量化总览](quantization/) |
 | 过滤与持久化 | 遍历期间执行 ID 与属性过滤（`Bitset`、回调、`Filter`、`AttributeSet`）；通过 `SerializeStreaming` / `Index::Load` 或 `BinarySet` / `ReaderSet` 持久化。 | [过滤与混合搜索](advanced/filtered_search.md)、[序列化格式](advanced/serialization.md) |
 | 多语言绑定 | C++17+ 公开头文件（`include/vsag/vsag.h`）、Python 3.10+（[`pyvsag`](guide/pyvsag.md)）、版本化 [C API](guide/c_api.md)（`include/vsag/vsag_c_api.h`）以及 Node.js `vsag` 包。 | [C++ API](api/)、[pyvsag](guide/pyvsag.md)、[C API](guide/c_api.md) |
 
 当默认配置不满足特定数据分布或部署限制时，可按需选用以下专用能力：
 
-- **专用索引**：[LazyHGraph](indexes/lazy_hgraph.md) 在小规模 `float32` 数据集上先走精确扫描、达阈值后再转为图索引；[Pyramid](indexes/pyramid.md) 按 `/` 层级路径前缀隔离检索；[BruteForce](indexes/brute_force.md) 与 [WARP](indexes/warp.md) 分别提供单向量与多向量的精确检索基线。
+- **专用索引**：[LazyHGraph](indexes/lazy_hgraph.md) 在小规模 `float32` 数据集上先走精确扫描、达阈值后再转为图索引；[Pyramid](indexes/pyramid.md) 按 `/` 层级路径前缀隔离检索（详见[多租户与分区检索](scenarios/multi_tenant_search.md)）；[BruteForce](indexes/brute_force.md) 与 [WARP](indexes/warp.md) 分别提供单向量与多向量的精确检索基线。
 - **高压缩比与变换量化**：[乘积量化（`pq`）](quantization/pq.md)、[PQ FastScan（`pqfs`）](quantization/pqfs.md)、[SAQ](quantization/saq.md) 与[量化变换（`tq`）](advanced/quantization_transform.md) 面向更严苛的内存预算或非均匀向量分布。
 - **评估与自动调参**：[AutoTune 工具](resources/autotune.md) 与[性能评估工具](resources/eval.md) 支持在目标召回率约束下搜索构建与查询参数组合。
 - **轻量运行时**：[VSAG Lite](development/lite_first.md)（`[Experimental]`）提供精简第三方依赖的独立 C++17 子集，适合资源受限环境集成。
@@ -46,7 +46,8 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
   - [5 分钟快速上手](guide/quickstart.md)：使用 Python 与 C++ 完成 `hgraph` 索引的构建、KNN 查询、落盘与重新加载。
   - [核心概念](guide/core_concepts.md)：理解 `Dataset` 内存所有权、距离度量公式、基础量化加高精度重排流水线以及构建/查询 JSON 参数约定。
 - **场景实战指南** — 按具体业务任务查阅接入方案：
-  - 搜索与过滤模式：[过滤与混合搜索](advanced/filtered_search.md)、[范围搜索](advanced/range_search.md)、[迭代式搜索](advanced/iterator_search.md)与 [Extra Info（附加信息）](advanced/extra_info.md)。
+  - 向量模态与多租户隔离：[稠密向量检索](scenarios/dense_search.md)、[稀疏向量检索](scenarios/sparse_search.md)、[多向量检索（ColBERT / MaxSim）](scenarios/multi_vector_search.md)与[多租户与分区检索](scenarios/multi_tenant_search.md)。
+  - 搜索与过滤模式：[过滤与混合搜索](advanced/filtered_search.md)、[Extra Info（附加信息）](advanced/extra_info.md)与[查询模式：范围、迭代与按 ID 算距离](scenarios/query_modes.md)。
   - 持久化与磁盘存储：[序列化格式](advanced/serialization.md)、[分块序列化格式](advanced/chunked_serialization.md)与[磁盘索引最佳实践](resources/disk_index.md)。
   - 构建、训练与增量生命周期：[索引构建与训练](advanced/build_and_train.md)与[索引生命周期管理](advanced/index_lifecycle.md)。
 - **选型、调优与生产集成** — 完成索引选型、召回率与吞吐压测以及宿主系统资源对接：

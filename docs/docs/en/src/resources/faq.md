@@ -199,7 +199,7 @@ Notes:
 - After an index is created, `metric_type` cannot be changed at search time.
 
 Related pages: [Metric Semantics](../guide/core_concepts.md#metric-semantics),
-[Range Search](../advanced/range_search.md).
+[Range Search](../scenarios/query_modes.md#range-search).
 
 ## What is the difference between `base_quantization_type` and `precise_quantization_type`?
 

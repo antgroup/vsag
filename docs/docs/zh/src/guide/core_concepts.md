@@ -90,7 +90,7 @@ sparse_index.build(index_pointers=indptr_u32, indices=term_ids_u32, values=weigh
 
 ## 度量语义
 
-VSAG 在 `KnnSearch`、[范围搜索](../advanced/range_search.md)的 `radius` 阈值、JSON 顶层 `"threshold"` 截断以及[按 ID 计算距离](../advanced/calc_distance_by_id.md)（`CalcDistanceById` / `CalcDistancesById`）中统一遵循 **“距离越小表示越相近”** 的约定，返回结果始终按距离升序排列。
+VSAG 在 `KnnSearch`、[范围搜索](../scenarios/query_modes.md#范围搜索)的 `radius` 阈值、JSON 顶层 `"threshold"` 截断以及[按 ID 计算距离](../scenarios/query_modes.md#按-id-计算距离)（`CalcDistanceById` / `CalcDistancesById`）中统一遵循 **“距离越小表示越相近”** 的约定，返回结果始终按距离升序排列。
 
 | `metric_type` | 返回距离公式 | 取值范围 | 工程注意事项 |
 | --- | --- | --- | --- |

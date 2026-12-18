@@ -168,7 +168,7 @@ See [Filtering and Hybrid Search](../advanced/filtered_search.md).
 | `expected_labels_` | `std::vector<int64_t>` | `{}` | Ids expected in the result; enables reasoning analysis of missed recalls. |
 
 See [Per-Search Allocator](../advanced/search_allocator.md) and
-[Iterator Search](../advanced/iterator_search.md), plus `examples/cpp/313`/`314` for the allocator.
+[Iterator Search](../scenarios/query_modes.md#iterator-search), plus `examples/cpp/313`/`314` for the allocator.
 
 ## `Filter`
 
@@ -238,7 +238,7 @@ public:
 You do not construct or inspect it directly. VSAG allocates it on the first iterator search; pass the
 same handle back (via `SearchRequest::p_iter_ctx_`, or the `KnnSearch` iterator overload) on each
 subsequent call, and set the last-search flag on the final call so the engine can release it. See
-[Iterator Search](../advanced/iterator_search.md).
+[Iterator Search](../scenarios/query_modes.md#iterator-search).
 
 ## `SearchParam` (deprecated)
 

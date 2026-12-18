@@ -14,7 +14,7 @@ Filtered search restricts `KnnSearch` and `RangeSearch` results to vectors that 
 | Approaches | ID filters (`Bitset`, callback, `vsag::Filter`) and structured `Attribute Filter` (`use_attribute_filter`) |
 | Languages | C++ (ID and attribute filters); C API (ID filters); Python `pyvsag` (`supports()` checks only) |
 | Public headers | `include/vsag/bitset.h`, `include/vsag/filter.h`, `include/vsag/attribute.h`, `include/vsag/search_request.h` |
-| Related | [Extra Info](extra_info.md), [HGraph MCI Companion](hgraph_mci_companion.md), [Iterator Search](iterator_search.md), [C API](../guide/c_api.md) |
+| Related | [Extra Info](extra_info.md), [HGraph MCI Companion](hgraph_mci_companion.md), [Iterator Search](../scenarios/query_modes.md#iterator-search), [C API](../guide/c_api.md) |
 
 ## When to use which filter
 
@@ -139,7 +139,7 @@ Key `vsag::Filter` hooks (`include/vsag/filter.h`):
 - `CheckValid(const char* data)` (default `true`): evaluates per-vector extra-info bytes when `"use_extra_info_filter": true` is set; see [Extra Info](extra_info.md) and `examples/cpp/320_feature_extra_info.cpp`.
 - `GetValidIds(...)` / `GetValidBitmap(...)`: optional dense allowlist or byte-per-ID bitmap hooks that let supported searchers avoid per-candidate virtual calls.
 
-For incremental paging over filtered results on HGraph, pass an `IteratorContext*` or use `SearchSession`; see [Iterator Search](iterator_search.md).
+For incremental paging over filtered results on HGraph, pass an `IteratorContext*` or use `SearchSession`; see [Iterator Search](../scenarios/query_modes.md#iterator-search).
 
 ### Python (`pyvsag`) status and C API filters
 

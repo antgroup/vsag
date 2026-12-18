@@ -186,7 +186,7 @@ Notes on the filter argument:
 - Overload (3)/(4) take a [`Filter`](search.md#filter) object, whose `CheckValid(id)` uses the
   opposite convention (`true` means *keep*). See [Filtered Search](../advanced/filtered_search.md)
   for the full semantics, and `examples/cpp/301_feature_filter.cpp`.
-- Overload (4) powers [Iterator Search](../advanced/iterator_search.md); pass the same `iter_ctx`
+- Overload (4) powers [Iterator Search](../scenarios/query_modes.md#iterator-search); pass the same `iter_ctx`
   across calls and set `is_last_search` on the final call.
 
 ### `RangeSearch` overloads
@@ -214,7 +214,7 @@ RangeSearch(const DatasetPtr& query, float radius, const std::string& parameters
 ```
 
 `radius` bounds the distance; `limited_size` caps the result count (`< 0` means no limit, `0` is an
-error). See [Range Search](../advanced/range_search.md) and `examples/cpp/302_feature_range_search.cpp`.
+error). See [Range Search](../scenarios/query_modes.md#range-search) and `examples/cpp/302_feature_range_search.cpp`.
 
 ## Distance by id
 
@@ -224,10 +224,10 @@ error). See [Range Search](../advanced/range_search.md) and `examples/cpp/302_fe
 | `CalcDistanceById` | `tl::expected<float, Error> CalcDistanceById(const DatasetPtr& vector, int64_t id, bool calculate_precise_distance = true) const` | Same, accepting one native query: dense Float32Vectors, sparse SparseVectors, or WARP/SIMQ MultiVectors with MultiVectorDim. Missing/removed `id` also yields `INVALID_ARGUMENT`. |
 | `CalcDistancesById` | `tl::expected<DatasetPtr, Error> CalcDistancesById(const float* query, const int64_t* ids, int64_t count, bool calculate_precise_distance = true, int64_t topk = -1) const` | Canonical batch variant; `topk > 0` returns sorted smallest distances with IDs, and missing IDs are ordered last. Missing IDs hold a `NaN` distance with `GetValids()[i] == false`. |
 | `CalcDistancesById` | `tl::expected<DatasetPtr, Error> CalcDistancesById(const DatasetPtr& query, const int64_t* ids, int64_t count, bool calculate_precise_distance = true, int64_t topk = -1) const` | Canonical DatasetPtr batch variant. For `query->GetNumElements() > 1`, indexes must advertise `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`; `ids` contains `NumElements * count` row-major entries. With `topk > 0`, each query returns `min(topk, count)` sorted distances with matching IDs. Missing IDs hold a `NaN` distance with `GetValids()[i] == false`. |
-| `CalDistanceById` | Same signatures as `CalcDistancesById` | Deprecated public forwarding alias to the canonical virtual `CalcDistancesById`; new implementations override the canonical name. See [C++ implementation migration](../advanced/calc_distance_by_id.md#c-implementation-migration). |
+| `CalDistanceById` | Same signatures as `CalcDistancesById` | Deprecated public forwarding alias to the canonical virtual `CalcDistancesById`; new implementations override the canonical name. See [C++ implementation migration](../scenarios/query_modes.md#c-implementation-migration). |
 
 `calculate_precise_distance = true` may load full-precision vectors (possibly from disk) instead of
-quantized codes. See [Calculate Distance by ID](../advanced/calc_distance_by_id.md) and
+quantized codes. See [Calculate Distance by ID](../scenarios/query_modes.md#calculate-distance-by-id) and
 `examples/cpp/306_feature_calculate_distance_by_id.cpp`.
 
 Batch results carry a per-entry validity mask on the returned `Dataset`, written through
