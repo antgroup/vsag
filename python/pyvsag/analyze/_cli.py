@@ -1129,6 +1129,10 @@ def _hdf5_matching_datasets(file, name):
     return found
 
 
+# Recorded in the traversal state when a virtual source uses a "%b" block pattern.
+_HDF5_PATTERNED = "patterned virtual source"
+
+
 def _hdf5_storage_files(dataset, _seen=None):
     """Return the paths of every file that stores the data of HDF5 ``dataset``.
 
@@ -1152,6 +1156,8 @@ def _hdf5_storage_files(dataset, _seen=None):
     if not dataset.is_virtual:
         return paths
     for source in dataset.virtual_sources():
+        if "%b" in os.fsdecode(source.file_name) or "%b" in source.dset_name:
+            seen.add(_HDF5_PATTERNED)
         if os.fsdecode(source.file_name) == ".":
             names = [None]
         else:
@@ -1248,7 +1254,11 @@ def _protect_hdf5_backing_file(args, file, name):
             "cannot open HDF5 dataset '%s' in %s: %s" % (name, file.filename, error)
         ) from None
     protected = getattr(args, "protected_inputs", None)
-    for path in _hdf5_link_files(file, name) + _hdf5_storage_files(dataset):
+    seen = set()
+    paths = _hdf5_link_files(file, name) + _hdf5_storage_files(dataset, seen)
+    if _HDF5_PATTERNED in seen:
+        args.hdf5_patterned_source = name
+    for path in paths:
         option = "--dataset (%s in %s)" % (name, path)
         try:
             info = os.stat(path)
@@ -1276,13 +1286,16 @@ def _is_hdf5_file(path):
 
 
 def _reject_hdf5_destinations(args):
-    """Refuse ``--output`` and ``--save-gt`` destinations that are existing HDF5 files.
+    """Refuse ``--output`` and ``--save-gt`` destinations that may store the dataset.
 
     The backing files of a ``--dataset`` input are protected by name, but HDF5 can
     reach further HDF5 files in ways that cannot all be enumerated (links nested in
-    virtual sources, printf-style source file patterns, ...). Neither destination is
-    ever meant to be an HDF5 file, so overwriting one is refused outright.
+    virtual sources, ...). Neither destination is ever meant to be an HDF5 file, so
+    overwriting one is refused outright. When a dataset uses a ``%b`` patterned
+    virtual source, even its non-HDF5 storage cannot be identified reliably, so any
+    existing destination is refused.
     """
+    patterned = getattr(args, "hdf5_patterned_source", None)
     destinations = []
     if args.output is not None:
         destinations.append(("--output", args.output))
@@ -1301,6 +1314,12 @@ def _reject_hdf5_destinations(args):
         if (info.st_dev, info.st_ino) in protected:
             # A named input; the publication check reports it with a precise message.
             continue
+        if patterned is not None:
+            raise ValueError(
+                "%s names an existing file (%s); HDF5 dataset '%s' of --dataset uses a "
+                "patterned (%%b) virtual source whose storage files cannot all be "
+                "identified, so existing files are never overwritten" % (option, path, patterned)
+            )
         if _is_hdf5_file(path):
             raise ValueError(
                 "%s names an existing HDF5 file (%s); with --dataset, HDF5 files are never "

@@ -2778,8 +2778,11 @@ def test_dataset_dangling_external_link_is_reported(workdir, tmp_path):
     assert "Traceback" not in result.stderr
 
 
-@pytest.mark.parametrize("source_name", ["x", "x[%b]"])
+@pytest.mark.parametrize("source_name", ["x", "x[%b]", "soft-link"])
 def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path, source_name):
+    linked = source_name == "soft-link"
+    if linked:
+        source_name = "x[%b]"
     h5py = pytest.importorskip("h5py")
     base, _, queries = _dataset()
     base = np.ascontiguousarray(base, dtype=np.float32)
@@ -2790,12 +2793,13 @@ def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path, so
         raw = tmp_path / ("raw%d.bin" % block)
         base[block * rows : (block + 1) * rows].tofile(str(raw))
         with h5py.File(str(tmp_path / ("shard-%d.h5" % block)), "w") as file:
+            stored = "y" if linked else source_name.replace("%b", str(block))
             file.create_dataset(
-                source_name.replace("%b", str(block)),
-                shape=(rows, dim),
-                dtype="f4",
-                external=[(str(raw), 0, rows * dim * 4)],
+                stored, shape=(rows, dim), dtype="f4", external=[(str(raw), 0, rows * dim * 4)]
             )
+            if linked:
+                # The traversal cannot see the storage behind the linked source name.
+                file[source_name.replace("%b", str(block))] = h5py.SoftLink("/y")
     wrapper = tmp_path / "wrapper.hdf5"
     unlimited = h5py.h5s.UNLIMITED
     with h5py.File(str(wrapper), "w") as file:
@@ -2810,9 +2814,15 @@ def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path, so
         file.create_dataset("test", data=queries)
     target = tmp_path / "raw1.bin"
     before = target.read_bytes()
-    result = _pyvsag(
-        "analyze", str(workdir / "index.bin"), "-d", str(wrapper), "-o", str(target), "-f", "json"
-    )
+    index = str(workdir / "index.bin")
+    result = _pyvsag("analyze", index, "-d", str(wrapper), "-o", str(target), "-f", "json")
     assert result.returncode == 1, result.stderr
-    assert "names the same file as --dataset (train in" in result.stderr
+    if linked:
+        assert "uses a patterned (%b) virtual source" in result.stderr
+    else:
+        assert "names the same file as --dataset (train in" in result.stderr
     assert target.read_bytes() == before
+    fresh = tmp_path / "report.json"
+    result = _pyvsag("analyze", index, "-d", str(wrapper), "-o", str(fresh), "--no-missed")
+    assert result.returncode == 0, result.stderr
+    _recall(json.loads(fresh.read_text(encoding="utf-8")))
