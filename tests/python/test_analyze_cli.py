@@ -2749,7 +2749,8 @@ def test_dataset_refuses_hdf5_destinations(workdir, tmp_path):
         file.create_virtual_dataset("train", virtual)
         file.create_dataset("test", data=queries)
     unrelated = tmp_path / "unrelated.hdf5"
-    with h5py.File(str(unrelated), "w") as file:
+    # A user block larger than any fixed signature scan window.
+    with h5py.File(str(unrelated), "w", userblock_size=4 << 20) as file:
         file.create_dataset("y", data=queries)
     index = str(workdir / "index.bin")
     for option, target in (("-o", tmp_path / "c.hdf5"), ("--save-gt", unrelated)):

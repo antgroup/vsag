@@ -1226,20 +1226,19 @@ def _protect_hdf5_backing_file(args, file, name):
             args.save_groundtruth_path.protect(option, path)
 
 
-_HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
-
-
 def _is_hdf5_file(path):
-    """Return whether ``path`` is an existing HDF5 file (superblock at 0 or a 2^n offset)."""
-    try:
-        with open(path, "rb") as file:
-            for offset in [0] + [512 << shift for shift in range(12)]:
-                file.seek(offset)
-                if file.read(len(_HDF5_SIGNATURE)) == _HDF5_SIGNATURE:
-                    return True
-    except OSError:
+    """Return whether ``path`` is an existing HDF5 file, as HDF5's own detection reports.
+
+    HDF5 locates the superblock itself, so a user block of any valid size is handled.
+    """
+    import h5py
+
+    if not os.path.isfile(path):
         return False
-    return False
+    try:
+        return bool(h5py.is_hdf5(path))
+    except (OSError, ValueError):
+        return False
 
 
 def _reject_hdf5_destinations(args):
