@@ -1898,6 +1898,34 @@ def test_pyvsag_analyze_groundtruth_cache_keys_on_query_layout(workdir, tmp_path
     assert len(list(cache_dir.glob("*.gt"))) == 2
 
 
+def test_pyvsag_analyze_groundtruth_cache_keys_on_base_layout(workdir, tmp_path):
+    values = np.random.default_rng(4).integers(0, 16, size=(COUNT, DIM), dtype=np.int32)
+    ivecs = tmp_path / "base.ivecs"
+    np.hstack([np.full((COUNT, 1), DIM, dtype=np.int32), values]).tofile(str(ivecs))
+    fvecs_link = tmp_path / "base.fvecs"
+    os.symlink(str(ivecs), str(fvecs_link))
+    cache_dir = tmp_path / "cache"
+
+    def run(base_path):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-q",
+            str(workdir / "queries.bin"),
+            "-b",
+            str(base_path),
+            "--no-missed",
+            env={"PYVSAG_CACHE_DIR": str(cache_dir)},
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["analysis_meta"]["groundtruth_cache"]
+
+    assert run(ivecs) == "miss"
+    # Same bytes and fingerprint, but decoded as fvecs: another ground truth.
+    assert run(fvecs_link) == "miss"
+    assert run(ivecs) == "hit"
+
+
 def test_pyvsag_analyze_groundtruth_cache_misses_for_another_index(workdir, tmp_path):
     shutil.copy(workdir / "base.bin", tmp_path / "base.bin")
     shutil.copy(workdir / "queries.bin", tmp_path / "queries.bin")

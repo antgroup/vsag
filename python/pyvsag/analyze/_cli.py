@@ -45,6 +45,7 @@ from .._index import _matching_identity, _parse_name, _SaveDestination
 from . import _gt_cache
 from ._inspect import inspect_file
 from .i18n import LANGS, normalize_lang
+from .readers import _normalize_kind as _canonical_kind
 from .readers import (
     detect_format,
     read_groundtruth,
@@ -992,7 +993,8 @@ def _query_layout(args):
     """Return the layout the query file is decoded with (``--query_data_type`` or detected)."""
     if args.query_data_type == "auto":
         return detect_format(args.query_path)
-    return "vsag_dense" if args.query_data_type == "dense" else args.query_data_type
+    # The same canonicalization read_vectors applies, so aliases hash as the decoded layout.
+    return _canonical_kind(args.query_path, args.query_data_type)
 
 
 def _publish_cached_groundtruth(destination, ids, distances, rows, analysis):

@@ -39,7 +39,7 @@ from .readers import read_groundtruth
 _HASH_BLOCK = 1024 * 1024
 
 #: Version of the cache key payload; bumping it invalidates every entry.
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 
 
 def fingerprint(path):
