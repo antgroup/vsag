@@ -2236,3 +2236,54 @@ def test_sampled_queries_keep_the_seeded_random_order(tmp_path):
     assert sample == {"count": rows, "seed": 11, "base_rows": rows}
     np.testing.assert_array_equal(queries[:, 0].astype(np.int64), expected)
     assert queries[:, 0].max() >= rows // 2
+
+
+def test_analyze_cli_subprocess_shutdown_stability(workdir):
+    """Regression test for #3766: repeated static and query CLI exits must not SIGSEGV."""
+    index_path = str(workdir / "index.bin")
+    base_path = str(workdir / "base.bin")
+    query_path = str(workdir / "queries.bin")
+    search_param = json.dumps({"hgraph": {"ef_search": 64}})
+
+    for _ in range(8):
+        query_run = _cli(
+            "--index_path",
+            index_path,
+            "--query_path",
+            query_path,
+            "--search_parameter",
+            search_param,
+            "--topk",
+            str(TOPK),
+        )
+        assert query_run.returncode == 0, query_run.stderr
+        assert json.loads(query_run.stdout)["analysis_meta"]["analysis_type"] == "search"
+
+        static_run = _cli("--index_path", index_path, "--base_path", base_path)
+        assert static_run.returncode == 0, static_run.stderr
+        assert json.loads(static_run.stdout)["analysis_meta"]["analysis_type"] == "stats"
+
+
+def test_cyclic_index_interpreter_shutdown():
+    """An Index left in a reference cycle at interpreter shutdown must finalize cleanly."""
+    script = (
+        "import pyvsag\n"
+        "class _Holder:\n"
+        "    def __init__(self):\n"
+        "        self.cycle = self\n"
+        "        self.index = pyvsag.Index('hgraph', {\n"
+        "            'dtype': 'float32',\n"
+        "            'metric_type': 'l2',\n"
+        "            'dim': 16,\n"
+        "            'index_param': {'base_quantization_type': 'fp32'},\n"
+        "        })\n"
+        "holder = _Holder()\n"
+    )
+    for _ in range(4):
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr

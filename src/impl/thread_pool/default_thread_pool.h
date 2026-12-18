@@ -15,10 +15,15 @@
 
 #pragma once
 
-#include <ThreadPool.h>
-
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <future>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <vector>
 
 #include "vsag/thread_pool.h"
 
@@ -28,10 +33,19 @@ class DefaultThreadPool : public ThreadPool {
 public:
     explicit DefaultThreadPool(std::uint64_t threads);
 
+    ~DefaultThreadPool() override;
+
+    DefaultThreadPool(const DefaultThreadPool&) = delete;
+    DefaultThreadPool&
+    operator=(const DefaultThreadPool&) = delete;
+    DefaultThreadPool(DefaultThreadPool&&) = delete;
+    DefaultThreadPool&
+    operator=(DefaultThreadPool&&) = delete;
+
     std::future<void>
     Enqueue(std::function<void(void)> task) override;
 
-    bool
+    [[nodiscard]] bool
     IsCurrentThread() const;
 
     void
@@ -44,7 +58,32 @@ public:
     SetPoolSize(std::uint64_t limit) override;
 
 private:
-    std::unique_ptr<progschj::ThreadPool> pool_;
+    struct WorkerHandle {
+        std::thread thread;
+        bool retired{false};
+        bool exited{false};
+    };
+
+    void
+    start_worker_locked();
+
+    void
+    worker_loop(WorkerHandle* state);
+
+    void
+    shutdown() noexcept;
+
+    std::mutex mutex_;
+    std::condition_variable condition_producers_;
+    std::condition_variable condition_consumers_;
+    std::condition_variable in_flight_condition_;
+    std::vector<std::unique_ptr<WorkerHandle>> active_workers_;
+    std::vector<std::unique_ptr<WorkerHandle>> retired_workers_;
+    std::queue<std::packaged_task<void()>> tasks_;
+    std::uint64_t pool_size_{0};
+    std::uint64_t max_queue_size_{100000};
+    std::uint64_t in_flight_{0};
+    bool stop_{false};
 };
 
 }  // namespace vsag
