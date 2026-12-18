@@ -23,6 +23,7 @@ VSAG command line tools.
 commands:
   analyze   Diagnose a serialized HGraph index
   eval      Run an eval_performance YAML job
+  skill     Locate or print the bundled vsag-usage AI agent skill
 
 options:
   -h, --help     show this help message and exit
@@ -34,6 +35,43 @@ Run 'pyvsag <command> --help' for the options of a command.
 
 def _print_usage(stream):
     stream.write(_USAGE)
+
+
+def _skill_main(argv, *, prog="pyvsag skill"):
+    import argparse
+
+    from . import get_skill_path
+
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Locate or print the bundled vsag-usage AI agent skill (SKILL.md).",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--path",
+        action="store_true",
+        help="print the directory path containing SKILL.md (default)",
+    )
+    mode.add_argument(
+        "--print",
+        dest="print_skill",
+        action="store_true",
+        help="print the contents of SKILL.md to stdout",
+    )
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return 0 if exc.code is None else int(exc.code)
+    try:
+        skill_dir = get_skill_path()
+        if args.print_skill:
+            sys.stdout.write((skill_dir / "SKILL.md").read_text(encoding="utf-8"))
+        else:
+            sys.stdout.write("%s\n" % (skill_dir,))
+    except OSError as error:
+        sys.stderr.write("%s: %s\n" % (prog, error))
+        return 1
+    return 0
 
 
 def main(argv=None):
@@ -59,6 +97,8 @@ def main(argv=None):
         from .eval.__main__ import main as eval_main
 
         return eval_main(arguments[1:], prog="pyvsag eval")
+    if command == "skill":
+        return _skill_main(arguments[1:], prog="pyvsag skill")
     sys.stderr.write("pyvsag: unknown command %r\n" % (command,))
     _print_usage(sys.stderr)
     return 2

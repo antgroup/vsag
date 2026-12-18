@@ -2,6 +2,9 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { checkLlmsBundles } from './generate-llms-txt.mjs';
+import { validateDocSchemas } from './validate-doc-schemas.mjs';
+
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 export const DEFAULT_REPOSITORY_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '../..');
 
@@ -64,6 +67,7 @@ export const STRICT_MIGRATED_PAGES = [
     'api/typescript.md',
     'guide/pyvsag.md',
     'guide/c_api.md',
+    'resources/index_parameters.md',
     'development/lite_first.md'
 ];
 
@@ -1118,13 +1122,22 @@ export function checkBookRedirects({ repositoryRoot = DEFAULT_REPOSITORY_ROOT } 
 }
 
 export function validateDocumentation(options = {}) {
+    const repositoryRoot = options.repositoryRoot ?? DEFAULT_REPOSITORY_ROOT;
+    const includeSchemas = options.includeSchemas ?? true;
+    const includeLlmsBundles =
+        options.includeLlmsBundles ??
+        (repositoryRoot === DEFAULT_REPOSITORY_ROOT ||
+            existsSync(path.join(repositoryRoot, 'docs/landing')));
+
     return [
         ...checkLanguageParity(options),
         ...checkBookNavigation(options),
         ...checkMarkdownLinks(options),
         ...checkReferencedRepositoryPaths(options),
         ...checkStrictMigratedDocs(options),
-        ...checkBookRedirects(options)
+        ...checkBookRedirects(options),
+        ...(includeSchemas ? validateDocSchemas(options) : []),
+        ...(includeLlmsBundles ? checkLlmsBundles(options) : [])
     ];
 }
 
@@ -1150,7 +1163,7 @@ export function main(options = {}) {
         return false;
     }
     console.log(
-        'Documentation structure, local links, anchors, repository paths, redirects, and migrated page style rules are valid.'
+        'Documentation structure, local links, anchors, repository paths, redirects, migrated page style rules, JSON Schemas, and llms.txt bundles are valid.'
     );
     return true;
 }

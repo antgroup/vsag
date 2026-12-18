@@ -100,6 +100,7 @@ describe('STRICT_MIGRATED_PAGES contract', () => {
             'api/typescript.md',
             'guide/pyvsag.md',
             'guide/c_api.md',
+            'resources/index_parameters.md',
             'development/lite_first.md'
         ]);
     });
@@ -470,6 +471,46 @@ describe('book.toml [output.html.redirect] validation', () => {
             assert.ok(
                 redirectErrors.some(err => err.includes('must start with "/" and end with ".html"'))
             );
+        });
+    });
+});
+
+describe('validateDocumentation schema and llms.txt integration', () => {
+    it('flags invalid doc JSON blocks and stale llms.txt bundles through validateDocumentation', () => {
+        withTempRepo(repoRoot => {
+            const summary = ['# Summary', '', '# Start Here', '', '- [Quickstart](guide/quickstart.md)'].join(
+                '\n'
+            );
+            const badJsonQuickstart = [
+                VALID_GUIDE_HEADER,
+                '',
+                '# Quickstart',
+                '',
+                'Default fast search path.',
+                '',
+                '```json',
+                '{"dtype": "float32", "metric_type": "l2", "dim": 4, "max_degree": 32}',
+                '```',
+                ''
+            ].join('\n');
+
+            writeRepoFile(repoRoot, 'docs/docs/en/src/SUMMARY.md', summary);
+            writeRepoFile(repoRoot, 'docs/docs/zh/src/SUMMARY.md', summary);
+            writeRepoFile(repoRoot, 'docs/docs/en/src/guide/quickstart.md', badJsonQuickstart);
+            writeRepoFile(repoRoot, 'docs/docs/zh/src/guide/quickstart.md', badJsonQuickstart);
+            writeRepoFile(repoRoot, 'docs/docs/en/book.toml', '[book]\nsrc = "src"\n');
+            writeRepoFile(repoRoot, 'docs/docs/zh/book.toml', '[book]\nsrc = "src"\n');
+            writeRepoFile(repoRoot, 'docs/landing/llms.txt', 'stale\n');
+            writeRepoFile(repoRoot, 'docs/landing/llms-core.txt', 'stale\n');
+
+            const errors = validateDocumentation({
+                repositoryRoot: repoRoot,
+                includeBlogs: false,
+                strictMigratedPages: ['guide/quickstart.md']
+            });
+            assert.ok(errors.some(err => err.includes('max_degree')));
+            assert.ok(errors.some(err => err.includes('docs/landing/llms.txt: out of sync')));
+            assert.ok(errors.some(err => err.includes('docs/landing/llms-core.txt: out of sync')));
         });
     });
 });
