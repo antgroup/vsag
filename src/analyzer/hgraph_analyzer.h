@@ -33,7 +33,9 @@ public:
           base_sample_ids_(hgraph->allocator_),
           base_sample_datas_(hgraph->allocator_),
           base_search_result_(hgraph->allocator_),
+          base_q0_distances_(hgraph->allocator_),
           is_duplicate_ids_(hgraph->allocator_),
+          component_sizes_(hgraph->allocator_),
           query_ground_truth_(hgraph->allocator_),
           query_sample_ids_(hgraph->allocator_),
           query_sample_datas_(hgraph->allocator_),
@@ -158,13 +160,27 @@ private:
                                   const UnorderedMap<InnerIdType, Vector<LabelType>>& search_result,
                                   uint32_t sample_size);
 
+    uint64_t
+    get_parallel_worker_count(uint64_t work_items, uint64_t min_items_per_worker) const;
+
+    void
+    ensure_graph_structure();
+
+    std::tuple<float, float>
+    get_base_quantization_result(const std::string& search_param);
+
+    std::tuple<float, float>
+    get_query_quantization_result(const std::string& search_param);
+
     void
     calculate_groundtruth(const Vector<float>& sample_datas,
                           const Vector<InnerIdType>& sample_ids,
                           UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,
                           uint32_t sample_size,
                           const FilterPtr& filter,
-                          const DatasetPtr& exact_base);
+                          const DatasetPtr& exact_base,
+                          const Vector<uint8_t>* removed_mask = nullptr,
+                          Vector<float>* capture_q0_distances = nullptr);
 
     float
     calculate_search_result(const Vector<float>& sample_datas,
@@ -221,8 +237,20 @@ private:
     Vector<float> base_sample_datas_;
     UnorderedMap<InnerIdType, DistHeapPtr> base_ground_truth_;
     UnorderedMap<InnerIdType, Vector<LabelType>> base_search_result_;
+    Vector<float> base_q0_distances_;
     Vector<bool> is_duplicate_ids_;
+    bool sieve_duplicates_computed_{false};
     float base_search_time_ms_{0.0F};
+
+    bool base_quantization_cached_{false};
+    std::string base_quantization_param_;
+    std::tuple<float, float> base_quantization_result_{0.0F, 0.0F};
+
+    bool graph_structure_cached_{false};
+    Vector<int64_t> component_sizes_;
+    std::vector<uint32_t> cached_in_degree_distribution_;
+    std::vector<uint32_t> cached_out_degree_distribution_;
+    float cached_average_degree_{0.0F};
 
     uint32_t query_sample_size_{0};
     Vector<InnerIdType> query_sample_ids_;
@@ -230,6 +258,10 @@ private:
     UnorderedMap<InnerIdType, DistHeapPtr> query_ground_truth_;
     UnorderedMap<InnerIdType, Vector<LabelType>> query_search_result_;
     float query_search_time_ms_{0.0F};
+
+    bool query_quantization_cached_{false};
+    std::string query_quantization_param_;
+    std::tuple<float, float> query_quantization_result_{0.0F, 0.0F};
 
     uint32_t topk_{100};
     std::string search_params_;

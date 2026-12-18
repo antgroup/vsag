@@ -236,6 +236,12 @@ add 或 remove。
 | `build_cache_hit_rate` | 上一次 `Build()` 中从导入缓存完成 warm-start 的节点占比；当索引并非由 `ImportCache()` 导入的缓存构建时，输出 `skipped_reason` |
 | `build_cache_hit_nodes` / `build_cache_missed_nodes` | `build_cache_hit_rate` 背后的命中 / 未命中节点数（仅在索引由导入缓存构建时存在） |
 
+`HGraph::GetStats()` 在单次融合扫描中完成底层图的有向 BFS 连通分量与入度/出度分布统计，按 L2
+块大小计算 base 真值集，在重复率筛查中复用首个采样点的精确距离并采用扁平 CSR 结构，同时在单次调用内
+缓存量化误差与量化倒置率计算结果。当索引在默认线程池上配置 `build_thread_count > 1` 时，大规模扫描
+会复用索引已有线程池并行执行，不改动检索/构建热路径，也不跨调用保留过期缓存。如需复现分阶段耗时与延迟
+基准测试，可编译运行 `examples/cpp/hgraph_getstats_benchmark.cpp`。
+
 #### Pyramid 指标
 
 | 指标 | 含义 |

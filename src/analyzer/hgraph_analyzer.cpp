@@ -17,13 +17,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <numeric>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "datacell/rabitq_split_datacell.h"
@@ -96,6 +102,286 @@ mark_duplicate_ids(const GraphInterfacePtr& graph,
                 }
             }
         }
+    }
+}
+
+constexpr uint8_t GRAPH_STATE_UNVISITED = 0U;
+constexpr uint8_t GRAPH_STATE_VISITED = 1U;
+constexpr uint8_t GRAPH_STATE_DUPLICATE = 2U;
+constexpr uint8_t GRAPH_STATE_REMOVED = 4U;
+
+template <typename T>
+class AllocatorArray {
+public:
+    template <typename InitT>
+    AllocatorArray(uint64_t count, Allocator* allocator, const InitT& init_value)
+        : allocator_(allocator), count_(count) {
+        if (count_ == 0) {
+            return;
+        }
+        data_ = static_cast<T*>(allocator_->Allocate(count_ * sizeof(T)));
+        if (data_ == nullptr) {
+            throw std::bad_alloc();
+        }
+        for (uint64_t i = 0; i < count_; ++i) {
+            new (data_ + i) T(init_value);
+        }
+    }
+
+    ~AllocatorArray() {
+        if (data_ != nullptr) {
+            for (uint64_t i = 0; i < count_; ++i) {
+                data_[i].~T();
+            }
+            allocator_->Deallocate(data_);
+        }
+    }
+
+    AllocatorArray(const AllocatorArray&) = delete;
+    AllocatorArray&
+    operator=(const AllocatorArray&) = delete;
+
+    T&
+    operator[](uint64_t idx) {
+        return data_[idx];
+    }
+
+    const T&
+    operator[](uint64_t idx) const {
+        return data_[idx];
+    }
+
+private:
+    Allocator* allocator_{nullptr};
+    uint64_t count_{0};
+    T* data_{nullptr};
+};
+
+class FutureJoinGuard {
+public:
+    explicit FutureJoinGuard(std::vector<std::future<void>>& futures) : futures_(futures) {
+    }
+
+    ~FutureJoinGuard() {
+        if (not joined_) {
+            for (auto& fut : futures_) {
+                if (fut.valid()) {
+                    try {
+                        fut.get();
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    }
+
+    void
+    JoinAll() {
+        joined_ = true;
+        std::exception_ptr first_error;
+        for (auto& fut : futures_) {
+            if (fut.valid()) {
+                try {
+                    fut.get();
+                } catch (...) {
+                    if (first_error == nullptr) {
+                        first_error = std::current_exception();
+                    }
+                }
+            }
+        }
+        if (first_error != nullptr) {
+            std::rethrow_exception(first_error);
+        }
+    }
+
+private:
+    std::vector<std::future<void>>& futures_;
+    bool joined_{false};
+};
+
+void
+mark_duplicate_ids_into_state(const GraphInterfacePtr& graph,
+                              InnerIdType total_count,
+                              AllocatorArray<std::atomic<uint8_t>>& state) {
+    for (InnerIdType i = 0; i < total_count; ++i) {
+        if ((state[i].load(std::memory_order_relaxed) & GRAPH_STATE_DUPLICATE) != 0U) {
+            continue;
+        }
+        const auto duplicate_ids = graph->GetDuplicateIds(i);
+        if (duplicate_ids.empty()) {
+            continue;
+        }
+        for (const auto& duplicate_id : duplicate_ids) {
+            if (duplicate_id < total_count) {
+                const auto cur = state[duplicate_id].load(std::memory_order_relaxed);
+                state[duplicate_id].store(static_cast<uint8_t>(cur | GRAPH_STATE_DUPLICATE),
+                                          std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+void
+sort_distance_id_pairs(const float* dists,
+                       const InnerIdType* ids,
+                       uint64_t count,
+                       Vector<std::pair<float, InnerIdType>>& sorted,
+                       SafeThreadPool* pool,
+                       uint64_t worker_count) {
+    sorted.resize(count);
+    if (count == 0) {
+        return;
+    }
+
+    auto serial_fill_and_sort = [&]() {
+        if (ids == nullptr) {
+            for (uint64_t i = 0; i < count; ++i) {
+                sorted[i] = {dists[i], static_cast<InnerIdType>(i)};
+            }
+        } else {
+            for (uint64_t i = 0; i < count; ++i) {
+                sorted[i] = {dists[i], ids[i]};
+            }
+        }
+        std::sort(sorted.begin(), sorted.end());
+    };
+
+    constexpr uint64_t kParallelSortThreshold = 32768;
+    if (pool == nullptr or worker_count <= 1 or count < kParallelSortThreshold) {
+        serial_fill_and_sort();
+        return;
+    }
+
+    constexpr uint64_t kSampleCount = 256;
+    std::array<float, kSampleCount> samples{};
+    for (uint64_t s = 0; s < kSampleCount; ++s) {
+        const uint64_t idx = (s * count) / kSampleCount;
+        const float val = dists[idx];
+        if (std::isnan(val)) {
+            serial_fill_and_sort();
+            return;
+        }
+        samples[s] = val;
+    }
+    std::sort(samples.begin(), samples.end());
+
+    const uint64_t target_buckets = std::min<uint64_t>(worker_count * 4, 64);
+    std::vector<float> splitters;
+    splitters.reserve(target_buckets - 1);
+    for (uint64_t b = 1; b < target_buckets; ++b) {
+        const float cand = samples[(b * kSampleCount) / target_buckets];
+        if (splitters.empty() or cand > splitters.back()) {
+            splitters.push_back(cand);
+        }
+    }
+    if (splitters.empty()) {
+        serial_fill_and_sort();
+        return;
+    }
+
+    const uint64_t num_buckets = splitters.size() + 1;
+    const uint64_t workers = std::min<uint64_t>(worker_count, count / 4096);
+    if (workers <= 1) {
+        serial_fill_and_sort();
+        return;
+    }
+
+    std::vector<uint64_t> counts(workers * num_buckets, 0);
+    std::atomic<bool> has_nan{false};
+    auto chunk_bounds = [count, workers](uint64_t w) {
+        const uint64_t begin = (w * count) / workers;
+        const uint64_t end = ((w + 1) * count) / workers;
+        return std::pair<uint64_t, uint64_t>{begin, end};
+    };
+
+    // Pass 1: per-worker bucket histogram.
+    {
+        std::vector<std::future<void>> futures;
+        futures.reserve(workers);
+        FutureJoinGuard guard(futures);
+        for (uint64_t w = 0; w < workers; ++w) {
+            futures.emplace_back(pool->GeneralEnqueue([&, w]() {
+                const auto [begin, end] = chunk_bounds(w);
+                uint64_t* local_counts = counts.data() + w * num_buckets;
+                for (uint64_t i = begin; i < end; ++i) {
+                    const float d = dists[i];
+                    if (std::isnan(d)) {
+                        has_nan.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    const auto b = static_cast<uint64_t>(
+                        std::upper_bound(splitters.begin(), splitters.end(), d) -
+                        splitters.begin());
+                    local_counts[b]++;
+                }
+            }));
+        }
+        guard.JoinAll();
+    }
+
+    if (has_nan.load(std::memory_order_relaxed)) {
+        serial_fill_and_sort();
+        return;
+    }
+
+    std::vector<uint64_t> bucket_bounds(num_buckets + 1, 0);
+    std::vector<uint64_t> write_pos(workers * num_buckets, 0);
+    uint64_t running = 0;
+    for (uint64_t b = 0; b < num_buckets; ++b) {
+        bucket_bounds[b] = running;
+        for (uint64_t w = 0; w < workers; ++w) {
+            write_pos[w * num_buckets + b] = running;
+            running += counts[w * num_buckets + b];
+        }
+    }
+    bucket_bounds[num_buckets] = running;
+
+    // Pass 2: scatter pairs directly into bucket slices.
+    {
+        std::vector<std::future<void>> futures;
+        futures.reserve(workers);
+        FutureJoinGuard guard(futures);
+        for (uint64_t w = 0; w < workers; ++w) {
+            futures.emplace_back(pool->GeneralEnqueue([&, w]() {
+                const auto [begin, end] = chunk_bounds(w);
+                uint64_t* local_pos = write_pos.data() + w * num_buckets;
+                for (uint64_t i = begin; i < end; ++i) {
+                    const float d = dists[i];
+                    const auto b = static_cast<uint64_t>(
+                        std::upper_bound(splitters.begin(), splitters.end(), d) -
+                        splitters.begin());
+                    const InnerIdType id = ids == nullptr ? static_cast<InnerIdType>(i) : ids[i];
+                    sorted[local_pos[b]++] = {d, id};
+                }
+            }));
+        }
+        guard.JoinAll();
+    }
+
+    // Pass 3: sort each bucket independently in parallel.
+    {
+        std::atomic<uint64_t> next_bucket{0};
+        std::vector<std::future<void>> futures;
+        futures.reserve(workers);
+        FutureJoinGuard guard(futures);
+        for (uint64_t w = 0; w < workers; ++w) {
+            futures.emplace_back(pool->GeneralEnqueue([&]() {
+                while (true) {
+                    const uint64_t b = next_bucket.fetch_add(1, std::memory_order_relaxed);
+                    if (b >= num_buckets) {
+                        break;
+                    }
+                    const uint64_t lo = bucket_bounds[b];
+                    const uint64_t hi = bucket_bounds[b + 1];
+                    if (hi - lo > 1) {
+                        std::sort(sorted.begin() + static_cast<std::ptrdiff_t>(lo),
+                                  sorted.begin() + static_cast<std::ptrdiff_t>(hi));
+                    }
+                }
+            }));
+        }
+        guard.JoinAll();
     }
 }
 
@@ -226,37 +512,232 @@ HGraphAnalyzer::select_precise_codes() const {
     return codes == nullptr ? hgraph_->basic_flatten_codes_ : codes;
 }
 
-Vector<int64_t>
-HGraphAnalyzer::GetComponentCount() {
-    // graph connection
-    Vector<bool> visited(total_count_, false, allocator_);
-    Vector<int64_t> component_sizes(allocator_);
-    if (hgraph_->support_duplicate_) {
-        mark_duplicate_ids(hgraph_->bottom_graph_, hgraph_->total_count_, visited);
+uint64_t
+HGraphAnalyzer::get_parallel_worker_count(uint64_t work_items,
+                                          uint64_t min_items_per_worker) const {
+    if (hgraph_->thread_pool_ == nullptr or hgraph_->thread_pool_->RequiresInlineExecution() or
+        hgraph_->build_thread_count_ <= 1 or min_items_per_worker == 0 or
+        work_items < min_items_per_worker * 2) {
+        return 1;
     }
-    for (int64_t i = 0; i < total_count_; ++i) {
-        if (not visited[i] and not hgraph_->label_table_->IsRemoved(i)) {
-            int64_t component_size = 0;
-            std::queue<int64_t> q;
-            q.push(i);
-            visited[i] = true;
-            while (not q.empty()) {
-                auto node = q.front();
-                q.pop();
-                component_size++;
-                Vector<InnerIdType> neighbors(allocator_);
+    return std::min<uint64_t>(hgraph_->build_thread_count_, work_items / min_items_per_worker);
+}
+
+void
+HGraphAnalyzer::ensure_graph_structure() {
+    if (graph_structure_cached_) {
+        return;
+    }
+    component_sizes_.clear();
+    const uint64_t count = total_count_;
+    const uint32_t max_degree = hgraph_->bottom_graph_->maximum_degree_;
+    cached_in_degree_distribution_.assign(static_cast<uint64_t>(max_degree) + 1, 0);
+    cached_out_degree_distribution_.assign(static_cast<uint64_t>(max_degree) + 1, 0);
+    cached_average_degree_ = 0.0F;
+    if (count == 0) {
+        graph_structure_cached_ = true;
+        return;
+    }
+
+    AllocatorArray<std::atomic<uint8_t>> state(count, allocator_, GRAPH_STATE_UNVISITED);
+    AllocatorArray<std::atomic<uint32_t>> in_degree(count, allocator_, 0U);
+    Vector<uint32_t> out_degree(count, 0U, allocator_);
+
+    if (hgraph_->support_duplicate_) {
+        mark_duplicate_ids_into_state(
+            hgraph_->bottom_graph_, static_cast<InnerIdType>(count), state);
+    }
+    const auto deleted_ids = hgraph_->label_table_->GetAllDeletedIds(allocator_);
+    for (const auto deleted_id : deleted_ids) {
+        if (deleted_id < count) {
+            const auto cur = state[deleted_id].load(std::memory_order_relaxed);
+            state[deleted_id].store(static_cast<uint8_t>(cur | GRAPH_STATE_REMOVED),
+                                    std::memory_order_relaxed);
+        }
+    }
+
+    Vector<InnerIdType> curr(allocator_);
+    Vector<InnerIdType> next(allocator_);
+    Vector<InnerIdType> neighbors(allocator_);
+    neighbors.reserve(static_cast<uint64_t>(max_degree) + 1);
+
+    constexpr uint64_t kParallelBfsMinPerWorker = 512;
+    constexpr uint64_t kParallelBfsThreshold = 2048;
+    constexpr uint64_t kPrefetchAhead = 8;
+
+    for (InnerIdType seed = 0; seed < count; ++seed) {
+        if (state[seed].load(std::memory_order_relaxed) != GRAPH_STATE_UNVISITED) {
+            continue;
+        }
+        state[seed].store(GRAPH_STATE_VISITED, std::memory_order_relaxed);
+        curr.clear();
+        curr.push_back(seed);
+        int64_t component_size = 0;
+
+        while (not curr.empty()) {
+            const uint64_t frontier_size = curr.size();
+            component_size += static_cast<int64_t>(frontier_size);
+            next.clear();
+
+            const uint64_t workers =
+                (hgraph_->bottom_graph_->InMemory() and frontier_size >= kParallelBfsThreshold)
+                    ? get_parallel_worker_count(frontier_size, kParallelBfsMinPerWorker)
+                    : 1;
+            if (workers <= 1) {
+                for (uint64_t idx = 0; idx < frontier_size; ++idx) {
+                    if (idx + kPrefetchAhead < frontier_size) {
+                        hgraph_->bottom_graph_->Prefetch(curr[idx + kPrefetchAhead], 0);
+                    }
+                    const InnerIdType node = curr[idx];
+                    neighbors.clear();
+                    hgraph_->bottom_graph_->GetNeighbors(node, neighbors);
+                    out_degree[node] = static_cast<uint32_t>(neighbors.size());
+                    for (const auto nb : neighbors) {
+                        if (nb < count) {
+                            in_degree[nb].store(in_degree[nb].load(std::memory_order_relaxed) + 1U,
+                                                std::memory_order_relaxed);
+                            if (state[nb].load(std::memory_order_relaxed) ==
+                                GRAPH_STATE_UNVISITED) {
+                                state[nb].store(GRAPH_STATE_VISITED, std::memory_order_relaxed);
+                                next.push_back(nb);
+                            }
+                        }
+                    }
+                }
+            } else {
+                std::vector<Vector<InnerIdType>> local_nexts;
+                local_nexts.reserve(workers);
+                for (uint64_t w = 0; w < workers; ++w) {
+                    local_nexts.emplace_back(allocator_);
+                }
+                {
+                    std::vector<std::future<void>> futures;
+                    futures.reserve(workers);
+                    FutureJoinGuard guard(futures);
+                    for (uint64_t w = 0; w < workers; ++w) {
+                        futures.emplace_back(hgraph_->thread_pool_->GeneralEnqueue([&, w]() {
+                            const uint64_t begin = (w * frontier_size) / workers;
+                            const uint64_t end = ((w + 1) * frontier_size) / workers;
+                            Vector<InnerIdType> local_neighbors(allocator_);
+                            local_neighbors.reserve(static_cast<uint64_t>(max_degree) + 1);
+                            auto& local_next = local_nexts[w];
+                            for (uint64_t idx = begin; idx < end; ++idx) {
+                                if (idx + kPrefetchAhead < end) {
+                                    hgraph_->bottom_graph_->Prefetch(curr[idx + kPrefetchAhead], 0);
+                                }
+                                const InnerIdType node = curr[idx];
+                                local_neighbors.clear();
+                                hgraph_->bottom_graph_->GetNeighbors(node, local_neighbors);
+                                out_degree[node] = static_cast<uint32_t>(local_neighbors.size());
+                                for (const auto nb : local_neighbors) {
+                                    if (nb < count) {
+                                        in_degree[nb].fetch_add(1U, std::memory_order_relaxed);
+                                        if (state[nb].load(std::memory_order_relaxed) ==
+                                            GRAPH_STATE_UNVISITED) {
+                                            uint8_t expected = GRAPH_STATE_UNVISITED;
+                                            if (state[nb].compare_exchange_strong(
+                                                    expected,
+                                                    GRAPH_STATE_VISITED,
+                                                    std::memory_order_relaxed)) {
+                                                local_next.push_back(nb);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                    guard.JoinAll();
+                }
+                uint64_t total_next = 0;
+                for (const auto& local_next : local_nexts) {
+                    total_next += local_next.size();
+                }
+                next.reserve(total_next);
+                for (const auto& local_next : local_nexts) {
+                    next.insert(next.end(), local_next.begin(), local_next.end());
+                }
+            }
+            curr.swap(next);
+        }
+        component_sizes_.push_back(component_size);
+    }
+
+    // Count degrees of nodes excluded from BFS (removed or support_duplicate_ nodes) so
+    // GetDegreeDistribution() stays bit-exact with a full-graph scan.
+    Vector<InnerIdType> remaining(allocator_);
+    for (InnerIdType i = 0; i < count; ++i) {
+        if ((state[i].load(std::memory_order_relaxed) & GRAPH_STATE_VISITED) == 0U) {
+            remaining.push_back(i);
+        }
+    }
+    if (not remaining.empty()) {
+        const uint64_t rem_count = remaining.size();
+        const uint64_t workers =
+            (hgraph_->bottom_graph_->InMemory() and rem_count >= 4096)
+                ? get_parallel_worker_count(rem_count, 1024)
+                : 1;
+        if (workers <= 1) {
+            for (const auto node : remaining) {
+                neighbors.clear();
                 hgraph_->bottom_graph_->GetNeighbors(node, neighbors);
-                for (const auto& nb : neighbors) {
-                    if (not visited[nb] and not hgraph_->label_table_->IsRemoved(nb)) {
-                        visited[nb] = true;
-                        q.push(nb);
+                out_degree[node] = static_cast<uint32_t>(neighbors.size());
+                for (const auto nb : neighbors) {
+                    if (nb < count) {
+                        in_degree[nb].store(in_degree[nb].load(std::memory_order_relaxed) + 1U,
+                                            std::memory_order_relaxed);
                     }
                 }
             }
-            component_sizes.push_back(component_size);
+        } else {
+            std::vector<std::future<void>> futures;
+            futures.reserve(workers);
+            FutureJoinGuard guard(futures);
+            for (uint64_t w = 0; w < workers; ++w) {
+                futures.emplace_back(hgraph_->thread_pool_->GeneralEnqueue([&, w]() {
+                    const uint64_t begin = (w * rem_count) / workers;
+                    const uint64_t end = ((w + 1) * rem_count) / workers;
+                    Vector<InnerIdType> local_neighbors(allocator_);
+                    local_neighbors.reserve(static_cast<uint64_t>(max_degree) + 1);
+                    for (uint64_t idx = begin; idx < end; ++idx) {
+                        const InnerIdType node = remaining[idx];
+                        local_neighbors.clear();
+                        hgraph_->bottom_graph_->GetNeighbors(node, local_neighbors);
+                        out_degree[node] = static_cast<uint32_t>(local_neighbors.size());
+                        for (const auto nb : local_neighbors) {
+                            if (nb < count) {
+                                in_degree[nb].fetch_add(1U, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }));
+            }
+            guard.JoinAll();
         }
     }
-    return component_sizes;
+
+    uint64_t total_degree = 0;
+    uint64_t valid_id_count = 0;
+    for (InnerIdType i = 0; i < count; ++i) {
+        if ((state[i].load(std::memory_order_relaxed) & GRAPH_STATE_DUPLICATE) == 0U) {
+            const uint32_t in_deg = in_degree[i].load(std::memory_order_relaxed);
+            cached_in_degree_distribution_[std::min(in_deg, max_degree)]++;
+            cached_out_degree_distribution_[std::min(out_degree[i], max_degree)]++;
+            total_degree += in_deg;
+            valid_id_count++;
+        }
+    }
+    cached_average_degree_ = valid_id_count == 0
+                                 ? 0.0F
+                                 : static_cast<float>(total_degree) /
+                                       static_cast<float>(valid_id_count);
+    graph_structure_cached_ = true;
+}
+
+Vector<int64_t>
+HGraphAnalyzer::GetComponentCount() {
+    ensure_graph_structure();
+    return component_sizes_;
 }
 
 void
@@ -264,28 +745,52 @@ HGraphAnalyzer::calculate_base_groundtruth() {
     if (not base_ground_truth_.empty()) {
         return;
     }
-    is_duplicate_ids_.resize(this->total_count_, false);
-    Vector<bool> visited(this->total_count_, false, allocator_);
+    is_duplicate_ids_.assign(this->total_count_, false);
     if (this->hgraph_->support_duplicate_) {
+        Vector<bool> visited(this->total_count_, false, allocator_);
         mark_duplicate_ids(hgraph_->bottom_graph_, this->total_count_, visited, &is_duplicate_ids_);
     }
 
     {
-        base_sample_ids_.resize(this->total_count_);
-        std::iota(base_sample_ids_.begin(), base_sample_ids_.end(), 0);
+        const uint64_t target = std::min<uint64_t>(this->base_sample_size_, this->total_count_);
         std::random_device rd;
         std::mt19937 rng(rd());
-        std::shuffle(base_sample_ids_.begin(), base_sample_ids_.end(), rng);
         Vector<InnerIdType> unique_sample_ids(allocator_);
-        for (const auto& id : base_sample_ids_) {
-            if (not is_duplicate_ids_[id]) {
-                unique_sample_ids.push_back(id);
-            }
-            if (unique_sample_ids.size() >= static_cast<size_t>(this->base_sample_size_)) {
-                break;
+        unique_sample_ids.reserve(target);
+
+        if (target > 0 and target * 4 < this->total_count_) {
+            std::uniform_int_distribution<InnerIdType> dist(
+                0, static_cast<InnerIdType>(this->total_count_ - 1));
+            std::unordered_set<InnerIdType> picked;
+            picked.reserve(target * 2);
+            const uint64_t max_attempts = std::max<uint64_t>(target * 16, 1024);
+            for (uint64_t attempt = 0; attempt < max_attempts and unique_sample_ids.size() < target;
+                 ++attempt) {
+                const InnerIdType cand = dist(rng);
+                if (not is_duplicate_ids_[cand] and picked.insert(cand).second) {
+                    unique_sample_ids.push_back(cand);
+                }
             }
         }
-        this->base_sample_size_ = unique_sample_ids.size();
+
+        if (unique_sample_ids.size() < target) {
+            Vector<InnerIdType> candidates(allocator_);
+            candidates.reserve(this->total_count_);
+            for (InnerIdType id = 0; id < this->total_count_; ++id) {
+                if (not is_duplicate_ids_[id]) {
+                    candidates.push_back(id);
+                }
+            }
+            const uint64_t draw = std::min<uint64_t>(target, candidates.size());
+            for (uint64_t i = 0; i < draw; ++i) {
+                std::uniform_int_distribution<uint64_t> dist(i, candidates.size() - 1);
+                std::swap(candidates[i], candidates[dist(rng)]);
+            }
+            unique_sample_ids.assign(candidates.begin(),
+                                     candidates.begin() + static_cast<std::ptrdiff_t>(draw));
+        }
+
+        this->base_sample_size_ = static_cast<uint32_t>(unique_sample_ids.size());
         base_sample_ids_.swap(unique_sample_ids);
     }
     base_sample_datas_.resize(static_cast<std::vector<float>::size_type>(base_sample_size_) *
@@ -321,12 +826,35 @@ HGraphAnalyzer::calculate_base_groundtruth() {
         }
         std::memcpy(sample, native_sample.data(), dim_ * sizeof(uint16_t));
     }
+
+    const auto deleted_ids = hgraph_->label_table_->GetAllDeletedIds(allocator_);
+    Vector<uint8_t> removed_mask(allocator_);
+    const Vector<uint8_t>* removed_mask_ptr = nullptr;
+    if (not deleted_ids.empty()) {
+        removed_mask.assign(this->total_count_, 0U);
+        for (const auto deleted_id : deleted_ids) {
+            if (deleted_id < this->total_count_) {
+                removed_mask[deleted_id] = 1U;
+            }
+        }
+        removed_mask_ptr = &removed_mask;
+    }
+
+    Vector<float>* capture_q0 = nullptr;
+    if (not hgraph_->support_duplicate_ and this->base_sample_size_ > 0 and
+        this->total_count_ > 0) {
+        base_q0_distances_.resize(this->total_count_);
+        capture_q0 = &base_q0_distances_;
+    }
+
     calculate_groundtruth(base_sample_datas_,
                           base_sample_ids_,
                           base_ground_truth_,
                           this->base_sample_size_,
-                          hgraph_->create_search_filter(nullptr, false),
-                          nullptr);
+                          nullptr,
+                          nullptr,
+                          removed_mask_ptr,
+                          capture_q0);
 }
 
 float
@@ -339,9 +867,10 @@ float
 HGraphAnalyzer::GetNeighborRecall() {
     calculate_base_groundtruth();
     float neighbor_recall = 0.0F;
+    Vector<InnerIdType> neighbors(allocator_);
     for (const auto& id : base_sample_ids_) {
         // get neighbors from graph
-        Vector<InnerIdType> neighbors(allocator_);
+        neighbors.clear();
         hgraph_->bottom_graph_->GetNeighbors(id, neighbors);
 
         DistHeapPtr groundtruth = base_ground_truth_[id];
@@ -370,7 +899,7 @@ HGraphAnalyzer::GetDuplicateRatio() {
         Vector<bool> visited(this->total_count_, false, allocator_);
         mark_duplicate_ids(hgraph_->bottom_graph_, this->total_count_, visited, &is_duplicate_ids_);
 
-        int duplicate_count = 0;
+        uint64_t duplicate_count = 0;
         for (bool is_duplicate : is_duplicate_ids_) {
             if (is_duplicate) {
                 duplicate_count++;
@@ -379,64 +908,250 @@ HGraphAnalyzer::GetDuplicateRatio() {
         return static_cast<float>(duplicate_count) / static_cast<float>(this->total_count_);
     }
 
-    // Sieve method: progressively filter candidate duplicate groups
+    // Sieve method: progressively filter candidate duplicate groups using flat CSR storage
+    // (group_ids + group_offsets) to avoid per-group heap allocations.
     calculate_base_groundtruth();
+    if (total_count_ == 0 or base_sample_size_ == 0) {
+        return 0.0F;
+    }
     auto codes = select_precise_codes();
     constexpr float epsilon = 2e-6F;
 
-    // Initialize with all vectors as a single group
-    Vector<Vector<InnerIdType>> groups(allocator_);
-    groups.emplace_back(total_count_, allocator_);
-    std::iota(groups[0].begin(), groups[0].end(), 0);
-
-    // Process each query to sieve groups
-    for (uint64_t q = 0; q < base_sample_size_ && !groups.empty(); ++q) {
-        Vector<Vector<InnerIdType>> new_groups(allocator_);
-        auto comp = codes->FactoryComputer(base_sample_datas_.data() + q * dim_);
-
-        for (auto& group : groups) {
-            Vector<float> dists(group.size(), allocator_);
-            codes->Query(dists.data(), comp, group.data(), group.size());
-
-            Vector<std::pair<float, InnerIdType>> sorted(group.size(), allocator_);
-            for (size_t i = 0; i < group.size(); ++i) {
-                sorted[i] = {dists[i], group[i]};
+    auto extract_flat_groups = [&](const std::pair<float, InnerIdType>* items,
+                                   uint64_t n,
+                                   Vector<InnerIdType>& out_ids,
+                                   Vector<uint32_t>& out_sizes) {
+        if (n < 2) {
+            return;
+        }
+        uint64_t run_start = 0;
+        float first_dist = items[0].first;
+        for (uint64_t i = 1; i < n; ++i) {
+            if (items[i].first - first_dist <= epsilon) {
+                continue;
             }
-            std::sort(sorted.begin(), sorted.end());
+            const uint64_t run_len = i - run_start;
+            if (run_len > 1) {
+                for (uint64_t k = run_start; k < i; ++k) {
+                    out_ids.push_back(items[k].second);
+                }
+                out_sizes.push_back(static_cast<uint32_t>(run_len));
+            }
+            run_start = i;
+            first_dist = items[i].first;
+        }
+        const uint64_t tail_len = n - run_start;
+        if (tail_len > 1) {
+            for (uint64_t k = run_start; k < n; ++k) {
+                out_ids.push_back(items[k].second);
+            }
+            out_sizes.push_back(static_cast<uint32_t>(tail_len));
+        }
+    };
 
-            Vector<InnerIdType> sub(allocator_);
-            sub.push_back(sorted[0].second);
-            float first_dist = sorted[0].first;
-            for (size_t i = 1; i < sorted.size(); ++i) {
-                if (sorted[i].first - first_dist <= epsilon) {
-                    sub.push_back(sorted[i].second);
-                } else {
-                    if (sub.size() > 1) {
-                        new_groups.push_back(std::move(sub));
+    Vector<InnerIdType> group_ids(allocator_);
+    Vector<uint64_t> group_offsets(allocator_);
+
+    // Round q = 0 reuses distances captured during calculate_base_groundtruth() when available,
+    // avoiding a redundant full-dataset distance pass and full-ID iota allocation.
+    {
+        Vector<std::pair<float, InnerIdType>> sorted(allocator_);
+        const float* q0_dists = nullptr;
+        Vector<float> fallback_dists(allocator_);
+        if (base_q0_distances_.size() == total_count_) {
+            q0_dists = base_q0_distances_.data();
+        } else {
+            fallback_dists.resize(total_count_);
+            Vector<InnerIdType> all_ids(total_count_, allocator_);
+            std::iota(all_ids.begin(), all_ids.end(), 0);
+            auto comp = codes->FactoryComputer(base_sample_datas_.data());
+            codes->Query(fallback_dists.data(), comp, all_ids.data(), total_count_);
+            q0_dists = fallback_dists.data();
+        }
+        const uint64_t sort_workers = get_parallel_worker_count(total_count_, 16384);
+        sort_distance_id_pairs(
+            q0_dists, nullptr, total_count_, sorted, hgraph_->thread_pool_.get(), sort_workers);
+        // Release the q0 distance buffer as soon as the sorted pairs are materialized.
+        Vector<float>(allocator_).swap(base_q0_distances_);
+
+        Vector<uint32_t> sizes(allocator_);
+        extract_flat_groups(sorted.data(), sorted.size(), group_ids, sizes);
+        group_offsets.reserve(sizes.size() + 1);
+        group_offsets.push_back(0);
+        uint64_t acc = 0;
+        for (const uint32_t sz : sizes) {
+            acc += sz;
+            group_offsets.push_back(acc);
+        }
+    }
+
+    // Remaining sieve rounds evaluate all surviving candidate IDs in one batched parallel pass,
+    // then refine candidate groups in parallel.
+    for (uint64_t q = 1; q < base_sample_size_ and group_offsets.size() > 1; ++q) {
+        const uint64_t total_candidates = group_ids.size();
+        const uint64_t num_groups = group_offsets.size() - 1;
+        const auto* query_ptr = base_sample_datas_.data() + q * dim_;
+
+        Vector<float> dists(total_candidates, allocator_);
+        const uint64_t dist_workers =
+            codes->InMemory() ? get_parallel_worker_count(total_candidates, 8192) : 1;
+        if (dist_workers <= 1) {
+            auto comp = codes->FactoryComputer(query_ptr);
+            codes->Query(dists.data(), comp, group_ids.data(), total_candidates);
+        } else {
+            constexpr uint64_t kDistBlock = 4096;
+            std::atomic<uint64_t> next_offset{0};
+            std::vector<std::future<void>> futures;
+            futures.reserve(dist_workers);
+            FutureJoinGuard guard(futures);
+            for (uint64_t w = 0; w < dist_workers; ++w) {
+                futures.emplace_back(hgraph_->thread_pool_->GeneralEnqueue([&]() {
+                    auto comp = codes->FactoryComputer(query_ptr);
+                    while (true) {
+                        const uint64_t begin =
+                            next_offset.fetch_add(kDistBlock, std::memory_order_relaxed);
+                        if (begin >= total_candidates) {
+                            break;
+                        }
+                        const uint64_t len =
+                            std::min<uint64_t>(kDistBlock, total_candidates - begin);
+                        codes->Query(dists.data() + begin, comp, group_ids.data() + begin, len);
                     }
-                    sub.clear();
-                    sub.push_back(sorted[i].second);
-                    first_dist = sorted[i].first;
+                }));
+            }
+            guard.JoinAll();
+        }
+
+        Vector<InnerIdType> next_ids(allocator_);
+        Vector<uint64_t> next_offsets(allocator_);
+        next_offsets.push_back(0);
+
+        const uint64_t group_workers =
+            num_groups >= 2048 ? get_parallel_worker_count(num_groups, 512) : 1;
+        if (group_workers <= 1) {
+            Vector<std::pair<float, InnerIdType>> local_pairs(allocator_);
+            Vector<uint32_t> sizes(allocator_);
+            for (uint64_t g = 0; g < num_groups; ++g) {
+                const uint64_t lo = group_offsets[g];
+                const uint64_t hi = group_offsets[g + 1];
+                const uint64_t sz = hi - lo;
+                if (sz == 2) {
+                    float d0 = dists[lo];
+                    float d1 = dists[lo + 1];
+                    InnerIdType id0 = group_ids[lo];
+                    InnerIdType id1 = group_ids[lo + 1];
+                    if (d1 < d0 or (d1 == d0 and id1 < id0)) {
+                        std::swap(d0, d1);
+                        std::swap(id0, id1);
+                    }
+                    if (d1 - d0 <= epsilon) {
+                        next_ids.push_back(id0);
+                        next_ids.push_back(id1);
+                        sizes.push_back(2U);
+                    }
+                } else if (sz > 2) {
+                    const uint64_t sort_workers = get_parallel_worker_count(sz, 16384);
+                    sort_distance_id_pairs(dists.data() + lo,
+                                           group_ids.data() + lo,
+                                           sz,
+                                           local_pairs,
+                                           hgraph_->thread_pool_.get(),
+                                           sort_workers);
+                    extract_flat_groups(local_pairs.data(), sz, next_ids, sizes);
                 }
             }
-            if (sub.size() > 1) {
-                new_groups.push_back(std::move(sub));
+            next_offsets.reserve(sizes.size() + 1);
+            uint64_t acc = 0;
+            for (const uint32_t sz : sizes) {
+                acc += sz;
+                next_offsets.push_back(acc);
+            }
+        } else {
+            std::vector<Vector<InnerIdType>> local_ids;
+            std::vector<Vector<uint32_t>> local_sizes;
+            local_ids.reserve(group_workers);
+            local_sizes.reserve(group_workers);
+            for (uint64_t w = 0; w < group_workers; ++w) {
+                local_ids.emplace_back(allocator_);
+                local_sizes.emplace_back(allocator_);
+            }
+            {
+                std::vector<std::future<void>> futures;
+                futures.reserve(group_workers);
+                FutureJoinGuard guard(futures);
+                for (uint64_t w = 0; w < group_workers; ++w) {
+                    futures.emplace_back(hgraph_->thread_pool_->GeneralEnqueue([&, w]() {
+                        const uint64_t g_begin = (w * num_groups) / group_workers;
+                        const uint64_t g_end = ((w + 1) * num_groups) / group_workers;
+                        auto& out_ids = local_ids[w];
+                        auto& out_sizes = local_sizes[w];
+                        Vector<std::pair<float, InnerIdType>> local_pairs(allocator_);
+                        for (uint64_t g = g_begin; g < g_end; ++g) {
+                            const uint64_t lo = group_offsets[g];
+                            const uint64_t hi = group_offsets[g + 1];
+                            const uint64_t sz = hi - lo;
+                            if (sz == 2) {
+                                float d0 = dists[lo];
+                                float d1 = dists[lo + 1];
+                                InnerIdType id0 = group_ids[lo];
+                                InnerIdType id1 = group_ids[lo + 1];
+                                if (d1 < d0 or (d1 == d0 and id1 < id0)) {
+                                    std::swap(d0, d1);
+                                    std::swap(id0, id1);
+                                }
+                                if (d1 - d0 <= epsilon) {
+                                    out_ids.push_back(id0);
+                                    out_ids.push_back(id1);
+                                    out_sizes.push_back(2U);
+                                }
+                            } else if (sz > 2) {
+                                local_pairs.resize(sz);
+                                for (uint64_t k = 0; k < sz; ++k) {
+                                    local_pairs[k] = {dists[lo + k], group_ids[lo + k]};
+                                }
+                                std::sort(local_pairs.begin(), local_pairs.end());
+                                extract_flat_groups(local_pairs.data(), sz, out_ids, out_sizes);
+                            }
+                        }
+                    }));
+                }
+                guard.JoinAll();
+            }
+            uint64_t total_out_ids = 0;
+            uint64_t total_out_groups = 0;
+            for (uint64_t w = 0; w < group_workers; ++w) {
+                total_out_ids += local_ids[w].size();
+                total_out_groups += local_sizes[w].size();
+            }
+            next_ids.reserve(total_out_ids);
+            next_offsets.reserve(total_out_groups + 1);
+            uint64_t acc = 0;
+            for (uint64_t w = 0; w < group_workers; ++w) {
+                next_ids.insert(next_ids.end(), local_ids[w].begin(), local_ids[w].end());
+                for (const uint32_t sz : local_sizes[w]) {
+                    acc += sz;
+                    next_offsets.push_back(acc);
+                }
             }
         }
-        groups = std::move(new_groups);
+        group_ids.swap(next_ids);
+        group_offsets.swap(next_offsets);
     }
 
     // Count duplicates
     uint64_t duplicate_count = 0;
-    for (const auto& group : groups) {
-        duplicate_count += group.size() - 1;
-        for (size_t i = 1; i < group.size(); ++i) {
-            is_duplicate_ids_[group[i]] = true;
+    const uint64_t final_groups = group_offsets.size() > 1 ? group_offsets.size() - 1 : 0;
+    for (uint64_t g = 0; g < final_groups; ++g) {
+        const uint64_t lo = group_offsets[g];
+        const uint64_t hi = group_offsets[g + 1];
+        duplicate_count += (hi - lo) - 1;
+        for (uint64_t i = lo + 1; i < hi; ++i) {
+            is_duplicate_ids_[group_ids[i]] = true;
         }
     }
+    sieve_duplicates_computed_ = true;
     return static_cast<float>(duplicate_count) / static_cast<float>(total_count_);
 }
-
 float
 HGraphAnalyzer::GetBaseSearchRecall(const std::string& search_param) {
     calculate_base_groundtruth();
@@ -458,14 +1173,39 @@ HGraphAnalyzer::calculate_base_search_result(const std::string& search_param) {
     }
 }
 
-float
-HGraphAnalyzer::GetQuantizationError(const std::string& search_param) {
+std::tuple<float, float>
+HGraphAnalyzer::get_base_quantization_result(const std::string& search_param) {
     calculate_base_search_result(search_param);
     if (not hgraph_->use_reorder_) {
-        return 0.0F;
+        return {0.0F, 0.0F};
     }
-    return std::get<0>(calculate_quantization_result(
-        base_sample_datas_, base_sample_ids_, base_search_result_, this->base_sample_size_));
+    if (not base_quantization_cached_ or base_quantization_param_ != search_param) {
+        base_quantization_result_ = calculate_quantization_result(
+            base_sample_datas_, base_sample_ids_, base_search_result_, this->base_sample_size_);
+        base_quantization_param_ = search_param;
+        base_quantization_cached_ = true;
+    }
+    return base_quantization_result_;
+}
+
+std::tuple<float, float>
+HGraphAnalyzer::get_query_quantization_result(const std::string& search_param) {
+    calculate_query_search_result(search_param);
+    if (not hgraph_->use_reorder_) {
+        return {0.0F, 0.0F};
+    }
+    if (not query_quantization_cached_ or query_quantization_param_ != search_param) {
+        query_quantization_result_ = calculate_quantization_result(
+            query_sample_datas_, query_sample_ids_, query_search_result_, this->query_sample_size_);
+        query_quantization_param_ = search_param;
+        query_quantization_cached_ = true;
+    }
+    return query_quantization_result_;
+}
+
+float
+HGraphAnalyzer::GetQuantizationError(const std::string& search_param) {
+    return std::get<0>(get_base_quantization_result(search_param));
 }
 
 std::tuple<float, float>
@@ -549,12 +1289,7 @@ HGraphAnalyzer::calculate_quantization_result(
 
 float
 HGraphAnalyzer::GetQuantizationInversionRatio(const std::string& search_param) {
-    calculate_base_search_result(search_param);
-    if (not hgraph_->use_reorder_) {
-        return 0.0F;
-    }
-    return std::get<1>(calculate_quantization_result(
-        base_sample_datas_, base_sample_ids_, base_search_result_, this->base_sample_size_));
+    return std::get<1>(get_base_quantization_result(search_param));
 }
 
 bool
@@ -582,6 +1317,8 @@ HGraphAnalyzer::SetQuery(const DatasetPtr& query) {
         query_ground_truth_.clear();
         query_search_result_.clear();
     }
+    query_quantization_cached_ = false;
+    query_quantization_param_.clear();
     groundtruth_exclusions_.clear();
     query_sample_size_ = query->GetNumElements();
     query_sample_ids_.resize(query_sample_size_);
@@ -603,14 +1340,16 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
                                       UnorderedMap<InnerIdType, DistHeapPtr>& ground_truth,
                                       uint32_t sample_size,
                                       const FilterPtr& filter,
-                                      const DatasetPtr& exact_base) {
+                                      const DatasetPtr& exact_base,
+                                      const Vector<uint8_t>* removed_mask,
+                                      Vector<float>* capture_q0_distances) {
     if (not ground_truth.empty()) {
         return;
     }
     const auto candidate_count = exact_base == nullptr
                                      ? this->total_count_
                                      : static_cast<uint64_t>(exact_base->GetNumElements());
-    if (candidate_count == 0) {
+    if (candidate_count == 0 or sample_size == 0) {
         for (uint64_t i = 0; i < sample_size; ++i) {
             ground_truth.insert(
                 {sample_ids[i], std::make_shared<StandardHeap<true, false>>(allocator_, -1)});
@@ -624,58 +1363,244 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
     // leaving a single inner product in the inner loop. Normalize maps a zero row to zeros.
     const bool cosine_metric = hgraph_->metric_ != MetricType::METRIC_TYPE_L2SQR and
                                hgraph_->metric_ != MetricType::METRIC_TYPE_IP;
-    std::vector<float> query_buffer(dim_);
-    std::vector<float> normalized_query(dim_);
     const auto* base_vectors = exact_base == nullptr ? nullptr : exact_base->GetFloat32Vectors();
     std::vector<float> normalized_bases;
-    if (exact_base != nullptr and cosine_metric) {
+    std::vector<float> exact_queries;
+    if (exact_base != nullptr) {
         const auto dim = static_cast<uint64_t>(dim_);
-        normalized_bases.resize(candidate_count * dim);
-        for (uint64_t j = 0; j < candidate_count; ++j) {
-            generic::Normalize(base_vectors + j * dim, normalized_bases.data() + j * dim, dim);
+        if (cosine_metric) {
+            normalized_bases.resize(candidate_count * dim);
+            for (uint64_t j = 0; j < candidate_count; ++j) {
+                generic::Normalize(base_vectors + j * dim, normalized_bases.data() + j * dim, dim);
+            }
+            base_vectors = normalized_bases.data();
         }
-        base_vectors = normalized_bases.data();
-    }
-    Vector<float> distances_array(exact_base == nullptr ? this->total_count_ : 0, allocator_);
-    Vector<InnerIdType> ids_array(exact_base == nullptr ? this->total_count_ : 0, allocator_);
-    std::iota(ids_array.begin(), ids_array.end(), 0);
-    FlattenInterfacePtr codes = exact_base == nullptr ? select_precise_codes() : nullptr;
-    for (uint64_t i = 0; i < sample_size; ++i) {
-        if (i % 10 == 0) {
-            logger::info("calculate groundtruth for sample {} of {}", i, i + 10);
-        }
-        const auto* sample = sample_datas.data() + i * dim_;
-        const float* query_for_exact = nullptr;
-        if (exact_base != nullptr) {
-            sample_to_float(sample, query_buffer.data());
-            query_for_exact = query_buffer.data();
+        exact_queries.resize(static_cast<uint64_t>(sample_size) * dim);
+        std::vector<float> query_buffer(dim);
+        for (uint64_t q = 0; q < sample_size; ++q) {
+            const auto* sample = sample_datas.data() + q * dim;
             if (cosine_metric) {
-                generic::Normalize(query_buffer.data(), normalized_query.data(), dim_);
-                query_for_exact = normalized_query.data();
-            }
-        } else {
-            auto comp = codes->FactoryComputer(sample);
-            codes->Query(distances_array.data(), comp, ids_array.data(), candidate_count);
-        }
-        DistHeapPtr groundtruth = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
-        for (uint64_t j = 0; j < candidate_count; ++j) {
-            // `filter` is the inner-id filter the search builds, so deleted vectors and
-            // extra-info filters reject the same candidates on both sides.
-            if (filter != nullptr and not filter->CheckValid(static_cast<int64_t>(j))) {
-                continue;
-            }
-            const float dist = exact_base == nullptr
-                                   ? distances_array[j]
-                                   : exact_distance(query_for_exact,
-                                                    base_vectors + j * static_cast<uint64_t>(dim_));
-            if (groundtruth->Size() < effective_topk) {
-                groundtruth->Push({dist, j});
-            } else if (dist < groundtruth->Top().first) {
-                groundtruth->Push({dist, j});
-                groundtruth->Pop();
+                sample_to_float(sample, query_buffer.data());
+                generic::Normalize(query_buffer.data(), exact_queries.data() + q * dim, dim);
+            } else {
+                sample_to_float(sample, exact_queries.data() + q * dim);
             }
         }
-        ground_truth.insert({sample_ids[i], groundtruth});
+    }
+
+    FlattenInterfacePtr codes = exact_base == nullptr ? select_precise_codes() : nullptr;
+    constexpr uint64_t kBlockSize = 4096;
+    constexpr uint64_t kQueryTileSize = 16;
+    // Reader-backed FlattenDataCell::Query may dispatch AsyncRead callbacks onto the same index
+    // pool; keep non-in-memory scans inline on the caller thread so pool workers cannot deadlock.
+    const bool codes_parallel_safe = exact_base != nullptr or codes->InMemory();
+    const bool allow_parallel = (filter == nullptr) and codes_parallel_safe;
+    const uint64_t workers =
+        allow_parallel ? get_parallel_worker_count(candidate_count, kBlockSize * 2) : 1;
+
+    auto push_candidate = [effective_topk](const DistHeapPtr& heap, float dist, InnerIdType id) {
+        if (std::isnan(dist)) {
+            return;
+        }
+        if (heap->Size() < effective_topk) {
+            heap->Push({dist, id});
+        } else if (dist < heap->Top().first) {
+            heap->Push({dist, id});
+            heap->Pop();
+        }
+    };
+
+    const bool has_removed_mask =
+        removed_mask != nullptr and removed_mask->size() == candidate_count;
+    const bool capture_q0 = exact_base == nullptr and capture_q0_distances != nullptr and
+                            capture_q0_distances->size() == candidate_count;
+    const auto dim = static_cast<uint64_t>(dim_);
+
+    // Tile queries so both serial and parallel paths hold at most kQueryTileSize query computers
+    // and worker heaps at once, bounding memory even for large AnalyzeIndexBySearch query batches.
+    for (uint64_t q_begin = 0; q_begin < sample_size; q_begin += kQueryTileSize) {
+        const uint64_t tile_len = std::min<uint64_t>(kQueryTileSize, sample_size - q_begin);
+
+        if (workers <= 1) {
+            std::vector<DistHeapPtr> heaps(tile_len);
+            std::vector<ComputerInterfacePtr> comps;
+            if (exact_base == nullptr) {
+                comps.reserve(tile_len);
+            }
+            for (uint64_t t = 0; t < tile_len; ++t) {
+                const uint64_t q = q_begin + t;
+                heaps[t] = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
+                if (exact_base == nullptr) {
+                    comps.push_back(codes->FactoryComputer(sample_datas.data() + q * dim));
+                }
+            }
+
+            Vector<InnerIdType> ids_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
+            Vector<float> dists_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
+
+            for (uint64_t block_begin = 0; block_begin < candidate_count;
+                 block_begin += kBlockSize) {
+                const uint64_t block_end =
+                    std::min<uint64_t>(block_begin + kBlockSize, candidate_count);
+                const uint64_t block_len = block_end - block_begin;
+                if (exact_base == nullptr) {
+                    for (uint64_t k = 0; k < block_len; ++k) {
+                        ids_block[k] = static_cast<InnerIdType>(block_begin + k);
+                    }
+                }
+                for (uint64_t t = 0; t < tile_len; ++t) {
+                    const uint64_t q = q_begin + t;
+                    if (exact_base == nullptr) {
+                        codes->Query(dists_block.data(), comps[t], ids_block.data(), block_len);
+                        if (q == 0 and capture_q0) {
+                            std::memcpy(capture_q0_distances->data() + block_begin,
+                                        dists_block.data(),
+                                        block_len * sizeof(float));
+                        }
+                        for (uint64_t k = 0; k < block_len; ++k) {
+                            const uint64_t j = block_begin + k;
+                            if (has_removed_mask and (*removed_mask)[j] != 0U) {
+                                continue;
+                            }
+                            if (filter != nullptr and
+                                not filter->CheckValid(static_cast<int64_t>(j))) {
+                                continue;
+                            }
+                            push_candidate(heaps[t], dists_block[k], static_cast<InnerIdType>(j));
+                        }
+                    } else {
+                        const float* query_vec = exact_queries.data() + q * dim;
+                        for (uint64_t j = block_begin; j < block_end; ++j) {
+                            if (has_removed_mask and (*removed_mask)[j] != 0U) {
+                                continue;
+                            }
+                            if (filter != nullptr and
+                                not filter->CheckValid(static_cast<int64_t>(j))) {
+                                continue;
+                            }
+                            const float dist = exact_distance(query_vec, base_vectors + j * dim);
+                            push_candidate(heaps[t], dist, static_cast<InnerIdType>(j));
+                        }
+                    }
+                }
+            }
+            for (uint64_t t = 0; t < tile_len; ++t) {
+                ground_truth.insert({sample_ids[q_begin + t], heaps[t]});
+            }
+            continue;
+        }
+
+        // Parallel candidate-blocked scan for the current query tile.
+        std::vector<std::vector<DistHeapPtr>> worker_heaps(workers);
+        for (uint64_t w = 0; w < workers; ++w) {
+            worker_heaps[w].resize(tile_len);
+            for (uint64_t t = 0; t < tile_len; ++t) {
+                worker_heaps[w][t] = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
+            }
+        }
+
+        std::atomic<uint64_t> next_block{0};
+        {
+            std::vector<std::future<void>> futures;
+            futures.reserve(workers);
+            FutureJoinGuard guard(futures);
+            for (uint64_t w = 0; w < workers; ++w) {
+                futures.emplace_back(hgraph_->thread_pool_->GeneralEnqueue([&, w]() {
+                    std::vector<ComputerInterfacePtr> comps;
+                    if (exact_base == nullptr) {
+                        comps.reserve(tile_len);
+                        for (uint64_t t = 0; t < tile_len; ++t) {
+                            const uint64_t q = q_begin + t;
+                            comps.push_back(codes->FactoryComputer(sample_datas.data() + q * dim));
+                        }
+                    }
+                    Vector<InnerIdType> ids_block(exact_base == nullptr ? kBlockSize : 0,
+                                                  allocator_);
+                    Vector<float> dists_block(exact_base == nullptr ? kBlockSize : 0, allocator_);
+                    auto& local_heaps = worker_heaps[w];
+
+                    while (true) {
+                        const uint64_t block_begin =
+                            next_block.fetch_add(kBlockSize, std::memory_order_relaxed);
+                        if (block_begin >= candidate_count) {
+                            break;
+                        }
+                        const uint64_t block_end =
+                            std::min<uint64_t>(block_begin + kBlockSize, candidate_count);
+                        const uint64_t block_len = block_end - block_begin;
+                        if (exact_base == nullptr) {
+                            for (uint64_t k = 0; k < block_len; ++k) {
+                                ids_block[k] = static_cast<InnerIdType>(block_begin + k);
+                            }
+                        }
+                        for (uint64_t t = 0; t < tile_len; ++t) {
+                            const uint64_t q = q_begin + t;
+                            if (exact_base == nullptr) {
+                                codes->Query(
+                                    dists_block.data(), comps[t], ids_block.data(), block_len);
+                                if (q == 0 and capture_q0) {
+                                    std::memcpy(capture_q0_distances->data() + block_begin,
+                                                dists_block.data(),
+                                                block_len * sizeof(float));
+                                }
+                                for (uint64_t k = 0; k < block_len; ++k) {
+                                    const uint64_t j = block_begin + k;
+                                    if (has_removed_mask and (*removed_mask)[j] != 0U) {
+                                        continue;
+                                    }
+                                    push_candidate(local_heaps[t],
+                                                   dists_block[k],
+                                                   static_cast<InnerIdType>(j));
+                                }
+                            } else {
+                                const float* query_vec = exact_queries.data() + q * dim;
+                                for (uint64_t j = block_begin; j < block_end; ++j) {
+                                    if (has_removed_mask and (*removed_mask)[j] != 0U) {
+                                        continue;
+                                    }
+                                    const float dist =
+                                        exact_distance(query_vec, base_vectors + j * dim);
+                                    push_candidate(
+                                        local_heaps[t], dist, static_cast<InnerIdType>(j));
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            guard.JoinAll();
+        }
+
+        std::vector<std::pair<float, InnerIdType>> combined;
+        for (uint64_t t = 0; t < tile_len; ++t) {
+            combined.clear();
+            uint64_t total_entries = 0;
+            for (uint64_t w = 0; w < workers; ++w) {
+                total_entries += worker_heaps[w][t]->Size();
+            }
+            combined.reserve(total_entries);
+            for (uint64_t w = 0; w < workers; ++w) {
+                const auto& local = worker_heaps[w][t];
+                const auto* data = local->GetData();
+                for (uint64_t idx = 0; idx < local->Size(); ++idx) {
+                    combined.emplace_back(data[idx].first, data[idx].second);
+                }
+            }
+            std::sort(combined.begin(), combined.end(), [](const auto& lhs, const auto& rhs) {
+                if (lhs.first < rhs.first) {
+                    return true;
+                }
+                if (rhs.first < lhs.first) {
+                    return false;
+                }
+                return lhs.second < rhs.second;
+            });
+            DistHeapPtr merged = std::make_shared<StandardHeap<true, false>>(allocator_, -1);
+            for (const auto& entry : combined) {
+                push_candidate(merged, entry.first, entry.second);
+            }
+            ground_truth.insert({sample_ids[q_begin + t], merged});
+        }
     }
 }
 
@@ -936,22 +1861,12 @@ HGraphAnalyzer::calculate_search_result(const Vector<float>& sample_datas,
 
 float
 HGraphAnalyzer::GetQueryQuantizationError(const std::string& search_param) {
-    calculate_query_search_result(search_param);
-    if (not hgraph_->use_reorder_) {
-        return 0.0F;
-    }
-    return std::get<0>(calculate_quantization_result(
-        query_sample_datas_, query_sample_ids_, query_search_result_, this->query_sample_size_));
+    return std::get<0>(get_query_quantization_result(search_param));
 }
 
 float
 HGraphAnalyzer::GetQueryQuantizationInversionRatio(const std::string& search_param) {
-    calculate_query_search_result(search_param);
-    if (not hgraph_->use_reorder_) {
-        return 0.0F;
-    }
-    return std::get<1>(calculate_quantization_result(
-        query_sample_datas_, query_sample_ids_, query_search_result_, this->query_sample_size_));
+    return std::get<1>(get_query_quantization_result(search_param));
 }
 
 std::optional<float>
@@ -1431,7 +2346,8 @@ HGraphAnalyzer::GetStats() {
         SetAnalysisReference(stats, analysis_reference::kNone);
         return stats;
     }
-    stats["avg_distance_base"].SetFloat(GetBaseAvgDistance());
+    // Run fused graph structure (BFS + degree) before base groundtruth / duplicate sieve so
+    // their temporary buffers do not overlap in peak memory.
     auto components = GetComponentCount();
     stats["connect_components"].SetUint64(components.size());
     stats["maximal_component_size"].SetInt(
@@ -1441,6 +2357,7 @@ HGraphAnalyzer::GetStats() {
     stats["in_degree_distribution"].SetVector<uint32_t>(count_in_degree);
     stats["out_degree_distribution"].SetVector<uint32_t>(count_out_degree);
     stats["average_degree"].SetFloat(avg_degree);
+    stats["avg_distance_base"].SetFloat(GetBaseAvgDistance());
     stats["duplicate_ratio"].SetFloat(GetDuplicateRatio());
     stats["proximity_recall_neighbor"].SetFloat(GetNeighborRecall());
     stats["quantization_bias_ratio"].SetFloat(GetQuantizationError(search_params_));
@@ -1503,30 +2420,43 @@ HGraphAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
 
 std::tuple<std::vector<uint32_t>, std::vector<uint32_t>, float>
 HGraphAnalyzer::GetDegreeDistribution() {
-    Vector<uint32_t> in_degree(this->total_count_, allocator_);
-    Vector<uint32_t> out_degree(this->total_count_, allocator_);
+    if (not sieve_duplicates_computed_) {
+        ensure_graph_structure();
+        return {cached_in_degree_distribution_,
+                cached_out_degree_distribution_,
+                cached_average_degree_};
+    }
+
+    Vector<uint32_t> in_degree(this->total_count_, 0U, allocator_);
+    Vector<uint32_t> out_degree(this->total_count_, 0U, allocator_);
+    auto max_degree = hgraph_->bottom_graph_->maximum_degree_;
+    Vector<InnerIdType> neighbors(allocator_);
+    neighbors.reserve(static_cast<uint64_t>(max_degree) + 1);
     for (InnerIdType i = 0; i < this->total_count_; ++i) {
-        Vector<InnerIdType> neighbors(allocator_);
+        neighbors.clear();
         hgraph_->bottom_graph_->GetNeighbors(i, neighbors);
-        out_degree[i] = neighbors.size();
+        out_degree[i] = static_cast<uint32_t>(neighbors.size());
         for (const auto& nb : neighbors) {
-            in_degree[nb]++;
+            if (nb < this->total_count_) {
+                in_degree[nb]++;
+            }
         }
     }
-    auto max_degree = hgraph_->bottom_graph_->maximum_degree_;
-    std::vector<uint32_t> count_in_degree(max_degree + 1);
-    std::vector<uint32_t> count_out_degree(max_degree + 1);
+    std::vector<uint32_t> count_in_degree(static_cast<uint64_t>(max_degree) + 1);
+    std::vector<uint32_t> count_out_degree(static_cast<uint64_t>(max_degree) + 1);
     uint64_t total_degree = 0;
     uint64_t valid_id_count = 0;
     for (InnerIdType i = 0; i < this->total_count_; ++i) {
-        if (not is_duplicate_ids_[i]) {
+        if (i >= is_duplicate_ids_.size() or not is_duplicate_ids_[i]) {
             count_in_degree[std::min(in_degree[i], max_degree)]++;
             count_out_degree[std::min(out_degree[i], max_degree)]++;
             total_degree += in_degree[i];
             valid_id_count++;
         }
     }
-    auto avg_degree = static_cast<float>(total_degree) / static_cast<float>(valid_id_count);
+    auto avg_degree = valid_id_count == 0
+                          ? 0.0F
+                          : static_cast<float>(total_degree) / static_cast<float>(valid_id_count);
     return {count_in_degree, count_out_degree, avg_degree};
 }
 

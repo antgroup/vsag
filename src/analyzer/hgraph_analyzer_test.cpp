@@ -2033,3 +2033,155 @@ TEST_CASE("HGraph missed-recall analysis reads causes from the bottom-layer pool
         }
     }
 }
+
+
+TEST_CASE("HGraph GetStats preserves structural parity across single and multi-thread execution",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t unique_count = 35500;
+    constexpr int64_t dup_count = 500;
+    constexpr int64_t total_count = unique_count + dup_count;
+    constexpr int64_t delete_count = 500;
+
+    // Use >32,768 vectors to exercise parallel BFS frontiers, parallel candidate-block
+    // groundtruth, and parallel sample sort in GetDuplicateRatio().
+    auto vectors = make_uniform_vectors(static_cast<uint64_t>(unique_count), dim, 101);
+    vectors.resize(static_cast<uint64_t>(total_count) * static_cast<uint64_t>(dim));
+    for (int64_t i = 0; i < dup_count; ++i) {
+        const auto src_offset = static_cast<uint64_t>(i * 17) * static_cast<uint64_t>(dim);
+        const auto dst_offset =
+            static_cast<uint64_t>(unique_count + i) * static_cast<uint64_t>(dim);
+        std::copy_n(vectors.data() + src_offset, dim, vectors.data() + dst_offset);
+    }
+
+    const std::string base_cfg =
+        R"("max_degree":16,"ef_construction":64,"base_quantization_type":"sq8",)"
+        R"("precise_quantization_type":"fp32","use_reorder":true,"graph_type":"pipnn")";
+
+    auto index_mt = make_param_index(dim, base_cfg + R"(,"build_thread_count":8)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, total_count, dim, ids);
+    REQUIRE(index_mt->Train(base).has_value());
+    REQUIRE(index_mt->Build(base).has_value());
+
+    // Serialize into an identical topology backed by a 1-thread index, then apply identical
+    // removals to both so single-thread and multi-thread GetStats() run on the exact same state.
+    auto serialized = index_mt->Serialize();
+    REQUIRE(serialized.has_value());
+    auto index_st = make_param_index(dim, base_cfg + R"(,"build_thread_count":1)");
+    REQUIRE(index_st->Deserialize(serialized.value()).has_value());
+
+    for (int64_t i = 0; i < delete_count; ++i) {
+        REQUIRE(index_mt->Remove(i * 5).has_value());
+        REQUIRE(index_st->Remove(i * 5).has_value());
+    }
+
+    const auto stats_st = nlohmann::json::parse(index_st->GetStats());
+    const auto stats_mt = nlohmann::json::parse(index_mt->GetStats());
+    const auto stats_mt_repeat = nlohmann::json::parse(index_mt->GetStats());
+
+    for (const auto& stats : {stats_st, stats_mt, stats_mt_repeat}) {
+        REQUIRE(stats["total_count"].get<int64_t>() == total_count);
+        REQUIRE(stats["deleted_count"].get<int64_t>() == delete_count);
+        REQUIRE(stats["connect_components"].get<uint64_t>() >= 1);
+        REQUIRE(stats["maximal_component_size"].get<int64_t>() > 0);
+        REQUIRE(stats["average_degree"].get<float>() > 0.0F);
+        REQUIRE(stats["duplicate_ratio"].get<float>() ==
+                Catch::Approx(static_cast<float>(dup_count) / static_cast<float>(total_count))
+                    .margin(1e-4F));
+        REQUIRE(std::isfinite(stats["avg_distance_base"].get<float>()));
+        REQUIRE(stats["recall_base"].get<float>() >= 0.0F);
+        REQUIRE(stats["recall_base"].get<float>() <= 1.0F);
+        REQUIRE(stats["proximity_recall_neighbor"].get<float>() >= 0.0F);
+        REQUIRE(stats["proximity_recall_neighbor"].get<float>() <= 1.0F);
+        REQUIRE(stats["quantization_bias_ratio"].get<float>() >= 0.0F);
+        REQUIRE(stats["quantization_inversion_count_rate"].get<float>() >= 0.0F);
+        REQUIRE(stats["quantization_inversion_count_rate"].get<float>() <= 1.0F);
+    }
+
+    REQUIRE(stats_mt["connect_components"] == stats_st["connect_components"]);
+    REQUIRE(stats_mt["maximal_component_size"] == stats_st["maximal_component_size"]);
+    REQUIRE(stats_mt["in_degree_distribution"] == stats_st["in_degree_distribution"]);
+    REQUIRE(stats_mt["out_degree_distribution"] == stats_st["out_degree_distribution"]);
+    REQUIRE(stats_mt["average_degree"].get<float>() ==
+            Catch::Approx(stats_st["average_degree"].get<float>()).epsilon(1e-6F));
+    REQUIRE(stats_mt["duplicate_ratio"].get<float>() ==
+            Catch::Approx(stats_st["duplicate_ratio"].get<float>()).margin(1e-5F));
+
+    // Mutate after GetStats() and verify no stale analysis state persists.
+    for (int64_t i = delete_count; i < delete_count + 50; ++i) {
+        REQUIRE(index_mt->Remove(i * 5).has_value());
+    }
+    const auto extra_vec = make_uniform_vectors(4, dim, 202);
+    std::vector<int64_t> extra_ids = {total_count + 100,
+                                      total_count + 101,
+                                      total_count + 102,
+                                      total_count + 103};
+    auto extra_ds = vsag::Dataset::Make();
+    extra_ds->NumElements(4)
+        ->Dim(dim)
+        ->Ids(extra_ids.data())
+        ->Float32Vectors(extra_vec.data())
+        ->Owner(false);
+    REQUIRE(index_mt->Add(extra_ds).has_value());
+
+    const auto stats_after = nlohmann::json::parse(index_mt->GetStats());
+    REQUIRE(stats_after["total_count"].get<int64_t>() == total_count + 4);
+    REQUIRE(stats_after["deleted_count"].get<int64_t>() == delete_count + 50);
+}
+
+TEST_CASE("HGraph GetStats handles support_duplicate with overlapping deletions across threads",
+          "[ut][analyzer][hgraph]") {
+    constexpr int64_t dim = 16;
+    constexpr int64_t unique_count = 3500;
+    constexpr int64_t dup_count = 300;
+    constexpr int64_t total_count = unique_count + dup_count;
+
+    auto vectors = make_uniform_vectors(static_cast<uint64_t>(unique_count), dim, 303);
+    vectors.resize(static_cast<uint64_t>(total_count) * static_cast<uint64_t>(dim));
+    for (int64_t i = 0; i < dup_count; ++i) {
+        const auto src_offset = static_cast<uint64_t>(i * 7) * static_cast<uint64_t>(dim);
+        const auto dst_offset =
+            static_cast<uint64_t>(unique_count + i) * static_cast<uint64_t>(dim);
+        std::copy_n(vectors.data() + src_offset, dim, vectors.data() + dst_offset);
+    }
+
+    const std::string cfg =
+        R"("max_degree":16,"ef_construction":64,"base_quantization_type":"fp16",)"
+        R"("precise_quantization_type":"fp32","use_reorder":true,"support_duplicate":true)";
+
+    auto index_mt = make_param_index(dim, cfg + R"(,"build_thread_count":4)");
+    std::vector<int64_t> ids;
+    auto base = make_dataset(vectors, total_count, dim, ids);
+    REQUIRE(index_mt->Build(base).has_value());
+
+    auto serialized = index_mt->Serialize();
+    REQUIRE(serialized.has_value());
+    auto index_st = make_param_index(dim, cfg + R"(,"build_thread_count":1)");
+    REQUIRE(index_st->Deserialize(serialized.value()).has_value());
+    auto index_mt_copy = make_param_index(dim, cfg + R"(,"build_thread_count":4)");
+    REQUIRE(index_mt_copy->Deserialize(serialized.value()).has_value());
+
+    // Delete both unique nodes and duplicate nodes so the state mask covers overlapping bits.
+    for (int64_t i = 0; i < 40; ++i) {
+        REQUIRE(index_mt_copy->Remove(i * 3).has_value());
+        REQUIRE(index_mt_copy->Remove(unique_count + i).has_value());
+        REQUIRE(index_st->Remove(i * 3).has_value());
+        REQUIRE(index_st->Remove(unique_count + i).has_value());
+    }
+
+    const auto stats_st = nlohmann::json::parse(index_st->GetStats());
+    const auto stats_mt = nlohmann::json::parse(index_mt_copy->GetStats());
+
+    REQUIRE(stats_mt["total_count"] == stats_st["total_count"]);
+    REQUIRE(stats_mt["deleted_count"] == stats_st["deleted_count"]);
+    REQUIRE(stats_mt["connect_components"] == stats_st["connect_components"]);
+    REQUIRE(stats_mt["maximal_component_size"] == stats_st["maximal_component_size"]);
+    REQUIRE(stats_mt["in_degree_distribution"] == stats_st["in_degree_distribution"]);
+    REQUIRE(stats_mt["out_degree_distribution"] == stats_st["out_degree_distribution"]);
+    REQUIRE(stats_mt["average_degree"].get<float>() ==
+            Catch::Approx(stats_st["average_degree"].get<float>()).epsilon(1e-6F));
+    REQUIRE(stats_mt["duplicate_ratio"].get<float>() ==
+            Catch::Approx(stats_st["duplicate_ratio"].get<float>()).epsilon(1e-6F));
+    REQUIRE(stats_mt["duplicate_ratio"].get<float>() > 0.0F);
+}
