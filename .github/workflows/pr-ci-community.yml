@@ -666,10 +666,11 @@ jobs:
           echo leak:libgomp.so >> omp.supp
           export LSAN_OPTIONS=suppressions=omp.supp
           chmod +x ./build/tests/unittests ./build/tools/eval/eval_dataset_test \
-            ./build/tools/autotune/autotune_test
+            ./build/tools/autotune/autotune_test ./build/tools/profile_dataset/profile_dataset_test
           ./scripts/testing/test_parallel_by_name.sh unittests '~[daily]~[nightly_matrix]'
           ./build/tools/eval/eval_dataset_test -d yes 2>&1 | tee ./log/eval_dataset_test.log
           ./build/tools/autotune/autotune_test -d yes 2>&1 | tee ./log/autotune_test.log
+          ./build/tools/profile_dataset/profile_dataset_test -d yes 2>&1 | tee ./log/profile_dataset_test.log
       - name: Test evaluation query preparation
         id: query-split-tests
         shell: bash
@@ -709,7 +710,8 @@ jobs:
             --expected-catch2-abort-runs 5 \
             --catch2-log "./log/eval_dataset_test.log" \
             --catch2-log "./log/autotune_test.log" \
-            --expected-catch2-runs 2 \
+            --catch2-log "./log/profile_dataset_test.log" \
+            --expected-catch2-runs 3 \
             --unittest-log "$RUNNER_TEMP/query-split-ut.log" \
             --expected-unittest-runs 1 \
             --output "$RUNNER_TEMP/pr-ci-counts-community-unittests.json"

@@ -43,6 +43,8 @@
 - [User-Defined IO](advanced/user_defined_io.md)
 - [Extensibility](advanced/extensibility.md)
 - [Compatibility Check Tool](resources/check_compatibility.md)
+- [Dataset Profiling Tool](resources/profile_dataset.md)
+  - [Technical Report](resources/profile_dataset_design.md)
 
 # Reference Manual
 

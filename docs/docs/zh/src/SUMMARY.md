@@ -43,6 +43,8 @@
 - [用户自定义 IO](advanced/user_defined_io.md)
 - [可扩展性](advanced/extensibility.md)
 - [兼容性检查工具](resources/check_compatibility.md)
+- [数据集特征分析工具](resources/profile_dataset.md)
+  - [技术报告](resources/profile_dataset_design.md)
 
 # 参考手册
 
