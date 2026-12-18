@@ -218,7 +218,7 @@ void AttachSparseMetadata(const vsag::DatasetPtr& base, const vsag::DatasetPtr& 
 
 ## 搜索参数
 
-检索参数传入 `"sindi_v2"` 子对象；与 `"sindi_v2"` 平级的可选顶层浮点键 `"threshold"` 用于丢弃 `KnnSearch` 中最终距离超过该上限的结果。共享解析器虽接受 `parallelism`、`factor` 与 `enable_reorder`，但 SINDI_V2 忽略这三项（是否精排由构建时的 `use_reorder` 决定）。
+检索参数传入 `"sindi_v2"` 子对象；与 `"sindi_v2"` 平级的可选顶层浮点键 `"threshold"` 用于丢弃 `KnnSearch` 中最终距离超过该上限的结果。共享解析器接受的 `parallelism`、`factor`、`enable_reorder` 以及旧版兼容键 `use_term_lists_heap_insert` 均被接受但忽略（是否精排由构建时的 `use_reorder` 决定，入堆策略自动自适应）。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |

@@ -68,7 +68,6 @@
 - [C API](guide/c_api.md)
 - [Node.js / TypeScript（vsag）](api/typescript.md)
 - [VSAG Lite（实验性）](development/lite_first.md)
-  - [Lite RaBitQ 设计](development/lite_rabitq_design.md)
 
 # 架构、贡献与项目资源
 
@@ -82,8 +81,8 @@
 - [使用 AI Agent 创建 Issue](resources/filing_issues_with_agent.md)
 - [FAQ 常见问题](resources/faq.md)
 - [版本日志](resources/release_notes.md)
+  - [VSAG 1.1](resources/release_notes/v1.1.md)
   - [VSAG 1.0](resources/release_notes/v1.0.md)
-- [VSAG 1.0 历史路线图](resources/roadmap_2025.md)
 - [科研论文](resources/research_papers.md)
 - [关联项目](resources/related_projects.md)
 - [开源社区](resources/community.md)

@@ -1674,78 +1674,185 @@ Source: https://vsag.io/docs/en/advanced/extra_info.md | [Tier 2 - Specialized] 
 
 # Extra Info
 
-`extra_info` is a fixed-size, opaque per-vector byte payload stored alongside vectors inside
-the index. It lets you keep small pieces of non-vector metadata, such as timestamps, category ids,
-permission tags, or application-specific fields, right next to the vectors, so you can:
+`extra_info` stores a fixed-size byte payload next to each vector inside the index. Use it to keep small per-vector metadata such as category ids, timestamps, or permission tags, read it back by id or with search results, update it in place, and filter on it during search.
 
-- Retrieve metadata by vector id without a separate KV store.
-- Update a vector's metadata in place without re-inserting the vector.
-- Filter candidates during search using your own metadata instead of post-filtering results.
+| At a glance | Summary |
+| --- | --- |
+| Enable with | Top-level build key `extra_info_size`: payload bytes per vector, fixed when the index is created |
+| Full support | [HGraph](../indexes/hgraph.md), [LazyHGraph](../indexes/lazy_hgraph.md), and [BruteForce](../indexes/brute_force.md) |
+| Languages | C++17 and later only; `pyvsag` does not expose `extra_info` |
+| Public headers | `include/vsag/dataset.h`, `include/vsag/index.h`, `include/vsag/filter.h`, `include/vsag/index_features.h` |
+| Examples | `examples/cpp/320_feature_extra_info.cpp`, `examples/cpp/324_feature_lazy_hgraph_extra_info.cpp` |
+| Related | [Filtering and Hybrid Search](filtered_search.md), [Persistence and Loading](../scenarios/persistence.md) |
 
-The library treats the payload as raw bytes. You fully own its layout, serialization, and
-interpretation.
+## Index support
 
-## Index Support
+| Index | Store on `Build` / `Add` | `GetExtraInfoByIds` | `UpdateExtraInfo` | Payload in search results | `use_extra_info_filter` |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| [HGraph](../indexes/hgraph.md) (`"hgraph"`) | Yes | Yes | Yes | Yes | Yes |
+| [LazyHGraph](../indexes/lazy_hgraph.md) (`"lazy_hgraph"`) | Yes | Yes | Yes | Yes | Yes |
+| [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Yes | Yes | Yes | Yes | Yes |
+| [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Yes | Yes | Yes | Yes | No (1) |
+| [SINDI_V2](../indexes/sindi_v2.md) (`"sindi_v2"`) | Yes | Yes | No | No | No |
+| [IVF](../indexes/ivf.md) (`"ivf"`) | Yes | No | No | No | No |
+| [SINDI](../indexes/sindi.md) (`"sindi"`) `[Legacy]` | No (2) | No | No | No | No |
 
-Supported operations by index:
+1. Pyramid sets `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`, but its search does not read `use_extra_info_filter`. A `vsag::Filter` passed to Pyramid receives ids through `CheckValid(int64_t)`.
+2. Creating a `sindi` index with `extra_info_size > 0` fails with `INVALID_ARGUMENT`. Use `sindi_v2` when sparse vectors need a payload.
 
-- **HGraph**: store on Build/Add, `GetExtraInfoByIds`, `UpdateExtraInfo`,
-  `use_extra_info_filter`, and search-result extra info.
-- **LazyHGraph**: the same support as HGraph in both phases. The flat phase is served by
-  BruteForce, and after transition the graph phase is served by HGraph.
-- **BruteForce**: store on Build/Add, `GetExtraInfoByIds`, `UpdateExtraInfo`,
-  `use_extra_info_filter`, and search-result extra info.
-- **SINDI_V2**: store on Build/Add (serialized with the index) and `GetExtraInfoByIds`; no
-  update, extra-info filtering, or search-result extra info.
-- **IVF**: stores extra info on Build/Add, but does not expose retrieval, update, extra-info
-  filtering, or search-result extra info.
-- **SINDI**: does not support extra info; creating it with `extra_info_size > 0` fails with
-  `INVALID_ARGUMENT`. Use SINDI_V2 when sparse vectors need extra info.
+Indexes that support an operation set the matching capability flag when `extra_info_size > 0`. Check the flag with `index->CheckFeature(...)` before you call the operation:
 
-HGraph, LazyHGraph, and BruteForce advertise the related capability flags when
-`extra_info_size > 0`; SINDI_V2 advertises `SUPPORT_GET_EXTRA_INFO_BY_ID`. You can always check at runtime with `index->CheckFeature(...)`.
+| Capability flag | Meaning |
+| --- | --- |
+| `vsag::SUPPORT_GET_EXTRA_INFO_BY_ID` | `GetExtraInfoByIds` returns stored payloads. |
+| `vsag::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT` | `UpdateExtraInfo` replaces one payload and is thread-safe. |
+| `vsag::SUPPORT_KNN_SEARCH_WITH_EX_FILTER` | The index accepts `use_extra_info_filter` (see note 1 for Pyramid). |
 
-## Enabling Extra Info
+## Minimal working example
 
-Add the top-level integer field `extra_info_size` to the build parameters. The value is the size
-in bytes of the payload reserved per vector. Once an index is built, the size is fixed and is
-serialized together with the index.
+The following C++17 program builds an HGraph index with an 8-byte payload (`uint32_t` category id followed by a `uint32_t` timestamp), reads payloads by id, updates one payload, and runs a search that filters on the category id. `examples/cpp/320_feature_extra_info.cpp` is the full runnable version.
 
-```json
-{
-    "dtype": "float32",
-    "metric_type": "l2",
-    "dim": 128,
-    "extra_info_size": 12,
-    "index_param": {
-        "base_quantization_type": "sq8",
-        "max_degree": 26,
-        "ef_construction": 100
+```cpp
+#include <vsag/vsag.h>
+
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+// Caller-defined layout: bytes 0-3 hold the category id, bytes 4-7 hold a timestamp.
+constexpr int64_t kExtraInfoSize = 8;
+
+class CategoryFilter : public vsag::Filter {
+public:
+    CategoryFilter(uint32_t lo, uint32_t hi) : lo_(lo), hi_(hi) {
     }
-}
-```
 
-For LazyHGraph, `extra_info_size` is still a top-level field; the LazyHGraph-specific parameters
-stay in the `lazy_hgraph` object:
+    // Not called when use_extra_info_filter is true.
+    [[nodiscard]] bool
+    CheckValid(int64_t /*id*/) const override {
+        return true;
+    }
 
-```json
-{
-    "dtype": "float32",
-    "metric_type": "l2",
-    "dim": 128,
-    "extra_info_size": 12,
-    "lazy_hgraph": {
-        "transition_threshold": 1000,
-        "hgraph": {
+    // Receives the candidate's payload; return true to keep the candidate.
+    [[nodiscard]] bool
+    CheckValid(const char* data) const override {
+        uint32_t category_id = 0;
+        std::memcpy(&category_id, data, sizeof(category_id));
+        return category_id >= lo_ && category_id <= hi_;
+    }
+
+    [[nodiscard]] float
+    ValidRatio() const override {
+        return 0.5F;
+    }
+
+private:
+    uint32_t lo_;
+    uint32_t hi_;
+};
+
+int
+main() {
+    vsag::init();
+    const int64_t num_vectors = 1000;
+    const int64_t dim = 128;
+
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim);
+    std::vector<char> extra_infos(num_vectors * kExtraInfoSize);
+    std::mt19937 rng(47);
+    std::uniform_real_distribution<float> dist;
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+        const uint32_t category_id = static_cast<uint32_t>(i % 10) + 1;
+        const uint32_t timestamp = 1700000000U + static_cast<uint32_t>(i);
+        char* payload = extra_infos.data() + i * kExtraInfoSize;
+        std::memcpy(payload, &category_id, sizeof(category_id));
+        std::memcpy(payload + sizeof(category_id), &timestamp, sizeof(timestamp));
+    }
+    for (auto& value : vectors) {
+        value = dist(rng);
+    }
+
+    // Vector i's payload starts at byte offset i * kExtraInfoSize.
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->Float32Vectors(vectors.data())
+        ->ExtraInfos(extra_infos.data())
+        ->ExtraInfoSize(kExtraInfoSize)
+        ->Owner(false);
+
+    const std::string build_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128,
+        "extra_info_size": 8,
+        "index_param": {
             "base_quantization_type": "sq8",
             "max_degree": 26,
             "ef_construction": 100
         }
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", build_params).value();
+    if (!index->Build(base).has_value()) {
+        return 1;
     }
+
+    // Read payloads by id into a caller-owned buffer of count * kExtraInfoSize bytes.
+    if (index->CheckFeature(vsag::SUPPORT_GET_EXTRA_INFO_BY_ID)) {
+        const std::vector<int64_t> lookup_ids = {0, 1, 2};
+        const auto count = static_cast<int64_t>(lookup_ids.size());
+        std::vector<char> out(count * kExtraInfoSize);
+        if (!index->GetExtraInfoByIds(lookup_ids.data(), count, out.data()).has_value()) {
+            return 1;
+        }
+    }
+
+    // Replace the payload of one vector without touching the vector itself.
+    if (index->CheckFeature(vsag::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT)) {
+        int64_t id = 0;
+        std::vector<char> payload(kExtraInfoSize, 0);
+        const uint32_t new_category = 5;
+        std::memcpy(payload.data(), &new_category, sizeof(new_category));
+        auto update = vsag::Dataset::Make();
+        update->NumElements(1)
+            ->Ids(&id)
+            ->ExtraInfos(payload.data())
+            ->ExtraInfoSize(kExtraInfoSize)
+            ->Owner(false);
+        auto updated = index->UpdateExtraInfo(update);
+        if (!updated.has_value() || !updated.value()) {
+            return 1;
+        }
+    }
+
+    // Filter on payload bytes during traversal and read payloads from the result.
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    const std::string search_params = R"({
+        "hgraph": {"ef_search": 100, "use_extra_info_filter": true}
+    })";
+    vsag::FilterPtr filter = std::make_shared<CategoryFilter>(3, 7);
+    auto result = index->KnnSearch(query, 10, search_params, filter);
+    if (!result.has_value()) {
+        return 1;
+    }
+    const char* infos = result.value()->GetExtraInfos();
+    const int64_t info_size = result.value()->GetExtraInfoSize();
+    for (int64_t i = 0; infos != nullptr && i < result.value()->GetDim(); ++i) {
+        uint32_t category_id = 0;
+        std::memcpy(&category_id, infos + i * info_size, sizeof(category_id));
+        std::cout << result.value()->GetIds()[i] << " category=" << category_id << "\n";
+    }
+    return 0;
 }
 ```
-
-If `extra_info_size` is omitted or set to `0`, the feature is disabled.
 
 > Full reference: https://vsag.io/docs/en/advanced/extra_info.md
 
@@ -4650,7 +4757,7 @@ void AttachSparseMetadata(const vsag::DatasetPtr& base, const vsag::DatasetPtr& 
 
 ## Search parameters
 
-Pass search options under `"sindi_v2"`. An optional root-level `"threshold"` float (sibling of `"sindi_v2"`) discards `KnnSearch` candidates whose final distance exceeds that cutoff. Inherited keys `parallelism`, `factor`, and `enable_reorder` are accepted by the shared parser and ignored (`use_reorder` at build time controls reranking).
+Pass search options under `"sindi_v2"`. An optional root-level `"threshold"` float (sibling of `"sindi_v2"`) discards `KnnSearch` candidates whose final distance exceeds that cutoff. Inherited keys `parallelism`, `factor`, and `enable_reorder`, along with legacy `use_term_lists_heap_insert`, are accepted and ignored (`use_reorder` at build time controls reranking, and heap insertion adapts automatically).
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |

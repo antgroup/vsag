@@ -2,6 +2,8 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { checkDocSnippets, checkDocSnippetsSync } from './check-doc-snippets.mjs';
+import { checkParamTruth } from './check-param-truth.mjs';
 import { checkLlmsBundles } from './generate-llms-txt.mjs';
 import { validateDocSchemas } from './validate-doc-schemas.mjs';
 
@@ -11,65 +13,6 @@ export const DEFAULT_REPOSITORY_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '
 export const DOCS_ROOTS = ['docs/docs/en/src', 'docs/docs/zh/src'];
 export const BLOG_ROOTS = ['docs/blog/en/src', 'docs/blog/zh/src'];
 export const BOOK_ROOTS = [...DOCS_ROOTS, ...BLOG_ROOTS];
-
-export const STRICT_MIGRATED_PAGES = [
-    'README.md',
-    'guide/installation.md',
-    'guide/quickstart.md',
-    'guide/core_concepts.md',
-    'indexes/README.md',
-    'indexes/hgraph.md',
-    'indexes/ivf.md',
-    'indexes/sindi_v2.md',
-    'indexes/simq.md',
-    'indexes/lazy_hgraph.md',
-    'indexes/pyramid.md',
-    'indexes/brute_force.md',
-    'indexes/warp.md',
-    'indexes/sindi.md',
-    'indexes/adaptive_pruning.md',
-    'indexes/hgraph_mci_companion.md',
-    'indexes/enhance_graph.md',
-    'indexes/rpt_partition.md',
-    'advanced/filtered_search.md',
-    'scenarios/dense_search.md',
-    'scenarios/sparse_search.md',
-    'scenarios/multi_vector_search.md',
-    'scenarios/multi_tenant_search.md',
-    'scenarios/query_modes.md',
-    'scenarios/disk_search.md',
-    'scenarios/persistence.md',
-    'scenarios/index_lifecycle.md',
-    'tuning/selection_guide.md',
-    'tuning/autotune_and_eval.md',
-    'resources/autotune_api_v1.md',
-    'tuning/diagnostics.md',
-    'tuning/runtime_integration.md',
-    'quantization/README.md',
-    'quantization/fp32.md',
-    'quantization/fp16_bf16.md',
-    'quantization/sq.md',
-    'quantization/sq_uniform.md',
-    'quantization/rabitq.md',
-    'quantization/rabitq_split.md',
-    'quantization/pq.md',
-    'quantization/pqfs.md',
-    'quantization/saq.md',
-    'quantization/quantization_transform.md',
-    'api/README.md',
-    'api/factory_engine.md',
-    'api/index_class.md',
-    'api/dataset.md',
-    'api/search.md',
-    'api/serialization.md',
-    'api/resource.md',
-    'api/types.md',
-    'api/typescript.md',
-    'guide/pyvsag.md',
-    'guide/c_api.md',
-    'resources/index_parameters.md',
-    'development/lite_first.md'
-];
 
 export const VALID_DOC_TIERS = new Set(['1', '2', '3']);
 export const VALID_DOC_CATEGORIES = new Set(['guide', 'index', 'quantizer', 'api', 'project']);
@@ -859,34 +802,28 @@ export function checkReferencedRepositoryPaths({
     return errors;
 }
 
-export function checkStrictMigratedDocs({
-    repositoryRoot = DEFAULT_REPOSITORY_ROOT,
-    strictMigratedPages = STRICT_MIGRATED_PAGES
-} = {}) {
+export function checkDocsStyleAndMetadata({ repositoryRoot = DEFAULT_REPOSITORY_ROOT } = {}) {
     const errors = [];
     const [englishRelRoot, chineseRelRoot] = DOCS_ROOTS;
     const englishAbsRoot = path.join(repositoryRoot, englishRelRoot);
     const chineseAbsRoot = path.join(repositoryRoot, chineseRelRoot);
 
-    const strictPages = new Set(strictMigratedPages.map(page => toPosixPath(path.normalize(page))));
+    const allDocPages = new Set();
 
-    for (const [absRoot] of [
-        [englishAbsRoot, 'en'],
-        [chineseAbsRoot, 'zh']
-    ]) {
+    for (const absRoot of [englishAbsRoot, chineseAbsRoot]) {
+        if (!existsSync(absRoot)) {
+            continue;
+        }
         for (const file of markdownFiles(absRoot)) {
             const relPage = toPosixPath(path.relative(absRoot, file));
             if (relPage === 'SUMMARY.md') {
                 continue;
             }
-            const content = readFileSync(file, 'utf8');
-            if (hasDocMetadataComment(content)) {
-                strictPages.add(relPage);
-            }
+            allDocPages.add(relPage);
         }
     }
 
-    for (const relPage of [...strictPages].sort()) {
+    for (const relPage of [...allDocPages].sort()) {
         const enAbsPath = path.join(englishAbsRoot, relPage);
         const zhAbsPath = path.join(chineseAbsRoot, relPage);
         const enLabel = `${englishRelRoot}/${relPage}`;
@@ -895,9 +832,7 @@ export function checkStrictMigratedDocs({
         let enMetadata = null;
         let zhMetadata = null;
 
-        if (!existsSync(enAbsPath)) {
-            errors.push(`${enLabel}: strict migrated page does not exist`);
-        } else {
+        if (existsSync(enAbsPath)) {
             const enContent = readFileSync(enAbsPath, 'utf8');
             const parsedEn = parseDocMetadata(enContent, enLabel);
             errors.push(...parsedEn.errors);
@@ -908,9 +843,7 @@ export function checkStrictMigratedDocs({
             errors.push(...checkTableCellBrevityInContent(enContent, 'en', enLabel));
         }
 
-        if (!existsSync(zhAbsPath)) {
-            errors.push(`${zhLabel}: strict migrated page does not exist`);
-        } else {
+        if (existsSync(zhAbsPath)) {
             const zhContent = readFileSync(zhAbsPath, 'utf8');
             const parsedZh = parseDocMetadata(zhContent, zhLabel);
             errors.push(...parsedZh.errors);
@@ -935,6 +868,8 @@ export function checkStrictMigratedDocs({
 
     return errors;
 }
+
+export const checkStrictMigratedDocs = checkDocsStyleAndMetadata;
 
 function resolveRedirectTarget(srcDir, sourceKey, rawTarget) {
     const trimmedTarget = rawTarget.trim();
@@ -1124,6 +1059,8 @@ export function checkBookRedirects({ repositoryRoot = DEFAULT_REPOSITORY_ROOT } 
 export function validateDocumentation(options = {}) {
     const repositoryRoot = options.repositoryRoot ?? DEFAULT_REPOSITORY_ROOT;
     const includeSchemas = options.includeSchemas ?? true;
+    const includeParamTruth = options.includeParamTruth ?? true;
+    const includeDocSnippets = options.includeDocSnippets ?? true;
     const includeLlmsBundles =
         options.includeLlmsBundles ??
         (repositoryRoot === DEFAULT_REPOSITORY_ROOT ||
@@ -1134,9 +1071,11 @@ export function validateDocumentation(options = {}) {
         ...checkBookNavigation(options),
         ...checkMarkdownLinks(options),
         ...checkReferencedRepositoryPaths(options),
-        ...checkStrictMigratedDocs(options),
+        ...checkDocsStyleAndMetadata(options),
         ...checkBookRedirects(options),
         ...(includeSchemas ? validateDocSchemas(options) : []),
+        ...(includeParamTruth ? checkParamTruth(options) : []),
+        ...(includeDocSnippets ? checkDocSnippetsSync(options).errors : []),
         ...(includeLlmsBundles ? checkLlmsBundles(options) : [])
     ];
 }
@@ -1152,8 +1091,16 @@ function isDirectCliInvocation() {
     }
 }
 
-export function main(options = {}) {
-    const errors = validateDocumentation(options);
+export async function main(options = {}) {
+    const includeDocSnippets = options.includeDocSnippets ?? true;
+    const errors = validateDocumentation({ ...options, includeDocSnippets: false });
+    if (includeDocSnippets) {
+        const snippetResult = await checkDocSnippets(options);
+        for (const notice of snippetResult.notices) {
+            console.log(`Notice: ${notice}`);
+        }
+        errors.push(...snippetResult.errors);
+    }
     if (errors.length > 0) {
         console.error(`Documentation validation failed with ${errors.length} error(s):`);
         for (const error of errors) {
@@ -1163,11 +1110,11 @@ export function main(options = {}) {
         return false;
     }
     console.log(
-        'Documentation structure, local links, anchors, repository paths, redirects, migrated page style rules, JSON Schemas, and llms.txt bundles are valid.'
+        'Documentation structure, full-tree metadata and style rules, local links, anchors, repository paths, redirects, JSON Schemas, C++ parameter-truth parity, doc snippets, and llms.txt bundles are valid.'
     );
     return true;
 }
 
 if (isDirectCliInvocation()) {
-    main();
+    await main();
 }

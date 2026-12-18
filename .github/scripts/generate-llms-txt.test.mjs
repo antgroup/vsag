@@ -372,8 +372,8 @@ describe('live repository SUMMARY.md contract', () => {
             'indexes/enhance_graph.md',
             'indexes/rpt_partition.md',
             'development/lite_first.md',
-            'development/lite_rabitq_design.md',
             'resources/autotune_api_v1.md',
+            'resources/release_notes/v1.1.md',
             'development/building.md',
             'development/contributing.md',
             'misc/contributors.md'
@@ -385,6 +385,14 @@ describe('live repository SUMMARY.md contract', () => {
             assert.ok(
                 !result.llmsCoreTxt.includes(`Source: ${rawUrl}`),
                 `Expected ${excluded} to be excluded from llms-core.txt`
+            );
+        }
+
+        for (const pruned of ['development/lite_rabitq_design.md', 'resources/roadmap_2025.md']) {
+            assert.ok(!result.llmsTxt.includes(pruned), `Expected pruned ${pruned} out of llms.txt`);
+            assert.ok(
+                !result.llmsCoreTxt.includes(pruned),
+                `Expected pruned ${pruned} out of llms-core.txt`
             );
         }
 
