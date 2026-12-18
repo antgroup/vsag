@@ -371,11 +371,11 @@ int main() {
 - **Check `.has_value()` on void persistence results**: `Serialize(ostream)`, `Serialize(WriteFuncType)`, `Serialize(SerializeWriter&)`, `SerializeStreaming`, `Deserialize`, `DeserializeStreaming`, and `ParallelDeserialize` return `tl::expected<void, Error>` (which provides `.has_value()` and `operator bool()`, not `.value()`).
 - **No concurrent mutation during `Serialize*` or `Deserialize*`**: Ensure no `Build`, `Add`, `Remove`, or `Update*` call runs concurrently while serializing or restoring an index (see [Index Lifecycle and Updates](index_lifecycle.md) for concurrency contracts and `SetImmutable()`).
 - **`WriteFuncType` parameter order and external `Reader` lifetime**: `WriteFuncType` takes `(uint64_t offset, uint64_t size, const void* data)`. When binding `precise_reader` via `LoadParameters` or `ReaderSet` via `Deserialize(const ReaderSet&)`, keep backing storage handles alive for the lifetime of the index and ensure `precise_reader->Size()` matches the exact `high_precision_codes` (or `ivf_precise_bucket`) payload byte length.
-- **Cross-version artifact compatibility**: Streaming TLV blocks carry per-block `block_version` numbers and criticality flags so readers reject incompatible critical blocks explicitly rather than misparsing bytes. Before upgrading VSAG across releases, verify persisted artifacts with the [Compatibility Check Tool](../resources/check_compatibility.md) and review the [Release Notes](../resources/release_notes.md).
+- **Cross-version artifact compatibility**: Streaming TLV blocks carry per-block `block_version` numbers and criticality flags so readers reject incompatible critical blocks explicitly rather than misparsing bytes. Before upgrading VSAG across releases, verify persisted artifacts with [Binary compatibility verification](../tuning/runtime_integration.md#binary-compatibility-verification) and review the [Release Notes](../resources/release_notes.md).
 
 ## Next steps
 
 - Configure memory-plus-disk serving layouts and read caches in [Disk-Backed and Low-Memory Search](disk_search.md).
 - Manage training, incremental mutations, shard merging, and read-only freezing in [Index Lifecycle and Updates](index_lifecycle.md).
 - Inspect full class definitions for `BinarySet`, `Reader`, `ReaderSet`, and `ReaderPrefetcher` in [Serialization Types](../api/serialization.md).
-- Validate backward compatibility across VSAG releases with the [Compatibility Check Tool](../resources/check_compatibility.md).
+- Validate backward compatibility across VSAG releases with [Binary compatibility verification](../tuning/runtime_integration.md#binary-compatibility-verification).

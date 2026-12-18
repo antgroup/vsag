@@ -14,7 +14,7 @@
 
 ## 生态工具
 
-- **[ann-benchmarks](https://github.com/erikbern/ann-benchmarks)**：行业通用的 ANN 基准测试工具，VSAG 自带 [性能评估工具](eval.md) 与其数据集格式兼容。
+- **[ann-benchmarks](https://github.com/erikbern/ann-benchmarks)**：行业通用的 ANN 基准测试工具，VSAG 自带 [性能评估工具](../tuning/autotune_and_eval.md#性能评估工具) 与其数据集格式兼容。
 - **[cffi](https://cffi.readthedocs.io/)**：`pyvsag` Python 绑定基于此实现。
 - **[napi-rs](https://napi.rs/)**：`typescript/` 下的 Node.js 绑定基于此实现。
 

@@ -188,4 +188,4 @@ BruteForce **不支持** 的能力包括：`SUPPORT_UPDATE_ID_CONCURRENT`、`SUP
 - [5 分钟快速上手](../guide/quickstart.md)
 - [范围搜索](../scenarios/query_modes.md#范围搜索)
 - [过滤与混合搜索](../advanced/filtered_search.md)
-- [性能评估工具](../resources/eval.md)
+- [性能评估工具](../tuning/autotune_and_eval.md#性能评估工具)

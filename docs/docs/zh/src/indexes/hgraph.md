@@ -199,7 +199,7 @@ print(hit_ids, hit_dists)
 | `support_duplicate` | bool | `false` | 将相同或近似重复向量合并到同一图节点，同时保留各自独立的 ID。 |
 | `deduplicate_storage` | bool | `false` | 同一重复向量组共享物理存储槽位（仅支持 `nsw` 或 `pipnn`，须同时开启 `support_duplicate: true`）。 |
 | `duplicate_distance_threshold` | float | `0.0` | 重复向量合并的距离阈值（`0.0` 表示按编码完全一致判重）。 |
-| `use_elp_optimizer` | bool | `false` | 构建完成后自动搜索预取等运行时参数；详见[优化器](../advanced/optimizer.md)。 |
+| `use_elp_optimizer` | bool | `false` | 构建完成后自动搜索预取等运行时参数；详见[在线调优](../tuning/diagnostics.md#在线调优)。 |
 | `use_conjugate_graph` | bool | `false` | 启用 `Feedback` 与 `Pretrain` 共轭图召回增强；详见[图索引增强](../advanced/enhance_graph.md)。 |
 | `persist_source_id` | bool | `false` | 序列化时持久化 `Dataset::SourceID` 元数据，供[构建缓存](../scenarios/index_lifecycle.md#构建缓存)导出复用。 |
 | `label_remap_type` | string | `"pg"` | 外部 ID 到内部槽位的哈希表实现：`"pg"` 或 `"robin"`；恢复快照时须一致。 |

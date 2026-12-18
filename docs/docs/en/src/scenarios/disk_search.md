@@ -34,7 +34,7 @@ Indexes expose independent storage slots (such as `base_io_type` / `precise_io_t
 | `reader_io` | Caller `Reader` state plus optional 128 KiB LRU read cache. | Read-only on-demand callbacks to a caller `vsag::Reader` (and optional `ReaderPrefetcher`). | All platforms, C++ only (`ReaderSet` or `LoadParameters::SetReader`; not writable for `Build`). |
 
 - **Linux compile flags and Python wheels**: C++ builds enable `ENABLE_LIBAIO=ON` (`VSAG_ENABLE_LIBAIO=ON` in the `Makefile`) by default on Linux and leave `ENABLE_LIBURING=OFF` opt-in (`cmake -DENABLE_LIBURING=ON`; see `examples/cpp/325_feature_uring_io.cpp`). When `libaio` or `liburing` is absent at compile time or blocked by the host kernel, VSAG logs a one-time warning and falls back to buffered file reads. Prebuilt `pyvsag` wheels ship with `ENABLE_LIBAIO=OFF` for portability; rebuild locally on Linux with `VSAG_ENABLE_LIBAIO=ON pip install python/` to activate native `libaio` batching in Python.
-- **Custom callback IO (`user_defined_io`)**: C++ applications can also set `"precise_io_type": "user_defined_io"` with `"precise_user_defined_io"` on HGraph (`sq8` in-memory base + `fp32` precise reorder); see [User-Defined IO](../advanced/user_defined_io.md).
+- **Custom callback IO (`user_defined_io`)**: C++ applications can also set `"precise_io_type": "user_defined_io"` with `"precise_user_defined_io"` on HGraph (`sq8` in-memory base + `fp32` precise reorder); see [User-Defined IO](../tuning/runtime_integration.md#user-defined-io).
 - **Page-cache prefetch hints**: File-backed IO objects and `reader_io` accept `"enable_prefetch_hint": true` (exposed as `"precise_enable_prefetch_hint": true` in HGraph and IVF `LoadParameters`; see `examples/cpp/408_feature_reader_prefetch.cpp`) to issue best-effort OS readahead advice or `ReaderPrefetcher::Prefetch` callbacks during search. Direct-I/O paths ignore page-cache hints.
 
 ## HGraph in-memory graph + on-disk precise reorder
@@ -266,4 +266,4 @@ See [Multi-Vector Search](multi_vector_search.md) and [SIMQ](../indexes/simq.md)
 
 - [Persistence and Loading](persistence.md) — persist snapshots with `SerializeStreaming` / `Index::Load` and apply `LoadParameters` IO overrides.
 - [Index Lifecycle and Updates](index_lifecycle.md) — manage incremental `Add` / `Remove` updates and freeze read-only indexes with `SetImmutable()`.
-- [Evaluation Tool](../resources/eval.md) and [Optimizer (Tune)](../advanced/optimizer.md) — benchmark recall vs. disk latency and tune search parameters.
+- [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md#evaluation-tool) and [Online Tuning (`Index::Tune`)](../tuning/diagnostics.md#online-tuning) — benchmark recall vs. disk latency and tune search parameters.

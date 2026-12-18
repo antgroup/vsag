@@ -36,7 +36,7 @@ Practical guidance:
 - Compare `ivf` when throughput and memory matter more than single-query latency.
 - Consider `pyramid` when your data has clear partition, tenant, or path structure.
 
-Related pages: [Index Overview](../indexes/), [Best Practices](best_practices.md).
+Related pages: [Index Overview](../indexes/), [Index and Quantizer Selection Guide](../tuning/selection_guide.md).
 
 ## Why does the same parameter set perform very differently on different datasets?
 
@@ -83,7 +83,7 @@ When reporting performance, record:
 - QPS.
 - P50 / P95 / P99 latency.
 
-Related pages: [HGraph](../indexes/hgraph.md), [Evaluation Tool](eval.md).
+Related pages: [HGraph](../indexes/hgraph.md), [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md#evaluation-tool).
 
 ## Why is `sq8_uniform` usually faster than `sq8`? When should I enable `use_reorder`?
 

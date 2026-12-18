@@ -154,7 +154,7 @@ multi_in(category, ['electronics', 'clothing']) AND multi_notin(color, ['red', '
 | `is_last_search_` | `bool` | `false` | 标记迭代序列的最后一次调用。 |
 | `expected_labels_` | `std::vector<int64_t>` | `{}` | 期望出现在结果中的 id；启用对漏召回的推理分析。 |
 
-见 [搜索路径 Allocator](../advanced/search_allocator.md) 与
+见 [单次查询分配器](../tuning/runtime_integration.md#单次查询分配器) 与
 [迭代式搜索](../scenarios/query_modes.md#迭代式搜索)，allocator 示例见 `examples/cpp/313`/`314`。
 
 ## `Filter`

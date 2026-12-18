@@ -289,5 +289,5 @@ and the distinction between input dtype and storage format.
 ## Runtime Parameters
 
 Beyond build-time parameters, `Index::Tune` and `SearchParam` tweak runtime settings such as
-`ef_search` and `nprobe`. See [Optimizer](../advanced/optimizer.md) and the
+`ef_search` and `nprobe`. See [Online tuning (`Index::Tune`)](../tuning/diagnostics.md#online-tuning) and the
 `examples/cpp/3xx_feature_*.cpp` examples.

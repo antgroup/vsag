@@ -125,7 +125,7 @@ enum IndexFeature {
 声明于 `vsag/index_detail_info.h`。这些类型描述并承载
 [`Index::GetIndexDetailInfos`](index_class.md#数据获取) 与
 [`Index::GetDetailDataByName`](index_class.md#数据获取) 返回的结构化数据。见
-[索引自省](../advanced/introspection.md) 与 `examples/cpp/317_feature_get_detail_data.cpp`。
+[索引自省](../tuning/diagnostics.md#索引自省) 与 `examples/cpp/317_feature_get_detail_data.cpp`。
 
 ### `IndexDetailDataType`
 
@@ -213,7 +213,7 @@ float range_search_recall(const float* base, const int64_t* base_ids, int64_t nu
 ```
 
 针对由基础向量导出的 ground truth，计算 KNN 或范围搜索结果的召回率。便于测试与基准评测；见
-[标准环境性能参考](../resources/performance.md)。
+[标准环境性能参考](../tuning/autotune_and_eval.md#标准环境性能参考)。
 
 ## 常量
 

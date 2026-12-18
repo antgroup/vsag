@@ -25,7 +25,7 @@ C++ 接入只需引入 `include/vsag/vsag.h`，并在进程启动时调用一次
 | `Factory` / `Engine` | `include/vsag/factory.h`、`include/vsag/engine.h` | `Factory::CreateIndex(name, json, allocator)` 使用默认资源创建索引；若多个索引需共享同一套 `Resource`，可使用 `Engine(resource)` 创建，并在所有索引释放后调用 `Engine::Shutdown()`。 |
 | `Index` | `include/vsag/index.h` | 提供生命周期管理（`Build`、`Train`、`Add`、`Remove`）、检索（`KnnSearch`、`RangeSearch`、`CalcDistanceById`）与持久化（`SerializeStreaming` / `Index::Load` 及 `Serialize` / `Deserialize`）。 |
 | `Dataset` | `include/vsag/dataset.h` | 链式指针包装器（`DatasetPtr`），承载元素数量、维度、ID、稠密/稀疏/多向量数据、属性集合及搜索结果。 |
-| `Resource` 与 `Options` | `include/vsag/resource.h`、`include/vsag/options.h` | `Resource` 用于绑定自定义 `Allocator` 与可选 `ThreadPool`（见[自定义内存分配器](../advanced/memory.md)）；`Options::Instance()` 配置进程级构建线程数、内存块上限与日志器。 |
+| `Resource` 与 `Options` | `include/vsag/resource.h`、`include/vsag/options.h` | `Resource` 用于绑定自定义 `Allocator` 与可选 `ThreadPool`（见[内存与资源管理](../tuning/runtime_integration.md#内存与资源管理)）；`Options::Instance()` 配置进程级构建线程数、内存块上限与日志器。 |
 
 在 [Python（`pyvsag`）](pyvsag.md) 中，`pyvsag.Index(name, build_params)` 封装了同一套底层模型。`build`、`add`、`knn_search`、`range_search`、`save` 与 `load` 直接接收 NumPy 数组（稀疏检索接收 CSR 数组），遇到参数或运行错误时分别抛出 `ValueError`、`TypeError`、`OSError` 或 `pyvsag.VsagError`（`RuntimeError`）。
 

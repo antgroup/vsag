@@ -613,7 +613,7 @@ new_index->Deserialize(binary_set);
 If you don't need path-based scoping, [HGraph](hgraph.md) is simpler and generally
 faster.
 
-Use [Index Analysis](../resources/analyze_index.md) to inspect Pyramid tree structure,
+Use [Index Diagnosis](../tuning/diagnostics.md#index-diagnosis) to inspect Pyramid tree structure,
 per-subindex quality, sampled base recall, and duplicate ratios reported by `GetStats()`.
 For each hierarchy, `root_graphs` reports `root_graph_type`, `bottom_graph_storage_type`,
 `bottom_graph_node_count`, `bottom_graph_size`, `route_graph_count`, `route_node_counts`, and

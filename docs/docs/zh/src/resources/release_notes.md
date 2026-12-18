@@ -50,10 +50,10 @@ CPython 3.10 及以上）。更早的版本为每个 CPython 版本（最低到 
 ## 升级建议
 
 - 升级前先阅读目标版本系列的兼容性说明；
-- 序列化格式发生变化时，先在测试环境使用
-  [兼容性检查工具](check_compatibility.md)验证旧索引产物；
+- 序列化格式发生变化时，先在测试环境参见
+  [二进制兼容性校验](../tuning/runtime_integration.md#二进制兼容性校验)验证旧索引产物；
 - 生产环境灰度升级，并使用
-  [性能评估工具](eval.md)对比召回、延迟和资源消耗。
+  [性能评估工具](../tuning/autotune_and_eval.md#性能评估工具)对比召回、延迟和资源消耗。
 
 完整的逐补丁发布历史请查看
 [GitHub 上的全部 VSAG Releases](https://github.com/antgroup/vsag/releases)。

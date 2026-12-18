@@ -98,7 +98,7 @@ feature flag。
   - 只有在需要基于 query 分析时，才实现 `AnalyzeIndexBySearch(const SearchRequest&)`。
   - 当 search-time 指标有价值时，通过 `Dataset::Statistics()` 附带结果统计。
   - 保持 `GetStats()` / `AnalyzeIndexBySearch()` 的 JSON 输出兼容
-    `docs/docs/zh/src/resources/analyze_index.md`。pip 安装的 `pyvsag-analyze-index` 仅支持 HGraph
+    `docs/docs/zh/src/tuning/diagnostics.md`。pip 安装的 `pyvsag-analyze-index` 仅支持 HGraph
     索引，新索引类型需要先在该工具（以及 `pyvsag.analyze`）中加入支持，才能依赖它。
 
 - [ ] 范围搜索。

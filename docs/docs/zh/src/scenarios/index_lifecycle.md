@@ -218,7 +218,7 @@ int main() {
 ## 索引合并、模型复用与只读冻结
 
 - **分片合并（`Merge(merge_units)` -> `tl::expected<void, Error>`）**：`hgraph` 与 `ivf` 支持将多个同构分片合并进目标索引（见 `examples/cpp/315_feature_hgraph_merge.cpp`）。合并前应通过同一预训练模型（`Train` -> `ExportModel` -> `Clone`）构建各分片，确保量化参数与 `ivf` 聚类中心完全一致。每个 `vsag::MergeUnit` 包含源分片 `IndexPtr` 与 `IdMapFunction`（`std::function<std::tuple<bool, int64_t>(int64_t)>`，返回 `{是否保留, 目标ID}`）。`hgraph` 支持 `"merge_strategy": "odescent"`（默认）或 `"fgim"`（通过 `"fgim_refinement_iterations"` 控制精修轮数，默认 `4`，适用于无删除且无属性的同构 `float32`/`l2`/`fp32` 图）。开启 `graph_build_threshold > 0` 的 `ivf` 在执行 `Add` 或 `Merge` 后，需调用 `RebuildIVFBucketGraphs()` 重建桶内子图。
-- **深拷贝与模型导出（`Clone` / `ExportModel` -> `tl::expected<IndexPtr, Error>`）**：`Clone(allocator)` 复制完整向量、图结构与训练状态生成独立索引，并可绑定独立 `Allocator`（见 `examples/cpp/309_feature_clone.cpp` 与[内存管理](../advanced/memory.md)）；`ExportModel()` 仅复制训练好的量化码本与聚类中心，返回不含向量的空索引。
+- **深拷贝与模型导出（`Clone` / `ExportModel` -> `tl::expected<IndexPtr, Error>`）**：`Clone(allocator)` 复制完整向量、图结构与训练状态生成独立索引，并可绑定独立 `Allocator`（见 `examples/cpp/309_feature_clone.cpp` 与[内存与资源管理](../tuning/runtime_integration.md#内存与资源管理)）；`ExportModel()` 仅复制训练好的量化码本与聚类中心，返回不含向量的空索引。
 - **只读服务冻结（`SetImmutable()` -> `tl::expected<void, Error>`）**：将 `hgraph`、`sindi_v2`、`simq`、`pyramid` 或 `sindi` 永久切换为只读状态，后续调用 `Build`、`Train`、`Add`、`Remove`、`Update*`、`Merge` 或 `Tune` 均返回 `UNSUPPORTED_INDEX_OPERATION`。冻结后，`hgraph` 与 `pyramid` 会将逐节点读写锁替换为空锁以消除高并发检索锁竞争；`simq` 还会释放仅供动态分裂使用的聚类辅助缓冲区。
 - **并发与线程安全契约**：所有索引均支持多线程并发只读检索（`SUPPORT_SEARCH_CONCURRENT`）。读写混合并发仅在 `CheckFeature` 声明对应标志时受保证（如 `hgraph` 与 `pyramid` 支持 `SUPPORT_ADD_SEARCH_CONCURRENT`，`hgraph` 同时支持 `SUPPORT_ADD_SEARCH_DELETE_CONCURRENT`、`SUPPORT_UPDATE_VECTOR_CONCURRENT` 与 `SUPPORT_UPDATE_ID_CONCURRENT`）。`Build`、`Train`、`Merge`、`SetImmutable`、`Deserialize`、`ImportCache` 与 `RebuildIVFBucketGraphs` 必须独占索引实例，调用期间不得与任何读写操作并发执行。
 
@@ -275,7 +275,7 @@ int main() {
 
 - **跨快照匹配契约**：每次 `Build` 均需通过 `Dataset::SourceID(const std::string*)`（`include/vsag/dataset.h`）传入稳定且唯一的业务字符串 ID，并在 `Build` 返回前保持 `std::string` 数组存活。不同快照间的数值型 `Dataset::Ids` 与行顺序均可变化；命中 `SourceID` 的记录直接从缓存邻居温启动，新增或未命中记录走常规构图精修与末尾串行连通性接入。
 - **随索引序列化保留 `SourceID`**：序列化默认不写入 `SourceID` 表；仅当反序列化恢复后的索引仍需调用 `ExportCache()` 时，才需在 `index_param` 中开启 `"persist_source_id": true`。
-- **缓存命中率观测**：温启动构建完成后调用 `GetStats()`，可查看 `build_cache_hit_rate`、`build_cache_hit_nodes` 与 `build_cache_missed_nodes`（`pyramid` 还会输出按子图统计的 `build_cache_hit_memberships`；若缓存未生效则输出 `skipped_reason`，详见[索引分析](../resources/analyze_index.md)）。
+- **缓存命中率观测**：温启动构建完成后调用 `GetStats()`，可查看 `build_cache_hit_rate`、`build_cache_hit_nodes` 与 `build_cache_missed_nodes`（`pyramid` 还会输出按子图统计的 `build_cache_hit_memberships`；若缓存未生效则输出 `skipped_reason`，详见[索引诊断](../tuning/diagnostics.md#索引诊断)）。
 
 ```cpp
 #include <vsag/vsag.h>

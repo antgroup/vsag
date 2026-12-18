@@ -199,7 +199,7 @@ For `fast_encode_rabitq`, `fast_encode_rabitq_rounds`, and `rabitq_fused_*`, see
 | `support_duplicate` | bool | `false` | Group identical or near-duplicate vectors under one graph node while preserving distinct IDs. |
 | `deduplicate_storage` | bool | `false` | Share one physical vector slot per duplicate group (`nsw` or `pipnn` only; requires `support_duplicate: true`). |
 | `duplicate_distance_threshold` | float | `0.0` | Distance cutoff for duplicate grouping (`0.0` matches identical encoded vectors). |
-| `use_elp_optimizer` | bool | `false` | Run runtime prefetch auto-tuning after build; see [Optimizer](../advanced/optimizer.md). |
+| `use_elp_optimizer` | bool | `false` | Run runtime prefetch auto-tuning after build; see [Online tuning](../tuning/diagnostics.md#online-tuning). |
 | `use_conjugate_graph` | bool | `false` | Enable `Feedback` and `Pretrain` conjugate-graph enhancement; see [Graph Enhancement](../advanced/enhance_graph.md). |
 | `persist_source_id` | bool | `false` | Persist `Dataset::SourceID` metadata across serialization for [Build Cache](../scenarios/index_lifecycle.md#build-cache) export. |
 | `label_remap_type` | string | `"pg"` | Internal ID-map structure: `"pg"` or `"robin"`; must match when restoring snapshots. |

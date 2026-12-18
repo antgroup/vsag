@@ -270,4 +270,4 @@ KNN 和范围搜索均接受 `simq.coarse_k`、`simq.rerank_k`（省略或非正
 ## 运行期参数
 
 除构建参数外，`Index::Tune` 与 `SearchParam` 可在运行时调整 `ef_search`、`nprobe` 等参数。参考
-[优化器](../advanced/optimizer.md) 与各 `examples/cpp/3xx_feature_*.cpp` 示例。
+[在线调优（`Index::Tune`）](../tuning/diagnostics.md#在线调优) 与各 `examples/cpp/3xx_feature_*.cpp` 示例。

@@ -29,7 +29,7 @@ modern hardware, scalar quantization, and low-precision fallbacks. On real-world
 matches or exceeds state-of-the-art accuracy while achieving up to 4× higher throughput than
 HNSWlib.
 
-> Integrated into VSAG; enabled through the [`Tune`](../advanced/optimizer.md) API (historically
+> Integrated into VSAG; enabled through the [`Tune`](../tuning/diagnostics.md#online-tuning) API (historically
 > called the "ELP Optimizer" and implemented behind the `use_elp_optimizer` key).
 
 ## 3. EnhanceGraph: A Continuously Enhanced Graph-based Index for High-dimensional Approximate Nearest Neighbor Search [[TKDE]](https://ieeexplore.ieee.org/document/11663430)

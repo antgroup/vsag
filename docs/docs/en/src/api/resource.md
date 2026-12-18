@@ -6,8 +6,8 @@ concurrency), [`Resource`](#resource) (a bundle of the two shared by an [`Engine
 the process-wide [`Options`](#options) singleton, and the pluggable [`Logger`](#logger).
 
 Runnable samples: `examples/cpp/201_custom_allocator.cpp`, `202_custom_logger.cpp`, and
-`203_custom_thread_pool.cpp`. See also [Memory Management](../advanced/memory.md) and
-[Extensibility](../advanced/extensibility.md).
+`203_custom_thread_pool.cpp`. See also [Memory and resource management](../tuning/runtime_integration.md#memory-and-resource-management) and
+[Logging and runtime extensibility](../tuning/runtime_integration.md#extensibility).
 
 ## `Allocator`
 

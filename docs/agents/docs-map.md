@@ -93,7 +93,7 @@ preserve published URLs and user expectations).
 | New build flag or dependency | `DEVELOPMENT.md`, `docs/agents/build-and-test.md`. |
 | Workflow / policy change | `CONTRIBUTING.md`, the matching file under `docs/agents/`. |
 | New index parameter | `docs/docs/{en,zh}/src/resources/index_parameters.md` and the per-index page. |
-| Behavior change in `eval_performance` | `docs/docs/{en,zh}/src/resources/eval.md`; keep `tools/eval/README{,_zh}.md` as link-only entry points. |
+| Behavior change in `eval_performance` | `docs/docs/{en,zh}/src/tuning/autotune_and_eval.md`; keep `tools/eval/README{,_zh}.md` as link-only entry points. |
 
 ## Pending follow-ups
 

@@ -108,7 +108,7 @@ bytes (at the given source pointer) at logical `OffsetType` in the output.
 |--------|-----------|-------|
 | `Build` | `tl::expected<std::vector<int64_t>, Error> Build(const DatasetPtr& base)` | *(pure virtual)* Builds the index from all vectors. Returns the ids that failed to insert. |
 | `Train` | `tl::expected<void, Error> Train(const DatasetPtr& data)` | Trains an index (e.g. IVF centroids, quantizer) without inserting. |
-| `Tune` | `tl::expected<bool, Error> Tune(const std::string& parameters, bool disable_future_tuning = false)` | Applies runtime tuning. See [Optimizer (Tune)](../advanced/optimizer.md). |
+| `Tune` | `tl::expected<bool, Error> Tune(const std::string& parameters, bool disable_future_tuning = false)` | Applies runtime tuning. See [Online tuning (`Index::Tune`)](../tuning/diagnostics.md#online-tuning). |
 | <a id="continuebuild"></a>`ContinueBuild` | `tl::expected<Checkpoint, Error> ContinueBuild(const DatasetPtr& base, const BinarySet& binary_set)` | Adds dynamism to indexes that cannot insert incrementally; drive it with the returned [`Checkpoint`](#checkpoint). |
 | `Add` | `tl::expected<std::vector<int64_t>, Error> Add(const DatasetPtr& base)` | Inserts new vectors into an already-built index. Returns ids that failed to insert. |
 
@@ -261,7 +261,7 @@ See [Graph Enhancement](../advanced/enhance_graph.md).
 | `GetIndexDetailInfos` | `tl::expected<std::vector<IndexDetailInfo>, Error> GetIndexDetailInfos() const` | Lists the introspectable detail fields. See [`IndexDetailInfo`](types.md#index-detail-info). |
 | `GetDetailDataByName` | `tl::expected<DetailDataPtr, Error> GetDetailDataByName(const std::string& name, IndexDetailInfo& info) const` | Fetches one detail-data payload by name. |
 
-See [Index Introspection](../advanced/introspection.md) and
+See [Index Introspection](../tuning/diagnostics.md#index-introspection) and
 `examples/cpp/317_feature_get_detail_data.cpp`.
 
 ## Capabilities, merge, clone, export
@@ -322,7 +322,7 @@ Unless noted, these return values directly. **The methods marked "throws" raise
 | `CheckIdExist` | `bool CheckIdExist(int64_t id) const` | **Throws** if unsupported. Whether `id` is present. |
 
 See `examples/cpp/308_feature_estimate_memory.cpp`, `319_feature_get_memory_usage.cpp`, and the
-[Index Analysis](../resources/analyze_index.md) page. The pip CLI `pyvsag-analyze-index` supports HGraph indexes only;
+[Index Diagnosis](../tuning/diagnostics.md#index-diagnosis) section. The pip CLI `pyvsag-analyze-index` supports HGraph indexes only;
 the C++ `analyze_index` executable is deprecated and remains available for other index types until
 its removal.
 

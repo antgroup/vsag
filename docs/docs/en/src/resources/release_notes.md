@@ -49,10 +49,10 @@ their support and packaging state.
 ## Upgrade Guidance
 
 - Read the compatibility section of the target release series before upgrading.
-- When a serialization format changes, validate old artifacts with the
-  [compatibility check tool](check_compatibility.md) in a staging environment.
+- When a serialization format changes, validate old artifacts with
+  [binary compatibility verification](../tuning/runtime_integration.md#binary-compatibility-verification) in a staging environment.
 - Roll out gradually in production and use the
-  [performance evaluation tool](eval.md) to compare recall, latency, and resource use.
+  [performance evaluation tool](../tuning/autotune_and_eval.md#evaluation-tool) to compare recall, latency, and resource use.
 
 For complete patch-level history, see
 [all VSAG releases on GitHub](https://github.com/antgroup/vsag/releases).

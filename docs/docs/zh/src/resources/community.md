@@ -22,7 +22,7 @@ VSAG 是一个由蚂蚁集团开源并持续在 GitHub 上维护的项目，欢�
 
 - **文档**：修正错别字、补充示例、翻译页面；
 - **示例**：在 `examples/cpp/` 或 `examples/python/` 新增端到端 demo；
-- **Benchmark**：提交新的测试机型 / 数据集结果，丰富 [标准环境性能参考](performance.md)；
+- **Benchmark**：提交新的测试机型 / 数据集结果，丰富 [标准环境性能参考](../tuning/autotune_and_eval.md#标准环境性能参考)；
 - **生态集成**：为 VSAG 编写其他语言 / 数据库的绑定或适配层；
 - **科普文章**：欢迎投稿到 `docs/blog/`（详见仓库 README）。
 

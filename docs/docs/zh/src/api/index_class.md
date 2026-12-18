@@ -106,7 +106,7 @@ using WriteFuncType = std::function<void(OffsetType, SizeType, const void*)>;
 |------|------|------|
 | `Build` | `tl::expected<std::vector<int64_t>, Error> Build(const DatasetPtr& base)` | *（纯虚函数）* 从全部向量构建索引。返回插入失败的 id。 |
 | `Train` | `tl::expected<void, Error> Train(const DatasetPtr& data)` | 训练索引（如 IVF 聚类中心、量化器）而不插入数据。 |
-| `Tune` | `tl::expected<bool, Error> Tune(const std::string& parameters, bool disable_future_tuning = false)` | 应用运行期调优。见 [优化器](../advanced/optimizer.md)。 |
+| `Tune` | `tl::expected<bool, Error> Tune(const std::string& parameters, bool disable_future_tuning = false)` | 应用运行期调优。见 [在线调优（`Index::Tune`）](../tuning/diagnostics.md#在线调优)。 |
 | <a id="continuebuild"></a>`ContinueBuild` | `tl::expected<Checkpoint, Error> ContinueBuild(const DatasetPtr& base, const BinarySet& binary_set)` | 为无法增量插入的索引提供动态性；用返回的 [`Checkpoint`](#checkpoint) 驱动。 |
 | `Add` | `tl::expected<std::vector<int64_t>, Error> Add(const DatasetPtr& base)` | 向已构建的索引插入新向量。返回插入失败的 id。 |
 
@@ -254,7 +254,7 @@ RangeSearch(const DatasetPtr& query, float radius, const std::string& parameters
 | `GetIndexDetailInfos` | `tl::expected<std::vector<IndexDetailInfo>, Error> GetIndexDetailInfos() const` | 列出可自省的细节字段。见 [`IndexDetailInfo`](types.md#索引细节信息)。 |
 | `GetDetailDataByName` | `tl::expected<DetailDataPtr, Error> GetDetailDataByName(const std::string& name, IndexDetailInfo& info) const` | 按名称获取一份细节数据负载。 |
 
-见 [索引自省](../advanced/introspection.md) 与 `examples/cpp/317_feature_get_detail_data.cpp`。
+见 [索引自省](../tuning/diagnostics.md#索引自省) 与 `examples/cpp/317_feature_get_detail_data.cpp`。
 
 ## 能力探测、合并、克隆与导出
 
@@ -313,7 +313,7 @@ HGraph 通过 `Dataset::SourceID` 匹配缓存条目。应在 `Build()` 前导�
 | `CheckIdExist` | `bool CheckIdExist(int64_t id) const` | 不支持时**抛出**。`id` 是否存在。 |
 
 见 `examples/cpp/308_feature_estimate_memory.cpp`、`319_feature_get_memory_usage.cpp`，以及
-[索引分析](../resources/analyze_index.md)页面。pip CLI `pyvsag-analyze-index` 仅支持 HGraph 索引；C++ 的
+[索引诊断](../tuning/diagnostics.md#索引诊断)一节。pip CLI `pyvsag-analyze-index` 仅支持 HGraph 索引；C++ 的
 `analyze_index` 可执行文件已废弃，在移除之前其它索引类型仍可使用。
 
 ## 参见

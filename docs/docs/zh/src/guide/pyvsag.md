@@ -161,7 +161,7 @@ for rid, rdist in zip(result_ids, result_dists):
 | `knn_search(vector, k, parameters)` | `(ids, distances)`：形状为 `(actual_count,)` 的数组（`int64`、`float32`）。只返回实际命中，不补齐到 k。 |
 | `knn_search(index_pointers, indices, values, k, parameters)` | 稀疏查询批次的矩形结果，形状为 `(num_queries, k)`，以 ID `-1` / 距离 `+inf` 补齐。 |
 | `range_search(point, threshold, parameters)` | `threshold` 范围内所有结果的 `(ids, distances)`；没有结果时为空数组。 |
-| `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | 上述数组，外加 JSON 字符串形式的搜索统计信息（稀疏批次为字符串列表）。见 [搜索统计](search_statistics.md)。 |
+| `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | 上述数组，外加 JSON 字符串形式的搜索统计信息（稀疏批次为字符串列表）。见 [查询统计信息](../tuning/diagnostics.md#查询统计信息)。 |
 
 参数可以按位置或按关键字传递（`vector=`、`k=`、`parameters=`、`point=`、`threshold=`）。
 
@@ -184,7 +184,7 @@ result_ids, result_dists = index.knn_search(
 )
 ```
 
-`pyvsag.sparse` 还提供稀疏 HDF5 基准数据布局的解码，见 [数据集格式](../resources/dataset_format.md)。
+`pyvsag.sparse` 还提供稀疏 HDF5 基准数据布局的解码，见 [HDF5 数据集格式](../tuning/autotune_and_eval.md#hdf5-数据集格式)。
 
 ## 保存与加载
 
@@ -221,7 +221,7 @@ pyvsag analyze hgraph.index -q query.bin -b base.bin --ef 300
 ```
 
 旧命令 `pyvsag-analyze-index`（也可 `python -m pyvsag.analyze`）仍保持原有默认值。详见
-[索引分析](../resources/analyze_index.md)文档中的「命令行（pip）」一节。
+[索引诊断](../tuning/diagnostics.md#command-line-pip)文档中的命令行（pip）说明。
 
 诊断报告默认以英文输出，也可以渲染为中文：调用 `pyvsag.analyze.build_report` 时传入
 `lang="zh"`（默认 `lang="en"`），或在命令行使用 `--lang zh`，未指定该选项时回退到环境变量
@@ -277,7 +277,7 @@ print(stats["total_count"], stats["average_degree"])
 `_analysis.reference` 说明召回率参考结果的来源：由用户提供的标准答案或原始底库向量得到时为
 `exact`，由量化编码推导得到时为 `approximate`，未计算召回率时为 `none`。索引无法使用的选项会被
 记录在 `_analysis.skipped` 中。文件布局与各索引的指标见
-[索引分析](../resources/analyze_index.md)。
+[索引诊断](../tuning/diagnostics.md#索引诊断)。
 
 ```python
 report = index.analyze(

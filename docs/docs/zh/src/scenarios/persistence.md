@@ -372,11 +372,11 @@ int main() {
 - **`tl::expected<void, Error>` 返回值判空**：`Serialize(ostream)`、`Serialize(WriteFuncType)`、`Serialize(SerializeWriter&)`、`SerializeStreaming`、`Deserialize`、`DeserializeStreaming` 与 `ParallelDeserialize` 返回 `tl::expected<void, Error>`，请通过 `.has_value()` 或布尔转换检查错误，切勿对其调用 `.value()`。
 - **持久化与加载期间禁止并发写操作**：执行序列化或反序列化期间不得并发调用 `Build`、`Add`、`Remove` 或 `Update*`（并发读写契约与 `SetImmutable()` 只读冻结见[索引生命周期与增量更新](index_lifecycle.md)）。
 - **`WriteFuncType` 参数顺序与外部 `Reader` 生命周期**：`WriteFuncType` 签名为 `(uint64_t offset, uint64_t size, const void* data)`。通过 `LoadParameters` 绑定 `precise_reader` 或通过 `ReaderSet` 按需读取时，底层文件或存储句柄必须在索引存活期内保持有效，且 `precise_reader->Size()` 必须与对应精排块载荷字节长度精确一致。
-- **跨版本产物兼容性校验**：流式 TLV 数据块各自携带独立的 `block_version` 与关键标志（critical），遇到不兼容的关键块版本会立即报错而非误读字节。跨版本升级 VSAG 前，请使用[兼容性检查工具](../resources/check_compatibility.md)验证线上持久化产物，并查阅[版本发布说明](../resources/release_notes.md)。
+- **跨版本产物兼容性校验**：流式 TLV 数据块各自携带独立的 `block_version` 与关键标志（critical），遇到不兼容的关键块版本会立即报错而非误读字节。跨版本升级 VSAG 前，请参见[二进制兼容性校验](../tuning/runtime_integration.md#二进制兼容性校验)验证线上持久化产物，并查阅[版本发布说明](../resources/release_notes.md)。
 
 ## 下一步
 
 - 配置内存粗排 + 磁盘精排检索架构与读缓存：[磁盘与低内存检索](disk_search.md)。
 - 了解离线训练、增量更新删除、分片合并与只读冻结：[索引生命周期与增量更新](index_lifecycle.md)。
 - 查阅 `BinarySet`、`Reader`、`ReaderSet` 与 `ReaderPrefetcher` 完整类型定义：[序列化类型](../api/serialization.md)。
-- 在版本升级前批量回归旧版索引文件：[兼容性检查工具](../resources/check_compatibility.md)。
+- 在版本升级前批量回归旧版索引文件：[二进制兼容性校验](../tuning/runtime_integration.md#二进制兼容性校验)。

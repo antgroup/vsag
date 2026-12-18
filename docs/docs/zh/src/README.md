@@ -34,7 +34,7 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
 
 - **专用索引**：[LazyHGraph](indexes/lazy_hgraph.md) 在小规模 `float32` 数据集上先走精确扫描、达阈值后再转为图索引；[Pyramid](indexes/pyramid.md) 按 `/` 层级路径前缀隔离检索（详见[多租户与分区检索](scenarios/multi_tenant_search.md)）；[BruteForce](indexes/brute_force.md) 与 [WARP](indexes/warp.md) 分别提供单向量与多向量的精确检索基线。
 - **高压缩比与变换量化**：[乘积量化（`pq`）](quantization/pq.md)、[PQ FastScan（`pqfs`）](quantization/pqfs.md)、[SAQ](quantization/saq.md) 与[量化变换（`tq`）](advanced/quantization_transform.md) 面向更严苛的内存预算或非均匀向量分布。
-- **评估与自动调参**：[AutoTune 工具](resources/autotune.md) 与[性能评估工具](resources/eval.md) 支持在目标召回率约束下搜索构建与查询参数组合。
+- **评估与自动调参**：[AutoTune 工具](tuning/autotune_and_eval.md#autotune) 与[性能评估工具](tuning/autotune_and_eval.md#性能评估工具) 支持在目标召回率约束下搜索构建与查询参数组合。
 - **轻量运行时**：[VSAG Lite](development/lite_first.md)（`[Experimental]`）提供精简第三方依赖的独立 C++17 子集，适合资源受限环境集成。
 
 ## 阅读路径指引
@@ -51,9 +51,9 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
   - 持久化与磁盘存储：[磁盘与低内存检索](scenarios/disk_search.md)与[持久化与加载](scenarios/persistence.md)。
   - 构建、训练与增量生命周期：[索引生命周期与增量更新](scenarios/index_lifecycle.md)。
 - **选型、调优与生产集成** — 完成索引选型、召回率与吞吐压测以及宿主系统资源对接：
-  - 选型与自动调优：[最佳实践](resources/best_practices.md)、[AutoTune 工具](resources/autotune.md)与[优化器](advanced/optimizer.md)。
-  - 评测与在线诊断：[性能评估工具](resources/eval.md)、[标准环境性能参考](resources/performance.md)、[索引分析](resources/analyze_index.md)与[查询统计信息](guide/search_statistics.md)。
-  - 宿主运行时集成：[内存管理](advanced/memory.md)、[搜索路径 Allocator](advanced/search_allocator.md)与[用户自定义 IO](advanced/user_defined_io.md)。
+  - 选型与自动调优：[索引与量化选型指南](tuning/selection_guide.md)、[自动调优与性能评估](tuning/autotune_and_eval.md)与[在线调优（`Index::Tune`）](tuning/diagnostics.md#在线调优)。
+  - 评测与在线诊断：[在线调优与索引诊断](tuning/diagnostics.md)、[索引诊断（`pyvsag-analyze-index`）](tuning/diagnostics.md#索引诊断)与[查询统计信息](tuning/diagnostics.md#查询统计信息)。
+  - 宿主运行时集成：[生产运行时与内核集成](tuning/runtime_integration.md)（自定义 `Allocator`、`ThreadPool`、单次查询分配器、自定义 `Reader` IO、`Logger` 及二进制兼容性校验）。
 - **参考手册** — 按模块检索完整 JSON 参数表、数据类型与公开接口契约：
   - 算法与压缩参数：[索引总览](indexes/)、[量化总览](quantization/)与[索引参数](resources/index_parameters.md)。
   - 多语言接口参考：[C++ API 参考](api/)、[pyvsag](guide/pyvsag.md) 与 [C API](guide/c_api.md)。

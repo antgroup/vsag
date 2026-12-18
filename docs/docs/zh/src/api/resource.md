@@ -6,8 +6,8 @@ VSAG 允许你掌控它所使用的内存与线程。本页介绍 [`Allocator`](
 [`Logger`](#logger)。
 
 可运行示例：`examples/cpp/201_custom_allocator.cpp`、`202_custom_logger.cpp`、
-`203_custom_thread_pool.cpp`。另见 [内存管理](../advanced/memory.md) 与
-[可扩展性](../advanced/extensibility.md)。
+`203_custom_thread_pool.cpp`。另见 [内存与资源管理](../tuning/runtime_integration.md#内存与资源管理) 与
+[日志与扩展接口](../tuning/runtime_integration.md#日志与扩展接口)。
 
 ## `Allocator`
 

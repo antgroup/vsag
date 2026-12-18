@@ -23,7 +23,12 @@ export const STRICT_MIGRATED_PAGES = [
     'scenarios/query_modes.md',
     'scenarios/disk_search.md',
     'scenarios/persistence.md',
-    'scenarios/index_lifecycle.md'
+    'scenarios/index_lifecycle.md',
+    'tuning/selection_guide.md',
+    'tuning/autotune_and_eval.md',
+    'resources/autotune_api_v1.md',
+    'tuning/diagnostics.md',
+    'tuning/runtime_integration.md'
 ];
 
 export const VALID_DOC_TIERS = new Set(['1', '2', '3']);
