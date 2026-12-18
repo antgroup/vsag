@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/sindi_v2.schema.json",
+  "title": "VSAG SINDI_V2 Index Parameters",
+  "description": "Build and search JSON Schema definitions for the Tier 1 'sindi_v2' sparse inverted index.",
+  "x-vsag-tier": 1,
+  "$defs": {
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "SINDI_V2 build parameters nested under 'index_param'.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "term_id_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000000,
+          "default": 1000000,
+          "description": "Vocabulary upper bound in (0, 50000000] (must be >= max_term_id + 1 unless remap_term_ids is true).",
+          "x-vsag-tier": 1
+        },
+        "window_size": {
+          "type": "integer",
+          "minimum": 10000,
+          "maximum": 60000,
+          "default": 50000,
+          "description": "Documents grouped per posting window, in [10000, 60000].",
+          "x-vsag-tier": 1
+        },
+        "doc_prune_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of lowest-weight mass pruned per document during Build and Add, in [0.0, 1.0).",
+          "x-vsag-tier": 1
+        },
+        "term_prune_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of lowest-weight postings trimmed per term per window during Build, in [0.0, 1.0).",
+          "x-vsag-tier": 2
+        },
+        "term_retain_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Global build-time posting cap per term divided evenly across windows (0 disables).",
+          "x-vsag-tier": 2
+        },
+        "use_quantization": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string", "const": "fp16" }
+          ],
+          "default": false,
+          "description": "Posting weight encoding: false stores fp32, true stores 8-bit sq8, and 'fp16' stores half precision.",
+          "x-vsag-tier": 1
+        },
+        "use_reorder": {
+          "type": "boolean",
+          "default": false,
+          "description": "Retain a forward document store to rescore coarse candidates.",
+          "x-vsag-tier": 1
+        },
+        "rerank_type": {
+          "type": "string",
+          "enum": ["fp32", "fp16", "dmq8"],
+          "default": "fp32",
+          "description": "Forward rerank encoding ('fp16' and 'dmq8' require use_reorder=true).",
+          "x-vsag-tier": 1
+        },
+        "dmq_shared_codebook_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 1024,
+          "description": "Posting-frequency floor below which terms share one DMQ codebook when rerank_type is 'dmq8'.",
+          "x-vsag-tier": 2
+        },
+        "rerank_layout": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "Leading high-weight term count used to sort forward rerank records for locality (0 disables; requires use_reorder=true and non-dmq8).",
+          "x-vsag-tier": 2
+        },
+        "remap_term_ids": {
+          "type": "boolean",
+          "default": false,
+          "description": "Map sparse or wide uint32 external term IDs into compact internal IDs bounded by term_id_limit.",
+          "x-vsag-tier": 1
+        },
+        "avg_doc_term_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 100,
+          "description": "Average non-zero terms per document hint used by EstimateMemory.",
+          "x-vsag-tier": 2
+        },
+        "immutable": {
+          "type": "boolean",
+          "default": false,
+          "description": "Build the compact read-only in-memory term layout immediately (disables incremental Add).",
+          "x-vsag-tier": 2
+        },
+        "posting_cache_capacity_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Runtime LRU cache byte budget for parsed term postings on disk read backends (0 disables).",
+          "x-vsag-tier": 2
+        },
+        "term_io": {
+          "$ref": "common.schema.json#/$defs/sindi_v2_term_io"
+        },
+        "rerank_io": {
+          "$ref": "common.schema.json#/$defs/sindi_v2_rerank_io"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "rerank_type": { "enum": ["fp16", "dmq8"] }
+            },
+            "required": ["rerank_type"]
+          },
+          "then": {
+            "required": ["use_reorder"],
+            "properties": {
+              "use_reorder": { "const": true }
+            }
+          }
+        }
+      ]
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type"],
+      "description": "CreateIndex('sindi_v2', ...) JSON configuration envelope.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "dtype": {
+          "type": "string",
+          "const": "sparse",
+          "description": "Required sparse input data type for SINDI_V2.",
+          "x-vsag-tier": 1
+        },
+        "metric_type": {
+          "type": "string",
+          "const": "ip",
+          "description": "Required inner-product metric ('distance = 1 - inner_product') for SINDI_V2.",
+          "x-vsag-tier": 1
+        },
+        "dim": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4096,
+          "description": "Optional sparse dimension placeholder (defaults to 4096; term_id_limit bounds vocabulary IDs).",
+          "x-vsag-tier": 2
+        },
+        "repr": {
+          "type": "string",
+          "const": "sparse",
+          "description": "Optional record layout ('sparse' required when explicit with dtype='sparse').",
+          "x-vsag-tier": 2
+        },
+        "extra_info_size": {
+          "$ref": "common.schema.json#/$defs/extra_info_size"
+        },
+        "use_old_serial_format": {
+          "$ref": "common.schema.json#/$defs/use_old_serial_format"
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Runtime search parameters nested under 'sindi_v2'.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "n_candidate": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "Coarse candidate pool size before reranking (0 uses topk).",
+          "x-vsag-tier": 1
+        },
+        "query_prune_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of lowest-weight query terms skipped before scanning postings, in [0.0, 1.0).",
+          "x-vsag-tier": 1
+        },
+        "term_prune_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "exclusiveMaximum": 1.0,
+          "default": 0.0,
+          "description": "Fraction of lowest-weight postings skipped at the tail of each queried term list, in [0.0, 1.0).",
+          "x-vsag-tier": 2
+        },
+        "term_retain_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Global scan cap per term divided across windows (0 disables).",
+          "x-vsag-tier": 2
+        },
+        "filter_callback_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Maximum Filter::CheckValid calls per filtered query (0 means unlimited).",
+          "x-vsag-tier": 2
+        },
+        "window_parallelism": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 1,
+          "description": "Execution slots in [1, 16] for partitioned parallel KNN on immutable in-memory indexes.",
+          "x-vsag-tier": 2
+        },
+        "parallel_n_candidate_ratio": {
+          "type": "number",
+          "minimum": 1.0,
+          "default": 2.0,
+          "description": "Multiplier (>= 1.0) sizing total per-partition candidate heap capacity.",
+          "x-vsag-tier": 2
+        },
+        "timeout_ms": {
+          "$ref": "common.schema.json#/$defs/search_timeout_ms"
+        },
+        "parallelism": {
+          "$ref": "common.schema.json#/$defs/search_parallelism",
+          "description": "Accepted by the shared parser and ignored on SINDI_V2 (use window_parallelism instead)."
+        },
+        "factor": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Accepted by the shared parser and ignored on SINDI_V2.",
+          "x-vsag-tier": 2
+        },
+        "enable_reorder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Accepted by the shared parser and ignored on SINDI_V2 (build-time use_reorder controls reranking).",
+          "x-vsag-tier": 2
+        },
+        "parallel_rerank_reads": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Distribute multi-batch async_io rerank reads across SearchResource slots.",
+          "x-vsag-tier": 3
+        },
+        "profile_search": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Record partition wall times and rerank read metrics in search statistics.",
+          "x-vsag-tier": 3
+        },
+        "diagnose_search": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Hash candidate heaps and final results for determinism diagnostics.",
+          "x-vsag-tier": 3
+        },
+        "profile_cpu": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Sample caller and worker thread CPU times.",
+          "x-vsag-tier": 3
+        },
+        "use_term_lists_heap_insert": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "[Legacy] Ignored compatibility key; heap insertion adapts automatically from prune ratios.",
+          "x-vsag-tier": 3
+        }
+      }
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sindi_v2"],
+      "description": "Search JSON envelope for 'sindi_v2'.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "threshold": {
+          "$ref": "common.schema.json#/$defs/search_threshold"
+        },
+        "sindi_v2": {
+          "$ref": "#/$defs/search_params"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/build"
+}
