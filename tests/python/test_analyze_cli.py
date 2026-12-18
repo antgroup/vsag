@@ -2643,3 +2643,26 @@ def test_dataset_protects_hdf5_storage_files(workdir, tmp_path, layout, option):
     assert result.returncode == 1
     assert "names the same file as --dataset (train in" in result.stderr
     assert storage.read_bytes() == before
+
+
+def test_dataset_unknown_distance_warns(workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    path = tmp_path / "typo.hdf5"
+    _write_hdf5(h5py, str(path), base, queries, distance="euclidian")
+    result = _pyvsag("analyze", str(workdir / "index.bin"), "-d", str(path), "--no-missed")
+    assert result.returncode == 0, result.stderr
+    assert "unknown dataset distance 'euclidian'" in result.stderr
+    _recall(json.loads(result.stdout))
+
+
+def test_dataset_short_neighbors_names_the_dataset(workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    neighbors = np.zeros((QUERY_COUNT - 1, GT_DEPTH), dtype=np.int64)
+    path = tmp_path / "short_rows.hdf5"
+    _write_hdf5(h5py, str(path), base, queries, neighbors=neighbors, distance="euclidean")
+    result = _pyvsag("analyze", str(workdir / "index.bin"), "-d", str(path))
+    assert result.returncode == 1
+    assert "HDF5 dataset 'neighbors'" in result.stderr
+    assert "%d rows, fewer than the %d queries" % (QUERY_COUNT - 1, QUERY_COUNT) in result.stderr

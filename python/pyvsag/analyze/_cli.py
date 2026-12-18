@@ -41,6 +41,7 @@ import tempfile
 import numpy as np
 
 from .. import Index, set_logger_off
+from .._hdf5 import HDF5_METRICS
 from .._index import _matching_identity, _parse_name, _SaveDestination
 from . import _gt_cache
 from ._inspect import inspect_file
@@ -1080,15 +1081,6 @@ def _drop_skipped_save(analysis):
         skipped.pop("save_groundtruth_path", None)
 
 
-def _hdf5_metrics():
-    """Return the HDF5 ``distance`` attribute to metric map, reusing the eval one if importable."""
-    try:
-        from ..eval.dataset import _HDF5_METRICS
-    except (ImportError, OSError):
-        return {"euclidean": "l2", "angular": "cosine", "ip": "ip", "l2": "l2", "cosine": "cosine"}
-    return _HDF5_METRICS
-
-
 def _hdf5_storage_files(dataset):
     """Return the paths of every file that stores the data of HDF5 ``dataset``.
 
@@ -1141,7 +1133,6 @@ def _analyze_dataset(index, args, stats, info):
     dim = info.get("dim")
     if dim is None:
         dim = getattr(index, "_dim", None)
-    metrics = _hdf5_metrics()
     with h5py.File(args.dataset, "r") as file:
         kind = file.attrs.get("type", "dense")
         kind = kind.decode("utf-8") if isinstance(kind, bytes) else str(kind)
@@ -1152,9 +1143,15 @@ def _analyze_dataset(index, args, stats, info):
             attribute = (
                 attribute.decode("utf-8") if isinstance(attribute, bytes) else str(attribute)
             )
-            metric = metrics.get(attribute)
+            metric = HDF5_METRICS.get(attribute)
             index_metric = info.get("metric_type")
-            if metric is not None and index_metric is not None and metric != index_metric:
+            if metric is None:
+                known = ", ".join(sorted(HDF5_METRICS))
+                sys.stderr.write(
+                    "%s: warning: unknown dataset distance %r (known: %s); the index metric "
+                    "is not checked against it\n" % (prog, attribute, known)
+                )
+            elif index_metric is not None and metric != index_metric:
                 sys.stderr.write(
                     "%s: warning: the dataset distance %r maps to metric %r, but the index "
                     "metric is %r\n" % (prog, attribute, metric, index_metric)
@@ -1222,6 +1219,11 @@ def _analyze_dataset(index, args, stats, info):
     groundtruth = _groundtruth_argument(args.groundtruth_path, truncated, args.max_queries)
     if neighbors is not None:
         if use_neighbors:
+            if neighbors.shape[0] < kept:
+                raise ValueError(
+                    "HDF5 dataset 'neighbors' in %s has %d rows, fewer than the %d queries"
+                    % (args.dataset, neighbors.shape[0], kept)
+                )
             ids = np.ascontiguousarray(neighbors[:kept])
             if distances is not None:
                 groundtruth = (ids, np.ascontiguousarray(distances[:kept]))
