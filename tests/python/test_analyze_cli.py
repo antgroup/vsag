@@ -2727,3 +2727,37 @@ def test_dataset_protects_vds_prefix_sources(workdir, tmp_path):
     assert result.returncode == 1, result.stderr
     assert "names the same file as --dataset (train in" in result.stderr
     assert storage.read_bytes() == before
+
+
+def test_dataset_refuses_hdf5_destinations(workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    base = np.ascontiguousarray(base, dtype=np.float32)
+    # The virtual train maps b.hdf5:/x, which links through c.hdf5:/x to d.hdf5:/x; the
+    # intermediate c.hdf5 is hidden behind the source, so only the HDF5 destination check
+    # protects it.
+    with h5py.File(str(tmp_path / "d.hdf5"), "w") as file:
+        file.create_dataset("x", data=base)
+    for holder, target in (("c.hdf5", "d.hdf5"), ("b.hdf5", "c.hdf5")):
+        with h5py.File(str(tmp_path / holder), "w") as file:
+            file["x"] = h5py.ExternalLink(target, "/x")
+    wrapper = tmp_path / "wrapper.hdf5"
+    with h5py.File(str(wrapper), "w") as file:
+        file.attrs["distance"] = "euclidean"
+        virtual = h5py.VirtualLayout(shape=base.shape, dtype="f4")
+        virtual[:] = h5py.VirtualSource("b.hdf5", "x", shape=base.shape)
+        file.create_virtual_dataset("train", virtual)
+        file.create_dataset("test", data=queries)
+    unrelated = tmp_path / "unrelated.hdf5"
+    with h5py.File(str(unrelated), "w") as file:
+        file.create_dataset("y", data=queries)
+    index = str(workdir / "index.bin")
+    for option, target in (("-o", tmp_path / "c.hdf5"), ("--save-gt", unrelated)):
+        before = target.read_bytes()
+        args = ["analyze", index, "-d", str(wrapper), option, str(target)]
+        if option == "-o":
+            args += ["-f", "json"]
+        result = _pyvsag(*args)
+        assert result.returncode == 1, result.stderr
+        assert "names an existing HDF5 file" in result.stderr
+        assert target.read_bytes() == before

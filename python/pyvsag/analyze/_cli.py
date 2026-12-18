@@ -1219,6 +1219,55 @@ def _protect_hdf5_backing_file(args, file, name):
             args.save_groundtruth_path.protect(option, path)
 
 
+_HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
+
+
+def _is_hdf5_file(path):
+    """Return whether ``path`` is an existing HDF5 file (superblock at 0 or a 2^n offset)."""
+    try:
+        with open(path, "rb") as file:
+            for offset in [0] + [512 << shift for shift in range(12)]:
+                file.seek(offset)
+                if file.read(len(_HDF5_SIGNATURE)) == _HDF5_SIGNATURE:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _reject_hdf5_destinations(args):
+    """Refuse ``--output`` and ``--save-gt`` destinations that are existing HDF5 files.
+
+    The backing files of a ``--dataset`` input are protected by name, but HDF5 can
+    reach further HDF5 files in ways that cannot all be enumerated (links nested in
+    virtual sources, printf-style source file patterns, ...). Neither destination is
+    ever meant to be an HDF5 file, so overwriting one is refused outright.
+    """
+    destinations = []
+    if args.output is not None:
+        destinations.append(("--output", args.output))
+    save = args.save_groundtruth_path
+    if save is not None:
+        destinations.append(("--save-gt", getattr(save, "path", save)))
+    protected = set()
+    for entry in getattr(args, "protected_inputs", None) or ():
+        if entry[2] is not None:
+            protected.add((entry[2].st_dev, entry[2].st_ino))
+    for option, path in destinations:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        if (info.st_dev, info.st_ino) in protected:
+            # A named input; the publication check reports it with a precise message.
+            continue
+        if _is_hdf5_file(path):
+            raise ValueError(
+                "%s names an existing HDF5 file (%s); with --dataset, HDF5 files are never "
+                "overwritten because they may store the dataset" % (option, path)
+            )
+
+
 def _analyze_dataset(index, args, stats, info):
     """Return the analysis dict of a search run whose data comes from ``--dataset``."""
     import h5py
@@ -1255,6 +1304,7 @@ def _analyze_dataset(index, args, stats, info):
         for name in ("train", "test", "neighbors", "distances"):
             if name in file:
                 _protect_hdf5_backing_file(args, file, name)
+        _reject_hdf5_destinations(args)
         queries = None
         if args.query_path is None:
             if "test" not in file:
