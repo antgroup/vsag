@@ -388,3 +388,25 @@ normal timeout with partial results, not necessarily a complete scan. Counts and
 elapsed time are sampled only at worker, bucket and batch boundaries, not per
 candidate. Diagnostics still perturb execution; use selectively. No claim of
 zero overhead or zero regression when disabled is implied.
+
+## Optional CUDA Training Backend for E-Means
+
+When built with `-DENABLE_CUDA=ON`, `vsag::EMeansCluster` (and IVF with
+`ivf_train_type: "e_means"` and `enable_gpu_build: true`) can run FP32 E-Means training on CUDA
+while keeping CPU execution as the default (`KMeansGpuConfig::enabled = false`):
+
+- **Build switch**: configure CMake with `-DENABLE_CUDA=ON` (and `-DVSAG_CUDA_ARCHITECTURES=<arch>`).
+  With `-DENABLE_CUDA=OFF`, the stub backend compiles unconditionally and every run stays on CPU.
+- **Runtime configuration**: pass `KMeansGpuConfig` (`enabled`, `device_id`, `memory_budget`,
+  `min_work_threshold`) to `EMeansCluster`, or set `enable_gpu_build`, `gpu_device_id`,
+  `gpu_memory_budget`, and `gpu_min_work_threshold` in IVF `index_param`.
+- **Persistent GPU state and exact semantics**: centroids, squared norms, EMA sums (`float`) and
+  counts (`double`), and batch/final accumulators stay resident on the device across mini-batches,
+  while batch rows and final full reassignment stream in bounded chunks sized by
+  `vsag::gpu::PlanEMeans`. Batch order, per-batch EMA updates, periodic weak-cluster revival,
+  last-epoch-mean finalization, and final full assignment preserve the CPU algorithm.
+- **Fallback and failure consistency**: small workloads below `min_work_threshold`, unavailable or
+  invalid device ordinals, non-CUDA builds, insufficient `memory_budget`, or any mid-run GPU error
+  leave output buffers untouched and cleanly run CPU E-Means from the original input and seed,
+  never double-applying EMA on partial state.
+- **Reproducible benchmark**: see `examples/cpp/emeans_cuda_benchmark.cpp`.
