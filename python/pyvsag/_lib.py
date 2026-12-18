@@ -83,7 +83,10 @@ def _load():
         return _handle
     with _load_lock:
         if _handle is None:
-            handle = ffi.dlopen(_LIBRARY_PATH)
+            # Keep libvsag_c mapped across interpreter shutdown so late cyclic ffi.gc
+            # finalizers and runtime worker teardown never jump into unmapped code.
+            flags = getattr(ffi, "RTLD_NODELETE", 0)
+            handle = ffi.dlopen(_LIBRARY_PATH, flags) if flags else ffi.dlopen(_LIBRARY_PATH)
             version = handle.vsag_c_api_version()
             if version != EXPECTED_C_API_VERSION:
                 raise ImportError(

@@ -15,9 +15,39 @@
 #include "default_thread_pool.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "unittest.h"
 using namespace vsag;
+
+namespace {
+
+struct ThreadExitProbe {
+    std::atomic<uint64_t>* exited{nullptr};
+
+    ~ThreadExitProbe() {
+        if (exited != nullptr) {
+            // Delay thread TLS teardown slightly so a pool destructor that detaches
+            // instead of joining returns before its worker threads finish exiting.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            exited->fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+};
+
+void
+arm_thread_exit_probe(std::atomic<uint64_t>& counter) {
+    thread_local ThreadExitProbe probe;
+    probe.exited = &counter;
+}
+
+}  // namespace
 
 TEST_CASE("DefaultThreadPool Basic Test", "[ut][DefaultThreadPool]") {
     DefaultThreadPool pool(4);
@@ -64,4 +94,56 @@ TEST_CASE("DefaultThreadPool SetQueueSizeLimit Test", "[ut][DefaultThreadPool]")
     }
     pool.WaitUntilEmpty();
     REQUIRE(counter == 50);
+}
+
+TEST_CASE("DefaultThreadPool Joins Active And Retired Workers Before Destruction Returns",
+          "[ut][DefaultThreadPool]") {
+    constexpr uint64_t expanded_workers = 16;
+    std::atomic<uint64_t> tls_exited{0};
+    std::atomic<uint64_t> drained_tasks{0};
+
+    {
+        DefaultThreadPool pool(4);
+        pool.SetPoolSize(expanded_workers);
+
+        // Occupy every worker simultaneously so each thread registers its TLS exit probe.
+        std::promise<void> release;
+        auto gate = release.get_future().share();
+        std::mutex ready_mutex;
+        std::condition_variable ready_cv;
+        uint64_t ready_count = 0;
+        std::vector<std::future<void>> barrier_futures;
+        barrier_futures.reserve(expanded_workers);
+
+        for (uint64_t i = 0; i < expanded_workers; ++i) {
+            barrier_futures.push_back(
+                pool.Enqueue([&tls_exited, &ready_mutex, &ready_cv, &ready_count, gate]() {
+                    arm_thread_exit_probe(tls_exited);
+                    {
+                        std::lock_guard<std::mutex> lock(ready_mutex);
+                        ++ready_count;
+                    }
+                    ready_cv.notify_one();
+                    gate.wait();
+                }));
+        }
+        {
+            std::unique_lock<std::mutex> lock(ready_mutex);
+            ready_cv.wait(lock, [&]() { return ready_count == expanded_workers; });
+        }
+        release.set_value();
+        for (auto& fut : barrier_futures) {
+            fut.get();
+        }
+
+        // Shrink the pool so retired workers and remaining active workers both must be joined.
+        pool.SetPoolSize(2);
+        for (uint64_t i = 0; i < 20; ++i) {
+            pool.Enqueue(
+                [&drained_tasks]() { drained_tasks.fetch_add(1, std::memory_order_relaxed); });
+        }
+    }
+
+    REQUIRE(drained_tasks.load(std::memory_order_acquire) == 20);
+    REQUIRE(tls_exited.load(std::memory_order_acquire) == expanded_workers);
 }

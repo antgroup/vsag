@@ -44,5 +44,6 @@ if (APPLE)
 else ()
     target_link_options (vsag_c PRIVATE
         -static-libgcc
+        -Wl,-z,nodelete
         -Wl,--version-script=${PROJECT_SOURCE_DIR}/cmake/vsag_c.map)
 endif ()
