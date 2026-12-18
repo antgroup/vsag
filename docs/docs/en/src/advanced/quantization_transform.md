@@ -59,7 +59,7 @@ auto result = index->KnnSearch(query, topk, search_params).value();
 In the example above, base vectors are first projected from 128 to 64 dimensions (`pca`),
 randomly rotated (`rom`), then quantized with `sq8_uniform`. Reordering is enabled, so HGraph
 keeps an `fp32` precise copy and re-ranks the top candidates returned by the graph search
-(`include/vsag/index.h`; see [Memory Management](memory.md) for the storage implications).
+(`include/vsag/index.h`; see [Memory and resource management](../tuning/runtime_integration.md#memory-and-resource-management) for the storage implications).
 
 ## `tq_chain` syntax
 
@@ -198,4 +198,4 @@ indexes — keep the chain string stable across builds you intend to combine.
 
 - [HGraph index](../indexes/hgraph.md) — parameter reference for `base_quantization_type`,
   `use_reorder`, `precise_quantization_type`.
-- [Memory Management](memory.md) — memory cost of base + precise stores.
+- [Memory and resource management](../tuning/runtime_integration.md#memory-and-resource-management) — memory cost of base + precise stores.

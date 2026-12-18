@@ -417,7 +417,7 @@ DOC_LANG_DIRS = ("en", "zh")
 
 
 def _doc_path(lang):
-    return REPO_ROOT / "docs" / "docs" / lang / "src" / "resources" / "analyze_index.md"
+    return REPO_ROOT / "docs" / "docs" / lang / "src" / "tuning" / "diagnostics.md"
 
 
 def _default_spellings(value):

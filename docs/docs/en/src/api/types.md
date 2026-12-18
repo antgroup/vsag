@@ -127,7 +127,7 @@ The enum groups capabilities into families:
 Declared in `vsag/index_detail_info.h`. These types describe and carry the structured data returned by
 [`Index::GetIndexDetailInfos`](index_class.md#data-retrieval) and
 [`Index::GetDetailDataByName`](index_class.md#data-retrieval). See
-[Index Introspection](../advanced/introspection.md) and
+[Index Introspection](../tuning/diagnostics.md#index-introspection) and
 `examples/cpp/317_feature_get_detail_data.cpp`.
 
 ### `IndexDetailDataType`
@@ -218,7 +218,7 @@ float range_search_recall(const float* base, const int64_t* base_ids, int64_t nu
 ```
 
 Compute the recall of a KNN or range search result against the ground truth derived from the base
-vectors. Handy for tests and benchmarks; see [Benchmarks](../resources/performance.md).
+vectors. Handy for tests and benchmarks; see [Benchmarks](../tuning/autotune_and_eval.md#benchmarks).
 
 ## Constants
 

@@ -167,7 +167,7 @@ See [Filtering and Hybrid Search](../advanced/filtered_search.md).
 | `is_last_search_` | `bool` | `false` | Marks the final call of an iterator sequence. |
 | `expected_labels_` | `std::vector<int64_t>` | `{}` | Ids expected in the result; enables reasoning analysis of missed recalls. |
 
-See [Per-Search Allocator](../advanced/search_allocator.md) and
+See [Per-Search Temporary Allocator](../tuning/runtime_integration.md#per-search-allocator) and
 [Iterator Search](../scenarios/query_modes.md#iterator-search), plus `examples/cpp/313`/`314` for the allocator.
 
 ## `Filter`

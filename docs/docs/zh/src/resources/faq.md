@@ -34,7 +34,7 @@ VSAG 中常用索引面向不同场景。
 - 超大规模、吞吐优先、可接受分桶召回折中时，对比 `ivf`。
 - 有明显分区、租户或路径结构时考虑 `pyramid`。
 
-相关页面：[索引总览](../indexes/)、[最佳实践](best_practices.md)。
+相关页面：[索引总览](../indexes/)、[索引与量化选型指南](../tuning/selection_guide.md)。
 
 ## 为什么同一套参数在不同数据集上的性能差很多？
 
@@ -79,7 +79,7 @@ VSAG 中常用索引面向不同场景。
 - QPS。
 - P50 / P95 / P99 latency。
 
-相关页面：[HGraph](../indexes/hgraph.md)、[性能评估工具](eval.md)。
+相关页面：[HGraph](../indexes/hgraph.md)、[自动调优与性能评估](../tuning/autotune_and_eval.md#性能评估工具)。
 
 ## `sq8_uniform` 为什么通常比 `sq8` 更快？什么时候该开 `use_reorder`？
 

@@ -583,7 +583,7 @@ new_index->Deserialize(binary_set);
 
 如果不需要按路径限定查询范围，[HGraph](hgraph.md) 更简洁，性能通常也更高。
 
-可以通过[索引分析](../resources/analyze_index.md)检查 Pyramid 的树结构、子索引质量、
+可以通过[索引诊断](../tuning/diagnostics.md#索引诊断)检查 Pyramid 的树结构、子索引质量、
 `GetStats()` 输出的 base 采样召回率和重复比例。每个 hierarchy 的 `root_graphs` 会报告
 `root_graph_type`、`bottom_graph_storage_type`、`bottom_graph_node_count`、
 `bottom_graph_size`、`route_graph_count`、`route_node_counts` 和 `route_graph_size`。

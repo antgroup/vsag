@@ -19,11 +19,10 @@ published documentation.
 | Disk-backed and low-memory search | [docs/docs/en/src/scenarios/disk_search.md](docs/en/src/scenarios/disk_search.md) | <https://vsag.io/docs/scenarios/disk_search.html> |
 | Persistence and loading | [docs/docs/en/src/scenarios/persistence.md](docs/en/src/scenarios/persistence.md) | <https://vsag.io/docs/scenarios/persistence.html> |
 | Index lifecycle and updates | [docs/docs/en/src/scenarios/index_lifecycle.md](docs/en/src/scenarios/index_lifecycle.md) | <https://vsag.io/docs/scenarios/index_lifecycle.html> |
-| Memory management | [docs/docs/en/src/advanced/memory.md](docs/en/src/advanced/memory.md) | <https://vsag.io/docs/advanced/memory.html> |
-| Evaluation tool | [docs/docs/en/src/resources/eval.md](docs/en/src/resources/eval.md) | <https://vsag.io/docs/resources/eval.html> |
-| HDF5 dataset format | [docs/docs/en/src/resources/dataset_format.md](docs/en/src/resources/dataset_format.md) | <https://vsag.io/docs/resources/dataset_format.html> |
-| Index analysis (`pyvsag-analyze-index`, HGraph only) | [docs/docs/en/src/resources/analyze_index.md](docs/en/src/resources/analyze_index.md) | <https://vsag.io/docs/resources/analyze_index.html> |
-| Compatibility check | [docs/docs/en/src/resources/check_compatibility.md](docs/en/src/resources/check_compatibility.md) | <https://vsag.io/docs/resources/check_compatibility.html> |
+| Index and quantizer selection | [docs/docs/en/src/tuning/selection_guide.md](docs/en/src/tuning/selection_guide.md) | <https://vsag.io/docs/tuning/selection_guide.html> |
+| Automated tuning and evaluation (`autotune`, `eval_performance`, HDF5 format) | [docs/docs/en/src/tuning/autotune_and_eval.md](docs/en/src/tuning/autotune_and_eval.md) | <https://vsag.io/docs/tuning/autotune_and_eval.html> |
+| Online optimization and diagnostics (`Index::Tune`, `pyvsag-analyze-index`) | [docs/docs/en/src/tuning/diagnostics.md](docs/en/src/tuning/diagnostics.md) | <https://vsag.io/docs/tuning/diagnostics.html> |
+| Production runtime integration (memory, custom IO, compatibility check) | [docs/docs/en/src/tuning/runtime_integration.md](docs/en/src/tuning/runtime_integration.md) | <https://vsag.io/docs/tuning/runtime_integration.html> |
 
 ## Chinese
 
@@ -38,11 +37,10 @@ published documentation.
 | 磁盘与低内存检索 | [docs/docs/zh/src/scenarios/disk_search.md](docs/zh/src/scenarios/disk_search.md) | <https://vsag.io/docs/zh/scenarios/disk_search.html> |
 | 持久化与加载 | [docs/docs/zh/src/scenarios/persistence.md](docs/zh/src/scenarios/persistence.md) | <https://vsag.io/docs/zh/scenarios/persistence.html> |
 | 索引生命周期与增量更新 | [docs/docs/zh/src/scenarios/index_lifecycle.md](docs/zh/src/scenarios/index_lifecycle.md) | <https://vsag.io/docs/zh/scenarios/index_lifecycle.html> |
-| Memory management | [docs/docs/zh/src/advanced/memory.md](docs/zh/src/advanced/memory.md) | <https://vsag.io/docs/zh/advanced/memory.html> |
-| Evaluation tool | [docs/docs/zh/src/resources/eval.md](docs/zh/src/resources/eval.md) | <https://vsag.io/docs/zh/resources/eval.html> |
-| HDF5 dataset format | [docs/docs/zh/src/resources/dataset_format.md](docs/zh/src/resources/dataset_format.md) | <https://vsag.io/docs/zh/resources/dataset_format.html> |
-| Index analysis (`pyvsag-analyze-index`, HGraph only) | [docs/docs/zh/src/resources/analyze_index.md](docs/zh/src/resources/analyze_index.md) | <https://vsag.io/docs/zh/resources/analyze_index.html> |
-| 兼容性检查工具 | [docs/docs/zh/src/resources/check_compatibility.md](docs/zh/src/resources/check_compatibility.md) | <https://vsag.io/docs/zh/resources/check_compatibility.html> |
+| 索引与量化选型指南 | [docs/docs/zh/src/tuning/selection_guide.md](docs/zh/src/tuning/selection_guide.md) | <https://vsag.io/docs/zh/tuning/selection_guide.html> |
+| 自动调优与性能评估（`autotune`、`eval_performance`、HDF5 格式） | [docs/docs/zh/src/tuning/autotune_and_eval.md](docs/zh/src/tuning/autotune_and_eval.md) | <https://vsag.io/docs/zh/tuning/autotune_and_eval.html> |
+| 在线调优与索引诊断（`Index::Tune`、`pyvsag-analyze-index`） | [docs/docs/zh/src/tuning/diagnostics.md](docs/zh/src/tuning/diagnostics.md) | <https://vsag.io/docs/zh/tuning/diagnostics.html> |
+| 生产运行时与内核集成（内存管理、自定义 IO、兼容性检查） | [docs/docs/zh/src/tuning/runtime_integration.md](docs/zh/src/tuning/runtime_integration.md) | <https://vsag.io/docs/zh/tuning/runtime_integration.html> |
 
 ## Historical Design Notes
 

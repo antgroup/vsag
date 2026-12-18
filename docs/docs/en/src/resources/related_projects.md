@@ -20,7 +20,7 @@ easier to assemble complete stacks.
 ## Ecosystem Tooling
 
 - **[ann-benchmarks](https://github.com/erikbern/ann-benchmarks)** — the de-facto ANN benchmark
-  harness; VSAG's [performance evaluation tool](eval.md) is compatible with its dataset format.
+  harness; VSAG's [performance evaluation tool](../tuning/autotune_and_eval.md#evaluation-tool) is compatible with its dataset format.
 - **[cffi](https://cffi.readthedocs.io/)** — powers the `pyvsag` Python binding.
 - **[napi-rs](https://napi.rs/)** — powers the Node.js binding under `typescript/`.
 

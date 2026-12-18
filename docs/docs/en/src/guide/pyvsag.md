@@ -184,7 +184,7 @@ match is rejected with `ValueError`:
 | `knn_search(vector, k, parameters)` | `(ids, distances)`: arrays of shape `(actual_count,)` (`int64`, `float32`), without padding. |
 | `knn_search(index_pointers, indices, values, k, parameters)` | Rectangular arrays of shape `(num_queries, k)`, padded with ID `-1` and distance `+inf`. |
 | `range_search(point, threshold, parameters)` | `(ids, distances)` of all results within `threshold`; empty arrays if none. |
-| `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | The arrays above plus the search statistics as a JSON string (a list of strings for sparse batches). See [Search Statistics](search_statistics.md). |
+| `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | The arrays above plus the search statistics as a JSON string (a list of strings for sparse batches). See [Search Statistics](../tuning/diagnostics.md#search-statistics). |
 
 Arguments can be passed by position or by keyword (`vector=`, `k=`, `parameters=`, `point=`,
 `threshold=`).
@@ -210,7 +210,7 @@ result_ids, result_dists = index.knn_search(
 ```
 
 `pyvsag.sparse` additionally decodes the sparse HDF5 benchmark layout; see
-[Dataset Format](../resources/dataset_format.md).
+[HDF5 Dataset Format](../tuning/autotune_and_eval.md#hdf5-dataset-format).
 
 ## Saving & Loading
 
@@ -249,8 +249,8 @@ pyvsag analyze hgraph.index -q query.bin -b base.bin --ef 300
 ```
 
 The legacy `pyvsag-analyze-index` command (also `python -m pyvsag.analyze`) keeps the original
-defaults. See [Command line (pip)](../resources/analyze_index.md#command-line-pip) and
-[Index Analysis](../resources/analyze_index.md).
+defaults. See [Command line (pip)](../tuning/diagnostics.md#command-line-pip) and
+[Index Diagnosis](../tuning/diagnostics.md#index-diagnosis).
 
 Diagnosis reports are written in English by default and can be rendered in Chinese: pass
 `lang="zh"` to `pyvsag.analyze.build_report` (the default is `lang="en"`), or `--lang zh` to the
@@ -314,7 +314,7 @@ in-memory array, which is written to a temporary file for the duration of the ca
 `_analysis.reference` states how the recall reference was obtained: `exact` for supplied ground
 truth or original base vectors, `approximate` when it is derived from quantized codes, and `none`
 when no recall was computed. Options an index cannot consume are reported under
-`_analysis.skipped`. See [Index Analysis](../resources/analyze_index.md) for the file layouts and
+`_analysis.skipped`. See [Index Diagnosis](../tuning/diagnostics.md#index-diagnosis) for the file layouts and
 the per-index metrics.
 
 ```python

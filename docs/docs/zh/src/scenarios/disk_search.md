@@ -34,7 +34,7 @@ languages: cpp, python
 | `reader_io` | 调用方 `Reader` 对象开销及可选 128 KiB LRU 读缓存。 | 只读按需回调调用方注入的 `vsag::Reader`（支持可选 `ReaderPrefetcher`）。 | 全平台，仅限 C++（通过 `ReaderSet` 或 `LoadParameters::SetReader` 绑定，不可用于 `Build` 写入）。 |
 
 - **Linux 编译开关与 Python Wheel 说明**：C++ 在 Linux 下默认开启 `ENABLE_LIBAIO=ON`（`Makefile` 传入 `VSAG_ENABLE_LIBAIO=ON`），而 `ENABLE_LIBURING=OFF` 需显式传入 `cmake -DENABLE_LIBURING=ON` 开启（见 `examples/cpp/325_feature_uring_io.cpp`）。若编译期未链接对应库或宿主机内核受限，VSAG 会打印一次性告警并回退至带缓冲的文件读取。官方预编译 `pyvsag` Wheel 为保证跨发行版兼容默认关闭 `libaio`（`ENABLE_LIBAIO=OFF`），如需在 Python 中启用原生 `libaio` 批量直读，请在 Linux 上执行 `VSAG_ENABLE_LIBAIO=ON pip install python/` 从源码安装。
-- **自定义回调 IO（`user_defined_io`）**：C++ 调用方还可在 HGraph（内存 `sq8` 基础码 + `fp32` 精确重排）上设置 `"precise_io_type": "user_defined_io"` 与 `"precise_user_defined_io"`，详见[用户自定义 IO](../advanced/user_defined_io.md)。
+- **自定义回调 IO（`user_defined_io`）**：C++ 调用方还可在 HGraph（内存 `sq8` 基础码 + `fp32` 精确重排）上设置 `"precise_io_type": "user_defined_io"` 与 `"precise_user_defined_io"`，详见[自定义 IO](../tuning/runtime_integration.md#自定义-io)。
 - **页缓存预取提示**：文件型 IO 对象与 `reader_io` 支持 `"enable_prefetch_hint": true`（在 HGraph 与 IVF 的 `LoadParameters` 中对应 `"precise_enable_prefetch_hint": true`，见 `examples/cpp/408_feature_reader_prefetch.cpp`），可在检索时向内核发出预读建议或触发 `ReaderPrefetcher::Prefetch`。`O_DIRECT` 直读路径绕过页缓存，会忽略此提示。
 
 ## HGraph 内存粗排 + 磁盘精排与读缓存
@@ -266,4 +266,4 @@ HGraph 查询时开启下界过滤路径（在拆分索引上，`"rabitq_one_bit
 
 - [持久化与加载](persistence.md) — 使用 `SerializeStreaming` / `Index::Load` 持久化快照并通过 `LoadParameters` 按需切换 IO 后端。
 - [索引生命周期与增量更新](index_lifecycle.md) — 管理增量 `Add` / `Remove` 更新，并通过 `SetImmutable()` 冻结只读服务实例。
-- [性能评估工具](../resources/eval.md) 与 [优化器](../advanced/optimizer.md) — 在真实查询分布上评测召回率与磁盘延迟并自动寻优搜索参数。
+- [自动调优与性能评估](../tuning/autotune_and_eval.md#性能评估工具) 与 [在线调优（`Index::Tune`）](../tuning/diagnostics.md#在线调优) — 在真实查询分布上评测召回率与磁盘延迟并自动寻优搜索参数。

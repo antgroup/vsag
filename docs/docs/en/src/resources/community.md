@@ -27,7 +27,7 @@ More than just code:
 - **Docs** — fix typos, add examples, translate pages.
 - **Examples** — contribute end-to-end demos to `examples/cpp/` or `examples/python/`.
 - **Benchmarks** — share results on new hardware or datasets, extending the
-  [reference performance page](performance.md).
+  [reference benchmarks section](../tuning/autotune_and_eval.md#benchmarks).
 - **Ecosystem integrations** — write bindings or adapters for other languages / databases.
 - **Articles** — guest posts are welcome under `docs/blog/` (see the repository README).
 

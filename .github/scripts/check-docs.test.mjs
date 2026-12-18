@@ -44,7 +44,7 @@ const VALID_GUIDE_HEADER = [
 ].join('\n');
 
 describe('STRICT_MIGRATED_PAGES contract', () => {
-    it('lists the Phase 0, Part 1, and Part 2 strict migrated page paths', () => {
+    it('lists the Phase 0, Part 1, Part 2, and Part 3 strict migrated page paths', () => {
         assert.deepEqual(STRICT_MIGRATED_PAGES, [
             'README.md',
             'guide/installation.md',
@@ -59,7 +59,12 @@ describe('STRICT_MIGRATED_PAGES contract', () => {
             'scenarios/query_modes.md',
             'scenarios/disk_search.md',
             'scenarios/persistence.md',
-            'scenarios/index_lifecycle.md'
+            'scenarios/index_lifecycle.md',
+            'tuning/selection_guide.md',
+            'tuning/autotune_and_eval.md',
+            'resources/autotune_api_v1.md',
+            'tuning/diagnostics.md',
+            'tuning/runtime_integration.md'
         ]);
     });
 });

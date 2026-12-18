@@ -50,7 +50,7 @@ auto result = index->KnnSearch(query, topk, search_params).value();
 
 上面的例子里，base 向量先从 128 维降到 64 维（`pca`），随后做随机旋转（`rom`），最后用
 `sq8_uniform` 量化。开启了 reorder，HGraph 同时保留一份 `fp32` 精确副本，对图搜索返回的
-top 候选做精排（`include/vsag/index.h`；存储影响见 [内存管理](memory.md)）。
+top 候选做精排（`include/vsag/index.h`；存储影响见 [内存与资源管理](../tuning/runtime_integration.md#内存与资源管理)）。
 
 ## `tq_chain` 语法
 
@@ -183,4 +183,4 @@ token 两侧的空白会被自动 trim
 
 - [HGraph 索引](../indexes/hgraph.md) —— `base_quantization_type`、`use_reorder`、
   `precise_quantization_type` 等参数说明。
-- [内存管理](memory.md) —— base + precise 存储的内存开销。
+- [内存与资源管理](../tuning/runtime_integration.md#内存与资源管理) —— base + precise 存储的内存开销。

@@ -22,22 +22,11 @@
 
 # 选型、调优与生产集成
 
-- [最佳实践](resources/best_practices.md)
-- [AutoTune 工具](resources/autotune.md)
+- [索引与量化选型指南](tuning/selection_guide.md)
+- [自动调优与性能评估](tuning/autotune_and_eval.md)
   - [AutoTune V1 CLI JSON 契约](resources/autotune_api_v1.md)
-- [性能评估工具](resources/eval.md)
-- [HDF5 数据集格式](resources/dataset_format.md)
-- [标准环境性能参考](resources/performance.md)
-- [优化器](advanced/optimizer.md)
-- [索引分析](resources/analyze_index.md)
-- [搜索归因分析](advanced/search_reasoning.md)
-- [查询统计信息](guide/search_statistics.md)
-- [索引自省](advanced/introspection.md)
-- [内存管理](advanced/memory.md)
-- [搜索路径 Allocator](advanced/search_allocator.md)
-- [用户自定义 IO](advanced/user_defined_io.md)
-- [可扩展性](advanced/extensibility.md)
-- [兼容性检查工具](resources/check_compatibility.md)
+- [在线调优与索引诊断](tuning/diagnostics.md)
+- [生产运行时与内核集成](tuning/runtime_integration.md)
 
 # 参考手册
 

@@ -22,22 +22,11 @@
 
 # Selection, Tuning, and Production
 
-- [Best Practices](resources/best_practices.md)
-- [AutoTune Tool](resources/autotune.md)
+- [Index and Quantizer Selection Guide](tuning/selection_guide.md)
+- [Automated Tuning and Evaluation](tuning/autotune_and_eval.md)
   - [AutoTune V1 CLI JSON Contract](resources/autotune_api_v1.md)
-- [Evaluation Tool](resources/eval.md)
-- [HDF5 Dataset Format](resources/dataset_format.md)
-- [Benchmarks](resources/performance.md)
-- [Optimizer (Tune)](advanced/optimizer.md)
-- [Index Analysis](resources/analyze_index.md)
-- [Search Reasoning](advanced/search_reasoning.md)
-- [Search Statistics](guide/search_statistics.md)
-- [Index Introspection](advanced/introspection.md)
-- [Memory Management](advanced/memory.md)
-- [Per-Search Allocator](advanced/search_allocator.md)
-- [User-Defined IO](advanced/user_defined_io.md)
-- [Extensibility](advanced/extensibility.md)
-- [Compatibility Check Tool](resources/check_compatibility.md)
+- [Online Optimization and Diagnostics](tuning/diagnostics.md)
+- [Production Runtime Integration](tuning/runtime_integration.md)
 
 # Reference Manual
 
