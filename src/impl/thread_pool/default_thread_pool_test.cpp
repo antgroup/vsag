@@ -15,53 +15,329 @@
 #include "default_thread_pool.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <future>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "unittest.h"
 using namespace vsag;
 
+namespace {
+
+struct ThreadExitProbe {
+    std::atomic<uint64_t>* exited{nullptr};
+    std::mutex* notify_mutex{nullptr};
+    std::condition_variable* notify_cv{nullptr};
+
+    ~ThreadExitProbe() {
+        if (exited != nullptr) {
+            // Delay thread TLS teardown slightly so a pool destructor that detaches
+            // instead of joining returns before its worker threads finish exiting.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            exited->fetch_add(1, std::memory_order_acq_rel);
+            if (notify_mutex != nullptr && notify_cv != nullptr) {
+                std::lock_guard<std::mutex> lock(*notify_mutex);
+                notify_cv->notify_all();
+            }
+        }
+    }
+};
+
+void
+arm_thread_exit_probe(std::atomic<uint64_t>& counter,
+                      std::mutex* notify_mutex = nullptr,
+                      std::condition_variable* notify_cv = nullptr) {
+    thread_local ThreadExitProbe probe;
+    probe.exited = &counter;
+    probe.notify_mutex = notify_mutex;
+    probe.notify_cv = notify_cv;
+}
+
+}  // namespace
+
 TEST_CASE("DefaultThreadPool Basic Test", "[ut][DefaultThreadPool]") {
     DefaultThreadPool pool(4);
+    REQUIRE_FALSE(pool.IsCurrentThread());
 
     SECTION("Enqueue and Execute") {
         std::atomic<int> counter{0};
+        std::atomic<bool> saw_current_thread{false};
 
         for (int i = 0; i < 10; ++i) {
-            pool.Enqueue([&counter]() { counter++; });
+            pool.Enqueue([&pool, &counter, &saw_current_thread]() {
+                if (pool.IsCurrentThread()) {
+                    saw_current_thread.store(true, std::memory_order_relaxed);
+                }
+                counter++;
+            });
         }
 
         pool.WaitUntilEmpty();
         REQUIRE(counter == 10);
+        REQUIRE(saw_current_thread.load(std::memory_order_relaxed));
+    }
+
+    SECTION("Zero Thread Pool Clamps SetPoolSize To At Least One") {
+        DefaultThreadPool empty_pool(0);
+        empty_pool.SetPoolSize(0);
+        std::atomic<uint64_t> ran{0};
+        empty_pool.Enqueue([&ran]() { ran.fetch_add(1, std::memory_order_relaxed); }).get();
+        REQUIRE(ran.load(std::memory_order_relaxed) == 1);
     }
 }
 
-TEST_CASE("DefaultThreadPool SetPoolSize Test", "[ut][DefaultThreadPool]") {
-    DefaultThreadPool pool(2);
+TEST_CASE("DefaultThreadPool SetPoolSize Reaps Retired Workers And Survives Growth Failure",
+          "[ut][DefaultThreadPool]") {
+    std::atomic<uint64_t> tls_exited{0};
+    std::mutex exit_mutex;
+    std::condition_variable exit_cv;
 
-    std::atomic<int> counter{0};
-    for (int i = 0; i < 5; ++i) {
-        pool.Enqueue([&counter]() { counter++; });
+    {
+        DefaultThreadPool pool(4);
+
+        // Arm TLS exit probes on all 4 workers simultaneously.
+        std::promise<void> release;
+        auto gate = release.get_future().share();
+        std::mutex ready_mutex;
+        std::condition_variable ready_cv;
+        uint64_t ready_count = 0;
+        std::vector<std::future<void>> futures;
+        futures.reserve(4);
+        for (uint64_t i = 0; i < 4; ++i) {
+            futures.push_back(pool.Enqueue([&]() {
+                arm_thread_exit_probe(tls_exited, &exit_mutex, &exit_cv);
+                {
+                    std::lock_guard<std::mutex> lock(ready_mutex);
+                    ++ready_count;
+                }
+                ready_cv.notify_one();
+                gate.wait();
+            }));
+        }
+        {
+            std::unique_lock<std::mutex> lock(ready_mutex);
+            ready_cv.wait(lock, [&]() { return ready_count == 4; });
+        }
+        release.set_value();
+        for (auto& fut : futures) {
+            fut.get();
+        }
+
+        // Shrink to 1 worker and wait until the 3 retired workers finish exiting so their
+        // handles become eligible for reaping on the next SetPoolSize call.
+        pool.SetPoolSize(1);
+        {
+            std::unique_lock<std::mutex> lock(exit_mutex);
+            REQUIRE(exit_cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+                return tls_exited.load(std::memory_order_acquire) == 3;
+            }));
+        }
+
+        // Regression test: an impossible growth request after shrinking must still join the
+        // collected exited_retired handles cleanly during unwinding instead of terminating.
+        REQUIRE_THROWS(pool.SetPoolSize(std::numeric_limits<uint64_t>::max()));
+
+        // Pool remains healthy and supports subsequent growth, no-op resize, and shrink reaping.
+        pool.SetPoolSize(3);
+        pool.SetPoolSize(3);
+        pool.SetPoolSize(2);
+        std::atomic<uint64_t> completed{0};
+        for (uint64_t i = 0; i < 10; ++i) {
+            pool.Enqueue([&completed]() { completed.fetch_add(1, std::memory_order_relaxed); });
+        }
+        pool.WaitUntilEmpty();
+        REQUIRE(completed.load(std::memory_order_relaxed) == 10);
     }
-    pool.WaitUntilEmpty();
-    REQUIRE(counter == 5);
 
-    pool.SetPoolSize(4);
-
-    counter = 0;
-    for (int i = 0; i < 10; ++i) {
-        pool.Enqueue([&counter]() { counter++; });
-    }
-    pool.WaitUntilEmpty();
-    REQUIRE(counter == 10);
+    // 4 initial workers + 2 workers added during SetPoolSize(3) must all have exited cleanly.
+    REQUIRE(tls_exited.load(std::memory_order_acquire) >= 4);
 }
 
-TEST_CASE("DefaultThreadPool SetQueueSizeLimit Test", "[ut][DefaultThreadPool]") {
-    DefaultThreadPool pool(2);
-    pool.SetQueueSizeLimit(100);
+TEST_CASE("DefaultThreadPool SetQueueSizeLimit Wakes Blocked Producers",
+          "[ut][DefaultThreadPool]") {
+    DefaultThreadPool pool(1);
+    pool.SetQueueSizeLimit(0);  // Clamps to 1.
 
-    std::atomic<int> counter{0};
-    for (int i = 0; i < 50; ++i) {
-        pool.Enqueue([&counter]() { counter++; });
-    }
+    std::promise<void> worker_started;
+    std::promise<void> release_worker;
+    auto gate = release_worker.get_future().share();
+
+    // Occupy the sole worker.
+    auto running = pool.Enqueue([&worker_started, gate]() {
+        worker_started.set_value();
+        gate.wait();
+    });
+    worker_started.get_future().wait();
+
+    // Fill the single queue slot while the worker is still occupied.
+    std::atomic<uint64_t> completed{0};
+    auto queued_slot =
+        pool.Enqueue([&completed]() { completed.fetch_add(1, std::memory_order_relaxed); });
+
+    // A second queued submission must block until SetQueueSizeLimit raises the cap.
+    std::promise<void> producer_entering;
+    std::promise<void> producer_enqueued;
+    std::future<void> blocked_task_future;
+    std::thread producer([&]() {
+        producer_entering.set_value();
+        blocked_task_future =
+            pool.Enqueue([&completed]() { completed.fetch_add(1, std::memory_order_relaxed); });
+        producer_enqueued.set_value();
+    });
+    producer_entering.get_future().wait();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    // Raising the queue limit unblocks the parked producer even before the worker finishes.
+    pool.SetQueueSizeLimit(2);
+    auto enqueued_ready = producer_enqueued.get_future();
+    REQUIRE(enqueued_ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    producer.join();
+
+    // Shrinking the limit and releasing the worker drains all tasks cleanly.
+    pool.SetQueueSizeLimit(1);
+    release_worker.set_value();
+    running.get();
+    queued_slot.get();
+    blocked_task_future.get();
     pool.WaitUntilEmpty();
-    REQUIRE(counter == 50);
+    REQUIRE(completed.load(std::memory_order_relaxed) == 2);
+}
+
+TEST_CASE("DefaultThreadPool Joins Active And Retired Workers Before Destruction Returns",
+          "[ut][DefaultThreadPool]") {
+    constexpr uint64_t expanded_workers = 16;
+    std::atomic<uint64_t> tls_exited{0};
+    std::atomic<uint64_t> drained_tasks{0};
+
+    {
+        DefaultThreadPool pool(4);
+        pool.SetPoolSize(expanded_workers);
+
+        // Occupy every worker simultaneously so each thread registers its TLS exit probe.
+        std::promise<void> release;
+        auto gate = release.get_future().share();
+        std::mutex ready_mutex;
+        std::condition_variable ready_cv;
+        uint64_t ready_count = 0;
+        std::vector<std::future<void>> barrier_futures;
+        barrier_futures.reserve(expanded_workers);
+
+        for (uint64_t i = 0; i < expanded_workers; ++i) {
+            barrier_futures.push_back(
+                pool.Enqueue([&tls_exited, &ready_mutex, &ready_cv, &ready_count, gate]() {
+                    arm_thread_exit_probe(tls_exited);
+                    {
+                        std::lock_guard<std::mutex> lock(ready_mutex);
+                        ++ready_count;
+                    }
+                    ready_cv.notify_one();
+                    gate.wait();
+                }));
+        }
+        {
+            std::unique_lock<std::mutex> lock(ready_mutex);
+            ready_cv.wait(lock, [&]() { return ready_count == expanded_workers; });
+        }
+        release.set_value();
+        for (auto& fut : barrier_futures) {
+            fut.get();
+        }
+
+        // Shrink the pool so retired workers and remaining active workers both must be joined.
+        pool.SetPoolSize(2);
+        for (uint64_t i = 0; i < 20; ++i) {
+            pool.Enqueue(
+                [&drained_tasks]() { drained_tasks.fetch_add(1, std::memory_order_relaxed); });
+        }
+    }
+
+    REQUIRE(drained_tasks.load(std::memory_order_acquire) == 20);
+    REQUIRE(tls_exited.load(std::memory_order_acquire) == expanded_workers);
+}
+
+TEST_CASE("DefaultThreadPool Worker Releasing Last Shared Owner Avoids Self-Join",
+          "[ut][DefaultThreadPool]") {
+    SECTION("Multi-worker pool destroyed inside worker task") {
+        constexpr uint64_t workers = 4;
+        std::atomic<uint64_t> tls_exited{0};
+        auto pool = std::make_shared<DefaultThreadPool>(workers);
+
+        std::promise<void> release;
+        auto gate = release.get_future().share();
+        std::mutex ready_mutex;
+        std::condition_variable ready_cv;
+        uint64_t ready_count = 0;
+        std::vector<std::future<void>> probe_futures;
+        probe_futures.reserve(workers);
+        for (uint64_t i = 0; i < workers; ++i) {
+            probe_futures.push_back(pool->Enqueue([&]() {
+                arm_thread_exit_probe(tls_exited);
+                {
+                    std::lock_guard<std::mutex> lock(ready_mutex);
+                    ++ready_count;
+                }
+                ready_cv.notify_one();
+                gate.wait();
+            }));
+        }
+        {
+            std::unique_lock<std::mutex> lock(ready_mutex);
+            ready_cv.wait(lock, [&]() { return ready_count == workers; });
+        }
+        release.set_value();
+        for (auto& fut : probe_futures) {
+            fut.get();
+        }
+
+        std::promise<void> task_started;
+        std::promise<void> allow_reset;
+        auto reset_gate = allow_reset.get_future();
+        auto last_owner_future = pool->Enqueue([pool, &task_started, &reset_gate]() mutable {
+            task_started.set_value();
+            reset_gate.wait();
+            // Drop the final shared_ptr<DefaultThreadPool> directly on a pool worker thread.
+            pool.reset();
+        });
+        task_started.get_future().wait();
+        pool.reset();
+        allow_reset.set_value();
+
+        last_owner_future.get();
+        DefaultThreadPool::FlushDeferredWorkerJoins();
+        REQUIRE(tls_exited.load(std::memory_order_acquire) == workers);
+    }
+
+    SECTION("Single-worker pool destroyed mid-task still drains trailing queued task") {
+        std::atomic<uint64_t> tls_exited{0};
+        std::atomic<bool> trailing_ran{false};
+        auto pool = std::make_shared<DefaultThreadPool>(1);
+
+        std::promise<void> started;
+        std::promise<void> allow_reset;
+        auto reset_gate = allow_reset.get_future();
+        auto owner_future = pool->Enqueue([pool, &tls_exited, &started, &reset_gate]() mutable {
+            arm_thread_exit_probe(tls_exited);
+            started.set_value();
+            reset_gate.wait();
+            pool.reset();
+        });
+        started.get_future().wait();
+
+        auto trailing_future = pool->Enqueue(
+            [&trailing_ran]() { trailing_ran.store(true, std::memory_order_release); });
+        pool.reset();
+        allow_reset.set_value();
+
+        owner_future.get();
+        trailing_future.get();
+        DefaultThreadPool::FlushDeferredWorkerJoins();
+        REQUIRE(trailing_ran.load(std::memory_order_acquire));
+        REQUIRE(tls_exited.load(std::memory_order_acquire) == 1);
+    }
 }

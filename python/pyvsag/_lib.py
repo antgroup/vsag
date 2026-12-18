@@ -83,7 +83,14 @@ def _load():
         return _handle
     with _load_lock:
         if _handle is None:
-            handle = ffi.dlopen(_LIBRARY_PATH)
+            # Keep libvsag_c mapped across interpreter shutdown so late cyclic ffi.gc
+            # finalizers (which CPython runs after clearing module globals) never jump into
+            # unmapped code. Compose RTLD_NODELETE with RTLD_LAZY explicitly so passing a
+            # non-zero flag mask preserves dlopen's binding mode across glibc/musl/dyld; on
+            # ELF wheels this complements libvsag_c.so's DF_1_NODELETE (-Wl,-z,nodelete),
+            # while also covering macOS dyld and custom PYVSAG_LIBRARY builds.
+            flags = getattr(ffi, "RTLD_LAZY", 0) | getattr(ffi, "RTLD_NODELETE", 0)
+            handle = ffi.dlopen(_LIBRARY_PATH, flags)
             version = handle.vsag_c_api_version()
             if version != EXPECTED_C_API_VERSION:
                 raise ImportError(

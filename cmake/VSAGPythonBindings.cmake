@@ -14,6 +14,10 @@
 
 include_guard (GLOBAL)
 
+option (VSAG_ENABLE_NODELETE
+        "Keep libvsag_c resident across dlclose (-Wl,-z,nodelete) when supported by the linker"
+        ON)
+
 if (NOT ENABLE_PYBINDS)
     return ()
 endif ()
@@ -45,4 +49,16 @@ else ()
     target_link_options (vsag_c PRIVATE
         -static-libgcc
         -Wl,--version-script=${PROJECT_SOURCE_DIR}/cmake/vsag_c.map)
+    if (VSAG_ENABLE_NODELETE)
+        # Complements RTLD_NODELETE in pyvsag._lib (which also covers macOS dyld and custom
+        # PYVSAG_LIBRARY builds): ELF DF_1_NODELETE keeps libvsag_c.so mapped if CPython or
+        # another cffi consumer dlcloses the handle before late cyclic GC finalizers or
+        # static/TLS runtime destructors finish. Embedders requiring an unloadable library
+        # can configure -DVSAG_ENABLE_NODELETE=OFF.
+        include (CheckLinkerFlag)
+        check_linker_flag (CXX "-Wl,-z,nodelete" VSAG_LINKER_SUPPORTS_Z_NODELETE)
+        if (VSAG_LINKER_SUPPORTS_Z_NODELETE)
+            target_link_options (vsag_c PRIVATE -Wl,-z,nodelete)
+        endif ()
+    endif ()
 endif ()

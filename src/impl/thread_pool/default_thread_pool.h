@@ -15,10 +15,15 @@
 
 #pragma once
 
-#include <ThreadPool.h>
-
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <future>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <vector>
 
 #include "vsag/thread_pool.h"
 
@@ -28,10 +33,19 @@ class DefaultThreadPool : public ThreadPool {
 public:
     explicit DefaultThreadPool(std::uint64_t threads);
 
+    ~DefaultThreadPool() override;
+
+    DefaultThreadPool(const DefaultThreadPool&) = delete;
+    DefaultThreadPool&
+    operator=(const DefaultThreadPool&) = delete;
+    DefaultThreadPool(DefaultThreadPool&&) = delete;
+    DefaultThreadPool&
+    operator=(DefaultThreadPool&&) = delete;
+
     std::future<void>
     Enqueue(std::function<void(void)> task) override;
 
-    bool
+    [[nodiscard]] bool
     IsCurrentThread() const;
 
     void
@@ -43,8 +57,34 @@ public:
     void
     SetPoolSize(std::uint64_t limit) override;
 
+    static void
+    FlushDeferredWorkerJoins() noexcept;
+
 private:
-    std::unique_ptr<progschj::ThreadPool> pool_;
+    struct WorkerHandle;
+    struct SharedState;
+    struct ScopedWorkerJoiner;
+    class DeferredWorkerReaper;
+
+    static void
+    start_worker_locked(const std::shared_ptr<SharedState>& state);
+
+    static void
+    worker_loop(std::shared_ptr<SharedState> state, WorkerHandle* worker);
+
+    static void
+    join_raw_thread_noexcept(std::thread& thread, const char* role) noexcept;
+
+    static void
+    join_worker_direct_noexcept(std::unique_ptr<WorkerHandle>& worker) noexcept;
+
+    static void
+    join_worker_noexcept(std::unique_ptr<WorkerHandle>& worker) noexcept;
+
+    void
+    shutdown() noexcept;
+
+    std::shared_ptr<SharedState> state_;
 };
 
 }  // namespace vsag
