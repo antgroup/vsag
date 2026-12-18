@@ -1081,15 +1081,37 @@ def _drop_skipped_save(analysis):
         skipped.pop("save_groundtruth_path", None)
 
 
+def _hdf5_candidates(name, holder, prefix_variable):
+    """Return the paths HDF5 may resolve storage file ``name`` of file ``holder`` to.
+
+    Besides the name itself, a relative name may be resolved against the directory of
+    the holding file and the prefixes of environment variable ``prefix_variable``
+    (``${ORIGIN}`` standing for that directory), and HDF5 may also look up the base
+    name of an absolute one there. Returning a superset is safe: these paths are only
+    protected from being written.
+    """
+    name = os.fsdecode(name)
+    origin = os.path.dirname(holder)
+    prefixes = [origin]
+    for prefix in os.environ.get(prefix_variable, "").split(os.pathsep):
+        if prefix:
+            prefixes.append(prefix.replace("${ORIGIN}", origin))
+    tail = os.path.basename(name) if os.path.isabs(name) else name
+    paths = [name]
+    if tail != name:
+        paths.append(tail)
+    paths += [os.path.join(prefix, tail) for prefix in prefixes]
+    return paths
+
+
 def _hdf5_storage_files(dataset, _seen=None):
     """Return the paths of every file that stores the data of HDF5 ``dataset``.
 
     That is the file holding the dataset (for a dataset reached through an external
     link, the linked file), the raw files of external storage and the source files of
     a virtual dataset. The source datasets of a virtual dataset are inspected
-    recursively, so their own storage files are returned too. A relative storage path
-    may be resolved against the working directory or the directory of the holding
-    file, so both candidates are returned.
+    recursively, so their own storage files are returned too. Relative storage paths
+    are expanded to every candidate :func:`_hdf5_candidates` returns.
     """
     import h5py
 
@@ -1100,23 +1122,15 @@ def _hdf5_storage_files(dataset, _seen=None):
         return []
     seen.add(key)
     paths = [holder]
-
-    def candidates(name):
-        name = os.fsdecode(name)
-        result = [name]
-        if not os.path.isabs(name):
-            result.append(os.path.join(os.path.dirname(holder), name))
-        return result
-
     for entry in dataset.external or ():
-        paths += candidates(entry[0])
+        paths += _hdf5_candidates(entry[0], holder, "HDF5_EXTFILE_PREFIX")
     if not dataset.is_virtual:
         return paths
     for source in dataset.virtual_sources():
         if os.fsdecode(source.file_name) == ".":
             names = [None]
         else:
-            names = candidates(source.file_name)
+            names = _hdf5_candidates(source.file_name, holder, "HDF5_VDS_PREFIX")
             paths += names
         for name in names:
             try:
@@ -1132,16 +1146,68 @@ def _hdf5_storage_files(dataset, _seen=None):
     return paths
 
 
-def _protect_hdf5_backing_file(args, dataset, name):
+def _hdf5_link_files(file, path, _seen=None):
+    """Return the files the external links on ``path`` in HDF5 ``file`` pass through.
+
+    Indexing a file resolves a whole chain of external links at once (for example
+    ``A/train -> B/train -> C/train``) and only exposes the final holder, so every link
+    on the path is inspected before it is followed, intermediate files included.
+    """
+    import h5py
+
+    seen = set() if _seen is None else _seen
+    key = (os.path.realpath(file.filename), path)
+    if key in seen:
+        return []
+    seen.add(key)
+    paths = []
+    parts = [part for part in path.split("/") if part]
+    group = file["/"]
+    for position, part in enumerate(parts):
+        rest = "/".join(parts[position + 1 :])
+        try:
+            link = group.get(part, getlink=True)
+        except (OSError, KeyError, TypeError, ValueError):
+            return paths
+        if isinstance(link, h5py.ExternalLink):
+            target = link.path.rstrip("/") + ("/" + rest if rest else "")
+            names = _hdf5_candidates(link.filename, file.filename, "HDF5_EXT_PREFIX")
+            paths += names
+            for name in names:
+                if not os.path.exists(name):
+                    continue
+                try:
+                    with h5py.File(name, "r") as linked:
+                        paths += _hdf5_link_files(linked, target, seen)
+                except (OSError, KeyError, TypeError, ValueError):
+                    continue
+            return paths
+        if isinstance(link, h5py.SoftLink):
+            target = link.path.rstrip("/") + ("/" + rest if rest else "")
+            if not target.startswith("/"):
+                target = group.name.rstrip("/") + "/" + target
+            return paths + _hdf5_link_files(file, target, seen)
+        if link is None or not rest:
+            return paths
+        try:
+            group = group[part]
+        except (OSError, KeyError, TypeError, ValueError):
+            return paths
+        if not isinstance(group, h5py.Group):
+            return paths
+    return paths
+
+
+def _protect_hdf5_backing_file(args, file, name):
     """Protect the files that store HDF5 dataset ``name`` from ``--output`` and ``--save-gt``.
 
-    A dataset can live outside the ``--dataset`` file: behind an external link (for
-    example the original corpus a query split links its ``train`` to), in external raw
-    storage or in the sources of a virtual dataset. Those files are protected like the
-    ``--dataset`` file itself.
+    A dataset can live outside the ``--dataset`` file: behind a chain of external links
+    (for example the original corpus a query split links its ``train`` to), in external
+    raw storage or in the sources of a virtual dataset. All those files are protected
+    like the ``--dataset`` file itself.
     """
     protected = getattr(args, "protected_inputs", None)
-    for path in _hdf5_storage_files(dataset):
+    for path in _hdf5_link_files(file, name) + _hdf5_storage_files(file[name]):
         option = "--dataset (%s in %s)" % (name, path)
         try:
             info = os.stat(path)
@@ -1188,7 +1254,7 @@ def _analyze_dataset(index, args, stats, info):
             raise ValueError("missing required HDF5 dataset 'train' in %s" % (args.dataset,))
         for name in ("train", "test", "neighbors", "distances"):
             if name in file:
-                _protect_hdf5_backing_file(args, file[name], name)
+                _protect_hdf5_backing_file(args, file, name)
         queries = None
         if args.query_path is None:
             if "test" not in file:

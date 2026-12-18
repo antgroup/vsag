@@ -2673,3 +2673,57 @@ def test_dataset_short_neighbors_names_the_dataset(workdir, tmp_path):
     assert result.returncode == 1
     assert "HDF5 dataset 'neighbors'" in result.stderr
     assert "%d rows, fewer than the %d queries" % (QUERY_COUNT - 1, QUERY_COUNT) in result.stderr
+
+
+def test_dataset_protects_intermediate_external_link_files(workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    corpus, middle, split = (tmp_path / name for name in ("c.hdf5", "b.hdf5", "a.hdf5"))
+    with h5py.File(str(corpus), "w") as file:
+        file.create_dataset("train", data=base)
+    for holder, target in ((middle, corpus), (split, middle)):
+        with h5py.File(str(holder), "w") as file:
+            file.attrs["distance"] = "euclidean"
+            file["train"] = h5py.ExternalLink(target.name, "/train")
+            file.create_dataset("test", data=queries)
+    before = middle.read_bytes()
+    result = _pyvsag(
+        "analyze", str(workdir / "index.bin"), "-d", str(split), "-o", str(middle), "-f", "json"
+    )
+    assert result.returncode == 1
+    assert "names the same file as --dataset (train in" in result.stderr
+    assert middle.read_bytes() == before
+
+
+def test_dataset_protects_vds_prefix_sources(workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    base = np.ascontiguousarray(base, dtype=np.float32)
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir()
+    storage = corpus_dir / "source.hdf5"
+    with h5py.File(str(storage), "w") as file:
+        file.create_dataset("x", data=base)
+    wrapper = tmp_path / "split" / "wrapper.hdf5"
+    wrapper.parent.mkdir()
+    with h5py.File(str(wrapper), "w") as file:
+        file.attrs["distance"] = "euclidean"
+        virtual = h5py.VirtualLayout(shape=base.shape, dtype="f4")
+        virtual[:] = h5py.VirtualSource("source.hdf5", "x", shape=base.shape)
+        file.create_virtual_dataset("train", virtual)
+        file.create_dataset("test", data=queries)
+    before = storage.read_bytes()
+    result = _pyvsag(
+        "analyze",
+        str(workdir / "index.bin"),
+        "-d",
+        str(wrapper),
+        "-o",
+        str(storage),
+        "-f",
+        "json",
+        env={"HDF5_VDS_PREFIX": str(corpus_dir)},
+    )
+    assert result.returncode == 1, result.stderr
+    assert "names the same file as --dataset (train in" in result.stderr
+    assert storage.read_bytes() == before
