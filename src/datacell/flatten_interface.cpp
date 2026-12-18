@@ -15,6 +15,7 @@
 #include "flatten_interface.h"
 
 #include "flatten_interface_factory.h"
+#include "gdaq_datacell.h"
 #include "index_common_param.h"
 #include "inner_string_params.h"
 
@@ -71,6 +72,10 @@ FlattenInterface::MakeInstance(const FlattenInterfaceParamPtr& param,
     }
     if (param->name == SPARSE_VECTOR_DATA_CELL) {
         return MakeSparseVectorDataCell(param, common_param);
+    }
+    if (param->quantizer_parameter != nullptr &&
+        param->quantizer_parameter->GetTypeName() == QUANTIZATION_TYPE_VALUE_GDAQ_J) {
+        return MakeGDAQDataCell(param, common_param);
     }
     return MakeFlattenDataCell(param, common_param);
 }

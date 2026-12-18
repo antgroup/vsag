@@ -32,6 +32,7 @@
 #include "impl/query_computer_pool.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "impl/searcher/hgraph_rabitq_searcher.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "utils/search_lock.h"
 #include "utils/search_threshold.h"
 #include "utils/util_functions.h"
@@ -398,6 +399,11 @@ HGraph::KnnSearch(const DatasetPtr& query,
     this->validate_knn_args(query, k);
 
     auto params = HGraphSearchParameters::FromJson(parameters);
+    // The generic lower-bound candidate path routes prefix hits to supplement scoring.
+    if (reorder_by_base_ and params.enable_reorder and
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ_J) {
+        params.rabitq_one_bit_search = true;
+    }
     const bool external =
         rabitq_fused_datacell_ != nullptr and rabitq_fused_datacell_->HasExternalSupplement();
     CHECK_ARGUMENT(not external, "external_supplement does not support iterator search");
@@ -1091,6 +1097,11 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
 
     auto params = HGraphSearchParameters::FromJson(request.params_str_);
+    // The generic lower-bound candidate path routes prefix hits to supplement scoring.
+    if (reorder_by_base_ and params.enable_reorder and
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ_J) {
+        params.rabitq_one_bit_search = true;
+    }
     if (request.enable_attribute_filter_) {
         CHECK_ARGUMENT(this->attr_filter_index_ != nullptr,
                        "attribute filtering requires use_attribute_filter at build time");
