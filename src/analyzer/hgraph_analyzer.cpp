@@ -1399,6 +1399,9 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
         allow_parallel ? get_parallel_worker_count(candidate_count, kBlockSize * 2) : 1;
 
     auto push_candidate = [effective_topk](const DistHeapPtr& heap, float dist, InnerIdType id) {
+        if (std::isnan(dist)) {
+            return;
+        }
         if (heap->Size() < effective_topk) {
             heap->Push({dist, id});
         } else if (dist < heap->Top().first) {
@@ -1584,8 +1587,11 @@ HGraphAnalyzer::calculate_groundtruth(const Vector<float>& sample_datas,
                 }
             }
             std::sort(combined.begin(), combined.end(), [](const auto& lhs, const auto& rhs) {
-                if (lhs.first != rhs.first) {
-                    return lhs.first < rhs.first;
+                if (lhs.first < rhs.first) {
+                    return true;
+                }
+                if (rhs.first < lhs.first) {
+                    return false;
                 }
                 return lhs.second < rhs.second;
             });
