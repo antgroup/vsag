@@ -32,6 +32,8 @@ records land on it. All native output, including that late flush, ends up on std
 
 import argparse
 import contextlib
+import fnmatch
+import glob
 import json
 import os
 import stat
@@ -1104,6 +1106,27 @@ def _hdf5_candidates(name, holder, prefix_variable):
     return paths
 
 
+def _hdf5_matching_datasets(file, name):
+    """Return the datasets of HDF5 ``file`` that virtual source dataset ``name`` maps.
+
+    ``name`` may hold a ``%b`` block pattern, which matches every dataset path it can
+    expand to.
+    """
+    import h5py
+
+    if "%b" not in name:
+        return [file[name]]
+    pattern = "/" + name.lstrip("/").replace("%b", "*")
+    found = []
+
+    def visit(path, item):
+        if isinstance(item, h5py.Dataset) and fnmatch.fnmatchcase("/" + path, pattern):
+            found.append(item)
+
+    file.visititems(visit)
+    return found
+
+
 def _hdf5_storage_files(dataset, _seen=None):
     """Return the paths of every file that stores the data of HDF5 ``dataset``.
 
@@ -1131,16 +1154,25 @@ def _hdf5_storage_files(dataset, _seen=None):
             names = [None]
         else:
             names = _hdf5_candidates(source.file_name, holder, "HDF5_VDS_PREFIX")
+            # A "%b" pattern maps one source file per block; protect every match.
+            names += [
+                match
+                for name in names
+                if "%b" in name
+                for match in glob.glob(glob.escape(name).replace("%b", "*"))
+            ]
             paths += names
         for name in names:
             try:
                 if name is None:
-                    paths += _hdf5_storage_files(dataset.file[source.dset_name], seen)
-                    break
-                if not os.path.exists(name):
+                    for source_dataset in _hdf5_matching_datasets(dataset.file, source.dset_name):
+                        paths += _hdf5_storage_files(source_dataset, seen)
+                    continue
+                if not os.path.isfile(name):
                     continue
                 with h5py.File(name, "r") as file:
-                    paths += _hdf5_storage_files(file[source.dset_name], seen)
+                    for source_dataset in _hdf5_matching_datasets(file, source.dset_name):
+                        paths += _hdf5_storage_files(source_dataset, seen)
             except (OSError, KeyError, TypeError, ValueError):
                 continue
     return paths

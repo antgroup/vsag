@@ -2776,3 +2776,39 @@ def test_dataset_dangling_external_link_is_reported(workdir, tmp_path):
     assert result.returncode == 1
     assert "cannot open HDF5 dataset 'train'" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    base = np.ascontiguousarray(base, dtype=np.float32)
+    rows = base.shape[0] // 2
+    dim = base.shape[1]
+    # Two shards matched by the "shard-%b.h5" pattern, each storing its rows in raw files.
+    for block in range(2):
+        raw = tmp_path / ("raw%d.bin" % block)
+        base[block * rows : (block + 1) * rows].tofile(str(raw))
+        with h5py.File(str(tmp_path / ("shard-%d.h5" % block)), "w") as file:
+            file.create_dataset(
+                "x", shape=(rows, dim), dtype="f4", external=[(str(raw), 0, rows * dim * 4)]
+            )
+    wrapper = tmp_path / "wrapper.hdf5"
+    unlimited = h5py.h5s.UNLIMITED
+    with h5py.File(str(wrapper), "w") as file:
+        file.attrs["distance"] = "euclidean"
+        virtual = h5py.h5s.create_simple((2 * rows, dim), (unlimited, dim))
+        virtual.select_hyperslab((0, 0), (unlimited, 1), stride=(rows, 1), block=(rows, dim))
+        source = h5py.h5s.create_simple((rows, dim), (unlimited, dim))
+        source.select_hyperslab((0, 0), (1, 1), block=(rows, dim))
+        plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        plist.set_virtual(virtual, b"shard-%b.h5", b"x", source)
+        h5py.h5d.create(file.id, b"train", h5py.h5t.NATIVE_FLOAT, virtual, dcpl=plist)
+        file.create_dataset("test", data=queries)
+    target = tmp_path / "raw1.bin"
+    before = target.read_bytes()
+    result = _pyvsag(
+        "analyze", str(workdir / "index.bin"), "-d", str(wrapper), "-o", str(target), "-f", "json"
+    )
+    assert result.returncode == 1, result.stderr
+    assert "names the same file as --dataset (train in" in result.stderr
+    assert target.read_bytes() == before
