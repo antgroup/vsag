@@ -1266,9 +1266,10 @@ InnerIndexInterface::get_detail_data_by_info(const IndexDetailInfo& info) const 
 float
 InnerIndexInterface::calc_distance_by_id(const float* query,
                                          int64_t id,
-                                         const FlattenInterfacePtr& data) const {
+                                         const FlattenInterfacePtr& data,
+                                         bool use_joint_score) const {
     std::vector<bool> validity;
-    auto result = calc_distance_by_id(query, &id, 1, data, &validity);
+    auto result = calc_distance_by_id(query, &id, 1, data, &validity, use_joint_score);
     if (validity.empty() or not validity[0]) {
         ThrowLabelNotFound(id);
     }
@@ -1280,7 +1281,8 @@ InnerIndexInterface::calc_distance_by_id(const float* query,
                                          const int64_t* ids,
                                          int64_t count,
                                          const FlattenInterfacePtr& data,
-                                         std::vector<bool>* validity) const {
+                                         std::vector<bool>* validity,
+                                         bool use_joint_score) const {
     CHECK_ARGUMENT(count >= 0, "distance count must be non-negative");
     CHECK_ARGUMENT(
         static_cast<uint64_t>(count) <= std::numeric_limits<uint64_t>::max() / sizeof(float),
@@ -1321,7 +1323,17 @@ InnerIndexInterface::calc_distance_by_id(const float* query,
     if (not inner_ids.empty()) {
         auto computer = data->FactoryComputer(query);
         Vector<float> valid_distances(inner_ids.size(), allocator_);
-        data->Query(valid_distances.data(), computer, inner_ids.data(), inner_ids.size());
+        if (use_joint_score) {
+            // Score every requested ID, without pruning or using a prefix estimate as a hint.
+            data->QueryWithDistanceHint(valid_distances.data(),
+                                        nullptr,
+                                        computer,
+                                        inner_ids.data(),
+                                        inner_ids.size(),
+                                        nullptr);
+        } else {
+            data->Query(valid_distances.data(), computer, inner_ids.data(), inner_ids.size());
+        }
         for (uint64_t i = 0; i < positions.size(); ++i) {
             distances[positions[i]] = valid_distances[i];
         }

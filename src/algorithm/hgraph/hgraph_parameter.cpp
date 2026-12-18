@@ -18,8 +18,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 #include <string_view>
+#include <vector>
 
 #include "datacell/extra_info_datacell_parameter.h"
 #include "datacell/flatten_datacell_parameter.h"
@@ -31,12 +33,109 @@
 #include "impl/logger/logger.h"
 #include "impl/odescent/odescent_graph_parameter.h"
 #include "inner_string_params.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "quantization/rabitq_quantization/rabitq_quantizer_parameter.h"
 #include "utils/float_utils.h"
 #include "utils/param_compat_macros.h"
 #include "vsag/constants.h"
 
 namespace vsag {
+
+namespace {
+// The supplement is exclusively created, but graph and raw backends may reopen
+// that new file. Resolve existing parent aliases before any backend is opened.
+std::filesystem::path
+GDAQDestination(const std::string& path) {
+    namespace fs = std::filesystem;
+    CHECK_ARGUMENT(!path.empty() && path.find('\0') == std::string::npos,
+                   "invalid GDAQ storage path");
+    std::error_code ec;
+    const auto absolute = fs::absolute(path, ec);
+    CHECK_ARGUMENT(!ec, "cannot resolve GDAQ storage path");
+    const auto status = fs::symlink_status(absolute, ec);
+    CHECK_ARGUMENT(!ec || ec == std::errc::no_such_file_or_directory,
+                   "cannot inspect GDAQ storage path");
+    // A dangling final symlink may become valid when the supplement is created.
+    if (fs::is_symlink(status)) {
+        const auto target = fs::canonical(absolute, ec);
+        CHECK_ARGUMENT(!ec, "invalid GDAQ storage symlink");
+        return target;
+    }
+    const auto result = fs::weakly_canonical(absolute, ec);
+    CHECK_ARGUMENT(!ec, "cannot resolve GDAQ storage destination");
+    return result;
+}
+
+bool
+IsExternal(const JsonType& io) {
+    const auto type = io[TYPE_KEY].GetString();
+    return type != IO_TYPE_VALUE_MEMORY_IO && type != IO_TYPE_VALUE_BLOCK_MEMORY_IO;
+}
+
+void
+CheckGDAQStorage(const HGraphParameter& param) {
+    std::vector<std::filesystem::path> paths;
+    auto add = [&](const JsonType& io) {
+        if (!IsExternal(io))
+            return;
+        if (!io.Contains(IO_FILE_PATH_KEY))
+            return;
+        const auto path = GDAQDestination(io[IO_FILE_PATH_KEY].GetString());
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        CHECK_ARGUMENT(!ec, "cannot inspect GDAQ storage destination");
+        for (const auto& other : paths) {
+            CHECK_ARGUMENT(path != other, "GDAQ storage destinations must be distinct");
+            // Different canonical names may be hard links to one existing file.
+            if (exists && std::filesystem::exists(other, ec)) {
+                const bool same = std::filesystem::equivalent(path, other, ec);
+                CHECK_ARGUMENT(!ec && !same, "GDAQ storage destinations alias one file");
+            }
+            CHECK_ARGUMENT(!ec, "cannot inspect GDAQ storage destination");
+        }
+        paths.push_back(path);
+    };
+    const auto& supplement = param.base_codes_param->supplement_io_parameter;
+    if (supplement)
+        add(supplement->ToJson());
+    auto component = [&](const auto& backend) {
+        if (!backend)
+            return;
+        const auto json = backend->ToJson();
+        if (json.Contains(IO_PARAMS_KEY))
+            add(json[IO_PARAMS_KEY]);
+    };
+    component(param.bottom_graph_param);
+    component(param.raw_vector_param);
+    // GDAQ reorders from base. Extra info is opened by InnerIndexInterface,
+    // before HGraph could reserve a file. Reject external backends here.
+    auto require_memory = [](const auto& backend) {
+        if (backend) {
+            const auto json = backend->ToJson();
+            CHECK_ARGUMENT(!json.Contains(IO_PARAMS_KEY) || !IsExternal(json[IO_PARAMS_KEY]),
+                           "GDAQ requires in-memory extra info and secondary codes");
+        }
+    };
+    require_memory(param.precise_codes_param);
+    require_memory(param.extra_info_param);
+}
+}  // namespace
+
+bool
+HGraphParameter::HasExternalGDAQStorage() const {
+    if (!base_codes_param || !base_codes_param->quantizer_parameter ||
+        base_codes_param->quantizer_parameter->GetTypeName() != QUANTIZATION_TYPE_VALUE_GDAQ) {
+        return false;
+    }
+    const auto external = [](const IOParamPtr& io) {
+        return io && io->GetTypeName() != IO_TYPE_VALUE_MEMORY_IO &&
+               io->GetTypeName() != IO_TYPE_VALUE_BLOCK_MEMORY_IO;
+    };
+    const auto graph = std::dynamic_pointer_cast<GraphDataCellParameter>(bottom_graph_param);
+    return external(base_codes_param->supplement_io_parameter) ||
+           (raw_vector_param && external(raw_vector_param->io_parameter)) ||
+           (graph && external(graph->io_parameter_));
+}
 
 HGraphParameter::HGraphParameter(const JsonType& json) : HGraphParameter() {
     this->FromJson(json);
@@ -258,6 +357,16 @@ HGraphParameter::FromJson(const JsonType& json) {
     }
     if (json.Contains(SUPPORT_FORCE_REMOVE)) {
         this->support_force_remove = json[SUPPORT_FORCE_REMOVE].GetBool();
+    }
+    if (base_codes_param->quantizer_parameter != nullptr and
+        base_codes_param->quantizer_parameter->GetTypeName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        if (raw_vector_param) {
+            CHECK_ARGUMENT(raw_vector_param->io_parameter != nullptr,
+                           "invalid GDAQ raw vector IO type");
+        }
+        CheckGDAQStorage(*this);
+        CHECK_ARGUMENT(not support_force_remove, "GDAQ does not support force removal");
+        CHECK_ARGUMENT(not deduplicate_storage, "GDAQ does not support shared duplicate storage");
     }
     if (this->deduplicate_storage && this->support_force_remove) {
         throw VsagException(

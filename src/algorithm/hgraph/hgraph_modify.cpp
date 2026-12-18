@@ -33,6 +33,8 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
         Vector<InnerIdType> removed_inner_ids(this->allocator_);
         {
             std::scoped_lock label_lock(this->label_lookup_mutex_);
+            // Initial PiPNN labels are installed before their count becomes visible.
+            CHECK_ARGUMENT(!initial_pipnn_labels_pending_, "initial PiPNN labels reserved by Add");
             if (this->mci_parameters_.enabled) {
                 removed_inner_ids.reserve(ids.size());
                 for (auto label : ids) {
@@ -49,7 +51,17 @@ HGraph::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
             if (not removed_inner_ids.empty()) {
                 this->mci_cliques_->MarkUnavailable();
             }
+            if (!unpublished_gdaq_labels_.empty()) {
+                for (const auto label : ids) {
+                    const auto [found, id] = label_table_->TryGetIdByLabel(label);
+                    CHECK_ARGUMENT(!found || !unpublished_gdaq_labels_.count(id),
+                                   "GDAQ label reserved by Add");
+                }
+            }
             delete_count = this->label_table_->MarkRemove(ids);
+            if (gdaq_live_.load() >= 0) {
+                gdaq_live_ -= delete_count;
+            }
         }
         delete_count_ += delete_count;
         if (not removed_inner_ids.empty()) {

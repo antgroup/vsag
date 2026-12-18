@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <ios>
 #include <memory>
@@ -52,6 +53,7 @@
 #include "inner_string_params.h"
 #include "json_wrapper.h"
 #include "metric_type.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "storage/serialization.h"
 #include "storage/serialization_tags.h"
 #include "storage/stream_reader.h"
@@ -123,9 +125,69 @@ set_streaming_io_override(JsonType& index_param,
     }
 }
 
+// Collect paths by value: JsonType children can alias their parent across overrides.
+std::vector<std::filesystem::path>
+gdaq_storage_paths(const JsonType& param, bool destination) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> paths;
+    const auto collect = [&](const JsonType& io) {
+        CHECK_ARGUMENT(io.Contains(TYPE_KEY) && io[TYPE_KEY].IsString(), "invalid GDAQ IO type");
+        const auto type = io[TYPE_KEY].GetString();
+        if (type == IO_TYPE_VALUE_MEMORY_IO || type == IO_TYPE_VALUE_BLOCK_MEMORY_IO) {
+            return;
+        }
+        CHECK_ARGUMENT(io.Contains(IO_FILE_PATH_KEY) && io[IO_FILE_PATH_KEY].IsString(),
+                       "GDAQ streaming requires explicit file paths");
+        const auto name = io[IO_FILE_PATH_KEY].GetString();
+        CHECK_ARGUMENT(!name.empty() && name.find('\0') == std::string::npos,
+                       "invalid GDAQ file path");
+        std::error_code ec;
+        if (destination) {
+            // Reject existing files, including hard links and dangling symlinks.
+            const auto status = fs::symlink_status(name, ec);
+            CHECK_ARGUMENT(status.type() == fs::file_type::not_found,
+                           "GDAQ restore requires unused component destinations");
+        }
+        const auto absolute = fs::absolute(name, ec);
+        CHECK_ARGUMENT(!ec, "invalid GDAQ path");
+        auto path = fs::weakly_canonical(absolute, ec);
+        CHECK_ARGUMENT(!ec && std::find(paths.begin(), paths.end(), path) == paths.end(),
+                       "GDAQ requires distinct component paths");
+        paths.push_back(path);
+    };
+    const auto& base = param[BASE_CODES_KEY];
+    if (base.Contains(SUPPLEMENT_IO_PARAMS_KEY)) {
+        collect(base[SUPPLEMENT_IO_PARAMS_KEY]);
+    }
+    for (const auto* key :
+         {BASE_CODES_KEY, GRAPH_KEY, RAW_VECTOR_KEY, PRECISE_CODES_KEY, EXTRA_INFO_KEY}) {
+        if (param.Contains(key) && param[key].Contains(IO_PARAMS_KEY)) {
+            collect(param[key][IO_PARAMS_KEY]);
+        }
+    }
+    return paths;
+}
+
 void
 apply_hgraph_streaming_load_parameters(JsonType& index_param, const std::string& parameters) {
     auto load_json = JsonType::Parse(parameters.empty() ? "{}" : parameters);
+    const bool gdaq = index_param.Contains(BASE_CODES_KEY) &&
+                      index_param[BASE_CODES_KEY].Contains(QUANTIZATION_PARAMS_KEY) &&
+                      index_param[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY].Contains(TYPE_KEY) &&
+                      index_param[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].IsString() &&
+                      index_param[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].GetString() ==
+                          QUANTIZATION_TYPE_VALUE_GDAQ;
+    std::vector<std::filesystem::path> sources;
+    if (gdaq) {
+        sources = gdaq_storage_paths(index_param, false);
+        if (load_json.Contains(HGRAPH_GRAPH_FILE_PATH)) {
+            require_string_load_parameter(load_json, HGRAPH_GRAPH_FILE_PATH);
+            set_streaming_io_override(index_param,
+                                      GRAPH_KEY,
+                                      nullptr,
+                                      load_json[HGRAPH_GRAPH_FILE_PATH].GetString().c_str());
+        }
+    }
     if (load_json.Contains(HGRAPH_BASE_IO_TYPE)) {
         require_string_load_parameter(load_json, HGRAPH_BASE_IO_TYPE);
         set_streaming_io_override(index_param,
@@ -191,6 +253,21 @@ apply_hgraph_streaming_load_parameters(JsonType& index_param, const std::string&
                                   RAW_VECTOR_KEY,
                                   nullptr,
                                   load_json[RAW_VECTOR_FILE_PATH].GetString().c_str());
+    }
+    if (gdaq) {
+        auto base = index_param[BASE_CODES_KEY];
+        if (base.Contains(SUPPLEMENT_IO_PARAMS_KEY) &&
+            base[SUPPLEMENT_IO_PARAMS_KEY][TYPE_KEY].GetString() == IO_TYPE_VALUE_ASYNC_IO) {
+            CHECK_ARGUMENT(load_json.Contains(HGRAPH_BASE_SUPPLEMENT_FILE_PATH),
+                           "async gdaq load requires a new base_supplement_file_path");
+            require_string_load_parameter(load_json, HGRAPH_BASE_SUPPLEMENT_FILE_PATH);
+            index_param[BASE_CODES_KEY][SUPPLEMENT_IO_PARAMS_KEY][IO_FILE_PATH_KEY].SetString(
+                load_json[HGRAPH_BASE_SUPPLEMENT_FILE_PATH].GetString());
+        }
+        for (const auto& path : gdaq_storage_paths(index_param, true)) {
+            CHECK_ARGUMENT(std::find(sources.begin(), sources.end(), path) == sources.end(),
+                           "GDAQ restore cannot reuse snapshot component paths");
+        }
     }
 }
 
