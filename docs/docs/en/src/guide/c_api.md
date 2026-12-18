@@ -1,310 +1,316 @@
+<!-- vsag-doc
+tier: 2
+category: api
+status: specialized
+languages: c
+-->
+
 # C API
 
-VSAG exports a C ABI in `include/vsag/vsag_c_api.h`. It wraps the same index implementations as
-the C++ API and is the base for language bindings (`pyvsag` is built on it) and for applications
-that want opaque handles and plain C functions. The header can be included from C and C++.
+VSAG exports a versioned pure C ABI in `include/vsag/vsag_c_api.h`, backed by the shared library `libvsag_c`. It wraps the same native index implementations as the [C++ API](../api/) and serves both standalone C applications and foreign-function language bindings (including [Python (`pyvsag`)](pyvsag.md), Go, Rust, and Java).
 
-`libvsag_c` (shared library, built with `ENABLE_PYBINDS=ON`) exports only `vsag_*` symbols.
-The C API is versioned with `VSAG_C_API_VERSION`, currently `3`; a binding should compare it with
-`vsag_c_api_version()` when it loads the library. Version 2 added the inspection, analysis and
-file-loading functions described below; version 1 had none of them. Version 3 added the
-build/add entry points that return failed IDs, the `VSAG_FILE_IO_PREFIX` message prefix used to
-report serialize/deserialize file-I/O failures, and clarified the `k`/empty-index contract of
-`vsag_index_knn_search`.
+| Item | Details |
+| --- | --- |
+| Header & library | `#include <vsag/vsag_c_api.h>`, shared library `libvsag_c` (`ENABLE_PYBINDS=ON`) |
+| Tier / Status | Tier 2 — Specialized C ABI and FFI foundation |
+| ABI version | `VSAG_C_API_VERSION` (`3`), verified at runtime via `vsag_c_api_version()` |
+| Language baseline | C11+ (`<stdint.h>` fixed-width integers; also compatible with C++17+) |
+| Prebuilt archive | Linux `x86_64` `vsag-c-vX.Y.Z-linux-x86_64.tar.gz` (glibc 2.28+, requires only `libgomp.so.1`) |
+| Related | [Installation](installation.md), [C++ API Reference](../api/), [Online Optimization and Diagnostics](../tuning/diagnostics.md) |
 
-A standalone C archive for Linux x86_64 (`vsag-c-<version>-linux-x86_64.tar.gz`) ships the
-C headers, `libvsag_c.so` and their runtime requirements, so a pure C program can consume
-VSAG without a C++ toolchain. See
-[Standalone C archive](../development/building.md#standalone-c-archive).
+## ABI conventions and error handling
 
-## Conventions
+`libvsag_c` exports only `vsag_*` symbols. Verify `vsag_c_api_version() == VSAG_C_API_VERSION` when dynamically loading the shared library:
 
-- **Opaque handles:** `vsag_index_t`, `vsag_dataset_t`, `vsag_filter_t`, `vsag_search_result_t`
-  and `vsag_error_t` are opaque. Each has exactly one `_destroy` function, and destroying `NULL`
-  is a no-op.
-- **Errors:** every fallible function returns a `vsag_error_t*`: `NULL` on success, otherwise an
-  error object the caller reads with `vsag_error_code` and `vsag_error_message` and releases with
-  `vsag_error_destroy`. No exception crosses the boundary and no error state is kept per thread.
-- **Borrowed buffers:** vectors, ids and filters are never copied or freed by the library. A
-  buffer passed to a call only has to stay valid for that call; a buffer attached to a dataset or
-  bitmap filter has to stay valid while that handle is in use.
-- **Returned pointers:** pointers read from a handle stay valid until that handle is destroyed.
-- **Returned strings:** a string written to a `char**` out-parameter is owned by the caller and is
-  released with `vsag_string_destroy`; it is `NULL` when the call fails.
-- **Types:** signatures use fixed-width integers only. Flags are `int32_t` (0 is false).
-- **Parameters:** index and search parameters are JSON strings, as in the C++ API.
-- **Threads:** an index can be searched concurrently. A dataset, filter or search result may be
-  read concurrently but must not be modified or destroyed while another thread uses it.
+- **Opaque handles:** `vsag_index_t`, `vsag_dataset_t`, `vsag_filter_t`, `vsag_search_result_t`, `vsag_id_list_t`, `vsag_engine_options_t`, `vsag_engine_t`, and `vsag_error_t` are opaque types. Each handle has a matching `*_destroy` function, and passing `NULL` is always a no-op.
+- **Explicit error return:** Every fallible function returns `vsag_error_t*` (`NULL` on success). Inspect failures with `vsag_error_code(err)` and `vsag_error_message(err)`, then release the object with `vsag_error_destroy(err)`. No C++ exceptions cross the boundary and no thread-local error state is used.
+- **File-I/O prefix contract:** File open and stream failures during `vsag_index_serialize_file` or `vsag_index_deserialize_file` start their error message with `VSAG_FILE_IO_PREFIX` (`"file I/O: "`), allowing FFI bindings to distinguish OS I/O errors from index format errors.
+- **Borrowed input buffers:** Vector arrays, ID arrays, and bitmap buffers are never copied or freed by VSAG. Buffers attached to a `vsag_dataset_t` or `vsag_filter_t` bitmap must stay valid for the lifetime of that handle.
+- **Returned pointers and strings:** Pointers returned by getters (`vsag_search_result_ids`, `vsag_id_list_data`) remain valid until their owning handle is destroyed. JSON strings written to `char**` out-parameters are caller-owned and must be released with `vsag_string_destroy(str)` (`NULL` on error).
+- **Thread safety:** `vsag_index_t` supports concurrent searches. `vsag_dataset_t`, `vsag_filter_t`, and `vsag_search_result_t` handles may be read concurrently but must not be mutated or destroyed while in use.
 
-## Lifecycle
+### Error codes
+
+| Macro | Value | Meaning |
+| --- | --- | --- |
+| `VSAG_SUCCESS` | `0` | Operation succeeded (`vsag_error_code(NULL)` also returns `0`). |
+| `VSAG_UNKNOWN_ERROR` | `-1` | Unclassified unexpected failure. |
+| `VSAG_INTERNAL_ERROR` | `-2` | Internal engine error or failing host `vsag_write_fn` callback. |
+| `VSAG_INVALID_ARGUMENT` | `-3` | Null required pointer, malformed JSON parameter, or out-of-range argument. |
+| `VSAG_WRONG_STATUS` | `-4` | Index state does not permit the requested transition. |
+| `VSAG_BUILD_TWICE` | `-5` | `vsag_index_build` called on an already built index. |
+| `VSAG_INDEX_NOT_EMPTY` | `-6` | Operation requires an empty index. |
+| `VSAG_UNSUPPORTED_INDEX` | `-7` | Unknown index factory name. |
+| `VSAG_UNSUPPORTED_INDEX_OPERATION` | `-8` | Selected index does not implement the requested operation. |
+| `VSAG_DIMENSION_NOT_EQUAL` | `-9` | Dataset or query dimension does not match the index dimension. |
+| `VSAG_INDEX_EMPTY` | `-10` | Operation cannot run on an empty index. |
+| `VSAG_NO_ENOUGH_MEMORY` | `-11` | Memory allocation failed (including `NULL` from host `vsag_allocate_fn`). |
+| `VSAG_READ_ERROR` | `-12` | Stream read error or failing host `vsag_read_fn` callback. |
+| `VSAG_MISSING_FILE` | `-13` | Target file path does not exist. |
+| `VSAG_INVALID_BINARY` | `-14` | Corrupted binary stream or missing serialization footer. |
+
+## Minimal working example
+
+Build with `-DENABLE_PYBINDS=ON` (or extract the standalone Linux `x86_64` C archive from [Installation](installation.md)) and link against `-lvsag_c`:
 
 ```c
+#include <inttypes.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <vsag/vsag_c_api.h>
 
-const char* params =
-    "{\"dtype\":\"float32\",\"metric_type\":\"l2\",\"dim\":128,"
-    "\"index_param\":{\"base_quantization_type\":\"fp32\","
-    "\"max_degree\":32,\"ef_construction\":200}}";
-
-vsag_index_t* index = NULL;
-vsag_error_t* error = vsag_index_create("hgraph", params, &index);
-if (error != NULL) {
-    /* vsag_error_code(error), vsag_error_message(error) */
-    vsag_error_destroy(error);
-    return;
+static int
+check_vsag(vsag_error_t* err, const char* step) {
+    if (err == NULL) {
+        return 0;
+    }
+    fprintf(stderr, "%s failed (%d): %s\n",
+            step, vsag_error_code(err), vsag_error_message(err));
+    vsag_error_destroy(err);
+    return -1;
 }
 
-vsag_dataset_t* base = NULL;
-vsag_dataset_create(&base);
-vsag_dataset_set_num_elements(base, count);
-vsag_dataset_set_dim(base, 128);
-vsag_dataset_set_ids(base, ids);
-vsag_dataset_set_float32_vectors(base, vectors);
-error = vsag_index_build(index, base);
-vsag_dataset_destroy(base);
+int
+run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const float* query) {
+    const char* build_params =
+        "{\"dtype\":\"float32\",\"metric_type\":\"l2\",\"dim\":128,"
+        "\"index_param\":{\"base_quantization_type\":\"sq8\","
+        "\"precise_quantization_type\":\"fp32\",\"use_reorder\":true,"
+        "\"max_degree\":32,\"ef_construction\":200}}";
 
-vsag_index_destroy(index);
+    vsag_index_t* index = NULL;
+    if (check_vsag(vsag_index_create("hgraph", build_params, &index), "create") != 0) {
+        return -1;
+    }
+
+    vsag_dataset_t* base = NULL;
+    vsag_id_list_t* failed = NULL;
+    vsag_error_t* err = vsag_dataset_create(&base);
+    if (err == NULL) err = vsag_dataset_set_num_elements(base, count);
+    if (err == NULL) err = vsag_dataset_set_dim(base, 128);
+    if (err == NULL) err = vsag_dataset_set_ids(base, ids);
+    if (err == NULL) err = vsag_dataset_set_float32_vectors(base, vectors);
+    if (err == NULL) err = vsag_index_build_with_failed_ids(index, base, &failed);
+    vsag_dataset_destroy(base);
+    if (check_vsag(err, "build") != 0) {
+        vsag_index_destroy(index);
+        return -1;
+    }
+    printf("failed IDs: %" PRIu64 "\n", vsag_id_list_count(failed));
+    vsag_id_list_destroy(failed);
+
+    int64_t out_ids[10];
+    float out_dists[10];
+    int64_t out_count = 0;
+    err = vsag_index_knn_search_float32(
+        index, query, 1, 128, 10, "{\"hgraph\":{\"ef_search\":100}}",
+        NULL, out_ids, out_dists, &out_count);
+    if (check_vsag(err, "knn_search_float32") != 0) {
+        vsag_index_destroy(index);
+        return -1;
+    }
+    for (int64_t i = 0; i < out_count; ++i) {
+        printf("hit[%" PRId64 "] id=%" PRId64 " dist=%.4f\n", i, out_ids[i], out_dists[i]);
+    }
+
+    vsag_index_destroy(index);
+    return 0;
+}
 ```
 
 ## Datasets
 
-A dataset is a view over caller-owned memory and describes both base data and queries. Set the
-element count, then the vectors in one of these forms:
+A `vsag_dataset_t` wraps caller-owned buffers for both base vectors and queries. Set `vsag_dataset_set_num_elements` first, attach `vsag_dataset_set_ids` for `build` and `add`, and attach one vector representation:
 
-- `vsag_dataset_set_float32_vectors`, `vsag_dataset_set_float16_vectors` (also used for bfloat16
-  as raw `uint16` bits) and `vsag_dataset_set_int8_vectors`, with `vsag_dataset_set_dim`.
-- `vsag_dataset_set_sparse_vectors`: CSR rows, where row `i` owns
-  `indices[index_pointers[i] .. index_pointers[i + 1])` and the matching values.
+| Function | Signature summary | Notes |
+| --- | --- | --- |
+| `vsag_dataset_create` / `vsag_dataset_destroy` | `(vsag_dataset_t** out)` / `(vsag_dataset_t* ds)` | Allocates and releases the lightweight view handle without touching caller buffers. |
+| `vsag_dataset_set_num_elements` | `(vsag_dataset_t* ds, int64_t num_elements)` | Number of vectors (`1` for single-query search). |
+| `vsag_dataset_set_dim` | `(vsag_dataset_t* ds, int64_t dim)` | Dense vector dimension; omit or ignore for CSR sparse vectors. |
+| `vsag_dataset_set_ids` | `(vsag_dataset_t* ds, const int64_t* ids)` | Borrowed array of `num_elements` 64-bit IDs (required for `build` and `add`). |
+| `vsag_dataset_set_float32_vectors` | `(vsag_dataset_t* ds, const float* vectors)` | Row-major buffer of `num_elements * dim` `float` values (`dtype: "float32"`). |
+| `vsag_dataset_set_float16_vectors` | `(vsag_dataset_t* ds, const uint16_t* vectors)` | Raw 16-bit elements for indexes created with `dtype: "float16"` or `"bfloat16"`. |
+| `vsag_dataset_set_int8_vectors` | `(vsag_dataset_t* ds, const int8_t* vectors)` | Row-major buffer of `num_elements * dim` `int8_t` values (`dtype: "int8"`). |
+| `vsag_dataset_set_sparse_vectors` | `(vsag_dataset_t* ds, const uint32_t* ptrs, const uint32_t* idx, const float* vals)` | CSR sparse vectors: `ptrs` holds `num_elements + 1` offsets starting at `0`. |
 
-`vsag_dataset_set_ids` is required for build and add. Dense and sparse data go through the same
-`vsag_index_build`, `vsag_index_add` and `vsag_index_knn_search` functions.
+## Index lifecycle and mutation
 
-## Search
-
-`vsag_index_knn_search` and `vsag_index_range_search` take a single-query dataset and return a
-`vsag_search_result_t`. Read it with `vsag_search_result_count`, `vsag_search_result_ids`,
-`vsag_search_result_distances` and `vsag_search_result_statistics` (a JSON string), then release
-it with `vsag_search_result_destroy`. The pointers can be wrapped without copying.
-`vsag_index_range_search` takes a `limit` that caps the number of results; `-1` means no cap.
-
-For dense float32 queries, `vsag_index_knn_search_float32` is the low-overhead path: one call, no
-handles, and caller-allocated `out_ids`/`out_distances` buffers of `num_queries * k` entries.
-
-## Filters
-
-Filters are plain data, so no call crosses the language boundary per candidate:
-
-- `vsag_filter_create_id_list`: keep (`VSAG_FILTER_ALLOW`) or drop (`VSAG_FILTER_DENY`) a list of ids.
-- `vsag_filter_create_bitmap`: keep id `i` when bit `i` of a caller-owned bitmap is set.
-- `vsag_filter_create_id_range`: keep ids in an inclusive range.
-
-Pass a filter, or `NULL`, to the search functions. A per-candidate callback is available separately for hosts (see Callback filters), but `pyvsag`
-does not expose it: it would cost a GIL acquisition per candidate.
-
-## Logging
-
-`vsag_set_log_level` sets the minimum level (`VSAG_LOG_*`). A host can route library log records
-to its own logger with `vsag_set_logger(log_fn, user_data)`; passing `NULL` restores the built-in
-logger. The callback may be invoked concurrently from any thread, including threads created by the
-library, so it must be thread-safe, must not throw or unwind into the library, and must not keep
-the message pointer after it returns. `user_data` must stay valid until the logger is replaced. The first call with a non-`NULL` callback
-installs a forwarding logger and should happen before other threads log; later calls only swap the
-callback and are safe while other threads log.
-
-## API groups
-
-- **Create and destroy:** `vsag_index_create`, `vsag_index_destroy`.
-- **Populate:** `vsag_index_build`, `vsag_index_train`, `vsag_index_add`.
-- **Modify:** `vsag_index_remove`, `vsag_index_update_ids`, `vsag_index_update_vector`.
-- **Search:** `vsag_index_knn_search`, `vsag_index_range_search`, `vsag_index_knn_search_float32`.
-- **Read:** `vsag_index_calc_distances_by_ids`, `vsag_index_get_vectors_by_ids`,
-  `vsag_index_get_num_elements`, `vsag_index_get_memory_usage`, `vsag_index_check_id_exist` and
-  `vsag_index_get_min_max_id`.
-- **Copy and reuse:** `vsag_index_clone`, `vsag_index_export_model`.
-- **Persistence:** `vsag_index_serialize_file`, `vsag_index_deserialize_file`, and, for hosts that
-  keep index bytes in their own storage, `vsag_index_serialize_writer` and
-  `vsag_index_deserialize_reader`.
-- **Inspection and analysis:** `vsag_index_get_stats`, `vsag_index_analyze_by_search`,
-  `vsag_index_check_feature`, `vsag_inspect_index_file`, `vsag_index_load_file`.
-
-Support still depends on the selected index. An unsupported operation returns
-`VSAG_UNSUPPORTED_INDEX_OPERATION`. Check the returned error code for `VSAG_READ_ERROR`,
-`VSAG_MISSING_FILE`, or another non-success value instead of assuming a file operation completed.
-
-## Inspection, analysis and loading
-
-These functions describe and reopen indexes without going through the C++ API.
-
-`vsag_index_get_stats(index, &json)` renders the same document as `Index::GetStats()`: a JSON
-object with the runtime statistics of an index that is already in memory. An index that does not
-support static analysis returns `VSAG_UNSUPPORTED_INDEX_OPERATION`.
-
-`vsag_index_analyze_by_search(index, query, k, parameters, filter, &json)` searches the index for
-a dataset of queries (one or more), keeping at most `k` neighbors per query, and returns a JSON
-report with the search behavior: average distance, recall when ground truth is available, time
-cost and the `_analysis` metadata block. `parameters` holds search parameters and `k` must be
-between 1 and 4294967295. `filter` is reserved and must be `NULL`: the analysis does not apply
-filters yet, so a non-`NULL` filter returns `VSAG_UNSUPPORTED_INDEX_OPERATION`. A `NULL` query or a
-`k` outside [1, 4294967295] returns `VSAG_INVALID_ARGUMENT`.
-
-`vsag_inspect_index_file(file_path, &json)` reads the footer of a serialized index file and
-returns a JSON description — `index_name`, `build_params`, `dim`, `data_type`, `metric_type`,
-`extra_info_size`, `has_footer`, `metadata_complete`, ... — without rebuilding the index. A
-missing file returns `VSAG_MISSING_FILE`, a file without a usable footer returns
-`VSAG_INVALID_BINARY`. The reported `build_params` describe the file and may hold the internal
-`index_param` form, so they are not a build parameter for `vsag_index_create` or
-`vsag_index_load_file`; reopen such a file with a `NULL` build parameter instead.
-
-`vsag_index_load_file(file_path, build_parameter, &index)` loads the HGraph index stored in a file
-and returns a handle that is used exactly like one from `vsag_index_create`. Files whose index type
-is not HGraph return `VSAG_UNSUPPORTED_INDEX_OPERATION` with a message naming the index type found
-in the file. `build_parameter` may be `NULL`: the index is then rebuilt from the parameters
-recorded in the file footer.
-`build_parameter` takes precedence when it is given. For a file with a footer the index type comes
-from the footer, so the same parameter that was passed to `vsag_index_create` is enough; for a
-file without a footer the parameter has to identify the index itself (for example with a `"type"`
-entry). A build parameter is required for files that do not record enough metadata to reopen the
-index (for example files written before footers carried the build parameters). Like
-`vsag_index_create`, the loaded index uses the process-default allocator and thread pool. On error
-`*out_index` is `NULL`.
-
-All three JSON results are `malloc`-allocated strings owned by the caller. Release them with
-`vsag_string_destroy`, which also accepts `NULL`, and keep them as long as needed; they do not
-depend on the index or the file.
-
-```c
-char* info = NULL;
-vsag_error_t* error = vsag_inspect_index_file("my.index", &info);
-if (error != NULL) {
-    vsag_error_destroy(error);   /* info is NULL */
-} else {
-    /* use info */
-    vsag_string_destroy(info);
-}
-```
-
-### Feature names
-
-`vsag_index_check_feature(index, name, &supported)` reports whether an index supports a feature:
-`*out_supported` is `1` or `0`. Names are stable strings — the C++ enumerator of
-`include/vsag/index_features.h` without its `SUPPORT_` prefix, lowercased — so a binding never
-depends on numeric enum values. An unknown name returns `VSAG_INVALID_ARGUMENT`.
-
-| Name | Feature |
+| Function | Purpose |
 | --- | --- |
-| `need_train` | index must be trained before use |
-| `build` | build from a dataset |
-| `add_after_build` | add vectors after the index is built |
-| `add_from_empty` | add vectors to an empty index |
-| `knn_search` | k-nearest-neighbor search |
-| `knn_search_with_id_filter` | knn search with an id filter |
-| `range_search` | range search |
-| `range_search_with_id_filter` | range search with an id filter |
-| `knn_iterator_filter_search` | iterator-based filtered search |
-| `delete_by_id` | delete vectors by id |
-| `batch_search` | batch search |
-| `metric_type_l2` | L2 metric |
-| `metric_type_inner_product` | inner-product metric |
-| `metric_type_cosine` | cosine metric |
-| `serialize_file` | serialize to a file |
-| `serialize_binary_set` | serialize to a binary set |
-| `serialize_write_func` | serialize through a write callback |
-| `deserialize_file` | deserialize from a file |
-| `deserialize_binary_set` | deserialize from a binary set |
-| `deserialize_reader_set` | deserialize from a reader set |
-| `reset` | reset the index |
-| `feedback` | feedback |
-| `cal_distance_by_id` | calculate distances by id |
-| `train_with_multi_thread` | multi-threaded training |
-| `build_with_multi_thread` | multi-threaded build |
-| `batch_add_with_multi_thread` | multi-threaded batch add |
-| `search_one_with_multi_thread` | multi-threaded single search |
-| `batch_search_with_multi_thread` | multi-threaded batch search |
-| `add_concurrent` | concurrent add |
-| `update_id_concurrent` | concurrent id update |
-| `update_vector_concurrent` | concurrent vector update |
-| `update_extra_info_concurrent` | concurrent extra-info update |
-| `search_concurrent` | concurrent search |
-| `delete_concurrent` | concurrent delete |
-| `add_search_concurrent` | concurrent add and search |
-| `add_delete_concurrent` | concurrent add and delete |
-| `search_delete_concurrent` | concurrent search and delete |
-| `add_search_delete_concurrent` | concurrent add, search and delete |
-| `estimate_memory` | estimate memory for a data count |
-| `get_memory_usage` | report memory usage |
-| `check_id_exist` | check whether an id exists |
-| `merge_index` | merge indexes of the same type |
-| `get_extra_info_by_id` | read extra info by id |
-| `get_raw_vector_by_ids` | read raw vectors by id |
-| `get_data_by_ids` | read data by id |
-| `export_ids` | export ids |
-| `knn_search_with_ex_filter` | knn search with an extra-info filter |
-| `clone` | clone the index |
-| `export_model` | export the model |
-| `tune` | tune the index |
-| `batch_calc_distance_by_id` | batch distance calculation by id |
-| `continue_search_session` | continuation search sessions |
-| `get_stats` | static analysis through `vsag_index_get_stats` |
-| `analyze_index_by_search` | query-based analysis through `vsag_index_analyze_by_search` |
+| `vsag_index_create(name, param, &index)` | Creates an index using the default process allocator and thread pool. |
+| `vsag_index_destroy(index)` | Releases the index (`NULL` is a no-op). |
+| `vsag_index_build(index, base)` | Builds the index from `base`, discarding any per-ID rejection list. |
+| `vsag_index_build_with_failed_ids(index, base, &failed)` | Builds the index and writes rejected IDs to an owning `vsag_id_list_t*`. |
+| `vsag_index_train(index, data)` | Trains quantizer or cluster parameters before incremental `vsag_index_add` calls. |
+| `vsag_index_add(index, base, &failed_count)` | Inserts vectors from `base`; `failed_count` (may be `NULL`) receives rejected count. |
+| `vsag_index_add_with_failed_ids(index, base, &failed)` | Inserts vectors and returns the exact rejected IDs in a `vsag_id_list_t*`. |
+| `vsag_id_list_count` / `vsag_id_list_data` / `vsag_id_list_destroy` | Reads element count and `const int64_t*` buffer (`NULL` when empty), and frees the list. |
+| `vsag_index_remove(index, ids, count, &removed)` | Deletes `count` IDs and writes the actual removed count to `removed`. |
+| `vsag_index_update_ids(index, old_ids, new_ids, count)` | Renames `count` existing IDs, stopping at the first failure. |
+| `vsag_index_update_vector(index, id, vector, force)` | Replaces the stored vector of `id` with single-element `vector` (`force` is `0` or `1`). |
+| `vsag_index_clone(index, &out)` / `vsag_index_export_model(index, &out)` | Clones the full index or exports an empty trained model sharing trained parameters. |
+
+## Search, filters, and data access
+
+### Search and result handles
+
+| Function | Purpose |
+| --- | --- |
+| `vsag_index_knn_search(index, query, k, params, filter, &res)` | Searches single-query `query` (`k > 0`, or `k == 0` on an empty index); `filter` may be `NULL`. |
+| `vsag_index_range_search(index, query, radius, limit, params, filter, &res)` | Returns neighbors within `radius` of single-query `query` (`limit == -1` removes the cap). |
+| `vsag_index_knn_search_float32(index, queries, nq, dim, k, params, filter, out_ids, out_dists, out_counts)` | Allocation-free hot path for `nq` dense `float32` queries into caller buffers of `nq * k` elements. |
+| `vsag_search_result_count` / `ids` / `distances` / `statistics` / `destroy` | Reads hit count, `int64_t*` IDs, `float*` distances, and statistics JSON, then destroys the handle. |
+| `vsag_index_calc_distances_by_ids(index, query, ids, count, out_dists)` | Writes `count` distances from single-query `query` into `out_dists` (`NaN` for missing IDs). |
+| `vsag_index_get_vectors_by_ids(index, ids, count, out_vectors)` | Copies `count` stored `float32` vectors (`count * dim` floats) into `out_vectors`. |
+| `vsag_index_get_num_elements` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | Reads element count, byte footprint, ID existence (`0`/`1`), or `[min_id, max_id]`. |
+
+Note on `vsag_index_knn_search_float32`: for ordinary k-NN queries, `out_counts[i] <= k` and slots beyond `min(out_counts[i], k)` in row `i` are untouched. When IVF bucket routing (`ivf.disable_bucket_scan` with `ivf.scan_buckets_count`) is active, `out_counts[i]` reports total routed buckets while at most `k` entries are copied; size `k >= scan_buckets_count` or call `vsag_index_knn_search` when routing exceeds `k`.
+
+### Filters
+
+Data filters evaluate inside C++ without crossing the FFI boundary per candidate:
+
+- `vsag_filter_create_id_list(ids, count, mode, &filter)` — copies `ids` and keeps (`VSAG_FILTER_ALLOW`) or excludes (`VSAG_FILTER_DENY`) listed IDs.
+- `vsag_filter_create_bitmap(bitmap, num_ids, &filter)` — borrows `bitmap` and keeps ID `i` in `[0, num_ids)` when `(bitmap[i / 8] >> (i % 8)) & 1` is non-zero; `bitmap` must outlive `filter`.
+- `vsag_filter_create_id_range(min_id, max_id, &filter)` — keeps IDs in the inclusive interval `[min_id, max_id]`.
+- `vsag_filter_create_callback(filter_fn, user_data, &filter)` — calls `filter_fn(user_data, id)` per candidate (non-zero keeps `id`). Because searches may invoke `filter_fn` concurrently, the callback must be thread-safe, non-throwing, and must not re-enter VSAG.
+
+Destroy every filter handle with `vsag_filter_destroy(filter)`.
+
+## Serialization and host storage callbacks
+
+- **File persistence:** `vsag_index_serialize_file(index, file_path)` and `vsag_index_deserialize_file(index, file_path)` write and read standard VSAG single-file streams.
+- **Custom host storage:** `vsag_index_serialize_writer(index, write_fn, user_data)` streams chunks to `write_fn(user_data, offset, size, data)`, while `vsag_index_deserialize_reader(index, read_fn, size_fn, user_data)` reads from `read_fn(user_data, offset, size, dest)` and `size_fn(user_data)`. Both `read_fn` and `size_fn` are required because deserialization reads footer metadata from the end of the stream. Return `0` from `write_fn` / `read_fn` on success; non-zero aborts with `VSAG_INTERNAL_ERROR` (write) or `VSAG_READ_ERROR` (read).
+
+## Diagnostics, feature checks, and file loading
+
+These functions expose index introspection and diagnosis without C++ headers. Release all returned `char*` JSON strings with `vsag_string_destroy`:
+
+| Function | Behavior |
+| --- | --- |
+| `vsag_index_get_stats(index, &json)` | Writes static structure and health metrics JSON (matching `Index::GetStats()`); returns `VSAG_UNSUPPORTED_INDEX_OPERATION` if unsupported. |
+| `vsag_index_analyze_by_search(index, query, k, params, filter, &json)` | Searches `query` (`1 <= k <= 4294967295`, `filter` must be `NULL`) and returns recall, latency, and `_analysis` JSON. |
+| `vsag_index_check_feature(index, feature_name, &supported)` | Sets `supported` to `1` or `0` for a lowercase `IndexFeature` string; unknown names return `VSAG_INVALID_ARGUMENT`. |
+| `vsag_inspect_index_file(file_path, &json)` | Reads footer metadata (`index_name`, `dim`, `data_type`, `metric_type`, `has_footer`) without rebuilding the index. |
+| `vsag_index_load_file(file_path, build_parameter, &index)` | Reopens a saved `hgraph` file (`build_parameter` may be `NULL` when footer metadata is complete); non-HGraph files return `VSAG_UNSUPPORTED_INDEX_OPERATION`. |
 
 ```c
-int32_t supported = 0;
-if (vsag_index_check_feature(index, "get_stats", &supported) == NULL && supported == 1) {
-    char* stats = NULL;
-    if (vsag_index_get_stats(index, &stats) == NULL) {
-        /* use stats */
-        vsag_string_destroy(stats);
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <vsag/vsag_c_api.h>
+
+int
+inspect_and_diagnose(const char* path) {
+    char* meta_json = NULL;
+    vsag_error_t* err = vsag_inspect_index_file(path, &meta_json);
+    if (err != NULL) {
+        vsag_error_destroy(err);
+        return -1;
     }
+    printf("footer: %s\n", meta_json);
+    vsag_string_destroy(meta_json);
+
+    vsag_index_t* index = NULL;
+    err = vsag_index_load_file(path, NULL, &index);
+    if (err != NULL) {
+        vsag_error_destroy(err);
+        return -1;
+    }
+
+    int32_t supported = 0;
+    if (vsag_index_check_feature(index, "get_stats", &supported) == NULL && supported == 1) {
+        char* stats_json = NULL;
+        if (vsag_index_get_stats(index, &stats_json) == NULL) {
+            printf("stats: %s\n", stats_json);
+            vsag_string_destroy(stats_json);
+        }
+    }
+    vsag_index_destroy(index);
+    return 0;
 }
 ```
 
-## Host storage callbacks
+### Feature names for `vsag_index_check_feature`
 
-`vsag_index_serialize_writer(index, write_fn, user_data)` passes the serialized bytes to
-`write_fn(user_data, offset, size, data)`. `vsag_index_deserialize_reader(index, read_fn, size_fn,
-user_data)` reads them back through `read_fn(user_data, offset, size, dest)` and
-`size_fn(user_data)`; both callbacks are required because deserialization seeks to the end of the input. The
-callbacks return `0` on success and any other value on failure, which makes the call return an
-error: `VSAG_INTERNAL_ERROR` for a failing write callback (there is no dedicated write code) and
-`VSAG_READ_ERROR` for a failing read callback. They run synchronously on the calling thread, must not throw or unwind into the library,
-and must not keep the pointers they receive. `user_data` only has to stay valid for the call.
+Feature tokens correspond to `vsag::IndexFeature` in `include/vsag/index_features.h` without the `SUPPORT_` prefix, in lowercase:
 
-## Host allocator and thread pool
+| Group | Feature tokens |
+| --- | --- |
+| Build & mutation | `need_train`, `build`, `add_after_build`, `add_from_empty`, `delete_by_id`, `reset`, `merge_index`, `clone`, `export_model`, `tune` |
+| Search & filters | `knn_search`, `knn_search_with_id_filter`, `knn_search_with_ex_filter`, `knn_iterator_filter_search`, `range_search`, `range_search_with_id_filter`, `batch_search`, `continue_search_session`, `feedback` |
+| Metrics | `metric_type_l2`, `metric_type_inner_product`, `metric_type_cosine` |
+| Serialization | `serialize_file`, `serialize_binary_set`, `serialize_write_func`, `deserialize_file`, `deserialize_binary_set`, `deserialize_reader_set` |
+| Data & distance | `cal_distance_by_id`, `batch_calc_distance_by_id`, `estimate_memory`, `get_memory_usage`, `check_id_exist`, `get_extra_info_by_id`, `get_raw_vector_by_ids`, `get_data_by_ids`, `export_ids` |
+| Multi-threading | `train_with_multi_thread`, `build_with_multi_thread`, `batch_add_with_multi_thread`, `search_one_with_multi_thread`, `batch_search_with_multi_thread` |
+| Concurrency | `add_concurrent`, `update_id_concurrent`, `update_vector_concurrent`, `update_extra_info_concurrent`, `search_concurrent`, `delete_concurrent`, `add_search_concurrent`, `add_delete_concurrent`, `search_delete_concurrent`, `add_search_delete_concurrent` |
+| Diagnostics | `get_stats`, `analyze_index_by_search` |
 
-An engine creates indexes that use memory and threads supplied by the host:
+## Host logging, allocator, and thread pool
+
+- **Logging:** Call `vsag_set_log_level(level)` with `VSAG_LOG_TRACE` (`0`) through `VSAG_LOG_OFF` (`6`). Install a custom thread-safe sink with `vsag_set_logger(log_fn, user_data)` before worker threads start logging, or pass `NULL` to restore the default logger.
+- **Custom engine resources:** Configure `vsag_engine_options_t` with host `malloc`/`free`/`realloc`-style allocator callbacks and a thread-pool `submit_fn(user_data, task, task_data)` callback (`0` when accepted; non-zero falls back to inline execution on the calling thread). Keep `user_data` alive until the engine and every index created from it are destroyed:
 
 ```c
-vsag_engine_options_t* options = NULL;
-vsag_engine_options_create(&options);
-vsag_engine_options_set_allocator(options, "host", allocate, deallocate, reallocate, host);
-vsag_engine_options_set_thread_pool(options, submit, host);
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <vsag/vsag_c_api.h>
 
-vsag_engine_t* engine = NULL;
-vsag_engine_create(options, &engine);   /* options may be NULL for the defaults */
-vsag_engine_options_destroy(options);   /* the engine copies what it needs */
+static void*
+host_alloc(void* user_data, uint64_t size) {
+    (void)user_data;
+    return malloc((size_t)size);
+}
 
-vsag_index_t* index = NULL;
-vsag_engine_create_index(engine, "hgraph", params, &index);
-vsag_engine_destroy(engine);            /* indexes keep the resources alive */
+static void
+host_free(void* user_data, void* ptr) {
+    (void)user_data;
+    free(ptr);
+}
+
+static void*
+host_realloc(void* user_data, void* ptr, uint64_t size) {
+    (void)user_data;
+    return realloc(ptr, (size_t)size);
+}
+
+static int32_t
+host_submit(void* user_data, vsag_task_fn task, void* task_data) {
+    (void)user_data;
+    task(task_data);
+    return 0;
+}
+
+vsag_error_t*
+create_with_host_engine(const char* params, void* host_ctx, vsag_index_t** out_index) {
+    vsag_engine_options_t* options = NULL;
+    vsag_error_t* err = vsag_engine_options_create(&options);
+    if (err != NULL) return err;
+
+    err = vsag_engine_options_set_allocator(
+        options, "host_alloc", host_alloc, host_free, host_realloc, host_ctx);
+    if (err == NULL) {
+        err = vsag_engine_options_set_thread_pool(options, host_submit, host_ctx);
+    }
+
+    vsag_engine_t* engine = NULL;
+    if (err == NULL) {
+        err = vsag_engine_create(options, &engine);
+    }
+    vsag_engine_options_destroy(options);
+    if (err != NULL) return err;
+
+    err = vsag_engine_create_index(engine, "hgraph", params, out_index);
+    vsag_engine_destroy(engine);
+    return err;
+}
 ```
 
-The allocator callbacks mirror `malloc`, `free` and `realloc`; returning `NULL` for a non-zero size is
-reported to the caller as `VSAG_NO_ENOUGH_MEMORY`. `submit(user_data, task,
-task_data)` must run `task(task_data)` exactly once on any thread and return `0`, or return a
-non-zero value to decline, in which case the library runs the task on the calling thread. The pool
-is owned by the host, so the library never resizes it. All of these callbacks may run concurrently
-from any thread, must not throw or unwind into the library, and `user_data` has to stay valid until
-the engine and every index created from it are destroyed.
+## Next steps
 
-## Callback filters
-
-`vsag_filter_create_callback(filter_fn, user_data, &filter)` is the host-side alternative to the
-data filters: `filter_fn(user_data, id)` returns non-zero to keep an id. It is called for every
-candidate a search considers, possibly concurrently, so it must be thread-safe and cheap and must
-not call back into VSAG. Prefer a data filter whenever the valid ids are known up front.
-
-## Reference
-
-`include/vsag/vsag_c_api.h` is the complete source-level reference for signatures and error
-codes. Search parameters use the same JSON objects documented on the corresponding
-[index pages](../indexes/).
+- [Installation](installation.md) — download the standalone Linux `x86_64` C archive or build `libvsag_c` with `VSAG_ENABLE_PYBINDS=ON`.
+- [Index Overview](../indexes/) — check index-specific JSON build and search parameters.
+- [Online Optimization and Diagnostics](../tuning/diagnostics.md) — inspect `_analysis` schemas for `vsag_index_get_stats` and `vsag_index_analyze_by_search`.
+- [C++ API Reference](../api/), [Python (`pyvsag`)](pyvsag.md), and [Node.js / TypeScript (`vsag`)](../api/typescript.md) — compare language bindings.

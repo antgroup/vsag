@@ -79,7 +79,7 @@ When Tier 1 options do not fit your compression or hardware envelope, consider t
 - **[Product Quantization (`pq`)](../quantization/pq.md) and [PQ FastScan (`pqfs`)](../quantization/pqfs.md)**: Subspace codebook compression controlled by `base_pq_dim` (must divide `dim`); `pqfs` packs 4-bit codes for SIMD lookup-table scans on high-dimensional vectors.
 - **[SAQ (`saq`)](../quantization/saq.md)**: PCA plus variance-aware segmented CAQ (`saq_avg_bits` in `1`–`8`, start with `4`) for higher low-bit accuracy at extra build-time encoding cost.
 - **[SQ4 Uniform (`sq4_uniform`)](../quantization/sq_uniform.md)**: 4-bit uniform scalar codes (`0.5 * D` base bytes, optional `sq4_uniform_trunc_rate`) paired with `fp16` or `fp32` reranking (`2.5 * D` total with `fp16` in RAM).
-- **[Transform Quantizer (`tq`)](../advanced/quantization_transform.md)**: Prepends orthogonal or dimensionality-reducing transforms (such as `"tq_chain": "pca,rom,rabitq"` or `"fht"`) to decorrelate anisotropic embeddings before quantization.
+- **[Transform Quantizer (`tq`)](../quantization/quantization_transform.md)**: Prepends orthogonal or dimensionality-reducing transforms (such as `"tq_chain": "pca,rom,rabitq"` or `"fht"`) to decorrelate anisotropic embeddings before quantization.
 
 ## Production build and search checklist
 

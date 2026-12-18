@@ -28,12 +28,12 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
 | 多向量（MaxSim）检索 | [SIMQ](indexes/simq.md)（`"simq"`）面向 ColBERT 风格的多 token 向量集合，结合量化剪枝执行 MaxSim 聚合打分。 | [多向量检索](scenarios/multi_vector_search.md)、[SIMQ](indexes/simq.md) |
 | 量化与高精度重排 | `fp32` 与 `fp16` 免训练直接使用；`sq8` / `sq8_uniform` 与 `rabitq`（[`x+y` 拆分](quantization/rabitq_split.md)）可配合 `use_reorder: true` 高精度重排。 | [量化总览](quantization/) |
 | 过滤与持久化 | 遍历期间执行 ID 与属性过滤（`Bitset`、回调、`Filter`、`AttributeSet`）；通过 `SerializeStreaming` / `Index::Load` 或 `BinarySet` / `ReaderSet` 持久化。 | [过滤与混合搜索](advanced/filtered_search.md)、[持久化与加载](scenarios/persistence.md) |
-| 多语言绑定 | C++17+ 公开头文件（`include/vsag/vsag.h`）、Python 3.10+（[`pyvsag`](guide/pyvsag.md)）、版本化 [C API](guide/c_api.md)（`include/vsag/vsag_c_api.h`）以及 Node.js `vsag` 包。 | [C++ API](api/)、[pyvsag](guide/pyvsag.md)、[C API](guide/c_api.md) |
+| 多语言绑定 | C++17+ 公开头文件（`include/vsag/vsag.h`）、Python 3.10+（[`pyvsag`](guide/pyvsag.md)）、版本化 [C API](guide/c_api.md)（`include/vsag/vsag_c_api.h`）以及 [Node.js / TypeScript（`vsag`）](api/typescript.md)。 | [C++ API](api/)、[pyvsag](guide/pyvsag.md)、[C API](guide/c_api.md)、[Node.js / TypeScript（`vsag`）](api/typescript.md) |
 
 当默认配置不满足特定数据分布或部署限制时，可按需选用以下专用能力：
 
 - **专用索引**：[LazyHGraph](indexes/lazy_hgraph.md) 在小规模 `float32` 数据集上先走精确扫描、达阈值后再转为图索引；[Pyramid](indexes/pyramid.md) 按 `/` 层级路径前缀隔离检索（详见[多租户与分区检索](scenarios/multi_tenant_search.md)）；[BruteForce](indexes/brute_force.md) 与 [WARP](indexes/warp.md) 分别提供单向量与多向量的精确检索基线。
-- **高压缩比与变换量化**：[乘积量化（`pq`）](quantization/pq.md)、[PQ FastScan（`pqfs`）](quantization/pqfs.md)、[SAQ](quantization/saq.md) 与[量化变换（`tq`）](advanced/quantization_transform.md) 面向更严苛的内存预算或非均匀向量分布。
+- **高压缩比与变换量化**：[乘积量化（`pq`）](quantization/pq.md)、[PQ FastScan（`pqfs`）](quantization/pqfs.md)、[SAQ](quantization/saq.md) 与[量化变换（`tq`）](quantization/quantization_transform.md) 面向更严苛的内存预算或非均匀向量分布。
 - **评估与自动调参**：[AutoTune 工具](tuning/autotune_and_eval.md#autotune) 与[性能评估工具](tuning/autotune_and_eval.md#性能评估工具) 支持在目标召回率约束下搜索构建与查询参数组合。
 - **轻量运行时**：[VSAG Lite](development/lite_first.md)（`[Experimental]`）提供精简第三方依赖的独立 C++17 子集，适合资源受限环境集成。
 
@@ -56,7 +56,7 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
   - 宿主运行时集成：[生产运行时与内核集成](tuning/runtime_integration.md)（自定义 `Allocator`、`ThreadPool`、单次查询分配器、自定义 `Reader` IO、`Logger` 及二进制兼容性校验）。
 - **参考手册** — 按模块检索完整 JSON 参数表、数据类型与公开接口契约：
   - 算法与压缩参数：[索引总览](indexes/)、[量化总览](quantization/)与[索引参数](resources/index_parameters.md)。
-  - 多语言接口参考：[C++ API 参考](api/)、[pyvsag](guide/pyvsag.md) 与 [C API](guide/c_api.md)。
+  - 多语言接口参考：[C++ API 参考](api/)、[pyvsag](guide/pyvsag.md)、[C API](guide/c_api.md) 与 [Node.js / TypeScript（vsag）](api/typescript.md)。
   - 轻量子集：[VSAG Lite](development/lite_first.md)（`[Experimental]`）。
 - **架构、贡献与项目资源** — 面向源码编译、二次开发、问题反馈与版本查阅：
   - 源码构建与工程结构：[编译构建](development/building.md)、[离线 / 内网环境构建](development/offline_build.md)、[代码目录结构](development/code_structure.md)与[运行测试](development/testing.md)。

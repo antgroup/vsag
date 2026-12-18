@@ -54,7 +54,7 @@
   - [Product Quantization (PQ)](quantization/pq.md)
   - [PQ FastScan](quantization/pqfs.md)
   - [SAQ](quantization/saq.md)
-  - [Transform Quantizer (TQ)](advanced/quantization_transform.md)
+  - [Transform Quantizer (TQ)](quantization/quantization_transform.md)
 - [Index Parameters](resources/index_parameters.md)
 - [C++ API Reference](api/README.md)
   - [Factory & Engine](api/factory_engine.md)
@@ -66,6 +66,7 @@
   - [Auxiliary Types](api/types.md)
 - [Python (pyvsag)](guide/pyvsag.md)
 - [C API](guide/c_api.md)
+- [Node.js / TypeScript (vsag)](api/typescript.md)
 - [VSAG Lite (Experimental)](development/lite_first.md)
   - [Lite RaBitQ Design](development/lite_rabitq_design.md)
 

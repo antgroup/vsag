@@ -79,7 +79,7 @@ languages: cpp, python
 - **[乘积量化（`pq`）](../quantization/pq.md) 与 [PQ FastScan（`pqfs`）](../quantization/pqfs.md)**：按 `base_pq_dim`（需整除 `dim`）划分子空间训练码本；`pqfs` 采用 4-bit 打包与 SIMD 查表加速高维向量扫描。
 - **[分段码字调整量化（`saq`）](../quantization/saq.md)**：结合 PCA 与方差感知分段编码（`saq_avg_bits` 取 `1`–`8`，建议从 `4` 起步），以更高的构建编码耗时换取更优的低比特精度。
 - **[4-bit 均匀标量量化（`sq4_uniform`）](../quantization/sq_uniform.md)**：基础码仅占 `0.5 * D` 字节（支持 `sq4_uniform_trunc_rate` 截断极值），搭配内存 `fp16` 重排共占 `2.5 * D` 字节。
-- **[量化变换链（`tq`）](../advanced/quantization_transform.md)**：在终端量化器前串联正交旋转或降维变换（如 `"tq_chain": "pca,rom,rabitq"` 或 `"fht"`），消除各向异性分布导致的低比特量化失真。
+- **[量化变换链（`tq`）](../quantization/quantization_transform.md)**：在终端量化器前串联正交旋转或降维变换（如 `"tq_chain": "pca,rom,rabitq"` 或 `"fht"`），消除各向异性分布导致的低比特量化失真。
 
 ## 生产环境构建与查询检查清单
 

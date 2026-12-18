@@ -36,7 +36,7 @@ See [Python (pyvsag)](pyvsag.md) for TestPyPI installation, local wheel builds, 
 npm install vsag
 ```
 
-The `vsag` npm package targets Node.js 16.0.0+ (Node-API v8) and includes TypeScript type definitions (`dist/index.d.ts`). The binding source lives under `typescript/`.
+The `vsag` npm package targets Node.js 16.0.0+ (Node-API v8) and includes TypeScript type definitions (`dist/index.d.ts`). The binding source lives under `typescript/`. See [Node.js / TypeScript (vsag)](../api/typescript.md) for exported classes, source build steps, and API details.
 
 ### Standalone C++ and C archives
 
@@ -133,5 +133,5 @@ cmake --build build-release --parallel 6
 
 - [5-Minute Quickstart](quickstart.md) — build, search, save, and reload your first `hgraph` index in Python or C++.
 - [Core Concepts](core_concepts.md) — review `Dataset` ownership, metric distance formulas, quantization pipelines, and JSON parameters.
-- [Python (pyvsag)](pyvsag.md) and [C API](c_api.md) — explore language-specific packaging and runtime details.
+- [Python (pyvsag)](pyvsag.md), [C API](c_api.md), and [Node.js / TypeScript (vsag)](../api/typescript.md) — explore language-specific packaging and runtime details.
 - [Building](../development/building.md) — configure offline mirrors, custom build directories, and developer test targets.

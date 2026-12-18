@@ -44,7 +44,7 @@ const VALID_GUIDE_HEADER = [
 ].join('\n');
 
 describe('STRICT_MIGRATED_PAGES contract', () => {
-    it('lists the Phase 0, Part 1, Part 2, Part 3, and Part 4 index strict migrated page paths', () => {
+    it('lists the Phase 0, Part 1, Part 2, Part 3, and Part 4 strict migrated page paths', () => {
         assert.deepEqual(STRICT_MIGRATED_PAGES, [
             'README.md',
             'guide/installation.md',
@@ -77,7 +77,30 @@ describe('STRICT_MIGRATED_PAGES contract', () => {
             'tuning/autotune_and_eval.md',
             'resources/autotune_api_v1.md',
             'tuning/diagnostics.md',
-            'tuning/runtime_integration.md'
+            'tuning/runtime_integration.md',
+            'quantization/README.md',
+            'quantization/fp32.md',
+            'quantization/fp16_bf16.md',
+            'quantization/sq.md',
+            'quantization/sq_uniform.md',
+            'quantization/rabitq.md',
+            'quantization/rabitq_split.md',
+            'quantization/pq.md',
+            'quantization/pqfs.md',
+            'quantization/saq.md',
+            'quantization/quantization_transform.md',
+            'api/README.md',
+            'api/factory_engine.md',
+            'api/index_class.md',
+            'api/dataset.md',
+            'api/search.md',
+            'api/serialization.md',
+            'api/resource.md',
+            'api/types.md',
+            'api/typescript.md',
+            'guide/pyvsag.md',
+            'guide/c_api.md',
+            'development/lite_first.md'
         ]);
     });
 });
