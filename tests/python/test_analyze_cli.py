@@ -1866,6 +1866,38 @@ def test_pyvsag_analyze_groundtruth_cache_with_sampled_queries(workdir, tmp_path
     assert len(list(cache_dir.glob("*.gt"))) == 2
 
 
+def test_pyvsag_analyze_groundtruth_cache_keys_on_query_layout(workdir, tmp_path):
+    queries = np.random.default_rng(3).integers(-8, 8, size=(QUERY_COUNT, DIM), dtype=np.int32)
+    ivecs = tmp_path / "queries.ivecs"
+    np.hstack([np.full((QUERY_COUNT, 1), DIM, dtype=np.int32), queries]).tofile(str(ivecs))
+    fvecs_link = tmp_path / "queries.fvecs"
+    os.symlink(str(ivecs), str(fvecs_link))
+    cache_dir = tmp_path / "cache"
+
+    def run(query_path, *extra):
+        result = _pyvsag(
+            "analyze",
+            str(workdir / "index.bin"),
+            "-q",
+            str(query_path),
+            "-b",
+            str(workdir / "base.bin"),
+            "--no-missed",
+            *extra,
+            env={"PYVSAG_CACHE_DIR": str(cache_dir)},
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["analysis_meta"]["groundtruth_cache"]
+
+    assert run(ivecs) == "miss"
+    assert run(ivecs) == "hit"
+    # The same bytes decode to other queries as fvecs, so neither run may reuse the entry.
+    assert run(ivecs, "--query-data-type", "fvecs") == "miss"
+    assert run(fvecs_link) == "hit"
+    assert run(ivecs, "--query-data-type", "ivecs") == "hit"
+    assert len(list(cache_dir.glob("*.gt"))) == 2
+
+
 def test_pyvsag_analyze_groundtruth_cache_misses_for_another_index(workdir, tmp_path):
     shutil.copy(workdir / "base.bin", tmp_path / "base.bin")
     shutil.copy(workdir / "queries.bin", tmp_path / "queries.bin")

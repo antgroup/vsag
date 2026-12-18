@@ -62,13 +62,15 @@ def fingerprint(path):
     }
 
 
-def cache_key(*, index, base, queries, k, metric, dtype, max_queries):
+def cache_key(*, index, base, queries, k, metric, dtype, max_queries, layouts=None):
     """Return the cache key (SHA-256 hex) of one ground-truth computation.
 
     ``index`` and ``base`` are file fingerprints, ``queries`` is a file
     fingerprint or ``{"sample": count, "seed": seed}`` for sampled queries.
     The index file is part of the key because the cached ground truth stores
-    index labels, which are only meaningful for that index.
+    index labels, which are only meaningful for that index. ``layouts`` maps the
+    base and query files to the layouts they were decoded with, since one file can
+    decode differently under another layout.
     """
     payload = {
         "v": _CACHE_VERSION,
@@ -79,6 +81,7 @@ def cache_key(*, index, base, queries, k, metric, dtype, max_queries):
         "metric": metric,
         "dtype": dtype,
         "max_queries": max_queries,
+        "layouts": layouts,
     }
     encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

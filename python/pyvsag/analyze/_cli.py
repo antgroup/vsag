@@ -970,10 +970,12 @@ def _cache_inputs_storable(args):
 def _groundtruth_cache_key(index, args, sample):
     """Return the cache key of the exact ground truth this run needs."""
     pinned = args._gt_inputs
+    layouts = {"base": detect_format(args.base_path)}
     if sample is not None:
         queries = {"sample": sample["count"], "seed": sample["seed"]}
     else:
         queries = pinned["queries"]
+        layouts["queries"] = _query_layout(args)
     return _gt_cache.cache_key(
         index=pinned["index"],
         base=pinned["base"],
@@ -982,7 +984,15 @@ def _groundtruth_cache_key(index, args, sample):
         metric=_index_info(index, args.index_path).get("metric_type"),
         dtype=getattr(index, "_dtype", None),
         max_queries=args.max_queries,
+        layouts=layouts,
     )
+
+
+def _query_layout(args):
+    """Return the layout the query file is decoded with (``--query_data_type`` or detected)."""
+    if args.query_data_type == "auto":
+        return detect_format(args.query_path)
+    return "vsag_dense" if args.query_data_type == "dense" else args.query_data_type
 
 
 def _publish_cached_groundtruth(destination, ids, distances, rows, analysis):
