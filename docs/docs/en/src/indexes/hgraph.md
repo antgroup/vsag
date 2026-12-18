@@ -151,7 +151,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base_quantization_type` | string | `"fp32"` | Traversal quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`); see [Quantization](../quantization/). |
+| `base_quantization_type` | string | `"fp32"` | Traversal quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`, `gdaq_j`); see [Quantization](../quantization/). |
 | `use_reorder` | bool | `false` | Retain a second higher-precision representation to rescore coarse search candidates. |
 | `precise_quantization_type` | string | `"fp32"` | Quantizer for the reranking store when `use_reorder: true`. |
 | `reorder_source` | string | `"precise"` | Rerank from `"precise"` or `"base"` codes. RaBitQ `x+y` split sets `"base"` automatically. |
@@ -167,6 +167,27 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 | `precise_user_defined_io` | string | unset | Registered custom IO name; required when `precise_io_type: "user_defined_io"` (requires in-memory `sq8` base + `fp32` precise reorder). |
 | `base_supplement_io_type` | string | unset | IO backend for RaBitQ `x+y` split supplement codes (`uring_io` unsupported); defaults to `base_io_type`. |
 | `base_supplement_file_path` | string | derived | File path for disk-backed RaBitQ split supplement codes; defaults to `<base_file_path>_supplement`. |
+
+### GDAQ-J: shared prefix and supplement
+
+`gdaq_j` fits a PCA basis and allocates bits to groups of eight coordinates using local neighbor errors. Use finite FP32 vectors, squared L2, and a positive dimension divisible by 16 (at most 65536). Start with at least two representative rows. Training uses the beginning of the input for PCA (up to 131072 rows), so shuffle data grouped by topic before building. The dense basis takes quadratic space in the dimension.
+
+```json
+{
+  "dtype": "float32",
+  "metric_type": "l2",
+  "dim": 768,
+  "index_param": {
+    "base_quantization_type": "gdaq_j",
+    "max_degree": 32,
+    "ef_construction": 200
+  }
+}
+```
+
+The in-memory prefix costs 2.5 bits per dimension. Reordering combines it with another 4 bits per dimension, not an independent precise copy. At 768 dimensions this is 240 + 384 bytes per vector, excluding the model, graph, labels and storage overhead. Leave `precise_quantization_type` unset and do not set `use_reorder` to `false`. For prefix-only search set `enable_reorder: false` in the `hgraph` search parameters.
+
+Use `memory_io` or `block_memory_io` for the prefix. To keep the supplement on disk in a build with asynchronous IO, set `base_supplement_io_type` to `async_io` and `base_supplement_file_path` to a writable file path unique to this index. Otherwise the supplement defaults to the prefix backend.
 
 ### Quantizer tuning
 

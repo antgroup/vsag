@@ -20,6 +20,7 @@
 #include <unordered_set>
 
 #include "fp32_quantizer_parameter.h"
+#include "gdaq/gdaq_parameter.h"
 #include "inner_string_params.h"
 #include "product_quantization/pq_fastscan_quantizer_parameter.h"
 #include "product_quantization/product_quantizer_parameter.h"
@@ -79,6 +80,9 @@ QuantizerParameter::GetQuantizerParameterByJson(const JsonType& json) {
     } else if (type_name == QUANTIZATION_TYPE_VALUE_RABITQ) {
         quantizer_param = std::make_shared<RaBitQuantizerParameter>();
         quantizer_param->FromJson(json);
+    } else if (type_name == QUANTIZATION_TYPE_VALUE_GDAQ_J) {
+        quantizer_param = std::make_shared<GDAQParameter>();
+        quantizer_param->FromJson(json);
     } else if (type_name == QUANTIZATION_TYPE_VALUE_SAQ) {
         quantizer_param = std::make_shared<SAQQuantizerParameter>();
         quantizer_param->FromJson(json);
@@ -115,6 +119,7 @@ QuantizerParameter::IsValidQuantizationType(const std::string& type_name) {
                                                                 QUANTIZATION_TYPE_VALUE_BF16,
                                                                 QUANTIZATION_TYPE_VALUE_FP16,
                                                                 QUANTIZATION_TYPE_VALUE_RABITQ,
+                                                                QUANTIZATION_TYPE_VALUE_GDAQ_J,
                                                                 QUANTIZATION_TYPE_VALUE_SAQ,
                                                                 QUANTIZATION_TYPE_VALUE_SPARSE,
                                                                 QUANTIZATION_TYPE_VALUE_PQFS,

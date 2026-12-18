@@ -45,6 +45,7 @@
 #include "io/user_defined_io/user_defined_io_parameter.h"
 #include "mci_add_candidates.h"
 #include "pipnn_storage_build.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "simd/bf16_simd.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
@@ -191,6 +192,12 @@ HGraph::Train(const DatasetPtr& base) {
 
 DatasetPtr
 HGraph::sample_train_dataset(const DatasetPtr& base) const {
+    // GDAQ selects disjoint PCA and local samples and fits prefix statistics
+    // across the corpus. Do not first truncate it to the generic training cap.
+    if (reorder_by_base_ and
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ_J) {
+        return base;
+    }
     int64_t total_elements = base->GetNumElements();
     int64_t dim = base->GetDim();
     if (rabitq_fused_datacell_ != nullptr) {
