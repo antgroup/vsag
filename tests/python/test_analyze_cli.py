@@ -2606,20 +2606,27 @@ def test_dataset_protects_external_link_backing_file(workdir, tmp_path, option, 
 
 
 @pytest.mark.parametrize(
-    ("layout", "option"), [("external", "-o"), ("external", "--save-gt"), ("virtual", "-o")]
+    ("layout", "option"),
+    [("external", "-o"), ("external", "--save-gt"), ("virtual", "-o"), ("transitive", "-o")],
 )
 def test_dataset_protects_hdf5_storage_files(workdir, tmp_path, layout, option):
     h5py = pytest.importorskip("h5py")
     base, _, queries = _dataset()
     base = np.ascontiguousarray(base, dtype=np.float32)
     wrapper = tmp_path / "wrapper.hdf5"
-    if layout == "external":
+    if layout in ("external", "transitive"):
         storage = tmp_path / "raw.bin"
         base.tofile(str(storage))
     else:
         storage = tmp_path / "source.hdf5"
         with h5py.File(str(storage), "w") as file:
             file.create_dataset("x", data=base)
+    if layout == "transitive":
+        # The virtual train maps source.hdf5:/x, whose own data lives in raw.bin.
+        with h5py.File(str(tmp_path / "source.hdf5"), "w") as file:
+            file.create_dataset(
+                "x", shape=base.shape, dtype="f4", external=[(str(storage), 0, base.nbytes)]
+            )
     with h5py.File(str(wrapper), "w") as file:
         file.attrs["type"] = "dense"
         file.attrs["distance"] = "euclidean"

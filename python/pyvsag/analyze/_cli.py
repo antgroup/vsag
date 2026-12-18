@@ -1081,26 +1081,54 @@ def _drop_skipped_save(analysis):
         skipped.pop("save_groundtruth_path", None)
 
 
-def _hdf5_storage_files(dataset):
+def _hdf5_storage_files(dataset, _seen=None):
     """Return the paths of every file that stores the data of HDF5 ``dataset``.
 
     That is the file holding the dataset (for a dataset reached through an external
     link, the linked file), the raw files of external storage and the source files of
-    a virtual dataset. A relative storage path may be resolved against the working
-    directory or the directory of the holding file, so both candidates are returned.
+    a virtual dataset. The source datasets of a virtual dataset are inspected
+    recursively, so their own storage files are returned too. A relative storage path
+    may be resolved against the working directory or the directory of the holding
+    file, so both candidates are returned.
     """
+    import h5py
+
     holder = dataset.file.filename
+    seen = set() if _seen is None else _seen
+    key = (os.path.realpath(holder), dataset.name)
+    if key in seen:
+        return []
+    seen.add(key)
     paths = [holder]
-    names = [entry[0] for entry in (dataset.external or ())]
-    if dataset.is_virtual:
-        names += [source.file_name for source in dataset.virtual_sources()]
-    for name in names:
+
+    def candidates(name):
         name = os.fsdecode(name)
-        if name == ".":
-            continue
-        paths.append(name)
+        result = [name]
         if not os.path.isabs(name):
-            paths.append(os.path.join(os.path.dirname(holder), name))
+            result.append(os.path.join(os.path.dirname(holder), name))
+        return result
+
+    for entry in dataset.external or ():
+        paths += candidates(entry[0])
+    if not dataset.is_virtual:
+        return paths
+    for source in dataset.virtual_sources():
+        if os.fsdecode(source.file_name) == ".":
+            names = [None]
+        else:
+            names = candidates(source.file_name)
+            paths += names
+        for name in names:
+            try:
+                if name is None:
+                    paths += _hdf5_storage_files(dataset.file[source.dset_name], seen)
+                    break
+                if not os.path.exists(name):
+                    continue
+                with h5py.File(name, "r") as file:
+                    paths += _hdf5_storage_files(file[source.dset_name], seen)
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
     return paths
 
 
