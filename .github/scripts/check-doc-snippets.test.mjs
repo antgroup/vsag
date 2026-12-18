@@ -228,7 +228,7 @@ describe('check-doc-snippets error and fallback handling', () => {
         });
     });
 
-    it('terminates hung compiler subprocesses and reports a per-snippet timeout', async () => {
+    it('terminates hung compiler and Python subprocesses and reports timeouts', async () => {
         await withTempDir(async root => {
             writeFile(root, 'include/vsag/vsag.h', '#pragma once\n');
             writeFile(
@@ -241,28 +241,48 @@ describe('check-doc-snippets error and fallback handling', () => {
                     '#include <vsag/vsag.h>',
                     'int main() { return 0; }',
                     '```',
+                    '',
+                    '```python',
+                    'import pyvsag',
+                    'print(1)',
+                    '```',
                     ''
                 ].join('\n')
             );
-            const slowCompiler = path.join(root, 'slow-cxx.sh');
-            writeFileSync(slowCompiler, '#!/bin/sh\ntrap "" TERM\nsleep 5\n', 'utf8');
-            chmodSync(slowCompiler, 0o755);
+            const slowScript = path.join(root, 'slow-ignore-term.js');
+            writeFileSync(
+                slowScript,
+                `#!${process.execPath}\nprocess.on('SIGTERM', () => {});\nsetTimeout(() => {}, 5000);\n`,
+                'utf8'
+            );
+            chmodSync(slowScript, 0o755);
 
             const asyncResult = await checkDocSnippets({
                 repositoryRoot: root,
-                compiler: slowCompiler,
+                compiler: slowScript,
+                python: null,
                 timeoutMs: 80
             });
             assert.equal(asyncResult.errors.length, 1);
-            assert.match(asyncResult.errors[0], /timed out after 80ms/);
+            assert.match(asyncResult.errors[0], /C\+\+ snippet timed out after 80ms/);
 
             const syncResult = checkDocSnippetsSync({
                 repositoryRoot: root,
-                compiler: slowCompiler,
+                compiler: slowScript,
+                python: null,
                 timeoutMs: 80
             });
             assert.equal(syncResult.errors.length, 1);
-            assert.match(syncResult.errors[0], /timed out after 80ms/);
+            assert.match(syncResult.errors[0], /C\+\+ snippet timed out after 80ms/);
+
+            const pyTimeoutResult = checkDocSnippetsSync({
+                repositoryRoot: root,
+                compile: false,
+                python: slowScript,
+                timeoutMs: 80
+            });
+            assert.equal(pyTimeoutResult.errors.length, 1);
+            assert.match(pyTimeoutResult.errors[0], /python syntax check timed out after 80ms/);
         });
     });
 });
