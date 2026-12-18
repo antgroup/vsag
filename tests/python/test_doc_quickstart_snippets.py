@@ -20,9 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-import numpy as np
 import pytest
-import pyvsag  # noqa: F401  (ensures installed pyvsag is importable before exec)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EN_DOCS_SRC = REPO_ROOT / "docs" / "docs" / "en" / "src"
@@ -104,6 +102,8 @@ def _exec_snippet(snippet: DocPythonSnippet) -> dict:
 
 
 def test_quickstart_pyvsag_snippet_executes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("pyvsag")
+    np = pytest.importorskip("numpy")
     snippets = extract_pyvsag_snippets(EN_DOCS_SRC / "guide" / "quickstart.md")
     assert len(snippets) >= 1, "Expected runnable pyvsag snippet in guide/quickstart.md"
 
@@ -117,6 +117,8 @@ def test_quickstart_pyvsag_snippet_executes(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_dense_search_pyvsag_snippets_execute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("pyvsag")
+    np = pytest.importorskip("numpy")
     snippets = extract_pyvsag_snippets(EN_DOCS_SRC / "scenarios" / "dense_search.md")
     assert len(snippets) >= 2, "Expected HGraph and IVF pyvsag snippets in scenarios/dense_search.md"
 
@@ -134,6 +136,8 @@ def test_dense_search_pyvsag_snippets_execute(tmp_path: Path, monkeypatch: pytes
 
 
 def test_sparse_search_pyvsag_snippet_executes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("pyvsag")
+    np = pytest.importorskip("numpy")
     snippets = extract_pyvsag_snippets(EN_DOCS_SRC / "scenarios" / "sparse_search.md")
     assert len(snippets) >= 1, "Expected runnable sindi_v2 snippet in scenarios/sparse_search.md"
 

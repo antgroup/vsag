@@ -6,8 +6,9 @@
 //
 //   1. Every public key accepted by a C++ parser exists in the matching schema definition and is
 //      documented in `docs/docs/en/src/indexes/<index>.md` (or an allowed companion page).
-//   2. Every property defined in `docs/schemas/*.schema.json` corresponds to a real C++ key
-//      (no hallucinated or stale schema keys).
+//   2. Every property in `$defs/index_param` and `$defs/search_params` is accepted by that index's
+//      C++ parser (strict per-parser parity), while nested helper object properties (IO blocks,
+//      hierarchy items, early_stop, envelopes) match real C++ constants or string tokens.
 //
 // When the repository lacks `src/algorithm/` (for example the synthetic fixtures created by
 // `check-docs.test.mjs`), the checker skips cleanly instead of failing.

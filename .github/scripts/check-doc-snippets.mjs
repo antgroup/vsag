@@ -28,6 +28,7 @@ export const VSAG_INCLUDE_PATTERN = /^\s*#\s*include\s*<vsag\/vsag\.h>/m;
 export const MAIN_PATTERN = /\bint\s+main\s*\(/;
 export const PYVSAG_IMPORT_PATTERN = /^\s*(?:import\s+pyvsag\b|from\s+pyvsag\s+import\b)/m;
 export const DIAGNOSTIC_LINE_LIMIT = 20;
+export const SUBPROCESS_TIMEOUT_MS = 120_000;
 
 const PYTHON_AST_SCRIPT = [
     'import ast, json, sys',
@@ -236,7 +237,11 @@ function snippetLabel(snippet) {
     return `${snippet.file}:${snippet.startLine}`;
 }
 
-export function checkPythonSnippets(snippets, python) {
+export function checkPythonSnippets(
+    snippets,
+    python,
+    { timeoutMs = SUBPROCESS_TIMEOUT_MS } = {}
+) {
     if (snippets.length === 0) {
         return [];
     }
@@ -244,8 +249,12 @@ export function checkPythonSnippets(snippets, python) {
     const result = spawnSync(python, ['-c', PYTHON_AST_SCRIPT], {
         input: JSON.stringify(payload),
         encoding: 'utf8',
-        maxBuffer: 16 * 1024 * 1024
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: timeoutMs
     });
+    if (result.error?.code === 'ETIMEDOUT') {
+        return [`python syntax check timed out after ${timeoutMs}ms with ${python}`];
+    }
     if (result.status !== 0) {
         return [`python syntax check could not run with ${python}: ${(result.stderr || result.error?.message || '').trim()}`];
     }
@@ -270,18 +279,41 @@ function compileArgs(includeDir, file) {
     return [...CPP_FLAGS, '-isystem', includeDir, file];
 }
 
-function runAsync(command, args) {
+function runAsync(command, args, { timeoutMs = SUBPROCESS_TIMEOUT_MS } = {}) {
     return new Promise(resolve => {
         const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         let output = '';
+        let timedOut = false;
+        let killTimer = null;
+        const timer =
+            timeoutMs > 0
+                ? setTimeout(() => {
+                      timedOut = true;
+                      child.kill('SIGTERM');
+                      killTimer = setTimeout(() => {
+                          child.kill('SIGKILL');
+                      }, 1000);
+                      killTimer.unref?.();
+                  }, timeoutMs)
+                : null;
+        timer?.unref?.();
+        const finish = payload => {
+            if (timer !== null) {
+                clearTimeout(timer);
+            }
+            if (killTimer !== null) {
+                clearTimeout(killTimer);
+            }
+            resolve(payload);
+        };
         child.stdout.on('data', chunk => {
             output += chunk;
         });
         child.stderr.on('data', chunk => {
             output += chunk;
         });
-        child.on('error', error => resolve({ status: -1, output: error.message }));
-        child.on('close', status => resolve({ status, output }));
+        child.on('error', error => finish({ status: -1, timedOut, output: error.message }));
+        child.on('close', status => finish({ status, timedOut, output }));
     });
 }
 
@@ -303,7 +335,13 @@ async function mapWithConcurrency(items, limit, fn) {
 // in a private temp directory removed in `finally`.
 export async function compileCppSnippets(
     snippets,
-    { compiler, repositoryRoot = DEFAULT_REPOSITORY_ROOT, includeDir, concurrency } = {}
+    {
+        compiler,
+        repositoryRoot = DEFAULT_REPOSITORY_ROOT,
+        includeDir,
+        concurrency,
+        timeoutMs = SUBPROCESS_TIMEOUT_MS
+    } = {}
 ) {
     if (snippets.length === 0) {
         return [];
@@ -318,11 +356,16 @@ export async function compileCppSnippets(
         });
         const limit = concurrency ?? Math.max(1, Math.min(8, os.cpus().length));
         const results = await mapWithConcurrency(jobs, limit, ({ file }) =>
-            runAsync(compiler, compileArgs(resolvedIncludeDir, file))
+            runAsync(compiler, compileArgs(resolvedIncludeDir, file), { timeoutMs })
         );
         const errors = [];
-        results.forEach(({ status, output }, index) => {
-            if (status !== 0) {
+        results.forEach(({ status, timedOut, output }, index) => {
+            if (timedOut) {
+                const { snippet } = jobs[index];
+                errors.push(
+                    `${snippetLabel(snippet)}: C++ snippet timed out after ${timeoutMs}ms running \`${compiler} ${CPP_FLAGS.join(' ')} -isystem include\``
+                );
+            } else if (status !== 0) {
                 const { snippet, file } = jobs[index];
                 errors.push(
                     `${snippetLabel(snippet)}: C++ snippet failed \`${compiler} ${CPP_FLAGS.join(' ')} -isystem include\`:\n${rewriteDiagnostics(output, file, snippet)}`
@@ -337,7 +380,12 @@ export async function compileCppSnippets(
 
 export function compileCppSnippetsSync(
     snippets,
-    { compiler, repositoryRoot = DEFAULT_REPOSITORY_ROOT, includeDir } = {}
+    {
+        compiler,
+        repositoryRoot = DEFAULT_REPOSITORY_ROOT,
+        includeDir,
+        timeoutMs = SUBPROCESS_TIMEOUT_MS
+    } = {}
 ) {
     if (snippets.length === 0) {
         return [];
@@ -351,9 +399,14 @@ export function compileCppSnippetsSync(
             writeFileSync(file, snippet.code, 'utf8');
             const res = spawnSync(compiler, compileArgs(resolvedIncludeDir, file), {
                 encoding: 'utf8',
-                maxBuffer: 16 * 1024 * 1024
+                maxBuffer: 16 * 1024 * 1024,
+                timeout: timeoutMs
             });
-            if (res.status !== 0) {
+            if (res.error?.code === 'ETIMEDOUT') {
+                errors.push(
+                    `${snippetLabel(snippet)}: C++ snippet timed out after ${timeoutMs}ms running \`${compiler} ${CPP_FLAGS.join(' ')} -isystem include\``
+                );
+            } else if (res.status !== 0) {
                 const output = `${res.stdout ?? ''}${res.stderr ?? ''}${res.error?.message ?? ''}`;
                 errors.push(
                     `${snippetLabel(snippet)}: C++ snippet failed \`${compiler} ${CPP_FLAGS.join(' ')} -isystem include\`:\n${rewriteDiagnostics(output, file, snippet)}`
@@ -395,7 +448,11 @@ function prepareDocSnippetCheck(options = {}) {
         const interpreter = options.python === undefined ? detectPython() : options.python;
         stats.python3 = interpreter;
         if (interpreter) {
-            errors.push(...checkPythonSnippets(python, interpreter));
+            errors.push(
+                ...checkPythonSnippets(python, interpreter, {
+                    timeoutMs: options.timeoutMs ?? SUBPROCESS_TIMEOUT_MS
+                })
+            );
         } else {
             notices.push(
                 `No Python 3 interpreter found; skipped syntax validation of ${python.length} Python snippet(s).`
@@ -443,7 +500,8 @@ export async function checkDocSnippets(options = {}) {
                 compiler: state.compilerToRun,
                 repositoryRoot: state.repositoryRoot,
                 includeDir: state.includeDir,
-                concurrency: options.concurrency
+                concurrency: options.concurrency,
+                timeoutMs: options.timeoutMs ?? SUBPROCESS_TIMEOUT_MS
             }))
         );
     }
@@ -458,7 +516,8 @@ export function checkDocSnippetsSync(options = {}) {
             ...compileCppSnippetsSync(state.programs, {
                 compiler: state.compilerToRun,
                 repositoryRoot: state.repositoryRoot,
-                includeDir: state.includeDir
+                includeDir: state.includeDir,
+                timeoutMs: options.timeoutMs ?? SUBPROCESS_TIMEOUT_MS
             })
         );
     }
