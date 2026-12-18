@@ -86,7 +86,7 @@ the concrete quantizer based on the JSON `type` field.
 
 Quantizers marked **yes** above implement the `NEED_TRAIN` flag and require
 either `Build` (which trains internally on the input vectors) or an explicit
-`Train` call before `Add`. See [Build and Train](../advanced/build_and_train.md)
+`Train` call before `Add`. See [Build vs. Train and Add](../scenarios/index_lifecycle.md#build-and-train)
 for the full lifecycle.
 
 For HGraph the training data is the base vectors passed to `Build`; for IVF

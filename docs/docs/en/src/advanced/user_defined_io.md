@@ -129,5 +129,5 @@ A runnable version is at `examples/cpp/200_user_defined_io.cpp`.
   (runnable).
 - [`include/vsag/readerset.h`](https://github.com/antgroup/vsag/blob/main/include/vsag/readerset.h) —
   the `UserDefinedIOSet` API.
-- [Disk-Based Index Best Practices](../resources/disk_index.md) — using `user_defined_io`
+- [Disk-Backed and Low-Memory Search](../scenarios/disk_search.md) — using `user_defined_io`
   as a disk-tiering backend.

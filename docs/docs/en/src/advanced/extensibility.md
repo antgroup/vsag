@@ -88,7 +88,7 @@ batched IO. `vsag::Factory::CreateLocalFileReader` is a reference
 implementation for local files.
 
 See [Serialization Types](../api/serialization.md#readerset) for a `ReaderSet` construction example
-and [Serialization](serialization.md) for the full serialize / deserialize matrix.
+and [Persistence and Loading](../scenarios/persistence.md) for the full serialize / deserialize matrix.
 
 ## Logger
 

@@ -283,4 +283,4 @@ Vector-code sizes below are relative to raw `fp32` (`4 * dim` bytes per vector, 
 
 - [Filtering and Hybrid Search](../advanced/filtered_search.md) — evaluate ID bitsets, callbacks, or attribute predicates during traversal.
 - [Query Modes: Range, Iterator, and ID Distance](query_modes.md) — run radius cutoffs, paginated streaming, or targeted ID scoring.
-- [Disk-Based Index Best Practices](../resources/disk_index.md) — offload precise reorder or supplement codes to SSD via `async_io`.
+- [Disk-Backed and Low-Memory Search](disk_search.md) — offload precise reorder or supplement codes to SSD via `async_io`.

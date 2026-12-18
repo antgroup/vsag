@@ -334,7 +334,7 @@ cmake --build build --target 115_index_pyramid_fused_split
 `graph_type: "pipnn"` 可通过同一缓存 API 导出和导入带版本的 reservoir。
 通过 Source ID 和原始 FP32 内容指纹识别可复用行；不兼容、旧版快照以及重复组图走冷构建。
 Pyramid 按层级名称和节点路径隔离缓存。生命周期、兼容性、内存开销、近似质量和诊断字段见
-[PiPNN reservoir 缓存](../advanced/build_cache.md#pipnn-reservoir-缓存)。
+[PiPNN reservoir 缓存](../scenarios/index_lifecycle.md#pipnn-reservoir-缓存)。
 
 ## 检索参数
 

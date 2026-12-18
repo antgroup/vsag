@@ -83,7 +83,7 @@ per-stream 的 `Reader` 从任意存储后端（本地文件、对象存储、�
 是本地文件的参考实现。
 
 如何构造 `ReaderSet` 见 [序列化类型](../api/serialization.md#readerset)；完整的
-序列化/反序列化矩阵见 [序列化](serialization.md)。
+序列化/反序列化矩阵见 [持久化与加载](../scenarios/persistence.md)。
 
 ## Logger
 

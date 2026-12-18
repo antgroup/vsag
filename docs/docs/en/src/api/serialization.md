@@ -6,7 +6,7 @@ of byte blobs) or, for on-disk / streaming scenarios, a [`ReaderSet`](#readerset
 [`Index::Serialize` / `Index::Deserialize`](index_class.md#serialization).
 
 For end-to-end workflows and stream-based serialization, see
-[Serialization](../advanced/serialization.md) and `examples/cpp/401_persistent_kv.cpp` /
+[Persistence and Loading](../scenarios/persistence.md#segment-and-stream-serialization) and `examples/cpp/401_persistent_kv.cpp` /
 `402_persistent_streaming.cpp`.
 
 ## `Binary`
@@ -165,4 +165,4 @@ See the runnable `examples/cpp/408_feature_reader_prefetch.cpp` example.
 
 - [Index](index_class.md#serialization) — the `Serialize` / `Deserialize` method family.
 - [Factory & Engine](factory_engine.md#createlocalfilereader) — creating file-backed readers.
-- [Serialization](../advanced/serialization.md) — full persistence guide.
+- [Persistence and Loading](../scenarios/persistence.md) — full persistence guide.

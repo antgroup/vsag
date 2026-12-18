@@ -104,7 +104,7 @@ and returns `false` after clearing the output when the hierarchy is absent.
 
 See [Filtering and Hybrid Search](../advanced/filtered_search.md),
 [Extra Info](../advanced/extra_info.md), and
-[HGraph Build Cache](../advanced/build_cache.md).
+[Build Acceleration Cache](../scenarios/index_lifecycle.md#build-cache).
 
 ## Diagnostics payloads
 

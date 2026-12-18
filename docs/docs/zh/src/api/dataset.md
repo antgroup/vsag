@@ -103,7 +103,7 @@ DatasetPtr DeepCopy(Allocator* allocator = nullptr) const;  // 独立副本
 
 见 [过滤与混合搜索](../advanced/filtered_search.md)、
 [Extra Info（附加信息）](../advanced/extra_info.md)与
-[HGraph 构建缓存](../advanced/build_cache.md)。
+[图构建缓存](../scenarios/index_lifecycle.md#构建缓存)。
 
 ## 诊断负载
 

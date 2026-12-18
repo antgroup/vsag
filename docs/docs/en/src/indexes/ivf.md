@@ -344,7 +344,7 @@ For latency-sensitive, high-recall workloads on dense embeddings, compare agains
 
 - [5-Minute Quickstart](../guide/quickstart.md)
 - [Index Parameters](../resources/index_parameters.md)
-- [Serialization](../advanced/serialization.md)
+- [Persistence and Loading](../scenarios/persistence.md)
 
 ### Optional worker diagnostics (C++)
 

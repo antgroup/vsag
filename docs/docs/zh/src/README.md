@@ -27,7 +27,7 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
 | 稀疏向量检索 | [SINDI_V2](indexes/sindi_v2.md)（`"sindi_v2"`）面向 BM25 与学习型稀疏向量的内积（`ip`）检索，支持内存与磁盘倒排链。 | [稀疏向量检索](scenarios/sparse_search.md)、[SINDI_V2](indexes/sindi_v2.md) |
 | 多向量（MaxSim）检索 | [SIMQ](indexes/simq.md)（`"simq"`）面向 ColBERT 风格的多 token 向量集合，结合量化剪枝执行 MaxSim 聚合打分。 | [多向量检索](scenarios/multi_vector_search.md)、[SIMQ](indexes/simq.md) |
 | 量化与高精度重排 | `fp32` 与 `fp16` 免训练直接使用；`sq8` / `sq8_uniform` 与 `rabitq`（[`x+y` 拆分](quantization/rabitq_split.md)）可配合 `use_reorder: true` 高精度重排。 | [量化总览](quantization/) |
-| 过滤与持久化 | 遍历期间执行 ID 与属性过滤（`Bitset`、回调、`Filter`、`AttributeSet`）；通过 `SerializeStreaming` / `Index::Load` 或 `BinarySet` / `ReaderSet` 持久化。 | [过滤与混合搜索](advanced/filtered_search.md)、[序列化格式](advanced/serialization.md) |
+| 过滤与持久化 | 遍历期间执行 ID 与属性过滤（`Bitset`、回调、`Filter`、`AttributeSet`）；通过 `SerializeStreaming` / `Index::Load` 或 `BinarySet` / `ReaderSet` 持久化。 | [过滤与混合搜索](advanced/filtered_search.md)、[持久化与加载](scenarios/persistence.md) |
 | 多语言绑定 | C++17+ 公开头文件（`include/vsag/vsag.h`）、Python 3.10+（[`pyvsag`](guide/pyvsag.md)）、版本化 [C API](guide/c_api.md)（`include/vsag/vsag_c_api.h`）以及 Node.js `vsag` 包。 | [C++ API](api/)、[pyvsag](guide/pyvsag.md)、[C API](guide/c_api.md) |
 
 当默认配置不满足特定数据分布或部署限制时，可按需选用以下专用能力：
@@ -48,8 +48,8 @@ VSAG 是一个基于 C++ 编写的向量相似性检索索引库，覆盖稠密�
 - **场景实战指南** — 按具体业务任务查阅接入方案：
   - 向量模态与多租户隔离：[稠密向量检索](scenarios/dense_search.md)、[稀疏向量检索](scenarios/sparse_search.md)、[多向量检索（ColBERT / MaxSim）](scenarios/multi_vector_search.md)与[多租户与分区检索](scenarios/multi_tenant_search.md)。
   - 搜索与过滤模式：[过滤与混合搜索](advanced/filtered_search.md)、[Extra Info（附加信息）](advanced/extra_info.md)与[查询模式：范围、迭代与按 ID 算距离](scenarios/query_modes.md)。
-  - 持久化与磁盘存储：[序列化格式](advanced/serialization.md)、[分块序列化格式](advanced/chunked_serialization.md)与[磁盘索引最佳实践](resources/disk_index.md)。
-  - 构建、训练与增量生命周期：[索引构建与训练](advanced/build_and_train.md)与[索引生命周期管理](advanced/index_lifecycle.md)。
+  - 持久化与磁盘存储：[磁盘与低内存检索](scenarios/disk_search.md)与[持久化与加载](scenarios/persistence.md)。
+  - 构建、训练与增量生命周期：[索引生命周期与增量更新](scenarios/index_lifecycle.md)。
 - **选型、调优与生产集成** — 完成索引选型、召回率与吞吐压测以及宿主系统资源对接：
   - 选型与自动调优：[最佳实践](resources/best_practices.md)、[AutoTune 工具](resources/autotune.md)与[优化器](advanced/optimizer.md)。
   - 评测与在线诊断：[性能评估工具](resources/eval.md)、[标准环境性能参考](resources/performance.md)、[索引分析](resources/analyze_index.md)与[查询统计信息](guide/search_statistics.md)。

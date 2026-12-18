@@ -63,7 +63,7 @@ Replace `"sq8"` with `"sq4"` for 4-bit codes.
 `NEED_TRAIN` is set. Training collects per-dimension `min` / `max` from a
 sample of the input vectors. Calling `Build(base)` trains internally; on
 indexes that require an explicit `Train` (some IVF flows), call it before
-`Add`. See [Build and Train](../advanced/build_and_train.md).
+`Add`. See [Build vs. Train and Add](../scenarios/index_lifecycle.md#build-and-train).
 
 ## Metric compatibility
 

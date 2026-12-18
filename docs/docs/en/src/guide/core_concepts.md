@@ -122,7 +122,7 @@ Dense indexes separate **input `dtype`** (the scalar format you pass in `Dataset
 Lossless and direct float formats (`fp32`, `fp16`, `bf16`) need no training: you can call `Add` immediately on an empty `hgraph` index. Data-dependent quantizers (`sq8*`, `sq4*`, `pq`, `pqfs`, `rabitq`, `saq`) and centroid-partitioned indexes (`ivf`) must learn codebooks, bounds, or centroids first:
 
 - `Build(base)` trains automatically on the input dataset and inserts all vectors in one step.
-- For incremental ingestion via `Add`, call `Train(sample)` on a representative sample (`>= 512` vectors recommended) before the first `Add`. See [Build and Train](../advanced/build_and_train.md).
+- For incremental ingestion via `Add`, call `Train(sample)` on a representative sample (`>= 512` vectors recommended) before the first `Add`. See [Build vs. Train and Add](../scenarios/index_lifecycle.md#build-and-train).
 
 ## JSON parameter layout
 

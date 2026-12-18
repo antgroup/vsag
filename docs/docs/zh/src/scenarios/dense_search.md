@@ -283,4 +283,4 @@ int main() {
 
 - [过滤与混合搜索](../advanced/filtered_search.md) — 在遍历期间按 ID 位图、回调函数或结构化属性表达式过滤候选。
 - [查询模式：范围、迭代与按 ID 算距离](query_modes.md) — 按半径阈值检索、流式分页拉取结果或对指定 ID 计算距离。
-- [磁盘索引最佳实践](../resources/disk_index.md) — 通过 `async_io` 将高精度重排编码或补充码卸载到 SSD。
+- [磁盘与低内存检索](disk_search.md) — 通过 `async_io` 将高精度重排编码或补充码卸载到 SSD。

@@ -112,7 +112,7 @@ bytes (at the given source pointer) at logical `OffsetType` in the output.
 | <a id="continuebuild"></a>`ContinueBuild` | `tl::expected<Checkpoint, Error> ContinueBuild(const DatasetPtr& base, const BinarySet& binary_set)` | Adds dynamism to indexes that cannot insert incrementally; drive it with the returned [`Checkpoint`](#checkpoint). |
 | `Add` | `tl::expected<std::vector<int64_t>, Error> Add(const DatasetPtr& base)` | Inserts new vectors into an already-built index. Returns ids that failed to insert. |
 
-See [Build and Train](../advanced/build_and_train.md) and `examples/cpp/311_feature_train.cpp`.
+See [Build vs. Train and Add](../scenarios/index_lifecycle.md#build-and-train) and `examples/cpp/311_feature_train.cpp`.
 
 ## Update & remove
 
@@ -276,7 +276,7 @@ See [Index Introspection](../advanced/introspection.md) and
 | `SetImmutable` | `tl::expected<void, Error> SetImmutable()` | Freezes the index; further add/delete is rejected. |
 
 See `examples/cpp/309_feature_clone.cpp`, `310_feature_export_model.cpp`, and
-`315_feature_hgraph_merge.cpp`, plus [Index Lifecycle Management](../advanced/index_lifecycle.md).
+`315_feature_hgraph_merge.cpp`, plus [Index Lifecycle and Updates](../scenarios/index_lifecycle.md).
 
 ## Serialization
 
@@ -289,7 +289,7 @@ See `examples/cpp/309_feature_clone.cpp`, `310_feature_export_model.cpp`, and
 | `Deserialize` | `tl::expected<void, Error> Deserialize(const ReaderSet& reader_set)` | *(pure virtual)* Restores from a [`ReaderSet`](serialization.md#readerset) (e.g. on-disk readers). |
 | `Deserialize` | `tl::expected<void, Error> Deserialize(std::istream& in_stream)` | Restores from an open input stream. |
 
-Deserializing onto a non-empty index yields `INDEX_NOT_EMPTY`. See [Serialization](../advanced/serialization.md)
+Deserializing onto a non-empty index yields `INDEX_NOT_EMPTY`. See [Persistence and Loading](../scenarios/persistence.md#segment-and-stream-serialization)
 and `examples/cpp/401_persistent_kv.cpp` / `402_persistent_streaming.cpp`.
 
 ## Cache (build acceleration)
@@ -300,7 +300,7 @@ and `examples/cpp/401_persistent_kv.cpp` / `402_persistent_streaming.cpp`.
 | `ImportCache` | `tl::expected<void, Error> ImportCache(std::istream& in_stream)` | Loads a previously exported cache; the next `Build` reuses it. |
 
 HGraph matches cache entries by `Dataset::SourceID`. Import into an empty compatible index before
-`Build()`; see [HGraph Build Cache](../advanced/build_cache.md) for the complete workflow,
+`Build()`; see [Build Acceleration Cache](../scenarios/index_lifecycle.md#build-cache) for the complete workflow,
 `persist_source_id`, and hit-rate diagnostics.
 
 ## Statistics & introspection

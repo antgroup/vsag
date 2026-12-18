@@ -4,7 +4,7 @@ VSAG 可以用两种形态持久化索引：内存中的 [`BinarySet`](#binaryse
 流式场景下由惰性 [`Reader`](#reader) 对象组成的 [`ReaderSet`](#readerset)。这些类型正是传给
 [`Index::Serialize` / `Index::Deserialize`](index_class.md#序列化) 的负载。
 
-端到端流程与基于流的序列化见 [序列化格式](../advanced/serialization.md) 与
+端到端流程与基于流的序列化见 [持久化与加载](../scenarios/persistence.md#分段与流序列化) 与
 `examples/cpp/401_persistent_kv.cpp` / `402_persistent_streaming.cpp`。
 
 ## `Binary`
@@ -158,4 +158,4 @@ load_parameters.Set("precise_io_type", "reader_io")
 
 - [Index](index_class.md#序列化) —— `Serialize` / `Deserialize` 方法族。
 - [Factory 与 Engine](factory_engine.md#createlocalfilereader) —— 创建基于文件的 reader。
-- [序列化格式](../advanced/serialization.md) —— 完整的持久化指南。
+- [持久化与加载](../scenarios/persistence.md) —— 完整的持久化指南。
