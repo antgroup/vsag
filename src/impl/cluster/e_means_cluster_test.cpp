@@ -680,12 +680,12 @@ TEST_CASE("EMeansCluster preserves previous centroids when final centroid alloca
     std::vector<float> prev_snapshot(prev_ptr, prev_ptr + static_cast<uint64_t>(k1) * dim);
 
     // Arm OOM on the exact final centroid allocation size (k2 * dim * sizeof(float)) after the
-    // 4 workspace vectors (working_centroids, sums, batch_sums, final_sums).
+    // 5 same-size workspace vectors (working_centroids, order, sums, batch_sums, final_sums).
     const uint64_t centroid_bytes = static_cast<uint64_t>(k2) * dim * sizeof(float);
-    alloc.ArmFailure(centroid_bytes, 4);
+    alloc.ArmFailure(centroid_bytes, 5);
     REQUIRE_THROWS_AS(cluster.Run(k2, rows, 3, nullptr, 13U), std::bad_alloc);
     REQUIRE(alloc.Failed());
-    REQUIRE(alloc.MatchCount() == 5);
+    REQUIRE(alloc.MatchCount() == 6);
     REQUIRE(cluster.k_centroids_ == prev_ptr);
     for (uint64_t i = 0; i < prev_snapshot.size(); ++i) {
         REQUIRE(cluster.k_centroids_[i] == prev_snapshot[i]);
