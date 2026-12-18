@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 #include <string_view>
 
@@ -31,12 +32,68 @@
 #include "impl/logger/logger.h"
 #include "impl/odescent/odescent_graph_parameter.h"
 #include "inner_string_params.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "quantization/rabitq_quantization/rabitq_quantizer_parameter.h"
 #include "utils/float_utils.h"
 #include "utils/param_compat_macros.h"
 #include "vsag/constants.h"
 
 namespace vsag {
+
+namespace {
+// The supplement is exclusively created, but graph and raw backends may reopen
+// that new file. Resolve existing parent aliases before any backend is opened.
+std::filesystem::path
+GDAQDestination(const std::string& path) {
+    namespace fs = std::filesystem;
+    CHECK_ARGUMENT(!path.empty() && path.find('\0') == std::string::npos,
+                   "invalid GDAQ storage path");
+    std::error_code ec;
+    const auto absolute = fs::absolute(path, ec);
+    CHECK_ARGUMENT(!ec, "cannot resolve GDAQ storage path");
+    const auto status = fs::symlink_status(absolute, ec);
+    CHECK_ARGUMENT(!ec || ec == std::errc::no_such_file_or_directory,
+                   "cannot inspect GDAQ storage path");
+    // A dangling final symlink may become valid when the supplement is created.
+    if (fs::is_symlink(status)) {
+        const auto target = fs::canonical(absolute, ec);
+        CHECK_ARGUMENT(!ec, "invalid GDAQ storage symlink");
+        return target;
+    }
+    const auto result = fs::weakly_canonical(absolute, ec);
+    CHECK_ARGUMENT(!ec, "cannot resolve GDAQ storage destination");
+    return result;
+}
+
+void
+CheckGDAQStorage(const IOParamPtr& supplement, const JsonType& component) {
+    if (!component.Contains(IO_PARAMS_KEY)) {
+        return;
+    }
+    const auto& io = component[IO_PARAMS_KEY];
+    if (!io.Contains(IO_FILE_PATH_KEY)) {
+        return;
+    }
+    const auto type = io[TYPE_KEY].GetString();
+    if (type == IO_TYPE_VALUE_MEMORY_IO || type == IO_TYPE_VALUE_BLOCK_MEMORY_IO) {
+        return;
+    }
+    const auto tail = supplement->ToJson();
+    const auto source = GDAQDestination(tail[IO_FILE_PATH_KEY].GetString());
+    const auto destination = GDAQDestination(io[IO_FILE_PATH_KEY].GetString());
+    CHECK_ARGUMENT(source != destination,
+                   "GDAQ requires a supplement file distinct from other index storage");
+    // Different canonical names can still be hard links to one live file.
+    std::error_code ec;
+    const bool source_exists = std::filesystem::exists(source, ec);
+    CHECK_ARGUMENT(!ec, "cannot inspect GDAQ supplement");
+    if (source_exists && std::filesystem::exists(destination, ec)) {
+        const bool same_file = std::filesystem::equivalent(source, destination, ec);
+        CHECK_ARGUMENT(!ec && !same_file, "GDAQ storage aliases the live supplement");
+    }
+    CHECK_ARGUMENT(!ec, "cannot inspect GDAQ storage destination");
+}
+}  // namespace
 
 HGraphParameter::HGraphParameter(const JsonType& json) : HGraphParameter() {
     this->FromJson(json);
@@ -258,6 +315,26 @@ HGraphParameter::FromJson(const JsonType& json) {
     }
     if (json.Contains(SUPPORT_FORCE_REMOVE)) {
         this->support_force_remove = json[SUPPORT_FORCE_REMOVE].GetBool();
+    }
+    if (base_codes_param->quantizer_parameter != nullptr and
+        base_codes_param->quantizer_parameter->GetTypeName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        const auto& supplement = base_codes_param->supplement_io_parameter;
+        if (supplement && supplement->GetTypeName() == IO_TYPE_VALUE_ASYNC_IO) {
+            CheckGDAQStorage(supplement, bottom_graph_param->ToJson());
+            if (raw_vector_param) {
+                CHECK_ARGUMENT(raw_vector_param->io_parameter != nullptr,
+                               "invalid GDAQ raw vector IO type");
+                CheckGDAQStorage(supplement, raw_vector_param->ToJson());
+            }
+            if (precise_codes_param) {
+                CheckGDAQStorage(supplement, precise_codes_param->ToJson());
+            }
+            if (extra_info_param) {
+                CheckGDAQStorage(supplement, extra_info_param->ToJson());
+            }
+        }
+        CHECK_ARGUMENT(not support_force_remove, "GDAQ does not support force removal");
+        CHECK_ARGUMENT(not deduplicate_storage, "GDAQ does not support shared duplicate storage");
     }
     if (this->deduplicate_storage && this->support_force_remove) {
         throw VsagException(

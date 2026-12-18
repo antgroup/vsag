@@ -151,7 +151,7 @@ print(hit_ids, hit_dists)
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `base_quantization_type` | string | `"fp32"` | 图遍历基础量化器（`fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`、`tq`）；详见[量化章节](../quantization/)。 |
+| `base_quantization_type` | string | `"fp32"` | 图遍历基础量化器（`fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`、`tq`、`gdaq`）；详见[量化章节](../quantization/)。 |
 | `use_reorder` | bool | `false` | 额外保存高精度向量表示，对粗排候选集重新打分排序。 |
 | `precise_quantization_type` | string | `"fp32"` | `use_reorder: true` 时精排存储使用的量化类型。 |
 | `reorder_source` | string | `"precise"` | 精排数据源：`"precise"` 或 `"base"`（RaBitQ `x+y` 拆分模式自动设为 `"base"`）。 |
@@ -167,6 +167,35 @@ print(hit_ids, hit_dists)
 | `precise_user_defined_io` | string | 未设置 | 已注册的自定义 IO 名称；`precise_io_type: "user_defined_io"` 时必填（要求内存 `sq8` 基础码搭配 `fp32` 精排）。 |
 | `base_supplement_io_type` | string | 未设置 | RaBitQ `x+y` 拆分补充码的 IO 后端（不支持 `uring_io`）；默认与 `base_io_type` 一致。 |
 | `base_supplement_file_path` | string | 自动派生 | 磁盘 RaBitQ 拆分补充码路径；默认为 `<base_file_path>_supplement`。 |
+
+### GDAQ：粗排与精排共用前缀
+
+`gdaq` 通过 PCA 学习投影，按局部近邻的距离误差为每组 8 个坐标分配位宽。仅支持有限的 FP32 向量、平方 L2 距离和不超过 65536 的正整数维度，维度须为 16 的倍数。首次训练至少需要两条有代表性的向量。PCA 使用输入开头的至多 131072 条数据，按主题聚集的数据建议先打散。投影矩阵占用的空间与维度的平方成正比。
+
+```json
+{
+  "dtype": "float32",
+  "metric_type": "l2",
+  "dim": 768,
+  "index_param": {
+    "base_quantization_type": "gdaq",
+    "max_degree": 32,
+    "ef_construction": 200
+  }
+}
+```
+
+内存中的前缀占 2.5 bit/维，精排将前缀与额外的 4 bit/维补码合并，不另存一份精排向量。768 维时每条占 240 + 384 字节，不含模型、图、标签及存储开销。不要指定 `precise_quantization_type` 或设置 `use_reorder: false`。如只想用前缀检索，在 `hgraph` 搜索参数中设置 `enable_reorder: false`。
+
+训练成本随维度 `d` 快速增长。仅最大的位宽分配回溯表就需要 `(d/8) * (26*d/32 + 1)` 字节（65536 维时约 416 MiB），还需额外考虑稠密 FP32 PCA 基矩阵（此时为 16 GiB）、样本和求解器工作区。固定位率下位宽分配计算量随维度呈平方增长。
+
+支持 AVX-512F/FMA 的机器可使用 FP16 旋转系数投影查询，回退路径使用 FP32。跨 CPU 加载索引时，分数及接近并列的排序可能变化，应按容差比较，而非要求逐位一致。
+
+GDAQ 的内存和磁盘精排默认开启近似剪枝。显式设置 `rabitq_one_bit_search: false` 可对所有入选候选读取补码。剪枝估计 `prefix - 0.004 * sqrt(prefix)` 对尺度敏感，不保证是距离下界，可能用召回损失换取更少的读取。内存更新同时重编码前缀和补码。异步磁盘补码不支持向量替换、克隆和模型导出。不支持强制删除或重复向量共享存储。训练、插入或替换包含非有限值或超出安全范围的数值时返回 `INVALID_ARGUMENT`。
+
+`gdaq` 仅支持创建 HGraph 时作为基础量化器，不能用作精排量化器或 `Tune` 目标，也不支持通过 `build_with_cache` 从导入的图缓存建图。使用 `async_io` 时须显式指定 `base_supplement_file_path`，指向本索引独占的新文件。流式 `Index::Load` 须在 `LoadParameters` 中设置不同于源路径的新 `base_supplement_file_path`。已有文件会被拒绝。补码是索引独占的临时文件，不得与图、原始向量等组件共用路径，使用期间请勿替换文件或修改其目录。索引销毁或构造、加载失败时自动释放该文件；需要持久化时请序列化索引。ReaderSet 恢复会将两个码流复制到配置的存储中。
+
+前缀使用 `memory_io` 或 `block_memory_io`。如需将补码放在磁盘上，在支持异步 IO 的构建中设置 `base_supplement_io_type` 为 `async_io`，并将 `base_supplement_file_path` 指向该索引独占的可写文件路径。默认情况下，补码使用与前缀相同的存储后端。
 
 ### 量化器专项参数
 
@@ -228,7 +257,7 @@ print(hit_ids, hit_dists)
 | `timeout_ms` | int | 不限 | 单次查询的毫秒级超时预算，在距离计算批次之间按尽最大努力原则检查。 |
 | `use_conjugate_graph_search` | bool | `true` | 构建时开启 `use_conjugate_graph: true` 的情况下，查询末尾通过共轭图补充近邻。 |
 | `search_no_lock` | bool | `false` | 免除检索侧读锁（要求 `parallelism: 1`，且调用方保证查询期间无并发写操作）。 |
-| `rabitq_one_bit_search` | bool | `false` | 启用 RaBitQ 距离下界粗筛（在 `x+y` 拆分索引上使用全部 `x` 位过滤码）。 |
+| `rabitq_one_bit_search` | bool | `true` (GDAQ), `false` (RaBitQ Split) | GDAQ 默认近似剪枝，设为 `false` 可完整精排。RaBitQ Split 开启后使用全部过滤位；Fused 外置补码要求开启。 |
 | `rabitq_rerank_candidates` | uint32 | 未设置 | `external_supplement` 布局下读取完整补充码的最大候选数硬上限（须 `>= topk`）。 |
 | `rabitq_error_rate` | float | 构建值 | 按查询覆盖构建时写入的 RaBitQ 正数下界误差倍率。 |
 

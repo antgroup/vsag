@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <future>
@@ -46,6 +47,7 @@
 #include "io/user_defined_io/user_defined_io_parameter.h"
 #include "mci_add_candidates.h"
 #include "pipnn_storage_build.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "simd/bf16_simd.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
@@ -54,6 +56,31 @@
 #include "vsag/options.h"
 
 namespace vsag {
+
+// Check the entire batch before reserving IDs, including rows outside the PCA and
+// neighborhood samples. A finite input can still overflow after standardization.
+void
+HGraph::validate_gdaq_input(const DatasetPtr& data, int64_t dim) {
+    CHECK_ARGUMENT(data && dim > 0 && data->GetDim() == dim, "invalid GDAQ input dimension");
+    const auto count = data->GetNumElements();
+    CHECK_ARGUMENT(count > 0 &&
+                       static_cast<uint64_t>(count) <= std::numeric_limits<InnerIdType>::max() &&
+                       static_cast<uint64_t>(count) <=
+                           std::numeric_limits<std::ptrdiff_t>::max() / sizeof(float) / dim,
+                   "invalid GDAQ input extent");
+    const float* input = data->GetFloat32Vectors();
+    CHECK_ARGUMENT(input != nullptr, "GDAQ requires FP32 vectors");
+    // Bound centered dot products by 2 * dim * max_abs (unit PCA rows).
+    // Leave headroom for rounding and the 1e-8 minimum projection scale.
+    constexpr float kMinScale = 1e-8F;
+    const float limit = std::numeric_limits<float>::max() * kMinScale / (8.0F * dim);
+    for (uint64_t i = 0; i < static_cast<uint64_t>(count) * dim; ++i) {
+        if (!IsFiniteRaBitQValue(input[i]) || std::abs(input[i]) > limit) {
+            throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                "GDAQ input outside safe projection range");
+        }
+    }
+}
 
 namespace {
 
@@ -193,6 +220,13 @@ HGraph::Train(const DatasetPtr& base) {
 
 DatasetPtr
 HGraph::sample_train_dataset(const DatasetPtr& base) const {
+    // GDAQ selects disjoint PCA and local samples and fits prefix statistics
+    // across the corpus. Do not first truncate it to the generic training cap.
+    if (reorder_by_base_ and
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        validate_gdaq_input(base, dim_);
+        return base;
+    }
     int64_t total_elements = base->GetNumElements();
     int64_t dim = base->GetDim();
     if (rabitq_fused_datacell_ != nullptr) {
@@ -290,7 +324,9 @@ HGraph::Build(const DatasetPtr& data) {
 std::vector<int64_t>
 HGraph::build_impl(const DatasetPtr& data) {
     CHECK_ARGUMENT(GetNumElements() == 0, "index is not empty");
-    if (this->rabitq_fused_datacell_ != nullptr) {
+    // Cache and ODescent can consume labels before the normal Add validation.
+    if (this->rabitq_fused_datacell_ != nullptr ||
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
         this->validate_add_data(data);
     }
     this->build_cache_hit_rate_ = -1.0F;
@@ -310,6 +346,8 @@ HGraph::build_impl(const DatasetPtr& data) {
             not adaptive_pruning_.enabled,
             "adaptive_pruning does not yet support building from imported cache; disable "
             "adaptive_pruning or build without importing a cache");
+        CHECK_ARGUMENT(basic_flatten_codes_->GetQuantizerName() != QUANTIZATION_TYPE_VALUE_GDAQ,
+                       "GDAQ does not support building from an imported graph cache");
         this->check_fused_mutation_supported("Build with imported cache");
         if (this->using_dedup_storage()) {
             throw VsagException(ErrorType::INVALID_ARGUMENT,
@@ -338,6 +376,8 @@ HGraph::build_impl(const DatasetPtr& data) {
     }
     if (this->mci_parameters_.enabled and
         (using_build_cache or graph_type_ != GRAPH_TYPE_VALUE_NSW)) {
+        CHECK_ARGUMENT(!ret.empty() || total_count_.load() <= static_cast<uint64_t>(nodes),
+                       "MCI build requires dense input IDs");
         this->build_mci_clique_index(ret.empty() ? this->get_data(data) : nullptr);
     }
     if (use_d2graph_) {
@@ -392,6 +432,34 @@ HGraph::FusedBatchCodes::View(uint64_t input_idx) const {
 
 std::vector<int64_t>
 HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
+    if (basic_flatten_codes_->GetQuantizerName() != QUANTIZATION_TYPE_VALUE_GDAQ) {
+        return build_batch_graph_impl(data, use_pipnn);
+    }
+    // Bulk Build has exclusive access and reserves one contiguous range. Keep the
+    // successful path free of per-row pending entries, even for very large builds.
+    const auto begin = total_count_.load();
+    try {
+        return build_batch_graph_impl(data, use_pipnn);
+    } catch (...) {
+        // All insertion tasks have drained. Neither the batched nor the sparse
+        // writer publishes the range until the entire graph is ready.
+        const auto end = total_count_.load();
+        {
+            std::unique_lock codes_lock(persistent_codes_mutex_);
+            for (auto id = begin; id < end; ++id) {
+                pending_code_writes_[id] |= INSERT_PENDING;
+            }
+        }
+        // Release the codes lock before retirement acquires the label lock.
+        for (auto id = begin; id < end; ++id) {
+            retire_gdaq_row(id);
+        }
+        throw;
+    }
+}
+
+std::vector<int64_t>
+HGraph::build_batch_graph_impl(const DatasetPtr& data, bool use_pipnn) {
     std::vector<int64_t> failed_ids;
 
     auto pipnn_parameter = this->pipnn_param_;
@@ -457,14 +525,18 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         temporary_sq8_build_data->Train(vectors, total);
     }
 
-    bool defer_persistent_codes = temporary_sq8_build_data != nullptr;
+    // GDAQ labels must not resolve until both code streams have been written,
+    // even when a temporary SQ8 layout drives graph construction.
+    const bool gdaq = basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ;
+    bool defer_persistent_codes = temporary_sq8_build_data != nullptr && !gdaq;
     if (not defer_persistent_codes or this->rabitq_fused_datacell_ != nullptr) {
         this->train_codes_with_dataset(this->sample_train_dataset(data));
     }
     // Validate every encoding before publishing IDs, and retain it for the actual code write.
     auto fused_codes = this->prepare_fused_codes(data);
     this->resize(current_count + new_ids_count);
-    this->total_count_ += new_ids_count;
+    if (!gdaq)
+        this->total_count_ += new_ids_count;
     const bool all_rows_are_valid =
         valid_indices.size() == static_cast<uint64_t>(total) and not this->using_dedup_storage();
     auto batch_insert_flatten_codes = [&](const FlattenInterfacePtr& flatten) {
@@ -496,7 +568,28 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         }
     };
     bool persistent_codes_batched = false;
-    if (not defer_persistent_codes and all_rows_are_valid) {
+    if (gdaq) {
+        // Exclusive build: no labels, routing or logical IDs are published until
+        // all streams succeed. A retry must start at the original vector offset.
+        const auto base_start = basic_flatten_codes_->TotalCount();
+        const auto raw_start = create_new_raw_vector_ ? raw_vector_->TotalCount() : 0;
+        try {
+            if (all_rows_are_valid) {
+                batch_insert_persistent_codes();
+            } else {
+                for (uint64_t i = 0; i < valid_indices.size(); ++i) {
+                    insert_persistent_row(valid_indices[i], inner_ids[i]);
+                }
+            }
+        } catch (...) {
+            basic_flatten_codes_->total_count_.store(base_start);
+            if (create_new_raw_vector_)
+                raw_vector_->total_count_.store(raw_start);
+            throw;
+        }
+        this->total_count_ += new_ids_count;
+        persistent_codes_batched = true;
+    } else if (not defer_persistent_codes and all_rows_are_valid) {
         batch_insert_persistent_codes();
         persistent_codes_batched = true;
     }
@@ -505,7 +598,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         batch_insert_flatten_codes(temporary_sq8_build_data);
         temporary_codes_batched = true;
     }
-    if (not this->using_dedup_storage()) {
+    if (!gdaq && !this->using_dedup_storage()) {
         this->PublishThroughTotalCount();
     }
     Vector<std::pair<InnerIdType, int64_t>> deferred_code_ids(allocator_);
@@ -517,6 +610,10 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         auto i = valid_indices[cur_size];
         auto label = labels[i];
         InnerIdType inner_id = inner_ids.at(cur_size);
+        std::unique_lock<std::shared_mutex> label_lock(label_lookup_mutex_, std::defer_lock);
+        if (gdaq) {
+            label_lock.lock();
+        }
         this->label_table_->Insert(inner_id, label);
         if (rabitq_fused_datacell_ && pipnn_param_.UsesRaBitQ()) {
             rabitq_fused_datacell_->SetLabel(inner_id, label);
@@ -526,9 +623,12 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         if (source_id != nullptr && not source_id[i].empty()) {
             this->label_table_->InsertSourceId(inner_id, source_id[i]);
         }
+        if (label_lock.owns_lock()) {
+            label_lock.unlock();
+        }
         if (defer_persistent_codes) {
             deferred_code_ids.emplace_back(inner_id, i);
-        } else if (not persistent_codes_batched and not this->using_dedup_storage()) {
+        } else if (!gdaq && !persistent_codes_batched && !this->using_dedup_storage()) {
             insert_persistent_row(i, inner_id);
         }
         if (temporary_sq8_build_data != nullptr and not temporary_codes_batched) {
@@ -759,8 +859,8 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
             }
         }
     }
-    if (this->using_dedup_storage()) {
-        // All logical IDs now have complete codes and a published slot mapping.
+    if (gdaq || this->using_dedup_storage()) {
+        // All logical IDs now have complete codes, labels and any required slot mapping.
         this->PublishThroughTotalCount();
     }
     return failed_ids;
@@ -821,12 +921,18 @@ HGraph::add_impl(const DatasetPtr& data) {
             Vector<DistanceHeap::DistanceRecord>(this->allocator_).swap(scores);
         }
     }
-    auto batch = this->prepare_add_batch(data);
-    this->prepare_temporary_graph_read_codes(data, context, batch);
-    if (had_mci_clique_index) {
-        this->mci_cliques_->MarkUnavailable();
+    AddBatch batch(allocator_);
+    try {
+        this->prepare_add_batch(data, false, batch);
+        this->prepare_temporary_graph_read_codes(data, context, batch);
+        if (had_mci_clique_index) {
+            this->mci_cliques_->MarkUnavailable();
+        }
+        this->insert_add_batch(data, context, batch);
+    } catch (...) {
+        retire_gdaq_batch(batch);
+        throw;
     }
-    this->insert_add_batch(data, context, batch);
     if (this->mci_parameters_.enabled) {
         // MCI candidate generation enters public search, which pins the force-remove lock.
         // The mutation lock still excludes MCI physical deletion; avoid recursive read locking.
@@ -967,6 +1073,11 @@ HGraph::prepare_fused_codes(const DatasetPtr& data) const {
 
 void
 HGraph::validate_add_data(const DatasetPtr& data) const {
+    if (reorder_by_base_ &&
+        basic_flatten_codes_->GetQuantizerName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        validate_gdaq_input(data, dim_);
+        CHECK_ARGUMENT(data->GetIds() != nullptr, "GDAQ requires vector IDs");
+    }
     auto base_dim = data->GetDim();
     if (data_type_ != DataTypes::DATA_TYPE_SPARSE) {
         CHECK_ARGUMENT(base_dim == dim_,
@@ -1023,16 +1134,67 @@ HGraph::assign_batch_levels(Vector<AddRow>& rows) {
     }
 }
 
+void
+HGraph::retire_gdaq_row(InnerIdType id) {
+    std::unique_lock label_lock(label_lookup_mutex_);
+    // The supplement can fail before label insertion. Retire by internal ID so
+    // the slot counts once in the watermark and once in the deletion mask.
+    delete_count_ += label_table_->RetireReservation(id);
+    PublishNode(id);
+}
+
+void
+HGraph::retire_gdaq_batch(const AddBatch& batch) {
+    // Only retire this batch's unfinished rows after all workers have drained.
+    Vector<InnerIdType> inactive(allocator_);
+    for (const auto& row : batch.rows) {
+        {
+            std::shared_lock codes_lock(persistent_codes_mutex_);
+            const auto it = pending_code_writes_.find(row.inner_id);
+            if (it == pending_code_writes_.end() || !(it->second & INSERT_PENDING)) {
+                continue;
+            }
+        }
+        retire_gdaq_row(row.inner_id);
+        if (mci_cliques_ && mci_parameters_.enabled)
+            inactive.push_back(row.inner_id);
+    }
+    if (!inactive.empty()) {
+        // Delta rows must cover the full reserved range even when Add failed
+        // before normal clique maintenance. Failed nodes have no memberships.
+        Vector<InnerIdType> no_cliques(allocator_);
+        mci_cliques_->CommitDelete(inactive, no_cliques, total_count_.load());
+    }
+}
+
 HGraph::AddBatch
 HGraph::prepare_add_batch(const DatasetPtr& data, bool defer_labels) {
-    std::unordered_set<int64_t> batch_labels;
-    AddBatch batch(this->allocator_);
+    AddBatch batch(allocator_);
+    prepare_add_batch(data, defer_labels, batch);
+    return batch;
+}
 
+void
+HGraph::prepare_add_batch(const DatasetPtr& data, bool defer_labels, AddBatch& batch) {
+    const bool track_gdaq = reorder_by_base_ && basic_flatten_codes_->GetQuantizerName() ==
+                                                    QUANTIZATION_TYPE_VALUE_GDAQ;
+    std::unordered_set<int64_t> batch_labels;
     auto total = data->GetNumElements();
+    const bool publish_after_codes = track_gdaq && !defer_labels;
+    if (track_gdaq) {
+        batch.rows.reserve(total);
+    }
     const auto* labels = data->GetIds();
     const auto* source_id = data->GetSourceID();
     for (int64_t j = 0; j < total; ++j) {
-        {
+        if (track_gdaq && defer_labels) {
+            std::unique_lock label_lock(label_lookup_mutex_);
+            if (label_table_->TryGetIdByLabel(labels[j]).first ||
+                !pending_pipnn_labels_.insert(labels[j]).second) {
+                batch.failed_ids.emplace_back(labels[j]);
+                continue;
+            }
+        } else {
             std::shared_lock label_lock(this->label_lookup_mutex_);
             auto [found, _] = this->label_table_->TryGetIdByLabel(labels[j]);
             if (found || (defer_labels && !batch_labels.insert(labels[j]).second)) {
@@ -1054,6 +1216,7 @@ HGraph::prepare_add_batch(const DatasetPtr& data, bool defer_labels) {
                                                      this->optimized_build_codes_ == nullptr)) {
                 std::unique_lock codes_lock(this->persistent_codes_mutex_);
                 this->pending_code_writes_[inner_id] = BASE_CODE |
+                                                       (track_gdaq ? INSERT_PENDING : 0) |
                                                        (has_precise_reorder() ? PRECISE_CODE : 0) |
                                                        (raw_vector_ != nullptr ? RAW_CODE : 0);
             }
@@ -1068,22 +1231,39 @@ HGraph::prepare_add_batch(const DatasetPtr& data, bool defer_labels) {
         AddRow row;
         row.input_idx = j;
         row.inner_id = inner_id;
+        if (publish_after_codes) {
+            // Capacity was reserved before assigning IDs, so even a failure on
+            // the current row is covered by add_impl's cleanup.
+            batch.rows.emplace_back(row);
+            // Distance-by-ID and expected-label lookups can bypass graph publication.
+            // Finish both streams (and optional raw data) before exposing the label.
+            this->insert_persistent_codes(get_data(data, j), inner_id);
+            batch.rows.back().codes_ready = true;
+        }
         if (!defer_labels) {
             std::scoped_lock label_lock(this->label_lookup_mutex_);
+            // Another Add or UpdateId may have won the label while we wrote
+            // the streams. Retire only our unpublished slot, never the winner.
+            if (publish_after_codes && label_table_->TryGetIdByLabel(labels[j]).first) {
+                delete_count_ += label_table_->RetireReservation(inner_id);
+                PublishNode(inner_id);
+                batch.rows.pop_back();
+                batch.failed_ids.emplace_back(labels[j]);
+                continue;
+            }
             this->label_table_->Insert(inner_id, labels[j]);
             // Same array-indexing semantics as build_with_cache().
             if (source_id != nullptr && not source_id[j].empty()) {
                 this->label_table_->InsertSourceId(inner_id, source_id[j]);
             }
         }
-        batch.rows.emplace_back(row);
+        if (!publish_after_codes)
+            batch.rows.emplace_back(row);
     }
 
     // Assign all levels up front, in input order, so the value is a pure function of
     // the batch contents rather than of the order workers reach the insert path.
     this->assign_batch_levels(batch.rows);
-
-    return batch;
 }
 
 void
@@ -1159,6 +1339,12 @@ HGraph::insert_add_batch(const DatasetPtr& data, const AddContext& context, cons
             this->attr_filter_index_->Insert(*attrs, row.inner_id);
         }
         this->insert_one_logical_point(vector_data, row, context);
+        if (row.codes_ready) {
+            // GDAQ writes codes before enqueue. A rejected or throwing worker must
+            // leave a durable hole even if a later Add raises the scan watermark.
+            std::unique_lock codes_lock(persistent_codes_mutex_);
+            finish_code_write(row.inner_id, INSERT_PENDING);
+        }
     };
 
     for (const auto& row : batch.rows) {
@@ -1353,7 +1539,7 @@ void
 HGraph::prepare_codes_before_probe_if_needed(const void* data,
                                              const AddRow& row,
                                              const AddContext& context) {
-    if (this->should_insert_codes_before_probe(context.use_dedup_storage)) {
+    if (!row.codes_ready && this->should_insert_codes_before_probe(context.use_dedup_storage)) {
         if (context.fused_codes != nullptr) {
             const auto view = context.fused_codes->View(static_cast<uint64_t>(row.input_idx));
             this->insert_persistent_codes(data, row.inner_id, &view);

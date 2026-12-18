@@ -28,6 +28,7 @@
 #include "impl/heap/standard_heap.h"
 #include "impl/odescent/odescent_graph_builder.h"
 #include "impl/pruning_strategy.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "storage/chunked_stream_writer.h"
 #include "storage/serialization.h"
 #include "storage/serialization_tags.h"
@@ -414,6 +415,9 @@ HGraph::Serialize(StreamWriter& writer) const {
 
     // FIXME(wxyu): this option is used for special purposes, like compatibility testing
     if (this->use_old_serial_format_) {
+        // v0.14 cannot preserve INSERT_PENDING for failed reservations.
+        CHECK_ARGUMENT(basic_flatten_codes_->GetQuantizerName() != QUANTIZATION_TYPE_VALUE_GDAQ,
+                       "GDAQ requires the current serialization format");
         CHECK_ARGUMENT(!pipnn_add_,
                        "incremental PiPNN state requires the current serialization format");
         if (this->use_conjugate_graph_) {
@@ -1147,6 +1151,7 @@ HGraph::read_streaming_body(StreamReader& reader,
     if (this->raw_vector_ != nullptr) {
         this->has_raw_vector_ = true;
     }
+    restore_unfinished_inserts();
     PiPNNAdd::RestoreOrdinaryAdd(*this);
     this->restore_fused_codec();
 
@@ -1484,6 +1489,26 @@ HGraph::PiPNNAdd::RestoreOrdinaryAdd(HGraph& graph) {
 }
 
 void
+HGraph::restore_unfinished_inserts() {
+    // Pending GDAQ rows are durable holes, not live labels. Rebuild by inner ID
+    // so a later successful retry of the same external label stays visible.
+    Vector<InnerIdType> holes(allocator_);
+    auto watermark = PublishedCount();
+    for (const auto& [id, mask] : pending_code_writes_) {
+        if ((mask & INSERT_PENDING) && id < total_count_.load()) {
+            // A failed write can leave a reserved tail beyond the code count.
+            watermark = std::max<InnerIdType>(watermark, id + 1);
+            holes.push_back(id);
+        }
+    }
+    if (!holes.empty()) {
+        label_table_->RestoreDeletedIds(holes, watermark);
+        published_count_.store(watermark, std::memory_order_release);
+        delete_count_.store(static_cast<int64_t>(holes.size()));
+    }
+}
+
+void
 HGraph::finish_deserialize() {
     // Ordinary snapshots can contain reservations beyond the written code range.
     // Publish written codes only; deduplicated snapshots validate all logical mappings below.
@@ -1517,6 +1542,7 @@ HGraph::finish_deserialize() {
             (void)this->code_slot_map_->Resolve(inner_id);
         }
     }
+    restore_unfinished_inserts();
     PiPNNAdd::RestoreOrdinaryAdd(*this);
     this->restore_fused_codec();
 

@@ -23,6 +23,7 @@
 #include "hgraph_parameter.h"
 #include "impl/logger/logger.h"
 #include "io/common/io_parameter.h"
+#include "quantization/gdaq/gdaq_parameter.h"
 #include "quantization/transform_quantization/transform_quantizer_parameter.h"
 
 namespace vsag {
@@ -379,6 +380,28 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
         }
     }
     ApplyRaBitQSplitConfig(ParseRaBitQSplitConfig(hgraph_json), inner_json);
+    CHECK_ARGUMENT(!hgraph_json.Contains(HGRAPH_PRECISE_QUANTIZATION_TYPE) ||
+                       hgraph_json[HGRAPH_PRECISE_QUANTIZATION_TYPE].GetString() !=
+                           QUANTIZATION_TYPE_VALUE_GDAQ,
+                   "gdaq is only supported as HGraph base quantization");
+    if (base_quantization_type == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        if (hgraph_json.Contains(HGRAPH_BASE_SUPPLEMENT_IO_TYPE) &&
+            hgraph_json[HGRAPH_BASE_SUPPLEMENT_IO_TYPE].GetString() == IO_TYPE_VALUE_ASYNC_IO) {
+            CHECK_ARGUMENT(hgraph_json.Contains(HGRAPH_BASE_SUPPLEMENT_FILE_PATH) &&
+                               hgraph_json[HGRAPH_BASE_SUPPLEMENT_FILE_PATH].IsString(),
+                           "async gdaq requires an explicit base_supplement_file_path");
+            const auto path = hgraph_json[HGRAPH_BASE_SUPPLEMENT_FILE_PATH].GetString();
+            CHECK_ARGUMENT(!path.empty() && path.find('\0') == std::string::npos,
+                           "async gdaq requires an unused base_supplement_file_path");
+        }
+        CHECK_ARGUMENT(
+            !hgraph_json.Contains(HGRAPH_USE_REORDER) || inner_json[USE_REORDER_KEY].GetBool(),
+            "gdaq requires reorder");
+        CHECK_ARGUMENT(!hgraph_json.Contains(HGRAPH_PRECISE_QUANTIZATION_TYPE),
+                       "gdaq uses the base supplement instead of precise codes");
+        inner_json[USE_REORDER_KEY].SetBool(true);
+        inner_json[REORDER_SOURCE_KEY].SetString(HGRAPH_REORDER_SOURCE_BASE);
+    }
     return inner_json;
 }
 
@@ -386,6 +409,13 @@ ParamPtr
 HGraph::CheckAndMappingExternalParam(const JsonType& external_param,
                                      const IndexCommonParam& common_param) {
     auto inner_json = map_hgraph_param(external_param);
+    if (inner_json[BASE_CODES_KEY][QUANTIZATION_PARAMS_KEY][TYPE_KEY].GetString() ==
+        QUANTIZATION_TYPE_VALUE_GDAQ) {
+        CHECK_ARGUMENT(common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT &&
+                           common_param.metric_ == MetricType::METRIC_TYPE_L2SQR &&
+                           common_param.dim_ > 0 && common_param.dim_ % 16 == 0,
+                       "gdaq requires FP32 L2 and a dimension divisible by 16");
+    }
     if (common_param.data_type_ == DataTypes::DATA_TYPE_SPARSE) {
         inner_json[BASE_CODES_KEY][CODES_TYPE_KEY].SetString(SPARSE_CODES);
         inner_json[PRECISE_CODES_KEY][CODES_TYPE_KEY].SetString(SPARSE_CODES);

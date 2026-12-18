@@ -116,6 +116,10 @@ class FlattenInterface {
 public:
     FlattenInterface() = default;
 
+    // Only initial HGraph base construction supports GDAQ's joint code streams.
+    static FlattenInterfacePtr
+    MakeHGraphBase(const FlattenInterfaceParamPtr& param, const IndexCommonParam& common_param);
+
     static FlattenInterfacePtr
     MakeInstance(const FlattenInterfaceParamPtr& param, const IndexCommonParam& common_param);
 

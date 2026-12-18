@@ -151,7 +151,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `base_quantization_type` | string | `"fp32"` | Traversal quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`); see [Quantization](../quantization/). |
+| `base_quantization_type` | string | `"fp32"` | Traversal quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`, `gdaq`); see [Quantization](../quantization/). |
 | `use_reorder` | bool | `false` | Retain a second higher-precision representation to rescore coarse search candidates. |
 | `precise_quantization_type` | string | `"fp32"` | Quantizer for the reranking store when `use_reorder: true`. |
 | `reorder_source` | string | `"precise"` | Rerank from `"precise"` or `"base"` codes. RaBitQ `x+y` split sets `"base"` automatically. |
@@ -167,6 +167,35 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 | `precise_user_defined_io` | string | unset | Registered custom IO name; required when `precise_io_type: "user_defined_io"` (requires in-memory `sq8` base + `fp32` precise reorder). |
 | `base_supplement_io_type` | string | unset | IO backend for RaBitQ `x+y` split supplement codes (`uring_io` unsupported); defaults to `base_io_type`. |
 | `base_supplement_file_path` | string | derived | File path for disk-backed RaBitQ split supplement codes; defaults to `<base_file_path>_supplement`. |
+
+### GDAQ: shared prefix and supplement
+
+`gdaq` fits a PCA basis and allocates bits to groups of eight coordinates using local neighbor errors. Use finite FP32 vectors, squared L2, and a positive dimension divisible by 16 (at most 65536). Start with at least two representative rows. Training uses the beginning of the input for PCA (up to 131072 rows), so shuffle data grouped by topic before building. The dense basis takes quadratic space in the dimension.
+
+```json
+{
+  "dtype": "float32",
+  "metric_type": "l2",
+  "dim": 768,
+  "index_param": {
+    "base_quantization_type": "gdaq",
+    "max_degree": 32,
+    "ef_construction": 200
+  }
+}
+```
+
+The in-memory prefix costs 2.5 bits per dimension. Reordering combines it with another 4 bits per dimension, not an independent precise copy. At 768 dimensions this is 240 + 384 bytes per vector, excluding the model, graph, labels and storage overhead. Leave `precise_quantization_type` unset and do not set `use_reorder` to `false`. For prefix-only search set `enable_reorder: false` in the `hgraph` search parameters.
+
+Training memory and time grow rapidly with dimension `d`. The largest bit-allocation traceback alone needs `(d/8) * (26*d/32 + 1)` bytes (about 416 MiB at 65536 dimensions), in addition to the dense FP32 PCA basis (16 GiB at that dimension), samples and solver workspace. Budget for quadratic allocation work at fixed bit rates before using wide vectors.
+
+AVX-512F/FMA hosts can use FP16 rotation coefficients for query projection; the fallback uses FP32. Scores and near-tie order can differ after moving an index between CPUs. Compare with a tolerance rather than requiring bitwise equality.
+
+GDAQ reranking defaults to approximate pruning in memory and on disk. Set `rabitq_one_bit_search: false` to read the supplement for every retained candidate. The pruning estimate `prefix - 0.004 * sqrt(prefix)` is scale-sensitive and is not a guaranteed lower bound. It may reduce reads at the cost of recall. In-memory updates re-encode both streams. Async supplements do not support vector replacement, cloning or model export. Force removal and shared duplicate storage are unsupported. Nonfinite or excessive training, insertion and replacement values return `INVALID_ARGUMENT`.
+
+Select `gdaq` only as the initial HGraph base, not as a precise quantizer or a `Tune` target. The `build_with_cache` path for imported graph caches is unsupported. For `async_io`, provide an explicit `base_supplement_file_path` to a new file reserved for this index. For streaming `Index::Load`, set `base_supplement_file_path` in `LoadParameters` to a different, unused destination. Existing files are rejected. This temporary file must not share a destination with graph, raw vector or other storage. Do not replace the file or modify its directory while in use. The index removes its file on destruction or failed creation/load. Serialize the index for persistence. ReaderSet restoration materializes both streams in the configured storage.
+
+Use `memory_io` or `block_memory_io` for the prefix. To keep the supplement on disk in a build with asynchronous IO, set `base_supplement_io_type` to `async_io` and `base_supplement_file_path` to a writable file path unique to this index. Otherwise the supplement defaults to the prefix backend.
 
 ### Quantizer tuning
 
@@ -228,7 +257,7 @@ Pass search options in a JSON string under `"hgraph"`. An optional root-level `"
 | `timeout_ms` | int | unlimited | Best-effort per-query wall-clock budget in milliseconds checked between distance batches. |
 | `use_conjugate_graph_search` | bool | `true` | Expand final results through the conjugate graph when built with `use_conjugate_graph: true`. |
 | `search_no_lock` | bool | `false` | Skip read locks when `parallelism: 1` and the caller guarantees zero concurrent mutations. |
-| `rabitq_one_bit_search` | bool | `false` | Enable RaBitQ lower-bound screening (uses all `x` filter bits on `x+y` split indexes). |
+| `rabitq_one_bit_search` | bool | `true` (GDAQ), `false` (RaBitQ Split) | GDAQ defaults to approximate rerank pruning; set `false` for full reranking. RaBitQ Split uses all filter bits when enabled. Fused external supplements require `true`. |
 | `rabitq_rerank_candidates` | uint32 | unset | Hard cap (`>= topk`) on full-code evaluations for `external_supplement` fused RaBitQ. |
 | `rabitq_error_rate` | float | build value | Per-query override for the positive RaBitQ lower-bound error multiplier. |
 

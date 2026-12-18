@@ -15,6 +15,7 @@
 #include "flatten_interface.h"
 
 #include "flatten_interface_factory.h"
+#include "gdaq_datacell.h"
 #include "index_common_param.h"
 #include "inner_string_params.h"
 
@@ -72,7 +73,20 @@ FlattenInterface::MakeInstance(const FlattenInterfaceParamPtr& param,
     if (param->name == SPARSE_VECTOR_DATA_CELL) {
         return MakeSparseVectorDataCell(param, common_param);
     }
+    CHECK_ARGUMENT(param->quantizer_parameter == nullptr ||
+                       param->quantizer_parameter->GetTypeName() != QUANTIZATION_TYPE_VALUE_GDAQ,
+                   "GDAQ is only supported when creating an HGraph base, not as a Tune target");
     return MakeFlattenDataCell(param, common_param);
+}
+
+FlattenInterfacePtr
+FlattenInterface::MakeHGraphBase(const FlattenInterfaceParamPtr& param,
+                                 const IndexCommonParam& common_param) {
+    if (param->name == FLATTEN_DATA_CELL && param->quantizer_parameter != nullptr &&
+        param->quantizer_parameter->GetTypeName() == QUANTIZATION_TYPE_VALUE_GDAQ) {
+        return MakeGDAQDataCell(param, common_param);
+    }
+    return MakeInstance(param, common_param);
 }
 
 }  // namespace vsag

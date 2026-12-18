@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "../inner_index_interface.h"
 #include "algorithm/build_cache.h"
@@ -588,7 +589,7 @@ private:
     check_fused_mutation_supported(std::string_view operation) const;
 
     void
-    check_user_defined_precise_io_supported(std::string_view operation) const;
+    check_copy_storage_supported(std::string_view operation) const;
 
     std::vector<int64_t>
     add_impl(const DatasetPtr& data);
@@ -664,6 +665,7 @@ private:
         int64_t input_idx{0};
         InnerIdType inner_id{0};
         int level{-1};
+        bool codes_ready{false};
     };
 
     /// Assign the level of every row up front, in input order.
@@ -711,6 +713,9 @@ private:
     void
     validate_add_data(const DatasetPtr& data) const;
 
+    static void
+    validate_gdaq_input(const DatasetPtr& data, int64_t dim);
+
     std::unique_ptr<FusedBatchCodes>
     prepare_fused_codes(const DatasetPtr& data) const;
 
@@ -722,6 +727,18 @@ private:
 
     AddBatch
     prepare_add_batch(const DatasetPtr& data, bool defer_labels = false);
+
+    void
+    prepare_add_batch(const DatasetPtr& data, bool defer_labels, AddBatch& batch);
+
+    void
+    retire_gdaq_batch(const AddBatch& batch);
+
+    void
+    retire_gdaq_row(InnerIdType id);
+
+    std::vector<int64_t>
+    build_batch_graph_impl(const DatasetPtr& data, bool use_pipnn);
 
     void
     prepare_graph_read_codes(const DatasetPtr& data, AddContext& context);
@@ -834,6 +851,9 @@ private:
     /// shared post-deserialization steps (dedup validation, memory accounting)
     void
     finish_deserialize();
+
+    void
+    restore_unfinished_inserts();
 
     /// validate and publish the logical state derived from the code-slot map
     void
@@ -1376,7 +1396,7 @@ private:
     // must never acquire global_mutex_ while holding persistent_codes_mutex_.
     mutable std::shared_mutex persistent_codes_mutex_;  // pins flatten storage during MCI search
     // Only unfinished ordinary-storage Add writes are retained. Protected by persistent_codes_mutex_.
-    enum CodeWrite : uint8_t { BASE_CODE = 1, PRECISE_CODE = 2, RAW_CODE = 4 };
+    enum CodeWrite : uint8_t { BASE_CODE = 1, PRECISE_CODE = 2, RAW_CODE = 4, INSERT_PENDING = 8 };
     UnorderedMap<InnerIdType, uint8_t> pending_code_writes_;
 
     void
@@ -1390,7 +1410,9 @@ private:
     // pinning codes exclusively to shrink. The release is required because repair enters public
     // search, which reacquires force_remove itself (shared_mutex is non-recursive); mutation still
     // excludes all ID-moving operations. CSR storage/view locks are internal to CliqueDataCell.
-    mutable std::mutex mci_mutation_mutex_;         // serializes MCI Add, Remove and compaction
+    mutable std::mutex mci_mutation_mutex_;  // serializes MCI Add, Remove and compaction
+    // Guarded by label_lookup_mutex_; only one incremental Add owns reservations.
+    std::unordered_set<int64_t> pending_pipnn_labels_;
     mutable std::mutex pipnn_initial_build_mutex_;  // serializes PiPNN's first Add batch
     mutable MutexArrayPtr neighbors_mutex_;         // per-node locks for neighbor lists
     mutable std::shared_mutex add_mutex_;           // serializes Add() operations
