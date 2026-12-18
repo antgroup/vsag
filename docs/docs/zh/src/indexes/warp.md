@@ -1,131 +1,134 @@
+<!-- vsag-doc
+tier: 2
+category: index
+status: specialized
+languages: cpp
+-->
+
 # WARP
 
-WARP 是 VSAG 的**多向量精确检索**索引。它把每篇文档存成一组 token 级向量，而不是单个
-embedding，对应 ColBERT 这类 late-interaction 模型的表示方式；相关性用 **MaxSim** 打分
-（对每个查询 token 取最相似的文档 token，再对查询 token 求和）。
+WARP 是 VSAG 面向 ColBERT 等后期交互（Late-Interaction）模型的精确多向量检索索引。它将每篇文档存储为变长的 token 向量集合，并在查询时对所有存活文档逐一执行精确的 MaxSim 距离打分。
 
-WARP 没有独立的算法实现：它就是运行在多向量模式下的 [BruteForce](brute_force.md)。
-`Factory::CreateIndex("warp", ...)` 会创建 `IndexImpl<BruteForce>`，并写入一个隐藏的内部
-标记（`_warp_mode`）把底层 datacell 切换成多向量版本。由于是全量扫描，在配置的量化器下
-结果是精确的。
+| 能力项 | 取值 |
+| --- | --- |
+| 工厂名称 | `"warp"` |
+| 层级 / 状态 | Tier 2 — 专用索引 |
+| 支持的 `dtype` | `float32`（`Dataset::MultiVectors`）、`float16`（`Dataset::Float16MultiVectors`） |
+| 支持的 `metric_type` | `ip`、`l2`（不支持 `cosine`） |
+| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8_uniform`、`int8` |
+| 支持的操作 | `Build`、`Train`、`Add`、`Remove`（仅 `MARK_REMOVE`）、`KnnSearch`、`RangeSearch`（`fp32` / `bf16`）、`CalcDistanceById`（`DatasetPtr`）、`Clone` |
+| 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize` |
 
-- Source: `src/algorithm/bruteforce/bruteforce.{h,cpp}`、`src/datacell/multi_vector_datacell.{h,inl}`、`src/quantization/multi_vector_computer.cpp`
-- Example: [`examples/cpp/110_index_warp.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/110_index_warp.cpp)
+## 适用场景与选型边界
 
-## 工作原理
+- **优先选择 WARP**：生成精确 MaxSim 评测真值（Ground Truth），或承载数千篇规模以内、要求零路由损失的中小规模多向量文档集合。
+- **改选 [SIMQ](simq.md)**：中大规模 `"ip"` 多向量语料，需要借助两阶段代表图粗排与 MaxSim 精排将检索延迟降至亚线性；详见[多向量检索](../scenarios/multi_vector_search.md)。
+- **改选 [BruteForce](brute_force.md)**：每条数据仅对应单条稠密向量而非 token 向量集合。
 
-1. **构建。** 文档被追加进一个扁平的多向量存储，每条记录是 `uint32` 的 token 数，紧跟
-   相应数量的编码后 token 向量。没有图结构、没有聚类；需要训练的量化器（`fp16`、
-   `sq8_uniform`、`int8`）在第一批插入时对所有 token 跑一次训练，`fp32` / `bf16` 不训练。
-2. **追加。** 新文档直接追加，没有重平衡成本；重复的 label 会通过 `failed_ids` 返回。
-3. **检索。** 每篇文档都会被解码并与查询多向量比较：对每个查询 token 选出最近的文档
-   token，再把各 token 的距离累加。top-k 堆按序填满，可用 `parallelism` 检索参数把单次
-   查询切分到多个线程。
+## 快速示例
 
-MaxSim 需要一个“距离”，所以单 token 项在 `ip` 下是 `1 - <q, d>`，在 `l2` 下是
-`||q - d||^2`。因此 `ip` 下内积越大越接近，而两种 metric 返回的都是距离（越小越好）。
+多向量载荷类型（`vsag::MultiVector`、`vsag::MultiVector16` 与 `Dataset::MultiVectorDim`）当前仅提供 C++ 接口（`include/vsag/dataset.h`）。检索时请将 `"parallelism"` 等选项直接写在 JSON 根层。
 
-## 快速开始
+### C++
 
 ```cpp
 #include <vsag/vsag.h>
 
-std::string build_params = R"({
-    "dtype": "float32",
-    "metric_type": "ip",
-    "dim": 128
-})";
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-auto index = vsag::Factory::CreateIndex("warp", build_params).value();
+int main() {
+    constexpr int64_t dim = 32;
+    constexpr int64_t num_docs = 100;
+    constexpr uint32_t tokens_per_doc = 6;
 
-// 每篇文档都是维度为 `dim` 的一组 token 向量。
-std::vector<vsag::MultiVector> multi_vectors(num_docs);
-for (int64_t i = 0; i < num_docs; ++i) {
-    multi_vectors[i].len_ = token_count_of_doc_i;          // token 数
-    multi_vectors[i].vectors_ = token_vectors_of_doc_i;    // len_ * dim 个 float
+    std::vector<int64_t> ids(num_docs);
+    std::vector<float> token_pool(num_docs * tokens_per_doc * dim, 0.1F);
+    std::vector<vsag::MultiVector> docs(num_docs);
+    for (int64_t i = 0; i < num_docs; ++i) {
+        ids[i] = i;
+        docs[i].len_ = tokens_per_doc;
+        docs[i].vectors_ = token_pool.data() + i * tokens_per_doc * dim;
+    }
+
+    const std::string build_params = R"({
+        "dtype": "float32",
+        "metric_type": "ip",
+        "dim": 32
+    })";
+    auto index_res = vsag::Factory::CreateIndex("warp", build_params);
+    if (!index_res.has_value()) {
+        std::cerr << index_res.error().message << "\n";
+        return 1;
+    }
+    auto index = index_res.value();
+
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_docs)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->MultiVectors(docs.data())
+        ->MultiVectorDim(dim)
+        ->Owner(false);
+    if (auto res = index->Build(base); !res.has_value()) {
+        std::cerr << res.error().message << "\n";
+        return 1;
+    }
+
+    vsag::MultiVector query_mv{tokens_per_doc, token_pool.data()};
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)
+        ->Dim(dim)
+        ->MultiVectors(&query_mv)
+        ->MultiVectorDim(dim)
+        ->Owner(false);
+
+    auto result = index->KnnSearch(query, /*topk=*/5, R"({"parallelism": 4})").value();
+    std::cout << "top-1 id=" << result->GetIds()[0]
+              << " dist=" << result->GetDistances()[0] << "\n";
+    return 0;
 }
-
-auto base = vsag::Dataset::Make();
-base->NumElements(num_docs)
-    ->Dim(dim)
-    ->Ids(ids)
-    ->MultiVectors(multi_vectors.data())
-    ->MultiVectorDim(dim)
-    ->Owner(true);
-index->Build(base);
-
-auto query = vsag::Dataset::Make();
-query->NumElements(1)
-    ->Dim(dim)
-    ->MultiVectors(&query_multi_vector)   // 一个 vsag::MultiVector
-    ->MultiVectorDim(dim)
-    ->Owner(false);
-
-auto result = index->KnnSearch(query, topk, R"({"parallelism": 4})").value();
 ```
 
-检索 JSON 很宽松，但只有 `brute_force` 和 `hgraph` 这两个子对象名会被识别；由于 WARP 复用
-BruteForce 的检索参数解析器，`{"warp": {...}}` 会被当作根对象处理，写在 `warp` 里的键全部被忽略。
-要让检索参数生效，请直接写在根层（例如 `{"parallelism": 4}`）。
+### 可运行示例
+
+- 多向量精确检索独立示例：`examples/cpp/110_index_warp.cpp`。
+- 与 [SIMQ](simq.md) 同数据集对比：[多向量检索](../scenarios/multi_vector_search.md)。
 
 ## 构建参数
 
-顶层字段是 `dim`、`dtype`、`metric_type`：
-
-| 参数 | 取值 | 说明 |
-|------|------|------|
-| `dim` | 正整数 | token 维度，必填 |
-| `dtype` | `float32` / `float16` | token 输入类型，与 `base_quantization_type` 独立。 |
-| `metric_type` | `ip` / `l2` | `cosine` 会在检索阶段被 `MultiVectorComputer` 拒绝 |
-
-`index_param` 只接受下面这些键，其他键会抛 `invalid config param: <key>`：
+顶层公共字段必须指定正整数 `dim`（单 token 维度）、`dtype`（`"float32"` 或 `"float16"`）以及 `metric_type`（`"ip"` 或 `"l2"`）。`index_param` 为可选项，且**仅接受**下表中的四个键；传入任何其他键（包括单向量 BruteForce 的 `precise_*`、`base_pq_dim`、`thread_count`、`store_raw_vector`、`use_attribute_filter` 或 `use_residual`）均会报 `invalid config param`。
 
 | 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `base_quantization_type` | string | `"fp32"` | 存储 token 向量的量化器：`fp32`、`fp16`、`bf16`、`sq8_uniform`、`int8`。`fp16`、`sq8_uniform`、`int8` 需要显式训练。 |
-| `base_io_type` | string | `"block_memory_io"` | token 存储的 IO 后端：`block_memory_io`、`memory_io`、`buffer_io`、`async_io`、`uring_io`、`mmap_io`；加载序列化索引时使用 `reader_io`。 |
-| `base_file_path` | string | `"./default_file_path"` | 磁盘型 `base_io_type` 的文件路径。两个索引共用同一路径并同时写入会损坏存储，请为每次构建指定不同路径。 |
-| `resize_increase_count_bit` | int | `10` | 存储扩容时增量批次的 `log2`，取值需在 `[1, 31]` 内。 |
+| --- | --- | --- | --- |
+| `base_quantization_type` | string | `"fp32"` | Token 存储编码：`fp32`、`fp16`、`bf16`、`sq8_uniform` 或 `int8`（其中 `fp16`、`sq8_uniform`、`int8` 需在 `Build` 或 `Train` 时校准）。 |
+| `base_io_type` | string | `"block_memory_io"` | Token 存储 IO 后端：`block_memory_io`、`memory_io`、`buffer_io`、`async_io`、`uring_io`、`mmap_io` 或 `reader_io`。 |
+| `base_file_path` | string | `"./default_file_path"` | 磁盘型 `base_io_type` 的文件路径；不同索引实例请使用互不冲突的独立路径。 |
+| `resize_increase_count_bit` | int | `10` | 容量增长批次的 `log2` 值（范围 `[1, 31]`；`10` 表示每次按 1024 篇文档扩容）。 |
 
-WARP 比 [BruteForce](brute_force.md) 更窄。以下 BruteForce 构建键**不被** WARP 接受，会抛
-`invalid config param`：`precise_quantization_type`、`precise_io_type`、`precise_file_path`、
-`base_pq_dim`、`thread_count`、`store_raw_vector`、`use_attribute_filter`、`use_residual`。
-WARP 只构建一份多向量底座存储，没有精排编码，也没有 extra info 存储。
+- **半精度输入（`dtype: "float16"`）**：将 IEEE 754 FP16 位模式填入 `vsag::MultiVector16`（`uint16_t* vectors_`），在 `Build`、`Add`、检索及 `CalcDistanceById` 中统一通过 `Dataset::Float16MultiVectors(...)` 传入并设置 `MultiVectorDim(dim)`。
+- **浮点 token 压缩选型**：对浮点多向量输入做压缩时，优先选择 `sq8_uniform`、`fp16` 或 `bf16`，避免在浮点输入上配置 `int8`。
 
-使用 `dtype: "float16"` 时，将 IEEE FP16 位模式放入 `vsag::MultiVector16`，通过 `Dataset::Float16MultiVectors(...)` 传入，并照常设置 `MultiVectorDim`。构建、增量写入、检索及基于 Dataset 的按 ID 计算距离均使用同一种输入表示。序列化的 token 存储格式不变。
+## 搜索参数
 
-## 检索参数
+请直接将检索参数写在 JSON 根层（如 `{"parallelism": 4}`）或 `"brute_force"` 子对象内。**不要**嵌套在 `{"warp": {...}}` 中——解析器不识别 `"warp"` 子对象名，写在其中的参数会被忽略。
 
 | 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `parallelism` | int | `1` | 把单次查询的扫描切分到该数量的线程；`<= 0` 按 `1` 处理。 |
-| `use_extra_info_filter` | bool | `false` | 扫描时按 extra info 谓词过滤候选 id。只有创建索引时给了顶层 `extra_info_size` 才有意义。 |
-| `threshold` | float | —（不过滤） | 根层键，由 `ParseSearchThreshold` 读取；距离高于阈值的结果会从 top-k 中剔除，必须是有限数值。 |
+| --- | --- | --- | --- |
+| `parallelism` | int | `1` | 单次查询内部的并行文档扫描线程数（`<= 0` 钳制为 `1`；需通过带线程池 `Resource` 的 `Engine` 创建索引）。 |
+| `threshold` | float | 未设置 | 根级有限浮点 `KnnSearch` 距离上限；距离超过该阈值的文档会被剔除。 |
+| `enable_reorder`, `factor`, `timeout_ms`, `use_extra_info_filter` | bool / float / int / bool | `true` / `0.0` / 不限 / `false` | 共享解析器保留的兼容字段；WARP 无重排与 extra-info 存储，不会消费它们。 |
 
-`timeout_ms`、`factor`、`enable_reorder` 会被共享的检索解析器接受，但 WARP **不使用**它们：
-全量扫描没有时间上限，`factor` 不会改变精确检索的候选集，也不存在重排阶段。
+## 工作原理
 
-## 运维说明
+WARP 将变长多向量文档顺序追加到扁平 token 存储中，每条记录依次保存 `uint32` 类型的 token 数量及对应数量的编码 token 向量。检索时，WARP 解码每篇通过可选 ID 过滤的存活文档并计算精确 MaxSim 距离：对查询中的每个 token $q_i$，在文档全部 token $d_j$ 中找出最小单 token 距离（`"ip"` 下为 $1 - \langle q_i, d_j \rangle$，`"l2"` 下为 $\|q_i - d_j\|^2$），再对所有查询 token 求和。返回距离始终越小越相似（`"ip"` 下当内积大于 `1.0` 时距离可为负数）。当索引挂载了 `Engine` 线程池且 `parallelism > 1` 时，文档扫描范围会切分至多个线程并行计算并归并到最终的 top-`k` 堆。
 
-- **删除。** 只支持 `MARK_REMOVE`；`FORCE_REMOVE` 会报错
-  （`multi-vector mode only supports MARK_REMOVE`）。标记不存在或已删除的 id 是空操作。
-- **不支持属性过滤。** WARP 的 `use_attribute_filter` 恒为 false，因此带属性表达式的
-  `SearchWithRequest` 会报 `attribute filter is not available`。请改用基于 id 的过滤
-  （见 [带过滤的搜索](../advanced/filtered_search.md)）。
-- **不支持向量更新。** `UpdateVector` 需要单条稠密 FP32 向量，多向量索引下会被拒绝；请
-  重建索引或先删后加。
-- **内存估算。** `EstimateMemory` 假定每篇文档平均 10 个 token，并按每个 token
-  `dim * sizeof(float)` 计算，因此对真实多向量语料只是近似值。
+## 约束与常见问题
 
-## 何时选择 WARP
-
-当文档是 token 集合、并且 MaxSim 质量比延迟更重要时使用 WARP：它在中等规模语料上给出
-精确的 late-interaction 分数。若需要图加速的多向量检索和两阶段粗排/精排流程，请使用
-[SIMQ](simq.md)。
-
-## 相关文档
-
-- [SIMQ](simq.md) — 近似多向量检索，带 MaxSim 精排
-- [BruteForce](brute_force.md) — WARP 所基于的单向量精确基线
-- [带过滤的搜索](../advanced/filtered_search.md) — id 与函数过滤
-- [索引参数](../resources/index_parameters.md) — 跨索引参数总览
+- **检索参数必须放在根层**：写成 `{"warp": {"parallelism": 4}}` 会导致 `parallelism` 保持默认值 `1`，请直接传 `{"parallelism": 4}`。
+- **缓冲区所有权与非空校验**：每篇文档与查询都必须满足 `len_ >= 1`，且 `MultiVectorDim(dim)` 与顶层 `dim` 一致。当多个元素的 `vectors_` 切片指向同一块连续内存时，务必设置 `Owner(false)`，否则默认的 `Owner(true)` 会对每个元素的 `vectors_` 单独执行 `delete[]`。
+- **单查询限制与距离量纲**：`KnnSearch`、`RangeSearch` 与 `CalcDistanceById`（`DatasetPtr` 重载）均要求 `query->GetNumElements() == 1`。由于总距离由 $|Q|$ 个查询 token 项累加而成，设定 `RangeSearch` 的 `radius` 或 `KnnSearch` 的 `threshold` 时须按查询 token 数 $|Q|$ 等比例缩放。
+- **训练型编码的功能边界**：`fp32` 与 `bf16` 支持对空索引直接 `Add` 以及执行 `RangeSearch`；而 `fp16`、`sq8_uniform` 与 `int8` 会置位 `NEED_TRAIN`（须先 `Build` 或 `Train`），且不声明 `RangeSearch`。
+- **更新、过滤与内存估算**：`Remove` 仅支持 `RemoveMode::MARK_REMOVE`（`FORCE_REMOVE` 与 `UpdateVector` 会报错；`Add` 遇到重复 ID 会放入 `failed_ids` 返回）。WARP 不支持属性过滤与 `extra_info`，请改用基于 ID 的过滤器（`Bitset`、回调或 `vsag::Filter`）；详见[过滤与混合搜索](../advanced/filtered_search.md)。`EstimateMemory` 按每篇文档平均 10 个 `fp32` token 做粗略估算。

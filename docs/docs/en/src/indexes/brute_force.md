@@ -1,209 +1,151 @@
+<!-- vsag-doc
+tier: 2
+category: index
+status: specialized
+languages: cpp, python
+-->
+
 # BruteForce
 
-![BruteForce: vectors live in a flat store; the query is compared against every stored vector, with optional intra-query parallelism splitting the scan across threads, and the smallest distances are kept in a top-k heap](../figures/indexes/brute_force-overview.svg)
+BruteForce is VSAG's exact flat index for dense single-vector similarity search. It evaluates queries exhaustively against every live vector without graph or bucket routing, serving as the 100%-recall ground-truth baseline and a zero-tuning option for small collections.
 
-BruteForce is VSAG's **exact, flat** index. At query time it scores the query against every
-vector in the corpus and returns the true top-k — no graph traversal, no inverted lists, no
-approximation. Its main role is to be the **ground-truth baseline** that approximate indexes
-(HGraph, IVF, …) are evaluated against, but it is also a reasonable production choice for small
-corpora or for workloads where 100% recall is mandatory.
+| Capability | Value |
+| --- | --- |
+| Factory name | `"brute_force"` |
+| Tier / Status | Tier 2 — Specialized |
+| Supported `dtype` | `float32`, `float16`, `bfloat16` |
+| Supported `metric_type` | `l2`, `ip`, `cosine` |
+| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq` |
+| Operations | `Build`, `Train`, `Add`, `Remove` (`MARK_REMOVE` and `FORCE_REMOVE`), `UpdateVector`, `UpdateAttribute`, `UpdateExtraInfo`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone` |
+| Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (`pyvsag` `save` / `load`) |
 
-- Source: `src/algorithm/bruteforce/bruteforce.{h,cpp}`
-- Example: [`examples/cpp/105_index_brute_force.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/105_index_brute_force.cpp)
+## When to choose
 
-## How it works
-
-1. **Build.** Vectors are stored in a single flat data cell encoded by `base_quantization_type`
-   (default `fp32` — i.e. raw). No graph, no clustering, no training is performed for the
-   uncompressed quantizers; PQ/SQ-style quantizers that require training will still run their
-   training pass when used.
-2. **Add.** New vectors are appended to the flat store. There is no rebalancing or rebuild cost.
-3. **Search.** For each query the distance is computed against every stored vector under the
-   configured `metric_type` (`l2`, `ip`, or `cosine`), then a top-k heap returns the closest
-   ids. Search uses SIMD kernels and supports **intra-query parallelism** — a single query can
-   be split across multiple threads via the `parallelism` search parameter (see
-   `BruteForce::SearchWithRequest` in `src/algorithm/bruteforce/bruteforce.cpp`).
-
-Because the index keeps every vector verbatim (modulo the chosen quantizer), the result is
-**exact** when `base_quantization_type` is `fp32` and is the standard reference used to compute
-ground truth in the `eval_performance` tool.
+- **Choose BruteForce** to compute exact recall ground truth (as used by [Evaluation Tool](../tuning/autotune_and_eval.md#evaluation-tool)), to serve small tables (up to tens of thousands of vectors) with zero graph build or parameter tuning, or to isolate quantizer distortion without graph routing effects.
+- **Choose [LazyHGraph](lazy_hgraph.md)** when a collection starts small enough for exact flat scans today, but should promote automatically to [HGraph](hgraph.md) once it grows past a threshold.
+- **Choose [HGraph](hgraph.md) or [IVF](ivf.md)** for medium-to-large dense corpora where linear scan latency is too high.
+- **Choose [WARP](warp.md)** when each document is a multi-vector token set scored with exact MaxSim rather than a single dense vector.
 
 ## Quick start
+
+For exact search at input precision, pass only the three top-level fields (`dtype`, `metric_type`, and `dim`) and an empty search JSON object `"{}"`.
+
+### C++
 
 ```cpp
 #include <vsag/vsag.h>
 
-std::string params = R"({
-    "dtype": "float32",
-    "metric_type": "l2",
-    "dim": 128
-})";
-auto index = vsag::Factory::CreateIndex("brute_force", params).value();
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-// Build.
-auto base = vsag::Dataset::Make();
-base->NumElements(n)->Dim(128)->Ids(ids)->Float32Vectors(data)->Owner(false);
-index->Build(base);
-
-// Search — no index-specific knobs; pass an empty JSON object (or set `parallelism`).
-auto query = vsag::Dataset::Make();
-query->NumElements(1)->Dim(128)->Float32Vectors(q)->Owner(false);
-auto result = index->KnnSearch(query, /*topk=*/10, "{}").value();
-```
-
-A full runnable program is at
-[`examples/cpp/105_index_brute_force.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/105_index_brute_force.cpp).
-
-## Input data type
-
-The public `Build`, `Add`, `KnnSearch`, `RangeSearch`, and `UpdateVector` paths accept FP32 vectors only. At runtime, supply vectors via `Dataset::Float32Vectors`. At index creation, set `dtype` to `"float32"`; `dtype: "int8"` is not supported when creating a BruteForce index.
-
-The `base_quantization_type` parameter controls the index's internal encoding and storage, not the input type. Selecting an internal `fp16`, `bf16`, or other quantizer does not enable FP16/BF16 input.
-
-## Build parameters
-
-The minimal config consists of the three top-level fields (`dtype`, `metric_type`, `dim`).
-For most uses no `index_param` is needed — that is the form shown in
-[example 105](https://github.com/antgroup/vsag/blob/main/examples/cpp/105_index_brute_force.cpp).
-Advanced users can pass an `index_param` object to enable quantization or storage tweaks:
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `base_quantization_type` | string | `"fp32"` | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `pq`, `pqfs`, `rabitq` — see the [Quantization chapter](../quantization/) for per-quantizer details |
-| `base_io_type` | string | `"block_memory_io"` | Storage backend for the encoded vectors. Supports `block_memory_io`, `memory_io`, `mmap_io`, `buffer_io`, `async_io`, `uring_io`, `reader_io`. |
-| `base_file_path` | string | `"./default_file_path"` | File path when the base IO type is disk-backed (`mmap_io`, `buffer_io`, `async_io`, `uring_io`). |
-| `base_pq_dim` | int | `1` | Product Quantizer subspace dimension. Effective only when `base_quantization_type` is `pq` or `pqfs`. Must divide `dim`. |
-| `precise_quantization_type` | string | `"fp32"` | Quantizer for the precise codes. Always resolved (defaults to `fp32`); `use_residual` only toggles the internal `use_reorder` flag. |
-| `precise_io_type` | string | `"block_memory_io"` | Storage backend for precise codes. Always resolved; `use_residual` only toggles `use_reorder`. |
-| `precise_file_path` | string | `"./default_file_path"` | File path when the precise IO type is disk-backed. |
-| `store_raw_vector` | bool | `false` | When `true`, sets `hold_molds` on the `fp32` and `int8` base and precise quantizers (other quantizer types ignore the flag). For FP32 cosine, this enables `GetRawVectorByIds`. Does **not** create a separate raw-vector store. |
-| `thread_count` | int | `1` | Sets the internal thread pool size for build operations. |
-| `use_attribute_filter` | bool | `false` | Enable attribute-based filtering (see [Filtering and Hybrid Search](../advanced/filtered_search.md)) |
-| `use_residual` | bool | `false` | Enables precise-code construction (maps to `use_reorder` internally). Note: BruteForce's linear scan does **not** perform a reorder step; precise codes have no search-time effect. |
-| `resize_increase_count_bit` | int | `10` | `log2` of the slot-growth batch. Valid range is `1` to `31`; `1` grows in 2-slot batches and `10` in 1,024-slot batches. Smaller values reduce preallocation but can increase reallocations. |
-
-
-Example with `sq8` quantization for memory savings while keeping linear scan semantics:
-
-```json
-{
-    "dtype": "float32",
-    "metric_type": "ip",
-    "dim": 128,
-    "index_param": {
-        "base_quantization_type": "sq8"
+int main() {
+    constexpr int64_t dim = 128;
+    constexpr int64_t num_vectors = 1000;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim, 0.1F);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
     }
+
+    const std::string build_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128
+    })";
+    auto index_res = vsag::Factory::CreateIndex("brute_force", build_params);
+    if (!index_res.has_value()) {
+        std::cerr << index_res.error().message << "\n";
+        return 1;
+    }
+    auto index = index_res.value();
+
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())
+        ->Float32Vectors(vectors.data())->Owner(false);
+    if (auto res = index->Build(base); !res.has_value()) {
+        std::cerr << res.error().message << "\n";
+        return 1;
+    }
+
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    auto result = index->KnnSearch(query, /*topk=*/10, R"({"parallelism": 4})").value();
+    std::cout << "top-1 id=" << result->GetIds()[0]
+              << " dist=" << result->GetDistances()[0] << "\n";
+    return 0;
 }
 ```
 
-When `base_quantization_type` is set to a quantizer that requires training (`sq8`,
-`sq8_uniform`, `sq4_uniform`, `pq`, `pqfs`, `rabitq`), `Build` will run the training pass on
-the supplied dataset before adding vectors; the resulting recall is no longer 100%. Only
-`fp32`, `fp16`, and `bf16` skip training and preserve exact distances (modulo numeric
-precision).
+### Python (`pyvsag`)
+
+```python
+import json
+import numpy as np
+import pyvsag
+
+dim = 128
+num_elements = 1000
+rng = np.random.default_rng(42)
+vectors = rng.random((num_elements, dim), dtype=np.float32)
+ids = np.arange(num_elements, dtype=np.int64)
+
+index = pyvsag.Index(
+    "brute_force",
+    json.dumps({"dtype": "float32", "metric_type": "l2", "dim": dim}),
+)
+index.build(vectors=vectors, ids=ids, num_elements=num_elements, dim=dim)
+
+hit_ids, hit_dists = index.knn_search(vector=vectors[0], k=10, parameters="{}")
+print(hit_ids, hit_dists)
+```
+
+### Runnable examples
+
+- Basic C++ and Python exact search: `examples/cpp/105_index_brute_force.cpp` and `examples/python/105_index_brute_force.py`.
+- Streaming single-file persistence and `Index::Load`: `examples/cpp/403_persistent_streaming_load.cpp`.
+
+## Build parameters
+
+`index_param` is optional; omit it for default `fp32` in-memory storage. Common fields (`dtype`, `metric_type`, `dim`, and optional `extra_info_size`) sit at the top level (`dtype: "int8"` is not supported). For `dtype: "float16"` or `"bfloat16"`, pass packed 16-bit buffers via `Dataset::Float16Vectors` in C++ (`numpy.float16` or raw `numpy.uint16` bits in `pyvsag`).
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `base_quantization_type` | string | `"fp32"` | Storage quantizer (`fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`); see [Quantization](../quantization/). |
+| `base_io_type` | string | `"block_memory_io"` | Storage backend: `block_memory_io`, `memory_io`, `mmap_io`, `buffer_io`, `async_io`, `uring_io`, or `reader_io`. |
+| `base_file_path` | string | `"./default_file_path"` | Backing file path when `base_io_type` uses disk storage. |
+| `base_pq_dim` | int | `1` | Subspace count for `pq` or `pqfs`; must divide `dim`. |
+| `store_raw_vector` | bool | `false` | Retain vector norms on `fp32` codes so `cosine` indexes support `GetRawVectorByIds` (no separate raw-vector store is allocated). |
+| `thread_count` | int | `1` | Internal worker count used for build tasks when no external `Resource` thread pool is attached. |
+| `use_attribute_filter` | bool | `false` | Build attribute inverted lists for filter expressions; see [Filtering and Hybrid Search](../advanced/filtered_search.md). |
+| `resize_increase_count_bit` | int | `10` | `log2` of slot-growth batch size (`[1, 31]`; `10` grows in 1024-slot increments). |
+| `use_residual` | bool | `false` | Legacy compatibility flag enabling `precise` code allocation; BruteForce never performs search-time reranking. |
+| `precise_quantization_type` | string | `"fp32"` | Legacy precise-store quantizer key; unused by BruteForce linear scan. |
+| `precise_io_type` | string | `"block_memory_io"` | Legacy precise-store IO backend key; unused by BruteForce linear scan. |
+| `precise_file_path` | string | `"./default_file_path"` | Legacy precise-store file path key; unused by BruteForce linear scan. |
 
 ## Search parameters
 
-BruteForce does not expose any index-specific search knobs (no `ef`, `nprobe`, etc.). Of
-the `IndexSearchParameter` fields, only `parallelism` and `use_extra_info_filter` are consumed
-by the linear scan; the root-level `threshold` key is also consumed (read separately).
-The remaining fields are accepted silently:
+Pass search options at the JSON root (for example `{"parallelism": 8}`), or nested under `"brute_force"` or `"hgraph"`. Pass `"{}"` when using defaults. For radius-bounded scans, see [Range Search](../scenarios/query_modes.md#range-search).
 
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `parallelism` | int | `1` | Split the linear scan of a single query across this many threads in the index's internal thread pool. It applies to both `KnnSearch` and `RangeSearch`. Larger values cut single-query latency on large corpora at the cost of using more cores. Values `<= 0` are clamped to `1`. |
-| `use_extra_info_filter` | bool | `false` | Apply extra-info-based predicates during the scan (see [Extra Info](../advanced/extra_info.md)). |
-| `threshold` | float | — (unset) | Root-level key (outside any sub-object). KNN queries return results whose distance ≤ `threshold`. |
-| `enable_reorder` | bool | `true` | Parsed but **not consumed** by the linear scan — BruteForce always scans the base codes directly. |
-| `factor` | float | `0` | Parsed but **not consumed** — the linear scan examines all codes. |
-| `timeout_ms` | int | no limit | Parsed but **not consumed** — the linear scan cannot be interrupted mid-query. |
+| --- | --- | --- | --- |
+| `parallelism` | int | `1` | Intra-query scan threads (`<= 0` clamps to `1`; requires an `Engine` thread-pool `Resource` or `thread_count > 1`). |
+| `use_extra_info_filter` | bool | `false` | Evaluate query filter predicates against stored `extra_info` bytes (requires top-level `extra_info_size`); see [Extra Info](../advanced/extra_info.md). |
+| `threshold` | float | unset | Root-level `KnnSearch` distance ceiling; results with `distance > threshold` are discarded. |
+| `enable_reorder`, `factor`, `timeout_ms` | bool / float / int | `true` / `0.0` / unlimited | Accepted by the shared search parser for compatibility, but unused by the exhaustive linear scan. |
 
-```cpp
-// Single-threaded scan (default).
-auto r1 = index->KnnSearch(query, topk, "{}").value();
+## How it works
 
-// Use 8 threads to scan a single query in parallel.
-auto r2 = index->KnnSearch(query, topk, R"({"parallelism": 8})").value();
+![BruteForce overview](../figures/indexes/brute_force-overview.svg)
 
-// RangeSearch uses the same parallelism parameter.
-auto r3 = index->RangeSearch(query, radius, R"({"parallelism": 8})").value();
-```
+BruteForce stores vectors sequentially in a single flat array encoded with `base_quantization_type`. Uncompressed codecs (`fp32`, `fp16`, `bf16`) skip training and allow `Add` on an empty index, whereas trained quantizers calibrate once during `Build` or `Train` before encoding rows. At query time, SIMD distance kernels score every live vector passing optional ID, extra-info, or attribute filters and maintain a top-`k` heap (or radius filter for `RangeSearch`). When `parallelism > 1` and a thread pool is attached, the flat range is partitioned across worker threads and per-thread heaps are merged before returning exact results for the chosen codec.
 
-For range search semantics, see [Range Search](../scenarios/query_modes.md#range-search).
+## Constraints and pitfalls
 
-## Removing vectors
-
-BruteForce supports both `RemoveMode::MARK_REMOVE` and `RemoveMode::FORCE_REMOVE`; neither mode
-needs an HGraph-style `support_force_remove` setting.
-
-When `use_attribute_filter: true` is enabled, neither removal mode is available. Rebuild the index instead if attribute-filtered data must be deleted.
-
-- `MARK_REMOVE` is the default. It records a tombstone, so the id is excluded from later searches
-  while its vector storage remains allocated. `GetNumElements()` excludes marked ids and
-  `GetNumberRemoved()` reports their count.
-- `FORCE_REMOVE` physically removes each requested vector. It moves the last internal slot into
-  the vacated slot when necessary and keeps the moved vector's external id intact. Successful
-  force removals do not add tombstones; pre-existing marked removals remain reflected by
-  `GetNumberRemoved()`.
-
-```cpp
-index->Remove(std::vector<int64_t>{id1, id2}, vsag::RemoveMode::MARK_REMOVE);
-index->Remove(std::vector<int64_t>{id3, id4}, vsag::RemoveMode::FORCE_REMOVE);
-```
-
-Physical removal is synchronous and more expensive than marking. It takes the index's exclusive
-global lock, so it waits for in-flight searches and prevents new searches while the swap-and-remove
-operation runs. Batch ids when possible and avoid force removal on latency-critical paths.
-
-By default, BruteForce uses `block_memory_io` for vector storage. After every successful
-force-removal batch, its logical size is reduced to the live entry count and trailing complete blocks
-are released; the final partial block remains allocated. The optional extra-information store follows
-the same block-granular behavior. To avoid repeated full-table copies, the label table reclaims its
-backing allocation when its live entry count falls to at most half of its current capacity.
-`GetMemoryUsage()` then reflects the compacted index. This is index allocation accounting,
-not a promise that the process allocator
-immediately returns memory to the operating system or that RSS drops.
-
-## Capabilities
-
-BruteForce advertises the following capability flags (see `BruteForce::InitFeatures` in
-`src/algorithm/bruteforce/bruteforce.cpp`):
-
-| Capability                          | Notes |
-|-------------------------------------|-------|
-| `SUPPORT_BUILD` / `SUPPORT_ADD_AFTER_BUILD` / `SUPPORT_ADD_CONCURRENT` | Build once, append later, concurrent inserts. |
-| `SUPPORT_ADD_FROM_EMPTY` | Available with non-training quantizers (`fp32`, `fp16`, `bf16`). |
-| `SUPPORT_KNN_SEARCH` / `SUPPORT_KNN_SEARCH_WITH_ID_FILTER` / `SUPPORT_SEARCH_CONCURRENT` | Standard top-k API and id-list filters, with concurrent search. |
-| `SUPPORT_RANGE_SEARCH` / `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER` | Available with non-training quantizers (`fp32`, `fp16`, `bf16`). |
-| `SUPPORT_DELETE_BY_ID` / `SUPPORT_DELETE_CONCURRENT` | `Remove` by id is supported. Searches and delete operations are synchronized; `FORCE_REMOVE` takes an exclusive lock. |
-| `SUPPORT_CAL_DISTANCE_BY_ID` | Distance lookup against stored vectors (non-training quantizers only). |
-| `SUPPORT_UPDATE_VECTOR_CONCURRENT` | `UpdateVector` replaces an existing FP32 vector with the same dimension. BruteForce has no graph connectivity check, so `force_update` does not change its update behavior. |
-| `SUPPORT_GET_RAW_VECTOR_BY_IDS` | Available only when `base_quantization_type` is `fp32` and either the metric is not `cosine` or the underlying quantizer holds molds (`hold_molds`). Quantized BruteForce indexes do **not** advertise this flag. |
-| `SUPPORT_CHECK_ID_EXIST` / `SUPPORT_CLONE` / `SUPPORT_ESTIMATE_MEMORY` / `SUPPORT_GET_MEMORY_USAGE` | Standard introspection and lifecycle. |
-| `SUPPORT_SERIALIZE_BINARY_SET` / `SUPPORT_SERIALIZE_FILE` / `SUPPORT_SERIALIZE_WRITE_FUNC` | Full save surface. |
-| `SUPPORT_DESERIALIZE_BINARY_SET` / `SUPPORT_DESERIALIZE_FILE` / `SUPPORT_DESERIALIZE_READER_SET` | Full load surface. (There is no `DESERIALIZE_WRITE_FUNC` counterpart — read paths use `READER_SET` instead.) |
-| `NEED_TRAIN` | Set when `base_quantization_type` is one of `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `pq`, `pqfs`, `rabitq`. |
-
-Notably **not** supported by BruteForce: `SUPPORT_UPDATE_ID_CONCURRENT` and
-`SUPPORT_EXPORT_MODEL`.
-
-## When to use BruteForce
-
-- **Recall baseline.** Compute the ground truth that approximate indexes are scored against
-  (this is what the `eval_performance` tool does).
-- **Tiny corpora.** A few hundred to a few hundred thousand vectors, where the cost of a full
-  scan is acceptable and you want to skip tuning altogether.
-- **Strict-recall requirements.** Use cases that cannot tolerate any approximation error.
-- **Quantization experiments at small scale.** Reuse the same scan pipeline but compare
-  different `base_quantization_type` settings without the confounding effect of a graph or
-  inverted-list structure.
-
-For anything larger, prefer [HGraph](hgraph.md) (latency-sensitive, high recall) or
-[IVF](ivf.md) (throughput-oriented, memory-friendly).
-
-## See also
-
-- [5-Minute Quickstart](../guide/quickstart.md)
-- [Range Search](../scenarios/query_modes.md#range-search)
-- [Filtering and Hybrid Search](../advanced/filtered_search.md)
-- [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md#evaluation-tool)
+- **Trained quantizers reduce feature availability and exactness**: selecting a trained quantizer (`sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`) introduces quantization error, sets `NEED_TRAIN` (disabling `Add` from empty before `Train` / `Build`), and disables `RangeSearch` and `CalcDistanceById`. Only `fp32`, `fp16`, and `bf16` preserve all three capabilities.
+- **Deletion modes and attribute-filter exclusion**: BruteForce supports both `RemoveMode::MARK_REMOVE` (default tombstoning) and `RemoveMode::FORCE_REMOVE` (exclusive-lock swap-with-last physical compaction that releases trailing full `block_memory_io` blocks) without extra build flags. However, enabling `use_attribute_filter: true` disables `Remove` completely; rebuild to purge deleted attribute rows.
+- **`GetRawVectorByIds` requirements**: available only when `base_quantization_type` is `"fp32"` and either `metric_type` is not `"cosine"` or `store_raw_vector: true` was set at creation time.
+- **Half-precision distance by ID**: on `float16` and `bfloat16` indexes, call `CalcDistanceById` and `CalcDistancesById` through the `DatasetPtr` overload with matching 16-bit buffers rather than `const float*`.
+- **Unsupported lifecycle operations**: BruteForce does not implement `UpdateId`, `ExportModel`, `Merge`, or `Tune`.

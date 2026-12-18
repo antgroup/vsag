@@ -47,7 +47,7 @@ accuracy without sacrificing search efficiency, with recall gains reaching from 
 EnhanceGraph has been integrated into VSAG.
 
 > Available in VSAG via the
-> [`use_conjugate_graph`](../advanced/enhance_graph.md) parameter.
+> [`use_conjugate_graph`](../indexes/enhance_graph.md) parameter.
 
 ## 4. SINDI: an Efficient Index for Approximate Maximum Inner Product Search on Sparse Vectors [[arxiv]](https://arxiv.org/abs/2509.08395)
 
