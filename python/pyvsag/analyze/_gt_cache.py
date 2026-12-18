@@ -38,8 +38,9 @@ from .readers import read_groundtruth
 #: Number of leading and trailing bytes hashed for a file fingerprint.
 _HASH_BLOCK = 1024 * 1024
 
-#: Version of the cache key payload; bumping it invalidates every entry.
-_CACHE_VERSION = 3
+#: Version of the cache key payload; bumping it invalidates every entry. Version 4
+#: keeps sampled queries in seeded random order instead of sorted row order.
+_CACHE_VERSION = 4
 
 
 def fingerprint(path):
