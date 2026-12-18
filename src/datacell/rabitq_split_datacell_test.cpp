@@ -853,12 +853,29 @@ TEST_CASE("MCI fused refinement preserves full-code results and rebuilds legacy 
                                 actual->Pop();
                             }
                             REQUIRE(actual->Size() == baseline->Size());
-                            while (not actual->Empty()) {
-                                CHECK(actual->Top().second == baseline->Top().second);
-                                CHECK(std::abs(actual->Top().first - baseline->Top().first) <=
-                                      2e-4F * std::max(1.0F, std::abs(baseline->Top().first)));
-                                actual->Pop();
+                            // The heaps compare only distances, so equal scores can pop in
+                            // different ID orders after coarse-score seeding.
+                            std::array<float, count> baseline_distances{};
+                            std::array<bool, count> remaining_baseline_ids{};
+                            while (not baseline->Empty()) {
+                                const auto [distance, id] = baseline->Top();
+                                CAPTURE(id);
+                                REQUIRE(id < count);
+                                REQUIRE_FALSE(remaining_baseline_ids[id]);
+                                baseline_distances[id] = distance;
+                                remaining_baseline_ids[id] = true;
                                 baseline->Pop();
+                            }
+                            while (not actual->Empty()) {
+                                const auto [distance, id] = actual->Top();
+                                CAPTURE(id);
+                                REQUIRE(id < count);
+                                REQUIRE(remaining_baseline_ids[id]);
+                                remaining_baseline_ids[id] = false;
+                                const auto expected_distance = baseline_distances[id];
+                                CHECK(std::abs(distance - expected_distance) <=
+                                      2e-4F * std::max(1.0F, std::abs(expected_distance)));
+                                actual->Pop();
                             }
                             if (topk >= count) {
                                 CHECK(stats.rabitq_filter_count.load() == 0);
