@@ -24,7 +24,7 @@ languages: cpp
 
 - **`vsag::Allocator`（`include/vsag/allocator.h`）**：重写 `Name()`、`Allocate(uint64_t size)`、`Deallocate(void* p)` 与 `Reallocate(void* p, uint64_t size)`（注意入参类型为 `uint64_t` 而非 `size_t`）。内部容器依赖 `Reallocate(nullptr, size)` 与 `Allocate(size)` 等价的契约。由于多线程 `Build`、`Add`、`ParallelDeserialize` 及并发检索会同时调用索引分配器，实现必须保证线程安全。基类同时提供 `New<T>(args...)`、`Delete<T>(p)` 以及面向 STL 容器的 `AllocatorWrapper<T>`。
 - **`vsag::ThreadPool`（`include/vsag/thread_pool.h`）**：重写 `WaitUntilEmpty()`、`SetQueueSizeLimit(uint64_t)`、`SetPoolSize(uint64_t)` 与 `Enqueue(std::function<void(void)>)`。若无需接入外部调度器，可直接调用 `Engine::CreateDefaultAllocator()` 与 `Engine::CreateThreadPool(uint32_t num_threads)`（有效线程数 `1`–`512`）。
-- **`vsag::Resource` 与 `vsag::SearchResource`**：`Resource` 提供借用裸指针的 `Resource(Allocator*, ThreadPool*)` 和共享所有权的 `Resource(const std::shared_ptr<Allocator>&, const std::shared_ptr<ThreadPool>&)` 两种构造方式。`allocator` 传空时内部自动创建基于 `malloc` 的默认分配器；`thread_pool` 传空时不绑定外部线程池。若需要为不同租户或索引组隔离后台查询 CPU 线程与阻塞读 IO 线程，可传入 `Resource` 的派生类 `vsag::SearchResource`（`include/vsag/search_resource.h`，通过 `SearchResourceOptions` 与 `SearchExecutionOptions` 配置）。
+- **`vsag::Resource` 与 `vsag::SearchResource`**：无参构造 `Resource()` 会同时创建内置默认 `Allocator` 与 `ThreadPool`；而带参构造 `Resource(Allocator*, ThreadPool*)`（借用裸指针）和 `Resource(const std::shared_ptr<Allocator>&, const std::shared_ptr<ThreadPool>&)`（共享所有权）在 `allocator` 为空时**不会**自动补齐默认分配器——若仅需自定义 `ThreadPool`，请显式传入 `Engine::CreateDefaultAllocator()`（例如 `vsag::Resource(vsag::Engine::CreateDefaultAllocator(), custom_pool)`）；`thread_pool` 传空则不绑定外部线程池。若需要为不同租户或索引组隔离后台查询 CPU 线程与阻塞读 IO 线程，可传入 `Resource` 的派生类 `vsag::SearchResource`（`include/vsag/search_resource.h`，通过 `SearchResourceOptions` 与 `SearchExecutionOptions` 配置）。
 - **严格的逆序析构契约**：`vsag::Engine(&resource)` 仅借用 `Resource*` 而不接管其所有权，且 `Dataset` 与 `Index` 在析构阶段会回调 `Allocator::Deallocate`。宿主必须严格按逆依赖顺序释放对象：**（1）** 全部 `Dataset`（包括设置了 `Owner(true, &allocator)` 的输入数据集与查询返回的结果集）及打开的 `SearchSession` -> **（2）** 全部 `Index` 实例 -> **（3）** `engine.Shutdown()` -> **（4）** `Resource`、`ThreadPool` 与 `Allocator`。
 
 ### 进程级全局配置（`vsag::Options`）
@@ -42,6 +42,7 @@ languages: cpp
 
 ```cpp
 #include <vsag/vsag.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -54,7 +55,7 @@ class HostAllocator : public vsag::Allocator {
 public:
     std::string Name() override { return "host_tenant_allocator"; }
     void* Allocate(uint64_t size) override {
-        void* ptr = std::malloc(static_cast<std::size_t>(size));
+        void* ptr = std::malloc(std::max<std::size_t>(1, static_cast<std::size_t>(size)));
         if (ptr != nullptr) active_.fetch_add(1, std::memory_order_relaxed);
         return ptr;
     }
@@ -65,7 +66,9 @@ public:
         }
     }
     void* Reallocate(void* p, uint64_t size) override {
-        return p == nullptr ? Allocate(size) : std::realloc(p, static_cast<std::size_t>(size));
+        return p == nullptr
+                   ? Allocate(size)
+                   : std::realloc(p, std::max<std::size_t>(1, static_cast<std::size_t>(size)));
     }
 private:
     std::atomic<uint64_t> active_{0};
@@ -141,38 +144,57 @@ int main() {
 ```cpp
 #include <vsag/search_request.h>
 #include <vsag/vsag.h>
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
 class ThreadArenaAllocator : public vsag::Allocator {
 public:
-    explicit ThreadArenaAllocator(uint64_t cap) : buf_(cap) {}
+    explicit ThreadArenaAllocator(uint64_t cap_bytes)
+        : buf_(cap_bytes / kUnit + (cap_bytes % kUnit != 0 ? 1 : 0)) {}
     std::string Name() override { return "thread_arena"; }
     void* Allocate(uint64_t size) override {
-        uint64_t aligned = (size + 63ULL) & ~63ULL;
-        if (off_ + aligned > buf_.size()) return std::malloc(static_cast<std::size_t>(size));
-        void* ptr = buf_.data() + off_;
-        off_ += aligned;
-        return ptr;
+        if (off_ < buf_.size() && size <= (buf_.size() - off_ - 1) * kUnit) {
+            uint64_t units = 1 + (size + kUnit - 1) / kUnit;
+            auto* hdr = buf_.data() + off_;
+            off_ += units;
+            std::memcpy(hdr, &size, sizeof(size));
+            return hdr + 1;
+        }
+        return std::malloc(std::max<std::size_t>(1, static_cast<std::size_t>(size)));
     }
     void Deallocate(void* p) override {
-        auto* bp = static_cast<uint8_t*>(p);
-        if (bp < buf_.data() || bp >= buf_.data() + buf_.size()) std::free(p);
+        if (p != nullptr && !InArena(p)) std::free(p);
     }
     void* Reallocate(void* p, uint64_t size) override {
+        if (p == nullptr) return Allocate(size);
+        if (!InArena(p)) {
+            return std::realloc(p, std::max<std::size_t>(1, static_cast<std::size_t>(size)));
+        }
+        uint64_t old_size = 0;
+        std::memcpy(&old_size, static_cast<std::max_align_t*>(p) - 1, sizeof(old_size));
         void* next = Allocate(size);
-        if (p != nullptr && next != nullptr) {
-            std::memcpy(next, p, static_cast<std::size_t>(size));
-            Deallocate(p);
+        uint64_t copy_bytes = std::min(old_size, size);
+        if (next != nullptr && copy_bytes > 0) {
+            std::memcpy(next, p, static_cast<std::size_t>(copy_bytes));
         }
         return next;
     }
     void Reset() noexcept { off_ = 0; }
 private:
-    std::vector<uint8_t> buf_;
+    static constexpr uint64_t kUnit = sizeof(std::max_align_t);
+    static_assert(kUnit >= sizeof(uint64_t), "header unit must fit uint64_t size");
+    bool InArena(const void* p) const noexcept {
+        if (buf_.empty()) return false;
+        std::less<const void*> lt;
+        return !lt(p, buf_.data()) && lt(p, buf_.data() + buf_.size());
+    }
+    std::vector<std::max_align_t> buf_;
     uint64_t off_{0};
 };
 

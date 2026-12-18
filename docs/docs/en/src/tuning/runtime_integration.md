@@ -24,7 +24,7 @@ Attach a host memory pool and task scheduler by implementing `vsag::Allocator` a
 
 - **`vsag::Allocator` (`include/vsag/allocator.h`)**: Override `Name()`, `Allocate(uint64_t size)`, `Deallocate(void* p)`, and `Reallocate(void* p, uint64_t size)` (note `uint64_t` rather than `size_t`). `Reallocate(nullptr, size)` must behave identically to `Allocate(size)`. Index-level allocators must be thread-safe because multi-threaded `Build`, `Add`, `ParallelDeserialize`, and concurrent searches invoke them across worker threads. `Allocator` also provides `New<T>(args...)`, `Delete<T>(p)`, and the STL adapter `AllocatorWrapper<T>`.
 - **`vsag::ThreadPool` (`include/vsag/thread_pool.h`)**: Override `WaitUntilEmpty()`, `SetQueueSizeLimit(uint64_t)`, `SetPoolSize(uint64_t)`, and `Enqueue(std::function<void(void)>)`. When you do not need a custom executor, `Engine::CreateDefaultAllocator()` and `Engine::CreateThreadPool(uint32_t num_threads)` (`1`–`512` threads) return built-in instances.
-- **`vsag::Resource` and `vsag::SearchResource`**: `Resource` accepts either borrowed raw pointers `Resource(Allocator*, ThreadPool*)` or shared pointers `Resource(const std::shared_ptr<Allocator>&, const std::shared_ptr<ThreadPool>&)`. Passing a null allocator creates an internal `malloc`-backed default; passing a null thread pool leaves no external pool attached. To isolate background query CPU helpers and blocking-read IO workers across index groups, pass a `vsag::SearchResource` (`include/vsag/search_resource.h`, a `Resource` subclass configured with `SearchResourceOptions` and `SearchExecutionOptions`).
+- **`vsag::Resource` and `vsag::SearchResource`**: The default constructor `Resource()` creates both built-in defaults (`Allocator` and `ThreadPool`). The parameterized constructors `Resource(Allocator*, ThreadPool*)` (borrowed raw pointers) and `Resource(const std::shared_ptr<Allocator>&, const std::shared_ptr<ThreadPool>&)` (shared ownership) do **not** synthesize a fallback allocator when `allocator` is null—pass `Engine::CreateDefaultAllocator()` explicitly when binding only a custom `ThreadPool` (for example `vsag::Resource(vsag::Engine::CreateDefaultAllocator(), custom_pool)`), whereas passing a null `thread_pool` leaves no external pool attached. To isolate background query CPU helpers and blocking-read IO workers across index groups, pass a `vsag::SearchResource` (`include/vsag/search_resource.h`, a `Resource` subclass configured with `SearchResourceOptions` and `SearchExecutionOptions`).
 - **Strict teardown order**: `vsag::Engine(&resource)` holds a **non-owning** pointer to `Resource`, and `Dataset` / `Index` destructors call `Allocator::Deallocate`. Always destroy objects in reverse dependency order: **(1)** all `Dataset` instances (inputs using `Owner(true, &allocator)` and search results) and open `SearchSession` handles -> **(2)** all `Index` instances -> **(3)** `engine.Shutdown()` -> **(4)** `Resource`, `ThreadPool`, and `Allocator`.
 
 ### Process-wide settings (`vsag::Options`)
@@ -42,6 +42,7 @@ To size capacity before ingestion or monitor live index bytes (`EstimateMemory`,
 
 ```cpp
 #include <vsag/vsag.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -54,7 +55,7 @@ class HostAllocator : public vsag::Allocator {
 public:
     std::string Name() override { return "host_tenant_allocator"; }
     void* Allocate(uint64_t size) override {
-        void* ptr = std::malloc(static_cast<std::size_t>(size));
+        void* ptr = std::malloc(std::max<std::size_t>(1, static_cast<std::size_t>(size)));
         if (ptr != nullptr) active_.fetch_add(1, std::memory_order_relaxed);
         return ptr;
     }
@@ -65,7 +66,9 @@ public:
         }
     }
     void* Reallocate(void* p, uint64_t size) override {
-        return p == nullptr ? Allocate(size) : std::realloc(p, static_cast<std::size_t>(size));
+        return p == nullptr
+                   ? Allocate(size)
+                   : std::realloc(p, std::max<std::size_t>(1, static_cast<std::size_t>(size)));
     }
 private:
     std::atomic<uint64_t> active_{0};
@@ -142,38 +145,57 @@ High-concurrency serving threads can isolate transient query allocations from th
 ```cpp
 #include <vsag/search_request.h>
 #include <vsag/vsag.h>
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
 class ThreadArenaAllocator : public vsag::Allocator {
 public:
-    explicit ThreadArenaAllocator(uint64_t cap) : buf_(cap) {}
+    explicit ThreadArenaAllocator(uint64_t cap_bytes)
+        : buf_(cap_bytes / kUnit + (cap_bytes % kUnit != 0 ? 1 : 0)) {}
     std::string Name() override { return "thread_arena"; }
     void* Allocate(uint64_t size) override {
-        uint64_t aligned = (size + 63ULL) & ~63ULL;
-        if (off_ + aligned > buf_.size()) return std::malloc(static_cast<std::size_t>(size));
-        void* ptr = buf_.data() + off_;
-        off_ += aligned;
-        return ptr;
+        if (off_ < buf_.size() && size <= (buf_.size() - off_ - 1) * kUnit) {
+            uint64_t units = 1 + (size + kUnit - 1) / kUnit;
+            auto* hdr = buf_.data() + off_;
+            off_ += units;
+            std::memcpy(hdr, &size, sizeof(size));
+            return hdr + 1;
+        }
+        return std::malloc(std::max<std::size_t>(1, static_cast<std::size_t>(size)));
     }
     void Deallocate(void* p) override {
-        auto* bp = static_cast<uint8_t*>(p);
-        if (bp < buf_.data() || bp >= buf_.data() + buf_.size()) std::free(p);
+        if (p != nullptr && !InArena(p)) std::free(p);
     }
     void* Reallocate(void* p, uint64_t size) override {
+        if (p == nullptr) return Allocate(size);
+        if (!InArena(p)) {
+            return std::realloc(p, std::max<std::size_t>(1, static_cast<std::size_t>(size)));
+        }
+        uint64_t old_size = 0;
+        std::memcpy(&old_size, static_cast<std::max_align_t*>(p) - 1, sizeof(old_size));
         void* next = Allocate(size);
-        if (p != nullptr && next != nullptr) {
-            std::memcpy(next, p, static_cast<std::size_t>(size));
-            Deallocate(p);
+        uint64_t copy_bytes = std::min(old_size, size);
+        if (next != nullptr && copy_bytes > 0) {
+            std::memcpy(next, p, static_cast<std::size_t>(copy_bytes));
         }
         return next;
     }
     void Reset() noexcept { off_ = 0; }
 private:
-    std::vector<uint8_t> buf_;
+    static constexpr uint64_t kUnit = sizeof(std::max_align_t);
+    static_assert(kUnit >= sizeof(uint64_t), "header unit must fit uint64_t size");
+    bool InArena(const void* p) const noexcept {
+        if (buf_.empty()) return false;
+        std::less<const void*> lt;
+        return !lt(p, buf_.data()) && lt(p, buf_.data() + buf_.size());
+    }
+    std::vector<std::max_align_t> buf_;
     uint64_t off_{0};
 };
 
