@@ -2358,10 +2358,9 @@ TEST_CASE("HGraph parallel groundtruth excludes NaN candidates and empty NaN row
     std::vector<int64_t> nan_ids;
     auto nan_ds = make_dataset(all_nan, nan_count, dim, nan_ids);
     auto nan_index = make_param_index(dim, cfg);
-    if (nan_index->Build(nan_ds).has_value()) {
-        const auto nan_stats = nlohmann::json::parse(nan_index->GetStats());
-        const float nan_recall = nan_stats["proximity_recall_neighbor"].get<float>();
-        REQUIRE(std::isfinite(nan_recall));
-        REQUIRE(nan_recall == Catch::Approx(0.0F).margin(1e-6F));
-    }
+    REQUIRE(nan_index->Build(nan_ds).has_value());
+    const auto nan_stats = nlohmann::json::parse(nan_index->GetStats());
+    const float nan_recall = nan_stats["proximity_recall_neighbor"].get<float>();
+    REQUIRE(std::isfinite(nan_recall));
+    REQUIRE(nan_recall == Catch::Approx(0.0F).margin(1e-6F));
 }
