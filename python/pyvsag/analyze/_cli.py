@@ -1106,6 +1106,28 @@ def _hdf5_candidates(name, holder, prefix_variable):
     return paths
 
 
+def _hdf5_printf_parts(name):
+    """Split virtual source ``name`` on its ``%b`` block specifiers, as HDF5 does.
+
+    ``%%`` stands for a literal ``%`` and is never part of a specifier. Returns the
+    literal parts between specifiers; a single part means ``name`` has no pattern.
+    """
+    parts = [""]
+    index = 0
+    while index < len(name):
+        pair = name[index : index + 2]
+        if pair == "%%":
+            parts[-1] += "%"
+            index += 2
+        elif pair == "%b":
+            parts.append("")
+            index += 2
+        else:
+            parts[-1] += name[index]
+            index += 1
+    return parts
+
+
 def _hdf5_matching_datasets(file, name):
     """Return the datasets of HDF5 ``file`` that virtual source dataset ``name`` maps.
 
@@ -1114,11 +1136,11 @@ def _hdf5_matching_datasets(file, name):
     """
     import h5py
 
-    if "%b" not in name:
-        return [file[name]]
-    literals = name.lstrip("/").split("%b")
-    escaped = (re.escape(part.replace("%%", "%")) for part in literals)
-    pattern = re.compile("/" + "[0-9]+".join(escaped))
+    literals = _hdf5_printf_parts(name)
+    if len(literals) == 1:
+        return [file[literals[0]]]
+    literals[0] = literals[0].lstrip("/")
+    pattern = re.compile("/" + "[0-9]+".join(re.escape(part) for part in literals))
     found = []
 
     def visit(path, item):
@@ -1156,20 +1178,23 @@ def _hdf5_storage_files(dataset, _seen=None):
     if not dataset.is_virtual:
         return paths
     for source in dataset.virtual_sources():
-        if "%b" in os.fsdecode(source.file_name) or "%b" in source.dset_name:
+        file_parts = _hdf5_printf_parts(os.fsdecode(source.file_name))
+        if len(file_parts) > 1 or len(_hdf5_printf_parts(source.dset_name)) > 1:
             seen.add(_HDF5_PATTERNED)
-        if os.fsdecode(source.file_name) == ".":
+        if file_parts == ["."]:
             names = [None]
-        else:
-            names = _hdf5_candidates(source.file_name, holder, "HDF5_VDS_PREFIX")
-            # A "%b" pattern maps one source file per block; protect every match.
-            names += [
-                match
-                for name in names
-                if "%b" in name
-                for match in glob.glob(glob.escape(name).replace("%b", "*"))
-            ]
+        elif len(file_parts) == 1:
+            names = _hdf5_candidates(file_parts[0], holder, "HDF5_VDS_PREFIX")
             paths += names
+        else:
+            # A "%b" pattern maps one source file per block; protect every match.
+            patterns = _hdf5_candidates(source.file_name, holder, "HDF5_VDS_PREFIX")
+            names = [
+                match
+                for name in patterns
+                for match in glob.glob("*".join(map(glob.escape, _hdf5_printf_parts(name))))
+            ]
+            paths += patterns + names
         for name in names:
             try:
                 if name is None:

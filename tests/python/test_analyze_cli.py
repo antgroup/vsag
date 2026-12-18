@@ -2826,3 +2826,36 @@ def test_dataset_protects_patterned_virtual_source_storage(workdir, tmp_path, so
     result = _pyvsag("analyze", index, "-d", str(wrapper), "-o", str(fresh), "--no-missed")
     assert result.returncode == 0, result.stderr
     _recall(json.loads(fresh.read_text(encoding="utf-8")))
+
+
+def test_dataset_literal_percent_virtual_source_is_not_a_pattern(workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    base, _, queries = _dataset()
+    base = np.ascontiguousarray(base, dtype=np.float32)
+    rows, dim = base.shape
+    raw = tmp_path / "raw.bin"
+    base.tofile(str(raw))
+    # "%%" is a literal "%", so these names map exactly shard%b.h5 and dataset a%b.
+    with h5py.File(str(tmp_path / "shard%b.h5"), "w") as file:
+        file.create_dataset(
+            "a%b", shape=(rows, dim), dtype="f4", external=[(str(raw), 0, raw.stat().st_size)]
+        )
+    wrapper = tmp_path / "wrapper.hdf5"
+    with h5py.File(str(wrapper), "w") as file:
+        file.attrs["distance"] = "euclidean"
+        space = h5py.h5s.create_simple((rows, dim))
+        plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        plist.set_virtual(space, b"shard%%b.h5", b"a%%b", space)
+        h5py.h5d.create(file.id, b"train", h5py.h5t.NATIVE_FLOAT, space, dcpl=plist)
+        file.create_dataset("test", data=queries)
+    before = raw.read_bytes()
+    index = str(workdir / "index.bin")
+    result = _pyvsag("analyze", index, "-d", str(wrapper), "-o", str(raw), "-f", "json")
+    assert result.returncode == 1, result.stderr
+    assert "names the same file as --dataset (train in" in result.stderr
+    assert raw.read_bytes() == before
+    existing = tmp_path / "report.json"
+    existing.write_text("old", encoding="utf-8")
+    result = _pyvsag("analyze", index, "-d", str(wrapper), "-o", str(existing), "--no-missed")
+    assert result.returncode == 0, result.stderr
+    _recall(json.loads(existing.read_text(encoding="utf-8")))
