@@ -162,7 +162,7 @@ for neighbor_id, distance in zip(result_ids, result_dists):
 | `float32` | `numpy.float32` 一维连续数组，或行优先二维 `(num_elements, dim)` 矩阵 |
 | `float16` | `numpy.float16` 一维连续数组，或行优先二维 `(num_elements, dim)` 矩阵 |
 | `bfloat16` | 保存原始 16 位 `bfloat16` 位模式的 `numpy.uint16` 数组 |
-| `binary` | 按位打包的 `numpy.uint8` 数组，高位在前，与 `numpy.packbits` 一致：一维数组，或行优先二维 `(num_elements, ceil(dim / 8))` 矩阵，`dim` 按 bit 计（见[二进制向量](binary_vectors.md)） |
+| `binary` | 按位打包的 `numpy.uint8` 数组，高位在前，与 `numpy.packbits` 一致：一维数组，或行优先二维 `(num_elements, ceil(dim / 8))` 矩阵，`dim` 按 bit 计（见[二进制向量](../scenarios/binary_vector_search.md)） |
 | `sparse` | CSR 数组：`index_pointers`（`uint32`）、`indices`（`uint32`）、`values`（`float32`） |
 
 输入校验规则：

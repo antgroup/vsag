@@ -132,7 +132,7 @@ A `vsag_dataset_t` wraps caller-owned buffers for both base vectors and queries.
 | `vsag_dataset_set_float32_vectors` | `(vsag_dataset_t* ds, const float* vectors)` | Row-major buffer of `num_elements * dim` `float` values (`dtype: "float32"`). |
 | `vsag_dataset_set_float16_vectors` | `(vsag_dataset_t* ds, const uint16_t* vectors)` | Raw 16-bit elements for indexes created with `dtype: "float16"` or `"bfloat16"`. |
 | `vsag_dataset_set_int8_vectors` | `(vsag_dataset_t* ds, const int8_t* vectors)` | Row-major buffer of `num_elements * dim` `int8_t` values (`dtype: "int8"`). |
-| `vsag_dataset_set_binary_vectors` | `(vsag_dataset_t* ds, const uint8_t* vectors)` | Bit-packed rows of `ceil(dim / 8)` bytes, where `dim` counts bits (`dtype: "binary"`; see [Binary Vectors](binary_vectors.md)). |
+| `vsag_dataset_set_binary_vectors` | `(vsag_dataset_t* ds, const uint8_t* vectors)` | Bit-packed rows of `ceil(dim / 8)` bytes, where `dim` counts bits (`dtype: "binary"`; see [Binary Vectors](../scenarios/binary_vector_search.md)). |
 | `vsag_dataset_set_sparse_vectors` | `(vsag_dataset_t* ds, const uint32_t* ptrs, const uint32_t* idx, const float* vals)` | CSR sparse vectors: `ptrs` holds `num_elements + 1` offsets starting at `0`. |
 
 ## Index lifecycle and mutation

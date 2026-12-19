@@ -6,7 +6,7 @@ status: specialized
 
 # Hamming kernel 基准测试工具（`hamming_benchmark`）
 
-`tools/hamming_benchmark` 包含两个面向[二进制向量](../guide/binary_vectors.md)的基准测试：
+`tools/hamming_benchmark` 包含两个面向[二进制向量](../scenarios/binary_vector_search.md)的基准测试：
 
 - `hamming_benchmark`（C++）：校验并测量当前 CPU 能运行的每一个 Hamming 距离 kernel。
 - `bench_index.py`（Python）：在 ann-benchmarks 的 Hamming 数据集上测量二进制 `hgraph` 与 `brute_force` 索引的召回率和单线程吞吐量；安装了 `faiss` 包时，同时测量 FAISS 的二进制索引。

@@ -57,7 +57,7 @@ Pass the Build JSON string to `vsag::Factory::CreateIndex(name, json)`, `vsag::E
 
 | Root field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `dtype` | string | required | Input buffer scalar type: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, or `"binary"` (bit-packed; `dim` counts bits, see [Binary Vectors](../guide/binary_vectors.md)). |
+| `dtype` | string | required | Input buffer scalar type: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, or `"binary"` (bit-packed; `dim` counts bits, see [Binary Vectors](../scenarios/binary_vector_search.md)). |
 | `metric_type` | string | required | Distance metric: `"l2"` (squared Euclidean), `"ip"` (`1 - dot`), `"cosine"` (`1 - cos_sim`), or `"hamming"` (differing bits; requires `dtype: "binary"` and vice versa). |
 | `dim` | int | required (`4096` for `"sparse"`) | Positive vector or token dimension; required whenever `dtype` is not `"sparse"`. |
 | `repr` | string | inferred | Optional layout hint: `"dense"`, `"sparse"`, or `"multi_vector"` (`"sparse"` required if explicit with `dtype: "sparse"`). |

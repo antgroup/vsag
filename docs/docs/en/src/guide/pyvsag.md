@@ -162,7 +162,7 @@ Operation notes:
 | `float32` | `numpy.float32` 1D array or row-major 2D `(num_elements, dim)` matrix |
 | `float16` | `numpy.float16` 1D array or row-major 2D `(num_elements, dim)` matrix |
 | `bfloat16` | `numpy.uint16` array holding raw 16-bit `bfloat16` bit patterns |
-| `binary` | `numpy.uint8` array of bit-packed vectors, packed MSB-first like `numpy.packbits`: 1D, or a row-major 2D `(num_elements, ceil(dim / 8))` matrix, where `dim` counts bits (see [Binary Vectors](binary_vectors.md)) |
+| `binary` | `numpy.uint8` array of bit-packed vectors, packed MSB-first like `numpy.packbits`: 1D, or a row-major 2D `(num_elements, ceil(dim / 8))` matrix, where `dim` counts bits (see [Binary Vectors](../scenarios/binary_vector_search.md)) |
 | `sparse` | CSR arrays: `index_pointers` (`uint32`), `indices` (`uint32`), `values` (`float32`) |
 
 Validation rules:

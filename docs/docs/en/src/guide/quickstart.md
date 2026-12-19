@@ -186,7 +186,7 @@ Compile client programs with C++17 or newer (`-std=c++17`) and link against `lib
 | Field | Accepted values | Purpose |
 | --- | --- | --- |
 | `dim` | Positive integer | Vector dimension; fixed at creation (optional only for `sparse` indexes). |
-| `dtype` | `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, `"binary"` | Input vector representation passed to build and search calls. `"binary"` takes bit-packed rows and counts `dim` in bits; see [Binary Vectors](binary_vectors.md). |
+| `dtype` | `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, `"binary"` | Input vector representation passed to build and search calls. `"binary"` takes bit-packed rows and counts `dim` in bits; see [Binary Vectors](../scenarios/binary_vector_search.md). |
 | `metric_type` | `"l2"`, `"ip"`, `"cosine"`, `"hamming"` | Distance metric; fixed for the lifetime of the index. `"hamming"` and `dtype: "binary"` require each other. |
 | `index_param` | JSON object | Index-specific build settings such as `base_quantization_type` and `max_degree`. |
 
@@ -207,7 +207,7 @@ At query time, nest index-specific search settings under the index name, such as
 - `l2` returns squared Euclidean distance (`L2Sqr`, in `[0, +inf)`).
 - `ip` returns `1 - dot(q, x)` (values can be negative when `dot(q, x) > 1`).
 - `cosine` returns `1 - cosine_similarity(q, x)`.
-- `hamming` returns the number of differing bits between two [binary vectors](binary_vectors.md).
+- `hamming` returns the number of differing bits between two [binary vectors](../scenarios/binary_vector_search.md).
 
 See [Metric Semantics](core_concepts.md#metric-semantics) for metric details. For a single query (`NumElements(1)`), `result->GetNumElements()` is `1` and `result->GetDim()` reports the actual neighbor count (`<= k` when the index, filter, or `threshold` matches fewer items). Indexes that report `SUPPORT_BATCH_SEARCH` via `Index::CheckFeature` (`hgraph` and `ivf`) also accept batched queries (`NumElements(num_queries)`), returning a row-major `GetNumElements() x GetDim()` matrix where `hgraph` pads unfilled slots with `id = -1` and `+infinity`.
 

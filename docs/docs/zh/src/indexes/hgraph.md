@@ -273,7 +273,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 - **只读服务建议调用 `SetImmutable()`**：调用后永久关闭写入与 `Tune` 接口，同时移除逐节点检索互斥锁开销；`external_supplement` 布局启用 `search_no_lock: true` 前必须先调用 `SetImmutable()`。
 - **标记删除不会跨快照保留**：普通（非 MCI）HGraph 的 `Remove(..., RemoveMode::MARK_REMOVE)` 仅在内存中记录删除标记（即使开启了 `support_remove: true`），保存并重新加载后已标记删除的 ID 可能再次被检索命中（晋升后的通用 `lazy` HGraph 若仍存在标记删除，调用 `Serialize` 或 `Clone` 会返回 `UNSUPPORTED_INDEX_OPERATION`）。请在保存前用存活数据重建索引、加载后重新执行删除，或改用 `RemoveMode::FORCE_REMOVE`（需开启 `support_force_remove: true`）。
 - **`SerializeStreaming` / `Index::Load` 限制**：开启 `use_mci: true` 或 `pipnn_incremental_add: true` 的索引不支持流式序列化，请改用 `Serialize` / `Deserialize`（`pyvsag` 中为 `save` / `load`）。
-- **二进制向量按原样存储**：`dtype: "binary"` 必须搭配 `metric_type: "hamming"`，各类编码一律使用 `binary` 量化器；依赖数值元素的选项（例如其他量化器）会被拒绝，详见[二进制向量与 Hamming 距离](../guide/binary_vectors.md)。
+- **二进制向量按原样存储**：`dtype: "binary"` 必须搭配 `metric_type: "hamming"`，各类编码一律使用 `binary` 量化器；依赖数值元素的选项（例如其他量化器）会被拒绝，详见[二进制向量检索](../scenarios/binary_vector_search.md)。
 - **磁盘后端路径隔离**：磁盘 IO 后端默认共用 `"./default_file_path"`；多组件或多索引落盘时务必显式配置互不冲突的 `*_file_path`。
 
 ## 实验性与高阶参数（Tier 3）

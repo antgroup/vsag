@@ -108,7 +108,7 @@ print(hit_ids, hit_dists)
 
 ## Build parameters
 
-`index_param` is optional; omit it for default `fp32` in-memory storage. Common fields (`dtype`, `metric_type`, `dim`, and optional `extra_info_size`) sit at the top level (`dtype: "int8"` is not supported). For `dtype: "float16"` or `"bfloat16"`, pass packed 16-bit buffers via `Dataset::Float16Vectors` in C++ (`numpy.float16` or raw `numpy.uint16` bits in `pyvsag`). For `dtype: "binary"` with `metric_type: "hamming"`, pass bit-packed rows via `Dataset::BinaryVectors` (`numpy.uint8` in `pyvsag`); see [Binary Vectors](../guide/binary_vectors.md).
+`index_param` is optional; omit it for default `fp32` in-memory storage. Common fields (`dtype`, `metric_type`, `dim`, and optional `extra_info_size`) sit at the top level (`dtype: "int8"` is not supported). For `dtype: "float16"` or `"bfloat16"`, pass packed 16-bit buffers via `Dataset::Float16Vectors` in C++ (`numpy.float16` or raw `numpy.uint16` bits in `pyvsag`). For `dtype: "binary"` with `metric_type: "hamming"`, pass bit-packed rows via `Dataset::BinaryVectors` (`numpy.uint8` in `pyvsag`); see [Binary Vectors](../scenarios/binary_vector_search.md).
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |

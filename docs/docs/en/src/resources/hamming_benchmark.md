@@ -6,7 +6,7 @@ status: specialized
 
 # Hamming Kernel Benchmark (`hamming_benchmark`)
 
-`tools/hamming_benchmark` holds two benchmarks for [binary vectors](../guide/binary_vectors.md):
+`tools/hamming_benchmark` holds two benchmarks for [binary vectors](../scenarios/binary_vector_search.md):
 
 - `hamming_benchmark` (C++) verifies and times every Hamming distance kernel the CPU can run.
 - `bench_index.py` (Python) measures recall and single-thread throughput of binary `hgraph` and `brute_force` indexes on the ann-benchmarks Hamming datasets. With the `faiss` package installed, it also measures the FAISS binary indexes.

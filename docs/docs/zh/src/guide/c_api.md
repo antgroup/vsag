@@ -132,7 +132,7 @@ run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const f
 | `vsag_dataset_set_float32_vectors` | `(vsag_dataset_t* ds, const float* vectors)` | 行优先连续 `num_elements * dim` 个 `float`（对应 `dtype: "float32"`）。 |
 | `vsag_dataset_set_float16_vectors` | `(vsag_dataset_t* ds, const uint16_t* vectors)` | 原始 16 位元素缓冲区，用于 `dtype: "float16"` 或 `"bfloat16"` 索引。 |
 | `vsag_dataset_set_int8_vectors` | `(vsag_dataset_t* ds, const int8_t* vectors)` | 行优先连续 `num_elements * dim` 个 `int8_t`（对应 `dtype: "int8"`）。 |
-| `vsag_dataset_set_binary_vectors` | `(vsag_dataset_t* ds, const uint8_t* vectors)` | 按位打包的向量，每行 `ceil(dim / 8)` 字节，`dim` 按 bit 计（对应 `dtype: "binary"`，见[二进制向量](binary_vectors.md)）。 |
+| `vsag_dataset_set_binary_vectors` | `(vsag_dataset_t* ds, const uint8_t* vectors)` | 按位打包的向量，每行 `ceil(dim / 8)` 字节，`dim` 按 bit 计（对应 `dtype: "binary"`，见[二进制向量](../scenarios/binary_vector_search.md)）。 |
 | `vsag_dataset_set_sparse_vectors` | `(vsag_dataset_t* ds, const uint32_t* ptrs, const uint32_t* idx, const float* vals)` | CSR 稀疏向量：`ptrs` 含 `num_elements + 1` 个偏移量且首元素为 `0`。 |
 
 ## 索引生命周期与变更操作

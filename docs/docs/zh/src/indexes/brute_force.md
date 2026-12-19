@@ -108,7 +108,7 @@ print(hit_ids, hit_dists)
 
 ## 构建参数
 
-`index_param` 为可选项；省略时默认采用内存 `fp32` 扁平存储。公共字段（`dtype`、`metric_type`、`dim` 及可选的 `extra_info_size`）位于顶层（不支持 `dtype: "int8"`）。使用 `dtype: "float16"` 或 `"bfloat16"` 时，C++ 通过 `Dataset::Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区（`pyvsag` 传入 `numpy.float16` 或保存原始位模式的 `numpy.uint16` 数组）。使用 `dtype: "binary"` 搭配 `metric_type: "hamming"` 时，通过 `Dataset::BinaryVectors` 传入按位打包的向量（`pyvsag` 传入 `numpy.uint8`），见[二进制向量](../guide/binary_vectors.md)。
+`index_param` 为可选项；省略时默认采用内存 `fp32` 扁平存储。公共字段（`dtype`、`metric_type`、`dim` 及可选的 `extra_info_size`）位于顶层（不支持 `dtype: "int8"`）。使用 `dtype: "float16"` 或 `"bfloat16"` 时，C++ 通过 `Dataset::Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区（`pyvsag` 传入 `numpy.float16` 或保存原始位模式的 `numpy.uint16` 数组）。使用 `dtype: "binary"` 搭配 `metric_type: "hamming"` 时，通过 `Dataset::BinaryVectors` 传入按位打包的向量（`pyvsag` 传入 `numpy.uint8`），见[二进制向量](../scenarios/binary_vector_search.md)。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |

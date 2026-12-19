@@ -12,7 +12,7 @@
 - [稠密向量检索](scenarios/dense_search.md)
 - [稀疏向量检索](scenarios/sparse_search.md)
 - [多向量检索（ColBERT / MaxSim）](scenarios/multi_vector_search.md)
-- [二进制向量与 Hamming 距离](guide/binary_vectors.md)
+- [二进制向量检索](scenarios/binary_vector_search.md)
 - [过滤与混合搜索](advanced/filtered_search.md)
 - [Extra Info（附加信息）](advanced/extra_info.md)
 - [查询模式：范围、迭代与按 ID 算距离](scenarios/query_modes.md)

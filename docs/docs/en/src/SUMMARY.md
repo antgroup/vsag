@@ -12,7 +12,7 @@
 - [Dense Vector Search](scenarios/dense_search.md)
 - [Sparse Vector Search](scenarios/sparse_search.md)
 - [Multi-Vector Search](scenarios/multi_vector_search.md)
-- [Binary Vectors and Hamming Distance](guide/binary_vectors.md)
+- [Binary Vector Search](scenarios/binary_vector_search.md)
 - [Filtering and Hybrid Search](advanced/filtered_search.md)
 - [Extra Info](advanced/extra_info.md)
 - [Query Modes: Range, Iterator, and ID Distance](scenarios/query_modes.md)

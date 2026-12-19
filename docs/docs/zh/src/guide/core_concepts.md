@@ -40,7 +40,7 @@ C++ 接入只需引入 `include/vsag/vsag.h`，并在进程启动时调用一次
 | 稠密 `"float32"` | `Float32Vectors(const float*)` | 长度为 `NumElements() * Dim()` 的行优先 32 位浮点数组。 |
 | 稠密 `"float16"` 或 `"bfloat16"` | `Float16Vectors(const uint16_t*)` | 长度为 `NumElements() * Dim()` 的 16 位原始位模式数组（`"float16"` 与 `"bfloat16"` 共用 `Float16Vectors`）。 |
 | 稠密 `"int8"` | `Int8Vectors(const int8_t*)` | 长度为 `NumElements() * Dim()` 的行优先有符号 8 位整数数组。 |
-| 按位打包 `"binary"` | `BinaryVectors(const uint8_t*)` | 共 `NumElements()` 行，每行 `ceil(Dim() / 8)` 字节；`Dim()` 为 bit 数，高位在前打包，见[二进制向量](binary_vectors.md)。 |
+| 按位打包 `"binary"` | `BinaryVectors(const uint8_t*)` | 共 `NumElements()` 行，每行 `ceil(Dim() / 8)` 字节；`Dim()` 为 bit 数，高位在前打包，见[二进制向量](../scenarios/binary_vector_search.md)。 |
 | 稀疏 `"sparse"` | `SparseVectors(const SparseVector*)` | 长度为 `NumElements()` 的 `SparseVector` 结构体数组（含 `len_`、`ids_`、`vals_`）。 |
 | 多向量（MaxSim） | `MultiVectors(const MultiVector*)` 或 `Float16MultiVectors(const MultiVector16*)` + `MultiVectorDim(dim)` | 长度为 `NumElements()` 的文档 token 向量组，每项含 `len_ * MultiVectorDim()` 个元素。 |
 | 过滤属性与附加负载 | `AttributeSets(const AttributeSet*)`、`ExtraInfos(const char*)` + `ExtraInfoSize(bytes)`、`Paths(...)` | 按元素对齐的结构化属性、定长字节附加信息或 `/` 层级路径。 |
@@ -98,7 +98,7 @@ VSAG 在 `KnnSearch`、[范围搜索](../scenarios/query_modes.md#范围搜索)�
 | `"l2"` | `L2Sqr(q, x) = sum((q_i - x_i)^2)` | `[0, +inf)` | 直接计算欧氏距离的平方（`L2Sqr`），不做开方。返回距离、`RangeSearch` 的 `radius` 以及 `"threshold"` 均为**平方值**。 |
 | `"ip"` | `1 - dot(q, x)` | `(-inf, +inf)` | 内积越大则距离越小；当 `dot(q, x) > 1` 时返回距离为**负数**。多向量 MaxSim（`simq`）对每个查询 token 的最小 `1 - dot` 求和。 |
 | `"cosine"` | `1 - cosine_similarity(q, x)` | 理论值 `[0, 2]` | 内部会对向量做归一化（或缓存模长）以复用内积算子；浮点舍入误差可能使结果略微超出 `[0, 2]`。 |
-| `"hamming"` | 取值不同的 bit 数 | `[0, dim]` 内的整数 | 与 `dtype: "binary"` 必须同时使用。距离是精确值，例如 `radius` 取 `3` 会保留最多相差 3 个 bit 的向量。见[二进制向量](binary_vectors.md)。 |
+| `"hamming"` | 取值不同的 bit 数 | `[0, dim]` 内的整数 | 与 `dtype: "binary"` 必须同时使用。距离是精确值，例如 `radius` 取 `3` 会保留最多相差 3 个 bit 的向量。见[二进制向量](../scenarios/binary_vector_search.md)。 |
 
 选型与评测时需注意以下三条规则：
 

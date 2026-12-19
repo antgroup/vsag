@@ -5,16 +5,18 @@ status: specialized
 languages: cpp, python, c
 -->
 
-# Binary Vectors and Hamming Distance
+# Binary Vector Search
 
 VSAG indexes bit-packed binary vectors, such as binary descriptors, binary embeddings, or the sign bits of float embeddings, and ranks them by Hamming distance, the number of bits that differ. Use `brute_force` for exact results and `hgraph` for approximate search over large collections.
 
-| Item | Details |
+| At a glance | Details |
 | --- | --- |
-| Index parameters | `"dtype": "binary"` with `"metric_type": "hamming"`; `dim` counts bits |
-| Indexes | [`brute_force`](../indexes/brute_force.md), [`hgraph`](../indexes/hgraph.md) |
-| Languages | C++ (`Dataset::BinaryVectors`), Python (`numpy.uint8` arrays), C (`vsag_dataset_set_binary_vectors`) |
-| Related | [Metric Semantics](core_concepts.md#metric-semantics), [pyvsag](pyvsag.md), [C API](c_api.md) |
+| Approximate search | [HGraph](../indexes/hgraph.md) (`"hgraph"`) |
+| Exact search | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) |
+| Required `dtype` / `metric_type` | `"binary"` / `"hamming"`; `dim` counts bits, and each row takes `ceil(dim / 8)` bytes |
+| Distance | The number of bits that differ, an integer in `[0, dim]` |
+| Languages | C++17+ (`Dataset::BinaryVectors`), Python 3.10+ (`pyvsag`, `numpy.uint8` arrays), and [C API](../guide/c_api.md) (`vsag_dataset_set_binary_vectors`) |
+| Related | [Core Concepts](../guide/core_concepts.md#metric-semantics), [Query Modes](query_modes.md), [pyvsag](../guide/pyvsag.md), [Hamming Kernel Benchmark](../resources/hamming_benchmark.md) |
 
 ## When to use which index
 
@@ -203,5 +205,5 @@ VSAG selects the fastest Hamming kernel the CPU supports at run time: AVX-512 VP
 
 - [HGraph](../indexes/hgraph.md) — tune graph degree, build beam, and search beam.
 - [BruteForce](../indexes/brute_force.md) — exact scans and ground truth.
-- [pyvsag](pyvsag.md) — diagnose a binary HGraph index and reopen its file.
+- [pyvsag](../guide/pyvsag.md) — diagnose a binary HGraph index and reopen its file.
 - [Hamming Kernel Benchmark](../resources/hamming_benchmark.md) — measure kernels and indexes on your own hardware.

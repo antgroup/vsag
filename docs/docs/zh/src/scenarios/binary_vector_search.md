@@ -5,16 +5,18 @@ status: specialized
 languages: cpp, python, c
 -->
 
-# 二进制向量与 Hamming 距离
+# 二进制向量检索
 
 VSAG 可以对按位打包的二进制向量建立索引，例如二进制描述子、二进制 embedding 或浮点 embedding 的符号位，并按 Hamming 距离（取值不同的 bit 数）排序。需要精确结果时使用 `brute_force`，在大规模数据上做近似搜索时使用 `hgraph`。
 
-| 项目 | 说明 |
+| 速览项 | 说明 |
 | --- | --- |
-| 索引参数 | `"dtype": "binary"` 搭配 `"metric_type": "hamming"`；`dim` 按 bit 计 |
-| 适用索引 | [`brute_force`](../indexes/brute_force.md)、[`hgraph`](../indexes/hgraph.md) |
-| 支持语言 | C++（`Dataset::BinaryVectors`）、Python（`numpy.uint8` 数组）、C（`vsag_dataset_set_binary_vectors`） |
-| 相关文档 | [度量语义](core_concepts.md#度量语义)、[pyvsag](pyvsag.md)、[C API](c_api.md) |
+| 近似检索 | [HGraph](../indexes/hgraph.md)（`"hgraph"`） |
+| 精确检索 | [BruteForce](../indexes/brute_force.md)（`"brute_force"`） |
+| 必填 `dtype` / `metric_type` | `"binary"` / `"hamming"`；`dim` 按 bit 计，每行占 `ceil(dim / 8)` 字节 |
+| 距离 | 取值不同的 bit 数，为 `[0, dim]` 内的整数 |
+| 语言支持 | C++17+（`Dataset::BinaryVectors`）、Python 3.10+（`pyvsag`，`numpy.uint8` 数组）与 [C API](../guide/c_api.md)（`vsag_dataset_set_binary_vectors`） |
+| 相关文档 | [核心概念](../guide/core_concepts.md#度量语义)、[查询模式](query_modes.md)、[pyvsag](../guide/pyvsag.md)、[Hamming kernel 基准测试工具](../resources/hamming_benchmark.md) |
 
 ## 如何选择索引
 
@@ -203,5 +205,5 @@ VSAG 在运行时选择当前 CPU 支持的最快 Hamming 计算实现：AVX-512
 
 - [HGraph](../indexes/hgraph.md) — 调整图度数、构建队列与搜索队列宽度。
 - [BruteForce](../indexes/brute_force.md) — 精确扫描与生成真值。
-- [pyvsag](pyvsag.md) — 诊断二进制 HGraph 索引，或重新打开索引文件。
+- [pyvsag](../guide/pyvsag.md) — 诊断二进制 HGraph 索引，或重新打开索引文件。
 - [Hamming kernel 基准测试](../resources/hamming_benchmark.md) — 在自己的硬件上测量计算实现与索引。

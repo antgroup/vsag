@@ -40,7 +40,7 @@ In [Python (`pyvsag`)](pyvsag.md), `pyvsag.Index(name, build_params)` wraps the 
 | Dense `"float32"` | `Float32Vectors(const float*)` | Row-major array of `NumElements() * Dim()` 32-bit floats. |
 | Dense `"float16"` or `"bfloat16"` | `Float16Vectors(const uint16_t*)` | Row-major `NumElements() * Dim()` 16-bit bit patterns (`Float16Vectors` serves both `"float16"` and `"bfloat16"`). |
 | Dense `"int8"` | `Int8Vectors(const int8_t*)` | Row-major array of `NumElements() * Dim()` signed 8-bit integers. |
-| Bit-packed `"binary"` | `BinaryVectors(const uint8_t*)` | `NumElements()` rows of `ceil(Dim() / 8)` bytes. `Dim()` counts bits, packed MSB-first; see [Binary Vectors](binary_vectors.md). |
+| Bit-packed `"binary"` | `BinaryVectors(const uint8_t*)` | `NumElements()` rows of `ceil(Dim() / 8)` bytes. `Dim()` counts bits, packed MSB-first; see [Binary Vectors](../scenarios/binary_vector_search.md). |
 | Sparse `"sparse"` | `SparseVectors(const SparseVector*)` | Array of `NumElements()` `SparseVector` structs (`len_`, `ids_`, `vals_`). |
 | Multi-vector (MaxSim) | `MultiVectors(const MultiVector*)` or `Float16MultiVectors(const MultiVector16*)` + `MultiVectorDim(dim)` | Array of `NumElements()` per-document token sets, each holding `len_ * MultiVectorDim()` values. |
 | Filtering & metadata | `AttributeSets(const AttributeSet*)`, `ExtraInfos(const char*)` + `ExtraInfoSize(bytes)`, `Paths(...)` | Per-element structured attributes, fixed-width byte payloads, or `/` hierarchy paths. |
@@ -98,7 +98,7 @@ VSAG enforces a universal **"smaller distance = closer match"** convention acros
 | `"l2"` | `L2Sqr(q, x) = sum((q_i - x_i)^2)` | `[0, +inf)` | Uses squared Euclidean distance (`L2Sqr`) without `sqrt`. Returned distances, `RangeSearch` `radius`, and `"threshold"` are all **squared**. |
 | `"ip"` | `1 - dot(q, x)` | `(-inf, +inf)` | Larger dot products produce smaller distances; values are **negative** whenever `dot(q, x) > 1`. Multi-vector MaxSim (`simq`) sums per-query-token minimum `1 - dot` distances. |
 | `"cosine"` | `1 - cosine_similarity(q, x)` | Ideal `[0, 2]` | Normalizes vectors (or caches norms) internally to reuse inner-product kernels; floating-point rounding can push scores slightly outside `[0, 2]`. |
-| `"hamming"` | Number of bits that differ | Integers in `[0, dim]` | Requires `dtype: "binary"`, and `"binary"` requires it. Distances are exact, so a `radius` of `3` keeps vectors that differ in at most 3 bits. See [Binary Vectors](binary_vectors.md). |
+| `"hamming"` | Number of bits that differ | Integers in `[0, dim]` | Requires `dtype: "binary"`, and `"binary"` requires it. Distances are exact, so a `radius` of `3` keeps vectors that differ in at most 3 bits. See [Binary Vectors](../scenarios/binary_vector_search.md). |
 
 Keep three rules in mind when choosing and evaluating metrics:
 
