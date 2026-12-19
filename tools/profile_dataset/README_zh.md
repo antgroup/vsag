@@ -8,10 +8,10 @@ VSAG_ENABLE_TOOLS=ON make release
 ./build-release/tools/profile_dataset/profile_dataset --datapath /tmp/data/sift-128-euclidean.hdf5
 ```
 
-- 本地英文文档：[docs/docs/en/src/resources/profile_dataset.md](../../docs/docs/en/src/resources/profile_dataset.md)
-- 本地中文文档：[docs/docs/zh/src/resources/profile_dataset.md](../../docs/docs/zh/src/resources/profile_dataset.md)
-- 技术报告：[docs/docs/zh/src/resources/profile_dataset_design.md](../../docs/docs/zh/src/resources/profile_dataset_design.md)
-- 网站：<https://vsag.io/docs/resources/profile_dataset.html>
-- 中文网站：<https://vsag.io/docs/zh/resources/profile_dataset.html>
+- 本地英文文档：[docs/docs/en/src/tuning/profile_dataset.md](../../docs/docs/en/src/tuning/profile_dataset.md)
+- 本地中文文档：[docs/docs/zh/src/tuning/profile_dataset.md](../../docs/docs/zh/src/tuning/profile_dataset.md)
+- 技术报告：[docs/docs/zh/src/development/profile_dataset_design.md](../../docs/docs/zh/src/development/profile_dataset_design.md)
+- 网站：<https://vsag.io/docs/tuning/profile_dataset.html>
+- 中文网站：<https://vsag.io/docs/zh/tuning/profile_dataset.html>
 
 测试：使用 `ENABLE_TESTS=ON` 构建后运行 `./build/tools/profile_dataset/profile_dataset_test`。

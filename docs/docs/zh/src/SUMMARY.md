@@ -25,8 +25,7 @@
 - [索引与量化选型指南](tuning/selection_guide.md)
 - [自动调优与性能评估](tuning/autotune_and_eval.md)
   - [AutoTune V1 CLI JSON 契约](resources/autotune_api_v1.md)
-- [数据集特征分析工具](resources/profile_dataset.md)
-  - [技术报告](resources/profile_dataset_design.md)
+- [数据集特征分析](tuning/profile_dataset.md)
 - [在线调优与索引诊断](tuning/diagnostics.md)
 - [生产运行时与内核集成](tuning/runtime_integration.md)
 
@@ -79,6 +78,7 @@
 - [C++ 编码指南](development/coding_style.md)
 - [新索引接入检查清单](development/new_index_checklist.md)
 - [运行测试](development/testing.md)
+- [数据集特征分析：技术报告](development/profile_dataset_design.md)
 - [贡献到 VSAG](development/contributing.md)
 - [使用 AI Agent 创建 Issue](resources/filing_issues_with_agent.md)
 - [FAQ 常见问题](resources/faq.md)

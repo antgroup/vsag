@@ -24,6 +24,7 @@ Use the local links when working in the repository, and use the website links wh
 | Index Lifecycle and Updates | [docs/docs/en/src/scenarios/index_lifecycle.md](docs/en/src/scenarios/index_lifecycle.md) | <https://vsag.io/docs/en/scenarios/index_lifecycle.html> |
 | Index and Quantizer Selection Guide | [docs/docs/en/src/tuning/selection_guide.md](docs/en/src/tuning/selection_guide.md) | <https://vsag.io/docs/en/tuning/selection_guide.html> |
 | Automated Tuning and Evaluation (`AutoTune`, `eval_performance`) | [docs/docs/en/src/tuning/autotune_and_eval.md](docs/en/src/tuning/autotune_and_eval.md) | <https://vsag.io/docs/en/tuning/autotune_and_eval.html> |
+| Dataset Profiling (`profile_dataset`) | [docs/docs/en/src/tuning/profile_dataset.md](docs/en/src/tuning/profile_dataset.md) | <https://vsag.io/docs/en/tuning/profile_dataset.html> |
 | Online Optimization and Diagnostics (`Index::Tune`, `pyvsag-analyze-index`) | [docs/docs/en/src/tuning/diagnostics.md](docs/en/src/tuning/diagnostics.md) | <https://vsag.io/docs/en/tuning/diagnostics.html> |
 | Production Runtime Integration | [docs/docs/en/src/tuning/runtime_integration.md](docs/en/src/tuning/runtime_integration.md) | <https://vsag.io/docs/en/tuning/runtime_integration.html> |
 | Index Overview | [docs/docs/en/src/indexes/README.md](docs/en/src/indexes/README.md) | <https://vsag.io/docs/en/indexes/> |
@@ -63,6 +64,7 @@ Use the local links when working in the repository, and use the website links wh
 | 索引生命周期与增量更新 | [docs/docs/zh/src/scenarios/index_lifecycle.md](docs/zh/src/scenarios/index_lifecycle.md) | <https://vsag.io/docs/zh/scenarios/index_lifecycle.html> |
 | 索引与量化选型指南 | [docs/docs/zh/src/tuning/selection_guide.md](docs/zh/src/tuning/selection_guide.md) | <https://vsag.io/docs/zh/tuning/selection_guide.html> |
 | 自动调优与性能评估（`AutoTune`、`eval_performance`） | [docs/docs/zh/src/tuning/autotune_and_eval.md](docs/zh/src/tuning/autotune_and_eval.md) | <https://vsag.io/docs/zh/tuning/autotune_and_eval.html> |
+| 数据集特征分析（`profile_dataset`） | [docs/docs/zh/src/tuning/profile_dataset.md](docs/zh/src/tuning/profile_dataset.md) | <https://vsag.io/docs/zh/tuning/profile_dataset.html> |
 | 在线调优与索引诊断（`Index::Tune`、`pyvsag-analyze-index`） | [docs/docs/zh/src/tuning/diagnostics.md](docs/zh/src/tuning/diagnostics.md) | <https://vsag.io/docs/zh/tuning/diagnostics.html> |
 | 生产运行时与内核集成 | [docs/docs/zh/src/tuning/runtime_integration.md](docs/zh/src/tuning/runtime_integration.md) | <https://vsag.io/docs/zh/tuning/runtime_integration.html> |
 | 索引总览 | [docs/docs/zh/src/indexes/README.md](docs/zh/src/indexes/README.md) | <https://vsag.io/docs/zh/indexes/> |

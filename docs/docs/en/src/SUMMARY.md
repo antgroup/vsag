@@ -25,8 +25,7 @@
 - [Index and Quantizer Selection Guide](tuning/selection_guide.md)
 - [Automated Tuning and Evaluation](tuning/autotune_and_eval.md)
   - [AutoTune V1 CLI JSON Contract](resources/autotune_api_v1.md)
-- [Dataset Profiling Tool](resources/profile_dataset.md)
-  - [Technical Report](resources/profile_dataset_design.md)
+- [Dataset Profiling](tuning/profile_dataset.md)
 - [Online Optimization and Diagnostics](tuning/diagnostics.md)
 - [Production Runtime Integration](tuning/runtime_integration.md)
 
@@ -79,6 +78,7 @@
 - [C++ Coding Guide](development/coding_style.md)
 - [New Index Integration Checklist](development/new_index_checklist.md)
 - [Running Tests](development/testing.md)
+- [Dataset Profiling: Technical Report](development/profile_dataset_design.md)
 - [Contributing](development/contributing.md)
 - [Filing Issues with an AI Agent](resources/filing_issues_with_agent.md)
 - [FAQ](resources/faq.md)
