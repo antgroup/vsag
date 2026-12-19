@@ -39,9 +39,9 @@ Beyond standard top-`k` `KnnSearch`, VSAG provides radius-bounded `RangeSearch`,
 | [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Yes | Yes | No | Yes (3) |
 | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Yes | Yes (1) | No | Yes (3) |
 
-1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH)` (Python `index.supports("range_search")`) is advertised for untrained base quantizers: `fp32`, `fp16`, `bf16`, `sq8_local`, or `sq4_local` on HGraph; `fp32`, `fp16`, or `bf16` on IVF and BruteForce; `fp32` or `bf16` on WARP; and always on LazyHGraph, Pyramid, SINDI_V2, SINDI, and SIMQ. Generic lazy mode (`"lazy": {"enabled": true}`) wrapping HGraph or IVF with a trained quantizer (such as `sq8`) rejects `RangeSearch` with `UNSUPPORTED_INDEX_OPERATION`.
+1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH)` (Python `index.supports("range_search")`) is advertised for untrained base quantizers: `fp32`, `fp16`, `bf16`, `sq8_local`, `sq4_local`, or `binary` on HGraph; `fp32`, `fp16`, or `bf16` on IVF; `fp32`, `fp16`, `bf16`, or `binary` on BruteForce; `fp32` or `bf16` on WARP; and always on LazyHGraph, Pyramid, SINDI_V2, SINDI, and SIMQ. Generic lazy mode (`"lazy": {"enabled": true}`) wrapping HGraph or IVF with a trained quantizer (such as `sq8`) rejects `RangeSearch` with `UNSUPPORTED_INDEX_OPERATION`.
 2. Only HGraph advertises `SUPPORT_KNN_ITERATOR_FILTER_SEARCH` (`IteratorContext`) and `SUPPORT_CONTINUE_SEARCH_SESSION` (`SearchSession`). Always check `index->CheckFeature(...)` at runtime.
-3. All nine indexes advertise `SUPPORT_CAL_DISTANCE_BY_ID` and `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`. Raw `const float*` overloads require a `"float32"` dense single-vector index; non-FP32 dense (`float16`, `bfloat16`, `int8`), sparse, and multi-vector indexes require `DatasetPtr`.
+3. All nine indexes advertise `SUPPORT_CAL_DISTANCE_BY_ID` and `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`. Raw `const float*` overloads require a `"float32"` dense single-vector index; non-FP32 dense (`float16`, `bfloat16`, `int8`), binary, sparse, and multi-vector indexes require `DatasetPtr`.
 
 ## Range search
 
@@ -108,7 +108,7 @@ int main() {
 }
 ```
 
-In Python (`pyvsag`), `index.range_search(point, threshold, parameters)` accepts a 1D dense query vector (`float32`, `float16`, or `bfloat16`) and returns `(ids, distances)` as 1D `np.int64` and `np.float32` arrays (`range_search_with_statistics` appends the statistics JSON string). `pyvsag` fixes `limited_size` to `-1`; use `knn_search` with root `"threshold"` when you also need a result-count cap in Python:
+In Python (`pyvsag`), `index.range_search(point, threshold, parameters)` accepts a 1D dense query vector (`float32`, `float16`, or `bfloat16`; packed `uint8` for a `"binary"` index) and returns `(ids, distances)` as 1D `np.int64` and `np.float32` arrays (`range_search_with_statistics` appends the statistics JSON string). `pyvsag` fixes `limited_size` to `-1`; use `knn_search` with root `"threshold"` when you also need a result-count cap in Python:
 
 ```python
 import json
@@ -273,6 +273,7 @@ CalcDistancesById(const DatasetPtr& query, const int64_t* ids, int64_t count,
 | --- | --- | --- |
 | Dense `"float32"` (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) | `const float*` or 1-row `DatasetPtr` (`Float32Vectors`) | `DatasetPtr` with `Float32Vectors` |
 | Dense `"float16"`, `"bfloat16"`, `"int8"` | 1-row `DatasetPtr` (`Float16Vectors` or `Int8Vectors`) | `DatasetPtr` (`Float16Vectors` or `Int8Vectors`) |
+| Binary `"binary"` (`hgraph`, `brute_force`) | 1-row `DatasetPtr` (`BinaryVectors`) | `DatasetPtr` with `BinaryVectors` |
 | Sparse `"sparse"` (`sindi_v2`, `sindi`, sparse `hgraph`) | 1-row `DatasetPtr` (`SparseVectors`) | `DatasetPtr` with `SparseVectors` |
 | Multi-vector (`simq`, `warp`) | 1-row `DatasetPtr` (`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`) | `DatasetPtr` (`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`) |
 
@@ -329,7 +330,7 @@ int main() {
 }
 ```
 
-In `pyvsag`, `index.calc_distances_by_id(query, ids)` (aliased as `cal_distance_by_id`) accepts a 1D `float32` query and 1D `int64` IDs, returning a 1D `np.float32` distance array where missing or removed IDs appear as `NaN`:
+In `pyvsag`, `index.calc_distances_by_id(query, ids)` (aliased as `cal_distance_by_id`) accepts a 1D `float32` query (packed `uint8` for a `"binary"` index) and 1D `int64` IDs, returning a 1D `np.float32` distance array where missing or removed IDs appear as `NaN`:
 
 ```python
 import numpy as np

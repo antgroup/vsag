@@ -25,12 +25,13 @@ languages: cpp, python
 | 稠密单向量，亿级以上高吞吐批查询或内存受限 | [IVF](../indexes/ivf.md)（`"ivf"`） | Tier 1 | `float32`, `float16`, `bfloat16`；`l2`, `ip`, `cosine` | 基于质心分桶顺序扫描，省去图边内存开销，适合批量并发扫描。 |
 | 初始规模较小、后续可能增长的稠密表 | [LazyHGraph](../indexes/lazy_hgraph.md)（`"lazy_hgraph"`） | Tier 2 | `float32`, `float16`, `bfloat16`；`l2`, `ip`, `cosine` | 低于 `transition_threshold` 时走精确平铺扫描，越过阈值后原地转换为 `HGraph`。 |
 | 小规模稠密表或精确召回真值基线 | [BruteForce](../indexes/brute_force.md)（`"brute_force"`） | Tier 2 | `float32`, `float16`, `bfloat16`；`l2`, `ip`, `cosine` | 零索引结构开销的穷举扫描，`fp32` 下提供 100% 召回率（适合数万行以内）。 |
+| 按位打包的二进制向量（二进制描述子或 embedding） | [HGraph](../indexes/hgraph.md)（`"hgraph"`）或 [BruteForce](../indexes/brute_force.md)（`"brute_force"`） | Tier 2 | `binary`；`hamming` | 近似图检索，或面向小规模数据与真值计算的精确扫描；每行占 `ceil(dim / 8)` 字节。 |
 | 稀疏词项权重向量（BM25、SPLADE、BGE-M3） | [SINDI_V2](../indexes/sindi_v2.md)（`"sindi_v2"`） | Tier 1 | `sparse`；`ip`（`1 - inner_product`） | 按词项组织的倒排布局，倒排链与重排存储均支持纯内存或磁盘后端。 |
 | 多向量词元集合（ColBERT / MaxSim），生产规模 | [SIMQ](../indexes/simq.md)（`"simq"`） | Tier 1 | `float32`, `float16`；`ip`（仅 C++） | 代表向量图粗排路由（`coarse_k`）加候选文档 MaxSim 精排（`rerank_k`）。 |
 | 多向量词元集合，小规模语料或精确真值计算 | [WARP](../indexes/warp.md)（`"warp"`） | Tier 2 | `float32`, `float16`；`ip`, `l2`（仅 C++） | 多线程穷举计算全部文档的精确 MaxSim 得分，无图路由召回损失。 |
 | 多租户或 `/` 层级目录隔离检索 | [Pyramid](../indexes/pyramid.md)（`"pyramid"`） | Tier 2 | `float32`, `float16`, `bfloat16`, `int8`；`l2`, `ip`, `cosine`（C++ `Dataset::Paths`） | 共享单份编码向量并按路径前缀构建独立子图，避免低占比租户跨分区空跳。 |
 
-完整可运行示例请参考[稠密向量检索](../scenarios/dense_search.md)、[稀疏向量检索](../scenarios/sparse_search.md)、[多向量检索](../scenarios/multi_vector_search.md)与[多租户与分区检索](../scenarios/multi_tenant_search.md)。
+完整可运行示例请参考[稠密向量检索](../scenarios/dense_search.md)、[稀疏向量检索](../scenarios/sparse_search.md)、[多向量检索](../scenarios/multi_vector_search.md)、[二进制向量检索](../scenarios/binary_vector_search.md)与[多租户与分区检索](../scenarios/multi_tenant_search.md)。
 
 ### 数据规模与写入动态
 
@@ -85,7 +86,7 @@ languages: cpp, python
 
 ### 构建阶段检查项
 
-1. **前置锁定 `metric_type` 与 `dim`**：`"l2"`、`"ip"` 与 `"cosine"` 在索引创建后不可更改，切换距离度量必须重建索引。
+1. **前置锁定 `metric_type` 与 `dim`**：`"l2"`、`"ip"`、`"cosine"` 与 `"hamming"` 在索引创建后不可更改，切换距离度量必须重建索引。
 2. **设定图出度（`max_degree`）与构图队列宽度（`ef_construction`）**：在 `hgraph` 与 `pyramid` 上，`64`–`256` 维或内存紧凑场景取 `max_degree` 为 `16`–`32`；`512+` 维或 `> 0.98` 高召回场景取 `32`–`64`。`ef_construction` 通常设为 `200`–`500`（须满足 `ef_construction >= max_degree`）。
 3. **设定 IVF 分桶数（`buckets_count`）**：一般取 `sqrt(N)` 至 `4 * sqrt(N)`（如百万级向量取 `1024`–`4096`，千万至亿级取 `8192`–`65536`）；超大规模语料可改用二级正交分区 `"partition_strategy_type": "gno_imi"`。
 4. **控制构建并发度（`build_thread_count`）**：在创建索引**之前**调用 `vsag::Options::Instance().set_num_threads_building(n)`（`include/vsag/options.h`）或 `with pyvsag.eval.num_threads_building(n):`，并同步调整 `hgraph` `index_param` 中的 `"build_thread_count"`（默认 `100`），或通过 `vsag::Resource` 注入宿主线程池（见[内存与资源管理](runtime_integration.md#内存与资源管理)）。

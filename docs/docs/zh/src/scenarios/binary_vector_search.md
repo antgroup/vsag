@@ -162,6 +162,7 @@ main() {
 | `Build`、`Add` | 支持 | 支持 |
 | k 近邻与范围搜索（可带 ID 过滤） | 精确 | 近似，返回的距离精确 |
 | 一次请求传入多条 k 近邻查询 | 不支持 | 支持 |
+| 迭代器分页与 `SearchSession` | 不支持 | 支持 |
 | `UpdateVector` | 支持 | 支持；不带 `force_update` 时，如果新向量离某个邻居比离原位置更近，则拒绝更新 |
 | `Remove`（`MARK_REMOVE`） | 支持 | 支持 |
 | `Remove`（`FORCE_REMOVE`） | 支持 | 需要 `"support_force_remove": true`；同时设置 `"use_reverse_edges": true` 才会修复入边 |

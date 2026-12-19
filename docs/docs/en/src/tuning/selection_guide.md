@@ -25,12 +25,13 @@ Select the index family first from your vector representation and query pattern:
 | Dense single-vector, batch throughput or tight RAM at 100M+ scale | [IVF](../indexes/ivf.md) (`"ivf"`) | Tier 1 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | Centroid-partitioned buckets avoid per-node graph edge RAM and parallelize cleanly across batch scans. |
 | Dense tables starting small with uncertain growth | [LazyHGraph](../indexes/lazy_hgraph.md) (`"lazy_hgraph"`) | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | Serves exact flat scans below `transition_threshold` and converts in place to `HGraph` once a table grows. |
 | Dense small tables or exact recall baselines | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | Exhaustive linear scan with zero index overhead and 100% recall on `fp32` (up to tens of thousands of rows). |
+| Bit-packed binary vectors (binary descriptors or embeddings) | [HGraph](../indexes/hgraph.md) (`"hgraph"`) or [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Tier 2 | `binary`; `hamming` | Approximate graph search, or an exact scan for small collections and ground truth, over rows of `ceil(dim / 8)` bytes. |
 | Sparse lexical or learned term-weight vectors (BM25, SPLADE, BGE-M3) | [SINDI_V2](../indexes/sindi_v2.md) (`"sindi_v2"`) | Tier 1 | `sparse`; `ip` (`1 - inner_product`) | Term-first inverted index supporting both in-memory and disk-backed posting and rerank I/O. |
 | Multi-vector token sets (ColBERT / MaxSim), production scale | [SIMQ](../indexes/simq.md) (`"simq"`) | Tier 1 | `float32`, `float16`; `ip` (C++ only) | Two-stage representative-graph token routing (`coarse_k`) plus MaxSim candidate reranking (`rerank_k`). |
 | Multi-vector token sets, small corpora or exact ground truth | [WARP](../indexes/warp.md) (`"warp"`) | Tier 2 | `float32`, `float16`; `ip`, `l2` (C++ only) | Exhaustive parallel MaxSim scan over every document without graph routing loss. |
 | Multi-tenant or hierarchical `/` path catalogs | [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Tier 2 | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` (C++ `Dataset::Paths`) | Builds dedicated sub-graphs per path prefix inside one shared vector store, avoiding low-selectivity cross-tenant hops. |
 
-See [Dense Vector Search](../scenarios/dense_search.md), [Sparse Vector Search](../scenarios/sparse_search.md), [Multi-Vector Search](../scenarios/multi_vector_search.md), and [Multi-Tenant and Partitioned Search](../scenarios/multi_tenant_search.md) for runnable end-to-end examples.
+See [Dense Vector Search](../scenarios/dense_search.md), [Sparse Vector Search](../scenarios/sparse_search.md), [Multi-Vector Search](../scenarios/multi_vector_search.md), [Binary Vector Search](../scenarios/binary_vector_search.md), and [Multi-Tenant and Partitioned Search](../scenarios/multi_tenant_search.md) for runnable end-to-end examples.
 
 ### Dataset scale and write dynamics
 
@@ -85,7 +86,7 @@ When Tier 1 options do not fit your compression or hardware envelope, consider t
 
 ### Build-time checklist
 
-1. **Lock `metric_type` and `dim` upfront**: `"l2"`, `"ip"`, and `"cosine"` cannot be changed without rebuilding the index.
+1. **Lock `metric_type` and `dim` upfront**: `"l2"`, `"ip"`, `"cosine"`, and `"hamming"` cannot be changed without rebuilding the index.
 2. **Size graph degree (`max_degree`) and beam width (`ef_construction`)**: On `hgraph` and `pyramid`, set `max_degree` to `16`–`32` for `64`–`256` dims or tight RAM, and `32`–`64` for `512+` dims or `> 0.98` recall targets. Set `ef_construction` to `200`–`500` (`ef_construction >= max_degree`); higher values improve graph quality at linear build-time cost.
 3. **Size IVF partitions (`buckets_count`)**: On `ivf`, choose `buckets_count` around `sqrt(N)` to `4 * sqrt(N)` (for example `1024`–`4096` at 1M vectors, `8192`–`65536` at 10M–100M vectors), or use `"partition_strategy_type": "gno_imi"` above 100M vectors.
 4. **Control build concurrency (`build_thread_count`)**: Call `vsag::Options::Instance().set_num_threads_building(n)` (`include/vsag/options.h`) or `with pyvsag.eval.num_threads_building(n):` **before** creating the index, and match `"build_thread_count"` in `hgraph` `index_param` (default `100`) or bind a host `ThreadPool` via `vsag::Resource` (see [Memory and resource management](runtime_integration.md#memory-and-resource-management)).

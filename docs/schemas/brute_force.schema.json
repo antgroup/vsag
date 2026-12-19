@@ -26,7 +26,8 @@
             "pq",
             "pqfs",
             "rabitq",
-            "saq"
+            "saq",
+            "binary"
           ],
           "default": "fp32",
           "description": "Flat-store vector quantizer ('fp32', 'fp16', and 'bf16' preserve exact training-free Add and RangeSearch).",
@@ -99,7 +100,8 @@
             "sq4_local",
             "pq",
             "rabitq",
-            "saq"
+            "saq",
+            "binary"
           ],
           "default": "fp32",
           "deprecated": true,
@@ -127,10 +129,14 @@
       "additionalProperties": false,
       "required": ["dtype", "metric_type", "dim"],
       "description": "CreateIndex('brute_force', ...) JSON configuration envelope ('index_param' is optional).",
+      "allOf": [{ "$ref": "common.schema.json#/$defs/binary_requires_hamming" }],
       "x-vsag-tier": 2,
       "properties": {
         "dtype": {
-          "$ref": "common.schema.json#/$defs/dense_float_dtype"
+          "type": "string",
+          "enum": ["float32", "float16", "bfloat16", "binary"],
+          "description": "Dense input scalar type for BruteForce ('binary' selects bit-packed vectors with metric_type 'hamming').",
+          "x-vsag-tier": 2
         },
         "metric_type": {
           "$ref": "common.schema.json#/$defs/metric_type"

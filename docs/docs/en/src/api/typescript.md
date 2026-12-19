@@ -208,6 +208,7 @@ The Node.js binding covers dense `float32` workflows and intentionally exposes a
 | --- | --- | --- | --- |
 | Dense `float32` build, add, remove, search, save/load | Supported | Supported | Supported |
 | `float16`, `bfloat16`, and `int8` vector inputs | Supported | `float16`, `bfloat16` (`uint16` bits) | Not exposed (`Float32Array` only) |
+| Bit-packed `binary` vector inputs | Supported | `binary` (`uint8` rows) | Not exposed (`Float32Array` only) |
 | Sparse CSR vectors (`sindi_v2` / `sindi`) | Supported | Supported | Not exposed |
 | Multi-vector datasets (`simq` / `warp`) | Supported | Not exposed | Not exposed |
 | ID filters, attribute filters, extra info, iterators | Supported | Not exposed | Not exposed |

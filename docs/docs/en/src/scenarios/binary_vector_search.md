@@ -162,6 +162,7 @@ Binary indexes store the bits unchanged with the `binary` quantizer, so `index_p
 | `Build`, `Add` | Yes | Yes |
 | k-NN and range search, with or without an ID filter | Exact | Approximate, with exact distances |
 | Several k-NN queries in one request | No | Yes |
+| Iterator pages and `SearchSession` | No | Yes |
 | `UpdateVector` | Yes | Yes; without `force_update`, it rejects a vector that moves closer to a neighbor than to its old position |
 | `Remove` with `MARK_REMOVE` | Yes | Yes |
 | `Remove` with `FORCE_REMOVE` | Yes | With `"support_force_remove": true`; add `"use_reverse_edges": true` to repair incoming edges |

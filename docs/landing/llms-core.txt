@@ -23,7 +23,7 @@ VSAG is a C++ vector indexing library for similarity search across dense, sparse
 | At a glance | Details |
 | --- | --- |
 | First steps | [Installation](guide/installation.md) -> [5-Minute Quickstart](guide/quickstart.md) -> [Core Concepts](guide/core_concepts.md) |
-| Supported metrics | `l2` (squared Euclidean), `ip` (`1 - dot(q, x)`), `cosine` (`1 - cos(q, x)`) |
+| Supported metrics | `l2` (squared Euclidean), `ip` (`1 - dot(q, x)`), `cosine` (`1 - cos(q, x)`), `hamming` (differing bits of binary vectors) |
 | Platforms | Linux (`x86_64`, `aarch64`, glibc 2.28+) and macOS Apple Silicon (`arm64`) |
 | Runnable samples | C++ (`examples/cpp/103_index_hgraph.cpp`, `examples/cpp/403_persistent_streaming_load.cpp`) and Python (`examples/python/103_index_hgraph.py`) |
 | License | Apache License 2.0 |
@@ -404,8 +404,8 @@ Compile client programs with C++17 or newer (`-std=c++17`) and link against `lib
 | Field | Accepted values | Purpose |
 | --- | --- | --- |
 | `dim` | Positive integer | Vector dimension; fixed at creation (optional only for `sparse` indexes). |
-| `dtype` | `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"` | Input vector representation passed to build and search calls. |
-| `metric_type` | `"l2"`, `"ip"`, `"cosine"` | Distance metric; fixed for the lifetime of the index. |
+| `dtype` | `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, `"binary"` | Input vector representation passed to build and search calls. `"binary"` takes bit-packed rows and counts `dim` in bits; see [Binary Vectors](../scenarios/binary_vector_search.md). |
+| `metric_type` | `"l2"`, `"ip"`, `"cosine"`, `"hamming"` | Distance metric; fixed for the lifetime of the index. `"hamming"` and `dtype: "binary"` require each other. |
 | `index_param` | JSON object | Index-specific build settings such as `base_quantization_type` and `max_degree`. |
 
 At query time, nest index-specific search settings under the index name, such as `{"hgraph": {"ef_search": 100}}`. You can also include an optional top-level `"threshold"` number (for example, `{"threshold": 4.0, "hgraph": {"ef_search": 100}}`) to discard neighbors with `distance > threshold`. For other index types (`ivf`, `sindi_v2`, `simq`, `pyramid`, `brute_force`), see [Indexes](../indexes/) and [Index Parameters](../resources/index_parameters.md).
@@ -425,6 +425,7 @@ At query time, nest index-specific search settings under the index name, such as
 - `l2` returns squared Euclidean distance (`L2Sqr`, in `[0, +inf)`).
 - `ip` returns `1 - dot(q, x)` (values can be negative when `dot(q, x) > 1`).
 - `cosine` returns `1 - cosine_similarity(q, x)`.
+- `hamming` returns the number of differing bits between two [binary vectors](../scenarios/binary_vector_search.md).
 
 See [Metric Semantics](core_concepts.md#metric-semantics) for metric details. For a single query (`NumElements(1)`), `result->GetNumElements()` is `1` and `result->GetDim()` reports the actual neighbor count (`<= k` when the index, filter, or `threshold` matches fewer items). Indexes that report `SUPPORT_BATCH_SEARCH` via `Index::CheckFeature` (`hgraph` and `ivf`) also accept batched queries (`NumElements(num_queries)`), returning a row-major `GetNumElements() x GetDim()` matrix where `hgraph` pads unfilled slots with `id = -1` and `+infinity`.
 
@@ -485,6 +486,7 @@ In [Python (`pyvsag`)](pyvsag.md), `pyvsag.Index(name, build_params)` wraps the 
 | Dense `"float32"` | `Float32Vectors(const float*)` | Row-major array of `NumElements() * Dim()` 32-bit floats. |
 | Dense `"float16"` or `"bfloat16"` | `Float16Vectors(const uint16_t*)` | Row-major `NumElements() * Dim()` 16-bit bit patterns (`Float16Vectors` serves both `"float16"` and `"bfloat16"`). |
 | Dense `"int8"` | `Int8Vectors(const int8_t*)` | Row-major array of `NumElements() * Dim()` signed 8-bit integers. |
+| Bit-packed `"binary"` | `BinaryVectors(const uint8_t*)` | `NumElements()` rows of `ceil(Dim() / 8)` bytes. `Dim()` counts bits, packed MSB-first; see [Binary Vectors](../scenarios/binary_vector_search.md). |
 | Sparse `"sparse"` | `SparseVectors(const SparseVector*)` | Array of `NumElements()` `SparseVector` structs (`len_`, `ids_`, `vals_`). |
 | Multi-vector (MaxSim) | `MultiVectors(const MultiVector*)` or `Float16MultiVectors(const MultiVector16*)` + `MultiVectorDim(dim)` | Array of `NumElements()` per-document token sets, each holding `len_ * MultiVectorDim()` values. |
 | Filtering & metadata | `AttributeSets(const AttributeSet*)`, `ExtraInfos(const char*)` + `ExtraInfoSize(bytes)`, `Paths(...)` | Per-element structured attributes, fixed-width byte payloads, or `/` hierarchy paths. |
@@ -516,7 +518,7 @@ auto owned = vsag::Dataset::Make()
                  ->Owner(true);
 ```
 
-In `pyvsag`, pass C-contiguous NumPy arrays matching `dtype` (`np.float32` for `"float32"`, `np.float16` for `"float16"`, `np.uint16` raw bits for `"bfloat16"`) and 1D `np.int64` IDs, or 1D CSR arrays for `"sparse"` indexes; `pyvsag` borrows the NumPy memory automatically for the duration of each native call:
+In `pyvsag`, pass C-contiguous NumPy arrays matching `dtype` (`np.float32` for `"float32"`, `np.float16` for `"float16"`, `np.uint16` raw bits for `"bfloat16"`, bit-packed `np.uint8` rows for `"binary"`) and 1D `np.int64` IDs, or 1D CSR arrays for `"sparse"` indexes; `pyvsag` borrows the NumPy memory automatically for the duration of each native call:
 
 ```python
 # Dense vectors: C-contiguous (N, dim) matrix + 1D int64 IDs
@@ -542,11 +544,12 @@ VSAG enforces a universal **"smaller distance = closer match"** convention acros
 | `"l2"` | `L2Sqr(q, x) = sum((q_i - x_i)^2)` | `[0, +inf)` | Uses squared Euclidean distance (`L2Sqr`) without `sqrt`. Returned distances, `RangeSearch` `radius`, and `"threshold"` are all **squared**. |
 | `"ip"` | `1 - dot(q, x)` | `(-inf, +inf)` | Larger dot products produce smaller distances; values are **negative** whenever `dot(q, x) > 1`. Multi-vector MaxSim (`simq`) sums per-query-token minimum `1 - dot` distances. |
 | `"cosine"` | `1 - cosine_similarity(q, x)` | Ideal `[0, 2]` | Normalizes vectors (or caches norms) internally to reuse inner-product kernels; floating-point rounding can push scores slightly outside `[0, 2]`. |
+| `"hamming"` | Number of bits that differ | Integers in `[0, dim]` | Requires `dtype: "binary"`, and `"binary"` requires it. Distances are exact, so a `radius` of `3` keeps vectors that differ in at most 3 bits. See [Binary Vectors](../scenarios/binary_vector_search.md). |
 
 Keep three rules in mind when choosing and evaluating metrics:
 
-- **`metric_type` is immutable**: an index fixes its metric at creation time; `l2`, `ip`, and `cosine` cannot be switched at query time or when reloading snapshots.
-- **Modality constraints**: dense indexes (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) support `l2`, `ip`, and `cosine`. Sparse indexes ([SINDI_V2](../indexes/sindi_v2.md), `sindi`) and [SIMQ](../indexes/simq.md) require `metric_type: "ip"`; [WARP](../indexes/warp.md) supports `ip` and `l2`.
+- **`metric_type` is immutable**: an index fixes its metric at creation time; `l2`, `ip`, `cosine`, and `hamming` cannot be switched at query time or when reloading snapshots.
+- **Modality constraints**: dense indexes (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) support `l2`, `ip`, and `cosine`; `hgraph` and `brute_force` also support `hamming` for `"binary"` vectors. Sparse indexes ([SINDI_V2](../indexes/sindi_v2.md), `sindi`) and [SIMQ](../indexes/simq.md) require `metric_type: "ip"`; [WARP](../indexes/warp.md) supports `ip` and `l2`.
 - **Ground-truth alignment**: when computing recall or comparing against external libraries that output raw inner products, cosine similarities, or unsquared L2 norms, convert thresholds and reference scores to `L2Sqr`, `1 - dot`, or `1 - cos` first.
 
 ## Quantization and reorder pipeline
@@ -564,7 +567,7 @@ Dense indexes separate **input `dtype`** (the scalar format you pass in `Dataset
 
 ### Training requirement (`Build` vs `Train` + `Add`)
 
-Lossless and direct float formats (`fp32`, `fp16`, `bf16`) need no training: you can call `Add` immediately on an empty `hgraph` index. Data-dependent quantizers (`sq8*`, `sq4*`, `pq`, `pqfs`, `rabitq`, `saq`) and centroid-partitioned indexes (`ivf`) must learn codebooks, bounds, or centroids first:
+Lossless and direct formats (`fp32`, `fp16`, `bf16`, `binary`) need no training: you can call `Add` immediately on an empty `hgraph` index. Data-dependent quantizers (`sq8*`, `sq4*`, `pq`, `pqfs`, `rabitq`, `saq`) and centroid-partitioned indexes (`ivf`) must learn codebooks, bounds, or centroids first:
 
 - `Build(base)` trains automatically on the input dataset and inserts all vectors in one step.
 - For incremental ingestion via `Add`, call `Train(sample)` on a representative sample (`>= 512` vectors recommended) before the first `Add`. See [Build vs. Train and Add](../scenarios/index_lifecycle.md#build-and-train).
@@ -1347,6 +1350,135 @@ Inspect `result->GetStatistics({"simq_coarse_candidate_count", "simq_rerank_cand
 
 ---
 
+Source: https://vsag.io/docs/en/scenarios/binary_vector_search.md | [Tier 2 - Specialized] | Part: Scenario Guides
+
+# Binary Vector Search
+
+VSAG indexes bit-packed binary vectors, such as binary descriptors, binary embeddings, or the sign bits of float embeddings, and ranks them by Hamming distance, the number of bits that differ. Use `brute_force` for exact results and `hgraph` for approximate search over large collections.
+
+| At a glance | Details |
+| --- | --- |
+| Approximate search | [HGraph](../indexes/hgraph.md) (`"hgraph"`) |
+| Exact search | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) |
+| Required `dtype` / `metric_type` | `"binary"` / `"hamming"`; `dim` counts bits, and each row takes `ceil(dim / 8)` bytes |
+| Distance | The number of bits that differ, an integer in `[0, dim]` |
+| Languages | C++17+ (`Dataset::BinaryVectors`), Python 3.10+ (`pyvsag`, `numpy.uint8` arrays), and [C API](../guide/c_api.md) (`vsag_dataset_set_binary_vectors`) |
+| Related | [Core Concepts](../guide/core_concepts.md#metric-semantics), [Query Modes](query_modes.md), [pyvsag](../guide/pyvsag.md), [Hamming Kernel Benchmark](../resources/hamming_benchmark.md) |
+
+## When to use which index
+
+| Index | Results | Best when |
+| --- | --- | --- |
+| `brute_force` | Exact k-NN and range results | The collection is small enough to scan, or you need ground truth. |
+| `hgraph` | Approximate neighbors with exact distances | The collection is large, and low latency matters more than complete recall. |
+
+## Minimal working example
+
+Both programs index 1,000 random vectors of 100 bits and search for the five nearest neighbors of the first one. The first result is ID `0` at distance `0`.
+
+### Python (`pyvsag`)
+
+```python
+import numpy as np
+import pyvsag
+
+dim = 100  # bits
+num_elements = 1000
+
+rng = np.random.default_rng(47)
+bits = rng.integers(0, 2, size=(num_elements, dim), dtype=np.uint8)
+vectors = np.packbits(bits, axis=-1)  # shape (1000, 13): ceil(100 / 8) bytes per vector
+ids = np.arange(num_elements, dtype=np.int64)
+
+build_params = {
+    "dtype": "binary",
+    "metric_type": "hamming",
+    "dim": dim,
+    "index_param": {"max_degree": 32, "ef_construction": 200},
+}
+index = pyvsag.Index("hgraph", build_params)
+index.build(vectors=vectors, ids=ids, num_elements=num_elements, dim=dim)
+
+neighbor_ids, distances = index.knn_search(
+    vector=vectors[0], k=5, parameters={"hgraph": {"ef_search": 100}}
+)
+for neighbor_id, distance in zip(neighbor_ids, distances):
+    print(f"id={neighbor_id} distance={distance:.0f}")
+```
+
+### C++
+
+```cpp
+#include <vsag/vsag.h>
+
+#include <cstdint>
+#include <iostream>
+#include <random>
+#include <vector>
+
+int
+main() {
+    vsag::init();
+
+    constexpr int64_t num_vectors = 1000;
+    constexpr int64_t dim = 100;                  // bits
+    constexpr int64_t row_bytes = (dim + 7) / 8;  // 13 bytes per vector
+
+    std::mt19937 rng(47);
+    std::vector<uint8_t> vectors(num_vectors * row_bytes);  // packed bits, row after row
+    for (auto& value : vectors) {
+        value = static_cast<uint8_t>(rng());
+    }
+    std::vector<int64_t> ids(num_vectors);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+    }
+
+    auto created = vsag::Factory::CreateIndex("hgraph", R"({
+        "dtype": "binary",
+        "metric_type": "hamming",
+        "dim": 100,
+        "index_param": {"max_degree": 32, "ef_construction": 200}
+    })");
+    if (!created.has_value()) {
+        std::cerr << "CreateIndex failed: " << created.error().message << "\n";
+        return 1;
+    }
+    auto index = created.value();
+
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->BinaryVectors(vectors.data())
+        ->Owner(false);
+    if (auto built = index->Build(base); !built.has_value()) {
+        std::cerr << "Build failed: " << built.error().message << "\n";
+        return 1;
+    }
+
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->BinaryVectors(vectors.data())->Owner(false);
+    auto searched = index->KnnSearch(query, 5, R"({"hgraph": {"ef_search": 100}})");
+    if (!searched.has_value()) {
+        std::cerr << "KnnSearch failed: " << searched.error().message << "\n";
+        return 1;
+    }
+    auto result = searched.value();
+    for (int64_t i = 0; i < result->GetDim(); ++i) {
+        std::cout << "id=" << result->GetIds()[i]
+                  << " distance=" << result->GetDistances()[i] << "\n";
+    }
+    return 0;
+}
+```
+
+`examples/cpp/116_index_binary_hamming.cpp` and `examples/python/116_index_binary_hamming.py` also check every returned distance against a scalar bit count.
+
+> Full reference: https://vsag.io/docs/en/scenarios/binary_vector_search.md
+
+---
+
 Source: https://vsag.io/docs/en/advanced/filtered_search.md | [Tier 1 - Recommended] | Part: Scenario Guides
 
 # Filtering and Hybrid Search
@@ -1386,7 +1518,7 @@ Pick the narrowest filter mechanism that matches your metadata layout:
 | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Yes (1) | No | Yes (2) | Yes |
 | [WARP](../indexes/warp.md) (`"warp"`) | Yes (1) | No | No | No |
 
-1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER)` (and `index.supports("range_search_with_id_filter")`) is advertised for base quantizers `fp32`, `fp16`, `bf16`, `sq8_local`, or `sq4_local` on HGraph; `fp32`, `fp16`, or `bf16` on IVF and BruteForce; `fp32` or `bf16` on WARP; and always on LazyHGraph. Query filter capabilities at runtime via `index->CheckFeature(...)` (`SUPPORT_KNN_SEARCH_WITH_ID_FILTER`, `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER`, `SUPPORT_KNN_ITERATOR_FILTER_SEARCH`, `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`).
+1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER)` (and `index.supports("range_search_with_id_filter")`) is advertised for base quantizers `fp32`, `fp16`, `bf16`, `sq8_local`, `sq4_local`, or `binary` on HGraph; `fp32`, `fp16`, or `bf16` on IVF; `fp32`, `fp16`, `bf16`, or `binary` on BruteForce; `fp32` or `bf16` on WARP; and always on LazyHGraph. Query filter capabilities at runtime via `index->CheckFeature(...)` (`SUPPORT_KNN_SEARCH_WITH_ID_FILTER`, `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER`, `SUPPORT_KNN_ITERATOR_FILTER_SEARCH`, `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`).
 2. `BruteForce` rejects `Remove` calls when built with `"use_attribute_filter": true`.
 
 ## Truth-value polarity warning
@@ -1894,9 +2026,9 @@ Beyond standard top-`k` `KnnSearch`, VSAG provides radius-bounded `RangeSearch`,
 | [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Yes | Yes | No | Yes (3) |
 | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Yes | Yes (1) | No | Yes (3) |
 
-1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH)` (Python `index.supports("range_search")`) is advertised for untrained base quantizers: `fp32`, `fp16`, `bf16`, `sq8_local`, or `sq4_local` on HGraph; `fp32`, `fp16`, or `bf16` on IVF and BruteForce; `fp32` or `bf16` on WARP; and always on LazyHGraph, Pyramid, SINDI_V2, SINDI, and SIMQ. Generic lazy mode (`"lazy": {"enabled": true}`) wrapping HGraph or IVF with a trained quantizer (such as `sq8`) rejects `RangeSearch` with `UNSUPPORTED_INDEX_OPERATION`.
+1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH)` (Python `index.supports("range_search")`) is advertised for untrained base quantizers: `fp32`, `fp16`, `bf16`, `sq8_local`, `sq4_local`, or `binary` on HGraph; `fp32`, `fp16`, or `bf16` on IVF; `fp32`, `fp16`, `bf16`, or `binary` on BruteForce; `fp32` or `bf16` on WARP; and always on LazyHGraph, Pyramid, SINDI_V2, SINDI, and SIMQ. Generic lazy mode (`"lazy": {"enabled": true}`) wrapping HGraph or IVF with a trained quantizer (such as `sq8`) rejects `RangeSearch` with `UNSUPPORTED_INDEX_OPERATION`.
 2. Only HGraph advertises `SUPPORT_KNN_ITERATOR_FILTER_SEARCH` (`IteratorContext`) and `SUPPORT_CONTINUE_SEARCH_SESSION` (`SearchSession`). Always check `index->CheckFeature(...)` at runtime.
-3. All nine indexes advertise `SUPPORT_CAL_DISTANCE_BY_ID` and `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`. Raw `const float*` overloads require a `"float32"` dense single-vector index; non-FP32 dense (`float16`, `bfloat16`, `int8`), sparse, and multi-vector indexes require `DatasetPtr`.
+3. All nine indexes advertise `SUPPORT_CAL_DISTANCE_BY_ID` and `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`. Raw `const float*` overloads require a `"float32"` dense single-vector index; non-FP32 dense (`float16`, `bfloat16`, `int8`), binary, sparse, and multi-vector indexes require `DatasetPtr`.
 
 ## Range search
 
@@ -1963,7 +2095,7 @@ int main() {
 }
 ```
 
-In Python (`pyvsag`), `index.range_search(point, threshold, parameters)` accepts a 1D dense query vector (`float32`, `float16`, or `bfloat16`) and returns `(ids, distances)` as 1D `np.int64` and `np.float32` arrays (`range_search_with_statistics` appends the statistics JSON string). `pyvsag` fixes `limited_size` to `-1`; use `knn_search` with root `"threshold"` when you also need a result-count cap in Python:
+In Python (`pyvsag`), `index.range_search(point, threshold, parameters)` accepts a 1D dense query vector (`float32`, `float16`, or `bfloat16`; packed `uint8` for a `"binary"` index) and returns `(ids, distances)` as 1D `np.int64` and `np.float32` arrays (`range_search_with_statistics` appends the statistics JSON string). `pyvsag` fixes `limited_size` to `-1`; use `knn_search` with root `"threshold"` when you also need a result-count cap in Python:
 
 ```python
 import json
@@ -2128,6 +2260,7 @@ CalcDistancesById(const DatasetPtr& query, const int64_t* ids, int64_t count,
 | --- | --- | --- |
 | Dense `"float32"` (`hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`) | `const float*` or 1-row `DatasetPtr` (`Float32Vectors`) | `DatasetPtr` with `Float32Vectors` |
 | Dense `"float16"`, `"bfloat16"`, `"int8"` | 1-row `DatasetPtr` (`Float16Vectors` or `Int8Vectors`) | `DatasetPtr` (`Float16Vectors` or `Int8Vectors`) |
+| Binary `"binary"` (`hgraph`, `brute_force`) | 1-row `DatasetPtr` (`BinaryVectors`) | `DatasetPtr` with `BinaryVectors` |
 | Sparse `"sparse"` (`sindi_v2`, `sindi`, sparse `hgraph`) | 1-row `DatasetPtr` (`SparseVectors`) | `DatasetPtr` with `SparseVectors` |
 | Multi-vector (`simq`, `warp`) | 1-row `DatasetPtr` (`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`) | `DatasetPtr` (`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`) |
 
@@ -2184,7 +2317,7 @@ int main() {
 }
 ```
 
-In `pyvsag`, `index.calc_distances_by_id(query, ids)` (aliased as `cal_distance_by_id`) accepts a 1D `float32` query and 1D `int64` IDs, returning a 1D `np.float32` distance array where missing or removed IDs appear as `NaN`:
+In `pyvsag`, `index.calc_distances_by_id(query, ids)` (aliased as `cal_distance_by_id`) accepts a 1D `float32` query (packed `uint8` for a `"binary"` index) and 1D `int64` IDs, returning a 1D `np.float32` distance array where missing or removed IDs appear as `NaN`:
 
 ```python
 import numpy as np
@@ -3352,12 +3485,13 @@ Select the index family first from your vector representation and query pattern:
 | Dense single-vector, batch throughput or tight RAM at 100M+ scale | [IVF](../indexes/ivf.md) (`"ivf"`) | Tier 1 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | Centroid-partitioned buckets avoid per-node graph edge RAM and parallelize cleanly across batch scans. |
 | Dense tables starting small with uncertain growth | [LazyHGraph](../indexes/lazy_hgraph.md) (`"lazy_hgraph"`) | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | Serves exact flat scans below `transition_threshold` and converts in place to `HGraph` once a table grows. |
 | Dense small tables or exact recall baselines | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | Exhaustive linear scan with zero index overhead and 100% recall on `fp32` (up to tens of thousands of rows). |
+| Bit-packed binary vectors (binary descriptors or embeddings) | [HGraph](../indexes/hgraph.md) (`"hgraph"`) or [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Tier 2 | `binary`; `hamming` | Approximate graph search, or an exact scan for small collections and ground truth, over rows of `ceil(dim / 8)` bytes. |
 | Sparse lexical or learned term-weight vectors (BM25, SPLADE, BGE-M3) | [SINDI_V2](../indexes/sindi_v2.md) (`"sindi_v2"`) | Tier 1 | `sparse`; `ip` (`1 - inner_product`) | Term-first inverted index supporting both in-memory and disk-backed posting and rerank I/O. |
 | Multi-vector token sets (ColBERT / MaxSim), production scale | [SIMQ](../indexes/simq.md) (`"simq"`) | Tier 1 | `float32`, `float16`; `ip` (C++ only) | Two-stage representative-graph token routing (`coarse_k`) plus MaxSim candidate reranking (`rerank_k`). |
 | Multi-vector token sets, small corpora or exact ground truth | [WARP](../indexes/warp.md) (`"warp"`) | Tier 2 | `float32`, `float16`; `ip`, `l2` (C++ only) | Exhaustive parallel MaxSim scan over every document without graph routing loss. |
 | Multi-tenant or hierarchical `/` path catalogs | [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Tier 2 | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` (C++ `Dataset::Paths`) | Builds dedicated sub-graphs per path prefix inside one shared vector store, avoiding low-selectivity cross-tenant hops. |
 
-See [Dense Vector Search](../scenarios/dense_search.md), [Sparse Vector Search](../scenarios/sparse_search.md), [Multi-Vector Search](../scenarios/multi_vector_search.md), and [Multi-Tenant and Partitioned Search](../scenarios/multi_tenant_search.md) for runnable end-to-end examples.
+See [Dense Vector Search](../scenarios/dense_search.md), [Sparse Vector Search](../scenarios/sparse_search.md), [Multi-Vector Search](../scenarios/multi_vector_search.md), [Binary Vector Search](../scenarios/binary_vector_search.md), and [Multi-Tenant and Partitioned Search](../scenarios/multi_tenant_search.md) for runnable end-to-end examples.
 
 ### Dataset scale and write dynamics
 
@@ -3412,7 +3546,7 @@ When Tier 1 options do not fit your compression or hardware envelope, consider t
 
 ### Build-time checklist
 
-1. **Lock `metric_type` and `dim` upfront**: `"l2"`, `"ip"`, and `"cosine"` cannot be changed without rebuilding the index.
+1. **Lock `metric_type` and `dim` upfront**: `"l2"`, `"ip"`, `"cosine"`, and `"hamming"` cannot be changed without rebuilding the index.
 2. **Size graph degree (`max_degree`) and beam width (`ef_construction`)**: On `hgraph` and `pyramid`, set `max_degree` to `16`–`32` for `64`–`256` dims or tight RAM, and `32`–`64` for `512+` dims or `> 0.98` recall targets. Set `ef_construction` to `200`–`500` (`ef_construction >= max_degree`); higher values improve graph quality at linear build-time cost.
 3. **Size IVF partitions (`buckets_count`)**: On `ivf`, choose `buckets_count` around `sqrt(N)` to `4 * sqrt(N)` (for example `1024`–`4096` at 1M vectors, `8192`–`65536` at 10M–100M vectors), or use `"partition_strategy_type": "gno_imi"` above 100M vectors.
 4. **Control build concurrency (`build_thread_count`)**: Call `vsag::Options::Instance().set_num_threads_building(n)` (`include/vsag/options.h`) or `with pyvsag.eval.num_threads_building(n):` **before** creating the index, and match `"build_thread_count"` in `hgraph` `index_param` (default `100`) or bind a host `ThreadPool` via `vsag::Resource` (see [Memory and resource management](runtime_integration.md#memory-and-resource-management)).
@@ -3948,7 +4082,7 @@ Start every new deployment with a Tier 1 index matched to your vector representa
 
 | Index | Factory name | Supported `dtype` & `metric_type` | Bindings | Primary workload |
 | --- | --- | --- | --- | --- |
-| [HGraph](hgraph.md) | `"hgraph"` | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` | C++, Python | General-purpose dense proximity graph with quantized traversal, precise reranking, and online `Add` / `Remove`. |
+| [HGraph](hgraph.md) | `"hgraph"` | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine`; `binary` with `hamming` | C++, Python | General-purpose dense proximity graph with quantized traversal, precise reranking, and online `Add` / `Remove`. |
 | [IVF](ivf.md) | `"ivf"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Centroid-partitioned inverted lists for high-throughput batch scans and tight-RAM corpora at 100M+ scale. |
 | [SINDI_V2](sindi_v2.md) | `"sindi_v2"` | `sparse`; `ip` (`1 - inner_product`) | C++, Python | Term-first sparse inverted index for BM25 and learned sparse vectors across memory and disk I/O. |
 | [SIMQ](simq.md) | `"simq"` | `float32`, `float16`; `ip` (MaxSim) | C++ | Two-stage representative-graph token routing plus MaxSim document reranking for ColBERT-style multi-vector sets. |
@@ -3961,7 +4095,7 @@ Choose a Tier 2 index when table growth thresholds, hierarchical path prefixes, 
 | --- | --- | --- | --- | --- |
 | [LazyHGraph](lazy_hgraph.md) | `"lazy_hgraph"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Tiny collections that serve exact flat scans initially and convert in place to HGraph at `transition_threshold`. |
 | [Pyramid](pyramid.md) | `"pyramid"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++ | Multi-tenant or catalog workloads where every query scopes strictly to `/` hierarchical path prefixes (`Dataset::Paths`). |
-| [BruteForce](brute_force.md) | `"brute_force"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Exhaustive linear scan for recall ground-truth generation or small tables (up to tens of thousands of vectors). |
+| [BruteForce](brute_force.md) | `"brute_force"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine`; `binary` with `hamming` | C++, Python | Exhaustive linear scan for recall ground-truth generation or small tables (up to tens of thousands of vectors). |
 | [WARP](warp.md) | `"warp"` | `float32`, `float16`; `ip`, `l2` (MaxSim) | C++ | Exhaustive parallel MaxSim baseline for small multi-vector collections and exact recall evaluation against SIMQ. |
 
 ## Parameter conventions
@@ -3970,8 +4104,8 @@ Every index creation call takes a single JSON object containing top-level datase
 
 | Top-level field | Type | Requirement and values |
 | --- | --- | --- |
-| `dtype` | string | Required: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, or `"sparse"` (`"sparse"` is for `sindi_v2` and legacy `sindi`). |
-| `metric_type` | string | Required: `"l2"`, `"ip"`, or `"cosine"` (`sindi_v2`, `sindi`, and `simq` accept `"ip"` only; `warp` accepts `"ip"` or `"l2"`). |
+| `dtype` | string | Required: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, or `"binary"` (`"sparse"` is for `sindi_v2` and legacy `sindi`; `"binary"` is for `hgraph` and `brute_force`). |
+| `metric_type` | string | Required: `"l2"`, `"ip"`, `"cosine"`, or `"hamming"` (`sindi_v2`, `sindi`, and `simq` accept `"ip"` only; `warp` accepts `"ip"` or `"l2"`; `"hamming"` goes with `dtype: "binary"`). |
 | `dim` | int | Positive vector or token dimension; required except when `dtype: "sparse"` (defaults to `4096`). |
 | `repr` | string | Optional layout hint (`"dense"`, `"sparse"`, or `"multi_vector"`); must be `"sparse"` if supplied with `dtype: "sparse"`. |
 | `extra_info_size` | int | Optional fixed byte width (`0` by default) for per-vector binary metadata on supported indexes; see [Extra Info](../advanced/extra_info.md). |
@@ -3992,9 +4126,9 @@ HGraph is VSAG's default hierarchical proximity-graph index for dense vector sim
 | --- | --- |
 | Factory name | `"hgraph"` |
 | Tier / Status | Tier 1 — Recommended default |
-| Supported `dtype` | `float32`, `float16`, `bfloat16`, `int8` |
-| Supported `metric_type` | `l2`, `ip`, `cosine` |
-| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq` |
+| Supported `dtype` | `float32`, `float16`, `bfloat16`, `int8`, `binary` |
+| Supported `metric_type` | `l2`, `ip`, `cosine`; `hamming` for `binary` vectors |
+| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`, `tq`; always `binary` for `binary` vectors |
 | Operations | `Build`, `Train`, `Add`, `UpdateId`, `UpdateVector`, `UpdateExtraInfo`, `UpdateAttribute`, `Remove`, `Merge`, `KnnSearch`, `RangeSearch`, `Tune` |
 | Persistence | `SerializeStreaming` / `Index::Load` (except with `use_mci: true` or `pipnn_incremental_add: true`) and `Serialize` / `Deserialize` |
 
@@ -4103,6 +4237,7 @@ print(hit_ids, hit_dists)
 - Basic `float32` build and search: `examples/cpp/103_index_hgraph.cpp` and `examples/python/103_index_hgraph.py`.
 - Disk-backed precise reranking with a block read cache: `examples/cpp/406_feature_read_cache.cpp` keeps `sq8` base codes in memory, stores `fp32` precise codes via `async_io` with `precise_enable_read_cache: true`, and sets `build_by_base: true` so graph construction reads in-memory base codes instead of paging disk storage.
 - Non-FP32 inputs: `examples/cpp/316_index_int8_hgraph.cpp` (`int8` via `Int8Vectors`), `examples/cpp/321_index_fp16_hgraph.cpp` (`float16` and `bfloat16` both pass packed `uint16_t` buffers via `Float16Vectors`), and `examples/python/104_index_hgraph_fp16_bf16.py`.
+- Bit-packed binary vectors with the Hamming distance (`dtype: "binary"`, passed via `BinaryVectors`): `examples/cpp/116_index_binary_hamming.cpp` and `examples/python/116_index_binary_hamming.py`.
 
 ## Build parameters
 
@@ -4222,7 +4357,7 @@ When `ef_search` is sized for hard queries, easy queries waste hops after findin
 ```
 
 - Omit `alpha` to use the conservative `k`-based default (`1.85` at `k = 1`, `1.5` at `k = 10`, `1.15` for `k >= 100`, log-linear in between), or calibrate a smaller `alpha >= 1.0` on held-out queries for higher QPS.
-- Supported for `l2` and `cosine` `KnnSearch` (including filters and `use_reorder`). Rejected on `ip`, `RangeSearch`, iterators, search sessions, custom distance callbacks, and fused RaBitQ.
+- Supported for `l2` and `cosine` `KnnSearch` (including filters and `use_reorder`). Rejected on `ip`, `hamming`, `RangeSearch`, iterators, search sessions, custom distance callbacks, and fused RaBitQ.
 - Automatically skipped when `ef_search <= 1.25 * k` or when MCI / brute-force routing handles the query. Queries that run the rule report `early_stop_count` in search statistics.
 
 ### Brute-force fallback under highly selective filters (`brute_force_threshold`)
@@ -4251,6 +4386,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 - **Freeze read-only indexes with `SetImmutable()`**: calling `SetImmutable()` permanently disables mutations (`Add`, `Remove`, `Update*`, `Tune`) and drops per-node search locks; it is required before using `search_no_lock: true` with `external_supplement`.
 - **Marked deletions do not survive snapshots**: in ordinary (non-MCI) HGraph, `Remove(..., RemoveMode::MARK_REMOVE)` keeps deletion markers in memory only, even with `support_remove: true`, so saving and reloading can make marked IDs searchable again (and promoted generic `lazy` HGraph rejects `Serialize` and `Clone` with `UNSUPPORTED_INDEX_OPERATION` when marked deletions exist). Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` (`support_force_remove: true`).
 - **`SerializeStreaming` / `Index::Load` exclusions**: streaming serialization is unsupported when `use_mci: true` or `pipnn_incremental_add: true`; use `Serialize` / `Deserialize` (or `save` / `load` in `pyvsag`).
+- **Binary vectors are stored exactly**: `dtype: "binary"` requires `metric_type: "hamming"`, and every code store uses the `binary` quantizer. Options that need numeric elements, such as other quantizers, are rejected; see [Binary Vector Search](../scenarios/binary_vector_search.md).
 - **Distinct disk paths**: disk IO backends default to `"./default_file_path"`; always set unique `*_file_path` paths per index and component to avoid overwriting files.
 
 ---
@@ -5322,9 +5458,9 @@ BruteForce is VSAG's exact flat index for dense single-vector similarity search.
 | --- | --- |
 | Factory name | `"brute_force"` |
 | Tier / Status | Tier 2 — Specialized |
-| Supported `dtype` | `float32`, `float16`, `bfloat16` |
-| Supported `metric_type` | `l2`, `ip`, `cosine` |
-| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq` |
+| Supported `dtype` | `float32`, `float16`, `bfloat16`, `binary` |
+| Supported `metric_type` | `l2`, `ip`, `cosine`; `hamming` for `binary` vectors |
+| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8`, `sq4`, `sq8_uniform`, `sq4_uniform`, `sq8_local`, `sq4_local`, `pq`, `pqfs`, `rabitq`, `saq`; always `binary` for `binary` vectors |
 | Operations | `Build`, `Train`, `Add`, `Remove` (`MARK_REMOVE` and `FORCE_REMOVE`), `UpdateVector`, `UpdateAttribute`, `UpdateExtraInfo`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone` |
 | Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (`pyvsag` `save` / `load`) |
 
@@ -6783,8 +6919,8 @@ Pass the Build JSON string to `vsag::Factory::CreateIndex(name, json)`, `vsag::E
 
 | Root field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `dtype` | string | required | Input buffer scalar type: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, or `"sparse"`. |
-| `metric_type` | string | required | Distance metric: `"l2"` (squared Euclidean), `"ip"` (`1 - dot`), or `"cosine"` (`1 - cos_sim`). |
+| `dtype` | string | required | Input buffer scalar type: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, or `"binary"` (bit-packed; `dim` counts bits, see [Binary Vectors](../scenarios/binary_vector_search.md)). |
+| `metric_type` | string | required | Distance metric: `"l2"` (squared Euclidean), `"ip"` (`1 - dot`), `"cosine"` (`1 - cos_sim`), or `"hamming"` (differing bits; requires `dtype: "binary"` and vice versa). |
 | `dim` | int | required (`4096` for `"sparse"`) | Positive vector or token dimension; required whenever `dtype` is not `"sparse"`. |
 | `repr` | string | inferred | Optional layout hint: `"dense"`, `"sparse"`, or `"multi_vector"` (`"sparse"` required if explicit with `dtype: "sparse"`). |
 | `extra_info_size` | int | `0` | Fixed byte width per vector for attached binary metadata (`0` disables); see [Extra Info](../advanced/extra_info.md). |
@@ -7893,6 +8029,7 @@ Each dataset carries one vector representation matching the index's `dtype` and 
 | `Float32Vectors(const float*)` | `GetFloat32Vectors()` | `float` | `dtype: "float32"` (dense row-major `NumElements * Dim`) |
 | `Float16Vectors(const uint16_t*)` | `GetFloat16Vectors()` | `uint16_t` | `dtype: "float16"` or `"bfloat16"` (raw 16-bit bit patterns) |
 | `Int8Vectors(const int8_t*)` | `GetInt8Vectors()` | `int8_t` | `dtype: "int8"` (dense row-major `NumElements * Dim`) |
+| `BinaryVectors(const uint8_t*)` | `GetBinaryVectors()` | `uint8_t` | `dtype: "binary"` (`NumElements` rows of `ceil(Dim / 8)` bytes, packed MSB-first; see [Binary Vectors](../scenarios/binary_vector_search.md)) |
 | `SparseVectors(const SparseVector*)` | `GetSparseVectors()` | [`SparseVector`](#sparsevector) | `dtype: "sparse"` (`sindi_v2`, legacy `sindi`) |
 
 ### Multi-vector payloads
@@ -8913,7 +9050,7 @@ enum IndexFeature {
 | --- | --- |
 | Lifecycle | `NEED_TRAIN`, `SUPPORT_BUILD`, `SUPPORT_ADD_AFTER_BUILD`, `SUPPORT_ADD_FROM_EMPTY`, `SUPPORT_DELETE_BY_ID`, `SUPPORT_RESET` |
 | Search & sessions | `SUPPORT_KNN_SEARCH`, `SUPPORT_RANGE_SEARCH`, `SUPPORT_KNN_SEARCH_WITH_ID_FILTER`, `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER`, `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`, `SUPPORT_KNN_ITERATOR_FILTER_SEARCH`, `SUPPORT_CONTINUE_SEARCH_SESSION`, `SUPPORT_BATCH_SEARCH` |
-| Metrics | `SUPPORT_METRIC_TYPE_L2`, `SUPPORT_METRIC_TYPE_INNER_PRODUCT`, `SUPPORT_METRIC_TYPE_COSINE` |
+| Metrics | `SUPPORT_METRIC_TYPE_L2`, `SUPPORT_METRIC_TYPE_INNER_PRODUCT`, `SUPPORT_METRIC_TYPE_COSINE`, `SUPPORT_METRIC_TYPE_HAMMING` |
 | Serialization | `SUPPORT_SERIALIZE_FILE`, `SUPPORT_SERIALIZE_BINARY_SET`, `SUPPORT_SERIALIZE_WRITE_FUNC`, `SUPPORT_DESERIALIZE_FILE`, `SUPPORT_DESERIALIZE_BINARY_SET`, `SUPPORT_DESERIALIZE_READER_SET` |
 | Multi-threading & concurrency | `SUPPORT_*_WITH_MULTI_THREAD` (`TRAIN`, `BUILD`, `BATCH_ADD`, `SEARCH_ONE`, `BATCH_SEARCH`), `SUPPORT_*_CONCURRENT` (`ADD`, `UPDATE_ID`, `UPDATE_VECTOR`, `UPDATE_EXTRA_INFO`, `SEARCH`, `DELETE`, `ADD_SEARCH`, `ADD_DELETE`, `SEARCH_DELETE`, `ADD_SEARCH_DELETE`) |
 | Distance, ops & diagnostics | `SUPPORT_CAL_DISTANCE_BY_ID`, `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`, `SUPPORT_ESTIMATE_MEMORY`, `SUPPORT_GET_MEMORY_USAGE`, `SUPPORT_CHECK_ID_EXIST`, `SUPPORT_MERGE_INDEX`, `SUPPORT_CLONE`, `SUPPORT_EXPORT_MODEL`, `SUPPORT_EXPORT_IDS`, `SUPPORT_TUNE`, `SUPPORT_FEEDBACK`, `SUPPORT_GET_EXTRA_INFO_BY_ID`, `SUPPORT_GET_RAW_VECTOR_BY_IDS`, `SUPPORT_GET_DATA_BY_IDS`, `SUPPORT_GET_STATS`, `SUPPORT_ANALYZE_INDEX_BY_SEARCH` |
@@ -9086,7 +9223,7 @@ Source: https://vsag.io/docs/en/guide/pyvsag.md | [Tier 1 - Recommended] | Part:
 | Tier / Status | Tier 1 — Recommended Python API |
 | Python & runtime | CPython 3.10+ (verified on 3.10–3.14); installs `numpy` and `cffi>=1.15` automatically with bundled OpenMP |
 | Prebuilt wheels | Linux `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64` (glibc 2.28+), and macOS 15+ `macosx_15_0_arm64` (Apple Silicon) |
-| Vector modalities | Dense (`float32`, `float16`, `bfloat16` as `uint16` bits) and sparse CSR (`uint32` pointers/indices, `float32` values) |
+| Vector modalities | Dense (`float32`, `float16`, `bfloat16` as `uint16` bits), bit-packed `binary` (`uint8`), and sparse CSR (`uint32` pointers/indices, `float32` values) |
 | CLI entry points | `pyvsag` (`pyvsag analyze`, `pyvsag eval`), `pyvsag-analyze-index`, `pyvsag-eval` |
 | Related | [Installation](installation.md), [5-Minute Quickstart](quickstart.md), [Online Optimization and Diagnostics](../tuning/diagnostics.md) |
 
@@ -9208,10 +9345,10 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 | `knn_search_with_statistics(...)` | `(ndarray, ndarray, str \| list[str])` | Runs dense or sparse `knn_search` and appends per-query search statistics JSON (`str` for dense, `list[str]` for sparse). |
 | `range_search(point, threshold, parameters)` | `(ndarray, ndarray)` | Returns 1D `(ids, distances)` arrays for all vectors within distance `threshold` of one dense query. |
 | `range_search_with_statistics(point, threshold, parameters)` | `(ndarray, ndarray, str)` | Runs `range_search` and appends the search statistics JSON string. |
-| `calc_distances_by_id(query, ids)` | `ndarray` | Computes `float32` distances from one 1D dense `float32` query to 1D `ids` (`NaN` for missing or deleted IDs). |
+| `calc_distances_by_id(query, ids)` | `ndarray` | Computes `float32` distances from one 1D dense `float32` query (packed `uint8` for `binary`) to 1D `ids` (`NaN` for missing or deleted IDs). |
 | `cal_distance_by_id(query, ids)` | `ndarray` | Legacy alias for `calc_distances_by_id(query, ids)`. |
 | `save(filename)` | `None` | Writes the index to `filename` in native VSAG stream format; raises `OSError` on file I/O failure. |
-| `load(filename)` | `None` | Deserializes `filename` into an `Index` constructed with matching parameters; raises `OSError` on file I/O failure. |
+| `load(filename)` | `None` | Deserializes `filename` into an `Index` constructed with matching parameters; raises `OSError` on file I/O failure. A `binary` index then sizes its queries by the saved dimension. |
 | `get_num_elements()` | `int` | Returns the number of vectors currently stored in the index. |
 | `get_memory_usage()` | `int` | Returns the current index memory footprint in bytes. |
 | `check_id_exist(id)` | `bool` | Returns `True` if `id` currently exists in the index. |
@@ -9224,7 +9361,7 @@ Operation notes:
 
 - **No separate `train()` method:** `pyvsag.Index` trains and inserts vectors together inside `build(...)`. Callers that need standalone `Train` followed by incremental `Add` batches should use the [C++ API](../api/) or `vsag_index_train` in the [C API](c_api.md).
 - **Capabilities outside `pyvsag`:** ID/attribute filter objects, extra-info payloads, iterator search, in-place ID/vector updates, and multi-vector datasets (`simq` / `warp`) are currently exposed only in C++ (with data/callback ID filters also available in the [C API](c_api.md)).
-- **`calc_distances_by_id` input handling:** Unlike `build` and `knn_search`, `calc_distances_by_id` automatically converts strided 1D NumPy views to contiguous `float32` / `int64` arrays in logical order. Empty or wrong-dimension queries raise `VsagError`, while missing IDs yield `NaN` (check with `np.isnan`).
+- **`calc_distances_by_id` input handling:** Unlike `build` and `knn_search`, `calc_distances_by_id` automatically converts strided 1D NumPy views to contiguous `float32` / `int64` arrays in logical order. Empty or wrong-dimension queries raise `VsagError`, while missing IDs yield `NaN` (check with `np.isnan`). A `binary` index instead takes a contiguous `numpy.uint8` query of exactly `ceil(dim / 8)` bytes, never converts it, and raises `ValueError` for anything else.
 
 ## Dense NumPy and sparse CSR inputs
 
@@ -9233,6 +9370,7 @@ Operation notes:
 | `float32` | `numpy.float32` 1D array or row-major 2D `(num_elements, dim)` matrix |
 | `float16` | `numpy.float16` 1D array or row-major 2D `(num_elements, dim)` matrix |
 | `bfloat16` | `numpy.uint16` array holding raw 16-bit `bfloat16` bit patterns |
+| `binary` | `numpy.uint8` array of bit-packed vectors, packed MSB-first like `numpy.packbits`: 1D, or a row-major 2D `(num_elements, ceil(dim / 8))` matrix, where `dim` counts bits (see [Binary Vectors](../scenarios/binary_vector_search.md)) |
 | `sparse` | CSR arrays: `index_pointers` (`uint32`), `indices` (`uint32`), `values` (`float32`) |
 
 Validation rules:
@@ -9312,7 +9450,7 @@ print(stats["_analysis"]["status"], report["recall_query"])
 
 Key `analyze(...)` rules:
 
-- **Recall references:** Pass `base` (2D `float32` array or file path) to compute exact ground truth, or `groundtruth` (`(num_queries, >= k)` integer ID matrix, `(ids, distances)` tuple, or `.dev.gt` path). Use `save_groundtruth` to atomically persist generated ground truth to a regular file path.
+- **Recall references:** Pass `base` (2D `float32` array or file path) to compute exact ground truth, or `groundtruth` (`(num_queries, >= k)` integer ID matrix, `(ids, distances)` tuple, or `.dev.gt` path). Use `save_groundtruth` to atomically persist generated ground truth to a regular file path. A `binary` index takes bit-packed `numpy.uint8` queries and computes the exact Hamming reference from its own codes, so it does not use `base`; a base path is reported under `_analysis.skipped`.
 - **Missed-recall attribution:** Pass `missed_recall=True` (defaults: up to `100` queries, `20` detailed samples) or a dict with `enable`, `max_queries`, and `max_details`. Do not set `analyze.missed_recall` simultaneously inside `parameters`.
 - **Report language and `_analysis` envelope:** Pass `lang="zh"` to `build_report(...)` or `--lang zh` (or `VSAG_REPORT_LANG=zh`) on the CLI for Chinese report text. Every `get_stats()` and `analyze()` dict contains an `_analysis` block reporting `schema_version`, `analysis_type` (`"stats"` or `"search"`), `status` (`"complete"`, `"partial"`, or `"not_applicable"`), and `reference` (`"exact"`, `"approximate"`, or `"none"`).
 - **`Index.from_file` memory safety:** When reopening an `hgraph` snapshot, any file-backed IO paths (`buffer_io`, `mmap_io`, `async_io`, `uring_io`) in `build_parameter` are loaded into memory so diagnosis never mutates the producer's backing files.

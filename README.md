@@ -53,13 +53,13 @@ Full user documentation is published at **[vsag.io/docs/en/](https://vsag.io/doc
 
 | Index | Factory name | Tier | Modality & metrics | Primary workload |
 | --- | --- | --- | --- | --- |
-| [HGraph](./docs/docs/en/src/indexes/hgraph.md) | `"hgraph"` | **Tier 1** | Dense (`float32`/`float16`/`bfloat16`/`int8`; `l2`, `ip`, `cosine`) | Default proximity graph with quantized traversal, precise reorder, filtering, and online `Add` / `Remove`. |
+| [HGraph](./docs/docs/en/src/indexes/hgraph.md) | `"hgraph"` | **Tier 1** | Dense (`float32`/`float16`/`bfloat16`/`int8`; `l2`, `ip`, `cosine`) or [binary](./docs/docs/en/src/scenarios/binary_vector_search.md) (`hamming`) | Default proximity graph with quantized traversal, precise reorder, filtering, and online `Add` / `Remove`. |
 | [IVF](./docs/docs/en/src/indexes/ivf.md) | `"ivf"` | **Tier 1** | Dense (`float32`/`float16`/`bfloat16`; `l2`, `ip`, `cosine`) | Partitioned inverted lists (`kmeans`, `e_means`, `gno_imi`, optional CUDA training) for 100M+ tight-RAM and batch scans. |
 | [SINDI_V2](./docs/docs/en/src/indexes/sindi_v2.md) | `"sindi_v2"` | **Tier 1** | Sparse (`sparse`; `ip`) | Primary sparse inverted index for BM25 and learned sparse vectors across in-memory and disk I/O. |
 | [SIMQ](./docs/docs/en/src/indexes/simq.md) | `"simq"` | **Tier 1** | Multi-vector (`float32`/`float16`; `ip` MaxSim) | Two-stage representative-graph token routing plus MaxSim document reranking for ColBERT-style late interaction. |
 | [LazyHGraph](./docs/docs/en/src/indexes/lazy_hgraph.md) | `"lazy_hgraph"` | Tier 2 | Dense (`float32`/`float16`/`bfloat16`; `l2`, `ip`, `cosine`) | Starts small tables as exact flat scans and converts in place to `hgraph` at `transition_threshold`. |
 | [Pyramid](./docs/docs/en/src/indexes/pyramid.md) | `"pyramid"` | Tier 2 | Dense (`float32`/`float16`/`bfloat16`; `l2`, `ip`, `cosine`) | Multi-tenant and catalog search scoped by `/` hierarchical path prefixes ([guide](./docs/docs/en/src/scenarios/multi_tenant_search.md)). |
-| [BruteForce](./docs/docs/en/src/indexes/brute_force.md) / [WARP](./docs/docs/en/src/indexes/warp.md) | `"brute_force"`, `"warp"` | Tier 2 | Dense & Multi-vector | Exhaustive exact baselines for small collections and recall ground-truth evaluation. |
+| [BruteForce](./docs/docs/en/src/indexes/brute_force.md) / [WARP](./docs/docs/en/src/indexes/warp.md) | `"brute_force"`, `"warp"` | Tier 2 | Dense, Binary & Multi-vector | Exhaustive exact baselines for small collections and recall ground-truth evaluation. |
 | [SINDI (Legacy)](./docs/docs/en/src/indexes/sindi.md) | `"sindi"` | Tier 3 | Sparse (`sparse`; `ip`) | Legacy window-first in-memory sparse format retained for existing snapshots; use `"sindi_v2"` for new builds. |
 
 #### Quantization, Persistence & Tooling

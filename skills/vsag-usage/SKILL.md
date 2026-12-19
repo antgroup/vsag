@@ -1,6 +1,6 @@
 ---
 name: vsag-usage
-description: Build, search, filter, quantize, and persist vector indexes with VSAG in Python (pyvsag), C++17 (libvsag / vsag/vsag.h), C (vsag_c_api.h), or Node.js/TypeScript (npm vsag). Trigger whenever writing, reviewing, tuning, or debugging code or JSON configs for VSAG dense, sparse, multi-vector (ColBERT/MaxSim), or multi-tenant vector similarity search.
+description: Build, search, filter, quantize, and persist vector indexes with VSAG in Python (pyvsag), C++17 (libvsag / vsag/vsag.h), C (vsag_c_api.h), or Node.js/TypeScript (npm vsag). Trigger whenever writing, reviewing, tuning, or debugging code or JSON configs for VSAG dense, sparse, binary (Hamming), multi-vector (ColBERT/MaxSim), or multi-tenant vector similarity search.
 ---
 
 # VSAG Usage Guide (`vsag-usage`)
@@ -17,6 +17,7 @@ Use this skill whenever configuring or calling **VSAG** (`pyvsag`, C++17 `#inclu
 | Dense single-vector (partitioned / batch) | `"ivf"` | **Tier 1** | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C. Pick for `100M+` tight-RAM corpora (no graph edges) or high batch QPS (`buckets_count` ~ `sqrt(N)`–`4*sqrt(N)`). |
 | Dense tables starting tiny with growth | `"lazy_hgraph"` | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python. Exact flat scan below `transition_threshold`; promotes in place to `hgraph` automatically. |
 | Dense exact baseline / small tables | `"brute_force"` | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python, C, Node.js. 100% recall ground truth or small collections (`< 50K` rows). |
+| Bit-packed binary vectors | `"hgraph"`, `"brute_force"` | Tier 2 | `binary`; `hamming` | C++, Python, C. `dim` counts bits; rows are `ceil(dim / 8)` bytes in `np.packbits` order. `"hgraph"` is approximate, `"brute_force"` exact; omit quantization types. |
 | Sparse lexical / learned (`BM25`, `SPLADE`) | `"sindi_v2"` | **Tier 1** | `sparse`; `ip` (`1 - dot`) | C++, Python (CSR). Term-first inverted index in RAM or on SSD. **NEVER default to legacy `"sindi"`.** |
 | Multi-vector MaxSim (`ColBERT`, ANN) | `"simq"` | **Tier 1** | `float32`, `float16`; `ip` | C++ only (`Dataset::MultiVectors` / `Float16MultiVectors`). Two-stage representative graph (`coarse_k`) + MaxSim rerank (`rerank_k`). |
 | Multi-vector MaxSim (exact baseline) | `"warp"` | Tier 2 | `float32`, `float16`; `ip`, `l2` | C++ only (`Dataset::MultiVectors`). Exhaustive MaxSim scan for small corpora or ground truth. |
@@ -171,7 +172,7 @@ int main() {
    - `vsag::Dataset::Make()` defaults to **`Owner(true)`**, which frees attached vector, ID, `SparseVector`, `MultiVector`, and `AttributeSet` pointers with `delete[]` when `DatasetPtr` leaves scope. **NEVER** pass `std::vector::data()`, stack addresses, or slices of a shared pool without `->Owner(false)`. Returned `KnnSearch` / `RangeSearch` result `DatasetPtr`s already own and free their own buffers.
 
 4. **Metric distance polarity (`smaller = closer`, `"l2"` is squared)**:
-   - Results are always sorted ascending by distance: `"l2"` computes **squared** Euclidean distance (`L2Sqr`, no `sqrt`), so `RangeSearch` `radius` and `KnnSearch` root `"threshold"` must be **squared** (`r * r`); `"ip"` computes `1 - dot(q, x)` (negative when `dot > 1`); `"cosine"` computes `1 - cos_sim(q, x)`. `metric_type` is immutable after creation; `"sindi_v2"` and `"simq"` require `"ip"`.
+   - Results are always sorted ascending by distance: `"l2"` computes **squared** Euclidean distance (`L2Sqr`, no `sqrt`), so `RangeSearch` `radius` and `KnnSearch` root `"threshold"` must be **squared** (`r * r`); `"ip"` computes `1 - dot(q, x)` (negative when `dot > 1`); `"cosine"` computes `1 - cos_sim(q, x)`; `"hamming"` counts differing bits and goes only with `"dtype": "binary"`. `metric_type` is immutable after creation; `"sindi_v2"` and `"simq"` require `"ip"`.
 
 5. **`tl::expected<void, vsag::Error>` has NO `.value()`**:
    - Void methods (`Train`, `Serialize(ostream)`, `Serialize(WriteFuncType)`, `SerializeStreaming`, `Deserialize`, `DeserializeStreaming`, `ParallelDeserialize`, `UpdateAttribute`, `Merge`, `SetImmutable`) return `tl::expected<void, vsag::Error>`. Check `.has_value()` (or `if (!res)`) and inspect `.error().message` — **calling `.value()` fails to compile**. (`Build` and `Add` return `tl::expected<std::vector<int64_t>, vsag::Error>` listing rejected IDs.)
@@ -181,13 +182,13 @@ int main() {
    - **Footer segment/stream**: `Serialize` / `Deserialize` (`BinarySet`, `ReaderSet`, `iostream`, `ParallelDeserialize`) and `pyvsag` `save()` / `load()` (plus HGraph-only `pyvsag.Index.from_file()`). `Deserialize` and `pyvsag.load` require a pre-created **empty** index with matching parameters. Never cross-load across the two formats.
 
 7. **`ef_search >= k` and strict `pyvsag` NumPy dtypes/contiguity**:
-   - `"hgraph"`, `"lazy_hgraph"`, and `"pyramid"` require `ef_search >= k` (always pass `"hgraph": {"ef_search": ...}` on `"lazy_hgraph"` so post-promotion queries succeed). In `pyvsag`, dense vectors are zero-copy and must be C-contiguous with exact dtype (`np.float32`, `np.float16`, or `np.uint16` raw bits for `"bfloat16"`) and 1D `np.int64` `ids`.
+   - `"hgraph"`, `"lazy_hgraph"`, and `"pyramid"` require `ef_search >= k` (always pass `"hgraph": {"ef_search": ...}` on `"lazy_hgraph"` so post-promotion queries succeed). In `pyvsag`, dense vectors are zero-copy and must be C-contiguous with exact dtype (`np.float32`, `np.float16`, `np.uint16` raw bits for `"bfloat16"`, or packed `np.uint8` rows for `"binary"`) and 1D `np.int64` `ids`.
 
 8. **Train before `Add` on lossy quantizers & disk IO path safety**:
    - Trained quantizers (`sq8*`, `sq4*`, `pq`, `pqfs`, `rabitq`, `saq`) and `"ivf"` cannot call `Add` from empty until `Train(sample)` (`>= 512` vectors) or `Build(base)` runs (`pyvsag` has no standalone `train()` — call `build()` on an initial batch before `add()`). When building directly with disk-backed `precise_io_type`, set `"build_by_base": true` and unique `*_file_path` paths (never share default `"./default_file_path"`).
 
 ## 4. Validated JSON Recipes, Schemas & Online Docs
 
-- **Bundled Build & Search JSON templates**: read [`references/json-recipes.md`](references/json-recipes.md) for copy-ready configurations covering `hgraph`, `ivf`, `sindi_v2`, `simq`, `pyramid`, `lazy_hgraph`, `brute_force`, disk-backed `async_io`, RaBitQ `3+5` split, and `Attribute Filter` (discoverable via `pyvsag.get_skill_path()` or `pyvsag skill --path`).
+- **Bundled Build & Search JSON templates**: read [`references/json-recipes.md`](references/json-recipes.md) for copy-ready configurations covering `hgraph`, `ivf`, `sindi_v2`, `simq`, `pyramid`, `lazy_hgraph`, `brute_force`, disk-backed `async_io`, RaBitQ `3+5` split, `Attribute Filter`, and binary vectors (discoverable via `pyvsag.get_skill_path()` or `pyvsag skill --path`).
 - **Online AI context bundle & docs index**: `https://vsag.io/llms-core.txt` and `https://vsag.io/llms.txt`.
 - **JSON Schemas (Draft 2020-12)**: `https://vsag.io/docs/schemas/index-build.schema.json` and `https://vsag.io/docs/schemas/index-search.schema.json` (in-repo at `docs/schemas/`).
