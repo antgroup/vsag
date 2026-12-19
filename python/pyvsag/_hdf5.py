@@ -15,4 +15,11 @@
 """Conventions of the ann-benchmarks HDF5 dataset files shared by the subpackages."""
 
 #: Values of the ``distance`` attribute mapped to VSAG metric names.
-HDF5_METRICS = {"euclidean": "l2", "angular": "cosine", "ip": "ip", "l2": "l2", "cosine": "cosine"}
+HDF5_METRICS = {
+    "euclidean": "l2",
+    "angular": "cosine",
+    "ip": "ip",
+    "l2": "l2",
+    "cosine": "cosine",
+    "hamming": "hamming",
+}

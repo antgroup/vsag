@@ -2923,3 +2923,126 @@ def test_binary_hgraph_queries_from_npy_and_bvecs(tmp_path):
     )
     assert result.returncode != 0
     assert ".npy or .bvecs" in result.stderr
+
+
+BINARY_DIM = 100
+
+
+@pytest.fixture(scope="module")
+def binary_workdir(tmp_path_factory):
+    """A saved binary HGraph index with its base bits and the bits of a few queries."""
+    directory = tmp_path_factory.mktemp("analyze-cli-binary")
+    rng = np.random.default_rng(SEED)
+    base = rng.integers(0, 2, size=(COUNT, BINARY_DIM), dtype=np.uint8)
+    queries = rng.integers(0, 2, size=(QUERY_COUNT, BINARY_DIM), dtype=np.uint8)
+    packed = np.packbits(base, axis=1)
+    index = pyvsag.Index(
+        "hgraph",
+        {
+            "dtype": "binary",
+            "metric_type": "hamming",
+            "dim": BINARY_DIM,
+            "index_param": {"max_degree": 16, "ef_construction": 64},
+        },
+    )
+    index.build(packed, np.arange(COUNT, dtype=np.int64), COUNT, BINARY_DIM)
+    index.save(str(directory / "index.bin"))
+    np.save(str(directory / "base_bits.npy"), base)
+    np.save(str(directory / "query_bits.npy"), queries)
+    np.save(str(directory / "base.npy"), packed)
+    (directory / "base.bvecs").write_bytes(
+        b"".join(struct.pack("<i", row.size) + row.tobytes() for row in packed)
+    )
+    np.save(str(directory / "queries.npy"), np.packbits(queries, axis=1))
+    return directory
+
+
+def _binary_payload(result):
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["index"]["data_type"] == "binary"
+    assert payload["missed_recall"]["reference"] == {"type": "exact", "source": "index"}
+    assert "groundtruth_cache" not in payload["analysis_meta"]
+    return payload
+
+
+def test_binary_hgraph_samples_packed_base(binary_workdir, tmp_path):
+    # The packed rows of --base_path become the queries; the reference still comes from the codes,
+    # so the ground truth cache is neither read nor written.
+    env = {"XDG_CACHE_HOME": str(tmp_path / "cache")}
+    index = str(binary_workdir / "index.bin")
+    runs = [
+        _binary_payload(
+            _pyvsag("analyze", index, "-b", str(binary_workdir / name), "--sample", "20", env=env)
+        )
+        for name in ("base.npy", "base.bvecs", "base.npy")
+    ]
+    for payload in runs:
+        assert payload["analysis_meta"]["query_source"] == "base_sample"
+        assert payload["analysis_meta"]["sample_count"] == 20
+        assert "base_path" not in payload["analysis"]["_analysis"].get("skipped", {})
+        # Every sampled row is in the index, so its nearest neighbor is at distance 0.
+        assert _recall(payload) > 0
+    assert _stable_analysis(runs[0]) == _stable_analysis(runs[1]) == _stable_analysis(runs[2])
+    assert not list((tmp_path / "cache").rglob("*.gt"))
+
+    # One 0/1 value per byte is not a packed row.
+    result = _pyvsag("analyze", index, "-b", str(binary_workdir / "base_bits.npy"), env=env)
+    assert result.returncode != 0
+    assert "100-bit binary vectors take ceil(dim / 8) = 13 bytes" in result.stderr
+
+
+def test_binary_hgraph_base_next_to_queries_is_skipped(binary_workdir, tmp_path):
+    env = {"XDG_CACHE_HOME": str(tmp_path / "cache")}
+    query = ("-q", str(binary_workdir / "queries.npy"))
+    index = str(binary_workdir / "index.bin")
+    plain = _binary_payload(_pyvsag("analyze", index, *query, env=env))
+    for name in ("base.npy", "base_bits.npy"):
+        result = _pyvsag("analyze", index, *query, "-b", str(binary_workdir / name), env=env)
+        payload = _binary_payload(result)
+        assert "index codes" in payload["analysis"]["_analysis"]["skipped"]["base_path"]
+        assert _recall(payload) == _recall(plain)
+    assert not list((tmp_path / "cache").rglob("*.gt"))
+
+
+@pytest.mark.parametrize("stored", ["bool", "uint8", "float32"])
+def test_dataset_binary_index_packs_the_bits(binary_workdir, tmp_path, stored):
+    # ann-benchmarks stores one value per bit and normalized distances. The neighbors below are
+    # wrong on purpose: a binary index takes its exact reference from its own codes.
+    h5py = pytest.importorskip("h5py")
+    base = np.load(str(binary_workdir / "base_bits.npy")).astype(stored)
+    queries = np.load(str(binary_workdir / "query_bits.npy")).astype(stored)
+    path = str(tmp_path / "hamming.hdf5")
+    _write_hdf5(
+        h5py,
+        path,
+        base,
+        queries,
+        neighbors=np.zeros((QUERY_COUNT, GT_DEPTH), dtype=np.int32),
+        distances=np.full((QUERY_COUNT, GT_DEPTH), 0.5, dtype=np.float32),
+        distance="hamming",
+    )
+    index = str(binary_workdir / "index.bin")
+    result = _pyvsag("analyze", index, "-d", path)
+    payload = _binary_payload(result)
+    assert "warning:" not in result.stderr
+    plain = _binary_payload(_pyvsag("analyze", index, "-q", str(binary_workdir / "queries.npy")))
+    assert _recall(payload) == _recall(plain)
+    # Counts of differing bits, not the normalized distances of the file.
+    assert payload["analysis"]["avg_distance_query"] == plain["analysis"]["avg_distance_query"]
+    assert payload["missed_recall"]["missed_total"] == plain["missed_recall"]["missed_total"]
+
+
+def test_dataset_binary_index_rejects_other_layouts(binary_workdir, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    bits = np.load(str(binary_workdir / "query_bits.npy"))
+    index = str(binary_workdir / "index.bin")
+    for name, rows, message in (
+        ("values", bits * 2, "'test' must store one 0/1 value per bit"),
+        ("packed", np.packbits(bits, axis=1), "test dim 13 but the index dim is 100 (a binary"),
+    ):
+        path = str(tmp_path / (name + ".hdf5"))
+        _write_hdf5(h5py, path, rows, rows, distance="hamming")
+        result = _pyvsag("analyze", index, "-d", path)
+        assert result.returncode != 0
+        assert message in result.stderr

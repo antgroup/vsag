@@ -131,6 +131,8 @@ Native VSAG logs are routed to `stderr`, so piping `stdout` into `jq` is safe. O
 | `--format` / `--output` | `-f`, `-o` | `text`, `json`, `markdown`, or `html`. Inferred from `-o` extension, `text` on TTY, or `json` when piped (`json` in legacy CLI). |
 | `--lang` / `--quiet` | `-q` (legacy) | Report prose language (`en` or `zh`, fallback `VSAG_REPORT_LANG`; metric keys/codes stay English) and native logger toggle. |
 
+In `pyvsag analyze`, a `binary` index also accepts sampled and HDF5 queries: `--sample` draws packed rows from an `npy` or `bvecs` `--base-path`, and `--dataset` reads `test` with one 0/1 value per bit, the layout of ann-benchmarks Hamming datasets. Recall is measured against the exact reference from the index codes, not against the neighbors stored in the dataset.
+
 ### Python diagnosis and health reports
 
 [Python `pyvsag`](../guide/pyvsag.md) exposes the same HGraph diagnosis pipeline programmatically, plus `pyvsag.analyze.inspect_file` for reading footer metadata from any serialized index type:

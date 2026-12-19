@@ -131,6 +131,8 @@ VSAG 原生日志全部重定向至 `stderr`，因此可直接将 `stdout` 管�
 | `--format` / `--output` | `-f`、`-o` | `text`、`json`、`markdown` 或 `html`。默认按 `-o` 扩展名推断，无 `-o` 时终端为 `text`、管道为 `json`。 |
 | `--lang` / `--quiet` | `-q`（仅旧命令） | 报告文本语言（`en` 或 `zh`，回退 `VSAG_REPORT_LANG`；指标键名与规则 code 保持英文）及关闭原生日志。 |
 
+在 `pyvsag analyze` 中，`binary` 索引同样支持抽样查询与 HDF5 查询：`--sample` 从 `npy` 或 `bvecs` 格式的 `--base-path` 中抽取打包后的行；`--dataset` 读取 `test`，每个 bit 对应一个 0/1 值，与 ann-benchmarks 的 Hamming 数据集一致。召回率以索引编码给出的精确参照为准，不使用数据集中存储的近邻。
+
 ### Python 诊断接口与健康报告
 
 [Python `pyvsag`](../guide/pyvsag.md) 在代码层暴露了同一套 HGraph 诊断接口，并提供可读取任意 footer 序列化索引元数据的 `pyvsag.analyze.inspect_file`：
