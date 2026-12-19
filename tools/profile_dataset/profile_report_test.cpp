@@ -1111,6 +1111,20 @@ TEST_CASE("HTML report is self-contained, labeled and escaped", "[profile][html]
     CHECK(cards >= 20);
 }
 
+TEST_CASE("CLI prints help and version and succeeds", "[profile][cli]") {
+    for (const char* option : {"--help", "-h", "--version", "-v"}) {
+        CAPTURE(option);
+        std::string out;
+        std::string err;
+        CHECK(cli({option}, &out, &err) == 0);
+        CHECK_FALSE(out.empty());
+        CHECK(err.empty());
+    }
+    std::string help;
+    CHECK(cli({"--help"}, &help) == 0);
+    CHECK(count_occurrences(help, "--ai-max-tokens") > 0);
+}
+
 TEST_CASE("CLI writes reports, re-renders saved profiles and rejects bad input", "[profile][cli]") {
     TempDir dir;
     const auto data = dir.File("dense.hdf5");

@@ -309,13 +309,16 @@ print_summary(const JsonType& report, std::ostream& out) {
 int
 run_cli(int argc, char** argv, std::ostream& out, std::ostream& err, HttpTransport* transport) {
     argparse::ArgumentParser parser(
-        "profile_dataset", VSAG_VERSION, argparse::default_arguments::all, false);
+        "profile_dataset", VSAG_VERSION, argparse::default_arguments::all, false, out);
     add_arguments(parser);
     try {
         parser.parse_args(argc, argv);
     } catch (const std::exception& error) {
         err << "profile_dataset: " << error.what() << "\n" << parser;
         return EXIT_FAILURE_INPUT;
+    }
+    if (parser.is_used("--help") || parser.is_used("--version")) {
+        return EXIT_OK;  // parse_args has printed the text
     }
     try {
         ProfileOptions options;
