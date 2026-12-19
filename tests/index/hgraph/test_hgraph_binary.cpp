@@ -399,3 +399,91 @@ TEST_CASE("Binary HGraph statistics and search analysis", "[ft][binary][hgraph]"
                 "the search codes are lossless");
     }
 }
+
+TEST_CASE("Binary HGraph pages results with an iterator", "[ft][binary][hgraph]") {
+    // Each iterator call continues the previous one. With an ef_search that covers the whole
+    // index, the pages return the nearest neighbors in order and never repeat an id.
+    const int64_t dim = 65;
+    const int64_t page = 5;
+    const int64_t pages = 4;
+    auto data = make_data(dim, 1000, 3291);
+    auto index = create_index(
+        "hgraph", create_parameters(dim, {{"max_degree", 32}, {"ef_construction", 200}}));
+    REQUIRE(index->Build(base_dataset(data)).has_value());
+    REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_KNN_ITERATOR_FILTER_SEARCH));
+
+    const std::string search = R"({"hgraph": {"ef_search": 1000}})";
+    for (const int64_t q : {0, 17, 501}) {
+        const auto query = query_dataset(data.row(q), dim);
+        const auto exact = exact_distances(data, data.row(q), {});
+        vsag::IteratorContext* context = nullptr;
+        std::set<int64_t> seen;
+        std::vector<float> distances;
+        for (int64_t p = 0; p < pages; ++p) {
+            auto result = index->KnnSearch(
+                query, page, search, vsag::FilterPtr(nullptr), context, p + 1 == pages);
+            REQUIRE(result.has_value());
+            REQUIRE(result.value()->GetDim() == page);
+            for (int64_t r = 0; r < page; ++r) {
+                const auto id = result.value()->GetIds()[r];
+                REQUIRE(seen.insert(id).second);
+                REQUIRE(result.value()->GetDistances()[r] == exact.at(id));
+                distances.push_back(result.value()->GetDistances()[r]);
+            }
+        }
+        delete context;
+        // Ties are frequent among integer distances, so compare distances rather than ids.
+        std::vector<float> nearest;
+        for (const auto& [id, distance] : exact) {
+            nearest.push_back(distance);
+        }
+        std::sort(nearest.begin(), nearest.end());
+        nearest.resize(page * pages);
+        REQUIRE(distances == nearest);
+    }
+}
+
+TEST_CASE("Binary HGraph continues a search session", "[ft][binary][hgraph]") {
+    // Each Next continues the previous one. With an ef_search that covers the whole index, the
+    // batches return the nearest neighbors in order and never repeat an id.
+    const int64_t dim = 65;
+    const int64_t batch = 5;
+    const int64_t batches = 4;
+    auto data = make_data(dim, 1000, 3756);
+    auto index = create_index(
+        "hgraph", create_parameters(dim, {{"max_degree", 32}, {"ef_construction", 200}}));
+    REQUIRE(index->Build(base_dataset(data)).has_value());
+    REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_CONTINUE_SEARCH_SESSION));
+
+    const std::string search = R"({"hgraph": {"ef_search": 1000}})";
+    for (const int64_t q : {0, 17, 501}) {
+        const auto exact = exact_distances(data, data.row(q), {});
+        auto opened = index->OpenSearchSession(query_dataset(data.row(q), dim), batch, search);
+        REQUIRE(opened.has_value());
+        auto& session = opened.value();
+        std::set<int64_t> seen;
+        std::vector<float> distances;
+        for (int64_t b = 0; b < batches; ++b) {
+            REQUIRE(session->HasMore());
+            auto result = session->Next(static_cast<uint64_t>(batch));
+            REQUIRE(result.has_value());
+            REQUIRE(result.value()->GetDim() == batch);
+            for (int64_t r = 0; r < batch; ++r) {
+                const auto id = result.value()->GetIds()[r];
+                REQUIRE(seen.insert(id).second);
+                REQUIRE(result.value()->GetDistances()[r] == exact.at(id));
+                distances.push_back(result.value()->GetDistances()[r]);
+            }
+        }
+        session->Close();
+        REQUIRE_FALSE(session->HasMore());
+        // Ties are frequent among integer distances, so compare distances rather than ids.
+        std::vector<float> nearest;
+        for (const auto& [id, distance] : exact) {
+            nearest.push_back(distance);
+        }
+        std::sort(nearest.begin(), nearest.end());
+        nearest.resize(batch * batches);
+        REQUIRE(distances == nearest);
+    }
+}

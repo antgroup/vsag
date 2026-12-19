@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 
 import pyvsag
+import pyvsag.analyze
 
 SEARCH_PARAMS = json.dumps({"hgraph": {"ef_search": 200}})
 

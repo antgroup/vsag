@@ -231,3 +231,42 @@ TEST_CASE("Binary BruteForce add, remove and serialization", "[ft][binary][brute
         check_removed_distance(candidate, data, query.data(), removed);
     }
 }
+
+TEST_CASE("Binary BruteForce computes distances for several queries", "[ft][binary][bruteforce]") {
+    // The query rows are ceil(dim / 8) bytes apart (dim is no multiple of eight), and the ids are
+    // row-major: query q is compared with ids[q * candidates + j].
+    const int64_t dim = 65;
+    const int64_t queries = 3;
+    const int64_t candidates = 4;
+    auto data = make_data(dim, 200, 3757);
+    auto index = create_index("brute_force", create_parameters(dim));
+    REQUIRE(index->Build(base_dataset(data)).has_value());
+    REQUIRE(index->CheckFeature(vsag::IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID));
+
+    const int64_t first_query = 10;
+    std::vector<int64_t> rows;
+    std::vector<int64_t> ids;
+    for (int64_t q = 0; q < queries; ++q) {
+        for (int64_t j = 0; j < candidates; ++j) {
+            rows.push_back((q * 31 + j * 17 + 5) % data.count());
+            ids.push_back(data.ids[rows.back()]);
+        }
+    }
+    auto query = vsag::Dataset::Make();
+    query->NumElements(queries)->Dim(dim)->BinaryVectors(data.row(first_query))->Owner(false);
+    auto result = index->CalcDistancesById(query, ids.data(), candidates);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetNumElements() == queries);
+    REQUIRE(result.value()->GetDim() == candidates);
+    for (int64_t q = 0; q < queries; ++q) {
+        const auto* row = data.row(first_query + q);
+        for (int64_t j = 0; j < candidates; ++j) {
+            const auto i = q * candidates + j;
+            const auto expected = reference_hamming(row, data.row(rows[i]), dim);
+            REQUIRE(result.value()->GetDistances()[i] == expected);
+            auto single = index->CalcDistanceById(query_dataset(row, dim), ids[i]);
+            REQUIRE(single.has_value());
+            REQUIRE(single.value() == expected);
+        }
+    }
+}
