@@ -167,10 +167,12 @@ The allow list names every key path that the profiler writes, so a saved profile
 
 ## 9. AI prompt and response schema
 
-The request (prompt version `1`, temperature 0) has two messages:
+The request (prompt version `1`) has two messages:
 
 - **System**: role; rules (use only EVIDENCE; cite EVIDENCE keys exactly; recommendations are hypotheses to validate with `eval_performance`, no "guaranteed", "always optimal", "best possible" or "definitely"; sampled and simulated results are uncertain; use VSAG terms for indexes, quantizers, `tq_chain`, SINDI and search parameters; cover characteristics, effects, suggestions, uncertainty and missing measurements; reply with one JSON object); for `zh`, write the text in Simplified Chinese; then the response schema.
 - **User**: the evidence object, a flat map from report keys to values.
+
+The request sets no sampling parameters: current Claude models reject them with HTTP 400, and this section does not promise a deterministic text. The output limit (`--ai-max-tokens`) is sent as `max_completion_tokens` to OpenAI and Azure OpenAI, whose reasoning models reject `max_tokens`, and as `max_tokens` to every other endpoint. It covers the thinking of models that think before they answer; when a reply stops at this limit and fails validation, the message names the option to raise. A refusal is reported as one.
 
 Response schema:
 

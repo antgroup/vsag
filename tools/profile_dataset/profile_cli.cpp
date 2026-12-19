@@ -252,6 +252,7 @@ add_arguments(argparse::ArgumentParser& parser) {
         .help("retries after transport errors, HTTP 429 and 5xx, at most 10");
     parser.add_argument("--ai-max-tokens")
         .default_value(ai_defaults.max_output_tokens)
+        .help("output limit of one reply in tokens, including a model's thinking")
         .scan<'u', uint64_t>();
     parser.add_argument("--ai-language")
         .default_value(environment_or("VSAG_PROFILE_AI_LANGUAGE", ai_defaults.language))

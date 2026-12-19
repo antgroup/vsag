@@ -505,6 +505,101 @@ TEST_CASE("Anthropic provider uses the Messages API", "[profile][ai]") {
     check_private(transport.requests[0].body);
 }
 
+TEST_CASE("Requests use the fields that current models accept", "[profile][ai]") {
+    ScopedEnv key(TEST_KEY_ENV, TEST_KEY);
+    struct Case {
+        std::string provider;
+        std::string endpoint;  ///< empty: the provider's own API
+        std::string limit_field;
+    };
+    const std::vector<Case> cases = {
+        {"openai", "", "max_completion_tokens"},
+        {"openai", "https://API.OpenAI.com/v1", "max_completion_tokens"},
+        {"openai", "https://eu.api.openai.com/v1", "max_completion_tokens"},
+        {"openai", "https://unit.openai.azure.com/openai/v1", "max_completion_tokens"},
+        {"openai", "https://api.openai.com.example.com/v1", "max_tokens"},
+        {"openai", "https://llm.example.com/v1", "max_tokens"},
+        {"openai", "http://127.0.0.1:11434/v1", "max_tokens"},
+        {"anthropic", "", "max_tokens"},
+    };
+    for (const auto& expected : cases) {
+        CAPTURE(expected.provider, expected.endpoint);
+        MockTransport transport;
+        transport.responses = {HttpResponse{400, "{}", ""}};
+        AiOptions options = openai_options();
+        options.provider = expected.provider;
+        options.endpoint = expected.endpoint;
+        options.max_output_tokens = 1234;
+        std::ostringstream warnings;
+        run_ai_analysis(dense_report(), options, transport, warnings);
+        REQUIRE(transport.requests.size() == 1);
+        const JsonType body = JsonType::parse(transport.requests[0].body);
+        REQUIRE(body.contains(expected.limit_field));
+        CHECK(body[expected.limit_field] == 1234);
+        CHECK(body.contains("max_tokens") != body.contains("max_completion_tokens"));
+        CHECK_FALSE(body.contains("temperature"));
+    }
+}
+
+TEST_CASE("Replies without a complete answer say why", "[profile][ai]") {
+    ScopedEnv key(TEST_KEY_ENV, TEST_KEY);
+    const std::string reply = valid_reply("splits.train.norms.summary.p50");
+    const std::string half = reply.substr(0, reply.size() / 2);
+    const auto openai = [](const JsonType& content, const JsonType& reason) {
+        return JsonType{{"choices",
+                         JsonType::array({JsonType{{"message", JsonType{{"content", content}}},
+                                                   {"finish_reason", reason}}})}};
+    };
+    const auto anthropic = [](const JsonType& blocks, const JsonType& reason) {
+        return JsonType{{"content", blocks}, {"stop_reason", reason}};
+    };
+    const auto text = [](const std::string& value) {
+        return JsonType{{"type", "text"}, {"text", value}};
+    };
+    const JsonType thinking = JsonType{{"type", "thinking"}, {"thinking", "..."}};
+    const auto run = [](const std::string& provider, const JsonType& envelope) {
+        MockTransport transport;
+        transport.responses = {HttpResponse{200, envelope.dump(), ""}};
+        AiOptions options = openai_options();
+        options.provider = provider;
+        options.max_output_tokens = 1234;
+        std::ostringstream warnings;
+        return run_ai_analysis(dense_report(), options, transport, warnings);
+    };
+    const auto message = [](const JsonType& section) {
+        CHECK(section["status"] == "invalid_response");
+        return section["message"].get<std::string>();
+    };
+
+    const std::string limit = "output limit of 1234 tokens; raise --ai-max-tokens";
+    CHECK_THAT(message(run("openai", openai(half, "length"))), ContainsSubstring(limit));
+    // The whole limit went into thinking: no text at all.
+    CHECK_THAT(message(run("openai", openai(nullptr, "length"))), ContainsSubstring(limit));
+    CHECK_THAT(
+        message(run("anthropic", anthropic(JsonType::array({thinking, text(half)}), "max_tokens"))),
+        ContainsSubstring(limit));
+    CHECK_THAT(message(run("anthropic", anthropic(JsonType::array({thinking}), "max_tokens"))),
+               ContainsSubstring(limit));
+
+    const std::string declined = "the model declined the request";
+    JsonType refusal = openai(nullptr, "stop");
+    refusal["choices"][0]["message"]["refusal"] = "I cannot help with that.";
+    CHECK(message(run("openai", refusal)) == declined);
+    CHECK(message(run("anthropic", anthropic(JsonType::array(), "refusal"))) == declined);
+
+    // Other incomplete replies blame neither, and complete ones still pass.
+    for (const JsonType& envelope : {openai(half, nullptr), openai(nullptr, "stop")}) {
+        const std::string other = message(run("openai", envelope));
+        CHECK(other.find("--ai-max-tokens") == std::string::npos);
+        CHECK(other.find(declined) == std::string::npos);
+    }
+    JsonType complete = openai(reply, "stop");
+    complete["choices"][0]["message"]["refusal"] = nullptr;
+    CHECK(run("openai", complete)["status"] == "ok");
+    CHECK(run("anthropic",
+              anthropic(JsonType::array({thinking, text(reply)}), "end_turn"))["status"] == "ok");
+}
+
 TEST_CASE("Provider failures degrade to warnings and never leak the key", "[profile][ai]") {
     ScopedEnv key(TEST_KEY_ENV, TEST_KEY);
     std::ostringstream warnings;

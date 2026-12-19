@@ -49,11 +49,12 @@ struct AiOptions {
     std::string auth_header{"Authorization"};
     /// Wall-clock limit of one attempt (at most 3600). The whole step, retry delays included,
     /// ends within (max_retries + 1) x timeout_seconds.
-    double timeout_seconds{60.0};
+    double timeout_seconds{300.0};
     /// At most 10.
     uint64_t max_retries{1};
     double retry_delay_seconds{1.0};
-    uint64_t max_output_tokens{2048};
+    /// Limit of one reply. Models that think before they answer count the thinking as well.
+    uint64_t max_output_tokens{8192};
     /// Language of the generated text: "en" or "zh".
     std::string language{"en"};
     /// Send the dataset file name (off by default; paths are never sent).
@@ -78,7 +79,7 @@ struct HttpRequest {
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
     /// Wall-clock limit for the whole exchange: connect, send and receive.
-    double timeout_seconds{60.0};
+    double timeout_seconds{300.0};
     /// The transfer stops as soon as the body would exceed this many bytes.
     uint64_t max_response_bytes{1ULL << 20U};
 };

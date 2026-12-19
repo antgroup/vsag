@@ -243,7 +243,8 @@ An AI provider can turn the aggregate metrics into findings and into hypotheses 
 | `--ai-api-key-env` | | `VSAG_PROFILE_AI_API_KEY` | Name of the environment variable that holds the key |
 | `--ai-auth-header` | | `Authorization` | Header for the key. `Authorization` sends `Bearer <key>`; any other name, such as `api-key` for Azure OpenAI, sends the key alone. |
 | `--ai-language` | `VSAG_PROFILE_AI_LANGUAGE` | `en` | Language of the generated text: `en` or `zh` |
-| `--ai-timeout` | | `60` | Time limit of one attempt in seconds, at most 3600 |
+| `--ai-max-tokens` | | `8192` | Output limit of one reply; it includes the thinking of models that think before they answer |
+| `--ai-timeout` | | `300` | Time limit of one attempt in seconds, at most 3600 |
 | `--ai-retries` | | `1` | Retries after network errors, HTTP 429, and HTTP 5xx, at most 10 |
 | `--ai-dry-run`, `--ai-request-out` | | | Build the request without sending it, and save its body to a file |
 | `--ai-output` | | | Also write the `ai_analysis` section to a separate file |
@@ -253,7 +254,7 @@ An AI provider can turn the aggregate metrics into findings and into hypotheses 
 # OpenAI, or a compatible service with --ai-endpoint
 export VSAG_PROFILE_AI_API_KEY=...        # never pass the key as an argument
 ./build-release/tools/profile_dataset/profile_dataset -d /tmp/data/sift-128-euclidean.hdf5 \
-    --ai-provider openai --ai-model gpt-4o-mini
+    --ai-provider openai --ai-model gpt-5.4-mini
 
 # A local model served by Ollama: no key, and no data leaves the machine
 ./build-release/tools/profile_dataset/profile_dataset -d /tmp/data/sift-128-euclidean.hdf5 \
@@ -265,13 +266,14 @@ export VSAG_PROFILE_AI_API_KEY=...        # never pass the key as an argument
 
 # Interpret a saved report in Chinese, without reading the dataset again
 ./build-release/tools/profile_dataset/profile_dataset --from-profile sift-128-euclidean.profile.json \
-    --ai-provider anthropic --ai-model claude-sonnet-4-5 --ai-language zh
+    --ai-provider anthropic --ai-model claude-sonnet-5-5 --ai-language zh
 ```
 
 - **API keys**: the tool reads the key only from the environment variable that `--ai-api-key-env` names. No option takes a key, so it does not reach the shell history or the process list. The key is sent only in the request header and is removed from every message and report.
 - **Endpoints**: the tool checks the URL before it starts to profile. Write an IPv6 address in brackets (`http://[::1]:8000/v1`). An `https://` endpoint needs OpenSSL 3 at build time (`apt install libssl-dev`); without it, the tool reports that only `http://` works.
+- **Azure OpenAI**: use the v1 endpoint, `https://<resource>.openai.azure.com/openai/v1`. Dated API versions before `2024-09-01-preview` do not accept `max_completion_tokens`, the field in which the tool sends the output limit.
 - **Proxies**: the tool honors `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY`. A proxy must be an `http://` URL; any other value stops the request with an error. Loopback endpoints never use a proxy.
-- **Time limit**: all attempts and the delays between them end within (retries + 1) x timeout. An invalid endpoint or proxy setting is not retried.
+- **Time limit**: all attempts and the delays between them end within (retries + 1) x timeout, which is 10 minutes with the defaults. An invalid endpoint or proxy setting is not retried.
 
 ### What is sent
 
@@ -289,7 +291,7 @@ The model must answer with one JSON object that holds a summary, findings, recom
 | `ai_analysis.status` | Meaning |
 | --- | --- |
 | `ok` | At least one finding or recommendation passed the checks |
-| `invalid_response` | The reply is malformed or incomplete, or no item is valid |
+| `invalid_response` | The reply is malformed or incomplete, the model declined the request, or no item is valid |
 | `failed` | A setting is invalid, or the provider is unreachable, returned an error, or sent more than 1 MiB |
 | `dry_run` | The request was built but not sent |
 

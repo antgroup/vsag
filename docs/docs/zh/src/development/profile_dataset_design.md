@@ -164,10 +164,12 @@ JSON 报告：input、config、splits、cross_split、ground_truth、labels、
 
 ## 9. AI 提示与响应结构
 
-请求（提示版本 `1`，温度 0）包含两条消息：
+请求（提示版本 `1`）包含两条消息：
 
 - **System**：角色；规则（只使用 EVIDENCE；准确引用 EVIDENCE 字段；建议是需要用 `eval_performance` 验证的假设，不得使用 “guaranteed”、“always optimal”、“best possible”、“definitely” 等措辞；采样与模拟结果存在不确定性；使用 VSAG 的索引、量化器、`tq_chain`、SINDI 与检索参数术语；覆盖特征、影响、建议、不确定性和缺失的测量；只返回一个 JSON 对象）；`zh` 时要求以简体中文撰写文本；随后是响应结构。
 - **User**：证据对象，即从报告字段到取值的扁平映射。
+
+请求不设置任何采样参数：现役 Claude 型号会以 HTTP 400 拒绝它们，而且这部分文字本来就不保证确定性。输出上限（`--ai-max-tokens`）发往 OpenAI 与 Azure OpenAI 时使用 `max_completion_tokens`（它们的推理模型会拒绝 `max_tokens`），发往其他端点时使用 `max_tokens`。对先思考再回答的模型，上限包含思考内容；回复因达到上限而未通过校验时，提示中会写明应调大的选项。模型拒绝请求时，提示也会如实说明。
 
 响应结构：
 

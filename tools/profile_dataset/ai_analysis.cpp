@@ -735,19 +735,66 @@ display_endpoint(const std::string& url) {
     return query == std::string::npos ? url : url.substr(0, query);
 }
 
-std::string
-reply_text(const std::string& provider, const std::string& body) {
+/// Request field that limits the reply. OpenAI and Azure OpenAI replaced max_tokens, which their
+/// reasoning models reject, by max_completion_tokens; compatible servers know max_tokens.
+const char*
+output_limit_field(const std::string& url) {
+    HttpUrl parsed;
+    std::string error;
+    if (!parse_http_url(url, parsed, error)) {
+        return "max_tokens";
+    }
+    const std::string host = lowercase(parsed.host);
+    const bool openai = host == "api.openai.com" || host.ends_with(".api.openai.com") ||
+                        host.ends_with(".openai.azure.com");
+    return openai ? "max_completion_tokens" : "max_tokens";
+}
+
+/// How the model ended its reply.
+enum class ReplyEnd {
+    FINISHED = 0,
+    OUTPUT_LIMIT,
+    REFUSED,
+};
+
+struct ProviderReply {
+    std::string text;
+    ReplyEnd end{ReplyEnd::FINISHED};
+};
+
+ProviderReply
+read_reply(const std::string& provider, const std::string& body) {
+    const auto equals = [](const JsonType& object, const char* key, const char* value) {
+        return object.contains(key) && object[key] == value;
+    };
     const JsonType parsed = JsonType::parse(body);
+    ProviderReply reply;
     if (provider == "anthropic") {
-        std::string text;
+        if (equals(parsed, "stop_reason", "max_tokens")) {
+            reply.end = ReplyEnd::OUTPUT_LIMIT;
+        } else if (equals(parsed, "stop_reason", "refusal")) {
+            reply.end = ReplyEnd::REFUSED;
+        }
         for (const auto& block : parsed.at("content")) {
             if (block.value("type", "") == "text") {
-                text += block.at("text").get<std::string>();
+                reply.text += block.at("text").get<std::string>();
             }
         }
-        return text;
+        return reply;
     }
-    return parsed.at("choices").at(0).at("message").at("content").get<std::string>();
+    const JsonType& choice = parsed.at("choices").at(0);
+    const JsonType& message = choice.at("message");
+    if (equals(choice, "finish_reason", "length")) {
+        reply.end = ReplyEnd::OUTPUT_LIMIT;
+    } else if (message.contains("refusal") && message["refusal"].is_string()) {
+        reply.end = ReplyEnd::REFUSED;
+    }
+    // The content is null when the model declined or spent the whole limit on thinking.
+    const JsonType& content = message.at("content");
+    if (reply.end == ReplyEnd::FINISHED || !content.is_null()) {
+        reply.text = content.get<std::string>();
+    }
+    return reply;
 }
 
 }  // namespace
@@ -1031,20 +1078,19 @@ run_ai_analysis(const JsonType& report,
         uint64_t dropped_keys = 0;
         const JsonType evidence = build_evidence(report, options.include_file_name, &dropped_keys);
         const JsonType prompt = build_prompt(evidence, options.language);
+        // No sampling parameters: current Claude models reject them with HTTP 400.
         JsonType body;
         if (options.provider == "anthropic") {
             body = JsonType{
                 {"model", options.model},
                 {"max_tokens", options.max_output_tokens},
-                {"temperature", 0},
                 {"system", prompt["system"]},
                 {"messages",
                  JsonType::array({JsonType{{"role", "user"}, {"content", prompt["user"]}}})}};
         } else {
             body = JsonType{
                 {"model", options.model},
-                {"temperature", 0},
-                {"max_tokens", options.max_output_tokens},
+                {output_limit_field(url), options.max_output_tokens},
                 {"messages",
                  JsonType::array({JsonType{{"role", "system"}, {"content", prompt["system"]}},
                                   JsonType{{"role", "user"}, {"content", prompt["user"]}}})}};
@@ -1129,17 +1175,18 @@ run_ai_analysis(const JsonType& report,
             throw ProfileError("provider returned HTTP " + std::to_string(response.status) + ": " +
                                truncate(response.body, MAX_ERROR_TEXT));
         }
-        std::string text;
+        ProviderReply reply;
         try {
             // JSON escapes can hide a key from the redaction of the raw body; redact the
             // decoded text as well.
-            text = redact(reply_text(options.provider, response.body), key);
+            reply = read_reply(options.provider, response.body);
+            reply.text = redact(reply.text, key);
         } catch (const std::exception&) {
             section["status"] = "invalid_response";
             throw ProfileError("provider response does not follow the " + options.provider +
                                " API format");
         }
-        AiValidation validation = validate_ai_response(text, evidence);
+        AiValidation validation = validate_ai_response(reply.text, evidence);
         section["rejected_items"] = validation.rejected;
         if (!validation.ok) {
             section["status"] = "invalid_response";
@@ -1148,6 +1195,14 @@ run_ai_analysis(const JsonType& report,
                 errors.push_back(error);
             }
             section["validation_errors"] = errors;
+            if (reply.end == ReplyEnd::REFUSED) {
+                throw ProfileError("the model declined the request");
+            }
+            if (reply.end == ReplyEnd::OUTPUT_LIMIT) {
+                throw ProfileError("the model reply stopped at the output limit of " +
+                                   std::to_string(options.max_output_tokens) +
+                                   " tokens; raise --ai-max-tokens");
+            }
             throw ProfileError("model reply failed validation: " + validation.errors.front());
         }
         section["status"] = "ok";

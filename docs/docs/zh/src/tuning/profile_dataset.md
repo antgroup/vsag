@@ -243,7 +243,8 @@ AI 服务可以把聚合指标整理成发现，以及有待基准测试验证�
 | `--ai-api-key-env` | | `VSAG_PROFILE_AI_API_KEY` | 保存密钥的环境变量名 |
 | `--ai-auth-header` | | `Authorization` | 携带密钥的请求头。`Authorization` 发送 `Bearer <key>`；其他名称（如 Azure OpenAI 的 `api-key`）只发送密钥本身。 |
 | `--ai-language` | `VSAG_PROFILE_AI_LANGUAGE` | `en` | 生成文本的语言：`en` 或 `zh` |
-| `--ai-timeout` | | `60` | 单次尝试的时限（秒），最多 3600 |
+| `--ai-max-tokens` | | `8192` | 单次回复的输出上限；对先思考再回答的模型，思考内容也计算在内 |
+| `--ai-timeout` | | `300` | 单次尝试的时限（秒），最多 3600 |
 | `--ai-retries` | | `1` | 遇到网络错误、HTTP 429 或 5xx 时的重试次数，最多 10 |
 | `--ai-dry-run`、`--ai-request-out` | | | 只构建请求而不发送，并把请求体保存到文件 |
 | `--ai-output` | | | 另外把 `ai_analysis` 部分写入单独的文件 |
@@ -253,7 +254,7 @@ AI 服务可以把聚合指标整理成发现，以及有待基准测试验证�
 # OpenAI；兼容服务请加上 --ai-endpoint
 export VSAG_PROFILE_AI_API_KEY=...        # 不要把密钥作为参数传入
 ./build-release/tools/profile_dataset/profile_dataset -d /tmp/data/sift-128-euclidean.hdf5 \
-    --ai-provider openai --ai-model gpt-4o-mini
+    --ai-provider openai --ai-model gpt-5.4-mini
 
 # 由 Ollama 提供的本地模型：无需密钥，数据不离开本机
 ./build-release/tools/profile_dataset/profile_dataset -d /tmp/data/sift-128-euclidean.hdf5 \
@@ -265,13 +266,14 @@ export VSAG_PROFILE_AI_API_KEY=...        # 不要把密钥作为参数传入
 
 # 用中文解读已保存的报告，不再读取数据集
 ./build-release/tools/profile_dataset/profile_dataset --from-profile sift-128-euclidean.profile.json \
-    --ai-provider anthropic --ai-model claude-sonnet-4-5 --ai-language zh
+    --ai-provider anthropic --ai-model claude-sonnet-5-5 --ai-language zh
 ```
 
 - **API 密钥**：工具只从 `--ai-api-key-env` 指定的环境变量读取密钥。没有任何选项接收密钥，因此它不会出现在 shell 历史或进程列表中。密钥只放在请求头里，并会从所有消息和报告中去除。
 - **端点**：工具在开始分析之前检查 URL。IPv6 地址要写在方括号里（`http://[::1]:8000/v1`）。`https://` 端点要求构建时有 OpenSSL 3（`apt install libssl-dev`）；如果没有，工具会提示只能使用 `http://`。
+- **Azure OpenAI**：请使用 v1 端点 `https://<resource>.openai.azure.com/openai/v1`。工具用 `max_completion_tokens` 字段发送输出上限，早于 `2024-09-01-preview` 的 API 版本不接受该字段。
 - **代理**：支持 `HTTPS_PROXY`、`HTTP_PROXY` 和 `NO_PROXY`。代理必须是 `http://` URL，其他取值会使请求报错停止。本机回环端点从不使用代理。
-- **时限**：所有尝试及其间隔合计不超过（重试次数 + 1）x 时限。无效的端点或代理设置不会重试。
+- **时限**：所有尝试及其间隔合计不超过（重试次数 + 1）x 时限，按默认值计算是 10 分钟。无效的端点或代理设置不会重试。
 
 ### 发送的内容
 
@@ -289,7 +291,7 @@ export VSAG_PROFILE_AI_API_KEY=...        # 不要把密钥作为参数传入
 | `ai_analysis.status` | 含义 |
 | --- | --- |
 | `ok` | 至少有一条发现或建议通过校验 |
-| `invalid_response` | 回复格式错误或不完整，或没有任何有效条目 |
+| `invalid_response` | 回复格式错误或不完整、模型拒绝了请求，或没有任何有效条目 |
 | `failed` | 设置无效、服务不可达、服务返回错误，或回复超过 1 MiB |
 | `dry_run` | 已构建请求但未发送 |
 
