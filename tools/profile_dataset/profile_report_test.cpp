@@ -580,6 +580,23 @@ TEST_CASE("Ground truth with repeated ids or non-finite distances is reported",
     CHECK(has_signal(report, "ground_truth.non_finite_distances"));
 }
 
+TEST_CASE("Squared euclidean ground-truth distances are reported", "[profile][report]") {
+    TempDir dir;
+    const auto path = dir.File("squared_distances.hdf5");
+    make_dense_fixture(path);
+    edit_ground_truth(path, [](std::vector<int64_t>&, std::vector<float>& values) {
+        for (auto& value : values) {
+            value *= value;
+        }
+    });
+    const JsonType report = profile_dataset(small_options(path), nullptr);
+    CHECK(at(report, "ground_truth.distance_recall_at_k") == 1.0);
+    CHECK(at(report, "ground_truth.best_matching_distance_convention") == "squared euclidean");
+    CHECK(at(report, "ground_truth.best_convention_mean_relative_error").get<double>() < 1e-3);
+    CHECK(has_signal(report, "ground_truth.squared_distances"));
+    CHECK_FALSE(has_signal(report, "ground_truth.distance_convention"));
+}
+
 TEST_CASE("Ground-truth ties are judged at the scale of the distances", "[profile][report]") {
     TempDir dir;
     // Query 0 against rows 0, 0.001 and 0.002: the stored neighbor 2 (squared distance 4e-6)

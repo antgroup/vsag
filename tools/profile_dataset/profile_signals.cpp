@@ -479,8 +479,8 @@ derive_signals(const JsonType& report) {
                s.String("ground_truth.best_matching_distance_convention") == "squared euclidean") {
         s.Add("ground_truth.squared_distances",
               "notice",
-              "Stored /distances are squared L2, while dataset_format.md documents euclidean as "
-              "sqrt(L2Sqr).",
+              "Stored /distances are squared L2, while eval_performance computes euclidean "
+              "distances as sqrt(L2Sqr).",
               {"ground_truth.best_matching_distance_convention"},
               "best convention == squared euclidean");
     }

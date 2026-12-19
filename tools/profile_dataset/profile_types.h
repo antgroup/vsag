@@ -48,7 +48,7 @@ enum class VectorKind {
 };
 
 /// Distances follow VSAG conventions: l2 is squared L2, ip is 1 - <x, y> and cosine is
-/// 1 - cos(x, y). See docs/docs/en/src/resources/metric_semantics.md.
+/// 1 - cos(x, y). See docs/docs/en/src/guide/core_concepts.md.
 enum class Metric {
     L2 = 0,
     IP,

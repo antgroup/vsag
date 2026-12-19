@@ -26,7 +26,7 @@
 
 namespace vsag::dataset_profile {
 
-// Readers for the HDF5 layouts documented in docs/docs/en/src/resources/dataset_format.md.
+// Readers for the HDF5 layouts documented in docs/docs/en/src/tuning/autotune_and_eval.md.
 // Unlike EvalDataset::Load they stream bounded row ranges, so profiling memory does not grow
 // with the file size, and they treat ground truth as optional.
 
