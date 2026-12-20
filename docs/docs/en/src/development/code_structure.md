@@ -1,44 +1,48 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # Code Structure
 
-This page gives a quick tour of the VSAG repository layout.
+This page maps the top-level directories, internal C++ subsystems, and default build trees in the VSAG repository.
 
 ## Top-Level Directories
 
 | Path | Contents |
-|------|----------|
-| `include/vsag/` | Public C++ headers (`index.h`, `engine.h`, `resource.h`, `constants.h`, ...) |
-| `src/` | Core implementation and unit tests |
-| `tests/` | Functional tests (Catch2) |
-| `examples/cpp/` | C++ end-to-end examples |
-| `examples/python/` | Python examples |
-| `python/` | `pyvsag`: the pure-Python cffi layer and wheel packaging |
-| `typescript/` | Node.js / TypeScript bindings (npm package `vsag`) |
-| `tools/` | Utilities such as `eval_performance`, `analyze_index` (deprecated; use the HGraph-only pip CLI `pyvsag-analyze-index` for HGraph indexes, and the C++ tool for other index types until removal), `check_compatibility` |
-| `extern/` | Third-party dependencies (do not modify unless necessary) |
-| `docs/` | Documentation (this site) and blog posts |
-| `cmake/` | CMake modules |
+| --- | --- |
+| `include/vsag/` | Public C++17 and C ABI headers (`index.h`, `engine.h`, `dataset.h`, `resource.h`, `constants.h`, `vsag_c_api.h`) |
+| `src/` | Core C++ implementation and colocated unit tests (`*_test.cpp`) |
+| `tests/` | Catch2 functional, regression, compatibility, C client, Python, and Node.js test suites |
+| `examples/cpp/` | Runnable C++ examples |
+| `examples/python/` | Runnable Python examples |
+| `python/` | `pyvsag` Python package (cffi bindings and wheel packaging) |
+| `typescript/`, `node_bindings/` | Node.js and TypeScript bindings (npm package `vsag`) |
+| `lite/` | Standalone C++17 `VSAG Lite` subset |
+| `tools/` | Evaluation and compatibility utilities (`eval_performance`, `check_compatibility`) |
+| `extern/` | Third-party CMake dependency recipes (do not modify unless updating dependencies) |
+| `cmake/`, `scripts/`, `docker/` | CMake modules, build/test/release helper scripts, and container images |
+| `docs/` | Website documentation (`docs/docs/{en,zh}/src/`), blog posts, JSON schemas, and agent guides |
 
-## Core Subsystems (inside `src/`)
+## Core Subsystems (`src/`)
 
-- **index**: concrete index implementations (HGraph, IVF, Pyramid, SINDI, and others).
-- **quantization**: FP32 / FP16 / BF16 / SQ4 / SQ8 / PQ quantizers with SIMD dispatch.
-- **graph**: shared graph data structures used by HGraph and other graph-based indexes.
-- **storage**: binary/reader sets, streaming serialization.
-- **allocator / thread pool**: user-pluggable resource management.
-- **simd**: cascaded SIMD dispatch for x86_64 and AArch64.
+- **`src/index/` and `src/algorithm/`**: public `Index` adapter (`IndexImpl<T>`) and concrete index algorithms (`hgraph`, `ivf`, `sindi_v2`, `simq`, `pyramid`, `lazy_hgraph`, `brute_force`, `warp`, and legacy `sindi`).
+- **`src/datacell/`**: modular storage cells for graph topology, inverted lists, vector codes, attributes, and extra info.
+- **`src/quantization/`**: dense and sparse quantizers (`fp32`, `fp16`, `bf16`, `sq8`, `sq8_uniform`, `sq4_uniform`, `rabitq`, `pq`, `pqfs`, `saq`) and vector transforms.
+- **`src/simd/`**: runtime-dispatched SIMD distance and quantization kernels for x86_64 and AArch64.
+- **`src/attr/` and `src/impl/`**: attribute inverted indexes, filter evaluation, allocators, thread pools, clustering, and graph utilities.
+- **`src/io/` and `src/storage/`**: memory and disk I/O backends (`memory_io`, `buffer_io`, `async_io`, `uring_io`) plus serialization readers and writers.
+- **`src/factory/`**: index registry, common parameter parsing, and factory creators.
 
 ## Naming Conventions
 
-- Public API: `vsag` namespace, in `include/vsag/`.
-- Implementation: `src/`, same namespace unless the file explicitly needs otherwise.
-- File extension: `.cpp` (not `.cc`).
+- Public C++ APIs live in `include/vsag/` under the `vsag` namespace.
+- Implementation files live in `src/` under `vsag` unless an isolated module requires otherwise, and always use `.cpp` (never `.cc`).
+- See [C++ Coding Guide](coding_style.md) for formatting, naming, and `clang-tidy` rules.
 
 ## Build Artifacts
 
-`make debug` / `make release` / `make dev` produce build trees:
-
-- `build-debug/`
-- `build-release/`
-- `build-dev/`
-
-Each contains the test binaries, example executables, and libraries.
+- `make debug`, `make dev`, `make test`, `make asan`, and `make tsan` write debug build trees to `build/` (`DEBUG_BUILD_DIR`).
+- `make release` writes optimized binaries and libraries to `build-release/` (`RELEASE_BUILD_DIR`).
+- `make pyvsag` writes Python wheels to `wheelhouse/`.

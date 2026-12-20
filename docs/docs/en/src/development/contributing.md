@@ -1,159 +1,53 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # Contributing to VSAG
 
-First of all, thank you for taking the time to contribute to VSAG! Contributors like you are what keep the project alive and growing. 🎉
-
-> If this is your first open-source contribution, we recommend walking through the
-> [First Contributions](https://github.com/firstcontributions/first-contributions) tutorial to get
-> familiar with the basic workflow.
-
-The sections below cover what you may want to know before contributing.
+Thank you for contributing to VSAG. This page covers how to report issues, open pull requests, and pass the review and merge gates. If this is your first open-source contribution, start with the [First Contributions](https://github.com/firstcontributions/first-contributions) tutorial.
 
 ## Ways to Contribute
 
-1. **Report bugs.** File a bug issue with enough detail to reproduce the problem. If you consider
-   the issue urgent, mention the VSAG team in a comment.
-2. **Propose features.** File a feature request issue describing the expected behavior. Discuss the
-   design with the VSAG team and the community before implementation. Once the plan is agreed,
-   follow the [contribution flow](#contribution-flow).
-3. **Implement features or fix bugs.** Pick up an open issue and follow the
-   [contribution flow](#contribution-flow). Feel free to ask for clarifications by commenting on
-   the issue and @-mentioning the VSAG team.
+1. **Report bugs.** File a bug issue with enough detail to reproduce the problem. Mention the VSAG team in a comment if it is urgent.
+2. **Propose features.** File a feature request that describes the expected behavior, and agree on the design with the VSAG team before you implement it.
+3. **Implement features or fix bugs.** Pick up an open issue and follow the [contribution flow](#contribution-flow). Ask questions in the issue and @-mention the VSAG team.
 
-When opening an Issue or PR, use the
-[VSAG Bot slash commands](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#vsag-bot-slash-commands)
-to set labels you know are correct. Use an Issue comment after filing, or put
-`/kind` and `/version` on separate lines in your own PR description. Leave an
-unknown release to triage.
+## Review and Merge Commands
 
-To [ignore a review finding](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#ignoring-a-review-finding),
-reply directly to the bot's inline comment with `/ignore <reason>`.
-The PR author or an allowlisted maintainer may ignore P1/P2; only an
-allowlisted maintainer may ignore P0. The bot resolves the thread and
-updates one summary linked as `Ignored: N (Ref)` in `@vsag-bot Review`.
-After a complete review with no remaining blockers, the bot can submit
-**APPROVED** for PR CI. Reply `/unignore` or reopen the thread to withdraw.
+`@vsag-bot` reacts to slash commands. See [VSAG Bot slash commands](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#vsag-bot-slash-commands) for the full list.
 
-For `main`-target PRs, allowlisted maintainers can use `/approve` and
-`/approve cancel` for [early merge authorization and automatic squash
-merge](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#maintainer-approval-and-automatic-squash-merge).
-Valid `/approve` authorization persists across pushes, and non-draft PRs opened
-by allowlisted maintainers are implicitly authorized for direct squash merge by
-`@vsag-bot` once both designated review bots (`@vsag-bot` and `@vsag-lgtm`),
-required branch checks (`DCO`, `Mergify Merge Protections`, and `PR CI Gate`),
-and the `@vsag-bot` Risk Check stage pass. Keep a PR in **Draft** or add the
-`kind/hold` label to prevent automatic merging. PRs with active `/ignore`
-findings pause for manual merge instead of auto-merging.
+- **Labels:** set labels you know are correct with `/kind` and `/version`, in an issue comment or on separate lines of your PR description. Leave an unknown release to triage.
+- **Ignore a finding:** reply to the bot's inline comment with `/ignore <reason>`. The PR author or an allowlisted maintainer may ignore P1/P2; only an allowlisted maintainer may ignore P0. The bot resolves the thread and lists it as `Ignored: N (Ref)` in `@vsag-bot Review`. Reply `/unignore` or reopen the thread to withdraw. See [ignoring a review finding](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#ignoring-a-review-finding).
+- **Approve:** on `main`-target PRs, allowlisted maintainers use `/approve` and `/approve cancel`. Authorization persists across pushes. Non-draft PRs opened by allowlisted maintainers are authorized implicitly. See [maintainer approval and automatic squash merge](https://github.com/antgroup/vsag/blob/main/CONTRIBUTING.md#maintainer-approval-and-automatic-squash-merge).
+
+`@vsag-bot` squash-merges an authorized PR once these pass on the current SHA:
+
+- both review bots, `@vsag-bot` and `@vsag-lgtm`;
+- the required checks `DCO`, `Mergify Merge Protections`, and `PR CI Gate`;
+- the `@vsag-bot` Risk Check stage.
+
+Keep a PR in **Draft** or add `kind/hold` to block automatic merging. A PR with an active `/ignore` waits for a manual merge. A new push resets review, CI, and Risk Check, but keeps `/approve`.
 
 ### Interactive PR Workflow
 
-Switch scenarios below to see how automated reviews, `/ignore`, maintainer
-`/approve`, `PR CI Gate`, Risk Check, and automatic squash merge interact on
-`main`-target pull requests:
+Pick a scenario to see how reviews, `/ignore`, `/approve`, `PR CI Gate`, Risk Check, and automatic squash merge interact on `main`-target PRs:
 
 <style>
-.vsag-wf {
-  --wf-bg: var(--bg, #ffffff);
-  --wf-card: var(--sidebar-bg, #f6f8fa);
-  --wf-fg: var(--fg, #1f2328);
-  --wf-muted: #57606a;
-  --wf-border: var(--table-border-color, #d0d7de);
-  --wf-primary: var(--links, #2563eb);
-  --wf-ok: #1a7f37;
-  --wf-warn: #bf8700;
-  margin: 1rem 0 1.5rem;
-  padding: 0.75rem 0.9rem;
-  border: 1px solid var(--wf-border);
-  border-radius: 10px;
-  background: var(--wf-bg);
-  color: var(--wf-fg);
-}
-html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf {
-  --wf-muted: #9aa5b1;
-  --wf-ok: #3fb950;
-  --wf-warn: #d29922;
-}
-.vsag-wf-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding-bottom: 0.6rem;
-  border-bottom: 1px solid var(--wf-border);
-  font-size: 13px;
-}
-.vsag-wf-group {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-}
-.vsag-wf-btn {
-  padding: 0.3rem 0.6rem;
-  border: 1px solid var(--wf-border);
-  border-radius: 6px;
-  background: var(--wf-card);
-  color: var(--wf-fg);
-  font: inherit;
-  font-size: 12px;
-  line-height: 1.3;
-  cursor: pointer;
-}
-.vsag-wf-btn[aria-pressed="true"] {
-  background: var(--wf-primary);
-  border-color: var(--wf-primary);
-  color: #ffffff;
-}
-.vsag-wf-canvas {
-  width: 100%;
-  overflow-x: auto;
-  padding: 0.5rem 0;
-}
-.vsag-wf-svg {
-  width: 100%;
-  min-width: 680px;
-  height: auto;
-  display: block;
-  user-select: none;
-}
-.vsag-wf-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding-top: 0.6rem;
-  border-top: 1px solid var(--wf-border);
-  font-size: 13px;
-  line-height: 1.5;
-}
-.vsag-wf-pill {
-  display: inline-block;
-  padding: 0.1rem 0.45rem;
-  margin-right: 0.35rem;
-  border: 1px solid var(--wf-border);
-  border-radius: 5px;
-  background: var(--wf-card);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-}
-.vsag-wf-dots {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-}
-.vsag-wf-dot {
-  width: 10px;
-  height: 10px;
-  padding: 0;
-  border-radius: 50%;
-  border: 1px solid var(--wf-border);
-  background: var(--wf-card);
-  cursor: pointer;
-}
-.vsag-wf-dot[aria-current="step"] {
-  background: var(--wf-primary);
-  border-color: var(--wf-primary);
-}
+.vsag-wf { --wf-bg: var(--bg, #ffffff); --wf-card: var(--sidebar-bg, #f6f8fa); --wf-fg: var(--fg, #1f2328); --wf-muted: #57606a; --wf-border: var(--table-border-color, #d0d7de); --wf-primary: var(--links, #2563eb); --wf-ok: #1a7f37; --wf-warn: #bf8700; margin: 1rem 0 1.5rem; padding: 0.75rem 0.9rem; border: 1px solid var(--wf-border); border-radius: 10px; background: var(--wf-bg); color: var(--wf-fg); }
+html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf { --wf-muted: #9aa5b1; --wf-ok: #3fb950; --wf-warn: #d29922; }
+.vsag-wf-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding-bottom: 0.6rem; border-bottom: 1px solid var(--wf-border); font-size: 13px; }
+.vsag-wf-group { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.vsag-wf-btn { padding: 0.3rem 0.6rem; border: 1px solid var(--wf-border); border-radius: 6px; background: var(--wf-card); color: var(--wf-fg); font: inherit; font-size: 12px; line-height: 1.3; cursor: pointer; }
+.vsag-wf-btn[aria-pressed="true"] { background: var(--wf-primary); border-color: var(--wf-primary); color: #ffffff; }
+.vsag-wf-canvas { width: 100%; overflow-x: auto; padding: 0.5rem 0; }
+.vsag-wf-svg { width: 100%; min-width: 680px; height: auto; display: block; user-select: none; }
+.vsag-wf-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding-top: 0.6rem; border-top: 1px solid var(--wf-border); font-size: 13px; line-height: 1.5; }
+.vsag-wf-pill { display: inline-block; padding: 0.1rem 0.45rem; margin-right: 0.35rem; border: 1px solid var(--wf-border); border-radius: 5px; background: var(--wf-card); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.vsag-wf-dots { display: flex; align-items: center; gap: 0.35rem; }
+.vsag-wf-dot { width: 10px; height: 10px; padding: 0; border-radius: 50%; border: 1px solid var(--wf-border); background: var(--wf-card); cursor: pointer; }
+.vsag-wf-dot[aria-current="step"] { background: var(--wf-primary); border-color: var(--wf-primary); }
 @keyframes vsagWfDash {
   to { stroke-dashoffset: -24; }
 }
@@ -161,13 +55,8 @@ html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf {
   0%, 100% { opacity: 0.95; }
   50% { opacity: 0.4; }
 }
-.vsag-wf-edge-active {
-  stroke-dasharray: 6 6;
-  animation: vsagWfDash 0.8s linear infinite;
-}
-.vsag-wf-node-run {
-  animation: vsagWfPulse 1.2s ease-in-out infinite;
-}
+.vsag-wf-edge-active { stroke-dasharray: 6 6; animation: vsagWfDash 0.8s linear infinite; }
+.vsag-wf-node-run { animation: vsagWfPulse 1.2s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) {
   .vsag-wf-edge-active, .vsag-wf-node-run { animation: none; }
 }
@@ -611,18 +500,15 @@ html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf {
 
 ## Contribution Flow
 
-> We use [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow) to
-> collaborate on VSAG.
+VSAG uses [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow).
 
 1. Fork the VSAG repository on GitHub.
-2. Clone your fork locally: `git clone git@github.com:<yourname>/vsag.git`.
-3. Create a working branch: `git checkout -b my-topic-branch`.
-4. Make changes, run local checks, commit, and push with
-   `git push --set-upstream origin my-topic-branch`.
+2. Clone your fork: `git clone git@github.com:<yourname>/vsag.git`.
+3. Create a branch: `git checkout -b my-topic-branch`.
+4. Make changes, run local checks, commit, and push with `git push --set-upstream origin my-topic-branch`.
 5. Open a pull request on GitHub.
 
-If you already have a local clone, update it before starting so that merge conflicts are less
-likely:
+If you already have a clone, update it first to reduce merge conflicts:
 
 ```bash
 git remote add upstream git@github.com:antgroup/vsag.git
@@ -633,25 +519,15 @@ git checkout -b my-topic-branch
 
 ## Guidelines
 
-Before opening a pull request, make sure your changes pass local checks and follow the VSAG
-coding style.
-
-- New features must ship with tests that demonstrate correct behavior and guard against
-  regressions.
-- Bug fixes should add a regression test covering the triggering case; a missing test is usually
-  what allowed the bug in the first place.
-- Preserve API compatibility when editing code under `include/`.
-- Do not include internal headers (from `src/`) in public headers (under `include/`).
-- When contributing a new feature, remember that the maintenance cost shifts to the VSAG team by
-  default — we evaluate contributions by weighing benefit against long-term maintenance.
+- New features need tests that show correct behavior and guard against regressions.
+- Bug fixes need a regression test for the triggering case.
+- Keep API compatibility when you edit `include/`.
+- Never include internal headers from `src/` in public headers under `include/`.
+- New features shift maintenance cost to the VSAG team, so we weigh benefit against long-term cost.
 
 ## Signing Off (DCO)
 
-All contributions to this project must include a
-[Developer Certificate of Origin (DCO)](https://developercertificate.org/) sign-off. The sign-off
-**must** be included in every commit message in the form
-`Signed-off-by: {{Full Name}} <{{email address}}>` (without the `{}`). Contributions without a DCO
-sign-off cannot be accepted.
+Every commit must carry a [Developer Certificate of Origin (DCO)](https://developercertificate.org/) sign-off in the form `Signed-off-by: Full Name <email address>`. We cannot accept commits without it.
 
 ```text
 This is my commit message
@@ -659,44 +535,31 @@ This is my commit message
 Signed-off-by: Random J Developer <random@developer.example.org>
 ```
 
-Git provides a `-s` flag that appends the trailer automatically:
+`git commit -s` appends the trailer for you:
 
 ```bash
 git commit -s -m "This is my commit message"
 ```
 
-For contributions made with the help of an AI coding agent (OpenCode, Claude Code, Codex,
-etc.), only human contributors sign off on the DCO; the AI agent **must not** add its
-own `Signed-off-by` trailer, because only a human can legally certify the DCO. Each human
-contributor still adds their own `Signed-off-by:` trailer as usual. Instead of signing off,
-attribute the AI agent with an `Assisted-by:` trailer that follows the
-[Linux kernel AI Coding Assistants policy](https://docs.kernel.org/process/coding-assistants.html),
-in the form `Assisted-by: AgentName:ModelVersion`. Place the human `Signed-off-by:` line(s) first,
-followed by the `Assisted-by:` line, for example:
+Only humans can certify the DCO. When an AI coding agent helps, the agent **must not** add its own `Signed-off-by`. Each human adds their own sign-off, followed directly by an `Assisted-by: AgentName:ModelVersion` trailer, as in the [Linux kernel AI Coding Assistants policy](https://docs.kernel.org/process/coding-assistants.html):
 
 ```text
 Signed-off-by: Random J Developer <random@developer.example.org>
 Assisted-by: OpenCode:claude-opus-4.7
 ```
 
-The human submitter is responsible for reviewing AI-generated changes, ensuring license
-compliance, and taking full responsibility for the contribution.
+The human submitter reviews the AI-generated changes, checks license compliance, and takes full responsibility for the contribution.
 
 ## Commit Messages and PR Labels
 
-- Follow [Conventional Commits](https://www.conventionalcommits.org/); common prefixes include
-  `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `ci:`.
-- If a commit must skip CI, put `[skip ci]` at the **beginning** of the subject line, e.g.
-  `[skip ci] docs: fix typo in README`.
-- Every PR **must** carry two labels (enforced by Mergify, required to merge):
-  - `kind/*`: `kind/bug`, `kind/feature`, `kind/improvement`, or `kind/documentation`.
-  - `version/*`: the target release, e.g. `version/1.0`, `version/0.18`.
+- Follow [Conventional Commits](https://www.conventionalcommits.org/), with prefixes such as `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, and `ci:`.
+- To skip CI, put `[skip ci]` at the **start** of the subject, for example `[skip ci] docs: fix typo in README`.
+- Every PR **must** carry a `kind/*` label (`kind/bug`, `kind/feature`, `kind/improvement`, or `kind/documentation`) and a `version/*` label (for example `version/1.0`). Mergify enforces both. `@vsag-bot` usually applies them; check and correct them.
+- `kind/bug` and `kind/feature` PRs must link an issue with a closing keyword, such as `Fixes: #N`.
 
 ## Coding Style
 
-Read the [C++ Coding Guide](coding_style.md) before changing C++ code. It documents the exact
-clang-format 20 and clang-tidy 20 rules, naming conventions, diagnostic suppressions, and local
-commands required by VSAG.
+Read the [C++ Coding Guide](coding_style.md) before changing C++ code. It lists the clang-format 20 and clang-tidy 20 rules, naming conventions, diagnostic suppressions, and local commands.
 
 ## Local Testing
 
@@ -705,3 +568,5 @@ Run the full test suite and make sure it passes:
 ```bash
 make test
 ```
+
+See [Running Tests](testing.md) for module-level runs and coverage.

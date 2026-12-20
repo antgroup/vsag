@@ -1,190 +1,44 @@
+<!-- vsag-doc
+tier: 1
+category: api
+status: recommended
+languages: cpp, python, c, typescript
+-->
+
 # Index Parameters
 
-This page summarises cross-index defaults and the top-level common fields. Each index page
-carries the complete list of public build and search keys for that index; the source remains
-the final authority:
+VSAG configures index creation and query execution with two JSON strings shared across C++, Python (`pyvsag`), C, and TypeScript (`vsag`). This page summarizes the top-level Build and Search JSON envelopes, machine-readable JSON Schemas, shared cross-index quantization and IO keys, and core per-index parameters.
 
-- Build parameter keys: `src/constants.cpp`
-- Public constants: `include/vsag/constants.h`
-- Per-index examples: the `examples/cpp/*_index_*.cpp` files (e.g. `103_index_hgraph.cpp`).
+| Resource | Location |
+| --- | --- |
+| Online JSON Schemas | <https://vsag.io/docs/schemas/> (`index-build.schema.json`, `index-search.schema.json`) |
+| In-repo JSON Schemas | `docs/schemas/index-build.schema.json`, `docs/schemas/index-search.schema.json`, `docs/schemas/README.md` |
+| Public C++ constants | `include/vsag/constants.h` |
+| Related guides | [Indexes](../indexes/), [Quantization](../quantization/), [Index and Quantizer Selection Guide](../tuning/selection_guide.md) |
 
-## Common Fields
+## JSON Schemas
 
-Every index accepts these top-level fields at build time. `dtype` and `metric_type` are required;
-`repr` is optional. `dim` is required for non-sparse data and defaults to `4096` for
-`dtype: "sparse"` when omitted:
+Every build and search JSON parameter is modeled in [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/schema) under `docs/schemas/` and published at <https://vsag.io/docs/schemas/>:
 
-| Field | Values | Description |
-|-------|--------|-------------|
-| `dim` | positive integer | Vector dimensionality; cannot change after build |
-| `dtype` | `float32` / `fp16` / `bf16` / `int8` / `sparse` | Scalar value type. `sparse` is retained for sparse-index compatibility. |
-| `repr` | `dense` / `sparse` / `multi_vector` | Optional data layout. When omitted, VSAG infers `sparse` from `dtype: "sparse"` and otherwise uses `dense`. |
-| `metric_type` | `l2` / `ip` / `cosine` | Distance metric |
+| Schema | Online URL | Scope |
+| --- | --- | --- |
+| `docs/schemas/index-build.schema.json` | <https://vsag.io/docs/schemas/index-build.schema.json> | Master Build JSON envelope across all index factory names. |
+| `docs/schemas/index-search.schema.json` | <https://vsag.io/docs/schemas/index-search.schema.json> | Master Search JSON envelope across `KnnSearch` and `RangeSearch`. |
+| `docs/schemas/hgraph.schema.json` | <https://vsag.io/docs/schemas/hgraph.schema.json> | Tier 1 `"hgraph"` build (`#/$defs/build`) and search (`#/$defs/search`). |
+| `docs/schemas/ivf.schema.json` | <https://vsag.io/docs/schemas/ivf.schema.json> | Tier 1 `"ivf"` build and search definitions. |
+| `docs/schemas/sindi_v2.schema.json` | <https://vsag.io/docs/schemas/sindi_v2.schema.json> | Tier 1 `"sindi_v2"` sparse build and search definitions. |
+| `docs/schemas/simq.schema.json` | <https://vsag.io/docs/schemas/simq.schema.json> | Tier 1 `"simq"` multi-vector MaxSim build and search definitions. |
+| `docs/schemas/lazy_hgraph.schema.json` | <https://vsag.io/docs/schemas/lazy_hgraph.schema.json> | Tier 2 `"lazy_hgraph"` flat-to-HGraph build and search definitions. |
+| `docs/schemas/pyramid.schema.json` | <https://vsag.io/docs/schemas/pyramid.schema.json> | Tier 2 `"pyramid"` path-tree build and search definitions. |
+| `docs/schemas/brute_force.schema.json` | <https://vsag.io/docs/schemas/brute_force.schema.json> | Tier 2 `"brute_force"` flat build and root/`brute_force` search definitions. |
+| `docs/schemas/warp.schema.json` | <https://vsag.io/docs/schemas/warp.schema.json> | Tier 2 `"warp"` exact multi-vector MaxSim build and search definitions. |
+| `docs/schemas/sindi.schema.json` | <https://vsag.io/docs/schemas/sindi.schema.json> | Tier 3 `[Legacy]` `"sindi"` build and search definitions (`"deprecated": true`). |
 
-`dtype` and `repr` describe different properties: `dtype` is the scalar encoding, while `repr`
-is the record layout. `dtype: "sparse"` requires `repr: "sparse"` when `repr` is explicit.
-Use `repr: "multi_vector"` with a supported multi-vector index and a scalar `dtype` such as
-`float32`.
+Each schema property carries `"x-vsag-tier"` (`1` for recommended defaults, `2` for specialized options, `3` for experimental or legacy keys) so editors, validators, and AI coding agents prioritize production defaults.
 
-## HGraph
+## Build JSON envelope
 
-HGraph places its build parameters under the generic `index_param` key (see
-`examples/cpp/103_index_hgraph.cpp`); the `hgraph` key is reserved for search-time parameters.
-
-```json
-{
-    "dim": 128,
-    "dtype": "float32",
-    "metric_type": "l2",
-    "index_param": {
-        "base_quantization_type": "fp32",
-        "max_degree": 32,
-        "ef_construction": 400
-    }
-}
-```
-
-| Field | Typical | Description |
-|-------|---------|-------------|
-| `adaptive_pruning` | `false` | Experimental NSW bottom forward/reverse L2 pruning; see [HGraph](../indexes/hgraph.md#experimental-adaptive-pruning) |
-| `max_degree` | 16–48 | Maximum out-degree per node |
-| `mci_clique_retirement_interval` | `0` (off) | Nonnegative integer. For single-row Add, `1` checks redundant whole cliques after every insertion. Larger values trigger a full check at multiples of the physical row interval. See [MCI maintenance](../advanced/hgraph_mci_companion.md). |
-| `ef_construction` | 200–500 | Candidate set size during build; larger = higher recall, slower build |
-| `alpha` | `1.0` | Final robust-pruning factor; PiPNN requires a finite value at least `1.0` |
-| `base_quantization_type` | `fp32` / `fp16` / `bf16` / `sq8` / `sq8_local` / `sq4_local` / `sq4` / `pq` / `rabitq` / `saq` / `tq` | Quantization of the base storage; see the [Quantization chapter](../quantization/) for behavior and per-index restrictions |
-| `use_reverse_edges` | `false` | Track incoming neighbors for O(1) reverse-edge lookup; roughly doubles edge storage and is unsupported with compressed graph storage |
-| `label_remap_type` | `pg` | Label-map implementation: `pg` (default) or `robin` |
-| `reorder_source` | `precise` | Reorder from the `precise` store or directly from `base`; RaBitQ x+y split, including `tq_chain="mrle, rabitq"`, selects `base` automatically |
-| `persist_source_id` | `false` | Include HGraph source-ID metadata in serialization; useful when a restored index must later export a build cache |
-| `use_conjugate_graph` | `false` | Enable HGraph feedback/pretraining and persist the auxiliary conjugate graph |
-| `mrle_dim` | `0` | MRLE output dimension in `[0, dim]`; `0` means input dimension |
-| `fast_encode_rabitq` | `true` | Use fast multi-bit RaBitQ encoding; `false` restores the exact encoder |
-| `fast_encode_rabitq_rounds` | `6` | Fast-encoder refinement rounds in `[1, 32]` |
-
-For HGraph float32 L2/IP/cosine, `sq8_local` and `sq4_local` can select either `base_quantization_type` or `precise_quantization_type` (the latter requires `use_reorder: true`). See [local SQ4/SQ8](../quantization/sq.md#local-sq4--sq8-float32-l2-ip-and-cosine) for memory, persistence and limitations.
-
-### SAQ base-quantizer parameters
-
-When `base_quantization_type` is `saq`, HGraph, IVF, and Pyramid accept the following parameters.
-They are part of the trained model state and must remain consistent when loading or merging
-compatible index states.
-
-| Field | Type | Default | Valid values | Description |
-|-------|------|---------|--------------|-------------|
-| `saq_avg_bits` | float | `4.0` | `[1, 8]` | Average payload target per input dimension. The complete record reserves the same 12-byte allowance as equal-length multi-bit RaBitQ; SAQ's 8-byte metadata per segment and byte-aligned bit planes are charged against that fixed record budget. |
-| `saq_segment_count` | unsigned integer | `0` | `0` or a feasible positive value | `0` jointly learns the segment count, 64-dimension-aligned boundaries, and bit widths. A positive value fixes evenly distributed aligned boundaries and still learns bit widths. Training rejects requests that cannot fit the dimension or record budget. |
-| `saq_random_rotation` | boolean | `true` | `true` / `false` | Apply a deterministic, persisted orthogonal rotation within every segment. |
-
-See the [SAQ guide](../quantization/saq.md) for record layout, metric semantics, persistence, and a
-complete HGraph example.
-
-### PiPNN build parameters
-
-When `graph_type` is `pipnn`, HGraph and Pyramid also accept the following build parameters under
-`index_param`. They share these defaults and validation rules:
-
-| Field | Default | Description |
-|-------|---------|-------------|
-| `pipnn_max_leaf_size` | `1024` | Maximum partition leaf size, in `[2, 2147483647]`. |
-| `pipnn_min_leaf_size` | `64` | Target for merging undersized leaves; must be positive and no larger than `pipnn_max_leaf_size`. |
-| `pipnn_leader_sample_rate` | `0.005` | Fraction sampled as leaders, in `(0, 1]`; each partition uses `2` to `1000`, bounded by its point count. |
-| `pipnn_fanout` | `[10, 2]` | Positive nearest-leader fanout at successive partition levels; deeper levels use `1`. |
-| `pipnn_leaf_neighbor_count` | `5` | Positive nearest-candidate count per point and leaf; undersized leaves use at least `4`. |
-| `pipnn_hash_plane_count` | `12` | Direction-hash bits in `[1, 15]`; `max_degree <= 2^pipnn_hash_plane_count`. |
-| `pipnn_reservoir_size` | `64` | Positive per-point candidate capacity before final pruning; effective capacity is `max(value, max_degree)` and must not exceed `65535`. |
-| `pipnn_build_quantization_type` | `"fp32"` | CPU PiPNN defaults to lossless initial construction. `"sq8_local"` uses per-vector asymmetric 8-bit quantization. `"rabitq"` builds from 8-bit RaBitQ scalar codes, then splits them into filter and supplement. With `rabitq_fused_datacell=true`, it uses cluster residuals and corrects cross-cluster distances for L2 and IP. Set `rabitq_fused_train_type="e_means"` for E-means training. Requires `fast_encode_rabitq=true` without PCA reduction, TQ or storage slot deduplication. Both quantized modes require `dim <= 65535` and `pipnn_incremental_add=false`. |
-
-The existing `alpha` field controls PiPNN's final robust pruning. `ef_construction` only tunes NSW
-and has no effect on PiPNN.
-
-HGraph additionally supports the experimental L2-only options `pipnn_adaptive_pruning` (default `false`) and `pipnn_adaptive_pruning_adjust_step` (default `0.06`). They adapt the final per-point pruning threshold during initial `Build`; see [HGraph adaptive PiPNN pruning](../indexes/hgraph.md). Pyramid exposes the same two options; see its [build parameter table](../indexes/pyramid.md#build-parameters).
-
-At search time:
-
-```json
-{"hgraph": {"ef_search": 100}}
-```
-
-`ef_search` accepts any positive signed 64-bit integer. It is no longer capped relative to
-`topk`; very large values can substantially increase latency and memory used by the frontier.
-`use_conjugate_graph_search` is a boolean (default `true`) that uses learned conjugate edges when
-the index was built with `use_conjugate_graph: true`.
-
-The `hgraph` search-param object also accepts `brute_force_threshold` (a float
-in `[0.0, 1.0]`, default `0.0`). When set above zero and the request carries a
-filter whose `ValidRatio()` is at most this threshold, HGraph skips the graph
-traversal and runs an exact scan over the surviving ids. See the
-[HGraph index page](../indexes/hgraph.md#brute-force-fallback-under-highly-selective-filters-brute_force_threshold)
-for details.
-
-## LazyHGraph
-
-LazyHGraph can take its build parameters in a top-level `lazy_hgraph` object
-(preferred for clarity) or in the generic `index_param` object. The `hgraph`
-sub-object is forwarded to the internal HGraph used after transition.
-
-```json
-{
-    "dim": 128,
-    "dtype": "float32",
-    "metric_type": "l2",
-    "lazy_hgraph": {
-        "transition_threshold": 1000,
-        "hgraph": {
-            "base_quantization_type": "sq8",
-            "max_degree": 26,
-            "ef_construction": 100
-        }
-    }
-}
-```
-
-| Field | Typical | Description |
-|-------|---------|-------------|
-| `transition_threshold` | `1000` or workload-specific | Positive vector count at which the index converts from exact flat search to HGraph |
-| `hgraph` | HGraph build object | Parameters for the graph phase; see [HGraph](../indexes/hgraph.md) |
-
-LazyHGraph only supports `dtype: "float32"`. Search parameters use the `hgraph`
-object, for example `{"hgraph": {"ef_search": 100}}`. See the
-[LazyHGraph index page](../indexes/lazy_hgraph.md) for details.
-
-The `hgraph` search-param object also accepts the following filter-related parameters:
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `skip_ratio` | float | `0.2` | Controls the ratio of filtered-search candidate checks to skip, in range `[0.0, 1.0]`. Higher values mean more aggressive skipping, faster search, and potentially lower recall. |
-| `skip_strategy` | string | `"deterministic_accumulative"` | Skip strategy. Supports `"random"` and `"deterministic_accumulative"`. |
-
-## IVF
-
-```json
-{
-    "ivf": {
-        "buckets_count": 4096,
-        "base_quantization_type": "sq8"
-    }
-}
-```
-
-See the [IVF index page](../indexes/ivf.md) for the full build-parameter table.
-
-## Brute Force
-
-```json
-{"brute_force": {}}
-```
-
-Quantization, IO, and thread-pool parameters are available under
-`index_param`. See the [BruteForce index page](../indexes/brute_force.md)
-for the full parameter table.
-
-## Pyramid
-
-For fused RaBitQ, enable `rabitq_fused_datacell` and use `rabitq_fused_layout="external_supplement"`. The optional `rabitq_fused_train_type` accepts `kmeans` (default) or `e_means`. See [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split) for the complete 3+5 configuration and disk loading parameters.
-
-`adaptive_pruning` defaults to `false`. For experimental NSW bottom forward/reverse L2 pruning, see [Pyramid](../indexes/pyramid.md#experimental-adaptive-nsw-pruning).
-
-Pyramid build parameters also live under `index_param`:
+Pass the Build JSON string to `vsag::Factory::CreateIndex(name, json)`, `vsag::Engine::CreateIndex(name, json)`, `pyvsag.Index(name, json)`, `vsag_create_index`, or `new Index(name, json)`. Place dataset descriptors at the JSON root and nest index-specific options inside `"index_param"`:
 
 ```json
 {
@@ -193,101 +47,384 @@ Pyramid build parameters also live under `index_param`:
     "dim": 128,
     "index_param": {
         "base_quantization_type": "sq8",
-        "max_degree": 24,
-        "ef_construction": 300,
-        "store_paths": true
-    }
-}
-```
-
-For `graph_type: "pipnn"`, see the shared
-[PiPNN build parameters](#pipnn-build-parameters) above.
-
-`store_paths` is a top-level Pyramid build parameter and defaults to `false`. Enable it when
-`GetDataByIdsWithFlag` must return the original default or named-hierarchy paths with
-`DATA_FLAG_PATH`; see the
-[Pyramid parameter table](../indexes/pyramid.md#build-parameters) for its completeness and
-persistence semantics.
-
-MRLE with split RaBitQ uses `base_quantization_type: "tq"`,
-`tq_chain: "mrle, rabitq"`, `mrle_dim`, and the
-`rabitq_bits_per_dim_base`/`rabitq_bits_per_dim_precise` pair. It reorders from the split base codes. Original FP32 vectors are **not** retained for this
-combination: Pyramid only auto-enables `store_raw_vector` when the transform quantizer needs raw
-vectors *and* the case is not MRLE with a RaBitQ split (`RequiresRawVectorForTransformQuantizer`
-and not `RequiresRawVectorForMRLERaBitQSplit`). HGraph differs and does auto-enable it for this
-exact combination. See the
-[Pyramid page](../indexes/pyramid.md#mrle-with-split-rabitq) for a complete configuration and
-storage/recall tradeoffs.
-
-## SINDI (sparse vectors)
-
-```json
-{
-    "dtype": "sparse",
-    "metric_type": "ip",
-    "dim": 1024,
-    "index_param": {
-        "term_id_limit": 30000,
-        "doc_prune_ratio": 0.1
-    }
-}
-```
-
-See the [SINDI page](../indexes/sindi.md) for `use_quantization`, immutable builds, and search
-parameters such as `n_candidate`.
-
-## SINDI_V2 (sparse vectors)
-
-SINDI_V2 supports all SINDI features with both in-memory and disk-based I/O.
-
-```json
-{
-    "dtype": "sparse",
-    "metric_type": "ip",
-    "dim": 1024,
-    "index_param": {
-        "term_id_limit": 30000,
         "use_reorder": true,
+        "precise_quantization_type": "fp16",
+        "max_degree": 32,
+        "ef_construction": 400
+    }
+}
+```
+
+| Root field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `dtype` | string | required | Input buffer scalar type: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, or `"sparse"`. |
+| `metric_type` | string | required | Distance metric: `"l2"` (squared Euclidean), `"ip"` (`1 - dot`), or `"cosine"` (`1 - cos_sim`). |
+| `dim` | int | required (`4096` for `"sparse"`) | Positive vector or token dimension; required whenever `dtype` is not `"sparse"`. |
+| `repr` | string | inferred | Optional layout hint: `"dense"`, `"sparse"`, or `"multi_vector"` (`"sparse"` required if explicit with `dtype: "sparse"`). |
+| `extra_info_size` | int | `0` | Fixed byte width per vector for attached binary metadata (`0` disables); see [Extra Info](../advanced/extra_info.md). |
+| `index_param` | object | `{}` (required on `"pyramid"`) | Index-specific construction, quantization, and storage IO options. |
+| `lazy_hgraph` | object | unset | `"lazy_hgraph"` only: preferred top-level wrapper for `transition_threshold` and `hgraph`. |
+| `lazy` | object | unset | Optional `{"enabled": true, "transition_threshold": 1000}` wrapper on `"hgraph"` or `"ivf"`. |
+
+- **`dtype` vs. quantizer names:** root `dtype` uses `"float16"` and `"bfloat16"` to describe input `Dataset` buffers, whereas `base_quantization_type` and `precise_quantization_type` inside `index_param` use `"fp16"` and `"bf16"` to select internal storage codecs.
+- **Strict key validation:** VSAG rejects unrecognized keys inside `index_param` with `INVALID_ARGUMENT`. Never place `max_degree`, `buckets_count`, or `base_quantization_type` at the JSON root.
+
+## Search JSON envelope
+
+Pass the Search JSON string to `KnnSearch`, `RangeSearch`, `SearchWithRequest`, `knn_search`, or `range_search`. Nest runtime traversal parameters under the index family key, and place the optional `KnnSearch` distance ceiling `"threshold"` at the JSON root:
+
+```json
+{
+    "threshold": 4.0,
+    "hgraph": {
+        "ef_search": 100,
+        "brute_force_threshold": 0.02
+    }
+}
+```
+
+| Index factory name | Search JSON wrapper | Mandatory inner key | Notes |
+| --- | --- | --- | --- |
+| `"hgraph"`, `"lazy_hgraph"` | `{"hgraph": {...}}` | `ef_search` | `"lazy_hgraph"` uses `"hgraph"` across both flat and graph phases. |
+| `"ivf"` | `{"ivf": {...}}` | `scan_buckets_count` | Controls probed centroid buckets and coarse `factor` pool size. |
+| `"sindi_v2"` | `{"sindi_v2": {...}}` | none (`n_candidate` defaults to `0`) | `n_candidate: 0` defaults the coarse pool to `topk`. |
+| `"simq"` | `{"simq": {...}}` | none (`coarse_k` / `rerank_k` inherit build values) | Positive values override build-time `coarse_k` and `rerank_k`. |
+| `"pyramid"` | `{"pyramid": {...}}` | `ef_search` | Enforces `1 <= ef_search <= max(100 * topk, 1000)` on `KnnSearch`. |
+| `"brute_force"`, `"warp"` | root `{"parallelism": 4}` or `{"brute_force": {...}}` | none (`{}` uses defaults) | Do **not** nest WARP search options under `"warp"`. |
+| `"sindi"` (`[Legacy]`) | `{"sindi": {...}}` | none (`n_candidate` defaults to `0`) | Legacy snapshot format; prefer `"sindi_v2"` for new sparse indexes. |
+
+### Shared runtime search keys
+
+| Parameter | Placement | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `threshold` | JSON root | float | unset | Finite `KnnSearch` distance ceiling; hits with `distance > threshold` are discarded. |
+| `parallelism` | index object (or root on flat indexes) | int | `1` | Intra-query worker threads (`<= 0` clamps to `1`; requires an `Engine` thread-pool `Resource`). |
+| `timeout_ms` | index object | int | unlimited | Best-effort per-query elapsed-time budget in milliseconds; omit to disable. |
+| `enable_reorder` | `hgraph`, `ivf` | bool | `true` | Rescore coarse candidates against precise codes when built with `use_reorder: true`. |
+| `factor` | `hgraph`, `ivf`, `pyramid` | float | `0.0` (`hgraph`), `2.0` (`ivf`) | Coarse candidate pool multiplier (`factor * topk`) retained before precise reranking. |
+
+## Common cross-index build parameters
+
+Dense indexes ([HGraph](../indexes/hgraph.md), [IVF](../indexes/ivf.md), [LazyHGraph](../indexes/lazy_hgraph.md) inside `hgraph`, [Pyramid](../indexes/pyramid.md), and [BruteForce](../indexes/brute_force.md)) share a consistent set of quantization, IO, and attribute keys inside `index_param`.
+
+### Quantization and reranking
+
+| Parameter | Type | Default | Supported indexes | Description |
+| --- | --- | --- | --- | --- |
+| `base_quantization_type` | string | `"fp32"` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force`, `warp` | Base traversal codec; Tier 1 defaults are `fp32`, `fp16`, `sq8`, `sq8_uniform`, and `rabitq`. See [Quantization](../quantization/). |
+| `use_reorder` | bool | `false` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `sindi_v2`, `sindi` | Maintain a higher-precision store to rescore top coarse candidates. |
+| `precise_quantization_type` | string | `"fp32"` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid` | Rerank codec when `use_reorder: true` (`"fp32"`, `"fp16"`, `"bf16"`, or `"rabitq"` for `x+y` split). |
+| `store_raw_vector` | bool | `false` | `hgraph`, `pyramid`, `brute_force` | Retain unquantized raw vectors (or cosine norms on BruteForce) for `GetRawVectorByIds`. |
+| `train_sample_count` | int | `65536` | `hgraph`, `ivf` | Vectors sampled for quantizer and centroid training (`>= 512` when set explicitly). |
+| `use_attribute_filter` | bool | `false` | `hgraph`, `ivf`, `brute_force` | Build attribute inverted lists for structured predicates; see [Filtering and Hybrid Search](../advanced/filtered_search.md). |
+
+### Quantizer tuning keys
+
+| Parameter | Type | Default | Applies to | Description |
+| --- | --- | --- | --- | --- |
+| `base_pq_dim` | int | `1` | `pq`, `pqfs` | Subspace count; set explicitly to an exact divisor of `dim` (or reduced TQ dimension). |
+| `sq4_uniform_trunc_rate` | float | `0.05` | `sq4_uniform` (`hgraph`, `lazy_hgraph`) | Symmetric outlier clipping fraction in `[0.0, 0.5]`. |
+| `rabitq_bits_per_dim_base` | int | `1` | `rabitq`, `simq` (`rabitq_split`) | Base bits per dimension (`[1, 8]`), or filter bits `x` in [RaBitQ x+y Split](../quantization/rabitq_split.md). |
+| `rabitq_bits_per_dim_precise` | int | unset | `rabitq` split, `simq` (`rabitq_split`) | Supplement bits `y` (`x + y <= 8`); activates `x+y` split when paired with `use_reorder: true`. |
+| `rabitq_bits_per_dim_query` | int | `32` | `rabitq`, `simq` (`rabitq_split`) | Query quantization bit width (`4` or `32`; split mode requires `32`). |
+| `rabitq_use_fht` | bool | `false` | `rabitq` (`hgraph`, `ivf`, `pyramid`) | Apply Fast Hadamard Transform rotation before RaBitQ quantization. |
+| `rabitq_pca_dim` | int | `0` | `rabitq`, `tq` (`pca`) | PCA output dimension (`0` keeps full input dimension). |
+| `rabitq_error_rate` | float | `1.9` | `rabitq` (`hgraph`, `ivf`, `pyramid`) | Positive lower-bound error multiplier stored in RaBitQ codes. |
+| `fast_encode_rabitq` | bool | `true` | `rabitq` (`hgraph`, `ivf`, `pyramid`) | Enable coordinate-adjustment fast encoding for multi-bit RaBitQ (`> 1` bit). |
+| `fast_encode_rabitq_rounds` | int | `6` | `rabitq` (`hgraph`, `ivf`, `pyramid`) | Coordinate-adjustment rounds in `[1, 32]` when `fast_encode_rabitq` is `true`. |
+| `saq_avg_bits` | float | `4.0` | `saq` (`hgraph`, `ivf`, `pyramid`) | Target average bits per dimension in `[1.0, 8.0]`; see [SAQ](../quantization/saq.md). |
+| `saq_segment_count` | int | `0` | `saq` (`hgraph`, `ivf`, `pyramid`) | `0` learns 64-dim-aligned segment boundaries automatically; positive values fix segment count. |
+| `saq_random_rotation` | bool | `true` | `saq` (`hgraph`, `ivf`, `pyramid`) | Apply a deterministic orthogonal rotation inside each SAQ segment. |
+| `tq_chain` | string | unset | `tq` (`hgraph`, `lazy_hgraph`, `pyramid`) | Comma-separated pipeline ending in a terminal quantizer (such as `"pca, rom, sq8_uniform"`). |
+| `mrle_dim` | int | `0` | `tq` (`mrle`) | Prefix output dimension in `[0, dim]` for an `mrle` stage (`0` keeps `dim`). |
+
+### Storage IO and block read caches
+
+| Parameter | Type | Default | Supported indexes | Description |
+| --- | --- | --- | --- | --- |
+| `base_io_type` | string | `"block_memory_io"` (`"memory_io"` on `ivf`, `"async_io"` on `simq`) | `hgraph`, `ivf`, `pyramid`, `brute_force`, `warp`, `simq` | Base vector storage backend (`block_memory_io`, `memory_io`, `buffer_io`, `async_io`, `uring_io`, `mmap_io`, `reader_io`). |
+| `precise_io_type` | string | `"block_memory_io"` | `hgraph`, `ivf`, `pyramid` | Precise rerank storage backend (`hgraph` also accepts `user_defined_io`; `ivf` supports `reader_io`). |
+| `base_supplement_io_type` | string | `base_io_type` | `hgraph`, `ivf`, `pyramid` | Separate backend (such as `"async_io"`) for RaBitQ `x+y` split `y`-bit supplement records. |
+| `base_file_path`, `precise_file_path` | string | `"./default_file_path"` | disk-backed `*_io_type` | Backing file path; always assign distinct paths per index and component. See [Disk-Backed Search](../scenarios/disk_search.md). |
+| `base_enable_read_cache`, `precise_enable_read_cache` | bool | `false` | `hgraph`, `ivf` (`base_*` also on `simq`) | Enable the in-memory block LRU read cache on disk-backed IO backends. |
+| `base_cache_total_size`, `precise_cache_total_size` | uint64 | `268435456` | `hgraph`, `ivf` (`base_*` also on `simq`) | Block read-cache byte budget (default 256 MiB). |
+
+## Tier 1 index parameters (recommended defaults)
+
+### HGraph (`"hgraph"`)
+
+General-purpose hierarchical proximity graph for dense single-vector search (`examples/cpp/103_index_hgraph.cpp`). Full parameter catalog: [HGraph](../indexes/hgraph.md).
+
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 128,
+    "index_param": {
+        "base_quantization_type": "sq8",
+        "use_reorder": true,
+        "precise_quantization_type": "fp16",
+        "max_degree": 32,
+        "ef_construction": 400
+    }
+}
+```
+
+| Parameter | Phase | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `max_degree` | build | int | `64` | Maximum bottom-layer out-degree in `[4, max(dim, 128)]` (typical `16`–`64`). |
+| `ef_construction` | build | int | `400` | Build beam width in `[max_degree, max(1000, 100 * max_degree)]`. |
+| `build_thread_count` | build | int | `100` | Worker threads for parallel graph construction. |
+| `graph_type` | build | string | `"nsw"` | Graph builder: `"nsw"` (incremental), `"odescent"` (batch), or Tier 3 `"pipnn"`. |
+| `support_force_remove` | build | bool | `false` | Enable physical deletion and graph repair (`RemoveMode::FORCE_REMOVE`). |
+| `ef_search` | search (`"hgraph"`) | int64 | required | Search candidate beam width (`>= 1`; keep `>= topk`). |
+| `brute_force_threshold` | search (`"hgraph"`) | float | `0.0` | Filter `ValidRatio()` cutoff in `[0.0, 1.0]` triggering exact flat-scan fallback. |
+| `early_stop` | search (`"hgraph"`) | object | unset | L2/cosine distance-ratio early stop: `{"type": "distance", "alpha": 1.15}`. |
+| `skip_ratio` | search (`"hgraph"`) | float | `0.2` | Invalid-candidate filter skip ratio in `[0.0, 1.0]` (`skip_strategy`: `"deterministic_accumulative"` or `"random"`). |
+| `rabitq_one_bit_search` | search (`"hgraph"`) | bool | `false` | Enable RaBitQ filter-bit traversal and lower-bound screening. |
+
+### IVF (`"ivf"`)
+
+Centroid-partitioned inverted-file index for batch throughput and tight-RAM dense corpora (`examples/cpp/106_index_ivf.cpp`). Full parameter catalog: [IVF](../indexes/ivf.md).
+
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 128,
+    "index_param": {
+        "partition_strategy_type": "ivf",
+        "ivf_train_type": "kmeans",
+        "buckets_count": 256,
+        "base_quantization_type": "sq8",
+        "use_residual": true,
+        "use_reorder": true,
+        "precise_quantization_type": "fp16"
+    }
+}
+```
+
+```json
+{
+    "ivf": {
+        "scan_buckets_count": 16,
+        "factor": 2.0
+    }
+}
+```
+
+| Parameter | Phase | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `partition_strategy_type` | build | string | `"ivf"` | `"ivf"` (single-level centroids) or `"gno_imi"` (two-level product centroids). |
+| `buckets_count` | build | int | `10` | Total inverted-list buckets under `"ivf"` (typically `sqrt(N)` to `4 * sqrt(N)`). |
+| `ivf_train_type` | build | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"`, `"kmedoids"` (`float32`), or `"random"`. |
+| `use_residual` | build | bool | `false` | Encode vectors as centroid residuals (`x - c`). |
+| `precise_codes_layout` | build | string | `"flat"` | Precise store layout: `"flat"` or bucket-colocated `"bucket"` (`buckets_per_data: 1`). |
+| `thread_count` | build | int | `1` | Internal worker thread pool size for IVF build tasks. |
+| `scan_buckets_count` | search (`"ivf"`) | int64 | required | Number of nearest buckets probed per query. |
+| `factor` | search (`"ivf"`) | float | `2.0` | Coarse candidate pool multiplier (`factor * topk`) retained before reranking. |
+
+### SINDI_V2 (`"sindi_v2"`)
+
+Term-first sparse inverted index for BM25 and learned sparse vectors across memory and disk IO (`examples/cpp/109_index_sindi.cpp`). Full parameter catalog: [SINDI_V2](../indexes/sindi_v2.md).
+
+```json
+{
+    "dtype": "sparse",
+    "metric_type": "ip",
+    "index_param": {
+        "term_id_limit": 30000,
+        "window_size": 50000,
+        "doc_prune_ratio": 0.1,
+        "use_quantization": "fp16",
+        "use_reorder": true,
+        "rerank_type": "fp32",
         "term_io": {
-            "type": "async_io",
-            "file_path": "/path/to/sindi_v2.terms"
+            "type": "memory_io"
         },
         "rerank_io": {
-            "type": "async_io",
-            "file_path": "/path/to/sindi_v2.rerank"
+            "type": "block_memory_io"
         }
     }
 }
 ```
 
-See the [SINDI_V2 page](../indexes/sindi_v2.md) for build parameters and search parameters such as
-`n_candidate` and `filter_callback_limit`.
+```json
+{
+    "sindi_v2": {
+        "n_candidate": 50,
+        "query_prune_ratio": 0.0
+    }
+}
+```
 
-## SIMQ (multi-vector retrieval)
+| Parameter | Phase | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `term_id_limit` | build | uint32 | `1000000` | Vocabulary bound in `(0, 50000000]` (`>= max_term_id + 1` unless `remap_term_ids: true`). |
+| `window_size` | build | uint32 | `50000` | Documents grouped per posting window, in `[10000, 60000]`. |
+| `doc_prune_ratio` | build | float | `0.0` | Lowest-weight mass fraction pruned per document during ingestion, in `[0.0, 1.0)`. |
+| `use_quantization` | build | bool or `"fp16"` | `false` | Posting weight codec: `false` (`fp32`), `true` (`sq8`), or `"fp16"`. |
+| `rerank_type` | build | string | `"fp32"` | Forward rerank format when `use_reorder: true`: `"fp32"`, `"fp16"`, or `"dmq8"`. |
+| `remap_term_ids` | build | bool | `false` | Map wide or sparse external `uint32` term IDs into compact internal IDs. |
+| `term_io` | build | object | `{"type": "reader_io"}` | Posting backend: set `"memory_io"` or file-backed `"async_io"` / `"mmap_io"` / `"buffer_io"` when building. |
+| `rerank_io` | build | object | `{"type": "block_memory_io"}` | Forward rerank backend (`block_memory_io`, `reader_io`, `mmap_io`, `buffer_io`, `async_io`). |
+| `n_candidate` | search (`"sindi_v2"`) | uint32 | `0` | Coarse candidate pool before reranking (`0` uses `topk`). |
+| `query_prune_ratio` | search (`"sindi_v2"`) | float | `0.0` | Lowest-weight query term mass skipped before scanning postings, in `[0.0, 1.0)`. |
+| `filter_callback_limit` | search (`"sindi_v2"`) | uint64 | `0` | Maximum `Filter::CheckValid` calls per filtered query (`0` means unlimited). |
+| `window_parallelism` | search (`"sindi_v2"`) | uint32 | `1` | Parallel KNN slots (`[1, 16]`) on immutable in-memory indexes with `SearchResource`. |
 
-SIMQ requires top-level `dim > 0`, `dtype: "float32"` (or `"float16"` for regular mode), and `metric_type: "ip"`;
-`repr: "multi_vector"` can describe the layout explicitly. Its 20 public build fields live under
-`index_param`: `base_io_type`, `base_file_path`, `base_enable_read_cache`, `base_cache_total_size`,
-`quantization_type`, `rerank_quantization_type`, `rabitq_bits_per_dim_base`, `rabitq_bits_per_dim_precise`,
-`rabitq_bits_per_dim_query`, `build_thread_count`, `enable_build_centroid_updates`,
-`init_cluster_ratio`, `max_cluster_size`,
-`split_start_idx`, `random_seed`, `coarse_k`, `rerank_k`, `split_delay_seconds`,
-`support_duplicate`, and `deduplicate_storage`.
+### SIMQ (`"simq"`)
 
-Both KNN and range search accept `simq.coarse_k`, `simq.rerank_k` (omitted/non-positive values
-use build defaults), and soft `simq.timeout_ms`. Split reranking (`rabitq_split`) requires
-FP32 input/coarse quantization and supports static Build only. Filter and supplement bit widths are each
-1–7, must sum to at most 8, and the query uses 32 bits (default and only supported value).
-`rabitq_split_3_5` is the legacy fixed 3+5 alias. KNN-only `simq.rabitq_pruning` defaults to
-`true` (probabilistic pruning); `false` refines all retained candidates. For split KNN with pruning enabled, set `simq.adaptive_rerank` (default `false`) to `true` to bypass the `rerank_k` cap.
-Root-level finite `threshold` limits KNN final
-distances only; range search uses `radius`. Shared `parallelism`, `factor`, and `enable_reorder`
-are parsed inside `simq` but ignored; MaxSim reranking cannot be disabled. See the
-[SIMQ parameter tables](../indexes/simq.md) for defaults, constraints, storage/quantization caveats,
-and the distinction between input dtype and storage format.
+Two-stage representative-graph token routing and MaxSim reranking for multi-vector retrieval in C++ (`examples/cpp/114_index_simq.cpp`). Requires `metric_type: "ip"` and `dtype` in `{"float32", "float16"}`. Full parameter catalog: [SIMQ](../indexes/simq.md).
 
-## Runtime Parameters
+```json
+{
+    "dtype": "float32",
+    "metric_type": "ip",
+    "dim": 128,
+    "repr": "multi_vector",
+    "index_param": {
+        "base_io_type": "memory_io",
+        "quantization_type": "fp16",
+        "init_cluster_ratio": 0.2,
+        "max_cluster_size": 64,
+        "split_start_idx": 32,
+        "coarse_k": 8,
+        "rerank_k": 100
+    }
+}
+```
 
-Beyond build-time parameters, `Index::Tune` and `SearchParam` tweak runtime settings such as
-`ef_search` and `nprobe`. See [Optimizer](../advanced/optimizer.md) and the
-`examples/cpp/3xx_feature_*.cpp` examples.
+```json
+{
+    "simq": {
+        "coarse_k": 16,
+        "rerank_k": 120
+    }
+}
+```
+
+| Parameter | Phase | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `base_io_type` | build | string | `"async_io"` | Document-token backend; override to `"memory_io"` or `"block_memory_io"` for pure RAM builds. |
+| `quantization_type` | build | string | `"fp32"` | Token storage codec: `"fp32"`, `"fp16"`, `"bf16"`, `"sq8_uniform"`, or `"int8"`. |
+| `rerank_quantization_type` | build | string | `"fp32"` | `"fp32"` keeps `quantization_type`; `"rabitq_split"` enables static `x+y` split reranking. |
+| `init_cluster_ratio` | build | float | `0.2` | Fraction of base tokens sampled as initial cluster seeds, in `(0.0, 1.0]`. |
+| `max_cluster_size` | build | int64 | `64` | Token-count threshold (`> 1`) triggering cluster splitting. |
+| `split_start_idx` | build | int64 | `32` | Split offset in `(1, max_cluster_size)` within the distance-sorted overflowing cluster. |
+| `coarse_k` | build & `"simq"` search | int64 | `8` (search `-1` uses build) | Representative clusters probed per query token. |
+| `rerank_k` | build & `"simq"` search | int64 | `100` (search `-1` uses build) | Maximum candidate documents rescored with MaxSim. |
+| `rabitq_pruning` | search (`"simq"`) | bool | `true` | Prune `rabitq_split` KNN supplement reads using probabilistic lower bounds. |
+
+## Tier 2 index parameters (specialized)
+
+### LazyHGraph (`"lazy_hgraph"`)
+
+Serves exact flat scans on tiny tables and promotes in place to HGraph at `transition_threshold` (`examples/cpp/111_index_lazy_hgraph.cpp`). Queries always use the `"hgraph"` search wrapper. Full parameter catalog: [LazyHGraph](../indexes/lazy_hgraph.md).
+
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 128,
+    "lazy_hgraph": {
+        "transition_threshold": 1000,
+        "hgraph": {
+            "base_quantization_type": "sq8",
+            "use_reorder": true,
+            "precise_quantization_type": "fp16",
+            "max_degree": 32,
+            "ef_construction": 200
+        }
+    }
+}
+```
+
+| Parameter | Location | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `transition_threshold` | `lazy_hgraph` (or `index_param`) | uint64 | `1000` | Positive live-vector count (`>= 1`) triggering one-way flat-to-HGraph promotion. |
+| `hgraph` | `lazy_hgraph` (or `index_param`) | object | `{}` | Target [HGraph](../indexes/hgraph.md) `index_param` object (`user_defined_io` unsupported). |
+
+### Pyramid (`"pyramid"`)
+
+Path-partitioned hierarchical proximity graph for `/`-delimited multi-tenant and catalog trees via `Dataset::Paths` (`examples/cpp/107_index_pyramid.cpp`). `index_param` is mandatory at creation time. Full parameter catalog: [Pyramid](../indexes/pyramid.md).
+
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 128,
+    "index_param": {
+        "base_quantization_type": "sq8",
+        "use_reorder": true,
+        "precise_quantization_type": "fp16",
+        "max_degree": 32,
+        "ef_construction": 200,
+        "no_build_levels": [0],
+        "index_min_size": 32,
+        "store_paths": true
+    }
+}
+```
+
+```json
+{
+    "pyramid": {
+        "ef_search": 100,
+        "subindex_ef_search": 50
+    }
+}
+```
+
+| Parameter | Phase | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `hierarchies` | build | array | `[]` | Named path trees (`"site"` or `{"name": "site", ...}` per-hierarchy overrides). |
+| `no_build_levels` | build | int[] | `[]` | 0-indexed tree levels (`0` is root) that skip sub-graph construction. |
+| `index_min_size` | build | int | `0` | Minimum partition size to construct a sub-graph (smaller nodes stay flat). |
+| `root_graph_type` | build | string | `"single_layer"` | Level-`0` root topology: `"single_layer"` or `"multi_layer"` (omit if `0` is in `no_build_levels`). |
+| `store_paths` | build | bool | `false` | Persist original input paths for `GetDataByIdsWithFlag(..., DATA_FLAG_PATH)`. |
+| `ef_search` | search (`"pyramid"`) | int | required | Beam ceiling and level-`0` root width (`1 <= ef_search <= max(100 * topk, 1000)` on `KnnSearch`). |
+| `subindex_ef_search` | search (`"pyramid"`) | int | `50` | Base beam width scaled adaptively across non-root sub-graphs. |
+
+### BruteForce (`"brute_force"`) and WARP (`"warp"`)
+
+Exhaustive exact baselines for single-vector ([BruteForce](../indexes/brute_force.md), `examples/cpp/105_index_brute_force.cpp`) and multi-vector MaxSim ([WARP](../indexes/warp.md), `examples/cpp/110_index_warp.cpp`) collections. `index_param` is optional on both, and queries take root-level options such as `{"parallelism": 4}` or `"{}"`:
+
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 128
+}
+```
+
+```json
+{
+    "parallelism": 4
+}
+```
+
+| Parameter | `"brute_force"` | `"warp"` | Default | Description |
+| --- | --- | --- | --- | --- |
+| `base_quantization_type` | all dense quantizers except `tq`/`int8` | `fp32`, `fp16`, `bf16`, `sq8_uniform`, `int8` | `"fp32"` | Vector or token storage codec. |
+| `base_io_type`, `base_file_path` | supported | supported | `"block_memory_io"` | Flat storage IO backend and disk file path. |
+| `resize_increase_count_bit` | supported | supported | `10` | `log2` of capacity growth increment (`[1, 31]`). |
+| `base_pq_dim`, `store_raw_vector`, `thread_count`, `use_attribute_filter` | supported | rejected | see [BruteForce](../indexes/brute_force.md) | Single-vector BruteForce options (rejected by WARP). |
+
+## Runtime parameter tuning
+
+After building an index, you can adjust runtime prefetch strides or switch select quantizer/reorder configurations online via `Index::Tune`; see [Online Optimization and Diagnostics](../tuning/diagnostics.md#online-tuning-indextune). For automated build and search parameter sweeps against recall and latency targets, see [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md).
+
+## Experimental and advanced parameters (Tier 3)
+
+Tier 3 options (`"x-vsag-tier": 3` in `docs/schemas/index-build.schema.json` and `docs/schemas/index-search.schema.json`) are isolated from default configurations and carry explicit `[Experimental]` or `[Legacy]` markers:
+
+| Feature or index | Marker | Schema / keys | Canonical reference |
+| --- | --- | --- | --- |
+| Legacy SINDI (`"sindi"`) | `[Legacy]` | `docs/schemas/sindi.schema.json` (`"deprecated": true`) | [SINDI (Legacy)](../indexes/sindi.md) — use [SINDI_V2](../indexes/sindi_v2.md) for all new sparse indexes. |
+| PiPNN batch graph builder | `[Experimental]` | `graph_type: "pipnn"`, `pipnn_*` (`hgraph`, `pyramid`) | [HGraph Tier 3](../indexes/hgraph.md#pipnn-batch-graph-construction), [Pyramid Tier 3](../indexes/pyramid.md#pipnn-batch-and-incremental-construction). |
+| Adaptive L2 neighbor pruning | `[Experimental]` | `adaptive_pruning*` (`hgraph`, `pyramid`) | [Adaptive Neighbor Pruning](../indexes/adaptive_pruning.md). |
+| Fused RaBitQ & MCI routing | `[Experimental]` | `rabitq_fused_*`, `use_mci`, `mci_*`, `use_hybrid_traversal`, `use_pathseer` | [HGraph MCI Companion](../indexes/hgraph_mci_companion.md), [RaBitQ x+y Split Tier 3](../quantization/rabitq_split.md#experimental-and-legacy-variants-tier-3). |
+| Conjugate graph enhancement | `[Experimental]` | `use_conjugate_graph`, `use_conjugate_graph_search` (`hgraph`) | [Graph Enhancement](../indexes/enhance_graph.md). |
+| Local scalar quantizers & SQ4 | `[Experimental]` | `sq8_local`, `sq4_local`, `sq4` | [Scalar Quantization Tier 3](../quantization/sq.md#experimental-and-legacy-variants-tier-3). |
+| SINDI_V2 parallel profiling | `[Experimental]` | `parallel_rerank_reads`, `profile_search`, `diagnose_search`, `profile_cpu` | [SINDI_V2 Tier 3](../indexes/sindi_v2.md#experimental-and-advanced-parameters-tier-3). |

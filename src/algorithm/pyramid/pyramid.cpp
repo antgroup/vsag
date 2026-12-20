@@ -268,11 +268,13 @@ Pyramid::init_fused_root() {
     CHECK_ARGUMENT(supports_fused_metric, "Pyramid fused split requires L2 or IP");
     fused_codes_ = std::dynamic_pointer_cast<RaBitQSplitDataCellInterface>(base_codes_);
     CHECK_ARGUMENT(fused_codes_ != nullptr, "Pyramid fused root requires RaBitQ split codes");
-    fused_root_ = std::make_shared<HGraphRaBitQFusedDataCell>(graph_param,
-                                                              fused_codes_->OneBitCodeSize(),
-                                                              fused_codes_->SupplementCodeSize(),
-                                                              common_param_,
-                                                              fused_codes_);
+    fused_root_ = std::make_shared<HGraphRaBitQFusedDataCell>(
+        graph_param,
+        fused_codes_->OneBitCodeSize(),
+        fused_codes_->SupplementCodeSize(),
+        common_param_,
+        fused_codes_,
+        fused_codes_->FusedFilterBits() == 3 and fused_codes_->FusedSupplementBits() == 5);
     fused_codes_->AttachFusedCodeStorage(fused_root_.get());
     root.graph_param_ = graph_param;
     root.graph_ = fused_root_;
@@ -4402,15 +4404,50 @@ Pyramid::search_node(const IndexNode* node,
             }
         }
         modified_param.topk = static_cast<int64_t>(modified_param.ef);
-        results = searcher_->SearchWithPresetComputer(node->graph_,
-                                                      codes,
-                                                      vl,
-                                                      query_vector,
-                                                      modified_param,
-                                                      label_table_,
-                                                      &ctx,
-                                                      rabitq_lower_bound_candidates,
-                                                      computer);
+        const auto search_bottom = [&](DistanceRecordVector* lower_bounds) {
+            return searcher_->SearchWithPresetComputer(node->graph_,
+                                                       codes,
+                                                       vl,
+                                                       query_vector,
+                                                       modified_param,
+                                                       label_table_,
+                                                       &ctx,
+                                                       lower_bounds,
+                                                       computer);
+        };
+        results = search_bottom(rabitq_lower_bound_candidates);
+        const auto required = static_cast<uint64_t>(search_param.topk);
+        if (search_param.search_mode == KNN_SEARCH && results->Size() < required &&
+            graph_type_ == GRAPH_TYPE_VALUE_PIPNN && node->has_routing() &&
+            !node->routing_->graphs.empty() && !search_param.consider_duplicate &&
+            search_param.is_inner_id_allowed == nullptr && search_param.executors.empty() &&
+            !search_param.distance_threshold && search_param.time_cost == nullptr &&
+            search_param.hops_limit == std::numeric_limits<uint32_t>::max()) {
+            // A routed entry can land in a disconnected PiPNN component smaller than k.
+            // Reuse the bottom visited list and query computer across alternate entries.
+            Vector<InnerIdType> entries(ctx.alloc);
+            {
+                SharedLock point_lock(points_mutex_, modified_param.ep);
+                node->routing_->graphs.front()->GetNeighbors(modified_param.ep, entries);
+            }
+            DistanceRecordVector extra_bounds(ctx.alloc);
+            for (const auto entry : entries) {
+                if (results->Size() >= required) {
+                    break;
+                }
+                if (vl->Get(entry)) {
+                    continue;
+                }
+                modified_param.ep = entry;
+                results->Merge(*search_bottom(
+                    rabitq_lower_bound_candidates != nullptr ? &extra_bounds : nullptr));
+                if (rabitq_lower_bound_candidates != nullptr) {
+                    rabitq_lower_bound_candidates->insert(rabitq_lower_bound_candidates->end(),
+                                                          extra_bounds.begin(),
+                                                          extra_bounds.end());
+                }
+            }
+        }
     }
 
     return results;

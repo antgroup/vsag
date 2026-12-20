@@ -20,12 +20,12 @@
     <title>VSAG — High-performance vector indexing library</title>
     <meta
       name="description"
-      content="VSAG is a high-performance C++ vector indexing library for similarity search, with Python bindings (pyvsag) and ready-to-use indexes such as HGraph, IVF, SINDI, Pyramid and BruteForce."
+      content="VSAG is a high-performance C++ vector indexing library for dense, sparse, and multi-vector similarity search — shipping HGraph, IVF, SINDI_V2, SIMQ, Pyramid, LazyHGraph, and RaBitQ quantization with Python (pyvsag), C, and Node.js bindings."
     />
     <meta property="og:title" content="VSAG — High-performance vector indexing library" />
     <meta
       property="og:description"
-      content="High-performance C++ library for approximate nearest neighbor search. HGraph, IVF, SINDI, Pyramid, BruteForce."
+      content="High-performance C++ library for dense, sparse, and multi-vector similarity search. HGraph, IVF, SINDI_V2, SIMQ, RaBitQ, AutoTune, and pyvsag."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://vsag.io/" />
@@ -86,17 +86,22 @@
     <main id="main">
       <section class="hero">
         <div class="container hero-inner">
-          <p class="eyebrow">C++ · Python · Open source (Apache&nbsp;2.0)</p>
+          <p class="eyebrow">C++17 · Python · C · Node.js · Open source (Apache&nbsp;2.0)</p>
           <h1>
             High-performance vector indexing,<br />
             <span class="grad">built for billion-scale search.</span>
           </h1>
           <p class="lede">
-            VSAG is a C++ library for approximate nearest-neighbor search. It
-            ships production-ready HGraph, IVF, SINDI, Pyramid and BruteForce
-            indexes with SIMD-accelerated distance kernels, quantization, and a
-            unified builder API — with first-class Python bindings via
-            <code>pyvsag</code>.
+            VSAG is a C++ vector indexing library for dense, sparse, and
+            multi-vector similarity search. It ships production-ready
+            <code>hgraph</code>, <code>ivf</code>, <code>sindi_v2</code>, and
+            <code>simq</code> indexes alongside specialized
+            <code>pyramid</code> and <code>lazy_hgraph</code> structures —
+            featuring SIMD distance kernels, low-bit quantization
+            (<code>fp16</code>, <code>sq8</code>, <code>rabitq</code>,
+            <code>saq</code>), streaming persistence, <code>AutoTune</code>, and
+            prebuilt <code>pyvsag</code> wheels for Linux and macOS Apple
+            Silicon.
           </p>
           <div class="cta-row">
             <a class="btn btn-primary" href="#quickstart">Get started</a>
@@ -115,9 +120,9 @@
             </a>
           </div>
           <dl class="stats" aria-label="Project highlights">
-            <div><dt>Index types</dt><dd>7+</dd></div>
+            <div><dt>Index types</dt><dd>9</dd></div>
             <div><dt>License</dt><dd>Apache 2.0</dd></div>
-            <div><dt>Language bindings</dt><dd>C++ · Python · Node.js</dd></div>
+            <div><dt>Language bindings</dt><dd>C++ · Python · C · Node.js</dd></div>
             <div><dt>Built at</dt><dd>Ant Group</dd></div>
           </dl>
         </div>
@@ -142,11 +147,13 @@
                   />
                 </svg>
               </div>
-              <h3>SIMD-accelerated kernels</h3>
+              <h3>SIMD &amp; low-bit quantization</h3>
               <p>
-                AVX2 / AVX-512 / NEON distance kernels, integer and float
-                quantization (SQ4/SQ8, PQ, RaBitQ), and careful memory layout
-                for hot paths.
+                AVX2 / AVX-512 / NEON distance kernels paired with
+                <code>fp16</code>, <code>sq8</code> / <code>sq8_uniform</code>,
+                <code>rabitq</code> (1-bit &amp; <code>x+y</code> split),
+                <code>pq</code> / <code>pqfs</code>, and <code>saq</code>
+                compression plus precise reorder.
               </p>
             </article>
             <article class="card">
@@ -162,10 +169,12 @@
                   />
                 </svg>
               </div>
-              <h3>A family of indexes</h3>
+              <h3>Dense, sparse &amp; multi-vector</h3>
               <p>
-                HGraph, IVF, SINDI, Pyramid and BruteForce — one builder-style
-                API, one serialization format and one set of operations.
+                Tier 1 <code>hgraph</code>, <code>ivf</code>,
+                <code>sindi_v2</code> (in-memory &amp; disk sparse), and
+                <code>simq</code> (ColBERT MaxSim), plus <code>pyramid</code>
+                and <code>lazy_hgraph</code> behind one JSON builder API.
               </p>
             </article>
             <article class="card">
@@ -181,11 +190,12 @@
                   />
                 </svg>
               </div>
-              <h3>Adaptive runtime</h3>
+              <h3>AutoTune &amp; adaptive runtime</h3>
               <p>
-                <code>Index::Tune</code> with the ELP optimizer searches the
-                graph entry-point and beam parameters to keep recall and latency
-                on target as workloads drift.
+                Offline <code>AutoTune</code> and <code>eval_performance</code>
+                sweep build and search configs for target recall, while online
+                <code>Index::Tune</code> adapts traversal parameters as
+                workloads drift.
               </p>
             </article>
             <article class="card">
@@ -201,11 +211,12 @@
                   />
                 </svg>
               </div>
-              <h3>Flexible serialization</h3>
+              <h3>Streaming &amp; zero-copy persistence</h3>
               <p>
-                Serialize to <code>BinarySet</code>, streams, or user-supplied
-                write callbacks. Zero-copy <code>ReaderSet</code> keeps cold
-                indexes on disk and hot tiers in memory.
+                Stream self-describing snapshots with
+                <code>SerializeStreaming</code> and <code>Index::Load</code>, or
+                persist via <code>BinarySet</code> and zero-copy
+                <code>ReaderSet</code> across RAM and SSD tiers.
               </p>
             </article>
             <article class="card">
@@ -221,10 +232,11 @@
                   />
                 </svg>
               </div>
-              <h3>Range &amp; hybrid search</h3>
+              <h3>Filtering, range &amp; hybrid search</h3>
               <p>
-                Radius search, filtered search with user predicates, and a
-                hybrid dense + sparse index for RAG and retrieval pipelines.
+                Single-stage in-traversal ID and <code>AttributeSet</code>
+                predicates, radius range search, search iterators, and hybrid
+                dense + sparse retrieval for RAG pipelines.
               </p>
             </article>
             <article class="card">
@@ -240,11 +252,11 @@
                   />
                 </svg>
               </div>
-              <h3>Pluggable resources</h3>
+              <h3>Pluggable runtime &amp; wheels</h3>
               <p>
-                Bring your own <code>Allocator</code> and <code>ThreadPool</code>
-                via <code>Resource</code> to integrate cleanly with the host
-                database or service runtime.
+                Inject custom <code>Allocator</code>, <code>ThreadPool</code>,
+                and I/O readers via C++17 headers, or install prebuilt
+                <code>pyvsag</code> wheels on Linux and macOS Apple Silicon.
               </p>
             </article>
           </div>
@@ -314,10 +326,11 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
             </div>
           </div>
           <p class="qs-foot">
-            Need more? Read the
-            <a href="https://vsag.io/docs/en/">full documentation</a>,
+            Need more? Follow the
+            <a href="https://vsag.io/docs/en/guide/quickstart.html">5-minute quickstart</a>,
+            explore <a href="https://vsag.io/docs/en/scenarios/dense_search.html">scenario guides</a>,
             browse <a href="https://github.com/antgroup/vsag/tree/main/examples">examples/</a>,
-            or try the
+            or look up the
             <a href="https://vsag.io/docs/en/resources/index_parameters.html">parameter reference</a>.
           </p>
         </div>
@@ -340,39 +353,67 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
               </thead>
               <tbody>
                 <tr>
-                  <th scope="row"><code>brute_force</code></th>
-                  <td>Exact ground-truth baseline, small datasets</td>
-                  <td>High</td>
-                  <td>Instant</td>
-                  <td>Slow</td>
-                </tr>
-                <tr>
                   <th scope="row"><code>hgraph</code></th>
-                  <td>General-purpose, high recall, quantized graph</td>
-                  <td>Medium</td>
+                  <td>Tier 1 default dense proximity graph, quantized traversal &amp; online updates</td>
+                  <td>Low–Medium</td>
                   <td>Fast</td>
                   <td>Very fast</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>ivf</code></th>
-                  <td>High-throughput batch search, GPU-friendly training</td>
+                  <td>Tier 1 large-scale partitioned &amp; batch dense search (100M+ corpora, optional CUDA training)</td>
                   <td>Low–Medium</td>
                   <td>Fast</td>
                   <td>Fast</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>sindi</code></th>
-                  <td>Sparse vectors (BM25-style, learned sparse)</td>
+                  <th scope="row"><code>sindi_v2</code></th>
+                  <td>Tier 1 sparse vectors (BM25, learned sparse) across in-memory and disk inverted lists</td>
                   <td>Low</td>
                   <td>Fast</td>
                   <td>Very fast</td>
                 </tr>
                 <tr>
-                  <th scope="row"><code>pyramid</code></th>
-                  <td>Multi-tenant / partitioned corpora</td>
+                  <th scope="row"><code>simq</code></th>
+                  <td>Tier 1 multi-vector late-interaction (ColBERT / MaxSim) with two-stage candidate routing</td>
                   <td>Medium</td>
                   <td>Fast</td>
                   <td>Fast</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>pyramid</code></th>
+                  <td>Tier 2 multi-tenant &amp; partitioned dense corpora scoped by <code>/</code> path hierarchies</td>
+                  <td>Medium</td>
+                  <td>Fast</td>
+                  <td>Fast</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>lazy_hgraph</code></th>
+                  <td>Tier 2 adaptive dense tables starting small as exact scans and promoting in place to <code>hgraph</code></td>
+                  <td>Low–Medium</td>
+                  <td>Instant → Fast</td>
+                  <td>Fast → Very fast</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>brute_force</code></th>
+                  <td>Tier 2 exact single-vector ground-truth baseline and small collections</td>
+                  <td>High</td>
+                  <td>Instant</td>
+                  <td>Linear</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>warp</code></th>
+                  <td>Tier 2 exact parallel MaxSim baseline for small multi-vector collections</td>
+                  <td>High</td>
+                  <td>Instant</td>
+                  <td>Linear</td>
+                </tr>
+                <tr class="deprecated">
+                  <th scope="row"><code>sindi</code> <span class="badge-deprecated">Legacy</span></th>
+                  <td>Window-first in-memory sparse snapshot format (use <code>sindi_v2</code> for new deployments)</td>
+                  <td>Low</td>
+                  <td>Fast</td>
+                  <td>Very fast</td>
                 </tr>
               </tbody>
             </table>
@@ -401,17 +442,21 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
             <article class="card">
               <h3>Language bindings</h3>
               <p>
-                Native C++ API, <code>pyvsag</code> on PyPI, and a TypeScript /
-                Node.js binding published as
+                C++17 headers and versioned C API, prebuilt <code>pyvsag</code>
+                wheels on PyPI (Linux <code>x86_64</code>/<code>aarch64</code>
+                &amp; macOS Apple Silicon), and a TypeScript / Node.js binding
+                published as
                 <a href="https://www.npmjs.com/package/vsag">vsag</a> on npm.
               </p>
             </article>
             <article class="card">
-              <h3>Benchmarks &amp; tooling</h3>
+              <h3>Benchmarks &amp; AI-ready tooling</h3>
               <p>
-                A first-class <code>tools/eval</code> runner, dataset loaders
-                for SIFT / GIST / MS&nbsp;MARCO, and scripts to reproduce the
-                numbers in our papers.
+                <code>AutoTune</code> and <code>eval_performance</code>
+                benchmark runners, Draft 2020-12
+                <a href="https://vsag.io/docs/schemas/index-build.schema.json">JSON Schemas</a>,
+                <a href="https://vsag.io/llms.txt">llms.txt</a> context bundles,
+                and a bundled <code>vsag-usage</code> coding-agent skill.
               </p>
             </article>
           </div>
@@ -463,9 +508,10 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
             <h4>Docs</h4>
             <ul>
               <li><a href="https://vsag.io/docs/en/guide/installation.html">Installation</a></li>
-              <li><a href="https://vsag.io/docs/en/guide/create_index.html">Create an index</a></li>
-              <li><a href="https://vsag.io/docs/en/guide/knn_search.html">KNN search</a></li>
-              <li><a href="https://vsag.io/docs/en/resources/index_parameters.html">Parameters</a></li>
+              <li><a href="https://vsag.io/docs/en/guide/quickstart.html">Quickstart</a></li>
+              <li><a href="https://vsag.io/docs/en/scenarios/dense_search.html">Scenario guides</a></li>
+              <li><a href="https://vsag.io/docs/en/resources/index_parameters.html">Index parameters</a></li>
+              <li><a href="https://vsag.io/llms.txt">llms.txt (AI context)</a></li>
             </ul>
           </div>
           <div>
@@ -473,7 +519,7 @@ q-&gt;Dim(128)-&gt;NumElements(1)-&gt;Float32Vectors(query)-&gt;Owner(<span clas
             <ul>
               <li><a href="https://github.com/antgroup/vsag">GitHub</a></li>
               <li><a href="https://github.com/antgroup/vsag/releases">Releases</a></li>
-              <li><a href="https://vsag.io/docs/en/resources/roadmap_2025.html">VSAG 1.0 roadmap</a></li>
+              <li><a href="https://vsag.io/docs/en/resources/release_notes.html">Release notes</a></li>
               <li><a href="https://vsag.io/docs/en/misc/contributors.html">Contributors</a></li>
             </ul>
           </div>

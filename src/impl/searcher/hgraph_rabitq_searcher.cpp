@@ -28,6 +28,7 @@
 #include "impl/reasoning/reasoning_context.h"
 #include "impl/reorder/flatten_reorder.h"
 #include "index_common_param.h"
+#include "simd/rabitq_lane.h"
 #include "simd/rabitq_simd.h"
 #include "vsag/allocator.h"
 
@@ -261,6 +262,23 @@ struct AffineFilterIP<3> {
     }
 };
 
+struct LaneFilterIP {
+    static float
+    Exact(const RaBitQFusedTraversalQuery& query, const uint8_t* code) {
+        return RaBitQLaneIP(query.transformed_query, code, query.dim);
+    }
+
+    static void
+    ExactBatch4(const RaBitQFusedTraversalQuery& query,
+                const uint8_t* code0,
+                const uint8_t* code1,
+                const uint8_t* code2,
+                const uint8_t* code3,
+                float* results) {
+        RaBitQLaneIPBatch4(query.transformed_query, code0, code1, code2, code3, query.dim, results);
+    }
+};
+
 template <>
 struct AffineFilterIP<4> {
     static float
@@ -280,7 +298,7 @@ struct AffineFilterIP<4> {
     }
 };
 
-template <uint32_t filter_bits>
+template <uint32_t filter_bits, typename Filter = AffineFilterIP<filter_bits>>
 class AffineScorer {
 public:
     static constexpr bool K_EXACT_FILTER_HINT = filter_bits >= 2;
@@ -308,7 +326,7 @@ public:
         if constexpr (filter_bits == 1) {
             *filter_inner_product = AffineFilterIP<1>::Approximate(query_, node.one_bit_code);
         } else {
-            *filter_inner_product = AffineFilterIP<filter_bits>::Exact(query_, node.one_bit_code);
+            *filter_inner_product = Filter::Exact(query_, node.one_bit_code);
         }
         const auto* metadata = node.one_bit_code + query_.one_bit_metadata_offset;
         const auto filter_metadata = read_filter_metadata(metadata);
@@ -335,12 +353,12 @@ public:
                                                  nodes[3].one_bit_code,
                                                  filter_inner_products);
         } else {
-            AffineFilterIP<filter_bits>::ExactBatch4(query_,
-                                                     nodes[0].one_bit_code,
-                                                     nodes[1].one_bit_code,
-                                                     nodes[2].one_bit_code,
-                                                     nodes[3].one_bit_code,
-                                                     filter_inner_products);
+            Filter::ExactBatch4(query_,
+                                nodes[0].one_bit_code,
+                                nodes[1].one_bit_code,
+                                nodes[2].one_bit_code,
+                                nodes[3].one_bit_code,
+                                filter_inner_products);
         }
         for (uint32_t i = 0; i < 4; ++i) {
             valid[i] = nodes[i].cluster_id < query_.cluster_count and
@@ -377,8 +395,7 @@ public:
 
     [[nodiscard]] bool
     FullDirect(const HGraphRaBitQFusedDataCell::CodeView& node, float* distance) const {
-        const float exact_filter_inner_product =
-            AffineFilterIP<filter_bits>::Exact(query_, node.one_bit_code);
+        const float exact_filter_inner_product = Filter::Exact(query_, node.one_bit_code);
         return compute_full(node, exact_filter_inner_product, distance);
     }
 
@@ -1484,6 +1501,15 @@ HGraphRaBitQSearcher::Route(const GraphInterfacePtr& route_graph,
                     route_graph, fused_graph, entry_point, allocator_, neighbors_mutex_, scorer);
             }
             case 3: {
+                if (fused_graph->UsesLanePacking()) {
+                    AffineScorer<3, LaneFilterIP> scorer(traversal_query, no_runtime_override);
+                    return route_direct_fused(route_graph,
+                                              fused_graph,
+                                              entry_point,
+                                              allocator_,
+                                              neighbors_mutex_,
+                                              scorer);
+                }
                 AffineScorer<3> scorer(traversal_query, no_runtime_override);
                 return route_direct_fused(
                     route_graph, fused_graph, entry_point, allocator_, neighbors_mutex_, scorer);
@@ -1500,7 +1526,7 @@ HGraphRaBitQSearcher::Route(const GraphInterfacePtr& route_graph,
     CHECK_ARGUMENT(not fused_graph->HasExternalSupplement(),
                    "external supplement routing requires a filter traversal codec");
     const auto score = [&](InnerIdType id, float* distance) {
-        const auto node = fused_graph->GetNodeView(id);
+        const auto node = fused_graph->GetFullCodeView(id);
         *distance = std::numeric_limits<float>::max();
         if (not enable_one_bit_search) {
             return split_codes->ComputeFusedFull(computer,
@@ -1668,6 +1694,10 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 return run_direct_search(scorer);
             }
             case 3: {
+                if (graph->UsesLanePacking()) {
+                    AffineScorer<3, LaneFilterIP> scorer(traversal_query, runtime_error_rate);
+                    return run_direct_search(scorer);
+                }
                 AffineScorer<3> scorer(traversal_query, runtime_error_rate);
                 return run_direct_search(scorer);
             }
@@ -1700,7 +1730,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                           float* distance,
                           float* lower_bound,
                           float* filter_inner_product) {
-        const auto node = graph->GetCodeView(id);
+        const auto node = graph->GetFullCodeView(id);
         *distance = std::numeric_limits<float>::max();
         *lower_bound = std::numeric_limits<float>::max();
         *filter_inner_product = std::numeric_limits<float>::quiet_NaN();
@@ -1772,7 +1802,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     };
 
     const auto refine_node = [&](InnerIdType id, float, float* distance) {
-        const auto node = graph->GetCodeView(id);
+        const auto node = graph->GetFullCodeView(id);
         ++rabitq_full_count;
         ++rabitq_reorder_fallback_full_count;
         return split_codes->ComputeFusedFull(
@@ -1782,7 +1812,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     const auto refine_node_with_hint = [&](InnerIdType id,
                                            float filter_inner_product,
                                            float* distance) {
-        const auto node = graph->GetCodeView(id);
+        const auto node = graph->GetFullCodeView(id);
         ++rabitq_full_count;
         if (exact_filter_ip_hint and IsFiniteRaBitQValue(filter_inner_product) and
             split_codes->ComputeFusedFullWithFilterIP(computer,
@@ -1814,7 +1844,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             if (duplicate == id or not filter.IsAllowed(duplicate)) {
                 continue;
             }
-            const auto node = graph->GetCodeView(duplicate);
+            const auto node = graph->GetFullCodeView(duplicate);
             float duplicate_distance = 0.0F;
             ++rabitq_full_count;
             if (split_codes->ComputeFusedFull(computer,

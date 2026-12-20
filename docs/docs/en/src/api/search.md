@@ -1,24 +1,30 @@
+<!-- vsag-doc
+tier: 1
+category: api
+status: recommended
+languages: cpp
+-->
+
 # Search Request & Filters
 
-This page covers the types that describe *how* to search: the unified
-[`SearchRequest`](#searchrequest), the filtering primitives [`Filter`](#filter) and
-[`Bitset`](#bitset), and the [`IteratorContext`](#iteratorcontext) used for incremental search. The
-deprecated [`SearchParam`](#searchparam-deprecated) is documented at the end for migration.
+This page documents the public types that configure similarity search and candidate filtering: [`SearchRequest`](#searchrequest), [`Filter`](#filter) (plus `ConcurrentFilterProvider`), [`Bitset`](#bitset), [`IteratorContext`](#iteratorcontext), [`SearchSession`](#searchsession), and the deprecated [`SearchParam`](#searchparam-deprecated).
 
 ## `SearchRequest`
 
-Declared in `vsag/search_request.h`. `SearchRequest` is a plain struct that bundles every option for
-[`Index::SearchWithRequest`](index_class.md#searchwithrequest). Fill in the fields you need and leave
-the rest at their defaults.
+Declared in `include/vsag/search_request.h`. `SearchRequest` bundles all options for [`Index::SearchWithRequest`](index_class.md#searchwithrequest) into one value struct; populate the fields you need and keep defaults for the rest.
 
 ```cpp
-vsag::SearchRequest request;
-request.query_ = query;      // DatasetPtr with one query vector
-request.mode_ = vsag::SearchMode::KNN_SEARCH;
-request.topk_ = 10;
-request.params_str_ = R"({"hgraph": {"ef_search": 100}})";
+#include <vsag/vsag.h>
 
-auto result = index->SearchWithRequest(request);
+tl::expected<vsag::DatasetPtr, vsag::Error>
+run_knn(const vsag::IndexPtr& index, const vsag::DatasetPtr& query) {
+    vsag::SearchRequest request;
+    request.query_ = query;  // DatasetPtr with one query vector (or batch for HGraph/IVF)
+    request.mode_ = vsag::SearchMode::KNN_SEARCH;
+    request.topk_ = 10;
+    request.params_str_ = R"({"hgraph": {"ef_search": 100}})";
+    return index->SearchWithRequest(request);
+}
 ```
 
 ### `SearchMode`
@@ -33,201 +39,152 @@ enum class SearchMode {
 ### Basic fields
 
 | Field | Type | Default | Meaning |
-|-------|------|---------|---------|
-| `query_` | `DatasetPtr` | `nullptr` | The query. HGraph and IVF KNN requests support multiple query vectors; other requests allow one. |
-| `mode_` | `SearchMode` | `KNN_SEARCH` | KNN vs. range search. |
-| `topk_` | `int64_t` | `10` | Neighbors to return (KNN mode). Must be positive. |
-| `radius_` | `float` | `0.5` | Distance threshold (range mode). Non-negative. |
-| `limited_size_` | `int64_t` | `-1` | Cap on range results; `-1` means no limit. |
-| `params_str_` | `std::string` | `""` | Algorithm-specific search params as JSON (e.g. `ef_search`). |
+| --- | --- | --- | --- |
+| `query_` | `DatasetPtr` | `nullptr` | Query vector(s); HGraph and IVF KNN requests also accept multi-row batched queries. |
+| `mode_` | `SearchMode` | `KNN_SEARCH` | Selects KNN search (`KNN_SEARCH`) or radius search (`RANGE_SEARCH`). |
+| `topk_` | `int64_t` | `10` | Number of nearest neighbors to return in KNN mode (`> 0`). |
+| `threshold_` | `std::optional<float>` | `std::nullopt` | Optional inclusive distance ceiling (`distance <= *threshold_`) in KNN mode. |
+| `radius_` | `float` | `0.5F` | Maximum distance threshold in range mode (`>= 0.0F`). |
+| `limited_size_` | `int64_t` | `-1` | Maximum returned matches in range mode (`-1` means unlimited). |
+| `params_str_` | `std::string` | `""` | Algorithm-specific runtime search JSON (such as `ef_search` or `scan_buckets_count`). |
 
 ### Custom query distance callback
 
-`distance_batch_func_` optionally supplies query-to-vector scores from application code. It receives
-stable external vector IDs, so a closure can keep the query and query-specific state outside VSAG:
+`distance_batch_func_` lets application code score candidate external IDs directly (smaller finite scores rank better), keeping custom query representations outside VSAG:
 
 ```cpp
-request.distance_batch_size_ = 32;
-request.distance_batch_func_ = [query](const int64_t* ids, uint64_t count, float* scores) {
-    for (uint64_t i = 0; i < count; ++i) {
-        scores[i] = Score(query, ids[i]);
-    }
-};
+#include <cstdint>
+#include <vsag/vsag.h>
+
+void
+attach_custom_scorer(vsag::SearchRequest& request) {
+    request.distance_batch_size_ = 32;
+    request.distance_batch_func_ = [](const int64_t* ids, uint64_t count, float* scores) {
+        for (uint64_t i = 0; i < count; ++i) {
+            scores[i] = static_cast<float>(ids[i] % 97);
+        }
+    };
+}
 ```
 
 | Field | Type | Default | Meaning |
-|-------|------|---------|---------|
-| `distance_batch_func_` | `SearchDistanceBatchFunc` | `nullptr` | Fills one score for each input external ID, in input order. Smaller finite scores are better. |
-| `distance_batch_size_` | `uint64_t` | `1` | Maximum IDs passed to one callback invocation. Set this to the scorer's efficient batch width for batched inference or external data access. Must be positive when a callback is set. |
+| --- | --- | --- | --- |
+| `distance_batch_func_` | `SearchDistanceBatchFunc` | `nullptr` | Writes one lower-is-better finite score per input external ID in `ids[0..count)`. |
+| `distance_batch_size_` | `uint64_t` | `1` | Maximum external IDs passed per callback invocation (`>= 1` when callback is set). |
+| `profile_` | `std::shared_ptr<SearchProfile>` | `nullptr` | Optional timing/CPU breakdown for single-query IVF custom-distance KNN (`include/vsag/search_profile.h`). |
 
-The callback is request-scoped and is not serialized. It may capture the query. `hgraph` permits a
-null `query_` in callback mode, while `ivf` still requires one query vector for bucket routing. The
-callback must be stable for one request, thread-safe if the caller enables parallel execution,
-non-throwing, and must write only finite scores.
-
-`brute_force` uses the callback for exact KNN and range search. `hgraph` supports KNN only; the
-callback drives graph traversal and final ordering, while the graph remains built with its configured
-built-in metric. Therefore recall under the callback score is not guaranteed. HGraph may score
-filtered traversal nodes to preserve graph connectivity, but filtered nodes are never returned.
-Callback HGraph does not support parallel search or `brute_force_threshold`; those configurations
-are rejected rather than silently changing search semantics.
-
-`ivf` supports callback KNN with a non-null single query vector. IVF uses its configured built-in
-metric to select `scan_buckets_count` buckets, then applies the callback to candidates in those
-buckets. The callback controls candidate ranking but cannot recover vectors outside the selected
-buckets; increase `scan_buckets_count` to improve recall. Callback IVF does not support range search,
-`disable_bucket_scan`, or bucket-graph search. Those configurations are rejected.
-Reordering is automatically disabled in callback mode. Other indexes do not support the callback.
-
-IVF callback search supports bucket-parallel execution using `parallelism` in the IVF search
-parameters (for example, `{"ivf":{"scan_buckets_count":8,"parallelism":4}}`)
-when a thread pool is available; otherwise it executes serially. Each worker owns its attribute
-Executor, batch buffers, and result heap. The processing order is **attribute filter → distance
-callback → local top-k score check → request filter → heap insertion**. The potentially expensive
-request filter is called only if the worker heap is not full or the score can improve it. Only
-candidates passing that filter enter the heap and tighten its threshold. Merging worker heaps does
-not call the filter again.
-
-Both the callback and request filter, including their shared/captured state, must support concurrent
-calls when parallel search is enabled. Filter decisions must remain stable during a request and
-must not depend on invocation order or whether other IDs have been checked.
-Batch composition and invocation order can vary; per-ID
-scores must not depend on either. `distance_batch_size_` remains the maximum width of each call,
-not a concurrency limit. Equal-score result IDs may differ with execution order. Worker-local
-thresholds can be looser than a serial threshold, so parallel search may perform more filter calls;
-score pruning reduces filter and heap work, not distance evaluations already submitted to the callback.
-In reasoning output, scored candidates are recorded as visited even if the score gate skips them.
-A filter rejection is recorded only when that filter actually runs and rejects the candidate;
-diagnostics never invoke the expensive filter solely to classify a score-pruned candidate.
+Caller requirements and index behavior:
+- **Callback contract:** Scores must be finite, deterministic within one request, independent of batch grouping or call order, and thread-safe when IVF `parallelism > 1` is enabled.
+- **`brute_force`:** Supports exact callback KNN and range search.
+- **`hgraph`:** Supports single-query callback KNN (`query_` may be `nullptr`). Traversal uses the callback over the pre-built graph, may score filtered bridge nodes without returning them, and rejects parallel search or `brute_force_threshold`.
+- **`ivf`:** Supports single-query callback KNN (reordering disabled; range search, `disable_bucket_scan`, and bucket-graph search rejected). Standard IVF routes buckets with `query_` using the index metric; IVF trained with `kmedoids` (and empty `bucket_ids_`) scores medoid document IDs through the callback instead, so all medoid IDs must remain scoreable.
+- **Parallel IVF & `SearchProfile`:** With `{"ivf":{"scan_buckets_count":8,"parallelism":4}}`, workers apply attribute filters before scoring and invoke `filter_` only for candidates that pass score pruning (or in global score order when an attribute index is active without timeout). Attach a non-shared `std::make_shared<vsag::SearchProfile>()` to `profile_` and inspect `profile_->ToString()` after `SearchWithRequest` returns.
 
 ### IVF bucket routing
 
-IVF accepts `{"ivf":{"scan_buckets_count":N,"disable_bucket_scan":true}}` through
-`params_str_`. This routing-only mode returns the `N` selected bucket IDs per query in the
-result `Dataset` instead of vector labels. `NumElements()` equals the number of queries,
-`Dim()` equals `scan_buckets_count`, `GetIds()` contains bucket IDs (with `-1` for empty
-slots), and `GetDistances()` has distances to bucket centroids. No vector scan is performed,
-so filters, `topk`, range limits, reordering, and reasoning options are ignored.
+Passing `{"ivf":{"scan_buckets_count":N,"disable_bucket_scan":true}}` in `params_str_` runs routing-only mode and returns selected bucket IDs rather than vector labels: `GetNumElements()` is the query count, `GetDim()` is `scan_buckets_count`, `GetIds()` holds bucket IDs (`-1` for empty slots), and `GetDistances()` holds centroid distances. Candidate filters, `topk_`, range limits, reordering, and `expected_labels_` are ignored.
 
 ### IVF bucket IDs bypass
 
-The `bucket_ids_` field allows callers to provide pre-selected bucket IDs, bypassing IVF's
-internal bucket routing (`ClassifyDatasForSearch`). When non-empty, the search skips centroid-based
-selection and scans only the specified buckets.
+`bucket_ids_` supplies caller-chosen bucket IDs so IVF skips internal centroid routing and scans only the listed buckets:
 
 | Field | Type | Default | Meaning |
-|-------|------|---------|---------|
-| `bucket_ids_` | `std::vector<std::vector<int64_t>>` | `{}` | Pre-selected bucket IDs for bypassing IVF routing. |
+| --- | --- | --- | --- |
+| `bucket_ids_` | `std::vector<std::vector<int64_t>>` | `{}` | Per-query ordered bucket ID lists; empty uses standard IVF bucket routing. |
 
-**Semantics:**
-- **Empty** (default): Use normal bucket routing via `ClassifyDatasForSearch`.
-- **Non-empty**: Skip routing and scan only the provided bucket IDs.
-- **Batch IVF KNN**: One outer `bucket_ids_` entry per query vector.
-  Result is rectangular: `NumElements()` is query count, `Dim()` is `topk_`.
-  Missing neighbors are `-1` with infinite distance.
-
-**Constraints:**
-- Batch IVF search supports KNN only; custom query distance and reasoning labels are unsupported.
-- A non-empty outer vector must contain exactly one non-empty entry per query vector.
-- Each bucket ID must be in range `[0, bucket_count)`.
-- Duplicate bucket IDs are rejected.
-- Incompatible with `disable_bucket_scan` mode.
-- Caller is responsible for ordering bucket IDs (no automatic sorting).
+Constraints when `bucket_ids_` is non-empty:
+- Supported for single-query and batched IVF KNN (`GetNumElements()` queries by `topk_` results, padded with `-1` and `+infinity`).
+- Provide exactly one non-empty inner vector per query row, with unique bucket IDs in `[0, bucket_count)` ordered by caller preference.
+- Incompatible with `disable_bucket_scan: true`; batched IVF KNN also rejects `distance_batch_func_` and `expected_labels_`.
 
 ### Filtering fields
 
-Three filtering mechanisms are available and are combined with logical **AND** when more than one is
-enabled.
+Multiple enabled filters combine with logical **AND**:
 
 | Field | Type | Default | Meaning |
-|-------|------|---------|---------|
-| `enable_attribute_filter_` | `bool` | `false` | Enable SQL-style attribute filtering. |
-| `attribute_filter_str_` | `std::string` | `""` | The filter expression (see below). Requires `enable_attribute_filter_`. |
-| `enable_filter_` | `bool` | `false` | Enable a custom [`Filter`](#filter) callback. |
-| `filter_` | `FilterPtr` | `nullptr` | The filter object. Requires `enable_filter_`. |
-| `enable_bitset_filter_` | `bool` | `false` | Enable a [`Bitset`](#bitset) filter. |
-| `bitset_filter_` | `BitsetPtr` | `nullptr` | The bitset. `Test(id) == true` **excludes** id. Requires `enable_bitset_filter_`. |
+| --- | --- | --- | --- |
+| `enable_attribute_filter_` | `bool` | `false` | Enables structured attribute filtering. |
+| `attribute_filter_str_` | `std::string` | `""` | SQL-like filter string parsed when `enable_attribute_filter_` is `true` and `expression_` is null. |
+| `expression_` | `ExprPtr` | `nullptr` | Pre-parsed attribute filter AST (`AstParse`); takes priority over `attribute_filter_str_`. |
+| `enable_filter_` | `bool` | `false` | Enables custom [`Filter`](#filter) evaluation. |
+| `filter_` | `FilterPtr` | `nullptr` | `Filter` instance (`CheckValid(id) == true` **keeps** `id`). |
+| `enable_bitset_filter_` | `bool` | `false` | Enables [`Bitset`](#bitset) pre-filtering. |
+| `bitset_filter_` | `BitsetPtr` | `nullptr` | `Bitset` mask (`Test(id) == true` **excludes** `id`). |
 
-The `attribute_filter_str_` grammar is SQL-like. Examples:
+Pre-parse repeated attribute expressions once with `AstParse` (declared in `include/vsag/search_request.h`) using `Index::GetAttrTypeSchema()`:
 
-```text
-category = 'electronics' AND price != 1000
-multi_in(category, ['electronics', 'clothing']) AND multi_notin(color, ['red', 'blue'])
+```cpp
+// ExprPtr AstParse(const std::string& filter_condition_str, const AttrTypeSchema* schema = nullptr);
+auto expr = vsag::AstParse("category = 'electronics' AND price != 1000",
+                           index->GetAttrTypeSchema());
 ```
 
-See [Attribute Filter (Hybrid Search)](../advanced/attribute_filter.md) and
-[Filtered Search](../advanced/filtered_search.md).
+See [Filtering and Hybrid Search](../advanced/filtered_search.md).
 
 ### Resource & iterator fields
 
 | Field | Type | Default | Meaning |
-|-------|------|---------|---------|
-| `search_allocator_` | `Allocator*` | `nullptr` | Per-search allocator; falls back to the index allocator when null. |
-| `enable_iterator_search_` | `bool` | `false` | Enable incremental (iterator) search. |
-| `p_iter_ctx_` | `IteratorContext**` | `nullptr` | Handle to the iterator state, reused across calls. |
-| `is_last_search_` | `bool` | `false` | Marks the final call of an iterator sequence. |
-| `expected_labels_` | `std::vector<int64_t>` | `{}` | Ids expected in the result; enables reasoning analysis of missed recalls. |
+| --- | --- | --- | --- |
+| `search_allocator_` | `Allocator*` | `nullptr` | Per-search temporary allocator; falls back to the index allocator when `nullptr`. |
+| `enable_iterator_search_` | `bool` | `false` | Enables stateful pagination on single-query HGraph KNN. |
+| `p_iter_ctx_` | `IteratorContext**` | `nullptr` | Pointer to caller's `IteratorContext*` handle (`nullptr` on first page). |
+| `is_last_search_` | `bool` | `false` | Signals the final iterator step; `delete` the context once finished. |
+| `expected_labels_` | `std::vector<int64_t>` | `{}` | Target IDs for missed-recall diagnosis (`Dataset::GetReasoning()`). |
 
-See [Per-Search Allocator](../advanced/search_allocator.md) and
-[Iterator Search](../advanced/iterator_search.md), plus `examples/cpp/313`/`314` for the allocator.
+See [Per-search temporary allocator](../tuning/runtime_integration.md#per-search-allocator), [Iterator Search](../scenarios/query_modes.md#iterator-search), [Missed-recall search reasoning](../tuning/diagnostics.md#search-reasoning), and runnable examples `examples/cpp/313_feature_search_allocator.cpp`, `examples/cpp/314_feature_hgraph_search_allocator.cpp`, and `examples/cpp/327_feature_search_reasoning.cpp`.
 
 ## `Filter`
 
-Declared in `vsag/filter.h`. Implement this abstract class to express arbitrary "keep this id?"
-logic. Hold it through `FilterPtr` (`std::shared_ptr<Filter>`).
+Declared in `include/vsag/filter.h` (with optional concurrency extension in `include/vsag/concurrent_filter.h`). Implement `Filter` to express custom candidate predicates and hold it via `FilterPtr` (`std::shared_ptr<Filter>`).
 
 ```cpp
 class Filter {
 public:
     enum class Distribution { NONE = 0, RELATED_TO_VECTOR };
 
-    virtual bool CheckValid(int64_t id) const = 0;          // true  => KEEP the id
-    virtual bool CheckValid(const char* data) const;         // extra-info variant (default true)
-    virtual float ValidRatio() const;                        // fraction kept (default 1.0)
-    virtual Distribution FilterDistribution() const;         // hint (default NONE)
+    virtual ~Filter() = default;
+    virtual bool CheckValid(int64_t id) const = 0;               // true => KEEP id
+    virtual bool CheckValid(const char* data) const;              // extra-info predicate (default true)
+    virtual float ValidRatio() const;                             // pass ratio in [0, 1] (default 1.0F)
+    virtual Distribution FilterDistribution() const;              // correlation hint (default NONE)
     virtual void GetValidIds(const int64_t** valid_ids, int64_t& count) const;
+    virtual const uint8_t* GetValidBitmap(uint64_t* size) const;  // optional dense validity bytes
 };
 ```
 
-> **Convention:** `Filter::CheckValid(id)` returns `true` to **keep** a vector. This is the opposite
-> of the `bitset` / `std::function<bool(int64_t)>` pre-filter overloads on
-> [`Index`](index_class.md#knnsearch-overloads), where `true` means *filtered out*. Keep this
-> distinction in mind when choosing an overload.
+> **Polarity warning:** `Filter::CheckValid(id)` returns `true` to **keep** a candidate. By contrast, `Bitset` and `std::function<bool(int64_t)>` pre-filters on [`Index::KnnSearch`](index_class.md#knnsearch-overloads) treat `true` as **filtered out**.
 
 | Member | Purpose |
-|--------|---------|
-| `CheckValid(int64_t id)` | Core predicate. `true` keeps the id in results. |
-| `CheckValid(const char* data)` | Predicate over an element's extra-info bytes. Defaults to `true`. |
-| `ValidRatio()` | Estimated fraction of vectors that pass; lets the engine pick a strategy. |
-| `FilterDistribution()` | `RELATED_TO_VECTOR` hints validity correlates with vector position. |
-| `GetValidIds(...)` | Optionally expose the explicit valid-id set. |
+| --- | --- |
+| `CheckValid(int64_t id)` | Pure virtual ID predicate; returning `true` allows `id` into results. |
+| `CheckValid(const char* data)` | Optional predicate over an element's extra-info bytes (`true` by default). |
+| `ValidRatio()` | Estimated pass ratio (`1.0F` means unfiltered), guiding search traversal strategy. |
+| `FilterDistribution()` | `RELATED_TO_VECTOR` hints that filter validity correlates with vector locality. |
+| `GetValidIds(valid_ids, count)` | Optionally exposes an explicit array of allowed IDs. |
+| `GetValidBitmap(size)` | Optionally returns a byte-per-ID validity table (`!= 0` keeps) in the checked ID space. |
 
-See `examples/cpp/301_feature_filter.cpp`.
+For parallel search with stateful evaluators, a `Filter` subclass can also inherit `ConcurrentFilterProvider` (`include/vsag/concurrent_filter.h`) and implement `TryLease(uint32_t maximum) const` to hand out exclusive per-slot `FilterPtr` evaluators in a `ConcurrentFilterLease`. See `examples/cpp/301_feature_filter.cpp`.
 
 ## `Bitset`
 
-Declared in `vsag/bitset.h`. A compact set of bit flags keyed by position, held through `BitsetPtr`.
-It is used both as a filtering input and as a utility (e.g. the result of
-[`l2_and_filtering`](types.md#utility-functions)).
+Declared in `include/vsag/bitset.h` and held via `BitsetPtr` (`std::shared_ptr<Bitset>`). Used as an exclusion mask in search pre-filters and returned by [`l2_and_filtering`](types.md#utility-functions).
 
 ```cpp
-static BitsetPtr Random(int64_t length);  // random bitset of the given length
-static BitsetPtr Make();                  // empty bitset
+static BitsetPtr Random(int64_t length);
+static BitsetPtr Make();
 
-void Set(int64_t pos, bool value);
-void Set(int64_t pos);       // = Set(pos, true)
-bool Test(int64_t pos) const;
-uint64_t Count();            // number of set bits
-std::string Dump();          // debug dump
+virtual void Set(int64_t pos, bool value) = 0;
+void Set(int64_t pos);                      // Set(pos, true)
+virtual bool Test(int64_t pos) const = 0;
+virtual uint64_t Count() = 0;               // number of bits set to true
+virtual std::string Dump() = 0;
 ```
 
-> When a `Bitset` is used as a search pre-filter (`bitset_filter_`, or the `invalid` argument of
-> `KnnSearch` / `RangeSearch`), `Test(id) == true` means the id is **filtered out**.
+> When passed as `SearchRequest::bitset_filter_` or the `invalid` argument of `KnnSearch` / `RangeSearch`, `Test(id) == true` means `id` is **excluded**.
 
 ## `IteratorContext`
 
-Declared in `vsag/iterator_context.h`. An opaque handle that stores the position of an in-progress
-iterator search so that subsequent calls resume where the previous one stopped.
+Declared in `include/vsag/iterator_context.h`. Opaque state handle allocated by VSAG on the first page of an iterator search so subsequent `SearchWithRequest` or `KnnSearch` calls resume traversal.
 
 ```cpp
 class IteratorContext {
@@ -236,18 +193,39 @@ public:
 };
 ```
 
-You do not construct or inspect it directly. VSAG allocates it on the first iterator search; pass the
-same handle back (via `SearchRequest::p_iter_ctx_`, or the `KnnSearch` iterator overload) on each
-subsequent call, and set the last-search flag on the final call so the engine can release it. See
-[Iterator Search](../advanced/iterator_search.md).
+Initialize `vsag::IteratorContext* ctx = nullptr;`, pass `&ctx` in `SearchRequest::p_iter_ctx_` (with `enable_iterator_search_ = true`), and `delete ctx;` once pagination finishes. See [Iterator Search](../scenarios/query_modes.md#iterator-search).
+
+## `SearchSession`
+
+Declared in `include/vsag/search_session.h` and created via [`Index::OpenSearchSession`](index_class.md#opensearchsession). `SearchSession` provides an RAII, single-consumer continuation cursor over a fixed query (currently backed by `hgraph`):
+
+```cpp
+struct SearchSessionNextOptions {
+    uint64_t max_candidates{10};
+    std::string search_parameters{R"({"hgraph":{"ef_search":100}})"};
+    FilterPtr filter{nullptr};
+};
+
+class SearchSession {
+public:
+    virtual ~SearchSession() noexcept = default;
+    virtual tl::expected<DatasetPtr, Error> Next(uint64_t max_candidates) = 0;
+    virtual tl::expected<DatasetPtr, Error> Next(const SearchSessionNextOptions& options) = 0;
+    virtual bool HasMore() const noexcept = 0;
+    virtual void Close() noexcept = 0;
+};
+```
+
+- Each `Next(...)` call returns up to `max_candidates` newly delivered neighbors sorted within that page; already delivered IDs never repeat.
+- `Next(options)` overrides `search_parameters` and `filter` for that call only without mutating the session's open-time defaults, and re-evaluates previously rejected undelivered vertices under the new filter.
+- Do not mutate the index or call `Next` / `HasMore` / `Close` concurrently on the same session. Stop pagination when a page returns empty for your current filter as well as when `HasMore()` becomes `false`. See `examples/cpp/332_feature_search_session.cpp`.
 
 ## `SearchParam` (deprecated)
 
-Declared in `vsag/search_param.h`. `SearchParam` predates `SearchRequest` and is retained only for
-the deprecated `KnnSearch(query, k, SearchParam&)` overload.
+Declared in `include/vsag/search_param.h` and retained only for the deprecated `Index::KnnSearch(query, k, SearchParam&)` overload:
 
 ```cpp
-struct SearchParam {  // [[deprecated]] use SearchRequest
+struct SearchParam {  // [[deprecated("Use SearchRequest instead")]]
     bool is_iter_filter{false};
     bool is_last_search{false};
     const std::string& parameters;
@@ -257,12 +235,10 @@ struct SearchParam {  // [[deprecated]] use SearchRequest
 };
 ```
 
-**Prefer [`SearchRequest`](#searchrequest) + [`SearchWithRequest`](index_class.md#searchwithrequest)
-for all new code.** `SearchParam` holds `parameters` by reference, so the referenced string must
-outlive the call.
+Use [`SearchRequest`](#searchrequest) and [`Index::SearchWithRequest`](index_class.md#searchwithrequest) for all new code. Note that `SearchParam::parameters` is a reference, so the backing `std::string` must outlive the search call.
 
 ## See also
 
-- [Index](index_class.md) — the search methods that consume these types.
-- [Dataset](dataset.md) — building the `query_` and reading results.
-- [Auxiliary Types](types.md) — attribute value types used by attribute filters.
+- [Index](index_class.md) — `SearchWithRequest`, `OpenSearchSession`, `KnnSearch`, and `RangeSearch`.
+- [Dataset](dataset.md) — constructing `query_` datasets and inspecting result metrics.
+- [Auxiliary Types](types.md) — `AttributeSet` and `AttrValueType` for hybrid search.

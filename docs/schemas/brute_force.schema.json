@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/brute_force.schema.json",
+  "title": "VSAG BruteForce Index Parameters",
+  "description": "Build and search JSON Schema definitions for the Tier 2 'brute_force' exact flat-scan index.",
+  "x-vsag-tier": 2,
+  "$defs": {
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional BruteForce build parameters nested under 'index_param'.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "base_quantization_type": {
+          "type": "string",
+          "enum": [
+            "fp32",
+            "fp16",
+            "bf16",
+            "sq8",
+            "sq4",
+            "sq8_uniform",
+            "sq4_uniform",
+            "sq8_local",
+            "sq4_local",
+            "pq",
+            "pqfs",
+            "rabitq",
+            "saq"
+          ],
+          "default": "fp32",
+          "description": "Flat-store vector quantizer ('fp32', 'fp16', and 'bf16' preserve exact training-free Add and RangeSearch).",
+          "x-vsag-tier": 2
+        },
+        "base_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "block_memory_io",
+          "description": "IO backend for flat vector storage.",
+          "x-vsag-tier": 2
+        },
+        "base_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when base_io_type uses disk storage.",
+          "x-vsag-tier": 2
+        },
+        "base_pq_dim": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Subspace count for 'pq' and 'pqfs' (must divide dim evenly).",
+          "x-vsag-tier": 2
+        },
+        "store_raw_vector": {
+          "type": "boolean",
+          "default": false,
+          "description": "Retain vector norms on fp32 codes so cosine BruteForce indexes support GetRawVectorByIds.",
+          "x-vsag-tier": 2
+        },
+        "thread_count": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Internal worker thread count when no external Engine thread pool is attached.",
+          "x-vsag-tier": 2
+        },
+        "use_attribute_filter": {
+          "type": "boolean",
+          "default": false,
+          "description": "Build attribute inverted lists for structured filter expressions.",
+          "x-vsag-tier": 2
+        },
+        "resize_increase_count_bit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31,
+          "default": 10,
+          "description": "Log2 of slot-growth batch size in [1, 31] (10 grows by 1024 slots).",
+          "x-vsag-tier": 2
+        },
+        "use_residual": {
+          "type": "boolean",
+          "default": false,
+          "deprecated": true,
+          "description": "[Legacy] Compatibility flag allocating a precise store; BruteForce never performs search-time reranking.",
+          "x-vsag-tier": 3
+        },
+        "precise_quantization_type": {
+          "type": "string",
+          "enum": [
+            "fp32",
+            "fp16",
+            "bf16",
+            "sq8",
+            "sq4",
+            "sq8_uniform",
+            "sq4_uniform",
+            "sq8_local",
+            "sq4_local",
+            "pq",
+            "rabitq",
+            "saq"
+          ],
+          "default": "fp32",
+          "deprecated": true,
+          "description": "[Legacy] Unused precise-store quantizer compatibility key.",
+          "x-vsag-tier": 3
+        },
+        "precise_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "block_memory_io",
+          "deprecated": true,
+          "description": "[Legacy] Unused precise-store IO compatibility key.",
+          "x-vsag-tier": 3
+        },
+        "precise_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "deprecated": true,
+          "description": "[Legacy] Unused precise-store file path compatibility key.",
+          "x-vsag-tier": 3
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type", "dim"],
+      "description": "CreateIndex('brute_force', ...) JSON configuration envelope ('index_param' is optional).",
+      "x-vsag-tier": 2,
+      "properties": {
+        "dtype": {
+          "$ref": "common.schema.json#/$defs/dense_float_dtype"
+        },
+        "metric_type": {
+          "$ref": "common.schema.json#/$defs/metric_type"
+        },
+        "dim": {
+          "$ref": "common.schema.json#/$defs/dim"
+        },
+        "repr": {
+          "type": "string",
+          "const": "dense",
+          "description": "Optional record layout ('dense' for BruteForce).",
+          "x-vsag-tier": 2
+        },
+        "extra_info_size": {
+          "$ref": "common.schema.json#/$defs/extra_info_size"
+        },
+        "use_old_serial_format": {
+          "$ref": "common.schema.json#/$defs/use_old_serial_format"
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Runtime flat-scan search options accepted at root or nested under 'brute_force'.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "parallelism": {
+          "$ref": "common.schema.json#/$defs/search_parallelism"
+        },
+        "use_extra_info_filter": {
+          "type": "boolean",
+          "default": false,
+          "description": "Evaluate query Filter predicates against stored extra_info bytes rather than IDs.",
+          "x-vsag-tier": 2
+        },
+        "enable_reorder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Accepted by the shared parser for compatibility, unused by exhaustive flat scan.",
+          "x-vsag-tier": 2
+        },
+        "factor": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Accepted by the shared parser for compatibility, unused by exhaustive flat scan.",
+          "x-vsag-tier": 2
+        },
+        "timeout_ms": {
+          "$ref": "common.schema.json#/$defs/search_timeout_ms"
+        }
+      }
+    },
+    "search": {
+      "description": "Search JSON envelope for 'brute_force' (either root-level keys such as '{}' / '{\"parallelism\": 4}' or a 'brute_force' sub-object).",
+      "x-vsag-tier": 2,
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["brute_force"],
+          "properties": {
+            "threshold": {
+              "$ref": "common.schema.json#/$defs/search_threshold"
+            },
+            "brute_force": {
+              "$ref": "#/$defs/search_params"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "not": {
+            "required": ["brute_force"]
+          },
+          "properties": {
+            "threshold": {
+              "$ref": "common.schema.json#/$defs/search_threshold"
+            },
+            "parallelism": {
+              "$ref": "common.schema.json#/$defs/search_parallelism"
+            },
+            "use_extra_info_filter": {
+              "type": "boolean",
+              "default": false,
+              "description": "Evaluate query Filter predicates against stored extra_info bytes.",
+              "x-vsag-tier": 2
+            },
+            "enable_reorder": {
+              "type": "boolean",
+              "default": true,
+              "description": "Accepted by the shared parser for compatibility.",
+              "x-vsag-tier": 2
+            },
+            "factor": {
+              "type": "number",
+              "default": 0.0,
+              "description": "Accepted by the shared parser for compatibility.",
+              "x-vsag-tier": 2
+            },
+            "timeout_ms": {
+              "$ref": "common.schema.json#/$defs/search_timeout_ms"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$ref": "#/$defs/build"
+}

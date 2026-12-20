@@ -16,7 +16,7 @@
 The canonical documentation for index analysis (the `pyvsag-analyze-index` workflow) lives in the
 website source tree.
 
-- Local English docs: [docs/docs/en/src/resources/analyze_index.md](../../docs/docs/en/src/resources/analyze_index.md)
-- Local Chinese docs: [docs/docs/zh/src/resources/analyze_index.md](../../docs/docs/zh/src/resources/analyze_index.md)
-- Website: <https://vsag.io/docs/resources/analyze_index.html>
-- Chinese website: <https://vsag.io/docs/zh/resources/analyze_index.html>
+- Local English docs: [docs/docs/en/src/tuning/diagnostics.md](../../docs/docs/en/src/tuning/diagnostics.md#index-diagnosis)
+- Local Chinese docs: [docs/docs/zh/src/tuning/diagnostics.md](../../docs/docs/zh/src/tuning/diagnostics.md#索引诊断)
+- Website: <https://vsag.io/docs/tuning/diagnostics.html#index-diagnosis>
+- Chinese website: <https://vsag.io/docs/zh/tuning/diagnostics.html#索引诊断>

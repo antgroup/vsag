@@ -33,6 +33,7 @@ locate the right document below first.
 
 - [`AGENTS.md`](../../AGENTS.md) — index + hard constraints (entry point).
 - [`docs/agents/`](.) — detailed agent operating docs (this directory).
+- [`docs/agents/docs-style-guide.md`](docs-style-guide.md) — plain technical writing style, 3+1 feature tiering, `<!-- vsag-doc -->` metadata contract, and page templates for `docs/docs/{en,zh}/src/`.
 - [`.github/agent-prompts/`](../../.github/agent-prompts/) — shared agent
   workflows (e.g. `/create-issue`).
 
@@ -92,7 +93,7 @@ preserve published URLs and user expectations).
 | New build flag or dependency | `DEVELOPMENT.md`, `docs/agents/build-and-test.md`. |
 | Workflow / policy change | `CONTRIBUTING.md`, the matching file under `docs/agents/`. |
 | New index parameter | `docs/docs/{en,zh}/src/resources/index_parameters.md` and the per-index page. |
-| Behavior change in `eval_performance` | `docs/docs/{en,zh}/src/resources/eval.md`; keep `tools/eval/README{,_zh}.md` as link-only entry points. |
+| Behavior change in `eval_performance` | `docs/docs/{en,zh}/src/tuning/autotune_and_eval.md`; keep `tools/eval/README{,_zh}.md` as link-only entry points. |
 
 ## Pending follow-ups
 

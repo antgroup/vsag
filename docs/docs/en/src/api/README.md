@@ -1,50 +1,70 @@
-# API Reference
+<!-- vsag-doc
+tier: 1
+category: api
+status: recommended
+languages: cpp
+-->
 
-This chapter is a curated reference for VSAG's **public C++ API** — the headers installed under
-`include/vsag/`. It documents the classes, structs, enums, and free functions an application links
-against, grouped by responsibility. The installed headers remain the authoritative source of
-truth; the pages here explain intent, ownership, and how the pieces fit together.
+<a id="api-reference"></a>
 
-> Looking for how to *configure* an index (the JSON `index_param` / search keys)? That is covered
-> in [Index Parameters](../resources/index_parameters.md) and each [index page](../indexes/).
-> This chapter covers the *code* surface (types and methods), not the JSON schema.
+# C++ API Reference
+
+This chapter documents VSAG's public C++17 API installed under `include/vsag/`. It organizes the classes, structs, enums, and free functions by responsibility and explains ownership, lifetimes, and calling contracts alongside the authoritative headers.
+
+| Item | Details |
+| --- | --- |
+| Umbrella header | `#include <vsag/vsag.h>` (`include/vsag/vsag.h`) |
+| Namespace & standard | `vsag` namespace, C++17 or newer |
+| Related | [5-Minute Quickstart](../guide/quickstart.md), [Core Concepts](../guide/core_concepts.md), [Indexes](../indexes/), [Index Parameters](../resources/index_parameters.md) |
+
+> To configure index build and search JSON keys (`index_param`, quantizers, and runtime options), see [Indexes](../indexes/), [Quantization](../quantization/), and [Index Parameters](../resources/index_parameters.md). For other language bindings, see [Python (`pyvsag`)](../guide/pyvsag.md) and [C API](../guide/c_api.md).
 
 ## Include and namespace
 
-A single umbrella header pulls in the whole public API, and every symbol lives in the `vsag`
-namespace:
+Include `<vsag/vsag.h>` to pull in the entire public C++ surface. Every public symbol lives in the `vsag` namespace:
 
 ```cpp
-#include <vsag/vsag.h>   // includes factory.h, index.h, dataset.h, engine.h, ...
+#include <string>
+#include <vsag/vsag.h>
 
-int main() {
+int
+main() {
     vsag::init();                       // one-time process initialization
     std::string ver = vsag::version();  // git-derived version string
+    return ver.empty() ? 1 : 0;
 }
 ```
 
 | Free function | Header | Description |
-|---------------|--------|-------------|
-| `bool vsag::init()` | `vsag/vsag.h` | Initializes the library. Call once before other APIs. Always returns `true`. |
-| `std::string vsag::version()` | `vsag/vsag.h` | Returns the build version derived from the git revision. |
+| --- | --- | --- |
+| `bool vsag::init()` | `include/vsag/vsag.h` | Initializes the library once per process before other API calls. Always returns `true`. |
+| `std::string vsag::version()` | `include/vsag/vsag.h` | Returns the build version string derived from the git revision. |
 
 ## Error-handling model
 
-Almost every fallible call returns `tl::expected<T, Error>` (a `std::expected`-style type shipped in
-`vsag/expected.hpp`) instead of throwing. A handful of legacy statistics accessors still throw
-`std::runtime_error` when unsupported; those are called out on the [Index](index_class.md) page.
+Most fallible operations return `tl::expected<T, Error>` (declared in `include/vsag/expected.hpp`) rather than throwing C++ exceptions. A small set of legacy statistics accessors throw `std::runtime_error` when an index does not implement them; those methods are marked explicitly on the [Index](index_class.md) page.
 
 ```cpp
-auto result = vsag::Factory::CreateIndex("hgraph", params);
-if (not result.has_value()) {
-    const vsag::Error& err = result.error();
-    std::cerr << "create failed: " << static_cast<int>(err.type) << " " << err.message << "\n";
-    return;
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vsag/vsag.h>
+
+void
+create_example(const std::string& params) {
+    auto result = vsag::Factory::CreateIndex("hgraph", params);
+    if (not result.has_value()) {
+        const vsag::Error& err = result.error();
+        std::cerr << "create failed (" << static_cast<int>(err.type) << "): " << err.message
+                  << '\n';
+        return;
+    }
+    std::shared_ptr<vsag::Index> index = result.value();
+    (void)index;
 }
-std::shared_ptr<vsag::Index> index = result.value();
 ```
 
-`Error` carries a machine-readable `type` and a human-readable `message`:
+`Error` pairs a machine-readable `ErrorType` code with a diagnostic `message`:
 
 ```cpp
 struct Error {
@@ -55,48 +75,45 @@ struct Error {
 
 ### `ErrorType`
 
-Defined in `vsag/errors.h`. Values start at `1` (`0` is reserved).
+Declared in `include/vsag/errors.h`. Enumerator values start at `1` (`0` is reserved).
 
 | Category | Value | Meaning |
-|----------|-------|---------|
-| Common | `UNKNOWN_ERROR` | Unknown error. |
-| Common | `INTERNAL_ERROR` | Internal algorithm error. |
-| Common | `INVALID_ARGUMENT` | An argument was invalid. |
-| Behavior | `WRONG_STATUS` | Index is in the wrong state for the call. |
-| Behavior | `BUILD_TWICE` | The index was already built and cannot be built again. |
-| Behavior | `INDEX_NOT_EMPTY` | Deserializing onto a non-empty index. |
-| Behavior | `UNSUPPORTED_INDEX` | Requested an index type that does not exist. |
-| Behavior | `UNSUPPORTED_INDEX_OPERATION` | This index does not implement the called method. |
-| Behavior | `DIMENSION_NOT_EQUAL` | Request dimension differs from the index dimension. |
-| Behavior | `INDEX_EMPTY` | Index is empty; cannot search or serialize. |
+| --- | --- | --- |
+| Common | `UNKNOWN_ERROR` | Unclassified failure. |
+| Common | `INTERNAL_ERROR` | Internal algorithm or invariant failure. |
+| Common | `INVALID_ARGUMENT` | Caller supplied an invalid parameter or missing ID. |
+| Behavior | `WRONG_STATUS` | Index is in an invalid state for the requested call. |
+| Behavior | `BUILD_TWICE` | Index was already built and cannot run `Build` again. |
+| Behavior | `INDEX_NOT_EMPTY` | `Deserialize` or `DeserializeStreaming` targeted a non-empty index. |
+| Behavior | `UNSUPPORTED_INDEX` | Requested index factory name does not exist. |
+| Behavior | `UNSUPPORTED_INDEX_OPERATION` | Concrete index does not implement this optional method. |
+| Behavior | `DIMENSION_NOT_EQUAL` | Input vector dimension does not match the index dimension. |
+| Behavior | `INDEX_EMPTY` | Index is empty and cannot execute search or serialization. |
 | Runtime | `NO_ENOUGH_MEMORY` | Memory allocation failed. |
-| Runtime | `READ_ERROR` | Failed to read from a binary. |
-| Runtime | `MISSING_FILE` | A required index file is missing during deserialization. |
-| Runtime | `INVALID_BINARY` | Serialized binary content is invalid. |
+| Runtime | `READ_ERROR` | Failed to read from a serialized binary or reader. |
+| Runtime | `MISSING_FILE` | Required external file was missing during deserialization. |
+| Runtime | `INVALID_BINARY` | Serialized binary header, layout, or payload is corrupted. |
 
-Because most index methods are `virtual` with a default body that returns
-`UNSUPPORTED_INDEX_OPERATION`, an "unsupported" result is normal and expected: it means the concrete
-index does not implement that optional capability. Use
-[`Index::CheckFeature`](index_class.md#checkfeature) to probe support ahead of time.
+Most `Index` virtual methods default to returning `UNSUPPORTED_INDEX_OPERATION` when an algorithm does not implement an optional capability. Call [`Index::CheckFeature`](index_class.md#checkfeature) ahead of time to test feature availability cleanly.
 
 ## Header map
 
-| Header | Primary symbols | Reference page |
-|--------|-----------------|----------------|
-| `factory.h`, `engine.h`, `vsag.h` | `Factory`, `Engine`, `init`, `version` | [Factory & Engine](factory_engine.md) |
-| `index.h` | `Index`, `IndexType`, `RemoveMode`, `MergeUnit` | [Index](index_class.md) |
-| `dataset.h` | `Dataset`, `SparseVector`, `MultiVector` | [Dataset](dataset.md) |
-| `search_request.h`, `filter.h`, `bitset.h`, `search_param.h`, `iterator_context.h` | `SearchRequest`, `Filter`, `Bitset` | [Search Request & Filters](search.md) |
-| `binaryset.h`, `readerset.h` | `BinarySet`, `Binary`, `Reader`, `ReaderSet` | [Serialization Types](serialization.md) |
-| `resource.h`, `allocator.h`, `thread_pool.h`, `options.h`, `logger.h` | `Resource`, `Allocator`, `ThreadPool`, `Options`, `Logger` | [Resource Management](resource.md) |
-| `attribute.h`, `index_features.h`, `index_detail_info.h`, `utils.h`, `constants.h` | `Attribute`, `IndexFeature`, `IndexDetailInfo` | [Auxiliary Types](types.md) |
+| Public headers | Primary symbols | Reference page |
+| --- | --- | --- |
+| `include/vsag/factory.h`, `include/vsag/engine.h`, `include/vsag/vsag.h` | `Factory`, `Engine`, `init`, `version` | [Factory & Engine](factory_engine.md) |
+| `include/vsag/index.h` | `Index`, `IndexType`, `RemoveMode`, `MergeUnit`, `StreamingIndexMetadata` | [Index](index_class.md) |
+| `include/vsag/dataset.h`, `include/vsag/search_metrics.h` | `Dataset`, `SparseVector`, `MultiVector`, `MultiVector16`, `SearchResultMetrics` | [Dataset](dataset.md) |
+| `include/vsag/search_request.h`, `include/vsag/search_session.h`, `include/vsag/search_profile.h`, `include/vsag/filter.h`, `include/vsag/concurrent_filter.h`, `include/vsag/bitset.h`, `include/vsag/iterator_context.h`, `include/vsag/search_param.h` | `SearchRequest`, `SearchSession`, `SearchProfile`, `Filter`, `ConcurrentFilterProvider`, `Bitset`, `IteratorContext` | [Search Request & Filters](search.md) |
+| `include/vsag/binaryset.h`, `include/vsag/readerset.h`, `include/vsag/load_parameters.h`, `include/vsag/serialize_writer.h`, `include/vsag/deserialize_reader.h` | `BinarySet`, `Binary`, `Reader`, `Writer`, `ReaderSet`, `UserDefinedIOSet`, `LoadParameters`, `SerializeWriter`, `DeserializeReader` | [Serialization Types](serialization.md) |
+| `include/vsag/resource.h`, `include/vsag/search_resource.h`, `include/vsag/allocator.h`, `include/vsag/thread_pool.h`, `include/vsag/options.h`, `include/vsag/logger.h` | `Resource`, `SearchResource`, `Allocator`, `AllocatorWrapper`, `ThreadPool`, `Options`, `Logger` | [Resource Management](resource.md) |
+| `include/vsag/attribute.h`, `include/vsag/index_features.h`, `include/vsag/index_detail_info.h`, `include/vsag/utils.h`, `include/vsag/constants.h` | `Attribute`, `AttributeSet`, `IndexFeature`, `IndexDetailInfo`, `RPTPartitionParams` | [Auxiliary Types](types.md) |
 
 ## In this chapter
 
-- [Factory & Engine](factory_engine.md) — create indexes and readers; own resources with `Engine`.
-- [Index](index_class.md) — the core index interface: build, search, update, serialize, inspect.
-- [Dataset](dataset.md) — the builder-pattern container for vectors, ids, and metadata.
-- [Search Request & Filters](search.md) — `SearchRequest`, `Filter`, `Bitset`, iterator context.
-- [Serialization Types](serialization.md) — `BinarySet` / `Binary` and `Reader` / `ReaderSet`.
-- [Resource Management](resource.md) — allocator, thread pool, engine resources, options, logger.
-- [Auxiliary Types](types.md) — attributes, feature flags, index detail info, and utility helpers.
+- [Factory & Engine](factory_engine.md) — create indexes, file/callback readers, and user-defined IO handles, or bind shared resources with `Engine`.
+- [Index](index_class.md) — build, train, search, update, merge, serialize, load, and inspect indexes.
+- [Dataset](dataset.md) — construct dense, sparse, and multi-vector inputs and read search results or per-query metrics.
+- [Search Request & Filters](search.md) — configure `SearchRequest`, `SearchSession`, `Filter`, `Bitset`, and custom distance callbacks.
+- [Serialization Types](serialization.md) — manage `LoadParameters`, `BinarySet`, `ReaderSet`, `UserDefinedIOSet`, and chunked writers/readers.
+- [Resource Management](resource.md) — customize `Allocator`, `ThreadPool`, `Resource`, `SearchResource`, `Options`, and `Logger`.
+- [Auxiliary Types](types.md) — work with `AttributeSet`, `IndexFeature`, `IndexDetailInfo`, `utils.h` helpers, and `constants.h` keys.

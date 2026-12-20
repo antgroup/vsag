@@ -298,7 +298,8 @@ TestAdapterSerializeAndDeserialize(QuantizerType quantizer_type,
         throw;
     }
 }
-TEST_CASE("QuantizerAdapter Serialize AND Deserialize", "[ut][QuantizerAdapter][Serialize]") {
+TEST_CASE("QuantizerAdapter Serialize AND Deserialize",
+          "[ut][QuantizerAdapter][Serialize][nightly_matrix]") {
     for (const auto& config : quantizer_test_configs) {
         for (auto dim : config.dims) {
             for (auto count : config.counts) {

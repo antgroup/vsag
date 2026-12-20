@@ -20,6 +20,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 #include "attr/argparse.h"
@@ -37,6 +38,8 @@
 #include "index_common_param.h"
 #include "io/memory_io/memory_io_parameter.h"
 #include "quantization/quantizer_parameter.h"
+#include "storage/stream_reader.h"
+#include "storage/stream_writer.h"
 #include "unittest.h"
 #include "utils/lock_strategy.h"
 #include "utils/timer.h"
@@ -1807,4 +1810,62 @@ TEST_CASE("HGraph RaBitQ searcher fallback traversal path", "[ut][HGraphRaBitQSe
     }
 }
 
+TEST_CASE("Lane and plane traversal return identical routes, IDs and distances",
+          "[ut][HGraphRaBitQSearcher][lane]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr InnerIdType count = 12;
+    constexpr uint64_t dim = 192;
+    const bool fallback = GENERATE(false, true);
+    auto fx = make_fused_fixture(allocator, dim, 8, 3, count, false, false, fallback);
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto gp = std::make_shared<GraphDataCellParameter>();
+    gp->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    gp->max_degree_ = 8;
+    gp->init_max_capacity_ = count;
+    auto lanes = std::make_shared<HGraphRaBitQFusedDataCell>(
+        gp, fx.split->OneBitCodeSize(), fx.split->SupplementCodeSize(), common, nullptr, true);
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    fx.graph->Serialize(writer);
+    IOStreamReader reader(stream);
+    lanes->Deserialize(reader);
+    HGraphRaBitQSearcher searcher(common, nullptr);
+    for (bool filter : {false, true}) {
+        for (InnerIdType q = 0; q < count; ++q) {
+            const auto* query = fx.vectors.data() + q * dim;
+            auto computer = fx.split->FactoryFusedComputer(query);
+            REQUIRE(searcher.Route(fx.graph, fx.graph, fx.flatten, computer, 0, filter) ==
+                    searcher.Route(lanes, lanes, fx.flatten, computer, 0, filter));
+            auto run = [&](const auto& graph) {
+                InnerSearchParam param;
+                param.ep = 0;
+                param.ef = 12;
+                param.topk = 4;
+                param.rerank_topk = 4;
+                param.enable_rabitq_one_bit_search = filter;
+                param.enable_reorder = true;
+                auto visited = std::make_shared<VisitedList>(count, allocator.get());
+                QueryContext ctx;
+                ctx.alloc = allocator.get();
+                return searcher.Search(
+                    graph, fx.flatten, visited, query, param, &ctx, nullptr, nullptr);
+            };
+            auto a = run(fx.graph);
+            auto b = run(lanes);
+            REQUIRE(a != nullptr);
+            REQUIRE(b != nullptr);
+            REQUIRE(a->Size() > 0);
+            REQUIRE(a->Size() == b->Size());
+            while (a->Size()) {
+                REQUIRE(a->Top().second == b->Top().second);
+                REQUIRE(a->Top().first == b->Top().first);
+                a->Pop();
+                b->Pop();
+            }
+        }
+    }
+}
 }  // namespace vsag

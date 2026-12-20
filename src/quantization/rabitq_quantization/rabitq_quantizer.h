@@ -363,7 +363,8 @@ public:
                              float* distance,
                              float* lower_bound,
                              float* centered_filter_inner_product,
-                             RaBitQFusedIPPrecision* precision) const;
+                             RaBitQFusedIPPrecision* precision,
+                             bool packed_filter = false) const;
 
     bool
     ComputeFusedAffineFullWithFilterIP(const float* transformed_query,
@@ -380,7 +381,8 @@ public:
                                  float g_add,
                                  const uint8_t* one_bit_code,
                                  const uint8_t* supplement_code,
-                                 float* distance) const;
+                                 float* distance,
+                                 bool packed_filter = false) const;
     // =============================================================================
     //  Quantizer Framework — CRTP Impl hooks for the generic pipeline
     // =============================================================================
@@ -691,7 +693,8 @@ public:
         float* dists,
         float* lower_bound,
         float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN(),
-        float* filter_inner_product = nullptr) const;
+        float* filter_inner_product = nullptr,
+        bool lane_packed = false) const;
 
     // Same coarse x-bit estimate as ComputeDistWithOneBitLowerBound(). When the
     // filter-stage inner product is exact, it is returned for direct split
@@ -706,7 +709,8 @@ public:
         float* dists,
         float* lower_bound,
         float* filter_inner_product,
-        float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN()) const;
+        float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN(),
+        bool lane_packed = false) const;
 
     // [filter-stage] Use batch kernels for L2/IP with 1-4 filter bits and split-code storage.
     // Other metrics or bit widths use four per-code calls. For L2/IP with 1-4 filter bits but
@@ -730,7 +734,8 @@ public:
         bool& computed2,
         bool& computed3,
         bool& computed4,
-        float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN()) const;
+        float runtime_rabitq_error_rate = std::numeric_limits<float>::quiet_NaN(),
+        bool lane_packed = false) const;
     // =============================================================================
     //  Distance Computation — Split-Code Full Distance (reorder stage)
     //  Full x+y distance from split (filter + supplement) codes.
@@ -742,7 +747,8 @@ public:
     ComputeDistWithSplitCode(Computer<RaBitQuantizer>& computer,
                              const uint8_t* one_bit_code,
                              const uint8_t* supplement_code,
-                             float* dists) const;
+                             float* dists,
+                             bool lane_packed = false) const;
 
     // Computes the full x+y split distance from the raw x-bit inner product emitted by
     // ComputeDistWithOneBitLowerBound(). Only the y-bit supplement record is required.
@@ -899,7 +905,8 @@ private:
     bool
     compute_fused_exact_centered_filter_ip(const float* transformed_query,
                                            const uint8_t* one_bit_code,
-                                           float* centered_filter_inner_product) const;
+                                           float* centered_filter_inner_product,
+                                           bool packed_filter = false) const;
 
     bool
     encode_one_internal(const float* data,
