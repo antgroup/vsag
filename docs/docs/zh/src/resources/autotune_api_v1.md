@@ -1,9 +1,16 @@
+<!-- vsag-doc
+tier: 3
+category: guide
+status: specialized
+languages: cpp
+-->
+
 # AutoTune V1 CLI JSON 输入输出契约
 
-本文档定义 `autotune` 命令行工具使用的离线 JSON/HDF5 适配契约。实验性的 C++ API 只在
-构建目录中提供，接收 typed `IndexRequest` 和 `SearchRequest`，不会随 VSAG 库安装。所有
-入口完成输入转换后使用同一个规范化请求和调优引擎。AutoTune V1 支持 dense float32 数据、
-HGraph/IVF 的构建和查询调优，以及一个使用全量 query 的 KNN workload。
+本文档定义 `autotune` 命令行工具使用的离线 JSON/HDF5 适配契约；完整的调优与评估流程见[自动调优与性能评估](../tuning/autotune_and_eval.md#autotune)。实验性的 C++ API 只在
+构建目录中提供，接收强类型 `IndexRequest` 和 `SearchRequest`，不会随 VSAG 库安装。所有
+入口完成输入转换后使用同一个规范化请求和调优引擎。AutoTune V1 支持稠密 `float32` 数据、
+HGraph/IVF 的构建和查询调优，以及单个使用全量查询的 KNN 负载。
 
 请求、索引规格、workload、objective、`tuning_config` 和 `output` 中的未知字段会被拒绝。
 `create_params` 和 `search_params` 内部的原生参数会传给具体 VSAG 索引，在创建或查询时由
@@ -25,7 +32,7 @@ HGraph/IVF 的构建和查询调优，以及一个使用全量 query 的 KNN wor
 
 ### 数据集规则
 
-`data_path` 必须指向 VSAG eval 工具可读取的普通 HDF5 文件。V1 要求：
+`data_path` 必须指向符合 [HDF5 数据集格式](../tuning/autotune_and_eval.md#hdf5-数据集格式)、可被 VSAG 评估工具读取的普通 HDF5 文件。V1 要求：
 
 - dense vector；
 - base 和 query 均为 float32；
@@ -459,39 +466,39 @@ JSON 入口只负责离线适配：加载 `data_path`；存在 `index_path` 时�
 `TuneIndex` 同时调优构建参数和查询参数：
 
 ```cpp
-IndexRequest request;
+vsag::autotune::IndexRequest request;
 request.base = base;
-request.metric_type = METRIC_L2;
+request.metric_type = vsag::METRIC_L2;
 request.workload = {queries, ground_truth, 10, 48};
 request.index_spaces = {{"hgraph", create_candidate_space, search_candidate_space}};
-request.constraints = {{Metric::RECALL_AT_K, 0.95}};
-request.objective = Metric::LATENCY_AVG_MS;
-auto result = TuneIndex(request);
+request.constraints = {{vsag::autotune::Metric::RECALL_AT_K, 0.95}};
+request.objective = vsag::autotune::Metric::LATENCY_AVG_MS;
+auto result = vsag::autotune::TuneIndex(request);
 ```
 
-返回值包含已加载、可查询的推荐索引，以及具体 create 和 search 参数。`metrics` 和完整
-`report` 都以 `JsonType` 返回；typed 调用绝不会持久化报告。`TuneSearch` 对已经构建或
-加载的索引调查询参数：
+返回值包含已加载、可查询的推荐索引，以及具体创建参数和查询参数。`metrics` 和完整
+`report` 都以 `JsonType` 返回；强类型调用绝不会持久化报告。`TuneSearch` 对已经构建或
+加载的索引调优查询参数：
 
 ```cpp
-SearchRequest request;
+vsag::autotune::SearchRequest request;
 request.index = existing_index;
 request.workload = {queries, ground_truth, 10, 48};
 request.parameter_space = search_candidate_space;
-request.constraints = {{Metric::RECALL_AT_K, 0.95}};
-request.objective = Metric::LATENCY_AVG_MS;
-auto result = TuneSearch(request);
+request.constraints = {{vsag::autotune::Metric::RECALL_AT_K, 0.95}};
+request.objective = vsag::autotune::Metric::LATENCY_AVG_MS;
+auto result = vsag::autotune::TuneSearch(request);
 ```
 
-AutoTune 从 `existing_index` 推导类型和元素数量，因此 `TuneSearch` 不需要 base vector 或
-metric type。只有 recall 是约束或目标时才需要 ground truth。`TuneSearch` 不提供构建阶段
+AutoTune 从 `existing_index` 推导类型和元素数量，因此 `TuneSearch` 不需要底库向量或
+距离度量类型。只有召回率作为约束或目标时才需要真值数据。`TuneSearch` 不提供构建阶段
 指标和 `index_size_mb`。`index_memory_mb` 可以作为约束，但不能作为目标，因为它不会随
-search 候选变化。
+查询候选变化。
 
-两个 typed 调用仅在请求非法或执行失败时返回 `tl::unexpected<Error>`。如果评测正常完成但
+两个强类型调用仅在请求非法或执行失败时返回 `tl::unexpected<Error>`。如果评测正常完成但
 没有候选满足全部约束，则返回 `status=TuneStatus::NO_FEASIBLE_CANDIDATE` 和结构化
 `best_effort`；该状态下推荐字段无效。
 
-`327_feature_autotune_existing_index` 示例使用 `build_thread_count=1` 构建小规模 HGraph，
-以保持插入顺序稳定，同时保留 recall 1.0 的约束。并行构建可能改变图的连通性；
+`examples/cpp/327_feature_autotune_existing_index.cpp` 示例使用 `build_thread_count=1` 构建小规模 HGraph，
+以保持插入顺序稳定，同时保留 `recall_at_k` 为 `1.0` 的约束。并行构建可能改变图的连通性；
 仅增大 `ef_search` 并不能保证已有图能够满足召回率约束。

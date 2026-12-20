@@ -11,7 +11,9 @@ The multi-job team workflow is under validation. Its storage and runner prerequi
 
 The router runs without checking out PR code. It resolves the canonical repository's `main` commit and reads `.github/ci-routing.json` and `.github/maintainers.json` at that exact commit. Personal forks are supported; eligibility depends on the PR author, not the actor who starts or reruns CI. The maintainer policy was supplied in [PR #3146](https://github.com/antgroup/vsag/pull/3146); the routing configuration is supplied separately in [PR #3150](https://github.com/antgroup/vsag/pull/3150).
 
-The live PR must be open and its head/base commits must match the event. Missing or malformed policy, API errors, stale events, an invalid image, or a disabled switch select community CI. Labels do not affect routing. Manual workflow dispatches also select community CI.
+The live PR must be open and match the event's target repository, target branch and head commit. If only the base SHA changes while a PR waits for approval on `main`, the router logs both base SHAs and continues checking the current Team policy. The run keeps its original test merge and Team still verifies the workflow digests for that merge. Other branches require an exact base SHA match.
+
+The **Select CI route** job logs the reason for falling back to community CI. Missing or malformed policy, API errors, stale events, an invalid image, or a disabled switch select community CI. Labels do not affect routing. Manual workflow dispatches also select community CI.
 
 Routing is not an authorization boundary against modified workflow files. Keep **Require approval for all outside collaborators** enabled and review workflow changes before approving execution. Approval automation is outside this change. Do not use `pull_request_target` to build PR code.
 
@@ -42,11 +44,17 @@ For relevant C++ and CI changes, the workflow follows this sequence:
 
 1. **Build and hosted checks:** run the complete formatting and helper-script checks in a separate GitHub-hosted job while Build restores an optional private compiler cache, compiles ASan binaries once with 24 compiler jobs and precompiled headers disabled, and lints changed sources with clang-tidy 20. CMake receives the absolute build-directory path; the checkout's `build` symlink is only a convenience for existing tools.
 2. **Inventory and plan:** enumerate the unit, functional and three tool-test binaries using Catch2's XML listing. Exclude `[daily]` and `[nightly_matrix]` from the PR inventory, verify that filtering does not drop tool tests, and assign test IDs using each case's name, tags and source location. Cases matched by the same case-insensitive name filter in one binary stay in an indivisible scheduling group, with each case counted separately. Use available duration history to balance work and a fixed seed for reproducibility. Also enumerate every numbered example executable and bind its relative path, size and SHA-256 to the same inventory.
-3. **Test:** each shard runs up to four test processes in batches targeting 25 seconds and normally capped at 32 cases; a case-insensitive name group is never split to meet the batch size. Each process has separate working directories, temporary directories and logs. Examples are assigned across all four shards using the existing Catch2 load estimates and their recorded durations, longest first. Historical example weights use a namespaced executable-relative path identity so they survive ordinary binary rebuilds; the size and SHA-256 bound to the current inventory still authenticate execution. Only examples without a matching history entry use the conservative 300-second fallback. These values are scheduling weights, not runtime limits: long examples and Catch2 batches start first in the shared worker queue. Each shard schedules its assigned examples and Catch2 batches in the same four-worker pool, so examples can overlap test batches without increasing the process limit. Every shard first verifies the complete example inventory; each example keeps its own working directory, temporary directory and log, with its original 1,800-second timeout. Those checks remain mandatory, and a failed case cannot be hidden by another shard succeeding. Existing Catch2 skips are retained: exit code 4 is accepted only when a complete report proves that every planned case in that batch was skipped without a failure.
+3. **Test:** each shard runs up to five test processes in batches targeting 25 seconds and normally capped at 32 cases; a case-insensitive name group is never split to meet the batch size. Each process has separate working directories, temporary directories and logs. Examples are assigned across all four shards using the existing Catch2 load estimates and their recorded durations, longest first. Historical example weights use a namespaced executable-relative path identity so they survive ordinary binary rebuilds; the size and SHA-256 bound to the current inventory still authenticate execution. Measured initial example weights cover runs with incomplete history. New examples
+without either duration use the conservative 300-second weight. These values are scheduling weights, not runtime limits: long examples and Catch2 batches start first in the shared worker queue. Each shard schedules its assigned examples and Catch2 batches in the same five-worker pool, so examples can overlap test batches without increasing the process limit. Every shard first verifies the complete example inventory; each example keeps its own working directory, temporary directory and log, with its original 1,800-second timeout. Those checks remain mandatory, and a failed case cannot be hidden by another shard succeeding. Existing Catch2 skips are retained: exit code 4 is accepted only when a complete report proves that every planned case in that batch was skipped without a failure.
 4. **Compatibility:** an independent job starts after Build, alongside the four test shards. It uses the same approved inline source-verification bootstrap and runtime setup through YAML aliases, a private workspace, and read-only artifacts and compatibility inputs. It verifies the complete required release manifest before executing all maintained compatibility checks, then uploads a separate small result bound to the full run context and separate diagnostic logs.
 5. **Summary:** a GitHub-hosted job requires the formatting/helper and independent compatibility jobs to succeed and verifies the plan, all four result manifests, the independent compatibility result and the additional check outcomes. The compatibility result must match the repository, run, attempt, PR head, tested SHA and image, and prove both artifact initialization and compatibility execution succeeded; missing, stale, failed, skipped or cancelled results fail the gate. Missing, duplicate, unexpected or unsuccessful cases or examples fail the result. Example results must also match their assigned shard and planned executable hashes, cover the global example inventory exactly once, and report exit code zero. If the existing change filter selects no relevant files, the summary explicitly reports the intentional skip.
 
-The workflow uses `--batch-target-seconds 25 --batch-size 32` to pack known short groups from one binary while keeping slow, unknown and oversized indivisible groups alone. All identity and XML checks remain mandatory. Disabling precompiled headers can change source locations reported by Catch2, so duration hints must match the freshly generated inventory's exact IDs. Old path identities are not normalized by the PR workflow; unmatched hints are ignored and unmatched groups run alone.
+The workflow uses `--batch-target-seconds 25 --batch-size 32` to pack short groups from one binary and isolate slow or oversized indivisible
+groups. Cases without exact history use a small set of measured initial weights
+for recurring long cases and a one-second default for other cases. Those
+defaults permit bounded batching when the duration snapshot is incomplete. All identity and XML checks remain mandatory. Disabling precompiled headers can change source locations reported by Catch2, so duration hints must match the freshly generated inventory's exact IDs. Old path identities are not normalized by the PR workflow. The checked-in
+initial weights apply only when exact case or example history is unavailable,
+and affect scheduling only.
 
 Team CI reads scheduling weights from the cache's read-only `history.json` after verifying it against the sealed cache manifest. The planner receives that file through `--durations` and keeps only exact IDs in the current test and example inventory. If the history is missing or fails verification, Team CI plans the full inventory using its default estimates.
 
@@ -480,6 +488,9 @@ job runners, dependencies, selection and permissions. No workflow generator is n
   push it checks the final SHA and classifies the full push diff. Main uses platform
   smoke, TSan, selected lint and Python x86 wheel/install/ordinary tests. Version
   branches retain their full standalone scopes, including Coverage and compatibility.
+  On `main`, the AArch64 smoke lane also runs the explicit Branch CI regression
+  inventory in `scripts/ci/platform_smoke.json`. These six longer Catch2 cases
+  use `[nightly_matrix]`, so Nightly and Coverage also retain them.
   SIMD path checks are also here.
 - Manual Checks offers full PR/branch profiles and individual ASan, TSan, Python,
   lint, Coverage, compatibility, SIMD, toolchain and performance checks. The actual
@@ -509,7 +520,7 @@ uses it would suppress that branch's checks. Keep historical run records unless
 separate deletion is explicitly requested. A smaller workflow directory does not
 by itself remove historical entries from the Actions sidebar.
 
-### Linux hosted compiler cache generations
+### Hosted compiler cache generations
 
 Branch CI and Nightly share the AArch64 ASan and x86 ASan MKL compiler caches.
 The scheduled upstream Nightly regression publishes ARM ASan, Nightly TSan,
@@ -523,6 +534,10 @@ keys. Nightly SIMD continues to use a per-job cache.
 Linux cache keys include the lane, build configuration and UTC ISO week. ARM64 ASan,
 source-OpenBLAS ASan and Nightly TSan append the commit SHA. New commits can restore
 the newest compatible snapshot. ARM64 ASan can also restore its legacy cache prefix.
+
+Only the scheduled upstream Nightly regression publishes macOS ASan snapshots.
+Branch builds restore the newest compatible snapshot without uploading a copy
+for each push. Manual runs and forks also restore only.
 
 Maintenance prunes managed main-branch Linux and macOS ASan snapshots on each
 upstream main push and again when its Branch CI finishes publishing caches. The

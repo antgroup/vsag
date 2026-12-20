@@ -70,7 +70,12 @@ TestIndex::TestContinueAdd(const IndexPtr& index,
         ->Paths(dataset->base_->GetPaths())
         ->SparseVectors(dataset->base_->GetSparseVectors())
         ->Owner(false);
-    index->Build(temp_dataset);
+    auto built = index->Build(temp_dataset);
+    if (expected_success) {
+        REQUIRE(built.has_value());
+        REQUIRE(built.value().empty());
+        REQUIRE(index->GetNumElements() == temp_count);
+    }
     for (uint64_t j = temp_count; j < base_count; ++j) {
         auto data_one = vsag::Dataset::Make();
         data_one->Dim(dim)
@@ -107,9 +112,16 @@ TestIndex::TestTrainAndAdd(const TestIndex::IndexPtr& index,
         ->Paths(dataset->base_->GetPaths())
         ->SparseVectors(dataset->base_->GetSparseVectors())
         ->Owner(false);
-    index->Train(dataset->base_);
+    auto trained = index->Train(dataset->base_);
+    if (expected_success) {
+        REQUIRE(trained.has_value());
+    }
     auto result_add = index->Add(temp_dataset);
     REQUIRE(result_add.has_value());
+    if (expected_success) {
+        REQUIRE(result_add.value().empty());
+        REQUIRE(index->GetNumElements() == temp_count);
+    }
     for (uint64_t j = temp_count; j < base_count; ++j) {
         auto data_one = vsag::Dataset::Make();
         data_one->Dim(dim)

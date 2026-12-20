@@ -1,85 +1,34 @@
+<!-- vsag-doc
+tier: 1
+category: quantizer
+status: recommended
+languages: cpp, python
+-->
+
 # RaBitQ
 
-`rabitq` 是 VSAG 的二值 / 低比特量化器。默认模式下每个坐标用 **1 比特**
-编码，给出所有内建量化器中最高的压缩率。在 HGraph、IVF 和 Pyramid 上，
-`x+y` split 模式把底库码拆成 `x` 个过滤 bit 和 `y` 个 supplement bit：
-图遍历或 IVF 桶扫描只使用 filter code，重排 / full-distance 阶段只额外读取
-supplement bits。
+`rabitq` 是 VSAG 的随机化二值与低比特量化器，默认以每维 `1` 比特编码（每条向量编码仅占 `ceil(dim / 8)` 字节，相比 [`fp32`](fp32.md) 压缩 32 倍），最高可配置至 `8` 比特。在 [HGraph](../indexes/hgraph.md)、[IVF](../indexes/ivf.md)、[LazyHGraph](../indexes/lazy_hgraph.md) 与 [Pyramid](../indexes/pyramid.md) 上，它还支持 [`x+y` 拆分存储](rabitq_split.md)：粗排遍历仅扫描 `x` 位过滤码，精排阶段再按需读取 `y` 位补充码。
 
-![RaBitQ：按坐标相对随机超平面的符号进行编码](../figures/quantization/rabitq-hyperplane.svg)
+| 能力项 | 取值 |
+| --- | --- |
+| `base_quantization_type` | `"rabitq"`（同时将 `precise_quantization_type` 设为 `"rabitq"` 并配置 `rabitq_bits_per_dim_precise` 即启用 [`x+y` 拆分](rabitq_split.md)） |
+| 分级 / 状态 | Tier 1 —— 推荐默认项（极限压缩与 `x+y` 拆分检索） |
+| 每维位数 | 默认 `1`（可配置 `[1, 8]`；拆分模式下满足 `x + y <= 8`） |
+| 需要训练 | 是（`NEED_TRAIN` 为 `true`） |
+| 支持度量 | `l2`、`ip`、`cosine` |
+| 支持索引 | `hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`brute_force`（拆分模式支持 `hgraph`、`ivf`、`lazy_hgraph`、`pyramid` 与 `simq`） |
+| 推荐重排搭配 | `use_reorder: true` 配合 `precise_quantization_type: "fp16"` / `"fp32"`（1 比特模式）或 `"rabitq"`（`x+y` 拆分模式） |
 
-> 实现：`src/quantization/rabitq_quantization/rabitq_quantizer.cpp`，
-> 参数文件 `rabitq_quantizer_parameter.cpp`。
-> split 的完整存储布局、lower bound 公式和 IO 模式见
-> [RaBitQ x+y Split](rabitq_split.md)。
+## 适用场景与选型边界
 
-## 何时使用
+- **选用 1 比特 `rabitq` + `fp16` / `fp32` 重排**：需要将常驻内存的图遍历或分桶扫描编码压到极致（`dim = 768` 时仅 96 字节编码），并将精确向量保存在内存或 SSD 上（见[磁盘与低内存检索](../scenarios/disk_search.md)）。
+- **选用 [RaBitQ `x+y` 拆分存储](rabitq_split.md)**（如 `3+5` 或 `2+6`）：希望整体编码控制在每维约 1 字节以内、不额外保留 `fp16` / `fp32` 副本，且支持将 `y` 位补充码落盘。
+- **改选 [SQ8 Uniform](sq_uniform.md) 或 [SQ8](sq.md)**：内存足以容纳每维 1 字节的单阶段遍历编码，且更看重构建速度与低单阶段量化噪声时。
+- **改选 [PQ FastScan](pqfs.md) 或 [SAQ](saq.md)**：在 2–8 比特预算下对比子空间码本量化或方差感知分段量化方案时。
 
-- **最强压缩。** 1 比特码是稠密向量可能的最小存储。
-- **高维嵌入**——旋转 + 二值化后仍能保留足够近邻搜索所需的几何信息。
-- 配合精确重排存储（`fp16` / `fp32`）——标准做法就是 "RaBitQ + 重排"，
-  因为 1 比特距离本身噪声较大。
+## 标准 JSON 配置示例
 
-为获得最佳精度，请同时启用 `rabitq_use_fht: true`，或者用
-[量化变换](../advanced/quantization_transform.md) 链路如
-`"pca, rom, rabitq"` 包一层。
-
-## 内存代价（仅码）
-
-- `rabitq_bits_per_dim_base = 1`：每向量 `ceil(dim / 8)` 字节。`dim = 768`
-  时为 96 字节（对比 fp32 的 3072 → 小 32×）。
-- HGraph、IVF 或 Pyramid 上 `rabitq_bits_per_dim_base = x` 且
-  `rabitq_bits_per_dim_precise = y`：split 模式约存储
-  `(x + y) * dim / 8` 字节的 RaBitQ code。例如 `3+5` 约为每向量 `dim`
-  字节。
-
-## 参数
-
-| Key | 类型 | 默认 | 含义 |
-| --- | --- | --- | --- |
-| `pca_dim` | int | `0`（= 输入维度） | RaBitQ 内部可选的 PCA 预处理维度。`0` 表示不做 PCA 降维（`rabitq_quantizer_parameter.cpp:30-32`）。 |
-| `rabitq_bits_per_dim_query` | int | `32` | 搜索时**查询**的每维位数。允许值：`4` 或 `32`（`rabitq_quantizer_parameter.cpp:38-43`）。 |
-| `rabitq_bits_per_dim_base` | int | `1` | standard RaBitQ 下表示底库码每维位数；HGraph/IVF/Pyramid `x+y` split 下，这个外部 key 表示 `x`，即过滤阶段使用的 filter bits。范围 `[1, 8]`。 |
-| `rabitq_bits_per_dim_precise` | int | 未设置 | HGraph/IVF/Pyramid split 模式 key。和 `base_quantization_type: "rabitq"`、`precise_quantization_type: "rabitq"` 一起出现时表示 `y`，即重排 / full-distance 阶段读取的 supplement bits。要求 `x + y <= 8`。 |
-| `rabitq_error_rate` | float | `1.9` | HGraph/IVF/Pyramid split 搜索的默认 lower-bound 误差倍率；必须为有限正数，也可以在 `hgraph` 或 `pyramid` 搜索参数中按次覆盖。 |
-| `use_fht` | bool | `false` | `true` 时在二值化前应用快速 Hadamard 变换旋转。以 O(dim log dim) 的廉价代价提升各向异性数据上的精度（`rabitq_quantizer_parameter.cpp:76-78`）。 |
-| `fast_encode_rabitq` | bool | `true` | 对大于 1 bit 的底库码启用基于 CAQ 的快速编码；设为 `false` 时使用原有精确编码。1 bit 编码会忽略此参数。 |
-| `fast_encode_rabitq_rounds` | int | `6` | CAQ 坐标微调轮数，范围 `[1, 32]`；每个坐标在每轮最多移动一级。 |
-
-启用 `fast_encode_rabitq` 后，多 bit RaBitQ 先进行 LVQ 初始化，再执行固定轮数的
-坐标微调，把码字选择复杂度从约 `O(2^B * dim * log(dim))` 降到
-`O(rounds * dim)`，且不改变编码布局和查询估计器。实现参考
-[SAQ](https://arxiv.org/abs/2509.12086) 中的 CAQ；在新数据集上评估质量与速度
-权衡时可关闭该参数使用精确编码。两个参数仅影响构建，不影响已保存索引的加载
-兼容性。VSAG 采用 clean-room 实现，不依赖采用 Apache-2.0 许可证的
-[SAQ 参考仓库](https://github.com/howarlii/saq/)。
-
-
-各索引页会把 RaBitQ 设置暴露为 `index_param` 顶层 key：HGraph 暴露
-`rabitq_pca_dim`、`rabitq_bits_per_dim_query`、`rabitq_bits_per_dim_base`、
-`rabitq_bits_per_dim_precise`、`rabitq_error_rate`、`rabitq_use_fht`；IVF
-暴露 `rabitq_pca_dim`、`rabitq_bits_per_dim_query`、
-`rabitq_bits_per_dim_base`、`rabitq_bits_per_dim_precise`、`rabitq_version`、
-`rabitq_error_rate`、
-`rabitq_use_fht`；Pyramid 为底层量化器暴露 PCA、底库/查询位数、split precise 位数、误差倍率和 FHT
-相关 key。其中 `rabitq_use_fht` 是索引层对量化器内部 `use_fht` key
-的别名，会由索引层重写。
-
-`fast_encode_rabitq` 和 `fast_encode_rabitq_rounds` 同时适用于 HGraph、IVF
-和 Pyramid，并会传播给 base 与 precise RaBitQ 量化器。
-
-对于启用 split RaBitQ 和 `fast_encode_rabitq=true` 的普通首次 HGraph
-或 Pyramid 构建时，索引会先把所有向量编码为逐维一个无符号字节的
-scalar code，同时保存标准 RaBitQ metadata，并在独立数组中为每个
-向量保存 8 字节 code sum。编码完成后才启动构图任务，使用 scalar SIMD
-计算 code-code 距离。raw inner-product 内核不感知配置的 `x+y` 总位数，
-量化器仍会应用对应的量化范围和中心值。构图完成后，scalar code 只执行
-一次 bit-plane pack，并写入最终 filter 与 supplement 存储，不会重新执行
-PCA、ROM/FHT 或 RaBitQ 量化。scalar record 与 code-sum 数组都会在
-`Build` 返回前释放。总位数为 8 时，scalar 与 packed payload 大小相同；
-总位数更低时会以额外构建内存换取更快的构图距离计算。
-
-Pyramid 的首次普通 `Build`（NSW 和 ODescent）同样复用上述 scalar SIMD 构图路径，包含 `3+5` split 配置。构图使用完整 `x+y` 位码的对称距离，构建完成后一次性打包为 filter/supplement records 并释放临时存储。关闭 `fast_encode_rabitq` 会回退到原有构建路径；命中 Build Cache 的构建和后续 `Add` 不启用该临时构建模式。Pyramid 在存储已预分配且 IO 支持时并行编码，否则顺序编码；两种情况都使用 scalar SIMD 构图。可选的融合根图布局见 [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split)。
+在 [HGraph](../indexes/hgraph.md) 上配置开启快速 Hadamard 旋转（`rabitq_use_fht: true`）的 1 比特 `rabitq` 遍历与 `fp16` 精确重排：
 
 ```json
 {
@@ -89,57 +38,124 @@ Pyramid 的首次普通 `Build`（NSW 和 ODescent）同样复用上述 scalar S
     "index_param": {
         "base_quantization_type": "rabitq",
         "rabitq_use_fht": true,
-        "rabitq_pca_dim": 0,
         "rabitq_bits_per_dim_base": 1,
         "rabitq_bits_per_dim_query": 32,
-        "max_degree": 32,
-        "ef_construction": 300,
         "use_reorder": true,
-        "precise_quantization_type": "fp32"
+        "precise_quantization_type": "fp16",
+        "max_degree": 32,
+        "ef_construction": 300
     }
 }
 ```
 
-切换到高精度的 `x+y` split 模式：把 base 和 precise 量化都设置为 RaBitQ，
-并提供 `rabitq_bits_per_dim_precise`。HGraph、IVF 和 Pyramid 会自动选择
-split datacell。
-下面例子中，过滤阶段使用 `x = 3` 个 filter bits，重排只读取 `y = 5` 个
-supplement bits：
+将 `base_quantization_type` 与 `precise_quantization_type` 均设为 `"rabitq"` 并补充 `rabitq_bits_per_dim_precise`，即可切换为 `3+5` [`x+y` 拆分模式](rabitq_split.md)：
 
 ```json
 {
-    "base_quantization_type": "rabitq",
-    "precise_quantization_type": "rabitq",
-    "rabitq_bits_per_dim_base": 3,
-    "rabitq_bits_per_dim_precise": 5,
-    "rabitq_use_fht": true
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 768,
+    "index_param": {
+        "base_quantization_type": "rabitq",
+        "precise_quantization_type": "rabitq",
+        "use_reorder": true,
+        "rabitq_bits_per_dim_base": 3,
+        "rabitq_bits_per_dim_precise": 5,
+        "rabitq_bits_per_dim_query": 32,
+        "rabitq_use_fht": true,
+        "max_degree": 32,
+        "ef_construction": 300
+    }
 }
 ```
 
-## 训练
+### C++17 示例
 
-设置了 `NEED_TRAIN`。训练学习让 1 比特编码均衡的旋转与逐维统计。可选的
-FHT 旋转是固定的（无需学习），因此不增加训练代价；PCA 预处理（`pca_dim
-> 0`）会训练一个投影矩阵。
+```cpp
+#include <vsag/vsag.h>
 
-## 度量兼容性
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-`l2`、`ip`、`cosine`——全部支持。二值距离内核是对 XOR 后的码字做 popcount；
-对 `ip` / `cosine`，实现还会追踪一份残差范数，使内积估计无偏。
+int main() {
+    constexpr int64_t dim = 128;
+    constexpr int64_t num_vectors = 512;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((i * 13 + d) % 41) * 0.02F;
+        }
+    }
 
-## 实践要点
+    const std::string params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128,
+        "index_param": {
+            "base_quantization_type": "rabitq",
+            "rabitq_use_fht": true,
+            "rabitq_bits_per_dim_base": 1,
+            "rabitq_bits_per_dim_query": 32,
+            "use_reorder": true,
+            "precise_quantization_type": "fp16",
+            "max_degree": 32,
+            "ef_construction": 200
+        }
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
 
-- **始终启用重排**，除非你已经验证 1 比特召回在你的数据上可接受。
-  `use_reorder: true` + `precise_quantization_type: "fp32"` 是稳妥默认。
-- **先旋转。** 对未归一化数据，设 `rabitq_use_fht: true`，或在 `tq` 链路
-  中包含 `rom` / `fht`。
-- **精度优先时用 split 模式。** HGraph/IVF/Pyramid `x+y` split 保留 `x` bit
-  快速过滤路径，再添加 `y` 个 supplement bits 用于重排；相对纯 1 比特，使用
-  更多总 bit 时召回明显更高。
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())
+        ->Float32Vectors(vectors.data())->Owner(false);
+    index->Build(base);
+
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    auto res = index->KnnSearch(query, 5, R"({"hgraph": {"ef_search": 100}})").value();
+    std::cout << "top-1 id=" << res->GetIds()[0] << "\n";
+    return 0;
+}
+```
+
+`x+y` 拆分模式的完整可运行程序参见 `examples/cpp/323_index_hgraph_rabitq_split.cpp`。
+
+## 参数说明
+
+在 `hgraph`、`ivf`、`lazy_hgraph`（`hgraph` 子对象）与 `pyramid` 的 `index_param` 顶层配置以下参数：
+
+| 参数 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `rabitq_bits_per_dim_base` | int | `1` | 标准模式下底库每维位数（`[1, 8]`）；[`x+y` 拆分模式](rabitq_split.md)下表示过滤位数 `x`。 |
+| `rabitq_bits_per_dim_query` | int | `32` | 查询向量的编码位宽，仅支持 `4` 或 `32`（拆分模式必须为 `32`）。 |
+| `rabitq_bits_per_dim_precise` | int | 未设置 | 基础与精确量化均为 `"rabitq"` 时启用拆分模式，指定精排补充位数 `y`（满足 `x + y <= 8`）。 |
+| `rabitq_error_rate` | float | `1.9` | 拆分检索的默认下界误差正数倍率；可在 `hgraph` 与 `pyramid` 查询参数中按次覆盖。 |
+| `rabitq_use_fht` | bool | `false` | 以 `O(dim log dim)` 快速 Hadamard 变换替代稠密随机正交矩阵，降低高维旋转耗时。 |
+| `rabitq_pca_dim` | int | `0` | RaBitQ 内置可选 PCA 降维目标维度；`0` 表示保持原始输入维度不做 PCA。 |
+| `rabitq_version` | string | `"standard"` | IVF 模式开关（`"standard"` 或 `"split"`；提供 `rabitq_bits_per_dim_precise` 时自动设为 `"split"`）。 |
+| `fast_encode_rabitq` | bool | `true` | 对大于 1 比特的底库码启用 `O(rounds * dim)` CAQ 快速编码；1 比特模式忽略该项。 |
+| `fast_encode_rabitq_rounds` | int | `6` | `fast_encode_rabitq: true` 时执行的 CAQ 坐标微调轮数，取值范围 `[1, 32]`。 |
+
+在 [BruteForce](../indexes/brute_force.md) 上配置 `"base_quantization_type": "rabitq"` 时固定使用 1 比特默认参数，不暴露上述 `rabitq_*` 调优键。
+
+## 工作原理
+
+![RaBitQ：按坐标相对随机超平面的符号进行编码](../figures/quantization/rabitq-hyperplane.svg)
+
+训练阶段，RaBitQ 生成随机正交旋转（开启 `rabitq_use_fht: true` 时改用固定快速 Hadamard 变换，`rabitq_pca_dim > 0` 时先训练 PCA 投影矩阵），将向量能量均匀分散到各个坐标轴。旋转后的每条向量被编码为 1 比特超平面符号位（`ceil(dim / 8)` 字节）或 `[2, 8]` 比特量化网格，并附带紧凑的模长与无偏误差修正标量。构建多比特索引且开启 `fast_encode_rabitq: true` 时，编码器采用格点初始化加固定轮数 CAQ 坐标微调，并在 HGraph 与 Pyramid 首次 `Build` 期间利用临时标量 SIMD 加速构图，随后一次性打包位平面。查询时，SIMD 内核通过按位异或 `popcount` 或字节查找表评估无偏距离估计，再经 `use_reorder: true` 对候选集精确重排以消除低比特噪声。
+
+## 约束与常见问题
+
+- **1 比特模式务必开启重排**：单阶段 1 比特距离方差较大，除非已在目标数据集上确认 1 比特召回达标，否则请始终设置 `use_reorder: true` 并搭配 `"fp16"`、`"fp32"` 或 [`x+y` 拆分](rabitq_split.md)补充位。
+- **各向异性数据先做旋转去相关**：对单查询延迟敏感的高维向量，建议开启 `rabitq_use_fht: true`，或结合[量化变换](quantization_transform.md)链路（如 `"pca, rom, rabitq"`）。
+- **快速编码不影响快照兼容性**：`fast_encode_rabitq` 与 `fast_encode_rabitq_rounds` 仅作用于构建期多比特编码，生成的序列化快照在加载时完全兼容。
 
 ## 相关页面
 
-- [量化变换](../advanced/quantization_transform.md)
-- [HGraph 索引](../indexes/hgraph.md)
-- [RaBitQ x+y Split](rabitq_split.md)
 - [量化总览](./)
+- [RaBitQ x+y 拆分存储](rabitq_split.md)
+- [量化变换（TQ）](quantization_transform.md)
+- [HGraph](../indexes/hgraph.md)

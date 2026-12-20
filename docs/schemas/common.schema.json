@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/common.schema.json",
+  "title": "VSAG Common Parameter Definitions",
+  "description": "Shared JSON Schema Draft 2020-12 building blocks for VSAG index build and search parameter envelopes.",
+  "$defs": {
+    "dtype": {
+      "type": "string",
+      "enum": ["float32", "float16", "bfloat16", "int8", "sparse"],
+      "description": "Input element scalar type supplied to Dataset buffers ('sparse' selects sparse term-weight vectors).",
+      "x-vsag-tier": 1
+    },
+    "dense_float_dtype": {
+      "type": "string",
+      "enum": ["float32", "float16", "bfloat16"],
+      "description": "Dense floating-point input scalar type.",
+      "x-vsag-tier": 1
+    },
+    "metric_type": {
+      "type": "string",
+      "enum": ["l2", "ip", "cosine"],
+      "description": "Distance metric ('l2' = squared Euclidean, 'ip' = 1 - dot, 'cosine' = 1 - cosine_similarity; smaller is closer).",
+      "x-vsag-tier": 1
+    },
+    "repr": {
+      "type": "string",
+      "enum": ["dense", "sparse", "multi_vector"],
+      "description": "Optional record layout hint; inferred as 'sparse' when dtype is 'sparse' and 'dense' otherwise.",
+      "x-vsag-tier": 2
+    },
+    "dim": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Positive vector or per-token dimensionality; immutable after index creation.",
+      "x-vsag-tier": 1
+    },
+    "extra_info_size": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Fixed byte width per record for attached binary extra_info metadata (0 disables extra_info storage).",
+      "x-vsag-tier": 2
+    },
+    "use_old_serial_format": {
+      "type": "boolean",
+      "default": false,
+      "deprecated": true,
+      "description": "Legacy pre-footer serialization compatibility switch.",
+      "x-vsag-tier": 3
+    },
+    "lazy_wrapper": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "description": "Generic lazy flat-to-index promotion wrapper supported on 'hgraph' and 'ivf'.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable flat-phase buffering until live vector count reaches transition_threshold.",
+          "x-vsag-tier": 2
+        },
+        "transition_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000,
+          "description": "Positive live-vector threshold triggering promotion from flat scan to the target index.",
+          "x-vsag-tier": 2
+        }
+      }
+    },
+    "io_type_general": {
+      "type": "string",
+      "enum": [
+        "block_memory_io",
+        "memory_io",
+        "buffer_io",
+        "async_io",
+        "uring_io",
+        "mmap_io",
+        "reader_io"
+      ],
+      "description": "Storage IO backend for encoded vector or graph blocks.",
+      "x-vsag-tier": 1
+    },
+    "io_type_no_uring": {
+      "type": "string",
+      "enum": [
+        "block_memory_io",
+        "memory_io",
+        "buffer_io",
+        "async_io",
+        "mmap_io",
+        "reader_io"
+      ],
+      "description": "Storage IO backend excluding uring_io (used for RaBitQ split supplement records).",
+      "x-vsag-tier": 1
+    },
+    "sindi_v2_term_io": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "description": "Term-posting IO configuration for SINDI_V2.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["memory_io", "reader_io", "mmap_io", "buffer_io", "async_io"],
+          "default": "reader_io",
+          "description": "Term-posting storage backend (set 'memory_io' or a file-backed backend when calling Build directly).",
+          "x-vsag-tier": 1
+        },
+        "file_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Backing file path required for 'mmap_io', 'buffer_io', and 'async_io'.",
+          "x-vsag-tier": 1
+        },
+        "enable_read_cache": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable block read caching on disk-backed IO.",
+          "x-vsag-tier": 2
+        },
+        "total_cache_size": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 268435456,
+          "description": "Read-cache capacity in bytes.",
+          "x-vsag-tier": 2
+        },
+        "enable_prefetch_hint": {
+          "type": "boolean",
+          "default": false,
+          "description": "Issue OS prefetch hints for sequential or batched disk reads.",
+          "x-vsag-tier": 2
+        }
+      },
+      "if": {
+        "properties": {
+          "type": {
+            "enum": ["mmap_io", "buffer_io", "async_io"]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "required": ["file_path"]
+      }
+    },
+    "sindi_v2_rerank_io": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "description": "Forward rerank-store IO configuration for SINDI_V2.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "block_memory_io",
+            "memory_io",
+            "reader_io",
+            "mmap_io",
+            "buffer_io",
+            "async_io"
+          ],
+          "default": "block_memory_io",
+          "description": "Forward rerank storage backend ('memory_io' maps internally to 'block_memory_io').",
+          "x-vsag-tier": 1
+        },
+        "file_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Backing file path for disk-backed rerank storage (defaults to '<term_io.file_path>.rerank' when omitted).",
+          "x-vsag-tier": 1
+        },
+        "block_size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Allocation block size in bytes for block_memory_io.",
+          "x-vsag-tier": 2
+        },
+        "enable_read_cache": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable block read caching on disk-backed rerank IO.",
+          "x-vsag-tier": 2
+        },
+        "total_cache_size": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 268435456,
+          "description": "Read-cache capacity in bytes.",
+          "x-vsag-tier": 2
+        },
+        "enable_prefetch_hint": {
+          "type": "boolean",
+          "default": false,
+          "description": "Issue OS prefetch hints for rerank reads.",
+          "x-vsag-tier": 2
+        }
+      }
+    },
+    "search_threshold": {
+      "type": "number",
+      "description": "Optional root-level KnnSearch distance ceiling; candidates with final distance > threshold are discarded.",
+      "x-vsag-tier": 1
+    },
+    "search_parallelism": {
+      "type": "integer",
+      "default": 1,
+      "description": "Intra-query worker thread count (values <= 0 clamp to 1; requires an Engine thread-pool Resource).",
+      "x-vsag-tier": 2
+    },
+    "search_timeout_ms": {
+      "type": "integer",
+      "description": "Best-effort per-query wall-clock timeout budget in milliseconds; omit to disable.",
+      "x-vsag-tier": 2
+    },
+    "search_enable_reorder": {
+      "type": "boolean",
+      "default": true,
+      "description": "Rescore coarse candidates with precise codes when the index was built with use_reorder=true.",
+      "x-vsag-tier": 1
+    }
+  }
+}

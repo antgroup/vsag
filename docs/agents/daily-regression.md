@@ -67,11 +67,17 @@ and Nightly TSan snapshots keyed by UTC ISO week and commit SHA. A new commit
 can seed its cache from the most recently created compatible snapshot. ARM64
 ASan uses a 4G local ccache limit.
 
-macOS ASan restores the same compiler cache in Branch CI and Nightly. Only
-Branch CI on pushes to the upstream main branch can publish. Each successful selected build publishes a snapshot keyed by UTC ISO week and commit.
-Readers try the exact key, then the newest weekly or commit snapshot for the same configuration, then a matching legacy fixed or
-timestamped snapshot. Changes to the top-level `CMakeLists.txt` or
-`.circleci/fresh_ci_cache.commit` start a separate cache family.
+Branch CI and Nightly share the macOS ASan compiler cache. Branch CI only
+restores snapshots. Only the scheduled Nightly regression on upstream `main`
+publishes a snapshot keyed by UTC ISO week and commit SHA. If the macOS build
+fails or times out before saving, subsequent builds can reuse the last
+compatible snapshot while it remains available. The next successful scheduled
+build refreshes the cache.
+
+Readers try the exact key, then the newest weekly or commit snapshot for the
+same configuration, then a matching legacy fixed or timestamped snapshot.
+Changes to the top-level `CMakeLists.txt` or `.circleci/fresh_ci_cache.commit`
+start a separate cache family.
 
 ## Python installed-wheel matrix
 
@@ -143,6 +149,11 @@ four-number Catch/C++ logical-case inventory; they do not inflate that inventory
   when available. The other quantizer runs in mandatory Nightly core with the
   original sampled workload. Coverage includes
   both tiers, and the existing PiPNN and Daily variants retain their coverage.
+* HGraph NonstandardID keeps its 64-bit label checks on a smaller graph in PR
+  CI, and the original large graph runs in mandatory Nightly core. SINDIV2
+  partition score checks keep four representative configurations in PR CI,
+  including both release policies under contention. The other configurations
+  run in mandatory Nightly core. Coverage includes both tiers.
 * Unadapted tests are indivisible exhaustive groups. Unknown ownership or unsupported
   generator syntax fails planning instead of silently dropping a test.
 * A single SIMD mode rotates across generic/SSE/AVX, with module tests and fixed
@@ -399,8 +410,8 @@ streamed samples. Exit 137 alone is not proof of an OOM kill.
 ### Coverage-specific workload bound
 
 `VSAG_DAILY_COVERAGE=1` caps the original PR variants of HGraph Duplicate Build,
-Export Model, Search Over Time, Reverse Edges, and Estimate Memory And Get Memory Usage at
-**256 rows**, and caps `(PR) HGraph Build & ContinueAdd Test`,
+Export Model, Search Over Time, Reverse Edges, Estimate Memory And Get Memory Usage,
+and Multi-Query Knn Search at **256 rows**, and caps `(PR) HGraph Build & ContinueAdd Test`,
 `(PR) HGraph Mark Remove`, and `HGraph Search Empty Index` at **128 rows**
 (always preserving `HGraphMinBaseCount`, such as PQ's 256-row training floor or
 512 rows when ContinueAdd builds half the dataset first), **after fixed-workload
@@ -409,6 +420,8 @@ Coverage's `-O0` and atomic counters amplify the repeated distance/pruning work;
 these functional contracts do not require large-data stress. The bound preserves
 the selected metrics, quantizers, raw dimensions, RaBitQ's 960-dimensional floor,
 query count, construction thread count, assertions and the coverage threshold.
+Multi-Query Knn Search still compares all ten result IDs for each of five batched
+queries against the corresponding single-query search for both sampled quantizers.
 The memory case still independently builds the estimate and serialization/load
 paths and retains both memory-accounting assertions. Its fixed 1,000-row default
 must not overwrite the Coverage cap or disagree with the recorded budget.

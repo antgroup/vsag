@@ -21,13 +21,16 @@ they do not need a native index.
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 import pytest
 
-from pyvsag.analyze import FORMATS, RULES_VERSION, Finding, Report, Thresholds, build_report
-from pyvsag.analyze import render_report
-from pyvsag.analyze.render import render_html, render_json, render_markdown, render_text
+from pyvsag.analyze import FORMATS, LANGS, RULES_VERSION, Finding, Report, Thresholds
+from pyvsag.analyze import build_report, render_report
+from pyvsag.analyze.i18n import _ZH_LABELS, label, normalize_lang
+from pyvsag.analyze.render import _TEXT_WIDTH, render_html, render_json, render_markdown
+from pyvsag.analyze.render import render_text
 from pyvsag.analyze.report import REPORT_VERSION, SEVERITY_ORDER, normalize_missed_recall
 from pyvsag.analyze.rules import RULES, evaluate_rules, threshold_names
 
@@ -414,7 +417,7 @@ DOC_LANG_DIRS = ("en", "zh")
 
 
 def _doc_path(lang):
-    return REPO_ROOT / "docs" / "docs" / lang / "src" / "resources" / "analyze_index.md"
+    return REPO_ROOT / "docs" / "docs" / lang / "src" / "tuning" / "diagnostics.md"
 
 
 def _default_spellings(value):
@@ -1299,3 +1302,321 @@ def test_ratio_rules_need_a_total_count(stats, code):
     assert code not in codes_of(report)
     report = build_report(stats=dict(stats, _analysis=_meta("hgraph"), total_count=100))
     assert code in codes_of(report)
+
+
+# ---------------------------------------------------------------------------
+# Report language (en / zh)
+# ---------------------------------------------------------------------------
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _display_width(text):
+    """Display width used by the plain-text renderer (CJK wide characters count 2)."""
+    return sum(
+        2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text
+    )
+
+
+def _zh_report_from(payload):
+    return build_report(
+        stats=payload.get("stats", {}),
+        analysis=payload.get("analysis"),
+        missed_recall=payload.get("missed_recall"),
+        index=payload.get("index"),
+        lang="zh",
+    )
+
+
+def _synthetic_rule_reports(lang="en"):
+    """Minimal reports for the rules the JSON fixtures do not exercise."""
+    hgraph_meta = {"index_type": "hgraph", "analysis_type": "search"}
+    return {
+        "isolated-nodes": build_report(
+            stats={
+                "total_count": 100,
+                "out_degree_distribution": [10],
+                "average_degree": 16.0,
+                "_analysis": hgraph_meta,
+            },
+            lang=lang,
+        ),
+        "quantization-inversion": build_report(
+            stats={
+                "total_count": 100,
+                "quantization_inversion_count_rate": 0.25,
+                "_analysis": hgraph_meta,
+            },
+            lang=lang,
+        ),
+        "topk-cut-lossless": hgraph_report(
+            missed_block(
+                {"topk_cut": 40, "never_reached": 10},
+                quantization={
+                    "evaluated": False,
+                    "contributor_count": 0,
+                    "reason": "the search codes are lossless",
+                },
+            ),
+            lang=lang,
+        ),
+    }
+
+
+def _rich_zh_report():
+    """A zh report carrying findings, metrics, skipped steps, misses and AI text."""
+    payload = load_fixture("hgraph_broken.json")
+    stats = dict(payload["stats"])
+    meta = dict(stats.get("_analysis") or {})
+    meta["skipped"] = {"structure": "skipped for test"}
+    stats["_analysis"] = meta
+    return build_report(
+        stats=stats,
+        analysis=payload.get("analysis"),
+        missed_recall=payload.get("missed_recall"),
+        index=payload.get("index"),
+        ai={"summary": "index looks fine", "confidence": 0.5},
+        lang="zh",
+    )
+
+
+def test_normalize_lang():
+    assert LANGS == ("en", "zh")
+    assert normalize_lang(None) == "en"
+    assert normalize_lang("en") == "en"
+    assert normalize_lang("EN") == "en"
+    assert normalize_lang("zh") == "zh"
+    assert normalize_lang(" Zh ") == "zh"
+    for bad in ("fr", "", "english", 1, ["zh"]):
+        with pytest.raises(ValueError, match="unsupported report language"):
+            normalize_lang(bad)
+    with pytest.raises(ValueError, match="unsupported report language"):
+        build_report(stats={}, lang="fr")
+
+
+def test_label_translates_only_fixed_english_text():
+    assert label("Findings", "zh") == "发现"
+    assert label("Findings", "en") == "Findings"
+    assert label("Findings", "fr") == "Findings"
+    assert label("unknown", "zh") == "unknown"
+    assert label("CRITICAL", "zh") == "CRITICAL"
+    assert label("never_reached", "zh") == "never_reached"
+    for key, value in _ZH_LABELS.items():
+        assert CJK_RE.search(value), key
+
+
+def test_fixtures_and_synthetics_exercise_every_rule():
+    covered = {
+        finding.code.split(":")[0]
+        for name in FIXTURES
+        for finding in report_from(load_fixture(name)).findings
+    }
+    for report in _synthetic_rule_reports().values():
+        covered.update(finding.code.split(":")[0] for finding in report.findings)
+    assert {rule.code for rule in RULES} <= covered
+
+
+@pytest.mark.parametrize("fixture_name", FIXTURES)
+def test_zh_report_translates_findings_and_keeps_the_data(fixture_name):
+    payload = load_fixture(fixture_name)
+    en = report_from(payload)
+    zh = _zh_report_from(payload)
+    assert en.lang == "en" and zh.lang == "zh"
+    assert [(f.code, f.severity, f.evidence) for f in zh.findings] == [
+        (f.code, f.severity, f.evidence) for f in en.findings
+    ]
+    for finding in zh.findings:
+        assert CJK_RE.search(finding.title), finding
+        assert CJK_RE.search(finding.detail), finding
+        if finding.recommendation:
+            assert CJK_RE.search(finding.recommendation), finding
+    for finding in en.findings:
+        for text in (finding.title, finding.detail, finding.recommendation):
+            assert not CJK_RE.search(text), finding
+
+
+@pytest.mark.parametrize(
+    "target", ("isolated-nodes", "quantization-inversion", "topk-cut-lossless")
+)
+def test_zh_synthetic_rules_keep_the_data_and_translate_the_text(target):
+    en = _synthetic_rule_reports("en")[target]
+    zh = _synthetic_rule_reports("zh")[target]
+    assert [(f.code, f.severity, f.evidence) for f in zh.findings] == [
+        (f.code, f.severity, f.evidence) for f in en.findings
+    ]
+    assert zh.findings
+    for finding in zh.findings:
+        assert CJK_RE.search(finding.title)
+        assert CJK_RE.search(finding.detail)
+        assert CJK_RE.search(finding.recommendation)
+
+
+def test_zh_missed_recall_alternate_recommendations():
+    evicted = _zh_report_from(load_fixture("missed_evicted.json"))
+    finding = missed_finding(evicted, "missed-recall-evicted-from-candidates")
+    assert finding.evidence["quantization_contributor_count"] > 0
+    assert "量化误差" in finding.recommendation
+
+    lossless = _synthetic_rule_reports("zh")["topk-cut-lossless"]
+    finding = missed_finding(lossless, "missed-recall-topk-cut")
+    assert finding.evidence["quantization_reason"] == "the search codes are lossless"
+    assert "近似并列" in finding.recommendation
+
+    approximate = _zh_report_from(load_fixture("missed_approximate.json"))
+    finding = missed_finding(approximate, "missed-recall-never-reached")
+    assert finding.severity == "info"
+    assert "近似参考" in finding.detail
+    assert "近似（量化）参考结果" in missed_finding(
+        approximate, "approximate-reference"
+    ).detail
+
+
+def test_evaluate_rules_passes_the_language_through():
+    report = report_from(load_fixture("hgraph_broken.json"))
+    zh_findings = evaluate_rules(report, lang="ZH")
+    assert zh_findings
+    assert all(CJK_RE.search(finding.title) for finding in zh_findings)
+    en_findings = evaluate_rules(report, lang="en")
+    assert all(not CJK_RE.search(finding.title) for finding in en_findings)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_zh_render_has_no_english_section_labels(fmt):
+    text = render_report(_rich_zh_report(), fmt)
+    assert CJK_RE.search(text)
+    if fmt != "json":
+        assert "VSAG 索引诊断报告" in text
+    for english in (
+        "Index and summary",
+        "Findings",
+        "Metrics",
+        "Not evaluated",
+        "Missed recall",
+        "Recommendation",
+        "Field",
+        "Severity",
+        "Causes",
+        "Samples",
+        "Detail:",
+        "Evidence:",
+        "No findings",
+        "No metrics available",
+        "AI analysis",
+    ):
+        assert english not in text, (fmt, english)
+
+
+def test_zh_sections_for_skipped_steps_and_ai_analysis():
+    report = _rich_zh_report()
+    for fmt in ("text", "markdown", "html"):
+        text = render_report(report, fmt)
+        assert "未评估" in text
+        assert "AI 分析" in text
+    assert "索引与概要" in render_report(report, "text")
+    assert "## 概要" in render_report(report, "markdown")
+    assert "<h2>索引与概要</h2>" in render_report(report, "html")
+
+
+@pytest.mark.parametrize("fixture_name", FIXTURES)
+def test_zh_text_is_unicode_and_width_bounded(fixture_name):
+    report = _zh_report_from(load_fixture(fixture_name))
+    text = render_report(report, "text")
+    assert "\\u" not in text
+    assert "\\x" not in text
+    for line in text.splitlines():
+        assert _display_width(line) <= _TEXT_WIDTH, line
+
+
+@pytest.mark.parametrize("fixture_name", ("hgraph_broken.json", "missed_evicted.json"))
+def test_zh_markdown_and_html_are_unicode(fixture_name):
+    report = _zh_report_from(load_fixture(fixture_name))
+    for fmt in ("markdown", "html"):
+        text = render_report(report, fmt)
+        assert "\\u" not in text
+        assert CJK_RE.search(text)
+
+
+def test_zh_wrap_breaks_a_long_run_without_spaces():
+    reason = "这是一段没有任何空格的超长中文说明" * 6
+    report = build_report(
+        stats={
+            "total_count": 10,
+            "_analysis": {"index_type": "hgraph", "skipped": {"recall_query": reason}},
+        },
+        lang="zh",
+    )
+    text = render_text(report)
+    lines = text.splitlines()
+    assert max(_display_width(line) for line in lines) <= _TEXT_WIDTH
+    assert sum(1 for line in lines if "超长中文说明" in line) > 1
+
+
+def test_zh_wrap_keeps_identifiers_whole():
+    from pyvsag.analyze.render import _wrap
+
+    text = "建议：提高ef_search；若遗漏仍然存在，请检查图的连通性（connect_components、" * 3
+    text += "proximity_recall_neighbor）和入口点。"
+    lines = _wrap(text, width=60, indent="      ")
+    assert max(_display_width(line) for line in lines) <= 60
+    assert "".join(line.strip() for line in lines) == text
+    for identifier in ("ef_search", "connect_components", "proximity_recall_neighbor"):
+        assert sum(line.count(identifier) for line in lines) == text.count(identifier)
+    # The first line is filled instead of breaking right after the label.
+    assert _display_width(lines[0]) > 40
+
+
+def test_en_wrap_is_unchanged():
+    # A long ASCII token is still printed on its own line, never split.
+    token = "x" * 100
+    report = build_report(stats={"total_count": 10}, analysis={"note": token})
+    text = render_text(report)
+    assert token in text
+    assert text.isascii()
+
+
+def test_to_dict_lang_field():
+    en = report_from(load_fixture("hgraph_broken.json"))
+    assert "lang" not in en.to_dict()
+    zh = _zh_report_from(load_fixture("hgraph_broken.json"))
+    payload = zh.to_dict()
+    assert payload["lang"] == "zh"
+    restored = Report.from_dict(payload)
+    assert restored.lang == "zh"
+    assert restored.to_dict() == payload
+
+
+def test_from_dict_defaults_to_english_without_lang():
+    payload = report_from(load_fixture("hgraph_broken.json")).to_dict()
+    assert "lang" not in payload
+    assert Report.from_dict(payload).lang == "en"
+    assert Report.from_dict({}).lang == "en"
+
+
+def test_render_json_emits_real_utf8_only_for_zh():
+    zh = _zh_report_from(load_fixture("hgraph_broken.json"))
+    text = render_json(zh)
+    assert "\\u" not in text
+    assert CJK_RE.search(text)
+    assert json.loads(text)["lang"] == "zh"
+    en = report_from(load_fixture("hgraph_broken.json"))
+    assert render_json(en) == json.dumps(en.to_dict(), indent=2, sort_keys=False) + "\n"
+
+
+def test_render_report_language_follows_the_report():
+    en = report_from(load_fixture("hgraph_broken.json"))
+    zh = _zh_report_from(load_fixture("hgraph_broken.json"))
+    assert render_report(zh, "text", lang="zh") == render_text(zh)
+    assert render_report(en, "text", lang="en") == render_text(en)
+    with pytest.raises(ValueError, match="rebuild it with build_report"):
+        render_report(zh, "text", lang="en")
+    with pytest.raises(ValueError, match="rebuild it with build_report"):
+        render_report(en, "json", lang="ZH")
+    with pytest.raises(ValueError, match="unsupported report language"):
+        render_report(zh, "text", lang="fr")
+
+
+def test_html_lang_attribute_follows_the_report_language():
+    en = report_from(load_fixture("hgraph_broken.json"))
+    zh = _zh_report_from(load_fixture("hgraph_broken.json"))
+    assert '<html lang="en">' in render_html(en)
+    assert '<html lang="zh">' in render_html(zh)

@@ -440,9 +440,20 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
     const auto& filter = param.is_inner_id_allowed;
     Vector<Candidate> candidates(alloc);
     std::optional<Candidate> last;
-    // Amortize task submission on long rejection runs without truncating the tail.
+    // Submit only one team: a callback may bind a resource to its thread for
+    // the entire query. Re-enqueuing on refill could exhaust those resources.
     uint64_t chunk = 4096;
-    while (not heads.empty() and result->Size() < topk) {
+    constexpr uint64_t stripe = 64;
+    constexpr uint8_t turn = 4;
+    uint64_t columns = 0;
+    std::vector<std::atomic<uint8_t>> slots;
+    std::optional<RankWindow> current;
+    std::optional<ProfileTimer> filter_timer;
+    auto refill = [&]() {
+        filter_timer.reset();
+        if (heads.empty() or result->Size() == topk) {
+            return false;
+        }
         ProfileTimer sort_timer(stages == nullptr ? nullptr : &stages->sort_ns);
         candidates.clear();
         while (not heads.empty() and candidates.size() < chunk) {
@@ -463,65 +474,103 @@ IVF::search_with_score_ordered_filter(const DatasetPtr& query,
         }
         sort_timer.Stop();
         if (candidates.empty()) {
-            break;
+            return false;
         }
         chunk *= 2;
-
-        ProfileTimer filter_timer(stages == nullptr ? nullptr : &stages->filter_ns);
-        RankWindow window(candidates.size(), worker_count);
+        filter_timer.emplace(stages == nullptr ? nullptr : &stages->filter_ns);
+        current.emplace(candidates.size(), worker_count);
+        columns = (candidates.size() + stripe - 1) / stripe;
+        slots = std::vector<std::atomic<uint8_t>>(columns * stripe);
+        slots.front().store(turn);
+        return true;
+    };
+    if (not refill()) {
+        return result;
+    }
+    auto filter_batch = [&]() {
+        auto& window = *current;
         // Each rank receives exactly two signals: its callback verdict and the
         // preceding commit. The second sender owns the commit. Acquire/release
         // hands off exclusive access to the result heap along this chain.
         constexpr uint8_t rejected = 1;
         constexpr uint8_t accepted = 2;
-        constexpr uint8_t turn = 4;
         // Stripe consecutive ranks across cache lines without padding each rank.
         // Each column stores up to 64 distinct ranks, never reusing a slot.
-        constexpr uint64_t stripe = 64;
-        const auto columns = (candidates.size() + stripe - 1) / stripe;
-        std::vector<std::atomic<uint8_t>> slots(columns * stripe);
         auto state = [&](uint64_t rank) -> std::atomic<uint8_t>& {
             return slots[(rank % columns) * stripe + rank / columns];
         };
-        state(0).store(turn);
-        auto filter_worker = [&](int64_t) {
-            try {
-                for (;;) {
-                    auto rank = window.Claim();
-                    if (rank == candidates.size()) {
+        for (;;) {
+            auto rank = window.Claim();
+            if (rank == candidates.size()) {
+                return;
+            }
+            const auto id = candidates[rank].second;
+            const bool valid = filter == nullptr or filter->CheckValid(id);
+            if (not valid and reasoning_ctx != nullptr) {
+                reasoning_ctx->RecordFilterReject(id);
+            }
+            uint8_t verdict = valid ? accepted : rejected;
+            if (state(rank).fetch_or(verdict, std::memory_order_acq_rel) != turn) {
+                continue;
+            }
+            do {
+                if (verdict == accepted) {
+                    result->Push(candidates[rank]);
+                    if (result->Size() == topk) {
+                        window.Stop();
                         return;
                     }
-                    const auto id = candidates[rank].second;
-                    const bool valid = filter == nullptr or filter->CheckValid(id);
-                    if (not valid and reasoning_ctx != nullptr) {
-                        reasoning_ctx->RecordFilterReject(id);
-                    }
-                    uint8_t verdict = valid ? accepted : rejected;
-                    if (state(rank).fetch_or(verdict, std::memory_order_acq_rel) != turn) {
-                        continue;
-                    }
-                    do {
-                        if (verdict == accepted) {
-                            result->Push(candidates[rank]);
-                            if (result->Size() == topk) {
-                                window.Stop();
-                                return;
-                            }
-                        }
-                        window.Advance(++rank);
-                        if (rank == candidates.size()) {
-                            return;
-                        }
-                        verdict = state(rank).fetch_or(turn, std::memory_order_acq_rel);
-                    } while (verdict != 0);
                 }
-            } catch (...) {
-                window.Stop();
-                throw;
+                window.Advance(++rank);
+                if (rank == candidates.size()) {
+                    return;
+                }
+                verdict = state(rank).fetch_or(turn, std::memory_order_acq_rel);
+            } while (verdict != 0);
+        }
+    };
+
+    // Only workers actually accessing the batch count towards its lifetime.
+    // Queued tasks may start late or not until the search is already done.
+    std::mutex mutex;
+    std::condition_variable changed;
+    uint64_t generation = 0;
+    int64_t active = 0;
+    bool done = false;
+    auto cancel = [&]() {
+        std::lock_guard<std::mutex> guard(mutex);
+        done = true;
+        if (current) {
+            current->Stop();
+        }
+        changed.notify_all();
+    };
+    auto filter_worker = [&](int64_t) {
+        try {
+            std::unique_lock<std::mutex> lock(mutex);
+            while (not done) {
+                ++active;
+                lock.unlock();
+                filter_batch();
+                lock.lock();
+                if (--active == 0) {
+                    if (not done) {
+                        done = true;  // Keep late arrivals out if refill throws.
+                        done = not refill();
+                    }
+                    ++generation;
+                    changed.notify_all();
+                } else {
+                    const auto observed = generation;
+                    changed.wait(lock, [&]() { return done or generation != observed; });
+                }
             }
-        };
-        run_workers(filter_worker, [&]() { window.Stop(); });
-    }
+        } catch (...) {
+            cancel();
+            throw;
+        }
+    };
+    run_workers(filter_worker, cancel);
     return result;
 }
 

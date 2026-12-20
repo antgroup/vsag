@@ -301,7 +301,7 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertIn('shard: [0, 1, 2, 3]', tests)
         self.assertIn('max-parallel: 4', tests)
         self.assertIn('fail-fast: false', tests)
-        self.assertIn('--workers 4 --batch-size 32 --batch-target-seconds 25', tests)
+        self.assertIn('--workers 5 --batch-size 32 --batch-target-seconds 25', tests)
         advisory = ('Download build timing diagnostics', 'Report Team execution budget')
         gate_source = TEAM
         for name in advisory:
@@ -448,7 +448,7 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertNotIn('||', compatibility)
         self.assertIn('--examples-directory examples/cpp', inventory)
         mixed = step(TEAM, 'Run Catch2 shard and assigned examples')
-        self.assertIn('--workers 4', mixed)
+        self.assertIn('--workers 5', mixed)
         self.assertIn('--example-timeout 1800', mixed)
         self.assertNotIn('- name: Run examples', TEAM)
         self.assertIn("EXAMPLES_OUTCOME: ${{ steps.catch2.outcome }}", TEAM)

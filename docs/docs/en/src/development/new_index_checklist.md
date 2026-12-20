@@ -1,171 +1,77 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # New Index Integration Checklist
 
-Use this checklist when adding a new index implementation to VSAG. Keep the first pass small:
-make the index creatable through the public factory, support the lifecycle methods it advertises,
-and add feature flags only after the behavior is implemented and tested.
+Use this checklist when adding a new index implementation to VSAG. Keep the first pass focused: wire the index into the public factory, implement the lifecycle methods it supports, and advertise `IndexFeature` flags only after the behavior is implemented and tested.
 
 ## Required
 
-- [ ] Choose the public index name and type.
-  - Add the user-facing index name constant in `include/vsag/constants.h` or
-    `src/inner_string_params.h` if the new index needs one.
-  - Add an `IndexType` value in `include/vsag/index.h` when callers must distinguish this index
-    through `Index::GetIndexType()`.
-  - Keep the public name stable. `src/factory/index_registry.cpp` normalizes factory names to lower
-    case before lookup.
+- [ ] **Choose the public index name and type.**
+  - Add the index name constant in `include/vsag/constants.h` or `src/inner_string_params.h` when needed.
+  - Add an `IndexType` enum entry in `include/vsag/index.h` when callers distinguish the index via `Index::GetIndexType()`.
+  - Keep the factory name stable; `src/factory/index_registry.cpp` normalizes names to lower case before lookup.
 
-- [ ] Implement the index behind the public `Index` API.
-  - Prefer the current `IndexImpl<T>` pattern in `src/index/index_impl.h` for new in-memory
-    indexes: implement `T` as an `InnerIndexInterface` subclass under `src/algorithm/<name>/`.
-  - Implement `static CheckAndMappingExternalParam(const JsonType&, const IndexCommonParam&)` so
-    `IndexImpl<T>` can validate external JSON and construct the internal parameter object.
-  - Implement `GetName()`, `GetIndexType()`, `GetNumElements()`, `Add()`, `KnnSearch()`,
-    `Serialize(StreamWriter&)`, and `Deserialize(StreamReader&)` as required by the inner-index
-    contract; implement `Build()` when the index supports it. `InnerIndexInterface::Add()` is pure
-    virtual, so every subclass must override it even when the index only supports `Build()` and
-    should throw `UNSUPPORTED_INDEX_OPERATION` without enabling the corresponding feature flag.
-  - Leave unsupported operations on the base class defaults instead of advertising them.
+- [ ] **Implement the index behind `IndexImpl<T>`.**
+  - Subclass `InnerIndexInterface` under `src/algorithm/<name>/` and wrap it with `IndexImpl<T>` (`src/index/index_impl.h`).
+  - Implement `static CheckAndMappingExternalParam(const JsonType&, const IndexCommonParam&)` to validate external JSON and build the internal parameter object.
+  - Implement `GetName()`, `GetIndexType()`, `GetNumElements()`, `Add()`, `KnnSearch()`, `Serialize(StreamWriter&)`, and `Deserialize(StreamReader&)`, plus `Build()` if supported. `InnerIndexInterface::Add()` is pure virtual: if the index is build-only, override `Add()` to throw `UNSUPPORTED_INDEX_OPERATION` and leave the add feature flag off.
+  - Keep unsupported operations on base-class defaults instead of advertising them.
 
-- [ ] Wire creation through the factory and engine path.
-  - Add a creator in `src/factory/index_creators.cpp`.
-  - Register it in `register_all_index_creators()`.
-  - Use `IndexCommonParam::CheckAndCreate()` from `src/index_common_param.cpp` for shared fields:
-    `dtype`, `metric_type`, `dim`, optional `repr`, optional `extra_info_size`, allocator, thread
-    pool, and old serialization format compatibility.
-  - Add factory tests for the accepted name, invalid parameters, and unsupported parameter shapes in
-    `src/factory/factory_test.cpp` or a focused test near the implementation.
+- [ ] **Wire factory and engine creation.**
+  - Add a creator in `src/factory/index_creators.cpp` and register it in `register_all_index_creators()`.
+  - Parse shared envelope fields (`dtype`, `metric_type`, `dim`, optional `extra_info_size`, allocator, thread pool) via `IndexCommonParam::CheckAndCreate()` in `src/index_common_param.cpp`.
+  - Test valid creation, invalid values, and rejected parameter shapes in `src/factory/factory_test.cpp` or a colocated test.
 
-- [ ] Add build-system wiring.
+- [ ] **Add CMake targets.**
   - Add `src/algorithm/<name>/CMakeLists.txt` and include it from `src/algorithm/CMakeLists.txt`.
-  - Add new sources to the closest existing target rather than creating a parallel build path.
-  - Keep file suffixes as `.cpp`; do not edit `extern/` unless the dependency itself is part of the
-    change.
+  - Attach `.cpp` sources to the closest existing build target; do not edit `extern/` unless adding a third-party dependency.
 
-- [ ] Define and validate index parameters.
-  - Put implementation parameters in a `<name>_parameter.{h,cpp}` pair when the index has its own
-    schema.
-  - Implement JSON parsing, `ToJson()`, and `CheckCompatibility()` for serialized/recreated
-    parameter checks.
-  - Reject invalid dimensions, metric/data-type combinations, missing required blocks, and unknown
-    modes with `ErrorType::INVALID_ARGUMENT` through the existing `CHECK_ARGUMENT` /
-    `VsagException` flow.
-  - Update `docs/docs/{en,zh}/src/resources/index_parameters.md` and the per-index docs if the
-    parameter becomes user-facing.
+- [ ] **Define and validate parameters.**
+  - Place index-specific parameters in `<name>_parameter.{h,cpp}` with JSON parsing, `ToJson()`, and `CheckCompatibility()`.
+  - Reject invalid dimensions, metric/dtype pairs, missing required blocks, and unknown modes with `ErrorType::INVALID_ARGUMENT` via `CHECK_ARGUMENT` / `VsagException`.
+  - Document user-facing keys in [Index Parameters](../resources/index_parameters.md), `docs/schemas/`, and the index reference page under `docs/docs/{en,zh}/src/indexes/`.
 
-- [ ] Implement lifecycle behavior deliberately.
-  - Decide whether the index supports `Train()`, `Build()`, `ContinueBuild()`, `Add()` after build,
-    and `Add()` from empty.
-  - Decide whether `Remove()`, `UpdateId()`, `UpdateVector()`, `UpdateAttribute()`, and
-    `UpdateExtraInfo()` are supported.
-  - For every supported mutation, test empty datasets, duplicate IDs if applicable, missing IDs,
-    immutable index behavior, and search correctness after mutation.
-  - Keep `InitFeatures()` in sync with the implemented operations.
+- [ ] **Define lifecycle and mutation semantics.**
+  - Decide support for `Train()`, `Build()`, `ContinueBuild()`, post-build `Add()`, empty-index `Add()`, `Remove()`, `UpdateId()`, `UpdateVector()`, `UpdateAttribute()`, and `UpdateExtraInfo()`.
+  - Test empty inputs, duplicate IDs, missing IDs, `SetImmutable()` behavior, and post-mutation search accuracy.
+  - Keep `InitFeatures()` strictly aligned with implemented operations.
 
-- [ ] Implement search behavior and result packing.
-  - Support the public `KnnSearch()` overloads required by the index, including `BitsetPtr`,
-    `std::function<bool(int64_t)>`, and `FilterPtr` filtering when advertised.
-  - Implement `SearchWithRequest()` if the index supports the newer request path.
-  - Return `Dataset` fields consistently: IDs, distances, `num_elements`, result dimension, and
-    optional result statistics.
-  - Parse search parameters with the same nested index-name convention used by existing indexes
-    such as HGraph.
+- [ ] **Implement search and result packing.**
+  - Support the advertised `KnnSearch()` overloads (`BitsetPtr`, callback filter, `FilterPtr`) and `SearchWithRequest()` when applicable.
+  - Populate `Dataset` IDs, distances, `num_elements`, result dimension, and optional statistics consistently.
+  - Nest runtime search parameters under the index's factory name key, matching existing indexes such as `hgraph`.
 
-- [ ] Preserve serialization compatibility.
-  - Implement both `Serialize(StreamWriter&)` and `Deserialize(StreamReader&)`; the base
-    `InnerIndexInterface` adapts these to `BinarySet`, `ReaderSet`, and streams.
-  - Store enough metadata to reject incompatible binaries, including parameter compatibility and
-    `extra_info_size` when extra info is present.
-  - Add round-trip tests through `BinarySet` and `ReaderSet` when the index supports both.
-  - If the binary format changes for an existing index, update compatibility tests and document the
-    migration path.
+- [ ] **Implement serialization round-trips.**
+  - Implement `Serialize(StreamWriter&)` and `Deserialize(StreamReader&)`; `InnerIndexInterface` adapts them to `SerializeStreaming`, `BinarySet`, and `ReaderSet`.
+  - Persist enough metadata (including parameter compatibility and `extra_info_size`) to reject incompatible binaries cleanly.
+  - Test round-trips across supported persistence modes and update compatibility fixtures if an existing format changes.
 
-- [ ] Add tests before advertising features.
-  - Unit tests should cover parameter parsing, build/add/search, serialization, feature flags,
-    memory estimation if implemented, and error paths.
-  - Functional tests under `tests/` should cover public API behavior that users can reach through
-    `Factory::CreateIndex()`.
-  - Keep C++ unit-test coverage for `src/` and `include/` at or above the project threshold.
+- [ ] **Add unit and functional tests.**
+  - Cover parameter validation, build/add/search, serialization, feature flags, memory estimation, and error paths in colocated `*_test.cpp` unit tests.
+  - Cover end-to-end `Factory::CreateIndex()` flows under `tests/`, keeping C++ line coverage over `src/` and `include/` at or above 90%.
 
 ## Optional Adaptation Points
 
-Add these only when the new index actually implements the behavior. When implemented, enable the
-matching `IndexFeature` values in `InitFeatures()` and add focused tests.
+Enable the matching `IndexFeature` flags in `InitFeatures()` only when these capabilities are implemented and tested:
 
-- [ ] Extra info (`extra_info` / `extrainfo`).
-  - Parse `extra_info_size` through `IndexCommonParam`.
-  - Store fixed-size per-vector payloads from `Dataset::GetExtraInfos()` and validate
-    `Dataset::GetExtraInfoSize()` during `Build()`, `Add()`, and `UpdateExtraInfo()`.
-  - Implement `GetExtraInfoByIds()` and populate search-result extra info when the feature is
-    supported.
-  - If the index supports extra-info filtering, document and test the search parameter that switches
-    `Filter::CheckValid(const char*)` on.
-  - See `docs/docs/en/src/advanced/extra_info.md` and `examples/cpp/320_feature_extra_info.cpp`.
-
-- [ ] Statistics and analysis.
-  - Implement `GetStats()` for static structure data that helps operators understand an index.
-  - Implement `AnalyzeIndexBySearch(const SearchRequest&)` only for query-driven analysis.
-  - Include result statistics with `Dataset::Statistics()` when search-time metrics are useful.
-  - Keep the `GetStats()` / `AnalyzeIndexBySearch()` JSON compatible with
-    `docs/docs/en/src/resources/analyze_index.md`. The pip-installed `pyvsag-analyze-index`
-    supports HGraph indexes only, so support for a new index type has to be added there (and in
-    `pyvsag.analyze`) before that tool can be relied upon.
-
-- [ ] Range search.
-  - Override the pure-virtual primary `RangeSearch(..., const FilterPtr&, ...)` required by
-    `InnerIndexInterface`, even when the algorithm does not support range search; in that case,
-    throw `UNSUPPORTED_INDEX_OPERATION` without enabling the corresponding feature flag.
-  - Implement the other `RangeSearch()` overloads only when the algorithm can honor radius
-    semantics and `limited_size`.
-  - Test no-limit, limited, filtered, and empty-result cases.
-  - See `docs/docs/en/src/advanced/range_search.md`.
-
-- [ ] Filters and attributes.
-  - Support `BitsetPtr`, `std::function<bool(int64_t)>`, or `FilterPtr` only when each path is
-    wired through search.
-  - If attribute filtering is supported, implement attribute storage/update paths and document
-    accepted attribute schemas.
-  - Test the difference between bitset invalidation and `Filter::CheckValid()` keep semantics.
-
-- [ ] Allocator, resource, and threading integration.
-  - Allocate long-lived structures with `IndexCommonParam::allocator_` or a derived allocator-aware
-    component.
-  - Use the `Resource` thread pool when build/search work is parallelized.
-  - Verify custom allocator and custom thread-pool examples still describe the behavior accurately.
-  - Mark concurrency features only after add/search/delete/update interactions are tested.
-
-- [ ] Memory and introspection APIs.
-  - Implement `EstimateMemory()`, `EstimateBuildMemory()`, `GetMemoryUsage()`, and
-    `GetMemoryUsageDetail()` when the index can report meaningful numbers.
-  - Implement `GetMinAndMaxId()`, `CheckIdExist()`, `ExportIDs()`, `GetVectorByIds()`,
-    `GetDataByIds()`, `GetIndexDetailInfos()`, or `GetDetailDataByName()` only when the backing
-    storage supports them.
-
-- [ ] Model export, clone, merge, tune, and cache import/export.
-  - Implement `Clone()` and `ExportModel()` when the index can be copied without sharing mutable
-    storage incorrectly.
-  - Implement `Merge()` only when parameter compatibility, ID remapping, and deletion semantics are
-    clear.
-  - Implement `Tune()`, `ExportCache()`, and `ImportCache()` only with explicit parameter parsing
-    and tests.
-
-- [ ] Bindings, examples, benchmarks, and docs.
-  - Python bindings usually need updates only when the public API surface changes; current
-    `pyvsag` users create indexes through names and JSON parameters.
-  - Add C++ examples under `examples/cpp/` when the index introduces a new user workflow.
-  - Add Python examples/tests under `tests/python/` if the behavior is reachable from `pyvsag`.
-  - Add benchmark YAML under `benchs/` when reviewers need repeatable performance data.
-  - Add English and Chinese website docs under `docs/docs/{en,zh}/src/` for user-facing indexes or
-    parameters.
+- [ ] **Extra info (`extra_info_size`):** parse via `IndexCommonParam`, validate `Dataset::GetExtraInfoSize()` in `Build()` / `Add()` / `UpdateExtraInfo()`, implement `GetExtraInfoByIds()`, and wire `Filter::CheckValid(const char*)` if extra-info filtering is supported. See [Extra Info](../advanced/extra_info.md) and `examples/cpp/320_feature_extra_info.cpp`.
+- [ ] **Diagnostics and statistics:** implement `GetStats()` for static structure metrics, `AnalyzeIndexBySearch(const SearchRequest&)` for query-driven probes, and `Dataset::Statistics()` when per-query counters help. Keep JSON outputs compatible with [Diagnostics](../tuning/diagnostics.md); extend `pyvsag.analyze` if `pyvsag-analyze-index` should support the new index.
+- [ ] **Range search:** override the pure-virtual `RangeSearch(..., const FilterPtr&, ...)` (throwing `UNSUPPORTED_INDEX_OPERATION` if unsupported). Implement additional overloads only when radius and `limited_size` semantics hold, and test unlimited, limited, filtered, and empty results. See [Query Modes](../scenarios/query_modes.md).
+- [ ] **Filters and attributes:** wire `BitsetPtr`, `std::function<bool(int64_t)>`, `FilterPtr`, and attribute schemas as supported, testing bitset exclusion versus `Filter::CheckValid()` inclusion semantics.
+- [ ] **Resource and concurrency integration:** allocate long-lived memory through `IndexCommonParam::allocator_`, dispatch parallel work through the `Resource` thread pool, and advertise concurrency flags only after concurrent add/search/update/delete tests pass.
+- [ ] **Memory and introspection APIs:** implement `EstimateMemory()`, `EstimateBuildMemory()`, `GetMemoryUsage()`, `GetMemoryUsageDetail()`, and ID/vector getters (`CheckIdExist()`, `ExportIDs()`, `GetVectorByIds()`, `GetDataByIds()`, `GetMinAndMaxId()`) when backing storage supports them.
+- [ ] **Clone, model export, merge, tune, and cache:** implement `Clone()`, `ExportModel()`, `Merge()`, `Tune()`, `ExportCache()`, and `ImportCache()` only with explicit parameter checks and dedicated tests.
+- [ ] **Bindings, examples, and docs:** add C++ examples under `examples/cpp/`, Python tests under `tests/python/` (most `pyvsag` workflows work automatically through factory names and JSON), benchmark configs under `benchs/` when needed, and bilingual docs under `docs/docs/{en,zh}/src/`.
 
 ## Review Checklist
 
-- [ ] `Factory::CreateIndex()` and `Engine::CreateIndex()` create the index by the documented name.
-- [ ] `CheckFeature()` returns true only for implemented and tested behavior.
-- [ ] Unsupported operations return `UNSUPPORTED_INDEX_OPERATION` through existing wrappers.
-- [ ] Serialization round trips preserve IDs, vectors or compressed codes, parameters, deletions,
-  attributes, and extra info that the index claims to support.
-- [ ] Search results remain valid after every supported lifecycle transition.
-- [ ] Documentation lists user-facing parameters, supported metrics/data types, and unsupported
-  operations.
-- [ ] Practical validation has run: unit/functional tests for changed code, plus formatting or
-  `git diff --check` for documentation-only changes.
+- [ ] `Factory::CreateIndex()` and `Engine::CreateIndex()` create the index by its documented name.
+- [ ] `CheckFeature()` returns `true` only for implemented, tested operations; unsupported calls return `UNSUPPORTED_INDEX_OPERATION`.
+- [ ] Serialization round-trips preserve IDs, vectors/codes, parameters, deletions, attributes, and extra info.
+- [ ] Search results stay accurate across every supported lifecycle transition.
+- [ ] Bilingual documentation covers parameters, supported `dtype` and `metric_type` values, and unsupported operations.
+- [ ] `make fmt`, `make lint`, `make test`, `node .github/scripts/check-docs.mjs`, and `git diff --check` pass.

@@ -1,81 +1,50 @@
-# Scalar Quantization Uniform (SQ4 / SQ8 Uniform)
+<!-- vsag-doc
+tier: 1
+category: quantizer
+status: recommended
+languages: cpp, python
+-->
 
-`sq8_uniform` and `sq4_uniform` are scalar quantizers like
-[`sq8` / `sq4`](sq.md), except they learn a **single global** `[min, max]`
-range that applies to every dimension. This trade-off — slightly less
-adaptive per dimension, but a much simpler decode path — unlocks SIMD code
-that runs significantly faster on `l2` and `ip` distance kernels and
-keeps the code layout tighter.
+# Scalar Uniform Quantization (SQ8 / SQ4 Uniform)
 
-Both base and query coordinates are encoded at the nearest level on the trained grid.
-Half steps round to the higher code.
+`sq8_uniform` (Tier 1 recommended) and `sq4_uniform` (Tier 2 specialized) quantize every coordinate across all dimensions onto a single shared `[min, max]` grid. Sharing one global scale and offset keeps distance evaluation in the integer domain, delivering higher SIMD throughput than per-dimension [`sq8`](sq.md) on normalized or rotated embeddings.
 
-![Uniform (global range) vs per-dimension Scalar Quantization](../figures/quantization/sq-uniform-vs-perdim.svg)
+| Capability | Value |
+| --- | --- |
+| `base_quantization_type` | `"sq8_uniform"`, `"sq4_uniform"` (also valid as `precise_quantization_type`) |
+| Tier / Status | `sq8_uniform`: Tier 1 — Recommended default; `sq4_uniform`: Tier 2 — Specialized (4-bit with outlier clipping) |
+| Bits per dim | `sq8_uniform`: `8` (`~dim` code bytes + scalar metadata); `sq4_uniform`: `4` (`~ceil(dim / 2)` code bytes + metadata) |
+| Needs training | Yes (`NEED_TRAIN` is `true`) |
+| Supported metrics | `l2`, `ip`, `cosine` |
+| Supported indexes | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force` (`sq8_uniform` also on `simq` and `warp`) |
+| Recommended reorder pairing | `use_reorder: true` with `precise_quantization_type: "fp16"` or `"fp32"` (required for high recall on `sq4_uniform`; optional on `sq8_uniform`) |
 
-> Implementation: `src/quantization/scalar_quantization/sq8_uniform_quantizer.cpp`,
-> `src/quantization/scalar_quantization/sq4_uniform_quantizer.cpp`.
+## When to choose
 
-## Why it is fast: distances stay in the integer domain
+- **Choose `sq8_uniform` (Tier 1)** for `cosine`-normalized vectors, pre-normalized `l2` / `ip` embeddings, or as the terminal quantizer of a [Transform Quantizer](quantization_transform.md) rotation chain (`"rom, sq8_uniform"` or `"pca, rom, sq8_uniform"`).
+- **Choose `sq4_uniform` (Tier 2)** when memory budgets demand ~8x traversal compression (`0.5` bytes/dim) with symmetric outlier clipping (`sq4_uniform_trunc_rate`) and `use_reorder: true`.
+- **Choose per-dimension [SQ8](sq.md)** (`"sq8"`) when raw coordinates vary widely in scale across dimensions and you do not apply a rotation transform.
 
-This is the core reason to prefer `sq*_uniform` over `sq*` whenever it
-applies. Because every dimension shares one `(min, max)` pair, the affine
-decode `x = min + code · (max - min) / (2^b - 1)` has the **same scale and
-offset for every coordinate**. That has three consequences in the hot path:
+## Canonical JSON example
 
-- The query is encoded **once** with the same global `(min, max)` into a
-  uint8 (or packed nibble) buffer, in `ProcessQueryImpl`
-  (`src/quantization/scalar_quantization/sq8_uniform_quantizer.cpp:179`).
-- Each base vector code is **never decoded back to fp32**. The kernel
-  `SQ8UniformComputeCodesIP(uint8_t* q, uint8_t* x, dim)` /
-  `SQ4UniformComputeCodesIP(...)` reads both operands as raw integer codes
-  and does the dot product on uint8 / packed nibble lanes using AVX-512 /
-  AMX (or NEON on ARM), one cache-line at a time. There is no per-element
-  fp dequantization in the inner loop.
-- The single shared scale factor and offset are applied **once per
-  pair**, after the integer reduction, to recover the fp distance. Some
-  metric-specific corrections (a per-vector norm or sum) are also added
-  outside the loop; see the trailing metadata noted in
-  `sq8_uniform_quantizer.cpp:200` and the
-  `SQ8UniformComputeCodesIPBatch` batch kernel.
+Recommended Tier 1 `sq8_uniform` setup on [HGraph](../indexes/hgraph.md):
 
-In the per-dimension `sq*` quantizers, each coordinate has its own
-`(min_i, max_i)` so the kernel either has to multiply by a per-dim scale
-table inside the loop or decode at least one operand back to fp first.
-Skipping that work is what makes uniform variants significantly faster at
-the same recall.
+```json
+{
+    "dtype": "float32",
+    "metric_type": "cosine",
+    "dim": 768,
+    "index_param": {
+        "base_quantization_type": "sq8_uniform",
+        "use_reorder": true,
+        "precise_quantization_type": "fp16",
+        "max_degree": 32,
+        "ef_construction": 300
+    }
+}
+```
 
-## When to use it
-
-- **HGraph / IVF / Pyramid hot paths.** When the bottleneck is the
-  base-quantizer distance computation, `sq8_uniform` / `sq4_uniform` are
-  almost always faster than their non-uniform counterparts at comparable
-  recall.
-- **Data with similar coordinate ranges across dimensions.** Normalized
-  embeddings (cosine), or vectors that have already been rotated (e.g.
-  through a [Transform Quantizer](../advanced/quantization_transform.md)
-  chain like `"rom, sq8_uniform"` or `"fht, sq8_uniform"`) are the ideal
-  inputs.
-- **As the terminal quantizer of a `tq` chain.** The most common chain is
-  `"pca, rom, sq8_uniform"`, see example 501.
-
-## SQ4 uniform vs SQ8 uniform
-
-| Type | Bits / dim | Memory vs fp32 | Typical accuracy |
-| --- | --- | --- | --- |
-| `sq8_uniform` | 8 | ~1/4 | minor recall loss |
-| `sq4_uniform` | 4 | ~1/8 | needs reorder for high recall |
-
-## Parameters
-
-| Key | Type | Default | Applies to | Meaning |
-| --- | --- | --- | --- | --- |
-| `sq4_uniform_trunc_rate` | float | `0.05` | `sq4_uniform` only | Finite symmetric truncation rate for outliers in the inclusive range `[0.0, 0.5]`. Higher values clip more extreme coordinates, reducing range loss for the bulk of the data at the cost of clipping the tails. |
-
-`sq8_uniform` has no quantizer-specific JSON parameters.
-
-When using HGraph, `sq4_uniform_trunc_rate` is exposed as a top-level key
-and mapped into the nested quantization params
-(`src/algorithm/hgraph.cpp:409-416`).
+For Tier 2 `sq4_uniform` on HGraph, set `"base_quantization_type": "sq4_uniform"` and optionally tune `"sq4_uniform_trunc_rate"`:
 
 ```json
 {
@@ -85,38 +54,89 @@ and mapped into the nested quantization params
     "index_param": {
         "base_quantization_type": "sq4_uniform",
         "sq4_uniform_trunc_rate": 0.05,
-        "max_degree": 32,
-        "ef_construction": 300,
         "use_reorder": true,
-        "precise_quantization_type": "fp32"
+        "precise_quantization_type": "fp32",
+        "max_degree": 32,
+        "ef_construction": 300
     }
 }
 ```
 
-Set `"base_quantization_type": "sq8_uniform"` and drop the `trunc_rate`
-key for the 8-bit variant.
+### C++17 snippet
 
-## Training
+```cpp
+#include <vsag/vsag.h>
 
-`NEED_TRAIN` is set. Training estimates one global `[min, max]` across all
-dimensions (with optional truncation for `sq4_uniform`). `Build` will
-perform training internally.
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-## Metric compatibility
+int main() {
+    constexpr int64_t dim = 128;
+    constexpr int64_t num_vectors = 512;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((i * 7 + d) % 29) * 0.03F;
+        }
+    }
 
-`l2`, `ip`, `cosine` — all supported. `cosine` normalizes before quantizing,
-which is also what makes uniform scaling close to optimal for that metric.
+    const std::string params = R"({
+        "dtype": "float32",
+        "metric_type": "cosine",
+        "dim": 128,
+        "index_param": {
+            "base_quantization_type": "sq8_uniform",
+            "use_reorder": true,
+            "precise_quantization_type": "fp16",
+            "max_degree": 32,
+            "ef_construction": 200
+        }
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
 
-## Choosing between uniform and non-uniform
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())
+        ->Float32Vectors(vectors.data())->Owner(false);
+    index->Build(base);
 
-- Data is normalized (`cosine` or pre-normalized `l2`) → **uniform**.
-- Data has very heterogeneous per-dimension ranges (e.g. mixed feature
-  blocks) → start with non-uniform [`sq*`](sq.md), or use uniform behind a
-  rotation transformer (`"rom, sq*_uniform"`).
-- Throughput matters more than the last bit of recall → **uniform**.
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    auto res = index->KnnSearch(query, 5, R"({"hgraph": {"ef_search": 64}})").value();
+    std::cout << "top-1 id=" << res->GetIds()[0] << "\n";
+    return 0;
+}
+```
+
+See `examples/cpp/501_quantization_transform.cpp` for a runnable `"pca, rom, sq8_uniform"` pipeline example.
+
+## Parameters
+
+`sq8_uniform` takes no quantizer-specific JSON parameters. `sq4_uniform` accepts one tuning key:
+
+| Parameter | Type | Default | Applies to | Description |
+| --- | --- | --- | --- | --- |
+| `sq4_uniform_trunc_rate` | float | `0.05` | `sq4_uniform` (`hgraph`, `lazy_hgraph`) | Finite symmetric tail-clipping fraction in `[0.0, 0.5]`. Higher values clip extreme outliers so interior coordinates retain finer 4-bit step resolution. |
+
+On `ivf`, `pyramid`, and `brute_force`, `sq4_uniform` runs with its built-in default `0.05` truncation rate.
+
+## How it works
+
+![Uniform (global range) vs per-dimension Scalar Quantization](../figures/quantization/sq-uniform-vs-perdim.svg)
+
+During training, the quantizer estimates one global `[min, max]` range across all coordinates of the training sample (clipping the upper and lower `sq4_uniform_trunc_rate` quantiles first for `sq4_uniform`). At query time, the query vector is quantized once onto the same global integer grid (rounding half-steps upward) instead of staying in floating point. Inner-loop SIMD kernels (`AVX-512`, `AVX2`, `ARM NEON`) accumulate dot products directly over packed `uint8` (`sq8_uniform`) or 4-bit nibble (`sq4_uniform`) integer lanes with zero per-element float dequantization. A single shared scale, offset, and precomputed per-vector code sum convert the integer dot product back into a floating-point `l2` or `ip` distance outside the inner loop.
+
+## Constraints and pitfalls
+
+- **Training lifecycle:** `NEED_TRAIN` is `true`. `Build` trains automatically; call `Train` before `Add` when ingesting incrementally into an empty index (see [Build vs. Train and Add](../scenarios/index_lifecycle.md#build-and-train)).
+- **Anisotropic coordinates:** a single dimension with a 100x wider numeric span forces every other dimension onto a coarse global grid. Normalize inputs (`metric_type: "cosine"`), prepend an orthogonal rotation via [Transform Quantizer](quantization_transform.md) (`tq_chain: "rom, sq8_uniform"`), or use per-dimension [`sq8`](sq.md).
+- **4-bit recall ceiling:** standalone `sq4_uniform` loses recall on dense high-dimensional embeddings; pair it with `use_reorder: true` and `precise_quantization_type: "fp16"` or `"fp32"`.
 
 ## Related pages
 
-- [Scalar Quantization (SQ4 / SQ8)](sq.md)
-- [Transform Quantizer](../advanced/quantization_transform.md)
 - [Quantization overview](./)
+- [Scalar Quantization (SQ8)](sq.md)
+- [Transform Quantizer (TQ)](quantization_transform.md)
