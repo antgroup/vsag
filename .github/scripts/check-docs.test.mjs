@@ -4,13 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
+import * as checkDocsModule from './check-docs.mjs';
 import {
     EN_TABLE_CELL_WORD_LIMIT,
-    STRICT_MIGRATED_PAGES,
     ZH_TABLE_CELL_CHAR_LIMIT,
     checkBookRedirects,
     checkCallerOnlyLeaksInContent,
-    checkStrictMigratedDocs,
+    checkDocsStyleAndMetadata,
     checkTableCellBrevityInContent,
     computeCellProse,
     parseBookTomlRedirects,
@@ -43,65 +43,9 @@ const VALID_GUIDE_HEADER = [
     '-->'
 ].join('\n');
 
-describe('STRICT_MIGRATED_PAGES contract', () => {
-    it('lists the Phase 0, Part 1, Part 2, Part 3, and Part 4 strict migrated page paths', () => {
-        assert.deepEqual(STRICT_MIGRATED_PAGES, [
-            'README.md',
-            'guide/installation.md',
-            'guide/quickstart.md',
-            'guide/core_concepts.md',
-            'indexes/README.md',
-            'indexes/hgraph.md',
-            'indexes/ivf.md',
-            'indexes/sindi_v2.md',
-            'indexes/simq.md',
-            'indexes/lazy_hgraph.md',
-            'indexes/pyramid.md',
-            'indexes/brute_force.md',
-            'indexes/warp.md',
-            'indexes/sindi.md',
-            'indexes/adaptive_pruning.md',
-            'indexes/hgraph_mci_companion.md',
-            'indexes/enhance_graph.md',
-            'indexes/rpt_partition.md',
-            'advanced/filtered_search.md',
-            'scenarios/dense_search.md',
-            'scenarios/sparse_search.md',
-            'scenarios/multi_vector_search.md',
-            'scenarios/multi_tenant_search.md',
-            'scenarios/query_modes.md',
-            'scenarios/disk_search.md',
-            'scenarios/persistence.md',
-            'scenarios/index_lifecycle.md',
-            'tuning/selection_guide.md',
-            'tuning/autotune_and_eval.md',
-            'resources/autotune_api_v1.md',
-            'tuning/diagnostics.md',
-            'tuning/runtime_integration.md',
-            'quantization/README.md',
-            'quantization/fp32.md',
-            'quantization/fp16_bf16.md',
-            'quantization/sq.md',
-            'quantization/sq_uniform.md',
-            'quantization/rabitq.md',
-            'quantization/rabitq_split.md',
-            'quantization/pq.md',
-            'quantization/pqfs.md',
-            'quantization/saq.md',
-            'quantization/quantization_transform.md',
-            'api/README.md',
-            'api/factory_engine.md',
-            'api/index_class.md',
-            'api/dataset.md',
-            'api/search.md',
-            'api/serialization.md',
-            'api/resource.md',
-            'api/types.md',
-            'api/typescript.md',
-            'guide/pyvsag.md',
-            'guide/c_api.md',
-            'development/lite_first.md'
-        ]);
+describe('100% full-tree enforcement contract', () => {
+    it('retires the transitional STRICT_MIGRATED_PAGES allowlist', () => {
+        assert.equal('STRICT_MIGRATED_PAGES' in checkDocsModule, false);
     });
 });
 
@@ -307,10 +251,14 @@ describe('table cell brevity checks', () => {
     });
 });
 
-describe('checkStrictMigratedDocs progressive discovery and EN/ZH parity', () => {
-    it('enforces metadata parity, auto-enrolls pages carrying vsag-doc, and skips unmigrated pages', () => {
+describe('checkDocsStyleAndMetadata full-tree enforcement and EN/ZH parity', () => {
+    it('enforces metadata, parity, caller-only leaks, and table caps across every non-SUMMARY page', () => {
         withTempRepo(repoRoot => {
-            // Listed strict page: valid and matching
+            // SUMMARY.md is exempt from vsag-doc metadata
+            writeRepoFile(repoRoot, 'docs/docs/en/src/SUMMARY.md', '# Summary\n');
+            writeRepoFile(repoRoot, 'docs/docs/zh/src/SUMMARY.md', '# Summary\n');
+
+            // Valid and matching guide page
             writeRepoFile(
                 repoRoot,
                 'docs/docs/en/src/guide/quickstart.md',
@@ -322,7 +270,7 @@ describe('checkStrictMigratedDocs progressive discovery and EN/ZH parity', () =>
                 `${VALID_GUIDE_HEADER}\n\n# 5 分钟快速上手\n`
             );
 
-            // Unlisted page carrying <!-- vsag-doc --> with mismatched status in zh
+            // Page carrying <!-- vsag-doc --> with mismatched status in zh
             writeRepoFile(
                 repoRoot,
                 'docs/docs/en/src/indexes/sindi_v2.md',
@@ -334,36 +282,48 @@ describe('checkStrictMigratedDocs progressive discovery and EN/ZH parity', () =>
                 '<!-- vsag-doc\ntier: 1\ncategory: index\nstatus: experimental\n-->\n\n# SINDI_V2\n'
             );
 
-            // Project-category migrated page allowed to mention src/ and *_test.cpp
+            // Project-category page allowed to mention src/ and *_test.cpp
             writeRepoFile(
                 repoRoot,
                 'docs/docs/en/src/development/testing.md',
-                '<!-- vsag-doc\ntier: 2\ncategory: project\nstatus: specialized\n-->\n\nSee `src/index_test.cpp` from PR #10.\n'
+                '<!-- vsag-doc\ntier: 3\ncategory: project\nstatus: specialized\n-->\n\nSee `src/index_test.cpp` from PR #10.\n'
             );
             writeRepoFile(
                 repoRoot,
                 'docs/docs/zh/src/development/testing.md',
-                '<!-- vsag-doc\ntier: 2\ncategory: project\nstatus: specialized\n-->\n\n参见 `src/index_test.cpp` 与 PR #10。\n'
+                '<!-- vsag-doc\ntier: 3\ncategory: project\nstatus: specialized\n-->\n\n参见 `src/index_test.cpp` 与 PR #10。\n'
             );
 
-            // Legacy unmigrated page without vsag-doc: not strictly linted yet
+            // Any page missing <!-- vsag-doc --> is now unconditionally rejected (along with its leaks)
             writeRepoFile(
                 repoRoot,
-                'docs/docs/en/src/advanced/legacy_note.md',
-                '# Legacy\n\nMentions `src/foo.cpp` and `foo_test.cpp` and PR #1.\n'
+                'docs/docs/en/src/advanced/untagged_note.md',
+                '# Untagged\n\nMentions `src/foo.cpp` and `foo_test.cpp` and PR #1.\n'
             );
             writeRepoFile(
                 repoRoot,
-                'docs/docs/zh/src/advanced/legacy_note.md',
-                '# 旧文档\n\n提及 `src/foo.cpp`、`foo_test.cpp` 与 PR #1。\n'
+                'docs/docs/zh/src/advanced/untagged_note.md',
+                '# 未标记文档\n\n提及 `src/foo.cpp`、`foo_test.cpp` 与 PR #1。\n'
             );
 
-            const errors = checkStrictMigratedDocs({
-                repositoryRoot: repoRoot,
-                strictMigratedPages: ['guide/quickstart.md']
-            });
-            assert.equal(errors.length, 1);
-            assert.match(errors[0], /sindi_v2\.md:1: vsag-doc "status" mismatch/);
+            const errors = checkDocsStyleAndMetadata({ repositoryRoot: repoRoot });
+            assert.ok(errors.some(err => /sindi_v2\.md:1: vsag-doc "status" mismatch/.test(err)));
+            assert.ok(
+                errors.some(err =>
+                    /en\/src\/advanced\/untagged_note\.md:1: missing required <!-- vsag-doc -->/.test(
+                        err
+                    )
+                )
+            );
+            assert.ok(
+                errors.some(err =>
+                    /zh\/src\/advanced\/untagged_note\.md:1: missing required <!-- vsag-doc -->/.test(
+                        err
+                    )
+                )
+            );
+            assert.ok(errors.some(err => err.includes('src/foo.cpp')));
+            assert.ok(!errors.some(err => err.includes('development/testing.md')));
         });
     });
 });
@@ -404,8 +364,23 @@ describe('book.toml [output.html.redirect] validation', () => {
             writeRepoFile(repoRoot, 'docs/docs/zh/src/SUMMARY.md', summary);
             writeRepoFile(repoRoot, 'docs/docs/en/src/guide/quickstart.md', quickstartEn);
             writeRepoFile(repoRoot, 'docs/docs/zh/src/guide/quickstart.md', quickstartZh);
-            writeRepoFile(repoRoot, 'docs/docs/en/src/quantization/README.md', '# Quantization\n');
-            writeRepoFile(repoRoot, 'docs/docs/zh/src/quantization/README.md', '# 量化\n');
+            const quantHeader = [
+                '<!-- vsag-doc',
+                'tier: 1',
+                'category: quantizer',
+                'status: recommended',
+                '-->'
+            ].join('\n');
+            writeRepoFile(
+                repoRoot,
+                'docs/docs/en/src/quantization/README.md',
+                `${quantHeader}\n\n# Quantization\n`
+            );
+            writeRepoFile(
+                repoRoot,
+                'docs/docs/zh/src/quantization/README.md',
+                `${quantHeader}\n\n# 量化\n`
+            );
 
             writeRepoFile(
                 repoRoot,
@@ -436,8 +411,7 @@ describe('book.toml [output.html.redirect] validation', () => {
             assert.deepEqual(
                 validateDocumentation({
                     repositoryRoot: repoRoot,
-                    includeBlogs: false,
-                    strictMigratedPages: ['guide/quickstart.md']
+                    includeBlogs: false
                 }),
                 []
             );
@@ -470,6 +444,52 @@ describe('book.toml [output.html.redirect] validation', () => {
             assert.ok(
                 redirectErrors.some(err => err.includes('must start with "/" and end with ".html"'))
             );
+        });
+    });
+});
+
+describe('validateDocumentation schema, snippet, and llms.txt integration', () => {
+    it('flags invalid doc JSON blocks, broken code snippets, and stale llms.txt bundles through validateDocumentation', () => {
+        withTempRepo(repoRoot => {
+            const summary = ['# Summary', '', '# Start Here', '', '- [Quickstart](guide/quickstart.md)'].join(
+                '\n'
+            );
+            const badJsonAndSnippetQuickstart = [
+                VALID_GUIDE_HEADER,
+                '',
+                '# Quickstart',
+                '',
+                'Default fast search path.',
+                '',
+                '```json',
+                '{"dtype": "float32", "metric_type": "l2", "dim": 4, "max_degree": 32}',
+                '```',
+                '',
+                '```python',
+                'import pyvsag',
+                'def broken(:',
+                '    pass',
+                '```',
+                ''
+            ].join('\n');
+
+            writeRepoFile(repoRoot, 'docs/docs/en/src/SUMMARY.md', summary);
+            writeRepoFile(repoRoot, 'docs/docs/zh/src/SUMMARY.md', summary);
+            writeRepoFile(repoRoot, 'docs/docs/en/src/guide/quickstart.md', badJsonAndSnippetQuickstart);
+            writeRepoFile(repoRoot, 'docs/docs/zh/src/guide/quickstart.md', badJsonAndSnippetQuickstart);
+            writeRepoFile(repoRoot, 'docs/docs/en/book.toml', '[book]\nsrc = "src"\n');
+            writeRepoFile(repoRoot, 'docs/docs/zh/book.toml', '[book]\nsrc = "src"\n');
+            writeRepoFile(repoRoot, 'docs/landing/llms.txt', 'stale\n');
+            writeRepoFile(repoRoot, 'docs/landing/llms-core.txt', 'stale\n');
+
+            const errors = validateDocumentation({
+                repositoryRoot: repoRoot,
+                includeBlogs: false
+            });
+            assert.ok(errors.some(err => err.includes('max_degree')));
+            assert.ok(errors.some(err => err.includes('Python snippet')));
+            assert.ok(errors.some(err => err.includes('docs/landing/llms.txt: out of sync')));
+            assert.ok(errors.some(err => err.includes('docs/landing/llms-core.txt: out of sync')));
         });
     });
 });

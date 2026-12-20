@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run an explicit smoke inventory; missing/empty/skipped cases are failures."""
+import argparse
 import json
 import re
 from pathlib import Path
 import subprocess
-import sys
 import xml.etree.ElementTree as ET
 
 
@@ -39,10 +39,14 @@ def emit_diagnostics(*paths):
                     print("| " + line, flush=True)
 
 
-def run(kind):
+def run(kind, include_branch_regressions=False):
     inventory = json.loads(Path(__file__).with_suffix(".json").read_text())
     examples = kind in ("examples", "all-examples")
     selected = full_examples(Path("build/examples/cpp")) if kind == "all-examples" else inventory[kind]
+    regressions = inventory["branch_regressions"][kind] if include_branch_regressions else []
+    if include_branch_regressions and not regressions:
+        raise ValueError("Empty Branch CI regression inventory")
+    selected = selected + regressions
     if not selected or len(selected) != len(set(selected)):
         raise ValueError("Empty or duplicated smoke inventory")
     logs = Path("log") / ("smoke-" + kind)
@@ -55,12 +59,14 @@ def run(kind):
         command = [str(binary.resolve())]
         report = logs / f"{number}.xml"
         if not examples:
-            command += [case, "--rng-seed", "424242", "--reporter", "junit", "--out", str(report.resolve())]
+            test_filter = f'"{case}"' if case in regressions else case
+            command += [test_filter, "--rng-seed", "424242", "--reporter", "junit", "--out", str(report.resolve())]
         print("Smoke:", case, flush=True)
         logfile = logs / f"{number}.log"
         try:
             with logfile.open("w") as output:
-                subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, check=True, timeout=1800 if kind == "all-examples" else 300)
+                timeout = 1800 if kind == "all-examples" else (900 if case in regressions else 300)
+                subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, check=True, timeout=timeout)
             if not examples:
                 verify_report(report)
         except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError):
@@ -69,4 +75,10 @@ def run(kind):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=("unittests", "functests", "examples", "all-examples"))
+    parser.add_argument("--include-branch-regressions", action="store_true")
+    args = parser.parse_args()
+    if args.include_branch_regressions and args.kind not in ("unittests", "functests"):
+        parser.error("Branch CI regressions require a test binary")
+    run(args.kind, args.include_branch_regressions)

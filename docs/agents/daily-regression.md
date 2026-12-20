@@ -149,6 +149,11 @@ four-number Catch/C++ logical-case inventory; they do not inflate that inventory
   when available. The other quantizer runs in mandatory Nightly core with the
   original sampled workload. Coverage includes
   both tiers, and the existing PiPNN and Daily variants retain their coverage.
+* HGraph NonstandardID keeps its 64-bit label checks on a smaller graph in PR
+  CI, and the original large graph runs in mandatory Nightly core. SINDIV2
+  partition score checks keep four representative configurations in PR CI,
+  including both release policies under contention. The other configurations
+  run in mandatory Nightly core. Coverage includes both tiers.
 * Unadapted tests are indivisible exhaustive groups. Unknown ownership or unsupported
   generator syntax fails planning instead of silently dropping a test.
 * A single SIMD mode rotates across generic/SSE/AVX, with module tests and fixed

@@ -225,9 +225,9 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(sorted(test_id for shard in plan["shards"] for test_id in shard["test_ids"]),
                          sorted(test["id"] for test in tests))
         batches = SHARDS.make_batches(tests, 32, plan["duration_history"], 25)
-        self.assertEqual(len(batches), 3)  # Unmatched groups stay standalone.
+        self.assertEqual(len(batches), 1)
 
-    def test_duration_batches_pack_short_cases_and_leave_slow_or_unknown_alone(self):
+    def test_duration_batches_pack_short_and_unknown_cases_but_isolate_slow_cases(self):
         tests = fixture_inventory(["slow", "eight", "seven", "six", "four", "unknown"])["tests"]
         history = {test["id"]: weight for test, weight in zip(tests, [30, 8, 7, 6, 4])}
         batches = SHARDS.make_batches(tests, 32, history, 25)
@@ -255,7 +255,17 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(all(len(batch) <= limit for batch in batches))
             self.assertTrue(all(sum(history[test["id"]] for test in batch) <= target for batch in batches))
             self.assertEqual(sum(map(len, batches)), len(tests))
-        self.assertEqual(len(SHARDS.make_batches(tests, 32, {}, 25)), 10)
+        self.assertEqual(len(SHARDS.make_batches(tests, 32, {}, 25)), 1)
+
+    def test_initial_weight_applies_only_until_exact_history_is_available(self):
+        tests = fixture_inventory(["ProductQuantizer Serialize and Deserialize", "unknown"])["tests"]
+        heavy, other = [{**test, "binary": "tests/unittests"} for test in tests]
+        self.assertGreater(SHARDS.case_seconds(heavy, {}), 25)
+        self.assertEqual(SHARDS.case_seconds(other, {}), 1)
+        history = {heavy["id"]: 8}
+        self.assertEqual(SHARDS.case_seconds(heavy, history), 8)
+        self.assertEqual(SHARDS.make_batches([heavy, other], 32, {}, 25), [[heavy], [other]])
+        self.assertEqual(SHARDS.make_batches([heavy, other], 32, history, 25), [[heavy, other]])
 
     def test_duration_batch_invalid_parameters_and_resealed_history_fail(self):
         tests = fixture_inventory(["a", "b"])["tests"]
@@ -327,12 +337,19 @@ class ManifestTest(unittest.TestCase):
         history = {tests[0]["id"]: 40, SHARDS.example_duration_id(names[0]): 2,
                    SHARDS.example_duration_id(names[1]): 80}
         tasks = SHARDS.mixed_tasks([[tests[0]], [tests[1]]], inventory["examples"],
-                                  history, 25)
+                                  history)
         self.assertEqual([(task[2], task[0]) for task in tasks],
                          [("example", 300), ("example", 80), ("catch2", 40),
-                          ("catch2", 25), ("example", 2)])
+                          ("example", 2), ("catch2", 1)])
         self.assertEqual(tasks[0][3], names[2])
-        self.assertEqual(tasks[-1][3], names[0])
+        self.assertEqual(tasks[-2][3], names[0])
+
+    def test_initial_example_weight_keeps_unknown_examples_conservative(self):
+        example = "examples/cpp/301_feature_filter"
+        self.assertGreater(SHARDS.example_seconds(example, {}), 25)
+        self.assertLess(SHARDS.example_seconds(example, {}), 300)
+        self.assertEqual(SHARDS.example_seconds(example, {SHARDS.example_duration_id(example): 4}), 4)
+        self.assertEqual(SHARDS.example_seconds("examples/cpp/999_missing", {}), 300)
 
     def test_manifest_tampering_and_empty_or_duplicate_shards_fail(self):
         inventory = fixture_inventory(["a", "b"])

@@ -3,7 +3,7 @@ canonical: docs/agents/docs-style-guide.md
 purpose: Plain technical writing rules, 3+1 feature tiering, metadata contract, and page templates for VSAG user-facing docs
 key-facts:
   - Canonical user-facing docs live in docs/docs/{en,zh}/src/ with 1:1 EN/ZH file and metadata parity
-  - Migrated pages start at line 1 with a <!-- vsag-doc ... --> metadata block enforced by .github/scripts/check-docs.mjs
+  - Every page (except SUMMARY.md) starts at line 1 with a <!-- vsag-doc ... --> metadata block enforced unconditionally by .github/scripts/check-docs.mjs
   - Non-project pages use a caller-only perspective: no src/ paths, *_test.cpp filenames, or PR # history notes
   - Markdown table cells stay <= 45 English prose words and <= 110 Chinese non-whitespace prose characters
   - Every moved or merged page URL requires matching [output.html.redirect] entries in docs/docs/{en,zh}/book.toml
@@ -45,7 +45,7 @@ Every index, quantizer, language binding, and horizontal feature belongs to a ti
 
 ## Required top-of-file metadata (`<!-- vsag-doc -->`)
 
-Every migrated page under `docs/docs/{en,zh}/src/` must begin on line 1 with an HTML metadata comment:
+Every page under `docs/docs/{en,zh}/src/` (except `SUMMARY.md`) must begin on line 1 with an HTML metadata comment:
 
 ```markdown
 <!-- vsag-doc
@@ -65,7 +65,7 @@ languages: cpp, python
 | `status` | Yes | `recommended`, `specialized`, `experimental`, `legacy` | Must match between `en` and `zh` counterparts. |
 | `languages` | No | Comma-separated list from `cpp`, `python`, `c`, `typescript` | Omit on language-agnostic project pages; list primary covered bindings otherwise. |
 
-`.github/scripts/check-docs.mjs` enforces all strict style rules on every path in `STRICT_MIGRATED_PAGES` as well as any other page under `docs/docs/{en,zh}/src/` carrying a `<!-- vsag-doc` block.
+`.github/scripts/check-docs.mjs` enforces full-tree metadata, EN/ZH parity, table-cell brevity, caller-only leak rules (`category !== 'project'`), `book.toml` redirects, JSON Schema parity (`validate-doc-schemas.mjs`), C++ parameter-truth parity (`check-param-truth.mjs`), C++/Python snippet checks (`check-doc-snippets.mjs`), and `llms.txt` / `llms-core.txt` freshness (`generate-llms-txt.mjs --check`) unconditionally across every page in `docs/docs/{en,zh}/src/`.
 
 ## Plain technical language rules
 

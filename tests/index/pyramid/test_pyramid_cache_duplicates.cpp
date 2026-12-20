@@ -46,7 +46,7 @@ using pyramid_test::MakePyramidCacheDataset;
 using pyramid_test::MakePyramidCacheQuery;
 
 TEST_CASE("Pyramid duplicate cache roundtrips and membership changes",
-          "[ft][pyramid][cache][duplicate_cache][pr]") {
+          "[ft][pyramid][cache][duplicate_cache][pr][nightly_matrix]") {
     const auto root = DAILY_GENERATE(std::string("single_layer"), std::string("multi_layer"));
     const auto change = DAILY_GENERATE(std::string("reorder"),
                                        std::string("remove-representative"),

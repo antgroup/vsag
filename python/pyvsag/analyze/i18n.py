@@ -82,6 +82,7 @@ _ZH_LABELS = {
     "consistency": "一致性",
     "reference": "参考",
     "report version": "报告版本",
+    "dataset": "数据集",
     "index name": "索引名称",
     "dim": "维度",
     "data type": "数据类型",

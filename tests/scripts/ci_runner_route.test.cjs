@@ -269,7 +269,7 @@ test('team shard failures remain fatal and diagnostics always upload', () => {
   }
   assert.match(team, /fail-fast: false/);
   assert.match(team, /shard: \[0, 1, 2, 3\]/);
-  assert.match(team, /--workers 4 --batch-size 32 --batch-target-seconds 25/);
+  assert.match(team, /--workers 5 --batch-size 32 --batch-target-seconds 25/);
   assert.match(team, /name: Upload test diagnostics\n        if: always\(\)/);
   assert.match(team, /test "\$TEST_RESULT" = success/);
 });

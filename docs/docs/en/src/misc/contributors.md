@@ -1,3 +1,9 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # Contributors
 
 The following is the list of VSAG contributors (updated 2026-11-30), ordered by the date of their

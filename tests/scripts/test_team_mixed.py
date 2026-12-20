@@ -230,8 +230,8 @@ class MixedExamplesTest(unittest.TestCase):
         tests={t["id"]:t for t in plan["inventory"]["tests"]}
         selected=[tests[i] for i in plan["shards"][1]["test_ids"]]
         batches=SHARDS.make_batches(selected,32,plan["duration_history"],25)
-        tasks=SHARDS.mixed_tasks(batches,plan["inventory"]["examples"],plan["duration_history"],25)
-        self.assertEqual(tasks,SHARDS.mixed_tasks(batches,plan["inventory"]["examples"],plan["duration_history"],25))
+        tasks=SHARDS.mixed_tasks(batches,plan["inventory"]["examples"],plan["duration_history"])
+        self.assertEqual(tasks,SHARDS.mixed_tasks(batches,plan["inventory"]["examples"],plan["duration_history"]))
         restored=[item[4] for item in sorted((t for t in tasks if t[2]=="catch2"),key=lambda t:t[3])]
         self.assertEqual(restored,batches)
         self.assertTrue(all(t[0]==300 for t in tasks if t[2]=="example"))
@@ -321,10 +321,10 @@ class DistributedPlannerTest(unittest.TestCase):
         tests=inventory["tests"]
         history={tests[0]["id"]:600.0,tests[1]["id"]:200.0}
         tasks=SHARDS.mixed_tasks([[tests[0]],[tests[1]],[tests[2]]],
-                                 inventory["examples"],history,25)
+                                 inventory["examples"],history)
         self.assertEqual([task[2] for task in tasks],
                          ["catch2","example","example","catch2","catch2"])
-        self.assertEqual([task[0] for task in tasks],[600.0,300.0,300.0,200.0,25])
+        self.assertEqual([task[0] for task in tasks],[600.0,300.0,300.0,200.0,1.0])
         self.assertEqual([task[3] for task in tasks if task[2]=="example"],
                          sorted(inventory["examples"]))
 

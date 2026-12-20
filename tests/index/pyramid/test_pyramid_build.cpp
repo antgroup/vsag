@@ -87,7 +87,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::PyramidTestIndex,
                              "Pyramid PiPNN shares the supported NSW root contract",
-                             "[ft][build][pyramid][pipnn][pr]") {
+                             "[ft][build][pyramid][pipnn][pr][nightly_matrix]") {
     const auto graph_type = DAILY_GENERATE(std::string("nsw"), std::string("pipnn"));
     const auto root_graph_type =
         DAILY_GENERATE(std::string("single_layer"), std::string("multi_layer"));
