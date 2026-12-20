@@ -334,6 +334,11 @@ describe('Tiered SINDI configurations', () => {
         for (const params of [{ n_candidate: 0 }, { query_prune_ratio: 1 }, { rerank_candidates: -1 }]) {
             assert.ok(validateSearchConfig({ sindi_tiered: params }, options).length > 0);
         }
+        const query = { sindi_tiered: {} };
+        for (const schema of [options, { registry }]) {
+            assert.deepEqual(validateSearchConfig(query, schema), []);
+            assert.ok(validateSearchConfig({ ...query, threshold: 0 }, schema).length > 0);
+        }
     });
 });
 

@@ -162,7 +162,6 @@
       "additionalProperties": false,
       "required": ["sindi_tiered"],
       "properties": {
-        "threshold": { "$ref": "common.schema.json#/$defs/search_threshold" },
         "sindi_tiered": { "$ref": "#/$defs/search_params" }
       }
     }
