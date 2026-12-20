@@ -1,91 +1,147 @@
-# HGraph 与 Pyramid 自适应邻居剪枝
+<!-- vsag-doc
+tier: 3
+category: index
+status: experimental
+languages: cpp, python
+-->
 
-HGraph 提供默认关闭的实验性自适应选择器，用于 NSW 底层构图。它改变 `Build` 和 `Add` 产生的图，包括 RaBitQ split/fused 优化构建路径；查询时不执行此策略。公开参数与默认值见 [HGraph 配置](hgraph.md#实验性自适应剪枝)。
+# 自适应邻居剪枝（实验性）
 
-Pyramid 的 NSW 底图复用同一个选择器：策略全局共享，基准 alpha 使用所属 hierarchy 的有效值。详见 [Pyramid 配置与范围](pyramid.md#实验性-nsw-自适应剪枝)。Pyramid 路由层不启用自适应；此扩展也不会将 HGraph 的 RaBitQ 临时构图存储引入 Pyramid。
+自适应邻居剪枝是面向 [HGraph](hgraph.md#实验性自适应剪枝) 与 [Pyramid](pyramid.md#实验性-nsw-自适应剪枝) 中 `graph_type: "nsw"` 底层构图的 `[Experimental]` 选边策略。它不再对所有节点使用单一固定剪枝系数 `alpha`，而是在 `Build` 与 `Add` 阶段根据每个节点首轮扫描的接受数与拒绝数按点放宽或收紧 `alpha`；检索阶段无任何额外运行时开销。
 
-## 作用范围与兼容性
+> [!NOTE]
+> **`[Experimental]`（实验性，Tier 3）** — 常规部署请保持默认的 `adaptive_pruning: false`。仅在针对 L2 数据集专项评测底层图度数利用率与召回–吞吐曲线时按需开启。
 
-- `adaptive_pruning=false` 保留原选择器，包括候选数量小于度数上限时的直接返回路径。
-- `adaptive_pruning=true` 用于新节点正向选边。额外设置 `adaptive_pruning_apply_to_reverse=true`，才对已满的底层反向邻居表使用自适应剪枝；未满的邻居表仍直接追加。
-- 反向剪枝以已有邻居为中心，候选为它的旧邻居与新插入节点。选择及写回仍在该已有邻居的原节点锁内完成。
-- 上层图和更新／细化操作保留原选择器。ODescent、导入缓存构建、非 L2 度量，以及启用状态下的 `adaptive_pruning_apply_to_upper=true` 均被拒绝。
-- 序列化记录策略。加载时 adaptive_pruning 必须一致；启用时基础 alpha、步长及作用范围也必须一致。旧参数对象缺少此字段时按关闭处理；这不保证旧版 VSAG 二进制能读取新版索引。
+| 能力项 | 取值 |
+| --- | --- |
+| 宿主索引工厂 | `"hgraph"`（`graph_type: "nsw"`）与 `"pyramid"`（NSW 底层子图） |
+| 层级 / 状态 | Tier 3 — `[Experimental]` |
+| 支持的 `metric_type` | 仅支持 `l2`（`ip` 与 `cosine` 会直接报错拒绝） |
+| 生效阶段 | 仅在 `Build` 与 `Add` 构图阶段执行（不影响查询阶段逻辑） |
+| 不兼容路径 | `graph_type: "odescent"`、导入构建缓存以及 `adaptive_pruning_apply_to_upper: true` |
+| 快照恢复约束 | 加载快照时，`adaptive_pruning*` 各字段与基准 `alpha` 必须与写出端一致 |
 
-## 距离判定
+## 适用场景与选型边界
 
-设 `u` 是选边中心，`c` 是候选，`s` 是已选邻居，`K` 是当前图的目标度数。距离来自原有构图 distance provider；开启此策略不切换量化器，也不额外保留原始向量。支持的 L2 路径使用平方 L2 距离，可能由构图量化器估计。
+- **按需评估自适应剪枝**：在 L2 NSW 构图中，单一全局 `alpha` 容易导致稀疏边界节点出度过低、稠密簇中心又过早占满 `max_degree` 时，可通过双向反馈平衡局部连通性与方向多样性。
+- **保持默认固定 `alpha`（`adaptive_pruning: false`）**：使用 `ip` 或 `cosine` 度量、采用 `odescent` 批量构图、复用构建缓存，或写入吞吐敏感且不希望承担多轮剪枝 CPU 开销的场景。
+- **PiPNN 说明**：`graph_type: "pipnn"` 使用独立的 `pipnn_adaptive_pruning` 与 `pipnn_adaptive_pruning_adjust_step` 参数；详见 [HGraph PiPNN 参数说明](hgraph.md#pipnn-批量构图)。
 
-若存在已选邻居 `s` 满足下式，则拒绝 `c`：
+## 快速示例
+
+```cpp
+#include <vsag/vsag.h>
+
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+int main() {
+    vsag::init();
+    constexpr int64_t dim = 64;
+    constexpr int64_t num_vectors = 200;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim, 0.2F);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+    }
+
+    const std::string build_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 64,
+        "index_param": {
+            "base_quantization_type": "sq8",
+            "use_reorder": true,
+            "precise_quantization_type": "fp16",
+            "graph_type": "nsw",
+            "max_degree": 32,
+            "ef_construction": 200,
+            "alpha": 1.06,
+            "adaptive_pruning": true,
+            "adaptive_pruning_adjust_step": 0.06,
+            "adaptive_pruning_apply_to_reverse": false
+        }
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", build_params).value();
+
+    auto base = vsag::Dataset::Make()
+                    ->NumElements(num_vectors)
+                    ->Dim(dim)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(vectors.data())
+                    ->Owner(false);
+    index->Build(base).value();
+
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Float32Vectors(vectors.data())
+                     ->Owner(false);
+    auto res = index->KnnSearch(query, /*k=*/5, R"({"hgraph": {"ef_search": 64}})").value();
+    std::cout << "top-1 id=" << res->GetIds()[0] << "\n";
+    return 0;
+}
+```
+
+## 构建参数
+
+所有自适应剪枝参数均平铺在 `index_param` 下（早期实验性的嵌套对象写法与已废弃的 `fill_rejected` 字段均会报错拒绝）：
+
+| 参数 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `adaptive_pruning` | bool | `false` | 为 NSW 底层正向选边启用多轮 L2 自适应邻居剪枝。 |
+| `adaptive_pruning_adjust_step` | float | `0.06` | `alpha` 调整步长 `delta`（`>= 0`，要求 `alpha + 3 * delta` 有限且 `alpha - 2 * delta > 0`）。 |
+| `adaptive_pruning_apply_to_reverse` | bool | `false` | 已满的底层反向邻居表发生溢出重剪枝时也应用自适应策略（未满时仍直接追加）。 |
+| `adaptive_pruning_apply_to_upper` | bool | `false` | 上层图预留开关；设为 `true` 会触发参数校验报错。 |
+
+在 [Pyramid](pyramid.md#实验性-nsw-自适应剪枝) 中，全局配置一次即可作用于各路径节点的 NSW 底图（含平面节点晋升、单层根图及多层根图底层），基准值取对应层级的有效 `alpha`；上层路由层仍保持固定 `alpha`。
+
+## 多轮自适应规则与原理
+
+### L2 相对近邻判定不等式
+
+记 `u` 为当前选边中心，`c` 为待考察候选，`s` 为已接受邻居，`K` 为底层目标出度（`max_degree`）。距离由构图阶段的量化距离计算器提供平方 L2 距离。只要存在任意已接受邻居 `s` 满足下式，即拒绝候选 `c`：
 
 $$
-\alpha\,d(s,c) < d(u,c).
+\alpha \, d(s, c) < d(u, c)
 $$
 
-等号不拒绝。增大 alpha 放宽单次判定，减小 alpha 收紧单次判定。但选边是贪心过程，先前选择会影响后续候选，因此不能据此推断不同 alpha 的最终邻居集合总是包含关系。
+严格不等号意味着相等时不拒绝。扫描开始前，候选集按 `(距离, 内部 ID)` 升序规范化，剔除自环并对重复内部 ID 仅保留最近项。
 
-候选按 `(距离, 内部 ID)` 排序，去除自环和重复 ID；同一 ID 保留最近的一次。距离必须有限且非负。不同 ID 的相同向量不会被此选择器去重。
+### 双向动态 `alpha` 调度表
 
-## 自适应规则
+记基准剪枝系数为 `alpha0`，调整步长 `adaptive_pruning_adjust_step` 为 `delta`：
 
-`alpha0` 为 HGraph 原有 `alpha` 参数，`delta` 为 `adaptive_pruning_adjust_step`。一次扫描依次接受通过判定的候选，直到达到 `K` 或输入耗尽。拒绝的候选单独记录；未扫描的尾部不计入拒绝数。
+1. **首轮扫描（`alpha0`）**：按序扫描规范化候选，直至接受列表 `A` 满 `K` 条或候选耗尽，将被拒绝的候选记入 `B`（尚未扫描的尾部不计入 `|B|`）。若 `delta == 0`，直接返回 `A` 且不补边。
+2. **放宽分支（`0 < |A| < K`）**：保留 `A`，按欠满比例选取放宽后的 `alpha` 对拒绝列表 `B` 重扫一轮（仍被拒绝的候选不无条件强行补齐）：
 
-1. 在 `alpha0` 下扫描规范化候选，得到接受列表 `A` 和拒绝列表 `B`。
-2. 如果 `delta=0`，直接返回首轮结果，不补边。这不等价于关闭策略。
-3. 如果 `0 < |A| < K`，保留 `A`，用放宽后的 alpha 重扫 `B`：
-
-| 比例 `K / |A|` | 放宽后的 alpha |
+| 欠满比例 `K / \|A\|` | 第二轮放宽后的 `alpha` |
 | --- | --- |
 | `<= 1.5` | `alpha0 + delta` |
-| `> 1.5` 且 `<= 3` | `alpha0 + 2*delta` |
-| `> 3` | `alpha0 + 3*delta` |
+| `> 1.5` 且 `<= 3.0` | `alpha0 + 2 * delta` |
+| `> 3.0` | `alpha0 + 3 * delta` |
 
-仍被拒绝的候选不会追加，即使邻接表仍有空位。
+3. **收紧分支（`|A| == K`）**：根据首轮拒绝比例 `|B| / K` 计算收紧后的 `alpha`：
 
-4. 如果 `|A| = K`，根据首轮拒绝数选择收紧后的 alpha：
-
-| 比例 `|B| / K` | 收紧后的 alpha |
+| 拒绝比例 `\|B\| / K` | 第二轮收紧后的 `alpha` |
 | --- | --- |
-| `>= 5` | `alpha0` |
-| `>= 2.5` 且 `< 5` | `alpha0 - delta` |
-| `< 2.5` | `alpha0 - 2*delta` |
+| `>= 5.0` | `alpha0`（直接保留首轮 `A`，跳过重扫） |
+| `>= 2.5` 且 `< 5.0` | `alpha0 - delta` |
+| `< 2.5` | `alpha0 - 2 * delta` |
 
-清空 `A`，使用收紧后的 alpha 重扫**完整的原始规范化列表**，包括首轮未扫描的尾部。若不足 `K`，保留当前接受项，在 `alpha0` 下重扫新拒绝列表。此分支不无条件补边。
+当实际触发收紧（`< alpha0`）时，清空 `A` 并对**完整的原始规范化列表**（含首轮未扫描的尾部）重新扫描；若收紧后存活邻居不足 `K` 条，则保留当前结果并以 `alpha0` 对新拒绝列表补扫一轮。
 
-返回列表按 `(距离, 内部 ID)` 排序。空候选、仅自环或 `K=0` 返回空邻居。算法可能返回不足 `K` 个邻居，不凭空生成候选。
+### 二维几何示例
 
-配置要求 alpha0、delta 有限，`delta >= 0`、`alpha0 - 2*delta > 0` 且 `alpha0 + 3*delta` 有限。GIST 参考配置 `alpha0=1.06, delta=0.06` 对应放宽值 1.12/1.18/1.24，收紧值 1.06/1.00/0.94。这是显式实验参数，不是按维度设置的默认值。
+取平方 L2 距离，中心 `u = (0, 0)`，候选 `a = (1, 0)`、`b = (0.5, 1)`、`c = (-2, 0)`，`K = 2`、`alpha0 = 1.06`、`delta = 0.06`：
 
-当首轮拒绝数至少为 `5K` 时，收紧步数为 0，直接保留首轮结果，不再以相同 alpha 重扫。它与 `delta=0` 是不同的分支：此时步长可以大于 0，但反馈规则选择不收紧。
+- 首轮（`alpha = 1.06`）依次接受 `a` 与 `b`（`d(a, b) = d(u, b) = 1.25`），满 `K = 2` 后在扫描 `c` 前停止，此时 `|B| = 0`。
+- 因 `|A| == K` 且 `|B| / K = 0 < 2.5`，第二轮收紧至 `0.94` 并重扫完整列表 `[a, b, c]`：接受 `a`，因 `0.94 * 1.25 < 1.25` 拒绝同侧过近的 `b`，再因 `0.94 * 9 >= 4` 接受反方向的 `c`，最终得到空间覆盖更均匀的 `[a, c]`。
 
-## 几何示例
+## 约束与相关文献
 
-使用平方 L2，中心 `u=(0,0)`，候选 `a=(1,0)`、`b=(0.5,1)`、`c=(-2,0)`，`K=2`、`alpha0=1.06`、`delta=0.06`。
-
-首轮接受 `a,b`：`d(a,b)=d(u,b)=1.25`，随后达到上限，尚未扫描 `c`。拒绝数为 0，因此收紧至 0.94。第二轮先接受 `a`，因 `0.94*1.25 < 1.25` 拒绝 `b`，再因 `0.94*9 >= 4` 接受原先未扫描的 `c`。最终邻居为 `a,c`，说明收紧时必须保留首轮未扫描尾部。
-
-## 开销与性能解释
-
-对 `C` 个候选，规范化排序耗时为 `O(C log C)`；常数轮扫描进行 `O(CK)` 次两点距离比较，每次成本取决于构图 distance provider。临时空间局限于一次选边，包括候选／拒绝列表、ID 集合和按源节点缓存的 distance computer。没有全局自适应状态，也没有查询阶段的策略开销。当前辅助类缓存的是 distance computer，不是所有点对距离结果。
-
-额外扫描增加构建成本，频繁裁剪已满反向邻居表时尤其明显。查询阶段，相同 `efSearch` 不保证展开节点数、扫描边数或 RaBitQ 精化次数相同。改变图结构可能在同一 efSearch 下提高召回、降低 QPS，应分别比较 recall–QPS 曲线、构建耗时及内存。
-
-## 相关研究与实现来源
-
-上述按计数双向调整的具体规则，参考了从 Descartes `ClassicSelector` 二进制恢复的行为。VSAG 的接入范围、配置、校验和确定性候选规范化属于本次适配。这不是完整复现 Descartes 索引，也不声称首创自适应邻居选择。
-
-- [Descartes](https://github.com/01-ai/Descartes) 公开介绍了自适应邻居选择，但 README 没有给出上述数值分段规则。
-- [HNSW Algorithm 4](https://arxiv.org/pdf/1603.09320) 提供从拒绝候选补边的 `keepPrunedConnections`，不包含这套 alpha 调度。
-- [Vamana 构图](https://intel.github.io/ScalableVectorSearch/advanced/graph_search.html) 使用 alpha 剪枝和两轮全图构建，与逐节点反馈不同。
-- [SymphonyQG §3.2.2](https://arxiv.org/html/2411.12229v1#S3.SS2.SSS2) 按节点调整角度阈值补边，使出度对齐 FastScan 批大小。
-- [Alpha-CNG §4.2、Algorithm 4](https://arxiv.org/html/2510.05975v1#S4.SS2) 逐节点增大 alpha，直到达到度数阈值或耗尽配置的 alpha 范围；其剪枝公式额外包含 tau 项，公开算法不使用本实现的接受／拒绝比例收紧规则。
-
-这些是已公开的相关技术，不构成对精确常数的来源链或首创归属的证明。
-
-## 测试覆盖
-
-`[adaptive_pruning]` 测试包括比例边界、严格不等式、拒绝候选不补边、零步长、自环／重复候选规范化、非法输入、真实 L2 几何与候选排列稳定性、正向／反向范围、缓存拒绝、参数兼容，以及 1/4 线程下 FP32、RaBitQ split/fused 的构建—序列化—加载—追加流程。周边回归标签为 `[pruning_strategy]`、`[HGraphParameter]`、`[hgraph]` 和 `[build_cache]`。
-
-参数平铺在 `index_param` 下；`adaptive_pruning` 是布尔开关。旧实验版嵌套对象和已删除的 `fill_rejected` 参数会报错，旧实验索引需重新构建。
-
-Pyramid 接入测试另覆盖平面节点升级、单层/多层根图、根图与路径查询、FP32/RaBitQ + SQ8 在 1/4 线程下构建—加载—继续 Add、导入缓存拒绝、hierarchy alpha 校验及序列化策略兼容性。
+- **构图开销与评测方式**：多轮 `O(C * K)` 距离比较会增加 `Build` 与 `Add` 耗时（开启 `adaptive_pruning_apply_to_reverse: true` 频繁重剪已满反向邻接表时尤为明显）。同一 `ef_search` 下的展开跳数可能随图拓扑改变，请对比完整的 recall–QPS 曲线与构建耗时。
+- **快照兼容性**：策略参数会写入索引元数据；反序列化加载时必须保持完全一致的 `adaptive_pruning`、`alpha`、`adaptive_pruning_adjust_step` 与 `adaptive_pruning_apply_to_reverse`。
+- **相关文献参考**：该按计数双向反馈规则参考并适配了公开近邻选边技术，可对照 [Descartes](https://github.com/01-ai/Descartes)、[HNSW Algorithm 4](https://arxiv.org/pdf/1603.09320)、[Vamana](https://intel.github.io/ScalableVectorSearch/advanced/graph_search.html)、[SymphonyQG §3.2.2](https://arxiv.org/html/2411.12229v1#S3.SS2.SSS2) 与 [Alpha-CNG §4.2](https://arxiv.org/html/2510.05975v1#S4.SS2)。

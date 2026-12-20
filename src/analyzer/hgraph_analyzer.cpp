@@ -924,10 +924,12 @@ HGraphAnalyzer::calculate_search_result(const Vector<float>& sample_datas,
             result = hgraph_->KnnSearch(query, topk_, search_param, filter);
         }
         auto result_size = result->GetDim();
-        const auto* ids = result->GetIds();
         Vector<LabelType> result_labels(allocator_);
         result_labels.resize(result_size);
-        std::memcpy(result_labels.data(), ids, result_size * sizeof(LabelType));
+        if (result_size > 0) {
+            const auto* ids = result->GetIds();
+            std::memcpy(result_labels.data(), ids, result_size * sizeof(LabelType));
+        }
         search_result.insert({sample_ids[i], result_labels});
         time_cost += static_cast<float>(single_query_time);
     }

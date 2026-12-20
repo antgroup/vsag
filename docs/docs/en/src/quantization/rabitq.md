@@ -1,94 +1,34 @@
+<!-- vsag-doc
+tier: 1
+category: quantizer
+status: recommended
+languages: cpp, python
+-->
+
 # RaBitQ
 
-`rabitq` is VSAG's binary / low-bit quantizer. In its default mode each
-coordinate is encoded with **1 bit**, giving the highest compression ratio
-of any built-in quantizer. On HGraph, IVF, and Pyramid, an `x+y` split mode stores
-low-bit base codes as `x` filter bits plus `y` supplement bits, so graph traversal
-or IVF bucket scanning can use
-only the filter code and re-ranking can fetch only the supplement bits it needs.
+`rabitq` is VSAG's randomized binary and low-bit quantizer, encoding each coordinate with `1` bit by default (`ceil(dim / 8)` code bytes per vector, a 32x code reduction relative to [`fp32`](fp32.md)) or up to `8` bits. On [HGraph](../indexes/hgraph.md), [IVF](../indexes/ivf.md), [LazyHGraph](../indexes/lazy_hgraph.md), and [Pyramid](../indexes/pyramid.md), it also supports an [`x+y` split layout](rabitq_split.md) that scans `x` filter bits during traversal and fetches `y` supplement bits only during reranking.
 
-![RaBitQ: encode each coordinate by its sign relative to a random hyperplane](../figures/quantization/rabitq-hyperplane.svg)
+| Capability | Value |
+| --- | --- |
+| `base_quantization_type` | `"rabitq"` (set `precise_quantization_type: "rabitq"` with `rabitq_bits_per_dim_precise` for [`x+y` split](rabitq_split.md)) |
+| Tier / Status | Tier 1 — Recommended default (extreme compression and `x+y` split search) |
+| Bits per dim | `1` default (`[1, 8]` configurable; `x + y <= 8` in split mode) |
+| Needs training | Yes (`NEED_TRAIN` is `true`) |
+| Supported metrics | `l2`, `ip`, `cosine` |
+| Supported indexes | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force` (split mode on `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, and `simq`) |
+| Recommended reorder pairing | `use_reorder: true` with `precise_quantization_type: "fp16"` / `"fp32"` (1-bit mode) or `"rabitq"` (`x+y` split mode) |
 
-> Implementation: `src/quantization/rabitq_quantization/rabitq_quantizer.cpp`,
-> parameter file `rabitq_quantizer_parameter.cpp`.
-> For the complete split layout, lower-bound formula, and IO modes,
-> see [RaBitQ x+y Split](rabitq_split.md).
+## When to choose
 
-## When to use it
+- **Choose 1-bit `rabitq` + `fp16` / `fp32` reorder** when in-memory graph or bucket codes must be compressed as aggressively as possible (~96 code bytes at `dim = 768`) while precise vectors sit in RAM or on SSD ([Disk-Backed and Low-Memory Search](../scenarios/disk_search.md)).
+- **Choose [RaBitQ `x+y` Split](rabitq_split.md)** (such as `3+5` or `2+6`) when you want ~1 byte per dimension total without maintaining a separate `fp16` or `fp32` copy, optionally placing the `y`-bit supplement on disk.
+- **Choose [SQ8 Uniform](sq_uniform.md) or [SQ8](sq.md)** when RAM fits 1 byte per dimension for single-stage traversal with faster build throughput and minimal quantization variance.
+- **Choose [PQ FastScan](pqfs.md) or [SAQ](saq.md)** when benchmarking alternative codebook or variance-segmented multi-bit encodings at 2–8 bits per dimension.
 
-- **Maximum compression.** 1-bit codes are the smallest possible storage
-  for dense vectors.
-- **High-dim embeddings** where rotation + binarization preserves enough
-  geometry for nearest-neighbor search.
-- Combined with a precise reorder store (`fp16` / `fp32`) — the standard
-  recipe is "RaBitQ + reorder", because the binary distance is noisy on
-  its own.
+## Canonical JSON example
 
-For best accuracy, also enable `rabitq_use_fht: true` or wrap with a
-[Transform Quantizer](../advanced/quantization_transform.md) chain such
-as `"pca, rom, rabitq"`.
-
-## Memory cost (codes only)
-
-- `rabitq_bits_per_dim_base = 1`: `ceil(dim / 8)` bytes per vector. With
-  `dim = 768` that is 96 bytes (vs 3072 for fp32 → 32× smaller).
-- `rabitq_bits_per_dim_base = x` plus `rabitq_bits_per_dim_precise = y`
-  on HGraph, IVF, or Pyramid: split mode stores roughly `(x + y) * dim / 8`
-  bytes per vector
-  for the RaBitQ code bytes. For example, `3+5` is about `dim` bytes per
-  vector.
-
-## Parameters
-
-| Key | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `pca_dim` | int | `0` (= input dim) | Optional PCA preprocessing dimension applied inside RaBitQ. `0` means no PCA reduction (`rabitq_quantizer_parameter.cpp:30-32`). |
-| `rabitq_bits_per_dim_query` | int | `32` | Bits per dimension used to encode the **query** during search. Allowed values: `4` or `32` (`rabitq_quantizer_parameter.cpp:38-43`). |
-| `rabitq_bits_per_dim_base` | int | `1` | In standard RaBitQ, bits per dimension for the stored base code. In HGraph/IVF/Pyramid `x+y` split mode, this external key means `x`, the filter bits used during filtering. Allowed range `[1, 8]`. |
-| `rabitq_bits_per_dim_precise` | int | unset | HGraph/IVF/Pyramid split-mode key. When present with `base_quantization_type: "rabitq"` and `precise_quantization_type: "rabitq"`, this means `y`, the supplement bits used for reorder/full-distance refinement. The sum `x + y` must be `<= 8`. |
-| `rabitq_error_rate` | float | `1.9` | Default lower-bound error multiplier for HGraph/IVF/Pyramid split search; must be finite and positive. It can be overridden per search under the `hgraph` or `pyramid` object. |
-| `use_fht` | bool | `false` | If `true`, applies a Fast Hadamard Transform rotation before binarization. Improves accuracy on anisotropic data with cheap O(dim log dim) cost (`rabitq_quantizer_parameter.cpp:76-78`). |
-| `fast_encode_rabitq` | bool | `true` | For stored codes wider than one bit, use CAQ-based fast encoding. Set to `false` to retain the exact RaBitQ encoder. The setting is ignored for one-bit codes. |
-| `fast_encode_rabitq_rounds` | int | `6` | Number of CAQ coordinate-adjustment rounds. Allowed range: `[1, 32]`. Each coordinate moves by at most one level per round. |
-
-Multi-bit RaBitQ uses an LVQ initialization followed by fixed-round coordinate
-adjustment when `fast_encode_rabitq` is enabled. This reduces code selection
-from approximately `O(2^B * dim * log(dim))` to `O(rounds * dim)` while keeping
-the existing code layout and query estimator. The implementation follows the
-CAQ component of [SAQ](https://arxiv.org/abs/2509.12086); use the exact fallback
-when measuring the quality/speed trade-off on a new dataset. These build-only
-settings do not affect index loading compatibility. VSAG uses a clean-room
-implementation and does not depend on the Apache-2.0 licensed
-[SAQ reference repository](https://github.com/howarlii/saq/).
-
-
-Index pages expose RaBitQ settings as top-level `index_param` keys:
-HGraph exposes `rabitq_pca_dim`, `rabitq_bits_per_dim_query`,
-`rabitq_bits_per_dim_base`, `rabitq_bits_per_dim_precise`,
-`rabitq_error_rate`, and `rabitq_use_fht`; IVF exposes
-`rabitq_pca_dim`, `rabitq_bits_per_dim_query`, `rabitq_bits_per_dim_base`,
-`rabitq_bits_per_dim_precise`,
-`rabitq_version`, `rabitq_error_rate`, and `rabitq_use_fht`; Pyramid exposes
-the PCA, base/query bit, and FHT keys for its base quantizer. The
-`rabitq_use_fht` key is an index-level alias for the quantizer's internal
-`use_fht` key and is rewritten by the index layer.
-`fast_encode_rabitq` and `fast_encode_rabitq_rounds` are available on HGraph,
-IVF, and Pyramid and are propagated to both base and precise RaBitQ quantizers.
-
-For a normal first HGraph or Pyramid build with split RaBitQ and `fast_encode_rabitq=true`,
-the index first encodes all vectors into one unsigned-byte scalar code per dimension, together
-with the standard RaBitQ metadata and a separate 8-byte code sum per vector. It waits for
-the encoding phase before starting graph tasks. Those tasks use scalar SIMD kernels
-for code-code distances; the raw inner-product kernels are independent of the configured
-`x+y` bit count, while the quantizer still applies the matching quantization range and
-center. After construction, the scalar codes are packed
-once into bit planes and written to the persistent filter and supplement stores without
-rerunning PCA, ROM/FHT, or RaBitQ quantization. The temporary scalar records and code sums
-are released before `Build` returns. For an 8-bit total code the scalar and packed
-payloads have the same size; lower total bit counts trade extra build memory for faster
-graph-distance evaluation.
-
-Pyramid also uses the scalar SIMD build path described above for ordinary initial `Build` calls (NSW and ODescent), including `3+5` split configurations. Construction uses symmetric distances from the full `x+y`-bit codes, then packs filter/supplement records once and releases temporary storage. Setting `fast_encode_rabitq=false` selects the existing build path. Builds that use an imported Build Cache and subsequent `Add` calls do not enable this temporary build mode. Pyramid encodes in parallel when storage is preallocated and the IO supports it, and sequentially otherwise; both cases use scalar SIMD graph distances. For the optional fused root layout, see [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split).
+Standard 1-bit `rabitq` traversal with Fast Hadamard rotation (`rabitq_use_fht: true`) and `fp16` precise reranking on [HGraph](../indexes/hgraph.md):
 
 ```json
 {
@@ -98,59 +38,124 @@ Pyramid also uses the scalar SIMD build path described above for ordinary initia
     "index_param": {
         "base_quantization_type": "rabitq",
         "rabitq_use_fht": true,
-        "rabitq_pca_dim": 0,
         "rabitq_bits_per_dim_base": 1,
         "rabitq_bits_per_dim_query": 32,
-        "max_degree": 32,
-        "ef_construction": 300,
         "use_reorder": true,
-        "precise_quantization_type": "fp32"
+        "precise_quantization_type": "fp16",
+        "max_degree": 32,
+        "ef_construction": 300
     }
 }
 ```
 
-Swap to the higher-accuracy `x+y` split mode by setting both base and precise
-quantization to RaBitQ and providing `rabitq_bits_per_dim_precise`. HGraph, IVF, and
-Pyramid then automatically select the split datacell. In the example below, filtering uses
-`x = 3` filter bits and reorder reads only `y = 5` supplement bits:
+Switch to `3+5` [`x+y` split mode](rabitq_split.md) by setting both `base_quantization_type` and `precise_quantization_type` to `"rabitq"` and adding `rabitq_bits_per_dim_precise`:
 
 ```json
 {
-    "base_quantization_type": "rabitq",
-    "precise_quantization_type": "rabitq",
-    "rabitq_bits_per_dim_base": 3,
-    "rabitq_bits_per_dim_precise": 5,
-    "rabitq_use_fht": true
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 768,
+    "index_param": {
+        "base_quantization_type": "rabitq",
+        "precise_quantization_type": "rabitq",
+        "use_reorder": true,
+        "rabitq_bits_per_dim_base": 3,
+        "rabitq_bits_per_dim_precise": 5,
+        "rabitq_bits_per_dim_query": 32,
+        "rabitq_use_fht": true,
+        "max_degree": 32,
+        "ef_construction": 300
+    }
 }
 ```
 
-## Training
+### C++17 snippet
 
-`NEED_TRAIN` is set. Training learns the rotation and per-dimension
-statistics that make the 1-bit encoding well-balanced. The optional FHT
-rotation is fixed (not learned), so it adds no extra training cost; PCA
-preprocessing (when `pca_dim > 0`) trains a projection matrix.
+```cpp
+#include <vsag/vsag.h>
 
-## Metric compatibility
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-`l2`, `ip`, `cosine` — all supported. The binary distance kernel is a
-popcount over XORed code words; for `ip` / `cosine` the implementation
-also tracks a residual norm so the inner-product estimate is unbiased.
+int main() {
+    constexpr int64_t dim = 128;
+    constexpr int64_t num_vectors = 512;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((i * 13 + d) % 41) * 0.02F;
+        }
+    }
 
-## Tips
+    const std::string params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128,
+        "index_param": {
+            "base_quantization_type": "rabitq",
+            "rabitq_use_fht": true,
+            "rabitq_bits_per_dim_base": 1,
+            "rabitq_bits_per_dim_query": 32,
+            "use_reorder": true,
+            "precise_quantization_type": "fp16",
+            "max_degree": 32,
+            "ef_construction": 200
+        }
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
 
-- **Always enable reorder** unless you have validated that 1-bit recall
-  is acceptable on your data. `use_reorder: true` +
-  `precise_quantization_type: "fp32"` is the safe default.
-- **Rotate first.** For un-normalized data, set `rabitq_use_fht: true` or
-  use a `tq` chain that includes `rom` / `fht`.
-- **Split mode for accuracy.** HGraph/IVF/Pyramid `x+y` split keeps an
-  `x`-bit fast path for filtering and adds `y` supplement bits for re-ranking; expect
-  significantly higher recall than pure 1-bit when using more total bits.
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())
+        ->Float32Vectors(vectors.data())->Owner(false);
+    index->Build(base);
+
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    auto res = index->KnnSearch(query, 5, R"({"hgraph": {"ef_search": 100}})").value();
+    std::cout << "top-1 id=" << res->GetIds()[0] << "\n";
+    return 0;
+}
+```
+
+See `examples/cpp/323_index_hgraph_rabitq_split.cpp` for a complete runnable split-mode example.
+
+## Parameters
+
+Pass RaBitQ configuration keys at the top level of `index_param` on `hgraph`, `ivf`, `lazy_hgraph` (`hgraph` sub-object), and `pyramid`:
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `rabitq_bits_per_dim_base` | int | `1` | Stored bits per dimension in `[1, 8]` for standard mode, or filter bits `x` in [`x+y` split mode](rabitq_split.md). |
+| `rabitq_bits_per_dim_query` | int | `32` | Query quantization width (`4` or `32`; split mode requires `32`). |
+| `rabitq_bits_per_dim_precise` | int | unset | Supplement bits `y` (`1 <= y <= 8`, `x + y <= 8`) when both base and precise types are `"rabitq"`. |
+| `rabitq_error_rate` | float | `1.9` | Positive lower-bound error multiplier for split search; overridable per query on `hgraph` and `pyramid`. |
+| `rabitq_use_fht` | bool | `false` | Replace the dense orthogonal matrix with an `O(dim log dim)` Fast Hadamard rotation before quantization. |
+| `rabitq_pca_dim` | int | `0` | Optional internal PCA target dimension (`0` keeps the original input dimension without PCA). |
+| `rabitq_version` | string | `"standard"` | IVF mode selector (`"standard"` or `"split"`; set automatically when `rabitq_bits_per_dim_precise` is provided). |
+| `fast_encode_rabitq` | bool | `true` | Enable `O(rounds * dim)` CAQ fast encoding for multi-bit codes (`> 1` bit); ignored for 1-bit codes. |
+| `fast_encode_rabitq_rounds` | int | `6` | Number of CAQ coordinate-adjustment rounds in `[1, 32]` when `fast_encode_rabitq` is `true`. |
+
+On [BruteForce](../indexes/brute_force.md), `"base_quantization_type": "rabitq"` uses the built-in 1-bit defaults without exposing `rabitq_*` tuning keys.
+
+## How it works
+
+![RaBitQ: encode each coordinate by its sign relative to a random hyperplane](../figures/quantization/rabitq-hyperplane.svg)
+
+During training, RaBitQ prepares a random orthogonal rotation (or a fixed Fast Hadamard Transform when `rabitq_use_fht: true`, optionally preceded by PCA when `rabitq_pca_dim > 0`) so coordinate energy is distributed evenly across axes. Each rotated vector is quantized into 1-bit hyperplane signs (`ceil(dim / 8)` code bytes) or `[2, 8]`-bit grid levels alongside compact norm and error-correction scalars. Multi-bit builds (`fast_encode_rabitq: true`) initialize codes with lattice quantization and refine them in fixed CAQ rounds, accelerating HGraph and Pyramid graph construction with temporary scalar SIMD distances before packing final bit planes. At query time, bitwise popcount or byte lookup-table SIMD kernels compute unbiased inner-product and distance estimates, while `use_reorder: true` removes binary quantization noise on the final top-k candidates.
+
+## Constraints and pitfalls
+
+- **Always pair 1-bit codes with reranking:** standalone 1-bit distances carry high variance; enable `use_reorder: true` with `"fp16"`, `"fp32"`, or [`x+y` split](rabitq_split.md) supplement bits unless 1-bit recall has been validated on your dataset.
+- **Decorrelate anisotropic data:** enable `rabitq_use_fht: true` (especially for latency-sensitive single-query workloads) or wrap RaBitQ in a [Transform Quantizer](quantization_transform.md) chain such as `"pca, rom, rabitq"`.
+- **Snapshot compatibility of fast encoding:** `fast_encode_rabitq` and `fast_encode_rabitq_rounds` are build-only controls; serialized snapshots load identically regardless of which encoder built them.
 
 ## Related pages
 
-- [Transform Quantizer](../advanced/quantization_transform.md)
-- [HGraph index](../indexes/hgraph.md)
-- [RaBitQ x+y Split](rabitq_split.md)
 - [Quantization overview](./)
+- [RaBitQ x+y Split](rabitq_split.md)
+- [Transform Quantizer (TQ)](quantization_transform.md)
+- [HGraph](../indexes/hgraph.md)

@@ -1,33 +1,32 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # Related Projects
 
-This page lists upstream and downstream projects related to or integrating with VSAG, making it
-easier to assemble complete stacks.
+This page lists databases, upstream libraries, benchmark tools, and language bindings connected to VSAG.
 
 ## Projects Using VSAG
 
-- **[OceanBase](https://github.com/oceanbase/oceanbase)** — Ant Group's open-source distributed
-  relational database; its vector search is powered by VSAG.
-- **Other vector databases / integrations** — if you maintain an integration, feel free to open a
-  PR to list it here.
+- **[OceanBase](https://github.com/oceanbase/oceanbase)** — open-source distributed relational database from Ant Group that uses VSAG for vector indexing and search.
+- **Other integrations** — if your database or service integrates VSAG, open a pull request or [GitHub issue](https://github.com/antgroup/vsag/issues) to add it here.
 
-## Dependencies and Inspirations
+## Upstream Inspirations
 
-- **[Faiss](https://github.com/facebookresearch/faiss)** — Meta's vector search library; VSAG
-  borrows ideas in IVF and quantization.
-- **[SPANN / SPTAG](https://github.com/microsoft/SPTAG)** — Microsoft's large-scale retrieval
-  system; an inspiration for VSAG's large-scale search design.
+- **[Faiss](https://github.com/facebookresearch/faiss)** — vector similarity search library from Meta Research that informed VSAG's IVF and quantization designs.
+- **[SPANN / SPTAG](https://github.com/microsoft/SPTAG)** — large-scale approximate nearest-neighbor search library from Microsoft that informed VSAG's partitioned search design.
 
 ## Ecosystem Tooling
 
-- **[ann-benchmarks](https://github.com/erikbern/ann-benchmarks)** — the de-facto ANN benchmark
-  harness; VSAG's [performance evaluation tool](eval.md) is compatible with its dataset format.
-- **[cffi](https://cffi.readthedocs.io/)** — powers the `pyvsag` Python binding.
-- **[napi-rs](https://napi.rs/)** — powers the Node.js binding under `typescript/`.
+- **[ann-benchmarks](https://github.com/erikbern/ann-benchmarks)** — standard ANN benchmark suite; VSAG's [evaluation tool](../tuning/autotune_and_eval.md#evaluation-tool) reads its HDF5 dataset format directly.
+- **[cffi](https://cffi.readthedocs.io/)** — C Foreign Function Interface library used by the `pyvsag` Python package.
+- **[napi-rs](https://napi.rs/)** — Rust N-API framework used by the Node.js / TypeScript binding under `typescript/`.
 
-## Bindings / Language Support
+## Language Bindings
 
-- **C++** (native)
-- **Python** — `pyvsag`, source under `python/`.
-- **Node.js / TypeScript** — source under `typescript/`, npm package name `vsag`.
-
-Pull requests to extend this list are welcome.
+- **C++17** — primary native API under `include/vsag/`.
+- **Python** — [`pyvsag`](../guide/pyvsag.md), maintained under `python/`.
+- **C** — stable C ABI in [`include/vsag/vsag_c_api.h`](../guide/c_api.md).
+- **Node.js / TypeScript** — npm package `vsag`, maintained under `typescript/`.

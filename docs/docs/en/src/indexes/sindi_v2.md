@@ -1,246 +1,287 @@
+<!-- vsag-doc
+tier: 1
+category: index
+status: recommended
+languages: cpp, python
+-->
+
 # SINDI_V2
 
-SINDI_V2 is VSAG's term-first sparse-vector index. It uses the same windowed
-inverted-list scoring model and `1 - inner_product` distance as
-[SINDI](sindi.md), but persists postings by term so a search can read only the
-lists needed by the query.
+SINDI_V2 is VSAG's default sparse-vector inverted index for lexical BM25 and learned sparse representations (such as SPLADE and BGE-M3). It evaluates inner-product distance (`1 - inner_product`) over fixed-size document windows while persisting postings by term so queries read only matching term lists from memory or disk.
 
-- Factory entry: `sindi_v2`
-- Source: `src/algorithm/sindi_v2/`
-- Required `dtype`: `sparse`
-- Required `metric_type`: `ip`
+| Capability | Value |
+| --- | --- |
+| Factory name | `"sindi_v2"` |
+| Tier / Status | Tier 1 — Recommended default (sparse vector search) |
+| Supported `dtype` | `sparse` (top-level `dim` is optional and defaults to `4096`) |
+| Supported `metric_type` | `ip` (`distance = 1 - inner_product`) |
+| Storage & reranking | Postings: `fp32`, `fp16`, or `sq8` (`use_quantization`); Rerank (`use_reorder: true`): `fp32`, `fp16`, or `dmq8` |
+| Operations | `Build`, `Add` (mutable in-memory `term_io` without `dmq8`), `UpdateId`, `UpdateExtraInfo`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `EstimateMemory`, `SetImmutable` |
+| Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (term-first format; not interchangeable with `"sindi"`) |
 
-## Storage layout
+## When to choose
 
-Each term payload stores only non-empty windows:
-
-```text
-non_empty_window_count
-ordered {window_id, posting_count}[]
-local_doc_ids[]
-alignment padding
-encoded_values[]
-```
-
-At query time, SINDI_V2 expands the sparse metadata into `window_count + 1`
-window offsets. A query loads postings only for its retained terms through
-`reader_io`, `mmap_io`, `buffer_io`, `async_io`, or an in-memory backend.
-
-This differs from SINDI's window-first serialization. The two factory entries
-therefore require different persisted formats and must not be used
-interchangeably when loading an index.
+- **Choose SINDI_V2** for all new sparse term-weight collections, whether fully resident in RAM (`"term_io": {"type": "memory_io"}`) or offloading postings and forward rerank records to SSD (`buffer_io`, `mmap_io`, `async_io`, `reader_io`).
+- **Choose [SINDI (Legacy)](sindi.md)** (`"sindi"`, `[Legacy]`) only when loading pre-existing window-first `"sindi"` snapshots without re-indexing.
+- **Choose [HGraph](hgraph.md) or [IVF](ivf.md)** for dense single-vector embeddings, or **[SIMQ](simq.md)** for multi-vector token sets scored with MaxSim.
 
 ## Quick start
+
+The snippets below build an in-memory SINDI_V2 index using `"fp16"` posting values paired with `"fp32"` exact reranking (`use_reorder: true`). Notice that `"term_io"` must be set explicitly to `{"type": "memory_io"}` (or a writable file-backed backend) when calling `Build` directly, because `"term_io"` defaults to read-only `{"type": "reader_io"}`.
+
+### C++
 
 ```cpp
 #include <vsag/vsag.h>
 
-std::string params = R"({
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+int main() {
+    std::vector<int64_t> ids = {101, 102, 103};
+    std::vector<uint32_t> d0_ids = {0, 3, 12};
+    std::vector<float> d0_vals = {1.0F, 2.0F, 0.4F};
+    std::vector<uint32_t> d1_ids = {1, 2, 12, 25};
+    std::vector<float> d1_vals = {1.5F, 1.0F, 0.8F, 3.0F};
+    std::vector<uint32_t> d2_ids = {0, 1, 2};
+    std::vector<float> d2_vals = {0.8F, 0.9F, 1.1F};
+
+    std::vector<vsag::SparseVector> docs = {
+        {static_cast<uint32_t>(d0_ids.size()), d0_ids.data(), d0_vals.data(), 0, nullptr},
+        {static_cast<uint32_t>(d1_ids.size()), d1_ids.data(), d1_vals.data(), 0, nullptr},
+        {static_cast<uint32_t>(d2_ids.size()), d2_ids.data(), d2_vals.data(), 0, nullptr},
+    };
+
+    const std::string build_params = R"({
+        "dtype": "sparse",
+        "metric_type": "ip",
+        "index_param": {
+            "term_id_limit": 30000,
+            "window_size": 50000,
+            "doc_prune_ratio": 0.1,
+            "use_quantization": "fp16",
+            "use_reorder": true,
+            "rerank_type": "fp32",
+            "term_io": {"type": "memory_io"},
+            "rerank_io": {"type": "block_memory_io"}
+        }
+    })";
+    auto index_res = vsag::Factory::CreateIndex("sindi_v2", build_params);
+    if (!index_res.has_value()) {
+        std::cerr << index_res.error().message << "\n";
+        return 1;
+    }
+    auto index = index_res.value();
+
+    auto base = vsag::Dataset::Make();
+    base->NumElements(static_cast<int64_t>(docs.size()))
+        ->Ids(ids.data())
+        ->SparseVectors(docs.data())
+        ->Owner(false);
+    if (auto built = index->Build(base); !built.has_value()) {
+        std::cerr << built.error().message << "\n";
+        return 1;
+    }
+
+    std::vector<uint32_t> q_ids = {0, 3};
+    std::vector<float> q_vals = {1.0F, 1.5F};
+    vsag::SparseVector q_vec{
+        static_cast<uint32_t>(q_ids.size()), q_ids.data(), q_vals.data(), 0, nullptr};
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->SparseVectors(&q_vec)->Owner(false);
+
+    auto result = index->KnnSearch(
+        query, /*topk=*/2, R"({"sindi_v2": {"n_candidate": 50, "query_prune_ratio": 0.0}})").value();
+    std::cout << "top-1 id=" << result->GetIds()[0]
+              << " dist=" << result->GetDistances()[0] << "\n";
+    return 0;
+}
+```
+
+### Python (`pyvsag`)
+
+In `pyvsag`, pass sparse batches in Compressed Sparse Row (CSR) format (`index_pointers`, `indices`, `values`):
+
+```python
+import json
+import numpy as np
+import pyvsag
+
+index_pointers = np.array([0, 3, 7, 10], dtype=np.uint32)
+indices = np.array([0, 3, 12, 1, 2, 12, 25, 0, 1, 2], dtype=np.uint32)
+values = np.array([1.0, 2.0, 0.4, 1.5, 1.0, 0.8, 3.0, 0.8, 0.9, 1.1], dtype=np.float32)
+ids = np.array([101, 102, 103], dtype=np.int64)
+
+build_params = json.dumps({
     "dtype": "sparse",
     "metric_type": "ip",
-    "dim": 1024,
     "index_param": {
         "term_id_limit": 30000,
         "window_size": 50000,
         "doc_prune_ratio": 0.1,
-        "use_quantization": true,
-        "use_reorder": true,
-        "remap_term_ids": true,
-        "term_io": {
-            "type": "buffer_io",
-            "file_path": "/tmp/sindi_v2.terms"
-        },
-        "rerank_io": {
-            "type": "block_memory_io"
-        }
-    }
-})";
-auto index = vsag::Factory::CreateIndex("sindi_v2", params).value();
-index->Build(base);
+        "use_quantization": "fp16",
+        "use_reorder": True,
+        "rerank_type": "fp32",
+        "term_io": {"type": "memory_io"},
+        "rerank_io": {"type": "block_memory_io"},
+    },
+})
 
-auto result = index->KnnSearch(
-    query, 10,
-    R"({"sindi_v2": {
-        "n_candidate": 100,
-        "filter_callback_limit": 10000,
-        "query_prune_ratio": 0.1,
-        "term_prune_ratio": 0.2,
-        "term_retain_threshold": 10000
-    }})").value();
+index = pyvsag.Index("sindi_v2", build_params)
+index.build(index_pointers=index_pointers, indices=indices, values=values, ids=ids)
+
+q_ptrs = np.array([0, 2], dtype=np.uint32)
+q_indices = np.array([0, 3], dtype=np.uint32)
+q_values = np.array([1.0, 1.5], dtype=np.float32)
+
+hit_ids, hit_dists = index.knn_search(
+    index_pointers=q_ptrs,
+    indices=q_indices,
+    values=q_values,
+    k=2,
+    parameters=json.dumps({"sindi_v2": {"n_candidate": 50, "query_prune_ratio": 0.0}}),
+)
+print(hit_ids, hit_dists)
 ```
+
+### Runnable examples
+
+- End-to-end sparse guide and disk I/O recipes: [Sparse Vector Search](../scenarios/sparse_search.md).
+- Sparse C++ and Python scripts: `examples/cpp/109_index_sindi.cpp`, `examples/python/109_index_sindi.py`, `examples/python/110_index_sindi_sq8_dmq_reorder.py`, and HDF5 helpers in `python/pyvsag/sparse.py`.
 
 ## Build parameters
 
-Build parameters live under `index_param`. `dim` is a **top-level** field, not an
-`index_param` member: for sparse data it may be omitted and then defaults to `4096`
-(`MAX_DIM_SPARSE`).
+Place SINDI_V2 options inside `index_param`. Top-level `dtype` must be `"sparse"` and `metric_type` must be `"ip"`; top-level `dim` may be omitted (defaults to `4096`), and optional top-level `extra_info_size` attaches fixed-width binary metadata (see [Extra Info](../advanced/extra_info.md)).
+
+### Windowing, dictionary, and build-time pruning
 
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `term_id_limit` | int | `1000000` | Upper bound on term IDs; maximum 50 000 000. |
-| `window_size` | int | `50000` | Documents per window, from 10 000 to 60 000. |
-| `doc_prune_ratio` | float | `0.0` | Fraction of lowest-weight document terms removed during build (`[0.0, 1.0)`). |
-| `term_prune_ratio` | float | `0.0` | Fraction of lowest-weight postings permanently removed per term per window during `Build`; `[0, 1)`, disabled by default. |
-| `term_retain_threshold` | integer | `0` | Build-time posting cap per term, divided across windows; `0` disables the cap. |
-| `use_quantization` | bool or string | `false` | `false` stores FP32, `true` stores SQ8, and `"fp16"` stores FP16 values. |
-| `use_reorder` | bool | `false` | Store high-precision vectors and rerank coarse candidates. |
-| `rerank_type` | string | `"fp32"` | Rerank storage type: `fp32`, `fp16`, or `dmq8`. FP16 stores document values in half precision and scores in FP32. |
-| `dmq_shared_codebook_threshold` | int | `1024` | Low-frequency term threshold for the shared DMQ codebook. |
-| `remap_term_ids` | bool | `false` | Compact sparse or widely separated external term IDs. |
-| `avg_doc_term_length` | int | `100` | Memory-estimation hint only. |
-| `immutable` | bool | `false` | Select the compact read-only in-memory term DataCell. |
-| `posting_cache_capacity_bytes` | uint64 | `0` | LRU budget in bytes for parsed term postings on disk read backends. `0` disables caching; memory and mmap backends do not populate this cache. |
-| `term_io` | object | `{"type": "reader_io"}` | Backend used for term-first postings after load. |
-| `rerank_io` | object | `{"type": "block_memory_io"}` | Backend used for rerank vectors. |
-| `rerank_layout` | uint32 | `0` | Number of leading terms in the top-terms-signature layout; `0` disables it. |
+| --- | --- | --- | --- |
+| `term_id_limit` | uint32 | `1000000` | Maximum vocabulary term bound in `(0, 50000000]` (caps raw term IDs unless `remap_term_ids: true`, where it caps distinct terms). |
+| `window_size` | uint32 | `50000` | Documents grouped per posting window, in `[10000, 60000]`. |
+| `remap_term_ids` | bool | `false` | Map sparse or arbitrary `uint32` external term IDs into compact internal IDs up to `term_id_limit`. |
+| `avg_doc_term_length` | uint32 | `100` | Positive average non-zero terms per document (`> 0`); used only by `EstimateMemory`. |
+| `immutable` | bool | `false` | Build the compact read-only in-memory term layout immediately (disables incremental `Add`). |
+| `doc_prune_ratio` | float | `0.0` | Fraction of lowest-weight mass pruned per document during `Build` and `Add`, in `[0.0, 1.0)`. |
+| `term_prune_ratio` | float | `0.0` | Fraction of lowest-weight postings permanently trimmed per term per window during `Build`, in `[0.0, 1.0)`. |
+| `term_retain_threshold` | uint64 | `0` | Global posting cap per term during `Build`, divided evenly across windows (`0` disables the cap). |
 
-File-backed `term_io` supports `mmap_io`, `buffer_io`, and `async_io`, and
-requires `file_path`. If a file-backed `rerank_io` omits `file_path`, VSAG
-derives it as `<term_io.file_path>.rerank`.
+### Quantization, reranking, and IO
 
-`rerank_type: "fp16"` requires `use_reorder: true` and supports the same rerank I/O and layout
-options as `fp32`. `rerank_layout > 0` requires `use_reorder: true`. `rerank_type: "dmq8"`
-requires `rerank_layout: 0` and the default `block_memory_io` rerank backend.
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `use_quantization` | bool or string | `false` | Posting value encoding: `false` stores `fp32`, `true` stores 8-bit `sq8`, and `"fp16"` stores half precision. |
+| `use_reorder` | bool | `false` | Retain a forward document store to rescore coarse candidates with exact or `dmq8` inner products. |
+| `rerank_type` | string | `"fp32"` | Forward rerank encoding (`use_reorder: true` required for non-`"fp32"`): `"fp32"`, `"fp16"`, or `"dmq8"`. |
+| `dmq_shared_codebook_threshold` | uint32 | `1024` | Posting-frequency floor below which terms share one DMQ codebook (`rerank_type: "dmq8"` only). |
+| `rerank_layout` | uint32 | `0` | Leading high-weight term count used to sort forward rerank records for locality (`0` disables; requires `use_reorder: true`, non-`dmq8`). |
+| `term_io` | object | `{"type": "reader_io"}` | Term-posting backend: `memory_io`, `reader_io`, or file-backed `mmap_io`, `buffer_io`, `async_io` (requires `"file_path"`). |
+| `rerank_io` | object | `{"type": "block_memory_io"}` | Rerank store backend: `block_memory_io` (`memory_io` maps here), `reader_io`, `mmap_io`, `buffer_io`, or `async_io`. |
+| `posting_cache_capacity_bytes` | uint64 | `0` | Runtime LRU cache byte budget for parsed term postings on disk read backends (`0` disables; unused by `memory_io` and `mmap_io`). |
 
-Of the inherited `IndexSearchParameter` fields only `timeout_ms` is honoured, applied as a soft
-timer over posting scans; `parallelism`, `factor` and `enable_reorder` are accepted but have no
-SINDI_V2 effect (`enable_reorder` comes from the build-time `use_reorder`). The root-level
-`threshold` key (sibling of `sindi_v2`) is also honoured: a finite numeric value discards KNN
-candidates whose distance exceeds it.
+### Build-time pruning and file-backed IO rules
 
-### Host filtering
+- **Build-time term pruning**: When `term_prune_ratio > 0` or `term_retain_threshold > 0`, `Build` sorts each term's postings per window by descending weight and permanently keeps `min(floor(count * (1 - term_prune_ratio)), floor(term_retain_threshold / window_count))` postings (always keeping at least `1` posting per non-empty list). Forward rerank vectors stay intact; subsequent `Add` calls do not apply build-time term pruning.
+- **File paths and `dmq8` rules**: File-backed `term_io` and `rerank_io` (`mmap_io`, `buffer_io`, `async_io`) must not share the same `"file_path"`; omitting `"file_path"` on file-backed `rerank_io` derives `<term_io.file_path>.rerank` automatically. Setting `rerank_type: "dmq8"` requires `use_reorder: true`, `rerank_layout: 0`, and `rerank_io: {"type": "block_memory_io"}`, and disables incremental `Add`.
+- **Runtime posting cache**: `posting_cache_capacity_bytes` caches parsed posting buffers in RAM across queries and resets on reload or `SetIO`. Active queries can briefly hold evicted buffers, so process memory may momentarily exceed the configured byte cap.
 
-SINDI_V2 supports the same string `host` build and KNN-query metadata contract as
-[SINDI](sindi.md#host-filtering). Both mutable and immutable indexes are supported. It uses the
-shared host grouping and routing component while retaining its own term-first posting storage.
-Host membership is enforced during posting-window search, including multiple ranges created by
-mutable `Add()`. The empty-string missing-host value, persisted internal dictionary, mutable `Add()`
-metadata rules, streaming serialization, and the KNN-only scope are the same as SINDI.
+### Host and publish-time metadata filtering (C++)
 
-### Publish-time filtering
+Both mutable and immutable SINDI_V2 indexes can partition and filter `KnnSearch` by exact byte-matched source `"host"` strings (`Dataset::StringMetadata`) and UTC-day `"publish_time_stamp"` Unix seconds (`Dataset::Int64Metadata`), preserved across standard and streaming serialization (`RangeSearch` remains unfiltered):
 
-SINDI_V2 supports the same [SINDI Unix-second input, UTC-day matching, and inclusive time-range
-contract](sindi.md#publish-time-filtering). The two indexes share one metadata filtering component
-for time-only, host-only, and combined time-and-host KNN routing. SINDI_V2 retains its term-first
-posting layout. Publish-time filtering supports mutable and immutable indexes with either
-`use_reorder` setting and is preserved by standard and streaming serialization; range search
-remains unfiltered. Mutable time-aware SINDI_V2 follows SINDI's incremental `Add()` rules:
-every batch supplies timestamps, preserves host metadata mode, and may backfill older dates.
-Base timestamp `0` uses the
-same missing-time semantics: unfiltered and host-only queries include those documents, while time
-queries exclude them. Exact day filtering disables term-level posting pruning in each selected
-window, so time queries may scan more postings than host-only queries. Host-only queries on
-time-enabled indexes share the boundary-window behavior documented for SINDI.
+```cpp
+#include <vsag/vsag.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+void AttachSparseMetadata(const vsag::DatasetPtr& base, const vsag::DatasetPtr& query) {
+    static const std::vector<std::string> base_hosts = {"docs.example.com", "blog.example.com", ""};
+    static const std::vector<int64_t> base_times = {1777593600, 1777680000, 0};  // 0 = missing time
+    base->StringMetadata("host", base_hosts.data())
+        ->Int64Metadata("publish_time_stamp", base_times.data());
+
+    static const std::string query_host = "docs.example.com";
+    static const int64_t day_begin = 1777593600;
+    static const int64_t day_end = 1777766399;
+    query->StringMetadata("host", &query_host)
+        ->Int64Metadata("publish_time_stamp_begin", &day_begin)
+        ->Int64Metadata("publish_time_stamp_end", &day_end);
+}
+```
+
+- **Host rules**: Pass one string per base document (`""` denotes missing host); VSAG assigns and persists compact dictionary IDs internally. Querying `"host"` restricts KNN to that host (`""` matches missing-host documents; unknown hosts return empty results; omitting `"host"` searches all hosts). Once enabled, every subsequent mutable `Add` batch must also supply `"host"`.
+- **Publish-time rules**: Base timestamps are non-negative Unix seconds (`0` means missing time: included in unfiltered or host-only queries, excluded from time queries). Positive timestamps normalize to UTC epoch days (`timestamp / 86400`, `<= INT32_MAX`). Queries pass either positive `"publish_time_stamp"` (single UTC day) or both positive `"publish_time_stamp_begin"` and `"publish_time_stamp_end"` (`begin <= end`, inclusive UTC-day range). Exact day checks disable term-level posting pruning in matched windows.
 
 ## Search parameters
 
-Search parameters live under `{"sindi_v2": {...}}`.
+Pass search options under `"sindi_v2"`. An optional root-level `"threshold"` float (sibling of `"sindi_v2"`) discards `KnnSearch` candidates whose final distance exceeds that cutoff. Inherited keys `parallelism`, `factor`, and `enable_reorder`, along with legacy `use_term_lists_heap_insert`, are accepted and ignored (`use_reorder` at build time controls reranking, and heap insertion adapts automatically).
 
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `n_candidate` | int | `0` | Coarse candidate count; `0` uses the index default derived from `topk`. |
-| `window_parallelism` | integer | `1` | Requested execution slots including the caller, `[1,16]`; eligible immutable in-memory KNN partitions compute, filter and collect candidates independently. |
-| `parallel_n_candidate_ratio` | number | `2` | Total local capacity multiplier R (finite, >=1); merged rerank candidates remain bounded by N. |
-| `parallel_rerank_reads` | bool | `false` | Parallelize multiple AsyncIO/libaio rerank read batches within the existing slot limit. |
-| `profile_search` | bool | `false` | Collect partition phases, cumulative work and logical rerank reads. |
-| `diagnose_search` | bool | `false` | Collect bounded candidate and result digests for controlled quality comparisons. Hashes are diagnostic evidence, not proof of equality. |
-| `profile_cpu` | bool | `false` | Sample caller and background-worker CPU time; unavailable clocks are explicitly marked. |
-| `filter_callback_limit` | uint64 | `0` | Maximum user `Filter::CheckValid` callback invocations for one filtered search. `0` disables the limit. Reaching a positive limit stops candidate and window scanning after processing the final callback result and returns the candidates accepted so far, so the result may be partial. The limit applies to the regular KNN and range-search APIs. |
-| `query_prune_ratio` | float | `0.0` | Fraction of the lowest-weight query terms skipped (`[0.0, 1.0)`). |
-| `term_prune_ratio` | float | `0.0` | Fraction of the lowest stored values skipped in each term list (`[0.0, 1.0)`). |
-| `term_retain_threshold` | uint64 | `0` | Maximum postings for one term across all windows. `0` disables the limit; positive values allow each non-empty window posting list to scan at most `max(1, floor(threshold / window_count))` postings. |
+| --- | --- | --- | --- |
+| `n_candidate` | uint32 | `0` | Coarse candidate pool size before reranking (`0` uses the `topk`-derived index default). |
+| `query_prune_ratio` | float | `0.0` | Fraction of lowest-weight query terms skipped before scanning postings, in `[0.0, 1.0)`. |
+| `term_prune_ratio` | float | `0.0` | Fraction of lowest-weight postings skipped at the tail of each queried term list, in `[0.0, 1.0)`. |
+| `term_retain_threshold` | uint64 | `0` | Global scan cap per term; positive values scan at most `max(1, floor(threshold / window_count))` postings per non-empty window. |
+| `filter_callback_limit` | uint64 | `0` | Maximum `Filter::CheckValid` calls per filtered KNN or range query (`0` unlimited; returns partial hits once reached). |
+| `window_parallelism` | uint32 | `1` | Execution slots including the caller (`[1, 16]`) for partitioned parallel KNN on immutable in-memory indexes. |
+| `parallel_n_candidate_ratio` | double | `2.0` | Finite multiplier `R >= 1.0` sizing total per-partition candidate capacity `ceil(R * n_candidate)` before merging to `n_candidate`. |
+| `timeout_ms` | int64 | unlimited | Soft elapsed-time budget in milliseconds over posting scans (returns partial hits serially, or `INTERNAL_ERROR` under `window_parallelism > 1`). |
 
-After combining the ratio and threshold limits, SINDI V2 scans at least one posting from every
-non-empty term list.
+After combining `term_prune_ratio` and `term_retain_threshold`, SINDI_V2 still scans at least one posting from every non-empty queried term list. Heap insertion adapts automatically: when both build `doc_prune_ratio` and search `query_prune_ratio` are `<= 0.1`, SINDI_V2 uses contiguous distance-array accumulation; if either exceeds `0.1`, it switches to term-list heap insertion.
 
-SINDI V2 chooses the heap-insertion strategy automatically from the build-time
-`doc_prune_ratio` and search-time `query_prune_ratio`. With the current `0.1`
-threshold, it uses distance-array insertion when both ratios are `<= 0.1`; if
-either ratio is greater than `0.1`, it uses term-list heap insertion.
+### Partitioned parallel KNN (`SearchResource`, C++)
 
-### Partitioned parallel KNN
-
-Inject a shared `SearchResource` through `Engine` before index creation/loading. Request
-`{"sindi_v2":{"window_parallelism":4,"parallel_n_candidate_ratio":2}}`.
-P1, missing resources, mutable/file postings, range and reasoning retain serial execution.
-An eligible search with only one granted slot retains its partition plan and deadline.
-
-The original `SearchResource` constructor keeps one-time helper admission and shared CPU/read
-helpers. To request fair helper refill and a separate pool for blocking reads, use the optional
-execution settings when creating the shared resource:
+To run `window_parallelism > 1` on immutable in-memory KNN indexes (`immutable: true` or after `SetImmutable()`, with `term_io: {"type": "memory_io"}`), construct a `vsag::SearchResource` that outlives the borrowing `vsag::Engine`:
 
 ```cpp
-vsag::SearchExecutionOptions execution;
-execution.helper_policy = vsag::SearchHelperPolicy::ELASTIC;
-execution.io = vsag::SearchIOResourceOptions{};
-vsag::SearchResource search_resource(common_resources, {}, execution);
+#include <vsag/vsag.h>
+
+#include <memory>
+#include <string>
+
+vsag::IndexPtr CreateParallelSindiV2(const std::string& build_params) {
+    vsag::Resource common(vsag::Engine::CreateDefaultAllocator(), nullptr);
+    vsag::SearchExecutionOptions execution;
+    execution.helper_policy = vsag::SearchHelperPolicy::ELASTIC;
+    execution.io = vsag::SearchIOResourceOptions{};  // Optional isolated blocking-read pool.
+
+    static vsag::SearchResource search_resource(common, {}, execution);
+    vsag::Engine engine(&search_resource);
+    return engine.CreateIndex("sindi_v2", build_params).value();
+}
 ```
 
-CPU helpers default to the visible CPU budget minus the caller. Isolated IO helpers default to
-`min(32, max(4, 2 * visible CPU slots))`; explicit IO worker counts above 512 are rejected, and
-zero keeps reads on the caller without borrowing CPU helpers. Omitting `execution.io` retains
-shared CPU/read helpers. Keep the resource alive while the Engine borrows it.
-ELASTIC refills runnable work when resources return; it does not reserve or guarantee the requested
-width. CPU and IO admission are independent, so retrieval and read concurrency may differ.
+- Non-null `Filter` instances under parallel execution must implement `vsag::ConcurrentFilterProvider` (`include/vsag/concurrent_filter.h`); mutable indexes, disk postings, `RangeSearch`, search reasoning, or missing `SearchResource` retain serial execution.
+- Because partitions truncate local heaps (`G = min(16, W, floor(ceil(R * N) / K_plan))` partitions), tie breaking and boundary candidates can differ slightly from serial approximate search. Reaching `timeout_ms` under `window_parallelism > 1` drains workers and returns `ErrorType::INTERNAL_ERROR` rather than a partial `Dataset`.
 
-Each partition has a local candidate heap. Persistent slots compute distances, evaluate independent
-Filters and update those heaps; the caller merges at most N candidates before reranking.
-With `parallel_rerank_reads=true`, AsyncIO/libaio reranking can distribute multiple batches of
-globally merged read ranges using the
-same execution-slot limit and shared admission. A single libaio batch remains intact. Range planning,
-distance evaluation and final heap insertion order are preserved; range reads drain before computation
-or error propagation. Memory, mmap and other rerank backends retain their original execution path.
-Read admission is separate from partition admission, so the granted slot counts can differ.
-Parallel reads hold shared worker slots and can increase in-flight IO buffer memory.
-A non-null parallel Filter must implement `ConcurrentFilterProvider`; a serial fallback leases one
-evaluator. Ordinary filters are not made parallel by a global lock.
+## How it works
 
-Parallel rerank reads default off and only affect eligible partition searches. P1 and serial
-fallbacks retain their original execution. Enable `parallel_rerank_reads=true` to compare parallel
-reading with the existing P4 path; it does not alter P/R/N or partition quotas.
+![SINDI_V2 windowed inverted-list overview](../figures/indexes/sindi-overview.svg)
 
-Let C=ceil(R*N), W be routed windows, K_plan=K (N for a distance threshold).
-The plan has G=min(16,W,floor(C/K_plan)); quotas sum to C. The partition count is
-independent of the requested and granted execution slots. Slot admission does not change G
-or quotas. Local truncation and pruning may change results, including ties; serial approximate
-output is a comparator, not ground truth. P1 does not apply R or partitions.
+SINDI_V2 partitions documents into fixed-size windows of `window_size` internal IDs so window-local accumulation buffers fit in CPU cache, while serializing each term's payload contiguously across its non-empty windows (`{window_id, posting_count}[]`, local document IDs, and encoded weights). At query time, SINDI_V2 optionally drops low-mass query terms (`query_prune_ratio`), loads postings only for the retained query terms from memory or disk, and accumulates partial inner products window by window into an `n_candidate` coarse heap. When `use_reorder: true` is configured, it fetches the top `n_candidate` documents from `rerank_io`, evaluates higher-precision `1 - inner_product` distances, and returns the top `k` results.
 
-Parallel deadlines cover lock wait, preparation, partition work, merge, rerank and publication.
-Cancellation is cooperative. Submitted tasks drain before errors escape. Callback permits are
-shared across partitions for one invocation; reaching the limit can return partial candidates.
-Parallel deadline failures return `ErrorType::INTERNAL_ERROR` after draining, with no result
-Dataset. The serial timeout path can still return partial results and set `is_timeout=true` in
-the search statistics; enabling window parallelism changes this timeout result contract.
+## Constraints and pitfalls
 
-Per-slot distance scratch is initialized once. Sparse immutable windows then clear only the scanned
-posting IDs, including signed residuals; dense windows retain contiguous full clearing. Windows
-with no matching postings require no extra scratch writes.
+- **Snapshots are format-specific**: `"sindi_v2"` (term-first) and `"sindi"` (window-first) binary streams are incompatible; never load one factory's snapshot into the other.
+- **Override `term_io` when building directly**: `"term_io"` defaults to read-only `{"type": "reader_io"}` for external reader binding. Set `"term_io": {"type": "memory_io"}` for in-memory builds, or configure `"buffer_io"`, `"mmap_io"`, or `"async_io"` with `"file_path"` for disk-backed builds.
+- **No `Remove` or `UpdateVector`**: SINDI_V2 throws `UNSUPPORTED_INDEX_OPERATION` on `Remove` and `UpdateVector`. Incremental `Add` requires `immutable: false`, `term_io: {"type": "memory_io"}`, and `rerank_type` other than `"dmq8"`; exclude deleted IDs at query time via a `Filter` or `Bitset`.
+- **Term ID bounds**: when `remap_term_ids: false`, every input term ID must be `<= term_id_limit`; enable `remap_term_ids: true` when external vocabularies have wide or sparse `uint32` IDs.
+- **Negative distances are expected**: because distance is `1 - inner_product`, unnormalized BM25 or SPLADE vectors with `inner_product > 1.0` produce negative distances (smaller / more negative means closer).
 
-`profile_search` reports partition wall time, cumulative compute/consume/clear/filter time,
-join wait, merge and rerank read/compute. Cumulative times overlap wall time and must not be added.
-`profile_cpu` reports caller and background-worker CPU. `diagnose_search` hashes bounded candidates
-and results, never full window scratch arrays. All diagnostics default off. `execution_complete`
-tracks scan termination; the original `complete` only describes distance-count coverage.
+## Experimental and advanced parameters (Tier 3)
 
-Rerank read diagnostics distinguish caller wall time (`sindi_v2_rerank_read_us`) from overlapping
-read-task time (`sindi_v2_rerank_read_sum_us`), plus read slots, planned tasks, admission and join wait.
-With `profile_search` enabled, a non-empty direct fallback in `ReadSparseRanges` (for example, at most
-100 ranges, zero IO workers or unavailable libaio) schedules no executor work but records one logical
-read task (`sindi_v2_rerank_read_tasks=1`) and includes the synchronous read duration in
-`sindi_v2_rerank_read_sum_us`. The task count therefore does not imply background-task submission.
-Empty reads add no task or read duration; read wall time, ranges and bytes describe the actual reads.
+> [!NOTE]
+> The `"sindi_v2"` search keys below are **`[Experimental]`** (Tier 3) parallel-IO and profiling controls intended for controlled latency and quality benchmarking.
 
-## Choosing between SINDI and SINDI_V2
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `parallel_rerank_reads` | bool | `false` | `[Experimental]` Distribute multi-batch `async_io` (libaio) rerank reads across shared `SearchResource` slots during partitioned KNN. |
+| `profile_search` | bool | `false` | `[Experimental]` Record partition wall times, overlapping work phases, and logical rerank read metrics (`sindi_v2_rerank_read_*`). |
+| `diagnose_search` | bool | `false` | `[Experimental]` Hash bounded candidate heaps and final results for controlled determinism checks (not a proof of equality). |
+| `profile_cpu` | bool | `false` | `[Experimental]` Sample caller and background-worker thread CPU times (marks unavailable OS clocks explicitly). |
 
-Use SINDI when the full sparse index remains in memory and window-first
-serialization is appropriate. Use SINDI_V2 when persisted postings should be
-organized by term or when searches should fetch only the query's term lists
-from external storage.
-
-### Build-time term pruning
-
-The index creation parameters also accept `term_prune_ratio` (float in `[0, 1)`, default `0`) and `term_retain_threshold` (non-negative integer, default `0`). Both default to disabled. During `Build`, each term's postings in each window are sorted by stored weight and permanently trimmed to the smaller of `floor(posting_count * (1 - term_prune_ratio))` and `floor(term_retain_threshold / window_count)`; a zero threshold imposes no cap, and non-empty lists retain at least one posting. Mutable and immutable builds support FP32, FP16 and SQ8. Rerank vectors and document labels are preserved. Search-time pruning operates on the retained postings; it cannot restore removed postings. Subsequent `Add` calls do not apply build-time pruning.
-
-For example, set `"term_prune_ratio": 0.2, "term_retain_threshold": 0` inside the index's build parameters to remove the lowest-weight 20% of each posting list per window.
-
-The posting cache is runtime-only and is cleared on reload or IO rebinding. Its budget covers resident parsed buffers and estimated entry overhead. Query-held buffers can outlive eviction, so process memory can temporarily exceed this budget. It does not cache rerank vectors.
+- In `profile_search` output, cumulative worker phase durations overlap wall time and must not be summed; `sindi_v2_rerank_read_us` measures caller wall time while `sindi_v2_rerank_read_sum_us` sums task durations (including synchronous direct-read fallbacks recorded as `sindi_v2_rerank_read_tasks=1`). `execution_complete` reports scan completion, whereas `complete` reports distance-counter coverage.

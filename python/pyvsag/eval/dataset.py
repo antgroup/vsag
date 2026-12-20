@@ -16,12 +16,10 @@
 
 import numpy as np
 
+from .._hdf5 import HDF5_METRICS as _HDF5_METRICS
 from .._index import _Dataset, _int_array
 
 METRICS = ("l2", "ip", "cosine")
-
-# Values of the ``distance`` attribute used by the ann-benchmarks / eval_performance HDF5 files.
-_HDF5_METRICS = {"euclidean": "l2", "angular": "cosine", "ip": "ip", "l2": "l2", "cosine": "cosine"}
 
 _GROUND_TRUTH_BATCH_BYTES = 256 * 1024 * 1024
 

@@ -115,6 +115,21 @@ class CMakeBuild(build_ext):
             os.path.join(src_dir, "include", "vsag", "vsag_eval_c_api.h"),
             os.path.join(extdir, "_vsag_eval_c_api.h"),
         )
+        skill_src = os.path.join(src_dir, "skills", "vsag-usage")
+        skill_dst = os.path.join(extdir, "skills", "vsag-usage")
+        os.makedirs(os.path.join(skill_dst, "references"), exist_ok=True)
+        shutil.copy(
+            os.path.join(skill_src, "SKILL.md"),
+            os.path.join(skill_dst, "SKILL.md"),
+        )
+        ref_files = sorted(glob.glob(os.path.join(skill_src, "references", "*.md")))
+        if not ref_files:
+            raise RuntimeError("expected reference markdown files in %s" % skill_src)
+        for ref_file in ref_files:
+            shutil.copy(
+                ref_file,
+                os.path.join(skill_dst, "references", os.path.basename(ref_file)),
+            )
 
 
 class BinaryDistribution(Distribution):

@@ -1,6 +1,13 @@
+<!-- vsag-doc
+tier: 3
+category: guide
+status: specialized
+languages: cpp
+-->
+
 # AutoTune V1 CLI JSON Input and Output Contract
 
-This page defines the offline JSON/HDF5 adapter used by the `autotune` command-line tool. The
+This page defines the offline JSON/HDF5 adapter contract used by the `autotune` command-line tool; see [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md#autotune) for the end-to-end tuning workflow. The
 experimental, build-tree-only C++ API instead accepts typed `IndexRequest` and `SearchRequest`
 objects. It is not installed with the VSAG library. All entry points use the same normalized
 request and tuning engine after input conversion. AutoTune V1 supports one full-dataset KNN
@@ -26,7 +33,7 @@ passed to the concrete VSAG index and are validated when that index is created o
 
 ### Dataset Rules
 
-`data_path` must identify a readable regular file in the HDF5 format accepted by the VSAG
+`data_path` must identify a readable regular file in the [HDF5 dataset format](../tuning/autotune_and_eval.md#hdf5-dataset-format) accepted by the VSAG
 evaluation tool. V1 requires:
 
 - dense vectors;
@@ -482,14 +489,14 @@ serialized because the underlying evaluation path configures process-global Open
 `TuneIndex` jointly tunes build and search parameters:
 
 ```cpp
-IndexRequest request;
+vsag::autotune::IndexRequest request;
 request.base = base;
-request.metric_type = METRIC_L2;
+request.metric_type = vsag::METRIC_L2;
 request.workload = {queries, ground_truth, 10, 48};
 request.index_spaces = {{"hgraph", create_candidate_space, search_candidate_space}};
-request.constraints = {{Metric::RECALL_AT_K, 0.95}};
-request.objective = Metric::LATENCY_AVG_MS;
-auto result = TuneIndex(request);
+request.constraints = {{vsag::autotune::Metric::RECALL_AT_K, 0.95}};
+request.objective = vsag::autotune::Metric::LATENCY_AVG_MS;
+auto result = vsag::autotune::TuneIndex(request);
 ```
 
 It returns a loaded, query-ready selected index together with concrete create and search
@@ -497,13 +504,13 @@ parameters. `metrics` and the complete `report` are returned as `JsonType`; type
 persist the report. `TuneSearch` tunes an already built or loaded index:
 
 ```cpp
-SearchRequest request;
+vsag::autotune::SearchRequest request;
 request.index = existing_index;
 request.workload = {queries, ground_truth, 10, 48};
 request.parameter_space = search_candidate_space;
-request.constraints = {{Metric::RECALL_AT_K, 0.95}};
-request.objective = Metric::LATENCY_AVG_MS;
-auto result = TuneSearch(request);
+request.constraints = {{vsag::autotune::Metric::RECALL_AT_K, 0.95}};
+request.objective = vsag::autotune::Metric::LATENCY_AVG_MS;
+auto result = vsag::autotune::TuneSearch(request);
 ```
 
 AutoTune derives the type and element count of `existing_index`. `TuneSearch` therefore does not
@@ -517,7 +524,7 @@ If evaluation completes but no candidate satisfies every constraint, they return
 `status=TuneStatus::NO_FEASIBLE_CANDIDATE` and structured `best_effort`; recommendation fields are
 invalid in that state.
 
-The `327_feature_autotune_existing_index` example builds its tiny HGraph with
+`examples/cpp/327_feature_autotune_existing_index.cpp` builds its tiny HGraph with
 `build_thread_count=1` to keep insertion order stable while requiring recall 1.0.
 Parallel construction can change graph connectivity; increasing `ef_search` alone
 does not guarantee that an existing graph can satisfy a recall constraint.

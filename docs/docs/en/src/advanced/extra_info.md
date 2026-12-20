@@ -1,48 +1,56 @@
+<!-- vsag-doc
+tier: 2
+category: guide
+status: specialized
+languages: cpp
+-->
+
 # Extra Info
 
-`extra_info` is a fixed-size, opaque per-vector byte payload stored alongside vectors inside
-the index. It lets you keep small pieces of non-vector metadata, such as timestamps, category ids,
-permission tags, or application-specific fields, right next to the vectors, so you can:
+`extra_info` stores a fixed-size byte payload next to each vector inside the index. Use it to keep small per-vector metadata such as category ids, timestamps, or permission tags, read it back by id or with search results, update it in place, and filter on it during search.
 
-- Retrieve metadata by vector id without a separate KV store.
-- Update a vector's metadata in place without re-inserting the vector.
-- Filter candidates during search using your own metadata instead of post-filtering results.
+| At a glance | Summary |
+| --- | --- |
+| Enable with | Top-level build key `extra_info_size`: payload bytes per vector, fixed when the index is created |
+| Full support | [HGraph](../indexes/hgraph.md), [LazyHGraph](../indexes/lazy_hgraph.md), and [BruteForce](../indexes/brute_force.md) |
+| Languages | C++17 and later only; `pyvsag` does not expose `extra_info` |
+| Public headers | `include/vsag/dataset.h`, `include/vsag/index.h`, `include/vsag/filter.h`, `include/vsag/index_features.h` |
+| Examples | `examples/cpp/320_feature_extra_info.cpp`, `examples/cpp/324_feature_lazy_hgraph_extra_info.cpp` |
+| Related | [Filtering and Hybrid Search](filtered_search.md), [Persistence and Loading](../scenarios/persistence.md) |
 
-The library treats the payload as raw bytes. You fully own its layout, serialization, and
-interpretation.
+## Index support
 
-## Index Support
+| Index | Store on `Build` / `Add` | `GetExtraInfoByIds` | `UpdateExtraInfo` | Payload in search results | `use_extra_info_filter` |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| [HGraph](../indexes/hgraph.md) (`"hgraph"`) | Yes | Yes | Yes | Yes | Yes |
+| [LazyHGraph](../indexes/lazy_hgraph.md) (`"lazy_hgraph"`) | Yes | Yes | Yes | Yes | Yes |
+| [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Yes | Yes | Yes | Yes | Yes |
+| [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Yes | Yes | Yes | Yes | No (1) |
+| [SINDI_V2](../indexes/sindi_v2.md) (`"sindi_v2"`) | Yes | Yes | No | No | No |
+| [IVF](../indexes/ivf.md) (`"ivf"`) | Yes | No | No | No | No |
+| [SINDI](../indexes/sindi.md) (`"sindi"`) `[Legacy]` | No (2) | No | No | No | No |
 
-Supported operations by index:
+1. Pyramid sets `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`, but its search does not read `use_extra_info_filter`. A `vsag::Filter` passed to Pyramid receives ids through `CheckValid(int64_t)`.
+2. Creating a `sindi` index with `extra_info_size > 0` fails with `INVALID_ARGUMENT`. Use `sindi_v2` when sparse vectors need a payload.
 
-- **HGraph**: store on Build/Add, `GetExtraInfoByIds`, `UpdateExtraInfo`,
-  `use_extra_info_filter`, and search-result extra info.
-- **LazyHGraph**: the same support as HGraph in both phases. The flat phase is served by
-  BruteForce, and after transition the graph phase is served by HGraph.
-- **BruteForce**: store on Build/Add, `GetExtraInfoByIds`, `UpdateExtraInfo`,
-  `use_extra_info_filter`, and search-result extra info.
-- **SINDI_V2**: store on Build/Add (serialized with the index) and `GetExtraInfoByIds`; no
-  update, extra-info filtering, or search-result extra info.
-- **IVF**: stores extra info on Build/Add, but does not expose retrieval, update, extra-info
-  filtering, or search-result extra info.
-- **SINDI**: does not support extra info; creating it with `extra_info_size > 0` fails with
-  `INVALID_ARGUMENT`. Use SINDI_V2 when sparse vectors need extra info.
+Indexes that support an operation set the matching capability flag when `extra_info_size > 0`. Check the flag with `index->CheckFeature(...)` before you call the operation:
 
-HGraph, LazyHGraph, and BruteForce advertise the related capability flags when
-`extra_info_size > 0`; SINDI_V2 advertises `SUPPORT_GET_EXTRA_INFO_BY_ID`. You can always check at runtime with `index->CheckFeature(...)`.
+| Capability flag | Meaning |
+| --- | --- |
+| `vsag::SUPPORT_GET_EXTRA_INFO_BY_ID` | `GetExtraInfoByIds` returns stored payloads. |
+| `vsag::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT` | `UpdateExtraInfo` replaces one payload and is thread-safe. |
+| `vsag::SUPPORT_KNN_SEARCH_WITH_EX_FILTER` | The index accepts `use_extra_info_filter` (see note 1 for Pyramid). |
 
-## Enabling Extra Info
+## Enable extra info
 
-Add the top-level integer field `extra_info_size` to the build parameters. The value is the size
-in bytes of the payload reserved per vector. Once an index is built, the size is fixed and is
-serialized together with the index.
+Add the top-level integer key `extra_info_size` to the build parameters. Omitting it or setting it to `0` disables the feature. The size cannot change after the index is created; see [Persistence and memory](#persistence-and-memory) for index and format persistence rules.
 
 ```json
 {
     "dtype": "float32",
     "metric_type": "l2",
     "dim": 128,
-    "extra_info_size": 12,
+    "extra_info_size": 8,
     "index_param": {
         "base_quantization_type": "sq8",
         "max_degree": 26,
@@ -51,15 +59,14 @@ serialized together with the index.
 }
 ```
 
-For LazyHGraph, `extra_info_size` is still a top-level field; the LazyHGraph-specific parameters
-stay in the `lazy_hgraph` object:
+LazyHGraph also reads `extra_info_size` from the top level. Do not nest it under `lazy_hgraph` or `hgraph`:
 
 ```json
 {
     "dtype": "float32",
     "metric_type": "l2",
     "dim": 128,
-    "extra_info_size": 12,
+    "extra_info_size": 8,
     "lazy_hgraph": {
         "transition_threshold": 1000,
         "hgraph": {
@@ -71,145 +78,200 @@ stay in the `lazy_hgraph` object:
 }
 ```
 
-If `extra_info_size` is omitted or set to `0`, the feature is disabled.
+## Minimal working example
 
-## Providing Extra Info on Build / Add
-
-Use the `Dataset` builder API to attach the payload. The buffer must be contiguous, with vector
-`i`'s payload at byte offset `i * extra_info_size`.
+The following C++17 program builds an HGraph index with an 8-byte payload (`uint32_t` category id followed by a `uint32_t` timestamp), reads payloads by id, updates one payload, and runs a search that filters on the category id. `examples/cpp/320_feature_extra_info.cpp` is the full runnable version.
 
 ```cpp
-auto base = vsag::Dataset::Make();
-base->NumElements(num_vectors)
-    ->Dim(dim)
-    ->Ids(ids.data())
-    ->Float32Vectors(vectors.data())
-    ->ExtraInfos(extra_infos.data())   // num_vectors * extra_info_size bytes
-    ->ExtraInfoSize(extra_info_size)   // must match the index's extra_info_size
-    ->Owner(false);
+#include <vsag/vsag.h>
 
-index->Build(base);   // or index->Add(base)
-```
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
 
-`ExtraInfoSize` must equal the index's `extra_info_size`; otherwise the call is rejected.
+// Caller-defined layout: bytes 0-3 hold the category id, bytes 4-7 hold a timestamp.
+constexpr int64_t kExtraInfoSize = 8;
 
-## Retrieving Extra Info
+class CategoryFilter : public vsag::Filter {
+public:
+    CategoryFilter(uint32_t lo, uint32_t hi) : lo_(lo), hi_(hi) {
+    }
 
-### From Search Results
+    // Not called when use_extra_info_filter is true.
+    [[nodiscard]] bool
+    CheckValid(int64_t /*id*/) const override {
+        return true;
+    }
 
-When `extra_info_size > 0`, supported indexes populate the result `Dataset` with the matching
-extra_info bytes for every returned id:
+    // Receives the candidate's payload; return true to keep the candidate.
+    [[nodiscard]] bool
+    CheckValid(const char* data) const override {
+        uint32_t category_id = 0;
+        std::memcpy(&category_id, data, sizeof(category_id));
+        return category_id >= lo_ && category_id <= hi_;
+    }
 
-```cpp
-auto result = index->KnnSearch(query, k, search_params).value();
-const char* infos = result->GetExtraInfos();
-auto info_size = result->GetExtraInfoSize();
-```
+    [[nodiscard]] float
+    ValidRatio() const override {
+        return 0.5F;
+    }
 
-Use `info_size` to compute offsets in the returned buffer.
+private:
+    uint32_t lo_;
+    uint32_t hi_;
+};
 
-### By Ids (`GetExtraInfoByIds`)
+int
+main() {
+    vsag::init();
+    const int64_t num_vectors = 1000;
+    const int64_t dim = 128;
 
-Allocate a `count * extra_info_size` byte buffer and call:
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim);
+    std::vector<char> extra_infos(num_vectors * kExtraInfoSize);
+    std::mt19937 rng(47);
+    std::uniform_real_distribution<float> dist;
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+        const uint32_t category_id = static_cast<uint32_t>(i % 10) + 1;
+        const uint32_t timestamp = 1700000000U + static_cast<uint32_t>(i);
+        char* payload = extra_infos.data() + i * kExtraInfoSize;
+        std::memcpy(payload, &category_id, sizeof(category_id));
+        std::memcpy(payload + sizeof(category_id), &timestamp, sizeof(timestamp));
+    }
+    for (auto& value : vectors) {
+        value = dist(rng);
+    }
 
-```cpp
-if (index->CheckFeature(vsag::SUPPORT_GET_EXTRA_INFO_BY_ID)) {
-    std::vector<char> out(count * extra_info_size);
-    index->GetExtraInfoByIds(ids, count, out.data());
+    // Vector i's payload starts at byte offset i * kExtraInfoSize.
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->Float32Vectors(vectors.data())
+        ->ExtraInfos(extra_infos.data())
+        ->ExtraInfoSize(kExtraInfoSize)
+        ->Owner(false);
+
+    const std::string build_params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128,
+        "extra_info_size": 8,
+        "index_param": {
+            "base_quantization_type": "sq8",
+            "max_degree": 26,
+            "ef_construction": 100
+        }
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", build_params).value();
+    if (!index->Build(base).has_value()) {
+        return 1;
+    }
+
+    // Read payloads by id into a caller-owned buffer of count * kExtraInfoSize bytes.
+    if (index->CheckFeature(vsag::SUPPORT_GET_EXTRA_INFO_BY_ID)) {
+        const std::vector<int64_t> lookup_ids = {0, 1, 2};
+        const auto count = static_cast<int64_t>(lookup_ids.size());
+        std::vector<char> out(count * kExtraInfoSize);
+        if (!index->GetExtraInfoByIds(lookup_ids.data(), count, out.data()).has_value()) {
+            return 1;
+        }
+    }
+
+    // Replace the payload of one vector without touching the vector itself.
+    if (index->CheckFeature(vsag::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT)) {
+        int64_t id = 0;
+        std::vector<char> payload(kExtraInfoSize, 0);
+        const uint32_t new_category = 5;
+        std::memcpy(payload.data(), &new_category, sizeof(new_category));
+        auto update = vsag::Dataset::Make();
+        update->NumElements(1)
+            ->Ids(&id)
+            ->ExtraInfos(payload.data())
+            ->ExtraInfoSize(kExtraInfoSize)
+            ->Owner(false);
+        auto updated = index->UpdateExtraInfo(update);
+        if (!updated.has_value() || !updated.value()) {
+            return 1;
+        }
+    }
+
+    // Filter on payload bytes during traversal and read payloads from the result.
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    const std::string search_params = R"({
+        "hgraph": {"ef_search": 100, "use_extra_info_filter": true}
+    })";
+    vsag::FilterPtr filter = std::make_shared<CategoryFilter>(3, 7);
+    auto result = index->KnnSearch(query, 10, search_params, filter);
+    if (!result.has_value()) {
+        return 1;
+    }
+    const char* infos = result.value()->GetExtraInfos();
+    const int64_t info_size = result.value()->GetExtraInfoSize();
+    for (int64_t i = 0; infos != nullptr && i < result.value()->GetDim(); ++i) {
+        uint32_t category_id = 0;
+        std::memcpy(&category_id, infos + i * info_size, sizeof(category_id));
+        std::cout << result.value()->GetIds()[i] << " category=" << category_id << "\n";
+    }
+    return 0;
 }
 ```
 
-If the feature is not enabled, the call returns `UNSUPPORTED_INDEX_OPERATION`.
+## Key concepts
 
-## Updating Extra Info In Place
+### Payload layout and ownership
 
-Update a single vector's payload without touching the vector itself:
+- VSAG treats the payload as opaque bytes and copies it by offset. You define the layout, byte order, and encoding.
+- The `ExtraInfos` buffer must be contiguous and hold `NumElements * extra_info_size` bytes. Vector `i` starts at byte offset `i * extra_info_size`.
+- Set `ExtraInfoSize` on the dataset to the index's `extra_info_size`. HGraph, SINDI_V2, and `UpdateExtraInfo` reject a mismatch.
+- With `Owner(false)`, the caller keeps ownership of the buffer. VSAG copies the bytes during the call.
 
-```cpp
-if (index->CheckFeature(vsag::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT)) {
-    auto upd = vsag::Dataset::Make();
-    upd->NumElements(1)
-       ->Ids(&id)
-       ->ExtraInfos(buffer.data())
-       ->ExtraInfoSize(extra_info_size)
-       ->Owner(false);
-    index->UpdateExtraInfo(upd);
-}
-```
+### Reading payloads
 
-The dataset must contain exactly one element and the size must match.
+- **From search results:** supported indexes fill the result `Dataset` with one payload per returned id. Read it with `GetExtraInfos()` and use `GetExtraInfoSize()` as the stride.
+- **By id:** `GetExtraInfoByIds(ids, count, out)` writes `count * extra_info_size` bytes into a caller-owned buffer. Indexes without the feature return `UNSUPPORTED_INDEX_OPERATION`.
 
-## Filtering with Extra Info
+### Updating payloads
 
-Post-filtering can be wasteful when the filter prunes many candidates. HGraph and LazyHGraph can
-call your filter on each candidate's extra_info bytes during graph traversal, so disqualified
-candidates never enter the result set. LazyHGraph also supports the same byte-payload filter before
-transition, where the flat phase runs an exact scan.
+`UpdateExtraInfo` takes a dataset with exactly one element (`NumElements(1)`), its id, and a payload of `extra_info_size` bytes. It returns `false` when the id is not in the index. The vector and graph structure stay unchanged.
 
-1. Override the byte-buffer overload of `vsag::Filter`:
+### Filtering on payloads
 
-   ```cpp
-   class CategoryFilter : public vsag::Filter {
-   public:
-       CategoryFilter(uint32_t lo, uint32_t hi) : lo_(lo), hi_(hi) {}
-       bool CheckValid(int64_t /*id*/) const override { return true; }
-       bool CheckValid(const char* data) const override {
-           uint32_t category_id;
-           std::memcpy(&category_id, data, sizeof(category_id));
-           return category_id >= lo_ && category_id <= hi_;
-       }
-       float ValidRatio() const override { return 0.5F; }
-   private:
-       uint32_t lo_, hi_;
-   };
-   ```
+- Set `"use_extra_info_filter": true` in the `hgraph` block of the search parameters and pass a `vsag::FilterPtr` to `KnnSearch`. BruteForce also reads the key from a `brute_force` block or from the top level.
+- With the key enabled, the search calls `CheckValid(const char* data)` with each candidate's payload instead of `CheckValid(int64_t id)`. Return `true` to keep the candidate.
+- Rejected candidates never enter the result set, so you avoid the recall loss of post-filtering top-`k` results.
+- Keep the fields you filter on near the start of the payload and keep the payload small, because the search reads it for every candidate it checks.
 
-2. Enable `use_extra_info_filter` inside the `hgraph` block of the search parameters and pass the
-   filter to `KnnSearch`:
+### LazyHGraph
 
-   ```cpp
-   std::string search_params = R"({
-       "hgraph": {
-           "ef_search": 100,
-           "use_extra_info_filter": true
-       }
-   })";
-   auto filter = std::make_shared<CategoryFilter>(3, 7);
-   auto result = index->KnnSearch(query, k, search_params, filter).value();
-   ```
+- Payloads written during the flat phase move into the internal HGraph when the index transitions.
+- `GetExtraInfoByIds`, `UpdateExtraInfo`, payloads in search results, and `use_extra_info_filter` work before and after the transition. Before the transition, the filter runs during an exact scan.
+- A serialized LazyHGraph index keeps its current phase and all stored payloads. See `examples/cpp/324_feature_lazy_hgraph_extra_info.cpp`.
 
-When `use_extra_info_filter` is true, the search path calls `CheckValid(const char*)` instead of
-`CheckValid(int64_t)`. You can guard with
-`index->CheckFeature(vsag::SUPPORT_KNN_SEARCH_WITH_EX_FILTER)`.
+### Persistence and memory
 
-## LazyHGraph Notes
+- **Footer-based `Serialize` / `Deserialize`:** HGraph, LazyHGraph, BruteForce, Pyramid, and SINDI_V2 persist `extra_info_size` and all stored payloads; recreate the target index with a matching `extra_info_size` before calling `Deserialize`. IVF holds payloads only in memory and writes `extra_info_size` as `0`.
+- **Streaming `SerializeStreaming` / `Index::Load` (and `DeserializeStreaming`):** HGraph, Pyramid, and SINDI_V2 persist `extra_info_size` and the payload block in streaming snapshots. **BruteForce does not persist `extra_info_size` or payloads in `SerializeStreaming`**: restoring a streaming BruteForce snapshot via `Index::Load` or `DeserializeStreaming` yields `extra_info_size == 0`, loses all payloads, and causes `use_extra_info_filter` searches to fall back to ID filtering (`CheckValid(int64_t)`). Always use footer-based `Serialize` / `Deserialize` when BruteForce carries `extra_info` (especially for permission or access-control tags). LazyHGraph does not support streaming serialization (`UNSUPPORTED_INDEX_OPERATION`).
+- Payload storage costs `extra_info_size * num_elements` bytes. Indexes that support memory estimation include it in `EstimateMemory`.
 
-- `extra_info_size` must be configured when the LazyHGraph index is created; it is not nested under
-  `lazy_hgraph` or `hgraph`.
-- Extra info supplied while the index is still in the flat phase is migrated into the internal
-  HGraph during transition.
-- `GetExtraInfoByIds`, `UpdateExtraInfo`, search-result extra info, and
-  `use_extra_info_filter` work before and after transition.
-- Serialized LazyHGraph indexes preserve both the current phase and the stored extra info.
+## Common pitfalls
 
-## Capability Flags
+- VSAG reads `extra_info_size` only from the top level of the build parameters, not from `index_param`, `lazy_hgraph`, or `hgraph`.
+- Saving a BruteForce index with `extra_info_size > 0` via `SerializeStreaming` drops its payloads on restore and falls back from payload filtering to ID filtering; use footer-based `Serialize` / `Deserialize` instead.
+- A dataset whose `ExtraInfoSize` differs from the index's `extra_info_size` is rejected by HGraph, SINDI_V2, and `UpdateExtraInfo`. Keep both values identical for every index.
+- Enabling `use_extra_info_filter` without overriding `CheckValid(const char*)` keeps every candidate, because the default implementation returns `true`.
+- Calling `UpdateExtraInfo` with more than one element fails. Update payloads one id at a time.
+- Expecting `extra_info` in `pyvsag` fails: the feature is C++ only.
 
-- `vsag::SUPPORT_GET_EXTRA_INFO_BY_ID`: `GetExtraInfoByIds` is available.
-- `vsag::SUPPORT_UPDATE_EXTRA_INFO_CONCURRENT`: `UpdateExtraInfo` is available and thread-safe.
-- `vsag::SUPPORT_KNN_SEARCH_WITH_EX_FILTER`: `use_extra_info_filter` is available in search.
+## Next steps
 
-## Notes and Limitations
-
-- The payload is opaque bytes; you are responsible for serialization/deserialization. The library
-  only copies by offset.
-- `extra_info_size` is fixed at build time and persisted in the serialized index.
-- Storage cost is `extra_info_size * num_elements` bytes, accounted into `EstimateMemory` by
-  indexes that support memory estimation for this storage.
-- Keep the payload compact because it is read during extra-info filtering.
-- The feature is currently C++ only; there is no Python binding for `extra_info`.
-
-## Example
-
-A complete, runnable example is available at
-`examples/cpp/320_feature_extra_info.cpp`. It demonstrates building an HGraph index with
-`extra_info`, retrieval by id, extra-info filtering, and in-place updates.
+- [Filtering and Hybrid Search](filtered_search.md): compare `extra_info` filters with ID filters and attribute filters.
+- [HGraph](../indexes/hgraph.md) and [LazyHGraph](../indexes/lazy_hgraph.md): build and search parameters for the indexes with full support.
+- [Persistence and Loading](../scenarios/persistence.md): save and restore indexes that carry payloads.

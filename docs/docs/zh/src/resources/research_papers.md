@@ -1,27 +1,58 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # 科研论文
 
-## 1. Effective and General Distance Computation for Approximate Nearest Neighbor Search [[ICDE'25]](http://arxiv.org/abs/2404.16322)
+本页介绍已集成到 VSAG 中的相关学术论文，并给出对应的索引或功能文档入口。
 
-摘要（翻译）：高维空间中的近似K最近邻（AKNN）搜索是一个关键且富有挑战性的问题。在AKNN搜索中，距离计算是主导运行时间的核心任务。现有方法通常使用近似距离来提升计算效率，但这往往以牺牲搜索精度为代价。为解决此问题，当前最先进的方法ADSampling采用随机投影来估计近似距离，并引入一个额外的距离校正过程以减轻精度损失。然而，ADSampling在有效性和通用性上均存在局限，这主要源于其距离近似和校正过程对随机投影的依赖。为了解决ADSampling在有效性上的局限，我们利用数据分布，通过正交投影来改进距离计算。此外，为了克服其在通用性上的局限，我们采用一种数据驱动的方法进行距离校正，将校正过程与距离近似过程解耦。大量的实验证明了我们所提方法的优越性和有效性。具体而言，与ADSampling相比，我们的方法在真实数据集上实现了1.6至2.1倍的加速，同时达到了更高的精度。
+## 1. Effective and General Distance Computation for Approximate Nearest Neighbor Search [[ICDE'25]](https://arxiv.org/abs/2404.16322)
 
-> 该功能已集成于 VSAG 库中，功能名为 BSA，帮助磁盘索引减少高精度重排数据量。
+在高维近似 K 最近邻（AKNN）检索中，距离计算占据了主要查询耗时。以 ADSampling 为代表的投影方法在距离近似与误差校正两个阶段都依赖随机投影，在不同数据分布下的精度和通用性受限。
 
-## 2. VSAG: An Optimized Search Framework for Graph-based Approximate Nearest Neighbor Search [[VLDB'25]](http://arxiv.org/abs/2503.17911)
+本文利用数据分布构造正交投影以改进距离估计，并采用独立的数据驱动流程完成距离误差校正，实现近似与校正的解耦。在真实数据集上的实验表明，该方法在取得更高召回率的同时，相比 ADSampling 获得了 1.6 至 2.1 倍的查询加速。
 
-摘要（翻译）：近似最近邻搜索（ANNS）是向量数据库和人工智能基础设施中的一个基础问题。近期的基于图的ANNS算法在实现高搜索精度的同时，也达到了实用的效率。尽管取得了这些进展，但由于基于图的搜索所带来的随机内存访问模式以及向量距离计算的高昂开销，这些算法在生产环境中仍然面临性能瓶颈。此外，基于图的ANNS算法的性能对参数高度敏感，而选择最优参数的成本又极其高昂——例如，手动调参需要反复重建索引。本文介绍了VSAG，一个旨在提升基于图的ANNS算法在生产环境中性能的开源框架。VSAG已在蚂蚁集团的各项服务中大规模部署，并集成了三项关键优化：(i) 高效的内存访问：通过预取技术和缓存友好的向量组织方式，减少L3缓存未命中；(ii) 自动化参数调优：无需重建索引即可自动选择性能最优的参数；(iii) 高效的距离计算：利用现代硬件、标量量化技术，并智能地切换至低精度表示，从而显著降低距离计算的成本。我们在真实数据集上对VSAG进行了评估。实验结果表明，在保证同等精度的前提下，VSAG达到了业界顶尖的性能水平，且相比业界标准库HNSWlib，其加速比可高达4倍。
+> 已作为 BSA 渐进式精排能力集成到 VSAG 中，用于减少磁盘索引的高精度向量读取量，参见[磁盘与低内存检索](../scenarios/disk_search.md)。
 
-> 该功能已集成于 VSAG 库中，通过统一的 [`Tune`](../advanced/optimizer.md) 接口启用（历史上称为
-> "ELP Optimizer"，底层实现键为 `use_elp_optimizer`）。
+## 2. VSAG: An Optimized Search Framework for Graph-based Approximate Nearest Neighbor Search [[VLDB'25]](https://arxiv.org/abs/2503.17911)
+
+基于图的近似最近邻检索（ANNS）在生产环境中常受制于随机访存延迟、距离计算开销，以及手动调参需要反复重建索引的高昂成本。
+
+本文系统介绍了在蚂蚁集团生产环境部署的 VSAG 检索框架，包含三项核心技术：
+
+- 通过软件预取与缓存友好的向量内存布局降低图遍历时的 L3 缓存未命中率；
+- 支持无需重建索引的在线自动参数调优；
+- 结合现代硬件 SIMD 指令集、标量量化与低精度粗筛加速距离计算。
+
+在真实数据集上，VSAG 在同等召回率下相比 HNSWlib 最高可获得 4 倍查询吞吐提升。
+
+> 已实现在 [HGraph](../indexes/hgraph.md) 中，在线调优能力通过 [`Tune`](../tuning/diagnostics.md#在线调优) 接口启用（早期称为 ELP Optimizer，对应 `use_elp_optimizer` 配置键）。
 
 ## 3. EnhanceGraph: A Continuously Enhanced Graph-based Index for High-dimensional Approximate Nearest Neighbor Search [[TKDE]](https://ieeexplore.ieee.org/document/11663430)
 
-摘要（翻译）：随着深度学习技术的飞速发展，高维向量空间中的近似最近邻搜索近年来受到了广泛关注。我们观察到，在基于图的索引的整个生命周期中，会产生大量的搜索日志与构建日志。然而，由于现有索引具有静态特性，这两类有价值的日志并未得到充分利用。本文提出了EnhanceGraph框架，该框架将这两类日志整合到一种名为“共轭图”（conjugate graph）的新型结构中，并利用该共轭图来提升搜索质量。通过对基于图的索引的局限性进行理论分析与观察，我们提出了若干优化方法。针对搜索日志，共轭图存储从局部最优解到全局最优解的边，以增强路由至最近邻的能力；针对构建日志，共轭图存储从邻近图（proximity graph）中被剪除的边，以增强对k最近邻的检索能力。我们在多个公开及真实的工业数据集上的实验结果表明，EnhanceGraph在不牺牲搜索效率的前提下，显著提升了搜索精度，其中召回率（recall）的最大提升幅度达到了从41.74%至93.42%。此外，我们的EnhanceGraph算法已被集成到蚂蚁集团的开源向量库VSAG中。
+静态邻近图索引在生命周期内会产生大量构建日志与查询日志，但传统图索引并未利用这些信号。
 
-> 该功能已集成到 VSAG 库中，可通过 `use_conjugate_graph` 参数启用。
+EnhanceGraph 将两类日志整合进辅助**共轭图**（conjugate graph）结构中以改善检索质量：
 
-## 4. SINDI: an Efficient Index for Approximate Maximum Inner Product Search on Sparse Vectors [[arxiv]](https://arxiv.org/abs/2509.08395)
+- 针对查询日志，共轭图记录从局部最优节点指向全局最近邻的跨区边，帮助搜索跳出局部极值；
+- 针对构建日志，共轭图保留邻近图裁边阶段被剪除的关键边，补偿 top-`k` 扩展时的近邻召回。
 
-> 摘要（翻译）：
-> 稀疏向量最大内积搜索（MIPS）在面向检索增强生成（RAG）的多路检索中至关重要。近期的基于倒排索引和基于图的算法在实现高搜索精度的同时，也达到了实用的效率。然而，它们在生产环境中的性能常常受限于冗余的距离计算和频繁的随机内存访问。此外，稀疏向量的压缩存储格式也阻碍了SIMD加速技术的应用。本文提出了一种稀疏倒排非冗余距离索引（SINDI），该索引集成了三项关键优化：(i) 高效的内积计算：SINDI利用SIMD加速技术并消除了冗余的标识符查找，从而实现了批量的内积计算；(ii) 内存友好设计：SINDI将对原始向量的随机内存访问替换为对倒排列表的顺序访问，从而显著降低了内存访问延迟；(iii) 向量剪枝：SINDI仅保留向量中绝对值较大的非零项，从而在保持精度的同时提升了查询吞吐量。我们在多个真实数据集上对SINDI进行了评估。实验结果表明，SINDI在不同规模、语言和模型的数据集上均达到了业界顶尖的性能水平。在MsMarco数据集上，当Recall@50超过99%时，与SEISMIC和PyANNs相比，SINDI带来的单线程每秒查询率（QPS）提升了4.2至26.4倍。值得注意的是，SINDI已被集成到蚂蚁集团的开源向量检索引擎库VSAG中。
+在公开与工业数据集上，EnhanceGraph 在不增加搜索延迟的前提下显著提升困难查询的召回率（最高从 41.74% 提升至 93.42%）。
 
-> SINDI 是 VSAG 库中的一个索引类型。
+> 已集成到 HGraph 中，可通过 [`use_conjugate_graph`](../indexes/enhance_graph.md) 参数启用。
+
+## 4. SINDI: an Efficient Index for Approximate Maximum Inner Product Search on Sparse Vectors [[arXiv]](https://arxiv.org/abs/2509.08395)
+
+稀疏向量最大内积检索（MIPS）是检索增强生成（RAG）多路召回的关键环节。现有倒排与图算法在生产中常受限于重复的文档 ID 查找、对原始稀疏向量的随机访存，以及压缩稀疏格式难以发挥 SIMD 向量化优势。
+
+本文提出稀疏倒排非冗余距离索引（SINDI），结合了三项改进：
+
+- 利用 SIMD 批量累加内积，消除重复的标识符查找；
+- 用倒排表顺序扫描替代对原始向量的随机内存访问，降低访存延迟；
+- 按幅值剪枝仅保留高权重非零词项，在保持召回精度的同时提高查询吞吐。
+
+在 MS MARCO 数据集上，当 Recall@50 超过 99% 时，SINDI 的单线程 QPS 达到 SEISMIC 与 PyANNs 的 4.2 至 26.4 倍。
+
+> 已作为稀疏索引集成到 VSAG 中，推荐使用 [`sindi_v2`](../indexes/sindi_v2.md)（同时保留旧版 [`sindi`](../indexes/sindi.md)）。

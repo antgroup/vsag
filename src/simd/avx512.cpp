@@ -14,6 +14,7 @@
 // limitations under the License.
 #include "simd/int8_simd.h"
 #include "simd/kernels/rabitq_pack.h"
+#include "simd/rabitq_lane.h"
 #include "simd/rabitq_refine_simd.h"
 #if defined(ENABLE_AVX512)
 #include <immintrin.h>
@@ -1130,6 +1131,138 @@ RaBitQFloatTwoBitCenteredIPBatch4(const float* vector,
     avx2::RaBitQFloatTwoBitCenteredIPBatch4(vector, bits1, bits2, bits3, bits4, dim, results);
 #endif
 }
+
+#if defined(ENABLE_AVX512)
+namespace {
+// Load 16 little-endian words from three byte rows (or 12 bits per lane for a tail).
+inline __m512i
+LoadLaneWords(const uint8_t* p, bool full) {
+    const auto lo = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+    if (full) {
+        const auto mid =
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)));
+        const auto hi =
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)));
+        return _mm512_ternarylogic_epi32(
+            lo, _mm512_slli_epi32(mid, 8), _mm512_slli_epi32(hi, 16), 0xFE);
+    } else {
+        // Lanes 0..7 share the last eight bytes with lanes 8..15.
+        const auto pairs = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 16));
+        const auto hi = _mm512_cvtepu8_epi32(_mm_unpacklo_epi64(pairs, _mm_srli_epi16(pairs, 4)));
+        return _mm512_or_si512(lo, _mm512_slli_epi32(hi, 8));
+    }
+}
+
+// Each lane contains 8 consecutive 3-bit indices (4 for the 64-dimension tail).
+// vpermps uses only four index bits; duplicating the LUT ignores the fourth.
+template <uint32_t count, uint32_t groups>
+inline void
+AccumulateLaneBlock(const float* query,
+                    const uint8_t* const* codes,
+                    uint64_t offset,
+                    __m512* sums,
+                    __m512 weights) {
+    __m512i indices[count];
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* p = codes[i] + offset;
+        indices[i] = LoadLaneWords(p, groups == 8);
+    }
+    // Keep the bit-plane kernel's FMA order for each accumulator.
+#pragma GCC unroll 8
+    for (uint32_t group = 0; group < groups; ++group) {
+        const auto q = _mm512_loadu_ps(query + 16 * group);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto index = _mm512_srli_epi32(indices[i], group * 3);
+            sums[i] = _mm512_fmadd_ps(_mm512_permutexvar_ps(index, weights), q, sums[i]);
+        }
+    }
+}
+
+template <uint32_t count>
+inline void
+LaneIP(const float* query, const uint8_t* const* codes, uint64_t dim, float* results) {
+    const auto weights =
+        _mm512_broadcast_f32x8(_mm256_setr_ps(-3.5F, -2.5F, -1.5F, -0.5F, 0.5F, 1.5F, 2.5F, 3.5F));
+    __m512 sums[count]{};
+    uint64_t offset = 0;
+    for (; dim >= 128; dim -= 128, query += 128, offset += 48) {
+        AccumulateLaneBlock<count, 8>(query, codes, offset, sums, weights);
+    }
+    if (dim == 64) {
+        AccumulateLaneBlock<count, 4>(query, codes, offset, sums, weights);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        results[i] = _mm512_reduce_add_ps(sums[i]);
+    }
+}
+}  // namespace
+
+// Each pair of plane bytes is a 16-lane mask. Assemble eight groups at once;
+// the last half block stores the upper four bits as paired nibbles.
+void
+PackRaBitQLane(const uint8_t* src, uint8_t* dst, uint64_t dim) {
+    const auto plane = dim / 8;
+    for (uint64_t offset = 0; offset < plane; offset += 16) {
+        const bool full = plane - offset >= 16;
+        auto words = _mm512_setzero_si512();
+        for (uint32_t g = 0; g < (full ? 8U : 4U); ++g) {
+            for (uint32_t bit = 0; bit < 3; ++bit) {
+                uint16_t mask;
+                std::memcpy(&mask, src + offset + 2 * g + (2 - bit) * plane, sizeof(mask));
+                words = _mm512_mask_or_epi32(
+                    words, mask, words, _mm512_set1_epi32(1U << (3 * g + bit)));
+            }
+        }
+        auto* block = dst + 3 * offset;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(block), _mm512_cvtepi32_epi8(words));
+        auto mid = _mm512_cvtepi32_epi8(_mm512_srli_epi32(words, 8));
+        if (full) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(block + 16), mid);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(block + 32),
+                             _mm512_cvtepi32_epi8(_mm512_srli_epi32(words, 16)));
+        } else {
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(block + 16),
+                             _mm_or_si128(mid, _mm_slli_epi16(_mm_srli_si128(mid, 8), 4)));
+        }
+    }
+}
+
+void
+UnpackRaBitQLane(const uint8_t* src, uint8_t* dst, uint64_t dim) {
+    const auto plane = dim / 8;
+    for (uint64_t offset = 0; offset < plane; offset += 16) {
+        const auto* p = src + 3 * offset;
+        const bool full = plane - offset >= 16;
+        const auto words = LoadLaneWords(p, full);
+        for (uint32_t g = 0; g < (full ? 8U : 4U); ++g) {
+            for (uint32_t bit = 0; bit < 3; ++bit) {
+                const uint16_t mask =
+                    _mm512_test_epi32_mask(words, _mm512_set1_epi32(1U << (3 * g + bit)));
+                std::memcpy(dst + offset + 2 * g + (2 - bit) * plane, &mask, sizeof(mask));
+            }
+        }
+    }
+}
+
+float
+RaBitQLaneIP(const float* query, const uint8_t* code, uint64_t dim) {
+    float result;
+    LaneIP<1>(query, &code, dim, &result);
+    return result;
+}
+
+void
+RaBitQLaneIPBatch4(const float* query,
+                   const uint8_t* a,
+                   const uint8_t* b,
+                   const uint8_t* c,
+                   const uint8_t* d,
+                   uint64_t dim,
+                   float* results) {
+    const uint8_t* codes[] = {a, b, c, d};
+    LaneIP<4>(query, codes, dim, results);
+}
+#endif
 
 float
 RaBitQFloatThreeBitCenteredIP(const float* vector, const uint8_t* bits, uint64_t dim) {

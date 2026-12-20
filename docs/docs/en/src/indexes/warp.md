@@ -1,142 +1,134 @@
+<!-- vsag-doc
+tier: 2
+category: index
+status: specialized
+languages: cpp
+-->
+
 # WARP
 
-WARP is VSAG's **multi-vector exact-search** index. Each document is stored as a *set* of
-token-level vectors instead of a single embedding, which is the representation used by
-late-interaction models such as ColBERT; relevance is scored with **MaxSim** (sum over query
-tokens of the best per-token similarity).
+WARP is VSAG's exact multi-vector search index for late-interaction models such as ColBERT. It stores each document as a variable-length set of token embeddings and scores every stored document exhaustively with MaxSim distance.
 
-WARP has no separate algorithm implementation: it is [BruteForce](brute_force.md) running in
-multi-vector mode. `Factory::CreateIndex("warp", ...)` builds `IndexImpl<BruteForce>` and sets a
-hidden internal marker (`_warp_mode`) that switches the base datacell to the multi-vector one.
-Because the scan is exhaustive, results are exact for the configured quantizer.
+| Capability | Value |
+| --- | --- |
+| Factory name | `"warp"` |
+| Tier / Status | Tier 2 — Specialized |
+| Supported `dtype` | `float32` (`Dataset::MultiVectors`), `float16` (`Dataset::Float16MultiVectors`) |
+| Supported `metric_type` | `ip`, `l2` (`cosine` unsupported) |
+| Base quantizers | `fp32`, `fp16`, `bf16`, `sq8_uniform`, `int8` |
+| Operations | `Build`, `Train`, `Add`, `Remove` (`MARK_REMOVE` only), `KnnSearch`, `RangeSearch` (`fp32` / `bf16`), `CalcDistanceById` (`DatasetPtr`), `Clone` |
+| Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` |
 
-- Source: `src/algorithm/bruteforce/bruteforce.{h,cpp}`, `src/datacell/multi_vector_datacell.{h,inl}`, `src/quantization/multi_vector_computer.cpp`
-- Example: [`examples/cpp/110_index_warp.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/110_index_warp.cpp)
+## When to choose
 
-## How it works
-
-1. **Build.** Documents are appended to a flat multi-vector store. Each record holds a
-   `uint32` token count followed by that many encoded token vectors. No graph, no clustering;
-   quantizers that need training (`fp16`, `sq8_uniform`, `int8`) run one training pass over all
-   tokens when the first batch is inserted, while `fp32`/`bf16` skip training.
-2. **Add.** New documents are appended; there is no rebalancing. Duplicate labels are reported
-   back in `failed_ids`.
-3. **Search.** Every stored document is decoded and scored against the query multi-vector:
-   for each query token the closest document token is selected and the per-token distances are
-   summed. The top-k heap is then filled exactly, optionally split across threads by the
-   `parallelism` search parameter.
-
-MaxSim needs a *distance*, so the per-token term is `1 - <q, d>` for `ip` and `||q - d||^2` for
-`l2`. It follows that larger dot products are closer under `ip`, while the returned values are
-distances (smaller is better) for both metrics.
+- **Choose WARP** to compute exact MaxSim recall ground truth or to serve modest multi-vector collections (thousands of documents) where zero routing loss matters more than sub-linear latency.
+- **Choose [SIMQ](simq.md)** for larger multi-vector collections under `"ip"` that need sub-linear two-stage representative-graph routing and MaxSim reranking; see [Multi-Vector Search](../scenarios/multi_vector_search.md).
+- **Choose [BruteForce](brute_force.md)** when each item is represented by a single dense embedding rather than a token set.
 
 ## Quick start
+
+Multi-vector dataset types (`vsag::MultiVector`, `vsag::MultiVector16`, and `Dataset::MultiVectorDim`) are currently C++-only (`include/vsag/dataset.h`). Place search options such as `"parallelism"` directly at the JSON root.
+
+### C++
 
 ```cpp
 #include <vsag/vsag.h>
 
-std::string build_params = R"({
-    "dtype": "float32",
-    "metric_type": "ip",
-    "dim": 128
-})";
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-auto index = vsag::Factory::CreateIndex("warp", build_params).value();
+int main() {
+    constexpr int64_t dim = 32;
+    constexpr int64_t num_docs = 100;
+    constexpr uint32_t tokens_per_doc = 6;
 
-// Every document is a set of token vectors with the same `dim`.
-std::vector<vsag::MultiVector> multi_vectors(num_docs);
-for (int64_t i = 0; i < num_docs; ++i) {
-    multi_vectors[i].len_ = token_count_of_doc_i;          // number of tokens
-    multi_vectors[i].vectors_ = token_vectors_of_doc_i;    // len_ * dim floats
+    std::vector<int64_t> ids(num_docs);
+    std::vector<float> token_pool(num_docs * tokens_per_doc * dim, 0.1F);
+    std::vector<vsag::MultiVector> docs(num_docs);
+    for (int64_t i = 0; i < num_docs; ++i) {
+        ids[i] = i;
+        docs[i].len_ = tokens_per_doc;
+        docs[i].vectors_ = token_pool.data() + i * tokens_per_doc * dim;
+    }
+
+    const std::string build_params = R"({
+        "dtype": "float32",
+        "metric_type": "ip",
+        "dim": 32
+    })";
+    auto index_res = vsag::Factory::CreateIndex("warp", build_params);
+    if (!index_res.has_value()) {
+        std::cerr << index_res.error().message << "\n";
+        return 1;
+    }
+    auto index = index_res.value();
+
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_docs)
+        ->Dim(dim)
+        ->Ids(ids.data())
+        ->MultiVectors(docs.data())
+        ->MultiVectorDim(dim)
+        ->Owner(false);
+    if (auto res = index->Build(base); !res.has_value()) {
+        std::cerr << res.error().message << "\n";
+        return 1;
+    }
+
+    vsag::MultiVector query_mv{tokens_per_doc, token_pool.data()};
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)
+        ->Dim(dim)
+        ->MultiVectors(&query_mv)
+        ->MultiVectorDim(dim)
+        ->Owner(false);
+
+    auto result = index->KnnSearch(query, /*topk=*/5, R"({"parallelism": 4})").value();
+    std::cout << "top-1 id=" << result->GetIds()[0]
+              << " dist=" << result->GetDistances()[0] << "\n";
+    return 0;
 }
-
-auto base = vsag::Dataset::Make();
-base->NumElements(num_docs)
-    ->Dim(dim)
-    ->Ids(ids)
-    ->MultiVectors(multi_vectors.data())
-    ->MultiVectorDim(dim)
-    ->Owner(true);
-index->Build(base);
-
-auto query = vsag::Dataset::Make();
-query->NumElements(1)
-    ->Dim(dim)
-    ->MultiVectors(&query_multi_vector)   // one vsag::MultiVector
-    ->MultiVectorDim(dim)
-    ->Owner(false);
-
-auto result = index->KnnSearch(query, topk, R"({"parallelism": 4})").value();
 ```
 
-The search JSON is free-form, but only the `brute_force` and `hgraph` sub-object names are
-recognised; because WARP reuses the BruteForce search parser, `{"warp": {...}}` is treated as a
-root object and any keys nested inside `warp` are ignored. Put search keys at the root
-(`{"parallelism": 4}`) to have them take effect.
+### Runnable examples
+
+- Standalone multi-vector exact search: `examples/cpp/110_index_warp.cpp`.
+- Side-by-side comparison with [SIMQ](simq.md): [Multi-Vector Search](../scenarios/multi_vector_search.md).
 
 ## Build parameters
 
-The top-level fields are `dim`, `dtype`, and `metric_type`:
-
-| Field | Values | Notes |
-|-------|--------|-------|
-| `dim` | positive integer | Token dimensionality; required |
-| `dtype` | `float32` / `float16` | Input token type; independent of `base_quantization_type`. |
-| `metric_type` | `ip` / `l2` | `cosine` is rejected at query time by `MultiVectorComputer` |
-
-`index_param` accepts exactly the following keys; any other key raises
-`invalid config param: <key>`:
+Top-level common fields require positive integer `dim` (token dimensionality), `dtype` (`"float32"` or `"float16"`), and `metric_type` (`"ip"` or `"l2"`). `index_param` is optional and accepts **only** the four keys below; any other key (including single-vector BruteForce keys such as `precise_*`, `base_pq_dim`, `thread_count`, `store_raw_vector`, `use_attribute_filter`, or `use_residual`) fails validation with `invalid config param`.
 
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `base_quantization_type` | string | `"fp32"` | Quantizer for the stored token vectors: `fp32`, `fp16`, `bf16`, `sq8_uniform`, `int8`. `fp16`, `sq8_uniform`, and `int8` require an explicit training pass. |
-| `base_io_type` | string | `"block_memory_io"` | IO backend for the token store: `block_memory_io`, `memory_io`, `buffer_io`, `async_io`, `uring_io`, `mmap_io`; `reader_io` is used when loading a serialized index. |
-| `base_file_path` | string | `"./default_file_path"` | File path for disk-backed `base_io_type` values. Two indexes sharing the same path and writing concurrently will corrupt the store, so give each build a distinct path. |
-| `resize_increase_count_bit` | int | `10` | `log2` of the capacity increment used when the store grows; must be in `[1, 31]`. |
+| --- | --- | --- | --- |
+| `base_quantization_type` | string | `"fp32"` | Token storage codec: `fp32`, `fp16`, `bf16`, `sq8_uniform`, or `int8` (`fp16`, `sq8_uniform`, and `int8` calibrate during `Build` or `Train`). |
+| `base_io_type` | string | `"block_memory_io"` | Token store IO backend: `block_memory_io`, `memory_io`, `buffer_io`, `async_io`, `uring_io`, `mmap_io`, or `reader_io`. |
+| `base_file_path` | string | `"./default_file_path"` | Backing file path for disk-backed `base_io_type`; assign a distinct path per index. |
+| `resize_increase_count_bit` | int | `10` | `log2` of capacity growth batch size (`[1, 31]`; `10` grows in 1024-document increments). |
 
-WARP is deliberately narrower than [BruteForce](brute_force.md). The following BruteForce build
-keys are **not** accepted by WARP and raise `invalid config param`: `precise_quantization_type`,
-`precise_io_type`, `precise_file_path`, `base_pq_dim`, `thread_count`, `store_raw_vector`,
-`use_attribute_filter`, `use_residual`. WARP builds a single multi-vector base store with no
-precise codes and no extra-info store.
-
-For `dtype: "float16"`, pass IEEE FP16 bit patterns in `vsag::MultiVector16` rows using `Dataset::Float16MultiVectors(...)` and set `MultiVectorDim` as for FP32. Use the same representation for Build, Add, search, and Dataset-based distance by ID. Serialized token storage is unchanged.
+- **Half-precision input (`dtype: "float16"`)**: populate `vsag::MultiVector16` rows containing IEEE 754 FP16 `uint16_t` bit patterns, attach them via `Dataset::Float16MultiVectors(...)`, and set `MultiVectorDim(dim)` across `Build`, `Add`, search, and `CalcDistanceById`.
+- **Prefer `sq8_uniform` or `fp16` over `int8`**: for floating-point token inputs, use `sq8_uniform`, `fp16`, or `bf16` when compressing stored tokens.
 
 ## Search parameters
 
+Write search parameters at the JSON root (for example `{"parallelism": 4}`), or under `"brute_force"`. **Do not** nest keys inside `{"warp": {...}}`—`"warp"` is not a recognized sub-object, so nested keys inside it are ignored.
+
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `parallelism` | int | `1` | Splits the single-query scan across this many threads. Values `<= 0` are treated as `1`. |
-| `use_extra_info_filter` | bool | `false` | Applies an extra-info predicate to candidate ids during the scan. Only meaningful when the index was created with a top-level `extra_info_size`. |
-| `threshold` | float | — (no filter) | Root-level key, read by `ParseSearchThreshold`. Results whose distance is above the threshold are dropped from the returned top-k. Must be a finite number. |
+| --- | --- | --- | --- |
+| `parallelism` | int | `1` | Intra-query worker threads scanning documents in parallel (`<= 0` clamps to `1`; requires an `Engine` thread-pool `Resource`). |
+| `threshold` | float | unset | Finite root-level `KnnSearch` distance ceiling; documents with `distance > threshold` are discarded. |
+| `enable_reorder`, `factor`, `timeout_ms`, `use_extra_info_filter` | bool / float / int / bool | `true` / `0.0` / unlimited / `false` | Accepted by the shared parser for compatibility, but unused by WARP (no reorder or extra-info store). |
 
-`timeout_ms`, `factor`, and `enable_reorder` are accepted by the shared search parser but are
-**not used** by WARP: the scan is not time-bounded, `factor` does not change the candidate set
-of an exact search, and there is no reorder stage.
+## How it works
 
-## Operational notes
+WARP appends variable-length multi-vector documents sequentially into a flat token store, storing each document's `uint32` token count followed by its encoded token embeddings. At query time, WARP decodes every live document passing optional ID filters and computes exact MaxSim distance: for each query token $q_i$, it selects the minimum token distance across all tokens $d_j$ in the document ($1 - \langle q_i, d_j \rangle$ under `"ip"` or $\|q_i - d_j\|^2$ under `"l2"`) and sums those minima over all query tokens. Smaller returned distances always indicate closer matches (`"ip"` distances can be negative when dot products exceed `1.0`). When created on an `Engine` with a thread pool and queried with `parallelism > 1`, WARP splits the document scan across worker threads and merges per-thread top-`k` heaps.
 
-- **Removal.** Only `MARK_REMOVE` is supported; `FORCE_REMOVE` returns an error
-  (`multi-vector mode only supports MARK_REMOVE`). Marking an unknown or already-removed id is a
-  no-op.
-- **No attribute filtering.** `use_attribute_filter` is always false for WARP, so
-  `SearchWithRequest` with an attribute expression fails with
-  `attribute filter is not available`. Use id-based filters instead (see
-  [Filtered Search](../advanced/filtered_search.md)).
-- **No vector update.** `UpdateVector` requires a dense FP32 vector and is rejected for
-  multi-vector indexes; rebuild or delete-and-add instead.
-- **Memory estimate.** `EstimateMemory` assumes an average of 10 tokens per document and uses
-  `dim * sizeof(float)` per token, so it is only an approximation for real multi-vector corpora.
+## Constraints and pitfalls
 
-## When to use WARP
-
-Use WARP when documents are token sets and MaxSim quality matters more than latency: it gives
-exact late-interaction scores on modest corpora. For graph-accelerated multi-vector retrieval
-with a two-stage coarse/rerank pipeline, use [SIMQ](simq.md) instead.
-
-## See also
-
-- [SIMQ](simq.md) — approximate multi-vector retrieval with MaxSim reranking
-- [BruteForce](brute_force.md) — the single-vector exact baseline WARP is built on
-- [Filtered Search](../advanced/filtered_search.md) — id and function filters
-- [Index Parameters](../resources/index_parameters.md) — cross-index parameter overview
+- **Root-level search JSON**: placing `"parallelism"` inside `{"warp": {"parallelism": 4}}` silently leaves `parallelism` at `1`; write `{"parallelism": 4}` at the JSON root instead.
+- **Buffer ownership and non-empty documents**: every document and query must have `len_ >= 1` and `MultiVectorDim(dim)` equal to top-level `dim`. Pass `Owner(false)` whenever `vectors_` pointers borrow slices of a shared allocation, because `Owner(true)` calls `delete[]` on each element's `vectors_` pointer separately.
+- **Single-query calls and distance scaling**: `KnnSearch`, `RangeSearch`, and `CalcDistanceById` (`DatasetPtr` overload) require `query->GetNumElements() == 1`. Because total MaxSim distance sums $|Q|$ per-token terms, scale `RangeSearch` `radius` and `KnnSearch` `threshold` proportionally to query token count $|Q|$.
+- **Trained codecs disable `RangeSearch` and `Add` from empty**: `fp32` and `bf16` codecs allow `Add` on an empty index and `RangeSearch`, whereas `fp16`, `sq8_uniform`, and `int8` set `NEED_TRAIN` (requiring `Build` or `Train` first) and do not advertise `RangeSearch`.
+- **Mutations and filtering**: `Remove` supports `RemoveMode::MARK_REMOVE` only (`FORCE_REMOVE` and `UpdateVector` return errors; duplicate IDs in `Add` return in `failed_ids`). Attribute filtering and `extra_info` are unavailable—use ID filters (`Bitset`, callback, `vsag::Filter`) instead; see [Filtering and Hybrid Search](../advanced/filtered_search.md). `EstimateMemory` assumes an average of 10 `fp32` tokens per document as a rough heuristic.
