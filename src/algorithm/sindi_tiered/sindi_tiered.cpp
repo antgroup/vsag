@@ -20,6 +20,7 @@
 #include "inner_string_params.h"
 #include "storage/parallel_deserialize_utils.h"
 #include "tiered_snapshot.h"
+#include "utils/search_threshold.h"
 #include "utils/sparse_vector_transform.h"
 #include "utils/util_functions.h"
 #include "vsag/filter.h"
@@ -540,6 +541,7 @@ tiered::IndexData::Rerank(const SparseVector& query,
     } else {
         floats->Score(query, hits, work);
     }
+    work.DropNonFinite(hits);
     const auto count = std::min<uint64_t>(k, hits.size());
     std::partial_sort(hits.begin(),
                       hits.begin() + static_cast<int64_t>(count),
@@ -564,8 +566,12 @@ SindiTiered::KnnSearch(const DatasetPtr& query,
     const auto& v = query->GetSparseVectors()[0];
     std::vector<uint32_t> tmp;
     check_row(v, tmp, std::numeric_limits<float>::max());
-    const auto json = JsonType::Parse(parameters.empty() ? "{}" : parameters);
+    auto json = JsonType::Parse(parameters.empty() ? "{}" : parameters);
     require_argument(json.IsObject(), "expected a search object");
+    const auto threshold = ParseSearchThresholdFromJson(json);
+    if (threshold) {
+        json.Erase(SEARCH_THRESHOLD);
+    }
     const auto search = json.Contains(NAME) ? json[NAME] : json;
     require_argument(search.IsObject(), "expected sindi_tiered search object");
     check_keys(search,
@@ -575,6 +581,7 @@ SindiTiered::KnnSearch(const DatasetPtr& query,
                 SPARSE_QUERY_PRUNE_RATIO,
                 SEARCH_MAX_TIME_COST_MS});
     tiered::Scratch work;
+    work.finite_only = threshold.has_value();
     if (search.Contains(SEARCH_MAX_TIME_COST_MS)) {
         const auto value = search[SEARCH_MAX_TIME_COST_MS];
         require_argument(value.IsNumber(), "timeout_ms must be numeric");
@@ -635,13 +642,14 @@ SindiTiered::KnnSearch(const DatasetPtr& query,
         data_->Rerank(v, hits, count, work);
     }
     work.CheckDeadline();
-    auto [result, distances, ids] = create_fast_dataset(
-        static_cast<int64_t>(hits.size()), allocator != nullptr ? allocator : allocator_);
+    auto* alloc = allocator != nullptr ? allocator : allocator_;
+    auto [result, distances, ids] = create_fast_dataset(static_cast<int64_t>(hits.size()), alloc);
     for (uint64_t i = 0; i < hits.size(); ++i) {
         const auto& hit = hits[i];
         ids[i] = data_->labels[hit.row];
         distances[i] = rerank != 0 ? -hit.score : 1.0F - hit.score;
     }
+    result = FilterDatasetByThreshold(result, threshold, alloc, k);
     // DatasetImpl borrows its allocator. Keep the index-owned one alive
     // if the caller holds a result across an index reload.
     if (allocator == nullptr || allocator == allocator_) {

@@ -337,7 +337,9 @@ describe('Tiered SINDI configurations', () => {
         const query = { sindi_tiered: {} };
         for (const schema of [options, { registry }]) {
             assert.deepEqual(validateSearchConfig(query, schema), []);
-            assert.ok(validateSearchConfig({ ...query, threshold: 0 }, schema).length > 0);
+            assert.deepEqual(validateSearchConfig({ ...query, threshold: 0 }, schema), []);
+            assert.ok(validateSearchConfig({ ...query, threshold: '0' }, schema).length > 0);
+            assert.ok(validateSearchConfig({ sindi_tiered: { threshold: 0 } }, schema).length > 0);
         }
     });
 });

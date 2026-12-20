@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cmath>
+
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
 #include "tiered_rerank.h"
@@ -113,13 +115,19 @@ struct Snapshot {
                 p.lengths_.size() == p.windows_ * p.segments_.size());
         for (uint64_t i = 0; i + 1 < p.keys_.size(); ++i) {
             const auto& key = p.keys_[i];
-            Require(key.start < p.keys_[i + 1].start &&
-                    (i == 0 || key.term > p.keys_[i - 1].term) &&
+            const auto end = p.keys_[i + 1].start;
+            Require(key.start < end && end <= p.heads_.size() && std::isfinite(key.scale) &&
+                    key.scale >= 0 && (i == 0 || key.term > p.keys_[i - 1].term) &&
                     (key.index == Postings::NONE || key.index < p.segments_.size()));
-        }
-        for (const auto code : p.heads_) {
-            Require((code >> p.head_bits_) < rows);
-            Require((code & ((1U << p.head_bits_) - 1)) != 0);
+            // A cursor advances by window and never revisits an earlier row.
+            uint32_t next_row = 0;
+            for (auto j = key.start; j < end; ++j) {
+                const auto code = p.heads_[j];
+                const auto row = code >> p.head_bits_;
+                Require(row >= next_row && row < rows);
+                Require((code & ((1U << p.head_bits_) - 1)) != 0);
+                next_row = row + 1;
+            }
         }
         uint64_t total = 0;
         auto counts = p.lengths_.begin();

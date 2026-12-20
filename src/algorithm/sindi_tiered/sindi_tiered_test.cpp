@@ -10,8 +10,9 @@
 #include <nlohmann/json.hpp>
 #include <numeric>
 #include <sstream>
+#include <type_traits>
 
-#include "tiered_rerank.h"
+#include "tiered_snapshot.h"
 #include "unittest.h"
 #include "vsag/vsag.h"
 
@@ -204,6 +205,87 @@ make_tiered(const nlohmann::json& options) {
     nlohmann::json params{
         {"dtype", "sparse"}, {"metric_type", "ip"}, {"dim", 1024}, {"index_param", options}};
     return Factory::CreateIndex("sindi_tiered", params.dump());
+}
+
+TEST_CASE("Tiered snapshot validates each head list independently", "[ut][SindiTiered]") {
+    using tiered::Snapshot;
+    using tiered::Term;
+    tiered::Config config;
+    config.window_size = 4096;
+    const auto rows = config.window_size + 1;
+    const uint64_t entries[] = {Term::Pack(1, 1, 1), Term::Pack(1, rows - 1, 1)};
+    tiered::Postings postings;
+    postings.Construct({{1, 2, entries}, {2, 2, entries}}, rows, config, 0);
+    // A valid row sequence restarts in each list.
+    REQUIRE_NOTHROW(Snapshot::Restore(postings, rows, config));
+    // Change a single field through the visitor without relying on byte offsets.
+    auto corrupt = [&](auto& field) {
+        if constexpr (requires { field.front().term; }) {
+            SECTION("invalid scale") {
+                field.front().scale = GENERATE(-1.0F,
+                                               std::numeric_limits<float>::infinity(),
+                                               std::numeric_limits<float>::quiet_NaN());
+            }
+            SECTION("list extends past the postings") {
+                field[1].start = UINT32_MAX;
+            }
+        } else if constexpr (std::is_same_v<decltype(field), std::vector<uint32_t>&>) {
+            if (field.empty()) {
+                return;  // No tail offsets in this layout.
+            }
+            REQUIRE(field.size() == 4);
+            SECTION("decreasing rows") {
+                std::swap(field[0], field[1]);
+            }
+            SECTION("same row with different quantized weights") {
+                field[0] = field[1] - 1;
+            }
+        }
+    };
+    Snapshot::Visit(corrupt, postings);
+    REQUIRE_THROWS_AS(Snapshot::Restore(postings, rows, config), VsagException);
+}
+
+TEST_CASE("Tiered threshold is an inclusive final distance limit", "[ut][SindiTiered]") {
+    auto index = make_tiered({{"head_size", 2}}).value();
+    uint32_t term = 3;
+    float weights[] = {0.5F, 0.25F, 1.0F};
+    SparseVector docs[] = {{1, &term, weights}, {1, &term, weights + 1}};
+    int64_t ids[] = {17, 42};
+    REQUIRE(index->Build(dataset(docs, 2, ids)).has_value());
+    SparseVector query{1, &term, weights + 2};
+    const auto q = dataset(&query);
+    const auto at = index->KnnSearch(q, 2, R"({"threshold":0.5,"sindi_tiered":{}})").value();
+    REQUIRE(at->GetDim() == 1);
+    REQUIRE(at->GetIds()[0] == 17);
+    REQUIRE(at->GetDistances()[0] == 0.5F);
+    REQUIRE(index->KnnSearch(q, 2, R"({"threshold":0})").value()->GetDim() == 0);
+    REQUIRE(index->KnnSearch(q, 2, "{}").value()->GetDim() == 2);
+    REQUIRE(!index->KnnSearch(q, 2, R"({"threshold":"0.5"})").has_value());
+    REQUIRE(!index->KnnSearch(q, 2, R"({"sindi_tiered":{"threshold":1}})").has_value());
+}
+
+TEST_CASE("Tiered threshold skips nonfinite final distances before top-k", "[ut][SindiTiered]") {
+    const bool rerank = GENERATE(false, true);
+    Json opts = {{"use_reorder", rerank}};
+    if (rerank) {
+        opts["rerank_type"] = "fp32";
+        opts["rerank_io"] = {{"type", "memory_io"}};
+    }
+    auto index = make_tiered(opts).value();
+    uint32_t terms[] = {1, 2};
+    float values[] = {0.125F, std::numeric_limits<float>::max()};
+    SparseVector docs[] = {{2, terms, values}, {1, terms, values}};
+    int64_t labels[] = {11, 12};
+    REQUIRE(index->Build(dataset(docs, 2, labels)).has_value());
+    float weights[] = {4, 2};
+    SparseVector query{2, terms, weights};
+    // With reranking, hide the overflowing term until the final scoring step.
+    Json params = {{"threshold", 1}, {"sindi_tiered", {{"query_prune_ratio", rerank ? 0.5 : 0.0}}}};
+    auto hits = index->KnnSearch(dataset(&query), 1, params.dump()).value();
+    REQUIRE(hits->GetDim() == 1);
+    REQUIRE(hits->GetIds()[0] == 12);
+    REQUIRE(hits->GetDistances()[0] == 0.5F);
 }
 
 TEST_CASE("Tiered sort keys cover large weights without changing the term or row",
@@ -437,6 +519,13 @@ TEST_CASE("Tiered reranks in memory using the full query", "[ut][SindiTiered]") 
         index->KnnSearch(q, 1, R"({"query_prune_ratio":0.5,"n_candidate":2})").value();
     REQUIRE(full->GetIds()[0] == labels[1]);
     REQUIRE(std::abs(full->GetDistances()[0] + 0.75F) < 0.01F);
+    // The winning document only clears the threshold with the unpruned query.
+    Json params = {{"threshold", -0.5F}, {"sindi_tiered", {{"query_prune_ratio", 0.5}}}};
+    const auto kept = index->KnnSearch(q, 2, params.dump()).value();
+    REQUIRE(kept->GetDim() == 1);
+    REQUIRE(kept->GetIds()[0] == labels[1]);
+    params["sindi_tiered"]["rerank_candidates"] = 0;
+    REQUIRE(index->KnnSearch(q, 2, params.dump()).value()->GetDim() == 0);
     auto filter = std::make_shared<CountingFilter>();
     auto ranked = index->KnnSearch(q, 3, R"({"rerank_candidates":3})", filter).value();
     REQUIRE(ranked->GetDim() == 2);
@@ -949,6 +1038,15 @@ TEST_CASE("Tiered query pruning limits coarse scoring and preserves the full rer
     REQUIRE(result->GetDim() == 2);
     REQUIRE(result->GetIds()[0] == 24);
     REQUIRE(result->GetDistances()[0] == -0.75F);
+    REQUIRE(filter->calls == 2);
+    filter->calls = 0;
+    auto kept =
+        index
+            ->KnnSearch(
+                q, 3, R"({"threshold":-0.75,"sindi_tiered":{"query_prune_ratio":0.5}})", filter)
+            .value();
+    REQUIRE(kept->GetDim() == 1);
+    REQUIRE(kept->GetIds()[0] == 24);
     REQUIRE(filter->calls == 2);
     REQUIRE(
         index->KnnSearch(q, 3, R"({"sindi_tiered":{"timeout_ms":500.0,"query_prune_ratio":0.5}})")

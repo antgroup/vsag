@@ -33,7 +33,7 @@ Every property and schema definition carries `"x-vsag-tier"` so editors, validat
 ## Envelope Quick Reference
 
 - **Build JSON** (`index-build.schema.json`): places dataset descriptors (`dtype`, `metric_type`, `dim`, optional `repr` and `extra_info_size`) at the root and index-specific construction/quantization/IO knobs inside `"index_param": {...}` (or top-level `"lazy_hgraph": {"transition_threshold": ..., "hgraph": {...}}` for `"lazy_hgraph"`).
-- **Search JSON** (`index-search.schema.json`) nests runtime parameters under the index family key (`"hgraph"`, `"ivf"`, `"sindi_v2"`, `"sindi_tiered"`, `"simq"`, `"pyramid"`, or `"sindi"`), while `"brute_force"` and `"warp"` accept root-level keys such as `{"parallelism": 4}` (or `"brute_force": {...}`). On supported indexes, a root-level `"threshold"` filters `KnnSearch` results by maximum distance. `"sindi_tiered"` does not apply this filter.
+- **Search JSON** (`index-search.schema.json`) nests runtime parameters under the index family key (`"hgraph"`, `"ivf"`, `"sindi_v2"`, `"sindi_tiered"`, `"simq"`, `"pyramid"`, or `"sindi"`), while `"brute_force"` and `"warp"` accept root-level keys such as `{"parallelism": 4}` (or `"brute_force": {...}`). On supported indexes, a root-level `"threshold"` filters `KnnSearch` results by maximum distance.
 
 ## Validation
 

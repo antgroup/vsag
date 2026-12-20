@@ -139,6 +139,17 @@ struct Run {
 // All search state belongs to one call. Only the terms present in the query
 // need initialized lookup rows.
 struct Scratch {
+    // With a distance threshold, invalid scores must not displace finite hits
+    // from a bounded shortlist. The distance limit itself applies only at the end.
+    bool finite_only{false};
+
+    void
+    DropNonFinite(std::vector<Hit>& candidates) const {
+        if (finite_only) {
+            std::erase_if(candidates, [](const Hit& hit) { return !std::isfinite(hit.score); });
+        }
+    }
+
     // Check the deadline during both candidate collection and reranking.
     // A partial result must not be returned as a successful search.
     std::optional<Timer> timer;
@@ -439,7 +450,7 @@ private:
             for (uint32_t j = 0; j < used && calls < limit; ++j) {
                 const auto local = active[j];
                 const auto score = scores[local];
-                if (score < cutoff) {
+                if (score < cutoff || (work.finite_only && !std::isfinite(score))) {
                     continue;
                 }
                 const uint32_t doc = (window << bits) + local;
@@ -475,6 +486,7 @@ private:
         if (late) {
             trim(hits, budget);
             score_tail(work);
+            work.DropNonFinite(hits);
             trim(hits, k);
             std::sort(hits.begin(), hits.end());
         } else {
@@ -529,8 +541,8 @@ private:
                 continue;
             }
             const auto gain = it->scale * w;
-            // Do not enqueue an underflowed contribution.
-            if (gain == 0) {
+            // Zero marks an unseen row in the window accumulator.
+            if (!(gain > 0)) {
                 continue;
             }
             work.heads.push_back(
