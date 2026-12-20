@@ -194,6 +194,32 @@ TEST_CASE("SIMQ split RabitQ public lifecycle", "[simq][split35]") {
     const auto stats = JsonType::Parse(expanded.value()->GetStatistics());
     REQUIRE(stats["simq_rerank_candidate_count"].GetUint64() ==
             stats["simq_coarse_candidate_count"].GetUint64());
+    // Probe only part of the graph. Repeating a token must not duplicate postings.
+    std::vector<float> repeated_values(values.begin(), values.begin() + dim);
+    repeated_values.insert(repeated_values.end(), values.begin(), values.begin() + dim);
+    MultiVector repeated{2, repeated_values.data()};
+    auto repeated_query = Dataset::Make()
+                              ->NumElements(1)
+                              ->Dim(dim)
+                              ->MultiVectorDim(dim)
+                              ->MultiVectors(&repeated)
+                              ->Owner(false);
+    for (const auto& input : {query, repeated_query}) {
+        auto all = index->KnnSearch(
+            input, k, R"({"simq":{"coarse_k":3,"rerank_k":10000,"rabitq_pruning":true}})");
+        auto direct = index->KnnSearch(
+            input, k, R"({"simq":{"coarse_k":3,"rerank_k":1,"adaptive_rerank":true}})");
+        compare(direct, all);
+        REQUIRE(direct.value()->GetDim() > 0);
+        for (const auto* key : {"simq_coarse_candidate_count",
+                                "simq_rerank_candidate_count",
+                                "simq_coarse_probe_count",
+                                "simq_coarse_dist_cmp",
+                                "dist_cmp"}) {
+            CAPTURE(key);
+            REQUIRE(direct.value()->GetStatistics({key}) == all.value()->GetStatistics({key}));
+        }
+    }
     auto exclude_even = [](int64_t id) { return id % 2 == 0; };
     auto filtered = index->KnnSearch(query, k, adaptive, exclude_even);
     compare(filtered, index->KnnSearch(query, k, prune, exclude_even));

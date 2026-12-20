@@ -10,13 +10,17 @@ const route = new (Object.getPrototypeOf(async function(){}).constructor)(
   'github', 'context', 'core', 'Buffer', code);
 const image = 'ghcr.io/antgroup/vsag@sha256:' + 'a'.repeat(64);
 
+const head = 'a'.repeat(40);
+const base = {sha: 'b'.repeat(40), ref: 'main', repo: {full_name: 'antgroup/vsag'}};
+const movedBase = {...base, sha: 'c'.repeat(40)};
+
 async function run(options = {}) {
-  const outputs = {}, calls = [], warnings = [];
-  const eventPR = {number: 7, head: {sha: 'head-a'}, base: {sha: 'base-a'}};
+  const outputs = {}, calls = [], warnings = [], logs = [];
+  const eventPR = {number: 7, head: {sha: head}, base, ...options.eventPR};
   const context = {repo: {owner: 'antgroup', repo: 'vsag'}, eventName: 'pull_request',
     payload: {pull_request: eventPR}, actor: 'someone-else', ...options.context};
-  const pr = {state: 'open', user: {login: 'wxyucs'}, head: {sha: 'head-a', repo: {full_name: 'wxyucs/vsag'}},
-    base: {sha: 'base-a', repo: {full_name: 'antgroup/vsag'}}, labels: [], ...options.pr};
+  const pr = {state: 'open', user: {login: 'wxyucs'}, head: {sha: head, repo: {full_name: 'wxyucs/vsag'}},
+    base, labels: [], ...options.pr};
   const github = {rest: {
     pulls: {get: async args => {calls.push(['pr', args]); if(options.fail === 'pr') throw Error(); return {data: pr};}},
     repos: {
@@ -36,9 +40,9 @@ async function run(options = {}) {
           ...options.file}};}
     }
   }};
-  await route(github, context, {setOutput: (k,v) => outputs[k]=v, info:()=>{}, warning:message=>warnings.push(message)},
+  await route(github, context, {setOutput: (k,v) => outputs[k]=v, info:message=>logs.push(message), warning:message=>warnings.push(message)},
     Buffer);
-  return {outputs, calls, warnings};
+  return {outputs, calls, warnings, logs};
 }
 
 test('allowlisted personal-fork PR selects team on pull_request; actor does not grant access', async () => {
@@ -72,10 +76,11 @@ for (const [name, options] of Object.entries({
   'noncanonical repository': {context: {repo:{owner:'wxyucs',repo:'vsag'}}},
   'missing PR': {context: {payload:{}}},
   'unlisted author with trusted rerunner': {pr:{user:{login:'outsider'}},context:{actor:'wxyucs'}},
-  'closed PR': {pr:{state:'closed'}},
-  'new head': {pr:{head:{sha:'head-b'}}},
-  'new base': {pr:{base:{sha:'base-b',repo:{full_name:'antgroup/vsag'}}}},
-  'other target': {pr:{base:{sha:'base-a',repo:{full_name:'wxyucs/vsag'}}}},
+  'missing event base SHA': {eventPR:{base:{...base, sha:undefined}}},
+  'malformed live base SHA': {pr:{base:{...base, sha:'invalid'}}},
+  'missing target branch': {eventPR:{base:{...base, ref:undefined}}},
+  'missing live head': {pr:{head:null}},
+  'wrong event repository': {eventPR:{base:{...base, repo:{full_name:'wxyucs/vsag'}}}},
   'missing allowlist': {fail:'file'},
   'main API failure': {fail:'main'},
   'PR API failure': {fail:'pr'},
@@ -93,17 +98,48 @@ for (const [name, options] of Object.entries({
     assert.equal(outputs.team, 'false'); assert.equal(outputs.image, '');
   });
 }
+test('main can advance while waiting for approval without losing Team slot routing', async () => {
+  const config = {team_enabled: true, team_image: image, team_slots: {app_id: 82, pilot_prs: null}};
+  const {outputs, logs, calls} = await run({config, pr: {base: movedBase}});
+  assert.deepEqual(outputs, {team:'true', image, slot_app_id:'82'});
+  assert.ok(logs.some(line => line.includes(base.sha) && line.includes(movedBase.sha)));
+  assert.deepEqual(calls.map(([name]) => name), ['pr', 'main', 'config', 'file']);
+  assert.ok(calls.slice(2).every(([, args]) => args.ref === 'trusted-main-sha'));
+
+  for (const options of [{policy:{maintainers:[]}}, {config:{...config, team_enabled:false}}]) {
+    const denied = await run({config, pr:{base:movedBase}, ...options});
+    assert.deepEqual(denied.outputs, {team:'false', image:'', slot_app_id:''});
+  }
+});
+
+const releaseBase = {...base, ref:'1.1'};
+for (const [reason, options, detail = ''] of [
+  ['PR is not open', {pr:{state:'closed'}}],
+  ['target repository changed', {pr:{base:{...base, repo:{full_name:'wxyucs/vsag'}}}}],
+  ['target branch changed', {pr:{base:releaseBase}}],
+  ['target branch changed', {eventPR:{base:releaseBase}}, ' to main'],
+  ['PR head changed', {pr:{head:{sha:'d'.repeat(40)}, base:movedBase}}],
+  ['non-main base changed', {eventPR:{base:releaseBase}, pr:{base:{...releaseBase, sha:movedBase.sha}}}],
+]) {
+  test('route explains fallback for ' + reason + detail, async () => {
+    const {outputs, calls, logs} = await run(options);
+    assert.deepEqual(outputs, {team:'false', image:'', slot_app_id:''});
+    assert.deepEqual(calls.map(([name]) => name), ['pr']);
+    assert.ok(logs[0].startsWith('Community CI: ' + reason), logs[0]);
+  });
+}
+
 test('Team slot pilot is selected from canonical main only for a listed PR', async () => {
   const team_slots = {app_id: 82, pilot_prs: [7]};
   const config = {team_enabled: true, team_image: image, team_slots};
-  const base = {sha: 'base-a', ref: 'main', repo: {full_name: 'antgroup/vsag'}};
-  const pilot = await run({config, pr: {base}});
+  const pilot = await run({config});
   assert.equal(pilot.outputs.team, 'true');
   assert.equal(pilot.outputs.slot_app_id, '82');
   const legacy = await run({config: {...config, team_slots: {...team_slots, pilot_prs: [8]}}, pr: {base}});
   assert.equal(legacy.outputs.team, 'true');
   assert.equal(legacy.outputs.slot_app_id, '');
-  const earlierBranch = await run({config, pr: {base: {...base, ref: '0.9'}}});
+  const earlierBranch = await run({config, eventPR:{base:releaseBase}, pr:{base:releaseBase}});
+  assert.equal(earlierBranch.outputs.team, 'true');
   assert.equal(earlierBranch.outputs.slot_app_id, '');
 });
 
@@ -233,7 +269,7 @@ test('team shard failures remain fatal and diagnostics always upload', () => {
   }
   assert.match(team, /fail-fast: false/);
   assert.match(team, /shard: \[0, 1, 2, 3\]/);
-  assert.match(team, /--workers 4 --batch-size 32 --batch-target-seconds 25/);
+  assert.match(team, /--workers 5 --batch-size 32 --batch-target-seconds 25/);
   assert.match(team, /name: Upload test diagnostics\n        if: always\(\)/);
   assert.match(team, /test "\$TEST_RESULT" = success/);
 });

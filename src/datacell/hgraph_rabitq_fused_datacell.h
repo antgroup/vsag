@@ -29,6 +29,7 @@
 #include "index_common_param.h"
 #include "layout/aligned_block_layout.h"
 #include "rabitq_fused_code_storage.h"
+#include "utils/byte_buffer.h"
 
 namespace vsag {
 
@@ -49,12 +50,17 @@ public:
         uint32_t cluster_id;
     };
 
-    HGraphRaBitQFusedDataCell(
-        const GraphDataCellParamPtr& graph_param,
-        uint64_t one_bit_code_size,
-        uint64_t supplement_code_size,
-        const IndexCommonParam& common_param,
-        std::shared_ptr<FusedSupplementStorage> external_supplement = nullptr);
+    HGraphRaBitQFusedDataCell(const GraphDataCellParamPtr& graph_param,
+                              uint64_t one_bit_code_size,
+                              uint64_t supplement_code_size,
+                              const IndexCommonParam& common_param,
+                              std::shared_ptr<FusedSupplementStorage> external_supplement = nullptr,
+                              bool split_three_five = false);
+    // Direct traversal consumes the physical filter layout. Codec-facing views use planes.
+    bool
+    UsesLanePacking() const override {
+        return lane_packed_;
+    }
 
     bool
     HasExternalSupplement() const override {
@@ -114,6 +120,8 @@ public:
     GetFusedCodeView(InnerIdType id, RaBitQFusedCodeView& view) const override;
 
     [[nodiscard]] bool
+    GetScoringFilterView(InnerIdType id, RaBitQFusedCodeView& view) const override;
+    bool
     GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const override;
 
     [[nodiscard]] RaBitQFusedCodeView
@@ -230,7 +238,8 @@ public:
         return {record + one_bit_offset_, GetSupplementCode(record), cluster_id};
     }
 
-    // A view borrows the hot record and (for external full codes) the current batch buffer.
+    // Pointers are borrowed only for the callback. Each invocation owns its scratch,
+    // so nested visits cannot overwrite the filter in the outer callback.
     template <typename Visitor>
     void
     VisitCodeViews(const InnerIdType* ids,
@@ -238,6 +247,27 @@ public:
                    bool need_supplement,
                    Allocator* allocator,
                    Visitor&& visit) const {
+        if (not lane_packed_ or count == 0) {
+            VisitScoringViews(
+                ids, count, need_supplement, allocator, [&](uint64_t i, CodeView code) {
+                    visit(i, code);
+                });
+            return;
+        }
+        ByteBuffer scratch(one_bit_code_size_, allocator_);
+        VisitScoringViews(ids, count, need_supplement, allocator, [&](uint64_t i, CodeView code) {
+            RestoreFilter(code.one_bit_code, scratch.data);
+            code.one_bit_code = scratch.data;
+            visit(i, code);
+        });
+    }
+    template <typename Visitor>
+    void
+    VisitScoringViews(const InnerIdType* ids,
+                      uint64_t count,
+                      bool need_supplement,
+                      Allocator* allocator,
+                      Visitor&& visit) const {
         for (uint64_t i = 0; i < count; ++i) {
             CHECK_ARGUMENT(ids[i] < Capacity(), "invalid fused record id");
         }
@@ -341,6 +371,9 @@ private:
     uint64_t one_bit_code_size_{0};
     uint64_t supplement_code_size_{0};
     int64_t dim_{0};
+    bool lane_packed_{false};
+    void
+    RestoreFilter(const uint8_t* packed, uint8_t* out) const;
     std::string codec_model_;
     // Guards build-time block allocation and directory growth. Mutable HGraph searches hold the owning
     // HGraph's global read lock while resize takes its global write lock; after SetImmutable,

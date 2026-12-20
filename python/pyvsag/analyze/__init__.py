@@ -15,12 +15,14 @@
 """Index diagnosis helpers: file inspection, health report, rules and renderers."""
 
 from ._inspect import inspect_file
+from .i18n import LANGS
 from .report import Finding, Report, build_report
 from .render import FORMATS, render_report
 from .rules import RULES_VERSION, Thresholds
 
 __all__ = [
     "FORMATS",
+    "LANGS",
     "Finding",
     "RULES_VERSION",
     "Report",

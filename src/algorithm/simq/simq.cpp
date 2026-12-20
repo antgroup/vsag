@@ -1530,8 +1530,87 @@ SIMQ::coarse_search(const float* query_tokens,
                     uint32_t query_token_count,
                     int64_t coarse_k,
                     uint64_t* coarse_dist_cmp,
-                    uint64_t* coarse_probe_count) const {
+                    uint64_t* coarse_probe_count,
+                    bool adaptive) const {
     const auto n_docs = static_cast<size_t>(total_count_);
+    const auto probes = std::min(coarse_k, num_clusters_);
+    if (probes <= 0) {
+        return {};
+    }
+    struct TokenSearchResult {
+        std::vector<std::pair<float, InnerIdType>> cscores;
+        std::vector<InnerIdType> clusters;
+        uint64_t dist_cmp{0};
+    };
+    std::vector<TokenSearchResult> routes(query_token_count);
+    auto route = [&](uint32_t ti) {
+        auto query_ds = Dataset::Make();
+        query_ds->NumElements(1)->Dim(dim_)->Float32Vectors(query_tokens + ti * dim_)->Owner(false);
+        auto result =
+            rep_hgraph_->KnnSearch(query_ds, probes, R"({"hgraph": {"ef_search": 100}})", nullptr);
+        auto& token = routes[ti];
+        if (coarse_dist_cmp != nullptr) {
+            token.dist_cmp = read_dist_cmp(result);
+        }
+        const auto count = result->GetDim();
+        const auto* ids = result->GetIds();
+        if (adaptive) {
+            token.clusters.reserve(count);
+            for (int64_t i = 0; i < count; ++i) {
+                token.clusters.push_back(static_cast<InnerIdType>(ids[i]));
+            }
+            return;
+        }
+        const auto* distances = result->GetDistances();
+        token.cscores.reserve(count);
+        for (int64_t i = 0; i < count; ++i) {
+            token.cscores.emplace_back(1.0F - distances[i], static_cast<InnerIdType>(ids[i]));
+        }
+        std::sort(token.cscores.begin(), token.cscores.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+    };
+    if (this->thread_pool_ && query_token_count > 1) {
+        std::vector<std::future<void>> futures;
+        futures.reserve(query_token_count);
+        for (uint32_t ti = 0; ti < query_token_count; ++ti) {
+            futures.push_back(this->thread_pool_->GeneralEnqueue([&, ti]() { route(ti); }));
+        }
+        wait_all_futures(futures);
+    } else {
+        for (uint32_t ti = 0; ti < query_token_count; ++ti) {
+            route(ti);
+        }
+    }
+    if (coarse_probe_count != nullptr) {
+        *coarse_probe_count += static_cast<uint64_t>(probes) * query_token_count;
+    }
+    if (coarse_dist_cmp != nullptr) {
+        for (const auto& result : routes) {
+            *coarse_dist_cmp += result.dist_cmp;
+        }
+    }
+
+    // Adaptive KNN ranks the entire posting union by Split bounds, not by coarse score.
+    if (adaptive) {
+        std::vector<bool> collected(n_docs, false);
+        std::vector<std::pair<InnerIdType, float>> candidates;
+        for (const auto& result : routes) {
+            for (const auto cid : result.clusters) {
+                if (cid >= static_cast<InnerIdType>(num_clusters_)) {
+                    continue;
+                }
+                for (const auto doc_id : cluster_lists_[cid]) {
+                    if (!collected[doc_id]) {
+                        collected[doc_id] = true;
+                        candidates.emplace_back(doc_id, 0.0F);
+                    }
+                }
+            }
+        }
+        return candidates;
+    }
+
     std::vector<float> score_buf(n_docs, 0.0F);
     std::vector<bool> seen_buf(n_docs, false);
     std::vector<bool> collected_buf(n_docs, false);
@@ -1539,101 +1618,7 @@ SIMQ::coarse_search(const float* query_tokens,
     std::vector<InnerIdType> seen_dirty_list;
     dirty_list.reserve(n_docs);
 
-    // Each query token's search is independent. We do all KnnSearch calls in
-    // parallel, then sequentially propagate scores (which is fast O(k) per token).
-    struct TokenSearchResult {
-        std::vector<std::pair<float, InnerIdType>> cscores;
-        int64_t actual_coarse_k{0};
-        uint64_t dist_cmp{0};
-    };
-    std::vector<TokenSearchResult> token_results(query_token_count);
-
-    if (this->thread_pool_ && query_token_count > 1) {
-        std::vector<std::future<void>> futures;
-        futures.reserve(query_token_count);
-
-        for (uint32_t ti = 0; ti < query_token_count; ++ti) {
-            futures.push_back(this->thread_pool_->GeneralEnqueue([&, ti]() {
-                const auto* qt = query_tokens + ti * dim_;
-                auto& result = token_results[ti];
-
-                result.actual_coarse_k = std::min(coarse_k, num_clusters_);
-                if (result.actual_coarse_k <= 0) {
-                    return;
-                }
-
-                auto query_ds = Dataset::Make();
-                query_ds->NumElements(1)->Dim(dim_)->Float32Vectors(qt)->Owner(false);
-                auto result_ds = rep_hgraph_->KnnSearch(
-                    query_ds, result.actual_coarse_k, R"({"hgraph": {"ef_search": 100}})", nullptr);
-
-                if (coarse_dist_cmp != nullptr) {
-                    result.dist_cmp = read_dist_cmp(result_ds);
-                }
-
-                int64_t nres = result_ds->GetDim();
-                const auto* rdists = result_ds->GetDistances();
-                const int64_t* rids = result_ds->GetIds();
-
-                result.cscores.reserve(static_cast<uint64_t>(nres));
-                for (int64_t ri = 0; ri < nres; ++ri) {
-                    float cscore = 1.0F - rdists[ri];
-                    auto cidx = static_cast<InnerIdType>(rids[ri]);
-                    result.cscores.emplace_back(cscore, cidx);
-                }
-                std::sort(result.cscores.begin(),
-                          result.cscores.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
-            }));
-        }
-        wait_all_futures(futures);
-    } else {
-        for (uint32_t ti = 0; ti < query_token_count; ++ti) {
-            const auto* qt = query_tokens + ti * dim_;
-            auto& result = token_results[ti];
-
-            result.actual_coarse_k = std::min(coarse_k, num_clusters_);
-            if (result.actual_coarse_k <= 0) {
-                continue;
-            }
-
-            auto query_ds = Dataset::Make();
-            query_ds->NumElements(1)->Dim(dim_)->Float32Vectors(qt)->Owner(false);
-            auto result_ds = rep_hgraph_->KnnSearch(
-                query_ds, result.actual_coarse_k, R"({"hgraph": {"ef_search": 100}})", nullptr);
-
-            if (coarse_dist_cmp != nullptr) {
-                result.dist_cmp = read_dist_cmp(result_ds);
-            }
-
-            int64_t nres = result_ds->GetDim();
-            const auto* rdists = result_ds->GetDistances();
-            const int64_t* rids = result_ds->GetIds();
-
-            result.cscores.reserve(static_cast<uint64_t>(nres));
-            for (int64_t ri = 0; ri < nres; ++ri) {
-                float cscore = 1.0F - rdists[ri];
-                auto cidx = static_cast<InnerIdType>(rids[ri]);
-                result.cscores.emplace_back(cscore, cidx);
-            }
-            std::sort(result.cscores.begin(),
-                      result.cscores.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
-        }
-    }
-
-    for (uint32_t ti = 0; ti < query_token_count; ++ti) {
-        const auto& result = token_results[ti];
-        if (result.actual_coarse_k <= 0) {
-            continue;
-        }
-        if (coarse_probe_count != nullptr) {
-            *coarse_probe_count += static_cast<uint64_t>(result.actual_coarse_k);
-        }
-        if (coarse_dist_cmp != nullptr) {
-            *coarse_dist_cmp += result.dist_cmp;
-        }
-
+    for (const auto& result : routes) {
         seen_dirty_list.clear();
         for (const auto& [cscore, cidx] : result.cscores) {
             if (cidx >= static_cast<InnerIdType>(num_clusters_)) {
@@ -1765,8 +1750,12 @@ SIMQ::KnnSearchImpl(const DatasetPtr& query,
     uint64_t coarse_dist_cmp = 0;
     uint64_t coarse_probe_count = 0;
     auto t_coarse_start = std::chrono::steady_clock::now();
-    auto coarse_results = coarse_search(
-        query_vector.vectors_, query_vector.len_, coarse_k, &coarse_dist_cmp, &coarse_probe_count);
+    auto coarse_results = coarse_search(query_vector.vectors_,
+                                        query_vector.len_,
+                                        coarse_k,
+                                        &coarse_dist_cmp,
+                                        &coarse_probe_count,
+                                        sp.adaptive_rerank);
     double coarse_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_coarse_start)
             .count();

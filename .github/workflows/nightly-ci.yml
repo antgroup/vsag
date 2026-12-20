@@ -727,6 +727,8 @@ jobs:
         id: window
         uses: ./.github/actions/daily-execution-window
       - uses: ./.github/actions/asan-build-and-test-build-asan-macos-arm64
+        with:
+          save-cache: ${{ github.event_name == 'schedule' && github.event.schedule == '1 9 * * *' && github.workflow_ref == 'antgroup/vsag/.github/workflows/nightly-ci.yml@refs/heads/main' }}
         timeout-minutes: ${{ fromJSON(steps.window.outputs.remaining_minutes) }}
         id: execute
       - name: Capture Nightly job diagnostics

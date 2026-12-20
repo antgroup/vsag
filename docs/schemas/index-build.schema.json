@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/index-build.schema.json",
+  "title": "VSAG Index Build Parameters",
+  "description": "Master JSON Schema (Draft 2020-12) for the JSON configuration string passed to vsag::Factory::CreateIndex, vsag::Engine::CreateIndex, pyvsag.Index, vsag_create_index, and new Index(...).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["dtype", "metric_type"],
+  "properties": {
+    "dtype": {
+      "$ref": "common.schema.json#/$defs/dtype"
+    },
+    "metric_type": {
+      "$ref": "common.schema.json#/$defs/metric_type"
+    },
+    "dim": {
+      "$ref": "common.schema.json#/$defs/dim"
+    },
+    "repr": {
+      "$ref": "common.schema.json#/$defs/repr"
+    },
+    "extra_info_size": {
+      "$ref": "common.schema.json#/$defs/extra_info_size"
+    },
+    "use_old_serial_format": {
+      "$ref": "common.schema.json#/$defs/use_old_serial_format"
+    },
+    "lazy": {
+      "$ref": "common.schema.json#/$defs/lazy_wrapper"
+    },
+    "index_param": {
+      "type": "object",
+      "description": "Index-specific construction, quantization, and IO parameters.",
+      "x-vsag-tier": 1
+    },
+    "lazy_hgraph": {
+      "$ref": "lazy_hgraph.schema.json#/$defs/index_param"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "dtype": {
+            "not": { "const": "sparse" }
+          }
+        },
+        "required": ["dtype"]
+      },
+      "then": {
+        "required": ["dim"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "dtype": { "const": "sparse" }
+        },
+        "required": ["dtype", "repr"]
+      },
+      "then": {
+        "properties": {
+          "repr": { "const": "sparse" }
+        }
+      }
+    },
+    {
+      "anyOf": [
+        { "$ref": "hgraph.schema.json#/$defs/build" },
+        { "$ref": "ivf.schema.json#/$defs/build" },
+        { "$ref": "sindi_v2.schema.json#/$defs/build" },
+        { "$ref": "simq.schema.json#/$defs/build" },
+        { "$ref": "lazy_hgraph.schema.json#/$defs/build" },
+        { "$ref": "pyramid.schema.json#/$defs/build" },
+        { "$ref": "brute_force.schema.json#/$defs/build" },
+        { "$ref": "warp.schema.json#/$defs/build" },
+        { "$ref": "sindi.schema.json#/$defs/build" }
+      ]
+    }
+  ],
+  "$defs": {
+    "any_index_param": {
+      "type": "object",
+      "description": "Validates a standalone index_param sub-object against all VSAG index families.",
+      "anyOf": [
+        { "$ref": "hgraph.schema.json#/$defs/index_param" },
+        { "$ref": "ivf.schema.json#/$defs/index_param" },
+        { "$ref": "sindi_v2.schema.json#/$defs/index_param" },
+        { "$ref": "simq.schema.json#/$defs/index_param" },
+        { "$ref": "lazy_hgraph.schema.json#/$defs/index_param" },
+        { "$ref": "pyramid.schema.json#/$defs/index_param" },
+        { "$ref": "brute_force.schema.json#/$defs/index_param" },
+        { "$ref": "warp.schema.json#/$defs/index_param" },
+        { "$ref": "sindi.schema.json#/$defs/index_param" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,1091 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vsag.io/docs/schemas/hgraph.schema.json",
+  "title": "VSAG HGraph Index Parameters",
+  "description": "Build and search JSON Schema definitions for the Tier 1 'hgraph' hierarchical proximity-graph index.",
+  "x-vsag-tier": 1,
+  "$defs": {
+    "early_stop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "description": "Distance-ratio early termination configuration for L2 and cosine KnnSearch.",
+      "x-vsag-tier": 2,
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "distance",
+          "description": "Early-stop criterion selector ('distance' is the supported mode).",
+          "x-vsag-tier": 2
+        },
+        "alpha": {
+          "type": "number",
+          "minimum": 1.0,
+          "description": "Distance-ratio stop multiplier (>= 1.0); omit to use the k-dependent log-linear default.",
+          "x-vsag-tier": 2
+        }
+      }
+    },
+    "index_param": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "HGraph build parameters nested under 'index_param' (or 'lazy_hgraph.hgraph').",
+      "x-vsag-tier": 1,
+      "properties": {
+        "max_degree": {
+          "type": "integer",
+          "minimum": 4,
+          "default": 64,
+          "description": "Maximum bottom-layer out-degree per node, enforced in [4, max(dim, 128)] by HGraph::CheckAndMappingExternalParam; upper layers use max_degree / 2.",
+          "x-vsag-tier": 1
+        },
+        "ef_construction": {
+          "type": "integer",
+          "minimum": 4,
+          "default": 400,
+          "description": "Build candidate beam width, enforced in [max_degree, max(1000, 100 * max_degree)] (minimum 4) by HGraph::CheckAndMappingExternalParam.",
+          "x-vsag-tier": 1
+        },
+        "alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "default": 1.0,
+          "description": "Relative-neighborhood pruning factor for NSW and PiPNN (>= 1.0 required for PiPNN).",
+          "x-vsag-tier": 2
+        },
+        "graph_type": {
+          "type": "string",
+          "enum": ["nsw", "odescent", "pipnn"],
+          "default": "nsw",
+          "description": "Graph construction algorithm ('nsw' incremental default, 'odescent' batch refinement, or Tier 3 'pipnn').",
+          "x-vsag-tier": 2
+        },
+        "graph_storage_type": {
+          "type": "string",
+          "enum": ["flat", "compressed"],
+          "default": "flat",
+          "description": "Bottom-graph adjacency layout ('compressed' is incompatible with use_reverse_edges).",
+          "x-vsag-tier": 2
+        },
+        "use_reverse_edges": {
+          "type": "boolean",
+          "default": false,
+          "description": "Maintain incoming neighbor lists for O(1) reverse-edge lookup; roughly doubles graph edge memory.",
+          "x-vsag-tier": 2
+        },
+        "build_thread_count": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 100,
+          "description": "Worker threads used for parallel graph construction (defaults to 100 in HGraph external parameter mapping; set 1 for sequential insertion).",
+          "x-vsag-tier": 1
+        },
+        "hgraph_init_capacity": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 100,
+          "description": "Initial node capacity reservation hint.",
+          "x-vsag-tier": 2
+        },
+        "resize_increase_count_bit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31,
+          "default": 10,
+          "description": "Log2 of capacity growth increment in slots (10 grows by 1024 slots).",
+          "x-vsag-tier": 2
+        },
+        "graph_iter_turn": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 30,
+          "description": "Refinement iteration count when graph_type is 'odescent'.",
+          "x-vsag-tier": 2
+        },
+        "neighbor_sample_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.2,
+          "description": "Fraction of neighbors sampled per refinement round when graph_type is 'odescent'.",
+          "x-vsag-tier": 2
+        },
+        "min_in_degree": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Minimum incoming degree enforced during 'odescent' graph construction.",
+          "x-vsag-tier": 2
+        },
+        "build_block_size": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10000,
+          "description": "Vectors processed per parallel construction block when graph_type is 'odescent'.",
+          "x-vsag-tier": 2
+        },
+        "base_quantization_type": {
+          "type": "string",
+          "enum": [
+            "fp32",
+            "fp16",
+            "bf16",
+            "sq8",
+            "sq4",
+            "sq8_uniform",
+            "sq4_uniform",
+            "sq8_local",
+            "sq4_local",
+            "pq",
+            "pqfs",
+            "rabitq",
+            "saq",
+            "tq",
+            "int8"
+          ],
+          "default": "fp32",
+          "description": "Quantizer used for base graph-traversal codes (Tier 1 defaults: 'fp32', 'fp16', 'sq8', 'sq8_uniform', 'rabitq').",
+          "x-vsag-tier": 1
+        },
+        "use_reorder": {
+          "type": "boolean",
+          "default": false,
+          "description": "Retain a higher-precision representation to rescore top graph candidates.",
+          "x-vsag-tier": 1
+        },
+        "precise_quantization_type": {
+          "type": "string",
+          "enum": [
+            "fp32",
+            "fp16",
+            "bf16",
+            "sq8",
+            "sq4",
+            "sq8_uniform",
+            "sq4_uniform",
+            "sq8_local",
+            "sq4_local",
+            "pq",
+            "rabitq",
+            "saq",
+            "int8"
+          ],
+          "default": "fp32",
+          "description": "Quantizer for the reranking store when use_reorder is true (set 'rabitq' with rabitq_bits_per_dim_precise for x+y split).",
+          "x-vsag-tier": 1
+        },
+        "reorder_source": {
+          "type": "string",
+          "enum": ["precise", "base"],
+          "default": "precise",
+          "description": "Store read during reranking ('base' is selected automatically for RaBitQ x+y split).",
+          "x-vsag-tier": 2
+        },
+        "build_by_base": {
+          "type": "boolean",
+          "default": false,
+          "description": "Construct graph edges from base codes instead of precise codes when use_reorder is true.",
+          "x-vsag-tier": 2
+        },
+        "ignore_reorder": {
+          "type": "boolean",
+          "default": false,
+          "description": "Persist precise codes without reading them at search time.",
+          "x-vsag-tier": 2
+        },
+        "store_raw_vector": {
+          "type": "boolean",
+          "default": false,
+          "description": "Retain unquantized raw input vectors alongside encoded stores.",
+          "x-vsag-tier": 2
+        },
+        "train_sample_count": {
+          "type": "integer",
+          "minimum": 512,
+          "default": 65536,
+          "description": "Maximum vectors sampled for quantizer training (>= 512 when specified).",
+          "x-vsag-tier": 2
+        },
+        "base_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "block_memory_io",
+          "description": "IO backend for base traversal codes.",
+          "x-vsag-tier": 1
+        },
+        "precise_io_type": {
+          "type": "string",
+          "enum": [
+            "block_memory_io",
+            "memory_io",
+            "buffer_io",
+            "async_io",
+            "uring_io",
+            "mmap_io",
+            "reader_io",
+            "user_defined_io"
+          ],
+          "default": "block_memory_io",
+          "description": "IO backend for precise reranking codes.",
+          "x-vsag-tier": 1
+        },
+        "graph_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "block_memory_io",
+          "description": "IO backend for bottom-layer graph adjacency.",
+          "x-vsag-tier": 2
+        },
+        "raw_vector_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_general",
+          "default": "block_memory_io",
+          "description": "IO backend for raw vectors when store_raw_vector is true.",
+          "x-vsag-tier": 2
+        },
+        "base_supplement_io_type": {
+          "$ref": "common.schema.json#/$defs/io_type_no_uring",
+          "description": "Optional separate IO backend for RaBitQ x+y split y-bit supplement codes (defaults to base_io_type).",
+          "x-vsag-tier": 1
+        },
+        "base_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when base_io_type uses disk storage.",
+          "x-vsag-tier": 1
+        },
+        "precise_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when precise_io_type uses disk storage.",
+          "x-vsag-tier": 1
+        },
+        "graph_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when graph_io_type uses disk storage.",
+          "x-vsag-tier": 2
+        },
+        "raw_vector_file_path": {
+          "type": "string",
+          "default": "./default_file_path",
+          "description": "Backing file path when raw_vector_io_type uses disk storage.",
+          "x-vsag-tier": 2
+        },
+        "base_supplement_file_path": {
+          "type": "string",
+          "description": "Backing file path for disk-backed RaBitQ split supplement codes.",
+          "x-vsag-tier": 1
+        },
+        "base_direct_read": {
+          "type": "boolean",
+          "default": false,
+          "description": "Open uring_io base backing files with direct I/O.",
+          "x-vsag-tier": 2
+        },
+        "precise_direct_read": {
+          "type": "boolean",
+          "default": false,
+          "description": "Open uring_io precise backing files with direct I/O.",
+          "x-vsag-tier": 2
+        },
+        "base_enable_read_cache": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable in-memory block read cache on disk-backed base codes.",
+          "x-vsag-tier": 2
+        },
+        "precise_enable_read_cache": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable in-memory block read cache on disk-backed precise codes.",
+          "x-vsag-tier": 2
+        },
+        "graph_enable_read_cache": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable in-memory block read cache on disk-backed graph storage.",
+          "x-vsag-tier": 2
+        },
+        "raw_vector_enable_read_cache": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable in-memory block read cache on disk-backed raw vector storage.",
+          "x-vsag-tier": 2
+        },
+        "base_cache_total_size": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 268435456,
+          "description": "Byte budget for the base code block read cache (default 256 MiB).",
+          "x-vsag-tier": 2
+        },
+        "precise_cache_total_size": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 268435456,
+          "description": "Byte budget for the precise code block read cache (default 256 MiB).",
+          "x-vsag-tier": 2
+        },
+        "graph_cache_total_size": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 268435456,
+          "description": "Byte budget for the graph block read cache (default 256 MiB).",
+          "x-vsag-tier": 2
+        },
+        "raw_vector_cache_total_size": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 268435456,
+          "description": "Byte budget for the raw-vector block read cache (default 256 MiB).",
+          "x-vsag-tier": 2
+        },
+        "precise_user_defined_io": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Registered custom IO handle name required when precise_io_type is 'user_defined_io'.",
+          "x-vsag-tier": 2
+        },
+        "base_pq_dim": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Number of subspaces for 'pq' and 'pqfs' (must divide dim evenly).",
+          "x-vsag-tier": 2
+        },
+        "sq4_uniform_trunc_rate": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.5,
+          "default": 0.05,
+          "description": "Symmetric outlier tail-clipping fraction in [0.0, 0.5] for 'sq4_uniform'.",
+          "x-vsag-tier": 2
+        },
+        "tq_chain": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Comma-separated Transform Quantizer pipeline (for example 'pca, rom, sq8_uniform'); requires base_quantization_type='tq'.",
+          "x-vsag-tier": 2
+        },
+        "mrle_dim": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Output dimension in [0, dim] for an 'mrle' stage in tq_chain (0 keeps input dim); requires base_quantization_type='tq'.",
+          "x-vsag-tier": 2
+        },
+        "rabitq_bits_per_dim_base": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 1,
+          "description": "RaBitQ base bits per dimension in [1, 8], or filter bits x in RaBitQ x+y split.",
+          "x-vsag-tier": 1
+        },
+        "rabitq_bits_per_dim_precise": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Supplement bits y in [1, 8] (with x + y <= 8) activating RaBitQ x+y split storage.",
+          "x-vsag-tier": 1
+        },
+        "rabitq_bits_per_dim_query": {
+          "type": "integer",
+          "enum": [4, 32],
+          "default": 32,
+          "description": "RaBitQ query quantization bit width (4 or 32; x+y split requires 32).",
+          "x-vsag-tier": 1
+        },
+        "rabitq_pca_dim": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "PCA output dimension for RaBitQ or TQ 'pca' stage (0 disables PCA reduction).",
+          "x-vsag-tier": 2
+        },
+        "rabitq_use_fht": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use Fast Hadamard Transform rotation inside RaBitQ instead of a dense orthogonal matrix.",
+          "x-vsag-tier": 1
+        },
+        "rabitq_error_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "default": 1.9,
+          "description": "Positive lower-bound error multiplier stored in RaBitQ codes.",
+          "x-vsag-tier": 2
+        },
+        "fast_encode_rabitq": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable coordinate-refinement fast encoding for multi-bit RaBitQ.",
+          "x-vsag-tier": 2
+        },
+        "fast_encode_rabitq_rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32,
+          "default": 6,
+          "description": "Coordinate-refinement rounds in [1, 32] when fast_encode_rabitq is true.",
+          "x-vsag-tier": 2
+        },
+        "saq_avg_bits": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 8.0,
+          "default": 4.0,
+          "description": "Average bits per dimension in [1.0, 8.0] for 'saq'.",
+          "x-vsag-tier": 2
+        },
+        "saq_segment_count": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Segment count for 'saq' (0 learns segment count and 64-dim boundaries automatically).",
+          "x-vsag-tier": 2
+        },
+        "saq_random_rotation": {
+          "type": "boolean",
+          "default": true,
+          "description": "Apply a seeded orthogonal rotation within each 'saq' segment.",
+          "x-vsag-tier": 2
+        },
+        "use_attribute_filter": {
+          "type": "boolean",
+          "default": false,
+          "description": "Build attribute inverted lists for structured attribute filter pushdown.",
+          "x-vsag-tier": 1
+        },
+        "support_remove": {
+          "type": "boolean",
+          "default": false,
+          "description": "Reserve delete-version bits in graph records for in-memory MARK_REMOVE tracking.",
+          "x-vsag-tier": 2
+        },
+        "remove_flag_bit": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 8,
+          "description": "Bit width reserved for delete-tracking markers inside flat graph records.",
+          "x-vsag-tier": 2
+        },
+        "support_force_remove": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable physical vector removal and graph repair via RemoveMode::FORCE_REMOVE.",
+          "x-vsag-tier": 2
+        },
+        "support_duplicate": {
+          "type": "boolean",
+          "default": false,
+          "description": "Group identical or near-duplicate vectors under a single graph node.",
+          "x-vsag-tier": 2
+        },
+        "deduplicate_storage": {
+          "type": "boolean",
+          "default": false,
+          "description": "Share one physical vector slot per duplicate group (requires support_duplicate=true).",
+          "x-vsag-tier": 2
+        },
+        "duplicate_distance_threshold": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.0,
+          "description": "Distance threshold for duplicate grouping when support_duplicate is true.",
+          "x-vsag-tier": 2
+        },
+        "use_elp_optimizer": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run runtime prefetch stride auto-tuning after index build.",
+          "x-vsag-tier": 2
+        },
+        "persist_source_id": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include Dataset::SourceID metadata in serialized snapshots for Build Cache export.",
+          "x-vsag-tier": 2
+        },
+        "label_remap_type": {
+          "type": "string",
+          "enum": ["pg", "robin"],
+          "default": "pg",
+          "description": "Internal label-map structure ('pg' or 'robin').",
+          "x-vsag-tier": 2
+        },
+        "merge_strategy": {
+          "type": "string",
+          "enum": ["odescent", "fgim"],
+          "default": "odescent",
+          "description": "Index::Merge graph-combination strategy.",
+          "x-vsag-tier": 2
+        },
+        "fgim_refinement_iterations": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 4,
+          "description": "Refinement iterations when merge_strategy is 'fgim'.",
+          "x-vsag-tier": 2
+        },
+        "use_conjugate_graph": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Enable Feedback/Pretrain conjugate-graph enhancement.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_leaf_neighbor_count": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "[Experimental] Nearest candidates contributed per point per leaf when graph_type is 'pipnn'.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_fanout": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "default": [10, 2],
+          "description": "[Experimental] Nearest leader partitions joined per listed PiPNN tree level.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_max_leaf_size": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 2147483647,
+          "default": 1024,
+          "description": "[Experimental] Maximum points per PiPNN partition leaf before splitting.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_min_leaf_size": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 64,
+          "description": "[Experimental] Target floor when merging undersized PiPNN leaves.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_leader_sample_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.005,
+          "description": "[Experimental] Fraction of points sampled as PiPNN partition leaders.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_hash_plane_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 15,
+          "default": 12,
+          "description": "[Experimental] Directional hash bits in [1, 15] for PiPNN candidate reservoirs.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_reservoir_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 64,
+          "description": "[Experimental] Pre-pruning candidate reservoir slots per node in PiPNN.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_build_quantization_type": {
+          "type": "string",
+          "enum": ["fp32", "sq8_local", "rabitq"],
+          "default": "fp32",
+          "description": "[Experimental] Candidate-generation precision for CPU PiPNN builds.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_cng_reverse": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Enable L2-only Alpha-CNG pruning and reverse insertion in PiPNN.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_incremental_add": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Persist PiPNN partition state for float32 incremental Add.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_add_use_codes": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Use stored symmetric quantized codes during incremental PiPNN Add.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_adaptive_pruning": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Enable L2-only per-node adaptive alpha pruning during initial PiPNN build.",
+          "x-vsag-tier": 3
+        },
+        "pipnn_adaptive_pruning_adjust_step": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.06,
+          "description": "[Experimental] Alpha step size for pipnn_adaptive_pruning.",
+          "x-vsag-tier": 3
+        },
+        "adaptive_pruning": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Enable multi-pass L2 adaptive pruning on NSW bottom-layer construction.",
+          "x-vsag-tier": 3
+        },
+        "adaptive_pruning_adjust_step": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.06,
+          "description": "[Experimental] Alpha step delta for adaptive_pruning.",
+          "x-vsag-tier": 3
+        },
+        "adaptive_pruning_apply_to_reverse": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Apply adaptive L2 pruning to overflowing bottom-layer reverse neighbor lists.",
+          "x-vsag-tier": 3
+        },
+        "adaptive_pruning_apply_to_upper": {
+          "type": "boolean",
+          "const": false,
+          "default": false,
+          "description": "[Experimental] Reserved upper-layer adaptive pruning flag (true is rejected).",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_datacell": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Fuse flat in-memory bottom-graph neighbors and RaBitQ x+y split codes.",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_train_type": {
+          "type": "string",
+          "enum": ["kmeans", "e_means"],
+          "default": "kmeans",
+          "description": "[Experimental] Fused RaBitQ 16-centroid trainer (requires rabitq_fused_datacell=true).",
+          "x-vsag-tier": 3
+        },
+        "rabitq_fused_layout": {
+          "type": "string",
+          "enum": ["inline", "external_supplement"],
+          "default": "inline",
+          "description": "[Experimental] Fused RaBitQ storage layout (requires rabitq_fused_datacell=true).",
+          "x-vsag-tier": 3
+        },
+        "use_mci": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Build the Maximal Clique Index (MCI) companion for low-selectivity filtered KNN.",
+          "x-vsag-tier": 3
+        },
+        "mci_mcs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 200,
+          "description": "[Experimental] Candidate neighbor budget during MCI clique construction.",
+          "x-vsag-tier": 3
+        },
+        "mci_clique_max": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 50,
+          "description": "[Experimental] Minimum maximal-clique size retained by full MCI build.",
+          "x-vsag-tier": 3
+        },
+        "mci_alpha": {
+          "type": "number",
+          "minimum": 1.0,
+          "default": 1.2,
+          "description": "[Experimental] MCI clique expansion pruning factor (>= 1.0).",
+          "x-vsag-tier": 3
+        },
+        "mci_knng_source": {
+          "type": "string",
+          "enum": ["hgraph", "odescent"],
+          "default": "hgraph",
+          "description": "[Experimental] Source KNN graph for MCI clique extraction.",
+          "x-vsag-tier": 3
+        },
+        "mci_clique_activation_order": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Traverse MCI cliques in activation order during build.",
+          "x-vsag-tier": 3
+        },
+        "mci_clique_retirement_interval": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "[Experimental] Retire redundant cliques every N single-row Add calls (0 disables).",
+          "x-vsag-tier": 3
+        },
+        "mci_incremental_join_ratio_threshold": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.6,
+          "description": "[Experimental] Candidate-overlap ratio required to join an existing MCI clique during Add.",
+          "x-vsag-tier": 3
+        },
+        "mci_incremental_degree_min": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 50,
+          "description": "[Experimental] Positive floor on target MCI neighbor union size during incremental Add.",
+          "x-vsag-tier": 3
+        },
+        "mci_incremental_degree_n_divisor": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10000,
+          "description": "[Experimental] Point-count divisor in the incremental MCI degree target.",
+          "x-vsag-tier": 3
+        },
+        "mci_incremental_degree_mcs_divisor": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 2,
+          "description": "[Experimental] Cluster-size divisor in the incremental MCI degree target.",
+          "x-vsag-tier": 3
+        },
+        "mci_incremental_clique_max": {
+          "type": "integer",
+          "minimum": 2,
+          "default": 50,
+          "description": "[Experimental] Maximum clique size created during incremental MCI maintenance (>= 2).",
+          "x-vsag-tier": 3
+        },
+        "mci_delete_clique_size_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 30,
+          "description": "[Experimental] Clique-size threshold triggering MCI delete-repair bookkeeping.",
+          "x-vsag-tier": 3
+        },
+        "mci_delete_node_mct_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3,
+          "description": "[Experimental] Per-node clique-membership threshold for MCI delete-repair bookkeeping.",
+          "x-vsag-tier": 3
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              { "required": ["tq_chain"] },
+              { "required": ["mrle_dim"] }
+            ]
+          },
+          "then": {
+            "required": ["base_quantization_type"],
+            "properties": {
+              "base_quantization_type": { "const": "tq" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["rabitq_bits_per_dim_precise"]
+          },
+          "then": {
+            "required": [
+              "rabitq_bits_per_dim_base",
+              "base_quantization_type",
+              "precise_quantization_type",
+              "use_reorder"
+            ],
+            "properties": {
+              "base_quantization_type": { "enum": ["rabitq", "tq"] },
+              "precise_quantization_type": { "const": "rabitq" },
+              "use_reorder": { "const": true },
+              "rabitq_bits_per_dim_query": { "const": 32 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "deduplicate_storage": { "const": true }
+            },
+            "required": ["deduplicate_storage"]
+          },
+          "then": {
+            "required": ["support_duplicate"],
+            "properties": {
+              "support_duplicate": { "const": true }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "precise_io_type": { "const": "user_defined_io" }
+            },
+            "required": ["precise_io_type"]
+          },
+          "then": {
+            "required": ["precise_user_defined_io", "use_reorder"],
+            "properties": {
+              "use_reorder": { "const": true }
+            }
+          }
+        }
+      ]
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dtype", "metric_type", "dim"],
+      "description": "CreateIndex('hgraph', ...) JSON configuration envelope.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "dtype": {
+          "type": "string",
+          "enum": ["float32", "float16", "bfloat16", "int8"],
+          "description": "Dense input scalar type for HGraph.",
+          "x-vsag-tier": 1
+        },
+        "metric_type": {
+          "$ref": "common.schema.json#/$defs/metric_type"
+        },
+        "dim": {
+          "$ref": "common.schema.json#/$defs/dim"
+        },
+        "repr": {
+          "type": "string",
+          "const": "dense",
+          "description": "Optional record layout ('dense' for HGraph).",
+          "x-vsag-tier": 2
+        },
+        "extra_info_size": {
+          "$ref": "common.schema.json#/$defs/extra_info_size"
+        },
+        "use_old_serial_format": {
+          "$ref": "common.schema.json#/$defs/use_old_serial_format"
+        },
+        "lazy": {
+          "$ref": "common.schema.json#/$defs/lazy_wrapper"
+        },
+        "index_param": {
+          "$ref": "#/$defs/index_param"
+        }
+      }
+    },
+    "search_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ef_search"],
+      "description": "Runtime search parameters inside the 'hgraph' key (used by 'hgraph' and 'lazy_hgraph').",
+      "x-vsag-tier": 1,
+      "properties": {
+        "ef_search": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Required search candidate beam width (set >= topk for full beam exploration).",
+          "x-vsag-tier": 1
+        },
+        "enable_reorder": {
+          "$ref": "common.schema.json#/$defs/search_enable_reorder"
+        },
+        "factor": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Reorder pool multiplier; values > 1.0 cap reranked candidates at floor(topk * factor).",
+          "x-vsag-tier": 2
+        },
+        "hops_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Maximum graph expansion hops (ignored unless strictly greater than ef_search).",
+          "x-vsag-tier": 2
+        },
+        "early_stop": {
+          "$ref": "#/$defs/early_stop"
+        },
+        "use_extra_info_filter": {
+          "type": "boolean",
+          "default": false,
+          "description": "Evaluate query Filter predicates against stored extra_info bytes rather than IDs.",
+          "x-vsag-tier": 2
+        },
+        "skip_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.2,
+          "description": "Fraction of invalid-candidate filter checks skipped during filtered traversal.",
+          "x-vsag-tier": 2
+        },
+        "skip_strategy": {
+          "type": "string",
+          "enum": ["deterministic_accumulative", "random"],
+          "default": "deterministic_accumulative",
+          "description": "Scheduling mode for skip_ratio during filtered graph traversal.",
+          "x-vsag-tier": 2
+        },
+        "brute_force_threshold": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.0,
+          "description": "Filter ValidRatio() cutoff in [0.0, 1.0] below or at which HGraph switches to an exact flat scan.",
+          "x-vsag-tier": 1
+        },
+        "parallelism": {
+          "$ref": "common.schema.json#/$defs/search_parallelism"
+        },
+        "timeout_ms": {
+          "$ref": "common.schema.json#/$defs/search_timeout_ms"
+        },
+        "use_conjugate_graph_search": {
+          "type": "boolean",
+          "default": true,
+          "description": "Expand final candidates via the conjugate graph when built with use_conjugate_graph=true.",
+          "x-vsag-tier": 3
+        },
+        "search_no_lock": {
+          "type": "boolean",
+          "default": false,
+          "description": "Skip per-node read locks when parallelism=1 and the caller guarantees zero concurrent writes.",
+          "x-vsag-tier": 2
+        },
+        "rabitq_one_bit_search": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable RaBitQ filter-plane traversal and lower-bound screening.",
+          "x-vsag-tier": 1
+        },
+        "rabitq_rerank_candidates": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "[Experimental] Hard cap on full-code evaluations per query for external_supplement fused RaBitQ.",
+          "x-vsag-tier": 3
+        },
+        "rabitq_error_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Per-query positive override for the RaBitQ lower-bound error multiplier.",
+          "x-vsag-tier": 2
+        },
+        "use_pathseer": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Enable two-hop PathSeer filtered KNN traversal.",
+          "x-vsag-tier": 3
+        },
+        "use_mci": {
+          "type": "boolean",
+          "default": true,
+          "description": "[Experimental] Enable MCI companion routing on MCI-enabled HGraph indexes.",
+          "x-vsag-tier": 3
+        },
+        "hgraph_valid_ratio_threshold": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.05,
+          "description": "[Experimental] Filter ValidRatio() cutoff in [0.0, 1.0] below which ID-filtered KNN routes to MCI.",
+          "x-vsag-tier": 3
+        },
+        "use_hybrid_traversal": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Jointly expand HGraph neighbors and MCI cliques in one traversal.",
+          "x-vsag-tier": 3
+        },
+        "hybrid_vob": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.0,
+          "description": "[Experimental] Non-negative virtual out-degree budget bounding MCI expansion in hybrid traversal.",
+          "x-vsag-tier": 3
+        },
+        "hybrid_filter_cost_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 1.0,
+          "description": "[Experimental] Relative cost weight of one filter evaluation versus one distance computation.",
+          "x-vsag-tier": 3
+        },
+        "mci_packed_filter": {
+          "type": "boolean",
+          "default": true,
+          "description": "[Experimental] Evaluate MCI filter predicates over packed candidate blocks.",
+          "x-vsag-tier": 3
+        },
+        "mci_batch_distance": {
+          "type": "boolean",
+          "default": true,
+          "description": "[Experimental] Compute MCI distances in SIMD batches.",
+          "x-vsag-tier": 3
+        },
+        "mci_activation_cap": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "[Experimental] Maximum MCI cliques activated per query (0 means unlimited).",
+          "x-vsag-tier": 3
+        },
+        "mci_hops_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 4294967295,
+          "description": "[Experimental] Maximum hop count during the MCI routing phase.",
+          "x-vsag-tier": 3
+        },
+        "mci_expansion_idle_window": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "[Experimental] Stop MCI expansion after N consecutive non-improving candidates (0 disables).",
+          "x-vsag-tier": 3
+        },
+        "mci_seed_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.1,
+          "description": "[Experimental] Non-negative multiplier on sqrt(N) for the baseline MCI seed budget.",
+          "x-vsag-tier": 3
+        },
+        "mci_seed_coverage": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 1.0,
+          "description": "[Experimental] Fraction of valid IDs targeted during MCI seeding when within mci_seed_max_count.",
+          "x-vsag-tier": 3
+        },
+        "mci_seed_max_count": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 32768,
+          "description": "[Experimental] Maximum valid-set size eligible for mci_seed_coverage (0 means unlimited).",
+          "x-vsag-tier": 3
+        }
+      }
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hgraph"],
+      "description": "Search JSON envelope for 'hgraph' and 'lazy_hgraph'.",
+      "x-vsag-tier": 1,
+      "properties": {
+        "threshold": {
+          "$ref": "common.schema.json#/$defs/search_threshold"
+        },
+        "hgraph": {
+          "$ref": "#/$defs/search_params"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/build"
+}

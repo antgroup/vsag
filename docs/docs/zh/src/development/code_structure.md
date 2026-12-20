@@ -1,32 +1,48 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # 代码目录结构
 
-VSAG 项目代码处于快速迭代中，目录组织并不完美，这里仅对当前目录的功能划分做简要介绍。
+本页说明 VSAG 仓库的顶层目录、C++ 核心子系统划分以及默认构建产物目录。
 
 ## 项目结构
 
-- `.circleci/`：CircleCI 配置文件；
-- `.github/`：GitHub 配置文件，包括 CI、Issue 模版、代码 Owner 等；
-- `cmake/`：CMake 工具函数，例如检测编译平台的指令集支持；
-- `docker/`：构建 CI 的 Dockerfile 以及用于二进制分发的 Dockerfile；
-- `docs/`：设计文档、用户文档（含本站点源）和博客文章；
-- `examples/`：C++、Python、TypeScript 的示例代码；
-- `extern/`：第三方库，以 CMake 的方式从 GitHub 下载和集成；
-- `include/`：公开头文件，对外稳定 API 都位于此目录；
-- `python/`：`pyvsag`，基于 cffi 的纯 Python 层及 wheel 打包脚本；
-- `typescript/`：Node.js / TypeScript 绑定及对应 npm 包源代码；
-- `scripts/`：一些有用的工具脚本，例如安装依赖、计算代码覆盖率等；
-- `src/`：核心源代码和单元测试（`*_test.cpp`）；
-- `tests/`：功能测试用例；
-- `tools/`：相关工具，包括索引性能测试和兼容性检查工具。
+| 路径 | 内容说明 |
+| --- | --- |
+| `include/vsag/` | 对外稳定的 C++17 与 C ABI 公开头文件（`index.h`、`engine.h`、`dataset.h`、`resource.h`、`constants.h`、`vsag_c_api.h`） |
+| `src/` | 核心 C++ 实现及同目录单元测试（`*_test.cpp`） |
+| `tests/` | Catch2 功能测试、回归测试、兼容性测试，以及 C、Python、Node.js 测试套件 |
+| `examples/cpp/` | 可直接运行的 C++ 示例 |
+| `examples/python/` | 可直接运行的 Python 示例 |
+| `python/` | `pyvsag` Python 包（基于 cffi 的绑定层与 wheel 打包脚本） |
+| `typescript/`、`node_bindings/` | Node.js / TypeScript 绑定（npm 包 `vsag`） |
+| `lite/` | 独立的 C++17 `VSAG Lite` 子集 |
+| `tools/` | 评测与兼容性工具（`eval_performance`、`check_compatibility`） |
+| `extern/` | 第三方依赖的 CMake 集成定义（非依赖变更请勿修改） |
+| `cmake/`、`scripts/`、`docker/` | CMake 模块、构建/测试/发布辅助脚本与容器镜像定义 |
+| `docs/` | 网站文档源（`docs/docs/{en,zh}/src/`）、博客、JSON Schema 与协作规范 |
 
-## 核心源代码
+## 核心源代码（`src/`）
 
-- `src/*.cpp`：各种公共功能代码实现，包括内存分配器、线程池等；
-- `src/algorithm/`：索引算法目录；
-- `src/data_cell/`：data cell 是数据的逻辑单元，索引算法依赖于 data cell；
-- `src/impl/`：一些功能和算子的实现，例如图结构增强、k-means 聚类等；
-- `src/index/`：索引层实现，和 algorithm 目录相互配合；
-- `src/io/`：数据 IO 实现，包括基于内存访问数据和基于磁盘访问数据的方法；
-- `src/quantization/`：量化方法，当前支持 SQ4/SQ8、PQ、RaBitQ 等量化方式；
-- `src/simd/`：指令集加速模块，根据运行平台自动选择最快的距离计算方法；
-- `src/utils/`：工具函数目录。
+- **`src/index/` 与 `src/algorithm/`**：公开 `Index` 适配层（`IndexImpl<T>`）与具体索引算法（`hgraph`、`ivf`、`sindi_v2`、`simq`、`pyramid`、`lazy_hgraph`、`brute_force`、`warp` 及旧版 `sindi`）。
+- **`src/datacell/`**：图结构、倒排桶、量化编码、属性与 extra info 的模块化存储单元。
+- **`src/quantization/`**：量化器（`fp32`、`fp16`、`bf16`、`sq8`、`sq8_uniform`、`sq4_uniform`、`rabitq`、`pq`、`pqfs`、`saq`）与向量变换。
+- **`src/simd/`**：面向 x86_64 与 AArch64 的运行时指令集分发与距离算子。
+- **`src/attr/` 与 `src/impl/`**：属性倒排索引、过滤求值、内存分配器、线程池、聚类与图辅助算子。
+- **`src/io/` 与 `src/storage/`**：内存与磁盘 IO 后端（`memory_io`、`buffer_io`、`async_io`、`uring_io`）及序列化读写流。
+- **`src/factory/`**：索引注册表、公共参数解析与工厂创建入口。
+
+## 命名与目录约定
+
+- 公开 C++ API 放在 `include/vsag/`，统一使用 `vsag` 命名空间。
+- 实现代码放在 `src/`，除特殊模块外同样位于 `vsag` 命名空间，源文件统一使用 `.cpp` 后缀（不使用 `.cc`）。
+- 代码格式、命名与静态检查规则见 [C++ 编码指南](coding_style.md)。
+
+## 构建产物目录
+
+- `make debug`、`make dev`、`make test`、`make asan` 和 `make tsan` 默认输出到 `build/`（`DEBUG_BUILD_DIR`）。
+- `make release` 默认输出优化后的库与二进制文件到 `build-release/`（`RELEASE_BUILD_DIR`）。
+- `make pyvsag` 将构建好的 Python wheel 写入 `wheelhouse/`。

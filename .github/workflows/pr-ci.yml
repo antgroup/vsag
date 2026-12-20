@@ -680,9 +680,31 @@ jobs:
               const {data: pr} = await github.rest.pulls.get({
                 owner: 'antgroup', repo: 'vsag', pull_number: eventPR.number
               });
-              if (pr.state !== 'open' || pr.base.repo.full_name !== 'antgroup/vsag' ||
-                  pr.head.sha !== eventPR.head.sha || pr.base.sha !== eventPR.base.sha) {
-                return fallback('closed PR or stale event');
+              if (pr.state !== 'open') {
+                return fallback('PR is not open');
+              }
+              if (pr.base?.repo?.full_name !== 'antgroup/vsag' ||
+                  eventPR.base?.repo?.full_name !== 'antgroup/vsag') {
+                return fallback('target repository changed or missing');
+              }
+              if (!eventPR.base.ref || pr.base.ref !== eventPR.base.ref) {
+                return fallback('target branch changed or missing');
+              }
+              const isSha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
+              if (![eventPR.head?.sha, pr.head?.sha, eventPR.base.sha, pr.base.sha].every(isSha)) {
+                return fallback('missing or invalid head or base SHA');
+              }
+              if (pr.head.sha !== eventPR.head.sha) {
+                return fallback(`PR head changed (event=${eventPR.head.sha}, live=${pr.head.sha})`);
+              }
+              // Approval can rerun the original event after main advances. Keep the
+              // tested merge and let Team verify its workflow digests as usual.
+              if (pr.base.sha !== eventPR.base.sha) {
+                const bases = `event=${eventPR.base.sha}, live=${pr.base.sha}`;
+                if (pr.base.ref !== 'main') {
+                  return fallback(`non-main base changed (${bases})`);
+                }
+                core.info(`main base changed (${bases}) with unchanged PR head ${pr.head.sha}. Checking Team policy.`);
               }
               // Resolve main once; both policy files must come from this trusted commit.
               stage = 'resolve main';

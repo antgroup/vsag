@@ -1,45 +1,34 @@
-# Scalar Quantization (SQ4 / SQ8)
+<!-- vsag-doc
+tier: 1
+category: quantizer
+status: recommended
+languages: cpp, python
+-->
 
-`sq8` and `sq4` are **per-dimension scalar quantizers**: each coordinate is
-mapped from `float32` to an 8-bit (`sq8`) or 4-bit (`sq4`) integer using a
-per-dimension `[min, max]` range learned during training. They share the
-same implementation, parameterized by bit width, in
-`src/quantization/scalar_quantization/scalar_quantizer.cpp` and
-`scalar_quantizer_parameter.h`.
+# Scalar Quantization (SQ8)
 
-Both encoders select the nearest reconstruction level within the trained range.
-Half steps round to the higher code. For example, a scaled level of 7.5 encodes as 8.
+`sq8` maps each vector coordinate independently from floating point to an 8-bit unsigned integer using per-dimension `[min, max]` bounds learned during training. It cuts vector code storage by 4x relative to [`fp32`](fp32.md) while adapting to heterogeneous coordinate scales across dimensions.
 
-For SIMD-friendlier variants with a **global** `[min, max]`, see
-[Scalar Uniform](sq_uniform.md).
+| Capability | Value |
+| --- | --- |
+| `base_quantization_type` | `"sq8"` (also valid as `precise_quantization_type`; Tier 3 variants: `"sq4"`, `"sq8_local"`, `"sq4_local"`) |
+| Tier / Status | Tier 1 — Recommended default (`sq8`) |
+| Bits per dim | `8` (`dim` bytes per vector, plus `8 * dim` bytes shared range metadata) |
+| Needs training | Yes (`NEED_TRAIN` is `true` for `sq8` / `sq4`; `false` for `sq8_local` / `sq4_local`) |
+| Supported metrics | `l2`, `ip`, `cosine` |
+| Supported indexes | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `brute_force` |
+| Recommended reorder pairing | `use_reorder: true` with `precise_quantization_type: "fp16"` or `"fp32"` (optional when standalone `sq8` recall suffices) |
 
-![Scalar Quantization: map a coordinate into one of 2^b bins on its per-dim range](../figures/quantization/sq-axis.svg)
+## When to choose
 
-## SQ4 vs SQ8 at a glance
+- **Choose `sq8`** as the general-purpose 4x compression default when vector coordinates have uneven value spans across dimensions (such as unnormalized features or anisotropic embeddings).
+- **Choose [SQ8 Uniform](sq_uniform.md)** (`"sq8_uniform"`) when dimensions share a similar range (`cosine`-normalized vectors or outputs of a [Transform Quantizer](quantization_transform.md) rotation) and you want faster integer-domain SIMD throughput.
+- **Choose [SQ4 Uniform](sq_uniform.md)** (`"sq4_uniform"`) with `sq4_uniform_trunc_rate` and `use_reorder: true` when memory budgets require 8x compression (`0.5` bytes/dim).
+- **Choose [FP16](fp16_bf16.md)** when training-free ingestion or 16-bit floating-point precision outweighs saving 1 byte per dimension.
 
-| Type | Bits / dim | Memory vs fp32 | Typical accuracy | Notes |
-| --- | --- | --- | --- | --- |
-| `sq8` | 8 | ~1/4 | minor recall loss | General memory-saving baseline |
-| `sq4` | 4 | ~1/8 | noticeable loss without reorder | Aggressive compression; pair with `use_reorder: true` |
+## Canonical JSON example
 
-The training is per-dimension `min`/`max`, so heavy-tailed coordinates can
-waste code bits. If your data is anisotropic, consider either
-[Scalar Uniform](sq_uniform.md) or a [Transform Quantizer](../advanced/quantization_transform.md)
-chain like `"rom, sq8_uniform"` to rotate first.
-
-## Memory cost (codes only)
-
-- `sq8`: `dim` bytes per vector.
-- `sq4`: `ceil(dim / 2)` bytes per vector.
-
-There is also a small per-dimension range table (`8 × dim` bytes,
-amortized across all vectors).
-
-## Parameters
-
-Neither `sq8` nor `sq4` has quantizer-specific JSON parameters today
-(`scalar_quantizer_parameter.h:36-58`). The bit width is selected by the
-`type` string alone.
+Pair `sq8` traversal codes with an `fp16` (or `fp32`) precise reranking store on [HGraph](../indexes/hgraph.md):
 
 ```json
 {
@@ -48,50 +37,88 @@ Neither `sq8` nor `sq4` has quantizer-specific JSON parameters today
     "dim": 128,
     "index_param": {
         "base_quantization_type": "sq8",
-        "max_degree": 32,
-        "ef_construction": 300,
         "use_reorder": true,
-        "precise_quantization_type": "fp32"
+        "precise_quantization_type": "fp16",
+        "max_degree": 32,
+        "ef_construction": 300
     }
 }
 ```
 
-Replace `"sq8"` with `"sq4"` for 4-bit codes.
+### C++17 snippet
 
-## Training
+```cpp
+#include <vsag/vsag.h>
 
-`NEED_TRAIN` is set. Training collects per-dimension `min` / `max` from a
-sample of the input vectors. Calling `Build(base)` trains internally; on
-indexes that require an explicit `Train` (some IVF flows), call it before
-`Add`. See [Build and Train](../advanced/build_and_train.md).
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-## Metric compatibility
+int main() {
+    constexpr int64_t dim = 128;
+    constexpr int64_t num_vectors = 512;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((i + d) % 37) * 0.05F;
+        }
+    }
 
-For `sq8` and `sq4`, `l2`, `ip`, `cosine` are all supported. Distances are computed by decoding
-the integer codes back to per-dimension scaled floats.
+    const std::string params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128,
+        "index_param": {
+            "base_quantization_type": "sq8",
+            "use_reorder": true,
+            "precise_quantization_type": "fp16",
+            "max_degree": 32,
+            "ef_construction": 200
+        }
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
 
-## When to choose `sq8` vs `sq4`
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())
+        ->Float32Vectors(vectors.data())->Owner(false);
+    index->Build(base);
 
-- **`sq8`**: default memory-saving choice for graph indexes (HGraph,
-  Pyramid) when ~4× memory reduction is the target. Recall loss is small
-  enough that `use_reorder` is often optional, but enabling it with
-  `precise_quantization_type: "fp32"` is the safest setup.
-- **`sq4`**: choose when memory is tight and you can afford a precise
-  reorder store. Almost always pair with `use_reorder: true`.
-- Pick `sq*_uniform` instead when the data is roughly homogeneous across
-  dimensions; the uniform variants have higher SIMD throughput.
-- For heavy-tailed / anisotropic data, prefer a [Transform Quantizer](../advanced/quantization_transform.md)
-  chain that rotates before quantization.
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    auto res = index->KnnSearch(query, 5, R"({"hgraph": {"ef_search": 64}})").value();
+    std::cout << "top-1 id=" << res->GetIds()[0] << "\n";
+    return 0;
+}
+```
 
-## Related pages
+## Parameters
 
-- [Scalar Uniform (SQ4 / SQ8 Uniform)](sq_uniform.md)
-- [Transform Quantizer](../advanced/quantization_transform.md)
-- [Quantization overview](./)
+`sq8` accepts no quantizer-specific JSON parameters. Select it via `"base_quantization_type": "sq8"` or `"precise_quantization_type": "sq8"`.
 
-## Local SQ4 / SQ8 (float32 L2, IP and cosine)
+## How it works
 
-HGraph accepts `sq4_local` and `sq8_local` as `base_quantization_type`, or as `precise_quantization_type` with `use_reorder: true`. Both support dense float32 L2, IP and cosine. For example, use RaBitQ traversal with local SQ4 reranking:
+![Scalar Quantization: map a coordinate into one of 2^b bins on its per-dim range](../figures/quantization/sq-axis.svg)
+
+During training, `sq8` scans sampled input vectors (normalized first when `metric_type` is `"cosine"`) to record a separate `[min_i, max_i]` interval for every dimension `i`. At ingestion, each coordinate is linearly scaled onto `[0, 255]`, rounded to the nearest integer (half-steps round upward), and stored in `dim` contiguous bytes per vector. During search, SIMD kernels reconstruct scaled floating-point coordinates from the shared `8 * dim`-byte range table to evaluate `l2` or `ip` distances against the `float32` query. Keeping independent bounds per dimension preserves full 256-level resolution on narrow-range coordinates alongside wide-range coordinates, trading slightly more decode arithmetic than [`sq8_uniform`](sq_uniform.md) for higher unrotated accuracy.
+
+## Constraints and pitfalls
+
+- **Training lifecycle:** `NEED_TRAIN` is `true`. `Build` trains automatically on the input batch; if you populate an empty index via `Add`, call `Train` on a representative sample first (see [Build vs. Train and Add](../scenarios/index_lifecycle.md#build-and-train)).
+- **Outlier sensitivity:** extreme heavy-tailed coordinates widen `[min_i, max_i]` without clipping, coarsening interior bins on that axis. For heavy-tailed vectors, rotate first with a [Transform Quantizer](quantization_transform.md) chain such as `"rom, sq8_uniform"`.
+
+## Experimental and legacy variants (Tier 3)
+
+### Per-dimension SQ4 (`sq4`) `[Experimental]`
+
+`"sq4"` applies the same per-dimension `[min_i, max_i]` grid at 4 bits per coordinate (`16` levels, `ceil(dim / 2)` bytes per vector, `NEED_TRAIN: true`) across `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, and `brute_force`. Because `"sq4"` has no outlier truncation parameter, quantization distortion is noticeably higher than 8-bit codes; always pair `"sq4"` with `use_reorder: true`, or prefer Tier 2 [`"sq4_uniform"`](sq_uniform.md) (`sq4_uniform_trunc_rate`).
+
+<a id="local-sq4--sq8-float32-l2-ip-and-cosine"></a>
+### Local per-vector SQ4 / SQ8 (`sq4_local`, `sq8_local`) `[Experimental]`
+
+`"sq8_local"` and `"sq4_local"` compute an independent `[min, max]` range per stored vector rather than training shared per-dimension bounds. They are supported on `hgraph`, `lazy_hgraph`, `pyramid`, and `brute_force` with `dtype: "float32"` and `metric_type` in `{"l2", "ip", "cosine"}` — either as `base_quantization_type` or as a compact lossy `precise_quantization_type` with `use_reorder: true`:
 
 ```json
 {
@@ -108,41 +135,20 @@ HGraph accepts `sq4_local` and `sq8_local` as `base_quantization_type`, or as `p
 }
 ```
 
-Replace `sq4_local` with `sq8_local` for eight-bit precision. Direct search uses, for example, `base_quantization_type: "sq8_local"` and `use_reorder: false`. Existing optional FP32 reranking remains available; local reranking does not add a hidden FP32 store or third reranking stage. The name `precise_quantization_type` does not guarantee exact distances: both local stores are lossy, and SQ4's coarser levels can reduce recall substantially. Choose precision and search settings using your own data.
+| Type | Marker | Levels | Record layout and payload | Bytes per vector |
+| --- | --- | --- | --- | --- |
+| `"sq8_local"` | `[Experimental]` | `256` | 4-byte `float32` `min`, 4-byte `float32` `scale`, then `dim` unsigned bytes | `dim + 8` |
+| `"sq4_local"` | `[Experimental]` | `16` | 4-byte `float32` `min`, 4-byte `float32` `scale`, then packed low/high nibbles | `ceil(dim / 2) + 8` |
 
-### Design and layout
+Caller contract for `sq8_local` and `sq4_local`:
 
-Each vector stores its own FP32 minimum `m` and FP32 scale `s = (max - min) / (2^bits - 1)`. Offsets 0–3 contain `m`, offsets 4–7 contain `s`, and codes start at offset 8. There is no padding or record alignment requirement.
+- **Training-free:** `NEED_TRAIN` is `false`; each vector computes its own `min` and `scale = (max - min) / (2^bits - 1)` during encoding, while queries remain `float32`.
+- **Input validation:** requires `dtype: "float32"` and finite coordinates (`NaN`, `Inf`, non-`float32` `dtype`, and `tq` transform wrappers are rejected). Constant vectors encode with zero `scale` and zero codes.
+- **Metric semantics:** `l2` scores squared Euclidean distance against reconstructed coordinates; `ip` scores `1 - dot(query, decoded)`; `cosine` normalizes database vectors before encoding and queries before scoring (`1 - dot`) without renormalizing decoded vectors.
+- **Persistence and `Tune`:** serialized snapshots preserve base and precise local stores; `Index::Tune` can build local stores only when raw vectors or `fp32` codes are retained. Because local stores are lossy (especially 16-level `sq4_local`), benchmark recall on your own dataset before production use.
 
-| Type | Levels | Code payload | Bytes per vector |
-| --- | --- | --- | --- |
-| `sq8_local` | 256 | One unsigned byte per component | `dim + 8` |
-| `sq4_local` | 16 | Even component in low nibble, odd component in high nibble | `ceil(dim / 2) + 8` |
+## Related pages
 
-For odd SQ4 dimensions the unused high nibble is zero. Code storage is `N * bytes_per_vector`, excluding graph, IDs, allocator capacity and optional other stores. Each query computer uses `4 * dim` scratch bytes. Cosine encoding additionally uses a temporary `4 * dim` normalization buffer.
-
-Encoding rounds `(x - m) / s` to the nearest integer (half steps round upward) and clamps to [0, 255] or [0, 15]. Constant vectors use zero scale and zero codes. Decode reconstructs `m + s * code` with fused rounding (and finite endpoint clamping). Unlike `sq8` / `sq4`, ranges are per vector rather than trained per coordinate. Unlike uniform SQ, queries remain FP32.
-
-### Metric definitions and normalization
-
-- **L2:** squared Euclidean distance between the FP32 query and reconstructed database vector. Code-to-code distance reconstructs both operands independently.
-- **IP:** `1 - dot(query, decoded_vector)`, retaining original magnitudes. Code-to-code uses `1 - dot(decoded_a, decoded_b)`. Both minimum offsets contribute to the dot product.
-- **Cosine:** the quantizer applies the same `Normalize` routine as existing `ScalarQuantizer` to original database vectors before encoding, and to the FP32 query before ADC. Distance is then `1 - dot`, as above. Decoded vectors are not renormalized; quantization can change their norm, so results need not lie exactly in [0, 2]. Zero vectors remain zero; their cosine distance to any vector is 1.
-
-HGraph passes the original vectors to these stores; the quantizer owns cosine normalization. The shared FP32 normalization semantics also apply to extreme values: norm overflow may produce zero normalized components, and underflow/denormal handling may preserve tiny components. This feature does not redefine the established normalization policy.
-
-### Numeric and training contract
-
-Other input dtypes and transform wrappers around local SQ are rejected. Negative and constant vectors are supported; encoding and query processing reject NaN and infinity. Range calculation uses double intermediates. Extreme finite records use a double-intermediate distance fallback, with reconstructed values clamped to finite FP32 endpoints. Distances outside the FP32 range can be infinite. Tiny ranges may round the FP32 scale to zero and are subject to platform denormal handling. SIMD results agree within floating-point tolerance, not necessarily bit for bit.
-
-Dimensions from 1 to `INT_MAX`, odd dimensions and unaligned records are supported. Shared kernels cover scalar, SSE, AVX, AVX2, AVX512 and NEON paths; SVE uses the scalar fallback. SSE/AVX reconstruct lanes scalarly with fused rounding before SIMD accumulation so that ADC agrees with the public decoder. Native ARM execution was unavailable for this change's local validation.
-
-There are no learned shared bounds or extra parameters. `Train` / `ReTrain` complete without consuming samples; encoding computes each vector's metadata. HGraph reports `NEED_TRAIN` as false when either local type is the base store. HGraph's normal Build/Train lifecycle still applies.
-
-### Persistence and Tune
-
-Existing `sq8`, `sq4`, `sq8_uniform`, defaults and their formats are unchanged.
-
-The local types require readers that support them. Records and quantizer metadata use existing native binary conventions, not a new cross-endian format. Loading validates dimension, metric and record length. HGraph serialization preserves base and precise stores, including RaBitQ plus either local quantizer. Tune can create them from retained raw data or FP32 codes; lossy local codes alone cannot supply a later precision-changing Tune. Existing `ignore_reorder`, `reorder_source` and Tune restrictions remain applicable.
-
-No broad recall/throughput benchmark campaign accompanies this change.
+- [Quantization overview](./)
+- [Scalar Uniform Quantization (SQ8 / SQ4 Uniform)](sq_uniform.md)
+- [Transform Quantizer (TQ)](quantization_transform.md)

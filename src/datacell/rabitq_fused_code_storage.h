@@ -50,6 +50,7 @@ struct RaBitQFusedCodeView {
     const uint8_t* supplement_code{nullptr};
     uint32_t cluster_id{0};
     std::shared_ptr<ByteBuffer> owned_supplement{};
+    std::shared_ptr<ByteBuffer> owned_filter{};
 
     [[nodiscard]] bool
     HasSupplement() const {
@@ -106,6 +107,16 @@ public:
     [[nodiscard]] virtual bool
     GetFusedFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
         return GetFusedCodeView(id, view);
+    }
+
+    // Only distance evaluation may consume physical filters. Codec callers use planes.
+    virtual bool
+    UsesLanePacking() const {
+        return false;
+    }
+    virtual bool
+    GetScoringFilterView(InnerIdType id, RaBitQFusedCodeView& view) const {
+        return GetFusedFilterView(id, view);
     }
 
     // The caller retains the storage read lock for the lifetime of these views.

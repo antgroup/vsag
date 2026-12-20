@@ -166,14 +166,14 @@ private:
 };
 
 void
-FourSlotBudget(SearchExecutionContext& context) {
-    auto pool = Engine::CreateThreadPool(3);
+SetSlotBudget(SearchExecutionContext& context, uint32_t slots) {
+    auto pool = Engine::CreateThreadPool(slots - 1);
     if (!pool.has_value()) {
         throw std::runtime_error("test worker startup failed");
     }
     context.pool = std::make_shared<SafeThreadPool>(pool.value());
-    context.slots = 4;
-    context.limit = 3;
+    context.slots = slots;
+    context.limit = slots - 1;
 }
 
 void
@@ -186,21 +186,36 @@ SameResults(const DatasetPtr& actual, const DatasetPtr& expected) {
 }
 }  // namespace
 
-TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
-          "[ut][SINDIV2][SINDIV2Parallel]") {
+namespace {
+void
+CheckPartitionScores(bool extension) {
     const auto quantization = GENERATE(SparseValueQuantizationType::FP32,
                                        SparseValueQuantizationType::FP16,
                                        SparseValueQuantizationType::SQ8);
     const bool reorder = GENERATE(false, true);
     const uint32_t workers = GENERATE(0U, 3U);
+    const auto release = GENERATE(SearchExecutionRelease::PHASE, SearchExecutionRelease::TASK);
+    const bool fair = GENERATE(false, true);
+    const bool remap = GENERATE(false, true);
+
+    // Keep both release policies under contention, plus the FP16 fallback and SQ8 worker paths.
+    const bool representative =
+        (quantization == SparseValueQuantizationType::FP32 && !reorder && workers == 3 && fair &&
+         !remap) ||
+        (quantization == SparseValueQuantizationType::FP16 && reorder && workers == 0 &&
+         release == SearchExecutionRelease::PHASE && !fair && remap) ||
+        (quantization == SparseValueQuantizationType::SQ8 && reorder && workers == 3 &&
+         release == SearchExecutionRelease::TASK && !fair && remap);
+    if (representative == extension) {
+        return;
+    }
+    CAPTURE(quantization, reorder, workers, release, fair, remap);
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     IndexCommonParam common;
     common.allocator_ = allocator;
     common.metric_ = MetricType::METRIC_TYPE_IP;
     common.dim_ = 3;
-    const auto release = GENERATE(SearchExecutionRelease::PHASE, SearchExecutionRelease::TASK);
     common.search_resources_ = std::make_shared<SearchExecutionContext>(workers, release);
-    const bool fair = GENERATE(false, true);
     common.search_resources_->fair_backfill = fair;
     auto parameters = std::make_shared<SINDIV2Parameter>();
     parameters->term_id_limit = 8;
@@ -208,7 +223,7 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
     parameters->immutable = true;
     parameters->doc_prune_ratio = 0.0F;
     parameters->use_reorder = reorder;
-    parameters->remap_term_ids = GENERATE(false, true);
+    parameters->remap_term_ids = remap;
     parameters->rerank_type = "fp16";
     parameters->use_quantization = quantization != SparseValueQuantizationType::FP32;
     parameters->sparse_value_quant_type = quantization;
@@ -278,15 +293,27 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
             REQUIRE(std::stoull(admission[2]) ==
                     (release == SearchExecutionRelease::TASK ? std::stoull(admission[3]) - 1 : 0));
         }
-        REQUIRE(admission[4] == (workers == 0 ? "true" : "false"));
-        REQUIRE(admission[5] == "false");
+        // Without a pool the executor requests only the caller, even on a one-slot host.
+        const auto helpers = std::min(workers, common.search_resources_->slots - 1);
+        REQUIRE(admission[4] == (helpers == 0 ? "true" : "false"));
+        const bool cpu_limited = helpers != 0 && p - 1 > helpers;
+        REQUIRE(admission[5] == (cpu_limited ? "true" : "false"));
         REQUIRE(filter->counters->leases.load() == 0);
         REQUIRE(common.search_resources_->busy == 0);
         REQUIRE(common.search_resources_->callers == 0);
     }
+    SECTION("three CPU slots limit a four-way request without changing scores") {
+        if (workers != 0) {
+            SetSlotBudget(*common.search_resources_, 3);
+            auto filter = std::make_shared<IndependentFilter>();
+            const auto result = index.KnnSearch(query, 5, request(4, 0), filter);
+            SameResults(result, serial);
+            REQUIRE(result->GetStatistics({"sindi_v2_cpu_limited"})[0] == "true");
+        }
+    }
     SECTION("initially single-slot query acquires helpers after resources return") {
         if (fair && workers != 0) {
-            FourSlotBudget(*common.search_resources_);
+            SetSlotBudget(*common.search_resources_, 4);
             auto blocker = std::make_unique<SearchExecutionReservation>(*common.search_resources_);
             blocker->extra = common.search_resources_->TryReserve(3);
             REQUIRE(blocker->extra == 3);
@@ -322,7 +349,7 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
     }
     SECTION("bounded filters remain available to another CPU-starved caller") {
         if (fair && workers != 0) {
-            FourSlotBudget(*common.search_resources_);
+            SetSlotBudget(*common.search_resources_, 4);
             auto blocker = std::make_unique<SearchExecutionReservation>(*common.search_resources_);
             blocker->extra = common.search_resources_->TryReserve(3);
             REQUIRE(blocker->extra == 3);
@@ -369,7 +396,7 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
     SECTION("filter lease return refills a caller without another CPU event") {
         if (fair && workers != 0) {
             const bool nested = GENERATE(false, true);
-            FourSlotBudget(*common.search_resources_);
+            SetSlotBudget(*common.search_resources_, 4);
             auto blocker = std::make_unique<SearchExecutionReservation>(*common.search_resources_);
             blocker->extra = common.search_resources_->TryReserve(3);
             REQUIRE(blocker->extra == 3);
@@ -605,6 +632,18 @@ TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
             REQUIRE(actual->GetStatistics({"sindi_v2_granted_slots"})[0] == "1");
         }
     }
+}
+
+}  // namespace
+
+TEST_CASE("SINDIV2 partitions preserve scores when every local candidate fits",
+          "[ut][SINDIV2][SINDIV2Parallel][test_tier]") {
+    CheckPartitionScores(false);
+}
+
+TEST_CASE("SINDIV2 partition score configuration extension",
+          "[ut][SINDIV2][SINDIV2Parallel][test_tier][nightly_matrix]") {
+    CheckPartitionScores(true);
 }
 
 TEST_CASE("SINDIV2 partition options validate ratio and width",

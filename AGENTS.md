@@ -100,6 +100,7 @@ Full build and environment details: [`docs/agents/build-and-test.md`](docs/agent
 | Drafting & submitting GitHub issues (`/create-issue`) | [`docs/agents/filing-issues.md`](docs/agents/filing-issues.md) |
 | Community/team CI routing, activation, rollback | [`docs/agents/ci-routing.md`](docs/agents/ci-routing.md) |
 | Repository / docs map | [`docs/agents/docs-map.md`](docs/agents/docs-map.md) |
+| User-facing docs style, tiering, metadata, page templates | [`docs/agents/docs-style-guide.md`](docs/agents/docs-style-guide.md) |
 
 ## How To Research The Project
 

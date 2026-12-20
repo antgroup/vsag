@@ -1,3 +1,9 @@
+<!-- vsag-doc
+tier: 3
+category: project
+status: specialized
+-->
+
 # 贡献者列表
 
 以下是 VSAG 项目的贡献者（更新于 2026-11-30），按照第一次贡献的时间排序：

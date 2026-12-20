@@ -210,7 +210,8 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
             split_codes->OneBitCodeSize(),
             split_codes->SupplementCodeSize(),
             common_param,
-            hgraph_param->external_fused_supplement ? split_codes : nullptr);
+            hgraph_param->external_fused_supplement ? split_codes : nullptr,
+            split_codes->FusedFilterBits() == 3 and split_codes->FusedSupplementBits() == 5);
         split_codes->AttachFusedCodeStorage(rabitq_fused_datacell_.get());
         this->bottom_graph_ = rabitq_fused_datacell_;
     } else {
