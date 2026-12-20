@@ -398,12 +398,18 @@ TEST_CASE("Tiered supports real disk reordering and search-time opt-out", "[ut][
     REQUIRE(!std::filesystem::exists(path));
 }
 
-TEST_CASE("Tiered DMQ8 reranks in memory and uses full queries", "[ut][SindiTiered]") {
+TEST_CASE("Tiered reranks in memory using the full query", "[ut][SindiTiered]") {
     const auto adaptive = GENERATE(false, true);
-    Json opts{{"adaptive", adaptive}, {"use_reorder", true}, {"rerank_type", "dmq8"}};
-    if (adaptive) {
+    const std::string type = GENERATE("dmq8", "fp16", "fp32");
+    CAPTURE(type, adaptive);
+    Json opts{{"adaptive", adaptive}, {"use_reorder", true}, {"rerank_type", type}};
+    if (adaptive || type != "dmq8") {
         opts["rerank_io"] = {{"type", "memory_io"}};
-        opts["dmq_shared_codebook_threshold"] = 0;
+    }
+    if (adaptive) {
+        if (type == "dmq8") {
+            opts["dmq_shared_codebook_threshold"] = 0;
+        }
         opts["memory_budget"] = 1U << 20;
     }
     auto index = make_tiered(opts).value();
@@ -466,6 +472,60 @@ TEST_CASE("Tiered DMQ8 reranks in memory and uses full queries", "[ut][SindiTier
     }
 }
 
+TEST_CASE("Tiered floating point snapshots can change storage backends", "[ut][SindiTiered]") {
+    const bool half = GENERATE(true, false);
+    fixtures::TempDir dir("tiered_floats");
+    Json opts{{"adaptive", true}, {"use_reorder", true}, {"rerank_io", {{"type", "memory_io"}}}};
+    if (!half) {
+        opts["rerank_type"] = "fp32";
+    }
+    uint32_t terms[]{2, 1, 3};
+    float weights[]{1.000244140625F, 0.5F, 0.125F};
+    SparseVector docs[] = {{3, terms, weights}, {2, terms + 1, weights + 1}, {}};
+    int64_t ids[]{7, 11, 13};
+    auto base = dataset(docs, 3, ids);
+    float one = 1;
+    SparseVector q{1, terms, &one};
+    auto memory = make_tiered(opts).value();
+    REQUIRE(memory->Build(base).has_value());
+    auto file = opts;
+    file["rerank_io"] = {{"type", "async_io"}, {"file_path", dir.GenerateRandomFile(false)}};
+    auto disk = make_tiered(file).value();
+    REQUIRE(disk->Deserialize(memory->Serialize().value()).has_value());
+    // Include the row headers, FP16 padding and the empty row.
+    const uint64_t payload = half ? 44 : 52;
+    REQUIRE(Json::parse(disk->GetStats()).at("rerank_disk_bytes") == payload);
+    const auto bytes = memory->GetMemoryUsage();
+    REQUIRE(bytes == disk->GetMemoryUsage() + payload);
+    opts["memory_budget"] = bytes;
+    auto restored = make_tiered(opts).value();
+    auto snapshot = disk->Serialize().value();
+    REQUIRE(restored->Deserialize(snapshot).has_value());
+    REQUIRE(restored->GetMemoryUsage() == bytes);
+    for (const auto& idx : {memory, disk, restored}) {
+        const auto result = idx->KnnSearch(dataset(&q), 1, "{}").value();
+        REQUIRE(result->GetIds()[0] == 7);
+        REQUIRE(result->GetDistances()[0] == (half ? 0.0F : 1.0F - weights[0]));
+    }
+    opts["memory_budget"] = bytes - 1;
+    auto small = make_tiered(opts).value();
+    REQUIRE(!small->Deserialize(snapshot).has_value());
+    REQUIRE(small->GetNumElements() == 0);
+    opts["memory_budget"] = memory->GetMemoryUsageDetail().at("rerank_backend") - 1;
+    REQUIRE(!make_tiered(opts).value()->Build(base).has_value());
+
+    // A malformed final row must fail on load, before any direct reads.
+    auto encoded = snapshot.Get(SindiTiered::NAME);
+    REQUIRE(encoded.size >= sizeof(uint32_t));
+    const uint32_t bad_length = 1;
+    std::memcpy(
+        encoded.data.get() + encoded.size - sizeof(bad_length), &bad_length, sizeof(bad_length));
+    opts.erase("memory_budget");
+    auto bad = make_tiered(opts).value();
+    REQUIRE(!bad->Deserialize(snapshot).has_value());
+    REQUIRE(bad->GetNumElements() == 0);
+}
+
 TEST_CASE("Tiered DMQ8 validates storage and codebook options", "[ut][SindiTiered]") {
     const Json opts{{"use_reorder", true}, {"rerank_type", "dmq8"}};
     for (const auto& io : {Json{{"type", "async_io"}, {"file_path", "unused"}},
@@ -494,8 +554,11 @@ TEST_CASE("Tiered reranking keeps ties ordered across batches", "[ut][SindiTiere
     CAPTURE(type);
     fixtures::TempDir dir("tiered_batches");
     Json options{{"use_reorder", true}, {"rerank_type", type}};
-    if (type != "dmq8") {
+    const bool disk = type != "dmq8" && GENERATE(false, true);
+    if (disk) {
         options["rerank_io"] = {{"type", "async_io"}, {"file_path", dir.GenerateRandomFile(false)}};
+    } else {
+        options["rerank_io"] = {{"type", "memory_io"}};
     }
     constexpr uint32_t count = 513;
     uint32_t term = 9;
@@ -517,15 +580,19 @@ TEST_CASE("Tiered reranking keeps ties ordered across batches", "[ut][SindiTiere
 }
 
 TEST_CASE("Tiered adaptive options and scratch files fail cleanly", "[ut][SindiTiered]") {
-    for (const auto& bad : {Json{{"adaptive", 1}},
-                            Json{{"adaptive", true}, {"min_weight", 0}},
-                            Json{{"adaptive", true}, {"memory_budget", 0}},
-                            Json{{"memory_budget", 1000}},
-                            Json{{"use_reorder", true}},
-                            Json{{"rerank_type", "fp16"}},
-                            Json{{"use_reorder", true}, {"rerank_type", "sq8"}},
-                            Json{{"use_reorder", true}, {"rerank_io", {{"type", "memory_io"}}}},
-                            Json{{"build_thread_count", 0}}}) {
+    for (const auto& bad :
+         {Json{{"adaptive", 1}},
+          Json{{"adaptive", true}, {"min_weight", 0}},
+          Json{{"adaptive", true}, {"memory_budget", 0}},
+          Json{{"memory_budget", 1000}},
+          Json{{"use_reorder", true}},
+          Json{{"rerank_type", "fp16"}},
+          Json{{"use_reorder", true}, {"rerank_type", "sq8"}},
+          Json{{"use_reorder", true},
+               {"rerank_io", {{"type", "memory_io"}, {"file_path", "unused"}}}},
+          Json{{"use_reorder", true}, {"rerank_io", {{"type", "mmap_io"}}}},
+          Json{{"use_reorder", true}, {"rerank_io", {{"type", "async_io"}, {"file_path", ""}}}},
+          Json{{"build_thread_count", 0}}}) {
         REQUIRE(!make_tiered(bad).has_value());
     }
     uint32_t id = 10;
@@ -688,11 +755,12 @@ TEST_CASE("Tiered soft target retains sparse short lists", "[ut][SindiTiered]") 
     REQUIRE(result->GetIds()[n - 1] == n - 1);
 }
 
-TEST_CASE("Tiered reloads the layout and reconstructs a private rerank file", "[ut][SindiTiered]") {
+TEST_CASE("Tiered reloads the layout and rerank data through all readers", "[ut][SindiTiered]") {
     const std::string backend = GENERATE("none", "dmq8", "fp16", "fp32");
-    const bool disk = backend == "fp16" || backend == "fp32";
+    const bool floating = backend == "fp16" || backend == "fp32";
+    const bool disk = floating && GENERATE(false, true);
     const bool adaptive = backend == "none" ? true : GENERATE(true, false);
-    CAPTURE(backend, adaptive);
+    CAPTURE(backend, adaptive, disk);
     fixtures::TempDir dir("tiered_snapshot");
     auto opts = Json{{"adaptive", adaptive}};
     if (backend != "none") {
@@ -701,6 +769,8 @@ TEST_CASE("Tiered reloads the layout and reconstructs a private rerank file", "[
     }
     if (disk) {
         opts["rerank_io"] = {{"type", "async_io"}, {"file_path", dir.GenerateRandomFile(false)}};
+    } else if (floating) {
+        opts["rerank_io"] = {{"type", "memory_io"}};
     }
     constexpr uint32_t n = 4096;
     std::vector<int64_t> labels(n);
@@ -712,8 +782,15 @@ TEST_CASE("Tiered reloads the layout and reconstructs a private rerank file", "[
         vals[i] = 1.0F / (1.0F + static_cast<float>(i));
         docs[i] = {1, &term, &vals[i]};
     }
+    const auto base = dataset(docs.data(), n, labels.data());
     if (adaptive) {
-        opts["memory_budget"] = 1000000;
+        // 80 KiB fits the disk layout. In memory each one-term row also needs
+        // 12 bytes, including FP16 padding.
+        opts["memory_budget"] = floating ? 80 * 1024 : 1000000;
+        if (floating && !disk) {
+            REQUIRE(!make_tiered(opts).value()->Build(base).has_value());
+            opts["memory_budget"] = 80 * 1024 + 12 * n;
+        }
     } else {
         opts["head_size"] = 512;
         opts["middle_end"] = 1024;
@@ -721,7 +798,7 @@ TEST_CASE("Tiered reloads the layout and reconstructs a private rerank file", "[
         opts["tail_threshold"] = 0;
     }
     auto built = make_tiered(opts).value();
-    REQUIRE(built->Build(dataset(docs.data(), n, labels.data())).has_value());
+    REQUIRE(built->Build(base).has_value());
     auto query = dataset(docs.data());
     auto gold = built->KnnSearch(query, 5, "{}").value();
     std::stringstream stream;
@@ -764,9 +841,11 @@ TEST_CASE("Tiered reloads the layout and reconstructs a private rerank file", "[
     REQUIRE(!retry->Deserialize(truncated).has_value());
     REQUIRE(retry->GetNumElements() == 0);
     REQUIRE(retry->Deserialize(binary).has_value());
-    if (disk) {
+    if (floating) {
         opts["rerank_type"] = backend == "fp16" ? "fp32" : "fp16";
-        opts["rerank_io"]["file_path"] = dir.GenerateRandomFile(false);
+        if (disk) {
+            opts["rerank_io"]["file_path"] = dir.GenerateRandomFile(false);
+        }
         auto bad = make_tiered(opts).value();
         REQUIRE(!bad->Deserialize(binary).has_value());
     }

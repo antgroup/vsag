@@ -49,7 +49,7 @@ struct IndexData {
     std::vector<int64_t> labels;
     std::vector<Block> blocks;
     std::unique_ptr<SparseDmqDataCell> dmq;
-    std::unique_ptr<DiskReranker> disk;
+    std::unique_ptr<FloatReranker> floats;
 
     void
     InitRerank(const Parameters& params, const IndexCommonParam& common) {
@@ -57,14 +57,14 @@ struct IndexData {
             dmq = std::make_unique<SparseDmqDataCell>(
                 UINT32_MAX, common, params.shared_codebook_threshold);
         } else if (params.use_reorder) {
-            disk = std::make_unique<DiskReranker>(
+            floats = std::make_unique<FloatReranker>(
                 params.path, params.precision == Precision::FP16, common);
         }
     }
 
     [[nodiscard]] uint64_t
     RerankBytes() const {
-        return dmq ? dmq->GetMemoryUsage() : (disk ? disk->Bytes() : 0);
+        return dmq ? dmq->GetMemoryUsage() : (floats ? floats->Bytes() : 0);
     }
 
     [[nodiscard]] uint64_t
@@ -146,14 +146,16 @@ read_rerank(const JsonType& json, tiered::Parameters& params) {
         require_argument(io.IsObject() && io.Contains(TYPE_KEY) && io[TYPE_KEY].IsString(),
                          "expected rerank_io.type");
         const auto backend = Parameter::TryToParseType(io);
-        if (dmq) {
-            require_argument(backend == IO_TYPE_VALUE_MEMORY_IO && io.GetInnerJson()->size() == 1,
-                             "dmq8 requires memory_io");
+        if (backend == IO_TYPE_VALUE_MEMORY_IO) {
+            require_argument(io.GetInnerJson()->size() == 1, "memory_io takes no file path");
         } else {
-            require_argument(backend == IO_TYPE_VALUE_ASYNC_IO && io.Contains(IO_FILE_PATH_KEY) &&
-                                 io[IO_FILE_PATH_KEY].IsString() && io.GetInnerJson()->size() == 2,
-                             "expected rerank_io with async_io and file_path");
+            require_argument(!dmq && backend == IO_TYPE_VALUE_ASYNC_IO &&
+                                 io.Contains(IO_FILE_PATH_KEY) && io[IO_FILE_PATH_KEY].IsString() &&
+                                 io.GetInnerJson()->size() == 2,
+                             "expected memory_io or async_io with file_path for fp16/fp32");
             params.path = io[IO_FILE_PATH_KEY].GetString();
+            require_argument(!params.path.empty() && params.path.find('\0') == std::string::npos,
+                             "invalid file_path");
         }
     }
     if (dmq) {
@@ -167,8 +169,7 @@ read_rerank(const JsonType& json, tiered::Parameters& params) {
     require_argument(type == SPARSE_RERANK_TYPE_FP16 || type == SPARSE_RERANK_TYPE_FP32,
                      "expected fp16, fp32 or dmq8");
     params.precision = type == SPARSE_RERANK_TYPE_FP16 ? Precision::FP16 : Precision::FP32;
-    require_argument(!params.path.empty() && params.path.find('\0') == std::string::npos,
-                     "invalid file_path");
+    require_argument(json.Contains("rerank_io"), "fp16 and fp32 require rerank_io");
 }
 
 float
@@ -438,7 +439,7 @@ SindiTiered::GetStats() const {
                            {"blocks", std::move(layouts)},
                            {"memory_bytes", GetMemoryUsage()},
                            {"rerank_memory_bytes", data_->RerankBytes()},
-                           {"rerank_disk_bytes", data_->disk ? data_->disk->DiskBytes() : 0}})
+                           {"rerank_disk_bytes", data_->floats ? data_->floats->DiskBytes() : 0}})
         .dump();
 }
 
@@ -471,14 +472,14 @@ SindiTiered::Build(const DatasetPtr& base) {
         }
     }
     next->InitRerank(*params_, common_);
-    // Charge the trained codebooks before assigning the remaining budget to postings.
-    // Disk data is streamed after the layout fits to avoid writing a rejected build.
+    // Reserve resident rerank storage before planning the postings. Encode floating
+    // point rows only once the layout fits, regardless of the target backend.
     uint64_t reserved = next->labels.capacity() * sizeof(int64_t);
     if (next->dmq) {
         next->dmq->BatchInsertVector(vectors, n);
         reserved += next->dmq->GetMemoryUsage();
-    } else if (next->disk) {
-        reserved += (uint64_t(n) + 1) * sizeof(uint32_t) + 4096;
+    } else if (next->floats) {
+        reserved += next->floats->Plan(vectors, n);
     }
     const auto& config = params_->layout;
     require_argument(config.memory_budget == 0 || reserved < config.memory_budget,
@@ -507,8 +508,8 @@ SindiTiered::Build(const DatasetPtr& base) {
         self(self, start + count / 2, count - count / 2);
     };
     build(build, 0, n);
-    if (next->disk) {
-        next->disk->Build(vectors, n);
+    if (next->floats) {
+        next->floats->Build(vectors, n);
     }
     publish(std::move(next));
     return {};
@@ -537,7 +538,7 @@ tiered::IndexData::Rerank(const SparseVector& query,
             }
         });
     } else {
-        disk->Score(query, hits, work);
+        floats->Score(query, hits, work);
     }
     const auto count = std::min<uint64_t>(k, hits.size());
     std::partial_sort(hits.begin(),
@@ -689,8 +690,8 @@ SindiTiered::Serialize(StreamWriter& writer) const {
     }
     if (data_->dmq) {
         data_->dmq->Serialize(writer);
-    } else if (data_->disk) {
-        Snapshot::SaveDisk(out, *data_->disk);
+    } else if (data_->floats) {
+        Snapshot::SaveFloats(out, *data_->floats);
     }
 }
 
@@ -730,8 +731,11 @@ SindiTiered::Deserialize(StreamReader& reader) {
     if (next->dmq) {
         next->dmq->Deserialize(reader);
         Snapshot::Require(next->dmq->TotalCount() == n);
-    } else if (next->disk) {
-        Snapshot::LoadDisk(in, *next->disk, n);
+    } else if (next->floats) {
+        const auto budget = config.memory_budget == 0 ? UINT64_MAX : config.memory_budget;
+        const auto used = next->Bytes();
+        require_argument(used <= budget, "index exceeds memory_budget");
+        Snapshot::LoadFloats(in, *next->floats, n, budget - used);
     }
     publish(std::move(next));
 }

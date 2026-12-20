@@ -9,8 +9,8 @@
 
 namespace vsag::tiered {
 
-// The backing path is intentionally not part of the persisted representation.
-// Load reconstructs a new, index-owned file using the caller's rerank_io.
+// The caller selects the storage backend on reload. Only the precision and
+// encoded rows are part of the persisted rerank representation.
 struct Snapshot {
     static constexpr uint64_t MAGIC = 0x5449455245440001ULL;
 
@@ -145,20 +145,24 @@ struct Snapshot {
     }
 
     static void
-    SaveDisk(Writer& out, const DiskReranker& rank) {
+    SaveFloats(Writer& out, const FloatReranker& rank) {
         out(rank.offsets_.words_);
         out(rank.offsets_.wraps_);
-        rank.io_.Serialize(out.stream);
+        std::visit([&](const auto& io) { io.Serialize(out.stream); }, rank.io_);
     }
 
     static void
-    LoadDisk(Reader& in, DiskReranker& rank, uint64_t rows) {
+    LoadFloats(Reader& in, FloatReranker& rank, uint64_t rows, uint64_t room) {
         auto& offsets = rank.offsets_;
         in(offsets.words_);
         in(offsets.wraps_);
         uint64_t bytes = 0;
         in(bytes);
         in.Check(bytes);
+        const auto* memory = std::get_if<MemoryIO>(&rank.io_);
+        const uint64_t resident = memory != nullptr ? bytes : 0;
+        const bool fits = offsets.Bytes() <= room && resident <= room - offsets.Bytes();
+        CHECK_ARGUMENT(fits, "index exceeds memory_budget");
         Require(offsets.words_.size() == rows + 1 && offsets.words_.front() == 0 &&
                 std::is_sorted(offsets.wraps_.begin(), offsets.wraps_.end()) &&
                 (offsets.wraps_.empty() || offsets.wraps_.front() > 0) &&
@@ -169,7 +173,17 @@ struct Snapshot {
             Require(value > previous && value - previous <= UINT32_MAX);
             previous = value;
         }
-        rank.io_.DeserializePayload(in.stream, bytes);
+        std::visit([&](auto& io) { io.DeserializePayload(in.stream, bytes); }, rank.io_);
+        if (memory != nullptr) {
+            // Validate once before exposing direct pointers to concurrent searches.
+            const auto* data = memory->GetReadOnlyRawData();
+            previous = 0;
+            for (uint64_t i = 1; i <= rows; ++i) {
+                const auto end = offsets.At(static_cast<uint32_t>(i));
+                Require(rank.valid_row(data + previous, end - previous));
+                previous = end;
+            }
+        }
     }
 };
 }  // namespace vsag::tiered

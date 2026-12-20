@@ -13,13 +13,17 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "io/async_io/async_io.h"
+#include "io/memory_io/memory_io.h"
 #include "quantization/sparse_quantization/sparse_quantizer.h"
 #include "tiered_postings.h"
+#include "utils/prefetch.h"
 
 namespace vsag::tiered {
 
@@ -111,14 +115,18 @@ private:
     ino_t inode_;
 };
 
-// The disk format stores one packed offset per row, not a second copy of its length.
-// Keep the format here and delegate encoding, batched reads and payload I/O to VSAG.
-class DiskReranker {
+// Both backends store the same packed rows. Only resident payloads count against
+// the posting budget, and only disk reads need a gather buffer.
+class FloatReranker {
     friend struct Snapshot;
+    using IO = std::variant<MemoryIO, AsyncIO>;
 
 public:
-    DiskReranker(const std::string& path, bool fp16, const IndexCommonParam& common)
-        : backing_(path), io_(backing_.Path().string(), common.allocator_.get()) {
+    FloatReranker(const std::string& path, bool fp16, const IndexCommonParam& common)
+        : io_(path.empty() ? IO(std::in_place_type<MemoryIO>, common.allocator_.get())
+                           : IO(std::in_place_type<AsyncIO>,
+                                backing_.emplace(path).Path().string(),
+                                common.allocator_.get())) {
         auto param = std::make_shared<SparseQuantizerParameter>();
         if (fp16) {
             param->value_type = SparseQuantizerValueType::FP16;
@@ -126,34 +134,47 @@ public:
         quantizer_ = std::make_shared<SparseQuantizer<>>(param, common);
     }
 
-    void
-    Build(const SparseVector* vectors, uint64_t rows) {
+    uint64_t
+    Plan(const SparseVector* vectors, uint32_t rows) {
         offsets_.Reserve(rows);
-        // AsyncIO synchronizes each write. Pack multiple rows into a write.
-        constexpr uint64_t batch = 8ULL << 20;
-        std::vector<uint8_t> buf;
-        buf.reserve(batch);
         uint64_t end = 0;
-        for (uint64_t i = 0; i < rows; ++i) {
-            const auto& v = vectors[i];
-            const auto len = quantizer_->GetCodeSizeByLength(v.len_);
+        for (uint32_t i = 0; i < rows; ++i) {
+            const auto len = quantizer_->GetCodeSizeByLength(vectors[i].len_);
             if (len > UINT32_MAX) {
                 throw std::invalid_argument("sparse rerank row is too long");
-            }
-            if (!buf.empty() && buf.size() + len > batch) {
-                io_.WriteAt(io_.Size(), buf.data(), buf.size());
-                buf.clear();
-            }
-            const auto pos = buf.size();
-            buf.resize(pos + len);
-            if (!quantizer_->EncodeOneImpl(reinterpret_cast<const float*>(&v), buf.data() + pos)) {
-                throw std::runtime_error("sparse vector encoding failed");
             }
             end += len;
             offsets_.Append(end);
         }
-        if (!buf.empty()) {
-            io_.WriteAt(io_.Size(), buf.data(), buf.size());
+        // Keep the same metadata allowance when switching storage backends.
+        const auto metadata = (uint64_t(rows) + 1) * sizeof(uint32_t) + 4096;
+        return std::max(metadata, Bytes()) + (backing_ ? 0 : end);
+    }
+
+    void
+    Build(const SparseVector* vectors, uint32_t rows) {
+        const auto bytes = offsets_.At(rows);
+        if (auto* memory = std::get_if<MemoryIO>(&io_)) {
+            memory->Resize(bytes);
+        }
+        // AsyncIO synchronizes each write. Pack multiple rows into a write.
+        constexpr uint64_t batch = 8ULL << 20;
+        std::vector<uint8_t> buf;
+        buf.reserve(std::min(batch, bytes));
+        uint64_t start = 0;
+        for (uint32_t i = 0; i < rows; ++i) {
+            const auto end = offsets_.At(i + 1);
+            const auto pos = buf.size();
+            buf.resize(end - start);
+            if (!quantizer_->EncodeOneImpl(reinterpret_cast<const float*>(&vectors[i]),
+                                           buf.data() + pos)) {
+                throw std::runtime_error("sparse vector encoding failed");
+            }
+            if (buf.size() >= batch || end == bytes) {
+                std::visit([&](auto& io) { io.WriteAt(start, buf.data(), buf.size()); }, io_);
+                start = end;
+                buf.clear();
+            }
         }
     }
 
@@ -161,6 +182,27 @@ public:
     Score(const SparseVector& query, std::vector<Hit>& hits, Scratch& work) const {
         auto computer = quantizer_->FactoryComputer();
         computer->SetQuery(reinterpret_cast<const float*>(&query));
+        auto score = [&](Hit& hit, const uint8_t* code) {
+            float distance;
+            computer->ComputeDist(code, &distance);
+            hit.score = -distance;
+        };
+        if (const auto* memory = std::get_if<MemoryIO>(&io_)) {
+            const auto* data = memory->GetReadOnlyRawData();
+            score_batches(hits, work, [&](std::span<Hit> batch) {
+                constexpr uint64_t lookahead = 6;
+                for (uint64_t i = 0; i < batch.size(); ++i) {
+                    if (i + lookahead < batch.size()) {
+                        const auto row = batch[i + lookahead].row;
+                        const auto start = offsets_.At(row);
+                        PrefetchLines(data + start, offsets_.At(row + 1) - start);
+                    }
+                    score(batch[i], data + offsets_.At(batch[i].row));
+                }
+            });
+            return;
+        }
+        const auto& disk = std::get<AsyncIO>(io_);
         std::vector<uint8_t> codes;
         std::array<uint64_t, RERANK_BATCH> starts;
         std::array<uint64_t, RERANK_BATCH> sizes;
@@ -174,19 +216,15 @@ public:
                 bytes += sizes[j];
             }
             codes.resize(bytes);
-            if (!io_.MultiRead(codes.data(), sizes.data(), starts.data(), n)) {
+            if (!disk.MultiRead(codes.data(), sizes.data(), starts.data(), n)) {
                 throw std::runtime_error("rerank batch read failed");
             }
             auto* p = codes.data();
             for (uint32_t j = 0; j < n; ++j) {
-                uint32_t count = 0;
-                std::memcpy(&count, p, sizeof(count));
-                if (quantizer_->GetCodeSizeByLength(count) != sizes[j]) {
+                if (!valid_row(p, sizes[j])) {
                     throw std::runtime_error("invalid rerank row size");
                 }
-                float distance;
-                computer->ComputeDist(p, &distance);
-                batch[j].score = -distance;
+                score(batch[j], p);
                 p += sizes[j];
             }
         });
@@ -195,16 +233,25 @@ public:
     [[nodiscard]] uint64_t
     Bytes() const {
         // PosixFileBackend reports logical file bytes, accounted separately below.
-        return offsets_.Bytes() + sizeof(DiskReranker) + sizeof(SparseQuantizer<>);
+        const auto* memory = std::get_if<MemoryIO>(&io_);
+        return offsets_.Bytes() + sizeof(FloatReranker) + sizeof(SparseQuantizer<>) +
+               (memory != nullptr ? memory->Size() : 0);
     }
     [[nodiscard]] uint64_t
     DiskBytes() const {
-        return io_.Size();
+        return backing_ ? std::get<AsyncIO>(io_).Size() : 0;
     }
 
 private:
-    Backing backing_;
-    AsyncIO io_;
+    [[nodiscard]] bool
+    valid_row(const uint8_t* code, uint64_t bytes) const {
+        uint32_t count = 0;
+        std::memcpy(&count, code, sizeof(count));
+        return quantizer_->GetCodeSizeByLength(count) == bytes;
+    }
+
+    std::optional<Backing> backing_;
+    IO io_;
     std::shared_ptr<SparseQuantizer<>> quantizer_;
     RowOffsets offsets_;
 };
