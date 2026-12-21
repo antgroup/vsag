@@ -10,7 +10,9 @@ import vm from 'node:vm';
 import {
     DEFAULT_REPOSITORY_ROOT,
     LLMS_CORE_TXT_REL_PATH,
+    LLMS_CORE_TXT_URL,
     LLMS_TXT_REL_PATH,
+    LLMS_TXT_URL,
     checkLlmsBundles,
     extractFirstSentence,
     extractTier2Excerpt,
@@ -398,6 +400,7 @@ describe('live repository SUMMARY.md contract', () => {
 
         assert.doesNotMatch(result.llmsCoreTxt, /<!--\s*vsag-doc/);
         assert.doesNotMatch(result.llmsCoreTxt, /^## Experimental .*\(Tier 3\)/m);
+        assert.match(result.llmsCoreTxt, /^## Using VSAG with AI assistants$/m);
     });
 });
 
@@ -427,6 +430,71 @@ describe('synced theme/head.hbs Copy Markdown toolbar button', () => {
         assert.equal(inlineScripts.length, 2);
         for (const scriptBody of inlineScripts) {
             assert.doesNotThrow(() => new vm.Script(scriptBody));
+        }
+    });
+
+    it('declares rel="alternate" type="text/plain" LLM discovery links in all 4 head.hbs files and docs/landing/index.html', () => {
+        function parseLinkTags(htmlFragment) {
+            return [...htmlFragment.matchAll(/<link\b([^>]*?)\/?>/gi)].map(match => {
+                const attrs = {};
+                for (const attr of match[1].matchAll(/([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*"([^"]*)"/g)) {
+                    attrs[attr[1].toLowerCase()] = attr[2];
+                }
+                return { raw: match[0], attrs };
+            });
+        }
+
+        const expectedAlternateLinks = [
+            { title: 'LLM Context', href: LLMS_TXT_URL },
+            { title: 'LLM Core Context', href: LLMS_CORE_TXT_URL }
+        ];
+
+        for (const relPath of HEAD_HBS_REL_PATHS) {
+            const content = readFileSync(path.join(DEFAULT_REPOSITORY_ROOT, relPath), 'utf8');
+            const links = parseLinkTags(content);
+            for (const expected of expectedAlternateLinks) {
+                const matched = links.find(
+                    link =>
+                        link.attrs.rel === 'alternate' &&
+                        link.attrs.type === 'text/plain' &&
+                        link.attrs.title === expected.title &&
+                        link.attrs.href === expected.href
+                );
+                assert.ok(
+                    matched,
+                    `Expected ${relPath} to declare <link rel="alternate" type="text/plain" title="${expected.title}" href="${expected.href}">`
+                );
+            }
+        }
+
+        const landingHtml = readFileSync(
+            path.join(DEFAULT_REPOSITORY_ROOT, 'docs/landing/index.html'),
+            'utf8'
+        );
+        const headMatch = landingHtml.match(/<head>([\s\S]*?)<\/head>/i);
+        assert.ok(headMatch, 'Expected <head>...</head> in docs/landing/index.html');
+        const headContent = headMatch[1];
+        assert.match(headContent, /https:\/\/www\.googletagmanager\.com\/gtag\/js\?id=G-2VKGDGDEQV/);
+        assert.match(headContent, /location\.hostname\s*===\s*'vsag\.io'/);
+
+        const landingLinks = parseLinkTags(headContent);
+        for (const expected of expectedAlternateLinks) {
+            const matched = landingLinks.find(
+                link =>
+                    link.attrs.rel === 'alternate' &&
+                    link.attrs.type === 'text/plain' &&
+                    link.attrs.title === expected.title &&
+                    link.attrs.href === expected.href
+            );
+            assert.ok(
+                matched,
+                `Expected docs/landing/index.html <head> to declare <link rel="alternate" type="text/plain" title="${expected.title}" href="${expected.href}" />`
+            );
+            assert.match(
+                matched.raw,
+                /\/>$/,
+                `Expected XHTML-style self-closing <link ... /> in docs/landing/index.html: ${matched.raw}`
+            );
         }
     });
 
