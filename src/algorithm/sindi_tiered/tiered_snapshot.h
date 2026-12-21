@@ -134,6 +134,8 @@ struct Snapshot {
         for (const auto& s : p.segments_) {
             Require(s.start == total &&
                     (s.tag == Postings::NONE || s.tag < (1U << (16 - p.tail_bits_))));
+            Require(std::isfinite(s.scale) && std::isfinite(s.bias) &&
+                    std::isfinite(s.tail_scale) && std::isfinite(s.tail_bias));
             auto end = counts + p.windows_;
             total = std::accumulate(counts, end, total);
             Require(total == uint64_t(s.start) + s.size);

@@ -22,6 +22,8 @@ namespace vsag {
 enum class FileOwnership {
     Keep,
     DeleteOnClose,
+    // Create a new file and remove it on close only if the path still names that file.
+    EXCLUSIVE_SCRATCH,
 };
 
 [[nodiscard]] FileOwnership
@@ -81,7 +83,7 @@ public:
 
 private:
     void
-    CleanupFailedConstruction() noexcept;
+    close_file() noexcept;
 
     FileOpenOptions options_;
     int read_fd_{-1};

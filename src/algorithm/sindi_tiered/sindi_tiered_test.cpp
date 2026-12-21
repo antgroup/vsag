@@ -246,6 +246,35 @@ TEST_CASE("Tiered snapshot validates each head list independently", "[ut][SindiT
     REQUIRE_THROWS_AS(Snapshot::Restore(postings, rows, config), VsagException);
 }
 
+TEST_CASE("Tiered snapshot rejects nonfinite segment parameters", "[ut][SindiTiered]") {
+    using tiered::Snapshot;
+    using tiered::Term;
+    tiered::Config config;
+    config.head_size = 1;
+    config.middle_end = 2;
+    const uint64_t entries[]{Term::Pack(1, 0, 1), Term::Pack(1, 1, 0.5F), Term::Pack(1, 2, 0.25F)};
+    tiered::Postings postings;
+    postings.Construct({{1, 3, entries}}, 3, config, 0);
+    // Singleton middle and tail segments legitimately have zero scale.
+    REQUIRE_NOTHROW(Snapshot::Restore(postings, 3, config));
+    const auto invalid = GENERATE(std::numeric_limits<float>::quiet_NaN(),
+                                  std::numeric_limits<float>::infinity(),
+                                  -std::numeric_limits<float>::infinity());
+    auto corrupt = [&](auto& field) {
+        if constexpr (requires { field.front().tail_scale; }) {
+            REQUIRE(field.size() == 1);
+            auto& s = field.front();
+            for (auto* param : {&s.scale, &s.bias, &s.tail_scale, &s.tail_bias}) {
+                const auto saved = *param;
+                *param = invalid;
+                REQUIRE_THROWS_AS(Snapshot::Restore(postings, 3, config), VsagException);
+                *param = saved;
+            }
+        }
+    };
+    Snapshot::Visit(corrupt, postings);
+}
+
 TEST_CASE("Tiered threshold is an inclusive final distance limit", "[ut][SindiTiered]") {
     auto index = make_tiered({{"head_size", 2}}).value();
     uint32_t term = 3;
@@ -699,17 +728,24 @@ TEST_CASE("Tiered adaptive options and scratch files fail cleanly", "[ut][SindiT
     REQUIRE(!idx->KnnSearch(dataset(&doc), 1, R"({"rerank_candidates":-3})").has_value());
     fixtures::TempDir dir("sindi_tiered_zero");
     auto filename = dir.GenerateRandomFile(true);
-    auto disk = make_tiered({{"use_reorder", true},
+    auto disk = make_tiered({{"adaptive", true},
+                             {"use_reorder", true},
+                             {"rerank_type", "fp32"},
                              {"rerank_io", {{"type", "async_io"}, {"file_path", filename}}}})
                     .value();
     REQUIRE(!disk->Build(base).has_value());
     REQUIRE(std::filesystem::exists(filename));
     REQUIRE(std::filesystem::file_size(filename) == 0);
 
-    auto options =
-        Json{{"adaptive", true},
-             {"use_reorder", true},
-             {"rerank_io", {{"type", "async_io"}, {"file_path", dir.GenerateRandomFile(false)}}}};
+    const auto path = dir.GenerateRandomFile(false);
+    Json options{{"adaptive", true},
+                 {"use_reorder", true},
+                 {"rerank_io", {{"type", "async_io"}, {"file_path", path}}}};
+    // A failed build must release its scratch path for the next build.
+    options["memory_budget"] = 9;
+    REQUIRE(!make_tiered(options).value()->Build(base).has_value());
+    REQUIRE(!std::filesystem::exists(path));
+    options.erase("memory_budget");
     w = 65536.0F;
     auto half = make_tiered(options).value();
     REQUIRE(!half->Build(base).has_value());
@@ -722,14 +758,22 @@ TEST_CASE("Tiered adaptive options and scratch files fail cleanly", "[ut][SindiT
     REQUIRE(large->GetDim() == 1);
     REQUIRE(large->GetDistances()[0] == 1.0F - w);
 
-    // Closing an index should only remove its own backing file.
+    // Loading a snapshot must not overwrite a file owned by the caller.
+    auto snapshot = full->Serialize().value();
+    REQUIRE(!disk->Deserialize(snapshot).has_value());
+    REQUIRE(std::filesystem::file_size(filename) == 0);
+
+    // Renaming a live index file must not redirect reads or remove its replacement.
     auto next = dir.GenerateRandomFile(false);
     {
-        tiered::Backing scratch(next);
+        options["rerank_io"]["file_path"] = next;
+        auto scratch = make_tiered(options).value();
+        REQUIRE(scratch->Deserialize(snapshot).has_value());
         std::filesystem::rename(next, dir.GenerateRandomFile(false));
         std::filesystem::rename(filename, next);
+        REQUIRE(scratch->KnnSearch(dataset(&query), 1, "{}").value()->GetIds()[0] == label);
     }
-    REQUIRE(std::filesystem::exists(next));
+    REQUIRE(std::filesystem::file_size(next) == 0);
 }
 
 TEST_CASE("Tiered document offsets span multiple 16 GiB boundaries", "[ut][SindiTiered]") {

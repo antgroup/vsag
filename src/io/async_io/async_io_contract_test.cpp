@@ -131,6 +131,23 @@ TEST_CASE("AsyncIO randomized read differential and compatibility",
     REQUIRE(actual == data);
 }
 
+TEST_CASE("AsyncIO scratch ownership is exclusive and opt-in", "[ut][AsyncIO]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    fixtures::TempDir dir("async_io_scratch");
+    const auto path = dir.GenerateRandomFile(false);
+    const auto data = MakeAsyncData(4096);
+    {
+        AsyncIO owner(path, allocator.get(), FileOwnership::EXCLUSIVE_SCRATCH);
+        owner.WriteAt(0, data.data(), data.size());
+        REQUIRE_THROWS_AS(AsyncIO(path, allocator.get(), FileOwnership::EXCLUSIVE_SCRATCH),
+                          VsagException);
+        // The default opener can still read an existing file without owning it.
+        RequireAsyncContent(AsyncIO(path, allocator.get()), data);
+        REQUIRE(std::filesystem::exists(path));
+    }
+    REQUIRE_FALSE(std::filesystem::exists(path));
+}
+
 TEST_CASE("AsyncIO normalizes filesystem inspection errors", "[ut][AsyncIO]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     fixtures::TempDir dir("async_io_filesystem_error");

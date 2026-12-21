@@ -3,17 +3,11 @@
 
 #pragma once
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <variant>
@@ -76,45 +70,6 @@ private:
     std::vector<uint32_t> wraps_;
 };
 
-// Reserve the caller's scratch name exclusively. An existing file is never
-// truncated, and failed builds release their scratch file as well.
-class Backing {
-public:
-    explicit Backing(const std::string& path) : path_(std::filesystem::absolute(path)) {
-        int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-        if (fd < 0) {
-            throw VsagException(ErrorType::INVALID_ARGUMENT,
-                                "rerank_io.file_path must be a new writable file");
-        }
-        struct stat file{};
-        const bool ok = ::fstat(fd, &file) == 0;
-        ::close(fd);
-        if (!ok) {
-            throw VsagException(ErrorType::INTERNAL_ERROR, "cannot identify rerank file");
-        }
-        device_ = file.st_dev;
-        inode_ = file.st_ino;
-    }
-    [[nodiscard]] const std::filesystem::path&
-    Path() const {
-        return path_;
-    }
-    ~Backing() {
-        struct stat file{};
-        if (::lstat(path_.c_str(), &file) == 0 && file.st_dev == device_ && file.st_ino == inode_) {
-            (void)::unlink(path_.c_str());
-        }
-    }
-    Backing(const Backing&) = delete;
-    Backing&
-    operator=(const Backing&) = delete;
-
-private:
-    std::filesystem::path path_;
-    dev_t device_;
-    ino_t inode_;
-};
-
 // Both backends store the same packed rows. Only resident payloads count against
 // the posting budget, and only disk reads need a gather buffer.
 class FloatReranker {
@@ -125,8 +80,9 @@ public:
     FloatReranker(const std::string& path, bool fp16, const IndexCommonParam& common)
         : io_(path.empty() ? IO(std::in_place_type<MemoryIO>, common.allocator_.get())
                            : IO(std::in_place_type<AsyncIO>,
-                                backing_.emplace(path).Path().string(),
-                                common.allocator_.get())) {
+                                path,
+                                common.allocator_.get(),
+                                FileOwnership::EXCLUSIVE_SCRATCH)) {
         auto param = std::make_shared<SparseQuantizerParameter>();
         if (fp16) {
             param->value_type = SparseQuantizerValueType::FP16;
@@ -148,7 +104,7 @@ public:
         }
         // Keep the same metadata allowance when switching storage backends.
         const auto metadata = (uint64_t(rows) + 1) * sizeof(uint32_t) + 4096;
-        return std::max(metadata, Bytes()) + (backing_ ? 0 : end);
+        return std::max(metadata, Bytes()) + (std::holds_alternative<MemoryIO>(io_) ? end : 0);
     }
 
     void
@@ -239,7 +195,8 @@ public:
     }
     [[nodiscard]] uint64_t
     DiskBytes() const {
-        return backing_ ? std::get<AsyncIO>(io_).Size() : 0;
+        const auto* disk = std::get_if<AsyncIO>(&io_);
+        return disk == nullptr ? 0 : disk->Size();
     }
 
 private:
@@ -250,7 +207,6 @@ private:
         return quantizer_->GetCodeSizeByLength(count) == bytes;
     }
 
-    std::optional<Backing> backing_;
     IO io_;
     std::shared_ptr<SparseQuantizer<>> quantizer_;
     RowOffsets offsets_;

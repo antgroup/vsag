@@ -45,11 +45,15 @@ public:
     using Base = ByteIO<AsyncFileBackend, OptionalPageCache>;
 
     AsyncIO(std::string filename, Allocator* allocator)
-        : Base(MakeOptions(filename), MakeDefaultIOEnvironment(allocator)) {
+        : AsyncIO(filename, allocator, OwnershipForPath(filename)) {
+    }
+
+    AsyncIO(const std::string& filename, Allocator* allocator, FileOwnership ownership)
+        : Base(make_options(filename, ownership), MakeDefaultIOEnvironment(allocator)) {
     }
 
     AsyncIO(std::string filename, IOEnvironment environment)
-        : Base(MakeOptions(filename), environment) {
+        : Base(make_options(filename, OwnershipForPath(filename)), environment) {
     }
 
     AsyncIO(const AsyncIOParameterPtr& param, const IndexCommonParam& common_param)
@@ -63,8 +67,7 @@ public:
 
 private:
     [[nodiscard]] static FileOpenOptions
-    MakeOptions(const std::string& path) {
-        const auto ownership = OwnershipForPath(path);
+    make_options(const std::string& path, FileOwnership ownership) {
 #if !HAVE_LIBAIO
         static std::once_flag fallback_warning;
         std::call_once(fallback_warning, []() {
