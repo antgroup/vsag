@@ -29,6 +29,9 @@ enum class IVFNearestPartitionTrainerType {
     KMeansTrainer = 1,
     EMeansTrainer = 2,
     KMedoidsTrainer = 3,
+    // k-means whose clusters, and the buckets of the initial Build, hold
+    // floor(n / k) or ceil(n / k) vectors each.
+    BalancedKMeansTrainer = 4,
 };
 
 enum class IVFPartitionStrategyType {

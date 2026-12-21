@@ -217,7 +217,7 @@ Centroid-partitioned inverted-file index for batch throughput and tight-RAM dens
 | --- | --- | --- | --- | --- |
 | `partition_strategy_type` | build | string | `"ivf"` | `"ivf"` (single-level centroids) or `"gno_imi"` (two-level product centroids). |
 | `buckets_count` | build | int | `10` | Total inverted-list buckets under `"ivf"` (typically `sqrt(N)` to `4 * sqrt(N)`). |
-| `ivf_train_type` | build | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"`, `"kmedoids"` (`float32`), or `"random"`. |
+| `ivf_train_type` | build | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"`, `"kmedoids"` (`float32`), `"balanced_kmeans"`, or `"random"`. |
 | `use_residual` | build | bool | `false` | Encode vectors as centroid residuals (`x - c`). |
 | `precise_codes_layout` | build | string | `"flat"` | Precise store layout: `"flat"` or bucket-colocated `"bucket"` (`buckets_per_data: 1`). |
 | `thread_count` | build | int | `1` | Internal worker thread pool size for IVF build tasks. |

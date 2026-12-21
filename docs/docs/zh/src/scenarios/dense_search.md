@@ -129,7 +129,7 @@ int main() {
 
 ## 大规模分区检索（IVF）
 
-[IVF](../indexes/ivf.md) 在构建阶段通过 `ivf_train_type`（默认 `"kmeans"`，另支持 `"e_means"`、`"kmedoids"` 与 `"random"`）将向量聚类到 `buckets_count` 个倒排桶中（常见经验区间为 `sqrt(N)` 至 `4 * sqrt(N)`）。面对亿级以上语料时，可将 `"partition_strategy_type"` 设为 `"gno_imi"`，以两级正交聚类中心（`first_order_buckets_count` x `second_order_buckets_count`，见 `examples/cpp/108_index_gno_imi.cpp`）做更细粒度分区。查询时通过 `"scan_buckets_count"` 控制探测桶数，配合 `"factor"` 控制送入重排的粗筛候选倍数。
+[IVF](../indexes/ivf.md) 在构建阶段通过 `ivf_train_type`（默认 `"kmeans"`，另支持 `"e_means"`、`"kmedoids"`、`"balanced_kmeans"` 与 `"random"`）将向量聚类到 `buckets_count` 个倒排桶中（常见经验区间为 `sqrt(N)` 至 `4 * sqrt(N)`）。面对亿级以上语料时，可将 `"partition_strategy_type"` 设为 `"gno_imi"`，以两级正交聚类中心（`first_order_buckets_count` x `second_order_buckets_count`，见 `examples/cpp/108_index_gno_imi.cpp`）做更细粒度分区。查询时通过 `"scan_buckets_count"` 控制探测桶数，配合 `"factor"` 控制送入重排的粗筛候选倍数。
 
 ### Python（`pyvsag`）
 

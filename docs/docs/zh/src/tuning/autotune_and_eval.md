@@ -329,6 +329,7 @@ VSAG_ENABLE_TOOLS=ON make release
 ## 下一步
 
 - 在 [AutoTune V1 CLI JSON 契约](../resources/autotune_api_v1.md)中查阅 AutoTune 完整请求字段、错误码与报告结构。
+- 用[聚类基准](../resources/cluster_benchmark.md)对比 IVF 的 `"kmeans"` 与 `"balanced_kmeans"` 训练方式的簇大小、损失、耗时与内存。
 - 回到[索引与量化选型指南](selection_guide.md)确定索引族与量化内存预算基线。
 - 使用[在线调优与索引诊断](diagnostics.md)在运行时执行 `Index::Tune` 并做漏召回归因诊断。
 - 阅读[生产运行时与内核集成](runtime_integration.md)配置自定义内存分配器、线程池与版本兼容性检查。

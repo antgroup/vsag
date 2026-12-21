@@ -42,7 +42,11 @@ public:
 
     TrainingCapabilities
     GetTrainingCapabilities() const override {
-        return {true, ivf_partition_strategy_param_->enable_gpu_build, bucket_count_};
+        return {true,
+                ivf_partition_strategy_param_->enable_gpu_build,
+                bucket_count_,
+                ivf_partition_strategy_param_->partition_train_type ==
+                    IVFNearestPartitionTrainerType::BalancedKMeansTrainer};
     }
 
     Vector<BucketIdType>
@@ -65,6 +69,17 @@ public:
 
     bool
     IsMedoidLabel(LabelType label) const override;
+
+    /// With ivf_train_type "balanced_kmeans", every bucket receives floor(count / k) or
+    /// ceil(count / k) of the vectors; otherwise the same as ClassifyDatas.
+    Vector<BucketIdType>
+    ClassifyDatasForBuild(const void* datas, int64_t count, BucketIdType buckets_per_data) override;
+
+    /// With ivf_train_type "balanced_kmeans", two buckets per training vector: the first
+    /// from the balanced assignment to the trained centroids, as in a Build, the second
+    /// its nearest bucket, as in Add; otherwise the same as ClassifyDatas.
+    Vector<BucketIdType>
+    ClassifyDatasForTrain(const void* datas, int64_t count) override;
 
     void
     GetCentroid(BucketIdType bucket_id, Vector<float>& centroid) override;
@@ -114,6 +129,11 @@ private:
     /// should use the host path instead.
     std::optional<Vector<BucketIdType>>
     classify_datas_on_device(const void* datas, int64_t count, BucketIdType buckets_per_data) const;
+
+    /// Balanced assignment of `count` vectors to the trained centroids, scored with the
+    /// routing key of the metric.
+    Vector<BucketIdType>
+    assign_balanced(const void* datas, int64_t count);
 
 private:
     bool use_route_graph_{true};

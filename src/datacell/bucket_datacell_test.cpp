@@ -104,6 +104,63 @@ private:
     float centroid_scale_{1.0F};
 };
 
+// Every vector trains on bucket 0, and the odd ones on bucket 1 as well.
+class TwoTrainBucketsPartitionStrategy : public FixedCentroidPartitionStrategy {
+public:
+    using FixedCentroidPartitionStrategy::FixedCentroidPartitionStrategy;
+
+    Vector<BucketIdType>
+    ClassifyDatasForTrain(const void*, int64_t count) override {
+        Vector<BucketIdType> buckets(2 * count, 0, allocator_);
+        for (int64_t i = 1; i < count; i += 2) {
+            buckets[2 * i + 1] = 1;
+        }
+        return buckets;
+    }
+};
+
+// The routing leaves the second vector without a bucket.
+class RoutelessVectorPartitionStrategy : public FixedCentroidPartitionStrategy {
+public:
+    using FixedCentroidPartitionStrategy::FixedCentroidPartitionStrategy;
+
+    Vector<BucketIdType>
+    ClassifyDatasForTrain(const void*, int64_t count) override {
+        Vector<BucketIdType> buckets(count, 0, allocator_);
+        buckets[1] = -1;
+        return buckets;
+    }
+};
+
+// Reports whether its Build places vectors jointly, and counts the training assignments asked
+// of it.
+class JointBuildPartitionStrategy : public TwoTrainBucketsPartitionStrategy {
+public:
+    JointBuildPartitionStrategy(const IndexCommonParam& common_param,
+                                BucketIdType bucket_count,
+                                bool joint)
+        : TwoTrainBucketsPartitionStrategy(common_param, bucket_count), joint_(joint) {
+    }
+
+    TrainingCapabilities
+    GetTrainingCapabilities() const override {
+        TrainingCapabilities capabilities;
+        capabilities.assigns_build_jointly = joint_;
+        return capabilities;
+    }
+
+    Vector<BucketIdType>
+    ClassifyDatasForTrain(const void* datas, int64_t count) override {
+        ++train_assignments_;
+        return TwoTrainBucketsPartitionStrategy::ClassifyDatasForTrain(datas, count);
+    }
+
+    uint64_t train_assignments_{0};
+
+private:
+    bool joint_{false};
+};
+
 class TrackingReader : public Reader {
 public:
     explicit TrackingReader(std::shared_ptr<std::string> data) : data_(std::move(data)) {
@@ -857,6 +914,185 @@ TEST_CASE("BucketDataCell batch query preserves residual correction", "[ut][Buck
             REQUIRE(std::abs(actual[i] - expected[i]) < 1e-5F);
         }
     }
+}
+
+TEST_CASE("Residual training rows cover every bucket of a vector", "[ut][BucketDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr int64_t dim = 8;
+    constexpr int64_t count = 5;
+    auto vectors = fixtures::generate_vectors(count, dim);
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    Vector<float> residuals(allocator.get());
+    Vector<float> centroid(dim, allocator.get());
+
+    auto require_row = [&](FixedCentroidPartitionStrategy& strategy,
+                           uint64_t row,
+                           uint64_t vector,
+                           BucketIdType bucket) {
+        strategy.GetCentroid(bucket, centroid);
+        for (uint64_t d = 0; d < dim; ++d) {
+            REQUIRE(residuals[row * dim + d] == vectors[vector * dim + d] - centroid[d]);
+        }
+    };
+
+    SECTION("one bucket per vector keeps one row per vector") {
+        FixedCentroidPartitionStrategy strategy(common_param, 2);
+        REQUIRE(strategy.ResidualsForTrain(vectors.data(), count, residuals) == count);
+        REQUIRE(residuals.size() == count * dim);
+        for (uint64_t i = 0; i < count; ++i) {
+            require_row(strategy, i, i, 0);
+        }
+    }
+
+    SECTION("a second bucket adds a row only where it differs") {
+        TwoTrainBucketsPartitionStrategy strategy(common_param, 2);
+        REQUIRE(strategy.ResidualsForTrain(vectors.data(), count, residuals) == count + 2);
+        REQUIRE(residuals.size() == (count + 2) * dim);
+        auto has_row = [&](uint64_t vector, BucketIdType bucket) {
+            strategy.GetCentroid(bucket, centroid);
+            for (uint64_t row = 0; row < count + 2; ++row) {
+                bool same = true;
+                for (uint64_t d = 0; d < dim; ++d) {
+                    same = same and
+                           residuals[row * dim + d] == vectors[vector * dim + d] - centroid[d];
+                }
+                if (same) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (uint64_t i = 0; i < count; ++i) {
+            REQUIRE(has_row(i, 0));
+        }
+        REQUIRE(has_row(1, 1));
+        REQUIRE(has_row(3, 1));
+    }
+
+    SECTION("the input may be the output") {
+        FixedCentroidPartitionStrategy one_bucket(common_param, 2);
+        residuals.assign(vectors.begin(), vectors.end());
+        REQUIRE(one_bucket.ResidualsForTrain(residuals.data(), count, residuals) == count);
+        for (uint64_t i = 0; i < count; ++i) {
+            require_row(one_bucket, i, i, 0);
+        }
+
+        TwoTrainBucketsPartitionStrategy two_buckets(common_param, 2);
+        Vector<float> expected(allocator.get());
+        REQUIRE(two_buckets.ResidualsForTrain(vectors.data(), count, expected) == count + 2);
+        residuals.assign(vectors.begin(), vectors.end());
+        REQUIRE(two_buckets.ResidualsForTrain(residuals.data(), count, residuals) == count + 2);
+        REQUIRE(residuals == expected);
+    }
+
+    SECTION("every prefix of the rows holds both kinds, from the whole batch") {
+        // Zero vectors, so that a row tells its bucket.
+        constexpr int64_t many = 3000;
+        std::vector<float> zeros(many * dim, 0.0F);
+        TwoTrainBucketsPartitionStrategy strategy(common_param, 2);
+        REQUIRE(strategy.ResidualsForTrain(zeros.data(), many, residuals) == many + many / 2);
+        strategy.GetCentroid(1, centroid);
+        uint64_t second = 0;
+        constexpr uint64_t prefix = many;
+        for (uint64_t row = 0; row < prefix; ++row) {
+            second += residuals[row * dim] == -centroid[0] ? 1 : 0;
+        }
+        REQUIRE(second > prefix / 4);
+        REQUIRE(second < prefix / 2);
+    }
+
+    SECTION("a vector without a bucket adds no row") {
+        RoutelessVectorPartitionStrategy strategy(common_param, 2);
+        REQUIRE(strategy.ResidualsForTrain(vectors.data(), count, residuals) == count - 1);
+        require_row(strategy, 0, 0, 0);
+        require_row(strategy, 1, 2, 0);
+    }
+
+    SECTION("no vectors, no rows") {
+        FixedCentroidPartitionStrategy strategy(common_param, 2);
+        REQUIRE(strategy.ResidualsForTrain(vectors.data(), 0, residuals) == 0);
+        REQUIRE(residuals.empty());
+    }
+}
+
+TEST_CASE("Residual codes train on a joint Build's rows only when the strategy reports one",
+          "[ut][BucketDataCell]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr int64_t dim = 64;
+    constexpr int64_t count = 256;
+    constexpr BucketIdType bucket_count = 2;
+    auto vectors = fixtures::generate_vectors(count, dim, false, 211);
+    IndexCommonParam common_param;
+    common_param.allocator_ = allocator;
+    common_param.dim_ = dim;
+    common_param.metric_ = GENERATE(MetricType::METRIC_TYPE_L2SQR, MetricType::METRIC_TYPE_COSINE);
+    const bool split = GENERATE(false, true);
+    const bool joint = GENERATE(false, true);
+    CAPTURE(split, joint);
+    constexpr const char* sq8 = R"({
+        "io_params": {"type": "memory_io"},
+        "quantization_params": {"type": "sq8"},
+        "buckets_count": 2,
+        "use_residual": true
+    })";
+    constexpr const char* rabitq_split = R"({
+        "io_params": {"type": "memory_io"},
+        "quantization_params": {
+            "type": "rabitq",
+            "rabitq_version": "split",
+            "rabitq_bits_per_dim_query": 32,
+            "rabitq_bits_per_dim_base": 8,
+            "rabitq_bits_per_dim_filter": 2,
+            "fast_encode_rabitq": true
+        },
+        "buckets_count": 2,
+        "use_residual": true
+    })";
+    auto param = std::make_shared<BucketDataCellParameter>();
+    param->FromJson(JsonType::Parse(split ? rabitq_split : sq8));
+    auto make_bucket = [&](const std::shared_ptr<IVFPartitionStrategy>& strategy) {
+        auto bucket = BucketInterface::MakeInstance(param, common_param);
+        bucket->SetStrategy(strategy);
+        return bucket;
+    };
+    auto model_of = [](const BucketInterfacePtr& bucket) {
+        std::ostringstream stream;
+        IOStreamWriter writer(stream);
+        bucket->Serialize(writer);
+        return stream.str();
+    };
+    auto make_strategy = [&]() {
+        return std::make_shared<JointBuildPartitionStrategy>(common_param, bucket_count, joint);
+    };
+
+    auto strategy = make_strategy();
+    auto bucket = make_bucket(strategy);
+    bucket->Train(vectors.data(), count);
+    REQUIRE(strategy->train_assignments_ == static_cast<uint64_t>(joint));
+    if (split) {
+        return;
+    }
+    if (not joint) {
+        // Any other strategy keeps training on its nearest-bucket residuals.
+        auto nearest = make_bucket(
+            std::make_shared<FixedCentroidPartitionStrategy>(common_param, bucket_count));
+        nearest->Train(vectors.data(), count);
+        REQUIRE(model_of(bucket) == model_of(nearest));
+    }
+    // Typed rows train the same codes as FP32 vectors do.
+    auto typed_strategy = make_strategy();
+    auto typed = make_bucket(typed_strategy);
+    const TrainingRows rows(vectors.data(),
+                            count,
+                            dim,
+                            DataTypes::DATA_TYPE_FLOAT,
+                            dim * sizeof(float),
+                            vectors.size() * sizeof(float));
+    typed->TrainRows(rows);
+    REQUIRE(typed_strategy->train_assignments_ == static_cast<uint64_t>(joint));
+    REQUIRE(model_of(typed) == model_of(bucket));
 }
 
 TEST_CASE("BucketDataCell batch query handles all bucket quantizers", "[ut][BucketDataCell]") {

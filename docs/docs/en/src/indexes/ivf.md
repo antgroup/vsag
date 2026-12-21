@@ -146,8 +146,8 @@ Place IVF build options inside `index_param`. Top-level common fields (`dtype`, 
 | `first_order_buckets_count` | int | `10` | First-level centroid count when `partition_strategy_type: "gno_imi"`. |
 | `second_order_buckets_count` | int | `10` | Second-level residual centroid count when `partition_strategy_type: "gno_imi"`. |
 | `buckets_per_data` | int | `1` | Number of nearest buckets each vector joins (`1` required for `"bucket"` precise layout or RaBitQ split). |
-| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"kmedoids"` (`"ivf"` + `float32` only), or `"random"`. |
-| `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | Positive iteration count for `"kmeans"` centroid clustering. |
+| `ivf_train_type` | string | `"kmeans"` | Centroid trainer: `"kmeans"`, `"e_means"` (`"ivf"` only), `"kmedoids"` (`"ivf"` + `float32` only), `"balanced_kmeans"` (`"ivf"` only; [equal-size buckets](#balanced-k-means-training)), or `"random"`. Other names are rejected. |
+| `kmeans_iter_count` | int | `25` (`ivf`), `30` (`gno_imi`) | Positive iteration count for `"kmeans"` and `"balanced_kmeans"` centroid clustering. |
 | `e_means_epochs` | int | `3` | Positive passes over the training sample when `ivf_train_type: "e_means"`. |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | Vectors sampled for centroid and quantizer training (`>= 512` when set explicitly). |
 | `use_route_graph` | bool | `true` | Build an HGraph over `"ivf"` centroids to accelerate large-bucket-count routing; ignored by `"gno_imi"`. |
@@ -223,6 +223,51 @@ vsag::IndexPtr LoadIvfWithExternalPreciseReader(
 
 Setting both `base_quantization_type` and `precise_quantization_type` to `"rabitq"` with `use_reorder: true`, `rabitq_bits_per_dim_query: 32`, `rabitq_bits_per_dim_base` (`x`), and `rabitq_bits_per_dim_precise` (`y`, with `x + y <= 8`) packs `x`-bit filter planes into 32-vector bucket blocks and stores `y`-bit supplements separately. Coarse scanning scores only `x` bits and carries the saved inner product forward so reranking reads only `y`-bit supplements without unpacking `x` bits again. Split storage requires `buckets_per_data: 1` and `graph_build_threshold: 0`, and supports homogeneous `memory_io`, `block_memory_io`, `buffer_io`, `async_io`, `mmap_io`, `reader_io`, or hybrid `block_memory_io` filter + `async_io` supplement; see [RaBitQ x+y Split](../quantization/rabitq_split.md).
 
+### Balanced k-means training
+
+Plain k-means lets the data decide how large each bucket is, so skewed or duplicated data leaves a few oversized buckets that slow down every query routed to them. Set `ivf_train_type: "balanced_kmeans"` to fill the buckets of the first `Build` evenly: each one receives `floor(n / buckets_count)` or `ceil(n / buckets_count)` vectors.
+
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 128,
+    "index_param": {
+        "partition_strategy_type": "ivf",
+        "ivf_train_type": "balanced_kmeans",
+        "buckets_count": 4096
+    }
+}
+```
+
+Each training iteration assigns the sample under that size limit and then moves every centroid to the mean of its cluster, as k-means does. The assignment is an auction with one price per cluster: a vector bids for the cluster with the lowest distance plus price, and a full cluster keeps its highest bidders. Within a small tolerance, for the distances as computed in `float32`, the result is optimal for the current centroids and cluster sizes, so the loss does not grow between iterations. Each vector remembers its 16 cheapest clusters and a lower bound for the others, so no `n x buckets_count` distance matrix is needed. If dense data exceeds a fixed work budget, training switches to a two-level split that keeps the exact sizes.
+
+| Per iteration, for `n` vectors and `k` buckets | `"kmeans"` | `"balanced_kmeans"` |
+| --- | --- | --- |
+| Distance computations | `O(n * k * dim)` | `O(n * k * dim)`, plus `O(r * k * dim)` for `r` re-scored vectors |
+| Assignment | Nearest centroid | Auction, `O(16 * b)` for `b` bids |
+| Working memory | One `min(n, 65536) x k` distance block (`k` below 10000) | `O(16 * n + k * dim)`, plus one distance tile per thread |
+| Cluster sizes | Unconstrained | `floor(n / k)` or `ceil(n / k)` |
+
+Trade-offs against `"kmeans"`, measured with [`cluster_benchmark`](../resources/cluster_benchmark.md#measured-results):
+
+- **Loss:** within 0.3% on uniform and SIFT data and lower on GloVe, but 1.2% to 4.6% higher on overlapping skewed mixtures. It is several times higher when small, far-apart groups have to share clusters.
+- **Training cost:** 1.4 to 3.9 times faster with 11 to 17 times less memory at 4096 buckets; on small skewed sets it can take about four times as long.
+- **Search:** at the same `scan_buckets_count` a query scans fewer vectors, with about the same recall on SIFT and lower recall on GloVe. At about the same throughput, recall is equal or higher.
+
+Choose it when the largest bucket matters: skewed or duplicated data, buckets kept on disk or moved between shards, or latency that must stay predictable. On evenly spread data it builds about the same index as `"kmeans"`.
+
+What to expect when you enable it:
+
+- Later `Add` calls place vectors in their nearest bucket, so bucket sizes drift as the index grows.
+- With `buckets_per_data` above `1`, only the first copy of each vector is balanced.
+- A `Build` on a trained or exported model may bring fewer vectors than buckets; each vector then gets a bucket of its own.
+- Codes stored relative to a centroid (`use_residual`, RaBitQ split) are trained on residuals from both the balanced and the nearest buckets, so they cover `Build` and later `Add` calls.
+- With `dtype` `float16` or `bfloat16`, a `Build` into an empty index decodes all its vectors to `float32` for the assignment, which takes `4 * n * dim` bytes.
+- `enable_gpu_build` keeps training and the buckets of the first `Build` on the host; the device only finds nearest buckets, for later `Add` calls and for training residual codes.
+- `"gno_imi"` rejects `"balanced_kmeans"`, as it rejects `"e_means"` and `"kmedoids"`.
+- An index loads into a reader configured with another trainer, except that `"kmedoids"` indexes and readers only match each other.
+
 ### CUDA-accelerated build and `kmedoids` callbacks
 
 - **CUDA build (`enable_gpu_build: true`)**: When compiled with `ENABLE_CUDA=ON` under `partition_strategy_type: "ivf"`, k-means++ seeding, centroid assignment/accumulation, and base-vector bucket assignment stream on the GPU within `gpu_memory_budget` (`ip` bucket routing and reproducible reductions stay on CPU). Missing CUDA support, invalid device ordinals, or insufficient work/memory fall back silently to CPU. Snapshots built on GPU load normally on CPU-only hosts.
@@ -278,7 +323,7 @@ When custom-distance KNN combines `use_attribute_filter: true` and an external `
 
 ![IVF overview](../figures/indexes/ivf-overview.svg)
 
-At build time, IVF clusters a training sample into `buckets_count` Voronoi centroids (or `first_order_buckets_count` x `second_order_buckets_count` product centroids under `"gno_imi"`) and appends each vector to its nearest `buckets_per_data` inverted lists using `base_quantization_type` (optionally residual-encoded as `x - c`). Under `"ivf"`, an optional HGraph over centroids (`use_route_graph: true`) accelerates bucket selection when `buckets_count` is large. At query time, IVF identifies the `scan_buckets_count` closest centroids and scans only those inverted lists, lowering work from `O(N)` to roughly `O(N * scan_buckets_count / buckets_count)`. When `use_reorder: true` is enabled, the coarse scan keeps `factor * topk` candidates and rescores them against `precise_quantization_type` before returning `topk`.
+At build time, IVF clusters a training sample into `buckets_count` Voronoi centroids (or `first_order_buckets_count` x `second_order_buckets_count` product centroids under `"gno_imi"`) and appends each vector to its nearest `buckets_per_data` inverted lists using `base_quantization_type` (optionally residual-encoded as `x - c`). Under `"ivf"`, an optional HGraph over centroids (`use_route_graph: true`) accelerates bucket selection when `buckets_count` is large. At query time, IVF identifies the `scan_buckets_count` closest centroids and scans only those inverted lists, lowering work from `O(N)` to roughly `O(N * scan_buckets_count / buckets_count)`. When `use_reorder: true` is enabled, the coarse scan keeps `factor * topk` candidates and rescores them against `precise_quantization_type` before returning `topk`. With [`"balanced_kmeans"`](#balanced-k-means-training), the first `Build` fills all inverted lists evenly instead.
 
 ## Constraints and pitfalls
 

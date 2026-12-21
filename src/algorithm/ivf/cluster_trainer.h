@@ -17,6 +17,7 @@
 
 #include <cstring>
 
+#include "impl/cluster/balanced_kmeans_cluster.h"
 #include "impl/cluster/e_means_cluster.h"
 #include "impl/cluster/kmeans_cluster.h"
 #include "impl/cluster/kmedoids_cluster.h"
@@ -88,6 +89,26 @@ TrainFlatCentroids(const DatasetPtr& dataset,
         for (auto row : cls.medoid_ids_) {
             medoid_labels.push_back(labels[row]);
         }
+    } else if (ivf_partition_strategy_param_->partition_train_type ==
+               IVFNearestPartitionTrainerType::BalancedKMeansTrainer) {
+        // The same squared-L2 objective, sample, iteration count and (in the caller) cosine
+        // normalization as the kmeans trainer; only the cluster sizes are constrained.
+        BalancedKMeansCluster cls(static_cast<int32_t>(dim), allocator_, thread_pool_);
+        BalancedKMeansOptions options;
+        options.iterations = ivf_partition_strategy_param_->GetKMeansIterCount();
+        // FP32 samples are read in place. FP16/BF16 samples are decoded to FP32 once,
+        // because the auction reads every vector in every iteration: the copy is as large
+        // as an FP32 sample of the same size, twice the half-precision one.
+        const IVFInput input(dataset, data_type);
+        Vector<float> decoded(allocator_);
+        const auto sample_count = static_cast<uint64_t>(dataset->GetNumElements());
+        // Only the centroids are kept. The trainer's last assignment produced them but
+        // is not one to them: a Build assigns afresh, as the residual codes do.
+        cls.Run(static_cast<uint32_t>(bucket_count_),
+                input.Rows(0, sample_count, decoded),
+                sample_count,
+                options);
+        std::memcpy(data.data(), cls.k_centroids_, dim * bucket_count_ * sizeof(float));
     } else if (ivf_partition_strategy_param_->partition_train_type ==
                IVFNearestPartitionTrainerType::RandomTrainer) {
         auto selected = select_k_numbers(dataset->GetNumElements(), bucket_count_);

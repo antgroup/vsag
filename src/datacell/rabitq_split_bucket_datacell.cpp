@@ -1353,6 +1353,15 @@ RaBitQSplitBucketDataCell::Train(const void* data, uint64_t count) {
     }
     CHECK_ARGUMENT(count <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
                    "RaBitQ split training count is too large");
+    if (this->strategy_->GetTrainingCapabilities().assigns_build_jointly) {
+        // The residuals the codes will encode: each vector against the buckets a balanced
+        // Build and an Add can place it in.
+        const auto rows = this->strategy_->ResidualsForTrain(
+            classify_data, static_cast<int64_t>(count), train_data);
+        this->codes_->Train(train_data.data(), rows);
+        this->rebuild_residual_centroid_transforms();
+        return;
+    }
     auto buckets =
         this->strategy_->ClassifyDatas(classify_data, static_cast<int64_t>(count), 1, nullptr);
     for (uint64_t i = 0; i < count; ++i) {

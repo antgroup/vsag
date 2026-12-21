@@ -146,8 +146,8 @@ print(hit_ids, hit_dists)
 | `first_order_buckets_count` | int | `10` | `partition_strategy_type: "gno_imi"` 时的一级质心数。 |
 | `second_order_buckets_count` | int | `10` | `partition_strategy_type: "gno_imi"` 时的二级残差质心数。 |
 | `buckets_per_data` | int | `1` | 每条向量写入的最近分桶数（使用 `"bucket"` 精排布局或 RaBitQ 拆分时须为 `1`）。 |
-| `ivf_train_type` | string | `"kmeans"` | 质心训练算法：`"kmeans"`、`"e_means"`（仅 `"ivf"`）、`"kmedoids"`（仅 `"ivf"` + `float32`）或 `"random"`。 |
-| `kmeans_iter_count` | int | `25`（`ivf`）、`30`（`gno_imi`） | `"kmeans"` 质心聚类的正整数迭代轮数。 |
+| `ivf_train_type` | string | `"kmeans"` | 质心训练算法：`"kmeans"`、`"e_means"`（仅 `"ivf"`）、`"kmedoids"`（仅 `"ivf"` + `float32`）、`"balanced_kmeans"`（仅 `"ivf"`，[各桶等量](#均衡-k-means-训练)）或 `"random"`；其他取值会被拒绝。 |
+| `kmeans_iter_count` | int | `25`（`ivf`）、`30`（`gno_imi`） | `"kmeans"` 与 `"balanced_kmeans"` 质心聚类的正整数迭代轮数。 |
 | `e_means_epochs` | int | `3` | `ivf_train_type: "e_means"` 时遍历训练样本的正整数轮数。 |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | 质心与量化器训练采样上限（显式设置时须 `>= 512`）。 |
 | `use_route_graph` | bool | `true` | 在 `"ivf"` 质心上构建 HGraph 路由图以加速大桶数选桶；`"gno_imi"` 忽略此项。 |
@@ -223,6 +223,51 @@ vsag::IndexPtr LoadIvfWithExternalPreciseReader(
 
 将 `base_quantization_type` 与 `precise_quantization_type` 同时设为 `"rabitq"`，并配置 `use_reorder: true`、`rabitq_bits_per_dim_query: 32`、`rabitq_bits_per_dim_base`（`x`）与 `rabitq_bits_per_dim_precise`（`y`，满足 `x + y <= 8`）后，IVF 会将 `x` 位过滤平面按桶内 32 向量块紧凑打包，并将 `y` 位补充码独立存放。粗排仅扫描 `x` 位并保存量化内积，精排直接叠加 `y` 位补充贡献，无需二次读取或解包 `x` 位。该模式要求 `buckets_per_data: 1` 且 `graph_build_threshold: 0`，支持同构 `memory_io`、`block_memory_io`、`buffer_io`、`async_io`、`mmap_io`、`reader_io`，以及 `block_memory_io` 过滤码加 `async_io` 补充码的混合布局；详见 [RaBitQ x+y 拆分](../quantization/rabitq_split.md)。
 
+### 均衡 k-means 训练
+
+普通 k-means 的桶大小由数据决定：数据偏斜或含大量重复向量时，会出现少数超大的桶，路由到这些桶的查询都会变慢。设置 `ivf_train_type: "balanced_kmeans"` 后，首次 `Build` 会均匀填充所有桶，每个桶写入 `floor(n / buckets_count)` 或 `ceil(n / buckets_count)` 条向量。
+
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 128,
+    "index_param": {
+        "partition_strategy_type": "ivf",
+        "ivf_train_type": "balanced_kmeans",
+        "buckets_count": 4096
+    }
+}
+```
+
+每轮训练先在该大小限制下为样本分配簇，再像 k-means 一样把质心移到簇内均值。分配以拍卖方式求解，每个簇有一个价格：向量向“距离 + 价格”最低的簇出价，已满的簇只保留出价最高的向量。在很小的容差内，分配结果对当前质心和簇大小是最优的（针对以 `float32` 算出的距离），因此损失不会逐轮上升。每条向量只记录代价最低的 16 个簇和其余簇的下界，不需要 `n x buckets_count` 的距离矩阵。稠密数据超出固定的工作量预算时，训练改用两级划分，簇大小依然精确。
+
+| 每轮迭代（`n` 条向量、`k` 个桶） | `"kmeans"` | `"balanced_kmeans"` |
+| --- | --- | --- |
+| 距离计算 | `O(n * k * dim)` | `O(n * k * dim)`，另加重新打分的 `r` 条向量 `O(r * k * dim)` |
+| 分配 | 最近质心 | 拍卖，`b` 次出价为 `O(16 * b)` |
+| 工作内存 | 一个 `min(n, 65536) x k` 距离块（`k` 小于 10000） | `O(16 * n + k * dim)`，另加每线程一个距离分块 |
+| 簇大小 | 不受约束 | `floor(n / k)` 或 `ceil(n / k)` |
+
+与 `"kmeans"` 相比的取舍（使用 [`cluster_benchmark`](../resources/cluster_benchmark.md#实测结果) 测得）：
+
+- **损失**：均匀数据与 SIFT 上相差不到 0.3%，GloVe 上更低；分量重叠的偏斜数据上高 1.2% 到 4.6%。多个相距很远的小簇必须共用一个簇时，损失会高出数倍。
+- **训练开销**：4096 个桶时快 1.4 到 3.9 倍，内存少 11 到 17 倍；在小规模偏斜数据上，耗时可能达到约 4 倍。
+- **检索**：`scan_buckets_count` 相同时扫描的向量更少，召回率在 SIFT 上基本相同，在 GloVe 上更低；吞吐相近时，召回率持平或更高。
+
+当最大桶的代价很重要时选用：数据偏斜或重复较多、桶存放在磁盘或需要在分片间迁移，或要求查询延迟稳定。在均匀分布的数据上，得到的索引与 `"kmeans"` 基本相同。
+
+启用后需要注意：
+
+- 之后 `Add` 的向量写入最近的桶，因此桶大小会随索引增长逐渐偏离。
+- `buckets_per_data` 大于 `1` 时，只有每条向量的第一份副本是均衡的。
+- 在已训练或导出的模型上执行 `Build` 时，向量数可以少于桶数，此时每条向量独占一个桶。
+- 以质心残差存储的编码（`use_residual`、RaBitQ 拆分）同时使用均衡桶和最近桶的残差训练，因此既覆盖 `Build`，也覆盖后续 `Add`。
+- `dtype` 为 `float16` 或 `bfloat16` 时，对空索引执行 `Build` 会先把全部向量解码为 `float32` 再分配，需要 `4 * n * dim` 字节。
+- 开启 `enable_gpu_build` 时，训练和首次 `Build` 的分桶仍在主机上执行；设备只负责查找最近桶，用于后续 `Add` 和残差编码的训练。
+- `"gno_imi"` 会拒绝 `"balanced_kmeans"`，与拒绝 `"e_means"`、`"kmedoids"` 一致。
+- 索引可以由配置了其他训练方式的读取端加载；唯一的例外是 `"kmedoids"`，它的索引与读取端只能相互匹配。
+
 ### CUDA 加速构建与 `kmedoids` 自定义距离选桶
 
 - **CUDA 构建（`enable_gpu_build: true`）**：当编译开启 `ENABLE_CUDA=ON` 且 `partition_strategy_type: "ivf"` 时，k-means++ 播种、质心分配与累加以及底库向量分桶会在 `gpu_memory_budget` 显存预算内按块流式卸载到 GPU（`ip` 度量选桶与可复现归约仍留在 CPU）。若未编译 CUDA、设备不可用或规模低于阈值，构建会自动静默回退到 CPU；GPU 构建产出的快照可在无 GPU 机器上直接加载检索。
@@ -278,7 +323,7 @@ void RunProfiledIvfSearch(const vsag::IndexPtr& index, vsag::SearchRequest& requ
 
 ![IVF overview](../figures/indexes/ivf-overview.svg)
 
-构建阶段，IVF 从训练样本聚类生成 `buckets_count` 个 Voronoi 质心（或 `"gno_imi"` 下的 `first_order_buckets_count` x `second_order_buckets_count` 双层正交质心），并将每条向量按 `base_quantization_type`（可选 `x - c` 残差编码）写入最近的 `buckets_per_data` 条倒排链。在 `"ivf"` 策略下，默认开启的质心路由图（`use_route_graph: true`）可避免大桶数下的线性中心比对。查询到达时，IVF 先定位最近的 `scan_buckets_count` 个分桶并仅扫描这些桶内的编码，将搜索复杂度由 `O(N)` 降至约 `O(N * scan_buckets_count / buckets_count)`。若开启了 `use_reorder: true`，粗排会保留 `factor * topk` 个候选，再读取 `precise_quantization_type` 重打分并返回最终 `topk` 结果。
+构建阶段，IVF 从训练样本聚类生成 `buckets_count` 个 Voronoi 质心（或 `"gno_imi"` 下的 `first_order_buckets_count` x `second_order_buckets_count` 双层正交质心），并将每条向量按 `base_quantization_type`（可选 `x - c` 残差编码）写入最近的 `buckets_per_data` 条倒排链。在 `"ivf"` 策略下，默认开启的质心路由图（`use_route_graph: true`）可避免大桶数下的线性中心比对。查询到达时，IVF 先定位最近的 `scan_buckets_count` 个分桶并仅扫描这些桶内的编码，将搜索复杂度由 `O(N)` 降至约 `O(N * scan_buckets_count / buckets_count)`。若开启了 `use_reorder: true`，粗排会保留 `factor * topk` 个候选，再读取 `precise_quantization_type` 重打分并返回最终 `topk` 结果。使用 [`"balanced_kmeans"`](#均衡-k-means-训练) 时，首次 `Build` 会改为均匀填充所有倒排链。
 
 ## 约束与常见问题
 

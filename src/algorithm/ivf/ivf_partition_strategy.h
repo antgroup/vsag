@@ -71,6 +71,10 @@ public:
         bool supports_typed_rows{false};
         bool gpu_enabled{false};
         BucketIdType minimum_samples{0};
+        // A Build into an empty index places its vectors together, under the bucket sizes,
+        // in one ClassifyDatasForBuild call, and residual codes train on ResidualsForTrain.
+        // Otherwise every vector is placed on its own, at its nearest buckets.
+        bool assigns_build_jointly{false};
     };
 
     virtual TrainingCapabilities
@@ -101,6 +105,33 @@ public:
         }
         return ids;
     }
+
+    /// Buckets of the vectors of a Build into an empty index, all in one call. A strategy
+    /// with assigns_build_jointly overrides this; by default every vector goes to its
+    /// nearest buckets, exactly as Add does.
+    virtual Vector<BucketIdType>
+    ClassifyDatasForBuild(const void* datas, int64_t count, BucketIdType buckets_per_data) {
+        return ClassifyDatas(datas, count, buckets_per_data, nullptr);
+    }
+
+    /// Buckets of training vectors for codes that depend on their bucket (residuals):
+    /// the same number per vector, `size() / count`, naming every bucket a Build or Add
+    /// can encode it against, so the codes are trained on residuals like the ones they
+    /// will encode. By default that is the nearest bucket, where both put a vector.
+    virtual Vector<BucketIdType>
+    ClassifyDatasForTrain(const void* datas, int64_t count) {
+        return ClassifyDatas(datas, count, 1, nullptr);
+    }
+
+    /// Writes the residuals of `datas` to their buckets of ClassifyDatasForTrain, with one
+    /// row of `dim_` floats per different bucket of a vector, and returns the row count.
+    /// `datas` may be the storage of `residuals`, sized for it, so one bucket per vector
+    /// needs no further buffer and keeps the rows in order. Further rows are shuffled in,
+    /// with a fixed seed, because product quantizers train on a prefix of the rows and
+    /// have to see both kinds, from every part of the batch. A slot the routing left
+    /// without a bucket adds no row.
+    virtual uint64_t
+    ResidualsForTrain(const float* datas, int64_t count, Vector<float>& residuals);
 
     virtual void
     GetCentroid(BucketIdType bucket_id, Vector<float>& centroid) = 0;
