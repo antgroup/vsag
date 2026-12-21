@@ -58,13 +58,14 @@ compute_centroids_and_norms(const float* __restrict__ ema_sums,
     const float inv = static_cast<float>(1.0 / ema_counts[j]);
     const float* src = ema_sums + static_cast<uint64_t>(j) * dim;
     float* dst = centroids + static_cast<uint64_t>(j) * dim;
-    float acc = 0.0F;
+    double acc = 0.0;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
         const float c = src[d] * inv;
         dst[d] = c;
-        acc += c * c;
+        const double cd = static_cast<double>(c);
+        acc += cd * cd;
     }
-    __shared__ float s[kThreads];
+    __shared__ double s[kThreads];
     s[threadIdx.x] = acc;
     __syncthreads();
     for (int t = blockDim.x / 2; t > 0; t >>= 1) {
@@ -74,7 +75,7 @@ compute_centroids_and_norms(const float* __restrict__ ema_sums,
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        centroid_sqr[j] = s[0];
+        centroid_sqr[j] = static_cast<float>(s[0]);
     }
 }
 
@@ -97,13 +98,14 @@ finalize_centroids_and_norms(const float* __restrict__ ema_sums,
     const float inv =
         static_cast<float>(1.0 / (fc > 0 ? static_cast<double>(fc) : ema_counts[j]));
     float* dst = centroids + static_cast<uint64_t>(j) * dim;
-    float acc = 0.0F;
+    double acc = 0.0;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
         const float c = src[d] * inv;
         dst[d] = c;
-        acc += c * c;
+        const double cd = static_cast<double>(c);
+        acc += cd * cd;
     }
-    __shared__ float s[kThreads];
+    __shared__ double s[kThreads];
     s[threadIdx.x] = acc;
     __syncthreads();
     for (int t = blockDim.x / 2; t > 0; t >>= 1) {
@@ -113,7 +115,7 @@ finalize_centroids_and_norms(const float* __restrict__ ema_sums,
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        centroid_sqr[j] = s[0];
+        centroid_sqr[j] = static_cast<float>(s[0]);
     }
 }
 
@@ -121,11 +123,12 @@ __global__ void
 emeans_row_sqr_norms(const float* __restrict__ x, int dim, float* __restrict__ out) {
     const int r = blockIdx.x;
     const float* p = x + static_cast<uint64_t>(r) * dim;
-    float acc = 0.0F;
+    double acc = 0.0;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        acc += p[i] * p[i];
+        const double v = static_cast<double>(p[i]);
+        acc += v * v;
     }
-    __shared__ float s[kThreads];
+    __shared__ double s[kThreads];
     s[threadIdx.x] = acc;
     __syncthreads();
     for (int t = blockDim.x / 2; t > 0; t >>= 1) {
@@ -135,24 +138,33 @@ emeans_row_sqr_norms(const float* __restrict__ x, int dim, float* __restrict__ o
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        out[r] = s[0];
+        out[r] = static_cast<float>(s[0]);
     }
 }
 
 // dist is column-major (k rows x n cols) holding -2 * <c, x>.
-// Adds ||c||^2 and selects the argmin per column in place on the device.
+// Adds ||c||^2 to find candidate argmin, refines cancellation-sensitive candidates using direct
+// FP64 squared differences ||x - c||^2, and (when best_val != nullptr) writes the exact squared
+// distance for the selected centroid.
 __global__ void
 emeans_fused_argmin(const float* __restrict__ dist,
                     int k,
+                    int dim,
+                    const float* __restrict__ rows,
+                    const float* __restrict__ centroids,
                     const float* __restrict__ c_sqr,
+                    const float* __restrict__ q_sqr,
                     int* __restrict__ best_idx,
                     float* __restrict__ best_val) {
-    extern __shared__ char raw[];
-    float* s_val = reinterpret_cast<float*>(raw);
-    int* s_idx = reinterpret_cast<int*>(s_val + blockDim.x);
+    __shared__ float s_val[kThreads];
+    __shared__ int s_idx[kThreads];
+    __shared__ double s_exact_val[kThreads];
+    __shared__ int s_exact_idx[kThreads];
+    __shared__ int s_ambiguous;
 
     const int q = blockIdx.x;
     const float* col = dist + static_cast<uint64_t>(q) * k;
+    const double x_sqr_d = static_cast<double>(q_sqr[q]);
     float lv = FLT_MAX;
     int li = 0;
     for (int c = threadIdx.x; c < k; c += blockDim.x) {
@@ -177,19 +189,121 @@ emeans_fused_argmin(const float* __restrict__ dist,
         }
         __syncthreads();
     }
+
+    const double best_approx_d = static_cast<double>(s_val[0]);
+    int chosen_idx = s_idx[0];
+    const double best_c_sqr_d = static_cast<double>(c_sqr[chosen_idx]);
+    const double rel_tol =
+        fmax(1e-3, 16.0 * static_cast<double>(FLT_EPSILON) * static_cast<double>(dim > 0 ? dim : 1));
+
     if (threadIdx.x == 0) {
-        best_idx[q] = s_idx[0];
-        if (best_val != nullptr) {
-            best_val[q] = s_val[0];
+        s_ambiguous = 0;
+    }
+    __syncthreads();
+
+    bool local_ambiguous =
+        !isfinite(best_approx_d) || !isfinite(x_sqr_d) || !isfinite(best_c_sqr_d);
+    if (!local_ambiguous) {
+        for (int c = threadIdx.x; c < k; c += blockDim.x) {
+            if (c == chosen_idx) {
+                continue;
+            }
+            const double col_d = static_cast<double>(col[c]);
+            const double cs_d = static_cast<double>(c_sqr[c]);
+            const double v_d = col_d + cs_d;
+            const double scale = x_sqr_d + best_c_sqr_d + cs_d + fabs(col_d);
+            if (!isfinite(v_d) || !isfinite(scale) || v_d <= best_approx_d + rel_tol * scale) {
+                local_ambiguous = true;
+                break;
+            }
         }
     }
-}
+    if (local_ambiguous) {
+        atomicExch(&s_ambiguous, 1);
+    }
+    __syncthreads();
 
-__global__ void
-emeans_add_qsqr(const float* __restrict__ q_sqr, float* __restrict__ best_val, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        best_val[i] += q_sqr[i];
+    const float* x_row = rows + static_cast<uint64_t>(q) * static_cast<uint64_t>(dim);
+    if (s_ambiguous != 0) {
+        double best_exact = DBL_MAX;
+        int best_exact_c = chosen_idx;
+        const bool non_finite_base =
+            !isfinite(best_approx_d) || !isfinite(x_sqr_d) || !isfinite(best_c_sqr_d);
+        for (int c = threadIdx.x; c < k; c += blockDim.x) {
+            bool check_c = (c == chosen_idx) || non_finite_base;
+            if (!check_c) {
+                const double col_d = static_cast<double>(col[c]);
+                const double cs_d = static_cast<double>(c_sqr[c]);
+                const double v_d = col_d + cs_d;
+                const double scale = x_sqr_d + best_c_sqr_d + cs_d + fabs(col_d);
+                check_c =
+                    (!isfinite(v_d) || !isfinite(scale) || v_d <= best_approx_d + rel_tol * scale);
+            }
+            if (check_c) {
+                const float* c_row =
+                    centroids + static_cast<uint64_t>(c) * static_cast<uint64_t>(dim);
+                double exact = 0.0;
+                for (int d = 0; d < dim; ++d) {
+                    const double diff =
+                        static_cast<double>(x_row[d]) - static_cast<double>(c_row[d]);
+                    exact += diff * diff;
+                }
+                if (exact < best_exact || (exact == best_exact && c < best_exact_c)) {
+                    best_exact = exact;
+                    best_exact_c = c;
+                }
+            }
+        }
+        s_exact_val[threadIdx.x] = best_exact;
+        s_exact_idx[threadIdx.x] = best_exact_c;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (threadIdx.x < s) {
+                const double ov = s_exact_val[threadIdx.x + s];
+                const int oi = s_exact_idx[threadIdx.x + s];
+                if (ov < s_exact_val[threadIdx.x] ||
+                    (ov == s_exact_val[threadIdx.x] && oi < s_exact_idx[threadIdx.x])) {
+                    s_exact_val[threadIdx.x] = ov;
+                    s_exact_idx[threadIdx.x] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        chosen_idx = s_exact_idx[0];
+        if (best_val != nullptr) {
+            if (threadIdx.x == 0) {
+                best_idx[q] = chosen_idx;
+                best_val[q] = static_cast<float>(s_exact_val[0]);
+            }
+            return;
+        }
+    }
+
+    if (best_val != nullptr) {
+        const float* c_row =
+            centroids + static_cast<uint64_t>(chosen_idx) * static_cast<uint64_t>(dim);
+        double acc = 0.0;
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            const double diff = static_cast<double>(x_row[d]) - static_cast<double>(c_row[d]);
+            acc += diff * diff;
+        }
+        s_exact_val[threadIdx.x] = acc;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (threadIdx.x < s) {
+                s_exact_val[threadIdx.x] += s_exact_val[threadIdx.x + s];
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            best_idx[q] = chosen_idx;
+            best_val[q] = static_cast<float>(s_exact_val[0]);
+        }
+        return;
+    }
+
+    if (threadIdx.x == 0) {
+        best_idx[q] = chosen_idx;
     }
 }
 
@@ -430,7 +544,6 @@ CudaRunEMeans(const CudaEMeansParams& params,
 
     const float neg_two = -2.0F;
     const float zero = 0.0F;
-    const size_t argmin_shared = kThreads * (sizeof(float) + sizeof(int));
     const dim3 acc_block(kWarpWidth, kAccumulateWarps);
     const uint64_t ema_sum_blocks = (kd + kThreads - 1) / kThreads;
     const uint32_t ema_cnt_blocks = static_cast<uint32_t>((kk + kThreads - 1) / kThreads);
@@ -489,6 +602,8 @@ CudaRunEMeans(const CudaEMeansParams& params,
                                     s) != cudaSuccess) {
                     return false;
                 }
+                emeans_row_sqr_norms<<<static_cast<int>(sub_len), kThreads, 0, s>>>(
+                    session.d_rows.Get(), params.dim, session.d_row_sqr.Get());
                 if (cublasSgemm(session.blas.Get(),
                                 CUBLAS_OP_T,
                                 CUBLAS_OP_N,
@@ -505,10 +620,14 @@ CudaRunEMeans(const CudaEMeansParams& params,
                                 static_cast<int>(kk)) != CUBLAS_STATUS_SUCCESS) {
                     return false;
                 }
-                emeans_fused_argmin<<<static_cast<int>(sub_len), kThreads, argmin_shared, s>>>(
+                emeans_fused_argmin<<<static_cast<int>(sub_len), kThreads, 0, s>>>(
                     session.d_distances.Get(),
                     static_cast<int>(kk),
+                    params.dim,
+                    session.d_rows.Get(),
+                    session.d_centroids.Get(),
                     session.d_centroid_sqr.Get(),
+                    session.d_row_sqr.Get(),
                     session.d_best_idx.Get(),
                     nullptr);
 
@@ -644,14 +763,16 @@ CudaRunEMeans(const CudaEMeansParams& params,
                         static_cast<int>(kk)) != CUBLAS_STATUS_SUCCESS) {
             return false;
         }
-        emeans_fused_argmin<<<static_cast<int>(cur), kThreads, argmin_shared, s>>>(
+        emeans_fused_argmin<<<static_cast<int>(cur), kThreads, 0, s>>>(
             session.d_distances.Get(),
             static_cast<int>(kk),
+            params.dim,
+            session.d_rows.Get(),
+            session.d_centroids.Get(),
             session.d_centroid_sqr.Get(),
+            session.d_row_sqr.Get(),
             session.d_best_idx.Get(),
             session.d_best_val.Get());
-        emeans_add_qsqr<<<static_cast<int>((cur + kThreads - 1) / kThreads), kThreads, 0, s>>>(
-            session.d_row_sqr.Get(), session.d_best_val.Get(), static_cast<int>(cur));
         if (cudaMemcpyAsync(session.h_labels.Get(),
                             session.d_best_idx.Get(),
                             cur * sizeof(int32_t),

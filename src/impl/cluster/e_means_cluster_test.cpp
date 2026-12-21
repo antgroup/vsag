@@ -473,5 +473,26 @@ TEST_CASE("EMeans CUDA backend matches CPU and handles fallbacks safely", "[ut][
         for (uint64_t i = 0; i < static_cast<uint64_t>(k) * dim; ++i) {
             REQUIRE(oom_gpu.k_centroids_[i] == prev_centroids[i]);
         }
+
+        // 7. Cancellation-sensitive large-offset vectors keep exact nearest-centroid ordering
+        // and consistent zero reassignment error (e.g., (1, 1, 4096) vs (0, 0, 4096) and 8192).
+        for (const float offset : {4096.0F, 8192.0F}) {
+            const std::vector<float> cancel_data = {
+                1.0F, 1.0F, offset, 0.0F, 0.0F, offset,
+            };
+            vsag::EMeansCluster cancel_gpu(3, allocator.get(), nullptr, cfg);
+            double cancel_err = -1.0;
+            auto cancel_labels = cancel_gpu.Run(2, cancel_data.data(), 2, 1, &cancel_err, 0U, 2, 0.5);
+            REQUIRE(cancel_gpu.LastRunUsedGpu());
+            REQUIRE(cancel_labels.size() == 2);
+            REQUIRE(cancel_labels[0] != cancel_labels[1]);
+            REQUIRE(cancel_err == 0.0);
+            for (int row = 0; row < 2; ++row) {
+                const int lbl = cancel_labels[row];
+                for (int d = 0; d < 3; ++d) {
+                    REQUIRE(cancel_gpu.k_centroids_[lbl * 3 + d] == cancel_data[row * 3 + d]);
+                }
+            }
+        }
     }
 }
