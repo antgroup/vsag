@@ -691,3 +691,46 @@ TEST_CASE("EMeansCluster preserves previous centroids when final centroid alloca
         REQUIRE(cluster.k_centroids_[i] == prev_snapshot[i]);
     }
 }
+
+TEST_CASE("EMeans RunFP16 keeps empty-cluster centroids finite under extreme EMA decay",
+          "[ut][EMeansCluster]") {
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+    constexpr int32_t dim = 16;
+    constexpr uint64_t count = 1024;
+    constexpr uint32_t k = 2;
+
+    SECTION("all-zero vectors with batch_size=1 and peak_step=1.0") {
+        std::vector<uint16_t> zeros(count * static_cast<uint64_t>(dim), 0);
+        vsag::EMeansCluster cluster(dim, allocator.get());
+        double err = -1.0;
+        auto labels = cluster.RunFP16(k, zeros.data(), count, 1, &err, 42U, 1, 1.0);
+        REQUIRE(labels.size() == count);
+        REQUIRE(std::isfinite(err));
+        REQUIRE(err == 0.0);
+        for (int lbl : labels) {
+            REQUIRE(lbl >= 0);
+            REQUIRE(lbl < static_cast<int>(k));
+        }
+        REQUIRE(cluster.k_centroids_ != nullptr);
+        for (uint64_t i = 0; i < static_cast<uint64_t>(k) * static_cast<uint64_t>(dim); ++i) {
+            REQUIRE(std::isfinite(cluster.k_centroids_[i]));
+            REQUIRE(cluster.k_centroids_[i] == 0.0F);
+        }
+    }
+
+    SECTION("constant non-zero vectors preserve finite empty-cluster centroid") {
+        const uint16_t val_fp16 = vsag::generic::FloatToFP16(1.5F);
+        std::vector<uint16_t> ones(count * static_cast<uint64_t>(dim), val_fp16);
+        vsag::EMeansCluster cluster(dim, allocator.get());
+        double err = -1.0;
+        auto labels = cluster.RunFP16(k, ones.data(), count, 1, &err, 42U, 1, 1.0);
+        REQUIRE(labels.size() == count);
+        REQUIRE(std::isfinite(err));
+        REQUIRE(err == Catch::Approx(0.0).margin(1e-6));
+        REQUIRE(cluster.k_centroids_ != nullptr);
+        for (uint64_t i = 0; i < static_cast<uint64_t>(k) * static_cast<uint64_t>(dim); ++i) {
+            REQUIRE(std::isfinite(cluster.k_centroids_[i]));
+            REQUIRE(cluster.k_centroids_[i] == Catch::Approx(1.5F).margin(1e-4F));
+        }
+    }
+}

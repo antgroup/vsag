@@ -392,6 +392,7 @@ run_bounded_mixed_precision(uint32_t k,
         for (uint64_t j = 0; j < kk; ++j) {
             read_row(order[j], chunk_buf.data());
             for (uint64_t i = 0; i < dim; ++i) {
+                working_centroids[j * dim + i] = chunk_buf[i];
                 sums[j * dim + i] = static_cast<float>(INITIAL_COUNT) * chunk_buf[i];
             }
         }
@@ -399,9 +400,18 @@ run_bounded_mixed_precision(uint32_t k,
 
     auto read_centroids = [&]() {
         for (uint64_t j = 0; j < kk; ++j) {
+            if (counts[j] <= 0.0) {
+                continue;
+            }
             const auto inv = static_cast<float>(1.0 / counts[j]);
+            if (!std::isfinite(inv)) {
+                continue;
+            }
             for (uint64_t i = 0; i < dim; ++i) {
-                working_centroids[j * dim + i] = sums[j * dim + i] * inv;
+                const float val = sums[j * dim + i] * inv;
+                if (std::isfinite(val)) {
+                    working_centroids[j * dim + i] = val;
+                }
             }
         }
     };
@@ -464,6 +474,28 @@ run_bounded_mixed_precision(uint32_t k,
             }
             scale_in_chunks(sums.data(), kk * dim, static_cast<float>(gamma));
             axpy_in_chunks(batch_sums.data(), sums.data(), kk * dim, static_cast<float>(alpha));
+            // Prevent empty-cluster EMA counts from decaying below INITIAL_COUNT (e.g., under
+            // peak_step=1.0 when no donor exceeds count 1 for revival), which would otherwise
+            // underflow FP32 sums or make 1.0f / counts[j] overflow to +inf (0 * inf = NaN).
+            for (uint64_t j = 0; j < kk; ++j) {
+                if (counts[j] >= INITIAL_COUNT) {
+                    continue;
+                }
+                if (batch_counts[j] == 0.0) {
+                    counts[j] = INITIAL_COUNT;
+                    const auto scale = static_cast<float>(INITIAL_COUNT);
+                    for (uint64_t i = 0; i < dim; ++i) {
+                        sums[j * dim + i] = working_centroids[j * dim + i] * scale;
+                    }
+                } else if (counts[j] > 0.0) {
+                    const double rescale = INITIAL_COUNT / counts[j];
+                    counts[j] = INITIAL_COUNT;
+                    for (uint64_t i = 0; i < dim; ++i) {
+                        sums[j * dim + i] =
+                            static_cast<float>(static_cast<double>(sums[j * dim + i]) * rescale);
+                    }
+                }
+            }
             if ((t + 1) % REVIVAL_PERIOD == 0) {
                 revive_dead_clusters(counts, sums, k, dim, allocator, gen);
             }
