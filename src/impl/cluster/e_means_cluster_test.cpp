@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "impl/allocator/safe_allocator.h"
@@ -389,5 +391,87 @@ TEST_CASE("EMeans CUDA backend matches CPU and handles fallbacks safely", "[ut][
         REQUIRE(stream_gpu.LastGpuStats().chunk_rows < batch_size);
         REQUIRE(stream_gpu.LastGpuStats().device_peak_bytes <= stream_cfg.memory_budget);
         REQUIRE(std::abs(stream_err - cpu_err) <= 0.02 * std::max(1.0, std::abs(cpu_err)));
+
+        // 6. Returning nullptr from raw Allocator::Allocate on final centroid commit throws
+        // std::bad_alloc without dereferencing nullptr or corrupting previous k_centroids_.
+        class FailOnceAtSizeAllocator final : public vsag::Allocator {
+        public:
+            FailOnceAtSizeAllocator(vsag::Allocator* inner,
+                                    uint64_t target_size,
+                                    uint64_t fail_on_hit)
+                : inner_(inner), target_size_(target_size), fail_on_hit_(fail_on_hit) {
+            }
+
+            std::string
+            Name() override {
+                return "fail_once_at_size";
+            }
+
+            void*
+            Allocate(uint64_t size) override {
+                if (enabled_ && size == target_size_) {
+                    ++hits_;
+                    if (hits_ == fail_on_hit_) {
+                        return nullptr;
+                    }
+                }
+                return inner_->Allocate(size);
+            }
+
+            void
+            Deallocate(void* p) override {
+                inner_->Deallocate(p);
+            }
+
+            void*
+            Reallocate(void* p, uint64_t size) override {
+                return inner_->Reallocate(p, size);
+            }
+
+            void
+            Arm() {
+                enabled_ = true;
+                hits_ = 0;
+            }
+
+            uint64_t
+            Hits() const {
+                return hits_;
+            }
+
+        private:
+            vsag::Allocator* inner_;
+            uint64_t target_size_;
+            uint64_t fail_on_hit_;
+            bool enabled_{false};
+            uint64_t hits_{0};
+        };
+
+        const uint64_t centroid_bytes = static_cast<uint64_t>(k) * dim * sizeof(float);
+        // Hit #1 allocates the temporary gpu_centroids staging vector; hit #2 is the raw
+        // committed-centroid allocation after CudaRunEMeans succeeds.
+        FailOnceAtSizeAllocator fail_alloc(allocator.get(), centroid_bytes, 2);
+        vsag::EMeansCluster oom_gpu(dim, &fail_alloc, nullptr, cfg);
+        double baseline_err = 0.0;
+        auto baseline_labels =
+            oom_gpu.Run(k, data.data(), count, 4, &baseline_err, seed, batch_size);
+        REQUIRE(oom_gpu.LastRunUsedGpu());
+        REQUIRE(oom_gpu.k_centroids_ != nullptr);
+        REQUIRE(baseline_labels.size() == count);
+
+        const float* prev_ptr = oom_gpu.k_centroids_;
+        std::vector<float> prev_centroids(prev_ptr, prev_ptr + static_cast<uint64_t>(k) * dim);
+
+        fail_alloc.Arm();
+        double failed_err = -1.0;
+        REQUIRE_THROWS_AS(
+            oom_gpu.Run(k, data.data(), count, 4, &failed_err, seed + 1U, batch_size),
+            std::bad_alloc);
+        REQUIRE(fail_alloc.Hits() == 2);
+        REQUIRE(oom_gpu.k_centroids_ == prev_ptr);
+        REQUIRE(failed_err == -1.0);
+        for (uint64_t i = 0; i < static_cast<uint64_t>(k) * dim; ++i) {
+            REQUIRE(oom_gpu.k_centroids_[i] == prev_centroids[i]);
+        }
     }
 }
