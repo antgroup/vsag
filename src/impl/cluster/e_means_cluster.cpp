@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 #include <numbers>
 #include <numeric>
 #include <random>
@@ -247,8 +248,15 @@ EMeansCluster::Run(uint32_t k,
                                    gpu_labels.data(),
                                    &gpu_err,
                                    &gpu_stats)) {
+                Vector<int> labels(count, 0, allocator_);
+                for (uint64_t i = 0; i < count; ++i) {
+                    labels[i] = gpu_labels[i];
+                }
                 auto* committed =
                     static_cast<float*>(allocator_->Allocate(kk * dim * sizeof(float)));
+                if (committed == nullptr) {
+                    throw std::bad_alloc();
+                }
                 std::copy(gpu_centroids.begin(), gpu_centroids.end(), committed);
                 if (k_centroids_ != nullptr) {
                     allocator_->Deallocate(k_centroids_);
@@ -256,10 +264,6 @@ EMeansCluster::Run(uint32_t k,
                 k_centroids_ = committed;
                 last_run_used_gpu_ = true;
                 last_gpu_stats_ = gpu_stats;
-                Vector<int> labels(count, 0, allocator_);
-                for (uint64_t i = 0; i < count; ++i) {
-                    labels[i] = gpu_labels[i];
-                }
                 if (err != nullptr) {
                     *err = gpu_err;
                 }
