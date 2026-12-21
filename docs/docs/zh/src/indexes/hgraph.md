@@ -179,7 +179,7 @@ print(hit_ids, hit_dists)
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ 每维基础位宽（`[1, 8]`），或 [RaBitQ x+y 拆分](../quantization/rabitq_split.md) 中的过滤位宽 `x`。 |
 | `rabitq_bits_per_dim_precise` | int | 未设置 | RaBitQ `x+y` 拆分的补充位宽 `y`（要求 `x + y <= 8`、`use_reorder: true` 且精排为 `"rabitq"`）。 |
 | `rabitq_bits_per_dim_query` | int | `32` | RaBitQ 查询向量每维量化位宽（`4` 或 `32`；拆分存储要求 `32`）。 |
-| `rabitq_pca_dim` | int | `0` | RaBitQ PCA 降维目标维度（`0` 关闭 PCA；fused RaBitQ 不支持）。 |
+| `rabitq_pca_dim` | int | `0` | RaBitQ 编码使用的 PCA 维度。融合布局要求此项为 `0`，开启 PCA 导航时也要保持该值。 |
 | `rabitq_use_fht` | bool | `false` | 在 RaBitQ 内启用快速 Hadamard 变换（FHT）。 |
 | `rabitq_error_rate` | float | `1.9` | 编码写入的 RaBitQ 距离下界正数误差倍率；可在查询时按请求覆盖。 |
 | `saq_avg_bits` | float | `4.0` | `saq` 每维平均位预算，范围 `[1.0, 8.0]`。 |
@@ -321,6 +321,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 | `rabitq_fused_datacell` | bool | `false` | 将内存 `flat` 底层图与 RaBitQ `x+y` 拆分码融合存储（仅限 `l2` / `ip` 只读索引）。 |
 | `rabitq_fused_train_type` | string | `"kmeans"` | 融合质心训练方式：`"kmeans"` 或 `"e_means"`（需开启 `rabitq_fused_datacell: true`）。 |
 | `rabitq_fused_layout` | string | `"inline"` | `"inline"` 或 `"external_supplement"`（图与过滤码留内存、补充码外置独立存储；需关闭 `use_mci`）。 |
+| `rabitq_fused_pca_dim` | int | `0` | [底层图 PCA 导航](../quantization/rabitq_split.md#pca-navigation)的目标维度，取值为 `1` 至 `dim - 1`，设为 `0` 关闭。仅适用于 FP32、L2、PiPNN Alpha-CNG 和 `"external_supplement"` 的组合。 |
 | `fast_encode_rabitq` | bool | `true` | 多比特 RaBitQ 使用快速坐标微调编码器（设为 `false` 切回精确编码器）。 |
 | `fast_encode_rabitq_rounds` | int | `6` | `fast_encode_rabitq` 的坐标微调迭代轮数，范围 `[1, 32]`。 |
 | `use_mci` | bool | `false` | 构建 MCI 最大团伴随索引（显式设置任意非零 `mci_*` 构建参数也会自动开启）。 |

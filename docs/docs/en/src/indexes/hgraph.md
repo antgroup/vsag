@@ -179,7 +179,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ base bits per dimension (`[1, 8]`), or filter bits `x` in [RaBitQ x+y Split](../quantization/rabitq_split.md). |
 | `rabitq_bits_per_dim_precise` | int | unset | Supplement bits `y` for RaBitQ `x+y` split (`x + y <= 8`; requires `use_reorder: true` and `precise_quantization_type: "rabitq"`). |
 | `rabitq_bits_per_dim_query` | int | `32` | RaBitQ query bits per dimension (`4` or `32`; split storage requires `32`). |
-| `rabitq_pca_dim` | int | `0` | RaBitQ PCA dimension (`0` disables PCA; unsupported with fused RaBitQ). |
+| `rabitq_pca_dim` | int | `0` | PCA dimension for RaBitQ encoding. Keep this at `0` for fused layouts, including those with PCA navigation. |
 | `rabitq_use_fht` | bool | `false` | Apply Fast Hadamard Transform rotation inside RaBitQ. |
 | `rabitq_error_rate` | float | `1.9` | Positive lower-bound error multiplier stored in RaBitQ codes; overridable per query. |
 | `saq_avg_bits` | float | `4.0` | Average bits per dimension for `saq`, in `[1.0, 8.0]`. |
@@ -321,6 +321,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 | `rabitq_fused_datacell` | bool | `false` | Fuse flat in-memory bottom-graph neighbors and RaBitQ `x+y` split codes (`l2` / `ip`, read-only). |
 | `rabitq_fused_train_type` | string | `"kmeans"` | Fused centroid trainer: `"kmeans"` or `"e_means"` (requires `rabitq_fused_datacell: true`). |
 | `rabitq_fused_layout` | string | `"inline"` | `"inline"` or `"external_supplement"` (keeps graph + filter bits in RAM and supplement codes separate; requires `use_mci: false`). |
+| `rabitq_fused_pca_dim` | int | `0` | Set a dimension from `1` to `dim - 1` for [bottom-layer PCA navigation](../quantization/rabitq_split.md#pca-navigation). Requires FP32, L2, PiPNN Alpha-CNG and `"external_supplement"`. Zero disables it. |
 | `fast_encode_rabitq` | bool | `true` | Use the fast coordinate-refinement encoder for multi-bit RaBitQ (`false` uses exact encoding). |
 | `fast_encode_rabitq_rounds` | int | `6` | Coordinate-refinement rounds for `fast_encode_rabitq`, in `[1, 32]`. |
 | `use_mci` | bool | `false` | Build the MCI clique companion (setting any positive `mci_*` build key also enables MCI). |

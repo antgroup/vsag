@@ -211,7 +211,8 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
             split_codes->SupplementCodeSize(),
             common_param,
             hgraph_param->external_fused_supplement ? split_codes : nullptr,
-            split_codes->FusedFilterBits() == 3 and split_codes->FusedSupplementBits() == 5);
+            split_codes->FusedFilterBits() == 3 and split_codes->FusedSupplementBits() == 5,
+            hgraph_param->rabitq_fused_pca_dim);
         split_codes->AttachFusedCodeStorage(rabitq_fused_datacell_.get());
         this->bottom_graph_ = rabitq_fused_datacell_;
     } else {
@@ -541,6 +542,7 @@ HGraph::EstimateMemory(uint64_t num_elements) const {
     if (this->rabitq_fused_datacell_ != nullptr) {
         const auto fused_memory = this->rabitq_fused_datacell_->RecordSize() * element_count;
         estimate_memory += block_memory_ceil(fused_memory, block_size);
+        estimate_memory += rabitq_fused_datacell_->PcaModelBytes();
         if (rabitq_fused_datacell_->HasMemorySupplement()) {
             estimate_memory += block_memory_ceil(
                 element_count * rabitq_fused_datacell_->FusedSupplementCodeSize(), block_size);

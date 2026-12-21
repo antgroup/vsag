@@ -147,7 +147,7 @@ See `examples/cpp/323_index_hgraph_rabitq_split.cpp` for a complete runnable dem
 | `rabitq_bits_per_dim_query` | int | `32` | Query quantization width; split storage requires `32`. |
 | `rabitq_error_rate` | float | `1.9` | Positive default multiplier on the `x`-bit lower-bound error term. |
 | `rabitq_use_fht` | bool | `false` | Use Fast Hadamard rotation (`O(dim log dim)`) instead of a dense orthogonal matrix. |
-| `rabitq_pca_dim` | int | `0` | Optional PCA reduction dimension (`0` disables PCA; unsupported with Tier 3 `rabitq_fused_datacell`). |
+| `rabitq_pca_dim` | int | `0` | PCA dimension for RaBitQ encoding. Keep this at `0` for fused layouts, including those with PCA navigation. |
 | `fast_encode_rabitq` | bool | `true` | Accelerate multi-bit build encoding via CAQ rounds and scalar SIMD graph construction. |
 | `fast_encode_rabitq_rounds` | int | `6` | CAQ coordinate-adjustment rounds in `[1, 32]` when `fast_encode_rabitq` is `true`. |
 | `base_io_type` | string | `"block_memory_io"` | IO backend for the `x`-bit filter store (and `y`-bit supplement when `base_supplement_io_type` is unset). |
@@ -217,6 +217,7 @@ On [HGraph](../indexes/hgraph.md) and [Pyramid](../indexes/pyramid.md), opt-in f
 | `rabitq_fused_datacell` | `index_param` | bool | `false` | `[Experimental]` Enable fused graph + split RaBitQ storage on `hgraph` or `pyramid`. |
 | `rabitq_fused_layout` | `index_param` | string | `"inline"` (`hgraph`), `"external_supplement"` (`pyramid`) | `[Experimental]` `"inline"` co-locates neighbors, `x` bits, and `y` bits in RAM (`hgraph` only); `"external_supplement"` stores `y` bits separately in RAM or on disk. |
 | `rabitq_fused_train_type` | `index_param` | string | `"kmeans"` | `[Experimental]` Residual 16-cluster training algorithm (`"kmeans"` or `"e_means"`). |
+| `rabitq_fused_pca_dim` | `index_param` | int | `0` | `[Experimental]` PCA dimension for bottom-layer navigation on HGraph with PiPNN Alpha-CNG and `"external_supplement"`. Zero disables it. |
 | `rabitq_rerank_candidates` | `hgraph` search | int | unset | `[Experimental]` Hard cap (`>= topk`) on full `x+y` evaluations per query for `external_supplement`. |
 
 Fused layout constraints:
@@ -224,6 +225,16 @@ Fused layout constraints:
 - **Bit widths and metrics:** requires `1 <= x <= 4`, `y >= 1`, `x + y <= 8`, `metric_type` in `{"l2", "ip"}` (`cosine` and `rabitq_pca_dim > 0` are unsupported), and in-memory flat graph storage.
 - **HGraph `"inline"` lifecycle:** keeps graph, `x`-bit filter, and `y`-bit supplement in RAM; supports post-build `Add`, `MARK_REMOVE`, updates, range/iterator/filtered search, and optional [HGraph MCI Companion](../indexes/hgraph_mci_companion.md) (`use_mci: true`; see [HGraph fused MCI routing](../indexes/hgraph.md#fused-rabitq-with-mci-selectivity-routing)). Call `SetImmutable()` to drop per-node locks for read-only serving. `FORCE_REMOVE`, `deduplicate_storage`, `use_reverse_edges`, `Merge`, `Tune`, and `Clone` are unsupported.
 - **`"external_supplement"` lifecycle:** keeps fused neighbors and `x`-bit filter codes in RAM while placing `y`-bit supplements in memory or on disk (`base_supplement_io_type: "async_io"`). On HGraph, `external_supplement` requires `use_reorder: true`, runs single-thread graph expansion per query, does not support range or iterator search, and requires `SetImmutable()` plus `parallelism: 1` before setting `search_no_lock: true` (set `use_conjugate_graph_search: false` if a conjugate graph is present). For Pyramid's fused root configuration and `examples/cpp/115_index_pyramid_fused_split.cpp`, see [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split).
+
+<a id="pca-navigation"></a>
+
+### PCA navigation on HGraph `[Experimental]`
+
+For `float32` vectors and `l2`, enable `rabitq_fused_datacell: true` with `rabitq_fused_layout: "external_supplement"`, `graph_type: "pipnn"` and `pipnn_cng_reverse: true`. Use `pipnn_build_quantization_type: "sq8_local"` or the default `"fp32"`. PCA navigation does not support `pipnn_build_quantization_type: "rabitq"`. Keep `use_reorder: true`, `reorder_source: "base"` and `rabitq_pca_dim: 0`.
+
+Set `index_param.rabitq_fused_pca_dim` between `1` and `dim - 1`. For example, use `240` with 960-dimensional input. PCA needs at least two training vectors. The index stores the projection and mean. Changing the dimension or toggling PCA requires a rebuild.
+
+Each query uses a single projection to search the bottom graph against an extra SQ8 Local code per node. With 240 components, each node uses 256 extra bytes including metadata and alignment. Graph construction, upper-layer routing and RaBitQ reranking retain the original dimension. The reranker recomputes filter distances and bounds for the final candidates before reading supplements. Tune `hgraph.ef_search` for recall and use `hgraph.rabitq_rerank_candidates` to cap full-code evaluations.
 
 ## Related pages
 

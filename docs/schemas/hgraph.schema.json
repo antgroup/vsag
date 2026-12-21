@@ -673,6 +673,13 @@
           "description": "[Experimental] Fused RaBitQ storage layout (requires rabitq_fused_datacell=true).",
           "x-vsag-tier": 3
         },
+        "rabitq_fused_pca_dim": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "[Experimental] PCA dimension for bottom-layer navigation. Zero disables it. Positive values must be below dim and require float32 L2, PiPNN Alpha-CNG and fused RaBitQ with external supplements.",
+          "x-vsag-tier": 3
+        },
         "use_mci": {
           "type": "boolean",
           "default": false,

@@ -208,11 +208,14 @@ HGraph::train_codes_with_dataset(const DatasetPtr& train_data) {
     if (rabitq_fused_datacell_ != nullptr) {
         CHECK_ARGUMENT(rabitq_split_codes_ != nullptr, "fused HGraph lost its RaBitQ split codes");
         Vector<float> train_scratch(allocator_);
+        const auto count = train_data->GetNumElements();
+        const auto* sample = fused_float_input(data_ptr, count, train_scratch);
         rabitq_split_codes_->TrainFusedCodec(
-            fused_float_input(data_ptr, train_data->GetNumElements(), train_scratch),
-            train_data->GetNumElements(),
+            sample,
+            count,
             K_FUSED_CLUSTER_COUNT,
             std::static_pointer_cast<HGraphParameter>(create_param_ptr_)->fused_use_e_means);
+        rabitq_fused_datacell_->TrainPca(sample, count);
         rabitq_fused_datacell_->SetCodecModel(rabitq_split_codes_->ExportFusedCodec());
     }
     if (has_precise_reorder()) {
@@ -500,7 +503,9 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                             label_table_->GetLabelById(inner_ids[i]),
                             view.cluster_id,
                             view.one_bit_code,
-                            view.supplement_code);
+                            view.supplement_code,
+                            false,
+                            get_data(data, static_cast<int64_t>(i)));
                     } else {
                         this->sync_fused_node_codes(inner_ids[i],
                                                     get_data(data, static_cast<int64_t>(i)));
@@ -1142,7 +1147,9 @@ HGraph::insert_persistent_codes_unlocked(const void* data,
                                                    label_table_->GetLabelById(inner_id),
                                                    preencoded->cluster_id,
                                                    preencoded->one_bit_code,
-                                                   preencoded->supplement_code);
+                                                   preencoded->supplement_code,
+                                                   false,
+                                                   data);
     } else if (!(optimized_build_codes_ && pipnn_param_.UsesRaBitQ())) {
         this->sync_fused_node_codes(inner_id, data);
     }
@@ -1195,7 +1202,7 @@ HGraph::sync_fused_node_codes(InnerIdType inner_id, const void* data, bool repla
             fused_float_input(data, 1, scratch), one_bit.data, supplement.data, &cluster_id),
         "failed to encode fused RaBitQ node codes");
     rabitq_fused_datacell_->SetNodeCodes(
-        inner_id, label, cluster_id, one_bit.data, supplement.data, replacing);
+        inner_id, label, cluster_id, one_bit.data, supplement.data, replacing, data);
 }
 
 void

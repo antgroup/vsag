@@ -63,7 +63,8 @@ PCATransformer::Train(const float* data, uint64_t count) {
     ComputeCovarianceMatrix(centralized_data.data(), count, covariance_matrix.data());
 
     // 4. eigen decomposition (stored in pca_matrix_)
-    PerformEigenDecomposition(covariance_matrix.data());
+    CHECK_ARGUMENT(PerformEigenDecomposition(covariance_matrix.data()),
+                   "PCA eigen decomposition failed");
 }
 
 void
@@ -147,8 +148,16 @@ PCATransformer::Serialize(StreamWriter& writer) const {
 
 void
 PCATransformer::Deserialize(StreamReader& reader) {
-    StreamReader::ReadVector(reader, this->pca_matrix_);
-    StreamReader::ReadVector(reader, this->mean_);
+    // The constructor fixes both extents. Never let a serialized length change the
+    // leading dimension or shorten the mean vector used by Transform.
+    const auto read_fixed = [&reader](Vector<float>& values) {
+        uint64_t size = 0;
+        StreamReader::ReadObj(reader, size);
+        CHECK_ARGUMENT(size == values.size(), "invalid serialized PCA model shape");
+        reader.Read(reinterpret_cast<char*>(values.data()), size * sizeof(float));
+    };
+    read_fixed(pca_matrix_);
+    read_fixed(mean_);
 }
 
 void

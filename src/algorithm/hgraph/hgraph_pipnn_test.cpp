@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "hgraph.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/odescent/odescent_graph_parameter.h"
@@ -39,6 +40,11 @@ namespace vsag {
 // Test-only access, following the existing HGraphCodeWriteTestAccess convention.
 class HGraphFusedInputTestAccess {
 public:
+    static uint64_t
+    PcaDim(const HGraph& graph) {
+        return graph.rabitq_fused_datacell_->PcaDim();
+    }
+
     static FlattenInterfacePtr
     BaseCodes(const HGraph& graph) {
         return graph.basic_flatten_codes_;
@@ -1734,6 +1740,163 @@ TEST_CASE("HGraph Alpha-CNG config selects the SQ8 PiPNN pipeline", "[ut][pipnn]
         parameter["graph_type"].SetString("nsw");
         REQUIRE_THROWS(map());
     }
+}
+
+namespace {
+
+vsag::JsonType
+MakeFusedCngParam() {
+    auto parameter = MakeHalfFusedSafetyParam(3);
+    parameter["max_degree"].SetInt(64);
+    parameter["ef_construction"].SetInt(200);
+    parameter["pipnn_cng_reverse"].SetBool(true);
+    parameter["rabitq_fused_layout"].SetString("external_supplement");
+    return parameter;
+}
+
+}  // namespace
+
+TEST_CASE("HGraph Alpha-CNG validates independent fused PCA navigation",
+          "[ut][pipnn][hgraph][rabitq_split][fused][fused_pca]") {
+    auto parameter = MakeFusedCngParam();
+    auto common = MakePiPNNCommonParam(128);
+    const auto map = [&]() {
+        return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(parameter, common));
+    };
+    const auto original = map();
+    REQUIRE(original->rabitq_fused_pca_dim == 0);
+    parameter["rabitq_fused_pca_dim"].SetInt(0);
+    CHECK(original->CheckCompatibility(map()));
+
+    parameter["rabitq_fused_pca_dim"].SetInt(32);
+    const auto projected = map();
+    REQUIRE(projected->rabitq_fused_pca_dim == 32);
+    CHECK_FALSE(original->CheckCompatibility(projected));
+    auto restored = std::make_shared<vsag::HGraphParameter>();
+    restored->data_type = common.data_type_;
+    restored->FromJson(projected->ToJson());
+    CHECK(projected->CheckCompatibility(restored));
+    restored->FromJson(original->ToJson());
+    CHECK(restored->rabitq_fused_pca_dim == 0);
+
+    SECTION("dimension must be integral and smaller than the input") {
+        for (const int dim : {-1, 128, 129}) {
+            CAPTURE(dim);
+            parameter["rabitq_fused_pca_dim"].SetInt(dim);
+            CHECK_THROWS(map());
+        }
+        parameter["rabitq_fused_pca_dim"].SetFloat(32.5F);
+        CHECK_THROWS(map());
+    }
+    SECTION("the original split codec must retain its full dimension") {
+        parameter["rabitq_pca_dim"].SetInt(32);
+        CHECK_THROWS(map());
+    }
+    SECTION("require external split and Alpha-CNG") {
+        parameter["rabitq_fused_layout"].SetString("inline");
+        CHECK_THROWS(map());
+        parameter["rabitq_fused_layout"].SetString("external_supplement");
+        parameter["pipnn_cng_reverse"].SetBool(false);
+        CHECK_THROWS(map());
+    }
+    SECTION("a codes-only build cannot populate PCA navigation rows") {
+        parameter["pipnn_build_quantization_type"].SetString("rabitq");
+        CHECK_THROWS(map());
+    }
+    SECTION("require FP32 and squared L2") {
+        common.data_type_ = vsag::DataTypes::DATA_TYPE_FP16;
+        CHECK_THROWS(map());
+        common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+        common.metric_ = vsag::MetricType::METRIC_TYPE_IP;
+        CHECK_THROWS(map());
+    }
+    SECTION("require reranking from base codes") {
+        parameter["use_reorder"].SetBool(false);
+        CHECK_THROWS(map());
+        parameter["use_reorder"].SetBool(true);
+        parameter["reorder_source"].SetString("precise");
+        CHECK_THROWS(map());
+    }
+}
+
+TEST_CASE("HGraph Alpha-CNG fused PCA preserves full split distances after reload",
+          "[ut][pipnn][hgraph][rabitq_split][fused][fused_pca]") {
+    constexpr int64_t dim = 128;
+    constexpr int64_t count = 192;
+    constexpr int64_t nq = 3;
+    constexpr int64_t k = 7;
+    constexpr int64_t nav_dim = 31;
+    auto parameter = MakeFusedCngParam();
+    parameter["rabitq_fused_pca_dim"].SetInt(nav_dim);
+    const auto common = MakePiPNNCommonParam(dim);
+    auto index = MakePiPNNIndex(parameter, common);
+    std::mt19937 rng(20261221);
+    std::uniform_real_distribution<float> sample(-0.5F, 0.5F);
+    std::vector<float> vectors((count + nq) * dim);
+    std::generate(vectors.begin(), vectors.end(), [&]() { return sample(rng); });
+    std::vector<int64_t> labels(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = 1000 + 3 * i;
+    }
+    auto build = index->Build(MakeDataset(vectors, labels, dim, count));
+    REQUIRE(build.has_value());
+    REQUIRE(build.value().empty());
+    const auto graph = std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    REQUIRE(vsag::HGraphFusedInputTestAccess::PcaDim(*graph) == nav_dim);
+
+    // Held-out queries exercise the discarded coordinates and per-query projection state.
+    auto* queries = vectors.data() + count * dim;
+    auto batch =
+        vsag::Dataset::Make()->NumElements(nq)->Dim(dim)->Float32Vectors(queries)->Owner(false);
+    const auto params = R"({"hgraph":{"ef_search":64,"rabitq_rerank_candidates":24}})";
+    auto before = index->KnnSearch(batch, k, params);
+    REQUIRE(before.has_value());
+    REQUIRE(before.value()->GetNumElements() == nq);
+    REQUIRE(before.value()->GetDim() == k);
+    auto binary = index->Serialize();
+    REQUIRE(binary.has_value());
+    auto restored = MakePiPNNIndex(parameter, common);
+    REQUIRE(restored->Deserialize(binary.value()).has_value());
+    REQUIRE(restored->GetNumElements() == count);
+    const auto loaded = std::static_pointer_cast<vsag::HGraph>(restored->GetInnerIndex());
+    REQUIRE(vsag::HGraphFusedInputTestAccess::PcaDim(*loaded) == nav_dim);
+
+    for (int64_t i = 0; i < nq; ++i) {
+        auto query = vsag::Dataset::Make()
+                         ->NumElements(1)
+                         ->Dim(dim)
+                         ->Float32Vectors(queries + i * dim)
+                         ->Owner(false);
+        const auto after = restored->KnnSearch(query, k, params);
+        REQUIRE(after.has_value());
+        REQUIRE(after.value()->GetDim() == k);
+        const auto stats = vsag::JsonType::Parse(after.value()->GetStatistics());
+        CHECK(stats["reorder_lower_bound_probe_count"].GetUint64() > 0);
+        CHECK(stats["reorder_distance_count"].GetUint64() <= 24);
+        for (int64_t j = 0; j < k; ++j) {
+            CAPTURE(i, j);
+            const auto id = after.value()->GetIds()[j];
+            const auto distance = after.value()->GetDistances()[j];
+            CHECK(id == before.value()->GetIds()[i * k + j]);
+            CHECK(distance == before.value()->GetDistances()[i * k + j]);
+            // Direct scoring reads the full 3+5 code without any PCA traversal hints.
+            const auto full = index->CalcDistanceById(query, id);
+            REQUIRE(full.has_value());
+            CHECK(std::fabs(distance - full.value()) <= 1e-4F * std::max(1.0F, full.value()));
+        }
+        const auto rejected = after.value()->GetIds()[0];
+        const auto filtered = restored->KnnSearch(
+            query, k, params, [rejected](int64_t id) { return id == rejected; });
+        REQUIRE(filtered.has_value());
+        REQUIRE(filtered.value()->GetDim() == k);
+        for (int64_t j = 0; j < k; ++j) {
+            CHECK(filtered.value()->GetIds()[j] != rejected);
+        }
+    }
+    parameter["rabitq_fused_pca_dim"].SetInt(64);
+    auto incompatible = MakePiPNNIndex(parameter, common);
+    CHECK_FALSE(incompatible->Deserialize(binary.value()).has_value());
 }
 
 TEST_CASE("HGraph PiPNN sq8_local builds searches and round-trips", "[ut][pipnn][hgraph]") {

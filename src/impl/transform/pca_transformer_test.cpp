@@ -251,6 +251,15 @@ TEST_CASE("PCA Basic Test", "[ut][PCA]") {
     }
 }
 
+TEST_CASE("PCA checks both serialized model dimensions", "[ut][PCA]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    PCATransformer source(allocator.get(), 8, 4);
+    PCATransformer wrong_matrix(allocator.get(), 8, 3);
+    PCATransformer wrong_mean(allocator.get(), 16, 2);
+    REQUIRE_THROWS_AS(test_serializion(source, wrong_matrix), VsagException);
+    REQUIRE_THROWS_AS(test_serializion(source, wrong_mean), VsagException);
+}
+
 TEST_CASE("PCA Serialize / Deserialize Test", "[ut][PCA]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     const auto dims = fixtures::get_common_used_dims();

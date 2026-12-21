@@ -33,6 +33,8 @@
 
 namespace vsag {
 
+class PCATransformer;
+
 class HGraphRaBitQFusedDataCell final : public GraphInterface, public RabitQFusedInterface {
 public:
     struct NodeView {
@@ -55,11 +57,38 @@ public:
                               uint64_t supplement_code_size,
                               const IndexCommonParam& common_param,
                               std::shared_ptr<FusedSupplementStorage> external_supplement = nullptr,
-                              bool split_three_five = false);
+                              bool split_three_five = false,
+                              uint64_t pca_dim = 0);
     // Direct traversal consumes the physical filter layout. Codec-facing views use planes.
     bool
     UsesLanePacking() const override {
         return lane_packed_;
+    }
+
+    void
+    TrainPca(const float* data, uint64_t count);
+
+    void
+    Project(const float* input, float* output) const;
+
+    [[nodiscard]] uint64_t
+    PcaDim() const {
+        return pca_dim_;
+    }
+
+    [[nodiscard]] uint64_t
+    PcaModelBytes() const {
+        return pca_ ? sizeof(float) * dim_ * (pca_dim_ + 1) : 0;
+    }
+
+    [[nodiscard]] const uint8_t*
+    PcaCode(InnerIdType id) const {
+        return GetNodeRecord(id) + pca_offset_;
+    }
+
+    void
+    PrefetchPca(InnerIdType id) const {
+        PrefetchRange(PcaCode(id), pca_dim_ + 2 * sizeof(float), 3);
     }
 
     bool
@@ -111,7 +140,8 @@ public:
                  uint32_t cluster_id,
                  const uint8_t* one_bit_code,
                  const uint8_t* supplement_code,
-                 bool replacing = false);
+                 bool replacing = false,
+                 const void* original = nullptr);
 
     void
     SetLabel(InnerIdType id, LabelType label);
@@ -374,6 +404,10 @@ private:
     bool lane_packed_{false};
     void
     RestoreFilter(const uint8_t* packed, uint8_t* out) const;
+    // Optional, independent navigation code. The original split code is never projected.
+    uint64_t pca_dim_{0};
+    uint64_t pca_offset_{0};
+    std::shared_ptr<PCATransformer> pca_;
     std::string codec_model_;
     // Guards build-time block allocation and directory growth. Mutable HGraph searches hold the owning
     // HGraph's global read lock while resize takes its global write lock; after SetImmutable,

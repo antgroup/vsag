@@ -147,7 +147,7 @@ int main() {
 | `rabitq_bits_per_dim_query` | int | `32` | 查询向量量化位宽；拆分存储必须固定为 `32`。 |
 | `rabitq_error_rate` | float | `1.9` | `x` 位下界误差项的默认正数倍率。 |
 | `rabitq_use_fht` | bool | `false` | 使用 `O(dim log dim)` 快速 Hadamard 旋转替代稠密随机正交矩阵。 |
-| `rabitq_pca_dim` | int | `0` | 可选内置 PCA 降维维度（`0` 表示禁用；Tier 3 `rabitq_fused_datacell` 不支持 PCA）。 |
+| `rabitq_pca_dim` | int | `0` | RaBitQ 编码使用的 PCA 维度。融合布局要求此项为 `0`，开启 PCA 导航时也要保持该值。 |
 | `fast_encode_rabitq` | bool | `true` | 通过 CAQ 快速编码与标量 SIMD 构图加速多比特索引构建。 |
 | `fast_encode_rabitq_rounds` | int | `6` | `fast_encode_rabitq: true` 时的 CAQ 坐标微调轮数，范围 `[1, 32]`。 |
 | `base_io_type` | string | `"block_memory_io"` | `x` 位过滤存储的 IO 后端（未设置 `base_supplement_io_type` 时补充存储亦共用此后端）。 |
@@ -217,6 +217,7 @@ int main() {
 | `rabitq_fused_datacell` | `index_param` | bool | `false` | `[Experimental]` 在 `hgraph` 或 `pyramid` 上启用图与拆分 RaBitQ 融合存储。 |
 | `rabitq_fused_layout` | `index_param` | string | `"inline"`（`hgraph`）、`"external_supplement"`（`pyramid`） | `[Experimental]` `"inline"` 将邻居、`x` 位与 `y` 位同存于内存（仅 `hgraph`）；`"external_supplement"` 将 `y` 位外置到内存或磁盘。 |
 | `rabitq_fused_train_type` | `index_param` | string | `"kmeans"` | `[Experimental]` 16 簇残差编码器训练算法（`"kmeans"` 或 `"e_means"`）。 |
+| `rabitq_fused_pca_dim` | `index_param` | int | `0` | `[Experimental]` HGraph 底层图的 PCA 导航维度。需同时启用 PiPNN Alpha-CNG 和 `"external_supplement"`。设为 `0` 关闭。 |
 | `rabitq_rerank_candidates` | `hgraph` 查询参数 | int | 未设置 | `[Experimental]` `external_supplement` 模式下单次查询执行完整 `x+y` 评分的候选数硬上限（`>= topk`）。 |
 
 融合布局约束：
@@ -224,6 +225,16 @@ int main() {
 - **位宽与度量限制**：要求 `1 <= x <= 4`、`y >= 1`、`x + y <= 8`、`metric_type` 为 `"l2"` 或 `"ip"`（不支持 `"cosine"` 与 `rabitq_pca_dim > 0`），且图存储必须驻留内存（`flat`）。
 - **HGraph `"inline"` 生命周期**：图、`x` 位过滤码与 `y` 位补充码均驻留内存；支持构建后 `Add`、`MARK_REMOVE`、原地更新、范围/迭代器/过滤检索，以及可选 [HGraph MCI 伴随索引](../indexes/hgraph_mci_companion.md)（`use_mci: true`，见 [HGraph fused 与 MCI 路由](../indexes/hgraph.md#fused-rabitq-与-mci-按通过率路由)）。确认只读后调用 `SetImmutable()` 可移除节点锁。不支持 `FORCE_REMOVE`、`deduplicate_storage`、`use_reverse_edges`、`Merge`、`Tune` 与 `Clone`。
 - **`"external_supplement"` 生命周期**：融合邻居与 `x` 位过滤码驻留内存，`y` 位补充码可放内存或磁盘（`base_supplement_io_type: "async_io"`）。在 HGraph 上需开启 `use_reorder: true`，单次查询以单线程展开图，不支持范围或迭代器检索；启用 `search_no_lock: true` 前须先调用 `SetImmutable()` 并设置 `parallelism: 1`（若存在共轭图需设 `use_conjugate_graph_search: false`）。Pyramid 根图融合拆分配置与 `examples/cpp/115_index_pyramid_fused_split.cpp` 详见 [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split)。
+
+<a id="pca-navigation"></a>
+
+### HGraph 的 PCA 导航 `[Experimental]`
+
+对使用 `l2` 的 `float32` 向量，设定 `rabitq_fused_datacell: true`、`rabitq_fused_layout: "external_supplement"`、`graph_type: "pipnn"` 和 `pipnn_cng_reverse: true`。建图时可选 `pipnn_build_quantization_type: "sq8_local"` 或默认的 `"fp32"`。PCA 导航不支持 `pipnn_build_quantization_type: "rabitq"`。保留 `use_reorder: true`、`reorder_source: "base"` 和 `rabitq_pca_dim: 0`。
+
+将 `index_param.rabitq_fused_pca_dim` 设为 `1` 到 `dim - 1` 之间的整数。例如，960 维向量可以选用 240 维导航。PCA 训练至少需要两条向量，索引会保存投影矩阵和均值。切换开关或调整维度都需要重建索引。
+
+每个底层节点额外保存一份 SQ8 Local 导航码。选用 240 维时，计入元数据和对齐开销，每个节点增加 256 字节。查询向量只需投影一次，即可与导航码计算距离。建图、上层路由和 RaBitQ 重排仍使用原始维度。重排阶段先为最终候选重新计算过滤距离与下界，再按需读取补充码。用 `hgraph.ef_search` 调整召回率，用 `hgraph.rabitq_rerank_candidates` 限制完整编码的打分次数。
 
 ## 相关页面
 

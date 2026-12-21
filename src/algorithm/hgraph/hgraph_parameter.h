@@ -38,6 +38,8 @@ DEFINE_POINTER(ODescentParameter);
 
 DEFINE_POINTER(HGraphParameter);
 
+inline constexpr char HGRAPH_RABITQ_FUSED_PCA_DIM_KEY[] = "rabitq_fused_pca_dim";
+
 struct HGraphMCIParameters {
     bool enabled{false};
     uint64_t mcs{200};
@@ -102,6 +104,8 @@ public:
     bool rabitq_fused_datacell{false};
     bool fused_use_e_means{false};
     bool external_fused_supplement{false};
+    // A separate navigation code. The fused split codec always retains the input dimension.
+    uint64_t rabitq_fused_pca_dim{0};
 
     uint64_t ef_construction{400};
     uint64_t resize_increase_count_bit{DEFAULT_RESIZE_INCREASE_COUNT_BIT};

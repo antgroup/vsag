@@ -4158,7 +4158,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 | `rabitq_bits_per_dim_base` | int | `1` | RaBitQ base bits per dimension (`[1, 8]`), or filter bits `x` in [RaBitQ x+y Split](../quantization/rabitq_split.md). |
 | `rabitq_bits_per_dim_precise` | int | unset | Supplement bits `y` for RaBitQ `x+y` split (`x + y <= 8`; requires `use_reorder: true` and `precise_quantization_type: "rabitq"`). |
 | `rabitq_bits_per_dim_query` | int | `32` | RaBitQ query bits per dimension (`4` or `32`; split storage requires `32`). |
-| `rabitq_pca_dim` | int | `0` | RaBitQ PCA dimension (`0` disables PCA; unsupported with fused RaBitQ). |
+| `rabitq_pca_dim` | int | `0` | PCA dimension for RaBitQ encoding. Keep this at `0` for fused layouts, including those with PCA navigation. |
 | `rabitq_use_fht` | bool | `false` | Apply Fast Hadamard Transform rotation inside RaBitQ. |
 | `rabitq_error_rate` | float | `1.9` | Positive lower-bound error multiplier stored in RaBitQ codes; overridable per query. |
 | `saq_avg_bits` | float | `4.0` | Average bits per dimension for `saq`, in `[1.0, 8.0]`. |
@@ -6430,7 +6430,7 @@ See `examples/cpp/323_index_hgraph_rabitq_split.cpp` for a complete runnable dem
 | `rabitq_bits_per_dim_query` | int | `32` | Query quantization width; split storage requires `32`. |
 | `rabitq_error_rate` | float | `1.9` | Positive default multiplier on the `x`-bit lower-bound error term. |
 | `rabitq_use_fht` | bool | `false` | Use Fast Hadamard rotation (`O(dim log dim)`) instead of a dense orthogonal matrix. |
-| `rabitq_pca_dim` | int | `0` | Optional PCA reduction dimension (`0` disables PCA; unsupported with Tier 3 `rabitq_fused_datacell`). |
+| `rabitq_pca_dim` | int | `0` | PCA dimension for RaBitQ encoding. Keep this at `0` for fused layouts, including those with PCA navigation. |
 | `fast_encode_rabitq` | bool | `true` | Accelerate multi-bit build encoding via CAQ rounds and scalar SIMD graph construction. |
 | `fast_encode_rabitq_rounds` | int | `6` | CAQ coordinate-adjustment rounds in `[1, 32]` when `fast_encode_rabitq` is `true`. |
 | `base_io_type` | string | `"block_memory_io"` | IO backend for the `x`-bit filter store (and `y`-bit supplement when `base_supplement_io_type` is unset). |

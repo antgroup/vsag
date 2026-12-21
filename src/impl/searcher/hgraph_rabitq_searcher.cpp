@@ -30,6 +30,7 @@
 #include "index_common_param.h"
 #include "simd/rabitq_lane.h"
 #include "simd/rabitq_simd.h"
+#include "simd/sq8_local_simd.h"
 #include "vsag/allocator.h"
 
 namespace vsag {
@@ -785,11 +786,22 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                     RaBitQCandidateVector* lower_bound_candidates,
                     Allocator* allocator,
                     const MutexArrayPtr& neighbors_mutex,
-                    const Scorer& scorer) {
+                    const Scorer& scorer,
+                    const float* projected_query) {
     if (search_param.ef == 0 or not graph->CheckIdExists(search_param.ep)) {
         return std::make_shared<StandardHeap<true, false>>(allocator, -1);
     }
     const bool external = graph->HasExternalSupplement();
+    const bool use_pca = projected_query != nullptr;
+    uint32_t duplicate_pca_count = 0;
+    const auto pca_distance = [&](InnerIdType id) {
+        return SQ8LocalComputeL2Sqr(projected_query, graph->PcaCode(id), graph->PcaDim());
+    };
+    if (use_pca) {
+        // PCA estimates are not full-dimensional bounds or reusable RaBitQ inner products.
+        // Only the final ef survivors may enter the full-dimensional reranker.
+        lower_bound_candidates = nullptr;
+    }
     if (lower_bound_candidates != nullptr) {
         lower_bound_candidates->clear();
         const uint64_t reserve_hint =
@@ -950,6 +962,16 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 continue;
             }
             float duplicate_distance = 0.0F;
+            if (use_pca) {
+                duplicate_distance = pca_distance(duplicate);
+                ++duplicate_pca_count;
+                if constexpr (filtered) {
+                    best_alias_distance = std::min(best_alias_distance, duplicate_distance);
+                }
+                results.Insert(
+                    duplicate, duplicate_distance, std::numeric_limits<float>::quiet_NaN(), false);
+                continue;
+            }
             if (external) {
                 float bound = 0.0F;
                 float hint = 0.0F;
@@ -997,11 +1019,13 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     float entry_lower_bound = 0.0F;
     float entry_filter_ip = std::numeric_limits<float>::quiet_NaN();
     bool entry_full_distance_available = false;
-    if (not score_node(entry_node,
-                       &entry_distance,
-                       &entry_lower_bound,
-                       &entry_filter_ip,
-                       &entry_full_distance_available)) {
+    if (use_pca) {
+        entry_distance = pca_distance(search_param.ep);
+    } else if (not score_node(entry_node,
+                              &entry_distance,
+                              &entry_lower_bound,
+                              &entry_filter_ip,
+                              &entry_full_distance_available)) {
         return std::make_shared<StandardHeap<true, false>>(allocator, -1);
     }
     const bool entry_allowed = filter.IsAllowed(search_param.ep);
@@ -1188,9 +1212,27 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                     }
                     fresh_allowed.push_back(allowed);
                 }
-                graph->PrefetchFusedFilter(neighbor);
+                if (use_pca) {
+                    graph->PrefetchPca(neighbor);
+                } else {
+                    graph->PrefetchFusedFilter(neighbor);
+                }
                 fresh_neighbors.push_back(neighbor);
             }
+        }
+        if (use_pca) {
+            for (uint64_t i = 0; i < fresh_neighbors.size(); ++i) {
+                const auto id = fresh_neighbors[i];
+                process_scored_node(id,
+                                    {},
+                                    pca_distance(id),
+                                    0.0F,
+                                    std::numeric_limits<float>::quiet_NaN(),
+                                    false,
+                                    false,
+                                    not filtered or fresh_allowed[i]);
+            }
+            continue;
         }
         for (uint64_t begin = 0; begin < fresh_neighbors.size(); begin += 4) {
             const auto* batch_ids = fresh_neighbors.data() + begin;
@@ -1278,7 +1320,7 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         }
     }
 
-    if (external) {
+    if (external and not use_pca) {
         // Supply the final ef survivors as well as the traversal's lower-bound candidates.
         // Probe only survivors without a saved hint, using the hot filter even for disk layouts.
         const auto probe_survivor = [&](InnerIdType id) {
@@ -1305,7 +1347,7 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 }
             }
         }
-    } else if (deferred_rerank) {
+    } else if (not external and deferred_rerank) {
         BoundedResults refined(rerank_topk, allocator);
         const auto has_valid_full_distance = [](float distance) {
             return IsFiniteRaBitQValue(distance) and distance < std::numeric_limits<float>::max();
@@ -1393,12 +1435,24 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     }
 
     auto output = std::make_shared<StandardHeap<true, false>>(allocator, -1);
-    if (not external) {
+    if constexpr (not filtered) {
+        if (use_pca and share_candidates) {
+            for (uint64_t i = 0; i < candidate_set.Size(); ++i) {
+                output->Push(candidate_set[i].distance, candidate_set[i].id);
+            }
+        }
+    }
+    if (not external or (use_pca and not share_candidates)) {
         for (uint64_t i = 0; i < results.Size(); ++i) {
             output->Push(results[i].distance, results[i].id);
         }
     }
     if (ctx != nullptr and ctx->stats != nullptr) {
+        if (use_pca and ctx->track_distance_evaluations) {
+            ctx->stats->AddDistance(DistanceEvaluationPhase::APPROXIMATE,
+                                    DistanceEvaluationBackend::SQ8,
+                                    distance_computations + duplicate_pca_count);
+        }
         ctx->stats->dist_cmp.fetch_add(distance_computations, std::memory_order_relaxed);
         ctx->stats->hops.fetch_add(hops, std::memory_order_relaxed);
         ctx->stats->rabitq_filter_count.fetch_add(rabitq_filter_count, std::memory_order_relaxed);
@@ -1649,6 +1703,11 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     const float runtime_error_rate =
         ctx == nullptr ? std::numeric_limits<float>::quiet_NaN() : ctx->rabitq_error_rate;
     if (has_direct_traversal_query) {
+        Vector<float> projected(allocator);
+        if (graph->PcaDim() != 0) {
+            projected.resize(graph->PcaDim());
+            graph->Project(static_cast<const float*>(query), projected.data());
+        }
         const auto run_direct_search = [&](const auto& scorer) {
             const bool external = graph->HasExternalSupplement();
             RaBitQCandidateVector external_candidates(allocator);
@@ -1660,7 +1719,8 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                 external ? &external_candidates : lower_bound_candidates,
                 allocator,
                 neighbors_mutex,
-                scorer);
+                scorer,
+                projected.empty() ? nullptr : projected.data());
             if (search_finalized != nullptr) {
                 *search_finalized = graph->HasExternalSupplement() or not deferred_rerank or
                                     lower_bound_candidates != nullptr;
@@ -1668,7 +1728,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             if (external) {
                 QueryContext default_ctx;
                 return FlattenReorder(flatten, allocator, graph)
-                    .ReorderFused(nullptr,
+                    .ReorderFused(result,
                                   query,
                                   static_cast<int64_t>(rerank_topk),
                                   ctx != nullptr ? *ctx : default_ctx,

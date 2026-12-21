@@ -20,6 +20,8 @@
 #include <mutex>
 #include <numeric>
 
+#include "impl/transform/pca_transformer.h"
+#include "quantization/scalar_quantization/local_scalar_quantizer.h"
 #include "simd/rabitq_lane.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
@@ -33,6 +35,7 @@ constexpr uint64_t K_COUNT_OFFSET = 0;
 constexpr uint64_t K_HEADER_SIZE = sizeof(uint32_t);
 constexpr uint32_t K_SERIALIZATION_VERSION = 2;
 constexpr uint32_t K_EXTERNAL_SUPPLEMENT_VERSION = 3;
+constexpr uint32_t K_EXTERNAL_PCA_VERSION = 4;
 
 struct FusedWireLayout {
     uint64_t record_size{0};
@@ -78,12 +81,14 @@ HGraphRaBitQFusedDataCell::HGraphRaBitQFusedDataCell(
     uint64_t supplement_code_size,
     const IndexCommonParam& common_param,
     std::shared_ptr<FusedSupplementStorage> external_supplement,
-    bool split_three_five)
+    bool split_three_five,
+    uint64_t pca_dim)
     : external_supplement_(std::move(external_supplement)),
       failed_updates_(common_param.allocator_.get()),
       one_bit_code_size_(one_bit_code_size),
       supplement_code_size_(supplement_code_size),
-      dim_(common_param.dim_) {
+      dim_(common_param.dim_),
+      pca_dim_(pca_dim) {
     CHECK_ARGUMENT(graph_param != nullptr, "fused graph parameter must not be null");
     CHECK_ARGUMENT(graph_param->max_degree_ > 0, "fused graph maximum degree must be positive");
     CHECK_ARGUMENT(graph_param->max_degree_ <= std::numeric_limits<uint32_t>::max(),
@@ -108,6 +113,18 @@ HGraphRaBitQFusedDataCell::HGraphRaBitQFusedDataCell(
     record_size_ =
         AlignUp(supplement_offset_ + (HasExternalSupplement() ? 0 : supplement_code_size_),
                 K_CACHE_LINE_SIZE);
+    if (pca_dim_ != 0) {
+        CHECK_ARGUMENT(HasExternalSupplement() and dim_ > 0 and
+                           dim_ <= std::numeric_limits<int32_t>::max() and
+                           pca_dim_ < static_cast<uint64_t>(dim_) and
+                           common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT and
+                           common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                       "invalid fused PCA navigation configuration");
+        pca_ = std::make_shared<PCATransformer>(allocator_, dim_, pca_dim_);
+        // Keep the SQ8 Local row (minimum, step, components) on its own cache lines.
+        pca_offset_ = record_size_;
+        record_size_ += AlignUp(2 * sizeof(float) + pca_dim_, K_CACHE_LINE_SIZE);
+    }
     CHECK_ARGUMENT(
         max_capacity_ <=
             (std::numeric_limits<uint64_t>::max() - (K_CACHE_LINE_SIZE - 1)) / record_size_,
@@ -189,12 +206,34 @@ HGraphRaBitQFusedDataCell::InsertNeighborsById(InnerIdType id,
 }
 
 void
+HGraphRaBitQFusedDataCell::TrainPca(const float* data, uint64_t count) {
+    if (pca_) {
+        pca_->Train(data, count);
+    }
+}
+
+void
+HGraphRaBitQFusedDataCell::Project(const float* input, float* output) const {
+    pca_->Transform(input, output);
+}
+
+void
 HGraphRaBitQFusedDataCell::SetNodeCodes(InnerIdType id,
                                         LabelType label,
                                         uint32_t cluster_id,
                                         const uint8_t* one_bit_code,
                                         const uint8_t* supplement_code,
-                                        bool replacing) {
+                                        bool replacing,
+                                        const void* original) {
+    Vector<uint8_t> navigation(allocator_);
+    if (pca_) {
+        CHECK_ARGUMENT(original != nullptr, "fused PCA requires the original vector");
+        Vector<float> projected(pca_dim_, allocator_);
+        Project(static_cast<const float*>(original), projected.data());
+        LocalScalarQuantizer<8> sq8(static_cast<int>(pca_dim_), allocator_);
+        navigation.resize(pca_dim_ + 2 * sizeof(float));
+        sq8.EncodeOneImpl(projected.data(), navigation.data());
+    }
     const bool guard_update = replacing and HasExternalSupplement() and not HasMemorySupplement();
     if (guard_update and failed_updates_.find(id) == failed_updates_.end()) {
         auto backup = std::make_shared<ByteBuffer>(supplement_code_size_, allocator_);
@@ -202,6 +241,9 @@ HGraphRaBitQFusedDataCell::SetNodeCodes(InnerIdType id,
         failed_updates_.emplace(id, std::move(backup));
     }
     SetFusedCodes(id, cluster_id, one_bit_code, supplement_code);
+    if (pca_) {
+        std::memcpy(MutableNodeRecord(id) + pca_offset_, navigation.data(), navigation.size());
+    }
     std::memcpy(MutableNodeRecord(id) + label_offset_, &label, sizeof(label));
     if (guard_update) {
         failed_updates_.erase(id);
@@ -454,8 +496,13 @@ HGraphRaBitQFusedDataCell::Prefetch(InnerIdType id, uint32_t neighbor_i) {
 void
 HGraphRaBitQFusedDataCell::Serialize(StreamWriter& writer) {
     GraphInterface::Serialize(writer);
-    StreamWriter::WriteObj(
-        writer, HasExternalSupplement() ? K_EXTERNAL_SUPPLEMENT_VERSION : K_SERIALIZATION_VERSION);
+    const auto version =
+        HasExternalSupplement() ? K_EXTERNAL_SUPPLEMENT_VERSION : K_SERIALIZATION_VERSION;
+    StreamWriter::WriteObj(writer, pca_ ? K_EXTERNAL_PCA_VERSION : version);
+    if (pca_) {
+        StreamWriter::WriteObj(writer, pca_dim_);
+        pca_->Serialize(writer);
+    }
     StreamWriter::WriteObj(writer, record_size_);
     StreamWriter::WriteObj(writer, neighbors_offset_);
     StreamWriter::WriteObj(writer, cluster_id_offset_);
@@ -518,9 +565,18 @@ HGraphRaBitQFusedDataCell::Deserialize(StreamReader& reader) {
     GraphInterface::Deserialize(reader);
     uint32_t version = 0;
     StreamReader::ReadObj(reader, version);
-    CHECK_ARGUMENT(version == (HasExternalSupplement() ? K_EXTERNAL_SUPPLEMENT_VERSION
-                                                       : K_SERIALIZATION_VERSION),
+    const auto expected_version =
+        HasExternalSupplement() ? K_EXTERNAL_SUPPLEMENT_VERSION : K_SERIALIZATION_VERSION;
+    CHECK_ARGUMENT(version == (pca_ ? K_EXTERNAL_PCA_VERSION : expected_version),
                    "unsupported fused graph serialization version");
+    if (pca_) {
+        uint64_t pca_dim = 0;
+        StreamReader::ReadObj(reader, pca_dim);
+        CHECK_ARGUMENT(pca_dim == pca_dim_, "fused PCA dimension mismatch");
+        CHECK_ARGUMENT(remaining_bytes(reader) >= PcaModelBytes() + 2 * sizeof(uint64_t),
+                       "truncated fused PCA model");
+        pca_->Deserialize(reader);
+    }
 
     FusedWireLayout layout;
     StreamReader::ReadObj(reader, layout.record_size);
@@ -634,7 +690,7 @@ HGraphRaBitQFusedDataCell::Deserialize(StreamReader& reader) {
 
 uint64_t
 HGraphRaBitQFusedDataCell::GetMemoryUsage() const {
-    return sizeof(*this) + storage_->GetMemoryUsage() + codec_model_.capacity() +
+    return sizeof(*this) + storage_->GetMemoryUsage() + codec_model_.capacity() + PcaModelBytes() +
            failed_updates_.size() * (sizeof(ByteBuffer) + supplement_code_size_);
 }
 

@@ -115,6 +115,13 @@ HGraphParameter::FromJson(const JsonType& json) {
     if (external_fused_supplement) {
         CHECK_ARGUMENT(rabitq_fused_datacell, "external_supplement requires rabitq_fused_datacell");
     }
+    rabitq_fused_pca_dim = 0;
+    if (json.Contains(HGRAPH_RABITQ_FUSED_PCA_DIM_KEY)) {
+        const auto& dim = json[HGRAPH_RABITQ_FUSED_PCA_DIM_KEY];
+        const bool valid = dim.IsNumberInteger() and (dim.IsNumberUnsigned() or dim.GetInt() >= 0);
+        CHECK_ARGUMENT(valid, "rabitq_fused_pca_dim must be a non-negative integer");
+        rabitq_fused_pca_dim = dim.GetUint64();
+    }
 
     CHECK_ARGUMENT(json.Contains(BASE_CODES_KEY),
                    fmt::format("hgraph parameters must contains {}", BASE_CODES_KEY));
@@ -279,6 +286,20 @@ HGraphParameter::FromJson(const JsonType& json) {
         graph_param->use_reverse_edges_ = true;
         hierarchical_graph_param->use_reverse_edges_ = true;
     }
+    if (rabitq_fused_pca_dim != 0) {
+        CHECK_ARGUMENT(external_fused_supplement,
+                       "rabitq_fused_pca_dim requires rabitq_fused_layout=external_supplement");
+        CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN and pipnn_param.cng_reverse,
+                       "rabitq_fused_pca_dim requires PiPNN with pipnn_cng_reverse=true");
+        // Building from RaBitQ codes bypasses the original rows needed for PCA navigation.
+        CHECK_ARGUMENT(not pipnn_param.UsesRaBitQ(),
+                       "rabitq_fused_pca_dim does not support PiPNN RaBitQ build codes");
+        CHECK_ARGUMENT(data_type == DataTypes::DATA_TYPE_FLOAT,
+                       "rabitq_fused_pca_dim requires float32 input");
+        CHECK_ARGUMENT(
+            use_reorder and not ignore_reorder and reorder_source == HGRAPH_REORDER_SOURCE_BASE,
+            "rabitq_fused_pca_dim requires use_reorder=true and reorder_source=base");
+    }
     if (this->rabitq_fused_datacell) {
         CHECK_ARGUMENT(not this->deduplicate_storage,
                        "rabitq_fused_datacell does not support deduplicate_storage");
@@ -339,6 +360,9 @@ HGraphParameter::ToJson() const {
     }
     if (external_fused_supplement) {
         json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetString("external_supplement");
+    }
+    if (rabitq_fused_pca_dim != 0) {
+        json[HGRAPH_RABITQ_FUSED_PCA_DIM_KEY].SetUint64(rabitq_fused_pca_dim);
     }
     json[REORDER_SOURCE_KEY].SetString(this->reorder_source);
     json[BASE_CODES_KEY].SetJson(this->base_codes_param->ToJson());
@@ -405,6 +429,7 @@ HGraphParameter::CheckCompatibility(const ParamPtr& other) const {
     CHECK_FIELD_EQ(*this, *p, support_force_remove);
     CHECK_FIELD_EQ(*this, *p, rabitq_fused_datacell);
     CHECK_FIELD_EQ(*this, *p, external_fused_supplement);
+    CHECK_FIELD_EQ(*this, *p, rabitq_fused_pca_dim);
     if (!pipnn_param.CanLoadIncremental(p->pipnn_param)) {
         return false;
     }

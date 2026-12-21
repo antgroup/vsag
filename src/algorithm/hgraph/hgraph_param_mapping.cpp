@@ -197,8 +197,9 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
             inner_json[HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY].SetJson(value);
         } else if (key == HGRAPH_RABITQ_FUSED_DATACELL) {
             inner_json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetJson(value);
-        } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY) {
-            inner_json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetJson(value);
+        } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY or
+                   key == HGRAPH_RABITQ_FUSED_PCA_DIM_KEY) {
+            inner_json[key].SetJson(value);
         } else if (key == USE_ATTRIBUTE_FILTER) {
             inner_json[USE_ATTRIBUTE_FILTER_KEY].SetJson(value);
         } else if (key == HGRAPH_BASE_QUANTIZATION_TYPE) {
@@ -399,6 +400,20 @@ HGraph::CheckAndMappingExternalParam(const JsonType& external_param,
     auto hgraph_parameter = std::make_shared<HGraphParameter>();
     hgraph_parameter->data_type = common_param.data_type_;
     hgraph_parameter->FromJson(inner_json);
+    const auto pca_dim = hgraph_parameter->rabitq_fused_pca_dim;
+    if (pca_dim != 0) {
+        CHECK_ARGUMENT(common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
+                       "rabitq_fused_pca_dim requires L2");
+        const bool valid_dim =
+            common_param.dim_ > 0 and pca_dim < static_cast<uint64_t>(common_param.dim_);
+        CHECK_ARGUMENT(valid_dim, "rabitq_fused_pca_dim must be smaller than dim");
+        // Split storage normalizes reorder_source to base. Reject conflicting user input.
+        if (external_param.Contains(HGRAPH_REORDER_SOURCE)) {
+            const auto& source = external_param[HGRAPH_REORDER_SOURCE];
+            CHECK_ARGUMENT(source.IsString() and source.GetString() == HGRAPH_REORDER_SOURCE_BASE,
+                           "rabitq_fused_pca_dim requires reorder_source=base");
+        }
+    }
     if (hgraph_parameter->rabitq_fused_datacell) {
         CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
             common_param.metric_ == MetricType::METRIC_TYPE_L2SQR or
