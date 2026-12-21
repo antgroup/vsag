@@ -76,6 +76,15 @@ This documentation is organized into five parts matching the sidebar navigation:
 
 If you are evaluating VSAG for the first time, complete **Start Here** end to end before tuning index parameters. If you already run an index in production and need higher throughput, lower memory usage, or custom host allocators and I/O readers, jump directly to **Selection, Tuning, and Production** and the corresponding **Reference Manual** page.
 
+## Using VSAG with AI assistants
+
+VSAG publishes machine-readable documentation, JSON Schemas, and a packaged coding-agent skill for LLM chat tools, IDE `@Docs` indexers, and automated validators:
+
+- **Doc crawlers and IDE `@Docs`**: index <https://vsag.io/llms.txt> (5-Part catalog of raw `.md` URLs with tier tags), or fetch any single page as raw Markdown via the top-bar **Copy Markdown** button or by replacing `.html` with `.md` (`README.md` for directory URLs ending in `/` or `/index.html`).
+- **Single-file chat context**: attach <https://vsag.io/llms-core.txt> when prompting an LLM directly (includes full Tier 1 pages and concise Tier 2 quick-starts while omitting experimental or legacy features and contributor internals).
+- **JSON configuration validation**: validate `CreateIndex` and `KnnSearch` JSON payloads against the Draft 2020-12 schemas at <https://vsag.io/docs/schemas/index-build.schema.json> and <https://vsag.io/docs/schemas/index-search.schema.json>.
+- **Local coding-agent skill (`vsag-usage`)**: after `pip install pyvsag`, run `pyvsag skill --path` (or `pyvsag.get_skill_path()` in Python; `pyvsag skill --print` outputs `SKILL.md`) to attach the bundled skill in Claude Code, Cursor, Codex, or Antigravity.
+
 ## Project links
 
 - **GitHub repository**: <https://github.com/antgroup/vsag>
