@@ -344,7 +344,7 @@ int main() {
 ```
 
 - **查询过滤接口（`vsag::Filter`）**：继承 `vsag::Filter`（`include/vsag/filter.h`），至少实现 `CheckValid(int64_t id) const`（返回 `true` 表示**保留**该候选，与 `Bitset` 的黑名单极性相反），并可按需重写 `CheckValid(const char* data) const`、`ValidRatio() const`、`FilterDistribution() const`、`GetValidIds(...) const` 与 `GetValidBitmap(uint64_t* size) const`。查询时须同时设置 `req.enable_filter_ = true` 与 `req.filter_ = filter`（`examples/cpp/301_feature_filter.cpp`），详见[过滤与混合搜索](../advanced/filtered_search.md)。
-- **不开放继承扩展的内部模块**：量化编解码器、内置向量距离度量（固定为 `l2`、`ip`、`cosine`；若需请求级自定义外部 ID 打分，可使用 `SearchRequest::distance_batch_func_`）与内部存储单元均不支持用户子类化。`include/vsag/vsag_ext.h`（`IndexHandler`、`DatasetHandler`）仅供多语言绑定与 FFI 内部封装使用，C++ 宿主应用应直接调用 `vsag::Index` 与 `vsag::Engine`。
+- **不开放继承扩展的内部模块**：量化编解码器、内置向量距离度量（固定为 `l2`、`ip`、`cosine`、`hamming`；若需请求级自定义外部 ID 打分，可使用 `SearchRequest::distance_batch_func_`）与内部存储单元均不支持用户子类化。`include/vsag/vsag_ext.h`（`IndexHandler`、`DatasetHandler`）仅供多语言绑定与 FFI 内部封装使用，C++ 宿主应用应直接调用 `vsag::Index` 与 `vsag::Engine`。
 
 ## 二进制兼容性校验
 

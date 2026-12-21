@@ -42,7 +42,7 @@ Pick the narrowest filter mechanism that matches your metadata layout:
 | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Yes (1) | No | Yes (2) | Yes |
 | [WARP](../indexes/warp.md) (`"warp"`) | Yes (1) | No | No | No |
 
-1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER)` (and `index.supports("range_search_with_id_filter")`) is advertised for base quantizers `fp32`, `fp16`, `bf16`, `sq8_local`, or `sq4_local` on HGraph; `fp32`, `fp16`, or `bf16` on IVF and BruteForce; `fp32` or `bf16` on WARP; and always on LazyHGraph. Query filter capabilities at runtime via `index->CheckFeature(...)` (`SUPPORT_KNN_SEARCH_WITH_ID_FILTER`, `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER`, `SUPPORT_KNN_ITERATOR_FILTER_SEARCH`, `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`).
+1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER)` (and `index.supports("range_search_with_id_filter")`) is advertised for base quantizers `fp32`, `fp16`, `bf16`, `sq8_local`, `sq4_local`, or `binary` on HGraph; `fp32`, `fp16`, or `bf16` on IVF; `fp32`, `fp16`, `bf16`, or `binary` on BruteForce; `fp32` or `bf16` on WARP; and always on LazyHGraph. Query filter capabilities at runtime via `index->CheckFeature(...)` (`SUPPORT_KNN_SEARCH_WITH_ID_FILTER`, `SUPPORT_RANGE_SEARCH_WITH_ID_FILTER`, `SUPPORT_KNN_ITERATOR_FILTER_SEARCH`, `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`).
 2. `BruteForce` rejects `Remove` calls when built with `"use_attribute_filter": true`.
 
 ## Truth-value polarity warning

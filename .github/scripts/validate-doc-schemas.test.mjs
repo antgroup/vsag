@@ -329,6 +329,36 @@ describe('rejection of invalid or hallucinated Build JSON configurations', () =>
         );
     });
 
+    it('pairs binary vectors with the hamming metric on hgraph and brute_force only', () => {
+        const binary = { dtype: 'binary', metric_type: 'hamming', dim: 256 };
+        for (const indexName of ['hgraph', 'brute_force']) {
+            assert.deepEqual(validateBuildConfig(binary, { indexName }), []);
+            const invalid = [
+                { ...binary, metric_type: 'l2' },
+                { ...binary, dtype: 'float32' },
+                { ...binary, index_param: { base_quantization_type: 'sq8' } },
+                {
+                    dtype: 'float32',
+                    metric_type: 'l2',
+                    dim: 64,
+                    index_param: { base_quantization_type: 'binary' }
+                }
+            ];
+            for (const config of invalid) {
+                assert.notDeepEqual(validateBuildConfig(config, { indexName }), []);
+            }
+        }
+        for (const indexName of ['ivf', 'lazy_hgraph', 'pyramid']) {
+            assert.notDeepEqual(validateBuildConfig(binary, { indexName }), []);
+            assert.notDeepEqual(
+                validateBuildConfig({ ...binary, dtype: 'float32' }, { indexName }),
+                []
+            );
+        }
+        assert.deepEqual(validateBuildConfig(binary), []);
+        assert.notDeepEqual(validateBuildConfig({ ...binary, metric_type: 'ip' }), []);
+    });
+
     it('rejects hallucinated parameter names, wrong dtype literals, and cross-index key mixes', () => {
         const hallucinatedKey = {
             dtype: 'float32',

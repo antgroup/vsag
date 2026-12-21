@@ -94,6 +94,7 @@ Tier 3 包含实验性低比特变体与融合存储布局。除非针对特定�
 此外还有两类随数据表示自动或专用绑定的内部编码，不作为通用稠密浮点压缩模式使用：
 
 - `"int8"`：在 [HGraph](../indexes/hgraph.md) 设置 `dtype: "int8"` 时自动启用，也可在 [SIMQ](../indexes/simq.md) 和 [WARP](../indexes/warp.md) 中作为多向量 token 量化类型。
+- `"binary"`：在 [HGraph](../indexes/hgraph.md) 或 [BruteForce](../indexes/brute_force.md) 设置 `dtype: "binary"` 时自动启用，按原样存储打包后的 bit，仅支持 `"hamming"`；[二进制向量](../scenarios/binary_vector_search.md)不接受其他量化器。
 - `"sparse"` 与 `"sparse_fp16"`：供 [SINDI_V2](../indexes/sindi_v2.md) 与旧版 [SINDI](../indexes/sindi.md) 存储稀疏倒排链表。
 
 ## 量化器选型步骤

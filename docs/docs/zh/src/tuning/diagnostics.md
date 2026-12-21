@@ -120,8 +120,8 @@ VSAG 原生日志全部重定向至 `stderr`，因此可直接将 `stdout` 管�
 | `INDEX` / `--index-path` | `-i`、`--index_path` | 待分析 HGraph 索引文件路径（位置参数 `INDEX` 与 `-i` 二选一）。 |
 | `--build-parameter` | `-bp`、`--build_parameter` | 为 footer 元数据不完整的旧索引补充构建 JSON（其中的磁盘 I/O 路径会被忽略）。 |
 | `--query-path` | `-q`*、`-qp`、`--query` | 稠密查询集路径；省略时仅执行静态分析。（*在旧命令 `pyvsag-analyze-index` 中 `-q` 表示 `--quiet`。） |
-| `--query-data-type` | `--query_data_type` | `auto`（默认自动识别）、`dense`（`uint32 rows, uint32 dim, values...`）、`npy`、`fvecs`、`bvecs` 或 `ivecs`。 |
-| `--base-path` | `-b`、`--base` | 用于计算精确真值的原始 `float32` 底库文件（需配合 `--query-path`）。 |
+| `--query-data-type` | `--query_data_type` | `auto`（默认自动识别）、`dense`（`uint32 rows, uint32 dim, values...`）、`npy`、`fvecs`、`bvecs` 或 `ivecs`。`binary` 索引读取 `npy` 或 `bvecs`，每行为 `ceil(dim / 8)` 个打包字节。 |
+| `--base-path` | `-b`、`--base` | 用于计算精确真值的原始 `float32` 底库文件（需配合 `--query-path`）。`binary` 索引会跳过该文件，其编码本身就能给出精确参照。 |
 | `--groundtruth-path` | `-g`、`--gt`、`--groundtruth` | 复用已有 `.dev.gt` 真值文件（`uint32 rows, uint32 k, int32 ids, float32 distances`），随 `--max-queries` 自动截断。 |
 | `--save-groundtruth-path` | `--save-gt` | 原子写出自动生成的真值文件；不可与 `--groundtruth-path` 同时指定。 |
 | `--search-parameter` / `--ef N` | `-sp` | 搜索参数 JSON，或使用 `--ef N` 简写 `'{"hgraph":{"ef_search":N}}'`（两者互斥）。 |
@@ -130,6 +130,8 @@ VSAG 原生日志全部重定向至 `stderr`，因此可直接将 `stdout` 管�
 | `--missed-recall-max-queries` / `--missed-recall-max-details` | 下划线等价写法 | 归因规模上限：最多归因查询数（默认 `100`）与报告保留样本明细数（默认 `20`）。 |
 | `--format` / `--output` | `-f`、`-o` | `text`、`json`、`markdown` 或 `html`。默认按 `-o` 扩展名推断，无 `-o` 时终端为 `text`、管道为 `json`。 |
 | `--lang` / `--quiet` | `-q`（仅旧命令） | 报告文本语言（`en` 或 `zh`，回退 `VSAG_REPORT_LANG`；指标键名与规则 code 保持英文）及关闭原生日志。 |
+
+在 `pyvsag analyze` 中，`binary` 索引同样支持抽样查询与 HDF5 查询：`--sample` 从 `npy` 或 `bvecs` 格式的 `--base-path` 中抽取打包后的行；`--dataset` 读取 `test`，每个 bit 对应一个 0/1 值，与 ann-benchmarks 的 Hamming 数据集一致。召回率以索引编码给出的精确参照为准，不使用数据集中存储的近邻。
 
 ### Python 诊断接口与健康报告
 
@@ -323,7 +325,7 @@ int InspectQueryStats(const vsag::IndexPtr& index, const vsag::DatasetPtr& query
 | `GetRawVectorByIds` | `tl::expected<DatasetPtr, Error> GetRawVectorByIds(const int64_t* ids, int64_t count, Allocator* alloc = nullptr) const` | C `vsag_index_get_vectors_by_ids`。读取或解码还原向量（有损量化索引返回近似向量；先检查 `vsag::SUPPORT_GET_RAW_VECTOR_BY_IDS`）。 |
 | `GetExtraInfoByIds` | `tl::expected<void, Error> GetExtraInfoByIds(const int64_t* ids, int64_t count, char* extra_infos) const` | 将定长附加信息复制到调用方提供的 `count * extra_info_size` 字节缓冲区（`vsag::SUPPORT_GET_EXTRA_INFO_BY_ID`）。 |
 | `CalcDistanceById` / `CalcDistancesById` | `tl::expected<DatasetPtr, Error> CalcDistancesById(..., bool precise = true, int64_t topk = -1) const` | Python `calc_distances_by_id`、C `vsag_index_calc_distances_by_ids`（`examples/cpp/306_feature_calculate_distance_by_id.cpp`；详见[按 ID 计算距离](../scenarios/query_modes.md#按-id-计算距离)）。 |
-| `GetIndexDetailInfos` / `GetDetailDataByName` | `tl::expected<std::vector<IndexDetailInfo>, Error>` / `tl::expected<DetailDataPtr, Error>` | 按名称读取类型化结构详情（`INDEX_DETAIL_NAME_NUM_ELEMENTS`、`INDEX_DETAIL_NAME_LABEL_TABLE`、`INDEX_DETAIL_DATA_TYPE`；见 `examples/cpp/317_feature_get_detail_data.cpp`）。 |
+| `GetIndexDetailInfos` / `GetDetailDataByName` | `tl::expected<std::vector<IndexDetailInfo>, Error>` / `tl::expected<DetailDataPtr, Error>` | 按名称读取类型化结构详情（`INDEX_DETAIL_NAME_NUM_ELEMENTS`、`INDEX_DETAIL_NAME_DIM`（C `vsag_index_get_dim`）、`INDEX_DETAIL_NAME_LABEL_TABLE`、`INDEX_DETAIL_DATA_TYPE`；见 `examples/cpp/317_feature_get_detail_data.cpp`）。 |
 
 ```cpp
 #include <vsag/vsag.h>

@@ -152,20 +152,26 @@ inline const auto kHGraphMCIFields = std::to_array<HGraphMCIField>({
      .skip_when_empty = true},
 });
 
-// True when any MCI field key is present in `json`, which is how an otherwise plain hgraph config
-// opts into MCI without spelling out use_mci.
-inline bool
-HGraphMCIFieldsPresent(const JsonType& json) {
+// The first MCI field key in `json` that opts an otherwise plain hgraph config into MCI without
+// spelling out use_mci, or nullptr when there is none.
+inline const char*
+FirstHGraphMCIOptInKey(const JsonType& json) {
     for (const auto& field : kHGraphMCIFields) {
         if (json.Contains(field.key)) {
             if (field.maintenance_interval and json[field.key].IsNumberInteger() and
                 json[field.key].GetInt() == 0) {
                 continue;
             }
-            return true;
+            return field.key;
         }
     }
-    return false;
+    return nullptr;
+}
+
+// True when any MCI field key in `json` opts into MCI.
+inline bool
+HGraphMCIFieldsPresent(const JsonType& json) {
+    return FirstHGraphMCIOptInKey(json) != nullptr;
 }
 
 // True when `key` is an MCI parameter a user is allowed to set through index config.

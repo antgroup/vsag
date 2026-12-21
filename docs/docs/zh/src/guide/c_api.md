@@ -13,7 +13,7 @@ VSAG 在 `include/vsag/vsag_c_api.h` 中导出版本化的纯 C ABI，由共享�
 | --- | --- |
 | 头文件与动态库 | `#include <vsag/vsag_c_api.h>`，动态库 `libvsag_c`（需开启 `ENABLE_PYBINDS=ON`） |
 | 层级 / 状态 | Tier 2 — 面向纯 C 集成与跨语言 FFI 的专用接口 |
-| ABI 版本号 | `VSAG_C_API_VERSION`（当前为 `3`），加载动态库时应校验 `vsag_c_api_version()` |
+| ABI 版本号 | `VSAG_C_API_VERSION`（当前为 `4`），加载动态库时应校验 `vsag_c_api_version()`；版本 4 新增 `vsag_dataset_set_binary_vectors` 与 `vsag_index_get_dim` |
 | 语言标准 | C11+（仅使用 `<stdint.h>` 定宽整数；同时兼容 C++17+） |
 | 预编译归档包 | Linux `x86_64` `vsag-c-vX.Y.Z-linux-x86_64.tar.gz`（glibc 2.28+，仅依赖 `libgomp.so.1`） |
 | 相关文档 | [安装](installation.md)、[C++ API 参考](../api/)、[在线调优与索引诊断](../tuning/diagnostics.md) |
@@ -132,6 +132,7 @@ run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const f
 | `vsag_dataset_set_float32_vectors` | `(vsag_dataset_t* ds, const float* vectors)` | 行优先连续 `num_elements * dim` 个 `float`（对应 `dtype: "float32"`）。 |
 | `vsag_dataset_set_float16_vectors` | `(vsag_dataset_t* ds, const uint16_t* vectors)` | 原始 16 位元素缓冲区，用于 `dtype: "float16"` 或 `"bfloat16"` 索引。 |
 | `vsag_dataset_set_int8_vectors` | `(vsag_dataset_t* ds, const int8_t* vectors)` | 行优先连续 `num_elements * dim` 个 `int8_t`（对应 `dtype: "int8"`）。 |
+| `vsag_dataset_set_binary_vectors` | `(vsag_dataset_t* ds, const uint8_t* vectors)` | 按位打包的向量，每行 `ceil(dim / 8)` 字节，`dim` 按 bit 计（对应 `dtype: "binary"`，见[二进制向量](../scenarios/binary_vector_search.md)）。 |
 | `vsag_dataset_set_sparse_vectors` | `(vsag_dataset_t* ds, const uint32_t* ptrs, const uint32_t* idx, const float* vals)` | CSR 稀疏向量：`ptrs` 含 `num_elements + 1` 个偏移量且首元素为 `0`。 |
 
 ## 索引生命周期与变更操作
@@ -163,7 +164,7 @@ run_hgraph_demo(const float* vectors, const int64_t* ids, int64_t count, const f
 | `vsag_search_result_count` / `ids` / `distances` / `statistics` / `destroy` | 读取命中数量、`int64_t*` ID、`float*` 距离及统计信息 JSON，随后销毁结果句柄。 |
 | `vsag_index_calc_distances_by_ids(index, query, ids, count, out_dists)` | 计算单条 `query` 到 `count` 个候选 ID 的距离并写入 `out_dists`（缺失 ID 为 `NaN`）。 |
 | `vsag_index_get_vectors_by_ids(index, ids, count, out_vectors)` | 将 `count` 条存储的 `float32` 向量（共 `count * dim` 个 `float`）复制到 `out_vectors`。 |
-| `vsag_index_get_num_elements` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | 读取元素总数、内存占用字节数、ID 存在性（`0`/`1`）或最小/最大有效 ID。 |
+| `vsag_index_get_num_elements` / `get_dim` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | 读取元素总数、已存向量的维度（`binary` 索引按 bit 计，反序列化后为保存时的维度）、内存占用字节数、ID 存在性（`0`/`1`）或最小/最大有效 ID。 |
 
 `vsag_index_knn_search_float32` 写入说明：普通 k-NN 检索时，`out_counts[i] <= k`，每行超出 `min(out_counts[i], k)` 的槽位保持不变。若启用了 IVF 分桶路由（`ivf.disable_bucket_scan` 配合 `ivf.scan_buckets_count`），`out_counts[i]` 表示路由出的分桶总数，但每行最多只拷出前 `k` 个元素；当 `scan_buckets_count > k` 时请相应调大 `k` 或改用 `vsag_index_knn_search`。
 
@@ -240,7 +241,7 @@ inspect_and_diagnose(const char* path) {
 | --- | --- |
 | 构建与变更 | `need_train`、`build`、`add_after_build`、`add_from_empty`、`delete_by_id`、`reset`、`merge_index`、`clone`、`export_model`、`tune` |
 | 检索与过滤 | `knn_search`、`knn_search_with_id_filter`、`knn_search_with_ex_filter`、`knn_iterator_filter_search`、`range_search`、`range_search_with_id_filter`、`batch_search`、`continue_search_session`、`feedback` |
-| 距离度量 | `metric_type_l2`、`metric_type_inner_product`、`metric_type_cosine` |
+| 距离度量 | `metric_type_l2`、`metric_type_inner_product`、`metric_type_cosine`、`metric_type_hamming` |
 | 序列化 | `serialize_file`、`serialize_binary_set`、`serialize_write_func`、`deserialize_file`、`deserialize_binary_set`、`deserialize_reader_set` |
 | 数据与距离计算 | `cal_distance_by_id`、`batch_calc_distance_by_id`、`estimate_memory`、`get_memory_usage`、`check_id_exist`、`get_extra_info_by_id`、`get_raw_vector_by_ids`、`get_data_by_ids`、`export_ids` |
 | 单操作多线程 | `train_with_multi_thread`、`build_with_multi_thread`、`batch_add_with_multi_thread`、`search_one_with_multi_thread`、`batch_search_with_multi_thread` |

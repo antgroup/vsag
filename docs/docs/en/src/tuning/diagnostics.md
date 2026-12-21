@@ -120,8 +120,8 @@ Native VSAG logs are routed to `stderr`, so piping `stdout` into `jq` is safe. O
 | `INDEX` / `--index-path` | `-i`, `--index_path` | Path to the serialized HGraph file (pass positional `INDEX` or `-i`, not both). |
 | `--build-parameter` | `-bp`, `--build_parameter` | Fallback build JSON for legacy files without complete footer metadata (disk I/O paths are ignored). |
 | `--query-path` | `-q`*, `-qp`, `--query` | Dense query dataset path; omitting it runs static analysis only. (*In `pyvsag-analyze-index`, `-q` means `--quiet`.) |
-| `--query-data-type` | `--query_data_type` | `auto` (default), `dense` (`uint32 rows, uint32 dim, values...`), `npy`, `fvecs`, `bvecs`, or `ivecs`. |
-| `--base-path` | `-b`, `--base` | Exact `float32` base dataset used to compute exact ground truth (requires `--query-path`). |
+| `--query-data-type` | `--query_data_type` | `auto` (default), `dense` (`uint32 rows, uint32 dim, values...`), `npy`, `fvecs`, `bvecs`, or `ivecs`. A `binary` index reads `npy` or `bvecs` rows of `ceil(dim / 8)` packed bytes. |
+| `--base-path` | `-b`, `--base` | Exact `float32` base dataset used to compute exact ground truth (requires `--query-path`). Skipped for a `binary` index, whose codes already give an exact reference. |
 | `--groundtruth-path` | `-g`, `--gt`, `--groundtruth` | Precomputed `.dev.gt` file (`uint32 rows, uint32 k, int32 ids, float32 distances`); sliced with `--max-queries`. |
 | `--save-groundtruth-path` | `--save-gt` | Atomically saves generated ground truth; mutually exclusive with `--groundtruth-path`. |
 | `--search-parameter` / `--ef N` | `-sp` | Search parameter JSON, or `--ef N` shorthand for `'{"hgraph":{"ef_search":N}}'` (mutually exclusive). |
@@ -130,6 +130,8 @@ Native VSAG logs are routed to `stderr`, so piping `stdout` into `jq` is safe. O
 | `--missed-recall-max-queries` / `--missed-recall-max-details` | underscore forms | Attribution caps: max attributed queries (default `100`) and max sample rows kept (default `20`). |
 | `--format` / `--output` | `-f`, `-o` | `text`, `json`, `markdown`, or `html`. Inferred from `-o` extension, `text` on TTY, or `json` when piped (`json` in legacy CLI). |
 | `--lang` / `--quiet` | `-q` (legacy) | Report prose language (`en` or `zh`, fallback `VSAG_REPORT_LANG`; metric keys/codes stay English) and native logger toggle. |
+
+In `pyvsag analyze`, a `binary` index also accepts sampled and HDF5 queries: `--sample` draws packed rows from an `npy` or `bvecs` `--base-path`, and `--dataset` reads `test` with one 0/1 value per bit, the layout of ann-benchmarks Hamming datasets. Recall is measured against the exact reference from the index codes, not against the neighbors stored in the dataset.
 
 ### Python diagnosis and health reports
 
@@ -327,7 +329,7 @@ Read-only introspection methods on `vsag::Index` (`include/vsag/index.h`) let ho
 | `GetRawVectorByIds` | `tl::expected<DatasetPtr, Error> GetRawVectorByIds(const int64_t* ids, int64_t count, Allocator* alloc = nullptr) const` | C `vsag_index_get_vectors_by_ids`. Reconstructs vectors (approximate when quantized; guard with `vsag::SUPPORT_GET_RAW_VECTOR_BY_IDS`). |
 | `GetExtraInfoByIds` | `tl::expected<void, Error> GetExtraInfoByIds(const int64_t* ids, int64_t count, char* extra_infos) const` | Copies fixed-width metadata into a `count * extra_info_size` byte buffer (`vsag::SUPPORT_GET_EXTRA_INFO_BY_ID`). |
 | `CalcDistanceById` / `CalcDistancesById` | `tl::expected<DatasetPtr, Error> CalcDistancesById(..., bool precise = true, int64_t topk = -1) const` | Python `calc_distances_by_id`, C `vsag_index_calc_distances_by_ids` (`examples/cpp/306_feature_calculate_distance_by_id.cpp`; see [Query Modes](../scenarios/query_modes.md#calculate-distance-by-id)). |
-| `GetIndexDetailInfos` / `GetDetailDataByName` | `tl::expected<std::vector<IndexDetailInfo>, Error>` / `tl::expected<DetailDataPtr, Error>` | Typed metadata inspection (`INDEX_DETAIL_NAME_NUM_ELEMENTS`, `INDEX_DETAIL_NAME_LABEL_TABLE`, `INDEX_DETAIL_DATA_TYPE`; `examples/cpp/317_feature_get_detail_data.cpp`). |
+| `GetIndexDetailInfos` / `GetDetailDataByName` | `tl::expected<std::vector<IndexDetailInfo>, Error>` / `tl::expected<DetailDataPtr, Error>` | Typed metadata inspection (`INDEX_DETAIL_NAME_NUM_ELEMENTS`, `INDEX_DETAIL_NAME_DIM` (C `vsag_index_get_dim`), `INDEX_DETAIL_NAME_LABEL_TABLE`, `INDEX_DETAIL_DATA_TYPE`; `examples/cpp/317_feature_get_detail_data.cpp`). |
 
 ```cpp
 #include <vsag/vsag.h>

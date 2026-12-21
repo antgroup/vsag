@@ -6,8 +6,8 @@
   "$defs": {
     "dtype": {
       "type": "string",
-      "enum": ["float32", "float16", "bfloat16", "int8", "sparse"],
-      "description": "Input element scalar type supplied to Dataset buffers ('sparse' selects sparse term-weight vectors).",
+      "enum": ["float32", "float16", "bfloat16", "int8", "sparse", "binary"],
+      "description": "Input element scalar type supplied to Dataset buffers ('sparse' selects sparse term-weight vectors, 'binary' selects bit-packed vectors whose dim counts bits).",
       "x-vsag-tier": 1
     },
     "dense_float_dtype": {
@@ -18,9 +18,47 @@
     },
     "metric_type": {
       "type": "string",
-      "enum": ["l2", "ip", "cosine"],
-      "description": "Distance metric ('l2' = squared Euclidean, 'ip' = 1 - dot, 'cosine' = 1 - cosine_similarity; smaller is closer).",
+      "enum": ["l2", "ip", "cosine", "hamming"],
+      "description": "Distance metric ('l2' = squared Euclidean, 'ip' = 1 - dot, 'cosine' = 1 - cosine_similarity, 'hamming' = differing bits of 'binary' vectors; smaller is closer).",
       "x-vsag-tier": 1
+    },
+    "numeric_metric_type": {
+      "type": "string",
+      "enum": ["l2", "ip", "cosine"],
+      "description": "Distance metric of indexes that hold numeric vectors only ('l2' = squared Euclidean, 'ip' = 1 - dot, 'cosine' = 1 - cosine_similarity; smaller is closer).",
+      "x-vsag-tier": 1
+    },
+    "binary_requires_hamming": {
+      "description": "dtype 'binary' and metric_type 'hamming' require each other, and only the 'binary' quantizer stores binary vectors.",
+      "x-vsag-tier": 2,
+      "if": {
+        "properties": {
+          "dtype": { "const": "binary" }
+        },
+        "required": ["dtype"]
+      },
+      "then": {
+        "properties": {
+          "metric_type": { "const": "hamming" },
+          "index_param": {
+            "properties": {
+              "base_quantization_type": { "const": "binary" },
+              "precise_quantization_type": { "const": "binary" }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "metric_type": { "not": { "const": "hamming" } },
+          "index_param": {
+            "properties": {
+              "base_quantization_type": { "not": { "const": "binary" } },
+              "precise_quantization_type": { "not": { "const": "binary" } }
+            }
+          }
+        }
+      }
     },
     "repr": {
       "type": "string",

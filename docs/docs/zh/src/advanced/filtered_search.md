@@ -42,7 +42,7 @@ languages: cpp, python
 | [BruteForce](../indexes/brute_force.md)（`"brute_force"`） | 支持 (1) | 不支持 | 支持 (2) | 支持 |
 | [WARP](../indexes/warp.md)（`"warp"`） | 支持 (1) | 不支持 | 不支持 | 不支持 |
 
-1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER)`（及 Python `index.supports("range_search_with_id_filter")`）在 HGraph 上要求基础量化器为 `fp32`、`fp16`、`bf16`、`sq8_local` 或 `sq4_local`；在 IVF 与 BruteForce 上要求为 `fp32`、`fp16` 或 `bf16`；在 WARP 上要求为 `fp32` 或 `bf16`；在 LazyHGraph 上始终开启。运行时可通过 `index->CheckFeature(...)` 检查 `SUPPORT_KNN_SEARCH_WITH_ID_FILTER`、`SUPPORT_RANGE_SEARCH_WITH_ID_FILTER`、`SUPPORT_KNN_ITERATOR_FILTER_SEARCH` 与 `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`。
+1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH_WITH_ID_FILTER)`（及 Python `index.supports("range_search_with_id_filter")`）在 HGraph 上要求基础量化器为 `fp32`、`fp16`、`bf16`、`sq8_local`、`sq4_local` 或 `binary`；在 IVF 上要求为 `fp32`、`fp16` 或 `bf16`；在 BruteForce 上要求为 `fp32`、`fp16`、`bf16` 或 `binary`；在 WARP 上要求为 `fp32` 或 `bf16`；在 LazyHGraph 上始终开启。运行时可通过 `index->CheckFeature(...)` 检查 `SUPPORT_KNN_SEARCH_WITH_ID_FILTER`、`SUPPORT_RANGE_SEARCH_WITH_ID_FILTER`、`SUPPORT_KNN_ITERATOR_FILTER_SEARCH` 与 `SUPPORT_KNN_SEARCH_WITH_EX_FILTER`。
 2. `BruteForce` 在开启 `"use_attribute_filter": true` 构建后不支持调用 `Remove`。
 
 ## 布尔返回值极性对照（必读）

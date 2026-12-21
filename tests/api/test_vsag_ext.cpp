@@ -43,6 +43,7 @@ TEST_CASE("Test DatasetHandler", "[ft][ext]") {
     auto dists = std::make_unique<float[]>(kRows);
     auto f32vectors = std::make_unique<float[]>(kRows * kDim);
     auto i8vectors = std::make_unique<int8_t[]>(kRows * kDim);
+    auto binary_vectors = std::make_unique<uint8_t[]>(kRows * kDim / 8);
 
     dh->Owner(true);
     dh->NumElements(kRows);
@@ -55,6 +56,7 @@ TEST_CASE("Test DatasetHandler", "[ft][ext]") {
     const auto* expected_dists = dists.get();
     const auto* expected_f32 = f32vectors.get();
     const auto* expected_i8 = i8vectors.get();
+    const auto* expected_binary = binary_vectors.get();
     dh->Ids(ids.release());
     CHECK(dh->GetIds() == expected_ids);
     dh->Distances(dists.release());
@@ -63,6 +65,8 @@ TEST_CASE("Test DatasetHandler", "[ft][ext]") {
     CHECK(dh->GetFloat32Vectors() == expected_f32);
     dh->Int8Vectors(i8vectors.release());
     CHECK(dh->GetInt8Vectors() == expected_i8);
+    dh->BinaryVectors(binary_vectors.release());
+    CHECK(dh->GetBinaryVectors() == expected_binary);
 }
 
 TEST_CASE("Test BitsetHandler", "[ft][ext]") {

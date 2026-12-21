@@ -40,6 +40,7 @@ C++ 接入只需引入 `include/vsag/vsag.h`，并在进程启动时调用一次
 | 稠密 `"float32"` | `Float32Vectors(const float*)` | 长度为 `NumElements() * Dim()` 的行优先 32 位浮点数组。 |
 | 稠密 `"float16"` 或 `"bfloat16"` | `Float16Vectors(const uint16_t*)` | 长度为 `NumElements() * Dim()` 的 16 位原始位模式数组（`"float16"` 与 `"bfloat16"` 共用 `Float16Vectors`）。 |
 | 稠密 `"int8"` | `Int8Vectors(const int8_t*)` | 长度为 `NumElements() * Dim()` 的行优先有符号 8 位整数数组。 |
+| 按位打包 `"binary"` | `BinaryVectors(const uint8_t*)` | 共 `NumElements()` 行，每行 `ceil(Dim() / 8)` 字节；`Dim()` 为 bit 数，高位在前打包，见[二进制向量](../scenarios/binary_vector_search.md)。 |
 | 稀疏 `"sparse"` | `SparseVectors(const SparseVector*)` | 长度为 `NumElements()` 的 `SparseVector` 结构体数组（含 `len_`、`ids_`、`vals_`）。 |
 | 多向量（MaxSim） | `MultiVectors(const MultiVector*)` 或 `Float16MultiVectors(const MultiVector16*)` + `MultiVectorDim(dim)` | 长度为 `NumElements()` 的文档 token 向量组，每项含 `len_ * MultiVectorDim()` 个元素。 |
 | 过滤属性与附加负载 | `AttributeSets(const AttributeSet*)`、`ExtraInfos(const char*)` + `ExtraInfoSize(bytes)`、`Paths(...)` | 按元素对齐的结构化属性、定长字节附加信息或 `/` 层级路径。 |
@@ -71,7 +72,7 @@ auto owned = vsag::Dataset::Make()
                  ->Owner(true);
 ```
 
-在 `pyvsag` 中，稠密索引直接传入与 `dtype` 匹配的 C 连续 NumPy 数组（`"float32"` 对应 `np.float32`，`"float16"` 对应 `np.float16`，`"bfloat16"` 对应存有原始位模式的 `np.uint16`）与一维 `np.int64` ID 数组；稀疏索引传入一维 CSR 数组，`pyvsag` 会在底层调用期间自动安全借用数组内存：
+在 `pyvsag` 中，稠密索引直接传入与 `dtype` 匹配的 C 连续 NumPy 数组（`"float32"` 对应 `np.float32`，`"float16"` 对应 `np.float16`，`"bfloat16"` 对应存有原始位模式的 `np.uint16`，`"binary"` 对应按位打包的 `np.uint8`）与一维 `np.int64` ID 数组；稀疏索引传入一维 CSR 数组，`pyvsag` 会在底层调用期间自动安全借用数组内存：
 
 ```python
 # 稠密向量：C 连续 (N, dim) 矩阵 + 一维 int64 ID
@@ -97,11 +98,12 @@ VSAG 在 `KnnSearch`、[范围搜索](../scenarios/query_modes.md#范围搜索)�
 | `"l2"` | `L2Sqr(q, x) = sum((q_i - x_i)^2)` | `[0, +inf)` | 直接计算欧氏距离的平方（`L2Sqr`），不做开方。返回距离、`RangeSearch` 的 `radius` 以及 `"threshold"` 均为**平方值**。 |
 | `"ip"` | `1 - dot(q, x)` | `(-inf, +inf)` | 内积越大则距离越小；当 `dot(q, x) > 1` 时返回距离为**负数**。多向量 MaxSim（`simq`）对每个查询 token 的最小 `1 - dot` 求和。 |
 | `"cosine"` | `1 - cosine_similarity(q, x)` | 理论值 `[0, 2]` | 内部会对向量做归一化（或缓存模长）以复用内积算子；浮点舍入误差可能使结果略微超出 `[0, 2]`。 |
+| `"hamming"` | 取值不同的 bit 数 | `[0, dim]` 内的整数 | 与 `dtype: "binary"` 必须同时使用。距离是精确值，例如 `radius` 取 `3` 会保留最多相差 3 个 bit 的向量。见[二进制向量](../scenarios/binary_vector_search.md)。 |
 
 选型与评测时需注意以下三条规则：
 
-- **`metric_type` 创建后不可变**：距离度量在创建索引时固定，查询阶段或加载快照后均无法在 `l2`、`ip` 与 `cosine` 之间切换。
-- **索引模态约束**：稠密索引（`hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`brute_force`）支持 `l2`、`ip` 与 `cosine`；稀疏索引（[SINDI_V2](../indexes/sindi_v2.md)、`sindi`）与 [SIMQ](../indexes/simq.md) 仅支持 `metric_type: "ip"`，而 [WARP](../indexes/warp.md) 支持 `ip` 与 `l2`。
+- **`metric_type` 创建后不可变**：距离度量在创建索引时固定，查询阶段或加载快照后均无法在 `l2`、`ip`、`cosine` 与 `hamming` 之间切换。
+- **索引模态约束**：稠密索引（`hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`brute_force`）支持 `l2`、`ip` 与 `cosine`，其中 `hgraph` 与 `brute_force` 还支持用于 `"binary"` 向量的 `hamming`；稀疏索引（[SINDI_V2](../indexes/sindi_v2.md)、`sindi`）与 [SIMQ](../indexes/simq.md) 仅支持 `metric_type: "ip"`，而 [WARP](../indexes/warp.md) 支持 `ip` 与 `l2`。
 - **评测真值对齐**：与其他直接输出原始内积、余弦相似度或开方欧氏距离的工具对比召回率时，需先将参考分数和过滤阈值换算为 `L2Sqr`、`1 - dot` 或 `1 - cos`。
 
 ## 量化与重排流水线
@@ -119,7 +121,7 @@ VSAG 在 `KnnSearch`、[范围搜索](../scenarios/query_modes.md#范围搜索)�
 
 ### 训练要求（`Build` vs `Train` + `Add`）
 
-无损及直接浮点编码（`fp32`、`fp16`、`bf16`）无需训练，创建空 `hgraph` 索引后即可直接调用 `Add`。依赖数据分布的有损量化器（`sq8*`、`sq4*`、`pq`、`pqfs`、`rabitq`、`saq`）以及基于聚类的分区索引（`ivf`）则必须先学习统计边界、码本或聚类中心：
+无损及直接编码（`fp32`、`fp16`、`bf16`、`binary`）无需训练，创建空 `hgraph` 索引后即可直接调用 `Add`。依赖数据分布的有损量化器（`sq8*`、`sq4*`、`pq`、`pqfs`、`rabitq`、`saq`）以及基于聚类的分区索引（`ivf`）则必须先学习统计边界、码本或聚类中心：
 
 - 调用 `Build(base)` 会利用输入数据集自动完成训练并一次性写入全部向量。
 - 若需在空索引上通过 `Add` 增量写入，必须在首次 `Add` 前使用代表性样本（建议不少于 `512` 条向量）显式调用一次 `Train(sample)`，详见[一次性构建与先训练后写入](../scenarios/index_lifecycle.md#构建与训练)。

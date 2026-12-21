@@ -13,7 +13,7 @@ VSAG exports a versioned pure C ABI in `include/vsag/vsag_c_api.h`, backed by th
 | --- | --- |
 | Header & library | `#include <vsag/vsag_c_api.h>`, shared library `libvsag_c` (`ENABLE_PYBINDS=ON`) |
 | Tier / Status | Tier 2 — Specialized C ABI and FFI foundation |
-| ABI version | `VSAG_C_API_VERSION` (`3`), verified at runtime via `vsag_c_api_version()` |
+| ABI version | `VSAG_C_API_VERSION` (`4`), verified at runtime via `vsag_c_api_version()`; version 4 added `vsag_dataset_set_binary_vectors` and `vsag_index_get_dim` |
 | Language baseline | C11+ (`<stdint.h>` fixed-width integers; also compatible with C++17+) |
 | Prebuilt archive | Linux `x86_64` `vsag-c-vX.Y.Z-linux-x86_64.tar.gz` (glibc 2.28+, requires only `libgomp.so.1`) |
 | Related | [Installation](installation.md), [C++ API Reference](../api/), [Online Optimization and Diagnostics](../tuning/diagnostics.md) |
@@ -132,6 +132,7 @@ A `vsag_dataset_t` wraps caller-owned buffers for both base vectors and queries.
 | `vsag_dataset_set_float32_vectors` | `(vsag_dataset_t* ds, const float* vectors)` | Row-major buffer of `num_elements * dim` `float` values (`dtype: "float32"`). |
 | `vsag_dataset_set_float16_vectors` | `(vsag_dataset_t* ds, const uint16_t* vectors)` | Raw 16-bit elements for indexes created with `dtype: "float16"` or `"bfloat16"`. |
 | `vsag_dataset_set_int8_vectors` | `(vsag_dataset_t* ds, const int8_t* vectors)` | Row-major buffer of `num_elements * dim` `int8_t` values (`dtype: "int8"`). |
+| `vsag_dataset_set_binary_vectors` | `(vsag_dataset_t* ds, const uint8_t* vectors)` | Bit-packed rows of `ceil(dim / 8)` bytes, where `dim` counts bits (`dtype: "binary"`; see [Binary Vectors](../scenarios/binary_vector_search.md)). |
 | `vsag_dataset_set_sparse_vectors` | `(vsag_dataset_t* ds, const uint32_t* ptrs, const uint32_t* idx, const float* vals)` | CSR sparse vectors: `ptrs` holds `num_elements + 1` offsets starting at `0`. |
 
 ## Index lifecycle and mutation
@@ -163,7 +164,7 @@ A `vsag_dataset_t` wraps caller-owned buffers for both base vectors and queries.
 | `vsag_search_result_count` / `ids` / `distances` / `statistics` / `destroy` | Reads hit count, `int64_t*` IDs, `float*` distances, and statistics JSON, then destroys the handle. |
 | `vsag_index_calc_distances_by_ids(index, query, ids, count, out_dists)` | Writes `count` distances from single-query `query` into `out_dists` (`NaN` for missing IDs). |
 | `vsag_index_get_vectors_by_ids(index, ids, count, out_vectors)` | Copies `count` stored `float32` vectors (`count * dim` floats) into `out_vectors`. |
-| `vsag_index_get_num_elements` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | Reads element count, byte footprint, ID existence (`0`/`1`), or `[min_id, max_id]`. |
+| `vsag_index_get_num_elements` / `get_dim` / `get_memory_usage` / `check_id_exist` / `get_min_max_id` | Reads element count, dimension of the stored vectors (bits for `binary` indexes; deserialization restores the saved one), byte footprint, ID existence (`0`/`1`), or `[min_id, max_id]`. |
 
 Note on `vsag_index_knn_search_float32`: for ordinary k-NN queries, `out_counts[i] <= k` and slots beyond `min(out_counts[i], k)` in row `i` are untouched. When IVF bucket routing (`ivf.disable_bucket_scan` with `ivf.scan_buckets_count`) is active, `out_counts[i]` reports total routed buckets while at most `k` entries are copied; size `k >= scan_buckets_count` or call `vsag_index_knn_search` when routing exceeds `k`.
 
@@ -240,7 +241,7 @@ Feature tokens correspond to `vsag::IndexFeature` in `include/vsag/index_feature
 | --- | --- |
 | Build & mutation | `need_train`, `build`, `add_after_build`, `add_from_empty`, `delete_by_id`, `reset`, `merge_index`, `clone`, `export_model`, `tune` |
 | Search & filters | `knn_search`, `knn_search_with_id_filter`, `knn_search_with_ex_filter`, `knn_iterator_filter_search`, `range_search`, `range_search_with_id_filter`, `batch_search`, `continue_search_session`, `feedback` |
-| Metrics | `metric_type_l2`, `metric_type_inner_product`, `metric_type_cosine` |
+| Metrics | `metric_type_l2`, `metric_type_inner_product`, `metric_type_cosine`, `metric_type_hamming` |
 | Serialization | `serialize_file`, `serialize_binary_set`, `serialize_write_func`, `deserialize_file`, `deserialize_binary_set`, `deserialize_reader_set` |
 | Data & distance | `cal_distance_by_id`, `batch_calc_distance_by_id`, `estimate_memory`, `get_memory_usage`, `check_id_exist`, `get_extra_info_by_id`, `get_raw_vector_by_ids`, `get_data_by_ids`, `export_ids` |
 | Multi-threading | `train_with_multi_thread`, `build_with_multi_thread`, `batch_add_with_multi_thread`, `search_one_with_multi_thread`, `batch_search_with_multi_thread` |

@@ -347,7 +347,7 @@ int main() {
 ```
 
 - **Request predicates (`vsag::Filter`)**: Subclass `vsag::Filter` (`include/vsag/filter.h`) by implementing `CheckValid(int64_t id) const` (returns `true` to **keep** the candidate, unlike `Bitset` exclusion polarity) plus optional planner hints (`CheckValid(const char* data) const`, `ValidRatio() const`, `FilterDistribution() const`, `GetValidIds(...) const`, `GetValidBitmap(uint64_t* size) const`). Attach via `req.enable_filter_ = true; req.filter_ = filter;` (`examples/cpp/301_feature_filter.cpp`); see [Filtering and Hybrid Search](../advanced/filtered_search.md).
-- **Closed internal surfaces**: Quantizer codecs, built-in vector metrics (`l2`, `ip`, `cosine` — use `SearchRequest::distance_batch_func_` for per-request custom external-ID scoring), and internal cell layouts are not publicly subclassable. `include/vsag/vsag_ext.h` (`IndexHandler`, `DatasetHandler`) is an FFI handle layer for language bindings; C++ hosts should target `vsag::Index` and `vsag::Engine`.
+- **Closed internal surfaces**: Quantizer codecs, built-in vector metrics (`l2`, `ip`, `cosine`, `hamming` — use `SearchRequest::distance_batch_func_` for per-request custom external-ID scoring), and internal cell layouts are not publicly subclassable. `include/vsag/vsag_ext.h` (`IndexHandler`, `DatasetHandler`) is an FFI handle layer for language bindings; C++ hosts should target `vsag::Index` and `vsag::Engine`.
 
 ## Binary compatibility verification
 

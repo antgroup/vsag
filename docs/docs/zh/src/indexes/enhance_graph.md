@@ -117,5 +117,5 @@ int main() {
 
 - **必须在创建时开启**：在 `use_conjugate_graph: false` 的索引上调用 `Feedback` 或 `Pretrain` 会直接返回 `ErrorType::UNSUPPORTED_INDEX_OPERATION`。
 - **搜索开关位于 JSON 内**：`KnnSearch` 没有额外的布尔开关重载，按请求启停共轭图补充请通过搜索 JSON 中的 `"use_conjugate_graph_search"` 控制。
-- **`Pretrain` 仅支持 `float32`**：在 `float16`、`bfloat16` 或 `int8` HGraph 索引上调用 `Pretrain` 会返回 `INVALID_ARGUMENT`；`Feedback` 则支持 HGraph 全部数据类型。
+- **`Pretrain` 仅支持 `float32`**：在 `float16`、`bfloat16`、`int8` 或 `binary` HGraph 索引上调用 `Pretrain` 会返回 `INVALID_ARGUMENT`；`Feedback` 则支持 HGraph 全部数据类型。
 - **标签更新与持久化**：共轭边直接关联外部标签，调用 `UpdateId(old_id, new_id)` 时会同步更新 HGraph 标签表与共轭边，且共轭图数据随索引快照一并序列化保存。

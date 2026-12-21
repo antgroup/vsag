@@ -74,6 +74,7 @@ Each dataset carries one vector representation matching the index's `dtype` and 
 | `Float32Vectors(const float*)` | `GetFloat32Vectors()` | `float` | `dtype: "float32"` (dense row-major `NumElements * Dim`) |
 | `Float16Vectors(const uint16_t*)` | `GetFloat16Vectors()` | `uint16_t` | `dtype: "float16"` or `"bfloat16"` (raw 16-bit bit patterns) |
 | `Int8Vectors(const int8_t*)` | `GetInt8Vectors()` | `int8_t` | `dtype: "int8"` (dense row-major `NumElements * Dim`) |
+| `BinaryVectors(const uint8_t*)` | `GetBinaryVectors()` | `uint8_t` | `dtype: "binary"` (`NumElements` rows of `ceil(Dim / 8)` bytes, packed MSB-first; see [Binary Vectors](../scenarios/binary_vector_search.md)) |
 | `SparseVectors(const SparseVector*)` | `GetSparseVectors()` | [`SparseVector`](#sparsevector) | `dtype: "sparse"` (`sindi_v2`, legacy `sindi`) |
 
 ### Multi-vector payloads

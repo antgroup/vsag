@@ -117,5 +117,5 @@ Hard queries get trapped in local minima when the sparse NSW graph lacks a direc
 
 - **Must be enabled at creation**: calling `Feedback` or `Pretrain` on an index created with `use_conjugate_graph: false` returns `ErrorType::UNSUPPORTED_INDEX_OPERATION`.
 - **No boolean `KnnSearch` overload**: toggle search enhancement exclusively through `"use_conjugate_graph_search"` inside the `"hgraph"` search JSON string.
-- **`Pretrain` requires `dtype: "float32"`**: `Pretrain` rejects `float16`, `bfloat16`, and `int8` HGraph indexes with `INVALID_ARGUMENT`, whereas `Feedback` accepts any HGraph `dtype`.
+- **`Pretrain` requires `dtype: "float32"`**: `Pretrain` rejects `float16`, `bfloat16`, `int8`, and `binary` HGraph indexes with `INVALID_ARGUMENT`, whereas `Feedback` accepts any HGraph `dtype`.
 - **Label updates and persistence**: conjugate edges are keyed by external IDs, updated automatically by `UpdateId(old_id, new_id)`, and saved/restored together with the HGraph index snapshot.

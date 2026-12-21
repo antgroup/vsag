@@ -151,7 +151,8 @@ def _build_parser(profile="legacy", prog=None):
         help=(
             "query dataset layout: 'auto' detects it, 'dense' is the VSAG "
             "(uint32 rows, uint32 dim, values...) layout; bvecs/ivecs "
-            "integers are converted to the index dtype when every value fits exactly"
+            "integers are converted to the index dtype when every value fits exactly; "
+            "a binary index reads npy or bvecs rows of ceil(dim / 8) packed bytes"
         ),
     )
     base_help = (
@@ -161,7 +162,8 @@ def _build_parser(profile="legacy", prog=None):
     if modern:
         base_help = (
             "base dataset: exact ground truth for the search analysis; in pyvsag analyze, "
-            "without --query_path N queries are sampled from it (--sample, --seed)"
+            "without --query_path N queries are sampled from it (--sample, --seed); a binary "
+            "index only samples from it (npy or bvecs rows of packed bytes)"
         )
     parser.add_argument(
         "--dataset",
@@ -169,7 +171,8 @@ def _build_parser(profile="legacy", prog=None):
         dest="dataset",
         help=(
             "ann-benchmarks HDF5 file: queries come from 'test', base from 'train' and "
-            "ground truth from 'neighbors' (+ 'distances') unless overridden"
+            "ground truth from 'neighbors' (+ 'distances') unless overridden; a binary index "
+            "reads one 0/1 value per bit from 'test' only"
         ),
     )
     parser.add_argument(
@@ -857,6 +860,15 @@ def _analyzer_base(path, dim, decoded, stack):
     return target
 
 
+def _is_binary(index):
+    """Return whether ``index`` holds bit-packed vectors.
+
+    Its codes keep the input bits, so the analyzer takes the exact Hamming reference from them
+    and needs no base: neither ``--base_path`` nor the vectors and neighbors of an HDF5 dataset.
+    """
+    return getattr(index, "_dtype", None) == "binary"
+
+
 def _sample_queries(index, args):
     """Return ``(queries, truncated, sample, decoded)`` for queries sampled from ``--base_path``.
 
@@ -869,9 +881,14 @@ def _sample_queries(index, args):
     and the missed-recall query cap take a random subset rather than the lowest
     base rows. ``decoded`` is the float32 base
     when the native analyzer cannot read ``--base_path`` directly (hand it to
-    :func:`_analyzer_base`), or None when it can.
+    :func:`_analyzer_base`), or None when it can. A binary index reads packed rows instead of
+    float32 values, and only to sample them.
     """
-    base, native = _read_float32_base(args.base_path, getattr(index, "_dim", None))
+    dim = getattr(index, "_dim", None)
+    if _is_binary(index):
+        base, native = read_vectors(args.base_path, dtype="binary", dim=dim), True
+    else:
+        base, native = _read_float32_base(args.base_path, dim)
     total = int(base.shape[0])
     count = min(args.sample, total)
     picked = np.random.default_rng(args.seed).choice(total, size=count, replace=False)
@@ -1352,6 +1369,19 @@ def _reject_hdf5_destinations(args):
             )
 
 
+def _pack_dataset_bits(name, values):
+    """Return the rows of an HDF5 dataset bit-packed for a binary index.
+
+    Hamming datasets in the ann-benchmarks layout store one 0/1 value per bit; a binary index
+    takes ``ceil(dim / 8)`` bytes per row, packed MSB-first like :func:`numpy.packbits`.
+    """
+    if values.dtype != np.bool_ and not np.isin(values, (0, 1)).all():
+        raise ValueError(
+            "HDF5 dataset %r must store one 0/1 value per bit for a binary index" % (name,)
+        )
+    return np.packbits(values.astype(np.bool_), axis=1)
+
+
 def _analyze_dataset(index, args, stats, info):
     """Return the analysis dict of a search run whose data comes from ``--dataset``."""
     import h5py
@@ -1360,6 +1390,7 @@ def _analyze_dataset(index, args, stats, info):
     dim = info.get("dim")
     if dim is None:
         dim = getattr(index, "_dim", None)
+    binary = _is_binary(index)
     with h5py.File(args.dataset, "r") as file:
         kind = file.attrs.get("type", "dense")
         kind = kind.decode("utf-8") if isinstance(kind, bytes) else str(kind)
@@ -1398,14 +1429,19 @@ def _analyze_dataset(index, args, stats, info):
                 raise ValueError("HDF5 dataset 'test' must be 2-dimensional")
             if dim is not None and test.shape[1] != int(dim):
                 raise ValueError(
-                    "the dataset has test dim %d but the index dim is %d"
-                    % (test.shape[1], int(dim))
+                    "the dataset has test dim %d but the index dim is %d%s"
+                    % (
+                        test.shape[1],
+                        int(dim),
+                        " (a binary index needs one 0/1 value per bit)" if binary else "",
+                    )
                 )
-            queries = test
+            queries = _pack_dataset_bits("test", test) if binary else test
         neighbors = None
         distances = None
         use_neighbors = False
-        if args.groundtruth_path is None and "neighbors" in file:
+        needs_reference = args.groundtruth_path is None and not binary
+        if needs_reference and "neighbors" in file:
             if args.query_path is not None or args.base_path is not None:
                 sys.stderr.write(
                     "%s: warning: --dataset: ignoring stored neighbors because "
@@ -1422,7 +1458,7 @@ def _analyze_dataset(index, args, stats, info):
                         distances = candidate
                 use_neighbors = neighbors.shape[1] >= args.topk
         base = args.base_path
-        if base is None and args.groundtruth_path is None and not use_neighbors:
+        if base is None and needs_reference and not use_neighbors:
             train_shape = file["train"].shape
             if len(train_shape) != 2:
                 raise ValueError("HDF5 dataset 'train' must be 2-dimensional")
@@ -1496,11 +1532,15 @@ def _analyze(index, args, stats, info):
     if sample is not None:
         extra["query_source"] = "base_sample"
         extra["query_sample"] = dict(sample)
-    base = args.base_path
+    binary = _is_binary(index)
+    # A base given next to the queries of a binary index is reported as skipped by the analyzer.
+    base = None if binary and sampled else args.base_path
     save_target = args.save_groundtruth_path
     cache_key = None
     cache_hit = False
-    if getattr(args, "_gt_cache", False) and _cache_inputs_unchanged(args, "reading"):
+    # The cache holds ground truth computed from the base, which a binary index does not use.
+    use_cache = getattr(args, "_gt_cache", False) and not binary
+    if use_cache and _cache_inputs_unchanged(args, "reading"):
         cache_key = _groundtruth_cache_key(index, args, sample)
         cached = _gt_cache.load(cache_key, query_count, args.topk, _prog_name(args))
         if cached is None:
@@ -1516,7 +1556,7 @@ def _analyze(index, args, stats, info):
             extra["groundtruth_cache"] = "hit"
     missed_recall = _missed_recall_argument(args)
     with contextlib.ExitStack() as stack:
-        if base is not None:
+        if base is not None and not binary:
             # Decoded only on a cache miss, so a cache hit never reads the base.
             base = _analyzer_base(base, getattr(index, "_dim", None), decoded_base, stack)
             decoded_base = None

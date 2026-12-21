@@ -21,7 +21,7 @@ Start every new deployment with a Tier 1 index matched to your vector representa
 
 | Index | Factory name | Supported `dtype` & `metric_type` | Bindings | Primary workload |
 | --- | --- | --- | --- | --- |
-| [HGraph](hgraph.md) | `"hgraph"` | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` | C++, Python | General-purpose dense proximity graph with quantized traversal, precise reranking, and online `Add` / `Remove`. |
+| [HGraph](hgraph.md) | `"hgraph"` | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine`; `binary` with `hamming` | C++, Python | General-purpose dense proximity graph with quantized traversal, precise reranking, and online `Add` / `Remove`. |
 | [IVF](ivf.md) | `"ivf"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Centroid-partitioned inverted lists for high-throughput batch scans and tight-RAM corpora at 100M+ scale. |
 | [SINDI_V2](sindi_v2.md) | `"sindi_v2"` | `sparse`; `ip` (`1 - inner_product`) | C++, Python | Term-first sparse inverted index for BM25 and learned sparse vectors across memory and disk I/O. |
 | [SIMQ](simq.md) | `"simq"` | `float32`, `float16`; `ip` (MaxSim) | C++ | Two-stage representative-graph token routing plus MaxSim document reranking for ColBERT-style multi-vector sets. |
@@ -34,7 +34,7 @@ Choose a Tier 2 index when table growth thresholds, hierarchical path prefixes, 
 | --- | --- | --- | --- | --- |
 | [LazyHGraph](lazy_hgraph.md) | `"lazy_hgraph"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Tiny collections that serve exact flat scans initially and convert in place to HGraph at `transition_threshold`. |
 | [Pyramid](pyramid.md) | `"pyramid"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++ | Multi-tenant or catalog workloads where every query scopes strictly to `/` hierarchical path prefixes (`Dataset::Paths`). |
-| [BruteForce](brute_force.md) | `"brute_force"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` | C++, Python | Exhaustive linear scan for recall ground-truth generation or small tables (up to tens of thousands of vectors). |
+| [BruteForce](brute_force.md) | `"brute_force"` | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine`; `binary` with `hamming` | C++, Python | Exhaustive linear scan for recall ground-truth generation or small tables (up to tens of thousands of vectors). |
 | [WARP](warp.md) | `"warp"` | `float32`, `float16`; `ip`, `l2` (MaxSim) | C++ | Exhaustive parallel MaxSim baseline for small multi-vector collections and exact recall evaluation against SIMQ. |
 
 ### Tier 3 — Legacy and experimental
@@ -55,8 +55,8 @@ Every index creation call takes a single JSON object containing top-level datase
 
 | Top-level field | Type | Requirement and values |
 | --- | --- | --- |
-| `dtype` | string | Required: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, or `"sparse"` (`"sparse"` is for `sindi_v2` and legacy `sindi`). |
-| `metric_type` | string | Required: `"l2"`, `"ip"`, or `"cosine"` (`sindi_v2`, `sindi`, and `simq` accept `"ip"` only; `warp` accepts `"ip"` or `"l2"`). |
+| `dtype` | string | Required: `"float32"`, `"float16"`, `"bfloat16"`, `"int8"`, `"sparse"`, or `"binary"` (`"sparse"` is for `sindi_v2` and legacy `sindi`; `"binary"` is for `hgraph` and `brute_force`). |
+| `metric_type` | string | Required: `"l2"`, `"ip"`, `"cosine"`, or `"hamming"` (`sindi_v2`, `sindi`, and `simq` accept `"ip"` only; `warp` accepts `"ip"` or `"l2"`; `"hamming"` goes with `dtype: "binary"`). |
 | `dim` | int | Positive vector or token dimension; required except when `dtype: "sparse"` (defaults to `4096`). |
 | `repr` | string | Optional layout hint (`"dense"`, `"sparse"`, or `"multi_vector"`); must be `"sparse"` if supplied with `dtype: "sparse"`. |
 | `extra_info_size` | int | Optional fixed byte width (`0` by default) for per-vector binary metadata on supported indexes; see [Extra Info](../advanced/extra_info.md). |

@@ -598,7 +598,7 @@
           "$ref": "common.schema.json#/$defs/dense_float_dtype"
         },
         "metric_type": {
-          "$ref": "common.schema.json#/$defs/metric_type"
+          "$ref": "common.schema.json#/$defs/numeric_metric_type"
         },
         "dim": {
           "$ref": "common.schema.json#/$defs/dim"

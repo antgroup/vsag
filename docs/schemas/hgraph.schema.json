@@ -141,7 +141,8 @@
             "rabitq",
             "saq",
             "tq",
-            "int8"
+            "int8",
+            "binary"
           ],
           "default": "fp32",
           "description": "Quantizer used for base graph-traversal codes (Tier 1 defaults: 'fp32', 'fp16', 'sq8', 'sq8_uniform', 'rabitq').",
@@ -168,7 +169,8 @@
             "pq",
             "rabitq",
             "saq",
-            "int8"
+            "int8",
+            "binary"
           ],
           "default": "fp32",
           "description": "Quantizer for the reranking store when use_reorder is true (set 'rabitq' with rabitq_bits_per_dim_precise for x+y split).",
@@ -840,12 +842,13 @@
       "additionalProperties": false,
       "required": ["dtype", "metric_type", "dim"],
       "description": "CreateIndex('hgraph', ...) JSON configuration envelope.",
+      "allOf": [{ "$ref": "common.schema.json#/$defs/binary_requires_hamming" }],
       "x-vsag-tier": 1,
       "properties": {
         "dtype": {
           "type": "string",
-          "enum": ["float32", "float16", "bfloat16", "int8"],
-          "description": "Dense input scalar type for HGraph.",
+          "enum": ["float32", "float16", "bfloat16", "int8", "binary"],
+          "description": "Dense input scalar type for HGraph ('binary' selects bit-packed vectors with metric_type 'hamming').",
           "x-vsag-tier": 1
         },
         "metric_type": {

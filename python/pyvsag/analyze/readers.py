@@ -66,6 +66,7 @@ _CODEC_ALIASES = {
     "float16": ("float16", "fp16", "f16", "half"),
     "bfloat16": ("bfloat16", "bf16", "bfloat"),
     "int8": ("int8", "i8"),
+    "binary": ("binary",),
 }
 _DTYPE_TO_CODEC = {
     alias: codec for codec, aliases in _CODEC_ALIASES.items() for alias in aliases
@@ -88,6 +89,7 @@ _CODEC_DTYPE = {
     "float16": np.dtype(np.float32),
     "bfloat16": np.dtype(np.float32),
     "int8": np.dtype(np.int8),
+    "binary": np.dtype(np.uint8),
 }
 
 
@@ -196,7 +198,7 @@ def detect_format(path):
 
 
 def dtype_to_codec(dtype):
-    """Map a pyvsag dtype string to ``float32``, ``float16``, ``bfloat16`` or ``int8``."""
+    """Map a pyvsag dtype string to ``float32``, ``float16``, ``bfloat16``, ``int8`` or ``binary``."""
     if isinstance(dtype, str):
         codec = _DTYPE_TO_CODEC.get(dtype.strip().lower())
         if codec is not None:
@@ -311,6 +313,41 @@ _EXACT_INT_BOUNDS = {
 }
 
 
+def _read_binary_vectors(path, format_name, dim):
+    """Read the bit-packed vectors of a ``binary`` index: ``numpy.uint8`` rows of
+    ``ceil(dim / 8)`` bytes, where ``dim`` counts bits.
+
+    Only ``.npy`` and ``.bvecs`` files store raw bytes per vector. The VSAG dense layout, whose
+    header counts values, and the float and int32 rows of fvecs and ivecs cannot hold them.
+    """
+    if format_name == "npy":
+        array = _read_npy(path)
+    elif format_name == "bvecs":
+        array = _read_row_format(path, np.dtype(np.uint8), "u1", "bvecs")
+    else:
+        _fail(
+            path,
+            "a binary index reads bit-packed vectors from .npy or .bvecs files "
+            "(numpy.uint8, ceil(dim / 8) bytes per vector); %s files cannot hold them"
+            % (format_name,),
+        )
+    if array.dtype != np.dtype(np.uint8):
+        _fail(
+            path,
+            "dtype mismatch: file stores %s but the 'binary' index dtype needs uint8"
+            % (array.dtype.name,),
+        )
+    if dim is not None:
+        row_bytes = (int(dim) + 7) // 8
+        if array.shape[1] != row_bytes:
+            _fail(
+                path,
+                "width mismatch: file stores %d bytes per vector, but %d-bit binary vectors "
+                "take ceil(dim / 8) = %d bytes" % (array.shape[1], int(dim), row_bytes),
+            )
+    return array
+
+
 def _convert_integer_rows(path, array, target, codec, format_name):
     """Convert bvecs (uint8) or ivecs (int32) rows to ``target`` when every value fits.
 
@@ -341,8 +378,9 @@ def read_vectors(path, *, kind=None, dtype=None, dim=None):
         dtype: pyvsag index dtype (see :func:`dtype_to_codec`). Dense files must
             store ``float32`` for float indexes and ``int8`` for ``int8``
             indexes; bvecs and ivecs integers are converted when every value fits
-            exactly.
-        dim: expected dimension of every vector.
+            exactly. ``binary`` indexes read ``numpy.uint8`` rows of
+            ``ceil(dim / 8)`` packed bytes from npy or bvecs files only.
+        dim: expected dimension of every vector (in bits for ``binary``).
 
     Returns:
         A ``(rows, dim)`` array.
@@ -353,6 +391,8 @@ def read_vectors(path, *, kind=None, dtype=None, dim=None):
         _fail(path, "ground truth files are read with read_groundtruth(), not read_vectors()")
 
     codec = dtype_to_codec(dtype) if dtype is not None else None
+    if codec == "binary":
+        return _read_binary_vectors(path, format_name, dim)
     target = _CODEC_DTYPE.get(codec) if codec is not None else None
 
     if format_name == "npy":

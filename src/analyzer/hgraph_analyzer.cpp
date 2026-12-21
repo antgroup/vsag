@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "data_type.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "impl/heap/standard_heap.h"
 #include "inner_string_params.h"
@@ -210,6 +211,8 @@ HGraphAnalyzer::make_query_dataset(const float* native_query) const {
         query->Float16Vectors(reinterpret_cast<const uint16_t*>(native_query));
     } else if (hgraph_->data_type_ == DataTypes::DATA_TYPE_INT8) {
         query->Int8Vectors(reinterpret_cast<const int8_t*>(native_query));
+    } else if (hgraph_->data_type_ == DataTypes::DATA_TYPE_BINARY) {
+        query->BinaryVectors(reinterpret_cast<const uint8_t*>(native_query));
     } else {
         query->Float32Vectors(native_query);
     }
@@ -567,12 +570,16 @@ HGraphAnalyzer::SetQuery(const DatasetPtr& query) {
         logger::error("Query vectors must match the index dtype");
         return false;
     }
-    uint64_t element_bytes = sizeof(float);
+    // Each native row goes to the start of a float-sized scratch row; binary rows are
+    // ceil(dim / 8) packed bytes.
+    uint64_t row_bytes = static_cast<uint64_t>(dim_) * sizeof(float);
     if (hgraph_->data_type_ == DataTypes::DATA_TYPE_FP16 or
         hgraph_->data_type_ == DataTypes::DATA_TYPE_BF16) {
-        element_bytes = sizeof(uint16_t);
+        row_bytes = static_cast<uint64_t>(dim_) * sizeof(uint16_t);
     } else if (hgraph_->data_type_ == DataTypes::DATA_TYPE_INT8) {
-        element_bytes = sizeof(int8_t);
+        row_bytes = static_cast<uint64_t>(dim_) * sizeof(int8_t);
+    } else if (hgraph_->data_type_ == DataTypes::DATA_TYPE_BINARY) {
+        row_bytes = BinaryVectorBytes(static_cast<uint64_t>(dim_));
     } else if (hgraph_->data_type_ != DataTypes::DATA_TYPE_FLOAT) {
         return false;
     }
@@ -587,7 +594,6 @@ HGraphAnalyzer::SetQuery(const DatasetPtr& query) {
     query_sample_ids_.resize(query_sample_size_);
     query_sample_datas_.resize(static_cast<std::vector<float>::size_type>(query_sample_size_) *
                                static_cast<std::vector<float>::size_type>(dim_));
-    const auto row_bytes = static_cast<uint64_t>(dim_) * element_bytes;
     for (uint64_t i = 0; i < query_sample_size_; ++i) {
         std::memcpy(query_sample_datas_.data() + i * dim_,
                     hgraph_->get_data(query, static_cast<int64_t>(i)),
@@ -717,7 +723,11 @@ HGraphAnalyzer::exact_distance(const float* query, const float* base) const {
 
 void
 HGraphAnalyzer::load_analyze_inputs() {
-    if (not analyze_options_.base_path.empty()) {
+    // A binary index takes its exact Hamming reference from its own codes, which keep the input
+    // bits; a base file holds dense float32 rows and cannot stand in for them, so base_path is
+    // reported as skipped instead.
+    if (not analyze_options_.base_path.empty() and
+        hgraph_->data_type_ != DataTypes::DATA_TYPE_BINARY) {
         auto loaded = LoadDenseFloat32Dataset(analyze_options_.base_path);
         if (not loaded.has_value()) {
             throw VsagException(loaded.error().type, loaded.error().message);
@@ -1498,6 +1508,17 @@ HGraphAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     }
     if (analyze_options_.HasMissedRecall()) {
         stats["missed_recall"].SetJson(AnalyzeMissedRecall(request));
+    }
+    if (hgraph_->data_type_ == DataTypes::DATA_TYPE_BINARY) {
+        AnalyzeOptionSupport analyze_support;
+        analyze_support.base_path = false;
+        analyze_support.base_path_reason =
+            "binary hgraph analysis takes its exact Hamming reference from the index codes; "
+            "base_path holds float32 rows";
+        // Only base_path is unsupported: missed-recall attribution, which every analyzer has
+        // to declare, works on binary codes like on any other.
+        analyze_support.missed_recall = true;
+        ReportUnsupportedAnalyzeOptions(stats, analyze_options_, analyze_support);
     }
     SetAnalysisReference(stats, reference_);
     return stats;

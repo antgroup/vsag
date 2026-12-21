@@ -39,9 +39,9 @@ languages: cpp, python
 | [Pyramid](../indexes/pyramid.md)（`"pyramid"`） | 支持 | 支持 | 不支持 | 支持 (3) |
 | [BruteForce](../indexes/brute_force.md)（`"brute_force"`） | 支持 | 支持 (1) | 不支持 | 支持 (3) |
 
-1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH)`（Python `index.supports("range_search")`）仅在无需训练的基础量化器下公布：HGraph 要求 `fp32`、`fp16`、`bf16`、`sq8_local` 或 `sq4_local`；IVF 与 BruteForce 要求 `fp32`、`fp16` 或 `bf16`；WARP 要求 `fp32` 或 `bf16`；LazyHGraph、Pyramid、SINDI_V2、SINDI 与 SIMQ 始终开启。若通过通用懒加载（`"lazy": {"enabled": true}`）包装使用有损训练量化器（如 `sq8`）的 HGraph 或 IVF，调用 `RangeSearch` 会返回 `UNSUPPORTED_INDEX_OPERATION`。
+1. `CheckFeature(vsag::SUPPORT_RANGE_SEARCH)`（Python `index.supports("range_search")`）仅在无需训练的基础量化器下公布：HGraph 要求 `fp32`、`fp16`、`bf16`、`sq8_local`、`sq4_local` 或 `binary`；IVF 要求 `fp32`、`fp16` 或 `bf16`；BruteForce 要求 `fp32`、`fp16`、`bf16` 或 `binary`；WARP 要求 `fp32` 或 `bf16`；LazyHGraph、Pyramid、SINDI_V2、SINDI 与 SIMQ 始终开启。若通过通用懒加载（`"lazy": {"enabled": true}`）包装使用有损训练量化器（如 `sq8`）的 HGraph 或 IVF，调用 `RangeSearch` 会返回 `UNSUPPORTED_INDEX_OPERATION`。
 2. 目前仅 HGraph 支持 `SUPPORT_KNN_ITERATOR_FILTER_SEARCH`（`IteratorContext`）与 `SUPPORT_CONTINUE_SEARCH_SESSION`（`SearchSession`），调用前请通过 `index->CheckFeature(...)` 动态检查。
-3. 全部九种索引均支持 `SUPPORT_CAL_DISTANCE_BY_ID` 与多查询批量能力 `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`。裸指针 `const float*` 重载仅适用于 `"float32"` 稠密单向量索引；非 FP32 稠密索引（`float16`、`bfloat16`、`int8`）、稀疏索引及多向量索引必须传入 `DatasetPtr`。
+3. 全部九种索引均支持 `SUPPORT_CAL_DISTANCE_BY_ID` 与多查询批量能力 `SUPPORT_BATCH_CALC_DISTANCE_BY_ID`。裸指针 `const float*` 重载仅适用于 `"float32"` 稠密单向量索引；非 FP32 稠密索引（`float16`、`bfloat16`、`int8`）、二进制索引、稀疏索引及多向量索引必须传入 `DatasetPtr`。
 
 ## 范围搜索
 
@@ -108,7 +108,7 @@ int main() {
 }
 ```
 
-在 Python（`pyvsag`）中，`index.range_search(point, threshold, parameters)` 接收一维稠密查询向量（`float32`、`float16` 或 `bfloat16`），返回一维 `np.int64` 与 `np.float32` 组成的 `(ids, distances)` 元组（`range_search_with_statistics` 额外返回统计 JSON 字符串）。`pyvsag` 内部固定 `limited_size = -1`；若需在 Python 中同时限制返回条数与距离上界，请使用带顶层 `"threshold"` 的 `knn_search`：
+在 Python（`pyvsag`）中，`index.range_search(point, threshold, parameters)` 接收一维稠密查询向量（`float32`、`float16` 或 `bfloat16`；`"binary"` 索引为按位打包的 `uint8`），返回一维 `np.int64` 与 `np.float32` 组成的 `(ids, distances)` 元组（`range_search_with_statistics` 额外返回统计 JSON 字符串）。`pyvsag` 内部固定 `limited_size = -1`；若需在 Python 中同时限制返回条数与距离上界，请使用带顶层 `"threshold"` 的 `knn_search`：
 
 ```python
 import json
@@ -273,6 +273,7 @@ CalcDistancesById(const DatasetPtr& query, const int64_t* ids, int64_t count,
 | --- | --- | --- |
 | 稠密 `"float32"`（`hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`brute_force`） | `const float*`，或单行 `DatasetPtr`（`Float32Vectors`） | 含 `Float32Vectors` 的 `DatasetPtr` |
 | 稠密 `"float16"`、`"bfloat16"`、`"int8"` | 单行 `DatasetPtr`（`Float16Vectors` 或 `Int8Vectors`） | 含 `Float16Vectors` 或 `Int8Vectors` 的 `DatasetPtr` |
+| 二进制 `"binary"`（`hgraph`、`brute_force`） | 单行 `DatasetPtr`（`BinaryVectors`） | 含 `BinaryVectors` 的 `DatasetPtr` |
 | 稀疏 `"sparse"`（`sindi_v2`、`sindi`、稀疏 `hgraph`） | 单行 `DatasetPtr`（`SparseVectors`） | 含 `SparseVectors` 的 `DatasetPtr` |
 | 多向量（`simq`、`warp`） | 单行 `DatasetPtr`（`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`） | 含 `MultiVectors` / `Float16MultiVectors` + `MultiVectorDim` 的 `DatasetPtr` |
 
@@ -329,7 +330,7 @@ int main() {
 }
 ```
 
-在 `pyvsag` 中，`index.calc_distances_by_id(query, ids)`（兼容旧别名 `cal_distance_by_id`）接收一维 `float32` 查询向量与一维 `int64` ID 数组，返回一维 `np.float32` 距离数组；缺失或已删除的 ID 表现为 `NaN`：
+在 `pyvsag` 中，`index.calc_distances_by_id(query, ids)`（兼容旧别名 `cal_distance_by_id`）接收一维 `float32` 查询向量（`"binary"` 索引为按位打包的 `uint8`）与一维 `int64` ID 数组，返回一维 `np.float32` 距离数组；缺失或已删除的 ID 表现为 `NaN`：
 
 ```python
 import numpy as np

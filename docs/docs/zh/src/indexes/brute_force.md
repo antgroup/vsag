@@ -13,9 +13,9 @@ BruteForce 是 VSAG 面向稠密单向量检索的精确扁平索引。查询时
 | --- | --- |
 | 工厂名称 | `"brute_force"` |
 | 层级 / 状态 | Tier 2 — 专用索引 |
-| 支持的 `dtype` | `float32`、`float16`、`bfloat16` |
-| 支持的 `metric_type` | `l2`、`ip`、`cosine` |
-| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq` |
+| 支持的 `dtype` | `float32`、`float16`、`bfloat16`、`binary` |
+| 支持的 `metric_type` | `l2`、`ip`、`cosine`；`binary` 向量使用 `hamming` |
+| 基础量化器 | `fp32`、`fp16`、`bf16`、`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`；`binary` 向量固定使用 `binary` |
 | 支持的操作 | `Build`、`Train`、`Add`、`Remove`（`MARK_REMOVE` 与 `FORCE_REMOVE`）、`UpdateVector`、`UpdateAttribute`、`UpdateExtraInfo`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone` |
 | 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（`pyvsag` 中为 `save` / `load`） |
 
@@ -108,7 +108,7 @@ print(hit_ids, hit_dists)
 
 ## 构建参数
 
-`index_param` 为可选项；省略时默认采用内存 `fp32` 扁平存储。公共字段（`dtype`、`metric_type`、`dim` 及可选的 `extra_info_size`）位于顶层（不支持 `dtype: "int8"`）。使用 `dtype: "float16"` 或 `"bfloat16"` 时，C++ 通过 `Dataset::Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区（`pyvsag` 传入 `numpy.float16` 或保存原始位模式的 `numpy.uint16` 数组）。
+`index_param` 为可选项；省略时默认采用内存 `fp32` 扁平存储。公共字段（`dtype`、`metric_type`、`dim` 及可选的 `extra_info_size`）位于顶层（不支持 `dtype: "int8"`）。使用 `dtype: "float16"` 或 `"bfloat16"` 时，C++ 通过 `Dataset::Float16Vectors` 传入按位打包的 `uint16_t` 缓冲区（`pyvsag` 传入 `numpy.float16` 或保存原始位模式的 `numpy.uint16` 数组）。使用 `dtype: "binary"` 搭配 `metric_type: "hamming"` 时，通过 `Dataset::BinaryVectors` 传入按位打包的向量（`pyvsag` 传入 `numpy.uint8`），见[二进制向量](../scenarios/binary_vector_search.md)。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -140,11 +140,11 @@ print(hit_ids, hit_dists)
 
 ![BruteForce overview](../figures/indexes/brute_force-overview.svg)
 
-BruteForce 将所有向量按 `base_quantization_type` 编码后顺序存放在单一扁平数组中。非训练型编码（`fp32`、`fp16`、`bf16`）无需训练即可直接对空索引调用 `Add`；训练型量化器则在首次 `Build` 或 `Train` 时完成码本校准。检索时，SIMD 距离算子逐一扫描通过 ID、extra-info 或属性过滤的存活向量，并通过大小固定的堆维护最近邻（或按半径筛选 `RangeSearch` 结果）。当 `parallelism > 1` 且索引持有线程池时，单条查询的扫描区间会被切分到多个工作线程并行计算，最后归并各线程的局部堆，在所选编码精度下返回精确结果。
+BruteForce 将所有向量按 `base_quantization_type` 编码后顺序存放在单一扁平数组中。非训练型编码（`fp32`、`fp16`、`bf16`、`binary`）无需训练即可直接对空索引调用 `Add`；训练型量化器则在首次 `Build` 或 `Train` 时完成码本校准。检索时，SIMD 距离算子逐一扫描通过 ID、extra-info 或属性过滤的存活向量，并通过大小固定的堆维护最近邻（或按半径筛选 `RangeSearch` 结果）。当 `parallelism > 1` 且索引持有线程池时，单条查询的扫描区间会被切分到多个工作线程并行计算，最后归并各线程的局部堆，在所选编码精度下返回精确结果。
 
 ## 约束与常见问题
 
-- **训练型量化器对能力与精确性的影响**：选用需训练的量化器（`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`）会引入量化误差、置位 `NEED_TRAIN`（未训练前无法直接对空索引 `Add`），并关闭 `RangeSearch` 与 `CalcDistanceById`；仅 `fp32`、`fp16` 与 `bf16` 同时保留这三项能力。
+- **训练型量化器对能力与精确性的影响**：选用需训练的量化器（`sq8`、`sq4`、`sq8_uniform`、`sq4_uniform`、`sq8_local`、`sq4_local`、`pq`、`pqfs`、`rabitq`、`saq`）会引入量化误差、置位 `NEED_TRAIN`（未训练前无法直接对空索引 `Add`），并关闭 `RangeSearch` 与 `CalcDistanceById`；仅 `fp32`、`fp16`、`bf16` 与 `binary` 同时保留这三项能力。
 - **双删除模式与属性过滤互斥**：BruteForce 无需额外构建开关即可同时支持 `RemoveMode::MARK_REMOVE`（默认墓碑标记）与 `RemoveMode::FORCE_REMOVE`（加独占锁将末尾槽位交换至被删位置，并释放 `block_memory_io` 尾部完整内存块）。但开启 `use_attribute_filter: true` 后所有删除模式均不可用，需通过重建清理已删数据。
 - **`GetRawVectorByIds` 前置条件**：仅当 `base_quantization_type` 为 `"fp32"`，且 `metric_type` 不是 `"cosine"`（或创建时显式开启了 `store_raw_vector: true`）时可用。
 - **半精度按 ID 算距离**：在 `float16` 与 `bfloat16` 索引上调用 `CalcDistanceById` 与 `CalcDistancesById` 时，必须使用传入对应 16 位缓冲区的 `DatasetPtr` 重载，不支持 `const float*` 重载。

@@ -186,8 +186,8 @@ main() {
 | 字段 | 可选值 | 用途 |
 | --- | --- | --- |
 | `dim` | 正整数 | 向量维度，创建后不可更改（仅 `sparse` 索引可省略）。 |
-| `dtype` | `"float32"`、`"float16"`、`"bfloat16"`、`"int8"`、`"sparse"` | 写入与查询时传入的向量元素类型。 |
-| `metric_type` | `"l2"`、`"ip"`、`"cosine"` | 距离度量类型，在索引生命周期内固定不变。 |
+| `dtype` | `"float32"`、`"float16"`、`"bfloat16"`、`"int8"`、`"sparse"`、`"binary"` | 写入与查询时传入的向量元素类型。`"binary"` 接收按位打包的向量，`dim` 按 bit 计，见[二进制向量](../scenarios/binary_vector_search.md)。 |
+| `metric_type` | `"l2"`、`"ip"`、`"cosine"`、`"hamming"` | 距离度量类型，在索引生命周期内固定不变。`"hamming"` 与 `dtype: "binary"` 必须同时使用。 |
 | `index_param` | JSON 对象 | 索引专属构建参数，如 `base_quantization_type` 与 `max_degree`。 |
 
 查询阶段将索引专属搜索参数放在同名字段下，例如 `{"hgraph": {"ef_search": 100}}`。KNN 搜索参数还可在 JSON 顶层附带可选的 `"threshold"` 数值（如 `{"threshold": 4.0, "hgraph": {"ef_search": 100}}`），仅保留 `distance <= threshold` 的近邻。其他索引类型（`ivf`、`sindi_v2`、`simq`、`pyramid`、`brute_force`）参见[索引总览](../indexes/)与[索引参数](../resources/index_parameters.md)。
@@ -207,6 +207,7 @@ main() {
 - `l2` 返回欧氏距离的平方（`L2Sqr`，取值 `[0, +inf)`）。
 - `ip` 返回 `1 - dot(q, x)`（当内积大于 `1` 时距离为负数）。
 - `cosine` 返回 `1 - cosine_similarity(q, x)`。
+- `hamming` 返回两个[二进制向量](../scenarios/binary_vector_search.md)之间取值不同的 bit 数。
 
 具体计算细节见[度量语义](core_concepts.md#度量语义)。单条查询（`NumElements(1)`）返回结果的 `result->GetNumElements()` 为 `1`，`result->GetDim()` 表示实际命中数（当索引元素不足、过滤条件严格或设置了 `threshold` 时可能小于 `k`），遍历结果时应始终以 `result->GetDim()` 为上限。若索引通过 `Index::CheckFeature` 声明支持 `SUPPORT_BATCH_SEARCH`（如 `hgraph` 与 `ivf`），也可传入多条查询（`NumElements(num_queries)`），返回行优先的 `GetNumElements() x GetDim()` 矩阵，其中 `hgraph` 会用 `id = -1` 与 `+infinity` 填充未命中的槽位。
 

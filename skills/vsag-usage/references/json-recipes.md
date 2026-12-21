@@ -421,3 +421,25 @@ When combining with a selective `vsag::Filter` subclass (`ValidRatio()`), set `"
     }
 }
 ```
+
+---
+
+## 11. Binary Vectors (`"hgraph"`, `"brute_force"`)
+
+Bit-packed vectors ranked by Hamming distance. `"dim"` counts bits, and each row takes `ceil(dim / 8)` bytes, packed MSB-first as `np.packbits` does (`np.uint8` in `pyvsag`, `Dataset::BinaryVectors` in C++, `vsag_dataset_set_binary_vectors` in C). `"binary"` and `"hamming"` require each other; omit the quantization types. Distances are exact bit counts, so a radius of `3` keeps vectors that differ in at most 3 bits.
+
+### Build JSON (`"hgraph"`; `"brute_force"` takes the same root keys without `index_param`)
+
+```json
+{
+    "dtype": "binary",
+    "metric_type": "hamming",
+    "dim": 256,
+    "index_param": {
+        "max_degree": 32,
+        "ef_construction": 200
+    }
+}
+```
+
+Search with the `"hgraph"` or `"brute_force"` search JSON shown above.

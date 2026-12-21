@@ -92,6 +92,7 @@ VSAG always returns distances, and smaller values rank first:
 | `l2` | Squared L2 distance (`L2Sqr`) | For L2 distance below `2.0`, pass radius `4.0`. |
 | `ip` | `1 - inner_product` | For inner product at least `0.8`, pass radius `0.2`. |
 | `cosine` | `1 - cosine_similarity` | For cosine similarity at least `0.8`, pass radius `0.2`. |
+| `hamming` | Number of differing bits between [binary vectors](../scenarios/binary_vector_search.md) | For vectors that differ in at most 3 bits, pass radius `3`. |
 
 `L2Sqr` keeps the same ordering as L2 and skips the square root. Confirm the scoring semantics before you compare results with another library or ground truth. `metric_type` is fixed when the index is created.
 
