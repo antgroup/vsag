@@ -3880,6 +3880,59 @@ When comparing two indexes or quantizers:
 
 ---
 
+Source: https://vsag.io/docs/en/tuning/profile_dataset.md | [Tier 2 - Specialized] | Part: Selection, Tuning, and Production
+
+# Dataset Profiling
+
+`profile_dataset` measures the properties of a dense or sparse HDF5 dataset that drive index choice, quantization, recall, and search speed, and writes them to a versioned JSON report and a self-contained HTML report. Run it before you choose an index or quantizer, then confirm the choice with [`eval_performance`](autotune_and_eval.md#evaluation-tool).
+
+| At a glance | Summary |
+| --- | --- |
+| Tier / Status | Tier 2 — Specialized offline analysis tool |
+| Input | Dense or sparse files in the [HDF5 dataset format](autotune_and_eval.md#hdf5-dataset-format) |
+| Output | `<stem>.profile.json` and `<stem>.profile.html` |
+| Network access | None, unless you configure an AI provider |
+| Related | [Index and Quantizer Selection Guide](selection_guide.md), [Automated Tuning and Evaluation](autotune_and_eval.md), [Dataset Profiling: Technical Report](../development/profile_dataset_design.md) |
+
+## When to use it
+
+`profile_dataset` reads vectors, not indexes. To examine an index that is already built, use [index diagnosis](diagnostics.md#index-diagnosis).
+
+| Question | Report sections | Next step |
+| --- | --- | --- |
+| Is the file valid for the metric and for `eval_performance`? | `input`, `invalid_values`, `norms` | Clean the rows or fix the file layout before you build an index. |
+| Can you trust the stored ground truth? | `ground_truth` | Recompute it before you measure recall. |
+| How hard is the search problem? | `relative_contrast`, `intrinsic_dimensionality`, `hubness` | Sweep a wider range of `ef_search` or `scan_buckets_count`. |
+| Which quantizers are candidates? | `quantization`, `dimensions`, `pca` | Benchmark them with and without `use_reorder`. |
+| Do the queries resemble the base vectors? | `cross_split` | Tune with real queries, not with base rows. |
+| How should a sparse index be sized? | `terms` | Set `term_id_limit`, then test `doc_prune_ratio`. |
+
+## Quick start
+
+```bash
+VSAG_ENABLE_TOOLS=ON make release
+./build-release/tools/profile_dataset/profile_dataset \
+    --datapath /tmp/data/sift-128-euclidean.hdf5
+```
+
+The tool profiles every split in the file (`/train`, `/test`) and writes `sift-128-euclidean.profile.json` and `sift-128-euclidean.profile.html` to the current directory. Open the HTML report in a browser; it needs no server. Progress goes to stderr. The summary on stdout lists the report paths, a digest of the metrics, and the number of observations by severity:
+
+```text
+profile_dataset: sift-128-euclidean.hdf5 (dense, metric l2)
+  JSON report: sift-128-euclidean.profile.json
+  HTML report: sift-128-euclidean.profile.html
+  metrics SHA-256: 3c1f...
+  observations: 0 critical 1 warning 3 notice 2 info
+  AI analysis: disabled
+```
+
+- Default builds leave the tools out. With plain CMake, pass `-DENABLE_TOOLS=ON` and keep `ENABLE_CXX11_ABI` at its default, `ON`.
+- The binary does not link `libvsag`, so it runs without `LD_LIBRARY_PATH`.
+
+> Full reference: https://vsag.io/docs/en/tuning/profile_dataset.md
+
+---
+
 Source: https://vsag.io/docs/en/tuning/diagnostics.md | [Tier 2 - Specialized] | Part: Selection, Tuning, and Production
 
 # Online Optimization and Diagnostics
