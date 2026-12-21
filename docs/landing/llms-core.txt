@@ -5055,6 +5055,7 @@ During `Build`, SIMQ encodes input tokens into a temporary pool, samples `init_c
 - **Timeout behavior under `rabitq_split` pruning**: passing `timeout_ms <= 0` expires immediately (omit `timeout_ms` to disable deadlines), and timing out during the `rabitq_split` lower-bound scan returns zero hits (`is_timeout = true`) because lower bounds are not refined scores.
 - **Single-query calls and `SetImmutable()` snapshots**: `KnnSearch` and `RangeSearch` require `NumElements(1)`, and `Remove` / `SerializeStreaming` are unsupported. Call `SetImmutable()` before `Serialize` on read-only indexes to drop maintenance vectors and write compact format v4.
 - **Cluster sizing rule of thumb**: start with `init_cluster_ratio` in `0.1`–`0.2` and `max_cluster_size = 2 * split_start_idx` for balanced splits, then raise `rerank_k` first when tuning recall.
+- **Python (`pyvsag`) & C API**: see [Python (`pyvsag`) Multi-Vector Indexes](../guide/pyvsag.md#multi-vector-indexes-simq) and `examples/python/114_index_simq.py`.
 
 ---
 
@@ -9205,6 +9206,7 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 | `remove(ids)` | `int` | Deletes a 1D integer array of IDs and returns the number of elements removed. |
 | `knn_search(vector, k, parameters)` | `(ndarray, ndarray)` | Searches one dense query; returns 1D `(ids, distances)` arrays (`int64`, `float32`) of length `actual_count <= k` without padding. |
 | `knn_search(index_pointers, indices, values, k, parameters)` | `(ndarray, ndarray)` | Searches a sparse CSR query batch; returns 2D `(num_queries, k)` arrays padded with ID `-1` and distance `+inf`. |
+| `knn_search(query_tokens, k, parameters)` / `knn_search(multi_vectors, k, parameters)` | `(ndarray, ndarray)` | Searches one multi-vector query (SIMQ); returns 1D `(ids, distances)` arrays of length `actual_count <= k`. |
 | `knn_search_with_statistics(...)` | `(ndarray, ndarray, str \| list[str])` | Runs dense or sparse `knn_search` and appends per-query search statistics JSON (`str` for dense, `list[str]` for sparse). |
 | `range_search(point, threshold, parameters)` | `(ndarray, ndarray)` | Returns 1D `(ids, distances)` arrays for all vectors within distance `threshold` of one dense query. |
 | `range_search_with_statistics(point, threshold, parameters)` | `(ndarray, ndarray, str)` | Runs `range_search` and appends the search statistics JSON string. |
@@ -9223,7 +9225,7 @@ All `parameters` arguments on `Index` methods accept either a JSON `str` or a JS
 Operation notes:
 
 - **No separate `train()` method:** `pyvsag.Index` trains and inserts vectors together inside `build(...)`. Callers that need standalone `Train` followed by incremental `Add` batches should use the [C++ API](../api/) or `vsag_index_train` in the [C API](c_api.md).
-- **Capabilities outside `pyvsag`:** ID/attribute filter objects, extra-info payloads, iterator search, in-place ID/vector updates, and multi-vector datasets (`simq` / `warp`) are currently exposed only in C++ (with data/callback ID filters also available in the [C API](c_api.md)).
+- **Capabilities outside `pyvsag`:** ID/attribute filter objects, extra-info payloads, iterator search, in-place ID/vector updates, and `warp` multi-vector datasets are currently exposed only in C++ (with data/callback ID filters and `simq` multi-vector datasets also available in the [C API](c_api.md)).
 - **`calc_distances_by_id` input handling:** Unlike `build` and `knn_search`, `calc_distances_by_id` automatically converts strided 1D NumPy views to contiguous `float32` / `int64` arrays in logical order. Empty or wrong-dimension queries raise `VsagError`, while missing IDs yield `NaN` (check with `np.isnan`).
 
 ## Dense NumPy and sparse CSR inputs
@@ -9347,6 +9349,42 @@ print(pyvsag.__version__)
 - **Threads and GIL:** Every native call releases the Python GIL. Concurrent `knn_search` and `range_search` calls from multiple Python threads are safe; internal OpenMP build/search parallelism is controlled via `OMP_NUM_THREADS`.
 - **OpenMP coexistence and `multiprocessing`:** `pyvsag` isolates its bundled OpenMP symbols so it can be imported alongside PyTorch and scikit-learn in any order (verified against `torch==2.15.0` and `scikit-learn==1.9.1` with `KMP_DUPLICATE_LIB_OK=FALSE`). With `multiprocessing`, always use the `spawn` start method — never share an `Index` across `fork`.
 - **Shallow copies:** `copy.copy(index)` shares the underlying native handle; the native index is destroyed when the last Python reference is garbage-collected.
+
+## Multi-Vector Indexes (SIMQ)
+
+For multi-vector indexes such as `simq`, each document holds a variable number of token vectors of fixed dimension `dim`. Represent a batch as a contiguous 2-D token matrix `(total_tokens, dim)` plus 1-D `offsets` of length `num_documents + 1` (starting at `0`, non-decreasing, ending at `total_tokens`), wrapped in `pyvsag.MultiVectors` (or packed from a list of 2-D arrays via `pyvsag.MultiVectors.from_list`):
+
+```python
+import numpy as np
+import pyvsag
+
+dim = 32
+docs = [
+    np.random.rand(4, dim).astype(np.float32),
+    np.random.rand(7, dim).astype(np.float32),
+    np.random.rand(3, dim).astype(np.float32),
+]
+mv = pyvsag.MultiVectors.from_list(docs)
+ids = np.array([10, 20, 30], dtype=np.int64)
+
+index = pyvsag.Index("simq", {
+    "dtype": "float32",
+    "dim": dim,
+    "metric_type": "ip",
+    "index_param": {"base_io_type": "memory_io", "coarse_k": 16, "rerank_k": 64},
+})
+index.build(mv, ids)
+# Equivalent raw form: index.add(vectors, offsets, add_ids)
+
+# Single multi-vector query: 2-D (num_query_tokens, dim) array or 1-document MultiVectors
+res_ids, res_dists = index.knn_search(docs[0], 2, {"simq": {"coarse_k": 16, "rerank_k": 64}})
+```
+
+Validation rules:
+- `vectors` must be a C-contiguous 2-D `numpy.float32` or `numpy.float16` array in native byte order matching the index `dtype` and `dim` (non-contiguous views are rejected with `ValueError`).
+- `offsets` must be 1-D integers starting at `0`, non-decreasing, ending at `vectors.shape[0]`, with per-document token counts fitting in `uint32`.
+- Empty batches (0 documents) follow VSAG's native early return (`[]`), whereas empty documents or queries (0 tokens) are rejected by SIMQ with `VsagError`, matching C++ behavior.
+- See [`examples/python/114_index_simq.py`](https://github.com/antgroup/vsag/blob/main/examples/python/114_index_simq.py) for a complete offline example including `add`, `save`, and `load`.
 
 ## Next steps
 
