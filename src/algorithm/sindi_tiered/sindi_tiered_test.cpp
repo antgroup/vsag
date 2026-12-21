@@ -487,10 +487,6 @@ TEST_CASE("Tiered supports real disk reordering and search-time opt-out", "[ut][
                 .value();
         REQUIRE(limited->GetDim() == 1);
         REQUIRE(filter->calls == 1);
-        auto other = make_tiered(options).value();
-        REQUIRE(!other->Build(base).has_value());
-        REQUIRE(other->GetNumElements() == 0);
-        REQUIRE(std::filesystem::exists(path));
         auto plain = index->KnnSearch(dataset(&query), 3, "{}").value();
         REQUIRE(plain->GetDim() == 3);
         REQUIRE(plain->GetIds()[0] == 42);
@@ -592,6 +588,8 @@ TEST_CASE("Tiered reranks in memory using the full query", "[ut][SindiTiered]") 
 
 TEST_CASE("Tiered floating point snapshots can change storage backends", "[ut][SindiTiered]") {
     const bool half = GENERATE(true, false);
+    const bool load = GENERATE(true, false);
+    CAPTURE(half, load);
     fixtures::TempDir dir("tiered_floats");
     Json opts{{"adaptive", true}, {"use_reorder", true}, {"rerank_io", {{"type", "memory_io"}}}};
     if (!half) {
@@ -607,9 +605,16 @@ TEST_CASE("Tiered floating point snapshots can change storage backends", "[ut][S
     auto memory = make_tiered(opts).value();
     REQUIRE(memory->Build(base).has_value());
     auto file = opts;
-    file["rerank_io"] = {{"type", "async_io"}, {"file_path", dir.GenerateRandomFile(false)}};
+    // A caller-owned file survives close, but its old contents must not survive a rewrite.
+    const auto path = dir.GenerateRandomFile();
+    std::filesystem::resize_file(path, 4096);
+    file["rerank_io"] = {{"type", "async_io"}, {"file_path", path}};
     auto disk = make_tiered(file).value();
-    REQUIRE(disk->Deserialize(memory->Serialize().value()).has_value());
+    if (load) {
+        REQUIRE(disk->Deserialize(memory->Serialize().value()).has_value());
+    } else {
+        REQUIRE(disk->Build(base).has_value());
+    }
     // Include the row headers, FP16 padding and the empty row.
     const uint64_t payload = half ? 44 : 52;
     REQUIRE(Json::parse(disk->GetStats()).at("rerank_disk_bytes") == payload);
@@ -625,6 +630,8 @@ TEST_CASE("Tiered floating point snapshots can change storage backends", "[ut][S
         REQUIRE(result->GetIds()[0] == 7);
         REQUIRE(result->GetDistances()[0] == (half ? 0.0F : 1.0F - weights[0]));
     }
+    disk.reset();
+    REQUIRE(std::filesystem::file_size(path) == payload);
     opts["memory_budget"] = bytes - 1;
     auto small = make_tiered(opts).value();
     REQUIRE(!small->Deserialize(snapshot).has_value());
@@ -727,16 +734,6 @@ TEST_CASE("Tiered adaptive options and scratch files fail cleanly", "[ut][SindiT
     REQUIRE(!idx->KnnSearch(dataset(&doc), 1, R"({"rerank_candidates":1})").has_value());
     REQUIRE(!idx->KnnSearch(dataset(&doc), 1, R"({"rerank_candidates":-3})").has_value());
     fixtures::TempDir dir("sindi_tiered_zero");
-    auto filename = dir.GenerateRandomFile(true);
-    auto disk = make_tiered({{"adaptive", true},
-                             {"use_reorder", true},
-                             {"rerank_type", "fp32"},
-                             {"rerank_io", {{"type", "async_io"}, {"file_path", filename}}}})
-                    .value();
-    REQUIRE(!disk->Build(base).has_value());
-    REQUIRE(std::filesystem::exists(filename));
-    REQUIRE(std::filesystem::file_size(filename) == 0);
-
     const auto path = dir.GenerateRandomFile(false);
     Json options{{"adaptive", true},
                  {"use_reorder", true},
@@ -757,23 +754,6 @@ TEST_CASE("Tiered adaptive options and scratch files fail cleanly", "[ut][SindiT
     auto large = full->KnnSearch(dataset(&query), 1, "{}").value();
     REQUIRE(large->GetDim() == 1);
     REQUIRE(large->GetDistances()[0] == 1.0F - w);
-
-    // Loading a snapshot must not overwrite a file owned by the caller.
-    auto snapshot = full->Serialize().value();
-    REQUIRE(!disk->Deserialize(snapshot).has_value());
-    REQUIRE(std::filesystem::file_size(filename) == 0);
-
-    // Renaming a live index file must not redirect reads or remove its replacement.
-    auto next = dir.GenerateRandomFile(false);
-    {
-        options["rerank_io"]["file_path"] = next;
-        auto scratch = make_tiered(options).value();
-        REQUIRE(scratch->Deserialize(snapshot).has_value());
-        std::filesystem::rename(next, dir.GenerateRandomFile(false));
-        std::filesystem::rename(filename, next);
-        REQUIRE(scratch->KnnSearch(dataset(&query), 1, "{}").value()->GetIds()[0] == label);
-    }
-    REQUIRE(std::filesystem::file_size(next) == 0);
 }
 
 TEST_CASE("Tiered document offsets span multiple 16 GiB boundaries", "[ut][SindiTiered]") {

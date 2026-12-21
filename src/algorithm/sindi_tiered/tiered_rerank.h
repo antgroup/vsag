@@ -79,10 +79,7 @@ class FloatReranker {
 public:
     FloatReranker(const std::string& path, bool fp16, const IndexCommonParam& common)
         : io_(path.empty() ? IO(std::in_place_type<MemoryIO>, common.allocator_.get())
-                           : IO(std::in_place_type<AsyncIO>,
-                                path,
-                                common.allocator_.get(),
-                                FileOwnership::EXCLUSIVE_SCRATCH)) {
+                           : IO(std::in_place_type<AsyncIO>, path, common.allocator_.get())) {
         auto param = std::make_shared<SparseQuantizerParameter>();
         if (fp16) {
             param->value_type = SparseQuantizerValueType::FP16;
@@ -110,9 +107,8 @@ public:
     void
     Build(const SparseVector* vectors, uint32_t rows) {
         const auto bytes = offsets_.At(rows);
-        if (auto* memory = std::get_if<MemoryIO>(&io_)) {
-            memory->Resize(bytes);
-        }
+        // A reused file may be longer than the new payload. Serialize only the new rows.
+        std::visit([bytes](auto& io) { io.Resize(bytes); }, io_);
         // AsyncIO synchronizes each write. Pack multiple rows into a write.
         constexpr uint64_t batch = 8ULL << 20;
         std::vector<uint8_t> buf;

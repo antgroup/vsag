@@ -31,12 +31,6 @@ namespace vsag {
 
 namespace {
 
-bool
-same_file(int fd, dev_t device, ino_t inode) noexcept {
-    struct stat original{};
-    return fstat(fd, &original) == 0 && original.st_dev == device && original.st_ino == inode;
-}
-
 [[noreturn]] void
 throw_file_error(const char* operation, const std::string& path) {
     const int saved_errno = errno;
@@ -72,10 +66,6 @@ OwnershipForPath(const std::string& path) {
 }
 
 PosixFile::PosixFile(FileOpenOptions options) : options_(std::move(options)) {
-    const bool exclusive = options_.ownership == FileOwnership::EXCLUSIVE_SCRATCH;
-    if (exclusive) {
-        options_.path = std::filesystem::absolute(options_.path).string();
-    }
     std::error_code error;
     const auto status = std::filesystem::status(options_.path, error);
     if (error and error != std::errc::no_such_file_or_directory) {
@@ -98,21 +88,14 @@ PosixFile::PosixFile(FileOpenOptions options) : options_(std::move(options)) {
                             "direct file reads are unsupported on this platform");
     }
 #endif
-    if (exclusive) {
-        read_flags |= O_CREAT | O_EXCL | O_CLOEXEC;
-    }
-    read_fd_ = open(options_.path.c_str(), read_flags, exclusive ? 0600 : 0644);
+    read_fd_ = open(options_.path.c_str(), read_flags, 0644);
     if (read_fd_ < 0) {
-        if (exclusive && errno == EEXIST) {
-            throw VsagException(ErrorType::INVALID_ARGUMENT, "scratch file already exists");
-        }
         throw_file_error("open", options_.path);
     }
 
     try {
         if (options_.separate_read_write_fd) {
-            const int flags = exclusive ? O_RDWR | O_NOFOLLOW | O_CLOEXEC : common_flags;
-            write_fd_ = open(options_.path.c_str(), flags, 0644);
+            write_fd_ = open(options_.path.c_str(), common_flags, 0644);
             if (write_fd_ < 0) {
                 throw_file_error("open write descriptor for", options_.path);
             }
@@ -124,21 +107,24 @@ PosixFile::PosixFile(FileOpenOptions options) : options_(std::move(options)) {
         if (fstat(write_fd_, &file_stat) != 0) {
             throw_file_error("fstat", options_.path);
         }
-        // Direct reads and buffered writes need separate descriptors. Keep the
-        // exclusive descriptor open until both are known to refer to the same file.
-        if (exclusive && read_fd_ != write_fd_ &&
-            !same_file(read_fd_, file_stat.st_dev, file_stat.st_ino)) {
-            throw VsagException(ErrorType::INTERNAL_ERROR, "scratch file changed while opening");
-        }
         size_ = static_cast<uint64_t>(file_stat.st_size);
     } catch (...) {
-        close_file();
+        CleanupFailedConstruction();
         throw;
     }
 }
 
 PosixFile::~PosixFile() {
-    close_file();
+    if (write_fd_ >= 0 and write_fd_ != read_fd_) {
+        (void)close(write_fd_);
+    }
+    if (read_fd_ >= 0) {
+        (void)close(read_fd_);
+    }
+    if (options_.ownership == FileOwnership::DeleteOnClose) {
+        std::error_code ignored;
+        std::filesystem::remove(options_.path, ignored);
+    }
 }
 
 void
@@ -150,14 +136,7 @@ PosixFile::Truncate(uint64_t size) {
 }
 
 void
-PosixFile::close_file() noexcept {
-    if (options_.ownership == FileOwnership::EXCLUSIVE_SCRATCH) {
-        struct stat named{};
-        if (lstat(options_.path.c_str(), &named) == 0 &&
-            same_file(read_fd_, named.st_dev, named.st_ino)) {
-            (void)unlink(options_.path.c_str());
-        }
-    }
+PosixFile::CleanupFailedConstruction() noexcept {
     if (write_fd_ >= 0 and write_fd_ != read_fd_) {
         (void)close(write_fd_);
     }

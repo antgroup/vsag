@@ -25,7 +25,7 @@
         "type": { "const": "async_io", "description": "Read codes from disk.", "x-vsag-tier": 3 },
         "file_path": {
           "type": "string", "minLength": 1, "pattern": "^[^\\u0000]+$",
-          "description": "New writable scratch file, unique per live index.", "x-vsag-tier": 3
+          "description": "Writable file dedicated to one live index. Build and restore overwrite its contents.", "x-vsag-tier": 3
         }
       }
     },

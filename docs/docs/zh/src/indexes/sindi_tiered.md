@@ -32,7 +32,7 @@ languages: cpp
 - 省略 `adaptive` 或设为 false 时，手动模式的默认参数为 `head_size=20506`、`middle_end=262144`、`window_size=8192`、`min_weight=0.038` 和 `tail_threshold=0.045`。自适应模式仅允许覆盖其中的 `window_size`。指定 4096 或 8192 分别使用 4 bit 或 3 bit 的中部权重，省略时由各块自行选择。强制窗口的目录占用计入预算，加载时指定的窗口须与已存布局一致。两种模式的 `build_thread_count` 均默认为 1。
 - 两种模式均可启用 FP16 或 FP32 重排。将 `use_reorder` 设为 true 并指定 `rerank_io`。`rerank_type` 支持默认的 `fp16`（文档权重上限 65504）和 `fp32`。手动模式的剪枝阈值须小于 16，文档权重不受此限制。
   - 内存重排使用 `"rerank_io": {"type": "memory_io"}`，不填 `file_path`。
-  - 磁盘重排按上例使用 `async_io`，指定已有可写目录下的新文件。每个同时使用的索引须有独立路径，索引关闭时会清理该临时文件。
+  - 磁盘重排使用 `async_io`。调用方需在自己管理的目录中为每个索引实例分配独立、可写的 `file_path`，并在索引使用期间保持路径不变。构建或加载会覆盖该文件，不能与快照共用路径。文件清理规则与 SINDI v2 相同，索引关闭时会删除 VSAG 新建的文件，保留打开前已存在的文件。
 - 两种模式也支持 DMQ8 内存重排。设置 `use_reorder=true` 和 `rerank_type="dmq8"`，省略 `rerank_io` 或显式指定 `{"type": "memory_io"}`。DMQ8 不接受磁盘后端或文件路径。可选参数 `dmq_shared_codebook_threshold` 默认为 1024，取值为 0 到 4294967295 之间的整数。出现文档数不超过该阈值的词项共用一个码本。DMQ8 只压缩重排正排，各层倒排沿用分层索引的编码。
 
 使用内存重排时，可将上例中的 `index_param` 替换为以下配置，`rerank_type` 可选 `dmq8`、`fp16` 或 `fp32`。
