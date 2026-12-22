@@ -39,7 +39,6 @@ struct SindiV2SearchProfile {
     uint64_t effective_candidates{0};
     uint64_t filter_slots{0};
     uint64_t attempted_windows{0};
-    uint64_t clear_ns{0};
     uint64_t filter_ns{0};
     uint64_t filter_calls{0};
     uint64_t admission_ns{0};
