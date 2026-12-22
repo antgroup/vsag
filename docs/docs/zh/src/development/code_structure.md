@@ -17,10 +17,11 @@ status: specialized
 | `tests/` | Catch2 功能测试、回归测试、兼容性测试，以及 C、Python、Node.js 测试套件 |
 | `examples/cpp/` | 可直接运行的 C++ 示例 |
 | `examples/python/` | 可直接运行的 Python 示例 |
+| `examples/typescript/` | 可直接运行的 Node.js / TypeScript 示例 |
 | `python/` | `pyvsag` Python 包（基于 cffi 的绑定层与 wheel 打包脚本） |
 | `typescript/`、`node_bindings/` | Node.js / TypeScript 绑定（npm 包 `vsag`） |
 | `lite/` | 独立的 C++17 `VSAG Lite` 子集 |
-| `tools/` | 评测与兼容性工具（`eval_performance`、`check_compatibility`） |
+| `tools/` | 评测、自动调参、诊断与兼容性工具（`eval_performance`、`tools/autotune/`、`check_compatibility`） |
 | `extern/` | 第三方依赖的 CMake 集成定义（非依赖变更请勿修改） |
 | `cmake/`、`scripts/`、`docker/` | CMake 模块、构建/测试/发布辅助脚本与容器镜像定义 |
 | `docs/` | 网站文档源（`docs/docs/{en,zh}/src/`）、博客、JSON Schema 与协作规范 |

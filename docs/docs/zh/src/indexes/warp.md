@@ -123,12 +123,12 @@ int main() {
 
 ## 工作原理
 
-WARP 将变长多向量文档顺序追加到扁平 token 存储中，每条记录依次保存 `uint32` 类型的 token 数量及对应数量的编码 token 向量。检索时，WARP 解码每篇通过可选 ID 过滤的存活文档并计算精确 MaxSim 距离：对查询中的每个 token $q_i$，在文档全部 token $d_j$ 中找出最小单 token 距离（`"ip"` 下为 $1 - \langle q_i, d_j \rangle$，`"l2"` 下为 $\|q_i - d_j\|^2$），再对所有查询 token 求和。返回距离始终越小越相似（`"ip"` 下当内积大于 `1.0` 时距离可为负数）。当索引挂载了 `Engine` 线程池且 `parallelism > 1` 时，文档扫描范围会切分至多个线程并行计算并归并到最终的 top-`k` 堆。
+WARP 将变长多向量文档顺序追加到扁平 token 存储中，每条记录依次保存 `uint32` 类型的 token 数量及对应数量的编码 token 向量。检索时，WARP 解码每篇通过可选 ID 过滤的存活文档并计算精确 MaxSim 距离：对查询中的每个 token `q_i`，在文档全部 token `d_j` 中找出最小单 token 距离（`"ip"` 下为 `1 - dot(q_i, d_j)`，`"l2"` 下为 `||q_i - d_j||^2`），再对所有查询 token 求和。返回距离始终越小越相似（`"ip"` 下当内积大于 `1.0` 时距离可为负数）。当索引挂载了 `Engine` 线程池且 `parallelism > 1` 时，文档扫描范围会切分至多个线程并行计算并归并到最终的 top-`k` 堆。
 
 ## 约束与常见问题
 
 - **检索参数必须放在根层**：写成 `{"warp": {"parallelism": 4}}` 会导致 `parallelism` 保持默认值 `1`，请直接传 `{"parallelism": 4}`。
 - **缓冲区所有权与非空校验**：每篇文档与查询都必须满足 `len_ >= 1`，且 `MultiVectorDim(dim)` 与顶层 `dim` 一致。当多个元素的 `vectors_` 切片指向同一块连续内存时，务必设置 `Owner(false)`，否则默认的 `Owner(true)` 会对每个元素的 `vectors_` 单独执行 `delete[]`。
-- **单查询限制与距离量纲**：`KnnSearch`、`RangeSearch` 与 `CalcDistanceById`（`DatasetPtr` 重载）均要求 `query->GetNumElements() == 1`。由于总距离由 $|Q|$ 个查询 token 项累加而成，设定 `RangeSearch` 的 `radius` 或 `KnnSearch` 的 `threshold` 时须按查询 token 数 $|Q|$ 等比例缩放。
+- **单查询限制与距离量纲**：`KnnSearch`、`RangeSearch` 与 `CalcDistanceById`（`DatasetPtr` 重载）均要求 `query->GetNumElements() == 1`。由于总距离由 `|Q|` 个查询 token 项累加而成，设定 `RangeSearch` 的 `radius` 或 `KnnSearch` 的 `threshold` 时须按查询 token 数 `|Q|` 等比例缩放。
 - **训练型编码的功能边界**：`fp32` 与 `bf16` 支持对空索引直接 `Add` 以及执行 `RangeSearch`；而 `fp16`、`sq8_uniform` 与 `int8` 会置位 `NEED_TRAIN`（须先 `Build` 或 `Train`），且不声明 `RangeSearch`。
 - **更新、过滤与内存估算**：`Remove` 仅支持 `RemoveMode::MARK_REMOVE`（`FORCE_REMOVE` 与 `UpdateVector` 会报错；`Add` 遇到重复 ID 会放入 `failed_ids` 返回）。WARP 不支持属性过滤与 `extra_info`，请改用基于 ID 的过滤器（`Bitset`、回调或 `vsag::Filter`）；详见[过滤与混合搜索](../advanced/filtered_search.md)。`EstimateMemory` 按每篇文档平均 10 个 `fp32` token 做粗略估算。

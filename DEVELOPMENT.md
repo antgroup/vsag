@@ -97,7 +97,7 @@ Build target behavior:
 - `make release` is the reproducible release/package path. It uses the minimal configuration, Release optimization semantics, and disables ccache by default. Enable optional components explicitly when needed, for example `make release VSAG_ENABLE_TOOLS=ON`.
 - `make release-perf` uses the same Release optimization semantics and minimal configuration in `build-release-perf/`, but enables ccache by default for iterative development and benchmarking.
 - Override either cache default explicitly with `VSAG_ENABLE_CCACHE=ON` or `VSAG_ENABLE_CCACHE=OFF`.
-- Linux and macOS use the same dependency-script plus `make` entry points for the core C++ build. Use `./scripts/deps/install_deps.sh` first, then run the usual `make` target. The current macOS validation scope is `make debug`, `make release`, and `make test` on arm64; Python wheels can also be built locally on macOS arm64 with `make pyvsag`; see the [pyvsag guide](docs/docs/en/src/guide/pyvsag.md). Published wheels remain Linux-only.
+- Linux and macOS use the same dependency-script plus `make` entry points for the core C++ build. Use `./scripts/deps/install_deps.sh` first, then run the usual `make` target. The current macOS validation scope is `make debug`, `make release`, and `make test` on arm64; Python wheels can also be built locally on macOS arm64 with `make pyvsag`, and prebuilt `macosx_15_0_arm64` wheels are published alongside Linux `manylinux_2_28` (`x86_64` and `aarch64`) wheels (see the [pyvsag guide](docs/docs/en/src/guide/pyvsag.md)).
 
 ## CMake Build Options
 
@@ -208,17 +208,20 @@ source of truth for the exact upstream URL and expected checksum.
 For a complete list of build options, see the `option()` directives in `cmake/VSAGOptions.cmake`.
 
 ## Project Structure
-- `cmake/`: cmake util functions
-- `docker/`: the dockerfile to build develop and ci image
-- `docs/`: the design documents
-- `examples/`: cpp and python example codes
+- `cmake/`: CMake utility functions and build option definitions
+- `docker/`: Dockerfiles for development and CI container images
+- `docs/`: user-facing documentation (`docs/docs/{en,zh}/src/`), JSON Schemas (`docs/schemas/`), landing page and `llms*.txt` bundles (`docs/landing/`), blog (`docs/blog/`), and agent operating guides (`docs/agents/`)
+- `examples/`: C++ (`examples/cpp/`), Python (`examples/python/`), and TypeScript/Node.js (`examples/typescript/`) runnable examples
 - `extern/`: third-party libraries
-- `include/`: export header files
-- `python/`: the pyvsag package (pure-Python cffi layer) and wheel packaging
-- `scripts/`: useful scripts
-- `src/`: the source codes and unit tests
-- `tests/`: the functional tests
-- `tools/`: the tools
+- `include/`: public exported C++ and C header files
+- `lite/`: standalone experimental `VSAG Lite` library and tests
+- `node_bindings/` & `typescript/`: Node.js N-API native addon and TypeScript package (`vsag`)
+- `python/`: the `pyvsag` package (pure-Python cffi layer) and wheel packaging
+- `scripts/`: build, dependency, testing, and coverage helper scripts
+- `skills/`: reusable AI coding-agent skills (such as `skills/vsag-usage/`)
+- `src/`: core implementation and unit tests
+- `tests/`: functional and integration test suites
+- `tools/`: performance evaluation, AutoTune, compatibility, and diagnostic tools
 
 ## C++ standard and compiler validation
 

@@ -246,7 +246,9 @@ Pyramid 将向量按 `/` 分隔的前缀组织为一棵或多棵路径树，同�
 | `adaptive_pruning_apply_to_reverse` | bool | `false` | 底层反向邻居表满溢时也按自适应策略重新剪枝。 |
 | `adaptive_pruning_apply_to_upper` | bool | `false` | 预留字段；设为 `true` 会在参数校验阶段报错。 |
 
-### Pyramid fused split
+<a id="pyramid-fused-split"></a>
+
+### Pyramid 融合拆分存储
 
 **[Experimental]** 设置 `rabitq_fused_datacell: true` 可将根图的 `flat` 邻接表（`max_degree` 个邻居槽）、外部标签、簇 ID 与 `x` 位 RaBitQ 过滤码（`1 <= x <= 4`、`x + y <= 8`）打包进同一条缓存对齐的内存记录，而将 `y` 位补充码独立存放在内存或磁盘（Pyramid 仅支持 `"external_supplement"` 融合布局；多命名层级下由字典序第一个根图持有融合记录，各路径子图保留自身邻接表并共享向量编码）。要求 `l2` 或 `ip`、`use_reorder: true`、内存型 `base_io_type`（`memory_io` 或 `block_memory_io`）、`rabitq_pca_dim: 0` 且不使用 `tq_chain`。
 

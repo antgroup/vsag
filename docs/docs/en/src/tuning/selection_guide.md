@@ -28,7 +28,7 @@ Select the index family first from your vector representation and query pattern:
 | Sparse lexical or learned term-weight vectors (BM25, SPLADE, BGE-M3) | [SINDI_V2](../indexes/sindi_v2.md) (`"sindi_v2"`) | Tier 1 | `sparse`; `ip` (`1 - inner_product`) | Term-first inverted index supporting both in-memory and disk-backed posting and rerank I/O. |
 | Multi-vector token sets (ColBERT / MaxSim), production scale | [SIMQ](../indexes/simq.md) (`"simq"`) | Tier 1 | `float32`, `float16`; `ip` (C++ only) | Two-stage representative-graph token routing (`coarse_k`) plus MaxSim candidate reranking (`rerank_k`). |
 | Multi-vector token sets, small corpora or exact ground truth | [WARP](../indexes/warp.md) (`"warp"`) | Tier 2 | `float32`, `float16`; `ip`, `l2` (C++ only) | Exhaustive parallel MaxSim scan over every document without graph routing loss. |
-| Multi-tenant or hierarchical `/` path catalogs | [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Tier 2 | `float32`, `float16`, `bfloat16`, `int8`; `l2`, `ip`, `cosine` (C++ `Dataset::Paths`) | Builds dedicated sub-graphs per path prefix inside one shared vector store, avoiding low-selectivity cross-tenant hops. |
+| Multi-tenant or hierarchical `/` path catalogs | [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Tier 2 | `float32`, `float16`, `bfloat16`; `l2`, `ip`, `cosine` (C++ `Dataset::Paths`) | Builds dedicated sub-graphs per path prefix inside one shared vector store, avoiding low-selectivity cross-tenant hops. |
 
 See [Dense Vector Search](../scenarios/dense_search.md), [Sparse Vector Search](../scenarios/sparse_search.md), [Multi-Vector Search](../scenarios/multi_vector_search.md), and [Multi-Tenant and Partitioned Search](../scenarios/multi_tenant_search.md) for runnable end-to-end examples.
 

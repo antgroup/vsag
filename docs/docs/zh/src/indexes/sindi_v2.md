@@ -16,7 +16,7 @@ SINDI_V2 是 VSAG 面向词法 BM25 与学习型稀疏表示（如 SPLADE、BGE-
 | 支持的 `dtype` | `sparse`（顶层 `dim` 可省略，默认 `4096`） |
 | 支持的 `metric_type` | `ip`（`distance = 1 - inner_product`） |
 | 存储与精排编码 | 倒排链：`fp32`、`fp16` 或 `sq8`（`use_quantization`）；精排（`use_reorder: true`）：`fp32`、`fp16` 或 `dmq8` |
-| 支持的操作 | `Build`、`Add`（可变内存 `term_io` 且非 `dmq8`）、`UpdateId`、`UpdateExtraInfo`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone`、`EstimateMemory`、`SetImmutable` |
+| 支持的操作 | `Build`、`Add`（可变内存 `term_io` 且非 `dmq8`）、`UpdateId`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone`、`EstimateMemory`、`SetImmutable` |
 | 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（term-first 格式，与旧版 `"sindi"` 不互通） |
 
 ## 适用场景与选型边界
@@ -100,7 +100,7 @@ int main() {
 }
 ```
 
-### Python (`pyvsag`)
+### Python（`pyvsag`）
 
 在 `pyvsag` 中，稀疏批次通过压缩稀疏行（CSR）数组（`index_pointers`、`indices`、`values`）传入：
 
@@ -222,7 +222,7 @@ void AttachSparseMetadata(const vsag::DatasetPtr& base, const vsag::DatasetPtr& 
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `n_candidate` | uint32 | `0` | 送入精排的粗排候选数（`0` 表示采用由 `topk` 推导的索引默认值）。 |
+| `n_candidate` | uint32 | `0` | 送入精排的粗排候选数（`0` 默认取 `500 * topk`，显式设置须 `<= 500 * topk`）。 |
 | `query_prune_ratio` | float | `0.0` | 扫描倒排链前跳过查询向量末尾低权重词项的比例，范围 `[0.0, 1.0)`。 |
 | `term_prune_ratio` | float | `0.0` | 每条命中词项倒排链末尾跳过低存储权重的比例，范围 `[0.0, 1.0)`。 |
 | `term_retain_threshold` | uint64 | `0` | 单词项全局扫描上限；正数限制每个非空窗口最多扫描 `max(1, floor(threshold / window_count))` 条。 |

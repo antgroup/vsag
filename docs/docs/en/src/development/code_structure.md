@@ -17,10 +17,11 @@ This page maps the top-level directories, internal C++ subsystems, and default b
 | `tests/` | Catch2 functional, regression, compatibility, C client, Python, and Node.js test suites |
 | `examples/cpp/` | Runnable C++ examples |
 | `examples/python/` | Runnable Python examples |
+| `examples/typescript/` | Runnable Node.js / TypeScript examples |
 | `python/` | `pyvsag` Python package (cffi bindings and wheel packaging) |
 | `typescript/`, `node_bindings/` | Node.js and TypeScript bindings (npm package `vsag`) |
 | `lite/` | Standalone C++17 `VSAG Lite` subset |
-| `tools/` | Evaluation and compatibility utilities (`eval_performance`, `check_compatibility`) |
+| `tools/` | Evaluation, auto-tuning, diagnosis, and compatibility utilities (`eval_performance`, `tools/autotune/`, `check_compatibility`) |
 | `extern/` | Third-party CMake dependency recipes (do not modify unless updating dependencies) |
 | `cmake/`, `scripts/`, `docker/` | CMake modules, build/test/release helper scripts, and container images |
 | `docs/` | Website documentation (`docs/docs/{en,zh}/src/`), blog posts, JSON schemas, and agent guides |

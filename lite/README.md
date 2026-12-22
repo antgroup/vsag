@@ -27,9 +27,9 @@ Add log. See [persistent Add](../docs/docs/en/src/development/lite_first.md#opti
 for the API and process recovery contract. The [persistent Add benchmark](benchmark/persistent_add/README.md)
 records write volume, recovery time and memory.
 
-- [Current English function/source/test/requirement mapping](../docs/docs/en/src/development/lite_first.md)
-- [当前中文功能、源码、测试及产出要求对照](../docs/docs/zh/src/development/lite_first.md)
-- [RaBitQ implementation and limits](../docs/docs/en/src/development/lite_first.md#operational-constraints)
+- [Current English function/source/test/requirement mapping](../docs/docs/en/src/development/lite_first.md) (<https://vsag.io/docs/en/development/lite_first.html>)
+- [当前中文功能、源码、测试及产出要求对照](../docs/docs/zh/src/development/lite_first.md) (<https://vsag.io/docs/zh/development/lite_first.html>)
+- [RaBitQ implementation and limits](../docs/docs/en/src/development/lite_first.md#operational-constraints) (<https://vsag.io/docs/en/development/lite_first.html#operational-constraints>)
 
 `tools/check_tidy.py` checks configured Lite translation units and private/public
 headers using clang-tidy20. `tools/collect_coverage.py` unions production Lite

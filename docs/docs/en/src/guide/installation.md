@@ -36,7 +36,7 @@ See [Python (pyvsag)](pyvsag.md) for TestPyPI installation, local wheel builds, 
 npm install vsag
 ```
 
-The `vsag` npm package targets Node.js 16.0.0+ (Node-API v8) and includes TypeScript type definitions (`dist/index.d.ts`). The binding source lives under `typescript/`. See [Node.js / TypeScript (vsag)](../api/typescript.md) for exported classes, source build steps, and API details.
+The `vsag` npm package targets Node.js 16.0.0+ (C++17 Node-API v8 via [node-addon-api](https://github.com/nodejs/node-addon-api) and `cmake-js`) and includes TypeScript type definitions (`dist/index.d.ts`). The binding source lives under `node_bindings/` and `typescript/`. See [Node.js / TypeScript (vsag)](../api/typescript.md) for exported classes, source build steps, and API details.
 
 ### Standalone C++ and C archives
 

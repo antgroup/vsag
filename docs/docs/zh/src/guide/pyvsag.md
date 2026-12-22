@@ -16,7 +16,7 @@ languages: python
 | Python 与运行时 | CPython 3.10+（已在 3.10–3.14 验证）；自动安装 `numpy` 与 `cffi>=1.15`，自带 OpenMP 运行时 |
 | 预编译 wheel | Linux `manylinux_2_28_x86_64`、`manylinux_2_28_aarch64`（glibc 2.28+），以及 macOS 15+ `macosx_15_0_arm64`（Apple Silicon） |
 | 支持的向量模态 | 稠密向量（`float32`、`float16`、以 `uint16` 位模式传入的 `bfloat16`）与稀疏 CSR 向量（`uint32` 指针/下标、`float32` 权重） |
-| 命令行入口 | `pyvsag`（`pyvsag analyze`、`pyvsag eval`）、`pyvsag-analyze-index`、`pyvsag-eval` |
+| 命令行入口 | `pyvsag`（`pyvsag analyze`、`pyvsag eval`、`pyvsag skill`）、`pyvsag-analyze-index`、`pyvsag-eval` |
 | 相关文档 | [安装](installation.md)、[5 分钟快速上手](quickstart.md)、[在线调优与索引诊断](../tuning/diagnostics.md) |
 
 ## 安装
@@ -193,6 +193,7 @@ index = pyvsag.Index("sindi_v2", {
         "use_quantization": "fp16",
         "use_reorder": True,
         "rerank_type": "fp32",
+        "term_io": {"type": "memory_io"},
     },
 })
 index.build(index_pointers=ptrs, indices=cols, values=vals, ids=ids)
@@ -209,13 +210,15 @@ res_ids, res_dists = index.knn_search(
 
 ## 诊断、评测与命令行入口
 
-`pyvsag` 内置索引健康诊断模块（`pyvsag.analyze`）、性能评测模块（`pyvsag.eval`）以及对应的命令行工具。
+`pyvsag` 内置索引健康诊断模块（`pyvsag.analyze`）、性能评测模块（`pyvsag.eval`）、随包分发的 `vsag-usage` AI 编程助手技能查询接口以及对应的命令行工具。
 
 | 入口 | 类型 | 说明 |
 | --- | --- | --- |
 | `pyvsag analyze <index_path> [options]` | CLI | 检查 `hgraph` 索引快照，可选执行查询召回与未召回归因分析，输出文本、JSON、Markdown 或 HTML 报告。 |
 | `pyvsag-analyze-index` / `python -m pyvsag.analyze` | CLI | 保留原有默认行为的兼容诊断命令。 |
 | `pyvsag eval <job.yaml>` / `pyvsag-eval` | CLI | 运行与 `eval_performance` 兼容的 YAML 评测任务（`python -m pyvsag.eval`；需安装 `pyvsag[eval]`）。 |
+| `pyvsag skill [--path \| --print]` | CLI | 输出内置 `vsag-usage` 技能包目录路径（`--path`，默认），或将 `SKILL.md` 内容打印至标准输出（`--print`）。 |
+| `pyvsag.get_skill_path()` | Python | 返回指向内置 `vsag-usage` 技能包目录（含 `SKILL.md`）的 `pathlib.Path` 对象。 |
 | `pyvsag.analyze.inspect_file(path)` | Python | 在不重建索引的前提下读取任意序列化索引文件的 footer 元信息（`index_name`、`dim`、`data_type`、`metric_type` 等）。 |
 | `pyvsag.analyze.build_report(...)` / `render_report(...)` | Python | 按规则集评估诊断结论（支持 `lang="en"` 或 `"zh"`），并渲染为 `"text"`、`"json"`、`"markdown"` 或 `"html"`。 |
 | `pyvsag.eval`（`EvalDataset`、`evaluate_build`、`evaluate_search`、`run_job`） | Python | 基于原生评测内核，直接对 NumPy 数组或 HDF5 数据集测量建库吞吐、内存、召回率与 QPS。 |

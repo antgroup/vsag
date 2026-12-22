@@ -15,5 +15,5 @@
 
 - 本地英文文档：[docs/docs/en/src/tuning/diagnostics.md](../../docs/docs/en/src/tuning/diagnostics.md#index-diagnosis)
 - 本地中文文档：[docs/docs/zh/src/tuning/diagnostics.md](../../docs/docs/zh/src/tuning/diagnostics.md#索引诊断)
-- 网站：<https://vsag.io/docs/tuning/diagnostics.html#index-diagnosis>
+- 英文网站：<https://vsag.io/docs/en/tuning/diagnostics.html#index-diagnosis>
 - 中文网站：<https://vsag.io/docs/zh/tuning/diagnostics.html#索引诊断>

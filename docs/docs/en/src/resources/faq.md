@@ -1,7 +1,7 @@
 <!-- vsag-doc
 tier: 2
 category: guide
-status: recommended
+status: specialized
 -->
 
 # FAQ
@@ -19,7 +19,7 @@ Choose by data type first, then by scale and update pattern:
 | Sparse vectors (BM25, SPLADE, BGE-M3 sparse) | [`sindi_v2`](../indexes/sindi_v2.md) | Inverted index for `dtype: "sparse"` with `metric_type: "ip"`. |
 | Multi-vector documents (ColBERT-style MaxSim) | [`simq`](../indexes/simq.md) | Scores documents that hold several vectors each. |
 
-Tier 2 indexes cover narrower cases: [`lazy_hgraph`](../indexes/lazy_hgraph.md) for collections that start small and grow, [`pyramid`](../indexes/pyramid.md) for tenant or path partitions, and [`brute_force`](../indexes/brute_force.md) for small datasets and exact-recall baselines.
+Tier 2 indexes cover narrower cases: [`lazy_hgraph`](../indexes/lazy_hgraph.md) for collections that start small and grow, [`pyramid`](../indexes/pyramid.md) for tenant or path partitions, [`brute_force`](../indexes/brute_force.md) for small single-vector datasets and exact-recall baselines, and [`warp`](../indexes/warp.md) for small multi-vector collections and exact MaxSim baselines.
 
 VSAG 1.1.0 removed the `hnsw`, `fresh_hnsw`, and `diskann` index types; creating them now returns an unsupported-index error. Use `hgraph` for in-memory graph search, and see [Disk-Backed and Low-Memory Search](../scenarios/disk_search.md) for workloads that previously used DiskANN.
 

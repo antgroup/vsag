@@ -104,9 +104,7 @@ In [Pyramid](pyramid.md#experimental-adaptive-nsw-pruning), one global `adaptive
 
 Let `u` be the center node, `c` a candidate, `s` an already accepted neighbor, and `K` the target bottom-layer degree (`max_degree`). Using squared L2 distances from the active build quantizer, candidate `c` is rejected whenever any accepted neighbor `s` satisfies:
 
-$$
-\alpha \, d(s, c) < d(u, c)
-$$
+`alpha * d(s, c) < d(u, c)`
 
 Strict inequality means equality does **not** reject `c`. Before scanning, candidates are sorted by `(distance, internal_id)`, self-edges are stripped, and duplicate internal IDs keep their closest entry.
 
