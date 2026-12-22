@@ -19,6 +19,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <new>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -447,6 +448,13 @@ struct EMeansSession {
     PinnedArray<int32_t> h_labels;
     PinnedArray<float> h_values;
 
+    // Host buffers targeted by asynchronous H2D/D2H transfers on `stream`.
+    // Owned by EMeansSession so ~EMeansSession() synchronizes `stream` before
+    // any member destructor frees them on normal, error, or exception exits.
+    std::vector<double> host_counts;
+    std::vector<float> host_sums;
+    std::vector<float> staged_centroids;
+
     ~EMeansSession() {
         if (stream.Get() != nullptr) {
             cudaStreamSynchronize(stream.Get());
@@ -457,6 +465,13 @@ struct EMeansSession {
     Alloc(const EMeansPlan& plan, uint32_t k, int32_t dim) {
         const uint64_t kd = static_cast<uint64_t>(k) * static_cast<uint64_t>(dim);
         const uint64_t n = plan.n_chunk;
+        try {
+            host_counts.assign(k, kInitialCount);
+            host_sums.assign(kd, 0.0F);
+            staged_centroids.resize(kd);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
         return stream.Create() && blas.Create(stream.Get()) && d_centroids.Alloc(kd) &&
                d_centroid_sqr.Alloc(k) && d_ema_sums.Alloc(kd) && d_ema_counts.Alloc(k) &&
                d_batch_sums.Alloc(kd) && d_batch_counts.Alloc(k) && d_final_sums.Alloc(kd) &&
@@ -517,8 +532,8 @@ CudaRunEMeans(const CudaEMeansParams& params,
     std::iota(order.begin(), order.end(), uint64_t{0});
 
     // Seed initial k distinct points identically to CPU E-Means.
-    std::vector<double> host_counts(kk, kInitialCount);
-    std::vector<float> host_sums(kd, 0.0F);
+    std::vector<double>& host_counts = session.host_counts;
+    std::vector<float>& host_sums = session.host_sums;
     {
         std::shuffle(order.begin(), order.end(), gen);
         for (uint64_t j = 0; j < kk; ++j) {
@@ -722,7 +737,7 @@ CudaRunEMeans(const CudaEMeansParams& params,
         session.d_centroids.Get(),
         session.d_centroid_sqr.Get());
 
-    std::vector<float> staged_centroids(kd);
+    std::vector<float>& staged_centroids = session.staged_centroids;
     if (cudaMemcpyAsync(staged_centroids.data(),
                         session.d_centroids.Get(),
                         kd_bytes,
