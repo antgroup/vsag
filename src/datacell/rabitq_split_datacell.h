@@ -136,8 +136,48 @@ private:
     uint64_t code_size_{0};
 };
 
+// A caller comparing many pairs in a bounded candidate set can read and unpack
+// each full split code once, independent of the filter and supplement IO types.
+class RaBitQSplitDataCellBase : public FlattenInterface,
+                                public std::enable_shared_from_this<RaBitQSplitDataCellBase> {
+public:
+    [[nodiscard]] virtual uint64_t
+    GetScalarCodeSize() const = 0;
+
+    virtual uint64_t
+    ReadScalarCode(InnerIdType id, uint8_t* scalar) const = 0;
+
+    virtual float
+    ComputeScalarCodesDistance(const uint8_t* lhs,
+                               uint64_t lhs_sum,
+                               const uint8_t* rhs,
+                               uint64_t rhs_sum) const = 0;
+
+    // Only the insertion beam and pruning see the new point as a scalar query.
+    // Search and serialization continue to use the two persistent split stores.
+    [[nodiscard]] FlattenInterfacePtr
+    MakeScalarBuildView(InnerIdType id);
+
+    void
+    ReleaseScalarBuildCache();
+
+protected:
+    // Keep a lazy cache miss from reading a mixture of old and new split planes.
+    [[nodiscard]] std::unique_lock<std::mutex>
+    lock_scalar_build_write(InnerIdType id);
+
+    [[nodiscard]] uint64_t
+    scalar_build_memory_usage() const;
+
+private:
+    class ScalarBuildCache;
+    class ScalarBuildView;
+    mutable std::mutex scalar_mutex_;
+    std::shared_ptr<ScalarBuildCache> scalar_cache_;
+};
+
 template <MetricType metric, typename OneBitIOTmpl, typename SupplementIOTmpl = OneBitIOTmpl>
-class RaBitQSplitDataCell : public FlattenInterface {
+class RaBitQSplitDataCell : public RaBitQSplitDataCellBase {
 public:
     RaBitQSplitDataCell() = default;
 
@@ -431,6 +471,7 @@ public:
     void
     Train(const void* data, uint64_t count) override {
         if (this->quantizer_) {
+            this->ReleaseScalarBuildCache();
             this->quantizer_->Train(static_cast<const float*>(data), count);
         }
     }
@@ -470,13 +511,35 @@ public:
         }
     }
 
+    [[nodiscard]] uint64_t
+    GetScalarCodeSize() const override {
+        return quantizer_->GetScalarCodeSize();
+    }
+
+    uint64_t
+    ReadScalarCode(InnerIdType id, uint8_t* scalar) const override {
+        ByteBuffer full_code(this->code_size_, allocator_);
+        if (not GetCodesById(id, full_code.data)) {
+            throw VsagException(ErrorType::READ_ERROR, "failed to read RaBitQ split code");
+        }
+        return quantizer_->UnpackScalarCode(full_code.data, scalar);
+    }
+
+    float
+    ComputeScalarCodesDistance(const uint8_t* lhs,
+                               uint64_t lhs_sum,
+                               const uint8_t* rhs,
+                               uint64_t rhs_sum) const override {
+        return quantizer_->ComputeScalarCodesDistance(lhs, lhs_sum, rhs, rhs_sum);
+    }
+
     float
     ComputePairVectors(InnerIdType id1, InnerIdType id2) override {
-        ByteBuffer codes1(this->code_size_, allocator_);
-        ByteBuffer codes2(this->code_size_, allocator_);
-        this->GetCodesById(id1, codes1.data);
-        this->GetCodesById(id2, codes2.data);
-        return this->quantizer_->Compute(codes1.data, codes2.data);
+        const auto width = GetScalarCodeSize();
+        ByteBuffer scalar(2 * width, allocator_);
+        const auto sum1 = ReadScalarCode(id1, scalar.data);
+        const auto sum2 = ReadScalarCode(id2, scalar.data + width);
+        return ComputeScalarCodesDistance(scalar.data, sum1, scalar.data + width, sum2);
     }
 
     void
@@ -520,12 +583,14 @@ public:
 
     void
     ImportQuantizerModel(StreamReader& reader) {
+        this->ReleaseScalarBuildCache();
         this->quantizer_->Deserialize(reader);
         this->refresh_code_sizes();
     }
 
     void
     InitIO(const IOParamPtr& io_param) override {
+        this->ReleaseScalarBuildCache();
         this->x_bit_cell_->InitIO(SuffixIOParam(io_param, "_onebit"));
         // In hybrid mode (one-bit and supplement use different IO backends)
         // the caller-facing `io_param` is the one-bit IO parameter type and
@@ -537,6 +602,7 @@ public:
 
     void
     InitIO(const IOParamPtr& one_bit_io_param, const IOParamPtr& supplement_io_param) {
+        this->ReleaseScalarBuildCache();
         this->x_bit_cell_->InitIO(SuffixIOParam(one_bit_io_param, "_onebit"));
         if (supplement_io_param != nullptr) {
             // Refresh the recorded supplement type so subsequent
@@ -626,6 +692,7 @@ public:
 
     void
     Deserialize(lvalue_or_rvalue<StreamReader> reader) override {
+        this->ReleaseScalarBuildCache();
         FlattenInterface::Deserialize(reader);
         this->DeserializeSupplementIOType(reader);
         this->x_bit_cell_->Deserialize(reader);
@@ -649,6 +716,7 @@ public:
                                 "Merge rabitq split datacell failed: not match type");
         }
 
+        this->ReleaseScalarBuildCache();
         for (InnerIdType i = 0; i < ptr->total_count_; ++i) {
             ByteBuffer one_bit(one_bit_code_size_, allocator_);
             ByteBuffer supplement(supplement_code_size_, allocator_);
@@ -663,6 +731,7 @@ public:
 
     void
     Move(InnerIdType from, InnerIdType to) override {
+        auto write_lock = this->lock_scalar_build_write(to);
         ByteBuffer one_bit(one_bit_code_size_, allocator_);
         ByteBuffer supplement(supplement_code_size_, allocator_);
         this->x_bit_cell_->Read(from, one_bit.data);
@@ -673,6 +742,7 @@ public:
 
     void
     ShrinkToFit(InnerIdType capacity) override {
+        this->ReleaseScalarBuildCache();
         this->x_bit_cell_->Shrink(capacity);
         this->supplement_cell_->Shrink(capacity);
         this->max_capacity_ = capacity;
@@ -684,6 +754,7 @@ public:
         memory += this->x_bit_cell_->GetMemoryUsage();
         memory += this->supplement_cell_->GetMemoryUsage();
         memory += sizeof(RaBitQuantizer<metric>);
+        memory += this->scalar_build_memory_usage();
         return memory;
     }
 
@@ -795,6 +866,7 @@ private:
         ByteBuffer supplement_code(supplement_code_size_, allocator_);
         this->quantizer_->EncodeOne(vector, full_code.data);
         this->quantizer_->SplitCode(full_code.data, one_bit_code.data, supplement_code.data);
+        auto write_lock = this->lock_scalar_build_write(idx);
         this->x_bit_cell_->Write(one_bit_code.data, idx);
         this->supplement_cell_->Write(supplement_code.data, idx);
     }

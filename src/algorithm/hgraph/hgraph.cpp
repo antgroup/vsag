@@ -28,6 +28,7 @@
 #include "common.h"
 #include "datacell/code_slot_flatten_adapter.h"
 #include "datacell/flatten_interface.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell.h"
 #include "dataset_impl.h"
 #include "hgraph_storage_state.h"
@@ -597,6 +598,10 @@ HGraph::SetImmutable() {
     if (this->mci_parameters_.enabled) {
         mci_mutation_lock.lock();
         this->storage_state_->FlushPendingMCISingleAdds(*this);
+        if (auto* split = dynamic_cast<RaBitQSplitDataCellBase*>(basic_flatten_codes_.get())) {
+            split->ReleaseScalarBuildCache();
+            this->mark_memory_usage_dirty();
+        }
     }
     std::scoped_lock<std::shared_mutex> add_lock(this->add_mutex_);
     if (this->immutable_.load(std::memory_order_acquire)) {
@@ -658,6 +663,8 @@ HGraph::GetStats() const {
     if (this->mci_cliques_ != nullptr) {
         const auto mci_stats = this->mci_cliques_->CollectStats(this->total_count_.load());
         stats["mci_has_index"].SetBool(mci_stats.has_index);
+        stats["mci_add_candidate_reuse_count"].SetUint64(
+            this->storage_state_->mci_add_candidate_reuse_count_.load(std::memory_order_relaxed));
         stats["mci_total_nodes"].SetInt(static_cast<int64_t>(mci_stats.total_nodes));
         stats["mci_covered_nodes"].SetInt(static_cast<int64_t>(mci_stats.covered_nodes));
         stats["mci_covered_node_ratio"].SetFloat(static_cast<float>(mci_stats.covered_node_ratio));

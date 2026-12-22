@@ -1,7 +1,7 @@
 # RaBitQ x+y Split
 
 RaBitQ x+y split is an HGraph storage and search mode for low-bit base codes.
-Each vector is divided into two records:
+HGraph stores two records per vector and reads them in stages during low-bit search.
 
 - `x` filter bits are read during graph traversal and lower-bound filtering.
 - `y` supplement bits are fetched only for candidates that reach reorder.
@@ -45,6 +45,8 @@ The relevant parameters are:
 | `rabitq_bits_per_dim_precise` | `y`, the number of supplement bits fetched during reorder. |
 | `rabitq_bits_per_dim_query` | Must be `32` for split storage. |
 | `rabitq_error_rate` | Default positive multiplier applied to the lower-bound error term. |
+| `fast_encode_rabitq` | Defaults to `true`. Uses CAQ to select the complete `x+y` bit code before splitting it. Set to `false` to use the original RaBitQ encoder. |
+| `fast_encode_rabitq_rounds` | Maximum CAQ adjustment rounds, from 1 to 32. Defaults to 6. CAQ stops early when no coordinate changes. |
 | `use_reorder` | Should be `true` so candidates are ranked with the `x+y` distance. |
 
 The constraints are:
@@ -83,6 +85,33 @@ Set `rabitq_one_bit_search: true` and `enable_reorder: true`. For queries
 routed to MCI, also set `use_mci: true` and `mci_use_memory_quantization: true`.
 With `enable_reorder: false`, both return x-bit scores. An explicitly selected
 exact brute-force scan uses its configured full-precision storage.
+
+## Incremental Add
+
+In 1.0, split RaBitQ supports incremental `Add()` with `store_raw_vector: false`.
+For a stream, call `Train(sample)` on the empty index with a representative sample
+before the first single-row `Add()`. Training inserts no rows. Add every vector
+you want to index, including any sampled rows.
+
+Without raw vectors, HGraph computes pairwise distances from both vectors' full
+`x+y` codes. For `3+5`, this uses all eight bits per dimension. Insertion can
+read disk-backed supplements even when queries defer those reads to reorder.
+With `store_raw_vector: true`, HGraph keeps using raw vectors for these comparisons.
+Non-split RaBitQ without a separate reorder store still requires raw vectors to
+add to a nonempty index.
+
+With MCI enabled, eligible in-memory single-row inserts automatically reuse the
+bottom-layer candidates before edge pruning. If the pool is too small after filtering,
+MCI falls back to a separate KNN search. Local maximality is checked against the
+entire selected pool at the same radius.
+
+For faster graph insertion, set `mci_rabitq_scalar_cache` to `true` in `index_param`.
+It defaults to `false`. On the reuse path, the new point and stored points are both
+scored using full integer codes during graph insertion and pruning. This may change
+edges and clique membership. Recheck retrieval quality on your data. Ordinary queries
+continue to use the packed records. The cache grows on demand, using roughly one
+byte per encoded dimension per point plus metadata. It is excluded from snapshots,
+starts empty on reload and is released by `SetImmutable()`.
 
 ## Search pipeline
 

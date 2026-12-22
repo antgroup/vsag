@@ -16,6 +16,7 @@
 #include "rabitq_quantizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -23,10 +24,12 @@
 #include <utility>
 
 #include "impl/transform/transformer_headers.h"
+#include "quantization/caq_encoder.h"
 #include "simd/fp32_simd.h"
 #include "simd/normalize.h"
 #include "simd/rabitq_simd.h"
 #include "typing.h"
+#include "utils/byte_buffer.h"
 #include "utils/util_functions.h"
 
 namespace vsag {
@@ -41,7 +44,9 @@ RaBitQuantizer<metric>::RaBitQuantizer(int dim,
                                        Allocator* allocator,
                                        std::string rabitq_version,
                                        float rabitq_error_rate,
-                                       uint64_t num_bits_per_dim_filter)
+                                       uint64_t num_bits_per_dim_filter,
+                                       bool fast_encode_rabitq,
+                                       uint64_t fast_encode_rabitq_rounds)
     : Quantizer<RaBitQuantizer<metric>>(dim, allocator) {
     // dim
     use_mrq_ = use_mrq;
@@ -86,6 +91,16 @@ RaBitQuantizer<metric>::RaBitQuantizer(int dim,
     inv_sqrt_d_ = 1.0F / sqrt(this->dim_);
     rabitq_version_ = std::move(rabitq_version);
     rabitq_error_rate_ = rabitq_error_rate;
+    fast_encode_rabitq_ = fast_encode_rabitq;
+    fast_encode_rabitq_rounds_ = fast_encode_rabitq_rounds;
+    if (fast_encode_rabitq_rounds_ < RaBitQuantizerParameter::MIN_FAST_ENCODE_RABITQ_ROUNDS or
+        fast_encode_rabitq_rounds_ > RaBitQuantizerParameter::MAX_FAST_ENCODE_RABITQ_ROUNDS) {
+        throw VsagException(ErrorType::INVALID_ARGUMENT,
+                            fmt::format("fast_encode_rabitq_rounds must be in [{}, {}], but got {}",
+                                        RaBitQuantizerParameter::MIN_FAST_ENCODE_RABITQ_ROUNDS,
+                                        RaBitQuantizerParameter::MAX_FAST_ENCODE_RABITQ_ROUNDS,
+                                        fast_encode_rabitq_rounds_));
+    }
 
     // base code layout
     uint64_t align_size = std::max(std::max(sizeof(error_type), sizeof(norm_type)), sizeof(float));
@@ -189,7 +204,9 @@ RaBitQuantizer<metric>::RaBitQuantizer(const RaBitQuantizerParamPtr& param,
                              common_param.allocator_.get(),
                              param->rabitq_version_,
                              param->rabitq_error_rate_,
-                             param->num_bits_per_dim_filter_){};
+                             param->num_bits_per_dim_filter_,
+                             param->fast_encode_rabitq_,
+                             param->fast_encode_rabitq_rounds_){};
 
 template <MetricType metric>
 RaBitQuantizer<metric>::RaBitQuantizer(const QuantizerParamPtr& param,
@@ -585,6 +602,13 @@ RaBitQuantizer<metric>::EncodeExtendRaBitQ(const float* o_prime,
 }
 
 template <MetricType metric>
+void
+RaBitQuantizer<metric>::FastEncodeRaBitQ(const float* o_prime, uint8_t* code, float& y_norm) const {
+    y_norm = CodeAdjustmentQuantize(
+        o_prime, this->dim_, num_bits_per_dim_base_, code, fast_encode_rabitq_rounds_);
+}
+
+template <MetricType metric>
 bool
 RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
     // 0. init
@@ -625,7 +649,11 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
         float norm_code = 0;
 
         Vector<uint8_t> scalar_codes(this->dim_, 0, this->allocator_);
-        EncodeExtendRaBitQ(normed_data.data(), scalar_codes.data(), norm_code);
+        if (fast_encode_rabitq_) {
+            FastEncodeRaBitQ(normed_data.data(), scalar_codes.data(), norm_code);
+        } else {
+            EncodeExtendRaBitQ(normed_data.data(), scalar_codes.data(), norm_code);
+        }
         norm_type filter_norm_code = norm_code;
         if (SupportSplitCodeStorage() and HasMultiBitFilter()) {
             filter_norm_code =
@@ -730,21 +758,32 @@ RaBitQuantizer<metric>::DecodeOneImpl(const uint8_t* codes, float* data) {
     Vector<float> normed_data(this->dim_, 0, this->allocator_);
     Vector<float> transformed_data(this->dim_, 0, this->allocator_);
 
-    // 2. decode with BQ
+    // MCI may need a query for an existing row when rebuilding its candidate
+    // graph without source vectors. Reconstruct the full split direction.
     if (num_bits_per_dim_base_ == 1) {
         for (uint64_t d = 0; d < this->dim_; ++d) {
             bool bit = ((codes[d / 8] >> (d % 8)) & 1) != 0;
             normed_data[d] = bit ? inv_sqrt_d_ : -inv_sqrt_d_;
         }
+    } else if (SupportSplitCodeStorage()) {
+        ByteBuffer scalar(GetScalarCodeSize(), this->allocator_);
+        UnpackScalarCode(codes, scalar.data);
+        norm_type norm_code = 0;
+        memcpy(&norm_code, codes + offset_norm_code_, sizeof(norm_code));
+        if (norm_code > 0.0F) {
+            const float center = 0.5F * static_cast<float>((1U << num_bits_per_dim_base_) - 1U);
+            for (uint64_t d = 0; d < this->dim_; ++d) {
+                normed_data[d] = (static_cast<float>(scalar.data[d]) - center) / norm_code;
+            }
+        }
     } else {
         return false;
     }
     // 3. inverse normalize
-    InverseNormalizeWithCentroid(normed_data.data(),
-                                 centroid_.data(),
-                                 transformed_data.data(),
-                                 this->dim_,
-                                 *(norm_type*)(codes + offset_norm_));
+    norm_type norm = 0;
+    memcpy(&norm, codes + offset_norm_, sizeof(norm));
+    InverseNormalizeWithCentroid(
+        normed_data.data(), centroid_.data(), transformed_data.data(), this->dim_, norm);
     // 4. inverse random projection
     // Note that the value may be much different between original since inv_sqrt_d is small
     rom_->InverseTransform(transformed_data.data(), data);
@@ -1608,11 +1647,160 @@ RaBitQuantizer<metric>::ComputeQueryBaseImpl(const uint8_t* query_codes,
     return result;
 }
 
+namespace {
+
+struct scalar_unpack_entry {
+    std::array<uint8_t, 8> lanes{};
+    uint8_t population{0};
+};
+
+constexpr std::array<scalar_unpack_entry, 256>
+make_scalar_unpack_table() {
+    std::array<scalar_unpack_entry, 256> table{};
+    for (uint64_t value = 0; value < table.size(); ++value) {
+        for (uint64_t lane = 0; lane < 8; ++lane) {
+            const auto bit = static_cast<uint8_t>((value >> lane) & 1U);
+            table[value].lanes[lane] = bit;
+            table[value].population += bit;
+        }
+    }
+    return table;
+}
+
+constexpr auto SCALAR_UNPACK_TABLE = make_scalar_unpack_table();
+
+}  // namespace
+
+template <MetricType metric>
+uint64_t
+RaBitQuantizer<metric>::GetScalarCodeSize() const {
+    return this->dim_ + this->code_size_ - CodeMetaOffset();
+}
+
+template <MetricType metric>
+uint64_t
+RaBitQuantizer<metric>::UnpackScalarCode(const uint8_t* codes, uint8_t* scalar_code) const {
+    if (not SupportSplitCodeStorage() or num_bits_per_dim_base_ > 8) {
+        throw VsagException(ErrorType::INTERNAL_ERROR,
+                            "building the index is not supported using RabbitQ alone");
+    }
+    std::array<const uint8_t*, 8> stored_planes{};
+    for (uint32_t bit = 0; bit < num_bits_per_dim_base_; ++bit) {
+        stored_planes[bit] = GetStoredPlane(codes + offset_code_, bit, PlaneBytes());
+    }
+    uint64_t code_sum = 0;
+    uint64_t d = 0;
+    for (; d + 8 <= this->dim_; d += 8) {
+        uint64_t packed_lanes = 0;
+        for (uint32_t bit = 0; bit < num_bits_per_dim_base_; ++bit) {
+            const auto& entry = SCALAR_UNPACK_TABLE[stored_planes[bit][d >> 3]];
+            uint64_t expanded = 0;
+            // Each byte is 0 or 1, so shifting cannot carry into an adjacent lane. Byte copies
+            // preserve dimension order on either endianness and avoid unaligned/aliasing loads.
+            memcpy(&expanded, entry.lanes.data(), sizeof(expanded));
+            packed_lanes |= expanded << bit;
+            code_sum += static_cast<uint64_t>(entry.population) << bit;
+        }
+        memcpy(scalar_code + d, &packed_lanes, sizeof(packed_lanes));
+    }
+    for (; d < this->dim_; ++d) {
+        const uint64_t byte_idx = d >> 3;
+        const auto bit_shift = static_cast<uint32_t>(d & 7);
+        uint8_t value = 0;
+        for (uint32_t bit = 0; bit < num_bits_per_dim_base_; ++bit) {
+            value |=
+                static_cast<uint8_t>(((stored_planes[bit][byte_idx] >> bit_shift) & 1U) << bit);
+        }
+        scalar_code[d] = value;
+        code_sum += value;
+    }
+    memcpy(scalar_code + this->dim_, codes + CodeMetaOffset(), this->code_size_ - CodeMetaOffset());
+    return code_sum;
+}
+
+template <MetricType metric>
+float
+RaBitQuantizer<metric>::ComputeScalarCodesDistance(const uint8_t* scalar_code1,
+                                                   uint64_t code_sum1,
+                                                   const uint8_t* scalar_code2,
+                                                   uint64_t code_sum2) const {
+    const uint64_t raw_dot = RaBitQCodeCodeIP(scalar_code1, scalar_code2, this->dim_);
+    const auto max_code = static_cast<double>((1U << num_bits_per_dim_base_) - 1U);
+    const double centered_dot = static_cast<double>(raw_dot) -
+                                0.5 * max_code * static_cast<double>(code_sum1 + code_sum2) +
+                                0.25 * static_cast<double>(this->dim_) * max_code * max_code;
+
+    const auto* metadata1 = scalar_code1 + this->dim_;
+    const auto* metadata2 = scalar_code2 + this->dim_;
+    auto metadata_field = [&](const uint8_t* metadata, uint64_t full_code_offset) {
+        return metadata + (full_code_offset - CodeMetaOffset());
+    };
+
+    norm_type norm_code1 = 0;
+    norm_type norm_code2 = 0;
+    if (num_bits_per_dim_base_ == 1) {
+        norm_code1 = norm_code2 = 0.5F * std::sqrt(static_cast<float>(this->dim_));
+    } else {
+        memcpy(&norm_code1, metadata_field(metadata1, offset_norm_code_), sizeof(norm_code1));
+        memcpy(&norm_code2, metadata_field(metadata2, offset_norm_code_), sizeof(norm_code2));
+    }
+    float code_ip = 0.0F;
+    if (norm_code1 > 0.0F and norm_code2 > 0.0F) {
+        code_ip = std::clamp(
+            static_cast<float>(centered_dot / (static_cast<double>(norm_code1) * norm_code2)),
+            -1.0F,
+            1.0F);
+    }
+
+    norm_type norm1 = 0;
+    norm_type norm2 = 0;
+    memcpy(&norm1, metadata_field(metadata1, offset_norm_), sizeof(norm1));
+    memcpy(&norm2, metadata_field(metadata2, offset_norm_), sizeof(norm2));
+    // Fix the evaluation order even when fast-math reassociates the L2 expression.
+    float result = l2_ube(std::min(norm1, norm2), std::max(norm1, norm2), code_ip);
+    if (pca_dim_ != original_dim_ and use_mrq_) {
+        norm_type mrq_norm1 = 0;
+        norm_type mrq_norm2 = 0;
+        memcpy(&mrq_norm1, metadata_field(metadata1, offset_mrq_norm_), sizeof(mrq_norm1));
+        memcpy(&mrq_norm2, metadata_field(metadata2, offset_mrq_norm_), sizeof(mrq_norm2));
+        result += mrq_norm1 + mrq_norm2;
+    }
+
+    if constexpr (metric == MetricType::METRIC_TYPE_IP or
+                  metric == MetricType::METRIC_TYPE_COSINE) {
+        norm_type raw_norm1 = 0;
+        norm_type raw_norm2 = 0;
+        memcpy(&raw_norm1, metadata_field(metadata1, offset_raw_norm_), sizeof(raw_norm1));
+        memcpy(&raw_norm2, metadata_field(metadata2, offset_raw_norm_), sizeof(raw_norm2));
+        if (metric == MetricType::METRIC_TYPE_IP
+                ? (raw_norm1 == 0.0F or raw_norm2 == 0.0F)
+                : (is_approx_zero(raw_norm1) or is_approx_zero(raw_norm2))) {
+            return 1.0F;
+        }
+        if (raw_norm1 > raw_norm2) {
+            std::swap(raw_norm1, raw_norm2);
+        }
+        const float inner_product = (raw_norm1 * raw_norm1 + raw_norm2 * raw_norm2 - result) * 0.5F;
+        if constexpr (metric == MetricType::METRIC_TYPE_COSINE) {
+            return 1.0F - inner_product / (raw_norm1 * raw_norm2);
+        }
+        return 1.0F - inner_product;
+    }
+    return result;
+}
+
 template <MetricType metric>
 float
 RaBitQuantizer<metric>::ComputeImpl(const uint8_t* codes1, const uint8_t* codes2) const {
-    throw VsagException(ErrorType::INTERNAL_ERROR,
-                        "building the index is not supported using RabbitQ alone");
+    if (not SupportSplitCodeStorage()) {
+        throw VsagException(ErrorType::INTERNAL_ERROR,
+                            "building the index is not supported using RabbitQ alone");
+    }
+    const auto width = GetScalarCodeSize();
+    ByteBuffer scalar(2 * width, this->allocator_);
+    const auto sum1 = UnpackScalarCode(codes1, scalar.data);
+    const auto sum2 = UnpackScalarCode(codes2, scalar.data + width);
+    return ComputeScalarCodesDistance(scalar.data, sum1, scalar.data + width, sum2);
 }
 
 template <MetricType metric>

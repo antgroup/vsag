@@ -599,6 +599,48 @@ TEST_CASE("HGraph Add exact duplicate keeps duplicate label searchable",
                       duplicate_id[0]) != restored_returned_ids.end());
 }
 
+TEST_CASE("HGraph can extend a split RaBitQ build without keeping raw vectors",
+          "[ut][hgraph][add][rabitq_pair]") {
+    BlockSizeLimitGuard block_size(512 * 1024);
+    constexpr int64_t dim = 64;
+    const bool split = GENERATE(false, true);
+    auto params = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "rabitq",
+        "rabitq_bits_per_dim_base": 3,
+        "store_raw_vector": false,
+        "graph_type": "nsw",
+        "max_degree": 8,
+        "ef_construction": 32,
+        "build_thread_count": 1
+    })");
+    if (split) {
+        params["precise_quantization_type"].SetString("rabitq");
+        params["rabitq_bits_per_dim_precise"].SetInt(5);
+        params["use_reorder"].SetBool(true);
+    }
+    auto index = MakeHGraphIndex(params, MakeCommonParam(dim));
+    std::vector<int64_t> ids{0, 1, 2, 3};
+    std::vector<float> vectors(ids.size() * dim, 0.0F);
+    for (uint64_t i = 0; i < ids.size(); ++i) {
+        vectors[i * dim + i] = 1.0F;
+    }
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, ids.size())).has_value());
+    std::vector<int64_t> extra_ids{4, 5};
+    std::vector<float> extra(2 * dim, 0.0F);
+    extra[4] = 1.0F;
+    extra[dim + 5] = 1.0F;
+    auto added = index->Add(MakeFloatDataset(extra, extra_ids, dim, extra_ids.size()));
+    if (split) {
+        REQUIRE(added.has_value());
+        REQUIRE(added.value().empty());
+        REQUIRE(index->GetNumElements() == 6);
+    } else {
+        REQUIRE_FALSE(added.has_value());
+        REQUIRE(added.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(index->GetNumElements() == 4);
+    }
+}
+
 TEST_CASE("HGraph RabitQ Build exact duplicate with temporary read codes",
           "[ut][hgraph][duplicate][add]") {
     BlockSizeLimitGuard default_block_size(512 * 1024);

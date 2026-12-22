@@ -399,6 +399,28 @@ TEST_CASE("HGraph MCI single Add degree overrides the adaptive policy",
     REQUIRE_THROWS(parse());
 }
 
+TEST_CASE("HGraph Split scalar cache is opt-in and snapshot compatible",
+          "[ut][HGraphParameter][mci][mci_split_add]") {
+    auto json = vsag::JsonType::Parse(R"({"base_quantization_type":"rabitq","graph_type":"nsw",
+        "max_degree":32,"ef_construction":100,"use_mci":true,"use_reorder":true,
+        "precise_quantization_type":"rabitq","rabitq_bits_per_dim_base":3,
+        "rabitq_bits_per_dim_precise":5,"store_raw_vector":false})");
+    vsag::IndexCommonParam common;
+    common.dim_ = 64;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    auto parse = [&]() {
+        return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(json, common));
+    };
+    const auto disabled = parse();
+    REQUIRE_FALSE(disabled->mci_parameters.rabitq_scalar_cache);
+    json["mci_rabitq_scalar_cache"].SetBool(true);
+    const vsag::HGraphParameter enabled(parse()->ToJson());
+    REQUIRE(enabled.mci_parameters.rabitq_scalar_cache);
+    REQUIRE(enabled.CheckCompatibility(disabled));
+}
+
 TEST_CASE("HGraph configures whole-clique retirement as an optional maintenance policy",
           "[ut][HGraphParameter][mci][clique_retirement]") {
     auto json = vsag::JsonType::Parse(R"({"base_quantization_type":"fp32","graph_type":"nsw",
@@ -888,6 +910,8 @@ TEST_CASE("HGraph maps RaBitQ x+y split params", "[ut][HGraphParameter]") {
         "base_supplement_file_path": "/tmp/vsag_rabitq_split_supplement",
         "rabitq_bits_per_dim_base": 3,
         "rabitq_bits_per_dim_precise": 5,
+        "fast_encode_rabitq": false,
+        "fast_encode_rabitq_rounds": 4,
         "graph_io_type": "block_memory_io",
         "graph_storage_type": "flat",
         "graph_type": "nsw",
@@ -918,6 +942,8 @@ TEST_CASE("HGraph maps RaBitQ x+y split params", "[ut][HGraphParameter]") {
     REQUIRE(base_json["quantization_params"]["rabitq_version"].GetString() == std::string("split"));
     REQUIRE(base_json["quantization_params"]["rabitq_bits_per_dim_base"].GetInt() == 8);
     REQUIRE(base_json["quantization_params"]["rabitq_bits_per_dim_filter"].GetInt() == 3);
+    REQUIRE_FALSE(base_json["quantization_params"]["fast_encode_rabitq"].GetBool());
+    REQUIRE(base_json["quantization_params"]["fast_encode_rabitq_rounds"].GetInt() == 4);
     REQUIRE(typed_param->reorder_source == std::string("base"));
 }
 
@@ -948,6 +974,8 @@ TEST_CASE("HGraph maps RaBitQ without y bits to standard RaBitQ", "[ut][HGraphPa
     REQUIRE(base_json["quantization_params"]["rabitq_version"].GetString() ==
             std::string("standard"));
     REQUIRE(base_json["quantization_params"]["rabitq_bits_per_dim_base"].GetInt() == 3);
+    REQUIRE(base_json["quantization_params"]["fast_encode_rabitq"].GetBool());
+    REQUIRE(base_json["quantization_params"]["fast_encode_rabitq_rounds"].GetInt() == 6);
 }
 
 TEST_CASE("HGraph maps mrle_dim external parameter", "[ut][HGraphParameter]") {
@@ -1102,4 +1130,32 @@ TEST_CASE("HGraph rejects deduplicate_storage with force remove", "[ut][HGraphPa
     common_param.dim_ = 128;
     common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
     REQUIRE_THROWS(vsag::HGraph::CheckAndMappingExternalParam(param, common_param));
+}
+
+TEST_CASE("HGraph maps fast RaBitQ to base and precise quantizers", "[ut][HGraphParameter]") {
+    auto param = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "rabitq",
+        "precise_quantization_type": "rabitq",
+        "rabitq_bits_per_dim_base": 4,
+        "fast_encode_rabitq": false,
+        "fast_encode_rabitq_rounds": 9,
+        "use_reorder": true,
+        "reorder_source": "precise"
+    })");
+
+    vsag::IndexCommonParam common_param;
+    common_param.dim_ = 128;
+    common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    auto mapped = vsag::HGraph::CheckAndMappingExternalParam(param, common_param);
+    auto typed_param = std::dynamic_pointer_cast<vsag::HGraphParameter>(mapped);
+
+    REQUIRE(typed_param != nullptr);
+    REQUIRE(typed_param->base_codes_param != nullptr);
+    REQUIRE(typed_param->precise_codes_param != nullptr);
+    const auto base_json = typed_param->base_codes_param->ToJson();
+    const auto precise_json = typed_param->precise_codes_param->ToJson();
+    REQUIRE_FALSE(base_json["quantization_params"]["fast_encode_rabitq"].GetBool());
+    REQUIRE(base_json["quantization_params"]["fast_encode_rabitq_rounds"].GetInt() == 9);
+    REQUIRE_FALSE(precise_json["quantization_params"]["fast_encode_rabitq"].GetBool());
+    REQUIRE(precise_json["quantization_params"]["fast_encode_rabitq_rounds"].GetInt() == 9);
 }

@@ -27,7 +27,9 @@
 #include "../mci/mci_coverage.h"
 #include "../mci/mci_local_builder.h"
 #include "../mci/mci_seed_clique.h"
+#include "datacell/code_slot_flatten_adapter.h"
 #include "datacell/graph_interface.h"
+#include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell_parameter.h"
 #include "hgraph.h"
 #include "hgraph_storage_state.h"
@@ -1069,7 +1071,13 @@ HGraph::build_mci_clique_index(const void* vectors) {
     Vector<Vector<float>> decoded_queries(this->allocator_);
     const float* contiguous_vectors = nullptr;
     uint64_t contiguous_stride = 0;
-    if (use_hgraph_knng) {
+    // When bootstrapping from a single Add, all live peers fit in the pool.
+    // Split codes can score them directly without reconstructing a query.
+    const bool all_split_peers = use_hgraph_knng and vectors == nullptr and
+                                 total - 1 <= mci_parameters_.mcs and
+                                 dynamic_cast<const RaBitQSplitDataCellBase*>(
+                                     GetCodeSlotPhysicalFlatten(precise_codes).get()) != nullptr;
+    if (use_hgraph_knng and not all_split_peers) {
         if (vectors == nullptr) {
             CHECK_ARGUMENT(this->data_type_ == DataTypes::DATA_TYPE_FLOAT,
                            "hgraph mci requires source vectors for non-float input");
@@ -1084,6 +1092,16 @@ HGraph::build_mci_clique_index(const void* vectors) {
         }
     }
     auto search_neighbors = [&](InnerIdType inner_id, uint64_t worker_id) {
+        if (all_split_peers) {
+            Vector<InnerIdType> neighbors(this->allocator_);
+            neighbors.reserve(total - 1);
+            for (InnerIdType id = 0; id < total; ++id) {
+                if (id != inner_id and not label_table_->IsRemoved(id)) {
+                    neighbors.push_back(id);
+                }
+            }
+            return neighbors;
+        }
         const void* query = nullptr;
         if (vectors != nullptr) {
             if (this->data_type_ == DataTypes::DATA_TYPE_FLOAT) {
