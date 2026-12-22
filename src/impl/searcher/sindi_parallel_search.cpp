@@ -43,21 +43,19 @@ class BudgetedFilter final : public Filter {
 public:
     BudgetedFilter(FilterPtr delegate,
                    SindiParallelState& state,
+                   uint64_t& remaining,
                    SindiSlotStatistics* stats,
                    bool profile_search)
         : delegate_(std::move(delegate)),
           state_(state),
+          remaining_(remaining),
           stats_(stats),
           profile_search_(profile_search) {
     }
     bool
     CheckValid(int64_t id) const override {
-        // Each evaluator is slot-exclusive. Poll the clock at most once per 32 callbacks;
-        // stop propagation and callback permits remain exact on every callback.
-        const bool stopped = (++checks_ % 32 == 0) ? state_.Stopped()
-                                                   : state_.stop.load(std::memory_order_relaxed) !=
-                                                         SindiParallelState::Stop::NONE;
-        if (stopped or not state_.ReserveCallback()) {
+        if (state_.callback_limit != 0 and not state_.ReserveCallback()) {
+            remaining_ = 0;
             return false;
         }
         if (stats_ != nullptr) {
@@ -71,6 +69,7 @@ public:
         // would cause another filter callback to be attempted.
         if (state_.callback_limit != 0 and
             state_.callbacks.load(std::memory_order_relaxed) >= state_.callback_limit) {
+            remaining_ = 0;
             state_.RequestStop(SindiParallelState::Stop::CALLBACK_LIMIT);
         }
         return allowed;
@@ -79,9 +78,9 @@ public:
 private:
     FilterPtr delegate_;
     SindiParallelState& state_;
+    uint64_t& remaining_;
     SindiSlotStatistics* stats_;
     bool profile_search_;
-    mutable uint32_t checks_{0};
 };
 
 // Caller leases can outlive the partition phase (for example during rerank).
@@ -120,17 +119,31 @@ struct Partition {
 };
 
 struct Slot {
-    explicit Slot(const SindiPartitionSearchRequest& request, FilterPtr filter)
+    explicit Slot(const SindiPartitionSearchRequest& request)
         : allocator(SafeAllocator::FactoryDefaultAllocator()),
           computer(std::make_shared<SparseTermComputer>(*request.computer, allocator.get())),
           dists(request.window_size, 0.0F, allocator.get()),
-          context(allocator.get()),
-          filter(std::move(filter)) {
+          context(allocator.get()) {
     }
+
+    void
+    SetFilter(FilterPtr evaluator, SindiParallelState& state, SindiSlotStatistics* stats) {
+        context.profile_work = state.diagnostics != nullptr and state.diagnostics->profile_search;
+        if (evaluator and (state.callback_limit != 0 or stats != nullptr)) {
+            remaining = state.callback_limit;
+            evaluator = std::make_shared<BudgetedFilter>(
+                std::move(evaluator), state, remaining, stats, context.profile_work);
+        }
+        filter = state.map_filter(evaluator);
+    }
+
     std::shared_ptr<Allocator> allocator;
     SparseTermComputerPtr computer;
     Vector<float> dists;
     SindiQueryContext context;
+    // The shared counter grants callback permits. Only this slot writes its local
+    // exhaustion indicator, which the serial candidate loop checks after admission.
+    uint64_t remaining{0};
     FilterPtr filter;
 };
 
@@ -382,17 +395,13 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
             if (fair && i != 0) {
                 continue;
             }
-            FilterPtr filter;
             if (lease) {
                 CHECK_ARGUMENT(lease->evaluators[i] != nullptr, "null parallel evaluator");
-                filter = std::make_shared<BudgetedFilter>(
-                    lease->evaluators[i],
-                    state,
-                    diagnostics != nullptr ? &diagnostics->slots[i] : nullptr,
-                    profile_search);
             }
-            slots[i] = std::make_unique<Slot>(request, state.map_filter(filter));
-            slots[i]->context.profile_work = profile_search;
+            slots[i] = std::make_unique<Slot>(request);
+            slots[i]->SetFilter(lease ? lease->evaluators[i] : nullptr,
+                                state,
+                                diagnostics != nullptr ? &diagnostics->slots[i] : nullptr);
         }
     }
     auto heap_allocator = SafeAllocator::FactoryDefaultAllocator();
@@ -461,21 +470,11 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                 }
                 QueryProfileTimer prepare(profile_search ? &diagnostics->slots[id].prepare_ns
                                                          : nullptr);
-                FilterPtr filter;
-                if (evaluator) {
-                    filter = std::make_shared<BudgetedFilter>(
-                        evaluator,
-                        state,
-                        diagnostics != nullptr ? &diagnostics->slots[id] : nullptr,
-                        profile_search);
-                }
-                auto mapped = state.map_filter(filter);
                 if (!slots[id]) {
-                    slots[id] = std::make_unique<Slot>(request, std::move(mapped));
-                } else {
-                    slots[id]->filter = std::move(mapped);
+                    slots[id] = std::make_unique<Slot>(request);
                 }
-                slots[id]->context.profile_work = profile_search;
+                slots[id]->SetFilter(
+                    evaluator, state, diagnostics != nullptr ? &diagnostics->slots[id] : nullptr);
             }
             auto& slot = *slots[id];
             while (not state.Stopped()) {
@@ -521,30 +520,17 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                     QueryProfileTimer part_timer(profile_search ? &part_stats->wall_ns : nullptr);
                     auto param = request.search;
                     param.ef = part.capacity;
-                    // Unfiltered term-list KNN can poll at window boundaries when there
-                    // is no deadline. An empty callback selects the full-heap fast path.
-                    if (state.user_filter || slot.filter ||
-                        state.deadline != SindiParallelState::Clock::time_point::max() ||
-                        param.distance_threshold || param.reasoning_ctx ||
-                        state.clear_window_scratch || !request.use_term_lists) {
-                        param.scan_cancelled = [&state, checks = uint32_t{0}]() mutable {
-                            // Keep callback stops exact and amortize deadline checks.
-                            return (++checks % 32 == 0)
-                                       ? state.Stopped()
-                                       : state.stop.load(std::memory_order_relaxed) !=
-                                             SindiParallelState::Stop::NONE;
-                        };
-                    }
+                    const auto* remaining =
+                        state.user_filter && state.callback_limit != 0 ? &slot.remaining : nullptr;
                     param.is_inner_id_allowed = slot.filter;
                     const auto end = std::min(part.end, part.cursor + 4);
+                    // Poll the shared stop state between windows, as in serial search.
+                    // A limited filter can still end candidate insertion within a window.
                     while (part.cursor < end and not state.Stopped()) {
                         const auto window = request.windows[part.cursor];
                         const auto offset = window * request.window_size;
                         slot.computer->SetTermPruneEnabled(not request.term_prune_enabled or
                                                            request.term_prune_enabled(window));
-                        if (state.clear_window_scratch) {
-                            slot.context.BeginScratchWindow();
-                        }
                         if (profile_search) {
                             slot.context.scanned_postings = 0;
                         }
@@ -592,7 +578,8 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                                                                          offset,
                                                                          KNN_SEARCH,
                                                                          slot.filter != nullptr,
-                                                                         slot.context);
+                                                                         slot.context,
+                                                                         remaining);
                             } else {
                                 const auto docs = static_cast<uint32_t>(
                                     std::min(request.window_size, request.element_count - offset));
@@ -603,13 +590,9 @@ SearchSindiPartitions(const SindiPartitionSearchRequest& request,
                                                                         param,
                                                                         offset,
                                                                         KNN_SEARCH,
-                                                                        slot.filter != nullptr);
+                                                                        slot.filter != nullptr,
+                                                                        remaining);
                             }
-                        }
-                        if (state.clear_window_scratch) {
-                            QueryProfileTimer clear_timer(profile_search ? &slot_stats->clear_ns
-                                                                         : nullptr);
-                            slot.context.ClearWindowScratch(slot.dists.data(), request.window_size);
                         }
                         if (part_stats != nullptr) {
                             part_stats->candidates = part.heap.size();

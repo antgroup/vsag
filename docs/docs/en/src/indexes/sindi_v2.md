@@ -206,17 +206,20 @@ or quotas. Local truncation and pruning may change results, including ties; seri
 output is a comparator, not ground truth. P1 does not apply R or partitions.
 
 Parallel deadlines cover lock wait, preparation, partition work, merge, rerank and publication.
-Cancellation is cooperative. Submitted tasks drain before errors escape. Callback permits are
-shared across partitions for one invocation; reaching the limit can return partial candidates.
+During candidate selection, workers check the deadline between windows. A slow filter can
+delay cancellation until the current window finishes. Submitted tasks drain before errors
+propagate. When a filter callback limit is set, each call requires a permit from the shared
+budget. Exhausting the budget can stop a window early and return partial candidates.
 Parallel deadline failures return `ErrorType::INTERNAL_ERROR` after draining, with no result
 Dataset. The serial timeout path can still return partial results and set `is_timeout=true` in
 the search statistics; enabling window parallelism changes this timeout result contract.
 
-Per-slot distance scratch is initialized once. Sparse immutable windows then clear only the scanned
-posting IDs, including signed residuals; dense windows retain contiguous full clearing. Windows
-with no matching postings require no extra scratch writes.
+Each slot initializes its distance buffer once. Candidate selection resets scores as it scans
+posting IDs or dense positions, including scores rejected before the heap fills.
+The parallel profile retains `sindi_v2_clear_sum_us` for compatibility and reports zero because
+there is no separate clearing pass.
 
-`profile_search` reports partition wall time, cumulative compute/consume/clear/filter time,
+`profile_search` reports partition wall time, cumulative compute/consume/filter time,
 join wait, merge and rerank read/compute. Cumulative times overlap wall time and must not be added.
 `profile_cpu` reports caller and background-worker CPU. `diagnose_search` hashes bounded candidates
 and results, never full window scratch arrays. All diagnostics default off. `execution_complete`

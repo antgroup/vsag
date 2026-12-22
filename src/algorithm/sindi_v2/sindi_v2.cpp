@@ -987,7 +987,6 @@ SINDIV2::knn_search(const DatasetPtr& query,
     partition_state.planning_topk = threshold.has_value() ? inner_param.ef : inner_param.topk;
     partition_state.callback_limit = search_param.filter_callback_limit;
     partition_state.deadline = execution.deadline;
-    partition_state.clear_window_scratch = true;
     if (partition_eligible and search_param.parallel_rerank_reads) {
         execution.rerank_execution.resources = search_resources_.get();
         if (search_resources_->reads != nullptr) {

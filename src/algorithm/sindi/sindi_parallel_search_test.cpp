@@ -295,8 +295,7 @@ TEST_CASE("SINDI pruned proxy ties remain stable and expose candidate tuning lim
     }
 }
 
-TEST_CASE("SINDI window and posting stop checks retain the same pruned candidates",
-          "[ut][SINDIParallel]") {
+TEST_CASE("SINDI deadlines preserve pruned candidates across windows", "[ut][SINDIParallel]") {
     CandidateDiagnosisData data(2);
     for (uint64_t i = 0; i < data.values.size(); ++i) {
         // Each four-document window fills its two-entry heap, then sees a better

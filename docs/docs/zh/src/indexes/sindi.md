@@ -251,7 +251,7 @@ posting，较宽的范围也会选择更多 window。在启用时间的索引上
 例如，省略 `n_candidate` 时 N=topk，默认倍率2最多提供两个分区和两个实际执行槽位；即使请求P4/P8/P16，也受此限制，window或资源更少时还会进一步降低。topk=100、n_candidate=500、倍率2时，总容量1000，最多十个分区，资源允许时可以运行P4/P8。P是上限，提高P不会自动扩大候选预算。若需要更多分区，应显式增加N或倍率，并同时评估效果和额外计算成本。该分区数与早期压测版本不同，历史P4/P8性能数据不代表当前版本已经复测。
 
 
-并行 KNN 通过两个入口时均保留原调用开始时间，包括等待索引结构锁的耗时；`SearchWithRequest` 委托检索不会重置超时。并行候选插入循环会检查共享停止条件，即使剩余分数不会再触发 Filter 回调也能退出；最后一次获准回调的结果先完成处理再停止。未启用扫描取消时仍采用原有特化循环。
+并行 KNN 通过两个入口时均保留原调用开始时间，包括等待索引结构锁的耗时；`SearchWithRequest` 委托检索不会重置超时。筛选候选时，工作线程在窗口之间检查超时。已开始的窗口可能在超时后才处理完，过滤回调耗时较长时尤其明显。过滤次数达到上限时，线程处理完最后一次获准回调的结果即可在窗口内停止。
 
 ### 并行候选质量与调参
 
@@ -274,7 +274,7 @@ posting，较宽的范围也会选择更多 window。在启用时间的索引上
 
 CPU 准入根据进程的 cgroup membership 和挂载信息定位 v1/v2 层级，取可见祖先中可读取 CPU 配额的最小值。查询池配置是初始化快照，不是整个服务的 CPU 限流或动态扩缩容策略。
 
-并行结果统计提供 `sindi_requested_slots`、`sindi_granted_slots`、`sindi_filter_slots`（首次 Filter 租约容量）、`sindi_cpu_slots`、`sindi_worker_limit`、`sindi_partitions`、`sindi_candidate_capacity`、`sindi_n_candidate`、`sindi_windows_processed`、`sindi_execution_complete` 和 `sindi_stop_reason`。既有 `complete` 表示距离计数覆盖是否完整，存在未计数的近似计算时为 false，不表示窗口计划没有执行完。deadline 和 worker 异常仍在回收所有任务后返回错误；deadline 在窗口边界和每 32 次 Filter 回调协作检查，callback permit 上限逐回调精确检查。
+并行结果统计提供 `sindi_requested_slots`、`sindi_granted_slots`、`sindi_filter_slots`（首次 Filter 租约容量）、`sindi_cpu_slots`、`sindi_worker_limit`、`sindi_partitions`、`sindi_candidate_capacity`、`sindi_n_candidate`、`sindi_windows_processed`、`sindi_execution_complete` 和 `sindi_stop_reason`。既有 `complete` 表示距离计数覆盖是否完整，存在未计数的近似计算时为 false，不表示窗口计划没有执行完。deadline 和 worker 异常仍在回收所有任务后返回错误。设置过滤次数上限后，每次调用过滤器前都要从共享预算中取得一个名额。
 
 成功的并行结果中，`sindi_stop_reason` 为 `none` 或 `callback_limit`。deadline 和 worker 错误不返回结果 Dataset，因此不能依赖结果统计读取失败时的内部 stop 状态。原串行超时路径仍可返回部分结果并设置 `is_timeout=true`；并行 deadline 在回收 worker 后以 `ErrorType::INTERNAL_ERROR` 和包含 deadline 的消息返回错误。`VSAG_SINDI_MAX_CANDIDATES` 仅接受无符号十进制数字，且须落在正 uint32 范围。
 
