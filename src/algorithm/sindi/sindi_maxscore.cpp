@@ -96,10 +96,10 @@ SindiMaxScore::SearchWindow(uint32_t window,
     // double-precision sums to its cutoff and retain ties for ID ordering.
     const double cutoff = std::nextafter(threshold, 0.0F);
     double remaining = 0;
-    for (auto it = terms_.rbegin(); it != terms_.rend(); ++it) {
-        it->remaining = remaining;
-        remaining += it->bound;
-    }
+    std::for_each(terms_.rbegin(), terms_.rend(), [&remaining](Term& term) {
+        term.remaining = remaining;
+        remaining += term.bound;
+    });
     if (remaining < cutoff) {
         return false;
     }

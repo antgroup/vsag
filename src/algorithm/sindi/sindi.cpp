@@ -793,9 +793,15 @@ SINDI::knn_search_impl(const DatasetPtr& query,
         const bool valid_k =
             k > 0 and k <= std::numeric_limits<int64_t>::max() / SPARSE_AMPLIFICATION_FACTOR;
         CHECK_ARGUMENT(valid_k, "invalid SINDI MaxScore k");
+        // Validate every original weight before remapping can drop unknown terms.
+        // Keep the input contract independent of remapping and never read packed halves as floats.
+        const bool float_weights =
+            data_type_ == DataTypes::DATA_TYPE_SPARSE or data_type_ == DataTypes::DATA_TYPE_FLOAT;
+        CHECK_ARGUMENT(float_weights, "SINDI MaxScore requires FP32 query weights");
         for (uint32_t i = 0; i < sparse_query.len_; ++i) {
             const auto weight = sparse_query.vals_[i];
-            CHECK_ARGUMENT(std::isfinite(weight) and weight >= 0,
+            const bool valid_weight = std::isfinite(weight) and weight >= 0;
+            CHECK_ARGUMENT(valid_weight,
                            "SINDI MaxScore requires finite nonnegative query weights");
         }
     }

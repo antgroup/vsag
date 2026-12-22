@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <cmath>
 #include <cstring>
 #include <future>
@@ -2930,6 +2931,7 @@ TEST_CASE("SINDI MaxScore shares value postings across queries and snapshots",
     IndexCommonParam common;
     common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
     common.metric_ = MetricType::METRIC_TYPE_IP;
+    common.data_type_ = DataTypes::DATA_TYPE_SPARSE;
     common.dim_ = 3;
     auto param = std::make_shared<SINDIParameter>();
     param->term_id_limit = 16;
@@ -2957,7 +2959,10 @@ TEST_CASE("SINDI MaxScore shares value postings across queries and snapshots",
     labels.insert(labels.begin() + 3, param->window_size - 3, 0);
     std::iota(labels.begin() + 3, labels.begin() + param->window_size, 100);
     auto base = Dataset::Make();
-    base->NumElements(docs.size())->Ids(labels.data())->SparseVectors(docs.data())->Owner(false);
+    base->NumElements(static_cast<int64_t>(docs.size()))
+        ->Ids(labels.data())
+        ->SparseVectors(docs.data())
+        ->Owner(false);
     SINDI index(param, common);
     REQUIRE(index.Build(base).empty());
 
@@ -2966,7 +2971,19 @@ TEST_CASE("SINDI MaxScore shares value postings across queries and snapshots",
     SparseVector q{4, ids, weights};
     auto query = Dataset::Make();
     query->NumElements(1)->SparseVectors(&q)->Owner(false);
-    const auto maxscore = R"({"sindi":{"algorithm":"maxscore"}})";
+    // A zero budget expires after the first window, before the global winner (19).
+    const auto partial =
+        index.KnnSearch(query, 1, R"({"sindi":{"algorithm":"maxscore","timeout_ms":0}})", nullptr);
+    REQUIRE(partial->GetDim() == 1);
+    REQUIRE(partial->GetIds()[0] == 40);
+    REQUIRE_THROWS_WITH(
+        index.KnnSearch(
+            query,
+            1,
+            R"({"sindi":{"algorithm":"maxscore","window_parallelism":2,"timeout_ms":1}})",
+            nullptr),
+        "SINDI MaxScore requires serial search");
+    const auto* const maxscore = R"({"sindi":{"algorithm":"maxscore"}})";
     const auto check = [&](SINDI& data) {
         auto result = data.KnnSearch(query, 1, maxscore, nullptr);
         REQUIRE(result->GetDim() == 1);
@@ -3006,9 +3023,9 @@ TEST_CASE("SINDI MaxScore shares value postings across queries and snapshots",
     const auto filtered = restored.SearchWithRequest(request);
     REQUIRE(filtered->GetDim() == 1);
     REQUIRE(filtered->GetIds()[0] == 33);
-    const auto threshold = R"({"threshold":-4.5,"sindi":{"algorithm":"maxscore"}})";
+    const auto* const threshold = R"({"threshold":-4.5,"sindi":{"algorithm":"maxscore"}})";
     REQUIRE(index.KnnSearch(query, 7, threshold, nullptr)->GetDim() == 2);
-    const auto limited = R"({"sindi":{"algorithm":"maxscore","filter_callback_limit":2}})";
+    const auto* const limited = R"({"sindi":{"algorithm":"maxscore","filter_callback_limit":2}})";
     auto reject = std::make_shared<CountingFilter>(-1);
     REQUIRE(index.KnnSearch(query, 2, limited, reject)->GetDim() == 0);
     REQUIRE(reject->Count() == 2);
@@ -3071,7 +3088,7 @@ TEST_CASE("SINDI MaxScore matches exhaustive weighted top-k", "[ut][SINDI][MaxSc
         for (auto& weight : weights) {
             weight = static_cast<float>(random() % 16) / 8;
         }
-        const auto filter = round % 2 ? std::make_shared<MockFilter>() : nullptr;
+        const auto filter = round % 2 != 0 ? std::make_shared<MockFilter>() : nullptr;
         std::vector<std::pair<float, int64_t>> truth;
         for (uint32_t i = 0; i < count; ++i) {
             if (filter and not filter->CheckValid(labels[i])) {
@@ -3090,7 +3107,7 @@ TEST_CASE("SINDI MaxScore matches exhaustive weighted top-k", "[ut][SINDI][MaxSc
             CAPTURE(round, k, param->immutable);
             auto result =
                 index.KnnSearch(query, k, R"({"sindi":{"algorithm":"maxscore"}})", filter);
-            const auto size = std::min<int64_t>(k, truth.size());
+            const auto size = std::min<int64_t>(k, static_cast<int64_t>(truth.size()));
             REQUIRE(result->GetDim() == size);
             for (int64_t i = 0; i < size; ++i) {
                 REQUIRE(result->GetIds()[i] == truth[i].second);
@@ -3128,6 +3145,26 @@ TEST_CASE("SINDI MaxScore uses the stored SQ8 codes and existing rerank", "[ut][
     REQUIRE(result->GetIds()[0] == 1);
     REQUIRE(result->GetDistances()[0] == default_result->GetDistances()[0]);
     REQUIRE(result->GetDistances()[0] == (param->use_reorder ? -2.0F : -254.0F));
+}
+
+TEST_CASE("SINDI MaxScore rejects packed query weights before remapping", "[ut][SINDI][MaxScore]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.metric_ = MetricType::METRIC_TYPE_IP;
+    common.data_type_ = GENERATE(DataTypes::DATA_TYPE_FP16, DataTypes::DATA_TYPE_BF16);
+    auto param = std::make_shared<SINDIParameter>();
+    param->term_id_limit = 8;
+    param->window_size = 10000;
+    param->remap_term_ids = GENERATE(false, true);
+    SINDI index(param, common);
+
+    uint32_t unmapped = 1;
+    alignas(float) uint16_t weight = 0;
+    SparseVector q{1, &unmapped, reinterpret_cast<float*>(&weight)};
+    auto query = Dataset::Make();
+    query->NumElements(1)->SparseVectors(&q)->Owner(false);
+    REQUIRE_THROWS_WITH(index.KnnSearch(query, 1, R"({"sindi":{"algorithm":"maxscore"}})", nullptr),
+                        "SINDI MaxScore requires FP32 query weights");
 }
 
 TEST_CASE("SINDI MaxScore rejects negative posting values", "[ut][SINDI][MaxScore]") {

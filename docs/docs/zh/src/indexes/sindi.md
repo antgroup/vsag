@@ -213,14 +213,14 @@ void attach_publish_time(const vsag::DatasetPtr& base,
 | --- | --- | --- | --- |
 | `algorithm` | string | `"sindi"` | `"sindi"` 使用原有的稀疏内积检索，`"maxscore"` 使用窗口级 MaxScore 执行弱与（Weak AND）检索。 |
 | `n_candidate` | int | `0` | 粗排候选堆容量预算，实际生效值为 `N = max(n_candidate, topk)`（`0` 即取 `topk`）。 |
-| `query_prune_ratio` | float | `0.0` | 扫描倒排链前跳过查询向量中最低权重词项的比例，范围 `[0.0, 1.0)`。 |
-| `term_prune_ratio` | float | `0.0` | 查询时跳过每条倒排链尾部低权重倒排项的比例，范围 `[0.0, 1.0)`。 |
-| `term_retain_threshold` | uint64 | `0` | 单词项跨所有窗口最多扫描的倒排项总数（`0` 关闭；非空窗口至少扫描 1 条）。 |
+| `query_prune_ratio` | float | `0.0` | 扫描倒排链前跳过查询向量中最低权重词项的比例，范围 `[0.0, 1.0)`。 MaxScore 只接受 `0`。 |
+| `term_prune_ratio` | float | `0.0` | 查询时跳过每条倒排链尾部低权重倒排项的比例，范围 `[0.0, 1.0)`。 MaxScore 只接受 `0`。 |
+| `term_retain_threshold` | uint64 | `0` | 单词项跨所有窗口最多扫描的倒排项总数（`0` 关闭；非空窗口至少扫描 1 条）。 MaxScore 只接受 `0`。 |
 | `filter_callback_limit` | uint64 | `0` | 单次过滤检索调用用户 `Filter::CheckValid` 的上限（`0` 不限；触达后提前返回已匹配候选）。 |
-| `window_parallelism` | int | `1` | 含调用线程的执行槽位上限（`[1, 16]`）；`> 1` 启用 `immutable: true` 内存索引的近似并行 KNN。 |
+| `window_parallelism` | int | `1` | 含调用线程的执行槽位上限（`[1, 16]`）；`> 1` 启用 `immutable: true` 内存索引的近似并行 KNN。 MaxScore 只接受 `1`。 |
 | `parallel_n_candidate_ratio` | double | `2.0` | 并行分区局部堆总容量倍率（`>= 1.0`），总容量为 `ceil(ratio * max(n_candidate, topk))`。 |
 | `profile_cpu` | bool | `false` | 在检索统计中采集调用线程与后台工作线程的 CPU 微秒耗时（`sindi_search_cpu_us` 等）。 |
-| `timeout_ms` | int | 不限 | 窗口扫描阶段的毫秒级软超时预算。 |
+| `timeout_ms` | int | 不限 | 窗口扫描阶段的毫秒级软超时预算。 MaxScore 在每个窗口结束后检查超时，可能返回部分结果。 |
 
 - **只读并行 KNN 要求**：`window_parallelism > 1` 仅支持 `immutable: true` 的内存 KNN 查询，且宿主需以 `vsag::SearchResource`（声明于 `include/vsag/search_resource.h`）初始化 `vsag::Engine`，否则自动回退至串行 `window_parallelism = 1`。带过滤的并行查询还要求 `Filter` 实现 `vsag::ConcurrentFilterProvider`（`include/vsag/concurrent_filter.h`）；详见[运行时集成与资源管理](../tuning/runtime_integration.md)。
 - **继承键与废弃键处理**：`parallelism`、`factor`、`enable_reorder` 与 `use_term_lists_heap_insert` 会被忽略（是否精排由构建期 `use_reorder` 决定）；`worker_n_candidate`、`filter_callback_limit_weight` 与 `window_scheduler` 会直接报错拒绝。
@@ -229,6 +229,8 @@ void attach_publish_time(const vsag::DatasetPtr& base,
 
 在已有 SINDI 索引上执行弱与检索时，将下方搜索参数传给 `KnnSearch`。文档的 `SparseVector::ids_` 保存词项 ID，
 `vals_` 保存每个词项对该文档的 BM25 分数。每篇文档内的词项 ID 必须唯一，文档分数与查询权重必须为非负有限数。
+MaxScore 要求查询权重使用 FP32（`dtype` 为 `sparse` 或 `float32`）。即使启用 `remap_term_ids`，也不接受按 FP16 或 BF16 紧密排列的查询权重。
+倒排表的存储精度可独立配置，支持 FP16 和 SQ8 量化。
 如果文档分数已包含 IDF 和长度归一化，查询权重填 1 即可。也可以把 IDF 放在查询端，只计入一次。
 
 ```json
