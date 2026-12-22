@@ -1171,13 +1171,6 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
     if (this->support_force_remove()) {
         force_remove_rlock = std::shared_lock<std::shared_mutex>(this->force_remove_mutex_);
     }
-    // check if id exists and get copied base data
-    uint32_t inner_id = 0;
-    {
-        std::shared_lock label_lock(this->label_lookup_mutex_);
-        inner_id = this->label_table_->GetIdByLabel(id);
-    }
-
     // the validation of the new vector
     void* new_base_vec = nullptr;
     uint64_t data_size = 0;
@@ -1189,29 +1182,55 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         CHECK_ARGUMENT(new_base_vec != nullptr, "updated vector must not be null");
         this->validate_fused_vector_data(static_cast<const float*>(new_base_vec), 1);
     }
-    if (not force_update) {
+    // Fused distance readers pin the graph before looking up a label. Keep this
+    // order through validation and pin the same storage until publication.
+    std::unique_lock<std::shared_mutex> fused_write_lock;
+    if (rabitq_fused_datacell_ != nullptr) {
+        fused_write_lock = std::unique_lock<std::shared_mutex>(global_mutex_);
+    }
+    InnerIdType inner_id;
+    {
+        std::shared_lock label_lock(label_lookup_mutex_);
+        inner_id = label_table_->GetIdByLabel(id);
+        if (rabitq_fused_datacell_ != nullptr and not force_update) {
+            // The graph already supplies physical IDs. Resolving them through labels
+            // would reacquire both locks and could redirect a deleted row to a reused label.
+            const auto codes = get_precise_codes();
+            const auto computer = codes->FactoryComputer(new_base_vec);
+            const auto distance = [&](InnerIdType row) {
+                float result = 0;
+                codes->Query(&result, computer, &row, 1);
+                return result;
+            };
+            const float self_dist = distance(inner_id);
+            Vector<InnerIdType> neighbors(allocator_);
+            bottom_graph_->GetNeighbors(inner_id, neighbors);
+            for (const auto row : neighbors) {
+                if (row != inner_id and not label_table_->IsRemoved(row) and
+                    distance(row) < self_dist) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (rabitq_fused_datacell_ == nullptr and not force_update) {
         std::shared_lock label_lock(this->label_lookup_mutex_);
 
-        float self_dist = 0.0F;
-        if (this->rabitq_fused_datacell_ == nullptr) {
-            // 1. check whether vectors are same
-            // Decode() writes through a shared float* ABI whose payload width is per-cell:
-            // half-input adapter cells emit packed 16-bit words while an FP32 writer emits
-            // full floats. Size this scratch for the widest writer so neither layout
-            // overruns it, and skip the equality shortcut when the cell cannot decode at
-            // all (RaBitQ split codes report false) instead of comparing untouched bytes.
-            Vector<float> base_data(dim_, allocator_);
-            const bool have_old_self_dist = this->TryDecodeStoredRow(inner_id, base_data.data());
-            float old_self_dist = 0.0F;
-            if (have_old_self_dist) {
-                old_self_dist = this->calc_native_distance_by_id(base_data.data(), id, true);
-            }
-            self_dist = this->calc_native_distance_by_id(new_base_vec, id, true);
-            if (have_old_self_dist and std::abs(old_self_dist - self_dist) < 1e-3) {
-                return true;
-            }
-        } else {
-            self_dist = this->calc_native_distance_by_id(new_base_vec, id, true);
+        // 1. check whether vectors are same
+        // Decode() writes through a shared float* ABI whose payload width is per-cell:
+        // half-input adapter cells emit packed 16-bit words while an FP32 writer emits
+        // full floats. Size this scratch for the widest writer so neither layout
+        // overruns it, and skip the equality shortcut when the cell cannot decode at
+        // all (RaBitQ split codes report false) instead of comparing untouched bytes.
+        Vector<float> base_data(dim_, allocator_);
+        const bool have_old_self_dist = this->TryDecodeStoredRow(inner_id, base_data.data());
+        float old_self_dist = 0.0F;
+        if (have_old_self_dist) {
+            old_self_dist = this->calc_native_distance_by_id(base_data.data(), id, true);
+        }
+        const auto self_dist = this->calc_native_distance_by_id(new_base_vec, id, true);
+        if (have_old_self_dist and std::abs(old_self_dist - self_dist) < 1e-3) {
+            return true;
         }
 
         // 2. check whether the neighborhood relationship is same
@@ -1257,13 +1276,8 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         }
     }
 
-    // note that only modify vector need to obtain unique lock
-    // and the lock has been obtained inside datacell
-    std::unique_lock<std::shared_mutex> fused_write_lock;
     std::shared_lock<std::shared_mutex> map_lock;
-    if (this->rabitq_fused_datacell_ != nullptr) {
-        fused_write_lock = std::unique_lock<std::shared_mutex>(this->global_mutex_);
-    } else if (this->using_dedup_storage() && !this->immutable_.load(std::memory_order_acquire)) {
+    if (this->using_dedup_storage() && !this->immutable_.load(std::memory_order_acquire)) {
         map_lock = this->acquire_global_read_lock();
     }
     std::unique_lock<std::shared_mutex> codes_lock(this->persistent_codes_mutex_, std::defer_lock);
