@@ -1578,7 +1578,7 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     return output;
 }
 
-template <typename Scorer>
+template <bool batch_filter = false, typename Scorer>
 InnerIdType
 route_direct_fused(const GraphInterfacePtr& route_graph,
                    const HGraphRaBitQFusedDataCellPtr& fused_graph,
@@ -1608,7 +1608,45 @@ route_direct_fused(const GraphInterfacePtr& route_graph,
             MaybeSharedLock node_lock(neighbors_mutex, entry_point);
             route_graph->GetNeighbors(entry_point, neighbors);
         }
-        for (const auto neighbor : neighbors) {
+        uint64_t i = 0;
+        if constexpr (batch_filter) {
+            // Upper layers use full-dimensional filters even when the bottom graph uses PCA.
+            // Keep the next batch warm while scoring this one, outside the adjacency lock.
+            const auto prefetch = [&](uint64_t begin) {
+                const auto end = std::min<uint64_t>(begin + 4, neighbors.size());
+                for (uint64_t j = begin; j < end; ++j) {
+                    CHECK_ARGUMENT(neighbors[j] < fused_graph->Capacity(),
+                                   "invalid fused record id");
+                    fused_graph->PrefetchFusedFilter(neighbors[j]);
+                }
+            };
+            prefetch(0);
+            for (; i + 4 <= neighbors.size(); i += 4) {
+                prefetch(i + 4);
+                HGraphRaBitQFusedDataCell::CodeView nodes[4];
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    nodes[lane] = fused_graph->GetCodeView(neighbors[i + lane]);
+                }
+                float distances[4]{};
+                float bounds[4];
+                float ips[4];
+                bool valid[4];
+                scorer.EstimateBatch4(nodes, distances, bounds, ips, valid);
+                // An unusable bound can still have a valid filter distance. Keep the
+                // first minimum in adjacency order, including ties with the scalar tail.
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    if ((valid[lane] or
+                         scorer.HasValidFilterDistance(nodes[lane], distances[lane])) and
+                        distances[lane] < current_distance) {
+                        current_distance = distances[lane];
+                        entry_point = neighbors[i + lane];
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (; i < neighbors.size(); ++i) {
+            const auto neighbor = neighbors[i];
             float distance = 0.0F;
             if (score(neighbor, &distance) and distance < current_distance) {
                 current_distance = distance;
@@ -1674,6 +1712,14 @@ HGraphRaBitQSearcher::Route(const GraphInterfacePtr& route_graph,
             }
             case 4: {
                 AffineScorer<4> scorer(traversal_query, no_runtime_override);
+                if (traversal_query.supplement_bits == 4 and fused_graph->HasExternalSupplement()) {
+                    return route_direct_fused<true>(route_graph,
+                                                    fused_graph,
+                                                    entry_point,
+                                                    allocator_,
+                                                    neighbors_mutex_,
+                                                    scorer);
+                }
                 return route_direct_fused(
                     route_graph, fused_graph, entry_point, allocator_, neighbors_mutex_, scorer);
             }

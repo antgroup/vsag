@@ -1017,7 +1017,8 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
                    bool support_duplicate,
                    bool external_supplement,
                    bool force_fallback_traversal,
-                   uint64_t pca_dim = 0) {
+                   uint64_t pca_dim = 0,
+                   bool ginger_pca = false) {
     constexpr InnerIdType train_count = 256;
     constexpr uint32_t cluster_count = 16;
     FusedGraphFixture fixture;
@@ -1078,7 +1079,9 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
                                                                 common_param,
                                                                 ext_storage,
                                                                 false,
-                                                                pca_dim);
+                                                                pca_dim,
+                                                                0,
+                                                                ginger_pca);
     fixture.graph->TrainPca(fixture.vectors.data(), train_count);
     fixture.filters.resize(node_count);
     fixture.supplements.resize(node_count);
@@ -1133,6 +1136,75 @@ init_reasoning_targets(ReasoningContext& reasoning, InnerIdType node_count, Allo
 }
 
 }  // namespace
+
+TEST_CASE("External 4+4 route preserves full-dimensional scoring and first ties with Ginger PCA",
+          "[ut][HGraphRaBitQSearcher][route][fused_pca][external_supplement]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 12;
+    auto fx = make_fused_fixture(allocator, dim, 8, 4, count, false, true, false, 16, true);
+    REQUIRE(fx.graph->PcaCodec() != nullptr);
+    auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
+    REQUIRE(codes != nullptr);
+    codes->rows_read = 0;
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto mutexes = std::make_shared<PointsMutex>(count, allocator.get());
+    HGraphRaBitQSearcher searcher(common, mutexes);
+
+    // Use the same route graph and filter codes for both layouts. Inline routing
+    // still calls the single-vector kernel for every neighbor.
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->max_degree_ = 8;
+    param->init_max_capacity_ = count;
+    auto route = std::make_shared<HGraphRaBitQFusedDataCell>(
+        param, fx.split->OneBitCodeSize(), fx.split->SupplementCodeSize(), common);
+    Vector<InnerIdType> empty(allocator.get());
+    for (InnerIdType id = 0; id < count; ++id) {
+        route->SetNodeCodes(
+            id, id, fx.clusters[id], fx.filters[id].data(), fx.supplements[id].data());
+        route->InsertNeighborsById(id, empty);
+    }
+    Vector<InnerIdType> row({8, 3, 1, 6, 5, 2, 7, 4}, allocator.get());
+    for (uint64_t degree = row.size(); degree != 0; --degree) {
+        CAPTURE(degree);
+        row.resize(degree);
+        route->InsertNeighborsById(0, row);
+        for (InnerIdType q = 0; q < count; ++q) {
+            CAPTURE(q);
+            auto computer = fx.split->FactoryFusedComputer(fx.vectors.data() + q * dim);
+            CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) ==
+                  searcher.Route(route, route, fx.flatten, computer, 0, true));
+        }
+    }
+
+    // A finite distance with an invalid bound must win even when a later
+    // neighbor in the scalar tail has the same distance and a smaller ID.
+    auto computer = fx.split->FactoryFusedComputer(fx.vectors.data());
+    RaBitQFusedTraversalQuery query;
+    REQUIRE(fx.split->GetFusedTraversalQuery(computer, &query));
+    REQUIRE(query.filter_bits == 4);
+    REQUIRE(query.supplement_bits == 4);
+    const auto set_score = [&](InnerIdType id, float distance, float error) {
+        auto filter = fx.filters[0];
+        const float metadata[] = {distance, 0.0F, error};
+        std::memcpy(filter.data() + query.one_bit_metadata_offset, metadata, sizeof(metadata));
+        fx.graph->SetFusedCodes(id, fx.clusters[0], filter.data(), fx.supplements[0].data());
+    };
+    row = {8, 3, 1, 6, 5, 2, 7};
+    route->InsertNeighborsById(0, row);
+    const auto invalid = std::numeric_limits<float>::quiet_NaN();
+    set_score(0, 1000.0F, 0.0F);
+    set_score(8, -1000.0F, invalid);
+    set_score(7, -1000.0F, 0.0F);
+    CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == 8);
+    set_score(8, invalid, 0.0F);
+    CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == 7);
+    CHECK(codes->rows_read == 0);
+}
 
 TEST_CASE("Fused PCA bounds read supplements only for full reranking",
           "[ut][HGraphRaBitQSearcher][fused_pca][external_supplement]") {
