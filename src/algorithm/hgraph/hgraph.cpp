@@ -17,6 +17,7 @@
 #include <datacell/compressed_graph_datacell_parameter.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -759,6 +760,7 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     CHECK_ARGUMENT(parameters != nullptr, "HGraph Merge requires HGraph parameters");
     if (parameters->merge_strategy == "fgim") {
         HGraphFGIM::Merge(*this, merge_units, parameters->fgim_refinement_iterations);
+        this->reconnect_merged_bottom_graph();
         return;
     }
     this->check_fused_mutation_supported("Merge");
@@ -840,6 +842,116 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     }
     if (this->mci_parameters_.enabled) {
         this->build_mci_clique_index();
+    }
+    this->reconnect_merged_bottom_graph();
+}
+
+void
+HGraph::reconnect_merged_bottom_graph() {
+    const auto count = static_cast<InnerIdType>(this->GetNumElements());
+    if (count < 2 or this->entry_point_id_ >= count) {
+        return;
+    }
+    const auto codes = (has_precise_reorder() and not build_by_base_) ? this->high_precise_codes_
+                                                                     : this->basic_flatten_codes_;
+    const auto unseen = std::numeric_limits<InnerIdType>::max();
+    Vector<InnerIdType> parent(count, unseen, this->allocator_);
+    Vector<InnerIdType> queue(this->allocator_);
+    Vector<InnerIdType> neighbors(this->allocator_);
+
+    auto discover = [&](InnerIdType start) {
+        queue.clear();
+        queue.push_back(start);
+        parent[start] = start;
+        for (uint64_t cursor = 0; cursor < queue.size(); ++cursor) {
+            const auto id = queue[cursor];
+            neighbors.clear();
+            this->bottom_graph_->GetNeighbors(id, neighbors);
+            for (const auto next : neighbors) {
+                if (next < count and parent[next] == unseen) {
+                    parent[next] = id;
+                    queue.push_back(next);
+                }
+            }
+        }
+    };
+    auto reachable_from_entry = [&](InnerIdType target) {
+        Vector<InnerIdType> seen(count, unseen, this->allocator_);
+        Vector<InnerIdType> walk(this->allocator_);
+        Vector<InnerIdType> edges(this->allocator_);
+        walk.push_back(this->entry_point_id_);
+        seen[this->entry_point_id_] = this->entry_point_id_;
+        for (uint64_t cursor = 0; cursor < walk.size(); ++cursor) {
+            const auto id = walk[cursor];
+            if (id == target) {
+                return true;
+            }
+            edges.clear();
+            this->bottom_graph_->GetNeighbors(id, edges);
+            for (const auto next : edges) {
+                if (next < count and seen[next] == unseen) {
+                    seen[next] = id;
+                    walk.push_back(next);
+                }
+            }
+        }
+        return false;
+    };
+    auto add_edge = [&](InnerIdType from, InnerIdType to) {
+        neighbors.clear();
+        this->bottom_graph_->GetNeighbors(from, neighbors);
+        if (std::find(neighbors.begin(), neighbors.end(), to) != neighbors.end()) {
+            return true;
+        }
+        const auto degree = this->bottom_graph_->MaximumDegree();
+        if (neighbors.size() < degree) {
+            neighbors.push_back(to);
+            this->bottom_graph_->InsertNeighborsById(from, neighbors);
+            return true;
+        }
+        Vector<InnerIdType> original = neighbors;
+        std::sort(neighbors.begin(), neighbors.end(), [&](InnerIdType left, InnerIdType right) {
+            return codes->ComputePairVectors(from, left) > codes->ComputePairVectors(from, right);
+        });
+        for (const auto victim : neighbors) {
+            Vector<InnerIdType> candidate(this->allocator_);
+            for (const auto id : original) {
+                if (id != victim) {
+                    candidate.push_back(id);
+                }
+            }
+            candidate.push_back(to);
+            this->bottom_graph_->InsertNeighborsById(from, candidate);
+            if (reachable_from_entry(victim)) {
+                return true;
+            }
+        }
+        this->bottom_graph_->InsertNeighborsById(from, original);
+        return false;
+    };
+
+    discover(this->entry_point_id_);
+    for (InnerIdType node = 0; node < count; ++node) {
+        if (parent[node] != unseen) {
+            continue;
+        }
+        InnerIdType best = unseen;
+        float best_distance = std::numeric_limits<float>::infinity();
+        for (InnerIdType candidate = 0; candidate < count; ++candidate) {
+            if (parent[candidate] == unseen) {
+                continue;
+            }
+            const auto distance = codes->ComputePairVectors(node, candidate);
+            if (distance < best_distance) {
+                best_distance = distance;
+                best = candidate;
+            }
+        }
+        if (best == unseen or not add_edge(best, node)) {
+            continue;
+        }
+        add_edge(node, best);
+        discover(node);
     }
 }
 

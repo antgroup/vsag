@@ -677,6 +677,12 @@ private:
     std::optional<std::vector<int64_t>>
     try_optimized_build(const DatasetPtr& data);
 
+    // NN-descent keeps only the nearest max_degree neighbors. When a cluster
+    // is larger than that degree, the edges that joined clusters are dropped
+    // and a merged graph falls into one component per cluster.
+    void
+    reconnect_merged_bottom_graph();
+
     [[nodiscard]] bool
     need_temporary_sq8_build_data_for_add() const;
 
