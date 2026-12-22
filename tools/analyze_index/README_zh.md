@@ -13,7 +13,7 @@
 
 索引分析（`pyvsag-analyze-index` 工作流）的规范文档位于网站源码目录。
 
-- 本地英文文档：[docs/docs/en/src/resources/analyze_index.md](../../docs/docs/en/src/resources/analyze_index.md)
-- 本地中文文档：[docs/docs/zh/src/resources/analyze_index.md](../../docs/docs/zh/src/resources/analyze_index.md)
-- 网站：<https://vsag.io/docs/resources/analyze_index.html>
-- 中文网站：<https://vsag.io/docs/zh/resources/analyze_index.html>
+- 本地英文文档：[docs/docs/en/src/tuning/diagnostics.md](../../docs/docs/en/src/tuning/diagnostics.md#index-diagnosis)
+- 本地中文文档：[docs/docs/zh/src/tuning/diagnostics.md](../../docs/docs/zh/src/tuning/diagnostics.md#索引诊断)
+- 英文网站：<https://vsag.io/docs/en/tuning/diagnostics.html#index-diagnosis>
+- 中文网站：<https://vsag.io/docs/zh/tuning/diagnostics.html#索引诊断>

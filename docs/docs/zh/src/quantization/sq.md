@@ -1,41 +1,34 @@
-# 标量量化（SQ4 / SQ8）
+<!-- vsag-doc
+tier: 1
+category: quantizer
+status: recommended
+languages: cpp, python
+-->
 
-`sq8` 与 `sq4` 是**逐维标量量化器**：每个坐标按训练得到的逐维 `[min, max]`
-范围，从 `float32` 映射到 8 位（`sq8`）或 4 位（`sq4`）整数。它们共享同
-一份实现，仅以位宽参数化，位于
-`src/quantization/scalar_quantization/scalar_quantizer.cpp` 与
-`scalar_quantizer_parameter.h`。
+# 标量量化（SQ8）
 
-两种位宽都选择训练范围内最近的重建值。正好位于两个重建值中间时取较大的码值，例如缩放后的 7.5 编码为 8。
+`sq8` 利用训练阶段统计的逐维 `[min, max]` 区间，将每个向量坐标独立从浮点数映射为 8 位无符号整数。相比 [`fp32`](fp32.md)，它将向量编码存储压缩至 1/4，同时能够适应不同维度之间悬殊的数值尺度。
 
-如果想要 SIMD 更友好、使用**全局** `[min, max]` 的变种，见
-[Uniform 标量量化](sq_uniform.md)。
+| 能力项 | 取值 |
+| --- | --- |
+| `base_quantization_type` | `"sq8"`（同样可作为 `precise_quantization_type`；Tier 3 变体：`"sq4"`、`"sq8_local"`、`"sq4_local"`） |
+| 分级 / 状态 | Tier 1 —— 推荐默认项（`sq8`） |
+| 每维位数 | `8`（每条向量 `dim` 字节，外加全局共享的 `8 * dim` 字节范围元数据） |
+| 需要训练 | 是（`sq8` / `sq4` 的 `NEED_TRAIN` 为 `true`；`sq8_local` / `sq4_local` 为 `false`） |
+| 支持度量 | `l2`、`ip`、`cosine` |
+| 支持索引 | `hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`brute_force` |
+| 推荐重排搭配 | `use_reorder: true` 配合 `precise_quantization_type: "fp16"` 或 `"fp32"`（若单阶段 `sq8` 召回已达标也可关闭重排） |
 
-![标量量化：按逐维 [min, max] 范围将坐标映射到 2^b 个 bin 之一](../figures/quantization/sq-axis.svg)
+## 适用场景与选型边界
 
-## SQ4 与 SQ8 一览
+- **选用 `sq8`**：当各维度取值范围差异较大（例如未归一化特征或各向异性嵌入）且目标约 4 倍内存压缩时，作为通用默认选项。
+- **改选 [SQ8 Uniform](sq_uniform.md)**（`"sq8_uniform"`）：当各维度范围相近（如 `cosine` 归一化向量，或经过[量化变换](quantization_transform.md)旋转后的向量）且希望利用纯整数域 SIMD 内核提升距离吞吐时。
+- **改选 [SQ4 Uniform](sq_uniform.md)**（`"sq4_uniform"`）：当内存预算要求约 8 倍压缩（每维 `0.5` 字节），需借助 `sq4_uniform_trunc_rate` 截断离群值并配合 `use_reorder: true` 时。
+- **改选 [FP16](fp16_bf16.md)**：当免训练直接写入或 16 位浮点精度比每维再省 1 字节更重要时。
 
-| 类型 | 每维位数 | 相对 fp32 内存 | 典型精度 | 备注 |
-| --- | --- | --- | --- | --- |
-| `sq8` | 8 | ~1/4 | 轻微召回下降 | 通用省内存基线 |
-| `sq4` | 4 | ~1/8 | 不重排时下降明显 | 激进压缩；配合 `use_reorder: true` |
+## 标准 JSON 配置示例
 
-训练得到的是逐维 `min`/`max`，重尾分布的坐标可能浪费码位。如果数据各
-向异性强，可考虑改用 [Uniform 标量量化](sq_uniform.md) 或先旋转的
-[量化变换](../advanced/quantization_transform.md) 链路，例如
-`"rom, sq8_uniform"`。
-
-## 内存代价（仅码）
-
-- `sq8`：每向量 `dim` 字节。
-- `sq4`：每向量 `ceil(dim / 2)` 字节。
-
-此外还有一份小型逐维范围表（`8 × dim` 字节，所有向量摊销）。
-
-## 参数
-
-目前 `sq8` 与 `sq4` 均无量化器专属 JSON 参数
-（`scalar_quantizer_parameter.h:36-58`）。位宽仅由 `type` 字符串决定。
+在 [HGraph](../indexes/hgraph.md) 上使用 `sq8` 进行图遍历，并搭配 `fp16`（或 `fp32`）精确重排：
 
 ```json
 {
@@ -44,49 +37,88 @@
     "dim": 128,
     "index_param": {
         "base_quantization_type": "sq8",
-        "max_degree": 32,
-        "ef_construction": 300,
         "use_reorder": true,
-        "precise_quantization_type": "fp32"
+        "precise_quantization_type": "fp16",
+        "max_degree": 32,
+        "ef_construction": 300
     }
 }
 ```
 
-将 `"sq8"` 替换为 `"sq4"` 即得到 4 位码。
+### C++17 示例
 
-## 训练
+```cpp
+#include <vsag/vsag.h>
 
-设置了 `NEED_TRAIN`。训练从输入向量样本中收集逐维 `min` / `max`。
-`Build(base)` 会内部完成训练；对需要显式 `Train` 的索引（如部分 IVF 流程），
-请在 `Add` 之前调用。详见
-[索引构建与训练](../advanced/build_and_train.md)。
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
-## 度量兼容性
+int main() {
+    constexpr int64_t dim = 128;
+    constexpr int64_t num_vectors = 512;
+    std::vector<int64_t> ids(num_vectors);
+    std::vector<float> vectors(num_vectors * dim);
+    for (int64_t i = 0; i < num_vectors; ++i) {
+        ids[i] = i;
+        for (int64_t d = 0; d < dim; ++d) {
+            vectors[i * dim + d] = static_cast<float>((i + d) % 37) * 0.05F;
+        }
+    }
 
-`sq8` 和 `sq4` 支持 `l2`、`ip`、`cosine`。距离通过把整数码解码回逐维缩放浮点后
-计算。
+    const std::string params = R"({
+        "dtype": "float32",
+        "metric_type": "l2",
+        "dim": 128,
+        "index_param": {
+            "base_quantization_type": "sq8",
+            "use_reorder": true,
+            "precise_quantization_type": "fp16",
+            "max_degree": 32,
+            "ef_construction": 200
+        }
+    })";
+    auto index = vsag::Factory::CreateIndex("hgraph", params).value();
 
-## `sq8` 与 `sq4` 如何选
+    auto base = vsag::Dataset::Make();
+    base->NumElements(num_vectors)->Dim(dim)->Ids(ids.data())
+        ->Float32Vectors(vectors.data())->Owner(false);
+    index->Build(base);
 
-- **`sq8`**：图索引（HGraph、Pyramid）追求约 4× 内存压缩时的默认选择。
-  召回损失通常很小，`use_reorder` 经常可选，但搭配
-  `precise_quantization_type: "fp32"` 启用重排是最稳妥的配置。
-- **`sq4`**：内存紧张且能承担精确重排存储时选用。几乎总是要配合
-  `use_reorder: true`。
-- 如果数据大致维度同质，改选 `sq*_uniform`；uniform 变种具有更高的 SIMD
-  吞吐。
-- 对重尾 / 各向异性数据，更推荐前置旋转的
-  [量化变换](../advanced/quantization_transform.md) 链路。
+    auto query = vsag::Dataset::Make();
+    query->NumElements(1)->Dim(dim)->Float32Vectors(vectors.data())->Owner(false);
+    auto res = index->KnnSearch(query, 5, R"({"hgraph": {"ef_search": 64}})").value();
+    std::cout << "top-1 id=" << res->GetIds()[0] << "\n";
+    return 0;
+}
+```
 
-## 相关页面
+## 参数说明
 
-- [Uniform 标量量化（SQ4 / SQ8 Uniform）](sq_uniform.md)
-- [量化变换](../advanced/quantization_transform.md)
-- [量化总览](./)
+`sq8` 没有量化器专属 JSON 参数，仅通过 `"base_quantization_type": "sq8"` 或 `"precise_quantization_type": "sq8"` 启用。
 
-## Local SQ4 / SQ8（float32 L2、IP 和 cosine）
+## 工作原理
 
-HGraph 的 `base_quantization_type` 可设为 `sq4_local` 或 `sq8_local`；启用 `use_reorder: true` 时，`precise_quantization_type` 也支持两者。两种量化器均支持稠密 float32 的 L2、IP 和 cosine。例如，使用 RaBitQ 遍历并用 local SQ4 精排：
+![标量量化：按逐维 [min, max] 范围将坐标映射到 2^b 个 bin 之一](../figures/quantization/sq-axis.svg)
+
+训练阶段，`sq8` 扫描采样向量（`metric_type` 为 `"cosine"` 时先做单位归一化），为每个维度 `i` 独立记录 `[min_i, max_i]` 区间。入库时，每个坐标被线性缩放到 `[0, 255]` 并四舍五入至最近整数（中点向上取整），紧凑存储为每条向量 `dim` 字节。检索时，SIMD 内核根据共享的 `8 * dim` 字节范围表将整数码还原为缩放浮点数，与 `float32` 查询向量计算 `l2` 或 `ip` 距离。逐维保留独立动态范围使窄范围维度不会受宽范围维度牵连而损失 256 级分辨率，以略高于 [`sq8_uniform`](sq_uniform.md) 的解码计算换取未旋转数据上更稳健的精度。
+
+## 约束与常见问题
+
+- **训练生命周期**：`NEED_TRAIN` 为 `true`。调用 `Build` 时会自动训练；若对空索引分批调用 `Add`，须先在代表性样本上调用 `Train`（见[一次性构建与先训练后写入](../scenarios/index_lifecycle.md#构建与训练)）。
+- **重尾离群值影响**：未截断的极端离群值会拉宽对应维度的 `[min_i, max_i]` 跨度，降低主体区间的量化分辨率。重尾分布数据建议先通过[量化变换](quantization_transform.md)旋转（如 `"rom, sq8_uniform"`）。
+
+## 实验性与旧版变体（Tier 3）
+
+### 逐维 4 比特标量量化（`sq4`）`[Experimental]`
+
+`"sq4"` 采用相同的逐维 `[min_i, max_i]` 网格，将每个坐标编码为 4 比特（`16` 级量化，每条向量 `ceil(dim / 2)` 字节，`NEED_TRAIN: true`），支持 `hgraph`、`ivf`、`lazy_hgraph`、`pyramid` 与 `brute_force`。由于 `"sq4"` 不提供离群值截断参数，单阶段量化失真显著高于 8 比特编码；使用时务必搭配 `use_reorder: true`，或优先改用 Tier 2 [`"sq4_uniform"`](sq_uniform.md)（支持 `sq4_uniform_trunc_rate`）。
+
+<a id="local-sq4--sq8-float32-l2-ip-and-cosine"></a>
+### 逐向量局部标量量化（`sq4_local` / `sq8_local`）`[Experimental]`
+
+`"sq8_local"` 与 `"sq4_local"` 为每条向量单独计算 `[min, max]` 范围，无需跨样本训练共享边界。两者支持在 `dtype: "float32"` 且 `metric_type` 为 `"l2"`、`"ip"` 或 `"cosine"` 的 `hgraph`、`lazy_hgraph`、`pyramid` 与 `brute_force` 中作为 `base_quantization_type`，或在启用 `use_reorder: true` 时作为紧凑有损 `precise_quantization_type`（例如 RaBitQ 粗排遍历加 `sq4_local` 精排）：
 
 ```json
 {
@@ -103,41 +135,20 @@ HGraph 的 `base_quantization_type` 可设为 `sq4_local` 或 `sq8_local`；启�
 }
 ```
 
-将 `sq4_local` 替换为 `sq8_local` 可使用八位精度。直接检索可设置 `base_quantization_type: "sq8_local"` 和 `use_reorder: false`。原有可选 FP32 精排保持不变；local 精排不会隐式增加 FP32 存储或第三阶段精排。`precise_quantization_type` 不保证精确距离：两者均有损，SQ4 较粗的量化等级可能明显降低召回率，应使用自己的数据选择精度和搜索参数。
+| 类型 | 标记 | 量化级数 | 记录布局与负载 | 每条向量字节数 |
+| --- | --- | --- | --- | --- |
+| `"sq8_local"` | `[Experimental]` | `256` | 4 字节 `float32` `min` + 4 字节 `float32` `scale` + `dim` 个无符号字节 | `dim + 8` |
+| `"sq4_local"` | `[Experimental]` | `16` | 4 字节 `float32` `min` + 4 字节 `float32` `scale` + 低/高半字节打包编码 | `ceil(dim / 2) + 8` |
 
-### 设计与布局
+`sq8_local` 与 `sq4_local` 的调用约定：
 
-每个向量保存独立的 FP32 最小值 `m` 和 FP32 步长 `s = (max - min) / (2^bits - 1)`。偏移 0–3 为 `m`，4–7 为 `s`，从偏移 8 开始存储编码，无填充及记录对齐要求。
+- **免训练**：`NEED_TRAIN` 为 `false`；每条向量在编码时即时计算自身的 `min` 与 `scale = (max - min) / (2^bits - 1)`，查询向量保持 `float32`。
+- **输入校验**：仅接受 `dtype: "float32"` 与有限浮点数（拒绝 `NaN`、`Inf`、其他 `dtype` 以及 `tq` 变换包裹）；常量向量使用零步长与零编码。
+- **度量语义**：`l2` 计算 `float32` 查询与重建向量的平方欧氏距离；`ip` 计算 `1 - dot(query, decoded)`；`cosine` 在编码入库向量和评估查询前分别做单位归一化并计算 `1 - dot`，解码后不再二次归一化。
+- **持久化与 `Tune`**：索引序列化完整保留基础与精排局部编码；`Index::Tune` 仅在索引保留了原始向量或 `fp32` 编码时可转换生成局部编码。由于局部编码为有损存储（尤其是 16 级的 `sq4_local`），上线前请在实际业务数据上验证召回率。
 
-| 类型 | 等级数 | 编码负载 | 每向量字节数 |
-| --- | --- | --- | --- |
-| `sq8_local` | 256 | 每分量一个无符号字节 | `dim + 8` |
-| `sq4_local` | 16 | 偶数分量位于低四位，奇数分量位于高四位 | `ceil(dim / 2) + 8` |
+## 相关页面
 
-SQ4 奇数维的末字节高四位清零。N 个向量的编码占用 `N * 每向量字节数`，不含图、ID、分配容量及可选其他存储。每个查询计算器需要 `4 * dim` 字节；cosine 编码额外使用临时 `4 * dim` 字节归一化缓冲区。
-
-编码对 `(x - m) / s` 四舍五入（半步向上）并截断到 [0, 255] 或 [0, 15]。常量向量使用零步长及零编码。解码采用融合舍入计算 `m + s * code`，并限制在有限 FP32 端点内。与按坐标训练范围的 `sq8` / `sq4` 不同，范围逐向量计算；与 uniform SQ 不同，查询保持 FP32。
-
-### 距离定义与归一化
-
-- **L2：** FP32 查询与重建数据库向量之间的平方欧氏距离；编码间距离分别重建两侧。
-- **IP：** 保留原始幅度，计算 `1 - dot(query, decoded_vector)`；编码间计算 `1 - dot(decoded_a, decoded_b)`。内积包含两侧最小值偏移的贡献。
-- **Cosine：** 量化器采用现有 `ScalarQuantizer` 的 `Normalize`，编码前归一化原始数据库向量，ADC 前归一化 FP32 查询，然后计算 `1 - dot`。不重新归一化解码向量；量化可能改变其范数，因此距离不一定严格位于 [0, 2]。零向量保持为零，其与任意向量的 cosine 距离为 1。
-
-HGraph 向这些存储传入原始向量，由量化器负责 cosine 归一化。极端值沿用既有 FP32 归一化语义：范数溢出可能使归一化分量变为零，下溢或非正规数处理可能保留极小分量。本功能不重新定义已有策略。
-
-### 数值与训练约定
-
-拒绝其他输入类型及包裹 local SQ 的变换链。支持负数及常量向量，编码和查询处理拒绝 NaN 与无穷。范围使用 double 中间值；极端有限值记录使用 double 中间值距离回退，重建值限制在有限 FP32 端点内。超出 FP32 范围的距离可能为无穷。极小范围的步长可能舍入为零，也受平台非正规数处理影响。SIMD 结果在浮点容差内一致，不保证逐位相同。
-
-支持 1 至 `INT_MAX` 的维度、奇数维及非对齐记录。共享内核支持标量、SSE、AVX、AVX2、AVX512 和 NEON；SVE 回退到标量。SSE/AVX 在 SIMD 累加前逐分量采用融合舍入重建，使 ADC 与公开解码结果一致。本次本地验证无法执行原生 ARM 路径。
-
-无共享训练边界及额外参数。`Train` / `ReTrain` 无需读取样本即可完成；编码时逐向量计算元数据。任一本地类型用作基础存储时，HGraph 的 `NEED_TRAIN` 为 false。仍遵循 HGraph 正常 Build/Train 生命周期。
-
-### 持久化与 Tune
-
-现有 `sq8`、`sq4`、`sq8_uniform`、默认值及格式不变。
-
-新类型需要支持它们的读取版本。记录及元数据沿用原生二进制序列化约定，不引入跨字节序格式。加载校验维度、度量和记录长度。HGraph 序列化保留基础及精排存储，包括 RaBitQ 加任一 local 量化器。Tune 可从保留的原始数据或 FP32 编码生成这些存储；仅有有损 local 编码时不能执行后续改变精度的 Tune。原有 `ignore_reorder`、`reorder_source` 及 Tune 限制保持不变。
-
-本次变更未开展大规模召回率或吞吐基准测试。
+- [量化总览](./)
+- [Uniform 标量量化（SQ8 / SQ4 Uniform）](sq_uniform.md)
+- [量化变换（TQ）](quantization_transform.md)

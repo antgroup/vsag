@@ -1,408 +1,289 @@
-# pyvsag
+<!-- vsag-doc
+tier: 1
+category: api
+status: recommended
+languages: python
+-->
 
-`pyvsag` 是 VSAG 官方的 Python 绑定，是一个纯 Python 层，通过 [cffi](https://cffi.readthedocs.io/) 调用 [C API](c_api.md)（`libvsag_c`）。每个 CPU 架构只需一个 `py3-none` 平台 wheel，即可适用于所有 CPython 3.10+ 版本。数据仅以指针、形状和 dtype 的形式跨越边界，因此不依赖 NumPy 的 ABI。源代码位于 [`python/`](https://github.com/antgroup/vsag/tree/main/python)。
+# Python（pyvsag）
+
+`pyvsag` 是 VSAG 官方 Python 绑定，通过 `cffi` 调用版本化的 [C API](c_api.md)（`libvsag_c`）。每种 CPU 架构只需一个 `py3-none` wheel 即可支持所有 CPython 3.10+ 版本，且不依赖 CPython 或 NumPy 的 C ABI。
+
+| 项目 | 说明 |
+| --- | --- |
+| 安装命令 | `pip install pyvsag`（可选评测扩展：`pip install "pyvsag[eval]"`） |
+| 层级 / 状态 | Tier 1 — 推荐使用的 Python 接口 |
+| Python 与运行时 | CPython 3.10+（已在 3.10–3.14 验证）；自动安装 `numpy` 与 `cffi>=1.15`，自带 OpenMP 运行时 |
+| 预编译 wheel | Linux `manylinux_2_28_x86_64`、`manylinux_2_28_aarch64`（glibc 2.28+），以及 macOS 15+ `macosx_15_0_arm64`（Apple Silicon） |
+| 支持的向量模态 | 稠密向量（`float32`、`float16`、以 `uint16` 位模式传入的 `bfloat16`）与稀疏 CSR 向量（`uint32` 指针/下标、`float32` 权重） |
+| 命令行入口 | `pyvsag`（`pyvsag analyze`、`pyvsag eval`、`pyvsag skill`）、`pyvsag-analyze-index`、`pyvsag-eval` |
+| 相关文档 | [安装](installation.md)、[5 分钟快速上手](quickstart.md)、[在线调优与索引诊断](../tuning/diagnostics.md) |
 
 ## 安装
 
+从 PyPI 安装最新正式版 wheel：
+
 ```bash
 pip install pyvsag
+
+# 可选：为 pyvsag.eval 与 pyvsag.sparse.load_sparse_hdf5 安装 h5py 和 pyyaml
+pip install "pyvsag[eval]"
 ```
 
-要求：
+平台与运行时说明：
 
-- **平台：** Linux `x86_64` 或 `aarch64`，glibc 2.28 及以上（`manylinux_2_28`，例如 Ubuntu 20.04+、
-  Debian 10+、RHEL/Alma/Rocky 8+）。正式 PyPI 暂无 macOS、Windows 以及 Alpine 等基于 musl 的发行版 wheel；macOS arm64 可通过下文的 TestPyPI 工作流获取，也可在本机构建。
-- **Python：** CPython 3.10 及以上。支持 3.10 到 3.14；wheel 不依赖 Python ABI，更新的版本无需新的 wheel。
-- **依赖：** `numpy` 和 `cffi`，会自动安装。wheel 自带 OpenMP 运行时，不依赖 libaio、libcurl 和 OpenBLAS。
+- **支持平台：** glibc 2.28 及以上的 Linux `x86_64` 与 `aarch64`（`manylinux_2_28`，如 Ubuntu 20.04+、Debian 10+、RHEL/Rocky/AlmaLinux 8+），以及 Apple Silicon 上的 macOS 15+（`macosx_15_0_arm64`）。Windows、Intel 架构 macOS 以及 Alpine 等基于 musl 的 Linux 发行版暂无预编译 wheel。
+- **内置依赖：** 预编译 wheel 自带 OpenMP 运行时，不依赖宿主机提供 `libaio`、`libcurl` 或系统 OpenBLAS。
+- **Linux `async_io` 回退行为：** 预编译 wheel 以 `ENABLE_LIBAIO=OFF` 构建，选择 `async_io` 时会打印一次警告并退化为带缓冲读取。如需原生 `libaio` 异步 I/O，请执行 `VSAG_ENABLE_LIBAIO=ON pip install python/` 本地构建，详见[磁盘与低内存检索](../scenarios/disk_search.md)。
 
 ### 每晚构建（TestPyPI）
 
-`pyvsag TestPyPI` 工作流会在每晚和手动触发时，用 `main` 构建 wheel 并发布到 TestPyPI（上传可暂停）。
-覆盖 Linux x86_64/aarch64 和 macOS Apple Silicon arm64（`macosx_15_0_arm64`）。
-版本号带 `.devN`，需要加 `--pre`；依赖仍从正式 PyPI 安装：
+基于 `main` 分支每晚构建的 `.devN` 预发布 wheel（覆盖 Linux `x86_64`/`aarch64` 与 Apple Silicon `macosx_15_0_arm64`）会发布到 TestPyPI。先从正式 PyPI 安装运行时依赖，再通过 `--no-deps` 从 TestPyPI 安装预发布版：
 
 ```bash
 pip install numpy cffi
 pip install --pre --no-deps --index-url https://test.pypi.org/simple/ pyvsag
 ```
 
-macOS 作业执行 `make pyvsag` 和 Mach-O 审计，然后在干净环境中安装同一个经 SHA-256 校验的 wheel：
-CPython 3.10–3.14 搭配 NumPy 2.x，CPython 3.10–3.12 额外覆盖 NumPy 1.26.4。
-两个 Python 3.12 作业分别搭配 NumPy 1.26.4 和 2.x，强制安装 `torch==2.15.0`、`scikit-learn==1.9.1`，
-以 `KMP_DUPLICATE_LIB_OK=FALSE` 运行全部六种 OpenMP 导入顺序；缺少依赖或跳过 OpenMP 测试均视为失败。
-最低支持 macOS 15，与 CI 的运行系统版本一致。最低版本已从 macOS 14 提高到 15；
-macOS 14 不再属于支持范围，本地默认源码构建同样以 15.0 为目标。
-
-Linux 与 macOS 独立上传；只有 macOS 上传等待 macOS 矩阵全部通过。上传后，新的 macOS 作业仅从 TestPyPI 下载精确版本
-（不下载依赖、不使用 pip 缓存），对照构建清单校验文件名和 SHA-256，再审计并在干净环境中运行普通测试集。
-下载最多重试十分钟，等待索引更新。如果 TestPyPI 已有同名 macOS 文件，上传前会明确报错；
-应在原上传运行中仅重跑验证作业，或使用新版本。依赖单独从正式 PyPI 安装。
-手动运行时取消勾选 `publish`，可验证任意分支，只保留构建和测试产物，不上传也不执行发布后验证。
-工作流产物保留源码 SHA、wheel 哈希、依赖版本和测试报告。正式 PyPI 发布流程仍只包含 Linux。
-
 ### 从源码构建
+
+在 VSAG 仓库根目录构建 wheel 并从 `wheelhouse/` 安装：
 
 ```bash
 make pyvsag
 pip install wheelhouse/pyvsag-*.whl
 ```
 
-`make pyvsag` 在仓库根目录运行 `scripts/python/local_build_wheel.sh`，并把 wheel 写入 `wheelhouse/`。
-在 Linux 上，有 Docker 时在 `manylinux_2_28` 镜像中构建，并在镜像内运行 `tests/python` 的一部分用例；
-没有 Docker 时使用 `python -m build` 构建原生 `linux_<arch>` wheel，安装到当前虚拟环境并运行 `tests/python`。
-如果当前不在虚拟环境中，脚本会在仓库内创建 `.venv/`。
+`make pyvsag` 会调用仓库根目录下的 `scripts/python/local_build_wheel.sh`：
 
-在 macOS Apple Silicon 上，先安装 Xcode Command Line Tools 和 Homebrew，再运行：
+- **Linux：** 检测到 Docker 时在 `manylinux_2_28` 容器内编译并运行测试；无 Docker 时通过 `python -m build` 构建本机 `linux_<arch>` wheel，并在当前虚拟环境中安装测试（未激活虚拟环境时自动创建 `.venv/`）。
+- **macOS 15+（Apple Silicon）：** 需预先安装 Xcode Command Line Tools、Homebrew、CMake 3.20+，并确保 `PATH` 中包含 `perl`：
+  ```bash
+  bash scripts/deps/install_deps_macos.sh
+  make pyvsag
+  ```
+  macOS wheel 静态链接 OpenBLAS 与 LLVM OpenMP 20.1.8，并仅导出 C ABI 符号，以避免与其他包的 OpenMP 运行时冲突。离线构建时可通过 `VSAG_THIRDPARTY_OPENMP_20_1_8` 与 `VSAG_THIRDPARTY_LLVM_CMAKE_20_1_8` 指定未修改的 `openmp-20.1.8.src.tar.xz` 与 `cmake-20.1.8.src.tar.xz` 镜像地址，或设置 `LIBOMP_PREFIX` 指向目标系统不高于 macOS 15.0 的静态 `libomp`。可通过 `MACOSX_DEPLOYMENT_TARGET`（默认 `15.0`）和 `CMAKE_BUILD_PARALLEL_LEVEL` 调整部署基线与编译并发度。
 
-```bash
-bash scripts/deps/install_deps_macos.sh
-# 激活 Python 3.10+ 虚拟环境，或确保 PATH 中的 python3 为 3.10+。
-make pyvsag
-```
-
-macOS 始终原生构建，即使 Docker 正在运行。构建要求 CMake 3.20+ 和 `PATH` 中的 Perl（可用 `perl -v` 检查，缺少时运行 `brew install perl`），静态链接 OpenBLAS 和 LLVM OpenMP 20.1.8，
-仅导出 VSAG C API，以隔离其他包的 OpenMP 运行时。固定版本的 OpenMP 源码会自动下载并编译，
-仅 macOS wheel 包含其 Apache-2.0-with-LLVM-exception 许可证及归属声明。
-源码构建需要访问 GitHub Release 下载地址，或通过 `VSAG_THIRDPARTY_OPENMP_20_1_8` 和
-`VSAG_THIRDPARTY_LLVM_CMAKE_20_1_8` 配置镜像 URL，分别提供未修改的 `openmp-20.1.8.src.tar.xz` 和
-`cmake-20.1.8.src.tar.xz`；镜像文件仍须通过 SHA256 校验。OpenMP 子构建使用与 VSAG 相同的
-`CMAKE_BUILD_PARALLEL_LEVEL` 并发上限。
-构建会自动安装 `delocate`，修复动态依赖并检查本机架构；随后运行 Mach-O 审计，要求唯一原生库为
-`libvsag_c.dylib`、仅依赖系统库、仅导出 C API、包含许可证元数据，并且部署目标不高于 wheel 标签，最后安装并运行测试。
-
-默认 `MACOSX_DEPLOYMENT_TARGET` 为 `15.0`，统一应用于 VSAG 及从源码构建的依赖；默认构建无需设置环境变量。
-如需调整部署目标，可设置 `MACOSX_DEPLOYMENT_TARGET`；如需限制编译并发，可设置 `CMAKE_BUILD_PARALLEL_LEVEL`。
-`macosx_15_0_arm64` 标签声明最低支持 macOS 15，CI 也在此系统版本上运行。
-TestPyPI 包含 macOS arm64，正式 PyPI 发布仍只包含 Linux。在测试环境中安装 `torch` 和 `scikit-learn` 可同时运行可选的 OpenMP 共存测试。
-
-macOS wheel 构建启用 `VSAG_OPENMP_STATIC`，普通 C++ 构建仍使用动态 OpenMP。
-C++ 构建可通过 Homebrew 安装 `libomp`，或向 CMake 传入 `-DLIBOMP_PREFIX=/path/to/libomp`。
-wheel 构建可通过可选的 `LIBOMP_PREFIX` 环境变量指定包含 `$LIBOMP_PREFIX/include/omp.h` 和 `$LIBOMP_PREFIX/lib/libomp.a` 的自定义安装；
-静态库的最低系统要求不能高于部署目标。构建会拒绝要求较新系统的 Homebrew 库，而不会仅修改标签。
-取消 `LIBOMP_PREFIX` 即恢复使用兼容部署目标的源码构建。
-
-如果想直接使用源码树中的构建结果，而不打包 wheel：
+如果希望直接加载源码树中的 CMake 编译产物而不打包 wheel：
 
 ```bash
-make debug VSAG_ENABLE_PYBINDS=ON              # 生成 build/src/libvsag_c.so
+make debug VSAG_ENABLE_PYBINDS=ON              # 生成 libvsag_c.so（macOS 为 .dylib）
 bash scripts/python/prepare_python_build.sh    # 生成 python/pyvsag/_version.py
 export PYVSAG_LIBRARY="$PWD/build/src/libvsag_c.so"
 export PYTHONPATH="$PWD/python"
 ```
 
-macOS 上将 `build/src/libvsag_c.so` 替换为 `build/src/libvsag_c.dylib`。
+在 macOS 上将 `PYVSAG_LIBRARY` 指向 `$PWD/build/src/libvsag_c.dylib`。未设置 `PYVSAG_LIBRARY` 时，`pyvsag` 默认加载随包安装的 `libvsag_c` 动态库。
 
-`PYVSAG_LIBRARY` 指定要加载的 `libvsag_c`；未设置时，`pyvsag` 加载与 Python 文件放在一起的那一份。
+## 最小可运行示例
 
-## 快速开始
-
-`pyvsag.Index(name, parameters)` 接受索引名称和 JSON 字符串形式的参数，与 C++ 的
-`vsag::Factory::CreateIndex` 签名对应。也接受 `dict`（或任意 `Mapping`）并序列化为 JSON，
-便于在代码中直接构造参数：
+`pyvsag.Index(name, parameters)` 接收索引工厂名称，以及 JSON 字符串或 Python `dict`（任意 `Mapping`）：
 
 ```python
-import json
 import numpy as np
 import pyvsag
 
 dim = 128
 num_elements = 10_000
+rng = np.random.default_rng(42)
 
-data = np.random.random((num_elements, dim)).astype(np.float32)
+vectors = rng.random((num_elements, dim), dtype=np.float32)
 ids = np.arange(num_elements, dtype=np.int64)
 
-index_params = json.dumps({
+index_params = {
     "dtype": "float32",
     "metric_type": "l2",
     "dim": dim,
     "index_param": {
-        "base_quantization_type": "fp32",
+        "base_quantization_type": "sq8",
+        "precise_quantization_type": "fp32",
+        "use_reorder": True,
         "max_degree": 32,
-        "ef_construction": 300,
+        "ef_construction": 200,
     },
-})
+}
 
 index = pyvsag.Index("hgraph", index_params)
-index.build(vectors=data, ids=ids, num_elements=num_elements, dim=dim)
+failed_ids = index.build(vectors=vectors, ids=ids, num_elements=num_elements, dim=dim)
+assert failed_ids == []
 
-query = np.random.random(dim).astype(np.float32)
-search_params = json.dumps({"hgraph": {"ef_search": 100}})
+query = rng.random(dim, dtype=np.float32)
 result_ids, result_dists = index.knn_search(
-    vector=query, k=10, parameters=search_params,
+    vector=query,
+    k=10,
+    parameters={"hgraph": {"ef_search": 100}},
 )
-for rid, rdist in zip(result_ids, result_dists):
-    print(f"{rid}: {rdist}")
+for neighbor_id, distance in zip(result_ids, result_dists):
+    print(f"id={neighbor_id} dist={distance:.4f}")
 ```
 
-可用的索引类型和参数请参考 [创建索引](create_index.md) 和 [索引参数](../resources/index_parameters.md)。完整示例位于仓库的
-[`examples/python/`](https://github.com/antgroup/vsag/tree/main/examples/python) 目录，建议从
-`103_index_hgraph.py` 开始。
+完整可运行脚本位于 [`examples/python/`](https://github.com/antgroup/vsag/tree/main/examples/python)（推荐从 `103_index_hgraph.py`、`106_index_ivf.py` 和 `109_index_sindi.py` 开始）。索引选型与调参方法见 [5 分钟快速上手](quickstart.md) 和[稠密向量检索](../scenarios/dense_search.md)。
 
-## 数据类型与输入规则
+## `pyvsag.Index` 接口参考
 
-| 索引 `dtype` | 传给 `build`、`add` 和各搜索方法的向量 |
+`Index` 各方法的 `parameters` 参数均接受 JSON `str` 或可 JSON 序列化的 `Mapping`（`dict`）。快照序列化与 C++ 共用同一套二进制流格式，参数一致时可在 Python 与 C++ 之间直接互读。
+
+| 方法签名 | 返回值 | 说明 |
+| --- | --- | --- |
+| `Index(name, parameters)` | `Index` | 创建索引，对应 `vsag::Factory::CreateIndex`；索引名未知或参数非法时抛出 `RuntimeError`。 |
+| `Index.from_file(path, build_parameter=None)` | `Index` | 类方法，从文件 footer 元信息直接重新打开 `hgraph` 快照；非 HGraph 文件抛出 `RuntimeError`。 |
+| `build(vectors, ids, num_elements, dim)` | `list[int]` | 构建稠密索引，返回插入失败的 ID 列表（全部成功时返回 `[]`）。 |
+| `build(index_pointers, indices, values, ids)` | `list[int]` | 从 CSR 数组构建稀疏索引，返回插入失败的 ID 列表。 |
+| `add(vectors, ids, num_elements, dim)` | `list[int]` | 向索引增量写入稠密向量，返回插入失败的 ID 列表。 |
+| `add(index_pointers, indices, values, ids)` | `list[int]` | 向索引增量写入稀疏 CSR 向量，返回插入失败的 ID 列表。 |
+| `remove(ids)` | `int` | 按一维整数 ID 数组删除向量，返回实际删除条数。 |
+| `knn_search(vector, k, parameters)` | `(ndarray, ndarray)` | 单条稠密查询检索，返回长度为 `actual_count <= k` 的一维 `(ids, distances)` 数组（不填充补齐）。 |
+| `knn_search(index_pointers, indices, values, k, parameters)` | `(ndarray, ndarray)` | 稀疏 CSR 批量检索，返回 `(num_queries, k)` 二维数组，不足 `k` 处以 ID `-1` 与距离 `+inf` 填充。 |
+| `knn_search_with_statistics(...)` | `(ndarray, ndarray, str \| list[str])` | 执行稠密或稀疏 `knn_search`，并附带查询统计 JSON（稠密为 `str`，稀疏批量为 `list[str]`）。 |
+| `range_search(point, threshold, parameters)` | `(ndarray, ndarray)` | 单条稠密查询范围检索，返回距离不超过 `threshold` 的一维 `(ids, distances)` 数组。 |
+| `range_search_with_statistics(point, threshold, parameters)` | `(ndarray, ndarray, str)` | 执行 `range_search`，并额外返回查询统计 JSON 字符串。 |
+| `calc_distances_by_id(query, ids)` | `ndarray` | 计算单条一维 `float32` 查询到一维候选 `ids` 的距离（缺失或已删除 ID 返回 `NaN`）。 |
+| `cal_distance_by_id(query, ids)` | `ndarray` | `calc_distances_by_id(query, ids)` 的兼容旧别名。 |
+| `save(filename)` | `None` | 以原生流格式将索引写入 `filename`；文件 I/O 失败抛出 `OSError`。 |
+| `load(filename)` | `None` | 将 `filename` 反序列化至参数匹配的 `Index` 实例；文件 I/O 失败抛出 `OSError`。 |
+| `get_num_elements()` | `int` | 返回索引当前包含的向量条数。 |
+| `get_memory_usage()` | `int` | 返回索引当前占用的内存字节数。 |
+| `check_id_exist(id)` | `bool` | 判断指定 `id` 当前是否存在于索引中。 |
+| `get_min_max_id()` | `(int, int)` | 返回当前有效 ID 的 `(min_id, max_id)`；空索引或不支持时抛出 `VsagError`。 |
+| `supports(feature)` | `bool` | 查询小写特性名（去掉 `SUPPORT_` 前缀，如 `"knn_search"`、`"delete_by_id"`、`"get_stats"`）。 |
+| `get_stats()` | `dict` | 返回内存 `hgraph` 索引的静态图结构与健康度指标；其他索引抛出 `ValueError`。 |
+| `analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None, missed_recall=None)` | `dict` | 对 `hgraph` 索引执行基于查询的召回率、耗时与未召回归因分析。 |
+
+接口使用边界：
+
+- **不提供单独的 `train()` 方法：** `pyvsag.Index` 在 `build(...)` 内一次性完成训练与建库。如需先独立 `Train` 再分批 `Add`，请使用 [C++ API](../api/) 或 [C API](c_api.md) 中的 `vsag_index_train`。
+- **尚未在 `pyvsag` 暴露的能力：** ID/属性过滤器、附加信息（Extra Info）、迭代式搜索、原地更新 ID/向量，以及多向量检索（`simq` / `warp`）目前仅在 C++ 接口提供（数据型与回调型 ID 过滤器亦可通过 [C API](c_api.md) 调用）。
+- **`calc_distances_by_id` 的输入转换：** 与 `build` / `knn_search` 不同，`calc_distances_by_id` 会按逻辑顺序将带步长的一维 NumPy 视图自动转换为连续的 `float32` / `int64` 数组。空查询或维度不匹配会抛出 `VsagError`，缺失或已删除的候选 ID 则产出 `NaN`（用 `np.isnan` 检测）。
+
+## 稠密 NumPy 与稀疏 CSR 输入
+
+| 索引 `dtype` | 传给 `build`、`add` 及检索方法的输入格式 |
 | --- | --- |
-| `float32` | `numpy.float32` |
-| `float16` | `numpy.float16` |
-| `bfloat16` | 包含 bfloat16 原始位模式的 `numpy.uint16` 数组 |
+| `float32` | `numpy.float32` 一维连续数组，或行优先二维 `(num_elements, dim)` 矩阵 |
+| `float16` | `numpy.float16` 一维连续数组，或行优先二维 `(num_elements, dim)` 矩阵 |
+| `bfloat16` | 保存原始 16 位 `bfloat16` 位模式的 `numpy.uint16` 数组 |
 | `sparse` | CSR 数组：`index_pointers`（`uint32`）、`indices`（`uint32`）、`values`（`float32`） |
 
-`pyvsag` 不会转换或复制稠密向量，以保持零拷贝；不匹配的输入会以 `ValueError` 拒绝：
+输入校验规则：
 
-- 稠密数组的 dtype 必须与上表完全一致，使用本机字节序，并且是 C 连续的（二维矩阵必须是行优先，且每行长度等于 `dim`）；
-- ID 数组以及稀疏的 `index_pointers`、`indices` 必须是整数数组，数值要落在目标类型（`int64`、`uint32`）范围内；
-  浮点 ID 和越界数值会被拒绝，而不是被截断；
-- `build` 和 `add` 的 `ids` 必须是一维数组，每个向量对应一个元素。
+- **稠密向量零拷贝校验：** 在 `build`、`add`、`knn_search` 与 `range_search` 中，`pyvsag` 不会隐式转换或拷贝稠密数组。输入数组必须与上表 dtype 完全一致、采用本机字节序且为 C 连续内存（`array.flags.c_contiguous`），否则抛出 `ValueError`。
+- **整数 ID 与 CSR 范围校验：** `ids`（`int64`）与稀疏 `index_pointers` / `indices`（`uint32`）必须为一维整数数组且数值落在目标类型范围内，绝不静默截断。浮点 ID、负数下标、非单调递增的 `index_pointers` 或转为 `float32` 时溢出的稀疏权重均会抛出 `ValueError`。
 
-## 搜索
+### 稀疏 CSR 示例与 `pyvsag.sparse`
 
-| 方法 | 返回值 |
-| --- | --- |
-| `knn_search(vector, k, parameters)` | `(ids, distances)`：形状为 `(actual_count,)` 的数组（`int64`、`float32`）。只返回实际命中，不补齐到 k。 |
-| `knn_search(index_pointers, indices, values, k, parameters)` | 稀疏查询批次的矩形结果，形状为 `(num_queries, k)`，以 ID `-1` / 距离 `+inf` 补齐。 |
-| `range_search(point, threshold, parameters)` | `threshold` 范围内所有结果的 `(ids, distances)`；没有结果时为空数组。 |
-| `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | 上述数组，外加 JSON 字符串形式的搜索统计信息（稀疏批次为字符串列表）。见 [搜索统计](search_statistics.md)。 |
-
-参数可以按位置或按关键字传递（`vector=`、`k=`、`parameters=`、`point=`、`threshold=`）。
-
-## 稀疏向量
-
-稀疏向量使用 CSR 布局：第 `i` 行拥有 `indices[index_pointers[i]:index_pointers[i + 1]]` 及对应的
-`values`；`index_pointers` 从 `0` 开始且不递减。
+CSR 布局中，第 `i` 条向量占据 `indices[index_pointers[i] : index_pointers[i + 1]]` 与对应 `values`，且 `index_pointers[0] == 0`：
 
 ```python
-index = pyvsag.Index("sindi", json.dumps({
+import numpy as np
+import pyvsag
+
+ptrs = np.array([0, 3, 7, 10], dtype=np.uint32)
+cols = np.array([0, 3, 12, 1, 2, 12, 25, 0, 1, 2], dtype=np.uint32)
+vals = np.array([1.0, 2.0, 0.4, 1.5, 1.0, 0.8, 3.0, 0.8, 0.9, 1.1], dtype=np.float32)
+ids = np.array([1001, 1002, 1003], dtype=np.int64)
+
+index = pyvsag.Index("sindi_v2", {
     "dtype": "sparse",
-    "dim": 128,
     "metric_type": "ip",
-    "index_param": {"use_reorder": True, "doc_prune_ratio": 0.0, "window_size": 50000},
-}))
+    "dim": 128,
+    "index_param": {
+        "term_id_limit": 30000,
+        "window_size": 50000,
+        "doc_prune_ratio": 0.1,
+        "use_quantization": "fp16",
+        "use_reorder": True,
+        "rerank_type": "fp32",
+        "term_io": {"type": "memory_io"},
+    },
+})
 index.build(index_pointers=ptrs, indices=cols, values=vals, ids=ids)
-index.add(ptrs, cols, vals, new_ids)
-result_ids, result_dists = index.knn_search(
-    q_ptrs, q_cols, q_vals, 10, json.dumps({"sindi": {"n_candidate": 100}}),
+
+q_ptrs = np.array([0, 2], dtype=np.uint32)
+q_cols = np.array([0, 3], dtype=np.uint32)
+q_vals = np.array([1.0, 1.5], dtype=np.float32)
+res_ids, res_dists = index.knn_search(
+    q_ptrs, q_cols, q_vals, k=2, parameters={"sindi_v2": {"n_candidate": 50}}
 )
 ```
 
-`pyvsag.sparse` 还提供稀疏 HDF5 基准数据布局的解码，见 [数据集格式](../resources/dataset_format.md)。
+读取 `eval_performance` 使用的稀疏 HDF5 评测数据集时，可调用 `pyvsag.sparse` 模块中的 `load_sparse_hdf5(path, splits=("train", "test"), *, require_sparse=True)`（需安装 `h5py`）与 `decode_sparse_bytes(buffer)`。详见[稀疏与词项检索](../scenarios/sparse_search.md)与 [HDF5 数据集格式](../tuning/autotune_and_eval.md#hdf5-数据集格式)。
 
-## 保存与加载
+## 诊断、评测与命令行入口
 
-```python
-index.save("index.bin")
+`pyvsag` 内置索引健康诊断模块（`pyvsag.analyze`）、性能评测模块（`pyvsag.eval`）、随包分发的 `vsag-usage` AI 编程助手技能查询接口以及对应的命令行工具。
 
-new_index = pyvsag.Index("hgraph", index_params)
-new_index.load("index.bin")
-```
-
-文件打开或最终 stream I/O 失败时，`save` 与 `load` 抛出 `OSError`；核心序列化/反序列化失败抛出 `VsagError`。保存失败不保证事务性回滚，可能留下部分文件。这里沿用 native stream 格式，不引入 Python 专属持久化格式。
-
-## 诊断
-
-`pyvsag` 暴露了库的诊断能力：已构建索引的静态分析、针对搜索质量的查询分析，以及序列化索引
-文件的元信息读取。这些能力都不会重建索引，也不会改变索引配置。诊断功能（`get_stats`、
-`analyze`、`Index.from_file`、`supports` 的诊断特性以及命令行）仅支持 HGraph 索引；
-`pyvsag.analyze.inspect_file` 可读取任意序列化索引文件的元信息。
-
-| 接口 | 返回值 | 用途 |
+| 入口 | 类型 | 说明 |
 | --- | --- | --- |
-| `index.get_stats()` | `dict` | HGraph 索引的静态结构与健康度指标；其他索引会抛出 `ValueError`。 |
-| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None, missed_recall=None)` | `dict` | 对 `queries` 执行搜索，每个查询保留 `k` 个近邻，并报告召回率与时延；`missed_recall` 可对未召回的参照近邻做逐查询归因。仅支持 HGraph，其他索引会抛出 `ValueError`。 |
-| `index.supports(feature)` | `bool` | 索引是否支持指定特性，例如 `"get_stats"`、`"analyze_index_by_search"`、`"knn_search"` 或 `"serialize_file"`。名称未知时抛出 `ValueError`。诊断特性 `"get_stats"` 与 `"analyze_index_by_search"` 对非 HGraph 索引返回 `False`。 |
-| `Index.from_file(path, build_parameter=None)` | `Index` | 重新打开已保存的 HGraph 索引文件，名称、数据类型与维度取自文件。加载其他类型的索引会抛出 `RuntimeError`，错误信息中指明索引类型。 |
-| `pyvsag.analyze.inspect_file(path)` | `dict` | 在不重建索引的情况下读取文件元信息（`index_name`、`dim`、`data_type`、`metric_type`、`build_params` 等）。 |
+| `pyvsag analyze <index_path> [options]` | CLI | 检查 `hgraph` 索引快照，可选执行查询召回与未召回归因分析，输出文本、JSON、Markdown 或 HTML 报告。 |
+| `pyvsag-analyze-index` / `python -m pyvsag.analyze` | CLI | 保留原有默认行为的兼容诊断命令。 |
+| `pyvsag eval <job.yaml>` / `pyvsag-eval` | CLI | 运行与 `eval_performance` 兼容的 YAML 评测任务（`python -m pyvsag.eval`；需安装 `pyvsag[eval]`）。 |
+| `pyvsag skill [--path \| --print]` | CLI | 输出内置 `vsag-usage` 技能包目录路径（`--path`，默认），或将 `SKILL.md` 内容打印至标准输出（`--print`）。 |
+| `pyvsag.get_skill_path()` | Python | 返回指向内置 `vsag-usage` 技能包目录（含 `SKILL.md`）的 `pathlib.Path` 对象。 |
+| `pyvsag.analyze.inspect_file(path)` | Python | 在不重建索引的前提下读取任意序列化索引文件的 footer 元信息（`index_name`、`dim`、`data_type`、`metric_type` 等）。 |
+| `pyvsag.analyze.build_report(...)` / `render_report(...)` | Python | 按规则集评估诊断结论（支持 `lang="en"` 或 `"zh"`），并渲染为 `"text"`、`"json"`、`"markdown"` 或 `"html"`。 |
+| `pyvsag.eval`（`EvalDataset`、`evaluate_build`、`evaluate_search`、`run_job`） | Python | 基于原生评测内核，直接对 NumPy 数组或 HDF5 数据集测量建库吞吐、内存、召回率与 QPS。 |
 
-同一条诊断流水线也可以从命令行使用：安装 wheel 后会提供 `pyvsag-analyze-index`
-（也可 `python -m pyvsag.analyze`），它加载已保存的 HGraph 索引文件、可选地做查询分析，并以 JSON、文本、
-Markdown 或 HTML 输出报告。详见[索引分析](../resources/analyze_index.md)文档中的
-「命令行（pip）」一节。
-
-每个统计或分析结果都带有 `_analysis` 对象：
-
-```json
-{
-  "_analysis": {
-    "schema_version": 1,
-    "index_type": "hgraph",
-    "analysis_type": "stats",
-    "status": "complete",
-    "consistency": "weak_snapshot",
-    "reference": "none"
-  }
-}
-```
-
-`analysis_type` 在 `get_stats` 中为 `"stats"`，在 `analyze` 中为 `"search"`。`status` 为 `complete`
-表示所有可用指标都已计算，`partial` 表示部分指标被记录在 `_analysis.skipped` 中，
-`not_applicable` 表示请求合法但没有任何指标可计算（例如对空索引做查询分析）。
-
-### 静态分析
-
-`get_stats()` 报告 HGraph 索引在不执行搜索时已知的信息。其他索引类型会抛出 `ValueError`。
+Python 代码诊断示例（`get_stats`、`analyze` 与 `Index.from_file` 仅支持 `hgraph` 索引）：
 
 ```python
-stats = index.get_stats()
-print(stats["total_count"], stats["average_degree"])
-```
+import pyvsag
 
-### 查询分析
+info = pyvsag.analyze.inspect_file("hgraph.index")
+loaded = pyvsag.Index.from_file("hgraph.index")
 
-`analyze` 在 HGraph 索引上执行搜索，并报告结果与参考近邻的接近程度。其他索引类型会抛出
-`ValueError`。`queries` 是二维稠密查询矩阵；`k` 是每个查询保留的近邻数，`parameters` 是搜索参数。
-
-计算召回率需要参考结果，通过下列关键字参数提供。每个参数既可以传内存中的数组（调用期间会被写入
-临时文件），也可以传路径：
-
-- `groundtruth`：`(num_queries, >= k)` 的整数 id 矩阵（或 `(ids, distances)` 二元组），或
-  `.dev.gt` 文件的路径。只给 id 矩阵时距离会被写为 0，因此 `recall_query` 仍然有效，但
-  `avg_distance_query` 没有意义；需要距离时请传 `(ids, distances)` 二元组。HGraph 的
-  分析器会读取该文件，分析开始前按与数组相同的规则检查其文件头与大小：文件缺失或被截断、行数不等于查询数、列数少于 `k` 时抛出
-  `ValueError`。
-- `base`：原始底库数据，`float32` 矩阵或这类文件的路径。分析器据此计算精确的标准答案。
-- `save_groundtruth`：分析器生成的标准答案的写出路径。分析器先写入该路径旁的私有（权限 0700）目录，只有完整的标准答案文件才会替换它；否则已有文件保持不变，报告在 `_analysis.skipped.save_groundtruth_path` 中给出原因。若该路径已存在但不是普通文件（例如设备节点或 FIFO），抛出 `ValueError`。若该路径是符号链接，替换的是链接本身，不会写入其指向的文件。该路径所在目录在 `analyze` 开始时即被打开，调用期间重命名该目录或将其替换为链接都无法改变写出位置。
-
-`_analysis.reference` 说明召回率参考结果的来源：由用户提供的标准答案或原始底库向量得到时为
-`exact`，由量化编码推导得到时为 `approximate`，未计算召回率时为 `none`。索引无法使用的选项会被
-记录在 `_analysis.skipped` 中。文件布局与各索引的指标见
-[索引分析](../resources/analyze_index.md)。
-
-```python
-report = index.analyze(
-    queries, 10, {"hgraph": {"ef_search": 100}}, base=base_vectors,
-)
-print(report["_analysis"]["reference"], report["recall_query"])
-```
-
-`missed_recall` 进一步回答**为什么**这些参照近邻被漏掉，而不仅仅是漏掉了多少。归因仅由 `HGraph`
-实现，结果放在结果字典根节点的 `missed_recall` 键下；其它索引会改为把 `missed_recall` 记录在
-`_analysis.skipped` 中。
-
-- `missed_recall=True` 以默认值开启归因（最多归因 `100` 个查询、最多 `20` 条明细）；默认的
-  `None`（或 `False`）表示关闭。
-- 传入字典可限制规模，例如 `{"max_queries": 50, "max_details": 10}`。只接受 `enable`、
-  `max_queries` 与 `max_details` 三个键；出现未知键或计数越界抛出 `ValueError`，取值类型错误
-  抛出 `TypeError`。
-- 同时传入 `missed_recall` 与已经包含 `analyze.missed_recall` 的 `parameters` 会抛出
-  `ValueError`。
-
-```python
-report = index.analyze(
-    queries, 10, {"hgraph": {"ef_search": 100}},
-    groundtruth=ground_truth,
+stats = loaded.get_stats()
+report = loaded.analyze(
+    queries,
+    10,
+    {"hgraph": {"ef_search": 100}},
+    base=base_vectors,
     missed_recall={"max_queries": 50, "max_details": 10},
 )
-print(report["missed_recall"]["summary"])
+print(stats["_analysis"]["status"], report["recall_query"])
 ```
 
-暂不支持过滤条件，请传 `filter=None`。参数非法（例如 `k < 1`、数据类型或维度不匹配，或在
-`parameters` 与关键字参数中同时设置了同一个 `analyze` 键）时抛出 `ValueError`，库返回的失败信息
-抛出 `RuntimeError`。
+`analyze(...)` 关键规则：
 
-### 重新打开索引文件
+- **召回真值来源：** 传入 `base`（二维 `float32` 矩阵或文件路径）实时计算精确真值，或传入 `groundtruth`（`(num_queries, >= k)` 整数 ID 矩阵、`(ids, distances)` 二元组，或 `.dev.gt` 文件路径）。设置 `save_groundtruth` 可将生成的真值原子写入普通文件路径。
+- **未召回归因（`missed_recall`）：** 传 `missed_recall=True` 启用默认上限（最多 `100` 条查询、`20` 条明细），或传入包含 `enable`、`max_queries`、`max_details` 的字典。切勿同时在 `parameters` 内重复设置 `analyze.missed_recall`。
+- **双语报告与 `_analysis` 元数据：** 向 `build_report(...)` 传 `lang="zh"` 或在命令行指定 `--lang zh`（或环境变量 `VSAG_REPORT_LANG=zh`）可生成中文报告。`get_stats()` 与 `analyze()` 返回的字典均包含 `_analysis` 字段，记录 `schema_version`、`analysis_type`（`"stats"` 或 `"search"`）、`status`（`"complete"`、`"partial"` 或 `"not_applicable"`）以及 `reference`（`"exact"`、`"approximate"` 或 `"none"`）。
+- **`Index.from_file` 内存保护：** 重新打开 `hgraph` 快照时，`build_parameter` 中指定的文件型存储（`buffer_io`、`mmap_io`、`async_io`、`uring_io`）会被自动转为内存加载，防止诊断操作修改生产索引的底层文件。
 
-`Index.from_file` 可以在不重复构建参数的情况下加载已保存的 HGraph 索引。加载其他类型的索引会抛出
-`RuntimeError`，错误信息中指明文件中记录的索引类型：
+完整命令行参数、报告字段定义与 `pyvsag.eval` 用法见[在线调优与索引诊断](../tuning/diagnostics.md)和[自动调优与性能评估](../tuning/autotune_and_eval.md)。
 
-```python
-info = pyvsag.analyze.inspect_file("index.bin")
-print(info["index_name"], info["dim"], info["metric_type"])
+## 错误处理、日志与并发
 
-loaded = pyvsag.Index.from_file("index.bin")
-assert loaded.get_num_elements() == index.get_num_elements()
-```
-
-`build_parameter`（JSON `str`、`dict` 或 `Mapping`）会覆盖文件中记录的参数，仅当文件记录的元信息
-不足以自行重开索引时才需要提供。此时索引名称、数据类型与维度都取自该参数，因此请在其中写上
-`type`（或 `index_param.type`），使加载出的索引被识别为 HGraph，从而可通过诊断接口使用。
-其中指定的文件存储（`buffer_io`、`mmap_io`、`async_io` 或 `uring_io` 及其文件路径）会被忽略，
-加载的副本保留在内存中，因此重开快照不会写入生产者的底层文件。
-
-## 索引操作
-
-| 方法 | 返回值 | 说明 |
+| 异常场景 | 抛出异常类型 | 说明 |
 | --- | --- | --- |
-| `build(...)` | 失败 ID 的 `list[int]` | 稠密 `build(vectors, ids, num_elements, dim)` 或稀疏 `build(index_pointers, indices, values, ids)`。 |
-| `add(...)` | 失败 ID 的 `list[int]` | 与 `build` 相同的两种形式。 |
-| `remove(ids)` | `int` | 删除一维整数 ID 数组，返回实际删除的数量。成功但没有删除时返回 `0`；失败抛出异常。 |
-| `get_num_elements()` | `int` | 索引当前元素数量。 |
-| `get_memory_usage()` | `int` | 索引占用的内存字节数。 |
-| `check_id_exist(id)` | `bool` | 指定 ID 当前是否存在。 |
-| `get_min_max_id()` | `(min_id, max_id)` | 返回 native 最小/最大 ID；失败抛出异常，不返回伪造哨兵。 |
-| `calc_distances_by_id(query, ids)`（旧别名 `cal_distance_by_id`） | `numpy.ndarray` | 每个 ID 一个 float32 距离；缺失或已删除的 ID 为 `NaN`，可用 `numpy.isnan` 判断。 |
-
-```python
-# 添加两条稠密向量
-new_vectors = np.random.random((2, dim)).astype(np.float32)
-new_ids = np.array([10_001, 10_002], dtype=np.int64)
-index.add(new_vectors, new_ids, len(new_ids), dim)
-
-assert index.check_id_exist(10_001)
-print(index.get_num_elements(), index.get_memory_usage())
-print(index.get_min_max_id())
-
-# 计算一个 query 到候选 ID 列表的距离
-candidate_ids = np.array([10_001, 10_002], dtype=np.int64)
-distances = index.calc_distances_by_id(query, candidate_ids)
-
-# 删除 ID；返回值为实际删除数量
-removed = index.remove(candidate_ids)
-```
-
-`add` 接受展开的连续数组或行优先的二维矩阵。具体操作是否受支持仍取决于索引类型。
-
-`calc_distances_by_id` 接受一个一维 float32 query（长度等于索引维度）和一个一维 ID 数组。长度不对的 query
-和空 query 会以 `RuntimeError` 拒绝，不会被当作缺失 ID。其他 NumPy 输入会按需转为连续的 float32 / int64
-数组，正负步长的视图都保持逻辑顺序。它不支持稀疏、多向量或多 query 输入。
-
-## 错误处理与迁移
-
-- 核心操作失败统一抛出 `pyvsag.VsagError`（`RuntimeError` 子类），包含整数 `.code`、公开方法名 `.operation` 和核心错误消息；普通搜索与统计版一致，不再吞错。
-- `.code` 沿用 C++ 的正错误码，在 Python 边界将 C ABI 的负错误码取反，不改变现有 C ABI。
-- `save` / `load` 的文件打开或最终 stream I/O 失败抛出 `OSError`；其他 native 错误仍为 `VsagError`。
-- dtype、形状、布局、字节序、可表示范围错误为 `ValueError`；调用参数类型错误为 `TypeError`。
-- dense KNN 返回实际命中数量的一维数组，不再补齐到 k；稀疏 batch 保留 `(num_queries, k)` 矩形结果，以 ID `-1` 和距离 `+inf` 填充不足部分。
-- build/add 返回失败 ID 列表，部分成功仍返回失败项，空列表表示无失败；忽略返回值的原有调用不受影响。remove/minmax 操作失败不再伪装为 0 或 `(-1, -1)`。
-- CSR 整数在转为 uint32 前检查，拒绝负数和越界；float32 转换溢出拒绝为 `ValueError`，不能静默把有限大数变成 inf。支持的非连续 ID/CSR 数组按逻辑顺序复制，dense 向量的严格 dtype/layout 要求不变。
+| 底层索引操作失败（`build`、`add`、`remove`、检索、`calc_distances_by_id`） | `pyvsag.VsagError` | `RuntimeError` 子类，携带正整数错误码 `.code`、方法名 `.operation` 与消息 `.message`。 |
+| `save` / `load` 文件打开或底层流 I/O 失败 | `OSError` | `save` 失败不保证事务回滚，可能留下半写文件；生产环境建议先写临时文件再原子重命名。 |
+| dtype、形状、内存连续性、字节序或数值范围不合法 | `ValueError` / `TypeError` | 在跨越 C ABI 边界前即拦截报错（向 `analyze` 传入非 `None` 的 `filter` 抛出 `NotImplementedError`）。 |
+| 构造函数、`Index.from_file` 或原生 `analyze` 执行失败 | `RuntimeError` | 索引名称不支持或建库 JSON 参数有误时，`Index(...)` 抛出 `RuntimeError`。 |
 
 ```python
 try:
-    ids, distances = index.knn_search(query, 10, search_params)
-except pyvsag.VsagError as error:
-    print(error.operation, error.code, str(error))
+    result_ids, distances = index.knn_search(query, 10, {"hgraph": {"ef_search": 100}})
+except pyvsag.VsagError as err:
+    print(err.operation, err.code, err.message)
 ```
 
-## 日志
+日志与版本接口：
 
 ```python
-pyvsag.set_logger_off()     # 关闭库的日志输出
-pyvsag.set_logger_info()    # 仅输出重要信息
-pyvsag.set_logger_debug()   # 输出详细调试信息
+pyvsag.set_logger_off()     # 关闭原生 VSAG 日志输出
+pyvsag.set_logger_info()    # 仅输出 INFO 及以上级别日志
+pyvsag.set_logger_debug()   # 输出 DEBUG 及以上级别详细日志
+print(pyvsag.__version__)
 ```
 
-`pyvsag.__version__` 为包的版本号。
+- **多线程与 GIL：** 每次进入底层 C++ 库时都会释放 Python GIL。支持多个 Python 线程并发执行 `knn_search` 与 `range_search`；库内部 OpenMP 并行线程数由环境变量 `OMP_NUM_THREADS` 控制。
+- **OpenMP 共存与多进程：** `pyvsag` 对自带的 OpenMP 符号做了隔离，可与 PyTorch、scikit-learn 按任意顺序在同一进程内导入（已在 `torch==2.15.0`、`scikit-learn==1.9.1` 与 `KMP_DUPLICATE_LIB_OK=FALSE` 下验证）。使用 `multiprocessing` 时请务必采用 `spawn` 启动方式，切勿跨 `fork` 共享 `Index` 实例。
+- **浅拷贝语义：** `copy.copy(index)` 与原对象共享同一个原生索引句柄，底层资源在最后一个 Python 引用被回收时释放。
 
-## 线程与进程
+## 下一步
 
-- 每次调用 C++ 库时都会释放 GIL，库内部的 OpenMP 线程不受 GIL 影响，线程数可通过 `OMP_NUM_THREADS` 控制。
-  支持多个 Python 线程并发搜索；其他并发操作遵循 C++ 索引的规则。
-- `pyvsag` 可以与 PyTorch、scikit-learn 等其他 OpenMP 使用者共存于同一进程；
-  `tests/python/test_openmp_coexistence.py` 覆盖了所有导入顺序。
-- 使用 `multiprocessing` 时请选择 `spawn` 启动方式，不要在 `fork` 之间共享索引。
-- 对 `copy.copy(index)` 得到的浅拷贝与原对象共享同一个原生索引；最后一个引用消失时才释放原生索引。
-
-## 与 C++ 库的关系
-
-`pyvsag` 封装的是同一份 `vsag::Index` 实现，并与 C++ 共享底层索引二进制，因此行为和性能特征一致。
-只要参数匹配，就可以在 Python 中构建索引、在 C++ 中加载（反之亦然）。大多数 C++ 参数在 Python 中以相同的
-JSON 字段传递；C++ 新增的索引类型、量化方式和距离度量会随 `pyvsag` 的下一个 release 发布。
-
-发布的 wheel 使用 `ENABLE_LIBAIO=OFF` 构建，因此不依赖 libaio。`async_io` 仍可选用，但会退化为带缓冲的
-兼容后端（单次 `buffer_io` 读取，且写入后不做 fsync），并只打印一次警告；需要真正的 libaio 路径时，请在本地用
-`VSAG_ENABLE_LIBAIO=ON pip install python/` 自行构建。详见[磁盘索引](../resources/disk_index.md)。
-
-## Node.js 对应接口
-
-Node.js 的 `calcDistancesById(query, ids)` 和旧别名 `calDistanceById(query, ids)` 返回一维
-`Float32Array`。query 必须为 `Float32Array`，ID 必须为 `BigInt64Array`，其他数组类型抛出 `TypeError`；
-实际 query 长度通过 C++ Dataset API 校验，底层操作失败时抛出包含 C++ 信息的 `Error`。缺失或已删除的
-ID 返回 `NaN` 距离（可用 `Number.isNaN` 判断），不属于操作失败。
+- [5 分钟快速上手](quickstart.md) 与[核心概念](core_concepts.md) — 回顾索引生命周期、距离度量公式与 JSON 参数结构。
+- [稠密向量检索](../scenarios/dense_search.md) 与[稀疏与词项检索](../scenarios/sparse_search.md) — 为 `hgraph`、`ivf` 与 `sindi_v2` 选择 Tier 1 生产配置。
+- [持久化与序列化](../scenarios/persistence.md) 与[索引生命周期与可变性](../scenarios/index_lifecycle.md) — 管理快照落盘、增量 `add` / `remove` 与跨 C++/Python 加载。
+- [在线调优与索引诊断](../tuning/diagnostics.md) 与[自动调优与性能评估](../tuning/autotune_and_eval.md) — 深入使用 `pyvsag analyze` 与 `pyvsag.eval`。
+- [C++ API 参考](../api/)、[C API](c_api.md) 与 [Node.js / TypeScript（`vsag`）](../api/typescript.md) — 对比各语言绑定的接口覆盖范围。

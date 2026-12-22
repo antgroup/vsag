@@ -543,6 +543,19 @@ public:
     }
 
     static void
+    PinPiPNNRoute(Pyramid& index) {
+        auto& root = Root(index);
+        auto route = root.make_route_graph();
+        route->SetMaxCapacity(root.graph_->TotalCount());
+        route->InsertNeighborsById(0, Vector<InnerIdType>({1, 9}, index.allocator_));
+        const Vector<InnerIdType> back_edge(1, 0, index.allocator_);
+        route->InsertNeighborsById(1, back_edge);
+        route->InsertNeighborsById(9, back_edge);
+        root.routing_->graphs.assign(1, route);
+        root.entry_point_ = 0;
+    }
+
+    static void
     CheckSeparatedRouteConnectivity(Pyramid& index) {
         const auto& root = Root(index);
         REQUIRE_FALSE(root.routing_->graphs.empty());
@@ -3202,6 +3215,94 @@ TEST_CASE("Pyramid PiPNN preserves ordered rows and independent storage for repe
     vsag::PyramidDuplicateTestPeer::CheckIndependentPiPNNPaths(*test.index);
 }
 
+TEST_CASE("Pyramid PiPNN resumes routed KNN outside a small bottom component",
+          "[ut][pyramid][pipnn][route_refill]") {
+    const bool reorder = GENERATE(false, true);
+    auto test = MakeRootPyramidIndex(
+        vsag::PYRAMID_ROOT_GRAPH_TYPE_MULTI_LAYER, reorder, vsag::GRAPH_TYPE_VALUE_PIPNN);
+    constexpr uint64_t count = 40;
+    std::vector<float> vectors(count * PYRAMID_TEST_DIM, 0.0F);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> paths(count, "");
+    for (uint64_t i = 0; i < count; ++i) {
+        vectors[i * PYRAMID_TEST_DIM] = static_cast<float>(i < 9 ? i : i + 100);
+    }
+    REQUIRE(test.index->Build(MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count))
+                .empty());
+    // Pin the route independently of the standard library's level sampler. The bottom
+    // graph can reach only [0, 8] from 0. Route neighbor 1 is already visited, 9 is not.
+    vsag::PyramidDuplicateTestPeer::PinPiPNNRoute(*test.index);
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(PYRAMID_TEST_DIM)
+                     ->Float32Vectors(vectors.data())
+                     ->Owner(false);
+    const auto result =
+        test.index->KnnSearch(query, 10, R"({"pyramid":{"ef_search":16}})", nullptr);
+    REQUIRE(result->GetDim() == 10);
+    REQUIRE(std::equal(ids.begin(), ids.begin() + 10, result->GetIds()));
+}
+
+TEST_CASE("Pyramid PiPNN refills carry split RaBitQ lower bounds into reorder",
+          "[ut][pyramid][pipnn][route_refill]") {
+    vsag::IndexCommonParam common;
+    common.dim_ = PYRAMID_TEST_DIM;
+    common.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+    common.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    const auto config = vsag::JsonType::Parse(R"({
+        "graph_type":"pipnn", "root_graph_type":"multi_layer", "index_min_size":1,
+        "max_degree":8, "ef_construction":32, "build_thread_count":1,
+        "base_quantization_type":"rabitq", "precise_quantization_type":"rabitq",
+        "rabitq_bits_per_dim_base":3, "rabitq_bits_per_dim_precise":5, "use_reorder":true
+    })");
+    vsag::Pyramid index(vsag::Pyramid::CheckAndMappingExternalParam(config, common), common);
+    constexpr uint64_t count = 40;
+    std::vector<float> vectors(count * PYRAMID_TEST_DIM, 0.0F);
+    std::vector<int64_t> ids(count);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<std::string> paths(count, "");
+    for (uint64_t i = 0; i < count; ++i) {
+        vectors[i * PYRAMID_TEST_DIM] = static_cast<float>(i);
+    }
+    REQUIRE(
+        index.Build(MakePyramidDataset(vectors.data(), ids.data(), paths.data(), count)).empty());
+    vsag::PyramidDuplicateTestPeer::PinPiPNNRoute(index);
+    const auto& graph = vsag::PyramidDuplicateTestPeer::Root(index).graph_;
+    const auto pin = [&](vsag::InnerIdType id, std::initializer_list<vsag::InnerIdType> neighbors) {
+        graph->InsertNeighborsById(
+            id, vsag::Vector<vsag::InnerIdType>(neighbors, common.allocator_.get()));
+    };
+    // The first component has only two IDs. Starting again at 9 fills the three
+    // heap slots with 9, 10 and 30 before expanding 10 discovers 14.
+    pin(0, {1});
+    pin(1, {0});
+    pin(9, {10, 30});
+    pin(10, {14});
+    pin(14, {9});
+    pin(30, {9});
+
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(PYRAMID_TEST_DIM)
+                     ->Float32Vectors(vectors.data())
+                     ->Owner(false);
+    const auto result = index.KnnSearch(
+        query,
+        3,
+        R"({"pyramid":{"ef_search":3,"rabitq_one_bit_search":true,"rabitq_error_rate":1e-6}})",
+        nullptr);
+    REQUIRE(result->GetDim() == 3);
+    const std::array<int64_t, 3> expected{0, 1, 9};
+    REQUIRE(std::equal(expected.begin(), expected.end(), result->GetIds()));
+    const auto stats = vsag::JsonType::Parse(result->GetStatistics());
+    // After merging, only 0, 1 and 9 fit in the heap. Reorder sees 14 as a
+    // fourth candidate only if the retry forwarded its lower bound.
+    REQUIRE(stats["reorder_lower_bound_probe_count"].GetUint64() == 3);
+    REQUIRE(stats["reorder_candidate_count"].GetUint64() == 4);
+}
+
 TEST_CASE("Pyramid PiPNN fused centroid matches explicitly trained build",
           "[ut][pyramid][pipnn][centroid_fusion]") {
     const bool routing = GENERATE(false, true);
@@ -3270,6 +3371,7 @@ TEST_CASE("Pyramid PiPNN fused centroid matches explicitly trained build",
                          ->Dim(dim)
                          ->Float32Vectors(vectors.data() + id * dim)
                          ->Owner(false);
+        CAPTURE(id, routing);
         const auto a = actual.KnnSearch(query, 10, R"({"pyramid":{"ef_search":64}})", nullptr);
         const auto b = expected.KnnSearch(query, 10, R"({"pyramid":{"ef_search":64}})", nullptr);
         REQUIRE(a->GetDim() == b->GetDim());

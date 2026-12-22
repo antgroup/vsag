@@ -1,458 +1,289 @@
-# pyvsag
+<!-- vsag-doc
+tier: 1
+category: api
+status: recommended
+languages: python
+-->
 
-`pyvsag` is the official Python binding for VSAG. It is a pure-Python layer that calls the
-[C API](c_api.md) (`libvsag_c`) through [cffi](https://cffi.readthedocs.io/), so one
-`py3-none` platform wheel per architecture serves every CPython 3.10+ release. Data crosses
-the boundary only as pointer, shape and dtype, hence it does not depend on the NumPy ABI. Sources
-live under [`python/`](https://github.com/antgroup/vsag/tree/main/python).
+# Python (pyvsag)
+
+`pyvsag` is the official Python binding for VSAG. It calls the versioned [C API](c_api.md) (`libvsag_c`) through `cffi`, so one `py3-none` wheel per CPU architecture serves every CPython 3.10+ release without depending on the CPython or NumPy C ABI.
+
+| Item | Details |
+| --- | --- |
+| Package | `pip install pyvsag` (optional evaluation extras: `pip install "pyvsag[eval]"`) |
+| Tier / Status | Tier 1 — Recommended Python API |
+| Python & runtime | CPython 3.10+ (verified on 3.10–3.14); installs `numpy` and `cffi>=1.15` automatically with bundled OpenMP |
+| Prebuilt wheels | Linux `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64` (glibc 2.28+), and macOS 15+ `macosx_15_0_arm64` (Apple Silicon) |
+| Vector modalities | Dense (`float32`, `float16`, `bfloat16` as `uint16` bits) and sparse CSR (`uint32` pointers/indices, `float32` values) |
+| CLI entry points | `pyvsag` (`pyvsag analyze`, `pyvsag eval`, `pyvsag skill`), `pyvsag-analyze-index`, `pyvsag-eval` |
+| Related | [Installation](installation.md), [5-Minute Quickstart](quickstart.md), [Online Optimization and Diagnostics](../tuning/diagnostics.md) |
 
 ## Installation
 
+Install the latest release wheel from PyPI:
+
 ```bash
 pip install pyvsag
+
+# Optional: add h5py and pyyaml for pyvsag.eval and pyvsag.sparse.load_sparse_hdf5
+pip install "pyvsag[eval]"
 ```
 
-Requirements:
+Platform and runtime notes:
 
-- **Platform:** Linux `x86_64` or `aarch64` with glibc 2.28 or later (`manylinux_2_28`; for example
-  Ubuntu 20.04+, Debian 10+, RHEL/Alma/Rocky 8+). macOS, Windows and musl-based distributions such as
-  Alpine have no wheels on the production PyPI index. macOS arm64 wheels are available through
-  the TestPyPI workflow below, or can be built locally.
-- **Python:** CPython 3.10 or later. 3.10 to 3.14 are supported; later releases need no new wheel, because the wheel does not depend on the Python ABI.
-- **Dependencies:** `numpy` and `cffi`, installed automatically. The wheel bundles its OpenMP runtime
-  and has no libaio, libcurl or OpenBLAS dependency.
+- **Supported platforms:** Linux `x86_64` and `aarch64` with glibc 2.28+ (`manylinux_2_28`, such as Ubuntu 20.04+, Debian 10+, RHEL/Rocky/AlmaLinux 8+) and macOS 15+ on Apple Silicon (`macosx_15_0_arm64`). Windows, Intel macOS, and musl-based Linux distributions (such as Alpine) do not have prebuilt wheels.
+- **Bundled dependencies:** Prebuilt wheels bundle their OpenMP runtime and do not require `libaio`, `libcurl`, or system OpenBLAS.
+- **Linux `async_io` fallback:** Prebuilt wheels compile with `ENABLE_LIBAIO=OFF`, so selecting `async_io` logs a one-time warning and falls back to buffered reads. Build locally with `VSAG_ENABLE_LIBAIO=ON pip install python/` when native `libaio` is required; see [Disk-Backed and Low-Memory Search](../scenarios/disk_search.md).
 
 ### Nightly builds (TestPyPI)
 
-Wheels built from `main` are published to TestPyPI by the `pyvsag TestPyPI` workflow (nightly and
-manual runs; uploads can be paused). They carry a `.devN` version, so `--pre` is required, and the
-dependencies still come from the real PyPI. The workflow includes Linux x86_64/aarch64 and
-macOS Apple Silicon arm64 (`macosx_15_0_arm64`):
+Nightly `.devN` pre-release wheels built from `main` for Linux (`x86_64`, `aarch64`) and Apple Silicon macOS (`macosx_15_0_arm64`) are published to TestPyPI. Install runtime dependencies from PyPI first, then install the pre-release wheel from TestPyPI with `--no-deps`:
 
 ```bash
 pip install numpy cffi
 pip install --pre --no-deps --index-url https://test.pypi.org/simple/ pyvsag
 ```
 
-The macOS job runs `make pyvsag` and the Mach-O audit, then tests the same SHA-256-verified
-wheel in clean environments: CPython 3.10–3.14 with NumPy 2.x, plus NumPy 1.26.4 on
-CPython 3.10–3.12. Two Python 3.12 lanes require `torch==2.15.0` and `scikit-learn==1.9.1` and all six OpenMP
-import orders, with NumPy 1.26.4 and 2.x and `KMP_DUPLICATE_LIB_OK=FALSE`; missing dependencies
-or skipped OpenMP tests fail the job. The minimum supported macOS is 15, matching the CI runner. This raises the previous macOS 14
-minimum: macOS 14 is no longer supported, including by the default local source build.
-
-Linux and macOS upload independently; only macOS upload waits for the macOS matrix. After upload, a new macOS job downloads the exact
-version from TestPyPI alone (without dependencies or pip cache), verifies the filename and
-SHA-256 against the build manifest, audits it and runs the ordinary suite in a clean environment.
-The download retries for up to ten minutes to allow index propagation. A same-name macOS file already on
-TestPyPI is rejected before upload: rerun only verification in the original upload run, or use a new version.
-Dependencies are installed separately from PyPI. Manual runs with `publish` unchecked can validate any branch and retain
-build/test artifacts without uploading or running the published-wheel check. Source SHA, wheel
-hash, dependency versions and test reports are retained with the workflow artifacts.
-The production PyPI release workflow remains Linux-only.
-
 ### Build from source
+
+Build a wheel from a VSAG checkout and install it from `wheelhouse/`:
 
 ```bash
 make pyvsag
 pip install wheelhouse/pyvsag-*.whl
 ```
 
-`make pyvsag` runs `scripts/python/local_build_wheel.sh` from the repository root and writes the
-wheel to `wheelhouse/`. On Linux, with Docker it builds inside the `manylinux_2_28` image and runs
-all of `tests/python` there. Without Docker it builds a native `linux_<arch>` wheel using
-`python -m build`, installs it into the active virtual environment and runs `tests/python`.
-Outside an active virtual environment the script creates `.venv/` in the repository.
+`make pyvsag` runs `scripts/python/local_build_wheel.sh` from the repository root:
 
-On macOS Apple Silicon, install Xcode Command Line Tools and Homebrew, then run:
+- **Linux:** Uses the `manylinux_2_28` container when Docker is available, or builds a native `linux_<arch>` wheel via `python -m build` and runs the Python test suite in the active virtual environment (creating `.venv/` when none is active).
+- **macOS 15+ (Apple Silicon):** Requires Xcode Command Line Tools, Homebrew, CMake 3.20+, and `perl` on `PATH`:
+  ```bash
+  bash scripts/deps/install_deps_macos.sh
+  make pyvsag
+  ```
+  The macOS wheel build links OpenBLAS and LLVM OpenMP 20.1.8 statically and exports only C ABI symbols so `pyvsag` coexists with other OpenMP packages. For offline environments, point `VSAG_THIRDPARTY_OPENMP_20_1_8` and `VSAG_THIRDPARTY_LLVM_CMAKE_20_1_8` to mirrors of the unmodified `openmp-20.1.8.src.tar.xz` and `cmake-20.1.8.src.tar.xz` archives, or set `LIBOMP_PREFIX` to a static `libomp` installation targeting macOS 15.0 or older. Use `MACOSX_DEPLOYMENT_TARGET` (default `15.0`) and `CMAKE_BUILD_PARALLEL_LEVEL` to customize the target OS baseline and build concurrency.
 
-```bash
-bash scripts/deps/install_deps_macos.sh
-# Activate a Python 3.10+ virtual environment, or put python3 3.10+ on PATH.
-make pyvsag
-```
-
-macOS always builds natively, even when Docker is running. The build requires CMake 3.20+ and
-Perl on `PATH` (`perl -v`; install with `brew install perl` if missing), and
-statically links OpenBLAS and LLVM OpenMP 20.1.8, with only the VSAG C API exported to isolate
-OpenMP from other packages. The pinned OpenMP source is downloaded and built automatically;
-its Apache-2.0-with-LLVM-exception license and attribution are included in macOS wheels only.
-The source build needs access to GitHub release downloads, or mirrors configured through
-`VSAG_THIRDPARTY_OPENMP_20_1_8` and `VSAG_THIRDPARTY_LLVM_CMAKE_20_1_8` (URLs for the unchanged
-`openmp-20.1.8.src.tar.xz` and `cmake-20.1.8.src.tar.xz` archives; SHA256 checks remain enforced).
-The OpenMP sub-build uses the same `CMAKE_BUILD_PARALLEL_LEVEL` limit as VSAG.
-`delocate` is installed automatically, repairs dynamic dependencies and checks the native architecture.
-A Mach-O audit then requires exactly `libvsag_c.dylib`, only system dependencies, C API exports,
-license metadata, and a deployment target no newer than the wheel tag, before installation and tests.
-
-The default `MACOSX_DEPLOYMENT_TARGET` is `15.0`, applied to VSAG and its source-built dependencies.
-No environment variables are needed for the default build. Set `MACOSX_DEPLOYMENT_TARGET` to
-choose another deployment target, or `CMAKE_BUILD_PARALLEL_LEVEL` to limit build concurrency.
-The `macosx_15_0_arm64` tag declares macOS 15 as the minimum; CI runs on that OS version. TestPyPI includes macOS arm64; production PyPI releases
-remain Linux-only. Install `torch` and `scikit-learn` in the test environment to include the optional OpenMP
-coexistence tests.
-
-The macOS wheel build enables `VSAG_OPENMP_STATIC`; ordinary C++ builds keep dynamic OpenMP.
-For C++ builds, install `libomp` with Homebrew or pass `-DLIBOMP_PREFIX=/path/to/libomp` to CMake.
-For a wheel, an optional `LIBOMP_PREFIX` environment variable selects a custom installation containing
-`$LIBOMP_PREFIX/include/omp.h` and `$LIBOMP_PREFIX/lib/libomp.a`; the archive must target the requested macOS version or older.
-Newer Homebrew bottles are rejected instead of being silently relabeled. Unset `LIBOMP_PREFIX` to
-return to the compatible source build.
-
-To develop against an in-tree build without packaging a wheel:
+To develop against an in-tree CMake build without packaging a wheel:
 
 ```bash
-make debug VSAG_ENABLE_PYBINDS=ON              # builds build/src/libvsag_c.so
+make debug VSAG_ENABLE_PYBINDS=ON              # produces libvsag_c.so (.dylib on macOS)
 bash scripts/python/prepare_python_build.sh    # generates python/pyvsag/_version.py
 export PYVSAG_LIBRARY="$PWD/build/src/libvsag_c.so"
 export PYTHONPATH="$PWD/python"
 ```
 
-On macOS, use `build/src/libvsag_c.dylib` instead of `.so`.
+On macOS, set `PYVSAG_LIBRARY` to `$PWD/build/src/libvsag_c.dylib`. When `PYVSAG_LIBRARY` is unset, `pyvsag` loads the `libvsag_c` shared library bundled inside the installed package.
 
-`PYVSAG_LIBRARY` selects the `libvsag_c` to load; without it, `pyvsag` loads the copy packaged next
-to the Python files.
+## Minimal working example
 
-## Quick Start
-
-`pyvsag.Index(name, parameters)` accepts the index name and a JSON-encoded parameter string,
-matching the C++ `vsag::Factory::CreateIndex` signature. A `dict` (or any `Mapping`) is also
-accepted and serialized to JSON, which is convenient when the parameters are built in code:
+`pyvsag.Index(name, parameters)` accepts an index factory name and either a JSON string or a Python `dict` (or any `Mapping`):
 
 ```python
-import json
 import numpy as np
 import pyvsag
 
 dim = 128
 num_elements = 10_000
+rng = np.random.default_rng(42)
 
-data = np.random.random((num_elements, dim)).astype(np.float32)
+vectors = rng.random((num_elements, dim), dtype=np.float32)
 ids = np.arange(num_elements, dtype=np.int64)
 
-index_params = json.dumps({
+index_params = {
     "dtype": "float32",
     "metric_type": "l2",
     "dim": dim,
     "index_param": {
-        "base_quantization_type": "fp32",
+        "base_quantization_type": "sq8",
+        "precise_quantization_type": "fp32",
+        "use_reorder": True,
         "max_degree": 32,
-        "ef_construction": 300,
+        "ef_construction": 200,
     },
-})
+}
 
 index = pyvsag.Index("hgraph", index_params)
-index.build(vectors=data, ids=ids, num_elements=num_elements, dim=dim)
+failed_ids = index.build(vectors=vectors, ids=ids, num_elements=num_elements, dim=dim)
+assert failed_ids == []
 
-query = np.random.random(dim).astype(np.float32)
-search_params = json.dumps({"hgraph": {"ef_search": 100}})
+query = rng.random(dim, dtype=np.float32)
 result_ids, result_dists = index.knn_search(
-    vector=query, k=10, parameters=search_params,
+    vector=query,
+    k=10,
+    parameters={"hgraph": {"ef_search": 100}},
 )
-for rid, rdist in zip(result_ids, result_dists):
-    print(f"{rid}: {rdist}")
+for neighbor_id, distance in zip(result_ids, result_dists):
+    print(f"id={neighbor_id} dist={distance:.4f}")
 ```
 
-For the available index types and parameters, see [Create an Index](create_index.md) and
-[Index Parameters](../resources/index_parameters.md). Complete programs live in
-[`examples/python/`](https://github.com/antgroup/vsag/tree/main/examples/python); start with
-`103_index_hgraph.py`.
+Runnable scripts live under [`examples/python/`](https://github.com/antgroup/vsag/tree/main/examples/python) (start with `103_index_hgraph.py`, `106_index_ivf.py`, and `109_index_sindi.py`). See [5-Minute Quickstart](quickstart.md) and [Dense Vector Search](../scenarios/dense_search.md) for parameter selection.
 
-## Data Types and Input Rules
+## `pyvsag.Index` API reference
 
-| Index `dtype` | Vectors passed to `build`, `add` and the search methods |
+All `parameters` arguments on `Index` methods accept either a JSON `str` or a JSON-serializable `Mapping` (`dict`). Snapshot serialization uses the same binary stream format as C++, so files saved in Python load directly in C++ and vice versa when index parameters match.
+
+| Signature | Returns | Description |
+| --- | --- | --- |
+| `Index(name, parameters)` | `Index` | Creates an index matching `vsag::Factory::CreateIndex`. Raises `RuntimeError` on unknown index names or invalid parameters. |
+| `Index.from_file(path, build_parameter=None)` | `Index` | Class method that reopens a saved `hgraph` snapshot from its file footer; raises `RuntimeError` for non-HGraph files. |
+| `build(vectors, ids, num_elements, dim)` | `list[int]` | Builds a dense index and returns any rejected IDs (`[]` when all vectors succeed). |
+| `build(index_pointers, indices, values, ids)` | `list[int]` | Builds a sparse index from CSR arrays and returns any rejected IDs. |
+| `add(vectors, ids, num_elements, dim)` | `list[int]` | Appends dense vectors to an index and returns any rejected IDs. |
+| `add(index_pointers, indices, values, ids)` | `list[int]` | Appends sparse CSR rows to an index and returns any rejected IDs. |
+| `remove(ids)` | `int` | Deletes a 1D integer array of IDs and returns the number of elements removed. |
+| `knn_search(vector, k, parameters)` | `(ndarray, ndarray)` | Searches one dense query; returns 1D `(ids, distances)` arrays (`int64`, `float32`) of length `actual_count <= k` without padding. |
+| `knn_search(index_pointers, indices, values, k, parameters)` | `(ndarray, ndarray)` | Searches a sparse CSR query batch; returns 2D `(num_queries, k)` arrays padded with ID `-1` and distance `+inf`. |
+| `knn_search_with_statistics(...)` | `(ndarray, ndarray, str \| list[str])` | Runs dense or sparse `knn_search` and appends per-query search statistics JSON (`str` for dense, `list[str]` for sparse). |
+| `range_search(point, threshold, parameters)` | `(ndarray, ndarray)` | Returns 1D `(ids, distances)` arrays for all vectors within distance `threshold` of one dense query. |
+| `range_search_with_statistics(point, threshold, parameters)` | `(ndarray, ndarray, str)` | Runs `range_search` and appends the search statistics JSON string. |
+| `calc_distances_by_id(query, ids)` | `ndarray` | Computes `float32` distances from one 1D dense `float32` query to 1D `ids` (`NaN` for missing or deleted IDs). |
+| `cal_distance_by_id(query, ids)` | `ndarray` | Legacy alias for `calc_distances_by_id(query, ids)`. |
+| `save(filename)` | `None` | Writes the index to `filename` in native VSAG stream format; raises `OSError` on file I/O failure. |
+| `load(filename)` | `None` | Deserializes `filename` into an `Index` constructed with matching parameters; raises `OSError` on file I/O failure. |
+| `get_num_elements()` | `int` | Returns the number of vectors currently stored in the index. |
+| `get_memory_usage()` | `int` | Returns the current index memory footprint in bytes. |
+| `check_id_exist(id)` | `bool` | Returns `True` if `id` currently exists in the index. |
+| `get_min_max_id()` | `(int, int)` | Returns `(min_id, max_id)` across active IDs; raises `VsagError` if empty or unsupported. |
+| `supports(feature)` | `bool` | Checks a lowercase `IndexFeature` token (without `SUPPORT_`, e.g., `"knn_search"`, `"delete_by_id"`, `"get_stats"`). |
+| `get_stats()` | `dict` | Returns static graph and health statistics for an in-memory `hgraph` index; other indexes raise `ValueError`. |
+| `analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None, missed_recall=None)` | `dict` | Runs query-driven recall, latency, and missed-recall attribution analysis on an `hgraph` index. |
+
+Operation notes:
+
+- **No separate `train()` method:** `pyvsag.Index` trains and inserts vectors together inside `build(...)`. Callers that need standalone `Train` followed by incremental `Add` batches should use the [C++ API](../api/) or `vsag_index_train` in the [C API](c_api.md).
+- **Capabilities outside `pyvsag`:** ID/attribute filter objects, extra-info payloads, iterator search, in-place ID/vector updates, and multi-vector datasets (`simq` / `warp`) are currently exposed only in C++ (with data/callback ID filters also available in the [C API](c_api.md)).
+- **`calc_distances_by_id` input handling:** Unlike `build` and `knn_search`, `calc_distances_by_id` automatically converts strided 1D NumPy views to contiguous `float32` / `int64` arrays in logical order. Empty or wrong-dimension queries raise `VsagError`, while missing IDs yield `NaN` (check with `np.isnan`).
+
+## Dense NumPy and sparse CSR inputs
+
+| Index `dtype` | Input passed to `build`, `add`, and search methods |
 | --- | --- |
-| `float32` | `numpy.float32` |
-| `float16` | `numpy.float16` |
-| `bfloat16` | `numpy.uint16` array holding the raw bfloat16 bit patterns |
+| `float32` | `numpy.float32` 1D array or row-major 2D `(num_elements, dim)` matrix |
+| `float16` | `numpy.float16` 1D array or row-major 2D `(num_elements, dim)` matrix |
+| `bfloat16` | `numpy.uint16` array holding raw 16-bit `bfloat16` bit patterns |
 | `sparse` | CSR arrays: `index_pointers` (`uint32`), `indices` (`uint32`), `values` (`float32`) |
 
-`pyvsag` never converts or copies dense vectors, which keeps the call zero-copy; input that does not
-match is rejected with `ValueError`:
+Validation rules:
 
-- dense arrays must have exactly the dtype above, in native byte order, and be C-contiguous (a 2D
-  matrix must be row-major, and its row length must equal `dim`);
-- ID arrays and sparse `index_pointers` / `indices` must be integer arrays whose values fit the
-  target type (`int64` and `uint32`); floating-point IDs and out-of-range values are rejected instead
-  of being truncated;
-- `ids` for `build` and `add` must be one-dimensional with one entry per vector.
+- **Zero-copy dense vectors:** `pyvsag` never implicitly casts or copies dense vectors during `build`, `add`, `knn_search`, or `range_search`. Dense arrays must match the exact NumPy dtype above in native byte order and be C-contiguous (`array.flags.c_contiguous`); mismatches raise `ValueError`.
+- **Integer IDs and CSR bounds:** `ids` (`int64`) and sparse `index_pointers` / `indices` (`uint32`) must be 1D integer arrays whose values fit the target integer range without truncation. Floating-point IDs, negative CSR indices, non-monotonic `index_pointers`, or sparse `values` that overflow `float32` raise `ValueError`.
 
-## Searching
+### Sparse CSR example and `pyvsag.sparse`
 
-| Method | Returns |
-| --- | --- |
-| `knn_search(vector, k, parameters)` | `(ids, distances)`: arrays of shape `(actual_count,)` (`int64`, `float32`), without padding. |
-| `knn_search(index_pointers, indices, values, k, parameters)` | Rectangular arrays of shape `(num_queries, k)`, padded with ID `-1` and distance `+inf`. |
-| `range_search(point, threshold, parameters)` | `(ids, distances)` of all results within `threshold`; empty arrays if none. |
-| `knn_search_with_statistics(...)` / `range_search_with_statistics(...)` | The arrays above plus the search statistics as a JSON string (a list of strings for sparse batches). See [Search Statistics](search_statistics.md). |
-
-Arguments can be passed by position or by keyword (`vector=`, `k=`, `parameters=`, `point=`,
-`threshold=`).
-
-## Sparse Vectors
-
-Sparse vectors use the CSR layout: row `i` owns
-`indices[index_pointers[i]:index_pointers[i + 1]]` and the matching `values`; `index_pointers` starts
-at `0` and is non-decreasing.
+In CSR format, row `i` owns `indices[index_pointers[i] : index_pointers[i + 1]]` and the corresponding `values`, with `index_pointers[0] == 0`:
 
 ```python
-index = pyvsag.Index("sindi", json.dumps({
+import numpy as np
+import pyvsag
+
+ptrs = np.array([0, 3, 7, 10], dtype=np.uint32)
+cols = np.array([0, 3, 12, 1, 2, 12, 25, 0, 1, 2], dtype=np.uint32)
+vals = np.array([1.0, 2.0, 0.4, 1.5, 1.0, 0.8, 3.0, 0.8, 0.9, 1.1], dtype=np.float32)
+ids = np.array([1001, 1002, 1003], dtype=np.int64)
+
+index = pyvsag.Index("sindi_v2", {
     "dtype": "sparse",
-    "dim": 128,
     "metric_type": "ip",
-    "index_param": {"use_reorder": True, "doc_prune_ratio": 0.0, "window_size": 50000},
-}))
+    "dim": 128,
+    "index_param": {
+        "term_id_limit": 30000,
+        "window_size": 50000,
+        "doc_prune_ratio": 0.1,
+        "use_quantization": "fp16",
+        "use_reorder": True,
+        "rerank_type": "fp32",
+        "term_io": {"type": "memory_io"},
+    },
+})
 index.build(index_pointers=ptrs, indices=cols, values=vals, ids=ids)
-index.add(ptrs, cols, vals, new_ids)
-result_ids, result_dists = index.knn_search(
-    q_ptrs, q_cols, q_vals, 10, json.dumps({"sindi": {"n_candidate": 100}}),
+
+q_ptrs = np.array([0, 2], dtype=np.uint32)
+q_cols = np.array([0, 3], dtype=np.uint32)
+q_vals = np.array([1.0, 1.5], dtype=np.float32)
+res_ids, res_dists = index.knn_search(
+    q_ptrs, q_cols, q_vals, k=2, parameters={"sindi_v2": {"n_candidate": 50}}
 )
 ```
 
-`pyvsag.sparse` additionally decodes the sparse HDF5 benchmark layout; see
-[Dataset Format](../resources/dataset_format.md).
+For sparse HDF5 benchmark datasets used by `eval_performance`, `pyvsag.sparse` exports `load_sparse_hdf5(path, splits=("train", "test"), *, require_sparse=True)` (requires `h5py`) and `decode_sparse_bytes(buffer)`. See [Sparse and Lexical Search](../scenarios/sparse_search.md) and [HDF5 Dataset Format](../tuning/autotune_and_eval.md#hdf5-dataset-format).
 
-## Saving & Loading
+## Diagnostics, evaluation, and CLI entry points
 
-```python
-index.save("index.bin")
+`pyvsag` includes programmatic modules and console commands for index health diagnosis (`pyvsag.analyze`), benchmark evaluation (`pyvsag.eval`), and locating the bundled `vsag-usage` AI coding-agent skill.
 
-new_index = pyvsag.Index("hgraph", index_params)
-new_index.load("index.bin")
-```
-
-`save` and `load` raise `OSError` for file open/final stream I/O failures, and `VsagError` for native serialization/deserialization failures. A failed save is not transactional: it may leave a partial file. These methods use the native stream format; they do not add a new Python-only persistence format.
-
-## Diagnosis
-
-`pyvsag` exposes the diagnosis layer of the library: static analysis of a built index, query-driven
-analysis of its search quality, and inspection of a serialized index file. None of them rebuilds
-the index or changes its configuration. Diagnosis (`get_stats`, `analyze`, `Index.from_file`, the
-diagnosis features of `supports` and the command line) supports HGraph indexes only;
-`pyvsag.analyze.inspect_file` reads the metadata of any serialized index file.
-
-| API | Returns | Purpose |
+| Entry point | Scope | Description |
 | --- | --- | --- |
-| `index.get_stats()` | `dict` | Static structure and health metrics of the HGraph index. Other indexes raise `ValueError`. |
-| `index.analyze(queries, k, parameters=None, *, groundtruth=None, base=None, save_groundtruth=None, filter=None, missed_recall=None)` | `dict` | Searches `queries`, keeps `k` neighbors per query and reports recall and latency. `missed_recall` adds per-query attribution of the missed reference neighbors. HGraph only; other indexes raise `ValueError`. |
-| `index.supports(feature)` | `bool` | Whether the index supports a named feature such as `"get_stats"`, `"analyze_index_by_search"`, `"knn_search"` or `"serialize_file"`. An unknown name raises `ValueError`. The diagnosis features `"get_stats"` and `"analyze_index_by_search"` return `False` for non-HGraph indexes. |
-| `Index.from_file(path, build_parameter=None)` | `Index` | Reopens a saved HGraph index file; the name, dtype and dimension come from the file. Loading another index type raises `RuntimeError` with a message naming the type. |
-| `pyvsag.analyze.inspect_file(path)` | `dict` | Reads the file metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`, ...) without rebuilding the index. |
+| `pyvsag analyze <index_path> [options]` | CLI | Inspects an `hgraph` snapshot, optionally runs query recall/attribution analysis, and renders text, JSON, Markdown, or HTML reports. |
+| `pyvsag-analyze-index` / `python -m pyvsag.analyze` | CLI | Legacy diagnosis command preserving the original CLI option defaults. |
+| `pyvsag eval <job.yaml>` / `pyvsag-eval` | CLI | Executes `eval_performance`-compatible YAML evaluation jobs (`python -m pyvsag.eval`; requires `pyvsag[eval]`). |
+| `pyvsag skill [--path \| --print]` | CLI | Prints the directory containing the bundled `vsag-usage` `SKILL.md` (`--path`, default) or writes `SKILL.md` to stdout (`--print`). |
+| `pyvsag.get_skill_path()` | Python | Returns a `pathlib.Path` to the bundled `vsag-usage` skill directory containing `SKILL.md`. |
+| `pyvsag.analyze.inspect_file(path)` | Python | Reads footer metadata (`index_name`, `dim`, `data_type`, `metric_type`, `build_params`) from any serialized index file. |
+| `pyvsag.analyze.build_report(...)` / `render_report(...)` | Python | Evaluates diagnostic rules (`lang="en"` or `"zh"`) and formats findings as `"text"`, `"json"`, `"markdown"`, or `"html"`. |
+| `pyvsag.eval` (`EvalDataset`, `evaluate_build`, `evaluate_search`, `run_job`) | Python | Measures build throughput, memory, recall, and QPS from NumPy arrays or HDF5 datasets using the native evaluation core. |
 
-The same diagnosis pipeline is available from the command line. The wheel installs
-`pyvsag-analyze-index` (also `python -m pyvsag.analyze`), which loads a saved HGraph index file,
-optionally analyzes queries, and prints the report as JSON, text, Markdown or HTML — see
-[Command line (pip)](../resources/analyze_index.md#command-line-pip) and
-[Index Analysis](../resources/analyze_index.md).
-
-Every statistics and analysis document carries an `_analysis` object:
-
-```json
-{
-  "_analysis": {
-    "schema_version": 1,
-    "index_type": "hgraph",
-    "analysis_type": "stats",
-    "status": "complete",
-    "consistency": "weak_snapshot",
-    "reference": "none"
-  }
-}
-```
-
-`analysis_type` is `"stats"` for `get_stats` and `"search"` for `analyze`. `status` is `complete`
-when every applicable metric was computed, `partial` when some are listed under
-`_analysis.skipped`, and `not_applicable` when the request is valid but nothing can be computed
-(for example, search analysis of an empty index).
-
-### Static analysis
-
-`get_stats()` reports what the HGraph index knows about itself without running a search. Other
-index types raise `ValueError`.
+Programmatic diagnosis example (`hgraph` only for `get_stats`, `analyze`, and `Index.from_file`):
 
 ```python
-stats = index.get_stats()
-print(stats["total_count"], stats["average_degree"])
-```
+import pyvsag
 
-### Query analysis
+info = pyvsag.analyze.inspect_file("hgraph.index")
+loaded = pyvsag.Index.from_file("hgraph.index")
 
-`analyze` runs searches against the HGraph index and reports how close they are to the reference
-neighbors. Other index types raise `ValueError`. `queries` is a two-dimensional matrix of dense
-queries; `k` is the number of neighbors kept per query and `parameters` takes the search
-parameters.
-
-Recall needs a reference, supplied with one of the keyword arguments below. Each accepts either an
-in-memory array, which is written to a temporary file for the duration of the call, or a path:
-
-- `groundtruth`: an `(num_queries, >= k)` integer matrix of ids (or an `(ids, distances)` pair), or
-  a path to a `.dev.gt` file. An ids-only matrix is stored with zero distances, so `recall_query`
-  is meaningful but `avg_distance_query` is not; pass the `(ids, distances)` pair when the
-  distances matter. For HGraph, whose analyzer reads the file, its header and size
-  are checked like an array before the analysis starts: a missing or truncated file, a row count
-  other than the number of queries, or fewer than `k` columns raises `ValueError`.
-- `base`: the original base data as a `float32` matrix, or a path to such a file. The analyzer
-  computes exact ground truth from it.
-- `save_groundtruth`: a path that receives the ground truth the analyzer generated. The analyzer writes into a private (mode 0700) directory next to the path, and the path is replaced only by a complete ground truth file; otherwise an existing file is left unchanged and the report gives the reason under `_analysis.skipped.save_groundtruth_path`. An existing path that is not a regular file (a device node or FIFO, for example) raises `ValueError`. If the path is a symbolic link, the link itself is replaced and its target is never written. The directory of the path is opened when `analyze` starts, so renaming or replacing it with a link during the call cannot redirect the write.
-
-`_analysis.reference` states how the recall reference was obtained: `exact` for supplied ground
-truth or original base vectors, `approximate` when it is derived from quantized codes, and `none`
-when no recall was computed. Options an index cannot consume are reported under
-`_analysis.skipped`. See [Index Analysis](../resources/analyze_index.md) for the file layouts and
-the per-index metrics.
-
-```python
-report = index.analyze(
-    queries, 10, {"hgraph": {"ef_search": 100}}, base=base_vectors,
-)
-print(report["_analysis"]["reference"], report["recall_query"])
-```
-
-`missed_recall` explains *why* the reference neighbors were missed, not just how many. Attribution
-is implemented for `HGraph` only, and its result is stored under the `missed_recall` root key of
-the dictionary; other indexes list `missed_recall` under `_analysis.skipped` instead.
-
-- `missed_recall=True` enables attribution with the defaults (up to `100` attributed queries and
-  `20` sample details); the default `None` (or `False`) leaves it off.
-- A mapping enables it with caps, for example `{"max_queries": 50, "max_details": 10}`. Only the
-  `enable`, `max_queries` and `max_details` keys are accepted; an unknown key or an out-of-range
-  count raises `ValueError`, and a value of the wrong type raises `TypeError`.
-- Combining `missed_recall` with `parameters` that already contain `analyze.missed_recall` raises
-  `ValueError`.
-
-```python
-report = index.analyze(
-    queries, 10, {"hgraph": {"ef_search": 100}},
-    groundtruth=ground_truth,
+stats = loaded.get_stats()
+report = loaded.analyze(
+    queries,
+    10,
+    {"hgraph": {"ef_search": 100}},
+    base=base_vectors,
     missed_recall={"max_queries": 50, "max_details": 10},
 )
-print(report["missed_recall"]["summary"])
+print(stats["_analysis"]["status"], report["recall_query"])
 ```
 
-Filters are not supported yet; pass `filter=None`. Invalid arguments (for example `k < 1`, a wrong
-dtype or dimension, or an `analyze` key set both in `parameters` and as a keyword argument) raise
-`ValueError`, and failures reported by the library raise `RuntimeError`.
+Key `analyze(...)` rules:
 
-### Reopening an index file
+- **Recall references:** Pass `base` (2D `float32` array or file path) to compute exact ground truth, or `groundtruth` (`(num_queries, >= k)` integer ID matrix, `(ids, distances)` tuple, or `.dev.gt` path). Use `save_groundtruth` to atomically persist generated ground truth to a regular file path.
+- **Missed-recall attribution:** Pass `missed_recall=True` (defaults: up to `100` queries, `20` detailed samples) or a dict with `enable`, `max_queries`, and `max_details`. Do not set `analyze.missed_recall` simultaneously inside `parameters`.
+- **Report language and `_analysis` envelope:** Pass `lang="zh"` to `build_report(...)` or `--lang zh` (or `VSAG_REPORT_LANG=zh`) on the CLI for Chinese report text. Every `get_stats()` and `analyze()` dict contains an `_analysis` block reporting `schema_version`, `analysis_type` (`"stats"` or `"search"`), `status` (`"complete"`, `"partial"`, or `"not_applicable"`), and `reference` (`"exact"`, `"approximate"`, or `"none"`).
+- **`Index.from_file` memory safety:** When reopening an `hgraph` snapshot, any file-backed IO paths (`buffer_io`, `mmap_io`, `async_io`, `uring_io`) in `build_parameter` are loaded into memory so diagnosis never mutates the producer's backing files.
 
-`Index.from_file` loads a saved HGraph index without repeating its build parameters. Loading a
-file of another index type raises `RuntimeError` with a message naming the type found in the file:
+See [Online Optimization and Diagnostics](../tuning/diagnostics.md) and [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md) for full CLI flags, report schemas, and `pyvsag.eval` workflows.
 
-```python
-info = pyvsag.analyze.inspect_file("index.bin")
-print(info["index_name"], info["dim"], info["metric_type"])
+## Error handling, logging, and concurrency
 
-loaded = pyvsag.Index.from_file("index.bin")
-assert loaded.get_num_elements() == index.get_num_elements()
-```
-
-`build_parameter` (a JSON `str`, `dict` or `Mapping`) overrides the parameters recorded in the
-file; it is only needed for files that do not record enough metadata to reopen themselves. For
-those files the index name, data type and dimension come from it, so include a `type` entry (or
-`index_param.type`) so the loaded index is recognized as HGraph and diagnosis operations accept
-it.
-File-backed storage named in it (`buffer_io`, `mmap_io`, `async_io` or `uring_io` with a file
-path) is ignored and the loaded copy is kept in memory, so reopening a snapshot never writes to
-the producer's backing files.
-
-## Index Operations
-
-| Method | Result | Notes |
+| Failure category | Exception raised | Details |
 | --- | --- | --- |
-| `build(...)` | `list[int]` of failed IDs | Dense `build(vectors, ids, num_elements, dim)` or sparse `build(index_pointers, indices, values, ids)`. |
-| `add(...)` | `list[int]` of failed IDs | The same two forms as `build`. |
-| `remove(ids)` | `int` | Removes a one-dimensional integer ID array and returns the number actually removed. A successful removal of no IDs returns `0`; errors raise. |
-| `get_num_elements()` | `int` | Current number of elements. |
-| `get_memory_usage()` | `int` | Index memory usage in bytes. |
-| `check_id_exist(id)` | `bool` | Whether an ID currently exists. |
-| `get_min_max_id()` | `(min_id, max_id)` | Native min/max IDs; errors raise rather than becoming a sentinel. |
-| `calc_distances_by_id(query, ids)` (legacy alias `cal_distance_by_id`) | `numpy.ndarray` | One float32 distance per ID. Missing or removed IDs produce `NaN`; test with `numpy.isnan`. |
-
-```python
-# Add two dense vectors.
-new_vectors = np.random.random((2, dim)).astype(np.float32)
-new_ids = np.array([10_001, 10_002], dtype=np.int64)
-index.add(new_vectors, new_ids, len(new_ids), dim)
-
-assert index.check_id_exist(10_001)
-print(index.get_num_elements(), index.get_memory_usage())
-print(index.get_min_max_id())
-
-# Distances from one query to a candidate list.
-candidate_ids = np.array([10_001, 10_002], dtype=np.int64)
-distances = index.calc_distances_by_id(query, candidate_ids)
-
-# Remove IDs; the return value is the number actually removed.
-removed = index.remove(candidate_ids)
-```
-
-`add` accepts a flat contiguous array or a row-major two-dimensional matrix. Operation support
-remains index-dependent.
-
-`calc_distances_by_id` takes one 1D float32 query whose length equals the index dimension and a 1D
-ID array. Queries of the wrong length and empty queries are rejected with `RuntimeError`, not
-treated as missing IDs. Other NumPy inputs are converted to contiguous float32 / int64 arrays, so
-views with positive or negative strides keep their logical order. It does not support sparse,
-multi-vector or multi-query input.
-
-## Error Handling
-
-| Failure | What happens |
-| --- | --- |
-| Native operation failure, including ordinary and statistics searches | `pyvsag.VsagError`, a `RuntimeError` subclass, with integer `.code`, public `.operation` and native message |
-| File open or final stream I/O failure in `save` / `load` | `OSError` |
-| Wrong dtype, shape, layout, byte order or representable range | `ValueError`; invalid call arguments raise `TypeError` |
-
-`.code` uses the positive native C++ error value (the negative C ABI code is converted at the Python boundary). Ordinary searches no longer silently substitute empty or padded results for errors. Successful dense KNN returns only actual hits; sparse batches keep their rectangular shape and use `(-1, +inf)` padding. Build/add return failed IDs even when some vectors were inserted successfully; an empty list means none failed. Existing code that ignores their return values still works.
+| Native index operation failure (`build`, `add`, `remove`, search, `calc_distances_by_id`) | `pyvsag.VsagError` | Subclass of `RuntimeError` exposing positive integer `.code`, method name `.operation`, and `.message`. |
+| File open or stream I/O failure in `save` / `load` | `OSError` | Failed `save` calls are not transactional and may leave partial output files; write to a temp file and rename atomically in production. |
+| Invalid dtype, shape, contiguity, byte order, or value range | `ValueError` / `TypeError` | Raised before crossing the C ABI boundary (`NotImplementedError` if `filter` is non-`None` in `analyze`). |
+| Constructor, `Index.from_file`, or native `analyze` failure | `RuntimeError` | `Index(...)` raises `RuntimeError` on unsupported index names or malformed creation JSON. |
 
 ```python
 try:
-    result_ids, distances = index.knn_search(query, 10, search_params)
-except pyvsag.VsagError as error:
-    print(error.operation, error.code, str(error))
+    result_ids, distances = index.knn_search(query, 10, {"hgraph": {"ef_search": 100}})
+except pyvsag.VsagError as err:
+    print(err.operation, err.code, err.message)
 ```
 
-CSR integer inputs are range-checked before conversion to `uint32`; negative and overflowing indices are rejected. Sparse values that overflow during conversion to float32 are rejected rather than passed as infinities. Non-contiguous supported ID/CSR inputs are copied in logical order; dense vector dtype/layout rules remain unchanged.
-
-## Logging
+Logging and runtime controls:
 
 ```python
-pyvsag.set_logger_off()     # silence the library
-pyvsag.set_logger_info()    # important information only
-pyvsag.set_logger_debug()   # detailed debug output
+pyvsag.set_logger_off()     # disable native VSAG log output
+pyvsag.set_logger_info()    # log INFO and above
+pyvsag.set_logger_debug()   # log DEBUG and above
+print(pyvsag.__version__)
 ```
 
-`pyvsag.__version__` holds the package version.
+- **Threads and GIL:** Every native call releases the Python GIL. Concurrent `knn_search` and `range_search` calls from multiple Python threads are safe; internal OpenMP build/search parallelism is controlled via `OMP_NUM_THREADS`.
+- **OpenMP coexistence and `multiprocessing`:** `pyvsag` isolates its bundled OpenMP symbols so it can be imported alongside PyTorch and scikit-learn in any order (verified against `torch==2.15.0` and `scikit-learn==1.9.1` with `KMP_DUPLICATE_LIB_OK=FALSE`). With `multiprocessing`, always use the `spawn` start method — never share an `Index` across `fork`.
+- **Shallow copies:** `copy.copy(index)` shares the underlying native handle; the native index is destroyed when the last Python reference is garbage-collected.
 
-## Threads and Processes
+## Next steps
 
-- The GIL is released during every call into the C++ library, and the library's internal OpenMP
-  threads are unaffected by it. Control their count with `OMP_NUM_THREADS`. Concurrent searches
-  from several Python threads are supported; other concurrent operations follow the rules of the
-  C++ index.
-- `pyvsag` can share a process with other OpenMP users such as PyTorch and scikit-learn;
-  `tests/python/test_openmp_coexistence.py` runs every import order.
-- With `multiprocessing`, use the `spawn` start method; do not share an index across `fork`.
-- A shallow `copy.copy(index)` shares the same native index; the native index is released when the
-  last reference goes away.
-
-## Relationship with the C++ Library
-
-`pyvsag` wraps the same `vsag::Index` implementation as C++ and shares the underlying index
-binaries, so behavior and performance characteristics match. You can build an index in Python and
-load it in C++ (and vice versa) as long as parameters match. Most C++ parameters are passed as the
-same JSON fields, and new index types, quantizers and metrics ship with the next `pyvsag` release.
-
-The released wheel is built with `ENABLE_LIBAIO=OFF`, so it has no libaio dependency. The
-`async_io` I/O type can still be selected, but it falls back to a buffered compatibility backend
-(single `buffer_io`-style reads and no fsync after writes) and logs a one-time warning. To get the
-real libaio path, build locally with `VSAG_ENABLE_LIBAIO=ON pip install python/`. See
-[Disk Index](../resources/disk_index.md).
-
-## Node.js Equivalents
-
-The Node.js `calcDistancesById(query, ids)` and legacy `calDistanceById(query, ids)` return a 1D
-`Float32Array`. They require exactly `Float32Array` queries and `BigInt64Array` IDs (other array
-kinds throw `TypeError`), validate the actual query length through the C++ Dataset API, and throw
-`Error` with the C++ message on operation failure. Missing or removed IDs produce a `NaN`
-distance (test with `Number.isNaN`); they are not operation failures.
+- [5-Minute Quickstart](quickstart.md) and [Core Concepts](core_concepts.md) — review end-to-end index creation, distance metrics, and JSON parameter structure.
+- [Dense Vector Search](../scenarios/dense_search.md) and [Sparse and Lexical Search](../scenarios/sparse_search.md) — choose Tier 1 configurations for `hgraph`, `ivf`, and `sindi_v2`.
+- [Persistence and Serialization](../scenarios/persistence.md) and [Index Lifecycle and Mutability](../scenarios/index_lifecycle.md) — manage snapshots, incremental `add` / `remove`, and cross-language C++/Python loading.
+- [Online Optimization and Diagnostics](../tuning/diagnostics.md) and [Automated Tuning and Evaluation](../tuning/autotune_and_eval.md) — run `pyvsag analyze` and `pyvsag.eval`.
+- [C++ API Reference](../api/), [C API](c_api.md), and [Node.js / TypeScript (`vsag`)](../api/typescript.md) — compare capabilities across language bindings.

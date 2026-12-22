@@ -8,7 +8,7 @@ key-facts:
 related:
   - ../../DEVELOPMENT.md
   - ../docs/en/src/development/building.md
-last-reviewed: 2026-05-12
+last-reviewed: 2026-12-22
 -->
 
 # Build And Test
@@ -45,7 +45,7 @@ running `tests/python`. See the [pyvsag guide](../docs/en/src/guide/pyvsag.md).
   installing packages at job runtime. These images are
   published to both `vsaglib/vsag` on Docker Hub and
   `ghcr.io/antgroup/vsag` on GitHub Container Registry.
-- Supported local environments include Ubuntu 20.04+ and CentOS 7+.
+- Supported local environments include Ubuntu 20.04+, CentOS 7+, and macOS 15+ (`arm64`).
 - Compiler baseline: GCC 10.5.0+ or Clang 13.0.0+. Development/CI uses GCC 13 and Clang 20.
 - Build baseline: CMake 3.18.0+.
 
@@ -74,6 +74,66 @@ versions for consistent formatting and diagnostics. CI will fail otherwise.
   sources under `src/` and `include/`; it excludes the generated
   `src/version.h` and vendored `include/vsag/expected.hpp`. Python sources and
   platform paths not compiled by the coverage job are not part of this metric.
+
+### Adding a functional index test
+
+Use a normal Catch2 `TEST_CASE` with `[ft]` and the index tag (for example,
+`[ivf]`). Add a configuration in the owning case; for a positive dense
+build + KNN check, reuse [`TestBuildAndSearch`](../../tests/fixtures/build_and_search.h).
+[`test_ivf_build.cpp`](../../tests/index/ivf/test_ivf_build.cpp) shows how to join that check without
+editing the helper or a registry.
+
+Put feature-specific cases in the owning file under `tests/index/<index>/`.
+For a new feature file, use `test_*.cpp`; the `functests` build picks it up
+automatically, including in nested directories. See the [IVF batch tests](../../tests/index/ivf/test_ivf_batch_search.cpp)
+for an independent parameterized example.
+
+### Find a compiled case by behavior
+
+```bash
+python3 scripts/testing/team_test_shards.py find-cases --tag hgraph user defined io
+```
+
+Only cases in the current binary can match. `name`, `tags` and `run_argv` use
+its original Catch2 identity. `title` and `capabilities` include local
+[discovery aliases](../../scripts/testing/functional_case_aliases.json) for legacy
+names. Use `--tag` for exact registered tags or `--capability` for the extended
+set, e.g. `find-cases --tag ivf --capability batch`. Words also search titles,
+capabilities and source basenames (including variants like `filter`/`filters`).
+These hints describe a case, not every parameter combination. They never select
+CI shards or change Daily ownership. For new cases prefer a descriptive Catch2
+name and existing tags; add aliases only when preserving an existing identity.
+`daily_owner` is an ownership classification, not a planned run.
+Execute `run_argv` as-is to save a report in a new temporary directory.
+Same-name cases get separate commands
+when Catch2 tags can distinguish them (`--with-tag` / `--without-tag`). Otherwise
+no command is emitted; local filtering does not change CI shard grouping.
+
+### Verify one edited case
+
+Rebuild before checking: the runner verifies the binary, not the source tree.
+For an existing `build` directory configured with tests enabled:
+
+```bash
+cmake --build build --target functests -j 8
+python3 scripts/testing/team_test_shards.py run-case 'IVF Batch Search Statistics' \
+  --output-dir "$(mktemp -d)/case" --show-assertions
+```
+
+`run-case` prints the compiled source location and tags, fails on zero or ambiguous
+matches or an incomplete, failed, or skipped execution, and saves the XML report.
+`--show-assertions` includes `CAPTURE` values for inspecting generator combinations;
+listing the case only proves registration. Omit the option for a smaller report.
+For a named `SECTION`, add `--require-section 'exact section name'` (repeatable).
+This still runs the full case and fails unless the XML records a successful assertion
+in a non-skipped section with that exact name (top-level or nested). A skip
+still fails the replay, even if the section also recorded successful assertions.
+The check does not verify generator values.
+
+For routing, PR functional shards normally exclude `[daily]`. The functional Daily
+planner also includes ordinary non-hidden cases in its core; `[pr]` does not mean
+PR-only. When moving `DAILY_GENERATE` cases, preserve their
+[Daily adapter routing](../../scripts/testing/daily_parameters.py).
 
 ## C++ standard and compiler validation
 

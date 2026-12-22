@@ -68,6 +68,11 @@ jobs:
           mkdir -p repo-vsagio/docs
           rsync -av --delete repo-vsag/docs/docs/zh/ repo-vsagio/docs/zh/
           rsync -av --delete repo-vsag/docs/docs/en/ repo-vsagio/docs/en/
+      - name: Sync docs schemas
+        run: |
+          set -euo pipefail
+          mkdir -p repo-vsagio/docs/schemas
+          rsync -av --delete repo-vsag/docs/schemas/ repo-vsagio/docs/schemas/
       - name: Sync blogs books (zh, en)
         run: |
           set -euo pipefail

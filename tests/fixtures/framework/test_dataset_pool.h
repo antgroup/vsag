@@ -121,7 +121,6 @@ private:
             uint64_t query_count = 100);
 
 private:
-    std::unordered_map<std::string, TestDatasetPtr> pool_;   // Cache of TestDataset objects.
-    std::vector<std::pair<uint64_t, uint64_t>> dim_counts_;  // List of (dim, count) pairs used.
+    std::unordered_map<std::string, TestDatasetPtr> pool_;  // Cache of TestDataset objects.
 };
 }  // namespace fixtures

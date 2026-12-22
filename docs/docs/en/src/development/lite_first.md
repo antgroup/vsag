@@ -1,135 +1,104 @@
-# Standalone VSAG Lite
+<!-- vsag-doc
+tier: 3
+category: api
+status: experimental
+languages: cpp
+-->
 
-This is the current supported contract for PR #2904, updated 2026-10-12.
-Historical experiment descriptions do not override this contract.
+# VSAG Lite (Experimental)
 
-## Build, configuration and installation
+> **[Experimental]** `libvsag-lite` (`vsag::lite::Index`) is a standalone, single-threaded C++17 dense L2 vector library with minimal dependencies and its own binary snapshot formats (`VSAGLT01` / `VSAGLQ01`). It does not link `libvsag` and is **not** ABI-compatible or snapshot-compatible with full [`vsag::Index`](../api/).
+
+| Item | Details |
+| --- | --- |
+| Tier / Status | Tier 3 — `[Experimental]` standalone C++17 subset |
+| Public headers | `include/vsag/lite/index.h` (optional `include/vsag/lite/persistent_index.h`) |
+| CMake package / target | `find_package(vsag-lite CONFIG REQUIRED)` -> `vsag::lite` (`libvsag-lite`) |
+| Input & distances | `float32` input vectors + `int64_t` IDs; exact/FP16 squared L2 or `RABITQ8` quantized L2 estimate |
+| Storage backends | `BackendKind::BRUTE_FORCE` (`FP32` default) and `BackendKind::GRAPH` (`FP32`, `FP16`, opt-in `RABITQ8`) |
+| Snapshot formats | Little-endian `VSAGLT01` (`FP32` flat v1, `FP32` graph v2, `FP16` graph v3) and `VSAGLQ01` v1 (`RABITQ8`) |
+| Concurrency | Single-threaded per instance; callers must externally serialize all reads and writes |
+
+## Build and CMake integration
+
+Configure and install `libvsag-lite` (both shared and static libraries) from the `lite/` subdirectory. Set `-DENABLE_RABITQ_LITE_BACKEND=ON` to compile the optional 8-bit RaBitQ graph backend (`VectorStorage::RABITQ8`):
 
 ```bash
-cmake -S lite -B build-lite -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_TESTS=ON
-cmake --build build-lite -j2
-ctest --test-dir build-lite --output-on-failure
+cmake -S lite -B build-lite -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DENABLE_RABITQ_LITE_BACKEND=ON
+cmake --build build-lite -j
 cmake --install build-lite --prefix "$PWD/install-lite"
 ```
 
-The default is FP32 BruteForce. `ENABLE_RABITQ_LITE_BACKEND` defaults OFF;
-explicitly add `-DENABLE_RABITQ_LITE_BACKEND=ON` to compile RaBitQ8 support.
-`ENABLE_COVERAGE=ON` instruments library and test translation units.
-Shared and static `libvsag-lite` libraries are built; installed CMake consumers
-use `find_package(vsag-lite CONFIG REQUIRED)` and `vsag::lite`.
-See `lite/example` for installed shared/static consumers and `rabitq_example.cpp`
-for the optional backend lifecycle. No Full `libvsag.so` is linked.
+Downstream C++17 projects consume the installed package via `vsag::lite` (`lite/example/CMakeLists.txt`, `lite/example/main.cpp`, and `lite/example/rabitq_example.cpp`):
 
-## Functions mapped to implementation and tests
+```cmake
+cmake_minimum_required(VERSION 3.18)
+project(lite_consumer LANGUAGES CXX)
+find_package(vsag-lite CONFIG REQUIRED)
+add_executable(lite_app main.cpp)
+target_link_libraries(lite_app PRIVATE vsag::lite)
+```
 
-| Supported function | Public entry / implementation | Regression evidence |
+## Public `vsag::lite::Index` lifecycle
+
+| Method | Signature / return | Behavior |
 | --- | --- | --- |
-| Empty index, owned FP32 vectors and external int64 IDs | `Index::Create`, `Add`; `src/lite/index.cpp`, `bruteforce_backend.cpp` | `index_test.cpp`: validation, duplicate IDs, exact search, scale |
-| Explicit graph conversion | `BuildGraph(storage, degree, ef)`; `graph_backend.cpp`, `rabitq_backend.cpp` | Floating graph and RaBitQ API suites; failure retains prior backend |
-| Single-vector insert/update/physical delete | `Add`, `Update`, `Remove` | All three storage modes; moved-slot references, incoming-edge invariants and mutable persistence |
-| L2 search, external-ID callback filter, per-call budget | `Search`, `SearchWithOptions`; graph search helpers | Ties/nonmonotonic IDs, empty/filter/large-boundary/reference comparisons |
-| Save/Load, corruption and stream error handling | `index.cpp`, `rabitq_snapshot.h` | Truncation, duplicate IDs, invalid topology/metadata, short writes and round trips |
-| Allocation-failure rollback | Floating graph and RaBitQ transaction journals | `graph_allocation_test.cpp`, `rabitq_backend_test.cpp`; logical state restored |
-| Native SIMD reuse with generic fallback | `fp32_distance*`, `fp16_distance*`, `rabitq_filter_ip*` | ISA/scalar differential tests, short dimensions and tails |
-| Bounded query workspace and snapshot staging | `query_heap.h`, `query_visited.h`, block/stream I/O | Heap reference, bitmap boundary, endian/block/byte-equivalence fixtures |
+| `Index::Create` | `Create(uint64_t dim)` -> `tl::expected<std::unique_ptr<Index>, Error>` | Creates an empty `FP32` `BRUTE_FORCE` index (`dim > 0`). |
+| `Add` / `Update` | `(int64_t id, const float* vector, uint64_t dim)` -> `tl::expected<void, Error>` | `Add` rejects duplicate IDs; `Update` requires an existing ID and finite values. |
+| `Remove` | `Remove(int64_t id)` -> `bool` | Physically deletes `id` (compacting slots); returns `false` if missing or on allocation failure. |
+| `BuildGraph` | `BuildGraph([VectorStorage,] max_degree = 16, ef_search = 128)` -> `tl::expected<void, Error>` | Explicitly converts to a single-layer graph (`2 <= max_degree <= 64`, `ef_search >= max_degree`). |
+| `Search` / `SearchWithOptions` | `(query, dim, k, [options,] [filter])` -> `tl::expected<std::vector<Neighbor>, Error>` | Returns up to `k` `{id, distance}` pairs passing `IdFilter`; `options.ef_search = 0` uses default. |
+| `Save` / `Load` | `Save(std::ostream&)` / `Index::Load(std::istream&)` | Streams or restores a complete snapshot (seekable `istream` with zero trailing bytes). |
+| Introspection | `Size()`, `Dim()`, `ActiveBackend()`, `ActiveVectorStorage()` | Inspects live vector count, dimension, and active backend/storage mode. |
 
-BuildGraph uses degree 2–64 and configured ef at least degree. SearchOptions zero
-uses the stored budget; per-call overrides do not change build/CRUD/persistence
-configuration. Graph search is approximate; a filter may produce fewer than k
-results. Rejected IDs can still be traversed for connectivity. RaBitQ returned
-distances are quantized L2 estimates, not exact FP32 distances.
+```cpp
+#include <vsag/lite/index.h>
 
-## Architecture, retained and removed components
+#include <cstdio>
+#include <fstream>
+#include <iostream>
 
-Public `vsag::lite::Index` owns a private backend. The default dense BruteForce
-supports exact squared-L2 search. An explicit BuildGraph constructs a replacement
-single-layer graph before publication; it is not native HGraph/LazyHGraph and does
-not automatically transition at a size threshold. The FP32-input API can select
-FP16 graph storage or opt-in RaBitQ8. No SQ8, mmap, sparse, bindings, general Full
-factory or automatic backend selection is provided.
+int main() {
+    auto created = vsag::lite::Index::Create(3);
+    if (!created) return 1;
+    auto& index = **created;
 
-Floating storage uses contiguous vector/ID arrays, an external-ID-to-slot map,
-outgoing and incoming adjacency. Delete compacts the last slot into the hole and
-repairs references. Capacity may remain after deletion; no guarantee of returning
-all freed bytes to the OS is made. Graph journals back up changed rows/records;
-successful growth can retain extra capacity after a failed operation.
-FP16 uses borrowed stored half rows for direct Save rather than decode/re-encode.
+    const float v1[]{1.0F, 2.0F, 3.0F};
+    const float v2[]{2.0F, 3.0F, 4.0F};
+    if (!index.Add(10, v1, 3) || !index.Add(20, v2, 3)) return 1;
+    if (!index.BuildGraph(vsag::lite::VectorStorage::FP16, 4, 32)) return 1;
+    if (!index.Update(10, v2, 3) || !index.Add(30, v1, 3) || !index.Remove(20)) return 1;
 
-RaBitQ stores a fixed trained centroid/rotation model, 3-bit filter and 5-bit
-supplement codes plus per-record metadata, IDs and graph adjacency. It does not
-retain an exact FP32 vector matrix. Current public construction/loading enables
-32-bit incoming adjacency and `CACHED` protection with safe link pruning;
-the additional Add/Remove/displaced-target guard flags remain false.
-Update protection is enabled by CACHED. This preserves an existing target's last
-incoming edge when another edge can be safely removed; the farthest fallback
-remains if none can. It is not a global connectivity or recall guarantee.
-See [RaBitQ design](lite_rabitq_design.md) for the actual configuration and model limits.
+    auto hits = index.SearchWithOptions(
+        v1, 3, 2, vsag::lite::SearchOptions{64}, [](int64_t id) { return id != 10; });
+    if (!hits || hits->empty()) return 1;
+    std::cout << "top id=" << hits->front().id << " l2=" << hits->front().distance << "\n";
 
-## Compatibility, persistence and failure boundaries
+    const char* tmp_path = "/tmp/lite_snapshot.vsag.tmp";
+    const char* final_path = "/tmp/lite_snapshot.vsag";
+    {
+        std::ofstream out(tmp_path, std::ios::binary);
+        if (!out || !index.Save(out)) return 1;
+        out.close();
+        if (!out) return 1;
+    }
+    if (std::rename(tmp_path, final_path) != 0) return 1;
 
-This is a separate Lite API, not an ABI-compatible replacement for Full Index.
-One instance supports externally serialized calls only, not concurrent reads or
-read/write mixing. Inputs are borrowed during calls; results and stored state are owned.
-
-FP32 BruteForce uses `VSAGLT01` v1, FP32 graph v2, FP16 graph v3. Optional RaBitQ
-uses independent `VSAGLQ01` v1; existing floating formats are unchanged. All are
-little-endian and not compatible with native Full snapshots. RaBitQ Load restores
-model/codes/topology without training or reconstructing exact input vectors.
-Load requires a seekable stream and validates remaining lengths and content.
-Save has no checksum, fsync or atomic-file replacement guarantee. A failed Save
-may leave a partial output; callers must arrange temporary-file replacement.
-
-Add/Update/Search/Save/Load use the existing `tl::expected`/Error contract.
-For all backends, filter callback allocation/capacity exceptions return
-`NO_ENOUGH_MEMORY`; other thrown values return `INTERNAL_ERROR`, not an FP16
-query-range error. Search does not modify index contents on callback failure.
-Save translates allocation/capacity failures to `NO_ENOUGH_MEMORY`; stream failures
-remain `READ_ERROR`. This does not make failed output complete or atomic.
-Remove returns bool: false means missing ID or failed graph allocation, so the
-cause cannot be distinguished. Failed graph transactions preserve logical state,
-not allocator capacity. Complete identical stored representations preserve graph
-topology on Update; equal RaBitQ codes do not mean raw inputs are identical.
+    std::ifstream in(final_path, std::ios::binary);
+    auto loaded = vsag::lite::Index::Load(in);
+    return (loaded && (*loaded)->Size() == 2) ? 0 : 1;
+}
+```
 
 ## Optional persistent Add
 
-Build with `-DENABLE_LITE_PERSISTENT_ADD=ON` and include
-`vsag/lite/persistent_index.h` on a local POSIX filesystem. Pass an empty
-BruteForce index, a built FP32/FP16 graph, or a trained RaBitQ8 graph to
-`PersistentIndex::Create(new_directory, std::move(seed))`. To import a plain
-snapshot, use `Index::Load` before `Create`.
+On POSIX filesystems, building with `-DENABLE_LITE_PERSISTENT_ADD=ON` installs `include/vsag/lite/persistent_index.h` (`vsag::lite::PersistentIndex`). Call `PersistentIndex::Create(new_directory, std::move(seed_index))` to initialize a directory holding `checkpoint.vsag` and an append-only `add.log` (`12 + 4 * dim` bytes per synced `Add`), or `PersistentIndex::Open(directory)` after process exit to replay complete checksummed records and discard any torn trailing record. Each directory is owned exclusively by one externally serialized handle supporting `Add`, `Search`, `Size`, and `Save` (which exports a standard Lite snapshot). Any append or sync failure invalidates the handle; reopen the directory and check whether the external ID was recovered before retrying.
 
-The directory contains `checkpoint.vsag` and `add.log`. Successful `Add`
-synchronizes one record containing the external ID, FP32 input and checksum.
-`PersistentIndex::Open` loads the checkpoint and replays records in order.
-It discards an incomplete final record and reports checksum failures in
-complete records. If the writer exits before returning, a complete record
-may be recovered. Use the external ID to determine whether to retry.
-An append or sync error invalidates the handle and releases its lock.
-Reopen to recover the index and check the ID before retrying.
+## Operational constraints
 
-Use one handle per directory and serialize its calls. This interface covers
-Add, Search, Size and export through Save. Include earlier Update/Remove
-changes in the seed checkpoint before creating the directory. The log grows
-by `12 + 4 * dimension` bytes per Add, including for compressed backends, and
-recovery replays every record. The loader reserves vector space for complete log entries
-before reading the checkpoint. Save exports an ordinary Lite snapshot that
-can seed a fresh directory. Process exit recovery is the supported scope.
-
-## Project output acceptance
-
-| Required output | Present evidence | Remaining acceptance |
-| --- | --- | --- |
-| Reviewable standalone implementation with CRUD/persistence/config/tests | PR #2904, sources and examples above; ON/OFF regression suites | Community CI and maintainer review, not automatic merge |
-| Architecture: modules/layout/memory/API boundaries | This guide and bilingual RaBitQ design | Keep synchronized when behavior changes |
-| Reproducible multi-dataset benchmarks and raw results | Delivered separately in benchmark PR #2926 | One unified latest-source CPU/peak/CRUD/quality matrix, cold I/O and hours-long interleaved changed-vector stability |
-| At least one improvement against actual Full with stable retrieval | Historical warm load/RSS/ELF-closure results with explicit Full provenance | Quality-matched native Full comparison, complete deployment package; GIST maintenance quality remains incomplete |
-
-`.github/workflows/manual-checks.yml` defines default-OFF, RaBitQ-ON, ASan/UBSan and
-coverage jobs, all-source formatting, configured-TU/header tidy, installation
-and consumer checks. Coverage collector gates the production Lite line union at
-90%, not Full or branch coverage. Local passes do not imply online CI has passed.
-
-Old experiments and negative candidates are retained in benchmark PR #2926.
-Reported best values from different measured versions must not be combined into
-a fictitious latest-version matrix. Functional support is not complete quality,
-performance or long-term stability acceptance. The project is not declared finished.
+- **No Full `libvsag` compatibility**: `libvsag-lite` omits JSON `Factory` configs, multi-threaded execution, `sq8`, `mmap`, sparse or multi-vector indexes, and Python/C/TypeScript bindings. Snapshots (`VSAGLT01` and `VSAGLQ01`) cannot be loaded by `vsag::Index`; see the [C++ API Reference](../api/) for full deployments.
+- **External call serialization**: One `vsag::lite::Index` instance does not permit concurrent calls, including concurrent `Search` readers. Borrowed `const float*` buffers need only stay valid until the call returns.
+- **Explicit graph conversion and distances**: Indexes never auto-convert by row count. Failed `BuildGraph` or graph allocation transactions roll back logical contents (retaining any grown allocator capacity). `VectorStorage::RABITQ8` requires non-empty data at `BuildGraph`, does not retain raw `float32` vectors, and returns quantized L2 estimates rather than exact squared L2.
+- **Atomic snapshot replacement & error mapping**: `Save` performs raw stream writes without `fsync`, checksums, or atomic replacement; always write to a temporary file, verify `ostream` close success, and rename atomically. Exceptions thrown inside `IdFilter` map `std::bad_alloc` / `std::length_error` to `NO_ENOUGH_MEMORY` and all other exceptions to `INTERNAL_ERROR` without mutating index state.

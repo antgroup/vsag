@@ -8,7 +8,7 @@ body:
     attributes:
       value: |
         > Before opening a question issue, please consider:
-        > - Searching the [docs](https://vsag.io/docs) and existing issues.
+        > - Searching the [docs](https://vsag.io/docs/en/) and existing issues.
         > - Posting in [GitHub Discussions](https://github.com/antgroup/vsag/discussions)
         >   if the topic is open-ended.
 
