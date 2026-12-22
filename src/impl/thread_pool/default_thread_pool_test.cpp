@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -163,7 +164,7 @@ TEST_CASE("DefaultThreadPool SetPoolSize Reaps Retired Workers And Survives Grow
     REQUIRE(tls_exited.load(std::memory_order_acquire) >= 4);
 }
 
-TEST_CASE("DefaultThreadPool SetQueueSizeLimit Wakes Blocked Producers And Allows Nested Enqueue",
+TEST_CASE("DefaultThreadPool SetQueueSizeLimit Blocks External And Caps Nested Enqueue",
           "[ut][DefaultThreadPool]") {
     DefaultThreadPool pool(1);
     pool.SetQueueSizeLimit(0);  // Clamps to 1.
@@ -175,15 +176,22 @@ TEST_CASE("DefaultThreadPool SetQueueSizeLimit Wakes Blocked Producers And Allow
     auto nested_gate = allow_nested_enqueue.get_future();
     auto release_gate = release_worker.get_future();
     std::atomic<uint64_t> completed{0};
+    std::atomic<bool> second_nested_rejected{false};
     std::future<void> nested_future;
 
-    // Occupy the sole worker; once the queue is full it will also perform a nested Enqueue,
-    // which must bypass external-producer backpressure rather than stalling on itself.
+    // Occupy the sole worker; once the queue is full it gets a single nested slack slot,
+    // while a second nested Enqueue on the saturated 1-worker pool is rejected rather than
+    // growing without bound or self-deadlocking.
     auto running = pool.Enqueue([&]() {
         worker_started.set_value();
         nested_gate.wait();
         nested_future =
             pool.Enqueue([&completed]() { completed.fetch_add(1, std::memory_order_relaxed); });
+        try {
+            (void)pool.Enqueue([]() {});
+        } catch (const std::runtime_error&) {
+            second_nested_rejected.store(true, std::memory_order_release);
+        }
         nested_enqueued.set_value();
         release_gate.wait();
     });
@@ -193,14 +201,17 @@ TEST_CASE("DefaultThreadPool SetQueueSizeLimit Wakes Blocked Producers And Allow
     auto queued_slot =
         pool.Enqueue([&completed]() { completed.fetch_add(1, std::memory_order_relaxed); });
 
-    // Trigger nested Enqueue while tasks.size() == max_queue_size (1); it must not self-block.
+    // Trigger nested Enqueue while tasks.size() == max_queue_size (1).
     allow_nested_enqueue.set_value();
     auto nested_ready = nested_enqueued.get_future();
     REQUIRE(nested_ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE(second_nested_rejected.load(std::memory_order_acquire));
 
-    // Now tasks.size() == 2 while max_queue_size == 1; an external producer must block.
+    // Now tasks.size() == 2 while max_queue_size == 1; an external producer must stay blocked
+    // until SetQueueSizeLimit raises the cap above 2.
     std::promise<void> producer_entering;
     std::promise<void> producer_enqueued;
+    auto enqueued_ready = producer_enqueued.get_future().share();
     std::future<void> blocked_task_future;
     std::thread producer([&]() {
         producer_entering.set_value();
@@ -209,11 +220,10 @@ TEST_CASE("DefaultThreadPool SetQueueSizeLimit Wakes Blocked Producers And Allow
         producer_enqueued.set_value();
     });
     producer_entering.get_future().wait();
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    REQUIRE(enqueued_ready.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready);
 
     // Raising the queue limit above 2 unblocks the parked external producer immediately.
     pool.SetQueueSizeLimit(3);
-    auto enqueued_ready = producer_enqueued.get_future();
     REQUIRE(enqueued_ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     producer.join();
 
@@ -299,7 +309,7 @@ TEST_CASE("DefaultThreadPool Worker Releasing Last Shared Owner Avoids Self-And-
                               task_a_started.set_value();
                               reset_gate.wait();
                               // Calling FlushDeferredWorkerJoins inside the worker does not self-deadlock and
-                              // does not leave sticky thread-local state.
+                              // does not leave stale deferred-thread state after exit.
                               pool.reset();
                               DefaultThreadPool::FlushDeferredWorkerJoins();
                           })
@@ -311,8 +321,8 @@ TEST_CASE("DefaultThreadPool Worker Releasing Last Shared Owner Avoids Self-And-
                 arm_thread_exit_probe(tls_exited);
                 auto shared_task_a = future_a_ready.get();
                 task_b_started.set_value();
-                // Peer worker blocks until task A finishes packaged_task::operator(). If task A's
-                // pool.reset() synchronously joined peer workers, A and B would deadlock here.
+                // Peer worker blocks until task A finishes packaged_task::operator(). If task
+                // A's pool.reset() synchronously joined peer workers, A and B would deadlock.
                 shared_task_a.wait();
                 peer_completed.store(true, std::memory_order_release);
             });
@@ -329,6 +339,25 @@ TEST_CASE("DefaultThreadPool Worker Releasing Last Shared Owner Avoids Self-And-
         DefaultThreadPool::FlushDeferredWorkerJoins();
         REQUIRE(peer_completed.load(std::memory_order_acquire));
         REQUIRE(tls_exited.load(std::memory_order_acquire) == 2);
+    }
+
+    SECTION("Submitter notification stays valid when worker destroys pool immediately") {
+        std::atomic<uint64_t> tls_exited{0};
+        for (uint64_t iter = 0; iter < 16; ++iter) {
+            auto pool = std::make_shared<DefaultThreadPool>(2);
+            std::promise<void> armed;
+            auto arm_future = armed.get_future();
+            auto fut = pool->Enqueue([pool, &tls_exited, &arm_future]() mutable {
+                arm_thread_exit_probe(tls_exited);
+                arm_future.wait();
+                pool.reset();
+            });
+            pool.reset();
+            armed.set_value();
+            fut.get();
+        }
+        DefaultThreadPool::FlushDeferredWorkerJoins();
+        REQUIRE(tls_exited.load(std::memory_order_acquire) >= 1);
     }
 
     SECTION("Single-worker pool destroyed mid-task still drains trailing queued task") {

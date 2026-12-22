@@ -33,6 +33,12 @@ class DefaultThreadPool : public ThreadPool {
 public:
     explicit DefaultThreadPool(std::uint64_t threads);
 
+    // When destroyed from any thread outside this pool, drains queued tasks and joins all
+    // active and retired worker threads synchronously before returning. If the final shared
+    // owner is destroyed from inside one of this pool's own workers, joins are handed off to
+    // an internal reaper (so the running task can finish without self- or peer-future
+    // deadlock) while already-queued tasks finish draining on the shared worker state; call
+    // FlushDeferredWorkerJoins() when a synchronous post-destruction barrier is required.
     ~DefaultThreadPool() override;
 
     DefaultThreadPool(const DefaultThreadPool&) = delete;
@@ -42,10 +48,11 @@ public:
     DefaultThreadPool&
     operator=(DefaultThreadPool&&) = delete;
 
-    // Blocks external producers while queued tasks reach SetQueueSizeLimit(). Nested
-    // submissions from one of this pool's own workers bypass queue-limit backpressure so a
-    // worker never stalls waiting for itself to drain the queue; callers that block on
-    // sub-task futures must still execute inline when IsCurrentThread() is true.
+    // Blocks external producers while queued tasks reach SetQueueSizeLimit(). A worker of
+    // this pool gets a one-task nested slack slot before waiting (and throws if waiting would
+    // park the final active worker) so bounded queue limits hold without self-deadlock;
+    // callers that await sub-task futures must still execute inline when IsCurrentThread()
+    // is true.
     std::future<void>
     Enqueue(std::function<void(void)> task) override;
 
@@ -61,6 +68,8 @@ public:
     void
     SetPoolSize(std::uint64_t limit) override;
 
+    // Waits for any worker threads whose joins were deferred by worker-side pool destruction.
+    // Also invoked automatically during static teardown before shared-library unload.
     static void
     FlushDeferredWorkerJoins() noexcept;
 
@@ -68,6 +77,7 @@ private:
     struct WorkerHandle;
     struct SharedState;
     struct ScopedWorkerJoiner;
+    class WorkerThreadScope;
     class DeferredWorkerReaper;
 
     static void
@@ -90,6 +100,8 @@ private:
 
     void
     shutdown() noexcept;
+
+    inline static thread_local WorkerHandle* current_worker_{nullptr};
 
     std::shared_ptr<SharedState> state_;
 };

@@ -50,12 +50,21 @@ private:
 
 struct WaitingProducerGuard {
     std::uint64_t& waiting_count;
+    std::uint64_t* worker_waiting_count{nullptr};
 
-    explicit WaitingProducerGuard(std::uint64_t& count) noexcept : waiting_count(count) {
+    explicit WaitingProducerGuard(std::uint64_t& count,
+                                  std::uint64_t* worker_count = nullptr) noexcept
+        : waiting_count(count), worker_waiting_count(worker_count) {
         ++waiting_count;
+        if (worker_waiting_count != nullptr) {
+            ++(*worker_waiting_count);
+        }
     }
 
     ~WaitingProducerGuard() {
+        if (worker_waiting_count != nullptr) {
+            --(*worker_waiting_count);
+        }
         --waiting_count;
     }
 };
@@ -63,8 +72,24 @@ struct WaitingProducerGuard {
 
 struct DefaultThreadPool::WorkerHandle {
     std::thread thread;
+    std::atomic<bool> deferred_to_reaper{false};
+    bool nested_slack_used{false};
     bool retired{false};
     bool exited{false};
+};
+
+class DefaultThreadPool::WorkerThreadScope {
+public:
+    explicit WorkerThreadScope(WorkerHandle* worker) noexcept : previous_(current_worker_) {
+        current_worker_ = worker;
+    }
+
+    ~WorkerThreadScope() {
+        current_worker_ = previous_;
+    }
+
+private:
+    WorkerHandle* previous_;
 };
 
 struct DefaultThreadPool::SharedState {
@@ -83,6 +108,7 @@ struct DefaultThreadPool::SharedState {
     std::uint64_t pool_size{0};
     std::uint64_t max_queue_size{100000};
     std::uint64_t waiting_producers{0};
+    std::uint64_t waiting_worker_producers{0};
     std::uint64_t retiring_workers{0};
     std::uint64_t in_flight{0};
     bool stop{false};
@@ -139,6 +165,7 @@ public:
             single.push_back(std::move(worker));
         } catch (...) {
             detach_raw_thread_noexcept(worker->thread);
+            worker->deferred_to_reaper.store(false, std::memory_order_release);
             worker.reset();
             return;
         }
@@ -156,10 +183,12 @@ public:
                 const std::uint64_t incoming = first.size() + second.size();
                 if (incoming > 0) {
                     pending_.reserve(pending_.size() + incoming);
-                    active_deferred_ids_.reserve(active_deferred_ids_.size() + incoming);
                 }
                 append_batch_locked(first);
                 append_batch_locked(second);
+                if (incoming > 0) {
+                    idle_cv_.notify_all();
+                }
                 if (!pending_.empty() && !reaper_running_) {
                     reaper_running_ = true;
                     start_reaper = true;
@@ -184,17 +213,29 @@ public:
 
     void
     Flush() noexcept {
+        if (current_worker_ != nullptr &&
+            current_worker_->deferred_to_reaper.load(std::memory_order_acquire)) {
+            return;
+        }
         try {
             const auto self_id = std::this_thread::get_id();
             std::thread finished_reaper;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                if (reaper_thread_.get_id() == self_id ||
-                    std::find(active_deferred_ids_.begin(), active_deferred_ids_.end(), self_id) !=
-                        active_deferred_ids_.end()) {
+                if (reaper_thread_.get_id() == self_id) {
                     return;
                 }
-                idle_cv_.wait(lock, [this]() { return !reaper_running_ && pending_.empty(); });
+                idle_cv_.wait(lock, [this]() {
+                    if (current_worker_ != nullptr &&
+                        current_worker_->deferred_to_reaper.load(std::memory_order_acquire)) {
+                        return true;
+                    }
+                    return !reaper_running_ && pending_.empty();
+                });
+                if (current_worker_ != nullptr &&
+                    current_worker_->deferred_to_reaper.load(std::memory_order_acquire)) {
+                    return;
+                }
                 if (reaper_thread_.joinable()) {
                     finished_reaper = std::move(reaper_thread_);
                 }
@@ -217,7 +258,7 @@ private:
     append_batch_locked(std::vector<std::shared_ptr<WorkerHandle>>& workers) {
         for (auto& worker : workers) {
             if (worker && worker->thread.joinable()) {
-                active_deferred_ids_.push_back(worker->thread.get_id());
+                worker->deferred_to_reaper.store(true, std::memory_order_release);
                 pending_.push_back(std::move(worker));
             } else {
                 worker.reset();
@@ -229,13 +270,16 @@ private:
     static void
     detach_batch_noexcept(std::vector<std::shared_ptr<WorkerHandle>>& workers) noexcept {
         for (auto& item : workers) {
-            if (item && item->thread.joinable()) {
-                // Each running worker holds its own shared_ptr<WorkerHandle>, so detaching
-                // under resource exhaustion keeps WorkerHandle valid through worker_loop exit
-                // without risking self-join or cross-worker future deadlock on the caller.
-                detach_raw_thread_noexcept(item->thread);
+            if (item) {
+                if (item->thread.joinable()) {
+                    // Each running worker holds its own shared_ptr<WorkerHandle>, so detaching
+                    // under resource exhaustion keeps WorkerHandle valid through worker_loop
+                    // exit without risking self-join or cross-worker future deadlock.
+                    detach_raw_thread_noexcept(item->thread);
+                }
+                item->deferred_to_reaper.store(false, std::memory_order_release);
+                item.reset();
             }
-            item.reset();
         }
         workers.clear();
     }
@@ -247,7 +291,6 @@ private:
             try {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (pending_.empty()) {
-                    active_deferred_ids_.clear();
                     reaper_running_ = false;
                     idle_cv_.notify_all();
                     return;
@@ -257,22 +300,11 @@ private:
                 return;
             }
             for (auto& handle : batch) {
-                const auto joined_id = (handle && handle->thread.joinable())
-                                           ? handle->thread.get_id()
-                                           : std::thread::id{};
                 join_worker_direct_noexcept(handle);
-                handle.reset();
-                if (joined_id != std::thread::id{}) {
-                    try {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        auto it = std::find(
-                            active_deferred_ids_.begin(), active_deferred_ids_.end(), joined_id);
-                        if (it != active_deferred_ids_.end()) {
-                            active_deferred_ids_.erase(it);
-                        }
-                    } catch (...) {  // NOLINT(bugprone-empty-catch)
-                    }
+                if (handle) {
+                    handle->deferred_to_reaper.store(false, std::memory_order_release);
                 }
+                handle.reset();
             }
         }
     }
@@ -295,7 +327,6 @@ private:
         try {
             std::lock_guard<std::mutex> lock(mutex_);
             orphaned.swap(pending_);
-            active_deferred_ids_.clear();
             reaper_running_ = false;
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
@@ -306,7 +337,6 @@ private:
     std::mutex mutex_;
     std::condition_variable idle_cv_;
     std::vector<std::shared_ptr<WorkerHandle>> pending_;
-    std::vector<std::thread::id> active_deferred_ids_;
     std::thread reaper_thread_;
     bool reaper_running_{false};
 };
@@ -340,6 +370,9 @@ DefaultThreadPool::FlushDeferredWorkerJoins() noexcept {
 void
 DefaultThreadPool::start_worker_locked(const std::shared_ptr<SharedState>& state) {
     auto handle = std::make_shared<WorkerHandle>();
+    // Workers intentionally co-own SharedState and their WorkerHandle so the task queue and
+    // per-worker flags outlive DefaultThreadPool if destruction is deferred from a worker
+    // thread (queued tasks keep draining until tasks.empty(), after which worker_loop exits).
     handle->thread = std::thread([state, handle]() { worker_loop(state, handle); });
     state->active_workers.push_back(std::move(handle));
 }
@@ -347,6 +380,7 @@ DefaultThreadPool::start_worker_locked(const std::shared_ptr<SharedState>& state
 void
 DefaultThreadPool::worker_loop(std::shared_ptr<SharedState> state,
                                std::shared_ptr<WorkerHandle> worker) {
+    WorkerThreadScope worker_scope(worker.get());
     for (;;) {
         std::packaged_task<void()> task;
         bool notify_producers = false;
@@ -376,11 +410,13 @@ DefaultThreadPool::worker_loop(std::shared_ptr<SharedState> state,
         if (notify_producers) {
             state->condition_producers.notify_all();
         }
+        worker->nested_slack_used = false;
         {
             PoolThreadScope scope(state->pool_id);
             auto current_task = std::move(task);
             current_task();
         }
+        worker->nested_slack_used = false;
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             --state->in_flight;
@@ -449,20 +485,21 @@ DefaultThreadPool::join_worker_noexcept(std::shared_ptr<WorkerHandle>& worker) n
 
 void
 DefaultThreadPool::shutdown() noexcept {
-    if (!state_) {
+    auto state = state_;
+    if (!state) {
         return;
     }
     ScopedWorkerJoiner retired;
     ScopedWorkerJoiner active;
     try {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        if (state_->stop && state_->active_workers.empty() && state_->retired_workers.empty()) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->stop && state->active_workers.empty() && state->retired_workers.empty()) {
             return;
         }
-        state_->stop = true;
-        state_->pool_size = 0;
-        retired.workers.swap(state_->retired_workers);
-        active.workers.swap(state_->active_workers);
+        state->stop = true;
+        state->pool_size = 0;
+        retired.workers.swap(state->retired_workers);
+        active.workers.swap(state->active_workers);
     } catch (const std::exception& e) {
         try {
             logger::error("DefaultThreadPool failed to lock mutex during shutdown: {}", e.what());
@@ -476,14 +513,14 @@ DefaultThreadPool::shutdown() noexcept {
         }
         return;
     }
-    state_->condition_consumers.notify_all();
-    state_->condition_producers.notify_all();
+    state->condition_consumers.notify_all();
+    state->condition_producers.notify_all();
 
     // When destruction originates on one of this pool's own workers, hand off peer workers as
     // well as the current worker to the external reaper so the initiating task can return and
     // make its future ready without deadlocking against a peer waiting on that future.
     const auto self_id = std::this_thread::get_id();
-    bool initiated_on_pool_worker = (current_pool_id == state_->pool_id);
+    bool initiated_on_pool_worker = (current_pool_id == state->pool_id);
     if (!initiated_on_pool_worker) {
         auto matches_self = [self_id](const std::shared_ptr<WorkerHandle>& worker) {
             return worker && worker->thread.get_id() == self_id;
@@ -502,28 +539,46 @@ DefaultThreadPool::shutdown() noexcept {
 
 std::future<void>
 DefaultThreadPool::Enqueue(std::function<void(void)> task) {
+    auto state = state_;
     std::packaged_task<void()> packaged(std::move(task));
     std::future<void> res = packaged.get_future();
     bool notify_all_consumers = false;
     {
-        std::unique_lock<std::mutex> lock(state_->mutex);
-        if (state_->tasks.size() >= state_->max_queue_size && current_pool_id != state_->pool_id) {
-            WaitingProducerGuard waiting_guard(state_->waiting_producers);
-            state_->condition_producers.wait(lock, [this]() {
-                return state_->tasks.size() < state_->max_queue_size || state_->stop;
-            });
+        std::unique_lock<std::mutex> lock(state->mutex);
+        if (state->tasks.size() >= state->max_queue_size) {
+            const bool on_this_pool =
+                (current_pool_id == state->pool_id && current_worker_ != nullptr);
+            if (on_this_pool && !current_worker_->nested_slack_used) {
+                current_worker_->nested_slack_used = true;
+            } else if (on_this_pool &&
+                       state->waiting_worker_producers + 1 >= state->active_workers.size()) {
+                throw std::runtime_error("ThreadPool queue size limit exceeded by nested enqueue");
+            } else {
+                WaitingProducerGuard waiting_guard(
+                    state->waiting_producers,
+                    on_this_pool ? &state->waiting_worker_producers : nullptr);
+                state->condition_producers.wait(lock, [&state, on_this_pool]() {
+                    return state->tasks.size() < state->max_queue_size || state->stop ||
+                           (on_this_pool &&
+                            state->waiting_worker_producers >= state->active_workers.size());
+                });
+                if (!state->stop && on_this_pool && state->tasks.size() >= state->max_queue_size) {
+                    throw std::runtime_error(
+                        "ThreadPool queue size limit exceeded by nested enqueue");
+                }
+            }
         }
-        if (state_->stop) {
+        if (state->stop) {
             throw std::runtime_error("enqueue on stopped ThreadPool");
         }
-        state_->tasks.push(std::move(packaged));
-        ++state_->in_flight;
-        notify_all_consumers = (state_->retiring_workers > 0);
+        state->tasks.push(std::move(packaged));
+        ++state->in_flight;
+        notify_all_consumers = (state->retiring_workers > 0);
     }
     if (notify_all_consumers) {
-        state_->condition_consumers.notify_all();
+        state->condition_consumers.notify_all();
     } else {
-        state_->condition_consumers.notify_one();
+        state->condition_consumers.notify_one();
     }
     return res;
 }
@@ -535,77 +590,85 @@ DefaultThreadPool::IsCurrentThread() const {
 
 void
 DefaultThreadPool::WaitUntilEmpty() {
-    std::unique_lock<std::mutex> lock(state_->mutex);
-    state_->in_flight_condition.wait(lock, [this]() { return state_->in_flight == 0; });
+    auto state = state_;
+    std::unique_lock<std::mutex> lock(state->mutex);
+    state->in_flight_condition.wait(lock, [&state]() { return state->in_flight == 0; });
 }
 
 void
 DefaultThreadPool::SetPoolSize(std::uint64_t limit) {
+    auto state = state_;
     if (limit < 1) {
         limit = 1;
     }
     ScopedWorkerJoiner exited_retired;
     bool shrunk = false;
+    bool wake_worker_producers = false;
     {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        if (state_->stop) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->stop) {
             return;
         }
-        if (!state_->retired_workers.empty() && current_pool_id != state_->pool_id) {
-            exited_retired.workers.reserve(state_->retired_workers.size());
+        if (!state->retired_workers.empty() && current_pool_id != state->pool_id) {
+            exited_retired.workers.reserve(state->retired_workers.size());
             const auto self_id = std::this_thread::get_id();
-            auto it = state_->retired_workers.begin();
-            while (it != state_->retired_workers.end()) {
+            auto it = state->retired_workers.begin();
+            while (it != state->retired_workers.end()) {
                 if ((*it)->exited && (*it)->thread.get_id() != self_id) {
                     exited_retired.workers.push_back(std::move(*it));
-                    it = state_->retired_workers.erase(it);
+                    it = state->retired_workers.erase(it);
                 } else {
                     ++it;
                 }
             }
         }
-        const std::uint64_t old_size = state_->active_workers.size();
+        const std::uint64_t old_size = state->active_workers.size();
         if (limit > old_size) {
-            state_->active_workers.reserve(limit);
+            state->active_workers.reserve(limit);
             for (std::uint64_t i = old_size; i < limit; ++i) {
-                start_worker_locked(state_);
-                state_->pool_size = state_->active_workers.size();
+                start_worker_locked(state);
+                state->pool_size = state->active_workers.size();
             }
         } else if (limit < old_size) {
             const std::uint64_t retiring_delta = old_size - limit;
-            state_->retired_workers.reserve(state_->retired_workers.size() + retiring_delta);
+            state->retired_workers.reserve(state->retired_workers.size() + retiring_delta);
             for (std::uint64_t i = limit; i < old_size; ++i) {
-                state_->active_workers[i]->retired = true;
-                ++state_->retiring_workers;
-                state_->retired_workers.push_back(std::move(state_->active_workers[i]));
+                state->active_workers[i]->retired = true;
+                ++state->retiring_workers;
+                state->retired_workers.push_back(std::move(state->active_workers[i]));
             }
-            state_->active_workers.resize(limit);
-            state_->pool_size = limit;
+            state->active_workers.resize(limit);
+            state->pool_size = limit;
             shrunk = true;
+            wake_worker_producers = (state->waiting_worker_producers > 0);
         } else {
-            state_->pool_size = limit;
+            state->pool_size = limit;
         }
     }
     if (shrunk) {
-        state_->condition_consumers.notify_all();
+        state->condition_consumers.notify_all();
+    }
+    if (wake_worker_producers) {
+        state->condition_producers.notify_all();
     }
     exited_retired.JoinAll();
 }
 
 void
 DefaultThreadPool::SetQueueSizeLimit(std::uint64_t limit) {
+    auto state = state_;
     bool notify = false;
     {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        if (state_->stop) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->stop) {
             return;
         }
-        const std::uint64_t old_limit = state_->max_queue_size;
-        state_->max_queue_size = std::max<std::uint64_t>(limit, 1);
-        notify = (old_limit != state_->max_queue_size);
+        const std::uint64_t old_limit = state->max_queue_size;
+        state->max_queue_size = std::max<std::uint64_t>(limit, 1);
+        notify = (old_limit != state->max_queue_size);
     }
     if (notify) {
-        state_->condition_producers.notify_all();
+        state->condition_producers.notify_all();
     }
 }
 
