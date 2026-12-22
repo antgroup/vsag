@@ -299,6 +299,10 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 | `pipnn_adaptive_pruning` | bool | `false` | 在首次 PiPNN 批量构图的最终剪枝中启用仅限 L2 的逐点动态 `alpha`。 |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | `pipnn_adaptive_pruning` 的 `alpha` 调整步长（`>= 0` 且 `alpha - 2 * step > 0`）。 |
 
+启用 `pipnn_cng_reverse` 且 `max_degree` 不超过 35 时，Alpha-CNG 会等距抽取最多 256 个本地 ID，跳过非代表节点。如果前向剪枝后至少四分之三的抽样行已满，就为反向边预留空间。以最大出度 32 为例，此时前向剪枝的目标是 24 个邻居，优先保留其中最近的至多 16 个。只有这些受保护的边会生成反向候选。每行一次性合并反向候选，再用其余前向邻居补齐空位。
+
+如果一个节点没有收到受保护的前向边，它会在竞争最少的目标节点上优先获得一条反向边。其他候选按距离竞争，距离相等时优先选本地 ID 较小的节点。每行仍受最大出度限制，不能保证所有节点都可达。如果样本为空、满行比例不足四分之三，或最大出度超过 35，前向剪枝仍以 `min(max_degree, 35)` 个邻居为目标，插入反向边时对满行重新剪枝。已有索引需重建才能应用新的构图策略。
+
 ### 实验性自适应剪枝
 
 **[Experimental]** 为 `graph_type: "nsw"` 的底层构图（含 `Build` 与 `Add`）启用多轮 L2 动态选边策略（不支持 `ip`、`cosine`、`odescent` 及缓存导入构建）。重新加载快照时必须保持相同的 `adaptive_pruning*` 与 `alpha` 配置。完整多轮规则见[自适应剪枝算法文档](adaptive_pruning.md)。

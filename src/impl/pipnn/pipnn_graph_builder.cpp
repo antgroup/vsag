@@ -849,11 +849,11 @@ private:
     [[nodiscard]] float
     cng_distance(uint32_t lhs, uint32_t rhs) const;
 
-    void
+    [[nodiscard]] bool
     prune_cng_rows(CngRows& rows, std::span<const uint32_t> representatives);
 
     void
-    insert_reverse_edges(CngRows& rows, std::span<const uint32_t> representatives);
+    insert_reverse_edges(CngRows& rows, std::span<const uint32_t> representatives, bool batch);
 
     void
     publish_cng_rows(const CngRows& rows, std::span<const uint32_t> representatives);
@@ -1076,9 +1076,9 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
     finish_phase(3);
     if (parameter_.cng_reverse) {
         CngRows rows(allocator_);
-        prune_cng_rows(rows, representatives);
+        const bool batch = prune_cng_rows(rows, representatives);
         finish_phase(6);
-        insert_reverse_edges(rows, representatives);
+        insert_reverse_edges(rows, representatives, batch);
         finish_phase(7);
         publish_cng_rows(rows, representatives);
     } else {
@@ -4387,60 +4387,105 @@ PiPNNPipeline::cng_distance(uint32_t lhs, uint32_t rhs) const {
         FP32ComputeL2Sqr(vector_by_local_id(lhs), vector_by_local_id(rhs), dimensions_));
 }
 
-void
+bool
 PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> representatives) {
     rows.resize(ids_.size(), PiPNNCNGPruner::Row(allocator_));
     const auto limit = graph_->MaximumDegree();
-    parallel_for(ids_.size(), 64, [&](uint64_t begin, uint64_t end) {
-        PiPNNCNGPruner pruner(allocator_);
-        PiPNNCNGPruner::Row pool(allocator_);
-        for (uint64_t i = begin; i < end; ++i) {
-            if (not representatives.empty() and representatives[i] != i) {
-                continue;
-            }
-            const auto source = static_cast<uint32_t>(i);
+    const auto select =
+        [&](uint32_t source, PiPNNCNGPruner& pruner, PiPNNCNGPruner::Row& pool, bool batch) {
             const auto* candidates = res_neighbors_row(source);
             pool.clear();
-            // Quantized scores and the compact reservoir keys are only used to generate candidates.
+            // Quantized scores and compact reservoir keys only generate candidates.
             for (uint16_t j = 0; j < reservoir_states_[source].size; ++j) {
                 const auto target = candidates[j];
                 pool.emplace_back(cng_distance(source, target), target);
             }
             pruner.Select(
-                pool, limit, false, [this](auto a, auto b) { return cng_distance(a, b); });
-            pruner.WriteSelected(pool, rows[source]);
+                pool, limit, false, [this](auto a, auto b) { return cng_distance(a, b); }, batch);
+        };
+    const auto active = [&](uint64_t i) {
+        return representatives.empty() or representatives[i] == i;
+    };
+
+    // Probe evenly spaced local IDs before reserving slots. Neither the sampling nor
+    // the decision depends on worker scheduling or on the order of reverse insertions.
+    bool batch = false;
+    if (PiPNNCNGPruner::PrimaryDegree(limit) < limit) {
+        constexpr uint64_t max_samples = 256;
+        const auto count = std::min<uint64_t>(max_samples, ids_.size());
+        PiPNNCNGPruner pruner(allocator_);
+        PiPNNCNGPruner::Row pool(allocator_);
+        uint64_t full = 0;
+        uint64_t sampled = 0;
+        for (uint64_t j = 0; j < count; ++j) {
+            const auto i = (2 * j + 1) * ids_.size() / (2 * count);
+            if (active(i)) {
+                select(static_cast<uint32_t>(i), pruner, pool, false);
+                full += pruner.Selected().size() == limit;
+                ++sampled;
+            }
+        }
+        batch = PiPNNCNGPruner::ShouldBatch(limit, full, sampled);
+    }
+    parallel_for(ids_.size(), 64, [&](uint64_t begin, uint64_t end) {
+        PiPNNCNGPruner pruner(allocator_);
+        PiPNNCNGPruner::Row pool(allocator_);
+        for (uint64_t i = begin; i < end; ++i) {
+            if (active(i)) {
+                select(static_cast<uint32_t>(i), pruner, pool, batch);
+                pruner.WriteSelected(pool, rows[i]);
+            }
         }
     });
+    return batch;
 }
 
 void
-PiPNNPipeline::insert_reverse_edges(CngRows& rows, std::span<const uint32_t> representatives) {
+PiPNNPipeline::insert_reverse_edges(CngRows& rows,
+                                    std::span<const uint32_t> representatives,
+                                    bool batch) {
     // Transpose only the original forward edges. Each destination has one writer and
     // receives its proposals in local source order, independent of worker scheduling.
     const auto is_representative = [&](uint64_t id) {
         return representatives.empty() or representatives[id] == id;
+    };
+    const auto limit = graph_->MaximumDegree();
+    const auto primary = batch ? PiPNNCNGPruner::PrimaryDegree(limit) : limit;
+    const auto offers = [&](uint64_t source) {
+        const auto& row = rows[source];
+        return std::span(row).first(std::min<uint64_t>(row.size(), primary));
     };
     Vector<uint64_t> offsets(rows.size() + 1, 0, allocator_);
     for (uint64_t source = 0; source < rows.size(); ++source) {
         if (not is_representative(source)) {
             continue;
         }
-        for (const auto& edge : rows[source]) {
+        for (const auto& edge : offers(source)) {
             ++offsets[edge.second + 1];
         }
     }
     std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
     PiPNNCNGPruner::Row incoming(offsets.back(), allocator_);
+    Vector<uint32_t> preferred(
+        batch ? rows.size() : 0, std::numeric_limits<uint32_t>::max(), allocator_);
     auto cursor = offsets;
     for (uint64_t source = 0; source < rows.size(); ++source) {
         if (not is_representative(source)) {
             continue;
         }
-        for (const auto& edge : rows[source]) {
-            incoming[cursor[edge.second]++] = {edge.first, static_cast<uint32_t>(source)};
+        // Give a source with no protected incoming edge priority at just one destination.
+        // Choose the least contested one, breaking ties by forward distance and local ID.
+        const bool uncovered = batch && offsets[source] == offsets[source + 1];
+        uint64_t best = std::numeric_limits<uint64_t>::max();
+        for (const auto& edge : offers(source)) {
+            const auto target = edge.second;
+            incoming[cursor[target]++] = {edge.first, static_cast<uint32_t>(source)};
+            if (uncovered && offsets[target + 1] - offsets[target] < best) {
+                best = offsets[target + 1] - offsets[target];
+                preferred[source] = target;
+            }
         }
     }
-    const auto limit = graph_->MaximumDegree();
     parallel_for(rows.size(), 64, [&](uint64_t begin, uint64_t end) {
         PiPNNCNGPruner pruner(allocator_);
         PiPNNCNGPruner::Row pool(allocator_);
@@ -4449,6 +4494,13 @@ PiPNNPipeline::insert_reverse_edges(CngRows& rows, std::span<const uint32_t> rep
                 continue;
             }
             auto& dest = rows[i];
+            if (batch) {
+                auto proposals =
+                    std::span(incoming).subspan(offsets[i], offsets[i + 1] - offsets[i]);
+                PiPNNCNGPruner::MergeReverse(
+                    dest, proposals, preferred, static_cast<uint32_t>(i), limit, pool);
+                continue;
+            }
             for (auto pos = offsets[i]; pos < offsets[i + 1]; ++pos) {
                 const auto& edge = incoming[pos];
                 if (std::any_of(dest.begin(), dest.end(), [&](const auto& neighbor) {

@@ -299,6 +299,10 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 | `pipnn_adaptive_pruning` | bool | `false` | Enable L2-only per-node adaptive `alpha` adjustment during initial PiPNN pruning. |
 | `pipnn_adaptive_pruning_adjust_step` | float | `0.06` | Step size for `pipnn_adaptive_pruning` (`>= 0`, `alpha - 2 * step > 0`). |
 
+With `pipnn_cng_reverse` enabled and `max_degree` up to 35, Alpha-CNG checks up to 256 evenly spaced local IDs and skips non-representatives. If forward pruning fills at least three quarters of the sampled rows, it reserves room for reverse edges. At degree 32 this means aiming for 24 forward neighbors and protecting up to 16 of the closest survivors. Only protected edges generate reverse proposals. Each row merges the proposals in one batch and backfills unused slots with the remaining forward neighbors.
+
+If a node has no incoming protected edge, one of its reverse proposals gets priority at the least contested destination. Other proposals compete by distance, with local ID breaking ties. The degree cap still applies, so some nodes can remain unreachable. If the sample is empty, fewer rows are full, or the degree exceeds 35, Alpha-CNG keeps the original forward target of `min(max_degree, 35)` and re-prunes full rows on reverse insertion. Rebuild an existing index to change its graph.
+
 ### Experimental adaptive pruning
 
 **[Experimental]** Enables a multi-pass L2 neighbor selector for `graph_type: "nsw"` bottom-layer construction during `Build` and `Add` (`ip`, `cosine`, `odescent`, and cache-imported builds are unsupported). Reloading a snapshot requires matching `adaptive_pruning*` and `alpha` values. See [Adaptive neighbor pruning](adaptive_pruning.md) for the multi-pass schedule.

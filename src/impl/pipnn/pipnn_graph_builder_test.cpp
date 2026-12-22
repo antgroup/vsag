@@ -34,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "algorithm/build_cache.h"
@@ -2526,8 +2527,12 @@ TEST_CASE("PiPNN sq8_local integrates with adaptive pruning and build cache",
 }
 
 TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipnn_reverse]") {
-    const uint32_t degree = GENERATE(4U, 64U);
-    constexpr uint32_t count = 128, dimensions = 8;
+    const auto [degree, dimensions] = GENERATE(std::make_pair(4U, 8U),
+                                               std::make_pair(32U, 8U),
+                                               std::make_pair(32U, 128U),
+                                               std::make_pair(64U, 8U));
+    CAPTURE(degree, dimensions);
+    constexpr uint32_t count = 128;
     auto common = MakeCommonParam(dimensions);
     auto* allocator = common.allocator_.get();
     vsag::Vector<vsag::InnerIdType> ids(allocator);
@@ -2545,7 +2550,7 @@ TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipn
     vsag::PiPNNGraphBuilderParameter parameter;
     parameter.cng_reverse = true;
     parameter.build_quantization_type = "sq8_local";
-    parameter.leaf_neighbor_count = 16;
+    parameter.leaf_neighbor_count = dimensions == 128 ? 64 : 16;
     auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
     std::vector<std::string> sources;
     for (auto id : ids) {
@@ -2589,29 +2594,48 @@ TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipn
     // Reconstruct the forward choices from the saved reservoirs. The only legal proposals
     // are the original edges and their reversals, regardless of insertion order.
     std::vector<std::set<uint32_t>> candidates(2 * count);
+    std::vector<std::vector<uint32_t>> forward_rows(2 * count);
     vsag::Vector<vsag::InnerIdType> neighbors(allocator), warm_neighbors(allocator);
     vsag::PiPNNCNGPruner pruner(allocator);
     vsag::PiPNNCNGPruner::Row pool_row(allocator);
     const auto distance = [&](uint32_t a, uint32_t b) {
         return vsag::FP32ComputeL2Sqr(rows[a], rows[b], dimensions);
     };
-    uint64_t forward_edges = 0;
-    for (uint32_t i = 0; i < count; ++i) {
+    const auto select = [&](uint32_t i, bool reserve_reverse) {
         pool_row.clear();
         for (auto j = forward->offsets[i]; j < forward->offsets[i + 1]; ++j) {
             const auto target = forward->targets[j];
             pool_row.emplace_back(distance(i, target), target);
         }
-        pruner.Select(pool_row, degree, false, distance);
+        pruner.Select(pool_row, degree, false, distance, reserve_reverse);
+    };
+    // All 128 rows are sampled. Exercise both saturated and sparse degree-32 graphs.
+    uint64_t full = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        select(i, false);
+        full += pruner.Selected().size() == degree;
+    }
+    const bool batch = degree <= 35 && full >= 96;
+    CAPTURE(full, batch);
+    if (degree == 32) {
+        REQUIRE(batch == (dimensions == 128));
+    }
+    uint64_t forward_edges = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        select(i, batch);
         forward_edges += pruner.Selected().size();
         for (const auto position : pruner.Selected()) {
             const auto target = ids[pool_row[position].second];
+            forward_rows[ids[i]].push_back(target);
             candidates[ids[i]].insert(target);
-            candidates[target].insert(ids[i]);
+            if (not batch or forward_rows[ids[i]].size() <= (degree + 1) / 2) {
+                candidates[target].insert(ids[i]);
+            }
         }
     }
     uint32_t overflow = 0;
     uint64_t final_edges = 0;
+    uint64_t retained_suffix = 0, reverse_only = 0;
     for (auto source : ids) {
         reversed->GetNeighbors(source, neighbors);
         warm->GetNeighbors(source, warm_neighbors);
@@ -2623,6 +2647,20 @@ TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipn
         const auto& offered = candidates[source];
         REQUIRE_FALSE(actual.empty());
         REQUIRE(std::includes(offered.begin(), offered.end(), actual.begin(), actual.end()));
+        if (degree == 32 && batch) {
+            const auto& row = forward_rows[source];
+            const auto protected_count = std::min<size_t>(16, row.size());
+            for (size_t j = 0; j < protected_count; ++j) {
+                REQUIRE(actual.count(row[j]) == 1);
+            }
+            if (offered.size() > degree) {
+                const auto suffix = std::count_if(row.begin() + protected_count,
+                                                  row.end(),
+                                                  [&](auto id) { return actual.count(id) != 0; });
+                retained_suffix += suffix;
+                reverse_only += actual.size() - protected_count - suffix;
+            }
+        }
         if (degree == 64) {
             REQUIRE(actual == offered);
         }
@@ -2630,9 +2668,58 @@ TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipn
     }
     if (degree == 4) {
         REQUIRE(overflow > 0);
+    } else if (degree == 32 && batch) {
+        REQUIRE(overflow > 0);
+        REQUIRE(retained_suffix > 0);
+        REQUIRE(reverse_only > 0);
+    } else if (degree == 32) {
+        REQUIRE(final_edges > forward_edges);
     } else {
         REQUIRE(overflow == 0);
         REQUIRE(final_edges > forward_edges);
+    }
+}
+
+TEST_CASE("PiPNN Alpha-CNG merges bounded reverse proposals", "[ut][pipnn][pipnn_reverse]") {
+    using Pruner = vsag::PiPNNCNGPruner;
+    using Row = Pruner::Row;
+    auto common = MakeCommonParam(1);
+    auto* allocator = common.allocator_.get();
+    CHECK(Pruner::PrimaryDegree(32) == 16);
+    CHECK(Pruner::PrimaryDegree(35) == 18);
+    CHECK(Pruner::PrimaryDegree(36) == 36);
+    CHECK(Pruner::PrimaryDegree(64) == 64);
+    CHECK(Pruner::ShouldBatch(32, 192, 256));
+    CHECK_FALSE(Pruner::ShouldBatch(32, 191, 256));
+    CHECK_FALSE(Pruner::ShouldBatch(32, 0, 0));
+    CHECK_FALSE(Pruner::ShouldBatch(64, 256, 256));
+    constexpr uint32_t destination = 10;
+    std::array<uint32_t, 11> preferred{};
+    Row forward({{1, 1}, {2, 2}, {3, 3}, {4, 4}}, allocator);
+    Row scratch(allocator);
+    SECTION("crowded row retains its prefix and a preferred source before distance and ID") {
+        Row proposals({{7, 7}, {1, 1}, {9, 9}, {7, 6}, {2, 2}, {7, 5}}, allocator);
+        preferred[9] = destination;
+        preferred[7] = 8;
+        Pruner::MergeReverse(forward, proposals, preferred, destination, 4, scratch);
+        const Row expected({{1, 1}, {2, 2}, {9, 9}, {7, 5}}, allocator);
+        REQUIRE(forward == expected);
+    }
+    SECTION("backfill skips a suffix edge already admitted by the reverse pass") {
+        forward.emplace_back(6.0F, 6U);
+        Row proposals({{4, 4}}, allocator);
+        Pruner::MergeReverse(forward, proposals, preferred, destination, 5, scratch);
+        const Row expected({{1, 1}, {2, 2}, {3, 3}, {4, 4}, {6, 6}}, allocator);
+        REQUIRE(forward == expected);
+    }
+    SECTION("no forward neighbors and no proposals are both valid") {
+        const auto original = forward;
+        Pruner::MergeReverse(forward, {}, preferred, destination, 4, scratch);
+        REQUIRE(forward == original);
+        forward.clear();
+        Row proposals({{6, 6}}, allocator);
+        Pruner::MergeReverse(forward, proposals, preferred, destination, 4, scratch);
+        REQUIRE(forward == proposals);
     }
 }
 
