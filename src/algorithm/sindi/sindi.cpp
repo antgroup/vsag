@@ -16,6 +16,7 @@
 #include "sindi.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -40,6 +41,7 @@
 #include "quantization/sparse_quantization/sparse_quantizer_parameter.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
+#include "sindi_maxscore.h"
 #include "storage/serialization.h"
 #include "storage/serialization_tags.h"
 #include "storage/tlv_section.h"
@@ -787,6 +789,16 @@ SINDI::knn_search_impl(const DatasetPtr& query,
     SINDISearchParameter search_param;
     const auto search_json = JsonType::Parse(parameters);
     search_param.FromJson(search_json);
+    if (search_param.use_maxscore) {
+        const bool valid_k =
+            k > 0 and k <= std::numeric_limits<int64_t>::max() / SPARSE_AMPLIFICATION_FACTOR;
+        CHECK_ARGUMENT(valid_k, "invalid SINDI MaxScore k");
+        for (uint32_t i = 0; i < sparse_query.len_; ++i) {
+            const auto weight = sparse_query.vals_[i];
+            CHECK_ARGUMENT(std::isfinite(weight) and weight >= 0,
+                           "SINDI MaxScore requires finite nonnegative query weights");
+        }
+    }
     const auto requested_slots = search_param.window_parallelism;
     const bool serial_fallback = requested_slots > 1 and search_resources_ == nullptr;
     std::unique_ptr<ConcurrentFilterLease> serial_filter_lease;
@@ -916,7 +928,8 @@ SINDI::knn_search_impl(const DatasetPtr& query,
                                           statistics_ptr,
                                           filter_callback_remaining_ptr,
                                           metadata_route,
-                                          parallel.get());
+                                          parallel.get(),
+                                          search_param.use_maxscore);
     annotate(result);
     return FilterDatasetByThreshold(result, threshold, allocator, k);
 }
@@ -932,10 +945,11 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
                    SearchStatistics* statistics,
                    const uint64_t* filter_callback_remaining,
                    const SindiMetadataSearchRoute& metadata_route,
-                   SindiParallelState* parallel) const {
+                   SindiParallelState* parallel,
+                   bool use_maxscore) const {
     auto* search_allocator = allocator != nullptr ? allocator : allocator_;
     // computer and heap
-    MaxHeap heap(search_allocator);
+    MaxHeap heap(CompareByFirst{use_maxscore}, search_allocator);
     int64_t k = 0;
 
     if constexpr (mode == KNN_SEARCH) {
@@ -950,7 +964,35 @@ SINDI::search_impl(const SparseTermComputerPtr& computer,
     auto selected_buckets = reasoning_ctx != nullptr
                                 ? std::make_unique<Vector<BucketIdType>>(search_allocator)
                                 : nullptr;
-    if (parallel != nullptr) {
+    if (use_maxscore) {
+        SindiMaxScore scorer(window_size_, sparse_value_quant_type_, search_allocator);
+        for (auto cur = min_window_id; cur <= max_window_id; ++cur) {
+            cur = metadata_filter_.NextMatchingWindow(
+                metadata_route, window_size_, cur, max_window_id);
+            if (cur > max_window_id) {
+                break;
+            }
+            if (scorer.SearchWindow(static_cast<uint32_t>(cur),
+                                    mutable_term_datacell_.get(),
+                                    immutable_term_datacell_.get(),
+                                    computer->raw_query_,
+                                    inner_param,
+                                    heap,
+                                    filter_callback_remaining)) {
+                break;
+            }
+            if (inner_param.time_cost != nullptr and inner_param.time_cost->CheckOvertime()) {
+                if (statistics != nullptr) {
+                    statistics->is_timeout.store(true, std::memory_order_relaxed);
+                }
+                break;
+            }
+        }
+        if (statistics != nullptr) {
+            // As in QueryWindow, partial sparse scores are not counted individually.
+            statistics->complete.store(false, std::memory_order_relaxed);
+        }
+    } else if (parallel != nullptr) {
         std::vector<uint32_t> windows;
         for (auto cur = min_window_id; cur <= max_window_id; ++cur) {
             cur = metadata_filter_.NextMatchingWindow(
@@ -1201,6 +1243,7 @@ SINDI::RangeSearch(const DatasetPtr& query,
     SINDISearchParameter search_param;
     const auto search_json = JsonType::Parse(parameters);
     search_param.FromJson(search_json);
+    CHECK_ARGUMENT(not search_param.use_maxscore, "SINDI MaxScore only supports KNN");
     CHECK_ARGUMENT(search_param.window_parallelism == 1,
                    "SINDI RangeSearch does not support window parallelism");
     InnerSearchParam inner_param;
@@ -1270,11 +1313,11 @@ SINDI::SearchWithRequest(const SearchRequest& request) const {
     SINDISearchParameter search_param;
     const auto search_json = JsonType::Parse(request.params_str_);
     search_param.FromJson(search_json);
-    if (search_param.window_parallelism > 1) {
-        const bool supported_parallel_request =
+    if (search_param.window_parallelism > 1 or search_param.use_maxscore) {
+        const bool supported_request =
             request.mode_ == SearchMode::KNN_SEARCH and request.expected_labels_.empty();
-        CHECK_ARGUMENT(supported_parallel_request,
-                       "SINDI parallel search does not support Range or reasoning");
+        CHECK_ARGUMENT(supported_request,
+                       "SINDI parallel search and MaxScore do not support Range or reasoning");
         rlock.unlock();
         return knn_search_impl(request.query_,
                                request.topk_,
