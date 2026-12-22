@@ -186,20 +186,21 @@ TEST_CASE("IVF custom distance parallel attribute and post filtering",
     for (const auto parallelism : {1, 4}) {
         CAPTURE(buckets_per_data, parallelism);
         std::mutex mutex;
-        std::condition_variable cv;
-        uint64_t entered = 0;
+        std::atomic<uint64_t> entered{0};
+        std::promise<void> second;
+        auto ready = second.get_future();
         bool overlapped = false;
         std::vector<int64_t> seen;
         filter->calls.store(0);
         request.params_str_ = ScanAllCustomDistanceBuckets(bucket_count, parallelism);
         request.distance_batch_func_ = [&](const int64_t* ids, uint64_t size, float* scores) {
-            std::unique_lock<std::mutex> lock(mutex);
-            ++entered;
-            cv.notify_all();
-            if (parallelism > 1 and entered == 1) {
-                overlapped =
-                    cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered > 1; });
+            const auto ordinal = ++entered;
+            if (ordinal == 2) {
+                second.set_value();
+            } else if (parallelism > 1 and ordinal == 1) {
+                overlapped = ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
             }
+            std::lock_guard<std::mutex> lock(mutex);
             seen.insert(seen.end(), ids, ids + size);
             for (uint64_t i = 0; i < size; ++i) {
                 scores[i] = static_cast<float>(ids[i] >> 16);
@@ -216,7 +217,16 @@ TEST_CASE("IVF custom distance parallel attribute and post filtering",
         REQUIRE(request.profile_->complete);
         REQUIRE(request.profile_->workers.size() == parallelism);
         uint64_t scored = 0;
-        for (const auto& worker : request.profile_->workers) scored += worker.distance_candidates;
+        uint64_t rejected = 0;
+        for (const auto& worker : request.profile_->workers) {
+            scored += worker.distance_candidates;
+            rejected += worker.attr_rejected;
+        }
+        REQUIRE(rejected == count / 2 * buckets_per_data);
+        if (parallelism == 1) {
+            REQUIRE(request.profile_->ToString().find(
+                        fmt::format(" attr_rejected={}\n", rejected)) != std::string::npos);
+        }
         REQUIRE(scored == seen.size());
         for (auto label : seen) {
             REQUIRE((label >> 16) % 2 == 0);
@@ -225,6 +235,29 @@ TEST_CASE("IVF custom distance parallel attribute and post filtering",
         if (parallelism > 1) {
             REQUIRE(overlapped);
         }
+    }
+
+    // Reuse the same profile on the streaming path, first rejecting everything,
+    // then disabling the attribute predicate. No previous counts may survive.
+    request.enable_filter_ = false;
+    request.filter_.reset();
+    request.attribute_filter_str_ = R"(multi_in(group, "missing", "|"))";
+    request.distance_batch_func_ = [](const int64_t*, uint64_t n, float* scores) {
+        std::fill_n(scores, n, 0.0F);
+    };
+    for (bool enabled : {true, false}) {
+        request.enable_attribute_filter_ = enabled;
+        REQUIRE(index->SearchWithRequest(request).has_value());
+        REQUIRE(request.profile_->GetRankedStages() == nullptr);
+        uint64_t rejected = 0;
+        uint64_t scored = 0;
+        for (const auto& worker : request.profile_->workers) {
+            rejected += worker.attr_rejected;
+            scored += worker.distance_candidates;
+        }
+        const auto total = static_cast<uint64_t>(count * buckets_per_data);
+        REQUIRE(rejected == (enabled ? total : 0));
+        REQUIRE(scored == (enabled ? 0 : total));
     }
 }
 
@@ -1047,34 +1080,24 @@ TEST_CASE("IVF custom distance profiling isolates concurrent requests",
     }
     request.profile_ = std::make_shared<vsag::SearchProfile>();
     auto original_callback = request.distance_batch_func_;
-    std::mutex gate;
-    std::condition_variable condition;
-    bool entered = false, release = false;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::once_flag first_entry;
     request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
-        {
-            std::unique_lock<std::mutex> lock(gate);
-            entered = true;
-            condition.notify_all();
-            condition.wait(lock, [&] { return release; });
-        }
+        std::call_once(first_entry, [&] { entered.set_value(); });
+        released.wait();
         original_callback(ids, n, scores);
     };
     auto active = std::async(std::launch::async, [&] { return index->SearchWithRequest(request); });
-    bool started;
-    {
-        std::unique_lock<std::mutex> lock(gate);
-        started = condition.wait_for(lock, std::chrono::seconds(10), [&] { return entered; });
-    }
+    const bool started =
+        entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
     // Do not assert before releasing the waiting callback: an assertion unwinds futures.
     bool rejected = false;
     if (started) {
         rejected = not index->SearchWithRequest(request).has_value();
     }
-    {
-        std::lock_guard<std::mutex> lock(gate);
-        release = true;
-    }
-    condition.notify_all();
+    release.set_value();
     auto finished = active.get();
     REQUIRE(started);
     REQUIRE(rejected);
