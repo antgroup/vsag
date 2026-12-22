@@ -260,11 +260,11 @@ base->NumElements(num_vectors)->Dim(dim)->Ids(ids)
 |------|------|--------|------|
 | `ef_search` | int | —（必填） | 搜索前沿候选集的大小，越大召回越高、查询越慢。 |
 | `hops_limit` | int | 不限 | beam search 在返回当前前沿前允许的最大跳数。 |
-| `skip_ratio` | float | `0.2` | 过滤场景下的性能调优参数。控制跳过无效点的比例，取值范围 `[0.0, 1.0]`。`skip_ratio=0.2` 表示跳过 20% 的无效点，只检查 80% 的无效点。值越大性能越好但召回率可能越低。仅在带 filter 的搜索中生效。详见下文[过滤跳过策略](#过滤跳过策略skip_ratio-与-skip_strategy)。 |
-| `skip_strategy` | string | `"deterministic_accumulative"` | 过滤跳过的策略。可选值：`"random"`（随机跳过）或 `"deterministic_accumulative"`（确定性累积跳过）。详见下文[过滤跳过策略](#过滤跳过策略skip_ratio-与-skip_strategy)。 |
+| `skip_ratio` | float | `0.2` | 过滤场景下的性能调优参数。控制跳过无效点的比例，取值范围 `[0.0, 1.0]`。`skip_ratio=0.2` 表示跳过 20% 的无效点，只检查 80% 的无效点。值越大性能越好但召回率可能越低。[PathSeer](#pathseer) 会忽略该设置。详见下文[过滤跳过策略](#过滤跳过策略skip_ratio-与-skip_strategy)。 |
+| `skip_strategy` | string | `"deterministic_accumulative"` | 过滤跳过的策略。[PathSeer](#pathseer) 会忽略该设置。可选值：`"random"`（随机跳过）或 `"deterministic_accumulative"`（确定性累积跳过）。详见下文[过滤跳过策略](#过滤跳过策略skip_ratio-与-skip_strategy)。 |
 | `max_duplicates_per_group` | int | `-1` | 在 `support_duplicate=true` 时，限制普通、并行和迭代式 KNN 图搜索中每组额外展开的成员数。`-1` 表示不限制；`0` 表示不展开；正数只计入通过过滤的成员，不含代表节点。不影响 RangeSearch 或暴搜回退。 |
 | `brute_force_threshold` | float | `0.0` | 选择率感知的暴搜回退开关。当取值 `> 0` 且当前 filter 的 `ValidRatio()` 小于等于 `brute_force_threshold` 时，搜索会**完全跳过图遍历**，直接在通过过滤的 id 上用最佳精度的 flatten 编码做一次暴力扫描（细节见下一节）。取值范围 `[0.0, 1.0]`；默认 `0.0` 表示关闭，保持原有行为。 |
-| `use_pathseer` | bool | `false` | 为带过滤的 KNN 查询启用 [PathSeer](#pathseer)。 |
+| `use_pathseer` | bool | `true` | 带过滤的单线程 KNN 查询满足条件时默认使用 [PathSeer](#pathseer)。设为 `false` 可关闭。 |
 | `rabitq_one_bit_search` | bool | `false` | 启用 RaBitQ filter/lower-bound 路径；对 x+y split 索引会使用全部 x 个 filter bits，详见 [RaBitQ x+y Split](../quantization/rabitq_split.md)。 |
 | `rabitq_error_rate` | float | 索引默认值 | 本次搜索使用的正数 lower-bound 误差倍率；调整它不需要重建 split 索引。 |
 
@@ -319,25 +319,25 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 
 ### PathSeer
 
-将 `use_pathseer` 设为 `true` 即可在已有 HGraph 索引上使用 [Weaviate 版 PathSeer][pathseer]。
-它适用于带有效过滤条件的单线程 KNN 查询，只改变底层图的遍历方式。暴搜和 MCI 路由优先。
-如需单独测试 PathSeer，可在查询时传入过滤器并使用以下检索参数。
+带有效过滤条件的单线程 KNN 查询默认在底层图使用 [Weaviate 版 PathSeer][pathseer]。
+已有 HGraph 索引无需重建。暴搜和 MCI 路由优先。无过滤查询、范围搜索、迭代式 KNN、
+并行遍历、混合遍历以及启用 `support_duplicate=true` 的索引均保持原有行为。
+
+实际使用 PathSeer 时，`GetStatistics()` 返回的 `mci_hybrid_route` 为 `"pathseer"`，
+此时 `skip_ratio` 和 `skip_strategy` 不生效。如需为某次查询恢复原有的图遍历方式，
+可将 `use_pathseer` 设为 `false`。该设置不改变 MCI 和暴搜的路由规则。
 
 ```json
 {
   "hgraph": {
     "ef_search": 200,
-    "parallelism": 1,
-    "use_pathseer": true,
-    "use_mci": false,
-    "brute_force_threshold": 0.0
+    "use_pathseer": false
   }
 }
 ```
 
-实际使用 PathSeer 时，`GetStatistics()` 返回的 `mci_hybrid_route` 为 `"pathseer"`，
-本次遍历中的 `skip_ratio` 和 `skip_strategy` 不再生效。无过滤查询、范围搜索、迭代式 KNN、
-并行遍历、混合遍历以及启用 `support_duplicate=true` 的索引均保持原有行为。
+如需单独测试 PathSeer，请传入过滤器，保留 `use_pathseer` 的默认值，
+并设置 `parallelism=1`、`use_mci=false` 和 `brute_force_threshold=0.0`。
 
 - 结果堆中合格节点数小于 `ef = max(ef_search, k)` 时，每轮额外检查二跳邻居，
   检查的条目数上限为底层图的最大度数。只有尚未访问且通过过滤的二跳邻居才参与距离计算。
@@ -351,7 +351,9 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 
 ### 过滤跳过策略（skip_ratio 与 skip_strategy）
 
-当搜索带有 filter 时，HGraph 在图遍历过程中需要频繁调用 Filter::CheckValid() 来验证每个候选点是否有效。这个检查可能很耗时（特别是复杂过滤逻辑）。skip_ratio 和 skip_strategy 提供了一种概率性优化：通过跳过部分 filter 检查来加速搜索，但可能降低召回率。
+对于带过滤的单线程 KNN 查询，请先设置 `use_pathseer=false`，再用 `skip_ratio` 和
+`skip_strategy` 调整普通图遍历中的过滤跳过策略。这可以减少复杂过滤条件下调用
+`Filter::CheckValid()` 的开销，但可能降低召回率。
 
 #### 工作原理
 
@@ -370,17 +372,24 @@ auto result = index->KnnSearch(query, topk, params, my_filter).value();
 #### 使用示例
 
 ```cpp
-// 保守设置：跳过 10% 的无效候选检查，适合召回率要求高、延迟不那么关键的场景
-auto params = R"({"hgraph": {"ef_search": 200, "skip_ratio": 0.1}})";
-auto result = index->KnnSearch(query, topk, params, my_filter).value();
+// 保守跳过，优先保证召回率
+auto conservative = R"({"hgraph": {
+    "ef_search": 200, "use_pathseer": false, "use_mci": false, "skip_ratio": 0.1
+}})";
+auto first = index->KnnSearch(query, topk, conservative, my_filter).value();
 
-// 使用随机策略
-auto params = R"({"hgraph": {"ef_search": 200, "skip_ratio": 0.2, "skip_strategy": "random"}})";
-auto result = index->KnnSearch(query, topk, params, my_filter).value();
+// 随机跳过
+auto randomized = R"({"hgraph": {
+    "ef_search": 200, "use_pathseer": false, "use_mci": false,
+    "skip_ratio": 0.2, "skip_strategy": "random"
+}})";
+auto second = index->KnnSearch(query, topk, randomized, my_filter).value();
 
-// 激进跳过：跳过 50% 的无效候选检查，以更低延迟为目标
-auto params = R"({"hgraph": {"ef_search": 200, "skip_ratio": 0.5}})";
-auto result = index->KnnSearch(query, topk, params, my_filter).value();
+// 激进跳过，优先降低延迟
+auto aggressive = R"({"hgraph": {
+    "ef_search": 200, "use_pathseer": false, "use_mci": false, "skip_ratio": 0.5
+}})";
+auto third = index->KnnSearch(query, topk, aggressive, my_filter).value();
 ```
 
 #### 取值建议

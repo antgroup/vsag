@@ -641,10 +641,10 @@ TEST_CASE("HGraph Search Parameters parse MCI seed ratio", "[ut][HGraphParameter
     })"));
 }
 
-TEST_CASE("HGraph PathSeer traversal is opt-in", "[ut][HGraphSearchParameters][pathseer]") {
+TEST_CASE("HGraph enables PathSeer by default", "[ut][HGraphSearchParameters][pathseer]") {
     using Params = vsag::HGraphSearchParameters;
     const auto defaults = Params::FromJson(R"({"hgraph":{"ef_search":64}})");
-    REQUIRE_FALSE(defaults.use_pathseer);
+    REQUIRE(defaults.use_pathseer);
 
     const auto enabled = Params::FromJson(R"({"hgraph":{"ef_search":64,"use_pathseer":true}})");
     REQUIRE(enabled.use_pathseer);

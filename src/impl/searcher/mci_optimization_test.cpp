@@ -442,27 +442,27 @@ TEST_CASE("Ranked MCI builds reloads and searches mapped labels concurrently",
     // fallback and joint traversal must still navigate the actual upper layers.
     std::vector<int64_t> mci_ids;
     for (bool no_lock : {false, true}) {
-        for (uint32_t route = 0; route < 4; ++route) {
-            INFO("no_lock=" << no_lock << ", route=" << route);
+        for (const std::string route : {"mci", "disabled", "hgraph", "hybrid", "pathseer"}) {
+            CAPTURE(no_lock, route);
             auto route_search = JsonType::Parse(search);
-            route_search["hgraph"]["search_no_lock"].SetBool(no_lock);
-            std::string expected_route = "mci";
-            if (route == 1) {
-                route_search["hgraph"]["use_mci"].SetBool(false);
-                expected_route = "disabled";
-            } else if (route == 2) {
-                route_search["hgraph"]["hgraph_valid_ratio_threshold"].SetFloat(0);
-                expected_route = "hgraph";
-            } else if (route == 3) {
-                route_search["hgraph"]["use_hybrid_traversal"].SetBool(true);
-                expected_route = "hybrid";
+            auto params = route_search["hgraph"];
+            params["search_no_lock"].SetBool(no_lock);
+            if (route == "disabled" or route == "hgraph") {
+                params["use_pathseer"].SetBool(false);
+            }
+            if (route == "disabled") {
+                params["use_mci"].SetBool(false);
+            } else if (route == "hgraph" or route == "pathseer") {
+                params["hgraph_valid_ratio_threshold"].SetFloat(0);
+            } else if (route == "hybrid") {
+                params["use_hybrid_traversal"].SetBool(true);
             }
             auto routed = loaded->KnnSearch(query, 4, route_search.Dump(), filter);
             REQUIRE(routed.has_value());
             REQUIRE(routed.value()->GetDim() == 4);
             const auto stats = JsonType::Parse(routed.value()->GetStatistics());
-            REQUIRE(stats["mci_hybrid_route"].GetString() == expected_route);
-            if (route == 0) {
+            REQUIRE(stats["mci_hybrid_route"].GetString() == route);
+            if (route == "mci") {
                 // 1.0 has no per-phase distance statistics, so the skipped routing work is
                 // only observable through the route label and identical result IDs.
                 const std::vector<int64_t> ids(routed.value()->GetIds(),

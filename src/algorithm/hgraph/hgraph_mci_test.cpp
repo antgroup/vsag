@@ -553,7 +553,7 @@ TEST_CASE("PathSeer routing respects label mapping and existing strategies",
     REQUIRE(made.has_value());
     auto index = made.value();
     REQUIRE(index->Build(make_dataset(ids, vectors, 0, count, dim)).has_value());
-    const std::string path = R"({"hgraph":{"ef_search":32,"use_mci":false,"use_pathseer":true}})";
+    const std::string path = R"({"hgraph":{"ef_search":32,"use_mci":false}})";
     auto query = make_dataset(ids, vectors, 0, 1, dim);
     auto filter =
         std::make_shared<HalfRatioAllValidFilter>(std::vector<int64_t>{8000, 8001, 8003, 8007});
@@ -573,7 +573,11 @@ TEST_CASE("PathSeer routing respects label mapping and existing strategies",
     auto check_filtered = [&](const std::string& settings, const std::string& route) {
         check_route(index->KnnSearch(query, 2, settings, filter), route);
     };
-    check_filtered(R"({"hgraph":{"ef_search":32,"use_mci":false}})", "disabled");
+    check_filtered(R"({"hgraph":{"ef_search":32}})", "pathseer");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":true}})", "pathseer");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":false}})", "hgraph");
+    check_filtered(R"({"hgraph":{"ef_search":32,"use_mci":false,"use_pathseer":false}})",
+                   "disabled");
     check_filtered(R"({"hgraph":{"ef_search":32,"use_pathseer":true,"use_mci":true,)"
                    R"("hgraph_valid_ratio_threshold":1.0}})",
                    "mci");
@@ -1574,11 +1578,13 @@ TEST_CASE("HGraph and MCI scan the resident RaBitQ split filter and refine from 
         "mci_use_memory_quantization":true,"mci_seed_coverage":0.0,"mci_seed_ratio":0.4,
         "rabitq_one_bit_search":true,"skip_strategy":"deterministic_accumulative"}})");
     auto params = search["hgraph"];
-    for (const std::string route : {"hgraph", "iterator", "hybrid", "mci_full", "mci_cliques"}) {
+    for (const std::string route :
+         {"hgraph", "pathseer", "iterator", "hybrid", "mci_full", "mci_cliques"}) {
         const bool mci = route == "mci_full" or route == "mci_cliques";
         const auto& filter = mci ? all_valid : even_ids;
         params["hgraph_valid_ratio_threshold"].SetFloat(mci ? 1.0F : 0.0F);
         params["mci_seed_coverage"].SetFloat(route == "mci_full" ? 1.0F : 0.0F);
+        params["use_pathseer"].SetBool(route != "hgraph");
         params["use_hybrid_traversal"].SetBool(route == "hybrid");
         for (bool reorder : {false, true}) {
             CAPTURE(filter_bits, route, reorder);
@@ -2492,7 +2498,7 @@ TEST_CASE("HGraph companion MCI incrementally updates cliques after Add", "[ut][
         R"("hgraph_valid_ratio_threshold":1.0}})",
         callback_filter);
     REQUIRE(result.has_value());
-    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("disabled")");
+    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
 
     auto invalid = vsag::Bitset::Make();
     for (int64_t i = 0; i < total; i += 2) {
@@ -2523,7 +2529,7 @@ TEST_CASE("HGraph companion MCI incrementally updates cliques after Add", "[ut][
         all_invalid);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 0);
-    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
+    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
 
     const std::vector<int64_t> mixed_ids{9000, ids[base_count + 1]};
     auto mixed_filter = std::make_shared<HalfRatioAllValidFilter>(mixed_ids);
@@ -2537,7 +2543,7 @@ TEST_CASE("HGraph companion MCI incrementally updates cliques after Add", "[ut][
     REQUIRE(result.value()->GetDim() == 1);
     REQUIRE(result.value()->GetIds()[0] == ids[base_count + 1]);
     REQUIRE(std::stoull(result.value()->GetStatistics({"mci_seed_count"})[0]) == 0);
-    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
+    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
 
     const std::vector<int64_t> stale_ids{9000, 9001, 9002};
     auto stale_filter = std::make_shared<CountingValidIdsFilter>(stale_ids);
@@ -2549,7 +2555,7 @@ TEST_CASE("HGraph companion MCI incrementally updates cliques after Add", "[ut][
         stale_filter);
     REQUIRE(result.has_value());
     REQUIRE(result.value()->GetDim() == 0);
-    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
+    REQUIRE(result.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("pathseer")");
     REQUIRE(stale_filter->CheckCount() > 0);
 }
 
@@ -3965,7 +3971,8 @@ TEST_CASE("HGraph dynamic neighbor traversal mixes sparse and clique neighbors",
     // Routing baseline: MCI is considered but rejected by the selectivity threshold,
     // so the plain sparse-graph traversal runs and reports the "hgraph" route.
     const std::string baseline_params =
-        R"({"hgraph":{"ef_search":64,"use_mci":true,"hgraph_valid_ratio_threshold":0.0}})";
+        R"({"hgraph":{"ef_search":64,"use_mci":true,"use_pathseer":false,)"
+        R"("hgraph_valid_ratio_threshold":0.0}})";
     auto baseline = index.value()->KnnSearch(query, 5, baseline_params, filter);
     REQUIRE(baseline.has_value());
     REQUIRE(baseline.value()->GetStatistics({"mci_hybrid_route"})[0] == R"("hgraph")");
@@ -4230,6 +4237,7 @@ TEST_CASE("HGraph hybrid traversal preserves 1.0 fallback and reranking",
         REQUIRE(result.has_value());
         auto baseline_params = vsag::JsonType::Parse(params);
         baseline_params["hgraph"]["use_hybrid_traversal"].SetBool(false);
+        baseline_params["hgraph"]["use_pathseer"].SetBool(false);
         auto baseline = index.value()->KnnSearch(query, 3, baseline_params.Dump(), fallback_filter);
         REQUIRE(baseline.has_value());
         REQUIRE(result.value()->GetDim() == 3);

@@ -93,9 +93,10 @@ traversal and runs an exact scan over the surviving ids. See the
 [HGraph index page](../indexes/hgraph.md#brute-force-fallback-under-highly-selective-filters-brute_force_threshold)
 for details.
 
-Set `hgraph.use_pathseer` (boolean, default `false`) to `true` to enable
-[PathSeer](../indexes/hgraph.md#pathseer) for single-worker filtered KNN queries.
-Brute-force scans and MCI take priority.
+`hgraph.use_pathseer` (boolean, default `true`) enables
+[PathSeer](../indexes/hgraph.md#pathseer) for eligible single-worker filtered KNN queries.
+Brute-force scans and MCI take priority. Set `hgraph.use_pathseer` to `false` to restore
+the previous graph traversal and use `skip_ratio` and `skip_strategy`.
 
 ## LazyHGraph
 
@@ -128,7 +129,8 @@ LazyHGraph only supports `dtype: "float32"`. Search parameters use the `hgraph`
 object, for example `{"hgraph": {"ef_search": 100}}`. See the
 [LazyHGraph index page](../indexes/lazy_hgraph.md) for details.
 
-The `hgraph` search-param object also accepts the following filter-related parameters:
+During the graph phase, the following `hgraph` search parameters apply to ordinary
+filtered traversal. [PathSeer](../indexes/hgraph.md#pathseer) ignores both parameters.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
