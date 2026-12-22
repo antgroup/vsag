@@ -174,10 +174,10 @@ PCATransformer::PerformEigenDecomposition(const float* covariance_matrix) {
         return false;
     }
 
-    // 2. pca_matrix_[i][input_dim_] = eigen_vectors[- 1 - i][input_dim_]
+    // LAPACK stores eigenvectors in columns ordered by increasing eigenvalue.
     for (uint64_t i = 0; i < output_dim_; ++i) {
         for (uint64_t j = 0; j < input_dim_; ++j) {
-            pca_matrix_[i * input_dim_ + j] = eigen_vectors[(input_dim_ - 1 - i) * input_dim_ + j];
+            pca_matrix_[i * input_dim_ + j] = eigen_vectors[j * input_dim_ + (input_dim_ - 1 - i)];
         }
     }
     return true;

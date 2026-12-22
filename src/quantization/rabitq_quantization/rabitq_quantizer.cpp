@@ -31,6 +31,30 @@
 
 namespace vsag {
 
+namespace {
+// NormalizeWithCentroid returns the safe divisor 1 for small residuals. Split
+// distances need the true length and a unit direction for every nonzero residual.
+float
+normalize_rabitq_residual(
+    const float* data, const float* centroid, float* residual, uint64_t dim, bool split) {
+    const float norm = NormalizeWithCentroid(data, centroid, residual, dim);
+    if (not split or norm != 1.0F) {
+        return norm;
+    }
+    const float norm_sq = FP32ComputeIP(residual, residual, dim);
+    if (norm_sq >= 1e-5F) {
+        return norm;
+    }
+    const float actual_norm = std::sqrt(norm_sq);
+    if (actual_norm > 0.0F) {
+        for (uint64_t d = 0; d < dim; ++d) {
+            residual[d] /= actual_norm;
+        }
+    }
+    return actual_norm;
+}
+}  // namespace
+
 template <MetricType metric>
 RaBitQuantizer<metric>::RaBitQuantizer(int dim,
                                        uint64_t pca_dim,
@@ -596,7 +620,7 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
     float raw_norm = 0;
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
-        for (uint64_t d = 0; d < this->dim_; ++d) {
+        for (uint64_t d = 0; d < this->original_dim_; ++d) {
             raw_norm += data[d] * data[d];
         }
     }
@@ -618,8 +642,11 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
     rom_->Transform(pca_data.data(), transformed_data.data());
 
     // 3. normalize
-    norm_type norm = NormalizeWithCentroid(
-        transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_);
+    norm_type norm = normalize_rabitq_residual(transformed_data.data(),
+                                               centroid_.data(),
+                                               normed_data.data(),
+                                               this->dim_,
+                                               SupportSplitCodeStorage());
 
     if (num_bits_per_dim_base_ != 1) {
         float norm_code = 0;
@@ -1761,7 +1788,7 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
         float query_raw_norm = 0;
         if constexpr (metric == MetricType::METRIC_TYPE_IP or
                       metric == MetricType::METRIC_TYPE_COSINE) {
-            for (uint64_t d = 0; d < this->dim_; ++d) {
+            for (uint64_t d = 0; d < this->original_dim_; ++d) {
                 query_raw_norm += query[d] * query[d];
             }
         }
@@ -1784,8 +1811,11 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
         rom_->Transform(pca_data.data(), transformed_data.data());
 
         // 3. norm
-        float query_norm = NormalizeWithCentroid(
-            transformed_data.data(), centroid_.data(), normed_data.data(), this->dim_);
+        float query_norm = normalize_rabitq_residual(transformed_data.data(),
+                                                     centroid_.data(),
+                                                     normed_data.data(),
+                                                     this->dim_,
+                                                     SupportSplitCodeStorage());
 
         // 4. query quantization
         if (num_bits_per_dim_query_ == 4) {
