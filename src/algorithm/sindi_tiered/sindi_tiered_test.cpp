@@ -207,6 +207,139 @@ make_tiered(const nlohmann::json& options) {
     return Factory::CreateIndex("sindi_tiered", params.dump());
 }
 
+TEST_CASE("Tiered outliers share the sorted head and survive reload", "[ut][SindiTiered]") {
+    uint32_t term = 9;
+    float weights[] = {1, 0x1p18F, 0.5F, 0x1p40F};
+    SparseVector docs[] = {{1, &term, weights},
+                           {1, &term, weights + 1},
+                           {1, &term, weights + 2},
+                           {1, &term, weights + 3}};
+    int64_t ids[] = {17, 42, 55, 71};
+    auto base = dataset(docs, 4, ids);
+    auto options = Json{{"adaptive", true}, {"memory_budget", 1024}};
+    const auto index = make_tiered(options).value();
+    REQUIRE(index->Build(base).has_value());
+    REQUIRE(Json::parse(index->GetStats())["blocks"][0]["outliers"] == 2);
+    const auto bytes = index->GetMemoryUsage();
+    auto binary = index->Serialize().value();
+    options["memory_budget"] = bytes;
+    const auto restored = make_tiered(options).value();
+    REQUIRE(restored->Deserialize(binary).has_value());
+    REQUIRE(restored->GetMemoryUsage() == bytes);
+    auto q = dataset(docs);
+    for (const auto& candidate : {index, restored}) {
+        auto full = candidate->KnnSearch(q, 4, "{}").value();
+        REQUIRE(full->GetDim() == 4);
+        REQUIRE(full->GetIds()[0] == 71);
+        REQUIRE(full->GetIds()[1] == 42);
+        REQUIRE(full->GetDistances()[1] == 1.0F - weights[1]);
+        REQUIRE(full->GetIds()[2] == 17);
+        REQUIRE(std::abs(full->GetDistances()[2]) < 1e-5F);
+        auto f = std::make_shared<CountingFilter>();
+        auto limited =
+            candidate->KnnSearch(q, 4, R"({"sindi_tiered":{"filter_callback_limit":1}})", f)
+                .value();
+        REQUIRE(f->calls == 1);
+        REQUIRE(limited->GetDim() == 1);
+        REQUIRE(limited->GetIds()[0] == 17);
+        auto filtered = candidate->KnnSearch(q, 4, R"({"threshold":-1})", f).value();
+        REQUIRE(filtered->GetDim() == 1);
+        REQUIRE(filtered->GetIds()[0] == 71);
+    }
+    REQUIRE(make_tiered(options).value()->Build(base).has_value());
+    options["memory_budget"] = bytes - 1;
+    REQUIRE(!make_tiered(options).value()->Build(base).has_value());
+    REQUIRE(!make_tiered(options).value()->Deserialize(binary).has_value());
+}
+
+TEST_CASE("Tiered preserves ordinary 7-bit scores across windows", "[ut][SindiTiered]") {
+    using namespace tiered;
+    // A full logical block leaves seven bits per head weight. With one scale,
+    // even the smallest nonzero code would outrank the second term's only hit.
+    Config config;
+    config.adaptive = true;
+    const auto last = Postings::MAX_ROWS - 1;
+    uint64_t first[] = {Term::PackCode(1, last, WeightProfile::Encode(0x1p20F)),
+                        Term::PackCode(1, 8192, WeightProfile::Encode(256)),
+                        Term::PackCode(1, 8191, WeightProfile::Encode(1))};
+    uint64_t second = Term::PackCode(2, 0, WeightProfile::Encode(2));
+    Postings postings;
+    postings.Construct({{1, 3, first}, {2, 1, &second}}, Postings::MAX_ROWS, config, 4096);
+    REQUIRE(postings.HasOutliers());
+    uint32_t terms[] = {1, 2};
+    float weights[] = {1, 1};
+    Scratch work;
+    uint64_t limit = 4;
+    postings.Search({2, terms, weights}, 4, 4, limit, [](uint32_t) { return true; }, work);
+    REQUIRE(work.hits.size() == 4);
+    REQUIRE(work.hits[0].row == last);
+    REQUIRE(work.hits[1].score == 256);
+    REQUIRE(work.hits[2].row == 0);
+    REQUIRE(work.hits[3].row == 8191);
+    REQUIRE(std::abs(work.hits[3].score - 1.0F) < 1e-5F);
+}
+
+TEST_CASE("Tiered handles underflow of the ordinary head scale", "[ut][SindiTiered]") {
+    uint32_t term = 3;
+    float w[] = {0x1p-60F, 0x1p80F, 0x1p-80F};
+    SparseVector docs[] = {{1, &term, w}, {1, &term, w + 1}};
+    int64_t ids[] = {71, 19};
+    auto index = make_tiered({{"adaptive", true}}).value();
+    REQUIRE(index->Build(dataset(docs, 2, ids)).has_value());
+    SparseVector query{1, &term, w + 2};
+    auto hits = index->KnnSearch(dataset(&query), 2, "{}").value();
+    REQUIRE(hits->GetDim() == 1);
+    REQUIRE(hits->GetIds()[0] == 19);
+    REQUIRE(hits->GetDistances()[0] == 0.0F);
+}
+
+TEST_CASE("Tiered snapshot checks each escaped weight", "[ut][SindiTiered]") {
+    using namespace tiered;
+    Config config;
+    config.adaptive = true;
+    uint64_t entries[] = {Term::PackCode(1, 0, WeightProfile::Encode(0x1p30F)),
+                          Term::PackCode(1, 1, WeightProfile::Encode(1))};
+    Postings postings;
+    postings.Construct({{1, 2, entries}}, 2, config, 4096);
+    REQUIRE_NOTHROW(Snapshot::Restore(postings, 2, config));
+    auto corrupt = [&](auto& field) {
+        if constexpr (std::is_same_v<decltype(field), std::vector<OutlierList>&>) {
+            REQUIRE(field.size() == 1);
+            SECTION("wrong offset") {
+                field.front().start = 2;
+            }
+            SECTION("invalid segment") {
+                field.front().segment = 0;
+            }
+        } else if constexpr (std::is_same_v<decltype(field), std::vector<uint16_t>&>) {
+            if (!field.empty()) {
+                SECTION("missing") {
+                    field.clear();
+                }
+                SECTION("trailing") {
+                    field.push_back(field.front());
+                }
+                SECTION("invalid weight") {
+                    field.front() = GENERATE(0, 65535);
+                }
+            }
+        }
+    };
+    Snapshot::Visit(corrupt, postings, true);
+    REQUIRE_THROWS_AS(Snapshot::Restore(postings, 2, config), VsagException);
+}
+
+TEST_CASE("Tiered automatic energy target discounts detached peaks", "[ut][SindiTiered]") {
+    tiered::WeightProfile profile;
+    profile.Count(0x1p40F);
+    profile.Count(0x1p18F);
+    for (int i = 0; i < 100; ++i) {
+        profile.Count(1.0F);
+    }
+    REQUIRE(profile.Threshold(4096) == tiered::WeightProfile::Encode(1.0F));
+    REQUIRE(profile.Threshold(5) == tiered::WeightProfile::Encode(0x1p18F));
+}
+
 TEST_CASE("Tiered snapshot validates each head list independently", "[ut][SindiTiered]") {
     using tiered::Snapshot;
     using tiered::Term;

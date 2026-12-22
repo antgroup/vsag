@@ -39,16 +39,44 @@ struct WeightProfile {
         }
     }
 
+    static uint32_t
+    HeadBits(uint32_t rows) {
+        return std::min(16U, 32U - static_cast<uint32_t>(std::bit_width(rows - 1)));
+    }
+
+    // All values below this gap would round to zero on the larger scale.
+    static bool
+    Separated(double high, double low, uint32_t bits) {
+        return high > 2.0 * ((1U << bits) - 1) * low;
+    }
+
     [[nodiscard]] uint32_t
-    Threshold(uint64_t bytes, bool explicit_budget = false) const {
+    Threshold(uint64_t bytes, bool explicit_budget = false, uint32_t rows = 1) const {
         // A 4-byte head and 2-byte middle/tail with a quarter of entries in
         // the head cost ~2.5 bytes/posting. Charge directories in the second pass.
         uint64_t left = std::max<uint64_t>(1, (bytes / 5) * 2);
         // Only the automatic budget stops once the highest weights cover
         // 98% of document energy. Explicit budgets can keep weaker postings.
+        // Count isolated peaks against the space limit but do not let a small
+        // detached upper group consume the energy target for the whole block.
+        uint32_t ceiling = 65535;
+        if (!explicit_budget) {
+            uint64_t seen = 0;
+            uint32_t previous = 0;
+            for (uint32_t i = ceiling; i > 0 && seen < nonzero - seen; --i) {
+                if (counts[i] == 0) {
+                    continue;
+                }
+                if (previous != 0 && Separated(Decode(previous), Decode(i), HeadBits(rows))) {
+                    ceiling = i;
+                }
+                previous = i;
+                seen += counts[i];
+            }
+        }
         auto energy = [&](uint32_t code) {
             // Empty exponent bins include Inf and NaN bit patterns.
-            if (counts[code] == 0) {
+            if (code > ceiling || counts[code] == 0) {
                 return 0.0;
             }
             const double value = Decode(code);
@@ -74,10 +102,16 @@ struct WeightProfile {
     }
 };
 
+struct OutlierList {
+    uint32_t segment;
+    uint32_t start;
+};
+
 struct Cuts {
     uint32_t head;
     uint32_t middle;
     uint32_t end;
+    uint32_t outliers;
 };
 
 // Calibrate the scan lengths from the empirical distribution of retained list
@@ -122,6 +156,28 @@ private:
 
 struct Plan {
     std::vector<Cuts> cuts;
+    uint64_t outlier_count{0};
+    uint64_t outlier_lists{0};
+
+    // Keep the entire prefix above the last gap. A second, smaller peak
+    // must not set the scale for ordinary postings either.
+    template <typename Term>
+    static uint32_t
+    Outliers(const Term& term, uint32_t head, uint32_t bits) {
+        auto weight = [&](uint32_t i) {
+            return WeightProfile::Decode(Term::Weight(term.entries[i]));
+        };
+        if (head < 2 || !WeightProfile::Separated(weight(0), weight(head - 1), bits)) {
+            return 0;
+        }
+        for (uint32_t i = head - 1; i > 0; --i) {
+            if (WeightProfile::Separated(weight(i - 1), weight(i), bits)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
     uint32_t window{8192};
     uint32_t head_bits{7};
     uint32_t tail_bits{4};
@@ -152,7 +208,7 @@ struct Plan {
         uint64_t segment_bytes,
         bool hard_limit,
         uint32_t requested_window) {
-        head_bits = std::min(16U, 32U - static_cast<uint32_t>(std::bit_width(rows - 1)));
+        head_bits = WeightProfile::HeadBits(rows);
         ListLengths lengths;
         uint64_t input = 0;
         for (const auto& term : terms) {
@@ -182,7 +238,10 @@ struct Plan {
         for (const auto& term : terms) {
             const auto h = Bend(term, head_cap);
             const auto mid = h == term.count ? h : std::max(h + 1, Bend(term, middle_cap));
-            cuts.push_back({h, mid, term.count});
+            const auto outliers = Outliers(term, h, head_bits);
+            outlier_count += outliers;
+            outlier_lists += outliers != 0;
+            cuts.push_back({h, mid, term.count, outliers});
             high += h;
             rest += term.count - h;
             if (mid > h) {
@@ -206,6 +265,7 @@ struct Plan {
             window = 4096;
         }
         const auto fixed = key_bytes * (terms.size() + 1) + segment_bytes * segments +
+                           outlier_lists * sizeof(OutlierList) + outlier_count * sizeof(uint16_t) +
                            directory(window) + (tails ? (uint64_t(rows) + 1) * 4 : 0);
         if (fixed + 4 * high > bytes && hard_limit) {
             throw std::invalid_argument("memory_budget cannot fit the term directory and heads");

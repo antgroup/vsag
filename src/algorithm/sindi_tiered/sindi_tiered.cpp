@@ -357,7 +357,7 @@ make_postings(const SparseVector* vectors,
             budget = std::max(rows * short_row_bytes, profile.nonzero * 8 / 5);
         }
         const bool fits = config.memory_budget == 0 && profile.nonzero <= budget / 4;
-        const auto cutoff = fits ? 1U : profile.Threshold(budget, config.memory_budget != 0);
+        const auto cutoff = fits ? 1U : profile.Threshold(budget, config.memory_budget != 0, rows);
         for (uint32_t i = 0; i < rows; ++i) {
             const auto& doc = vectors[i];
             uint32_t best = 0;
@@ -426,6 +426,7 @@ tiered::Postings::Stats(uint32_t first) const {
             {"head_cap", head_cap_},
             {"middle_cap", middle_cap_},
             {"head", heads_.size()},
+            {"outliers", outliers_.size()},
             {"middle", middle_.size()},
             {"tail", tail_.size()}};
 }
@@ -683,18 +684,21 @@ SindiTiered::Serialize(StreamWriter& writer) const {
     require_argument(!data_->labels.empty(), "cannot serialize an unbuilt tiered index");
     using tiered::Snapshot;
     Snapshot::Writer out{writer};
-    out(Snapshot::MAGIC);
+    const auto& blocks = data_->blocks;
+    const bool extended = std::any_of(blocks.begin(), blocks.end(), [](const auto& block) {
+        return block.postings.HasOutliers();
+    });
+    out(extended ? Snapshot::WITH_OUTLIERS : Snapshot::MAGIC);
     out(dim_);
     out(static_cast<uint32_t>(params_->layout.adaptive));
     out(params_->precision);
     out(data_->labels);
-    const auto& blocks = data_->blocks;
     out(static_cast<uint32_t>(blocks.size()));
     for (uint64_t b = 0; b < blocks.size(); ++b) {
         const auto end = b + 1 < blocks.size() ? blocks[b + 1].first
                                                : static_cast<uint32_t>(data_->labels.size());
         out(end);
-        Snapshot::Visit(out, blocks[b].postings);
+        Snapshot::Visit(out, blocks[b].postings, extended);
     }
     if (data_->dmq) {
         data_->dmq->Serialize(writer);
@@ -712,7 +716,10 @@ SindiTiered::Deserialize(StreamReader& reader) {
     using tiered::Snapshot;
     Snapshot::Reader in{reader, reader.Length()};
     const auto& config = params_->layout;
-    in.Expect(Snapshot::MAGIC);
+    uint64_t magic = 0;
+    in(magic);
+    const bool extended = magic == Snapshot::WITH_OUTLIERS;
+    Snapshot::Require(magic == Snapshot::MAGIC || (extended && config.adaptive));
     in.Expect(dim_);
     in.Expect(static_cast<uint32_t>(config.adaptive));
     in.Expect(params_->precision);
@@ -730,7 +737,7 @@ SindiTiered::Deserialize(StreamReader& reader) {
         Snapshot::Require(end > start && end <= n);
         next->blocks.push_back({start, {}});
         auto& p = next->blocks.back().postings;
-        Snapshot::Visit(in, p);
+        Snapshot::Visit(in, p, extended);
         Snapshot::Restore(p, end - start, config);
         start = end;
     }

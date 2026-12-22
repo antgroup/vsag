@@ -127,6 +127,12 @@ struct Cursor {
     const uint32_t* next;
     const uint32_t* end;
     float scale;
+    uint32_t outlier;
+};
+
+struct OutlierCursor {
+    const uint16_t* next;
+    float weight;
 };
 
 struct Run {
@@ -162,6 +168,7 @@ struct Scratch {
     }
 
     std::vector<Cursor> heads;
+    std::vector<OutlierCursor> outliers;
     std::vector<Run> runs;
     std::vector<Hit> hits;
     std::vector<float> lookup;
@@ -242,6 +249,8 @@ public:
                      sizeof(Segment),
                      config.memory_budget != 0,
                      config.window_size);
+            outlier_lists_.reserve(plan.outlier_lists);
+            outliers_.reserve(plan.outlier_count);
             window_ = plan.window;
             head_bits_ = plan.head_bits;
             tail_bits_ = plan.tail_bits;
@@ -287,7 +296,8 @@ private:
             const auto h = adaptive_ ? cuts[i].head : std::min(term.count, config.head_size);
             const auto end = adaptive_ ? cuts[i].end : retained(term, h, floor);
             const auto split = adaptive_ ? cuts[i].middle : std::min(end, config.middle_end);
-            const auto scale = value(p[0]) / static_cast<float>(head_levels);
+            const auto outliers = adaptive_ ? cuts[i].outliers : 0U;
+            const auto scale = value(p[outliers]) / static_cast<float>(head_levels);
             keys_.push_back({term.id, checked_offset(high), NONE, scale});
             high += h;
             if (split == h) {
@@ -321,13 +331,30 @@ private:
             offsets_.resize(rows + 1);
         }
         std::vector<uint32_t> pos(windows_);
+        std::vector<std::pair<uint32_t, uint16_t>> exceptional;
         for (uint64_t i = 0; i < terms.size(); ++i) {
             const auto& key = keys_[i];
             const auto* p = terms[i].entries;
             const uint32_t h = keys_[i + 1].start - key.start;
             auto* top = heads_.data() + key.start;
             const float multiplier = adaptive_ ? 0.0F : 127.0F / Term::ManualValue(p[0]);
-            for (uint32_t j = 0; j < h; ++j) {
+            const auto count = adaptive_ ? cuts[i].outliers : 0U;
+            if (count) {
+                // Zero was unused. Keep these rows in the sorted head so that
+                // filters and callback limits see the same traversal order.
+                outlier_lists_.push_back({key.index, checked_offset(outliers_.size())});
+                exceptional.clear();
+                for (uint32_t j = 0; j < count; ++j) {
+                    const auto row = Term::Row(p[j]);
+                    top[j] = row << head_bits_;
+                    exceptional.emplace_back(row, static_cast<uint16_t>(Term::Weight(p[j])));
+                }
+                std::sort(exceptional.begin(), exceptional.end());
+                for (const auto& entry : exceptional) {
+                    outliers_.push_back(entry.second);
+                }
+            }
+            for (uint32_t j = count; j < h; ++j) {
                 const auto code = adaptive_ ? quantize(p[j], 0, key.scale, head_levels)
                                             : Term::Rounded(Term::ManualValue(p[j]) * multiplier);
                 top[j] = (Term::Row(p[j]) << head_bits_) | std::clamp(code, 1U, head_levels);
@@ -361,12 +388,29 @@ private:
         if (!tail_sizes.empty()) {
             build_tail(terms, tail_sizes);
         }
+        // Ordinary keys keep their segment index. A key with exceptional
+        // weights points past the segment array to its sparse list descriptor.
+        if (!outlier_lists_.empty()) {
+            uint64_t next = segments_.size();
+            for (uint64_t i = 0; i < cuts.size(); ++i) {
+                if (cuts[i].outliers != 0) {
+                    keys_[i].index = checked_offset(next++);
+                }
+            }
+        }
     }
 
 public:
+    [[nodiscard]] bool
+    HasOutliers() const {
+        return !outliers_.empty();
+    }
+
     [[nodiscard]] uint64_t
     Bytes() const {
         return keys_.capacity() * sizeof(Key) + segments_.capacity() * sizeof(Segment) +
+               outlier_lists_.capacity() * sizeof(OutlierList) +
+               outliers_.capacity() * sizeof(uint16_t) +
                (heads_.capacity() + offsets_.capacity()) * sizeof(uint32_t) +
                (middle_.capacity() + lengths_.capacity() + tail_.capacity()) * sizeof(uint16_t);
     }
@@ -420,20 +464,44 @@ private:
             }
             const uint64_t end = uint64_t(window + 1) << (bits + head_bits);
             uint32_t used = 0;
-            for (auto& cursor : work.heads) {
-                if (cursor.next == cursor.end || *cursor.next >= end) {
-                    continue;
+            auto scan_heads = [&]<bool exceptional>() {
+                for (auto& cursor : work.heads) {
+                    if (cursor.next == cursor.end || *cursor.next >= end) {
+                        continue;
+                    }
+                    if (used == 0) {
+                        scores.fill(0.0F);
+                    }
+                    while (cursor.next != cursor.end && *cursor.next < end) {
+                        const auto entry = *cursor.next++;
+                        const auto local = (entry >> head_bits) & mask;
+                        auto add = [&](float contribution) {
+                            active[used] = static_cast<uint16_t>(local);
+                            used += std::bit_cast<uint32_t>(scores[local]) == 0;
+                            scores[local] += contribution;
+                        };
+                        if constexpr (exceptional) {
+                            if ((entry & head_mask) == 0) {
+                                auto& outlier = work.outliers[cursor.outlier];
+                                const auto delta =
+                                    WeightProfile::Decode(*outlier.next++) * outlier.weight;
+                                if (delta > 0) {
+                                    add(delta);
+                                }
+                                continue;
+                            }
+                            if (!(cursor.scale > 0)) {
+                                continue;
+                            }
+                        }
+                        add(cursor.scale * (entry & head_mask));
+                    }
                 }
-                if (used == 0) {
-                    scores.fill(0.0F);
-                }
-                while (cursor.next != cursor.end && *cursor.next < end) {
-                    const auto entry = *cursor.next++;
-                    const auto local = (entry >> head_bits) & mask;
-                    active[used] = static_cast<uint16_t>(local);
-                    used += std::bit_cast<uint32_t>(scores[local]) == 0;
-                    scores[local] += cursor.scale * (entry & head_mask);
-                }
+            };
+            if (adaptive && !work.outliers.empty()) [[unlikely]] {
+                scan_heads.template operator()<true>();
+            } else {
+                scan_heads.template operator()<false>();
             }
             for (auto& run : work.runs) {
                 const auto size = run.lengths[window];
@@ -524,6 +592,7 @@ private:
     void
     prepare(const SparseVector& query, Scratch& work) const {
         work.heads.clear();
+        work.outliers.clear();
         work.runs.clear();
         work.hits.clear();
         // One lookup table per block. Tail tags and code widths are block-local.
@@ -541,18 +610,24 @@ private:
                 continue;
             }
             const auto gain = it->scale * w;
-            // Zero marks an unseen row in the window accumulator.
-            if (!(gain > 0)) {
+            auto segment = it->index;
+            uint32_t outlier = 0;
+            if (segment != NONE && segment >= segments_.size()) {
+                const auto& list = outlier_lists_[segment - segments_.size()];
+                segment = list.segment;
+                outlier = static_cast<uint32_t>(work.outliers.size());
+                work.outliers.push_back({outliers_.data() + list.start, w});
+            } else if (!(gain > 0)) {
                 continue;
             }
             work.heads.push_back(
-                {heads_.data() + it->start, heads_.data() + (it + 1)->start, gain});
-            if (it->index == NONE) {
+                {heads_.data() + it->start, heads_.data() + (it + 1)->start, gain, outlier});
+            if (segment == NONE) {
                 continue;
             }
-            const auto& seg = segments_[it->index];
+            const auto& seg = segments_[segment];
             work.runs.push_back({middle_.data() + seg.start,
-                                 lengths_.data() + uint64_t(it->index) * windows_,
+                                 lengths_.data() + uint64_t(segment) * windows_,
                                  seg.scale * w,
                                  seg.bias * w});
             if (seg.tag != NONE) {
@@ -589,6 +664,8 @@ private:
     std::vector<Key> keys_;
     std::vector<Segment> segments_;
     std::vector<uint32_t> heads_;
+    std::vector<OutlierList> outlier_lists_;
+    std::vector<uint16_t> outliers_;
     std::vector<uint16_t> middle_;
     std::vector<uint16_t> lengths_;
     std::vector<uint32_t> offsets_;

@@ -16,6 +16,8 @@ namespace vsag::tiered {
 struct Snapshot {
     static constexpr uint64_t MAGIC = 0x5449455245440001ULL;
 
+    static constexpr uint64_t WITH_OUTLIERS = 0x5449455245440002ULL;
+
     struct Writer {
         StreamWriter& stream;
         template <typename T>
@@ -83,7 +85,7 @@ struct Snapshot {
 
     template <typename Archive, typename Block>
     static void
-    Visit(Archive& archive, Block& p) {
+    Visit(Archive& archive, Block& p, bool with_outliers = false) {
         static_assert(sizeof(Postings::Key) == 16 && sizeof(Postings::Segment) == 28);
         archive(p.window_);
         archive(p.head_bits_);
@@ -97,6 +99,10 @@ struct Snapshot {
         archive(p.lengths_);
         archive(p.offsets_);
         archive(p.tail_);
+        if (with_outliers) {
+            archive(p.outlier_lists_);
+            archive(p.outliers_);
+        }
     }
 
     static void
@@ -113,22 +119,38 @@ struct Snapshot {
         Require(!p.keys_.empty() && p.keys_.front().start == 0 &&
                 p.keys_.back().start == p.heads_.size() &&
                 p.lengths_.size() == p.windows_ * p.segments_.size());
+        uint64_t lists = 0;
+        uint64_t extra = 0;
         for (uint64_t i = 0; i + 1 < p.keys_.size(); ++i) {
             const auto& key = p.keys_[i];
             const auto end = p.keys_[i + 1].start;
             Require(key.start < end && end <= p.heads_.size() && std::isfinite(key.scale) &&
-                    key.scale >= 0 && (i == 0 || key.term > p.keys_[i - 1].term) &&
-                    (key.index == Postings::NONE || key.index < p.segments_.size()));
+                    key.scale >= 0 && (i == 0 || key.term > p.keys_[i - 1].term));
+            const bool exceptional = key.index != Postings::NONE && key.index >= p.segments_.size();
+            const auto first = extra;
+            if (exceptional) {
+                Require(config.adaptive && key.index == p.segments_.size() + lists &&
+                        lists < p.outlier_lists_.size());
+                const auto& list = p.outlier_lists_[lists++];
+                Require(list.start == extra &&
+                        (list.segment == Postings::NONE || list.segment < p.segments_.size()));
+            }
             // A cursor advances by window and never revisits an earlier row.
             uint32_t next_row = 0;
             for (auto j = key.start; j < end; ++j) {
                 const auto code = p.heads_[j];
                 const auto row = code >> p.head_bits_;
                 Require(row >= next_row && row < rows);
-                Require((code & ((1U << p.head_bits_) - 1)) != 0);
+                if ((code & ((1U << p.head_bits_) - 1)) == 0) {
+                    Require(exceptional && extra < p.outliers_.size());
+                    const auto weight = p.outliers_[extra++];
+                    Require(weight != 0 && std::isfinite(WeightProfile::Decode(weight)));
+                }
                 next_row = row + 1;
             }
+            Require(!exceptional || (extra > first && extra - first < end - key.start));
         }
+        Require(lists == p.outlier_lists_.size() && extra == p.outliers_.size());
         uint64_t total = 0;
         auto counts = p.lengths_.begin();
         for (const auto& s : p.segments_) {
