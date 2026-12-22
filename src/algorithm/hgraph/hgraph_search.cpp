@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <optional>
 
 #include "attr/argparse.h"
 #include "datacell/rabitq_split_datacell.h"
@@ -39,6 +41,33 @@
 namespace vsag {
 namespace {
 constexpr uint64_t ORDINARY_SCAN_ID_LIMIT = 1024;
+
+struct KnnParameters {
+    std::optional<float> threshold;
+    HGraphSearchParameters search;
+};
+
+KnnParameters
+parse_knn_parameters(const std::string& parameters) {
+    // Only retain one small, successfully parsed request per thread. Return a copy:
+    // search can change defaults per index or invoke a filter that re-enters KNN.
+    constexpr size_t MAX_CACHED_BYTES = 4096;
+    struct Entry {
+        std::string key;
+        KnnParameters value;
+    };
+    static thread_local std::optional<Entry> last;
+    if (last && last->key == parameters) {
+        return last->value;
+    }
+    const auto json = JsonType::Parse(parameters);
+    KnnParameters parsed{ParseSearchThresholdFromJson(json),
+                         HGraphSearchParameters::FromParsedJson(json)};
+    if (parameters.size() <= MAX_CACHED_BYTES) {
+        last.emplace(Entry{parameters, parsed});
+    }
+    return parsed;
+}
 
 class FusedLabelFilter final : public Filter {
 public:
@@ -372,10 +401,10 @@ HGraph::KnnSearch(const DatasetPtr& query,
     req.query_ = query;
     req.topk_ = k;
     req.filter_ = filter;
-    req.params_str_ = parameters;
-    req.threshold_ = ParseSearchThreshold(parameters);
+    const auto params = parse_knn_parameters(parameters);
+    req.threshold_ = params.threshold;
     req.search_allocator_ = allocator;
-    return this->SearchWithRequest(req);
+    return this->search_with_params(req, params.search);
 }
 
 DatasetPtr
@@ -1046,9 +1075,22 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     if (request.enable_iterator_search_) {
         return this->search_iterator_with_request(request);
     }
+    return this->search_with_params(request, HGraphSearchParameters::FromJson(request.params_str_));
+}
 
-    SearchStatistics stats;
+DatasetPtr
+HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters params) const {
+    auto counters = std::make_shared<SearchStatistics>();
+    auto& stats = *counters;
     QueryContext ctx{.alloc = this->allocator_, .stats = &stats};
+    const auto defer_statistics = [&counters](const DatasetPtr& dataset,
+                                              MCIHybridSearchResult&& mci) {
+        // The result can outlive the query, its scratch allocator and the index.
+        // Keep only counters and routing metadata, never a candidate heap.
+        mci.result.reset();
+        static_cast<DatasetImpl&>(*dataset).SetDeferredStatistics(
+            [counters, route = std::move(mci)] { return route.MakeStatistics(*counters).Dump(); });
+    };
     if (request.search_allocator_ != nullptr) {
         ctx.alloc = request.search_allocator_;
     }
@@ -1090,7 +1132,6 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         CHECK_ARGUMENT(k > 0, fmt::format("k({}) must be greater than 0", k));
     }
 
-    auto params = HGraphSearchParameters::FromJson(request.params_str_);
     if (request.enable_attribute_filter_) {
         CHECK_ARGUMENT(this->attr_filter_index_ != nullptr,
                        "attribute filtering requires use_attribute_filter at build time");
@@ -1882,7 +1923,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         // Single-query preserves the original contract: an empty result returns an empty dataset.
         if (query_count == 1 && search_result->Empty()) {
             auto dataset_result = DatasetImpl::MakeEmptyDataset();
-            dataset_result->Statistics(mci_result.MakeStatistics(stats).Dump());
+            defer_statistics(dataset_result, std::move(mci_result));
             if (reasoning_ctx) {
                 reasoning_ctx->DiagnoseExpectedTargets();
                 dataset_result->Reasoning(reasoning_ctx->GenerateReport());
@@ -1953,7 +1994,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                 }
                 search_result->Pop();
             }
-            dataset_results->Statistics(mci_result.MakeStatistics(stats).Dump());
+            defer_statistics(dataset_results, std::move(mci_result));
         } else {
             int64_t offset = q_idx * k;
             for (int64_t j = count - 1; j >= 0; --j) {

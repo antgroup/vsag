@@ -947,6 +947,9 @@ private:
                        Timer* time_cost = nullptr) const;
 
     DatasetPtr
+    search_with_params(const SearchRequest& request, HGraphSearchParameters params) const;
+
+    DatasetPtr
     search_iterator_with_request(const SearchRequest& request) const;
 
     DatasetPtr
