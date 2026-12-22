@@ -22,6 +22,7 @@
 #include <initializer_list>
 #include <new>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -3743,4 +3744,60 @@ TEST_CASE("HGraph fused predicate preparation preserves the query deadline",
     CHECK(result.value()->GetStatistics({"is_timeout"})[0] == "true");
     CHECK(vsag::JsonType::Parse(result.value()->GetStatistics())["distance_evaluations"]
               .GetUint64() == 0);
+}
+
+TEST_CASE("HGraph Merge reconnects clusters larger than max_degree", "[ut][hgraph][merge]") {
+    const auto strategy = GENERATE(std::string("odescent"), std::string("fgim"));
+    constexpr int64_t dim = 8;
+    constexpr int64_t clusters = 4;
+    constexpr int64_t per_cluster = 20;
+    constexpr int64_t count = clusters * per_cluster;
+    constexpr int64_t topk = 5;
+    auto param = MakeFp32HGraphJson(false);
+    param["max_degree"].SetInt(4);
+    param["ef_construction"].SetInt(16);
+    param["support_duplicate"].SetBool(false);
+    param["merge_strategy"].SetString(strategy);
+    auto common = MakeCommonParam(dim);
+    std::mt19937 rng(1);
+    std::normal_distribution<float> noise(0.0F, 0.01F);
+    std::vector<float> base(static_cast<size_t>(count * dim));
+    std::vector<int64_t> ids(static_cast<size_t>(count));
+    for (int64_t cluster = 0; cluster < clusters; ++cluster) {
+        for (int64_t member = 0; member < per_cluster; ++member) {
+            const auto row = cluster * per_cluster + member;
+            ids[static_cast<size_t>(row)] = row;
+            for (int64_t axis = 0; axis < dim; ++axis) {
+                base[static_cast<size_t>(row * dim + axis)] =
+                    (axis == cluster % dim ? 20.0F * static_cast<float>(cluster) : 0.0F) +
+                    noise(rng);
+            }
+        }
+    }
+    auto build_range = [&](int64_t begin, int64_t end) {
+        std::vector<float> vectors(base.begin() + begin * dim, base.begin() + end * dim);
+        std::vector<int64_t> labels(ids.begin() + begin, ids.begin() + end);
+        auto index = MakeHGraphIndex(param, common);
+        REQUIRE(index->Build(MakeFloatDataset(vectors, labels, dim, end - begin)).has_value());
+        return index;
+    };
+    auto first = build_range(0, count / 2);
+    auto second = build_range(count / 2, count);
+    auto merged = MakeHGraphIndex(param, common);
+    vsag::IdMapFunction keep = [](int64_t id) { return std::make_tuple(true, id); };
+    REQUIRE(merged->Merge({{first, keep}, {second, keep}}).has_value());
+    const auto stats = vsag::JsonType::Parse(merged->GetStats());
+    REQUIRE(stats["connect_components"].GetInt() == 1);
+
+    std::vector<float> query = base;
+    query.resize(static_cast<size_t>(dim));
+    auto found =
+        merged->KnnSearch(MakeFloatQuery(query, dim), topk, R"({"hgraph":{"ef_search":80}})");
+    REQUIRE(found.has_value());
+    REQUIRE(found.value()->GetDim() == topk);
+    int hits = 0;
+    for (int64_t rank = 0; rank < topk; ++rank) {
+        hits += found.value()->GetIds()[rank] < per_cluster;
+    }
+    REQUIRE(hits == topk);
 }
