@@ -193,8 +193,10 @@ emeans_fused_argmin(const float* __restrict__ dist,
     const double best_approx_d = static_cast<double>(s_val[0]);
     int chosen_idx = s_idx[0];
     const double best_c_sqr_d = static_cast<double>(c_sqr[chosen_idx]);
+    // Analytic FP32 SGEMM + norm rounding bound (no wide fixed floor that would
+    // trigger FP64 refinement unnecessarily on well-separated uncentered data).
     const double rel_tol =
-        fmax(1e-3, 16.0 * static_cast<double>(FLT_EPSILON) * static_cast<double>(dim > 0 ? dim : 1));
+        4.0 * static_cast<double>(FLT_EPSILON) * static_cast<double>(dim > 4 ? dim : 4);
 
     if (threadIdx.x == 0) {
         s_ambiguous = 0;
@@ -211,7 +213,7 @@ emeans_fused_argmin(const float* __restrict__ dist,
             const double col_d = static_cast<double>(col[c]);
             const double cs_d = static_cast<double>(c_sqr[c]);
             const double v_d = col_d + cs_d;
-            const double scale = x_sqr_d + best_c_sqr_d + cs_d + fabs(col_d);
+            const double scale = x_sqr_d + best_c_sqr_d + cs_d;
             if (!isfinite(v_d) || !isfinite(scale) || v_d <= best_approx_d + rel_tol * scale) {
                 local_ambiguous = true;
                 break;
@@ -235,7 +237,7 @@ emeans_fused_argmin(const float* __restrict__ dist,
                 const double col_d = static_cast<double>(col[c]);
                 const double cs_d = static_cast<double>(c_sqr[c]);
                 const double v_d = col_d + cs_d;
-                const double scale = x_sqr_d + best_c_sqr_d + cs_d + fabs(col_d);
+                const double scale = x_sqr_d + best_c_sqr_d + cs_d;
                 check_c =
                     (!isfinite(v_d) || !isfinite(scale) || v_d <= best_approx_d + rel_tol * scale);
             }
