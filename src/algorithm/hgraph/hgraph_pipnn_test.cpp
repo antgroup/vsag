@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "datacell/ginger_pca_codec.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "hgraph.h"
 #include "impl/allocator/safe_allocator.h"
@@ -40,6 +41,11 @@ namespace vsag {
 // Test-only access, following the existing HGraphCodeWriteTestAccess convention.
 class HGraphFusedInputTestAccess {
 public:
+    static const HGraphRaBitQFusedDataCell&
+    FusedCell(const HGraph& graph) {
+        return *graph.rabitq_fused_datacell_;
+    }
+
     static uint64_t
     PcaDim(const HGraph& graph) {
         return graph.rabitq_fused_datacell_->PcaDim();
@@ -1897,6 +1903,339 @@ TEST_CASE("HGraph Alpha-CNG fused PCA preserves full split distances after reloa
     parameter["rabitq_fused_pca_dim"].SetInt(64);
     auto incompatible = MakePiPNNIndex(parameter, common);
     CHECK_FALSE(incompatible->Deserialize(binary.value()).has_value());
+}
+
+TEST_CASE("HGraph Alpha-CNG Ginger PCA updates and reloads 4+4 CSR navigation codes",
+          "[ut][pipnn][hgraph][rabitq_split][fused][fused_pca][ginger_pca][ginger_csr]") {
+    // Omit the dimension for automatic selection, then exercise explicit zero and
+    // both the scalar tail and the four-at-a-time projection paths.
+    const int64_t requested = GENERATE(-1, 0, 31, 48);
+    const int64_t dim = requested < 0 ? 512 : 128;
+    const uint64_t expected_dim = requested < 0 ? 112 : static_cast<uint64_t>(requested);
+    constexpr int64_t count = 96;
+    constexpr int64_t k = 7;
+    CAPTURE(dim, requested, expected_dim);
+    auto parameter = MakeFusedCngParam();
+    parameter["rabitq_bits_per_dim_base"].SetInt(4);
+    parameter["rabitq_bits_per_dim_precise"].SetInt(4);
+    parameter["rabitq_fused_graph_storage"].SetString("ginger_csr");
+    parameter["rabitq_fused_pca_type"].SetString("ginger");
+    if (requested >= 0) {
+        parameter["rabitq_fused_pca_dim"].SetInt(requested);
+    }
+    const auto common = MakePiPNNCommonParam(dim);
+    auto index = MakePiPNNIndex(parameter, common);
+
+    // Centering 96 points leaves at most 95 nonzero axes. The first aligned
+    // dimension, 112, therefore always covers 90% of the variance at dim 512.
+    std::mt19937 rng(20261221);
+    std::uniform_real_distribution<float> sample(-0.5F, 0.5F);
+    std::vector<float> vectors(count * dim);
+    std::generate(vectors.begin(), vectors.end(), [&]() { return sample(rng); });
+    std::vector<int64_t> labels(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = 1000 + 3 * i;
+    }
+    const auto built = index->Build(MakeDataset(vectors, labels, dim, count));
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+
+    // Verify the stored navigation row against an independent projection and
+    // encoding. Full-dimensional reranking alone can hide stale navigation codes.
+    const auto check_navigation = [&](const auto& target, const float* vector) {
+        const auto graph = std::static_pointer_cast<vsag::HGraph>(target->GetInnerIndex());
+        const auto& cell = vsag::HGraphFusedInputTestAccess::FusedCell(*graph);
+        REQUIRE(cell.UsesGingerCsr());
+        REQUIRE(cell.UsesGingerPca());
+        REQUIRE(cell.PcaDim() == expected_dim);
+        REQUIRE(cell.GetLabel(cell.GetNodeRecord(0)) == labels.front());
+        std::vector<uint8_t> code;
+        if (expected_dim == 0) {
+            CHECK(cell.PcaCodec() == nullptr);
+        } else {
+            REQUIRE(cell.PcaCodec() != nullptr);
+            std::vector<float> projected(expected_dim);
+            cell.Project(vector, projected.data());
+            code.resize(vsag::GingerPcaCodec::CodeSize(expected_dim));
+            cell.PcaCodec()->Encode(projected.data(), code.data());
+            CHECK(std::equal(code.begin(), code.end(), cell.PcaCode(0)));
+        }
+        return code;
+    };
+    const auto initial = check_navigation(index, vectors.data());
+    std::vector<float> updated(dim);
+    for (int64_t i = 0; i < dim; ++i) {
+        updated[i] = vectors[i] + 0.25F * vectors[dim + i];
+    }
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Float32Vectors(updated.data())
+                     ->Owner(false);
+    const auto before = index->CalcDistanceById(query, labels.front());
+    REQUIRE(before.has_value());
+    const auto changed = index->UpdateVector(labels.front(), query, true);
+    REQUIRE(changed.has_value());
+    REQUIRE(changed.value());
+    const auto after = index->CalcDistanceById(query, labels.front());
+    REQUIRE(after.has_value());
+    CHECK(after.value() < before.value());
+    const auto replacement = check_navigation(index, updated.data());
+    if (expected_dim > 0) {
+        CHECK(replacement != initial);
+    }
+
+    const auto search = [&](const auto& target) {
+        const auto params = R"({"hgraph":{"ef_search":80,"rabitq_rerank_candidates":32}})";
+        const auto found = target->KnnSearch(query, k, params);
+        REQUIRE(found.has_value());
+        const auto result = found.value();
+        REQUIRE(result->GetDim() == k);
+        CHECK(result->GetIds()[0] == labels.front());
+        if (expected_dim > 0) {
+            const auto stats = vsag::JsonType::Parse(result->GetStatistics());
+            CHECK(stats["reorder_lower_bound_probe_count"].GetUint64() > 0);
+        }
+        const auto filtered =
+            target->KnnSearch(query, k, params, [&](int64_t id) { return id == labels.front(); });
+        REQUIRE(filtered.has_value());
+        REQUIRE(filtered.value()->GetDim() == k);
+        for (int64_t i = 0; i < k; ++i) {
+            CHECK(filtered.value()->GetIds()[i] != labels.front());
+            const auto full = target->CalcDistanceById(query, result->GetIds()[i]);
+            REQUIRE(full.has_value());
+            CHECK(std::abs(result->GetDistances()[i] - full.value()) <=
+                  1e-4F * std::max(1.0F, full.value()));
+        }
+        return result;
+    };
+    const auto expected = search(index);
+    const auto binary = index->Serialize();
+    REQUIRE(binary.has_value());
+    auto wrong_type = parameter;
+    wrong_type["rabitq_fused_pca_type"].SetString("sq8_local");
+    CHECK_FALSE(MakePiPNNIndex(wrong_type, common)->Deserialize(binary.value()).has_value());
+    auto wrong_dim = parameter;
+    wrong_dim["rabitq_fused_pca_dim"].SetInt(64);
+    CHECK_FALSE(MakePiPNNIndex(wrong_dim, common)->Deserialize(binary.value()).has_value());
+
+    // An omitted target and an explicit zero both request automatic selection.
+    if (requested < 0) {
+        parameter["rabitq_fused_pca_dim"].SetInt(0);
+    }
+    auto restored = MakePiPNNIndex(parameter, common);
+    REQUIRE(restored->Deserialize(binary.value()).has_value());
+    REQUIRE(restored->GetNumElements() == count);
+    const auto restored_code = check_navigation(restored, updated.data());
+    CHECK(restored_code == replacement);
+    const auto actual = search(restored);
+    for (int64_t i = 0; i < k; ++i) {
+        CHECK(actual->GetIds()[i] == expected->GetIds()[i]);
+        CHECK(actual->GetDistances()[i] == expected->GetDistances()[i]);
+    }
+}
+
+TEST_CASE("HGraph Alpha-CNG fused split searches updated Ginger CSR rows across reload and freeze",
+          "[ut][pipnn][hgraph][rabitq_split][fused][fused_pca][ginger_csr]") {
+    constexpr int64_t dim = 128;
+    constexpr int64_t count = 192;
+    constexpr int64_t k = 7;
+    constexpr int64_t renamed = 9001;
+    const bool flush_each_row = GENERATE(false, true);
+    const std::string layout = GENERATE("inline", "external_supplement", "pca");
+    CAPTURE(flush_each_row, layout);
+    auto parameter = MakeFusedCngParam();
+    if (layout == "inline") {
+        parameter["rabitq_fused_layout"].SetString("inline");
+    } else {
+        parameter["rabitq_bits_per_dim_base"].SetInt(4);
+        parameter["rabitq_bits_per_dim_precise"].SetInt(4);
+    }
+    if (layout == "pca") {
+        parameter["rabitq_fused_pca_dim"].SetInt(48);
+    }
+    parameter["rabitq_fused_graph_storage"].SetString("ginger_csr");
+    if (flush_each_row) {
+        parameter["rabitq_fused_csr_buffer_size"].SetInt(1);
+    }
+    const auto common = MakePiPNNCommonParam(dim);
+    auto index = MakePiPNNIndex(parameter, common);
+    std::mt19937 rng(20261221);
+    std::uniform_real_distribution<float> sample(-0.5F, 0.5F);
+    std::vector<float> vectors((count + 1) * dim);
+    std::generate(vectors.begin(), vectors.end(), [&]() { return sample(rng); });
+    std::vector<int64_t> labels(count + 1);
+    for (int64_t i = 0; i <= count; ++i) {
+        labels[i] = 1000 + 3 * i;
+    }
+    const auto built = index->Build(MakeDataset(vectors, labels, dim, count));
+    REQUIRE(built.has_value());
+    REQUIRE(built.value().empty());
+    const auto graph = std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex());
+    const auto& cell = vsag::HGraphFusedInputTestAccess::FusedCell(*graph);
+    REQUIRE(cell.UsesGingerCsr());
+    REQUIRE(cell.CsrRowCount() == count);
+    REQUIRE(cell.BufferedRowCount() == 0);
+
+    auto added = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Ids(labels.data() + count)
+                     ->Float32Vectors(vectors.data() + count * dim)
+                     ->Owner(false);
+    const auto inserted = index->Add(added);
+    REQUIRE(inserted.has_value());
+    REQUIRE(inserted.value().empty());
+    REQUIRE(index->GetNumElements() == count + 1);
+    // Query and snapshot paths must expose the same sorted physical edges.
+    const auto read_row = [&](const auto& storage, vsag::InnerIdType id) {
+        vsag::Vector<vsag::InnerIdType> row(common.allocator_.get());
+        storage.GetNeighbors(id, row);
+        REQUIRE(std::is_sorted(row.begin(), row.end()));
+        return row;
+    };
+    std::vector<vsag::Vector<vsag::InnerIdType>> rows;
+    for (vsag::InnerIdType i = 0; i <= count; ++i) {
+        rows.push_back(read_row(cell, i));
+    }
+    REQUIRE_FALSE(rows.back().empty());
+    const auto pending = cell.BufferedRowCount();
+    if (flush_each_row) {
+        REQUIRE(pending == 0);
+        REQUIRE(cell.CsrRowCount() == count + 1);
+    } else {
+        REQUIRE(pending > 0);
+        REQUIRE(cell.CsrRowCount() == count);
+    }
+
+    // Vector and label writes must leave the pending adjacency lists intact.
+    std::vector<float> updated(vectors.end() - dim, vectors.end());
+    for (auto& value : updated) {
+        value *= 1.125F;
+    }
+    auto query = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Float32Vectors(updated.data())
+                     ->Owner(false);
+    const auto old_distance = index->CalcDistanceById(query, labels.back());
+    REQUIRE(old_distance.has_value());
+    const auto changed = index->UpdateVector(labels.back(), query);
+    REQUIRE(changed.has_value());
+    REQUIRE(changed.value());
+    const auto relabeled = index->UpdateId(labels.back(), renamed);
+    REQUIRE(relabeled.has_value());
+    REQUIRE(relabeled.value());
+    const auto new_distance = index->CalcDistanceById(query, renamed);
+    REQUIRE(new_distance.has_value());
+    REQUIRE(new_distance.value() < old_distance.value());
+    const auto params = R"({"hgraph":{"ef_search":128,"rabitq_rerank_candidates":32}})";
+    const auto unfiltered = index->KnnSearch(query, k, params);
+    REQUIRE(unfiltered.has_value());
+    REQUIRE(unfiltered.value()->GetDim() == k);
+    REQUIRE(unfiltered.value()->GetIds()[0] == renamed);
+    if (layout == "pca") {
+        // The unlocked, unfiltered path reuses the decoded CSR row as scratch.
+        // Check the ordered result against normal locked traversal before any deletion.
+        auto frozen = MakePiPNNIndex(parameter, common);
+        const auto snapshot = index->Serialize();
+        REQUIRE(snapshot.has_value());
+        REQUIRE(frozen->Deserialize(snapshot.value()).has_value());
+        REQUIRE(frozen->SetImmutable().has_value());
+        const auto unlocked =
+            R"({"hgraph":{"ef_search":128,"rabitq_rerank_candidates":32,"search_no_lock":true}})";
+        const auto fast_result = frozen->KnnSearch(query, k, unlocked);
+        REQUIRE(fast_result.has_value());
+        REQUIRE(fast_result.value()->GetDim() == k);
+        for (int64_t i = 0; i < k; ++i) {
+            CHECK(fast_result.value()->GetIds()[i] == unfiltered.value()->GetIds()[i]);
+            CHECK(fast_result.value()->GetDistances()[i] == unfiltered.value()->GetDistances()[i]);
+        }
+    }
+    const auto removed = unfiltered.value()->GetIds()[1];
+    const auto deleted = index->Remove({removed});
+    REQUIRE(deleted.has_value());
+    REQUIRE(deleted.value() == 1);
+    REQUIRE(cell.BufferedRowCount() == pending);
+
+    const auto check = [&](const auto& target) {
+        const auto inner = std::static_pointer_cast<vsag::HGraph>(target->GetInnerIndex());
+        const auto& storage = vsag::HGraphFusedInputTestAccess::FusedCell(*inner);
+        for (vsag::InnerIdType i = 0; i <= count; ++i) {
+            CAPTURE(i);
+            REQUIRE(read_row(storage, i) == rows[i]);
+        }
+        REQUIRE(target->GetNumElements() == count);
+        REQUIRE(target->CheckIdExist(renamed));
+        CHECK_FALSE(target->CheckIdExist(labels.back()));
+        CHECK_FALSE(target->CheckIdExist(removed));
+        const auto result = target->KnnSearch(query, k, params);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == k);
+        REQUIRE(result.value()->GetIds()[0] == renamed);
+        const auto filtered =
+            target->KnnSearch(query, k, params, [renamed](int64_t id) { return id == renamed; });
+        REQUIRE(filtered.has_value());
+        REQUIRE(filtered.value()->GetDim() == k);
+        for (int64_t i = 0; i < k; ++i) {
+            CHECK(result.value()->GetIds()[i] != removed);
+            CHECK(filtered.value()->GetIds()[i] != removed);
+            CHECK(filtered.value()->GetIds()[i] != renamed);
+        }
+        return result.value();
+    };
+    const auto expected = check(index);
+    REQUIRE(cell.BufferedRowCount() == pending);
+    const auto binary = index->Serialize();
+    REQUIRE(binary.has_value());
+    auto mismatch = parameter;
+    mismatch["rabitq_fused_layout"].SetString("external_supplement");
+    mismatch["rabitq_fused_pca_dim"].SetInt(64);
+    auto incompatible = MakePiPNNIndex(mismatch, common);
+    CHECK_FALSE(incompatible->Deserialize(binary.value()).has_value());
+    CHECK(incompatible->GetNumElements() == 0);
+
+    parameter["rabitq_fused_csr_buffer_size"].SetInt(flush_each_row ? 4096 : 1);
+    auto restored = MakePiPNNIndex(parameter, common);
+    REQUIRE(restored->Deserialize(binary.value()).has_value());
+    REQUIRE(index->SetImmutable().has_value());
+    CHECK_FALSE(index->UpdateVector(renamed, query).has_value());
+    for (const auto& target : {index, restored}) {
+        const auto inner = std::static_pointer_cast<vsag::HGraph>(target->GetInnerIndex());
+        const auto& compacted = vsag::HGraphFusedInputTestAccess::FusedCell(*inner);
+        REQUIRE(compacted.UsesGingerCsr());
+        REQUIRE(compacted.BufferedRowCount() == 0);
+        // A soft deletion removes the label from results but keeps its physical row.
+        REQUIRE(compacted.CsrRowCount() == count + 1);
+        const auto actual = check(target);
+        for (int64_t i = 0; i < k; ++i) {
+            CHECK(actual->GetIds()[i] == expected->GetIds()[i]);
+            CHECK(actual->GetDistances()[i] == expected->GetDistances()[i]);
+        }
+    }
+
+    // Reusing a deleted label must keep the old physical node hidden even after
+    // a second snapshot. The restored instance uses the opposite flush policy.
+    added->Ids(&removed);
+    const auto reused = restored->Add(added);
+    REQUIRE(reused.has_value());
+    REQUIRE(reused.value().empty());
+    REQUIRE(restored->CheckIdExist(removed));
+    REQUIRE(restored->GetNumElements() == count + 1);
+    const auto saved_again = restored->Serialize();
+    REQUIRE(saved_again.has_value());
+    auto again = MakePiPNNIndex(parameter, common);
+    REQUIRE(again->Deserialize(saved_again.value()).has_value());
+    REQUIRE(again->CheckIdExist(removed));
+    REQUIRE(again->GetNumElements() == count + 1);
+    REQUIRE(again->SetImmutable().has_value());
+    const auto no_lock =
+        R"({"hgraph":{"ef_search":128,"search_no_lock":true,"rabitq_rerank_candidates":32}})";
+    const auto final_result = again->KnnSearch(added, k, no_lock);
+    REQUIRE(final_result.has_value());
+    REQUIRE(final_result.value()->GetDim() == k);
+    const auto* hits = final_result.value()->GetIds();
+    CHECK(std::count(hits, hits + k, removed) == 1);
 }
 
 TEST_CASE("HGraph PiPNN sq8_local builds searches and round-trips", "[ut][pipnn][hgraph]") {

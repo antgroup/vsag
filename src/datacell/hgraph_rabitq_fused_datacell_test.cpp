@@ -78,6 +78,75 @@ public:
 };
 }  // namespace
 
+TEST_CASE("Ginger PCA preserves empty cells and rejects invalid axes and dimensions",
+          "[ut][ginger_pca][HGraphRaBitQFusedDataCell]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = 512;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    common.data_type_ = DataTypes::DATA_TYPE_FLOAT;
+    auto param = std::make_shared<GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    param->max_degree_ = 32;
+    param->init_max_capacity_ = 2;
+    const uint64_t requested = GENERATE(0, 31);
+    const auto make = [&] {
+        return std::make_shared<HGraphRaBitQFusedDataCell>(param,
+                                                           272,
+                                                           FaultingSupplement::STRIDE,
+                                                           common,
+                                                           std::make_shared<FaultingSupplement>(),
+                                                           false,
+                                                           requested,
+                                                           0,
+                                                           true);
+    };
+    auto graph = make();
+    auto serialize = [&] {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        graph->Serialize(writer);
+        CHECK(graph->CalcSerializeSize() == stream.str().size());
+        return stream.str();
+    };
+    auto load = [&](const std::string& wire) {
+        auto copy = make();
+        std::stringstream stream(wire);
+        IOStreamReader reader(stream);
+        copy->Deserialize(reader);
+        return copy;
+    };
+    const auto empty = serialize();
+    graph = load(empty);
+    CHECK(graph->PcaCodec() == nullptr);
+    CHECK(graph->PcaDim() == requested);
+    const auto estimate = graph->EstimatedRecordSize();
+    const auto model_estimate = graph->EstimatedPcaModelBytes();
+    std::vector<float> rows(2 * common.dim_, 0.0F);
+    rows[0] = 1;
+    graph->TrainPca(rows.data(), 2);
+    CHECK(graph->RecordSize() <= estimate);
+    CHECK(graph->PcaModelBytes() <= model_estimate);
+    const auto valid = serialize();
+    const auto dim = requested == 0 ? 112 : requested;
+    REQUIRE(load(valid)->PcaDim() == dim);
+    // GraphInterface header, payload version, dimension, then packed axes.
+    const auto offset = 3 * sizeof(uint32_t) + sizeof(uint32_t);
+    uint64_t actual = 0;
+    std::memcpy(&actual, valid.data() + offset, sizeof(actual));
+    REQUIRE(actual == dim);
+    auto invalid = valid;
+    const uint64_t wrong = dim + 1;
+    std::memcpy(invalid.data() + offset, &wrong, sizeof(wrong));
+    CHECK_THROWS(load(invalid));
+    invalid = valid;
+    const float bad_scale = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(
+        invalid.data() + offset + sizeof(actual) + sizeof(float), &bad_scale, sizeof(float));
+    CHECK_THROWS(load(invalid));
+    CHECK_THROWS(load(valid.substr(0, offset + sizeof(actual) + 4)));
+}
+
 TEST_CASE("External fused records keep published bytes across a partial supplement write",
           "[ut][external_supplement][HGraphRaBitQFusedDataCell]") {
     IndexCommonParam common;

@@ -23,6 +23,7 @@
 
 #include "common.h"
 #include "dense_duplicate_tracker.h"
+#include "fused_csr_graph.h"
 #include "graph_datacell_parameter.h"
 #include "graph_interface.h"
 #include "hash_types.h"
@@ -35,6 +36,8 @@
 namespace vsag {
 
 class PCATransformer;
+class GingerPcaProjection;
+class GingerPcaCodec;
 
 class HGraphRaBitQFusedDataCell final : public GraphInterface, public RabitQFusedInterface {
 public:
@@ -59,7 +62,30 @@ public:
                               const IndexCommonParam& common_param,
                               std::shared_ptr<FusedSupplementStorage> external_supplement = nullptr,
                               bool split_three_five = false,
-                              uint64_t pca_dim = 0);
+                              uint64_t pca_dim = 0,
+                              uint64_t csr_buffer_size = 0,
+                              bool ginger_pca = false);
+
+    [[nodiscard]] bool
+    UsesGingerCsr() const {
+        return csr_ != nullptr;
+    }
+
+    [[nodiscard]] uint64_t
+    CsrRowCount() const {
+        return csr_ ? csr_->RowCount() : 0;
+    }
+
+    [[nodiscard]] uint64_t
+    BufferedRowCount() const {
+        return csr_ ? csr_->BufferedRowCount() : 0;
+    }
+
+    void
+    FlushCsr();
+
+    void
+    MaybeFlushCsr();
     // Direct traversal consumes the physical filter layout. Codec-facing views use planes.
     bool
     UsesLanePacking() const override {
@@ -78,9 +104,21 @@ public:
     }
 
     [[nodiscard]] uint64_t
-    PcaModelBytes() const {
-        return pca_ ? sizeof(float) * dim_ * (pca_dim_ + 1) : 0;
+    PcaModelBytes() const;
+
+    [[nodiscard]] uint64_t
+    EstimatedRecordSize() const;
+
+    [[nodiscard]] uint64_t
+    EstimatedPcaModelBytes() const;
+
+    [[nodiscard]] bool
+    UsesGingerPca() const {
+        return ginger_pca_;
     }
+
+    [[nodiscard]] const GingerPcaCodec*
+    PcaCodec() const;
 
     [[nodiscard]] const uint8_t*
     PcaCode(InnerIdType id) const {
@@ -89,7 +127,12 @@ public:
 
     void
     PrefetchPca(InnerIdType id) const {
-        PrefetchRange(PcaCode(id), pca_dim_ + 2 * sizeof(float), 3);
+        // Both the record stride and the start of the PCA row are cache-line aligned.
+        constexpr uint64_t cache_line_size = 64;
+        const auto* row = PcaCode(id);
+        for (uint64_t offset = 0; offset < pca_code_size_; offset += cache_line_size) {
+            __builtin_prefetch(row + offset, 0, 3);
+        }
     }
 
     bool
@@ -137,10 +180,10 @@ public:
 
     // Each parallel publication task owns its scratch until the batch is complete.
     struct PcaWorkspace {
-        PcaWorkspace(uint64_t dim, Allocator* allocator)
-            : projected(dim, allocator),
-              navigation(dim + 2 * sizeof(float), allocator),
-              sq8(static_cast<int>(dim), allocator) {
+        PcaWorkspace(const HGraphRaBitQFusedDataCell& cell, Allocator* allocator)
+            : projected(cell.pca_dim_, allocator),
+              navigation(cell.pca_code_size_, allocator),
+              sq8(static_cast<int>(cell.pca_dim_), allocator) {
         }
 
         Vector<float> projected;
@@ -187,8 +230,17 @@ public:
     void
     PrefetchFusedCodes(InnerIdType id, bool include_supplement) const override;
 
+    [[nodiscard]] const GingerGraphOffsets*
+    CsrSearchOffsets() const {
+        return csr_ ? csr_->SearchOffsets() : nullptr;
+    }
+
     void
     PrefetchNodeHeader(InnerIdType id) const {
+        if (csr_) {
+            csr_->Prefetch(id);
+            return;
+        }
         constexpr uint64_t cache_line_size = 64;
         const auto* record = GetNodeRecord(id);
         for (uint64_t offset = 0; offset < one_bit_offset_; offset += cache_line_size) {
@@ -261,14 +313,23 @@ public:
     GetClusterId(const uint8_t* record) const;
 
     [[nodiscard]] NodeView
-    GetNodeView(InnerIdType id) const {
+    GetNodeView(InnerIdType id, Vector<InnerIdType>* scratch = nullptr) const {
         const auto* record = GetNodeRecord(id);
         uint32_t neighbor_count = 0;
         uint32_t cluster_id = 0;
-        std::memcpy(&neighbor_count, record, sizeof(neighbor_count));
+        const InnerIdType* neighbors = nullptr;
+        if (csr_) {
+            CHECK_ARGUMENT(scratch != nullptr, "compressed graph requires row scratch");
+            scratch->resize(maximum_degree_);
+            neighbor_count = csr_->Read(id, scratch->data());
+            neighbors = scratch->data();
+        } else {
+            std::memcpy(&neighbor_count, record, sizeof(neighbor_count));
+            neighbors = reinterpret_cast<const InnerIdType*>(record + neighbors_offset_);
+        }
         std::memcpy(&cluster_id, record + cluster_id_offset_, sizeof(cluster_id));
         return {record,
-                reinterpret_cast<const InnerIdType*>(record + neighbors_offset_),
+                neighbors,
                 record + one_bit_offset_,
                 GetSupplementCode(record),
                 neighbor_count,
@@ -403,6 +464,8 @@ private:
 
 private:
     std::unique_ptr<AlignedBlockLayout> storage_;
+    std::unique_ptr<FusedCsrGraph> csr_;
+    uint64_t csr_buffer_size_{0};
     std::shared_ptr<FusedSupplementStorage> external_supplement_;
     // Retain the last published bytes if a disk update fails after a partial write.
     // HGraph holds its global exclusive lock while replacing a published node.
@@ -422,6 +485,10 @@ private:
     // Optional, independent navigation code. The original split code is never projected.
     uint64_t pca_dim_{0};
     uint64_t pca_offset_{0};
+    uint64_t pca_code_size_{0};
+    bool ginger_pca_{false};
+    uint64_t requested_pca_dim_{0};
+    std::shared_ptr<GingerPcaProjection> ginger_projection_;
     std::shared_ptr<PCATransformer> pca_;
     std::string codec_model_;
     // Guards build-time block allocation and directory growth. Mutable HGraph searches hold the owning

@@ -22,6 +22,7 @@
 #include <limits>
 
 #include "attr/executor/executor.h"
+#include "datacell/ginger_pca_codec.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "hash_types.h"
 #include "impl/heap/standard_heap.h"
@@ -31,6 +32,7 @@
 #include "simd/rabitq_lane.h"
 #include "simd/rabitq_simd.h"
 #include "simd/sq8_local_simd.h"
+#include "utils/search_lock.h"
 #include "vsag/allocator.h"
 
 namespace vsag {
@@ -794,7 +796,16 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     const bool external = graph->HasExternalSupplement();
     const bool use_pca = projected_query != nullptr;
     uint32_t duplicate_pca_count = 0;
+    const auto* pca_codec = graph->PcaCodec();
+    Vector<uint8_t> packed_query(allocator);
+    if (use_pca and pca_codec != nullptr) {
+        packed_query.resize(GingerPcaCodec::QuerySize(graph->PcaDim()));
+        pca_codec->EncodeQuery(projected_query, packed_query.data());
+    }
     const auto pca_distance = [&](InnerIdType id) {
+        if (pca_codec != nullptr) {
+            return pca_codec->Distance(packed_query.data(), graph->PcaCode(id));
+        }
         return SQ8LocalComputeL2Sqr(projected_query, graph->PcaCode(id), graph->PcaDim());
     };
     if (use_pca) {
@@ -1060,6 +1071,8 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     uint32_t hops = 0;
     uint32_t distance_computations = 1;
     auto* reasoning = ctx == nullptr ? nullptr : ctx->reasoning_ctx;
+    const bool stable_pca = use_pca and SearchLockScope::IsNoLock();
+    const auto* csr_offsets = stable_pca ? graph->CsrSearchOffsets() : nullptr;
     InnerIdType last_prefetched_candidate = std::numeric_limits<InnerIdType>::max();
     const auto prefetch_next_candidate = [&]() {
         if (not candidate_set.HasNext()) {
@@ -1151,6 +1164,39 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         prefetch_next_candidate();
     };
 
+    // Preserve the order of candidate insertion, including ties. For CSR, wait
+    // for all four scores before resolving an offset and prefetching the row.
+    const auto score_pca_candidates = [&](const InnerIdType* ids, uint32_t count, bool compressed) {
+        distance_computations += count;
+        uint64_t i = 0;
+        if (pca_codec != nullptr) {
+            for (; i + 4 <= count; i += 4) {
+                const uint8_t* codes[4];
+                float distances[4];
+                for (uint32_t j = 0; j < 4; ++j) {
+                    codes[j] = graph->PcaCode(ids[i + j]);
+                }
+                pca_codec->DistanceBatch4(packed_query.data(), codes, distances);
+                for (uint32_t j = 0; j < 4; ++j) {
+                    candidate_set.Insert(ids[i + j], distances[j], true);
+                    if (not compressed) {
+                        prefetch_next_candidate();
+                    }
+                }
+                // Only the best remaining candidate needs a CSR row.
+                if (compressed) {
+                    prefetch_next_candidate();
+                }
+            }
+        }
+        for (; i < count; ++i) {
+            const auto id = ids[i];
+            candidate_set.Insert(id, pca_distance(id), true);
+            prefetch_next_candidate();
+        }
+    };
+
+    Vector<InnerIdType> csr_neighbors(allocator);
     Vector<InnerIdType> fresh_neighbors(allocator);
     Vector<uint8_t> fresh_allowed(allocator);
     while (candidate_set.HasNext() or filter.HasDeferred()) {
@@ -1187,12 +1233,62 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             }
             return candidate_set.Pop();
         }();
+        // Overlap the next offset lookup with decoding this row. Looking up
+        // the byte range immediately would stall on a cold offset block.
+        if (csr_offsets != nullptr) {
+            if (candidate_set.HasNext()) {
+                csr_offsets->Prefetch(candidate_set.NextId());
+            }
+        } else if (use_pca) {
+            prefetch_next_candidate();
+        }
         MaybeSharedLock node_lock(neighbors_mutex, current_id);
-        const auto current_node = graph->GetNodeView(current_id);
+        const auto current_node = graph->GetNodeView(current_id, &csr_neighbors);
+        if (csr_offsets != nullptr) {
+            prefetch_next_candidate();
+        }
         const auto neighbor_count = recovering ? 1U : current_node.neighbor_count;
         CHECK_ARGUMENT(neighbor_count <= graph->MaximumDegree(),
                        "corrupt fused graph neighbor count");
         const auto* neighbors = recovering ? &current_id : current_node.neighbors;
+        if constexpr (not filtered) {
+            if (stable_pca and share_candidates and reasoning == nullptr) {
+                // Under the no-mutation contract, the publication limit is stable
+                // across the entire row. Inline edges remain in the graph and
+                // are unsorted, so check each ID and write to separate scratch.
+                if (csr_offsets == nullptr) {
+                    const auto total = graph->TotalCount();
+                    fresh_neighbors.resize(graph->MaximumDegree());
+                    uint32_t kept = 0;
+                    for (uint32_t i = 0; i < neighbor_count; ++i) {
+                        const auto id = neighbors[i];
+                        if (id < total and not visited_list->TestAndSet(id)) {
+                            graph->PrefetchPca(id);
+                            fresh_neighbors[kept++] = id;
+                        }
+                    }
+                    score_pca_candidates(fresh_neighbors.data(), kept, false);
+                    continue;
+                }
+                // The decoded row is sorted and belongs to this query. Clip any
+                // unpublished suffix once, then compact fresh IDs in place.
+                const auto total = graph->TotalCount();
+                auto valid = neighbor_count;
+                if (valid != 0 and neighbors[valid - 1] >= total) {
+                    valid = std::lower_bound(neighbors, neighbors + valid, total) - neighbors;
+                }
+                uint32_t kept = 0;
+                for (uint32_t i = 0; i < valid; ++i) {
+                    const auto id = neighbors[i];
+                    if (not visited_list->TestAndSet(id)) {
+                        graph->PrefetchPca(id);
+                        csr_neighbors[kept++] = id;
+                    }
+                }
+                score_pca_candidates(csr_neighbors.data(), kept, true);
+                continue;
+            }
+        }
         fresh_neighbors.clear();
         fresh_neighbors.reserve(neighbor_count);
         if constexpr (filtered) {
@@ -1221,6 +1317,14 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             }
         }
         if (use_pca) {
+            if constexpr (not filtered) {
+                // Plain external KNN keeps its ef survivors in candidate_set alone. PCA
+                // provides neither a saved bound nor an IP hint. Preserve insertion order.
+                if (share_candidates and reasoning == nullptr) {
+                    score_pca_candidates(fresh_neighbors.data(), fresh_neighbors.size(), false);
+                    continue;
+                }
+            }
             for (uint64_t i = 0; i < fresh_neighbors.size(); ++i) {
                 const auto id = fresh_neighbors[i];
                 process_scored_node(id,
@@ -1978,6 +2082,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     }();
     const auto prefetch_codes_l1 = [&graph](InnerIdType id) { graph->PrefetchFusedFilter(id); };
     const auto prefetch_graph_l2 = [&graph](InnerIdType id) { graph->PrefetchNodeHeader(id); };
+    Vector<InnerIdType> csr_neighbors(allocator);
 
     while (candidate_set.HasNext() or filter.HasDeferred()) {
         const bool recovering = filtered and not candidate_set.HasNext();
@@ -2012,7 +2117,7 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             return candidate_set.Pop();
         }();
         MaybeSharedLock node_lock(neighbors_mutex, current_id);
-        const auto node = graph->GetNodeView(current_id);
+        const auto node = graph->GetNodeView(current_id, &csr_neighbors);
         const auto neighbor_count = recovering ? 1U : node.neighbor_count;
         CHECK_ARGUMENT(neighbor_count <= graph->MaximumDegree(),
                        "corrupt fused graph neighbor count");

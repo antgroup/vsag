@@ -212,7 +212,9 @@ HGraph::HGraph(const HGraphParameterPtr& hgraph_param, const vsag::IndexCommonPa
             common_param,
             hgraph_param->external_fused_supplement ? split_codes : nullptr,
             split_codes->FusedFilterBits() == 3 and split_codes->FusedSupplementBits() == 5,
-            hgraph_param->rabitq_fused_pca_dim);
+            hgraph_param->rabitq_fused_pca_dim,
+            hgraph_param->fused_ginger_csr ? hgraph_param->fused_csr_buffer_size : 0,
+            hgraph_param->fused_pca_ginger);
         split_codes->AttachFusedCodeStorage(rabitq_fused_datacell_.get());
         this->bottom_graph_ = rabitq_fused_datacell_;
     } else {
@@ -540,9 +542,16 @@ HGraph::EstimateMemory(uint64_t num_elements) const {
     };
 
     if (this->rabitq_fused_datacell_ != nullptr) {
-        const auto fused_memory = this->rabitq_fused_datacell_->RecordSize() * element_count;
+        const auto fused_memory =
+            this->rabitq_fused_datacell_->EstimatedRecordSize() * element_count;
         estimate_memory += block_memory_ceil(fused_memory, block_size);
-        estimate_memory += rabitq_fused_datacell_->PcaModelBytes();
+        estimate_memory += rabitq_fused_datacell_->EstimatedPcaModelBytes();
+        if (rabitq_fused_datacell_->UsesGingerCsr()) {
+            // Conservative upper bound before graph construction. Actual usage depends on gaps.
+            const auto degree = static_cast<uint64_t>(bottom_graph_->MaximumDegree());
+            estimate_memory +=
+                (element_count + 1) * sizeof(uint64_t) + element_count * (10 + 5 * degree);
+        }
         if (rabitq_fused_datacell_->HasMemorySupplement()) {
             estimate_memory += block_memory_ceil(
                 element_count * rabitq_fused_datacell_->FusedSupplementCodeSize(), block_size);
@@ -931,6 +940,10 @@ HGraph::SetImmutable() {
     }
     std::scoped_lock<std::shared_mutex> add_lock(this->add_mutex_);
     std::scoped_lock<std::shared_mutex> wlock(this->global_mutex_);
+    if (rabitq_fused_datacell_ && rabitq_fused_datacell_->UsesGingerCsr()) {
+        rabitq_fused_datacell_->FlushCsr();
+        mark_memory_usage_dirty();
+    }
     auto empty_mutex = std::make_shared<EmptyMutex>();
     this->searcher_->SetMutexArray(empty_mutex);
     this->parallel_searcher_->SetMutexArray(empty_mutex);
@@ -1205,8 +1218,10 @@ HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) 
         Vector<InnerIdType> neighbors(allocator_);
         this->bottom_graph_->GetNeighbors(inner_id, neighbors);
         for (auto neighbor_inner_id : neighbors) {
-            // don't compare with itself
-            if (neighbor_inner_id == inner_id) {
+            // A removed row can still be linked after its label is reused.
+            // Resolving that label would compare against a different vector.
+            if (neighbor_inner_id == inner_id or
+                (delete_count_.load() > 0 and label_table_->IsRemoved(neighbor_inner_id))) {
                 continue;
             }
 

@@ -1,0 +1,219 @@
+// Copyright 2024-present the vsag project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "ginger_pca_codec.h"
+
+#include <algorithm>
+#include <array>
+#include <catch2/catch_approx.hpp>
+#include <cmath>
+#include <cstring>
+#include <future>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <vector>
+
+#include "impl/allocator/safe_allocator.h"
+#include "unittest.h"
+#include "vsag_exception.h"
+
+namespace vsag {
+namespace {
+
+float
+ReadFloat(const uint8_t* data) {
+    float value;
+    std::memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+float
+ReferenceDot(const uint8_t* query, const uint8_t* base, uint64_t dim) {
+    constexpr int CENTROIDS[] = {
+        6, 18, 31, 44, 58, 75, 96, 127, -6, -18, -31, -44, -58, -75, -96, -127};
+    int64_t dot = 0;
+    for (uint64_t i = 0; i < dim; ++i) {
+        const auto index = (base[8 + i / 2] >> (4 * (i % 2))) & 15;
+        const auto q = query[8 + i / 2 + (i % 2) * ((dim + 1) / 2)];
+        dot += CENTROIDS[index] * (q < 128 ? int(q) : int(q) - 256);
+    }
+    return static_cast<float>(dot) * ReadFloat(base + 4) * ReadFloat(query + 4);
+}
+
+}  // namespace
+
+TEST_CASE("Ginger navigation uses the rotated 4-bit codebook and asymmetric int8 queries",
+          "[ut][datacell][ginger_pca_codec]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    REQUIRE_THROWS_AS(GingerPcaCodec(allocator.get(), 0), VsagException);
+    CHECK(GingerPcaCodec::CodeSize(240) == 128);
+    CHECK(GingerPcaCodec::CodeSize(368) == 192);
+
+    // Seed 0 flips coordinates 0 and 3. The unnormalized Hadamard transform is
+    // [26, 2, -2, -10, -26, 6, 6, -10], then divided by sqrt(204).
+    const float input[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    GingerPcaCodec codec(allocator.get(), 8);
+    uint8_t base[GingerPcaCodec::CodeSize(8)];
+    uint8_t query[GingerPcaCodec::QuerySize(8)];
+    codec.Encode(input, base);
+    codec.EncodeQuery(input, query);
+    const uint8_t packed[] = {0x05, 0xa8, 0x1d, 0xa1};
+    const int8_t deinterleaved[] = {127, -10, -127, 29, 10, -49, 29, -49};
+    CHECK(std::memcmp(base + 8, packed, sizeof(packed)) == 0);
+    CHECK(std::memcmp(query + 8, deinterleaved, sizeof(deinterleaved)) == 0);
+    CHECK(ReadFloat(base) == 204);
+    CHECK(ReadFloat(query) == 204);
+    CHECK(ReadFloat(base + 4) == Catch::Approx(1.0047848 * std::sqrt(204.0 / 13892)));
+    CHECK(ReadFloat(query + 4) == Catch::Approx(std::sqrt(204.0 / 38942)));
+
+    // Prefixes for [1, ..., dim] computed independently by Gaussian QR followed
+    // by the column-major X * Q mix, before packing adjacent nibbles.
+    const auto check_rotation = [&](uint64_t dim, const std::vector<uint8_t>& prefix) {
+        CAPTURE(dim);
+        GingerPcaCodec mixed(allocator.get(), dim);
+        std::vector<float> v(dim);
+        std::iota(v.begin(), v.end(), 1.0F);
+        std::vector<uint8_t> code(mixed.CodeSize(dim));
+        mixed.Encode(v.data(), code.data());
+        CHECK(std::equal(prefix.begin(), prefix.end(), code.begin() + 8));
+    };
+    check_rotation(3, {0x09, 0x05});
+    check_rotation(240, {0xba, 0x59, 0xb2, 0x25, 0x55, 0x3a, 0xb1, 0x21});
+    check_rotation(368, {0xab, 0x2d, 0x03, 0x32, 0x31, 0xac, 0x59, 0x98});
+}
+
+TEST_CASE("Ginger navigation dot and L2 agree with unpacked coordinates for unaligned rows",
+          "[ut][datacell][ginger_pca_codec]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    std::mt19937 rng(123);
+    for (uint64_t dim : {1, 12, 62, 63, 64, 65, 128, 192, 240, 320, 368, 512, 769, 1024}) {
+        CAPTURE(dim);
+        GingerPcaCodec codec(allocator.get(), dim);
+        std::vector<float> v(dim);
+        const auto generate = [&]() {
+            for (auto& value : v) {
+                value = static_cast<float>(rng() % 201) - 100;
+            }
+        };
+        generate();
+        std::vector<uint8_t> q(codec.QuerySize(dim) + 2, 0xa5);
+        auto* query = q.data() + 1;
+        codec.EncodeQuery(v.data(), query);
+        CHECK(q.front() == 0xa5);
+        CHECK(q.back() == 0xa5);
+        std::array<std::vector<uint8_t>, 4> rows;
+        const uint8_t* bases[4];
+        for (uint64_t i = 0; i < 4; ++i) {
+            if (i != 0) {
+                generate();
+            }
+            if (i == 3) {
+                std::fill(v.begin(), v.end(), 0.0F);
+            }
+            rows[i].resize(codec.CodeSize(dim) + 2, 0x5a);
+            bases[i] = rows[i].data() + 1;
+            codec.Encode(v.data(), rows[i].data() + 1);
+            CHECK(rows[i].front() == 0x5a);
+            CHECK(rows[i].back() == 0x5a);
+        }
+        float dots[4], distances[4];
+        codec.DotBatch4(query, bases, dots);
+        codec.DistanceBatch4(query, bases, distances);
+        for (uint64_t i = 0; i < 4; ++i) {
+            CAPTURE(i);
+            const float dot = ReferenceDot(query, bases[i], dim);
+            const float distance = ReadFloat(bases[i]) - 2 * dot + ReadFloat(query);
+            // The norm terms can almost cancel for a self-comparison. Allow
+            // a few ulps of the operands for fused and reordered arithmetic.
+            const auto tolerance = 4 * std::numeric_limits<float>::epsilon() *
+                                   (ReadFloat(bases[i]) + ReadFloat(query));
+            CHECK(dots[i] == Catch::Approx(dot));
+            CHECK(distances[i] == Catch::Approx(distance).margin(tolerance));
+            CHECK(codec.Dot(query, bases[i]) == Catch::Approx(dots[i]));
+            CHECK(codec.Distance(query, bases[i]) == Catch::Approx(distances[i]).margin(tolerance));
+        }
+        CHECK(distances[3] == ReadFloat(query));
+        codec.EncodeQuery(v.data(), query);  // zero query
+        CHECK(codec.Distance(query, bases[0]) == ReadFloat(bases[0]));
+        CHECK(codec.Distance(query, bases[3]) == 0.0F);
+    }
+}
+
+TEST_CASE("Ginger projection uses unrotated axes and full signed dot products",
+          "[ut][datacell][ginger_pca_codec]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    for (const uint64_t dim : {5, 63, 65, 240, 368, 960, 1024, 133200}) {
+        CAPTURE(dim);
+        GingerPcaCodec codec(allocator.get(), dim);
+        std::vector<float> input(dim, 127);
+        std::vector<uint8_t> query(codec.QuerySize(dim));
+        codec.EncodeProjectionQuery(input.data(), dim, query.data());
+        std::array<std::vector<uint8_t>, 4> rows;
+        const uint8_t* bases[4];
+        const float levels[] = {6, -18, 31, -44, 58, -75, 96, -127};
+        for (uint64_t b = 0; b < 4; ++b) {
+            for (uint64_t i = 0; i < dim; ++i) {
+                input[i] = b == 0 ? 127 : b == 1 ? -127 : b == 2 ? 0 : levels[i % 8];
+            }
+            input.back() = b == 3 ? -127 : input.back();
+            rows[b].resize(codec.CodeSize(dim));
+            codec.EncodeAxis(input.data(), dim, rows[b].data());
+            bases[b] = rows[b].data();
+        }
+        float dots[4];
+        codec.DotBatch4(query.data(), bases, dots);
+        const float upper = static_cast<float>(dim * 127 * 127);
+        CHECK(dots[0] == upper);
+        CHECK(dots[1] == -upper);
+        CHECK(dots[2] == 0);
+        const double sum = std::accumulate(input.begin(), input.end(), 0.0);
+        CHECK(dots[3] == static_cast<float>(sum * 127));
+        std::fill(input.begin(), input.end(), 0);
+        codec.EncodeProjectionQuery(input.data(), dim, query.data());
+        CHECK(codec.Dot(query.data(), bases[0]) == 0);
+    }
+
+    const float axis[] = {0, 12, -12, 127, -127};
+    const float input[] = {127, -1, 3, 2, -2};
+    uint8_t packed[GingerPcaCodec::CodeSize(5)], query[GingerPcaCodec::QuerySize(5)];
+    GingerPcaCodec::EncodeAxis(axis, 5, packed);
+    GingerPcaCodec::EncodeProjectionQuery(input, 5, query);
+    // Ties prefer the first centroid, including positive six at zero.
+    CHECK(GingerPcaCodec(allocator.get(), 5).Dot(query, packed) == 1246);
+    const float invalid[] = {1.0F, std::numeric_limits<float>::quiet_NaN()};
+    REQUIRE_THROWS_AS(GingerPcaCodec::EncodeProjectionQuery(invalid, 2, query), VsagException);
+}
+
+TEST_CASE("Ginger PCA navigation encodes deterministically across simultaneous readers",
+          "[ut][datacell][ginger_pca_codec]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t DIM = 240;
+    GingerPcaCodec codec(allocator.get(), DIM);
+    std::vector<float> input(DIM);
+    std::iota(input.begin(), input.end(), -100.0F);
+    const auto encode = [&]() {
+        std::vector<uint8_t> bytes(codec.CodeSize(DIM) + codec.QuerySize(DIM));
+        codec.Encode(input.data(), bytes.data());
+        codec.EncodeQuery(input.data(), bytes.data() + codec.CodeSize(DIM));
+        return bytes;
+    };
+    auto first = std::async(std::launch::async, encode);
+    auto second = std::async(std::launch::async, encode);
+    const auto expected = encode();
+    CHECK(first.get() == expected);
+    CHECK(second.get() == expected);
+}
+
+}  // namespace vsag

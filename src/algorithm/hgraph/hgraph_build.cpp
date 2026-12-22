@@ -187,7 +187,7 @@ wait_all_futures(std::vector<std::future<void>>& futures) {
 void
 HGraph::Train(const DatasetPtr& base) {
     this->check_fused_mutation_supported("Train");
-    this->train_codes_with_dataset(this->sample_train_dataset(base));
+    this->train_codes_with_dataset(this->sample_train_dataset(base), base);
 }
 
 DatasetPtr
@@ -203,7 +203,7 @@ HGraph::sample_train_dataset(const DatasetPtr& base) const {
 }
 
 void
-HGraph::train_codes_with_dataset(const DatasetPtr& train_data) {
+HGraph::train_codes_with_dataset(const DatasetPtr& train_data, const DatasetPtr& full_data) {
     const auto* data_ptr = get_data(train_data);
     this->basic_flatten_codes_->Train(data_ptr, train_data->GetNumElements());
     if (rabitq_fused_datacell_ != nullptr) {
@@ -216,7 +216,13 @@ HGraph::train_codes_with_dataset(const DatasetPtr& train_data) {
             count,
             K_FUSED_CLUSTER_COUNT,
             std::static_pointer_cast<HGraphParameter>(create_param_ptr_)->fused_use_e_means);
-        rabitq_fused_datacell_->TrainPca(sample, count);
+        if (rabitq_fused_datacell_->UsesGingerPca()) {
+            // PCA uses all training rows. Keep the RaBitQ training sample unchanged.
+            rabitq_fused_datacell_->TrainPca(full_data->GetFloat32Vectors(),
+                                             full_data->GetNumElements());
+        } else {
+            rabitq_fused_datacell_->TrainPca(sample, count);
+        }
         rabitq_fused_datacell_->SetCodecModel(rabitq_split_codes_->ExportFusedCodec());
     }
     if (has_precise_reorder()) {
@@ -276,6 +282,10 @@ HGraph::Build(const DatasetPtr& data) {
     }
     if (use_elp_optimizer_) {
         elp_optimize();
+    }
+    if (rabitq_fused_datacell_ && rabitq_fused_datacell_->UsesGingerCsr()) {
+        rabitq_fused_datacell_->FlushCsr();
+        mark_memory_usage_dirty();
     }
     if (this->mci_parameters_.enabled and
         (using_build_cache or graph_type_ != GRAPH_TYPE_VALUE_NSW)) {
@@ -383,7 +393,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
 
     bool defer_persistent_codes = temporary_sq8_build_data != nullptr;
     if (not defer_persistent_codes or this->rabitq_fused_datacell_ != nullptr) {
-        this->train_codes_with_dataset(this->sample_train_dataset(data));
+        this->train_codes_with_dataset(this->sample_train_dataset(data), data);
     }
     // Validate every encoding before publishing IDs, and retain it for the actual code write.
     auto fused_codes = this->prepare_fused_codes(data);
@@ -499,7 +509,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                 std::optional<HGraphRaBitQFusedDataCell::PcaWorkspace> workspace;
                 const auto dim = this->rabitq_fused_datacell_->PcaDim();
                 if (fused_codes != nullptr and dim != 0) {
-                    workspace.emplace(dim, allocator_);
+                    workspace.emplace(*this->rabitq_fused_datacell_, allocator_);
                 }
                 for (uint64_t i = begin; i < end; ++i) {
                     if (fused_codes != nullptr) {
@@ -679,7 +689,7 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         build_data.reset();
         temporary_sq8_build_data.reset();
         if (this->rabitq_fused_datacell_ == nullptr) {
-            this->train_codes_with_dataset(this->sample_train_dataset(data));
+            this->train_codes_with_dataset(this->sample_train_dataset(data), data);
         }
         if (this->using_dedup_storage()) {
             materialize_storage();
@@ -700,16 +710,24 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
 
 std::vector<int64_t>
 HGraph::Add(const DatasetPtr& data) {
+    // Only compact after the whole batch (including reverse-edge repairs) has finished.
+    const auto finish = [this](std::vector<int64_t> failed) {
+        if (rabitq_fused_datacell_ && rabitq_fused_datacell_->UsesGingerCsr()) {
+            rabitq_fused_datacell_->MaybeFlushCsr();
+            mark_memory_usage_dirty();
+        }
+        return failed;
+    };
     if (graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
         std::unique_lock<std::mutex> initial_build_lock(pipnn_initial_build_mutex_);
         if (this->total_count_.load() == 0) {
             return this->Build(data);
         }
         if (pipnn_add_) {
-            return pipnn_add_->Add(*this, data);
+            return finish(pipnn_add_->Add(*this, data));
         }
     }
-    return this->add_impl(data);
+    return finish(this->add_impl(data));
 }
 
 std::vector<int64_t>
@@ -935,7 +953,7 @@ HGraph::prepare_add_context(const DatasetPtr& data) {
                 context.train_data = data;
             } else {
                 context.train_data = this->sample_train_dataset(data);
-                this->train_codes_with_dataset(context.train_data);
+                this->train_codes_with_dataset(context.train_data, data);
             }
         }
     }

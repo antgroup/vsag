@@ -136,10 +136,11 @@ int main() {
 
 | 删除模式 | 所需构建配置 | 存储回收与快照行为 |
 | --- | --- | --- |
-| `RemoveMode::MARK_REMOVE`（默认） | 无需额外开关（`hgraph` 的 `support_remove: true` 配合 `remove_flag_bit` 在图边记录中启用节点删除版本位）。 | 在标签表中写入内存墓碑，检索时自动跳过，不释放底层存储。常规（非 MCI）`hgraph` 的墓碑仅保存在内存中，**不会**随序列化快照持久化。 |
+| `RemoveMode::MARK_REMOVE`（默认） | 无需额外开关（`hgraph` 的 `support_remove: true` 配合 `remove_flag_bit` 在图边记录中启用节点删除版本位）。 | 查询跳过已标记的 ID，底层存储仍然保留。启用 MCI 或 `"ginger_csr"` 的 HGraph 快照会保存删除标记。 |
 | `RemoveMode::FORCE_REMOVE` | `hgraph` 需开启 `"support_force_remove": true`；`brute_force`（未开启 `use_attribute_filter`）无需额外开关。 | 物理移除向量、修复 `hgraph` 邻居边并收缩尾部槽位，删除状态可随快照持久化；执行时持有独占写锁，建议离线或低峰期批量调用。 |
 
-- **`hgraph` 上 `MARK_REMOVE` 的快照注意事项**：常规 `hgraph` 的 `MARK_REMOVE` 墓碑仅驻留内存，序列化并重新加载后被标记的 ID 会重新变为可检索状态（且已升级为图阶段的通用 `lazy` HGraph 在存在墓碑时会拒绝 `Serialize` 与 `Clone`）。若删除结果必须跨快照保留并回收内存，请开启 `"support_force_remove": true` 并使用 `RemoveMode::FORCE_REMOVE`，或在保存前用存活数据重建、加载后重放删除列表。
+- **采用 [Ginger CSR](../quantization/rabitq_split.md#ginger-csr) 的融合 HGraph** 即使关闭 MCI 也会保存删除标记。重载后查询仍会排除已删除的 ID。如果索引可写，可以调用 `Add` 为新向量复用该 ID。此后只有新向量能以该 ID 出现在结果中。
+- **未启用 MCI 且未使用 Ginger CSR 的 HGraph** 仅在内存中记录删除标记，保存并重载后仍可能检索到已删除的 ID。可在保存前用存活数据重建索引，或在加载后重新执行删除。支持物理删除的配置也可开启 `support_force_remove: true` 并使用 `RemoveMode::FORCE_REMOVE`。融合 HGraph 不支持物理删除。通用 `lazy` 索引升级为 HGraph 后，若仍有删除标记，会拒绝 `Serialize` 与 `Clone`。
 - **其他索引的删除规则**：`ivf`、`pyramid`、`warp` 与 `sindi` 仅支持 `MARK_REMOVE`（其中 `ivf` 禁止删除分区中心点 medoid ID）。`lazy_hgraph` 在平坦阶段固定执行物理 `FORCE_REMOVE` 以免后续升图混入墓碑，升级为 `hgraph` 后按传入的 `mode` 执行。
 
 ### 原地更新向量、ID 与属性

@@ -158,7 +158,7 @@ Build options belong inside `index_param`. Common fields (`dtype`, `metric_type`
 | `build_by_base` | bool | `false` | Build the graph using base codes instead of precise codes when `use_reorder: true`. |
 | `ignore_reorder` | bool | `false` | Keep precise codes stored on disk or RAM, but skip reading them during search. |
 | `store_raw_vector` | bool | `false` | Retain raw unquantized input vectors alongside quantized storage. |
-| `train_sample_count` | int | `65536` | Maximum vectors sampled for quantizer training (`>= 512` when set explicitly). |
+| `train_sample_count` | int | `65536` | Maximum vectors sampled for quantizer training (`>= 512` when set explicitly). Ginger PCA trains on the entire HGraph training input. |
 | `base_io_type`, `precise_io_type`, `graph_io_type`, `raw_vector_io_type` | string | `"block_memory_io"` | Storage backend per component: `block_memory_io`, `memory_io`, `buffer_io`, `async_io`, `uring_io`, or `mmap_io` (`precise_io_type` also accepts `user_defined_io`). |
 | `base_file_path`, `precise_file_path`, `graph_file_path`, `raw_vector_file_path` | string | `"./default_file_path"` | Backing file path when the matching `*_io_type` uses disk storage; see [Disk-Backed Search](../scenarios/disk_search.md). |
 | `base_direct_read`, `precise_direct_read` | bool | `false` | Open `uring_io` backing files with direct I/O instead of the OS page cache. |
@@ -193,7 +193,7 @@ For `fast_encode_rabitq`, `fast_encode_rabitq_rounds`, and `rabitq_fused_*`, see
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `use_attribute_filter` | bool | `false` | Build attribute inverted lists for structured filter pushdown; see [Filtering and Hybrid Search](../advanced/filtered_search.md). |
-| `support_remove` | bool | `false` | Enable per-node version bits in graph edge records for delete tracking (does not persist `MARK_REMOVE` tombstones across snapshots). |
+| `support_remove` | bool | `false` | Enable per-node version bits in graph edge records for delete tracking. Snapshot persistence of marked deletions depends on the graph layout. |
 | `remove_flag_bit` | uint32 | `8` | Bit offset of the delete marker inside graph records; keep unchanged when reloading snapshots. |
 | `support_force_remove` | bool | `false` | Enable `RemoveMode::FORCE_REMOVE` physical deletion and graph repair. |
 | `support_duplicate` | bool | `false` | Group identical or near-duplicate vectors under one graph node while preserving distinct IDs. |
@@ -270,7 +270,7 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 - **Degree and build-beam bounds**: `max_degree` must lie in `[4, max(dim, 128)]`, and `ef_construction` must lie in `[max_degree, max(1000, 100 * max_degree)]`.
 - **Duplicate IDs are skipped, not overwritten**: `Build` and `Add` ignore any ID already in the index (or repeated in the same call) and return it in the failed-IDs list. Use `UpdateVector` or `Remove` then `Add` to replace a vector.
 - **Freeze read-only indexes with `SetImmutable()`**: calling `SetImmutable()` permanently disables mutations (`Add`, `Remove`, `Update*`, `Tune`) and drops per-node search locks; it is required before using `search_no_lock: true` with `external_supplement`.
-- **Marked deletions do not survive snapshots**: in ordinary (non-MCI) HGraph, `Remove(..., RemoveMode::MARK_REMOVE)` keeps deletion markers in memory only, even with `support_remove: true`, so saving and reloading can make marked IDs searchable again (and promoted generic `lazy` HGraph rejects `Serialize` and `Clone` with `UNSUPPORTED_INDEX_OPERATION` when marked deletions exist). Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` (`support_force_remove: true`).
+- **Check deletion persistence before saving.** HGraph with [Ginger CSR](../quantization/rabitq_split.md#ginger-csr) preserves `RemoveMode::MARK_REMOVE` across snapshots. After loading a mutable index, you can reuse a deleted external ID with `Add`. Without MCI or Ginger CSR, HGraph keeps deletion markers only in memory, even with `support_remove: true`. Marked IDs may reappear after loading. Rebuild from live rows before saving, reapply deletions after loading, or use `RemoveMode::FORCE_REMOVE` where supported. A promoted generic `lazy` HGraph with marked deletions rejects `Serialize` and `Clone` with `UNSUPPORTED_INDEX_OPERATION`.
 - **`SerializeStreaming` / `Index::Load` exclusions**: streaming serialization is unsupported when `use_mci: true` or `pipnn_incremental_add: true`; use `Serialize` / `Deserialize` (or `save` / `load` in `pyvsag`).
 - **Distinct disk paths**: disk IO backends default to `"./default_file_path"`; always set unique `*_file_path` paths per index and component to avoid overwriting files.
 
@@ -318,16 +318,21 @@ If the sample is empty, fewer than three quarters of the sampled rows are full, 
 
 ### Fused RaBitQ with MCI selectivity routing
 
-**[Experimental]** `rabitq_fused_datacell: true` packs the flat in-memory bottom graph and RaBitQ `x+y` split codes (`x` in `[1, 4]`, `x + y <= 8`, `rabitq_pca_dim: 0`, `l2` or `ip` only) into cache-aligned records for read-only indexes (post-build mutations and `Tune` are unsupported). Pairing inline fused HGraph (or standard HGraph) with `use_mci: true` builds a Maximal Clique Index companion: ID-filtered KNN queries with `ValidRatio() < hgraph_valid_ratio_threshold` route to MCI, whereas wider predicates stay on HGraph or the `0.02` fused scan fallback. See [RaBitQ x+y Split](../quantization/rabitq_split.md) and [HGraph MCI Companion](hgraph_mci_companion.md).
+**[Experimental]** `rabitq_fused_datacell: true` enables a flat in-memory bottom graph with RaBitQ `x+y` split codes (`x` in `[1, 4]`, `x + y <= 8`, `rabitq_pca_dim: 0`, `l2` or `ip` only). By default, cache-aligned records hold neighbors alongside the codes. You can store the neighbors separately in [compressed sparse row format](../quantization/rabitq_split.md#ginger-csr). Fused indexes do not support `Tune`.
+
+With standard HGraph or `rabitq_fused_layout: "inline"`, set `use_mci: true` to build a Maximal Clique Index companion. ID-filtered KNN queries with `ValidRatio() < hgraph_valid_ratio_threshold` route to MCI. Wider predicates stay on HGraph or use the `0.02` fused scan fallback. See [RaBitQ x+y Split](../quantization/rabitq_split.md) and [HGraph MCI Companion](hgraph_mci_companion.md).
 
 #### Fused RaBitQ and MCI build parameters (`index_param`)
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `rabitq_fused_datacell` | bool | `false` | Fuse flat in-memory bottom-graph neighbors and RaBitQ `x+y` split codes (`l2` / `ip`, read-only). |
+| `rabitq_fused_datacell` | bool | `false` | Enable the fused in-memory bottom graph with RaBitQ `x+y` split codes (`l2` / `ip`). |
 | `rabitq_fused_train_type` | string | `"kmeans"` | Fused centroid trainer: `"kmeans"` or `"e_means"` (requires `rabitq_fused_datacell: true`). |
-| `rabitq_fused_layout` | string | `"inline"` | `"inline"` or `"external_supplement"` (keeps graph + filter bits in RAM and supplement codes separate; requires `use_mci: false`). |
-| `rabitq_fused_pca_dim` | int | `0` | Set a dimension from `1` to `dim - 1` for [bottom-layer PCA navigation](../quantization/rabitq_split.md#pca-navigation). Requires FP32, L2, PiPNN Alpha-CNG and `"external_supplement"`. Zero disables it. |
+| `rabitq_fused_layout` | string | `"inline"` | Store supplement codes with filter codes (`"inline"`) or separately (`"external_supplement"`). The latter requires `use_mci: false`. |
+| `rabitq_fused_graph_storage` | string | `"inline"` | Store neighbors with filter codes (`"inline"`) or in a separate [compressed graph](../quantization/rabitq_split.md#ginger-csr) (`"ginger_csr"`). Requires `rabitq_fused_datacell: true`. |
+| `rabitq_fused_csr_buffer_size` | uint64 | `4096` | Positive merge threshold in distinct pending rows for `"ginger_csr"`. Set `1` to merge after each `Add` batch with pending rows. Each full merge blocks adjacency reads and needs temporary memory. |
+| `rabitq_fused_pca_type` | string | `"sq8_local"` | Choose SQ8 Local or `"ginger"` for [bottom-layer PCA navigation](../quantization/rabitq_split.md#pca-navigation). PCA requires FP32, L2, PiPNN Alpha-CNG and `"external_supplement"`. |
+| `rabitq_fused_pca_dim` | int | `0` | Set `1` through `dim - 1` to fix the navigation dimension. Omitting it or setting `0` disables PCA for `"sq8_local"` and selects the dimension automatically for `"ginger"`. |
 | `fast_encode_rabitq` | bool | `true` | Use the fast coordinate-refinement encoder for multi-bit RaBitQ (`false` uses exact encoding). |
 | `fast_encode_rabitq_rounds` | int | `6` | Coordinate-refinement rounds for `fast_encode_rabitq`, in `[1, 32]`. |
 | `use_mci` | bool | `false` | Build the MCI clique companion (setting any positive `mci_*` build key also enables MCI). |

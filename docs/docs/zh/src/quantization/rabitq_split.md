@@ -210,14 +210,17 @@ int main() {
 
 ### 图与拆分编码融合布局（`rabitq_fused_*`）`[Experimental]`
 
-在 [HGraph](../indexes/hgraph.md) 与 [Pyramid](../indexes/pyramid.md) 上，可显式开启融合布局，将底层图（或根图）邻接表与拆分 RaBitQ 编码并入 64 字节对齐的同一记录，使单次缓存行预取同时加载邻居 ID 与过滤位：
+[HGraph](../indexes/hgraph.md) 与 [Pyramid](../indexes/pyramid.md) 可将拆分 RaBitQ 编码存入 64 字节对齐的融合记录。每条记录默认还包含一个节点的邻接表，分别对应 HGraph 的底层图和 Pyramid 的根图。HGraph 也可以单独存储邻接表。
 
 | 参数 | 所在位置 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `rabitq_fused_datacell` | `index_param` | bool | `false` | `[Experimental]` 在 `hgraph` 或 `pyramid` 上启用图与拆分 RaBitQ 融合存储。 |
-| `rabitq_fused_layout` | `index_param` | string | `"inline"`（`hgraph`）、`"external_supplement"`（`pyramid`） | `[Experimental]` `"inline"` 将邻居、`x` 位与 `y` 位同存于内存（仅 `hgraph`）；`"external_supplement"` 将 `y` 位外置到内存或磁盘。 |
+| `rabitq_fused_layout` | `index_param` | string | `"inline"`（`hgraph`）、`"external_supplement"`（`pyramid`） | `[Experimental]` `"inline"` 将 `x` 位与 `y` 位同存于内存（仅 `hgraph`）。`"external_supplement"` 将 `y` 位单独存放在内存或磁盘。 |
+| `rabitq_fused_graph_storage` | `index_param` | string | `"inline"` | `[Experimental]` 仅融合 HGraph 可选。邻居可与过滤码内联存储，或单独存为压缩邻接表（`"ginger_csr"`）。 |
+| `rabitq_fused_csr_buffer_size` | `index_param` | uint64 | `4096` | `[Experimental]` 合并阈值，按待更新的不同邻接行数计，取正整数。需设置 `rabitq_fused_graph_storage: "ginger_csr"`。 |
 | `rabitq_fused_train_type` | `index_param` | string | `"kmeans"` | `[Experimental]` 16 簇残差编码器训练算法（`"kmeans"` 或 `"e_means"`）。 |
-| `rabitq_fused_pca_dim` | `index_param` | int | `0` | `[Experimental]` HGraph 底层图的 PCA 导航维度。需同时启用 PiPNN Alpha-CNG 和 `"external_supplement"`。设为 `0` 关闭。 |
+| `rabitq_fused_pca_type` | `index_param` | string | `"sq8_local"` | `[Experimental]` [HGraph 的 PCA 导航](#pca-navigation)可选 `"sq8_local"` 或 `"ginger"`。 |
+| `rabitq_fused_pca_dim` | `index_param` | int | `0` | `[Experimental]` 取 `1` 至 `dim - 1` 可固定导航维度。设为 `0` 时，`"sq8_local"` 关闭 PCA，`"ginger"` 自动选维。 |
 | `rabitq_rerank_candidates` | `hgraph` 查询参数 | int | 未设置 | `[Experimental]` `external_supplement` 模式下单次查询执行完整 `x+y` 评分的候选数硬上限（`>= topk`）。 |
 
 融合布局约束：
@@ -226,15 +229,56 @@ int main() {
 - **HGraph `"inline"` 生命周期**：图、`x` 位过滤码与 `y` 位补充码均驻留内存；支持构建后 `Add`、`MARK_REMOVE`、原地更新、范围/迭代器/过滤检索，以及可选 [HGraph MCI 伴随索引](../indexes/hgraph_mci_companion.md)（`use_mci: true`，见 [HGraph fused 与 MCI 路由](../indexes/hgraph.md#fused-rabitq-与-mci-按通过率路由)）。确认只读后调用 `SetImmutable()` 可移除节点锁。不支持 `FORCE_REMOVE`、`deduplicate_storage`、`use_reverse_edges`、`Merge`、`Tune` 与 `Clone`。
 - **`"external_supplement"` 生命周期**：融合邻居与 `x` 位过滤码驻留内存，`y` 位补充码可放内存或磁盘（`base_supplement_io_type: "async_io"`）。在 HGraph 上需开启 `use_reorder: true`，单次查询以单线程展开图，不支持范围或迭代器检索；启用 `search_no_lock: true` 前须先调用 `SetImmutable()` 并设置 `parallelism: 1`（若存在共轭图需设 `use_conjugate_graph_search: false`）。Pyramid 根图融合拆分配置与 `examples/cpp/115_index_pyramid_fused_split.cpp` 详见 [Pyramid fused split](../indexes/pyramid.md#pyramid-fused-split)。
 
+<a id="ginger-csr"></a>
+
+### HGraph 压缩邻接表 `[Experimental]`
+
+在 `index_param` 中设置 `rabitq_fused_datacell: true` 和 `rabitq_fused_graph_storage: "ginger_csr"`，保留 `graph_storage_type: "flat"`。两种补充码布局均可使用压缩邻接表，PCA 导航可选。切换图存储布局需要重建索引。
+
+HGraph 将底层图中每个节点的邻居按内部 ID 排序，计算相邻 ID 的差值，再采用 Ginger 默认的压缩稀疏行（CSR）编码自适应压缩差值。这样可以节省空余邻居槽位占用的空间，展开节点时需要额外解码。排序可能改变遍历顺序，建议用实际查询验证召回率和延迟。
+
+首次构建完成后，HGraph 写入 CSR 图。后续更新会在缓冲区中整行替换邻接表，查询可以立即读到最新内容。同一节点多次更新只计一行。每批 `Add` 结束后，若待合并的不同邻接行数达到 `rabitq_fused_csr_buffer_size`（默认 `4096`），HGraph 就执行合并。设为 `1` 时，每批结束后只要有待合并行就执行合并。
+
+当前版本每次合并都会重写整张 CSR 图，期间会阻塞邻接表读取，并需要额外内存存放新图。调高阈值可减少合并次数，同时会增加缓冲区内存占用。若自动合并时内存分配失败，查询仍能读到缓冲区中的更新，HGraph 可在下一批结束后重试。
+
+快照会保存尚未合并的更新，即使关闭 MCI 也会保留 `RemoveMode::MARK_REMOVE` 的删除标记。遍历图时仍可经过已标记的节点，但查询结果会排除该节点。重载可写索引后，可以调用 `Add` 让新向量复用已删除的外部 ID，原节点的删除标记仍然有效。加载 CSR 快照时也可以调整合并阈值。调用 `SetImmutable()` 会先合并剩余更新，再将索引设为只读。
+
 <a id="pca-navigation"></a>
 
 ### HGraph 的 PCA 导航 `[Experimental]`
 
-对使用 `l2` 的 `float32` 向量，设定 `rabitq_fused_datacell: true`、`rabitq_fused_layout: "external_supplement"`、`graph_type: "pipnn"` 和 `pipnn_cng_reverse: true`。建图时可选 `pipnn_build_quantization_type: "sq8_local"` 或默认的 `"fp32"`。PCA 导航不支持 `pipnn_build_quantization_type: "rabitq"`。保留 `use_reorder: true`、`reorder_source: "base"` 和 `rabitq_pca_dim: 0`。
+PCA 只改变 HGraph 遍历底层图时计算邻居距离的方式。建图、上层路由和 RaBitQ 重排仍使用原始维度。内联邻接表和[压缩邻接表](#ginger-csr)均可搭配 PCA。
 
-将 `index_param.rabitq_fused_pca_dim` 设为 `1` 到 `dim - 1` 之间的整数。例如，960 维向量可以选用 240 维导航。PCA 训练至少需要两条向量，索引会保存投影矩阵和均值。切换开关或调整维度都需要重建索引。
+下面的 HGraph 建索引配置采用 4+4 拆分，并启用 Ginger 自动选维。PCA 导航要求使用 `float32` 向量、`l2`、PiPNN Alpha-CNG 和外置补充码。`pipnn_build_quantization_type` 可选 `"fp32"` 或 `"sq8_local"`。保留 `rabitq_pca_dim: 0`，让拆分码覆盖全部输入维度。
 
-每个底层节点额外保存一份 SQ8 Local 导航码。选用 240 维时，计入元数据和对齐开销，每个节点增加 256 字节。查询向量只需投影一次，即可与导航码计算距离。建图、上层路由和 RaBitQ 重排仍使用原始维度。重排阶段先为最终候选重新计算过滤距离与下界，再按需读取补充码。用 `hgraph.ef_search` 调整召回率，用 `hgraph.rabitq_rerank_candidates` 限制完整编码的打分次数。
+```json
+{
+    "dtype": "float32",
+    "metric_type": "l2",
+    "dim": 960,
+    "index_param": {
+        "graph_type": "pipnn",
+        "pipnn_cng_reverse": true,
+        "base_quantization_type": "rabitq",
+        "precise_quantization_type": "rabitq",
+        "rabitq_bits_per_dim_base": 4,
+        "rabitq_bits_per_dim_precise": 4,
+        "use_reorder": true,
+        "reorder_source": "base",
+        "rabitq_fused_datacell": true,
+        "rabitq_fused_layout": "external_supplement",
+        "rabitq_fused_pca_type": "ginger"
+    }
+}
+```
+
+**自动选维。** 使用 `"ginger"` 时，省略 `rabitq_fused_pca_dim` 或设为 `0` 即可。输入维度至少为 512 时，HGraph 先计算累计解释训练数据 90% 方差所需的最少主成分数，再向上对齐到 `128 × k − 16` 形式的维度（112、240、368、496 等）。只有对齐后严格小于原始维度的一半才启用 PCA。若输入不足 512 维，或对齐后未满足条件，底层遍历沿用原始 RaBitQ 过滤码。例如，输入为 960 维时，若需要 200 个主成分，则采用 240 维导航。若需要 370 个，则对齐到 496 维，跳过 PCA。
+
+**固定维度。** 将 `index_param.rabitq_fused_pca_dim` 设为 `1` 至 `dim - 1` 的整数即可覆盖自动选维规则。例如，在上面的配置中设置 `240` 可固定使用 240 维导航。默认类型 `"sq8_local"` 也支持固定维度，但省略维度或设为 `0` 时会关闭 PCA。使用 240 维 SQ8 Local 导航码时，计入元数据和对齐开销，每个节点增加 256 字节。
+
+**训练与评分。** Ginger PCA 使用首次 `Build` 或首批 `Add` 的全部向量训练，不受 `train_sample_count` 限制。请至少提供两条训练向量。后续更新沿用已有投影。HGraph 在估计协方差时对训练数据做中心化，投影时直接使用原始向量。每条投影主轴的系数按 4 位量化。底层图遍历时，HGraph 将投影后的查询向量量化为 8 位，与投影后的 4 位库向量（TQ4）计算距离。这些位宽与 RaBitQ 拆分独立，RaBitQ 的 `rabitq_bits_per_dim_query` 仍需保持 `32`。重排阶段先为最终候选重新计算过滤距离与下界，再按需读取补充码。用 `hgraph.ef_search` 调整召回率，用 `hgraph.rabitq_rerank_candidates` 限制完整编码的打分次数。
+
+**持久化。** VSAG 在自己的快照中保存训练好的投影和选定的维度。VSAG 与上游 Ginger 的快照格式不具备二进制兼容性。变更 PCA 类型、切换自动或固定选维、修改固定维度时都需要重建索引。
 
 ## 相关页面
 

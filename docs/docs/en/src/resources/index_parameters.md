@@ -115,7 +115,7 @@ Dense indexes ([HGraph](../indexes/hgraph.md), [IVF](../indexes/ivf.md), [LazyHG
 | `use_reorder` | bool | `false` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid`, `sindi_v2`, `sindi` | Maintain a higher-precision store to rescore top coarse candidates. |
 | `precise_quantization_type` | string | `"fp32"` | `hgraph`, `ivf`, `lazy_hgraph`, `pyramid` | Rerank codec when `use_reorder: true` (`"fp32"`, `"fp16"`, `"bf16"`, or `"rabitq"` for `x+y` split). |
 | `store_raw_vector` | bool | `false` | `hgraph`, `pyramid`, `brute_force` | Retain unquantized raw vectors (or cosine norms on BruteForce) for `GetRawVectorByIds`. |
-| `train_sample_count` | int | `65536` | `hgraph`, `ivf` | Vectors sampled for quantizer and centroid training (`>= 512` when set explicitly). |
+| `train_sample_count` | int | `65536` | `hgraph`, `ivf` | Vectors sampled for quantizer and centroid training (`>= 512` when set explicitly). [Ginger PCA](../quantization/rabitq_split.md#pca-navigation) uses the entire HGraph training input. |
 | `use_attribute_filter` | bool | `false` | `hgraph`, `ivf`, `brute_force` | Build attribute inverted lists for structured predicates; see [Filtering and Hybrid Search](../advanced/filtered_search.md). |
 
 ### Quantizer tuning keys

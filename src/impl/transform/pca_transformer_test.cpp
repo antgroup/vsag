@@ -15,6 +15,11 @@
 
 #include "pca_transformer.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
 #include "impl/allocator/safe_allocator.h"
 #include "storage/serialization_template_test.h"
 #include "unittest.h"
@@ -258,6 +263,102 @@ TEST_CASE("PCA checks both serialized model dimensions", "[ut][PCA]") {
     PCATransformer wrong_mean(allocator.get(), 16, 2);
     REQUIRE_THROWS_AS(test_serializion(source, wrong_matrix), VsagException);
     REQUIRE_THROWS_AS(test_serializion(source, wrong_mean), VsagException);
+}
+
+TEST_CASE("Ginger PCA centers training data but projects the raw query", "[ut][PCA][ginger_pca]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t count = 4098;
+    constexpr uint64_t dim = 3;
+    PCATransformer pca(allocator.get(), dim, 2);
+    // The first block varies along (1,1). The final pair contributes more along (1,-1).
+    // A large constant z would dominate an uncentered second-moment matrix.
+    std::vector<float> data(count * dim);
+    for (uint64_t i = 0; i < count; ++i) {
+        const float sign = i % 2 == 0 ? 1.0F : -1.0F;
+        data[i * dim] = 3.0F + (i < 4096 ? sign : sign * 64.0F);
+        data[i * dim + 1] = 5.0F + (i < 4096 ? sign : -sign * 64.0F);
+        data[i * dim + 2] = 1000.0F;
+    }
+    const float query[] = {3.0F, 5.0F, 1000.0F};
+    float projected[2]{};
+    pca.Train(data.data(), count);
+    pca.Transform(query, projected);
+    CHECK(std::abs(projected[0]) < 1e-5F);
+    CHECK(std::abs(projected[1]) < 1e-5F);
+    REQUIRE(pca.TrainGinger(data.data(), count, true) == 0);
+    CHECK(pca.GetMean()[0] == 3.0F);
+
+    REQUIRE(pca.TrainGinger(data.data(), count, false) == 2);
+    REQUIRE(pca.GetOutputDim() == 2);
+    for (uint64_t i = 0; i < dim; ++i) {
+        CHECK(pca.GetMean()[i] == 0.0F);
+    }
+    const auto* axes = pca.GetPCAMatrix();
+    CHECK(std::abs(axes[0] * axes[1] + 0.5F) < 1e-5F);
+    CHECK(std::abs(axes[dim] * axes[dim + 1] - 0.5F) < 1e-5F);
+    pca.Transform(query, projected);
+    CHECK(std::abs(std::abs(projected[0]) - std::sqrt(2.0F)) < 1e-5F);
+    CHECK(std::abs(std::abs(projected[1]) - 4.0F * std::sqrt(2.0F)) < 1e-5F);
+}
+
+TEST_CASE("Automatic Ginger PCA aligns after retaining 90 percent of variance",
+          "[ut][PCA][ginger_pca]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 512;
+    // Each positive/negative pair adds one axis with the same variance.
+    std::vector<float> data(2 * 267 * dim, 0.0F);
+    for (uint64_t i = 0; i < 267; ++i) {
+        data[(2 * i) * dim + i] = 1.0F;
+        data[(2 * i + 1) * dim + i] = -1.0F;
+    }
+    PCATransformer pca(allocator.get(), dim, 0);
+    // ceil(124 * 0.9) = 112, already aligned. One more axis rounds 113 up to 240.
+    REQUIRE(pca.TrainGinger(data.data(), 2 * 124, true) == 112);
+    REQUIRE(pca.GetOutputDim() == 112);
+    REQUIRE(pca.TrainGinger(data.data(), 2 * 125, true) == 240);
+    REQUIRE(pca.GetOutputDim() == 240);
+    PCATransformer restored(allocator.get(), dim, 240);
+    test_serializion(pca, restored);
+    CHECK(std::equal(pca.GetPCAMatrix(), pca.GetPCAMatrix() + 240 * dim, restored.GetPCAMatrix()));
+    CHECK(std::equal(pca.GetMean(), pca.GetMean() + dim, restored.GetMean()));
+
+    // 241 axes round up to 368. Skipping must leave the preceding model usable.
+    REQUIRE(pca.TrainGinger(data.data(), 2 * 267, true) == 0);
+    REQUIRE(pca.GetOutputDim() == 240);
+    CHECK(std::equal(pca.GetPCAMatrix(), pca.GetPCAMatrix() + 240 * dim, restored.GetPCAMatrix()));
+    REQUIRE(restored.TrainGinger(data.data(), 2 * 124, true) == 112);
+    REQUIRE(restored.TrainGinger(data.data(), 2 * 124, false) == 240);
+    CHECK(restored.GetOutputDim() == 240);
+}
+
+TEST_CASE("Ginger PCA skips exactly half the input dimension", "[ut][PCA][ginger_pca]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 736;
+    PCATransformer pca(allocator.get(), dim, 0);
+    std::vector<float> data(2 * 267 * dim, 0.0F);
+    for (uint64_t i = 0; i < 267; ++i) {
+        data[(2 * i) * dim + i] = 1.0F;
+        data[(2 * i + 1) * dim + i] = -1.0F;
+    }
+    REQUIRE(pca.TrainGinger(data.data(), 2 * 267, true) == 0);
+    CHECK(pca.GetOutputDim() == 0);
+}
+
+TEST_CASE("Ginger PCA rejects invalid training requests", "[ut][PCA][ginger_pca]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    PCATransformer pca(allocator.get(), 2, 1);
+    PCATransformer invalid(allocator.get(), 2, 0);
+    float data[] = {2.0F, 1.0F, 4.0F, 1.0F};
+    REQUIRE_THROWS_AS(invalid.TrainGinger(data, 2, false), VsagException);
+    REQUIRE_THROWS_AS(pca.TrainGinger(nullptr, 2, false), VsagException);
+    REQUIRE_THROWS_AS(pca.TrainGinger(data, 1, false), VsagException);
+    REQUIRE_THROWS_AS(pca.TrainGinger(data, std::numeric_limits<uint64_t>::max(), false),
+                      VsagException);
+    REQUIRE(pca.TrainGinger(data, 2, false) == 1);
+    const auto first = pca.GetPCAMatrix()[0];
+    data[0] = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE_THROWS_AS(pca.TrainGinger(data, 2, false), VsagException);
+    CHECK(pca.GetPCAMatrix()[0] == first);
 }
 
 TEST_CASE("PCA Serialize / Deserialize Test", "[ut][PCA]") {

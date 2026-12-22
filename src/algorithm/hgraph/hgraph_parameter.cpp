@@ -91,9 +91,8 @@ HGraphParameter::FromJson(const JsonType& json) {
     if (json.Contains(HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY)) {
         this->build_by_base = json[HGRAPH_BUILD_BY_BASE_QUANTIZATION_KEY].GetBool();
     }
-    if (json.Contains(HGRAPH_RABITQ_FUSED_DATACELL_KEY)) {
-        this->rabitq_fused_datacell = json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].GetBool();
-    }
+    rabitq_fused_datacell = json.Contains(HGRAPH_RABITQ_FUSED_DATACELL_KEY) and
+                            json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].GetBool();
     fused_use_e_means = false;
     if (json.Contains(HGRAPH_RABITQ_FUSED_TRAIN_TYPE_KEY)) {
         CHECK_ARGUMENT(rabitq_fused_datacell,
@@ -114,6 +113,39 @@ HGraphParameter::FromJson(const JsonType& json) {
     }
     if (external_fused_supplement) {
         CHECK_ARGUMENT(rabitq_fused_datacell, "external_supplement requires rabitq_fused_datacell");
+    }
+    fused_ginger_csr = false;
+    if (json.Contains(HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY)) {
+        CHECK_ARGUMENT(rabitq_fused_datacell,
+                       "rabitq_fused_graph_storage requires rabitq_fused_datacell");
+        const auto& option = json[HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY];
+        CHECK_ARGUMENT(option.IsString(), "rabitq_fused_graph_storage must be a string");
+        const auto storage = option.GetString();
+        CHECK_ARGUMENT(storage == "inline" or storage == "ginger_csr",
+                       "rabitq_fused_graph_storage must be inline or ginger_csr");
+        fused_ginger_csr = storage == "ginger_csr";
+    }
+    fused_csr_buffer_size = HGRAPH_DEFAULT_FUSED_CSR_BUFFER_SIZE;
+    if (json.Contains(HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY)) {
+        CHECK_ARGUMENT(
+            fused_ginger_csr,
+            "rabitq_fused_csr_buffer_size requires rabitq_fused_graph_storage=ginger_csr");
+        const auto& rows = json[HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY];
+        const bool valid = rows.IsNumberInteger() and
+                           (rows.IsNumberUnsigned() ? rows.GetUint64() > 0 : rows.GetInt() > 0);
+        CHECK_ARGUMENT(valid, "rabitq_fused_csr_buffer_size must be a positive integer");
+        fused_csr_buffer_size = rows.GetUint64();
+    }
+    fused_pca_ginger = false;
+    if (json.Contains(HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY)) {
+        CHECK_ARGUMENT(rabitq_fused_datacell,
+                       "rabitq_fused_pca_type requires rabitq_fused_datacell");
+        const auto& option = json[HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY];
+        CHECK_ARGUMENT(option.IsString(), "rabitq_fused_pca_type must be a string");
+        const auto type = option.GetString();
+        CHECK_ARGUMENT(type == "sq8_local" or type == "ginger",
+                       "rabitq_fused_pca_type must be sq8_local or ginger");
+        fused_pca_ginger = type == "ginger";
     }
     rabitq_fused_pca_dim = 0;
     if (json.Contains(HGRAPH_RABITQ_FUSED_PCA_DIM_KEY)) {
@@ -286,19 +318,18 @@ HGraphParameter::FromJson(const JsonType& json) {
         graph_param->use_reverse_edges_ = true;
         hierarchical_graph_param->use_reverse_edges_ = true;
     }
-    if (rabitq_fused_pca_dim != 0) {
+    if (UsesFusedPca()) {
         CHECK_ARGUMENT(external_fused_supplement,
-                       "rabitq_fused_pca_dim requires rabitq_fused_layout=external_supplement");
+                       "fused PCA requires rabitq_fused_layout=external_supplement");
         CHECK_ARGUMENT(graph_type == GRAPH_TYPE_VALUE_PIPNN and pipnn_param.cng_reverse,
-                       "rabitq_fused_pca_dim requires PiPNN with pipnn_cng_reverse=true");
+                       "fused PCA requires PiPNN with pipnn_cng_reverse=true");
         // Building from RaBitQ codes bypasses the original rows needed for PCA navigation.
         CHECK_ARGUMENT(not pipnn_param.UsesRaBitQ(),
-                       "rabitq_fused_pca_dim does not support PiPNN RaBitQ build codes");
-        CHECK_ARGUMENT(data_type == DataTypes::DATA_TYPE_FLOAT,
-                       "rabitq_fused_pca_dim requires float32 input");
+                       "fused PCA does not support PiPNN RaBitQ build codes");
+        CHECK_ARGUMENT(data_type == DataTypes::DATA_TYPE_FLOAT, "fused PCA requires float32 input");
         CHECK_ARGUMENT(
             use_reorder and not ignore_reorder and reorder_source == HGRAPH_REORDER_SOURCE_BASE,
-            "rabitq_fused_pca_dim requires use_reorder=true and reorder_source=base");
+            "fused PCA requires use_reorder=true and reorder_source=base");
     }
     if (this->rabitq_fused_datacell) {
         CHECK_ARGUMENT(not this->deduplicate_storage,
@@ -360,6 +391,13 @@ HGraphParameter::ToJson() const {
     }
     if (external_fused_supplement) {
         json[HGRAPH_RABITQ_FUSED_LAYOUT_KEY].SetString("external_supplement");
+    }
+    if (fused_ginger_csr) {
+        json[HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY].SetString("ginger_csr");
+        json[HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY].SetUint64(fused_csr_buffer_size);
+    }
+    if (fused_pca_ginger) {
+        json[HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY].SetString("ginger");
     }
     if (rabitq_fused_pca_dim != 0) {
         json[HGRAPH_RABITQ_FUSED_PCA_DIM_KEY].SetUint64(rabitq_fused_pca_dim);
@@ -429,6 +467,9 @@ HGraphParameter::CheckCompatibility(const ParamPtr& other) const {
     CHECK_FIELD_EQ(*this, *p, support_force_remove);
     CHECK_FIELD_EQ(*this, *p, rabitq_fused_datacell);
     CHECK_FIELD_EQ(*this, *p, external_fused_supplement);
+    // Only the adjacency layout affects the format. Readers may choose a new merge threshold.
+    CHECK_FIELD_EQ(*this, *p, fused_ginger_csr);
+    CHECK_FIELD_EQ(*this, *p, fused_pca_ginger);
     CHECK_FIELD_EQ(*this, *p, rabitq_fused_pca_dim);
     if (!pipnn_param.CanLoadIncremental(p->pipnn_param)) {
         return false;

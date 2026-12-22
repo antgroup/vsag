@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common.h"
+#include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
 #include "datacell/sparse_graph_datacell.h"
 #include "hgraph.h"
@@ -42,6 +43,7 @@ namespace vsag {
 namespace {
 
 constexpr uint64_t K_MCI_FORMAT_VERSION = 2;
+constexpr char K_CSR_DELETED_COUNT[] = "fused_csr_deleted_count";
 
 std::string
 dump_basic_info_for_log(const JsonType& basic_info) {
@@ -212,6 +214,9 @@ HGraph::serialize_basic_info() const {
     TO_JSON_BASE64(jsonify_basic_info, mult);
     jsonify_basic_info["max_capacity"].SetUint64(this->max_capacity_.load());
     jsonify_basic_info["total_count"].SetUint64(this->total_count_.load());
+    if (rabitq_fused_datacell_ and rabitq_fused_datacell_->UsesGingerCsr() and delete_count_ > 0) {
+        jsonify_basic_info[K_CSR_DELETED_COUNT].SetUint64(delete_count_.load());
+    }
     {
         std::shared_lock codes_lock(this->persistent_codes_mutex_);
         if (not this->pending_code_writes_.empty()) {
@@ -288,6 +293,17 @@ HGraph::deserialize_basic_info(const JsonType& jsonify_basic_info) {
                                 "HGraph total_count exceeds capacity or InnerIdType limit");
         }
     }
+    pending_csr_deleted_count_ = 0;
+    pending_csr_deleted_ids_.clear();
+    if (jsonify_basic_info.Contains(K_CSR_DELETED_COUNT)) {
+        const auto deleted = jsonify_basic_info[K_CSR_DELETED_COUNT].GetUint64();
+        if (not rabitq_fused_datacell_ or not rabitq_fused_datacell_->UsesGingerCsr() or
+            not jsonify_basic_info.Contains("total_count") or
+            deleted > jsonify_basic_info["total_count"].GetUint64()) {
+            throw VsagException(ErrorType::INVALID_BINARY, "invalid fused CSR deletion count");
+        }
+        pending_csr_deleted_count_ = deleted;
+    }
     this->max_capacity_.store(static_cast<InnerIdType>(max_capacity));
 
     auto max_level = jsonify_basic_info["max_level"].GetUint64();
@@ -333,6 +349,16 @@ HGraph::serialize_label_info(StreamWriter& writer) const {
         });
     }
 
+    // A soft-deleted node remains traversable. Persist its physical ID separately
+    // from the label remap, since a later Add may reuse the same external label.
+    if (rabitq_fused_datacell_ and rabitq_fused_datacell_->UsesGingerCsr() and delete_count_ > 0) {
+        auto ids = label_table_->GetAllDeletedIds(allocator_);
+        CHECK_ARGUMENT(ids.size() == static_cast<uint64_t>(delete_count_.load()),
+                       "inconsistent fused CSR deletion count");
+        std::sort(ids.begin(), ids.end());
+        writer.Write(reinterpret_cast<const char*>(ids.data()), ids.size() * sizeof(InnerIdType));
+    }
+
     // Append source_id_table_ block: [magic][count][str0][str1]...
     // Only persist when persist_source_id_ is enabled. Even an empty
     // source_id_table_ still emits the magic + count==0 so the reader can
@@ -349,7 +375,7 @@ HGraph::serialize_label_info(StreamWriter& writer) const {
 }
 
 void
-HGraph::deserialize_label_info(StreamReader& reader) const {
+HGraph::deserialize_label_rows(StreamReader& reader) {
     if (this->support_duplicate_) {
         this->label_table_->Deserialize(reader);
     } else {
@@ -367,6 +393,27 @@ HGraph::deserialize_label_info(StreamReader& reader) const {
         this->label_table_->total_count_.store(static_cast<int64_t>(size));
         this->label_table_->RebuildActivePaddingLabelIdsFromRemap();
     }
+
+    if (pending_csr_deleted_count_ > 0) {
+        const auto count = pending_csr_deleted_count_;
+        if (count > label_table_->label_table_.size() or reader.GetCursor() > reader.Length() or
+            count > (reader.Length() - reader.GetCursor()) / sizeof(InnerIdType)) {
+            throw VsagException(ErrorType::INVALID_BINARY, "truncated fused CSR deletion list");
+        }
+        Vector<InnerIdType> ids(count, allocator_);
+        reader.Read(reinterpret_cast<char*>(ids.data()), count * sizeof(InnerIdType));
+        if (not std::is_sorted(ids.begin(), ids.end()) or
+            ids.back() >= label_table_->label_table_.size() or
+            std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+            throw VsagException(ErrorType::INVALID_BINARY, "invalid fused CSR deletion list");
+        }
+        pending_csr_deleted_ids_.swap(ids);
+    }
+}
+
+void
+HGraph::deserialize_label_info(StreamReader& reader) {
+    this->deserialize_label_rows(reader);
 
     // Optional source_id_table_ block. If the next 8 bytes don't match
     // SOURCE_ID_TABLE_MAGIC, the stream is from a legacy writer; rewind so
@@ -790,24 +837,8 @@ HGraph::serialize_streaming_body(StreamWriter& writer) const {
 }
 
 void
-HGraph::deserialize_label_info_streaming(StreamReader& reader) const {
-    if (this->support_duplicate_) {
-        this->label_table_->Deserialize(reader);
-    } else {
-        StreamReader::ReadVector(reader, this->label_table_->label_table_);
-        uint64_t size;
-        StreamReader::ReadObj(reader, size);
-        this->label_table_->ResetRemap(size);
-        for (uint64_t i = 0; i < size; ++i) {
-            LabelType key;
-            StreamReader::ReadObj(reader, key);
-            InnerIdType value;
-            StreamReader::ReadObj(reader, value);
-            this->label_table_->InsertRemap(key, value);
-        }
-        this->label_table_->total_count_.store(static_cast<int64_t>(size));
-        this->label_table_->RebuildActivePaddingLabelIdsFromRemap();
-    }
+HGraph::deserialize_label_info_streaming(StreamReader& reader) {
+    this->deserialize_label_rows(reader);
 
     if (this->persist_source_id_) {
         uint64_t magic = 0;
@@ -1550,6 +1581,19 @@ HGraph::restore_fused_codec() {
         return;
     }
     rabitq_split_codes_->ImportFusedCodec(rabitq_fused_datacell_->CodecModel());
+    if (rabitq_fused_datacell_->UsesGingerCsr()) {
+        Vector<InnerIdType> ids(allocator_);
+        ids.swap(pending_csr_deleted_ids_);
+        if (ids.size() != pending_csr_deleted_count_ or
+            (not ids.empty() and ids.back() >= base_count)) {
+            throw VsagException(ErrorType::INVALID_BINARY, "fused CSR deletion exceeds code count");
+        }
+        if (not ids.empty()) {
+            label_table_->RestoreDeletedIds(ids, base_count);
+        }
+        delete_count_.store(static_cast<int64_t>(ids.size()));
+        pending_csr_deleted_count_ = 0;
+    }
 }
 
 std::unordered_map<std::string, uint64_t>

@@ -1,0 +1,249 @@
+// Copyright 2024-present the vsag project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "fused_csr_graph.h"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <mutex>
+
+#include "common.h"
+#include "ginger_graph_codec.h"
+#include "storage/stream_reader.h"
+#include "storage/stream_writer.h"
+#include "utils/search_lock.h"
+
+namespace vsag {
+
+FusedCsrGraph::FusedCsrGraph(Allocator* allocator, uint32_t max_degree)
+    : allocator_(allocator),
+      max_degree_(max_degree),
+      offsets_(allocator),
+      bytes_(allocator),
+      buffer_(allocator) {
+    offsets_.Assign(Vector<uint64_t>(1, 0, allocator_));
+}
+
+void
+FusedCsrGraph::Replace(InnerIdType id, const Vector<InnerIdType>& neighbors) {
+    CHECK_ARGUMENT(id < std::numeric_limits<InnerIdType>::max(), "invalid CSR row id");
+    CHECK_ARGUMENT(neighbors.size() <= max_degree_, "too many neighbors in CSR row");
+    // Keep the same traversal order before and after compaction. Do not sort the
+    // caller's array: construction can still need its distance order.
+    Vector<InnerIdType> sorted(neighbors.begin(), neighbors.end(), allocator_);
+    std::sort(sorted.begin(), sorted.end());
+    Vector<uint8_t> encoded(allocator_);
+    ginger_graph::EncodeRow(sorted.data(), static_cast<uint32_t>(sorted.size()), encoded);
+
+    std::unique_lock lock(mutex_);
+    auto it = buffer_.find(id);
+    if (it == buffer_.end()) {
+        buffer_.emplace(id, std::move(encoded));
+    } else {
+        it.value().swap(encoded);
+    }
+    buffered_extent_ = std::max(buffered_extent_, static_cast<uint64_t>(id) + 1);
+}
+
+FusedCsrGraph::Row
+FusedCsrGraph::lookup(InnerIdType id) const {
+    if (not buffer_.empty()) {
+        const auto it = buffer_.find(id);
+        if (it != buffer_.end()) {
+            return {it->second.data(), it->second.size()};
+        }
+    }
+    if (id < offsets_.Size() - 1) {
+        const auto [start, end] = offsets_.Range(id);
+        return {bytes_.data() + start, end - start};
+    }
+    // New slots and duplicate aliases can be present before an adjacency write.
+    static constexpr uint8_t empty_row = 0;
+    return {&empty_row, 1};
+}
+
+uint32_t
+FusedCsrGraph::Read(InnerIdType id, InnerIdType* dest) const {
+    auto lock = make_search_read_lock(mutex_);
+    const auto row = lookup(id);
+    uint32_t degree = 0;
+    CHECK_ARGUMENT(ginger_graph::DecodeValidatedRow(row.data, row.size, dest, max_degree_, degree),
+                   "invalid compressed fused graph row");
+    return degree;
+}
+
+uint32_t
+FusedCsrGraph::Degree(InnerIdType id) const {
+    auto lock = make_search_read_lock(mutex_);
+    const auto row = lookup(id);
+    uint32_t degree = 0;
+    CHECK_ARGUMENT(ginger_graph::ReadDegree(row.data, row.size, degree) and degree <= max_degree_,
+                   "invalid compressed fused graph degree");
+    return degree;
+}
+
+void
+FusedCsrGraph::Prefetch(InnerIdType id) const {
+    auto lock = make_search_read_lock(mutex_);
+    const auto row = lookup(id);
+    // CSR rows are not cache-line aligned. Include the line containing the
+    // final byte even when the row length is an exact multiple of 64.
+    constexpr uint64_t line = 64;
+    __builtin_prefetch(row.data, 0, 3);
+    for (uint64_t offset = line; offset < row.size; offset += line) {
+        __builtin_prefetch(row.data + offset, 0, 3);
+    }
+    __builtin_prefetch(row.data + row.size - 1, 0, 3);
+}
+
+FusedCsrGraph::Storage
+FusedCsrGraph::merge(uint64_t rows) const {
+    CHECK_ARGUMENT(rows <= std::numeric_limits<InnerIdType>::max(), "CSR row count overflow");
+    Storage next(allocator_);
+    next.offsets.resize(rows + 1);
+    // Encoded rows have identical on-disk and in-memory representations. No
+    // decoding or recompression of the untouched graph is needed.
+    for (uint64_t i = 0; i < rows; ++i) {
+        const auto row = lookup(static_cast<InnerIdType>(i));
+        CHECK_ARGUMENT(row.size <= std::numeric_limits<uint64_t>::max() - next.offsets[i],
+                       "compressed fused graph size overflow");
+        next.offsets[i + 1] = next.offsets[i] + row.size;
+    }
+    next.bytes.resize(next.offsets.back());
+    for (uint64_t i = 0; i < rows; ++i) {
+        const auto row = lookup(static_cast<InnerIdType>(i));
+        std::memcpy(next.bytes.data() + next.offsets[i], row.data, row.size);
+    }
+    return next;
+}
+
+void
+FusedCsrGraph::Flush(uint64_t rows) {
+    std::unique_lock lock(mutex_);
+    // Another Add can publish a row between sampling TotalCount and taking this lock.
+    rows = std::max({rows, buffered_extent_, static_cast<uint64_t>(offsets_.Size() - 1)});
+    if (buffer_.empty() and offsets_.Size() == rows + 1) {
+        return;
+    }
+    Buffer empty(allocator_);
+    auto next = merge(rows);
+    // Allocate the complete replacement before retiring either live store.
+    offsets_.Assign(next.offsets);
+    bytes_.swap(next.bytes);
+    buffer_.swap(empty);
+    buffered_extent_ = 0;
+    lock.unlock();
+}
+
+void
+FusedCsrGraph::Serialize(StreamWriter& writer, uint64_t rows) const {
+    std::shared_lock lock(mutex_);
+    CHECK_ARGUMENT(buffered_extent_ <= rows and offsets_.Size() <= rows + 1,
+                   "compressed fused graph exceeds row count");
+    // A snapshot includes pending changes but never mutates the live update buffer.
+    if (not buffer_.empty() or offsets_.Size() != rows + 1) {
+        const auto merged = merge(rows);
+        StreamWriter::WriteVector(writer, merged.offsets);
+        StreamWriter::WriteVector(writer, merged.bytes);
+        return;
+    }
+    // Keep the wire format independent of the in-memory offset representation.
+    StreamWriter::WriteObj(writer, offsets_.Size());
+    constexpr uint64_t chunk_size = 512;
+    uint64_t chunk[chunk_size];
+    for (uint64_t i = 0; i < offsets_.Size(); i += chunk_size) {
+        const auto count = std::min(chunk_size, offsets_.Size() - i);
+        for (uint64_t j = 0; j < count; ++j) {
+            chunk[j] = offsets_.At(i + j);
+        }
+        writer.Write(reinterpret_cast<const char*>(chunk), count * sizeof(uint64_t));
+    }
+    StreamWriter::WriteVector(writer, bytes_);
+}
+
+void
+FusedCsrGraph::Deserialize(StreamReader& reader, uint64_t rows) {
+    const auto remaining = [&]() {
+        CHECK_ARGUMENT(reader.GetCursor() <= reader.Length(), "invalid fused CSR cursor");
+        return reader.Length() - reader.GetCursor();
+    };
+    uint64_t count = 0;
+    StreamReader::ReadObj(reader, count);
+    CHECK_ARGUMENT(rows <= std::numeric_limits<InnerIdType>::max() and count == rows + 1 and
+                       count <= remaining() / sizeof(uint64_t),
+                   "invalid fused CSR offset count");
+    Storage loaded(allocator_);
+    loaded.offsets.resize(count);
+    reader.Read(reinterpret_cast<char*>(loaded.offsets.data()), count * sizeof(uint64_t));
+    uint64_t length = 0;
+    StreamReader::ReadObj(reader, length);
+    CHECK_ARGUMENT(loaded.offsets.front() == 0 and loaded.offsets.back() == length and
+                       length <= remaining() and length >= rows,
+                   "invalid fused CSR byte count");
+    loaded.bytes.resize(length);
+    if (length != 0) {
+        reader.Read(reinterpret_cast<char*>(loaded.bytes.data()), length);
+    }
+    Vector<InnerIdType> scratch(allocator_);
+    for (uint64_t i = 0; i < rows; ++i) {
+        const auto start = loaded.offsets[i];
+        const auto end = loaded.offsets[i + 1];
+        CHECK_ARGUMENT(start < end and end <= length, "invalid fused CSR offsets");
+        const auto* data = loaded.bytes.data() + start;
+        uint32_t degree = 0;
+        CHECK_ARGUMENT(ginger_graph::ReadDegree(data, end - start, degree) and
+                           degree <= max_degree_ and degree / 8 <= end - start,
+                       "invalid fused CSR row degree");
+        scratch.resize(degree);
+        CHECK_ARGUMENT(ginger_graph::DecodeRow(data,
+                                               end - start,
+                                               scratch.data(),
+                                               static_cast<uint32_t>(scratch.size()),
+                                               degree) and
+                           (scratch.empty() or scratch.back() < rows),
+                       "invalid fused CSR row or neighbor id");
+    }
+    std::unique_lock lock(mutex_);
+    Buffer empty(allocator_);
+    offsets_.Assign(loaded.offsets);
+    bytes_.swap(loaded.bytes);
+    buffer_.swap(empty);
+    buffered_extent_ = 0;
+}
+
+uint64_t
+FusedCsrGraph::RowCount() const {
+    std::shared_lock lock(mutex_);
+    return offsets_.Size() - 1;
+}
+
+uint64_t
+FusedCsrGraph::BufferedRowCount() const {
+    std::shared_lock lock(mutex_);
+    return buffer_.size();
+}
+
+uint64_t
+FusedCsrGraph::GetMemoryUsage() const {
+    std::shared_lock lock(mutex_);
+    uint64_t bytes = sizeof(*this) + offsets_.MemoryUsage() + bytes_.capacity() +
+                     buffer_.bucket_count() * sizeof(Buffer::value_type);
+    for (const auto& entry : buffer_) {
+        bytes += entry.second.capacity();
+    }
+    return bytes;
+}
+
+}  // namespace vsag

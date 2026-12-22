@@ -115,7 +115,7 @@ VSAG 在 C++、Python（`pyvsag`）、C 与 TypeScript（`vsag`）各语言绑�
 | `use_reorder` | bool | `false` | `hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`sindi_v2`、`sindi` | 保留第二份高精度编码，在返回前对粗排候选精排。 |
 | `precise_quantization_type` | string | `"fp32"` | `hgraph`、`ivf`、`lazy_hgraph`、`pyramid` | `use_reorder: true` 时的精排量化器（`"fp32"`、`"fp16"`、`"bf16"`，或 `"rabitq"` 用于 `x+y` 拆分编码）。 |
 | `store_raw_vector` | bool | `false` | `hgraph`、`pyramid`、`brute_force` | 保留未量化原始向量（BruteForce 下保留余弦模长），支持 `GetRawVectorByIds`。 |
-| `train_sample_count` | int | `65536` | `hgraph`、`ivf` | 量化器与质心训练的最大采样向量数（显式设置时须 `>= 512`）。 |
+| `train_sample_count` | int | `65536` | `hgraph`、`ivf` | 量化器与质心训练的最大采样向量数（显式设置时须 `>= 512`）。[Ginger PCA](../quantization/rabitq_split.md#pca-navigation) 使用传给 HGraph 训练的全部向量。 |
 | `use_attribute_filter` | bool | `false` | `hgraph`、`ivf`、`brute_force` | 构建属性倒排索引以支持结构化条件过滤；见[过滤与混合检索](../advanced/filtered_search.md)。 |
 
 ### 量化器专项调优键

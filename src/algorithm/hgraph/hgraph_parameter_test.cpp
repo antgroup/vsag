@@ -1174,6 +1174,166 @@ TEST_CASE("HGraph maps and validates fused RaBitQ split datacell", "[ut][HGraphP
         REQUIRE(rejected);
     };
 
+    SECTION("Ginger CSR round-trips and only the graph layout affects compatibility") {
+        auto param = make_param();
+        const auto map = [&]() {
+            return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+                vsag::HGraph::CheckAndMappingExternalParam(param, common_param));
+        };
+        const auto original = typed_param->ToJson();
+        CHECK_FALSE(original.Contains("rabitq_fused_graph_storage"));
+        CHECK_FALSE(original.Contains("rabitq_fused_csr_buffer_size"));
+        param["rabitq_fused_graph_storage"].SetString("inline");
+        CHECK(typed_param->CheckCompatibility(map()));
+
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        const auto csr = map();
+        REQUIRE(csr->fused_ginger_csr);
+        CHECK(csr->fused_csr_buffer_size == 4096);
+        CHECK_FALSE(csr->CheckCompatibility(typed_param));
+        CHECK_FALSE(typed_param->CheckCompatibility(csr));
+        param["rabitq_fused_csr_buffer_size"].SetInt(1);
+        const auto eager = map();
+        CHECK(eager->fused_csr_buffer_size == 1);
+        CHECK(csr->CheckCompatibility(eager));
+        CHECK(eager->CheckCompatibility(csr));
+
+        auto restored = std::make_shared<vsag::HGraphParameter>();
+        restored->FromJson(eager->ToJson());
+        CHECK(restored->fused_ginger_csr);
+        CHECK(restored->fused_csr_buffer_size == 1);
+        CHECK(restored->CheckCompatibility(eager));
+        restored->FromJson(original);
+        CHECK_FALSE(restored->fused_ginger_csr);
+        CHECK(restored->fused_csr_buffer_size == 4096);
+        CHECK(restored->CheckCompatibility(typed_param));
+    }
+
+    SECTION("Ginger CSR supports external supplements with or without PCA") {
+        auto param = make_param();
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        param["rabitq_fused_layout"].SetString("external_supplement");
+        param["rabitq_bits_per_dim_base"].SetInt(4);
+        param["rabitq_bits_per_dim_precise"].SetInt(4);
+        param["graph_type"].SetString("pipnn");
+        param["pipnn_cng_reverse"].SetBool(true);
+        for (const uint64_t dim : {0, 240}) {
+            param["rabitq_fused_pca_dim"].SetUint64(dim);
+            const auto csr = std::dynamic_pointer_cast<vsag::HGraphParameter>(
+                vsag::HGraph::CheckAndMappingExternalParam(param, common_param));
+            REQUIRE(csr->fused_ginger_csr);
+            CHECK(csr->external_fused_supplement);
+            CHECK(csr->rabitq_fused_pca_dim == dim);
+        }
+    }
+
+    SECTION("fused PCA distinguishes Ginger auto, Ginger fixed and legacy SQ8 Local") {
+        auto param = make_param();
+        param["rabitq_fused_layout"].SetString("external_supplement");
+        param["rabitq_bits_per_dim_base"].SetInt(4);
+        param["rabitq_bits_per_dim_precise"].SetInt(4);
+        param["graph_type"].SetString("pipnn");
+        param["pipnn_cng_reverse"].SetBool(true);
+        const auto map = [&]() {
+            return std::dynamic_pointer_cast<vsag::HGraphParameter>(
+                vsag::HGraph::CheckAndMappingExternalParam(param, common_param));
+        };
+        const auto disabled = map();
+        CHECK_FALSE(disabled->UsesFusedPca());
+        CHECK_FALSE(disabled->ToJson().Contains("rabitq_fused_pca_type"));
+
+        param["rabitq_fused_pca_type"].SetString("ginger");
+        const auto automatic = map();
+        REQUIRE(automatic->fused_pca_ginger);
+        CHECK(automatic->UsesFusedPca());
+        CHECK(automatic->rabitq_fused_pca_dim == 0);
+        CHECK_FALSE(automatic->CheckCompatibility(disabled));
+        param["rabitq_fused_pca_dim"].SetInt(0);
+        CHECK(automatic->CheckCompatibility(map()));
+
+        param["rabitq_fused_pca_dim"].SetInt(240);
+        const auto fixed = map();
+        CHECK(fixed->fused_pca_ginger);
+        CHECK(fixed->rabitq_fused_pca_dim == 240);
+        CHECK_FALSE(fixed->CheckCompatibility(automatic));
+        param["rabitq_fused_pca_type"].SetString("sq8_local");
+        const auto legacy = map();
+        CHECK_FALSE(legacy->fused_pca_ginger);
+        CHECK(legacy->UsesFusedPca());
+        CHECK_FALSE(legacy->CheckCompatibility(fixed));
+        CHECK_FALSE(fixed->CheckCompatibility(legacy));
+        param["rabitq_fused_pca_dim"].SetInt(0);
+        CHECK(disabled->CheckCompatibility(map()));
+
+        auto restored = std::make_shared<vsag::HGraphParameter>();
+        restored->data_type = common_param.data_type_;
+        for (const auto& original : {fixed, automatic, legacy, disabled}) {
+            restored->FromJson(original->ToJson());
+            CHECK(restored->CheckCompatibility(original));
+            CHECK(restored->UsesFusedPca() == original->UsesFusedPca());
+        }
+    }
+
+    SECTION("validate the fused PCA type and apply all PCA rules to automatic Ginger") {
+        auto param = make_param();
+        param["rabitq_fused_pca_type"].SetBool(true);
+        require_invalid_argument(param, "rabitq_fused_pca_type must be a string");
+        param["rabitq_fused_pca_type"].SetString("other");
+        require_invalid_argument(param, "rabitq_fused_pca_type must be sq8_local or ginger");
+        param["rabitq_fused_pca_type"].SetString("ginger");
+        param["rabitq_fused_datacell"].SetBool(false);
+        require_invalid_argument(param, "rabitq_fused_pca_type requires rabitq_fused_datacell");
+        param["rabitq_fused_datacell"].SetBool(true);
+        require_invalid_argument(param,
+                                 "fused PCA requires rabitq_fused_layout=external_supplement");
+        param["rabitq_fused_layout"].SetString("external_supplement");
+        require_invalid_argument(param, "fused PCA requires PiPNN with pipnn_cng_reverse=true");
+        param["graph_type"].SetString("pipnn");
+        param["pipnn_cng_reverse"].SetBool(true);
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        const auto map = [&]() {
+            return vsag::HGraph::CheckAndMappingExternalParam(param, common_param);
+        };
+        REQUIRE_NOTHROW(map());
+        common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FP16;
+        CHECK_THROWS_AS(map(), vsag::VsagException);
+        common_param.data_type_ = vsag::DataTypes::DATA_TYPE_FLOAT;
+        common_param.metric_ = vsag::MetricType::METRIC_TYPE_IP;
+        CHECK_THROWS_AS(map(), vsag::VsagException);
+        common_param.metric_ = vsag::MetricType::METRIC_TYPE_L2SQR;
+        param["reorder_source"].SetString("precise");
+        CHECK_THROWS_AS(map(), vsag::VsagException);
+        param["reorder_source"].SetString("base");
+        param["pipnn_build_quantization_type"].SetString("rabitq");
+        CHECK_THROWS_AS(map(), vsag::VsagException);
+    }
+
+    SECTION("reject invalid fused graph storage") {
+        auto param = make_param();
+        param["rabitq_fused_graph_storage"].SetBool(true);
+        require_invalid_argument(param, "rabitq_fused_graph_storage must be a string");
+        param["rabitq_fused_graph_storage"].SetString("csr");
+        require_invalid_argument(param, "rabitq_fused_graph_storage must be inline or ginger_csr");
+        param["rabitq_fused_datacell"].SetBool(false);
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        require_invalid_argument(param,
+                                 "rabitq_fused_graph_storage requires rabitq_fused_datacell");
+    }
+
+    SECTION("CSR buffer size requires a positive row count and Ginger CSR") {
+        auto param = make_param();
+        param["rabitq_fused_csr_buffer_size"].SetUint64(4096);
+        require_invalid_argument(
+            param, "rabitq_fused_csr_buffer_size requires rabitq_fused_graph_storage=ginger_csr");
+        param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+        for (const auto* value : {"0", "-1", "1.5", "true", R"("2")", "null"}) {
+            CAPTURE(value);
+            param["rabitq_fused_csr_buffer_size"].SetJson(vsag::JsonType::Parse(value));
+            require_invalid_argument(param,
+                                     "rabitq_fused_csr_buffer_size must be a positive integer");
+        }
+    }
+
     SECTION("accept filter widths one through four") {
         for (int32_t filter_bits = 1; filter_bits <= 4; ++filter_bits) {
             auto param = make_param();

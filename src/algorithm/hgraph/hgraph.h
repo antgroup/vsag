@@ -618,13 +618,13 @@ private:
                         const LoadParameters* load_parameters = nullptr);
 
     void
-    deserialize_label_info_streaming(StreamReader& reader) const;
+    deserialize_label_info_streaming(StreamReader& reader);
 
     DatasetPtr
     sample_train_dataset(const DatasetPtr& base) const;
 
     void
-    train_codes_with_dataset(const DatasetPtr& train_data);
+    train_codes_with_dataset(const DatasetPtr& train_data, const DatasetPtr& full_data);
 
     // Batch-local encoded rows, indexed by input position rather than reserved inner ID.
     // Keep them alive until every insertion task has drained, including on failure.
@@ -894,7 +894,10 @@ private:
 
     /// Read label (external id) mappings from stream.
     void
-    deserialize_label_info(StreamReader& reader) const;
+    deserialize_label_rows(StreamReader& reader);
+
+    void
+    deserialize_label_info(StreamReader& reader);
 
     /// Legacy serialize for version [0.12.*, 0.14.*].
     void
@@ -1298,6 +1301,10 @@ private:
     Vector<GraphInterfacePtr> route_graphs_;   // upper-layer route graphs
     GraphInterfacePtr bottom_graph_{nullptr};  // base-level graph (all vectors)
     std::shared_ptr<HGraphRaBitQFusedDataCell> rabitq_fused_datacell_{nullptr};
+    // During deserialization, wait for both the label and code components before
+    // publishing the soft deletions. These components can be read in parallel.
+    uint64_t pending_csr_deleted_count_{0};
+    Vector<InnerIdType> pending_csr_deleted_ids_{allocator_};
     std::shared_ptr<RaBitQSplitDataCellInterface> rabitq_split_codes_{nullptr};
     std::shared_ptr<HGraphRaBitQSearcher> rabitq_fused_searcher_{nullptr};
     SparseGraphDatacellParamPtr hierarchical_datacell_param_{nullptr};  // params for route graphs
