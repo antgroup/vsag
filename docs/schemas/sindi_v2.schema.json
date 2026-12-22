@@ -193,7 +193,7 @@
           "minimum": 0,
           "maximum": 4294967295,
           "default": 0,
-          "description": "Coarse candidate pool size before reranking (0 uses topk).",
+          "description": "Coarse candidate pool size before reranking (0 uses 500 * topk; explicit values must be <= 500 * topk).",
           "x-vsag-tier": 1
         },
         "query_prune_ratio": {

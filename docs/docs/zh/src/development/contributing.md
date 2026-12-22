@@ -6,7 +6,7 @@ status: specialized
 
 # 贡献到 VSAG
 
-感谢你参与 VSAG 贡献。本页介绍如何报告问题、发起 Pull Request，以及通过代码审查与合并门禁。如果你是第一次参与开源贡献，可以先跟随 [First Contributions 中文教程](https://github.com/firstcontributions/first-contributions/blob/main/docs/translations/README.zh-cn.md) 熟悉基本流程。
+感谢参与 VSAG 贡献——本指南介绍如何报告问题、发起 Pull Request，以及通过自动化代码审查与合并门禁。如果你是第一次参与开源贡献，可以先跟随 [First Contributions 中文教程](https://github.com/firstcontributions/first-contributions/blob/main/docs/translations/README.zh-cn.md) 熟悉基本流程。
 
 ## 我可以做哪些贡献
 
@@ -35,8 +35,9 @@ status: specialized
 切换下方场景，查看合入 `main` 的 PR 在双 Bot 审查、行内 `/ignore`、维护者 `/approve`、`PR CI Gate`、Risk Check 与自动 Squash Merge 之间的流转：
 
 <style>
-.vsag-wf { --wf-bg: var(--bg, #ffffff); --wf-card: var(--sidebar-bg, #f6f8fa); --wf-fg: var(--fg, #1f2328); --wf-muted: #57606a; --wf-border: var(--table-border-color, #d0d7de); --wf-primary: var(--links, #2563eb); --wf-ok: #1a7f37; --wf-warn: #bf8700; margin: 1rem 0 1.5rem; padding: 0.75rem 0.9rem; border: 1px solid var(--wf-border); border-radius: 10px; background: var(--wf-bg); color: var(--wf-fg); }
-html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf { --wf-muted: #9aa5b1; --wf-ok: #3fb950; --wf-warn: #d29922; }
+.vsag-wf { --wf-bg: var(--bg, #ffffff); --wf-card: #f6f8fa; --wf-fg: var(--fg, #1f2328); --wf-muted: #57606a; --wf-border: #cbd5e1; --wf-primary: #1d4ed8; --wf-ok: #1a7f37; --wf-warn: #bf8700; margin: 1rem 0 1.5rem; padding: 0.75rem 0.9rem; border: 1px solid var(--wf-border); border-radius: 10px; background: var(--wf-bg); color: var(--wf-fg); }
+html.rust .vsag-wf { --wf-card: #ecebe4; --wf-muted: #4b5563; --wf-border: #b8b2a6; --wf-primary: #1d4ed8; }
+html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf { --wf-card: #1e2430; --wf-muted: #9aa5b1; --wf-border: #3b4454; --wf-primary: #2563eb; --wf-ok: #3fb950; --wf-warn: #d29922; }
 .vsag-wf-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding-bottom: 0.6rem; border-bottom: 1px solid var(--wf-border); font-size: 13px; }
 .vsag-wf-group { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .vsag-wf-btn { padding: 0.3rem 0.6rem; border: 1px solid var(--wf-border); border-radius: 6px; background: var(--wf-card); color: var(--wf-fg); font: inherit; font-size: 12px; line-height: 1.3; cursor: pointer; }
@@ -498,13 +499,7 @@ html.coal .vsag-wf, html.navy .vsag-wf, html.ayu .vsag-wf { --wf-muted: #9aa5b1;
 })();
 </script>
 
-## 我该如何贡献
-
-### 贡献代码
-
-欢迎直接发起 Pull Request 改进代码、文档或示例，并在描述中关联相关 Issue。
-
-### 贡献流程
+## 贡献流程
 
 VSAG 采用 [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow) 协作开发。
 
@@ -523,7 +518,7 @@ git pull upstream main
 git checkout -b my-topic-branch
 ```
 
-### 一些准则
+## 贡献准则
 
 - 新功能必须附带验证正确性并防止回归的测试。
 - Bug 修复必须补充覆盖触发场景的回归测试。
@@ -531,7 +526,7 @@ git checkout -b my-topic-branch
 - 公开头文件（`include/`）不得包含内部头文件（`src/`）。
 - 新功能的长期维护成本默认由 VSAG 开发组承担，评审时会权衡收益与维护成本。
 
-### 签署 DCO（Developer Certificate of Origin）
+## 签署 DCO（Developer Certificate of Origin）
 
 所有提交都必须包含 [Developer Certificate of Origin (DCO)](https://developercertificate.org/) 签名，格式为 `Signed-off-by: Full Name <email address>`；缺少 DCO 签名的提交无法合入。
 
@@ -556,18 +551,18 @@ Assisted-by: OpenCode:claude-opus-4.7
 
 人类提交者需审阅 AI 生成的修改、确保许可证合规，并对该贡献承担全部责任。
 
-### Commit 信息与 PR 标签
+## Commit 信息与 PR 标签
 
 - Commit 信息遵循 [Conventional Commits](https://www.conventionalcommits.org/)，常用前缀包括 `feat:`、`fix:`、`docs:`、`chore:`、`refactor:`、`test:`、`ci:`。
 - 如需跳过 CI，将 `[skip ci]` 放在提交标题**开头**，例如 `[skip ci] docs: fix typo in README`。
 - 每个 PR **必须**包含 `kind/*`（`kind/bug`、`kind/feature`、`kind/improvement` 或 `kind/documentation`）和 `version/*`（如 `version/1.0`）两类标签，由 Mergify 强制校验。通常由 `@vsag-bot` 自动添加，请核对并修正。
 - `kind/bug` 和 `kind/feature` 类 PR 必须使用 `Fixes: #N` 等自动关闭关键字关联 Issue。
 
-### 编码风格
+## 编码风格
 
 修改 C++ 代码前请阅读 [C++ 编码指南](coding_style.md)，了解 clang-format 20 和 clang-tidy 20 规范、命名约定、诊断抑制方式与本地检查命令。
 
-### 本地测试
+## 本地测试
 
 提交前运行完整测试套件并确认全部通过：
 

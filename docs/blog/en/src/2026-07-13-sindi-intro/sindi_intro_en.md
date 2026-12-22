@@ -175,6 +175,8 @@ On the 10-million-document dataset, DMQ reduced the size of the reranking data b
 
 ## 3. Using SINDI in VSAG
 
+> **Current documentation:** In current VSAG releases, the `"sindi"` factory name shown below is maintained as a `[Legacy]` (Tier 3) index. New sparse-vector deployments should use `"sindi_v2"` (Tier 1, supporting in-memory and disk-backed postings plus attribute filtering); see the [SINDI_V2 reference](https://vsag.io/docs/en/indexes/sindi_v2.html) and [Sparse Vector Search guide](https://vsag.io/docs/en/scenarios/sparse_search.html).
+
 ### Build and search examples
 
 The following configuration creates a sparse index for maximum inner product search.

@@ -12,6 +12,7 @@
     .lbl-muted { fill: #6e6a66; }
     .global { stroke: #b88a16; stroke-width: 1.5; stroke-dasharray: 4 4; }
   </style>
+  <rect width="720" height="320" rx="8" fill="#ffffff"/>
 
   <!-- Left panel: uniform -->
   <g transform="translate(20,20)">

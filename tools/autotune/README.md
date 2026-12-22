@@ -9,7 +9,7 @@ The typed C++ API is experimental, build-tree-only, and is not installed with VS
   [docs/docs/zh/src/tuning/autotune_and_eval.md](../../docs/docs/zh/src/tuning/autotune_and_eval.md#autotune)
 - V1 CLI JSON input/output contract:
   [AutoTune V1 API](../../docs/docs/en/src/resources/autotune_api_v1.md)
-- Website: <https://vsag.io/docs/tuning/autotune_and_eval.html#autotune>
+- English website: <https://vsag.io/docs/en/tuning/autotune_and_eval.html#autotune>
 - Chinese website: <https://vsag.io/docs/zh/tuning/autotune_and_eval.html#autotune>
 - Example request:
   [examples/sift_hgraph_autotune_request.json](examples/sift_hgraph_autotune_request.json)

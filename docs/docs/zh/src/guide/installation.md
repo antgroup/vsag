@@ -36,7 +36,7 @@ TestPyPI 安装方式、本地打包流程及接口说明详见 [Python (pyvsag)
 npm install vsag
 ```
 
-npm 包 `vsag` 支持 Node.js 16.0.0 及以上版本（基于 Node-API v8），内置 TypeScript 类型声明（`dist/index.d.ts`），绑定源码位于 `typescript/` 目录。导出类、源码构建步骤与接口详情参见 [Node.js / TypeScript（vsag）](../api/typescript.md)。
+npm 包 `vsag` 支持 Node.js 16.0.0 及以上版本（基于 C++17 [node-addon-api](https://github.com/nodejs/node-addon-api) 与 `cmake-js` 构建的 Node-API v8 原生扩展），内置 TypeScript 类型声明（`dist/index.d.ts`），绑定源码位于 `node_bindings/` 与 `typescript/` 目录。导出类、源码构建步骤与接口详情参见 [Node.js / TypeScript（vsag）](../api/typescript.md)。
 
 ### 独立 C++ 与 C 预编译包
 

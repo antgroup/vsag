@@ -11,12 +11,12 @@ related:
   - docs-map.md
   - contribution-workflow.md
   - ../../.github/scripts/check-docs.mjs
-last-reviewed: 2026-12-17
+last-reviewed: 2026-12-22
 -->
 
 # Documentation Style Guide
 
-This guide defines the writing rules, feature tiering model, metadata contract, and section templates for VSAG user-facing documentation under `docs/docs/{en,zh}/src/` (published at <https://vsag.io/docs>). Read it before creating, rewriting, or extending user-facing documentation pages.
+This guide defines the writing rules, feature tiering model, metadata contract, and section templates for VSAG user-facing documentation under `docs/docs/{en,zh}/src/` (published at <https://vsag.io/docs/en/> and <https://vsag.io/docs/zh/>). Read it before creating, rewriting, or extending user-facing documentation pages.
 
 ## Authoring workflow and bilingual parity
 

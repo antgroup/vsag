@@ -82,7 +82,7 @@ int main() {
 }
 ```
 
-### Python (`pyvsag`)
+### Python（`pyvsag`）
 
 ```python
 import json

@@ -5,8 +5,8 @@ ann-benchmarks style hdf5 dataset, reporting partition uniformity, locality pres
 and build cost.
 
 See the API documentation for the partitioner itself:
-[`docs/docs/en/src/indexes/rpt_partition.md`](../../docs/docs/en/src/indexes/rpt_partition.md) /
-[`docs/docs/zh/src/indexes/rpt_partition.md`](../../docs/docs/zh/src/indexes/rpt_partition.md).
+- Local docs: [`docs/docs/en/src/indexes/rpt_partition.md`](../../docs/docs/en/src/indexes/rpt_partition.md) / [`docs/docs/zh/src/indexes/rpt_partition.md`](../../docs/docs/zh/src/indexes/rpt_partition.md)
+- Published docs: <https://vsag.io/docs/en/indexes/rpt_partition.html> / <https://vsag.io/docs/zh/indexes/rpt_partition.html>
 
 ## Build
 

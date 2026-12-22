@@ -87,7 +87,7 @@ VSAG 在 C++、Python（`pyvsag`）、C 与 TypeScript（`vsag`）各语言绑�
 | --- | --- | --- | --- |
 | `"hgraph"`、`"lazy_hgraph"` | `{"hgraph": {...}}` | `ef_search` | `"lazy_hgraph"` 在平坦阶段与图阶段统一使用 `"hgraph"`。 |
 | `"ivf"` | `{"ivf": {...}}` | `scan_buckets_count` | 控制探测倒排桶数与重排前的粗排 `factor` 倍率。 |
-| `"sindi_v2"` | `{"sindi_v2": {...}}` | 无（`n_candidate` 默认 `0`） | `n_candidate: 0` 时粗排候选池大小默认取 `topk`。 |
+| `"sindi_v2"` | `{"sindi_v2": {...}}` | 无（`n_candidate` 默认 `0`） | `n_candidate: 0` 时粗排候选池大小默认取 `500 * topk`（上限 `500 * topk`）。 |
 | `"simq"` | `{"simq": {...}}` | 无（默认继承构建期 `coarse_k` / `rerank_k`） | 传入正整数可按查询覆盖构建期默认值。 |
 | `"pyramid"` | `{"pyramid": {...}}` | `ef_search` | `KnnSearch` 校验 `1 <= ef_search <= max(100 * topk, 1000)`。 |
 | `"brute_force"`、`"warp"` | 根级 `{"parallelism": 4}` 或 `{"brute_force": {...}}` | 无（`{}` 使用默认值） | **切勿**将 WARP 搜索参数嵌套在 `"warp"` 子对象内。 |
@@ -268,7 +268,7 @@ VSAG 在 C++、Python（`pyvsag`）、C 与 TypeScript（`vsag`）各语言绑�
 | `remap_term_ids` | 构建 | bool | `false` | 将稀疏或大跨度外部 `uint32` 词项 ID 紧凑重映射为内部连续 ID。 |
 | `term_io` | 构建 | object | `{"type": "reader_io"}` | 倒排表 IO：直接调用 `Build` 时需设为 `"memory_io"` 或带 `file_path` 的磁盘后端。 |
 | `rerank_io` | 构建 | object | `{"type": "block_memory_io"}` | 正排精排存储后端（`block_memory_io`、`reader_io`、`mmap_io`、`buffer_io`、`async_io`）。 |
-| `n_candidate` | 搜索（`"sindi_v2"`） | uint32 | `0` | 精排前的粗排候选池大小（`0` 默认取 `topk`）。 |
+| `n_candidate` | 搜索（`"sindi_v2"`） | uint32 | `0` | 精排前的粗排候选池大小（`0` 默认取 `500 * topk`，显式设置须 `<= 500 * topk`）。 |
 | `query_prune_ratio` | 搜索（`"sindi_v2"`） | float | `0.0` | 扫描倒排前跳过的查询低权重质量比例，范围 `[0.0, 1.0)`。 |
 | `filter_callback_limit` | 搜索（`"sindi_v2"`） | uint64 | `0` | 带过滤查询最多执行的 `Filter::CheckValid` 次数（`0` 表示不限）。 |
 | `window_parallelism` | 搜索（`"sindi_v2"`） | uint32 | `1` | 不可变内存索引配合 `SearchResource` 时的分区并行槽位数（`[1, 16]`）。 |

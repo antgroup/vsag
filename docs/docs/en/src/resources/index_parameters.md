@@ -87,7 +87,7 @@ Pass the Search JSON string to `KnnSearch`, `RangeSearch`, `SearchWithRequest`, 
 | --- | --- | --- | --- |
 | `"hgraph"`, `"lazy_hgraph"` | `{"hgraph": {...}}` | `ef_search` | `"lazy_hgraph"` uses `"hgraph"` across both flat and graph phases. |
 | `"ivf"` | `{"ivf": {...}}` | `scan_buckets_count` | Controls probed centroid buckets and coarse `factor` pool size. |
-| `"sindi_v2"` | `{"sindi_v2": {...}}` | none (`n_candidate` defaults to `0`) | `n_candidate: 0` defaults the coarse pool to `topk`. |
+| `"sindi_v2"` | `{"sindi_v2": {...}}` | none (`n_candidate` defaults to `0`) | `n_candidate: 0` defaults the coarse pool to `500 * topk` (`<= 500 * topk`). |
 | `"simq"` | `{"simq": {...}}` | none (`coarse_k` / `rerank_k` inherit build values) | Positive values override build-time `coarse_k` and `rerank_k`. |
 | `"pyramid"` | `{"pyramid": {...}}` | `ef_search` | Enforces `1 <= ef_search <= max(100 * topk, 1000)` on `KnnSearch`. |
 | `"brute_force"`, `"warp"` | root `{"parallelism": 4}` or `{"brute_force": {...}}` | none (`{}` uses defaults) | Do **not** nest WARP search options under `"warp"`. |
@@ -268,7 +268,7 @@ Term-first sparse inverted index for BM25 and learned sparse vectors across memo
 | `remap_term_ids` | build | bool | `false` | Map wide or sparse external `uint32` term IDs into compact internal IDs. |
 | `term_io` | build | object | `{"type": "reader_io"}` | Posting backend: set `"memory_io"` or file-backed `"async_io"` / `"mmap_io"` / `"buffer_io"` when building. |
 | `rerank_io` | build | object | `{"type": "block_memory_io"}` | Forward rerank backend (`block_memory_io`, `reader_io`, `mmap_io`, `buffer_io`, `async_io`). |
-| `n_candidate` | search (`"sindi_v2"`) | uint32 | `0` | Coarse candidate pool before reranking (`0` uses `topk`). |
+| `n_candidate` | search (`"sindi_v2"`) | uint32 | `0` | Coarse candidate pool before reranking (`0` uses `500 * topk`; must be `<= 500 * topk`). |
 | `query_prune_ratio` | search (`"sindi_v2"`) | float | `0.0` | Lowest-weight query term mass skipped before scanning postings, in `[0.0, 1.0)`. |
 | `filter_callback_limit` | search (`"sindi_v2"`) | uint64 | `0` | Maximum `Filter::CheckValid` calls per filtered query (`0` means unlimited). |
 | `window_parallelism` | search (`"sindi_v2"`) | uint32 | `1` | Parallel KNN slots (`[1, 16]`) on immutable in-memory indexes with `SearchResource`. |
