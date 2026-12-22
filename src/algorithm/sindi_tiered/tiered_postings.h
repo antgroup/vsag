@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -16,6 +15,7 @@
 #include <vector>
 
 #include "tiered_plan.h"
+#include "utils/float_utils.h"
 #include "utils/timer.h"
 #include "vsag/dataset.h"
 
@@ -35,7 +35,8 @@ struct Term {
     static constexpr uint32_t MAX_CODE = (1U << (44 - ROW_BITS)) - 1;
     static constexpr uint32_t BREAK_CODE = 1U << 18;
     static constexpr float BREAK_WEIGHT = BREAK_CODE / SCALE;
-    static constexpr uint32_t BREAK_BITS = std::bit_cast<uint32_t>(BREAK_WEIGHT);
+    static constexpr uint32_t BREAK_BITS = 0x42800000U;  // IEEE 754 binary32 for 64.0F.
+    static_assert(BREAK_WEIGHT == 64.0F);
     static constexpr uint32_t DROP_BITS = 12;
     static_assert(BREAK_CODE + ((0x7f7fffffU - BREAK_BITS) >> DROP_BITS) <= MAX_CODE);
 
@@ -58,16 +59,15 @@ struct Term {
         const auto code =
             weight < BREAK_WEIGHT
                 ? Rounded(weight * SCALE)
-                : BREAK_CODE + ((std::bit_cast<uint32_t>(weight) - BREAK_BITS) >> DROP_BITS);
+                : BREAK_CODE + ((BitCast<uint32_t>(weight) - BREAK_BITS) >> DROP_BITS);
         return PackCode(id, row, code);
     }
 
     static float
     ManualValue(uint64_t entry) {
         const auto code = Weight(entry);
-        return code < BREAK_CODE
-                   ? static_cast<float>(code) / SCALE
-                   : std::bit_cast<float>(BREAK_BITS + ((code - BREAK_CODE) << DROP_BITS));
+        return code < BREAK_CODE ? static_cast<float>(code) / SCALE
+                                 : BitCast<float>(BREAK_BITS + ((code - BREAK_CODE) << DROP_BITS));
     }
 
     static uint64_t
@@ -477,7 +477,7 @@ private:
                         const auto local = (entry >> head_bits) & mask;
                         auto add = [&](float contribution) {
                             active[used] = static_cast<uint16_t>(local);
-                            used += std::bit_cast<uint32_t>(scores[local]) == 0;
+                            used += BitCast<uint32_t>(scores[local]) == 0;
                             scores[local] += contribution;
                         };
                         if constexpr (exceptional) {

@@ -455,6 +455,7 @@ TEST_CASE("Tiered sort keys cover large weights without changing the term or row
     using tiered::Term;
     constexpr auto row = tiered::Postings::MAX_ROWS - 1;
     constexpr float limit = 65535.0F / Term::SCALE;
+    REQUIRE(Term::Weight(Term::Pack(0, row, Term::BREAK_WEIGHT)) == Term::BREAK_CODE);
     uint64_t previous = UINT64_MAX;
     for (float w : {0.0F,
                     0.038F,

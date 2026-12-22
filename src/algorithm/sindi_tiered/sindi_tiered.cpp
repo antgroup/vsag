@@ -658,7 +658,7 @@ SindiTiered::KnnSearch(const DatasetPtr& query,
             std::shared_ptr<Allocator> owner;
             DatasetPtr data;
         };
-        auto storage = std::make_shared<OwnedResult>(common_.allocator_, result);
+        auto storage = std::make_shared<OwnedResult>(OwnedResult{common_.allocator_, result});
         return {storage, result.get()};
     }
     return result;

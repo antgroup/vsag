@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "utils/float_utils.h"
+
 namespace vsag::tiered {
 
 // Statistics are local to a block. No query samples or global vocabulary needed.
@@ -23,12 +25,12 @@ struct WeightProfile {
     Encode(float w) {
         // Non-negative IEEE floats sort by their bits. Keep the exponent and eight
         // fraction bits here; the final weight code is fitted to its term's range.
-        return static_cast<uint16_t>(std::max(1U, std::bit_cast<uint32_t>(w) >> 15));
+        return static_cast<uint16_t>(std::max(1U, BitCast<uint32_t>(w) >> 15));
     }
 
     static float
     Decode(uint32_t code) {
-        return std::bit_cast<float>(code << 15);
+        return BitCast<float>(code << 15);
     }
 
     void
