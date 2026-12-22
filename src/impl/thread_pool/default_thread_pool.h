@@ -42,6 +42,10 @@ public:
     DefaultThreadPool&
     operator=(DefaultThreadPool&&) = delete;
 
+    // Blocks external producers while queued tasks reach SetQueueSizeLimit(). Nested
+    // submissions from one of this pool's own workers bypass queue-limit backpressure so a
+    // worker never stalls waiting for itself to drain the queue; callers that block on
+    // sub-task futures must still execute inline when IsCurrentThread() is true.
     std::future<void>
     Enqueue(std::function<void(void)> task) override;
 
@@ -70,16 +74,19 @@ private:
     start_worker_locked(const std::shared_ptr<SharedState>& state);
 
     static void
-    worker_loop(std::shared_ptr<SharedState> state, WorkerHandle* worker);
+    worker_loop(std::shared_ptr<SharedState> state, std::shared_ptr<WorkerHandle> worker);
+
+    static void
+    detach_raw_thread_noexcept(std::thread& thread) noexcept;
 
     static void
     join_raw_thread_noexcept(std::thread& thread, const char* role) noexcept;
 
     static void
-    join_worker_direct_noexcept(std::unique_ptr<WorkerHandle>& worker) noexcept;
+    join_worker_direct_noexcept(const std::shared_ptr<WorkerHandle>& worker) noexcept;
 
     static void
-    join_worker_noexcept(std::unique_ptr<WorkerHandle>& worker) noexcept;
+    join_worker_noexcept(std::shared_ptr<WorkerHandle>& worker) noexcept;
 
     void
     shutdown() noexcept;

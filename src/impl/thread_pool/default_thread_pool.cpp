@@ -27,7 +27,6 @@
 namespace vsag {
 namespace {
 thread_local std::uint64_t current_pool_id = 0;
-thread_local bool is_deferred_self_worker = false;
 
 std::uint64_t
 allocate_pool_id() noexcept {
@@ -78,18 +77,19 @@ struct DefaultThreadPool::SharedState {
     std::condition_variable condition_producers;
     std::condition_variable condition_consumers;
     std::condition_variable in_flight_condition;
-    std::vector<std::unique_ptr<WorkerHandle>> active_workers;
-    std::vector<std::unique_ptr<WorkerHandle>> retired_workers;
+    std::vector<std::shared_ptr<WorkerHandle>> active_workers;
+    std::vector<std::shared_ptr<WorkerHandle>> retired_workers;
     std::queue<std::packaged_task<void()>> tasks;
     std::uint64_t pool_size{0};
     std::uint64_t max_queue_size{100000};
     std::uint64_t waiting_producers{0};
+    std::uint64_t retiring_workers{0};
     std::uint64_t in_flight{0};
     bool stop{false};
 };
 
 struct DefaultThreadPool::ScopedWorkerJoiner {
-    std::vector<std::unique_ptr<WorkerHandle>> workers;
+    std::vector<std::shared_ptr<WorkerHandle>> workers;
 
     ScopedWorkerJoiner() = default;
     ScopedWorkerJoiner(const ScopedWorkerJoiner&) = delete;
@@ -128,18 +128,39 @@ public:
     operator=(DeferredWorkerReaper&&) = delete;
 
     void
-    Enqueue(std::unique_ptr<WorkerHandle> worker) noexcept {
+    Enqueue(std::shared_ptr<WorkerHandle>& worker) noexcept {
+        std::vector<std::shared_ptr<WorkerHandle>> single;
+        std::vector<std::shared_ptr<WorkerHandle>> empty;
         if (!worker || !worker->thread.joinable()) {
+            worker.reset();
             return;
         }
-        is_deferred_self_worker = true;
+        try {
+            single.push_back(std::move(worker));
+        } catch (...) {
+            detach_raw_thread_noexcept(worker->thread);
+            worker.reset();
+            return;
+        }
+        EnqueueBatch(single, empty);
+    }
+
+    void
+    EnqueueBatch(std::vector<std::shared_ptr<WorkerHandle>>& first,
+                 std::vector<std::shared_ptr<WorkerHandle>>& second) noexcept {
         bool start_reaper = false;
         try {
             std::thread previous_reaper;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                pending_.push_back(std::move(worker));
-                if (!reaper_running_) {
+                const std::uint64_t incoming = first.size() + second.size();
+                if (incoming > 0) {
+                    pending_.reserve(pending_.size() + incoming);
+                    active_deferred_ids_.reserve(active_deferred_ids_.size() + incoming);
+                }
+                append_batch_locked(first);
+                append_batch_locked(second);
+                if (!pending_.empty() && !reaper_running_) {
                     reaper_running_ = true;
                     start_reaper = true;
                     if (reaper_thread_.joinable()) {
@@ -155,22 +176,22 @@ public:
                 reaper_thread_ = std::thread([this]() { this->reap_loop(); });
             }
         } catch (const std::exception& e) {
-            recover_enqueue_failure(worker, start_reaper, e.what());
+            recover_enqueue_failure(first, second, start_reaper, e.what());
         } catch (...) {
-            recover_enqueue_failure(worker, start_reaper, "unknown exception");
+            recover_enqueue_failure(first, second, start_reaper, "unknown exception");
         }
     }
 
     void
     Flush() noexcept {
-        if (is_deferred_self_worker) {
-            return;
-        }
         try {
+            const auto self_id = std::this_thread::get_id();
             std::thread finished_reaper;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                if (reaper_thread_.get_id() == std::this_thread::get_id()) {
+                if (reaper_thread_.get_id() == self_id ||
+                    std::find(active_deferred_ids_.begin(), active_deferred_ids_.end(), self_id) !=
+                        active_deferred_ids_.end()) {
                     return;
                 }
                 idle_cv_.wait(lock, [this]() { return !reaper_running_ && pending_.empty(); });
@@ -193,12 +214,40 @@ private:
     }
 
     void
+    append_batch_locked(std::vector<std::shared_ptr<WorkerHandle>>& workers) {
+        for (auto& worker : workers) {
+            if (worker && worker->thread.joinable()) {
+                active_deferred_ids_.push_back(worker->thread.get_id());
+                pending_.push_back(std::move(worker));
+            } else {
+                worker.reset();
+            }
+        }
+        workers.clear();
+    }
+
+    static void
+    detach_batch_noexcept(std::vector<std::shared_ptr<WorkerHandle>>& workers) noexcept {
+        for (auto& item : workers) {
+            if (item && item->thread.joinable()) {
+                // Each running worker holds its own shared_ptr<WorkerHandle>, so detaching
+                // under resource exhaustion keeps WorkerHandle valid through worker_loop exit
+                // without risking self-join or cross-worker future deadlock on the caller.
+                detach_raw_thread_noexcept(item->thread);
+            }
+            item.reset();
+        }
+        workers.clear();
+    }
+
+    void
     reap_loop() noexcept {
         for (;;) {
-            std::vector<std::unique_ptr<WorkerHandle>> batch;
+            std::vector<std::shared_ptr<WorkerHandle>> batch;
             try {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (pending_.empty()) {
+                    active_deferred_ids_.clear();
                     reaper_running_ = false;
                     idle_cv_.notify_all();
                     return;
@@ -208,55 +257,56 @@ private:
                 return;
             }
             for (auto& handle : batch) {
+                const auto joined_id = (handle && handle->thread.joinable())
+                                           ? handle->thread.get_id()
+                                           : std::thread::id{};
                 join_worker_direct_noexcept(handle);
+                handle.reset();
+                if (joined_id != std::thread::id{}) {
+                    try {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        auto it = std::find(
+                            active_deferred_ids_.begin(), active_deferred_ids_.end(), joined_id);
+                        if (it != active_deferred_ids_.end()) {
+                            active_deferred_ids_.erase(it);
+                        }
+                    } catch (...) {  // NOLINT(bugprone-empty-catch)
+                    }
+                }
             }
         }
     }
 
     void
-    recover_enqueue_failure(std::unique_ptr<WorkerHandle>& unqueued,
+    recover_enqueue_failure(std::vector<std::shared_ptr<WorkerHandle>>& first,
+                            std::vector<std::shared_ptr<WorkerHandle>>& second,
                             bool started_owner,
                             const char* reason) noexcept {
         try {
             logger::error("DefaultThreadPool failed to schedule deferred worker join: {}", reason);
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
-        if (unqueued && unqueued->thread.joinable()) {
-            try {
-                unqueued->thread.detach();
-            } catch (...) {  // NOLINT(bugprone-empty-catch)
-            }
-        }
+        detach_batch_noexcept(first);
+        detach_batch_noexcept(second);
         if (!started_owner) {
             return;
         }
-        std::vector<std::unique_ptr<WorkerHandle>> orphaned;
+        std::vector<std::shared_ptr<WorkerHandle>> orphaned;
         try {
             std::lock_guard<std::mutex> lock(mutex_);
             orphaned.swap(pending_);
+            active_deferred_ids_.clear();
             reaper_running_ = false;
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
         idle_cv_.notify_all();
-        const auto self_id = std::this_thread::get_id();
-        for (auto& item : orphaned) {
-            if (!item || !item->thread.joinable()) {
-                continue;
-            }
-            if (item->thread.get_id() == self_id) {
-                try {
-                    item->thread.detach();
-                } catch (...) {  // NOLINT(bugprone-empty-catch)
-                }
-            } else {
-                join_worker_direct_noexcept(item);
-            }
-        }
+        detach_batch_noexcept(orphaned);
     }
 
     std::mutex mutex_;
     std::condition_variable idle_cv_;
-    std::vector<std::unique_ptr<WorkerHandle>> pending_;
+    std::vector<std::shared_ptr<WorkerHandle>> pending_;
+    std::vector<std::thread::id> active_deferred_ids_;
     std::thread reaper_thread_;
     bool reaper_running_{false};
 };
@@ -289,24 +339,33 @@ DefaultThreadPool::FlushDeferredWorkerJoins() noexcept {
 
 void
 DefaultThreadPool::start_worker_locked(const std::shared_ptr<SharedState>& state) {
-    auto handle = std::make_unique<WorkerHandle>();
-    auto* raw_handle = handle.get();
-    handle->thread = std::thread([state, raw_handle]() { worker_loop(state, raw_handle); });
+    auto handle = std::make_shared<WorkerHandle>();
+    handle->thread = std::thread([state, handle]() { worker_loop(state, handle); });
     state->active_workers.push_back(std::move(handle));
 }
 
 void
-DefaultThreadPool::worker_loop(std::shared_ptr<SharedState> state, WorkerHandle* worker) {
+DefaultThreadPool::worker_loop(std::shared_ptr<SharedState> state,
+                               std::shared_ptr<WorkerHandle> worker) {
     for (;;) {
         std::packaged_task<void()> task;
         bool notify_producers = false;
         {
             std::unique_lock<std::mutex> lock(state->mutex);
-            state->condition_consumers.wait(lock, [&state, worker]() {
+            state->condition_consumers.wait(lock, [&state, &worker]() {
                 return state->stop || worker->retired || !state->tasks.empty();
             });
             if (worker->retired || (state->stop && state->tasks.empty())) {
+                const bool was_retired = worker->retired;
+                if (was_retired && state->retiring_workers > 0) {
+                    --state->retiring_workers;
+                }
+                const bool forward_wakeup = was_retired && !state->stop && !state->tasks.empty();
                 worker->exited = true;
+                lock.unlock();
+                if (forward_wakeup) {
+                    state->condition_consumers.notify_all();
+                }
                 return;
             }
             task = std::move(state->tasks.front());
@@ -333,6 +392,17 @@ DefaultThreadPool::worker_loop(std::shared_ptr<SharedState> state, WorkerHandle*
 }
 
 void
+DefaultThreadPool::detach_raw_thread_noexcept(std::thread& thread) noexcept {
+    if (!thread.joinable()) {
+        return;
+    }
+    try {
+        thread.detach();
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+}
+
+void
 DefaultThreadPool::join_raw_thread_noexcept(std::thread& thread, const char* role) noexcept {
     if (!thread.joinable()) {
         return;
@@ -344,28 +414,19 @@ DefaultThreadPool::join_raw_thread_noexcept(std::thread& thread, const char* rol
             logger::error("DefaultThreadPool failed to join {} thread: {}", role, e.what());
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
-        if (thread.joinable()) {
-            try {
-                thread.detach();
-            } catch (...) {  // NOLINT(bugprone-empty-catch)
-            }
-        }
+        detach_raw_thread_noexcept(thread);
     } catch (...) {
         try {
             logger::error("DefaultThreadPool failed to join {} thread: unknown exception", role);
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
-        if (thread.joinable()) {
-            try {
-                thread.detach();
-            } catch (...) {  // NOLINT(bugprone-empty-catch)
-            }
-        }
+        detach_raw_thread_noexcept(thread);
     }
 }
 
 void
-DefaultThreadPool::join_worker_direct_noexcept(std::unique_ptr<WorkerHandle>& worker) noexcept {
+DefaultThreadPool::join_worker_direct_noexcept(
+    const std::shared_ptr<WorkerHandle>& worker) noexcept {
     if (!worker) {
         return;
     }
@@ -373,15 +434,17 @@ DefaultThreadPool::join_worker_direct_noexcept(std::unique_ptr<WorkerHandle>& wo
 }
 
 void
-DefaultThreadPool::join_worker_noexcept(std::unique_ptr<WorkerHandle>& worker) noexcept {
+DefaultThreadPool::join_worker_noexcept(std::shared_ptr<WorkerHandle>& worker) noexcept {
     if (!worker || !worker->thread.joinable()) {
+        worker.reset();
         return;
     }
     if (worker->thread.get_id() == std::this_thread::get_id()) {
-        DeferredWorkerReaper::Instance().Enqueue(std::move(worker));
+        DeferredWorkerReaper::Instance().Enqueue(worker);
         return;
     }
     join_worker_direct_noexcept(worker);
+    worker.reset();
 }
 
 void
@@ -415,6 +478,24 @@ DefaultThreadPool::shutdown() noexcept {
     }
     state_->condition_consumers.notify_all();
     state_->condition_producers.notify_all();
+
+    // When destruction originates on one of this pool's own workers, hand off peer workers as
+    // well as the current worker to the external reaper so the initiating task can return and
+    // make its future ready without deadlocking against a peer waiting on that future.
+    const auto self_id = std::this_thread::get_id();
+    bool initiated_on_pool_worker = (current_pool_id == state_->pool_id);
+    if (!initiated_on_pool_worker) {
+        auto matches_self = [self_id](const std::shared_ptr<WorkerHandle>& worker) {
+            return worker && worker->thread.get_id() == self_id;
+        };
+        initiated_on_pool_worker =
+            std::any_of(retired.workers.begin(), retired.workers.end(), matches_self) ||
+            std::any_of(active.workers.begin(), active.workers.end(), matches_self);
+    }
+    if (initiated_on_pool_worker) {
+        DeferredWorkerReaper::Instance().EnqueueBatch(retired.workers, active.workers);
+        return;
+    }
     retired.JoinAll();
     active.JoinAll();
 }
@@ -423,9 +504,10 @@ std::future<void>
 DefaultThreadPool::Enqueue(std::function<void(void)> task) {
     std::packaged_task<void()> packaged(std::move(task));
     std::future<void> res = packaged.get_future();
+    bool notify_all_consumers = false;
     {
         std::unique_lock<std::mutex> lock(state_->mutex);
-        if (state_->tasks.size() >= state_->max_queue_size) {
+        if (state_->tasks.size() >= state_->max_queue_size && current_pool_id != state_->pool_id) {
             WaitingProducerGuard waiting_guard(state_->waiting_producers);
             state_->condition_producers.wait(lock, [this]() {
                 return state_->tasks.size() < state_->max_queue_size || state_->stop;
@@ -436,8 +518,13 @@ DefaultThreadPool::Enqueue(std::function<void(void)> task) {
         }
         state_->tasks.push(std::move(packaged));
         ++state_->in_flight;
+        notify_all_consumers = (state_->retiring_workers > 0);
     }
-    state_->condition_consumers.notify_one();
+    if (notify_all_consumers) {
+        state_->condition_consumers.notify_all();
+    } else {
+        state_->condition_consumers.notify_one();
+    }
     return res;
 }
 
@@ -464,7 +551,7 @@ DefaultThreadPool::SetPoolSize(std::uint64_t limit) {
         if (state_->stop) {
             return;
         }
-        if (!state_->retired_workers.empty()) {
+        if (!state_->retired_workers.empty() && current_pool_id != state_->pool_id) {
             exited_retired.workers.reserve(state_->retired_workers.size());
             const auto self_id = std::this_thread::get_id();
             auto it = state_->retired_workers.begin();
@@ -485,9 +572,11 @@ DefaultThreadPool::SetPoolSize(std::uint64_t limit) {
                 state_->pool_size = state_->active_workers.size();
             }
         } else if (limit < old_size) {
-            state_->retired_workers.reserve(state_->retired_workers.size() + (old_size - limit));
+            const std::uint64_t retiring_delta = old_size - limit;
+            state_->retired_workers.reserve(state_->retired_workers.size() + retiring_delta);
             for (std::uint64_t i = limit; i < old_size; ++i) {
                 state_->active_workers[i]->retired = true;
+                ++state_->retiring_workers;
                 state_->retired_workers.push_back(std::move(state_->active_workers[i]));
             }
             state_->active_workers.resize(limit);
