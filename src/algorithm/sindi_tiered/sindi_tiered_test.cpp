@@ -12,6 +12,7 @@
 #include <sstream>
 #include <type_traits>
 
+#include "allocator/memory_record_allocator.h"
 #include "tiered_snapshot.h"
 #include "unittest.h"
 #include "vsag/vsag.h"
@@ -89,6 +90,36 @@ TEST_CASE("Tiered sparse search combines disjoint postings", "[ut][SindiTiered]"
     v.len_ = 1;
     v.ids_ = &miss;
     REQUIRE(index->KnnSearch(q, 1, search).value()->GetDim() == 0);
+}
+
+TEST_CASE("Tiered search handles null result allocations", "[ut][SindiTiered]") {
+    struct ResultAllocator final : fixtures::MemoryRecordAllocator {
+        void*
+        Allocate(uint64_t size) override {
+            return size == reject_bytes ? nullptr : MemoryRecordAllocator::Allocate(size);
+        }
+        uint64_t reject_bytes{0};
+    } allocator;
+
+    auto index = Factory::CreateIndex("sindi_tiered", PARAMS).value();
+    uint32_t term = 9;
+    float weight = 1.0F;
+    int64_t id = 17;
+    SparseVector row{1, &term, &weight};
+    REQUIRE(index->Build(dataset(&row, 1, &id)).has_value());
+
+    const std::string params = "{}";
+    SearchParam search(false, params, nullptr, &allocator);
+    // A single hit needs one ID and one distance. Reject each array separately.
+    allocator.reject_bytes = GENERATE(sizeof(int64_t), sizeof(float));
+    CAPTURE(allocator.reject_bytes);
+    auto result = index->KnnSearch(dataset(&row), 1, search);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().type == ErrorType::NO_ENOUGH_MEMORY);
+    REQUIRE(allocator.GetCurrentMemory() == 0);
+
+    ++term;
+    REQUIRE(index->KnnSearch(dataset(&row), 1, search).value()->GetDim() == 0);
 }
 
 TEST_CASE("Tiered sparse search keeps row and window boundaries", "[ut][SindiTiered]") {

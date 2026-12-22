@@ -9,6 +9,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <limits>
+#include <new>
 #include <nlohmann/json.hpp>
 #include <string_view>
 #include <unordered_set>
@@ -645,6 +646,9 @@ SindiTiered::KnnSearch(const DatasetPtr& query,
     work.CheckDeadline();
     auto* alloc = allocator != nullptr ? allocator : allocator_;
     auto [result, distances, ids] = create_fast_dataset(static_cast<int64_t>(hits.size()), alloc);
+    if (!hits.empty() && (ids == nullptr || distances == nullptr)) {
+        throw std::bad_alloc();
+    }
     for (uint64_t i = 0; i < hits.size(); ++i) {
         const auto& hit = hits[i];
         ids[i] = data_->labels[hit.row];
