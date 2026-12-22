@@ -49,12 +49,9 @@ FlattenReorder::QueryFusedLowerBound(float* distances,
     }
     auto* query_allocator =
         select_query_allocator(ctx == nullptr ? nullptr : ctx->alloc, allocator_);
+    // Both affine and legacy 1+7 bounds use only the filter. Fetch supplements at rerank.
     fused_graph_->VisitScoringViews(
-        ids,
-        count,
-        split_codes->UsesLegacyHnswFusedCodec(),
-        query_allocator,
-        [&](uint64_t i, const auto& code) {
+        ids, count, false, query_allocator, [&](uint64_t i, const auto& code) {
             if (not split_codes->ComputeFusedOneBitWithFilterIP(computer,
                                                                 code.cluster_id,
                                                                 code.one_bit_code,

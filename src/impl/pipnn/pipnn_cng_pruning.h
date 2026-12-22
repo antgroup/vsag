@@ -51,6 +51,8 @@ public:
 
     // Forward is in distance/ID order. Only its protected prefix was transposed. Each
     // proposal comes from a different source, so at most limit proposals need sorting.
+    // This is the final merge before publication. We skip a second alpha prune and
+    // publish prefix, reverse links, then backfill, without a global distance sort.
     static void
     MergeReverse(Row& forward,
                  std::span<Row::value_type> proposals,
@@ -64,6 +66,7 @@ public:
         const auto primary = std::min<uint64_t>(PrimaryDegree(limit), forward.size());
         if (primary + proposals.size() > limit) {
             const auto closer = [&](const auto& lhs, const auto& rhs) {
+                // Preferences are indexed by source. Several sources can prefer this row.
                 const bool left = preferred[lhs.second] == destination;
                 const bool right = preferred[rhs.second] == destination;
                 return left != right ? left : lhs < rhs;

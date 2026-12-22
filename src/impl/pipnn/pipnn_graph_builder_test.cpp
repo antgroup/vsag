@@ -2615,7 +2615,7 @@ TEST_CASE("PiPNN inserts reverse edges after forward pruning", "[ut][pipnn][pipn
         select(i, false);
         full += pruner.Selected().size() == degree;
     }
-    const bool batch = degree <= 35 && full >= 96;
+    const bool batch = vsag::PiPNNCNGPruner::ShouldBatch(degree, full, count);
     CAPTURE(full, batch);
     if (degree == 32) {
         REQUIRE(batch == (dimensions == 128));
@@ -2703,6 +2703,14 @@ TEST_CASE("PiPNN Alpha-CNG merges bounded reverse proposals", "[ut][pipnn][pipnn
         preferred[7] = 8;
         Pruner::MergeReverse(forward, proposals, preferred, destination, 4, scratch);
         const Row expected({{1, 1}, {2, 2}, {9, 9}, {7, 5}}, allocator);
+        REQUIRE(forward == expected);
+    }
+    SECTION("several uncovered sources can prefer the same destination") {
+        Row proposals({{3, 3}, {8, 9}, {8, 7}, {7, 8}}, allocator);
+        preferred[7] = preferred[8] = preferred[9] = destination;
+        Pruner::MergeReverse(forward, proposals, preferred, destination, 4, scratch);
+        // Both slots go to preferred sources, with distance then ID breaking ties.
+        const Row expected({{1, 1}, {2, 2}, {7, 8}, {8, 7}}, allocator);
         REQUIRE(forward == expected);
     }
     SECTION("backfill skips a suffix edge already admitted by the reverse pass") {

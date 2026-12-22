@@ -19,9 +19,9 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <optional>
 
 #include "impl/transform/pca_transformer.h"
-#include "quantization/scalar_quantization/local_scalar_quantizer.h"
 #include "simd/rabitq_lane.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
@@ -224,15 +224,19 @@ HGraphRaBitQFusedDataCell::SetNodeCodes(InnerIdType id,
                                         const uint8_t* one_bit_code,
                                         const uint8_t* supplement_code,
                                         bool replacing,
-                                        const void* original) {
-    Vector<uint8_t> navigation(allocator_);
+                                        const void* original,
+                                        PcaWorkspace* workspace) {
+    std::optional<PcaWorkspace> local;
     if (pca_) {
         CHECK_ARGUMENT(original != nullptr, "fused PCA requires the original vector");
-        Vector<float> projected(pca_dim_, allocator_);
-        Project(static_cast<const float*>(original), projected.data());
-        LocalScalarQuantizer<8> sq8(static_cast<int>(pca_dim_), allocator_);
-        navigation.resize(pca_dim_ + 2 * sizeof(float));
-        sq8.EncodeOneImpl(projected.data(), navigation.data());
+        if (workspace == nullptr) {
+            workspace = &local.emplace(pca_dim_, allocator_);
+        }
+        CHECK_ARGUMENT(workspace->projected.size() == pca_dim_ and
+                           workspace->navigation.size() == pca_dim_ + 2 * sizeof(float),
+                       "fused PCA workspace dimension mismatch");
+        Project(static_cast<const float*>(original), workspace->projected.data());
+        workspace->sq8.EncodeOneImpl(workspace->projected.data(), workspace->navigation.data());
     }
     const bool guard_update = replacing and HasExternalSupplement() and not HasMemorySupplement();
     if (guard_update and failed_updates_.find(id) == failed_updates_.end()) {
@@ -242,6 +246,7 @@ HGraphRaBitQFusedDataCell::SetNodeCodes(InnerIdType id,
     }
     SetFusedCodes(id, cluster_id, one_bit_code, supplement_code);
     if (pca_) {
+        const auto& navigation = workspace->navigation;
         std::memcpy(MutableNodeRecord(id) + pca_offset_, navigation.data(), navigation.size());
     }
     std::memcpy(MutableNodeRecord(id) + label_offset_, &label, sizeof(label));

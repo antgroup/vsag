@@ -28,6 +28,7 @@
 #include "hash_types.h"
 #include "index_common_param.h"
 #include "layout/aligned_block_layout.h"
+#include "quantization/scalar_quantization/local_scalar_quantizer.h"
 #include "rabitq_fused_code_storage.h"
 #include "utils/byte_buffer.h"
 
@@ -134,6 +135,19 @@ public:
     DuplicateTrackerPtr
     CreateDuplicateTracker() override;
 
+    // Each parallel publication task owns its scratch until the batch is complete.
+    struct PcaWorkspace {
+        PcaWorkspace(uint64_t dim, Allocator* allocator)
+            : projected(dim, allocator),
+              navigation(dim + 2 * sizeof(float), allocator),
+              sq8(static_cast<int>(dim), allocator) {
+        }
+
+        Vector<float> projected;
+        Vector<uint8_t> navigation;
+        LocalScalarQuantizer<8> sq8;
+    };
+
     void
     SetNodeCodes(InnerIdType id,
                  LabelType label,
@@ -141,7 +155,8 @@ public:
                  const uint8_t* one_bit_code,
                  const uint8_t* supplement_code,
                  bool replacing = false,
-                 const void* original = nullptr);
+                 const void* original = nullptr,
+                 PcaWorkspace* workspace = nullptr);
 
     void
     SetLabel(InnerIdType id, LabelType label);

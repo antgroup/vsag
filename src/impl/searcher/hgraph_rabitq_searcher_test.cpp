@@ -983,6 +983,21 @@ public:
     }
 };
 
+class CountingSupplementCodes final
+    : public RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR, MemoryIO> {
+public:
+    using Base = RaBitQSplitDataCell<MetricType::METRIC_TYPE_L2SQR, MemoryIO>;
+    using Base::Base;
+
+    void
+    ReadSupplements(const InnerIdType* ids, uint64_t count, uint8_t* codes) const override {
+        rows_read += count;
+        Base::ReadSupplements(ids, count, codes);
+    }
+
+    mutable uint64_t rows_read{0};
+};
+
 struct FusedGraphFixture {
     FlattenInterfacePtr flatten;
     std::shared_ptr<RaBitQSplitDataCellInterface> split;
@@ -1001,7 +1016,8 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
                    InnerIdType node_count,
                    bool support_duplicate,
                    bool external_supplement,
-                   bool force_fallback_traversal) {
+                   bool force_fallback_traversal,
+                   uint64_t pca_dim = 0) {
     constexpr InnerIdType train_count = 256;
     constexpr uint32_t cluster_count = 16;
     FusedGraphFixture fixture;
@@ -1028,6 +1044,10 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
         auto io_param = std::make_shared<MemoryIOParameter>();
         fixture.flatten =
             std::make_shared<FallbackTraversalSplitDataCell>(quant_param, io_param, common_param);
+    } else if (pca_dim != 0) {
+        auto quant_param = QuantizerParameter::GetQuantizerParameterByJson(quant_json);
+        fixture.flatten = std::make_shared<CountingSupplementCodes>(
+            quant_param, std::make_shared<MemoryIOParameter>(), common_param);
     } else {
         auto param_json = JsonType::Parse(R"({
             "codes_type": "rabitq_split",
@@ -1056,7 +1076,10 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
                                                                 fixture.split->OneBitCodeSize(),
                                                                 fixture.split->SupplementCodeSize(),
                                                                 common_param,
-                                                                ext_storage);
+                                                                ext_storage,
+                                                                false,
+                                                                pca_dim);
+    fixture.graph->TrainPca(fixture.vectors.data(), train_count);
     fixture.filters.resize(node_count);
     fixture.supplements.resize(node_count);
     fixture.clusters.resize(node_count);
@@ -1071,7 +1094,9 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
                                     static_cast<LabelType>(id),
                                     fixture.clusters[id],
                                     fixture.filters[id].data(),
-                                    fixture.supplements[id].data());
+                                    fixture.supplements[id].data(),
+                                    false,
+                                    fixture.vectors.data() + id * dim);
     }
 
     // Build a 2-hop graph with >5 neighbors from node 0 so both Batch4 and tail loops execute.
@@ -1108,6 +1133,50 @@ init_reasoning_targets(ReasoningContext& reasoning, InnerIdType node_count, Allo
 }
 
 }  // namespace
+
+TEST_CASE("Fused PCA bounds read supplements only for full reranking",
+          "[ut][HGraphRaBitQSearcher][fused_pca][external_supplement]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr InnerIdType count = 12;
+    constexpr uint64_t dim = 64;
+    const auto bits = GENERATE(1U, 3U);
+    auto fx = make_fused_fixture(allocator, dim, 8, bits, count, false, true, false, 16);
+    REQUIRE(fx.split->UsesLegacyHnswFusedCodec() == (bits == 1));
+    auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
+    REQUIRE(codes != nullptr);
+    codes->rows_read = 0;
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    HGraphRaBitQSearcher searcher(common, nullptr);
+    InnerSearchParam param;
+    param.ep = 0;
+    param.ef = count;
+    param.topk = 3;
+    param.rerank_topk = 3;
+    param.rabitq_rerank_candidates = 3;
+    param.enable_rabitq_one_bit_search = true;
+    param.enable_reorder = true;
+    auto visited = std::make_shared<VisitedList>(count, allocator.get());
+    SearchStatistics stats;
+    QueryContext ctx{.alloc = allocator.get(), .stats = &stats};
+    const auto result =
+        searcher.Search(fx.graph, fx.flatten, visited, fx.vectors.data(), param, &ctx, nullptr);
+    REQUIRE(result != nullptr);
+    REQUIRE(result->Size() == 3);
+    CHECK(stats.reorder_lower_bound_probe_count.load() == count);
+    CHECK(stats.reorder_distance_count.load() == 3);
+    CHECK(codes->rows_read == 3);
+
+    // A cached finite scorer query must not mask a non-finite original PCA input.
+    param.rabitq_fused_computer = fx.split->FactoryFusedComputer(fx.vectors.data());
+    std::vector<float> invalid(dim, 0.0F);
+    invalid.back() = std::numeric_limits<float>::quiet_NaN();
+    CHECK(searcher.Search(fx.graph, fx.flatten, visited, invalid.data(), param, &ctx, nullptr) ==
+          nullptr);
+    CHECK(codes->rows_read == 3);
+}
 
 TEST_CASE("HGraph RaBitQ searcher AffineScorer<1> and LegacyOneBitScorer",
           "[ut][HGraphRaBitQSearcher]") {

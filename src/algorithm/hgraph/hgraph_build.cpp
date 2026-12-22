@@ -21,6 +21,7 @@
 #include <future>
 #include <limits>
 #include <new>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -495,6 +496,11 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
         for (uint64_t begin = 0; begin < inner_ids.size(); begin += batch_size) {
             const auto end = std::min<uint64_t>(begin + batch_size, inner_ids.size());
             auto publish_batch = [this, data, &inner_ids, &fused_codes, begin, end]() {
+                std::optional<HGraphRaBitQFusedDataCell::PcaWorkspace> workspace;
+                const auto dim = this->rabitq_fused_datacell_->PcaDim();
+                if (fused_codes != nullptr and dim != 0) {
+                    workspace.emplace(dim, allocator_);
+                }
                 for (uint64_t i = begin; i < end; ++i) {
                     if (fused_codes != nullptr) {
                         const auto view = fused_codes->View(i);
@@ -505,7 +511,8 @@ HGraph::build_by_batch_graph(const DatasetPtr& data, bool use_pipnn) {
                             view.one_bit_code,
                             view.supplement_code,
                             false,
-                            get_data(data, static_cast<int64_t>(i)));
+                            get_data(data, static_cast<int64_t>(i)),
+                            workspace ? &*workspace : nullptr);
                     } else {
                         this->sync_fused_node_codes(inner_ids[i],
                                                     get_data(data, static_cast<int64_t>(i)));

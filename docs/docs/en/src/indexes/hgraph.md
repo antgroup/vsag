@@ -301,7 +301,9 @@ HGraph arranges vectors in a multi-layer proximity graph where sparse upper laye
 
 With `pipnn_cng_reverse` enabled and `max_degree` up to 35, Alpha-CNG checks up to 256 evenly spaced local IDs and skips non-representatives. If forward pruning fills at least three quarters of the sampled rows, it reserves room for reverse edges. At degree 32 this means aiming for 24 forward neighbors and protecting up to 16 of the closest survivors. Only protected edges generate reverse proposals. Each row merges the proposals in one batch and backfills unused slots with the remaining forward neighbors.
 
-If a node has no incoming protected edge, one of its reverse proposals gets priority at the least contested destination. Other proposals compete by distance, with local ID breaking ties. The degree cap still applies, so some nodes can remain unreachable. If the sample is empty, fewer rows are full, or the degree exceeds 35, Alpha-CNG keeps the original forward target of `min(max_degree, 35)` and re-prunes full rows on reverse insertion. Rebuild an existing index to change its graph.
+The batch merge skips a second alpha pruning pass. This preserves more reverse links but can admit neighbors close to an already protected neighbor, reducing diversity. A source with no protected incoming edge gives one proposal priority at its least contested destination. Several sources can prefer the same destination. When space runs out, priority proposals compete first, then ordinary proposals. Within each group, shorter distances win, with local ID breaking ties. Priority does not guarantee a slot or reachability.
+
+If the sample is empty, fewer than three quarters of the sampled rows are full, or the degree exceeds 35, Alpha-CNG keeps the original forward target of `min(max_degree, 35)` and re-prunes full rows on reverse insertion. Rebuild an existing index to change its graph.
 
 ### Experimental adaptive pruning
 

@@ -1705,8 +1705,16 @@ search_fused(const HGraphRaBitQFusedDataCellPtr& graph,
     if (has_direct_traversal_query) {
         Vector<float> projected(allocator);
         if (graph->PcaDim() != 0) {
+            // PCA is FP32-only and SetNodeCodes projects original vectors. Match that input
+            // space even when the scorer transforms its own copy of the query.
+            const auto* original = static_cast<const float*>(query);
+            for (uint64_t i = 0; i < traversal_query.dim; ++i) {
+                if (not std::isfinite(original[i])) {
+                    return nullptr;
+                }
+            }
             projected.resize(graph->PcaDim());
-            graph->Project(static_cast<const float*>(query), projected.data());
+            graph->Project(original, projected.data());
         }
         const auto run_direct_search = [&](const auto& scorer) {
             const bool external = graph->HasExternalSupplement();
