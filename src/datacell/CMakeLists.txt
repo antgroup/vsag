@@ -29,6 +29,10 @@ target_link_libraries (
   PRIVATE transform quantizer io attr coverage_config vsag_src_common)
 
 add_library (datacell OBJECT ${DATACELL_SRCS})
+if (DIST_CONTAINS_AVX512)
+    set_property (SOURCE ginger_pca_codec.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                  VSAG_GINGER_PCA_AVX512=1)
+endif ()
 target_link_libraries (datacell PRIVATE transform quantizer io attr coverage_config vsag_src_common)
 if (NOT VSAG_DATACELL_COMPILE_JOBS STREQUAL "0")
     # Both object libraries share one budget on memory-limited builders.

@@ -378,7 +378,19 @@ public:
             CHECK_ARGUMENT(ids[i] < Capacity(), "invalid fused record id");
         }
         if (count == 0 or not need_supplement or not HasExternalSupplement()) {
+            // PCA traversal has not touched the full-dimensional filter rows. Overlap
+            // their first read with scoring, after validating every id above.
+            constexpr uint64_t lookahead = 6;
+            const bool cold_filters = pca_dim_ != 0 and not need_supplement;
+            if (cold_filters) {
+                for (uint64_t i = 0; i < std::min(count, lookahead); ++i) {
+                    PrefetchFusedFilter(ids[i]);
+                }
+            }
             for (uint64_t i = 0; i < count; ++i) {
+                if (cold_filters and i + lookahead < count) {
+                    PrefetchFusedFilter(ids[i + lookahead]);
+                }
                 visit(i, GetCodeView(ids[i]));
             }
             return;

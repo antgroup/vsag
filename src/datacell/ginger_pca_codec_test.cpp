@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -92,6 +93,51 @@ TEST_CASE("Ginger navigation uses the rotated 4-bit codebook and asymmetric int8
     check_rotation(3, {0x09, 0x05});
     check_rotation(240, {0xba, 0x59, 0xb2, 0x25, 0x55, 0x3a, 0xb1, 0x21});
     check_rotation(368, {0xab, 0x2d, 0x03, 0x32, 0x31, 0xac, 0x59, 0x98});
+}
+
+TEST_CASE("Ginger packed dot preserves signs and exact tails across SIMD widths",
+          "[ut][datacell][ginger_pca_codec]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr float header[] = {64.0F, 1.0F};
+    constexpr int signs[] = {-127, 127, 0, -1, 1, -127, -127, 127, 127};
+    for (uint64_t dim : {126, 127, 128, 129, 239, 240, 241, 255, 256, 257, 367, 368, 369, 1024}) {
+        CAPTURE(dim);
+        GingerPcaCodec codec(allocator.get(), dim);
+        // Offset all streams by one byte and end exactly at the allocation boundary.
+        std::vector<uint8_t> q(codec.QuerySize(dim) + 1);
+        auto* query = q.data() + 1;
+        std::memcpy(query, header, sizeof(header));
+        const auto pairs = (dim + 1) / 2;
+        for (uint64_t i = 0; i < dim; ++i) {
+            query[sizeof(header) + i / 2 + (i % 2) * pairs] =
+                static_cast<uint8_t>(signs[i % std::size(signs)]);
+        }
+        std::array<std::vector<uint8_t>, 4> rows;
+        const uint8_t* bases[4];
+        for (uint64_t b = 0; b < 4; ++b) {
+            rows[b].resize(codec.CodeSize(dim) + 1);
+            auto* code = rows[b].data() + 1;
+            bases[b] = code;
+            std::memcpy(code, header, sizeof(header));
+            for (uint64_t i = 0; i < pairs; ++i) {
+                const auto lo = (i + 7 * b) % 16;
+                const auto hi = (3 * i + b) % 16;
+                code[sizeof(header) + i] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+        float dots[4], distances[4];
+        codec.DotBatch4(query, bases, dots);
+        codec.DistanceBatch4(query, bases, distances);
+        for (uint64_t b = 0; b < 4; ++b) {
+            CAPTURE(b);
+            const float dot = ReferenceDot(query, bases[b], dim);
+            const float distance = 128.0F - 2 * dot;
+            CHECK(dots[b] == dot);
+            CHECK(distances[b] == distance);
+            CHECK(codec.Dot(query, bases[b]) == dot);
+            CHECK(codec.Distance(query, bases[b]) == distance);
+        }
+    }
 }
 
 TEST_CASE("Ginger navigation dot and L2 agree with unpacked coordinates for unaligned rows",

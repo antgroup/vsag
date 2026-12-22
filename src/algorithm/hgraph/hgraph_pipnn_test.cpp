@@ -1909,8 +1909,8 @@ TEST_CASE("HGraph Alpha-CNG Ginger PCA updates and reloads 4+4 CSR navigation co
           "[ut][pipnn][hgraph][rabitq_split][fused][fused_pca][ginger_pca][ginger_csr]") {
     // Omit the dimension for automatic selection, then exercise explicit zero and
     // both the scalar tail and the four-at-a-time projection paths.
-    const int64_t requested = GENERATE(-1, 0, 31, 48);
-    const int64_t dim = requested < 0 ? 512 : 128;
+    const int64_t requested = GENERATE(-1, 0, 31, 48, 240);
+    const int64_t dim = requested == 240 ? 1024 : (requested < 0 ? 512 : 128);
     const uint64_t expected_dim = requested < 0 ? 112 : static_cast<uint64_t>(requested);
     constexpr int64_t count = 96;
     constexpr int64_t k = 7;
@@ -2029,7 +2029,16 @@ TEST_CASE("HGraph Alpha-CNG Ginger PCA updates and reloads 4+4 CSR navigation co
     const auto restored_code = check_navigation(restored, updated.data());
     CHECK(restored_code == replacement);
     const auto actual = search(restored);
+    REQUIRE(restored->SetImmutable().has_value());
+    const auto frozen = restored->KnnSearch(
+        query,
+        k,
+        R"({"hgraph":{"ef_search":80,"rabitq_rerank_candidates":32,"search_no_lock":true}})");
+    REQUIRE(frozen.has_value());
+    REQUIRE(frozen.value()->GetDim() == k);
     for (int64_t i = 0; i < k; ++i) {
+        CHECK(frozen.value()->GetIds()[i] == expected->GetIds()[i]);
+        CHECK(frozen.value()->GetDistances()[i] == expected->GetDistances()[i]);
         CHECK(actual->GetIds()[i] == expected->GetIds()[i]);
         CHECK(actual->GetDistances()[i] == expected->GetDistances()[i]);
     }

@@ -234,6 +234,47 @@ PackNavigation(const float* values, uint64_t dim, float squared_norm, bool query
 }
 
 #ifdef VSAG_GINGER_PCA_AVX2
+#ifdef VSAG_GINGER_PCA_AVX512
+// The sign bit of each 4-bit index negates its centroid. Fold both query signs
+// into the packed indices in one XOR, then use unsigned magnitudes for maddubs.
+// Each adjacent pair is bounded by 2 * 127 * 127, so no int16 saturation occurs.
+template <uint64_t Count>
+__attribute__((target("avx512f,avx512bw"))) void
+DotAvx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
+    const auto lut =
+        _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(CENTROIDS)));
+    const auto mask = _mm512_set1_epi8(15);
+    const auto ones = _mm512_set1_epi16(1);
+    __m512i sums[Count]{};
+    for (uint64_t i = 0; i < pairs; i += 64) {
+        // Overlap the last block with its predecessor. Clear the repeated query
+        // lanes once per batch so that every base load stays inside its row.
+        const auto offset = std::min(i, pairs - 64);
+        const __mmask64 active = ~uint64_t{0} << (i - offset);
+        const auto q0 = _mm512_maskz_loadu_epi8(active, query + offset);
+        const auto q1 = _mm512_maskz_loadu_epi8(active, query + pairs + offset);
+        const auto flip =
+            _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q0, 4), _mm512_set1_epi8(8)),
+                            _mm512_and_si512(q1, _mm512_set1_epi8(-128)));
+        const auto mag0 = _mm512_abs_epi8(q0);
+        const auto mag1 = _mm512_abs_epi8(q1);
+        for (uint64_t b = 0; b < Count; ++b) {
+            const auto code = _mm512_loadu_si512(bases[b] + sizeof(Header) + offset);
+            const auto bits = _mm512_xor_si512(code, flip);
+            const auto lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(bits, mask));
+            const auto hi =
+                _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(bits, 4), mask));
+            const auto even = _mm512_madd_epi16(_mm512_maddubs_epi16(mag0, lo), ones);
+            const auto odd = _mm512_madd_epi16(_mm512_maddubs_epi16(mag1, hi), ones);
+            sums[b] = _mm512_add_epi32(sums[b], _mm512_add_epi32(even, odd));
+        }
+    }
+    for (uint64_t b = 0; b < Count; ++b) {
+        out[b] = static_cast<float>(_mm512_reduce_add_epi32(sums[b]));
+    }
+}
+#endif
+
 // No VNNI needed. Move the query sign to the centroid so VPMADDUBSW
 // accumulates exact signed products. A pair is bounded by 2 * 127 * 127.
 __attribute__((target("avx2"))) inline __m256i
@@ -294,7 +335,15 @@ Score(const uint8_t* query, const uint8_t* const* bases, uint64_t dim, float* ou
 #ifdef VSAG_GINGER_PCA_AVX2
     constexpr auto MAX_DIM = std::numeric_limits<int32_t>::max() / (127 * 127);
     if (pairs >= 32 && dim <= MAX_DIM && __builtin_cpu_supports("avx2")) {
-        DotAvx2<Count>(q, bases, pairs, out);
+#ifdef VSAG_GINGER_PCA_AVX512
+        if (pairs >= 64 && __builtin_cpu_supports("avx512f") &&
+            __builtin_cpu_supports("avx512bw")) {
+            DotAvx512<Count>(q, bases, pairs, out);
+        } else
+#endif
+        {
+            DotAvx2<Count>(q, bases, pairs, out);
+        }
     } else
 #endif
     {
