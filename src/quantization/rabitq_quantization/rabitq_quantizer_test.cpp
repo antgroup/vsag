@@ -816,6 +816,61 @@ TEST_CASE("RaBitQ one-bit split code-code distance", "[ut][RaBitQuantizer]") {
     REQUIRE(std::abs(quantizer.Compute(code1.data(), code2.data()) - distance) <= 1e-6F);
 }
 
+TEMPLATE_TEST_CASE_SIG("RaBitQ split preserves residual lengths and original vector norms",
+                       "[ut][RaBitQuantizer][rabitq_split][split_norms]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_L2SQR,
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    constexpr uint64_t dim = 64;
+    constexpr bool is_l2 = metric == MetricType::METRIC_TYPE_L2SQR;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> quantizer(dim,
+                                     is_l2 ? dim : dim / 2,
+                                     32,
+                                     8,
+                                     false,
+                                     false,
+                                     allocator.get(),
+                                     RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                     3);
+    auto check_distance = [&](const float* base, const float* query, float expected, float margin) {
+        std::vector<uint8_t> code(quantizer.GetCodeSize());
+        std::vector<uint8_t> filter(quantizer.GetOneBitCodeSize());
+        std::vector<uint8_t> supplement(quantizer.GetSupplementCodeSize());
+        REQUIRE(quantizer.EncodeOne(base, code.data()));
+        quantizer.SplitCode(code.data(), filter.data(), supplement.data());
+        auto computer = quantizer.FactoryComputer();
+        computer->SetQuery(query);
+        float distance = 0.0F;
+        REQUIRE(quantizer.ComputeDistWithSplitCode(
+            *computer, filter.data(), supplement.data(), &distance));
+        REQUIRE(std::abs(distance - expected) < margin);
+    };
+
+    if constexpr (is_l2) {
+        // An untrained index learns its centroid from the first single-row Add.
+        std::vector<float> center(dim, 0.0F);
+        center[0] = 1.0F;
+        REQUIRE(quantizer.TrainImpl(center.data(), 1));
+        auto nearby = center;
+        nearby[1] = 0.001F;
+        check_distance(center.data(), center.data(), 0.0F, 1e-8F);
+        check_distance(center.data(), nearby.data(), 1e-6F, 1e-8F);
+        check_distance(nearby.data(), center.data(), 1e-6F, 1e-8F);
+        check_distance(nearby.data(), nearby.data(), 0.0F, 1e-8F);
+    } else {
+        // PCA preserves this axis, but the first dim / 2 input coordinates are all zero.
+        std::vector<float> training(2 * dim, 0.0F);
+        training[dim - 1] = 1.0F;
+        training[2 * dim - 1] = -1.0F;
+        REQUIRE(quantizer.TrainImpl(training.data(), 2));
+        check_distance(training.data(), training.data(), 0.0F, 1e-4F);
+        check_distance(training.data(), training.data() + dim, 2.0F, 1e-4F);
+    }
+}
+
 TEST_CASE("RaBitQ Split Code Storage", "[ut][RaBitQuantizer]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     const uint64_t dim = GENERATE(64, 960);
