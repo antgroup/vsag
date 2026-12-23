@@ -35,13 +35,13 @@ generate_bit_lookup_table() {
     std::array<std::array<uint8_t, 8>, 256> table{};
     for (int byte_value = 0; byte_value < 256; ++byte_value) {
         for (int bit_pos = 0; bit_pos < 8; ++bit_pos) {
-            table[byte_value][bit_pos] = ((byte_value >> bit_pos) & 1) ? 1 : 0;
+            table[byte_value][bit_pos] = static_cast<uint8_t>((byte_value >> bit_pos) & 1);
         }
     }
     return table;
 }
 
-static constexpr auto g_bit_lookup_table = generate_bit_lookup_table();
+static constexpr auto BIT_LOOKUP_TABLE = generate_bit_lookup_table();
 
 namespace vsag::sve {
 #if defined(ENABLE_SVE)
@@ -54,37 +54,37 @@ namespace sq4_tail = generic;
 
 float
 L2Sqr(const void* pVect1v, const void* pVect2v, const void* qty_ptr) {
-    auto* pVect1 = (float*)pVect1v;
-    auto* pVect2 = (float*)pVect2v;
-    auto qty = *((uint64_t*)qty_ptr);
-    return sve::FP32ComputeL2Sqr(pVect1, pVect2, qty);
+    const auto* lhs = static_cast<const float*>(pVect1v);
+    const auto* rhs = static_cast<const float*>(pVect2v);
+    const auto qty = *static_cast<const uint64_t*>(qty_ptr);
+    return sve::FP32ComputeL2Sqr(lhs, rhs, qty);
 }
 float
 INT8L2Sqr(const void* pVect1v, const void* pVect2v, const void* qty_ptr) {
-    auto* pVect1 = (int8_t*)pVect1v;
-    auto* pVect2 = (int8_t*)pVect2v;
-    auto qty = *((uint64_t*)qty_ptr);
-    return sve::INT8ComputeL2Sqr(pVect1, pVect2, qty);
+    const auto* lhs = static_cast<const int8_t*>(pVect1v);
+    const auto* rhs = static_cast<const int8_t*>(pVect2v);
+    const auto qty = *static_cast<const uint64_t*>(qty_ptr);
+    return sve::INT8ComputeL2Sqr(lhs, rhs, qty);
 }
 float
 InnerProduct(const void* pVect1v, const void* pVect2v, const void* qty_ptr) {
-    auto* pVect1 = (float*)pVect1v;
-    auto* pVect2 = (float*)pVect2v;
-    auto qty = *((uint64_t*)qty_ptr);
-    return sve::FP32ComputeIP(pVect1, pVect2, qty);
+    const auto* lhs = static_cast<const float*>(pVect1v);
+    const auto* rhs = static_cast<const float*>(pVect2v);
+    const auto qty = *static_cast<const uint64_t*>(qty_ptr);
+    return sve::FP32ComputeIP(lhs, rhs, qty);
 }
 
 float
 InnerProductDistance(const void* pVect1, const void* pVect2, const void* qty_ptr) {
-    return 1.0f - sve::InnerProduct(pVect1, pVect2, qty_ptr);
+    return 1.0F - sve::InnerProduct(pVect1, pVect2, qty_ptr);
 }
 
 float
 INT8InnerProduct(const void* pVect1v, const void* pVect2v, const void* qty_ptr) {
-    auto* pVect1 = (int8_t*)pVect1v;
-    auto* pVect2 = (int8_t*)pVect2v;
-    auto qty = *((uint64_t*)qty_ptr);
-    return sve::INT8ComputeIP(pVect1, pVect2, qty);
+    const auto* lhs = static_cast<const int8_t*>(pVect1v);
+    const auto* rhs = static_cast<const int8_t*>(pVect2v);
+    const auto qty = *static_cast<const uint64_t*>(qty_ptr);
+    return sve::INT8ComputeIP(lhs, rhs, qty);
 }
 
 float
@@ -1283,13 +1283,13 @@ RaBitQFloatBinaryIP(const float* vector, const uint8_t* bits, uint64_t dim, floa
 
     const uint64_t num_bytes = dim / 8;
     for (uint64_t i = 0; i < num_bytes; ++i) {
-        memcpy(&predicate_array[i * 8], g_bit_lookup_table[bits[i]].data(), 8);
+        memcpy(&predicate_array[i * 8], BIT_LOOKUP_TABLE[bits[i]].data(), 8);
     }
 
     if (dim % 8 != 0) {
         const uint64_t remaining_bits = dim % 8;
         memcpy(&predicate_array[num_bytes * 8],
-               g_bit_lookup_table[bits[num_bytes]].data(),
+               BIT_LOOKUP_TABLE[bits[num_bytes]].data(),
                remaining_bits);
     }
 
@@ -2512,12 +2512,12 @@ FlipSign(const uint8_t* flip, float* data, uint64_t dim) {
     auto predicate_array = std::make_unique<uint8_t[]>(dim);
     const uint64_t num_bytes = dim / 8;
     for (uint64_t j = 0; j < num_bytes; ++j) {
-        memcpy(&predicate_array[j * 8], g_bit_lookup_table[flip[j]].data(), 8);
+        memcpy(&predicate_array[j * 8], BIT_LOOKUP_TABLE[flip[j]].data(), 8);
     }
     if (dim % 8 != 0) {
         const uint64_t remaining_bits = dim % 8;
         memcpy(&predicate_array[num_bytes * 8],
-               g_bit_lookup_table[flip[num_bytes]].data(),
+               BIT_LOOKUP_TABLE[flip[num_bytes]].data(),
                remaining_bits);
     }
 
@@ -2616,12 +2616,8 @@ NormalizeWithCentroid(const float* from, const float* centroid, float* to, uint6
     } while (svptest_first(svptrue_b32(), predicate));
 
     float norm_sq = svaddv_f32(svptrue_b32(), sum);
-    float norm = 0;
-    if (norm_sq < 1e-5f) {
-        norm = 1.0f;
-    } else {
-        norm = std::sqrt(norm_sq);
-    }
+    const float norm =
+        norm_sq < CENTROID_NORM_SQUARED_THRESHOLD ? CENTROID_UNIT_DIVISOR : std::sqrt(norm_sq);
 
     svfloat32_t normVec = svdup_f32(norm);
     i = 0;
