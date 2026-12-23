@@ -18,6 +18,11 @@
 
 namespace vsag {
 
+// Below this squared length NormalizeWithCentroid leaves the residual unscaled
+// and returns the unit divisor. A genuine unit-length residual also returns 1.
+inline constexpr float CENTROID_NORM_SQUARED_THRESHOLD = 1e-5F;
+inline constexpr float CENTROID_UNIT_DIVISOR = 1.0F;
+
 #define DECLARE_NORMALIZE_FUNCTIONS(ns)                                                       \
     namespace ns {                                                                            \
     void                                                                                      \
