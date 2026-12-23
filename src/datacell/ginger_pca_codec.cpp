@@ -238,7 +238,7 @@ PackNavigation(const float* values, uint64_t dim, float squared_norm, bool query
 // The sign bit of each 4-bit index negates its centroid. Fold both query signs
 // into the packed indices in one XOR, then use unsigned magnitudes for maddubs.
 // Each adjacent pair is bounded by 2 * 127 * 127, so no int16 saturation occurs.
-template <uint64_t Count>
+template <uint64_t Count, bool TwoLines = false>
 __attribute__((target("avx512f,avx512bw"))) void
 DotAvx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
     const auto lut =
@@ -246,20 +246,25 @@ DotAvx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, flo
     const auto mask = _mm512_set1_epi8(15);
     const auto ones = _mm512_set1_epi16(1);
     __m512i sums[Count]{};
+    // A 128-byte row fits in two cache lines. Mask out the header in the
+    // first dot product so neither base load straddles the two lines.
+    if constexpr (TwoLines) {
+        pairs = 128 - sizeof(Header);
+    }
     for (uint64_t i = 0; i < pairs; i += 64) {
-        // Overlap the last block with its predecessor. Clear the repeated query
-        // lanes once per batch so that every base load stays inside its row.
-        const auto offset = std::min(i, pairs - 64);
-        const __mmask64 active = ~uint64_t{0} << (i - offset);
-        const auto q0 = _mm512_maskz_loadu_epi8(active, query + offset);
-        const auto q1 = _mm512_maskz_loadu_epi8(active, query + pairs + offset);
+        const auto start = TwoLines ? i : sizeof(Header) + std::min(i, pairs - 64);
+        const auto skip = TwoLines ? (i == 0 ? sizeof(Header) : 0) : i + sizeof(Header) - start;
+        const __mmask64 active = ~uint64_t{0} << skip;
+        const auto* row = query - sizeof(Header) + start;
+        const auto q0 = _mm512_maskz_loadu_epi8(active, row);
+        const auto q1 = _mm512_maskz_loadu_epi8(active, row + pairs);
         const auto flip =
             _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q0, 4), _mm512_set1_epi8(8)),
                             _mm512_and_si512(q1, _mm512_set1_epi8(-128)));
         const auto mag0 = _mm512_abs_epi8(q0);
         const auto mag1 = _mm512_abs_epi8(q1);
         for (uint64_t b = 0; b < Count; ++b) {
-            const auto code = _mm512_loadu_si512(bases[b] + sizeof(Header) + offset);
+            const auto code = _mm512_loadu_si512(bases[b] + start);
             const auto bits = _mm512_xor_si512(code, flip);
             const auto lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(bits, mask));
             const auto hi =
@@ -269,8 +274,22 @@ DotAvx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, flo
             sums[b] = _mm512_add_epi32(sums[b], _mm512_add_epi32(even, odd));
         }
     }
-    for (uint64_t b = 0; b < Count; ++b) {
-        out[b] = static_cast<float>(_mm512_reduce_add_epi32(sums[b]));
+    if constexpr (Count == 4) {
+        // Each 128-bit lane holds one partial sum per base. Fold the four
+        // lanes together once, keeping the same integer accumulation.
+        const auto ab = _mm512_add_epi32(_mm512_unpacklo_epi32(sums[0], sums[1]),
+                                         _mm512_unpackhi_epi32(sums[0], sums[1]));
+        const auto cd = _mm512_add_epi32(_mm512_unpacklo_epi32(sums[2], sums[3]),
+                                         _mm512_unpackhi_epi32(sums[2], sums[3]));
+        const auto lanes =
+            _mm512_add_epi32(_mm512_unpacklo_epi64(ab, cd), _mm512_unpackhi_epi64(ab, cd));
+        const auto halves =
+            _mm256_add_epi32(_mm512_castsi512_si256(lanes), _mm512_extracti64x4_epi64(lanes, 1));
+        const auto total =
+            _mm_add_epi32(_mm256_castsi256_si128(halves), _mm256_extracti128_si256(halves, 1));
+        _mm_storeu_ps(out, _mm_cvtepi32_ps(total));
+    } else {
+        out[0] = static_cast<float>(_mm512_reduce_add_epi32(sums[0]));
     }
 }
 #endif
@@ -338,7 +357,11 @@ Score(const uint8_t* query, const uint8_t* const* bases, uint64_t dim, float* ou
 #ifdef VSAG_GINGER_PCA_AVX512
         if (pairs >= 64 && __builtin_cpu_supports("avx512f") &&
             __builtin_cpu_supports("avx512bw")) {
-            DotAvx512<Count>(q, bases, pairs, out);
+            if (pairs == 128 - sizeof(Header)) {
+                DotAvx512<Count, true>(q, bases, pairs, out);
+            } else {
+                DotAvx512<Count>(q, bases, pairs, out);
+            }
         } else
 #endif
         {
