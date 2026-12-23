@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <typeinfo>
 #include <utility>
 
 #include "algorithm/inner_index_interface.h"
@@ -508,6 +509,25 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
                            "Cannot merge RaBitQ Split records into a different datacell");
         }
     };
+    const bool split_merge =
+        dynamic_cast<const RaBitQSplitDataCellBase*>(basic_flatten_codes_.get()) != nullptr or
+        dynamic_cast<const RaBitQSplitDataCellBase*>(high_precise_codes_.get()) != nullptr;
+    // The copy loop transfers dense physical rows, graph edges and labels. It cannot
+    // compact tombstones or reconstruct independent per-row stores from Split codes.
+    auto check_split_rows = [](const HGraph& shard) {
+        CHECK_ARGUMENT(not shard.create_new_raw_vector_,
+                       "RaBitQ Split merge does not support a separate raw vector store");
+        CHECK_ARGUMENT(shard.GetNumberRemoved() == 0,
+                       "RaBitQ Split merge requires shards without marked removals");
+        CHECK_ARGUMENT(not shard.support_duplicate_,
+                       "RaBitQ Split merge does not support duplicate tracking");
+        CHECK_ARGUMENT(shard.extra_infos_ == nullptr and shard.attr_filter_index_ == nullptr and
+                           shard.label_table_->GetSourceIdTableRef().empty(),
+                       "RaBitQ Split merge cannot preserve extra info, attributes or source IDs");
+    };
+    if (split_merge) {
+        check_split_rows(*this);
+    }
     std::vector<std::shared_ptr<HGraph>> sources;
     sources.reserve(merge_units.size());
     int64_t total_count = this->GetNumElements();
@@ -523,6 +543,16 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
                        "HGraph deduplicate_storage does not support Merge");
         check_split(basic_flatten_codes_, other_index->basic_flatten_codes_);
         check_split(high_precise_codes_, other_index->high_precise_codes_);
+        if (split_merge) {
+            check_split_rows(*other_index);
+            CHECK_ARGUMENT(unit.id_map_func != nullptr, "RaBitQ Split merge requires a label map");
+            const auto* dst_graph = this->bottom_graph_.get();
+            const auto* src_graph = other_index->bottom_graph_.get();
+            CHECK_ARGUMENT(
+                typeid(*dst_graph) == typeid(*src_graph) and
+                    create_param_ptr_->CheckCompatibility(other_index->create_param_ptr_),
+                "RaBitQ Split merge requires compatible HGraph layouts");
+        }
         total_count += other_index->GetNumElements();
         sources.push_back(other_index);
     }

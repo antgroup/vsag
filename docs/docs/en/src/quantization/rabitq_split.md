@@ -390,6 +390,19 @@ search-time `hgraph.rabitq_error_rate` does not.
 | AVX2 / AVX512 lookup kernels | `src/simd/avx2.cpp`, `src/simd/avx512.cpp` |
 | Runnable memory/disk/hybrid example | `examples/cpp/323_index_hgraph_rabitq_split.cpp` |
 
+## Merging HGraph shards
+
+Use `ExportModel()` to create empty shards and an empty destination from the same
+trained Split index. Populate each shard and supply a label map for every
+`MergeUnit`. Matching bit counts alone cannot guarantee that two trained models
+use the same centroid and rotation.
+
+Split merge copies codes, labels and graph edges in physical row order. It
+requires compatible HGraph layouts and dense rows. A separate raw vector store,
+marked removals, duplicate tracking, extra information, attributes or source IDs
+cause `Merge()` to return `INVALID_ARGUMENT` before copying any shard. For these
+configurations, build the destination from the live input rows instead.
+
 ## Operational notes
 
 - Split storage is currently an HGraph feature and requires fp32 query codes.

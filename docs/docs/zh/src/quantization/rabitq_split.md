@@ -370,6 +370,17 @@ x/y bit 数和 query bits。修改编码参数需要重建索引；只调整搜�
 | AVX2 / AVX512 lookup kernel | `src/simd/avx2.cpp`、`src/simd/avx512.cpp` |
 | 内存/磁盘/混合 IO 示例 | `examples/cpp/323_index_hgraph_rabitq_split.cpp` |
 
+## 合并 HGraph 分片
+
+用同一个已训练的 Split 索引调用 `ExportModel()`，创建空分片和空的目标索引。
+向各分片写入数据，并为每个 `MergeUnit` 提供标签映射函数。
+位数相同的两个模型仍可能使用不同的质心和旋转矩阵。
+
+Split 合并按物理行顺序复制编码、标签和图边，要求 HGraph 布局兼容且行号连续。
+如果任一分片或目标索引独立存储原始向量、含有删除标记、启用重复向量跟踪，
+或带有额外信息、属性或来源 ID，`Merge()` 会在复制任何分片之前返回
+`INVALID_ARGUMENT`。这些场景可以用仍然有效的原始数据重新构建目标索引。
+
 ## 使用注意
 
 - split storage 当前是 HGraph 功能，并且要求 fp32 query code。
