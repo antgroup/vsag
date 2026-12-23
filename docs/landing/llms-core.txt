@@ -4808,7 +4808,8 @@ vsag::IndexPtr CreateParallelSindiV2(const std::string& build_params) {
 
 - Non-null `Filter` instances under parallel execution must implement `vsag::ConcurrentFilterProvider` (`include/vsag/concurrent_filter.h`); mutable indexes, disk postings, `RangeSearch`, search reasoning, or missing `SearchResource` retain serial execution.
 - Because partitions truncate local heaps (`G = min(16, W, floor(ceil(R * N) / K_plan))` partitions), tie breaking and boundary candidates can differ slightly from serial approximate search.
-- During parallel KNN candidate selection, workers check `timeout_ms` between windows. A slow filter can delay the timeout error until the current window finishes and all workers drain. All partitions share `filter_callback_limit`. Reaching the limit can stop a window early after processing the final permitted callback.
+- During parallel KNN candidate selection, workers check `timeout_ms` between windows and every 32 filter callback attempts. Slow callbacks can delay the timeout until workers drain. All partitions share `filter_callback_limit`. Reaching the limit can stop a window early after processing the final permitted callback.
+- With in-memory FP32 reranking, parallel KNN can split distance calculations across available search slots. Small candidate sets and searches with a single available slot use serial reranking. The caller selects the final top K in candidate order. Enabling `parallel_rerank_reads` keeps the separate read path.
 - Parallel candidate selection resets scores during the scan. The profiling field `sindi_v2_clear_sum_us` stays at zero because there is no separate clearing pass.
 
 ## How it works

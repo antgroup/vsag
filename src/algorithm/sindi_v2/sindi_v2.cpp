@@ -36,6 +36,7 @@
 #include "impl/heap/standard_heap.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "impl/searcher/search_execution_context.h"
+#include "impl/searcher/sindi_parallel_rerank.h"
 #include "index_feature_list.h"
 #include "inner_string_params.h"
 #include "io/reader_io/reader_io_parameter.h"
@@ -1375,11 +1376,24 @@ SINDIV2::search_impl(const SparseTermComputerPtr& computer,
         }
         {
             QueryProfileTimer timer(profile.enabled ? &profile.rerank_ns : nullptr);
-            rerank_flat_->Query(rerank_dists.data(),
-                                rerank_computer,
-                                candidate_ids.data(),
-                                static_cast<InnerIdType>(candidate_size),
-                                &rerank_context);
+            if (parallel != nullptr && !rerank_context.sparse_read_execution &&
+                rerank_type_ == SPARSE_RERANK_TYPE_FP32 &&
+                try_parallel_sindi_rerank(*parallel,
+                                          *rerank_flat_,
+                                          rerank_computer,
+                                          candidate_ids.data(),
+                                          rerank_dists.data(),
+                                          candidate_size,
+                                          rerank_context)) {
+                profile.worker_cpu_ns = parallel->worker_cpu_ns;
+                profile.worker_cpu_available = parallel->worker_cpu_available;
+            } else {
+                rerank_flat_->Query(rerank_dists.data(),
+                                    rerank_computer,
+                                    candidate_ids.data(),
+                                    static_cast<InnerIdType>(candidate_size),
+                                    &rerank_context);
+            }
         }
         profile.CheckDeadline();
         QueryProfileTimer output_timer(profile.enabled ? &profile.output_ns : nullptr);

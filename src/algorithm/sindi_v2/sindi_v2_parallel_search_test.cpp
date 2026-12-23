@@ -714,6 +714,78 @@ TEST_CASE("SINDI partition planners bound quotas independently of granted worker
     REQUIRE(SindiParallelPlan::Make(3, 300, 2, 100).quotas.size() == 3);
 }
 
+TEST_CASE("SINDIV2 uneven windows preserve every FP32 rerank result across workers",
+          "[ut][SINDIV2Parallel]") {
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.metric_ = MetricType::METRIC_TYPE_IP;
+    common.dim_ = 4;
+    common.search_resources_ = std::make_shared<SearchExecutionContext>(
+        3, GENERATE(SearchExecutionRelease::TASK, SearchExecutionRelease::PHASE));
+    auto params = std::make_shared<SINDIV2Parameter>();
+    params->term_id_limit = 8;
+    params->window_size = 7;
+    params->doc_prune_ratio = 0;
+    params->immutable = true;
+    params->use_reorder = true;
+    params->rerank_type = "fp32";
+    params->sparse_value_quant_type = SparseValueQuantizationType::FP32;
+    params->use_quantization = false;
+    params->term_io_parameter = std::make_shared<MemoryIOParameter>();
+    params->rerank_io_parameter = std::make_shared<MemoryBlockIOParameter>();
+    SINDIV2 index(params, common);
+    // Neither the 74 windows nor the 515 candidates divide evenly over four workers.
+    constexpr uint32_t count = 515;
+    uint32_t term = 1;
+    std::vector<SparseVector> vectors(count);
+    std::vector<float> values(count);
+    std::vector<int64_t> labels(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        labels[i] = 1000 + i;
+        values[i] = static_cast<float>(1 + (i % 17));
+        vectors[i] = SparseVector{1, &term, &values[i]};
+    }
+    auto base = Dataset::Make()
+                    ->NumElements(count)
+                    ->Ids(labels.data())
+                    ->SparseVectors(vectors.data())
+                    ->Owner(false);
+    REQUIRE(index.Build(base).empty());
+    auto query = Dataset::Make()->NumElements(1)->SparseVectors(vectors.data())->Owner(false);
+    const auto serial = index.KnnSearch(
+        query, count, R"({"sindi_v2":{"n_candidate":1030,"query_prune_ratio":0}})", nullptr);
+    REQUIRE(serial->GetDim() == count);
+    // Serial and partition heaps may break ties differently. Check each ID's
+    // distance and require a stable ordering across repeated parallel calls.
+    std::vector<int64_t> first_order;
+    for (uint32_t repeat = 0; repeat < 4; ++repeat) {
+        const auto result = index.KnnSearch(
+            query,
+            count,
+            R"({"sindi_v2":{"n_candidate":1030,"query_prune_ratio":0,"window_parallelism":4,"profile_search":true,"profile_cpu":true}})",
+            nullptr);
+        REQUIRE(result->GetDim() == count);
+        std::set<int64_t> seen;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto id = result->GetIds()[i];
+            REQUIRE(seen.insert(id).second);
+            REQUIRE(result->GetDistances()[i] == serial->GetDistances()[i]);
+            REQUIRE(result->GetDistances()[i] == 1.0F - values.at(id - 1000));
+            if (repeat == 0) {
+                first_order.push_back(id);
+            } else {
+                REQUIRE(id == first_order[i]);
+            }
+        }
+        const auto stats =
+            result->GetStatistics({"sindi_v2_windows_consumed", "sindi_v2_rerank_read_ranges"});
+        REQUIRE(std::stoull(stats[0]) == 74);
+        REQUIRE(std::stoull(stats[1]) == count);
+        REQUIRE(common.search_resources_->busy == 0);
+        REQUIRE(common.search_resources_->callers == 0);
+    }
+}
+
 TEST_CASE("SINDIV2 pruned partitions keep known high scores across repeated queue handoffs",
           "[ut][SINDIV2][SINDIV2Parallel][SINDIV2PrunedPartitions]") {
     const auto quantization = GENERATE(SparseValueQuantizationType::FP32,
@@ -858,7 +930,7 @@ TEST_CASE("SINDIV2 pruned partitions keep known high scores across repeated queu
     }
 }
 
-TEST_CASE("SINDIV2 observes deadlines between windows and filter limits within a window",
+TEST_CASE("SINDIV2 observes deadlines and filter limits within a window",
           "[ut][SINDI][SINDIV2][SINDIV2Parallel]") {
     const bool terms = GENERATE(false, true);
     const bool limited = GENERATE(false, true);
@@ -911,7 +983,7 @@ TEST_CASE("SINDIV2 observes deadlines between windows and filter limits within a
     REQUIRE_THROWS(SearchSindiPartitions(request, state, heap));
     REQUIRE(statistics.is_timeout.load());
     REQUIRE(state.completed_windows.load() == 1);
-    REQUIRE(filter->counters->calls.load() == (limited ? 3U : width));
+    REQUIRE(filter->counters->calls.load() == (limited ? 3U : 31U));
     REQUIRE(state.callbacks.load() == (limited ? 3U : 0U));
     REQUIRE(state.resources->busy == 0);
 }
@@ -1087,6 +1159,7 @@ TEST_CASE("SINDIV2 parallel file rerank reads preserve results",
     common.metric_ = MetricType::METRIC_TYPE_IP;
     common.dim_ = 1024;
     common.search_resources_ = std::make_shared<SearchExecutionContext>(3);
+    SetSlotBudget(*common.search_resources_, 4);
     const uint32_t io_mode = GENERATE(0U, 1U, 2U);
     if (io_mode != 0) {
         common.search_resources_->reads =
@@ -1097,11 +1170,11 @@ TEST_CASE("SINDIV2 parallel file rerank reads preserve results",
     }
     fixtures::TempDir dir("sindiv2_rerank_controls");
     auto parameters = std::make_shared<SINDIV2Parameter>();
-    parameters->window_size = 1024;
+    parameters->window_size = 128;
     parameters->term_id_limit = 1024;
     parameters->immutable = true;
     parameters->use_reorder = true;
-    parameters->rerank_type = "fp16";
+    parameters->rerank_type = GENERATE(std::string("fp16"), std::string("fp32"));
     parameters->term_io_parameter = std::make_shared<MemoryIOParameter>();
     auto io = std::make_shared<AsyncIOParameter>();
     io->path_ = dir.GenerateRandomFile(false);
@@ -1136,6 +1209,7 @@ TEST_CASE("SINDIV2 parallel file rerank reads preserve results",
         return json.Dump();
     };
     const auto expected = index.KnnSearch(query, 100, make_request(false), nullptr);
+    REQUIRE(std::stoull(expected->GetStatistics({"sindi_v2_granted_slots"})[0]) > 1);
     REQUIRE(expected->GetDim() == 100);
     REQUIRE(expected->GetIds()[0] == 638);
     REQUIRE(expected->GetDistances()[0] == -1637.0F);
