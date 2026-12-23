@@ -892,6 +892,31 @@ RaBitQuantizer<metric>::SupportSplitCodeStorage() const {
 }
 
 template <MetricType metric>
+bool
+RaBitQuantizer<metric>::CanMergeSplitCodes(const RaBitQuantizer& other) const {
+    if (not this->is_trained_ or not other.is_trained_ or not SupportSplitCodeStorage() or
+        not other.SupportSplitCodeStorage() or original_dim_ != other.original_dim_ or
+        pca_dim_ != other.pca_dim_ or use_mrq_ != other.use_mrq_ or use_fht_ != other.use_fht_ or
+        FilterBits() != other.FilterBits() or ReorderBits() != other.ReorderBits() or
+        centroid_ != other.centroid_) {
+        return false;
+    }
+
+    // Equal parameters do not imply equal trained axes. Compare only the transforms
+    // persisted by ExportModel, never the vector records or the scalar build cache.
+    auto model_bytes = [this](const VectorTransformer& transform) {
+        CountingStreamWriter counter;
+        transform.Serialize(counter);
+        Vector<char> bytes(counter.GetCursor(), 0, this->allocator_);
+        BufferStreamWriter writer(bytes.data());
+        transform.Serialize(writer);
+        return bytes;
+    };
+    return model_bytes(*rom_) == model_bytes(*other.rom_) and
+           (pca_ == nullptr or model_bytes(*pca_) == model_bytes(*other.pca_));
+}
+
+template <MetricType metric>
 uint32_t
 RaBitQuantizer<metric>::FilterBits() const {
     return SupportSplitCodeStorage() ? num_bits_per_dim_filter_ : 1;

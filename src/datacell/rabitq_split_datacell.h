@@ -141,6 +141,9 @@ private:
 class RaBitQSplitDataCellBase : public FlattenInterface,
                                 public std::enable_shared_from_this<RaBitQSplitDataCellBase> {
 public:
+    virtual void
+    ValidateMergeSource(const FlattenInterfacePtr& other) const = 0;
+
     [[nodiscard]] virtual uint64_t
     GetScalarCodeSize() const = 0;
 
@@ -157,6 +160,11 @@ public:
     // Search and serialization continue to use the two persistent split stores.
     [[nodiscard]] FlattenInterfacePtr
     MakeScalarBuildView(InnerIdType id);
+
+    // Bind a logical row as a query for MCI rebuilds, without enabling the insertion cache.
+    // The caller pins the persistent codes for the lifetime of the search.
+    [[nodiscard]] static FlattenInterfacePtr
+    MakeStoredCodeView(const FlattenInterfacePtr& codes, InnerIdType id);
 
     void
     ReleaseScalarBuildCache();
@@ -707,21 +715,27 @@ public:
     }
 
     void
-    MergeOther(const FlattenInterfacePtr& other, InnerIdType bias) override {
-        auto ptr =
-            std::dynamic_pointer_cast<RaBitQSplitDataCell<metric, OneBitIOTmpl, SupplementIOTmpl>>(
-                other);
-        if (ptr == nullptr) {
-            throw VsagException(ErrorType::INTERNAL_ERROR,
-                                "Merge rabitq split datacell failed: not match type");
-        }
+    ValidateMergeSource(const FlattenInterfacePtr& other) const override {
+        const auto* ptr = dynamic_cast<const RaBitQSplitDataCell*>(other.get());
+        CHECK_ARGUMENT(ptr != nullptr and one_bit_code_size_ == ptr->one_bit_code_size_ and
+                           supplement_code_size_ == ptr->supplement_code_size_ and
+                           quantizer_->CanMergeSplitCodes(*ptr->quantizer_),
+                       "RaBitQ Split merge requires matching layouts and a shared trained model. "
+                       "Use ExportModel before building the shards.");
+    }
 
+    void
+    MergeOther(const FlattenInterfacePtr& other, InnerIdType bias) override {
+        ValidateMergeSource(other);
+        const auto* ptr = static_cast<const RaBitQSplitDataCell*>(other.get());
         this->ReleaseScalarBuildCache();
+        ByteBuffer one_bit(one_bit_code_size_, allocator_);
+        ByteBuffer supplement(supplement_code_size_, allocator_);
         for (InnerIdType i = 0; i < ptr->total_count_; ++i) {
-            ByteBuffer one_bit(one_bit_code_size_, allocator_);
-            ByteBuffer supplement(supplement_code_size_, allocator_);
-            ptr->x_bit_cell_->Read(i, one_bit.data);
-            ptr->supplement_cell_->Read(i, supplement.data);
+            if (not ptr->x_bit_cell_->Read(i, one_bit.data) or
+                not ptr->supplement_cell_->Read(i, supplement.data)) {
+                throw VsagException(ErrorType::INTERNAL_ERROR, "Failed to read RaBitQ Split code");
+            }
             auto target_id = static_cast<InnerIdType>(bias + i);
             this->x_bit_cell_->Write(one_bit.data, target_id);
             this->supplement_cell_->Write(supplement.data, target_id);

@@ -499,21 +499,39 @@ void
 HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     CHECK_ARGUMENT(not this->storage_state_->deduplicate_storage_,
                    "HGraph deduplicate_storage does not support Merge");
+    // Preflight every shard before changing capacity, entry points, codes or labels.
+    auto check_split = [](const FlattenInterfacePtr& dst, const FlattenInterfacePtr& src) {
+        if (const auto* split = dynamic_cast<const RaBitQSplitDataCellBase*>(dst.get())) {
+            split->ValidateMergeSource(src);
+        } else {
+            CHECK_ARGUMENT(dynamic_cast<const RaBitQSplitDataCellBase*>(src.get()) == nullptr,
+                           "Cannot merge RaBitQ Split records into a different datacell");
+        }
+    };
+    std::vector<std::shared_ptr<HGraph>> sources;
+    sources.reserve(merge_units.size());
     int64_t total_count = this->GetNumElements();
     for (const auto& unit : merge_units) {
-        total_count += unit.index->GetNumElements();
-    }
-    if (max_capacity_ < total_count) {
-        this->resize(total_count);
-    }
-    for (const auto& merge_unit : merge_units) {
-        const auto other_index = std::dynamic_pointer_cast<HGraph>(
-            std::dynamic_pointer_cast<IndexImpl<HGraph>>(merge_unit.index)->GetInnerIndex());
+        const auto source = std::dynamic_pointer_cast<IndexImpl<HGraph>>(unit.index);
+        CHECK_ARGUMENT(source != nullptr, "HGraph merge requires HGraph sources");
+        const auto other_index = std::dynamic_pointer_cast<HGraph>(source->GetInnerIndex());
+        CHECK_ARGUMENT(other_index != nullptr, "HGraph merge requires HGraph sources");
+        CHECK_ARGUMENT(other_index.get() != this, "HGraph cannot merge itself");
         CHECK_ARGUMENT(this->support_duplicate_ == other_index->support_duplicate_,
                        "cannot merge HGraph with different support_duplicate settings");
         CHECK_ARGUMENT(not other_index->storage_state_->deduplicate_storage_,
                        "HGraph deduplicate_storage does not support Merge");
-
+        check_split(basic_flatten_codes_, other_index->basic_flatten_codes_);
+        check_split(high_precise_codes_, other_index->high_precise_codes_);
+        total_count += other_index->GetNumElements();
+        sources.push_back(other_index);
+    }
+    if (max_capacity_ < total_count) {
+        this->resize(total_count);
+    }
+    for (uint64_t i = 0; i < merge_units.size(); ++i) {
+        const auto& merge_unit = merge_units[i];
+        const auto& other_index = sources[i];
         auto logical_bias = this->total_count_.load(std::memory_order_acquire);
         if (total_count_ == 0) {
             this->entry_point_id_ = other_index->entry_point_id_;
@@ -769,20 +787,28 @@ HGraph::check_and_init_raw_vector(const FlattenInterfaceParamPtr& raw_vector_par
 }
 
 bool
+HGraph::needs_add_storage_lock() const {
+    return this->storage_state_->deduplicate_storage_ or
+           (this->raw_vector_ == nullptr and dynamic_cast<const RaBitQSplitDataCellBase*>(
+                                                 this->basic_flatten_codes_.get()) != nullptr);
+}
+
+bool
 HGraph::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
-    std::shared_lock<std::shared_mutex> force_remove_rlock;
-    if (this->support_force_remove()) {
-        force_remove_rlock = std::shared_lock<std::shared_mutex>(this->force_remove_mutex_);
-    }
-    // Serialize the singleton check and overwrite with dedup probing/publication in Add.
+    // Match Add's lock order. A split overwrite must not interleave with reads of the
+    // filter and supplement planes, even when the scalar build cache is disabled.
     std::unique_lock<std::shared_mutex> storage_lock(this->storage_state_->storage_mutation_mutex_,
                                                      std::defer_lock);
-    if (this->storage_state_->deduplicate_storage_) {
+    if (this->needs_add_storage_lock()) {
         storage_lock.lock();
         CHECK_ARGUMENT(
             not this->storage_state_->pipnn_initial_add_pending_.load(std::memory_order_acquire),
             "initial PiPNN Add failed after reserving IDs; recreate the index before updating "
             "vectors");
+    }
+    std::shared_lock<std::shared_mutex> force_remove_rlock;
+    if (this->support_force_remove()) {
+        force_remove_rlock = std::shared_lock<std::shared_mutex>(this->force_remove_mutex_);
     }
     // check if id exists and get copied base data
     uint32_t inner_id = 0;

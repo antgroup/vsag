@@ -1475,15 +1475,23 @@ TEST_CASE("HGraph MCI can append split RaBitQ codes without raw vectors",
     }
 
     SECTION("Bootstrap with more neighbors than fit in the candidate pool") {
+        const bool use_pca = GENERATE(false, true);
+        CAPTURE(use_pca);
+        if (use_pca) {
+            build["rabitq_pca_dim"].SetInt(32);
+        }
         build["mci_mcs"].SetInt(4);
         auto index = vsag::Factory::CreateIndex("hgraph", config.Dump()).value();
         REQUIRE(index->Train(make_dataset(labels, vectors, 0, total, dim)).has_value());
         REQUIRE(index->Add(make_dataset(labels, vectors, 0, 1, dim)).has_value());
+        REQUIRE_FALSE(vsag::HGraphMCITestAccess::GetCliques(index)->HasCliqueIndex(1));
+        // Rebuild over all rows without source vectors. PCA forbids Decode on stored rows.
         auto batch = index->Add(make_dataset(labels, vectors, 1, total - 1, dim));
         REQUIRE(batch.has_value());
         REQUIRE(batch.value().empty());
         REQUIRE(index->GetNumElements() == total);
         REQUIRE(vsag::HGraphMCITestAccess::GetCliques(index)->HasCliqueIndex(total));
+        REQUIRE(vsag::JsonType::Parse(index->GetStats())["mci_covered_nodes"].GetInt() == total);
     }
 
     SECTION("Single Add after reloading a partial index") {

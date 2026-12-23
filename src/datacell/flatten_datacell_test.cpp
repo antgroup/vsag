@@ -472,7 +472,15 @@ TEST_CASE("RaBitQSplitDataCell serialize and methods", "[ut][RaBitQSplitDataCell
         auto other_param = std::make_shared<FlattenDataCellParameter>();
         other_param->FromJson(param_json);
         auto other = FlattenInterface::MakeInstance(other_param, common_param);
-        other->Train(vectors.data(), count);
+        auto shifted = vectors;
+        shifted.front() += 100.0F;
+        other->Train(shifted.data(), count);
+        other->BatchInsertVector(shifted.data() + (count / 2) * dim, count / 2);
+        REQUIRE_THROWS_AS(flatten->MergeOther(other, count / 2), VsagException);
+        REQUIRE(flatten->TotalCount() == count / 2);
+
+        other = FlattenInterface::MakeInstance(other_param, common_param);
+        flatten->ExportModel(other);
         other->BatchInsertVector(vectors.data() + (count / 2) * dim, count / 2);
         flatten->MergeOther(other, count / 2);
         REQUIRE(flatten->TotalCount() == count);

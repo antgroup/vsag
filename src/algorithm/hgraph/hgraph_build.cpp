@@ -701,12 +701,13 @@ std::vector<int64_t>
 HGraph::AddImpl::Run(const DatasetPtr& data) {
     // The first PiPNN Add delegates to Build before reaching incremental insertion.
     auto mci_mutation_lock = StorageState::LockMutableMCI(index_);
-    // Initial Add owns private temporary codes. Later dedup batches can overlap, but
-    // UpdateVector must exclude all probes/publications while checking and changing a slot.
+    // Pin dedup slots and no-raw split records across probe, pruning and MCI construction.
+    // Workers need persistent_codes_mutex_ exclusively to insert new records, so guard
+    // against UpdateVector at the batch boundary instead. Later Add calls can overlap.
+    const bool pin_storage = index_.needs_add_storage_lock();
     std::shared_lock<std::shared_mutex> storage_read;
     std::unique_lock<std::shared_mutex> storage_write;
-    if (index_.storage_state_->deduplicate_storage_ or
-        index_.graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
+    if (pin_storage or index_.graph_type_ == GRAPH_TYPE_VALUE_PIPNN) {
         storage_read =
             std::shared_lock<std::shared_mutex>(index_.storage_state_->storage_mutation_mutex_);
         if (index_.total_count_.load() == 0) {
@@ -746,7 +747,7 @@ HGraph::AddImpl::Run(const DatasetPtr& data) {
                 throw;
             }
         }
-        if (not index_.storage_state_->deduplicate_storage_) {
+        if (not pin_storage) {
             if (storage_read.owns_lock()) {
                 storage_read.unlock();
             }

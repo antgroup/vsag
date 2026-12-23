@@ -191,6 +191,9 @@ public:
     [[nodiscard]] bool
     SupportSplitCodeStorage() const;
 
+    [[nodiscard]] bool
+    CanMergeSplitCodes(const RaBitQuantizer& other) const;
+
     [[nodiscard]] uint64_t
     GetOneBitCodeSize() const;
 

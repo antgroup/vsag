@@ -99,12 +99,15 @@ private:
     uint64_t allocated_{0};
 };
 
-// A per-insertion read-only adapter. Binding the query ID here leaves concurrent
+// A read-only adapter. Binding the query ID here leaves concurrent
 // FP32 queries on the original split datacell and its regular computer.
 class RaBitQSplitDataCellBase::ScalarBuildView final : public FlattenInterface {
 public:
-    ScalarBuildView(std::shared_ptr<RaBitQSplitDataCellBase> source, InnerIdType query_id)
-        : source_(std::move(source)), query_id_(query_id) {
+    ScalarBuildView(FlattenInterfacePtr source, InnerIdType query_id, bool use_cache)
+        : source_(std::move(source)),
+          query_id_(query_id),
+          cached_source_(use_cache ? dynamic_cast<RaBitQSplitDataCellBase*>(source_.get())
+                                   : nullptr) {
         total_count_ = source_->TotalCount();
         code_size_ = source_->code_size_;
         prefetch_stride_code_ = source_->prefetch_stride_code_;
@@ -124,12 +127,18 @@ public:
           InnerIdType count,
           QueryContext* /*ctx*/) override {
         const auto query_id = static_cast<const build_computer&>(*computer).id;
-        std::lock_guard guard(source_->scalar_mutex_);
-        auto& cache = source_->scalar_cache_;
+        if (cached_source_ == nullptr) {
+            for (InnerIdType i = 0; i < count; ++i) {
+                dists[i] = source_->ComputePairVectors(query_id, ids[i]);
+            }
+            return;
+        }
+        std::lock_guard guard(cached_source_->scalar_mutex_);
+        auto& cache = cached_source_->scalar_cache_;
         InnerIdType i = 0;
         if (cache != nullptr) {
             try {
-                const auto query = cache->Read(*source_, query_id);
+                const auto query = cache->Read(*cached_source_, query_id);
                 const uint64_t bytes = 64ULL * prefetch_depth_code_;
                 for (; i < count and i < prefetch_stride_code_; ++i) {
                     cache->Prefetch(ids[i], bytes);
@@ -138,8 +147,8 @@ public:
                     if (prefetch_stride_code_ < count - i) {
                         cache->Prefetch(ids[i + prefetch_stride_code_], bytes);
                     }
-                    const auto row = cache->Read(*source_, ids[i]);
-                    dists[i] = source_->ComputeScalarCodesDistance(
+                    const auto row = cache->Read(*cached_source_, ids[i]);
+                    dists[i] = cached_source_->ComputeScalarCodesDistance(
                         query.code, query.sum, row.code, row.sum);
                 }
             } catch (const std::bad_alloc&) {
@@ -154,13 +163,16 @@ public:
 
     float
     ComputePairVectors(InnerIdType lhs, InnerIdType rhs) override {
-        std::lock_guard guard(source_->scalar_mutex_);
-        auto& cache = source_->scalar_cache_;
+        if (cached_source_ == nullptr) {
+            return source_->ComputePairVectors(lhs, rhs);
+        }
+        std::lock_guard guard(cached_source_->scalar_mutex_);
+        auto& cache = cached_source_->scalar_cache_;
         if (cache != nullptr) {
             try {
-                const auto a = cache->Read(*source_, lhs);
-                const auto b = cache->Read(*source_, rhs);
-                return source_->ComputeScalarCodesDistance(a.code, a.sum, b.code, b.sum);
+                const auto a = cache->Read(*cached_source_, lhs);
+                const auto b = cache->Read(*cached_source_, rhs);
+                return cached_source_->ComputeScalarCodesDistance(a.code, a.sum, b.code, b.sum);
             } catch (const std::bad_alloc&) {
                 cache.reset();
             }
@@ -170,9 +182,13 @@ public:
 
     void
     Prefetch(InnerIdType id) override {
-        std::lock_guard guard(source_->scalar_mutex_);
-        if (source_->scalar_cache_ != nullptr) {
-            source_->scalar_cache_->Prefetch(id, 64ULL * prefetch_depth_code_);
+        if (cached_source_ == nullptr) {
+            source_->Prefetch(id);
+            return;
+        }
+        std::lock_guard guard(cached_source_->scalar_mutex_);
+        if (cached_source_->scalar_cache_ != nullptr) {
+            cached_source_->scalar_cache_->Prefetch(id, 64ULL * prefetch_depth_code_);
         }
     }
 
@@ -252,8 +268,9 @@ private:
                             "RaBitQ scalar build view is read-only");
     }
 
-    std::shared_ptr<RaBitQSplitDataCellBase> source_;
+    FlattenInterfacePtr source_;
     InnerIdType query_id_;
+    RaBitQSplitDataCellBase* cached_source_;  // Borrowed from source_ only for insertion.
 };
 
 FlattenInterfacePtr
@@ -266,7 +283,7 @@ RaBitQSplitDataCellBase::MakeScalarBuildView(InnerIdType id) {
         return nullptr;
     }
     try {
-        auto view = std::make_shared<ScalarBuildView>(std::move(source), id);
+        auto view = std::make_shared<ScalarBuildView>(std::move(source), id, true);
         std::lock_guard guard(scalar_mutex_);
         if (scalar_cache_ == nullptr) {
             scalar_cache_ = std::make_shared<ScalarBuildCache>(*this);
@@ -275,6 +292,11 @@ RaBitQSplitDataCellBase::MakeScalarBuildView(InnerIdType id) {
     } catch (const std::bad_alloc&) {
         return nullptr;
     }
+}
+
+FlattenInterfacePtr
+RaBitQSplitDataCellBase::MakeStoredCodeView(const FlattenInterfacePtr& codes, InnerIdType id) {
+    return std::make_shared<ScalarBuildView>(codes, id, false);
 }
 
 void
