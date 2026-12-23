@@ -439,16 +439,31 @@ TEST_CASE("Distance early stop does not count rescued filter bridges as results"
             return found;
         };
 
-    const std::set<InnerIdType> eligible{4, 5};
-    for (const uint64_t k : {1, 2}) {
-        CAPTURE(k);
-        // Without the rescue no eligible point is reachable.
-        REQUIRE(run_search(basic, 1, k, 0, 0.0F).empty());
-        REQUIRE(run_search(parallel, 2, k, 0, 0.0F).empty());
-        REQUIRE(run_search(basic, 1, k, k, 0.0F) == eligible);
-        REQUIRE(run_search(parallel, 2, k, k, 0.0F) == eligible);
-        REQUIRE(run_search(basic, 1, k, k, 1.0F) == eligible);
-        REQUIRE(run_search(parallel, 2, k, k, 1.0F) == eligible);
+    SECTION("rescue can append a new bridge after the first batch is consumed") {
+        // 1 is a dead end. Rescuing 2 discovers 4 and defers 3, the only route to 5.
+        // Repeated edges must not enqueue the same bridge twice.
+        graph = std::make_shared<MockGraphDataCell>(
+            std::vector<std::vector<InnerIdType>>{{1, 2, 2}, {}, {4, 3, 3}, {5}, {}, {}});
+        const std::set<InnerIdType> first{4};
+        const std::set<InnerIdType> both{4, 5};
+        REQUIRE(run_search(basic, 1, 2, 1, 0.0F) == first);
+        REQUIRE(run_search(parallel, 3, 2, 1, 0.0F) == first);
+        REQUIRE(run_search(basic, 1, 2, 2, 0.0F) == both);
+        REQUIRE(run_search(parallel, 3, 2, 2, 0.0F) == both);
+        return;
+    }
+    SECTION("both bridges are rescued together") {
+        const std::set<InnerIdType> eligible{4, 5};
+        for (const uint64_t k : {1, 2}) {
+            CAPTURE(k);
+            // Without the rescue no eligible point is reachable.
+            REQUIRE(run_search(basic, 1, k, 0, 0.0F).empty());
+            REQUIRE(run_search(parallel, 2, k, 0, 0.0F).empty());
+            REQUIRE(run_search(basic, 1, k, k, 0.0F) == eligible);
+            REQUIRE(run_search(parallel, 2, k, k, 0.0F) == eligible);
+            REQUIRE(run_search(basic, 1, k, k, 1.0F) == eligible);
+            REQUIRE(run_search(parallel, 2, k, k, 1.0F) == eligible);
+        }
     }
 }
 
@@ -688,6 +703,30 @@ TEST_CASE("ParallelSearcher duplicates, early stop reasoning, and RaBitQ lower b
         auto result = searcher.Search(graph, flatten, vl, &query, param, LabelTablePtr{}, &ctx);
         pool->ReturnOne(vl);
         REQUIRE(result->Size() <= 2);
+    }
+
+    SECTION("a filtered exact match still identifies its allowed duplicate across batch splits") {
+        for (const auto threads : {1, 2, 4}) {
+            CAPTURE(threads);
+            InnerSearchParam param;
+            param.ep = 0;
+            param.ef = 8;
+            param.topk = 1;
+            param.consider_duplicate = true;
+            param.parallel_search_thread_count = threads;
+            param.is_inner_id_allowed =
+                std::make_shared<PredicateFilter>([](int64_t id) { return id != 1; });
+            param.skip_ratio = 0.0F;
+            const float query = 1.0F;
+            auto vl = pool->TakeOne();
+            auto result =
+                searcher.Search(graph, flatten, vl, &query, param, LabelTablePtr{}, nullptr);
+            pool->ReturnOne(vl);
+            REQUIRE(param.duplicate_id == 1);
+            REQUIRE(result->Size() == 1);
+            REQUIRE(result->Top().second == 13);
+            REQUIRE(result->Top().first == 0.0F);
+        }
     }
 
     SECTION("RaBitQ one-bit search collects lower bound candidates across workers") {
