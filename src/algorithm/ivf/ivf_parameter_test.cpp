@@ -16,6 +16,8 @@
 #include "ivf_parameter.h"
 
 #include <algorithm>
+#include <atomic>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -29,10 +31,12 @@
 #include "datacell/bucket_interface.h"
 #include "datacell/graph_datacell_parameter.h"
 #include "datacell/graph_interface.h"
+#include "impl/allocator/default_allocator.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "io/memory_io/memory_io_parameter.h"
 #include "ivf.h"
+#include "ivf_graph_masks.h"
 #include "parameter_test.h"
 #include "quantization/fp32_quantizer_parameter.h"
 #include "quantization/rabitq_quantization/rabitq_quantizer_parameter.h"
@@ -46,6 +50,7 @@
 #include "utils/util_functions.h"
 #include "vsag/factory.h"
 #include "vsag/load_parameters.h"
+#include "vsag/search_profile.h"
 #include "vsag_exception.h"
 
 struct IVFDefaultParam {
@@ -520,6 +525,27 @@ TEST_CASE("IVF Parameters CheckCompatibility", "[ut][IVFParameter][CheckCompatib
         param->FromString(param_str);
         REQUIRE(param->CheckCompatibility(param));
         REQUIRE_FALSE(param->CheckCompatibility(std::make_shared<vsag::EmptyParameter>()));
+    }
+
+    SECTION("global graph degree must match the stored build parameters") {
+        IVFDefaultParam index_param;
+        auto json = vsag::JsonType::Parse(generate_ivf_param(index_param));
+        auto legacy = std::make_shared<vsag::IVFParameter>();
+        legacy->FromJson(json);
+        auto make_param = [&](int degree) {
+            json["global_graph_degree"].SetInt(degree);
+            auto param = std::make_shared<vsag::IVFParameter>();
+            param->FromJson(json);
+            return param;
+        };
+        REQUIRE(legacy->CheckCompatibility(make_param(0)));
+        auto stored = std::make_shared<vsag::IVFParameter>();
+        stored->FromJson(make_param(16)->ToJson());
+        REQUIRE(stored->CheckCompatibility(make_param(16)));
+        for (const auto& other : {legacy, make_param(32)}) {
+            CHECK_FALSE(stored->CheckCompatibility(other));
+            CHECK_FALSE(other->CheckCompatibility(stored));
+        }
     }
 
     SECTION("missing layout is compatible with explicit flat layout") {
@@ -1780,4 +1806,142 @@ TEST_CASE("RaBitQSplitBucketSearcher covers fallback stats, executors, filters, 
         REQUIRE(heap->Size() == 1);
         REQUIRE(heap->Top().second == 4);
     }
+}
+
+TEST_CASE("IVF graph parameter bounds", "[ut][ivf_global_graph]") {
+    auto json = vsag::JsonType::Parse(R"({"ivf":{"scan_buckets_count":1}})");
+    REQUIRE(vsag::IVFSearchParameters::FromJson(json.Dump()).graph_score_budget == 0);
+    auto budget = json["ivf"]["graph_score_budget"];
+    for (int64_t value : {0LL, 2147483648LL, 4294967295LL}) {
+        budget.SetInt64(value);
+        REQUIRE(vsag::IVFSearchParameters::FromJson(json.Dump()).graph_score_budget ==
+                static_cast<uint64_t>(value));
+    }
+    for (int64_t bad : {-1LL, 4294967296LL, 4294967301LL}) {
+        budget.SetInt64(bad);
+        REQUIRE_THROWS_AS(vsag::IVFSearchParameters::FromJson(json.Dump()), vsag::VsagException);
+    }
+    budget.SetDouble(0.5);
+    REQUIRE_THROWS_AS(vsag::IVFSearchParameters::FromJson(json.Dump()), vsag::VsagException);
+    auto build = vsag::JsonType::Parse(generate_ivf_param(IVFDefaultParam{}));
+    vsag::IVFParameter param;
+    build["global_graph_degree"].SetInt64(4294967301LL);
+    REQUIRE_THROWS_AS(param.FromJson(build), vsag::VsagException);
+    build["global_graph_degree"].SetDouble(2.5);
+    REQUIRE_THROWS_AS(param.FromJson(build), vsag::VsagException);
+}
+
+TEST_CASE("IVF graph bitmap allocation for a single score on a large index",
+          "[ut][ivf_global_graph]") {
+    class CountingAllocator : public vsag::DefaultAllocator {
+    public:
+        void*
+        Allocate(uint64_t size) override {
+            bytes += size;
+            return DefaultAllocator::Allocate(size);
+        }
+        uint64_t bytes{0};
+    };
+    constexpr uint64_t rows = 100000003;
+    for (auto workers : {1, 8}) {
+        CountingAllocator alloc;
+        vsag::IVFGraphMasks masks(rows, workers, &alloc);
+        masks.Allow(rows - 1);
+        masks.Allow(rows - 1);
+        REQUIRE(masks.Count() == 1);
+        REQUIRE(masks.TryVisit(rows - 1));
+        REQUIRE_FALSE(masks.TryVisit(rows - 1));
+        REQUIRE_FALSE(masks.TryBridge(rows - 1));
+        REQUIRE_FALSE(masks.TryVisit(0));
+        REQUIRE(masks.TryBridge(0));
+        REQUIRE_FALSE(masks.TryBridge(0));
+        REQUIRE(alloc.bytes == ((rows + 63) / 64) * sizeof(uint64_t) * 2);
+    }
+}
+
+TEST_CASE("IVF graph fallback scans unseen eligible IDs in order", "[ut][ivf_global_graph]") {
+    vsag::DefaultAllocator alloc;
+    vsag::InnerIdType id = 42;
+    uint64_t cursor = 0;
+    vsag::IVFGraphMasks empty(0, 1, &alloc);
+    REQUIRE_FALSE(empty.NextAllowed(cursor, id));
+    REQUIRE(cursor == 0);
+    REQUIRE(id == 42);
+    for (auto workers : {1, 8}) {
+        vsag::IVFGraphMasks masks(259, workers, &alloc);
+        for (auto row : {0, 1, 63, 64, 65, 66, 127, 258, 258}) {
+            masks.Allow(row);
+        }
+        cursor = 1;
+        REQUIRE(masks.TryBridge(62));
+        REQUIRE(masks.TryVisit(1));
+        REQUIRE(masks.NextAllowed(cursor, id));
+        REQUIRE(id == 63);
+        REQUIRE(cursor == 64);
+        REQUIRE(masks.TryVisit(65));
+        for (auto expected : {64U, 66U, 127U, 258U}) {
+            REQUIRE(masks.NextAllowed(cursor, id));
+            REQUIRE(id == expected);
+            REQUIRE(cursor == expected + 1);
+            REQUIRE_FALSE(masks.TryVisit(id));
+        }
+        REQUIRE_FALSE(masks.NextAllowed(cursor, id));
+        REQUIRE(cursor == 259);
+        cursor = 0;
+        REQUIRE(masks.NextAllowed(cursor, id));
+        REQUIRE(id == 0);
+        REQUIRE_FALSE(masks.NextAllowed(cursor, id));
+        REQUIRE(cursor == 259);
+        REQUIRE(masks.Count() == 8);
+    }
+}
+
+TEST_CASE("IVF graph profiling preserves the legacy SearchProfile layout",
+          "[ut][ivf_global_graph]") {
+    struct LegacyProfile {
+        vsag::SearchProfile::Wall wall;
+        std::vector<vsag::SearchProfile::Worker> workers;
+        bool complete{false};
+        std::atomic<bool> active{false};
+    };
+    STATIC_REQUIRE(sizeof(vsag::SearchProfile) == sizeof(LegacyProfile));
+    STATIC_REQUIRE(alignof(vsag::SearchProfile) == alignof(LegacyProfile));
+    vsag::SearchProfile profile;
+    LegacyProfile legacy;
+    const auto offset = [](const auto& object, const auto& member) {
+        return reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object);
+    };
+    REQUIRE(offset(profile, profile.complete) == offset(legacy, legacy.complete));
+    REQUIRE(offset(profile, profile.graph_eligible_postings) >=
+            offset(legacy, legacy.active) + sizeof(legacy.active));
+    profile.graph_eligible_postings = 17;
+    REQUIRE(profile.Begin());
+    REQUIRE(profile.graph_eligible_postings == 0);
+    profile.graph_eligible_postings = 42;
+    REQUIRE_FALSE(profile.Begin());
+    REQUIRE(profile.graph_eligible_postings == 42);
+    profile.Finish();
+    REQUIRE(profile.Begin());
+    REQUIRE(profile.graph_eligible_postings == 0);
+    profile.Finish();
+}
+
+TEST_CASE("IVF global graph rejects oversized FP32 records before allocating SQ8 buckets",
+          "[ut][ivf_global_graph]") {
+    IVFDefaultParam config;
+    config.bucket_quantization_type = "sq8";
+    config.use_reorder = false;
+    config.use_residual = false;
+    auto param = make_ivf_coverage_param(config);
+    param->global_graph_degree = 16;
+    constexpr int64_t max_floats = std::numeric_limits<uint32_t>::max() / sizeof(float);
+    for (auto dim : {max_floats + 1, max_floats + 2}) {
+        auto common = make_ivf_coverage_common_param(dim);
+        REQUIRE_THROWS_WITH(vsag::IVF(param, common),
+                            Catch::Matchers::ContainsSubstring("global graph FP32 record"));
+    }
+    auto cosine = make_ivf_coverage_common_param(max_floats);
+    cosine.metric_ = vsag::MetricType::METRIC_TYPE_COSINE;
+    REQUIRE_THROWS_WITH(vsag::IVF(param, cosine),
+                        Catch::Matchers::ContainsSubstring("global graph FP32 record"));
 }
