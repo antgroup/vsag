@@ -25,6 +25,8 @@
 #include <vector>
 
 #include "datacell/flatten_interface.h"
+#include "graph_search_access.h"
+#include "graph_search_frontier.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/query_computer_pool.h"
 #include "impl/reasoning/reasoning_context.h"
@@ -43,49 +45,6 @@ ParallelSearcher::ParallelSearcher(const IndexCommonParam& common_param,
     : allocator_(common_param.allocator_.get()),
       pool(std::move(search_pool)),
       mutex_array_(std::move(mutex_array)) {
-}
-
-uint32_t
-ParallelSearcher::visit(const GraphInterfacePtr& graph,
-                        const VisitedListPtr& vl,
-                        const Vector<std::pair<float, uint64_t>>& node_pair,
-                        const FilterPtr& filter,
-                        FilterSearchSkipStrategy* skip_strategy,
-                        Vector<InnerIdType>& to_be_visited_id,
-                        std::vector<Vector<InnerIdType>>& neighbors,
-                        uint64_t point_visited_num,
-                        Vector<InnerIdType>* deferred_ids) const {
-    uint32_t count_no_visited = 0;
-
-    if (this->mutex_array_ != nullptr) {
-        for (uint64_t i = 0; i < point_visited_num; i++) {
-            SharedLock lock(this->mutex_array_, node_pair[i].second);
-            graph->GetNeighbors(node_pair[i].second, neighbors[i]);
-        }
-    } else {
-        for (uint64_t i = 0; i < point_visited_num; i++) {
-            graph->GetNeighbors(node_pair[i].second, neighbors[i]);
-        }
-    }
-
-    for (uint64_t i = 0; i < point_visited_num; i++) {
-        for (uint32_t j = 0; j < neighbors[i].size(); j++) {
-            if (j + prefetch_stride_visit_ < neighbors[i].size()) {
-                vl->Prefetch(neighbors[i][j + prefetch_stride_visit_]);
-            }
-            if (not vl->Get(neighbors[i][j])) {
-                vl->Set(neighbors[i][j]);
-                if (not filter || count_no_visited == 0 || skip_strategy == nullptr ||
-                    skip_strategy->ShouldVisit() || filter->CheckValid(neighbors[i][j])) {
-                    to_be_visited_id[count_no_visited] = neighbors[i][j];
-                    count_no_visited++;
-                } else if (deferred_ids != nullptr) {
-                    deferred_ids->push_back(neighbors[i][j]);
-                }
-            }
-        }
-    }
-    return count_no_visited;
 }
 
 DistHeapPtr
@@ -131,7 +90,8 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
     Allocator* alloc = select_query_allocator(ctx, allocator_);
 
     auto top_candidates = std::make_shared<StandardHeap<true, false>>(alloc, -1);
-    auto candidate_set = std::make_shared<StandardHeap<true, false>>(alloc, -1);
+    graph_search_detail::SearchWorkspace workspace(alloc);
+    auto* candidate_set = &workspace.candidates;
 
     // Without an alpha from the caller the traversal is the plain fixed-ef search.
     std::optional<DistanceEarlyStop> early_stopper;
@@ -165,18 +125,18 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
     float dist = 0.0F;
     auto lower_bound = std::numeric_limits<float>::max();
 
-    uint32_t hops = 0;
-    uint32_t dist_cmp = 0;
-    uint32_t count_no_visited = 0;
-    uint64_t beam = 1;
-    uint32_t vector_size = graph->MaximumDegree() * beam;
-    uint32_t current_start = 0;
-    Vector<InnerIdType> to_be_visited_id(vector_size, alloc);
-    std::vector<Vector<InnerIdType>> neighbors(beam,
-                                               Vector<InnerIdType>(graph->MaximumDegree(), alloc));
-    Vector<float> line_dists(vector_size, alloc);
-    Vector<float> lower_bound_dists(vector_size, alloc);
-    Vector<std::pair<float, uint64_t>> node_pair(beam, alloc);
+    // Expand one node at a time; only the distance batch is split across workers.
+    auto buffers = workspace.MakeBuffers(graph->MaximumDegree(), false, false, 0);
+    auto& to_be_visited_id = buffers.visit_ids;
+    auto& line_dists = buffers.distances;
+    auto& lower_bound_dists = buffers.lower_bounds;
+    graph_search_detail::TraversalState state{graph,
+                                              inner_search_param,
+                                              workspace,
+                                              buffers,
+                                              *top_candidates,
+                                              rabitq_lower_bound_candidates,
+                                              false};
     auto skip_strategy = create_filter_search_skip_strategy(
         inner_search_param.skip_strategy_type,
         inner_search_param.is_inner_id_allowed != nullptr
@@ -276,50 +236,16 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
         futures.emplace_back(pool->GeneralEnqueue(task, i));
     }
 
-    // Neighbors rejected by the filter are deferred rather than dropped: when the queue runs dry
-    // before enough results are found, they are expanded as bridges toward the eligible region.
-    Vector<InnerIdType> deferred_ids(alloc);
-    uint64_t deferred_pos = 0;
-    auto rescue_deferred = [&]() {
-        if constexpr (mode != InnerSearchMode::KNN_SEARCH) {
-            return false;
-        } else {
-            if (top_candidates->Size() >= inner_search_param.min_results ||
-                deferred_pos >= deferred_ids.size()) {
-                return false;
-            }
-            auto count = static_cast<uint32_t>(
-                std::min<uint64_t>(deferred_ids.size() - deferred_pos, to_be_visited_id.size()));
-            for (uint32_t i = 0; i < count; ++i) {
-                to_be_visited_id[i] = deferred_ids[deferred_pos + i];
-            }
-            deferred_pos += count;
-            flatten->Query(line_dists.data(), computer, to_be_visited_id.data(), count, ctx);
-            dist_cmp += count;
-            for (uint32_t i = 0; i < count; ++i) {
-                candidate_set->Push(traversal_priority(line_dists[i]), to_be_visited_id[i]);
-            }
-            return true;
-        }
+    auto score_bridges = [&](InnerIdType* ids, uint32_t count, float* distances) {
+        flatten->Query(distances, computer, ids, count, ctx);
     };
-
-    while (true) {
-        if (candidate_set->Empty() and not rescue_deferred()) {
-            break;
-        }
-        hops++;
-        auto num_explore_nodes = candidate_set->Size() < beam ? candidate_set->Size() : beam;
-
-        auto current_first_node_pair = candidate_set->Top();
-        node_pair[0] = current_first_node_pair;
-
+    auto stop = [&](uint32_t, float distance) {
         if constexpr (mode == InnerSearchMode::KNN_SEARCH) {
-            if ((-current_first_node_pair.first) > lower_bound && top_candidates->Size() == ef) {
-                break;
+            if (distance > lower_bound && top_candidates->Size() == ef) {
+                return true;
             }
         }
-        // Checked against the first node of each popped beam, on this thread.
-        if (early_stopper and early_stopper->ShouldStop(-current_first_node_pair.first)) {
+        if (early_stopper and early_stopper->ShouldStop(distance)) {
             if (ctx->stats != nullptr) {
                 ctx->stats->early_stop_count.fetch_add(1, std::memory_order_relaxed);
             }
@@ -327,33 +253,25 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
                 ctx->reasoning_ctx->SetTermination(
                     ReasoningTermination::kDistanceEarlyStop);  // [reasoning]
             }
-            break;
+            return true;
         }
-        candidate_set->Pop();
-
-        for (uint64_t i = 1; i < num_explore_nodes; i++) {
-            node_pair[i] = candidate_set->Top();
-            candidate_set->Pop();
-        }
-
-        count_no_visited = visit(
+        return false;
+    };
+    auto expand = [&](const auto& current) {
+        return graph_search_detail::expand_neighbors(
             graph,
+            mutex_array_,
+            current.second,
             vl,
-            node_pair,
             inner_search_param.is_inner_id_allowed,
             skip_strategy.get(),
+            prefetch_stride_visit_,
             to_be_visited_id,
-            neighbors,
-            num_explore_nodes,
-            mode == KNN_SEARCH and inner_search_param.min_results > 0 ? &deferred_ids : nullptr);
-
-        bool collect_rabitq_lower_bound = false;
-        if (inner_search_param.enable_rabitq_one_bit_search and top_candidates->Size() == ef and
-            rabitq_lower_bound_candidates != nullptr) {
-            collect_rabitq_lower_bound = true;
-        }
-
-        dist_cmp += count_no_visited;
+            buffers.neighbors,
+            mode == KNN_SEARCH and inner_search_param.min_results > 0 ? &buffers.deferred_ids
+                                                                      : nullptr);
+    };
+    auto execute = [&](uint32_t count_no_visited, bool one_bit, bool collect_rabitq_lower_bound) {
         num_points.store(0, std::memory_order_relaxed);
         const auto task_count = num_threads + 1;
         auto point_per_thread = count_no_visited / task_count;
@@ -386,7 +304,7 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
                 continue;
             }
             const auto remaining_work = count_no_visited - offset;
-            if (inner_search_param.enable_rabitq_one_bit_search) {
+            if (one_bit) {
                 auto* lower_bounds =
                     collect_rabitq_lower_bound ? lower_bound_dists.data() + offset : nullptr;
                 flatten->QueryWithDistanceLowerBound(line_dists.data() + offset,
@@ -404,96 +322,81 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
             }
             num_points.fetch_add(remaining_work, std::memory_order_release);
             offset += remaining_work;
-        };
-
-        for (uint64_t i = 0; i < count_no_visited; i++) {
-            dist = line_dists[i];
-            const auto cur_id = to_be_visited_id[i];
-            if (not is_finite_distance(dist)) {
-                auto push_result = [&](InnerIdType result_id) {
-                    if (not is_result_distance_eligible<mode>(dist, inner_search_param) or
-                        not check_func(result_id)) {
-                        return;
-                    }
-                    top_candidates->Push(dist, result_id);
-                    if constexpr (mode == KNN_SEARCH) {
-                        while (top_candidates->Size() > ef) {
+        }
+    };
+    auto consume =
+        [&](InnerIdType cur_id, float dist, uint32_t i, bool collect_rabitq_lower_bound)
+            __attribute__((always_inline)) {
+                if (not is_finite_distance(dist)) {
+                    auto push_result = [&](InnerIdType result_id) {
+                        if (not is_result_distance_eligible<mode>(dist, inner_search_param) or
+                            not check_func(result_id)) {
+                            return;
+                        }
+                        top_candidates->Push(dist, result_id);
+                        if constexpr (mode == KNN_SEARCH) {
+                            while (top_candidates->Size() > ef) {
+                                top_candidates->Pop();
+                            }
+                        } else if (dist > inner_search_param.radius) {
                             top_candidates->Pop();
                         }
-                    } else if (dist > inner_search_param.radius) {
-                        top_candidates->Pop();
+                    };
+                    push_result(cur_id);
+                    if (inner_search_param.consider_duplicate) {
+                        for (const auto duplicate_id : graph->GetDuplicateIds(cur_id)) {
+                            push_result(duplicate_id);
+                        }
                     }
-                };
-                push_result(cur_id);
-                if (inner_search_param.consider_duplicate) {
-                    for (const auto duplicate_id : graph->GetDuplicateIds(cur_id)) {
-                        push_result(duplicate_id);
+                    candidate_set->Push(traversal_priority(dist), cur_id);
+                    if (not top_candidates->Empty()) {
+                        lower_bound = top_candidates->Top().first;
                     }
+                    return;
                 }
-                candidate_set->Push(traversal_priority(dist), cur_id);
-                if (not top_candidates->Empty()) {
-                    lower_bound = top_candidates->Top().first;
-                }
-                continue;
-            }
-            if constexpr (mode == KNN_SEARCH) {
-                if (collect_rabitq_lower_bound and lower_bound_dists[i] < lower_bound and
-                    check_func(cur_id)) {
-                    rabitq_lower_bound_candidates->emplace_back(lower_bound_dists[i], cur_id);
-                }
-            }
-            if (dist < THRESHOLD_ERROR) {
-                inner_search_param.duplicate_id = cur_id;
-            }
-            if (top_candidates->Size() < ef || lower_bound > dist ||
-                (mode == RANGE_SEARCH && dist <= inner_search_param.radius)) {
-                candidate_set->Push(-dist, cur_id);
-                if (check_func(cur_id)) {
-                    top_candidates->Push(dist, cur_id);
-                    if (early_stopper) {
-                        early_stopper->Record(dist);
+                if constexpr (mode == KNN_SEARCH) {
+                    if (collect_rabitq_lower_bound and lower_bound_dists[i] < lower_bound and
+                        check_func(cur_id)) {
+                        rabitq_lower_bound_candidates->emplace_back(lower_bound_dists[i], cur_id);
                     }
                 }
-                if (inner_search_param.consider_duplicate) {
-                    const auto duplicate_ids = graph->GetDuplicateIds(cur_id);
-                    for (const auto& item : duplicate_ids) {
-                        if (check_func(item)) {
-                            top_candidates->Push(dist, item);
-                            if (early_stopper) {
-                                early_stopper->Record(dist);
+                if (dist < THRESHOLD_ERROR) {
+                    inner_search_param.duplicate_id = cur_id;
+                }
+                if (graph_search_detail::admit<mode>(
+                        dist, lower_bound, top_candidates->Size(), inner_search_param)) {
+                    candidate_set->Push(-dist, cur_id);
+                    if (check_func(cur_id)) {
+                        top_candidates->Push(dist, cur_id);
+                        if (early_stopper) {
+                            early_stopper->Record(dist);
+                        }
+                    }
+                    if (inner_search_param.consider_duplicate) {
+                        const auto duplicate_ids = graph->GetDuplicateIds(cur_id);
+                        for (const auto& item : duplicate_ids) {
+                            if (check_func(item)) {
+                                top_candidates->Push(dist, item);
+                                if (early_stopper) {
+                                    early_stopper->Record(dist);
+                                }
                             }
                         }
                     }
-                }
 
-                if constexpr (mode == KNN_SEARCH) {
-                    if (top_candidates->Size() > ef) {
-                        top_candidates->Pop();
+                    if constexpr (mode == KNN_SEARCH) {
+                        if (top_candidates->Size() > ef) {
+                            top_candidates->Pop();
+                        }
+                    }
+
+                    if (not top_candidates->Empty()) {
+                        lower_bound = top_candidates->Top().first;
                     }
                 }
-
-                if (not top_candidates->Empty()) {
-                    lower_bound = top_candidates->Top().first;
-                }
-            }
-        }
-    }
-
-    if constexpr (mode == KNN_SEARCH) {
-        while (top_candidates->Size() > inner_search_param.topk) {
-            top_candidates->Pop();
-        }
-    } else if constexpr (mode == RANGE_SEARCH) {
-        if (inner_search_param.range_search_limit_size > 0) {
-            while (top_candidates->Size() > inner_search_param.range_search_limit_size) {
-                top_candidates->Pop();
-            }
-        }
-        while (not top_candidates->Empty() &&
-               top_candidates->Top().first > inner_search_param.radius + THRESHOLD_ERROR) {
-            top_candidates->Pop();
-        }
-    }
+            };
+    graph_search_detail::traverse<mode, true>(state, execute, score_bridges, stop, expand, consume);
+    graph_search_detail::trim_results<mode>(inner_search_param, top_candidates.get());
 
     for (uint64_t i = 0; i < num_threads; i++) {
         queues[i].Push({nullptr, nullptr, nullptr, 0});
@@ -503,8 +406,8 @@ ParallelSearcher::search_impl(const GraphInterfacePtr& graph,
     }
 
     if (ctx != nullptr and ctx->stats != nullptr) {
-        ctx->stats->dist_cmp.fetch_add(dist_cmp, std::memory_order_relaxed);
-        ctx->stats->hops.fetch_add(hops, std::memory_order_relaxed);
+        ctx->stats->dist_cmp.fetch_add(state.dist_cmp, std::memory_order_relaxed);
+        ctx->stats->hops.fetch_add(state.hops, std::memory_order_relaxed);
     }
 
     return top_candidates;
