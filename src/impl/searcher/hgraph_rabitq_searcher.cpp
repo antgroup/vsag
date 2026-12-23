@@ -1253,6 +1253,13 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
                     codes[j] = graph->PcaCode(ids[i + j]);
                 }
                 pca_codec->DistanceBatch4(packed_query.data(), codes, distances);
+                // A rejected group leaves the frontier unchanged. Keep ties eligible
+                // and preserve the insertion order within all other groups.
+                if (compressed and candidate_set.IsFull(distances[0]) and
+                    candidate_set.IsFull(distances[1]) and candidate_set.IsFull(distances[2]) and
+                    candidate_set.IsFull(distances[3])) {
+                    continue;
+                }
                 for (uint32_t j = 0; j < 4; ++j) {
                     candidate_set.Insert(ids[i + j], distances[j], true);
                     if (not compressed) {
@@ -1319,14 +1326,14 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
             prefetch_next_candidate();
         }
         MaybeSharedLock node_lock(neighbors_mutex, current_id);
-        const auto current_node = graph->GetNodeView(current_id, &csr_neighbors);
+        const auto [row, count] = graph->GetNeighborView(current_id, &csr_neighbors);
         if (csr_offsets != nullptr) {
             prefetch_next_candidate();
         }
-        const auto neighbor_count = recovering ? 1U : current_node.neighbor_count;
+        const auto neighbor_count = recovering ? 1U : count;
         CHECK_ARGUMENT(neighbor_count <= graph->MaximumDegree(),
                        "corrupt fused graph neighbor count");
-        const auto* neighbors = recovering ? &current_id : current_node.neighbors;
+        const auto* neighbors = recovering ? &current_id : row;
         if constexpr (not filtered) {
             if (stable_pca and share_candidates and reasoning == nullptr) {
                 // Under the no-mutation contract, the publication limit is stable

@@ -133,6 +133,20 @@ TEST_CASE("Aligned blocks preserve records across growth and wire layouts",
     REQUIRE(layout.GetRecord(0) == first);
 }
 
+TEST_CASE("Aligned block size estimates include alignment and partial blocks",
+          "[ut][AlignedBlockLayout]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    for (uint64_t stride : {64, 128, 576}) {
+        AlignedBlockLayout layout(stride, allocator.get());
+        const auto capacity = layout.RecordsPerBlock();
+        const auto bytes = AlignedBlockLayout::EstimateBlockBytes(stride, 1);
+        CHECK(AlignedBlockLayout::EstimateBlockBytes(stride, 0) == 0);
+        REQUIRE(bytes >= capacity * stride + 63);
+        CHECK(AlignedBlockLayout::EstimateBlockBytes(stride, capacity) == bytes);
+        CHECK(AlignedBlockLayout::EstimateBlockBytes(stride, capacity + 1) == 2 * bytes);
+    }
+}
+
 TEST_CASE("Aligned blocks validate sizes and support large records and parallel writes",
           "[ut][AlignedBlockLayout]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();

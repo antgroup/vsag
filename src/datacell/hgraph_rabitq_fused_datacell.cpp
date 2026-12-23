@@ -160,16 +160,24 @@ HGraphRaBitQFusedDataCell::HGraphRaBitQFusedDataCell(
     if (graph_param->support_duplicate_) {
         InitDuplicateTracker();
     }
-    storage_ = std::make_unique<AlignedBlockLayout>(record_size_, allocator_);
+    const auto primary_size = PrimaryRecordSize();
+    storage_ = std::make_unique<AlignedBlockLayout>(primary_size, allocator_);
+    if (record_size_ > primary_size) {
+        navigation_ = std::make_unique<AlignedBlockLayout>(record_size_ - primary_size, allocator_);
+    }
     Reallocate(max_capacity_);
 }
 
 void
 HGraphRaBitQFusedDataCell::Reallocate(InnerIdType new_capacity) {
+    storage_->Reserve(new_capacity);
+    if (navigation_) {
+        navigation_->Reserve(new_capacity);
+    }
+    // Supplement length is persisted. Grow it only after both reserves succeed.
     if (external_supplement_ != nullptr) {
         external_supplement_->ResizeSupplement(new_capacity);
     }
-    storage_->Reserve(new_capacity);
     max_capacity_ = new_capacity;
     if (duplicate_tracker_ != nullptr) {
         duplicate_tracker_->Resize(new_capacity);
@@ -273,11 +281,14 @@ HGraphRaBitQFusedDataCell::TrainPca(const float* data, uint64_t count) {
         const auto dim = model->Dim();
         const auto size = dim == 0 ? 0 : GingerPcaCodec::CodeSize(dim);
         const auto stride = pca_offset_ + AlignUp(size, K_CACHE_LINE_SIZE);
-        // Automatic training can change the record stride, before the first code is written.
+        // Automatic selection can change the navigation width or skip projection.
         if (stride != record_size_) {
-            auto storage = std::make_unique<AlignedBlockLayout>(stride, allocator_);
-            storage->Reserve(max_capacity_);
-            storage_ = std::move(storage);
+            std::unique_ptr<AlignedBlockLayout> rows;
+            if (stride > pca_offset_) {
+                rows = std::make_unique<AlignedBlockLayout>(stride - pca_offset_, allocator_);
+                rows->Reserve(max_capacity_);
+            }
+            navigation_ = std::move(rows);
             record_size_ = stride;
         }
         pca_dim_ = dim;
@@ -368,7 +379,9 @@ HGraphRaBitQFusedDataCell::SetNodeCodes(InnerIdType id,
     SetFusedCodes(id, cluster_id, one_bit_code, supplement_code);
     if (pca_dim_ != 0) {
         const auto& navigation = workspace->navigation;
-        std::memcpy(MutableNodeRecord(id) + pca_offset_, navigation.data(), navigation.size());
+        auto* dst =
+            navigation_ ? navigation_->GetMutableRecord(id) : MutableNodeRecord(id) + pca_offset_;
+        std::memcpy(dst, navigation.data(), navigation.size());
     }
     std::memcpy(MutableNodeRecord(id) + label_offset_, &label, sizeof(label));
     if (guard_update) {
@@ -671,8 +684,11 @@ HGraphRaBitQFusedDataCell::Serialize(StreamWriter& writer) {
     const uint64_t bytes = static_cast<uint64_t>(max_capacity_) * record_size_;
     StreamWriter::WriteObj(writer, bytes);
     // Size accounting only needs the unchanged record lengths, not canonical bytes.
-    if (!lane_packed_ or writer.IsForSizing()) {
+    if (writer.IsForSizing() or (not lane_packed_ and not navigation_)) {
         storage_->WriteRecords(writer, max_capacity_);
+        if (navigation_) {
+            navigation_->WriteRecords(writer, max_capacity_);
+        }
     } else {
         // Keep snapshots canonical without mutating records visible to readers.
         const auto batch = std::max<uint64_t>(1, 65536 / record_size_);
@@ -682,8 +698,16 @@ HGraphRaBitQFusedDataCell::Serialize(StreamWriter& writer) {
             for (uint64_t i = 0; i < count; ++i) {
                 const auto* src = GetNodeRecord(first + i);
                 auto* dst = scratch.data + i * record_size_;
-                std::memcpy(dst, src, record_size_);
-                UnpackRaBitQLane(src + one_bit_offset_, dst + one_bit_offset_, dim_);
+                const auto primary_size = PrimaryRecordSize();
+                std::memcpy(dst, src, primary_size);
+                if (navigation_) {
+                    std::memcpy(dst + primary_size,
+                                navigation_->GetRecord(first + i),
+                                record_size_ - primary_size);
+                }
+                if (lane_packed_) {
+                    UnpackRaBitQLane(src + one_bit_offset_, dst + one_bit_offset_, dim_);
+                }
             }
             writer.Write(reinterpret_cast<const char*>(scratch.data), count * record_size_);
         }
@@ -844,9 +868,29 @@ HGraphRaBitQFusedDataCell::Deserialize(StreamReader& reader) {
     CHECK_ARGUMENT(bytes == expected_bytes, "invalid fused graph payload size");
     CHECK_ARGUMENT(bytes <= remaining_bytes(reader), "truncated fused graph node payload");
 
-    auto replacement = std::make_unique<AlignedBlockLayout>(layout.record_size, allocator_);
+    const auto primary_size = ginger_pca_ ? pca_offset_ : layout.record_size;
+    auto replacement = std::make_unique<AlignedBlockLayout>(primary_size, allocator_);
     replacement->Reserve(max_capacity_);
-    replacement->ReadRecords(reader, max_capacity_);
+    std::unique_ptr<AlignedBlockLayout> navigation;
+    if (layout.record_size == primary_size) {
+        replacement->ReadRecords(reader, max_capacity_);
+    } else {
+        const auto stride = layout.record_size - primary_size;
+        navigation = std::make_unique<AlignedBlockLayout>(stride, allocator_);
+        navigation->Reserve(max_capacity_);
+        // Split interleaved snapshots in bounded chunks. Never retain a second copy.
+        const auto batch = std::max<uint64_t>(1, 65536 / layout.record_size);
+        ByteBuffer scratch(batch * layout.record_size, allocator_);
+        for (uint64_t first = 0; first < max_capacity_; first += batch) {
+            const auto count = std::min<uint64_t>(batch, max_capacity_ - first);
+            reader.Read(reinterpret_cast<char*>(scratch.data), count * layout.record_size);
+            for (uint64_t i = 0; i < count; ++i) {
+                const auto* src = scratch.data + i * layout.record_size;
+                std::memcpy(replacement->GetMutableRecord(first + i), src, primary_size);
+                std::memcpy(navigation->GetMutableRecord(first + i), src + primary_size, stride);
+            }
+        }
+    }
     if (lane_packed_) {
         ByteBuffer scratch(dim_ / 8 * 3, allocator_);
         for (InnerIdType i = 0; i < max_capacity_; ++i) {
@@ -878,6 +922,7 @@ HGraphRaBitQFusedDataCell::Deserialize(StreamReader& reader) {
     }
     codec_model_ = std::move(codec_model);
     storage_ = std::move(replacement);
+    navigation_ = std::move(navigation);
     csr_ = std::move(replacement_csr);
     if (duplicate_tracker_ != nullptr) {
         duplicate_tracker_->Resize(max_capacity_);
@@ -886,8 +931,9 @@ HGraphRaBitQFusedDataCell::Deserialize(StreamReader& reader) {
 
 uint64_t
 HGraphRaBitQFusedDataCell::GetMemoryUsage() const {
-    return sizeof(*this) + storage_->GetMemoryUsage() + codec_model_.capacity() + PcaModelBytes() +
-           failed_updates_.size() * (sizeof(ByteBuffer) + supplement_code_size_) +
+    return sizeof(*this) + storage_->GetMemoryUsage() +
+           (navigation_ ? navigation_->GetMemoryUsage() : 0) + codec_model_.capacity() +
+           PcaModelBytes() + failed_updates_.size() * (sizeof(ByteBuffer) + supplement_code_size_) +
            (csr_ ? csr_->GetMemoryUsage() : 0);
 }
 

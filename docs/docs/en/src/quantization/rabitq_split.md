@@ -280,7 +280,7 @@ This HGraph build configuration enables Ginger's automatic dimension selection w
 
 **Training and scoring.** Ginger PCA uses every vector in the initial `Build` or first `Add` batch, regardless of `train_sample_count`. Provide at least two training vectors. Later updates reuse the trained projection. HGraph centers the data to estimate covariance and projects raw vectors without subtracting the mean. HGraph quantizes each projection axis to 4 bits per coefficient. Bottom-layer traversal scores an 8-bit projected query against 4-bit projected database vectors (TQ4). These widths are independent of the RaBitQ split. Keep `rabitq_bits_per_dim_query` at `32` for RaBitQ. The reranker recomputes filter distances and bounds for the final candidates before reading supplements. Tune `hgraph.ef_search` for recall and `hgraph.rabitq_rerank_candidates` to cap full-code evaluations.
 
-**Persistence.** VSAG saves the trained projection and selected dimension in its own snapshot format. Upstream Ginger and VSAG snapshots are binary-incompatible. Rebuild when changing the PCA type, switching between automatic and fixed dimensions or changing the fixed dimension.
+**Persistence.** In memory, HGraph stores Ginger PCA codes in separate blocks so traversal can read them without loading the full-dimensional filters. Each snapshot keeps the navigation code in its original position in the node record. This memory layout change requires no rebuild. VSAG saves the trained projection and selected dimension in its own snapshot format. Upstream Ginger and VSAG snapshots are binary-incompatible. Rebuild when changing the PCA type, switching between automatic and fixed dimensions or changing the fixed dimension.
 
 ## Related pages
 

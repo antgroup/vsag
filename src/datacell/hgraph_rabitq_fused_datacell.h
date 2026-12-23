@@ -122,7 +122,7 @@ public:
 
     [[nodiscard]] const uint8_t*
     PcaCode(InnerIdType id) const {
-        return GetNodeRecord(id) + pca_offset_;
+        return navigation_ ? navigation_->GetRecord32(id) : GetNodeRecord(id) + pca_offset_;
     }
 
     void
@@ -312,21 +312,25 @@ public:
     [[nodiscard]] uint32_t
     GetClusterId(const uint8_t* record) const;
 
-    [[nodiscard]] NodeView
-    GetNodeView(InnerIdType id, Vector<InnerIdType>* scratch = nullptr) const {
-        const auto* record = GetNodeRecord(id);
-        uint32_t neighbor_count = 0;
-        uint32_t cluster_id = 0;
-        const InnerIdType* neighbors = nullptr;
+    // Traversing a compressed graph needs no full-dimensional code or cluster ID.
+    [[nodiscard]] std::pair<const InnerIdType*, uint32_t>
+    GetNeighborView(InnerIdType id, Vector<InnerIdType>* scratch) const {
         if (csr_) {
             CHECK_ARGUMENT(scratch != nullptr, "compressed graph requires row scratch");
             scratch->resize(maximum_degree_);
-            neighbor_count = csr_->Read(id, scratch->data());
-            neighbors = scratch->data();
-        } else {
-            std::memcpy(&neighbor_count, record, sizeof(neighbor_count));
-            neighbors = reinterpret_cast<const InnerIdType*>(record + neighbors_offset_);
+            return {scratch->data(), csr_->Read(id, scratch->data())};
         }
+        const auto* record = GetNodeRecord(id);
+        uint32_t count = 0;
+        std::memcpy(&count, record, sizeof(count));
+        return {reinterpret_cast<const InnerIdType*>(record + neighbors_offset_), count};
+    }
+
+    [[nodiscard]] NodeView
+    GetNodeView(InnerIdType id, Vector<InnerIdType>* scratch = nullptr) const {
+        const auto [neighbors, neighbor_count] = GetNeighborView(id, scratch);
+        const auto* record = GetNodeRecord(id);
+        uint32_t cluster_id = 0;
         std::memcpy(&cluster_id, record + cluster_id_offset_, sizeof(cluster_id));
         return {record,
                 neighbors,
@@ -409,6 +413,13 @@ public:
         }
     }
 
+    // Size of the contiguous region returned by GetNodeRecord().
+    [[nodiscard]] uint64_t
+    PrimaryRecordSize() const {
+        return ginger_pca_ ? pca_offset_ : record_size_;
+    }
+
+    // Serialized stride, including any independently stored navigation suffix.
     [[nodiscard]] uint64_t
     RecordSize() const {
         return record_size_;
@@ -476,6 +487,9 @@ private:
 
 private:
     std::unique_ptr<AlignedBlockLayout> storage_;
+    // Ginger rows form a dense array in memory. On the wire they remain
+    // the aligned suffix of each record, including the original padding.
+    std::unique_ptr<AlignedBlockLayout> navigation_;
     std::unique_ptr<FusedCsrGraph> csr_;
     uint64_t csr_buffer_size_{0};
     std::shared_ptr<FusedSupplementStorage> external_supplement_;

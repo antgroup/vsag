@@ -542,9 +542,16 @@ HGraph::EstimateMemory(uint64_t num_elements) const {
     };
 
     if (this->rabitq_fused_datacell_ != nullptr) {
-        const auto fused_memory =
-            this->rabitq_fused_datacell_->EstimatedRecordSize() * element_count;
-        estimate_memory += block_memory_ceil(fused_memory, block_size);
+        const auto stride = rabitq_fused_datacell_->EstimatedRecordSize();
+        const auto primary = rabitq_fused_datacell_->PrimaryRecordSize();
+        if (stride > primary) {
+            // The primary records and dense navigation codes grow independently.
+            estimate_memory += AlignedBlockLayout::EstimateBlockBytes(primary, element_count);
+            estimate_memory +=
+                AlignedBlockLayout::EstimateBlockBytes(stride - primary, element_count);
+        } else {
+            estimate_memory += block_memory_ceil(stride * element_count, block_size);
+        }
         estimate_memory += rabitq_fused_datacell_->EstimatedPcaModelBytes();
         if (rabitq_fused_datacell_->UsesGingerCsr()) {
             // Conservative upper bound before graph construction. Actual usage depends on gaps.
