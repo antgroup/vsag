@@ -174,7 +174,8 @@ PCATransformer::PerformEigenDecomposition(const float* covariance_matrix) {
         return false;
     }
 
-    // LAPACK stores eigenvectors in columns ordered by increasing eigenvalue.
+    // LAPACKE stores eigenvectors in columns even with LAPACK_ROW_MAJOR.
+    // Copy the largest eigenvalues' columns into the leading rows of the projection.
     for (uint64_t i = 0; i < output_dim_; ++i) {
         for (uint64_t j = 0; j < input_dim_; ++j) {
             pca_matrix_[i * input_dim_ + j] = eigen_vectors[j * input_dim_ + (input_dim_ - 1 - i)];

@@ -32,17 +32,18 @@
 namespace vsag {
 
 namespace {
-// NormalizeWithCentroid returns the safe divisor 1 for small residuals. Split
-// distances need the true length and a unit direction for every nonzero residual.
+// Split stores the true residual length, which can be zero or near zero.
+// Scoring paths that divide by a norm must guard it first (e.g. is_approx_zero).
+// Standard RaBitQ keeps the divisor returned by NormalizeWithCentroid.
 float
 normalize_rabitq_residual(
     const float* data, const float* centroid, float* residual, uint64_t dim, bool split) {
     const float norm = NormalizeWithCentroid(data, centroid, residual, dim);
-    if (not split or norm != 1.0F) {
+    if (not split or norm != CENTROID_UNIT_DIVISOR) {
         return norm;
     }
     const float norm_sq = FP32ComputeIP(residual, residual, dim);
-    if (norm_sq >= 1e-5F) {
+    if (norm_sq >= CENTROID_NORM_SQUARED_THRESHOLD) {
         return norm;
     }
     const float actual_norm = std::sqrt(norm_sq);

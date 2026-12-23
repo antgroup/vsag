@@ -266,30 +266,43 @@ TEMPLATE_TEST_CASE_SIG("RaBitQ split preserves residual lengths and original vec
                        MetricType::METRIC_TYPE_COSINE) {
     constexpr uint64_t dim = 64;
     constexpr bool is_l2 = metric == MetricType::METRIC_TYPE_L2SQR;
+    const bool use_mrq = is_l2 ? false : GENERATE(false, true);
+    CAPTURE(use_mrq);
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     RaBitQuantizer<metric> quantizer(dim,
                                      is_l2 ? dim : dim / 2,
                                      32,
                                      8,
                                      false,
-                                     false,
+                                     use_mrq,
                                      allocator.get(),
                                      RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
                                      RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
                                      3);
-    auto check_distance = [&](const float* base, const float* query, float expected, float margin) {
-        std::vector<uint8_t> code(quantizer.GetCodeSize());
-        std::vector<uint8_t> filter(quantizer.GetOneBitCodeSize());
-        std::vector<uint8_t> supplement(quantizer.GetSupplementCodeSize());
-        REQUIRE(quantizer.EncodeOne(base, code.data()));
-        quantizer.SplitCode(code.data(), filter.data(), supplement.data());
-        auto computer = quantizer.FactoryComputer();
-        computer->SetQuery(query);
-        float distance = 0.0F;
-        REQUIRE(quantizer.ComputeDistWithSplitCode(
-            *computer, filter.data(), supplement.data(), &distance));
-        REQUIRE(std::abs(distance - expected) < margin);
-    };
+    auto check_distance =
+        [&](const float* base, const float* query, float expected, bool reject_hint = false) {
+            std::vector<uint8_t> code(quantizer.GetCodeSize());
+            std::vector<uint8_t> filter(quantizer.GetOneBitCodeSize());
+            std::vector<uint8_t> supplement(quantizer.GetSupplementCodeSize());
+            REQUIRE(quantizer.EncodeOne(base, code.data()));
+            quantizer.SplitCode(code.data(), filter.data(), supplement.data());
+            auto computer = quantizer.FactoryComputer();
+            computer->SetQuery(query);
+            float distance = 0.0F;
+            if (reject_hint) {
+                // A zero residual rules out recovering the filter IP by division.
+                REQUIRE_FALSE(quantizer.ComputeDistWithSplitCodeAndFilterDist(
+                    *computer, filter.data(), supplement.data(), 0.0F, &distance));
+            }
+            REQUIRE(quantizer.ComputeDistWithSplitCode(
+                *computer, filter.data(), supplement.data(), &distance));
+            if constexpr (is_l2) {
+                // A zero estimate must still fail for a squared offset of 1e-6.
+                REQUIRE(std::abs(distance - expected) <= 1e-8F + 0.02F * std::abs(expected));
+            } else {
+                REQUIRE(std::abs(distance - expected) <= 1e-4F);
+            }
+        };
 
     if constexpr (is_l2) {
         // An untrained index learns its centroid from the first single-row Add.
@@ -298,19 +311,50 @@ TEMPLATE_TEST_CASE_SIG("RaBitQ split preserves residual lengths and original vec
         REQUIRE(quantizer.TrainImpl(center.data(), 1));
         auto nearby = center;
         nearby[1] = 0.001F;
-        check_distance(center.data(), center.data(), 0.0F, 1e-8F);
-        check_distance(center.data(), nearby.data(), 1e-6F, 1e-8F);
-        check_distance(nearby.data(), center.data(), 1e-6F, 1e-8F);
-        check_distance(nearby.data(), nearby.data(), 0.0F, 1e-8F);
+        check_distance(center.data(), center.data(), 0.0F, true);
+        check_distance(center.data(), nearby.data(), 1e-6F, true);
+        check_distance(nearby.data(), center.data(), 1e-6F, true);
+        check_distance(nearby.data(), nearby.data(), 0.0F);
     } else {
-        // PCA preserves this axis, but the first dim / 2 input coordinates are all zero.
-        std::vector<float> training(2 * dim, 0.0F);
-        training[dim - 1] = 1.0F;
-        training[2 * dim - 1] = -1.0F;
-        REQUIRE(quantizer.TrainImpl(training.data(), 2));
-        check_distance(training.data(), training.data(), 0.0F, 1e-4F);
-        check_distance(training.data(), training.data() + dim, 2.0F, 1e-4F);
+        // The last 32 axes span the retained subspace. All training rows have zero mean
+        // as a group, so the other 32 axes have exactly zero training variance.
+        std::vector<float> training(dim * dim, 0.0F);
+        for (uint64_t i = 0; i < dim / 2; ++i) {
+            training[2 * i * dim + dim / 2 + i] = 1.0F;
+            training[(2 * i + 1) * dim + dim / 2 + i] = -1.0F;
+        }
+        REQUIRE(quantizer.TrainImpl(training.data(), dim));
+        check_distance(training.data(), training.data(), 0.0F);
+        check_distance(training.data(), training.data() + dim, 2.0F);
+        if (use_mrq) {
+            // Orthogonal discarded components have squared lengths 4 and 9.
+            // MRQ adds 13 to L2, leaving the retained dot product of 1 intact.
+            std::vector<float> base(dim, 0.0F);
+            std::vector<float> query(dim, 0.0F);
+            base[dim - 1] = query[dim - 1] = 1.0F;
+            base[0] = 2.0F;
+            query[1] = 3.0F;
+            const float expected =
+                metric == MetricType::METRIC_TYPE_IP ? 0.0F : 1.0F - 1.0F / std::sqrt(50.0F);
+            check_distance(base.data(), query.data(), expected);
+        }
     }
+}
+
+TEST_CASE("Standard RaBitQ keeps its unit divisor at the centroid",
+          "[ut][RaBitQuantizer][split_norms]") {
+    constexpr uint64_t dim = 64;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(
+        dim, dim, 32, 8, false, false, allocator.get());
+    std::vector<float> center(dim, 0.0F);
+    REQUIRE(quantizer.TrainImpl(center.data(), 1));
+    std::vector<uint8_t> code(quantizer.GetCodeSize());
+    REQUIRE(quantizer.EncodeOne(center.data(), code.data()));
+    auto computer = quantizer.FactoryComputer();
+    computer->SetQuery(center.data());
+    // Both zero residuals keep the legacy divisor in the standard format.
+    REQUIRE(std::abs(quantizer.ComputeDist(*computer, code.data()) - 2.0F) <= 1e-5F);
 }
 
 TEST_CASE("RaBitQ Encode and Decode", "[ut][RaBitQuantizer]") {
