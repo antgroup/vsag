@@ -4787,6 +4787,10 @@ Request up to four slots with `{"sindi_v2":{"window_parallelism":4}}`. Actual co
 
 Mutable postings, disk postings, range searches, recall attribution and indexes without search resources use serial execution. For partitioned KNN, a custom filter must implement `vsag::ConcurrentFilterProvider`. Use `window_parallelism: 1` with a regular filter.
 
+- During parallel KNN candidate selection, workers check `timeout_ms` between windows and every 32 filter callback attempts. Slow callbacks can delay the timeout until workers drain. All partitions share `filter_callback_limit`. Reaching the limit can stop a window early after processing the final permitted callback.
+- With in-memory FP32 reranking, parallel KNN can split distance calculations across available search slots. Small candidate sets and searches with a single available slot use serial reranking. The caller selects the final top K in candidate order. Enabling `parallel_rerank_reads` keeps the separate read path.
+- Parallel candidate selection resets scores during the scan. The profiling field `sindi_v2_clear_sum_us` stays at zero because there is no separate clearing pass.
+
 ## How it works
 
 ![Posting lists grouped by term and document window](../figures/indexes/sindi-overview.svg)

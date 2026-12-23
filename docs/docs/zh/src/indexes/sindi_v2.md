@@ -235,6 +235,10 @@ auto index = engine.CreateIndex("sindi_v2", config).value();
 
 使用可变倒排表、磁盘倒排表或未配置搜索资源时，KNN 串行执行。范围检索和召回归因也串行执行。分区并行 KNN 的自定义过滤器须实现 `vsag::ConcurrentFilterProvider`。普通过滤器请使用 `window_parallelism: 1`。
 
+- 并行 KNN 筛选候选时，工作线程在窗口之间及每尝试 32 次过滤回调时检查 `timeout_ms`。慢回调可能延迟工作线程退出和超时错误的返回。所有分区共享 `filter_callback_limit`。达到上限时，处理完最后一次获准回调的结果即可在窗口内停止。
+- 使用内存 FP32 精排时，并行 KNN 可将候选距离计算分给多个可用的搜索槽位。候选较少或只有一个可用槽位时，精排串行执行。最后由调用线程按原候选顺序选出 TopK。 启用 `parallel_rerank_reads` 时，仍使用原有的读取路径。
+- 并行检索在筛选候选时同步清零分值，无需单独清零，因此性能统计字段 `sindi_v2_clear_sum_us` 保持为 0。
+
 ## 工作原理
 
 ![按词项和文档窗口组织的倒排表](../figures/indexes/sindi-overview.svg)

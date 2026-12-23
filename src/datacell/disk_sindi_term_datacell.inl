@@ -123,6 +123,7 @@ DiskSindiTermDataCell<IOTmpl>::fill_heap_initial(uint32_t id,
         dist = 0;
         return heap.size() == n_candidate;
     }
+    dist = 0.0F;
     return false;
 }
 

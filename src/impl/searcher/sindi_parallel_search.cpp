@@ -54,7 +54,12 @@ public:
     }
     bool
     CheckValid(int64_t id) const override {
-        if (state_.callback_limit != 0 and not state_.ReserveCallback()) {
+        // Each evaluator belongs to one slot. Observe worker failures on every
+        // callback and poll the clock every 32 attempts, even without a budget.
+        const bool stopped = (++checks_ % 32 == 0) ? state_.Stopped()
+                                                   : state_.stop.load(std::memory_order_relaxed) !=
+                                                         SindiParallelState::Stop::NONE;
+        if (stopped or not state_.ReserveCallback()) {
             remaining_ = 0;
             return false;
         }
@@ -81,6 +86,7 @@ private:
     uint64_t& remaining_;
     SindiSlotStatistics* stats_;
     bool profile_search_;
+    mutable uint32_t checks_{0};
 };
 
 // Caller leases can outlive the partition phase (for example during rerank).
@@ -129,7 +135,7 @@ struct Slot {
     void
     SetFilter(FilterPtr evaluator, SindiParallelState& state, SindiSlotStatistics* stats) {
         context.profile_work = state.diagnostics != nullptr and state.diagnostics->profile_search;
-        if (evaluator and (state.callback_limit != 0 or stats != nullptr)) {
+        if (evaluator) {
             remaining = state.callback_limit;
             evaluator = std::make_shared<BudgetedFilter>(
                 std::move(evaluator), state, remaining, stats, context.profile_work);
