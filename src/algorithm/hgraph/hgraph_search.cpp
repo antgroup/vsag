@@ -1549,6 +1549,14 @@ HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters 
     // reused across queries avoids copying the base_search_param (including its
     // `executors` vector) on every iteration.
     InnerSearchParam search_param = base_search_param;
+    // Route with the same TQ4 query that the bottom traversal encodes. Timed
+    // searches keep the existing boundary between routing and the search budget.
+    if (external and not route_graphs_.empty() and search_param.time_cost == nullptr and
+        rabitq_fused_datacell_->PcaCodec() != nullptr and rabitq_split_codes_ != nullptr and
+        rabitq_split_codes_->FusedFilterBits() == 4 and
+        rabitq_split_codes_->FusedSupplementBits() == 4) {
+        search_param.rabitq_pca_routes = &route_graphs_;
+    }
     RaBitQSearchCandidateBuffers rabitq_candidates(ctx.alloc);
     auto* rabitq_candidates_ptr = search_param.enable_rabitq_one_bit_search and use_reorder_ and
                                           search_param.enable_reorder and reorder_by_base_
@@ -1664,14 +1672,17 @@ HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters 
             if (not use_custom_distance and rabitq_fused_datacell_ != nullptr and
                 split_codes != nullptr) {
                 search_param.rabitq_fused_computer = split_codes->FactoryFusedComputer(raw_query);
-                for (auto i = static_cast<int64_t>(this->route_graphs_.size() - 1); i >= 0; --i) {
-                    ep_search_param.ep =
-                        rabitq_fused_searcher_->Route(this->route_graphs_[i],
-                                                      rabitq_fused_datacell_,
-                                                      basic_flatten_codes_,
-                                                      search_param.rabitq_fused_computer,
-                                                      ep_search_param.ep,
-                                                      ep_search_param.enable_rabitq_one_bit_search);
+                if (search_param.rabitq_pca_routes == nullptr) {
+                    for (auto i = static_cast<int64_t>(this->route_graphs_.size() - 1); i >= 0;
+                         --i) {
+                        ep_search_param.ep = rabitq_fused_searcher_->Route(
+                            this->route_graphs_[i],
+                            rabitq_fused_datacell_,
+                            basic_flatten_codes_,
+                            search_param.rabitq_fused_computer,
+                            ep_search_param.ep,
+                            ep_search_param.enable_rabitq_one_bit_search);
+                    }
                 }
             } else {
                 for (auto i = static_cast<int64_t>(this->route_graphs_.size() - 1); i >= 0; --i) {

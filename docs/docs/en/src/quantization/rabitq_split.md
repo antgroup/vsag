@@ -247,7 +247,9 @@ Snapshots include pending updates and preserve `RemoveMode::MARK_REMOVE` even wh
 
 ### PCA navigation on HGraph `[Experimental]`
 
-PCA changes how HGraph scores neighbors during bottom-layer traversal. Graph construction, upper-layer routing and RaBitQ reranking retain the original dimension. Both inline and [compressed adjacency lists](#ginger-csr) work with PCA.
+HGraph uses PCA to score neighbors in the bottom graph. Graph construction and RaBitQ reranking use the original dimension. PCA works with inline and [compressed adjacency lists](#ginger-csr).
+
+With Ginger PCA and a 4+4 split, HGraph projects and encodes each query once. Upper-layer routing and bottom-layer traversal share the TQ4 query code. This can change the entry point and recall at a given `ef_search`. Other split widths, SQ8 Local PCA and requests with `hgraph.timeout_ms` keep full-dimensional upper-layer routing.
 
 This HGraph build configuration enables Ginger's automatic dimension selection with a 4+4 split. PCA requires `float32` vectors, `l2`, PiPNN Alpha-CNG and external supplements. Use `"fp32"` or `"sq8_local"` for `pipnn_build_quantization_type`. Keep `rabitq_pca_dim` at `0` so the split codes retain all input dimensions.
 

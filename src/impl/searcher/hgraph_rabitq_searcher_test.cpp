@@ -28,8 +28,10 @@
 #include "datacell/attribute_inverted_interface.h"
 #include "datacell/flatten_datacell.h"
 #include "datacell/flatten_datacell_parameter.h"
+#include "datacell/ginger_pca_codec.h"
 #include "datacell/hgraph_rabitq_fused_datacell.h"
 #include "datacell/rabitq_split_datacell.h"
+#include "datacell/sparse_graph_datacell_parameter.h"
 #include "impl/allocator/safe_allocator.h"
 #include "impl/filter/white_list_filter.h"
 #include "impl/heap/standard_heap.h"
@@ -1204,6 +1206,83 @@ TEST_CASE("External 4+4 route preserves full-dimensional scoring and first ties 
     set_score(8, invalid, 0.0F);
     CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == 7);
     CHECK(codes->rows_read == 0);
+}
+
+TEST_CASE("Fused TQ4 descends sparse layers before visiting the bottom graph",
+          "[ut][HGraphRaBitQSearcher][route][fused_pca][external_supplement]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    constexpr uint64_t pca_dim = 16;
+    constexpr InnerIdType count = 12;
+    auto fx = make_fused_fixture(allocator, dim, 8, 4, count, false, true, false, pca_dim, true);
+    const auto* codec = fx.graph->PcaCodec();
+    REQUIRE(codec != nullptr);
+    const auto* query = fx.vectors.data();
+    float projection[pca_dim];
+    uint8_t packed[GingerPcaCodec::QuerySize(pca_dim)];
+    fx.graph->Project(query, projection);
+    codec->EncodeQuery(projection, packed);
+
+    // Give the bottom graph no edges, so its only candidate must be the
+    // winner of the upper descent. Rank the rows independently with scalar TQ4.
+    // An upper row may refer to a reserved bottom ID that is not published yet.
+    fx.graph->Resize(count + 1);
+    REQUIRE_FALSE(fx.graph->CheckIdExists(count));
+    Vector<InnerIdType> ids(allocator.get());
+    for (InnerIdType id = 0; id < count; ++id) {
+        fx.graph->InsertNeighborsById(id, Vector<InnerIdType>(allocator.get()));
+        ids.push_back(id);
+    }
+    const auto score = [&](InnerIdType id) {
+        return codec->Distance(packed, fx.graph->PcaCode(id));
+    };
+    std::sort(
+        ids.begin(), ids.end(), [&](InnerIdType a, InnerIdType b) { return score(a) > score(b); });
+    REQUIRE(score(ids[0]) > score(ids[4]));
+    REQUIRE(score(ids[4]) > score(ids[9]));
+    REQUIRE(score(ids[9]) > score(ids[11]));
+
+    IndexCommonParam common;
+    common.allocator_ = allocator;
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto graph_param = std::make_shared<SparseGraphDatacellParameter>();
+    graph_param->max_degree_ = 8;
+    graph_param->support_delete_ = false;
+    Vector<GraphInterfacePtr> layers(allocator.get());
+    layers.push_back(GraphInterface::MakeInstance(graph_param, common));
+    layers.push_back(GraphInterface::MakeInstance(graph_param, common));
+    // The first winner is in a group of four, the next is in the scalar tail.
+    // Both layers omit the final row and the lower one requires a second hop.
+    layers[1]->InsertNeighborsById(
+        ids[0], Vector<InnerIdType>({ids[2], count, ids[4], ids[3], ids[1]}, allocator.get()));
+    layers[0]->InsertNeighborsById(
+        ids[4], Vector<InnerIdType>({ids[6], ids[7], ids[5], ids[8], ids[9]}, allocator.get()));
+    layers[0]->InsertNeighborsById(ids[9], Vector<InnerIdType>({ids[11]}, allocator.get()));
+
+    auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
+    REQUIRE(codes != nullptr);
+    codes->rows_read = 0;
+    HGraphRaBitQSearcher searcher(common, std::make_shared<PointsMutex>(count, allocator.get()));
+    InnerSearchParam param;
+    param.ep = ids[0];
+    param.ef = 1;
+    param.topk = 1;
+    param.rerank_topk = 1;
+    param.enable_rabitq_one_bit_search = true;
+    param.rabitq_pca_routes = &layers;
+    auto visited = std::make_shared<VisitedList>(count, allocator.get());
+    visited->Reset();
+    SearchStatistics stats;
+    QueryContext ctx{.alloc = allocator.get(), .stats = &stats};
+    const auto result = searcher.Search(fx.graph, fx.flatten, visited, query, param, &ctx, nullptr);
+    REQUIRE(result != nullptr);
+    REQUIRE(result->Size() == 1);
+    CHECK(result->Top().second == ids[11]);
+    CHECK(codes->rows_read == 1);
+    for (const auto id : ids) {
+        CHECK(visited->Get(id) == (id == ids[11]));
+    }
 }
 
 TEST_CASE("Fused PCA bounds read supplements only for full reranking",

@@ -779,6 +779,70 @@ private:
     uint64_t deferred_cursor_{0};
 };
 
+// Greedy descent over the sparse upper layers. Only the winning ID and
+// distance cross layers. Filtering and visited state belong to the bottom graph.
+void
+route_tq4(const Vector<GraphInterfacePtr>& layers,
+          const HGraphRaBitQFusedDataCell& graph,
+          const GingerPcaCodec& codec,
+          const uint8_t* packed_query,
+          const MutexArrayPtr& neighbors_mutex,
+          Allocator* allocator,
+          InnerIdType& entry,
+          float& best) {
+    Vector<InnerIdType> neighbors(allocator);
+    const auto consider = [&](InnerIdType id, float distance) {
+        // Same greedy tie rule as the full-dimensional route.
+        if (distance < best) {
+            entry = id;
+            best = distance;
+        }
+    };
+    for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+        if (*it == nullptr) {
+            continue;
+        }
+        InnerIdType current;
+        do {
+            current = entry;
+            // A missing sparse row may leave the output buffer untouched.
+            neighbors.clear();
+            {
+                MaybeSharedLock node_lock(neighbors_mutex, current);
+                (*it)->GetNeighbors(current, neighbors);
+            }
+            // Capacity can include reserved rows. Only score published PCA codes,
+            // preserving adjacency order just as in the bottom traversal.
+            const auto total = graph.TotalCount();
+            uint64_t kept = 0;
+            for (const auto id : neighbors) {
+                CHECK_ARGUMENT(id < graph.Capacity(), "invalid fused record id");
+                if (id < total) {
+                    graph.PrefetchPca(id);
+                    neighbors[kept++] = id;
+                }
+            }
+            neighbors.resize(kept);
+            uint64_t i = 0;
+            for (; i + 4 <= neighbors.size(); i += 4) {
+                const uint8_t* codes[4];
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    codes[lane] = graph.PcaCode(neighbors[i + lane]);
+                }
+                float distances[4];
+                codec.DistanceBatch4(packed_query, codes, distances);
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    consider(neighbors[i + lane], distances[lane]);
+                }
+            }
+            for (; i < neighbors.size(); ++i) {
+                const auto id = neighbors[i];
+                consider(id, codec.Distance(packed_query, graph.PcaCode(id)));
+            }
+        } while (entry != current);
+    }
+}
+
 template <bool filtered, typename Scorer>
 DistHeapPtr
 search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
@@ -1025,21 +1089,33 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         }
     };
 
-    const auto entry_node = graph->GetCodeView(search_param.ep);
+    auto entry_point = search_param.ep;
     float entry_distance = 0.0F;
     float entry_lower_bound = 0.0F;
     float entry_filter_ip = std::numeric_limits<float>::quiet_NaN();
     bool entry_full_distance_available = false;
     if (use_pca) {
-        entry_distance = pca_distance(search_param.ep);
-    } else if (not score_node(entry_node,
-                              &entry_distance,
-                              &entry_lower_bound,
-                              &entry_filter_ip,
-                              &entry_full_distance_available)) {
+        entry_distance = pca_distance(entry_point);
+        if (pca_codec != nullptr and search_param.rabitq_pca_routes != nullptr) {
+            route_tq4(*search_param.rabitq_pca_routes,
+                      *graph,
+                      *pca_codec,
+                      packed_query.data(),
+                      neighbors_mutex,
+                      allocator,
+                      entry_point,
+                      entry_distance);
+        }
+    }
+    const auto entry_node = graph->GetCodeView(entry_point);
+    if (not use_pca and not score_node(entry_node,
+                                       &entry_distance,
+                                       &entry_lower_bound,
+                                       &entry_filter_ip,
+                                       &entry_full_distance_available)) {
         return std::make_shared<StandardHeap<true, false>>(allocator, -1);
     }
-    const bool entry_allowed = filter.IsAllowed(search_param.ep);
+    const bool entry_allowed = filter.IsAllowed(entry_point);
     if (not external and should_rerank and entry_allowed and not entry_full_distance_available) {
         if (not refine_node(entry_node, entry_filter_ip, &entry_distance)) {
             return std::make_shared<StandardHeap<true, false>>(allocator, -1);
@@ -1047,26 +1123,26 @@ search_direct_fused(const HGraphRaBitQFusedDataCellPtr& graph,
         entry_full_distance_available = true;
     }
     const auto entry_candidate_index = record_lower_bound(
-        search_param.ep,
+        entry_point,
         entry_lower_bound,
         entry_filter_ip,
         entry_allowed,
         entry_full_distance_available ? entry_distance : std::numeric_limits<float>::quiet_NaN());
     candidate_set.Insert(
-        search_param.ep,
+        entry_point,
         not external and should_rerank and not entry_allowed ? entry_lower_bound : entry_distance,
         entry_allowed,
         entry_candidate_index != K_INVALID_CANDIDATE_INDEX);
-    visited_list->Set(search_param.ep);
+    visited_list->Set(entry_point);
     if (not share_candidates and entry_allowed and result_eligible(entry_distance)) {
         results.Insert(
-            search_param.ep,
+            entry_point,
             entry_distance,
             Scorer::K_EXACT_FILTER_HINT ? entry_filter_ip : std::numeric_limits<float>::quiet_NaN(),
             entry_full_distance_available,
             entry_candidate_index);
     }
-    insert_duplicates(search_param.ep, entry_allowed);
+    insert_duplicates(entry_point, entry_allowed);
 
     uint32_t hops = 0;
     uint32_t distance_computations = 1;

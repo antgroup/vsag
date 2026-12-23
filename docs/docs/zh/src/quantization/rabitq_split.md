@@ -247,7 +247,9 @@ HGraph 将底层图中每个节点的邻居按内部 ID 排序，计算相邻 ID
 
 ### HGraph 的 PCA 导航 `[Experimental]`
 
-PCA 只改变 HGraph 遍历底层图时计算邻居距离的方式。建图、上层路由和 RaBitQ 重排仍使用原始维度。内联邻接表和[压缩邻接表](#ginger-csr)均可搭配 PCA。
+HGraph 在底层图中使用 PCA 计算邻居距离。建图和 RaBitQ 精排仍使用原始维度。内联邻接表和[压缩邻接表](#ginger-csr)均可搭配 PCA。
+
+同时使用 Ginger PCA 和 4+4 拆分时，HGraph 对每条查询只做一次投影和编码，上层路由与底层遍历共用同一份 TQ4 查询码。这可能改变底层入口点和相同 `ef_search` 下的召回率。其他拆分位宽、SQ8 Local PCA 和设置了 `hgraph.timeout_ms` 的请求仍在上层使用全维路由。
 
 下面的 HGraph 建索引配置采用 4+4 拆分，并启用 Ginger 自动选维。PCA 导航要求使用 `float32` 向量、`l2`、PiPNN Alpha-CNG 和外置补充码。`pipnn_build_quantization_type` 可选 `"fp32"` 或 `"sq8_local"`。保留 `rabitq_pca_dim: 0`，让拆分码覆盖全部输入维度。
 

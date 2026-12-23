@@ -31,6 +31,7 @@ namespace vsag {
 
 DEFINE_POINTER(Filter);
 DEFINE_POINTER(Executor);
+DEFINE_POINTER(GraphInterface);
 struct QueryContext;
 class ReasoningContext;
 
@@ -68,6 +69,9 @@ public:
     SearchDistanceBatchFunc distance_batch_func{nullptr};
     uint64_t distance_batch_size{1};
     ComputerInterfacePtr rabitq_fused_computer{nullptr};
+    // Borrowed from HGraph for the duration of the search. The packed PCA query
+    // stays local to each fused traversal, including each row of a batch.
+    const Vector<GraphInterfacePtr>* rabitq_pca_routes{nullptr};
 
     // for ivf
     int scan_bucket_size{1};

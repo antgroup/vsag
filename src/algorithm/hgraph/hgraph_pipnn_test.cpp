@@ -2042,6 +2042,50 @@ TEST_CASE("HGraph Alpha-CNG Ginger PCA updates and reloads 4+4 CSR navigation co
         CHECK(actual->GetIds()[i] == expected->GetIds()[i]);
         CHECK(actual->GetDistances()[i] == expected->GetDistances()[i]);
     }
+
+    if (expected_dim == 240) {
+        // After update and reload, the two routing stages may share a packed query
+        // within a row, but neither may reuse it for the next row in A/B/A.
+        std::vector<float> rows;
+        rows.reserve(3 * dim);
+        rows.insert(rows.end(), updated.begin(), updated.end());
+        rows.insert(rows.end(), vectors.begin() + dim, vectors.begin() + 2 * dim);
+        rows.insert(rows.end(), updated.begin(), updated.end());
+        const auto params = R"({"hgraph":{"ef_search":16,"search_no_lock":true}})";
+        for (const bool filtered : {false, true}) {
+            const auto run = [&](int64_t row, int64_t n) {
+                const auto input = vsag::Dataset::Make()
+                                       ->NumElements(n)
+                                       ->Dim(dim)
+                                       ->Float32Vectors(rows.data() + row * dim)
+                                       ->Owner(false);
+                if (filtered) {
+                    return restored->KnnSearch(
+                        input, k, params, [&](int64_t id) { return id == labels.front(); });
+                }
+                return restored->KnnSearch(input, k, params);
+            };
+            const auto result = run(0, 3);
+            REQUIRE(result.has_value());
+            REQUIRE(result.value()->GetNumElements() == 3);
+            REQUIRE(result.value()->GetDim() == k);
+            for (int64_t row = 0; row < 3; ++row) {
+                CAPTURE(filtered, row);
+                const auto single = run(row, 1);
+                REQUIRE(single.has_value());
+                REQUIRE(single.value()->GetDim() == k);
+                for (int64_t j = 0; j < k; ++j) {
+                    const auto offset = row * k + j;
+                    CHECK(result.value()->GetIds()[offset] == single.value()->GetIds()[j]);
+                    CHECK(result.value()->GetDistances()[offset] ==
+                          single.value()->GetDistances()[j]);
+                    if (filtered) {
+                        CHECK(result.value()->GetIds()[offset] != labels.front());
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("HGraph Alpha-CNG fused split searches updated Ginger CSR rows across reload and freeze",
