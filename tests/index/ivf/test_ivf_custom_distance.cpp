@@ -17,12 +17,15 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <future>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -1105,4 +1108,360 @@ TEST_CASE("IVF custom distance profiling isolates concurrent requests",
     REQUIRE(request.profile_->complete);
     request.distance_batch_func_ = nullptr;
     REQUIRE_FALSE(index->SearchWithRequest(request).has_value());
+}
+
+namespace {
+constexpr int64_t graph_dim = 16;
+constexpr int graph_buckets = 64;
+
+vsag::DatasetPtr
+GraphDataset(int64_t count) {
+    std::mt19937 rng(335);
+    std::uniform_real_distribution<float> uniform(-1.0F, 1.0F);
+    auto* vectors = new float[count * graph_dim];
+    auto* labels = new int64_t[count];
+    auto* attrs = new vsag::AttributeSet[count];
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = i << 16;
+        for (int64_t d = 0; d < graph_dim; ++d) {
+            vectors[i * graph_dim + d] = uniform(rng);
+        }
+        auto* attr = new vsag::AttributeValue<std::string>();
+        attr->name_ = "group";
+        attr->GetValue() = {i % 8 < 5 ? "callback" : "excluded"};
+        attrs[i].attrs_.push_back(attr);
+    }
+    return vsag::Dataset::Make()
+        ->NumElements(count)
+        ->Dim(graph_dim)
+        ->Float32Vectors(vectors)
+        ->Ids(labels)
+        ->AttributeSets(attrs)
+        ->Owner(true);
+}
+
+std::string
+GraphBuildParams(int copies, bool graph = true) {
+    auto params = nlohmann::json::parse(IVFTestIndex::GenerateIVFBuildParametersString(
+        "l2", graph_dim, "fp32", graph_buckets, "kmedoids", false, copies, true, 8, 1024));
+    if (graph) {
+        params["index_param"]["global_graph_degree"] = 16;
+    }
+    return params.dump();
+}
+
+std::string
+GraphQueryParams(int scan, int budget, int parallelism) {
+    return nlohmann::json{{"ivf",
+                           {{"scan_buckets_count", scan},
+                            {"parallelism", parallelism},
+                            {"graph_score_budget", budget}}}}
+        .dump();
+}
+}  // namespace
+
+TEST_CASE("IVF global graph scores unique allowed labels before ranked filtering",
+          "[ft][ivf][ivf_global_graph]") {
+    constexpr int64_t count = 1024;
+    auto base = GraphDataset(count);
+    auto pool = vsag::Engine::CreateThreadPool(2);
+    REQUIRE(pool.has_value());
+    vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(), pool.value());
+    vsag::Engine engine(&resource);
+    const bool graph = GENERATE(true, false);
+    auto created = engine.CreateIndex("ivf", GraphBuildParams(2, graph));
+    REQUIRE(created.has_value());
+    auto index = created.value();
+    REQUIRE(index->Build(base).has_value());
+    vsag::SearchRequest request;
+    request.query_ = BorrowCustomDistanceQuery(base->GetFloat32Vectors(), graph_dim);
+    request.topk_ = 11;
+    request.distance_batch_size_ = 7;
+    request.enable_attribute_filter_ = true;
+    request.enable_filter_ = true;
+    auto filter = std::make_shared<OrderedCallbackFilter>();
+    request.filter_ = filter;
+    request.bucket_ids_.resize(1);
+    for (int b = 0; b < graph_buckets; ++b) {
+        request.bucket_ids_[0].push_back(b);
+    }
+    const auto score = [](int64_t label) { return static_cast<float>((label >> 16) % 13); };
+    for (int budget : {0, 1, 137, 640, 1024}) {
+        for (int parallelism : {1, 8}) {
+            CAPTURE(graph, budget, parallelism);
+            request.params_str_ = GraphQueryParams(graph_buckets, budget, parallelism);
+            const bool empty = budget == 1024 && parallelism == 8;
+            request.attribute_filter_str_ =
+                empty ? R"(multi_in(group, "none", "|"))" : R"(multi_in(group, "callback", "|"))";
+            request.threshold_ = 8.0F;
+            std::mutex mutex;
+            std::vector<int64_t> scored, checked;
+            request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+                if (n == 0 || n > request.distance_batch_size_) {
+                    throw std::runtime_error("bad graph batch");
+                }
+                std::lock_guard<std::mutex> lock(mutex);
+                for (uint64_t i = 0; i < n; ++i) {
+                    scores[i] = score(ids[i]);
+                    scored.push_back(ids[i]);
+                }
+            };
+            filter->callback = [&](int64_t label) {
+                std::lock_guard<std::mutex> lock(mutex);
+                checked.push_back(label);
+                return (label >> 16) % 4 == 0;
+            };
+            auto result = index->SearchWithRequest(request);
+            REQUIRE(result.has_value());
+            const bool guided = graph && budget > 0;
+            REQUIRE(scored.size() == static_cast<uint64_t>(empty    ? 0
+                                                           : guided ? std::min(budget, 640)
+                                                                    : 1280));
+            REQUIRE(std::all_of(scored.begin(), scored.end(), [](int64_t label) {
+                return label >= 0 && label < (count << 16) && (label & 65535) == 0 &&
+                       (label >> 16) % 8 < 5;
+            }));
+            std::sort(scored.begin(), scored.end(), [&](auto a, auto b) {
+                return std::make_pair(score(a), a) < std::make_pair(score(b), b);
+            });
+            scored.erase(std::unique(scored.begin(), scored.end()), scored.end());
+            REQUIRE(scored.size() == static_cast<uint64_t>(empty    ? 0
+                                                           : guided ? std::min(budget, 640)
+                                                                    : 640));
+            std::vector<int64_t> expected;
+            uint64_t prefix = 0;
+            for (auto id : scored) {
+                if (score(id) > *request.threshold_ || expected.size() == 11) {
+                    break;
+                }
+                ++prefix;
+                if ((id >> 16) % 4 == 0) {
+                    expected.push_back(id);
+                }
+            }
+            REQUIRE(checked.size() >= prefix);
+            REQUIRE(checked.size() <= prefix + (parallelism - 1));
+            std::sort(checked.begin(), checked.end());
+            REQUIRE(std::adjacent_find(checked.begin(), checked.end()) == checked.end());
+            REQUIRE(std::all_of(checked.begin(), checked.end(), [&](auto id) {
+                return score(id) <= *request.threshold_ &&
+                       std::find(scored.begin(), scored.end(), id) != scored.end();
+            }));
+            REQUIRE(result.value()->GetDim() == static_cast<int64_t>(expected.size()));
+            std::vector<int64_t> actual;
+            for (uint64_t i = 0; i < expected.size(); ++i) {
+                actual.push_back(result.value()->GetIds()[i]);
+                REQUIRE(result.value()->GetDistances()[i] == score(expected[i]));
+                REQUIRE(result.value()->GetDistances()[i] == score(actual.back()));
+            }
+            std::sort(actual.begin(), actual.end());
+            std::sort(expected.begin(), expected.end());
+            REQUIRE(actual == expected);
+        }
+    }
+    request.params_str_ = GraphQueryParams(graph_buckets, 137, 8);
+    request.attribute_filter_str_ = R"(multi_in(group, "callback", "|"))";
+    request.filter_ = std::make_shared<AllowEveryFourthLabelFilter>();
+    std::atomic<int> calls{0};
+    request.distance_batch_func_ = [&](const int64_t*, uint64_t n, float* scores) {
+        if (calls.fetch_add(1) == 3) {
+            throw std::runtime_error("graph callback failed");
+        }
+        std::fill_n(scores, n, 1.0F);
+    };
+    REQUIRE_FALSE(index->SearchWithRequest(request).has_value());
+    REQUIRE(index->SearchWithRequest(request).has_value());
+    if (graph) {
+        auto run = [&] {
+            auto local = request;
+            local.profile_ = std::make_shared<vsag::SearchProfile>();
+            auto result = index->SearchWithRequest(local);
+            uint64_t scored = 0;
+            for (const auto& worker : local.profile_->workers) {
+                scored += worker.distance_candidates;
+            }
+            return result.has_value() && scored == 137;
+        };
+        auto first = std::async(std::launch::async, run);
+        auto second = std::async(std::launch::async, run);
+        REQUIRE(first.get());
+        REQUIRE(second.get());
+        request.params_str_ = GraphQueryParams(graph_buckets, -1, 1);
+        REQUIRE_FALSE(index->SearchWithRequest(request).has_value());
+        // Exercise single-row batches with a nearly exhaustive budget.
+        request.params_str_ = GraphQueryParams(graph_buckets, 639, 1);
+        request.distance_batch_size_ = 1;
+        calls = 0;
+        request.distance_batch_func_ = [&](const int64_t*, uint64_t n, float* scores) {
+            calls += n;
+            std::fill_n(scores, n, 1.0F);
+        };
+        REQUIRE(index->SearchWithRequest(request).has_value());
+        REQUIRE(calls.load() == 639);
+        auto extra = GraphDataset(1);
+        const int64_t label = count << 16;
+        auto row = vsag::Dataset::Make()
+                       ->NumElements(1)
+                       ->Dim(graph_dim)
+                       ->Float32Vectors(extra->GetFloat32Vectors())
+                       ->Ids(&label)
+                       ->AttributeSets(extra->GetAttributeSets())
+                       ->Owner(false);
+        REQUIRE(index->Add(row).has_value());
+        calls = 0;
+        REQUIRE(index->SearchWithRequest(request).has_value());
+        REQUIRE(calls.load() == 1282);
+    }
+}
+
+// Explicit opt-in: functests '[ivf_graph_bench]'. Fixed data and queries, one shared index;
+// training and parallel graph construction can still vary between invocations.
+TEST_CASE("IVF global graph synthetic scan comparison", "[.][ivf_graph_bench]") {
+    const bool large = std::getenv("VSAG_POC_LARGE") != nullptr;
+    const int64_t count = large ? 655360 : 16384;
+    const int query_count = large ? 20 : 40;
+    const int k = large ? 263 : 30;
+    constexpr uint64_t batch = 600;
+    constexpr int scan = 19;
+    auto base = GraphDataset(count);
+    const auto* vectors = base->GetFloat32Vectors();
+    auto pool = vsag::Engine::CreateThreadPool(8);
+    REQUIRE(pool.has_value());
+    vsag::Resource resource(vsag::Engine::CreateDefaultAllocator(), pool.value());
+    vsag::Engine engine(&resource);
+    auto created = engine.CreateIndex("ivf", GraphBuildParams(1));
+    REQUIRE(created.has_value());
+    auto index = created.value();
+    REQUIRE(index->Build(base).has_value());
+    struct Trial {
+        int budget;
+        uint64_t scored{0}, batches{0}, post{0};
+        uint64_t truth_hits{0}, scan_hits{0};
+        double ms{0};
+    };
+    for (bool weak : {false, true}) {
+        std::vector<Trial> trials{{0}, {600}, {1200}, {1800}, {2400}};
+        if (large) {
+            trials = {{0}, {30000}, {40000}, {50000}, {60000}, {80000}};
+        }
+        std::mt19937 rng(7335);
+        std::uniform_real_distribution<float> uniform(-1.0F, 1.0F);
+        for (int q = -1; q < query_count; ++q) {
+            std::array<float, graph_dim> query{};
+            for (auto& x : query) {
+                x = uniform(rng);
+            }
+            auto l2 = [&](int64_t row) {
+                float sum = 0;
+                for (int64_t j = 0; j < graph_dim; ++j) {
+                    const auto delta = vectors[row * graph_dim + j] - query[j];
+                    sum += delta * delta;
+                }
+                return sum;
+            };
+            // Permute rows to weaken the link between graph geometry and model distance.
+            auto score = [&](int64_t row) {
+                return weak ? 0.2F * l2(row) + 0.8F * l2((row * 7919 + 17) % count) : l2(row);
+            };
+            auto passes = [](int64_t id) { return (id >> 16) % 5 == 0; };
+            std::vector<std::pair<float, int64_t>> truth;
+            for (int64_t row = 0; row < count; ++row) {
+                if (row % 8 < 5 && passes(row << 16)) {
+                    truth.emplace_back(score(row), row << 16);
+                }
+            }
+            std::partial_sort(truth.begin(), truth.begin() + k, truth.end());
+            std::set<int64_t> gold;
+            for (int i = 0; i < k; ++i) {
+                gold.insert(truth[i].second);
+            }
+            std::vector<std::set<int64_t>> outputs(trials.size());
+            for (uint64_t step = 0; step < trials.size(); ++step) {
+                const auto t = (step + q + 1) % trials.size();
+                auto& trial = trials[t];
+                CAPTURE(weak, q, trial.budget);
+                vsag::SearchRequest request;
+                request.query_ = BorrowCustomDistanceQuery(query.data(), graph_dim);
+                request.topk_ = k;
+                request.params_str_ = GraphQueryParams(scan, trial.budget, 8);
+                request.distance_batch_size_ = batch;
+                request.enable_attribute_filter_ = true;
+                request.attribute_filter_str_ = R"(multi_in(group, "callback", "|"))";
+                request.enable_filter_ = true;
+                auto filter = std::make_shared<OrderedCallbackFilter>();
+                request.filter_ = filter;
+                std::atomic<uint64_t> post{0}, calls{0}, scored{0};
+                filter->callback = [&](int64_t id) {
+                    post.fetch_add(1, std::memory_order_relaxed);
+                    return passes(id);
+                };
+                request.distance_batch_func_ = [&](const int64_t* ids, uint64_t n, float* scores) {
+                    // All medoids fit in the first synchronous callback, before candidate scoring.
+                    const bool routing = calls.fetch_add(1, std::memory_order_relaxed) == 0;
+                    if (n == 0 || n > batch || (routing && n != graph_buckets)) {
+                        throw std::runtime_error("unexpected medoid/candidate batch");
+                    }
+                    if (!routing) {
+                        scored.fetch_add(n, std::memory_order_relaxed);
+                    }
+                    for (uint64_t i = 0; i < n; ++i) {
+                        const auto row = ids[i] >> 16;
+                        if (row < 0 || row >= count || (!routing && row % 8 >= 5)) {
+                            throw std::runtime_error("bad graph candidate");
+                        }
+                        scores[i] = score(row);
+                    }
+                };
+                auto start = std::chrono::steady_clock::now();
+                auto result = index->SearchWithRequest(request);
+                const auto ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count();
+                REQUIRE(result.has_value());
+                REQUIRE(result.value()->GetDim() == k);
+                REQUIRE(calls.load() > 1);
+                if (trial.budget > 0) {
+                    REQUIRE(scored.load() <= static_cast<uint64_t>(trial.budget));
+                }
+                for (int i = 0; i < k; ++i) {
+                    outputs[t].insert(result.value()->GetIds()[i]);
+                }
+                REQUIRE(outputs[t].size() == k);
+                if (q >= 0) {
+                    trial.scored += scored.load();
+                    trial.batches += calls.load() - 1;
+                    trial.post += post.load();
+                    trial.ms += ms;
+                }
+            }
+            if (q >= 0) {
+                for (uint64_t t = 0; t < trials.size(); ++t) {
+                    for (auto id : outputs[t]) {
+                        trials[t].truth_hits += gold.count(id);
+                        trials[t].scan_hits += outputs.front().count(id);
+                    }
+                }
+            }
+        }
+        for (const auto& t : trials) {
+            std::cout << fmt::format(
+                "IVF_GRAPH model={} q={} k={} scan={}/{} budget={} recall={:.4f} "
+                "overlap_scan={:.4f} routing={} scored={:.2f} batches={:.2f} fill={:.4f} "
+                "post={:.2f} mean_ms={:.4f}\n",
+                weak ? "weak" : "l2",
+                query_count,
+                k,
+                scan,
+                graph_buckets,
+                t.budget,
+                double(t.truth_hits) / (k * query_count),
+                double(t.scan_hits) / (k * query_count),
+                graph_buckets,
+                double(t.scored) / query_count,
+                double(t.batches) / query_count,
+                double(t.scored) / (batch * t.batches),
+                double(t.post) / query_count,
+                t.ms / query_count);
+        }
+    }
 }

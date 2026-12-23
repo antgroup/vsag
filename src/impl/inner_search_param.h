@@ -70,6 +70,7 @@ public:
     ComputerInterfacePtr rabitq_fused_computer{nullptr};
 
     // for ivf
+    uint64_t graph_score_budget{0};
     int scan_bucket_size{1};
     bool disable_bucket_scan{false};
     float factor{2.0F};

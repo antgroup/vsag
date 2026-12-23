@@ -21,6 +21,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <set>
@@ -355,6 +356,8 @@ IVF::CheckAndMappingExternalParam(const JsonType& external_param,
             inner_json[BUILD_THREAD_COUNT_KEY].SetJson(value);
         } else if (key == TRAIN_SAMPLE_COUNT_KEY) {
             inner_json[TRAIN_SAMPLE_COUNT_KEY].SetJson(value);
+        } else if (key == "global_graph_degree") {
+            inner_json[key].SetJson(value);
         } else if (key == GRAPH_BUILD_THRESHOLD_KEY) {
             inner_json[GRAPH_BUILD_THRESHOLD_KEY].SetJson(value);
         } else if (key == IVF_BASE_ENABLE_READ_CACHE) {
@@ -503,6 +506,7 @@ IVF::IVF(const IVFParameterPtr& param,
         this->bucket_->SetStrategy(partition_strategy_);
     }
 
+    this->global_graph_degree_ = param->global_graph_degree;
     this->graph_param_ = param->graph_param;
     this->graph_build_threshold_ = param->graph_build_threshold;
     if (this->graph_build_threshold_ > 0) {
@@ -568,6 +572,7 @@ IVF::ExportModel(const IndexCommonParam& param) const {
 void
 IVF::merge_one_unit(const MergeUnit& unit) {
     check_merge_illegal(unit);
+    std::atomic_store(&global_graph_, GraphInterfacePtr{});
     const auto other_index = std::dynamic_pointer_cast<IVF>(
         std::dynamic_pointer_cast<IndexImpl<IVF>>(unit.index)->GetInnerIndex());
     auto bucket_bias = static_cast<InnerIdType>(this->total_elements_ * this->buckets_per_data_);
@@ -973,6 +978,9 @@ IVF::GetMemoryUsage() const {
     {
         std::shared_lock lock(this->memory_usage_mutex_);
         memory = this->current_memory_usage_.load();
+    }
+    if (auto graph = std::atomic_load(&global_graph_)) {
+        memory += graph->GetMemoryUsage();
     }
     if (this->attr_filter_index_ != nullptr) {
         memory += this->attr_filter_index_->GetMemoryUsage();

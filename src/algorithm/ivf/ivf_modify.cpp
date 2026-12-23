@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -33,6 +34,9 @@ IVF::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
         }
         delete_count = this->label_table_->MarkRemove(ids);
         delete_count_ += delete_count;
+        if (delete_count != 0) {
+            std::atomic_store(&global_graph_, GraphInterfacePtr{});
+        }
     }
     return delete_count;
 }

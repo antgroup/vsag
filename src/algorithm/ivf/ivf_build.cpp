@@ -24,17 +24,21 @@
 #include <utility>
 #include <vector>
 
+#include "datacell/flatten_datacell_parameter.h"
 #include "datacell/flatten_interface.h"
 #include "datacell/graph_datacell_parameter.h"
 #include "impl/graph_build_helper.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/inner_search_param.h"
 #include "impl/logger/logger.h"
+#include "impl/odescent/odescent_graph_builder.h"
 #include "impl/pruning_strategy.h"
 #include "impl/searcher/basic_searcher.h"
 #include "index_feature_list.h"
+#include "io/memory_io/memory_io_parameter.h"
 #include "ivf.h"  // IWYU pragma: keep
 #include "ivf_input.h"
+#include "quantization/fp32_quantizer_parameter.h"
 #include "query_context.h"
 #include "utils/training_rows.h"
 #include "utils/util_functions.h"
@@ -149,11 +153,20 @@ IVF::Build(const DatasetPtr& base) {
                        "graph bucket searcher requires a fresh Build with no prior data");
     }
     const auto nodes = base->GetNumElements();
+    if (global_graph_degree_ > 0) {
+        CHECK_ARGUMENT(total_elements_ == 0, "global graph requires a fresh IVF Build");
+        CHECK_ARGUMENT(common_param_.data_type_ == DataTypes::DATA_TYPE_FLOAT and
+                           base->GetDim() == dim_ and nodes <= std::numeric_limits<int>::max(),
+                       "global graph requires dense FP32 rows with a supported shape");
+    }
     const auto build_begin = std::chrono::steady_clock::now();
     logger::info("[ivf_build] build starting nodes={}", nodes);
     this->Train(base);
     // TODO(LHT): duplicate
     auto result = this->add(base, true);
+    if (global_graph_degree_ > 0 and nodes > 1) {
+        build_global_graph(base);
+    }
     if (graph_build_threshold_ > 0) {
         const auto graph_build_begin = std::chrono::steady_clock::now();
         this->build_bucket_graphs();
@@ -288,6 +301,9 @@ IVF::add(const DatasetPtr& base, bool try_optimized_build) {
     {
         std::lock_guard lock(label_lookup_mutex_);
         current_num = this->total_elements_;
+        if (num_element > 0 and global_graph_degree_ > 0) {
+            std::atomic_store(&global_graph_, GraphInterfacePtr{});
+        }
         if (precise_bucket_ != nullptr) {
             if (num_element < 0 or current_num < 0) {
                 throw VsagException(ErrorType::INVALID_ARGUMENT,
@@ -665,6 +681,32 @@ struct BucketGraphBuildOperations {
     Finish(const State& /*state*/) {
     }
 };
+
+void
+IVF::build_global_graph(const DatasetPtr& base) {
+    // Fresh Build assigns origin ID i to input row i, regardless of posting replication.
+    const auto count = base->GetNumElements();
+    const auto degree = std::min<int64_t>(global_graph_degree_, count - 1);
+    auto flat_param = std::make_shared<FlattenDataCellParameter>();
+    flat_param->quantizer_parameter = std::make_shared<FP32QuantizerParameter>();
+    flat_param->io_parameter = std::make_shared<MemoryIOParameter>();
+    auto codes = FlattenInterface::MakeInstance(flat_param, common_param_);
+    codes->Train(base->GetFloat32Vectors(), count);
+    codes->BatchInsertVector(base->GetFloat32Vectors(), count);
+
+    auto graph_param = std::make_shared<GraphDataCellParameter>();
+    graph_param->max_degree_ = degree;
+    graph_param->io_parameter_ = std::make_shared<MemoryIOParameter>();
+    auto graph = GraphInterface::MakeInstance(graph_param, common_param_);
+    graph->Resize(static_cast<InnerIdType>(count));
+    auto params = std::make_shared<ODescentParameter>();
+    params->max_degree = degree;
+    params->min_in_degree = 1;
+    ODescent builder(params, codes, allocator_, thread_pool_.get());
+    builder.Build();
+    builder.SaveGraph(graph);
+    std::atomic_store(&global_graph_, std::move(graph));
+}
 
 void
 IVF::build_bucket_graphs() {

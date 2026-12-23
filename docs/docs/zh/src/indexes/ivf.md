@@ -151,6 +151,7 @@ print(hit_ids, hit_dists)
 | `e_means_epochs` | int | `3` | `ivf_train_type: "e_means"` 时遍历训练样本的正整数轮数。 |
 | `train_sample_count` | int | `max(65536, 64 * buckets_count)` | 质心与量化器训练采样上限（显式设置时须 `>= 512`）。 |
 | `use_route_graph` | bool | `true` | 在 `"ivf"` 质心上构建 HGraph 路由图以加速大桶数选桶；`"gno_imi"` 忽略此项。 |
+| `global_graph_degree` | int | `0` | 首次对稠密 float32 数据执行 `Build` 时构建内存跨桶图的最大出度（`0` 关闭，否则为 `2`–`256`）。 |
 | `graph_build_threshold` | int | `0` | 单桶向量数超过该值时构建桶内图（固定出度 `64`；`0` 关闭，不支持 RaBitQ 拆分）。 |
 | `thread_count` | int | `1` | IVF 构建阶段内部创建的工作线程池并发度。 |
 | `use_residual` | bool | `false` | 按相对所属桶质心的残差 `x - c` 编码；普通 RaBitQ 残差模式要求 `rabitq_pca_dim: 0`。 |
@@ -274,6 +275,18 @@ void RunProfiledIvfSearch(const vsag::IndexPtr& index, vsag::SearchRequest& requ
 | `start_ms`、`end_ms`、`wall_ms`、`cpu_ms` | 单 worker（`[IVF_WORKER]`）相对扫描起点的起止时刻、执行时长与线程 CPU 耗时。 |
 | `buckets`、`candidates`、`batches`、`attr_ms`、`dist_ms` | 单 worker 扫描桶数、提交距离回调的候选数与批次数、属性过滤耗时及距离回调耗时。 |
 | `attr_rejected` | 评分前被属性条件拒绝的有效桶条目数。副本分别计数，不含无效槽位和后置过滤拒绝。对于成功且未超时的请求，先跨 worker 汇总，再按 `sum(attr_rejected) / (sum(attr_rejected) + sum(candidates))` 计算剪枝率；分母为零时不计算。 |
+
+### 实验性候选打分预算
+
+构建时设置 `global_graph_degree: 16`（启用时取 `2` 至 `256` 的整数，默认 `0` 表示关闭）。跨桶图独立于桶内图，会增加构建时间和内存占用。
+
+对同时启用自定义批量打分、属性过滤和请求过滤器且未设置超时的单查询 KNN，在 `ivf` 下将 `graph_score_budget` 设为 `50000` 即可限制去重后的候选打分量，不计 medoid 路由打分。预算取 `0` 至 `4294967295` 的整数；省略或设为 `0` 时保留原扫描方式。搜索可以经过不符合条件的邻居访问下一跳，但不会给该邻居打分。
+
+构建时会临时将 N × D 个 FP32 值完整复制到独立的内存编码存储中。仅输入与副本就需约 `2 × N × D × 4` 字节，此外还要为 IVF 桶、图和构建临时空间预留内存。即使打分预算很小，每个并发图查询仍需要两张 N 位的位图，按 64 位字对齐。
+
+仅对选中桶内通过属性过滤的候选打分。预算足够时对全部去重候选打分；预算不足可能损失召回或返回不足 K 条结果。请求过滤器仍按已打分候选的分数顺序执行。请与扫描方式对照：图扩散可能增加延迟，自定义分数与向量距离相关性弱时容易漏掉优质候选。
+
+预算只在该路径生效。无可用图时（包括新增数据、实际删除、合并或加载序列化索引后）会退回扫描，打分量可能超过预算。如需恢复图，请重新构建。
 
 ## 工作原理
 
