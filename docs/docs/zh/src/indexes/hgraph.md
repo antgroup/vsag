@@ -334,6 +334,7 @@ HGraph 将向量组织为多层近邻图：稀疏的上层充当快速路由通�
 | `rabitq_fused_train_type` | string | `"kmeans"` | 融合质心训练方式：`"kmeans"` 或 `"e_means"`（需开启 `rabitq_fused_datacell: true`）。 |
 | `rabitq_fused_layout` | string | `"inline"` | 将补充码与过滤码存放在一起（`"inline"`），或将补充码单独存放（`"external_supplement"`）。后者需关闭 `use_mci`。 |
 | `rabitq_fused_graph_storage` | string | `"inline"` | 将邻居与过滤码存放在一起（`"inline"`），或单独存储[压缩邻接表](../quantization/rabitq_split.md#ginger-csr)（`"ginger_csr"`）。需开启 `rabitq_fused_datacell`。 |
+| `rabitq_fused_graph_reorder` | bool | `false` | 构建或首次加载时按图分区重排物理行，复用原版压缩 CSR。要求 Ginger PCA 和内存外置补充码。 |
 | `rabitq_fused_csr_buffer_size` | uint64 | `4096` | `"ginger_csr"` 的合并阈值，按待合并的不同邻接行数计，取正整数。设为 `1` 时，每批 `Add` 结束后只要有待合并行就执行全表合并，期间会阻塞邻接表读取并占用额外内存。 |
 | `rabitq_fused_pca_type` | string | `"sq8_local"` | [底层图 PCA 导航](../quantization/rabitq_split.md#pca-navigation)可选 `"sq8_local"` 或 `"ginger"`。启用 PCA 需使用 FP32、L2、PiPNN Alpha-CNG 和 `"external_supplement"`。 |
 | `rabitq_fused_pca_dim` | int | `0` | 取 `1` 至 `dim - 1` 可固定导航维度。省略或设为 `0` 时，`"sq8_local"` 关闭 PCA，`"ginger"` 自动选维。 |

@@ -56,6 +56,10 @@ public:
     void
     Flush(uint64_t rows);
 
+    // Both row IDs and the endpoints in every compressed row change together.
+    void
+    Reorder(const Vector<InnerIdType>& order, const Vector<InnerIdType>& inverse);
+
     void
     Serialize(StreamWriter& writer, uint64_t rows) const;
 

@@ -217,6 +217,7 @@ On [HGraph](../indexes/hgraph.md) and [Pyramid](../indexes/pyramid.md), fused la
 | `rabitq_fused_datacell` | `index_param` | bool | `false` | `[Experimental]` Enable fused graph + split RaBitQ storage on `hgraph` or `pyramid`. |
 | `rabitq_fused_layout` | `index_param` | string | `"inline"` (`hgraph`), `"external_supplement"` (`pyramid`) | `[Experimental]` Store `y` bits with the `x` bits in RAM (`"inline"`, HGraph only) or separately in RAM or on disk (`"external_supplement"`). |
 | `rabitq_fused_graph_storage` | `index_param` | string | `"inline"` | `[Experimental]` Fused HGraph only. Select inline neighbors or a separate compressed graph (`"ginger_csr"`). |
+| `rabitq_fused_graph_reorder` | `index_param` | bool | `false` | Reorder physical rows by graph partition at build or first load. Requires Ginger CSR, Ginger PCA and an in-memory external supplement. |
 | `rabitq_fused_csr_buffer_size` | `index_param` | uint64 | `4096` | `[Experimental]` Positive merge threshold in distinct pending adjacency rows. Requires `rabitq_fused_graph_storage: "ginger_csr"`. |
 | `rabitq_fused_train_type` | `index_param` | string | `"kmeans"` | `[Experimental]` Residual 16-cluster training algorithm (`"kmeans"` or `"e_means"`). |
 | `rabitq_fused_pca_type` | `index_param` | string | `"sq8_local"` | `[Experimental]` Choose `"sq8_local"` or `"ginger"` for [HGraph PCA navigation](#pca-navigation). |
@@ -242,6 +243,16 @@ HGraph writes the initial CSR graph after the first build. Each update replaces 
 Each merge rewrites the entire CSR graph, blocks adjacency reads and needs temporary memory for the replacement graph. Raising the threshold can reduce merge frequency at the cost of more buffer memory. If an automatic merge cannot allocate memory, pending changes remain readable and HGraph can retry after the next batch.
 
 Snapshots include pending updates and preserve `RemoveMode::MARK_REMOVE` even when MCI is disabled. A marked node remains available for graph traversal but cannot appear in results. After loading a mutable snapshot, you can reuse its external ID by calling `Add` with a new vector. The old node stays marked. You can also load a CSR snapshot with a different merge threshold. Calling `SetImmutable()` merges remaining rows before the index becomes read-only.
+
+#### Read-only loading and node reordering
+
+When restoring a fused CSR snapshot, HGraph allocates point locks on first use in blocks of 1,024 nodes. For read-only serving, call `SetImmutable()` after loading. Ordinary builds still allocate write locks. An identity mapping of labels 0 through N−1 needs no reverse array. Permuted labels in that range use a 32-bit reverse table. Other labels use the configured hash table.
+
+Set `rabitq_fused_graph_reorder: true` to group connected nodes at build time or on first loading an existing snapshot. Use `ginger_csr`, `rabitq_fused_pca_type: "ginger"`, `rabitq_fused_layout: "external_supplement"` and `base_supplement_io_type: "memory_io"`. Use a standalone fused index without MCI, duplicate labels, attributes, extra information or a separate raw vector store. Run build and load exclusively.
+
+The built-in implementation follows Ginger's recursive partitioning scheme with deterministic region growth and label propagation. Set `VSAG_GINGER_RGP_LIBRARY` at compile time to use upstream Ginger with KaMinPar. See `tools/ginger_reorder/README.md` in the repository for build instructions. Both implementations operate on the current VSAG graph, preserve directed edges and external labels, and keep the fixed-stride PCA codes separate. New internal IDs can change tie breaking and traversal order.
+
+Reordering needs a temporary symmetric graph and a replacement CSR. Budget extra memory and time for the first load. Save the converted snapshot to skip this step on subsequent loads. The snapshot uses the existing CSR encoding. A mutable index continues to buffer and merge updates.
 
 <a id="pca-navigation"></a>
 

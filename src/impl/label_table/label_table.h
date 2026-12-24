@@ -239,6 +239,7 @@ public:
     UpdateLabelStorageLocked(LabelType old_label,
                              LabelType new_label,
                              const std::function<void(InnerIdType)>& on_relabel) {
+        label_remap_.PrepareRelabel(old_label, new_label);
         InvalidateIdentityMapping();
         // 2. update label_table_
         // Important: there may be multiple occurrences of old_label, so we need to update every one
@@ -417,6 +418,14 @@ public:
         if (size > 0) {
             label_remap_.Reserve(size);
         }
+    }
+
+    // As with ResetRemap, the caller supplies the live pairs separately via InsertRemap.
+    void
+    ResetCompactRemap(uint64_t size) {
+        std::scoped_lock slock(storage_mutex_);
+        InvalidateIdentityMapping();
+        label_remap_.ResetCompact(size);
     }
 
     void

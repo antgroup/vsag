@@ -2333,6 +2333,18 @@ public:
         return SupplementIOTmpl::InMemory;
     }
 
+    uint8_t*
+    MutableMemorySupplement(InnerIdType rows) override {
+        if constexpr (std::is_same_v<SupplementIOTmpl, MemoryIO>) {
+            if (supplement_layout_->GetIOSize() >= uint64_t{rows} * supplement_code_size_) {
+                // MemoryIO owns a writable heap region. Only expose it under
+                // the fused cell's exclusive lock with resize excluded.
+                return const_cast<uint8_t*>(supplement_layout_->TryGetContiguousData());
+            }
+        }
+        return nullptr;
+    }
+
     [[nodiscard]] uint32_t
     FusedFilterBits() const override {
         return bottom_quantizer().FilterBits();

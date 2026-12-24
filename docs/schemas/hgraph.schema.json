@@ -706,6 +706,12 @@
           "description": "[Experimental] Store bottom-layer neighbors in each fused record or in a separate Ginger compressed sparse row graph. Requires rabitq_fused_datacell=true.",
           "x-vsag-tier": 3
         },
+        "rabitq_fused_graph_reorder": {
+          "type": "boolean",
+          "default": false,
+          "description": "[Experimental] Renumber fused CSR nodes by recursive graph partitioning on build or first load. Requires Ginger PCA and a MemoryIO external supplement.",
+          "x-vsag-tier": 3
+        },
         "rabitq_fused_csr_buffer_size": {
           "type": "integer",
           "minimum": 1,
@@ -835,6 +841,23 @@
             "properties": {
               "rabitq_fused_datacell": { "const": true },
               "graph_storage_type": { "const": "flat" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["rabitq_fused_graph_reorder"],
+            "properties": {
+              "rabitq_fused_graph_reorder": { "const": true }
+            }
+          },
+          "then": {
+            "required": ["rabitq_fused_graph_storage", "rabitq_fused_pca_type", "rabitq_fused_layout"],
+            "properties": {
+              "rabitq_fused_graph_storage": { "const": "ginger_csr" },
+              "rabitq_fused_pca_type": { "const": "ginger" },
+              "rabitq_fused_layout": { "const": "external_supplement" },
+              "base_supplement_io_type": { "const": "memory_io" }
             }
           }
         },

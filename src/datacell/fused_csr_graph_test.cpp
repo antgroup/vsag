@@ -291,4 +291,26 @@ TEST_CASE("Fused CSR readers see whole rows during replacement and compaction",
     CheckCsrRow(graph, 7, {0, 2, 4, 6});
 }
 
+TEST_CASE("CSR permutations validate both directions before replacing any row",
+          "[ut][fused_csr_graph][csr_order]") {
+    DefaultAllocator allocator;
+    FusedCsrGraph graph(&allocator, 4);
+    graph.Replace(0, {{1, 2, 2}, &allocator});
+    graph.Replace(1, Vector<InnerIdType>(1, 0, &allocator));
+    Vector<InnerIdType> order({2, 0, 1}, &allocator);
+    Vector<InnerIdType> inverse({1, 2, 0}, &allocator);
+    REQUIRE_THROWS(graph.Reorder(order, inverse));
+    graph.Flush(3);
+    REQUIRE_THROWS(graph.Reorder(order, order));
+    CheckCsrRow(graph, 0, {1, 2, 2});
+    CheckCsrRow(graph, 1, {0});
+    graph.Reorder(order, inverse);
+    CheckCsrRow(graph, 0, {2});
+    CheckCsrRow(graph, 1, {});
+    CheckCsrRow(graph, 2, {0, 1, 1});
+    graph.Replace(0, {{1}, &allocator});
+    graph.Flush(3);
+    CheckCsrRow(graph, 0, {1});
+}
+
 }  // namespace vsag

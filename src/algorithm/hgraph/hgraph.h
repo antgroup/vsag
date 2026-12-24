@@ -511,6 +511,10 @@ public:
     GraphInterfacePtr
     generate_one_route_graph();
 
+    // Exclusive Build/Deserialize only. Never renumber an index visible to readers.
+    void
+    reorder_fused_csr();
+
     // Keep legacy RaBitQ candidates compact while allowing fused direct search to preserve hints.
     // Only the buffer selected by search_one_graph allocates element storage.
     struct RaBitQSearchCandidateBuffers {
@@ -1301,6 +1305,7 @@ private:
     FlattenInterfacePtr high_precise_codes_{nullptr};  // precise codes for reorder (optional)
     std::shared_ptr<CodeSlotMap> code_slot_map_{nullptr};
 
+    bool fused_csr_reordered_{false};
     Vector<GraphInterfacePtr> route_graphs_;   // upper-layer route graphs
     GraphInterfacePtr bottom_graph_{nullptr};  // base-level graph (all vectors)
     std::shared_ptr<HGraphRaBitQFusedDataCell> rabitq_fused_datacell_{nullptr};
@@ -1378,6 +1383,9 @@ private:
     std::atomic<bool> physical_code_resize_pending_{false};
 
     std::atomic<InnerIdType> max_capacity_{0};  // allocated storage capacity
+
+    // The diagnostic lock handle can outlive the graph. Share only an invalidation flag.
+    std::shared_ptr<std::atomic<bool>> point_lock_memory_changed_;
 
     /// Memory-usage cache bookkeeping. A mutation either invalidates the counter by bumping the
     /// version (the per-element Add/Remove paths) or recomputes it eagerly while it already holds

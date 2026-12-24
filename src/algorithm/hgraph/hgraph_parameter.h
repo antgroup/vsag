@@ -41,6 +41,7 @@ DEFINE_POINTER(HGraphParameter);
 inline constexpr char HGRAPH_RABITQ_FUSED_PCA_DIM_KEY[] = "rabitq_fused_pca_dim";
 inline constexpr char HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY[] = "rabitq_fused_pca_type";
 inline constexpr char HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY[] = "rabitq_fused_graph_storage";
+inline constexpr char HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY[] = "rabitq_fused_graph_reorder";
 inline constexpr char HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY[] = "rabitq_fused_csr_buffer_size";
 inline constexpr uint64_t HGRAPH_DEFAULT_FUSED_CSR_BUFFER_SIZE = 4096;
 
@@ -115,6 +116,7 @@ public:
     bool fused_use_e_means{false};
     bool external_fused_supplement{false};
     bool fused_ginger_csr{false};
+    bool fused_graph_reorder{false};
     // Number of distinct pending adjacency rows that triggers a merge after an update batch.
     uint64_t fused_csr_buffer_size{HGRAPH_DEFAULT_FUSED_CSR_BUFFER_SIZE};
     // A separate navigation code. The fused split codec always retains the input dimension.

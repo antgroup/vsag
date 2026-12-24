@@ -199,6 +199,7 @@ HGraph::map_hgraph_param(const JsonType& hgraph_json) {
             inner_json[HGRAPH_RABITQ_FUSED_DATACELL_KEY].SetJson(value);
         } else if (key == HGRAPH_RABITQ_FUSED_LAYOUT_KEY or
                    key == HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY or
+                   key == HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY or
                    key == HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY or
                    key == HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY or
                    key == HGRAPH_RABITQ_FUSED_PCA_DIM_KEY) {

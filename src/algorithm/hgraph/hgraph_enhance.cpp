@@ -159,6 +159,7 @@ HGraph::UpdateId(int64_t old_id, int64_t new_id) {
         CHECK_ARGUMENT(found, "old label does not exist");
         this->label_table_->UpdateLabel(old_id, new_id);
         this->rabitq_fused_datacell_->SetLabel(inner_id, new_id);
+        mark_memory_usage_dirty();
         updated = true;
     }
     if (updated and this->use_conjugate_graph_) {

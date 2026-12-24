@@ -202,6 +202,9 @@ HGraph::serialize_basic_info() const {
     jsonify_basic_info["dim"].SetInt(this->dim_);
     jsonify_basic_info["metric"].SetInt(static_cast<int64_t>(this->metric_));
     jsonify_basic_info["entry_point_id"].SetInt(this->entry_point_id_);
+    if (fused_csr_reordered_) {
+        jsonify_basic_info["fused_csr_reordered"].SetBool(true);
+    }
     jsonify_basic_info["ef_construct"].SetUint64(this->ef_construct_);
     jsonify_basic_info["extra_info_size"].SetUint64(this->extra_info_size_);
     jsonify_basic_info["data_type"].SetInt(static_cast<int64_t>(this->data_type_));
@@ -279,6 +282,8 @@ HGraph::deserialize_basic_info(const JsonType& jsonify_basic_info) {
     }
     FROM_JSON_BASE64(jsonify_basic_info, mult);
     // logger::debug("mult: {}", this->mult_);
+    fused_csr_reordered_ = jsonify_basic_info.Contains("fused_csr_reordered") and
+                           jsonify_basic_info["fused_csr_reordered"].GetBool();
     auto max_capacity = jsonify_basic_info["max_capacity"].GetUint64();
     if (max_capacity > std::numeric_limits<InnerIdType>::max()) {
         throw VsagException(
@@ -382,7 +387,14 @@ HGraph::deserialize_label_rows(StreamReader& reader) {
         StreamReader::ReadVector(reader, this->label_table_->label_table_);
         uint64_t size;
         StreamReader::ReadObj(reader, size);
-        this->label_table_->ResetRemap(size);
+        if (rabitq_fused_datacell_ and rabitq_fused_datacell_->UsesGingerCsr()) {
+            if (size > label_table_->label_table_.size()) {
+                throw VsagException(ErrorType::INVALID_BINARY, "invalid CSR label count");
+            }
+            label_table_->ResetCompactRemap(size);
+        } else {
+            label_table_->ResetRemap(size);
+        }
         for (uint64_t i = 0; i < size; ++i) {
             LabelType key;
             StreamReader::ReadObj(reader, key);
@@ -1166,7 +1178,7 @@ HGraph::read_streaming_body(StreamReader& reader,
         this->total_count_.store(logical_count, std::memory_order_release);
         this->PublishThroughTotalCount();
     }
-    this->neighbors_mutex_->Resize(new_size);
+    this->neighbors_mutex_->ResizeForLoad(new_size, point_lock_memory_changed_);
     pool_ = std::make_shared<VisitedListPool>(1, allocator_, new_size, allocator_);
     if (not this->using_dedup_storage()) {
         // Keep reservation and visibility separate: a failed Add may have reserved IDs
@@ -1184,6 +1196,7 @@ HGraph::read_streaming_body(StreamReader& reader,
     if (use_elp_optimizer_) {
         elp_optimize();
     }
+    reorder_fused_csr();
     this->cal_memory_usage();
 }
 
@@ -1492,7 +1505,7 @@ HGraph::publish_physical_code_capacity() {
 void
 HGraph::initialize_deserialized_runtime_state() {
     auto new_size = max_capacity_.load();
-    this->neighbors_mutex_->Resize(new_size);
+    this->neighbors_mutex_->ResizeForLoad(new_size, point_lock_memory_changed_);
     if (this->using_dedup_storage()) {
         this->code_slot_map_->ReserveLogicalSize(static_cast<InnerIdType>(new_size));
     }
@@ -1554,6 +1567,7 @@ HGraph::finish_deserialize() {
     if (use_elp_optimizer_) {
         elp_optimize();
     }
+    reorder_fused_csr();
     this->cal_memory_usage();
 }
 

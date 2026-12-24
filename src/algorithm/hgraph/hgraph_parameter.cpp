@@ -125,6 +125,14 @@ HGraphParameter::FromJson(const JsonType& json) {
                        "rabitq_fused_graph_storage must be inline or ginger_csr");
         fused_ginger_csr = storage == "ginger_csr";
     }
+    fused_graph_reorder = false;
+    if (json.Contains(HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY)) {
+        const auto& enabled = json[HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY];
+        CHECK_ARGUMENT(enabled.IsBool(), "rabitq_fused_graph_reorder must be a boolean");
+        fused_graph_reorder = enabled.GetBool();
+        CHECK_ARGUMENT(not fused_graph_reorder or fused_ginger_csr,
+                       "rabitq_fused_graph_reorder requires ginger_csr");
+    }
     fused_csr_buffer_size = HGRAPH_DEFAULT_FUSED_CSR_BUFFER_SIZE;
     if (json.Contains(HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY)) {
         CHECK_ARGUMENT(
@@ -147,6 +155,8 @@ HGraphParameter::FromJson(const JsonType& json) {
                        "rabitq_fused_pca_type must be sq8_local or ginger");
         fused_pca_ginger = type == "ginger";
     }
+    CHECK_ARGUMENT(not fused_graph_reorder or (fused_pca_ginger and external_fused_supplement),
+                   "CSR reordering requires Ginger PCA and external_supplement");
     rabitq_fused_pca_dim = 0;
     if (json.Contains(HGRAPH_RABITQ_FUSED_PCA_DIM_KEY)) {
         const auto& dim = json[HGRAPH_RABITQ_FUSED_PCA_DIM_KEY];
@@ -372,6 +382,12 @@ HGraphParameter::FromJson(const JsonType& json) {
             CHECK_ARGUMENT(not this->mci_parameters.enabled,
                            "external_supplement requires MCI to be disabled");
         }
+        if (fused_graph_reorder) {
+            CHECK_ARGUMENT(supplement_io_type == IO_TYPE_VALUE_MEMORY_IO,
+                           "CSR reordering requires base_supplement_io_type=memory_io");
+            CHECK_ARGUMENT(not support_duplicate and not use_attribute_filter,
+                           "CSR reordering requires unique IDs without attribute storage");
+        }
         CHECK_ARGUMENT(in_memory or external_disk, "unsupported fused RaBitQ supplement IO");
     }
 }
@@ -395,6 +411,9 @@ HGraphParameter::ToJson() const {
     if (fused_ginger_csr) {
         json[HGRAPH_RABITQ_FUSED_GRAPH_STORAGE_KEY].SetString("ginger_csr");
         json[HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY].SetUint64(fused_csr_buffer_size);
+        if (fused_graph_reorder) {
+            json[HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY].SetBool(true);
+        }
     }
     if (fused_pca_ginger) {
         json[HGRAPH_RABITQ_FUSED_PCA_TYPE_KEY].SetString("ginger");

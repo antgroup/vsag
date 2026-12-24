@@ -334,6 +334,7 @@ With standard HGraph or `rabitq_fused_layout: "inline"`, set `use_mci: true` to 
 | `rabitq_fused_train_type` | string | `"kmeans"` | Fused centroid trainer: `"kmeans"` or `"e_means"` (requires `rabitq_fused_datacell: true`). |
 | `rabitq_fused_layout` | string | `"inline"` | Store supplement codes with filter codes (`"inline"`) or separately (`"external_supplement"`). The latter requires `use_mci: false`. |
 | `rabitq_fused_graph_storage` | string | `"inline"` | Store neighbors with filter codes (`"inline"`) or in a separate [compressed graph](../quantization/rabitq_split.md#ginger-csr) (`"ginger_csr"`). Requires `rabitq_fused_datacell: true`. |
+| `rabitq_fused_graph_reorder` | bool | `false` | Reorder physical rows by graph partition at build or first load. Requires Ginger CSR, Ginger PCA and an in-memory external supplement. |
 | `rabitq_fused_csr_buffer_size` | uint64 | `4096` | Positive merge threshold in distinct pending rows for `"ginger_csr"`. Set `1` to merge after each `Add` batch with pending rows. Each full merge blocks adjacency reads and needs temporary memory. |
 | `rabitq_fused_pca_type` | string | `"sq8_local"` | Choose SQ8 Local or `"ginger"` for [bottom-layer PCA navigation](../quantization/rabitq_split.md#pca-navigation). PCA requires FP32, L2, PiPNN Alpha-CNG and `"external_supplement"`. |
 | `rabitq_fused_pca_dim` | int | `0` | Set `1` through `dim - 1` to fix the navigation dimension. Omitting it or setting `0` disables PCA for `"sq8_local"` and selects the dimension automatically for `"ginger"`. |

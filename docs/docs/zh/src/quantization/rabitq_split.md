@@ -217,6 +217,7 @@ int main() {
 | `rabitq_fused_datacell` | `index_param` | bool | `false` | `[Experimental]` 在 `hgraph` 或 `pyramid` 上启用图与拆分 RaBitQ 融合存储。 |
 | `rabitq_fused_layout` | `index_param` | string | `"inline"`（`hgraph`）、`"external_supplement"`（`pyramid`） | `[Experimental]` `"inline"` 将 `x` 位与 `y` 位同存于内存（仅 `hgraph`）。`"external_supplement"` 将 `y` 位单独存放在内存或磁盘。 |
 | `rabitq_fused_graph_storage` | `index_param` | string | `"inline"` | `[Experimental]` 仅融合 HGraph 可选。邻居可与过滤码内联存储，或单独存为压缩邻接表（`"ginger_csr"`）。 |
+| `rabitq_fused_graph_reorder` | `index_param` | bool | `false` | 构建或首次加载时按图分区重排物理行，复用原版压缩 CSR。要求 Ginger PCA 和内存外置补充码。 |
 | `rabitq_fused_csr_buffer_size` | `index_param` | uint64 | `4096` | `[Experimental]` 合并阈值，按待更新的不同邻接行数计，取正整数。需设置 `rabitq_fused_graph_storage: "ginger_csr"`。 |
 | `rabitq_fused_train_type` | `index_param` | string | `"kmeans"` | `[Experimental]` 16 簇残差编码器训练算法（`"kmeans"` 或 `"e_means"`）。 |
 | `rabitq_fused_pca_type` | `index_param` | string | `"sq8_local"` | `[Experimental]` [HGraph 的 PCA 导航](#pca-navigation)可选 `"sq8_local"` 或 `"ginger"`。 |
@@ -242,6 +243,16 @@ HGraph 将底层图中每个节点的邻居按内部 ID 排序，计算相邻 ID
 当前版本每次合并都会重写整张 CSR 图，期间会阻塞邻接表读取，并需要额外内存存放新图。调高阈值可减少合并次数，同时会增加缓冲区内存占用。若自动合并时内存分配失败，查询仍能读到缓冲区中的更新，HGraph 可在下一批结束后重试。
 
 快照会保存尚未合并的更新，即使关闭 MCI 也会保留 `RemoveMode::MARK_REMOVE` 的删除标记。遍历图时仍可经过已标记的节点，但查询结果会排除该节点。重载可写索引后，可以调用 `Add` 让新向量复用已删除的外部 ID，原节点的删除标记仍然有效。加载 CSR 快照时也可以调整合并阈值。调用 `SetImmutable()` 会先合并剩余更新，再将索引设为只读。
+
+#### 只读加载与节点重排
+
+加载融合 CSR 快照时，节点锁每 1,024 个节点分为一块，首次加锁才分配该块。服务只读请求时，建议在加载后调用 `SetImmutable()`。普通构建仍会分配写入所需的锁。若外部标签依次为 0 到 N−1 且与内部 ID 一致，反查无需数组。重排后，范围内的标签使用 32 位反查表，范围外的标签继续使用配置的哈希表。
+
+设置 `rabitq_fused_graph_reorder: true` 可以在构建时或首次加载旧快照时，按图分区分配内部 ID。请使用 `ginger_csr`、`rabitq_fused_pca_type: "ginger"`、`rabitq_fused_layout: "external_supplement"` 和 `base_supplement_io_type: "memory_io"`。此操作适用于独立的融合索引，暂不支持 MCI、重复标签、属性列、额外信息或单独保存的原始向量。请独占执行构建和加载。
+
+默认分区器采用 Ginger 的递归划分方式，在各层用确定性区域生长和标签传播分区。编译时指定 `VSAG_GINGER_RGP_LIBRARY` 可调用上游 Ginger 和 KaMinPar，构建方法见仓库的 `tools/ginger_reorder/README.md`。两种方式均以当前 VSAG 图为输入，保留有向边、外部标签及独立定长 PCA 码。内部 ID 排序变化可能影响等距结果和搜索路径。
+
+重排会临时构造对称图和新的 CSR，首次加载需要额外时间与内存。建议转换后另存快照，后续加载会跳过已完成的重排。快照沿用原版 CSR 编码，未冻结时可继续更新，新增行仍经缓冲区合并。
 
 <a id="pca-navigation"></a>
 

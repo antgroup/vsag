@@ -86,6 +86,13 @@ public:
 
     void
     MaybeFlushCsr();
+
+    Vector<InnerIdType>
+    ComputeCsrOrder() const;
+
+    void
+    ReorderCsr(const Vector<InnerIdType>& order, const Vector<InnerIdType>& inverse);
+
     // Direct traversal consumes the physical filter layout. Codec-facing views use planes.
     bool
     UsesLanePacking() const override {

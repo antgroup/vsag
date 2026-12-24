@@ -285,6 +285,7 @@ HGraph::Build(const DatasetPtr& data) {
     }
     if (rabitq_fused_datacell_ && rabitq_fused_datacell_->UsesGingerCsr()) {
         rabitq_fused_datacell_->FlushCsr();
+        reorder_fused_csr();
         mark_memory_usage_dirty();
     }
     if (this->mci_parameters_.enabled and

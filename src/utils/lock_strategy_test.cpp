@@ -21,6 +21,7 @@
 
 #include "impl/allocator/default_allocator.h"
 #include "unittest.h"
+#include "utils/search_lock.h"
 
 using namespace vsag;
 
@@ -153,4 +154,118 @@ TEST_CASE("LockStrategy Basic", "[ut][LockStrategy]") {
         mutex_array.Resize(100);
         REQUIRE(mutex_array.GetMemoryUsage() == 0);
     }
+}
+
+TEST_CASE("Deferred point locks materialize only touched blocks",
+          "[ut][LockStrategy][deferred_locks]") {
+    constexpr auto block = PointsMutex::kMutexesPerBlock;
+    constexpr auto bytes = block * sizeof(std::shared_mutex);
+    auto changed = std::make_shared<std::atomic<bool>>(false);
+    CountingAllocator allocator;
+    {
+        PointsMutex locks(1, &allocator);
+        locks.ResizeForLoad(8 * block, changed);
+        const auto directory = locks.GetMemoryUsage();
+        REQUIRE(directory < bytes);
+        REQUIRE(allocator.LiveBytes() == directory);
+        {
+            SearchLockScope unlocked(true);
+            locks.SharedLock(block);
+            locks.SharedUnlock(block);
+        }
+        REQUIRE_FALSE(changed->load());
+        locks.SharedLock(block);
+        locks.SharedUnlock(block);
+        REQUIRE(changed->exchange(false));
+        locks.Lock(2 * block - 1);
+        locks.Unlock(2 * block - 1);
+        REQUIRE_FALSE(changed->load());
+        REQUIRE(locks.GetMemoryUsage() == directory + bytes);
+        locks.Resize(20 * block);
+        locks.Lock(block);
+        locks.Unlock(block);
+        REQUIRE_FALSE(changed->load());
+        locks.Lock(19 * block);
+        locks.Unlock(19 * block);
+        REQUIRE(changed->exchange(false));
+        REQUIRE(locks.GetMemoryUsage() == allocator.LiveBytes());
+        const auto before = allocator.LiveBytes();
+        locks.Resize(block);
+        REQUIRE(allocator.LiveBytes() == before - 2 * bytes);
+        locks.Resize(2 * block);
+        locks.Lock(block);
+        locks.Unlock(block);
+        REQUIRE(changed->load());
+    }
+    REQUIRE(allocator.LiveBytes() == 0);
+}
+
+TEST_CASE("Deferred point lock allocation retries after failure",
+          "[ut][LockStrategy][deferred_locks]") {
+    struct FailingAllocator : CountingAllocator {
+        void*
+        Allocate(uint64_t size) override {
+            if (fail) {
+                throw std::bad_alloc();
+            }
+            return CountingAllocator::Allocate(size);
+        }
+        bool fail{false};
+    } allocator;
+    auto changed = std::make_shared<std::atomic<bool>>(false);
+    PointsMutex locks(0, &allocator);
+    locks.ResizeForLoad(1, changed);
+    const auto before = locks.GetMemoryUsage();
+    allocator.fail = true;
+    REQUIRE_THROWS_AS(locks.Lock(0), std::bad_alloc);
+    REQUIRE_THROWS_AS(locks.ResizeForLoad(4096, changed), std::bad_alloc);
+    REQUIRE_FALSE(changed->load());
+    REQUIRE(allocator.LiveBytes() == before);
+    allocator.fail = false;
+    locks.SharedLock(0);
+    locks.SharedUnlock(0);
+    REQUIRE(changed->load());
+    REQUIRE(locks.GetMemoryUsage() == allocator.LiveBytes());
+}
+
+TEST_CASE("Deferred point locks publish one block to competing readers and writers",
+          "[ut][LockStrategy][deferred_locks]") {
+    CountingAllocator allocator;
+    PointsMutex locks(0, &allocator);
+    auto changed = std::make_shared<std::atomic<bool>>(false);
+    locks.ResizeForLoad(32, changed);
+    const auto before = allocator.allocation_count_;
+    std::atomic<int> ready{0};
+    std::atomic<bool> valid{true};
+    constexpr int workers = 8;
+    int value = 0;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < workers; ++i) {
+        threads.emplace_back([&, i] {
+            ++ready;
+            while (ready.load() < workers) {
+                std::this_thread::yield();
+            }
+            for (int j = 0; j < 200; ++j) {
+                if (i % 2 == 0) {
+                    locks.Lock(7);
+                    ++value;
+                    locks.Unlock(7);
+                } else {
+                    locks.SharedLock(7);
+                    if (value < 0 or value > workers * 100) {
+                        valid = false;
+                    }
+                    locks.SharedUnlock(7);
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    REQUIRE(valid.load());
+    REQUIRE(value == workers * 100);
+    REQUIRE(allocator.allocation_count_ == before + 1);
+    REQUIRE(locks.GetMemoryUsage() == allocator.LiveBytes());
 }

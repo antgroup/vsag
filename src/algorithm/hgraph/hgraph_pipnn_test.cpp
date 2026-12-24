@@ -46,6 +46,16 @@ public:
         return *graph.rabitq_fused_datacell_;
     }
 
+    static InnerIdType
+    Lookup(const HGraph& graph, int64_t label) {
+        return graph.label_table_->GetIdByLabel(label);
+    }
+
+    static bool
+    Reordered(const HGraph& graph) {
+        return graph.fused_csr_reordered_;
+    }
+
     static uint64_t
     PcaDim(const HGraph& graph) {
         return graph.rabitq_fused_datacell_->PcaDim();
@@ -2338,4 +2348,220 @@ TEST_CASE("HGraph PiPNN sq8_local builds searches and round-trips", "[ut][pipnn]
         REQUIRE(res2.value()->GetIds()[i] == res.value()->GetIds()[i]);
         REQUIRE(res2.value()->GetDistances()[i] == res.value()->GetDistances()[i]);
     }
+}
+
+TEST_CASE("HGraph defers point locks only for restored Ginger CSR snapshots",
+          "[ut][pipnn][hgraph][ginger_csr][deferred_locks]") {
+    constexpr int64_t dim = 128;
+    constexpr int64_t count = 96;
+    constexpr auto block_bytes = vsag::PointsMutex::kMutexesPerBlock * sizeof(std::shared_mutex);
+    const bool csr = GENERATE(false, true);
+    auto parameter = MakeFusedCngParam();
+    if (csr) {
+        parameter["rabitq_fused_graph_storage"].SetString("ginger_csr");
+    }
+    const auto common = MakePiPNNCommonParam(dim);
+    auto index = MakePiPNNIndex(parameter, common);
+    std::mt19937 rng(752);
+    std::uniform_real_distribution<float> sample(-1.0F, 1.0F);
+    std::vector<float> vectors(count * dim);
+    std::generate(vectors.begin(), vectors.end(), [&]() { return sample(rng); });
+    std::vector<int64_t> labels(count);
+    for (int64_t i = 0; i < count; ++i) {
+        labels[i] = 1000 + 3 * i;
+    }
+    REQUIRE(index->Build(MakeDataset(vectors, labels, dim, count)).has_value());
+    REQUIRE(index->GetMemoryUsageDetail().at("neighbors_mutex") >= block_bytes);
+    const auto snapshot = index->Serialize();
+    REQUIRE(snapshot.has_value());
+    auto restored = MakePiPNNIndex(parameter, common);
+    REQUIRE(restored->Deserialize(snapshot.value()).has_value());
+    auto graph = std::static_pointer_cast<vsag::HGraph>(restored->GetInnerIndex());
+    const auto cold = graph->GetMemoryUsage();
+    const auto locks = graph->GetNeighborsMutexArray();
+    REQUIRE((locks->GetMemoryUsage() < block_bytes) == csr);
+    locks->SharedLock(0);
+    locks->SharedUnlock(0);
+    CHECK(graph->GetMemoryUsage() == cold + (csr ? block_bytes : 0));
+    auto frozen = MakePiPNNIndex(parameter, common);
+    REQUIRE(frozen->Deserialize(snapshot.value()).has_value());
+    REQUIRE(frozen->SetImmutable().has_value());
+    CHECK(frozen->GetMemoryUsageDetail().at("neighbors_mutex") == 0);
+}
+
+TEST_CASE("Fused CSR preserves edges, labels and all three codes across physical reordering",
+          "[ut][hgraph][ginger_csr][csr_order]") {
+    using Access = vsag::HGraphFusedInputTestAccess;
+    constexpr int64_t dim = 128;
+    constexpr int64_t n = 600;
+    const bool dense = GENERATE(true, false);
+    auto param = MakeFusedCngParam();
+    param["rabitq_bits_per_dim_base"].SetInt(4);
+    param["rabitq_bits_per_dim_precise"].SetInt(4);
+    param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+    param["rabitq_fused_pca_type"].SetString("ginger");
+    param["rabitq_fused_pca_dim"].SetInt(48);
+    const auto common = MakePiPNNCommonParam(dim);
+    auto initial = MakePiPNNIndex(param, common);
+    std::mt19937 gen(43);
+    std::uniform_real_distribution<float> sample(-1.0F, 1.0F);
+    std::vector<float> rows(n * dim);
+    std::generate(rows.begin(), rows.end(), [&]() { return sample(gen); });
+    std::vector<int64_t> labels(n);
+    for (int64_t i = 0; i < n; ++i) {
+        labels[i] = dense ? i : (i % 2 == 0 ? -10000 - 7 * i : 12345 + 13 * i);
+    }
+    REQUIRE(initial->Build(MakeDataset(rows, labels, dim, n)).has_value());
+    const auto old = std::static_pointer_cast<vsag::HGraph>(initial->GetInnerIndex());
+    const auto& base = Access::FusedCell(*old);
+    const auto snapshot = initial->Serialize();
+    REQUIRE(snapshot.has_value());
+    param["rabitq_fused_graph_reorder"].SetBool(true);
+    auto target = MakePiPNNIndex(param, common);
+    REQUIRE(target->Deserialize(snapshot.value()).has_value());
+    const auto graph = std::static_pointer_cast<vsag::HGraph>(target->GetInnerIndex());
+    REQUIRE(Access::Reordered(*graph));
+    auto frozen = target->SetImmutable();
+    if (!frozen.has_value()) {
+        FAIL(frozen.error().message);
+    }
+    REQUIRE(Access::Reordered(*graph));
+    const auto& reordered = Access::FusedCell(*graph);
+    std::vector<uint8_t> a(base.FusedSupplementCodeSize()), b(a.size());
+    size_t moved = 0;
+    for (auto label : labels) {
+        const auto before = Access::Lookup(*old, label);
+        const auto after = Access::Lookup(*graph, label);
+        moved += before != after;
+        auto expected = Access::NeighborLabels(*old, before);
+        auto actual = Access::NeighborLabels(*graph, after);
+        std::sort(expected.begin(), expected.end());
+        std::sort(actual.begin(), actual.end());
+        REQUIRE(expected == actual);
+        CHECK(reordered.GetLabel(reordered.GetNodeRecord(after)) == label);
+        CHECK(std::memcmp(base.GetNodeRecord(before),
+                          reordered.GetNodeRecord(after),
+                          base.PrimaryRecordSize()) == 0);
+        CHECK(std::memcmp(base.PcaCode(before),
+                          reordered.PcaCode(after),
+                          vsag::GingerPcaCodec::CodeSize(48)) == 0);
+        base.ReadSupplements(&before, 1, a.data());
+        reordered.ReadSupplements(&after, 1, b.data());
+        CHECK(a == b);
+    }
+    REQUIRE(moved > 0);
+    const auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(dim)->Float32Vectors(rows.data())->Owner(false);
+    const auto params = R"({"hgraph":{"ef_search":120,"rabitq_rerank_candidates":60}})";
+    const auto found = target->KnnSearch(query, 10, params);
+    REQUIRE(found.has_value());
+    REQUIRE(found.value()->GetIds()[0] == labels.front());
+    const auto filtered = target->KnnSearch(
+        query, 10, params, [&](int64_t label) { return label == labels.front(); });
+    REQUIRE(filtered.has_value());
+    REQUIRE(filtered.value()->GetDim() == 10);
+    for (int64_t i = 0; i < 10; ++i) {
+        CHECK(filtered.value()->GetIds()[i] != labels.front());
+    }
+    auto packed = target->Serialize();
+    REQUIRE(packed.has_value());
+    auto again = MakePiPNNIndex(param, common);
+    REQUIRE(again->Deserialize(packed.value()).has_value());
+    const auto reloaded = std::static_pointer_cast<vsag::HGraph>(again->GetInnerIndex());
+    REQUIRE(Access::Reordered(*reloaded));
+    const auto id = Access::Lookup(*reloaded, labels[1]);
+    CHECK(id == Access::Lookup(*graph, labels[1]));
+    const auto updated = again->UpdateVector(labels[1], query, true);
+    REQUIRE(updated.has_value());
+    REQUIRE(updated.value());
+    const auto dist = again->CalcDistanceById(query, labels[1]);
+    REQUIRE(dist.has_value());
+    CHECK(dist.value() == again->CalcDistanceById(query, labels[0]).value());
+    const auto renamed = again->UpdateId(labels[2], 777777);
+    REQUIRE(renamed.has_value());
+    REQUIRE(renamed.value());
+    REQUIRE(again->CheckIdExist(777777));
+    REQUIRE_FALSE(again->CheckIdExist(labels[2]));
+    const auto removed = again->Remove({labels[3]});
+    REQUIRE(removed.has_value());
+    REQUIRE(removed.value() == 1);
+    auto added = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Ids(labels.data() + 3)
+                     ->Float32Vectors(rows.data() + dim * 3)
+                     ->Owner(false);
+    const auto insert = again->Add(added);
+    REQUIRE(insert.has_value());
+    REQUIRE(insert.value().empty());
+    REQUIRE(again->CheckIdExist(labels[3]));
+    REQUIRE(Access::FusedCell(*reloaded).BufferedRowCount() > 0);
+    REQUIRE(again->SetImmutable().has_value());
+    REQUIRE(Access::FusedCell(*reloaded).BufferedRowCount() == 0);
+    CHECK(id == Access::Lookup(*reloaded, labels[1]));
+}
+
+TEST_CASE("Fused CSR ordering accepts old snapshots with deleted rows and validates parameters",
+          "[ut][hgraph][ginger_csr][csr_order]") {
+    using Access = vsag::HGraphFusedInputTestAccess;
+    constexpr int64_t dim = 128;
+    constexpr int64_t n = 352;
+    const auto common = MakePiPNNCommonParam(dim);
+    auto param = MakeFusedCngParam();
+    param["rabitq_bits_per_dim_base"].SetInt(4);
+    param["rabitq_bits_per_dim_precise"].SetInt(4);
+    param["rabitq_fused_pca_type"].SetString("ginger");
+    param["rabitq_fused_pca_dim"].SetInt(48);
+    param["rabitq_fused_graph_reorder"].SetBool(true);
+    const auto map = [&]() {
+        return std::static_pointer_cast<vsag::HGraphParameter>(
+            vsag::HGraph::CheckAndMappingExternalParam(param, common));
+    };
+    REQUIRE_THROWS(map());
+    param["rabitq_fused_graph_storage"].SetString("ginger_csr");
+    param["rabitq_fused_graph_reorder"].SetString("enabled");
+    REQUIRE_THROWS(map());
+    param["rabitq_fused_graph_reorder"].SetBool(true);
+    auto configured = map();
+    REQUIRE(configured->fused_graph_reorder);
+    auto parsed = std::make_shared<vsag::HGraphParameter>();
+    parsed->FromJson(configured->ToJson());
+    REQUIRE(parsed->fused_graph_reorder);
+    param["rabitq_fused_graph_reorder"].SetBool(false);
+    REQUIRE(configured->CheckCompatibility(map()));
+    std::mt19937 gen(29);
+    std::uniform_real_distribution<float> sample(-2.0F, 2.0F);
+    std::vector<float> rows(n * dim);
+    std::generate(rows.begin(), rows.end(), [&]() { return sample(gen); });
+    std::vector<int64_t> labels(n);
+    std::iota(labels.begin(), labels.end(), 0);
+    const bool convert = GENERATE(false, true);
+    param["rabitq_fused_graph_reorder"].SetBool(not convert);
+    auto index = MakePiPNNIndex(param, common);
+    REQUIRE(index->Build(MakeDataset(rows, labels, dim, n)).has_value());
+    REQUIRE(Access::Reordered(*std::static_pointer_cast<vsag::HGraph>(index->GetInnerIndex())) ==
+            (not convert));
+    const auto deleted = index->Remove({4, 11});
+    REQUIRE(deleted.has_value());
+    REQUIRE(deleted.value() == 2);
+    auto added = vsag::Dataset::Make()
+                     ->NumElements(1)
+                     ->Dim(dim)
+                     ->Ids(labels.data() + 4)
+                     ->Float32Vectors(rows.data() + 4 * dim)
+                     ->Owner(false);
+    const auto replacement = index->Add(added);
+    REQUIRE(replacement.has_value());
+    REQUIRE(replacement.value().empty());
+    auto snapshot = index->Serialize();
+    REQUIRE(snapshot.has_value());
+    param["rabitq_fused_graph_reorder"].SetBool(true);
+    auto after = MakePiPNNIndex(param, common);
+    REQUIRE(after->Deserialize(snapshot.value()).has_value());
+    const auto graph = std::static_pointer_cast<vsag::HGraph>(after->GetInnerIndex());
+    REQUIRE(Access::Reordered(*graph));
+    CHECK(after->GetNumElements() == n - 1);
+    CHECK_FALSE(after->CheckIdExist(11));
+    CHECK(after->CheckIdExist(4));
+    REQUIRE(after->SetImmutable().has_value());
 }

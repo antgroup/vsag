@@ -148,6 +148,43 @@ FusedCsrGraph::Flush(uint64_t rows) {
 }
 
 void
+FusedCsrGraph::Reorder(const Vector<InnerIdType>& order, const Vector<InnerIdType>& inverse) {
+    std::unique_lock lock(mutex_);
+    const auto n = order.size();
+    CHECK_ARGUMENT(buffer_.empty() and offsets_.Size() == n + 1 and inverse.size() == n,
+                   "CSR permutation needs one entry per flushed row");
+
+    Storage next(allocator_);
+    next.offsets.resize(n + 1);
+    next.bytes.reserve(bytes_.size());
+    Vector<InnerIdType> ids(max_degree_, allocator_);
+    Vector<uint8_t> encoded(allocator_);
+    for (size_t id = 0; id < n; ++id) {
+        const auto old = inverse[id];
+        CHECK_ARGUMENT(old < n and order[old] == id, "invalid CSR permutation");
+        const auto row = lookup(old);
+        uint32_t degree = 0;
+        CHECK_ARGUMENT(
+            ginger_graph::DecodeValidatedRow(row.data, row.size, ids.data(), max_degree_, degree),
+            "invalid compressed CSR row");
+        for (uint32_t j = 0; j < degree; ++j) {
+            CHECK_ARGUMENT(ids[j] < n and order[ids[j]] < n, "invalid CSR neighbor");
+            ids[j] = order[ids[j]];
+        }
+        std::sort(ids.begin(), ids.begin() + degree);
+        encoded.clear();
+        ginger_graph::EncodeRow(ids.data(), degree, encoded);
+        next.bytes.insert(next.bytes.end(), encoded.begin(), encoded.end());
+        next.offsets[id + 1] = next.bytes.size();
+    }
+    next.bytes.shrink_to_fit();
+    // Assign prepares the packed offsets before publishing them. From here on
+    // no allocation is allowed until all payloads have been permuted.
+    offsets_.Assign(next.offsets);
+    bytes_.swap(next.bytes);
+}
+
+void
 FusedCsrGraph::Serialize(StreamWriter& writer, uint64_t rows) const {
     std::shared_lock lock(mutex_);
     CHECK_ARGUMENT(buffered_extent_ <= rows and offsets_.Size() <= rows + 1,

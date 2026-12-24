@@ -21,6 +21,11 @@
 #include <numeric>
 #include <optional>
 
+#ifdef VSAG_USE_GINGER_RGP
+#include "rgp.h"
+#else
+#include "ginger_graph_reorder.h"
+#endif
 #include "ginger_pca_projection.h"
 #include "impl/logger/logger.h"
 #include "impl/transform/pca_transformer.h"
@@ -250,6 +255,94 @@ void
 HGraphRaBitQFusedDataCell::FlushCsr() {
     if (csr_) {
         csr_->Flush(TotalCount());
+    }
+}
+
+Vector<InnerIdType>
+HGraphRaBitQFusedDataCell::ComputeCsrOrder() const {
+    CHECK_ARGUMENT(csr_ and ginger_pca_ and HasMemorySupplement() and
+                       external_supplement_->MutableMemorySupplement(
+                           static_cast<InnerIdType>(csr_->RowCount())) != nullptr,
+                   "CSR reordering requires a MemoryIO supplement and Ginger PCA");
+#ifdef VSAG_USE_GINGER_RGP
+    // Keep Ginger and its C++ dependencies outside the VSAG ABI. The adapter
+    // consumes a read-only view of this graph and returns old ID -> new ID.
+    const auto rows = csr_->RowCount();
+    CHECK_ARGUMENT(rows <= INT32_MAX and csr_->BufferedRowCount() == 0,
+                   "Ginger requires flushed rows with signed 32-bit IDs");
+    Vector<InnerIdType> order(rows, allocator_);
+    const auto read =
+        [](void* ctx, uint32_t id, uint32_t* dst, uint32_t capacity) noexcept -> int64_t {
+        try {
+            auto& graph = *static_cast<const FusedCsrGraph*>(ctx);
+            const auto degree = graph.Degree(id);
+            if (dst == nullptr) {
+                return degree;
+            }
+            if (degree <= capacity) {
+                return graph.Read(id, dst);
+            }
+        } catch (...) {
+            // Exceptions cannot cross the adapter's C boundary.
+        }
+        return -1;
+    };
+    auto status = vsag_ginger_rgp(
+        csr_.get(), read, static_cast<uint32_t>(rows), maximum_degree_, order.data());
+    CHECK_ARGUMENT(status == 0, fmt::format("Ginger recursive partitioning failed ({})", status));
+    return order;
+#else
+    return ComputeGingerOrder(*csr_, maximum_degree_, allocator_);
+#endif
+}
+
+void
+HGraphRaBitQFusedDataCell::ReorderCsr(const Vector<InnerIdType>& order,
+                                      const Vector<InnerIdType>& inverse) {
+    std::unique_lock lock(storage_mutex_);
+    const auto n = order.size();
+    CHECK_ARGUMENT(csr_ and ginger_pca_ and HasMemorySupplement() and n <= Capacity(),
+                   "invalid fused CSR permutation layout");
+    auto* supplement = external_supplement_->MutableMemorySupplement(static_cast<InnerIdType>(n));
+    CHECK_ARGUMENT(supplement, "CSR reordering requires a writable MemoryIO supplement");
+    const auto primary_size = PrimaryRecordSize();
+    const auto nav_size = record_size_ - primary_size;
+    Vector<uint8_t> tmp(record_size_ + supplement_code_size_, allocator_);
+    Vector<uint8_t> moved(n, 0, allocator_);
+    auto primary = [&](InnerIdType id) { return storage_->GetMutableRecord(id); };
+    auto nav = [&](InnerIdType id) { return navigation_->GetMutableRecord(id); };
+    auto tail = [&](InnerIdType id) { return supplement + uint64_t{id} * supplement_code_size_; };
+
+    // Reorder validates the entire bijection and builds new rows before commit.
+    // The remaining in-place cycles only copy bytes. In particular, a full
+    // second copy of the refinement codes is never needed.
+    csr_->Reorder(order, inverse);
+    for (InnerIdType start = 0; start < n; ++start) {
+        if (moved[start] or inverse[start] == start) {
+            continue;
+        }
+        std::memcpy(tmp.data(), primary(start), primary_size);
+        if (nav_size != 0) {
+            std::memcpy(tmp.data() + primary_size, nav(start), nav_size);
+        }
+        std::memcpy(tmp.data() + record_size_, tail(start), supplement_code_size_);
+        auto dst = start;
+        while (inverse[dst] != start) {
+            const auto src = inverse[dst];
+            std::memcpy(primary(dst), primary(src), primary_size);
+            if (nav_size != 0) {
+                std::memcpy(nav(dst), nav(src), nav_size);
+            }
+            std::memcpy(tail(dst), tail(src), supplement_code_size_);
+            moved[dst] = 1;
+            dst = src;
+        }
+        std::memcpy(primary(dst), tmp.data(), primary_size);
+        if (nav_size != 0) {
+            std::memcpy(nav(dst), tmp.data() + primary_size, nav_size);
+        }
+        std::memcpy(tail(dst), tmp.data() + record_size_, supplement_code_size_);
+        moved[dst] = 1;
     }
 }
 
