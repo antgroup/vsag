@@ -1,0 +1,112 @@
+<!-- vsag-doc
+tier: 2
+category: guide
+status: specialized
+languages: python
+-->
+
+# Personal Agent Memory on OSS
+
+Use `pyvsag.agent.PersonAgent` to store and search a small personal collection. Supply a Python embedding function or an embeddings HTTP endpoint and an Alibaba Cloud OSS bucket. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
+
+## Quick start
+
+Install a wheel that includes the `agent` extra. For a [source build](../guide/pyvsag.md#build-from-source), run `make pyvsag` first and install the wheel from `wheelhouse/` with the extra.
+
+```bash
+python -m pip install "pyvsag[agent]"
+export OSS_BUCKET=my-private-bucket
+export OSS_REGION=cn-hangzhou
+export EMBEDDING_URL=http://127.0.0.1:8080/v1/embeddings
+export EMBEDDING_MODEL=my-embedding-model
+pyvsag agent --port 8000
+```
+
+Set `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` in the process environment. Include `OSS_SESSION_TOKEN` for STS credentials. Use a private prefix with `oss:GetObject` and `oss:PutObject` permissions and support for [AppendObject](https://help.aliyun.com/en/oss/developer-reference/appendobject). The SDK derives the endpoint from the region. Override it with `OSS_ENDPOINT` when needed. Grant `oss:DeleteObject` on this prefix for cleanup of retired segments and snapshots.
+
+The service sends `{"model":"my-embedding-model","input":"text"}` to the configured URL and reads `data[0].embedding` from the JSON response. Set `EMBEDDING_API_KEY` if the endpoint requires a bearer token. The service sends text and queries to that endpoint. Credentials stay outside the persisted data.
+
+Try these requests in another terminal. Stop and restart the service with the same settings between the two commands to test recovery.
+
+```bash
+curl -fsS http://127.0.0.1:8000/memories \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"drink","text":"I like green tea without sugar.","metadata":{"kind":"preference"}}'
+
+curl -fsS http://127.0.0.1:8000/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"What should I order?","k":3,"where":{"kind":"preference"}}'
+```
+
+The CLI listens only on `127.0.0.1`. By default, local processes can access the collection. Set `VSAG_AGENT_TOKEN` to require `Authorization: Bearer <token>` on every request. Each process serves one `VSAG_USER_ID` and `VSAG_AGENT_ID` pair, both defaulting to `default`. The default `OSS_PREFIX` is `vsag-person-agent`. Separate identities select separate collections. Restrict bucket access independently.
+
+## Python embedding callback
+
+For a custom model, pass a synchronous function returning a one-dimensional, finite, nonzero numeric vector. The example uses two fixed vectors to demonstrate recovery. Replace `embed` with your model and use a distinct model name for your data.
+
+```python
+import os
+from pyvsag.agent import OSSConfig, PersonAgent
+
+def embed(text):
+    return [1.0, 0.0] if "tea" in text.lower() else [0.0, 1.0]
+
+oss = OSSConfig(bucket=os.environ["OSS_BUCKET"], region=os.environ["OSS_REGION"])
+agent = PersonAgent(embed, oss, user_id="alice", agent_id="demo", model="example-v1")
+agent.upsert("Green tea", id="drink", metadata={"kind": "preference"})
+restored = PersonAgent(embed, oss, user_id="alice", agent_id="demo", model="example-v1")
+print(restored.search("Tea", k=1)[0]["text"])
+```
+
+| Python | HTTP | Behavior |
+| --- | --- | --- |
+| `upsert(text, id=None, metadata=None)` | `POST /memories` | Create or replace. Returns `id`, `text`, `metadata`, `created_at` and `updated_at` in UTC. Omitted metadata becomes `{}`. |
+| `get(id)` | `GET /memories/{id}` | An absent ID returns `None` in Python or HTTP 404. |
+| `list(offset=0, limit=100)` | `GET /memories?offset=0&limit=100` | Return live memories, most recently written first. |
+| `search(query, k=5, where=None)` | `POST /search` | Return up to `k` matches by descending cosine `score`. All supplied top-level metadata fields must match. |
+| `delete(id)` | `DELETE /memories/{id}` | Logically delete a memory. Returns `True` or HTTP 204 on success, `False` or HTTP 404 if absent. |
+
+Use a stable ID for retries. An omitted ID generates a new one. IDs accept 1–128 ASCII letters, digits, hyphens or underscores. Metadata must be a JSON object. Updating only metadata reuses the stored vector. For HTTP with a custom callback, wrap the instance with `pyvsag.agent.create_app(agent, token=...)`.
+
+## Log rotation and automatic compaction
+
+Each user and agent pair has its own scope under the configured OSS prefix. The default settings need no configuration. The service seals the current segment after a write reaches either limit. Every four sealed segments it merges the live memories into a new data snapshot. A single event always stays in one segment, so the byte limit is a target.
+
+| Python constructor option | CLI environment variable | Default |
+| --- | --- | --- |
+| `segment_events` | `VSAG_LOG_SEGMENT_EVENTS` | 1,024 upserts or deletions per segment |
+| `segment_bytes` | `VSAG_LOG_SEGMENT_BYTES` | 4,194,304 bytes (4 MiB) |
+| `compact_after_segments` | `VSAG_COMPACT_AFTER_SEGMENTS` | 4 sealed segments |
+
+All three settings take positive integers. Smaller limits reduce replay work and increase snapshot traffic. Background compaction is enabled by default.
+
+### Write acknowledgements and background snapshots
+
+1. The service acknowledges a change only after confirming the position-checked OSS append. Each upsert includes the text, metadata and vector needed for recovery. A deletion appends a tombstone. Acknowledged changes survive a process kill.
+2. At rotation the foreground creates the successor and seals the current segment. When compaction is due, it captures references to the live rows and the recovery position under the lock. A worker serializes, uploads and reads back the snapshot for verification, then appends its pointer to `manifest` at the expected position. Reads and writes can continue on the following segments.
+3. Only after confirming publication does the worker retire the covered segments and the previous data snapshot. An ambiguous response triggers a manifest check. Unconfirmed publication leaves the recovery data intact. Recovery replays changes made during the upload in commit order.
+
+One worker per instance serializes data snapshots and native index cache writes. Each kind retains at most one pending version, updated to the latest request. Graceful HTTP shutdown waits for outstanding work. Acknowledged writes require no manual flush.
+
+| Python method | Behavior |
+| --- | --- |
+| `agent.wait_for_background(timeout=30)` | Wait for idle without sealing the current segment. A timeout raises `TimeoutError` and leaves the work running. A failed automatic snapshot or index save is reported once as `RuntimeError` after the wait. Omit the timeout to wait indefinitely. |
+| `agent.compact()` | Seal a partial segment and wait for compaction while other callers can read and write. Returns `False` when already current. A competing publication can raise `WriteConflict` during manual compaction. |
+
+### Upgrading an existing collection
+
+Stop older writers first. The service reads the original `events` object as the first segment. Run `agent.compact()` once to migrate immediately or let automatic compaction handle it. The first compaction replaces `events` with a short marker that prevents a delayed writer from recreating the old log. Older clients cannot follow the new segments.
+
+## Incremental recovery
+
+1. On first access, read the final 65 bytes of `manifest` to locate the latest committed snapshot. No bucket listing or scan of earlier manifest entries is required.
+2. Verify and load `snapshots/<hash>`. It contains the live text, metadata, timestamps, ordered IDs, FP32 vectors, model, dimension and the starting point of the remaining log. Superseded versions and deleted rows are omitted.
+3. Replay only the linked `segments/<id>` objects starting at that point. Before the first checkpoint, replay from `events`. Later calls check the active segment length and read only appended bytes. An instance that falls behind cleanup resumes from the newer snapshot.
+4. Search loads the separate [BruteForce](../indexes/brute_force.md) FP32 cache `index.vsag` on demand. If the cache is missing, stale or damaged, the query builds the index from the recovered vectors. Only the query requires embedding. Serialization and upload run in the background. The journal digest and native format identify stale uploads so search can ignore them. Native index I/O uses temporary files.
+
+## Failure handling and limits
+
+- A change commits with one position-checked append. On `WriteConflict` or HTTP 409, read the current value before retrying. Check the ID after a timeout. Keep the same model and vector dimension even after deleting all memories.
+- Automatic compaction failures emit a warning. Retry with `compact()` or wait for another rotation. If instances compete to publish, the first manifest append wins and others follow the new manifest. A backlog increases the number of segments to replay after restart.
+- Treat the manifest, latest data snapshot and following segments as durable data. Missing or damaged required objects stop recovery. Protect them from manual changes, deletion and expiration. Allow memory for live rows, older versions referenced by the worker, serialized snapshots and indexes.
+- Cleanup runs after publication. Failed cleanup, interrupted uploads, bucket versioning or older index caches can retain historical data. Logical deletion does not guarantee immediate physical erasure.

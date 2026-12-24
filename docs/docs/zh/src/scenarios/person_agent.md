@@ -1,0 +1,112 @@
+<!-- vsag-doc
+tier: 2
+category: guide
+status: specialized
+languages: python
+-->
+
+# 用 OSS 持久化个人 Agent 记忆
+
+给 `pyvsag.agent.PersonAgent` 提供嵌入函数或 HTTP 嵌入服务，再配置阿里云 OSS，即可保存和检索小规模个人记忆。VSAG 自动管理 ID、时间戳、向量、索引和重启恢复，无需部署本地数据库或手动保存。
+
+## 快速开始
+
+安装包含 `agent` 扩展的 wheel。若使用[源码构建](../guide/pyvsag.md#从源码构建)，先运行 `make pyvsag`，然后安装 `wheelhouse/` 中的 wheel 并启用 `[agent]` 扩展。
+
+```bash
+python -m pip install "pyvsag[agent]"
+export OSS_BUCKET=my-private-bucket
+export OSS_REGION=cn-hangzhou
+export EMBEDDING_URL=http://127.0.0.1:8080/v1/embeddings
+export EMBEDDING_MODEL=my-embedding-model
+pyvsag agent --port 8000
+```
+
+在进程环境中设置 `OSS_ACCESS_KEY_ID` 和 `OSS_ACCESS_KEY_SECRET`。使用 STS 临时凭证时还要设置 `OSS_SESSION_TOKEN`。选择支持 [AppendObject](https://help.aliyun.com/zh/oss/developer-reference/appendobject) 的私有存储空间，给专用前缀授予 `oss:GetObject` 和 `oss:PutObject` 权限。SDK 根据地域选择访问地址，也可以用 `OSS_ENDPOINT` 指定。清理已合并的旧段和旧快照还需要该前缀的 `oss:DeleteObject` 权限。
+
+服务向 `EMBEDDING_URL` 发送 `{"model":"my-embedding-model","input":"文本"}`，从 JSON 响应的 `data[0].embedding` 读取向量。若嵌入服务需要 Bearer 令牌，设置 `EMBEDDING_API_KEY`。写入的原文和检索词会发送给该服务。凭证不会写入记忆数据。
+
+打开另一个终端，先写入一条记忆。用相同配置重启服务后再检索，即可验证恢复效果。
+
+```bash
+curl -fsS http://127.0.0.1:8000/memories \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"drink","text":"我喜欢喝无糖绿茶。","metadata":{"kind":"preference"}}'
+
+curl -fsS http://127.0.0.1:8000/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"点什么饮料好？","k":3,"where":{"kind":"preference"}}'
+```
+
+命令行服务仅监听 `127.0.0.1`，默认允许本机进程访问。设置 `VSAG_AGENT_TOKEN` 后，每个请求都需要携带 `Authorization: Bearer <token>`。每个进程绑定一组 `VSAG_USER_ID` 和 `VSAG_AGENT_ID`，两项默认值均为 `default`。`OSS_PREFIX` 默认为 `vsag-person-agent`。不同身份组合使用不同的记忆集合，Bucket 访问权限需单独控制。
+
+## 接入 Python 嵌入函数
+
+自定义同步函数 `embed(text)` 返回一维数值向量，各分量须有限且向量范数非零。下面用两个固定向量演示重启恢复。使用自己的模型时，请替换 `embed` 并指定对应的模型名。
+
+```python
+import os
+from pyvsag.agent import OSSConfig, PersonAgent
+
+def embed(text):
+    return [1.0, 0.0] if "茶" in text else [0.0, 1.0]
+
+oss = OSSConfig(bucket=os.environ["OSS_BUCKET"], region=os.environ["OSS_REGION"])
+agent = PersonAgent(embed, oss, user_id="alice", agent_id="demo", model="example-v1")
+agent.upsert("无糖绿茶", id="drink", metadata={"kind": "preference"})
+restored = PersonAgent(embed, oss, user_id="alice", agent_id="demo", model="example-v1")
+print(restored.search("茶", k=1)[0]["text"])
+```
+
+| Python | HTTP | 行为 |
+| --- | --- | --- |
+| `upsert(text, id=None, metadata=None)` | `POST /memories` | 新增或覆盖。返回 `id`、`text`、`metadata` 和 UTC 时间戳 `created_at`、`updated_at`。省略元数据将其重置为 `{}`。 |
+| `get(id)` | `GET /memories/{id}` | 记录不存在时返回 `None` 或 HTTP 404。 |
+| `list(offset=0, limit=100)` | `GET /memories?offset=0&limit=100` | 分页列出有效记忆，最近写入的排在前面。 |
+| `search(query, k=5, where=None)` | `POST /search` | 按余弦相似度 `score` 降序返回最多 `k` 条结果。`where` 指定的顶层元数据字段必须全部匹配。 |
+| `delete(id)` | `DELETE /memories/{id}` | 逻辑删除成功时返回 `True` 或 HTTP 204，记录不存在时返回 `False` 或 HTTP 404。 |
+
+省略 ID 时服务自动生成。需要重试的写入建议传入固定 ID，长度为 1 至 128 个字符，可用英文字母、数字、连字符和下划线。元数据须为 JSON 对象。只改元数据会复用原向量。要把自定义嵌入函数接入 HTTP 服务，可调用 `pyvsag.agent.create_app(agent, token=...)` 创建应用。
+
+## 日志分段与自动合并
+
+每组用户 ID 和 Agent ID 在 OSS 前缀下拥有独立的存储目录。默认无需额外配置。每次写入后，记录数或字节数任一达到阈值，服务就会封存当前段并切换到新段。每累计 4 个已封存段，服务会将有效记忆合并为一份新数据快照。单条变更不会拆分，所以日志段可能略大于字节阈值。
+
+| Python 构造参数 | 命令行环境变量 | 默认值 |
+| --- | --- | --- |
+| `segment_events` | `VSAG_LOG_SEGMENT_EVENTS` | 每段 1,024 次写入或删除 |
+| `segment_bytes` | `VSAG_LOG_SEGMENT_BYTES` | 4,194,304 字节（4 MiB） |
+| `compact_after_segments` | `VSAG_COMPACT_AFTER_SEGMENTS` | 每 4 个已封存段合并一次 |
+
+三个参数都接受正整数。调低阈值可以减少重放量，也会增加快照读写。后台合并默认开启，无需额外配置。
+
+### 写入确认与后台快照
+
+1. 新增、修改和删除先按预期位置追加到 OSS。服务确认追加成功后才返回成功。写入包含恢复所需的原文、元数据和向量，删除会写入删除记录。进程被强制终止时，已确认的变更仍可从 OSS 恢复。
+2. 达到分段阈值时，前台创建后继段、封存当前段。需要合并时，锁内只复制有效记录的引用和恢复位置。后台线程负责序列化、上传和回读校验，随后按预期位置向 `manifest` 追加快照指针。此时前台可继续读写后续段。
+3. 后台确认指针发布成功后，只清理该快照覆盖的旧段和上一份数据快照。发布结果不确定时先核对清单，无法确认则保留原有恢复数据。合并期间产生的新记录会在重启时按顺序重放。
+
+每个实例用一个后台线程串行处理数据快照和索引缓存。两类任务各自最多保留一个待执行版本，后续请求会更新到最新版本。正常关闭 HTTP 服务会等待已提交的后台任务结束。写入成功后无需手动刷新。
+
+| Python 方法 | 行为 |
+| --- | --- |
+| `agent.wait_for_background(timeout=30)` | 等待后台空闲，不封存当前段。超时抛出 `TimeoutError`，任务继续执行。发生自动快照或索引保存错误时，等待结束会报告一次 `RuntimeError`。省略超时时间则一直等待。 |
+| `agent.compact()` | 提前封存未满的日志段，等待本次合并完成。等待期间其他调用可以继续读写。已无需发布时返回 `False`，手动合并发生发布竞争时抛出 `WriteConflict`。 |
+
+### 升级已有集合
+
+先停止旧版写入进程。新版将原来的 `events` 对象作为首段读取。可直接调用一次 `agent.compact()` 完成迁移，也可以等待首次自动合并。首次合并后，`events` 会变成一个很短的占位标记，防止延迟到达的写入重新创建旧日志。旧版客户端无法读取新分段。
+
+## 增量恢复
+
+1. 首次访问时只读 `manifest` 末尾 65 字节，找到最新已发布的数据快照，无需列举 Bucket 或扫描历史清单。
+2. 校验并加载 `snapshots/<hash>`。快照保存有效记录的原文、元数据、时间戳、按写入顺序排列的 ID、FP32 向量、模型、维度以及增量日志起点。已被覆盖的版本和已删除记录不进入新快照。
+3. 从该起点沿 `segments/<id>` 的链接顺序重放后续变更。尚未产生首份快照时，从 `events` 开始读取。运行中的实例检查活动段长度，只下载新增字节。如果旧段已经回收，落后的实例会从新快照追赶。
+4. 检索时再按需加载独立的 [BruteForce](../indexes/brute_force.md) FP32 索引缓存 `index.vsag`。缓存缺失、过期或损坏时，本次查询使用已恢复的向量重建索引，只需对查询文本做嵌入。索引的序列化和上传在后台进行。服务按日志摘要和索引格式校验缓存，忽略迟到的旧版本。原生索引读写使用临时文件。
+
+## 故障处理和使用限制
+
+- 每次变更通过一次校验位置的追加写入提交。遇到 `WriteConflict` 或 HTTP 409 时先读取最新值再重试。网络超时后可按 ID 核实结果。即使删除了所有记忆，同一集合仍需保持模型和向量维度不变。
+- 自动合并失败会发出告警。可调用 `compact()` 重试或等待下一次分段。多个实例同时合并时，先提交清单的实例胜出，其他实例会跟随新的清单。后台积压时，重启需重放更多增量段。
+- 清单、最新数据快照和后续增量段是恢复所需的持久化数据。必要对象缺失或损坏会阻止恢复，请勿手动改写、删除或设置自动过期。合并时需为有效记忆、后台仍在引用的旧版本、序列化快照及索引预留内存。
+- 新快照发布后才会清理旧对象。清理失败、上传中断、Bucket 版本控制或旧索引缓存都可能保留历史数据。逻辑删除不保证立即物理擦除。

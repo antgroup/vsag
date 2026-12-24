@@ -1,0 +1,787 @@
+# Copyright 2026 The VSAG Authors. All Rights Reserved.
+# Licensed under the Apache License, Version 2.0.
+
+"""Use real VSAG indexes. Replace only the remote object store and embedding service."""
+
+import multiprocessing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from threading import Event
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pytest
+
+from pyvsag import Index
+from pyvsag.agent import AgentInputError, OSSConfig, PersonAgent, WriteConflict
+from pyvsag.agent._journal import Row
+from pyvsag.agent._oss import AppendConflict
+
+
+class Store:
+    def __init__(self):
+        self.objects = {}
+        self.reads = []
+
+    def get(self, key, offset=0):
+        self.reads.append((key, offset))
+        return self.objects[key][offset:] if key in self.objects else None
+
+    def tail(self, key, length):
+        self.reads.append((key, -length))
+        data = self.objects.get(key)
+        if data is None:
+            return None
+        if length <= 0 or len(data) < length:
+            raise OSError("Invalid tail range")
+        return data[-length:], len(data)
+
+    def size(self, key):
+        return len(self.objects[key]) if key in self.objects else None
+
+    def append(self, key, position, data):
+        current = self.objects.get(key, b"")
+        if len(current) != position:
+            raise AppendConflict()
+        self.objects[key] = current + data
+
+    def put(self, key, data):
+        self.objects[key] = data
+
+    def delete(self, key):
+        self.objects.pop(key, None)
+
+
+@pytest.fixture
+def store(monkeypatch):
+    store = Store()
+    monkeypatch.setattr("pyvsag.agent._memory.OSSStore", lambda config: store)
+    factory = create
+    # Drain even short-lived clients before pytest restores patched methods.
+    with ExitStack() as pending:
+        def tracked_create(*args, **kwargs):
+            agent = factory(*args, **kwargs)
+            pending.callback(agent.wait_for_background, timeout=10)
+            return agent
+
+        monkeypatch.setitem(globals(), "create", tracked_create)
+        yield store
+
+
+def create(embed=None, **kwargs):
+    vectors = {"绿茶": [1, 0], "tea": [0.9, 0.1], "coffee": [0, 1], "milk": [-1, 0]}
+    return PersonAgent(
+        embed if embed is not None else vectors.__getitem__,
+        OSSConfig("agent-demo", "cn-hangzhou"), **kwargs,
+    )
+
+
+@contextmanager
+def pause_first_call(monkeypatch, target, method, matches):
+    """Hold a maintenance operation while the test submits foreground work."""
+    started, resume = Event(), Event()
+    calls = []
+    original = getattr(target, method)
+
+    def intercept(*args, **kwargs):
+        if matches(args[0]):
+            calls.append(args[0])
+            if len(calls) == 1:
+                started.set()
+                assert resume.wait(timeout=30), "test did not release maintenance operation"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, intercept)
+    with ThreadPoolExecutor(max_workers=2) as foreground:
+        try:
+            yield foreground, started, calls
+        finally:
+            resume.set()
+
+
+def _write_until_killed(objects, published, ready):
+    # The parent owns the bucket. Only the agent and its worker die in the crash.
+    store = Store()
+    store.objects = objects
+    append = store.append
+    blocked = Event()
+
+    def stall_manifest(key, position, data):
+        if not key.endswith("/manifest"):
+            return append(key, position, data)
+        if published:
+            append(key, position, data)
+        blocked.set()
+        Event().wait()
+
+    store.append = stall_manifest
+    with patch("pyvsag.agent._memory.OSSStore", return_value=store):
+        writer = create(segment_events=3, compact_after_segments=1)
+        writer.upsert("milk", id="one")
+        writer.upsert("coffee", id="obsolete")
+        writer.upsert("tea", id="two")
+        assert blocked.wait(timeout=10)
+        writer.upsert("绿茶", id="one", metadata={"version": 2})
+        assert writer.delete("obsolete")
+        ready.send(writer.list())
+        Event().wait()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_process_kill_during_publication_preserves_acknowledged_changes(store, published):
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Manager() as manager:
+        objects = manager.dict()
+        reader, writer = ctx.Pipe(duplex=False)
+        process = ctx.Process(target=_write_until_killed, args=(objects, published, writer))
+        process.start()
+        writer.close()
+        try:
+            with reader:
+                assert reader.poll(20)
+                expected = reader.recv()
+        finally:
+            process.kill()
+            process.join(timeout=10)
+        assert not process.is_alive()
+        store.objects = dict(objects)
+    assert any(key.endswith("/manifest") for key in store.objects) is published
+    assert [row["id"] for row in expected] == ["one", "two"]
+    assert expected[0]["metadata"] == {"version": 2}
+    assert create().list() == expected
+
+
+def test_pending_snapshots_coalesce_without_blocking_reads_or_writes(store, monkeypatch):
+    writer = create(segment_events=2, compact_after_segments=1)
+    first = writer.upsert("milk", id="one")
+
+    def write_more():
+        # Three more sealed boundaries, then one event that must stay in the tail.
+        assert writer.delete("two")
+        changed = writer.upsert("coffee", id="one")
+        writer.upsert("milk", id="temporary")
+        writer.upsert("tea", id="temporary")
+        assert writer.delete("temporary")
+        other = writer.upsert("绿茶", id="other")
+        tail = writer.upsert("milk", id="tail")
+        return [tail, other, changed]
+
+    with pause_first_call(monkeypatch, store, "put", lambda key: "/snapshots/" in key) as gate:
+        pool, started, uploads = gate
+        trigger = pool.submit(writer.upsert, "tea", id="two")
+        assert started.wait(timeout=10)
+        second = trigger.result(timeout=5)
+        assert pool.submit(writer.list).result(timeout=5) == [second, first]
+        assert pool.submit(writer.search, "milk", 1).result(timeout=5) == [dict(first, score=1.0)]
+        with pytest.raises(TimeoutError):
+            writer.wait_for_background(timeout=0)
+        expected = pool.submit(write_more).result(timeout=5)
+        assert pool.submit(writer.list).result(timeout=5) == expected
+        # A cold client sees every acknowledged write before the first snapshot is published.
+        assert create().list() == expected
+        assert len(uploads) == 1
+
+    writer.wait_for_background(timeout=10)
+    assert len(uploads) == 2
+    (manifest,) = (key for key in store.objects if key.endswith("/manifest"))
+    assert store.size(manifest) == 2 * 65
+    assert uploads[0] not in store.objects
+    store.reads.clear()
+    assert create().list() == expected
+    assert store.reads[:2] == [(manifest, -65), (uploads[-1], 0)]
+    assert len(store.reads) == 3  # Exactly one segment after the newest sealed boundary.
+    # Another rotation must build on the published manifest and include the prior tail.
+    last = writer.upsert("tea", id="last")
+    writer.wait_for_background(timeout=10)
+    assert store.size(manifest) == 3 * 65
+    assert create().list() == [last, *expected]
+
+
+def test_snapshot_encoding_does_not_hold_the_foreground_lock(store, monkeypatch):
+    writer = create(segment_events=2, compact_after_segments=1)
+    old = writer.upsert("milk", id="one")
+    # Only checkpoint encoding touches the previously committed row here.
+    with pause_first_call(monkeypatch, Row, "dump", lambda row: row.info == old) as gate:
+        pool, started, _ = gate
+        trigger = pool.submit(writer.upsert, "tea", id="two")
+        assert started.wait(timeout=10)
+        second = trigger.result(timeout=5)
+        assert pool.submit(writer.delete, "one").result(timeout=5)
+        assert pool.submit(writer.list).result(timeout=5) == [second]
+    writer.wait_for_background(timeout=10)
+    assert create().list() == [second]
+
+
+@pytest.mark.parametrize("stage", ["put", "append", "delete"])
+def test_manual_compaction_waits_without_locking_out_other_calls(store, monkeypatch, stage):
+    writer = create(segment_events=2, compact_after_segments=10)
+    writer.upsert("tea", id="one")
+    second = writer.upsert("milk", id="two")
+    assert writer.delete("one")
+    paths = {"put": "/snapshots/", "append": "/manifest", "delete": "/segments/"}
+    with pause_first_call(monkeypatch, store, stage, lambda key: paths[stage] in key) as gate:
+        pool, started, _ = gate
+        compacted = pool.submit(writer.compact)
+        assert started.wait(timeout=10)
+        assert not compacted.done()
+        next_row = pool.submit(writer.upsert, "coffee", id="next").result(timeout=5)
+        assert pool.submit(writer.list).result(timeout=5) == [next_row, second]
+    assert compacted.result(timeout=5)
+    assert create().list() == [next_row, second]
+
+
+@pytest.mark.parametrize("stage", ["save", "put"])
+def test_native_snapshot_does_not_block_search_or_updates(store, monkeypatch, stage):
+    agent = create()
+    old = agent.upsert("绿茶", id="one")
+    target = Index if stage == "save" else store
+    with pause_first_call(monkeypatch, target, stage,
+                          lambda key: stage == "save" or key.endswith("/index.vsag")) as gate:
+        pool, started, _ = gate
+        hits = pool.submit(agent.search, "绿茶")
+        assert started.wait(timeout=10)
+        assert hits.result(timeout=5) == [dict(old, score=1.0)]
+        updated = pool.submit(agent.upsert, "coffee", id="one").result(timeout=5)
+        assert pool.submit(agent.get, "one").result(timeout=5) == updated
+    agent.wait_for_background(timeout=10)
+    # The late upload belongs to the old digest, so it cannot serve the new row.
+    assert create().search("绿茶") == [dict(updated, score=0.0)]
+
+
+def test_cold_start_and_native_snapshot_recovery(store, monkeypatch):
+    agent = create()
+    assert agent.search("empty") == []
+    assert agent.get("missing") is None
+    assert agent.list() == [] and not agent.delete("missing")
+    assert store.objects == {}
+    first = agent.upsert("绿茶", metadata={"topic": "饮料", "notes": ["\n", None]})
+    second = agent.upsert("coffee", id="coffee")
+    assert first["id"] and second["id"] == "coffee"
+    # No search, flush or close is required to make a write durable.
+    embed = Mock(return_value=[1, 0])
+    restarted = create(embed)
+    assert restarted.get(first["id"]) == first
+    assert restarted.list() == [second, first]
+    assert restarted.list(offset=1, limit=1) == [first]
+    assert restarted.list(offset=2) == []
+    embed.assert_not_called()
+    assert restarted.search("tea") == [dict(first, score=1.0), dict(second, score=0.0)]
+    embed.assert_called_once_with("tea")
+    restarted.wait_for_background(timeout=10)
+    monkeypatch.setattr(Index, "build", Mock(side_effect=AssertionError("unexpected rebuild")))
+    assert create().search("coffee", 1) == [dict(second, score=1.0)]
+
+
+def test_restart_reads_only_latest_snapshot_and_subsequent_segments(store):
+    writer = create(segment_events=2, compact_after_segments=2)
+    first = writer.upsert("绿茶", id="keep", metadata={"tags": ["偏好", "饮料"]})
+    writer.upsert("coffee", id="obsolete")
+    writer.upsert("milk", id="change")
+    writer.upsert("tea", id="remove")
+    writer.wait_for_background(timeout=10)
+    (previous,) = (key for key in store.objects if "/snapshots/" in key)
+    (retired,) = (key for key in store.objects if "/segments/" in key)
+
+    assert writer.delete("obsolete")
+    writer.upsert("milk", id="temporary")
+    second = writer.upsert("tea", id="second")
+    assert writer.delete("temporary")
+    writer.wait_for_background(timeout=10)
+    assert previous not in store.objects and retired not in store.objects
+    (latest,) = (key for key in store.objects if "/snapshots/" in key)
+    (manifest,) = (key for key in store.objects if key.endswith("/manifest"))
+    assert store.size(manifest) == 2 * 65
+
+    # Leave one sealed segment and a partial active segment after the second snapshot.
+    changed = writer.upsert("coffee", id="change")
+    assert writer.delete("remove")
+    third = writer.upsert("milk", id="third")
+    deltas = {key for key in store.objects if "/segments/" in key}
+    assert len(deltas) == 2
+
+    store.reads.clear()
+    embed = Mock(return_value=[1, 0])
+    restored = create(embed)
+    assert restored.list() == [third, changed, second, first]
+    assert store.reads[:2] == [(manifest, -65), (latest, 0)]
+    assert len(store.reads) == 4
+    assert {key for key, _ in store.reads[2:]} == deltas
+    assert restored.get("keep") == first
+    assert restored.get("obsolete") is None and restored.get("remove") is None
+    embed.assert_not_called()
+    assert restored.search("tea", k=1) == [dict(first, score=1.0)]
+    embed.assert_called_once_with("tea")
+
+
+def test_rollover_and_compaction_counters_survive_short_lived_writers(store):
+    options = {"segment_events": 2, "compact_after_segments": 2}
+    expected = []
+    for i in range(4):
+        writer = create(**options)
+        assert writer.list() == expected
+        assert not any("/snapshots/" in key for key in store.objects)
+        expected.insert(0, writer.upsert("milk", id=str(i)))
+        writer.wait_for_background(timeout=10)
+    assert any("/snapshots/" in key for key in store.objects)
+    assert create().list() == expected
+
+
+def test_byte_rollover_preserves_empty_collection_model_and_dimension(store):
+    writer = create(segment_bytes=1, compact_after_segments=2)
+    writer.upsert("coffee", id="one")
+    assert writer.delete("one")
+    writer.wait_for_background(timeout=10)
+    assert any("/snapshots/" in key for key in store.objects)
+    assert create().list() == []
+    with pytest.raises(RuntimeError, match="model"):
+        create(model="other").list()
+    with pytest.raises(ValueError, match="dimension"):
+        create(lambda text: [1, 2, 3]).upsert("milk")
+    added = create().upsert("绿茶", id="one")
+    assert create().list() == [added]
+
+
+def test_warm_reader_catches_up_across_multiple_compactions(store):
+    writer = create(segment_events=2, compact_after_segments=2)
+    reader = create()
+    writer.upsert("milk", id="stale")
+    assert reader.search("milk", 1)[0]["id"] == "stale"
+    assert writer.delete("stale")
+    for i in range(7):
+        latest = writer.upsert("coffee", id="item", metadata={"revision": i})
+        writer.wait_for_background(timeout=10)
+    assert reader.list() == [latest]
+    assert reader.search("coffee", 1) == [dict(latest, score=1.0)]
+    added = reader.upsert("绿茶", id="new")
+    assert writer.list() == [added, latest]
+
+
+@pytest.mark.parametrize("options", [
+    {"segment_bytes": -1}, {"segment_events": 0}, {"compact_after_segments": True},
+])
+def test_log_limits_are_positive_integers(store, options):
+    with pytest.raises(AgentInputError):
+        create(**options)
+
+
+def test_compact_existing_v1_journal_without_reembedding(store):
+    import hashlib
+    import json
+
+    # Original on-disk format, independent of the current writer.
+    scope = hashlib.sha256(b'["default","default"]').hexdigest()
+    info = {"id": "one", "text": "tea", "metadata": {}, "created_at": "t1", "updated_at": "t1"}
+    event = {"v": 1, "model": "default", "id": "one", "op": "upsert",
+             "info": info, "vector": "AACAPwAAAAA="}
+    payload = json.dumps(event).encode()
+    checksum = hashlib.sha256(bytes.fromhex(scope) + payload).hexdigest().encode()
+    store.objects[scope + "/events"] = checksum + b" " + payload + b"\n"
+    embed = Mock(side_effect=AssertionError("unexpected embedding"))
+    agent = create(embed)
+    assert agent.compact()
+    assert not agent.compact()
+    assert create(embed).get("one") == info
+    assert create().search("绿茶")[0]["score"] == 1.0
+    embed.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["upload", "verify", "publish"])
+def test_failed_compaction_preserves_last_valid_recovery_path(store, monkeypatch, failure):
+    agent = create(segment_events=1, compact_after_segments=1)
+    first = agent.upsert("tea", id="one")
+    agent.wait_for_background(timeout=10)
+    before = store.objects.copy()
+    put, append = store.put, store.append
+
+    def fail_upload(key, data):
+        if failure == "upload":
+            raise OSError("offline")
+        put(key, data[:-1] if failure == "verify" else data)
+
+    def fail_manifest(key, position, data):
+        if key.endswith("/manifest") and failure == "publish":
+            raise OSError("offline")
+        append(key, position, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "put", fail_upload)
+        patch.setattr(store, "append", fail_manifest)
+        with pytest.warns(RuntimeWarning, match="OSS memory snapshot"):
+            second = agent.upsert("coffee", id="two")
+            with pytest.raises(RuntimeError, match="OSS memory snapshot"):
+                agent.wait_for_background(timeout=10)
+    for key, data in before.items():
+        assert store.objects[key].startswith(data)
+    restored = create()
+    assert restored.list() == [second, first]
+    assert agent.compact()
+    assert create().list() == [second, first]
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_failed_rotation_does_not_fail_committed_write_under_werror(store, monkeypatch, caplog):
+    writer = create(segment_events=1)
+    append = store.append
+
+    def unavailable(key, position, data):
+        if "/segments/" in key:
+            raise OSError("offline")
+        append(key, position, data)
+
+    monkeypatch.setattr(store, "append", unavailable)
+    row = writer.upsert("milk", id="one")
+    assert "maintenance deferred" in caplog.text
+    assert create().get("one") == row
+
+
+def test_lost_seal_ack_cannot_delete_a_published_successor(store, monkeypatch):
+    a, b = create(segment_events=1, compact_after_segments=1), create()
+    append = store.append
+
+    def lose_ack(key, position, data):
+        append(key, position, data)
+        if b'"op":"seal"' in data:
+            monkeypatch.setattr(store, "append", append)
+            assert b.compact()
+            b.upsert("coffee", id="two")
+            # The SDK retries after the previous segment has already been reclaimed.
+            append(key, position, data)
+
+    monkeypatch.setattr(store, "append", lose_ack)
+    with pytest.warns(RuntimeWarning, match="maintenance deferred"):
+        a.upsert("tea", id="one")
+    assert [row["id"] for row in create().list()] == ["two", "one"]
+    assert a.list() == b.list()
+
+
+def test_competing_publishers_cannot_regress_manifest(store, monkeypatch):
+    a, b = create(), create()
+    a.upsert("tea", id="one")
+    append = store.append
+
+    def race(key, position, data):
+        if key.endswith("/manifest"):
+            monkeypatch.setattr(store, "append", append)
+            b.upsert("milk", id="two")
+            assert b.compact()
+        append(key, position, data)
+
+    monkeypatch.setattr(store, "append", race)
+    with pytest.raises(WriteConflict):
+        a.compact()
+    assert [row["id"] for row in create().list()] == ["two", "one"]
+    assert a.list() == b.list()
+    assert sum("/snapshots/" in key for key in store.objects) == 1
+
+
+def test_late_automatic_publisher_follows_newer_manifest_and_keeps_tail(store, monkeypatch):
+    writer = create(segment_events=2, compact_after_segments=1)
+    other = create()
+    old = writer.upsert("milk", id="one")
+    with pause_first_call(monkeypatch, store, "put", lambda key: "/snapshots/" in key) as gate:
+        _, started, _ = gate
+        second = writer.upsert("tea", id="two")
+        assert started.wait(timeout=10)
+        assert other.delete("one")
+        assert other.compact()
+        third = writer.upsert("coffee", id="three")
+    writer.wait_for_background(timeout=10)
+    assert writer.list() == [third, second] == create().list()
+    assert writer.get(old["id"]) is None
+    assert writer.compact()
+    assert create().list() == [third, second]
+
+
+@pytest.mark.parametrize("line", [b"?" * 65, b"0" * 64 + b"\n"])
+def test_inconsistent_ack_check_never_deletes_live_snapshot(store, monkeypatch, line):
+    writer = create()
+    saved = writer.upsert("tea", id="one")
+    append = store.append
+
+    def lose_ack(key, position, data):
+        append(key, position, data)
+        if key.endswith("/manifest"):
+            patch.setattr(store, "tail", lambda *args: (line, 65))
+            raise TimeoutError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "append", lose_ack)
+        with pytest.raises(RuntimeError, match="manifest"):
+            writer.compact()
+    assert create().list() == [saved]
+
+
+def test_lost_ack_after_second_publisher_retires_only_original_prefix(store, monkeypatch):
+    writer, other = create(segment_events=1), create()
+    first = writer.upsert("tea", id="one")
+    second = writer.upsert("milk", id="two")
+    append = store.append
+    tail = []
+
+    def advance_manifest(key, position, data):
+        append(key, position, data)
+        if key.endswith("/manifest"):
+            monkeypatch.setattr(store, "append", append)
+            assert other.delete("one")
+            assert other.compact()
+            tail.append(other.upsert("coffee", id="three"))
+            raise TimeoutError()
+
+    monkeypatch.setattr(store, "append", advance_manifest)
+    assert writer.compact()
+    assert create().list() == [tail[0], second] == writer.list()
+    assert writer.get(first["id"]) is None
+    assert sum("/segments/" in key for key in store.objects) == 1
+    assert sum("/snapshots/" in key for key in store.objects) == 1
+    assert next(data for key, data in store.objects.items() if key.endswith("/events")) == b"compacted\n"
+
+
+def test_cleanup_failure_and_lost_manifest_ack_are_recoverable(store, monkeypatch):
+    agent = create(segment_events=1, compact_after_segments=2)
+    first = agent.upsert("tea", id="one")
+    append = store.append
+
+    def lose_ack(key, position, data):
+        append(key, position, data)
+        if key.endswith("/manifest"):
+            raise TimeoutError()
+
+    monkeypatch.setattr(store, "append", lose_ack)
+    monkeypatch.setattr(store, "delete", Mock(side_effect=PermissionError()))
+    with pytest.warns(RuntimeWarning, match="retire"):
+        second = agent.upsert("milk", id="two")
+        agent.wait_for_background(timeout=10)
+    store.reads.clear()
+    assert create().list() == [second, first]
+    assert len(store.reads) == 3
+
+
+@pytest.mark.parametrize("part", ["manifest", "snapshot", "segment"])
+def test_broken_recovery_chain_never_reinitializes(store, part):
+    agent = create(segment_events=1, compact_after_segments=1)
+    agent.upsert("tea", id="one")
+    agent.wait_for_background(timeout=10)
+    key, = (key for key in store.objects if f"/{part}" in key)
+    if part == "snapshot":
+        store.objects[key] = store.objects[key][:-1]
+    else:
+        del store.objects[key]
+    before = store.objects.copy()
+    with pytest.raises(RuntimeError, match="journal|snapshot"):
+        create().upsert("milk")
+    assert store.objects == before
+
+
+def test_compaction_between_manifest_and_snapshot_read(store, monkeypatch):
+    writer = create(segment_events=1, compact_after_segments=1)
+    writer.upsert("milk", id="one")
+    writer.wait_for_background(timeout=10)
+    get = store.get
+
+    def retire_during_read(key, offset=0):
+        if "/snapshots/" in key:
+            monkeypatch.setattr(store, "get", get)
+            writer.upsert("tea", id="one")
+            writer.wait_for_background(timeout=10)
+        return get(key, offset)
+
+    monkeypatch.setattr(store, "get", retire_during_read)
+    assert create().get("one")["text"] == "tea"
+
+
+def test_upsert_is_detached_idempotent_and_ordered(store):
+    vector = np.array([1, 0], dtype=np.float32)
+    embed = Mock(return_value=vector)
+    agent = create(embed)
+    metadata = {"a": [1]}
+    record = agent.upsert("绿茶", id="A", metadata=metadata)
+    metadata["a"].append(2)
+    record["metadata"].clear()
+    vector[:] = [0, 1]
+    stored = agent.get("A")
+    assert stored["metadata"] == {"a": [1]}
+    original = store.objects.copy()
+    assert agent.upsert("绿茶", id="A", metadata=stored["metadata"]) == stored
+    assert store.objects == original
+    agent.upsert("绿茶", id="A", metadata={"a": 2})
+    embed.assert_called_once()
+    agent.upsert("coffee", id="B")
+    assert agent.search("coffee", 1)[0]["id"] == "B"
+    changed = agent.upsert("coffee", id="A")
+    assert changed["created_at"] == stored["created_at"]
+    assert changed["metadata"] == {}
+    assert create().list()[0] == changed
+    hits = agent.search("coffee")
+    hits[0]["metadata"]["modified"] = True
+    assert all(row["metadata"] == {} for row in agent.list())
+
+
+def test_filter_applies_before_top_k_and_deletion_survives_restart(store):
+    agent = create()
+    agent.upsert("绿茶", id="one", metadata={"tag": None})
+    agent.upsert("coffee", id="two")
+    milk = agent.upsert("milk", id="three", metadata={"tag": "cold"})
+    assert agent.search("绿茶", 1, where={"tag": "cold"}) == [dict(milk, score=-1.0)]
+    assert len(agent.search("coffee", where={"tag": None})) == 1
+    assert agent.search("tea", where={"tag": "none"}) == []
+    assert agent.delete("one") and not agent.delete("one")
+    assert create().get("one") is None
+    assert agent.search("绿茶", 1)[0]["id"] == "two"
+    assert agent.delete("two") and agent.delete("three")
+    assert create().search("empty") == []
+    assert create().upsert("绿茶", id="one")["id"] == "one"
+
+
+def test_json_types_survive_updates_and_filtering(store):
+    agent = create()
+    agent.upsert("tea", id="one", metadata={"tag": True})
+    agent.upsert("tea", id="one", metadata={"tag": 1})
+    assert type(create().get("one")["metadata"]["tag"]) is int
+    assert not agent.search("tea", where={"tag": True})
+
+
+def test_scope_isolation_and_model_guard(store):
+    a = create(user_id="a/b", agent_id="c")
+    b = create(user_id="a", agent_id="b/c")
+    c = create(user_id="a/b", agent_id="d")
+    a.upsert("绿茶", id="x")
+    b.upsert("milk", id="x")
+    assert c.get("x") is None
+    assert b.search("绿茶")[0]["text"] == "milk"
+    assert a.search("绿茶")[0]["text"] == "绿茶"
+    a.wait_for_background(timeout=10)
+    b.wait_for_background(timeout=10)
+    assert all("a/b" not in key for key in store.objects)
+    with pytest.raises(RuntimeError, match="model"):
+        create(user_id="a/b", agent_id="c", model="other").upsert("tea")
+
+
+def test_increments_and_concurrent_writes(store, monkeypatch):
+    a, b = create(), create()
+    a.upsert("绿茶", id="one")
+    assert b.search("绿茶")[0]["id"] == "one"
+    b.wait_for_background(timeout=10)
+    key = next(key for key in store.objects if key.endswith("/events"))
+    size = store.size(key)
+    a.upsert("coffee", id="one")
+    assert b.search("绿茶")[0]["score"] == 0.0
+    assert (key, size) in store.reads
+    append = store.append
+
+    def race(key, position, data):
+        monkeypatch.setattr(store, "append", append)
+        a.upsert("milk", id="two")
+        append(key, position, data)
+
+    monkeypatch.setattr(store, "append", race)
+    with pytest.raises(WriteConflict):
+        b.delete("one")
+    assert [row["id"] for row in b.list()] == ["two", "one"]
+    assert b.delete("one")
+    assert a.get("one") is None
+
+
+def test_lost_append_ack_and_failed_write(store, monkeypatch):
+    agent = create()
+    agent.upsert("coffee", id="one")
+    append = store.append
+
+    def duplicate(*args):
+        append(*args)
+        append(*args)
+
+    monkeypatch.setattr(store, "append", duplicate)
+    agent.upsert("绿茶", id="two")
+    assert len(create().list()) == 2
+    monkeypatch.setattr(store, "append", Mock(side_effect=OSError("offline")))
+    with pytest.raises(OSError, match="offline"):
+        agent.upsert("milk", id="one")
+    with pytest.raises(OSError, match="offline"):
+        agent.delete("one")
+    assert agent.get("one") == create().get("one")
+    assert agent.get("one")["text"] == "coffee"
+
+
+def test_journal_damage_fails_closed(store):
+    agent = create()
+    agent.upsert("绿茶")
+    key, data = next(iter(store.objects.items()))
+    for invalid in (b"", data[:-1], data.replace(b"upsert", b"delete"), data + data):
+        store.objects[key] = invalid
+        with pytest.raises(RuntimeError, match="journal"):
+            create().upsert("tea")
+        assert store.objects[key] == invalid
+    del store.objects[key]
+    with pytest.raises(RuntimeError, match="disappeared"):
+        agent.list()
+
+
+def test_stale_or_corrupt_snapshot_rebuilt_without_reembedding(store, monkeypatch):
+    agent = create()
+    agent.upsert("coffee", id="one")
+    agent.search("tea")
+    agent.wait_for_background(timeout=10)
+    key = next(key for key in store.objects if key.endswith("/index.vsag"))
+    agent.upsert("绿茶", id="one")
+    query = Mock(return_value=[1, 0])
+    restored = create(query)
+    assert restored.search("tea")[0]["score"] == 1.0
+    query.assert_called_once_with("tea")
+    restored.wait_for_background(timeout=10)
+    store.objects[key] = store.objects[key][:-1]
+    monkeypatch.setattr(store, "put", Mock(side_effect=OSError("offline")))
+    restarted = create()
+    with pytest.warns(RuntimeWarning, match="VSAG snapshot"):
+        assert restarted.search("绿茶")[0]["score"] == 1.0
+        with pytest.raises(RuntimeError, match="VSAG snapshot"):
+            restarted.wait_for_background(timeout=10)
+
+
+def test_failed_native_load_rebuilds_in_fresh_index(store, monkeypatch):
+    agent = create()
+    agent.upsert("tea")
+    expected = agent.search("绿茶")
+    agent.wait_for_background(timeout=10)
+    load = Index.load
+
+    def load_then_fail(index, path):
+        load(index, path)
+        raise RuntimeError("snapshot incompatible")
+
+    monkeypatch.setattr(Index, "load", load_then_fail)
+    with pytest.warns(RuntimeWarning, match="snapshot read failed"):
+        assert create().search("绿茶") == expected
+
+
+@pytest.mark.parametrize("vector", [
+    [], [[1]], [0, 0], ["1", "2"], [True], [np.nan], [np.inf], [1e100], [1, 2, 3],
+])
+def test_invalid_embeddings_cannot_change_state(store, vector):
+    create().upsert("tea", id="one")
+    original = store.objects.copy()
+    agent = create(lambda text: vector)
+    with pytest.raises(ValueError):
+        agent.upsert("milk", id="one")
+    with pytest.raises(ValueError):
+        agent.search("coffee")
+    assert store.objects == original
+
+
+@pytest.mark.parametrize("operation", [
+    lambda a: a.upsert(" "),
+    lambda a: a.upsert("\ud800"),
+    lambda a: a.upsert("milk", id="../foo"),
+    lambda a: a.upsert("milk", metadata={"bad": np.nan}),
+    lambda a: a.upsert("milk", metadata={1: "key"}),
+    lambda a: a.delete(""),
+    lambda a: a.list(offset=-1),
+    lambda a: a.search("tea", k=True),
+    lambda a: a.search("tea", k=0),
+    lambda a: a.search("tea", where=[]),
+])
+def test_invalid_input_has_no_side_effects(store, operation):
+    embed = Mock()
+    with pytest.raises(AgentInputError):
+        operation(create(embed))
+    embed.assert_not_called()
+    assert not store.reads and not store.objects
