@@ -1,7 +1,7 @@
 # RaBitQ x+y Split
 
 RaBitQ x+y split 是 HGraph 面向低比特底库码的存储与搜索模式。每条向量拆成
-两条记录：
+两条记录，低位搜索分阶段读取这两条记录。
 
 - 图遍历和 lower-bound 过滤只读取 `x` 个 filter bits。
 - 只有进入重排的候选才读取 `y` 个 supplement bits。
@@ -44,6 +44,8 @@ RaBitQ x+y split 是 HGraph 面向低比特底库码的存储与搜索模式。�
 | `rabitq_bits_per_dim_precise` | `y`，重排时额外读取的 supplement bit 数。 |
 | `rabitq_bits_per_dim_query` | split storage 必须使用 `32`。 |
 | `rabitq_error_rate` | lower-bound 误差项的默认正数倍率。 |
+| `fast_encode_rabitq` | 默认 `true`，先用 CAQ 选择完整的 `x+y` 位码，再拆成两段。设为 `false` 可切回原有 RaBitQ 编码器。 |
+| `fast_encode_rabitq_rounds` | CAQ 最多微调的轮数，取值 1 到 32，默认 6。若一轮没有坐标变化则提前结束。 |
 | `use_reorder` | 建议设为 `true`，使用 `x+y` 距离排序候选。 |
 
 参数约束为：
@@ -80,6 +82,28 @@ x + y <= 8
 和 `enable_reorder: true`。要让路由选中的 MCI 使用该模式，还需开启 `use_mci`
 和 `mci_use_memory_quantization`。关闭 `enable_reorder` 时，两条路径都返回 x-bit
 距离。显式选中的精确暴力扫描仍使用其配置的完整精度存储。
+
+## 增量 Add
+
+在 1.0 中，split RaBitQ 设置 `store_raw_vector: false` 后仍可增量 `Add()`。
+从空索引逐条写入时，建议先选取有代表性的样本调用 `Train(sample)`，
+再逐条调用 `Add()`。训练不会插入数据，样本中需要入库的向量也要逐条添加。
+
+未保留原始向量时，HGraph 用两个点的完整 `x+y` 量化码计算点对距离。
+例如，`3+5` 使用每维全部 8 位。即使查询只在重排时读取补充码，写入时也可能读取
+磁盘上的补充码。设置 `store_raw_vector: true` 后，HGraph 仍用原始向量计算
+这些距离。普通非 split RaBitQ 未配置独立精排存储时，向非空索引追加数据
+仍需保留原始向量。
+
+启用 MCI 时，符合条件的内存 Split 单条写入自动复用底层插图裁边前的候选。
+过滤无效点和重复项后若候选不足，MCI 回退到独立 KNN 搜索。局部极大团仍在
+选出的完整候选池内、同一半径下扩展。
+
+如需加速插图，可在 `index_param` 中设置 `mci_rabitq_scalar_cache` 为 `true`，
+默认值为 `false`。该选项在候选复用路径上使用新点和旧点的完整整数码执行插图
+搜索与裁边，可能改变图边和团成员，建议复测检索质量。普通查询仍读打包后的码。
+缓存按需分配，每个点每个编码维度约占一字节，另有元数据开销。缓存不写入快照，
+重载后从空缓存开始，调用 `SetImmutable()` 后释放。
 
 ## 搜索流程
 
@@ -345,6 +369,17 @@ x/y bit 数和 query bits。修改编码参数需要重建索引；只调整搜�
 | SIMD dispatch | `src/simd/rabitq_simd.cpp` |
 | AVX2 / AVX512 lookup kernel | `src/simd/avx2.cpp`、`src/simd/avx512.cpp` |
 | 内存/磁盘/混合 IO 示例 | `examples/cpp/323_index_hgraph_rabitq_split.cpp` |
+
+## 合并 HGraph 分片
+
+用同一个已训练的 Split 索引调用 `ExportModel()`，创建空分片和空的目标索引。
+向各分片写入数据，并为每个 `MergeUnit` 提供标签映射函数。
+位数相同的两个模型仍可能使用不同的质心和旋转矩阵。
+
+Split 合并按物理行顺序复制编码、标签和图边，要求 HGraph 布局兼容且行号连续。
+如果任一分片或目标索引独立存储原始向量、含有删除标记、启用重复向量跟踪，
+或带有额外信息、属性或来源 ID，`Merge()` 会在复制任何分片之前返回
+`INVALID_ARGUMENT`。这些场景可以用仍然有效的原始数据重新构建目标索引。
 
 ## 使用注意
 

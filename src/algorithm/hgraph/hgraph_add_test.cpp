@@ -599,6 +599,110 @@ TEST_CASE("HGraph Add exact duplicate keeps duplicate label searchable",
                       duplicate_id[0]) != restored_returned_ids.end());
 }
 
+TEST_CASE("HGraph can extend a split RaBitQ build without keeping raw vectors",
+          "[ut][hgraph][add][rabitq_pair]") {
+    BlockSizeLimitGuard block_size(512 * 1024);
+    constexpr int64_t dim = 64;
+    const bool split = GENERATE(false, true);
+    auto params = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "rabitq",
+        "rabitq_bits_per_dim_base": 3,
+        "store_raw_vector": false,
+        "graph_type": "nsw",
+        "max_degree": 8,
+        "ef_construction": 32,
+        "build_thread_count": 1
+    })");
+    if (split) {
+        params["precise_quantization_type"].SetString("rabitq");
+        params["rabitq_bits_per_dim_precise"].SetInt(5);
+        params["use_reorder"].SetBool(true);
+    }
+    auto index = MakeHGraphIndex(params, MakeCommonParam(dim));
+    std::vector<int64_t> ids{0, 1, 2, 3};
+    std::vector<float> vectors(ids.size() * dim, 0.0F);
+    for (uint64_t i = 0; i < ids.size(); ++i) {
+        vectors[i * dim + i] = 1.0F;
+    }
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, ids.size())).has_value());
+    std::vector<int64_t> extra_ids{4, 5};
+    std::vector<float> extra(2 * dim, 0.0F);
+    extra[4] = 1.0F;
+    extra[dim + 5] = 1.0F;
+    auto added = index->Add(MakeFloatDataset(extra, extra_ids, dim, extra_ids.size()));
+    if (split) {
+        REQUIRE(added.has_value());
+        REQUIRE(added.value().empty());
+        REQUIRE(index->GetNumElements() == 6);
+    } else {
+        REQUIRE_FALSE(added.has_value());
+        REQUIRE(added.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(index->GetNumElements() == 4);
+    }
+}
+
+TEST_CASE("HGraph uncached split Add pins candidate records against UpdateVector",
+          "[ut][hgraph][add][concurrent][rabitq_pair][split_update]") {
+    BlockSizeLimitGuard blocks(512ULL * 1024);
+    constexpr int64_t dim = 64;
+    auto common = MakeCommonParam(dim);
+    auto pool = std::make_shared<PausedAddPool>();
+    common.thread_pool_ = std::make_shared<vsag::SafeThreadPool>(pool);
+    auto params = vsag::JsonType::Parse(R"({
+        "base_quantization_type": "rabitq",
+        "precise_quantization_type": "rabitq",
+        "rabitq_bits_per_dim_base": 3,
+        "rabitq_bits_per_dim_precise": 5,
+        "store_raw_vector": false,
+        "use_reorder": true,
+        "graph_type": "nsw",
+        "max_degree": 8,
+        "ef_construction": 32,
+        "build_thread_count": 4,
+        "mci_mcs": 4,
+        "mci_rabitq_scalar_cache": false
+    })");
+    params["use_mci"].SetBool(GENERATE(false, true));
+    auto index = MakeHGraphIndex(params, common);
+    std::vector<int64_t> ids{0, 1, 2, 3};
+    std::vector<float> vectors(ids.size() * dim, 0.0F);
+    for (uint64_t i = 0; i < ids.size(); ++i) {
+        vectors[i * dim + i] = 1.0F;
+    }
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, ids.size())).has_value());
+
+    // Pause after ID reservation, while a worker still needs to probe and prune.
+    pool->Arm();
+    auto reached = pool->Reached();
+    std::vector<float> extra(dim, 0.0F);
+    extra[4] = 1.0F;
+    std::vector<int64_t> extra_ids{4};
+    auto add = std::async(std::launch::async,
+                          [&]() { return index->Add(MakeFloatDataset(extra, extra_ids, dim, 1)); });
+    const auto paused = reached.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    std::vector<float> changed(dim, 0.0F);
+    changed[5] = 1.0F;
+    std::promise<void> updating;
+    auto started = updating.get_future();
+    auto update = std::async(std::launch::async, [&]() {
+        updating.set_value();
+        return index->UpdateVector(ids[0], MakeFloatDataset(changed, ids, dim, 1), true);
+    });
+    started.wait();
+    const auto blocked =
+        update.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+    pool->Release();
+    auto added = add.get();
+    auto updated = update.get();
+    REQUIRE(paused);
+    REQUIRE(blocked);
+    REQUIRE(added.has_value());
+    REQUIRE(added.value().empty());
+    REQUIRE(updated.has_value());
+    REQUIRE(updated.value());
+    REQUIRE(index->GetNumElements() == 5);
+}
+
 TEST_CASE("HGraph RabitQ Build exact duplicate with temporary read codes",
           "[ut][hgraph][duplicate][add]") {
     BlockSizeLimitGuard default_block_size(512 * 1024);

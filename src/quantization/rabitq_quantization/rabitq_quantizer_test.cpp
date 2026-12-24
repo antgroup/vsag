@@ -15,6 +15,9 @@
 
 #include "rabitq_quantizer.h"
 
+#include <algorithm>
+#include <catch2/benchmark/catch_benchmark.hpp>
+#include <catch2/catch_approx.hpp>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -97,6 +100,394 @@ TEST_CASE("Extend RaBitQ Basic Test", "[ut][RaBitQuantizer]") {
         auto dist = quantizer.ComputeDist(*computer, base_code.data());
         REQUIRE(std::abs(dist) <= 1e-3);
     }
+}
+
+TEST_CASE("RaBitQ split pair distances use every plane and ignore padding",
+          "[ut][RaBitQuantizer][rabitq_pair]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    const uint64_t dim = GENERATE(7, 64, 65, 960);
+    for (uint32_t bits = 1; bits <= 8; ++bits) {
+        for (uint32_t filter = 1; filter <= bits; ++filter) {
+            CAPTURE(dim, bits, filter);
+            RaBitQuantizer<> quantizer(dim,
+                                       dim,
+                                       32,
+                                       bits,
+                                       true,
+                                       false,
+                                       allocator.get(),
+                                       RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                       RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                       filter);
+            // Compute the reference directly on the scalar coordinates before packing.
+            const auto mask = (1U << bits) - 1U;
+            std::vector<uint8_t> a(dim), b(dim);
+            double dot = 0.0;
+            double aa = 0.0;
+            double bb = 0.0;
+            for (uint64_t d = 0; d < dim; ++d) {
+                a[d] = (37 * d + 21) & mask;
+                b[d] = (13 * d * d + d / 3) & mask;
+                const double x = a[d] - 0.5 * mask;
+                const double y = b[d] - 0.5 * mask;
+                dot += x * y;
+                aa += x * x;
+                bb += y * y;
+            }
+            auto pack = [&](const auto& scalar, float norm_code, float norm) {
+                std::vector<uint8_t> code(quantizer.GetCodeSize());
+                quantizer.PackIntoPlanes(scalar.data(), code.data());
+                auto* meta = code.data() + quantizer.CodeMetaOffset();
+                if (bits != 1) {
+                    std::memcpy(meta, &norm_code, sizeof(float));
+                    meta += sizeof(float);
+                }
+                std::memcpy(meta, &norm, sizeof(float));
+                return code;
+            };
+            auto left = pack(a, std::sqrt(aa), 2.0F);
+            auto right = pack(b, std::sqrt(bb), 3.0F);
+            const double expected = 13.0 - 12.0 * dot / std::sqrt(aa * bb);
+            const float distance = quantizer.Compute(left.data(), right.data());
+            REQUIRE(std::abs(distance - expected) < 1e-5);
+            REQUIRE(quantizer.Compute(right.data(), left.data()) == distance);
+            REQUIRE(std::abs(quantizer.Compute(left.data(), left.data())) < 1e-5F);
+            if (dim % 8 != 0) {
+                left[dim / 8] |= static_cast<uint8_t>(0xffU << (dim % 8));
+                REQUIRE(quantizer.Compute(left.data(), right.data()) == distance);
+            }
+        }
+    }
+}
+
+TEST_CASE("RaBitQ split distances match decoded coordinates and include MRQ residuals",
+          "[ut][RaBitQuantizer][rabitq_pair]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    const auto version = RaBitQuantizerParameter::RABITQ_VERSION_SPLIT;
+    RaBitQuantizer<> split(dim, dim, 32, 8, true, false, allocator.get(), version, 1.9F, 3);
+    auto data = fixtures::generate_vectors(16, dim);
+    REQUIRE(split.Train(data.data(), 16));
+    std::vector<uint8_t> a(split.GetCodeSize()), b(a.size());
+    REQUIRE(split.EncodeOne(data.data(), a.data()));
+    REQUIRE(split.EncodeOne(data.data() + dim, b.data()));
+    std::vector<float> x(dim), y(dim);
+    REQUIRE(split.DecodeOne(a.data(), x.data()));
+    REQUIRE(split.DecodeOne(b.data(), y.data()));
+    double decoded = 0;
+    for (uint64_t i = 0; i < dim; ++i) {
+        const double delta = x[i] - y[i];
+        decoded += delta * delta;
+    }
+    REQUIRE(split.Compute(a.data(), b.data()) == Catch::Approx(decoded).epsilon(1e-5));
+
+    RaBitQuantizer<> mrq(dim, dim / 2, 32, 8, true, true, allocator.get(), version, 1.9F, 3);
+    // For zero projected norms, only the two stored squared residuals contribute.
+    std::vector<uint8_t> left(mrq.GetCodeSize()), right(left.size());
+    const float lhs = 2.0F;
+    const float rhs = 3.0F;
+    // MRQ follows the scalar norm, residual norm and error, before the split error fields.
+    const auto offset = mrq.CodeMetaOffset() + 3 * sizeof(float);
+    std::memcpy(left.data() + offset, &lhs, sizeof(float));
+    std::memcpy(right.data() + offset, &rhs, sizeof(float));
+    REQUIRE(mrq.Compute(left.data(), right.data()) == lhs + rhs);
+}
+
+TEST_CASE("RaBitQ split pair distances convert norms for IP and cosine",
+          "[ut][RaBitQuantizer][rabitq_pair]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    constexpr uint64_t dim = 64;
+    std::vector<float> vectors(4 * dim, 0.0F);
+    vectors[0] = 2.0F;
+    vectors[dim] = -3.0F;
+    vectors[2 * dim] = 1.0F;
+    // With a zero centroid the reconstructed norms remain 2 and 3. Compute the
+    // reference from the quantized directions, including rounding after rotation.
+    auto check = [&](auto& quantizer, double divisor) {
+        REQUIRE(quantizer.Train(vectors.data(), 4));
+        std::vector<uint8_t> a(quantizer.GetCodeSize()), b(a.size()), zero(a.size());
+        REQUIRE(quantizer.EncodeOne(vectors.data(), a.data()));
+        REQUIRE(quantizer.EncodeOne(vectors.data() + dim, b.data()));
+        REQUIRE(quantizer.EncodeOne(vectors.data() + 3 * dim, zero.data()));
+        std::vector<float> x(dim), y(dim);
+        REQUIRE(quantizer.DecodeOne(a.data(), x.data()));
+        REQUIRE(quantizer.DecodeOne(b.data(), y.data()));
+        double dot = 0;
+        for (uint64_t i = 0; i < dim; ++i) {
+            dot += static_cast<double>(x[i]) * y[i];
+        }
+        const double expected = 1.0 - dot / divisor;
+        REQUIRE(quantizer.Compute(a.data(), b.data()) == Catch::Approx(expected).margin(1e-5));
+        REQUIRE(quantizer.Compute(b.data(), a.data()) == quantizer.Compute(a.data(), b.data()));
+        REQUIRE(quantizer.Compute(zero.data(), b.data()) == 1.0F);
+        REQUIRE(quantizer.Compute(a.data(), zero.data()) == 1.0F);
+    };
+    const auto version = RaBitQuantizerParameter::RABITQ_VERSION_SPLIT;
+    RaBitQuantizer<MetricType::METRIC_TYPE_IP> ip(
+        dim, dim, 32, 8, true, false, allocator.get(), version, 1.9F, 3);
+    RaBitQuantizer<MetricType::METRIC_TYPE_COSINE> cosine(
+        dim, dim, 32, 8, true, false, allocator.get(), version, 1.9F, 3);
+    check(ip, 1.0);
+    check(cosine, 2.0 * 3.0);
+
+    RaBitQuantizer<> standard(dim, dim, 32, 3, true, false, allocator.get());
+    std::vector<uint8_t> code(standard.GetCodeSize());
+    REQUIRE_THROWS_AS(standard.Compute(code.data(), code.data()), VsagException);
+}
+
+TEST_CASE("Fast RaBitQ coordinate adjustment", "[ut][RaBitQuantizer]") {
+    constexpr uint64_t dim = 64;
+    const uint64_t base_bits = GENERATE(2, 3, 4, 8);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    std::vector<float> data(dim);
+    for (uint64_t d = 0; d < dim; ++d) {
+        data[d] = std::sin(static_cast<float>(d) * 0.37F) +
+                  0.2F * std::cos(static_cast<float>(d) * 0.11F);
+    }
+
+    auto make_quantizer = [&](uint64_t rounds) {
+        return RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR>(
+            dim,
+            dim,
+            32,
+            base_bits,
+            false,
+            false,
+            allocator.get(),
+            RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION,
+            RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+            RaBitQuantizerParameter::DEFAULT_RABITQ_BITS_PER_DIM_FILTER,
+            true,
+            rounds);
+    };
+    auto quantizer = make_quantizer(6);
+    auto one_round_quantizer = make_quantizer(1);
+
+    std::vector<uint8_t> lvq_code(dim);
+    std::vector<uint8_t> one_round_code(dim);
+    std::vector<uint8_t> fast_code(dim);
+    float one_round_norm = 0.0F;
+    float fast_norm = 0.0F;
+
+    const uint32_t code_max = (1U << base_bits) - 1U;
+    const double center = 0.5 * static_cast<double>(code_max);
+    double max_abs = 0.0;
+    for (float value : data) {
+        max_abs = std::max(max_abs, std::fabs(static_cast<double>(value)));
+    }
+    const double delta = 2.0 * max_abs / static_cast<double>(code_max + 1U);
+    for (uint64_t d = 0; d < dim; ++d) {
+        const double scaled = (static_cast<double>(data[d]) + max_abs) / delta;
+        auto code = static_cast<int64_t>(std::floor(scaled));
+        code = std::clamp<int64_t>(code, 0, code_max);
+        lvq_code[d] = static_cast<uint8_t>(code);
+    }
+
+    auto alignment_score = [&](const std::vector<uint8_t>& code) {
+        double ip = 0.0;
+        double norm_sqr = 0.0;
+        for (uint64_t d = 0; d < dim; ++d) {
+            const double centered = static_cast<double>(code[d]) - center;
+            ip += static_cast<double>(data[d]) * centered;
+            norm_sqr += centered * centered;
+        }
+        return ip * ip / norm_sqr;
+    };
+
+    one_round_quantizer.FastEncodeRaBitQ(data.data(), one_round_code.data(), one_round_norm);
+    quantizer.FastEncodeRaBitQ(data.data(), fast_code.data(), fast_norm);
+
+    REQUIRE(alignment_score(one_round_code) + 1e-7 >= alignment_score(lvq_code));
+    REQUIRE(alignment_score(fast_code) + 1e-7 >= alignment_score(one_round_code));
+    REQUIRE(std::isfinite(fast_norm));
+    REQUIRE(fast_norm > 0.0F);
+    for (uint8_t code : fast_code) {
+        REQUIRE(code <= code_max);
+    }
+
+    double expected_norm_sqr = 0.0;
+    for (uint8_t code : fast_code) {
+        const double centered = static_cast<double>(code) - center;
+        expected_norm_sqr += centered * centered;
+    }
+    REQUIRE(fast_norm == Catch::Approx(std::sqrt(expected_norm_sqr)).epsilon(1e-6));
+}
+
+TEST_CASE("Fast RaBitQ approaches the exhaustive optimum on three coordinates",
+          "[ut][RaBitQuantizer]") {
+    constexpr uint64_t dim = 3;
+    const uint64_t base_bits = GENERATE(2, 4);
+    const std::vector<float> data = {0.73F, -0.41F, 0.19F};
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(
+        dim, dim, 32, base_bits, false, false, allocator.get());
+
+    std::vector<uint8_t> fast_code(dim);
+    float fast_norm = 0.0F;
+    quantizer.FastEncodeRaBitQ(data.data(), fast_code.data(), fast_norm);
+
+    const uint32_t levels = 1U << base_bits;
+    const double center = 0.5 * static_cast<double>(levels - 1U);
+    auto alignment_score = [&](const std::vector<uint8_t>& code) {
+        double ip = 0.0;
+        double norm_sqr = 0.0;
+        for (uint64_t d = 0; d < dim; ++d) {
+            const double centered = static_cast<double>(code[d]) - center;
+            ip += static_cast<double>(data[d]) * centered;
+            norm_sqr += centered * centered;
+        }
+        return ip * ip / norm_sqr;
+    };
+
+    double best_score = 0.0;
+    std::vector<uint8_t> candidate(dim);
+    for (uint32_t first = 0; first < levels; ++first) {
+        candidate[0] = static_cast<uint8_t>(first);
+        for (uint32_t second = 0; second < levels; ++second) {
+            candidate[1] = static_cast<uint8_t>(second);
+            for (uint32_t third = 0; third < levels; ++third) {
+                candidate[2] = static_cast<uint8_t>(third);
+                best_score = std::max(best_score, alignment_score(candidate));
+            }
+        }
+    }
+
+    REQUIRE(alignment_score(fast_code) >= best_score * 0.99);
+    REQUIRE(alignment_score(fast_code) <= best_score + 1e-10);
+    REQUIRE(std::isfinite(fast_norm));
+}
+
+TEST_CASE("Fast RaBitQ handles zero vectors and invalid rounds", "[ut][RaBitQuantizer]") {
+    constexpr uint64_t dim = 16;
+    constexpr uint64_t base_bits = 8;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(
+        dim, dim, 32, base_bits, false, false, allocator.get());
+
+    std::vector<float> data(dim, 0.0F);
+    std::vector<uint8_t> code(dim);
+    float norm = 0.0F;
+    quantizer.FastEncodeRaBitQ(data.data(), code.data(), norm);
+    REQUIRE(norm == 1.0F);
+    for (uint8_t value : code) {
+        REQUIRE(value == 127);
+    }
+
+    const auto invalid_rounds = GENERATE(0, 33);
+    REQUIRE_THROWS_AS(RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR>(
+                          dim,
+                          dim,
+                          32,
+                          base_bits,
+                          false,
+                          false,
+                          allocator.get(),
+                          RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION,
+                          RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                          RaBitQuantizerParameter::DEFAULT_RABITQ_BITS_PER_DIM_FILTER,
+                          true,
+                          invalid_rounds),
+                      VsagException);
+}
+
+TEST_CASE("Fast RaBitQ defaults and fallback share the same snapshot layout",
+          "[ut][RaBitQuantizer]") {
+    constexpr uint64_t dim = 64;
+    constexpr uint64_t count = 8;
+    const uint64_t base_bits = GENERATE(1, 4, 8);
+    const bool split = GENERATE(false, true);
+    const auto version = split ? RaBitQuantizerParameter::RABITQ_VERSION_SPLIT
+                               : RaBitQuantizerParameter::DEFAULT_RABITQ_VERSION;
+    const uint64_t filter_bits = split and base_bits > 1 ? 3 : 1;
+    CAPTURE(base_bits, split);
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    auto data = fixtures::generate_vectors(count, dim);
+    constexpr float error_rate = RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE;
+    RaBitQuantizer<> fast(
+        dim, dim, 32, base_bits, true, false, allocator.get(), version, error_rate, filter_bits);
+    RaBitQuantizer<> exact(dim,
+                           dim,
+                           32,
+                           base_bits,
+                           true,
+                           false,
+                           allocator.get(),
+                           version,
+                           error_rate,
+                           filter_bits,
+                           false);
+
+    // Load the same rotation and centroid without replacing the destination's encoding policy.
+    REQUIRE(exact.Train(data.data(), count));
+    test_serializion(exact, fast);
+    REQUIRE(fast.GetCodeSize() == exact.GetCodeSize());
+    const auto stride = fast.GetCodeSize();
+    std::vector<uint8_t> fast_batch(stride * count), exact_batch(stride * count);
+    REQUIRE(fast.EncodeBatch(data.data(), fast_batch.data(), count));
+    REQUIRE(exact.EncodeBatch(data.data(), exact_batch.data(), count));
+
+    auto computer = fast.FactoryComputer();
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto* vector = data.data() + i * dim;
+        computer->SetQuery(vector);
+        auto check = [&](auto& quantizer, const auto& batch, bool use_fast) {
+            std::vector<uint8_t> single(stride);
+            REQUIRE(quantizer.EncodeOne(vector, single.data()));
+            REQUIRE(std::memcmp(single.data(), batch.data() + i * stride, stride) == 0);
+            if (base_bits == 1) {
+                return;
+            }
+            // FP32 queries expose the same normalized coordinates as the base encoder.
+            std::vector<float> normalized(dim);
+            std::memcpy(normalized.data(), computer->buf_, dim * sizeof(float));
+            std::vector<uint8_t> scalar(dim), planes(quantizer.CodePlanesSize());
+            float norm = 0.0F;
+            if (use_fast) {
+                quantizer.FastEncodeRaBitQ(normalized.data(), scalar.data(), norm);
+            } else {
+                quantizer.EncodeExtendRaBitQ(normalized.data(), scalar.data(), norm);
+            }
+            quantizer.PackIntoPlanes(scalar.data(), planes.data());
+            REQUIRE(std::memcmp(single.data(), planes.data(), planes.size()) == 0);
+            float stored_norm = 0.0F;
+            std::memcpy(&stored_norm, single.data() + quantizer.CodeMetaOffset(), sizeof(float));
+            REQUIRE(stored_norm == Catch::Approx(norm));
+        };
+        check(fast, fast_batch, true);
+        check(exact, exact_batch, false);
+    }
+    if (base_bits == 1) {
+        REQUIRE(fast_batch == exact_batch);
+    }
+}
+
+TEST_CASE("Fast RaBitQ code selection benchmark", "[!benchmark][RaBitQuantizer]") {
+    const uint64_t dim = GENERATE(128, 768, 960, 1536);
+    const uint64_t base_bits = GENERATE(2, 4, 8);
+    CAPTURE(dim, base_bits);
+
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> quantizer(
+        dim, dim, 32, base_bits, false, false, allocator.get());
+    std::vector<float> data(dim);
+    std::vector<uint8_t> code(dim);
+    for (uint64_t d = 0; d < dim; ++d) {
+        data[d] = std::sin(static_cast<float>(d) * 0.37F) +
+                  0.2F * std::cos(static_cast<float>(d) * 0.11F);
+    }
+
+    const auto case_name = " D=" + std::to_string(dim) + " B=" + std::to_string(base_bits);
+    BENCHMARK("Exact EncodeExtendRaBitQ" + case_name) {
+        float norm = 0.0F;
+        quantizer.EncodeExtendRaBitQ(data.data(), code.data(), norm);
+        return norm;
+    };
+
+    BENCHMARK("FastEncodeRaBitQ rounds=6" + case_name) {
+        float norm = 0.0F;
+        quantizer.FastEncodeRaBitQ(data.data(), code.data(), norm);
+        return norm;
+    };
 }
 
 TEST_CASE("RaBitQ Split Code Storage", "[ut][RaBitQuantizer]") {

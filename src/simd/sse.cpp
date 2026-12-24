@@ -524,6 +524,16 @@ RaBitQFloatThreeBitIPBatch4(const float* vector,
         vector, bits1, bits2, bits3, bits4, dim, reorder_bits, results);
 }
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim) {
+#if defined(ENABLE_SSE)
+    return simd::RaBitQScalarCodesIPImpl<simd::UniformCodeTraits<simd::SSE_Uniform_Tag>>(
+        codes1, codes2, dim, &generic::RaBitQCodeCodeIP);
+#else
+    return generic::RaBitQCodeCodeIP(codes1, codes2, dim);
+#endif
+}
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,

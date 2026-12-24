@@ -739,6 +739,15 @@ RaBitQFloatMultiBitIPBatch4ByLookup(const float* lookup,
     }
 }
 
+uint64_t
+RaBitQCodeCodeIP(const uint8_t* codes1, const uint8_t* codes2, uint64_t dim) {
+    uint64_t result = 0;
+    for (uint64_t d = 0; d < dim; ++d) {
+        result += static_cast<uint64_t>(codes1[d]) * codes2[d];
+    }
+    return result;
+}
+
 float
 RaBitQFloatSplitCodeIP(const float* vector,
                        const uint8_t* one_bit_code,

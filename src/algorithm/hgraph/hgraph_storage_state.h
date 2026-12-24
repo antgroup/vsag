@@ -98,6 +98,8 @@ public:
     // toward the next automatic compaction. A const Serialize may start a fresh interval.
     enum class MCIPendingChanges { NONE, BATCH_ONLY, HAS_SINGLE_ADD };
     MCIPendingChanges mci_pending_changes_{MCIPendingChanges::NONE};
+    // Diagnostic for this instance only. It is independent of CSR compaction and snapshots.
+    std::atomic<uint64_t> mci_add_candidate_reuse_count_{0};
 
     void
     RecordMCIMutation(HGraph& index, uint64_t changed_count, bool single_add);

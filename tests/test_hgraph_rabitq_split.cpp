@@ -134,9 +134,12 @@ TEST_CASE("HGraph RaBitQ Split Homogeneous IO", "[ft][rabitq_split][hgraph]") {
     auto metric = GENERATE("l2", "ip");
     auto base_io = GENERATE("block_memory_io", "memory_io");
 
-    INFO(fmt::format("metric={}, base_io={}", metric, base_io));
-    auto param = HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, base_io, "");
-    auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param, true);
+    const bool fast_encode = GENERATE(false, true);
+    CAPTURE(metric, base_io, fast_encode);
+    auto param = vsag::JsonType::Parse(
+        HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, base_io, ""));
+    param["index_param"]["fast_encode_rabitq"].SetBool(fast_encode);
+    auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, param.Dump(), true);
     auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
     REQUIRE_NOTHROW(index->GetStats());
@@ -153,9 +156,11 @@ TEST_CASE("HGraph RaBitQ Split Hybrid IO (memory + async supplement)",
     constexpr uint64_t base_count = 600;
     const std::string metric = "l2";
 
-    auto build_param =
-        HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, "block_memory_io", "async_io");
-    auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, build_param, true);
+    // Write exact codes and reload with the default fast encoder. The split layout is unchanged.
+    auto build_param = vsag::JsonType::Parse(
+        HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, "block_memory_io", "async_io"));
+    build_param["index_param"]["fast_encode_rabitq"].SetBool(false);
+    auto index = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, build_param.Dump(), true);
     auto dataset = HGraphRaBitQSplitTestIndex::pool.GetDatasetAndCreate(dim, base_count, metric);
     TestIndex::TestBuildIndex(index, dataset, true);
     REQUIRE_NOTHROW(index->GetStats());
@@ -168,6 +173,7 @@ TEST_CASE("HGraph RaBitQ Split Hybrid IO (memory + async supplement)",
         HGraphRaBitQSplitTestIndex::GenerateBuildParam(metric, dim, "block_memory_io", "async_io");
     auto reloaded = TestIndex::TestFactory(HGraphRaBitQSplitTestIndex::name, reload_param, true);
     TestIndex::TestSerializeFile(index, reloaded, dataset, kSplitSearchParam, true);
+    REQUIRE(reloaded->GetNumElements() == base_count);
 }
 
 TEST_CASE("HGraph RaBitQ Split Reject Unsupported Hybrid", "[ft][rabitq_split][hgraph]") {

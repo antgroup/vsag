@@ -16,12 +16,53 @@
 
 #include <algorithm>
 #include <catch2/benchmark/catch_benchmark.hpp>
+#include <vector>
 
 #include "fp32_simd.h"
 #include "simd_status.h"
 #include "unittest.h"
 
 using namespace vsag;
+
+TEST_CASE("RaBitQ code inner product handles tails and wide accumulations",
+          "[ut][simd][rabitq_pair]") {
+    for (uint64_t dim : {0, 1, 7, 16, 31, 32, 63, 64, 65, 960, 8193, 131073}) {
+        CAPTURE(dim);
+        std::vector<uint8_t> a(dim + 1, 255), b(dim + 1, 255);
+        uint64_t expected = 0;
+        // Unaligned inputs; the largest case also overflows a 32-bit total.
+        for (uint64_t i = 1; i <= dim; ++i) {
+            if (i <= 8193) {
+                a[i] = static_cast<uint8_t>(17 * i + 3);
+                b[i] = static_cast<uint8_t>(29 * i + 5);
+            }
+            expected += static_cast<uint64_t>(a[i]) * b[i];
+        }
+        auto check = [&](RaBitQCodeCodeType fn) {
+            REQUIRE(fn(a.data() + 1, b.data() + 1, dim) == expected);
+        };
+        check(generic::RaBitQCodeCodeIP);
+        check(RaBitQCodeCodeIP);
+        if (SimdStatus::SupportSSE()) {
+            check(sse::RaBitQCodeCodeIP);
+        }
+        if (SimdStatus::SupportAVX()) {
+            check(avx::RaBitQCodeCodeIP);
+        }
+        if (SimdStatus::SupportAVX2()) {
+            check(avx2::RaBitQCodeCodeIP);
+        }
+        if (SimdStatus::SupportAVX512()) {
+            check(avx512::RaBitQCodeCodeIP);
+        }
+        if (SimdStatus::SupportNEON()) {
+            check(neon::RaBitQCodeCodeIP);
+        }
+        if (SimdStatus::SupportSVE()) {
+            check(sve::RaBitQCodeCodeIP);
+        }
+    }
+}
 
 #define TEST_ACCURACY_FP32(Func)                                 \
     {                                                            \

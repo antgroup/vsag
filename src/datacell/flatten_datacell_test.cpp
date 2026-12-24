@@ -30,6 +30,7 @@
 #include "impl/allocator/safe_allocator.h"
 #include "index_common_param.h"
 #include "quantization/rabitq_quantization/rabitq_quantizer.h"
+#include "rabitq_split_datacell.h"
 #include "unittest.h"
 
 using namespace vsag;
@@ -229,6 +230,116 @@ TEST_CASE("RaBitQSplitDataCell direct split compute", "[ut][RaBitQSplitDataCell]
         }
     }
 }
+TEST_CASE("RaBitQSplitDataCell reuses scalar records for one-row graph insertion",
+          "[ut][RaBitQSplitDataCell][mci]") {
+    constexpr uint64_t dim = 64;
+    constexpr InnerIdType count = 261;
+    auto vectors = fixtures::generate_vectors(count + 1, dim);
+    auto param = std::make_shared<FlattenDataCellParameter>();
+    auto json = JsonType::Parse(R"({
+        "codes_type": "rabitq_split",
+        "io_params": {"type": "memory_io"},
+        "quantization_params": {
+            "type": "rabitq",
+            "rabitq_version": "split",
+            "rabitq_bits_per_dim_query": 32,
+            "rabitq_bits_per_dim_base": 8,
+            "rabitq_bits_per_dim_filter": 3
+        }
+    })");
+    const auto io = GENERATE("memory_io", "block_memory_io");
+    json["io_params"]["type"].SetString(io);
+    param->FromJson(json);
+    IndexCommonParam common;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    common.dim_ = dim;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+    auto make_split = [&]() {
+        return std::dynamic_pointer_cast<RaBitQSplitDataCellBase>(
+            FlattenInterface::MakeInstance(param, common));
+    };
+    auto split = make_split();
+    REQUIRE(split != nullptr);
+    split->Train(vectors.data(), count);
+    REQUIRE(split->MakeScalarBuildView(0) == nullptr);
+    split->BatchInsertVector(vectors.data(), count);
+    const auto original_bytes = split->GetMemoryUsage();
+    auto snapshot = [&]() {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        split->Serialize(writer);
+        return stream.str();
+    };
+    const auto original_snapshot = snapshot();
+    std::vector<InnerIdType> ids{0, 1, 0, 256, count - 1};
+    auto search = [&](const FlattenInterfacePtr& codes) {
+        std::vector<float> distances(ids.size());
+        auto computer = codes->FactoryComputer(vectors.data() + (count - 1) * dim);
+        codes->Query(distances.data(), computer, ids.data(), ids.size());
+        return distances;
+    };
+    const auto packed_dists = search(split);
+    auto view = split->MakeScalarBuildView(count - 1);
+    REQUIRE(view != nullptr);
+    auto check = [&]() {
+        const auto dists = search(view);
+        for (uint64_t i = 0; i < ids.size(); ++i) {
+            REQUIRE(dists[i] == split->ComputePairVectors(count - 1, ids[i]));
+            REQUIRE(view->ComputePairVectors(0, ids[i]) == split->ComputePairVectors(0, ids[i]));
+        }
+    };
+    auto ordinary_query = std::async(std::launch::async, [&]() { return search(split); });
+    check();
+    REQUIRE(ordinary_query.get() == packed_dists);
+    const auto cached_bytes = split->GetMemoryUsage();
+    REQUIRE(cached_bytes > original_bytes);
+    check();
+    REQUIRE(split->GetMemoryUsage() == cached_bytes);
+    REQUIRE(snapshot() == original_snapshot);
+    REQUIRE_THROWS(view->InsertVector(vectors.data()));
+    REQUIRE_THROWS(view->Resize(count * 2));
+    REQUIRE_THROWS(view->Train(vectors.data(), count));
+    REQUIRE_THROWS(view->BatchInsertVector(vectors.data(), count));
+    REQUIRE(split->UpdateVector(vectors.data() + dim * count, 0));
+    check();
+    // A concurrent cache miss must observe a complete packed record from one write.
+    const float updated = view->ComputePairVectors(0, 1);
+    REQUIRE(split->UpdateVector(vectors.data(), 0));
+    const float initial = view->ComputePairVectors(0, 1);
+    auto writer = std::async(std::launch::async, [&]() {
+        for (int i = 0; i < 50; ++i) {
+            if (not split->UpdateVector(vectors.data() + (i % 2) * dim * count, 0)) {
+                return false;
+            }
+        }
+        return true;
+    });
+    for (int i = 0; i < 100; ++i) {
+        const float d = view->ComputePairVectors(0, 1);
+        REQUIRE((d == updated or d == initial));
+    }
+    REQUIRE(writer.get());
+    REQUIRE(view->ComputePairVectors(0, 1) == updated);
+    split->Move(256, 1);
+    check();
+    split->InsertVector(vectors.data(), count - 1);
+    check();
+    split->ReleaseScalarBuildCache();
+    REQUIRE(split->GetMemoryUsage() == original_bytes);
+    check();
+    REQUIRE(split->GetMemoryUsage() == original_bytes);
+
+    auto restored = make_split();
+    std::stringstream stream(original_snapshot);
+    IOStreamReader reader(stream);
+    restored->Deserialize(reader);
+    REQUIRE(search(restored) == packed_dists);
+    restored->InsertVector(vectors.data() + dim * count);
+    auto resumed = restored->MakeScalarBuildView(count);
+    REQUIRE(resumed != nullptr);
+    REQUIRE(resumed->ComputePairVectors(0, count) == restored->ComputePairVectors(0, count));
+}
+
 TEST_CASE("RaBitQSplitDataCell serialize and methods", "[ut][RaBitQSplitDataCell]") {
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     constexpr uint64_t dim = 64;
@@ -361,7 +472,15 @@ TEST_CASE("RaBitQSplitDataCell serialize and methods", "[ut][RaBitQSplitDataCell
         auto other_param = std::make_shared<FlattenDataCellParameter>();
         other_param->FromJson(param_json);
         auto other = FlattenInterface::MakeInstance(other_param, common_param);
-        other->Train(vectors.data(), count);
+        auto shifted = vectors;
+        shifted.front() += 100.0F;
+        other->Train(shifted.data(), count);
+        other->BatchInsertVector(shifted.data() + (count / 2) * dim, count / 2);
+        REQUIRE_THROWS_AS(flatten->MergeOther(other, count / 2), VsagException);
+        REQUIRE(flatten->TotalCount() == count / 2);
+
+        other = FlattenInterface::MakeInstance(other_param, common_param);
+        flatten->ExportModel(other);
         other->BatchInsertVector(vectors.data() + (count / 2) * dim, count / 2);
         flatten->MergeOther(other, count / 2);
         REQUIRE(flatten->TotalCount() == count);
@@ -425,6 +544,8 @@ TEST_CASE("RaBitQSplitDataCell IP metric", "[ut][RaBitQSplitDataCell]") {
     flatten->Train(vectors.data(), count);
     flatten->BatchInsertVector(vectors.data(), count);
 
+    REQUIRE(std::dynamic_pointer_cast<RaBitQSplitDataCellBase>(flatten)->MakeScalarBuildView(0) ==
+            nullptr);
     std::vector<InnerIdType> idx(count);
     std::iota(idx.begin(), idx.end(), 0);
     std::vector<float> dists(count);
@@ -549,6 +670,9 @@ TEST_CASE("RaBitQSplitDataCell hybrid IO (1bit in memory, supplement on disk)",
         IOStreamReader reader(ss);
         hyb_cell->Deserialize(reader);
         REQUIRE(hyb_cell->TotalCount() == mem_cell->TotalCount());
+        auto hybrid = std::dynamic_pointer_cast<RaBitQSplitDataCellBase>(hyb_cell);
+        REQUIRE(hybrid != nullptr);
+        REQUIRE(hybrid->MakeScalarBuildView(0) == nullptr);
 
         std::vector<InnerIdType> idx(count);
         std::iota(idx.begin(), idx.end(), 0);
