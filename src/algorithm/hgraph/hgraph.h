@@ -556,6 +556,13 @@ public:
                      RaBitQSearchCandidateBuffers* rabitq_candidates = nullptr) const;
 
 private:
+    static bool
+    finalize_knn_candidates(DistHeapPtr& heap,
+                            int64_t k,
+                            const std::optional<float>& threshold,
+                            Allocator* allocator,
+                            DistanceRecordVector& records);
+
     static constexpr uint64_t cache_refine_block_size_ = 128;
 
     float

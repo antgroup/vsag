@@ -42,6 +42,31 @@ namespace vsag {
 namespace {
 constexpr uint64_t ORDINARY_SCAN_ID_LIMIT = 1024;
 
+// Only bypass heap replay when every returned rank is unambiguous. Include the
+// first discarded candidate so a tie across the top-k boundary also falls back.
+bool
+try_select_unique_topk(const DistanceHeap& heap, uint64_t k, DistanceRecordVector& records) {
+    const auto size = heap.Size();
+    if (size < 64 or k > size / 2 or heap.StoresAuxiliary()) {
+        return false;
+    }
+    const auto* data = heap.GetData();
+    if (std::any_of(data, data + size, [](const auto& item) { return std::isnan(item.first); })) {
+        return false;
+    }
+    records.resize(k + 1);
+    std::partial_sort_copy(
+        data, data + size, records.begin(), records.end(), DistanceHeap::CompareMax{});
+    for (uint64_t i = 0; i < k; ++i) {
+        if (records[i].first == records[i + 1].first) {
+            records.clear();
+            return false;
+        }
+    }
+    records.pop_back();
+    return true;
+}
+
 class FusedLabelFilter final : public Filter {
 public:
     FusedLabelFilter(FilterPtr filter,
@@ -1173,6 +1198,41 @@ HGraph::validate_search_request(const SearchRequest& request) const {
     }
 }
 
+#ifdef VSAG_HGRAPH_TEST_TOPK
+thread_local uint64_t hgraph_topk_selections = 0;
+#endif
+
+bool
+HGraph::finalize_knn_candidates(DistHeapPtr& heap,
+                                int64_t k,
+                                const std::optional<float>& threshold,
+                                Allocator* allocator,
+                                DistanceRecordVector& records) {
+    if (not threshold.has_value() and try_select_unique_topk(*heap, k, records)) {
+#ifdef VSAG_HGRAPH_TEST_TOPK
+        ++hgraph_topk_selections;
+#endif
+        return true;
+    }
+    records.reserve(heap->Size());
+    while (not heap->Empty()) {
+        const auto record = heap->Top();
+        heap->Pop();
+        if (not std::isnan(record.first) and
+            (not threshold.has_value() or std::isfinite(record.first))) {
+            records.push_back(record);
+        }
+    }
+    for (const auto& record : records) {
+        heap->Push(record);
+    }
+    filter_search_result_by_threshold(heap, threshold, allocator);
+    while (heap->Size() > k) {
+        heap->Pop();
+    }
+    return false;
+}
+
 [[nodiscard]] DatasetPtr
 HGraph::SearchWithRequest(const SearchRequest& request) const {
     ValidateSearchThreshold(request.threshold_);
@@ -1982,22 +2042,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             filter_deleted_candidates(search_result, this->label_table_, ctx.alloc);
         }
         DistanceRecordVector finite_records(ctx.alloc);
-        finite_records.reserve(search_result->Size());
-        while (not search_result->Empty()) {
-            const auto record = search_result->Top();
-            search_result->Pop();
-            if (not std::isnan(record.first) and
-                (not request.threshold_.has_value() or std::isfinite(record.first))) {
-                finite_records.push_back(record);
-            }
-        }
-        for (const auto& record : finite_records) {
-            search_result->Push(record);
-        }
-        filter_search_result_by_threshold(search_result, request.threshold_, ctx.alloc);
-        while (search_result->Size() > k) {
-            search_result->Pop();
-        }
+        const bool selected = finalize_knn_candidates(
+            search_result, k, request.threshold_, ctx.alloc, finite_records);
 
         // Single-query preserves the original contract: an empty result returns an empty dataset.
         if (query_count == 1 && search_result->Empty()) {
@@ -2040,7 +2086,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             CHECK_ARGUMENT(not this->label_table_->HasActivePaddingLabel(),
                            "batch KNN does not support an index containing external label -1");
         }
-        auto count = static_cast<int64_t>(search_result->Size());
+        const auto count = selected ? k : static_cast<int64_t>(search_result->Size());
         if (reasoning_ctx) {
             reasoning_result_inner_ids.resize(static_cast<size_t>(count));
         }
@@ -2060,35 +2106,25 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
                 dataset_results->ExtraInfos(extra_infos);
                 dataset_results->ExtraInfoSize(static_cast<int64_t>(extra_info_size_));
             }
-            for (int64_t j = count - 1; j >= 0; --j) {
-                const auto& top = search_result->Top();
-                dists[j] = top.first;
-                ids[j] = this->label_table_->GetLabelById(top.second);
-                if (reasoning_ctx) {
-                    reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
-                }
-                if (extra_infos != nullptr) {
-                    this->extra_infos_->GetExtraInfoById(top.second,
-                                                         extra_infos + extra_info_size_ * j);
-                }
+        }
+        int64_t offset = q_idx * k;
+        for (int64_t j = count - 1; j >= 0; --j) {
+            const auto& top = selected ? finite_records[j] : search_result->Top();
+            dists[offset + j] = top.first;
+            ids[offset + j] = this->label_table_->GetLabelById(top.second);
+            if (reasoning_ctx) {
+                reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
+            }
+            if (extra_infos != nullptr) {
+                this->extra_infos_->GetExtraInfoById(top.second,
+                                                     extra_infos + extra_info_size_ * (offset + j));
+            }
+            if (not selected) {
                 search_result->Pop();
             }
+        }
+        if (query_count == 1) {
             dataset_results->Statistics(mci_result.MakeStatistics(stats).Dump());
-        } else {
-            int64_t offset = q_idx * k;
-            for (int64_t j = count - 1; j >= 0; --j) {
-                const auto& top = search_result->Top();
-                dists[offset + j] = top.first;
-                ids[offset + j] = this->label_table_->GetLabelById(top.second);
-                if (reasoning_ctx) {
-                    reasoning_result_inner_ids[static_cast<size_t>(j)] = top.second;
-                }
-                if (extra_infos != nullptr) {
-                    this->extra_infos_->GetExtraInfoById(
-                        top.second, extra_infos + extra_info_size_ * (offset + j));
-                }
-                search_result->Pop();
-            }
         }
     }
 
