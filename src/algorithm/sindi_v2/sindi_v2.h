@@ -343,7 +343,8 @@ private:
     void
     read_legacy_windows(StreamReader& reader,
                         bool postings_sorted,
-                        uint32_t source_window_size = 0);
+                        uint32_t source_window_size = 0,
+                        bool has_scan_limits = false);
     SINDIParameter
     legacy_parameters() const;
 

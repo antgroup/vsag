@@ -22,6 +22,80 @@
 
 namespace vsag {
 namespace {
+// The original footerless format (ec0a7039) stored a second vector with
+// per-term scan limits. Probe the complete framing, including the labels, so
+// a label count equal to the dictionary size cannot be mistaken for a vector.
+bool
+has_legacy_scan_limits(StreamReader& reader, bool reorder) {
+    const auto start = reader.GetCursor();
+    auto probe = [&]() {
+        auto available = [&](uint64_t bytes) {
+            return reader.GetCursor() <= reader.Length() &&
+                   bytes <= reader.Length() - reader.GetCursor();
+        };
+        auto skip_list = [&](uint64_t expected) {
+            if (!available(sizeof(uint64_t))) {
+                return false;
+            }
+            uint64_t size = 0;
+            StreamReader::ReadObj(reader, size);
+            if ((expected != UINT64_MAX && size != expected) ||
+                size > (reader.Length() - reader.GetCursor()) / sizeof(uint32_t)) {
+                return false;
+            }
+            reader.Seek(reader.GetCursor() + size * sizeof(uint32_t));
+            return true;
+        };
+        if (!available(sizeof(uint64_t) + sizeof(uint32_t))) {
+            return false;
+        }
+        uint64_t count = 0;
+        uint32_t windows = 0;
+        StreamReader::ReadObj(reader, count);
+        StreamReader::ReadObj(reader, windows);
+        if (windows == 0 || count > std::numeric_limits<InnerIdType>::max()) {
+            return false;
+        }
+        for (uint32_t w = 0; w < windows; ++w) {
+            if (!available(sizeof(uint32_t))) {
+                return false;
+            }
+            uint32_t terms = 0;
+            StreamReader::ReadObj(reader, terms);
+            for (uint32_t term = 0; term < terms; ++term) {
+                if (!skip_list(UINT64_MAX) || !skip_list(UINT64_MAX)) {
+                    return false;
+                }
+            }
+            if (!skip_list(terms) || !skip_list(terms)) {
+                return false;
+            }
+        }
+        if (!available(sizeof(uint64_t) + count * sizeof(int64_t))) {
+            return false;
+        }
+        uint64_t labels = 0;
+        StreamReader::ReadObj(reader, labels);
+        if (labels != count) {
+            return false;
+        }
+        const auto end = reader.GetCursor() + count * sizeof(int64_t);
+        if (!reorder) {
+            return end == reader.Length();
+        }
+        if (reader.Length() - end < sizeof(uint64_t)) {
+            return false;
+        }
+        reader.Seek(end);
+        uint64_t forward_count = 0;
+        StreamReader::ReadObj(reader, forward_count);
+        return forward_count == count;
+    };
+    const bool found = probe();
+    reader.Seek(start);
+    return found;
+}
+
 // Before the uint16_t local-ID format, windows defaulted to 100,000 documents.
 // Load one original window at a time. Only retained FP32 postings are transferred,
 // so neither document pruning nor quantization is applied a second time.
@@ -30,6 +104,7 @@ read_wide_windows(StreamReader& reader,
                   MutableSindiTermDataCell& cell,
                   uint32_t window_count,
                   uint32_t width,
+                  bool has_scan_limits,
                   uint64_t count,
                   uint32_t term_limit,
                   Allocator* allocator) {
@@ -63,6 +138,16 @@ read_wide_windows(StreamReader& reader,
         offsets.push_back(postings.size());
         sindi_datacell_utils::ReadWindowVector(reader, ids);
         CHECK_ARGUMENT(ids.size() == terms, "invalid legacy SINDI term sizes");
+        if (has_scan_limits) {
+            Vector<uint32_t> limits(allocator);
+            sindi_datacell_utils::ReadWindowVector(reader, limits);
+            CHECK_ARGUMENT(limits.size() == terms, "invalid SINDI scan limits");
+            for (uint32_t term = 0; term < terms; ++term) {
+                CHECK_ARGUMENT(limits[term] <= ids[term],
+                               "legacy SINDI scan limit exceeds posting count");
+            }
+            ids.swap(limits);
+        }
         for (uint32_t term = 0; term < terms; ++term) {
             CHECK_ARGUMENT(ids[term] <= offsets[term + 1] - offsets[term],
                            "invalid legacy SINDI posting count");
@@ -213,7 +298,8 @@ SINDIV2::legacy_parameters() const {
 void
 SINDIV2::read_legacy_windows(StreamReader& reader_ref,
                              bool postings_sorted,
-                             uint32_t source_window_size) {
+                             uint32_t source_window_size,
+                             bool has_scan_limits) {
     uint64_t cur_element_count = 0;
     StreamReader::ReadObj(reader_ref, cur_element_count);
     CHECK_ARGUMENT(cur_element_count <= std::numeric_limits<InnerIdType>::max(),
@@ -246,13 +332,14 @@ SINDIV2::read_legacy_windows(StreamReader& reader_ref,
                                                                            allocator_,
                                                                            sparse_value_quant_type_,
                                                                            quantization_params_);
-        if (source_window_size != 0 && source_window_size != window_size_) {
+        if (has_scan_limits || (source_window_size != 0 && source_window_size != window_size_)) {
             CHECK_ARGUMENT(sparse_value_quant_type_ == SparseValueQuantizationType::FP32,
                            "legacy 32-bit windows require FP32 postings");
             read_wide_windows(reader_ref,
                               *mutable_datacell,
                               window_term_list_size,
                               source_window_size,
+                              has_scan_limits,
                               cur_element_count,
                               term_id_limit_,
                               allocator_);
@@ -522,6 +609,12 @@ SINDIV2::read_legacy_body(StreamReader& reader, const MetadataPtr& footer) {
         has_footer || not immutable_enabled_,
         "cannot deserialize SINDI storage without immutable format metadata into "
         "immutable runtime");
+    const bool has_scan_limits = !has_footer &&
+                                 sparse_value_quant_type_ == SparseValueQuantizationType::FP32 &&
+                                 !remap_term_ids_ && has_legacy_scan_limits(reader, use_reorder_);
+    if (has_scan_limits && source_window_size == 0) {
+        source_window_size = 100'000;
+    }
     auto* reader_ptr = &reader;
 
     BufferStreamReader buffer_reader(
@@ -531,7 +624,7 @@ SINDIV2::read_legacy_body(StreamReader& reader, const MetadataPtr& footer) {
     }
     auto& reader_ref = *reader_ptr;
 
-    read_legacy_windows(reader_ref, postings_sorted, source_window_size);
+    read_legacy_windows(reader_ref, postings_sorted, source_window_size, has_scan_limits);
     read_legacy_labels(reader_ref, *label_table_);
     delete_count_.store(static_cast<int64_t>(label_table_->GetAllDeletedIds().size()),
                         std::memory_order_relaxed);
