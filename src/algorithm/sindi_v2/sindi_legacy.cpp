@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "datacell/sindi_datacell_utils.h"
 #include "sindi_v2.h"
 #include "storage/serialization.h"
 #include "storage/serialization_tags.h"
@@ -21,6 +22,70 @@
 
 namespace vsag {
 namespace {
+// Before the uint16_t local-ID format, windows defaulted to 100,000 documents.
+// Load one original window at a time. Only retained FP32 postings are transferred,
+// so neither document pruning nor quantization is applied a second time.
+void
+read_wide_windows(StreamReader& reader,
+                  MutableSindiTermDataCell& cell,
+                  uint32_t window_count,
+                  uint32_t width,
+                  uint64_t count,
+                  uint32_t term_limit,
+                  Allocator* allocator) {
+    CHECK_ARGUMENT(static_cast<uint64_t>(window_count) * width >= count,
+                   "missing legacy SINDI windows");
+    struct Posting {
+        uint32_t local_id;
+        float weight;
+    };
+    Vector<Posting> postings(allocator);
+    Vector<uint64_t> offsets(allocator);
+    Vector<uint32_t> ids(allocator);
+    Vector<float> values(allocator);
+    for (uint32_t w = 0; w < window_count; ++w) {
+        uint32_t terms = 0;
+        StreamReader::ReadObj(reader, terms);
+        constexpr uint64_t min_bytes = 2 * sizeof(uint64_t) + sizeof(uint32_t);
+        CHECK_ARGUMENT(terms <= (reader.Length() - reader.GetCursor()) / min_bytes,
+                       "invalid legacy SINDI term capacity");
+        postings.clear();
+        offsets.clear();
+        for (uint32_t term = 0; term < terms; ++term) {
+            offsets.push_back(postings.size());
+            sindi_datacell_utils::ReadWindowVector(reader, ids);
+            sindi_datacell_utils::ReadWindowVector(reader, values);
+            CHECK_ARGUMENT(ids.size() == values.size(), "mismatched legacy SINDI postings");
+            for (uint64_t i = 0; i < ids.size(); ++i) {
+                postings.push_back({ids[i], values[i]});
+            }
+        }
+        offsets.push_back(postings.size());
+        sindi_datacell_utils::ReadWindowVector(reader, ids);
+        CHECK_ARGUMENT(ids.size() == terms, "invalid legacy SINDI term sizes");
+        for (uint32_t term = 0; term < terms; ++term) {
+            CHECK_ARGUMENT(ids[term] <= offsets[term + 1] - offsets[term],
+                           "invalid legacy SINDI posting count");
+            if (ids[term] == 0) {
+                continue;
+            }
+            CHECK_ARGUMENT(term <= term_limit, "legacy SINDI term exceeds term_id_limit");
+            for (uint64_t i = 0; i < ids[term]; ++i) {
+                auto& posting = postings[offsets[term] + i];
+                const auto doc = static_cast<uint64_t>(w) * width + posting.local_id;
+                const bool valid = posting.local_id < width && doc < count;
+                CHECK_ARGUMENT(valid, "legacy SINDI posting outside document range");
+                cell.InsertVector({1, &term, &posting.weight}, static_cast<uint32_t>(doc));
+            }
+        }
+    }
+    // Pruning may have left trailing documents without any postings.
+    if (count > 0) {
+        cell.InsertVector({}, static_cast<uint32_t>(count - 1));
+    }
+    cell.Finalize();
+}
+
 void
 read_legacy_labels(StreamReader& reader, LabelTable& labels) {
     uint64_t count = 0;
@@ -146,7 +211,9 @@ SINDIV2::legacy_parameters() const {
     return params;
 }
 void
-SINDIV2::read_legacy_windows(StreamReader& reader_ref, bool postings_sorted) {
+SINDIV2::read_legacy_windows(StreamReader& reader_ref,
+                             bool postings_sorted,
+                             uint32_t source_window_size) {
     uint64_t cur_element_count = 0;
     StreamReader::ReadObj(reader_ref, cur_element_count);
     CHECK_ARGUMENT(cur_element_count <= std::numeric_limits<InnerIdType>::max(),
@@ -179,7 +246,20 @@ SINDIV2::read_legacy_windows(StreamReader& reader_ref, bool postings_sorted) {
                                                                            allocator_,
                                                                            sparse_value_quant_type_,
                                                                            quantization_params_);
-        mutable_datacell->DeserializeWindows(reader_ref, window_term_list_size, postings_sorted);
+        if (source_window_size != 0 && source_window_size != window_size_) {
+            CHECK_ARGUMENT(sparse_value_quant_type_ == SparseValueQuantizationType::FP32,
+                           "legacy 32-bit windows require FP32 postings");
+            read_wide_windows(reader_ref,
+                              *mutable_datacell,
+                              window_term_list_size,
+                              source_window_size,
+                              cur_element_count,
+                              term_id_limit_,
+                              allocator_);
+        } else {
+            mutable_datacell->DeserializeWindows(
+                reader_ref, window_term_list_size, postings_sorted);
+        }
         term_datacell_ = std::move(mutable_datacell);
     }
     const auto element_count = static_cast<uint64_t>(cur_element_count_.load());
@@ -388,14 +468,27 @@ SINDIV2::read_legacy_body(StreamReader& reader, const MetadataPtr& footer) {
     bool has_host_metadata = false;
     bool has_time_metadata = false;
     bool postings_sorted = false;
+    uint32_t source_window_size = has_footer ? 0 : param_->legacy_window_size;
     if (has_footer) {
         const auto jsonify_basic_info = footer->Get(BASIC_INFO);
         postings_sorted = has_sorted_posting_lists(jsonify_basic_info);
         // Check if the index parameter is compatible
         {
-            auto param = jsonify_basic_info[INDEX_PARAM].GetString();
-            SINDIParameterPtr index_param = std::make_shared<SINDIParameter>();
-            index_param->FromString(param);
+            auto stored = JsonType::Parse(jsonify_basic_info[INDEX_PARAM].GetString());
+            const bool pre_quantization =
+                !stored.Contains(USE_QUANTIZATION) && !stored.Contains(SPARSE_IMMUTABLE);
+            if (pre_quantization && stored.Contains(SPARSE_WINDOW_SIZE)) {
+                const auto width = stored[SPARSE_WINDOW_SIZE].GetInt();
+                const bool valid = width > 0 && width <= 1'000'000;
+                CHECK_ARGUMENT(valid, "invalid SINDI historical window size");
+                source_window_size = static_cast<uint32_t>(width);
+                stored[SPARSE_WINDOW_SIZE].SetInt(window_size_);
+                if (!stored.Contains(SPARSE_TERM_ID_LIMIT)) {
+                    stored[SPARSE_TERM_ID_LIMIT].SetInt(term_id_limit_);
+                }
+            }
+            auto index_param = std::make_shared<SINDIParameter>();
+            index_param->FromJson(stored);
             CHECK_ARGUMENT(index_param->immutable == immutable_enabled_,
                            fmt::format("SINDI immutable format mismatch: runtime={}, storage={}",
                                        immutable_enabled_,
@@ -438,7 +531,7 @@ SINDIV2::read_legacy_body(StreamReader& reader, const MetadataPtr& footer) {
     }
     auto& reader_ref = *reader_ptr;
 
-    read_legacy_windows(reader_ref, postings_sorted);
+    read_legacy_windows(reader_ref, postings_sorted, source_window_size);
     read_legacy_labels(reader_ref, *label_table_);
     delete_count_.store(static_cast<int64_t>(label_table_->GetAllDeletedIds().size()),
                         std::memory_order_relaxed);

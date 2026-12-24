@@ -149,6 +149,7 @@ Build keys sit under `index_param`. Top-level `dtype` must be `"sparse"` and `me
 | `remap_term_ids` | bool | `false` | Remap sparse or hashed 32-bit term IDs into dense internal IDs bounded by `term_id_limit`. |
 | `avg_doc_term_length` | int | `100` | Positive average non-zero terms per document hint used only for `EstimateMemory`. |
 | `immutable` | bool | `false` | Compact each completed window during `Build` to lower peak RAM; rejects incremental `Add`. |
+| `legacy_window_size` | int | unset | Original window width for pre-footer FP32 snapshots. See [migration instructions](sindi_v2.md). |
 | `deserialize_without_footer` | bool | `false` | Accepted for compatibility. Mutable snapshots without footers are detected automatically with the original build parameters. |
 | `deserialize_without_buffer` | bool | `false` | Stream mutable snapshot loads directly from `Reader` instead of staging an in-memory buffer. |
 

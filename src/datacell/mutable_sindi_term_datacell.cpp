@@ -1039,20 +1039,12 @@ MutableSindiTermDataCell::DeserializeWindow(StreamReader& reader,
     constexpr auto min_term_bytes = 2 * sizeof(uint64_t) + sizeof(uint32_t);
     CHECK_ARGUMENT(term_capacity <= (reader.Length() - reader.GetCursor()) / min_term_bytes,
                    "invalid SINDI term capacity");
-    auto read_vector = [&reader](auto& values) {
-        uint64_t size = 0;
-        StreamReader::ReadObj(reader, size);
-        CHECK_ARGUMENT(size <= (reader.Length() - reader.GetCursor()) / sizeof(values[0]),
-                       "invalid SINDI vector length");
-        values.resize(size);
-        reader.Read(reinterpret_cast<char*>(values.data()), size * sizeof(values[0]));
-    };
     this->ResizeTermList(window, term_capacity);
     Vector<uint32_t> ids_buffer(allocator_);
     Vector<float> data_buffer(allocator_);
     for (uint32_t i = 0; i < term_capacity; ++i) {
-        read_vector(ids_buffer);
-        read_vector(data_buffer);
+        sindi_datacell_utils::ReadWindowVector(reader, ids_buffer);
+        sindi_datacell_utils::ReadWindowVector(reader, data_buffer);
         if (not ids_buffer.empty()) {
             CHECK_ARGUMENT(
                 ids_buffer.size() * GetTermValueCodeSize() <= data_buffer.size() * sizeof(float),
@@ -1063,6 +1055,9 @@ MutableSindiTermDataCell::DeserializeWindow(StreamReader& reader,
             std::memcpy(window.term_datas_[i]->data(),
                         data_buffer.data(),
                         sizeof(float) * data_buffer.size());
+            for (const auto id : ids_buffer) {
+                CHECK_ARGUMENT(id < window_size_, "invalid SINDI window-local ID");
+            }
             convert(ids_buffer, *window.term_ids_[i]);
             if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8) {
                 window.term_datas_[i]->resize(window.term_ids_[i]->size());
@@ -1071,7 +1066,7 @@ MutableSindiTermDataCell::DeserializeWindow(StreamReader& reader,
             }
         }
     }
-    read_vector(window.term_sizes_);
+    sindi_datacell_utils::ReadWindowVector(reader, window.term_sizes_);
     CHECK_ARGUMENT(window.term_sizes_.size() == term_capacity, "invalid SINDI term sizes");
     for (uint64_t i = 0; i < window.term_ids_.size(); ++i) {
         if (window.term_sizes_[i] == 0) {

@@ -51,7 +51,11 @@ inline constexpr const char* SINDI_POSTING_LIST_FORMAT_VERSION_KEY =
     "sindi_posting_list_format_version";
 inline constexpr int64_t SINDI_SORTED_POSTING_LIST_FORMAT_VERSION = 1;
 
+inline constexpr const char* SINDI_LEGACY_WINDOW_SIZE = "legacy_window_size";
+
 struct SindiStorageOptions {
+    // Only used for pre-footer FP32 windows with 32-bit local IDs.
+    uint32_t legacy_window_size{0};
     // index
     uint32_t term_id_limit{0};
 

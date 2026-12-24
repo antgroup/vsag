@@ -20,8 +20,20 @@
 #include "datacell/sindi_search_term_datacell.h"
 #include "storage/stream_reader.h"
 #include "storage/stream_writer.h"
+#include "vsag_exception.h"
 
 namespace vsag::sindi_datacell_utils {
+
+template <typename T>
+void
+ReadWindowVector(StreamReader& reader, Vector<T>& values) {
+    uint64_t size = 0;
+    StreamReader::ReadObj(reader, size);
+    CHECK_ARGUMENT(size <= (reader.Length() - reader.GetCursor()) / sizeof(T),
+                   "invalid SINDI window vector length");
+    values.resize(size);
+    reader.Read(reinterpret_cast<char*>(values.data()), size * sizeof(T));
+}
 
 struct TermPostingRecord {
     uint32_t term_id{0};
