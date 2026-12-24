@@ -22,11 +22,13 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI Build and Search",
                              "[ft][build][search][sindi]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.use_reorder = DAILY_GENERATE(true, false);
     auto build_param = fixtures::SINDITestIndex::GenerateBuildParameter(param);
-    auto index = TestFactory("sindi", build_param, true);
+    auto index = TestFactory(param.Name(), build_param, true);
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
-    REQUIRE(index->GetIndexType() == vsag::IndexType::SINDI);
+    REQUIRE(index->GetIndexType() == param.Type());
     TestContinueAdd(index, dataset, true);
     TestGetRawVectorByIds(index, dataset, true);
     constexpr float expected_recall = 0.99F;
@@ -42,17 +44,19 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     TestMultiQueryBatchCalcDistanceById(index, dataset, 1e-4, true, true);
     TestUpdateVectorSparse(index, dataset, true);
     TestUpdateId(index, dataset, search_param, true);
-    TestEstimateMemory("sindi", build_param, dataset);
+    TestEstimateMemory(param.Name(), build_param, dataset);
     TestIndexStatus(index);
 }
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "Sindi Duplicate ID Test",
                              "[ft][build][duplicate][sindi]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.use_reorder = DAILY_GENERATE(true, false);
     param.remap_term_ids = DAILY_GENERATE(true, false);
     auto build_param = fixtures::SINDITestIndex::GenerateBuildParameter(param);
-    auto index = TestFactory("sindi", build_param, true);
+    auto index = TestFactory(param.Name(), build_param, true);
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
     TestDuplicateAdd(index, dataset);
 }
@@ -60,12 +64,14 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI Remap Build and Search",
                              "[ft][build][search][sindi]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.use_reorder = DAILY_GENERATE(true, false);
     param.remap_term_ids = true;
     auto build_param = fixtures::SINDITestIndex::GenerateBuildParameter(param);
-    auto index = TestFactory("sindi", build_param, true);
+    auto index = TestFactory(param.Name(), build_param, true);
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
-    REQUIRE(index->GetIndexType() == vsag::IndexType::SINDI);
+    REQUIRE(index->GetIndexType() == param.Type());
     TestBuildIndex(index, dataset, true);
     TestKnnSearch(index, dataset, search_param, 0.99, true);
     TestRangeSearch(index, dataset, search_param, 0.99, 10, true);

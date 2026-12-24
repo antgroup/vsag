@@ -198,7 +198,7 @@ int main() {
 
 ### 范围检索与过滤（C++）
 
-需要排名前 `k` 的结果时，调用 `KnnSearch`，要求 `k > 0`。需要距离不超过给定半径的结果时，调用 `RangeSearch(query, radius, parameters, limited_size)`，要求 `radius >= 0`，默认 `limited_size = -1` 表示不限制返回条数。两种接口均支持 [ID 过滤](../advanced/filtered_search.md)。
+需要排名前 `k` 的结果时，调用 `KnnSearch`，要求 `k > 0`。需要距离不超过给定半径的结果时，调用 `RangeSearch(query, radius, parameters, limited_size)`，半径必须有限，可以为负数，默认 `limited_size = -1` 表示不限制返回条数。两种接口均支持 [ID 过滤](../advanced/filtered_search.md)。
 
 **只有 KNN 支持按域名和发布时间过滤。** 构建时为每篇文档提供对应字段，后续每次 `Add` 保持字段一致。两种持久化格式都会保存这些字段。在 C++ 示例调用 `Build` 前加入以下代码。
 
@@ -245,7 +245,7 @@ SINDI_V2 将文档划分为固定大小的窗口，把同一词项在各窗口�
 
 | 任务 | C++ 接口与注意事项 |
 | --- | --- |
-| 写入和更新 | `Build` 只调用一次。增量 `Add` 要求可变的内存倒排表，重排仅支持可写的 FP32 或 FP16 存储。`UpdateId` 可修改文档 ID。不支持 `Remove` 和 `UpdateVector`，可用 ID 过滤屏蔽文档。 |
+| 写入和更新 | `Build` 只调用一次。增量 `Add` 要求可变的内存倒排表，重排仅支持可写的 FP32 或 FP16 存储。`UpdateId` 可修改文档 ID。`Remove` 支持逻辑删除。`UpdateVector` 只检查兼容性，不改写向量。 |
 | 禁止写入 | `SetImmutable()` 禁止后续写入，保留原倒排表布局。需要并行 KNN 时，在构建阶段设置 `immutable: true`。 |
 | 给指定文档打分 | `CalcDistanceById` 计算单个 ID 的距离，`CalcDistancesById` 为每条查询接收一行 ID。启用重排并指定 `calculate_precise_distance: true` 时使用重排向量。 |
 | 按 ID 读取数据 | `GetRawVectorByIds` 优先读取重排向量，否则从倒排表重建。剪枝和量化可能影响返回值。 |
@@ -253,9 +253,29 @@ SINDI_V2 将文档划分为固定大小的窗口，把同一词项在各窗口�
 
 ### 从 SINDI 迁移
 
-- **使用原始向量重建索引。** [SINDI](sindi.md) 与 SINDI_V2 的快照格式不兼容。将工厂名称和搜索参数中的 `"sindi"` 改为 `"sindi_v2"`，移除旧版加载参数 `deserialize_without_footer` 和 `deserialize_without_buffer`。
-- **显式设置 KNN 候选数。** 省略 `n_candidate` 或设为 0 时，SINDI 取 `k`，SINDI_V2 取 `500 * k`。例如，`k = 10` 时，如需沿用旧版默认候选数，请设置 `n_candidate: 10`。
-- **检查删除和更新逻辑。** SINDI 支持通过 `MARK_REMOVE` 标记删除。SINDI_V2 不支持 `Remove`，可用 ID 过滤屏蔽文档或重建索引。旧版 `UpdateVector` 只检查向量包含关系，SINDI_V2 不支持该调用。
+
+`Factory::CreateIndex("sindi", ...)` 和从旧快照自动加载的索引均使用 V2 执行，保留 `SINDI` 类型及旧统计字段。无删除时该入口继续写出旧格式。首次保存含删除标记的索引时，BinarySet 键和流式索引名切换为 `"sindi_v2"`，布局版本为 3。旧程序无法读取升级后的快照。
+
+无 footer 的历史可变索引不包含自描述参数，需用匹配的构建参数显式创建实例。读取时自动识别，无需启用 `deserialize_without_footer`。不可变布局需要原始格式元数据。
+
+1. 保留旧快照。用旧版构建参数创建 `"sindi_v2"`，在 `index_param` 增加 `"term_io": {"type":"memory_io"}`，精排存储使用默认的 `block_memory_io`。保持窗口大小、量化、重映射和 `immutable` 等配置一致。
+2. 在该实例上调用 `Deserialize`（BinarySet、ReaderSet 或输入流），流式格式用 `DeserializeStreaming`。直接调用 `Index::Load` 仍会按快照中的索引类型加载。
+3. 旧快照没有保存逻辑删除标记。先从业务记录恢复删除状态，核对有效 ID、结果和召回率，再用 V2 序列化到新位置。无法核对时应从有效数据重建。
+
+稀疏内积距离为 `1 - inner_product`，可以为负。使用 `RangeSearch` 时可传有限的负半径。
+
+检索可以继续传 `"sindi"`。该键保留旧版 `n_candidate: 0` 取 k、重映射后查询词全部缺失时返回空结果等语义。同时提供两个键时优先使用 `"sindi_v2"`。并行策略统计使用 `sindi_v2_strategy`。
+
+### 诊断
+
+`GetStats()` 报告物理行数、有效行数、删除数、窗口与倒排链分布。结构指标包含尚未回收的记录，质量抽样只使用有效行。`AnalyzeIndexBySearch` 支持批量稀疏查询，输出耗时、结果数、预计扫描的倒排项数、召回率、裁剪与量化偏差、精排前后召回率。过滤、阈值或范围请求只报告实际搜索的结果数和耗时，不使用无过滤的全库真值。
+
+在搜索参数顶层添加 `"analyze": {"base_path":"base.csr","save_groundtruth_path":"gt.bin"}` 可生成真值。CSR 需按内部插入顺序包含每个物理行，包括已删除行。再次分析用 `groundtruth_path` 读取与当前有效标签和查询匹配的真值。未提供原始数据时，FP32 精排提供精确参考，FP16 和 DMQ8 提供近似参考。缺失指标的原因见 `_analysis.skipped`。
+
+使用原始向量生成真值时，`doc_prune_recall` 比较文档裁剪前后的 top-k，`quantization_recall` 衡量关闭查询裁剪后的 SQ8 候选覆盖率。直接加载真值时，前者沿用旧版候选覆盖率，并通过 `doc_prune_recall_reference` 标明。生成真值需要逐查询扫描有效文档，建议离线抽样分析。
+
+- 新写入的快照需要 V2 读取器。含删除标记的快照使用布局版本 3，升级所有读取器后再启用删除。
+- `Remove` 只支持逻辑删除（`MARK_REMOVE`）。`UpdateVector` 沿用旧版的向量兼容性检查，不改写倒排或精排向量，DMQ8 精排不支持此检查。增量写入需使用可变内存索引和非 DMQ8 精排。
 
 ## 实验性与高阶参数（Tier 3）
 

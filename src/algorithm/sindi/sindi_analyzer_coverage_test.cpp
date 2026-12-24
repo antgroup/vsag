@@ -36,6 +36,8 @@
 #include "analyzer/sindi_analyzer.h"
 #include "impl/allocator/safe_allocator.h"
 #include "index_common_param.h"
+#include "io/memory_block_io/memory_block_io_parameter.h"
+#include "io/memory_io/memory_io_parameter.h"
 #include "unittest.h"
 #include "vsag_exception.h"
 
@@ -118,31 +120,45 @@ MakeSparseQueries() {
     return holder;
 }
 
-std::shared_ptr<vsag::SINDI>
+vsag::InnerIndexPtr
 MakeSindiIndex(const std::shared_ptr<vsag::Allocator>& allocator,
                bool immutable,
                vsag::SparseValueQuantizationType quant_type,
                bool use_reorder,
                bool remap_term_ids,
                float doc_prune_ratio,
-               float term_prune_ratio) {
+               float term_prune_ratio,
+               bool v2 = false,
+               const std::string& rerank_type = "fp32") {
     vsag::IndexCommonParam common;
     common.allocator_ = allocator;
     common.metric_ = vsag::MetricType::METRIC_TYPE_IP;
     common.dim_ = 1024;
 
-    auto param = std::make_shared<vsag::SINDIParameter>();
-    param->term_id_limit = 1024;
-    param->window_size = 16;
-    param->avg_doc_term_length = 5;
-    param->immutable = immutable;
-    param->sparse_value_quant_type = quant_type;
-    param->use_reorder = use_reorder;
-    param->remap_term_ids = remap_term_ids;
-    param->doc_prune_ratio = doc_prune_ratio;
-    param->term_prune_ratio = term_prune_ratio;
+    auto configure = [&](auto param) {
+        param->term_id_limit = 1024;
+        param->window_size = 16;
+        param->avg_doc_term_length = 5;
+        param->immutable = immutable;
+        param->sparse_value_quant_type = quant_type;
+        param->use_reorder = use_reorder;
+        param->remap_term_ids = remap_term_ids;
+        param->doc_prune_ratio = doc_prune_ratio;
+        param->term_prune_ratio = term_prune_ratio;
 
-    auto index = std::make_shared<vsag::SINDI>(param, common);
+        param->rerank_type = rerank_type;
+        return param;
+    };
+    vsag::InnerIndexPtr index;
+    if (v2) {
+        auto v2_param = configure(std::make_shared<vsag::SINDIV2Parameter>());
+        v2_param->term_io_parameter = std::make_shared<vsag::MemoryIOParameter>();
+        v2_param->rerank_io_parameter = std::make_shared<vsag::MemoryBlockIOParameter>();
+        index = std::make_shared<vsag::SINDIV2>(v2_param, common);
+    } else {
+        index = std::make_shared<vsag::SINDI>(configure(std::make_shared<vsag::SINDIParameter>()),
+                                              common);
+    }
     index->InitFeatures();
     return index;
 }
@@ -262,9 +278,7 @@ TEST_CASE("SINDIAnalyzer Parameter Matrix Stats and Search", "[ut][analyzer][sin
                                      vsag::SparseValueQuantizationType::FP16,
                                      vsag::SparseValueQuantizationType::SQ8);
     const bool use_reorder = GENERATE(false, true);
-    if (immutable and use_reorder) {
-        return;
-    }
+    const bool v2 = GENERATE(false, true);
     CAPTURE(immutable, static_cast<int>(quant_type), use_reorder);
 
     // Vary remap, doc_prune_ratio, and term_prune_ratio across combinations so both
@@ -279,7 +293,8 @@ TEST_CASE("SINDIAnalyzer Parameter Matrix Stats and Search", "[ut][analyzer][sin
                                 use_reorder,
                                 remap_term_ids,
                                 doc_prune_ratio,
-                                term_prune_ratio);
+                                term_prune_ratio,
+                                v2);
     REQUIRE(index->Build(docs.MakeDataset()).empty());
 
     auto stats = vsag::JsonType::Parse(index->GetStats());
@@ -348,7 +363,8 @@ TEST_CASE("SINDIAnalyzer Parameter Matrix Stats and Search", "[ut][analyzer][sin
             }
         } else {
             REQUIRE(analysis["recall_query"].Contains("skipped_reason"));
-            REQUIRE(analysis["time_cost_query"].Contains("skipped_reason"));
+            REQUIRE(analysis["time_cost_query"].IsNumber());
+            REQUIRE(analysis["result_count"].IsNumber());
             REQUIRE(analysis["doc_prune_bias_mean"].Contains("skipped_reason"));
             if (quant_type == vsag::SparseValueQuantizationType::SQ8) {
                 REQUIRE(analysis["quantization_bias_ratio"].Contains("skipped_reason"));
@@ -359,6 +375,8 @@ TEST_CASE("SINDIAnalyzer Parameter Matrix Stats and Search", "[ut][analyzer][sin
 }
 
 TEST_CASE("SINDIAnalyzer File IO BasePath and GroundTruth", "[ut][analyzer][sindi]") {
+    const bool v2 = GENERATE(false, true);
+    CAPTURE(v2);
     auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
     fixtures::TempDir dir("sindi_analyzer_io");
 
@@ -370,7 +388,7 @@ TEST_CASE("SINDIAnalyzer File IO BasePath and GroundTruth", "[ut][analyzer][sind
 
     // Build without reorder, with SQ8 + remap + doc pruning.
     auto index = MakeSindiIndex(
-        allocator, false, vsag::SparseValueQuantizationType::SQ8, false, true, 0.4F, 0.2F);
+        allocator, false, vsag::SparseValueQuantizationType::SQ8, false, true, 0.4F, 0.2F, v2);
     REQUIRE(index->Build(docs.MakeDataset()).empty());
 
     // 1. GetStats with base_path via null-query AnalyzeIndexBySearch fallback.
@@ -425,7 +443,7 @@ TEST_CASE("SINDIAnalyzer File IO BasePath and GroundTruth", "[ut][analyzer][sind
     // 4. Empty search_params / "default" search_params and reorder index with missing groundtruth.
     {
         auto reorder_index = MakeSindiIndex(
-            allocator, false, vsag::SparseValueQuantizationType::FP32, true, false, 0.2F, 0.0F);
+            allocator, false, vsag::SparseValueQuantizationType::FP32, true, false, 0.2F, 0.0F, v2);
         REQUIRE(reorder_index->Build(docs.MakeDataset()).empty());
 
         vsag::AnalyzerParam ap(allocator.get());
@@ -455,7 +473,7 @@ TEST_CASE("SINDIAnalyzer File IO BasePath and GroundTruth", "[ut][analyzer][sind
     // 5. Empty SINDI index: direct SINDIAnalyzer & SINDI::GetStats / AnalyzeIndexBySearch.
     {
         auto empty_index = MakeSindiIndex(
-            allocator, false, vsag::SparseValueQuantizationType::FP32, true, false, 0.0F, 0.0F);
+            allocator, false, vsag::SparseValueQuantizationType::FP32, true, false, 0.0F, 0.0F, v2);
         auto empty_stats = vsag::JsonType::Parse(empty_index->GetStats());
         REQUIRE(empty_stats["total_count"].GetInt() == 0);
         REQUIRE(empty_stats["_analysis"]["status"].GetString() == "partial");
@@ -469,22 +487,22 @@ TEST_CASE("SINDIAnalyzer File IO BasePath and GroundTruth", "[ut][analyzer][sind
         // Direct SINDIAnalyzer on empty index covers empty internal branches.
         vsag::AnalyzerParam ap(allocator.get());
         ap.topk = 5;
-        vsag::SINDIAnalyzer direct(empty_index.get(), ap);
-        auto direct_stats = direct.GetStats();
+        auto direct = empty_index->CreateAnalyzer(ap);
+        auto direct_stats = direct->GetStats();
         REQUIRE(direct_stats["total_count"].GetUint64() == 0);
         REQUIRE(direct_stats["posting_length_distribution"].Contains("skipped_reason"));
         REQUIRE(direct_stats["recall_base"].Contains("skipped_reason"));
         REQUIRE(direct_stats["mean_doc_retained"]["mean"].GetFloat() == 0.0F);
         REQUIRE(direct_stats["active_term_count"]["mean"].GetFloat() == 0.0F);
 
-        auto direct_search = direct.AnalyzeIndexBySearch(req);
+        auto direct_search = direct->AnalyzeIndexBySearch(req);
         REQUIRE(direct_search.GetInnerJson()->empty());
 
         // Validation guards: null query and non-sparse query throw.
         vsag::SearchRequest null_req;
         null_req.query_ = nullptr;
         null_req.topk_ = 5;
-        REQUIRE_THROWS_AS(direct.AnalyzeIndexBySearch(null_req), vsag::VsagException);
+        REQUIRE_THROWS_AS(direct->AnalyzeIndexBySearch(null_req), vsag::VsagException);
 
         float dense_vec[4] = {1.0F, 2.0F, 3.0F, 4.0F};
         auto dense_ds =
@@ -492,18 +510,20 @@ TEST_CASE("SINDIAnalyzer File IO BasePath and GroundTruth", "[ut][analyzer][sind
         vsag::SearchRequest dense_req;
         dense_req.query_ = dense_ds;
         dense_req.topk_ = 5;
-        REQUIRE_THROWS_AS(direct.AnalyzeIndexBySearch(dense_req), vsag::VsagException);
+        REQUIRE_THROWS_AS(direct->AnalyzeIndexBySearch(dense_req), vsag::VsagException);
     }
 }
 
 TEST_CASE("SINDIAnalyzer Malformed CSR and GroundTruth Guards", "[ut][analyzer][sindi]") {
+    const bool v2 = GENERATE(false, true);
+    CAPTURE(v2);
     auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
     fixtures::TempDir dir("sindi_analyzer_malformed");
 
     const auto docs = MakeSparseDocs(8);
     const auto queries = MakeSparseQueries();
     auto index = MakeSindiIndex(
-        allocator, false, vsag::SparseValueQuantizationType::FP32, false, false, 0.0F, 0.0F);
+        allocator, false, vsag::SparseValueQuantizationType::FP32, false, false, 0.0F, 0.0F, v2);
     REQUIRE(index->Build(docs.MakeDataset()).empty());
 
     auto run_with_base_path = [&](const std::string& path) {
@@ -654,7 +674,7 @@ TEST_CASE("SINDIAnalyzer Malformed CSR and GroundTruth Guards", "[ut][analyzer][
         // Unwritable directory path
         const auto large_label_docs = MakeSparseDocs(8, int64_t{1} << 35);
         auto large_idx = MakeSindiIndex(
-            allocator, false, vsag::SparseValueQuantizationType::FP32, true, false, 0.0F, 0.0F);
+            allocator, false, vsag::SparseValueQuantizationType::FP32, true, false, 0.0F, 0.0F, v2);
         REQUIRE(large_idx->Build(large_label_docs.MakeDataset()).empty());
 
         vsag::SearchRequest req;
@@ -674,24 +694,23 @@ TEST_CASE("SINDIAnalyzer Malformed CSR and GroundTruth Guards", "[ut][analyzer][
 }
 
 TEST_CASE("SINDIAnalyzer reference follows the rerank storage", "[ut][analyzer][sindi]") {
+    const bool v2 = GENERATE(false, true);
+    CAPTURE(v2);
     auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
     const auto docs = MakeSparseDocs(32);
     const auto queries = MakeSparseQueries();
     const std::string rerank_type = GENERATE(std::string("fp32"), std::string("fp16"));
     CAPTURE(rerank_type);
 
-    vsag::IndexCommonParam common;
-    common.allocator_ = allocator;
-    common.metric_ = vsag::MetricType::METRIC_TYPE_IP;
-    common.dim_ = 1024;
-    auto param = std::make_shared<vsag::SINDIParameter>();
-    param->term_id_limit = 1024;
-    param->window_size = 16;
-    param->avg_doc_term_length = 5;
-    param->use_reorder = true;
-    param->rerank_type = rerank_type;
-    auto index = std::make_shared<vsag::SINDI>(param, common);
-    index->InitFeatures();
+    auto index = MakeSindiIndex(allocator,
+                                false,
+                                vsag::SparseValueQuantizationType::FP32,
+                                true,
+                                false,
+                                0.F,
+                                0.F,
+                                v2,
+                                rerank_type);
     REQUIRE(index->Build(docs.MakeDataset()).empty());
 
     // fp16 rerank codes are lossy, so a reference decoded from them is only approximate.

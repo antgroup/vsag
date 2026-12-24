@@ -16,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include "framework/daily_test_plan.h"
 #include "sindi_test_fixture.h"
 #include "vsag/engine.h"
 #include "vsag/search_resource.h"
@@ -26,6 +27,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI Timeout Search",
                              "[ft][sindi][timeout][pr]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.use_reorder = false;
     auto build_param =
         nlohmann::json::parse(fixtures::SINDITestIndex::GenerateBuildParameter(param));
@@ -35,7 +38,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     queryOptions.max_background_workers = 15;
     vsag::SearchResource resources(common, queryOptions);
     vsag::Engine engine(&resources);
-    auto created = engine.CreateIndex("sindi", build_param.dump());
+    auto created = engine.CreateIndex(param.Name(), build_param.dump());
     REQUIRE(created.has_value());
     auto index = created.value();
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
@@ -72,11 +75,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
 
     const auto parallel_timeout_param = deadline_params(immediate_deadline_ms, true);
     const auto generous_parallel = deadline_params(generous_deadline_ms, true);
+    const auto strategy_key = param.v2 ? "sindi_v2_strategy" : "sindi_strategy";
+    const auto strategy = param.v2 ? "partition_search" : "accel_v1";
     auto parallel = index->KnnSearch(query, topk, generous_parallel);
     REQUIRE(parallel.has_value());
     REQUIRE(parallel.value()->GetDim() == topk);
-    REQUIRE(nlohmann::json::parse(parallel.value()->GetStatistics())["sindi_strategy"] ==
-            "accel_v1");
+    REQUIRE(nlohmann::json::parse(parallel.value()->GetStatistics())[strategy_key] == strategy);
     parallel = index->KnnSearch(query, topk, parallel_timeout_param);
     REQUIRE_FALSE(parallel.has_value());
     REQUIRE(parallel.error().type == vsag::ErrorType::INTERNAL_ERROR);
@@ -89,8 +93,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
     auto parallel_request = index->SearchWithRequest(request);
     REQUIRE(parallel_request.has_value());
     REQUIRE(parallel_request.value()->GetDim() == topk);
-    REQUIRE(nlohmann::json::parse(parallel_request.value()->GetStatistics())["sindi_strategy"] ==
-            "accel_v1");
+    REQUIRE(nlohmann::json::parse(parallel_request.value()->GetStatistics())[strategy_key] ==
+            strategy);
     request.params_str_ = parallel_timeout_param;
     parallel_request = index->SearchWithRequest(request);
     REQUIRE_FALSE(parallel_request.has_value());

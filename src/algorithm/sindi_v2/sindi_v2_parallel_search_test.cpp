@@ -580,6 +580,27 @@ CheckPartitionScores(bool extension) {
         REQUIRE(common.search_resources_->busy == 0);
         REQUIRE(common.search_resources_->callers == 0);
     }
+    SECTION("logical deletion composes with leased filters and parallel requests") {
+        REQUIRE(index.Remove({labels.back(), labels[30]}, RemoveMode::MARK_REMOVE) == 2);
+        auto filter = std::make_shared<IndependentFilter>();
+        filter->predicate = [](int64_t id) { return id % 2 == 0; };
+        const auto expected = index.KnnSearch(query, 5, request(1, 0), filter);
+        REQUIRE(expected->GetDim() == 5);
+        REQUIRE(expected->GetIds()[0] == 134);
+        for (int i = 0; i < expected->GetDim(); ++i) {
+            REQUIRE(expected->GetIds()[i] != 130);
+        }
+        SearchRequest req;
+        req.query_ = query;
+        req.params_str_ = request(4, 0);
+        req.topk_ = 5;
+        req.filter_ = filter;
+        req.enable_filter_ = true;
+        auto result = index.SearchWithRequest(req);
+        SameResults(result, expected);
+        REQUIRE(result->GetStatistics({"sindi_v2_strategy"})[0] == "\"partition_search\"");
+        REQUIRE(filter->counters->leases == 0);
+    }
     SECTION("range remains serial when parallelism is requested") {
         const auto actual = index.RangeSearch(query, 2.0F, request(4, 0), nullptr, 10);
         SameResults(actual, index.RangeSearch(query, 2.0F, request(1, 0), nullptr, 10));

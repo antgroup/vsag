@@ -23,6 +23,8 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI Serialize File",
                              "[ft][serialize][sindi]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.deserialize_without_footer = DAILY_GENERATE(true, false);
     param.deserialize_without_buffer = true;
     param.use_reorder = DAILY_GENERATE(true, false);
@@ -39,7 +41,7 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
             param.remap_term_ids,
             param.deserialize_without_footer);
     const fixtures::BlockSizeLimitGuard block_size_guard(size);
-    const std::string name = "sindi";
+    const std::string name = param.Name();
     const auto make_index = [&] { return TestFactory(name, build_param, true); };
     auto index = make_index();
     SECTION("serialize empty index") {

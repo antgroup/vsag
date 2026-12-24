@@ -1875,7 +1875,9 @@ TEST_CASE("SINDIV2 immutable memory load keeps pruned remap dictionary consisten
     REQUIRE(SINDIV2TestAccess::TryMap(built, 100).has_value());
     REQUIRE_FALSE(SINDIV2TestAccess::TryMap(built, 200).has_value());
     const auto quantization = SINDIV2TestAccess::QuantizationParamsValue(built);
-    REQUIRE(std::abs(quantization.min_val - 1.0F) < 1e-6F);
+    // The dictionary contains retained terms only, but calibration includes
+    // the original low weight so the retained 1.0 posting has a nonzero code.
+    REQUIRE(std::abs(quantization.min_val - 0.1F) < 1e-6F);
     REQUIRE(std::abs(quantization.max_val - 1.0F) < 1e-6F);
 
     std::stringstream stream;
@@ -2089,7 +2091,8 @@ TEST_CASE("SINDIV2 request threshold and radius validation", "[ut][SINDIV2][revi
                     }
                     request.threshold_.reset();
                     request.mode_ = SearchMode::RANGE_SEARCH;
-                    for (float radius : {-1.0F, std::numeric_limits<float>::quiet_NaN()}) {
+                    for (float radius : {-std::numeric_limits<float>::infinity(),
+                                         std::numeric_limits<float>::quiet_NaN()}) {
                         request.radius_ = radius;
                         CHECK_THROWS_AS(inner->SearchWithRequest(request), VsagException);
                         CHECK_THROWS_AS(
@@ -2688,7 +2691,7 @@ TEST_CASE("SINDIV2 SearchWithRequest covers unmapped terms, reasoning, threshold
         REQUIRE_THROWS_AS(index.SearchWithRequest(bad_req), VsagException);
 
         bad_req.mode_ = SearchMode::RANGE_SEARCH;
-        bad_req.radius_ = -1.0F;
+        bad_req.radius_ = std::numeric_limits<float>::quiet_NaN();
         REQUIRE_THROWS_AS(index.SearchWithRequest(bad_req), VsagException);
     }
 }

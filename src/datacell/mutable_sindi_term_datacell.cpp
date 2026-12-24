@@ -1035,13 +1035,28 @@ MutableSindiTermDataCell::DeserializeWindow(StreamReader& reader,
     window = MutableSINDIWindow(allocator_);
     uint32_t term_capacity;
     StreamReader::ReadObj(reader, term_capacity);
+    // Footerless legacy files have no type marker. Validate lengths before allocating.
+    constexpr auto min_term_bytes = 2 * sizeof(uint64_t) + sizeof(uint32_t);
+    CHECK_ARGUMENT(term_capacity <= (reader.Length() - reader.GetCursor()) / min_term_bytes,
+                   "invalid SINDI term capacity");
+    auto read_vector = [&reader](auto& values) {
+        uint64_t size = 0;
+        StreamReader::ReadObj(reader, size);
+        CHECK_ARGUMENT(size <= (reader.Length() - reader.GetCursor()) / sizeof(values[0]),
+                       "invalid SINDI vector length");
+        values.resize(size);
+        reader.Read(reinterpret_cast<char*>(values.data()), size * sizeof(values[0]));
+    };
     this->ResizeTermList(window, term_capacity);
     Vector<uint32_t> ids_buffer(allocator_);
     Vector<float> data_buffer(allocator_);
     for (uint32_t i = 0; i < term_capacity; ++i) {
-        StreamReader::ReadVector(reader, ids_buffer);
-        StreamReader::ReadVector(reader, data_buffer);
+        read_vector(ids_buffer);
+        read_vector(data_buffer);
         if (not ids_buffer.empty()) {
+            CHECK_ARGUMENT(
+                ids_buffer.size() * GetTermValueCodeSize() <= data_buffer.size() * sizeof(float),
+                "SINDI posting values are truncated");
             window.term_ids_[i] = std::make_unique<Vector<uint16_t>>(allocator_);
             window.term_datas_[i] =
                 std::make_unique<Vector<uint8_t>>(sizeof(float) * data_buffer.size(), allocator_);
@@ -1056,11 +1071,16 @@ MutableSindiTermDataCell::DeserializeWindow(StreamReader& reader,
             }
         }
     }
-    StreamReader::ReadVector(reader, window.term_sizes_);
+    read_vector(window.term_sizes_);
+    CHECK_ARGUMENT(window.term_sizes_.size() == term_capacity, "invalid SINDI term sizes");
     for (uint64_t i = 0; i < window.term_ids_.size(); ++i) {
-        if (i >= window.term_sizes_.size() || window.term_sizes_[i] == 0) {
+        if (window.term_sizes_[i] == 0) {
             window.term_ids_[i].reset();
             window.term_datas_[i].reset();
+        } else {
+            const bool valid_postings =
+                window.term_ids_[i] && window.term_sizes_[i] <= window.term_ids_[i]->size();
+            CHECK_ARGUMENT(valid_postings, "invalid SINDI posting count");
         }
     }
 

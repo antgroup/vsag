@@ -30,6 +30,7 @@
 #include "analyze_io.h"
 #include "analyze_options.h"
 #include "simd/fp16_simd.h"
+#include "utils/search_threshold.h"
 #include "utils/sparse_vector_transform.h"
 #include "vsag_exception.h"
 
@@ -128,7 +129,25 @@ copy_sparse_vector(const SparseVector& source, SparseVector* target, Allocator* 
 
 float
 get_sparse_distance(const SparseVector& query, const SparseVector& base) {
+    if ((query.len_ == 0U) || (base.len_ == 0U)) {
+        return 1.F;
+    }
     float dot = 0.0F;
+    // Build pruning emits terms in descending weight order, whereas CSR usually uses ID order.
+    if (!std::is_sorted(query.ids_, query.ids_ + query.len_) ||
+        !std::is_sorted(base.ids_, base.ids_ + base.len_)) {
+        std::unordered_map<uint32_t, float> weights;
+        for (uint32_t i = 0; i < query.len_; ++i) {
+            weights[query.ids_[i]] = query.vals_[i];
+        }
+        for (uint32_t i = 0; i < base.len_; ++i) {
+            auto it = weights.find(base.ids_[i]);
+            if (it != weights.end()) {
+                dot += it->second * base.vals_[i];
+            }
+        }
+        return 1.F - dot;
+    }
     uint32_t query_idx = 0;
     uint32_t base_idx = 0;
     while (query_idx < query.len_ && base_idx < base.len_) {
@@ -164,30 +183,18 @@ set_skip_metrics(JsonType& stats, const std::string& reason) {
 }
 
 int64_t
-resolve_candidate_count(const SINDISearchParameter& search_param, int64_t topk) {
+resolve_candidate_count(const SINDIV2SearchParameter& search_param, int64_t topk) {
+    if (!search_param.legacy_search && (search_param.n_candidate == 0U)) {
+        return SPARSE_AMPLIFICATION_FACTOR * topk;
+    }
     return std::max<int64_t>(search_param.n_candidate, topk);
 }
 
 }  // namespace
 
-void
-SINDIAnalyzer::get_pruned_sparse_vector_by_inner_id(InnerIdType inner_id,
-                                                    SparseVector* data,
-                                                    Allocator* specified_allocator) const {
-    std::shared_lock rlock(sindi_->global_mutex_);
-    Allocator* allocator =
-        specified_allocator != nullptr ? specified_allocator : sindi_->allocator_;
-    sindi_->term_datacell_->GetSparseVector(inner_id, data, allocator);
-    if (sindi_->remap_term_ids_ && sindi_->term_id_mapper_) {
-        for (uint32_t i = 0; i < data->len_; ++i) {
-            data->ids_[i] = sindi_->term_id_mapper_->ReverseMap(data->ids_[i]);
-        }
-    }
-}
-
 std::vector<std::pair<float, int64_t>>
 SINDIAnalyzer::collect_coarse_candidates(const SparseVector& query,
-                                         const SINDISearchParameter& search_param,
+                                         const SINDIV2SearchParameter& search_param,
                                          int64_t candidate_count) const {
     std::shared_lock rlock(sindi_->global_mutex_);
     std::vector<std::pair<float, int64_t>> coarse_candidates;
@@ -208,6 +215,7 @@ SINDIAnalyzer::collect_coarse_candidates(const SparseVector& query,
     InnerSearchParam inner_param;
     inner_param.ef = candidate_count;
     inner_param.topk = candidate_count;
+    inner_param.is_inner_id_allowed = sindi_->label_table_->GetDeletedIdsFilter();
     MaxHeap heap(sindi_->allocator_);
     auto computer = std::make_shared<SparseTermComputer>(effective_query,
                                                          search_param,
@@ -217,6 +225,13 @@ SINDIAnalyzer::collect_coarse_candidates(const SparseVector& query,
 
     Vector<float> dists(sindi_->window_size_, 0.0F, sindi_->allocator_);
     SindiQueryContext query_context(sindi_->allocator_);
+    Vector<uint32_t> query_terms(sindi_->allocator_);
+    while (computer->HasNextTerm()) {
+        query_terms.push_back(computer->GetTerm(computer->NextTermIter()));
+    }
+    computer->ResetTerm();
+    query_context.query_term_buffers =
+        sindi_->term_datacell_->LoadQueryTermBuffers(query_terms, sindi_->allocator_);
     for (int64_t cur = 0; cur < static_cast<int64_t>(sindi_->term_datacell_->GetWindowCount());
          ++cur) {
         auto window_start_id = static_cast<uint32_t>(cur * sindi_->window_size_);
@@ -234,7 +249,7 @@ SINDIAnalyzer::collect_coarse_candidates(const SparseVector& query,
                                                        inner_param,
                                                        window_start_id,
                                                        KNN_SEARCH,
-                                                       false,
+                                                       inner_param.is_inner_id_allowed != nullptr,
                                                        query_context);
         } else {
             const auto remaining = static_cast<uint64_t>(sindi_->cur_element_count_) -
@@ -247,7 +262,7 @@ SINDIAnalyzer::collect_coarse_candidates(const SparseVector& query,
                                                       inner_param,
                                                       window_start_id,
                                                       KNN_SEARCH,
-                                                      false);
+                                                      inner_param.is_inner_id_allowed != nullptr);
         }
     }
 
@@ -258,119 +273,6 @@ SINDIAnalyzer::collect_coarse_candidates(const SparseVector& query,
         heap.pop();
     }
     return coarse_candidates;
-}
-
-std::vector<std::pair<float, int64_t>>
-SINDIAnalyzer::collect_doc_prune_candidates(const SparseVector& query,
-                                            const SINDISearchParameter& search_param,
-                                            int64_t candidate_count) const {
-    std::shared_lock rlock(sindi_->global_mutex_);
-    std::vector<std::pair<float, int64_t>> doc_prune_candidates;
-    if (candidate_count <= 0 || query.len_ == 0) {
-        return doc_prune_candidates;
-    }
-    if (sindi_->mutable_term_datacell_ == nullptr) {
-        rlock.unlock();
-        return this->collect_coarse_candidates(query, search_param, candidate_count);
-    }
-
-    SparseVector effective_query = query;
-    Vector<uint32_t> tmp_ids(sindi_->allocator_);
-    Vector<float> tmp_vals(sindi_->allocator_);
-    if (sindi_->remap_term_ids_) {
-        effective_query = sindi_->remap_sparse_vector_for_query(query, tmp_ids, tmp_vals);
-        if (effective_query.len_ == 0) {
-            return doc_prune_candidates;
-        }
-    }
-
-    InnerSearchParam inner_param;
-    inner_param.ef = candidate_count;
-    inner_param.topk = candidate_count;
-    MaxHeap heap(sindi_->allocator_);
-    auto computer =
-        std::make_shared<SparseTermComputer>(effective_query,
-                                             search_param,
-                                             sindi_->allocator_,
-                                             sindi_->mutable_term_datacell_->GetWindowCount());
-    const bool use_term_lists_heap_insert = sindi_->UseTermListsHeapInsert(search_param);
-    SindiQueryContext query_context(sindi_->allocator_);
-
-    Vector<float> dists(sindi_->window_size_, 0.0F, sindi_->allocator_);
-
-    for (int64_t cur = 0;
-         cur < static_cast<int64_t>(sindi_->mutable_term_datacell_->GetWindowCount());
-         ++cur) {
-        auto window_start_id = static_cast<uint32_t>(cur * sindi_->window_size_);
-        const auto& term_list = sindi_->mutable_term_datacell_->GetWindow(cur);
-        std::fill(dists.begin(), dists.end(), 0.0F);
-
-        while (computer->HasNextTerm()) {
-            auto term_idx = computer->NextTermIter();
-            auto term = computer->GetTerm(term_idx);
-            if (term >= term_list.term_sizes_.size() || term_list.term_sizes_[term] == 0) {
-                continue;
-            }
-            const auto posting_count = term_list.term_sizes_[term];
-            const auto term_size = computer->GetTermScanCount(posting_count);
-            if (term_size == 0) {
-                continue;
-            }
-
-            if (is_sq8_value_quantization(sindi_->sparse_value_quant_type_)) {
-                computer->ScanForAccumulateSQ8(term_idx,
-                                               term_list.term_ids_[term]->data(),
-                                               term_list.term_datas_[term]->data(),
-                                               term_size,
-                                               dists.data());
-            } else if (sindi_->sparse_value_quant_type_ == SparseValueQuantizationType::FP16) {
-                computer->ScanForAccumulateFP16Bytes(term_idx,
-                                                     term_list.term_ids_[term]->data(),
-                                                     term_list.term_datas_[term]->data(),
-                                                     term_size,
-                                                     dists.data());
-            } else {
-                computer->ScanForAccumulateFloatBytes(term_idx,
-                                                      term_list.term_ids_[term]->data(),
-                                                      term_list.term_datas_[term]->data(),
-                                                      term_size,
-                                                      dists.data());
-            }
-        }
-        computer->ResetTerm();
-
-        if (use_term_lists_heap_insert) {
-            sindi_->mutable_term_datacell_
-                ->InsertHeapByWindow(  // NOLINT(readability-suspicious-call-argument)
-                    dists.data(),
-                    cur,
-                    computer,
-                    heap,
-                    inner_param,
-                    window_start_id,
-                    KNN_SEARCH,
-                    false,
-                    query_context);
-        } else {
-            const auto window_document_count = static_cast<uint32_t>(std::min<int64_t>(
-                sindi_->window_size_, sindi_->cur_element_count_ - window_start_id));
-            sindi_->mutable_term_datacell_->InsertHeapByDists(dists.data(),
-                                                              window_document_count,
-                                                              heap,
-                                                              inner_param,
-                                                              window_start_id,
-                                                              KNN_SEARCH,
-                                                              false);
-        }
-    }
-
-    doc_prune_candidates.resize(heap.size());
-    for (int64_t idx = static_cast<int64_t>(heap.size()) - 1; idx >= 0; --idx) {
-        doc_prune_candidates[idx] = {1.0F + heap.top().first,
-                                     sindi_->label_table_->GetLabelById(heap.top().second)};
-        heap.pop();
-    }
-    return doc_prune_candidates;
 }
 
 std::vector<std::pair<float, int64_t>>
@@ -386,12 +288,7 @@ SINDIAnalyzer::rerank_candidates(const SparseVector& query,
         auto exact_dist = calculate_exact_distance_by_label(query, coarse.second);
         reranked.emplace_back(exact_dist, coarse.second);
     }
-    std::sort(reranked.begin(), reranked.end(), [](const auto& left, const auto& right) {
-        if (std::abs(left.first - right.first) > K_ANALYZE_EPSILON) {
-            return left.first < right.first;
-        }
-        return left.second < right.second;
-    });
+    std::sort(reranked.begin(), reranked.end());
     if (static_cast<int64_t>(reranked.size()) > topk) {
         reranked.resize(static_cast<size_t>(topk));
     }
@@ -408,7 +305,7 @@ SINDIAnalyzer::get_original_sparse_vector_by_inner_id(InnerIdType inner_id,
     if (allocator == nullptr) {
         return false;
     }
-    if (sindi_->use_reorder_) {
+    if (sindi_->use_reorder_ && !base_dataset) {
         sindi_->GetSparseVectorByInnerId(inner_id, data, allocator);
         return true;
     }
@@ -423,7 +320,8 @@ SINDIAnalyzer::get_original_sparse_vector_by_inner_id(InnerIdType inner_id,
 float
 SINDIAnalyzer::calculate_exact_distance_by_label(const SparseVector& query,
                                                  int64_t label,
-                                                 const DatasetPtr& base_dataset) const {
+                                                 const DatasetPtr& base_dataset,
+                                                 float* pruned_distance) const {
     auto inner_id = sindi_->label_table_->GetIdByLabel(label);
     SparseVector original{};
     if (not get_original_sparse_vector_by_inner_id(
@@ -431,17 +329,14 @@ SINDIAnalyzer::calculate_exact_distance_by_label(const SparseVector& query,
         return std::numeric_limits<float>::max();
     }
     auto distance = get_sparse_distance(query, original);
+    if (pruned_distance != nullptr) {
+        Vector<std::pair<uint32_t, float>> terms(sindi_->allocator_);
+        Vector<uint32_t> ids(sindi_->allocator_);
+        Vector<float> values(sindi_->allocator_);
+        *pruned_distance = get_sparse_distance(
+            query, sindi_->sort_and_prune_sparse_vector_for_build(original, terms, ids, values));
+    }
     release_sparse_vector(sindi_->allocator_, &original);
-    return distance;
-}
-
-float
-SINDIAnalyzer::calculate_pruned_distance_by_label(const SparseVector& query, int64_t label) const {
-    auto inner_id = sindi_->label_table_->GetIdByLabel(label);
-    SparseVector pruned{};
-    get_pruned_sparse_vector_by_inner_id(inner_id, &pruned, sindi_->allocator_);
-    auto distance = get_sparse_distance(query, pruned);
-    release_sparse_vector(sindi_->allocator_, &pruned);
     return distance;
 }
 
@@ -459,7 +354,8 @@ SINDIAnalyzer::generated_reference(const DatasetPtr& base_dataset) const {
 DatasetPtr
 SINDIAnalyzer::calculate_ground_truth(const DatasetPtr& query_dataset,
                                       int64_t topk,
-                                      const DatasetPtr& base_dataset) const {
+                                      const DatasetPtr& base_dataset,
+                                      float& doc_recall) const {
     if (query_dataset == nullptr || query_dataset->GetSparseVectors() == nullptr || topk <= 0) {
         return nullptr;
     }
@@ -471,20 +367,37 @@ SINDIAnalyzer::calculate_ground_truth(const DatasetPtr& query_dataset,
     auto query_count = query_dataset->GetNumElements();
     auto base_count = base_dataset == nullptr ? sindi_->cur_element_count_.load()
                                               : base_dataset->GetNumElements();
-    auto effective_topk = std::min<int64_t>(topk, base_count);
+    auto effective_topk = std::min<int64_t>(topk, sindi_->GetNumElements());
     if (effective_topk <= 0) {
         return nullptr;
     }
 
+    CHECK_ARGUMENT(static_cast<uint64_t>(query_count) <=
+                       std::numeric_limits<size_t>::max() / sizeof(int64_t) / effective_topk,
+                   "ground truth is too large");
     auto* ids = static_cast<int64_t*>(sindi_->allocator_->Allocate(
         sizeof(int64_t) * static_cast<size_t>(query_count) * effective_topk));
+    auto ground_truth = Dataset::Make();
+    ground_truth->NumElements(query_count)
+        ->Dim(effective_topk)
+        ->Ids(ids)
+        ->Owner(true, sindi_->allocator_);
     auto* distances = static_cast<float*>(sindi_->allocator_->Allocate(
         sizeof(float) * static_cast<size_t>(query_count) * effective_topk));
-
+    ground_truth->Distances(distances);
+    // Compare top-k before and after document pruning, without quantization or query pruning.
+    Vector<std::pair<uint32_t, float>> terms(sindi_->allocator_);
+    Vector<uint32_t> pruned_ids(sindi_->allocator_);
+    Vector<float> values(sindi_->allocator_);
+    uint64_t matches = 0;
     for (int64_t query_idx = 0; query_idx < query_count; ++query_idx) {
         std::priority_queue<std::pair<float, int64_t>> heap;
+        std::priority_queue<std::pair<float, int64_t>> pruned_heap;
         const auto& query = query_dataset->GetSparseVectors()[query_idx];
         for (int64_t base_idx = 0; base_idx < base_count; ++base_idx) {
+            if ((sindi_->GetNumberRemoved() != 0) && sindi_->label_table_->IsRemoved(base_idx)) {
+                continue;
+            }
             SparseVector original{};
             const SparseVector* base_vector = nullptr;
             if (base_dataset != nullptr && base_dataset->GetSparseVectors() != nullptr) {
@@ -494,30 +407,41 @@ SINDIAnalyzer::calculate_ground_truth(const DatasetPtr& query_dataset,
                 base_vector = &original;
             }
 
-            auto label = base_dataset != nullptr && base_dataset->GetIds() != nullptr
-                             ? base_dataset->GetIds()[base_idx]
-                             : sindi_->label_table_->GetLabelById(base_idx);
-            heap.emplace(get_sparse_distance(query, *base_vector), label);
+            auto label = sindi_->label_table_->GetLabelById(base_idx);
+            const auto exact = get_sparse_distance(query, *base_vector);
+            heap.emplace(exact, label);
+            if (sindi_->doc_prune_ratio_ > 0) {
+                auto pruned = sindi_->sort_and_prune_sparse_vector_for_build(
+                    *base_vector, terms, pruned_ids, values);
+                pruned_heap.emplace(get_sparse_distance(query, pruned), label);
+                if (static_cast<int64_t>(pruned_heap.size()) > effective_topk) {
+                    pruned_heap.pop();
+                }
+            }
             if (static_cast<int64_t>(heap.size()) > effective_topk) {
                 heap.pop();
             }
             release_sparse_vector(sindi_->allocator_, &original);
         }
 
+        std::unordered_set<int64_t> retained;
+        while (!pruned_heap.empty()) {
+            retained.insert(pruned_heap.top().second);
+            pruned_heap.pop();
+        }
         for (int64_t rank = effective_topk - 1; rank >= 0; --rank) {
             auto offset = static_cast<size_t>(query_idx) * effective_topk + rank;
             ids[offset] = heap.top().second;
+            matches += static_cast<uint64_t>(sindi_->doc_prune_ratio_ == 0 ||
+                                             retained.contains(ids[offset]));
             distances[offset] = heap.top().first;
             heap.pop();
         }
     }
 
-    auto ground_truth = Dataset::Make();
-    ground_truth->NumElements(query_count)
-        ->Dim(effective_topk)
-        ->Ids(ids)
-        ->Distances(distances)
-        ->Owner(true, sindi_->allocator_);
+    doc_recall =
+        static_cast<float>(static_cast<double>(matches) / (static_cast<double>(query_count) *
+                                                           static_cast<double>(effective_topk)));
     return ground_truth;
 }
 
@@ -587,71 +511,114 @@ calculate_candidate_recall(const std::vector<std::pair<float, int64_t>>& candida
 
 }  // namespace
 
-JsonType
-SINDIAnalyzer::get_active_term_count_stats() const {
-    std::vector<float> active_means;
-    std::vector<float> active_counts;
-    if (sindi_->term_datacell_ == nullptr) {
-        return make_skip_json("index is not built");
+// Walk each posting once. In particular, never reconstruct one full disk
+// vocabulary per sampled document just to count its retained terms.
+void
+SINDIAnalyzer::collect_structure(JsonType& stats, const DatasetPtr& base_dataset) const {
+    std::shared_lock rlock(sindi_->global_mutex_);
+    const auto& cell = sindi_->term_datacell_;
+    const auto windows = cell->GetWindowCount();
+    std::vector<float> counts(windows, 0);
+    std::vector<float> ratios(windows, 0);
+    std::vector<float> lengths;
+    std::vector<uint32_t> retained;
+    if (sindi_->use_reorder_ || base_dataset) {
+        retained.resize(sindi_->cur_element_count_.load());
     }
-    const auto window_count = sindi_->term_datacell_->GetWindowCount();
-    active_means.reserve(window_count);
-    active_counts.reserve(window_count);
-
-    if (sindi_->immutable_term_datacell_ != nullptr) {
-        for (const auto& window : sindi_->immutable_term_datacell_->GetWindows()) {
-            float active_count = 0.0F;
-            for (uint64_t term = 0; term + 1 < window.offsets.size(); ++term) {
-                if (window.offsets[term] != window.offsets[term + 1]) {
-                    active_count += 1.0F;
+    auto visit = [&](uint32_t window, const uint16_t* ids, uint32_t count) {
+        if (count == 0) {
+            return;
+        }
+        ++counts[window];
+        lengths.push_back(static_cast<float>(count));
+        if (!retained.empty()) {
+            const auto offset = static_cast<uint64_t>(window) * sindi_->window_size_;
+            for (uint32_t i = 0; i < count; ++i) {
+                CHECK_ARGUMENT(offset + ids[i] < retained.size(), "invalid SINDI posting");
+                ++retained[offset + ids[i]];
+            }
+        }
+    };
+    if (auto compact = std::dynamic_pointer_cast<ImmutableSindiTermDataCell>(cell)) {
+        for (uint32_t w = 0; w < windows; ++w) {
+            const auto& window = compact->GetWindows()[w];
+            for (uint64_t t = 1; t < window.offsets.size(); ++t) {
+                const auto begin = window.offsets[t - 1];
+                const auto count = window.offsets[t] - begin;
+                if (count != 0U) {
+                    visit(w, window.id_payloads.data() + begin, count);
                 }
             }
-            active_counts.push_back(active_count);
-            const auto denominator = static_cast<float>(
-                std::max<uint64_t>(1,
-                                   sindi_->remap_term_ids_ ? window.sorted_global_terms.size()
-                                                           : window.offsets.size() - 1));
-            active_means.push_back(active_count / denominator);
+            ratios[w] =
+                counts[w] / static_cast<float>(std::max<uint64_t>(1, window.offsets.size() - 1));
+        }
+    } else if (auto memory = std::dynamic_pointer_cast<MutableSindiTermDataCell>(cell)) {
+        for (uint32_t w = 0; w < windows; ++w) {
+            const auto& window = memory->GetWindow(w);
+            for (uint64_t t = 0; t < window.term_sizes_.size(); ++t) {
+                if (window.term_sizes_[t] != 0U) {
+                    visit(w, window.term_ids_[t]->data(), window.term_sizes_[t]);
+                }
+            }
+            ratios[w] = counts[w] / static_cast<float>(std::max(1U, window.term_capacity_));
         }
     } else {
-        for (uint32_t window_id = 0; window_id < window_count; ++window_id) {
-            const auto& window = sindi_->mutable_term_datacell_->GetWindow(window_id);
-            float active_count = 0.0F;
-            for (uint32_t term_size : window.term_sizes_) {
-                if (term_size > 0) {
-                    active_count += 1.0F;
+        const auto dictionary = cell->GetTermDictCount();
+        Vector<uint32_t> terms(sindi_->allocator_);
+        for (uint32_t t = 0; t < dictionary; ++t) {
+            terms.push_back(t);
+            if (terms.size() < 32 && t + 1 < dictionary) {
+                continue;
+            }
+            auto buffers = cell->LoadQueryTermBuffers(terms, sindi_->allocator_);
+            for (const auto& entry : buffers) {
+                const auto& buffer = entry.second;
+                for (uint32_t w = 0; w < windows; ++w) {
+                    const auto range = buffer.GetPostingRange(w);
+                    if (range.second != 0U) {
+                        visit(w, buffer.IdsData() + range.first, range.second);
+                    }
                 }
             }
-            active_counts.push_back(active_count);
-            auto denominator = static_cast<float>(std::max(1U, window.term_capacity_));
-            active_means.push_back(active_count / denominator);
+            terms.clear();
+        }
+        for (uint32_t w = 0; w < windows; ++w) {
+            ratios[w] = counts[w] / static_cast<float>(std::max(1U, dictionary));
         }
     }
 
-    JsonType stats;
-    if (active_means.empty()) {
-        stats["mean"].SetFloat(0.0F);
-        stats["min"].SetFloat(0.0F);
-        stats["max"].SetFloat(0.0F);
-        stats["avg_count"].SetFloat(0.0F);
-        return stats;
+    stats["window_count"].SetUint64(windows);
+    auto active = stats["active_term_count"];
+    const auto denominator = static_cast<float>(std::max(1U, windows));
+    active["mean"].SetFloat(std::accumulate(ratios.begin(), ratios.end(), 0.F) / denominator);
+    active["avg_count"].SetFloat(std::accumulate(counts.begin(), counts.end(), 0.F) / denominator);
+    active["min"].SetFloat((windows != 0U) ? *std::min_element(ratios.begin(), ratios.end()) : 0.F);
+    active["max"].SetFloat((windows != 0U) ? *std::max_element(ratios.begin(), ratios.end()) : 0.F);
+    rlock.unlock();
+    stats["mean_doc_retained"].SetJson(get_mean_doc_retained(base_dataset, retained));
+    if (lengths.empty()) {
+        stats["posting_length_distribution"].SetJson(make_skip_json("no non-empty posting lists"));
+        return;
     }
-
-    float ratio_sum = std::accumulate(active_means.begin(), active_means.end(), 0.0F);
-    float count_sum = std::accumulate(active_counts.begin(), active_counts.end(), 0.0F);
-    stats["mean"].SetFloat(ratio_sum / static_cast<float>(active_means.size()));
-    stats["min"].SetFloat(*std::min_element(active_means.begin(), active_means.end()));
-    stats["max"].SetFloat(*std::max_element(active_means.begin(), active_means.end()));
-    stats["avg_count"].SetFloat(count_sum / static_cast<float>(active_counts.size()));
-    return stats;
+    std::sort(lengths.begin(), lengths.end());
+    auto distribution = make_distribution_stats_from_sorted(lengths);
+    const auto threshold = calculate_percentile(lengths, 0.99F);
+    const auto tail = lengths.end() - std::upper_bound(lengths.begin(), lengths.end(), threshold);
+    distribution["long_tail_threshold"].SetFloat(threshold);
+    distribution["long_tail_mean"].SetFloat(static_cast<float>(tail) /
+                                            static_cast<float>(lengths.size()));
+    stats["posting_length_distribution"].SetJson(distribution);
 }
 
 JsonType
 SINDIAnalyzer::calculate_recall_stats(const DatasetPtr& query_dataset,
                                       const DatasetPtr& ground_truth,
-                                      const SINDISearchParameter& search_param,
-                                      int64_t topk) const {
+                                      const SINDIV2SearchParameter& search_param,
+                                      int64_t requested_topk,
+                                      const std::string& parameters,
+                                      bool need_candidate_recall) const {
     JsonType stats;
+    const auto topk = std::min<int64_t>(requested_topk, sindi_->GetNumElements());
     if (query_dataset == nullptr || query_dataset->GetSparseVectors() == nullptr ||
         ground_truth == nullptr || ground_truth->GetIds() == nullptr || topk <= 0) {
         auto skip = make_skip_json("ground truth unavailable");
@@ -664,51 +631,44 @@ SINDIAnalyzer::calculate_recall_stats(const DatasetPtr& query_dataset,
 
     auto query_count = query_dataset->GetNumElements();
     float recall_sum = 0.0F;
-    float doc_prune_recall_sum = 0.0F;
-    float quantization_recall_sum = 0.0F;
+    float candidate_recall_sum = 0.0F;
+    int64_t result_count = 0;
     double total_latency_ms = 0.0;
-    auto search_param_str = search_param.ToJson().Dump();
-    SINDISearchParameter no_query_prune_param = search_param;
+    const bool sq8 = is_sq8_value_quantization(sindi_->sparse_value_quant_type_);
+    SINDIV2SearchParameter no_query_prune_param = search_param;
     no_query_prune_param.query_prune_ratio = 0.0F;
 
     for (int64_t query_idx = 0; query_idx < query_count; ++query_idx) {
         auto single_query =
             make_single_query_dataset(query_dataset->GetSparseVectors() + query_idx);
         auto start = std::chrono::high_resolution_clock::now();
-        auto search_result = sindi_->KnnSearch(single_query, topk, search_param_str, nullptr);
+        auto search_result = sindi_->KnnSearch(single_query, requested_topk, parameters, nullptr);
         auto end = std::chrono::high_resolution_clock::now();
         total_latency_ms += std::chrono::duration<double, std::milli>(end - start).count();
+        result_count += search_result->GetDim();
         recall_sum += calculate_recall(search_result->GetIds(),
                                        search_result->GetDim(),
                                        ground_truth->GetIds() + query_idx * ground_truth->GetDim(),
                                        topk);
 
-        const auto& query = query_dataset->GetSparseVectors()[query_idx];
-        auto candidate_count = resolve_candidate_count(no_query_prune_param, topk);
-        auto doc_prune_candidates =
-            collect_doc_prune_candidates(query, no_query_prune_param, candidate_count);
-        auto doc_prune_recall =
-            calculate_candidate_recall(doc_prune_candidates,
-                                       ground_truth->GetIds() + query_idx * ground_truth->GetDim(),
-                                       topk,
-                                       -1);
-        doc_prune_recall_sum += doc_prune_recall;
-        if (is_sq8_value_quantization(sindi_->sparse_value_quant_type_)) {
-            auto quantization_candidates =
-                collect_coarse_candidates(query, no_query_prune_param, candidate_count);
-            quantization_recall_sum += calculate_candidate_recall(
-                quantization_candidates,
-                ground_truth->GetIds() + query_idx * ground_truth->GetDim(),
-                topk,
-                -1);
+        if (!sq8 && !need_candidate_recall) {
+            continue;
         }
+        const auto& query = query_dataset->GetSparseVectors()[query_idx];
+        auto candidate_count = resolve_candidate_count(no_query_prune_param, requested_topk);
+        auto candidates = collect_coarse_candidates(query, no_query_prune_param, candidate_count);
+        candidate_recall_sum += calculate_candidate_recall(
+            candidates, ground_truth->GetIds() + query_idx * ground_truth->GetDim(), topk, -1);
     }
 
     auto denominator = static_cast<float>(std::max<int64_t>(1, query_count));
+    stats["result_count"].SetInt64(result_count);
     stats["recall_query"].SetFloat(recall_sum / denominator);
-    stats["doc_prune_recall"].SetFloat(doc_prune_recall_sum / denominator);
-    if (is_sq8_value_quantization(sindi_->sparse_value_quant_type_)) {
-        stats["quantization_recall"].SetFloat(quantization_recall_sum / denominator);
+    if (need_candidate_recall) {
+        stats["doc_prune_recall"].SetFloat(candidate_recall_sum / denominator);
+    }
+    if (sq8) {
+        stats["quantization_recall"].SetFloat(candidate_recall_sum / denominator);
     } else {
         stats["quantization_recall"].SetJson(make_skip_json("quantization disabled"));
     }
@@ -718,76 +678,66 @@ SINDIAnalyzer::calculate_recall_stats(const DatasetPtr& query_dataset,
 
 JsonType
 SINDIAnalyzer::calculate_postings_scanned_stats(const DatasetPtr& query_dataset,
-                                                const SINDISearchParameter& search_param) const {
+                                                const SINDIV2SearchParameter& search_param) const {
     if (query_dataset == nullptr || query_dataset->GetSparseVectors() == nullptr) {
         return make_skip_json("query dataset unavailable");
     }
 
+    std::shared_lock rlock(sindi_->global_mutex_);
+    const auto& cell = sindi_->term_datacell_;
+    auto memory = std::dynamic_pointer_cast<MutableSindiTermDataCell>(cell);
+    auto compact = std::dynamic_pointer_cast<ImmutableSindiTermDataCell>(cell);
     float pruned_term_sum = 0.0F;
     float term_hit_sum = 0.0F;
     float posting_hit_mean_sum = 0.0F;
+    uint64_t postings = 0;
     for (int64_t query_idx = 0; query_idx < query_dataset->GetNumElements(); ++query_idx) {
-        const auto& query = query_dataset->GetSparseVectors()[query_idx];
-        Vector<std::pair<uint32_t, float>> sorted_terms(sindi_->allocator_);
-        sort_sparse_vector(query, sorted_terms);
-        auto pruned_len = static_cast<uint32_t>((1.0F - search_param.query_prune_ratio) *
-                                                static_cast<float>(query.len_));
-        if (pruned_len == 0 && query.len_ > 0) {
-            pruned_len = 1;
+        auto query = query_dataset->GetSparseVectors()[query_idx];
+        Vector<uint32_t> ids(sindi_->allocator_);
+        Vector<float> values(sindi_->allocator_);
+        if (sindi_->remap_term_ids_) {
+            query = sindi_->remap_sparse_vector_for_query(query, ids, values);
         }
-        pruned_term_sum += static_cast<float>(pruned_len);
-
-        uint32_t hit_term_count = 0;
-        for (uint32_t term_idx = 0; term_idx < pruned_len && term_idx < sorted_terms.size();
-             ++term_idx) {
-            auto term = sorted_terms[term_idx].first;
-            if (sindi_->remap_term_ids_) {
-                auto compact = sindi_->term_id_mapper_->TryMap(term);
-                if (not compact.has_value()) {
-                    continue;
-                }
-                term = compact.value();
-            }
-            bool has_posting = false;
-            if (sindi_->immutable_term_datacell_ != nullptr) {
-                for (const auto& window : sindi_->immutable_term_datacell_->GetWindows()) {
-                    if (sindi_->remap_term_ids_) {
-                        has_posting = std::binary_search(window.sorted_global_terms.begin(),
-                                                         window.sorted_global_terms.end(),
-                                                         term);
-                    } else {
-                        has_posting = term + 1 < window.offsets.size() &&
-                                      window.offsets[term] != window.offsets[term + 1];
-                    }
-                    if (has_posting) {
-                        break;
-                    }
-                }
-            } else {
-                for (uint32_t window_id = 0;
-                     window_id < sindi_->mutable_term_datacell_->GetWindowCount();
-                     ++window_id) {
-                    const auto& window = sindi_->mutable_term_datacell_->GetWindow(window_id);
-                    if (term < window.term_sizes_.size() && window.term_sizes_[term] > 0) {
-                        has_posting = true;
-                        break;
-                    }
-                }
-            }
-            if (has_posting) {
-                ++hit_term_count;
-            }
+        if (query.len_ == 0U) {
+            continue;
         }
-        term_hit_sum += static_cast<float>(hit_term_count);
-        posting_hit_mean_sum +=
-            pruned_len == 0 ? 0.0F
-                            : static_cast<float>(hit_term_count) / static_cast<float>(pruned_len);
+        SparseTermComputer computer(
+            query, search_param, sindi_->allocator_, cell->GetWindowCount());
+        Vector<uint32_t> terms(sindi_->allocator_);
+        while (computer.HasNextTerm()) {
+            terms.push_back(computer.GetTerm(computer.NextTermIter()));
+        }
+        auto buffers = cell->LoadQueryTermBuffers(terms, sindi_->allocator_);
+        uint32_t hits = 0;
+        for (auto term : terms) {
+            uint64_t scanned = 0;
+            auto it = buffers.find(term);
+            for (uint32_t w = 0; w < cell->GetWindowCount(); ++w) {
+                uint32_t count = 0;
+                if (memory) {
+                    count = memory->GetTermPostingView(term, w).count;
+                } else if (compact) {
+                    count = compact->GetTermPostingView(term, w).count;
+                } else if (it != buffers.end()) {
+                    count = it->second.GetPostingRange(w).second;
+                }
+                scanned += computer.GetTermScanCount(count);
+            }
+            hits += static_cast<uint32_t>(scanned != 0);
+            postings += scanned;
+        }
+        pruned_term_sum += static_cast<float>(terms.size());
+        term_hit_sum += static_cast<float>(hits);
+        if (!terms.empty()) {
+            posting_hit_mean_sum += static_cast<float>(hits) / static_cast<float>(terms.size());
+        }
     }
 
     JsonType stats;
     auto denominator = static_cast<float>(std::max<int64_t>(1, query_dataset->GetNumElements()));
     stats["query_term_count_after_prune_mean"].SetFloat(pruned_term_sum / denominator);
     stats["query_term_with_posting_mean"].SetFloat(term_hit_sum / denominator);
+    stats["posting_count_mean"].SetFloat(static_cast<float>(postings) / denominator);
     stats["posting_hit_mean"].SetFloat(posting_hit_mean_sum / denominator);
     return stats;
 }
@@ -806,8 +756,10 @@ SINDIAnalyzer::get_base_search_stats(const std::string& search_param,
 
     std::vector<InnerIdType> sample_ids(static_cast<size_t>(sindi_->cur_element_count_));
     std::iota(sample_ids.begin(), sample_ids.end(), 0);
-    std::random_device rd;
-    std::mt19937 rng(rd());
+    if (sindi_->GetNumberRemoved() != 0) {
+        std::erase_if(sample_ids, [this](auto id) { return sindi_->label_table_->IsRemoved(id); });
+    }
+    std::mt19937 rng(47);
     std::shuffle(sample_ids.begin(), sample_ids.end(), rng);
 
     auto sample_count = std::min<uint64_t>(sample_ids.size(), K_ANALYZE_BASE_SAMPLE_LIMIT);
@@ -830,23 +782,24 @@ SINDIAnalyzer::get_base_search_stats(const std::string& search_param,
         ->Dim(sindi_->dim_);
 
     auto search_json = parse_sindi_search_json(search_param);
-    SINDISearchParameter parsed_search_param;
+    SINDIV2SearchParameter parsed_search_param;
     parsed_search_param.FromJson(search_json);
-    auto ground_truth = calculate_ground_truth(query_dataset, K_ANALYZE_DEFAULT_TOPK, base_dataset);
+    const auto sample_topk = std::min<int64_t>(K_ANALYZE_DEFAULT_TOPK, sindi_->GetNumElements());
+    float doc_recall = 0;
+    auto ground_truth =
+        calculate_ground_truth(query_dataset, sample_topk, base_dataset, doc_recall);
     auto recall_stats = calculate_recall_stats(
-        query_dataset, ground_truth, parsed_search_param, K_ANALYZE_DEFAULT_TOPK);
+        query_dataset, ground_truth, parsed_search_param, sample_topk, search_json.Dump(), false);
     if (recall_stats.Contains("recall_query")) {
         stats["recall_base"].SetJson(recall_stats["recall_query"]);
     }
-    if (recall_stats.Contains("doc_prune_recall")) {
-        stats["doc_prune_recall"].SetJson(recall_stats["doc_prune_recall"]);
-    }
+    stats["doc_prune_recall"].SetFloat(doc_recall);
     if (recall_stats.Contains("quantization_recall")) {
         stats["quantization_recall"].SetJson(recall_stats["quantization_recall"]);
     }
 
     auto quality_stats = calculate_distance_quality_stats(
-        query_dataset, parsed_search_param, base_dataset, K_ANALYZE_DEFAULT_TOPK);
+        query_dataset, parsed_search_param, base_dataset, sample_topk);
     for (const auto& key : {"doc_prune_bias_mean",
                             "doc_prune_inversion_count_rate",
                             "quantization_bias_ratio",
@@ -856,49 +809,6 @@ SINDIAnalyzer::get_base_search_stats(const std::string& search_param,
         }
     }
     return stats;
-}
-
-JsonType
-SINDIAnalyzer::get_posting_length_distribution_stats() const {
-    std::vector<float> posting_lengths;
-    if (sindi_->term_datacell_ == nullptr) {
-        return make_skip_json("index is not built");
-    }
-    if (sindi_->immutable_term_datacell_ != nullptr) {
-        for (const auto& window : sindi_->immutable_term_datacell_->GetWindows()) {
-            for (uint64_t term = 0; term + 1 < window.offsets.size(); ++term) {
-                const auto term_size = window.offsets[term + 1] - window.offsets[term];
-                if (term_size > 0) {
-                    posting_lengths.push_back(static_cast<float>(term_size));
-                }
-            }
-        }
-    } else {
-        for (uint32_t window_id = 0; window_id < sindi_->mutable_term_datacell_->GetWindowCount();
-             ++window_id) {
-            const auto& window = sindi_->mutable_term_datacell_->GetWindow(window_id);
-            for (uint32_t term_size : window.term_sizes_) {
-                if (term_size > 0) {
-                    posting_lengths.push_back(static_cast<float>(term_size));
-                }
-            }
-        }
-    }
-
-    if (posting_lengths.empty()) {
-        return make_skip_json("no non-empty posting lists");
-    }
-
-    std::sort(posting_lengths.begin(), posting_lengths.end());
-    JsonType posting_stats = make_distribution_stats_from_sorted(posting_lengths);
-    float threshold = calculate_percentile(posting_lengths, 0.99F);
-    auto long_tail_count = std::count_if(posting_lengths.begin(),
-                                         posting_lengths.end(),
-                                         [&](float value) { return value > threshold; });
-    posting_stats["long_tail_threshold"].SetFloat(threshold);
-    posting_stats["long_tail_mean"].SetFloat(static_cast<float>(long_tail_count) /
-                                             static_cast<float>(posting_lengths.size()));
-    return posting_stats;
 }
 
 JsonType
@@ -914,7 +824,8 @@ SINDIAnalyzer::get_quantization_range_stats() const {
 }
 
 JsonType
-SINDIAnalyzer::get_mean_doc_retained(const DatasetPtr& base_dataset) const {
+SINDIAnalyzer::get_mean_doc_retained(const DatasetPtr& base_dataset,
+                                     const std::vector<uint32_t>& lengths) const {
     if (not sindi_->use_reorder_ &&
         (base_dataset == nullptr || base_dataset->GetSparseVectors() == nullptr)) {
         return make_skip_json(
@@ -923,6 +834,9 @@ SINDIAnalyzer::get_mean_doc_retained(const DatasetPtr& base_dataset) const {
 
     std::vector<int64_t> sample_ids(static_cast<size_t>(sindi_->cur_element_count_));
     std::iota(sample_ids.begin(), sample_ids.end(), 0);
+    if (sindi_->GetNumberRemoved() != 0) {
+        std::erase_if(sample_ids, [this](auto id) { return sindi_->label_table_->IsRemoved(id); });
+    }
     std::mt19937 rng(47);
     std::shuffle(sample_ids.begin(), sample_ids.end(), rng);
 
@@ -931,19 +845,16 @@ SINDIAnalyzer::get_mean_doc_retained(const DatasetPtr& base_dataset) const {
     uint64_t valid_count = 0;
     for (uint64_t idx = 0; idx < retained_sample_count; ++idx) {
         SparseVector original{};
-        SparseVector pruned{};
         if (not get_original_sparse_vector_by_inner_id(
                 sample_ids[idx], &original, sindi_->allocator_, base_dataset)) {
             continue;
         }
-        get_pruned_sparse_vector_by_inner_id(sample_ids[idx], &pruned, sindi_->allocator_);
         if (original.len_ > 0) {
             retained_ratio_sum +=
-                static_cast<float>(pruned.len_) / static_cast<float>(original.len_);
+                static_cast<float>(lengths[sample_ids[idx]]) / static_cast<float>(original.len_);
             ++valid_count;
         }
         release_sparse_vector(sindi_->allocator_, &original);
-        release_sparse_vector(sindi_->allocator_, &pruned);
     }
 
     JsonType stats;
@@ -954,7 +865,7 @@ SINDIAnalyzer::get_mean_doc_retained(const DatasetPtr& base_dataset) const {
 
 JsonType
 SINDIAnalyzer::calculate_distance_quality_stats(const DatasetPtr& query_dataset,
-                                                const SINDISearchParameter& search_param,
+                                                const SINDIV2SearchParameter& search_param,
                                                 const DatasetPtr& base_dataset,
                                                 int64_t topk) const {
     JsonType stats;
@@ -988,27 +899,37 @@ SINDIAnalyzer::calculate_distance_quality_stats(const DatasetPtr& query_dataset,
     auto query_count = query_dataset->GetNumElements();
     auto sampled_query_count = std::min<int64_t>(
         query_count, std::max<int64_t>(1, static_cast<int64_t>(base_sample_size_)));
-    SINDISearchParameter no_query_prune_param = search_param;
+    SINDIV2SearchParameter no_query_prune_param = search_param;
     no_query_prune_param.query_prune_ratio = 0.0F;
-    auto candidate_count = resolve_candidate_count(no_query_prune_param, topk);
+    // Pairwise inversion metrics are quadratic. Bound the diagnostic sample independently of ef.
+    constexpr int64_t max_pairs_sample = 500;
+    auto candidate_count =
+        std::min(max_pairs_sample, resolve_candidate_count(no_query_prune_param, topk));
     int64_t valid_doc_query_count = 0;
     int64_t valid_quant_query_count = 0;
 
     for (int64_t query_idx = 0; query_idx < sampled_query_count; ++query_idx) {
         const auto& query = query_dataset->GetSparseVectors()[query_idx];
         auto doc_candidates =
-            collect_doc_prune_candidates(query, no_query_prune_param, candidate_count);
+            collect_coarse_candidates(query, no_query_prune_param, candidate_count);
         auto doc_count = static_cast<int64_t>(doc_candidates.size());
-        if (doc_count > 0) {
+        std::vector<int64_t> labels;
+        labels.reserve(doc_candidates.size());
+        for (const auto& candidate : doc_candidates) {
+            labels.push_back(candidate.second);
+        }
+        if (doc_count == 0) {
+            continue;
+        }
+        std::vector<float> pruned_distances(static_cast<size_t>(doc_count));
+        {
             ++valid_doc_query_count;
             std::vector<float> exact_distances(static_cast<size_t>(doc_count));
-            std::vector<float> pruned_distances(static_cast<size_t>(doc_count));
+
             float query_doc_bias = 0.0F;
             for (int64_t rank = 0; rank < doc_count; ++rank) {
                 exact_distances[rank] = calculate_exact_distance_by_label(
-                    query, doc_candidates[rank].second, base_dataset);
-                pruned_distances[rank] =
-                    calculate_pruned_distance_by_label(query, doc_candidates[rank].second);
+                    query, doc_candidates[rank].second, base_dataset, &pruned_distances[rank]);
                 query_doc_bias += std::abs(pruned_distances[rank] - exact_distances[rank]) /
                                   std::max(std::abs(exact_distances[rank]), K_ANALYZE_EPSILON);
             }
@@ -1038,20 +959,13 @@ SINDIAnalyzer::calculate_distance_quality_stats(const DatasetPtr& query_dataset,
         if (not is_sq8_value_quantization(sindi_->sparse_value_quant_type_)) {
             continue;
         }
-        auto quant_candidates =
-            collect_coarse_candidates(query, no_query_prune_param, candidate_count);
-        auto quant_count = static_cast<int64_t>(quant_candidates.size());
-        if (quant_count <= 0) {
-            continue;
-        }
+        auto decoded = sindi_->CalcDistancesById(
+            make_single_query_dataset(&query), labels.data(), doc_count, false);
+        const auto* quantized_distances = decoded->GetDistances();
+        const auto quant_count = doc_count;
         ++valid_quant_query_count;
-        std::vector<float> pruned_distances(static_cast<size_t>(quant_count));
-        std::vector<float> quantized_distances(static_cast<size_t>(quant_count));
         float query_quant_bias = 0.0F;
         for (int64_t rank = 0; rank < quant_count; ++rank) {
-            pruned_distances[rank] =
-                calculate_pruned_distance_by_label(query, quant_candidates[rank].second);
-            quantized_distances[rank] = quant_candidates[rank].first;
             query_quant_bias += std::abs(quantized_distances[rank] - pruned_distances[rank]) /
                                 std::max(std::abs(pruned_distances[rank]), K_ANALYZE_EPSILON);
         }
@@ -1092,6 +1006,7 @@ SINDIAnalyzer::calculate_distance_quality_stats(const DatasetPtr& query_dataset,
 
 JsonType
 SINDIAnalyzer::GetStats() {
+    std::unique_lock guard(sindi_->mutation_mutex_);
     // Parse once so malformed search params still fail fast, as before.
     parse_sindi_search_json(search_params_);
     auto analyze_options = AnalyzeOptions::Parse(search_params_);
@@ -1107,19 +1022,12 @@ SINDIAnalyzer::GetStats() {
 
     JsonType stats;
     stats["total_count"].SetUint64(static_cast<uint64_t>(sindi_->cur_element_count_));
-    uint64_t window_count = 0;
-    if (sindi_->immutable_term_datacell_ != nullptr) {
-        window_count = sindi_->immutable_term_datacell_->GetWindows().size();
-    } else if (sindi_->mutable_term_datacell_ != nullptr) {
-        window_count = sindi_->mutable_term_datacell_->GetWindowCount();
-    }
-    stats["window_count"].SetUint64(window_count);
-    stats["active_term_count"].SetJson(get_active_term_count_stats());
-    stats["posting_length_distribution"].SetJson(get_posting_length_distribution_stats());
+    stats["live_count"].SetInt64(sindi_->GetNumElements());
+    stats["deleted_count"].SetInt64(sindi_->GetNumberRemoved());
+    collect_structure(stats, base_dataset);
     if (is_sq8_value_quantization(sindi_->sparse_value_quant_type_)) {
         stats["quantization_range"].SetJson(get_quantization_range_stats());
     }
-    stats["mean_doc_retained"].SetJson(get_mean_doc_retained(base_dataset));
 
     auto default_search_json = parse_sindi_search_json("default");
     default_search_json[INDEX_SINDI][SPARSE_QUERY_PRUNE_RATIO].SetFloat(0.0F);
@@ -1149,12 +1057,13 @@ SINDIAnalyzer::GetStats() {
 JsonType
 SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     JsonType stats;
+    std::unique_lock guard(sindi_->mutation_mutex_);
     auto search_json = parse_sindi_search_json(request.params_str_);
     auto analyze_options = AnalyzeOptions::Parse(request.params_str_);
     // SINDI consumes every analyze input file but cannot attribute missed recall.
     ReportUnsupportedAnalyzeOptions(
         stats, analyze_options, AnalyzeOptionSupport{true, true, true, ""});
-    SINDISearchParameter search_param;
+    SINDIV2SearchParameter search_param;
     search_param.FromJson(search_json);
 
     auto query_dataset = request.query_;
@@ -1162,7 +1071,28 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     CHECK_ARGUMENT(query_dataset->GetSparseVectors() != nullptr,
                    "SINDI analyze requires sparse query dataset");
 
-    auto effective_topk = std::min<int64_t>(request.topk_, sindi_->cur_element_count_);
+    CHECK_ARGUMENT(query_dataset->GetNumElements() > 0, "analysis requires at least one query");
+    {
+        const auto* hosts = query_dataset->GetStringMetadata(SINDI_HOST_METADATA_NAME);
+        const auto* host_ids = query_dataset->GetUInt32Metadata(SINDI_LEGACY_HOST_METADATA_NAME);
+        const auto* time = query_dataset->GetInt64Metadata(SINDI_PUBLISH_TIME_METADATA_NAME);
+        const auto* begin = query_dataset->GetInt64Metadata(SINDI_PUBLISH_TIME_BEGIN_METADATA_NAME);
+        const auto* end = query_dataset->GetInt64Metadata(SINDI_PUBLISH_TIME_END_METADATA_NAME);
+        // A global top-k reference is not valid for a restricted search or custom scorer.
+        if (request.mode_ == SearchMode::RANGE_SEARCH || request.enable_filter_ ||
+            request.threshold_.has_value() || search_json.Contains(SEARCH_THRESHOLD) ||
+            request.distance_batch_func_ || (hosts != nullptr) || (host_ids != nullptr) ||
+            (time != nullptr) || (begin != nullptr) || (end != nullptr)) {
+            const std::string reason = "unfiltered KNN reference does not apply to this request";
+            ReportUnsupportedAnalyzeOptions(
+                stats, analyze_options, AnalyzeOptionSupport{false, false, false, reason});
+            stats["recall_query"].SetJson(make_skip_json(reason));
+            SetAnalysisReference(stats, analysis_reference::kNone);
+            measure_search(stats, request, search_json.Dump());
+            return stats;
+        }
+    }
+    auto effective_topk = std::min<int64_t>(request.topk_, sindi_->GetNumElements());
     if (effective_topk <= 0) {
         return stats;
     }
@@ -1177,6 +1107,7 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
         check_base_dataset_for_analyze(base_dataset, sindi_->cur_element_count_);
     }
 
+    float doc_recall = 0;
     DatasetPtr ground_truth = nullptr;
     bool has_explicit_groundtruth = not analyze_options.groundtruth_path.empty();
     std::string ground_truth_skip_reason =
@@ -1190,7 +1121,8 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
         }
     }
     if (ground_truth == nullptr && not has_explicit_groundtruth) {
-        ground_truth = calculate_ground_truth(query_dataset, effective_topk, base_dataset);
+        ground_truth =
+            calculate_ground_truth(query_dataset, effective_topk, base_dataset, doc_recall);
         if (ground_truth == nullptr && not sindi_->use_reorder_ &&
             (base_dataset == nullptr || base_dataset->GetSparseVectors() == nullptr)) {
             ground_truth_skip_reason =
@@ -1210,6 +1142,9 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
                             ground_truth->GetNumElements() == query_dataset->GetNumElements() &&
                             ground_truth->GetDim() >= effective_topk;
     if (not has_ground_truth) {
+        if (ground_truth) {
+            ground_truth_skip_reason = "ground truth row count or top-k does not match the query";
+        }
         ground_truth = nullptr;
     }
 
@@ -1218,13 +1153,25 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     std::vector<float> last_topk_ranks;
 
     if (has_ground_truth) {
-        auto recall_stats =
-            calculate_recall_stats(query_dataset, ground_truth, search_param, effective_topk);
-        for (const auto& key :
-             {"recall_query", "doc_prune_recall", "quantization_recall", "mean_latency_ms"}) {
+        auto recall_stats = calculate_recall_stats(query_dataset,
+                                                   ground_truth,
+                                                   search_param,
+                                                   request.topk_,
+                                                   search_json.Dump(),
+                                                   has_explicit_groundtruth);
+        for (const auto& key : {"recall_query",
+                                "result_count",
+                                "doc_prune_recall",
+                                "quantization_recall",
+                                "mean_latency_ms"}) {
             if (recall_stats.Contains(key)) {
                 stats[key].SetJson(recall_stats[key]);
             }
+        }
+        if (!has_explicit_groundtruth) {
+            stats["doc_prune_recall"].SetFloat(doc_recall);
+        } else {
+            stats["doc_prune_recall_reference"].SetString("coarse_candidates");
         }
         stats["time_cost_query"].SetJson(recall_stats["mean_latency_ms"]);
 
@@ -1239,9 +1186,11 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
             }
         }
 
-        for (int64_t query_idx = 0; query_idx < query_dataset->GetNumElements(); ++query_idx) {
+        for (int64_t query_idx = 0;
+             sindi_->use_reorder_ && query_idx < query_dataset->GetNumElements();
+             ++query_idx) {
             const auto& query = query_dataset->GetSparseVectors()[query_idx];
-            auto candidate_count = resolve_candidate_count(search_param, effective_topk);
+            auto candidate_count = resolve_candidate_count(search_param, request.topk_);
             auto coarse_candidates =
                 collect_coarse_candidates(query, search_param, candidate_count);
             if (not coarse_candidates.empty()) {
@@ -1291,9 +1240,9 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     if (sindi_->use_reorder_ && has_ground_truth && not last_topk_ranks.empty()) {
         JsonType reorder_recall;
         reorder_recall["before_reorder_recall_k_at_k"].SetFloat(
-            coarse_recall_sum / static_cast<float>(last_topk_ranks.size()));
+            coarse_recall_sum / static_cast<float>(query_dataset->GetNumElements()));
         reorder_recall["after_reorder_recall_k_at_k"].SetFloat(
-            rerank_recall_sum / static_cast<float>(last_topk_ranks.size()));
+            rerank_recall_sum / static_cast<float>(query_dataset->GetNumElements()));
         stats["reorder_recall"].SetJson(reorder_recall);
         stats["last_topk_rank_in_heap"].SetJson(make_distribution_stats(last_topk_ranks));
     } else if (sindi_->use_reorder_) {
@@ -1303,6 +1252,10 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
             make_skip_json("ground truth unavailable for reorder analysis"));
     }
 
+    // Preserve V2 latency/count diagnostics even without an exact reference.
+    if (!has_ground_truth) {
+        measure_search(stats, request, search_json.Dump());
+    }
     // A supplied ground-truth file is exact; a generated one depends on the vectors it used.
     std::string reference = analysis_reference::kNone;
     if (has_ground_truth) {
@@ -1311,6 +1264,46 @@ SINDIAnalyzer::AnalyzeIndexBySearch(const SearchRequest& request) {
     }
     SetAnalysisReference(stats, reference);
     return stats;
+}
+
+void
+SINDIAnalyzer::measure_search(JsonType& stats,
+                              const SearchRequest& request,
+                              const std::string& parameters) const {
+    auto single = request;
+    single.params_str_ = parameters;
+    if (single.mode_ == SearchMode::KNN_SEARCH && !single.threshold_) {
+        single.threshold_ = ParseSearchThreshold(parameters);
+    }
+    const auto& queries = request.query_;
+    const auto count = queries->GetNumElements();
+    int64_t hits = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int64_t i = 0; i < count; ++i) {
+        if (count > 1) {
+            single.query_ = make_single_query_dataset(queries->GetSparseVectors() + i);
+            if (const auto* hosts = queries->GetStringMetadata(SINDI_HOST_METADATA_NAME)) {
+                single.query_->StringMetadata(SINDI_HOST_METADATA_NAME, hosts + i);
+            }
+            if (const auto* ids = queries->GetUInt32Metadata(SINDI_LEGACY_HOST_METADATA_NAME)) {
+                single.query_->UInt32Metadata(SINDI_LEGACY_HOST_METADATA_NAME, ids + i);
+            }
+            for (const auto* key : {SINDI_PUBLISH_TIME_METADATA_NAME,
+                                    SINDI_PUBLISH_TIME_BEGIN_METADATA_NAME,
+                                    SINDI_PUBLISH_TIME_END_METADATA_NAME}) {
+                if (const auto* values = queries->GetInt64Metadata(key)) {
+                    single.query_->Int64Metadata(key, values + i);
+                }
+            }
+        }
+        hits += sindi_->SearchWithRequest(single)->GetDim();
+    }
+    const auto elapsed =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const auto mean_ms = static_cast<float>(elapsed / static_cast<double>(count));
+    stats["time_cost_query"].SetFloat(mean_ms);
+    stats["mean_latency_ms"].SetFloat(mean_ms);
+    stats["result_count"].SetInt64(hits);
 }
 
 }  // namespace vsag

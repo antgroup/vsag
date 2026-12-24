@@ -50,13 +50,25 @@
           "description": "Global build-time posting cap per term divided evenly across windows (0 disables).",
           "x-vsag-tier": 2
         },
+        "deserialize_without_footer": {
+          "type": "boolean",
+          "default": false,
+          "description": "Accepted for compatibility. Mutable legacy snapshots without footers are detected automatically.",
+          "x-vsag-tier": 3
+        },
+        "deserialize_without_buffer": {
+          "type": "boolean",
+          "default": false,
+          "description": "Read legacy SINDI snapshots without their original buffer.",
+          "x-vsag-tier": 3
+        },
         "use_quantization": {
           "oneOf": [
             { "type": "boolean" },
-            { "type": "string", "const": "fp16" }
+            { "type": "string", "enum": ["fp16", "fp32", "sq8"] }
           ],
           "default": false,
-          "description": "Posting weight encoding: false stores fp32, true stores 8-bit sq8, and 'fp16' stores half precision.",
+          "description": "Posting weight encoding: false or fp32 stores fp32, true or sq8 stores 8-bit sq8, and 'fp16' stores half precision.",
           "x-vsag-tier": 1
         },
         "use_reorder": {
@@ -295,12 +307,16 @@
     "search": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["sindi_v2"],
+      "anyOf": [{ "required": ["sindi_v2"] }, { "required": ["sindi"] }],
       "description": "Search JSON envelope for 'sindi_v2'.",
       "x-vsag-tier": 1,
       "properties": {
         "threshold": {
           "$ref": "common.schema.json#/$defs/search_threshold"
+        },
+        "sindi": {
+          "$ref": "#/$defs/search_params",
+          "description": "Legacy search settings. The sindi_v2 key takes precedence when both are present."
         },
         "sindi_v2": {
           "$ref": "#/$defs/search_params"
