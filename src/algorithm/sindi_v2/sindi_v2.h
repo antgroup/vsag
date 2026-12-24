@@ -326,6 +326,12 @@ private:
     deserialize_streaming_term_layout(StreamReader& reader);
 
 private:
+    // Caller holds global_mutex_ for the entire read.
+    void
+    get_sparse_vector_locked(InnerIdType inner_id,
+                             SparseVector* data,
+                             Allocator* specified_allocator) const;
+
     void
     serialize_labels(StreamWriter& writer) const;
 
@@ -344,7 +350,8 @@ private:
     void
     read_legacy_windows(StreamReader& reader,
                         bool postings_sorted,
-                        uint32_t source_window_size = 0);
+                        uint32_t source_window_size = 0,
+                        bool has_scan_limits = false);
     SINDIParameter
     legacy_parameters() const;
 

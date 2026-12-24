@@ -248,6 +248,7 @@ VSAG 不在查询时计算词频、文档长度或 IDF。两种算法读取相�
 MaxScore 直接取每个窗口中按 value 降序排列的倒排表首项计算得分上界。上界之和达不到当前入堆门槛的词项只为已有候选补分。
 候选和上界仅在查询期间存在，无需新增索引字段或重建已有索引。倒排表按 value 排序，补分时仍可能扫描整条文档 ID 列表。
 
+- MaxScore 不逐项统计部分得分的距离计算次数，因此扫描结束后，`GetStatistics()` 仍可能返回 `complete: false`。请通过 `is_timeout` 判断是否超时。
 - 适用于 mutable 和 immutable SINDI 的串行 KNN。保持 `window_parallelism = 1`，查询时的 `query_prune_ratio`、`term_prune_ratio`、`term_retain_threshold` 均为 0。不支持范围检索或 `expected_labels` 诊断。
 - 要保留原始 BM25 分数，使用 FP32，关闭构建裁剪和重排。构建裁剪会永久删除部分词项，FP16 使用舍入后的权重，SQ8 与默认路径一样使用量化码粗排。启用重排时，仍对候选集执行原有重排。超时或达到过滤回调上限可能只返回部分结果。
 

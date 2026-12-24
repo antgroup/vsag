@@ -258,6 +258,7 @@ TEST_CASE_METHOD(SparseFixture, "SINDIV2 parity historical footerless windows", 
     put(uint64_t{2});  // term sizes
     put(uint32_t{0});
     put(uint32_t{2});
+    const auto labels_offset = raw.size();
     put(uint64_t{2});  // labels
     put(int64_t{10});
     put(int64_t{20});
@@ -299,6 +300,23 @@ TEST_CASE_METHOD(SparseFixture, "SINDIV2 parity historical footerless windows", 
         REQUIRE_FALSE(make(name)->Deserialize(invalid).has_value());
         REQUIRE_FALSE(make(name, R"(,"immutable":true)")->Deserialize(bytes).has_value());
     }
+    // ec0a7039 serialized per-term scan limits as a second vector before the labels.
+    const auto labels = raw.substr(labels_offset);
+    raw.resize(labels_offset);
+    put(uint64_t{2});
+    put(uint32_t{0});
+    put(uint32_t{1});
+    raw += labels;
+    std::istringstream earliest(raw);
+    auto scanned = make();
+    REQUIRE(scanned->Deserialize(earliest).has_value());
+    auto limited = scanned->KnnSearch(query, 2, search).value();
+    REQUIRE(limited->GetDim() == 1);
+    REQUIRE(limited->GetIds()[0] == 10);
+    REQUIRE(limited->GetDistances()[0] == 0.5F);
+    raw.resize(labels_offset);
+    raw += labels;
+
     // The original forward store predates the sparse datacell. It ends with its own labels.
     put(int64_t{2});
     for (float weight : {0.875F, 0.25F}) {

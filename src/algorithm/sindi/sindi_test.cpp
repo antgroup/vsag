@@ -3004,6 +3004,9 @@ TEST_CASE("SINDI MaxScore shares value postings across queries and snapshots",
     const auto* const maxscore = R"({"sindi":{"algorithm":"maxscore"}})";
     const auto check = [&](SINDI& data) {
         auto result = data.KnnSearch(query, 1, maxscore, nullptr);
+        const auto stats = JsonType::Parse(result->GetStatistics());
+        REQUIRE_FALSE(stats["complete"].GetBool());
+        REQUIRE_FALSE(stats["is_timeout"].GetBool());
         REQUIRE(result->GetDim() == 1);
         REQUIRE(result->GetIds()[0] == 19);
         REQUIRE(result->GetDistances()[0] == -5.25F);

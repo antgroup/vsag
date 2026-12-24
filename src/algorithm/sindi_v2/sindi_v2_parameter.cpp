@@ -389,15 +389,10 @@ SINDIV2SearchParameter::FromJson(const JsonType& json) {
     const auto search_json = json[legacy_search ? INDEX_SINDI : INDEX_SINDI_V2];
     use_maxscore = false;
     if (legacy_search) {
-        if (search_json.Contains("algorithm")) {
-            SINDISearchParameter legacy;
-            legacy.FromJson(json);
-            use_maxscore = legacy.use_maxscore;
-        }
-        const bool supported_parameters = !search_json.Contains("worker_n_candidate") &&
-                                          !search_json.Contains("filter_callback_limit_weight") &&
-                                          !search_json.Contains("window_scheduler");
-        CHECK_ARGUMENT(supported_parameters, "unsupported SINDI execution parameter");
+        // Keep algorithm selection and execution constraints on the legacy key only.
+        SINDISearchParameter legacy;
+        legacy.FromJson(json);
+        use_maxscore = legacy.use_maxscore;
     }
 
     // Parse common search parameters (timeout_ms, factor, etc.)

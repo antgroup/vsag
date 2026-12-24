@@ -984,7 +984,9 @@ SINDIV2::UpdateId(int64_t old_id, int64_t new_id) {
 
 bool
 SINDIV2::UpdateVector(int64_t id, const DatasetPtr& new_base, bool /*force_update*/) {
-    // Match the SINDI compatibility check. This operation never changes postings.
+    // Keep the label lookup and compatibility check on the same storage snapshot.
+    std::lock_guard mutation(mutation_mutex_);
+    std::shared_lock lock(global_mutex_);
     if (rerank_type_ == SPARSE_RERANK_TYPE_DMQ8) {
         throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
                             "SINDI_V2 DMQ rerank does not support UpdateVector");
@@ -992,7 +994,6 @@ SINDIV2::UpdateVector(int64_t id, const DatasetPtr& new_base, bool /*force_updat
     const bool valid_input =
         new_base && new_base->GetNumElements() == 1 && new_base->GetSparseVectors() != nullptr;
     CHECK_ARGUMENT(valid_input, "UpdateVector requires one sparse vector");
-    std::lock_guard mutation(mutation_mutex_);
     const auto inner_id = label_table_->GetIdByLabel(id);
     auto candidate = new_base->GetSparseVectors()[0];
     const bool valid_vector =
@@ -1007,7 +1008,7 @@ SINDIV2::UpdateVector(int64_t id, const DatasetPtr& new_base, bool /*force_updat
         candidate.vals_ = rounded.data();
     }
     SparseVector stored{};
-    GetSparseVectorByInnerId(inner_id, &stored, allocator_);
+    get_sparse_vector_locked(inner_id, &stored, allocator_);
     auto release = [this](SparseVector* vector) {
         allocator_->Deallocate(vector->ids_);
         allocator_->Deallocate(vector->vals_);
@@ -2815,7 +2816,13 @@ SINDIV2::GetSparseVectorByInnerId(InnerIdType inner_id,
                                   SparseVector* data,
                                   Allocator* specified_allocator) const {
     std::shared_lock rlock(this->global_mutex_);
+    get_sparse_vector_locked(inner_id, data, specified_allocator);
+}
 
+void
+SINDIV2::get_sparse_vector_locked(InnerIdType inner_id,
+                                  SparseVector* data,
+                                  Allocator* specified_allocator) const {
     if (use_reorder_) {
         this->rerank_flat_->GetSparseVectorByInnerId(inner_id, data, specified_allocator);
         return;

@@ -252,6 +252,7 @@ Terms whose combined upper bound falls below the heap cutoff only contribute to 
 Candidates and bounds are query-local. Existing indexes need no new fields or rebuild. Because lists are
 ordered by value, refining candidates can still require scanning a whole list of document IDs.
 
+- MaxScore does not count individual partial scores as distance evaluations. A finished scan can therefore report `complete: false` in `GetStatistics()`. Check `is_timeout` for a timeout.
 - Both mutable and immutable SINDI support serial KNN. Keep `window_parallelism = 1` and set search-time `query_prune_ratio`, `term_prune_ratio` and `term_retain_threshold` to zero. Range search and `expected_labels` diagnostics are unsupported.
 - To retain the original BM25 scores, use FP32 with build-time pruning and reranking disabled. Build-time pruning permanently drops postings. FP16 uses rounded values and SQ8 scores stored codes as in the default path. Existing reranking applies to the candidate set when enabled. Timeouts and filter callback limits can cause partial results.
 
