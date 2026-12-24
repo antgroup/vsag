@@ -35,7 +35,10 @@
 #include "mci_add_candidates.h"
 #include "simd/bf16_simd.h"
 #include "simd/fp16_simd.h"
+#include "storage/serialization.h"
+#include "storage/stream_reader.h"
 #include "unittest.h"
+#include "vsag/bitset.h"
 #include "vsag/options.h"
 
 TEST_CASE("HGraph single Add selects distinct live MCI candidates", "[hgraph][mci]") {
@@ -985,6 +988,97 @@ TEST_CASE("HGraph deduplicate_storage deserialize keeps map extensible",
     std::vector<float> added_duplicate_query_vector = {2.0F, 0.0F};
     auto added_duplicate_query = MakeFloatQuery(added_duplicate_query_vector, dim);
     RequireRangeContains(restored, added_duplicate_query, {40, 50}, 2);
+}
+
+TEST_CASE("HGraph preserves marked deletions without MCI", "[ut][hgraph][serialize][remove]") {
+    BlockSizeLimitGuard default_block_size(512 * 1024);
+    constexpr int64_t dim = 4;
+    constexpr int64_t count = 256;
+    auto common_param = MakeCommonParam(dim);
+    auto params = MakeFp32HGraphJson(false);
+    params["support_duplicate"].SetBool(false);
+    params["use_mci"].SetBool(false);
+    params["graph_type"].SetString("nsw");
+    std::vector<float> vectors(count * dim, 0.0F);
+    std::vector<int64_t> ids(count);
+    for (int64_t i = 0; i < count; ++i) {
+        ids[i] = i;
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    auto index = MakeHGraphIndex(params, common_param);
+    REQUIRE(index->Build(MakeFloatDataset(vectors, ids, dim, count)).has_value());
+    REQUIRE(index->Remove({0, 1, 2, 3, 4, 5, 6, 7}).value() == 8);
+    auto restored = MakeHGraphIndex(params, common_param);
+    SECTION("BinarySet") {
+        auto binary = index->Serialize();
+        REQUIRE(binary.has_value());
+        REQUIRE(restored->Deserialize(binary.value()).has_value());
+    }
+    SECTION("stream") {
+        std::stringstream stream;
+        REQUIRE(index->Serialize(stream).has_value());
+        REQUIRE(restored->Deserialize(stream).has_value());
+    }
+    SECTION("streaming") {
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        REQUIRE(restored->DeserializeStreaming(stream).has_value());
+    }
+    SECTION("streaming preserves fully marked graphs") {
+        REQUIRE(index->Remove(ids).value() == count - 8);
+        std::stringstream stream;
+        REQUIRE(index->SerializeStreaming(stream).has_value());
+        REQUIRE(restored->DeserializeStreaming(stream).has_value());
+        REQUIRE(restored->GetNumElements() == 0);
+        REQUIRE(restored->GetNumberRemoved() == count);
+        REQUIRE_FALSE(restored->CheckIdExist(0));
+        return;
+    }
+    SECTION("v0.14 cannot persist deletion marks") {
+        common_param.use_old_serial_format_ = true;
+        auto legacy = MakeHGraphIndex(params, common_param);
+        REQUIRE(legacy->Build(MakeFloatDataset(vectors, ids, dim, count)).has_value());
+        REQUIRE(legacy->Remove({0}).value() == 1);
+        auto result = legacy->Serialize();
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        return;
+    }
+    SECTION("reject out-of-range deleted IDs") {
+        std::stringstream stream;
+        REQUIRE(index->Serialize(stream).has_value());
+        vsag::IOStreamReader reader(stream);
+        auto footer = vsag::Footer::Parse(reader);
+        REQUIRE(footer != nullptr);
+        const vsag::InnerIdType invalid_id = count;
+        stream.seekp(-static_cast<std::streamoff>(footer->Length() + sizeof(invalid_id)),
+                     std::ios::end);
+        stream.write(reinterpret_cast<const char*>(&invalid_id), sizeof(invalid_id));
+        auto result = restored->Deserialize(stream);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().type == vsag::ErrorType::INVALID_BINARY);
+        return;
+    }
+
+    REQUIRE(restored->GetNumElements() == count - 8);
+    REQUIRE(restored->GetNumberRemoved() == 8);
+    for (int64_t i = 0; i < 8; ++i) {
+        REQUIRE_FALSE(restored->CheckIdExist(i));
+    }
+    REQUIRE(restored->CheckIdExist(8));
+    auto query = MakeFloatQuery(vectors, dim);
+    const std::string search = R"({"hgraph":{"ef_search":256}})";
+    auto result = restored->KnnSearch(query, 4, search);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDim() == 4);
+    REQUIRE(result.value()->GetIds()[0] == 8);
+
+    auto invalid = vsag::Bitset::Make();
+    invalid->Set(8);
+    auto filtered = restored->KnnSearch(query, 4, search, invalid);
+    REQUIRE(filtered.has_value());
+    REQUIRE(filtered.value()->GetDim() == 4);
+    REQUIRE(filtered.value()->GetIds()[0] == 9);
 }
 
 TEST_CASE("HGraph deduplicate_storage rejects v0.14 serialization",

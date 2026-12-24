@@ -39,6 +39,39 @@ namespace vsag {
 namespace {
 
 constexpr uint64_t K_MCI_FORMAT_VERSION = 2;
+constexpr const char* K_HAS_DELETED_IDS = "has_deleted_ids";
+
+// Non-MCI graphs have no clique bitmap. Persist an optional, sorted vector after
+// the last component in the footer format or inside the streaming label block.
+Vector<InnerIdType>
+snapshot_deleted_ids(const LabelTable& labels, Allocator* allocator) {
+    auto ids = labels.GetAllDeletedIds(allocator);
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+int64_t
+restore_deleted_ids(StreamReader& reader,
+                    uint64_t payload_end,
+                    uint64_t total,
+                    LabelTable& labels,
+                    Allocator* allocator) {
+    uint64_t count = 0;
+    StreamReader::ReadObj(reader, count);
+    const auto cursor = reader.GetCursor();
+    if (count == 0 or count > total or total > labels.label_table_.size() or cursor > payload_end or
+        payload_end - cursor != count * sizeof(InnerIdType)) {
+        throw VsagException(ErrorType::INVALID_BINARY, "invalid HGraph deleted ID count");
+    }
+    Vector<InnerIdType> ids(count, 0, allocator);
+    reader.Read(reinterpret_cast<char*>(ids.data()), count * sizeof(InnerIdType));
+    if (ids.back() >= total or not std::is_sorted(ids.begin(), ids.end()) or
+        std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+        throw VsagException(ErrorType::INVALID_BINARY, "invalid HGraph deleted IDs");
+    }
+    labels.RestoreDeletedIds(ids, total);
+    return static_cast<int64_t>(count);
+}
 
 CodeSlotIdType
 validate_physical_code_capacity(CodeSlotIdType physical_count,
@@ -418,6 +451,10 @@ HGraph::Serialize(StreamWriter& writer) const {
                                 "HGraph duplicate code slot mapping does not support v0.14 "
                                 "serialization");
         }
+        if (this->delete_count_.load() != 0) {
+            throw VsagException(ErrorType::INVALID_ARGUMENT,
+                                "HGraph marked deletions do not support v0.14 serialization");
+        }
         this->serialize_basic_info_v0_14(writer);
         this->basic_flatten_codes_->Serialize(writer);
         this->bottom_graph_->Serialize(writer);
@@ -466,8 +503,16 @@ HGraph::Serialize(StreamWriter& writer) const {
         this->mci_cliques_->Serialize(writer);
     }
 
-    // serialize footer (introduced since v0.15)
     auto jsonify_basic_info = this->serialize_basic_info();
+    if (not this->mci_parameters_.enabled) {
+        const auto deleted_ids = snapshot_deleted_ids(*this->label_table_, this->allocator_);
+        if (not deleted_ids.empty()) {
+            StreamWriter::WriteVector(writer, deleted_ids);
+            jsonify_basic_info[K_HAS_DELETED_IDS].SetBool(true);
+        }
+    }
+
+    // serialize footer (introduced since v0.15)
     auto metadata = std::make_shared<Metadata>();
     metadata->Set(BASIC_INFO, jsonify_basic_info);
     if (this->support_duplicate_) {
@@ -533,7 +578,8 @@ HGraph::collect_streaming_header() const {
         append_manifest(tag, StreamSerializationTagCritical(tag));
     }
     metadata->Set("block_manifest", manifest);
-    metadata->SetEmptyIndex(this->GetNumElements() == 0);
+    // An all-marked graph still owns rows and tombstones that must round-trip.
+    metadata->SetEmptyIndex(this->total_count_.load() == 0);
     return metadata;
 }
 
@@ -546,11 +592,20 @@ HGraph::serialize_streaming_body(StreamWriter& writer) const {
     auto bottom_graph_tag = static_cast<uint32_t>(StreamSerializationTag::BOTTOM_GRAPH);
     auto route_graphs_tag = static_cast<uint32_t>(StreamSerializationTag::ROUTE_GRAPHS);
 
-    WriteStreamingBlock(
-        writer,
-        label_table_tag,
-        StreamSerializationTagCritical(label_table_tag),
-        [this](StreamWriter& block_writer) { this->serialize_label_info(block_writer); });
+    {
+        // WriteStreamingBlock computes the checksum and writes the payload in two
+        // passes. Use the same snapshot for both and keep its count in the block.
+        const auto deleted_ids = snapshot_deleted_ids(*this->label_table_, this->allocator_);
+        WriteStreamingBlock(writer,
+                            label_table_tag,
+                            StreamSerializationTagCritical(label_table_tag),
+                            [this, &deleted_ids](StreamWriter& block_writer) {
+                                this->serialize_label_info(block_writer);
+                                if (not deleted_ids.empty()) {
+                                    StreamWriter::WriteVector(block_writer, deleted_ids);
+                                }
+                            });
+    }
     if (this->storage_state_->deduplicate_storage_) {
         auto tag = static_cast<uint32_t>(StreamSerializationTag::CODE_SLOT_MAP);
         WriteStreamingBlock(
@@ -728,9 +783,19 @@ HGraph::read_streaming_body(StreamReader& reader,
 
         switch (static_cast<StreamSerializationTag>(block_header.tag)) {
             case StreamSerializationTag::LABEL_TABLE:
-                ReadSeekableBlockPayload(block_reader, block_header, [this](StreamReader& block) {
-                    this->deserialize_label_info_streaming(block);
-                });
+                ReadSeekableBlockPayload(
+                    block_reader,
+                    block_header,
+                    [this, serialized_total_count](StreamReader& block) {
+                        this->deserialize_label_info_streaming(block);
+                        if (block.GetCursor() < block.Length()) {
+                            this->delete_count_.store(restore_deleted_ids(block,
+                                                                          block.Length(),
+                                                                          serialized_total_count,
+                                                                          *this->label_table_,
+                                                                          this->allocator_));
+                        }
+                    });
                 loaded_label_table = true;
                 break;
             case StreamSerializationTag::CODE_SLOT_MAP:
@@ -916,6 +981,9 @@ HGraph::read_streaming_body(StreamReader& reader,
     if (not this->storage_state_->deduplicate_storage_) {
         this->total_count_ = this->basic_flatten_codes_->TotalCount();
     }
+    if (this->delete_count_.load() != 0 and this->total_count_.load() != serialized_total_count) {
+        throw VsagException(ErrorType::INVALID_BINARY, "inconsistent HGraph logical count");
+    }
     if (this->raw_vector_ != nullptr) {
         this->has_raw_vector_ = true;
     }
@@ -1062,6 +1130,16 @@ HGraph::Deserialize(StreamReader& reader) {
         if (this->mci_parameters_.enabled) {
             this->deserialize_mci_cliques(buffer_reader, basic_info);
             this->restore_mci_label_state(basic_info);
+        } else if (basic_info.Contains(K_HAS_DELETED_IDS) and
+                   basic_info[K_HAS_DELETED_IDS].GetBool()) {
+            if (this->total_count_.load() != serialized_total_count) {
+                throw VsagException(ErrorType::INVALID_BINARY, "inconsistent HGraph logical count");
+            }
+            this->delete_count_.store(restore_deleted_ids(buffer_reader,
+                                                          reader.Length() - footer->Length(),
+                                                          serialized_total_count,
+                                                          *this->label_table_,
+                                                          this->allocator_));
         }
         if (this->raw_vector_ != nullptr) {
             this->has_raw_vector_ = true;

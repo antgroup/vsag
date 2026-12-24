@@ -20,6 +20,7 @@
 #include "dataset_impl.h"
 #include "hgraph.h"
 #include "hgraph_storage_state.h"  // IWYU pragma: keep
+#include "impl/filter/filter_headers.h"
 #include "impl/filter/iterator_filter.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/reasoning/search_reasoning.h"
@@ -79,6 +80,7 @@ HGraph::KnnSearch(const DatasetPtr& query,
     SearchRequest req;
     req.query_ = query;
     req.topk_ = k;
+    req.enable_filter_ = filter != nullptr;
     req.filter_ = filter;
     req.params_str_ = parameters;
     req.search_allocator_ = allocator;
@@ -347,7 +349,7 @@ HGraph::search_one_graph(const void* query,
 template <InnerSearchMode mode>
 DistHeapPtr
 HGraph::brute_force_search(const void* query,
-                           const FilterPtr& filter,
+                           const InnerSearchParam& search_param,
                            int64_t topk,
                            float radius,
                            QueryContext* ctx) const {
@@ -378,6 +380,14 @@ HGraph::brute_force_search(const void* query,
 
     auto computer = flatten->FactoryComputer(query);
 
+    const auto& filter = search_param.is_inner_id_allowed;
+    Filter* attr_filter = nullptr;
+    if (not search_param.executors.empty()) {
+        const auto& executor = search_param.executors.front();
+        executor->Clear();
+        attr_filter = executor->Run();
+    }
+
     constexpr InnerIdType brute_force_batch_size = 64;
     Vector<InnerIdType> batch_ids(brute_force_batch_size, alloc);
     Vector<float> batch_dists(brute_force_batch_size, alloc);
@@ -391,7 +401,8 @@ HGraph::brute_force_search(const void* query,
         while (cursor < total && batch_count < brute_force_batch_size) {
             // total_count_ includes reservations made before a parallel Add publishes codes.
             if ((slot_map == nullptr or slot_map->IsPublished(cursor)) and
-                (filter == nullptr || filter->CheckValid(cursor))) {
+                (filter == nullptr or filter->CheckValid(cursor)) and
+                (attr_filter == nullptr or attr_filter->CheckValid(cursor))) {
                 batch_ids[batch_count++] = cursor;
             }
             ++cursor;
@@ -427,9 +438,8 @@ HGraph::RangeSearch(const DatasetPtr& query,
     req.radius_ = radius;
     req.limited_size_ = limited_size;
     req.params_str_ = parameters;
-    if (filter != nullptr) {
-        req.filter_ = filter;
-    }
+    req.enable_filter_ = filter != nullptr;
+    req.filter_ = filter;
     return this->SearchWithRequest(req);
 }
 
@@ -479,11 +489,14 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     }
     k = std::min(k, GetNumElements());
 
+    const bool has_callback = request.enable_filter_ and request.filter_ != nullptr;
+    const bool has_bitset = request.enable_bitset_filter_ and request.bitset_filter_ != nullptr;
+
     // Setup reasoning context (KNN only)
     std::shared_ptr<ReasoningContext> reasoning_ctx;
     if (not is_range and not request.expected_labels_.empty()) {
         reasoning_ctx = std::make_shared<ReasoningContext>(this->allocator_);
-        reasoning_ctx->SetSearchParams(k, "HGraph", use_reorder_, request.filter_ != nullptr);
+        reasoning_ctx->SetSearchParams(k, "HGraph", use_reorder_, has_callback or has_bitset);
 
         UnorderedMap<int64_t, InnerIdType> label_to_inner_id(this->allocator_);
         for (const auto& label : request.expected_labels_) {
@@ -522,7 +535,28 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     std::shared_ptr<VisitedList> vt;
     const auto* raw_query = get_data(query);
 
-    FilterPtr ft = this->create_search_filter(request.filter_, params.use_extra_info_filter);
+    // Only pass a complete predicate to seed and bitmap fast paths. Bitsets always
+    // address external labels, even when a callback operates on extra info.
+    FilterPtr seed_filter = has_callback ? request.filter_ : nullptr;
+    FilterPtr ft;
+    if (has_bitset) {
+        auto mask = std::make_shared<BlackListFilter>(request.bitset_filter_,
+                                                      this->label_table_->GetTotalCount());
+        if (has_callback) {
+            auto both = std::make_shared<CombinedFilter>();
+            both->AppendFilter(
+                this->create_search_filter(seed_filter, params.use_extra_info_filter));
+            both->AppendFilter(std::make_shared<InnerIdWrapperFilter>(mask, *this->label_table_));
+            ft = both;
+            seed_filter = nullptr;
+        } else {
+            seed_filter = mask;
+            params.use_extra_info_filter = false;
+        }
+    }
+    if (ft == nullptr) {
+        ft = this->create_search_filter(seed_filter, params.use_extra_info_filter);
+    }
 
     if (request.enable_attribute_filter_ and this->attr_filter_index_ != nullptr) {
         auto& schema = this->attr_filter_index_->field_type_map_;
@@ -598,7 +632,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     const uint64_t hybrid_total_count =
         params.use_hybrid_traversal and not is_range ? this->total_count_.load() : 0;
     if (hybrid_total_count > 0) {
-        hybrid_seed_ids = this->collect_hybrid_seeds(request,
+        hybrid_seed_ids = this->collect_hybrid_seeds(seed_filter,
                                                      ft,
                                                      params,
                                                      hybrid_total_count,
@@ -618,7 +652,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     bool mci_tried = false;
     if (not params.use_hybrid_traversal and not brute_force_route) {
         mci_tried = true;
-        mci_result = this->try_mci_search(request, params, ft, raw_query, search_param, &ctx);
+        mci_result = this->try_mci_search(seed_filter, params, ft, raw_query, search_param, &ctx);
     }
     // Per-query entry point search through hierarchical graphs. Routing keeps its own greedy
     // parameters (single nearest neighbor, no filter) so the final search configuration never
@@ -660,10 +694,10 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
     if (brute_force_route) {
         if (is_range) {
             search_result = this->brute_force_search<InnerSearchMode::RANGE_SEARCH>(
-                raw_query, ft, request.limited_size_, request.radius_, &ctx);
+                raw_query, search_param, request.limited_size_, request.radius_, &ctx);
         } else {
-            search_result =
-                this->brute_force_search<InnerSearchMode::KNN_SEARCH>(raw_query, ft, k, 0.0F, &ctx);
+            search_result = this->brute_force_search<InnerSearchMode::KNN_SEARCH>(
+                raw_query, search_param, k, 0.0F, &ctx);
         }
         brute_force_used = true;
         mci_result.route = "brute_force";
@@ -703,7 +737,8 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
         search_result = std::move(mci_result.result);
     } else {
         if (not mci_tried) {
-            mci_result = this->try_mci_search(request, params, ft, raw_query, search_param, &ctx);
+            mci_result =
+                this->try_mci_search(seed_filter, params, ft, raw_query, search_param, &ctx);
         }
         if (mci_result.route == "mci") {
             search_result = std::move(mci_result.result);
@@ -712,7 +747,7 @@ HGraph::SearchWithRequest(const SearchRequest& request) const {
             // A deletion-only filter or an attribute flag without an executor is insufficient.
             if (params.use_pathseer and not is_range and not support_duplicate_ and
                 not params.use_hybrid_traversal and params.parallel_search_thread_count == 1 and
-                (request.filter_ != nullptr or not search_param.executors.empty())) {
+                (has_callback or has_bitset or not search_param.executors.empty())) {
                 search_param.use_pathseer = true;
                 mci_result.route = "pathseer";
                 if (ft != nullptr and search_param.executors.empty()) {

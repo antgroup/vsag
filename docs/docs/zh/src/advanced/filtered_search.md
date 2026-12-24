@@ -194,6 +194,18 @@ auto result = index->SearchWithRequest(req).value();
 
 `attribute_filter_str_` 字段的语法见 [属性过滤](attribute_filter.md)。
 
+HGraph 只使用已启用的过滤条件。复用请求时，即使指针仍然有效，将 `enable_filter_` 或
+`enable_bitset_filter_` 设为 `false` 也会停用对应的过滤器。KNN 和范围检索进入暴力扫描时，
+仍会对所有启用的过滤条件取交集。
+
+### 升级 HGraph 快照
+
+- 对未构建 MCI 的索引，先升级读取端，再写入带软删除标记的快照。旧读取端可能返回已删除的
+  标签，或拒绝加载快照。v0.14 写入器会拒绝保存含软删除标记的索引。
+- 新版可读取旧快照。如果旧版写入时已遗漏删除标记，请在提供查询服务前根据业务记录重放删除
+  操作，或用有效数据重建索引。
+- 如果旧版 ODescent 批量建图时遗漏了属性，请启用 `use_attribute_filter`，带上原始属性集重建索引。
+
 ## 示例
 
 - C++：[`examples/cpp/301_feature_filter.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/301_feature_filter.cpp)

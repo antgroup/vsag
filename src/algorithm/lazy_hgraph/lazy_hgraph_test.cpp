@@ -541,6 +541,34 @@ TEST_CASE("LazyHGraph serializes empty flat and graph phases", "[ut][lazy_hgraph
                 ->GetIds()[0] == 1001);
 }
 
+TEST_CASE("LazyHGraph preserves marked deletions in graph phase", "[ut][lazy_hgraph][serialize]") {
+    auto make_index = []() {
+        auto common = MakeCommonParam(0);
+        auto config = MakeLazyParam(4);
+        config["hgraph"]["use_mci"].SetBool(false);
+        auto param = vsag::LazyHGraph::CheckAndMappingExternalParam(config, common);
+        auto index = std::make_shared<vsag::LazyHGraph>(param, common);
+        index->InitFeatures();
+        return index;
+    };
+    auto index = make_index();
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    REQUIRE(index->Build(MakeDataset(8, 1000, vectors, ids)).empty());
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
+    REQUIRE(index->Remove({1000}, vsag::RemoveMode::MARK_REMOVE) == 1);
+    auto binary = static_cast<vsag::InnerIndexInterface*>(index.get())->Serialize();
+    auto restored = make_index();
+    static_cast<vsag::InnerIndexInterface*>(restored.get())->Deserialize(binary);
+    REQUIRE(restored->GetNumElements() == 7);
+    REQUIRE(restored->GetNumberRemoved() == 1);
+    REQUIRE_FALSE(restored->CheckIdExist(1000));
+    auto result =
+        restored->KnnSearch(MakeQuery(vectors, 0), 1, R"({"hgraph":{"ef_search":40}})", nullptr);
+    REQUIRE(result->GetDim() == 1);
+    CHECK(result->GetIds()[0] == 1001);
+}
+
 TEST_CASE("LazyHGraph rejects invalid serialized phase", "[ut][lazy_hgraph]") {
     auto index = MakeLazyIndex(4);
     auto binary = static_cast<vsag::InnerIndexInterface*>(index.get())->Serialize();

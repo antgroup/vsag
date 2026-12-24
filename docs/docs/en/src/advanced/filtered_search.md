@@ -202,6 +202,21 @@ auto result = index->SearchWithRequest(req).value();
 
 See [Attribute Filter](attribute_filter.md) for the `attribute_filter_str_` field.
 
+For HGraph, set the enable flag for each filter you want to use. When you reuse a request,
+setting `enable_filter_` or `enable_bitset_filter_` to `false` disables that filter even if
+its pointer is still set. Both KNN and range search apply enabled predicates during a
+brute-force scan as well.
+
+### Upgrading HGraph snapshots
+
+- Upgrade readers before writing non-MCI snapshots with marked deletions. Older readers
+  may return deleted labels or reject the snapshot. The v0.14 writer rejects indexes
+  with marked deletions.
+- New readers can load older snapshots. If the previous writer omitted deletion marks,
+  replay the deletions from your records or rebuild from live rows before serving queries.
+- If an older ODescent batch build omitted attributes, rebuild with the original attribute
+  sets and `use_attribute_filter` enabled.
+
 ## Examples
 
 - C++: [`examples/cpp/301_feature_filter.cpp`](https://github.com/antgroup/vsag/blob/main/examples/cpp/301_feature_filter.cpp)

@@ -439,7 +439,7 @@ private:
     template <InnerSearchMode mode = InnerSearchMode::KNN_SEARCH>
     DistHeapPtr
     brute_force_search(const void* query,
-                       const FilterPtr& filter,
+                       const InnerSearchParam& search_param,
                        int64_t topk,
                        float radius,
                        QueryContext* ctx) const;
@@ -635,7 +635,7 @@ private:
     };
 
     [[nodiscard]] MCIHybridSearchResult
-    try_mci_search(const SearchRequest& request,
+    try_mci_search(const FilterPtr& user_filter,
                    const HGraphSearchParameters& params,
                    const FilterPtr& inner_filter,
                    const void* query,
@@ -657,7 +657,7 @@ private:
      * same count that the companion availability check uses.
      */
     [[nodiscard]] Vector<InnerIdType>
-    collect_hybrid_seeds(const SearchRequest& request,
+    collect_hybrid_seeds(const FilterPtr& user_filter,
                          const FilterPtr& inner_filter,
                          const HGraphSearchParameters& params,
                          uint64_t total_count,
