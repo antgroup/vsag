@@ -85,7 +85,11 @@ is_legacy_window_parameter(const JsonType& stored) {
         return false;
     }
     const auto params = JsonType::Parse(stored.GetString());
-    return params.Contains(SPARSE_WINDOW_SIZE) && params.Contains(SPARSE_TERM_ID_LIMIT) &&
+    // The first SINDI footer (2025) predates term_id_limit.
+    const bool has_window_options =
+        params.Contains(SPARSE_TERM_ID_LIMIT) ||
+        (params.Contains(SPARSE_DOC_PRUNE_RATIO) && params.Contains(USE_REORDER_KEY));
+    return params.Contains(SPARSE_WINDOW_SIZE) && has_window_options &&
            !params.Contains("term_io") && !params.Contains("rerank_io");
 }
 
@@ -367,6 +371,7 @@ SINDIV2::CheckAndMappingExternalParam(const JsonType& external_param,
         USE_QUANTIZATION,
         SPARSE_WINDOW_SIZE,
         SPARSE_AVG_DOC_TERM_LENGTH,
+        SINDI_LEGACY_WINDOW_SIZE,
         SPARSE_DESERIALIZE_WITHOUT_FOOTER,
         SPARSE_DESERIALIZE_WITHOUT_BUFFER,
         SPARSE_REMAP_TERM_IDS,

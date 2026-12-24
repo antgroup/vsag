@@ -156,6 +156,12 @@ SINDIV2Parameter::FromJson(const JsonType& json) {
     }
     use_quantization = sparse_value_quant_type != SparseValueQuantizationType::FP32;
 
+    if (json.Contains(SINDI_LEGACY_WINDOW_SIZE)) {
+        const auto size = json[SINDI_LEGACY_WINDOW_SIZE].GetInt();
+        const bool valid = size > 0 && size <= 1'000'000;
+        CHECK_ARGUMENT(valid, "legacy_window_size must be in [1, 1000000]");
+        legacy_window_size = static_cast<uint32_t>(size);
+    }
     if (json.Contains(SPARSE_WINDOW_SIZE)) {
         window_size = parse_uint32(json[SPARSE_WINDOW_SIZE], SPARSE_WINDOW_SIZE);
         CHECK_ARGUMENT(

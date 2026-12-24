@@ -270,6 +270,8 @@ SINDI_V2 partitions documents into fixed-size windows of `window_size` internal 
 
 Mutable snapshots without footers lack self-describing parameters. Create the index with matching build settings before loading them. Detection is automatic, including when `deserialize_without_footer` is unset. Immutable layouts require their original format metadata.
 
+Early FP32 snapshots used 32-bit local IDs and a default of 100,000 documents per window. The reader takes the original width from the footer. For a footerless image whose width differs from the current setting, add `"legacy_window_size": 100000` (or its actual width) to `index_param`. Keep `window_size` within the current range, for example 50,000. The importer redistributes postings by global document ID, preserving labels and weights. Recheck recall when using per-window pruning or candidate limits.
+
 1. Keep the original snapshot. Create a `"sindi_v2"` index with the original build settings and add `"term_io": {"type":"memory_io"}` under `index_param`. Keep the default `block_memory_io` rerank storage. Match window size, quantization, remapping and `immutable`.
 2. Call `Deserialize` on that instance for a BinarySet, ReaderSet or input stream. Use `DeserializeStreaming` for streaming snapshots. Calling `Index::Load` directly preserves the original index type.
 3. Legacy snapshots omit logical deletions. Restore deletions from application records and verify live IDs, results and recall before saving the V2 snapshot to a new location. Rebuild from live data if the deleted set is unknown.

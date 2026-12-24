@@ -149,6 +149,7 @@ print(hit_ids, hit_dists)
 | `remap_term_ids` | bool | `false` | 将稀疏或哈希产生的 32 位外部词项 ID 紧凑重映射为受 `term_id_limit` 约束的内部 ID。 |
 | `avg_doc_term_length` | int | `100` | 每篇文档平均非零词项数正整数提示值，仅用于 `EstimateMemory` 内存估算。 |
 | `immutable` | bool | `false` | `Build` 期间逐窗口压实为只读布局以大幅降低峰值内存；开启后拒绝增量 `Add`。 |
+| `legacy_window_size` | int | 未设置 | 无 footer 的早期 FP32 索引的原始窗口大小，参见[迁移说明](sindi_v2.md)。 |
 | `deserialize_without_footer` | bool | `false` | 兼容旧配置。无 footer 的可变索引会自动识别，需提供原构建参数。 |
 | `deserialize_without_buffer` | bool | `false` | 可变快照加载时直接从 `Reader` 流式读取，省去整体读入内存缓冲区的加载峰值。 |
 

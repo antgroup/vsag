@@ -270,6 +270,8 @@ SINDI_V2 按 `window_size` 个内部 ID 将文档切分为固定窗口，使单�
 
 无 footer 的历史可变索引不包含自描述参数，需用匹配的构建参数显式创建实例。读取时自动识别，无需启用 `deserialize_without_footer`。不可变布局需要原始格式元数据。
 
+2025 年早期的 FP32 格式使用 32 位窗口内 ID，窗口默认大小为 100,000。有 footer 时直接读取原始宽度。没有 footer 且原始窗口宽度不同于当前设置时，在 `index_param` 增加 `"legacy_window_size": 100000`（或实际宽度）。`window_size` 使用当前支持的范围，例如 50,000。导入按全局文档 ID 重新分窗，标签和权重保持不变。按窗口裁剪或限制候选数时，请重新评估召回率。
+
 1. 保留旧快照。用旧版构建参数创建 `"sindi_v2"`，在 `index_param` 增加 `"term_io": {"type":"memory_io"}`，精排存储使用默认的 `block_memory_io`。保持窗口大小、量化、重映射和 `immutable` 等配置一致。
 2. 在该实例上调用 `Deserialize`（BinarySet、ReaderSet 或输入流），流式格式用 `DeserializeStreaming`。直接调用 `Index::Load` 仍会按快照中的索引类型加载。
 3. 旧快照没有保存逻辑删除标记。先从业务记录恢复删除状态，核对有效 ID、结果和召回率，再用 V2 序列化到新位置。无法核对时应从有效数据重建。

@@ -341,7 +341,9 @@ private:
     void
     read_legacy_body(StreamReader& reader, const MetadataPtr& footer);
     void
-    read_legacy_windows(StreamReader& reader, bool postings_sorted);
+    read_legacy_windows(StreamReader& reader,
+                        bool postings_sorted,
+                        uint32_t source_window_size = 0);
     SINDIParameter
     legacy_parameters() const;
 
