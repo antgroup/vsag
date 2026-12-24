@@ -2731,6 +2731,90 @@ TEST_CASE("PiPNN Alpha-CNG merges bounded reverse proposals", "[ut][pipnn][pipnn
     }
 }
 
+TEST_CASE("PiPNN Alpha-CNG retains the nearest neighbor and diverse overflow edges",
+          "[ut][pipnn][pipnn_reverse]") {
+    using Pruner = vsag::PiPNNCNGPruner;
+    auto common = MakeCommonParam(1);
+    auto* allocator = common.allocator_.get();
+    Pruner::Row row({{9, 3}, {1, 7}, {4, 6}, {9, 2}}, allocator);
+    SECTION("the first neighbor survives and a distant bridge beats redundant edges") {
+        // The first two candidates are on the same ray. The third has an opposite
+        // direction. The last is a duplicate of the third with a higher local ID.
+        const std::array<float, 8> x = {0, 0, -3, -3, 0, 0, 2, 1};
+        Pruner::TrimByOcclusion(row, 2, [&](auto a, auto b) {
+            const auto delta = x[a] - x[b];
+            return delta * delta;
+        });
+        REQUIRE(row.size() == 2);
+        CHECK(row.front().second == 7);
+        CHECK(row.back().second == 2);
+    }
+    SECTION("equal margins use the local ID and the nearest is protected") {
+        Pruner::TrimByOcclusion(row, 2, [](auto a, auto) { return a == 6 ? 10.0F : 15.0F; });
+        REQUIRE(row.size() == 2);
+        CHECK(row.front().second == 7);
+        CHECK(row.back().second == 2);
+    }
+    SECTION("a row within budget is untouched") {
+        const auto original = row;
+        Pruner::TrimByOcclusion(row, 4, [](auto, auto) {
+            FAIL("unexpected pairwise distance");
+            return 0.0F;
+        });
+        CHECK(row == original);
+    }
+}
+
+TEST_CASE("PiPNN small-degree CNG trims only the working graph", "[ut][pipnn][pipnn_reverse]") {
+    constexpr uint32_t dim = 40;
+    constexpr uint32_t count = dim + 1;
+    const uint32_t degree = GENERATE(16U, 32U, 64U);
+    CAPTURE(degree);
+    auto common = MakeCommonParam(dim);
+    auto* allocator = common.allocator_.get();
+    // The origin is popular but the axes are sparsely connected. Each spoke has
+    // the same occlusion margin, so distance alone would favor the wrong IDs.
+    std::vector<float> data(count * dim, 0.0F);
+    vsag::Vector<vsag::InnerIdType> ids(allocator);
+    std::vector<std::string> sources;
+    for (uint32_t i = 0; i < count; ++i) {
+        ids.push_back(count - 1 - i);
+        sources.push_back(std::to_string(ids.back()));
+        if (i != 0) {
+            data[ids.back() * dim + i - 1] = 1.0F + (dim - i) / 512.0F;
+        }
+    }
+    auto rows = MakeRows(data, ids, dim, allocator);
+    auto cold = MakeGraph(common, count, degree);
+    auto warm = MakeGraph(common, count, degree);
+    vsag::PiPNNGraphBuilderParameter parameter;
+    parameter.cng_reverse = true;
+    parameter.diversify_cng = true;
+    parameter.leaf_neighbor_count = 64;
+    auto pool = vsag::SafeThreadPool::FactoryDefaultThreadPool();
+    std::shared_ptr<vsag::PiPNNBuildCache> cache;
+    vsag::PiPNNGraphBuilder(parameter, dim, common.metric_, allocator, pool.get(), 4)
+        .Build(cold, ids, rows, &sources, nullptr, &cache);
+    REQUIRE(cache != nullptr);
+    vsag::PiPNNGraphBuilder(parameter, dim, common.metric_, allocator)
+        .Build(warm, ids, rows, &sources, cache.get());
+    RequireGraphInvariants(cold, ids, degree, allocator);
+    for (const auto id : ids) {
+        vsag::Vector<vsag::InnerIdType> a(allocator), b(allocator);
+        cold->GetNeighbors(id, a);
+        warm->GetNeighbors(id, b);
+        CHECK(a == b);
+        if (id == ids.front()) {
+            REQUIRE(a.size() == std::min(dim, degree));
+            CHECK(std::find(a.begin(), a.end(), ids.back()) != a.end());
+            // At M=16 the working graph itself holds only the 32 closest spokes.
+            // The first local ID in that pool wins the tie, even though it is farthest.
+            const auto first = dim - std::min(dim, 2 * degree) + 1;
+            CHECK(std::find(a.begin(), a.end(), ids[first]) != a.end());
+        }
+    }
+}
+
 TEST_CASE("PiPNN Alpha-CNG applies exact squared L2 and replaces overflow rows",
           "[ut][pipnn][pipnn_reverse]") {
     auto common = MakeCommonParam(1);

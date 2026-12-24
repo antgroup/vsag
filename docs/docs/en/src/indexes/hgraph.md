@@ -303,7 +303,11 @@ With `pipnn_cng_reverse` enabled and `max_degree` up to 35, Alpha-CNG checks up 
 
 The batch merge skips a second alpha pruning pass. This preserves more reverse links but can admit neighbors close to an already protected neighbor, reducing diversity. A source with no protected incoming edge gives one proposal priority at its least contested destination. Several sources can prefer the same destination. When space runs out, priority proposals compete first, then ordinary proposals. Within each group, shorter distances win, with local ID breaking ties. Priority does not guarantee a slot or reachability.
 
-If the sample is empty, fewer than three quarters of the sampled rows are full, or the degree exceeds 35, Alpha-CNG keeps the original forward target of `min(max_degree, 35)` and re-prunes full rows on reverse insertion. Rebuild an existing index to change its graph.
+For a Ginger PCA configuration with `ginger_csr`, let M be `max_degree`. If M is 2–35 and the fraction of full rows is above zero but below three quarters, Alpha-CNG can build a wider temporary graph. Its degree limit is the smaller of `2 * M` and the effective reservoir size (at least M). For example, M=32 and a reservoir of 64 allow up to 64 candidates per row during forward pruning and reverse insertion.
+
+After reverse insertion, each row with more than M edges keeps its nearest neighbor. For each remaining candidate, subtract its smallest squared L2 distance to any earlier candidate from its squared L2 distance to the source. The builder retains the M−1 smallest scores. It orders candidates by source distance before scoring and breaks ties by local ID in both steps. This favors neighbors that are harder to reach through nearby nodes. It can increase build time and peak build memory. Published rows still contain at most M edges.
+
+In other cases without batch merging, the forward target remains `min(max_degree, 35)` and Alpha-CNG re-prunes full rows on reverse insertion. Rebuild an existing index to change its graph.
 
 ### Experimental adaptive pruning
 

@@ -849,11 +849,16 @@ private:
     [[nodiscard]] float
     cng_distance(uint32_t lhs, uint32_t rhs) const;
 
-    [[nodiscard]] bool
+    struct CngPlan {
+        uint32_t limit;
+        bool batch;
+    };
+
+    [[nodiscard]] CngPlan
     prune_cng_rows(CngRows& rows, std::span<const uint32_t> representatives);
 
     void
-    insert_reverse_edges(CngRows& rows, std::span<const uint32_t> representatives, bool batch);
+    insert_reverse_edges(CngRows& rows, std::span<const uint32_t> representatives, CngPlan plan);
 
     void
     publish_cng_rows(const CngRows& rows, std::span<const uint32_t> representatives);
@@ -1076,9 +1081,9 @@ PiPNNPipeline::Build(const Vector<InnerIdType>& ids_sequence, DuplicatePairs* du
     finish_phase(3);
     if (parameter_.cng_reverse) {
         CngRows rows(allocator_);
-        const bool batch = prune_cng_rows(rows, representatives);
+        const auto plan = prune_cng_rows(rows, representatives);
         finish_phase(6);
-        insert_reverse_edges(rows, representatives, batch);
+        insert_reverse_edges(rows, representatives, plan);
         finish_phase(7);
         publish_cng_rows(rows, representatives);
     } else {
@@ -4387,10 +4392,10 @@ PiPNNPipeline::cng_distance(uint32_t lhs, uint32_t rhs) const {
         FP32ComputeL2Sqr(vector_by_local_id(lhs), vector_by_local_id(rhs), dimensions_));
 }
 
-bool
+PiPNNPipeline::CngPlan
 PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> representatives) {
     rows.resize(ids_.size(), PiPNNCNGPruner::Row(allocator_));
-    const auto limit = graph_->MaximumDegree();
+    uint32_t limit = graph_->MaximumDegree();
     const auto select =
         [&](uint32_t source, PiPNNCNGPruner& pruner, PiPNNCNGPruner::Row& pool, bool batch) {
             const auto* candidates = res_neighbors_row(source);
@@ -4426,6 +4431,12 @@ PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> represent
             }
         }
         batch = PiPNNCNGPruner::ShouldBatch(limit, full, sampled);
+        // When there is room for reverse edges on average, a few popular destinations
+        // can still overflow repeatedly. Keep their alternatives until the whole reverse
+        // pass has finished. Only the transient graph may exceed the published degree.
+        if (not batch and parameter_.diversify_cng and full != 0) {
+            limit = std::min<uint64_t>(2 * limit, reservoir_size_);
+        }
     }
     parallel_for(ids_.size(), 64, [&](uint64_t begin, uint64_t end) {
         PiPNNCNGPruner pruner(allocator_);
@@ -4437,19 +4448,21 @@ PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> represent
             }
         }
     });
-    return batch;
+    return {limit, batch};
 }
 
 void
 PiPNNPipeline::insert_reverse_edges(CngRows& rows,
                                     std::span<const uint32_t> representatives,
-                                    bool batch) {
+                                    CngPlan plan) {
     // Transpose only the original forward edges. Each destination has one writer and
     // receives its proposals in local source order, independent of worker scheduling.
     const auto is_representative = [&](uint64_t id) {
         return representatives.empty() or representatives[id] == id;
     };
-    const auto limit = graph_->MaximumDegree();
+    const auto limit = plan.limit;
+    const auto batch = plan.batch;
+    const auto degree = graph_->MaximumDegree();
     const auto primary = batch ? PiPNNCNGPruner::PrimaryDegree(limit) : limit;
     const auto offers = [&](uint64_t source) {
         const auto& row = rows[source];
@@ -4518,6 +4531,8 @@ PiPNNPipeline::insert_reverse_edges(CngRows& rows,
                     pool, limit, true, [this](auto a, auto b) { return cng_distance(a, b); });
                 pruner.WriteSelected(pool, dest);
             }
+            PiPNNCNGPruner::TrimByOcclusion(
+                dest, degree, [this](auto a, auto b) { return cng_distance(a, b); });
         }
     });
 }

@@ -98,6 +98,32 @@ public:
         forward.swap(scratch);
     }
 
+    // Rank each edge against the closest alternative among all nearer neighbors.
+    // Keep the nearest unconditionally. A small (or negative) margin means that the
+    // source is still a good way to reach that target. The caller only publishes IDs.
+    template <typename Distance>
+    static void
+    TrimByOcclusion(Row& row, uint32_t degree, Distance distance) {
+        if (row.size() <= degree) {
+            return;
+        }
+        if (degree == 0) {
+            row.clear();
+            return;
+        }
+        std::sort(row.begin(), row.end());
+        for (uint64_t i = 1; i < row.size(); ++i) {
+            auto& [score, id] = row[i];
+            float closest = std::numeric_limits<float>::max();
+            for (uint64_t j = 0; j < i; ++j) {
+                closest = std::min(closest, distance(id, row[j].second));
+            }
+            score -= closest;
+        }
+        std::partial_sort(row.begin() + 1, row.begin() + degree, row.end());
+        row.resize(degree);
+    }
+
     template <typename Distance>
     void
     Select(
