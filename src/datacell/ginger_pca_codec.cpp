@@ -53,21 +53,21 @@ struct Header {
 static_assert(sizeof(Header) == 8);
 
 Header
-ReadHeader(const uint8_t* data) {
+read_header(const uint8_t* data) {
     Header h;
     std::memcpy(&h, data, sizeof(h));
     return h;
 }
 
 void
-WriteHeader(uint8_t* dst, Header h) {
+write_header(uint8_t* dst, Header h) {
     std::memcpy(dst, &h, sizeof(h));
 }
 
 // Draw the same row-major Gaussian matrix as Ginger, using the Marsaglia
 // polar method. The two products must round before the rejection test.
 void
-FillGaussian(Vector<float>& matrix) {
+fill_gaussian(Vector<float>& matrix) {
     std::mt19937 rng(SEED);
     const auto uniform = [&]() { return static_cast<float>(rng()) * 0x1p-31F - 1.0F; };
     for (uint64_t i = 0; i < matrix.size();) {
@@ -90,9 +90,9 @@ FillGaussian(Vector<float>& matrix) {
 // A = QR. Apply Householder reflectors on the left of A and on the right of Q.
 // Store sqrt(n) * Q transposed, so the mixing loop reads one contiguous row.
 void
-MakeRotation(Vector<float>& matrix, uint64_t n) {
+make_rotation(Vector<float>& matrix, uint64_t n) {
     Vector<float> a(n * n, matrix.get_allocator());
-    FillGaussian(a);
+    fill_gaussian(a);
     matrix.resize(n * n, 0);
     for (uint64_t i = 0; i < n; ++i) {
         matrix[i * n + i] = 1;
@@ -146,7 +146,7 @@ MakeRotation(Vector<float>& matrix, uint64_t n) {
 // For unusual dimensions with a large odd factor, avoid cubic initialization
 // and quadratic storage. Two overlapping orthonormal FHTs preserve the norm.
 void
-RotateLargeOddFactor(float* values, uint64_t dim) {
+rotate_large_odd_factor(float* values, uint64_t dim) {
     uint64_t block = 1;
     while (block <= dim / 2) {
         block *= 2;
@@ -164,10 +164,10 @@ RotateLargeOddFactor(float* values, uint64_t dim) {
     }
 }
 
-template <uint64_t Width = 0>
+template <uint64_t fixed_width = 0>
 void
-Mix(const float* values, const float* weights, uint64_t count, uint64_t width, float* dst) {
-    const auto size = Width == 0 ? width : Width;
+mix(const float* values, const float* weights, uint64_t count, uint64_t width, float* dst) {
+    const auto size = fixed_width == 0 ? width : fixed_width;
     for (uint64_t i = 0; i < count; ++i) {
         const auto* row = weights + i * count;
         auto* out = dst + i * size;
@@ -183,7 +183,7 @@ Mix(const float* values, const float* weights, uint64_t count, uint64_t width, f
 }
 
 uint8_t
-Bucket(float value) {
+bucket(float value) {
     const float magnitude = std::abs(value);
     uint8_t idx = magnitude >= BOUNDARIES[3] ? 4 : 0;
     idx += magnitude >= BOUNDARIES[idx + 1] ? 2 : 0;
@@ -192,7 +192,7 @@ Bucket(float value) {
 }
 
 float
-MaxAbs(const float* input, uint64_t dim) {
+max_abs_value(const float* input, uint64_t dim) {
     float max_abs = 0;
     bool valid = true;
     for (uint64_t i = 0; i < dim; ++i) {
@@ -204,33 +204,33 @@ MaxAbs(const float* input, uint64_t dim) {
 }
 
 void
-PackNavigation(const float* values, uint64_t dim, float squared_norm, bool query, uint8_t* dst) {
+pack_navigation(const float* values, uint64_t dim, float squared_norm, bool query, uint8_t* dst) {
     const uint64_t pairs = (dim + 1) / 2;
     uint8_t* codes = dst + sizeof(Header);
     uint64_t quantized_norm = 0;
     if (query) {
-        const float multiplier = 127.0F / std::min(QUERY_CAP, MaxAbs(values, dim));
+        const float multiplier = 127.0F / std::min(QUERY_CAP, max_abs_value(values, dim));
         codes[2 * pairs - 1] = 0;
         for (uint64_t i = 0; i < dim; ++i) {
             const auto q = static_cast<int8_t>(
                 std::clamp(std::round(values[i] * multiplier), -127.0F, 127.0F));
             codes[i / 2 + (i % 2) * pairs] = static_cast<uint8_t>(q);
-            quantized_norm += q * q;
+            quantized_norm += static_cast<uint64_t>(q * q);
         }
     } else {
         for (uint64_t i = 0; i < dim; i += 2) {
-            const uint8_t lo = Bucket(values[i]);
-            quantized_norm += CENTROIDS[lo] * CENTROIDS[lo];
+            const uint8_t lo = bucket(values[i]);
+            quantized_norm += static_cast<uint64_t>(CENTROIDS[lo] * CENTROIDS[lo]);
             uint8_t hi = 0;
             if (i + 1 < dim) {
-                hi = Bucket(values[i + 1]);
-                quantized_norm += CENTROIDS[hi] * CENTROIDS[hi];
+                hi = bucket(values[i + 1]);
+                quantized_norm += static_cast<uint64_t>(CENTROIDS[hi] * CENTROIDS[hi]);
             }
             codes[i / 2] = lo | (hi << 4);
         }
     }
     float scale = std::sqrt(squared_norm) / std::sqrt(static_cast<float>(quantized_norm));
-    WriteHeader(dst, {squared_norm, query ? scale : scale * DEBIAS});
+    write_header(dst, {squared_norm, query ? scale : scale * DEBIAS});
 }
 
 #ifdef VSAG_GINGER_PCA_AVX2
@@ -238,22 +238,22 @@ PackNavigation(const float* values, uint64_t dim, float squared_norm, bool query
 // The sign bit of each 4-bit index negates its centroid. Fold both query signs
 // into the packed indices in one XOR, then use unsigned magnitudes for maddubs.
 // Each adjacent pair is bounded by 2 * 127 * 127, so no int16 saturation occurs.
-template <uint64_t Count, bool TwoLines = false>
+template <uint64_t count, bool two_lines = false>
 __attribute__((target("avx512f,avx512bw"))) void
-DotAvx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
+dot_avx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
     const auto lut =
         _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(CENTROIDS)));
     const auto mask = _mm512_set1_epi8(15);
     const auto ones = _mm512_set1_epi16(1);
-    __m512i sums[Count]{};
+    __m512i sums[count]{};
     // A 128-byte row fits in two cache lines. Mask out the header in the
     // first dot product so neither base load straddles the two lines.
-    if constexpr (TwoLines) {
+    if constexpr (two_lines) {
         pairs = 128 - sizeof(Header);
     }
     for (uint64_t i = 0; i < pairs; i += 64) {
-        const auto start = TwoLines ? i : sizeof(Header) + std::min(i, pairs - 64);
-        const auto skip = TwoLines ? (i == 0 ? sizeof(Header) : 0) : i + sizeof(Header) - start;
+        const auto start = two_lines ? i : sizeof(Header) + std::min(i, pairs - 64);
+        const auto skip = two_lines ? (i == 0 ? sizeof(Header) : 0) : i + sizeof(Header) - start;
         const __mmask64 active = ~uint64_t{0} << skip;
         const auto* row = query - sizeof(Header) + start;
         const auto q0 = _mm512_maskz_loadu_epi8(active, row);
@@ -263,7 +263,7 @@ DotAvx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, flo
                             _mm512_and_si512(q1, _mm512_set1_epi8(-128)));
         const auto mag0 = _mm512_abs_epi8(q0);
         const auto mag1 = _mm512_abs_epi8(q1);
-        for (uint64_t b = 0; b < Count; ++b) {
+        for (uint64_t b = 0; b < count; ++b) {
             const auto code = _mm512_loadu_si512(bases[b] + start);
             const auto bits = _mm512_xor_si512(code, flip);
             const auto lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(bits, mask));
@@ -274,7 +274,7 @@ DotAvx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, flo
             sums[b] = _mm512_add_epi32(sums[b], _mm512_add_epi32(even, odd));
         }
     }
-    if constexpr (Count == 4) {
+    if constexpr (count == 4) {
         // Each 128-bit lane holds one partial sum per base. Fold the four
         // lanes together once, keeping the same integer accumulation.
         const auto ab = _mm512_add_epi32(_mm512_unpacklo_epi32(sums[0], sums[1]),
@@ -297,19 +297,19 @@ DotAvx512(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, flo
 // No VNNI needed. Move the query sign to the centroid so VPMADDUBSW
 // accumulates exact signed products. A pair is bounded by 2 * 127 * 127.
 __attribute__((target("avx2"))) inline __m256i
-DotBytes(__m256i query, __m256i centroids) {
+dot_bytes(__m256i query, __m256i centroids) {
     const auto pairs =
         _mm256_maddubs_epi16(_mm256_abs_epi8(query), _mm256_sign_epi8(centroids, query));
     return _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
 }
 
-template <uint64_t Count>
+template <uint64_t count>
 __attribute__((target("avx2"))) void
-DotAvx2(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
+dot_avx2(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float* out) {
     const auto lut =
         _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(CENTROIDS)));
     const auto mask = _mm256_set1_epi8(15);
-    __m256i sums[Count]{};
+    __m256i sums[count]{};
     for (uint64_t i = 0; i < pairs; i += 32) {
         // The final partial chunk overlaps an earlier load. Zero the duplicate
         // query lanes once per batch. Neither query nor base needs read padding.
@@ -317,25 +317,26 @@ DotAvx2(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float
         auto q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(query + offset));
         auto q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(query + offset + pairs));
         if (offset != i) {
-            constexpr uint8_t LANES[] = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
-                                         12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                                         23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
-            const auto lanes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(LANES));
-            const auto keep = _mm256_cmpgt_epi8(lanes, _mm256_set1_epi8(i - offset));
+            constexpr uint8_t lane_ids[] = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                                            12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                                            23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+            const auto lanes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lane_ids));
+            const auto keep =
+                _mm256_cmpgt_epi8(lanes, _mm256_set1_epi8(static_cast<char>(i - offset)));
             q0 = _mm256_and_si256(q0, keep);
             q1 = _mm256_and_si256(q1, keep);
         }
-        for (uint64_t b = 0; b < Count; ++b) {
+        for (uint64_t b = 0; b < count; ++b) {
             const auto packed = _mm256_loadu_si256(
                 reinterpret_cast<const __m256i*>(bases[b] + sizeof(Header) + offset));
             const auto lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(packed, mask));
             const auto hi =
                 _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask));
-            const auto partial = _mm256_add_epi32(DotBytes(q0, lo), DotBytes(q1, hi));
+            const auto partial = _mm256_add_epi32(dot_bytes(q0, lo), dot_bytes(q1, hi));
             sums[b] = _mm256_add_epi32(sums[b], partial);
         }
     }
-    for (uint64_t b = 0; b < Count; ++b) {
+    for (uint64_t b = 0; b < count; ++b) {
         auto sum =
             _mm_add_epi32(_mm256_castsi256_si128(sums[b]), _mm256_extracti128_si256(sums[b], 1));
         sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
@@ -345,45 +346,46 @@ DotAvx2(const uint8_t* query, const uint8_t* const* bases, uint64_t pairs, float
 }
 #endif
 
-template <uint64_t Count, bool L2>
+template <uint64_t count, bool l2>
 void
-Score(const uint8_t* query, const uint8_t* const* bases, uint64_t dim, float* out) {
-    const auto qh = ReadHeader(query);
+score(const uint8_t* query, const uint8_t* const* bases, uint64_t dim, float* out) {
+    const auto qh = read_header(query);
     const auto* q = query + sizeof(Header);
     const uint64_t pairs = (dim + 1) / 2;
 #ifdef VSAG_GINGER_PCA_AVX2
-    constexpr auto MAX_DIM = std::numeric_limits<int32_t>::max() / (127 * 127);
-    if (pairs >= 32 && dim <= MAX_DIM && __builtin_cpu_supports("avx2")) {
+    constexpr auto max_dim = std::numeric_limits<int32_t>::max() / (127 * 127);
+    if (pairs >= 32 && dim <= max_dim && __builtin_cpu_supports("avx2")) {
 #ifdef VSAG_GINGER_PCA_AVX512
         if (pairs >= 64 && __builtin_cpu_supports("avx512f") &&
             __builtin_cpu_supports("avx512bw")) {
             if (pairs == 128 - sizeof(Header)) {
-                DotAvx512<Count, true>(q, bases, pairs, out);
+                dot_avx512<count, true>(q, bases, pairs, out);
             } else {
-                DotAvx512<Count>(q, bases, pairs, out);
+                dot_avx512<count>(q, bases, pairs, out);
             }
         } else
 #endif
         {
-            DotAvx2<Count>(q, bases, pairs, out);
+            dot_avx2<count>(q, bases, pairs, out);
         }
     } else
 #endif
     {
-        for (uint64_t b = 0; b < Count; ++b) {
+        for (uint64_t b = 0; b < count; ++b) {
             const auto* codes = bases[b] + sizeof(Header);
             int64_t dot = 0;
             for (uint64_t i = 0; i < pairs; ++i) {
-                dot += static_cast<int8_t>(q[i]) * CENTROIDS[codes[i] & 15];
-                dot += static_cast<int8_t>(q[i + pairs]) * CENTROIDS[codes[i] >> 4];
+                dot += static_cast<int64_t>(static_cast<int8_t>(q[i]) * CENTROIDS[codes[i] & 15]);
+                dot += static_cast<int64_t>(static_cast<int8_t>(q[i + pairs]) *
+                                            CENTROIDS[codes[i] >> 4]);
             }
             out[b] = static_cast<float>(dot);
         }
     }
-    for (uint64_t b = 0; b < Count; ++b) {
-        const auto base = ReadHeader(bases[b]);
+    for (uint64_t b = 0; b < count; ++b) {
+        const auto base = read_header(bases[b]);
         const float dot = out[b] * base.scale * qh.scale;
-        out[b] = L2 ? base.squared_norm - 2 * dot + qh.squared_norm : dot;
+        out[b] = l2 ? base.squared_norm - 2 * dot + qh.squared_norm : dot;
     }
 }
 
@@ -406,8 +408,8 @@ GingerPcaCodec::GingerPcaCodec(Allocator* allocator, uint64_t dim)
       signs_(allocator),
       rotation_(allocator) {
     CHECK_ARGUMENT(allocator != nullptr, "missing Ginger PCA allocator");
-    CHECK_ARGUMENT(dim > 0 && dim <= std::numeric_limits<int32_t>::max(),
-                   "invalid Ginger PCA dimension");
+    const bool valid_dim = dim > 0 && dim <= std::numeric_limits<int32_t>::max();
+    CHECK_ARGUMENT(valid_dim, "invalid Ginger PCA dimension");
     std::mt19937 rng(SEED);
     signs_.resize(dim);
     for (float& sign : signs_) {
@@ -415,7 +417,7 @@ GingerPcaCodec::GingerPcaCodec(Allocator* allocator, uint64_t dim)
     }
     const uint64_t count = dim / sub_dim_;
     if (count > 1 && count <= MAX_MIX_DIM) {
-        MakeRotation(rotation_, count);
+        make_rotation(rotation_, count);
     }
 }
 
@@ -432,11 +434,11 @@ GingerPcaCodec::EncodeNavigation(const float* projected, uint8_t* dst, bool quer
     }
 
     // Stack scratch covers the common 240- and 368-dimensional encodings.
-    constexpr uint64_t STACK_DIM = 512;
-    std::array<float, 2 * STACK_DIM> local;
+    constexpr uint64_t stack_dim = 512;
+    std::array<float, 2 * stack_dim> local;
     Vector<float> scratch(allocator_);
     float* values = local.data();
-    if (dim_ > STACK_DIM) {
+    if (dim_ > stack_dim) {
         scratch.resize(dim_ * 2);
         values = scratch.data();
     }
@@ -447,7 +449,7 @@ GingerPcaCodec::EncodeNavigation(const float* projected, uint8_t* dst, bool quer
 
     const uint64_t count = dim_ / sub_dim_;
     if (count > MAX_MIX_DIM) {
-        RotateLargeOddFactor(values, dim_);
+        rotate_large_odd_factor(values, dim_);
     } else {
         if (sub_dim_ > 1) {
             for (uint64_t i = 0; i < dim_; i += sub_dim_) {
@@ -457,14 +459,14 @@ GingerPcaCodec::EncodeNavigation(const float* projected, uint8_t* dst, bool quer
         if (count > 1) {
             auto* mixed = values + dim_;
             if (sub_dim_ == 16) {
-                Mix<16>(values, rotation_.data(), count, sub_dim_, mixed);
+                mix<16>(values, rotation_.data(), count, sub_dim_, mixed);
             } else {
-                Mix(values, rotation_.data(), count, sub_dim_, mixed);
+                mix(values, rotation_.data(), count, sub_dim_, mixed);
             }
             values = mixed;
         }
     }
-    PackNavigation(values, dim_, squared_norm, query, dst);
+    pack_navigation(values, dim_, squared_norm, query, dst);
 }
 
 void
@@ -479,7 +481,7 @@ GingerPcaCodec::EncodeQuery(const float* projected, uint8_t* dst) const {
 
 void
 GingerPcaCodec::EncodeAxis(const float* axis, uint64_t dim, uint8_t* dst) {
-    const float max_abs = MaxAbs(axis, dim);
+    const float max_abs = max_abs_value(axis, dim);
     if (max_abs <= 1e-12F) {
         std::memset(dst, 0, CodeSize(dim));
         return;
@@ -490,13 +492,14 @@ GingerPcaCodec::EncodeAxis(const float* axis, uint64_t dim, uint8_t* dst) {
         const float magnitude = std::abs(value);
         uint8_t index = 0;
         // Ties go to the earlier centroid in table order, including +6 at zero.
-        while (index < 7 && 2 * magnitude > CENTROIDS[index] + CENTROIDS[index + 1]) {
+        while (index < 7 &&
+               2 * magnitude > static_cast<float>(CENTROIDS[index] + CENTROIDS[index + 1])) {
             ++index;
         }
         return index | (value < 0 ? 8 : 0);
     };
     const auto pairs = (dim + 1) / 2;
-    WriteHeader(dst, {0, max_abs / 127.0F});
+    write_header(dst, {0, max_abs / 127.0F});
     auto* codes = dst + sizeof(Header);
     for (uint64_t i = 0; i < pairs; ++i) {
         const auto hi = i + pairs < dim ? nearest(axis[i + pairs]) : 0;
@@ -506,13 +509,13 @@ GingerPcaCodec::EncodeAxis(const float* axis, uint64_t dim, uint8_t* dst) {
 
 void
 GingerPcaCodec::EncodeProjectionQuery(const float* input, uint64_t dim, uint8_t* dst) {
-    const float max_abs = MaxAbs(input, dim);
+    const float max_abs = max_abs_value(input, dim);
     if (max_abs <= 1e-12F) {
         std::memset(dst, 0, QuerySize(dim));
         return;
     }
     const float scale = 127.0F / max_abs;
-    WriteHeader(dst, {0, max_abs / 127.0F});
+    write_header(dst, {0, max_abs / 127.0F});
     auto* codes = dst + sizeof(Header);
     for (uint64_t i = 0; i < dim; ++i) {
         const float q = std::clamp(std::nearbyint(input[i] * scale), -127.0F, 127.0F);
@@ -526,19 +529,19 @@ GingerPcaCodec::EncodeProjectionQuery(const float* input, uint64_t dim, uint8_t*
 float
 GingerPcaCodec::Dot(const uint8_t* query, const uint8_t* base) const {
     float result;
-    Score<1, false>(query, &base, dim_, &result);
+    score<1, false>(query, &base, dim_, &result);
     return result;
 }
 
 void
 GingerPcaCodec::DotBatch4(const uint8_t* query, const uint8_t* const* bases, float* out) const {
-    Score<4, false>(query, bases, dim_, out);
+    score<4, false>(query, bases, dim_, out);
 }
 
 float
 GingerPcaCodec::Distance(const uint8_t* query, const uint8_t* base) const {
     float result;
-    Score<1, true>(query, &base, dim_, &result);
+    score<1, true>(query, &base, dim_, &result);
     return result;
 }
 
@@ -546,7 +549,7 @@ void
 GingerPcaCodec::DistanceBatch4(const uint8_t* query,
                                const uint8_t* const* bases,
                                float* out) const {
-    Score<4, true>(query, bases, dim_, out);
+    score<4, true>(query, bases, dim_, out);
 }
 
 }  // namespace vsag

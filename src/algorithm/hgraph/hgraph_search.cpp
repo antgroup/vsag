@@ -51,7 +51,7 @@ KnnParameters
 parse_knn_parameters(const std::string& parameters) {
     // Only retain one small, successfully parsed request per thread. Return a copy:
     // search can change defaults per index or invoke a filter that re-enters KNN.
-    constexpr size_t MAX_CACHED_BYTES = 4096;
+    constexpr uint64_t max_cached_bytes = 4096;
     struct Entry {
         std::string key;
         KnnParameters value;
@@ -63,7 +63,7 @@ parse_knn_parameters(const std::string& parameters) {
     const auto json = JsonType::Parse(parameters);
     KnnParameters parsed{ParseSearchThresholdFromJson(json),
                          HGraphSearchParameters::FromParsedJson(json)};
-    if (parameters.size() <= MAX_CACHED_BYTES) {
+    if (parameters.size() <= max_cached_bytes) {
         last.emplace(Entry{parameters, parsed});
     }
     return parsed;
@@ -1108,13 +1108,7 @@ HGraph::search_with_params(const SearchRequest& request, HGraphSearchParameters 
 
     if (is_range) {
         // Range search remains single-query only (validate_range_args enforces NumElements==1).
-        if (not use_custom_distance) {
-            this->validate_range_args(query, request.radius_, request.limited_size_);
-        } else {
-            CHECK_ARGUMENT(query != nullptr, "query dataset cannot be null");
-            CHECK_ARGUMENT(query->GetNumElements() == 1,
-                           "HGraph range search only supports a single query");
-        }
+        this->validate_range_args(query, request.radius_, request.limited_size_);
     } else {
         // KNN search supports multi-query batch: validate_knn_args enforces NumElements==1,
         // so use inline checks that allow NumElements >= 1.

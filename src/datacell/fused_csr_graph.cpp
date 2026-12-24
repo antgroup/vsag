@@ -89,8 +89,9 @@ FusedCsrGraph::Degree(InnerIdType id) const {
     auto lock = make_search_read_lock(mutex_);
     const auto row = lookup(id);
     uint32_t degree = 0;
-    CHECK_ARGUMENT(ginger_graph::ReadDegree(row.data, row.size, degree) and degree <= max_degree_,
-                   "invalid compressed fused graph degree");
+    const bool valid_degree =
+        ginger_graph::ReadDegree(row.data, row.size, degree) and degree <= max_degree_;
+    CHECK_ARGUMENT(valid_degree, "invalid compressed fused graph degree");
     return degree;
 }
 
@@ -151,8 +152,9 @@ void
 FusedCsrGraph::Reorder(const Vector<InnerIdType>& order, const Vector<InnerIdType>& inverse) {
     std::unique_lock lock(mutex_);
     const auto n = order.size();
-    CHECK_ARGUMENT(buffer_.empty() and offsets_.Size() == n + 1 and inverse.size() == n,
-                   "CSR permutation needs one entry per flushed row");
+    const bool complete_graph =
+        buffer_.empty() and offsets_.Size() == n + 1 and inverse.size() == n;
+    CHECK_ARGUMENT(complete_graph, "CSR permutation needs one entry per flushed row");
 
     Storage next(allocator_);
     next.offsets.resize(n + 1);
@@ -161,14 +163,16 @@ FusedCsrGraph::Reorder(const Vector<InnerIdType>& order, const Vector<InnerIdTyp
     Vector<uint8_t> encoded(allocator_);
     for (size_t id = 0; id < n; ++id) {
         const auto old = inverse[id];
-        CHECK_ARGUMENT(old < n and order[old] == id, "invalid CSR permutation");
+        const bool valid_mapping = old < n and order[old] == id;
+        CHECK_ARGUMENT(valid_mapping, "invalid CSR permutation");
         const auto row = lookup(old);
         uint32_t degree = 0;
         CHECK_ARGUMENT(
             ginger_graph::DecodeValidatedRow(row.data, row.size, ids.data(), max_degree_, degree),
             "invalid compressed CSR row");
         for (uint32_t j = 0; j < degree; ++j) {
-            CHECK_ARGUMENT(ids[j] < n and order[ids[j]] < n, "invalid CSR neighbor");
+            const bool valid_neighbor = ids[j] < n and order[ids[j]] < n;
+            CHECK_ARGUMENT(valid_neighbor, "invalid CSR neighbor");
             ids[j] = order[ids[j]];
         }
         std::sort(ids.begin(), ids.begin() + degree);
@@ -187,8 +191,8 @@ FusedCsrGraph::Reorder(const Vector<InnerIdType>& order, const Vector<InnerIdTyp
 void
 FusedCsrGraph::Serialize(StreamWriter& writer, uint64_t rows) const {
     std::shared_lock lock(mutex_);
-    CHECK_ARGUMENT(buffered_extent_ <= rows and offsets_.Size() <= rows + 1,
-                   "compressed fused graph exceeds row count");
+    const bool fits_snapshot = buffered_extent_ <= rows and offsets_.Size() <= rows + 1;
+    CHECK_ARGUMENT(fits_snapshot, "compressed fused graph exceeds row count");
     // A snapshot includes pending changes but never mutates the live update buffer.
     if (not buffer_.empty() or offsets_.Size() != rows + 1) {
         const auto merged = merge(rows);
@@ -218,17 +222,17 @@ FusedCsrGraph::Deserialize(StreamReader& reader, uint64_t rows) {
     };
     uint64_t count = 0;
     StreamReader::ReadObj(reader, count);
-    CHECK_ARGUMENT(rows <= std::numeric_limits<InnerIdType>::max() and count == rows + 1 and
-                       count <= remaining() / sizeof(uint64_t),
-                   "invalid fused CSR offset count");
+    const bool valid_count = rows <= std::numeric_limits<InnerIdType>::max() and
+                             count == rows + 1 and count <= remaining() / sizeof(uint64_t);
+    CHECK_ARGUMENT(valid_count, "invalid fused CSR offset count");
     Storage loaded(allocator_);
     loaded.offsets.resize(count);
     reader.Read(reinterpret_cast<char*>(loaded.offsets.data()), count * sizeof(uint64_t));
     uint64_t length = 0;
     StreamReader::ReadObj(reader, length);
-    CHECK_ARGUMENT(loaded.offsets.front() == 0 and loaded.offsets.back() == length and
-                       length <= remaining() and length >= rows,
-                   "invalid fused CSR byte count");
+    const bool valid_length = loaded.offsets.front() == 0 and loaded.offsets.back() == length and
+                              length <= remaining() and length >= rows;
+    CHECK_ARGUMENT(valid_length, "invalid fused CSR byte count");
     loaded.bytes.resize(length);
     if (length != 0) {
         reader.Read(reinterpret_cast<char*>(loaded.bytes.data()), length);
@@ -237,20 +241,21 @@ FusedCsrGraph::Deserialize(StreamReader& reader, uint64_t rows) {
     for (uint64_t i = 0; i < rows; ++i) {
         const auto start = loaded.offsets[i];
         const auto end = loaded.offsets[i + 1];
-        CHECK_ARGUMENT(start < end and end <= length, "invalid fused CSR offsets");
+        const bool valid_offsets = start < end and end <= length;
+        CHECK_ARGUMENT(valid_offsets, "invalid fused CSR offsets");
         const auto* data = loaded.bytes.data() + start;
         uint32_t degree = 0;
-        CHECK_ARGUMENT(ginger_graph::ReadDegree(data, end - start, degree) and
-                           degree <= max_degree_ and degree / 8 <= end - start,
-                       "invalid fused CSR row degree");
+        const bool valid_degree = ginger_graph::ReadDegree(data, end - start, degree) and
+                                  degree <= max_degree_ and degree / 8 <= end - start;
+        CHECK_ARGUMENT(valid_degree, "invalid fused CSR row degree");
         scratch.resize(degree);
-        CHECK_ARGUMENT(ginger_graph::DecodeRow(data,
-                                               end - start,
-                                               scratch.data(),
-                                               static_cast<uint32_t>(scratch.size()),
-                                               degree) and
-                           (scratch.empty() or scratch.back() < rows),
-                       "invalid fused CSR row or neighbor id");
+        const bool valid_row = ginger_graph::DecodeRow(data,
+                                                       end - start,
+                                                       scratch.data(),
+                                                       static_cast<uint32_t>(scratch.size()),
+                                                       degree) and
+                               (scratch.empty() or scratch.back() < rows);
+        CHECK_ARGUMENT(valid_row, "invalid fused CSR row or neighbor id");
     }
     std::unique_lock lock(mutex_);
     Buffer empty(allocator_);

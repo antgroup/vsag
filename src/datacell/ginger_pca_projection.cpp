@@ -22,11 +22,18 @@
 #include "impl/transform/pca_transformer.h"
 
 namespace vsag {
+namespace {
+
+bool
+valid_shape(uint64_t input_dim, uint64_t output_dim) {
+    return output_dim < input_dim and input_dim <= std::numeric_limits<int32_t>::max();
+}
+
+}  // namespace
 
 void
 GingerPcaProjection::Init(uint64_t output_dim) {
-    CHECK_ARGUMENT(output_dim < input_dim_ and input_dim_ <= std::numeric_limits<int32_t>::max(),
-                   "invalid Ginger PCA projection shape");
+    CHECK_ARGUMENT(valid_shape(input_dim_, output_dim), "invalid Ginger PCA projection shape");
     axes_.resize(output_dim * GingerPcaCodec::CodeSize(input_dim_));
     if (output_dim == 0) {
         projection_.reset();
@@ -39,7 +46,9 @@ GingerPcaProjection::Init(uint64_t output_dim) {
 
 void
 GingerPcaProjection::Train(const float* data, uint64_t count, uint64_t requested_dim) {
-    PCATransformer pca(allocator_, input_dim_, requested_dim);
+    CHECK_ARGUMENT(valid_shape(input_dim_, requested_dim), "invalid Ginger PCA projection shape");
+    PCATransformer pca(
+        allocator_, static_cast<int64_t>(input_dim_), static_cast<int64_t>(requested_dim));
     const auto dim = pca.TrainGinger(data, count, requested_dim == 0);
     Init(dim);
     for (uint64_t i = 0; i < dim; ++i) {
@@ -52,9 +61,9 @@ GingerPcaProjection::Train(const float* data, uint64_t count, uint64_t requested
 void
 GingerPcaProjection::Load(StreamReader& reader, uint64_t output_dim) {
     const auto stride = GingerPcaCodec::CodeSize(input_dim_);
-    CHECK_ARGUMENT(reader.GetCursor() <= reader.Length() and
-                       output_dim <= (reader.Length() - reader.GetCursor()) / stride,
-                   "truncated Ginger PCA axes");
+    const bool has_axes = reader.GetCursor() <= reader.Length() and
+                          output_dim <= (reader.Length() - reader.GetCursor()) / stride;
+    CHECK_ARGUMENT(has_axes, "truncated Ginger PCA axes");
     Init(output_dim);
     if (output_dim == 0) {
         return;
@@ -63,8 +72,8 @@ GingerPcaProjection::Load(StreamReader& reader, uint64_t output_dim) {
     for (uint64_t i = 0; i < output_dim; ++i) {
         float meta[2];
         std::memcpy(meta, axes_.data() + i * stride, sizeof(meta));
-        CHECK_ARGUMENT(std::isfinite(meta[0]) and std::isfinite(meta[1]) and meta[1] > 0,
-                       "invalid Ginger PCA axis scale");
+        const bool valid_scale = std::isfinite(meta[0]) and std::isfinite(meta[1]) and meta[1] > 0;
+        CHECK_ARGUMENT(valid_scale, "invalid Ginger PCA axis scale");
     }
 }
 

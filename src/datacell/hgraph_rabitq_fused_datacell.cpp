@@ -142,12 +142,12 @@ HGraphRaBitQFusedDataCell::HGraphRaBitQFusedDataCell(
         AlignUp(supplement_offset_ + (HasExternalSupplement() ? 0 : supplement_code_size_),
                 K_CACHE_LINE_SIZE);
     if (pca_dim_ != 0 or ginger_pca_) {
-        CHECK_ARGUMENT(HasExternalSupplement() and dim_ > 0 and
-                           dim_ <= std::numeric_limits<int32_t>::max() and
-                           pca_dim_ < static_cast<uint64_t>(dim_) and
-                           common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT and
-                           common_param.metric_ == MetricType::METRIC_TYPE_L2SQR,
-                       "invalid fused PCA navigation configuration");
+        const bool valid_pca_config = HasExternalSupplement() and dim_ > 0 and
+                                      dim_ <= std::numeric_limits<int32_t>::max() and
+                                      pca_dim_ < static_cast<uint64_t>(dim_) and
+                                      common_param.data_type_ == DataTypes::DATA_TYPE_FLOAT and
+                                      common_param.metric_ == MetricType::METRIC_TYPE_L2SQR;
+        CHECK_ARGUMENT(valid_pca_config, "invalid fused PCA navigation configuration");
         pca_offset_ = record_size_;
         if (ginger_pca_) {
             pca_code_size_ = pca_dim_ == 0 ? 0 : GingerPcaCodec::CodeSize(pca_dim_);
@@ -260,16 +260,16 @@ HGraphRaBitQFusedDataCell::FlushCsr() {
 
 Vector<InnerIdType>
 HGraphRaBitQFusedDataCell::ComputeCsrOrder() const {
-    CHECK_ARGUMENT(csr_ and ginger_pca_ and HasMemorySupplement() and
-                       external_supplement_->MutableMemorySupplement(
-                           static_cast<InnerIdType>(csr_->RowCount())) != nullptr,
-                   "CSR reordering requires a MemoryIO supplement and Ginger PCA");
+    const bool can_reorder = csr_ and ginger_pca_ and HasMemorySupplement() and
+                             external_supplement_->MutableMemorySupplement(
+                                 static_cast<InnerIdType>(csr_->RowCount())) != nullptr;
+    CHECK_ARGUMENT(can_reorder, "CSR reordering requires a MemoryIO supplement and Ginger PCA");
 #ifdef VSAG_USE_GINGER_RGP
     // Keep Ginger and its C++ dependencies outside the VSAG ABI. The adapter
     // consumes a read-only view of this graph and returns old ID -> new ID.
     const auto rows = csr_->RowCount();
-    CHECK_ARGUMENT(rows <= INT32_MAX and csr_->BufferedRowCount() == 0,
-                   "Ginger requires flushed rows with signed 32-bit IDs");
+    const bool valid_graph = rows <= INT32_MAX and csr_->BufferedRowCount() == 0;
+    CHECK_ARGUMENT(valid_graph, "Ginger requires flushed rows with signed 32-bit IDs");
     Vector<InnerIdType> order(rows, allocator_);
     const auto read =
         [](void* ctx, uint32_t id, uint32_t* dst, uint32_t capacity) noexcept -> int64_t {
@@ -301,8 +301,8 @@ HGraphRaBitQFusedDataCell::ReorderCsr(const Vector<InnerIdType>& order,
                                       const Vector<InnerIdType>& inverse) {
     std::unique_lock lock(storage_mutex_);
     const auto n = order.size();
-    CHECK_ARGUMENT(csr_ and ginger_pca_ and HasMemorySupplement() and n <= Capacity(),
-                   "invalid fused CSR permutation layout");
+    const bool valid_layout = csr_ and ginger_pca_ and HasMemorySupplement() and n <= Capacity();
+    CHECK_ARGUMENT(valid_layout, "invalid fused CSR permutation layout");
     auto* supplement = external_supplement_->MutableMemorySupplement(static_cast<InnerIdType>(n));
     CHECK_ARGUMENT(supplement, "CSR reordering requires a writable MemoryIO supplement");
     const auto primary_size = PrimaryRecordSize();
@@ -318,7 +318,7 @@ HGraphRaBitQFusedDataCell::ReorderCsr(const Vector<InnerIdType>& order,
     // must not throw, or the graph and its codes would refer to different IDs.
     csr_->Reorder(order, inverse);
     for (InnerIdType start = 0; start < n; ++start) {
-        if (moved[start] or inverse[start] == start) {
+        if (moved[start] != 0 or inverse[start] == start) {
             continue;
         }
         std::memcpy(tmp.data(), primary(start), primary_size);
@@ -453,9 +453,9 @@ HGraphRaBitQFusedDataCell::SetNodeCodes(InnerIdType id,
         if (workspace == nullptr) {
             workspace = &local.emplace(*this, allocator_);
         }
-        CHECK_ARGUMENT(workspace->projected.size() == pca_dim_ and
-                           workspace->navigation.size() == pca_code_size_,
-                       "fused PCA workspace dimension mismatch");
+        const bool valid_workspace = workspace->projected.size() == pca_dim_ and
+                                     workspace->navigation.size() == pca_code_size_;
+        CHECK_ARGUMENT(valid_workspace, "fused PCA workspace dimension mismatch");
         Project(static_cast<const float*>(original), workspace->projected.data());
         if (ginger_pca_) {
             PcaCodec()->Encode(workspace->projected.data(), workspace->navigation.data());
@@ -754,8 +754,8 @@ HGraphRaBitQFusedDataCell::Serialize(StreamWriter& writer) {
         ginger_pca_ ? K_GINGER_PCA_VERSION : (pca_ ? K_EXTERNAL_PCA_VERSION : version);
     StreamWriter::WriteObj(writer, payload_version);
     if (ginger_pca_) {
-        CHECK_ARGUMENT(ginger_projection_ != nullptr or TotalCount() == 0,
-                       "untrained Ginger PCA model");
+        const bool has_model_or_empty = ginger_projection_ != nullptr or TotalCount() == 0;
+        CHECK_ARGUMENT(has_model_or_empty, "untrained Ginger PCA model");
         StreamWriter::WriteObj(writer, ginger_projection_ ? pca_dim_ : K_UNTRAINED_PCA);
         if (ginger_projection_ and pca_dim_ != 0) {
             const auto& axes = ginger_projection_->Axes();

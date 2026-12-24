@@ -23,11 +23,11 @@ namespace {
 
 // robin_pg_map is a robin_map with a different growth policy. TSL can also
 // cache hashes implicitly, but only if that leaves the bucket size unchanged.
-template <class Key, class T, class Hash, class Equal, class Alloc, bool StoreHash, class Growth>
+template <class Key, class T, class Hash, class Equal, class Alloc, bool store_hash, class Growth>
 uint64_t
-BucketBytes(const tsl::robin_map<Key, T, Hash, Equal, Alloc, StoreHash, Growth>& map) {
+bucket_bytes(const tsl::robin_map<Key, T, Hash, Equal, Alloc, store_hash, Growth>& map) {
     using Value = typename std::decay_t<decltype(map)>::value_type;
-    using Bucket = tsl::detail_robin_hash::bucket_entry<Value, StoreHash>;
+    using Bucket = tsl::detail_robin_hash::bucket_entry<Value, store_hash>;
     return map.bucket_count() * sizeof(Bucket);
 }
 
@@ -72,7 +72,9 @@ LabelRemap::Materialize() {
     }
     // Allocate before changing the prefix. If the allocator fails all previous lookups still work.
     ids_.resize(compact_limit_, kMissing);
-    std::iota(ids_.begin(), ids_.begin() + compact_size_, InnerIdType{0});
+    std::iota(ids_.begin(),
+              ids_.begin() + static_cast<Vector<InnerIdType>::difference_type>(compact_size_),
+              InnerIdType{0});
 }
 
 void
@@ -124,7 +126,9 @@ LabelRemap::InsertCompact(InnerIdType label, InnerIdType inner_id, bool overwrit
         --non_identity_;
     }
     current = inner_id;
-    non_identity_ += inner_id != label;
+    if (inner_id != label) {
+        ++non_identity_;
+    }
     // A serialized hash table can enumerate an identity mapping in any order.
     if (compact_size_ == compact_limit_ and non_identity_ == 0) {
         Vector<InnerIdType>(allocator_).swap(ids_);
@@ -133,7 +137,7 @@ LabelRemap::InsertCompact(InnerIdType label, InnerIdType inner_id, bool overwrit
 
 uint64_t
 LabelRemap::GetMemoryUsage() const {
-    const auto buckets = pg_map_ ? BucketBytes(*pg_map_) : BucketBytes(*robin_map_);
+    const auto buckets = pg_map_ ? bucket_bytes(*pg_map_) : bucket_bytes(*robin_map_);
     return buckets + ids_.capacity() * sizeof(InnerIdType);
 }
 
@@ -246,7 +250,9 @@ LabelRemap::Erase(LabelType label) {
         if (current == kMissing) {
             return false;
         }
-        non_identity_ -= current != label;
+        if (current != label) {
+            --non_identity_;
+        }
         current = kMissing;
         --compact_size_;
         return true;

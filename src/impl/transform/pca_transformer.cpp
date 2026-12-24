@@ -120,19 +120,20 @@ PCATransformer::Train(const float* data, uint64_t count) {
 
 uint64_t
 PCATransformer::TrainGinger(const float* data, uint64_t count, bool automatic) {
-    CHECK_ARGUMENT(input_dim_ > 0 and input_dim_ <= std::numeric_limits<int32_t>::max(),
-                   "invalid Ginger PCA input dimension");
+    const bool valid_input_dim =
+        input_dim_ > 0 and input_dim_ <= std::numeric_limits<int32_t>::max();
+    CHECK_ARGUMENT(valid_input_dim, "invalid Ginger PCA input dimension");
     if (automatic and input_dim_ < 512) {
         return 0;
     }
-    CHECK_ARGUMENT(
-        automatic or (configured_output_dim_ > 0 and configured_output_dim_ <= input_dim_),
-        "invalid Ginger PCA output dimension");
-    CHECK_ARGUMENT(data != nullptr and count >= 2, "Ginger PCA requires at least two vectors");
+    const bool valid_output_dim =
+        automatic or (configured_output_dim_ > 0 and configured_output_dim_ <= input_dim_);
+    CHECK_ARGUMENT(valid_output_dim, "invalid Ginger PCA output dimension");
+    const bool has_training_data = data != nullptr and count >= 2;
+    CHECK_ARGUMENT(has_training_data, "Ginger PCA requires at least two vectors");
     const auto dim = static_cast<uint64_t>(input_dim_);
     const auto max_floats = static_cast<uint64_t>(PTRDIFF_MAX) / sizeof(float);
-    CHECK_ARGUMENT(count <= max_floats / dim and dim <= max_floats / dim,
-                   "Ginger PCA allocation overflow");
+    CHECK_ARGUMENT(std::max(count, dim) <= max_floats / dim, "Ginger PCA allocation overflow");
 
     // Accumulate the mean in double precision. Only covariance estimation uses this mean.
     Vector<double> sums(dim, 0.0, allocator_);

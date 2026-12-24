@@ -121,7 +121,7 @@ struct ShuffleTable {
 constexpr ShuffleTable SHUFFLES{};
 
 __attribute__((target("avx2"))) inline __m128i
-UnpackGroup(const ShufflePlan& plan, const uint8_t* data, const uint8_t* last, uint32_t book) {
+unpack_group(const ShufflePlan& plan, const uint8_t* data, const uint8_t* last, uint32_t book) {
     // Clamp the final load to the row and shift its byte indices instead of
     // reading into the next row. Unused shuffle positions keep the high bit set.
     const auto* src = std::min(last, data);
@@ -138,13 +138,13 @@ UnpackGroup(const ShufflePlan& plan, const uint8_t* data, const uint8_t* last, u
 }
 
 __attribute__((target("avx2"))) bool
-DecodeGroupsAvx2(const uint8_t* data,
-                 uint64_t size,
-                 const uint8_t* controls,
-                 uint32_t book,
-                 uint32_t previous,
-                 InnerIdType* output,
-                 uint32_t count) {
+decode_groups_avx2(const uint8_t* data,
+                   uint64_t size,
+                   const uint8_t* controls,
+                   uint32_t book,
+                   uint32_t previous,
+                   InnerIdType* output,
+                   uint32_t count) {
     if (size > static_cast<uint64_t>(count) * 4) {
         return false;
     }
@@ -166,7 +166,7 @@ DecodeGroupsAvx2(const uint8_t* data,
     for (; count >= 4 and size >= 16; count -= 4, output += 4) {
         const auto control = *controls++;
         const auto length = (bits[control] + 7U) / 8;
-        const auto ids = _mm_add_epi32(carry, UnpackGroup(plans[control], data, data, book));
+        const auto ids = _mm_add_epi32(carry, unpack_group(plans[control], data, data, book));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(output), ids);
         carry = _mm_shuffle_epi32(ids, 0xff);
         size -= length;
@@ -178,7 +178,7 @@ DecodeGroupsAvx2(const uint8_t* data,
         if (size < length) {
             return false;
         }
-        const auto partial = UnpackGroup(plans[control], data, last, book);
+        const auto partial = unpack_group(plans[control], data, last, book);
         const auto ids = _mm_add_epi32(partial, carry);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(output), ids);
         carry = _mm_shuffle_epi32(ids, 0xff);
@@ -194,7 +194,7 @@ DecodeGroupsAvx2(const uint8_t* data,
         size != (bits[control] - (4 - count) * WIDTHS[book][0] + 7U) / 8) {
         return false;
     }
-    const auto partial = UnpackGroup(plans[control], data, last, book);
+    const auto partial = unpack_group(plans[control], data, last, book);
     const auto ids = _mm_add_epi32(partial, carry);
     std::memcpy(output, &ids, count * sizeof(InnerIdType));
     return true;
@@ -210,14 +210,15 @@ constexpr uint8_t PREFIX[] = {0, 0, 0x80, 0xc0, 0xe0, 0xff};
 constexpr uint8_t LOW_BITS[] = {0, 7, 6, 5, 4, 0};
 
 uint32_t
-VarintSize(uint32_t value) {
-    return 1 + (value >= (1U << 7)) + (value >= (1U << 14)) + (value >= (1U << 21)) +
-           (value >= (1U << 28));
+varint_size(uint32_t value) {
+    return 1 + static_cast<uint32_t>(value >= (1U << 7)) +
+           static_cast<uint32_t>(value >= (1U << 14)) + static_cast<uint32_t>(value >= (1U << 21)) +
+           static_cast<uint32_t>(value >= (1U << 28));
 }
 
 void
-WriteVarint(uint32_t value, uint8_t*& dst) {
-    const uint32_t count = VarintSize(value);
+write_varint(uint32_t value, uint8_t*& dst) {
+    const uint32_t count = varint_size(value);
     *dst++ = PREFIX[count] | (value & ((1U << LOW_BITS[count]) - 1));
     value >>= LOW_BITS[count];
     for (uint32_t i = 1; i < count; ++i) {
@@ -227,7 +228,7 @@ WriteVarint(uint32_t value, uint8_t*& dst) {
 }
 
 bool
-ParseVarint(const uint8_t*& data, uint64_t& size, uint32_t& value) {
+parse_varint(const uint8_t*& data, uint64_t& size, uint32_t& value) {
     if (size == 0 or data == nullptr) {
         return false;
     }
@@ -238,7 +239,9 @@ ParseVarint(const uint8_t*& data, uint64_t& size, uint32_t& value) {
         --size;
         return true;
     }
-    const uint32_t count = 2 + (first >= 0xc0) + (first >= 0xe0) + (first >= 0xf0);
+    const uint32_t count = 2 + static_cast<uint32_t>(first >= 0xc0) +
+                           static_cast<uint32_t>(first >= 0xe0) +
+                           static_cast<uint32_t>(first >= 0xf0);
     if (size < count or (count == 5 and first != 0xff)) {
         return false;
     }
@@ -246,7 +249,7 @@ ParseVarint(const uint8_t*& data, uint64_t& size, uint32_t& value) {
     for (uint32_t i = 1; i < count; ++i) {
         result |= static_cast<uint32_t>(data[i]) << (LOW_BITS[count] + 8 * (i - 1));
     }
-    if (VarintSize(result) != count) {
+    if (varint_size(result) != count) {
         return false;
     }
     data += count;
@@ -256,12 +259,14 @@ ParseVarint(const uint8_t*& data, uint64_t& size, uint32_t& value) {
 }
 
 uint32_t
-Selector(const uint8_t* widths, uint32_t gap) {
-    return (gap >= (1U << widths[0])) + (gap >= (1U << widths[1])) + (gap >= (1U << widths[2]));
+select_width(const uint8_t* widths, uint32_t gap) {
+    return static_cast<uint32_t>(gap >= (1U << widths[0])) +
+           static_cast<uint32_t>(gap >= (1U << widths[1])) +
+           static_cast<uint32_t>(gap >= (1U << widths[2]));
 }
 
 uint32_t
-Gap(const InnerIdType* ids, uint64_t i) {
+id_gap(const InnerIdType* ids, uint64_t i) {
     return ids[i] - (i == 0 ? 0 : ids[i - 1]);
 }
 
@@ -274,11 +279,11 @@ struct Plan {
 };
 
 Plan
-ChoosePlan(const InnerIdType* ids, uint32_t degree) {
+choose_plan(const InnerIdType* ids, uint32_t degree) {
     uint32_t largest_delta = 0;
     for (uint32_t i = 1; i < degree; ++i) {
         CHECK_ARGUMENT(ids[i] >= ids[i - 1], "Ginger row IDs must be sorted");
-        largest_delta = std::max(largest_delta, Gap(ids, i));
+        largest_delta = std::max(largest_delta, id_gap(ids, i));
     }
 
     // Prefer in-band encoding and earlier books on ties. The optional anchor
@@ -287,7 +292,7 @@ ChoosePlan(const InnerIdType* ids, uint32_t degree) {
     for (uint32_t start = 0; start < std::min(2U, degree); ++start) {
         const auto largest = start == 0 ? std::max(ids[0], largest_delta) : largest_delta;
         const uint64_t groups = (degree - start + 3ULL) / 4;
-        const auto prefix = 1 + (start == 0 ? 0 : VarintSize(ids[0]));
+        const auto prefix = 1 + (start == 0 ? 0 : varint_size(ids[0]));
         for (uint32_t book = 0; book < 16; ++book) {
             const auto* widths = WIDTHS[book];
             if (largest >= (uint64_t{1} << widths[3])) {
@@ -300,12 +305,12 @@ ChoosePlan(const InnerIdType* ids, uint32_t degree) {
                 uint32_t control = 0;
                 const auto end = std::min<uint64_t>(i + 4, degree);
                 for (uint64_t j = i; j < end; ++j) {
-                    const auto selector = Selector(widths, Gap(ids, j));
+                    const auto selector = select_width(widths, id_gap(ids, j));
                     control |= selector;
                     bits += widths[selector];
                 }
                 payload += (bits + 7) / 8;
-                nonzero += control != 0;
+                nonzero += static_cast<uint64_t>(control != 0);
             }
             const bool sparse = groups <= 16 and nonzero + 2 < groups;
             const uint64_t controls = sparse ? nonzero + 2 : groups;
@@ -326,17 +331,17 @@ EncodeRow(const InnerIdType* sorted, uint32_t degree, Vector<uint8_t>& bytes) {
         return;
     }
     CHECK_ARGUMENT(sorted != nullptr, "missing Ginger row IDs");
-    const auto plan = ChoosePlan(sorted, degree);
+    const auto plan = choose_plan(sorted, degree);
     const auto offset = bytes.size();
-    const auto length = VarintSize(degree) + plan.size;
+    const auto length = varint_size(degree) + plan.size;
     CHECK_ARGUMENT(length <= bytes.max_size() - offset, "Ginger row size overflow");
     bytes.resize(offset + length);
     auto* dst = bytes.data() + offset;
-    WriteVarint(degree, dst);
+    write_varint(degree, dst);
     *dst++ = static_cast<uint8_t>((plan.book << 1) | (plan.anchor ? ANCHOR : 0) |
                                   (plan.sparse ? SPARSE : 0));
     if (plan.anchor) {
-        WriteVarint(sorted[0], dst);
+        write_varint(sorted[0], dst);
     }
     auto* controls = dst + (plan.sparse ? 2 : 0);
     auto* payload = dst + plan.controls;
@@ -347,8 +352,8 @@ EncodeRow(const InnerIdType* sorted, uint32_t degree, Vector<uint8_t>& bytes) {
         uint8_t control = 0;
         const auto count = std::min<uint64_t>(4, degree - begin);
         for (uint32_t j = 0; j < count; ++j) {
-            const auto gap = Gap(sorted, begin + j);
-            const auto selector = Selector(widths, gap);
+            const auto gap = id_gap(sorted, begin + j);
+            const auto selector = select_width(widths, gap);
             control |= static_cast<uint8_t>(selector << (2 * j));
             bits |= static_cast<uint64_t>(gap) << pending;
             pending += widths[selector];
@@ -373,18 +378,18 @@ EncodeRow(const InnerIdType* sorted, uint32_t degree, Vector<uint8_t>& bytes) {
 
 bool
 ReadDegree(const uint8_t* data, uint64_t size, uint32_t& degree) {
-    return ParseVarint(data, size, degree);
+    return parse_varint(data, size, degree);
 }
 
-template <bool Validated>
+template <bool validated>
 static bool
-DecodeRowImpl(const uint8_t* data,
-              uint64_t size,
-              InnerIdType* output,
-              uint32_t max_degree,
-              uint32_t& degree) {
+decode_row_impl(const uint8_t* data,
+                uint64_t size,
+                InnerIdType* output,
+                uint32_t max_degree,
+                uint32_t& degree) {
     uint32_t count = 0;
-    if (not ParseVarint(data, size, count) or count > max_degree) {
+    if (not parse_varint(data, size, count) or count > max_degree) {
         return false;
     }
     if (count == 0) {
@@ -402,7 +407,7 @@ DecodeRowImpl(const uint8_t* data,
     uint32_t next = 0;
     uint32_t previous = 0;
     if ((tag & ANCHOR) != 0) {
-        if (count == 1 or not ParseVarint(data, size, previous)) {
+        if (count == 1 or not parse_varint(data, size, previous)) {
             return false;
         }
         output[next++] = previous;
@@ -453,10 +458,10 @@ DecodeRowImpl(const uint8_t* data,
     const auto* widths = WIDTHS[book];
     uint32_t group = 0;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    if constexpr (Validated) {
+    if constexpr (validated) {
 #if defined(VSAG_GINGER_AVX2)
         if (__builtin_cpu_supports("avx2")) {
-            if (not DecodeGroupsAvx2(
+            if (not decode_groups_avx2(
                     data, size, controls, book, previous, output + next, count - next)) {
                 return false;
             }
@@ -529,7 +534,7 @@ DecodeRow(const uint8_t* data,
           InnerIdType* output,
           uint32_t max_degree,
           uint32_t& degree) {
-    return DecodeRowImpl<false>(data, size, output, max_degree, degree);
+    return decode_row_impl<false>(data, size, output, max_degree, degree);
 }
 
 bool
@@ -538,7 +543,7 @@ DecodeValidatedRow(const uint8_t* data,
                    InnerIdType* output,
                    uint32_t max_degree,
                    uint32_t& degree) {
-    return DecodeRowImpl<true>(data, size, output, max_degree, degree);
+    return decode_row_impl<true>(data, size, output, max_degree, degree);
 }
 
 }  // namespace vsag::ginger_graph

@@ -97,6 +97,11 @@ public:
         : data_(capacity == 0 ? 0 : capacity + 1, allocator), capacity_(capacity) {
     }
 
+    BoundedResults(BoundedResults&&) = default;
+
+    BoundedResults&
+    operator=(BoundedResults&&) noexcept(false) = default;
+
     void
     Insert(InnerIdType id,
            float distance,
@@ -798,8 +803,9 @@ route_tq4(const Vector<GraphInterfacePtr>& layers,
             best = distance;
         }
     };
-    for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
-        if (*it == nullptr) {
+    for (uint64_t level = layers.size(); level > 0; --level) {
+        const auto& layer = layers[level - 1];
+        if (layer == nullptr) {
             continue;
         }
         InnerIdType current;
@@ -809,7 +815,7 @@ route_tq4(const Vector<GraphInterfacePtr>& layers,
             neighbors.clear();
             {
                 MaybeSharedLock node_lock(neighbors_mutex, current);
-                (*it)->GetNeighbors(current, neighbors);
+                layer->GetNeighbors(current, neighbors);
             }
             // Capacity can include reserved rows. Only score published PCA codes,
             // preserving adjacency order just as in the bottom traversal.

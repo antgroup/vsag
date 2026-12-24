@@ -948,23 +948,24 @@ HGraph::reorder_fused_csr() {
     }
     // Only rows owned exclusively by this layout may change physical IDs.
     // Reject auxiliary stores and incomplete updates before touching live data.
-    CHECK_ARGUMENT(not support_duplicate_ and not code_slot_map_ and not support_force_remove_ and
-                       not use_conjugate_graph_ and not extra_infos_ and not has_attribute_ and
-                       not use_attribute_filter_ and not create_new_raw_vector_ and
-                       not has_precise_reorder() and not mci_cliques_ and not pipnn_add_ and
-                       not cluster_vector_node_locks_,
+    const bool standalone =
+        not support_duplicate_ and not code_slot_map_ and not support_force_remove_ and
+        not use_conjugate_graph_ and not extra_infos_ and not has_attribute_ and
+        not use_attribute_filter_ and not create_new_raw_vector_ and not has_precise_reorder() and
+        not mci_cliques_ and not pipnn_add_ and not cluster_vector_node_locks_;
+    CHECK_ARGUMENT(standalone,
                    "CSR reordering requires standalone fused storage without auxiliary rows");
-    CHECK_ARGUMENT(pending_code_writes_.empty() and entry_point_id_ < n and
-                       label_table_->label_table_.size() >= n and
-                       basic_flatten_codes_->TotalCount() == n and
-                       rabitq_fused_datacell_->CsrRowCount() == n,
-                   "CSR reordering requires a complete graph with live labels");
+    const bool complete = pending_code_writes_.empty() and entry_point_id_ < n and
+                          label_table_->label_table_.size() >= n and
+                          basic_flatten_codes_->TotalCount() == n and
+                          rabitq_fused_datacell_->CsrRowCount() == n;
+    CHECK_ARGUMENT(complete, "CSR reordering requires a complete graph with live labels");
     auto order = rabitq_fused_datacell_->ComputeCsrOrder();
     CHECK_ARGUMENT(order.size() == n, "incomplete CSR permutation");
     Vector<InnerIdType> inverse(n, INVALID_ENTRY_POINT, allocator_);
     for (InnerIdType old = 0; old < n; ++old) {
-        CHECK_ARGUMENT(order[old] < n and inverse[order[old]] == INVALID_ENTRY_POINT,
-                       "invalid CSR permutation");
+        const bool valid = order[old] < n and inverse[order[old]] == INVALID_ENTRY_POINT;
+        CHECK_ARGUMENT(valid, "invalid CSR permutation");
         inverse[order[old]] = old;
     }
 

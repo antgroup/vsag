@@ -418,6 +418,13 @@ struct WorkItem {
 
 struct Leaf : Vector<uint32_t> {
     using Vector<uint32_t>::Vector;
+    Leaf(const Leaf&) = default;
+    Leaf(Leaf&&) = default;
+    Leaf&
+    operator=(const Leaf&) = default;
+    Leaf&
+    operator=(Leaf&&) noexcept(false) = default;
+
     std::vector<PiPNNRoute*> terminals;
 };
 using Leaves = Vector<Leaf>;
@@ -4426,7 +4433,7 @@ PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> represent
             const auto i = (2 * j + 1) * ids_.size() / (2 * count);
             if (active(i)) {
                 select(static_cast<uint32_t>(i), pruner, pool, false);
-                full += pruner.Selected().size() == limit;
+                full += static_cast<uint64_t>(pruner.Selected().size() == limit);
                 ++sampled;
             }
         }
@@ -4435,7 +4442,7 @@ PiPNNPipeline::prune_cng_rows(CngRows& rows, std::span<const uint32_t> represent
         // can still overflow repeatedly. Keep their alternatives until the whole reverse
         // pass has finished. Only the transient graph may exceed the published degree.
         if (not batch and parameter_.diversify_cng and full != 0) {
-            limit = std::min<uint64_t>(2 * limit, reservoir_size_);
+            limit = static_cast<uint32_t>(std::min<uint64_t>(2ULL * limit, reservoir_size_));
         }
     }
     parallel_for(ids_.size(), 64, [&](uint64_t begin, uint64_t end) {

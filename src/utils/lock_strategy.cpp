@@ -27,19 +27,19 @@ PointsMutex::PointsMutex(uint32_t element_num, Allocator* allocator)
 }
 
 void
-PointsMutex::ResizeForLoad(uint32_t element_num,
+PointsMutex::ResizeForLoad(uint32_t count,
                            const std::shared_ptr<std::atomic<bool>>& memory_changed) {
     if (not memory_changed) {
-        Resize(element_num);
+        Resize(count);
         return;
     }
     // The initial capacity may already own a block. Replace it only after
     // allocating the complete directory, before the restored graph is visible.
-    const auto count =
-        (static_cast<uint64_t>(element_num) + kMutexesPerBlock - 1) / kMutexesPerBlock;
+    const auto block_count =
+        (static_cast<uint64_t>(count) + kMutexesPerBlock - 1) / kMutexesPerBlock;
     Vector<Slot> slots(allocator_);
-    slots.reserve(count);
-    while (slots.size() < count) {
+    slots.reserve(block_count);
+    while (slots.size() < block_count) {
         slots.emplace_back(allocator_, nullptr);
     }
     mutex_blocks_.swap(slots);

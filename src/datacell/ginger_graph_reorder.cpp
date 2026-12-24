@@ -45,7 +45,8 @@ struct SymmetricGraph {
     void
     Copy(const FusedCsrGraph& graph, uint32_t max_degree, Allocator* allocator) {
         const auto n = graph.RowCount();
-        CHECK_ARGUMENT(n <= NO_VERTEX and n <= start.max_size(), "CSR vertex count overflow");
+        const bool valid_size = n <= NO_VERTEX and n <= start.max_size();
+        CHECK_ARGUMENT(valid_size, "CSR vertex count overflow");
         end.resize(n);
         Vector<InnerIdType> scratch(allocator);
         for (uint64_t u = 0; u < n; ++u) {
@@ -204,9 +205,10 @@ public:
             vertices_[ids[i]].part = std::numeric_limits<uint16_t>::max();
         }
         uint32_t seed = 0;
-        for (uint16_t p = 0; p < parts; ++p) {
-            sizes[p] = n / parts + (p < n % parts);
-            Frontier frontier(vertices_.data(), p);
+        for (uint32_t p = 0; p < parts; ++p) {
+            const auto part = static_cast<uint16_t>(p);
+            sizes[p] = n / parts + static_cast<uint32_t>(p < n % parts);
+            Frontier frontier(vertices_.data(), part);
             for (uint32_t j = 0; j < sizes[p]; ++j) {
                 auto u = frontier.Pop();
                 if (u == NO_VERTEX) {
@@ -216,7 +218,7 @@ public:
                     }
                     u = ids[seed++];
                 }
-                vertices_[u].part = p;
+                vertices_[u].part = part;
                 for (auto e = graph_.start[u]; e < graph_.end[u]; ++e) {
                     frontier.Add(graph_.edges[e]);
                 }

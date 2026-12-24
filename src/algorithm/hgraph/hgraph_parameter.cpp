@@ -130,8 +130,9 @@ HGraphParameter::FromJson(const JsonType& json) {
         const auto& enabled = json[HGRAPH_RABITQ_FUSED_GRAPH_REORDER_KEY];
         CHECK_ARGUMENT(enabled.IsBool(), "rabitq_fused_graph_reorder must be a boolean");
         fused_graph_reorder = enabled.GetBool();
-        CHECK_ARGUMENT(not fused_graph_reorder or fused_ginger_csr,
-                       "rabitq_fused_graph_reorder requires ginger_csr");
+        if (fused_graph_reorder) {
+            CHECK_ARGUMENT(fused_ginger_csr, "rabitq_fused_graph_reorder requires ginger_csr");
+        }
     }
     fused_csr_buffer_size = HGRAPH_DEFAULT_FUSED_CSR_BUFFER_SIZE;
     if (json.Contains(HGRAPH_RABITQ_FUSED_CSR_BUFFER_SIZE_KEY)) {
@@ -155,8 +156,10 @@ HGraphParameter::FromJson(const JsonType& json) {
                        "rabitq_fused_pca_type must be sq8_local or ginger");
         fused_pca_ginger = type == "ginger";
     }
-    CHECK_ARGUMENT(not fused_graph_reorder or (fused_pca_ginger and external_fused_supplement),
-                   "CSR reordering requires Ginger PCA and external_supplement");
+    if (fused_graph_reorder) {
+        CHECK_ARGUMENT(fused_pca_ginger and external_fused_supplement,
+                       "CSR reordering requires Ginger PCA and external_supplement");
+    }
     rabitq_fused_pca_dim = 0;
     if (json.Contains(HGRAPH_RABITQ_FUSED_PCA_DIM_KEY)) {
         const auto& dim = json[HGRAPH_RABITQ_FUSED_PCA_DIM_KEY];
@@ -337,9 +340,10 @@ HGraphParameter::FromJson(const JsonType& json) {
         CHECK_ARGUMENT(not pipnn_param.UsesRaBitQ(),
                        "fused PCA does not support PiPNN RaBitQ build codes");
         CHECK_ARGUMENT(data_type == DataTypes::DATA_TYPE_FLOAT, "fused PCA requires float32 input");
-        CHECK_ARGUMENT(
-            use_reorder and not ignore_reorder and reorder_source == HGRAPH_REORDER_SOURCE_BASE,
-            "fused PCA requires use_reorder=true and reorder_source=base");
+        const bool reorder_by_base =
+            use_reorder and not ignore_reorder and reorder_source == HGRAPH_REORDER_SOURCE_BASE;
+        CHECK_ARGUMENT(reorder_by_base,
+                       "fused PCA requires use_reorder=true and reorder_source=base");
     }
     if (this->rabitq_fused_datacell) {
         CHECK_ARGUMENT(not this->deduplicate_storage,
@@ -385,7 +389,8 @@ HGraphParameter::FromJson(const JsonType& json) {
         if (fused_graph_reorder) {
             CHECK_ARGUMENT(supplement_io_type == IO_TYPE_VALUE_MEMORY_IO,
                            "CSR reordering requires base_supplement_io_type=memory_io");
-            CHECK_ARGUMENT(not support_duplicate and not use_attribute_filter,
+            const bool standalone = not support_duplicate and not use_attribute_filter;
+            CHECK_ARGUMENT(standalone,
                            "CSR reordering requires unique IDs without attribute storage");
         }
         CHECK_ARGUMENT(in_memory or external_disk, "unsupported fused RaBitQ supplement IO");
