@@ -82,7 +82,9 @@ public:
     UseTermListsHeapInsert(const SINDI& index,
                            const SINDISearchParameter& search_param,
                            const std::optional<float>& distance_threshold = std::nullopt) {
-        return index.UseTermListsHeapInsert(search_param, distance_threshold);
+        SINDIV2SearchParameter param;
+        param.query_prune_ratio = search_param.query_prune_ratio;
+        return index.UseTermListsHeapInsert(param, distance_threshold);
     }
 
     static float
@@ -94,7 +96,7 @@ public:
     SerializeImmutableWindow(const SINDI& index,
                              StreamWriter& writer,
                              const ImmutableSINDIWindow& window) {
-        index.serialize_immutable_window(writer, window);
+        ImmutableSindiTermDataCell::SerializeWindow(writer, window);
     }
 
     static void
@@ -102,7 +104,8 @@ public:
                                StreamReader& reader,
                                ImmutableSINDIWindow& window,
                                bool postings_sorted = false) {
-        index.deserialize_immutable_window(reader, window, postings_sorted);
+        std::dynamic_pointer_cast<ImmutableSindiTermDataCell>(index.term_datacell_)
+            ->DeserializeWindow(reader, window, postings_sorted);
     }
 
     static uint32_t
@@ -127,15 +130,15 @@ public:
 
     static uint32_t
     MutableWindowCount(const SINDI& index) {
-        return index.mutable_term_datacell_->GetWindowCount();
+        return index.get_mutable_term_datacell()->GetWindowCount();
     }
 
     static bool
     MutableTermIsSorted(const SINDI& index, uint32_t window, uint32_t term) {
-        const auto& data = index.mutable_term_datacell_->GetWindow(window);
+        const auto& data = index.get_mutable_term_datacell()->GetWindow(window);
         const auto& ids = *data.term_ids_[term];
         const auto& values = *data.term_datas_[term];
-        const auto code_size = index.mutable_term_datacell_->GetTermValueCodeSize();
+        const auto code_size = index.get_mutable_term_datacell()->GetTermValueCodeSize();
         for (uint32_t i = 1; i < data.term_sizes_[term]; ++i) {
             const auto previous = sindi_datacell_utils::DecodeValue(
                 values.data() + static_cast<uint64_t>(i - 1) * code_size,
@@ -154,7 +157,7 @@ public:
 
     static void
     AppendEmptyMutableWindow(SINDI& index) {
-        index.mutable_term_datacell_->windows_.emplace_back(index.allocator_);
+        index.get_mutable_term_datacell()->windows_.emplace_back(index.allocator_);
     }
 };
 
@@ -1428,9 +1431,17 @@ TEST_CASE("SINDI Immutable Sparse Deserialize KNN Test", "[ut][SINDI]") {
         }
     }
 
-    SparseVector immutable_vector;
-    REQUIRE_THROWS(source->GetSparseVectorByInnerId(0, &immutable_vector, allocator.get()));
-    REQUIRE_THROWS(immutable->GetSparseVectorByInnerId(0, &immutable_vector, allocator.get()));
+    // The V2 backend can reconstruct immutable vectors on both sides of the round trip.
+    const auto original_vector = source->GetVectorByIds(ids.data(), 1, nullptr);
+    const auto restored_vector = immutable->GetVectorByIds(ids.data(), 1, nullptr);
+    const auto& before = original_vector->GetSparseVectors()[0];
+    const auto& after = restored_vector->GetSparseVectors()[0];
+    REQUIRE(before.len_ > 0);
+    REQUIRE(before.len_ == after.len_);
+    for (uint32_t i = 0; i < before.len_; ++i) {
+        REQUIRE(before.ids_[i] == after.ids_[i]);
+        REQUIRE(before.vals_[i] == after.vals_[i]);
+    }
     auto distances = immutable->CalcDistancesById(query, ids.data(), num_base);
     REQUIRE(distances->GetDim() == num_base);
     for (int64_t i = 0; i < num_base; ++i) {
@@ -2797,6 +2808,13 @@ TEST_CASE("SINDI nonprune remaps terms in input order", "[ut][SINDI]") {
             REQUIRE(SINDITestAccess::MapperSize(index) == 2);
             REQUIRE(SINDITestAccess::TryMap(index, 200) == 0);
             REQUIRE(SINDITestAccess::TryMap(index, 100) == 1);
+
+            parameter->sparse_value_quant_type = SparseValueQuantizationType::SQ8;
+            SINDI quantized(parameter, common_param);
+            REQUIRE(quantized.Build(base).empty());
+            const auto calibration = SINDITestAccess::QuantizationParamsValue(quantized);
+            REQUIRE(calibration.min_val == term_values[0]);
+            REQUIRE(calibration.max_val == term_values[1]);
         }
     }
 }

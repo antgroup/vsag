@@ -115,10 +115,11 @@ def test_sindi_knn_search_with_statistics(index_name, use_reorder):
     assert np.isposinf(distances).all()
 
 
-def test_sindi_add_sparse_vectors():
+@pytest.mark.parametrize("index_name", ["sindi", "sindi_v2"])
+def test_sindi_add_sparse_vectors(index_name):
     """Sparse vectors can be added after the initial build."""
     index = pyvsag.Index(
-        "sindi",
+        index_name,
         json.dumps(
             {
                 "dim": 16,

@@ -21,11 +21,13 @@
 
 TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex, "SINDI Mark Remove", "[ft][remove][sindi]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.use_reorder = DAILY_GENERATE(true, false);
     auto build_param = fixtures::SINDITestIndex::GenerateBuildParameter(param);
-    auto index = TestFactory("sindi", build_param, true);
+    auto index = TestFactory(param.Name(), build_param, true);
     auto dataset = pool.GetSparseDatasetAndCreate(base_count, 128, 0.8);
-    REQUIRE(index->GetIndexType() == vsag::IndexType::SINDI);
+    REQUIRE(index->GetIndexType() == param.Type());
     TestBuildIndex(index, dataset, true);
 
     auto base_num = dataset->base_->GetNumElements();

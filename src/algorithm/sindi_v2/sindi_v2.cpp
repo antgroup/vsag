@@ -26,12 +26,11 @@
 #include <unordered_set>
 #include <vector>
 
-#include "analyzer/analyzer.h"
+#include "analyzer/sindi_analyzer.h"
 #include "datacell/extra_info_datacell_parameter.h"
 #include "datacell/sparse_dmq_datacell.h"
 #include "datacell/sparse_vector_datacell_parameter.h"
 #include "impl/filter/filter_callback_limiter.h"
-#include "impl/filter/inner_id_wrapper_filter.h"
 #include "impl/filter/white_list_filter.h"
 #include "impl/heap/standard_heap.h"
 #include "impl/reasoning/reasoning_context.h"
@@ -47,6 +46,7 @@
 #include "storage/serialization_tags.h"
 #include "storage/tlv_section.h"
 #include "utils/search_threshold.h"
+#include "utils/sparse_vector_transform.h"
 #include "utils/timer.h"
 #include "utils/util_functions.h"
 #include "vsag/allocator.h"
@@ -76,6 +76,29 @@ lease_serial_filter(const FilterPtr& filter,
 
 constexpr const char* SINDI_V2_TERM_LAYOUT_VERSION_KEY = "sindi_v2_term_layout_version";
 constexpr int64_t SINDI_V2_TERM_LAYOUT_VERSION = 2;
+// Older readers must reject images with tombstones, never silently revive removed labels.
+constexpr int64_t SINDI_V2_DELETION_LAYOUT_VERSION = 3;
+
+bool
+is_legacy_window_parameter(const JsonType& stored) {
+    if (!stored.IsString()) {
+        return false;
+    }
+    const auto params = JsonType::Parse(stored.GetString());
+    return params.Contains(SPARSE_WINDOW_SIZE) && params.Contains(SPARSE_TERM_ID_LIMIT) &&
+           !params.Contains("term_io") && !params.Contains("rerank_io");
+}
+
+bool
+has_deletion_layout(const JsonType& info) {
+    CHECK_ARGUMENT(info.Contains(SINDI_V2_TERM_LAYOUT_VERSION_KEY),
+                   "SINDI_V2 term layout version is missing");
+    const auto version = info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].GetInt();
+    const bool supported =
+        version == SINDI_V2_TERM_LAYOUT_VERSION || version == SINDI_V2_DELETION_LAYOUT_VERSION;
+    CHECK_ARGUMENT(supported, "unsupported SINDI_V2 term layout version");
+    return version == SINDI_V2_DELETION_LAYOUT_VERSION;
+}
 constexpr const char* SINDI_V2_TERM_LAYOUT_KIND_KEY = "sindi_v2_term_layout_kind";
 constexpr const char* SINDI_V2_TERM_LAYOUT_KIND = "term";
 constexpr uint64_t TERM_ID_MAPPER_ENTRY_MEMORY_BYTES = 54;
@@ -344,6 +367,8 @@ SINDIV2::CheckAndMappingExternalParam(const JsonType& external_param,
         USE_QUANTIZATION,
         SPARSE_WINDOW_SIZE,
         SPARSE_AVG_DOC_TERM_LENGTH,
+        SPARSE_DESERIALIZE_WITHOUT_FOOTER,
+        SPARSE_DESERIALIZE_WITHOUT_BUFFER,
         SPARSE_REMAP_TERM_IDS,
         SPARSE_RERANK_TYPE,
         SPARSE_DMQ_SHARED_CODEBOOK_THRESHOLD,
@@ -455,20 +480,52 @@ SINDIV2::GetMemoryUsageDetail() const {
     return {{"rerank_backend", rerank_flat_->GetMemoryUsage()}};
 }
 
+AnalyzerBasePtr
+SINDIV2::CreateAnalyzer(const AnalyzerParam& param) const {
+    return std::make_shared<SINDIAnalyzer>(this, param);
+}
+
 std::string
 SINDIV2::GetStats() const {
-    JsonType stats;
-    stats["total_count"].SetInt64(GetNumElements());
+    AnalyzerParam param(allocator_);
+    auto stats = CreateAnalyzer(param)->GetStats();
     stats["window_size"].SetUint64(window_size_);
     stats["term_id_limit"].SetUint64(term_id_limit_);
     stats["doc_prune_ratio"].SetFloat(doc_prune_ratio_);
     stats["use_reorder"].SetBool(use_reorder_);
     stats["immutable"].SetBool(immutable_enabled_);
-    const bool is_empty = GetNumElements() == 0;
-    if (is_empty) {
+    if (GetNumElements() == 0) {
         stats["_analysis"]["skipped"]["structure"].SetString("index is empty");
     }
-    AddAnalysisMetadata(stats, GetName(), "stats", is_empty ? "partial" : "complete");
+    AddAnalysisMetadata(stats, GetName(), "stats", "complete");
+    return stats.Dump(4);
+}
+
+std::string
+SINDIV2::AnalyzeIndexBySearch(const SearchRequest& request) {
+    AnalyzerParam param(allocator_);
+    param.search_params = request.params_str_;
+    param.topk = request.topk_;
+    auto analyzer = CreateAnalyzer(param);
+    if (!request.query_) {
+        auto stats = analyzer->GetStats();
+        AddAnalysisMetadata(stats, GetName(), "stats", "complete");
+        return stats.Dump(4);
+    }
+    const bool valid_topk = request.mode_ == SearchMode::RANGE_SEARCH || request.topk_ > 0;
+    CHECK_ARGUMENT(valid_topk, "analysis topk must be greater than 0");
+    CHECK_ARGUMENT(request.query_->GetNumElements() > 0, "analysis requires at least one query");
+    auto stats = GetNumElements() == 0 ? JsonType() : analyzer->AnalyzeIndexBySearch(request);
+    const bool empty = stats.GetInnerJson()->empty();
+    if (empty) {
+        stats["_analysis"]["skipped"]["search"].SetString("index is empty");
+    }
+    AddAnalysisMetadata(stats,
+                        GetName(),
+                        "search",
+                        empty ? "not_applicable" : "complete",
+                        request.query_->GetNumElements(),
+                        request.topk_);
     return stats.Dump(4);
 }
 
@@ -500,12 +557,15 @@ SINDIV2::sort_and_prune_sparse_vector_for_build(const SparseVector& input,
         }
         sorted_terms.emplace_back(input.ids_[index], val);
     }
-    std::sort(sorted_terms.begin(), sorted_terms.end(), [](const auto& lhs, const auto& rhs) {
-        if (lhs.second != rhs.second) {
-            return lhs.second > rhs.second;
-        }
-        return lhs.first < rhs.first;
-    });
+    // Legacy dictionaries assign unpruned term IDs in input order.
+    if (doc_prune_ratio_ != 0.F || GetIndexType() != IndexType::SINDI) {
+        std::sort(sorted_terms.begin(), sorted_terms.end(), [](const auto& lhs, const auto& rhs) {
+            if (lhs.second != rhs.second) {
+                return lhs.second > rhs.second;
+            }
+            return lhs.first < rhs.first;
+        });
+    }
 
     auto retained_count = static_cast<uint32_t>(sorted_terms.size());
     if (sorted_terms.size() > 1 && doc_prune_ratio_ != 0.0F) {
@@ -532,10 +592,10 @@ SINDIV2::sort_and_prune_sparse_vector_for_build(const SparseVector& input,
 }
 
 Vector<uint8_t>
-SINDIV2::init_quantization_params_from_pruned_vectors(const DatasetPtr& base) {
+SINDIV2::init_quantization_params(const DatasetPtr& base) {
     float min_val = std::numeric_limits<float>::max();
     float max_val = std::numeric_limits<float>::lowest();
-    bool has_retained_value = false;
+    bool has_value = false;
     Vector<std::pair<uint32_t, float>> sorted_terms(allocator_);
     Vector<uint32_t> pruned_ids(allocator_);
     Vector<float> pruned_vals(allocator_);
@@ -561,13 +621,16 @@ SINDIV2::init_quantization_params_from_pruned_vectors(const DatasetPtr& base) {
             continue;
         }
         try {
-            const auto pruned = this->sort_and_prune_sparse_vector_for_build(
+            // Calibrate on the original weights like SINDI. Using only retained
+            // weights can turn a surviving posting into a zero-code non-match.
+            this->sort_and_prune_sparse_vector_for_build(
                 sparse_vector, sorted_terms, pruned_ids, pruned_vals);
-            for (uint32_t term = 0; term < pruned.len_; ++term) {
-                min_val = std::min(min_val, pruned.vals_[term]);
-                max_val = std::max(max_val, pruned.vals_[term]);
-                has_retained_value = true;
+            // Unpruned legacy builds retain input order for vocabulary assignment.
+            for (const auto& term : sorted_terms) {
+                min_val = std::min(min_val, term.second);
+                max_val = std::max(max_val, term.second);
             }
+            has_value = true;
             accepted_documents[document] = 1;
             if (not labels_strictly_increasing) {
                 accepted_labels.insert(ids[document]);
@@ -576,7 +639,7 @@ SINDIV2::init_quantization_params_from_pruned_vectors(const DatasetPtr& base) {
             continue;
         }
     }
-    if (not has_retained_value) {
+    if (not has_value) {
         min_val = 0.0F;
         max_val = 0.0F;
     }
@@ -591,8 +654,13 @@ SINDIV2::init_quantization_params_from_pruned_vectors(const DatasetPtr& base) {
 
 std::vector<int64_t>
 SINDIV2::Add(const DatasetPtr& base) {
+    std::lock_guard mutation(mutation_mutex_);
     std::scoped_lock wlock(this->global_mutex_);
+    return add(base);
+}
 
+std::vector<int64_t>
+SINDIV2::add(const DatasetPtr& base) {
     CHECK_ARGUMENT(not immutable_enabled_, "immutable SINDIV2 does not support Add");
     CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
         not use_reorder_ || param_->rerank_io_parameter->GetTypeName() != IO_TYPE_VALUE_READER_IO,
@@ -609,7 +677,7 @@ SINDIV2::Add(const DatasetPtr& base) {
     auto data_num = base->GetNumElements();
     CHECK_ARGUMENT(data_num > 0, "data_num is zero when add vectors");
     this->check_extra_infos(base);
-    const auto current_element_count = cur_element_count_;
+    const auto current_element_count = cur_element_count_.load();
     auto metadata_build = metadata_filter_.PrepareBuild(base, current_element_count, window_size_);
     const auto first_inner_id = static_cast<uint32_t>(current_element_count);
 
@@ -620,7 +688,7 @@ SINDIV2::Add(const DatasetPtr& base) {
 
     Vector<uint8_t> accepted_documents(allocator_);
     if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8 && cur_element_count_ == 0) {
-        accepted_documents = this->init_quantization_params_from_pruned_vectors(base);
+        accepted_documents = this->init_quantization_params(base);
     }
 
     Vector<std::pair<uint32_t, float>> sorted_terms(allocator_);
@@ -723,12 +791,16 @@ SINDIV2::Add(const DatasetPtr& base) {
 
 std::vector<int64_t>
 SINDIV2::Build(const DatasetPtr& base) {
-    CHECK_ARGUMENT(cur_element_count_ == 0, "SINDIV2 has already been built");
+    std::lock_guard mutation(mutation_mutex_);
+    std::unique_lock lock(global_mutex_);
+    // Mutable SINDI clients use repeated Build calls to append batches.
+    const bool can_build =
+        cur_element_count_ == 0 || (GetIndexType() == IndexType::SINDI && !immutable_enabled_);
+    CHECK_ARGUMENT(can_build, "SINDIV2 has already been built");
     if (immutable_enabled_) {
         return this->build_immutable(base);
     }
-    auto failed_ids = this->Add(base);
-    std::scoped_lock wlock(this->global_mutex_);
+    auto failed_ids = this->add(base);
     this->get_mutable_term_datacell()->PruneTerms(build_term_prune_ratio_,
                                                   build_term_retain_threshold_);
     this->get_mutable_term_datacell()->Finalize();
@@ -738,7 +810,6 @@ SINDIV2::Build(const DatasetPtr& base) {
 
 std::vector<int64_t>
 SINDIV2::build_immutable(const DatasetPtr& base) {
-    std::scoped_lock wlock(this->global_mutex_);
     CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
         not use_reorder_ || param_->rerank_io_parameter->GetTypeName() != IO_TYPE_VALUE_READER_IO,
         "SINDIV2 reader_io is not writable and cannot be used for rerank builds");
@@ -753,7 +824,7 @@ SINDIV2::build_immutable(const DatasetPtr& base) {
 
     Vector<uint8_t> accepted_documents(allocator_);
     if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8) {
-        accepted_documents = this->init_quantization_params_from_pruned_vectors(base);
+        accepted_documents = this->init_quantization_params(base);
     }
 
     auto immutable = std::make_shared<ImmutableSindiTermDataCell>(term_id_limit_,
@@ -870,10 +941,72 @@ SINDIV2::build_immutable(const DatasetPtr& base) {
     return failed_ids;
 }
 
+uint32_t
+SINDIV2::Remove(const std::vector<int64_t>& ids, RemoveMode mode) {
+    CHECK_ARGUMENT(mode == RemoveMode::MARK_REMOVE, "SINDI_V2 only supports MARK_REMOVE");
+    std::lock_guard mutation(mutation_mutex_);
+    std::scoped_lock lock(global_mutex_, label_lookup_mutex_);
+    const auto removed = label_table_->MarkRemove(ids);
+    delete_count_.fetch_add(removed);
+    return removed;
+}
+
+DatasetPtr
+SINDIV2::ExportIDs() const {
+    std::shared_lock lock(global_mutex_);
+    auto result = InnerIndexInterface::ExportIDs();
+    if (GetNumberRemoved() > 0) {
+        auto* ids = const_cast<int64_t*>(result->GetIds());
+        int64_t live = 0;
+        for (int64_t i = 0; i < result->GetNumElements(); ++i) {
+            if (!label_table_->IsRemoved(i)) {
+                ids[live++] = ids[i];
+            }
+        }
+        result->NumElements(live);
+    }
+    return result;
+}
+
 bool
-SINDIV2::UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update) {
-    throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
-                        "SINDIV2 does not support UpdateVector");
+SINDIV2::UpdateId(int64_t old_id, int64_t new_id) {
+    std::lock_guard mutation(mutation_mutex_);
+    std::unique_lock lock(global_mutex_);
+    return InnerIndexInterface::UpdateId(old_id, new_id);
+}
+
+bool
+SINDIV2::UpdateVector(int64_t id, const DatasetPtr& new_base, bool /*force_update*/) {
+    // Match the SINDI compatibility check. This operation never changes postings.
+    if (rerank_type_ == SPARSE_RERANK_TYPE_DMQ8) {
+        throw VsagException(ErrorType::UNSUPPORTED_INDEX_OPERATION,
+                            "SINDI_V2 DMQ rerank does not support UpdateVector");
+    }
+    const bool valid_input =
+        new_base && new_base->GetNumElements() == 1 && new_base->GetSparseVectors() != nullptr;
+    CHECK_ARGUMENT(valid_input, "UpdateVector requires one sparse vector");
+    std::lock_guard mutation(mutation_mutex_);
+    const auto inner_id = label_table_->GetIdByLabel(id);
+    auto candidate = new_base->GetSparseVectors()[0];
+    const bool valid_vector =
+        candidate.len_ == 0 || (candidate.ids_ != nullptr && candidate.vals_ != nullptr);
+    CHECK_ARGUMENT(valid_vector, "invalid sparse vector");
+    Vector<float> rounded(allocator_);
+    if (rerank_type_ == SPARSE_RERANK_TYPE_FP16) {
+        rounded.reserve(candidate.len_);
+        for (uint32_t i = 0; i < candidate.len_; ++i) {
+            rounded.push_back(generic::FP16ToFloat(generic::FloatToFP16(candidate.vals_[i])));
+        }
+        candidate.vals_ = rounded.data();
+    }
+    SparseVector stored{};
+    GetSparseVectorByInnerId(inner_id, &stored, allocator_);
+    auto release = [this](SparseVector* vector) {
+        allocator_->Deallocate(vector->ids_);
+        allocator_->Deallocate(vector->vals_);
+    };
+    std::unique_ptr<SparseVector, decltype(release)> guard(&stored, release);
+    return is_subset_of_sparse_vector(stored, candidate);
 }
 
 DatasetPtr
@@ -912,12 +1045,6 @@ SINDIV2::knn_search(const DatasetPtr& query,
         sparse_query.len_ > 0,
         fmt::format("query->GetSparseVectors()->len_ ({}) is invalid", sparse_query.len_));
     SearchStatistics statistics;
-    if (cur_element_count_ == 0) {
-        auto [results, ret_dists, ret_ids] = create_fast_dataset(0, search_allocator);
-        results->Statistics(statistics.Dump());
-        return results;
-    }
-
     SINDIV2SearchParameter search_param;
     search_param.FromJson(JsonType::Parse(parameters));
     auto execution = make_sindi_v2_profile(search_param, entry_time);
@@ -931,7 +1058,7 @@ SINDIV2::knn_search(const DatasetPtr& query,
                                search_param.n_candidate,
                                SPARSE_AMPLIFICATION_FACTOR,
                                k));
-    const auto candidate_count = search_param.n_candidate == 0
+    const auto candidate_count = !search_param.legacy_search && search_param.n_candidate == 0
                                      ? static_cast<uint64_t>(max_candidate_count)
                                      : static_cast<uint64_t>(search_param.n_candidate);
     InnerSearchParam inner_param;
@@ -949,37 +1076,18 @@ SINDIV2::knn_search(const DatasetPtr& query,
             ? std::make_shared<uint64_t>(search_param.filter_callback_limit)
             : nullptr;
     const uint64_t* filter_callback_remaining_ptr = filter_callback_remaining.get();
-    const auto metadata_route = metadata_filter_.Classify(query, window_size_);
-    if (metadata_route.kind == SindiHostRouteKind::EMPTY) {
-        auto result = collect_results(
-            std::make_shared<StandardHeap<true, false>>(search_allocator, -1), search_allocator);
-        execution.fallback = "empty_route";
-        caller_cpu_timer.Stop();
-        execution.DigestResults(result);
-        result->Statistics(execution.Dump(statistics));
-        return result;
-    }
-
-    SparseVector effective_query = sparse_query;
-    Vector<uint32_t> tmp_ids(search_allocator);
-    Vector<float> tmp_vals(search_allocator);
-    if (remap_term_ids_) {
-        effective_query = remap_sparse_vector_for_query(sparse_query, tmp_ids, tmp_vals);
-    }
-
-    auto computer = std::make_shared<SparseTermComputer>(
-        effective_query, search_param, search_allocator, term_datacell_->GetWindowCount());
-    const SparseVector* rerank_query = (remap_term_ids_ && use_reorder_) ? &sparse_query : nullptr;
-
     SindiParallelStatistics partition_diagnostics;
     partition_diagnostics.profile_search = execution.enabled;
     SindiParallelState partition_state;
     partition_state.diagnostics = &partition_diagnostics;
-    const bool partition_eligible =
-        search_param.window_parallelism > 1 and search_resources_ and immutable_enabled_ and
-        not computer->sorted_query_.empty() and
+    const bool can_partition =
+        search_param.window_parallelism > 1 && search_resources_ && immutable_enabled_ &&
         std::dynamic_pointer_cast<ImmutableSindiTermDataCell>(term_datacell_) != nullptr;
-    execution.parallel = partition_eligible;
+    const bool supported_parallelism = !search_param.legacy_search ||
+                                       search_param.window_parallelism == 1 || !search_resources_ ||
+                                       can_partition;
+    CHECK_ARGUMENT(supported_parallelism,
+                   "SINDI parallel search requires an immutable in-memory datacell");
     partition_state.resources = search_resources_;
     partition_state.user_filter = filter;
     partition_state.requested = search_param.window_parallelism;
@@ -988,6 +1096,55 @@ SINDIV2::knn_search(const DatasetPtr& query,
     partition_state.callback_limit = search_param.filter_callback_limit;
     partition_state.deadline = execution.deadline;
     partition_state.clear_window_scratch = true;
+    const auto finish = [&](const DatasetPtr& result) {
+        caller_cpu_timer.Stop();
+        execution.DigestResults(result);
+        if (GetIndexType() == IndexType::SINDI) {
+            result->Statistics(SindiExecutionStatistics(statistics.ToJson(),
+                                                        can_partition ? &partition_state : nullptr,
+                                                        execution.caller_cpu,
+                                                        search_param.profile_cpu,
+                                                        search_param.window_parallelism));
+        } else {
+            result->Statistics(execution.Dump(statistics));
+        }
+        execution.CheckDeadline();
+        return result;
+    };
+    const auto empty_result = [&] {
+        if (can_partition) {
+            partition_state.plan = SindiParallelPlan::Make(
+                0, inner_param.ef, partition_state.ratio, partition_state.planning_topk);
+            execution.parallel = true;
+        }
+        auto [result, distances, ids] = create_fast_dataset(0, search_allocator);
+        return finish(result);
+    };
+    if (cur_element_count_ == 0) {
+        return empty_result();
+    }
+    const auto metadata_route = metadata_filter_.Classify(query, window_size_);
+    if (metadata_route.kind == SindiHostRouteKind::EMPTY) {
+        execution.fallback = "empty_route";
+        return empty_result();
+    }
+
+    SparseVector effective_query = sparse_query;
+    Vector<uint32_t> tmp_ids(search_allocator);
+    Vector<float> tmp_vals(search_allocator);
+    if (remap_term_ids_) {
+        effective_query = remap_sparse_vector_for_query(sparse_query, tmp_ids, tmp_vals);
+        if (search_param.legacy_search && (effective_query.len_ == 0U)) {
+            return empty_result();
+        }
+    }
+
+    auto computer = std::make_shared<SparseTermComputer>(
+        effective_query, search_param, search_allocator, term_datacell_->GetWindowCount());
+    const SparseVector* rerank_query = (remap_term_ids_ && use_reorder_) ? &sparse_query : nullptr;
+
+    const bool partition_eligible = can_partition && !computer->sorted_query_.empty();
+    execution.parallel = partition_eligible;
     if (partition_eligible and search_param.parallel_rerank_reads) {
         execution.rerank_execution.resources = search_resources_.get();
         if (search_resources_->reads != nullptr) {
@@ -1000,10 +1157,7 @@ SINDIV2::knn_search(const DatasetPtr& query,
     }
     partition_state.profile_cpu = execution.profile_cpu;
     const auto map_filter = [&](const FilterPtr& evaluator) -> FilterPtr {
-        FilterPtr mapped;
-        if (evaluator) {
-            mapped = std::make_shared<InnerIdWrapperFilter>(evaluator, *label_table_);
-        }
+        auto mapped = create_search_filter(evaluator);
         metadata_filter_.ApplyFilter(metadata_route, mapped);
         return mapped;
     };
@@ -1027,7 +1181,8 @@ SINDIV2::knn_search(const DatasetPtr& query,
     }
     execution.query_terms = query_term_ids.size();
     const bool use_term_lists_heap_insert =
-        effective_query.len_ != 0 && UseTermListsHeapInsert(search_param);
+        effective_query.len_ != 0 &&
+        UseTermListsHeapInsert(search_param, inner_param.distance_threshold);
 
     auto result = search_impl<KNN_SEARCH>(computer,
                                           inner_param,
@@ -1041,11 +1196,7 @@ SINDIV2::knn_search(const DatasetPtr& query,
                                           metadata_route,
                                           nullptr,
                                           partition_eligible ? &partition_state : nullptr);
-    caller_cpu_timer.Stop();
-    execution.DigestResults(result);
-    result->Statistics(execution.Dump(statistics));
-    execution.CheckDeadline();
-    return result;
+    return finish(result);
 }
 
 template <InnerSearchMode mode>
@@ -1444,7 +1595,8 @@ SINDIV2::RangeSearch(const DatasetPtr& query,
                      int64_t limited_size) const {
     const auto entry_time = SindiV2SearchProfile::Clock::now();
     std::shared_lock rlock(this->global_mutex_);
-    CHECK_ARGUMENT(radius >= 0.0F, "radius must be non-negative");
+    // Sparse IP distance is 1 - dot and can be negative.
+    CHECK_ARGUMENT(radius > -std::numeric_limits<float>::infinity(), "invalid radius");
     CHECK_ARGUMENT(query->GetNumElements() == 1, "num of query should be 1");
     auto sparse_query = query->GetSparseVectors()[0];
     CHECK_ARGUMENT(sparse_query.len_ > 0,
@@ -1458,6 +1610,9 @@ SINDIV2::RangeSearch(const DatasetPtr& query,
 
     SINDIV2SearchParameter search_param;
     search_param.FromJson(JsonType::Parse(parameters));
+    const bool supported_parallelism =
+        !search_param.legacy_search || search_param.window_parallelism == 1;
+    CHECK_ARGUMENT(supported_parallelism, "SINDI parallel range search is unsupported");
     auto execution = make_sindi_v2_profile(search_param, entry_time);
     SindiV2FailureDiagnostics failure_diagnostics(execution, statistics);
     SindiCpuTimer caller_cpu_timer(execution.profile_cpu, execution.caller_cpu);
@@ -1478,16 +1633,18 @@ SINDIV2::RangeSearch(const DatasetPtr& query,
             ? std::make_shared<uint64_t>(search_param.filter_callback_limit)
             : nullptr;
     const uint64_t* filter_callback_remaining_ptr = filter_callback_remaining.get();
-    if (filter != nullptr) {
-        inner_param.is_inner_id_allowed = std::make_shared<InnerIdWrapperFilter>(
-            create_filter_callback_limiter(serial_filter, filter_callback_remaining),
-            *this->label_table_);
-    }
+    inner_param.is_inner_id_allowed = create_search_filter(
+        create_filter_callback_limiter(serial_filter, filter_callback_remaining));
 
     Vector<uint32_t> tmp_ids(allocator_);
     Vector<float> tmp_vals(allocator_);
     if (remap_term_ids_) {
         sparse_query = remap_sparse_vector_for_query(sparse_query, tmp_ids, tmp_vals);
+        if (search_param.legacy_search && (sparse_query.len_ == 0U)) {
+            auto [result, distances, ids] = create_fast_dataset(0, allocator_);
+            result->Statistics(execution.Dump(statistics));
+            return result;
+        }
     }
     auto computer = std::make_shared<SparseTermComputer>(
         sparse_query, search_param, allocator_, term_datacell_->GetWindowCount());
@@ -1518,7 +1675,11 @@ SINDIV2::RangeSearch(const DatasetPtr& query,
 }
 
 bool
-SINDIV2::UseTermListsHeapInsert(const SINDIV2SearchParameter& search_param) const {
+SINDIV2::UseTermListsHeapInsert(const SINDIV2SearchParameter& search_param,
+                                const std::optional<float>& threshold) const {
+    if (threshold && (use_reorder_ || *threshold >= 1.0F)) {
+        return false;
+    }
     return doc_prune_ratio_ > K_TERM_LISTS_HEAP_INSERT_PRUNE_THRESHOLD ||
            search_param.query_prune_ratio > K_TERM_LISTS_HEAP_INSERT_PRUNE_THRESHOLD;
 }
@@ -1532,7 +1693,7 @@ SINDIV2::ValidateSearchRequest(const SearchRequest& request, bool is_range) {
     const auto& sparse_query = request.query_->GetSparseVectors()[0];
     CHECK_ARGUMENT(sparse_query.len_ > 0, "query sparse vector length must be positive");
     if (is_range) {
-        CHECK_ARGUMENT(request.radius_ >= 0.0F, "radius must be non-negative");
+        CHECK_ARGUMENT(request.radius_ > -std::numeric_limits<float>::infinity(), "invalid radius");
         CHECK_ARGUMENT(request.limited_size_ >= -1, "SINDI_V2 range limit must be at least -1");
         CHECK_ARGUMENT(request.limited_size_ <= std::numeric_limits<int>::max(),
                        "SINDI_V2 range limit must fit in int range");
@@ -1554,8 +1715,11 @@ SINDIV2::PrepareReasoningContext(const SearchRequest& request,
         return nullptr;
     }
     auto reasoning_ctx = std::make_shared<ReasoningContext>(search_allocator);
-    reasoning_ctx->SetSearchParams(
-        is_range ? -1 : request.topk_, "SINDI_V2", use_reorder_, filter_enabled, is_range);
+    reasoning_ctx->SetSearchParams(is_range ? -1 : request.topk_,
+                                   GetIndexType() == IndexType::SINDI ? "SINDI" : "SINDI_V2",
+                                   use_reorder_,
+                                   filter_enabled,
+                                   is_range);
 
     Vector<int64_t> expected_labels_vec(
         request.expected_labels_.begin(), request.expected_labels_.end(), search_allocator);
@@ -1600,10 +1764,8 @@ SINDIV2::ResolveSearchRoute(const SearchRequest& request,
     if (metadata_route.kind == SindiHostRouteKind::EMPTY) {
         return false;
     }
-    if (filter_enabled) {
-        inner_param.is_inner_id_allowed =
-            std::make_shared<InnerIdWrapperFilter>(request.filter_, *this->label_table_);
-    }
+    inner_param.is_inner_id_allowed =
+        create_search_filter(filter_enabled ? request.filter_ : nullptr);
     metadata_filter_.ApplyFilter(metadata_route, inner_param.is_inner_id_allowed);
     return true;
 }
@@ -1621,7 +1783,7 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     if (!is_range && request.expected_labels_.empty()) {
         SINDIV2SearchParameter requested;
         requested.FromJson(JsonType::Parse(request.params_str_));
-        if (requested.window_parallelism > 1) {
+        if (requested.window_parallelism > 1 || GetIndexType() == IndexType::SINDI) {
             auto parameters = nlohmann::json::parse(request.params_str_);
             parameters.erase(SEARCH_THRESHOLD);
             if (request.threshold_.has_value()) {
@@ -1642,6 +1804,10 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     SearchStatistics statistics;
     SINDIV2SearchParameter search_param;
     search_param.FromJson(JsonType::Parse(request.params_str_));
+    const bool supported_parallelism =
+        !search_param.legacy_search || search_param.window_parallelism == 1;
+    CHECK_ARGUMENT(supported_parallelism,
+                   "SINDI parallel search does not support range or reasoning");
     auto execution = make_sindi_v2_profile(search_param, entry_time);
     SindiV2FailureDiagnostics failure_diagnostics(execution, statistics);
     SindiCpuTimer caller_cpu_timer(execution.profile_cpu, execution.caller_cpu);
@@ -1651,6 +1817,12 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     if (filter_enabled) {
         serial_request.filter_ =
             lease_serial_filter(request.filter_, serial_lease, search_resources_);
+    }
+    auto remaining = filter_enabled && search_param.filter_callback_limit > 0
+                         ? std::make_shared<uint64_t>(search_param.filter_callback_limit)
+                         : nullptr;
+    if (remaining) {
+        serial_request.filter_ = create_filter_callback_limiter(serial_request.filter_, remaining);
     }
     auto reasoning_ctx = this->PrepareReasoningContext(
         serial_request, sparse_query, search_allocator, is_range, filter_enabled);
@@ -1666,6 +1838,10 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     }
 
     InnerSearchParam inner_param;
+    if (search_param.enable_time_record) {
+        inner_param.time_cost = std::make_shared<Timer>();
+        inner_param.time_cost->SetThreshold(search_param.timeout_ms);
+    }
     inner_param.reasoning_ctx = reasoning_ctx.get();
     if (is_range) {
         inner_param.radius = request.radius_;
@@ -1677,7 +1853,7 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
         int64_t max_candidate_count = SPARSE_AMPLIFICATION_FACTOR * request.topk_;
         CHECK_ARGUMENT(search_param.n_candidate <= static_cast<uint64_t>(max_candidate_count),
                        "n_candidate exceeds SINDI_V2 candidate limit");
-        uint64_t candidate_count = search_param.n_candidate == 0
+        uint64_t candidate_count = !search_param.legacy_search && search_param.n_candidate == 0
                                        ? static_cast<uint64_t>(max_candidate_count)
                                        : static_cast<uint64_t>(search_param.n_candidate);
         inner_param.ef = std::max(candidate_count, static_cast<uint64_t>(request.topk_));
@@ -1697,6 +1873,12 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     Vector<float> tmp_vals(search_allocator);
     if (remap_term_ids_) {
         effective_query = remap_sparse_vector_for_query(sparse_query, tmp_ids, tmp_vals);
+        if (search_param.legacy_search && (effective_query.len_ == 0U)) {
+            auto [result, distances, ids] = create_fast_dataset(0, search_allocator);
+            result->Statistics(execution.Dump(statistics));
+            this->AttachReasoningReport(result, reasoning_ctx.get());
+            return result;
+        }
     }
 
     auto computer = std::make_shared<SparseTermComputer>(
@@ -1712,7 +1894,8 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
     }
     execution.query_terms = query_term_ids.size();
     const bool use_term_lists_heap_insert =
-        effective_query.len_ != 0 && UseTermListsHeapInsert(search_param);
+        effective_query.len_ != 0 &&
+        UseTermListsHeapInsert(search_param, inner_param.distance_threshold);
 
     DatasetPtr result;
     if (is_range) {
@@ -1724,7 +1907,7 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
                                            execution,
                                            rerank_query,
                                            &statistics,
-                                           nullptr,
+                                           remaining.get(),
                                            metadata_route,
                                            reasoning_ctx.get());
     } else {
@@ -1736,7 +1919,7 @@ SINDIV2::SearchWithRequest(const SearchRequest& request) const {
                                          execution,
                                          rerank_query,
                                          &statistics,
-                                         nullptr,
+                                         remaining.get(),
                                          metadata_route,
                                          reasoning_ctx.get());
     }
@@ -1805,11 +1988,71 @@ SINDIV2::serialize_term_layout(StreamWriter& writer) const {
     term_datacell_->SerializeTermLayout(writer, term_dict_count);
 }
 
+BinarySet
+SINDIV2::Serialize() const {
+    std::lock_guard mutation(mutation_mutex_);
+    auto bytes = InnerIndexInterface::Serialize();
+    if (GetName() == INDEX_SINDI && (GetNumberRemoved() != 0)) {
+        BinarySet upgraded;
+        upgraded.Set(INDEX_SINDI_V2, bytes.Get(INDEX_SINDI));
+        return upgraded;
+    }
+    return bytes;
+}
+
+void
+SINDIV2::SerializeStreaming(std::ostream& out_stream) const {
+    std::lock_guard mutation(mutation_mutex_);
+    InnerIndexInterface::SerializeStreaming(out_stream);
+}
+
+void
+SINDIV2::serialize_labels(StreamWriter& writer) const {
+    label_table_->Serialize(writer);
+    if (GetNumberRemoved() > 0) {
+        StreamWriter::WriteVector(writer, label_table_->GetAllDeletedIds(allocator_));
+    }
+}
+
+void
+SINDIV2::deserialize_labels(StreamReader& reader, bool has_deletions) {
+    label_table_->Deserialize(reader);
+    const auto total = static_cast<uint64_t>(label_table_->GetTotalCount());
+    Vector<InnerIdType> deleted(allocator_);
+    if (has_deletions) {
+        uint64_t count = 0;
+        StreamReader::ReadObj(reader, count);
+        const bool valid_count = count > 0 && count <= total;
+        CHECK_ARGUMENT(valid_count, "invalid SINDI_V2 deletion count");
+        deleted.resize(count);
+        reader.Read(reinterpret_cast<char*>(deleted.data()), count * sizeof(InnerIdType));
+        std::sort(deleted.begin(), deleted.end());
+        CHECK_ARGUMENT(std::adjacent_find(deleted.begin(), deleted.end()) == deleted.end(),
+                       "duplicate SINDI_V2 deletion");
+    }
+    if (has_deletions || GetNumberRemoved() != 0) {
+        label_table_->RestoreDeletedIds(deleted, total);
+    }
+    delete_count_ = static_cast<int64_t>(deleted.size());
+}
+
+void
+SINDIV2::Deserialize(const ReaderSet& readers) {
+    const auto* const other = GetName() == INDEX_SINDI ? INDEX_SINDI_V2 : INDEX_SINDI;
+    if (!readers.Contains(GetName()) && readers.Contains(other)) {
+        auto mapped = readers;
+        mapped.Set(GetName(), readers.Get(other));
+        InnerIndexInterface::Deserialize(mapped);
+        return;
+    }
+    InnerIndexInterface::Deserialize(readers);
+}
+
 MetadataPtr
 SINDIV2::collect_streaming_header() const {
     auto metadata = std::make_shared<Metadata>();
     metadata->Set("format", "vsag_stream_v1");
-    metadata->Set("index_name", this->GetName());
+    metadata->Set("index_name", std::string(INDEX_SINDI_V2));
 
     JsonType basic_info;
     basic_info[INDEX_PARAM].SetString(this->create_param_ptr_->ToString());
@@ -1820,7 +2063,8 @@ SINDIV2::collect_streaming_header() const {
     basic_info["cur_element_count"].SetInt(cur_element_count_);
     basic_info["use_reorder"].SetBool(use_reorder_);
     basic_info["remap_term_ids"].SetBool(remap_term_ids_);
-    basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].SetInt(SINDI_V2_TERM_LAYOUT_VERSION);
+    basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].SetInt(
+        GetNumberRemoved() > 0 ? SINDI_V2_DELETION_LAYOUT_VERSION : SINDI_V2_TERM_LAYOUT_VERSION);
     basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].SetString(SINDI_V2_TERM_LAYOUT_KIND);
     if (metadata_filter_.HasHostMetadata()) {
         basic_info[SINDI_HAS_HOST_METADATA_KEY].SetBool(true);
@@ -1863,7 +2107,7 @@ SINDIV2::collect_streaming_header() const {
 
 void
 SINDIV2::serialize_streaming_term_layout(StreamWriter& writer) const {
-    StreamWriter::WriteObj(writer, cur_element_count_);
+    StreamWriter::WriteObj(writer, cur_element_count_.load());
     if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8) {
         StreamWriter::WriteObj(writer, quantization_params_->min_val);
         StreamWriter::WriteObj(writer, quantization_params_->max_val);
@@ -1882,7 +2126,7 @@ SINDIV2::serialize_streaming_body(StreamWriter& writer) const {
     write_block(StreamSerializationTag::SINDI_V2_TERM_LAYOUT,
                 [this](StreamWriter& block) { this->serialize_streaming_term_layout(block); });
     write_block(StreamSerializationTag::LABEL_TABLE,
-                [this](StreamWriter& block) { label_table_->Serialize(block); });
+                [this](StreamWriter& block) { serialize_labels(block); });
     if (use_reorder_) {
         write_block(StreamSerializationTag::SINDI_RERANK_INDEX,
                     [this](StreamWriter& block) { rerank_flat_->Serialize(block); });
@@ -1907,7 +2151,9 @@ SINDIV2::serialize_streaming_body(StreamWriter& writer) const {
 
 void
 SINDIV2::deserialize_streaming_term_layout(StreamReader& reader) {
-    StreamReader::ReadObj(reader, cur_element_count_);
+    int64_t count = 0;
+    StreamReader::ReadObj(reader, count);
+    cur_element_count_ = count;
     CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
         cur_element_count_ > 0 &&
             static_cast<uint64_t>(cur_element_count_) <= std::numeric_limits<InnerIdType>::max(),
@@ -1964,10 +2210,12 @@ void
 SINDIV2::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) {
     std::scoped_lock lock(this->global_mutex_);
     const auto basic_info = metadata->Get(BASIC_INFO);
-    CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
-        basic_info.Contains(SINDI_V2_TERM_LAYOUT_VERSION_KEY) &&
-            basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].GetInt() == SINDI_V2_TERM_LAYOUT_VERSION,
-        "unsupported SINDI_V2 streaming term layout version");
+    if (metadata->Get("index_name").IsString() &&
+        metadata->Get("index_name").GetString() == INDEX_SINDI) {
+        import_legacy(reader, metadata, true);
+        return;
+    }
+    const bool has_deletions = has_deletion_layout(basic_info);
     CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
         basic_info.Contains(SINDI_V2_TERM_LAYOUT_KIND_KEY) &&
             basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].GetString() == SINDI_V2_TERM_LAYOUT_KIND,
@@ -2028,9 +2276,10 @@ SINDIV2::read_streaming_body(StreamReader& reader, const MetadataPtr& metadata) 
                 break;
             case StreamSerializationTag::LABEL_TABLE:
                 CHECK_ARGUMENT(!loaded_labels, "duplicate SINDI_V2 streaming label block");
-                ReadSeekableBlockPayload(block_reader, block_header, [this](StreamReader& block) {
-                    label_table_->Deserialize(block);
-                });
+                ReadSeekableBlockPayload(
+                    block_reader, block_header, [this, has_deletions](StreamReader& block) {
+                        deserialize_labels(block, has_deletions);
+                    });
                 loaded_labels = true;
                 break;
             case StreamSerializationTag::SINDI_RERANK_INDEX:
@@ -2157,7 +2406,7 @@ SINDIV2::Serialize(StreamWriter& writer) const {
         }
     }
 
-    StreamWriter::WriteObj(writer, cur_element_count_);
+    StreamWriter::WriteObj(writer, cur_element_count_.load());
     if (sparse_value_quant_type_ == SparseValueQuantizationType::SQ8) {
         StreamWriter::WriteObj(writer, quantization_params_->min_val);
         StreamWriter::WriteObj(writer, quantization_params_->max_val);
@@ -2174,7 +2423,7 @@ SINDIV2::Serialize(StreamWriter& writer) const {
         extra_infos_->Serialize(writer);
     }
 
-    label_table_->Serialize(writer);
+    serialize_labels(writer);
 
     if (remap_term_ids_ && term_id_mapper_) {
         term_id_mapper_->Serialize(writer);
@@ -2195,7 +2444,8 @@ SINDIV2::Serialize(StreamWriter& writer) const {
     jsonify_basic_info["data_type"].SetInt(static_cast<int64_t>(data_type_));
     jsonify_basic_info[DIM].SetInt(static_cast<int64_t>(dim_));
     jsonify_basic_info["metric"].SetInt(static_cast<int64_t>(metric_));
-    jsonify_basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].SetInt(SINDI_V2_TERM_LAYOUT_VERSION);
+    jsonify_basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].SetInt(
+        GetNumberRemoved() > 0 ? SINDI_V2_DELETION_LAYOUT_VERSION : SINDI_V2_TERM_LAYOUT_VERSION);
     jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].SetString(SINDI_V2_TERM_LAYOUT_KIND);
     if (metadata_filter_.HasHostMetadata()) {
         jsonify_basic_info[SINDI_HAS_HOST_METADATA_KEY].SetBool(true);
@@ -2234,7 +2484,8 @@ SINDIV2::Deserialize(const BinarySet& binary_set) {
         return;
     }
 
-    auto binary = binary_set.Get(this->GetName());
+    const auto* const other = GetName() == INDEX_SINDI ? INDEX_SINDI_V2 : INDEX_SINDI;
+    auto binary = binary_set.Get(binary_set.Contains(GetName()) ? GetName() : other);
     auto reader_holder = std::make_shared<BinaryReader>(binary);
     auto func = [reader_holder](uint64_t offset, uint64_t len, void* dest) {
         reader_holder->Read(offset, len, dest);
@@ -2265,17 +2516,28 @@ SINDIV2::Deserialize(StreamReader& reader) {
 
     const auto serialized_base_offset = reader.GetCursor();
     auto footer = Footer::Parse(reader);
+    if (!footer && !immutable_enabled_) {
+        reader.Seek(serialized_base_offset);
+        import_legacy(reader);
+        return;
+    }
     CHECK_ARGUMENT(footer != nullptr, "SINDI_V2 footer is required");
     auto metadata = footer->GetMetadata();
     if (metadata->EmptyIndex()) {
         return;
     }
     JsonType jsonify_basic_info = metadata->Get("basic_info");
-    CHECK_ARGUMENT(jsonify_basic_info.Contains(SINDI_V2_TERM_LAYOUT_VERSION_KEY),
-                   "SINDI_V2 term layout version is missing");
-    CHECK_ARGUMENT(jsonify_basic_info[SINDI_V2_TERM_LAYOUT_VERSION_KEY].GetInt() ==
-                       SINDI_V2_TERM_LAYOUT_VERSION,
-                   "unsupported SINDI_V2 term layout version");
+    if (!jsonify_basic_info.Contains(SINDI_V2_TERM_LAYOUT_KIND_KEY) &&
+        !jsonify_basic_info.Contains(SINDI_V2_TERM_LAYOUT_VERSION_KEY) &&
+        (jsonify_basic_info.Contains(SINDI_POSTING_LIST_FORMAT_VERSION_KEY) ||
+         jsonify_basic_info.Contains(SINDI_RERANK_FLAT_FORMAT_KEY) ||
+         (jsonify_basic_info.Contains(INDEX_PARAM) &&
+          is_legacy_window_parameter(jsonify_basic_info[INDEX_PARAM])))) {
+        reader.Seek(serialized_base_offset);
+        import_legacy(reader, metadata);
+        return;
+    }
+    const bool has_deletions = has_deletion_layout(jsonify_basic_info);
     CHECK_ARGUMENT(jsonify_basic_info.Contains(SINDI_V2_TERM_LAYOUT_KIND_KEY) &&
                        jsonify_basic_info[SINDI_V2_TERM_LAYOUT_KIND_KEY].GetString() ==
                            SINDI_V2_TERM_LAYOUT_KIND,
@@ -2303,7 +2565,9 @@ SINDIV2::Deserialize(StreamReader& reader) {
     }
 
     reader.Seek(serialized_base_offset);
-    StreamReader::ReadObj(reader, cur_element_count_);
+    int64_t count = 0;
+    StreamReader::ReadObj(reader, count);
+    cur_element_count_ = count;
     CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
         cur_element_count_ >= 0 &&
             static_cast<uint64_t>(cur_element_count_) <= std::numeric_limits<InnerIdType>::max(),
@@ -2375,7 +2639,7 @@ SINDIV2::Deserialize(StreamReader& reader) {
                        "SINDI_V2 extra-info width does not match index configuration");
     }
 
-    label_table_->Deserialize(reader);
+    deserialize_labels(reader, has_deletions);
     CHECK_ARGUMENT(label_table_->GetTotalCount() == cur_element_count_,
                    "SINDI_V2 label count does not match element count");
 
@@ -2397,8 +2661,8 @@ std::pair<int64_t, int64_t>
 SINDIV2::GetMinAndMaxId() const {
     int64_t min_id = INT64_MAX;
     int64_t max_id = INT64_MIN;
-    std::shared_lock<std::shared_mutex> lock(this->label_lookup_mutex_);
-    if (this->cur_element_count_ == 0) {
+    std::shared_lock lock(global_mutex_);
+    if (GetNumElements() == 0) {
         throw VsagException(ErrorType::INTERNAL_ERROR, "Label map size is zero");
     }
     for (int i = 0; i < this->cur_element_count_; ++i) {
@@ -2415,8 +2679,21 @@ SINDIV2::GetMinAndMaxId() const {
 uint64_t
 SINDIV2::EstimateMemory(uint64_t num_elements) const {
     uint64_t mem = 0;
-    mem += sizeof(SINDIV2);
-    mem += (term_id_limit_ + 1) * sizeof(DiskTermEntry);
+    const bool legacy = GetIndexType() == IndexType::SINDI;
+    if (legacy) {
+        mem += sizeof(std::vector<float>) * 2 * term_id_limit_;
+        if (remap_term_ids_) {
+            mem += static_cast<uint64_t>(term_id_limit_) * TERM_ID_MAPPER_ENTRY_MEMORY_BYTES;
+        }
+    } else {
+        mem += sizeof(SINDIV2);
+        mem += (static_cast<uint64_t>(term_id_limit_) + 1) * sizeof(DiskTermEntry);
+    }
+    if (param_->term_io_parameter->GetTypeName() == IO_TYPE_VALUE_MEMORY_IO) {
+        const auto postings = static_cast<uint64_t>(avg_doc_term_length_) * num_elements;
+        mem += postings * (sizeof(uint16_t) +
+                           sindi_datacell_utils::GetValueCodeSize(sparse_value_quant_type_));
+    }
     mem += 2 * sizeof(int64_t) * num_elements;
     if (rerank_flat_ != nullptr) {
         const uint64_t total_sparse_values =
@@ -2455,7 +2732,7 @@ SINDIV2::EstimateMemory(uint64_t num_elements) const {
             if (param_->rerank_io_parameter != nullptr &&
                 (param_->rerank_io_parameter->GetTypeName() == IO_TYPE_VALUE_MEMORY_IO ||
                  param_->rerank_io_parameter->GetTypeName() == IO_TYPE_VALUE_BLOCK_MEMORY_IO)) {
-                mem += block_memory_ceil(rerank_payload_bytes);
+                mem += legacy ? rerank_payload_bytes : block_memory_ceil(rerank_payload_bytes);
             }
         }
     }
@@ -2463,7 +2740,9 @@ SINDIV2::EstimateMemory(uint64_t num_elements) const {
         // The default extra-info block keeps every record in block memory.
         mem += block_memory_ceil(static_cast<uint64_t>(extra_info_size_) * num_elements);
     }
-    mem += sizeof(QuantizationParams);
+    if (!legacy) {
+        mem += sizeof(QuantizationParams);
+    }
     return mem;
 }
 
@@ -2652,15 +2931,22 @@ SINDIV2::InitFeatures() {
         IndexFeature::SUPPORT_CAL_DISTANCE_BY_ID,
         IndexFeature::SUPPORT_GET_RAW_VECTOR_BY_IDS,
         IndexFeature::SUPPORT_SEARCH_CONCURRENT,
+        IndexFeature::SUPPORT_DELETE_BY_ID,
+        IndexFeature::SUPPORT_UPDATE_ID_CONCURRENT,
         IndexFeature::SUPPORT_METRIC_TYPE_INNER_PRODUCT,
     });
     this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_BATCH_CALC_DISTANCE_BY_ID);
     if (this->extra_infos_ != nullptr) {
         this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_GET_EXTRA_INFO_BY_ID);
     }
+    if (rerank_type_ != SPARSE_RERANK_TYPE_DMQ8) {
+        this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_UPDATE_VECTOR_CONCURRENT);
+    }
     if (not immutable_enabled_ && rerank_type_ != SPARSE_RERANK_TYPE_DMQ8 &&
         param_->term_io_parameter->GetTypeName() == IO_TYPE_VALUE_MEMORY_IO) {
         this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_ADD_AFTER_BUILD);
+        this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_ADD_CONCURRENT);
+        this->index_feature_list_->SetFeature(IndexFeature::SUPPORT_ADD_SEARCH_CONCURRENT);
     }
 }
 
@@ -2732,24 +3018,26 @@ SINDIV2::remap_sparse_vector_for_query(const SparseVector& input,
 
 SparseVector
 SINDIV2::remap_sparse_vector_for_build(const SparseVector& input, Vector<uint32_t>& tmp_ids) {
-    tmp_ids.clear();
-    tmp_ids.reserve(input.len_);
-    for (uint32_t index = 0; index < input.len_; ++index) {
-        if (not term_id_mapper_->TryMap(input.ids_[index]).has_value()) {
-            tmp_ids.push_back(input.ids_[index]);
+    // Historical unpruned builds keep mappings made before a vocabulary overflow.
+    if (doc_prune_ratio_ != 0.F || GetIndexType() != IndexType::SINDI) {
+        tmp_ids.clear();
+        tmp_ids.reserve(input.len_);
+        for (uint32_t index = 0; index < input.len_; ++index) {
+            if (not term_id_mapper_->TryMap(input.ids_[index]).has_value()) {
+                tmp_ids.push_back(input.ids_[index]);
+            }
         }
+        std::sort(tmp_ids.begin(), tmp_ids.end());
+        tmp_ids.erase(std::unique(tmp_ids.begin(), tmp_ids.end()), tmp_ids.end());
+        CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
+            term_id_mapper_->Size() <= term_id_limit_ &&
+                tmp_ids.size() <= static_cast<uint64_t>(term_id_limit_ - term_id_mapper_->Size()),
+            fmt::format("term id mapper is full: mapper size ({}) + new terms ({}) exceeds "
+                        "term_id_limit ({})",
+                        term_id_mapper_->Size(),
+                        tmp_ids.size(),
+                        term_id_limit_));
     }
-    std::sort(tmp_ids.begin(), tmp_ids.end());
-    tmp_ids.erase(std::unique(tmp_ids.begin(), tmp_ids.end()), tmp_ids.end());
-    CHECK_ARGUMENT(  // NOLINT(readability-simplify-boolean-expr)
-        term_id_mapper_->Size() <= term_id_limit_ &&
-            tmp_ids.size() <= static_cast<uint64_t>(term_id_limit_ - term_id_mapper_->Size()),
-        fmt::format("term id mapper is full: mapper size ({}) + new terms ({}) exceeds "
-                    "term_id_limit ({})",
-                    term_id_mapper_->Size(),
-                    tmp_ids.size(),
-                    term_id_limit_));
-
     tmp_ids.resize(input.len_);
     for (uint32_t i = 0; i < input.len_; ++i) {
         tmp_ids[i] = term_id_mapper_->Map(input.ids_[i]);

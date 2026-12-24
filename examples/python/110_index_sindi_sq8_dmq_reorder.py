@@ -13,9 +13,9 @@
 #  limitations under the License.
 
 """
-SINDI SQ8 (quantized posting-list) + DMQ8 reorder example.
+SINDI_V2 SQ8 (quantized posting-list) + DMQ8 reorder example.
 
-This example demonstrates how to build and search a SINDI index with:
+This example demonstrates how to build and search a SINDI_V2 index with:
   - SQ8 quantization enabled for posting-list storage (use_quantization: true)
   - DMQ8 reorder enabled for high-precision distance computation (rerank_type: "dmq8")
 
@@ -88,7 +88,7 @@ def convert_to_csr(vectors_with_metadata):
 
 def sindi_sq8_dmq8_reorder_test():
     """
-    Build SINDI index with SQ8 posting-list quantization and DMQ8 reorder.
+    Build SINDI_V2 index with SQ8 posting-list quantization and DMQ8 reorder.
 
     The configuration enables:
       - "use_quantization": true  -> SQ8 quantization on posting values
@@ -113,6 +113,7 @@ def sindi_sq8_dmq8_reorder_test():
             "dim": 128,
             "metric_type": "ip",
             "index_param": {
+                "term_io": {"type": "memory_io"},
                 "use_quantization": True,  # Enable SQ8 quantization on posting values
                 "use_reorder": True,       # Enable reranking phase
                 "rerank_type": "dmq8",     # Use the 8-bit DMQ backend
@@ -122,16 +123,16 @@ def sindi_sq8_dmq8_reorder_test():
         }
     )
 
-    index = pyvsag.Index("sindi", index_params)
+    index = pyvsag.Index("sindi_v2", index_params)
 
-    print("[build] Creating SINDI index with SQ8 + DMQ8 reorder configuration...")
+    print("[build] Creating SINDI_V2 index with SQ8 + DMQ8 reorder configuration...")
     index.build(index_pointers=index_pointers, indices=indices, values=values, ids=ids)
     print("[build] Index created successfully")
 
     # Search with reorder parameters
     search_params = json.dumps(
         {
-            "sindi": {
+            "sindi_v2": {
                 "query_prune_ratio": 0.2,  # Prune 20% of least-relevant query terms
                 # Prune the lowest-value 10%, capped by the per-window share of 100,000 postings.
                 "term_prune_ratio": 0.1, "term_retain_threshold": 100000,
@@ -141,7 +142,7 @@ def sindi_sq8_dmq8_reorder_test():
     )
 
     recall = cal_recall(index, index_pointers, indices, values, ids, 1, search_params)
-    print(f"[search] SINDI SQ8 + DMQ8 recall@1: {recall:.4f}")
+    print(f"[search] SINDI_V2 SQ8 + DMQ8 recall@1: {recall:.4f}")
 
     # Save and reload
     filename = "./python_example_sindi_sq8_dmq8.index"
@@ -150,11 +151,11 @@ def sindi_sq8_dmq8_reorder_test():
 
     # Deserialize and test again
     print("[load] Loading index from disk...")
-    index = pyvsag.Index("sindi", index_params)
+    index = pyvsag.Index("sindi_v2", index_params)
     index.load(filename)
 
     recall = cal_recall(index, index_pointers, indices, values, ids, 1, search_params)
-    print(f"[deserialize] SINDI SQ8 + DMQ8 recall@1: {recall:.4f}")
+    print(f"[deserialize] SINDI_V2 SQ8 + DMQ8 recall@1: {recall:.4f}")
 
     print("\nConfiguration summary:")
     print("  - use_quantization: true  (SQ8 posting-list storage)")

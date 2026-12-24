@@ -16,13 +16,13 @@ SINDI_V2 is VSAG's default sparse-vector inverted index for lexical BM25 and lea
 | Supported `dtype` | `sparse` (top-level `dim` is optional and defaults to `4096`) |
 | Supported `metric_type` | `ip` (`distance = 1 - inner_product`) |
 | Storage & reranking | Postings: `fp32`, `fp16`, or `sq8` (`use_quantization`); Rerank (`use_reorder: true`): `fp32`, `fp16`, or `dmq8` |
-| Operations | `Build`, `Add` (mutable in-memory `term_io` without `dmq8`), `UpdateId`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `EstimateMemory`, `SetImmutable` |
-| Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (term-first format; not interchangeable with `"sindi"`) |
+| Operations | `Build`, `Add` (mutable in-memory `term_io` without `dmq8`), `Remove`, `UpdateId`, `UpdateVector`, `GetStats`, `AnalyzeIndexBySearch`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `EstimateMemory`, `SetImmutable` |
+| Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (supports one-way SINDI import) |
 
 ## When to choose
 
 - **Choose SINDI_V2** for all new sparse term-weight collections, whether fully resident in RAM (`"term_io": {"type": "memory_io"}`) or offloading postings and forward rerank records to SSD (`buffer_io`, `mmap_io`, `async_io`, `reader_io`).
-- **Choose [SINDI (Legacy)](sindi.md)** (`"sindi"`, `[Legacy]`) only when loading pre-existing window-first `"sindi"` snapshots without re-indexing.
+- Keep [SINDI](sindi.md) if the application still needs to write window-first snapshots.
 - **Choose [HGraph](hgraph.md) or [IVF](ivf.md)** for dense single-vector embeddings, or **[SIMQ](simq.md)** for multi-vector token sets scored with MaxSim.
 
 ## Quick start
@@ -172,7 +172,7 @@ Place SINDI_V2 options inside `index_param`. Top-level `dtype` must be `"sparse"
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `use_quantization` | bool or string | `false` | Posting value encoding: `false` stores `fp32`, `true` stores 8-bit `sq8`, and `"fp16"` stores half precision. |
+| `use_quantization` | bool or string | `false` | Posting value encoding: `false` stores `fp32`, `true` stores 8-bit `sq8`, and `"fp16"` stores half precision.  The strings `"fp32"` and `"sq8"` are also accepted. |
 | `use_reorder` | bool | `false` | Retain a forward document store to rescore coarse candidates with exact or `dmq8` inner products. |
 | `rerank_type` | string | `"fp32"` | Forward rerank encoding (`use_reorder: true` required for non-`"fp32"`): `"fp32"`, `"fp16"`, or `"dmq8"`. |
 | `dmq_shared_codebook_threshold` | uint32 | `1024` | Posting-frequency floor below which terms share one DMQ codebook (`rerank_type: "dmq8"` only). |
@@ -264,11 +264,33 @@ vsag::IndexPtr CreateParallelSindiV2(const std::string& build_params) {
 
 SINDI_V2 partitions documents into fixed-size windows of `window_size` internal IDs so window-local accumulation buffers fit in CPU cache, while serializing each term's payload contiguously across its non-empty windows (`{window_id, posting_count}[]`, local document IDs, and encoded weights). At query time, SINDI_V2 optionally drops low-mass query terms (`query_prune_ratio`), loads postings only for the retained query terms from memory or disk, and accumulates partial inner products window by window into an `n_candidate` coarse heap. When `use_reorder: true` is configured, it fetches the top `n_candidate` documents from `rerank_io`, evaluates higher-precision `1 - inner_product` distances, and returns the top `k` results.
 
+## Migrating from SINDI
+
+`Factory::CreateIndex("sindi", ...)` and automatically loaded SINDI snapshots run on V2 while preserving the `SINDI` type and legacy statistics. This entry point keeps writing window-first snapshots until there are tombstones. A save with tombstones uses layout version 3 and changes the BinarySet key and streaming index name to `"sindi_v2"`. Older readers cannot open the upgraded snapshot.
+
+Mutable snapshots without footers lack self-describing parameters. Create the index with matching build settings before loading them. Detection is automatic, including when `deserialize_without_footer` is unset. Immutable layouts require their original format metadata.
+
+1. Keep the original snapshot. Create a `"sindi_v2"` index with the original build settings and add `"term_io": {"type":"memory_io"}` under `index_param`. Keep the default `block_memory_io` rerank storage. Match window size, quantization, remapping and `immutable`.
+2. Call `Deserialize` on that instance for a BinarySet, ReaderSet or input stream. Use `DeserializeStreaming` for streaming snapshots. Calling `Index::Load` directly preserves the original index type.
+3. Legacy snapshots omit logical deletions. Restore deletions from application records and verify live IDs, results and recall before saving the V2 snapshot to a new location. Rebuild from live data if the deleted set is unknown.
+
+Sparse inner-product distances can be negative because the distance is `1 - inner_product`. `RangeSearch` accepts finite negative radii.
+
+The `"sindi"` search key preserves legacy behavior for `n_candidate: 0` (use k) and returns no matches if remapping drops all query terms. The `"sindi_v2"` key takes precedence when both are present. Parallel strategy statistics use `sindi_v2_strategy`.
+
+## Diagnostics
+
+`GetStats()` reports physical, live and deleted rows, windows and posting distributions. Structural counts include retained tombstones. Quality samples cover live rows only. `AnalyzeIndexBySearch` accepts a sparse query batch and reports latency, result count, estimated postings scanned, recall, pruning and quantization errors, and recall before and after reranking. Filtered, threshold and range requests report actual latency and result counts and skip comparisons with unfiltered ground truth.
+
+Add `"analyze": {"base_path":"base.csr","save_groundtruth_path":"gt.bin"}` at the search root to generate ground truth. Supply CSR rows in physical insertion order including deleted rows. Reuse matching queries and live labels with `groundtruth_path`. Without a base file, FP32 reranking provides an exact reference and FP16 or DMQ8 provides an approximate one. See `_analysis.skipped` for unavailable metrics.
+
+When generating ground truth, `doc_prune_recall` compares top-k before and after document pruning. `quantization_recall` measures SQ8 candidate coverage without query pruning. With a supplied ground truth file, the former uses the legacy candidate coverage estimate identified by `doc_prune_recall_reference`. Use an offline sample because generating ground truth scans live documents for each query.
+
 ## Constraints and pitfalls
 
-- **Snapshots are format-specific**: `"sindi_v2"` (term-first) and `"sindi"` (window-first) binary streams are incompatible; never load one factory's snapshot into the other.
+- New snapshots require a V2 reader. Upgrade all readers before enabling removal, as snapshots with deleted rows use layout version 3.
 - **Override `term_io` when building directly**: `"term_io"` defaults to read-only `{"type": "reader_io"}` for external reader binding. Set `"term_io": {"type": "memory_io"}` for in-memory builds, or configure `"buffer_io"`, `"mmap_io"`, or `"async_io"` with `"file_path"` for disk-backed builds.
-- **No `Remove` or `UpdateVector`**: SINDI_V2 throws `UNSUPPORTED_INDEX_OPERATION` on `Remove` and `UpdateVector`. Incremental `Add` requires `immutable: false`, `term_io: {"type": "memory_io"}`, and `rerank_type` other than `"dmq8"`; exclude deleted IDs at query time via a `Filter` or `Bitset`.
+- `Remove` supports `MARK_REMOVE` only. As in SINDI, `UpdateVector` checks compatibility without changing postings or rerank vectors. DMQ8 reranking does not support this check. Incremental writes require a mutable memory index without DMQ8 reranking.
 - **Term ID bounds**: when `remap_term_ids: false`, every input term ID must be `<= term_id_limit`; enable `remap_term_ids: true` when external vocabularies have wide or sparse `uint32` IDs.
 - **Negative distances are expected**: because distance is `1 - inner_product`, unnormalized BM25 or SPLADE vectors with `inner_product > 1.0` produce negative distances (smaller / more negative means closer).
 

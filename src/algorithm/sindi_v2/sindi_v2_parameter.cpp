@@ -137,11 +137,18 @@ SINDIV2Parameter::FromJson(const JsonType& json) {
     if (json.Contains(USE_QUANTIZATION)) {
         const auto quantization = json[USE_QUANTIZATION];
         if (quantization.IsString()) {
-            CHECK_ARGUMENT(quantization.GetString() == QUANTIZATION_TYPE_VALUE_FP16,
-                           "use_quantization must be false, true, or fp16");
-            sparse_value_quant_type = SparseValueQuantizationType::FP16;
+            const auto type = quantization.GetString();
+            if (type == QUANTIZATION_TYPE_VALUE_SQ8) {
+                sparse_value_quant_type = SparseValueQuantizationType::SQ8;
+            } else if (type == QUANTIZATION_TYPE_VALUE_FP16) {
+                sparse_value_quant_type = SparseValueQuantizationType::FP16;
+            } else {
+                CHECK_ARGUMENT(type == QUANTIZATION_TYPE_VALUE_FP32,
+                               "use_quantization must be a boolean, fp32, sq8, or fp16");
+            }
         } else {
-            CHECK_ARGUMENT(quantization.IsBool(), "use_quantization must be false, true, or fp16");
+            CHECK_ARGUMENT(quantization.IsBool(),
+                           "use_quantization must be a boolean, fp32, sq8, or fp16");
             if (quantization.GetBool()) {
                 sparse_value_quant_type = SparseValueQuantizationType::SQ8;
             }
@@ -168,6 +175,10 @@ SINDIV2Parameter::FromJson(const JsonType& json) {
         avg_doc_term_length = DEFAULT_AVG_DOC_TERM_LENGTH;
     }
 
+    deserialize_without_footer = json.Contains(SPARSE_DESERIALIZE_WITHOUT_FOOTER) &&
+                                 json[SPARSE_DESERIALIZE_WITHOUT_FOOTER].GetBool();
+    deserialize_without_buffer = json.Contains(SPARSE_DESERIALIZE_WITHOUT_BUFFER) &&
+                                 json[SPARSE_DESERIALIZE_WITHOUT_BUFFER].GetBool();
     if (json.Contains(SPARSE_REMAP_TERM_IDS)) {
         remap_term_ids = json[SPARSE_REMAP_TERM_IDS].GetBool();
     }
@@ -365,9 +376,16 @@ SINDIV2Parameter::CheckCompatibility(const vsag::ParamPtr& other) const {
 
 void
 SINDIV2SearchParameter::FromJson(const JsonType& json) {
-    CHECK_ARGUMENT(json.Contains(INDEX_SINDI_V2),
+    CHECK_ARGUMENT(json.Contains(INDEX_SINDI_V2) || json.Contains(INDEX_SINDI),
                    fmt::format("parameters must contain {}", INDEX_SINDI_V2));
-    const auto search_json = json[INDEX_SINDI_V2];
+    legacy_search = !json.Contains(INDEX_SINDI_V2);
+    const auto search_json = json[legacy_search ? INDEX_SINDI : INDEX_SINDI_V2];
+    if (legacy_search) {
+        const bool supported_parameters = !search_json.Contains("worker_n_candidate") &&
+                                          !search_json.Contains("filter_callback_limit_weight") &&
+                                          !search_json.Contains("window_scheduler");
+        CHECK_ARGUMENT(supported_parameters, "unsupported SINDI execution parameter");
+    }
 
     // Parse common search parameters (timeout_ms, factor, etc.)
     IndexSearchParameter::FromJson(search_json);
@@ -456,18 +474,19 @@ SINDIV2SearchParameter::FromJson(const JsonType& json) {
 JsonType
 SINDIV2SearchParameter::ToJson() const {
     JsonType json;
-    json[INDEX_SINDI_V2].SetJson(JsonType());
-    json[INDEX_SINDI_V2][SPARSE_QUERY_PRUNE_RATIO].SetFloat(query_prune_ratio);
-    json[INDEX_SINDI_V2][SPARSE_N_CANDIDATE].SetInt(n_candidate);
-    json[INDEX_SINDI_V2][SPARSE_FILTER_CALLBACK_LIMIT].SetUint64(filter_callback_limit);
-    json[INDEX_SINDI_V2][SPARSE_TERM_PRUNE_RATIO].SetFloat(term_prune_ratio);
-    json[INDEX_SINDI_V2][SPARSE_TERM_RETAIN_THRESHOLD].SetUint64(term_retain_threshold);
-    json[INDEX_SINDI_V2]["window_parallelism"].SetUint64(window_parallelism);
-    json[INDEX_SINDI_V2]["parallel_n_candidate_ratio"].SetDouble(parallel_n_candidate_ratio);
-    json[INDEX_SINDI_V2]["parallel_rerank_reads"].SetBool(parallel_rerank_reads);
-    json[INDEX_SINDI_V2]["profile_search"].SetBool(profile_search);
-    json[INDEX_SINDI_V2]["diagnose_search"].SetBool(diagnose_search);
-    json[INDEX_SINDI_V2]["profile_cpu"].SetBool(profile_cpu);
+    const auto* const key = legacy_search ? INDEX_SINDI : INDEX_SINDI_V2;
+    json[key].SetJson(JsonType());
+    json[key][SPARSE_QUERY_PRUNE_RATIO].SetFloat(query_prune_ratio);
+    json[key][SPARSE_N_CANDIDATE].SetInt(n_candidate);
+    json[key][SPARSE_FILTER_CALLBACK_LIMIT].SetUint64(filter_callback_limit);
+    json[key][SPARSE_TERM_PRUNE_RATIO].SetFloat(term_prune_ratio);
+    json[key][SPARSE_TERM_RETAIN_THRESHOLD].SetUint64(term_retain_threshold);
+    json[key]["window_parallelism"].SetUint64(window_parallelism);
+    json[key]["parallel_n_candidate_ratio"].SetDouble(parallel_n_candidate_ratio);
+    json[key]["parallel_rerank_reads"].SetBool(parallel_rerank_reads);
+    json[key]["profile_search"].SetBool(profile_search);
+    json[key]["diagnose_search"].SetBool(diagnose_search);
+    json[key]["profile_cpu"].SetBool(profile_cpu);
     return json;
 }
 

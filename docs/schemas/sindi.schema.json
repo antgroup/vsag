@@ -105,7 +105,7 @@
           "type": "boolean",
           "default": false,
           "deprecated": true,
-          "description": "Skip trailing footer detection when loading pre-footer legacy snapshots.",
+          "description": "Accepted for compatibility. Mutable legacy snapshots without footers are detected automatically.",
           "x-vsag-tier": 3
         },
         "deserialize_without_buffer": {

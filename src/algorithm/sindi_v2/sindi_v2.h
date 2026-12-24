@@ -15,6 +15,10 @@
 
 #pragma once
 
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
+
 #include "algorithm/inner_index_interface.h"
 #include "algorithm/sindi/term_id_mapper.h"
 #include "algorithm/sindi_metadata_filter.h"
@@ -53,6 +57,18 @@ public:
         return "sindi_v2";
     }
 
+    friend class SINDIAnalyzer;
+    friend class SINDI;
+#ifdef VSAG_SINDI_TEST_ACCESS
+    friend class SINDITestAccess;
+#endif
+
+    AnalyzerBasePtr
+    CreateAnalyzer(const AnalyzerParam& param) const override;
+
+    std::string
+    AnalyzeIndexBySearch(const SearchRequest& request) override;
+
     void
     InitFeatures() override;
 
@@ -67,6 +83,15 @@ public:
 
     std::vector<int64_t>
     Build(const DatasetPtr& base) override;
+
+    bool
+    UpdateId(int64_t old_id, int64_t new_id) override;
+
+    uint32_t
+    Remove(const std::vector<int64_t>& ids, RemoveMode mode) override;
+
+    DatasetPtr
+    ExportIDs() const override;
 
     bool
     UpdateVector(int64_t id, const DatasetPtr& new_base, bool force_update = false) override;
@@ -94,6 +119,15 @@ public:
                 const FilterPtr& filter,
                 int64_t limited_size = -1) const override;
 
+    BinarySet
+    Serialize() const override;
+
+    void
+    SerializeStreaming(std::ostream& out_stream) const override;
+
+    void
+    Deserialize(const ReaderSet& readers) override;
+
     void
     Serialize(StreamWriter& writer) const override;
 
@@ -118,7 +152,13 @@ public:
 
     int64_t
     GetNumElements() const override {
-        return cur_element_count_;
+        const auto deleted = delete_count_.load();
+        return cur_element_count_.load() - deleted;
+    }
+
+    int64_t
+    GetNumberRemoved() const override {
+        return delete_count_.load();
     }
 
     [[nodiscard]] uint64_t
@@ -179,7 +219,8 @@ private:
                SindiV2SearchProfile::Clock::time_point entry_time) const;
 
     bool
-    UseTermListsHeapInsert(const SINDIV2SearchParameter& search_param) const;
+    UseTermListsHeapInsert(const SINDIV2SearchParameter& search_param,
+                           const std::optional<float>& threshold = std::nullopt) const;
 
     void
     AttachReasoningReport(const DatasetPtr& dataset_results, ReasoningContext* reasoning_ctx) const;
@@ -231,7 +272,7 @@ private:
                                            Vector<float>& pruned_vals) const;
 
     Vector<uint8_t>
-    init_quantization_params_from_pruned_vectors(const DatasetPtr& base);
+    init_quantization_params(const DatasetPtr& base);
 
     SparseVector
     remap_sparse_vector_for_build(const SparseVector& input, Vector<uint32_t>& tmp_ids);
@@ -240,6 +281,9 @@ private:
     remap_sparse_vector_for_query(const SparseVector& input,
                                   Vector<uint32_t>& tmp_ids,
                                   Vector<float>& tmp_vals) const;
+
+    std::vector<int64_t>
+    add(const DatasetPtr& base);
 
     std::vector<int64_t>
     build_immutable(const DatasetPtr& base);
@@ -281,6 +325,29 @@ private:
     deserialize_streaming_term_layout(StreamReader& reader);
 
 private:
+    void
+    serialize_labels(StreamWriter& writer) const;
+
+    void
+    deserialize_labels(StreamReader& reader, bool has_deletions);
+
+    void
+    import_legacy(StreamReader& reader,
+                  const MetadataPtr& metadata = nullptr,
+                  bool streaming = false);
+
+    void
+    read_legacy_streaming_body(StreamReader& reader, const MetadataPtr& metadata);
+    void
+    read_legacy_body(StreamReader& reader, const MetadataPtr& footer);
+    void
+    read_legacy_windows(StreamReader& reader, bool postings_sorted);
+    SINDIParameter
+    legacy_parameters() const;
+
+    // Multi-pass serialization and analysis call locking helpers. Pin mutations across
+    // the passes without recursively acquiring the search lock.
+    mutable std::mutex mutation_mutex_;
     mutable std::shared_mutex global_mutex_;
 
     uint32_t term_id_limit_{0};
@@ -289,7 +356,8 @@ private:
     // Active search backend selected from mutable, immutable, or disk term storage.
     SindiSearchTermDataCellPtr term_datacell_;
 
-    int64_t cur_element_count_{0};
+    std::atomic<int64_t> cur_element_count_{0};
+    std::atomic<int64_t> delete_count_{0};
 
     bool use_reorder_{false};
     SparseValueQuantizationType sparse_value_quant_type_{SparseValueQuantizationType::FP32};

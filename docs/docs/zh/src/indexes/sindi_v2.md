@@ -16,13 +16,13 @@ SINDI_V2 是 VSAG 面向词法 BM25 与学习型稀疏表示（如 SPLADE、BGE-
 | 支持的 `dtype` | `sparse`（顶层 `dim` 可省略，默认 `4096`） |
 | 支持的 `metric_type` | `ip`（`distance = 1 - inner_product`） |
 | 存储与精排编码 | 倒排链：`fp32`、`fp16` 或 `sq8`（`use_quantization`）；精排（`use_reorder: true`）：`fp32`、`fp16` 或 `dmq8` |
-| 支持的操作 | `Build`、`Add`（可变内存 `term_io` 且非 `dmq8`）、`UpdateId`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone`、`EstimateMemory`、`SetImmutable` |
-| 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（term-first 格式，与旧版 `"sindi"` 不互通） |
+| 支持的操作 | `Build`、`Add`（可变内存 `term_io` 且非 `dmq8`）、`Remove`、`UpdateId`、`UpdateVector`、`GetStats`、`AnalyzeIndexBySearch`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`Clone`、`EstimateMemory`、`SetImmutable` |
+| 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（支持导入旧版 SINDI） |
 
 ## 适用场景与选型边界
 
 - **优先选择 SINDI_V2**：所有新建稀疏词项权重检索场景，无论全量常驻内存（`"term_io": {"type": "memory_io"}`）还是将倒排链与正排精排数据卸载至 SSD（`buffer_io`、`mmap_io`、`async_io`、`reader_io`）。
-- **改选 [SINDI（旧版）](sindi.md)**（`"sindi"`，`[Legacy]`）：仅在不重建索引的前提下加载存量 window-first `"sindi"` 快照时使用。
+- 需要继续写出旧格式时保留 [SINDI](sindi.md)。
 - **改选其他模态索引**：稠密单向量选 **[HGraph](hgraph.md)** 或 **[IVF](ivf.md)**；基于 MaxSim 打分的多向量集合选 **[SIMQ](simq.md)**。
 
 ## 快速示例
@@ -172,7 +172,7 @@ SINDI_V2 构建参数均位于 `index_param` 内。顶层 `dtype` 固定为 `"sp
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `use_quantization` | bool 或 string | `false` | 倒排权重编码：`false` 存 `fp32`，`true` 存 8 位 `sq8`，`"fp16"` 存半精度浮点。 |
+| `use_quantization` | bool 或 string | `false` | 倒排权重编码：`false` 存 `fp32`，`true` 存 8 位 `sq8`，`"fp16"` 存半精度浮点。  同时支持字符串 `"fp32"` 和 `"sq8"`。 |
 | `use_reorder` | bool | `false` | 保留正排文档存储，对粗排候选重新计算高精度或 `dmq8` 内积。 |
 | `rerank_type` | string | `"fp32"` | 正排精排编码（非 `"fp32"` 须开启 `use_reorder: true`）：`"fp32"`、`"fp16"` 或 `"dmq8"`。 |
 | `dmq_shared_codebook_threshold` | uint32 | `1024` | `rerank_type: "dmq8"` 下低频词项改用共享 DMQ 码本的倒排频次阈值。 |
@@ -264,11 +264,33 @@ vsag::IndexPtr CreateParallelSindiV2(const std::string& build_params) {
 
 SINDI_V2 按 `window_size` 个内部 ID 将文档切分为固定窗口，使单窗口累加数组能够常驻 CPU 缓存，同时在存储层按词项（term-first）连续组织该词项的所有非空窗口（`{window_id, posting_count}[]`、窗口内局部文档号及量化权重）。查询时，SINDI_V2 先按 `query_prune_ratio` 过滤查询尾部的低权重词项，仅从内存或磁盘后端读取保留词项的倒排链，并逐窗口将部分内积累加进容量为 `n_candidate` 的粗排候选堆。若开启了 `use_reorder: true`，检索最后会从 `rerank_io` 读取前 `n_candidate` 篇候选文档的正排记录，按高精度计算 `1 - inner_product` 并返回最终 `topk` 结果。
 
+## 从 SINDI 迁移
+
+`Factory::CreateIndex("sindi", ...)` 和从旧快照自动加载的索引均使用 V2 执行，保留 `SINDI` 类型及旧统计字段。无删除时该入口继续写出旧格式。首次保存含删除标记的索引时，BinarySet 键和流式索引名切换为 `"sindi_v2"`，布局版本为 3。旧程序无法读取升级后的快照。
+
+无 footer 的历史可变索引不包含自描述参数，需用匹配的构建参数显式创建实例。读取时自动识别，无需启用 `deserialize_without_footer`。不可变布局需要原始格式元数据。
+
+1. 保留旧快照。用旧版构建参数创建 `"sindi_v2"`，在 `index_param` 增加 `"term_io": {"type":"memory_io"}`，精排存储使用默认的 `block_memory_io`。保持窗口大小、量化、重映射和 `immutable` 等配置一致。
+2. 在该实例上调用 `Deserialize`（BinarySet、ReaderSet 或输入流），流式格式用 `DeserializeStreaming`。直接调用 `Index::Load` 仍会按快照中的索引类型加载。
+3. 旧快照没有保存逻辑删除标记。先从业务记录恢复删除状态，核对有效 ID、结果和召回率，再用 V2 序列化到新位置。无法核对时应从有效数据重建。
+
+稀疏内积距离为 `1 - inner_product`，可以为负。使用 `RangeSearch` 时可传有限的负半径。
+
+检索可以继续传 `"sindi"`。该键保留旧版 `n_candidate: 0` 取 k、重映射后查询词全部缺失时返回空结果等语义。同时提供两个键时优先使用 `"sindi_v2"`。并行策略统计使用 `sindi_v2_strategy`。
+
+## 诊断
+
+`GetStats()` 报告物理行数、有效行数、删除数、窗口与倒排链分布。结构指标包含尚未回收的记录，质量抽样只使用有效行。`AnalyzeIndexBySearch` 支持批量稀疏查询，输出耗时、结果数、预计扫描的倒排项数、召回率、裁剪与量化偏差、精排前后召回率。过滤、阈值或范围请求只报告实际搜索的结果数和耗时，不使用无过滤的全库真值。
+
+在搜索参数顶层添加 `"analyze": {"base_path":"base.csr","save_groundtruth_path":"gt.bin"}` 可生成真值。CSR 需按内部插入顺序包含每个物理行，包括已删除行。再次分析用 `groundtruth_path` 读取与当前有效标签和查询匹配的真值。未提供原始数据时，FP32 精排提供精确参考，FP16 和 DMQ8 提供近似参考。缺失指标的原因见 `_analysis.skipped`。
+
+使用原始向量生成真值时，`doc_prune_recall` 比较文档裁剪前后的 top-k，`quantization_recall` 衡量关闭查询裁剪后的 SQ8 候选覆盖率。直接加载真值时，前者沿用旧版候选覆盖率，并通过 `doc_prune_recall_reference` 标明。生成真值需要逐查询扫描有效文档，建议离线抽样分析。
+
 ## 约束与常见问题
 
-- **快照格式不可互换**：`"sindi_v2"`（term-first）与 `"sindi"`（window-first）的持久化格式不同，加载时必须与构建时的工厂名称严格一致。
+- 新写入的快照需要 V2 读取器。含删除标记的快照使用布局版本 3，升级所有读取器后再启用删除。
 - **直接构建需显式指定可写 `term_io`**：`"term_io"` 默认是供外部 Reader 挂载的只读 `{"type": "reader_io"}`；内存构建请设为 `{"type": "memory_io"}`，落盘构建请设为带 `"file_path"` 的 `"buffer_io"`、`"mmap_io"` 或 `"async_io"`。
-- **不支持 `Remove` 与 `UpdateVector`**：调用 `Remove` 或 `UpdateVector` 会返回 `UNSUPPORTED_INDEX_OPERATION`。增量 `Add` 仅在 `immutable: false`、`term_io: {"type": "memory_io"}` 且 `rerank_type` 非 `"dmq8"` 时可用；如需屏蔽已删除文档，请在检索侧传入 `Filter` 或 `Bitset`。
+- `Remove` 只支持逻辑删除（`MARK_REMOVE`）。`UpdateVector` 沿用旧版的向量兼容性检查，不改写倒排或精排向量，DMQ8 精排不支持此检查。增量写入需使用可变内存索引和非 DMQ8 精排。
 - **词项编号越界检查**：`remap_term_ids: false` 时，输入中的每个 term ID 都必须 `<= term_id_limit`；外部词表编号稀疏或跨度很大时请开启 `remap_term_ids: true`。
 - **距离出现负值属于正常现象**：由于距离定义为 `1 - inner_product`，未归一化的 BM25 或 SPLADE 向量在 `inner_product > 1.0` 时会返回负距离（数值越小 / 越负代表越相似）。
 

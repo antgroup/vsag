@@ -10,7 +10,7 @@ languages: cpp, python
 SINDI（**S**parse **IN**verted **D**ense **I**ndex）是 VSAG 早期的纯内存、按窗口优先组织的稀疏向量倒排索引（固定 `dtype: "sparse"`、`metric_type: "ip"`）。所有新建稀疏检索业务请直接使用 **[SINDI_V2](sindi_v2.md)**（`"sindi_v2"`）；`"sindi"` 仅保留用于兼容存量持久化快照。
 
 > [!IMPORTANT]
-> **`[Legacy]` — 新建稀疏索引请一律使用 [SINDI_V2](sindi_v2.md)（`"sindi_v2"`）。** 无论人工开发还是 AI 编程助手，默认均应选用 `"sindi_v2"`：它采用按词项优先的倒排布局，支持磁盘 `term_io` 与 `rerank_io` 分级存储，并支持 `extra_info_size > 0`。仅在不重新建库、直接加载既有窗口优先 `"sindi"` 快照时保留使用 `"sindi"`；`"sindi"` 与 `"sindi_v2"` 的序列化文件格式互不兼容。
+> **`[Legacy]` — 新建稀疏索引请一律使用 [SINDI_V2](sindi_v2.md)（`"sindi_v2"`）。** 无论人工开发还是 AI 编程助手，默认均应选用 `"sindi_v2"`：它采用按词项优先的倒排布局，支持磁盘 `term_io` 与 `rerank_io` 分级存储，并支持 `extra_info_size > 0`。旧入口和 V2 现在共享同一套构建、查询、更新和分析实现。
 
 | 能力项 | 取值 |
 | --- | --- |
@@ -20,7 +20,7 @@ SINDI（**S**parse **IN**verted **D**ense **I**ndex）是 VSAG 早期的纯内�
 | 支持的 `metric_type` | `ip`（返回距离 `1 - inner_product`） |
 | 倒排权重格式 | `false`（FP32）、`"fp16"`（FP16）、`true`（SQ8） |
 | 支持的操作 | `Build`、`Add`（可变且非 DMQ8 模式）、`Remove`（`MARK_REMOVE`）、`UpdateId`、`KnnSearch`、`RangeSearch`、`CalcDistanceById`、`SetImmutable` |
-| 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（与 `"sindi_v2"` 快照不互通） |
+| 持久化接口 | `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`（兼容旧快照） |
 
 ## 适用场景与选型边界
 
@@ -149,7 +149,7 @@ print(hit_ids, hit_dists)
 | `remap_term_ids` | bool | `false` | 将稀疏或哈希产生的 32 位外部词项 ID 紧凑重映射为受 `term_id_limit` 约束的内部 ID。 |
 | `avg_doc_term_length` | int | `100` | 每篇文档平均非零词项数正整数提示值，仅用于 `EstimateMemory` 内存估算。 |
 | `immutable` | bool | `false` | `Build` 期间逐窗口压实为只读布局以大幅降低峰值内存；开启后拒绝增量 `Add`。 |
-| `deserialize_without_footer` | bool | `false` | 加载无尾部元数据（footer）的早期历史快照时跳过 footer 读取。 |
+| `deserialize_without_footer` | bool | `false` | 兼容旧配置。无 footer 的可变索引会自动识别，需提供原构建参数。 |
 | `deserialize_without_buffer` | bool | `false` | 可变快照加载时直接从 `Reader` 流式读取，省去整体读入内存缓冲区的加载峰值。 |
 
 - **只读（`immutable`）快照要求**：以 `immutable: true` 保存的快照必须加载到同样配置了 `immutable: true` 的实例中。可变与只读运行态均支持 `SerializeStreaming` / `Index::Load`、`Serialize` / `Deserialize` 以及基于 `DatasetPtr` 的 `CalcDistanceById`（见[查询模式](../scenarios/query_modes.md#按-id-计算距离)）。
@@ -232,8 +232,8 @@ SINDI 将文档按固定 `window_size` 划分为多个窗口，在每个窗口�
 
 ## 约束与常见问题
 
-- **仅支持稀疏内积**：`dtype` 必须为 `"sparse"`，`metric_type` 必须为 `"ip"`。当未归一化权重的 `inner_product > 1` 时，返回距离 `1 - inner_product` 为负数（越小越相似）；但 `RangeSearch` 要求 `radius >= 0.0`。
+- **仅支持稀疏内积**：`dtype` 必须为 `"sparse"`，`metric_type` 必须为 `"ip"`。当未归一化权重的 `inner_product > 1` 时，返回距离 `1 - inner_product` 为负数（越小越相似）。`RangeSearch` 支持用有限的负半径筛选这些结果。
 - **区分 `dim` 与 `term_id_limit`**：对于 `{0: 0.1, 2: 0.5, 177: 0.8}`，非零项数为 `3`，但 `term_id_limit` 至少须设为 `178`。外部词表 ID 存在大段空洞时请开启 `remap_term_ids: true`。
 - **不支持 `extra_info`**：以 `extra_info_size > 0` 创建 `"sindi"` 会返回 `INVALID_ARGUMENT`；需要定长附加字节载荷时请改用 [SINDI_V2](sindi_v2.md)。
-- **增删改限制**：`Remove` 仅支持 `RemoveMode::MARK_REMOVE`（调用 `FORCE_REMOVE` 会报错，已标记删除的槽位在重建前不会释放内存）；开启 `immutable: true` 或 `rerank_type: "dmq8"` 后不支持增量 `Add` 与 `UpdateVector`。
-- **快照格式边界**：`"sindi"` 与 `"sindi_v2"` 快照互不兼容；加载时 `immutable` 配置必须与写出端一致；启用了 `"fp16"` 权重或 v2 发布时间元数据的快照无法被早于该格式引入的旧版 VSAG 读取。
+- **增删改限制**：`Remove` 仅支持 `RemoveMode::MARK_REMOVE`（调用 `FORCE_REMOVE` 会报错，已标记删除的槽位在重建前不会释放内存）；增量 `Add` 需要非 DMQ8 的可变索引。`UpdateVector` 只检查兼容性，不改写倒排，且不支持 DMQ8。
+- **快照格式边界**：无删除时，`"sindi"` 仍写出按窗口组织的旧格式。存在逻辑删除时自动写为 `"sindi_v2"` 布局版本 3，以保存删除状态。先升级所有读取器，再启用删除。加载时 `immutable` 配置必须与写出端一致；启用了 `"fp16"` 权重或 v2 发布时间元数据的快照无法被早于该格式引入的旧版 VSAG 读取。

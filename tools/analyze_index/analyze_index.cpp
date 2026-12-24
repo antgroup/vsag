@@ -61,7 +61,7 @@ parse_args(argparse::ArgumentParser& parser, int argc, char** argv) {
 
     parser.add_argument<std::string>("--base_path")
         .default_value(std::string(EMPTY_OPTIONAL_PATH))
-        .help("Optional sparse base dataset path for SINDI analyze");
+        .help("Optional sparse base dataset path for SINDI or SINDI_V2 analysis");
 
     parser.add_argument<std::string>("--groundtruth_path")
         .default_value(std::string(EMPTY_OPTIONAL_PATH))
@@ -282,7 +282,7 @@ public:
             logger::error("Index {} does not support static analysis", index_name_);
             return;
         }
-        if (base_path.empty() || index_name_ != INDEX_SINDI) {
+        if (base_path.empty() || (index_name_ != INDEX_SINDI && index_name_ != INDEX_SINDI_V2)) {
             logger::info("index inner property: {}", index_->GetStats());
             return;
         }
