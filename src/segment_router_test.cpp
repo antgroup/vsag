@@ -40,7 +40,7 @@ router_rows(const std::vector<float>& data, int64_t dim = 8) {
 SegmentSummaryPtr
 cluster(float center, uint32_t nodes = 5) {
     // Five representatives exercise both four-way and trailing scalar distance computation.
-    std::vector<float> data(5U * 8U, center);
+    std::vector<float> data(uint64_t{5} * 8, center);
     for (uint64_t i = 0; i < 5; ++i) {
         data[i * 8] += static_cast<float>(i) - 2.0F;
     }
@@ -59,21 +59,21 @@ TEST_CASE("Segment router loads serialized summaries and respects versioned upda
         auto blob = cluster(100)->Serialize().value();
         REQUIRE(router.AddSegment(high_id, 7, blob));
         blob.data.get()[0] ^= 1;
-        CHECK_FALSE(router.AddSegment(high_id, 8, blob));
+        CHECK(not router.AddSegment(high_id, 8, blob));
     }
     REQUIRE(router.AddSegment(7, 4, nullptr));
     REQUIRE(router.AddSegment(0, 1, cluster(0, 0)));
     CHECK(router.Select(request, {0.5}).value() == Ids({0, 7, high_id}));
     request.threshold_ = 0;
     CHECK(router.Select(request).value() == Ids({0, 7}));
-    CHECK_FALSE(router.AddSegment(high_id, 6, cluster(0)));
-    CHECK_FALSE(router.AddSegment(high_id, 7, cluster(0)));
-    CHECK_FALSE(router.RemoveSegment(high_id, 8));
+    CHECK(not router.AddSegment(high_id, 6, cluster(0)));
+    CHECK(not router.AddSegment(high_id, 7, cluster(0)));
+    CHECK(not router.RemoveSegment(high_id, 8));
     CHECK(router.Select(request).value() == Ids({0, 7}));
     REQUIRE(router.AddSegment(high_id, 8, cluster(0)));
     CHECK(router.Select(request).value() == Ids({0, 7, high_id}));
     REQUIRE(router.RemoveSegment(high_id, 8));
-    CHECK_FALSE(router.RemoveSegment(high_id, 8));
+    CHECK(not router.RemoveSegment(high_id, 8));
     CHECK(router.Select(request).value() == Ids({0, 7}));
 }
 
@@ -90,7 +90,7 @@ TEST_CASE("Rank calibration uses each query's worst true rank and breaks ties by
     for (auto id : {10, 80, 20, 50}) {
         REQUIRE(coordinator.AddSegment(id, 3, bytes));
     }
-    const std::vector<float> data(3U * 8U, 1);
+    const std::vector<float> data(uint64_t{3} * 8, 1);
     auto profile = offline.Calibrate(router_rows(data), 2, {{10}, {20, 10}, {10, 50}});
     REQUIRE(profile);
     CHECK(profile->topk == 2);
@@ -116,16 +116,16 @@ TEST_CASE("Rank calibration uses each query's worst true rank and breaks ties by
     CHECK(coordinator.Select(request, {0.25}).value() == all);
     request.topk_ = 2;
 
-    CHECK_FALSE(coordinator.RemoveSegment(80, 2));
+    CHECK(not coordinator.RemoveSegment(80, 2));
     CHECK(coordinator.Select(request, {0.25}).value() == Ids({10}));
     REQUIRE(coordinator.AddSegment(80, 4, same));
-    CHECK_FALSE(coordinator.SetCalibration(*profile));
+    CHECK(not coordinator.SetCalibration(*profile));
     CHECK(coordinator.Select(request, {0.25}).value() == all);
     auto updated = coordinator.Calibrate(router_rows(data), 2, {{10}, {20}, {50}});
     REQUIRE(updated);
     REQUIRE(coordinator.SetCalibration(*updated));
     REQUIRE(coordinator.RemoveSegment(80, 4));
-    CHECK_FALSE(coordinator.SetCalibration(*updated));
+    CHECK(not coordinator.SetCalibration(*updated));
     CHECK(coordinator.Select(request, {0.25}).value() == Ids({10, 20, 50}));
 }
 
@@ -174,37 +174,37 @@ TEST_CASE("Router rejects malformed queries, catalogs and calibration", "[ut][se
     const std::vector<float> query(8, 1);
     auto rows = router_rows(query);
     auto wrong_dim = router_rows(query, 4);
-    CHECK_FALSE(router.AddSegment(3, 1, SegmentSummary::Build(wrong_dim).value()));
+    CHECK(not router.AddSegment(3, 1, SegmentSummary::Build(wrong_dim).value()));
     auto ip = SegmentSummary::Build(rows, {"ip"}).value();
-    CHECK_FALSE(router.AddSegment(3, 1, ip));
+    CHECK(not router.AddSegment(3, 1, ip));
 
     SearchRequest request;
-    CHECK_FALSE(router.Select(request));
+    CHECK(not router.Select(request));
     request.query_ = wrong_dim;
-    CHECK_FALSE(router.Select(request));
+    CHECK(not router.Select(request));
     request.query_ = rows;
     request.topk_ = 1;
     for (auto confidence : {-1.0, 0.0, 1.1}) {
-        CHECK_FALSE(router.Select(request, {confidence}));
+        CHECK(not router.Select(request, {confidence}));
     }
     RoutingParameters invalid;
     const uint64_t nan = 0x7FF8000000000000ULL;
     std::memcpy(&invalid.confidence, &nan, sizeof(nan));
-    CHECK_FALSE(router.Select(request, invalid));
-    CHECK_FALSE(router.Calibrate(nullptr, 1, {{1}}));
-    CHECK_FALSE(router.Calibrate(rows, 0, {{1}}));
-    CHECK_FALSE(router.Calibrate(rows, 1, {{}}));
-    CHECK_FALSE(router.Calibrate(rows, 1, {{9}}));
-    CHECK_FALSE(router.Calibrate(rows, 1, {{1}, {2}}));
-    CHECK_FALSE(router.Calibrate(wrong_dim, 1, {{1}, {2}}));
+    CHECK(not router.Select(request, invalid));
+    CHECK(not router.Calibrate(nullptr, 1, {{1}}));
+    CHECK(not router.Calibrate(rows, 0, {{1}}));
+    CHECK(not router.Calibrate(rows, 1, {{}}));
+    CHECK(not router.Calibrate(rows, 1, {{9}}));
+    CHECK(not router.Calibrate(rows, 1, {{1}, {2}}));
+    CHECK(not router.Calibrate(wrong_dim, 1, {{1}, {2}}));
     auto profile = router.Calibrate(rows, 1, {{1}}).value();
     REQUIRE(router.SetCalibration(profile));
     profile.topk = 0;
-    CHECK_FALSE(router.SetCalibration(profile));
+    CHECK(not router.SetCalibration(profile));
     profile.topk = 1;
     for (const auto& counts : {Ids{}, Ids{0, 0}, Ids{std::numeric_limits<uint64_t>::max(), 1}}) {
         profile.rank_counts = counts;
-        CHECK_FALSE(router.SetCalibration(profile));
+        CHECK(not router.SetCalibration(profile));
     }
     CHECK(router.Select(request, {0.5}).value() == Ids({1}));
 }
@@ -270,7 +270,7 @@ TEST_CASE("Segment router ranks mixed node blocks, tails and updated centers",
     }
     // Move the last segment beyond the former endpoint, changing its node count too.
     REQUIRE(router.AddSegment(4, 2, interval(400, 32)));
-    CHECK_FALSE(router.SetCalibration(profile));
+    CHECK(not router.SetCalibration(profile));
     REQUIRE(router.SetCalibration(router.Calibrate(request.query_, 1, {{6}}).value()));
     CHECK(router.Select(request, {0.5}).value() == Ids({6}));
     CHECK(snapshot->Select(request, {0.5}).value() == Ids({4}));
@@ -301,12 +301,12 @@ TEST_CASE("Segment router snapshots own their summaries, versions and active cal
         CHECK(router.Select(request, {0.5}).value() == selected);
         auto bytes = router.Serialize().value();
         restored = SegmentRouter::Deserialize(bytes).value();
-        CHECK_FALSE(SegmentRouter::Deserialize({nullptr, 0}));
-        CHECK_FALSE(SegmentRouter::Deserialize({bytes.data, bytes.size - 1}));
+        CHECK(not SegmentRouter::Deserialize({nullptr, 0}));
+        CHECK(not SegmentRouter::Deserialize({bytes.data, bytes.size - 1}));
         bytes.data.get()[bytes.size / 2] ^= 1;
-        CHECK_FALSE(SegmentRouter::Deserialize(bytes));
+        CHECK(not SegmentRouter::Deserialize(bytes));
     }
-    CHECK_FALSE(restored->RemoveSegment(5, version - 1));
+    CHECK(not restored->RemoveSegment(5, version - 1));
     CHECK(restored->Select(request, {0.5}).value() == selected);
     request.threshold_ = 0;
     CHECK(restored->Select(request, {0.5}).value() == Ids({5, 12}));
