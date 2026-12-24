@@ -105,8 +105,11 @@ configuration estimates inner products and cosine similarities in the retained
 subspace. Both norms use the projection of the original vector before centering.
 A component outside that subspace cannot improve a candidate's score.
 
-Rebuild existing PCA-reduced IP and cosine indexes to regenerate the stored
-norms. Loading an existing snapshot preserves its codes.
+Existing unversioned PCA-reduced IP and cosine models keep the legacy input
+prefix norm for queries and new inserts, including after saving and reloading.
+Rebuild the index to use the corrected norms. Newly trained models store a
+16-byte version header for these metrics with PCA reduction. Upgrade readers
+before loading the new snapshots. The code size per vector stays the same.
 
 ## Tips
 

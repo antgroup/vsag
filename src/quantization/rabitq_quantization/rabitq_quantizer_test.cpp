@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -407,6 +408,98 @@ TEMPLATE_TEST_CASE_SIG("RaBitQ Split excludes discarded PCA energy without MRQ",
     check(b.data(), a.data(), 2.0F);
     check(a.data(), b.data(), 2.0F);
     check(a.data(), a.data(), 0.0F);
+}
+
+TEMPLATE_TEST_CASE_SIG("RaBitQ keeps legacy PCA prefix norms on load and append",
+                       "[ut][RaBitQuantizer][split_norms][pca_legacy]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    constexpr uint64_t dim = 64;
+    constexpr uint64_t kept = 32;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<metric> quantizer(dim,
+                                     kept,
+                                     32,
+                                     8,
+                                     false,
+                                     false,
+                                     allocator.get(),
+                                     RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+                                     RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+                                     3);
+
+    // The 1.0 model at 9f973fa2 has an identity rotation and keeps the last 32 axes.
+    std::vector<float> rotation(kept * kept, 0.0F);
+    std::vector<float> projection(kept * dim, 0.0F);
+    for (uint64_t i = 0; i < kept; ++i) {
+        rotation[i * kept + i] = 1.0F;
+        projection[i * dim + kept + i] = 1.0F;
+    }
+    std::stringstream legacy;
+    IOStreamWriter writer(legacy);
+    StreamWriter::WriteObj(writer, kept);
+    StreamWriter::WriteObj(writer, MetricType::METRIC_TYPE_L2SQR);
+    StreamWriter::WriteObj(writer, uint64_t{56});
+    StreamWriter::WriteObj(writer, true);
+    StreamWriter::WriteVector(writer, std::vector<float>(kept, 0.0F));
+    StreamWriter::WriteVector(writer, rotation);
+    StreamWriter::WriteVector(writer, projection);
+    StreamWriter::WriteVector(writer, std::vector<float>(dim, 0.0F));
+    IOStreamReader reader(legacy);
+    quantizer.Deserialize(reader);
+    std::vector<float> x(dim, 0.0F);
+    x[0] = 4.0F;
+    x.back() = 1.0F;
+
+    // Frozen 3+5 code for 4e0 + e63 from 9f973fa2. The raw norm is 4 (input
+    // prefix), whereas a newly trained model would store 1 (projection).
+    std::vector<uint8_t> frozen(56, 0);
+    std::memset(frozen.data(), 0xff, 4);
+    const float error = 1.0F / std::sqrt(32.0F);
+    const float metadata[] = {std::sqrt(8.0F), 1.0F, error, 4.0F, error, error};
+    std::memcpy(frozen.data() + 32, metadata, sizeof(metadata));
+    constexpr float expected = metric == MetricType::METRIC_TYPE_IP ? -15.0F : 0.0F;
+    auto computer = quantizer.FactoryComputer();
+    computer->SetQuery(x.data());
+    REQUIRE(std::abs(quantizer.ComputeDist(*computer, frozen.data()) - expected) < 1e-4F);
+    std::vector<uint8_t> appended(quantizer.GetCodeSize());
+    REQUIRE(quantizer.EncodeOne(x.data(), appended.data()));
+    REQUIRE(std::abs(quantizer.ComputeDist(*computer, appended.data()) - expected) < 1e-4F);
+
+    std::stringstream saved;
+    IOStreamWriter output(saved);
+    quantizer.Serialize(output);
+    REQUIRE(saved.str() == legacy.str());
+
+    // Retraining opts into the versioned convention. The same retained vector
+    // must now match even when the discarded prefix changes.
+    std::vector<float> training(dim * dim, 0.0F);
+    for (uint64_t i = 0; i < dim; ++i) {
+        training[i * dim + kept + i / 2] = i % 2 == 0 ? 1.0F : -1.0F;
+    }
+    REQUIRE(quantizer.ReTrain(training.data(), dim));
+    REQUIRE(quantizer.EncodeOne(x.data(), appended.data()));
+    x[0] = 0.0F;
+    computer->SetQuery(x.data());
+    REQUIRE(std::abs(quantizer.ComputeDist(*computer, appended.data())) < 1e-4F);
+}
+
+TEST_CASE("RaBitQ rejects unknown PCA norm versions and invalid centroid lengths",
+          "[ut][RaBitQuantizer][split_norms][pca_legacy]") {
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_IP> quantizer(
+        64, 32, 32, 8, false, false, allocator.get());
+    std::stringstream stream;
+    IOStreamWriter writer(stream);
+    if (GENERATE(false, true)) {
+        StreamWriter::WriteObj(writer, std::numeric_limits<uint64_t>::max());
+        StreamWriter::WriteObj(writer, uint64_t{99});
+    } else {
+        StreamWriter::WriteObj(writer, uint64_t{31});
+    }
+    IOStreamReader reader(stream);
+    REQUIRE_THROWS_AS(quantizer.DeserializeImpl(reader), VsagException);
 }
 
 TEST_CASE("Standard RaBitQ keeps its unit divisor at the centroid",
