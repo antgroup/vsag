@@ -303,7 +303,10 @@ index_pointers, indices, values = term_weights_to_csr(documents, vocabulary)
 `term_weights_to_csr` 返回连续的 `numpy` 数组，dtype 与绑定层要求一致：
 `index_pointers` 和 `indices` 为 `uint32`，`values` 为 `float32`；每个向量内部的
 词项按 term ID 升序输出。空映射会保留为长度为零的行，因此 `index_pointers` 长度
-恒为 `len(documents) + 1`，且首元素为 `0`。
+恒为 `len(documents) + 1`，且首元素为 `0`。注意原生 SINDI 的 build/add 路径会
+跳过长度为零的行，并通过失败 ID 列表报告，因此空文档（或词项被
+`unknown_terms="ignore"` 全部丢弃的文档）不会被索引；如需确认，请检查
+`build()` / `add()` 的返回值。
 
 ### 查询必须复用同一份词表
 
@@ -328,8 +331,8 @@ query_pointers, query_indices, query_values = term_weights_to_csr(
 
 | 参数 | 位置 | 含义 |
 | --- | --- | --- |
-| `dim` | 顶层 | 单个稀疏向量支持的最大非零项数量，**不限制** term ID 大小。 |
-| `term_id_limit` | `index_param` 内 | 词表上界，必须不小于 `max_term_id + 1`。 |
+| `dim` | 顶层 | 对 `dtype: "sparse"` 是可选参数，SINDI 不会强制执行；它既不限制单个向量的非零项数量，也不限制 term ID 大小，可以省略。 |
+| `term_id_limit` | `index_param` 内 | 词表上界，必须不小于 `max_term_id + 1`（且不超过 50,000,000）。 |
 
 ```python
 import json
@@ -337,7 +340,6 @@ import json
 parameters = json.dumps({
     "dtype": "sparse",
     "metric_type": "ip",
-    "dim": max(len(document) for document in documents),
     "index_param": {
         "term_id_limit": len(vocabulary),   # ID 连续时取词表大小即可
         "window_size": 50000,

@@ -9357,6 +9357,104 @@ print(pyvsag.__version__)
 - **OpenMP coexistence and `multiprocessing`:** `pyvsag` isolates its bundled OpenMP symbols so it can be imported alongside PyTorch and scikit-learn in any order (verified against `torch==2.15.0` and `scikit-learn==1.9.1` with `KMP_DUPLICATE_LIB_OK=FALSE`). With `multiprocessing`, always use the `spawn` start method — never share an `Index` across `fork`.
 - **Shallow copies:** `copy.copy(index)` shares the underlying native handle; the native index is destroyed when the last Python reference is garbage-collected.
 
+## Sparse vectors with readable terms (SINDI)
+
+`pyvsag` accepts sparse vectors in CSR form, which is efficient but hard to write by
+hand: the three arrays name numeric term IDs, not words. For text, tags or keywords,
+`pyvsag.sparse` converts `{term: weight}` mappings into that CSR form.
+
+Two helpers cover the whole path:
+
+```python
+import pyvsag
+from pyvsag.sparse import build_term_vocabulary, term_weights_to_csr
+
+documents = [
+    {"vector": 1.0, "search": 0.8},
+    {"database": 1.2, "index": 0.6},
+    {"vector": 0.7, "database": 0.9},
+]
+
+# IDs are assigned in lexicographic term order, so the mapping never depends on
+# dictionary insertion order.
+vocabulary = build_term_vocabulary(documents)
+index_pointers, indices, values = term_weights_to_csr(documents, vocabulary)
+```
+
+`term_weights_to_csr` returns contiguous `numpy` arrays with the dtypes the bindings
+require — `uint32` for `index_pointers` and `indices`, `float32` for `values` — with
+terms inside each vector emitted in ascending term-ID order. An empty mapping is
+preserved as a zero-length row, so `index_pointers` always has `len(documents) + 1`
+entries and starts at `0`. Note that the native SINDI build/add paths skip
+zero-length rows and report them through the failed-ID list, so an empty document
+(or one whose terms were all dropped by `unknown_terms="ignore"`) is not indexed —
+check the list returned by `build()` / `add()` if that matters.
+
+### Reuse the vocabulary for queries
+
+Query vectors must use the same term IDs as the indexed documents. Convert queries with
+the vocabulary built for the base data:
+
+```python
+query_pointers, query_indices, query_values = term_weights_to_csr(
+    [{"vector": 1.0, "database": 0.5}], vocabulary
+)
+```
+
+By default an unknown term raises `ValueError` naming every missing term. Pass
+`unknown_terms="ignore"` to drop unknown terms instead, which leaves the IDs of known
+terms unchanged:
+
+```python
+query_pointers, query_indices, query_values = term_weights_to_csr(
+    [{"vector": 1.0, "unseen": 0.3}], vocabulary, unknown_terms="ignore"
+)
+```
+
+### Sizing the index
+
+Two parameters are easy to confuse:
+
+| Parameter | Where | Meaning |
+| --- | --- | --- |
+| `dim` | top level | Optional for `dtype: "sparse"` and not enforced by SINDI; it neither caps the number of non-zero terms per vector nor bounds term IDs, so it can be omitted. |
+| `term_id_limit` | `index_param` | Vocabulary bound; must be at least `max_term_id + 1` (and at most 50,000,000). |
+
+```python
+import json
+
+parameters = json.dumps({
+    "dtype": "sparse",
+    "metric_type": "ip",
+    "index_param": {
+        "term_id_limit": len(vocabulary),   # IDs are dense: 0 .. len(vocabulary) - 1
+        "window_size": 50000,
+        "use_reorder": True,
+        "rerank_type": "fp32",
+    },
+})
+
+index = pyvsag.Index("sindi", parameters)
+index.build(
+    index_pointers=index_pointers,
+    indices=indices,
+    values=values,
+    ids=[1001, 1002, 1003],
+)
+```
+
+When external term IDs have large gaps, set `remap_term_ids: true` or raise
+`term_id_limit` accordingly.
+
+### When to skip the helpers
+
+The CSR arrays are the wire format. If your pipeline already produces dense term IDs
+(for example a BM25 index built offline), building `index_pointers`, `indices` and
+`values` directly avoids one conversion pass and is the faster path. The helpers are
+about readability, not speed.
+
+See `examples/python/109_index_sindi.py` for a complete runnable example.
+
 ## Next steps
 
 - [5-Minute Quickstart](quickstart.md) and [Core Concepts](core_concepts.md) — review end-to-end index creation, distance metrics, and JSON parameter structure.

@@ -305,7 +305,10 @@ index_pointers, indices, values = term_weights_to_csr(documents, vocabulary)
 require — `uint32` for `index_pointers` and `indices`, `float32` for `values` — with
 terms inside each vector emitted in ascending term-ID order. An empty mapping is
 preserved as a zero-length row, so `index_pointers` always has `len(documents) + 1`
-entries and starts at `0`.
+entries and starts at `0`. Note that the native SINDI build/add paths skip
+zero-length rows and report them through the failed-ID list, so an empty document
+(or one whose terms were all dropped by `unknown_terms="ignore"`) is not indexed —
+check the list returned by `build()` / `add()` if that matters.
 
 ### Reuse the vocabulary for queries
 
@@ -334,8 +337,8 @@ Two parameters are easy to confuse:
 
 | Parameter | Where | Meaning |
 | --- | --- | --- |
-| `dim` | top level | Maximum number of non-zero terms per vector. It does **not** bound term IDs. |
-| `term_id_limit` | `index_param` | Vocabulary bound; must be at least `max_term_id + 1`. |
+| `dim` | top level | Optional for `dtype: "sparse"` and not enforced by SINDI; it neither caps the number of non-zero terms per vector nor bounds term IDs, so it can be omitted. |
+| `term_id_limit` | `index_param` | Vocabulary bound; must be at least `max_term_id + 1` (and at most 50,000,000). |
 
 ```python
 import json
@@ -343,7 +346,6 @@ import json
 parameters = json.dumps({
     "dtype": "sparse",
     "metric_type": "ip",
-    "dim": max(len(document) for document in documents),
     "index_param": {
         "term_id_limit": len(vocabulary),   # IDs are dense: 0 .. len(vocabulary) - 1
         "window_size": 50000,

@@ -157,6 +157,24 @@ def test_rejects_non_finite_weight(bad):
         term_weights_to_csr([{"vector": bad}], {"vector": 0})
 
 
+@pytest.mark.parametrize("bad", [1e39, -1e39])
+def test_rejects_weight_outside_float32_range(bad):
+    # Finite in float64 but would overflow to inf when emitted as float32.
+    with pytest.raises(ValueError, match="float32"):
+        term_weights_to_csr([{"vector": bad}], {"vector": 0})
+
+
+def test_accepts_one_shot_iterators():
+    vocabulary = build_term_vocabulary(iter(DOCUMENTS))
+    index_pointers, indices, values = term_weights_to_csr(
+        (document for document in DOCUMENTS), vocabulary
+    )
+    assert vocabulary == {"database": 0, "index": 1, "search": 2, "vector": 3}
+    assert index_pointers.tolist() == [0, 2, 4, 6]
+    assert list(indices) == [2, 3, 0, 1, 0, 3]
+    assert np.allclose(values, [0.8, 1.0, 1.2, 0.6, 0.9, 0.7])
+
+
 def test_rejects_vocabulary_id_outside_uint32():
     with pytest.raises(ValueError, match="uint32"):
         term_weights_to_csr([{"vector": 1.0}], {"vector": 1 << 32})
@@ -190,12 +208,10 @@ def test_sindi_build_and_search_from_term_weights():
     vocabulary = build_term_vocabulary(DOCUMENTS)
     index_pointers, indices, values = term_weights_to_csr(DOCUMENTS, vocabulary)
 
-    dim = max(len(document) for document in DOCUMENTS)
     parameters = json.dumps(
         {
             "dtype": "sparse",
             "metric_type": "ip",
-            "dim": dim,
             "index_param": {
                 "term_id_limit": len(vocabulary),
                 "window_size": 50000,

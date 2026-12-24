@@ -300,6 +300,13 @@ def _check_weight(weight: Any, position: int, term: str) -> float:
         raise ValueError(
             f"documents[{position}][{term!r}] must be finite, got {value!r}"
         )
+    # Weights are emitted as float32; reject values that would overflow to
+    # inf in that cast instead of silently producing a non-finite weight.
+    if abs(value) > float(np.finfo(np.float32).max):
+        raise ValueError(
+            f"documents[{position}][{term!r}]={value!r} is outside the "
+            "float32 range and would overflow to inf"
+        )
     return value
 
 
@@ -311,7 +318,8 @@ def build_term_vocabulary(documents: Iterable[Mapping[str, float]]) -> Dict[str,
     of the dictionaries (or on the order of ``documents``).
 
     Args:
-        documents: Sequence of ``{term: weight}`` mappings. Only the keys are
+        documents: Iterable of ``{term: weight}`` mappings (a one-shot
+            iterator is fine; it is materialized once). Only the keys are
             read here; weights are validated by :func:`term_weights_to_csr`.
 
     Returns:
@@ -327,7 +335,7 @@ def build_term_vocabulary(documents: Iterable[Mapping[str, float]]) -> Dict[str,
         {'search': 0, 'vector': 1}
     """
     terms = set()
-    for position, document in enumerate(documents):
+    for position, document in enumerate(list(documents)):
         _check_document(document, position)
         for term in document:
             _check_term(term, position)
@@ -347,8 +355,11 @@ def term_weights_to_csr(
     queries, so both sides share the same term IDs.
 
     Args:
-        documents: Sequence of ``{term: weight}`` mappings, one per vector.
-            An empty mapping is allowed and produces a zero-length row.
+        documents: Iterable of ``{term: weight}`` mappings, one per vector
+            (a one-shot iterator is fine; it is materialized once). An empty
+            mapping produces a zero-length row; note that the native SINDI
+            build/add paths skip zero-length rows and report them through
+            the failed-ID list, so such a document is not indexed.
         vocabulary: ``dict[str, int]`` as returned by
             :func:`build_term_vocabulary` (or any equivalent mapping).
         unknown_terms: What to do with a term that is absent from
@@ -367,8 +378,11 @@ def term_weights_to_csr(
             weight is not a real number, or a vocabulary ID is not an integer.
         ValueError: If ``unknown_terms`` is not a supported policy, a term key
             is empty, a weight is not finite, a vocabulary ID is outside the
-            ``uint32`` range, or a document contains a term missing from
-            ``vocabulary`` while ``unknown_terms="error"``.
+            ``uint32`` range, a weight is outside the ``float32`` range, or
+            a document contains a term missing from ``vocabulary`` while
+            ``unknown_terms="error"``. Note SINDI itself additionally
+            requires ``term_id_limit`` in ``(0, 50_000_000]``, so keep the
+            vocabulary within that bound when building an index.
 
     Example:
         >>> from pyvsag.sparse import build_term_vocabulary, term_weights_to_csr
@@ -412,7 +426,7 @@ def term_weights_to_csr(
     indices: List[int] = []
     values: List[float] = []
 
-    for position, document in enumerate(documents):
+    for position, document in enumerate(list(documents)):
         _check_document(document, position)
         row: List[tuple] = []
         missing: List[str] = []

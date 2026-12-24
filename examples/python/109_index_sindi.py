@@ -50,17 +50,16 @@ assert index_pointers.tolist() == [0, 2, 4, 6]
 assert list(indices) == [2, 3, 0, 1, 0, 3]
 assert np.allclose(values, [0.8, 1.0, 1.2, 0.6, 0.9, 0.7])
 
-# ``dim`` is the maximum number of non-zero terms per vector and does NOT bound
-# term IDs; ``term_id_limit`` is the vocabulary bound and must be at least
+# For sparse input ``dim`` is optional and is not enforced by SINDI (it does
+# not cap the number of non-zero terms per vector), so it is omitted here.
+# ``term_id_limit`` is the vocabulary bound that matters and must be at least
 # max_term_id + 1. IDs are dense here, so the vocabulary size is enough.
-dim = max(len(document) for document in DOCUMENTS)
 term_id_limit = len(vocabulary)
 
 index_params = json.dumps(
     {
         "dtype": "sparse",
         "metric_type": "ip",
-        "dim": dim,
         "index_param": {
             "term_id_limit": term_id_limit,
             "window_size": 50000,
