@@ -12,6 +12,7 @@
 #include <new>
 #include <nlohmann/json.hpp>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 
 #include "algorithm/sindi/sindi_parameter.h"
@@ -33,6 +34,7 @@ enum class Precision : uint32_t { NONE = 0, DMQ8 = 8, FP16 = 16, FP32 = 32 };
 
 struct Parameters final : InnerIndexParameter {
     Config layout;
+    bool low_memory_build{false};
     Precision precision{Precision::NONE};
     std::string path;
     uint32_t shared_codebook_threshold{SparseDmqQuantizer::DEFAULT_SHARED_CODEBOOK_THRESHOLD};
@@ -228,6 +230,7 @@ SindiTiered::CheckAndMappingExternalParam(const JsonType& json, const IndexCommo
                 "tail_threshold",
                 "adaptive",
                 "memory_budget",
+                "low_memory_build",
                 USE_REORDER_KEY,
                 SPARSE_RERANK_TYPE,
                 "rerank_io",
@@ -238,6 +241,7 @@ SindiTiered::CheckAndMappingExternalParam(const JsonType& json, const IndexCommo
         param->build_thread_count > 0 && param->build_thread_count <= tiered::Term::RADIX,
         "invalid build_thread_count");
     c.adaptive = read_flag(json, "adaptive");
+    param->low_memory_build = read_flag(json, "low_memory_build");
     if (c.adaptive) {
         for (const auto* name : {"head_size", "middle_end", "min_weight", "tail_threshold"}) {
             require_argument(!json.Contains(name),
@@ -299,21 +303,29 @@ SindiTiered::InitFeatures() {
 }
 
 namespace {
-void
-unpack(std::vector<std::vector<uint64_t>>& buckets,
-       std::vector<Term>& terms,
-       const std::shared_ptr<SafeThreadPool>& pool,
-       uint32_t threads) {
+template <typename List>
+Postings
+encode_buckets(std::vector<std::vector<uint64_t>>& buckets,
+               uint32_t rows,
+               const tiered::Config& config,
+               uint64_t budget,
+               const std::shared_ptr<SafeThreadPool>& pool,
+               uint32_t threads) {
+    std::vector<List> terms;
+    std::vector<std::vector<tiered::CompactPosting>> compact;
+    if constexpr (std::is_same_v<List, tiered::CompactTerm>) {
+        compact.resize(Term::RADIX);
+    }
     if (threads <= 1 || !pool || pool->RequiresInlineExecution()) {
         for (uint32_t b = 0; b < Term::RADIX; ++b) {
-            Term::Unpack(b, buckets[b], terms);
+            List::Unpack(b, buckets[b], terms, compact);
         }
     } else {
-        std::vector<std::vector<Term>> lists(Term::RADIX);
+        std::vector<std::vector<List>> lists(Term::RADIX);
         std::atomic<uint32_t> next{0};
         auto work = [&]() {
             for (auto i = next.fetch_add(1); i < Term::RADIX; i = next.fetch_add(1)) {
-                Term::Unpack(i, buckets[i], lists[i]);
+                List::Unpack(i, buckets[i], lists[i], compact);
             }
         };
         TaskBatch batch(*pool, threads - 1);
@@ -329,10 +341,13 @@ unpack(std::vector<std::vector<uint64_t>>& buckets,
         terms.reserve(count);
         for (auto& list : lists) {
             terms.insert(terms.end(), list.begin(), list.end());
-            std::vector<Term>().swap(list);
+            std::vector<List>().swap(list);
         }
     }
-    std::sort(terms.begin(), terms.end(), [](const Term& x, const Term& y) { return x.id < y.id; });
+    std::sort(terms.begin(), terms.end(), [](const List& x, const List& y) { return x.id < y.id; });
+    Postings postings;
+    postings.Construct(terms, rows, config, budget);
+    return postings;
 }
 
 Postings
@@ -341,16 +356,31 @@ make_postings(const SparseVector* vectors,
               const tiered::Config& config,
               uint64_t budget,
               const std::shared_ptr<SafeThreadPool>& pool,
-              uint32_t threads) {
+              uint32_t threads,
+              bool low_memory) {
     std::vector<std::vector<uint64_t>> buckets(Term::RADIX);
-    if (config.adaptive) {
-        WeightProfile profile;
+    // Count an upper bound before pruning. Adaptive builds already scan the
+    // weights to choose a cutoff. Keep row validation ahead of rerank setup.
+    auto prepare = [&](WeightProfile* profile) {
+        std::vector<uint64_t> capacity(low_memory ? Term::RADIX : 0);
         for (uint32_t i = 0; i < rows; ++i) {
             const auto& v = vectors[i];
             for (uint32_t j = 0; j < v.len_; ++j) {
-                profile.Count(v.vals_[j]);
+                if (low_memory) {
+                    ++capacity[Term::Bucket(v.ids_[j])];
+                }
+                if (profile != nullptr) {
+                    profile->Count(v.vals_[j]);
+                }
             }
         }
+        for (uint32_t i = 0; i < capacity.size(); ++i) {
+            buckets[i].reserve(capacity[i]);
+        }
+    };
+    if (config.adaptive) {
+        WeightProfile profile;
+        prepare(&profile);
         if (config.memory_budget == 0) {
             // The soft target leaves room for up to 64 complete head entries
             // per row. Discarding even one match can dominate a short vector.
@@ -386,6 +416,9 @@ make_postings(const SparseVector* vectors,
             }
         }
     } else {
+        if (low_memory) {
+            prepare(nullptr);
+        }
         for (uint32_t i = 0; i < rows; ++i) {
             const auto& doc = vectors[i];
             for (uint32_t j = 0; j < doc.len_; ++j) {
@@ -398,11 +431,10 @@ make_postings(const SparseVector* vectors,
             }
         }
     }
-    std::vector<Term> terms;
-    unpack(buckets, terms, pool, threads);
-    Postings postings;
-    postings.Construct(terms, rows, config, budget);
-    return postings;
+    if (low_memory) {
+        return encode_buckets<tiered::CompactTerm>(buckets, rows, config, budget, pool, threads);
+    }
+    return encode_buckets<Term>(buckets, rows, config, budget, pool, threads);
 }
 
 }  // namespace
@@ -497,7 +529,8 @@ SindiTiered::Build(const DatasetPtr& base) {
                                        config,
                                        budget,
                                        thread_pool_,
-                                       static_cast<uint32_t>(build_thread_count_));
+                                       static_cast<uint32_t>(build_thread_count_),
+                                       params_->low_memory_build);
                 next->blocks.push_back({start, std::move(p)});
                 return;
             } catch (const std::overflow_error&) {

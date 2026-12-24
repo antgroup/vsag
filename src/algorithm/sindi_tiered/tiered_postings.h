@@ -12,6 +12,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "tiered_plan.h"
@@ -21,13 +22,28 @@
 
 namespace vsag::tiered {
 
+// Once a bucket is sorted its directory owns the term ID. Only the low 44
+// bits (weight and row) are needed by the planner and encoder. Use three
+// aligned words so reads never cross the end of the last posting.
+struct CompactPosting {
+    uint16_t lo;
+    uint16_t mid;
+    uint16_t hi;
+
+    operator uint64_t() const {
+        return uint64_t(lo) | (uint64_t(mid) << 16) | (uint64_t(hi) << 32);
+    }
+};
+static_assert(sizeof(CompactPosting) == 6);
+
 // Build input is ordered by term, then by decreasing weight and increasing row.
 // A temporary sort key contains a 20-bit term suffix, a descending 19-bit
 // weight and a 25-bit block-local row. It is never part of the saved index.
-struct Term {
+template <typename Entry>
+struct TermList {
     uint32_t id;
     uint32_t count;
-    const uint64_t* entries;
+    const Entry* entries;
 
     static constexpr uint32_t RADIX = 4096;
     static constexpr float SCALE = 4096.0F;
@@ -87,8 +103,27 @@ struct Term {
     }
 
     static void
-    Unpack(uint32_t bucket, std::vector<uint64_t>& data, std::vector<Term>& out) {
+    Unpack(uint32_t bucket,
+           std::vector<uint64_t>& data,
+           std::vector<TermList>& out,
+           std::vector<std::vector<CompactPosting>>& storage) {
+        if (data.empty()) {
+            return;
+        }
         std::sort(data.begin(), data.end());
+        const Entry* entries;
+        if constexpr (std::is_same_v<Entry, CompactPosting>) {
+            auto& compact = storage[bucket];
+            compact.reserve(data.size());
+            for (const auto x : data) {
+                compact.push_back({static_cast<uint16_t>(x),
+                                   static_cast<uint16_t>(x >> 16),
+                                   static_cast<uint16_t>(x >> 32)});
+            }
+            entries = compact.data();
+        } else {
+            entries = data.data();
+        }
         uint64_t begin = 0;
         while (begin < data.size()) {
             const uint32_t high = data[begin] >> 44;
@@ -97,11 +132,17 @@ struct Term {
             while (end < data.size() && (data[end] >> 44) == high) {
                 ++end;
             }
-            out.push_back({term, static_cast<uint32_t>(end - begin), data.data() + begin});
+            out.push_back({term, static_cast<uint32_t>(end - begin), entries + begin});
             begin = end;
+        }
+        if constexpr (std::is_same_v<Entry, CompactPosting>) {
+            std::vector<uint64_t>().swap(data);
         }
     }
 };
+
+using Term = TermList<uint64_t>;
+using CompactTerm = TermList<CompactPosting>;
 
 struct Config {
     bool adaptive{false};
@@ -204,8 +245,9 @@ class Postings {
 
     // Retain the head unconditionally. The higher cutoff applies only to
     // postings outside the head.
+    template <typename List>
     static uint32_t
-    retained(const Term& term, uint32_t head, uint32_t floor) {
+    retained(const List& term, uint32_t head, uint32_t floor) {
         const auto* end = std::partition_point(
             term.entries + head, term.entries + term.count, [floor](uint64_t entry) {
                 return Term::Weight(entry) >= floor;
@@ -231,8 +273,9 @@ class Postings {
 public:
     static constexpr uint32_t MAX_ROWS = 1U << Term::ROW_BITS;
 
+    template <typename List = Term>
     void
-    Construct(const std::vector<Term>& terms,
+    Construct(const std::vector<List>& terms,
               uint32_t rows,
               const Config& config,
               uint64_t budget) {
@@ -272,9 +315,9 @@ public:
 private:
     // Each posting has one owner. High weights are stored with a global row ID,
     // medium weights with a window-local ID, and the rest in a forward row.
-    template <unsigned bits>
+    template <unsigned bits, typename List>
     void
-    build(const std::vector<Term>& terms,
+    build(const std::vector<List>& terms,
           uint32_t rows,
           const Config& config,
           const std::vector<Cuts>& cuts) {
@@ -570,8 +613,9 @@ private:
         }
     }
 
+    template <typename List>
     void
-    build_tail(const std::vector<Term>& terms, const std::vector<uint32_t>& sizes) {
+    build_tail(const std::vector<List>& terms, const std::vector<uint32_t>& sizes) {
         std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
         auto next = offsets_;
         for (uint64_t i = 0; i < terms.size(); ++i) {

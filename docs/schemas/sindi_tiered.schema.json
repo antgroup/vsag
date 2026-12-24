@@ -63,6 +63,10 @@
           "type": "number", "minimum": 0, "exclusiveMaximum": 16, "default": 0.045,
           "description": "Manual minimum weight outside the head.", "x-vsag-tier": 3
         },
+        "low_memory_build": {
+          "type": "boolean", "default": false,
+          "description": "Reduce temporary posting storage during construction without changing the saved layout.", "x-vsag-tier": 3
+        },
         "build_thread_count": {
           "type": "integer", "minimum": 1, "maximum": 4096, "default": 1,
           "description": "Threads used to unpack postings.", "x-vsag-tier": 3

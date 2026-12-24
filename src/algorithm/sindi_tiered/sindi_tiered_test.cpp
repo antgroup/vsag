@@ -238,6 +238,88 @@ make_tiered(const nlohmann::json& options) {
     return Factory::CreateIndex("sindi_tiered", params.dump());
 }
 
+TEST_CASE("Tiered compact build preserves sorted postings and snapshots", "[ut][SindiTiered]") {
+    const auto threads = GENERATE(1, 3);
+    const auto width = GENERATE(4096, 8192);
+    const bool hard_budget = GENERATE(false, true);
+    CAPTURE(threads, width, hard_budget);
+    constexpr uint32_t rows = 17011;
+    std::vector<SparseVector> docs(rows);
+    std::vector<int64_t> labels(rows);
+    std::iota(labels.begin(), labels.end(), int64_t(1) << 36);
+    // 0 and UINT32_MAX collide in the radix. Break equal-weight ties by row,
+    // including rows spanning multiple windows and one zero-only row.
+    std::array<uint32_t, 4> ids{UINT32_MAX, 42, 0, 4097};
+    std::vector<std::array<float, 4>> values(rows);
+    for (uint32_t i = 1; i < rows; ++i) {
+        values[i] = {1.0F, static_cast<float>(i % 19) / 19, 0.0001F, (i % 3 != 0) ? 65504.F : 0.F};
+        docs[i] = {4, ids.data(), values[i].data()};
+    }
+    docs[0] = {4, ids.data(), values.front().data()};
+    docs[1] = {};
+    auto data = dataset(docs.data(), rows, labels.data());
+    Json params = {{"adaptive", true}, {"window_size", width}, {"build_thread_count", threads}};
+    if (hard_budget) {
+        params["memory_budget"] = 345000;
+    }
+    auto ref = make_tiered(params).value();
+    REQUIRE(ref->Build(data).has_value());
+    params["low_memory_build"] = true;
+    auto compact = make_tiered(params).value();
+    REQUIRE(compact->Build(data).has_value());
+    REQUIRE(ref->GetStats() == compact->GetStats());
+    std::stringstream expected;
+    std::stringstream actual;
+    REQUIRE(ref->Serialize(expected).has_value());
+    REQUIRE(compact->Serialize(actual).has_value());
+    REQUIRE(expected.str() == actual.str());
+
+    params.erase("low_memory_build");
+    auto reloaded = make_tiered(params).value();
+    REQUIRE(reloaded->Deserialize(actual).has_value());
+    auto q = dataset(&docs.back());
+    auto baseline = ref->KnnSearch(q, 10, "{}").value();
+    for (const auto& idx : {compact, reloaded}) {
+        auto r = idx->KnnSearch(q, 10, "{}").value();
+        REQUIRE(r->GetDim() == baseline->GetDim());
+        for (int64_t i = 0; i < r->GetDim(); ++i) {
+            REQUIRE(r->GetIds()[i] == baseline->GetIds()[i]);
+            REQUIRE(r->GetDistances()[i] == baseline->GetDistances()[i]);
+        }
+    }
+}
+
+TEST_CASE("Tiered compact manual build rejects invalid rows before publication",
+          "[ut][SindiTiered]") {
+    REQUIRE_FALSE(make_tiered({{"low_memory_build", 1}}).has_value());
+    auto params = Json{{"head_size", 1}, {"middle_end", 2}, {"low_memory_build", true}};
+    auto index = make_tiered(params).value();
+    uint32_t term = UINT32_MAX;
+    float weights[]{65536.F, 1.F, 1.F, 0.5F};
+    int64_t labels[]{7, 9, 3, 11};
+    SparseVector docs[] = {{1, &term, weights},
+                           {1, &term, weights + 1},
+                           {1, &term, weights + 2},
+                           {1, nullptr, weights + 3}};
+    auto data = dataset(docs, 4, labels);
+    REQUIRE_FALSE(index->Build(data).has_value());
+    REQUIRE(index->GetNumElements() == 0);
+    docs[3].ids_ = &term;
+    REQUIRE(index->Build(data).has_value());
+    params["low_memory_build"] = false;
+    auto normal = make_tiered(params).value();
+    REQUIRE(normal->Build(data).has_value());
+    REQUIRE(normal->GetStats() == index->GetStats());
+    auto q = dataset(docs + 1);
+    auto a = index->KnnSearch(q, 4, "{}").value();
+    auto b = normal->KnnSearch(q, 4, "{}").value();
+    REQUIRE(a->GetDim() == b->GetDim());
+    for (int64_t i = 0; i < a->GetDim(); ++i) {
+        REQUIRE(a->GetIds()[i] == b->GetIds()[i]);
+        REQUIRE(a->GetDistances()[i] == b->GetDistances()[i]);
+    }
+}
+
 TEST_CASE("Tiered outliers share the sorted head and survive reload", "[ut][SindiTiered]") {
     uint32_t term = 9;
     float weights[] = {1, 0x1p18F, 0.5F, 0x1p40F};
@@ -248,6 +330,7 @@ TEST_CASE("Tiered outliers share the sorted head and survive reload", "[ut][Sind
     int64_t ids[] = {17, 42, 55, 71};
     auto base = dataset(docs, 4, ids);
     auto options = Json{{"adaptive", true}, {"memory_budget", 1024}};
+    options["low_memory_build"] = GENERATE(false, true);
     const auto index = make_tiered(options).value();
     REQUIRE(index->Build(base).has_value());
     REQUIRE(Json::parse(index->GetStats())["blocks"][0]["outliers"] == 2);
@@ -1075,8 +1158,10 @@ TEST_CASE("Tiered reloads the layout and rerank data through all readers", "[ut]
         opts["min_weight"] = 0;
         opts["tail_threshold"] = 0;
     }
+    opts["low_memory_build"] = GENERATE(false, true);
     auto built = make_tiered(opts).value();
     REQUIRE(built->Build(base).has_value());
+    opts.erase("low_memory_build");
     auto query = dataset(docs.data());
     auto gold = built->KnnSearch(query, 5, "{}").value();
     std::stringstream stream;
