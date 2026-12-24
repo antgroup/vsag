@@ -313,9 +313,9 @@ HGraphRaBitQFusedDataCell::ReorderCsr(const Vector<InnerIdType>& order,
     auto nav = [&](InnerIdType id) { return navigation_->GetMutableRecord(id); };
     auto tail = [&](InnerIdType id) { return supplement + uint64_t{id} * supplement_code_size_; };
 
-    // Reorder validates the entire bijection and builds new rows before commit.
-    // The remaining in-place cycles only copy bytes. In particular, a full
-    // second copy of the refinement codes is never needed.
+    // Commit point: Reorder validates the bijection and publishes the new CSR.
+    // Keep all checks and allocations above this call. The in-place cycles below
+    // must not throw, or the graph and its codes would refer to different IDs.
     csr_->Reorder(order, inverse);
     for (InnerIdType start = 0; start < n; ++start) {
         if (moved[start] or inverse[start] == start) {

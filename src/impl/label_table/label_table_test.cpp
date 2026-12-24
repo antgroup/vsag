@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "allocator/memory_record_allocator.h"
 #include "datacell/dense_duplicate_tracker.h"
 #include "impl/allocator/default_allocator.h"
 #include "unittest.h"
@@ -297,11 +298,12 @@ TEST_CASE("LabelTable Supports Configurable Remap Implementation", "[ut][LabelTa
 
 TEST_CASE("Compact label remaps keep only the entries needed by each layout", "[ut][LabelTable]") {
     const auto type = GENERATE(LabelRemapType::PG, LabelRemapType::ROBIN);
-    DefaultAllocator allocator;
+    fixtures::MemoryRecordAllocator allocator;
     LabelRemap remap(&allocator, type);
     constexpr InnerIdType count = 128;
     remap.Reserve(count);
     CHECK(remap.GetMemoryUsage() > count * sizeof(InnerIdType));
+    CHECK(remap.GetMemoryUsage() == allocator.GetCurrentMemory());
     remap.ResetCompact(count);
     remap.Reserve(count);
     InnerIdType id = 0;
@@ -352,6 +354,7 @@ TEST_CASE("Compact label remaps keep only the entries needed by each layout", "[
     CHECK(remap.Size() == count + 4);
     const auto allocated = remap.GetMemoryUsage();
     CHECK(allocated > count * sizeof(InnerIdType));
+    CHECK(allocated == allocator.GetCurrentMemory());
     std::map<LabelType, InnerIdType> snapshot;
     remap.ForEach([&](LabelType label, InnerIdType value) {
         REQUIRE(snapshot.emplace(label, value).second);
@@ -364,10 +367,12 @@ TEST_CASE("Compact label remaps keep only the entries needed by each layout", "[
     remap.Clear();
     CHECK(remap.Size() == 0);
     CHECK(remap.GetMemoryUsage() == allocated);
+    CHECK(remap.GetMemoryUsage() == allocator.GetCurrentMemory());
     CHECK_FALSE(remap.Find(0, id));
     CHECK_FALSE(remap.Find(-1, id));
     remap.Reset();
     CHECK(remap.GetMemoryUsage() == 0);
+    CHECK(allocator.GetCurrentMemory() == 0);
 }
 
 TEST_CASE("LabelTable compact reverse lookup survives relabel, deletion and remap reload",

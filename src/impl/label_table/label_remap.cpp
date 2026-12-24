@@ -16,8 +16,22 @@
 #include "label_remap.h"
 
 #include <numeric>
+#include <type_traits>
 
 namespace vsag {
+namespace {
+
+// robin_pg_map is a robin_map with a different growth policy. TSL can also
+// cache hashes implicitly, but only if that leaves the bucket size unchanged.
+template <class Key, class T, class Hash, class Equal, class Alloc, bool StoreHash, class Growth>
+uint64_t
+BucketBytes(const tsl::robin_map<Key, T, Hash, Equal, Alloc, StoreHash, Growth>& map) {
+    using Value = typename std::decay_t<decltype(map)>::value_type;
+    using Bucket = tsl::detail_robin_hash::bucket_entry<Value, StoreHash>;
+    return map.bucket_count() * sizeof(Bucket);
+}
+
+}  // namespace
 
 /**
  * @brief LabelRemap constructor implementation
@@ -119,12 +133,8 @@ LabelRemap::InsertCompact(InnerIdType label, InnerIdType inner_id, bool overwrit
 
 uint64_t
 LabelRemap::GetMemoryUsage() const {
-    // Both TSL maps use an integral key and the default hash (no cached hash).
-    using Bucket =
-        tsl::detail_robin_hash::bucket_entry<UnorderedMap<LabelType, InnerIdType>::value_type,
-                                             false>;
-    const auto buckets = pg_map_ ? pg_map_->bucket_count() : robin_map_->bucket_count();
-    return buckets * sizeof(Bucket) + ids_.capacity() * sizeof(InnerIdType);
+    const auto buckets = pg_map_ ? BucketBytes(*pg_map_) : BucketBytes(*robin_map_);
+    return buckets + ids_.capacity() * sizeof(InnerIdType);
 }
 
 /**

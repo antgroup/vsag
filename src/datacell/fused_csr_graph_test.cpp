@@ -293,7 +293,7 @@ TEST_CASE("Fused CSR readers see whole rows during replacement and compaction",
 
 TEST_CASE("CSR permutations validate both directions before replacing any row",
           "[ut][fused_csr_graph][csr_order]") {
-    DefaultAllocator allocator;
+    CsrFailureAllocator allocator;
     FusedCsrGraph graph(&allocator, 4);
     graph.Replace(0, {{1, 2, 2}, &allocator});
     graph.Replace(1, Vector<InnerIdType>(1, 0, &allocator));
@@ -304,7 +304,22 @@ TEST_CASE("CSR permutations validate both directions before replacing any row",
     REQUIRE_THROWS(graph.Reorder(order, order));
     CheckCsrRow(graph, 0, {1, 2, 2});
     CheckCsrRow(graph, 1, {0});
-    graph.Reorder(order, inverse);
+    const auto original = SaveCsr(graph, 3);
+    // Fail each allocation in turn, then retry the same permutation on the live graph.
+    int64_t failures = 0;
+    for (; failures < 32; ++failures) {
+        allocator.remaining = failures;
+        try {
+            graph.Reorder(order, inverse);
+            allocator.remaining = -1;
+            break;
+        } catch (const std::bad_alloc&) {
+            allocator.remaining = -1;
+            REQUIRE(SaveCsr(graph, 3) == original);
+        }
+    }
+    REQUIRE(failures > 0);
+    REQUIRE(failures < 32);
     CheckCsrRow(graph, 0, {2});
     CheckCsrRow(graph, 1, {});
     CheckCsrRow(graph, 2, {0, 1, 1});

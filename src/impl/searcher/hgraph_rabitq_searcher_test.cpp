@@ -1047,7 +1047,7 @@ make_fused_fixture(const std::shared_ptr<Allocator>& allocator,
         auto io_param = std::make_shared<MemoryIOParameter>();
         fixture.flatten =
             std::make_shared<FallbackTraversalSplitDataCell>(quant_param, io_param, common_param);
-    } else if (pca_dim != 0) {
+    } else if (external_supplement) {
         auto quant_param = QuantizerParameter::GetQuantizerParameterByJson(quant_json);
         fixture.flatten = std::make_shared<CountingSupplementCodes>(
             quant_param, std::make_shared<MemoryIOParameter>(), common_param);
@@ -1144,8 +1144,11 @@ TEST_CASE("External 4+4 route preserves full-dimensional scoring and first ties 
     auto allocator = SafeAllocator::FactoryDefaultAllocator();
     constexpr uint64_t dim = 64;
     constexpr InnerIdType count = 12;
-    auto fx = make_fused_fixture(allocator, dim, 8, 4, count, false, true, false, 16, true);
-    REQUIRE(fx.graph->PcaCodec() != nullptr);
+    const bool ginger_pca = GENERATE(false, true);
+    CAPTURE(ginger_pca);
+    auto fx = make_fused_fixture(
+        allocator, dim, 8, 4, count, false, true, false, ginger_pca ? 16 : 0, ginger_pca);
+    REQUIRE((fx.graph->PcaCodec() != nullptr) == ginger_pca);
     auto codes = std::dynamic_pointer_cast<CountingSupplementCodes>(fx.flatten);
     REQUIRE(codes != nullptr);
     codes->rows_read = 0;
@@ -1188,23 +1191,53 @@ TEST_CASE("External 4+4 route preserves full-dimensional scoring and first ties 
     auto computer = fx.split->FactoryFusedComputer(fx.vectors.data());
     RaBitQFusedTraversalQuery query;
     REQUIRE(fx.split->GetFusedTraversalQuery(computer, &query));
+    REQUIRE(query.affine);
+    REQUIRE(fx.graph->HasExternalSupplement());
     REQUIRE(query.filter_bits == 4);
     REQUIRE(query.supplement_bits == 4);
+    auto supplement = fx.supplements[0];
+    const float full_metadata[] = {-500.0F, 0.0F};
+    std::memcpy(
+        supplement.data() + query.supplement_metadata_offset, full_metadata, sizeof(full_metadata));
     const auto set_score = [&](InnerIdType id, float distance, float error) {
         auto filter = fx.filters[0];
         const float metadata[] = {distance, 0.0F, error};
         std::memcpy(filter.data() + query.one_bit_metadata_offset, metadata, sizeof(metadata));
-        fx.graph->SetFusedCodes(id, fx.clusters[0], filter.data(), fx.supplements[0].data());
+        fx.graph->SetFusedCodes(id, fx.clusters[0], filter.data(), supplement.data());
+        route->SetFusedCodes(id, fx.clusters[0], filter.data(), supplement.data());
     };
-    row = {8, 3, 1, 6, 5, 2, 7};
-    route->InsertNeighborsById(0, row);
+    const auto check_route = [&](InnerIdType expected, InnerIdType expected_inline) {
+        CAPTURE(expected, expected_inline);
+        row = {8, 3, 1, 6, 5, 2, 7};
+        route->InsertNeighborsById(0, row);
+        const auto batch = searcher.Route(route, fx.graph, fx.flatten, computer, 0, true);
+        CHECK(batch == expected);
+        CHECK(searcher.Route(route, route, fx.flatten, computer, 0, true) == expected_inline);
+
+        // Move 8 to the scalar tail, then score both contenders entirely in the scalar loop.
+        // Preserve their relative order so an equal score must still favor 8.
+        row = {3, 1, 6, 5, 8, 2, 7};
+        route->InsertNeighborsById(0, row);
+        CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == batch);
+        row = {8, 7};
+        route->InsertNeighborsById(0, row);
+        CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == batch);
+    };
     const auto invalid = std::numeric_limits<float>::quiet_NaN();
-    set_score(0, 1000.0F, 0.0F);
+    for (InnerIdType id = 0; id <= 6; ++id) {
+        set_score(id, 1000.0F, 0.0F);
+    }
     set_score(8, -1000.0F, invalid);
     set_score(7, -1000.0F, 0.0F);
-    CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == 8);
+    check_route(8, 8);
     set_score(8, invalid, 0.0F);
-    CHECK(searcher.Route(route, fx.graph, fx.flatten, computer, 0, true) == 7);
+    check_route(7, 7);
+
+    // Only an inline view can rescue 8 with its full score of -500 plus the common cluster term.
+    REQUIRE(fx.graph->GetCodeView(8).supplement_code == nullptr);
+    REQUIRE(route->GetCodeView(8).supplement_code != nullptr);
+    set_score(7, -100.0F, 0.0F);
+    check_route(7, 8);
     CHECK(codes->rows_read == 0);
 }
 

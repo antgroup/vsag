@@ -1669,15 +1669,19 @@ route_direct_fused(const GraphInterfacePtr& route_graph,
                    Allocator* allocator,
                    const MutexArrayPtr& neighbors_mutex,
                    const Scorer& scorer) {
-    const auto score = [&fused_graph, &scorer](InnerIdType id, float* distance) {
+    const auto recover_score = [&scorer](const HGraphRaBitQFusedDataCell::CodeView& node,
+                                         float* distance) {
+        // An unusable bound can still leave a valid filter distance. Only inline views
+        // expose a supplement for full scoring. Routing never fetches external records.
+        return scorer.HasValidFilterDistance(node, *distance) or
+               (node.supplement_code != nullptr and scorer.FullDirect(node, distance));
+    };
+    const auto score = [&](InnerIdType id, float* distance) {
         const auto node = fused_graph->GetCodeView(id);
         float lower_bound = 0.0F;
         float filter_inner_product = 0.0F;
-        if (scorer.Estimate(node, distance, &lower_bound, &filter_inner_product) or
-            scorer.HasValidFilterDistance(node, *distance)) {
-            return true;
-        }
-        return node.supplement_code != nullptr and scorer.FullDirect(node, distance);
+        return scorer.Estimate(node, distance, &lower_bound, &filter_inner_product) or
+               recover_score(node, distance);
     };
     float current_distance = 0.0F;
     if (not score(entry_point, &current_distance)) {
@@ -1715,11 +1719,9 @@ route_direct_fused(const GraphInterfacePtr& route_graph,
                 float ips[4];
                 bool valid[4];
                 scorer.EstimateBatch4(nodes, distances, bounds, ips, valid);
-                // An unusable bound can still have a valid filter distance. Keep the
-                // first minimum in adjacency order, including ties with the scalar tail.
+                // Keep the first minimum in adjacency order, including ties with the scalar tail.
                 for (uint32_t lane = 0; lane < 4; ++lane) {
-                    if ((valid[lane] or
-                         scorer.HasValidFilterDistance(nodes[lane], distances[lane])) and
+                    if ((valid[lane] or recover_score(nodes[lane], distances + lane)) and
                         distances[lane] < current_distance) {
                         current_distance = distances[lane];
                         entry_point = neighbors[i + lane];
