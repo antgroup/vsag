@@ -1853,6 +1853,11 @@ TEST_CASE("D2Graph static KNN handles small expansion budgets", "[ut][hgraph][d2
                    "rabitq_bits_per_dim_base":3,"rabitq_bits_per_dim_precise":5,
                    "rabitq_fused_datacell":true,"rabitq_use_fht":true,"fast_encode_rabitq":true,
                    "support_duplicate":false,"store_raw_vector":false,"use_reorder":true)";
+        const bool compressed = GENERATE(false, true);
+        CAPTURE(compressed);
+        if (compressed) {
+            codes += R"(,"rabitq_fused_graph_storage":"ginger_csr")";
+        }
     }
     auto result = vsag::Factory::CreateIndex(
         "hgraph",
