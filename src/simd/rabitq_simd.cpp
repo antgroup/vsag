@@ -21,6 +21,13 @@
 #include "simd_dispatch.h"
 
 namespace vsag {
+RaBitQFloatBinaryBatch32Type RaBitQFloatBinaryIPBatch32 =
+#if defined(ENABLE_AVX512)
+    SimdStatus::SupportAVX512() ? avx512::RaBitQFloatBinaryIPBatch32 : nullptr;
+#else
+    nullptr;
+#endif
+
 static RaBitQRefineBatch4
 get_three_bit_refine_batch4() {
 #if defined(ENABLE_AVX512)

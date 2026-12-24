@@ -8114,6 +8114,67 @@ enum class SearchMode {
 | `limited_size_` | `int64_t` | `-1` | Maximum returned matches in range mode (`-1` means unlimited). |
 | `params_str_` | `std::string` | `""` | Algorithm-specific runtime search JSON (such as `ef_search` or `scan_buckets_count`). |
 
+### Pruning segments before opening their indexes
+
+A **segment** is a group of vectors with its own search index. Its **summary** stores a center and radius covering all vectors in that segment and, optionally, a graph of compressed cluster centers and their covering radii. VSAG can check the summary before loading the index.
+
+For a single dense FP32 KNN query, set `request.threshold_` to the current kth distance from previously searched segments. Leave it unset until you have k eligible hits. Use the same [distance units](../guide/core_concepts.md) throughout, including **squared** distance for `l2`. Ties at the threshold remain eligible.
+
+1. Optionally use `vsag::balanced_kmeans_partition(base, segment_count, options)` to group input row offsets into segments whose sizes differ by at most one. Set `options.metric` to match every index (`l2`, `ip`, or `cosine`).
+2. Call `vsag::SegmentSummary::Build(segment, options)` on all rows of each immutable segment. Keep the summaries resident and persist them separately with `Serialize()` and `Deserialize()`. Rebuild a summary before publishing new or changed vectors. Pass `nullptr` for a missing or stale summary to force a search.
+3. Call `vsag::search_segments(summaries, request, search)`. It checks the enclosing ball first, then the 1-bit RaBitQ graph of cluster representatives. The bounds account for the distance from each decoded representative to the rows it covers. `options.graph_nodes` limits the representatives per segment (default `32`, maximum `256`, `0` disables the graph). Use `summary->Probe(request)` to inspect one segment's decision and distance bounds.
+4. Open each surviving index inside the callback and forward the supplied request to `SearchWithRequest`. The cutoff tightens as hits accumulate. Return globally unique IDs and exact FP32 distances. Keep indexes that own result buffers alive until `search_segments` returns.
+
+Without an initial cutoff, the first search uses the segment with the smallest upper bound. The remaining segments follow increasing lower bounds. Only actual eligible hits set a new cutoff. Merge earlier hits with `result.neighbors` in the caller.
+
+The graph skips a segment only when the bounds exclude every cluster, including those covered by neighboring nodes. When loading a summary, VSAG verifies the reconstructed centers before using their covering radii. If it cannot reproduce a legacy checksum, distance pruning for that segment uses only its outer ball. Broadly overlapping clusters can still require a search of every segment. Compare `searched`, `skipped_by_ball`, `skipped_by_rabitq`, and `visited_nodes` on representative queries before increasing `graph_nodes`.
+
+See the [runnable C++ example](https://github.com/antgroup/vsag/blob/main/examples/cpp/602_utils_segment_pruning.cpp) for separate summary storage and lazy index loading.
+
+### Routing queries to remote segments
+
+The **coordinator** is the database node that receives a query and merges results from other nodes. It runs `vsag::SegmentRouter` using only the summaries and optional calibration statistics. Each worker keeps its own vectors and search index.
+
+```text
+Build    Workers  →  segment IDs, versions and summaries  →  Coordinator
+Search   Query    →  SegmentRouter::Select                →  segment IDs
+         Database →  RPCs to the selected workers         →  merged top-k
+```
+
+`Select` accepts one dense FP32 KNN request and returns segment IDs in ascending order. The database maps IDs to workers and sends the RPCs.
+
+1. Each worker publishes its segment ID, version, and the `Binary` from `SegmentSummary::Serialize()`. Register every live segment with `router.AddSegment(id, version, binary)`. Register `nullptr` for a missing summary so that the ID is always returned.
+2. For probabilistic pruning with `l2`, load the same summaries into an offline router. Call `Calibrate(queries, topk, truth_segment_ids)` with representative queries. For each query, supply the IDs of every segment containing an exact global top-k result, including all ties at rank k.
+3. Install the returned `SegmentRoutingCalibration` with `offline.SetCalibration(calibration)`. Publish the `Binary` from `offline.Serialize()`. It contains segment IDs, versions, summaries and the installed calibration statistics.
+4. On the coordinator, call `vsag::SegmentRouter::Deserialize(snapshot)` once and reuse the returned router for queries. The coordinator needs no segment vectors, indexes or calibration queries. To load segments individually, use `AddSegment` for each one and call `SetCalibration` after loading the matching catalog.
+
+```cpp
+#include <vsag/vsag.h>
+
+tl::expected<std::vector<uint64_t>, vsag::Error>
+route(const vsag::SegmentRouter& router, const vsag::SearchRequest& request) {
+    vsag::RoutingParameters params;
+    params.confidence = 0.95;
+    return router.Select(request, params);
+}
+```
+
+The router ranks each segment by the minimum estimated distance to its 1-bit RaBitQ representatives. Segments without encoded representatives bypass rank pruning. For each calibration query, record the worst rank among the required segments, or rank 1 if none have encoded representatives. Sort these n ranks and take the value M at position `ceil((n + 1) * p)` (one-based) for confidence p in `(0, 1]`. The router keeps the first M ranked segments. If the position exceeds n, it keeps all ranks.
+
+Confidence targets the probability of retaining **all** required segments for a query. Measure recall and fanout on separate queries before deployment.
+
+`Calibrate` and `Select` use the same RaBitQ scoring path and retain the v1 summary and snapshot formats. By default, segments share the same fast Hadamard transform (FHT) signs. The router checks each model and reuses a query rotation only when the signs match. Each segment keeps its own centroid and uses its own rotation when the signs differ.
+
+With the same v1 snapshot, FP32 query and request parameters, x86-64 and ARM64 select the same segment IDs. Rotation, normalization and distance estimation follow a fixed arithmetic order. The AVX-512 and portable implementations use the same reduction order for blocks of 32 representatives. Equal scores are ordered by segment ID.
+
+Ranking uses the saved codes directly. If a legacy center checksum cannot be reproduced, the router keeps the calibration and still ranks that segment. An invalid snapshot checksum fails deserialization.
+
+The router disables probabilistic pruning at the default `confidence = 1.0`, when calibration is missing, when k changes, or when a request includes a filter. A supplied `request.threshold_` still allows conservative pruning.
+
+Use a higher version to replace a summary and `RemoveSegment(id, version)` to retire the matching version. If loading a replacement fails, the previous summary remains active. Register the new version with `nullptr` before serving changed data without its summary. Catalog changes invalidate calibration. Keep each query on a consistent catalog snapshot through RPC dispatch.
+
+See the [C++ routing example](https://github.com/antgroup/vsag/blob/main/examples/cpp/603_utils_segment_router.cpp) for separate offline and online routers.
+
 ### Custom query distance callback
 
 `distance_batch_func_` lets application code score candidate external IDs directly (smaller finite scores rank better), keeping custom query representations outside VSAG:
