@@ -40,9 +40,9 @@ router_rows(const std::vector<float>& data, int64_t dim = 8) {
 SegmentSummaryPtr
 cluster(float center, uint32_t nodes = 5) {
     // Five representatives exercise both four-way and trailing scalar distance computation.
-    std::vector<float> data(5 * 8, center);
-    for (int i = 0; i < 5; ++i) {
-        data[i * 8] += static_cast<float>(i - 2);
+    std::vector<float> data(5U * 8U, center);
+    for (uint64_t i = 0; i < 5; ++i) {
+        data[i * 8] += static_cast<float>(i) - 2.0F;
     }
     return SegmentSummary::Build(router_rows(data), {"l2", 8, nodes}).value();
 }
@@ -90,7 +90,7 @@ TEST_CASE("Rank calibration uses each query's worst true rank and breaks ties by
     for (auto id : {10, 80, 20, 50}) {
         REQUIRE(coordinator.AddSegment(id, 3, bytes));
     }
-    const std::vector<float> data(3 * 8, 1);
+    const std::vector<float> data(3U * 8U, 1);
     auto profile = offline.Calibrate(router_rows(data), 2, {{10}, {20, 10}, {10, 50}});
     REQUIRE(profile);
     CHECK(profile->topk == 2);
@@ -143,6 +143,7 @@ TEST_CASE("Router selects query-dependent IDs with thread-local query state",
     CHECK(calibration->rank_counts == Ids({2, 0}));
     REQUIRE(router.SetCalibration(*calibration));
     std::vector<std::future<bool>> tasks;
+    tasks.reserve(4);
     for (int worker = 0; worker < 4; ++worker) {
         tasks.push_back(std::async(std::launch::async, [&, worker]() {
             for (int i = 0; i < 32; ++i) {

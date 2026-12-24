@@ -21,13 +21,13 @@
 
 namespace {
 
-constexpr int64_t dim = 8;
+constexpr int64_t DIM = 8;
 
 vsag::DatasetPtr
 rows(const std::vector<float>& data) {
     return vsag::Dataset::Make()
-        ->NumElements(static_cast<int64_t>(data.size()) / dim)
-        ->Dim(dim)
+        ->NumElements(static_cast<int64_t>(data.size()) / DIM)
+        ->Dim(DIM)
         ->Float32Vectors(data.data())
         ->Owner(false);
 }
@@ -35,9 +35,9 @@ rows(const std::vector<float>& data) {
 // Each worker publishes only the summary of its immutable segment.
 vsag::Binary
 build_summary(float center) {
-    std::vector<float> points(2 * dim, 0);
+    std::vector<float> points(2 * DIM, 0);
     points[0] = center - 1;
-    points[dim] = center + 1;
+    points[DIM] = center + 1;
     auto summary = vsag::SegmentSummary::Build(rows(points)).value();
     return summary->Serialize().value();
 }
@@ -63,8 +63,8 @@ build_snapshot() {
     std::vector<std::vector<uint64_t>> truth;
     auto add_samples = [&](float center, uint64_t id) {
         for (int i = 1; i <= 8; ++i) {
-            samples.resize(samples.size() + dim, 0);
-            samples[samples.size() - dim] = center + 0.1F * i;
+            samples.resize(samples.size() + DIM, 0);
+            samples[samples.size() - DIM] = center + 0.1F * static_cast<float>(i);
             truth.push_back({id});
         }
     };
@@ -85,7 +85,7 @@ main() try {
 
     // Load the published snapshot once on the coordinator, then reuse it across queries.
     auto coordinator = vsag::SegmentRouter::Deserialize(snapshot).value();
-    std::vector<float> query(dim, 0);
+    std::vector<float> query(DIM, 0);
     query[0] = 99.5F;
     vsag::SearchRequest request;
     request.query_ = rows(query);
