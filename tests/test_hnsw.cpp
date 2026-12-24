@@ -1206,9 +1206,14 @@ TEST_CASE("Filtered search keeps bridges between filter-rejected nodes",
                  std::make_tuple(std::string("hgraph"),
                                  std::string(R"({"dtype":"float32","metric_type":"l2","dim":4,
                             "index_param":{"base_quantization_type":"fp32","max_degree":16,
+                            "graph_type":"odescent","build_thread_count":1,
                             "ef_construction":100}})"),
                                  std::string(R"({"hgraph":{"ef_search":50,"skip_ratio":1.0}})")));
-    CAPTURE(name);
+    // Exercise both the default traversal and the original high-skip regression.
+    if (name == "hgraph" and GENERATE(false, true)) {
+        search_param = R"({"hgraph":{"ef_search":50,"skip_ratio":1.0,"use_pathseer":false}})";
+    }
+    CAPTURE(name, search_param);
 
     auto index = vsag::Factory::CreateIndex(name, build_param).value();
     auto base = vsag::Dataset::Make();
