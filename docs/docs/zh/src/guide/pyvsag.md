@@ -277,6 +277,95 @@ print(pyvsag.__version__)
 - **OpenMP 共存与多进程：** `pyvsag` 对自带的 OpenMP 符号做了隔离，可与 PyTorch、scikit-learn 按任意顺序在同一进程内导入（已在 `torch==2.15.0`、`scikit-learn==1.9.1` 与 `KMP_DUPLICATE_LIB_OK=FALSE` 下验证）。使用 `multiprocessing` 时请务必采用 `spawn` 启动方式，切勿跨 `fork` 共享 `Index` 实例。
 - **浅拷贝语义：** `copy.copy(index)` 与原对象共享同一个原生索引句柄，底层资源在最后一个 Python 引用被回收时释放。
 
+## 用可读的词项表示稀疏向量（SINDI）
+
+`pyvsag` 的稀疏向量采用 CSR 格式，效率高但不便于手写：三个数组里放的是数字形式的
+term ID，而不是词本身。处理文本、标签或关键词时，可以用 `pyvsag.sparse` 把
+`{词项: 权重}` 的映射转换成 CSR 格式。
+
+两个辅助函数覆盖完整流程：
+
+```python
+import pyvsag
+from pyvsag.sparse import build_term_vocabulary, term_weights_to_csr
+
+documents = [
+    {"vector": 1.0, "search": 0.8},
+    {"database": 1.2, "index": 0.6},
+    {"vector": 0.7, "database": 0.9},
+]
+
+# ID 按词项字典序分配，因此映射结果与字典插入顺序无关。
+vocabulary = build_term_vocabulary(documents)
+index_pointers, indices, values = term_weights_to_csr(documents, vocabulary)
+```
+
+`term_weights_to_csr` 返回连续的 `numpy` 数组，dtype 与绑定层要求一致：
+`index_pointers` 和 `indices` 为 `uint32`，`values` 为 `float32`；每个向量内部的
+词项按 term ID 升序输出。空映射会保留为长度为零的行，因此 `index_pointers` 长度
+恒为 `len(documents) + 1`，且首元素为 `0`。
+
+### 查询必须复用同一份词表
+
+查询向量必须与入库文档使用相同的 term ID。用基础数据构建的词表来转换查询：
+
+```python
+query_pointers, query_indices, query_values = term_weights_to_csr(
+    [{"vector": 1.0, "database": 0.5}], vocabulary
+)
+```
+
+默认情况下遇到词表中不存在的词项会抛出 `ValueError`，并在错误信息中列出所有缺失的
+词项。传入 `unknown_terms="ignore"` 则忽略未知词项，已知词项的 ID 不受影响：
+
+```python
+query_pointers, query_indices, query_values = term_weights_to_csr(
+    [{"vector": 1.0, "unseen": 0.3}], vocabulary, unknown_terms="ignore"
+)
+```
+
+### 两个容易混淆的参数
+
+| 参数 | 位置 | 含义 |
+| --- | --- | --- |
+| `dim` | 顶层 | 单个稀疏向量支持的最大非零项数量，**不限制** term ID 大小。 |
+| `term_id_limit` | `index_param` 内 | 词表上界，必须不小于 `max_term_id + 1`。 |
+
+```python
+import json
+
+parameters = json.dumps({
+    "dtype": "sparse",
+    "metric_type": "ip",
+    "dim": max(len(document) for document in documents),
+    "index_param": {
+        "term_id_limit": len(vocabulary),   # ID 连续时取词表大小即可
+        "window_size": 50000,
+        "use_reorder": True,
+        "rerank_type": "fp32",
+    },
+})
+
+index = pyvsag.Index("sindi", parameters)
+index.build(
+    index_pointers=index_pointers,
+    indices=indices,
+    values=values,
+    ids=[1001, 1002, 1003],
+)
+```
+
+如果外部 term ID 存在较大空洞，可以启用 `remap_term_ids: true`，或相应放大
+`term_id_limit`。
+
+### 什么时候直接写 CSR
+
+CSR 数组本身就是传输格式。如果上游流程已经产出稠密的 term ID（例如离线构建的
+BM25 索引），直接构造 `index_pointers`、`indices` 和 `values` 可以少一次转换，
+是更快的路径。这两个辅助函数解决的是可读性，不是性能。
+
+完整可运行示例见 `examples/python/109_index_sindi.py`。
+
 ## 下一步
 
 - [5 分钟快速上手](quickstart.md) 与[核心概念](core_concepts.md) — 回顾索引生命周期、距离度量公式与 JSON 参数结构。
