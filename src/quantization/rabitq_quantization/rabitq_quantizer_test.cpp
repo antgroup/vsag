@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,8 @@
 #include "impl/logger/logger.h"
 #include "quantization/quantizer_test.h"
 #include "quantization/scalar_quantization/sq4_uniform_quantizer.h"
+#include "storage/stream_reader.h"
+#include "storage/stream_writer.h"
 #include "unittest.h"
 #include "utils/util_functions.h"
 using namespace vsag;
@@ -339,6 +342,71 @@ TEMPLATE_TEST_CASE_SIG("RaBitQ split preserves residual lengths and original vec
             check_distance(base.data(), query.data(), expected);
         }
     }
+}
+
+TEMPLATE_TEST_CASE_SIG("RaBitQ Split excludes discarded PCA energy without MRQ",
+                       "[ut][RaBitQuantizer][rabitq_split][split_norms][pca_energy]",
+                       ((MetricType metric), metric),
+                       MetricType::METRIC_TYPE_IP,
+                       MetricType::METRIC_TYPE_COSINE) {
+    constexpr uint64_t dim = 64;
+    IndexCommonParam common;
+    common.dim_ = dim;
+    common.metric_ = metric;
+    common.allocator_ = SafeAllocator::FactoryDefaultAllocator();
+    auto param = std::make_shared<RaBitQuantizerParameter>();
+    param->pca_dim_ = dim / 2;
+    param->num_bits_per_dim_base_ = 8;
+    param->num_bits_per_dim_filter_ = 3;
+    param->rabitq_version_ = RaBitQuantizerParameter::RABITQ_VERSION_SPLIT;
+
+    // Only the first 32 axes vary. Shifting the mean changes the centered
+    // residuals, but must not change the inner product of the projections.
+    const float shift = GENERATE(0.0F, 2.0F);
+    const bool reload = GENERATE(false, true);
+    CAPTURE(shift, reload);
+    std::vector<float> training(dim * dim, 0.0F);
+    for (uint64_t i = 0; i < dim; ++i) {
+        training[i * dim] = shift;
+        training[i * dim + i / 2] += i % 2 == 0 ? 1.0F : -1.0F;
+    }
+    RaBitQuantizer<metric> trained(param, common);
+    REQUIRE(trained.Train(training.data(), dim));
+    RaBitQuantizer<metric> restored(param, common);
+    if (reload) {
+        std::stringstream stream;
+        IOStreamWriter writer(stream);
+        trained.Serialize(writer);
+        IOStreamReader reader(stream);
+        restored.Deserialize(reader);
+    }
+    auto& quantizer = reload ? restored : trained;
+    auto check = [&](const float* base, const float* query, float expected) {
+        std::vector<uint8_t> code(quantizer.GetCodeSize());
+        std::vector<uint8_t> filter(quantizer.GetOneBitCodeSize());
+        std::vector<uint8_t> supplement(quantizer.GetSupplementCodeSize());
+        REQUIRE(quantizer.EncodeOne(base, code.data()));
+        quantizer.SplitCode(code.data(), filter.data(), supplement.data());
+        auto computer = quantizer.FactoryComputer();
+        computer->SetQuery(query);
+        float distance = 0.0F;
+        REQUIRE(quantizer.ComputeDistWithSplitCode(
+            *computer, filter.data(), supplement.data(), &distance));
+        REQUIRE(std::abs(distance - expected) < 1e-4F);
+        REQUIRE(std::abs(quantizer.ComputeDist(*computer, code.data()) - expected) < 1e-4F);
+        REQUIRE(quantizer.ComputeDistWithOneBitLowerBound(
+            *computer, filter.data(), &distance, nullptr));
+        REQUIRE(std::abs(distance - expected) < 1e-4F);
+    };
+
+    std::vector<float> a(dim, 0.0F);
+    std::vector<float> b(dim, 0.0F);
+    a[0] = 1.0F;
+    b[0] = -1.0F;
+    b[dim - 1] = 4.0F;
+    check(b.data(), a.data(), 2.0F);
+    check(a.data(), b.data(), 2.0F);
+    check(a.data(), a.data(), 0.0F);
 }
 
 TEST_CASE("Standard RaBitQ keeps its unit divisor at the centroid",

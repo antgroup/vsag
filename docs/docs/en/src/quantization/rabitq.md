@@ -100,9 +100,13 @@ preprocessing (when `pca_dim > 0`) trains a projection matrix.
 
 ## Metric compatibility
 
-`l2`, `ip`, `cosine` — all supported. The binary distance kernel is a
-popcount over XORed code words; for `ip` / `cosine` the implementation
-also tracks a residual norm so the inner-product estimate is unbiased.
+RaBitQ supports `l2`, `ip` and `cosine`. With PCA reduction, the default index
+configuration estimates inner products and cosine similarities in the retained
+subspace. Both norms use the projection of the original vector before centering.
+A component outside that subspace cannot improve a candidate's score.
+
+Rebuild existing PCA-reduced IP and cosine indexes to regenerate the stored
+norms. Loading an existing snapshot preserves its codes.
 
 ## Tips
 

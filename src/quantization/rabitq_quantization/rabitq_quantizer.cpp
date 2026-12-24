@@ -223,6 +223,35 @@ RaBitQuantizer<metric>::RaBitQuantizer(const QuantizerParamPtr& param,
                              common_param){};
 
 template <MetricType metric>
+void
+RaBitQuantizer<metric>::RefreshPcaOrigin() {
+    if constexpr (metric == MetricType::METRIC_TYPE_IP or
+                  metric == MetricType::METRIC_TYPE_COSINE) {
+        if (not use_mrq_) {
+            Vector<float> zero(original_dim_, 0.0F, this->allocator_);
+            pca_origin_.resize(pca_dim_);
+            pca_->Transform(zero.data(), pca_origin_.data());
+        }
+    }
+}
+
+template <MetricType metric>
+float
+RaBitQuantizer<metric>::ReconstructionNorm(const float* input, const float* projected) const {
+    // Without MRQ, squared L2 covers only the retained subspace. PCA returns
+    // T(x) = P(x - mean), so ||T(x) - T(0)|| = ||Px|| even for a nonzero mean.
+    if (not pca_origin_.empty()) {
+        return std::sqrt(FP32ComputeL2Sqr(projected, pca_origin_.data(), pca_dim_));
+    }
+    // MRQ accounts for discarded energy in L2 and uses the full input norm.
+    float norm_sq = 0.0F;
+    for (uint64_t d = 0; d < original_dim_; ++d) {
+        norm_sq += input[d] * input[d];
+    }
+    return std::sqrt(norm_sq);
+}
+
+template <MetricType metric>
 bool
 RaBitQuantizer<metric>::TrainImpl(const float* data, uint64_t count) {
     if (count == 0 or data == nullptr) {
@@ -236,6 +265,7 @@ RaBitQuantizer<metric>::TrainImpl(const float* data, uint64_t count) {
     // pca
     if (pca_dim_ != this->original_dim_) {
         pca_->Train(data, count);
+        RefreshPcaOrigin();
     }
 
     // get centroid
@@ -618,14 +648,6 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
     Vector<float> normed_data(this->dim_, 0, this->allocator_);
     memset(codes, 0, this->code_size_);
 
-    float raw_norm = 0;
-    if constexpr (metric == MetricType::METRIC_TYPE_IP or
-                  metric == MetricType::METRIC_TYPE_COSINE) {
-        for (uint64_t d = 0; d < this->original_dim_; ++d) {
-            raw_norm += data[d] * data[d];
-        }
-    }
-    raw_norm = std::sqrt(raw_norm);
     // 1. pca
     if (pca_dim_ != this->original_dim_) {
         pca_->Transform(data, pca_data.data());
@@ -732,7 +754,7 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
 
     if constexpr (metric == MetricType::METRIC_TYPE_IP or
                   metric == MetricType::METRIC_TYPE_COSINE) {
-        *(norm_type*)(codes + offset_raw_norm_) = raw_norm;
+        *(norm_type*)(codes + offset_raw_norm_) = ReconstructionNorm(data, pca_data.data());
     }
     return true;
 }
@@ -1786,14 +1808,6 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
         Vector<float> transformed_data(this->dim_, 0, this->allocator_);
         Vector<float> normed_data(this->dim_, 0, this->allocator_);
 
-        float query_raw_norm = 0;
-        if constexpr (metric == MetricType::METRIC_TYPE_IP or
-                      metric == MetricType::METRIC_TYPE_COSINE) {
-            for (uint64_t d = 0; d < this->original_dim_; ++d) {
-                query_raw_norm += query[d] * query[d];
-            }
-        }
-        query_raw_norm = std::sqrt(query_raw_norm);
         // 1. pca
         if (pca_dim_ != this->original_dim_) {
             pca_->Transform(query, pca_data.data());
@@ -1861,7 +1875,8 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
         *(norm_type*)(computer.buf_ + query_offset_norm_) = query_norm;
         if constexpr (metric == MetricType::METRIC_TYPE_IP or
                       metric == MetricType::METRIC_TYPE_COSINE) {
-            *(norm_type*)(computer.buf_ + query_offset_raw_norm_) = query_raw_norm;
+            *(norm_type*)(computer.buf_ + query_offset_raw_norm_) =
+                ReconstructionNorm(query, pca_data.data());
         }
     } catch (std::bad_alloc& e) {
         logger::error("bad alloc when init computer buf");
@@ -1912,6 +1927,7 @@ RaBitQuantizer<metric>::DeserializeImpl(StreamReader& reader) {
     this->rom_->Deserialize(reader);
     if (pca_dim_ != this->original_dim_) {
         this->pca_->Deserialize(reader);
+        RefreshPcaOrigin();
     }
 }
 

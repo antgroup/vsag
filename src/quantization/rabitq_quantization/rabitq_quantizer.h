@@ -285,6 +285,12 @@ public:
     AlignCodeField(uint64_t size) const;
 
 private:
+    void
+    RefreshPcaOrigin();
+
+    [[nodiscard]] float
+    ReconstructionNorm(const float* input, const float* projected) const;
+
     [[nodiscard]] bool
     HasFilterQueryLookupTable() const;
 
@@ -316,6 +322,8 @@ private:
 
     // pca related
     std::shared_ptr<PCATransformer> pca_;
+    // Derived from the PCA model on train and reload. Never persisted.
+    Vector<float> pca_origin_{this->allocator_};
     std::uint64_t original_dim_{0};
     std::uint64_t pca_dim_{0};
     bool use_mrq_{false};
