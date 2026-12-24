@@ -115,7 +115,7 @@ attach_custom_scorer(vsag::SearchRequest& request) {
 
 ```cpp
 // ExprPtr AstParse(const std::string& filter_condition_str, const AttrTypeSchema* schema = nullptr);
-auto expr = vsag::AstParse("category = 'electronics' AND price != 1000",
+auto expr = vsag::AstParse(R"(category = "electronics" AND price != 1000)",
                            index->GetAttrTypeSchema());
 ```
 

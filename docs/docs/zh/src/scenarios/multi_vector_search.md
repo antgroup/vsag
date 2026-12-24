@@ -160,12 +160,12 @@ main() {
 
 为与其他索引保持统一的**距离升序**返回约定（返回距离越小代表匹配度越高），VSAG 将每个查询 token 的最佳匹配转换为距离后再求和：
 
-- **内积（`"ip"`，`simq` 与 `warp` 均支持）**：对每个查询 token $q_i$（$i = 1 \dots |Q|$），取文档所有 token 中的最小内积距离 $\min_{d_j \in D}(1 - \langle q_i, d_j \rangle) = 1 - \max_{d_j \in D}\langle q_i, d_j \rangle$，并对全部查询 token 求和：
+- **内积（`"ip"`，`simq` 与 `warp` 均支持）**：对每个查询 token `q_i`（`i = 1..|Q|`），取文档所有 token 中的最小内积距离 `min_{j=1..|D|}(1 - dot(q_i, d_j)) = 1 - max_{j=1..|D|} dot(q_i, d_j)`，并对全部查询 token 求和：
   `distance = sum_{i=1..|Q|} (1 - max_{j=1..|D|} dot(q_i, d_j))`。当 token 内积大于 `1.0` 时，总距离可以为负数。
 - **欧氏距离平方（`"l2"`，仅 `warp` 支持）**：对每个查询 token 取文档中最邻近 token 的 L2 平方距离并求和：
   `distance = sum_{i=1..|Q|} min_{j=1..|D|} ||q_i - d_j||^2`（恒为非负数）。
 
-由于总距离由 $|Q|$ 个查询 token 的子项累加而成，其数值随查询 token 数 $|Q|$ 线性增长。配置 `RangeSearch` 的 `radius` 或 `KnnSearch` JSON 顶层的 `"threshold"` 时，需按实际查询 token 长度换算阈值。
+由于总距离由 `|Q|` 个查询 token 的子项累加而成，其数值随查询 token 数 `|Q|` 线性增长。配置 `RangeSearch` 的 `radius` 或 `KnnSearch` JSON 顶层的 `"threshold"` 时，需按实际查询 token 长度 `|Q|` 换算阈值。
 
 ### SIMQ 召回率、内存与磁盘 I/O 调优
 

@@ -13,6 +13,21 @@ export const DEFAULT_REPOSITORY_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '
 export const DOCS_ROOTS = ['docs/docs/en/src', 'docs/docs/zh/src'];
 export const BLOG_ROOTS = ['docs/blog/en/src', 'docs/blog/zh/src'];
 export const BOOK_ROOTS = [...DOCS_ROOTS, ...BLOG_ROOTS];
+export const REPO_MARKDOWN_SINGLE_FILES = [
+    'README.md',
+    'DEVELOPMENT.md',
+    'CONTRIBUTING.md',
+    'AGENTS.md',
+    'docs/README.md',
+    'docs/landing/README.md',
+    'docs/schemas/README.md',
+    'lite/README.md',
+    'benchs/README.md'
+];
+const REPO_README_SCAN_DIRS = ['tools', 'examples', 'scripts'];
+const VALID_VSAG_DOCS_URL_PATTERN = /^https:\/\/vsag\.io\/docs\/(?:en|zh|schemas)\//;
+const VSAG_DOCS_URL_CANDIDATE_PATTERN =
+    /https?:\/\/vsag\.io\/docs(?=$|[\s)>\]"'`.,;:!?]|[/?#])(?:[/?#][^\s)>\]"'`]*)?/g;
 
 export const VALID_DOC_TIERS = new Set(['1', '2', '3']);
 export const VALID_DOC_CATEGORIES = new Set(['guide', 'index', 'quantizer', 'api', 'project']);
@@ -53,6 +68,65 @@ function walk(directory) {
 
 function markdownFiles(directory) {
     return walk(directory).filter(file => file.endsWith('.md'));
+}
+
+function readmeMarkdownFiles(directory) {
+    if (!existsSync(directory) || !statSync(directory).isDirectory()) {
+        return [];
+    }
+    return walk(directory).filter(file => /^README.*\.md$/.test(path.basename(file)));
+}
+
+export function collectRepoMarkdownFiles(repositoryRoot = DEFAULT_REPOSITORY_ROOT) {
+    const files = new Set();
+
+    for (const relPath of REPO_MARKDOWN_SINGLE_FILES) {
+        const absPath = path.join(repositoryRoot, relPath);
+        if (existsSync(absPath) && statSync(absPath).isFile()) {
+            files.add(absPath);
+        }
+    }
+
+    const agentsDir = path.join(repositoryRoot, 'docs/agents');
+    if (existsSync(agentsDir) && statSync(agentsDir).isDirectory()) {
+        for (const entry of readdirSync(agentsDir, { withFileTypes: true })) {
+            if (entry.isFile() && entry.name.endsWith('.md')) {
+                files.add(path.join(agentsDir, entry.name));
+            }
+        }
+    }
+
+    for (const relDir of REPO_README_SCAN_DIRS) {
+        for (const file of readmeMarkdownFiles(path.join(repositoryRoot, relDir))) {
+            files.add(file);
+        }
+    }
+
+    return [...files].sort();
+}
+
+export function checkVsagDocsUrlsInContent(content, fileLabel = '<markdown>') {
+    const errors = [];
+
+    for (const { line, lineNumber } of markdownLinesOutsideFencesContent(content)) {
+        const withoutInlineCode = line
+            .replace(/(`+)[\s\S]*?\1/g, ' ')
+            .replace(/`[^`]*`/g, ' ');
+        const reportedOnLine = new Set();
+        for (const match of withoutInlineCode.matchAll(VSAG_DOCS_URL_CANDIDATE_PATTERN)) {
+            const url = match[0].replace(/[.,;:!?]+$/, '');
+            if (!VALID_VSAG_DOCS_URL_PATTERN.test(url) && !reportedOnLine.has(url)) {
+                reportedOnLine.add(url);
+                errors.push(
+                    `${fileLabel}:${lineNumber}: vsag.io/docs URL "${url}" must start with ` +
+                        '"https://vsag.io/docs/en/", "https://vsag.io/docs/zh/", or ' +
+                        '"https://vsag.io/docs/schemas/"'
+                );
+            }
+        }
+    }
+
+    return errors;
 }
 
 function findClosingBackticks(text, startIndex, tickLength) {
@@ -676,7 +750,9 @@ export function checkMarkdownLinks({
     for (const { absRoot } of activeBookRoots(repositoryRoot, includeBlogs)) {
         for (const file of markdownFiles(absRoot)) {
             const relFile = toRepoRelative(repositoryRoot, file);
-            for (const { line, lineNumber } of markdownLinesOutsideFences(file)) {
+            const content = readFileSync(file, 'utf8');
+            errors.push(...checkVsagDocsUrlsInContent(content, relFile));
+            for (const { line, lineNumber } of markdownLinesOutsideFencesContent(content)) {
                 const withoutInlineCode = line
                     .replace(/(`+)[\s\S]*?\1/g, '')
                     .replace(/`[^`]*`/g, '');
@@ -712,6 +788,78 @@ export function checkMarkdownLinks({
                         errors.push(`${relFile}:${lineNumber}: missing anchor ${rawTarget}`);
                     }
                 }
+            }
+        }
+    }
+
+    return errors;
+}
+
+export function checkRepoMarkdownLinks({ repositoryRoot = DEFAULT_REPOSITORY_ROOT } = {}) {
+    const errors = [];
+    const anchorCache = new Map();
+
+    const validateRepoRelativeTarget = (file, relFile, lineNumber, rawTarget) => {
+        const trimmed = rawTarget.trim();
+        if (
+            trimmed === '' ||
+            /^(?:https?:|mailto:|data:|tel:)/.test(trimmed) ||
+            trimmed.startsWith('/')
+        ) {
+            return;
+        }
+
+        const { filePart, anchor } = splitLinkTarget(trimmed);
+        if (filePart === '' && anchor === '') {
+            return;
+        }
+
+        let target = filePart === '' ? file : path.resolve(path.dirname(file), filePart);
+        if (!existsSync(target)) {
+            errors.push(`${relFile}:${lineNumber}: missing local link target ${rawTarget}`);
+            return;
+        }
+
+        if (statSync(target).isDirectory()) {
+            if (anchor === '') {
+                return;
+            }
+            target = path.join(target, 'README.md');
+            if (!existsSync(target)) {
+                errors.push(`${relFile}:${lineNumber}: missing local link target ${rawTarget}`);
+                return;
+            }
+        }
+
+        if (anchor === '' || !target.endsWith('.md')) {
+            return;
+        }
+        if (!anchorCache.has(target)) {
+            anchorCache.set(target, anchorsFor(target));
+        }
+        if (!anchorCache.get(target).has(anchor)) {
+            errors.push(`${relFile}:${lineNumber}: missing anchor ${rawTarget}`);
+        }
+    };
+
+    for (const file of collectRepoMarkdownFiles(repositoryRoot)) {
+        const relFile = toRepoRelative(repositoryRoot, file);
+        const content = readFileSync(file, 'utf8');
+        errors.push(...checkVsagDocsUrlsInContent(content, relFile));
+
+        for (const { line, lineNumber } of markdownLinesOutsideFencesAndCommentsContent(content)) {
+            const withoutInlineCode = line
+                .replace(/(`+)[\s\S]*?\1/g, '')
+                .replace(/`[^`]*`/g, '');
+            if (/^\s*\[\/\/\]:\s*#/.test(withoutInlineCode)) {
+                continue;
+            }
+            for (const match of withoutInlineCode.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/g)) {
+                validateRepoRelativeTarget(file, relFile, lineNumber, match[1]);
+            }
+            const refDef = withoutInlineCode.match(/^\s{0,3}\[[^\]]+\]:\s*(\S+)/);
+            if (refDef !== null) {
+                validateRepoRelativeTarget(file, relFile, lineNumber, refDef[1]);
             }
         }
     }
@@ -1058,6 +1206,7 @@ export function checkBookRedirects({ repositoryRoot = DEFAULT_REPOSITORY_ROOT } 
 
 export function validateDocumentation(options = {}) {
     const repositoryRoot = options.repositoryRoot ?? DEFAULT_REPOSITORY_ROOT;
+    const includeRepoLinks = options.includeRepoLinks ?? true;
     const includeSchemas = options.includeSchemas ?? true;
     const includeParamTruth = options.includeParamTruth ?? true;
     const includeDocSnippets = options.includeDocSnippets ?? true;
@@ -1070,6 +1219,7 @@ export function validateDocumentation(options = {}) {
         ...checkLanguageParity(options),
         ...checkBookNavigation(options),
         ...checkMarkdownLinks(options),
+        ...(includeRepoLinks ? checkRepoMarkdownLinks(options) : []),
         ...checkReferencedRepositoryPaths(options),
         ...checkDocsStyleAndMetadata(options),
         ...checkBookRedirects(options),

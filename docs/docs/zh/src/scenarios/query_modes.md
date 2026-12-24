@@ -273,7 +273,7 @@ CalcDistancesById(const DatasetPtr& query, const int64_t* ids, int64_t count,
 | --- | --- | --- |
 | 稠密 `"float32"`（`hgraph`、`ivf`、`lazy_hgraph`、`pyramid`、`brute_force`） | `const float*`，或单行 `DatasetPtr`（`Float32Vectors`） | 含 `Float32Vectors` 的 `DatasetPtr` |
 | 稠密 `"float16"`、`"bfloat16"`、`"int8"` | 单行 `DatasetPtr`（`Float16Vectors` 或 `Int8Vectors`） | 含 `Float16Vectors` 或 `Int8Vectors` 的 `DatasetPtr` |
-| 稀疏 `"sparse"`（`sindi_v2`、`sindi`、稀疏 `hgraph`） | 单行 `DatasetPtr`（`SparseVectors`） | 含 `SparseVectors` 的 `DatasetPtr` |
+| 稀疏 `"sparse"`（`sindi_v2`、`sindi`） | 单行 `DatasetPtr`（`SparseVectors`） | 含 `SparseVectors` 的 `DatasetPtr` |
 | 多向量（`simq`、`warp`） | 单行 `DatasetPtr`（`MultiVectors` / `Float16MultiVectors` + `MultiVectorDim`） | 含 `MultiVectors` / `Float16MultiVectors` + `MultiVectorDim` 的 `DatasetPtr` |
 
 - **缺失或已删除 ID 的返回语义（不再使用 `-1`）**：在 `"ip"` 度量下合法距离可能为负数，因此 VSAG **不会**用 `-1` 表示缺失 ID。单 ID `CalcDistanceById` 在 ID 不存在或已标记删除时返回 `tl::unexpected`（`ErrorType::INVALID_ARGUMENT`）；批量 `CalcDistancesById` 则通过 `const bool* result->GetValids()`（仅当 `count == 0` 时为 `nullptr`）逐项标记有效性，缺失项的 `GetValids()[i]` 为 `false`、距离值为 `quiet_NaN()`。

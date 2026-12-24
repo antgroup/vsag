@@ -3,3 +3,6 @@ authors = []
 language = "zh"
 src = "src"
 title = "VSAG 博客"
+
+[output.html]
+mathjax-support = true

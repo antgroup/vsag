@@ -16,7 +16,7 @@ SINDI_V2 is VSAG's default sparse-vector inverted index for lexical BM25 and lea
 | Supported `dtype` | `sparse` (top-level `dim` is optional and defaults to `4096`) |
 | Supported `metric_type` | `ip` (`distance = 1 - inner_product`) |
 | Storage & reranking | Postings: `fp32`, `fp16`, or `sq8` (`use_quantization`); Rerank (`use_reorder: true`): `fp32`, `fp16`, or `dmq8` |
-| Operations | `Build`, `Add` (mutable in-memory `term_io` without `dmq8`), `UpdateId`, `UpdateExtraInfo`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `EstimateMemory`, `SetImmutable` |
+| Operations | `Build`, `Add` (mutable in-memory `term_io` without `dmq8`), `UpdateId`, `KnnSearch`, `RangeSearch`, `CalcDistanceById`, `Clone`, `EstimateMemory`, `SetImmutable` |
 | Persistence | `SerializeStreaming` / `Index::Load` and `Serialize` / `Deserialize` (term-first format; not interchangeable with `"sindi"`) |
 
 ## When to choose
@@ -222,7 +222,7 @@ Pass search options under `"sindi_v2"`. An optional root-level `"threshold"` flo
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `n_candidate` | uint32 | `0` | Coarse candidate pool size before reranking (`0` uses the `topk`-derived index default). |
+| `n_candidate` | uint32 | `0` | Coarse candidate pool size before reranking (`0` uses `500 * topk`; explicit values must be `<= 500 * topk`). |
 | `query_prune_ratio` | float | `0.0` | Fraction of lowest-weight query terms skipped before scanning postings, in `[0.0, 1.0)`. |
 | `term_prune_ratio` | float | `0.0` | Fraction of lowest-weight postings skipped at the tail of each queried term list, in `[0.0, 1.0)`. |
 | `term_retain_threshold` | uint64 | `0` | Global scan cap per term; positive values scan at most `max(1, floor(threshold / window_count))` postings per non-empty window. |

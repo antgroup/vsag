@@ -252,6 +252,23 @@ HGraphParameter::FromJson(const JsonType& json) {
         }
     }
 
+    use_d2graph = false;
+    d2_dim = 0;
+    if (graph_json.Contains("use_d2graph")) {
+        const auto enabled = graph_json["use_d2graph"];
+        CHECK_ARGUMENT(enabled.IsBool(), "use_d2graph must be a boolean");
+        use_d2graph = enabled.GetBool();
+    }
+    if (graph_json.Contains("d2_dim")) {
+        const bool compatible = !graph_json.Contains("use_d2graph") || use_d2graph;
+        CHECK_ARGUMENT(compatible, "d2_dim conflicts with use_d2graph=false");
+        use_d2graph = true;
+        const auto value = graph_json["d2_dim"];
+        const bool valid_dim = value.IsNumberUnsigned() && value.GetUint64() > 0 &&
+                               value.GetUint64() <= 2048 && value.GetUint64() % 64 == 0;
+        CHECK_ARGUMENT(valid_dim, "d2_dim must be a multiple of 64 in [64, 2048]");
+        d2_dim = static_cast<int>(value.GetUint64());
+    }
     if (graph_json.Contains(PIPNN_PARAMETER_CNG_REVERSE)) {
         const auto enabled = graph_json[PIPNN_PARAMETER_CNG_REVERSE];
         CHECK_ARGUMENT(enabled.IsBool(), "pipnn_cng_reverse must be a boolean");
@@ -432,6 +449,12 @@ HGraphParameter::ToJson() const {
     if (this->graph_type == GRAPH_TYPE_VALUE_PIPNN) {
         graph_json[GRAPH_TYPE_KEY].SetString(this->graph_type);
         graph_json.UpdateJson(this->pipnn_param.ToJson());
+    }
+    if (use_d2graph) {
+        graph_json["use_d2graph"].SetBool(true);
+        if (d2_dim != 0) {
+            graph_json["d2_dim"].SetUint64(d2_dim);
+        }
     }
     json[GRAPH_KEY].SetJson(graph_json);
     json[EF_CONSTRUCTION_KEY].SetUint64(this->ef_construction);
@@ -652,6 +675,24 @@ HGraphSearchParameters::FromParsedJson(const JsonType& params) {
                        "ef_search exceeds int64_t range");
     }
     obj.ef_search = ef_search_json.GetInt();
+    if (params[INDEX_TYPE_HGRAPH].Contains("d2_rerank")) {
+        const auto value = params[INDEX_TYPE_HGRAPH]["d2_rerank"];
+        const bool valid_rerank = value.IsNumberUnsigned() && value.GetUint64() <= 10000000;
+        CHECK_ARGUMENT(valid_rerank, "invalid d2_rerank");
+        obj.d2_rerank = static_cast<int>(value.GetUint64());
+        CHECK_ARGUMENT(obj.d2_rerank > 0, "invalid d2_rerank");
+        // D2 owns both navigation and reranking. Do not silently drop ordinary tuning knobs.
+        const auto& options = params[INDEX_TYPE_HGRAPH];
+        for (const auto& item : options.GetInnerJson()->items()) {
+            const auto& key = item.key();
+            const bool supported = key == HGRAPH_PARAMETER_EF_RUNTIME || key == "d2_rerank" ||
+                                   key == SEARCH_NO_LOCK_KEY ||
+                                   (key == PARAMETER_USE_CONJUGATE_GRAPH_SEARCH &&
+                                    item.value().is_boolean() && !item.value().get<bool>());
+            CHECK_ARGUMENT(supported,
+                           fmt::format("unsupported hgraph option with d2_rerank: {}", key));
+        }
+    }
 
     // From here on every parameter is optional and goes through the same presence-guarded reader,
     // so the only per-key code left is the range rule that applies to that one field.

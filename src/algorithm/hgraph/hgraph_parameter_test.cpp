@@ -17,15 +17,26 @@
 
 #include <fmt/format.h>
 
+#include <array>
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <limits>
+#include <numeric>
+#include <random>
 
+#include "d2_graph.h"
+#include "datacell/graph_datacell_parameter.h"
+#include "dataset_impl.h"
 #include "hgraph.h"
 #include "index_common_param.h"
 #include "inner_string_params.h"
+#include "io/memory_io/memory_io_parameter.h"
 #include "parameter_test.h"
 #include "unittest.h"
+#include "vsag/vsag.h"
 
 #define TEST_COMPATIBILITY_CASE(section_name, param_member, val1, val2, expect_compatible) \
     SECTION(section_name) {                                                                \
@@ -1683,4 +1694,358 @@ TEST_CASE("HGraph maps SAQ parameters", "[ut][HGraphParameter][SAQ]") {
     REQUIRE(quantization["saq_avg_bits"].GetFloat() == 3.5F);
     REQUIRE(quantization["saq_segment_count"].GetUint64() == 2);
     REQUIRE_FALSE(quantization["saq_random_rotation"].GetBool());
+}
+
+TEST_CASE("D2Graph search requires explicit reranking", "[hgraph][d2graph]") {
+    auto parse = [](const std::string& extra) {
+        return vsag::HGraphSearchParameters::FromJson(R"({"hgraph":{"ef_search":128)" + extra +
+                                                      "}}");
+    };
+    REQUIRE(parse("").d2_rerank == 0);
+    REQUIRE(parse(R"(,"d2_rerank":48,"use_conjugate_graph_search":false)").d2_rerank == 48);
+    for (const auto* option : {R"("early_stop":{"type":"distance","alpha":1.2})",
+                               R"("enable_reorder":false)",
+                               R"("rabitq_one_bit_search":true)",
+                               R"("rabitq_rerank_candidates":64)",
+                               R"("parallel_search_thread_count":2)",
+                               R"("brute_force_threshold":0.1)",
+                               R"("use_conjugate_graph_search":true)",
+                               R"("unknown":1)"}) {
+        CAPTURE(option);
+        REQUIRE_THROWS(parse(std::string(R"(,"d2_rerank":48,)") + option));
+    }
+    REQUIRE(parse(R"(,"d2_rerank":48)").d2_rerank == 48);
+    REQUIRE_THROWS(parse(R"(,"d2_rerank":0)"));
+    REQUIRE_THROWS(parse(R"(,"d2_rerank":4294967344)"));
+}
+
+TEST_CASE("D2Graph build is opt-in", "[ut][hgraph][d2graph]") {
+    auto parse = [](const std::string& extra) {
+        HGraphDefaultParam defaults;
+        auto json = generate_hgraph_param(defaults);
+        json.insert(json.find("\"graph_storage_type\""), extra);
+        vsag::HGraphParameter param;
+        param.FromString(json);
+        vsag::HGraphParameter restored(param.ToJson());
+        return std::make_pair(restored.use_d2graph, restored.d2_dim);
+    };
+    REQUIRE_THROWS(parse(R"("d2_dim":0,)"));
+    REQUIRE_THROWS(parse(R"("d2_dim":65,)"));
+    REQUIRE_THROWS(parse(R"("d2_dim":4294967360,)"));
+    REQUIRE(parse("") == std::make_pair(false, 0));
+    REQUIRE(parse(R"("use_d2graph":false,)") == std::make_pair(false, 0));
+    REQUIRE(parse(R"("use_d2graph":true,)") == std::make_pair(true, 0));
+    REQUIRE(parse(R"("d2_dim":128,)") == std::make_pair(true, 128));
+    REQUIRE_THROWS(parse(R"("use_d2graph":1,)"));
+    REQUIRE_THROWS(parse(R"("use_d2graph":false,"d2_dim":128,)"));
+}
+
+TEST_CASE("D2Graph automatically selects a prefix for low rank samples", "[ut][hgraph][d2graph]") {
+    constexpr int dim = 128;
+    std::vector<int> rows(1024);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::vector<float> data(rows.size() * dim, 0.0F);
+    for (int row : rows) data[row * dim] = static_cast<float>(row);
+    vsag::D2Graph graph;
+    graph.Train(data.data(), rows, dim, 0);
+    REQUIRE(graph.D == 64);
+    rows.resize(64);
+    graph.Train(data.data(), rows, dim, 0);
+    REQUIRE(graph.D == dim);
+}
+
+TEST_CASE("D2Graph rejects overflowing projections before requantization",
+          "[ut][hgraph][d2graph]") {
+    vsag::IndexCommonParam common;
+    common.dim_ = 64;
+    common.allocator_ = vsag::SafeAllocator::FactoryDefaultAllocator();
+    auto param = std::make_shared<vsag::GraphDataCellParameter>();
+    param->io_parameter_ = std::make_shared<vsag::MemoryIOParameter>();
+    param->max_degree_ = 8;
+    auto graph = vsag::GraphInterface::MakeInstance(param, common);
+    graph->Resize(1);
+    vsag::D2Graph nav;
+    std::array<float, 64> row{};
+    nav.Train(row.data(), {0}, 64, 64);
+    // Force overflow inside the projection kernel with finite inputs and a finite step.
+    nav.steps[0] = std::numeric_limits<float>::max();
+    nav.packed[0] = 255;
+    row[0] = 256;
+    REQUIRE_THROWS_WITH(nav.Candidates(row.data(), 1, 1, 1, *graph, common.allocator_.get()),
+                        Catch::Matchers::ContainsSubstring("non-finite D2 input or projection"));
+}
+
+TEST_CASE("D2Graph rejects invalid labels and duplicate grouping before publishing rows",
+          "[ut][hgraph][d2graph]") {
+    constexpr int n = 129, dim = 64;
+    std::vector<float> x(n * dim, 0);
+    for (int i = 1; i < n - 1; ++i) x[i * dim] = static_cast<float>(i);
+    std::vector<int64_t> labels(n);
+    std::iota(labels.begin(), labels.end(), 0);
+    auto data =
+        vsag::Dataset::Make()->NumElements(n)->Dim(dim)->Float32Vectors(x.data())->Owner(false);
+    const bool grouped = GENERATE(false, true);
+    const bool use_add = GENERATE(false, true);
+    CAPTURE(grouped, use_add);
+    auto result = vsag::Factory::CreateIndex(
+        "hgraph",
+        std::string(R"({"dtype":"float32","metric_type":"l2","dim":64,"index_param":{
+        "graph_type":"pipnn","graph_storage_type":"flat","max_degree":16,"ef_construction":100,
+        "base_quantization_type":"fp32","use_reorder":false,"use_d2graph":true,"support_duplicate":)") +
+            (grouped ? "true" : "false") + "}}");
+    REQUIRE(result.has_value());
+    auto idx = result.value();
+    auto build = [&] { return use_add ? idx->Add(data) : idx->Build(data); };
+    if (grouped) {
+        data->Ids(labels.data());
+        auto bad = build();
+        REQUIRE_FALSE(bad.has_value());
+        REQUIRE(bad.error().message.find("support_duplicate=false") != std::string::npos);
+        REQUIRE(idx->GetNumElements() == 0);
+        return;
+    }
+    REQUIRE_FALSE(build().has_value());
+    REQUIRE(idx->GetNumElements() == 0);
+    data->Ids(labels.data());
+    labels.back() = labels.front();
+    auto bad = build();
+    REQUIRE_FALSE(bad.has_value());
+    REQUIRE(bad.error().message.find("unique labels") != std::string::npos);
+    REQUIRE(idx->GetNumElements() == 0);
+    labels.back() = n - 1;
+    REQUIRE(build().has_value());
+    REQUIRE(idx->GetNumElements() == n);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(dim)->Float32Vectors(x.data())->Owner(false);
+    auto hits = idx->KnnSearch(query, 2, R"({"hgraph":{"ef_search":129,"d2_rerank":129}})");
+    REQUIRE(hits.has_value());
+    REQUIRE(hits.value()->GetDim() == 2);
+}
+
+TEST_CASE("D2Graph static KNN handles small expansion budgets", "[ut][hgraph][d2graph]") {
+    constexpr int n = 1024, d = 128, k = 700;
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 31);
+    std::vector<float> x(n * d);
+    std::mt19937 gen(17);
+    std::uniform_real_distribution<float> sample(-1, 1);
+    for (auto& value : x) value = sample(gen);
+    auto data = vsag::Dataset::Make()
+                    ->NumElements(n)
+                    ->Dim(d)
+                    ->Ids(ids.data())
+                    ->Float32Vectors(x.data())
+                    ->Owner(false);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(d)->Float32Vectors(x.data())->Owner(false);
+    std::vector<char> payload(n * 2);
+    for (int i = 0; i < n; i++) {
+        payload[2 * i] = static_cast<char>(i % 127);
+        payload[2 * i + 1] = static_cast<char>(i / 127);
+    }
+    data->ExtraInfos(payload.data())->ExtraInfoSize(2);
+    std::string codes;
+    SECTION("FP32") {
+        codes = R"("base_quantization_type":"fp32","use_reorder":false)";
+    }
+    SECTION("fused RaBitQ split 3+5") {
+        codes = R"("base_quantization_type":"rabitq","precise_quantization_type":"rabitq",
+                   "rabitq_bits_per_dim_base":3,"rabitq_bits_per_dim_precise":5,
+                   "rabitq_fused_datacell":true,"rabitq_use_fht":true,"fast_encode_rabitq":true,
+                   "support_duplicate":false,"store_raw_vector":false,"use_reorder":true)";
+    }
+    auto result = vsag::Factory::CreateIndex(
+        "hgraph",
+        R"({"dtype":"float32","metric_type":"l2","dim":128,"extra_info_size":2,"index_param":{
+            "graph_type":"pipnn","graph_storage_type":"flat","max_degree":32,
+            "ef_construction":160,"build_thread_count":2,"use_d2graph":true,)" +
+            codes + "}}");
+    REQUIRE(result.has_value());
+    auto idx = result.value();
+    const std::array<float, 5> invalid = {std::numeric_limits<float>::quiet_NaN(),
+                                          std::numeric_limits<float>::infinity(),
+                                          -std::numeric_limits<float>::infinity(),
+                                          std::numeric_limits<float>::max(),
+                                          std::numeric_limits<float>::lowest()};
+    const float last = x.back();
+    for (float value : invalid) {
+        x.back() = value;
+        auto bad = idx->Build(data);
+        REQUIRE_FALSE(bad.has_value());
+        REQUIRE(bad.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(bad.error().message.find(std::isfinite(value) ? "excessive D2 training norm"
+                                                              : "non-finite D2 training vector") !=
+                std::string::npos);
+        REQUIRE(idx->GetNumElements() == 0);
+    }
+    x.back() = last;
+    if (codes.find("fp32") != std::string::npos) {
+        const std::string cfg = R"({"hgraph":{"ef_search":32,"d2_rerank":32}})";
+        // PiPNN publishes the rows before D2 validates the input and reads it again
+        // for training. Pause that second read, after the label mapping is complete.
+        struct PausedInput : vsag::DatasetImpl {
+            vsag::IndexPtr index;
+            mutable std::atomic<int> visible_reads{0};
+            mutable std::promise<void> reached;
+            std::shared_future<void> resume;
+            const float*
+            GetFloat32Vectors() const override {
+                if (index->GetNumElements() > 0 && ++visible_reads == 2) {
+                    reached.set_value();
+                    resume.wait_for(std::chrono::seconds(30));
+                }
+                return DatasetImpl::GetFloat32Vectors();
+            }
+        };
+        auto input = std::make_shared<PausedInput>();
+        input->index = idx;
+        vsag::DatasetPtr batch = input;
+        batch->Owner(false)->NumElements(n)->Dim(d)->Ids(ids.data())->Float32Vectors(x.data());
+        input->ExtraInfos(payload.data())->ExtraInfoSize(2);
+        std::promise<void> resume;
+        input->resume = resume.get_future().share();
+        auto reached = input->reached.get_future();
+        auto initial = std::async(std::launch::async, [&] { return idx->Add(input); });
+        const auto state = reached.wait_for(std::chrono::seconds(30));
+        auto partial = idx->KnnSearch(query, 10, cfg);
+        auto removed = idx->Remove(ids[0], vsag::RemoveMode::MARK_REMOVE);
+        resume.set_value();
+        REQUIRE(state == std::future_status::ready);
+        REQUIRE_FALSE(partial.has_value());
+        REQUIRE(partial.error().message.find("D2Graph build in progress") != std::string::npos);
+        REQUIRE_FALSE(removed.has_value());
+        REQUIRE(removed.error().message.find("in progress") != std::string::npos);
+        REQUIRE(initial.get().has_value());
+        REQUIRE(idx->KnnSearch(query, 10, cfg).has_value());
+    } else {
+        REQUIRE(idx->Build(data).has_value());
+    }
+    const std::string search = R"({"hgraph":{"ef_search":64,"d2_rerank":64}})";
+    auto expected = idx->KnnSearch(query, 10, search);
+    REQUIRE(expected.has_value());
+    const float original = x[d - 1];
+    for (float value : invalid) {
+        x[d - 1] = value;
+        auto bad = idx->KnnSearch(query, 10, search);
+        x[d - 1] = original;
+        REQUIRE_FALSE(bad.has_value());
+        REQUIRE(bad.error().type == vsag::ErrorType::INVALID_ARGUMENT);
+        REQUIRE(bad.error().message.find(std::isfinite(value)
+                                             ? "excessive D2 query norm"
+                                             : "non-finite D2 input or projection") !=
+                std::string::npos);
+        auto retry = idx->KnnSearch(query, 10, search);
+        REQUIRE(retry.has_value());
+        REQUIRE(retry.value()->GetDim() == 10);
+        REQUIRE(std::equal(
+            expected.value()->GetIds(), expected.value()->GetIds() + 10, retry.value()->GetIds()));
+    }
+    vsag::SearchRequest callback;
+    callback.topk_ = 10;
+    callback.params_str_ = R"({"hgraph":{"ef_search":32,"d2_rerank":32}})";
+    callback.distance_batch_size_ = 2;
+    callback.distance_batch_func_ = [](const int64_t*, uint64_t count, float* scores) {
+        std::fill_n(scores, count, 0.0F);
+    };
+    REQUIRE_FALSE(idx->SearchWithRequest(callback).has_value());
+    auto ordinary = idx->KnnSearch(query, 10, R"({"hgraph":{"ef_search":128}})");
+    REQUIRE(ordinary.has_value());
+    REQUIRE(ordinary.value()->GetIds()[0] == ids[0]);
+    REQUIRE_FALSE(
+        idx->KnnSearch(query, 10, R"({"hgraph":{"ef_search":8,"d2_rerank":9}})").has_value());
+    auto hits = idx->KnnSearch(query, k, R"({"hgraph":{"ef_search":1,"d2_rerank":1024}})");
+    REQUIRE(hits.has_value());
+    REQUIRE(hits.value()->GetDim() == k);
+    REQUIRE(hits.value()->GetExtraInfoSize() == 2);
+    REQUIRE(hits.value()->GetExtraInfos() != nullptr);
+    for (int i = 0; i < k; i++) {
+        const auto row = hits.value()->GetIds()[i] - 31;
+        REQUIRE(row >= 0);
+        REQUIRE(row < n);
+        REQUIRE(std::equal(payload.begin() + row * 2,
+                           payload.begin() + row * 2 + 2,
+                           hits.value()->GetExtraInfos() + i * 2));
+    }
+    auto best = idx->KnnSearch(query, 10, R"({"hgraph":{"ef_search":128,"d2_rerank":1024}})");
+    REQUIRE(best.has_value());
+    REQUIRE(best.value()->GetDim() == 10);
+    REQUIRE(best.value()->GetIds()[0] == ids[0]);
+    for (int i = 0; i < 10; ++i) {
+        auto row = best.value()->GetIds()[i] - 31;
+        REQUIRE(row >= 0);
+        REQUIRE(row < n);
+        float exact = 0;
+        for (int j = 0; j < d; ++j) {
+            float delta = x[j] - x[row * d + j];
+            exact += delta * delta;
+        }
+        REQUIRE(std::abs(best.value()->GetDistances()[i] - exact) <= 0.02F * std::max(1.0F, exact));
+    }
+    REQUIRE_FALSE(idx->Add(data).has_value());
+    REQUIRE_FALSE(idx->Remove(ids[0]).has_value());
+    REQUIRE(idx->GetNumElements() == n);
+}
+
+TEST_CASE("D2Graph compact navigation supports short and long prefixes", "[ut][hgraph][d2graph]") {
+    constexpr int n = 1024, dim = 384;
+    std::vector<float> data(n * dim);
+    std::vector<int64_t> ids(n);
+    std::iota(ids.begin(), ids.end(), 11);
+    std::mt19937 rng(47);
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < 32; j++) data[i * dim + j] = (rng() & 1) ? 1.0F : -1.0F;
+    std::vector<int> rows(n);
+    std::iota(rows.begin(), rows.end(), 0);
+    vsag::D2Graph nav;
+    nav.Train(data.data(), rows, dim, 0);
+    REQUIRE(nav.compact);
+    REQUIRE(nav.narrow);
+    REQUIRE(nav.code.size() == n * 192 + 63);
+    nav.Train(data.data(), rows, dim, 128);
+    REQUIRE_FALSE(nav.compact);
+    REQUIRE(nav.D == 128);
+    auto values = vsag::Dataset::Make()
+                      ->NumElements(n)
+                      ->Dim(dim)
+                      ->Ids(ids.data())
+                      ->Float32Vectors(data.data())
+                      ->Owner(false);
+    auto query =
+        vsag::Dataset::Make()->NumElements(1)->Dim(dim)->Float32Vectors(data.data())->Owner(false);
+    auto idx = vsag::Factory::CreateIndex(
+        "hgraph",
+        R"({"dtype":"float32","metric_type":"l2","dim":384,"index_param":{"graph_type":"pipnn","max_degree":32,"ef_construction":160,"use_d2graph":true,"graph_storage_type":"flat","build_thread_count":2,"base_quantization_type":"fp32","use_reorder":false}})");
+    REQUIRE(idx.has_value());
+    REQUIRE(idx.value()->Build(values).has_value());
+    std::array<std::vector<int64_t>, 2> reference;
+    for (int i = 0; i < 260; i++) {
+        auto result =
+            idx.value()->KnnSearch(query,
+                                   10,
+                                   i % 2 ? R"({"hgraph":{"ef_search":96,"d2_rerank":48}})"
+                                         : R"({"hgraph":{"ef_search":36,"d2_rerank":32}})");
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetDim() == 10);
+        auto* labels = result.value()->GetIds();
+        REQUIRE(labels[0] == ids[0]);
+        if (i < 2)
+            reference[i] = std::vector<int64_t>(labels, labels + 10);
+        else
+            REQUIRE(std::equal(labels, labels + 10, reference[i % 2].begin()));
+    }
+
+    std::vector<std::future<bool>> workers;
+    for (int t = 0; t < 4; t++) {
+        workers.emplace_back(std::async(std::launch::async, [&]() {
+            for (int i = 0; i < 64; i++) {
+                auto r = idx.value()->KnnSearch(
+                    query, 10, R"({"hgraph":{"ef_search":36,"d2_rerank":32}})");
+                if (!r.has_value() || r.value()->GetDim() != 10 ||
+                    !std::equal(reference[0].begin(), reference[0].end(), r.value()->GetIds()))
+                    return false;
+            }
+            return true;
+        }));
+    }
+    for (auto& worker : workers) REQUIRE(worker.get());
 }

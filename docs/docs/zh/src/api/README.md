@@ -17,7 +17,7 @@ languages: cpp
 | 命名空间与标准 | `vsag` 命名空间，要求 C++17 及以上 |
 | 相关文档 | [5 分钟快速上手](../guide/quickstart.md)、[核心概念](../guide/core_concepts.md)、[索引](../indexes/)、[索引参数](../resources/index_parameters.md) |
 
-> 如需查阅索引构建与搜索的 JSON 配置项（`index_param`、量化器与运行期参数），请参见[索引](../indexes/)、[量化](../quantization/)与[索引参数](../resources/index_parameters.md)。其他语言绑定请参见 [Python (`pyvsag`)](../guide/pyvsag.md) 与 [C API](../guide/c_api.md)。
+> 如需查阅索引构建与搜索的 JSON 配置项（`index_param`、量化器与运行期参数），请参见[索引](../indexes/)、[量化](../quantization/)与[索引参数](../resources/index_parameters.md)。其他语言绑定请参见 [Python（`pyvsag`）](../guide/pyvsag.md)、[C API](../guide/c_api.md) 与 [Node.js / TypeScript（vsag）](typescript.md)。
 
 ## 头文件与命名空间
 

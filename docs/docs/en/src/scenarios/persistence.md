@@ -36,12 +36,12 @@ VSAG persists built indexes in two distinct binary formats: a header-first **str
 | [SINDI_V2](../indexes/sindi_v2.md) (`"sindi_v2"`) | Yes (2) | Yes (2) | No | Yes |
 | [SIMQ](../indexes/simq.md) (`"simq"`) | No | Yes | No | C++ only (4) |
 | [LazyHGraph](../indexes/lazy_hgraph.md) (`"lazy_hgraph"`) | No (3) | Yes | No | Yes |
-| [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Yes | Yes | No | Yes (4) |
+| [Pyramid](../indexes/pyramid.md) (`"pyramid"`) | Yes (1) | Yes | No | Yes (4) |
 | [BruteForce](../indexes/brute_force.md) (`"brute_force"`) | Yes | Yes | No | Yes |
 | [WARP](../indexes/warp.md) (`"warp"`) | Yes | Yes | No | C++ only (4) |
 | [SINDI](../indexes/sindi.md) (`"sindi"`) `[Legacy]` | Yes (2) | Yes (2) | No | Yes |
 
-1. HGraph supports streaming serialization unless MCI (`use_mci` or MCI build keys) or incremental PiPNN state is active; those configurations require `Serialize` / `Deserialize`.
+1. HGraph and Pyramid support streaming serialization unless HGraph MCI (`use_mci` or MCI build keys) or incremental PiPNN state (`pipnn_incremental_add: true`) is active; those configurations require `Serialize` / `Deserialize`.
 2. Both mutable and immutable `sindi_v2` and `sindi` indexes round-trip through streaming and footer serialization. A restored mutable time-aware sparse index serves queries normally but rejects incremental `Add()`.
 3. Neither `"lazy_hgraph"` nor generic lazy wrappers (`"lazy": {"enabled": true}`) support streaming serialization; persist them with `Serialize` / `Deserialize`.
 4. While `pyvsag` `save()` and `load()` wrap the generic file-stream C ABI, multi-vector datasets (`Dataset::MultiVectors` on `simq` and `warp`) are C++-only, and `Dataset::Paths` for hierarchical `pyramid` partitioning is not yet exposed in `pyvsag`.

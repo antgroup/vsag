@@ -53,6 +53,7 @@
     .heap-box   { fill: #fff4e6; stroke: #e8590c; stroke-width: 1.2; }
     .heap-lbl   { fill: #a14503; font-size: 10px; font-weight: 700; letter-spacing: 0.4px; }
   </style>
+  <rect width="780" height="560" rx="8" fill="#ffffff"/>
 
   <!-- Header -->
   <text class="title"    x="40" y="34">SINDI</text>

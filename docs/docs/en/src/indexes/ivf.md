@@ -273,6 +273,7 @@ When custom-distance KNN combines `use_attribute_filter: true` and an external `
 | `score_wall_ms`, `merge_wall_ms`, `sort_wall_ms`, `filter_wall_ms` | Score-ordered filter path only: non-overlapping scoring, heap-head merge init, selection/dedup, and parallel filter stages (`dedup_wall_ms` is `0`; `sort_candidates` counts pre-dedup entries). |
 | `start_ms`, `end_ms`, `wall_ms`, `cpu_ms` | Per-worker `[IVF_WORKER]` execution window relative to scan start and worker thread CPU consumed. |
 | `buckets`, `candidates`, `batches`, `attr_ms`, `dist_ms` | Per-worker buckets scanned, callback candidate/batch counts, attribute executor time, and distance callback time. |
+| `attr_rejected` | Valid bucket entries rejected by the attribute predicate before scoring. Replicas count separately; invalid slots and post-filter rejections do not count. For a successful, non-timeout search, sum across workers and compute `sum(attr_rejected) / (sum(attr_rejected) + sum(candidates))` only if the denominator is nonzero. |
 
 ## How it works
 

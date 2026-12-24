@@ -18,7 +18,7 @@ VSAG 是由蚂蚁集团发起并在 GitHub 上持续维护的开源向量索引�
 ## 项目治理
 
 - 维护者团队负责代码评审、版本发布与 Issue 分流。
-- 合入 `main` 分支的每个 PR 至少需要一次通过的代码评审，并通过必需的 CI 检查。
+- 合入 `main` 分支的每个 PR 需获得维护者授权（`/approve`，白名单维护者本人提交的非 Draft PR 默认隐式授权），并在当前提交同时通过双审查 Bot（`@vsag-bot` 与 `@vsag-lgtm`）、必需分支检查（`DCO`、`Mergify Merge Protections`、`PR CI Gate`）以及 `@vsag-bot` Risk Check 后自动 Squash Merge。
 - 合入 `main` 分支的每个 PR 必须同时具备 `kind/*` 与 `version/*` 标签（由 Mergify 强制校验），详见[贡献到 VSAG](../development/contributing.md)。
 
 ## 贡献方式
