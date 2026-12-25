@@ -88,14 +88,23 @@ def _sanitize_string(value, replacements):
     return value
 
 
+#: Replaces serialized values that are too deeply nested to sanitize safely.
+TOO_DEEP_PLACEHOLDER = "[redacted: nesting too deep to sanitize]"
+
+_TOO_DEEP = object()
+
+
 def _decode_json_container(value):
-    """Return the object or array encoded in ``value``, or ``None`` if it is not one."""
+    """Return the object or array encoded in ``value``, ``None`` if it is not one, or
+    ``_TOO_DEEP`` if it looks like one but is nested too deeply to decode."""
     stripped = value.strip()
     if not stripped or stripped[0] not in "{[":
         return None
     try:
         decoded = json.loads(stripped)
-    except (ValueError, RecursionError):
+    except RecursionError:
+        return _TOO_DEEP
+    except ValueError:
         return None
     return decoded if isinstance(decoded, (dict, list)) else None
 
@@ -112,6 +121,8 @@ def _sanitize(value, replacements, key=None):
         return [_sanitize(item, replacements, key) for item in value]
     if isinstance(value, str):
         decoded = _decode_json_container(value)
+        if decoded is _TOO_DEEP:
+            return TOO_DEEP_PLACEHOLDER
         if decoded is not None:
             # Serialized parameters (build_params, inner_params) can hold file paths under
             # keys such as file_path; sanitize the decoded object, not just the string.
@@ -122,7 +133,8 @@ def _sanitize(value, replacements, key=None):
                     ensure_ascii=False,
                 )
             except RecursionError:
-                pass
+                # Fail closed: the raw string may still hold unsanitized inner paths.
+                return TOO_DEEP_PLACEHOLDER
         text = _sanitize_string(value, replacements)
         if key is not None and "path" in str(key).lower():
             return _basename(text)

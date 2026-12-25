@@ -504,6 +504,25 @@ def test_chat_completion_unreachable():
     assert "cannot reach" in str(excinfo.value)
 
 
+def test_chat_completion_bypasses_proxy_for_loopback(server, redirect_target, monkeypatch):
+    # The "proxy" is another mock server; a proxied request reaches it with an
+    # absolute-URI path, which it does not route.
+    proxy = "http://127.0.0.1:%d" % redirect_target.port
+    for key in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    for key in PROXY_KEYS:
+        monkeypatch.setenv(key, proxy)
+    content, model = chat_completion(_config(server.url("ok")), [])
+    assert content == "Check ef_search and max_degree."
+
+
+def test_is_loopback_host():
+    for host in ("localhost", "LOCALHOST", "127.0.0.1", "127.8.9.10", "::1", "[::1]"):
+        assert config_module.is_loopback_host(host)
+    for host in (None, "", "example.com", "10.0.0.1", "localhost.example.com"):
+        assert not config_module.is_loopback_host(host)
+
+
 def test_chat_completion_refuses_redirect(server, redirect_target):
     server.redirect_target = redirect_target.url("ok")
     cfg = _config(server.url("redirect"))
@@ -613,11 +632,30 @@ def test_build_messages_reduces_json_arrays_under_path_keys():
     assert "a.bin" in user and "b.bin" in user
 
 
-def test_build_messages_tolerates_deeply_nested_json_strings():
+def test_build_messages_redacts_json_strings_too_deep_to_decode():
     nested = "[" * 100000 + "]" * 100000
     report = {"lang": "en", "index": {"build_params": nested}}
     messages = context_module.build_messages(report)
-    assert messages[1]["role"] == "user"
+    content = messages[1]["content"]
+    assert context_module.TOO_DEEP_PLACEHOLDER in content
+    assert "[[[[" not in content
+
+
+def test_build_messages_redacts_json_strings_too_deep_to_sanitize(monkeypatch):
+    deep = {"file_path": "/secret/dir/idx.bin"}
+    for _ in range(100000):
+        deep = [deep]
+    raw = '{"file_path": "/secret/dir/idx.bin"}'
+    real_decode = context_module._decode_json_container
+    monkeypatch.setattr(
+        context_module,
+        "_decode_json_container",
+        lambda value: deep if value == raw else real_decode(value),
+    )
+    report = {"lang": "en", "index": {"build_params": raw}}
+    content = context_module.build_messages(report)[1]["content"]
+    assert context_module.TOO_DEEP_PLACEHOLDER in content
+    assert "/secret" not in content
 
 
 def test_build_messages_zh_instruction():

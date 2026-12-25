@@ -20,6 +20,7 @@ overridden by a ``VSAG_AI_*`` environment variable.  ``OPENAI_*`` variables are
 deliberately ignored.
 """
 
+import ipaddress
 import math
 import os
 import stat
@@ -39,8 +40,6 @@ ENV_TIMEOUT = "VSAG_AI_TIMEOUT"
 #: Default request timeout in seconds.
 DEFAULT_TIMEOUT = 120.0
 
-#: Hosts considered loopback for the plain-HTTP warning.
-_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 class AIConfigError(ValueError):
@@ -144,6 +143,17 @@ def _validate_timeout(value, source: str) -> float:
     return number
 
 
+def is_loopback_host(host: Optional[str]) -> bool:
+    """Return whether ``host`` names the local machine (``localhost`` or a loopback IP)."""
+    host = (host or "").strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _looks_like_http(value: Optional[str]) -> bool:
     if not value:
         return False
@@ -151,7 +161,7 @@ def _looks_like_http(value: Optional[str]) -> bool:
         parts = urlsplit(value)
     except ValueError:
         return False
-    return parts.scheme == "http" and (parts.hostname or "").lower() not in _LOOPBACK_HOSTS
+    return parts.scheme == "http" and not is_loopback_host(parts.hostname)
 
 
 def _file_is_readable_by_others(path: str) -> bool:

@@ -25,6 +25,9 @@ import json
 import socket
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
+
+from .config import is_loopback_host
 
 #: Maximum number of bytes read from a successful response body.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -145,7 +148,11 @@ def chat_completion(config, messages):
     if config.api_key:
         headers["Authorization"] = "Bearer %s" % (config.api_key,)
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirectHandler)
+    handlers = [_NoRedirectHandler]
+    if is_loopback_host(urlsplit(url).hostname):
+        # Environment proxies must not see a report or key meant for this machine.
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     timeout = config.timeout
     try:
         with opener.open(request, timeout=timeout) as response:
