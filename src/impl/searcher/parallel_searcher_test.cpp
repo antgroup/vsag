@@ -713,3 +713,93 @@ TEST_CASE("ParallelSearcher duplicates, early stop reasoning, and RaBitQ lower b
         }
     }
 }
+
+namespace {
+class ThrowNthFactoryComputerFlattenCell final
+    : public FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryIO>> {
+public:
+    using Base =
+        FlattenDataCell<FP32Quantizer<MetricType::METRIC_TYPE_L2SQR>, FixedLayout<MemoryIO>>;
+    using Base::Base;
+
+    ComputerInterfacePtr
+    FactoryComputer(const void* query) override {
+        const uint64_t limit = fail_on_call.load(std::memory_order_acquire);
+        if (limit > 0 and calls.fetch_add(1, std::memory_order_acq_rel) + 1 == limit) {
+            throw std::runtime_error("injected helper FactoryComputer failure");
+        }
+        return Base::FactoryComputer(query);
+    }
+
+    void
+    ArmFailOnCall(uint64_t ordinal) {
+        calls.store(0, std::memory_order_release);
+        fail_on_call.store(ordinal, std::memory_order_release);
+    }
+
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> fail_on_call{0};
+};
+}  // namespace
+
+TEST_CASE("ParallelSearcher surfaces early helper FactoryComputer failures without hanging",
+          "[ut][ParallelSearcher][regression]") {
+    constexpr uint32_t node_count = 1100;
+    constexpr uint64_t dim = 4;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    std::vector<float> vectors(node_count * dim, 0.0F);
+    std::vector<InnerIdType> ids(node_count);
+    for (uint32_t i = 0; i < node_count; ++i) {
+        ids[i] = static_cast<InnerIdType>(i);
+        vectors[static_cast<uint64_t>(i) * dim] = static_cast<float>(i) * 0.01F;
+    }
+
+    IndexCommonParam common;
+    common.dim_ = dim;
+    common.allocator_ = allocator;
+    common.metric_ = MetricType::METRIC_TYPE_L2SQR;
+
+    auto quantizer_param =
+        QuantizerParameter::GetQuantizerParameterByJson(JsonType::Parse(R"({"type":"fp32"})"));
+    auto io_param = IOParameter::GetIOParameterByJson(JsonType::Parse(R"({"type":"memory_io"})"));
+    auto flatten =
+        std::make_shared<ThrowNthFactoryComputerFlattenCell>(quantizer_param, io_param, common);
+    flatten->Train(vectors.data(), node_count);
+    flatten->BatchInsertVector(vectors.data(), node_count, ids.data());
+
+    auto vl_pool =
+        std::make_shared<VisitedListPool>(2, allocator.get(), node_count, allocator.get());
+    auto executor = std::make_shared<SafeThreadPool>(std::make_shared<DefaultThreadPool>(4));
+    ParallelSearcher searcher(common, executor);
+
+    SECTION("Degree-one graph with >1023 expansions skips zero-count tasks and surfaces failure") {
+        // Call 1 = coordinator, Call 2 = helper 0, Call 3 = helper 1 (receives 0 points/hop).
+        auto chain_graph = MakeRingGraph(node_count, 1);
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = node_count;
+        param.topk = 10;
+        param.parallel_search_thread_count = 3;
+
+        flatten->ArmFailOnCall(3);
+        auto vl = vl_pool->TakeOne();
+        REQUIRE_THROWS_AS(searcher.Search(chain_graph, flatten, vl, vectors.data(), param),
+                          std::runtime_error);
+        vl_pool->ReturnOne(vl);
+    }
+
+    SECTION("Multi-neighbor graph aborts hop wait and surfaces helper failure") {
+        auto wide_graph = MakeRingGraph(128, 8);
+        InnerSearchParam param;
+        param.ep = 0;
+        param.ef = 64;
+        param.topk = 10;
+        param.parallel_search_thread_count = 3;
+
+        flatten->ArmFailOnCall(3);
+        auto vl = vl_pool->TakeOne();
+        REQUIRE_THROWS_AS(searcher.Search(wide_graph, flatten, vl, vectors.data(), param),
+                          std::runtime_error);
+        vl_pool->ReturnOne(vl);
+    }
+}
