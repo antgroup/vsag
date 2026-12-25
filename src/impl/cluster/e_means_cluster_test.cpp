@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "impl/allocator/safe_allocator.h"
@@ -279,4 +281,218 @@ TEST_CASE("EMeans TrainingRows FP16 BF16 and dim-mismatch validation", "[ut][EMe
     // Non-positive cluster dim throw
     vsag::EMeansCluster bad_dim_cluster(0, allocator.get());
     REQUIRE_THROWS_AS(bad_dim_cluster.Run(k, fp16_rows, 3, nullptr, 1U), vsag::VsagException);
+}
+
+TEST_CASE("EMeans CUDA backend matches CPU and handles fallbacks safely", "[ut][EMeansCluster]") {
+    const uint32_t k = 32;
+    const uint32_t dim = 24;
+    const uint64_t count = 8192;
+    const uint64_t batch_size = 2048;
+    const uint32_t seed = 42U;
+
+    // Smooth overlapping Gaussian cloud so objective MSE is continuous across backends.
+    std::mt19937 data_rng(17);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<float> data(count * dim);
+    for (auto& v : data) {
+        v = normal(data_rng);
+    }
+    auto allocator = vsag::SafeAllocator::FactoryDefaultAllocator();
+
+    vsag::EMeansCluster cpu(dim, allocator.get());
+    double cpu_err = 0.0;
+    auto cpu_labels = cpu.Run(k, data.data(), count, 4, &cpu_err, seed, batch_size);
+    REQUIRE_FALSE(cpu.LastRunUsedGpu());
+
+    // 1. Small workload below default threshold stays on CPU even when GPU is enabled.
+    {
+        vsag::KMeansGpuConfig cfg;
+        cfg.enabled = true;
+        cfg.device_id = 0;
+        vsag::EMeansCluster small_gpu(dim, allocator.get(), nullptr, cfg);
+        double err = 0.0;
+        auto labels = small_gpu.Run(k, data.data(), count, 4, &err, seed, batch_size);
+        REQUIRE_FALSE(small_gpu.LastRunUsedGpu());
+        REQUIRE(labels == cpu_labels);
+        REQUIRE(err == cpu_err);
+    }
+
+    // 2. Invalid device ordinal falls back cleanly to CPU.
+    {
+        vsag::KMeansGpuConfig cfg;
+        cfg.enabled = true;
+        cfg.device_id = 99;
+        cfg.min_work_threshold = 1;
+        vsag::EMeansCluster bad_dev(dim, allocator.get(), nullptr, cfg);
+        double err = 0.0;
+        auto labels = bad_dev.Run(k, data.data(), count, 4, &err, seed, batch_size);
+        REQUIRE_FALSE(bad_dev.LastRunUsedGpu());
+        REQUIRE(labels == cpu_labels);
+        REQUIRE(err == cpu_err);
+    }
+
+    // 3. Insufficient device-memory budget falls back cleanly to CPU.
+    {
+        vsag::KMeansGpuConfig cfg;
+        cfg.enabled = true;
+        cfg.device_id = 0;
+        cfg.memory_budget = 1024;  // far smaller than resident centroids/EMA state
+        cfg.min_work_threshold = 1;
+        vsag::EMeansCluster tiny_budget(dim, allocator.get(), nullptr, cfg);
+        double err = 0.0;
+        auto labels = tiny_budget.Run(k, data.data(), count, 4, &err, seed, batch_size);
+        REQUIRE_FALSE(tiny_budget.LastRunUsedGpu());
+        REQUIRE(labels == cpu_labels);
+        REQUIRE(err == cpu_err);
+    }
+
+    // 4. Mid-run injected GPU failure restarts cleanly on CPU without double-applying EMA.
+    {
+        vsag::KMeansGpuConfig cfg;
+        cfg.enabled = true;
+        cfg.device_id = 0;
+        cfg.min_work_threshold = 1;
+        vsag::EMeansCluster fault(dim, allocator.get(), nullptr, cfg);
+        fault.SetInjectedGpuFailureStepForTest(2);
+        double err = 0.0;
+        auto labels = fault.Run(k, data.data(), count, 4, &err, seed, batch_size);
+        REQUIRE_FALSE(fault.LastRunUsedGpu());
+        REQUIRE(labels == cpu_labels);
+        REQUIRE(err == cpu_err);
+        for (uint64_t i = 0; i < static_cast<uint64_t>(k) * dim; ++i) {
+            REQUIRE(fault.k_centroids_[i] == cpu.k_centroids_[i]);
+        }
+    }
+
+    // 5. Full CUDA run + budget-constrained streaming when a CUDA device is available.
+    if (vsag::gpu::CudaAvailable()) {
+        vsag::KMeansGpuConfig cfg;
+        cfg.enabled = true;
+        cfg.device_id = 0;
+        cfg.min_work_threshold = 1;
+        vsag::EMeansCluster gpu_cluster(dim, allocator.get(), nullptr, cfg);
+        double gpu_err = 0.0;
+        auto gpu_labels = gpu_cluster.Run(k, data.data(), count, 4, &gpu_err, seed, batch_size);
+        REQUIRE(gpu_cluster.LastRunUsedGpu());
+        REQUIRE(gpu_cluster.LastGpuStats().device_peak_bytes > 0);
+        REQUIRE(gpu_cluster.LastGpuStats().batches_executed == 4ULL * (count / batch_size));
+        REQUIRE(gpu_labels.size() == count);
+        REQUIRE(std::abs(gpu_err - cpu_err) <= 0.02 * std::max(1.0, std::abs(cpu_err)));
+
+        // Force streaming sub-chunks within each mini-batch via a tight device budget.
+        vsag::KMeansGpuConfig stream_cfg = cfg;
+        // Budget fitting resident (~13 KiB) + ~1400 chunk rows (< batch_size=2048).
+        stream_cfg.memory_budget = 384ULL << 10;
+        vsag::EMeansCluster stream_gpu(dim, allocator.get(), nullptr, stream_cfg);
+        double stream_err = 0.0;
+        auto stream_labels =
+            stream_gpu.Run(k, data.data(), count, 4, &stream_err, seed, batch_size);
+        REQUIRE(stream_gpu.LastRunUsedGpu());
+        REQUIRE(stream_gpu.LastGpuStats().chunk_rows < batch_size);
+        REQUIRE(stream_gpu.LastGpuStats().device_peak_bytes <= stream_cfg.memory_budget);
+        REQUIRE(std::abs(stream_err - cpu_err) <= 0.02 * std::max(1.0, std::abs(cpu_err)));
+
+        // 6. Returning nullptr from raw Allocator::Allocate on final centroid commit throws
+        // std::bad_alloc without dereferencing nullptr or corrupting previous k_centroids_.
+        class FailOnceAtSizeAllocator final : public vsag::Allocator {
+        public:
+            FailOnceAtSizeAllocator(vsag::Allocator* inner,
+                                    uint64_t target_size,
+                                    uint64_t fail_on_hit)
+                : inner_(inner), target_size_(target_size), fail_on_hit_(fail_on_hit) {
+            }
+
+            std::string
+            Name() override {
+                return "fail_once_at_size";
+            }
+
+            void*
+            Allocate(uint64_t size) override {
+                if (enabled_ && size == target_size_) {
+                    ++hits_;
+                    if (hits_ == fail_on_hit_) {
+                        return nullptr;
+                    }
+                }
+                return inner_->Allocate(size);
+            }
+
+            void
+            Deallocate(void* p) override {
+                inner_->Deallocate(p);
+            }
+
+            void*
+            Reallocate(void* p, uint64_t size) override {
+                return inner_->Reallocate(p, size);
+            }
+
+            void
+            Arm() {
+                enabled_ = true;
+                hits_ = 0;
+            }
+
+            uint64_t
+            Hits() const {
+                return hits_;
+            }
+
+        private:
+            vsag::Allocator* inner_;
+            uint64_t target_size_;
+            uint64_t fail_on_hit_;
+            bool enabled_{false};
+            uint64_t hits_{0};
+        };
+
+        const uint64_t centroid_bytes = static_cast<uint64_t>(k) * dim * sizeof(float);
+        // Hit #1 allocates the temporary gpu_centroids staging vector; hit #2 is the raw
+        // committed-centroid allocation after CudaRunEMeans succeeds.
+        FailOnceAtSizeAllocator fail_alloc(allocator.get(), centroid_bytes, 2);
+        vsag::EMeansCluster oom_gpu(dim, &fail_alloc, nullptr, cfg);
+        double baseline_err = 0.0;
+        auto baseline_labels =
+            oom_gpu.Run(k, data.data(), count, 4, &baseline_err, seed, batch_size);
+        REQUIRE(oom_gpu.LastRunUsedGpu());
+        REQUIRE(oom_gpu.k_centroids_ != nullptr);
+        REQUIRE(baseline_labels.size() == count);
+
+        const float* prev_ptr = oom_gpu.k_centroids_;
+        std::vector<float> prev_centroids(prev_ptr, prev_ptr + static_cast<uint64_t>(k) * dim);
+
+        fail_alloc.Arm();
+        double failed_err = -1.0;
+        REQUIRE_THROWS_AS(
+            oom_gpu.Run(k, data.data(), count, 4, &failed_err, seed + 1U, batch_size),
+            std::bad_alloc);
+        REQUIRE(fail_alloc.Hits() == 2);
+        REQUIRE(oom_gpu.k_centroids_ == prev_ptr);
+        REQUIRE(failed_err == -1.0);
+        for (uint64_t i = 0; i < static_cast<uint64_t>(k) * dim; ++i) {
+            REQUIRE(oom_gpu.k_centroids_[i] == prev_centroids[i]);
+        }
+
+        // 7. Cancellation-sensitive large-offset vectors keep exact nearest-centroid ordering
+        // and consistent zero reassignment error (e.g., (1, 1, 4096) vs (0, 0, 4096) and 8192).
+        for (const float offset : {4096.0F, 8192.0F}) {
+            const std::vector<float> cancel_data = {
+                1.0F, 1.0F, offset, 0.0F, 0.0F, offset,
+            };
+            vsag::EMeansCluster cancel_gpu(3, allocator.get(), nullptr, cfg);
+            double cancel_err = -1.0;
+            auto cancel_labels = cancel_gpu.Run(2, cancel_data.data(), 2, 1, &cancel_err, 0U, 2, 0.5);
+            REQUIRE(cancel_gpu.LastRunUsedGpu());
+            REQUIRE(cancel_labels.size() == 2);
+            REQUIRE(cancel_labels[0] != cancel_labels[1]);
+            REQUIRE(cancel_err == 0.0);
+            for (int row = 0; row < 2; ++row) {
+                const int lbl = cancel_labels[row];
+                for (int d = 0; d < 3; ++d) {
+                    REQUIRE(cancel_gpu.k_centroids_[lbl * 3 + d] == cancel_data[row * 3 + d]);
+                }
+            }
+        }
+    }
 }

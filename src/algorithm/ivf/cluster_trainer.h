@@ -63,7 +63,12 @@ TrainFlatCentroids(const DatasetPtr& dataset,
         std::memcpy(data.data(), cls.k_centroids_, dim * bucket_count_ * sizeof(float));
     } else if (ivf_partition_strategy_param_->partition_train_type ==
                IVFNearestPartitionTrainerType::EMeansTrainer) {
-        EMeansCluster cls(static_cast<int32_t>(dim), allocator_, thread_pool_);
+        KMeansGpuConfig gpu_config;
+        gpu_config.enabled = ivf_partition_strategy_param_->enable_gpu_build;
+        gpu_config.device_id = ivf_partition_strategy_param_->gpu_device_id;
+        gpu_config.memory_budget = ivf_partition_strategy_param_->gpu_memory_budget;
+        gpu_config.min_work_threshold = ivf_partition_strategy_param_->gpu_min_work_threshold;
+        EMeansCluster cls(static_cast<int32_t>(dim), allocator_, thread_pool_, gpu_config);
         if (data_type == DataTypes::DATA_TYPE_FLOAT) {
             cls.Run(bucket_count_,
                     dataset->GetFloat32Vectors(),

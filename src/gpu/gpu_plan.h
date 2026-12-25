@@ -257,6 +257,69 @@ PlanAccumulate(uint64_t count, int32_t dim, uint32_t k, uint64_t budget_bytes, u
     return plan;
 }
 
+/// How the persistent-buffer CUDA E-Means training pass gets laid out.
+struct EMeansPlan {
+    bool offload{false};
+    uint64_t n_chunk{0};         ///< max rows processed per GPU chunk (training & final assign)
+    uint64_t resident_bytes{0};  ///< persistent GPU centroids, norms, EMA and final accumulators
+    uint64_t chunk_bytes{0};     ///< reusable per-chunk GPU rows, distances, norms and labels
+    uint64_t device_bytes{0};    ///< total device working set (resident_bytes + chunk_bytes)
+};
+
+/// Persistent device bytes held across all E-Means mini-batches:
+/// centroids (k*dim*4), centroid_sqr (k*4), ema_sums (k*dim*4), ema_counts (k*8),
+/// batch_sums (k*dim*4), batch_counts (k*4), final_sums (k*dim*4), final_counts (k*4).
+inline uint64_t
+EMeansResidentBytes(uint32_t k, int32_t dim) {
+    const uint64_t kk = k;
+    const uint64_t dd = static_cast<uint64_t>(dim);
+    return 4ULL * kk * dd * sizeof(float) + kk * (sizeof(double) + 3ULL * sizeof(float));
+}
+
+/// Device bytes held per streamed row in E-Means:
+/// rows (dim*4), distances (k*4), best_val (4), row_sqr (4), best_idx (4).
+inline uint64_t
+EMeansChunkBytesPerRow(uint32_t k, int32_t dim) {
+    return (static_cast<uint64_t>(dim) + static_cast<uint64_t>(k) + 3ULL) * sizeof(float);
+}
+
+inline EMeansPlan
+PlanEMeans(uint64_t count,
+           uint32_t k,
+           int32_t dim,
+           uint64_t batch_size,
+           int epochs,
+           uint64_t budget_bytes,
+           uint64_t min_work) {
+    EMeansPlan plan;
+    if (count == 0 or k == 0 or dim <= 0 or epochs <= 0 or static_cast<uint64_t>(k) > count or
+        budget_bytes == 0 or not WorthOffloading(count, k, dim, min_work)) {
+        return plan;
+    }
+    const uint64_t effective_batch =
+        batch_size == 0 ? count : std::min<uint64_t>(batch_size, count);
+    plan.resident_bytes = EMeansResidentBytes(k, dim);
+    if (plan.resident_bytes >= budget_bytes) {
+        return plan;
+    }
+    const uint64_t remain = budget_bytes - plan.resident_bytes;
+    const uint64_t per_row = EMeansChunkBytesPerRow(k, dim);
+    const uint64_t rows_that_fit = remain / per_row;
+    constexpr uint64_t kMaxEMeansChunkRows = 65536ULL;
+    const uint64_t wanted =
+        std::min<uint64_t>(count, std::max<uint64_t>(effective_batch, kMaxEMeansChunkRows));
+    const uint64_t max_chunk = std::min<uint64_t>(wanted, kMaxEMeansChunkRows);
+    const uint64_t floor_rows = std::min<uint64_t>(max_chunk, kMinChunkRows);
+    if (rows_that_fit < floor_rows) {
+        return plan;
+    }
+    plan.n_chunk = std::min<uint64_t>(max_chunk, rows_that_fit);
+    plan.chunk_bytes = plan.n_chunk * per_row;
+    plan.device_bytes = plan.resident_bytes + plan.chunk_bytes;
+    plan.offload = true;
+    return plan;
+}
+
 /// Share of free device memory a build may take, leaving the rest to allocator
 /// fragmentation, context growth and anything else on the card. 0 means no cap.
 inline uint64_t
