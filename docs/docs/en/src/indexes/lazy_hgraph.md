@@ -81,9 +81,13 @@ the supplied HGraph search parameters such as `ef_search`.
 
 ## Lifecycle notes
 
-- `Build` chooses the initial phase from the input size: below
-  `transition_threshold` stays flat; at or above the threshold builds HGraph
-  directly.
+- `Build` requires zero live vectors. It builds a flat index below
+  `transition_threshold` and an HGraph at or above the threshold.
+- Restoring a graph snapshot preserves deletion marks even when no live
+  vectors remain. A successful `Build` starts over with the supplied data
+  and resets `GetNumberRemoved()` to zero. A deleted ID becomes live again
+  only if the new data includes it. If `Build` returns an error, the
+  original graph keeps its deletion marks.
 - `Add` can trigger the one-way transition from flat to graph.
 - Flat-phase `Remove` always performs physical removal, even if the caller
   passes `RemoveMode::MARK_REMOVE`, so graph transition does not carry

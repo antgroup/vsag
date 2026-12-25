@@ -582,6 +582,39 @@ TEST_CASE("LazyHGraph preserves marked deletions in graph phase", "[ut][lazy_hgr
     CHECK(result->GetIds()[0] == 1001);
 }
 
+TEST_CASE("LazyHGraph resets mixed removals only after a successful rebuild", "[ut][lazy_hgraph]") {
+    auto index = MakeLazyIndex(4, "fp32", true);
+    std::vector<float> vectors;
+    std::vector<int64_t> ids;
+    REQUIRE(index->Build(MakeDataset(4, 1000, vectors, ids)).empty());
+    REQUIRE(index->Remove({1000, 1001, 1002}, vsag::RemoveMode::MARK_REMOVE) == 3);
+    REQUIRE(index->Remove({1003}, vsag::RemoveMode::FORCE_REMOVE) == 1);
+    REQUIRE(index->GetNumElements() == 0);
+    REQUIRE(index->GetNumberRemoved() == 3);
+
+    const int64_t count = GENERATE(2, 4);
+    CAPTURE(count);
+    auto replacement = MakeDataset(count, 2000, vectors, ids);
+    ids[0] = 1000;  // Reuse a marked label with a different vector.
+    replacement->Dim(DIM - 1);
+    REQUIRE_THROWS_AS(index->Build(replacement), vsag::VsagException);
+    REQUIRE(index->GetPhase() == vsag::LazyHGraph::Phase::GRAPH);
+    REQUIRE(index->GetNumElements() == 0);
+    REQUIRE(index->GetNumberRemoved() == 3);
+    REQUIRE_FALSE(index->CheckIdExist(1000));
+
+    replacement->Dim(DIM);
+    REQUIRE(index->Build(replacement).empty());
+    const auto phase = count < 4 ? vsag::LazyHGraph::Phase::FLAT : vsag::LazyHGraph::Phase::GRAPH;
+    REQUIRE(index->GetPhase() == phase);
+    REQUIRE(index->GetNumElements() == count);
+    REQUIRE(index->GetNumberRemoved() == 0);
+    REQUIRE(index->CheckIdExist(1000));
+    REQUIRE(index->CalcDistanceById(vectors.data(), 1000) == 0.0F);
+    REQUIRE_FALSE(index->CheckIdExist(1001));
+    REQUIRE_FALSE(index->CheckIdExist(1003));
+}
+
 TEST_CASE("LazyHGraph rejects invalid serialized phase", "[ut][lazy_hgraph]") {
     auto index = MakeLazyIndex(4);
     auto binary = static_cast<vsag::InnerIndexInterface*>(index.get())->Serialize();

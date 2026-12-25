@@ -154,11 +154,11 @@ std::vector<int64_t>
 LazyHGraph::Build(const DatasetPtr& data) {
     std::unique_lock lock(this->phase_mutex_);
     CHECK_ARGUMENT(ActiveIndex()->GetNumElements() == 0, "index is not empty");
+    // An empty graph can still hold deletion marks. Replace it only after Build succeeds.
     if (static_cast<uint64_t>(data->GetNumElements()) < transition_threshold_) {
         if (flat_index_ != nullptr) {
             return flat_index_->Build(data);
         }
-        // A graph with no live rows has already released its flat index.
         auto flat = std::make_shared<BruteForce>(flat_param_, common_param_);
         flat->InitFeatures();
         auto failed_ids = flat->Build(data);
@@ -167,9 +167,10 @@ LazyHGraph::Build(const DatasetPtr& data) {
         phase_.store(Phase::FLAT, std::memory_order_release);
         return failed_ids;
     }
-    graph_index_ = std::make_shared<HGraph>(graph_param_, this->common_param_);
-    graph_index_->InitFeatures();
-    auto failed_ids = graph_index_->Build(data);
+    auto graph = std::make_shared<HGraph>(graph_param_, common_param_);
+    graph->InitFeatures();
+    auto failed_ids = graph->Build(data);
+    graph_index_ = std::move(graph);
     phase_.store(Phase::GRAPH, std::memory_order_release);
     flat_index_.reset();
     return failed_ids;
