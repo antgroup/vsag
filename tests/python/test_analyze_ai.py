@@ -606,6 +606,20 @@ def test_build_messages_sanitizes_paths_in_serialized_parameters():
     assert report["index"]["build_params"] == build_params
 
 
+def test_build_messages_reduces_json_arrays_under_path_keys():
+    report = {"lang": "en", "index": {"index_path": '["/secret/a.bin", "/secret/b.bin"]'}}
+    user = context_module.build_messages(report)[1]["content"]
+    assert "/secret" not in user
+    assert "a.bin" in user and "b.bin" in user
+
+
+def test_build_messages_tolerates_deeply_nested_json_strings():
+    nested = "[" * 100000 + "]" * 100000
+    report = {"lang": "en", "index": {"build_params": nested}}
+    messages = context_module.build_messages(report)
+    assert messages[1]["role"] == "user"
+
+
 def test_build_messages_zh_instruction():
     report = _report(lang="zh")
     messages = context_module.build_messages(report)

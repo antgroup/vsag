@@ -95,7 +95,7 @@ def _decode_json_container(value):
         return None
     try:
         decoded = json.loads(stripped)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return decoded if isinstance(decoded, (dict, list)) else None
 
@@ -115,9 +115,14 @@ def _sanitize(value, replacements, key=None):
         if decoded is not None:
             # Serialized parameters (build_params, inner_params) can hold file paths under
             # keys such as file_path; sanitize the decoded object, not just the string.
-            return json.dumps(
-                _sanitize(decoded, replacements), separators=(",", ":"), ensure_ascii=False
-            )
+            try:
+                return json.dumps(
+                    _sanitize(decoded, replacements, key),
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+            except RecursionError:
+                pass
         text = _sanitize_string(value, replacements)
         if key is not None and "path" in str(key).lower():
             return _basename(text)
