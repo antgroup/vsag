@@ -107,7 +107,7 @@
           "type": "string",
           "enum": ["memory_io", "reader_io", "mmap_io", "buffer_io", "async_io"],
           "default": "reader_io",
-          "description": "Term-posting storage backend (set 'memory_io' or a file-backed backend when calling Build directly).",
+          "description": "Posting backend for Deserialize. Build creates postings in memory.",
           "x-vsag-tier": 1
         },
         "file_path": {
