@@ -260,16 +260,16 @@ Term-first sparse inverted index for BM25 and learned sparse vectors across memo
 
 | Parameter | Phase | Type | Default | Description |
 | --- | --- | --- | --- | --- |
-| `term_id_limit` | build | uint32 | `1000000` | Vocabulary bound in `(0, 50000000]` (`>= max_term_id + 1` unless `remap_term_ids: true`). |
+| `term_id_limit` | build | uint32 | `1000000` | Vocabulary bound in `(0, 50000000]` (`>= max_term_id` unless `remap_term_ids: true`). |
 | `window_size` | build | uint32 | `50000` | Documents grouped per posting window, in `[10000, 60000]`. |
 | `doc_prune_ratio` | build | float | `0.0` | Lowest-weight mass fraction pruned per document during ingestion, in `[0.0, 1.0)`. |
 | `use_quantization` | build | bool or `"fp16"` | `false` | Posting weight codec: `false` (`fp32`), `true` (`sq8`), or `"fp16"`. |
 | `rerank_type` | build | string | `"fp32"` | Forward rerank format when `use_reorder: true`: `"fp32"`, `"fp16"`, or `"dmq8"`. |
 | `remap_term_ids` | build | bool | `false` | Map wide or sparse external `uint32` term IDs into compact internal IDs. |
-| `term_io` | build | object | `{"type": "reader_io"}` | Posting backend: set `"memory_io"` or file-backed `"async_io"` / `"mmap_io"` / `"buffer_io"` when building. |
+| `term_io` | build | object | `{"type": "reader_io"}` | Posting backend for `Deserialize`. `Build` creates postings in memory. |
 | `rerank_io` | build | object | `{"type": "block_memory_io"}` | Forward rerank backend (`block_memory_io`, `reader_io`, `mmap_io`, `buffer_io`, `async_io`). |
 | `n_candidate` | search (`"sindi_v2"`) | uint32 | `0` | Coarse candidate pool before reranking (`0` uses `500 * topk`; must be `<= 500 * topk`). |
-| `query_prune_ratio` | search (`"sindi_v2"`) | float | `0.0` | Lowest-weight query term mass skipped before scanning postings, in `[0.0, 1.0)`. |
+| `query_prune_ratio` | search (`"sindi_v2"`) | float | `0.0` | Fraction of low-weight query terms skipped by count, in `[0.0, 1.0)`. |
 | `filter_callback_limit` | search (`"sindi_v2"`) | uint64 | `0` | Maximum `Filter::CheckValid` calls per filtered query (`0` means unlimited). |
 | `window_parallelism` | search (`"sindi_v2"`) | uint32 | `1` | Parallel KNN slots (`[1, 16]`) on immutable in-memory indexes with `SearchResource`. |
 

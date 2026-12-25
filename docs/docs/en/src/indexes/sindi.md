@@ -10,7 +10,7 @@ languages: cpp, python
 SINDI (**S**parse **IN**verted **D**ense **I**ndex) is VSAG's legacy in-memory window-first inverted index for sparse term-weight vectors (`dtype: "sparse"`, `metric_type: "ip"`). Use **[SINDI_V2](sindi_v2.md)** (`"sindi_v2"`) for all new sparse workloads; `"sindi"` is retained for compatibility with existing persisted snapshots.
 
 > [!IMPORTANT]
-> **`[Legacy]` — Use [SINDI_V2](sindi_v2.md) (`"sindi_v2"`) for all new sparse indexes.** Human developers and AI coding agents should default to `"sindi_v2"`, which stores postings term-first, supports disk-backed `term_io` and `rerank_io`, and accepts `extra_info_size > 0`. Keep `"sindi"` only when loading existing window-first `"sindi"` snapshots without re-indexing; persisted snapshot files are not interchangeable between `"sindi"` and `"sindi_v2"`.
+> **`[Legacy]`** Use SINDI to load existing `"sindi"` snapshots. For new indexes, see [SINDI_V2 features](sindi_v2.md#main-features).
 
 | Capability | Value |
 | --- | --- |
@@ -133,11 +133,11 @@ print(hit_ids, hit_dists)
 
 ## Build parameters
 
-Build keys sit under `index_param`. Top-level `dtype` must be `"sparse"` and `metric_type` must be `"ip"`. Top-level `dim` is optional (default `4096`) and does not bound term IDs; always size `term_id_limit` to your vocabulary (`>= max_term_id + 1`).
+Build keys sit under `index_param`. Top-level `dtype` must be `"sparse"` and `metric_type` must be `"ip"`. Top-level `dim` is optional (default `4096`) and does not bound term IDs; set `term_id_limit` to at least the largest term ID unless remapping is enabled.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `term_id_limit` | int | `1000000` | Vocabulary upper bound in `(0, 50000000]`; must be at least `max_term_id + 1`. |
+| `term_id_limit` | int | `1000000` | Inclusive maximum term ID in `[1, 50000000]`. With remapping, limits the number of distinct terms. |
 | `window_size` | int | `50000` | Documents grouped per inverted-list window, in `[10000, 60000]`. |
 | `doc_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight terms dropped per document during build. |
 | `term_prune_ratio` | float | `0.0` | Fraction `[0.0, 1.0)` of lowest-weight postings permanently trimmed per term per window during `Build`. |
@@ -233,7 +233,7 @@ SINDI partitions documents into fixed-size windows (`window_size`) and maintains
 ## Constraints and pitfalls
 
 - **Sparse inner-product only**: `"dtype"` must be `"sparse"` and `"metric_type"` must be `"ip"`. Unnormalized weights with `inner_product > 1` produce negative distances (`1 - inner_product < 0`), while `RangeSearch` requires `radius >= 0.0`.
-- **`dim` vs `term_id_limit`**: for `{0: 0.1, 2: 0.5, 177: 0.8}`, the non-zero length is `3` while `term_id_limit` must be at least `178`. Enable `remap_term_ids: true` when external term IDs have large gaps.
+- **`dim` vs `term_id_limit`**: for `{0: 0.1, 2: 0.5, 177: 0.8}`, the non-zero length is `3` while `term_id_limit` must be at least `177` without remapping. Enable `remap_term_ids: true` when external term IDs have large gaps.
 - **No `extra_info` support**: creating `"sindi"` with `extra_info_size > 0` fails with `INVALID_ARGUMENT`; use [SINDI_V2](sindi_v2.md) when attaching fixed-width per-vector metadata.
 - **Mutation limits**: `Remove` supports `RemoveMode::MARK_REMOVE` only (`FORCE_REMOVE` returns an error, and tombstoned slots remain allocated until rebuild). Incremental `Add` and `UpdateVector` are rejected when `immutable: true` or `rerank_type: "dmq8"`.
 - **Snapshot format boundaries**: `"sindi"` snapshots cannot be loaded by `"sindi_v2"` (and vice versa), `"immutable"` must match between writer and reader, and snapshots using `"fp16"` values or v2 publish-time metadata cannot be opened by older VSAG binaries that predate those formats.
