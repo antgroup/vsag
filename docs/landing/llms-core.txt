@@ -3009,6 +3009,47 @@ int main() {
 
 ---
 
+Source: https://vsag.io/docs/en/scenarios/person_agent.md | [Tier 2 - Specialized] | Part: Scenario Guides
+
+# Personal Agent Memory on OSS
+
+Use `pyvsag.agent.PersonAgent` to store and search a small personal collection in Alibaba Cloud OSS. Add precomputed vectors directly or supply a Python embedding function or an HTTP endpoint for text. VSAG manages IDs, timestamps, vectors, the index and restart recovery. You do not need a local database or an explicit save step.
+
+## Quick start
+
+Install a wheel that includes the `agent` extra. For a [source build](../guide/pyvsag.md#build-from-source), run `make pyvsag` first and install the wheel from `wheelhouse/` with the extra.
+
+```bash
+python -m pip install "pyvsag[agent]"
+export OSS_BUCKET=my-private-bucket
+export OSS_REGION=cn-hangzhou
+export EMBEDDING_URL=http://127.0.0.1:8080/v1/embeddings
+export EMBEDDING_MODEL=my-embedding-model
+pyvsag agent --port 8000
+```
+
+Set `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` in the process environment. Include `OSS_SESSION_TOKEN` for STS credentials. Use a private prefix with `oss:GetObject` and `oss:PutObject` permissions and support for [AppendObject](https://help.aliyun.com/en/oss/developer-reference/appendobject). The SDK derives the endpoint from the region. Override it with `OSS_ENDPOINT` when needed. Grant `oss:DeleteObject` on this prefix for cleanup of retired segments and snapshots.
+
+The service sends `{"model":"my-embedding-model","input":"text"}` to the configured URL and reads `data[0].embedding` from the JSON response. Set `EMBEDDING_API_KEY` if the endpoint requires a bearer token. The service sends text and queries to that endpoint. Credentials stay outside the persisted data.
+
+Try these requests in another terminal. Stop and restart the service with the same settings between the two commands to test recovery.
+
+```bash
+curl -fsS http://127.0.0.1:8000/memories \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"drink","text":"I like green tea without sugar.","metadata":{"kind":"preference"}}'
+
+curl -fsS http://127.0.0.1:8000/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"What should I order?","k":3,"where":{"kind":"preference"}}'
+```
+
+The CLI listens only on `127.0.0.1`. By default, local processes can access the collection. Set `VSAG_AGENT_TOKEN` to require `Authorization: Bearer <token>` on every request. Each process serves one `VSAG_USER_ID` and `VSAG_AGENT_ID` pair, both defaulting to `default`. The default `OSS_PREFIX` is `vsag-person-agent`. Separate identities select separate collections. Restrict bucket access independently.
+
+> Full reference: https://vsag.io/docs/en/scenarios/person_agent.md
+
+---
+
 Source: https://vsag.io/docs/en/scenarios/index_lifecycle.md | [Tier 1 - Recommended] | Part: Scenario Guides
 
 # Index Lifecycle and Updates

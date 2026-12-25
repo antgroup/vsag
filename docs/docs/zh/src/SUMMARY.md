@@ -18,6 +18,7 @@
 - [多租户与分区检索](scenarios/multi_tenant_search.md)
 - [磁盘与低内存检索](scenarios/disk_search.md)
 - [持久化与加载](scenarios/persistence.md)
+- [用 OSS 持久化个人 Agent 记忆](scenarios/person_agent.md)
 - [索引生命周期与增量更新](scenarios/index_lifecycle.md)
 
 # 选型、调优与生产集成

@@ -21,6 +21,7 @@ _USAGE = """usage: pyvsag <command> [args]
 VSAG command line tools.
 
 commands:
+  agent     Serve personal agent memories backed by OSS
   analyze   Diagnose a serialized HGraph index
   eval      Run an eval_performance YAML job
   skill     Locate or print the bundled vsag-usage AI agent skill
@@ -89,6 +90,10 @@ def main(argv=None):
 
         sys.stdout.write("pyvsag %s\n" % (__version__,))
         return 0
+    if command == "agent":
+        from .agent._server import main as agent_main
+
+        return agent_main(arguments[1:], prog="pyvsag agent")
     if command == "analyze":
         from .analyze._cli import main as analyze_main
 
