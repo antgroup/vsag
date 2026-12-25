@@ -24,9 +24,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI threshold backfills after non-finite candidates",
                              "[ft][search][sindi][threshold][nonfinite][pr]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.use_reorder = DAILY_GENERATE(false, true);
     param.sparse_value_quant_type = "fp32";
-    auto index = TestFactory("sindi", GenerateBuildParameter(param), true);
+    auto index = TestFactory(param.Name(), GenerateBuildParameter(param), true);
 
     std::vector<uint32_t> term_ids = {1};
     std::vector<float> overflow_value = {std::numeric_limits<float>::max()};
@@ -58,9 +60,11 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI clears threshold-rejected scores between windows",
                              "[ft][search][sindi][threshold][window][pr]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.use_reorder = false;
     param.sparse_value_quant_type = "fp32";
-    auto index = TestFactory("sindi", GenerateBuildParameter(param), true);
+    auto index = TestFactory(param.Name(), GenerateBuildParameter(param), true);
 
     constexpr int64_t count = 10001;
     uint32_t query_term = 1;
@@ -92,10 +96,12 @@ TEST_CASE_PERSISTENT_FIXTURE(fixtures::SINDITestIndex,
                              "SINDI threshold retains safe term-list insertion",
                              "[ft][search][sindi][threshold][term-list][pr]") {
     fixtures::SINDIParam param;
+    param.v2 = DAILY_GENERATE(false, true);
+    CAPTURE(param.v2);
     param.use_reorder = false;
     param.doc_prune_ratio = 0.2F;
     param.sparse_value_quant_type = "fp32";
-    auto index = TestFactory("sindi", GenerateBuildParameter(param), true);
+    auto index = TestFactory(param.Name(), GenerateBuildParameter(param), true);
 
     uint32_t query_term = 1;
     uint32_t other_term = 2;

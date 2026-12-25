@@ -30,7 +30,7 @@ languages: cpp, python
 | 序列化接口 | 同时支持 `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`。 | 同时支持 `SerializeStreaming` / `Index::Load` 与 `Serialize` / `Deserialize`。 |
 | Extra Info 负载 | 支持（`extra_info_size > 0`）。 | 不支持（设置 `extra_info_size > 0` 会返回 `INVALID_ARGUMENT`）。 |
 
-所有新接入业务均应选择 `"sindi_v2"`。`"sindi"` 仅用于在不重建索引的前提下加载历史存量快照；两者的持久化文件格式互不兼容，不能交叉加载。
+新建稀疏索引推荐使用 [SINDI_V2](../indexes/sindi_v2.md)。两个入口都由 V2 执行。旧入口无删除时仍写出窗口格式，有删除时升级为 V2 布局版本 3。历史删除标记需单独恢复，旧版读取器无法读取 V2 快照。
 
 ## 最小可运行示例
 
@@ -246,5 +246,5 @@ main() {
 - **严格要求 `"dtype": "sparse"` 与 `"metric_type": "ip"`**：`sindi_v2` 与 `sindi` 均拒绝 `l2`、`cosine` 以及稠密向量输入。用于 BM25 检索时，将文档侧 TF 权重写入底库向量、查询侧 IDF 权重写入查询向量即可。
 - **`dim` 不代表词表大小**：顶层 `dim` 在稀疏索引中可省略（默认 `4096`），不会限制词项 ID 上界。必须按实际词表设置 `term_id_limit >= max_term_id + 1`；若外部词项 ID 跨度大或来自哈希分词，请开启 `"remap_term_ids": true` 并确保去重后总词数不超过 `term_id_limit`。
 - **词项 ID 必须非空、无重复且建议升序**：每条 `SparseVector`（或 CSR 行）需满足 `len_ >= 1` 且词项 ID 互不重复。空向量在 `Build`/`Add` 时会被记入 `failed_ids`，在查询时会直接报错；同一向量内的重复词项 ID 会破坏归并重排打分。写入前按 `ids_` 升序排列可省去编码阶段的逐向量排序开销。
-- **`term_io` 后端类型与快照隔离**：`term_io` 仅接受 `"memory_io"`、`"reader_io"`（默认）、`"buffer_io"`、`"mmap_io"` 或 `"async_io"`，传入 `"block_memory_io"` 会校验失败（`"block_memory_io"` 仅用于 `rerank_io`）。`"sindi"` 与 `"sindi_v2"` 的持久化文件格式互不通用。
+- **`term_io` 后端类型**：`term_io` 仅接受 `"memory_io"`、`"reader_io"`（默认）、`"buffer_io"`、`"mmap_io"` 或 `"async_io"`，传入 `"block_memory_io"` 会校验失败（`"block_memory_io"` 仅用于 `rerank_io`）。
 - **负距离与单查询契约**：由于返回距离为 `1 - inner_product`，未归一化权重在 `inner_product > 1` 时会产生负距离（越负越相似），但 `RangeSearch` 仍要求 `radius >= 0.0`。C++ `KnnSearch` 与 `RangeSearch` 要求单次传入单条查询（`query->NumElements(1)`）；`pyvsag` 的 `knn_search` 内部逐行执行批量 CSR 查询，并用 `id = -1` 与 `+inf` 补齐不足 `k` 的槽位（详见[查询模式](query_modes.md)）。

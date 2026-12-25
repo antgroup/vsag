@@ -43,9 +43,8 @@ CreateAnalyzer(const InnerIndexInterface* index, const AnalyzerParam& param) {
         auto* pyramid = dynamic_cast<Pyramid*>(index_no_const);
         return std::make_shared<PyramidAnalyzer>(pyramid, param);
     }
-    if (dynamic_cast<SINDI*>(index_no_const) != nullptr) {
-        auto* sindi = dynamic_cast<SINDI*>(index_no_const);
-        return std::make_shared<SINDIAnalyzer>(sindi, param);
+    if (const auto* v2 = dynamic_cast<const SINDIV2*>(index)) {
+        return v2->CreateAnalyzer(param);
     }
     if (dynamic_cast<SIMQ*>(index_no_const) != nullptr) {
         auto* simq = dynamic_cast<SIMQ*>(index_no_const);

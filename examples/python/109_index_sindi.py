@@ -117,6 +117,7 @@ def sindi_test():
             "dim": 128,
             "metric_type": "ip",
             "index_param": {
+                "term_io": {"type": "memory_io"},
                 "doc_prune_ratio": 0.0,
                 "window_size": 50000,
                 "use_reorder": True,
@@ -124,25 +125,25 @@ def sindi_test():
             },
         }
     )
-    index = pyvsag.Index("sindi", index_params)
+    index = pyvsag.Index("sindi_v2", index_params)
 
     index.build(index_pointers=index_pointers, indices=indices, values=values, ids=ids)
 
-    search_params = json.dumps({"sindi": {"query_prune_ratio": 0, "n_candidate": 3}})
+    search_params = json.dumps({"sindi_v2": {"query_prune_ratio": 0, "n_candidate": 3}})
 
     # cal recall
     print(
-        "[build] sindi recall:",
+        "[build] sindi_v2 recall:",
         cal_recall(index, index_pointers, indices, values, ids, 1, search_params),
     )
     filename = "./python_example_sindi.index"
     index.save(filename)
 
     # deserialize and cal recall
-    index = pyvsag.Index("sindi", index_params)
+    index = pyvsag.Index("sindi_v2", index_params)
     index.load(filename)
     print(
-        "[deserialize] sindi recall:",
+        "[deserialize] sindi_v2 recall:",
         cal_recall(index, index_pointers, indices, values, ids, 1, search_params),
     )
 
