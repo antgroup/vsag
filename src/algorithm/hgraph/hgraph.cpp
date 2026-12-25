@@ -17,6 +17,7 @@
 #include <datacell/compressed_graph_datacell_parameter.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -762,6 +763,7 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
     CHECK_ARGUMENT(parameters != nullptr, "HGraph Merge requires HGraph parameters");
     if (parameters->merge_strategy == "fgim") {
         HGraphFGIM::Merge(*this, merge_units, parameters->fgim_refinement_iterations);
+        this->reconnect_merged_bottom_graph();
         return;
     }
     this->check_fused_mutation_supported("Merge");
@@ -841,8 +843,190 @@ HGraph::Merge(const std::vector<MergeUnit>& merge_units) {
         sparse_odescent_builder.SaveGraph(graph);
         this->entry_point_id_ = ids.back();
     }
+    this->reconnect_merged_bottom_graph();
     if (this->mci_parameters_.enabled) {
         this->build_mci_clique_index();
+    }
+}
+
+void
+HGraph::reconnect_merged_bottom_graph() {
+    // GetNumElements() drops removed ids, so it is not the id-space bound.
+    // A removed row is also hidden by GetNeighbors(); rewriting that view
+    // would drop the stored neighbors. Leave a graph with removals unchanged.
+    if (this->GetNumberRemoved() != 0) {
+        return;
+    }
+    const auto count = this->PublishedCount();
+    if (count < 2 or this->entry_point_id_ >= count or
+        this->label_table_->IsRemoved(this->entry_point_id_)) {
+        return;
+    }
+    const auto codes = (has_precise_reorder() and not build_by_base_) ? this->high_precise_codes_
+                                                                      : this->basic_flatten_codes_;
+    const auto unseen = std::numeric_limits<InnerIdType>::max();
+    Vector<InnerIdType> parent(count, unseen, this->allocator_);
+    Vector<InnerIdType> queue(this->allocator_);
+    Vector<InnerIdType> neighbors(this->allocator_);
+    Vector<InnerIdType> walk(this->allocator_);
+    Vector<InnerIdType> edges(this->allocator_);
+    Vector<char> seen(count, 0, this->allocator_);
+    Vector<char> before_entry(count, 0, this->allocator_);
+    Vector<char> before_root(count, 0, this->allocator_);
+    Vector<char> after(count, 0, this->allocator_);
+
+    auto discover = [&](InnerIdType start) {
+        queue.clear();
+        queue.push_back(start);
+        parent[start] = start;
+        for (uint64_t cursor = 0; cursor < queue.size(); ++cursor) {
+            const auto id = queue[cursor];
+            neighbors.clear();
+            this->bottom_graph_->GetNeighbors(id, neighbors);
+            for (const auto next : neighbors) {
+                if (next < count and parent[next] == unseen and
+                    not this->label_table_->IsRemoved(next)) {
+                    parent[next] = id;
+                    queue.push_back(next);
+                }
+            }
+        }
+    };
+    auto mark_reachable = [&](InnerIdType root, Vector<char>& marked) {
+        std::fill(marked.begin(), marked.end(), 0);
+        if (root >= count or this->label_table_->IsRemoved(root)) {
+            return;
+        }
+        walk.clear();
+        walk.push_back(root);
+        marked[root] = 1;
+        for (uint64_t cursor = 0; cursor < walk.size(); ++cursor) {
+            const auto id = walk[cursor];
+            edges.clear();
+            this->bottom_graph_->GetNeighbors(id, edges);
+            for (const auto next : edges) {
+                if (next < count and marked[next] == 0 and
+                    not this->label_table_->IsRemoved(next)) {
+                    marked[next] = 1;
+                    walk.push_back(next);
+                }
+            }
+        }
+    };
+    auto keeps_marked = [&](const Vector<char>& before, const Vector<char>& now) {
+        for (InnerIdType id = 0; id < count; ++id) {
+            if (before[id] != 0 and now[id] == 0 and not this->label_table_->IsRemoved(id)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    InnerIdType connectivity_root = this->entry_point_id_;
+    auto add_edge = [&](InnerIdType from, InnerIdType to) {
+        neighbors.clear();
+        this->bottom_graph_->GetNeighbors(from, neighbors);
+        if (std::find(neighbors.begin(), neighbors.end(), to) != neighbors.end()) {
+            return true;
+        }
+        const auto degree = this->bottom_graph_->MaximumDegree();
+        if (neighbors.size() < degree) {
+            neighbors.push_back(to);
+            this->bottom_graph_->InsertNeighborsById(from, neighbors);
+            return true;
+        }
+        Vector<InnerIdType> original = neighbors;
+        Vector<std::pair<float, InnerIdType>> scored(this->allocator_);
+        scored.reserve(original.size());
+        for (const auto id : original) {
+            scored.emplace_back(codes->ComputePairVectors(from, id), id);
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto& left, const auto& right) {
+            return left.first > right.first;
+        });
+        mark_reachable(this->entry_point_id_, before_entry);
+        mark_reachable(connectivity_root, before_root);
+        for (const auto& scored_entry : scored) {
+            const auto victim = scored_entry.second;
+            Vector<InnerIdType> candidate(this->allocator_);
+            for (const auto id : original) {
+                if (id != victim) {
+                    candidate.push_back(id);
+                }
+            }
+            candidate.push_back(to);
+            this->bottom_graph_->InsertNeighborsById(from, candidate);
+            mark_reachable(this->entry_point_id_, after);
+            if (not keeps_marked(before_entry, after)) {
+                continue;
+            }
+            mark_reachable(connectivity_root, seen);
+            if (keeps_marked(before_root, seen)) {
+                return true;
+            }
+        }
+        this->bottom_graph_->InsertNeighborsById(from, original);
+        return false;
+    };
+
+    // Stats counts a component by outgoing edges from the smallest live id.
+    // Search starts at the entry. Both have to reach every live id.
+    auto connect_from = [&](InnerIdType root) {
+        if (root >= count or this->label_table_->IsRemoved(root)) {
+            return;
+        }
+        connectivity_root = root;
+        std::fill(parent.begin(), parent.end(), unseen);
+        discover(root);
+        for (InnerIdType node = 0; node < count; ++node) {
+            if (parent[node] != unseen or this->label_table_->IsRemoved(node)) {
+                continue;
+            }
+            Vector<std::pair<float, InnerIdType>> open_rows(this->allocator_);
+            Vector<std::pair<float, InnerIdType>> full_rows(this->allocator_);
+            Vector<InnerIdType> row(this->allocator_);
+            const auto degree = this->bottom_graph_->MaximumDegree();
+            for (InnerIdType candidate = 0; candidate < count; ++candidate) {
+                if (parent[candidate] == unseen or this->label_table_->IsRemoved(candidate)) {
+                    continue;
+                }
+                row.clear();
+                this->bottom_graph_->GetNeighbors(candidate, row);
+                const auto distance = codes->ComputePairVectors(node, candidate);
+                if (row.size() < degree) {
+                    open_rows.emplace_back(distance, candidate);
+                } else {
+                    full_rows.emplace_back(distance, candidate);
+                }
+            }
+            auto nearer = [](const auto& left, const auto& right) {
+                return left.first < right.first;
+            };
+            std::sort(open_rows.begin(), open_rows.end(), nearer);
+            std::sort(full_rows.begin(), full_rows.end(), nearer);
+            bool attached = false;
+            auto try_rows = [&](const Vector<std::pair<float, InnerIdType>>& rows) {
+                for (const auto& bridge : rows) {
+                    if (not add_edge(bridge.second, node)) {
+                        continue;
+                    }
+                    add_edge(node, bridge.second);
+                    discover(node);
+                    attached = true;
+                    return;
+                }
+            };
+            try_rows(open_rows);
+            if (not attached) {
+                try_rows(full_rows);
+            }
+        }
+    };
+    connect_from(this->entry_point_id_);
+    for (InnerIdType origin = 0; origin < count; ++origin) {
+        if (not this->label_table_->IsRemoved(origin)) {
+            connect_from(origin);
+            break;
+        }
     }
 }
 
