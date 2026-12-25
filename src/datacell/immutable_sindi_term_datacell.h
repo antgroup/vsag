@@ -24,12 +24,16 @@ namespace vsag {
 struct ImmutableSINDIWindow {
     explicit ImmutableSINDIWindow(Allocator* allocator)
         : sorted_global_terms(allocator),
+          term_ranks(allocator),
           offsets(allocator),
           id_payloads(allocator),
           value_payloads(allocator) {
     }
 
+    // Remapped windows store either sorted IDs or a rank bitmap. Posting
+    // offsets and value order are identical for the two representations.
     Vector<uint32_t> sorted_global_terms;
+    Vector<uint64_t> term_ranks;
     Vector<uint32_t> offsets;
     Vector<uint16_t> id_payloads;
     Vector<uint8_t> value_payloads;

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "datacell/sindi_candidate_scan.h"
 #include "datacell/sindi_datacell_utils.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "simd/fp16_simd.h"
@@ -662,6 +663,10 @@ MutableSindiTermDataCell::InsertHeapByDists(float* dists,
         }
     }
 
+    if constexpr (mode == InnerSearchMode::KNN_SEARCH && type == InnerSearchType::PURE) {
+        id =
+            sindi_detail::ScanFullHeap(dists, id, dists_size, offset_id, heap, cur_heap_top, param);
+    }
     for (; id < dists_size; id++) {
         insert_candidate_into_heap<mode, type>(id,
                                                dists[id],

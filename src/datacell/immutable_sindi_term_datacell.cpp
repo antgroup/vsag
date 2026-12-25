@@ -20,6 +20,7 @@
 #include <limits>
 #include <optional>
 
+#include "datacell/sindi_candidate_scan.h"
 #include "datacell/sindi_datacell_utils.h"
 #include "impl/reasoning/reasoning_context.h"
 #include "simd/fp16_simd.h"
@@ -27,6 +28,60 @@
 
 namespace vsag {
 namespace {
+
+// Store a prefix count above the membership bits in each word. Choose the
+// counter width from the number of local IDs, independent of the largest ID.
+constexpr uint32_t
+rank_width(uint64_t term_count) {
+    return term_count <= UINT16_MAX ? 48 : 40;
+}
+
+void
+pack_terms(ImmutableSINDIWindow& window) {
+    auto& terms = window.sorted_global_terms;
+    const auto count = terms.size();
+    if (count < 64 || count >= (uint64_t{1} << 24)) {
+        return;
+    }
+    const auto width = rank_width(count);
+    const uint64_t words = static_cast<uint64_t>(terms.back()) / width + 1;
+    if (words * sizeof(uint64_t) >= count * sizeof(uint32_t)) {
+        return;
+    }
+    window.term_ranks.resize(words);
+    for (const auto term : terms) {
+        window.term_ranks[term / width] |= uint64_t{1} << (term % width);
+    }
+    uint64_t prefix = 0;
+    for (auto& word : window.term_ranks) {
+        const auto size = __builtin_popcountll(word);
+        word |= prefix << width;
+        prefix += size;
+    }
+    Vector<uint32_t>(terms.get_allocator()).swap(terms);
+}
+
+// Cold paths expose the original sorted IDs, including the existing wire
+// format. A query only looks up individual terms and never expands a bitmap.
+Vector<uint32_t>
+unpack_terms(const ImmutableSINDIWindow& window) {
+    Vector<uint32_t> terms(window.sorted_global_terms.get_allocator());
+    if (window.term_ranks.empty()) {
+        return terms;
+    }
+    const auto count = window.offsets.size() - 1;
+    const auto width = rank_width(count);
+    const auto mask = (uint64_t{1} << width) - 1;
+    terms.reserve(count);
+    uint32_t base = 0;
+    for (const auto word : window.term_ranks) {
+        for (auto bits = word & mask; bits != 0; bits &= bits - 1) {
+            terms.push_back(base + static_cast<uint32_t>(__builtin_ctzll(bits)));
+        }
+        base += width;
+    }
+    return terms;
+}
 
 template <InnerSearchMode mode, InnerSearchType type>
 void
@@ -204,13 +259,14 @@ ImmutableSindiTermDataCell::CollectTermPostings() const {
     std::vector<sindi_datacell_utils::TermPostingRecord> postings;
     for (uint32_t window_id = 0; window_id < windows_.size(); ++window_id) {
         const auto& window = windows_[window_id];
+        const auto unpacked = unpack_terms(window);
+        const auto& terms = window.term_ranks.empty() ? window.sorted_global_terms : unpacked;
         const auto term_count = static_cast<uint32_t>(window.offsets.size() - 1);
         for (uint32_t local_term = 0; local_term < term_count; ++local_term) {
             if (window.offsets[local_term] == window.offsets[local_term + 1]) {
                 continue;
             }
-            const auto term_id =
-                remap_term_ids_ ? window.sorted_global_terms[local_term] : local_term;
+            const auto term_id = remap_term_ids_ ? terms[local_term] : local_term;
             postings.push_back({term_id, window_id, this->GetTermPostingView(term_id, window_id)});
         }
     }
@@ -222,7 +278,14 @@ ImmutableSindiTermDataCell::GetTermDictCount() const {
     uint32_t term_dict_count = 0;
     for (const auto& window : windows_) {
         if (remap_term_ids_) {
-            if (not window.sorted_global_terms.empty()) {
+            if (not window.term_ranks.empty()) {
+                const auto width = rank_width(window.offsets.size() - 1);
+                const auto last = window.term_ranks.back() & ((uint64_t{1} << width) - 1);
+                // The last word contains the largest ID by construction.
+                const auto end = (window.term_ranks.size() - 1) * width + 64 -
+                                 static_cast<uint32_t>(__builtin_clzll(last));
+                term_dict_count = std::max(term_dict_count, static_cast<uint32_t>(end));
+            } else if (not window.sorted_global_terms.empty()) {
                 term_dict_count = std::max(term_dict_count, window.sorted_global_terms.back() + 1);
             }
             continue;
@@ -315,6 +378,19 @@ std::optional<uint32_t>
 ImmutableSindiTermDataCell::get_local_term(const ImmutableSINDIWindow& window,
                                            uint32_t term) const {
     if (remap_term_ids_) {
+        if (not window.term_ranks.empty()) {
+            const auto width = rank_width(window.offsets.size() - 1);
+            const auto group = term / width;
+            if (group >= window.term_ranks.size()) {
+                return std::nullopt;
+            }
+            const auto word = window.term_ranks[group];
+            const auto bit = uint64_t{1} << (term % width);
+            if ((word & bit) == 0) {
+                return std::nullopt;
+            }
+            return static_cast<uint32_t>(word >> width) + __builtin_popcountll(word & (bit - 1));
+        }
         const auto it = std::lower_bound(
             window.sorted_global_terms.begin(), window.sorted_global_terms.end(), term);
         if (it == window.sorted_global_terms.end() || *it != term) {
@@ -565,6 +641,10 @@ ImmutableSindiTermDataCell::insert_heap_by_dists(float* dists,
             ++id;
         }
     }
+    if constexpr (mode == InnerSearchMode::KNN_SEARCH && type == InnerSearchType::PURE &&
+                  !cancellable) {
+        id = sindi_detail::ScanFullHeap(dists, id, dists_size, offset_id, heap, heap_top, param);
+    }
     for (; id < dists_size; ++id) {
         insert_candidate<mode, type>(id,
                                      dists[id],
@@ -771,6 +851,8 @@ ImmutableSindiTermDataCell::GetSparseVector(uint32_t inner_id,
     auto* output_allocator = specified_allocator == nullptr ? allocator_ : specified_allocator;
     Vector<uint32_t> ids(output_allocator);
     Vector<float> values(output_allocator);
+    const auto unpacked = unpack_terms(window);
+    const auto& terms = window.term_ranks.empty() ? window.sorted_global_terms : unpacked;
     const auto term_count = static_cast<uint32_t>(window.offsets.size() - 1);
     for (uint32_t local_term = 0; local_term < term_count; ++local_term) {
         const auto begin = window.offsets[local_term];
@@ -780,7 +862,7 @@ ImmutableSindiTermDataCell::GetSparseVector(uint32_t inner_id,
         if (found == window.id_payloads.begin() + end || *found != local_id) {
             continue;
         }
-        ids.push_back(remap_term_ids_ ? window.sorted_global_terms[local_term] : local_term);
+        ids.push_back(remap_term_ids_ ? terms[local_term] : local_term);
         const auto posting = static_cast<uint64_t>(found - window.id_payloads.begin());
         const auto* encoded = window.value_payloads.data() + posting * value_code_size_;
         const auto value = sindi_datacell_utils::DecodeValue(
@@ -799,6 +881,7 @@ ImmutableSindiTermDataCell::GetMemoryUsage() const {
     uint64_t memory = sizeof(*this) + windows_.capacity() * sizeof(ImmutableSINDIWindow);
     for (const auto& window : windows_) {
         memory += window.sorted_global_terms.capacity() * sizeof(uint32_t);
+        memory += window.term_ranks.capacity() * sizeof(uint64_t);
         memory += window.offsets.capacity() * sizeof(uint32_t);
         memory += window.id_payloads.capacity() * sizeof(uint16_t);
         memory += window.value_payloads.capacity();
@@ -809,7 +892,12 @@ ImmutableSindiTermDataCell::GetMemoryUsage() const {
 void
 ImmutableSindiTermDataCell::SerializeWindow(StreamWriter& writer,
                                             const ImmutableSINDIWindow& window) {
-    StreamWriter::WriteVector(writer, window.sorted_global_terms);
+    if (window.term_ranks.empty()) {
+        StreamWriter::WriteVector(writer, window.sorted_global_terms);
+    } else {
+        const auto terms = unpack_terms(window);
+        StreamWriter::WriteVector(writer, terms);
+    }
     StreamWriter::WriteVector(writer, window.offsets);
     StreamWriter::WriteVector(writer, window.id_payloads);
     StreamWriter::WriteVector(writer, window.value_payloads);
@@ -836,6 +924,7 @@ ImmutableSindiTermDataCell::DeserializeWindow(StreamReader& reader,
         reader.Read(reinterpret_cast<char*>(values.data()),
                     size * sizeof(typename std::decay_t<decltype(values)>::value_type));
     };
+    window.term_ranks.clear();
     read_vector(window.sorted_global_terms,
                 remap_term_ids_ ? term_id_limit_ : 0,
                 "immutable SINDI remapped term count exceeds term_id_limit");
@@ -1125,6 +1214,9 @@ ImmutableSindiTermDataCell::DeserializeTermLayout(StreamReader& reader,
     Vector<uint16_t> sorted_ids(allocator_);
     Vector<uint8_t> sorted_data(allocator_);
     for (auto& window : loaded) {
+        if (remap_term_ids_) {
+            pack_terms(window);
+        }
         for (uint64_t term = 1; term < window.offsets.size(); ++term) {
             const auto begin = window.offsets[term - 1];
             const auto count = window.offsets[term] - begin;
