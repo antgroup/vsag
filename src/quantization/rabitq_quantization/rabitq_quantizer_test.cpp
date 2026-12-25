@@ -502,6 +502,82 @@ TEST_CASE("RaBitQ rejects unknown PCA norm versions and invalid centroid lengths
     REQUIRE_THROWS_AS(quantizer.DeserializeImpl(reader), VsagException);
 }
 
+TEST_CASE("RaBitQ Split keeps legacy small residuals until retraining",
+          "[ut][RaBitQuantizer][split_norms][split_legacy]") {
+    constexpr uint64_t dim = 32;
+    auto allocator = SafeAllocator::FactoryDefaultAllocator();
+    RaBitQuantizer<MetricType::METRIC_TYPE_L2SQR> q(
+        dim,
+        dim,
+        32,
+        8,
+        false,
+        false,
+        allocator.get(),
+        RaBitQuantizerParameter::RABITQ_VERSION_SPLIT,
+        RaBitQuantizerParameter::DEFAULT_RABITQ_ERROR_RATE,
+        3);
+    std::vector<float> center(dim, 0.0F);
+    std::vector<float> identity(dim * dim, 0.0F);
+    for (uint64_t i = 0; i < dim; ++i) {
+        identity[i * dim + i] = 1.0F;
+    }
+
+    // 9f973fa2, no PCA, zero centroid, identity rotation. For 0.001 e0 the
+    // legacy 3+5 code stores a unit divisor and the unnormalized corrections.
+    std::stringstream legacy;
+    IOStreamWriter writer(legacy);
+    StreamWriter::WriteObj(writer, dim);
+    StreamWriter::WriteObj(writer, MetricType::METRIC_TYPE_L2SQR);
+    StreamWriter::WriteObj(writer, uint64_t{52});
+    StreamWriter::WriteObj(writer, true);
+    StreamWriter::WriteVector(writer, center);
+    StreamWriter::WriteVector(writer, identity);
+    IOStreamReader reader(legacy);
+    q.Deserialize(reader);
+    std::vector<uint8_t> frozen(52, 0);
+    std::memset(frozen.data(), 0xff, 4);
+    const float metadata[] = {
+        2.828427076F, 1.0F, 0.000176774425199F, 0.179605305195F, 0.000176776724402F};
+    std::memcpy(frozen.data() + 32, metadata, sizeof(metadata));
+    auto x = center;
+    x[0] = 0.001F;
+    auto computer = q.FactoryComputer();
+    computer->SetQuery(x.data());
+    auto check_self = [&](const uint8_t* code) {
+        std::vector<uint8_t> filter(q.GetOneBitCodeSize());
+        std::vector<uint8_t> supplement(q.GetSupplementCodeSize());
+        q.SplitCode(code, filter.data(), supplement.data());
+        float distance = 0.0F;
+        REQUIRE(q.ComputeDistWithSplitCode(*computer, filter.data(), supplement.data(), &distance));
+        REQUIRE(std::abs(distance) < 1e-3F);
+        REQUIRE(std::abs(q.ComputeDist(*computer, code)) < 1e-3F);
+        REQUIRE(q.ComputeDistWithOneBitLowerBound(*computer, filter.data(), &distance, nullptr));
+        REQUIRE(std::abs(distance) < 1e-3F);
+    };
+    check_self(frozen.data());
+    std::vector<uint8_t> appended(q.GetCodeSize());
+    REQUIRE(q.EncodeOne(x.data(), appended.data()));
+    check_self(appended.data());
+    std::stringstream copy;
+    IOStreamWriter output(copy);
+    q.Serialize(output);
+    REQUIRE(copy.str() == legacy.str());
+
+    // Retraining without PCA must switch to true residual lengths. The new
+    // convention must survive a model round trip as well.
+    REQUIRE(q.ReTrain(center.data(), 1));
+    std::stringstream versioned;
+    IOStreamWriter new_writer(versioned);
+    q.Serialize(new_writer);
+    REQUIRE(versioned.str().size() == legacy.str().size() + 2 * sizeof(uint64_t));
+    IOStreamReader new_reader(versioned);
+    q.Deserialize(new_reader);
+    REQUIRE(q.EncodeOne(center.data(), appended.data()));
+    computer->SetQuery(x.data());
+    REQUIRE(std::abs(q.ComputeDist(*computer, appended.data()) - 1e-6F) < 3e-8F);
+}
+
 TEST_CASE("Standard RaBitQ keeps its unit divisor at the centroid",
           "[ut][RaBitQuantizer][split_norms]") {
     constexpr uint64_t dim = 64;

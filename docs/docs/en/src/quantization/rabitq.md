@@ -105,11 +105,17 @@ configuration estimates inner products and cosine similarities in the retained
 subspace. Both norms use the projection of the original vector before centering.
 A component outside that subspace cannot improve a candidate's score.
 
-Existing unversioned PCA-reduced IP and cosine models keep the legacy input
-prefix norm for queries and new inserts, including after saving and reloading.
-Rebuild the index to use the corrected norms. Newly trained models store a
-16-byte version header for these metrics with PCA reduction. Upgrade readers
-before loading the new snapshots. The code size per vector stays the same.
+## Snapshot compatibility
+
+Newly trained [RaBitQ Split](rabitq_split.md) models for all metrics and standard
+RaBitQ models with PCA reduction and `ip` or `cosine` carry a single 16-byte
+version header. The per-vector code size stays the same. Upgrade all readers
+before loading snapshots that use this header.
+
+Legacy snapshots keep their norm conventions for queries and inserts, even
+after saving and reloading. Split keeps the unit divisor for small residuals.
+With PCA reduction, IP and cosine keep the input prefix norm. Rebuild the index
+to use the corrected norms. Avoid merging shards that use different conventions.
 
 ## Tips
 

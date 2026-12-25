@@ -48,7 +48,8 @@ npm install vsag@X.Y.Z
   versions.
 - When the serialization format changes, validate deserialization compatibility in a staging
   environment first.
-- For [RaBitQ](../quantization/rabitq.md) with PCA dimensionality reduction and `ip` or `cosine`,
+- For all [RaBitQ Split](../quantization/rabitq_split.md) indexes and for standard
+  [RaBitQ](../quantization/rabitq.md) with PCA dimensionality reduction and `ip` or `cosine`,
   **upgrade all readers before writing snapshots with newly trained models**. Older readers
   cannot load the new 16-byte model header. New readers can still load legacy snapshots.
   Queries and inserts keep using the legacy norms until you rebuild the index.

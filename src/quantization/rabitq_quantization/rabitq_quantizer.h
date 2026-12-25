@@ -288,6 +288,9 @@ private:
     [[nodiscard]] bool
     UsesPcaNorms() const;
 
+    [[nodiscard]] bool
+    UsesVersionedNorms() const;
+
     void
     RefreshPcaOrigin();
 
@@ -330,7 +333,7 @@ private:
     std::uint64_t original_dim_{0};
     std::uint64_t pca_dim_{0};
     bool use_mrq_{false};
-    bool legacy_pca_norms_{false};
+    bool legacy_norms_{false};
 
     /***
      * query layout: sq-code(required) + lower_bound(sq4) + delta(sq4) + sum(sq4 or extend_rabitq) + norm(required) + mrq_norm(required)

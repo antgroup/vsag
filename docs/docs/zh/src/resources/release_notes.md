@@ -46,7 +46,8 @@ npm install vsag@X.Y.Z
 
 - 跨大版本升级前，请先阅读对应 Release 的 **Breaking Changes** 部分；
 - 涉及序列化格式变更时，建议先在测试环境验证反序列化兼容性；
-- 如果 [RaBitQ](../quantization/rabitq.md) 索引使用 PCA 降维和 `ip` 或 `cosine` 度量，
+- 对于所有 [RaBitQ Split](../quantization/rabitq_split.md) 索引，以及使用 PCA 降维和
+  `ip` 或 `cosine` 度量的标准 [RaBitQ](../quantization/rabitq.md) 索引，
   **请先升级所有读取端，再用新训练的模型写入快照**。旧版读取端无法识别新增的 16 字节模型头。
   新版读取端仍可加载旧快照。重建索引前，查询和追加写入都沿用旧版的范数计算方式。
 - 对于 SINDI，旧版 `use_term_lists_heap_insert` 检索参数会被忽略。SINDI 现在根据

@@ -34,17 +34,17 @@ namespace vsag {
 namespace {
 // Legacy models start with the centroid length. Reserve an impossible length
 // for a versioned header so sequential readers never need to rewind.
-constexpr uint64_t PCA_NORM_MARKER = std::numeric_limits<uint64_t>::max();
-constexpr uint64_t PCA_NORM_VERSION = 1;
+constexpr uint64_t RABITQ_NORM_MARKER = std::numeric_limits<uint64_t>::max();
+constexpr uint64_t RABITQ_NORM_VERSION = 1;
 
-// Split stores the true residual length, which can be zero or near zero.
+// Newly trained Split models store true residual lengths, including zero.
 // Scoring paths that divide by a norm must guard it first (e.g. is_approx_zero).
-// Standard RaBitQ keeps the divisor returned by NormalizeWithCentroid.
+// Standard RaBitQ and legacy Split keep the original normalization divisor.
 float
 normalize_rabitq_residual(
-    const float* data, const float* centroid, float* residual, uint64_t dim, bool split) {
+    const float* data, const float* centroid, float* residual, uint64_t dim, bool use_true_length) {
     const float norm = NormalizeWithCentroid(data, centroid, residual, dim);
-    if (not split or norm != CENTROID_UNIT_DIVISOR) {
+    if (not use_true_length or norm != CENTROID_UNIT_DIVISOR) {
         return norm;
     }
     const float norm_sq = FP32ComputeIP(residual, residual, dim);
@@ -235,10 +235,17 @@ RaBitQuantizer<metric>::UsesPcaNorms() const {
 }
 
 template <MetricType metric>
+bool
+RaBitQuantizer<metric>::UsesVersionedNorms() const {
+    // One header covers both the Split residual length and the PCA input norm.
+    return SupportSplitCodeStorage() or UsesPcaNorms();
+}
+
+template <MetricType metric>
 void
 RaBitQuantizer<metric>::RefreshPcaOrigin() {
     pca_origin_.clear();
-    if (UsesPcaNorms() and not use_mrq_ and not legacy_pca_norms_) {
+    if (UsesPcaNorms() and not use_mrq_ and not legacy_norms_) {
         Vector<float> zero(original_dim_, 0.0F, this->allocator_);
         pca_origin_.resize(pca_dim_);
         pca_->Transform(zero.data(), pca_origin_.data());
@@ -255,7 +262,7 @@ RaBitQuantizer<metric>::ReconstructionNorm(const float* input, const float* proj
     }
     // Unversioned PCA codes stored the input prefix norm, even with MRQ.
     // Match those records for queries and subsequent inserts until retraining.
-    const auto dim = legacy_pca_norms_ ? pca_dim_ : original_dim_;
+    const auto dim = legacy_norms_ ? pca_dim_ : original_dim_;
     float norm_sq = 0.0F;
     for (uint64_t d = 0; d < dim; ++d) {
         norm_sq += input[d] * input[d];
@@ -274,10 +281,10 @@ RaBitQuantizer<metric>::TrainImpl(const float* data, uint64_t count) {
         return true;
     }
 
-    // pca
+    // Only training a new model can change the convention of stored codes.
+    legacy_norms_ = false;
     if (pca_dim_ != this->original_dim_) {
         pca_->Train(data, count);
-        legacy_pca_norms_ = false;
         RefreshPcaOrigin();
     }
 
@@ -682,7 +689,7 @@ RaBitQuantizer<metric>::EncodeOneImpl(const float* data, uint8_t* codes) const {
                                                centroid_.data(),
                                                normed_data.data(),
                                                this->dim_,
-                                               SupportSplitCodeStorage());
+                                               SupportSplitCodeStorage() and not legacy_norms_);
 
     if (num_bits_per_dim_base_ != 1) {
         float norm_code = 0;
@@ -1839,11 +1846,12 @@ RaBitQuantizer<metric>::ProcessQueryImpl(const float* query,
         rom_->Transform(pca_data.data(), transformed_data.data());
 
         // 3. norm
-        float query_norm = normalize_rabitq_residual(transformed_data.data(),
-                                                     centroid_.data(),
-                                                     normed_data.data(),
-                                                     this->dim_,
-                                                     SupportSplitCodeStorage());
+        float query_norm =
+            normalize_rabitq_residual(transformed_data.data(),
+                                      centroid_.data(),
+                                      normed_data.data(),
+                                      this->dim_,
+                                      SupportSplitCodeStorage() and not legacy_norms_);
 
         // 4. query quantization
         if (num_bits_per_dim_query_ == 4) {
@@ -1926,9 +1934,9 @@ RaBitQuantizer<metric>::ReleaseComputerImpl(Computer<RaBitQuantizer<metric>>& co
 template <MetricType metric>
 void
 RaBitQuantizer<metric>::SerializeImpl(StreamWriter& writer) {
-    if (UsesPcaNorms() and not legacy_pca_norms_) {
-        StreamWriter::WriteObj(writer, PCA_NORM_MARKER);
-        StreamWriter::WriteObj(writer, PCA_NORM_VERSION);
+    if (UsesVersionedNorms() and not legacy_norms_) {
+        StreamWriter::WriteObj(writer, RABITQ_NORM_MARKER);
+        StreamWriter::WriteObj(writer, RABITQ_NORM_VERSION);
     }
     StreamWriter::WriteVector(writer, this->centroid_);
     this->rom_->Serialize(writer);
@@ -1942,12 +1950,12 @@ void
 RaBitQuantizer<metric>::DeserializeImpl(StreamReader& reader) {
     uint64_t size = 0;
     StreamReader::ReadObj(reader, size);
-    const bool versioned = size == PCA_NORM_MARKER;
+    const bool versioned = size == RABITQ_NORM_MARKER;
     if (versioned) {
         uint64_t version = 0;
         StreamReader::ReadObj(reader, version);
-        if (version != PCA_NORM_VERSION or not UsesPcaNorms()) {
-            throw VsagException(ErrorType::INVALID_BINARY, "unsupported RaBitQ PCA norm version");
+        if (version != RABITQ_NORM_VERSION or not UsesVersionedNorms()) {
+            throw VsagException(ErrorType::INVALID_BINARY, "unsupported RaBitQ norm version");
         }
         StreamReader::ReadObj(reader, size);
     }
@@ -1955,7 +1963,7 @@ RaBitQuantizer<metric>::DeserializeImpl(StreamReader& reader) {
         throw VsagException(ErrorType::INVALID_BINARY, "invalid RaBitQ centroid length");
     }
     reader.Read(reinterpret_cast<char*>(centroid_.data()), size * sizeof(float));
-    legacy_pca_norms_ = UsesPcaNorms() and this->is_trained_ and not versioned;
+    legacy_norms_ = UsesVersionedNorms() and this->is_trained_ and not versioned;
     this->rom_->Deserialize(reader);
     if (pca_dim_ != this->original_dim_) {
         this->pca_->Deserialize(reader);
